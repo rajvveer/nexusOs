@@ -425,8 +425,7 @@ self-tests and diagnostics only; the desktop needs the root disk. Hardware suppo
   in `EFI\NEXUS\CMDLINE.TXT` picks a mode). There is no GPU driver for AMD or NVIDIA cards: no 3D acceleration, one
   monitor, CPU-drawn desktop.
 - **Diagnostics:** add `diag` to `CMDLINE.TXT` or hold **D** while the PC starts: `NEXUSDIAG.TXT` (hardware, firmware
-  tables, drivers, kernel log) is written to the boot medium and a summary is shown. Please attach it to bug reports.
-
+  tables, drivers, kernel log) is written to the boot medium and a summary is shown.
 ### Native x86-64 storage: USB drives, USB boot, file systems, encryption
 
 - **USB drives** (Bulk-Only and UAS, USB 2 and 3) appear as `/dev/sdX`; Aurora mounts them at `/media/nexus/<label>`
