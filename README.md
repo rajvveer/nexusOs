@@ -540,7 +540,7 @@ self-tests and diagnostics only; the desktop needs the root disk. Hardware suppo
 - **NTP Client** — Time synchronization with NTP servers
 - **HTTP Server** — Serves pages on port 8080 with start/stop control
 - **Remote Shell** — Telnet-style remote access on port 2323
-
+  **Remote Shell** — Telnet-style remote access on port 2323
 ### 🔧 Compatibility Layers
 - **POSIX Compatibility** — `open`/`read`/`write`/`close`/`fork`/`exec` syscall translation, signal handling (SIGTERM, SIGKILL, SIGSTOP), job control
 - **procfs** — `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/version`, `/proc/status`, `/proc/mounts`
