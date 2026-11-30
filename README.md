@@ -236,7 +236,7 @@ DHCP or a static IPv4 address, the DNS servers and the firewall. The settings ar
 `/etc/nexus/network.conf` and applied at every boot.
 `python -I arch/x86_64/nettools_install.py <disk.img>` installs Debian's iproute2, ping,
 tcpdump, nftables, wireguard-tools and net-tools; every package is pinned. All of this was
-tested in QEMU only; see the handoff.
+tested in QEMU only.
 
 **Networking, wave 2 (2026-10-30):** Chrome, Firefox and Windows programs (Wine) work over
 IPv6, also on IPv6-only networks, with fallback when IPv6 is broken; DNS servers come from router
