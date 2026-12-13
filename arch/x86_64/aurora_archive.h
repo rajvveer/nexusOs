@@ -176,9 +176,35 @@ static int af_zip_reader(int in,int root,off_t size) {
     return rc;
 }
 
+/* libarchive may skip the payload CRC on stored classic RAR files. Walk
+ * the classic headers alongside it to verify every decoded regular file.
+ * Reject split, encrypted and large records outside the single-volume limit. */
+typedef unsigned long (*af_rar_crc)(unsigned long,const uint8_t *,unsigned);
+static int af_rar4_next(int in,off_t *cursor,off_t length,af_rar_crc crc,
+                        int64_t size,uint32_t *expected) {
+    uint8_t header[65535];
+    while (*cursor<length) {
+        if (length-*cursor<7 || af_read_at(in,header,7,*cursor)) return af_fail(EBADMSG);
+        unsigned type=header[2],flags=af_u16(header+3),n=af_u16(header+5);
+        if (n<7 || n>length-*cursor || af_read_at(in,header+7,n-7,*cursor+7) ||
+            (crc(0,header+2,n-2)&0xffff)!=af_u16(header)) return af_fail(EBADMSG);
+        if ((flags&0x8000) && n<11) return af_fail(EBADMSG);
+        unsigned packed=(flags&0x8000)?af_u32(header+7):0;
+        *cursor+=n+(off_t)packed;
+        if (*cursor>length) return af_fail(EBADMSG);
+        if (type==0x73 && flags&0x81) return af_fail(ENOTSUP);
+        if (type!=0x74) continue;
+        if (!(flags&0x8000) || (flags&0x107)) return af_fail(ENOTSUP);
+        if (n<32 || af_u32(header+11)!=size) return af_fail(EBADMSG);
+        *expected=af_u32(header+16);
+        return 0;
+    }
+    return af_fail(EBADMSG);
+}
+
 /* RAR support is optional on a minimal installation. Use only the RAR
  * readers, with the same constrained output path as the ZIP decoder. */
-static int af_rar_reader(int in,int root) {
+static int af_rar_reader(int in,int root,off_t length,bool classic) {
     void *lib=dlopen("libarchive.so.13",RTLD_NOW|RTLD_LOCAL);
     if (!lib) return af_fail(ENOTSUP);
     void *(*create)(void)=dlsym(lib,"archive_read_new");
@@ -188,14 +214,18 @@ static int af_rar_reader(int in,int root) {
     int (*header)(void *,void **)=dlsym(lib,"archive_read_next_header");
     const char *(*name)(void *)=dlsym(lib,"archive_entry_pathname");
     const char *(*linkname)(void *)=dlsym(lib,"archive_entry_hardlink");
+    int (*encrypted)(void *)=dlsym(lib,"archive_entry_is_encrypted");
     unsigned (*kind)(void *)=dlsym(lib,"archive_entry_filetype");
     int64_t (*size)(void *)=dlsym(lib,"archive_entry_size");
     ssize_t (*data)(void *,void *,size_t)=dlsym(lib,"archive_read_data");
     int (*finish)(void *)=dlsym(lib,"archive_read_free");
+    af_rar_crc crc=dlsym(lib,"crc32");
+    off_t cursor=7;
     void *a=NULL;
     int rc=-1;
     errno=ENOTSUP;
-    if (!create || !rar || !begin || !header || !name || !linkname || !kind || !size || !data || !finish)
+    if (!create || !rar || !begin || !header || !name || !linkname || !encrypted || !kind || !size || !data || !finish ||
+        (classic && !crc))
         goto done;
     a=create();
     if (!a || rar(a) || (rar5 && rar5(a)) || begin(a,in,AF_AR_BUFFER)) { errno=ENOTSUP; goto done; }
@@ -203,13 +233,18 @@ static int af_rar_reader(int in,int root) {
     for (unsigned count=0;;count++) {
         void *entry=NULL;
         int status=header(a,&entry);
-        if (status==1) { rc=0; break; }
+        /* Some truncated RAR headers look like EOF before the first member. */
+        if (status==1 && count) { rc=0; break; }
         if (status || !entry) { errno=EBADMSG; break; }
         unsigned mode=kind(entry);
         bool directory=mode==S_IFDIR;
         int64_t left=size(entry);
-        if (linkname(entry) || (!directory && mode!=S_IFREG) || (directory && left)) { errno=ENOTSUP; break; }
+        if (encrypted(entry) || linkname(entry) || (!directory && mode!=S_IFREG) || (directory && left)) {
+            errno=ENOTSUP; break;
+        }
         if (count>=AF_AR_COUNT || left<0 || left>budget) { errno=EFBIG; break; }
+        uint32_t actual=0,expected=0;
+        if (classic && af_rar4_next(in,&cursor,length,crc,left,&expected)) break;
         budget-=left;
         int fd=af_member(root,name(entry),directory);
         if (fd<0) break;
@@ -220,8 +255,10 @@ static int af_rar_reader(int in,int root) {
             if (n<0 || n>left || (!n && left)) { result=af_fail(EBADMSG); break; }
             if (!n) break;
             if (af_write(fd,buf,n)) { result=-1; break; }
+            if (classic) actual=crc(actual,buf,n);
             left-=n;
         }
+        if (!result && classic && !directory && actual!=expected) result=af_fail(EBADMSG);
         if (af_member_close(fd,result,directory)) break;
     }
 done:;
@@ -252,7 +289,7 @@ static inline int af_extract(const char *full,const char *dir,const char *leaf) 
         int root=open(temp,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
         if (root<0) rc=-1;
         else if (!memcmp(hdr,"PK",2)) rc=af_zip_reader(in,root,st.st_size);
-        else if (!memcmp(hdr,"Rar!\x1a\x07",6)) rc=af_rar_reader(in,root);
+        else if (!memcmp(hdr,"Rar!\x1a\x07",6) && hdr[6]<=1) rc=af_rar_reader(in,root,st.st_size,hdr[6]==0);
         else rc=af_fail(ENOTSUP);
         if (!rc) rc=af_move(temp,dest);
         int saved=errno;

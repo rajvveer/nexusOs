@@ -8,6 +8,48 @@ static void archive_fixture(const char *file,const uint8_t *data,size_t size) {
     assert(fd>=0 && !af_write(fd,data,size) && !close(fd));
 }
 
+#ifdef AURORA_RAR_FIXTURES
+static void rar_tests(const char *folder) {
+    char dest[PATH_MAX],file[PATH_MAX];
+    assert(!af_join(dest,folder,"unpacked"));
+    int rc=af_extract("/fixtures/classic.rar",folder,"unpacked");
+    if (rc) fprintf(stderr,"RAR 4: %s\n",strerror(errno));
+    assert(!rc);
+    assert(af_extract("/fixtures/compressed.rar",folder,"unpacked")==-1 && errno==EEXIST);
+    assert(snprintf(file,sizeof(file),"%s/folder/note.txt",dest)<(int)sizeof(file));
+    uint8_t buf[1201];
+    int fd=open(file,O_RDONLY);
+    assert(fd>=0 && read(fd,buf,sizeof(buf))==13 && !memcmp(buf,"Hello NexusOS",13) && !close(fd));
+    af_discard(AT_FDCWD,dest);
+    assert(!af_extract("/fixtures/windows.rar",folder,"unpacked"));
+    assert(snprintf(file,sizeof(file),"%s/testdir/test.txt",dest)<(int)sizeof(file));
+    fd=open(file,O_RDONLY);
+    assert(fd>=0 && read(fd,buf,sizeof(buf))==16 && !memcmp(buf,"test text file\r\n",16) && !close(fd));
+    af_discard(AT_FDCWD,dest);
+    rc=af_extract("/fixtures/compressed.rar",folder,"unpacked");
+    if (rc) fprintf(stderr,"RAR 5: %s\n",strerror(errno));
+    assert(!rc);
+    assert(!af_join(file,dest,"test.bin"));
+    fd=open(file,O_RDONLY);
+    assert(fd>=0 && read(fd,buf,sizeof(buf))==1200 && !close(fd));
+    /* Upstream fixture contains 300 little-endian terms in sequence. */
+    for (unsigned i=0;i<300;i++) assert(af_u32(buf+4*i)==(i<2?0:i*(i-1)-1));
+    af_discard(AT_FDCWD,dest);
+    const char *bad[]={"unsafe.rar","symlink.rar","truncated.rar","checksum.rar","duplicate.rar"};
+    for (unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++) {
+        assert(!af_join(file,"/fixtures",bad[i]));
+        rc=af_extract(file,folder,"unpacked");
+        if (!rc) fprintf(stderr,"unexpected success: %s\n",bad[i]);
+        assert(rc==-1);
+        struct stat st;
+        assert(lstat(dest,&st)==-1 && errno==ENOENT);
+    }
+    assert(!af_join(file,folder,"escaped"));
+    assert(access(file,F_OK)==-1 && errno==ENOENT);
+    puts("[64] AURORA RAR TEST PASSED");
+}
+#endif
+
 static void archive_tests(const char *folder) {
     /* Python zipfile: deflated abc/note = "hello from NexusOS", stored = "ok". */
     static const uint8_t zip[]={
@@ -61,6 +103,9 @@ static void archive_tests(const char *folder) {
         assert(lstat(result,&st)==-1 && errno==ENOENT);
     }
     assert(!unlink(file));
+#ifdef AURORA_RAR_FIXTURES
+    rar_tests(folder);
+#endif
     DIR *dir=opendir(folder);
     assert(dir);
     struct dirent *entry;
