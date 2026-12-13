@@ -773,6 +773,12 @@ int64_t task_clone(struct registers* r) {
     if (!current) return -38;
     /* exit signal (low byte): any for a process (none when 0 or not a valid signal), ignored for a thread (Linux) */
     if ((flags & 0x1000) && (thread || (!current->clone3 && (flags & 0x00100000)))) return -22;   /* CLONE_PIDFD */
+    /* Go still uses CLONE_DETACHED in legacy clone. It is ignored there,
+     * except with CLONE_PIDFD. clone3 rejects it in pidfd.c. */
+    if (!current->clone3 && (flags & 0x00400000ULL)) {
+        if (flags & 0x1000) return -22;
+        flags &= ~0x00400000ULL;
+    }
     if (flags & ~supported) {
         char number[24]; uint_to_str((uint32_t)flags, number);
         vga_print("[64] Unsupported clone flags="); vga_print(number); vga_print("\n"); return -38;
