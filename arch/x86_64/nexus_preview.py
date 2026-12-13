@@ -2,6 +2,9 @@
 import argparse
 import contextlib
 import importlib.util
+import hashlib
+import json
+from types import SimpleNamespace
 import os
 from pathlib import Path
 import secrets
@@ -118,16 +121,28 @@ def stage(build, disk, overlay, project=None, app=None, extra=None):
     return folder if project else None
 
 
-def machine(build, disk, graphics='cpu', network=False):
+def verified_runtime(source):
+    source = source.resolve(strict=True)
+    expected = json.loads((source / 'sha256.json').read_text(encoding='utf-8'))
+    actual = {name: hashlib.sha256((source / name).read_bytes()).hexdigest()
+              for name in ('nexus64.img', 'desktop.elf', 'aurora_app.elf')}
+    if expected != actual:
+        raise ValueError('Kernel or desktop checksum mismatch')
+    return SimpleNamespace(OUT=source)
+
+
+def machine(build, disk, graphics='cpu', network=False, boot_image=None):
     return build.desktop_machine_options(str(disk).replace(',', ',,'), gpu=graphics == 'virgl',
-                                         vulkan=graphics == 'venus', network=network, root_format='qcow2')
+                                         vulkan=graphics == 'venus', network=network, root_format='qcow2', boot_image=boot_image)
 
 
 def main(build, argv):
     parser = argparse.ArgumentParser(description=__doc__)
     add_tools(parser)
     parser.add_argument('--disk', type=Path, default=build.OUT / 'desktop64.img')
-    parser.add_argument('--build', action='store_true', help='rebuild the Aurora binaries first')
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument('--build', action='store_true', help='rebuild the Aurora binaries first')
+    inputs.add_argument('--runtime', type=Path, help='use a prebuilt native kernel and Aurora with sha256.json')
     parser.add_argument('--graphics', choices=('cpu', 'virgl', 'venus'), default='cpu')
     parser.add_argument('--cpus', type=int, choices=range(1, 5), default=build.desktop_cpu_count())
     parser.add_argument('--memory', type=int, default=0, help='guest memory in MiB, 1024 to 16384')
@@ -155,7 +170,9 @@ def main(build, argv):
         disk = options.disk.resolve(strict=True)
         if options.build:
             module('preview_build', HERE / 'aurora.py').build()
-        if not (build.OUT / 'nexus64.img').is_file():
+        source = verified_runtime(options.runtime) if options.runtime else build
+        boot = source.OUT / 'nexus64.img'
+        if not boot.is_file():
             parser.error('Build the kernel with build.bat x64 build first')
         venus = options.graphics == 'venus'
         qemu, env = build.venus_qemu() if venus else (build.QEMU, os.environ.copy())
@@ -173,7 +190,7 @@ def main(build, argv):
                 runtime.update(sessions.enter_context(engine.companion(build, files, store=options.engine_store)))
             if options.docker:
                 runtime['usr/bin/docker'] = module('preview_docker', HERE / 'nexus_engine.py').client()
-            folder = stage(build, disk, overlay, options.project, options.open, runtime)
+            folder = stage(source, disk, overlay, options.project, options.open, runtime)
             if folder:
                 print('Temporary project in /' + folder)
             if options.check:
@@ -181,7 +198,7 @@ def main(build, argv):
                 return 0
             print('Temporary desktop. All guest changes disappear on exit.', flush=True)
             cmd = [qemu, *build.desktop_cpu_options(vulkan=venus), '-smp', str(options.cpus),
-                   '-m', str(build.desktop_memory_mb(options.memory)), *machine(build, overlay, options.graphics, options.network),
+                   '-m', str(build.desktop_memory_mb(options.memory)), *machine(build, overlay, options.graphics, options.network, boot),
                    '-name', 'NexusOS - Temporary preview', *build.desktop_audio_options(), '-serial', 'null',
                    '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-no-reboot']
             rc = subprocess.run(cmd, env=env).returncode

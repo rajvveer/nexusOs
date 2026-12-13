@@ -1,6 +1,8 @@
 """python -I tests/test_nexus_preview.py [--disk disposable-desktop.img]"""
 import argparse
 import contextlib
+import hashlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -37,6 +39,23 @@ def check_options(work):
         assert any(device in item for item in options)
         assert any('id=root' in item and 'format=qcow2' in item for item in options)
     assert '-netdev' in preview.machine(build, 'disk', network=True)
+    runtime = work / 'artifacts'
+    runtime.mkdir()
+    digests = {}
+    for name in ('nexus64.img', 'desktop.elf', 'aurora_app.elf'):
+        (runtime / name).write_bytes(name.encode())
+        digests[name] = hashlib.sha256(name.encode()).hexdigest()
+    (runtime / 'sha256.json').write_text(json.dumps(digests))
+    boot = preview.verified_runtime(runtime).OUT / 'nexus64.img'
+    assert any(str(boot) in part for part in preview.machine(build, 'disk', boot_image=boot))
+    boot.write_bytes(b'wrong image')
+    try:
+        preview.verified_runtime(runtime)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Accepted mismatched kernel')
+    print('PASS native runtime selection and checksum rejection')
     print('PASS project selection, FAT names, graphics, network and disk mode')
     return folder
 
