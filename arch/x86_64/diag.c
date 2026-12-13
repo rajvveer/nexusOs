@@ -175,6 +175,9 @@ static void driver_status(struct out* o, const pci_device_t* p) {
         return;
     }
     if (p->class_code == 0x02 || p->class_code == 0x0D) {
+        if (p->vendor_id == 0x14C3 && p->device_id == 0x0616) {
+            s(o,"RZ616 / MT7922 Wi-Fi 6E: no physical radio transport (simulated radios only)"); return;
+        }
         s(o, p->vendor_id == 0x14C3 ? "no driver (MediaTek Wi-Fi: not supported yet; see the MT7922 note in HANDOFF)" : "no driver"); return;
     }
     if (p->class_code == 0x01) {
@@ -185,7 +188,9 @@ static void driver_status(struct out* o, const pci_device_t* p) {
         s(o, p->subclass == 6 ? "ahci" : p->subclass == 8 ? "nvme" : "ide"); s(o, " ("); d(o, disks); s(o, " "); s(o, kind); s(o, " block devices in total)"); return;
     }
     if (p->class_code == 0x03) {
-        s(o, p->vendor_id == 0x1AF4 ? "virtio-gpu (2D/virgl) + firmware framebuffer" : "firmware framebuffer only (GOP/VBE): no native GPU driver, no 3D"); return;
+        if (p->vendor_id == 0x10DE && p->device_id == 0x2F04) s(o,"GeForce RTX 5070: ");
+        if (p->vendor_id == 0x1002 && p->device_id == 0x13C0) s(o,"AMD Radeon integrated graphics: ");
+        s(o, p->vendor_id == 0x1AF4 ? "virtio-gpu (2D/virgl/Venus) + firmware framebuffer" : "firmware framebuffer only (GOP/VBE): no native GPU driver, no 3D"); return;
     }
     if (p->class_code == 0x04 && p->subclass == 3) { s(o, same(p, hda_pci()) ? "hda: driving the PCM" : "hda: probed, not chosen (see HDA log lines)"); return; }
     if (p->class_code == 0x04 && p->subclass == 1) { s(o, "ac97"); return; }

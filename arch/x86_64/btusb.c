@@ -122,6 +122,8 @@ static bool btusb_can_send(struct bt_dev* d, unsigned type) {
 }
 static int btusb_setup(struct bt_dev* d) {
     struct btusb* b = d->driver_data;
+    if (b->device->vendor == 0x0E8D && b->device->product == 0x0616)
+        vga_print("[64] BLUETOOTH RZ616 / MT7922: requires BT_RAM_CODE_MT7922_1_1_hdr.bin\n");
     if (b->mediatek) vga_print("[64] BLUETOOTH btusb: MediaTek MT79xx: the btmtk firmware patch download (WMT 0xFC6F) is not implemented; trying the standard HCI init\n");
     return 0;
 }

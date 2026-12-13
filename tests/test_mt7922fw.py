@@ -1,4 +1,4 @@
-"""MT7922 Wi-Fi firmware layout groundwork (arch/x86_64/mt7922fw.c; not linked into the kernel) against synthetic and
+"""MT7922 Wi-Fi and Bluetooth firmware parsing and simulated transfer (arch/x86_64/mt7922fw.c; not linked into the kernel) against synthetic and
 hostile images; with --firmware DIR also the pinned linux-firmware images (names, sizes and SHA-256 from the
 "inventory" of arch/x86_64/firmware-lock.json are checked first). End-to-end Wi-Fi/Bluetooth needs the hardware.
 
@@ -19,7 +19,8 @@ if firmware:
     for name, item in pins.items():
         data = (firmware / name).read_bytes()
         assert len(data) == item['bytes'] and hashlib.sha256(data).hexdigest() == item['sha256'], name
-    extra = [str(firmware / 'WIFI_MT7922_patch_mcu_1_1_hdr.bin'), str(firmware / 'WIFI_RAM_CODE_MT7922_1.bin')]
+    extra = [str(firmware / 'WIFI_MT7922_patch_mcu_1_1_hdr.bin'), str(firmware / 'WIFI_RAM_CODE_MT7922_1.bin'),
+             str(firmware / 'BT_RAM_CODE_MT7922_1_1_hdr.bin')]
 with tempfile.TemporaryDirectory(prefix='nexus-mt7922-') as directory:
     executable = Path(directory) / 'mt7922.exe'
     subprocess.run([str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'), 'cc', '-target', 'x86_64-windows-gnu', '-std=c11', '-O1',
@@ -28,4 +29,4 @@ with tempfile.TemporaryDirectory(prefix='nexus-mt7922-') as directory:
     result = subprocess.run([str(executable), *extra], capture_output=True, text=True, timeout=60)
     print(result.stdout[-3000:], result.stderr[-3000:])
     assert result.returncode == 0 and 'MT7922 FIRMWARE LAYOUT TESTS PASSED' in result.stdout, result.returncode
-print('PASS MT7922 firmware layout' + (' (pinned images verified)' if firmware else ''))
+print('PASS MT7922 firmware layout and simulated transfers' + (' (pinned images verified)' if firmware else ''))

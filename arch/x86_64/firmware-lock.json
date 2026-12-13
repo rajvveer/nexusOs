@@ -122,7 +122,7 @@
       "install": "usr/lib/firmware/rtl_nic/rtl8168h-2.fw"
     }
   ],
-  "inventory_comment": "MediaTek MT7922 (PCI 14c3:0616 Wi-Fi, USB 0e8d:0616/13d3:* Bluetooth): firmware inventory for a future driver. NOT installed and NOT in the tree: there is no MT7922 driver yet (arch/x86_64/mt7922fw.c only validates the image layout; tests/test_mt7922fw.py --firmware DIR checks these pins). linux-firmware WHENCE: \"Licence: Redistributable. See LICENCE.mediatek for details.\"",
+  "inventory_comment": "MediaTek MT7922 (PCI 14c3:0616 Wi-Fi, USB 0e8d:0616/13d3:* Bluetooth): Pinned images are not bundled or installed. mt7922fw.c validates layout and implements transfer sequences for a supplied transport. Physical PCIe and USB transports are pending. tests/test_mt7922fw.py --firmware DIR checks pins and simulated transfers. linux-firmware WHENCE: \"Licence: Redistributable. See LICENCE.mediatek for details.\"",
   "inventory_licenses": [
     {
       "name": "LICENCE.mediatek",

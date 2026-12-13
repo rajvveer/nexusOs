@@ -194,10 +194,12 @@ int main(void) {
     CHECK(news == 2 && opens >= 2 && commands >= 10 && events >= 10 && bdaddr_seen >= 2, "monitor: new %d open %d cmd %d evt %d bdaddr %d", news, opens, commands, events, bdaddr_seen);
     /* unplug hci0 */
     kill(child, SIGTERM); waitpid(child, NULL, 0);
-    close(vhci[0]);
+    CHECK(close(vhci[0]) == 0, "close virtual hci0");
+    /* The other CPU may still be releasing the controller child's shared
+       descriptor. DEL_INDEX is the observable boundary of hot-unplug. */
+    int m = read_timeout(monitor, r, sizeof(r), 500); CHECK(m >= 6 && get16(r) == 1 && get16(r + 2) == 0, "monitor DEL_INDEX");
     errno = 0; CHECK(read(scan, r, sizeof(r)) < 0 && errno == ENODEV, "raw socket after unplug: ENODEV");
     struct pollfd p = {scan, POLLIN, 0}; CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLHUP), "POLLHUP after unplug");
-    int m = read_timeout(monitor, r, sizeof(r), 500); CHECK(m >= 6 && get16(r) == 1 && get16(r + 2) == 0, "monitor DEL_INDEX");
     bool removed = false; for (int i = 0; i < 4 && !removed; i++) { m = read_timeout(control, r, sizeof(r), 500); removed = m >= 6 && get16(r) == 5 && get16(r + 2) == 0; }
     CHECK(removed, "mgmt Index Removed");
     list[0] = 4; list[1] = 0; CHECK(!ioctl(raw, HCIGETDEVLIST, list) && get16(list) == 1, "one controller left");
