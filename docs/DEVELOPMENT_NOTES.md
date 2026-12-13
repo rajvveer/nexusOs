@@ -4,6 +4,129 @@ Previous handoffs are preserved at `handoff/notes/HANDOFF_BEFORE_DOWNLOADS.md`
 and `handoff/notes/HANDOFF_BEFORE_DAILYUSE.md`. The ws_* trees are historical snapshots;
 **do not apply their merge recipe again**.
 
+## Vulkan on the host GPU: Venus (games round, 2026-12-10)
+
+`build.py desktop --vulkan`: Vulkan of the guest runs on the host's graphics card, and with it DXVK (Direct3D 8-11)
+and Wine's Direct3D 12. User guide: `docs/GAMES.md`; the QEMU it needs: `arch/x86_64/venus_qemu/README.md`.
+- **Host**: the WINQ-EMU forks of QEMU 11 and virglrenderer 1.3 (Venus on Windows hosts with WHPX), built from source
+  at pinned commits by `arch/x86_64/venus_qemu/build_venus_qemu.sh`, found through the setting `NEXUS_QEMU_VENUS`.
+  Device: `virtio-vga-gl,blob=on,hostmem=4G,venus=on`. Only this mode uses that QEMU.
+- **Kernel** (`virtio_gpu.c`, `drm.c`, `kernel.c`, `device.c`): capability set 4 (Venus) and context init with ring
+  indices; a fence per ring; the device's shared-memory region 1 (host-visible memory, 4 GB of guest address space
+  above RAM); `DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB` for HOST3D blobs (`RESOURCE_MAP_BLOB` into a span of that
+  region, unmapped when the last mapping and handle are gone) and `mmap` of such a blob as device pages. Blobs the
+  host calls write-combining are mapped cached: Vulkan's software presentation reads every frame back from one, and
+  a 1280x720 frame took tens of milliseconds from write-combining memory (Heaven 29 -> 39.5 frames a second).
+- **Userland**: Mesa's Venus driver as the `venus` component of `gamegfx_install.py` - `libvulkan_virtio.so` from
+  trixie-backports' Mesa 26.1.6 (DXVK 3.1 needs `VK_KHR_load_store_op_none`; the Venus of trixie's 25.0.7 lacks it:
+  "No adapters found"), `libdisplay-info.so.2` when missing. Without Venus the driver finds no device and lavapipe
+  is used; with it the Vulkan loader lists the host's discrete card first.
+- **Presentation**: Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory (the
+  client got "cannot map the GPU buffer", and Venus's fence feedback never signalled). The session sets
+  `MESA_VK_WSI_DEBUG=sw` (`desktop.c`): Mesa copies each frame out of a host-visible buffer into `wl_shm`.
+- **Interrupt controller**: `--vulkan` runs with `kernel-irqchip=on` (`NEXUS_WHPX_APIC=0` turns it off). A frame
+  passes the game's, DXVK's and Venus's threads on several CPUs; with QEMU's own APIC every wake-up of another CPU
+  is a round trip through QEMU. Heaven (Direct3D 11, 1280x720, low, with `--profile`): 39.5 frames a second with
+  it off, 64.2 on; no thread used more than a tenth of a CPU in either case.
+- **Measured** (RTX 5070, 4 vCPUs, 4 GB, `tests/test_wine_games.py --mode venus --only heaven-d3d11` with
+  `winegfx dxvk`, the VM alone on the host, frames a second with a moving and with an idle camera): 1280x720 low
+  70.8 / 97.0; 1280x720 ultra + extreme tessellation 62.0 / 82.4; 1600x900 high + tessellation 54.2 / 73.0;
+  1280x720 low through Wine's X11 driver (`DISPLAY` set, as Steam's games run) 57.2 / 58.5. The graphics card:
+  20-28% load over the busiest minute, 56-98 W (`nvidia-smi`). Figures from before the clock fix (below) were by
+  the guest's clock and up to 12% high. The graphics test (`tests/test_wine_gfx.py --mode venus`) passes with
+  wined3d and with `--renderer dxvk`, 64- and 32-bit.
+- **DXVK and the focus**: DXVK keeps a Direct3D 9 device when its fullscreen window loses the focus (Windows and
+  wined3d report D3DERR_DEVICELOST and want a Reset), and its DXGI leaves Alt+Enter to the program (Windows' and
+  Wine's toggle themselves). A hidden window gets no frame callback, so Mesa's Wayland FIFO path keeps Present
+  waiting until the window is shown (Aurora has no fifo-v1 / commit-timing protocol) - possibly before the
+  program has read WM_ACTIVATEAPP. Same on QEMU's own build with lavapipe: not Venus. `tests/wine/wgd3d9.c` and
+  `wgd3d11.c` take both ways like a game does, and `test_wine_gfx.py` insists on the Windows way for every
+  renderer but `dxvk`.
+- **Clock**: a Vulkan program hung in `vkCreateInstance` in one boot of the regression (host ring thread asleep,
+  QEMU's queue empty). Mesa's Venus driver does not repeat a ring wake-up within 1 ms of the last one by the guest's
+  clock, and the host goes idle 1 ms after its last command by its own: a guest clock that runs slow by more than
+  the wake-up's travel time loses a wake-up for good. It ran 24% slow: the kernel's one 10 ms PIT window measured
+  4722 MHz for a 3800 MHz TSC, because this QEMU answers port accesses late during the boot ("Start-up"; 6 of 14
+  boots were 2.6-24% off; QEMU's own builds at most 0.5%). `kernel.c` now reads the PIT's count with a TSC bracket
+  around each reading at both ends of a 44 ms span (see "TSC frequency" below): 15 boots within 0.004%. Mesa 26
+  prints its "stuck in ... wait" lines only with `MESA_LOG_LEVEL=debug`.
+- **Start-up**: the fork refreshes its display every 1 ms (QEMU: 30 ms). A guest picture that is a plain framebuffer
+  (BIOS, boot loader, the kernel before its virtio-gpu driver) is drawn and uploaded whole on every refresh - WHPX
+  has no dirty log - with QEMU's big lock held, so the boot CPU's port I/O waits for the lock nearly all the time
+  (gdb: main thread in `glTexSubImage2D` under `vga_draw_graphic`, CPU 0 in `qemu_mutex_lock` in 5 of 6 samples).
+  From process start to the kernel's first line: 16-29 s (two starts on a busy host: desktop after 58 and 162 s); also
+  what made the port accesses of the clock calibration late. `venus_qemu/qemu_surface_refresh.patch` updates such a
+  picture every 30 ms: 8-10 s in six starts. GL scanouts (the running system; `scanout_mode` was true under a
+  running game) keep the 1 ms. The launcher waits up to 60 s instead of 15 for the tablet before it shows this
+  QEMU's window (`reveal_window`, see `hidden_startup()` for why the window must not show earlier).
+- **Traps**: `info mtree -f` in the QEMU monitor leaks references to the memory map, so the host can never finish
+  unmapping a blob and the guest's driver waits in "ring seqno wait" forever. cmd.exe splits arguments at `=` and
+  `,`: test runs with `--env NAME=VALUE` go through a Python runner. `nexus-pcsample` on a DXVK game: no frame came.
+- **Limits**: the copy path bounds the frame rate (97 a second at 1280x720 and 73 at 1600x900 with an idle camera),
+  BIOS boot only tried, alpha software on the host, one PC and one graphics card tried, no commercial game.
+
+## Windows games: graphics (games round, 2026-11-19)
+
+OpenGL, Vulkan and Direct3D 7-12 of Windows programs under Wine 10.0 on Aurora, 64- and 32-bit, in a window and
+fullscreen, on the default launcher (everything rendered on the CPU by Mesa) and with `--gpu` (virgl).
+- **Why Wine had no usable OpenGL before**: Debian builds Wine with a newer OpenGL registry than the upstream tarball,
+  so its `struct opengl_funcs` has 10 more members; `winewayland_build.py` compiled the Wayland driver against the
+  upstream header and every WGL extension entry sat 10 slots early (no `wglGetExtensionsStringARB`, a crash at
+  `wglCreateContextAttribsARB`: no modern OpenGL, no wined3d, and the old "Notepad++ x86 context 1" crash).
+  `arch/x86_64/winewayland_gfx.py` (`PATCH_GFX`, hooked into `winewayland_build.py`) adds the members; the build
+  compares the table with Debian's own winewayland.so and fails when they differ.
+- **`PATCH_GFX`** also: drawing to GL_FRONT reaches the window (DirectDraw's primary surface, old GL programs; EGL
+  window surfaces have no client-drawable front buffer, so the picture is kept in a renderbuffer and presented on
+  glFlush/glFinish); the driver reports ONE display mode per monitor, so win32u emulates mode changes
+  (EnumDisplaySettings lists 20 sizes x 3 depths, ChangeDisplaySettings 640x480 ... native; the picture is scaled by
+  wp_viewport keeping its aspect); the client surface OpenGL and Vulkan render to declares itself opaque (a Windows
+  pixel format has alpha bits and games leave anything in them; the Wayland buffer is ARGB8888 and Aurora blended
+  such a frame away - Wine 10.0 does not use EGL_EXT_present_opaque).
+- **Aurora** (`desktop.c`): a fullscreen toplevel smaller than its display is centred on black
+  (`boxed` / `place_filling` / `letterboxed`, `backdrops[]`), the pointer over the black bars does not reach windows
+  below; `draw_scaled()` (a viewport ratio that is not a whole number) copies inside the surface's opaque region
+  instead of blending by the pixels' alpha (nothing is drawn below an opaque area, so blending mixed each frame with
+  the previous one); frame callbacks are sent before the scene is composed and frame slots keep their phase (`frame_painted`):
+  a program waiting for the display ran at 52-56 frames a second, now 60. `aurora_dmabuf.c`: a `wl_drm` global, without
+  which Mesa's EGL never found the virtio GPU for Wayland clients (Wine's OpenGL was llvmpipe even with `--gpu`).
+- **Kernel** (`kms.c`): a process that exits while another task sleeps in a KMS ioctl with the lock no longer panics
+  ("KMS lock contention before scheduling"): the close is left to the lock's holder (`close_pending`).
+- **Install** (a FAT32 desktop disk with Wine and the Mesa userland of `gpu_userland.py`):
+  `python -I arch/x86_64/winewayland_build.py build` + `install DISK`, then
+  `python -I arch/x86_64/gamegfx_install.py install DISK` (`status`, `uninstall`, `--only vulkan,dxvk,tools,driver`;
+  pins in `gamegfx-lock.json`, record `/nexus/gamegfx-installed.json`): **lavapipe** (mesa-vulkan-drivers
+  25.0.7-2+deb13u1: `libvulkan_lvp.so` + ICD file, 10.4 MiB; Vulkan 1.4 on the CPU), **DXVK 3.1.1**
+  (`/usr/lib/dxvk/{x64,x32}`, 43.5 MiB) and `/usr/bin/winegfx`. 54 MiB in 16 files.
+- **What renders Direct3D**: Wine's own wined3d (on OpenGL) for DirectDraw / Direct3D 7-11, vkd3d (on Vulkan) for
+  Direct3D 12 - nothing to configure (wined3d's command stream runs in the calling thread here: see "Windows games:
+  real games"). DXVK is opt-in, because Vulkan here is CPU-rendered in both launcher modes
+  (QEMU 9.1 on Windows has no Venus) and DXVK on lavapipe is 3-4 times slower than wined3d on llvmpipe:
+  ```
+  winegfx                                   what Direct3D uses now, which OpenGL / Vulkan drivers are there
+  winegfx dxvk | wined3d                    Direct3D 8/9/10/11 through DXVK for the whole prefix / back
+  winegfx app GAME.exe dxvk|wined3d|default for one program
+  winegfx run dxvk|wined3d PROGRAM.exe ...  for one run, nothing stored
+  ```
+  With DXVK on for the prefix a Direct3D 12 program needs `winegfx app GAME.exe wined3d` (DXVK's dxgi.dll replaces
+  Wine's, which vkd3d needs).
+- **Speed, measured in the round** (own benchmark scenes of `tests/wine/wg*.c`, `tests/test_wine_gfx_bench.py`; QEMU/WHPX,
+  4 vCPUs, default launcher): OpenGL on llvmpipe 155 frames a second at 640x480 and 35 at 1920x1080 (a few thousand lit,
+  textured, blended triangles); Direct3D 9 on wined3d 124 / 28; Direct3D 9 on DXVK + lavapipe 32 / 10-12 (the first
+  run compiles shaders for more than 10 s). A program paced to the display presents 60.0 frames a second at 1920x1080.
+  Aurora copies a client buffer per commit (1080p: about 0.3 ms from shared memory; with the GPU a read-back per
+  commit) and paints in about 2 ms.
+- **Tests**: `python -I tests/test_wine_gfx.py WORK --disk PREPARED.img [--mode default|gpu]
+  [--phases gl,vulkan,d3d,fullscreen] [--renderer wined3d|dxvk]` - every program draws the same scene through one API,
+  reads it back and holds it while the host checks the screen. Lead run on the merged tree, default mode: gl 126/126,
+  vulkan 108/108, d3d 370/370, fullscreen 584/584 (mode list, ChangeDisplaySettings 640x480, Alt+Enter, focus loss
+  and Alt+Tab back, a program that dies in fullscreen, borderless native size, DirectDraw SetDisplayMode, Direct3D 9
+  exclusive with device lost + Reset, DXGI SetFullscreenState). `tests/test_wine_gfx_install.py` (the installer on a
+  scratch disk, no VM: 22 checks). The test programs are valid Windows programs: they pass on real Windows too.
+- **Limits**: Vulkan (so DXVK and Direct3D 12) is CPU-rendered in both launcher modes; 64-bit programs have no
+  IDirect3D7 and no d3d8.dll on real Windows either; `--gpu`: QMP `screendump` has no picture (the scanout is a
+  texture): `nexus-gfx-tool shot FILE` in the guest; a fullscreen Windows program is a game for Aurora (it gets
+  Ctrl+Space, F4, Super alone, Alt+F4 itself): Super+D shows the desktop.
+
 ## Production round: published 2026-10-30 (read this first)
 
 Eight areas were built in parallel worktrees, 3-way merged (m1..m9) and verified, then published into this tree. The
