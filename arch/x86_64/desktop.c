@@ -1485,6 +1485,7 @@ static void pointer_button(unsigned code, bool down) {
     if (down) pointer_buttons |= mask; else pointer_buttons &= ~mask;
     if (!pointer_buttons) { pointer_grab = NULL; pointer_update(); }
 }
+static bool shell_workspace_scroll(int32_t steps);
 static void shell_super_used(void);   /* Super was part of a combination: its release opens nothing */
 static void keyboard_event(unsigned key,int value) {
     if(key>KEY_MAX||value==2)return;
@@ -1531,6 +1532,7 @@ static int input_event(int fd,uint32_t mask,void* data) {
             if(motion_abs_last[axis]>=0){if(axis)motion_dy+=v-motion_abs_last[axis];else motion_dx+=v-motion_abs_last[axis];}motion_abs_last[axis]=v;motion_abs[axis]=v;}}
         /* Wheels: axis_source + axis_discrete (seat v5) before the axis value, as winewayland and toolkits expect. */
         else if(event->type==EV_REL&&(event->code==REL_WHEEL||event->code==REL_HWHEEL)){if(!pointer_motion())pointer_update();struct endpoint* e;bool vertical=event->code==REL_WHEEL;int32_t steps=vertical?-event->value:event->value;
+            if (aurora_mode && steps && shell_workspace_scroll(steps)) continue;
             uint32_t axis=vertical?WL_POINTER_AXIS_VERTICAL_SCROLL:WL_POINTER_AXIS_HORIZONTAL_SCROLL;
             wl_list_for_each(e,&endpoints,link)if(!e->keyboard&&endpoint_for(e,pointer_focus)){bool framed=wl_resource_get_version(e->resource)>=5;
                 if(framed){wl_pointer_send_axis_source(e->resource,WL_POINTER_AXIS_SOURCE_WHEEL);wl_pointer_send_axis_discrete(e->resource,axis,steps);}
@@ -2186,6 +2188,7 @@ static const ui_app_t aurora_apps[]={
     {"Wine Configuration",45,ICON_SETTINGS,NULL},{"Windows Programs",46,ICON_FOLDER,NULL},   /* wine_install.py --only wine */
     {"Network",AURORA_ACTION_NETWORK,ICON_SETTINGS,"Network"},   /* aurora_network.c */
     {"Software",48,ICON_TASKS,NULL},   /* apt front end (sysinstall.py services: /nexus/apps/software.args) */
+    {"Activity Monitor",49,ICON_MONITOR,"Activity Monitor"},
     {"System Settings",UI_ACT_SETTINGS,ICON_SETTINGS,"System Settings"}
 };
 static struct {int action;const char* name;const char* app_id;pid_t pid;} app_commands[]={
@@ -2197,6 +2200,7 @@ static struct {int action;const char* name;const char* app_id;pid_t pid;} app_co
     {44,"x11","org.freedesktop.Xwayland",0},{45,"winecfg","winecfg.exe",0},{46,"wineprograms","explorer.exe",0},
     {AURORA_ACTION_NETWORK,"network","nexus.network",0},
     {48,"software","nexus.software",0},
+    {49,"monitor","nexus.monitor",0},
     {UI_ACT_SETTINGS,"settings","nexus.settings",0},
     {UI_ACT_NOTIFS,"notifications","nexus.notifications",0},   /* the Notification Centre (menu-bar bell) */
     {AURORA_ACTION_CLIPBOARD,"clipboard","nexus.clipboard",0}   /* Super+V: the clipboard history (aurora_clipboard.h) */
@@ -2437,6 +2441,19 @@ static void shell_motion(void){
 }
 static bool super_alone;   /* Super went down and nothing else since: its release opens Launchpad */
 static void shell_super_used(void){super_alone=false;}
+/* One workspace per Super+wheel or horizontal scroll gesture. Coalesce
+ * touchpad bursts and leave scroll events alone during lock, grabs and games. */
+static bool shell_workspace_scroll(int32_t steps){
+    static uint32_t last;
+    if ((!key_held(KEY_LEFTMETA) && !key_held(KEY_RIGHTMETA)) || pointer_buttons || moving ||
+        popup_grab || shell_overlay() || aurora_lock_active() || game_keys()) return false;
+    shell_super_used();
+    uint32_t now=milliseconds();
+    bool burst=last && now-last<160;
+    last=now;
+    if (!burst) aurora_host_set_workspace(aurora_host_workspace()+(steps>0?1:-1));
+    return true;
+}
 static bool shell_key(unsigned key,int value){
     if(aurora_power_key(key,value))return true;   /* power/sleep keys, Ctrl+Alt+Del, the power dialog */
     unsigned mask=1U<<(key%8);shell_canvas();

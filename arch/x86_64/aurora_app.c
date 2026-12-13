@@ -162,6 +162,8 @@ static void deliver_key(uint32_t code){
     if(sym==XKB_KEY_Up)key=(char)0x80;else if(sym==XKB_KEY_Down)key=(char)0x81;
     else if(sym==XKB_KEY_Left)key=(char)0x82;else if(sym==XKB_KEY_Right)key=(char)0x83;
     else if(sym==XKB_KEY_Home)key=(char)0x84;else if(sym==XKB_KEY_End)key=(char)0x85;
+    else if(sym==XKB_KEY_F2&&!strcmp(app,"files"))key=(char)0x86;
+    else if(sym==XKB_KEY_Escape)key=27;
     else if(sym==XKB_KEY_Delete)key=127;else if(sym==XKB_KEY_Return||sym==XKB_KEY_KP_Enter)key='\n';
     else if(sym==XKB_KEY_BackSpace)key='\b';else if(sym==XKB_KEY_Page_Up){aurora_extra_scroll(-10);redraw=true;return;}
     else if(sym==XKB_KEY_Page_Down){aurora_extra_scroll(10);redraw=true;return;}
@@ -223,14 +225,16 @@ static void surface_leave(void *d,struct wl_surface *s,struct wl_output *o){(voi
 static const struct wl_surface_listener surface_listener={.enter=surface_enter,.leave=surface_leave};
 static const struct wl_registry_listener registry_listener={global,global_remove};
 bool settings_request(const char* request,char* reply,size_t size);   /* aurora_settings.c: the control socket */
+#include "aurora_isolate.h"
 int main(int argc,char **argv){
+    if(argc>=2&&!strcmp(argv[1],"isolate"))return isolate_run(argv+2);
     if(argc>=3&&!strcmp(argv[1],"ctl")){   /* aurora-app ctl COMMAND [ARGS]: one control-socket line (aurora_control.h), e.g. lock, prepare-sleep */
         char request[512]="",reply[8192];for(int i=2;i<argc;i++){if(strlen(request)+strlen(argv[i])+2>=sizeof(request))return 2;strcat(request,argv[i]);strcat(request,i+1<argc?" ":"\n");}
         bool ok=settings_request(request,reply,sizeof(reply));fputs(reply,ok?stdout:stderr);if(reply[0]&&reply[strlen(reply)-1]!='\n')fputc('\n',ok?stdout:stderr);
         printf("[64] AURORA CTL %s -> %s\n",argv[2],ok?"OK":"ERROR");return ok?0:1;
     }
     if(argc>=3&&!strcmp(argv[1],"network")&&!strcmp(argv[2],"--wifi"))return aurora_wifi_cli(argc-3,argv+3);   /* Wi-Fi without the window */
-    if(argc<2||(argc>3&&strcmp(argv[1],"authenticate"))){fprintf(stderr,"Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal [PATH]\n");return 2;}
+    if(argc<2||(argc>3&&strcmp(argv[1],"authenticate"))){fprintf(stderr,"Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor [PATH]\n");return 2;}
     app=argv[1];system_ticks=(uint32_t)(milliseconds()*1193182/65536000);
     if(!strcmp(app,"network")&&argc==3&&!strcmp(argv[2],"--apply"))return aurora_network_apply();   /* boot step, no window */
     {FILE* a11y=fopen("/home/nexus/.aurora/a11y.conf","re");char line[64];if(a11y){while(fgets(line,sizeof(line),a11y))if(!strcmp(line,"larger_text=1\n"))ui_set_text_scale(125);fclose(a11y);}}   /* Larger text (aurora_a11y.h) */

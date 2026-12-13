@@ -1,0 +1,59 @@
+/* Read only the header when deciding how Files should open an item. */
+#ifndef AURORA_FILE_TYPES_H
+#define AURORA_FILE_TYPES_H
+#include "aurora_file_ops.h"
+enum file_type { FILE_OTHER, FILE_DIR, FILE_ZIP, FILE_RAR, FILE_DEB, FILE_WIN,
+                 FILE_NATIVE, FILE_ELF, FILE_BINARY, FILE_LINK, FILE_SPECIAL };
+static enum file_type file_header(const unsigned char *b,size_t n) {
+    if (n>=4 && !memcmp(b,"\177ELF",4)) {
+        if (n>=64 && b[4]==2 && b[5]==1 && b[6]==1 && (b[16]==2 || b[16]==3) &&
+            !b[17] && b[18]==62 && !b[19] && b[52]==64 && !b[53]) {
+            /* Shared objects can also be ET_DYN. Require an entry point. */
+            for (int i=24;i<32;i++) if (b[i]) return FILE_NATIVE;
+        }
+        return FILE_ELF;
+    }
+    if (n>=4 && (!memcmp(b,"PK\003\004",4) || !memcmp(b,"PK\005\006",4))) return FILE_ZIP;
+    if (n>=7 && !memcmp(b,"Rar!\x1a\x07",6)) return FILE_RAR;
+    if (n>=21 && !memcmp(b,"!<arch>\ndebian-binary",21)) return FILE_DEB;
+    if (n>=2 && b[0]=='M' && b[1]=='Z') return FILE_WIN;
+    return memchr(b,0,n)?FILE_BINARY:FILE_OTHER;
+}
+static enum file_type file_type_of(const char *full,const struct stat *st) {
+    if (S_ISDIR(st->st_mode)) return FILE_DIR;
+    if (S_ISLNK(st->st_mode)) return FILE_LINK;
+    if (!S_ISREG(st->st_mode)) return FILE_SPECIAL;
+    int fd=open(full,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    if (fd<0) return FILE_SPECIAL;
+    unsigned char data[512];
+    ssize_t n=read(fd,data,sizeof(data));
+    close(fd);
+    return n<0?FILE_SPECIAL:file_header(data,(size_t)n);
+}
+static void file_details(char *out,size_t size,const char *full) {
+    static const char *labels[]={
+        "File", "Folder", "ZIP archive", "RAR archive", "Debian package",
+        "MZ executable", "ELF x86-64 program", "Other ELF or library",
+        "Binary data", "Symbolic link", "Special or unreadable item"
+    };
+    struct stat st;
+    if (lstat(full,&st)) { snprintf(out,size,"Cannot inspect: %.64s",strerror(errno)); return; }
+    snprintf(out,size,"%s   %lld bytes   mode %03o",labels[file_type_of(full,&st)],
+             (long long)st.st_size,(unsigned)(st.st_mode&0777));
+}
+/* Prepare a single literal argv[0] for the native command parser. The user
+ * must still press Enter before any executable starts. */
+static int file_command(char *out,size_t size,const char *full) {
+    if (!full || *full!='/' || size<4) return af_fail(EINVAL);
+    size_t n=0;
+    out[n++]='"';
+    for (const unsigned char *p=(const unsigned char *)full;*p;p++) {
+        if (*p<32 || *p==127) return af_fail(EINVAL);
+        if (n+4>size) return af_fail(ENAMETOOLONG);
+        if (*p=='"' || *p=='\\') out[n++]='\\';
+        out[n++]=(char)*p;
+    }
+    out[n++]='"';out[n]=0;
+    return 0;
+}
+#endif

@@ -34,6 +34,33 @@ static int test_rename(const char *from,const char *to){if(fail_rename){failed_r
 #undef fork
 #undef execl
 
+#include "aurora_files_test.h"
+#include "aurora_archive_test.h"
+static void namespace_test(void){
+    struct stat net,ipc;
+    assert(!stat("/proc/self/ns/net",&net)&&!stat("/proc/self/ns/ipc",&ipc));
+    pid_t pid=fork();
+    assert(pid>=0);
+    if (!pid) {
+        if (!getuid()) assert(!setgid(1000)&&!setuid(1000));
+        if (isolate_enter()) {perror("isolate_enter");_exit(1);}
+        struct stat now;
+        assert(!stat("/proc/self/ns/net",&now)&&net.st_ino!=now.st_ino);
+        assert(!stat("/proc/self/ns/ipc",&now)&&ipc.st_ino!=now.st_ino);
+        assert(prctl(PR_GET_NO_NEW_PRIVS,0,0,0,0)==1);
+        struct __user_cap_header_struct header={_LINUX_CAPABILITY_VERSION_3,0};
+        struct __user_cap_data_struct caps[2];
+        assert(!syscall(SYS_capget,&header,caps));
+        for (int i=0;i<2;i++) assert(!caps[i].effective&&!caps[i].permitted);
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid&&WIFEXITED(status)&&WEXITSTATUS(status)==0);
+    struct stat now;
+    assert(!stat("/proc/self/ns/net",&now)&&net.st_ino==now.st_ino);
+    assert(!stat("/proc/self/ns/ipc",&now)&&ipc.st_ino==now.st_ino);
+    puts("[64] AURORA NAMESPACE TEST PASSED");
+}
 static void expect_file(const char *expected){
     int fd=open(path,O_RDONLY);assert(fd>=0);char bytes[4096];ssize_t n=read(fd,bytes,sizeof(bytes));assert(n==(ssize_t)strlen(expected));assert(!memcmp(bytes,expected,(size_t)n));assert(!close(fd));
     char folder[PATH_MAX];strcpy(folder,path);*strrchr(folder,'/')=0;DIR *dir=opendir(folder);assert(dir);struct dirent *entry;while((entry=readdir(dir)))assert(!strstr(entry->d_name,".aurora-"));assert(!closedir(dir));
@@ -65,5 +92,8 @@ int main(void){
     length=cursor=0;notes_load();assert(!load_failed&&length==5&&!memcmp(text,"short",5));
     int fd=open(path,O_WRONLY|O_TRUNC);assert(fd>=0&&write(fd,"external",8)==8&&!close(fd));edit("must not overwrite");assert(!notes_save());expect_file("external");
     assert(!unlink(path));package_dispatch(folder,"HELLO.DEB");package_dispatch(folder,"hello_mixed.DeB");package_dispatch(folder,"hello_long.deb");
+    namespace_test();
+    file_tests(folder);
+    archive_tests(folder);
     assert(!rmdir(folder));free(text);text=NULL;puts("[64] AURORA BACKEND TEST PASSED: parser, save, reload, truncate, ENOSPC, sync, rename, external change, package case dispatch");return 0;
 }
