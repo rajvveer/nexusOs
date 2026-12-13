@@ -68,14 +68,17 @@ def project_files(source):
 
 def add_tools(parser):
     parser.add_argument('--rootfs', metavar='TAR_OR_BUSYBOX', help='stage a trusted Docker export/save or the pinned BusyBox example')
+    parser.add_argument('--voice', action='store_true', help='include the offline English speech recognizer')
     parser.add_argument('--cloud', action='store_true', help='add the cloud provider client')
 
 
-def tool_files(rootfs=None, cloud=False):
+def tool_files(rootfs=None, cloud=False, voice=False):
     files = {}
     if rootfs:
         engine = module('rootfs_engine', HERE / 'nexus_engine.py')
         files.update(module('rootfs_import', HERE / 'nexus_rootfs.py').files(rootfs, engine))
+    if voice:
+        files.update(module('voice', HERE / 'nexus_voice.py').files())
     if cloud:
         files.update(module('cloud_provider', HERE / 'nexus_cloud.py').files())
         files['usr/bin/nexus-cloud'] = b'#!/bin/sh\nexec /bin/aurora-app cloud "$@"\n'
@@ -159,7 +162,7 @@ def main(build, argv):
         env.pop('QEMU_SDL_HIDDEN', None)
         with contextlib.ExitStack() as sessions, tempfile.TemporaryDirectory(prefix='nexus-preview-') as work:
             overlay = Path(work) / 'preview.qcow2'
-            runtime = tool_files(options.rootfs, options.cloud)
+            runtime = tool_files(options.rootfs, options.cloud, options.voice)
             if options.plugins:
                 runtime.update(module('docker_plugins', HERE / 'nexus_engine.py').plugin_files())
             if options.rar:

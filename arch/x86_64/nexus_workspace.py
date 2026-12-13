@@ -99,7 +99,7 @@ class Store:
             final.rename(target)
         print('Created', name, 'in', target)
 
-    def create(self, name, disk, rar=False, runtime=None, rootfs=None, cloud=False, size_gib=None):
+    def create(self, name, disk, rar=False, runtime=None, rootfs=None, cloud=False, size_gib=None, voice=False):
         disk = disk.resolve(strict=True)
         source = self.build.OUT if runtime is None else runtime.resolve(strict=True)
         artifacts = [source / file for file in ('nexus64.img', 'desktop.elf', 'aurora_app.elf')]
@@ -112,7 +112,7 @@ class Store:
                 raise ValueError('Runtime files do not match the supplied checksums')
         with self.publish(name, artifacts[0]) as (work, dest):
             extra = module('rar_runtime').files() if rar else {}
-            extra.update(self.preview.tool_files(rootfs, cloud))
+            extra.update(self.preview.tool_files(rootfs, cloud, voice))
             overlay = work / 'aurora.qcow2'
             before = disk.stat()
             base = disk
@@ -285,7 +285,7 @@ def main(build, argv):
             if args.action == 'create' or (args.action == 'start' and not os.path.lexists(store.root / label(args.name))):
                 if args.build:
                     module('aurora').build()
-                store.create(args.name, args.disk, args.rar, args.runtime, args.rootfs, args.cloud, args.size_gib)
+                store.create(args.name, args.disk, args.rar, args.runtime, args.rootfs, args.cloud, args.size_gib, args.voice)
                 if args.action == 'create':
                     return 0
             with store.use(args.name) as (disk, kernel):

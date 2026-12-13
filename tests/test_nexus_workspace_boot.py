@@ -14,7 +14,7 @@ import nexus_workspace
 import qmp_local
 
 
-def boot_once(work, store, name, expected=None, save=None, screenshot=None, tools=False):
+def boot_once(work, store, name, expected=None, save=None, screenshot=None, tools=False, voice=False):
     work.mkdir()
     with store.use(name) as (disk, kernel):
         store.begin_boot(disk)
@@ -96,7 +96,10 @@ def boot_once(work, store, name, expected=None, save=None, screenshot=None, tool
                         wait('AURORA PTY OPEN')
                         time.sleep(1.5)
                         # The pipeline verifies BusyBox actually ran in the new PID namespace.
-                        enter('nexus-run /bin/busybox sh -c \'echo $$\' | grep -x 1 && nexus-cloud help')
+                        check = 'nexus-run /bin/busybox sh -c \'echo $$\' | grep -x 1 && nexus-cloud help'
+                        if voice:
+                            check += " && nexus-voice --ask 'what is seven times six' | grep 42"
+                        enter(check)
                         enter('exit')
                         wait('AURORA PTY CLOSED status=0')
                         close()
@@ -134,14 +137,14 @@ def boot_once(work, store, name, expected=None, save=None, screenshot=None, tool
         store.img('check', '-q', '-f', 'qcow2', disk)
 
 
-def exercise(work, disk, screenshot, runtime, tools, size_gib=None):
+def exercise(work, disk, screenshot, runtime, tools, size_gib=None, voice=False):
     nexus_paths.refuse_user_disk(disk)
     before = disk.stat()
     store = nexus_workspace.Store(build, work / 'workspaces')
-    store.create('daily', disk, runtime=runtime, rootfs='busybox' if tools else None, rar=tools, cloud=tools, size_gib=size_gib)
+    store.create('daily', disk, runtime=runtime, rootfs='busybox' if tools else None, rar=tools, cloud=tools, size_gib=size_gib, voice=voice)
     with store.use('daily') as (live, kernel):
         assert store.inspect(live)['virtual-size'] == max(before.st_size, (size_gib or 0) << 30)
-    boot_once(work / 'first', store, 'daily', save='aurora', screenshot=screenshot, tools=tools)
+    boot_once(work / 'first', store, 'daily', save='aurora', screenshot=screenshot, tools=tools, voice=voice)
     with store.use('daily') as (live, kernel):
         store.checkpoint(live, 'saved')
     boot_once(work / 'second', store, 'daily', expected='aurora', save='changed')
@@ -159,9 +162,10 @@ if __name__ == '__main__':
     parser.add_argument('--disk', type=Path, required=True, help='disposable FAT32 desktop copy')
     parser.add_argument('--screenshot', type=Path, help='optional new PNG file for the Home screen')
     parser.add_argument('--size-gib', type=int, help='minimum virtual disk capacity to verify')
+    parser.add_argument('--voice', action='store_true', help='include the offline voice assistant check with --tools')
     parser.add_argument('--tools', action='store_true', help='include RAR, BusyBox namespace, Spotlight and cloud checks')
     parser.add_argument('--runtime', type=Path, help='optional prebuilt kernel and Aurora directory')
     parser.add_argument('--temp-dir', type=Path, help='directory with room for two guest disks')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='home-test-', dir=args.temp_dir) as temp:
-        exercise(Path(temp), args.disk.resolve(strict=True), args.screenshot, args.runtime, args.tools, args.size_gib)
+        exercise(Path(temp), args.disk.resolve(strict=True), args.screenshot, args.runtime, args.tools, args.size_gib, args.voice)
