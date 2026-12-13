@@ -183,6 +183,69 @@ static unsigned clear_commands(uint32_t* c, uint32_t surface, uint32_t res, floa
     return n;
 }
 
+/* Raw virgl 3D pipeline. The two shaders run on the render node, and only
+ * the completed image comes back to the CPU. The framebuffer is already bound. */
+static unsigned shader_words(uint32_t* dst, unsigned handle, unsigned stage, const char* tgsi) {
+    unsigned bytes = (unsigned)strlen(tgsi) + 1, words = (bytes + 3) / 4;
+    dst[0] = CMD0(CCMD_CREATE_OBJECT, 4, words + 5);
+    dst[1] = handle;
+    dst[2] = stage;
+    dst[3] = bytes;
+    dst[4] = 128; /* token capacity */
+    dst[5] = 0;
+    memcpy(dst + 6, tgsi, bytes);
+    dst[6 + words] = CMD0(31, 0, 2); /* BIND_SHADER */
+    dst[7 + words] = handle;
+    dst[8 + words] = stage;
+    return 9 + words;
+}
+static void triangle(int fd, uint32_t target, const uint32_t* pixels) {
+    static const char vs[] = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nMOV OUT[0], IN[0]\nEND\n";
+    static const char fs[] = "FRAG\nDCL OUT[0], COLOR\nIMM[0] FLT32 {0.0, 1.0, 0.0, 1.0}\nMOV OUT[0], IMM[0]\nEND\n";
+    static const float xyz_w[3][4] = {{-.75f,-.75f,.25f,1}, {.75f,-.75f,.5f,1}, {0,.75f,.75f,1}};
+    struct virtgpu_resource_create v = {.target=0, .format=64, .bind=16, .width=sizeof(xyz_w),
+        .height=1, .depth=1, .array_size=1, .size=W*H*4};
+    CHECK(!drm_ioctl(fd, VIRTGPU_RESOURCE_CREATE, &v), "vertex buffer creation");
+    if (!v.bo_handle) return;
+    uint32_t* vertices = map_bo(fd, v.bo_handle);
+    CHECK(vertices, "map vertices");
+    if (vertices) {
+        memcpy(vertices, xyz_w, sizeof(xyz_w));
+        struct virtgpu_transfer upload = {.bo_handle=v.bo_handle, .box={0,0,0,sizeof(xyz_w),1,1}};
+        CHECK(!drm_ioctl(fd, VIRTGPU_TO_HOST, &upload), "transfer vertices");
+        munmap(vertices, W*H*4);
+    }
+    const uint32_t state[] = {
+        CMD0(1,1,11), 10,0,0,15U<<27,0,0,0,0,0,0,0, CMD0(2,1,1),10, /* RGBA write mask */
+        CMD0(1,2,9), 11,0x20000002,0x3f800000,0,0,0x3f800000,0,0,0, CMD0(2,2,1),11,
+        CMD0(1,3,5), 12,0,0,0,0, CMD0(2,3,1),12, /* no depth/stencil */
+        CMD0(1,5,5), 13,0,0,0,31, CMD0(2,5,1),13, /* four floats per vertex */
+        CMD0(6,0,3), 16,0,v.res_handle,
+        CMD0(4,0,7), 0,0x42000000,0x42000000,0x3f000000,0x42000000,0x42000000,0x3f000000,
+    };
+    const uint32_t draw[] = {CMD0(8,0,12), 0,3,4,0,1,0,0,0,0,0,2,0};
+    uint32_t cmd[256] = {0}, bos[] = {target, v.bo_handle};
+    _Static_assert(sizeof(state)+sizeof(draw)+sizeof(vs)+sizeof(fs)+80 <= sizeof(cmd), "triangle capacity");
+    memcpy(cmd, state, sizeof(state));
+    unsigned count = sizeof(state)/4;
+    count += shader_words(cmd + count, 14, 0, vs);
+    count += shader_words(cmd + count, 15, 1, fs);
+    memcpy(cmd + count, draw, sizeof(draw));
+    CHECK(!submit(fd, cmd, count + sizeof(draw)/4, bos, 2, -1, NULL), "submit triangle");
+    CHECK(!transfer(fd, target, false) && !wait_bo(fd, target, false), "triangle readback");
+    unsigned green = 0, background = 0;
+    for (unsigned i = 0; pixels && i < W*H; i++) {
+        green += pixel_near(pixels[i], 0xff00ff00);
+        background += pixel_near(pixels[i], 0xff4080bf);
+    }
+    CHECK(green >= 1100 && green <= 1200 && green + background == W*H &&
+          pixel_near(pixels[32*W+32], 0xff00ff00) && pixel_near(pixels[0], 0xff4080bf),
+          "triangle coverage green=%u background=%u", green, background);
+    struct drm_gem_close close_v = {v.bo_handle, 0};
+    CHECK(!drm_ioctl(fd, DRM_GEM_CLOSE, &close_v), "close vertex buffer");
+    if (!failures) pass("virgl 3D triangle, vertex and fragment shaders, verified pixel coverage");
+}
+
 static double now_us(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec / 1e3; }
 /* Round-trip latency of the paths Chrome's frames take: a fenced submit waited through its sync_file,
    and a readback (TRANSFER_FROM_HOST + WAIT) as Aurora does per committed frame. */
@@ -244,6 +307,8 @@ static void render(void) {
     for (unsigned i = 0; pixels && i < W * H; i++) if (!pixel_near(pixels[i], 0xFF4080BF)) { cleared = false; printf("[64] GPU pixel %u = %08x\n", i, pixels[i]); break; }
     CHECK(cleared, "host-rendered clear color in guest memory");
     if (!failures) pass("virgl clear rendered on the host GPU and read back (RESOURCE_CREATE, EXECBUFFER, TRANSFER_FROM_HOST, WAIT)");
+
+    if (!failures) triangle(fd, a, pixels);
 
     /* Upload a pattern, copy it on the GPU into a second texture, read that back. */
     uint32_t res_b = 0, b = resource(fd, &res_b, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW);

@@ -16,6 +16,7 @@
 #include "pcidev.h"
 #include "netdrv.h"
 #include "mt7922dma.h"
+#include "gpu_memory.h"
 #include "usb.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -191,6 +192,12 @@ static void driver_status(struct out* o, const pci_device_t* p) {
     if (p->class_code == 0x03) {
         if (p->vendor_id == 0x10DE && p->device_id == 0x2F04) s(o,"GeForce RTX 5070: ");
         if (p->vendor_id == 0x1002 && p->device_id == 0x13C0) s(o,"AMD Radeon integrated graphics: ");
+        const struct gpu_adapter* a = gpu_adapter_find(p->vendor_id, p->device_id);
+        if (a && a->size) {
+            s(o,"BAR"); d(o,a->bar); s(o," CPU window MiB "); d(o,(uint32_t)(a->size >> 20));
+            s(o,a->scanout ? ", boot scanout reserved" : ", no confirmed scanout");
+            s(o,", no vendor 3D"); return;
+        }
         s(o, p->vendor_id == 0x1AF4 ? "virtio-gpu (2D/virgl/Venus) + firmware framebuffer" : "firmware framebuffer only (GOP/VBE): no native GPU driver, no 3D"); return;
     }
     if (p->class_code == 0x04 && p->subclass == 3) { s(o, same(p, hda_pci()) ? "hda: driving the PCM" : "hda: probed, not chosen (see HDA log lines)"); return; }

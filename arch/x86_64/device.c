@@ -2,6 +2,7 @@
 #include "native.h"
 #include "../../kernel/string.h"
 #include "gpu.h"
+#include "gpu_memory.h"
 #include "hwnode.h"
 #include "sound_hw.h"
 
@@ -150,7 +151,7 @@ int device_ioctl(unsigned device, uint64_t command, uint64_t argument, struct in
     if (device != FRAMEBUFFER) return -25;
     const struct framebuffer_info* fb = framebuffer_get(); if (!fb) return -19;
     if (command == 0x4602) {
-        struct fb_fixed info = {0}; strcpy(info.id, "Nexus VBE");
+        struct fb_fixed info = {0}; strcpy(info.id, gpu_framebuffer_id());
         info.memory = fb->physical; info.size = fb->size; info.visual = 2; info.stride = fb->stride;
         if (!accessible(argument, sizeof(info), true)) return -14;
         return copy_to_user((void*)argument, &info, sizeof(info)) ? -14 : 0;
