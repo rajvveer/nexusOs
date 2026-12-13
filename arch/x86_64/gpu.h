@@ -74,6 +74,11 @@ int drm_open(unsigned node, uint64_t flags, struct input_reader* reader);
 void drm_close(unsigned node, struct input_reader* reader);
 int drm_ioctl(unsigned node, uint64_t command, uint64_t argument, struct input_reader* reader, uint64_t flags);
 struct memory_file* drm_mapping(unsigned node, uint64_t* offset, uint64_t length, struct input_reader* reader);
+/* A mappable host blob (no guest pages): the guest-physical device pages behind [offset, offset + length), how the host
+ * wants them cached (VIRTIO_GPU_MAP_CACHE_*) and a token for drm_blob_map_retain/release (one per mapping area). */
+bool drm_blob_mapping(unsigned node, uint64_t offset, uint64_t length, struct input_reader* reader, uint64_t* physical, unsigned* cache, uint32_t* token);
+void drm_blob_map_retain(uint32_t token);
+void drm_blob_map_release(uint32_t token);
 uint32_t drm_ready(unsigned node, const struct input_reader* reader);
 void* drm_event_source(unsigned node, const struct input_reader* reader);
 void drm_stat(unsigned node, const struct input_reader* reader, struct linux_stat* stat);
