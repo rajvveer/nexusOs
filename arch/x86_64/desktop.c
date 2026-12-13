@@ -2221,6 +2221,8 @@ static const ui_app_t aurora_apps[]={
     {"Network",AURORA_ACTION_NETWORK,ICON_SETTINGS,"Network"},   /* aurora_network.c */
     {"Software",48,ICON_TASKS,NULL},   /* apt front end (sysinstall.py services: /nexus/apps/software.args) */
     {"Activity Monitor",49,ICON_MONITOR,"Activity Monitor"},
+    {"Photos",60,ICON_PHOTOS,"Photos"},
+    {"Nexus Home",61,ICON_NEXUS_HOME,"Nexus Home"},
     {"System Settings",UI_ACT_SETTINGS,ICON_SETTINGS,"System Settings"}
 };
 static struct {int action;const char* name;const char* app_id;pid_t pid;} app_commands[]={
@@ -2233,6 +2235,7 @@ static struct {int action;const char* name;const char* app_id;pid_t pid;} app_co
     {AURORA_ACTION_NETWORK,"network","nexus.network",0},
     {48,"software","nexus.software",0},
     {49,"monitor","nexus.monitor",0},
+    {60,"photos","nexus.photos",0},{61,"home","nexus.home",0},
     {UI_ACT_SETTINGS,"settings","nexus.settings",0},
     {UI_ACT_NOTIFS,"notifications","nexus.notifications",0},   /* the Notification Centre (menu-bar bell) */
     {AURORA_ACTION_CLIPBOARD,"clipboard","nexus.clipboard",0}   /* Super+V: the clipboard history (aurora_clipboard.h) */

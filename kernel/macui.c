@@ -1037,6 +1037,22 @@ void ui_icon(int icon, int x, int y, int s) {
             ui_circle(x + c + icos(a) * P(19) / 4096, y + c + isin(a) * P(19) / 4096, P(15), pc[k], 190);
         }
         break; }
+    case ICON_PHOTOS:
+        squircle(x, y, s, 0x77ccff, 0x4654be);
+        ui_circle(x + P(67), y + P(30), P(13), 0xffdd8c, 255);
+        ui_line(x + P(15), y + P(71), x + P(38), y + P(41), P(11)+1, 0xf4fcff, 255);
+        ui_line(x + P(38), y + P(41), x + P(65), y + P(74), P(11)+1, 0xf4fcff, 255);
+        ui_line(x + P(48), y + P(74), x + P(70), y + P(53), P(10)+1, 0x88eccc, 255);
+        ui_line(x + P(70), y + P(53), x + P(85), y + P(71), P(10)+1, 0x88eccc, 255);
+        break;
+    case ICON_NEXUS_HOME:
+        squircle(x, y, s, 0xae92ff, 0x5344a4);
+        ui_rrect(x+P(26), y+P(41), P(48), P(40), P(6), 0xf8f4ff, 255);
+        ui_line(x+P(18), y+P(47), x+c, y+P(19), P(11)+1, 0xf8f4ff, 255);
+        ui_line(x+c, y+P(19), x+P(82), y+P(47), P(11)+1, 0xf8f4ff, 255);
+        ui_circle(x+c, y+P(42), P(12), 0xf8f4ff, 255);
+        ui_rrect(x+P(43), y+P(56), P(14), P(26), P(3), 0x6955b7, 255);
+        break;
     case ICON_APPEARANCE:
         squircle(x, y, s, UI_RGB(64, 70, 96), UI_RGB(26, 28, 44));
         ui_circle(x + c, y + c, P(28), UI_RGB(250, 250, 252), 255);

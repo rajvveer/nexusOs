@@ -167,7 +167,25 @@ static void deliver_key(uint32_t code){
     else if(sym==XKB_KEY_Delete)key=127;else if(sym==XKB_KEY_Return||sym==XKB_KEY_KP_Enter)key='\n';
     else if(sym==XKB_KEY_BackSpace)key='\b';else if(sym==XKB_KEY_Page_Up){aurora_extra_scroll(-10);redraw=true;return;}
     else if(sym==XKB_KEY_Page_Down){aurora_extra_scroll(10);redraw=true;return;}
-    else{uint32_t ch=xkb_state_key_get_utf32(key_state,code+8);if(ch&&ch<128)key=(char)ch;}
+    else{uint32_t ch=xkb_state_key_get_utf32(key_state,code+8);if(ch&&ch<128)key=(char)ch;
+        else if(ch>=160 && !strcmp(app,"notes")){
+            char utf8[8];
+            int size=xkb_state_key_get_utf8(key_state,code+8,utf8,sizeof(utf8));
+            if(size>0&&size<(int)sizeof(utf8)){aurora_notes_input(utf8);redraw=true;}
+            return;
+        }
+    }
+    if(key && !strcmp(app,"notes")){
+        bool shift=xkb_state_mod_name_is_active(key_state,XKB_MOD_NAME_SHIFT,XKB_STATE_MODS_EFFECTIVE)>0;
+        bool ctrl=xkb_state_mod_name_is_active(key_state,XKB_MOD_NAME_CTRL,XKB_STATE_MODS_EFFECTIVE)>0;
+        if((unsigned char)key>=0x80 && (unsigned char)key<=0x85)
+            key=(char)((unsigned char)key|(shift?0x10:0)|(ctrl?0x20:0));
+        else if(ctrl && shift && key==26)key=25;
+    }
+    if(key && !strcmp(app,"files") && xkb_state_mod_name_is_active(key_state,XKB_MOD_NAME_ALT,XKB_STATE_MODS_EFFECTIVE)>0){
+        if(sym==XKB_KEY_Home)key=(char)0x87;
+        if(sym==XKB_KEY_Up)key=8;
+    }
     if(key)window_send_key(key);
 }
 static void key_event(void *d,struct wl_keyboard *k,uint32_t serial,uint32_t time,uint32_t code,uint32_t state){
@@ -236,7 +254,7 @@ int main(int argc,char **argv){
         printf("[64] AURORA CTL %s -> %s\n",argv[2],ok?"OK":"ERROR");return ok?0:1;
     }
     if(argc>=3&&!strcmp(argv[1],"network")&&!strcmp(argv[2],"--wifi"))return aurora_wifi_cli(argc-3,argv+3);   /* Wi-Fi without the window */
-    if(argc<2||(argc>3&&strcmp(argv[1],"authenticate"))){fprintf(stderr,"Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor [PATH]\n");return 2;}
+    if(argc<2||(argc>3&&strcmp(argv[1],"authenticate"))){fprintf(stderr,"Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home [PATH]\n");return 2;}
     app=argv[1];system_ticks=(uint32_t)(milliseconds()*1193182/65536000);
     if(!strcmp(app,"network")&&argc==3&&!strcmp(argv[2],"--apply"))return aurora_network_apply();   /* boot step, no window */
     {FILE* a11y=fopen("/home/nexus/.aurora/a11y.conf","re");char line[64];if(a11y){while(fgets(line,sizeof(line),a11y))if(!strcmp(line,"larger_text=1\n"))ui_set_text_scale(125);fclose(a11y);}}   /* Larger text (aurora_a11y.h) */

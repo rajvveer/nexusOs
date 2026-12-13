@@ -3,8 +3,15 @@
 #define AURORA_FILE_TYPES_H
 #include "aurora_file_ops.h"
 enum file_type { FILE_OTHER, FILE_DIR, FILE_ZIP, FILE_RAR, FILE_DEB, FILE_WIN,
-                 FILE_NATIVE, FILE_ELF, FILE_BINARY, FILE_LINK, FILE_SPECIAL };
+                 FILE_NATIVE, FILE_ELF, FILE_BINARY, FILE_LINK, FILE_SPECIAL, FILE_IMAGE };
+static inline const char *photo_format(const unsigned char *b,size_t n) {
+    if (n>=8 && !memcmp(b,"\x89PNG\r\n\x1a\n",8)) return "PNG";
+    if (n>=3 && b[0]==255 && b[1]==216 && b[2]==255) return "JPEG";
+    if (n>=18 && b[0]=='B' && b[1]=='M' && !b[6] && !b[7] && !b[8] && !b[9]) return "BMP";
+    return NULL;
+}
 static enum file_type file_header(const unsigned char *b,size_t n) {
+    if (photo_format(b,n)) return FILE_IMAGE;
     if (n>=4 && !memcmp(b,"\177ELF",4)) {
         if (n>=64 && b[4]==2 && b[5]==1 && b[6]==1 && (b[16]==2 || b[16]==3) &&
             !b[17] && b[18]==62 && !b[19] && b[52]==64 && !b[53]) {
@@ -30,11 +37,11 @@ static enum file_type file_type_of(const char *full,const struct stat *st) {
     close(fd);
     return n<0?FILE_SPECIAL:file_header(data,(size_t)n);
 }
-static void file_details(char *out,size_t size,const char *full) {
+static inline void file_details(char *out,size_t size,const char *full) {
     static const char *labels[]={
         "File", "Folder", "ZIP archive", "RAR archive", "Debian package",
         "MZ executable", "ELF x86-64 program", "Other ELF or library",
-        "Binary data", "Symbolic link", "Special or unreadable item"
+        "Binary data", "Symbolic link", "Special or unreadable item", "Photo"
     };
     struct stat st;
     if (lstat(full,&st)) { snprintf(out,size,"Cannot inspect: %.64s",strerror(errno)); return; }
@@ -43,7 +50,7 @@ static void file_details(char *out,size_t size,const char *full) {
 }
 /* Prepare a single literal argv[0] for the native command parser. The user
  * must still press Enter before any executable starts. */
-static int file_command(char *out,size_t size,const char *full) {
+static inline int file_command(char *out,size_t size,const char *full) {
     if (!full || *full!='/' || size<4) return af_fail(EINVAL);
     size_t n=0;
     out[n++]='"';

@@ -115,7 +115,7 @@ def main(build, argv):
     parser.add_argument('--rar', action='store_true', help='stage the pinned RAR runtime')
     parser.add_argument('--network', action='store_true', help='enable QEMU user networking')
     parser.add_argument('--project', type=Path, help='copy a trusted local project or app into the session')
-    parser.add_argument('--open', choices=('files', 'shell', 'monitor', 'terminal'))
+    parser.add_argument('--open', choices=('files', 'shell', 'monitor', 'terminal', 'photos', 'home', 'notes'))
     parser.add_argument('--check', action='store_true', help='stage and check the disk without starting the VM')
     options = parser.parse_args(argv)
     if options.memory and not 1024 <= options.memory <= 16384:
@@ -124,8 +124,8 @@ def main(build, argv):
         parser.error('--plugins requires --engine or --docker')
     if options.engine and (not options.network or options.docker or options.check):
         parser.error('Use --engine with --network and without --docker or --check')
-    if options.project and options.open == 'monitor':
-        parser.error('Select files, terminal or shell to open a project')
+    if options.project and options.open in ('monitor', 'home', 'notes'):
+        parser.error('Select files, photos, terminal or shell to open a project')
     try:
         disk = options.disk.resolve(strict=True)
         if options.build:

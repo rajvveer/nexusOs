@@ -138,7 +138,7 @@ def venus_qemu():
     return Path(value), environment
 
 
-def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=False, *, network=True, root_format="raw"):
+def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=False, *, network=True, root_format="raw", boot_image=None):
     # Default: a modern PC (q35, NVMe root, e1000e, USB keyboard + tablet on xHCI). legacy: pc, IDE, RTL8139, PS/2.
     # vulkan: virgl as with gpu, and Venus - host memory blobs in a host-visible region for Vulkan's buffers.
     gpu = gpu or vulkan
@@ -148,7 +148,8 @@ def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=Fa
         boot = ['-bios', ovmf_unified(), '-drive', f'if=none,id=esp,format=raw,snapshot=on,file={OUT / "nexus64-uefi.img"}',
                 '-device', 'ide-hd,drive=esp,bus=ide.1,unit=0,bootindex=0' if legacy else 'ide-hd,drive=esp,bus=ide.2,bootindex=0']
     else:
-        boot = ['-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on', '-boot', 'a']
+        boot_path = str(boot_image or OUT / 'nexus64.img').replace(',', ',,')
+        boot = ['-drive', f'file={boot_path},format=raw,if=floppy,readonly=on', '-boot', 'a']
     if root_format not in ('raw', 'qcow2'):
         raise ValueError('Unsupported disk format')
     nic = 'rtl8139' if legacy else 'e1000e'
@@ -688,6 +689,11 @@ def build():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'workspace':
+        spec = importlib.util.spec_from_file_location('nexus_workspace', HERE / 'nexus_workspace.py')
+        workspace = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(workspace)
+        sys.exit(workspace.main(sys.modules[__name__], sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == 'containers':
         spec = importlib.util.spec_from_file_location('nexus_engine', HERE / 'nexus_engine.py')
         engine = importlib.util.module_from_spec(spec)

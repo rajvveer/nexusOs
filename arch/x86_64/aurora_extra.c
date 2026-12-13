@@ -21,7 +21,7 @@
 #include "../../kernel/appui.h"
 #include "../../kernel/macui.h"
 
-enum tool {NONE,NOTES,FILES,TERMINAL,HELP,MONITOR};
+enum tool {NONE,NOTES,FILES,TERMINAL,HELP,MONITOR,PHOTOS,HOME};
 static enum tool tool;
 static char message[256],path[PATH_MAX];
 static int scroll,view_rows=1,view_cols=1;
@@ -85,68 +85,12 @@ static bool notes_save(void){
 }
 static size_t line_start(size_t at){while(at&&text[at-1]!='\n')at--;return at;}
 static size_t line_end(size_t at){while(at<length&&text[at]!='\n')at++;return at;}
-static void notes_key(int id,char key){
-    (void)id;if(key==19){notes_save();return;}
-    if(key==4){discard=true;window_destroy(0);return;}
-    if(load_failed)return;unsigned char k=(unsigned char)key;
-    if(k==0x82){if(cursor)cursor--;return;}if(k==0x83){if(cursor<length)cursor++;return;}
-    if(k==0x84){cursor=line_start(cursor);return;}if(k==0x85){cursor=line_end(cursor);return;}
-    if(k==0x80||k==0x81){size_t start=line_start(cursor),col=cursor-start,target;
-        if(k==0x80){if(!start)return;target=line_start(start-1);}else{target=line_end(cursor);if(target==length)return;target++;}
-        size_t end=line_end(target);cursor=target+(col<end-target?col:end-target);return;}
-    if(key=='\b'){if(cursor){memmove(text+cursor-1,text+cursor,length-cursor+1);cursor--;length--;dirty=true;}}
-    else if(k==127){if(cursor<length){memmove(text+cursor,text+cursor+1,length-cursor);length--;dirty=true;}}
-    else if(key=='\n'||key=='\t'||(key>=32&&key<127)){
-        if(!reserve(length+2)){error("Edit notes");return;}memmove(text+cursor+1,text+cursor,length-cursor+1);text[cursor++]=key;length++;dirty=true;
-    }
-}
-static void notes_draw(int id,int a,int b,int c,int d){
-    (void)a;(void)b;(void)c;(void)d;int x,y,w,h;window_content_px(id,&x,&y,&w,&h);appui_px_fill(x,y,w,h,APPUI_BG);
-    appui_px_text(x+16,y+10,dirty?"Notes *":"Notes",APPUI_F_BOLD,APPUI_TEXT);
-    appui_px_text(x+16,y+36,path,APPUI_F_SMALL,APPUI_SUBTLE);appui_px_sep(x,y+60,w);
-    view_rows=(h-118)/18;if(view_rows<1)view_rows=1;view_cols=(w-32)/8;if(view_cols<1)view_cols=1;
-    size_t cursor_line=0,cursor_col=0;for(size_t i=0;i<cursor;i++){if(text[i]=='\n'){cursor_line++;cursor_col=0;}else cursor_col++;}
-    if(cursor_line<(size_t)scroll)scroll=(int)cursor_line;if(cursor_line>=(size_t)(scroll+view_rows))scroll=(int)cursor_line-view_rows+1;
-    size_t column_offset=cursor_col>=(size_t)view_cols?cursor_col-view_cols+1:0;
-    size_t row=0,col=0;for(size_t i=0;i<length&&row<(size_t)(scroll+view_rows);i++){
-        if(col==0&&row>=(size_t)scroll){   /* a line with non-ASCII text (UTF-8): drawn whole by the text engine (any script) */
-            size_t end=line_end(i);bool wide=false;for(size_t k=i;k<end;k++)if((unsigned char)text[k]>=0x80)wide=true;
-            if(wide){ui_text_n(x+16,y+70+((int)row-scroll)*18,text+i,(int)(end-i),UF_UI,APPUI_TEXT);i=end;row++;col=0;if(i>=length)break;continue;}
-        }
-        if(text[i]=='\n'){row++;col=0;continue;}
-        if(row>=(size_t)scroll&&col>=column_offset&&col-column_offset<(size_t)view_cols){
-            ui_cell_glyph(x+16+(int)(col-column_offset)*8,y+70+((int)row-scroll)*18,(unsigned char)text[i],APPUI_TEXT,APPUI_BG);
-        }col++;
-    }
-    if(!load_failed)ui_blend_rect(x+16+(int)(cursor_col-column_offset)*8,y+70+((int)cursor_line-scroll)*18,2,16,APPUI_ACCENT,255);
-    appui_px_sep(x,y+h-40,w);appui_px_text(x+12,y+h-36,message,APPUI_F_SMALL,load_failed?APPUI_ORANGE:APPUI_SUBTLE);
-    appui_px_text(x+12,y+h-18,"Ctrl+S Save    Ctrl+D Discard and close    Home/End Move",APPUI_F_SMALL,APPUI_FAINT);
-}
+#include "aurora_notes.h"
 #include "aurora_files_ui.h"
 #include "aurora_monitor.h"
-static void free_entries(void){for(size_t i=0;i<entry_count;i++)free(entries[i]);free(entries);entries=NULL;entry_count=0;}
-static int compare_entries(const void *a,const void *b){return strcmp(*(char *const *)a,*(char *const *)b);}
-static void files_refresh(void){
-    size_t budget=16*1024*1024;
-    DIR *dir=opendir(path);if(!dir){free_entries(); error("Open folder");return;}char **next=NULL;size_t count=0;int failed=0;
-    for(;;){errno=0;struct dirent *entry=readdir(dir);if(!entry){failed=errno;break;}if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-        if(!strcasecmp(entry->d_name,AF_TRASH))continue;
-        if(*file_query){
-            if(file_content){
-                char file[PATH_MAX];
-                if(af_join(file,path,entry->d_name)||!af_text_match(file,file_query,&budget))continue;
-            }else if(!strcasestr(entry->d_name,file_query))continue;
-        }
-        if(count>=SIZE_MAX/sizeof(*next)-1){failed=ENOMEM;break;}char **more=realloc(next,(count+1)*sizeof(*next));if(!more){failed=errno;break;}next=more;
-        next[count]=strdup(entry->d_name);if(!next[count]){failed=errno;break;}count++;
-    }
-    if(closedir(dir)&&!failed)failed=errno;
-    if(failed){for(size_t i=0;i<count;i++)free(next[i]);free(next);free_entries();errno=failed;error("Read folder");return;}
-    free_entries();entries=next;entry_count=count;qsort(entries,count,sizeof(*entries),compare_entries);selected=0;scroll=0;last_clicked=SIZE_MAX;
-    if(*file_query)snprintf(message,sizeof(message),"%zu matches%s. Esc clears.",count,file_content?(budget?" (first 256 KiB/file)":" (16 MiB scan limit)"):"");
-    else if(file_is_trash())strcpy(message,"Choose an item and press Enter to restore. Backspace returns.");
-    else snprintf(message,sizeof(message),"%zu items. Ctrl+F finds names. Ctrl+G finds text.",count);
-}
+#include "aurora_photos.h"
+#include "aurora_home.h"
+static void files_refresh(void){files_list(path,file_query,file_content);}
 static bool child_open(const char *program,const char *argument,const char *extra){
     pid_t pid=fork();if(pid<0){error("Open application");return false;}
     if(!pid){aurora_child_disconnect();if(extra)execl(program,program,argument,extra,(char *)NULL);else execl(program,program,argument,(char *)NULL);perror("Open application");_exit(127);}return true;
@@ -173,12 +117,16 @@ static void wine_open(const char *full){
 static void files_open(void){
     if(selected>=entry_count)return;char full[PATH_MAX];if(snprintf(full,sizeof(full),"%s/%s",path,entries[selected])>=(int)sizeof(full)){errno=ENAMETOOLONG;error("Open file");return;}
     struct stat st;if(stat(full,&st)){error("Open file");return;}
-    if(S_ISDIR(st.st_mode)){char real[PATH_MAX];if(!realpath(full,real)){error("Open folder");return;}strcpy(path,real);file_clear_filter();files_refresh();return;}
+    if(S_ISDIR(st.st_mode)){files_navigate(full,0);return;}
     if(!S_ISREG(st.st_mode)){strcpy(message,"This item is not a regular file or folder.");return;}
     if(windows_program(full)){wine_open(full);return;}
     size_t n=strlen(full);if(n>=4&&!strcasecmp(full+n-4,".deb")){if(child_open("/bin/xdg-open",full,NULL))strcpy(message,"Opened application installer.");}
     else {
         enum file_type kind=file_type_of(full,&st);
+        if (kind==FILE_IMAGE) {
+            if (child_open("/bin/aurora-app","photos",full)) strcpy(message,"Opened image in Photos.");
+            return;
+        }
         if (kind==FILE_ZIP || kind==FILE_RAR) {
             file_settings(F_EXTRACT,entries[selected]);
             char *dot=strrchr(file_input,'.');
@@ -193,14 +141,21 @@ static void files_open(void){
         else if (child_open("/bin/aurora-app","notes",full)) strcpy(message,"Opened file in Notes.");
     }
 }
-static void files_parent(void){char *slash=strrchr(path,'/');if(slash&&slash!=path)*slash=0;else strcpy(path,"/");files_refresh();}
+static void files_parent(void){
+    char folder[PATH_MAX];strcpy(folder,path);
+    char *slash=strrchr(folder,'/');
+    if(slash&&slash!=folder)*slash=0;else strcpy(folder,"/");
+    const char *name=strrchr(path,'/');
+    char leaf[NAME_MAX+1];snprintf(leaf,sizeof(leaf),"%s",name?name+1:"");
+    if(files_navigate(folder,0))file_select(leaf);
+}
 static void files_draw(int id,int a,int b,int c,int d){
     (void)a;(void)b;(void)c;(void)d;int x,y,w,h;window_content_px(id,&x,&y,&w,&h);appui_px_fill(x,y,w,h,APPUI_BG);
     places_draw(x,y,h-28,path);x+=PLACES_WIDTH;w-=PLACES_WIDTH;
     files_toolbar(x,y,w);
     view_rows=(h-FILE_TOP-30)/FILE_ROW;if(view_rows<1)view_rows=1;if(selected<(size_t)scroll)scroll=(int)selected;if(selected>=(size_t)(scroll+view_rows))scroll=(int)selected-view_rows+1;
     for(int r=0;r<view_rows&&(size_t)(scroll+r)<entry_count;r++){
-        size_t n=(size_t)(scroll+r);char full[PATH_MAX];struct stat st;bool directory=snprintf(full,sizeof(full),"%s/%s",path,entries[n])<(int)sizeof(full)&&!stat(full,&st)&&S_ISDIR(st.st_mode);
+        size_t n=(size_t)(scroll+r);bool directory=n<folder_count;
         appui_px_row(x+8,y+FILE_TOP+r*FILE_ROW,w-16,26,n==selected);ui_icon(directory?ICON_FOLDER:windows_file(entries[n])?ICON_GENERIC:ICON_NOTES,x+14,y+FILE_TOP+2+r*FILE_ROW,20);
         appui_px_text(x+44,y+FILE_TOP+2+r*FILE_ROW,entries[n],APPUI_F_BODY,APPUI_TEXT);
     }
@@ -281,15 +236,19 @@ static void terminal_draw(int id,int a,int b,int c,int d){
 }
 static void help_draw(int id,int a,int b,int c,int d){
     (void)a;(void)b;(void)c;(void)d;int x,y,w,h;window_content_px(id,&x,&y,&w,&h);appui_px_fill(x,y,w,h,APPUI_BG);
-    const char *lines[]={"NexusOS Aurora","Your desktop and Chrome run on the NexusOS custom kernel.","Use the Dock or Launchpad to open apps. Alt+Tab switches windows.","Window buttons: close, minimize, maximize. Drag the title to move.","Chrome downloads: Ctrl+J, open a supported .deb, Install, Run.","Notes: Ctrl+S saves; Ctrl+D discards unsaved edits and closes.","Files: F2 rename, Ctrl+F find, Ctrl+G text search, Ctrl+B trash.","Terminal: choose Open Shell for interactive programs, history and pipes.","Calculator, Calendar, Paint and Minesweeper use the original Aurora apps.","Application compatibility and browser sandbox protections remain incomplete."};
+    const char *lines[]={"NexusOS Aurora","Your desktop and Chrome run on the NexusOS custom kernel.","Use the Dock or Launchpad to open apps. Alt+Tab switches windows.","Window buttons: close, minimize, maximize. Drag the title to move.","Chrome downloads: Ctrl+J, open a supported .deb, Install, Run.","Notes saves with Ctrl+S. Ctrl+D then Enter discards unsaved edits.","In Files use Ctrl+L for a path, Ctrl+F to find and Ctrl+B for Trash.","Choose Open Shell in Terminal for history and pipes.","In Photos use R to rotate, + to zoom and F to fit.","In Nexus Home use numbers 1 to 8 to launch apps.","Application compatibility and browser sandbox protections remain incomplete."};
     for(size_t i=0;i<sizeof(lines)/sizeof(lines[0]);i++)appui_px_text(x+18,y+18+(int)i*34,lines[i],i?APPUI_F_BODY:APPUI_F_TITLE,i?APPUI_SUBTLE:APPUI_TEXT);
 }
 static const char* home_dir(void){const char* h=getenv("HOME");return h&&h[0]=='/'&&strlen(h)<200?h:"/home/nexus";}   /* the session user's (aurora_session.h) */
 int aurora_extra_open(const char *name,const char *requested){
     strcpy(message,"");if(!strcmp(name,"notes")){tool=NOTES;if(!reserve(1))return -1;text[0]=0;
         static char notes_file[256];snprintf(notes_file,sizeof(notes_file),"%s/notes.txt",home_dir());const char *file=requested?requested:notes_file;if(strlen(file)>=sizeof(path)){errno=ENAMETOOLONG;error("Open notes");load_failed=true;}else{strcpy(path,file);notes_load();}
-        return window_create("Notes",0,0,88,36,notes_draw,notes_key);
+        int id=window_create("Notes",0,0,88,36,notes_draw,notes_key);
+        if(id>=0)window_set_on_click(id,notes_click);
+        return id;
     }
+    if(!strcmp(name,"photos")){tool=PHOTOS;return photos_open(requested);}
+    if(!strcmp(name,"home")){tool=HOME;return home_open();}
     if(!strcmp(name,"monitor")){tool=MONITOR;return monitor_open();}
     if(!strcmp(name,"files")){tool=FILES;const char *folder=requested?requested:home_dir();if(!realpath(folder,path)){snprintf(path,sizeof(path),"%s",home_dir());error("Open folder");}files_refresh();int id=window_create("Files",0,0,94,38,files_draw,files_key);window_set_on_click(id,files_click);return id;}
     if(!strcmp(name,"terminal")||!strcmp(name,"shell")||!strcmp(name,"runfile")){
@@ -314,6 +273,7 @@ int aurora_extra_open(const char *name,const char *requested){
     if(!strcmp(name,"help")||!strcmp(name,"about")){tool=HELP;return window_create("About NexusOS",0,0,110,29,help_draw,NULL);}return -1;
 }
 bool aurora_extra_tick(void){
+    if(tool==HOME)return home_tick();
     if(tool==MONITOR)return monitor_tick();
     if(tty)return tty_tick();
     bool changed=false;
@@ -324,12 +284,14 @@ bool aurora_extra_tick(void){
 }
 bool aurora_extra_close(void){
     if(tool==FILES&&file_job>0){strcpy(message,"Wait for the current file operation to finish.");return false;}
-    if(tool==NOTES&&dirty&&!discard){strcpy(message,"Unsaved changes: Ctrl+S saves; Ctrl+D discards and closes.");return false;}
+    if(tool==NOTES&&dirty&&!discard){note.confirm=false;strcpy(message,"Unsaved changes. Ctrl+S saves. Ctrl+D then Enter discards.");return false;}
     if(tool==TERMINAL&&worker>0){strcpy(message,"Process is still running. Ctrl+C interrupts; Ctrl+D closes its input.");return false;}return true;
 }
 void aurora_extra_scroll(int direction){
+    if(tool==NOTES){notes_scroll(direction);return;}
+    if(tool==PHOTOS){photos_scroll(direction);return;}
     if(tool==MONITOR){monitor_scroll(direction);return;}
     if(tool==FILES&&(file_prompt||file_job>0))return;
     if(tty&&!tty->alternate){tty->offset=vt_limit(tty->offset-direction,tty->history);return;}
     if(tool==FILES&&entry_count){long next=(long)selected+direction;if(next<0)next=0;if((size_t)next>=entry_count)next=(long)entry_count-1;selected=(size_t)next;}}
-void aurora_extra_cleanup(void){if(tool==MONITOR)monitor_cleanup();tty_cleanup();free_entries();free(text);if(worker_input>=0)close(worker_input);if(worker_output>=0)close(worker_output);}
+void aurora_extra_cleanup(void){if(tool==NOTES)notes_cleanup();if(tool==PHOTOS)photos_cleanup();if(tool==MONITOR)monitor_cleanup();tty_cleanup();free_entries();free(text);if(worker_input>=0)close(worker_input);if(worker_output>=0)close(worker_output);}

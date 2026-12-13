@@ -1,11 +1,12 @@
-/* Files interaction. All paths come from directory entries or a single
- * validated component. Workers never modify the visible destination in place. */
+/* Files interaction. Location entry resolves folders only. Mutating actions still require
+ * a single validated component. Workers never modify the visible destination in place. */
 #include "aurora_file_ops.h"
 #include "aurora_archive.h"
 #include "aurora_file_types.h"
-enum file_action { F_BROWSE, F_NEW, F_RENAME, F_FIND, F_TEXT, F_REMOVE, F_EXTRACT };
+enum file_action { F_BROWSE, F_NEW, F_RENAME, F_FIND, F_TEXT, F_REMOVE, F_EXTRACT, F_LOCATION };
 static enum file_action file_prompt;
-static char file_input[NAME_MAX+1],file_source[PATH_MAX],file_query[NAME_MAX+1];
+static char file_input[PATH_MAX],file_source[PATH_MAX],file_query[NAME_MAX+1];
+static char file_previous_message[sizeof(message)];
 static bool file_cut,file_content,file_replace_input;
 static pid_t file_job=-1;
 static void files_open(void);
@@ -20,6 +21,7 @@ static void file_clear_filter(void) { file_query[0]=0; file_content=false; }
 static void file_select(const char *name) {
     for (size_t i=0;i<entry_count;i++) if (!strcmp(entries[i],name)) { selected=i; break; }
 }
+#include "aurora_files_navigation.h"
 static void file_changed(const char *leaf,const char *notice) {
     file_clear_filter();
     files_refresh();
@@ -28,6 +30,7 @@ static void file_changed(const char *leaf,const char *notice) {
     printf("[64] AURORA FILES %s\n",notice);fflush(stdout);
 }
 static void file_settings(enum file_action action,const char *value) {
+    strcpy(file_previous_message,message);
     file_prompt=action;
     snprintf(file_input,sizeof(file_input),"%s",value);
     file_replace_input=true;
@@ -59,8 +62,12 @@ static bool file_complete(pid_t pid,int status) {
 static void file_accept(void) {
     enum file_action action=file_prompt;
     file_prompt=F_BROWSE;
+    if (action==F_LOCATION) {
+        if (!files_navigate(file_input,0)) file_prompt=F_LOCATION;
+        return;
+    }
     if (action==F_FIND || action==F_TEXT) {
-        strcpy(file_query,file_input); file_content=action==F_TEXT; files_refresh(); return;
+        files_list(path,file_input,action==F_TEXT);return;
     }
     if (action==F_REMOVE) {
         if (selected>=entry_count) return;
@@ -90,7 +97,7 @@ static void files_key(int id,char key) {
     if (file_job>0) return;
     unsigned char k=(unsigned char)key;
     if (file_prompt) {
-        if (k==27) {file_prompt=F_BROWSE; return;}
+        if (k==27) {file_prompt=F_BROWSE;strcpy(message,file_previous_message);return;}
         if (key=='\n') {file_accept(); return;}
         if (file_prompt==F_REMOVE) return;
         size_t n=strlen(file_input);
@@ -100,25 +107,34 @@ static void files_key(int id,char key) {
             file_input[n]=0; file_replace_input=false;
         } else if (k>=32 && k<127) {
             if (file_replace_input) n=0;
-            if (n<NAME_MAX) {file_input[n]=key; file_input[n+1]=0;}
+            if (n<(file_prompt==F_LOCATION?sizeof(file_input)-1:NAME_MAX)) {file_input[n]=key; file_input[n+1]=0;}
+            else strcpy(message,"Input is too long.");
             file_replace_input=false;
         }
         return;
     }
+    if (k==12 || key=='/' || key=='~') {
+        file_settings(F_LOCATION,k==12?path:key=='/'?"/":"~");
+        file_replace_input=k==12;
+        strcpy(message,"Enter a path or use ~ for Home. Esc cancels.");
+        return;
+    }
+    if (k==0x82 || k==0x83) {files_navigate(NULL,k==0x82?-1:1);return;}
+    if (k==0x87) {files_navigate(home_dir(),0);return;}
     if (k==0x80) { if(selected) selected--;return; }
     if (k==0x81) { if(selected+1<entry_count) selected++;return; }
     if (k==0x84) {selected=0;return;}
     if (k==0x85) {if(entry_count)selected=entry_count-1;return;}
-    if (k==18 || k==27) {file_clear_filter();files_refresh();return;}
-    if (key=='\b') {file_clear_filter();files_parent();return;}
+    if (k==18 || k==27) {files_list(path,"",false);return;}
+    if (key=='\b') {files_parent();return;}
     if (k==6 || k==7) {file_settings(k==6?F_FIND:F_TEXT,file_query);return;}
     if (k==2) {
-        if (file_is_trash()) {file_clear_filter();files_parent();return;}
+        if (file_is_trash()) {files_parent();return;}
         char bin[PATH_MAX]; struct stat st;
         if (af_join(bin,path,AF_TRASH) || lstat(bin,&st) || !S_ISDIR(st.st_mode)) {
             strcpy(message,"This folder's Trash is empty.");return;
         }
-        strcpy(path,bin);file_clear_filter();files_refresh();return;
+        files_navigate(bin,0);return;
     }
     if (file_is_trash()) {
         if ((key=='\n'||k==26) && selected<entry_count) {
@@ -180,8 +196,7 @@ static void files_click(int id,int x,int y) {
     if (x<PLACES_WIDTH) {
         char next[PATH_MAX],note[256];strcpy(next,path);
         int hit=places_click(x,y,next,sizeof(next),note,sizeof(note));
-        if (hit&1) {strcpy(path,next);file_clear_filter();files_refresh();
-            printf("[64] AURORA FILES FOLDER path=%s items=%zu\n",path,entry_count);fflush(stdout);}
+        if (hit&1) files_navigate(next,0);
         if (hit&2) snprintf(message,sizeof(message),"%s",note);
         return;
     }
@@ -194,6 +209,13 @@ static void files_click(int id,int x,int y) {
             left+=b->width+6;
         }
     }
+    if (y>=76 && y<104) {
+        if (x>=12 && x<68) files_key(id,(char)0x82);
+        else if (x>=74 && x<146) files_key(id,(char)0x83);
+        else if (x>=152 && x<212) files_key(id,(char)0x87);
+        else if (x>=218) files_key(id,12);
+        return;
+    }
     if (y>=FILE_TOP && y<FILE_TOP+view_rows*FILE_ROW) {
         size_t i=(size_t)((y-FILE_TOP)/FILE_ROW+scroll);
         if (i<entry_count) {
@@ -205,15 +227,23 @@ static void files_click(int id,int x,int y) {
         }
     }
 }
+static const char *files_tail(const char *text,int width,int font) {
+    size_t len=strlen(text);
+    if(len>128)text+=len-128;
+    while((*text&0xc0)==0x80)text++;
+    while(*text&&appui_px_text_w(text,font)>width) {
+        do {text++;} while((*text&0xc0)==0x80);
+    }
+    return text;
+}
 static void files_toolbar(int x,int y,int w) {
     if (file_prompt) {
-        const char *labels[]={"","New folder","Rename","Find by name","Find in text","Move to Trash?","Extract into"};
+        const char *labels[]={"","New folder","Rename","Find by name","Find in text","Move to Trash?","Extract into","Go to folder"};
         appui_px_text(x+12,y+16,labels[file_prompt],APPUI_F_BOLD,APPUI_TEXT);
         appui_px_button(x+w-172,y+12,78,30,"Cancel",false);
-        appui_px_button(x+w-88,y+12,78,30,file_prompt==F_REMOVE?"Move":"OK",true);
+        appui_px_button(x+w-88,y+12,78,30,file_prompt==F_REMOVE?"Move":file_prompt==F_LOCATION?"Go":"OK",true);
         appui_px_fill(x+12,y+46,w-24,25,APPUI_FIELD);
-        size_t n=strlen(file_input);
-        appui_px_text(x+18,y+49,file_input+(n>54?n-54:0),APPUI_F_BODY,file_replace_input?APPUI_GREEN:APPUI_TEXT);
+        appui_px_text(x+18,y+49,files_tail(file_input,w-38,APPUI_F_BODY),APPUI_F_BODY,file_replace_input?APPUI_GREEN:APPUI_TEXT);
     } else {
         for (int row=0;row<2;row++) {
             int left=x+12;
@@ -228,7 +258,14 @@ static void files_toolbar(int x,int y,int w) {
     char loc[PATH_MAX+300];
     if (*file_query) snprintf(loc,sizeof(loc),"%s  /  %s matches  %s",path,file_content?"Text":"Name",file_query);
     else strcpy(loc,path);
-    size_t n=strlen(loc);
-    appui_px_text(x+12,y+82,loc+(n>65?n-65:0),APPUI_F_SMALL,APPUI_SUBTLE);
+    if(file_prompt)appui_px_text(x+12,y+82,files_tail(loc,w-24,APPUI_F_SMALL),APPUI_F_SMALL,APPUI_SUBTLE);
+    else {
+        if(visit_at)appui_px_button(x+12,y+76,56,28,"Back",false);
+        else appui_px_text_c(x+40,y+82,"Back",APPUI_F_BODY,APPUI_FAINT);
+        if(visit_at+1<visit_count)appui_px_button(x+74,y+76,72,28,"Forward",false);
+        else appui_px_text_c(x+110,y+82,"Forward",APPUI_F_BODY,APPUI_FAINT);
+        appui_px_button(x+152,y+76,60,28,"Home",false);
+        if(w>260)appui_px_field(x+218,y+76,w-230,28,files_tail(loc,w-256,APPUI_F_BODY),false);
+    }
     appui_px_sep(x,y+108,w);
 }

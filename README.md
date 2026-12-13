@@ -222,9 +222,10 @@ Aurora desktop with the original wallpaper, dock, menu bar and fonts. Chrome ope
 from the dock and closes back to the desktop. Native launchers include Files,
 Notes, Terminal, Calculator, Calendar, Paint, Minesweeper, Help and About. The
 original Calculator/Calendar/Paint/Minesweeper source runs in isolated processes.
-The source branch adds a PTY shell, Activity Monitor, workspace scrolling, file
-operations, backups and a disposable developer VM. See [Desktop preview](docs/DESKTOP_PREVIEW.md), [Docker and WebDAV](docs/DESKTOP_SERVICES.md) and [USB multitouch](docs/AURORA_GESTURES.md).
-Run `build.bat preview --build` to try the changes on a stopped FAT32 desktop
+The source branch adds [Nexus Home and persistent desktops](docs/WORKSPACES.md),
+[Photos](docs/PHOTOS.md), folder history, Notes search and undo, a PTY shell,
+Activity Monitor, workspace scrolling, backups and a disposable developer VM. See [Desktop preview](docs/DESKTOP_PREVIEW.md), [Docker and WebDAV](docs/DESKTOP_SERVICES.md) and [USB multitouch](docs/AURORA_GESTURES.md).
+Run `build.bat preview --build --open home` to try the changes on a stopped FAT32 desktop
 without publishing an image. Existing i386 binaries use the legacy environment.
 
 **Native networking (2026-10-19):** the native x86-64 kernel now provides Linux-level
