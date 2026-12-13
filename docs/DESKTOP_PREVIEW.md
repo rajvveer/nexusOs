@@ -10,6 +10,8 @@ This rebuilds Aurora in the normal build directory. The launcher stages the new 
 
 A prepared desktop SDK, Zig, Python, QEMU, qemu-img and the built kernel are required. Use `build.bat x64 build` to rebuild the kernel separately with the VM stopped. The preview uses the current kernel image. Use `--disk PATH` to choose another raw FAT32 desktop. The preview does not stage ext4 desktops.
 
+See [Docker and WebDAV](DESKTOP_SERVICES.md) for paired container sessions and native cloud transfers. Use `--rar` to stage the [archive runtime](RAR.md). See [multitouch](AURORA_GESTURES.md) for supported USB report formats and gestures.
+
 ## Try a project
 
 ```bat
@@ -36,13 +38,13 @@ Graphics options are `cpu` (default), `virgl` and `venus`. Venus requires a conf
 | Extract | Ctrl+E or open a ZIP or RAR archive. Stored and DEFLATE ZIP are supported with zlib. RAR requires libarchive.so.13. Extraction requires a new destination, with limits of 4,096 entries and 512 MiB. |
 | Inspect or launch | Info shows type, size and mode. Opening a detected executable x86-64 ELF with execute permission prepares its path in Terminal. Review and press Enter to run, or Esc to cancel. Header detection cannot establish binary compatibility. |
 
-The interactive terminal supports ASCII and a subset of VT controls. It uses Bash or sh if installed. In the native runner, `isolate PROGRAM [ARGS]` creates user, network and System V IPC namespaces for a non-root command, maps the caller's IDs and drops capabilities. In Bash use `/bin/aurora-app isolate PROGRAM [ARGS]`. The network namespace is loopback-only. Filesystems, process IDs, local sockets, environment and inherited descriptors are shared. This is for trusted development tools. Docker and OCI images are outside this runner's scope.
+The interactive terminal supports ASCII and a subset of VT controls. It uses Bash or sh if installed. In the native runner, `isolate PROGRAM [ARGS]` creates user, network and System V IPC namespaces for a non-root command, maps the caller's IDs and drops capabilities. In Bash use `/bin/aurora-app isolate PROGRAM [ARGS]`. The network namespace is loopback-only. Filesystems, process IDs, local sockets, environment and inherited descriptors are shared. This is for trusted development tools. Use the paired Docker VM for container images.
 
 ## Recovery and hardware
 
 `build.bat backup --help` lists backup commands. [Backup and restore](BACKUP.md) covers version history, verification, restore, scheduled scans and one-way replication to a local sync folder. Backups are unencrypted. No job or cloud account is configured by the build.
 
-GPU diagnostics identify the GeForce RTX 5070 (10de:2f04) and AMD Radeon integrated graphics (1002:13c0). Native output remains firmware framebuffer only. QEMU uses virtio-gpu. [RZ616 firmware](MT7922_FIRMWARE.md) documents simulated MT7922 Wi-Fi and Bluetooth transfers. Physical transports and native GPU acceleration remain open.
+GPU diagnostics identify the GeForce RTX 5070 (10de:2f04) and AMD Radeon integrated graphics (1002:13c0). Native output remains firmware framebuffer only. QEMU uses virtio-gpu. [RZ616 firmware](MT7922_FIRMWARE.md) covers MT7922 Wi-Fi command framing and the USB Bluetooth firmware loader. Wi-Fi still needs physical PCIe queues and radio control. Hardware validation and native GPU acceleration remain open.
 
 ## Regression tests
 

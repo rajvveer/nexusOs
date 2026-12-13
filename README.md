@@ -223,7 +223,7 @@ from the dock and closes back to the desktop. Native launchers include Files,
 Notes, Terminal, Calculator, Calendar, Paint, Minesweeper, Help and About. The
 original Calculator/Calendar/Paint/Minesweeper source runs in isolated processes.
 The source branch adds a PTY shell, Activity Monitor, workspace scrolling, file
-operations, backups and a disposable developer VM. See [Desktop preview](docs/DESKTOP_PREVIEW.md).
+operations, backups and a disposable developer VM. See [Desktop preview](docs/DESKTOP_PREVIEW.md), [Docker and WebDAV](docs/DESKTOP_SERVICES.md) and [USB multitouch](docs/AURORA_GESTURES.md).
 Run `build.bat preview --build` to try the changes on a stopped FAT32 desktop
 without publishing an image. Existing i386 binaries use the legacy environment.
 

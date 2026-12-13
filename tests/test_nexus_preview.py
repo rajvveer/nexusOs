@@ -1,5 +1,6 @@
 """python -I tests/test_nexus_preview.py [--disk disposable-desktop.img]"""
 import argparse
+import contextlib
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'arch/x86_64'), str(ROOT / 'tests')]
 import build
+import nexus_engine
 import nexus_paths
 import nexus_preview as preview
 import qmp_local
@@ -39,13 +41,13 @@ def check_options(work):
     return folder
 
 
-def smoke(work, disk, project):
+def smoke(work, disk, project, engine=None):
     nexus_paths.refuse_user_disk(disk)
     before = disk.stat()
     overlay = work / 'preview.qcow2'
-    preview.stage(build, disk, overlay, project)
+    preview.stage(build, disk, overlay, project, extra=engine)
     serial = work / 'serial.log'
-    machine = preview.machine(build, overlay)
+    machine = preview.machine(build, overlay, network=bool(engine))
     machine[machine.index('sdl')] = 'none'
     monitor = qmp_local.QmpMonitor(work)
     proc = subprocess.Popen([build.QEMU, *build.desktop_cpu_options(), '-smp', '4', '-m', '3072',
@@ -73,7 +75,7 @@ def smoke(work, disk, project):
 
             def enter(text):
                 for char in text:
-                    key({' ': 'spc', '|': 'shift-backslash', '/': 'slash', '-': 'minus', '.': 'dot'}.get(char, char))
+                    key({' ': 'spc', '|': 'shift-backslash', '/': 'slash', '-': 'minus', '.': 'dot', ':': 'shift-semicolon'}.get(char, char))
                 key('ret')
                 time.sleep(.8)
 
@@ -90,6 +92,8 @@ def smoke(work, disk, project):
             time.sleep(2)
             enter('cat sample | grep nexus')
             enter('/bin/aurora-app isolate grep nexus sample')
+            if engine:
+                enter('docker run --rm --network none -v /project:/work:ro nexus-local /bin/busybox cat /work/sample | grep nexus')
             enter('exit')
             wait_for('AURORA PTY CLOSED status=0')
             launch('files')
@@ -145,9 +149,13 @@ def smoke(work, disk, project):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--disk', type=Path)
+    parser.add_argument('--engine', action='store_true', help='test a paired engine on a network-enabled disposable disk')
     args = parser.parse_args()
+    if args.engine and not args.disk:
+        parser.error('--engine needs a disposable --disk')
     with tempfile.TemporaryDirectory(prefix='preview-tests-') as tmp:
         work = Path(tmp)
         project = check_options(work)
         if args.disk:
-            smoke(work, args.disk.resolve(), project)
+            with nexus_engine.companion(build, preview.project_files(project)) if args.engine else contextlib.nullcontext() as engine:
+                smoke(work, args.disk.resolve(), project, engine)

@@ -1,5 +1,6 @@
 """Run a disposable Aurora desktop on a copy-on-write overlay of a stopped FAT32 disk."""
 import argparse
+import contextlib
 import importlib.util
 import os
 from pathlib import Path
@@ -108,6 +109,10 @@ def main(build, argv):
     parser.add_argument('--graphics', choices=('cpu', 'virgl', 'venus'), default='cpu')
     parser.add_argument('--cpus', type=int, choices=range(1, 5), default=build.desktop_cpu_count())
     parser.add_argument('--memory', type=int, default=0, help='guest memory in MiB, 1024 to 16384')
+    parser.add_argument('--plugins', action='store_true', help='include Docker Compose and Buildx')
+    parser.add_argument('--engine', action='store_true', help='pair with a disposable Docker Engine VM, requires --network')
+    parser.add_argument('--docker', action='store_true', help='stage the Docker CLI for an existing engine')
+    parser.add_argument('--rar', action='store_true', help='stage the pinned RAR runtime')
     parser.add_argument('--network', action='store_true', help='enable QEMU user networking')
     parser.add_argument('--project', type=Path, help='copy a trusted local project or app into the session')
     parser.add_argument('--open', choices=('files', 'shell', 'monitor', 'terminal'))
@@ -115,6 +120,10 @@ def main(build, argv):
     options = parser.parse_args(argv)
     if options.memory and not 1024 <= options.memory <= 16384:
         parser.error('Expected 1024 to 16384 MiB')
+    if options.plugins and not (options.engine or options.docker):
+        parser.error('--plugins requires --engine or --docker')
+    if options.engine and (not options.network or options.docker or options.check):
+        parser.error('Use --engine with --network and without --docker or --check')
     if options.project and options.open == 'monitor':
         parser.error('Select files, terminal or shell to open a project')
     try:
@@ -126,9 +135,20 @@ def main(build, argv):
         venus = options.graphics == 'venus'
         qemu, env = build.venus_qemu() if venus else (build.QEMU, os.environ.copy())
         env.pop('QEMU_SDL_HIDDEN', None)
-        with tempfile.TemporaryDirectory(prefix='nexus-preview-') as work:
+        with contextlib.ExitStack() as sessions, tempfile.TemporaryDirectory(prefix='nexus-preview-') as work:
             overlay = Path(work) / 'preview.qcow2'
-            folder = stage(build, disk, overlay, options.project, options.open)
+            runtime = {}
+            if options.plugins:
+                runtime.update(module('docker_plugins', HERE / 'nexus_engine.py').plugin_files())
+            if options.rar:
+                runtime.update(module('preview_rar', HERE / 'rar_runtime.py').files())
+            if options.engine:
+                engine = module('preview_engine', HERE / 'nexus_engine.py')
+                files = project_files(options.project) if options.project else None
+                runtime.update(sessions.enter_context(engine.companion(build, files)))
+            if options.docker:
+                runtime['usr/bin/docker'] = module('preview_docker', HERE / 'nexus_engine.py').client()
+            folder = stage(build, disk, overlay, options.project, options.open, runtime)
             if folder:
                 print('Temporary project in /' + folder)
             if options.check:

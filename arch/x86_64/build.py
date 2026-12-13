@@ -688,6 +688,11 @@ def build():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'containers':
+        spec = importlib.util.spec_from_file_location('nexus_engine', HERE / 'nexus_engine.py')
+        engine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(engine)
+        sys.exit(engine.main(sys.modules[__name__], sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == 'preview':
         spec = importlib.util.spec_from_file_location('nexus_preview', HERE / 'nexus_preview.py')
         preview = importlib.util.module_from_spec(spec)
