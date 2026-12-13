@@ -532,7 +532,9 @@ void mnt_writeback_complete(bool all, bool wrote) {
     disk_writeback_complete(all, wrote);
     if (all) for (struct mount* m = mounts; m; m = m->next) sync_mount(m);
 }
-void mnt_commit_poll(void) { disk_commit_poll(); }
+__attribute__((weak)) const struct mount_ops ext4_mount_ops = {0};   /* ext4_mount.c (games round): the real one */
+__attribute__((weak)) void ext4_mount_poll(void) {}
+void mnt_commit_poll(void) { disk_commit_poll(); ext4_mount_poll(); }
 static int unmount_one(struct mount* m, bool force);
 bool mount_write_through(const fat32_file_t* file) {
     struct mount* m = file->mount ? mount_by_id(file->mount) : NULL;
@@ -582,6 +584,7 @@ static const struct mount_ops* type_named(const char* name) {
     if (!strcmp(name, "msdos") || !strcmp(name, "fat")) name = "vfat";
     if (!strncmp(name, "fuse.", 5)) name = "fuse";
     if (!strncmp(name, "fuseblk.", 8)) name = "fuseblk";
+    if (!strcmp(name, "ext4") && ext4_mount_ops.mount) return &ext4_mount_ops;   /* ext4_mount.c: an ext4 volume beside the root */
     for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); i++) if (types[i] && types[i]->name && !strcmp(types[i]->name, name)) return types[i];
     return NULL;
 }
