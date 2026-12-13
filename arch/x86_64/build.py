@@ -613,6 +613,9 @@ def build():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] in ('games-disk', 'games'):   # games round (play): the games disk and what is on it (games_disk.py)
+        games_spec = importlib.util.spec_from_file_location('nexus_games_disk', HERE / 'games_disk.py')
+        games_disk = importlib.util.module_from_spec(games_spec); games_spec.loader.exec_module(games_disk); sys.exit(games_disk.build_py(sys.argv[1:]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', nargs='?', default='build', choices=['build', 'run', 'test', 'chrome', 'desktop', 'vmware', 'secureboot', 'usb-image'])
     parser.add_argument('output', nargs='?', type=Path, help='usb-image: the image file to write')

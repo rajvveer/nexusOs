@@ -28,6 +28,8 @@ if "%1"=="clean" goto clean
 if "%1"=="run" goto run_desktop
 if "%1"=="legacy" goto build_and_run
 if "%1"=="desktop" goto run_desktop
+if "%1"=="games" goto run_games
+if "%1"=="games-disk" goto run_games
 if "%1"=="vmware" goto run_vmware
 if "%1"=="debug" goto build_and_debug
 if "%1"=="apps" goto build_apps
@@ -342,6 +344,11 @@ exit /b %errorlevel%
 
 :run_desktop
 python -I arch\x86_64\build.py desktop %2 %3 %4
+exit /b %errorlevel%
+
+REM The games disk (room for Windows games): build.bat games-disk create^|info^|check, build.bat games add^|list^|remove^|get
+:run_games
+python -I arch\x86_64\build.py %*
 exit /b %errorlevel%
 
 :run_vmware
