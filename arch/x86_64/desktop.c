@@ -31,6 +31,7 @@
 #include "aurora_outputs.h"
 #include "aurora_control.h"
 #include "aurora_wm.h"
+#include "aurora_gesture.h"
 #include "aurora_lock.h"
 #include "aurora_session.h"
 #include "aurora_idle.h"
@@ -1511,33 +1512,64 @@ static void keyboard_event(unsigned key,int value) {
     wl_list_for_each(e,&endpoints,link)if(e->keyboard&&endpoint_for(e,focus)){wl_keyboard_send_key(e->resource,serial,milliseconds(),key,value?WL_KEYBOARD_KEY_STATE_PRESSED:WL_KEYBOARD_KEY_STATE_RELEASED);modifiers(e,serial);}
     input_boost(focus);
 }
+static struct gesture_state touch;
+static bool game_keys(void);
+static void pointer_scroll(bool vertical,int32_t steps) {
+    if(!pointer_motion())pointer_update();
+    if (aurora_mode && steps && shell_workspace_scroll(steps)) return;
+    uint32_t axis=vertical?WL_POINTER_AXIS_VERTICAL_SCROLL:WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+    struct endpoint* e;
+    wl_list_for_each(e,&endpoints,link)if(!e->keyboard&&endpoint_for(e,pointer_focus)){
+        bool framed=wl_resource_get_version(e->resource)>=5;
+        if(framed){wl_pointer_send_axis_source(e->resource,WL_POINTER_AXIS_SOURCE_WHEEL);wl_pointer_send_axis_discrete(e->resource,axis,steps);}
+        wl_pointer_send_axis(e->resource,milliseconds(),axis,coordinate((int64_t)steps*10));if(framed)wl_pointer_send_frame(e->resource);
+    }
+    input_boost(pointer_focus);
+}
+static void touch_dispatch(uint32_t now) {
+    if (!touch.pending) return;
+    bool blocked=aurora_lock_active()||game_keys()||pointer_buttons||moving;
+    struct gesture_result g=gesture_frame(&touch,now,blocked);
+    if (g.action==G_MOVE) { pointer_absolute=false;motion_dx+=g.x;motion_dy+=g.y;return; }
+    if (g.action==G_TAP) { pointer_motion();pointer_button(BTN_LEFT,true);pointer_button(BTN_LEFT,false);return; }
+    if (!aurora_mode || popup_grab || (shell_overlay()&&!aurora_wm_overview())) return;
+    if (g.action==G_OVERVIEW) {
+        if (aurora_wm_overview()!=(g.y>0)) aurora_wm_key(KEY_W,1,AURORA_MOD_SUPER);
+    } else if (!aurora_wm_overlay()) {
+        if (g.action==G_WORKSPACE) aurora_host_set_workspace(aurora_host_workspace()+g.x);
+        if (g.action==G_ZOOM) aurora_a11y_zoom(g.x);
+        if (g.action==G_SCROLL) pointer_scroll(g.y!=0,g.y?g.y:g.x);
+    }
+}
 static int input_event(int fd,uint32_t mask,void* data) {
     (void)mask;bool mouse=(uintptr_t)data!=0;struct input_event events[32];ssize_t size;
     while((size=read(fd,events,sizeof(events)))>0)for(size_t i=0;i<(size_t)size/sizeof(*events);i++){
         struct input_event* event=events+i;bool* dropped=mouse?&mouse_dropped:&key_dropped;
-        if(event->type==EV_SYN&&event->code==SYN_DROPPED){*dropped=true;continue;}
+        if(event->type==EV_SYN&&event->code==SYN_DROPPED){if(mouse){touch=(struct gesture_state){.blocked=true};}*dropped=true;continue;}
         if(*dropped){if(event->type==EV_SYN&&event->code==SYN_REPORT){uint8_t keys[sizeof(pressed)]={0};if(ioctl(fd,EVIOCGKEY(sizeof(keys)),keys)<0)return -1;
             if(!mouse){for(unsigned k=0;k<=KEY_MAX;k++)if((keys[k/8]^pressed[k/8])&(1U<<(k%8)))keyboard_event(k,!!(keys[k/8]&(1U<<(k%8))));}
             else for(unsigned k=BTN_LEFT;k<=BTN_EXTRA;k++){bool down=!!(keys[k/8]&(1U<<(k%8)));if(down!=!!(pointer_buttons&(1U<<(k-BTN_LEFT))))pointer_button(k,down);}
             *dropped=false;}continue;}
         if(!mouse){if(event->type==EV_KEY)keyboard_event(event->code,event->value);continue;}
         if(event->type==EV_REL&&(event->code==REL_X||event->code==REL_Y)){pointer_absolute=false;if(event->code==REL_X)motion_dx+=event->value;else motion_dy+=event->value;}
-        else if(event->type==EV_SYN){aurora_lock_activity();if(!pointer_motion())pointer_update();}
-        else if(event->type==EV_KEY){pointer_motion();pointer_button(event->code,event->value!=0);}
+        else if(event->type==EV_SYN&&event->code==SYN_REPORT){
+            aurora_lock_activity();
+            if(touch.pending)touch_dispatch((uint32_t)((uint64_t)event->time.tv_sec*1000+event->time.tv_usec/1000));
+            if(!pointer_motion())pointer_update();
+        }
+        else if(event->type==EV_KEY){if(touch.previous||touch.pending)touch.blocked=true;pointer_motion();pointer_button(event->code,event->value!=0);}
+        else if(event->type==EV_ABS&&event->code>=NX_MT_SLOT)gesture_axis(&touch,event->code,event->value);
         /* Absolute pointers (USB tablets): ABS_X/ABS_Y scaled from the node's EVIOCGABS range to the first display (QEMU's
          * tablet reports positions on head 0, its console), so the pointer reaches the others by relative motion. */
-        else if(event->type==EV_ABS&&event->code<=ABS_Y){pointer_absolute=true;static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
+        else if(event->type==EV_ABS&&event->code<=ABS_Y){if(touch.pending)touch.direct=true;pointer_absolute=true;static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
             struct aurora_output* head=aurora_output_slot(0);if(!head||!head->enabled)head=aurora_output_primary();if(head->mirror>=0&&aurora_output_slot(head->mirror))head=aurora_output_slot(head->mirror);
             int64_t span=(int64_t)range[axis].maximum-range[axis].minimum,limit=axis?head->h:head->w,origin=axis?head->y:head->x;if(known[axis]&&span>0&&limit>0){int64_t v=((int64_t)event->value-range[axis].minimum)*(limit-1)/span;v=(v<0?0:v>=limit?limit-1:v)+origin;
             if(motion_abs_last[axis]>=0){if(axis)motion_dy+=v-motion_abs_last[axis];else motion_dx+=v-motion_abs_last[axis];}motion_abs_last[axis]=v;motion_abs[axis]=v;}}
         /* Wheels: axis_source + axis_discrete (seat v5) before the axis value, as winewayland and toolkits expect. */
-        else if(event->type==EV_REL&&(event->code==REL_WHEEL||event->code==REL_HWHEEL)){if(!pointer_motion())pointer_update();struct endpoint* e;bool vertical=event->code==REL_WHEEL;int32_t steps=vertical?-event->value:event->value;
-            if (aurora_mode && steps && shell_workspace_scroll(steps)) continue;
-            uint32_t axis=vertical?WL_POINTER_AXIS_VERTICAL_SCROLL:WL_POINTER_AXIS_HORIZONTAL_SCROLL;
-            wl_list_for_each(e,&endpoints,link)if(!e->keyboard&&endpoint_for(e,pointer_focus)){bool framed=wl_resource_get_version(e->resource)>=5;
-                if(framed){wl_pointer_send_axis_source(e->resource,WL_POINTER_AXIS_SOURCE_WHEEL);wl_pointer_send_axis_discrete(e->resource,axis,steps);}
-                wl_pointer_send_axis(e->resource,milliseconds(),axis,coordinate((int64_t)steps*10));if(framed)wl_pointer_send_frame(e->resource);}
-            input_boost(pointer_focus);}
+        else if(event->type==EV_REL&&(event->code==REL_WHEEL||event->code==REL_HWHEEL)){
+            bool vertical=event->code==REL_WHEEL;
+            pointer_scroll(vertical,vertical?-event->value:event->value);
+        }
     }
     if(size<0&&errno!=EAGAIN&&errno!=EINTR){perror("input");return -1;}return 0;
 }

@@ -12,6 +12,7 @@
  * devices also use; key repeat is generated here (250 ms delay, 33 ms period, like Linux's software
  * autorepeat for USB keyboards) as value-2 events, which is what PS/2 typematic produces in input.c. */
 #include "usb.h"
+#include "multitouch.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -30,7 +31,7 @@ struct hid_item {
     uint32_t usage_min, usage_max;
     int32_t logical_min, logical_max;
     uint16_t bit;
-    uint8_t size, count, report_id, flags;
+    uint8_t size, count, report_id, flags, finger;
 };
 struct hid_state {
     struct usb_device* device;
@@ -39,7 +40,8 @@ struct hid_state {
     bool uses_ids, boot, keyboard, pointer, absolute;
     uint8_t keys[32];      /* pressed keyboard usages */
     uint8_t buttons;
-    int32_t last_x, last_y;
+    int32_t last_x, last_y, tracking[NX_MT_SLOTS];
+    bool multitouch, direct;
     struct hid_item items[MAX_ITEMS];
 };
 _Static_assert(sizeof(struct hid_state) <= 4096, "HID state must fit one pool page");
@@ -87,6 +89,8 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
     uint32_t usages[MAX_USAGES], usage_min = 0, usage_max = 0;
     bool have_min = false, have_max = false;
     struct { uint8_t id; uint16_t bits; } offsets[MAX_REPORT_IDS];
+    unsigned level=0, finger_level=0, finger=0, fingers=0, identifiers=0;
+    state->direct=false;
     state->item_count = 0; state->uses_ids = false;
     for (unsigned at = 0; at < length;) {
         uint8_t prefix = data[at++];
@@ -118,6 +122,18 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
             else if (tag == 1) { usage_min = usage; have_min = true; }
             else if (tag == 2) { usage_max = usage; have_max = true; }
         } else if (type == 0) {
+            if (tag == 10) { /* Collection */
+                uint32_t usage = usage_count ? RESOLVE(usages[0]) : 0;
+                level++;
+                if (usage == USAGE(13,4)) state->direct=true;
+                if (usage == USAGE(13,0x22)) {
+                    finger_level=level;
+                    finger=++fingers;
+                }
+            } else if (tag == 12 && level) {
+                if (level==finger_level) finger=finger_level=0;
+                level--;
+            }
             if (tag == 8) { /* Input */
                 unsigned slot = 0;
                 while (slot < report_count && offsets[slot].id != global.report_id) slot++;
@@ -134,15 +150,16 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
                         for (unsigned k = 0; k < global.count && k < 255; k++) {
                             uint32_t usage = k < usage_count ? RESOLVE(usages[k]) : range ? RESOLVE(usage_min) + k : usage_count ? RESOLVE(usages[usage_count - 1]) : 0;
                             if (range && k >= usage_count && usage > RESOLVE(usage_max)) break;
+                            if (finger && usage==USAGE(13,0x51)) identifiers++;
                             struct hid_item item = {usage, usage, global.logical_min, logical_max, (uint16_t)(position + k * global.size),
-                                                    (uint8_t)global.size, 1, (uint8_t)global.report_id, (uint8_t)(value & 7)};
+                                                    (uint8_t)global.size, 1, (uint8_t)global.report_id, (uint8_t)(value & 7), (uint8_t)finger};
                             add_item(state, &item);
                         }
                     } else {
                         uint32_t first = range ? RESOLVE(usage_min) : usage_count ? RESOLVE(usages[0]) : 0;
                         uint32_t last = range ? RESOLVE(usage_max) : usage_count ? RESOLVE(usages[usage_count - 1]) : 0;
                         struct hid_item item = {first, last, global.logical_min, logical_max, (uint16_t)position, (uint8_t)global.size,
-                                                (uint8_t)(global.count > 255 ? 255 : global.count), (uint8_t)global.report_id, (uint8_t)(value & 7)};
+                                                (uint8_t)(global.count > 255 ? 255 : global.count), (uint8_t)global.report_id, (uint8_t)(value & 7), 0};
                         add_item(state, &item);
                     }
                 }
@@ -152,6 +169,7 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
         }
         #undef RESOLVE
     }
+    state->multitouch=fingers>=2 && fingers<=NX_MT_SLOTS && identifiers==fingers;
     return state->item_count != 0;
 }
 
@@ -168,6 +186,7 @@ static int32_t scale(int32_t value, const struct hid_item* item) {
     int64_t scaled = ((int64_t)value - item->logical_min) * ABS_RANGE / span;
     return scaled < 0 ? 0 : scaled > ABS_RANGE ? ABS_RANGE : (int32_t)scaled;
 }
+#include "usbhid_touch.h"
 static bool key_down(const uint8_t* keys, unsigned usage) { return (keys[usage / 8] & (1U << (usage % 8))) != 0; }
 static void keyboard_update(struct hid_state* state, const uint8_t* keys) {
     bool changed = false; uint64_t now = native_clock_ns();
@@ -190,10 +209,12 @@ static void report(struct usb_endpoint* endpoint, const uint8_t* data, unsigned 
     uint8_t id = 0;
     if (state->uses_ids) { if (!length) return; id = data[0]; data++; length--; }
     uint8_t keys[32] = {0}; bool keyboard = false, rollover = false, pointer = false, motion = false;
+    if (state->multitouch) motion=pointer=mt_report(state,id,data,length);
     int32_t dx = 0, dy = 0, wheel = 0, pan = 0, x = -1, y = -1; unsigned buttons = 0;
     for (unsigned i = 0; i < state->item_count; i++) {
         const struct hid_item* item = &state->items[i];
         if (item->report_id != id || item->bit + (unsigned)item->size * item->count > length * 8) continue;
+        if (state->multitouch && item->finger) continue;
         bool is_signed = item->logical_min < 0;
         if (item->flags & ITEM_VARIABLE) {
             int32_t value = (int32_t)field(data, item->bit, item->size, is_signed);
@@ -285,6 +306,7 @@ bool usbhid_attach(struct usb_device* device, unsigned interface) {
     endpoint->owner = state; endpoint->complete = report;
     if (!xhci_endpoint_start(endpoint)) usb_log_device(device, "HID interrupt endpoint could not start");
     usb_log_device(device, state->keyboard ? (state->boot ? "keyboard ready (boot protocol)" : "keyboard ready (report protocol)") :
+                   state->multitouch ? "multitouch ready (parallel HID contacts)" :
                    state->absolute ? "absolute pointer ready (tablet, ABS_X/ABS_Y 0..32767)" : "relative pointer ready (mouse)");
     return true;
 }
@@ -292,6 +314,7 @@ void usbhid_detach(struct usb_device* device, unsigned interface) {
     if (gamepad_hid_detach(device, interface)) return;                  /* a game controller (gamepad.c) */
     struct hid_state* state = device->class_state[interface];
     if (!state) return;
+    mt_cancel(state);
     uint8_t none[32] = {0};
     if (state->keyboard) keyboard_update(state, none);
     if (state->pointer && state->buttons) {

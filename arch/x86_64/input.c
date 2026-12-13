@@ -1,5 +1,6 @@
 /* PS/2 hardware, with independent evdev readers and bounded IRQ work. */
 #include "native.h"
+#include "multitouch.h"
 #include "../../kernel/port.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -191,6 +192,12 @@ static void bit(uint8_t* bytes, unsigned number) { bytes[number / 8] |= 1U << (n
 static uint8_t source_keys[2][KEY_BYTES];
 static bool pointer_absolute, pointer_extended, usb_only[2];
 static int32_t absolute_value[2];
+static bool mt_enabled;
+static int mt_slot;
+static int32_t mt_value[3][NX_MT_SLOTS];
+static int mt_axis(unsigned code) {
+    return code==NX_MT_X?0:code==NX_MT_Y?1:code==NX_MT_ID?2:-1;
+}
 void input_source_attach(unsigned index, const uint8_t* key_bits, bool absolute) {
     if (index > 1) return;
     if (!realtime_offset) realtime_offset = native_realtime_ns() - native_clock_ns();
@@ -206,6 +213,14 @@ void input_source_key(unsigned index, unsigned code, int value) {
 }
 void input_source_motion(unsigned type, unsigned code, int value) {
     if (type == 3 && code < 2) absolute_value[code] = value;
+    if (type==3 && code==NX_MT_SLOT) {
+        if ((unsigned)value>=NX_MT_SLOTS) return;
+        if (!mt_enabled) {
+            for (int i=0;i<NX_MT_SLOTS;i++) mt_value[2][i]=-1;
+            mt_enabled=true;
+        }
+        mt_slot=value;
+    } else if (type==3 && mt_axis(code)>=0) mt_value[mt_axis(code)][mt_slot]=value;
     push(1, type, code, value);
 }
 void input_source_report(unsigned index) { if (index < 2) report(index); }
@@ -225,6 +240,13 @@ int input_ioctl(unsigned index, struct input_reader* reader, uint64_t command, u
                            usb_only[index] ? (index ? "usb-xhci/input1" : "usb-xhci/input0") : (index ? "isa0060/serio1/input0" : "isa0060/serio0/input0");
         length = strlen(name) + 1; memcpy(data, name, length);
     } else if (number == 9) { length = 4; if (index) bit(data, 0); }
+    else if (number==0x0a && index && mt_enabled && size>=4) { /* EVIOCGMTSLOTS */
+        if (!accessible(argument,4,false)) return -14;
+        unsigned code=uget32(argument); int axis=mt_axis(code);
+        if (axis<0) return -22;
+        length=(size/4-1)*4; if (length>sizeof(mt_value[axis])) length=sizeof(mt_value[axis]);
+        memcpy(data,mt_value[axis],length); argument+=4; fixed=true;
+    }
     else if (number == 0x18) { length = KEY_BYTES; memcpy(data, inputs[index].keys, length); }
     else if (number >= 0x20 && number <= 0x3F) {
         unsigned type = number - 0x20;
@@ -238,8 +260,14 @@ int input_ioctl(unsigned index, struct input_reader* reader, uint64_t command, u
             }
             for (unsigned i = 0; i < KEY_BYTES; i++) data[i] |= source_keys[index][i];
         } else if (type == 2) { length = 2; if (index) { bit(data, 0); bit(data, 1); if (mouse_type || pointer_extended) bit(data, 8); if (pointer_extended) bit(data, 6); } }
-        else if (type == 3 && index && pointer_absolute) { length = 8; bit(data, 0); bit(data, 1); }
+        else if (type == 3 && index && pointer_absolute) { length = 8; bit(data, 0); bit(data, 1);
+            if (mt_enabled) { bit(data,NX_MT_SLOT); bit(data,NX_MT_X); bit(data,NX_MT_Y); bit(data,NX_MT_ID); }
+        }
         else { length = size < sizeof(data) ? size : sizeof(data); }
+    } else if (number>=0x40 && index && mt_enabled && (number==0x40+NX_MT_SLOT || mt_axis(number-0x40)>=0)) {
+        int axis=mt_axis(number-0x40);
+        int32_t info[6]={axis<0?mt_slot:mt_value[axis][mt_slot],0,axis<0?NX_MT_SLOTS-1:axis==2?65535:32767,0,0,0};
+        length=sizeof(info); memcpy(data,info,length); fixed=true;
     } else if (number >= 0x40 && number < 0x42 && index && pointer_absolute) { /* EVIOCGABS(ABS_X/ABS_Y) */
         int32_t info[6] = {absolute_value[number - 0x40], 0, 32767, 0, 0, 0}; length = sizeof(info); memcpy(data, info, length); fixed = true;
     } else return -25;
