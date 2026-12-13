@@ -1,4 +1,4 @@
-/* Aurora Network Bluetooth page. HCI control channel only, no raw access.
+/* Aurora Network Bluetooth page. HCI management and outbound Bluetooth Classic Object Push.
  * The socket is nonblocking. The main loop drains bounded batches, even
  * while waiting for a controller command or an out-of-band confirmation.
  * Protocol: https://bluez.readthedocs.io/en/latest/mgmt-api/ and bt_mgmt.c. */
@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef BT_PAGE_TEST
 #include <sys/socket.h>
@@ -27,6 +28,7 @@ struct peer {
 };
 struct page {
     unsigned index, supported, settings, pending, prompt, scan;
+    uint8_t local[6];
     struct peer peers[MAX_PEERS];
     int count, selected, first;
     bool ready, pairing, enabling, error;
@@ -43,7 +45,9 @@ static void note(const char* message, bool error) {
     snprintf(bt.message, sizeof(bt.message), "%s", message);
     bt.error = error;
 }
+#include "aurora_bt_push.h"
 static void reset_page(void) {
+    push_end(NULL, false);
     memset(&bt, 0, sizeof(bt));
     bt.index = NO_INDEX;
     bt.selected = -1;
@@ -110,6 +114,7 @@ static void finish_pair(void) {
 static void update_settings(unsigned settings) {
     bt.settings = settings;
     if (!(settings & POWERED)) {
+        push_end(NULL, false);
         bt.scan = bt.count = bt.first = 0;
         bt.selected = -1;
         finish_pair();
@@ -151,6 +156,7 @@ static void command_result(unsigned op, unsigned status, const uint8_t* q, unsig
         break;
     case INFO:
         if (n != 280) break;
+        memcpy(bt.local, q, 6);
         bt.supported = u32(q + 9);
         bt.ready = true;
         update_settings(u32(q + 13));
@@ -210,6 +216,8 @@ static void receive_event(const uint8_t* m, unsigned len) {
     if (!p) return;
     if (event == 12) p->connected = false;
     if (event == 22) p->paired = false;
+    if (event == 22 && push.stage && !q[6] && !memcmp(push.remote, q, 6))
+        push_end("Pairing removed. Transfer cancelled.", true);
     if (!bt.pairing || p != selection()) return;
     if (event == 15 && n == 12 && q[7] <= 1 && (q[7] || u32(q + 8) <= 999999)) {
         bt.prompt = CONFIRM;
@@ -268,7 +276,7 @@ bool aurora_bt_tick(uint64_t ms) {
         failure(8);
         return true;
     }
-    return changed;
+    return push_tick() || changed;
 }
 static void answer(void) {
     struct peer* p = selection();
@@ -300,7 +308,7 @@ void aurora_bt_key(char k) {
     else if (k >= '0' && k <= '9' && n < (bt.prompt == PIN ? 16U : 6U)) bt.digits[n] = k;
 }
 /* Use the same geometry for rendering and hit tests, relative to the content. */
-enum { RETRY, TOGGLE, SEARCH, PREVIOUS, NEXT, LINK, ERASE, SEND, ABORT };
+enum { RETRY, TOGGLE, SEARCH, PREVIOUS, NEXT, LINK, ERASE, SEND, ABORT, FILES, FILE_SEND, FILE_CANCEL };
 struct button { int x, y, width, action; };
 static struct button buttons[8];
 static int button_count, rows_y;
@@ -308,9 +316,46 @@ static void button(int x, int y, int left, int top, int width, int action, const
     buttons[button_count++] = (struct button){left, top, width, action};
     appui_px_button(x + left, y + top, width, 30, label, primary);
 }
+static void push_draw(int x, int y, int w, int top) {
+    const uint8_t* a = push.remote;
+    char line[144];
+    snprintf(line, sizeof(line), "Send to %02X:%02X:%02X:%02X:%02X:%02X", a[5],a[4],a[3],a[2],a[1],a[0]);
+    appui_px_text(x + 18, y + top, line, APPUI_F_BOLD, APPUI_TEXT);
+    appui_px_text(x + 18, y + top + 27, "Downloads", APPUI_F_SMALL, APPUI_SUBTLE);
+    rows_y = top + 50;
+    int actions = rows_y;
+    if (push.stage == PUSH_PICK) {
+        int end = push.count < push.first + ROWS ? push.count : push.first + ROWS;
+        appui_px_card(x + 12, y + rows_y - 4, w - 24, ROW_H * (end - push.first) + 8, 10, APPUI_PANEL);
+        for (int i = push.first; i < end; i++) {
+            int ry = y + rows_y + ROW_H * (i - push.first);
+            struct push_file* f = &push.files[i];
+            if (i == push.chosen) appui_px_row(x + 16, ry, w - 32, ROW_H - 1, true);
+            snprintf(line, sizeof(line), "%.32s%s", f->name, strlen(f->name) > 32 ? "..." : "");
+            appui_px_text(x + 26, ry + 11, line, APPUI_F_BODY, APPUI_TEXT);
+            snprintf(line, sizeof(line), "%u bytes", f->length);
+            appui_px_text_r(x + w - 26, ry + 13, line, APPUI_F_SMALL, APPUI_SUBTLE);
+        }
+        actions += ROW_H * (end - push.first) + 17;
+        if (push.first) button(x, y, 18, actions, 72, PREVIOUS, "Back", false);
+        if (end < push.count) button(x, y, 98, actions, 72, NEXT, "More", false);
+        if (push.chosen >= 0) button(x, y, w - 132, actions, 114, FILE_SEND, "Send file", true);
+    }
+    if (push.stage != PUSH_CLOSE) button(x, y, w - 242, actions, 100, FILE_CANCEL, "Cancel", false);
+    appui_px_text(x + 18, y + actions + 47, bt.message, APPUI_F_BODY, APPUI_TEXT);
+    if (push.chosen >= 0) {
+        const char* file = push.files[push.chosen].name;
+        for (int i = 0; *file; i++) {
+            snprintf(line, sizeof(line), "%.32s", file);
+            appui_px_text(x + 18, y + actions + 78 + i * 21, line, APPUI_F_BOLD, APPUI_TEXT);
+            file += strlen(line);
+        }
+    }
+}
 void aurora_bt_draw(int x, int y, int w, int cy) {
     int top = cy - y, left = x + 18;
     button_count = 0;
+    if (push.stage) { push_draw(x, y, w, top); return; }
     if (!bt.ready) {
         appui_px_text(left, cy + 7, bt.pending ? "Checking for Bluetooth adapters..." : bt.message,
                       APPUI_F_BODY, bt.error ? APPUI_ORANGE : APPUI_SUBTLE);
@@ -360,6 +405,8 @@ void aurora_bt_draw(int x, int y, int w, int cy) {
         if (bt.first) button(x, y, 18, actions, 72, PREVIOUS, "Back", false);
         if (end < bt.count) button(x, y, 98, actions, 72, NEXT, "More", false);
         if (p && !bt.scan) {
+            if (!p->id[6] && (p->connected || p->paired))
+                button(x, y, w - 353, actions, 98, FILES, "Send file", false);
             button(x, y, w - 245, actions, 92, ERASE, "Forget", false);
             if (p->connected || !p->unavailable)
                 button(x, y, w - 143, actions, 125, LINK, p->connected ? "Disconnect" : "Pair & link", true);
@@ -371,6 +418,16 @@ void aurora_bt_draw(int x, int y, int w, int cy) {
 }
 static void activate(int action) {
     struct peer* p = selection();
+    if (push.stage) {
+        if (action == FILE_CANCEL && push.stage != PUSH_CLOSE) push_end("Transfer cancelled.", false);
+        else if (action == FILE_SEND) push_start();
+        else if (push.stage == PUSH_PICK) {
+            if (action == NEXT && push.first + ROWS < push.count) push.first += ROWS;
+            if (action == PREVIOUS && push.first >= ROWS) push.first -= ROWS;
+            push.chosen = -1;
+        }
+        return;
+    }
     uint8_t q[8] = {0};
     if (p) memcpy(q, p->id, 7);
     if (bt.pairing) {
@@ -386,6 +443,9 @@ static void activate(int action) {
     note("", false);
     switch (action) {
     case RETRY: aurora_bt_open(now); break;
+    case FILES:
+        if (p && !p->id[6] && (p->connected || p->paired)) push_pick(bt.local, p->id);
+        break;
     case TOGGLE:
         if (bt.settings & POWERED) set_option(POWER, false);
         else { bt.enabling = true; enable_next(); }
@@ -416,6 +476,16 @@ void aurora_bt_click(int x, int y) {
     for (int i = 0; i < button_count; i++) {
         struct button* b = &buttons[i];
         if (x >= b->x && x < b->x + b->width && y >= b->y && y < b->y + 30) { activate(b->action); return; }
+    }
+    if (push.stage) {
+        if (push.stage == PUSH_PICK && x >= 16 && y >= rows_y && y < rows_y + ROW_H * ROWS) {
+            int at = push.first + (y - rows_y) / ROW_H;
+            if (at < push.count) {
+                push.chosen = at;
+                note("Verify the filename and device address before sending.", false);
+            }
+        }
+        return;
     }
     if (!bt.pending && y >= rows_y && y < rows_y + ROW_H * ROWS) {
         int at = bt.first + (y - rows_y) / ROW_H;

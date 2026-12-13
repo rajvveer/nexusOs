@@ -378,6 +378,13 @@ static int64_t sock_send(struct rcsock* k, const uint8_t* data, unsigned length,
             int e = task_wait_until(k, bt_now() + 100000000ULL); if (e == E_INTR) return at ? (int64_t)at : e;
             continue;
         }
+        /* Security can change while a sender sleeps waiting for credits.
+         * Recheck the live ACL before each secured data frame. */
+        if (d->sec_level >= SEC_MEDIUM) {
+            struct bt_conn* c = d->session->chan ? l2cap_chan_conn(d->session->chan) : NULL;
+            if (!c || !c->encrypted || !c->authenticated || c->sec_level < d->sec_level)
+                return at ? (int64_t)at : E_ACCES;
+        }
         unsigned n = length - at < d->mtu ? length - at : d->mtu;
         int give = -1;
         if (d->cfc && d->rx_credits < 4) { give = (int)(7 - d->rx_credits); d->rx_credits = 7; }

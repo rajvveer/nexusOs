@@ -1,4 +1,4 @@
-"""Run the Bluetooth page against synthetic management frames, no radio or VM needed.
+"""Run the Bluetooth page and Object Push sender with synthetic management, SDP and OBEX peers.
 Usage from repository root: python -I tests/test_aurora_bluetooth.py
 """
 from pathlib import Path
