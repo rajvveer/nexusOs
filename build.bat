@@ -6,6 +6,8 @@ REM Usage: build.bat [run|legacy|desktop [--gpu|--vulkan|--uefi|--legacy-devices
 REM        build.bat games-disk create [--size 64G]^|info^|check     build.bat games add PATH...^|list^|remove NAME^|get NAME FOLDER
 REM ============================================================================
 
+REM build.bat preview [--build] [--graphics cpu^|virgl^|venus] [--project DIR]
+REM build.bat backup create^|watch^|list^|verify^|restore^|sync --help
 REM --- Toolchain paths (local tools directory) ---
 set TOOLS_DIR=%~dp0tools
 set NASM=%TOOLS_DIR%\nasm-2.16.01\nasm.exe
@@ -29,6 +31,8 @@ if "%1"=="clean" goto clean
 if "%1"=="run" goto run_desktop
 if "%1"=="legacy" goto build_and_run
 if "%1"=="desktop" goto run_desktop
+if "%1"=="preview" goto run_games
+if "%1"=="backup" goto run_games
 if "%1"=="games" goto run_games
 if "%1"=="games-disk" goto run_games
 if "%1"=="vmware" goto run_vmware

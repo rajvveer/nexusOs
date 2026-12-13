@@ -222,8 +222,10 @@ Aurora desktop with the original wallpaper, dock, menu bar and fonts. Chrome ope
 from the dock and closes back to the desktop. Native launchers include Files,
 Notes, Terminal, Calculator, Calendar, Paint, Minesweeper, Help and About. The
 original Calculator/Calendar/Paint/Minesweeper source runs in isolated processes.
-Terminal runs native commands without a TTY; existing i386 binaries use the legacy
-environment.
+The source branch adds a PTY shell, Activity Monitor, workspace scrolling, file
+operations, backups and a disposable developer VM. See [Desktop preview](docs/DESKTOP_PREVIEW.md).
+Run `build.bat preview --build` to try the changes on a stopped FAT32 desktop
+without publishing an image. Existing i386 binaries use the legacy environment.
 
 **Native networking (2026-10-19):** the native x86-64 kernel now provides Linux-level
 networking. That covers IPv6 (SLAAC and temporary addresses, NDP, MLDv2, fragments, extension
@@ -982,8 +984,10 @@ Native x64 shortcuts are listed in the native Aurora section above.
 ### Terminal Window (Desktop)
 
 The legacy i386 desktop includes an embedded GUI terminal with its own command set.
-Native x64 Terminal runs native processes and basic commands (`pwd`, `cd`, `echo`,
-`ls`, `cat`); it does not supply this kernel-command catalogue or a TTY.
+Native x64 Terminal starts with a command runner for `pwd`, `cd`, `echo`,
+`ls`, `cat` and executable paths. In the preview choose **Open Shell** or
+enter `shell` to use an interactive PTY with an installed shell. Enter `exit`
+to return to the runner.
 
 Legacy commands:
 - `help` / `help net` / `help srv` / `help dl` / `help x11` — Category-specific help

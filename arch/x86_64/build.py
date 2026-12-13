@@ -138,7 +138,7 @@ def venus_qemu():
     return Path(value), environment
 
 
-def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=False):
+def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=False, *, network=True, root_format="raw"):
     # Default: a modern PC (q35, NVMe root, e1000e, USB keyboard + tablet on xHCI). legacy: pc, IDE, RTL8139, PS/2.
     # vulkan: virgl as with gpu, and Venus - host memory blobs in a host-visible region for Vulkan's buffers.
     gpu = gpu or vulkan
@@ -149,11 +149,14 @@ def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=Fa
                 '-device', 'ide-hd,drive=esp,bus=ide.1,unit=0,bootindex=0' if legacy else 'ide-hd,drive=esp,bus=ide.2,bootindex=0']
     else:
         boot = ['-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on', '-boot', 'a']
+    if root_format not in ('raw', 'qcow2'):
+        raise ValueError('Unsupported disk format')
+    nic = 'rtl8139' if legacy else 'e1000e'
+    net = ['-netdev', 'user,id=network', '-device', nic + ',netdev=network'] if network else ['-nic', 'none']
     if legacy:
-        return ['-machine', 'pc', *boot, '-drive', f'file={disk},format=raw,if=ide' + (',index=0' if uefi else ''), *video,
-                '-netdev', 'user,id=network', '-device', 'rtl8139,netdev=network']
-    return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format=raw', '-device', 'nvme,serial=nexus-root,drive=root',
-            *video, '-netdev', 'user,id=network', '-device', 'e1000e,netdev=network',
+        return ['-machine', 'pc', *boot, '-drive', f'file={disk},format={root_format},if=ide' + (',index=0' if uefi else ''), *video, *net]
+    return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format={root_format}', '-device', 'nvme,serial=nexus-root,drive=root',
+            *video, *net,
             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,display=video0',
             '-device', 'usb-tablet,bus=xhci.0']   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
 
@@ -685,6 +688,16 @@ def build():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'preview':
+        spec = importlib.util.spec_from_file_location('nexus_preview', HERE / 'nexus_preview.py')
+        preview = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(preview)
+        sys.exit(preview.main(sys.modules[__name__], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'backup':
+        spec = importlib.util.spec_from_file_location('nexus_backup', HERE / 'nexus_backup.py')
+        backup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backup)
+        sys.exit(backup.main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] in ('games-disk', 'games'):   # games round (play): the games disk and what is on it (games_disk.py)
         games_spec = importlib.util.spec_from_file_location('nexus_games_disk', HERE / 'games_disk.py')
         games_disk = importlib.util.module_from_spec(games_spec); games_spec.loader.exec_module(games_disk); sys.exit(games_disk.build_py(sys.argv[1:]))
