@@ -1,0 +1,42 @@
+{
+ "format": 1,
+ "comment": "Pinned inputs of arch/x86_64/gameio_install.py (games round, io). SDL2 is built from this source release; nothing else is downloaded.",
+ "sdl2": {
+  "name": "SDL2",
+  "version": "2.32.10",
+  "origin": "https://github.com/libsdl-org/SDL/releases/download/",
+  "url": "https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-2.32.10.tar.gz",
+  "bytes": 7630262,
+  "sha256": "5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165",
+  "license": "Zlib (LICENSE.txt in the archive, installed as /usr/share/licenses/SDL2.txt)"
+ },
+ "packages": [
+  {
+   "name": "libwine-dev",
+   "version": "10.0~repack-12+b1",
+   "url": "https://deb.debian.org/debian/pool/main/w/wine/libwine-dev_10.0~repack-12+b1_amd64.deb",
+   "sha256": "5527712ea501a3a6e228c0326df9168111139c0ffdb15aef6118382b769d8dd9",
+   "bytes": 6629428,
+   "kind": "deb",
+   "suite": "sid",
+   "index_sha256": "085605d885728b1ebe05e28fc0a502875d3a66dd82c570d1d2c6aecaf5fa3c64",
+   "filename": "debs/libwine-dev_10.0~repack-12+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20251214T024003Z/pool/main/w/wine/libwine-dev_10.0~repack-12+b1_amd64.deb",
+   "use": "build only: C headers"
+  },
+  {
+   "name": "libasound2-dev",
+   "version": "1.2.14-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/a/alsa-lib/libasound2-dev_1.2.14-1+deb13u1_amd64.deb",
+   "sha256": "dfa8e8a133ef8704093d03464d86a3e86d26232baf1e3827aa030cb68c437e1c",
+   "bytes": 120152,
+   "kind": "deb",
+   "suite": "trixie",
+   "index_sha256": "7778d3e3f303b7ddb8ce0fe7c8d57473a076c6bf2e8f241f75421d2396352498",
+   "filename": "debs/libasound2-dev_1.2.14-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260711T202405Z/pool/main/a/alsa-lib/libasound2-dev_1.2.14-1+deb13u1_amd64.deb",
+   "use": "build only: C headers"
+  }
+ ],
+ "generated": "2026-11-19T07:06:07Z"
+}
