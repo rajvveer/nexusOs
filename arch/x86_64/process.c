@@ -1815,6 +1815,7 @@ void task_scheduler_ap(void) {
 int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
              struct descriptor_table* descriptors, struct signal_state* signals, const char* executable) {
     if (tasks || processes || current) panic("nested boot process runner");
+    { bool boot_option(const char* word); if (boot_option("yama.ptrace_scope=0")) yama_ptrace_scope = 0; }   /* diagnosis: see yama_attach_allowed */
     pid_reset();
     struct task* root = allocate();
     if (!root) { space_release(space); fd_table_release(descriptors); signals_destroy(signals); return -1; }
