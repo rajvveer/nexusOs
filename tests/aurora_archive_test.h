@@ -35,7 +35,37 @@ static void rar_tests(const char *folder) {
     /* Upstream fixture contains 300 little-endian terms in sequence. */
     for (unsigned i=0;i<300;i++) assert(af_u32(buf+4*i)==(i<2?0:i*(i-1)-1));
     af_discard(AT_FDCWD,dest);
-    const char *bad[]={"unsafe.rar","symlink.rar","truncated.rar","checksum.rar","duplicate.rar"};
+    rc=af_extract("/fixtures/multivolume_single_file.part1.rar",folder,"unpacked");
+    if (rc) fprintf(stderr,"Split RAR 4: %s\n",strerror(errno));
+    assert(!rc);
+    assert(!af_join(file,dest,"LibarchiveAddingTest.html"));
+    fd=open(file,O_RDONLY);
+    assert(fd>=0 && lseek(fd,-7,SEEK_END)==20104 && read(fd,buf,7)==7 &&
+           !memcmp(buf,"</HTML>",7) && !close(fd));
+    af_discard(AT_FDCWD,dest);
+    rc=af_extract("/fixtures/multiarchive.part01.rar",folder,"unpacked");
+    if (rc) fprintf(stderr,"Split RAR 5: %s\n",strerror(errno));
+    assert(!rc);
+    const char *members[]={"bsdcat_test","bsdtar_test"};
+    const unsigned expected[]={0x35277473,0xe59665f8};
+    for (unsigned m=0;m<2;m++) {
+        assert(snprintf(file,sizeof(file),"%s/home/antek/temp/build/unrar5/libarchive/bin/%s",
+                        dest,members[m])<(int)sizeof(file));
+        fd=open(file,O_RDONLY);
+        assert(fd>=0);
+        unsigned crc=~0u;
+        ssize_t n;
+        while ((n=read(fd,buf,sizeof(buf)))>0) {
+            for (ssize_t j=0;j<n;j++) {
+                crc^=buf[j];
+                for (unsigned b=0;b<8;b++) crc=(crc>>1)^((crc&1)?0xedb88320u:0);
+            }
+        }
+        assert(!n && !close(fd) && ~crc==expected[m]);
+    }
+    af_discard(AT_FDCWD,dest);
+    const char *bad[]={"unsafe.rar","symlink.rar","truncated.rar","checksum.rar","duplicate.rar",
+                       "broken.part01.rar","damaged.part1.rar","missing.part01.rar","wrong.part01.rar","short.part01.rar","multiarchive.part02.rar"};
     for (unsigned i=0;i<sizeof(bad)/sizeof(*bad);i++) {
         assert(!af_join(file,"/fixtures",bad[i]));
         rc=af_extract(file,folder,"unpacked");

@@ -48,6 +48,43 @@ def rar_fixtures(work):
         suffix = '_' if name == 'windows' else '5_'
         raw = rar_runtime.fetch(rar_runtime.cache_dir(), [base + suffix + name + '.rar.uu'], length, sha)
         samples[name] = b''.join(binascii.a2b_uu(line) for line in raw.splitlines()[1:-1])
+    # A genuine split RAR 5 stream. Both files cross volume boundaries.
+    digests = (
+        '93481eb23735afd0b5c527a04585b6d79f0f821ce14d33e0c788c243a54e3e49',
+        'fb00b8cacdeb055197595a3d0ce61095b401aecd945880a14114b9c95ffc7552',
+        '25252a3834839995d2de6de48b1e005747140042ca771cad24d58b5e8093b3c9',
+        '84ac4783f777f36ebc7a9149a5a8619409503fa82549b44e5b9b52db4a517f7c',
+        '012ada9608abb5587924a0e8c6db5bbee675ee46987497fe2bac31cd8fafe155',
+        '81769852ce98c052a1eb08a4dc4a5392bd008f8ac24ef5498b0207d0ff9397db',
+        '12a3e733a6b3903e1b0b270d589c1c21581e1bd9876f5ac3cb6db810a186fc25',
+        '4b4f05f2d91e8f49c8628fee67e90877c0bb9402a830497a8f0b185a21ac92e6',
+    )
+    for part, digest in enumerate(digests, 1):
+        name = f'multiarchive.part{part:02}'
+        raw = rar_runtime.fetch(rar_runtime.cache_dir(), [base + '5_' + name + '.rar.uu'],
+                                21226 if part < 8 else 12752, digest)
+        samples[name] = b''.join(binascii.a2b_uu(line) for line in raw.splitlines()[1:-1])
+        samples[f'broken.part{part:02}'] = samples[name]
+    bad = bytearray(samples['broken.part05'])
+    bad[700] ^= 1
+    samples['broken.part05'] = bytes(bad)
+    samples['missing.part01'] = samples['multiarchive.part01']
+    samples['wrong.part01'] = samples['multiarchive.part01']
+    samples['wrong.part02'] = samples['multiarchive.part03']
+    samples['short.part01'] = samples['multiarchive.part01']
+    samples['short.part02'] = samples['multiarchive.part02'][:-40]
+    for part, digest in enumerate((
+            '27a0510a1efc95bc2c407326c5af8615314fc37c5a4c39041693bc200a1b0180',
+            'cee2fdd30ab1302e607289303f24fbe4a9362e5b87af0a63ee52d9f5ee3dec52',
+            'ccb5fd25a87790b3beb2722d11a4a69d13684002b31f87e8a0cdbf78e33c83dd'), 1):
+        name = f'multivolume_single_file.part{part}'
+        url = base.rsplit('/', 1)[0] + '/test_rar_' + name + '.rar.uu'
+        raw = rar_runtime.fetch(rar_runtime.cache_dir(), [url], 9707 if part < 3 else 8921, digest)
+        samples[name] = b''.join(binascii.a2b_uu(line) for line in raw.splitlines()[1:-1])
+        samples[f'damaged.part{part}'] = samples[name]
+    bad = bytearray(samples['damaged.part2'])
+    bad[700] ^= 1
+    samples['damaged.part2'] = bytes(bad)
     samples['truncated'] = samples['compressed'][:200]
     samples['checksum'] = samples['classic'].replace(b'Hello', b'Bad!!')
     for name, data in samples.items():
@@ -97,7 +134,7 @@ def run_case(work, binary, kind):
             'AURORA ARCHIVE TEST PASSED', 'AURORA BACKEND TEST PASSED')) or 'INIT SESSION RETURNED' not in log
             or 'KERNEL_FAULT' in log or 'USER_FAULT' in log):
         raise AssertionError(log[-3500:])
-    print(f'{kind} files, ZIP, RAR 4, compressed RAR 5 and backend tests passed')
+    print(f'{kind} files, ZIP, single and split RAR 4 and RAR 5, and backend tests passed')
 
 
 def main():

@@ -202,15 +202,183 @@ static int af_rar4_next(int in,off_t *cursor,off_t length,af_rar_crc crc,
     return af_fail(EBADMSG);
 }
 
+/* RAR volumes. Read numbered siblings through pinned descriptors. A
+ * missing volume must fail even when libarchive reports an early EOF. */
+#define AF_RAR_PARTS 64
+struct af_volumes {
+    int fd[AF_RAR_PARTS];
+    off_t size[AF_RAR_PARTS],pos;
+    unsigned count,current,entries;
+    struct af_classic_member { uint32_t size,crc; } *members;
+    uint8_t split_name[PATH_MAX];
+    unsigned split_len;
+    uint8_t buffer[AF_AR_BUFFER];
+};
+
+static ssize_t af_volume_read(void *archive,void *opaque,const void **data) {
+    (void)archive;
+    struct af_volumes *v=opaque;
+    while (v->current<v->count && v->pos==v->size[v->current]) {
+        v->current++; v->pos=0;
+    }
+    if (v->current==v->count) return 0;
+    off_t left=v->size[v->current]-v->pos;
+    size_t n=left>AF_AR_BUFFER?AF_AR_BUFFER:(size_t)left;
+    if (af_read_at(v->fd[v->current],v->buffer,n,v->pos)) return -1;
+    v->pos+=n; *data=v->buffer;
+    return (ssize_t)n;
+}
+
+/* Only sizes, types and flags that fit the extraction limits are needed. */
+static int af_vint(const uint8_t **p,const uint8_t *end,unsigned *out) {
+    unsigned value=0;
+    for (unsigned shift=0;shift<=28 && *p<end;shift+=7) {
+        unsigned b=*(*p)++;
+        if (shift==28 && b>15) break;
+        value|=(b&127)<<shift;
+        if (!(b&128)) { *out=value; return 0; }
+    }
+    return af_fail(EBADMSG);
+}
+
+static int af_volume_check(struct af_volumes *v,af_rar_crc crc,bool *more,bool *split) {
+    unsigned part=v->count-1;
+    int fd=v->fd[part];
+    off_t length=v->size[part],at=8;
+    uint8_t h[65536];
+    if (af_read_at(fd,h,8,0) || memcmp(h,"Rar!\x1a\x07\x01\x00",8)) return af_fail(EBADMSG);
+    for (unsigned block=0;block<AF_AR_COUNT*2+4 && at<length;block++) {
+        size_t prefix=length-at<9?(size_t)(length-at):9;
+        if (prefix<5 || af_read_at(fd,h,prefix,at)) return af_fail(EBADMSG);
+        const uint8_t *p=h+4;
+        unsigned n,type,flags,extra=0,packed=0;
+        if (af_vint(&p,h+prefix,&n) || n>sizeof(h)-(size_t)(p-h)) return af_fail(EBADMSG);
+        size_t total=(size_t)(p-h)+n;
+        if ((off_t)total>length-at || af_read_at(fd,h+(p-h),n,at+(p-h)) ||
+            crc(0,h+4,total-4)!=af_u32(h)) return af_fail(EBADMSG);
+        const uint8_t *end=h+total;
+        if (af_vint(&p,end,&type) || af_vint(&p,end,&flags) ||
+            ((flags&1) && af_vint(&p,end,&extra)) || ((flags&2) && af_vint(&p,end,&packed)) ||
+            extra>(unsigned)(end-p)) return af_fail(EBADMSG);
+        end-=extra;
+        at+=(off_t)total+packed;
+        if (at>length) return af_fail(EBADMSG);
+        if (!block) {
+            unsigned main_flags,index=0;
+            if (type!=1 || af_vint(&p,end,&main_flags) ||
+                ((main_flags&2) && af_vint(&p,end,&index)) || index!=part) return af_fail(EBADMSG);
+            if (!(main_flags&1)) return part?af_fail(EBADMSG):0; /* single volume */
+        } else if (type==2) {
+            if (!!(flags&8)!=*split) return af_fail(EBADMSG);
+            if (!*split && ++v->entries>AF_AR_COUNT) return af_fail(EFBIG);
+            *split=!!(flags&16);
+        } else if (type==5) {
+            unsigned last;
+            if (af_vint(&p,end,&last) || last>1 || (!last && *split)) return af_fail(EBADMSG);
+            *more=last!=0;
+            return 0;
+        } else if (type!=3) return af_fail(ENOTSUP);
+    }
+    return af_fail(EBADMSG);
+}
+
+/* Classic volumes store a packed-chunk CRC on intermediate records.
+ * The last continuation carries the CRC for the complete decoded file.
+ * Keep this separate from libarchive, which may skip stored-file CRCs. */
+static int af_classic_check(struct af_volumes *v,af_rar_crc crc,bool *more,bool *split) {
+    unsigned part=v->count-1;
+    int fd=v->fd[part];
+    off_t length=v->size[part],at=7;
+    uint8_t h[65535];
+    if (af_read_at(fd,h,7,0) || memcmp(h,"Rar!\x1a\x07\0",7)) return af_fail(EBADMSG);
+    for (unsigned block=0;block<AF_AR_COUNT*2+4 && at<length;block++) {
+        if (length-at<7 || af_read_at(fd,h,7,at)) return af_fail(EBADMSG);
+        unsigned type=h[2],flags=af_u16(h+3),n=af_u16(h+5);
+        if (n<7 || n>length-at || af_read_at(fd,h+7,n-7,at+7) ||
+            (crc(0,h+2,n-2)&0xffff)!=af_u16(h)) return af_fail(EBADMSG);
+        if ((flags&0x8000) && n<11) return af_fail(EBADMSG);
+        unsigned packed=(flags&0x8000)?af_u32(h+7):0;
+        at+=n+(off_t)packed;
+        if (at>length) return af_fail(EBADMSG);
+        if (!block) {
+            if (type!=0x73 || (flags&0x80)) return af_fail(ENOTSUP);
+            if (!(flags&1)) return part?af_fail(EBADMSG):0;
+            if (!!(flags&0x100)!=(part==0)) return af_fail(EBADMSG);
+            if (!part) {
+                v->members=calloc(AF_AR_COUNT,sizeof(*v->members));
+                if (!v->members) return af_fail(ENOMEM);
+            }
+        } else if (type==0x74) {
+            if (!(flags&0x8000) || (flags&0x104)) return af_fail(ENOTSUP);
+            if (n<32 || !!(flags&1)!=*split) return af_fail(EBADMSG);
+            unsigned len=af_u16(h+26),size=af_u32(h+11);
+            if (!len || len>n-32 || len>=sizeof(v->split_name)) return af_fail(EBADMSG);
+            if (!*split) {
+                if (v->entries>=AF_AR_COUNT) return af_fail(EFBIG);
+                v->members[v->entries++].size=size;
+                memcpy(v->split_name,h+32,len);
+                v->split_len=len;
+            } else if (v->split_len!=len || memcmp(v->split_name,h+32,len) ||
+                       v->members[v->entries-1].size!=size) return af_fail(EBADMSG);
+            *split=!!(flags&2);
+            if (!*split) v->members[v->entries-1].crc=af_u32(h+16);
+        } else if (type==0x7b) {
+            unsigned index_at=7+((flags&2)?4:0);
+            if (!(flags&8) || n<index_at+2 || af_u16(h+index_at)!=part ||
+                (!(flags&1) && *split)) return af_fail(EBADMSG);
+            *more=!!(flags&1);
+            return 0;
+        } else if (type!=0x7a) return af_fail(ENOTSUP);
+    }
+    return af_fail(EBADMSG);
+}
+
+static int af_volume_open(struct af_volumes *v,const char *full,af_rar_crc crc,bool classic) {
+    int (*check)(struct af_volumes *,af_rar_crc,bool *,bool *)=classic?af_classic_check:af_volume_check;
+    bool more=false,split=false;
+    if (check(v,crc,&more,&split)) return -1;
+    if (!more) return 0;
+    /* Only replace the number in a terminal .part01.rar suffix. Never
+     * interpret a filename supplied by the archive as a volume path. */
+    size_t length=strlen(full);
+    if (length<10 || length>=PATH_MAX || strcasecmp(full+length-4,".rar")) return af_fail(EINVAL);
+    size_t pos=length-4;
+    while (pos && full[pos-1]>='0' && full[pos-1]<='9') pos--;
+    int width=(int)(length-4-pos);
+    if (pos<5 || strncasecmp(full+pos-5,".part",5) || width<1 || width>8 ||
+        strtoul(full+pos,NULL,10)!=1) return af_fail(EINVAL);
+    off_t total=v->size[0];
+    while (more) {
+        if (v->count==AF_RAR_PARTS) return af_fail(EFBIG);
+        char path[PATH_MAX];
+        int n=snprintf(path,sizeof(path),"%.*s%0*u%s",(int)pos,full,width,v->count+1,full+length-4);
+        if (n<0 || n>=PATH_MAX) return af_fail(ENAMETOOLONG);
+        int fd=open(path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        if (fd<0) return -1;
+        v->fd[v->count++]=fd;
+        struct stat st;
+        if (fstat(fd,&st)) return -1;
+        if (!S_ISREG(st.st_mode) || st.st_size<=0) return af_fail(EINVAL);
+        if (st.st_size>AF_AR_LIMIT-total) return af_fail(EFBIG);
+        total+=st.st_size;
+        v->size[v->count-1]=st.st_size;
+        if (check(v,crc,&more,&split)) return -1;
+    }
+    return 0;
+}
+
 /* RAR support is optional on a minimal installation. Use only the RAR
  * readers, with the same constrained output path as the ZIP decoder. */
-static int af_rar_reader(int in,int root,off_t length,bool classic) {
+static int af_rar_reader(int in,int root,off_t length,bool classic,const char *full) {
     void *lib=dlopen("libarchive.so.13",RTLD_NOW|RTLD_LOCAL);
     if (!lib) return af_fail(ENOTSUP);
     void *(*create)(void)=dlsym(lib,"archive_read_new");
     int (*rar)(void *)=dlsym(lib,"archive_read_support_format_rar");
     int (*rar5)(void *)=dlsym(lib,"archive_read_support_format_rar5");
     int (*begin)(void *,int,size_t)=dlsym(lib,"archive_read_open_fd");
+    int (*stream)(void *,void *,int (*)(void *,void *),ssize_t (*)(void *,void *,const void **),
+                  int (*)(void *,void *))=dlsym(lib,"archive_read_open");
+    struct af_volumes volumes={.fd={in},.size={length},.count=1};
     int (*header)(void *,void **)=dlsym(lib,"archive_read_next_header");
     const char *(*name)(void *)=dlsym(lib,"archive_entry_pathname");
     const char *(*linkname)(void *)=dlsym(lib,"archive_entry_hardlink");
@@ -225,16 +393,22 @@ static int af_rar_reader(int in,int root,off_t length,bool classic) {
     int rc=-1;
     errno=ENOTSUP;
     if (!create || !rar || !begin || !header || !name || !linkname || !encrypted || !kind || !size || !data || !finish ||
-        (classic && !crc))
+        !crc || !stream)
         goto done;
+    if (af_volume_open(&volumes,full,crc,classic)) goto done;
     a=create();
-    if (!a || rar(a) || (rar5 && rar5(a)) || begin(a,in,AF_AR_BUFFER)) { errno=ENOTSUP; goto done; }
+    if (!a || rar(a) || (rar5 && rar5(a)) ||
+        (volumes.count>1 ? stream(a,&volumes,NULL,af_volume_read,NULL) : begin(a,in,AF_AR_BUFFER))) { errno=ENOTSUP; goto done; }
     unsigned budget=AF_AR_LIMIT;
     for (unsigned count=0;;count++) {
         void *entry=NULL;
         int status=header(a,&entry);
         /* Some truncated RAR headers look like EOF before the first member. */
-        if (status==1 && count) { rc=0; break; }
+        if (status==1 && count) {
+            if (volumes.count>1 && count!=volumes.entries) errno=EBADMSG;
+            else rc=0;
+            break;
+        }
         if (status || !entry) { errno=EBADMSG; break; }
         unsigned mode=kind(entry);
         bool directory=mode==S_IFDIR;
@@ -244,7 +418,10 @@ static int af_rar_reader(int in,int root,off_t length,bool classic) {
         }
         if (count>=AF_AR_COUNT || left<0 || left>budget) { errno=EFBIG; break; }
         uint32_t actual=0,expected=0;
-        if (classic && af_rar4_next(in,&cursor,length,crc,left,&expected)) break;
+        if (volumes.members) {
+            if (count>=volumes.entries || volumes.members[count].size!=left) { errno=EBADMSG; break; }
+            expected=volumes.members[count].crc;
+        } else if (classic && af_rar4_next(in,&cursor,length,crc,left,&expected)) break;
         budget-=left;
         int fd=af_member(root,name(entry),directory);
         if (fd<0) break;
@@ -264,6 +441,8 @@ static int af_rar_reader(int in,int root,off_t length,bool classic) {
 done:;
     int saved=errno;
     if (a && finish(a) && !rc) { rc=-1; saved=EIO; }
+    free(volumes.members);
+    while (volumes.count>1) close(volumes.fd[--volumes.count]);
     dlclose(lib); errno=saved;
     return rc;
 }
@@ -289,7 +468,7 @@ static inline int af_extract(const char *full,const char *dir,const char *leaf) 
         int root=open(temp,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
         if (root<0) rc=-1;
         else if (!memcmp(hdr,"PK",2)) rc=af_zip_reader(in,root,st.st_size);
-        else if (!memcmp(hdr,"Rar!\x1a\x07",6) && hdr[6]<=1) rc=af_rar_reader(in,root,st.st_size,hdr[6]==0);
+        else if (!memcmp(hdr,"Rar!\x1a\x07",6) && hdr[6]<=1) rc=af_rar_reader(in,root,st.st_size,hdr[6]==0,full);
         else rc=af_fail(ENOTSUP);
         if (!rc) rc=af_move(temp,dest);
         int saved=errno;
