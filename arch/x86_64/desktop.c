@@ -93,6 +93,7 @@ struct surface {
     struct region input, next_input; bool input_set, next_input_set, input_changed;
     bool attached, mapped, configured, acked, fullscreen, opaque;
     bool minimized, maximized, placed, configure_pending, configure_deferred;
+    bool boxed;                                     /* fullscreen, and the client has drawn for that state: place_filling() */
     int screen; bool screen_set; unsigned entered;   /* display slot of a toplevel; wl_output slots this surface entered */
     int tile, workspace; bool desktop_hidden;       /* aurora_wm.h: AURORA_TILE_*, workspace index, minimized by "show desktop" */
     bool parked;                                    /* another user's session's window (aurora_session.h): off the window list */
@@ -483,6 +484,23 @@ static void surface_input(struct wl_client* c, struct wl_resource* resource, str
     if (!region) region_clear(&surface->next_input);
     surface->input_changed = true; surface->next_input_set = region != NULL;
 }
+/* Fullscreen windows smaller than their display (games round, gfx). A game that set a 640x480 display mode has a
+ * 4:3 picture, scaled by its driver, on a 16:9 display: xdg-shell wants it in the middle on black, with nothing of
+ * the desktop or of the windows below showing beside it. The state counts once the client has acknowledged the
+ * fullscreen configure and committed (boxed), so an ordinary application going fullscreen is not shown in a black
+ * frame for the moment its old, smaller picture is still up. */
+static bool boxed(const struct surface* s) { return aurora_mode && s->kind == ROLE_TOPLEVEL && s->fullscreen && s->boxed && !s->x11; }
+static void place_filling(struct surface* s, struct popup_box a) {   /* maximized or fullscreen in area a */
+    struct popup_box b; s->x = a.x; s->y = a.y;
+    if (!boxed(s) || !s->pixels || window_bounds(s, &b) <= 0) return;
+    if (b.w < a.w) s->x = a.x + (a.w - b.w) / 2 - b.x;
+    if (b.h < a.h) s->y = a.y + (a.h - b.h) / 2 - b.y;
+}
+static bool letterboxed(struct surface* s, struct popup_box* area) {   /* the display area a smaller fullscreen picture leaves black */
+    struct popup_box b;
+    if (!boxed(s) || !s->mapped || !s->pixels || window_bounds(s, &b) <= 0) return false;
+    *area = work_area(surface_screen(s), true); return b.w < area->w || b.h < area->h;
+}
 /* An X window's configure (aurora_xwm.c): the outer frame Aurora wants, for its state. */
 static void x11_configure(struct surface* s) {
     if (!s->role || !s->resource) return;
@@ -501,7 +519,7 @@ static void configure(struct surface* surface) {
     int w=width,h=height;
     if(aurora_mode){w=surface->requested_w;h=surface->requested_h;
         if(surface->fullscreen||surface->maximized){struct popup_box a=work_area(surface_screen(surface),surface->fullscreen);
-            w=a.w;h=a.h;surface->x=a.x;surface->y=a.y;surface->screen=surface_screen(surface)->index;surface->screen_set=true;}}
+            w=a.w;h=a.h;place_filling(surface,a);surface->screen=surface_screen(surface)->index;surface->screen_set=true;}}
     if(aurora_mode&&surface->tile&&!surface->fullscreen&&!surface->maximized){struct popup_box a=wm_tile_area(surface);w=a.w;h=a.h;surface->x=a.x;surface->y=a.y;}
     printf("[64] DESKTOP CONFIGURE surface=%u %dx%d\n",wl_resource_get_id(surface->resource),w,h);fflush(stdout);
     uint32_t values[8];unsigned count=0,version=wl_resource_get_version(surface->role);
@@ -720,6 +738,11 @@ static void apply_tree(struct surface* root) {
         if(ready<0){surface->geometry_clamp=false;if(surface->xdg)wl_resource_post_error(surface->xdg,XDG_SURFACE_ERROR_INVALID_SIZE,"geometry outside surface bounds");continue;}
         surface->geometry_clamp=false;
         surface->geometry_x=bounds.x;surface->geometry_y=bounds.y;surface->geometry_w=bounds.w;surface->geometry_h=bounds.h;
+    }
+    struct surface* top=root_surface(root);   /* a fullscreen window's picture (its own or a subsurface's) may have a new size */
+    if(aurora_mode&&top&&top->kind==ROLE_TOPLEVEL&&!top->x11){
+        if(!top->fullscreen)top->boxed=false;
+        else{if(!top->configure_pending)top->boxed=true;if(top->boxed)place_filling(top,work_area(surface_screen(top),true));}
     }
     if(aurora_mode&&root->kind==ROLE_TOPLEVEL&&root->pixels&&!root->placed){
         root->placed=true;
@@ -967,9 +990,26 @@ static void positioner_parent_configure(struct wl_client* c,struct wl_resource* 
 static const struct xdg_positioner_interface positioner_interface={.destroy=destroy_request,.set_size=positioner_size,.set_anchor_rect=positioner_rect,.set_anchor=positioner_anchor,.set_gravity=positioner_gravity,.set_constraint_adjustment=positioner_adjust,.set_offset=positioner_offset,
     .set_reactive=positioner_reactive,.set_parent_size=positioner_parent_size,.set_parent_configure=positioner_parent_configure};
 
+/* xdg-shell lets a client destroy a surface's role object (and its xdg_surface) and create them again for the same
+ * wl_surface; Wine hides and shows a window that way. The role kind used to stay for ever, so the second
+ * get_xdg_surface was a protocol error ("surface already has role or buffer") that ended the program - an
+ * installer's "Setup" window, hidden before it was ever drawn (games round). A toplevel whose role object is gone
+ * starts over as a plain surface: nothing of the old window's state survives into the next one. */
+static void role_reset(struct surface* s){
+    if(s->kind!=ROLE_TOPLEVEL)return;
+    /* Not while a popup still names this surface as its parent: with the kind gone the surface could itself become
+     * that popup's popup (or subsurface), a parent cycle the family walks never leave. It keeps its kind then, and
+     * any new role is refused as before. */
+    struct surface* p;wl_list_for_each(p,&popups,popup_link)if(p->popup_parent==s)return;
+    s->configured=s->acked=false;s->configure_pending=s->configure_deferred=false;s->geometry_w=s->geometry_h=0;s->geometry_clamp=false;
+    s->placed=s->minimized=s->maximized=s->fullscreen=s->boxed=s->desktop_hidden=s->parked=false;s->tile=0;
+    s->x=s->y=s->saved_x=s->saved_y=s->saved_w=s->saved_h=0;
+    s->requested_w=s->requested_h=s->min_w=s->min_h=s->max_w=s->max_h=0;s->title[0]=s->app_id[0]=0;
+    s->kind=ROLE_NONE;
+}
 static void role_destroy(struct wl_resource* r) { struct surface* s=wl_resource_get_user_data(r),*o;cancel_move(s);list_reset(&s->window_link);s->role=NULL;refresh_scene();
     wl_list_for_each(o,&surfaces,link)if(o->transient_for==s)o->transient_for=s->transient_for;s->transient_for=NULL; /* its children follow its parent */
-    surface_release(s); }
+    role_reset(s);surface_release(s); }
 static void top_parent(struct wl_client* c,struct wl_resource* r,struct wl_resource* parent) {
     (void)c;struct surface* s=wl_resource_get_user_data(r),*p=parent?wl_resource_get_user_data(parent):NULL;
     if(p&&(!p->resource||p->role!=parent))p=NULL; /* a parent whose wl_surface is gone counts as no parent */
@@ -1249,7 +1289,8 @@ static void pointer_update(void) {
     struct surface* active=popup_family(focus);
     if(!target&&aurora_mode)wl_list_for_each_reverse(root,&x11_overrides,window_link)if(root->mapped&&(target=hit_family(root)))break;   /* X menus are on top */
     if(!target&&active&&active->kind==ROLE_TOPLEVEL)target=hit_family(active);
-    if(!target&&aurora_mode)wl_list_for_each_reverse(root,&windows,window_link){if(!root->mapped)continue;target=hit_family(root);if(target)break;}
+    if(!target&&aurora_mode)wl_list_for_each_reverse(root,&windows,window_link){if(!root->mapped)continue;target=hit_family(root);if(target)break;
+        struct popup_box bars;if(letterboxed(root,&bars)&&box_intersect(bars,(struct popup_box){pointer_x,pointer_y,1,1},NULL))break;}   /* the black beside a fullscreen picture hides them */
     if (!target&&!aurora_mode) wl_list_for_each_reverse(root, &surfaces, link) {
         if (root==active||root->parent || !root->mapped || root->kind != ROLE_TOPLEVEL) continue;
         target=hit_family(root);
@@ -1504,15 +1545,21 @@ static void item_add(struct surface* s) {
     if (x0 < x1 && y0 < y1) box = (struct popup_box){(int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0)};
     items[item_count++] = (struct item){s, x, y, w, h, box, s->view, 1, 120};
 }
+#define BACKDROPS 4
+static struct backdrop { size_t item; struct popup_box box; } backdrops[BACKDROPS], last_backdrops[BACKDROPS];   /* black below items[item] */
+static int backdrop_count, last_backdrop_count;
 static void items_family(struct surface* root) {
     struct surface *owner = root, *s; struct wl_list* position = root->children.next;
+    struct popup_box bars; size_t first = item_count; bool box = backdrop_count < BACKDROPS && letterboxed(root, &bars);
+    if (box) backdrops[backdrop_count++] = (struct backdrop){first, bars};
     while ((s = next_plane(root, &owner, &position, false))) item_add(s);
     struct surface* popup; wl_list_for_each(popup, &popups, popup_link) if (popup->mapped && popup_family(popup) == root) {
         owner = popup; position = popup->children.next; while ((s = next_plane(popup, &owner, &position, false))) item_add(s);
     }
+    if (box && item_count == first) backdrop_count--;   /* nothing of the window is drawn */
 }
 static void items_build(void) {
-    struct surface* root; item_count = 0;
+    struct surface* root; item_count = 0; backdrop_count = 0;
     if (aurora_mode && (aurora_wm_overview() || aurora_lock_active())) return;   /* overview: thumbnails; locked: nothing */
     if (aurora_mode) { wl_list_for_each(root, &windows, window_link) if (root->mapped) items_family(root);
         wl_list_for_each(root, &x11_overrides, window_link) if (root->mapped) items_family(root);   /* X menus and tooltips */
@@ -1576,9 +1623,19 @@ static void draw_background(struct popup_box p) {
     if (aurora_mode && painting) { aurora_output_wallpaper(painting, canvas, stride, p.x, p.y, p.w, p.h); return; }
     for (int32_t y = p.y; y < p.y + p.h; y++) for (int32_t x = p.x; x < p.x + p.w; x++) canvas[(size_t)y * stride + x] = 0x101522;
 }
+static void draw_black(struct popup_box p) {
+    for (int32_t y = p.y; y < p.y + p.h; y++) memset(canvas + (size_t)y * stride + p.x, 0, (size_t)p.w * 4);
+}
+/* start: the item whose opaque area covers the piece (nothing below it shows), or -1: down to the background. */
 static void draw_piece(struct popup_box p, ssize_t start) {
-    if (start < 0) { draw_background(p); start = 0; }
-    for (size_t j = (size_t)start; j < item_count; j++) { struct popup_box c; if (box_intersect(p, items[j].box, &c)) draw_item(&items[j], c); }
+    size_t from = start < 0 ? 0 : (size_t)start; bool background = start < 0; struct popup_box c;
+    for (int k = backdrop_count - 1; k >= 0; k--)   /* the black around a fullscreen picture covers its display: start there */
+        if ((ssize_t)backdrops[k].item > start && box_intersect(p, backdrops[k].box, &c) && box_equal(c, p)) { from = backdrops[k].item; background = false; break; }
+    if (background) draw_background(p);
+    for (size_t j = from; j < item_count; j++) {
+        for (int k = 0; k < backdrop_count; k++) if (backdrops[k].item == j && (ssize_t)j > start && box_intersect(p, backdrops[k].box, &c)) draw_black(c);
+        if (box_intersect(p, items[j].box, &c)) draw_item(&items[j], c);
+    }
     stats.drawn_pixels += (uint64_t)box_area(p);
 }
 /* Painter's algorithm per damage rectangle, starting each piece at the topmost opaque cover. */
@@ -1635,6 +1692,13 @@ static void collect_damage(void) {
     wl_list_for_each(s, &surfaces, link) {
         if (s->listed != paint_serial && s->was_shown) { damage_screen(s->shown); s->was_shown = false; }
         rects_clear(&s->content_damage);
+    }
+    bool bars = backdrop_count == last_backdrop_count;   /* the black areas as painted last time? */
+    for (int k = 0; bars && k < backdrop_count; k++) bars = backdrops[k].item == last_backdrops[k].item && box_equal(backdrops[k].box, last_backdrops[k].box);
+    if (!bars) {
+        for (int k = 0; k < last_backdrop_count; k++) damage_screen(last_backdrops[k].box);
+        for (int k = 0; k < backdrop_count; k++) damage_screen(backdrops[k].box);
+        memcpy(last_backdrops, backdrops, sizeof(backdrops)); last_backdrop_count = backdrop_count;
     }
     size_t same = 0;
     while (same < item_count && same < last_count && items[same].s == last_order[same]) same++;
@@ -1755,6 +1819,10 @@ static void paint_output(struct aurora_output* o, unsigned draw) {
         output_items[j] = it;
     }
     struct item* desktop_items = items; items = output_items;
+    /* the black around a fullscreen picture, in this output's pixels like the items (logical boxes only coincide with
+     * them on one 1x display at the origin) */
+    struct backdrop desktop_backdrops[BACKDROPS]; memcpy(desktop_backdrops, backdrops, sizeof(backdrops));
+    for (int k = 0; k < backdrop_count; k++) { struct popup_box b; backdrops[k].box = output_rect(o, backdrops[k].box, &b) ? b : (struct popup_box){0, 0, 0, 0}; }
     canvas = o->canvas; stride = (unsigned)o->mode_w; painting = o;
     bool launchpad = o->primary && (draw & (1U << SHELL_LAUNCHPAD));   /* Launchpad covers the primary screen whole */
     for (int i = 0; i < screen_damage_count && !launchpad; i++) { struct popup_box r; if (output_damage(o, screen_damage[i], &r)) paint_rect(r); }
@@ -1778,7 +1846,7 @@ static void paint_output(struct aurora_output* o, unsigned draw) {
             aurora_a11y_magnify(o->canvas, o->mode_w, o->mode_h, (size_t)o->mode_w, (int)lx, (int)ly, (int)lw, (int)lh, (int)AURORA_PHYS_X(o, pointer_x), (int)AURORA_PHYS_Y(o, pointer_y));
         }
     }
-    items = desktop_items; painting = NULL;
+    items = desktop_items; painting = NULL; memcpy(backdrops, desktop_backdrops, sizeof(backdrops));
 }
 static struct popup_box shell_global(struct popup_box b) { struct aurora_output* p = aurora_output_primary(); b.x += p->x; b.y += p->y; return b; }
 static void paint(void) {
