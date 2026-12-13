@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 struct cloud_output { int fd; size_t remaining; };
@@ -137,11 +138,181 @@ done:
 #undef DAV_SET
 }
 
-static inline int cloud_main(int argc,char **argv) {
-    if (argc!=3 || (strcmp(argv[0],"push") && strcmp(argv[0],"pull"))) {
-        fputs("Usage: cloud push|pull LOCAL_FILE REMOTE_NAME\nSet NEXUS_DAV_URL and optionally NEXUS_DAV_USER, NEXUS_DAV_CA.\n",stderr);
+/* Only accept named accounts. In particular, never interpret input as an
+ * inline backend definition, additional flags or a second remote. */
+static int cloud_remote(const char *spec) {
+    const char *colon=strchr(spec,':');
+    if (!colon || colon==spec || *spec=='-' || colon[1]=='/' ||
+        strpbrk(colon+1,":\\")) return 0;
+    for (const char *p=spec;p<colon;p++)
+        if (!((*p>='A' && *p<='Z') || (*p>='a' && *p<='z') ||
+              (*p>='0' && *p<='9') || *p=='_' || *p=='-')) return 0;
+    for (const char *p=colon+1;*p;) {
+        size_t n=strcspn(p,"/");
+        if (!n || (n==1 && *p=='.') || (n==2 && !strncmp(p,"..",2))) return 0;
+        for (size_t i=0;i<n;i++) if ((unsigned char)p[i]<32 || p[i]==127) return 0;
+        p+=n;
+        if (*p) p++;
+    }
+    return 1;
+}
+
+static int cloud_help(int status) {
+    fputs("cloud config                  Connect Google Drive (drive), OneDrive (onedrive),\n"
+          "                              Dropbox (dropbox) or another rclone provider\n"
+          "cloud accounts                List configured account names\n"
+          "cloud ls ACCOUNT:folder       Browse files and subfolders\n"
+          "cloud upload|download LOCAL_DIR ACCOUNT:folder [--dry-run]\n"
+          "                              Copy missing files recursively, skip existing names\n"
+          "                              Files named rclone.conf* are excluded\n"
+          "cloud photos NEW_DIR ACCOUNT:folder [--dry-run]\n"
+          "                              Import photos from a phone or PC\n"
+          "cloud send-note|receive-note LOCAL.txt ACCOUNT:folder/NAME.txt\n"
+          "                              Exchange a text file up to 64 KiB\n"
+          "cloud check LOCAL_DIR ACCOUNT:folder\n"
+          "                              Compare contents in both locations by reading files\n"
+          "cloud push|pull LOCAL_FILE REMOTE_NAME\n"
+          "                              Single file via HTTPS WebDAV using NEXUS_DAV_URL\n"
+          "                              Optional NEXUS_DAV_USER and NEXUS_DAV_CA\n",
+          status ? stderr : stdout);
+    return status;
+}
+
+/* A handoff is always an explicit file. Never send terminal input or
+ * print remote text to the terminal. Reject binary and escape sequences. */
+static int cloud_text(int fd) {
+    struct stat st;
+    if (fd<0 || fstat(fd,&st) || !S_ISREG(st.st_mode) ||
+        st.st_size<=0 || st.st_size>65536 || lseek(fd,0,SEEK_SET)<0) return 0;
+    unsigned char buf[4096];
+    for (off_t pos=0;pos<st.st_size;) {
+        ssize_t n=read(fd,buf,sizeof(buf));
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return 0;
+        for (ssize_t i=0;i<n;i++)
+            if ((buf[i]<32 && buf[i]!='\n' && buf[i]!='\r' && buf[i]!='\t') || buf[i]==127) return 0;
+        pos+=n;
+    }
+    return 1;
+}
+
+static int cloud_note(int send_note,const char *local,const char *spec) {
+    const char *name=strrchr(spec,'/');
+    name=name ? name+1 : strchr(spec,':')+1;
+    size_t n=strlen(name),m=strlen(local);
+    if (n<5 || n>NAME_MAX || *name=='.' || strcmp(name+n-4,".txt") ||
+        strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")!=n ||
+        m<5 || strcmp(local+m-4,".txt") || m>=PATH_MAX || strlen(spec)>=PATH_MAX) {
+        fputs("Use .txt files and a simple remote filename such as meeting-1.txt.\n",stderr);
         return 2;
     }
+    const char *exe="/usr/bin/rclone";
+    if (send_note) {
+        int fd=open(local,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        int valid=cloud_text(fd);
+        if (fd>=0) close(fd);
+        if (!valid) {
+            fputs("Choose a nonempty plain text file up to 64 KiB.\n",stderr);
+            return 2;
+        }
+        execl(exe,"rclone","copyto","--immutable","--checksum","--no-update-modtime",
+              "--max-transfer=65537","--cutoff-mode=HARD","--retries=1",
+              "--copy-links=false","--links=false","--",local,spec,(char *)NULL);
+        perror("Start note transfer");
+        return 127;
+    }
+    /* Match a literal filename in its parent, so a directory named *.txt
+     * cannot cause a recursive download or a concatenation of its children. */
+    char parent[PATH_MAX],filter[NAME_MAX+12],tmp[PATH_MAX];
+    struct stat st;
+    if (!lstat(local,&st) || errno!=ENOENT ||
+        snprintf(tmp,sizeof(tmp),"%s.note-XXXXXX",local)>=(int)sizeof(tmp)) {
+        fputs("Choose a new local filename for the incoming note.\n",stderr);
+        return 2;
+    }
+    memcpy(parent,spec,name-spec);
+    parent[name-spec]=0;
+    snprintf(filter,sizeof(filter),"--include=/%s",name);
+    int fd=mkstemp(tmp);
+    if (fd<0) {perror("Create note");return 1;}
+    pid_t child=fork();
+    if (!child) {
+        if (dup2(fd,STDOUT_FILENO)<0) _exit(1);
+        if (fd!=STDOUT_FILENO) close(fd);
+        execl(exe,"rclone","cat","--max-depth=1","--count=65537","--retries=1",
+              "--copy-links=false","--links=false",filter,"--",parent,(char *)NULL);
+        _exit(127);
+    }
+    int status=0;
+    pid_t waited=-1;
+    if (child>0) do { waited=waitpid(child,&status,0); } while (waited<0 && errno==EINTR);
+    int ok=waited>0 && WIFEXITED(status) && !WEXITSTATUS(status) && cloud_text(fd) && !fsync(fd);
+    if (close(fd)) ok=0;
+    if (ok && !renameat2(AT_FDCWD,tmp,AT_FDCWD,local,RENAME_NOREPLACE)) return 0;
+    unlink(tmp);
+    fputs("Cannot receive note. Check the path, format and 64 KiB limit.\n",stderr);
+    return 1;
+}
+
+static int cloud_folder(int argc,char **argv) {
+    const char *exe="/usr/bin/rclone",*cmd=argv[0];
+    const char *exclude_config="--exclude=rclone.conf*";
+    umask(0077);
+    if (argc==3 && (!strcmp(cmd,"send-note") || !strcmp(cmd,"receive-note")) &&
+        !strchr(argv[1],':') && cloud_remote(argv[2]))
+        return cloud_note(!strcmp(cmd,"send-note"),argv[1],argv[2]);
+    if (!strcmp(cmd,"photos") && (argc==3 || (argc==4 && !strcmp(argv[3],"--dry-run"))) &&
+        *argv[1] && !strchr(argv[1],':') && cloud_remote(argv[2]) && strchr(argv[2],':')[1]) {
+        struct stat st;
+        if (!lstat(argv[1],&st) || errno!=ENOENT || (argc==3 && mkdir(argv[1],0700))) {
+            fputs("Choose a new photo directory inside an existing directory.\n",stderr);
+            return 2;
+        }
+        execl(exe,"rclone","copy","--ignore-existing","--ignore-case",
+              "--include=*.{jpg,jpeg,png,heic,heif,webp,avif,dng}","--max-size=50M",
+              "--max-transfer=512M","--cutoff-mode=HARD","--retries=1","--transfers=1",
+              "--copy-links=false","--links=false",argc==4?"--dry-run":"--verbose",
+              "--",argv[2],argv[1],(char *)NULL);
+    } else if (argc==1 && !strcmp(cmd,"config")) {
+        if (!isatty(STDIN_FILENO)) {
+            fputs("Run /bin/aurora-app cloud config in Open Shell for interactive setup.\n",stderr);
+            return 2;
+        }
+        fputs("Choose n to add an account. Use a name like work or photos.\n"
+              "Storage types: drive (Google Drive), onedrive, dropbox, sftp (phone or PC).\n",stderr);
+        execl(exe,"rclone","config",(char *)NULL);
+    } else if (argc==1 && !strcmp(cmd,"accounts")) {
+        execl(exe,"rclone","listremotes",(char *)NULL);
+    } else if (argc==2 && !strcmp(cmd,"ls") && cloud_remote(argv[1])) {
+        execl(exe,"rclone","lsf","--",argv[1],(char *)NULL);
+    } else {
+        int up=!strcmp(cmd,"upload"),down=!strcmp(cmd,"download"),check=!strcmp(cmd,"check");
+        if ((!up && !down && !check) ||
+            (argc!=3 && !(argc==4 && !check && !strcmp(argv[3],"--dry-run"))) ||
+            !*argv[1] || strchr(argv[1],':') || !cloud_remote(argv[2])) return cloud_help(2);
+        struct stat st;
+        if (lstat(argv[1],&st) ? (!down || errno!=ENOENT) : !S_ISDIR(st.st_mode)) {
+            fputs("Choose a local directory. A download may also use a new directory.\n",stderr);
+            return 2;
+        }
+        if (check) {
+            execl(exe,"rclone","check","--download","--checkers=2",exclude_config,"--",argv[1],argv[2],(char *)NULL);
+        } else {
+            execl(exe,"rclone","copy","--ignore-existing","--create-empty-src-dirs",
+                  "--no-update-dir-modtime","--transfers=2","--checkers=2",
+                  "--copy-links=false","--links=false",exclude_config,
+                  argc==4?"--dry-run":"--verbose","--",up?argv[1]:argv[2],
+                  up?argv[2]:argv[1],(char *)NULL);
+        }
+    }
+    perror("Cannot start /usr/bin/rclone");
+    return 127;
+}
+
+static inline int cloud_main(int argc,char **argv) {
+    if (!argc || !strcmp(argv[0],"help")) return cloud_help(0);
+    if (strcmp(argv[0],"push") && strcmp(argv[0],"pull")) return cloud_folder(argc,argv);
+    if (argc!=3) return cloud_help(2);
     const char *user=getenv("NEXUS_DAV_USER");
     char *password=NULL;
     if(user && *user) {
