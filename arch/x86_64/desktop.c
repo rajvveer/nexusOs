@@ -165,7 +165,7 @@ static unsigned shell_dirty = SHELL_ALL;
 static struct popup_box shell_shown[SHELL_COUNT]; static bool shell_was[SHELL_COUNT];
 #define FRAME_NS 16666667ULL
 static uint64_t nanoseconds(void);
-static uint64_t last_paint_ns;
+static uint64_t last_paint_ns;   /* the frame slot of the last paint: slots are FRAME_NS apart while frames follow each other (frame_painted) */
 /* Learned oversleep of timed waits. Guest timeouts end on host timer ticks (about 15.6 ms on a
  * default Windows host), so a frame may start up to this much early instead of a whole tick late. */
 static uint64_t wake_slack_ns = 2000000;
@@ -175,6 +175,15 @@ static uint64_t wake_slack_ns = 2000000;
 static struct wl_client* boost_client; static uint64_t boost_until; static bool paint_asap;
 static void input_boost(struct surface* target) { if (target && target->resource) { boost_client = wl_resource_get_client(target->resource); boost_until = nanoseconds() + 60000000ULL; } }
 static uint64_t frame_due(void) { return last_paint_ns + FRAME_NS - (wake_slack_ns < FRAME_NS / 2 ? wake_slack_ns : FRAME_NS / 2); }
+/* A frame was painted (or frame callbacks sent) at `now`. While one frame follows the other, the next slot is a whole
+ * frame after this one's slot, not after the moment this paint happened to end: measured from `now`, every frame was
+ * late by its own cost plus the wake-up's rounding, and a program waiting for the display (swap interval 1) ran at 52
+ * to 56 frames a second instead of 60 (games round, gfx). A paint outside its slot - the first after a pause, an input
+ * boost's immediate paint, one that took longer than a frame - starts a new phase. */
+static void frame_painted(uint64_t now) {
+    uint64_t slot = last_paint_ns + FRAME_NS;
+    last_paint_ns = now + FRAME_NS / 2 >= slot && now < slot + FRAME_NS ? slot : now;
+}
 static bool stats_enabled;
 static struct { unsigned paints, cursor_only, commits; uint64_t paint_ns, paint_max_ns, present_bytes, copy_ns, copy_bytes, drawn_pixels, last_report, stage_ns[3], commit_wait_ns, client_ns, first_commit, frame_sent; unsigned waits, turns; } stats;
 static uint8_t pressed[(KEY_MAX + 8) / 8];
@@ -1861,6 +1870,11 @@ static void paint(void) {
     uint64_t start = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID);
     if (aurora_mode) { struct surface* s; wl_list_for_each(s, &windows, window_link) if (s->x11) aurora_xwm_sync(s->x11, s->x, s->y, s->minimized); }   /* X frames follow moves */
     if (ime_scene) { ime_scene = false; refresh_scene(); }
+    /* Frame callbacks first, and on the wire: what the clients committed is already copied, so they can draw their next
+     * frame while this one is composed and presented. With the GPU a 1920x1080 frame takes 8 to 10 ms to present; told
+     * only afterwards, a program waiting for the display missed every tenth slot (games round, gfx). The flush may end a
+     * client whose socket is broken: it comes before the scene is listed. */
+    bool framed = send_frames(); if (framed) wl_display_flush_clients(display);
     items_build(); collect_damage();
     struct popup_box bounds[SHELL_COUNT]; bool visible[SHELL_COUNT]; unsigned draw = 0;   /* bounds: primary-output coordinates */
     bool covered = shell_was[SHELL_LAUNCHPAD] && shell_element(SHELL_LAUNCHPAD, &bounds[SHELL_LAUNCHPAD]) && !(shell_dirty & (1U << SHELL_LAUNCHPAD));
@@ -1893,11 +1907,11 @@ static void paint(void) {
     uint64_t drawn = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID);
     if (drew || cursor_dirty) present(true);
     if (drew) { uint64_t presented = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID); stats.stage_ns[0] += staged - start; stats.stage_ns[1] += drawn - staged; stats.stage_ns[2] += presented - drawn; }
-    bool framed = send_frames(); paint_asap = false;
+    paint_asap = false;
     if (stats_enabled && drew) { uint64_t at = nanoseconds(); if (stats.first_commit) { stats.commit_wait_ns += at - stats.first_commit; stats.waits++; } stats.first_commit = 0; stats.frame_sent = at; }
     dirty = false;
     uint64_t cost = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID) - start;
-    if (drew || framed) last_paint_ns = nanoseconds();   /* frame callbacks alone also follow the cadence */
+    if (drew || framed) frame_painted(nanoseconds());   /* frame callbacks alone also follow the cadence */
     if (drew) { stats.paints++; stats.paint_ns += cost; if (cost > stats.paint_max_ns) stats.paint_max_ns = cost; }
 }
 struct mime_type { struct mime_type* next; char name[]; };
