@@ -24,6 +24,8 @@
 #include "aurora_dmabuf.h"
 #include "aurora_protocols.h"
 #include "aurora_wineapps.h"
+#include "aurora_steam.h"
+#include "aurora_games.h"   /* games round (play): the games disk as the Wine prefix, frames per client */
 #include "aurora_power.h"
 #include "aurora_services.h"
 #include "aurora_outputs.h"
@@ -628,6 +630,7 @@ static bool cache_surface(struct surface* surface) {
             wl_buffer_send_release(surface->buffer); detach_buffer(surface);
             if (stats_enabled && !stats.first_commit) { stats.first_commit = nanoseconds(); if (stats.frame_sent) { stats.client_ns += stats.first_commit - stats.frame_sent; stats.turns++; } }
             stats.copy_ns += cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID) - started; stats.commits++;
+            if (surface->kind != ROLE_CURSOR && surface->resource) aurora_games_frame(wl_resource_get_client(surface->resource), w, h);   /* games round (play): presented frames per client (control command "frames") */
         } else { free(surface->cache.pixels); surface->cache.pixels = NULL; surface->cache.in_place = false; }
         surface->cache.width = w; surface->cache.height = h; surface->cache.buffer_changed = true;
         surface->attached = false;
@@ -2939,6 +2942,7 @@ static int setup(void) {
     if(!wl_global_create(display,&wl_compositor_interface,4,NULL,bind_compositor)||!wl_global_create(display,&xdg_wm_base_interface,5,NULL,bind_shell)||!wl_global_create(display,&wl_seat_interface,5,NULL,bind_seat))return -1;
     outputs_sync();   /* one wl_output per display */
     if(aurora_control_init(wl_display_get_event_loop(display)))aurora_outputs_control(outputs_changed);   /* Settings > Displays */
+    if(aurora_mode)aurora_games_init();   /* games round (play): WINEPREFIX on the games disk when one is mounted; control command "frames" */
     if(aurora_mode)aurora_sak_init(display);   /* the secure attention key's dialog check (aurora_sak.h) */
     if(aurora_mode)aurora_session_init(display);   /* user sessions: the desktop user's own, others through nexus-session */
     if(aurora_mode&&!aurora_idle_init(display))return -1;   /* zwp_idle_inhibit_manager_v1 (aurora_idle.h) */
