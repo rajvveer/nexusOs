@@ -62,7 +62,7 @@ struct unix_address { unsigned length; uint8_t name[109]; };
 enum socket_state { UNCONNECTED, LISTENING, CONNECTED };
 struct unix_socket {
     struct socket_pair* pair; struct unix_socket* peer; unsigned type; enum socket_state state;
-    bool closed, read_closed, write_closed, pass_credentials, have_peer_credentials;
+    bool closed, read_closed, write_closed, pass_credentials, have_peer_credentials, reuse_address;
     uint32_t peer_credentials[3], listen_credentials[3];
     struct pid_identity *peer_pid, *listen_pid;
     struct unix_address local_address, peer_address;
@@ -551,6 +551,7 @@ static int socket_connect(struct unix_socket* socket, uint64_t pointer, uint64_t
             child->peer = socket; socket->peer = child; socket->state = CONNECTED;
             child->local_address = listener->local_address; child->peer_address = socket->local_address;
             socket->peer_address = child->local_address; child->pass_credentials = listener->pass_credentials;
+            child->reuse_address = listener->reuse_address;
             child->peer_pid = current_credentials(child->peer_credentials); child->have_peer_credentials = true;
             memcpy(socket->peer_credentials, listener->listen_credentials, sizeof(socket->peer_credentials)); socket->have_peer_credentials = true;
             socket->peer_pid = listener->listen_pid; pid_retain(socket->peer_pid);
@@ -599,14 +600,19 @@ static int socketpair_create(uint64_t domain, uint64_t type, uint64_t protocol, 
 static int socket_option(struct unix_socket* socket, struct registers* r, bool get) {
     if (r->rsi != 1) return -92;
     if (!get) {
-        if (r->rdx != 16) return -92;
+        if (r->rdx != 16 && r->rdx != 2) return -92;
         if (r->r8 < 4) return -22;
         if (!accessible(r->r10, 4, false)) return -14;
-        socket->pass_credentials = uget32(r->r10) != 0; return 0;
+        /* AF_UNIX names remain exclusive. Go sets SO_REUSEADDR on all
+         * listeners, including local sockets which have no TIME_WAIT. */
+        if (r->rdx == 2) socket->reuse_address = uget32(r->r10) != 0;
+        else socket->pass_credentials = uget32(r->r10) != 0;
+        return 0;
     }
     if (!accessible(r->r8, 4, true)) return -14;
     uint32_t value[3] = {0}; uint32_t size = 4;
     switch (r->rdx) {
+    case 2: value[0] = socket->reuse_address; break;
     case 3: value[0] = socket->type; break;
     case 4: value[0] = socket->error; break;
     case 16: value[0] = socket->pass_credentials; break;
