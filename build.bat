@@ -2,7 +2,8 @@
 REM ============================================================================
 REM NexusOS â€” Windows Build Script
 REM ============================================================================
-REM Usage: build.bat [run|legacy|desktop [--gpu|--uefi|--legacy-devices]|vmware [--uefi]|clean|debug|apps|storage [MiB]|x64 [build|run|test|chrome|desktop|vmware]]
+REM Usage: build.bat [run|legacy|desktop [--gpu|--vulkan|--uefi|--legacy-devices]|vmware [--uefi]|clean|debug|apps|storage [MiB]|x64 [build|run|test|chrome|desktop|vmware]]
+REM        build.bat games-disk create [--size 64G]^|info^|check     build.bat games add PATH...^|list^|remove NAME^|get NAME FOLDER
 REM ============================================================================
 
 REM --- Toolchain paths (local tools directory) ---

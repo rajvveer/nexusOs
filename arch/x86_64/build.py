@@ -118,9 +118,32 @@ def ovmf_unified():
     return target
 
 
-def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False):
+VENUS_HOSTMEM = '4G'   # --vulkan: guest address space (not memory) in which the host maps the GPU driver's buffers
+
+
+def venus_qemu():
+    """(executable, environment) of the QEMU that --vulkan needs: a build with Venus (Vulkan on the host's GPU) for
+    Windows hosts, which QEMU's own Windows builds do not have (docs/GAMES.md: where it comes from and how it is built).
+    NEXUS_QEMU_VENUS (environment or `nexus_paths.py set`) names its qemu-system-x86_64.exe, its DLLs are next to it.
+    QEMU_SDL_HIDDEN: that build's SDL does not take the process's first-show state (hidden_startup), so its window is
+    created hidden when this is set; reveal_window() shows it as it does the stock one's."""
+    spec = importlib.util.spec_from_file_location('nexus_paths_launcher', HERE / 'nexus_paths.py')
+    paths = importlib.util.module_from_spec(spec); spec.loader.exec_module(paths)
+    value = paths.setting('NEXUS_QEMU_VENUS')
+    if not value or not Path(value).is_file():
+        raise SystemExit('--vulkan needs a QEMU with Venus for Windows hosts: set NEXUS_QEMU_VENUS to its qemu-system-x86_64.exe\n'
+                         '  python -I arch/x86_64/nexus_paths.py set NEXUS_QEMU_VENUS <path>     (docs/GAMES.md, "Vulkan on the host GPU")')
+    environment = dict(os.environ, QEMU_SDL_HIDDEN='1')
+    environment['PATH'] = str(Path(value).parent) + os.pathsep + environment.get('PATH', '')
+    return Path(value), environment
+
+
+def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=False):
     # Default: a modern PC (q35, NVMe root, e1000e, USB keyboard + tablet on xHCI). legacy: pc, IDE, RTL8139, PS/2.
-    video = ['-vga', 'none', '-device', ('virtio-vga-gl' if gpu else 'virtio-vga') + ',id=video0', '-display', 'sdl,gl=on' if gpu else 'sdl']
+    # vulkan: virgl as with gpu, and Venus - host memory blobs in a host-visible region for Vulkan's buffers.
+    gpu = gpu or vulkan
+    card = 'virtio-vga-gl,blob=on,hostmem=%s,venus=on' % VENUS_HOSTMEM if vulkan else 'virtio-vga-gl' if gpu else 'virtio-vga'
+    video = ['-vga', 'none', '-device', card + ',id=video0', '-display', 'sdl,gl=on' if gpu else 'sdl']
     if uefi:
         boot = ['-bios', ovmf_unified(), '-drive', f'if=none,id=esp,format=raw,snapshot=on,file={OUT / "nexus64-uefi.img"}',
                 '-device', 'ide-hd,drive=esp,bus=ide.1,unit=0,bootindex=0' if legacy else 'ide-hd,drive=esp,bus=ide.2,bootindex=0']
@@ -131,7 +154,8 @@ def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False):
                 '-netdev', 'user,id=network', '-device', 'rtl8139,netdev=network']
     return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format=raw', '-device', 'nvme,serial=nexus-root,drive=root',
             *video, '-netdev', 'user,id=network', '-device', 'e1000e,netdev=network',
-            '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,display=video0', '-device', 'usb-tablet,bus=xhci.0,display=video0']
+            '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,display=video0',
+            '-device', 'usb-tablet,bus=xhci.0']   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
 
 
 def unthrottle(pid):
@@ -158,6 +182,15 @@ def unthrottle(pid):
             kernel32.CloseHandle(wintypes.HANDLE(handle))
     except (ImportError, OSError, AttributeError, TypeError):
         return False
+
+
+def pointer_log(text):
+    """launcher_input.PointerSwitch's notes (every switch of QEMU's active mouse, every new error): out/desktop-pointer.log."""
+    try:
+        with (OUT / 'desktop-pointer.log').open('a', encoding='utf-8') as log:
+            log.write(time.strftime('%Y-%m-%d %H:%M:%S ') + text + '\n')
+    except OSError:
+        pass
 
 
 def hidden_startup():
@@ -244,9 +277,16 @@ def whpx_security_flags():
         return ''
 
 
-def desktop_cpu_options(force_tcg=False):
+def desktop_cpu_options(force_tcg=False, vulkan=False):
     if not force_tcg and whpx_available():
-        return ['-accel', 'whpx,kernel-irqchip=off', '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
+        # NEXUS_WHPX_APIC=1 (games round, io; opt-in): the hypervisor's local APIC instead of QEMU's - timer interrupts
+        # arrive within ~10 us instead of ~0.6 ms late (QEMU rounds its timers to host milliseconds), see the notes.
+        # --vulkan uses it unless NEXUS_WHPX_APIC=0: a frame goes through several threads on several CPUs, and with
+        # QEMU's own APIC every wake-up of another CPU is a round trip through QEMU (Unigine Heaven, Direct3D 11 on
+        # DXVK and Venus: 24-39 frames a second with QEMU's APIC, 64 with the hypervisor's).
+        choice = os.environ.get('NEXUS_WHPX_APIC')
+        irqchip = 'on' if choice == '1' or (vulkan and choice != '0') else 'off'
+        return ['-accel', 'whpx,kernel-irqchip=' + irqchip, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
     return ['-cpu', 'max']
 
 
@@ -657,6 +697,8 @@ if __name__ == '__main__':
     parser.add_argument('--mbr', default='hybrid', choices=('hybrid', 'active', 'protective'), help='usb-image: MBR entries (usbimage.py mbr_entries)')
     parser.add_argument('--tcg', action='store_true', help='Use software emulation for desktop diagnostics')
     parser.add_argument('--gpu', action='store_true', help='virgl GPU acceleration for Chrome (WebGL/WebGPU); needs the GPU userland on the disk')
+    parser.add_argument('--vulkan', action='store_true', help='desktop: Vulkan, Direct3D 8-11 (DXVK) and Direct3D 12 on the host GPU through Venus, with --gpu\'s OpenGL; '
+                        'needs a QEMU with Venus for Windows hosts (NEXUS_QEMU_VENUS) and the Venus driver on the disk (gamegfx_install.py)')
     parser.add_argument('--uefi', action='store_true', help='boot through UEFI (OVMF) instead of the BIOS floppy')
     parser.add_argument('--legacy-devices', action='store_true', help='pc chipset, IDE disk, RTL8139 and PS/2 (the previous machine)')
     parser.add_argument('--hidden', action='store_true', help='vmware: run without a Workstation window (vmrun nogui)')
@@ -729,24 +771,48 @@ if __name__ == '__main__':
             except Exception as error:   # noqa: BLE001 - the session starts in any case
                 upgrades = None; print('[upgrade] the System Upgrade is not available:', error, flush=True)
             if upgrades: upgrades.launcher_step(disk)
-        cpu_options = desktop_cpu_options(options.tcg) if desktop else ['-cpu', 'max']
-        machine = (desktop_machine_options(disk, options.gpu, options.uefi, options.legacy_devices) if desktop else
+        vulkan = desktop and options.vulkan
+        qemu, qemu_environment = venus_qemu() if vulkan else (QEMU, None)
+        cpu_options = desktop_cpu_options(options.tcg, vulkan) if desktop else ['-cpu', 'max']
+        machine = (desktop_machine_options(disk, options.gpu, options.uefi, options.legacy_devices, vulkan) if desktop else
                    ['-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on', '-drive', f'file={disk},format=raw,if=ide,snapshot=on',
                     '-boot', 'a', '-vga', 'none', '-device', 'virtio-vga', '-display', 'sdl'])
-        command = [QEMU, *cpu_options, *(['-smp', str(desktop_cpu_count())] if desktop else []), '-m', '2048' if desktop else '256', *machine,
+        if desktop and isinstance(subprocess.Popen, type):   # games round (play): attach the games disk when there is one (games_disk.py); never while the launch is mocked
+            games_spec = importlib.util.spec_from_file_location('nexus_games_disk', HERE / 'games_disk.py')
+            games_disk = importlib.util.module_from_spec(games_spec); games_spec.loader.exec_module(games_disk); machine = [*machine, *games_disk.launcher_options(options.legacy_devices)]
+        command = [qemu, *cpu_options, *(['-smp', str(desktop_cpu_count())] if desktop else []), '-m', (str(desktop_memory_mb(options.memory)) if options.memory or isinstance(subprocess.Popen, type) else '2048') if desktop else '256', *machine,
             *(['-name', 'NexusOS - Aurora' if action == 'desktop' else 'NexusOS - Chrome',
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', *desktop_audio_options()] if desktop else []),
             *(['-fw_cfg', 'name=opt/nexus/session,string=chrome'] if action == 'chrome' and metadata.get('aurora', {}).get('verified') else []),
             *(['-fw_cfg', 'name=opt/nexus/swap,string=off'] if desktop and options.no_swap else []),   # swap.c swap_boot
             '-serial', f'file:{OUT / ("desktop-serial.log" if desktop else "serial.log")}', '-no-reboot']
+        pointer_input = None   # games round (io): QEMU's active mouse follows Aurora's pointer lock (launcher_input.py); not while the launch is mocked
+        if desktop and not options.legacy_devices and isinstance(subprocess.Popen, type):
+            pointer_spec = importlib.util.spec_from_file_location('nexus_launcher_input', HERE / 'launcher_input.py')
+            pointer_input = importlib.util.module_from_spec(pointer_spec); pointer_spec.loader.exec_module(pointer_input)
+            if not pointer_input.available(): pointer_input = None
         if desktop:
             tablet = any('usb-tablet' in str(item) for item in machine)  # see hidden_startup()
             while True:
-                vm = subprocess.Popen([str(value) for value in command], cwd=ROOT, startupinfo=hidden_startup() if tablet else None)
+                # the VM's monitor for the pointer switch: a named pipe with a new random name per start, never a TCP port
+                pointer_pipe = pointer_input.pipe_name() if pointer_input else None
+                vm = subprocess.Popen([str(value) for value in (command + pointer_input.launch_arguments(pointer_pipe) if pointer_input else command)],
+                                      cwd=ROOT, startupinfo=hidden_startup() if tablet else None, **({'env': qemu_environment} if qemu_environment else {}))
                 unthrottle(vm.pid)
-                if tablet:
-                    reveal_window(vm, OUT / 'desktop-serial.log')
-                returncode = vm.wait()
+                pointer_switch = pointer_input.PointerSwitch(OUT / 'desktop-serial.log', pointer_input.PipeChannel(pointer_pipe), alive=lambda vm=vm: vm.poll() is None,
+                                                             log=pointer_log) if pointer_input else None
+                try:
+                    if pointer_switch:
+                        pointer_switch.start()
+                        if not pointer_switch.wait_connected(30):   # QEMU starts the machine once its monitor pipe has its client
+                            print('[pointer] no connection to the VM\'s monitor pipe: starting again without the mouse capture switch', flush=True)
+                            vm.kill(); vm.wait(); pointer_input = None
+                            continue
+                    if tablet:   # the Venus QEMU needs about 9 s (more on a busy host) before the kernel runs: it gets a longer wait
+                        reveal_window(vm, OUT / 'desktop-serial.log', timeout=60.0 if vulkan else 15.0)
+                    returncode = vm.wait()
+                finally:
+                    if pointer_switch: pointer_switch.stop()        # a VM that still runs gets its seamless tablet back
                 if returncode not in (0, 33): raise SystemExit(returncode)
                 if not (upgrades and upgrades.launcher_step(disk)): break   # asked for in this session: done, start the result
         else:
