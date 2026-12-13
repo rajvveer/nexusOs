@@ -8,11 +8,16 @@
 struct event { uint32_t events; uint64_t data; } __attribute__((packed));
 struct event_poll;
 struct watch {
-    struct watch* next; struct open_file* description; int fd;
+    struct watch *next, *prev; struct open_file* description; int fd;
     struct event interest; uint32_t last, pending; bool armed;
     void* source; struct event_poll* owner; struct watch *s_next, *s_prev; unsigned s_bucket;
+    struct watch *r_next, *r_prev; bool on_ready;   /* the owner's ready list */
 };
-struct event_poll { struct event_poll* next; struct watch *watches, *cursor; unsigned count; };
+/* watches: every watch, in the order they were added (fdinfo). ready: the watches a resource change made ready, or
+ * that were just added or changed, oldest first; epoll_wait looks at these only (level-triggered ones stay on the
+ * list while they are ready). scanned_at: when every watch was last looked at (FULL_SCAN_NS). */
+struct event_poll { struct event_poll* next; struct watch *watches, *last; unsigned count; struct watch *ready, *ready_last; unsigned ready_count; uint64_t scanned_at; };
+#define FULL_SCAN_NS 10000000ULL
 struct event_counter { uint64_t value; bool semaphore; int id; };   /* id: fdinfo eventfd-id */
 struct pollfd64 { int32_t fd; uint16_t events, returned; };
 /* poll()/ppoll() callers hook each polled source so that only they are woken. */
@@ -47,6 +52,20 @@ static void hook_unindex(struct poll_hook* h) {
     if (h->s_prev) h->s_prev->s_next = h->s_next; else hook_buckets[h->s_bucket] = h->s_next;
     if (h->s_next) h->s_next->s_prev = h->s_prev;
     h->linked = false;
+}
+static void ready_add(struct watch* w) {
+    if (w->on_ready) return;
+    struct event_poll* p = w->owner;
+    w->on_ready = true; w->r_next = NULL; w->r_prev = p->ready_last;
+    if (p->ready_last) p->ready_last->r_next = w; else p->ready = w;
+    p->ready_last = w; p->ready_count++;
+}
+static void ready_del(struct watch* w) {
+    if (!w->on_ready) return;
+    struct event_poll* p = w->owner;
+    if (w->r_prev) w->r_prev->r_next = w->r_next; else p->ready = w->r_next;
+    if (w->r_next) w->r_next->r_prev = w->r_prev; else p->ready_last = w->r_prev;
+    w->on_ready = false; w->r_next = w->r_prev = NULL; p->ready_count--;
 }
 static void wake_hooks(void* source) {
     for (struct poll_hook* h = hook_buckets[source_hash(source)]; h; h = h->s_next) if (h->source == source) task_wake_channel(h->channel);
@@ -99,14 +118,14 @@ uint32_t event_ready(struct event_poll* poll) {
 void event_source_changed(void* source, uint32_t events) {
     for (struct watch *w = watch_buckets[source_hash(source)], *next; w; w = next) {
         next = w->s_next;
-        if (w->source == source && refresh(w, events)) wake_poll(w->owner);
+        if (w->source == source && refresh(w, events)) { ready_add(w); wake_poll(w->owner); }
     }
     wake_hooks(source);
 }
-static void remove_watch(struct event_poll* poll, struct watch** link) {
-    struct watch* w = *link; *link = w->next;
-    watch_unindex(w);
-    if (poll->cursor == w) poll->cursor = w->next ? w->next : poll->watches;
+static void remove_watch(struct event_poll* poll, struct watch* w) {
+    if (w->prev) w->prev->next = w->next; else poll->watches = w->next;
+    if (w->next) w->next->prev = w->prev; else poll->last = w->prev;
+    ready_del(w); watch_unindex(w);
     poll->count--; page_free((uint64_t)w);
 }
 void event_forget(struct open_file* description) {
@@ -115,22 +134,21 @@ void event_forget(struct open_file* description) {
     for (struct watch *w = watch_buckets[source_hash(source)], *next; w; w = next) {
         next = w->s_next;
         if (w->description != description) continue;
-        struct event_poll* owner = w->owner; struct watch** link = &owner->watches;
-        while (*link && *link != w) link = &(*link)->next;
-        if (!*link) panic("epoll watch index out of sync");
-        remove_watch(owner, link); wake_poll(owner);
+        struct event_poll* owner = w->owner;
+        remove_watch(owner, w); wake_poll(owner);
     }
 }
 void event_destroy(struct event_poll* poll) {
     struct event_poll** link = &polls; while (*link && *link != poll) link = &(*link)->next;
     if (!*link) panic("unowned epoll instance");
     *link = poll->next;
-    while (poll->watches) remove_watch(poll, &poll->watches);
+    while (poll->watches) remove_watch(poll, poll->watches);
     wake_poll(poll); page_free((uint64_t)poll);
 }
 static int create(uint64_t flags) {
     if (flags & ~0x80000ULL) return -22;
     struct event_poll* poll = (void*)page_alloc(); if (!poll) return -12;
+    memset(poll, 0, sizeof(*poll));
     int fd = fd_create_epoll(poll, flags != 0);
     if (fd < 0) { page_free((uint64_t)poll); return fd; }
     poll->next = polls; polls = poll; return fd;
@@ -177,18 +195,23 @@ static int control(struct event_poll* poll, int operation, int fd, uint64_t addr
         if (event.events & ~(READY_BITS | EDGE | ONESHOT | 0x20000000U)) return -22;
         event.events &= ~0x20000000U; /* EPOLLWAKEUP has no effect without suspend-block privilege. */
     }
-    struct watch** link = &poll->watches;
-    while (*link && ((*link)->fd != fd || (*link)->description != target)) link = &(*link)->next;
-    if (operation == 1 && *link) return -17;
-    if (operation != 1 && !*link) return -2;
-    if (operation == 2) remove_watch(poll, link);
+    /* the watch of (fd, description) in this set: through the source index, not along the set's whole list */
+    void* source = fd_event_source(target); struct watch* w = watch_buckets[source_hash(source)];
+    while (w && (w->owner != poll || w->fd != fd || w->description != target)) w = w->s_next;
+    if (operation == 1 && w) return -17;
+    if (operation != 1 && !w) return -2;
+    if (operation == 2) remove_watch(poll, w);
     else {
-        if (!*link) {
-            *link = (void*)page_alloc(); if (!*link) return -12;
-            (*link)->fd = fd; (*link)->description = target; poll->count++;
-            (*link)->source = fd_event_source(target); (*link)->owner = poll; watch_index(*link);
+        if (!w) {
+            w = (void*)page_alloc(); if (!w) return -12;
+            memset(w, 0, sizeof(*w));
+            w->fd = fd; w->description = target; poll->count++;
+            w->prev = poll->last; if (poll->last) poll->last->next = w; else poll->watches = w;
+            poll->last = w;
+            w->source = source; w->owner = poll; watch_index(w);
         }
-        struct watch* w = *link; w->interest = event; w->armed = true; w->last = w->pending = 0; refresh(w, 0);
+        w->interest = event; w->armed = true; w->last = w->pending = 0; refresh(w, 0);
+        ready_add(w);   /* its state is looked at by the next epoll_wait */
     }
     wake_poll(poll); return 0;
 }
@@ -198,19 +221,27 @@ static int wait_events(struct event_poll* poll, uint64_t address, int maximum, i
     if (!user_range(address, (uint64_t)maximum * sizeof(struct event))) return -14;
     uint64_t deadline = deadline_ms(timeout);
     for (;;) {
-        int count = 0; unsigned visits = poll->count;
-        struct watch* w = poll->cursor ? poll->cursor : poll->watches;
-        while (visits-- && w && count < maximum) {
-            struct watch* next = w->next ? w->next : poll->watches;
+        int count = 0;
+        /* The safety net: now and then every watch is looked at, so a source that changed without telling
+         * event_source_changed is found no later than before this list existed. */
+        uint64_t now = native_clock_ns();
+        if (now - poll->scanned_at >= FULL_SCAN_NS) {
+            poll->scanned_at = now;
+            for (struct watch* w = poll->watches; w; w = w->next) if (!w->on_ready && refresh(w, 0)) ready_add(w);
+        }
+        unsigned visits = poll->ready_count;
+        while (visits-- && poll->ready && count < maximum) {
+            struct watch* w = poll->ready;
             uint32_t ready = refresh(w, 0);
-            if (ready) {
-                uint64_t output = address + (uint64_t)count * sizeof(struct event);
-                if (!accessible(output, sizeof(struct event), true)) return count ? count : -14;
-                struct event event = {ready, w->interest.data}; if (copy_to_user((void*)output, &event, sizeof(event))) return count ? count : -14; count++;
-                w->pending = 0; if (w->interest.events & ONESHOT) w->armed = false;
-                poll->cursor = next;
-            }
-            w = next;
+            if (!ready) { ready_del(w); continue; }
+            uint64_t output = address + (uint64_t)count * sizeof(struct event);
+            if (!accessible(output, sizeof(struct event), true)) return count ? count : -14;
+            struct event event = {ready, w->interest.data}; if (copy_to_user((void*)output, &event, sizeof(event))) return count ? count : -14; count++;
+            w->pending = 0; if (w->interest.events & ONESHOT) w->armed = false;
+            /* reported: an edge-triggered or disarmed watch leaves the list until its source changes again; a
+             * level-triggered one goes to the end and is looked at again by the next epoll_wait */
+            ready_del(w);
+            if (w->armed && !(w->interest.events & EDGE)) ready_add(w);
         }
         if (count || !timeout) return count;
         int error = task_wait_until(poll, deadline);
