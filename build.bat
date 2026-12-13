@@ -32,6 +32,7 @@ if "%1"=="clean" goto clean
 if "%1"=="run" goto run_desktop
 if "%1"=="legacy" goto build_and_run
 if "%1"=="desktop" goto run_desktop
+if "%1"=="hardware" goto run_games
 if "%1"=="workspace" goto run_games
 if "%1"=="containers" goto run_games
 if "%1"=="preview" goto run_games

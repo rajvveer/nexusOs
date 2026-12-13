@@ -3141,6 +3141,37 @@ static void outputs_changed(void) {
     printf("[64] AURORA OUTPUTS CHANGED count=%d desktop=%ux%u\n",aurora_outputs_count(),width,height);fflush(stdout);
 }
 static int outputs_event(int fd,uint32_t mask,void* data){(void)fd;(void)mask;(void)data;if(aurora_outputs_rescan())outputs_changed();return 0;}
+/* Linux evdev assigns event numbers in probe order. A power button may be event0. */
+static int attach_input(void) {
+    bool discover = getenv("NEXUS_LINUX_INPUT") != NULL;
+    unsigned found = 0;
+    for (unsigned i = 0; i < (discover ? 64U : 2U); i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%u", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) { if (discover) continue; return -1; }
+        bool pointer = i != 0;
+        if (discover) {
+            uint8_t keys[KEY_MAX / 8 + 1] = {0};
+            if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0) { close(fd); continue; }
+            pointer = !!(keys[BTN_LEFT / 8] & (1U << (BTN_LEFT % 8))) ||
+                      !!(keys[BTN_TOUCH / 8] & (1U << (BTN_TOUCH % 8)));
+            if (!pointer && !(keys[KEY_A / 8] & (1U << (KEY_A % 8)))) { close(fd); continue; }
+        }
+        int clock = CLOCK_MONOTONIC;
+        if (ioctl(fd, EVIOCSCLOCKID, &clock) ||
+            !wl_event_loop_add_fd(wl_display_get_event_loop(display), fd, WL_EVENT_READABLE,
+                                  input_event, (void*)(uintptr_t)pointer)) {
+            close(fd);
+            if (discover) continue;
+            return -1;
+        }
+        if (discover) printf("[64] AURORA INPUT %s %s\n", pointer ? "pointer" : "keyboard", path);
+        found++;
+    }
+    if (!found) { errno = ENODEV; return -1; }
+    return 0;
+}
 static int setup(void) {
     if(!aurora_outputs_open()){perror("Nexus desktop displays");return -1;}
     {int w,h;aurora_outputs_bounds(&w,&h);width=(unsigned)w;height=(unsigned)h;}
@@ -3179,7 +3210,7 @@ static int setup(void) {
        setenv("XDG_SESSION_TYPE","wayland",1)||setenv("XDG_CURRENT_DESKTOP","NexusOS",1)||wl_display_add_socket(display,"wayland-0"))return -1;
     setenv("MESA_VK_WSI_DEBUG","sw",0);   /* Vulkan on the host GPU (Venus): Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory, so Mesa presents through wl_shm (it copies the frame out of a host-visible buffer); lavapipe presents that way anyway; a set value stays */
     setenv("WINEDEBUG","-all",0);   /* games (io): Windows programs started from the desktop do not write Wine's fixme/err lines to the console (each character is a serial-port exit); a set value stays */
-    for(unsigned i=0;i<2;i++){int fd=open(i?"/dev/input/event1":"/dev/input/event0",O_RDONLY|O_NONBLOCK|O_CLOEXEC);int clock=CLOCK_MONOTONIC;if(fd<0||ioctl(fd,EVIOCSCLOCKID,&clock)||!wl_event_loop_add_fd(wl_display_get_event_loop(display),fd,WL_EVENT_READABLE,input_event,(void*)(uintptr_t)i))return -1;}
+    if (attach_input()) return -1;
     /* SIGCHLD wakes the event loop through a self-pipe, so no periodic polling is needed. */
     struct sigaction action={.sa_handler=child_signal,.sa_flags=SA_RESTART|SA_NOCLDSTOP};sigemptyset(&action.sa_mask);
     if(pipe2(child_pipe,O_NONBLOCK|O_CLOEXEC)||!wl_event_loop_add_fd(wl_display_get_event_loop(display),child_pipe[0],WL_EVENT_READABLE,child_ready,NULL)||sigaction(SIGCHLD,&action,NULL))return -1;

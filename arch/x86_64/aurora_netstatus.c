@@ -75,6 +75,7 @@ int aurora_netstatus_draw(int right, int cy) {
 }
 /* One boot-time run of the saved network settings (fire and forget; the desktop reaps it). */
 void aurora_netstatus_boot(void) {
+    if (getenv("NEXUS_EXTERNAL_NETWORK")) return; /* The Linux guest manages its own DHCP lease. */
     if (access("/bin/aurora-app", X_OK)) return;
     pid_t child = fork();
     if (!child) { execl("/bin/aurora-app", "aurora-app", "network", "--apply", (char*)NULL); _exit(127); }

@@ -215,12 +215,30 @@ static bool make_buffers(struct aurora_output* o) {
 /* The wallpaper at w x h: macui renders up to 2048 pixels wide; wider outputs get a bilinear enlargement. */
 static void render_wallpaper(struct aurora_output* o) {
     int w = o->mode_w, h = o->mode_h;
-    if (w <= 2048 && (uint64_t)w * h * 4 <= 0x800000) { aurora_canvas(o->wallpaper, w, h); ui_wallpaper_draw(); return; }
-    int sw = 1920, sh = (int)((int64_t)h * 1920 / w); if (sh > 1080) { sh = 1080; sw = (int)((int64_t)w * 1080 / h); }
-    if (sw < 64) sw = 64; if (sh < 64) sh = 64;
-    uint32_t* small = malloc((size_t)sw * sh * 4);
-    if (!small) { for (size_t i = 0; i < (size_t)w * h; i++) o->wallpaper[i] = 0x1A1E3C; return; }
-    aurora_canvas(small, sw, sh); ui_wallpaper_draw();
+    /* Optional immutable Vulkan output from the diskless Linux session. */
+    uint32_t* small = NULL;
+    int sw = 1920, sh = 1080;
+    if (getenv("NEXUS_VULKAN_SKY")) {
+        FILE* file = fopen("/run/sky.xrgb", "rb");
+        if (file) {
+            size_t bytes = (size_t)sw * sh * 4;
+            small = malloc(bytes);
+            if (small && (fread(small, 1, bytes, file) != bytes || fgetc(file) != EOF || ferror(file))) {
+                free(small);
+                small = NULL;
+            }
+            fclose(file);
+            if (small) puts("[64] AURORA VULKAN SKY 1920x1080");
+        }
+    }
+    if (!small) {
+        if (w <= 2048 && (uint64_t)w * h * 4 <= 0x800000) { aurora_canvas(o->wallpaper, w, h); ui_wallpaper_draw(); return; }
+        sh = (int)((int64_t)h * 1920 / w); if (sh > 1080) { sh = 1080; sw = (int)((int64_t)w * 1080 / h); }
+        if (sw < 64) sw = 64; if (sh < 64) sh = 64;
+        small = malloc((size_t)sw * sh * 4);
+        if (!small) { for (size_t i = 0; i < (size_t)w * h; i++) o->wallpaper[i] = 0x1A1E3C; return; }
+        aurora_canvas(small, sw, sh); ui_wallpaper_draw();
+    }
     for (int y = 0; y < h; y++) {
         int64_t fy = (int64_t)y * (sh - 1) * 256 / (h > 1 ? h - 1 : 1); int y0 = (int)(fy >> 8), y1 = y0 + 1 < sh ? y0 + 1 : y0; int ty = (int)(fy & 255);
         for (int x = 0; x < w; x++) {

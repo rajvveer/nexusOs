@@ -689,6 +689,11 @@ def build():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'hardware':
+        spec = importlib.util.spec_from_file_location('hardware', HERE / 'hardware.py')
+        hardware = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hardware)
+        sys.exit(hardware.main(sys.modules[__name__], sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == 'workspace':
         spec = importlib.util.spec_from_file_location('nexus_workspace', HERE / 'nexus_workspace.py')
         workspace = importlib.util.module_from_spec(spec)
