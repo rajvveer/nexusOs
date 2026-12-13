@@ -1236,6 +1236,31 @@ int64_t task_session(uint64_t call, int64_t pid, int64_t group) {
     pid_retain(identity); pid_release(target->group_id); target->group_id = identity;
     target->group = group; return 0;
 }
+/* /proc/PID/task/TID/kstack: a snapshot of where the task is in the kernel (racy by nature: it may run meanwhile). */
+bool task_trace(uint32_t tid, struct task_trace* trace) {
+    extern uint8_t __text_start[], __text_end[];
+    struct task* t = find(tid);
+    if (!t || t->state == ZOMBIE) return false;
+    memset(trace, 0, sizeof(*trace));
+    sched_lock();
+    trace->state = t->state == RUNNABLE ? 'R' : t->state == WAITING ? 'W' : '?';
+    trace->on_cpu = t->on_cpu; trace->cpu = t->cpu; trace->io_free = t->io_free; trace->uninterruptible = t->uninterruptible;
+    trace->stopped = t->process->stopped; trace->futex_waiting = t->futex_waiting; trace->traced_stop = t->traced_stop;
+    trace->channel = (uint64_t)(uintptr_t)t->channel; trace->deadline = t->deadline; trace->timed = t->tw_linked;
+    trace->futex_word = t->futex.word; trace->now = native_clock_ns();
+    trace->switched_ns = t->state == RUNNABLE ? trace->now - t->runnable_since : 0;
+    uint64_t top = t->allocation + STACK_BYTES, rsp = t->kernel_rsp;
+    if (t->allocation) {
+        const struct registers* user = (const struct registers*)(top - sizeof(struct registers));
+        trace->user_rax = user->rax; trace->user_rdi = user->rdi; trace->user_rsi = user->rsi; trace->user_rdx = user->rdx;
+        trace->user_rip = user->rip; trace->user_vector = user->vector;
+    }
+    if (!t->on_cpu && t != current && t->allocation && rsp >= t->allocation && rsp < top)
+        for (const uint64_t* word = (const uint64_t*)rsp; (uint64_t)(uintptr_t)word < top - sizeof(struct registers) && trace->count < TASK_TRACE_FRAMES; word++)
+            if (*word >= (uint64_t)(uintptr_t)__text_start && *word < (uint64_t)(uintptr_t)__text_end) trace->frames[trace->count++] = *word;
+    sched_unlock();
+    return true;
+}
 /* /proc/<pid>[/task/<tid>] process information (procext.c); `thread` selects per-thread values. */
 bool task_info(uint32_t tid, bool thread, struct task_info* info) {
     struct task* t = find(tid);

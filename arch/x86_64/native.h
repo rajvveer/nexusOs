@@ -897,6 +897,15 @@ struct task_info {
     struct address_space* space; struct terminal* terminal;
 };
 bool task_info(uint32_t tid, bool thread, struct task_info* info);
+/* /proc/PID/task/TID/kstack (kernel option debug.kstack): where a task sleeps in the kernel */
+#define TASK_TRACE_FRAMES 40
+struct task_trace {
+    char state; bool on_cpu, io_free, uninterruptible, stopped, futex_waiting, traced_stop, timed; uint8_t cpu;
+    uint64_t channel, deadline, now, futex_word, switched_ns;
+    uint64_t user_rax, user_rdi, user_rsi, user_rdx, user_rip, user_vector;
+    uint64_t frames[TASK_TRACE_FRAMES]; unsigned count;
+};
+bool task_trace(uint32_t tid, struct task_trace* trace);
 int task_set_oom_score(uint32_t tid, int value);
 void task_cpu_usage(uint64_t busy[MAX_CPUS], unsigned* running, unsigned* total);
 int procext_global(const char* path);

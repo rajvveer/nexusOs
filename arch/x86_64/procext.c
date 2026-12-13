@@ -36,9 +36,9 @@ unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
 #define GLOBALS (sizeof(globals) / sizeof(globals[0]))
 static const char* const process_files[] = {"status", "stat", "statm", "cmdline", "comm", "environ", "maps", "mounts", "mountinfo", "oom_score_adj", "mem",
-                                            "smaps", "smaps_rollup", "oom_score"};
+                                            "smaps", "smaps_rollup", "oom_score", "kstack"};
 #define TASK_FILES (sizeof(process_files) / sizeof(process_files[0]))
-enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE };
+enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, KSTACK };
 
 static unsigned entry_length(const char* entry) { unsigned n = strlen(entry); return n && entry[n - 1] == '/' ? n - 1 : n; }
 int procext_global(const char* path) {
@@ -374,6 +374,24 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         break;
     }
     case COMM: text(out, info.name); text(out, "\n"); break;
+    case KSTACK: {   /* a debugging view (kernel option debug.kstack): where the task sleeps in the kernel */
+        bool boot_option(const char* word);
+        static struct task_trace trace;   /* under the big lock */
+        if (!boot_option("debug.kstack") || !task_trace(tid, &trace)) { text(out, "off\n"); break; }
+        text(out, "state="); emit(out, &trace.state, 1); text(out, trace.on_cpu ? " oncpu=" : " cpu="); decimal(out, trace.cpu);
+        text(out, " iofree="); decimal(out, trace.io_free); text(out, " disk="); decimal(out, trace.uninterruptible);
+        text(out, " stopped="); decimal(out, trace.stopped); text(out, " traced="); decimal(out, trace.traced_stop);
+        text(out, " futex="); decimal(out, trace.futex_waiting); text(out, " word="); hexadecimal(out, trace.futex_word, 12);
+        text(out, " channel="); hexadecimal(out, trace.channel, 16);
+        text(out, " timed="); decimal(out, trace.timed); text(out, " left_ms="); signed_decimal(out, trace.deadline ? ((int64_t)trace.deadline - (int64_t)trace.now) / 1000000 : 0);
+        text(out, " runnable_ms="); decimal(out, trace.switched_ns / 1000000);
+        text(out, "\nuser vector="); decimal(out, trace.user_vector); text(out, " rax="); hexadecimal(out, trace.user_rax, 16);
+        text(out, " rdi="); hexadecimal(out, trace.user_rdi, 16); text(out, " rsi="); hexadecimal(out, trace.user_rsi, 16);
+        text(out, " rdx="); hexadecimal(out, trace.user_rdx, 16); text(out, " rip="); hexadecimal(out, trace.user_rip, 16);
+        text(out, "\nkernel");
+        for (unsigned i = 0; i < trace.count; i++) { text(out, " "); hexadecimal(out, trace.frames[i], 16); }
+        text(out, "\n"); break;
+    }
     case MOUNTS: mounts(out); break;
     case MOUNTINFO: mountinfo(out); break;
     case OOM_SCORE_ADJ: signed_decimal(out, info.oom_score_adj); text(out, "\n"); break;
