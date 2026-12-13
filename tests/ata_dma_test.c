@@ -173,7 +173,7 @@ static void port_dword_out(uint16_t port, uint32_t value) {
     assert(port == BM + 4 && !(bm_command & 1) && !(bm_status & 1)); prd_address = value; prd_writes++;
 }
 static void reset_fixture(void) {
-    disk_present = reset_needed = dma_enabled = false; dma_base = 0;
+    disk_present = reset_needed = dma_enabled = flush_pending = false; dma_base = 0;
     memset(id, 0, sizeof(id)); memset(regs, 0, sizeof(regs));
     const char model[41] = "QEMU HARDDISK                            ";
     for (unsigned i = 0; i < 20; i++) id[27 + i] = (uint16_t)(uint8_t)model[i * 2] << 8 | (uint8_t)model[i * 2 + 1];
@@ -236,15 +236,19 @@ int main(void) {
     assert(ata_read_sectors(0xFFFFF0, 257, output) == 0 && commands == 3 && starts == 3 && !flushes);
     assert(counts[0] == 128 && counts[1] == 128 && counts[2] == 1 && bases[1] == 0x1000070 && bases[2] == 0x10000F0);
     check_output(0xFFFFF0, 257);
+    assert(ata_flush() == 0 && !flushes);
     ready(); fill_input(0xFFFFF0);
-    assert(ata_write_sectors(0xFFFFF0, 257, input) == 0 && commands == 3 && starts == 3 && flushes == 1);
+    assert(ata_write_sectors(0xFFFFF0, 257, input) == 0 && commands == 3 && starts == 3 && !flushes);
+    assert(ata_write_sectors(0xFFFFF0, 1, input) == 0 && commands == 4 && !flushes);
+    assert(ata_flush() == 0 && flushes == 1 && commands == 4);
+    assert(ata_flush() == 0 && flushes == 1);
     ready(); memset(output, 0x5A, sizeof(output)); failure = EARLY_IRQ; fail_command = 1;
     assert(ata_read_sectors(23, 1, output) == 0 && commands == 1 && !resets); check_output(23, 1);
     unsigned issued = commands;
     assert(ata_read_sectors(0x10000000, 1, output) == -1 && ata_write_sectors(0xFFFFFFF, 2, input) == -1);
     assert(ata_read_sectors(1, 1, NULL) == -1 && ata_write_sectors(1, 1, NULL) == -1);
     assert(ata_read_sectors(0x10000000, 0, NULL) == 0 && ata_write_sectors(0x10000000, 0, NULL) == 0 && commands == issued);
-    puts("PASS ATA DMA transfer: PRD physical/boundary bounds, 128-sector batching/LBA carry, exact data/canaries, IRQ-before-drain and one durable flush");
+    puts("PASS ATA DMA transfer: PRD physical/boundary bounds, 128-sector batching/LBA carry, exact data/canaries, IRQ-before-drain and coalesced explicit flush");
 
     for (enum fault fault = BM_ERROR; fault <= DRIVE_FAULT; fault++) {
         ready(); memset(output, 0x5A, sizeof(output)); failure = fault; fail_command = 1;
@@ -256,7 +260,11 @@ int main(void) {
         assert(ata_write_sectors(23, 1, input) == -1 && commands == 1 && !flushes && !resets);
     }
     ready(); fill_input(23); flush_error = true;
-    assert(ata_write_sectors(23, 1, input) == -1 && commands == 1 && flushes == 1 && !resets);
+    assert(ata_write_sectors(23, 1, input) == 0 && commands == 1 && !flushes);
+    assert(ata_flush() == -1 && commands == 1 && flushes == 1 && !resets);
+    flush_error = false;
+    assert(ata_flush() == 0 && commands == 1 && flushes == 2 && !resets);
+    assert(ata_flush() == 0 && flushes == 2);
     puts("PASS ATA DMA hard errors: bus/device/flush failures propagate without PIO fallback or same-request replay; next request resets safely");
 
     enum fault retryable[] = {STALL, NO_IRQ, STUCK_IRQ, STALE_DRQ};
@@ -265,11 +273,15 @@ int main(void) {
         assert(ata_read_sectors(0xFFFFF0, 257, output) == 0 && resets == 1 && commands == 5 && mode_sets == 2);
         assert(bases[2] == 0xFFFFF0); check_output(0xFFFFF0, 257);
         ready(); fill_input(0xFFFFF0); failure = retryable[i]; fail_command = 2;
-        assert(ata_write_sectors(0xFFFFF0, 257, input) == 0 && resets == 1 && commands == 5 && mode_sets == 2 && flushes == 1);
+        assert(ata_write_sectors(0xFFFFF0, 257, input) == 0 && resets == 1 && commands == 5 && mode_sets == 2 && !flushes);
+        assert(ata_flush() == 0 && flushes == 1 && commands == 5);
         assert(bases[2] == 0xFFFFF0);
     }
     ready(); fill_input(23); flush_timeout = true;
-    assert(ata_write_sectors(23, 257, input) == 0 && resets == 1 && commands == 6 && flushes == 2);
+    assert(ata_write_sectors(23, 257, input) == 0 && !resets && commands == 3 && !flushes);
+    assert(ata_flush() == -1 && !resets && reset_needed && commands == 3 && flushes == 1);
+    assert(ata_flush() == 0 && resets == 1 && !reset_needed && mode_sets == 2 && commands == 3 && flushes == 2);
+    assert(ata_flush() == 0 && flushes == 2);
     ready(); failure = STALL; fail_command = 1; repeat_fault = true; memset(output, 0x5A, sizeof(output));
     assert(ata_read_sectors(23, 1, output) == -1 && commands == 2 && resets == 1 && reset_needed);
     for (unsigned i = 0; i < sizeof(output); i++) assert(output[i] == 0x5A);
@@ -280,5 +292,5 @@ int main(void) {
     for (unsigned i = 0; i < ATA_DMA_BUFFER_BYTES; i++) assert(dma_buffer[i] == 0xA5);
     ready(); failure = STALL; fail_command = 1; restore_mode_fail = true;
     assert(ata_read_sectors(23, 1, output) == -1 && commands == 1 && resets == 1 && mode_sets == 2 && reset_needed);
-    puts("PASS ATA DMA timeout recovery: confirmed STOP before reset, whole-request replay, mode restore, flush replay, bounded failure and no partial read publication");
+    puts("PASS ATA DMA timeout recovery: confirmed STOP before reset, whole-request replay, mode restore, explicit flush retry, bounded failure and no partial read publication");
 }

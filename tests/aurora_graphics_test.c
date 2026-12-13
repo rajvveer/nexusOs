@@ -5,6 +5,7 @@
 #include "../kernel/gfx.h"
 #include "../kernel/theme.h"
 #include "../kernel/appui.h"
+#undef NDEBUG
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
@@ -31,6 +32,48 @@ static void wallpaper_free(void* allocation) {
 #include "../kernel/macui.c"
 #undef realloc
 #undef free
+
+/* The Linux text engine uses dlopen. Check the host renderer's fallback and its
+ * scaled measurement/drawing contract with a deterministic fractional advance. */
+static bool text_available;
+static unsigned measured, drawn;
+bool aurora_text_ready(void) { return text_available; }
+bool aurora_text_needs_shaping(const char* s, int n) {
+    for (int i = 0; i < n; i++) if ((unsigned char)s[i] < 32 || (unsigned char)s[i] > 126) return true;
+    return false;
+}
+int64_t aurora_text_run(const char* s, int n, int size64, int bold64, int x, int baseline,
+                        uint32_t color, uint32_t* canvas, int cw, int ch, int stride) {
+    assert(text_available && n == 2 && !memcmp(s, "Hi", 2));
+    assert(size64 == 21 * 64 && bold64 == 48);
+    if (canvas) {
+        assert(canvas == fb_get_backbuffer() && cw == 192 && ch == 128 && stride == cw);
+        assert(x == 8 && baseline == 7 + FONTS[UF_UIB]->ascent * 3 / 2 && color == 0xABCDEF);
+        drawn++;
+    } else {
+        assert(!x && !baseline); measured++;
+    }
+    return 13 * 64 + 1;
+}
+static void text_renderer(void) {
+    int width = ui_text_width("Hi", UF_UIB);
+    assert(width > 0);
+    ui_set_text_scale(150);
+    assert(ui_text_width("Hi", UF_UIB) == width);
+    fb_clear(0);
+    assert(ui_text(8, 7, "Hi", UF_UIB, 0xABCDEF) == 8 + width);
+    unsigned ink = 0;
+    for (int y = 7; y < 7 + ui_font_height(UF_UIB); y++)
+        for (int x = 8; x < 8 + width; x++) ink += fb_getpixel(x, y) != 0;
+    assert(ink > 10);
+    text_available = true;
+    assert(ui_text_width("Hi", UF_UIB) == 14);
+    assert(ui_text_n(8, 7, "Hi!", 2, UF_UIB, 0xABCDEF) == 22);
+    assert(measured == 1 && drawn == 1);
+    ui_set_text_scale(100);
+    assert(ui_text_width("Hi", UF_UIB) == width && measured == 1);
+    text_available = false;
+}
 
 static unsigned dirty, presented;
 void fb_mark_dirty(int x, int y, int w, int h) { (void)x; (void)y; if (w > 0 && h > 0) dirty++; }
@@ -94,6 +137,7 @@ static void toolkit(void) {
     fail_allocation = false; ui_wallpaper_init(); ui_wallpaper_draw();
     assert(wallpaper && wallpaper_bytes == sizeof(large) && fb_getpixel(50, 30) == ui_wallpaper_at(50, 30));
     ui_wallpaper_release(); ui_wallpaper_release(); assert(!wallpaper && !wallpaper_bytes && !ui_wallpaper_at(0, 0));
+    text_renderer();
     gui_init(); assert(gui_is_vesa() && gui_cols == 24 && gui_rows == 8);
     uint32_t background = fb_getpixel(0, 0);
     gui_putchar(1, 1, 'A', 15); assert((gui_getchar(1, 1) & 255) == 'A');
@@ -329,6 +373,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     rectangles(); registry(); toolkit(); clock_and_numbers(); cursor_presentation(); scene_presentation(); damage_presentation();
-    puts("PASS Aurora graphics: clipped guarded canvas, original toolkit pixels, registry validation, owned wallpaper resize/failure/release, real UTC clock and integer boundaries");
+    puts("PASS Aurora graphics: clipped guarded canvas, original toolkit pixels, fallback and scaled text, registry validation, owned wallpaper resize/failure/release, real UTC clock and integer boundaries");
     return 0;
 }
