@@ -934,6 +934,8 @@ uint32_t terminal_device(struct terminal* terminal, uint32_t* foreground);
 #define IN_MOVE_SELF 0x800U
 extern unsigned inotify_watches;
 void inotify_event(const char* path, const fat32_file_t* file, uint32_t mask, uint32_t cookie);
+void inotify_device_event(uint64_t device, uint64_t inode, uint32_t mask, const char* name);   /* a devfs folder's child came or went */
+uint64_t hwnode_changed_ns(void);    /* hwnode.c: realtime of the last hot-plug node change (the device folders' mtime) */
 uint32_t inotify_cookie(void);
 int64_t inotify_call(struct registers* registers);
 /* fsext.c: statx, links, permissions, ownership, preallocation, in-kernel copies, file handles. */
