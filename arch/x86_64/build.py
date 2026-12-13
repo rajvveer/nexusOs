@@ -486,6 +486,9 @@ def build():
     drivers += [OUT / 'virtio_gpu.o', OUT / 'drm.o', OUT / 'sysfs.o', OUT / 'kms.o']
     drivers += [OUT / 'pty.o', OUT / 'inotify.o', OUT / 'fsext.o', OUT / 'shmfs.o', OUT / 'procext.o', OUT / 'fifo.o']
     drivers += [OUT / 'vfs.o', OUT / 'ext4.o', OUT / 'ext4_journal.o', OUT / 'ext4_dev.o']
+    # games round (play): filesystem type "ext4" beside the root = a second instance of ext4.c + ext4_journal.c (ext4_mount.c)
+    run(zig, *flags, '-Os', '-c', HERE / 'ext4_mount.c', '-o', OUT / 'ext4_mount.o'); drivers.append(OUT / 'ext4_mount.o')
+    run(zig, *flags, '-Os', '-c', HERE / 'write_room.c', '-o', OUT / 'write_room.o'); drivers.append(OUT / 'write_room.o')   # games round (play): ENOSPC at write(2) time
     for source in ('storage_alloc', 'scsi', 'usbstorage', 'blkdev_node', 'mount', 'fatfs', 'fsprobe', 'console_prompt', 'osinstall', 'loop', 'iso9660', 'exfat', 'fuse', 'keyring', 'aes', 'sha256', 'argon2', 'luks', 'cryptroot', 'crypttab', 'keymaps', 'lvm_boot', 'md', 'dm'):  # storage: SCSI disks over USB Bulk-Only/UAS
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     run(nasm, '-f', 'elf64', HERE / 'aes_ni.asm', '-o', OUT / 'aes_ni.o'); drivers.append(OUT / 'aes_ni.o')  # dm-crypt AES-NI

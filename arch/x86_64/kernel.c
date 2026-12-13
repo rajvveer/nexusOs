@@ -2289,6 +2289,7 @@ static int64_t description_write(struct open_file* f, uint64_t buffer, uint64_t 
       if (offset >= limit) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }
       if (count > limit - offset) count = limit - offset; }
     disk_write_privs(&f->file);
+    { int disk_write_room(const fat32_file_t* file, struct memory_file* cache, uint64_t offset, uint64_t* count); int room = disk_write_room(&f->file, f->memory, offset, &count); if (room) return room; }   /* games round (play): "disk full" when the write is made, not when memory has run out (write_room.c) */
     int64_t result = memory_file_io(f->memory, buffer, count, offset, true);
     if (result < 0) return result;
     if (f->file.mount && mount_write_through(&f->file)) { int error = memory_file_sync(f->memory, offset, offset + (uint64_t)result); if (error) return error; }   /* FUSE, -o sync */
