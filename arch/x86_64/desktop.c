@@ -3115,6 +3115,8 @@ static int setup(void) {
     if(aurora_mode)aurora_xwm_init(display);   /* rootless Xwayland: Aurora is the X11 window manager (aurora_xwm.h) */
     if(setenv("XDG_RUNTIME_DIR","/run/user/1000",1)||setenv("WAYLAND_DISPLAY","wayland-0",1)||
        setenv("XDG_SESSION_TYPE","wayland",1)||setenv("XDG_CURRENT_DESKTOP","NexusOS",1)||wl_display_add_socket(display,"wayland-0"))return -1;
+    setenv("MESA_VK_WSI_DEBUG","sw",0);   /* Vulkan on the host GPU (Venus): Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory, so Mesa presents through wl_shm (it copies the frame out of a host-visible buffer); lavapipe presents that way anyway; a set value stays */
+    setenv("WINEDEBUG","-all",0);   /* games (io): Windows programs started from the desktop do not write Wine's fixme/err lines to the console (each character is a serial-port exit); a set value stays */
     for(unsigned i=0;i<2;i++){int fd=open(i?"/dev/input/event1":"/dev/input/event0",O_RDONLY|O_NONBLOCK|O_CLOEXEC);int clock=CLOCK_MONOTONIC;if(fd<0||ioctl(fd,EVIOCSCLOCKID,&clock)||!wl_event_loop_add_fd(wl_display_get_event_loop(display),fd,WL_EVENT_READABLE,input_event,(void*)(uintptr_t)i))return -1;}
     /* SIGCHLD wakes the event loop through a self-pipe, so no periodic polling is needed. */
     struct sigaction action={.sa_handler=child_signal,.sa_flags=SA_RESTART|SA_NOCLDSTOP};sigemptyset(&action.sa_mask);
