@@ -76,6 +76,38 @@ def desktop_cpu_count():
     return max(1, min(4, (os.cpu_count() or 2) // 2))
 
 
+def host_memory_mb():
+    """(installed, free now, still committable now) of this PC in MiB, or None when it cannot be asked."""
+    try:
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong), ('total', ctypes.c_ulonglong), ('available', ctypes.c_ulonglong),
+                        ('page_total', ctypes.c_ulonglong), ('page_available', ctypes.c_ulonglong), ('virtual_total', ctypes.c_ulonglong),
+                        ('virtual_available', ctypes.c_ulonglong), ('extended', ctypes.c_ulonglong)]
+        status = Status(); status.length = ctypes.sizeof(Status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)): return None
+        return status.total >> 20, status.available >> 20, status.page_available >> 20
+    except Exception:   # noqa: BLE001 - not Windows, or the call is not there: the caller keeps the small size
+        return None
+
+
+def desktop_memory_mb(requested=0, say=print):
+    """Memory of the desktop VM in MiB. `--memory` / NEXUS_MEMORY_MB decide. Else 4096 on a PC with 16 GB or more that
+    has the room right now, else 2048. Windows programs are why: under Wine every process keeps its own copy of the
+    DLLs it loads, and the Steam client alone (five Chromium processes) needs about 1.5 GB beside the system - with
+    2048 the guest's OOM killer ended its browser every 20-30 s."""
+    env = os.environ.get('NEXUS_MEMORY_MB', '')
+    value = requested or (int(env) if env.isdigit() else 0)
+    if value: return max(1024, min(value, 16384))
+    host = host_memory_mb()
+    if not host or host[0] < 15500: return 2048
+    if host[1] >= 6144 and host[2] >= 6656: return 4096
+    say('[desktop] 2048 MB of memory for NexusOS: this PC has %.1f GB free right now (4096 MB needs 6.5 GB free; '
+        'the Steam client needs 4096). Close programs or start with --memory 4096.' % (min(host[1], host[2]) / 1024))
+    return 2048
+
+
 def ovmf_unified():
     # WHPX cannot run OVMF from pflash, so the EDK2 build QEMU ships is loaded with -bios as one ROM:
     # the variable-store template followed by the code (the classic OVMF.fd layout).
@@ -628,6 +660,7 @@ if __name__ == '__main__':
     parser.add_argument('--uefi', action='store_true', help='boot through UEFI (OVMF) instead of the BIOS floppy')
     parser.add_argument('--legacy-devices', action='store_true', help='pc chipset, IDE disk, RTL8139 and PS/2 (the previous machine)')
     parser.add_argument('--hidden', action='store_true', help='vmware: run without a Workstation window (vmrun nogui)')
+    parser.add_argument('--memory', type=int, default=0, help='desktop/chrome: memory of the VM in MiB (default: 4096 on a PC with 16 GB or more and room for it, else 2048; NEXUS_MEMORY_MB sets it too)')
     parser.add_argument('--no-swap', action='store_true', help='desktop/chrome: boot without the /etc/fstab swap file (none is created)')
     parser.add_argument('--swap', action='store_true', help='desktop/chrome: create the default /swapfile on the disk once (opt-in)')
     options = parser.parse_args()
