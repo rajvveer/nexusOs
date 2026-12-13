@@ -881,6 +881,7 @@ void task_stop_point(void);
 int64_t task_rusage(int64_t who, uint64_t address);
 int64_t task_times(uint64_t address);
 void signals_discard(struct signal_state* state, uint64_t mask);
+void signals_discard_thread(struct signal_state* state, uint64_t mask);   /* the thread's own queue only */
 bool signals_ignored(struct signal_state* state, unsigned number);
 bool signals_nocldstop(struct signal_state* state);
 bool signals_stop_pending(void);

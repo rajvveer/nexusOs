@@ -328,6 +328,15 @@ void signals_discard(struct signal_state* state, uint64_t mask) {
         }
     }
 }
+/* ptrace: the SIGSTOP of an attach that ended before the tracee took it (thread-directed: the group queue is not touched). */
+void signals_discard_thread(struct signal_state* state, uint64_t mask) {
+    struct queued_signal** link = &state->queue;
+    while (*link) {
+        struct queued_signal* entry = *link;
+        if (mask & (1ULL << (entry->info.number - 1))) { *link = entry->next; entry_drop(entry); }
+        else link = &entry->next;
+    }
+}
 bool signals_ignored(struct signal_state* state, unsigned number) {
     return number && number <= 64 && (state->handlers->entries[number].handler == 1 ||
            (!state->handlers->entries[number].handler && default_ignore(number)));
