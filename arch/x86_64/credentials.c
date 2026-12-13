@@ -431,6 +431,7 @@ int64_t credentials_call(struct registers* r) {
             active->ambient |= 1ULL << r->rdx; return 0;
         }
         return -22;
+    case 36: case 37: return task_subreaper(r->rdi == 36, r->rsi);
     case 38:
         if (r->rsi != 1 || r->rdx || r->r10 || r->r8) return -22;
         active->no_new_privs = true; return 0;

@@ -105,6 +105,12 @@ static void object_stat(void* object, struct linux_stat* stat) {
     stat->block_size = 4096;
 }
 static const struct object_operations mount_operations = {object_io, object_ioctl, object_ready, object_source, object_release, object_stat};
+/* Detached proc trees keep an anonymous descriptor name, but relative
+ * lookups still start at the built-in proc root. */
+bool mount_detached_proc(struct open_file* file) {
+    struct mount_object* o = fd_object(file, &mount_operations);
+    return o && o->kind == DETACHED_BIND && !strcmp(o->source, "/proc");
+}
 static int install(struct mount_object* o, bool cloexec, const char* name) {
     int fd = fd_create_object(&mount_operations, o, (o->kind == CONTEXT ? 2 : 0x200000) | (cloexec ? 0x80000 : 0), name);
     if (fd < 0) object_release(o);

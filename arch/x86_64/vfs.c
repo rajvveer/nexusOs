@@ -21,9 +21,7 @@ int kernel_truncate_path(const char* path, uint64_t size);
 bool kernel_private_path(const char* path);
 unsigned filesystem_umask(void);
 unsigned filesystem_exchange_umask(unsigned mask);
-bool credentials_in_group(struct credentials* credentials, uint32_t gid, bool real);
 bool credentials_access_capable(struct credentials* credentials, unsigned capability);
-bool credentials_kernel_from_visible(uint32_t id, bool group, uint32_t* result);
 void credentials_exec_setid(bool set_uid, uint32_t uid, bool set_gid, uint32_t gid);
 
 #define CAP_CHOWN 0
@@ -389,6 +387,7 @@ void disk_statfs(uint64_t* type, uint64_t* files, uint64_t* free_files) {
 }
 
 /* ------------------------------------------------------------------ syscalls */
+bool mnt_lookup(const char*, fat32_file_t*);
 struct path_target { char path[FAT32_PATH_MAX]; struct open_file* bound; fat32_file_t file; bool disk; };
 /* Resolve (dirfd, path) to a disk inode. AT_EMPTY_PATH (flags 0x1000) uses dirfd itself. */
 static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_ok, struct path_target* t) {
@@ -412,7 +411,9 @@ static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_o
         return 0;
     }
     if (proc_path(t->path) || device_lookup(t->path) >= 0) return 0;
-    if (!disk_lookup(t->path, &t->file)) return -2;
+    /* Root directory binds also need translation for access/statx. */
+    if (!mnt_lookup(t->path, &t->file)) return -2;
+    if (t->file.mount) return -18; /* mounted driver operations go through mnt_vfs_call */
     t->disk = true; return 0;
 }
 static int refresh_everywhere(fat32_file_t* file) { file_refresh_views(file); return 0; }
@@ -442,6 +443,14 @@ int vfs_fchmod(void* description, uint64_t mode) {
     return do_chmod(&t, mode);
 }
 static int do_chown(struct path_target* t, uint32_t user_uid, uint32_t user_gid) {
+    struct pipe_end* pipe = fd_anonymous_pipe(t->bound);
+    if (pipe) return pipe_chown(pipe, user_uid, user_gid);
+    /* fchown of an opened named pipe. Reject unlinked or replaced paths,
+     * and use the inode's real ownership and normal CAP_CHOWN checks. */
+    if (posix && !t->disk && t->bound && fifo_description(t->bound)) {
+        if (!mnt_lookup(fd_internal_path(t->bound), &t->file) || !fifo_matches(t->bound, &t->file)) return -116;
+        t->disk = true;
+    }
     if (!t->disk) return t->bound || proc_path(t->path) || device_lookup(t->path) >= 0 ? -1 : -2;
     uint32_t uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu;
     if (user_uid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_uid, false, &uid)) return -22;
@@ -499,7 +508,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     uint32_t type = (uint32_t)mode & S_IFMT;
     if (!type) type = S_IFREG;
     if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO && type != S_IFSOCK) return -22;
-    if ((type == S_IFCHR || type == S_IFBLK) && !capable(CAP_MKNOD)) return -1;
+    if ((type == S_IFCHR || type == S_IFBLK) && (!capable(CAP_MKNOD) || !cg_device(type, (uint32_t)dev, 4))) return -1;
     char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
@@ -710,6 +719,10 @@ int64_t vfs_call(struct registers* r) {
     case 93: {
         struct open_file* f = kernel_file(r->rdi); if (!f) return -9;
         fat32_file_t* disk = kernel_file_disk(f);
+        if (!disk && (fifo_description(f) || fd_anonymous_pipe(f))) {
+            t.bound = f; t.disk = false;
+            return do_chown(&t, (uint32_t)r->rsi, (uint32_t)r->rdx);
+        }
         if (!disk) return kernel_file_memory(f) ? 0 : -1;
         t.bound = f; t.disk = true; t.file = *disk; strcpy(t.path, fd_internal_path(f));
         if (posix) ext4_refresh(&t.file);

@@ -84,7 +84,7 @@ struct mount_ops {
 #define MOUNT_F_DEFAULT_PERMISSIONS 1u   /* FUSE: the kernel checks modes */
 #define MOUNT_F_ALLOW_OTHER 2u           /* FUSE: users other than the mounter may enter */
 struct mount {
-    unsigned id, parent;
+    unsigned id, parent, namespace_id;
     char path[FAT32_PATH_MAX];         /* canonical absolute mount point */
     unsigned path_length;
     char root_name[256];               /* last component of the mount point: the root entry's name */

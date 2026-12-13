@@ -13,7 +13,7 @@
 #include "../../kernel/vga.h"
 
 /* Worst case: 11 base nodes, 7 per CPU (cpuN, topology and 5 attributes), 49 for the GPU, plus room for more classes. */
-#define NODES (11U + 7U * MAX_CPUS + 49U + 32U + 512U + 48U)   /* + power/ACPI/cpufreq nodes (power.c, sysfs_add), /sys/class/net (lo, eth0: 23 nodes each) */
+#define NODES (14U + 7U * MAX_CPUS + 49U + 32U + 512U + 48U)   /* + power/ACPI/cpufreq nodes (power.c, sysfs_add), /sys/class/net (lo, eth0: 23 nodes each) */
 _Static_assert(NODES <= 0xFFFFU, "sysfs parent indexes are 16-bit");
 enum { DIRECTORY, ATTRIBUTE, LINK };
 enum { NONE, VENDOR, DEVICE, SUBSYSTEM_VENDOR, SUBSYSTEM_DEVICE, REVISION, CLASS, PCI_UEVENT, CONFIG, IRQ, ENABLE, BOOT_VGA,
@@ -117,6 +117,8 @@ void sysfs_init(void) {
     nodes = (void*)arena_alloc((uint64_t)NODES * sizeof(struct sysfs_node)); if (!nodes) return;
     static const char* const roots[] = {"/sys", "/sys/dev", "/sys/dev/char", "/sys/devices", "/sys/bus", "/sys/class"};
     for (unsigned i = 0; i < 6; i++) node_add(roots[i], DIRECTORY, NONE, NULL);
+    node_add("/sys/fs", DIRECTORY, NONE, NULL); node_add("/sys/fs/cgroup", DIRECTORY, NONE, NULL);
+    node_add(CG_ROOT, DIRECTORY, NONE, NULL);
     static const char* const block_roots[] = {"/sys/block", "/sys/class/block", "/sys/dev/block", "/sys/devices/virtual", "/sys/devices/virtual/block"};
     for (unsigned i = 0; i < 5; i++) node_add(block_roots[i], DIRECTORY, NONE, NULL);   /* listed here, served by blkdev_node.c */
     /* /sys/devices/system/cpu: online/present/possible lists and per-CPU topology (Wine's GetLogicalProcessorInformation) */
@@ -206,9 +208,10 @@ int sysfs_add(const char* path, unsigned type, unsigned id, const char* target) 
     if (index >= 0) nodes[index].external = (uint16_t)id;
     return index;
 }
-bool sysfs_writable(uint32_t node) { return nodes && node < node_count && nodes[node].kind == ATTRIBUTE && nodes[node].content == EXTERNAL_RW; }
+bool sysfs_writable(uint32_t node) { if (CG_NODE(node)) return cg_writable(node); return nodes && node < node_count && nodes[node].kind == ATTRIBUTE && nodes[node].content == EXTERNAL_RW; }
 /* One store per write(2), as Linux sysfs: the whole buffer (at most a page) goes to the owner; the offset is ignored. */
 int64_t sysfs_write(uint32_t node, uint64_t address, uint64_t count) {
+    if (CG_NODE(node)) return cg_write(node, address, count);
     if (!sysfs_writable(node)) return -13;
     if (!count) return 0;
     if (count >= 4096) return -22;
@@ -233,6 +236,7 @@ int64_t blk_sysfs_read(uint32_t node, uint64_t address, uint64_t count, uint64_t
 int blk_sysfs_readlink(uint32_t node, char* result, unsigned capacity); int blk_sysfs_node_path(uint32_t node, char* result, unsigned capacity);
 int sysfs_resolve(const char* original, bool follow, uint32_t* node) {
     if (!nodes || !sysfs_path(original)) return -2;
+    if (CG_PATH(original)) return cg_resolve(original, node);
     if (hw_sysfs_path(original)) return hw_sysfs_resolve(original, follow, node);     /* input/video4linux classes (hwsysfs.c) */
     if (blk_sysfs_path(original)) return blk_sysfs_resolve(original, follow, node);   /* /sys/block & co (blkdev_node.c) */
     char path[256]; if (strlen(original) >= sizeof(path)) return -36;
@@ -256,9 +260,10 @@ int sysfs_resolve(const char* original, bool follow, uint32_t* node) {
     }
     return -40;
 }
-bool sysfs_directory(uint32_t node) { if (node >= HW_SYSFS_BASE) return hw_sysfs_directory(node); if (node >= BLK_SYSFS_BASE) return blk_sysfs_directory(node); return nodes && node < node_count && nodes[node].kind == DIRECTORY; }
+bool sysfs_directory(uint32_t node) { if (CG_NODE(node)) return !(node & 7); if (node >= HW_SYSFS_BASE) return hw_sysfs_directory(node); if (node >= BLK_SYSFS_BASE) return blk_sysfs_directory(node); return nodes && node < node_count && nodes[node].kind == DIRECTORY; }
 bool sysfs_link(uint32_t node) { if (node >= HW_SYSFS_BASE) return hw_sysfs_link(node); if (node >= BLK_SYSFS_BASE) return blk_sysfs_link(node); return nodes && node < node_count && nodes[node].kind == LINK; }
 int sysfs_stat(uint32_t node, struct linux_stat* stat) {
+    if (CG_NODE(node)) return cg_stat(node, stat);
     if (node >= HW_SYSFS_BASE) return hw_sysfs_stat(node, stat);
     if (node >= BLK_SYSFS_BASE) return blk_sysfs_stat(node, stat);
     if (!nodes || node >= node_count) return -2;
@@ -270,6 +275,7 @@ int sysfs_stat(uint32_t node, struct linux_stat* stat) {
     return 0;
 }
 int64_t sysfs_read(uint32_t node, uint64_t address, uint64_t count, uint64_t offset) {
+    if (CG_NODE(node)) return cg_read(node, address, count, offset);
     if (node >= HW_SYSFS_BASE) return hw_sysfs_read(node, address, count, offset);
     if (node >= BLK_SYSFS_BASE) return blk_sysfs_read(node, address, count, offset);
     if (!nodes || node >= node_count) return -2;
@@ -287,6 +293,7 @@ int64_t sysfs_read(uint32_t node, uint64_t address, uint64_t count, uint64_t off
     return copy_to_user((void*)address, text + offset, n) ? -14 : (int64_t)n;
 }
 int sysfs_entry(uint32_t node, uint64_t position, struct directory_item* item) {
+    if (CG_NODE(node)) return cg_entry(node, position, item);
     if (node >= HW_SYSFS_BASE) return hw_sysfs_entry(node, position, item);
     if (node >= BLK_SYSFS_BASE) return blk_sysfs_entry(node, position, item);
     if (!sysfs_directory(node)) return -20;
@@ -310,6 +317,7 @@ int sysfs_readlink(uint32_t node, char* result, unsigned capacity) {
     memcpy(result, nodes[node].target, size + 1); return (int)size;
 }
 int sysfs_node_path(uint32_t node, char* result, unsigned capacity) {
+    if (CG_NODE(node)) return cg_path(node, result, capacity);
     if (node >= HW_SYSFS_BASE) return hw_sysfs_node_path(node, result, capacity);
     if (node >= BLK_SYSFS_BASE) return blk_sysfs_node_path(node, result, capacity);
     if (!nodes || node >= node_count) return -2;

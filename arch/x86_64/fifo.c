@@ -10,7 +10,7 @@
 #include "../../kernel/string.h"
 
 struct fifo_node { uint64_t identity; struct pipe_end* any; unsigned opens; struct fifo_node* next; };
-struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; char path[1024]; };
+struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; uint32_t generation; char path[1024]; };
 _Static_assert(sizeof(struct fifo_file) <= 4096, "fifo description record");
 static struct fifo_node* nodes;
 static const struct object_operations fifo_operations;
@@ -56,9 +56,14 @@ static void file_stat(void* object, struct linux_stat* stat) {
 }
 static const struct object_operations fifo_operations = {file_io, file_ioctl, file_ready, file_source, file_release, file_stat};
 
+bool fifo_matches(struct open_file* description, const fat32_file_t* file) {
+    struct fifo_file* f = fd_object(description, &fifo_operations);
+    return f && file->native_kind == 3 && !file->mount && f->generation == file->generation &&
+           f->node->identity == disk_inode_id(file);
+}
 bool fifo_description(struct open_file* description) { return fd_object(description, &fifo_operations) != NULL; }
 
-int fifo_open(uint64_t identity, uint64_t flags, const char* path) {
+int fifo_open(uint64_t identity, uint32_t generation, uint64_t flags, const char* path) {
     unsigned access = flags & 3; bool nonblock = (flags & 0x800) != 0;
     if (access == 3) return -22;
     struct fifo_node* node = nodes;
@@ -71,6 +76,7 @@ int fifo_open(uint64_t identity, uint64_t flags, const char* path) {
         node->any = pipe_create_named(); if (!node->any) { page_free((uint64_t)node); page_free((uint64_t)f); return -12; }
         node->identity = identity; node->opens = 0; node->next = nodes; nodes = node;
     }
+    f->generation = generation;
     node->opens++; f->node = node; f->reader = f->writer = NULL;
     size_t length = strlen(path); if (length >= sizeof(f->path)) length = sizeof(f->path) - 1;
     memcpy(f->path, path, length); f->path[length] = 0;

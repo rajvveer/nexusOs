@@ -11,7 +11,7 @@
  * who may unmount them. umount2 honours MNT_DETACH (lazy: unreachable at once, released when no file, cwd or
  * mapping uses it), MNT_FORCE (FUSE: the connection is aborted) and EBUSY otherwise. MS_REMOUNT switches
  * ro/rw and the per-mount flags, MS_BIND makes a directory visible elsewhere, MS_MOVE moves a mount,
- * propagation flags are accepted (one namespace, no propagation). */
+ * private mount views isolate directory binds. Shared propagation between views is unsupported. */
 #define MOUNT_IMPLEMENTATION
 #include "mount.h"
 #include "../../kernel/vga.h"
@@ -59,7 +59,29 @@ int fsprobe_type(struct block_partition* part, char* type, unsigned capacity);
 
 static struct mount* mounts;
 static unsigned mount_total, next_id = 2, anonymous_minor = 40;
-unsigned mount_count(void) { return mount_total; }
+/* Namespace 0 owns the boot mounts. Private views share the boot filesystem
+ * and built-in pseudo filesystems, with independent directory binds. Reject
+ * unshare if cloning a live driver or bind would silently lose a mount. */
+static unsigned space_users[64];
+static bool in_view(const struct mount* m) { return m->namespace_id == filesystem_mount_space(); }
+int mount_space_create(void) {
+    for (struct mount* m = mounts; m; m = m->next) if (in_view(m) && !m->detached) return -95;
+    for (unsigned i = 1; i < 64; i++) if (!space_users[i]) { space_users[i] = 1; return (int)i; }
+    return -28;
+}
+void mount_space_retain(unsigned slot) { if (slot) space_users[slot]++; }
+void mount_space_release(unsigned slot) {
+    if (!slot || --space_users[slot]) return;
+    /* Open files keep their identities until normal detached mount reaping. */
+    for (struct mount* m = mounts; m; m = m->next) if (m->namespace_id == slot) {
+        m->detached = true; m->namespace_id = ~0U;
+    }
+}
+unsigned mount_count(void) {
+    unsigned total = 0;
+    for (struct mount* m = mounts; m; m = m->next) if (in_view(m) && !m->detached) total++;
+    return total;
+}
 uint32_t mount_current_uid(void) { return credentials_kernel_id(credentials_current(), false, 3); }
 uint32_t mount_current_gid(void) { return credentials_kernel_id(credentials_current(), true, 3); }
 /* A driver's inode number: ino, with generation as its upper 32 bits (FUSE node ids, large FAT slots). */
@@ -75,7 +97,7 @@ struct mount* mount_find(const char* path, const char** rest) {
     if (!mounts || !path || path[0] != '/') return NULL;
     struct mount* best = NULL;
     for (struct mount* m = mounts; m; m = m->next)
-        if (!m->detached && prefix_of(m, path) && (!best || m->path_length >= best->path_length)) best = m;
+        if (in_view(m) && !m->detached && prefix_of(m, path) && (!best || m->path_length >= best->path_length)) best = m;
     if (best && rest) { const char* r = path + best->path_length; while (*r == '/') r++; *rest = r; }
     return best;
 }
@@ -632,6 +654,7 @@ static void options_text(struct mount* m, char* out, unsigned capacity, bool sup
 }
 static int attach(struct mount* m, const char* target) {
     if (mount_total >= MAX_MOUNTS) return -12;
+    m->namespace_id = filesystem_mount_space();
     strcpy(m->path, target); m->path_length = strlen(target);
     basename_of(target, m->root_name);
     m->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
@@ -682,6 +705,7 @@ static bool user_may_mount_block(struct block_partition* part, const char* targe
     return user_media_target(target, parent);
 }
 static int mount_new(const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel) {
+    if (filesystem_mount_space()) return -95; /* private views currently support directory binds only */
     const struct mount_ops* ops = type_named(type);
     if (!ops || !ops->mount) return -19;              /* ENODEV: unknown filesystem type */
     struct block_partition* part = NULL;
@@ -767,14 +791,14 @@ static int mount_bind(const char* source, const char* target, uint64_t flags) {
 static int mount_move(const char* source, const char* target) {
     if (!capable(CAP_SYS_ADMIN)) return -1;
     struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (!c->detached && !strcmp(c->path, source)) m = c;
+    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, source)) m = c;
     if (!m) return -22;
     fat32_file_t t; if (!mnt_lookup(target, &t)) return -2;
     if (!t.is_dir) return -20;
     if (prefix_of(m, target)) return -40;          /* into itself */
     unsigned old_length = m->path_length;
     for (struct mount* c = mounts; c; c = c->next)  /* children move along */
-        if (c != m && !strncmp(c->path, m->path, old_length) && c->path[old_length] == '/') {
+        if (in_view(c) && c != m && !c->detached && !strncmp(c->path, m->path, old_length) && c->path[old_length] == '/') {
             char tail[FAT32_PATH_MAX]; strcpy(tail, c->path + old_length);
             if (strlen(target) + strlen(tail) >= FAT32_PATH_MAX) return -36;
             strcpy(c->path, target); strcat(c->path, tail); c->path_length = strlen(c->path);
@@ -784,12 +808,13 @@ static int mount_move(const char* source, const char* target) {
 }
 static int remount(const char* target, uint64_t flags, char* data) {
     if (!capable(CAP_SYS_ADMIN)) return -1;
+    if (filesystem_mount_space() && !strcmp(target, "/")) return -95;
     if (!strcmp(target, "/") && !mount_find("/", NULL)) {    /* the root filesystem: read-only switch only through the driver */
         if ((flags & MS_RDONLY) == (disk_is_readonly() ? MS_RDONLY : 0)) return 0;
         return flags & MS_RDONLY ? (mnt_sync() ? -5 : 0) : -30;
     }
     struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (!c->detached && !strcmp(c->path, target)) m = c;
+    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, target)) m = c;
     if (!m) return -22;
     uint64_t keep = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_DIRSYNC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME | MS_LAZYTIME;
     bool to_ro = (flags & MS_RDONLY) && !(m->flags & MS_RDONLY), to_rw = !(flags & MS_RDONLY) && (m->flags & MS_RDONLY);
@@ -810,14 +835,14 @@ static int do_umount(const char* path, unsigned flags) {
     if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -22;
     if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -22;
     struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (!c->detached && !strcmp(c->path, path)) m = c;
+    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) m = c;
     if (!m) return -22;                                    /* not a mount point */
     if (!capable(CAP_SYS_ADMIN) && (m->owner == ~0U || m->owner != mount_current_uid())) return -1;
     if (flags & MNT_EXPIRE) return -11;
     bool children = false;
-    for (struct mount* c = mounts; c; c = c->next) if (c != m && !c->detached && prefix_of(m, c->path) && c->path_length > m->path_length) children = true;
+    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && c != m && !c->detached && prefix_of(m, c->path) && c->path_length > m->path_length) children = true;
     if (flags & MNT_DETACH) {
-        for (struct mount* c = mounts; c; c = c->next) if (c != m && prefix_of(m, c->path) && c->path_length > m->path_length) c->detached = true;
+        for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && c != m && prefix_of(m, c->path) && c->path_length > m->path_length) c->detached = true;
         m->detached = true;
         if ((flags & MNT_FORCE) && m->ops && (m->ops->flags & MOUNT_FUSE) && m->ops->unmount) m->dead = true;
         reap_detached();
@@ -861,7 +886,7 @@ int64_t mount_call(struct registers* r) {
         if ((error = kernel_path_at((uint64_t)-100, path, true, &bound))) return error;
         return mount_move(path, target);
     }
-    if (flags & MS_PROPAGATION) {                           /* --make-private/--make-shared: one namespace, nothing to propagate */
+    if (flags & MS_PROPAGATION) {                           /* --make-private/--make-shared: no propagation across private views */
         if (!capable(CAP_SYS_ADMIN)) return -1;
         fat32_file_t f; return mnt_lookup(target, &f) || !strcmp(target, "/") ? 0 : -2;
     }
@@ -1180,6 +1205,7 @@ unsigned mount_proc_text(char* out, unsigned capacity, bool info) {
         used = add(out, used, capacity, line);
         used = add(out, used, capacity, "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
                                         "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
+                                        "cgroup /sys/fs/cgroup/devices cgroup rw,nosuid,nodev,noexec,relatime,devices 0 0\n"
                                         "devtmpfs /dev devtmpfs rw,nosuid 0 0\n"
                                         "devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=666 0 0\n"
                                         "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n");
@@ -1189,12 +1215,13 @@ unsigned mount_proc_text(char* out, unsigned capacity, bool info) {
         used = add(out, used, capacity, line);
         used = add(out, used, capacity, "27 21 0:7 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw\n"
                                         "32 21 0:12 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw\n"
+                                        "33 32 0:13 / /sys/fs/cgroup/devices rw,nosuid,nodev,noexec,relatime - cgroup cgroup rw,devices\n"
                                         "29 21 0:9 / /dev rw,nosuid shared:3 - devtmpfs devtmpfs rw\n"
                                         "31 29 0:11 / /dev/pts rw,nosuid,noexec,relatime shared:4 - devpts devpts rw,gid=5,mode=620,ptmxmode=666\n"
                                         "30 29 0:10 / /dev/shm rw,nosuid,nodev shared:5 - tmpfs tmpfs rw\n");
     }
     for (struct mount* m = mounts; m; m = m->next) {
-        if (m->detached) continue;
+        if (!in_view(m) || m->detached) continue;
         char point[600], source[400], per[160], super[300];
         escape(m->path, point, sizeof(point)); escape(m->source, source, sizeof(source));
         options_text(m, per, sizeof(per), false); options_text(m, super, sizeof(super), true);
@@ -1285,11 +1312,11 @@ int mount_api_remount(const char* target, uint64_t flags, char* data) { reap_det
 /* the mount whose root `path` is: 1 (*flags, *type), 0 the root filesystem ("/"), -EINVAL not a mount root */
 int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capacity) {
     struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (!c->detached && !strcmp(c->path, path)) m = c;
+    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) m = c;
     if (m) { *flags = m->flags | (m->propagation_shared ? MS_SHARED : 0); strncpy(type, m->type, capacity - 1); type[capacity - 1] = 0; return 1; }
     if (strcmp(path, "/")) return -22;
     *flags = disk_is_readonly() ? MS_RDONLY : 0; strncpy(type, disk_posix() ? "ext4" : "vfat", capacity - 1); type[capacity - 1] = 0; return 0;
 }
 void mount_api_propagation(const char* path, bool shared) {
-    for (struct mount* c = mounts; c; c = c->next) if (!c->detached && !strcmp(c->path, path)) c->propagation_shared = shared;
+    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) c->propagation_shared = shared;
 }

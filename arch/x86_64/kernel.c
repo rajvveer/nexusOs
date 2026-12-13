@@ -1096,7 +1096,7 @@ static struct open_file* files;
 static struct open_file* socket_descs;
 static struct descriptor_table* active_descriptors;
 static uint64_t descriptor_id;
-struct filesystem_state { unsigned references; struct open_file *root, *cwd; unsigned umask; };
+struct filesystem_state { unsigned references, mount_space; struct open_file *root, *cwd; unsigned umask; };
 static struct filesystem_state initial_filesystem = {.umask = 022};
 static uint32_t open_mode; /* mode argument of the open/openat/creat call in progress (shmfs creations) */
 static struct filesystem_state* active_filesystem = &initial_filesystem;
@@ -1123,6 +1123,7 @@ struct filesystem_state* filesystem_clone(struct filesystem_state* source, bool 
     }
     struct filesystem_state* state = (void*)page_alloc(); if (!state) return NULL;
     *state = *source; state->references = 1;
+    mount_space_retain(state->mount_space);
     if (state->root) fd_pin(state->root);
     if (state->cwd) fd_pin(state->cwd);
     return state;
@@ -1133,7 +1134,16 @@ void filesystem_release(struct filesystem_state* state) {
     if (state == active_filesystem) panic("releasing active filesystem state");
     if (state->root) fd_unpin(state->root);
     if (state->cwd) fd_unpin(state->cwd);
+    mount_space_release(state->mount_space);
     page_free((uint64_t)state);
+}
+unsigned filesystem_mount_space(void) { return active_filesystem->mount_space; }
+int filesystem_new_mount_space(struct filesystem_state* state) {
+    int space = mount_space_create();
+    if (space < 0) return space;
+    mount_space_release(state->mount_space);
+    state->mount_space = (unsigned)space;
+    return 0;
 }
 unsigned filesystem_users(struct filesystem_state* state) { return state ? state->references : 0; }   /* setns(user) */
 _Static_assert(sizeof(struct linux_stat) == 144 && __builtin_offsetof(struct linux_stat, size) == 48, "x86-64 stat ABI");
@@ -2078,6 +2088,11 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
     if (bound) *bound = NULL;
     struct open_file* anchor = path[0] == '/' ? active_filesystem->root : base ? base : active_filesystem->cwd;
     char pending[FAT32_PATH_MAX], out[FAT32_PATH_MAX]; strcpy(pending, path); strcpy(out, anchor ? anchor->path : "/");
+    bool proc_tree = anchor && mount_detached_proc(anchor);
+    if (proc_tree) {
+        if (filesystem_chrooted()) return -18;
+        strcpy(out, "/proc");
+    }
     unsigned count = strlen(out), links = 0; const char* p = pending;
     while (*p) {
         while (*p == '/') p++;
@@ -2089,6 +2104,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
         if (anchor && anchor->kind == FD_FILE && anchor->file.detached) return -2;
         if ((disk_posix() || mount_path(out)) && (!anchor || anchor->kind == FD_FILE)) { int denied = disk_may_search(out); if (denied) return denied; }
         if (size == 2 && part[0] == '.' && part[1] == '.') {
+            if (proc_tree && !strcmp(out, "/proc")) continue;
             if (!strcmp(out, filesystem_path(active_filesystem, true))) continue;
             while (count > 1 && out[count - 1] != '/') count--;
             if (count > 1) count--;
@@ -2450,6 +2466,7 @@ static int directory_change(uint64_t directory, uint64_t address, bool create, u
     unsigned dot = dot_leaf(path); if (!create && dot) return dot == 1 ? -22 : -39;
     unsigned length = strlen(path); while (length > 1 && path[length - 1] == '/') path[--length] = 0;
     if ((result = path_at(directory, path, false))) return result;
+    if (CG_PATH(path)) return cg_change(path, create);
     fat32_file_t file; bool exists = fat32_lookup(path, &file);
     if (create && exists) return -17;
     if (!create && !exists) return -2;
@@ -2532,10 +2549,17 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
         return memory_file_descriptor(bound->memory, bound->path, flags);
     }
     if (shm_path(path)) return shm_open_path(path, flags, open_mode, active_filesystem->umask);
+    unsigned requested = (flags & 3) == 0 ? 1 : (flags & 3) == 1 ? 2 : 3;
+    if (kmsg_path(path) && !cg_device(0020000, 0x10b, requested)) return -1;
+    if (!strcmp(path, "/dev/net/tun") && !cg_device(0020000, 0xac8, requested)) return -1;
     if (kmsg_path(path)) return kmsg_open(flags); /* /dev/kmsg (kmsg.c) */
     if (!user_readable(path)) return -13;
     if (!strcmp(path, "/dev/net/tun")) return tun_open(flags);   /* TUN/TAP (tun.c): an FD_OBJECT, not a numbered device */
     int device = device_lookup(path);
+    if (device >= 0) {
+        struct linux_stat st; device_stat((unsigned)device, &st);
+        if (!cg_device(st.mode, st.rdev, requested)) return -1;
+    }
     if (device >= 0 && (unsigned)device >= DEVICE_PTMX && (unsigned)device < DEVICE_STORAGE) return pty_open_device((unsigned)device, flags);
     if (device >= 0) {
         int error = device_open_check((unsigned)device, flags); if (error) return error;
@@ -2580,9 +2604,10 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     if (!disk_posix() && !mount_path(path) && (flags & (3 | 0x40 | 0x200 | 0x400)) && (fat32_is_readonly() || !user_writable(path))) return -30;
     if (exists && entry.native_kind == 3 && !(flags & 0x200000ULL)) {   /* a FIFO (mkfifo): its pipe (fifo.c) */
         if (disk_posix() || entry.mount) { int error = disk_open_access(&entry, flags); if (error) return error; }
-        return fifo_open(disk_inode_id(&entry), flags, path);
+        return fifo_open(disk_inode_id(&entry), entry.generation, flags, path);
     }
-    if (exists && entry.native_kind) return entry.native_kind == FAT32_NATIVE_SYMLINK ? -40 : -6;
+    /* O_PATH on a FIFO names the inode without opening a reader or writer. */
+    if (exists && entry.native_kind && !(entry.native_kind == 3 && (flags & 0x200000ULL))) return entry.native_kind == FAT32_NATIVE_SYMLINK ? -40 : -6;
     if (exists && (flags & (3 | 0x200)) && mount_path_readonly(path)) return -30;   /* also binds of root directories */
     if (!exists) {
         if (!(flags & 0x40)) return -2;
@@ -2641,6 +2666,9 @@ struct memory_file* kernel_file_cache(struct open_file* f, uint64_t* flags, cons
     if (flags) *flags = f->flags;
     if (path) *path = f->path;
     return f->memory;
+}
+struct pipe_end* fd_anonymous_pipe(struct open_file* file) {
+    return file && file->kind == FD_PIPE ? file->pipe : NULL;
 }
 fat32_file_t* kernel_file_disk(struct open_file* f) { return f && f->kind == FD_FILE ? &f->file : NULL; }
 int kernel_file_device(struct open_file* f, struct input_reader** reader) {   /* fuse.c: /dev/fuse descriptors in mount(2)'s fd= */
@@ -2862,7 +2890,7 @@ int fd_description_stat(struct open_file* f, struct linux_stat* st) {
         st->mode = 0140777; st->ino = f->id; st->dev = 4; st->rdev = 0;
     }
     if (f->kind == FD_PIPE) {
-        st->mode = 0010600; st->ino = pipe_identity(f->pipe); st->dev = 5; st->rdev = 0;
+        st->mode = 0010600; st->ino = pipe_identity(f->pipe); pipe_owner(f->pipe, st); st->dev = 5; st->rdev = 0;
     }
     if (f->kind == FD_EPOLL || f->kind == FD_COUNTER) {
         st->mode = 0600; st->ino = f->id; st->dev = 6; st->rdev = 0;
@@ -2922,6 +2950,7 @@ static int filesystem_stat(uint64_t source, uint64_t output, bool descriptor) {
     case 9: stat.type = 0x01021994; stat.flags = 0x2B; break;
     case 10: stat.type = 0x01021994; break;
     case 11: stat.type = 0x1CD1; stat.flags |= 8; break; /* devpts */
+    case 13: stat.type = 0x27e0eb; stat.flags |= 8; break; /* cgroup v1 */
     case 12: stat.type = 0x62656572; stat.flags |= 8; break; /* sysfs (sysfs.c st_dev 12; libudev's sd-device checks it) */
     default: return -38;
     }
@@ -3438,7 +3467,14 @@ struct registers* native_dispatch(struct registers* r) {
         uint64_t address = call == 89 ? r->rsi : r->rdx, capacity = call == 89 ? r->rdx : r->r10;
         char path[FAT32_PATH_MAX]; int error = user_path(call == 89 ? r->rdi : r->rsi, path);
         struct open_file* bound = NULL;
-        if (!error) error = path_at_bound(call == 89 ? (uint64_t)-100 : r->rdi, path, false, &bound);
+        if (!error && call == 267 && !path[0]) {
+            struct open_file* link = file_get(r->rdi);
+            if (!link) error = -9;
+            else if (link->kind == FD_PROC && (link->flags & 0x200000) &&
+                     (!strcmp(link->path, "/proc/self") || !strcmp(link->path, "/proc/thread-self")))
+                strcpy(path, link->path);
+            else error = -2;
+        } else if (!error) error = path_at_bound(call == 89 ? (uint64_t)-100 : r->rdi, path, false, &bound);
         if (!error && bound) error = -22;
         if (error) r->rax = error;
         else if (!capacity) r->rax = (uint64_t)-22;

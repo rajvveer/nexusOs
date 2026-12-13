@@ -22,7 +22,7 @@ struct process {
     uint64_t cpu_ns;
     struct resource_limit limits[4];
     struct resource_limit other_limits[16];   /* every other RLIMIT_* by number (default_limits) */
-    bool executed, exiting;
+    bool executed, exiting, subreaper;
     int status;
     /* Job control (stopped thread group, pending wait reports) and resource usage (getrusage/wait4). */
     bool stopped; uint8_t stop_signal, report; /* report: 1 stopped, 2 continued, not yet waited for */
@@ -61,6 +61,7 @@ struct task {
     char executable[FAT32_PATH_MAX];
     uint64_t executable_inode;
     bool executable_deleted;
+    uint8_t devices_group;
     int8_t nice; uint8_t policy, rt_priority; /* setpriority / sched_setscheduler */
     uint64_t runnable_since;                    /* when it last became ready to run */
     uint64_t vruntime;                          /* weighted CPU time (fair scheduling) */
@@ -216,6 +217,12 @@ uint64_t task_cpu_time(bool thread) {
 }
 uint32_t task_pid(void) { return current ? current->process->pid : 1; }
 uint32_t task_tid(void) { return current ? current->pid : 1; }
+int task_subreaper(bool set, uint64_t argument) {
+    if (!current) return -3;
+    if (set) { current->process->subreaper = argument != 0; return 0; }
+    if (!accessible(argument, 4, true)) return -14;
+    return uput32(argument, current->process->subreaper) ? -14 : 0;
+}
 uint32_t task_parent_pid(void) { return current ? current->process->parent : 0; }
 struct pid_namespace* task_pid_namespace(void) { return current ? current->identity->space : pid_namespace_root(); }
 uint32_t task_visible_pid(uint32_t internal) {
@@ -237,6 +244,7 @@ static struct task* find(uint32_t pid) {
     for (struct task* t = tasks; t; t = t->next) if (t->pid == pid) return t;
     return NULL;
 }
+#include "devices_cgroup.h"
 /* pm.c: whether a task sleeps at the disk I/O barrier (blockio.c) - waiting for another task's disk request */
 bool task_at_channel(uint32_t pid, const void* channel) { struct task* t = find(pid); return t && t->state == WAITING && t->channel == channel; }
 int task_nsobj_of(uint32_t tid, unsigned kind) { struct task* t = find(tid); return t ? (int)t->process->ns_slot[kind] : -2; }
@@ -337,6 +345,7 @@ static struct process* process_new(struct pid_identity* identity, struct process
     bool init = identity->numbers[identity->space->depth] == 1;
     p->group_id = parent && !init ? parent->group_id : identity; pid_retain(p->group_id);
     p->session_id = parent && !init ? parent->session_id : identity; pid_retain(p->session_id);
+    p->subreaper = false; /* preserved on exec, never inherited on fork */
     p->pid = pid; p->threads = 1; p->uid = task_kernel_uid();
     p->parent = parent ? parent->pid : 0; p->group = p->group_id->numbers[0]; p->session = p->session_id->numbers[0];
     p->terminal = parent && !init ? parent->terminal : NULL;
@@ -564,6 +573,11 @@ static void terminate(void) {
                 }
         }
         struct process* reaper = NULL;
+        /* Adopt orphans at the nearest live subreaper in this PID namespace.
+         * Orphans cannot cross the namespace boundary while its init lives. */
+        for (struct process* a = find_process(p->parent); a && a->identity->space == space; a = find_process(a->parent)) {
+            if (a->threads && !a->exiting && a->subreaper) { reaper = a; break; }
+        }
         for (struct pid_namespace* ns = space; ns && !reaper; ns = ns->parent) {
             struct process* candidate = find_process(ns->init);
             if (candidate && candidate != p && candidate->threads && !candidate->exiting) reaper = candidate;
@@ -843,6 +857,7 @@ int64_t task_clone(struct registers* r) {
     strcpy(child->executable, current->executable);
     /* the policy is inherited (SCHED_RESET_ON_FORK is not stored by sched_setscheduler; clone bit 0x40000000 is
      * CLONE_NEWNET, which must not reset it) */
+    child->devices_group = current->devices_group;
     child->nice = current->nice; child->policy = current->policy; child->rt_priority = current->rt_priority;
     child->runnable_since = native_clock_ns(); child->vruntime = current->vruntime > min_vruntime ? current->vruntime : min_vruntime;
     child->executable_inode = current->executable_inode; child->executable_deleted = current->executable_deleted;
@@ -879,7 +894,11 @@ failed:
 }
 int task_unshare(uint64_t flags) {
     if (!flags) return 0;
-    if (flags & ~0x78000200ULL) return -38;   /* +CLONE_NEWNET/NEWIPC */
+    if (flags & 0x20000) {   /* CLONE_NEWNS implies CLONE_FS */
+        if (!current || !credentials_capable(current->credentials, NULL, 21)) return -1;
+        flags |= 0x200;
+    }
+    if (flags & ~0x78020200ULL) return -38;   /* +CLONE_NEWNET/NEWIPC */
     if (!current || ((flags & 0x78000000) && current->process->threads != 1)) return -22;
     /* CAP_SYS_ADMIN in the user namespace the new net/IPC namespace is created in (the new one with CLONE_NEWUSER) */
     if ((flags & 0x48000000) && !(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
@@ -896,6 +915,11 @@ int task_unshare(uint64_t flags) {
     if (flags & 0x10000200) {
         filesystem = filesystem_clone(current->filesystem, false);
         if (!filesystem) { if (space) pid_namespace_release(space); credentials_destroy(next); return -12; }
+        if ((flags & 0x20000) && (error = filesystem_new_mount_space(filesystem))) {
+            filesystem_release(filesystem);
+            if (space) pid_namespace_release(space);
+            credentials_destroy(next); return error;
+        }
     }
     int slots[2] = {-1, -1};
     for (unsigned kind = 0; kind < 2; kind++) if (flags & (kind == NSOBJ_NET ? 0x40000000ULL : 0x08000000ULL)) {
