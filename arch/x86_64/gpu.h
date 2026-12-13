@@ -22,7 +22,9 @@ void virtio_gpu_fence_interest(void);               /* a waiter exists: retire h
 bool virtio_gpu_busy(void);                         /* a fence waiter exists: poll every tick */
 int virtio_gpu_command(struct gpu_command* command);
 bool virtio_gpu_feature(unsigned bit);
-uint64_t virtio_gpu_fence_completed(void);
+uint64_t virtio_gpu_fence_completed(void);          /* every fence id up to this one has passed */
+bool virtio_gpu_fence_signaled(uint64_t fence);     /* this fence has passed (rings complete out of id order) */
+bool virtio_gpu_host_visible(uint64_t* base, uint64_t* size);   /* guest-physical window for host blob mappings (blob feature + shm region 1) */
 uint64_t virtio_gpu_fence_issued(void);
 int virtio_gpu_fence_wait(uint64_t fence, uint64_t deadline, bool interruptible);
 unsigned virtio_gpu_capset_count(void);
