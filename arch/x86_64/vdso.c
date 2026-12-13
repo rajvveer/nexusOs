@@ -53,7 +53,7 @@ static inline int nexus_clock(int id, uint64_t* value) {
             break;
         }
     }
-    if (id == 5 || id == 6) ns = ns / 1000000 * 1000000;
+    if (id == 5 || id == 6) ns = ns / 4000000 * 4000000;   /* COARSE_CLOCK_NS (kernel.c): 4 ms steps, as clock_getres reports */
     *value = ns; return 1;
 }
 

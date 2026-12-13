@@ -340,6 +340,10 @@ void native_memory_info(uint64_t* total, uint64_t* free, uint64_t* cached) {
     *total = pages * PAGE; *free = used < pages ? (pages - used) * PAGE : 0; *cached = memory_file_disk_pages() * PAGE;
 }
 uint64_t native_realtime_ns(void) { return timekeeping_realtime(monotonic_ns()); } /* settable/slewed (timekeeping.c) */
+/* CLOCK_*_COARSE step in 4 ms like a HZ=250 Linux (Debian's kernels): Wine's NtQuerySystemTime picks CLOCK_REALTIME_COARSE
+   when its resolution is 1 ms or better, and Sleep() then returns up to 1 ms early whenever a step falls between its two
+   clock reads (games round, io: measured Sleep(1) min 0.02 ms). With 4 ms Wine reads the exact clock. vdso.c matches. */
+#define COARSE_CLOCK_NS 4000000ULL
 static bool clock_ns(uint32_t id, uint64_t* value) {
     if (id == 2 || id == 3) { *value = task_cpu_time(id == 3); return true; }
     if ((int32_t)id < 0) return posix_cpu_clock((int32_t)id, value);   /* clock_getcpuclockid/pthread_getcpuclockid (posix_timers.c) */
@@ -348,7 +352,7 @@ static bool clock_ns(uint32_t id, uint64_t* value) {
     *value = monotonic_ns();
     if (id == 7) *value += suspended_ns;   /* CLOCK_BOOTTIME includes time asleep */
     if (id == 0 || id == 5) *value = timekeeping_realtime(*value);
-    if (id == 5 || id == 6) *value = *value / 1000000 * 1000000;
+    if (id == 5 || id == 6) *value = *value / COARSE_CLOCK_NS * COARSE_CLOCK_NS;
     return true;
 }
 static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_t remaining) {
@@ -3467,7 +3471,7 @@ struct registers* native_dispatch(struct registers* r) {
         else if (resolution && !r->rsi) r->rax = 0;
         else if (!accessible(r->rsi, 16, true)) r->rax = (uint64_t)-14;
         else {
-            if (resolution) value = (uint32_t)r->rdi == 5 || (uint32_t)r->rdi == 6 ? 1000000 : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
+            if (resolution) value = (uint32_t)r->rdi == 5 || (uint32_t)r->rdi == 6 ? COARSE_CLOCK_NS : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
             uint64_t ts[2] = {value / 1000000000, value % 1000000000}; r->rax = copy_to_user((void*)r->rsi, ts, 16) ? (uint64_t)-14 : 0;
         }
         break;
