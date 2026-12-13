@@ -66,12 +66,30 @@ def project_files(source):
     return files
 
 
+def add_tools(parser):
+    parser.add_argument('--rootfs', metavar='TAR_OR_BUSYBOX', help='stage a trusted Docker export/save or the pinned BusyBox example')
+    parser.add_argument('--cloud', action='store_true', help='add the cloud provider client')
+
+
+def tool_files(rootfs=None, cloud=False):
+    files = {}
+    if rootfs:
+        engine = module('rootfs_engine', HERE / 'nexus_engine.py')
+        files.update(module('rootfs_import', HERE / 'nexus_rootfs.py').files(rootfs, engine))
+    if cloud:
+        files.update(module('cloud_provider', HERE / 'nexus_cloud.py').files())
+        files['usr/bin/nexus-cloud'] = b'#!/bin/sh\nexec /bin/aurora-app cloud "$@"\n'
+    return files
+
+
 def stage(build, disk, overlay, project=None, app=None, extra=None):
     aurora = module('preview_aurora', HERE / 'aurora.py')
     aurora.require_idle([disk])
     fs = aurora.fat.Fat32(disk, readonly=True)
     try:
         aurora.read(fs, 'nexus/desktop.args')
+        if extra and 'usr/bin/nexus-run' in extra and fs.find_name(fs.lookup_dir(['nexus']), 'native-root'):
+            raise ValueError('This disk already has a native root. Choose a fresh source disk.')
         folder = 'home/nexus/lab-' + secrets.token_hex(4)
         if project and fs.find_name(fs.lookup_dir(['home', 'nexus']), folder.rsplit('/', 1)[1]):
             raise ValueError('Preview folder already exists, try again')
@@ -104,6 +122,7 @@ def machine(build, disk, graphics='cpu', network=False):
 
 def main(build, argv):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_tools(parser)
     parser.add_argument('--disk', type=Path, default=build.OUT / 'desktop64.img')
     parser.add_argument('--build', action='store_true', help='rebuild the Aurora binaries first')
     parser.add_argument('--graphics', choices=('cpu', 'virgl', 'venus'), default='cpu')
@@ -111,6 +130,7 @@ def main(build, argv):
     parser.add_argument('--memory', type=int, default=0, help='guest memory in MiB, 1024 to 16384')
     parser.add_argument('--plugins', action='store_true', help='include Docker Compose and Buildx')
     parser.add_argument('--engine', action='store_true', help='pair with a disposable Docker Engine VM, requires --network')
+    parser.add_argument('--engine-store', help='preserve the paired Docker data on a named disk')
     parser.add_argument('--docker', action='store_true', help='stage the Docker CLI for an existing engine')
     parser.add_argument('--rar', action='store_true', help='stage the pinned RAR runtime')
     parser.add_argument('--network', action='store_true', help='enable QEMU user networking')
@@ -120,6 +140,8 @@ def main(build, argv):
     options = parser.parse_args(argv)
     if options.memory and not 1024 <= options.memory <= 16384:
         parser.error('Expected 1024 to 16384 MiB')
+    if options.engine_store and not options.engine:
+        parser.error('--engine-store requires --engine')
     if options.plugins and not (options.engine or options.docker):
         parser.error('--plugins requires --engine or --docker')
     if options.engine and (not options.network or options.docker or options.check):
@@ -137,7 +159,7 @@ def main(build, argv):
         env.pop('QEMU_SDL_HIDDEN', None)
         with contextlib.ExitStack() as sessions, tempfile.TemporaryDirectory(prefix='nexus-preview-') as work:
             overlay = Path(work) / 'preview.qcow2'
-            runtime = {}
+            runtime = tool_files(options.rootfs, options.cloud)
             if options.plugins:
                 runtime.update(module('docker_plugins', HERE / 'nexus_engine.py').plugin_files())
             if options.rar:
@@ -145,7 +167,7 @@ def main(build, argv):
             if options.engine:
                 engine = module('preview_engine', HERE / 'nexus_engine.py')
                 files = project_files(options.project) if options.project else None
-                runtime.update(sessions.enter_context(engine.companion(build, files)))
+                runtime.update(sessions.enter_context(engine.companion(build, files, store=options.engine_store)))
             if options.docker:
                 runtime['usr/bin/docker'] = module('preview_docker', HERE / 'nexus_engine.py').client()
             folder = stage(build, disk, overlay, options.project, options.open, runtime)

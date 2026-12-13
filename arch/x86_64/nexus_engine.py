@@ -1,8 +1,9 @@
-"""Disposable Docker Engine in a Linux companion VM. The host never runs image commands."""
+"""Docker Engine in a Linux companion VM with optional persistent storage."""
 import argparse
 import contextlib
 import hashlib
 import io
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -97,6 +98,12 @@ echo 'root:x:0:' >/etc/group
 echo '127.0.0.1 localhost' >/etc/hosts
 ip link set lo up
 for k in /modules/*.ko; do [ -f "$k" ] && insmod "$k"; done
+if [ -e /persistent ]; then
+    mkdir -p /var/lib/docker
+    for tick in 1 2 3 4 5; do [ -b /dev/vda ] && break; sleep 1; done
+    mount -t ext4 /dev/vda /var/lib/docker || { echo NEXUS_STORE_FAILED; poweroff -f; }
+    echo NEXUS_STORE_MOUNTED
+fi
 if [ -e /online ]; then
     ip link set eth0 up
     ip addr add 10.0.2.15/24 dev eth0
@@ -118,14 +125,27 @@ while ! docker info >/dev/null 2>&1; do
     sleep 1
 done
 docker version
-docker import /busybox.tar nexus-local:latest || { cat /run/docker.log; poweroff -f; }
+docker image inspect nexus-local:latest >/dev/null 2>&1 || docker import /busybox.tar nexus-local:latest || { cat /run/docker.log; poweroff -f; }
 cd /project
-echo 'NexusOS Linux companion. Disposable session. Type exit to shut down.'
+if [ -e /persistent ]; then echo 'Persistent Docker data. Use exit for clean shutdown.'
+else echo 'Disposable Docker data. Type exit to shut down.'; fi
 if [ -e /tls/ca.pem ]; then
     echo NEXUS_ENGINE_READY
-    wait "$daemon"
-    poweroff -f
+    if [ -e /persistent ]; then
+        stty -icanon -echo min 1 time 0
+        dd of=/dev/null bs=1 count=1 2>/dev/null
+    else
+        wait "$daemon"
+        poweroff -f
+    fi
 elif [ -e /verify ]; then
+    if [ -e /persistent ]; then
+        if docker volume inspect nexus-probe >/dev/null 2>&1; then
+            docker run --rm --network none -v nexus-probe:/data nexus-local /bin/busybox grep -x kept /data/note && echo NEXUS_VOLUME_RESTORED
+        else
+            docker run --rm --network none -v nexus-probe:/data nexus-local /bin/busybox sh -c 'echo kept >/data/note' && echo NEXUS_VOLUME_CREATED
+        fi
+    fi
     if [ -x /usr/local/lib/docker/cli-plugins/docker-compose ]; then
         mkdir /tmp/probe
         cd /tmp/probe
@@ -147,11 +167,43 @@ else
 fi
 kill -TERM "$daemon"
 wait "$daemon"
+if [ -e /persistent ]; then
+    sync
+    umount /var/lib/docker && echo NEXUS_STORE_CLOSED
+fi
 poweroff -f
 """
 
 
-def image(work, verify=False, network=False, files=None, tls=None, plugins=False):
+def store_drive(name):
+    if not name:
+        return []
+    def load(path):
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        value = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(value)
+        return value
+    workspace = load(HERE / 'nexus_workspace.py')
+    root = (load(HERE / 'nexus_paths.py').data() / 'engines').resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    folder = root / workspace.label(name)
+    disk = folder / 'docker.ext4'
+    if not os.path.lexists(folder):
+        with tempfile.TemporaryDirectory(prefix='.creating-', dir=root) as tmp:
+            ready = Path(tmp) / 'new'
+            ready.mkdir(mode=0o700)
+            load(HERE.parents[1] / 'userland/ext4lib.py').mkfs(
+                ready / disk.name, base=0, size_bytes=4 << 30, label=b'nexus-docker')
+            ready.rename(folder)
+    workspace.independent(folder, directory=True)
+    workspace.independent(disk)
+    if disk.stat().st_size != 4 << 30:
+        raise ValueError('Unexpected Docker disk size')
+    print('Persistent Docker data:', disk, flush=True)
+    return ['-drive', 'format=raw,if=virtio,file=' + str(disk).replace(',', ',,')]
+
+
+def image(work, verify=False, network=False, files=None, tls=None, plugins=False, persistent=False):
     kernel, initrd = work / 'vmlinuz', work / 'initrd'
     with tarfile.open(asset('busybox-static.apk'), ignore_zeros=True) as tar:
         busybox = tar.extractfile('bin/busybox.static').read()
@@ -183,6 +235,12 @@ exec /bin/busybox switch_root /rootfs /start
                     root.add('bin/' + Path(entry.name).name, tar.extractfile(entry).read())
         with tarfile.open(asset('linux-virt.apk'), ignore_zeros=True) as tar:
             kernel.write_bytes(tar.extractfile('boot/vmlinuz-virt').read())
+            if persistent:
+                import gzip
+                root.add('persistent')
+                for index, module in enumerate(('virtio_blk', 'crc32c_generic', 'crc16', 'mbcache', 'jbd2', 'ext4')):
+                    item = next(i for i in tar if i.name.endswith('/' + module + '.ko.gz'))
+                    root.add('modules/%d-%s.ko' % (index, module), gzip.decompress(tar.extractfile(item).read()))
             if network:
                 root.add('online')
                 import gzip
@@ -215,8 +273,11 @@ def main(build, argv):
     parser.add_argument('--verify', action='store_true')
     parser.add_argument('--network', action='store_true')
     parser.add_argument('--project', type=Path)
+    parser.add_argument('--store', help='keep Docker images, containers and volumes in a named ext4 disk')
     parser.add_argument('--tcg', action='store_true')
     args = parser.parse_args(argv)
+    if args.store and args.verify:
+        parser.error('Verification uses a temporary engine only')
     files = None
     if args.project:
         import importlib.util
@@ -225,11 +286,12 @@ def main(build, argv):
         spec.loader.exec_module(preview)
         files = preview.project_files(args.project)
     with tempfile.TemporaryDirectory(prefix='nexus-engine-') as folder:
-        kernel, initrd = image(Path(folder), args.verify, args.network, files, plugins=args.plugins)
+        kernel, initrd = image(Path(folder), args.verify, args.network, files, plugins=args.plugins, persistent=bool(args.store))
         cmd = [build.QEMU, *build.desktop_cpu_options(args.tcg), '-m', '3072', '-smp', '2',
                '-kernel', kernel, '-initrd', initrd, '-append', 'console=ttyS0 quiet panic=1 random.trust_cpu=on',
                '-nic', 'user,model=e1000' if args.network else 'none', '-display', 'none',
                '-monitor', 'none', '-serial', 'stdio', '-no-reboot']
+        cmd.extend(store_drive(args.store))
         if not args.verify:
             return subprocess.call(cmd)
         result = subprocess.run(cmd, capture_output=True, timeout=200)
@@ -278,13 +340,13 @@ def credentials():
 
 
 @contextlib.contextmanager
-def companion(build, files=None):
+def companion(build, files=None, store=None):
     import socket
     import time
     server, guest = credentials()
     with tempfile.TemporaryDirectory(prefix='nexus-pair-') as tmp:
         work = Path(tmp)
-        kernel, initrd = image(work, network=True, files=files, tls=server)
+        kernel, initrd = image(work, network=True, files=files, tls=server, persistent=bool(store))
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
@@ -293,8 +355,9 @@ def companion(build, files=None):
                '-initrd', initrd, '-append', 'console=ttyS0 quiet panic=1 random.trust_cpu=on',
                '-nic', f'user,model=e1000,hostfwd=tcp:127.0.0.1:{port}-:2376', '-display', 'none',
                '-monitor', 'none', '-serial', 'stdio', '-no-reboot']
+        cmd.extend(store_drive(store))
         with log.open('wb') as output:
-            vm = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+            vm = subprocess.Popen(cmd, stdin=subprocess.PIPE if store else subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             try:
                 deadline = time.monotonic() + 120
                 while b'NEXUS_ENGINE_READY' not in log.read_bytes():
@@ -309,6 +372,15 @@ def companion(build, files=None):
                     'exec /usr/bin/docker-cli "$@"\n').encode()
                 yield runtime
             finally:
-                if vm.poll() is None:
+                if store and vm.poll() is None:
+                    try:
+                        vm.communicate(input=b'QQ', timeout=45)
+                    except subprocess.TimeoutExpired:
+                        vm.terminate()
+                        vm.wait(timeout=10)
+                        raise RuntimeError('Docker shutdown timed out. Check the store before reuse.')
+                    if b'NEXUS_STORE_CLOSED' not in log.read_bytes():
+                        raise RuntimeError('Docker did not confirm a clean unmount')
+                elif vm.poll() is None:
                     vm.terminate()
                 vm.wait(timeout=10)

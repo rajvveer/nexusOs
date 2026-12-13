@@ -7,7 +7,7 @@ build.bat x64 build
 build.bat preview --build --engine --network --rar --plugins --open shell
 ```
 
-The kernel build updates compiled artifacts in `arch/x86_64/out`. Preview uses a temporary overlay. A prepared desktop SDK, FAT32 desktop image, QEMU, Python 3.11+ and Python's `cryptography` package are needed. Allow about 7 GiB of available RAM for both guests plus host overhead. Closing the desktop discards the session, including guest changes and Docker volumes. Only run trusted projects and images. All desktop users and processes that can read this preview's session credentials can control the companion.
+The kernel build updates compiled artifacts in `arch/x86_64/out`. Preview uses a temporary overlay. A prepared desktop SDK, FAT32 desktop image, QEMU, Python 3.11+ and Python's `cryptography` package are needed. Allow about 7 GiB of available RAM for both guests plus host overhead. Closing the desktop discards preview changes. Docker volumes are also temporary unless you add `--engine-store NAME` for [persistent Engine storage](NATIVE_TOOLS.md). Only run trusted projects and images. All desktop users and processes that can read this preview's session credentials can control the companion.
 
 ## Containers
 
@@ -37,7 +37,7 @@ Other launch modes include
 - `build.bat containers` opens the Linux VM's console. Type `exit` to end the session. It is offline unless started with `--network`.
 - `build.bat preview --docker --network --open shell` stages the standalone client. Configure your own trusted Docker endpoint in this case.
 
-The data store is ephemeral VFS. Docker bridge and iptables management are disabled. Use `--network none` for isolated jobs. Network-enabled sessions allow the daemon to contact registries. Public pulls, published ports, Swarm, GPU passthrough and persistent volumes are outside current verification. There is no native dockerd on the NexusOS kernel.
+The default data store is ephemeral VFS. Docker bridge and iptables management are disabled. Use `--network none` for isolated jobs. Network-enabled sessions allow the daemon to contact registries. Public pulls, published ports, Swarm, GPU passthrough and persistent volumes are outside current verification. There is no native dockerd on the NexusOS kernel.
 
 The first use downloads SHA-256 pinned [Docker static binaries](https://docs.docker.com/engine/install/binaries/) and Alpine [linux-virt and busybox-static packages](https://dl-cdn.alpinelinux.org/alpine/v3.22/main/x86_64/) for x86-64. The cache is `arch/x86_64/out/engine-cache`, override it with NEXUS_ENGINE_CACHE. No host Docker service is installed. This is a development environment and updating those pins is a separate maintenance step.
 
