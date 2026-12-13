@@ -1581,15 +1581,23 @@ static void copy_run(uint32_t* dst, const uint32_t* src, int64_t n, int scale) {
     for (int64_t i = 0; i < n; i++) dst[i] = src[i * scale];
 }
 /* Draw clip c (inside the item's screen box) of one surface: opaque spans copy, the rest blends. */
+/* A scaled surface (wp_viewport with a ratio that is not a whole number: a game's 640x480 picture over the screen).
+ * Where the client declared the surface opaque its pixels are copied whatever their alpha byte holds, as in
+ * draw_item's fast path: the damage code draws nothing below an opaque area, so blending there mixed each frame
+ * with the previous one (a game's half-transparent quad crept from 128 to 171 - games round). */
 static void draw_scaled(const struct item* it, struct popup_box c) {
-    const struct surface* s = it->s; const struct view* v = &it->v;
+    const struct surface* s = it->s; const struct view* v = &it->v; const struct opaque_map* m = &s->omap; int f = it->k > 0 ? it->k : 1, band = 0;
     for (int64_t y = c.y; y < (int64_t)c.y + c.h; y++) {
         int64_t by = (v->y0 + (y - it->y) * v->dy) / 65536; by = by < 0 ? 0 : by >= s->height ? s->height - 1 : by;
         const uint32_t* row = s->pixels + (size_t)by * (size_t)s->width; uint32_t* dst = canvas + (size_t)y * stride;
+        int64_t sy = (y - it->y) / f;   /* surface-local row (opaque map) */
+        while (band < m->bands && m->band[band].y1 <= sy) band++;
+        const struct ospan* span = band < m->bands && m->band[band].y0 <= sy ? m->span + m->band[band].first : NULL; int spans = span ? m->band[band].count : 0;
         for (int64_t x = c.x; x < (int64_t)c.x + c.w; x++) {
             int64_t bx = (v->x0 + (x - it->x) * v->dx) / 65536; bx = bx < 0 ? 0 : bx >= s->width ? s->width - 1 : bx;
-            uint32_t p = row[bx], a = p >> 24;
-            if (a == 255) dst[x] = p & 0xFFFFFF; else if (a) dst[x] = blend_pixel(p, dst[x]);
+            uint32_t p = row[bx], a = p >> 24; bool solid = a == 255;
+            if (!solid && spans) { int64_t sx = (x - it->x) / f; for (int k = 0; k < spans; k++) if (sx >= span[k].x0 && sx < span[k].x1) { solid = true; break; } }
+            if (solid) dst[x] = p & 0xFFFFFF; else if (a) dst[x] = blend_pixel(p, dst[x]);
         }
     }
 }
