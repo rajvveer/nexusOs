@@ -2083,6 +2083,236 @@ Hibernation is not part of this (power agent).
 - The launcher edits the installed desktop disk in place the first time (adds `/swapfile`). `--no-swap` or
   `swap_tools.py swapfile <disk> --remove` opt out.
 
+## Windows games: the Steam client, and what it found in the kernel (2026-11-19/20)
+
+The Windows Steam client (official SteamSetup.exe, Wine 10.0) is the heaviest Windows program tried so far: a 32-bit
+client plus five 64-bit Chromium processes (`steamwebhelper.exe`, CEF 126) with hundreds of threads. It now shows its
+sign-in window, complete; getting there found four faults that were not Steam's - three of them in the kernel - and
+two things the desktop has to do for it. User guide: `docs/GAMES.md` ("Steam").
+- **Memory** (`build.py`): the launcher gave the desktop 2048 MiB always. Every Chromium process keeps its own copy of
+  a 250 MB DLL under Wine (its sections are not page aligned in the file, so Wine reads them instead of mapping them),
+  the client's processes hold about 2 GB of anonymous memory, and the guest's OOM killer ended the browser process every
+  20-30 s ("Out of memory: Killed process N (CrBrowserMain)" on the serial console - Steam's logs only show "Restart
+  webhelper process"). Now `build.py desktop --memory MiB` / `NEXUS_MEMORY_MB`; default 4096 on a PC with 16 GB or
+  more that can commit 6.5 GB right now, else 2048 with one line that says why. A mocked launch (tests) keeps 2048.
+- **epoll in O(ready)** (`event.c`): `epoll_wait` looked at every watch of the set on each call (twice when it slept
+  in between), `epoll_ctl` walked the set's whole list, and so did the close of a watched descriptor. The Wine server
+  waits on one epoll set with a descriptor per client thread and per waited object. Now each set has a ready list fed
+  by `event_source_changed()` (which already told every watch of a source), level-triggered watches stay on it while
+  they are ready, `epoll_ctl` finds its watch through the source index and the watch list is doubly linked. A full
+  look at every watch remains as a safety net at most every 10 ms per set. Measured (`tests/bench_ipc.py`, one request
+  and its answer through a server that waits in epoll with N idle descriptors): 8 / 256 / 1024 / 3000 idle
+  descriptors 59.6 / 64.8 / 87.0 / 125.5 us before, 65.0 / 61.4 / 66.3 / 62.5 after.
+- **Zone fallback** (`memory.c` zone_alloc, `reclaim.c` kswapd): a guest with more than about 3 GB has two large
+  memory zones (below and above 4 GB). The allocator fills the highest first and called it pressure as soon as that
+  zone was below its low watermark; kswapd then ran while ANY zone was below its high watermark - with the upper zone
+  full and 2 GB free in the lower one it dropped the page cache and unmapped pages without end (7 % of all CPU samples
+  in `vm_reclaim_scan`, 53 % waiting for the big kernel lock, the same DLL read from disk again and again). Now a
+  strict pass (zones that stay above low) before the fallback pass, and kswapd balances the zones together
+  (`short_of()`: no zone of weight above the mark; Linux balances a node the same way). A 2 GB guest has one large
+  zone: nothing changes there. With both kernel fixes and 4096 MiB the client reaches "SteamUI browser requested"
+  in 26 s instead of 60-170 s, and the helper is no longer restarted or reported as "not responding".
+- **ptrace: an attach during the tracee's previous stop, and a SIGSTOP left behind** (`process.c` task_ptrace,
+  `signal.c`). This was the freeze: the client's browser process stood still about 40 s after its start, and before
+  that the Wine server - and with it every Windows process - stood still for 3 s at a time. The Wine server reads
+  the debug registers of a suspended thread with PTRACE_ATTACH / wait4 / PTRACE_PEEKUSER / PTRACE_DETACH for every
+  GetThreadContext, and writes them back the same way when the thread is resumed; Chromium's stack sampling profiler
+  suspends the browser's main thread and asks for its context about 14 times a second. So the server attaches to the
+  same thread again 0.05 - 2 ms after it let it go (measured), often before that thread has run.
+  1. PTRACE_ATTACH re-armed the tracee's stop state (`traced_stop = false`, `traced_resume = -1`) although the tracee
+     was still inside its previous ptrace stop - resumed by the last DETACH, not yet scheduled. It went back to sleep
+     in the old stop and never reported the new one; the server waited in wait4 until its 3 s watchdog (`alarm`), gave
+     up and detached.
+  2. That PTRACE_DETACH - of a tracee that had not stopped - left the attach's SIGSTOP queued. Taken later by the
+     thread, which was no longer traced, it had its default action: the whole thread group stopped (`task_stop`), every
+     thread parked at its next return to user mode with its server reply unread in the pipe, and nobody sends SIGCONT.
+  Now an attach leaves a stop in progress alone (the tracee leaves it by itself and then takes the new SIGSTOP); a
+  tracee that was resumed but has not run yet is not "stopped" for PEEK/POKE/CONT and is not reported by wait4 again;
+  and the SIGSTOP of an attach is dropped when the link ends before the tracee took it (`attach_stop`,
+  `signals_discard_thread`; Linux refuses such a detach with ESRCH - Wine would then give the thread up for dead).
+  In a 5 minute run of the client the first case came up more than 160 times; each one used to cost 3 s.
+  How it was found: the stuck threads' Wine pipes had their replies in them unread (`nexus-stackscan --teb` now prints
+  the unread bytes of each thread's request, reply and wait pipe), waking the readers changed nothing, and the new
+  `/proc/PID/task/TID/kstack` showed every thread of the process at the job-control stop point. The earlier reading
+  of this freeze (a thread-pool thread holding ntdll's `fd_cache_mutex`) described a symptom: that thread was parked
+  like all the others.
+- **`/proc/PID/kstack`, `/proc/PID/task/TID/kstack`** (`procext.c`, `process.c` task_trace; only with the kernel option
+  `debug.kstack`, else the file says "off"): where a task is in the kernel - state, CPU, wait channel, whether its
+  group is stopped or it sits in a ptrace stop, the user frame saved at the top of its kernel stack (system call
+  number and arguments) and the kernel-text addresses on its saved kernel stack (deepest first; the tail of that list
+  is old stack contents). With the option the kernel also logs the rare ptrace and job-control events
+  ("[64] PTRACE ...": an attach during the previous stop with the time since the resume, a detach before the stop,
+  a dropped attach SIGSTOP, a job-control stop of a group).
+- **The client's windows: Wine's X11 driver** (`arch/x86_64/aurora_steam.h`, used by `aurora_wineapps.c` and Files).
+  With the freeze gone the "Sign in to Steam" window came - black, with no frame ever committed, also with
+  `-cef-disable-gpu` and `-cef-in-process-gpu`. The window belongs to `steamwebhelper.exe`, but its picture is painted
+  by another process of the client; Wine 10's Wayland driver has no drawing into another process's window (WineHQ bug
+  56014). Wine's X11 driver has, and Aurora already runs a rootless Xwayland: with `DISPLAY` / `XAUTHORITY` of
+  `$XDG_RUNTIME_DIR/aurora-x11.env` in its environment Wine picks winex11 and the window is drawn. So the desktop
+  starts the Steam client that way - an entry whose working folder holds an installed client (`steam.exe` beside
+  `steamclient.dll`, `steamui.dll` or `package`), or that `steam.exe` opened in Files: `wine .../steam.exe
+  -no-cef-sandbox -cef-disable-gpu` with the X11 environment, instead of the shortcut (a shortcut takes no arguments).
+  A Wine session has one display driver, that of its first program (the desktop process `explorer.exe` chooses it):
+  with other Windows programs running the start is refused with a message ("Close the other Windows programs first
+  ..."), a session that is only ending (server and services) is waited for up to 8 s. What the client starts runs
+  through X11 too, and that path has no OpenGL here yet (`libGLX_mesa.so.0` is not on the disk: winex11 says "couldn't
+  initialize OpenGL") - games started from Steam that need OpenGL or Direct3D are the next piece of work; programs
+  outside Steam keep the Wayland driver.
+- **Font names** (`gameio_install.py`, wine.inf): the page's text was invisible. Asked through DevTools (the test's
+  `--devtools` now also loads the page's own web font from its bytes and measures a line of text in a list of
+  families): the client's web font fails to load in the sign-in window on its first try, the families after it are
+  "Arial, Helvetica, sans-serif" - and a DirectWrite program gets NO font for a family that is not installed; on
+  Windows the CSS generic families are such names too (sans-serif = Arial, serif = Times New Roman, monospace =
+  Consolas). Every one of them measured 0 x 0 pixels. wine.inf now sets Wine's font replacements
+  (`HKCU\Software\Wine\Fonts\Replacements`, read by GDI and DirectWrite, not overwritten when set): Arial, Helvetica,
+  Microsoft Sans Serif, Calibri -> Liberation Sans; Segoe UI -> Tahoma; Verdana, Trebuchet MS -> DejaVu Sans; Times New
+  Roman, Cambria -> Liberation Serif; Georgia -> DejaVu Serif; Courier New, Consolas -> Liberation Mono; Lucida
+  Console -> DejaVu Sans Mono. An existing prefix gets them at its next start (Wine refreshes a prefix when wine.inf
+  changed). This is for every Chromium-based Windows program, not only Steam.
+- **State**: the client reaches its sign-in window in two to three minutes (4 virtual CPUs, 4096 MiB, CPU rendering)
+  and shows it complete - logo, both fields, "Remember me", the "Sign in" button, the QR code (which it fetched from
+  Steam's servers) and its texts - started the user's way: Spotlight, "Steam", Enter (`tests/test_wine_games.py
+  --from-desktop Steam`), with the new wine.inf applied by Wine's own prefix refresh. Nothing was typed: no account.
+  Not tried, because it needs an account: the store, the library, a download, a game started from the client.
+- **Xwayland on installed disks**: a disk whose Wine was installed without the `xwayland` group of `wine_install.py`
+  (the user's was: groups wine, addons) has no rootless X11 at all - Aurora logs "/usr/bin/Xwayland is not installed",
+  and the Steam client cannot start (the desktop says so). The games round's second disk step installs the group
+  (4.5 MiB: Xwayland, xkbcomp, nexus-x11-session; /bin/sh unchanged).
+- Found while testing the launcher: the shortcut's `env WINEPREFIX="/games/wine" wine ...` has "/wine" at the end of
+  the assignment too - the first version took it for the program and ran steam.exe itself (dash then read the PE file
+  as a script: exit 2). Assignments are skipped now.
+- **OpenGL through Wine's X11 driver** (`gamegfx_install.py` component `glx`, publish step 4, 2026-12-10). Everything in
+  the Steam client's Wine session runs through winex11, and winex11 found no OpenGL: Debian's libglvnd `libGL.so.1`
+  was on the disk, its Mesa vendor library `libGLX_mesa.so.0` (package libglx-mesa0) was left out on purpose when
+  Wine was installed (OpenGL came from EGL on the Wayland path), so winex11 said "couldn't initialize OpenGL" and
+  wined3d "Failed to get a GL context". The component adds `libGLX_mesa.so.0` from libglx-mesa0 25.0.7-2+deb13u1 (the
+  disk's Mesa; pinned in gamegfx-lock.json from apps-lock.json, fetched from deb.debian.org or snapshot.debian.org) and
+  `libxcb-glx.so.0` (libxcb-glx0) only on a disk that lacks it - a library already there is left alone and not
+  recorded. Xwayland's GLX is its software provider (Mesa's swrast driver, already on the disk), the client renders
+  with Mesa's software rasterizer and puts the picture through X; no DRI3: Aurora starts Xwayland with `-shm`, which turns its GPU renderer (glamor) off - Aurora does offer linux-dmabuf in `--gpu` mode, so running Xwayland without `-shm` there is the next thing to try - so
+  `--gpu` does not help on this path. Measured through winex11 (`tests/test_wine_games.py --env DISPLAY=:0 --env
+  XAUTHORITY=...`): AssaultCube (OpenGL) 39.7 frames a second, 41.5 in `--gpu` mode (65 on the Wayland path with
+  virgl); Chocolate Doom (Direct3D 9 through wined3d) 35 (its own rate); sound and input as on the Wayland path.
+  The Steam client itself was checked on this build from a fresh install (SteamSetup.exe /S on an empty games disk, then Spotlight, "Steam", Enter): the launcher now also knows the folder right after the installer, which holds only the bootstrapper (Steam.exe, bin/, public/, uninstall.exe) - before, that first start went through the Wayland driver and every window stayed black; the bootstrapper downloaded the client through X11 and the complete sign-in window came after about 8 minutes. On the user's disk libGLX_mesa.so.0 and libxcb-glx.so.0 were already there (VS Code's packages, the same files): the component only adds its licence file and record there (identical libraries, also as NexusOS FAT symlinks, are left alone).
+- **Also seen**: `mmap` of a file on the games disk fails with ENODEV (the mounted ext4 volume has no mmap; Wine reads
+  the file instead); Wine 10.0's user32 does not load AppInit_DLLs; ALSA's status/control mmap of a PCM is refused
+  (alsa-lib falls back to its ioctl); Chromium's network-change notifier logs "WSALookupServiceBegin failed with: 8".
+  Ruled out on the way, with tests that stay in the tree: delivery of a signal at the moment it is unblocked
+  (`sigunblock_user.c`, with a stress part: 150000 rounds, no handler run while blocked), SuspendThread /
+  GetThreadContext / ResumeThread 6000 times on a message-pumping thread (`tests/wine/wisuspend.c` - it never
+  attached twice in a row fast enough), the epoll change (the old code froze the same way).
+- **Tools this left behind**: `tests/bench_ipc.py` (`arch/x86_64/ipcbench_user.c`: pipe / socket pair / futex /
+  epoll hand-over times, `wine cmd /c exit`; `--ptrace`, `--signals`, `--suspend N`); `tests/test_wine_games.py`
+  options `--profile-start SxN` (CPU per thread and memory from the start), `--rip-sample S` (instruction pointers of
+  every CPU through the QEMU monitor, kernel functions by name), `--stackscan S` (`arch/x86_64/stackscan_user.c
+  --teb`: every Windows thread of a Wine process with its last system call and the code addresses on its stack, read
+  through /proc/PID/mem from Wine's thread blocks - no ptrace; `--peek`: who owns a pthread mutex; `--tid`: one thread
+  with ptrace), `--devtools` (`tcprelay_user.c --out`: the guest connects out to the test because its firewall lets
+  nothing in), `--stage`, `--before`, `--later`, `--cmdline`; `tests/wine/wisuspcount.c` (which threads of other
+  processes are suspended); the boot option `yama.ptrace_scope=0` (diagnosis: any process may ptrace processes of its
+  user; default 1 as before). With the ptrace fix: `nexus-ptracesib storm N` (`arch/x86_64/ptracesib_user.c`,
+  `tests/bench_ipc.py --ptrace --storm N`: SIGUSR1, attach, wait, PEEKUSER of the debug registers, detach, and at once
+  the same again on the same thread - the kernel before the fix fails it within seconds); `nexus-stackscan --teb` prints
+  the unread bytes of every thread's request, reply and wait pipe; test_wine_games.py `--steam-watch S` (shots after
+  the sign-in window came), `--from-desktop NAME` (the game is started in Spotlight, as the user does) and the font
+  questions of `--devtools`.
+- **Tests**: on the kernel with both fixes the regression groups `full` (30 of 30; test_x64_ext4 must run with no
+  other VM of the tree), `desk`, `w2desk`, `w2hw`, `w2pkg` (36 of 36) and tests/test_wine.py (147 checks) pass.
+  On the kernel with the ptrace fix as well: `full` 30 of 30 (test_x64_ext4 alone), the desk, w2desk, w2hw and w2pkg groups 36 of 36 (test_x64_camera_chrome needed a second run on its own: under load it counted 32 distinct frames where it wants 40, alone 103 of 103 at 25 a second), tests/test_wine.py 147 checks; the ptrace storm does 2400
+  attach cycles in 0.30 s with none stuck (before the fix: every second attach ran into the 3 s watchdog and the
+  thread stood still); signals stress 149740 rounds with no handler run while blocked; `wine cmd /c exit` 438 ms;
+  epoll hand-over 58.9 / 57.0 / 60.0 / 66.8 us with 8 / 256 / 1024 / 3000 idle descriptors.
+
+## Windows games: real games, the games disk (games round, 2026-11-19)
+
+The user's path for Windows games, and what real games do on it. User guide: `docs/GAMES.md`.
+- **The games disk** (`arch/x86_64/games_disk.py`; `build.bat games-disk create|info|check`, `build.bat games
+  add|list|remove|get`): one sparse image file on the host (GPT, one ext4 partition typed "Linux /home" so that the
+  kernel never takes it for a root, label `nexus-games`; a 64 GiB disk is 5 MiB on the host), attached by
+  `build.py desktop|chrome` as a second NVMe disk whenever the file exists (`NEXUS_GAMES_DISK` in nexus_paths, default
+  `out/games64.img`; a missing, empty, foreign, locked or read-only file is not attached and one line says why).
+  `gameplay_install.py install DISK` gives the system disk the folder `/games` and the fstab line
+  `LABEL=nexus-games /games ext4 defaults,nofail,noatime 0 2` (12 KiB), and `/etc/ssl/certs/ca-certificates.crt`
+  (component `certs`: the 150 certificates of Debian's pinned ca-certificates package in one file, 224 KiB - a FAT32
+  desktop disk had no CA certificates, so Wine's root store was empty and no Windows program could make an HTTPS
+  connection: Steam's updater ended with "http error 0"). `games add PATH` copies an installer, an
+  archive or a whole folder from the PC to `/games/incoming` while NexusOS is off (ext4lib; the journal of a disk a VM
+  left is replayed first; refused while a VM has the image open).
+- **Kernel**: the ext4 driver (`ext4.c`, `ext4_journal.c`) keeps one volume in file-scope state, the root. For
+  `mount -t ext4` beside the root `ext4_mount.c` compiles the driver a second time as one translation unit
+  (`ext4_second.h` renames its external names) with a mount_ops adapter: ONE ext4 volume beside the root (a second
+  mount is EBUSY), journal replay at mount, files over 4 GiB, symlinks, owners. `write_room.c`: "disk full" at write(2)
+  time (a write that grows a file is counted against the volume's free space; before, the page cache took everything
+  and write-back failed later, with the machine out of memory). kernel.bin 2,768,896 -> 2,830,336 bytes (the floppy
+  cap is 2,946,560).
+- **Aurora** (`aurora_games.c`): with a writable games disk mounted, the session's `WINEPREFIX` is `/games/wine`
+  (unless the environment names one), so a double-clicked setup.exe, Launchpad, Spotlight and Terminal install to and
+  run from the big disk; `MESA_SHADER_CACHE_DIR=/games/.cache`. Without the disk: `~/.wine` on the system disk as
+  before. The control command `frames` lists the content commits per client (`nexus-game-tool fps N`, built from
+  `gameplay_user.c`: the frame rate a program really presents, whatever API it draws with).
+  `aurora_wineapps.c`: Windows programs started from the desktop write to /dev/null (`NEXUS_WINE_LOG=FILE` keeps
+  the output): Aurora's own output is the system console, in a VM one exit per character; a Launchpad entry of a
+  program on the games disk does not start without that disk (Wine would build a new prefix in the folder /games of
+  the system disk). `desktop.c` `role_reset()`: a toplevel whose role object was destroyed can get a new xdg_surface
+  and role (xdg-shell allows it; Wine hides and shows a window that way) - before, the second get_xdg_surface was a
+  protocol error that ended the program (the installer of Unigine Heaven: "surface already has role or buffer").
+- **wined3d's command stream runs in the calling thread** (`HKCU\Software\Wine\Direct3D\csmt = 0`, a wine.inf default
+  written by `gameio_install.py`, not overwritten when set): DirectDraw waits for the command-stream thread after
+  every Blt and each hand-over through the Wine server takes about 0.6 ms in the VM - Cave Story ran at 3-16 frames a
+  second, 50 without it. Direct3D 9/11 benchmark scenes lose at most a fifth. `WINE_D3D_CONFIG=csmt=1` (environment)
+  or `"csmt"=dword:1` under `AppDefaults\GAME.exe\Direct3D` turns it back on for a program.
+- **Results** (QEMU/WHPX, 4 vCPUs, 3 GiB, default launcher: everything on the CPU; `tests/test_wine_games.py`, one boot
+  per game: host `games add`, installer, start, keys and mouse through QMP, frames from the compositor, captured audio,
+  screenshots looked at):
+
+  | game | API | fps | verdict |
+  |---|---|---|---|
+  | Cave Story 1.0.0.6 (32-bit; fullscreen 640x480x16 and window) | DirectDraw 7, DirectSound | 50.0 / 49.4 | plays |
+  | Chocolate Doom 3.1 + Freedoom (32-bit) | SDL2 on Direct3D 9 | 35.1 (its rate) | plays |
+  | SuperTux 0.6.3 (MSI installer) | SDL2, OpenGL, OpenAL (WASAPI) | 40.4 at 1280x720 | plays |
+  | OpenTTD 14.1 | OpenGL / GDI | 56.5 | plays |
+  | AssaultCube 1.3.0.2 (32-bit, NSIS installer) | OpenGL, OpenAL; mouselook | 37-40 | plays, the view turns with the relative mouse |
+  | GZDoom 4.14.2 + Freedoom, OpenGL ES backend | OpenGL | 34.0 | plays |
+  | GZDoom, Vulkan backend | Vulkan on lavapipe | 18.2 | plays slowly |
+  | GZDoom, default OpenGL 4.5 backend | OpenGL 4.5 core | 0.4 | FAILS: 3D view black; with sound the Wine server, the audio timer thread and winedevice spin |
+  | LOVE 11.5, Godot 4.3 (OpenGL renderer) | OpenGL | 60 / on demand | start and draw correctly |
+- **Tests**: `tests/test_wine_games.py WORK --disk PREPARED.img --games-disk GAMES.img [--only NAME] [--list]
+  [--profile] [--trace CHANNELS] [--pcsample DELAY,SECONDS]` (the games are pinned in `tests/wine/games-lock.json` and
+  read from `NEXUS_GAMES_CACHE`: nothing is redistributed), `tests/test_games_disk.py WORK [--disk PREPARED.img]
+  [--cases host,kernel,desk,broken]` (host tools 34 checks; an ext4 root + the games volume + damaged volumes, a full
+  volume, power cut with a saving program, the desktop disk with and without the games disk: 41 checks).
+  Also tried: Unigine Heaven 4.0 (heavy 3D benchmark; its Inno Setup installer works since `role_reset()`): OpenGL
+  3 frames a second with a white scene (Mesa rejects the engine's shaders: "#extension directive is not allowed in the
+  middle of a shader"), Direct3D 9 still loading after a minute - not usable on the CPU renderer.
+  **With `build.py desktop --gpu`** (virgl, RTX 5070; `tests/test_wine_games.py --mode gpu`, pictures taken by the
+  guest): SuperTux 61.6, OpenTTD 60.1, AssaultCube 65.2, GZDoom OpenGL ES 107.8, **GZDoom's default OpenGL 4.5
+  backend 85.6 with a correct picture and sound**, Unigine Heaven Direct3D 9 at 1280x720 low **28.7 (its own counter:
+  36) with the scene drawn correctly**; GZDoom Vulkan 16.5 (Vulkan stays on the CPU); Cave Story and Chocolate Doom
+  at their own 50 / 35.
+- **Steam (Windows client)**: `SteamSetup.exe /S` installs and, with the CA bundle, the client downloads and installs
+  itself (about 1.7 GB on the games disk). It does NOT reach its sign-in window: `steamwebhelper.exe` (64-bit Chromium
+  Embedded 126, `-no-cef-sandbox`) creates its browser, its GPU process ends with 0x80000003, renderer children are
+  started about once a second and Steam restarts the helper about every 22 s (also with `-cef-disable-gpu
+  -cef-in-process-gpu -cef-single-process`); Wine prints no error that names a missing call. Open.
+- **Review** (an adversarial read of the whole diff, then fixed): a destroyed toplevel is not reset while a popup
+  still names it as parent (a popup-parent cycle froze the desktop); the ext4 mount passes the driver's read-only
+  state on to the mount layer (at mount and from its poll: writes went into the page cache and were never written
+  back) and refuses `remount,rw` when the driver itself forced read-only; a replayed journal that changes the number
+  of block groups fails the mount (ext4.c: the group table was sized before the replay; reachable from any attached
+  volume labelled `nexus-games`); `games get` never writes outside its destination folder (names on the volume are
+  the guest's choice: `\`, `:`); the fullscreen backdrops are converted to each output's pixels; `write_room.c` runs
+  no write-back when nothing is dirty and, on volumes with holes (ext4), counts a write past the end by what it
+  writes (found by test_x64_ext4: a 3-byte pwrite at 4 GiB got ENOSPC). Left: a hibernated system does not notice
+  that `games add` edited the games disk meanwhile (hibernation needs swap, which is opt-in); `gamegfx_install.py
+  uninstall` restores Debian's Wayland driver, not the earlier NexusOS rebuild (the disk rollback restores the image).
+- **Known failure** (`tests/test_wine_io_input.py`, 1 of 140): when a Windows program leaves fullscreen its window
+  gets a new Wayland role, the keyboard leaves and enters again, and the first key presses after that (F4 and
+  Ctrl+Space in the test) do not reach the program; later keys do. Open (the Wine driver should re-claim the
+  foreground on enter, not on the first key).
+- **Limits**: one ext4 volume beside the root; GZDoom's default renderer (above); Cave Story's Japanese text needs a
+  Japanese locale; real controllers and the last step of mouse capture (the click in QEMU's window) were not tried by
+  hand; everything in QEMU, default display mode.
+
 ## Windows programs through Wine (2026-10-14)
 
 Real Windows `.exe`/`.msi` programs, 64-bit and 32-bit, now run on the native x86_64 desktop through **Wine 10.0**
