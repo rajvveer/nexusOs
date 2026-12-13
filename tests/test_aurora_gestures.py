@@ -1,4 +1,4 @@
-"""Exercise parallel HID reports, evdev and Aurora gesture decisions on Windows."""
+"""Exercise parallel and counted HID reports, evdev and Aurora gesture decisions on Windows."""
 from pathlib import Path
 import subprocess
 import tempfile

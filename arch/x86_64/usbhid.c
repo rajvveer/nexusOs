@@ -33,6 +33,7 @@ struct hid_item {
     uint16_t bit;
     uint8_t size, count, report_id, flags, finger;
 };
+struct hid_contact { int id,x,y; unsigned fields; bool down,untrusted; };
 struct hid_state {
     struct usb_device* device;
     unsigned interface, item_count, repeat_code;
@@ -41,7 +42,10 @@ struct hid_state {
     uint8_t keys[32];      /* pressed keyboard usages */
     uint8_t buttons;
     int32_t last_x, last_y, tracking[NX_MT_SLOTS];
-    bool multitouch, direct;
+    bool multitouch, direct, mt_blocked;
+    unsigned scan_expected, scan_used, scan_id;
+    uint64_t scan_deadline;
+    struct hid_contact scan[NX_MT_SLOTS];
     struct hid_item items[MAX_ITEMS];
 };
 _Static_assert(sizeof(struct hid_state) <= 4096, "HID state must fit one pool page");
@@ -90,6 +94,7 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
     bool have_min = false, have_max = false;
     struct { uint8_t id; uint16_t bits; } offsets[MAX_REPORT_IDS];
     unsigned level=0, finger_level=0, finger=0, fingers=0, identifiers=0;
+    bool counted=false;
     state->direct=false;
     state->item_count = 0; state->uses_ids = false;
     for (unsigned at = 0; at < length;) {
@@ -151,6 +156,7 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
                             uint32_t usage = k < usage_count ? RESOLVE(usages[k]) : range ? RESOLVE(usage_min) + k : usage_count ? RESOLVE(usages[usage_count - 1]) : 0;
                             if (range && k >= usage_count && usage > RESOLVE(usage_max)) break;
                             if (finger && usage==USAGE(13,0x51)) identifiers++;
+                            if (usage==USAGE(13,0x54)) counted=true;
                             struct hid_item item = {usage, usage, global.logical_min, logical_max, (uint16_t)(position + k * global.size),
                                                     (uint8_t)global.size, 1, (uint8_t)global.report_id, (uint8_t)(value & 7), (uint8_t)finger};
                             add_item(state, &item);
@@ -169,7 +175,7 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
         }
         #undef RESOLVE
     }
-    state->multitouch=fingers>=2 && fingers<=NX_MT_SLOTS && identifiers==fingers;
+    state->multitouch=(fingers>=2 || (fingers==1 && counted)) && fingers<=NX_MT_SLOTS && identifiers==fingers;
     return state->item_count != 0;
 }
 
@@ -306,7 +312,7 @@ bool usbhid_attach(struct usb_device* device, unsigned interface) {
     endpoint->owner = state; endpoint->complete = report;
     if (!xhci_endpoint_start(endpoint)) usb_log_device(device, "HID interrupt endpoint could not start");
     usb_log_device(device, state->keyboard ? (state->boot ? "keyboard ready (boot protocol)" : "keyboard ready (report protocol)") :
-                   state->multitouch ? "multitouch ready (parallel HID contacts)" :
+                   state->multitouch ? "multitouch ready (parallel or counted HID contacts)" :
                    state->absolute ? "absolute pointer ready (tablet, ABS_X/ABS_Y 0..32767)" : "relative pointer ready (mouse)");
     return true;
 }
@@ -330,14 +336,21 @@ void usbhid_detach(struct usb_device* device, unsigned interface) {
 void usbhid_poll(uint64_t now) {
     for (unsigned i = 0; i < MAX_STATES; i++) {
         struct hid_state* state = states[i];
-        if (!state || !state->repeat_code || now < state->repeat_due) continue;
+        if (!state) continue;
+        if (state->scan_expected && now>=state->scan_deadline) mt_cancel(state);
+        if (!state->repeat_code || now < state->repeat_due) continue;
         input_source_key(0, state->repeat_code, 2); input_source_report(0);
         state->repeat_due = now - state->repeat_due > REPEAT_PERIOD_NS ? now + REPEAT_PERIOD_NS : state->repeat_due + REPEAT_PERIOD_NS;
     }
 }
-uint64_t usbhid_next_event(void) {   /* tick.c via usb.c: the next key repeat (~0: no key held) */
+uint64_t usbhid_next_event(void) {   /* tick.c via usb.c: repeat or incomplete scan timeout */
     uint64_t due = ~0ULL;
-    for (unsigned i = 0; i < MAX_STATES; i++) { const struct hid_state* s = states[i]; if (s && s->repeat_code && s->repeat_due < due) due = s->repeat_due; }
+    for (unsigned i = 0; i < MAX_STATES; i++) {
+        const struct hid_state* s = states[i];
+        if (!s) continue;
+        if (s->repeat_code && s->repeat_due < due) due = s->repeat_due;
+        if (s->scan_expected && s->scan_deadline < due) due = s->scan_deadline;
+    }
     return due;
 }
 void usbhid_register_capabilities(void) {

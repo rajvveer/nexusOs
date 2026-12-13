@@ -1531,11 +1531,21 @@ static void touch_dispatch(uint32_t now) {
     bool blocked=aurora_lock_active()||game_keys()||pointer_buttons||moving;
     struct gesture_result g=gesture_frame(&touch,now,blocked);
     if (g.action==G_MOVE) { pointer_absolute=false;motion_dx+=g.x;motion_dy+=g.y;return; }
-    if (g.action==G_TAP) { pointer_motion();pointer_button(BTN_LEFT,true);pointer_button(BTN_LEFT,false);return; }
+    if (g.action==G_TAP || g.action==G_SECONDARY) {
+        unsigned button=g.action==G_TAP?BTN_LEFT:BTN_RIGHT;
+        pointer_motion();pointer_button(button,true);pointer_button(button,false);return;
+    }
     if (!aurora_mode || popup_grab || (shell_overlay()&&!aurora_wm_overview())) return;
     if (g.action==G_OVERVIEW) {
         if (aurora_wm_overview()!=(g.y>0)) aurora_wm_key(KEY_W,1,AURORA_MOD_SUPER);
     } else if (!aurora_wm_overlay()) {
+        if (g.action==G_DESKTOP) aurora_host_desktop_toggle(g.y<0);
+        if (g.action==G_SWITCH) {
+            /* Use the same per-workspace ordering and focus rules as Alt+Tab.
+             * Commit immediately so no modifier release is needed. */
+            unsigned mods=AURORA_MOD_ALT|(g.x<0?AURORA_MOD_SHIFT:0);
+            if (aurora_wm_key(KEY_TAB,1,mods)) aurora_wm_key(KEY_ENTER,1,0);
+        }
         if (g.action==G_WORKSPACE) aurora_host_set_workspace(aurora_host_workspace()+g.x);
         if (g.action==G_ZOOM) aurora_a11y_zoom(g.x);
         if (g.action==G_SCROLL) pointer_scroll(g.y!=0,g.y?g.y:g.x);

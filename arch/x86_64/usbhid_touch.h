@@ -1,8 +1,11 @@
-/* Parallel USB HID digitizers. Require complete finger collections so a
- * truncated packet or part of a hybrid scan never becomes a click. The
- * compositor shares one event1 pointer, so only one surface owns a gesture. */
+/* USB digitizers: one parallel report or a counted scan split across
+ * reports. Publish a whole scan atomically to the shared event1 pointer.
+ * Drop an interrupted scan and ignore its tail until all fingers lift. */
+#define MT_SCAN_TIMEOUT_NS 50000000ULL
 static struct hid_state *mt_owner;
 static void mt_cancel(struct hid_state *state) {
+    state->scan_expected=state->scan_used=0;
+    state->mt_blocked=true;
     if (mt_owner != state) return;
     input_source_motion(0, 3, 0);  /* SYN_DROPPED cancels taps as well as motion */
     for (int i=0; i<NX_MT_SLOTS; i++) if (state->tracking[i]) {
@@ -14,7 +17,7 @@ static void mt_cancel(struct hid_state *state) {
     mt_owner=NULL;
 }
 static bool mt_report(struct hid_state *state, unsigned id, const uint8_t *data, unsigned length) {
-    struct contact { int id,x,y; unsigned fields; bool down; } finger[NX_MT_SLOTS]={0};
+    struct hid_contact packet[NX_MT_SLOTS]={0}, *finger=packet;
     int count=-1, active=0, found=0;
     for (unsigned i=0;i<state->item_count;i++) {
         const struct hid_item *item=&state->items[i];
@@ -23,9 +26,13 @@ static bool mt_report(struct hid_state *state, unsigned id, const uint8_t *data,
         if (!item->finger && usage!=USAGE(13,0x54)) continue;
         if (item->bit+item->size>length*8) goto invalid;
         int value=(int)field(data,item->bit,item->size,item->logical_min<0);
-        if (usage==USAGE(13,0x54)) { count=value; continue; }
+        if (usage==USAGE(13,0x54)) {
+            if ((unsigned)value>NX_MT_SLOTS) goto invalid;
+            count=value; continue;
+        }
         if (item->finger>NX_MT_SLOTS) goto invalid;
-        struct contact *p=finger+item->finger-1;
+        struct hid_contact *p=finger+item->finger-1;
+        if (usage==USAGE(13,0x47) && !value) p->untrusted=true; /* HID Confidence */
         if (usage==USAGE(13,0x42)) { p->down=value!=0; p->fields|=1; }
         if (usage==USAGE(13,0x51)) { p->id=value; p->fields|=2; }
         if (usage==USAGE(1,0x30) && !(p->fields&4)) { p->x=scale(value,item); p->fields|=4; }
@@ -35,15 +42,42 @@ static bool mt_report(struct hid_state *state, unsigned id, const uint8_t *data,
         if (!finger[i].fields) continue;
         if (finger[i].fields!=15) goto invalid;
         found++;
-        if (!finger[i].down) continue;
-        if (finger[i].id<0 || finger[i].id>65535) goto invalid;
+    }
+    if (!found) return false;
+    if (state->scan_expected || count>found) {
+        /* Hybrid convention: the first packet gives the total number
+         * of records (including lifts), continuations give zero. */
+        uint64_t now=native_clock_ns();
+        if (!state->scan_expected) {
+            state->scan_expected=(unsigned)count;
+            state->scan_id=id;
+            state->scan_deadline=now+MT_SCAN_TIMEOUT_NS;
+        } else if (count!=0 || id!=state->scan_id || now>=state->scan_deadline) goto invalid;
+        for (int i=0;i<NX_MT_SLOTS;i++) if (packet[i].fields) {
+            if (state->scan_used<state->scan_expected) state->scan[state->scan_used++]=packet[i];
+            else if (packet[i].down) goto invalid;
+        }
+        if (state->scan_used<state->scan_expected) return false;
+        finger=state->scan;
+        count=(int)state->scan_expected;
+        state->scan_used=state->scan_expected=0;
+        for (int i=count;i<NX_MT_SLOTS;i++) finger[i]=(struct hid_contact){0};
+    }
+    for (int i=0;i<NX_MT_SLOTS;i++) if (finger[i].down) {
+        if (finger[i].untrusted || finger[i].id<0 || finger[i].id>65535) goto invalid;
         for (int j=0;j<i;j++) if (finger[j].down && finger[i].id==finger[j].id) goto invalid;
         active++;
     }
-    if (!found) return false;
-    if (count>found || (count>=0 && count<active)) goto invalid;
+    if (count>=0 && count<active) goto invalid;
+    if (state->mt_blocked) {
+        if (!active) state->mt_blocked=false;
+        return false;
+    }
     if (mt_owner && mt_owner!=state) return false;
     if (!active && !mt_owner) return false;
+    /* Mark a direct surface from its first frame even if two fingers
+     * land together. Otherwise a screen tap can right-click a stale cursor. */
+    bool position=state->direct && (!mt_owner || active==1);
     mt_owner=active?state:NULL;
     /* Preserve slot identity even if a controller changes contact order. */
     for (int s=0;s<NX_MT_SLOTS;s++) if (state->tracking[s]) {
@@ -56,7 +90,7 @@ static bool mt_report(struct hid_state *state, unsigned id, const uint8_t *data,
         }
     }
     for (int i=0;i<NX_MT_SLOTS;i++) if (finger[i].down) {
-        struct contact *p=finger+i;
+        struct hid_contact *p=finger+i;
         int slot=-1;
         for (int s=0;s<NX_MT_SLOTS;s++) {
             if (state->tracking[s]==p->id+1) { slot=s; break; }
@@ -68,7 +102,8 @@ static bool mt_report(struct hid_state *state, unsigned id, const uint8_t *data,
         input_source_motion(EV_ABS,NX_MT_ID,p->id);
         input_source_motion(EV_ABS,NX_MT_X,p->x);
         input_source_motion(EV_ABS,NX_MT_Y,p->y);
-        if (state->direct && active==1) {
+        if (position) {
+            position=false;
             input_source_motion(EV_ABS,0,p->x);
             input_source_motion(EV_ABS,1,p->y);
         }
