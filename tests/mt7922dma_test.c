@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../arch/x86_64/mt7922mac.c"
 #include "../arch/x86_64/mt7922dma.c"
 #include "../arch/x86_64/mt7922fw.c"
 
@@ -52,7 +53,16 @@ static void write_reg(void* ctx, unsigned offset, uint32_t value) {
     memset(payload, 0, 36);
     payload[29] = command[39];
     if (command[36] == 16) payload[32] = command[64] ? 2 : 3;
-    reply->control = DONE | LAST | ((hw.short_rx ? 35U : 36U) << 16);
+    unsigned length = hw.short_rx ? 35U : 36U;
+    if (command[36] == 0x8a) {
+        assert(command[38] == 1 && command[39] == 15);
+        uint8_t tlv[] = {3,0,0,0, 7,0,0,0,6,0,0,0, 2,1,2,3,4,5,
+                         8,0,0,0,12,0,0,0, 1,1,1,0,2,0,0,0,0,0,3,1,
+                         24,0,0,0,1,0,0,0,1};
+        memcpy(payload + 36, tlv, sizeof(tlv));
+        length += sizeof(tlv);
+    }
+    reply->control = DONE | LAST | (length << 16);
 }
 static struct rz_mmio io = {&hw, read_reg, write_reg, clock_ms};
 static void reset(void) {
@@ -71,7 +81,62 @@ static uint8_t* image(const char* file, size_t* n) {
     fclose(f);
     return b;
 }
+static struct rz_link link;
+static struct rz_data_memory md;
+static unsigned received;
+static void delivered(void* arg, const struct rz_mpdu* m) {
+    assert(arg == &link && m->length == 24 && m->freq == 2412 && m->signal == -43);
+    received++;
+}
+static void data_rings(void) {
+    memset(&hw, 0, sizeof(hw));
+    assert(rz_open_data(&q, &io, &mem, PHYS, &link, &md, 0xfffff000ULL) == -22);
+    assert(!rz_stop(&q));
+    assert(!rz_open_data(&q, &io, &mem, PHYS, &link, &md, PHYS + 0x100000));
+    uint8_t frame[24] = {8,0};
+    assert(rz_link_send(&link,1,0,frame,23,10) == -22);
+    for (unsigned i=0; i<RZ_TX_DEPTH-1; i++)
+        assert(rz_link_send(&link,1,0,frame,sizeof(frame),10+i) == (int)i);
+    assert(rz_link_send(&link,1,0,frame,sizeof(frame),44) == -11);
+    for (unsigned i=0; i<RZ_TX_DEPTH-1; i++) {
+        struct rz_tx_slot* slot = &link.pool.slots[i];
+        struct rz_result result;
+        uint32_t txs[8] = {(i%2) << 16,0,2 << 16,slot->pid << 24};
+        assert(rz_tx_report(&link.pool,(uint8_t*)txs,32,&result) == -2);
+        txs[2] = 1 << 16;
+        assert(!rz_tx_report(&link.pool,(uint8_t*)txs,32,&result));
+        assert(result.cookie == 10+i && result.acked == !(i%2) && slot->active);
+        assert(rz_tx_report(&link.pool,(uint8_t*)txs,32,&result) == -2);
+        assert(rz_tx_release(&link.pool,slot->token+32) == -2);
+        assert(!rz_tx_release(&link.pool,slot->token) && !slot->active);
+        assert(rz_tx_release(&link.pool,slot->token) == -2);
+    }
+    for (unsigned i=0; i<100; i++) {
+        unsigned pos = link.rx_next;
+        uint32_t* raw = md.receive[pos];
+        raw[0] = (2U << 27) | 56;
+        raw[1] = (1 << 13) | ((i % 2) << 27);
+        raw[3] = 1 << 8;
+        raw[7] = 134;
+        memcpy(raw+8,frame,sizeof(frame));
+        md.rx[pos].control = 0xc0380000U;
+        assert(rz_link_receive(&link,&link,delivered) == (i%2 ? -74 : 0));
+        assert(md.rx[pos].control == RZ_RX_BYTES << 16);
+    }
+    assert(received == 50);
+    uint32_t* raw = md.receive[0];
+    struct rz_mpdu packet;
+    raw[1] = 1 << 13;
+    for (unsigned i=0; i<56; i++) assert(rz_rx_decode((uint8_t*)raw,i,&packet) < 0);
+    raw[1] |= 1 << 15;
+    assert(rz_rx_decode((uint8_t*)raw,56,&packet) < 0);
+    assert(!rz_stop(&q) && !link.memory && !hw.regs[0xd4300/4] && !hw.regs[0xd4520/4]);
+    assert(rz_link_send(&link,1,0,frame,24,1) == -19);
+    puts("PASS RZ616 data rings, full queue, stale tokens, ACK timeout, FCS rejection and quiesce");
+}
 int main(int argc, char** argv) {
+    data_rings();
+    memset(&hw, 0, sizeof(hw));
     struct mt7922_pcie_bus bus = rz_bus(&q);
     uint8_t packet[68] = {0}, reply[36];
     assert(rz_open(&q, &io, &mem, 0xfffff000ULL) == MT7922_FW_ARGUMENT);
@@ -100,6 +165,18 @@ int main(int argc, char** argv) {
     assert(!rz_stop(&q));
     reset();
     assert(bus.receive(&q, reply, 10) == -110 && !rz_stop(&q));
+    reset();
+    struct rz_caps caps;
+    assert(!rz_query_caps(&q, &caps) && caps.six_ghz && caps.streams == 2 && caps.bands == 3 && caps.address[5] == 5);
+    uint8_t* data = mem.payload[2][0] + 36;
+    for (unsigned n = 0; n < 47; n++) assert(parse_caps(data,n,&caps) == -74);
+    data[12] = 1;
+    assert(parse_caps(data,47,&caps) == -74);
+    data[12] = 2;
+    data[11] = 255;
+    assert(parse_caps(data,47,&caps) == -74);
+    assert(!rz_stop(&q));
+    puts("PASS RZ616 post-boot capability query and invalid MAC/TLV rejection");
     if (argc == 3) {
         reset();
         size_t pn, rn;

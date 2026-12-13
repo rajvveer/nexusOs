@@ -1,5 +1,6 @@
 /* Boot-only RZ616 firmware handoff. Do not advertise a network interface here. */
 #include "mt7922dma.h"
+#include "mt7922mac.h"
 #include "netdrv.h"
 #include "../../kernel/vga.h"
 
@@ -21,26 +22,35 @@ static const char* transfer(const pci_device_t* device, const uint8_t* patch, ui
     uint64_t allocation = dma32_alloc(sizeof(struct rz_memory));
     if (!allocation) return "DMA32 allocation failed";
     struct rz_memory* memory = (void*)allocation;
+    struct rz_data_memory* data = (void*)dma32_alloc(sizeof(*data));
+    if (!data) { arena_free(allocation, sizeof(*memory)); return "data queue allocation failed"; }
+    struct rz_link link = {0};
     struct rz_mmio io = {(void*)base, read_reg, write_reg, time_ms};
     struct rz_transport q = {0};
     /* Start with MMIO enabled and legacy interrupts masked. Allow bus mastering
      * only after the queues have been programmed and checked. */
     pci_restore_command(device, command | 0x402);
-    int result = rz_open(&q, &io, memory, virt_to_phys(memory));
+    int result = rz_open_data(&q, &io, memory, virt_to_phys(memory), &link, data, virt_to_phys(data));
     if (!result) {
         pci_restore_command(device, command | 0x406);
         struct mt7922_pcie_bus bus = rz_bus(&q);
         result = mt7922_wifi_pcie_load(&bus, patch, patch_size, ram, ram_size);
     }
+    struct rz_caps caps = {0};
+    int capability = result ? -1 : rz_query_caps(&q, &caps);
     int stopped = rz_stop(&q);
     pci_restore_command(device, command);
     uint16_t restored = pci_read16(device->bus, device->device, device->function, PCI_COMMAND);
     /* Quarantine memory on an unconfirmed stop. Never return it to the page allocator. */
     if (stopped || (restored & 4)) return "DMA stop unconfirmed, memory reserved";
+    arena_free((uint64_t)data, sizeof(*data));
     arena_free(allocation, sizeof(struct rz_memory));
     if (result == -110) return "firmware transfer timed out";
     if (result == MT7922_FW_BUSY) return "firmware or DMA queues busy";
-    return result ? "PCIe firmware transfer failed" : "N9 ready, boot queues stopped, no data interface";
+    if (result) return "PCIe firmware transfer failed";
+    if (capability) return "N9 ready, adapter capability query failed";
+    return caps.six_ghz ? "N9 ready, MAC and 6 GHz capability read, no data interface"
+                        : "N9 ready, MAC and PHY capability read, no data interface";
 }
 
 void rz_pci_probe(void) {

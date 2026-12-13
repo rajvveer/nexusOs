@@ -1,5 +1,6 @@
 /* RZ616 WFDMA boot queues, polled. See docs/RZ616_PCIE.md for scope and register sources. */
 #include "mt7922dma.h"
+#include "mt7922mac.h"
 
 enum { OWN = 0xe0010, POWER = 0xe00f0, IRQ = 0xd4204, CONFIG = 0xd4208,
        RESET_TX = 0xd420c, DELAY = 0xd42f0, TX_PREFETCH = 0xd4600, RX_PREFETCH = 0xd4680,
@@ -32,6 +33,10 @@ static uint32_t address(struct rz_memory* m, uint64_t base, void* p) {
 }
 
 int rz_open(struct rz_transport* q, const struct rz_mmio* io, struct rz_memory* m, uint64_t base) {
+    return rz_open_data(q, io, m, base, NULL, NULL, 0);
+}
+int rz_open_data(struct rz_transport* q, const struct rz_mmio* io, struct rz_memory* m, uint64_t base,
+                 struct rz_link* link, struct rz_data_memory* data, uint64_t data_base) {
     if (!q || !io || !io->read || !io->write || !io->ms || !m || !base ||
         (base & 4095) || base > 0x100000000ULL - sizeof(*m)) return MT7922_FW_ARGUMENT;
     *q = (struct rz_transport){.io = *io, .memory = m};
@@ -44,6 +49,11 @@ int rz_open(struct rz_transport* q, const struct rz_mmio* io, struct rz_memory* 
     if (config & (ENABLE | BUSY)) return MT7922_FW_BUSY;
     for (unsigned i = 0; i < 4; i++)
         if (rd(q, regs[i] + 12) != 0) return MT7922_FW_BUSY;
+    if (link) {
+        status = rz_link_init(link, data, data_base, io);
+        if (status) return status;
+        q->link = link;
+    }
     wr(q, IRQ, 0);
     wr(q, DELAY, 0);
     wr(q, RESET_TX, 0xffffffffU);
@@ -77,6 +87,8 @@ int rz_stop(struct rz_transport* q) {
         int status = poll_bits(q, CONFIG, BUSY | ENABLE, 0, 250);
         if (status) return status;
         q->running = false;
+        rz_link_detach(q->link);
+        q->link = NULL;
         for (unsigned i = 0; i < 4; i++) {
             wr(q, regs[i] + 4, 0);
             wr(q, regs[i], 0);
@@ -108,7 +120,7 @@ static int submit(void* opaque, unsigned ring, const uint8_t* packet, unsigned s
     return 0;
 }
 
-static int receive(void* opaque, uint8_t header[36], unsigned timeout) {
+static int receive_packet(void* opaque, uint8_t* header, unsigned capacity, unsigned timeout) {
     struct rz_transport* q = opaque;
     if (!q->running || q->failed || !header) return MT7922_FW_ARGUMENT;
     uint64_t start = now(q);
@@ -123,7 +135,7 @@ static int receive(void* opaque, uint8_t header[36], unsigned timeout) {
                 q->failed = true;
                 return MT7922_FW_RESPONSE;
             }
-            for (unsigned k = 0; k < 36; k++) header[k] = q->memory->payload[i][slot][k];
+            for (unsigned k = 0; k < n && k < capacity; k++) header[k] = q->memory->payload[i][slot][k];
             d->info = 0;
             __atomic_store_n(&d->control, RZ_PACKET << 16, __ATOMIC_RELEASE);
             q->next[i] = (slot + 1) % RZ_SLOTS;
@@ -133,6 +145,67 @@ static int receive(void* opaque, uint8_t header[36], unsigned timeout) {
         if (expired(q, start, timeout, spins)) { q->failed = true; return -110; }
     }
 }
+static int receive(void* opaque, uint8_t header[36], unsigned timeout) {
+    return receive_packet(opaque, header, 36, timeout);
+}
+
+static uint32_t cap_word(const uint8_t* p) {
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static int parse_caps(const uint8_t* p, unsigned n, struct rz_caps* caps) {
+    if (n < 4) return -74;
+    unsigned count = p[0] | (unsigned)p[1] << 8;
+    struct rz_caps info = {0};
+    bool mac = false, phy = false;
+    p += 4; n -= 4;
+    for (unsigned i = 0; i < count; i++) {
+        if (n < 8) return -74;
+        uint32_t kind = cap_word(p), size = cap_word(p + 4);
+        p += 8; n -= 8;
+        if (size > n) return -74;
+        if (kind == 7) {
+            if (size < 6 || mac || (p[0] & 1)) return -74;
+            for (unsigned k = 0; k < 6; k++) {
+                info.address[k] = p[k];
+                if (p[k]) mac = true;
+            }
+            if (!mac) return -74;
+        } else if (kind == 8) {
+            if (size < 12 || phy || !p[4] || p[4] > 2 || !(p[10] & 3)) return -74;
+            info.streams = p[4];
+            info.bands = p[10] & 3;
+            phy = true;
+        } else if (kind == 0x18) {
+            if (!size) return -74;
+            info.six_ghz = !!p[0];
+        }
+        p += size; n -= size;
+    }
+    if (!mac || !phy) return -74;
+    *caps = info;
+    return 0;
+}
+int rz_query_caps(struct rz_transport* q, struct rz_caps* caps) {
+    if (!q || !caps || !q->running) return -22;
+    /* CE GET_NIC_CAPAB, empty payload. Unlike the boot commands this carries
+     * SET_QUERY = 1. All previous command replies have already been consumed. */
+    uint8_t tx[64] = { [0]=64, [3]=0x41, [6]=1, [7]=0x80, [32]=32, [35]=0x80,
+                       [36]=0x8a, [37]=0xa0, [38]=1, [39]=15 };
+    int error = submit(q, 17, tx, sizeof(tx), 1000);
+    if (error) return error;
+    uint64_t begin = now(q);
+    for (unsigned i = 0; i < 64; i++) {
+        uint64_t elapsed = now(q) - begin;
+        if (elapsed >= 1000) break;
+        uint8_t rx[RZ_PACKET];
+        int n = receive_packet(q, rx, sizeof(rx), 1000 - (unsigned)elapsed);
+        if (n < 0) return n;
+        if (rx[29] != tx[39]) continue;
+        return parse_caps(rx + 36, (unsigned)n - 36, caps);
+    }
+    return -110;
+}
+
 static int wait_state(void* opaque, enum mt7922_wifi_state state, unsigned timeout) {
     struct rz_transport* q = opaque;
     if (!q->running || q->failed) return MT7922_FW_ARGUMENT;

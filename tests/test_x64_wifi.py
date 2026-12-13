@@ -172,7 +172,12 @@ def serve(g):
 
 def scenario(g, note):
     # ---- radios, self-test, iw ----
-    g.sim('add 4'); g.sim('selftest')
+    if '--rz616' in sys.argv:
+        g.sim('add-rz616 1')
+        g.sim('add 3')
+    else:
+        g.sim('add 4')
+    g.sim('selftest')
     text = g.sim_text()
     for r in ('phy0 wlan0 ' + STA, 'phy1 wlan1 ' + AP1, 'phy2 wlan2 ' + AP2, 'phy3 wlan3 ' + EVIL): assert r in text, text
     assert 'selftest aes ok cmac ok ccmp ok gcmp ok' in text, text   # AES-128/256, CMAC, CCMP-128/256, GCMP-128/256 + GMAC KATs
@@ -270,6 +275,11 @@ def scenario(g, note):
     out = g.rpc('ARPING wlan0 192.168.78.2 192.168.78.1 3'); assert 'replies 0' not in out and out.endswith('from ' + AP2), out
     note('WPA3-SAE: SAE commit/confirm via NL80211_CMD_AUTHENTICATE, key_mgmt=SAE sae_group=%s pmf=%s mgmt_group_cipher=BIP (IGTK), ARP over it'
          % (st.get('sae_group'), st.get('pmf')))
+    if '--rz616' in sys.argv:
+        summary = g.sim_text()
+        counts = re.search(r'rz616-sim tx ([0-9]+) rx ([0-9]+) errors ([0-9]+)', summary)
+        assert counts and min(int(counts[1]), int(counts[2])) > 10 and counts[3] == '0', summary
+        note(counts.group(0))
     if '--connectivity-only' in sys.argv:
         return
     # spoofed unprotected deauth from AP2's address: ignored under PMF

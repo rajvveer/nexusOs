@@ -17,14 +17,24 @@ struct rz_mmio {
     void (*write)(void*, unsigned, uint32_t);
     uint64_t (*ms)(void*);
 };
+struct rz_link;
 struct rz_transport {
+    struct rz_link* link;
     struct rz_mmio io;
     struct rz_memory* memory;
     unsigned next[4];
     bool owned, running, failed;
 };
+struct rz_data_memory;
+int rz_open_data(struct rz_transport*, const struct rz_mmio*, struct rz_memory*, uint64_t physical,
+                 struct rz_link*, struct rz_data_memory*, uint64_t data_base);
 int rz_open(struct rz_transport*, const struct rz_mmio*, struct rz_memory*, uint64_t physical);
 struct mt7922_pcie_bus rz_bus(struct rz_transport*);
+struct rz_caps {
+    uint8_t address[6], streams, bands;
+    bool six_ghz;
+};
+int rz_query_caps(struct rz_transport*, struct rz_caps*);
 int rz_stop(struct rz_transport*);
 void rz_pci_probe(void);
 const char* rz_pci_status(void);
