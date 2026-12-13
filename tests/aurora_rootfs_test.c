@@ -26,6 +26,10 @@ int main(void){
         "[ ! -e /sbin/init ] && [ ! -e /../../sbin/init ] && "
         "[ \"$(/bin/busybox id -u)\" = 1000 ] && exit 34; exit 70",NULL};
     check_run(test,34);
+#ifdef NEXUS_PROJECT_DEMO
+    char *project[]={"--root","/fixture","/bin/busybox","sh","/workspace/demo.sh",NULL};
+    check_run(project,0);
+#endif
     char *missing[]={"--root","/fixture","/bin/missing",NULL};
     check_run(missing,127);
     char *bad[]={"--root","/","/bin/busybox",NULL};

@@ -17,15 +17,22 @@ sys.path.insert(0, str(ROOT / 'arch/x86_64'))
 import nexus_engine
 
 
-def run_case(work, binary, kind):
+def run_case(work, binary, kind, demo=None):
     disk = work / (kind + '.img')
     serial = work / (kind + '.log')
     files = [(binary, 'sbin/init'),
              (RUNTIME / 'ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2'),
              (RUNTIME / 'libc.so.6', 'lib/x86_64-linux-gnu/libc.so.6')]
-    with tarfile.open(nexus_engine.asset('busybox-static.apk'), ignore_zeros=True) as tar:
-        box = work / 'busybox'
-        box.write_bytes(tar.extractfile('bin/busybox.static').read())
+    box = work / 'busybox'
+    if demo is None:
+        with tarfile.open(nexus_engine.asset('busybox-static.apk'), ignore_zeros=True) as tar:
+            box.write_bytes(tar.extractfile('bin/busybox.static').read())
+    else:
+        box.write_bytes(demo['bin/busybox'])
+        for name in ('workspace/demo.sh', 'workspace/docs/info.txt'):
+            source = work / Path(name).name
+            source.write_bytes(demo[name])
+            files.append((source, 'fixture/' + name))
     marker = work / 'marker'
     marker.write_bytes(b'ok')
     files.extend([(box, 'fixture/bin/busybox'), (marker, 'fixture/marker')])
@@ -60,21 +67,23 @@ def run_case(work, binary, kind):
     if (proc.returncode != 33 or "AURORA ROOTFS PASSED" not in log
             or "INIT SESSION RETURNED" not in log or "KERNEL_FAULT" in log or "USER_FAULT" in log):
         raise AssertionError(log[-3500:])
+    if demo is not None:
+        assert 'Hello from NexusOS' in log
     print(f"{kind} native rootfs passed")
 
 
-def main():
+def main(demo=None):
     with tempfile.TemporaryDirectory(prefix='rootfs-') as tmp:
         work = Path(tmp)
         binary = work / 'rootfs.elf'
         zig = shutil.which('zig') or str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe')
         subprocess.run([zig, 'cc', '-target', 'x86_64-linux-gnu.2.41', '-DNEXUS_HOSTED=1', '-DNEXUS_AURORA=1',
-                        '-ffunction-sections',
+                        *(['-DNEXUS_PROJECT_DEMO=1'] if demo is not None else []), '-ffunction-sections',
                         '-fdata-sections', '-Wl,--gc-sections', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIE', '-pie',
                         '-x', 'c', str(ROOT / 'tests/aurora_rootfs_test.c'), '-o', str(binary)], check=True)
         shutil.copyfile(OUT / 'nexus64.img', work / 'kernel.img')
         for kind in ('fat', 'ext4'):
-            run_case(work, binary, kind)
+            run_case(work, binary, kind, demo)
 
 
 if __name__ == '__main__':

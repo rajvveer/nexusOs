@@ -269,6 +269,9 @@ exec /bin/busybox switch_root /rootfs /start
 
 def main(build, argv):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--native', action='store_true', help='verify Docker on the NexusOS kernel in a disposable offline VM')
+    parser.add_argument('--save', type=Path, help='save a new Docker tar from a native BusyBox project')
+    parser.add_argument('--kernel', type=Path, help='alternate native NexusOS boot image for verification')
     parser.add_argument('--plugins', action='store_true', help='include Compose and Buildx')
     parser.add_argument('--verify', action='store_true')
     parser.add_argument('--network', action='store_true')
@@ -276,11 +279,23 @@ def main(build, argv):
     parser.add_argument('--store', help='keep Docker images, containers and volumes in a named ext4 disk')
     parser.add_argument('--tcg', action='store_true')
     args = parser.parse_args(argv)
+    if args.native:
+        if bool(args.project) != bool(args.save):
+            parser.error('Native project packaging needs both --project DIR and --save NEW.tar')
+        if args.network or args.plugins or args.store:
+            parser.error('Native verification uses an offline, disposable disk without plugins')
+        spec = importlib.util.spec_from_file_location('native_engine', HERE / 'nexus_native_engine.py')
+        native = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(native)
+        return native.verify(build, asset, args.tcg, args.kernel, args.project, args.save)
+    if args.save:
+        parser.error('--save requires --native')
+    if args.kernel:
+        parser.error('--kernel requires --native')
     if args.store and args.verify:
         parser.error('Verification uses a temporary engine only')
     files = None
     if args.project:
-        import importlib.util
         spec = importlib.util.spec_from_file_location('engine_project', HERE / 'nexus_preview.py')
         preview = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(preview)

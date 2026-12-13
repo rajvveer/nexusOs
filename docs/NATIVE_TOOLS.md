@@ -23,6 +23,27 @@ The native runner uses new user, network, System V IPC and PID namespaces. It ch
 
 Use `build.bat workspace start dev --build --rootfs busybox` to retain the imported filesystem in a new desktop workspace. Imports apply at creation only.
 
+## Native Docker verification
+
+Run `build.bat containers --native --verify` from a built x64 checkout. The command starts a disposable offline NexusOS guest, installs the pinned Docker 28.5.2 binaries and BusyBox, and talks to dockerd on its local Unix socket. It requires the x64 toolchain, QEMU, the guest libc runtime and access to the cached packages or their download sites. The CLI also accepts `--kernel PATH` for a separate native boot image.
+
+The test checks a private bind mount across three processes, a subreaper adopting an orphan, pipe metadata, stale device-controller descriptors, and access after dropping privileges. It then checks the Docker server version, lists containers, creates and removes a volume, imports BusyBox, creates and inspects a stopped container, exports its filesystem, and saves, deletes and reloads the image. It checks for a clean daemon shutdown. All changes are confined to a fresh temporary ext4 disk.
+
+The [devices controller](https://docs.kernel.org/admin-guide/cgroup-v1/devices.html) is mounted at `/sys/fs/cgroup/devices`. It supports 64 groups including the root and 64 rule entries per group. Changes require CAP_SYS_ADMIN in the initial user namespace. Device open and mknod checks include ancestor restrictions. Unsupported partial wildcard removal returns an error. The private [mount namespace](https://man7.org/linux/man-pages/man2/unshare.2.html) implementation accepts a boot filesystem with built-in pseudo filesystems and permits private directory binds. It rejects cloning a view with active additional mounts and creating filesystem driver mounts inside a private view. [Child subreapers](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html) adopt orphaned descendants in the same PID namespace.
+
+### Package a project without running its code
+
+```bat
+build.bat containers --native --project C:\Examples\Demo --save C:\Examples\demo.tar
+build.bat preview --rootfs C:\Examples\demo.tar --open shell
+```
+
+The first command imports the pinned BusyBox binary and a copy of the project into a new image called `local/nexus-project:latest`. Files go under `/workspace` as regular data files. The Docker image starts BusyBox sh by default when run with a compatible Docker installation. The host checks the saved Docker archive against each staged file and refuses to overwrite an existing destination. The second command uses the native directory runner. For example, run `nexus-run /bin/busybox ls /workspace` in the guest Shell. Use an explicit interpreter for scripts.
+
+Use a dedicated directory with plain ASCII filenames, no private data, and at most 64 MiB across 2,048 entries. The preview filter skips hidden files, common key formats and dependency caches. It cannot detect every secret. No Dockerfile commands or project scripts run during packaging. The native image uses a local tag. Nothing is sent to a registry.
+
+The native test is for trusted fixtures only. Starting a normal OCI workload, complete mount propagation, resource controllers, Docker networking and storage drivers beyond VFS remain outside its coverage. Use the companion mode below to run Docker workloads.
+
 ## Keep Docker Engine data between sessions
 
 For the Docker CLI, Compose and Buildx use the [Linux companion](DESKTOP_SERVICES.md). Select an optional named data disk.
