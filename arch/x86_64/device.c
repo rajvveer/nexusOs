@@ -187,6 +187,7 @@ void device_stat(unsigned device, struct linux_stat* stat) {
     stat->mode = device == SHM_DIRECTORY ? 0041777 : directory(device) ? 0040555 : device == FRAMEBUFFER ? 0020600 : input_device(device) ? 0020400 : random_device(device) ? 0020444 :
                  sound_device(device) ? 0020660 : 0020666;
     stat->rdev = numbers[device]; stat->block_size = 4096;
+    if (directory(device)) { uint64_t t = hwnode_changed_ns(); stat->mtime = stat->ctime = stat->atime = (int64_t)(t / 1000000000ULL); stat->mtime_ns = stat->ctime_ns = stat->atime_ns = t % 1000000000ULL; }   /* follows hot-plugged nodes (games round, io) */
     if (drm_device(device)) stat->mode = device == DRI_CARD || device == DRI_RENDER ? 0020666 : 0600;
     if (device == RTC_DEVICE) stat->mode = 0020600;
     stat->uid = credentials_visible_id(device == FRAMEBUFFER || input_device(device) || sound_device(device) ? seat_console_uid() : 0, false); stat->gid = credentials_visible_id(0, true);
