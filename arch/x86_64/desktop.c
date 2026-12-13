@@ -2219,7 +2219,9 @@ static void shell_action(int action){
     if(shutting_down){shell_message("Finish or cancel shutdown before opening another application.");return;}
     if(action>=WINEAPPS_ACTION_BASE&&action<WINEAPPS_ACTION_BASE+WINEAPPS_MAX){char name[64]="";int pid=wineapps_launch(action,name,sizeof(name));
         if(pid>0){desktop_focus=false;printf("[64] AURORA LAUNCH app=wine:%s pid=%d\n",name,pid);fflush(stdout);shell_message("Opening Windows program...");}
-        else shell_message("The Windows program could not be started.");return;}
+        else{shell_message(pid==-ENODEV?"This program is on the games disk, which is not attached.":pid==-EBUSY?STEAM_BUSY_TEXT:pid==-ENOTSUP?STEAM_NO_X11_TEXT:
+                           "The Windows program could not be started.");}
+        return;}
     for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)if(app_commands[i].action==action){
         struct surface* s;wl_list_for_each_reverse(s,&windows,window_link)if(s->resource&&s->pixels&&!strcmp(s->app_id,app_commands[i].app_id)){
             if(s->workspace!=wm_workspace)aurora_host_set_workspace(s->workspace);   /* bring the app's desktop forward */
