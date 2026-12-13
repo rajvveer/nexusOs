@@ -111,7 +111,7 @@ void netdrv_sha256(const void* data, uint64_t size, uint8_t out[32]) {
 
 /* ---- firmware ----
  * linux-firmware tag 20260916 (git.kernel.org), also listed with URLs in arch/x86_64/firmware-lock.json and
- * installed onto a disk by arch/x86_64/firmware_install.py. Licence: LICENSE.r8169 (redistributable). */
+ * installed onto a disk by arch/x86_64/firmware_install.py. Licences in the lock file include LICENSE.r8169 and LICENCE.mediatek. */
 const struct netdrv_firmware_pin netdrv_firmware_pins[] = {
     {"rtl_nic/rtl8125a-3.fw", 3456, "3f6c328af0ceff5969c729edf0f535e8bb2a9b9e05d15b6be3199a3e6d421b99"},
     {"rtl_nic/rtl8125b-2.fw", 3328, "529bf1c25c97ff52b401090d00ff89cc22351012336e5a0c9662728a3ee909ef"},
@@ -123,8 +123,10 @@ const struct netdrv_firmware_pin netdrv_firmware_pins[] = {
     {"rtl_nic/rtl8168g-3.fw", 832, "e4d5e62b0a5a097af34c7aa3c55f634fd5be2c232e02c6b983ebd7e699cb27e9"},
     {"rtl_nic/rtl8168h-2.fw", 976, "0b4beab008e308f28296c13188ee23edfeff7d865e398a7ade170495c8cec7e6"},
     {"rtl_nic/rtl8168fp-3.fw", 336, "c526c06aa0ab8d9b57ba2b730bb1e40a1c3513f8591e238dceb2e0f45210ed27"},
+    {"mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin", 137632, "7fc9075d6d54b31e0539734614ca971fa52caf41b642a3000c8a4501591a4d98"},
+    {"mediatek/WIFI_RAM_CODE_MT7922_1.bin", 1231252, "d100e5e04c324fc8da6302112d1e0b4fac952286447d2419eabcd8fb0a1f5b93"},
     {NULL, 0, NULL}};
-#define FIRMWARE_MAX (256U * 1024U)
+#define FIRMWARE_MAX (2048U * 1024U)
 static int hex_value(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; }
 const char* netdrv_error_name(int error) {
     switch (error) {

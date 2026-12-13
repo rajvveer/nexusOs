@@ -29,6 +29,12 @@ with tempfile.TemporaryDirectory(prefix='nexus-mt7922-') as directory:
     result = subprocess.run([str(executable), *extra], capture_output=True, text=True, timeout=60)
     print(result.stdout[-3000:], result.stderr[-3000:])
     assert result.returncode == 0 and 'MT7922 FIRMWARE LAYOUT TESTS PASSED' in result.stdout, result.returncode
+    dma = Path(directory) / 'rz616-dma.exe'
+    subprocess.run([str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'), 'cc', '-target', 'x86_64-windows-gnu',
+                    '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-fsanitize=undefined', '-fno-sanitize-recover=all', str(ROOT / 'tests/mt7922dma_test.c'),
+                    '-o', str(dma)], check=True)
+    subprocess.run([str(dma), *extra[:2]], check=True, timeout=60)
     if firmware:
         usb = Path(directory) / 'rz616-usb.exe'
         subprocess.run([str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'), 'cc', '-target', 'x86_64-windows-gnu',

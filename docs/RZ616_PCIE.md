@@ -1,0 +1,11 @@
+# RZ616 PCIe boot transport
+
+The native x86-64 kernel supports an experimental, opt-in firmware transfer for a cold MediaTek 14c3:0616 adapter. The normal boot path leaves this device alone. No network interface is registered. A successful transfer would mean the N9 MCU signalled readiness. Native association, frame transfer, channel selection, key installation, power management and recovery remain open.
+
+The `rz616.fw` option runs after the root volume mounts. The initial diagnostic report runs earlier, so consult the later serial output for the transfer result. The loader uses the [pinned files](MT7922_FIRMWARE.md). It checks SHA-256 and length, rejects an active PCI bus master, maps BAR0 and requests host ownership before programming the DMA engine.
+
+The [transport](../arch/x86_64/mt7922dma.c) uses two synchronous command queues and two event rings in contiguous coherent DMA32 memory. Queue 16 carries raw scatter data and queue 17 carries MCU commands. Descriptor completion and MCU replies have separate timeouts. The [PCI wrapper](../arch/x86_64/mt7922pci.c) restores the PCI command register after quiescing the engine and retains the DMA allocation if stop cannot be confirmed. The implementation assumes an identity DMA mapping. It has no IOMMU integration.
+
+The register definitions and queue layout follow Linux mt76 [MT792x registers](https://github.com/torvalds/linux/blob/v6.15/drivers/net/wireless/mediatek/mt76/mt792x_regs.h), [WFDMA startup](https://github.com/torvalds/linux/blob/v6.15/drivers/net/wireless/mediatek/mt76/mt792x_dma.c), [descriptor fields](https://github.com/torvalds/linux/blob/v6.15/drivers/net/wireless/mediatek/mt76/dma.h) and [MT7921 PCI setup](https://github.com/torvalds/linux/blob/v6.15/drivers/net/wireless/mediatek/mt76/mt7921/pci.c).
+
+Run `python -I tests/test_mt7922fw.py --firmware DIR` for image authentication and an in-memory device simulation. The suite injects delayed ownership, stalled DMA, malformed replies and receive timeouts, exercises both event rings past wraparound, and transfers the pinned firmware. Physical PCIe signalling, cache coherence and silicon behaviour are unverified. See [Aurora on Linux](AURORA_HARDWARE.md) for the separate Linux driver environment.

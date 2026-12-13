@@ -15,6 +15,7 @@
 #include "hwinfo.h"
 #include "pcidev.h"
 #include "netdrv.h"
+#include "mt7922dma.h"
 #include "usb.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -176,7 +177,7 @@ static void driver_status(struct out* o, const pci_device_t* p) {
     }
     if (p->class_code == 0x02 || p->class_code == 0x0D) {
         if (p->vendor_id == 0x14C3 && p->device_id == 0x0616) {
-            s(o,"RZ616 / MT7922 Wi-Fi 6E: no physical radio transport (simulated radios only)"); return;
+            s(o,"RZ616 / MT7922 Wi-Fi 6E: "); s(o, rz_pci_status()); return;
         }
         s(o, p->vendor_id == 0x14C3 ? "no driver (MediaTek Wi-Fi: not supported yet; see the MT7922 note in HANDOFF)" : "no driver"); return;
     }
