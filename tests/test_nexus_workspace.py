@@ -79,6 +79,25 @@ class WorkspaceTest(unittest.TestCase):
             self.assertFalse(launch.call_args.args[-1].network)
             self.assertEqual(launch.call_args.args[0], self.store.root / 'test' / 'desktop.qcow2')
 
+    def test_repeated_interrupted_boot(self):
+        with self.store.use('test') as (disk, boot):
+            first = self.store.begin_boot(disk)
+            self.store.finish_boot(disk, 0)
+            for i in range(4):
+                self.assertEqual(self.store.begin_boot(disk), first)
+                with self.assertRaises(RuntimeError):
+                    self.store.finish_boot(disk, 1)
+            self.assertEqual(len(self.store.snapshots(disk)), ws.KEEP)
+            self.assertIn(first, self.store.snapshots(disk))
+        with patch.object(ws, 'Store', return_value=self.store):
+            self.assertEqual(ws.main(build, ['recover', 'test', 'rescue']), 0)
+        with self.store.use('rescue') as (disk, boot):
+            self.assertIsNone(self.store.pending(disk))
+        with self.store.use('test') as (disk, boot):
+            self.assertEqual(self.store.begin_boot(disk), first)
+            self.store.finish_boot(disk, 33)
+            self.assertIsNone(self.store.pending(disk))
+
     def test_partial_create_never_published(self):
         with self.assertRaises(RuntimeError):
             with self.store.publish('broken', self.boot) as (_, dest):

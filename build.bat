@@ -6,7 +6,7 @@ REM Usage: build.bat [run|legacy|desktop [--gpu|--vulkan|--uefi|--legacy-devices
 REM        build.bat games-disk create [--size 64G]^|info^|check     build.bat games add PATH...^|list^|remove NAME^|get NAME FOLDER
 REM ============================================================================
 
-REM build.bat workspace create^|run^|list^|status^|check^|checkpoint^|restore --help
+REM build.bat workspace create^|start^|run^|list^|status^|check^|checkpoint^|restore^|recover --help
 REM build.bat preview [--build] [--graphics cpu^|virgl^|venus] [--project DIR]
 REM build.bat backup create^|watch^|list^|verify^|restore^|sync --help
 REM --- Toolchain paths (local tools directory) ---

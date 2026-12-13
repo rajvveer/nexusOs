@@ -224,7 +224,11 @@ Notes, Terminal, Calculator, Calendar, Paint, Minesweeper, Help and About. The
 original Calculator/Calendar/Paint/Minesweeper source runs in isolated processes.
 The source branch adds [Nexus Home and persistent desktops](docs/WORKSPACES.md),
 [Photos](docs/PHOTOS.md), folder history, Notes search and undo, a PTY shell,
-Activity Monitor, workspace scrolling, backups and a disposable developer VM. See [Desktop preview](docs/DESKTOP_PREVIEW.md), [Docker and WebDAV](docs/DESKTOP_SERVICES.md) and [USB multitouch](docs/AURORA_GESTURES.md).
+Activity Monitor, workspace scrolling, backups and a disposable developer VM.
+For a persistent desktop with [cloud and phone transfers](docs/CLOUD.md), an
+[isolated Linux program runner](docs/NATIVE_TOOLS.md) and multi-volume RAR support,
+use `build.bat workspace start next --build --cloud --rootfs busybox --rar`
+after rebuilding the kernel and stopping your source VM. Add `--network` for online use. See [Desktop preview](docs/DESKTOP_PREVIEW.md), [Docker and WebDAV](docs/DESKTOP_SERVICES.md) and [USB multitouch](docs/AURORA_GESTURES.md).
 Run `build.bat preview --build --open home` to try the changes on a stopped FAT32 desktop
 without publishing an image. Existing i386 binaries use the legacy environment.
 

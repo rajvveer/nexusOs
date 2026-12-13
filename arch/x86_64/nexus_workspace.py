@@ -99,7 +99,7 @@ class Store:
             final.rename(target)
         print('Created', name, 'in', target)
 
-    def create(self, name, disk, rar=False, runtime=None):
+    def create(self, name, disk, rar=False, runtime=None, rootfs=None, cloud=False, size_gib=None):
         disk = disk.resolve(strict=True)
         source = self.build.OUT if runtime is None else runtime.resolve(strict=True)
         artifacts = [source / file for file in ('nexus64.img', 'desktop.elf', 'aurora_app.elf')]
@@ -112,9 +112,22 @@ class Store:
                 raise ValueError('Runtime files do not match the supplied checksums')
         with self.publish(name, artifacts[0]) as (work, dest):
             extra = module('rar_runtime').files() if rar else {}
+            extra.update(self.preview.tool_files(rootfs, cloud))
             overlay = work / 'aurora.qcow2'
             before = disk.stat()
-            self.preview.stage(SimpleNamespace(OUT=source), disk, overlay, app='home', extra=extra)
+            base = disk
+            if size_gib and before.st_size < size_gib << 30:
+                if not 1 <= size_gib <= 128:
+                    raise ValueError('Workspace capacity must be between 1 and 128 GiB')
+                print('Growing the independent FAT32 copy to', size_gib, 'GiB', flush=True)
+                module('aurora').require_idle([disk])
+                installer = module('apps_install')
+                base = work / 'expanded.img'
+                try:
+                    installer.grow(disk, base, size_gib * 1024)
+                except installer.InstallError as exc:
+                    raise ValueError('Unable to grow this source. Try without --size-gib. ' + str(exc)) from exc
+            self.preview.stage(SimpleNamespace(OUT=source), base, overlay, app='home', extra=extra)
             if before_build != [digest(path) for path in artifacts]:
                 raise RuntimeError('Runtime changed during staging. Stop any concurrent build.')
             print('Copying the desktop to a private disk. Keep the source VM closed.', flush=True)
@@ -148,7 +161,40 @@ class Store:
     def snapshots(self, disk):
         return [item['name'] for item in self.inspect(disk).get('snapshots', [])]
 
-    def checkpoint(self, disk, title=None):
+    def pending(self, disk):
+        marker = disk.with_name('pending-boot')
+        if not os.path.lexists(marker):
+            return None
+        independent(marker)
+        title = marker.read_text(encoding='ascii')
+        if not re.fullmatch(r'boot-\d{19}', title) or title not in self.snapshots(disk):
+            raise ValueError('Recovery marker is invalid. Check the disk and restore a named checkpoint.')
+        return title
+
+    def begin_boot(self, disk):
+        previous = self.pending(disk)
+        if previous:
+            print('Previous shutdown was not confirmed. Checking the disk and retaining', previous)
+            self.img('check', '-q', '-f', 'qcow2', disk)
+        title = self.checkpoint(disk, protect=previous)
+        if not previous:
+            with tempfile.NamedTemporaryFile(dir=disk.parent, delete=False) as f:
+                f.write(title.encode('ascii'))
+                f.flush()
+                os.fsync(f.fileno())
+            Path(f.name).replace(disk.with_name('pending-boot'))
+        return previous or title
+
+    def finish_boot(self, disk, result):
+        if result == 33:
+            disk.with_name('pending-boot').unlink()
+            return
+        print('Guest shutdown was not confirmed. Files have not been rolled back.')
+        print('Restore a separate copy with: build.bat workspace recover', disk.parent.name, 'recovered')
+        if result:
+            raise RuntimeError(f'QEMU returned {result}. The pre-boot checkpoint is available for recovery.')
+
+    def checkpoint(self, disk, title=None, protect=None):
         previous = self.snapshots(disk)
         automatic = title is None
         if automatic:
@@ -163,7 +209,8 @@ class Store:
         print('Checkpoint', title, flush=True)
         if automatic:
             old = sorted(s for s in previous if re.fullmatch(r'boot-\d{19}', s))
-            for item in old[:max(0, len(old) + 1 - KEEP)]:
+            candidates = [s for s in old if s != protect]
+            for item in candidates[:max(0, len(old) + 1 - KEEP)]:
                 self.img('snapshot', '-d', item, disk)
         return title
 
@@ -181,39 +228,53 @@ class Store:
         options = build.desktop_machine_options(str(disk).replace(',', ',,'), gpu=args.graphics == 'virgl',
                                                 vulkan=venus, network=args.network, root_format='qcow2',
                                                 boot_image=kernel)
-        self.checkpoint(disk)
-        cmd = [qemu, *build.desktop_cpu_options(vulkan=venus), '-smp', str(build.desktop_cpu_count()),
-               '-m', str(build.desktop_memory_mb()), *options, *build.desktop_audio_options(),
+        if args.games:
+            games = module('games_disk').launcher_options()
+            if not games:
+                raise ValueError('Cannot attach the requested games disk')
+            print('The shared games disk is writable and separate from workspace checkpoints.')
+            options.extend(games)
+        cmd = [qemu, *build.desktop_cpu_options(vulkan=venus), '-smp', str(args.cpus or build.desktop_cpu_count()),
+               '-m', str(build.desktop_memory_mb(args.memory)), *options, *build.desktop_audio_options(),
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-serial', 'null', '-no-reboot',
                '-name', 'NexusOS - ' + disk.parent.name]
+        self.begin_boot(disk)
         with subprocess.Popen(cmd) as proc:
             build.unthrottle(proc.pid)
             rc = proc.wait()
-        if rc not in (0, 33):
-            raise RuntimeError(f'QEMU returned {rc}. The pre-boot checkpoint is available for recovery.')
+        self.finish_boot(disk, rc)
 
 
 def main(build, argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('list')
-    for action in ['create', 'start', 'run', 'status', 'check', 'checkpoint', 'restore']:
+    for action in ['create', 'start', 'run', 'status', 'check', 'checkpoint', 'restore', 'recover']:
         sub = commands.add_parser(action)
         sub.add_argument('name')
         if action in ('create', 'start'):
+            module('nexus_preview').add_tools(sub)
+            sub.add_argument('--size-gib', type=int, help='minimum virtual disk size for a new workspace (1-128 GiB)')
             sub.add_argument('--disk', type=Path, default=build.OUT / 'desktop64.img')
             inputs = sub.add_mutually_exclusive_group()
             inputs.add_argument('--runtime', type=Path, help='use a prebuilt kernel and Aurora with sha256.json')
             inputs.add_argument('--build', action='store_true', help='rebuild Aurora before copying')
             sub.add_argument('--rar', action='store_true', help='include RAR extraction')
         if action in ('run', 'start'):
+            sub.add_argument('--memory', type=int, default=0, help='guest RAM in MiB (1024-16384)')
+            sub.add_argument('--cpus', type=int, choices=range(1, 5))
+            sub.add_argument('--games', action='store_true', help='attach the shared writable games disk')
             sub.add_argument('--network', action='store_true')
             sub.add_argument('--graphics', choices=('cpu', 'virgl', 'venus'), default='cpu')
         if action in ('checkpoint', 'restore'):
             sub.add_argument('checkpoint')
-        if action == 'restore':
+        if action in ('restore', 'recover'):
             sub.add_argument('destination', help='a new workspace, leaving the original intact')
     args = parser.parse_args(argv)
+    if getattr(args, 'size_gib', None) is not None and not 1 <= args.size_gib <= 128:
+        parser.error('Expected 1 to 128 GiB')
+    if getattr(args, 'memory', 0) and not 1024 <= args.memory <= 16384:
+        parser.error('Expected 1024 to 16384 MiB')
     try:
         store = Store(build)
         if args.action == 'list':
@@ -224,7 +285,7 @@ def main(build, argv):
             if args.action == 'create' or (args.action == 'start' and not os.path.lexists(store.root / label(args.name))):
                 if args.build:
                     module('aurora').build()
-                store.create(args.name, args.disk, args.rar, args.runtime)
+                store.create(args.name, args.disk, args.rar, args.runtime, args.rootfs, args.cloud, args.size_gib)
                 if args.action == 'create':
                     return 0
             with store.use(args.name) as (disk, kernel):
@@ -232,13 +293,22 @@ def main(build, argv):
                     store.launch(disk, kernel, args)
                 elif args.action == 'checkpoint':
                     store.checkpoint(disk, args.checkpoint)
+                elif args.action == 'recover':
+                    title = store.pending(disk)
+                    if not title:
+                        raise ValueError('No interrupted boot. Use status and restore to select a checkpoint.')
+                    store.restore(disk, kernel, title, args.destination)
                 elif args.action == 'restore':
                     store.restore(disk, kernel, args.checkpoint, args.destination)
                 else:
                     if args.action == 'check':
                         store.img('check', '-q', '-f', 'qcow2', disk)
                         print('Disk and kernel checks passed')
+                    pending = store.pending(disk)
+                    if pending:
+                        print('Interrupted boot. Protected recovery point:', pending)
                     print('Location:', disk.parent)
+                    print('Virtual capacity: %.2f GiB' % (store.inspect(disk)['virtual-size'] / (1 << 30)))
                     print('Disk file: %.2f GiB' % (disk.stat().st_size / (1 << 30)))
                     print('Checkpoints:', ', '.join(store.snapshots(disk)) or 'none')
     except (OSError, RuntimeError, ValueError) as exc:
