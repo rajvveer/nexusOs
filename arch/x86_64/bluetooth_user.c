@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -171,6 +172,27 @@ int main(void) {
     bad = (struct sockaddr_hci){2, 0, 0}; errno = 0; CHECK(bind(s, (struct sockaddr*)&bad, sizeof(bad)) < 0 && errno == EINVAL, "wrong family");
     errno = 0; CHECK(bind(s, (struct sockaddr*)&bad, 2) < 0 && errno == EINVAL, "short address");
     close(s);
+    /* A management descriptor inherited from root must not confer
+       write authority. hci1 is already powered, so this is idempotent. */
+    for (unsigned variant = 0; variant < 4; variant++) {
+        pid_t client = fork();
+        if (!client) {
+            unsigned uid = variant == 1 ? 65534 : 1000;
+            if (variant == 3 && unshare(CLONE_NEWNET)) _exit(31);
+            if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(32);
+            if (variant == 2 && unshare(CLONE_NEWUSER)) _exit(33);
+            uint8_t ok = variant == 0 ? 0 : 0x14;
+            if (mgmt(control, 0x0005, 1, &on, 1, r, sizeof(r)) < 9 || r[8] != ok) _exit(34);
+            uint8_t off = 0;
+            if (mgmt(control, 0x000B, 1, &off, 1, r, sizeof(r)) < 9 || r[8] != 0x14) _exit(35);
+            if (mgmt(control, 0x002E, 1, &on, 1, r, sizeof(r)) < 9 || r[8] != 0x14) _exit(36);
+            if (hci_socket(0xFFFF, 2) >= 0 || errno != EPERM) _exit(37);
+            _exit(0);
+        }
+        int code = -1;
+        CHECK(client > 0 && waitpid(client, &code, 0) == client && WIFEXITED(code) && !WEXITSTATUS(code),
+              "desktop mgmt permissions variant=%u status=%x", variant, code);
+    }
     pid_t nobody = fork();
     if (!nobody) {
         if (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(20);

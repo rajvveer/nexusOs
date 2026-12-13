@@ -111,10 +111,22 @@ static void security_of(const char* flags, char* out, size_t size) {
     snprintf(out, size, "%s", sae && psk ? "WPA2/WPA3" : sae ? "WPA3" : psk ? "WPA2" : eap ? "Enterprise" : strstr(flags, "WEP") ? "WEP" : "Open");
 }
 void aurora_wifi_refresh(void) {
+    /* Keep selection tied to the same SSID and security mode across scans.
+     * A network moving into the old row must not receive the password. */
+    struct wifi_net previous = {0};
+    if (selected >= 0 && selected < net_count) previous = nets[selected];
+    selected = -1;
     net_count = 0; state[0] = current_ssid[0] = current_bssid[0] = 0; current_signal = 0;
-    if (!iface[0] && !find_iface()) { snprintf(wifi_message, sizeof(wifi_message), "No Wi-Fi adapter"); return; }
+    if (!find_iface()) {
+        memset(password, 0, sizeof(password)); password_focus = false;
+        snprintf(wifi_message, sizeof(wifi_message), "No Wi-Fi adapter");
+        return;
+    }
     static char r[8192];
-    if (!wpa("STATUS", r, sizeof(r))) { snprintf(state, sizeof(state), "not running"); return; }
+    if (!wpa("STATUS", r, sizeof(r))) {
+        memset(password, 0, sizeof(password)); password_focus = false;
+        snprintf(state, sizeof(state), "not running"); return;
+    }
     for (char* l = strtok(r, "\n"); l; l = strtok(NULL, "\n")) {
         if (!strncmp(l, "wpa_state=", 10)) snprintf(state, sizeof(state), "%s", l + 10);
         else if (!strncmp(l, "ssid=", 5)) snprintf(current_ssid, sizeof(current_ssid), "%s", l + 5);
@@ -140,7 +152,9 @@ void aurora_wifi_refresh(void) {
         char needle[40]; snprintf(needle, sizeof(needle), "\t%s\t", nets[i].ssid);
         nets[i].saved = strstr(saved, needle) != NULL;
         nets[i].current = !strcmp(state, "COMPLETED") && !strcmp(nets[i].ssid, current_ssid);
+        if (!strcmp(previous.ssid, nets[i].ssid) && !strcmp(previous.security, nets[i].security)) selected = i;
     }
+    if (selected < 0) { memset(password, 0, sizeof(password)); password_focus = false; }
 }
 static int saved_id(const char* ssid) {
     static char r[4096]; if (!wpa("LIST_NETWORKS", r, sizeof(r))) return -1;
@@ -211,7 +225,7 @@ int aurora_wifi_cli(int argc, char** argv) {
         if (!wifi_connect(argv[1], argc >= 3 ? argv[2] : NULL, security)) { printf("wifi: %s\n", wifi_message); return 1; }
         for (int i = 0; i < 40; i++) { aurora_wifi_refresh(); if (!strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1])) break; usleep(500000); }
         printf("wifi connect %s security=%s state=%s bssid=%s signal=%d\n", argv[1], security, state, current_bssid, current_signal);
-        return !strcmp(state, "COMPLETED") ? 0 : 1;
+        return !strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1]) ? 0 : 1;
     }
     if (!strcmp(cmd, "forget") && argc >= 2) { bool ok = wifi_forget(argv[1]); printf("wifi: %s\n", wifi_message); return ok ? 0 : 1; }
     fputs("usage: aurora-app network --wifi status|scan|saved|connect SSID [PASSPHRASE]|forget SSID\n", stderr);
@@ -251,7 +265,7 @@ void aurora_wifi_draw(int x, int y, int w, int cy) {
 }
 bool aurora_wifi_click(int px, int py) {
     password_focus = false;
-    if (net_count && py >= list_y - 4 && py < list_y + net_count * WROW - 4 && px >= list_x - 0) { selected = (py - list_y + 4) / WROW; password[0] = 0; return true; }
+    if (net_count && py >= list_y - 4 && py < list_y + net_count * WROW - 4 && px >= 10 && px < 10 + list_w) { selected = (py - list_y + 4) / WROW; password[0] = 0; return true; }
     if (py >= field_y && py < field_y + 28) { password_focus = true; return true; }
     if (py >= buttons_y && py < buttons_y + 30) {
         if (px >= scan_x && px < scan_x + 100) { if (ensure_supplicant()) { wpa_ok("SCAN"); snprintf(wifi_message, sizeof(wifi_message), "Scanning..."); } return true; }

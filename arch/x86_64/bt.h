@@ -164,7 +164,7 @@ void mgmt_index_added(struct bt_dev* d);
 void mgmt_index_removed(struct bt_dev* d);
 void mgmt_powered(struct bt_dev* d, bool on);
 void mgmt_event(unsigned event, int index, const void* data, unsigned length, const void* skip_socket);
-void mgmt_socket_command(void* socket, const uint8_t* message, unsigned length, bool trusted);   /* HCI_CHANNEL_CONTROL write (worker) */
+void mgmt_socket_command(void* socket, const uint8_t* message, unsigned length, bool trusted, bool desktop);   /* HCI_CHANNEL_CONTROL write (worker) */
 void mgmt_socket_closed(void* socket);
 void mgmt_hci_event(struct bt_dev* d, const uint8_t* event, unsigned length);   /* events the core does not consume */
 void mgmt_conn_complete(struct bt_conn* c, int status);       /* status: HCI status, 0 = up */

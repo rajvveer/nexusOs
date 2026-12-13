@@ -58,6 +58,13 @@ static char message[200];
 static int focus = -1;                          /* 0 static4, 1 dns, 2 allow_tcp */
 static uint64_t refreshed_ms;
 static int win = -1;
+static bool bluetooth_page;
+void aurora_bt_draw(int x, int y, int w, int cy);
+void aurora_bt_open(uint64_t ms);
+void aurora_bt_leave(void);
+bool aurora_bt_tick(uint64_t ms);
+void aurora_bt_click(int x, int y);
+void aurora_bt_key(char k);
 static bool wifi_page;                          /* the Wi-Fi segment (aurora_wifi.c) */
 void aurora_wifi_refresh(void); void aurora_wifi_draw(int x, int y, int w, int cy); bool aurora_wifi_click(int px, int py);
 bool aurora_wifi_key(char k); void aurora_wifi_boot(void);
@@ -433,8 +440,9 @@ static void draw(int id, int ccx, int ccy, int ccw, int cch) {
     appui_px_fill(x, y, w, h, APPUI_BG);
     int cx = x + 18, cy = y + 14;
     appui_px_text(cx, cy, "Network", APPUI_F_TITLE, APPUI_TEXT);
-    static const char* const segments[2] = {"Wired", "Wi-Fi"}; appui_px_segment(x + w - 200, cy, 180, 26, segments, 2, wifi_page ? 1 : 0);
+    static const char* const segments[3] = {"Wired", "Wi-Fi", "Bluetooth"}; appui_px_segment(x + w - 320, cy, 300, 26, segments, 3, bluetooth_page ? 2 : wifi_page ? 1 : 0);
     cy += 34;
+    if (bluetooth_page) { aurora_bt_draw(x, y, w, cy); return; }
     if (wifi_page) { aurora_wifi_draw(x, y, w, cy); return; }
     appui_px_card(cx - 8, cy - 6, w - 20, ROW * (status_count > 12 ? 12 : status_count) + 16, 10, APPUI_PANEL);
     for (int i = 0; i < status_count && i < 12; i++) { appui_px_text(cx, cy, status_lines[i], i && status_lines[i][0] == ' ' ? APPUI_F_SMALL : APPUI_F_BODY, status_lines[i][0] == ' ' ? APPUI_SUBTLE : APPUI_TEXT); cy += ROW; }
@@ -461,7 +469,16 @@ static void apply_now(void) {
 }
 static void click(int id, int px, int py) {
     (void)id; int w = 0, h = 0, x, y; appui_content(win, &x, &y, &w, &h);
-    if (py >= 14 && py < 40 && px >= w - 200 && px < w - 20) { wifi_page = px >= w - 110; if (wifi_page) aurora_wifi_refresh(); return; }
+    if (py >= 14 && py < 40 && px >= w - 320 && px < w - 20) {
+        bool was_bt = bluetooth_page;
+        bluetooth_page = px >= w - 120;
+        wifi_page = !bluetooth_page && px >= w - 220;
+        if (was_bt && !bluetooth_page) aurora_bt_leave();
+        if (bluetooth_page && !was_bt) aurora_bt_open(now_ms());
+        if (wifi_page) aurora_wifi_refresh();
+        return;
+    }
+    if (bluetooth_page) { aurora_bt_click(px, py); return; }
     if (wifi_page) { aurora_wifi_click(px, py); aurora_wifi_refresh(); return; }
     for (int i = 0; i < TOGGLES; i++) if (py >= toggle_y[i] && py < toggle_y[i] + 22 && px >= w - 70 && px < w - 30) {
         if (i == 0) conf.dhcp = !conf.dhcp; else if (i == 1) conf.slaac = !conf.slaac; else conf.firewall = !conf.firewall;
@@ -473,6 +490,7 @@ static void click(int id, int px, int py) {
 }
 static void key(int id, char k) {
     (void)id;
+    if (bluetooth_page) { aurora_bt_key(k); return; }
     if (wifi_page) { aurora_wifi_key(k); return; }
     if (k == '\t') { focus = (focus + 1) % FIELDS; return; }
     if (focus < 0) return;
@@ -487,4 +505,11 @@ int aurora_network_open(void) {
     if (win >= 0) window_set_on_click(win, click);
     return win;
 }
-bool aurora_network_tick(void) { if (win < 0 || now_ms() - refreshed_ms < 3000) return false; refresh(); if (wifi_page) aurora_wifi_refresh(); return true; }
+bool aurora_network_tick(void) {
+    if (win < 0) return false;
+    if (bluetooth_page) return aurora_bt_tick(now_ms());
+    if (now_ms() - refreshed_ms < 3000) return false;
+    refresh();
+    if (wifi_page) aurora_wifi_refresh();
+    return true;
+}
