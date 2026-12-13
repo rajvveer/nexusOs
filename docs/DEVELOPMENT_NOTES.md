@@ -183,6 +183,84 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   or one boot with `fsck.mode=force`), pkg2's patched winewayland.so (`winewayland_build.py install`), fcitx5 optional
   (`ime_install.py`, 55 MiB).
 
+## Windows games: sound, input, controllers, timing (games round, io, 2026-11-19)
+
+What a Windows game touches beside the picture, under Wine 10.0 on Aurora, for 64- and 32-bit programs. Everything is
+proven on own Windows test programs (`tests/wine/wi*.c`: GDI/console only, built with zig for x86_64 and x86).
+- **Install** (a FAT32 desktop disk with Wine): `python -I arch/x86_64/gameio_install.py build`, then `... install DISK`
+  (`status`, `uninstall`, `--only sdl,wineinf,winealsa`; pins in `gameio-lock.json`, record `/nexus/gameio-installed.json`;
+  1.4 MiB): **libSDL2-2.0.so.0** (SDL 2.32.10 built from the pinned source with zig: joystick/game controller/haptic on
+  evdev, NEEDED libc + libm; Wine's winebus.so reads every controller through it), **winealsa.so** (Wine's ALSA driver
+  from the pinned Wine source + `PATCH_ALSA`: at most 60 ms queued in the kernel, `NEXUS_WINE_AUDIO_MS=N` changes it;
+  Debian's file kept as `.debian`), **wine.inf** (Debian's + `winebus DisableHidraw=1`: Wine wants DualShock 4 /
+  DualSense pads through /dev/hidraw*, which NexusOS has not; the first Wine start afterwards refreshes an existing
+  prefix, about a minute). The input patches for Wine's Wayland driver are `arch/x86_64/winewayland_io.py`
+  (`PATCH_IO`, applied by `winewayland_build.py` after its own `PATCH`): `winewayland_build.py build` + `install DISK`.
+- **Mouse capture in the launcher** (`arch/x86_64/launcher_input.py`, used by `build.py desktop|chrome`): QEMU's seamless
+  pointer is an absolute USB tablet, so relative motion stopped at the window edge. The tablet is no longer bound to
+  the display (`usb-tablet,bus=xhci.0`: a bound device always wins QEMU's routing; usb-mouse has no `display=`), the
+  relative device is the PS/2 mouse of q35, and a thread follows the serial log: Aurora's `AURORA CONSTRAINT lock on|off`
+  makes it send HMP `mouse_set N` through QMP (a named pipe with a new random name per start, never a TCP port: QMP can run host commands and a web
+  page could reach a local port; the thread opens the pipe again after an error and gives the tablet back when the
+  launcher ends; state re-asserted twice a second). While a program
+  holds a pointer lock QEMU's active mouse is relative: the user clicks once in the QEMU window (QEMU grabs the host
+  mouse; Aurora shows a notice - kernel option `nexus.pointer=switch` tells it the switch exists), Ctrl+Alt+G releases;
+  when the lock ends the tablet is back by itself. Without the switch Aurora still turns tablet motion into relative
+  motion (as before: it stops at the window edge).
+- **Wine driver** (`PATCH_IO`): a `SetCursorPos` entry - a program that moves its hidden cursor itself (re-centring
+  mouselook without ClipCursor) or has raw mouse input registered with a hidden cursor gets the pointer lock too, and
+  the position is passed on as the lock's cursor hint (no jump at unlock); the Win32 foreground window follows the
+  Wayland keyboard (leave: the desktop window becomes foreground when the keyboard left the process, as winex11 does;
+  a stale enter request is dropped; a key press re-claims the foreground from another process). Before, two Wine
+  programs switched with Alt+Tab could end with the keyboard on one and the Win32 foreground on the other.
+- **Aurora** (`desktop.c`): *game keys* - a focused window that holds the pointer lock, or is fullscreen and belongs to a Wine program
+  (`wine_window()`: a fullscreen browser or video player keeps Aurora's keys, above all Alt+F4), gets the Super
+  key alone, F4, Ctrl+Space, Ctrl+Alt+T/C and Alt+F4 itself; Aurora keeps Alt+Tab, every Super+key combination
+  (Super+D shows the desktop and ends the lock: the way out; Super+Esc is the secure attention key) and the power
+  keys. `aurora_host_activate` raises the window before `refresh_scene()` (the previously active window got an
+  enter+leave for an instant). `WINEDEBUG=-all` is the default for programs started from the desktop (a set value
+  stays): Wine's fixme/err lines went to the console, one serial-port exit per character.
+- **Kernel**: `/dev` folders have a modification time that follows hot-plugged nodes and inotify watches on them get
+  IN_CREATE/IN_DELETE (`hwnode.c folder_changed`, `inotify_device_event`, `device_stat`): SDL without udev rescans
+  /dev/input when its time changes - it was always 0, so no controller was ever found. CLOCK_*_COARSE step in 4 ms
+  like a HZ=250 Linux (`COARSE_CLOCK_NS`, kernel.c + vdso.c): with a 1 ms resolution Wine reads its time from
+  CLOCK_REALTIME_COARSE and `Sleep()` returned up to 1 ms early (Sleep(1) as short as 0.02 ms). kernel.bin unchanged
+  (2,768,896 bytes).
+- **Controllers**: XInput (xinput1_4, 1_3, 9_1_0, 1_2, 1_1, uap), DirectInput8 and Windows.Gaming.Input for Xbox 360 /
+  Xbox One pads; DirectInput for the DualShock 4, generic HID pads and joysticks (not XInput devices on Windows
+  either); rumble through XInput and WGI (FF_RUMBLE with the magnitudes), DirectInput force feedback on devices with
+  real force feedback (FF_CONSTANT ...); pads that only rumble have no DirectInput force feedback (as on Windows);
+  hot-plug while a program runs.
+- **Sound**: every API worked before (the kernel mixes 8 streams per card, so several programs and several WASAPI
+  streams play at once; winealsa opens ALSA's `default`, i.e. the card Settings > Sound chose); what changed is the
+  latency. The PCM gives every client at least 8192 frames (171 ms) and Wine's driver filled that: from the API call to
+  QEMU's audio output it took 223 ms (DirectSound) / 213 ms (XAudio2); with the bounded queue 93 / 94 ms, WASAPI
+  event-driven 90 ms (medians of 14 bursts, AC'97, `--suite latency`; the capture file grows in 4 KiB steps: +-21 ms).
+  Wine 10.0 has no event-driven exclusive mode (AUDCLNT_E_DEVICE_IN_USE, an upstream FIXME); polled exclusive mode
+  works. Aurora has no output volume setting; per-stream volume is Wine's own.
+- **Timing, measured** (QEMU/WHPX, 4 vCPUs; `witime.exe`, `gameio_timer_user.c`): QueryPerformanceCounter 10 MHz,
+  monotonic; event wake-up p50 0.08 ms; kernel timed waits (select, poll, nanosleep, futex, epoll, timerfd) are never
+  early and on average 0.5 ms late: QEMU's own local APIC (`kernel-irqchip=off`) delivers timer interrupts 0.6 ms late
+  on average on a Windows host. `set NEXUS_WHPX_APIC=1` before `build.py desktop` uses the hypervisor's APIC
+  (`kernel-irqchip=on`): 0.01 ms late, a 1 ms wait takes 1.04 ms (median). Opt-in: the regression suite runs on the
+  default.
+- **Tests** (a prepared disk is only read: files and guest writes go into a qcow2 overlay): `tests/test_wine_io.py`
+  (`--suite sound,time,ktime,latency`: captured audio fitted with every expected sine, 3D left/right, four processes,
+  busy CPUs; timers; latency from the API call to QEMU's audio output by wall clock), `tests/test_wine_io_input.py`
+  (127 checks: free pointer, buttons, wheel, mouselook by ClipCursor / raw input / DirectInput / re-centring with
+  exact sums over 3000 px, unlock, keys held, game keys, Alt+Tab, Super+D, exit while locked; runs the launcher's
+  pointer switch against the VM), `tests/test_wine_io_pad.py` (uinput pads made by `gameio_pad_user.c` that play every
+  control: mapping per API, rumble, hot-plug, the kernel facts SDL needs via `gameio_probe_user.c`; `--vpad`),
+  `tests/test_wine_io_launcher.py` (the machine build.py builds, without a game: desktop, Chrome session, no switch
+  thread - QEMU's active mouse is the absolute tablet for the whole session; `--gpu` differs in video/display only),
+  `tests/wine_io_vm.py` (VM, analysis). `tests/test_aurora_launch.py` knows the unbound tablet. Lists in options may
+  use `+` for `,` (cmd.exe splits batch arguments at commas).
+- **Limits**: the last step of mouse capture - QEMU's SDL window grabbing the real mouse after the click - cannot be
+  tested without the user's hand (everything up to QEMU's active mouse being the relative device is); no hidraw
+  (Sony pads work through SDL's evdev mapping: no gyro, touchpad or light bar); real controllers were never attached
+  (QEMU has none: uinput pads and the kernel's vpad); the side buttons exist only on the relative device (QEMU's
+  tablet has three buttons); a game that needs sub-millisecond sleeps gets 1.5 ms on the default launcher.
+
 ## Wave 2 merge (integ2, 2026-11-06): eight worktrees in one tree
 
 The eight wave-2 worktrees (kabi, sec2, power2, net2, hw2 + bt, stor2, pkg2, desk2 + xwm) were 3-way merged against the
