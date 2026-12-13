@@ -10,7 +10,7 @@ This rebuilds Aurora in the normal build directory. The launcher stages the new 
 
 A prepared desktop SDK, Zig, Python, QEMU, qemu-img and the built kernel are required. Use `build.bat x64 build` to rebuild the kernel separately with the VM stopped. The preview uses the current kernel image. Use `--disk PATH` to choose another raw FAT32 desktop. The preview does not stage ext4 desktops.
 
-See [Docker and WebDAV](DESKTOP_SERVICES.md) for paired container sessions and native cloud transfers. Use `--rar` to stage the [archive runtime](RAR.md). See [multitouch](AURORA_GESTURES.md) for supported USB report formats and gestures.
+See [cloud and phone transfers](CLOUD.md), [native Linux programs and Docker storage](NATIVE_TOOLS.md) and [Docker and WebDAV](DESKTOP_SERVICES.md) for paired container sessions and native cloud transfers. Use `--rar` to stage the [archive runtime](RAR.md). See [multitouch](AURORA_GESTURES.md) for supported USB report formats and gestures.
 
 For persistent files and pre-boot recovery, use [Nexus Home workspaces](WORKSPACES.md). You can also start a temporary session with `--open notes` or `--open photos`.
 
@@ -44,7 +44,7 @@ Graphics options are `cpu` (default), `virgl` and `venus`. Venus requires a conf
 | Recover a file | Delete and confirm, then Ctrl+B in the original folder. Enter restores the selected item. Backspace returns. Existing names are preserved. |
 | Search | Ctrl+F searches names. Ctrl+G searches text in the current directory, up to 256 KiB per file and 16 MiB total. Both searches examine up to 8,192 entries. Esc clears. |
 | Extract | Ctrl+E or open a ZIP or RAR archive. Stored and DEFLATE ZIP are supported with zlib. RAR requires libarchive.so.13. Extraction requires a new destination, with limits of 4,096 entries and 512 MiB. |
-| Inspect or launch | Info shows type, size and mode. Opening a detected executable x86-64 ELF with execute permission prepares its path in Terminal. Review and press Enter to run, or Esc to cancel. Header detection cannot establish binary compatibility. |
+| Inspect or launch | Info shows type, size and mode. Opening a detected executable x86-64 ELF with execute permission prepares its path in Terminal. Review and press Enter to run, or Esc to cancel. For detected x86-64 type 2 AppImages, Files proposes [extract-and-run](https://docs.appimage.org/user-guide/troubleshooting/fuse.html) in Terminal. This depends on the bundled runtime and enough guest temporary space. Mach-O detection reports an unsupported macOS program. Header detection cannot establish binary compatibility. |
 
 The interactive terminal supports ASCII and a subset of VT controls. It uses Bash or sh if installed. In the native runner, `isolate PROGRAM [ARGS]` creates user, network and System V IPC namespaces for a non-root command, maps the caller's IDs and drops capabilities. In Bash use `/bin/aurora-app isolate PROGRAM [ARGS]`. The network namespace is loopback-only. Filesystems, process IDs, local sockets, environment and inherited descriptors are shared. This is for trusted development tools. Use the paired Docker VM for container images.
 

@@ -133,7 +133,8 @@ static void files_open(void){
             if (dot && dot!=file_input) *dot=0;
             return;
         }
-        if (kind==FILE_NATIVE) {
+        if (kind==FILE_MACH) {strcpy(message,"Mach-O program. macOS apps cannot run on NexusOS.");return;}
+        if (kind==FILE_NATIVE || kind==FILE_APPIMAGE) {
             if (access(full,X_OK)) {strcpy(message,"This program has no execute permission.");return;}
             if (child_open("/bin/aurora-app","runfile",full)) strcpy(message,"Review the command in Terminal before running.");
         } else if (kind==FILE_ELF) strcpy(message,"Expected an x86-64 ELF executable with an entry point.");
@@ -201,7 +202,7 @@ static void terminal_run(void){
     char copy[sizeof(command)],*args[128];strcpy(copy,command);int argc=arguments(copy,args,128);
     if(argc<0){error("Parse command");return;}command[0]=0;command_len=0;if(!argc)return;
     if(!strcmp(args[0],"shell")&&argc==1){tty_start(0);return;}
-    if(!strcmp(args[0],"help")){const char *help="pwd, cd [dir], ls [dir], cat FILE, echo TEXT, clear; or an executable path.\ncloud push|pull LOCAL_FILE REMOTE_NAME uses an HTTPS WebDAV folder.\nisolate PROGRAM starts a command with private network and SysV IPC. Files stay shared.\nType shell for an interactive PTY with pipes, redirection and shell expansion. Type exit to return.\nCtrl+C interrupts the child; Ctrl+D closes its input.\n";append_output(help,strlen(help));return;}
+    if(!strcmp(args[0],"help")){const char *help="pwd, cd [dir], ls [dir], cat FILE, echo TEXT, clear; or an executable path.\ncloud help shows file transfers and provider setup. Open Shell for nexus-cloud.\nisolate PROGRAM uses private network and IPC. Files stay shared.\nUse nexus-run /bin/busybox sh in Open Shell with the BusyBox root installed.\nType shell for an interactive PTY with pipes, redirection and shell expansion. Type exit to return.\nCtrl+C interrupts the child; Ctrl+D closes its input.\n";append_output(help,strlen(help));return;}
     if(!strcmp(args[0],"clear")){output_len=0;output[0]=0;return;}
     if(!strcmp(args[0],"cd")){if(argc>2){strcpy(message,"Usage: cd [directory]");return;}if(chdir(argc==2?args[1]:getenv("HOME")&&getenv("HOME")[0]=='/'?getenv("HOME"):"/home/nexus"))error("cd");else{char cwd[PATH_MAX];if(getcwd(cwd,sizeof(cwd)))snprintf(message,sizeof(message),"Folder: %.220s",cwd);}return;}
     int in[2],out[2];if(pipe2(in,O_CLOEXEC)){error("Create input channel");return;}if(pipe2(out,O_CLOEXEC)){close(in[0]);close(in[1]);error("Create output channel");return;}
@@ -254,12 +255,16 @@ int aurora_extra_open(const char *name,const char *requested){
     if(!strcmp(name,"terminal")||!strcmp(name,"shell")||!strcmp(name,"runfile")){
         tool=TERMINAL;
         if(!strcmp(name,"runfile")){
-            if(file_command(command,sizeof(command),requested))return -1;
+            struct stat st;
+            if(!requested || lstat(requested,&st) || !S_ISREG(st.st_mode))return -1;
+            enum file_type kind=file_type_of(requested,&st);
+            if((kind!=FILE_NATIVE && kind!=FILE_APPIMAGE) || access(requested,X_OK))return -1;
+            if(launch_command(command,sizeof(command),requested,kind))return -1;
             command_len=strlen(command);
             char dir[PATH_MAX];strcpy(dir,requested);
             char *p=strrchr(dir,'/');p[p==dir?1:0]=0;
             if(chdir(dir))return -1;
-            strcpy(message,"Check the path. Enter runs the program. Esc cancels.");
+            strcpy(message,kind==FILE_APPIMAGE?"AppImage. Enter extracts and runs this file. Esc cancels.":"Check the path. Enter runs the program. Esc cancels.");
         }else if(chdir(requested?requested:home_dir()))error("Open working folder");
         else strcpy(message,"Ready. Commands run as native processes.");
         signal(SIGPIPE,SIG_IGN);

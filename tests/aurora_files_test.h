@@ -8,6 +8,9 @@ static void file_tests(const char *folder) {
     assert(!mkdir(sub,0700));
     unsigned char elf[64]={127,'E','L','F',2,1,1,[16]=3,[18]=62,[24]=1,[52]=64};
     assert(file_header(elf,sizeof(elf))==FILE_NATIVE);
+    elf[8]='A';elf[9]='I';elf[10]=2;
+    assert(file_header(elf,sizeof(elf))==FILE_APPIMAGE);
+    assert(file_header((const unsigned char *)"\xcf\xfa\xed\xfe\x07\x00\x00\x01",8)==FILE_MACH);
     elf[18]=3;assert(file_header(elf,sizeof(elf))==FILE_ELF);
     assert(file_header((const unsigned char *)"PK\003\004",4)==FILE_ZIP);
     assert(file_header((const unsigned char *)"MZ",2)==FILE_WIN);
@@ -16,6 +19,9 @@ static void file_tests(const char *folder) {
     assert(arguments(line,av,3)==1 && !strcmp(av[0],literal));
     assert(file_command(line,sizeof(line),"/path\nfile")<0);
     assert(file_command(line,5,literal)<0);
+    assert(!launch_command(line,sizeof(line),literal,FILE_APPIMAGE));
+    assert(arguments(line,av,3)==2 && !strcmp(av[0],literal) && !strcmp(av[1],"--appimage-extract-and-run"));
+    assert(launch_command(line,20,literal,FILE_APPIMAGE)<0);
     int fd=open(src,O_CREAT|O_EXCL|O_WRONLY,0600);
     char buf[8192]; memset(buf,'a',sizeof(buf));buf[8191]='B';
     assert(fd>=0 && !af_write(fd,buf,sizeof(buf)) && !af_write(fd,"Cd!",3) && !fsync(fd) && !close(fd));

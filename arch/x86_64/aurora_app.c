@@ -278,6 +278,10 @@ int main(int argc,char **argv){
     char app_id[80];snprintf(app_id,sizeof(app_id),"nexus.%s",app);xdg_toplevel_set_app_id(top,app_id);xdg_toplevel_set_min_size(top,width,height);wl_surface_commit(surface);
     printf("[64] AURORA APP OPEN app=%s pid=%ld\n",app,(long)getpid());fflush(stdout);uint64_t animation=0;
     unsigned animation_interval=!strcmp(app,"calendar")?1000:!strcmp(app,"calculator")?500:0;
+    /* Wayland and key repeat still wake the client immediately. Static windows
+     * only need an idle tick for accessibility or the next Home sample. */
+    bool quiet=!strcmp(app,"home")||!strcmp(app,"photos")||!strcmp(app,"notes")||
+               !strcmp(app,"help")||!strcmp(app,"about");
     int status=0;
     while(!closed){
         if(wl_display_dispatch_pending(display)<0){status=3;break;}uint64_t now=milliseconds();system_ticks=(uint32_t)(now*1193182/65536000);
@@ -285,7 +289,13 @@ int main(int argc,char **argv){
         if(aurora_extra_tick()||aurora_network_tick())redraw=true;if(!strcmp(app,"settings")&&aurora_settings_tick())redraw=true;if(!strcmp(app,"notifications")&&aurora_notifications_tick())redraw=true;if(!strcmp(app,"clipboard")&&aurora_clipboard_tick())redraw=true;if(!strcmp(app,"authenticate")&&aurora_authdialog_tick())redraw=true;if(aurora_a11y_tick())redraw=true;
         if(animation_interval&&now-animation>=animation_interval){animation=now;redraw=true;}paint();
         if(wl_display_flush(display)<0&&errno!=EAGAIN){status=3;break;}
-        struct pollfd fd={wl_display_get_fd(display),POLLIN,0};int ready=poll(&fd,1,50);
+        int delay=quiet&&!busy&&!redraw?500:50;
+        if(repeat_at){
+            uint64_t at=milliseconds();
+            if(at>=repeat_at)delay=0;
+            else if(repeat_at-at<(uint64_t)delay)delay=(int)(repeat_at-at);
+        }
+        struct pollfd fd={wl_display_get_fd(display),POLLIN,0};int ready=poll(&fd,1,delay);
         if(ready<0&&errno!=EINTR){status=3;break;}if(ready>0&&fd.revents&&wl_display_dispatch(display)<0){status=3;break;}
     }
     aurora_extra_cleanup();aurora_canvas(NULL,0,0);if(viewport)wp_viewport_destroy(viewport);if(fractional)wp_fractional_scale_v1_destroy(fractional);xdg_toplevel_destroy(top);xdg_surface_destroy(xdg);wl_surface_destroy(surface);wl_display_flush(display);wl_display_disconnect(display);

@@ -3,6 +3,9 @@
  * ============================================================================ */
 
 #include "spotlight.h"
+#ifdef NEXUS_AURORA
+#include "task_search.h"
+#endif
 #include "macui.h"
 #include "framebuffer.h"
 #include "string.h"
@@ -75,6 +78,15 @@ static void refilter(void) {
         for (int i = 0; i < NSYS && nres < SP_MAX_ROWS; i++)
             if (score(SYSTEM[i].name, query) == pass) results[nres++] = SYSTEM[i];
     }
+#ifdef NEXUS_AURORA
+    if(!nres){
+        const char *suggestion=task_suggestion(query);
+        for(int i=0;suggestion && i<count;i++)if(!strcmp(suggestion,apps[i].name)){
+            results[nres++]=(entry_t){apps[i].name,apps[i].action,apps[i].icon,"Suggested"};
+            break;
+        }
+    }
+#endif
     if (sel >= nres) sel = nres ? nres - 1 : 0;
 }
 

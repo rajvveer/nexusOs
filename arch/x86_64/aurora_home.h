@@ -174,7 +174,7 @@ static void home_draw(int id,int a,int b,int c,int d){
             ui_rrect(l+14,t+46,fill<3?3:fill,7,3,v>920?0xffac77:i==0?0x8bbaff:i==1?0xb69aff:0x60d9c1,255);
         }
     }
-    const char *tips[]={"Ctrl+Space opens search. Type an app name and press Enter.",
+    const char *tips[]={"Ctrl+Space finds apps by task. Try 'pair bluetooth' or 'ram kitni hai'.",
         "F3 shows all workspaces. Super+1 to Super+4 switches desktops.",
         "In Files, Ctrl+L opens a folder by path. Ctrl+B shows this folder's Trash.",
         "Press Ctrl+Alt+T for Terminal. Type shell for an interactive session."};
