@@ -169,6 +169,9 @@ static int cloud_help(int status) {
           "                              Import photos from a phone or PC\n"
           "cloud send-note|receive-note LOCAL.txt ACCOUNT:folder/NAME.txt\n"
           "                              Exchange a text file up to 64 KiB\n"
+          "cloud sync start LOCAL_DIR ACCOUNT:folder [SECONDS] [--login]\n"
+          "                              Two-way scheduled copies with version history\n"
+          "cloud sync start|status|stop  Reuse the saved job, inspect it or disable it\n"
           "cloud check LOCAL_DIR ACCOUNT:folder\n"
           "                              Compare contents in both locations by reading files\n"
           "cloud push|pull LOCAL_FILE REMOTE_NAME\n"
@@ -309,8 +312,11 @@ static int cloud_folder(int argc,char **argv) {
     return 127;
 }
 
+#include "aurora_cloud_sync.h"
+
 static inline int cloud_main(int argc,char **argv) {
     if (!argc || !strcmp(argv[0],"help")) return cloud_help(0);
+    if (!strcmp(argv[0],"sync")) return cloud_sync_command(argc-1,argv+1);
     if (strcmp(argv[0],"push") && strcmp(argv[0],"pull")) return cloud_folder(argc,argv);
     if (argc!=3) return cloud_help(2);
     const char *user=getenv("NEXUS_DAV_USER");

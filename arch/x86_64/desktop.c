@@ -3208,6 +3208,19 @@ int main(int argc,char** argv) {
     if(argc>1&&!strcmp(argv[1],"--aurora")){aurora_mode=true;for(int i=1;i<argc;i++)argv[i]=argv[i+1];argc--;}
     if(argc>1&&!strcmp(argv[1],"--stats")){stats_enabled=true;for(int i=1;i<argc;i++)argv[i]=argv[i+1];argc--;}
     if(setup()){perror("Nexus desktop setup");return 1;}fb_mark_dirty_all();paint();puts("[64] DESKTOP READY");fflush(stdout);
+    /* Only resume the desktop owner's explicit login job, in the owner's user context. */
+    if(aurora_mode && getuid()!=0 && getuid()==geteuid() && !access("/usr/bin/rclone",X_OK)){
+        const char* home=getenv("HOME");
+        char marker[1024];
+        if(home && *home=='/'){
+            int len=snprintf(marker,sizeof(marker),"%s/.nexus-cloud/login",home);
+            if(len>0 && (size_t)len<sizeof(marker) && !access(marker,F_OK)){
+                pid_t worker=fork();
+                if(worker==0){execl("/bin/aurora-app","aurora-app","cloud","sync","resume",(char*)NULL);_exit(127);}
+                if(worker<0)perror("Cloud sync login");
+            }
+        }
+    }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:shell_message); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
     if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}

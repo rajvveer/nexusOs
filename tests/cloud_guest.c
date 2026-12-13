@@ -4,6 +4,8 @@
 #include <assert.h>
 #include <sys/wait.h>
 #include <signal.h>
+#define TEST_CLOUD_SYNC
+#include <dirent.h>
 #include "../arch/x86_64/aurora_cloud.h"
 
 #ifdef TEST_FOLDERS
@@ -17,6 +19,91 @@ static int cloud_command(char **args) {
     return WEXITSTATUS(status);
 }
 #define TEST_CLOUD(...) cloud_command((char *[]){__VA_ARGS__,NULL})
+
+#define SYNC_HOME "/home/nexus"
+#define SYNC_LOCAL SYNC_HOME "/Shared folder"
+#define SYNC_REMOTE "/tmp/remote/autotest"
+#define SYNC_STATE SYNC_HOME "/.nexus-cloud"
+static void put_text(const char *name,const char *data) {
+    FILE *f=fopen(name,"w");
+    assert(f && fputs(data,f)>=0 && !fclose(f));
+}
+static void expect_text(const char *path,const char *expected) {
+    for (int i=0;i<120;i++) {
+        char data[256]={0};
+        FILE *f=fopen(path,"r");
+        if (f) {
+            size_t n=fread(data,1,sizeof(data)-1,f);
+            fclose(f);
+            if (n && strstr(data,expected)) return;
+        }
+        usleep(100000);
+    }
+    fprintf(stderr,"SYNC timed out on %s\n",path);
+    assert(0);
+}
+
+static void expect_version(const char *root,const char *name,const char *expected) {
+    DIR *dir=opendir(root);
+    assert(dir);
+    struct dirent *ent;
+    while ((ent=readdir(dir))) {
+        if (ent->d_name[0]=='.') continue;
+        char path[PATH_MAX];
+        assert(snprintf(path,sizeof(path),"%s/%s/%s",root,ent->d_name,name)<(int)sizeof(path));
+        if (!access(path,F_OK)) {
+            closedir(dir);
+            expect_text(path,expected);
+            return;
+        }
+    }
+    closedir(dir);
+    assert(0);
+}
+static void test_sync(void) {
+    puts("[64] SYNC test ready");
+    assert(!mkdir(SYNC_LOCAL,0700) && !mkdir(SYNC_REMOTE,0700));
+    put_text(SYNC_LOCAL "/left","local data");
+    put_text(SYNC_LOCAL "/.secret","private");
+    assert(!mkdir(SYNC_LOCAL "/.hidden",0700));
+    put_text(SYNC_LOCAL "/.hidden/note","private");
+    put_text(SYNC_REMOTE "/right","remote data");
+    assert(!TEST_CLOUD("sync","resume"));
+    assert(TEST_CLOUD("sync","start",SYNC_HOME,"fixture:autotest","1")==2);
+    assert(TEST_CLOUD("sync","start",SYNC_LOCAL,"fixture:","1")==2);
+    assert(!TEST_CLOUD("sync","start",SYNC_LOCAL,"fixture:autotest","1","--login"));
+    assert(TEST_CLOUD("sync","start")==1);
+    assert(!TEST_CLOUD("sync","status"));
+    expect_text(SYNC_STATE "/result","cycles=1 errors=0");
+    expect_text(SYNC_LOCAL "/right","remote data");
+    expect_text(SYNC_REMOTE "/left","local data");
+    assert(access(SYNC_REMOTE "/.secret",F_OK)<0 && access(SYNC_REMOTE "/.hidden/note",F_OK)<0);
+    sleep(1);
+    put_text(SYNC_LOCAL "/left","revised on guest");
+    put_text(SYNC_REMOTE "/right","revised on remote");
+    expect_text(SYNC_REMOTE "/left","revised on guest");
+    expect_text(SYNC_LOCAL "/right","revised on remote");
+    expect_version(SYNC_REMOTE ".nexus-versions","left","local data");
+    expect_version(SYNC_LOCAL ".nexus-versions","right","remote data");
+    assert(!unlink(SYNC_LOCAL "/left"));
+    expect_text(SYNC_LOCAL "/left","revised on guest");
+    assert(!TEST_CLOUD("sync","status"));
+    assert(!TEST_CLOUD("sync","stop"));
+    assert(access(SYNC_STATE "/login",F_OK)<0 && access(SYNC_STATE "/active",F_OK)<0);
+    assert(!TEST_CLOUD("sync","resume"));
+    assert(access(SYNC_STATE "/active",F_OK)<0);
+    assert(!TEST_CLOUD("sync","start"));
+    assert(!TEST_CLOUD("sync","stop"));
+    /* Simulate a saved login preference surviving a cold boot. */
+    put_text(SYNC_STATE "/login","1\n");
+    assert(!TEST_CLOUD("sync","resume"));
+    expect_text(SYNC_STATE "/result","cycles=1 errors=0");
+    assert(!TEST_CLOUD("sync","stop"));
+    assert(!TEST_CLOUD("sync","start",SYNC_LOCAL,"unknown:folder","1"));
+    expect_text(SYNC_STATE "/result","cycles=3 errors=3");
+    assert(!TEST_CLOUD("sync","stop"));
+    puts("[64] NEXUS SYNC PASS");
+}
 
 static void test_folders(void) {
     assert(!cloud_remote(":local:/tmp") && !cloud_remote("one:../escape") &&
@@ -32,6 +119,8 @@ static void test_folders(void) {
     assert(!setenv("SSL_CERT_FILE","/ca.pem",1));
     assert(!mkdir("/tmp/source",0700) && !mkdir("/tmp/source/nested",0700));
     assert(!rename("/tmp/data","/tmp/source/nested/file #1.bin"));
+    assert(!mkdir("/tmp/remote",0700));
+    test_sync();
     assert(!TEST_CLOUD("accounts"));
     for (int i=0;i<4;i++) {
         const char *backend[]={"drive","onedrive","dropbox","sftp"};

@@ -185,7 +185,7 @@ def run(work, docker, pair=None, plugins=False, folders=False):
             for dest, source in {**files, 'sbin/init': init, 'ca.pem': work / 'ca.pem'}.items():
                 fs.put_file(str(source), '/' + dest, mode=0o644 if dest.endswith('.pem') else 0o755)
             fs.ensure_dir(['tmp'], mode=0o1777)
-            fs.ensure_dir(['home','nexus'])
+            fs.ensure_dir(['home','nexus'], uid=1000, gid=1000)
         finally:
             fs.close()
         cmd = [build.QEMU, *build.desktop_cpu_options(), '-m', '1536', '-smp', '2',
@@ -199,11 +199,11 @@ def run(work, docker, pair=None, plugins=False, folders=False):
         finally:
             log = serial.read_text(errors='replace')
             print('\n'.join(line for line in log.splitlines() if any(key in line for key in
-                  ['DAV ', 'FOLDERS', 'HANDOFF', 'ERROR :', 'REMOTE', 'DOCKER', 'Docker version', 'Compose version', 'buildx', 'PLUGINS', 'Assertion', 'panic', 'FAULT'])))
+                  ['DAV ', 'SYNC ', 'Cloud sync', 'FOLDERS', 'HANDOFF', 'ERROR :', 'REMOTE', 'DOCKER', 'Docker version', 'Compose version', 'buildx', 'PLUGINS', 'Assertion', 'panic', 'FAULT'])))
         assert result.returncode == 33 and 'NEXUS DAV PASS' in log and 'KERNEL_FAULT' not in log
         assert server.payload == b'sample\0binary\n\0'
         if folders:
-            assert "NEXUS HANDOFF PASS" in log
+            assert "NEXUS HANDOFF PASS" in log and "NEXUS SYNC PASS" in log
             assert server.tree_file == server.payload and 'Attempt 1/3 failed' not in log
             assert "NEXUS FOLDERS PASS" in log and "fixture:" in log and "nested/" in log
         if docker:
