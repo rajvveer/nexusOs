@@ -226,7 +226,9 @@ static const struct wl_surface_listener surface_listener={.enter=surface_enter,.
 static const struct wl_registry_listener registry_listener={global,global_remove};
 bool settings_request(const char* request,char* reply,size_t size);   /* aurora_settings.c: the control socket */
 #include "aurora_isolate.h"
+#include "aurora_cloud.h"
 int main(int argc,char **argv){
+    if(argc>=2&&!strcmp(argv[1],"cloud"))return cloud_main(argc-2,argv+2);
     if(argc>=2&&!strcmp(argv[1],"isolate"))return isolate_run(argv+2);
     if(argc>=3&&!strcmp(argv[1],"ctl")){   /* aurora-app ctl COMMAND [ARGS]: one control-socket line (aurora_control.h), e.g. lock, prepare-sleep */
         char request[512]="",reply[8192];for(int i=2;i<argc;i++){if(strlen(request)+strlen(argv[i])+2>=sizeof(request))return 2;strcat(request,argv[i]);strcat(request,i+1<argc?" ":"\n");}

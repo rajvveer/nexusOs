@@ -220,7 +220,9 @@ static int arguments(char *line,char **argv,size_t max){
     }argv[n]=NULL;return (int)n;
 }
 #include "aurora_isolate.h"
+#include "aurora_cloud.h"
 static void builtin(int argc,char **argv){
+    if(!strcmp(argv[0],"cloud"))exit(cloud_main(argc-1,argv+1));
     if(!strcmp(argv[0],"isolate"))exit(isolate_run(argv+1));
     if(!strcmp(argv[0],"pwd")){char cwd[PATH_MAX];if(!getcwd(cwd,sizeof(cwd))){perror("pwd");exit(1);}puts(cwd);exit(0);}
     if(!strcmp(argv[0],"echo")){for(int i=1;i<argc;i++)printf("%s%s",i>1?" ":"",argv[i]);putchar('\n');exit(0);}
@@ -244,7 +246,7 @@ static void terminal_run(void){
     char copy[sizeof(command)],*args[128];strcpy(copy,command);int argc=arguments(copy,args,128);
     if(argc<0){error("Parse command");return;}command[0]=0;command_len=0;if(!argc)return;
     if(!strcmp(args[0],"shell")&&argc==1){tty_start(0);return;}
-    if(!strcmp(args[0],"help")){const char *help="pwd, cd [dir], ls [dir], cat FILE, echo TEXT, clear; or an executable path.\nisolate PROGRAM starts a command with private network and SysV IPC. Files stay shared.\nType shell for an interactive PTY with pipes, redirection and shell expansion. Type exit to return.\nCtrl+C interrupts the child; Ctrl+D closes its input.\n";append_output(help,strlen(help));return;}
+    if(!strcmp(args[0],"help")){const char *help="pwd, cd [dir], ls [dir], cat FILE, echo TEXT, clear; or an executable path.\ncloud push|pull LOCAL_FILE REMOTE_NAME uses an HTTPS WebDAV folder.\nisolate PROGRAM starts a command with private network and SysV IPC. Files stay shared.\nType shell for an interactive PTY with pipes, redirection and shell expansion. Type exit to return.\nCtrl+C interrupts the child; Ctrl+D closes its input.\n";append_output(help,strlen(help));return;}
     if(!strcmp(args[0],"clear")){output_len=0;output[0]=0;return;}
     if(!strcmp(args[0],"cd")){if(argc>2){strcpy(message,"Usage: cd [directory]");return;}if(chdir(argc==2?args[1]:getenv("HOME")&&getenv("HOME")[0]=='/'?getenv("HOME"):"/home/nexus"))error("cd");else{char cwd[PATH_MAX];if(getcwd(cwd,sizeof(cwd)))snprintf(message,sizeof(message),"Folder: %.220s",cwd);}return;}
     int in[2],out[2];if(pipe2(in,O_CLOEXEC)){error("Create input channel");return;}if(pipe2(out,O_CLOEXEC)){close(in[0]);close(in[1]);error("Create output channel");return;}
