@@ -15,7 +15,7 @@ are access points.
     ignored (UNPROT_DEAUTHENTICATE), the link stays up
   - hostile: wrong WPA2 passphrase (4-way handshake fails, no connection), injected garbage (truncated/oversized/
     bogus management and data frames, unknown BSSIDs, bad CCMP), malformed nl80211 requests via iw; no fault
-Usage: test_x64_wifi.py [work dir] [cpus] [--serve]  (--serve: keep the guest for manual RPCs on 127.0.0.1:9128)
+Usage: test_x64_wifi.py [work dir] [cpus] [--connectivity-only] [--serve]  (--serve: keep the guest for manual RPCs on 127.0.0.1:9128)
 Ports: fixture 9126, QEMU 9127, QMP 4726 (net2's range)."""
 from pathlib import Path
 import importlib.util
@@ -270,6 +270,8 @@ def scenario(g, note):
     out = g.rpc('ARPING wlan0 192.168.78.2 192.168.78.1 3'); assert 'replies 0' not in out and out.endswith('from ' + AP2), out
     note('WPA3-SAE: SAE commit/confirm via NL80211_CMD_AUTHENTICATE, key_mgmt=SAE sae_group=%s pmf=%s mgmt_group_cipher=BIP (IGTK), ARP over it'
          % (st.get('sae_group'), st.get('pmf')))
+    if '--connectivity-only' in sys.argv:
+        return
     # spoofed unprotected deauth from AP2's address: ignored under PMF
     g.sim('tune wlan3 2462')
     marker = len(g.grep('/tmp/wpa.log', 'CTRL-EVENT-DISCONNECTED').splitlines())

@@ -4286,9 +4286,11 @@ void kernel64_main(void) {
         if (md || unlocked || lvm || verity) { have_disk = block_root_late(0) || disk_root_present(); void hibernate_resume_unlocked(void); hibernate_resume_unlocked(); kernel_pages = memory_used_pages(); } } }
     if (!have_disk) { have_disk = block_root_late(15000000000ULL) || disk_root_present(); kernel_pages = memory_used_pages(); } /* root on USB storage */
     diag_run(); kernel_pages = memory_used_pages(); /* diag: report (after a USB root appeared: NEXUSDIAG.TXT can reach the stick) */
+    if (!have_disk) { void btusb_firmware_unavailable(void); btusb_firmware_unavailable(); }
     if (have_disk) {
         bool mounted = fat32_init();
         check(mounted, disk_posix() ? "native ATA/ext4 root mount" : "native ATA/FAT32 mount");
+        { void btusb_firmware_init(void); btusb_firmware_init(); }
         native_nic_late_init(); /* NIC firmware from /lib/firmware (kept for resume: before the baseline) */
         kernel_pages = memory_used_pages(); /* the mounted volume's caches are permanent */
         void osinstall_check(void); osinstall_check(); kernel_pages = memory_used_pages(); /* USB system -> internal disk (osinstall.c) */

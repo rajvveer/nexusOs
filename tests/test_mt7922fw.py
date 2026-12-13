@@ -1,4 +1,4 @@
-"""MT7922 Wi-Fi and Bluetooth firmware parsing and simulated transfer (arch/x86_64/mt7922fw.c; not linked into the kernel) against synthetic and
+"""MT7922 Wi-Fi and Bluetooth firmware parsing and simulated transfer (mt7922fw.c and btusb.c) against synthetic and
 hostile images; with --firmware DIR also the pinned linux-firmware images (names, sizes and SHA-256 from the
 "inventory" of arch/x86_64/firmware-lock.json are checked first). End-to-end Wi-Fi/Bluetooth needs the hardware.
 
@@ -29,4 +29,11 @@ with tempfile.TemporaryDirectory(prefix='nexus-mt7922-') as directory:
     result = subprocess.run([str(executable), *extra], capture_output=True, text=True, timeout=60)
     print(result.stdout[-3000:], result.stderr[-3000:])
     assert result.returncode == 0 and 'MT7922 FIRMWARE LAYOUT TESTS PASSED' in result.stdout, result.returncode
+    if firmware:
+        usb = Path(directory) / 'rz616-usb.exe'
+        subprocess.run([str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'), 'cc', '-target', 'x86_64-windows-gnu',
+                        '-std=c11', '-O1', '-DNEXUS_NATIVE64=1', '-Wall', '-Wextra', '-Werror',
+                        '-fsanitize=undefined', '-fno-sanitize-recover=all', str(ROOT / 'tests/btusb_sim_test.c'),
+                        '-o', str(usb)], check=True)
+        subprocess.run([str(usb), extra[2]], check=True, timeout=60)
 print('PASS MT7922 firmware layout and simulated transfers' + (' (pinned images verified)' if firmware else ''))

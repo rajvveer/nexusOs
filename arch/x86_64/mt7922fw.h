@@ -37,6 +37,19 @@ struct mt7922_wifi_bus {
 int mt7922_wifi_load(const struct mt7922_wifi_bus* bus, const uint8_t* patch, uint64_t patch_size,
                      const uint8_t* ram, uint64_t ram_size);
 
+/* PCIe queue interface. submit consumes or copies the packet before returning.
+ * receive returns the full packet length and copies its first 36 bytes (RXD + MCU
+ * header). Both callbacks must respect the timeout in ms. One transfer at a time. */
+struct mt7922_pcie_bus {
+    void* context;
+    int (*submit)(void*, unsigned tx_ring, const uint8_t* packet, unsigned size, unsigned timeout_ms);
+    int (*receive)(void*, uint8_t header[36], unsigned timeout_ms);
+    int (*wait)(void*, enum mt7922_wifi_state state, unsigned timeout_ms);
+    uint64_t (*clock_ms)(void*);
+};
+int mt7922_wifi_pcie_load(const struct mt7922_pcie_bus* bus, const uint8_t* patch, uint64_t patch_size,
+                          const uint8_t* ram, uint64_t ram_size);
+
 /* HCI commands include opcode and parameter length, no H4 byte. The transport
  * matches the vendor response to the operation and returns the WMT flag for
  * patch requests or zero after successful function enable. */

@@ -227,3 +227,46 @@ int mt7922_bt_load(const struct mt7922_bt_bus* bus, uint32_t chip_id, uint32_t f
     const uint8_t enable = 1;
     return error ? error : checked(wmt(bus, WMT_ENABLE, 0, &enable, 1));
 }
+
+/* MT7922 PCIe uses the MT7921 queue layout. The MCU port queue encoded in the
+ * TXD is separate from the WFDMA ring index. FWDL packets carry no MCU TXD. */
+struct pcie_download { const struct mt7922_pcie_bus* bus; unsigned sequence; };
+static int pcie_wait(void* context, enum mt7922_wifi_state state, unsigned timeout) {
+    const struct mt7922_pcie_bus* bus = ((struct pcie_download*)context)->bus;
+    return bus->wait(bus->context, state, timeout);
+}
+static int pcie_mcu(void* context, uint8_t command, const uint8_t* payload, unsigned length) {
+    struct pcie_download* dl = context;
+    const struct mt7922_pcie_bus* bus = dl->bus;
+    dl->sequence = dl->sequence % 15 + 1;
+    if (command == MCU_SCATTER) return checked(bus->submit(bus->context, 16, payload, length, 2000));
+    uint8_t packet[64 + 12] = {0};
+    if (length > sizeof(packet) - 64) return MT7922_FW_BOUNDS;
+    encode32(packet, 0x41000000U | (64 + length)); /* MCU queue 0x20, command format 2 */
+    encode32(packet + 4, 0x80010000U); /* long format, command header */
+    packet[32] = (uint8_t)(32 + length);
+    packet[35] = 0x80; /* PQ ID */
+    packet[36] = command; packet[37] = 0xa0; packet[38] = 3; packet[39] = (uint8_t)dl->sequence;
+    for (unsigned i = 0; i < length; i++) packet[64 + i] = payload[i];
+    int error = checked(bus->submit(bus->context, 17, packet, length + 64, 2000));
+    if (error || command == MCU_POWER) return error;
+    uint64_t start = bus->clock_ms(bus->context);
+    for (unsigned i = 0; i < 256; i++) {
+        uint64_t elapsed = bus->clock_ms(bus->context) - start;
+        if (elapsed >= 2000) break;
+        uint8_t rx[36];
+        int n = bus->receive(bus->context, rx, 2000 - (unsigned)elapsed);
+        if (n < 0) return n;
+        if (n < 36) return MT7922_FW_RESPONSE;
+        if (rx[29] != dl->sequence) continue; /* stale response or asynchronous event */
+        return command == MCU_SEMAPHORE || command == MCU_FINISH ? rx[32] : 0;
+    }
+    return -110;
+}
+int mt7922_wifi_pcie_load(const struct mt7922_pcie_bus* bus, const uint8_t* patch, uint64_t patch_size,
+                          const uint8_t* ram, uint64_t ram_size) {
+    if (!bus || !bus->submit || !bus->receive || !bus->wait || !bus->clock_ms) return MT7922_FW_ARGUMENT;
+    struct pcie_download dl = {bus, 0};
+    const struct mt7922_wifi_bus adapter = {&dl, pcie_mcu, pcie_wait};
+    return mt7922_wifi_load(&adapter, patch, patch_size, ram, ram_size);
+}

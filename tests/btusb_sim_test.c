@@ -55,7 +55,53 @@ static struct usb_device dev;
 static uint8_t config[256]; static unsigned config_length;
 const uint8_t* usb_config(const struct usb_device* device, unsigned* length) { (void)device; *length = config_length; return config; }
 static uint8_t controls[64][300]; static unsigned control_length[64], control_count; static int control_fail;
+static const uint8_t* provided;
+static unsigned supplied_size, reg_reads, wmt_calls, polls, writes, enables;
+static uint64_t now;
+static uint8_t op;
+enum fault { OK, WRONG_CHIP, SHORT_REG, WRONG_OP, INVALID_LEN, SHORT_OUT, DISCONNECT, NO_EVENT, FAILED_ENABLE };
+static enum fault error;
+uint64_t native_clock_ns(void) { return now; }
+void usb_sleep(uint64_t ns) { now += ns; }
+void usb_log_number(const char* label, uint64_t value, bool hex) { (void)label; (void)value; (void)hex; }
+bool fat32_lookup(const char* path, fat32_file_t* file) {
+    if (!provided || strcmp(path, "/usr/lib/firmware/mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin")) return false;
+    *file = (fat32_file_t){.size = supplied_size}; return true;
+}
+int32_t fat32_read_file(fat32_file_t* file, uint64_t offset, uint64_t count, void* data) {
+    assert(!offset && count == file->size && count == supplied_size);
+    memcpy(data, provided, count); return (int32_t)count;
+}
+static int rz_control(uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint8_t* data, uint16_t len) {
+    assert(!registered && !dev.gone);
+    if (type == 0xc0 && request == 0x63) {
+        assert(len == 4); reg_reads++;
+        if (value == 0x7001 && index == 0x200) bt_put32(data, error == WRONG_CHIP ? 0x7925 : 0x7922);
+        else { assert(value == 0x8002 && index == 0x1004); bt_put32(data, 0); }
+        return error == SHORT_REG ? 2 : 4;
+    }
+    if (type == 0x5e) {
+        assert(request == 2 && value == 0x7401 && index == 0x1890 && len == 4 && bt_get32(data) == 0x10001);
+        assert(wmt_calls && !writes && !op); writes++; return len;
+    }
+    if (type == 0x20) {
+        assert(!request && !value && !index && !op && reg_reads == 2 && len >= 8 && len <= 258);
+        assert(bt_get16(data) == 0xfc6f && data[2] == len - 3 && data[3] == 1 && bt_get16(data + 5) == (unsigned)len - 7);
+        op = data[4]; wmt_calls++;
+        if (op == 6) { assert(writes == 1 && data[8] == 1); enables++; }
+        else assert(op == 1 && !writes);
+        if (error == DISCONNECT) dev.gone = true;
+        return error == SHORT_OUT ? len - 1 : len;
+    }
+    assert(type == 0xc0 && request == 1 && value == 48 && !index && len == 64 && op);
+    polls++; if (polls == 1 || error == NO_EVENT) return 0;
+    data[0] = 0xe4; data[1] = error == INVALID_LEN ? 4 : 5; data[2] = 2;
+    data[3] = error == WRONG_OP ? 0x17 : op; bt_put16(data + 4, 1);
+    data[6] = error == FAILED_ENABLE && op == 6;
+    op = 0; return 7;
+}
 int usb_control(struct usb_device* device, uint8_t type, uint8_t request, uint16_t value, uint16_t index, void* data, uint16_t length) {
+    if (device->product == 0x0616 && !registered) return rz_control(type, request, value, index, data, length);
     assert(device == &dev && type == 0x20 && request == 0 && value == 0 && index == 0 && length <= 258);
     if (control_fail) return -32;
     memcpy(controls[control_count % 64], data, length); control_length[control_count++ % 64] = length; return length;
@@ -106,6 +152,8 @@ static bool transfer_in(uint8_t address, const uint8_t* data, unsigned length, u
 static void release_out(void) { int k = pipe_of(0x02); while (pipes[k].head != pipes[k].tail) { struct td t = pipes[k].tds[pipes[k].head++ % 64]; pipes[k].pipe->queued--; pipes[k].pipe->complete(pipes[k].pipe, t.tag, t.length, 1); } }
 static void event_in(const uint8_t* e, unsigned n) { for (unsigned at = 0; at < n; at += 16) assert(transfer_in(0x81, e + at, n - at < 16 ? n - at : 16, n - at < 16 ? 13 : 1)); }
 
+#include "../arch/x86_64/sha256.c"
+#include "../arch/x86_64/mt7922fw.c"
 #include "../arch/x86_64/btusb.c"
 
 static void build_config(void) {
@@ -115,16 +163,64 @@ static void build_config(void) {
         9, 4, 1, 0, 2, 0xE0, 0x01, 0x01, 0, 9, 4, 1, 1, 2, 0xE0, 0x01, 0x01, 0, 7, 5, 0x83, 1, 9, 0, 1, 7, 5, 0x03, 1, 9, 0, 1};
     memcpy(config, c, sizeof(c)); config_length = sizeof(c); config[2] = (uint8_t)sizeof(c);
 }
-static void plug(uint16_t vendor, uint16_t product) {
+static void prepare(uint16_t vendor, uint16_t product) {
     memset(&dev, 0, sizeof(dev)); dev.vendor = vendor; dev.product = product; dev.interface_count = 2;
     dev.interfaces[0] = (struct usb_interface_info){.number = 0, .class_code = 0xE0, .subclass = 0x01, .protocol = 0x01};
     dev.interfaces[1] = (struct usb_interface_info){.number = 1, .class_code = 0xE0, .subclass = 0x01, .protocol = 0x01};
     build_config(); received_count = 0; control_count = 0;
-    assert(btusb_wanted(&dev)); btusb_attach(&dev); assert(registered && dev.class_driver[3]);
+    reg_reads = wmt_calls = polls = writes = enables = op = 0;
+    error = OK; now = 0;
+    assert(btusb_wanted(&dev));
+}
+static void plug(uint16_t vendor, uint16_t product) {
+    prepare(vendor, product); btusb_attach(&dev); assert(registered && dev.class_driver[3]);
 }
 static void unplug(void) { dev.gone = true; btusb_detach(&dev); assert(!registered && !dev.class_driver[3]); for (int i = 0; i < 3; i++) assert(!pipes[i].open); }
 
-int main(void) {
+static void test_rz616(const char* filename) {
+    prepare(0x0e8d, 0x0616); btusb_attach(&dev);
+    assert(!registered && pending[0] == &dev && dev.class_driver[3] && !reg_reads);
+    unplug(); assert(!pending[0]);
+    prepare(0x0e8d, 0x0616); btusb_attach(&dev);
+    btusb_firmware_unavailable(); assert(btusb_service() && registered && !reg_reads); unplug();
+    uint8_t* image = calloc(1, RZ616_BYTES); assert(image);
+    firmware_checked = false; provided = image; supplied_size = RZ616_BYTES;
+    btusb_firmware_init(); assert(firmware_rejected && !rz616_image);
+    prepare(0x0e8d, 0x0616); btusb_attach(&dev); assert(!registered && !reg_reads); unplug();
+
+    /* A small synthetic section exercises every USB error path without a proprietary blob. */
+    memcpy(image + 16, "ALPS", 4); bt_put32(image + 44, 1); bt_put32(image + 96, 2);
+    bt_put32(image + 100, 160); bt_put32(image + 104, 501); bt_put32(image + 112, 501);
+    for (enum fault fault = OK; fault <= FAILED_ENABLE; fault++) {
+        prepare(0x0e8d, 0x0616); error = fault;
+        int result = rz616_boot(&dev, image, 661);
+        if (fault == OK) {
+            assert(!result && reg_reads == 2 && wmt_calls == 5 && polls == 6 && writes == 1 && enables == 1);
+            assert(now == 100500000);
+        } else {
+            assert(result < 0);
+            if (fault != FAILED_ENABLE) assert(!writes && !enables);
+            if (fault == DISCONNECT) assert(result == E_NODEV && !polls);
+            if (fault == NO_EVENT) assert(result == E_TIMEDOUT && now == 2000000000);
+        }
+    }
+    firmware_checked = firmware_rejected = false;
+    if (filename) {
+        FILE* f = fopen(filename, "rb"); assert(f && fread(image, 1, RZ616_BYTES, f) == RZ616_BYTES && fgetc(f) == EOF);
+        fclose(f);
+        prepare(0x0e8d, 0x0616); btusb_attach(&dev); assert(pending[0] == &dev && !registered);
+        btusb_firmware_init(); assert(firmware_checked && !firmware_rejected && rz616_image);
+        assert(btusb_service() && registered && wmt_calls == 2072 && enables == 1 && writes == 1);
+        unplug(); prepare(0x0e8d, 0x0616); error = WRONG_OP; btusb_attach(&dev);
+        assert(!registered && !dev.class_driver[3] && !writes && !enables);
+        plug(0x0e8d, 0x0616); assert(wmt_calls == 2072 && enables == 1); unplug();
+        storage_free((uint64_t)rz616_image, RZ616_BYTES); rz616_image = NULL;
+        puts("RZ616 verified firmware boot and hotplug through USB EP0 PASSED");
+    }
+    free(image); provided = NULL;
+    puts("RZ616 USB probe, bad digest, no disk, malformed WMT, timeout and unplug PASSED");
+}
+int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     uint64_t base_allocations = allocations;
     plug(0x8087, 0x0A2B);
@@ -174,6 +270,7 @@ int main(void) {
     plug(0x0E8D, 0x0608); assert(devices[0]->mediatek && drv->setup && drv->setup(&core) == 0); unplug();
     plug(0x13D3, 0x3568); assert(devices[0]->mediatek); unplug();
     memset(&dev, 0, sizeof(dev)); dev.vendor = 0x1234; dev.product = 0x5678; dev.interface_count = 1; dev.interfaces[0] = (struct usb_interface_info){.class_code = 0x03}; assert(!btusb_wanted(&dev));
+    test_rz616(argc == 2 ? argv[1] : NULL);
     assert(allocations == base_allocations && allocated == 0);
     printf("BTUSB SIMULATOR TESTS PASSED\n");
     return 0;

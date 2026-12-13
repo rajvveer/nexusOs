@@ -81,6 +81,38 @@ static int wifi_wait(void* context, enum mt7922_wifi_state state, unsigned ms) {
     return 0;
 }
 static struct mt7922_wifi_bus wifi_bus = {NULL, mcu, wifi_wait};
+struct pci_sim {
+    struct wlan* wlan;
+    unsigned tx, replies, short_rx, stale;
+    uint8_t status, seq;
+};
+static int submit(void* context, unsigned ring, const uint8_t* pkt, unsigned size, unsigned timeout) {
+    struct pci_sim* pci = context;
+    assert(timeout == 2000);
+    pci->tx++;
+    if (ring == 16) return mcu(pci->wlan, 0xee, pkt, size);
+    assert(ring == 17 && size >= 68 && size <= 76);
+    assert(le32(pkt) == 0x41000000U + size && le32(pkt + 4) == 0x80010000U);
+    assert(le32(pkt + 32) == 0x80000000U + size - 32);
+    assert(pkt[37] == 0xa0 && pkt[38] == 3 && pkt[39] == (pci->tx - 1) % 15 + 1);
+    for (unsigned i = 8; i < 64; i++) if (i < 32 || i >= 40) assert(!pkt[i]);
+    int result = mcu(pci->wlan, pkt[36], pkt + 64, size - 64);
+    if (result < 0) return result;
+    pci->status = (uint8_t)result; pci->seq = pkt[39]; return 0;
+}
+static int receive(void* context, uint8_t* rx, unsigned timeout) {
+    struct pci_sim* pci = context;
+    assert(timeout && timeout <= 2000);
+    pci->replies++;
+    memset(rx, 0, 36); rx[32] = pci->status;
+    rx[29] = pci->replies <= pci->stale ? 0 : pci->seq;
+    return pci->short_rx ? 32 : 36;
+}
+static uint64_t milliseconds(void* context) { return ((struct pci_sim*)context)->replies * 10ULL; }
+static int state_wait(void* context, enum mt7922_wifi_state state, unsigned timeout) {
+    return wifi_wait(((struct pci_sim*)context)->wlan, state, timeout);
+}
+static struct mt7922_pcie_bus pci_bus = {NULL, submit, receive, state_wait, milliseconds};
 static void wifi_tests(void) {
     uint8_t patch[224 + 4097 + 5] = {0}, ram[510 + 120 + 36] = {0};
     uint8_t* table = ram + 510;
@@ -107,6 +139,16 @@ static void wifi_tests(void) {
     assert(!RUN_WIFI() && w.step == sizeof(expected) && !memcmp(expected, w.trace, sizeof(expected)));
     assert(w.mode[0] == 0x8000000f && w.mode[1] == 0x80000049 && w.mode[2] == 0x8000004d && w.mode[3] == 0x80000000);
     assert(w.mode_count == 4 && w.entry == 0x10000 && w.ready == 1 && w.release == 1);
+    w = base;
+    struct pci_sim pci = {.wlan = &w, .stale = 2};
+    pci_bus.context = &pci;
+    assert(!mt7922_wifi_pcie_load(&pci_bus, patch, sizeof(patch), ram, sizeof(ram)) && w.ready);
+    assert(w.step == sizeof(expected) && !memcmp(expected, w.trace, sizeof(expected)));
+    w = base; pci = (struct pci_sim){.wlan = &w, .short_rx = 1};
+    assert(mt7922_wifi_pcie_load(&pci_bus, patch, sizeof(patch), ram, sizeof(ram)) == MT7922_FW_RESPONSE && !w.started);
+    w = base; pci = (struct pci_sim){.wlan = &w, .stale = 300};
+    assert(mt7922_wifi_pcie_load(&pci_bus, patch, sizeof(patch), ram, sizeof(ram)) == -110 && pci.replies == 200);
+    puts("PASS MT7922 PCIe command and raw scatter framing, stale sequence, short packet and timeout");
     for (unsigned i = 1; i <= sizeof(expected); i++) {
         w = base; w.fail = i;
         assert(RUN_WIFI() == -77 && !w.ready && w.release == (i > 3 ? 1u : 0u));
@@ -247,8 +289,9 @@ int main(int argc, char** argv) {
         assert(mt7922_ram_parse(data, size, &r) == 0 && r.payload <= size);
         printf("real RAM code: chip %02x build %s regions %u payload %llu of %llu bytes\n", r.chip, r.build, r.regions, (unsigned long long)r.payload, (unsigned long long)size);
         struct wlan w = {.patch = rom, .ram = data, .p = p, .r = r, .acquire = 2, .released = 3};
-        wifi_bus.context = &w;
-        assert(!mt7922_wifi_load(&wifi_bus, rom, patch_size, data, size) && w.ready && w.release == 1);
+        struct pci_sim pci = {.wlan = &w};
+        pci_bus.context = &pci;
+        assert(!mt7922_wifi_pcie_load(&pci_bus, rom, patch_size, data, size) && w.ready && w.release == 1);
         assert(w.chunks == 220 && w.entry == 0x91b000 && w.mode_count == 6);
         printf("pinned Wi-Fi image simulation: %u scatter packets, entry %08x\n", w.chunks, w.entry);
         free(rom); free(data);
