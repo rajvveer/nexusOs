@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "../arch/x86_64/gpu_memory.c"
+#include "../arch/x86_64/gpu_discovery.c"
+#include "../arch/x86_64/gpu_queue.c"
 
 static uint32_t seed = 0xa791;
 static uint32_t next(void) { seed = 1664525U * seed + 1013904223U; return seed; }
@@ -97,7 +99,121 @@ static void copies(void) {
     assert(w[7] == 1 && !w[8] && w[10] == 0x3ff000 && w[11] == 1 && w[12] == 0x400000 && w[13] == 2);
     puts("PASS Blackwell C9B5 and Radeon SDMA 5.2 packet encoding, address limits and ownership");
 }
+static uint8_t discovery[10240], scratch[10240];
+static void set16(uint8_t* p, unsigned x) { p[0] = x; p[1] = x>>8; }
+static void finish_discovery(void) {
+    unsigned list = discovery[4] == 2 ? 16 : 12;
+    set16(discovery+list+2,checksum(discovery+80,half(discovery+10)-80));
+    set16(discovery+8,checksum(discovery+10,half(discovery+10)-10));
+}
+static void amd_table(bool wide, unsigned rev) {
+    memset(discovery,0,sizeof(discovery));
+    uint8_t* t = discovery+80;
+    unsigned len = wide ? 116 : 108;
+    memcpy(discovery,"\x07\x14\x21\x28",4);
+    discovery[4] = wide ? 2 : 1;
+    if (wide) discovery[12] = 1;
+    discovery[wide ? 16 : 12] = 80;
+    set16(discovery+10,80+len);
+    memcpy(t,"IPDS",4);
+    t[4] = wide ? 4 : 3;
+    t[6] = len; t[12] = 1; t[16] = 160;
+    t[78] = wide;
+    t[82] = 2;
+    uint8_t* gc = t+84;
+    uint8_t* dma = gc+(wide ? 16 : 12);
+    gc[0] = 11; gc[3] = 1; gc[4] = 10; gc[5] = 3; gc[6] = 6;
+    dma[0] = 42; dma[3] = 1; dma[4] = 5; dma[5] = 2; dma[6] = rev;
+    finish_discovery();
+}
+static unsigned reads;
+static uint32_t boot, memory;
+static bool hardware_read(void* ctx, unsigned bar, uint64_t reg, void* out, unsigned size) {
+    assert(ctx == &reads);
+    reads++;
+    if (size == 10240) {
+        assert(!bar && reg == ((uint64_t)memory<<20)-65536);
+        memcpy(out,discovery,size);
+    } else {
+        assert(size == 4 && ((!bar && (!reg || reg == 0x1183a4)) || (bar == 5 && reg == 0x378c)));
+        memcpy(out,reg ? &memory : &boot,4);
+    }
+    return true;
+}
+static void probe(void) {
+    struct gpu_reader bus = {&reads,hardware_read,1ULL<<30,scratch,sizeof(scratch)};
+    struct gpu_chip chip = {0};
+    boot = 0x1b5000a1; memory = 12288;
+    assert(!gpu_chip_probe(0x10de,0x2f04,&bus,&chip) && chip.boot == boot && chip.memory_mib == 12288);
+    boot = 0xffffffff;
+    assert(gpu_chip_probe(0x10de,0x2f04,&bus,&chip) == -19 && reads == 3);
+    assert(gpu_chip_probe(0x1002,0x13c0,&bus,&chip) == -34 && reads == 4);
+    memory = 512;
+    for (unsigned i = 0; i < 2; i++) {
+        amd_table(i,6+i);
+        assert(!gpu_chip_probe(0x1002,0x13c0,&bus,&chip));
+        assert(chip.gc == 0x0a0306 && chip.sdma == 0x050206+i && chip.memory_mib == 512);
+        for (unsigned n = 0; n < half(discovery+10); n++)
+            assert(gpu_amd_discover(discovery,n,&chip) == -74);
+        discovery[168] ^= 1;
+        assert(gpu_amd_discover(discovery,sizeof(discovery),&chip) == -74);
+        finish_discovery();
+        assert(gpu_amd_discover(discovery,sizeof(discovery),&chip) == -95);
+        discovery[167] = 255;
+        finish_discovery();
+        assert(gpu_amd_discover(discovery,sizeof(discovery),&chip) == -74);
+        assert(chip.sdma == 0x050206+i);
+    }
+    puts("PASS GB205 BOOT0 and memory registers, Radeon IP discovery, SDMA variants and malformed tables");
+}
+static void queue_tests(void) {
+    struct gpu_span spans[6];
+    struct gpu_heap va = {.spans=spans,.capacity=6,.pages=1ULL<<30};
+    assert(gpu_heap_reserve(&va,16,2,7));
+    assert(gpu_heap_reserve(&va,64,1,7));
+    assert(gpu_heap_reserve(&va,99,2,8));
+    volatile uint32_t ring[32] = {0}, fence = 0, push[13] = {0};
+    volatile uint32_t get = 0, put = 15, submit = 0;
+    volatile uint64_t read = 0, write = 48, bell = 0;
+    struct gpu_queue q = {
+        .va=&va,.owner=7,.control_owner=8,.ring=ring,.entries=16,
+        .fence=&fence,.fence_va=99*4096,.position=12,.sequence=0xffffffffU,
+        .amd={&read,&write,&bell},.nv={push,&get,&put,&submit,NULL,100*4096,0x1515}
+    };
+    assert(gpu_copy_submit(&q,0x10000,0x40000,8) == -11 && !bell && !q.active);
+    read = 48;
+    assert(gpu_copy_submit(&q,0x10000,99*4096,8) == -13 && !bell);
+    assert(!gpu_copy_submit(&q,0x10000,0x40000,8));
+    assert(ring[12] == 1 && ring[13] == 7 && ring[15] == 0x10000 && ring[1] == 0x40000);
+    assert(ring[3] == 0x30005 && ring[4] == 99*4096 && !ring[5] && ring[6] == 1 && !ring[7]);
+    assert(bell == 96 && write == 96 && gpu_copy_poll(&q) == -11);
+    assert(gpu_copy_submit(&q,0x10000,0x40000,8) == -16);
+    assert(!gpu_heap_free(&va,16,7) && !gpu_heap_free(&va,64,7));
+    assert(gpu_heap_reserve(&va,2,1,7)); /* shifts the span indexes */
+    fence = 1;
+    assert(!gpu_copy_poll(&q) && gpu_copy_poll(&q) == -22);
+    assert(gpu_heap_free(&va,64,7));
+    q.engine = GPU_C9B5;
+    q.position = 15;
+    assert(gpu_copy_submit(&q,0x10004,0x11008,4) == -11 && !submit);
+    get = 15;
+    q.nv.push_va = q.fence_va;
+    assert(gpu_copy_submit(&q,0x10004,0x11008,4) == -22 && !submit);
+    q.nv.push_va = 100*4096;
+    assert(!gpu_copy_submit(&q,0x10004,0x11008,4));
+    assert(put == 0 && submit == 0x1515 && ring[30] == 100*4096 && ring[31] == 13U<<10);
+    assert(push[0] == 0x20030090 && push[2] == 99*4096 && push[3] == 2);
+    assert(push[6] == 0x10004 && push[8] == 0x11008 && push[10] == 4 && push[12] == 0x18e);
+    assert(!fence);
+    fence = 1;
+    assert(gpu_copy_poll(&q) == -11 && !gpu_heap_free(&va,16,7));
+    fence = push[3];
+    assert(!gpu_copy_poll(&q) && gpu_heap_free(&va,16,7));
+    puts("PASS simulated SDMA and Blackwell queues, doorbell values, wrap, stale fences and pinned ranges");
+}
 int main(void) {
+    queue_tests();
+    probe();
     copies();
     allocations();
     adapter(0, 8, 0x100000000ULL);

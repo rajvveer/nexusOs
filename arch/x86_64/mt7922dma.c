@@ -179,6 +179,10 @@ static int parse_caps(const uint8_t* p, unsigned n, struct rz_caps* caps) {
             info.streams = p[4];
             info.bands = p[10] & 3;
             phy = true;
+        } else if (kind == 0x20) {
+            if (size < 8) return -74;
+            info.clc_ack = !!(p[0] & 1);
+            info.regdb = !!(p[0] & 32);
         } else if (kind == 0x18) {
             if (!size) return -74;
             info.six_ghz = !!p[0];

@@ -23,6 +23,41 @@ int main(void) {
         assert(gpu_image_parse(kind,b,n,&view));
         printf("PASS %s payload %u signature %u\n",name,view.bytes,view.signature_bytes);
         assert(view.offset <= n && view.bytes <= n-view.offset);
+        struct gpu_stage layout;
+        unsigned bytes = stage_bytes(kind,&view);
+        uint8_t* mem = malloc(bytes);
+        const uint64_t dma = 0x128000000ULL;
+        assert(mem && !stage_payload(kind,&view,b,n,mem,dma,bytes-1,&layout));
+        assert(!stage_payload(kind,&view,b,n,mem,dma+1,bytes,&layout));
+        assert(!stage_payload(kind,&view,b,n,mem,1ULL<<48,bytes,&layout));
+        assert(stage_payload(kind,&view,b,n,mem,dma,bytes,&layout));
+        assert(layout.image >= dma && layout.image-dma+view.bytes <= bytes);
+        assert(!memcmp(mem+(layout.image-dma),b+view.offset,view.bytes));
+        if (view.signature_bytes) {
+            assert(layout.signature >= layout.image+view.bytes);
+            assert(!memcmp(mem+(layout.signature-dma),b+view.signature,view.signature_bytes));
+        }
+        if (kind == GSP) {
+            assert(layout.root == dma && layout.pages == 15513);
+            const uint64_t* table = (const uint64_t*)mem;
+            assert(*table == dma+4096 && table[1] == 0);
+            for (unsigned i = 0; i < layout.pages; i++) {
+                uint64_t next = table[512+i/512];
+                assert(next == dma+8192+(i/512)*4096);
+                assert(table[(next-dma)/8+i%512] == layout.image+i*4096);
+            }
+            assert(!table[1024+layout.pages]);
+            puts("PASS GB205 GSP radix3 mapping, 15513 pages and separate signature");
+        } else if (kind == GC || kind == SDMA) {
+            assert(layout.root == dma);
+            const uint64_t* pte = (const uint64_t*)mem;
+            for (unsigned i = 0; i < layout.pages; i++)
+                assert(pte[i] == ((layout.image+i*4096) | 0x3000000000027ULL));
+            assert(!pte[layout.pages]);
+            for (unsigned i = view.bytes; i < layout.pages*4096; i++)
+                assert(mem[layout.image-dma+i] == 0);
+        } else assert(!layout.root);
+        free(mem);
         assert(!gpu_image_parse(kind,b,31,&view));
         assert(!gpu_image_parse(kind,b,n/2,&view));
         if (kind == FMC || kind == GSP) {

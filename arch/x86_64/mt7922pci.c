@@ -128,8 +128,8 @@ static void destroy(struct wifi_radio* r) {
     adapter.radio = NULL;
 }
 static const struct wifi_driver_ops station_ops = {send_frame, tune, mode, destroy};
-static int attach(const struct rz_caps* caps) {
-    int rc = rz_station_start(&adapter.station, &adapter.transport, caps);
+static int attach(const struct rz_caps* caps, const uint8_t* ram, unsigned bytes) {
+    int rc = rz_station_start(&adapter.station, &adapter.transport, caps, ram, bytes);
     if (rc) return rc;
     rc = pm_register(&station_pm);
     if (rc) { rz_station_down(&adapter.station); return rc; }
@@ -174,7 +174,7 @@ static const char* transfer(const pci_device_t* device, const uint8_t* patch, ui
     struct rz_caps caps = {0};
     int capability = result ? -1 : rz_query_caps(q, &caps);
     bool station = boot_option("rz616.sta");
-    if (station && !capability && !attach(&caps)) return "station registered, polled 2.4 GHz";
+    if (station && !capability && !attach(&caps,ram,ram_size)) return "station registered, polled 2.4 GHz";
     int stopped = rz_stop(q);
     pci_restore_command(device, command);
     uint16_t restored = pci_read16(device->bus, device->device, device->function, PCI_COMMAND);

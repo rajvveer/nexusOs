@@ -38,6 +38,7 @@ struct rz_link {
     struct rz_mmio io;
     struct rz_data_memory* memory;
     unsigned tx_next, rx_next;
+    bool legacy_2g;
     uint64_t dma;
 };
 int rz_link_init(struct rz_link*, struct rz_data_memory*, uint64_t base, const struct rz_mmio*);

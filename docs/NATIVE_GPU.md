@@ -18,15 +18,27 @@ The installer verifies the packages, reads only named regular files, verifies te
 With the explicit `gpu.fw` option and a matching PCI adapter, the kernel reads one file at a time after root mount and verifies its size, digest and layout. The early boot diagnostic runs before this stage. Inspect the later serial messages. The kernel releases the staging buffer after each check.
 
 * For Blackwell, the parser validates bootloader ranges, FMC container sections, GSP RISC-V ELF metadata, version and the GB20x signature section. The SHA-256 digest identifies the pinned file. The GPU has yet to authenticate and execute the image.
-* For Radeon, the parser checks the GC 10.3.6 and SDMA 5.2 candidate firmware headers and payload ranges. Choosing a specific SDMA revision requires hardware IP discovery.
+* For Radeon, the parser checks the GC 10.3.6 and SDMA 5.2 candidate firmware headers and payload ranges. When discovery succeeds, the kernel selects the firmware matching the reported SDMA revision.
+
+## Optional hardware discovery
+
+`gpu.hw` includes the firmware checks. It reads the GB205 BOOT0 and memory size registers or the Radeon memory size and IP discovery table. On Radeon the PCI aperture must cover the reported memory and the complete discovery region. The decoder checks both checksums, die and IP bounds, and 32-bit or 64-bit address lists. It accepts GC 10.3.6 with SDMA 5.2.6 or 5.2.7. Missing, inconsistent or unknown data stops this path. The default boot path leaves these registers alone.
+
+On a successful probe the kernel stages each verified image in a private contiguous buffer. The GSP layout has three levels of 4 KiB page addresses and a separate GB20x signature. The Radeon layout carries a read-only GART leaf table for the primary microcode payload. These are host-side staging checks under the identity DMA assumption. The probe releases the buffers before returning. It never installs those pages in a live device or authenticates a bootloader.
 
 ## Command construction
 
 `gpu_copy_encode` encodes linear copies for SDMA 5.2 or an already bound Blackwell C9B5 subchannel. Both ranges must be owned by one context in its GPU virtual address map. The encoder rejects overlap, wraparound, cross-owner access and insufficient capacity before writing the first packet. Tests cover crossing 4 GiB, splitting at 4 MiB and malformed input. These tests execute on the CPU.
 
-An actual submission still needs per-device startup, GPU page tables, queue creation and synchronization, fences, fault recovery and readback. Graphics pipelines and shader execution require additional driver work. There is no vendor doorbell write or acceleration claim in this build. The QEMU graphics tests use virtio-gpu, virgl and Venus.
+[Queue submission](../arch/x86_64/gpu_queue.c) supports one copy up to 4 MiB on a provisioned channel. It checks the consumer and producer pointers, pins both spans, issues a fence with the transfer and updates the doorbell. Only the expected sequence releases the pins. The caller owns all control mappings and must hold them through teardown. The tests supply simulated registers and completion writes. They cover wraparound, full queues, stale fences and two ranges in the same allocation.
+
+The hardware probe does not provision a channel. The missing steps include authenticated firmware startup, binding an address space, acquiring an exclusive device queue and doorbell, recovery and GPU readback. There is no physical vendor 3D implementation yet. The QEMU graphics tests use virtio-gpu, virgl and Venus.
 
 ## Protocol references
+
+* [NVIDIA GPFIFO](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/clc96f.h) and [Blackwell work submission](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/uvm_blackwell_host.c)
+* [Nouveau GSP layout](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/r535.c) and [GB205 identification](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c)
+* [AMD IP discovery](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_discovery.c) and [GPU page attributes](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h)
 
 * [NVIDIA Blackwell copy class](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/clc9b5.h) and [copy method fields](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/clc6b5.h)
 * [AMD firmware headers](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h) and [SDMA 5.2 commands](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c)

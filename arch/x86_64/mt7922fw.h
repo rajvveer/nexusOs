@@ -13,7 +13,7 @@ struct mt7922_patch_info {
 };
 struct mt7922_ram_info {
     uint8_t chip, eco, regions, format; char version[11], build[16]; uint64_t payload;
-    struct { uint32_t addr, len, offset; uint8_t feature; } region[MT7922_RAM_REGIONS];   /* feature bit 6: not downloaded */
+    struct { uint32_t addr, len, offset; uint8_t feature, type; } region[MT7922_RAM_REGIONS];   /* feature bit 6: not downloaded */
 };
 int mt7922_patch_parse(const uint8_t* data, uint64_t size, struct mt7922_patch_info* out);   /* 0 or MT7922_FW_* */
 int mt7922_ram_parse(const uint8_t* data, uint64_t size, struct mt7922_ram_info* out);

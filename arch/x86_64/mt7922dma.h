@@ -32,7 +32,7 @@ int rz_open(struct rz_transport*, const struct rz_mmio*, struct rz_memory*, uint
 struct mt7922_pcie_bus rz_bus(struct rz_transport*);
 struct rz_caps {
     uint8_t address[6], streams, bands;
-    bool six_ghz;
+    bool six_ghz, clc_ack, regdb;
 };
 int rz_next_event(struct rz_transport*, uint8_t packet[RZ_PACKET]);
 int rz_query_caps(struct rz_transport*, struct rz_caps*);

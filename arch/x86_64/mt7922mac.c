@@ -151,6 +151,12 @@ int rz_link_send(struct rz_link* q, unsigned wcid, unsigned omac, const uint8_t*
     if (consumer == next || !(__atomic_load_n(&d->control, __ATOMIC_ACQUIRE) & RZ_DONE)) return -11;
     int id = rz_tx_prepare(&q->pool, m->buffers, dma_addr(q,m->buffers), wcid, omac, frame, n, cookie);
     if (id < 0) return id;
+    if (q->legacy_2g) {
+        /* Fixed 20 MHz, CCK 1 Mbps during legacy station bring-up. No
+         * firmware rate adaptation or aggregation has been negotiated. */
+        m->buffers[id].txwi[2] |= (1U << 31) | (1U << 13);
+        m->buffers[id].txwi[6] = 1U << 2;
+    }
     d->address = dma_addr(q, m->buffers[id].txwi);
     d->second = d->info = 0;
     __atomic_store_n(&d->control, (64U << 16) | RZ_LAST, __ATOMIC_RELEASE);

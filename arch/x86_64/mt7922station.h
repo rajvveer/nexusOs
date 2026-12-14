@@ -9,9 +9,10 @@ struct rz_station {
     bool powered, enabled, joined, scanning;
     uint8_t peer[6];
     uint16_t aid;
-    uint8_t event[RZ_PACKET];
+    unsigned event_size;
+    uint8_t event[RZ_PACKET], tx[RZ_PACKET], payload[RZ_PACKET-64];
 };
-int rz_station_start(struct rz_station*, struct rz_transport*, const struct rz_caps*);
+int rz_station_start(struct rz_station*, struct rz_transport*, const struct rz_caps*, const uint8_t* ram, unsigned bytes);
 int rz_station_tune(struct rz_station*, unsigned frequency, bool scanning);
 int rz_station_join(struct rz_station*, const uint8_t* bssid, uint16_t aid);
 int rz_station_filter(struct rz_station*, bool scanning);

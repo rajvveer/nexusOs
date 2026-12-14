@@ -51,7 +51,7 @@ bool gpu_heap_reserve(struct gpu_heap* h, uint64_t start, uint64_t pages, uint32
     if (at && start - h->spans[at-1].start < h->spans[at-1].pages) return false;
     if (at < h->count && pages > h->spans[at].start - start) return false;
     for (unsigned i = h->count; i > at; i--) h->spans[i] = h->spans[i-1];
-    h->spans[at] = (struct gpu_span){start, pages, owner};
+    h->spans[at] = (struct gpu_span){start, pages, owner, 0};
     h->count++;
     h->used += pages;
     if (h->used > h->peak) h->peak = h->used;
@@ -79,7 +79,7 @@ bool gpu_heap_free(struct gpu_heap* h, uint64_t start, uint32_t owner) {
     if (!h || !owner) return false;
     for (unsigned i = 0; i < h->count; i++) {
         if (h->spans[i].start != start) continue;
-        if (h->spans[i].owner != owner) return false;
+        if (h->spans[i].owner != owner || h->spans[i].pins) return false;
         h->used -= h->spans[i].pages;
         h->count--;
         for (; i < h->count; i++) h->spans[i] = h->spans[i+1];

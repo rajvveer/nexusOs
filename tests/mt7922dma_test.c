@@ -16,7 +16,8 @@ static struct device {
     uint32_t regs[0x100000 / 4];
     unsigned ms, scatter, commands, replies[2];
     bool stall, deny, short_rx, busy, control, wrong_seq;
-    unsigned reject, domain, filter;
+    unsigned reject, domain, filter, board, clc, batches, first_size;
+    bool restricted, bad_efuse;
 } hw;
 #define PHYS 0x1000000
 static uint64_t clock_ms(void* ctx) { assert(ctx == &hw); return hw.ms++; }
@@ -47,9 +48,28 @@ static void write_reg(void* ctx, unsigned offset, uint32_t value) {
     bool uni = hw.control && command[43] == 7;
     assert(n >= (uni ? 48U : 64U));
     if (hw.control) {
-        assert(command[0] == n && command[32] == n - 32 && command[39] > 0 && command[39] <= 15);
+        assert((command[0] + 256U*command[1]) == n && (command[32] + 256U*command[33]) == n - 32 && command[39] > 0 && command[39] <= 15);
         if (!uni && command[36] != 0xed) {
-            if (command[36] == 15) {
+            if (command[36] == 0x5c) {
+                assert(n > 140 && command[64] == 1 && command[68] == 0);
+                assert(command[66]+256U*command[67] == n-64);
+                assert(command[72] == '0' && command[73] == '0');
+                if (!hw.clc++) hw.first_size = n-140;
+                if (!command[71]) return;
+            } else if (command[36] == 0xd1) {
+                assert(command[72] == '0' && command[73] == '0');
+                assert(n == 144+20+command[76]*32U);
+            } else if (command[36] == 0x5d) {
+                unsigned count = command[68];
+                assert(command[69] == 1 && n == 108+162*count && count == (hw.batches%2 ? 3 : 8));
+                assert(command[70] == hw.batches%2);
+                for (unsigned i = 0; i < count; i++) {
+                    assert(command[108+i*162] == 1+8*(hw.batches%2)+i);
+                    for (unsigned k = 1; k <= 161; k++) assert(command[108+i*162+k] == 2);
+                }
+                hw.batches++;
+                return;
+            } else if (command[36] == 15) {
                 assert(n == 164 && command[72] == 11);
                 for (unsigned i = 0; i < 11; i++) assert(command[76 + i*8] == 1 + i);
                 hw.domain++;
@@ -57,7 +77,7 @@ static void write_reg(void* ctx, unsigned offset, uint32_t value) {
                 assert(command[36] == 10 && n == 132 && command[68] == 1);
                 hw.filter = command[72];
             }
-            return;
+            if (command[36] != 0xd1 && command[36] != 0x5c) return;
         }
     }
     if (command[36] == 4) { hw.regs[POWER / 4] = 1; return; }
@@ -75,14 +95,42 @@ static void write_reg(void* ctx, unsigned offset, uint32_t value) {
         unsigned id = uni ? command[34] : command[41];
         if (id == 8 || id == 0x4e)
             assert(n == 140 && command[64] == command[65] && command[64] <= 11);
-        if (uni && id == 3) assert(n == 76 && command[49] == 1 && command[58] == 20);
+        if (uni && id == 3) {
+            const uint8_t* p = command+48;
+            assert(p[1] <= 1 && p[2] == 2 && p[10] == 20 && p[28] == 13);
+            assert(p[32] == p[1] && p[33] == 1);
+            if (p[16]) {
+                assert(n == 128 && p[30] == 52 && p[34] == 3 && p[42] == 20);
+                assert(!memcmp(p+20,p+44,6) && !memcmp(p+18,p+56,2));
+                assert(p[60] == 1 && p[62] == 12 && p[65] && p[66] && p[67]);
+                assert(p[72] == 6 && p[74] == 8 && p[76] && p[78]);
+            } else assert(n == 88 && p[30] == 12 && !p[34]);
+        }
         payload[3] = 7 << 3;
         payload[28] = uni ? 1 : 0xed;
         if (hw.wrong_seq) payload[29] = 0;
         memset(payload + 36, 0, 8);
         payload[36] = (uint8_t)id;
         payload[40] = hw.reject == id;
-        length = hw.short_rx ? 39 : 44;
+        length = 44;
+        if (command[36] == 0xed && id == 1) {
+            assert(!command[38] && n == 88 && command[64] == 0x50 && command[65] == 5);
+            memset(payload+36,0,24);
+            payload[32] = 1; payload[36] = 0x50; payload[37] = 5;
+            payload[40] = !hw.bad_efuse;
+            payload[55] = (uint8_t)hw.board;
+            length = 60;
+        } else if (command[36] == 0xd1) {
+            memset(payload+36,0,60);
+            payload[28] = 0xd1; payload[44] = 1;
+            rf16(payload+64,2402); rf16(payload+68,2472); rf16(payload+72,40);
+            payload[80] = hw.restricted ? 128 : 0;
+            length = 96;
+        } else if (command[36] == 0x5c) {
+            payload[28] = 0x5c; payload[42] = 8;
+            length = 48;
+        }
+        if (hw.short_rx) length = 39;
     } else if (command[36] == 0x8a) {
         assert(command[38] == 1 && command[39] == 15);
         uint8_t tlv[] = {3,0,0,0, 7,0,0,0,6,0,0,0, 2,1,2,3,4,5,
@@ -169,22 +217,34 @@ static void completed(void* ctx, const struct rz_result* result) {
     callbacks++;
 }
 static void station(void) {
+    uint8_t sample[23+40+36] = {23,0,0,0,0,1,1,0,[16]='0','0','-','0',1,0,0x12,
+                              [23+20]=23,0,0,0,64,2,[23+40]=0x10,0,1};
+    struct board_tables tables;
+    assert(board_tables(sample,sizeof(sample),1,&tables) == -2);
+    sample[20] = 2;
+    assert(board_tables(sample,sizeof(sample),0,&tables) == -74);
+    sample[20] = 1;
+    assert(!board_tables(sample,sizeof(sample),0,&tables));
     memset(&hw, 0, sizeof(hw));
     assert(!rz_open_data(&q, &io, &mem, PHYS, &link, &md, PHYS + 0x100000));
     struct rz_station s = {0};
     struct rz_caps caps = {.address={2,3,4,5,6,7},.bands=3,.streams=2};
     uint8_t ap[6] = {2,1,2,3,4,5};
     hw.control = true;
+    hw.bad_efuse = true;
+    assert(rz_station_start(&s,&q,&caps,sample,sizeof(sample)) == -74 && !hw.clc);
+    hw.bad_efuse = false;
     hw.short_rx = true;
-    assert(rz_station_start(&s,&q,&caps) == -74 && !s.enabled);
+    assert(rz_station_start(&s,&q,&caps,sample,sizeof(sample)) == -74 && !s.enabled);
     hw.short_rx = false;
     hw.wrong_seq = true;
-    assert(rz_station_start(&s,&q,&caps) == -110 && !s.enabled);
+    assert(rz_station_start(&s,&q,&caps,sample,sizeof(sample)) == -110 && !s.enabled);
     hw.wrong_seq = false;
     hw.reject = 0x4e;
-    assert(rz_station_start(&s,&q,&caps) == -5 && !s.enabled && !s.powered);
+    assert(rz_station_start(&s,&q,&caps,sample,sizeof(sample)) == -5 && !s.enabled && !s.powered);
     hw.reject = 0;
-    assert(!rz_station_start(&s,&q,&caps) && s.frequency == 2412 && hw.domain == 2);
+    assert(!rz_station_start(&s,&q,&caps,sample,sizeof(sample)) && s.frequency == 2412 && hw.domain == 2);
+    assert(hw.clc == 2 && hw.batches == 2);
     assert(!rz_station_events(&s) && !q.failed);
     assert(!rz_station_filter(&s,true) && hw.filter == 64);
     assert(!rz_station_tune(&s,2437,true) && s.frequency == 2437);
@@ -202,7 +262,7 @@ static void station(void) {
     for (unsigned i = 0; i < 2; i++) {
         uint8_t frame[24] = {8};
         int id = rz_link_send(&link,1,0,frame,sizeof(frame),100+i);
-        assert(id >= 0);
+        assert(id >= 0 && (md.buffers[id].txwi[2] & (1U<<31)) && md.buffers[id].txwi[6] == 4);
         struct rz_tx_slot* slot = &link.pool.slots[id];
         uint32_t release[] = {(6U<<27)|(1U<<16)|16,0,1U<<31,slot->token<<16};
         uint32_t txs[10] = {40,0,0,0,1U<<16,(unsigned)slot->pid<<24};
@@ -255,6 +315,13 @@ int main(int argc, char** argv) {
     assert(!rz_query_caps(&q, &caps) && caps.six_ghz && caps.streams == 2 && caps.bands == 3 && caps.address[5] == 5);
     uint8_t* data = mem.payload[2][0] + 36;
     for (unsigned n = 0; n < 47; n++) assert(parse_caps(data,n,&caps) == -74);
+    const uint8_t chip_caps[] = {0x20,0,0,0, 8,0,0,0, 33,0,0,0,0,0,0,0};
+    data[0] = 4;
+    memcpy(data+47,chip_caps,sizeof(chip_caps));
+    assert(!parse_caps(data,63,&caps) && caps.clc_ack && caps.regdb);
+    data[51] = 7;
+    assert(parse_caps(data,63,&caps) == -74);
+    data[0] = 3;
     data[12] = 1;
     assert(parse_caps(data,47,&caps) == -74);
     data[12] = 2;
@@ -270,6 +337,28 @@ int main(int argc, char** argv) {
         assert(!mt7922_wifi_pcie_load(&bus, patch, pn, ram, rn));
         assert(hw.scatter == 220 && hw.replies[0] && hw.replies[1] && !rz_stop(&q));
         printf("Firmware DMA simulation %u scatter packets, %u MCU replies\n", hw.scatter, hw.commands);
+        for (unsigned board = 0; board <= 1; board++) {
+            memset(&hw,0,sizeof(hw));
+            hw.board = board;
+            assert(!rz_open_data(&q,&io,&mem,PHYS,&link,&md,PHYS+0x100000));
+            assert(!mt7922_wifi_pcie_load(&bus,patch,pn,ram,rn) && hw.scatter == 220);
+            struct rz_station s = {0};
+            struct rz_caps radio;
+            assert(!rz_query_caps(&q,&radio));
+            radio.regdb = radio.clc_ack = true;
+            hw.control = true;
+            hw.restricted = true;
+            assert(rz_station_start(&s,&q,&radio,ram,(unsigned)rn) == -95 && !hw.clc && !s.powered);
+            hw.restricted = false;
+            assert(!rz_station_start(&s,&q,&radio,ram,(unsigned)rn));
+            assert(hw.clc == 3 && hw.first_size == (board ? 374U : 386U) && hw.batches == 2);
+            const uint8_t ap[6] = {2,8,7,6,5,4};
+            assert(!rz_station_tune(&s,2462,false) && !rz_station_join(&s,ap,704));
+            assert(s.joined && s.aid == 704 && link.legacy_2g);
+            rz_station_down(&s);
+            assert(!link.legacy_2g && !s.joined && !rz_stop(&q));
+            printf("PASS MT7922 package %u, pinned world rules, regulatory veto and 11 x 161 rate limits\n",board);
+        }
         free(patch);
         free(ram);
     }

@@ -75,6 +75,58 @@ static bool gpu_image_parse(enum image_kind kind, const uint8_t* b, unsigned n, 
     return true;
 }
 
+/* Layout in contiguous, page-aligned DMA memory. The GPU is never given
+ * ownership in the discovery path. Caller must keep memory alive for the
+ * duration of any subsequent handoff and supply a translated bus address. */
+struct gpu_stage {
+    uint64_t image, signature, root;
+    unsigned pages, bytes, signature_bytes;
+};
+static unsigned stage_bytes(enum image_kind kind, const struct gpu_image* view) {
+    if (!view->bytes || view->bytes > (64U<<20) || view->signature_bytes > 4096) return 0;
+    unsigned pages = (view->bytes+4095)/4096;
+    if (view->signature_bytes) pages++;
+    if (kind == GSP) pages += 2 + ((view->bytes+2097151)/2097152);
+    if (kind == GC || kind == SDMA) pages += (view->bytes+2097151)/2097152;
+    return pages*4096;
+}
+static bool stage_payload(enum image_kind kind, const struct gpu_image* view,
+                          const uint8_t* file, unsigned n, uint8_t* memory,
+                          uint64_t dma, unsigned capacity, struct gpu_stage* result) {
+    unsigned size = stage_bytes(kind,view);
+    if (!size || size > capacity || !dma || (dma & 4095) || dma > (1ULL<<48)-size ||
+        !memory || ((uintptr_t)memory & 7) || !result || !file ||
+        !fits(n,view->offset,view->bytes) || !fits(n,view->signature,view->signature_bytes)) return false;
+    unsigned pages = (view->bytes+4095)/4096;
+    unsigned slots = (pages+511)/512;
+    bool amd = kind == GC || kind == SDMA;
+    unsigned skip = kind == GSP ? (slots+2)*4096 : (amd ? slots*4096 : 0);
+    for (unsigned i = 0; i < size; i++) memory[i] = 0;
+    if (kind == GSP) {
+        /* Radix3 stores plain little-endian 4 KiB bus addresses, without
+         * the flags used in graphics page tables. Zero unused entries. */
+        uint64_t* root = (uint64_t*)memory;
+        root[0] = dma+4096;
+        for (unsigned i = 0; i < slots; i++) root[512+i] = dma+8192+i*4096;
+        for (unsigned i = 0; i < pages; i++) root[1024+i] = dma+skip+i*4096;
+    }
+    if (amd) {
+        /* GFX10 GART leaf pages. Read-only staging for a per-device
+         * aperture, UC memory type, system and snoop, no executable bit. */
+        const uint64_t flags = (3ULL<<48) | 0x27;
+        uint64_t* table = (uint64_t*)memory;
+        for (unsigned i = 0; i < pages; i++) table[i] = (dma+skip+i*4096) | flags;
+    }
+    for (unsigned i = 0; i < view->bytes; i++) memory[skip+i] = file[view->offset+i];
+    for (unsigned i = 0; i < view->signature_bytes; i++)
+        memory[skip+pages*4096+i] = file[view->signature+i];
+    *result = (struct gpu_stage){
+        .image=dma+skip, .signature=view->signature_bytes ? dma+skip+pages*4096 : 0,
+        .root=(kind == GSP || amd) ? dma : 0, .pages=pages, .bytes=view->bytes, .signature_bytes=view->signature_bytes
+    };
+    return true;
+}
+
 #ifndef NEXUS_HOSTED
 #include "netdrv.h"
 #include "../../kernel/vga.h"
@@ -88,16 +140,46 @@ const char* gpu_firmware_state(uint16_t vendor) { return states[vendor == 0x1002
 void gpu_firmware_probe(void) {
     for (unsigned amd = 0; amd < 2; amd++) {
         if (!pci_find_device(amd ? 0x1002 : 0x10de,amd ? 0x13c0 : 0x2f04)) continue;
-        states[amd] = "files verified, engines offline";
+        const struct gpu_adapter* a = gpu_adapter_find(amd ? 0x1002 : 0x10de,amd ? 0x13c0 : 0x2f04);
+        if (!a || a->probe_error) {
+            states[amd] = "hardware discovery failed";
+            continue;
+        }
+        states[amd] = a->chip.memory_mib ? "DMA layout checked, engines offline" : "files verified, engines offline";
         for (unsigned i = 0; i < sizeof(images)/sizeof(images[0]); i++) {
             enum image_kind kind = images[i].kind;
             if (amd != (unsigned)(kind == GC || kind == SDMA)) continue;
+            if (kind == SDMA && a->chip.sdma) {
+                const char* name = images[i].pin.name;
+                unsigned revision = a->chip.sdma & 255;
+                if (name[sizeof("amdgpu/sdma_5_2_")-1] != (char)('0'+revision)) continue;
+            }
             uint8_t* data;
             uint32_t size;
             int rc = firmware_read_pinned(&images[i].pin,64U<<20,&data,&size);
             if (!rc) {
                 struct gpu_image view;
                 if (!gpu_image_parse(kind,data,size,&view)) rc = -74;
+                if (!rc && a->chip.memory_mib) {
+                    unsigned bytes = stage_bytes(kind,&view);
+                    uint8_t* block = (uint8_t*)arena_alloc(bytes);
+                    if (!block) rc = -12;
+                    else {
+                        struct gpu_stage stage;
+                        if (!stage_payload(kind,&view,data,size,block,virt_to_phys(block),bytes,&stage))
+                            rc = -74;
+                        if (!rc) {
+                            /* Read the first and last bytes back through the
+                             * physical direct map before releasing this block. */
+                            const volatile uint8_t* image = phys_to_virt(stage.image);
+                            if (image[0] != data[view.offset] ||
+                                image[stage.bytes-1] != data[view.offset+stage.bytes-1]) rc = -5;
+                        }
+                        /* A future firmware owner must hold these mappings across
+                         * authentication. No controller has seen the address yet. */
+                        arena_free((uint64_t)block,bytes);
+                    }
+                }
                 netdrv_firmware_free(data,size);
             }
             if (rc) {

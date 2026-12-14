@@ -63,7 +63,7 @@ int mt7922_ram_parse(const uint8_t* data, uint64_t size, struct mt7922_ram_info*
         uint32_t length = le32(r + 20);
         if (length > payload_end - offset) return MT7922_FW_BOUNDS;
         out->region[i].addr = le32(r + 16); out->region[i].len = length; out->region[i].offset = (uint32_t)offset;
-        out->region[i].feature = r[24];
+        out->region[i].feature = r[24]; out->region[i].type = r[25];
         offset += length;                                                         /* skipped (non-DL) regions still occupy space */
     }
     out->payload = offset;
