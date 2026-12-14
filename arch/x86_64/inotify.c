@@ -107,16 +107,23 @@ static void watch_remove(struct watch* w, bool ignored) {
     watch_free(w);
     if (!--inotify_watches) { page_free((uint64_t)buckets); buckets = NULL; }
 }
-static void deliver(uint64_t inode, uint32_t mask, uint32_t cookie, const char* name, bool unlinked) {
-    for (struct watch *w = buckets[bucket(1, inode)], *next; w; w = next) {
+static void deliver_on(uint64_t device, uint64_t inode, uint32_t mask, uint32_t cookie, const char* name, bool unlinked) {
+    for (struct watch *w = buckets[bucket(device, inode)], *next; w; w = next) {
         next = w->hash_next;
-        if (w->device != 1 || w->inode != inode) continue;
+        if (w->device != device || w->inode != inode) continue;
         uint32_t events = mask & w->mask & ALL_EVENTS;
         if (!events || (name && unlinked && (w->mask & IN_EXCL_UNLINK))) continue;
         queue_event(w->owner, w->wd, events | (mask & IN_ISDIR), cookie, name);
         if (w->mask & IN_ONESHOT) { watch_remove(w, true); continue; }
         if (!name && (mask & IN_DELETE_SELF)) watch_remove(w, true);
     }
+}
+static void deliver(uint64_t inode, uint32_t mask, uint32_t cookie, const char* name, bool unlinked) { deliver_on(1, inode, mask, cookie, name, unlinked); }
+/* A node `name` appeared in / went from a directory that is not on the root disk (devfs: hwnode.c reports /dev/input and
+   the other device folders by their stat identity), for the watches on that directory (games round, io). */
+void inotify_device_event(uint64_t device, uint64_t inode, uint32_t mask, const char* name) {
+    if (!inotify_watches || !buckets) return;
+    deliver_on(device, inode, mask & CHILD_EVENTS, 0, name, false);
 }
 /* Report `mask` for the object at canonical `path` (file: its directory entry, or NULL to look it up). */
 void inotify_event(const char* path, const fat32_file_t* file, uint32_t mask, uint32_t cookie) {

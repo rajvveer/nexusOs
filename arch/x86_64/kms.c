@@ -112,9 +112,11 @@ struct head {
 struct dumb { bool used; uint16_t owner; uint32_t width, height, pitch, bpp, references; bool handle; uint64_t size; struct memory_file* memory; };
 struct framebuffer { bool used; uint16_t owner; /* client + 1; 0: the kernel's boot framebuffer */
                      uint32_t width, height, pitch, format, depth, bpp, dumb /* dumb + 1, 0 = boot */, resource; };
-struct kclient { bool open, master_before, universal, stereo, aspect; struct event_vblank events[EVENTS]; unsigned head, count; };
+struct kclient { bool open, master_before, universal, stereo, aspect; struct event_vblank events[EVENTS]; unsigned head, count;
+                 bool close_pending; };   /* kms_close found the lock taken where it could not wait */
 static struct {
     bool ready, locked, event_pending, boot_valid; unsigned heads; int master;   /* client + 1 */
+    bool deferred;               /* some client has close_pending */
     struct head* head; struct dumb* dumbs; struct framebuffer fbs[FBS]; struct kclient* clients;
     uint32_t next_blob; uint64_t dumb_bytes, uevents;
     uint8_t channel;
@@ -135,7 +137,18 @@ static void kms_lock(void) {
     while (kms.locked) { if (!task_active()) panic("KMS lock contention before scheduling"); task_wait_until(&kms.locked, native_clock_ns() + 1000000ULL); }
     kms.locked = true;
 }
-static void kms_unlock(void) { kms.locked = false; if (task_active()) task_wake_channel(&kms.locked); }
+/* A process that exits has its files closed with no task to sleep in. When that happens while another task sleeps
+ * inside a KMS ioctl with the lock (the compositor presenting a frame), the close cannot wait - this was the panic
+ * "KMS lock contention before scheduling", hit when a program rendering through the GPU ended while a full-screen
+ * frame was being presented (games round, gfx). The close is left to the lock's holder: it runs it before unlocking. */
+static void close_client(unsigned client);
+static void kms_unlock(void) {
+    if (kms.deferred) {
+        kms.deferred = false;
+        for (unsigned c = 0; c < DRM_CLIENTS; c++) if (kms.clients[c].close_pending) close_client(c);   /* clears the flag with the client */
+    }
+    kms.locked = false; if (task_active()) task_wake_channel(&kms.locked);
+}
 static struct ctrl_hdr header(uint32_t type) { return (struct ctrl_hdr){type, 0, 0, 0, 0, {0}}; }
 /* One control command; wait: block for the answer (a response type other than ok_type is EIO). */
 static int command(const void* request, uint32_t bytes, const void* data, uint32_t data_bytes, void* response, uint32_t response_bytes,
@@ -783,19 +796,25 @@ int64_t kms_read(unsigned client, uint64_t buffer, uint64_t count, uint64_t flag
 }
 void kms_open(unsigned client, unsigned node) {
     if (!kms.ready || client >= DRM_CLIENTS) return;
+    if (kms.clients[client].close_pending) { kms_lock(); kms_unlock(); }   /* the slot's previous owner is closed first */
     memset(&kms.clients[client], 0, sizeof(kms.clients[client])); kms.clients[client].open = true;
     if (node == DRM_NODE_CARD && !kms.master) { kms.master = (int)client + 1; kms.clients[client].master_before = true; }
 }
-void kms_close(unsigned client) {
-    if (!kms.ready || client >= DRM_CLIENTS || !kms.clients[client].open) return;
-    kms_lock();
+static void close_client(unsigned client) {   /* with the lock */
     for (unsigned s = 1; s < FBS; s++) if (kms.fbs[s].used && kms.fbs[s].owner == client + 1) fb_destroy(s);
     for (unsigned n = 0; n < DUMBS; n++) if (kms.dumbs[n].used && kms.dumbs[n].owner == client + 1 && kms.dumbs[n].handle) handle_drop(client, KMS_HANDLE_BASE + n);
     bool was_master = master(client);
     memset(&kms.clients[client], 0, sizeof(kms.clients[client]));
     if (was_master) { kms.master = 0; boot_restore(); }
-    kms_unlock();
     task_wake_channel(&kms.channel);
+}
+void kms_close(unsigned client) {
+    if (!kms.ready || client >= DRM_CLIENTS || !kms.clients[client].open) return;
+    if (kms.locked && !task_active()) {   /* no task to wait in: the holder closes this client when it unlocks */
+        kms.clients[client].close_pending = true; kms.deferred = true;
+        return;
+    }
+    kms_lock(); close_client(client); kms_unlock();
 }
 void kms_display_event(void) {
     if (!kms.ready) return;

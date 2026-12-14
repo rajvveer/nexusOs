@@ -27,6 +27,20 @@ static struct hwnode* node_of(unsigned device, bool live) {
 }
 static unsigned number_of(unsigned slot) { return DEVICE_HW | (nodes[slot].generation & 0xFFF) << 8 | slot; }
 
+/* Hot-plug as programs without udev see it (SDL2's joystick code, games round io): the folder of a node that came or
+ * went gets a new modification time (device.c device_stat) and its inotify watches IN_CREATE / IN_DELETE. */
+static uint64_t changed_ns;
+uint64_t hwnode_changed_ns(void) { if (!changed_ns) changed_ns = native_realtime_ns(); return changed_ns; }
+static void folder_changed(const char* path, uint32_t mask) {
+    char folder[sizeof(nodes[0].path)]; unsigned leaf = (unsigned)strlen(path);
+    uint64_t now = native_realtime_ns(); changed_ns = now > changed_ns ? now : changed_ns + 1;
+    while (leaf && path[leaf - 1] != '/') leaf--;
+    if (leaf < 2) return;
+    memcpy(folder, path, leaf - 1); folder[leaf - 1] = 0;
+    int device = device_lookup(folder); struct linux_stat stat;
+    if (device < 0) return;
+    device_stat((unsigned)device, &stat); inotify_device_event(stat.dev, stat.ino, mask, path + leaf);
+}
 int hwnode_add(const char* path, unsigned major, unsigned minor, unsigned cookie, unsigned mode, uint32_t uid, const struct hwnode_ops* ops, const char* subsystem) {
     if (!path || strlen(path) >= sizeof(nodes[0].path) || !ops) return -1;
     for (unsigned i = 0; i < HWNODE_SLOTS; i++) if (nodes[i].used && !strcmp(nodes[i].path, path)) return -1;
@@ -35,6 +49,7 @@ int hwnode_add(const char* path, unsigned major, unsigned minor, unsigned cookie
         memset(n, 0, sizeof(*n)); strcpy(n->path, path);
         n->ops = ops; n->subsystem = subsystem; n->major = major; n->minor = minor; n->cookie = cookie; n->mode = mode; n->uid = uid;
         n->generation = generation; n->used = true;
+        folder_changed(path, 0x100);   /* IN_CREATE */
         return (int)i;
     }
     vga_print("[64] HWNODE table full: "); vga_print(path); vga_print("\n");
@@ -43,6 +58,7 @@ int hwnode_add(const char* path, unsigned major, unsigned minor, unsigned cookie
 void hwnode_remove(int slot) {
     if (slot < 0 || slot >= (int)HWNODE_SLOTS || !nodes[slot].used) return;
     nodes[slot].used = false;   /* generation stays: open fds now fail */
+    folder_changed(nodes[slot].path, 0x200);   /* IN_DELETE */
 }
 int hwnode_slot_cookie(int slot) { return slot >= 0 && slot < (int)HWNODE_SLOTS && nodes[slot].used ? (int)nodes[slot].cookie : -1; }
 

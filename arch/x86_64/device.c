@@ -33,6 +33,11 @@ struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t l
     if (drm_device(device)) return drm_mapping(device - DRI_CARD, offset, length, reader);
     return sound_device(device) ? sound_mapping(sound_node(device), *offset, length, reader) : NULL;
 }
+bool device_physical_mapping(unsigned device, uint64_t offset, uint64_t length, struct input_reader* reader, uint64_t* physical, unsigned* cache, uint32_t* token) {
+    return device < DEVICE_HW && drm_device(device) && drm_blob_mapping(device - DRI_CARD, offset, length, reader, physical, cache, token);
+}
+void device_physical_retain(uint32_t token) { drm_blob_map_retain(token); }
+void device_physical_release(uint32_t token) { drm_blob_map_release(token); }
 int device_lookup(const char* path) {
     if (!strcmp(path, "/dev/ptmx")) return DEVICE_PTMX;
     if (!strcmp(path, "/dev/tty")) return DEVICE_TTY;
@@ -187,6 +192,7 @@ void device_stat(unsigned device, struct linux_stat* stat) {
     stat->mode = device == SHM_DIRECTORY ? 0041777 : directory(device) ? 0040555 : device == FRAMEBUFFER ? 0020600 : input_device(device) ? 0020400 : random_device(device) ? 0020444 :
                  sound_device(device) ? 0020660 : 0020666;
     stat->rdev = numbers[device]; stat->block_size = 4096;
+    if (directory(device)) { uint64_t t = hwnode_changed_ns(); stat->mtime = stat->ctime = stat->atime = (int64_t)(t / 1000000000ULL); stat->mtime_ns = stat->ctime_ns = stat->atime_ns = t % 1000000000ULL; }   /* follows hot-plugged nodes (games round, io) */
     if (drm_device(device)) stat->mode = device == DRI_CARD || device == DRI_RENDER ? 0020666 : 0600;
     if (device == RTC_DEVICE) stat->mode = 0020600;
     stat->uid = credentials_visible_id(device == FRAMEBUFFER || input_device(device) || sound_device(device) ? seat_console_uid() : 0, false); stat->gid = credentials_visible_id(0, true);

@@ -115,6 +115,8 @@ bool mount_syscall_targets_mount(struct registers* r);    /* attribute syscalls:
 int64_t mount_call(struct registers* r);            /* mount, umount2, pivot_root */
 unsigned mount_proc_text(char* out, unsigned capacity, bool mountinfo);
 void mount_fstab(void);                             /* boot: mount /etc/fstab entries */
+extern const struct mount_ops ext4_mount_ops;       /* ext4_mount.c: type "ext4" beside the root (one volume) */
+void ext4_mount_poll(void);                         /* its periodic journal commit (mnt_commit_poll) */
 void mount_device_removed(struct block_device* dev); /* block layer: the device left (mounts go dead) */
 unsigned mount_count(void);
 extern const struct mount_ops vfat_mount_ops, exfat_mount_ops, iso9660_mount_ops, fuse_mount_ops, fuseblk_mount_ops;
