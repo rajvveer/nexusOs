@@ -511,6 +511,10 @@ int64_t device_seek(unsigned device, uint64_t* position, int64_t offset, uint64_
 int device_ioctl(unsigned device, uint64_t command, uint64_t argument, struct input_reader* reader, uint64_t flags);
 bool device_framebuffer(unsigned device);
 struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t length, struct input_reader* reader);
+/* device pages (not guest memory) behind a mapping of the device: a mappable host GPU blob (drm.c drm_blob_mapping) */
+bool device_physical_mapping(unsigned device, uint64_t offset, uint64_t length, struct input_reader* reader, uint64_t* physical, unsigned* cache, uint32_t* token);
+void device_physical_retain(uint32_t token);
+void device_physical_release(uint32_t token);
 bool sound_init(void);
 bool sound_available(void);
 bool sound_capture_available(void);   /* pcmC0D0c: the engine has an input path */

@@ -4,6 +4,7 @@ from unittest.mock import patch
 import ctypes
 import importlib.util
 import json
+import os
 import runpy
 from types import SimpleNamespace
 ROOT=Path(__file__).resolve().parents[1];script=ROOT/'arch/x86_64/build.py'
@@ -93,7 +94,7 @@ for action,published,available in [(a,p,c) for a,p in [('desktop',False),('deskt
         assert any(item.startswith('if=none,id=root,file=') and item.endswith('desktop64.img,format=raw') for item in args) and 'nvme,serial=nexus-root,drive=root' in args
         assert any('nexus64.img,format=raw,if=floppy,readonly=on' in item for item in args) and '-bios' not in args
         assert 'e1000e,netdev=network' in args and 'virtio-vga,id=video0' in args
-        assert 'usb-kbd,bus=xhci.0,display=video0' in args and 'usb-tablet,bus=xhci.0,display=video0' in args and 'qemu-xhci,id=xhci' in args
+        assert 'usb-kbd,bus=xhci.0,display=video0' in args and 'usb-tablet,bus=xhci.0' in args and 'qemu-xhci,id=xhci' in args   # the tablet is not bound to the display: launcher_input.py switches QEMU's active mouse
         assert ('name=opt/nexus/session,string=chrome' in args)==(action=='chrome' and published)
         assert args[args.index('-cpu')+1]==('qemu64,+rdrand'+FLAGS if available else 'max')
         assert ('-accel' in args)==available
@@ -132,6 +133,25 @@ for flags in (['--gpu'], ['--uefi'], ['--legacy-devices'], ['--legacy-devices', 
         assert ('rtl8139,netdev=network' in args)==legacy and ('e1000e,netdev=network' in args)==(not legacy)
         assert (any(a.endswith('desktop64.img,format=raw,if=ide') or a.endswith('desktop64.img,format=raw,if=ide,index=0') for a in args))==legacy
 print('PASS desktop machine: modern PC by default (q35, NVMe, e1000e, USB HID), --gpu virgl, --uefi OVMF, --legacy-devices')
+# --vulkan: the QEMU with Venus (NEXUS_QEMU_VENUS), its device, its hidden window, the hypervisor's interrupt controller
+for choice in (None, '0'):
+    environment={'NEXUS_QEMU_VENUS':r'X:\venus\qemu-system-x86_64.exe',**({'NEXUS_WHPX_APIC':choice} if choice else {})}
+    with patch.dict(os.environ,environment),patch.object(launcher.sys,'platform','win32'),patch('ctypes.WinDLL',return_value=SimpleNamespace(WHvGetCapability=Capabilities()),create=True),patch('sys.argv',[str(script),'desktop','--vulkan']),patch.object(Path,'is_file',return_value=True),patch.object(Path,'read_text',return_value=json.dumps({'aurora':{'verified':True}})),patch('subprocess.Popen') as execute:
+        if choice is None:os.environ.pop('NEXUS_WHPX_APIC',None)
+        execute.return_value.wait.return_value=0;execute.return_value.pid=4321
+        runpy.run_path(str(script),run_name='__main__')
+        args=[str(a) for a in execute.call_args.args[0]];given=execute.call_args.kwargs.get('env')
+        assert args[0]==r'X:\venus\qemu-system-x86_64.exe','--vulkan starts the QEMU that has Venus'
+        assert 'virtio-vga-gl,blob=on,hostmem=4G,venus=on,id=video0' in args and args[args.index('-display')+1]=='sdl,gl=on'
+        assert given and given.get('QEMU_SDL_HIDDEN')=='1' and given['PATH'].startswith('X:\\venus'+os.pathsep),'its window starts hidden and its DLLs are found'
+        assert args[args.index('-accel')+1]=='whpx,kernel-irqchip='+('off' if choice=='0' else 'on'),'--vulkan runs on the hypervisor APIC unless NEXUS_WHPX_APIC=0'
+with patch.dict(os.environ,{'NEXUS_PATHS_FILE':r'X:\none\paths.json'}),patch('sys.argv',[str(script),'desktop','--vulkan']),patch.object(Path,'read_text',return_value=json.dumps({'aurora':{'verified':True}})),patch('subprocess.Popen') as execute:
+    os.environ.pop('NEXUS_QEMU_VENUS',None);real_is_file=Path.is_file
+    with patch.object(Path,'is_file',lambda self:self.name=='desktop64.img' or real_is_file(self)):
+        try:runpy.run_path(str(script),run_name='__main__');raise AssertionError('--vulkan without its QEMU must stop')
+        except SystemExit as error:assert 'NEXUS_QEMU_VENUS' in str(error)
+    execute.assert_not_called()
+print('PASS desktop --vulkan: the Venus QEMU, its device and hidden window, hypervisor APIC; a clear message without it')
 print('PASS Aurora publication gate and read-only host session selection; one QEMU command, no rebuild/staging')
 print('PASS WHPX capability/CPU readiness (host SIMD flags) and forced TCG; errors never retry a launched guest')
 print('PASS launched VM keeps 1 ms host timers and full-speed cores (Windows 11 power throttling opt-out)')

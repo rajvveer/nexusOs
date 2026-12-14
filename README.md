@@ -238,6 +238,22 @@ DHCP or a static IPv4 address, the DNS servers and the firewall. The settings ar
 tcpdump, nftables, wireguard-tools and net-tools; every package is pinned. All of this was
 tested in QEMU only.
 
+**Windows games (2026-11-19):** Windows games run through Wine with OpenGL, Vulkan, DirectDraw and
+Direct3D 7-12 (rendered on the CPU by default, on the PC's graphics card for OpenGL and Direct3D 7-11
+with `build.bat desktop --gpu`), fullscreen with mode changes, sound, mouse capture for first-person
+games, Xbox/DirectInput controllers, and a separate **games disk** for room
+(`build.bat games-disk create`, `build.bat games add C:\path\setup.exe`). Tried and playable in QEMU:
+Cave Story, Chocolate Doom, GZDoom, SuperTux, OpenTTD, AssaultCube; with `--gpu` GZDoom runs at 86-108
+frames a second and the Unigine Heaven benchmark (Direct3D 9) at about 30. Old, 2D and light 3D games
+are the target; Vulkan / Direct3D 12 games are too slow without `--vulkan` (next paragraph), Steam's client
+runs up to its sign-in window (signing in was not tried), and games with kernel anti-cheat cannot run.
+How to use it, what works and the limits: [docs/GAMES.md](docs/GAMES.md).
+
+**Vulkan on the graphics card (2026-12-10):** `build.bat desktop --vulkan` runs Vulkan, Direct3D 12 and -
+through DXVK - Direct3D 8-11 of Windows games on the PC's graphics card (Venus; it needs a QEMU build
+with Venus for Windows hosts, see `arch/x86_64/venus_qemu/README.md`). Unigine Heaven with Direct3D 11:
+71 frames a second at 1280x720, 54 at 1600x900 with high quality and tessellation.
+
 **Networking, wave 2 (2026-10-30):** Chrome, Firefox and Windows programs (Wine) work over
 IPv6, also on IPv6-only networks, with fallback when IPv6 is broken; DNS servers come from router
 advertisements and DHCPv6. The Network app also sets a static IPv6 address and gateway and can
