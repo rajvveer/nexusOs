@@ -403,7 +403,7 @@ try:
     vm.wait(r'AURORA READY', seconds=300)
     while time.time() < deadline:
         log = vm.text()
-        for m in re.finditer(r'\[64\] WR GATE WAIT (\S+)', log):
+        for m in re.finditer(r'\[64\] WR GATE WAIT (\S+)\n', log):   # whole lines only: a line the guest is still writing is no gate name yet
             name = m.group(1)
             if name in handled: continue
             handled.add(name); c.mark = m.end(); print('-- gate', name, flush=True)
