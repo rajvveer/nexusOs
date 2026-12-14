@@ -1,6 +1,6 @@
 # RZ616 firmware transfer
 
-The MT7922 code in [mt7922fw.c](../arch/x86_64/mt7922fw.c) prepares Wi-Fi and Bluetooth firmware for PCI 14c3:0616 and USB 0e8d:0616. The USB Bluetooth driver can load a verified patch before registering the HCI controller. The [PCIe firmware transport](RZ616_PCIE.md) manages ownership, DMA rings and MCU command completion for a cold adapter. The native kernel still needs radio setup and the MAC data path. All validation to date uses simulated devices.
+The MT7922 code in [mt7922fw.c](../arch/x86_64/mt7922fw.c) prepares Wi-Fi and Bluetooth firmware for PCI 14c3:0616 and USB 0e8d:0616. The USB Bluetooth driver can load a verified patch before registering the HCI controller. The [PCIe firmware transport](RZ616_PCIE.md) manages ownership, DMA rings and MCU command completion for a cold adapter. The optional station mode connects firmware commands and packet queues to the native Wi-Fi stack. All validation to date uses simulated devices.
 
 ## Prepare an offline test image
 
@@ -11,7 +11,7 @@ python -I arch/x86_64/firmware_install.py test.img --mt7922 DIR --check
 python -I arch/x86_64/firmware_install.py test.img --mt7922 DIR
 ```
 
-Only the second command writes the image. The installer verifies all files, including the licence, and places the images under `/usr/lib/firmware/mediatek/` alongside the existing NIC installation. Wi-Fi firmware transfer is disabled unless the kernel command line includes `rz616.fw`. Bluetooth reads the pinned file from `/lib/firmware/mediatek/` or `/usr/lib/firmware/mediatek/` at boot and retains it for hotplug. The kernel repeats the size and SHA-256 checks. A missing file or absent root permits a warm controller to attempt standard HCI. An invalid file or failed WMT transaction blocks registration for that device.
+Only the second command writes the image. The installer verifies all files, including the licence, and places the images under `/usr/lib/firmware/mediatek/` alongside the existing NIC installation. Wi-Fi firmware transfer is disabled unless the kernel command line includes `rz616.fw` or `rz616.sta`. Bluetooth reads the pinned file from `/lib/firmware/mediatek/` or `/usr/lib/firmware/mediatek/` at boot and retains it for hotplug. The kernel repeats the size and SHA-256 checks. A missing file or absent root permits a warm controller to attempt standard HCI. An invalid file or failed WMT transaction blocks registration for that device.
 
 ## Run the tests
 

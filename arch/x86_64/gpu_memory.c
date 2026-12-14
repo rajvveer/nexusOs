@@ -1,6 +1,48 @@
 /* CPU-visible GPU windows. A PCI aperture is not a measure of physical VRAM. */
 #include "gpu_memory.h"
 
+/* Encode against a per-context GPU virtual address space. BAR addresses must
+ * never be passed here. Queue creation, mapping and doorbells are separate. */
+static bool mapped(const struct gpu_heap* va, uint64_t address, uint32_t bytes, uint32_t owner) {
+    const uint64_t limit = 1ULL << 48;
+    if (address >= limit || !bytes || bytes > limit - address) return false;
+    uint64_t pages = ((address & 4095U) + bytes + 4095ULL) >> 12;
+    return gpu_heap_contains(va,address >> 12,pages,owner);
+}
+int gpu_copy_encode(enum gpu_copy_engine engine, const struct gpu_heap* va, uint32_t owner,
+                    uint64_t src, uint64_t dst, uint32_t bytes, uint32_t* words, unsigned capacity) {
+    if (!words || !va || !va->spans || !owner || !bytes) return -22;
+    if (engine != GPU_SDMA_52 && engine != GPU_C9B5) return -95;
+    if (!mapped(va,src,bytes,owner) || !mapped(va,dst,bytes,owner)) return -13;
+    if ((src < dst ? dst-src : src-dst) < bytes) return -22;
+    const uint32_t max_chunk = 1U << 22;
+    unsigned stride = engine == GPU_SDMA_52 ? 7 : 9;
+    unsigned chunks = 1 + (bytes-1)/max_chunk;
+    if (capacity < stride*chunks) return -28;
+    for (unsigned i = 0; i < chunks; i++, words += stride) {
+        uint32_t n = bytes > max_chunk ? max_chunk : bytes;
+        if (engine == GPU_SDMA_52) {
+            /* SDMA COPY LINEAR. The count field stores the last byte index. */
+            words[0] = 1; words[1] = n-1; words[2] = 0;
+            words[3] = (uint32_t)src; words[4] = (uint32_t)(src >> 32);
+            words[5] = (uint32_t)dst; words[6] = (uint32_t)(dst >> 32);
+        } else {
+            /* Increasing methods on subchannel 0, already bound to C9B5.
+             * Virtual, pitch-linear buffers with non-pipelined launch and flush. */
+            words[0] = 0x20040000 | (0x400 >> 2);
+            words[1] = (uint32_t)(src >> 32); words[2] = (uint32_t)src;
+            words[3] = (uint32_t)(dst >> 32); words[4] = (uint32_t)dst;
+            words[5] = 0x20010000 | (0x418 >> 2);
+            words[6] = n;
+            words[7] = 0x20010000 | (0x300 >> 2);
+            words[8] = 0x186;
+        }
+        bytes -= n; src += n; dst += n;
+    }
+    return (int)(stride*chunks);
+}
+
+
 bool gpu_heap_reserve(struct gpu_heap* h, uint64_t start, uint64_t pages, uint32_t owner) {
     if (!h || !h->spans || h->count >= h->capacity || !owner || !pages ||
         start >= h->pages || pages > h->pages - start) return false;

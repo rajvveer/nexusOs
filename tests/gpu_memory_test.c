@@ -73,7 +73,32 @@ static void adapter(unsigned bar, unsigned exponent, uint64_t base) {
     assert(!gpu_rebar_size(config,bar));
     printf("PASS synthetic BAR%u reservation and invalid ECAM records\n",bar);
 }
+static void copies(void) {
+    struct gpu_span ranges[2];
+    struct gpu_heap va = {.spans=ranges,.capacity=2,.pages=1ULL<<36};
+    const uint64_t src = 0xfffff000ULL, dst = 0x200000000ULL;
+    assert(gpu_heap_reserve(&va,src>>12,1025,42));
+    assert(gpu_heap_reserve(&va,dst>>12,1025,42));
+    uint32_t w[19] = {0};
+    const uint32_t bytes = 4194305;
+    w[0] = w[18] = 0xdeadbeef;
+    assert(gpu_copy_encode(GPU_C9B5,&va,42,src,dst,bytes,w,17) == -28);
+    assert(gpu_copy_encode(GPU_SDMA_52,&va,16,src,dst,bytes,w,19) == -13);
+    assert(gpu_copy_encode(GPU_C9B5,&va,42,src,src+3,100,w,19) == -22);
+    assert(gpu_copy_encode(GPU_C9B5,&va,42,src,dst,1025*4096+1,w,19) == -13);
+    assert(gpu_copy_encode(GPU_C9B5,&va,42,src,~0ULL,1,w,19) == -13);
+    assert(w[0] == 0xdeadbeef);
+    assert(gpu_copy_encode(GPU_C9B5,&va,42,src,dst,bytes,w,19) == 18);
+    assert(w[0] == 0x20040100 && w[1] == 0 && w[2] == src && w[3] == 2 && !w[4]);
+    assert(w[5] == 0x20010106 && w[6] == 4194304 && w[7] == 0x200100c0 && w[8] == 0x186);
+    assert(w[10] == 1 && w[11] == 0x3ff000 && w[15] == 1 && w[18] == 0xdeadbeef);
+    assert(gpu_copy_encode(GPU_SDMA_52,&va,42,src,dst,bytes,w,19) == 14);
+    assert(w[0] == 1 && w[1] == 4194303 && !w[2] && w[3] == src && !w[4] && !w[5] && w[6] == 2);
+    assert(w[7] == 1 && !w[8] && w[10] == 0x3ff000 && w[11] == 1 && w[12] == 0x400000 && w[13] == 2);
+    puts("PASS Blackwell C9B5 and Radeon SDMA 5.2 packet encoding, address limits and ownership");
+}
 int main(void) {
+    copies();
     allocations();
     adapter(0, 8, 0x100000000ULL);
     adapter(1, 14, 0x800000000ULL);

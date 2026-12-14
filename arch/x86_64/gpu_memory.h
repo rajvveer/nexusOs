@@ -13,6 +13,9 @@ bool gpu_heap_reserve(struct gpu_heap*, uint64_t start, uint64_t pages, uint32_t
 bool gpu_heap_alloc(struct gpu_heap*, uint64_t pages, uint32_t owner, uint64_t* start);
 bool gpu_heap_free(struct gpu_heap*, uint64_t start, uint32_t owner);
 bool gpu_heap_contains(const struct gpu_heap*, uint64_t start, uint64_t pages, uint32_t owner);
+enum gpu_copy_engine { GPU_SDMA_52, GPU_C9B5 };
+int gpu_copy_encode(enum gpu_copy_engine engine, const struct gpu_heap* va, uint32_t owner,
+                    uint64_t src, uint64_t dst, uint32_t bytes, uint32_t* words, unsigned capacity);
 uint64_t gpu_rebar_size(const volatile uint32_t* config, unsigned bar);
 struct gpu_adapter {
     uint16_t vendor, device;
@@ -24,6 +27,8 @@ struct gpu_adapter {
 };
 bool gpu_claim_scanout(struct gpu_adapter*, uint64_t framebuffer, uint64_t bytes);
 void gpu_pci_init(void);
+void gpu_firmware_probe(void);
+const char* gpu_firmware_state(uint16_t vendor);
 const struct gpu_adapter* gpu_adapter_find(uint16_t vendor, uint16_t device);
 const char* gpu_framebuffer_id(void);
 #endif

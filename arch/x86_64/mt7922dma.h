@@ -34,8 +34,10 @@ struct rz_caps {
     uint8_t address[6], streams, bands;
     bool six_ghz;
 };
+int rz_next_event(struct rz_transport*, uint8_t packet[RZ_PACKET]);
 int rz_query_caps(struct rz_transport*, struct rz_caps*);
 int rz_stop(struct rz_transport*);
+bool rz_pci_active(void);
 void rz_pci_probe(void);
 const char* rz_pci_status(void);
 #endif

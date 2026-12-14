@@ -1,6 +1,6 @@
 """Install the pinned device firmware (arch/x86_64/firmware-lock.json) onto a NexusOS disk image.
 
-    python -I arch/x86_64/firmware_install.py <disk.img> [--check] [--download CACHE] [--mt7922 DIR]
+    python -I arch/x86_64/firmware_install.py <disk.img> [--check] [--download CACHE] [--mt7922 DIR] [--gpu-packages DIR]
 
 Every file is checked against the lock (size + SHA-256) before anything is written: the copies in
 arch/x86_64/firmware/ by default, or files fetched from the pinned linux-firmware URLs into CACHE (--download).
@@ -9,6 +9,7 @@ The files land in usr/lib/firmware/<name> (Debian's merged /usr; the kernel look
 userland/fatput.py, ext4 roots with userland/ext4put.py (detected from the partition table). --check only verifies.
 --mt7922 additionally installs the three pinned RZ616 files and LICENCE.mediatek supplied in DIR.
 The files may be flat or in linux-firmware layout (mediatek/ and LICENSES/). No automatic RZ616 download.
+--gpu-packages reads firmware-amd-graphics.deb and firmware-nvidia-graphics.deb from DIR.
 Stop the VM that uses the disk first."""
 import argparse
 import hashlib
@@ -72,6 +73,52 @@ def mt7922_files(lock, directory):
     return items
 
 
+def gpu_files(folder):
+    """Only read named regular files from the two pinned archives. No symlink extraction."""
+    import io
+    import re
+    import tarfile
+    packages = json.loads((HERE / 'hardware-packages.json').read_text())
+    pins = {}
+    for line in (HERE / 'gpu_firmware.inc').read_text().splitlines():
+        if line.startswith('/*'):
+            continue
+        match = re.fullmatch(r'GPU_FILE\(\w+, "([\w./-]+)", (\d+), "([0-9a-f]{64})"\)', line)
+        if not match:
+            raise ValueError('malformed GPU pin')
+        path, length, digest = match.groups()
+        pins['usr/lib/firmware/' + path] = (int(length), digest)
+    items = []
+    for vendor in ('amd', 'nvidia'):
+        name = f'firmware-{vendor}-graphics'
+        expected = packages[name]
+        path = folder / (name + '.deb')
+        if path.stat().st_size != expected['size']:
+            raise SystemExit(f'{path}: unexpected package size')
+        data = path.read_bytes()
+        if sha256(data) != expected['sha256']:
+            raise SystemExit(f'{path}: package SHA-256 mismatch')
+        offset = data.index(b'data.tar.') + 60
+        licence = 'usr/share/doc/' + name + '/copyright'
+        found = False
+        with tarfile.open(fileobj=io.BytesIO(data[offset:]), mode='r|*') as archive:
+            for entry in archive:
+                target = entry.name.removeprefix('./')
+                if entry.isfile() and (target in pins or target == licence):
+                    blob = archive.extractfile(entry).read()
+                    if target == licence:
+                        found = True
+                    elif (len(blob), sha256(blob)) != pins.pop(target):
+                        raise SystemExit(f'{target}: GPU firmware pin mismatch')
+                    items.append((blob, target))
+        if not found:
+            raise SystemExit(f'{licence}: package notice missing')
+    if pins:
+        raise SystemExit(f'missing GPU firmware {list(pins)}')
+    print(f'{len(items) - 2} GPU files and two package notices verified')
+    return items
+
+
 def ext4_root(disk):
     """True when the image carries an ext4 root (MBR type 0x83 partition or a whole-disk ext4)."""
     with open(disk, 'rb') as f:
@@ -97,6 +144,7 @@ def main(argv):
     parser.add_argument('--download', type=pathlib.Path, metavar='CACHE')
     parser.add_argument('--check', action='store_true')
     parser.add_argument('--mt7922', type=pathlib.Path, metavar='DIR')
+    parser.add_argument('--gpu-packages', type=pathlib.Path, metavar='DIR')
     args = parser.parse_args(argv[1:])
     disk, check, cache = args.disk, args.check, args.download
     lock = json.loads((HERE / 'firmware-lock.json').read_text())
@@ -104,6 +152,8 @@ def main(argv):
     if args.mt7922:
         items += mt7922_files(lock, args.mt7922)
     print(f'{len(items)} files verified against firmware-lock.json (linux-firmware {lock["linux_firmware_tag"]})')
+    if args.gpu_packages:
+        items += gpu_files(args.gpu_packages)
     if check:
         return 0
     if not disk.exists():

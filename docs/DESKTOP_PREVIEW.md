@@ -52,7 +52,7 @@ The interactive terminal supports ASCII and a subset of VT controls. It uses Bas
 
 `build.bat backup --help` lists backup commands. [Backup and restore](BACKUP.md) covers version history, verification, restore, scheduled scans and one-way replication to a local sync folder. Backups are unencrypted. No job or cloud account is configured by the build.
 
-GPU diagnostics identify the GeForce RTX 5070 (10de:2f04) and AMD Radeon integrated graphics (1002:13c0). Native output remains firmware framebuffer only. QEMU uses virtio-gpu. [RZ616 firmware](MT7922_FIRMWARE.md) covers MT7922 Wi-Fi command framing and the USB Bluetooth firmware loader. Wi-Fi still needs physical PCIe queues and radio control. Hardware validation and native GPU acceleration remain open.
+GPU diagnostics identify the GeForce RTX 5070 (10de:2f04) and AMD Radeon integrated graphics (1002:13c0). Native output remains firmware framebuffer only. QEMU uses virtio-gpu. [RZ616 firmware](MT7922_FIRMWARE.md) covers MT7922 Wi-Fi command framing and the USB Bluetooth firmware loader. The [experimental station](RZ616_PCIE.md) adds polled PCIe queues and radio commands. [GPU firmware and copy commands](NATIVE_GPU.md) have offline tests. Physical connectivity and vendor acceleration remain open.
 
 ## Regression tests
 

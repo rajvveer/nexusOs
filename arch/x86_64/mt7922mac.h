@@ -32,6 +32,8 @@ struct rz_data_memory {
     uint32_t receive[RZ_TX_DEPTH][RZ_RX_BYTES/4];
 };
 struct rz_link {
+    void* completion_context;
+    void (*completion)(void*, const struct rz_result*);
     struct rz_tx_pool pool;
     struct rz_mmio io;
     struct rz_data_memory* memory;
@@ -41,5 +43,6 @@ struct rz_link {
 int rz_link_init(struct rz_link*, struct rz_data_memory*, uint64_t base, const struct rz_mmio*);
 void rz_link_detach(struct rz_link*);
 int rz_link_send(struct rz_link*, unsigned wcid, unsigned omac, const uint8_t*, unsigned, uint64_t cookie);
+int rz_link_event(struct rz_link*, const uint8_t* data, unsigned bytes);
 int rz_link_receive(struct rz_link*, void* context, void (*deliver)(void*, const struct rz_mpdu*));
 #endif

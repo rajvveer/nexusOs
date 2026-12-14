@@ -31,6 +31,7 @@ extern const struct netdrv_firmware_pin netdrv_firmware_pins[];
  * 0 and an arena buffer the caller frees with netdrv_firmware_free; -2 missing (no root volume or no file),
  * -1 no pin for this name, -27 too large, -74 size/hash mismatch, -12 no memory, -5 read error. */
 int netdrv_firmware_load(const char* name, uint8_t** data, uint32_t* size);
+int firmware_read_pinned(const struct netdrv_firmware_pin*, uint32_t limit, uint8_t** data, uint32_t* size);
 void netdrv_firmware_free(uint8_t* data, uint32_t size);
 void netdrv_sha256(const void* data, uint64_t size, uint8_t out[32]);
 const char* netdrv_error_name(int error);

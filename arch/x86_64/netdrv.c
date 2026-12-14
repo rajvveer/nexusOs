@@ -139,6 +139,11 @@ int netdrv_firmware_load(const char* name, uint8_t** data, uint32_t* size) {
     const struct netdrv_firmware_pin* pin = netdrv_firmware_pins;
     while (pin->name && strcmp(pin->name, name)) pin++;
     if (!pin->name) return -1;
+    return firmware_read_pinned(pin, FIRMWARE_MAX, data, size);
+}
+int firmware_read_pinned(const struct netdrv_firmware_pin* pin, uint32_t limit, uint8_t** data, uint32_t* size) {
+    *data = NULL; *size = 0;
+    const char* name = pin->name;
     static const char* const roots[] = {"/lib/firmware/", "/usr/lib/firmware/"};
     fat32_file_t file; bool found = false;
     for (unsigned i = 0; i < 2 && !found; i++) {
@@ -148,7 +153,7 @@ int netdrv_firmware_load(const char* name, uint8_t** data, uint32_t* size) {
         found = fat32_lookup(path, &file) && !file.is_dir;
     }
     if (!found) return -2;
-    if (file.size > FIRMWARE_MAX) return -27;
+    if (file.size > limit) return -27;
     if (file.size != pin->size) return -74;
     uint8_t* buffer = (uint8_t*)arena_alloc(pin->size);
     if (!buffer) return -12;

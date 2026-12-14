@@ -394,9 +394,13 @@ struct tx_wait { struct tx_wait* next; struct wifi_vif* vif; uint64_t cookie; un
 static struct tx_wait* tx_waits; static unsigned tx_wait_count;
 static uint64_t next_cookie = 1;
 
-static void radio_tune(struct wifi_radio* r, unsigned freq) {
-    if (!freq || r->freq == freq) return;
-    r->freq = freq; if (r->ops->set_channel) r->ops->set_channel(r, freq);
+static int radio_tune(struct wifi_radio* r, unsigned freq) {
+    if (!freq || (r->station_max_freq && freq > r->station_max_freq)) return -22;
+    if (r->station_max_freq && !r->poll) return -19;
+    if (r->freq == freq) return 0;
+    int rc = r->ops->set_channel ? r->ops->set_channel(r, freq) : 0;
+    if (!rc) r->freq = freq;
+    return rc;
 }
 static void radio_mode_changed(struct wifi_radio* r) { if (r->ops->set_mode) r->ops->set_mode(r); }
 static void mgmt_header(struct wifi_vif* v, uint8_t* f, unsigned subtype, const uint8_t* da, const uint8_t* bssid) {
@@ -477,7 +481,8 @@ int wifi_authenticate(struct wifi_vif* v, const uint8_t* bssid, unsigned freq, c
     if (v->sme == WIFI_ASSOCIATED && memcmp(v->bssid, bssid, 6)) sta_disconnect_local(v, 1, false);   /* mac80211: new auth */
     else if (!sae_next && v->sme != WIFI_IDLE) { v->sme = WIFI_IDLE; v->pending_len = 0; }
     if (r->scanning) wifi_scan_abort(v);
-    radio_tune(r, b->freq); v->freq = b->freq;
+    if (radio_tune(r, b->freq)) return -5;
+    v->freq = b->freq;
     memcpy(v->bssid, bssid, 6); memcpy(v->ssid, ssid, ssid_len); v->ssid_len = (uint8_t)ssid_len; v->auth_alg = alg;
     uint8_t* f = v->pending; mgmt_header(v, f, 11, bssid, bssid);
     wr16(f + 24, alg); unsigned n = 26;
@@ -550,6 +555,11 @@ static void sta_assoc_rx(struct wifi_vif* v, const uint8_t* f, unsigned length, 
     v->pending_len = 0;
     if (status == 0) {
         uint64_t now = native_clock_ns();
+        if (v->radio->set_peer && v->radio->set_peer(v->radio, v->bssid, aid)) {
+            sta_teardown(v);
+            nl80211_event_timeout(v, NL80211_CMD_ASSOCIATE, f + 10);
+            return;
+        }
         v->sme = WIFI_ASSOCIATED;
         memset(&v->ap, 0, sizeof(v->ap)); v->ap.used = true; memcpy(v->ap.addr, v->bssid, 6);
         v->ap.aid = aid; v->ap.capability = capability; v->ap.connected_ns = v->ap.last_rx_ns = now; v->ap.signal = st->signal_dbm;
@@ -929,7 +939,7 @@ static void scan_probe(struct wifi_radio* r) {
     }
 }
 static void scan_channel(struct wifi_radio* r) {
-    radio_tune(r, r->scan_freqs[r->scan_pos]);
+    if (radio_tune(r, r->scan_freqs[r->scan_pos])) { wifi_scan_abort(r->scan_vif); return; }
     scan_probe(r);
     r->scan_dwell_end = native_clock_ns() + (r->scan_nssids ? 45000000ULL : 120000000ULL);
 }
@@ -938,7 +948,7 @@ static void scan_finish(struct wifi_radio* r, bool aborted) {
     r->scanning = false; r->scan_vif = NULL; r->generation++;
     struct wifi_vif* own = r->vif;
     if (own && ((own->iftype == NL80211_IFTYPE_STATION && own->sme != WIFI_IDLE) || (own->iftype == NL80211_IFTYPE_AP && own->ap_started)))
-        radio_tune(r, own->freq);
+        if (radio_tune(r, own->freq)) aborted = true;
     if (own) own->last_beacon_ns = native_clock_ns();
     radio_mode_changed(r);
     if (v) nl80211_event_scan(v, aborted ? NL80211_CMD_SCAN_ABORTED : NL80211_CMD_NEW_SCAN_RESULTS);
@@ -955,6 +965,14 @@ int wifi_scan_start(struct wifi_vif* v, const unsigned* freqs, unsigned nfreqs, 
     unsigned count = 0;
     if (nfreqs) { for (unsigned i = 0; i < nfreqs; i++) { if (!freq_known(freqs[i])) continue; bool dup = false; for (unsigned k = 0; k < count; k++) if (r->scan_freqs[k] == freqs[i]) dup = true; if (!dup) r->scan_freqs[count++] = freqs[i]; } if (!count) return -22; }
     else for (unsigned i = 0; i < WIFI_CHANNELS; i++) r->scan_freqs[count++] = wifi_channel_freqs[i];
+    if (r->station_max_freq) {
+        if (!r->poll) return -19;
+        unsigned kept = 0;
+        for (unsigned i = 0; i < count; i++)
+            if (r->scan_freqs[i] <= r->station_max_freq) r->scan_freqs[kept++] = r->scan_freqs[i];
+        if (!kept) return -22;
+        count = kept;
+    }
     r->scan_count = count; r->scan_pos = 0; r->scan_nssids = nssids;
     for (unsigned i = 0; i < nssids; i++) memcpy(r->scan_ssids[i], ssids[i], 33);
     memcpy(r->scan_ie, ie, ie_len); r->scan_ie_len = ie_len;
@@ -1034,6 +1052,7 @@ static void vif_reset(struct wifi_vif* v) {
 }
 int wifi_set_iftype(struct wifi_vif* v, uint32_t iftype) {
     if (iftype != NL80211_IFTYPE_STATION && iftype != NL80211_IFTYPE_AP && iftype != NL80211_IFTYPE_MONITOR) return -95;
+    if (v->radio->station_max_freq && iftype != NL80211_IFTYPE_STATION) return -95;
     if (iftype == v->iftype) return 0;
     vif_reset(v);
     memset(v->regs, 0, sizeof(v->regs));
@@ -1090,6 +1109,7 @@ int wifi_radio_register(const struct wifi_driver_ops* ops, void* priv, const uin
     *out = r; return 0;
 }
 int wifi_add_vif(struct wifi_radio* r, uint32_t iftype, const char* want_name, struct wifi_vif** out) {
+    if (r->station_max_freq) return -95;
     if (r->vif2) return -16;                                                         /* one extra vif per phy */
     if (iftype != NL80211_IFTYPE_STATION && iftype != NL80211_IFTYPE_AP && iftype != NL80211_IFTYPE_MONITOR) return -95;
     char ifname[IFNAMSIZ]; int e = netdev_name_template(want_name && want_name[0] ? want_name : "wlan%d", "wlan%d", ifname); if (e) return e;
@@ -1144,6 +1164,11 @@ void wifi_poll(uint64_t now) {
     wifi_rx_flush(); now = native_clock_ns();   /* (the flush may have stamped later times) */
     for (unsigned i = 0; i < WIFI_RADIO_MAX; i++) {
         struct wifi_radio* r = wifi_radios[i]; if (!r) continue;
+        if (r->poll) {
+            r->poll(r);
+            now = native_clock_ns();
+            if (!r->poll) vif_reset(r->vif);
+        }
         if (r->scanning && now >= r->scan_dwell_end) { if (++r->scan_pos < r->scan_count) scan_channel(r); else scan_finish(r, false); }
         for (unsigned vi = 0; vi < 2; vi++) {
             struct wifi_vif* v = vi ? r->vif2 : r->vif; if (!v || !(v->dev->flags & IFF_UP)) continue;
@@ -1234,14 +1259,19 @@ static int rz_sim_tx(struct wifi_radio* r, const uint8_t* frame, unsigned length
     else dev->sent++;
     return error;
 }
+static void rz_sim_status(void* context, const struct rz_result* result) {
+    wifi_tx_status(context, result->cookie, result->acked);
+}
 static void rz_sim_complete(struct wifi_radio* r, unsigned token, bool acked) {
     struct rz_sim* dev = r->priv;
     uint32_t* txwi = dev->memory.buffers[token % RZ_TX_DEPTH].txwi;
-    uint32_t txs[8] = {acked ? 0U : 1U << 16, 0, (txwi[1] & 1023) << 16, txwi[5] << 24};
-    struct rz_result result;
-    if (rz_tx_release(&dev->link.pool, token) ||
-        rz_tx_report(&dev->link.pool, (const uint8_t*)txs, sizeof(txs), &result)) { dev->errors++; return; }
-    if (result.cookie) wifi_tx_status(r, result.cookie, result.acked);
+    uint32_t txs[10] = {40, 0, acked ? 0U : 1U << 16, 0, (txwi[1] & 1023) << 16, txwi[5] << 24};
+    uint32_t release[] = {(6U << 27) | (1U << 16) | 12, 0, token << 16};
+    dev->link.completion = rz_sim_status;
+    dev->link.completion_context = r;
+    if (rz_link_event(&dev->link, (const uint8_t*)release, sizeof(release)) ||
+        rz_link_event(&dev->link, (const uint8_t*)txs, sizeof(txs)) ||
+        dev->link.pool.slots[token % RZ_TX_DEPTH].active) dev->errors++;
 }
 static void rz_deliver(void* context, const struct rz_mpdu* mpdu) {
     struct wifi_radio* r = context;
@@ -1348,7 +1378,8 @@ int wifi_sim_command(const char* text) {
     }
     if (!strcmp(verb, "selftest")) { wifi_selftest(); return 0; }
     struct wifi_radio* r = sim_radio(a); if (!r) return -19;
-    if (!strcmp(verb, "del")) { if (!simulated(r)) return -95; wifi_radio_unregister(r); return 0; }
+    if (!simulated(r)) return -95;
+    if (!strcmp(verb, "del")) { wifi_radio_unregister(r); return 0; }
     if (!strcmp(verb, "signal")) { int dbm; if (!parse_int(b, &dbm) || dbm < -100 || dbm > -10) return -22; r->sim_signal = dbm; return 0; }
     if (!strcmp(verb, "inject")) {                                                  /* inject RADIO HEX: a raw frame from that radio */
         static uint8_t frame[128]; unsigned n = 0;

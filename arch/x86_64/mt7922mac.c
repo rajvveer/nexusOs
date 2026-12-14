@@ -158,6 +158,35 @@ int rz_link_send(struct rz_link* q, unsigned wcid, unsigned omac, const uint8_t*
     put(q, RZ_TX0 + 8, next);
     return id;
 }
+/* Validate the complete notification before returning a single TX buffer.
+ * A TX-free pair header names a station and is not part of the MSDU count. */
+int rz_link_event(struct rz_link* q, const uint8_t* data, unsigned bytes) {
+    if (!q || !data || bytes < 8) return -22;
+    unsigned kind = u32le(data) >> 27;
+    unsigned n = u32le(data) & 0xffff;
+    if (n > bytes || n < 8) return -74;
+    if (kind == 6) {
+        unsigned count = (u32le(data) >> 16) & 1023, end = 8;
+        if (count > RZ_TX_DEPTH) return -74;
+        for (unsigned i = 0; i < count; end += 4) {
+            if (n - end < 4) return -74;
+            if (!(u32le(data + end) >> 31)) i++;
+        }
+        for (unsigned off = 8; off < end; off += 4) {
+            uint32_t info = u32le(data + off);
+            if (!(info >> 31)) rz_tx_release(&q->pool, info >> 16);
+        }
+        return 0;
+    }
+    if (kind != 0 || n < 40 || (n - 8) % 32) return -74;
+    for (unsigned off = 8; off < n; off += 32) {
+        struct rz_result result;
+        if ((u32le(data + off) & 0x01000000U) ||
+            rz_tx_report(&q->pool, data + off, 32, &result)) continue;
+        if (result.cookie && q->completion) q->completion(q->completion_context, &result);
+    }
+    return 0;
+}
 int rz_link_receive(struct rz_link* q, void* context, void (*deliver)(void*, const struct rz_mpdu*)) {
     if (!q || !q->memory || !deliver) return -22;
     unsigned slot = q->rx_next;
@@ -166,10 +195,15 @@ int rz_link_receive(struct rz_link* q, void* context, void (*deliver)(void*, con
     if (!(state & RZ_DONE)) return -11;
     unsigned bytes = (state >> 16) & 0x3fff;
     int result = -74;
-    if ((state & RZ_LAST) && bytes <= RZ_RX_BYTES) {
-        struct rz_mpdu mpdu;
-        result = rz_rx_decode((const uint8_t*)q->memory->receive[slot], bytes, &mpdu);
-        if (!result) deliver(context, &mpdu);
+    if ((state & RZ_LAST) && bytes >= 8 && bytes <= RZ_RX_BYTES) {
+        const uint8_t* data = (const uint8_t*)q->memory->receive[slot];
+        unsigned kind = u32le(data) >> 27;
+        if (kind == 0 || kind == 6) result = rz_link_event(q, data, bytes);
+        else {
+            struct rz_mpdu mpdu;
+            result = rz_rx_decode(data, bytes, &mpdu);
+            if (!result) deliver(context, &mpdu);
+        }
     }
     d->info = d->second = 0;
     __atomic_store_n(&d->control, RZ_RX_BYTES << 16, __ATOMIC_RELEASE);

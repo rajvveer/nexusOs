@@ -1,0 +1,11 @@
+/* Kind, archive path, size and digest. Used by firmware_install.py and the kernel. */
+GPU_FILE(BOOTLOADER, "nvidia/gb202/gsp/bootloader-570.144.bin", 200812, "d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071")
+GPU_FILE(FMC, "nvidia/gb202/gsp/fmc-570.144.bin", 199820, "cb59a35c1d4bd1274d7267fd10243c29f843ff41c851b9cbd59f5af2ddd7fece")
+GPU_FILE(GC, "amdgpu/gc_10_3_6_ce.bin", 263296, "ed5fe8488d16ecc0923ff34afe8aa67177d5e1f3242e1de48ef1643b263ba33b")
+GPU_FILE(GC, "amdgpu/gc_10_3_6_me.bin", 263424, "776d2299bc4f3abffd4a7999f5a21a4e38aced8b6b4c199a83610dbabf08176d")
+GPU_FILE(GC, "amdgpu/gc_10_3_6_mec.bin", 268592, "7003c4a77537e9edaf67064104cd9371fac38a84f71f948349140b28d3c210e8")
+GPU_FILE(GC, "amdgpu/gc_10_3_6_pfp.bin", 263424, "042f5d2d223aac6a62b500a47d0d0bf33984200110da0ffca4fe5df9a96571c0")
+GPU_FILE(GC, "amdgpu/gc_10_3_6_rlc.bin", 177104, "acfbac75c0dcfbfe40e222640ef17eb3dc8d206d30bc3863f275f2dd1cb132a5")
+GPU_FILE(GSP, "nvidia/ga102/gsp/gsp-570.144.bin", 63571696, "a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f")
+GPU_FILE(SDMA, "amdgpu/sdma_5_2_6.bin", 34048, "3a163db00eb7e4752be8adbd61cf7dd8f08d924e59a6f798ced7dfcd89f340ed")
+GPU_FILE(SDMA, "amdgpu/sdma_5_2_7.bin", 34048, "16fe80dc866b323e15a06f51646ef0f036878ad34da66921fcdb8167207d6b2b")

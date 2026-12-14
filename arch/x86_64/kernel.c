@@ -4327,7 +4327,8 @@ void kernel64_main(void) {
         bool mounted = fat32_init();
         check(mounted, disk_posix() ? "native ATA/ext4 root mount" : "native ATA/FAT32 mount");
         { void btusb_firmware_init(void); btusb_firmware_init(); }
-        if (boot_option("rz616.fw")) { void rz_pci_probe(void); rz_pci_probe(); }
+        if (boot_option("gpu.fw")) { void gpu_firmware_probe(void); gpu_firmware_probe(); }
+        if (boot_option("rz616.fw") || boot_option("rz616.sta")) { void rz_pci_probe(void); rz_pci_probe(); }
         native_nic_late_init(); /* NIC firmware from /lib/firmware (kept for resume: before the baseline) */
         kernel_pages = memory_used_pages(); /* the mounted volume's caches are permanent */
         void osinstall_check(void); osinstall_check(); kernel_pages = memory_used_pages(); /* USB system -> internal disk (osinstall.c) */

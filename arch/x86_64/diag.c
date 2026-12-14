@@ -193,6 +193,7 @@ static void driver_status(struct out* o, const pci_device_t* p) {
         if (p->vendor_id == 0x10DE && p->device_id == 0x2F04) s(o,"GeForce RTX 5070: ");
         if (p->vendor_id == 0x1002 && p->device_id == 0x13C0) s(o,"AMD Radeon integrated graphics: ");
         const struct gpu_adapter* a = gpu_adapter_find(p->vendor_id, p->device_id);
+        if (a) { s(o,"firmware "); s(o,gpu_firmware_state(p->vendor_id)); s(o,", "); }
         if (a && a->size) {
             s(o,"BAR"); d(o,a->bar); s(o," CPU window MiB "); d(o,(uint32_t)(a->size >> 20));
             s(o,a->scanout ? ", boot scanout reserved" : ", no confirmed scanout");

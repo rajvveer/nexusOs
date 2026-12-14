@@ -131,7 +131,7 @@ static int receive_packet(void* opaque, uint8_t* header, unsigned capacity, unsi
             uint32_t flags = __atomic_load_n(&d->control, __ATOMIC_ACQUIRE);
             if (!(flags & DONE)) continue;
             unsigned n = (flags >> 16) & 0x3fff;
-            if (!(flags & LAST) || n < 36 || n > RZ_PACKET) {
+            if (!(flags & LAST) || n < (timeout ? 36U : 8U) || n > RZ_PACKET) {
                 q->failed = true;
                 return MT7922_FW_RESPONSE;
             }
@@ -142,8 +142,12 @@ static int receive_packet(void* opaque, uint8_t* header, unsigned capacity, unsi
             wr(q, regs[i] + 8, slot);
             return (int)n;
         }
+        if (!timeout) return -11;
         if (expired(q, start, timeout, spins)) { q->failed = true; return -110; }
     }
+}
+int rz_next_event(struct rz_transport* q, uint8_t packet[RZ_PACKET]) {
+    return receive_packet(q, packet, RZ_PACKET, 0);
 }
 static int receive(void* opaque, uint8_t header[36], unsigned timeout) {
     return receive_packet(opaque, header, 36, timeout);
