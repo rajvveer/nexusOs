@@ -330,9 +330,70 @@ static void render(void) {
     if (!failures) pass("GEM_CLOSE and the KMS primary node next to the render node");
 }
 
+/* Venus (Vulkan) needs host memory in the process: a second context with the VENUS capset, a host blob the host
+   allocates (blob_id 0 = shared memory, what Mesa's Venus driver uses for its rings), mapped through the device's
+   host-visible region. Skipped when the device offers no Venus (plain virgl). */
+struct virtgpu_blob { uint32_t blob_mem, blob_flags, bo_handle, res_handle; uint64_t size; uint32_t pad, cmd_size; uint64_t cmd, blob_id; };
+#define VIRTGPU_RESOURCE_CREATE_BLOB IOWR(0x4A, sizeof(struct virtgpu_blob))
+static void venus(void) {
+    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0, "open render node (venus)"); if (fd < 0) return;
+    uint64_t capsets = param(fd, 7), blob = param(fd, 3), visible = param(fd, 4);
+    printf("[64] GPU venus: capsets=%llx blob=%llu host_visible=%llu\n", (unsigned long long)capsets, (unsigned long long)blob, (unsigned long long)visible);
+    if (capsets == ~0ULL || !(capsets & (1 << 4)) || blob != 1 || visible != 1) { printf("[64] GPU venus not offered by this device\n"); close(fd); return; }
+    uint32_t caps[64] = {0};
+    struct virtgpu_get_caps g = {4, 0, (uint64_t)(uintptr_t)caps, sizeof(caps), 0};
+    CHECK(!drm_ioctl(fd, VIRTGPU_GET_CAPS, &g), "GET_CAPS venus");
+    printf("[64] GPU venus caps: wire=%u vk_xml=%x ext_command_serialization=%u ext_mesa=%u\n", caps[0], caps[1], caps[2], caps[3]);
+    struct virtgpu_context_param p[3] = {{1, 4}, {2, 64}, {3, 0}};
+    struct virtgpu_context_init init = {3, 0, (uint64_t)(uintptr_t)p};
+    CHECK(!drm_ioctl(fd, VIRTGPU_CONTEXT_INIT, &init), "CONTEXT_INIT venus with 64 rings");
+    enum { SIZE = 1 << 20 };
+    struct virtgpu_blob b = {.blob_mem = 2, .blob_flags = 1, .size = SIZE};
+    CHECK(!drm_ioctl(fd, VIRTGPU_RESOURCE_CREATE_BLOB, &b) && b.bo_handle && b.res_handle, "RESOURCE_CREATE_BLOB host3d mappable");
+    struct virtgpu_resource_info info = {.bo_handle = b.bo_handle};
+    CHECK(!drm_ioctl(fd, VIRTGPU_RESOURCE_INFO, &info) && info.res_handle == b.res_handle && info.blob_mem == 2, "RESOURCE_INFO blob_mem %u", info.blob_mem);
+    struct virtgpu_map m = {.handle = b.bo_handle};
+    CHECK(!drm_ioctl(fd, VIRTGPU_MAP, &m), "MAP host blob");
+    uint32_t* words = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m.offset);
+    CHECK(words != MAP_FAILED, "mmap host blob");
+    if (words != MAP_FAILED) {
+        bool same = true;
+        for (unsigned i = 0; i < SIZE / 4; i += 61) words[i] = i * 2654435761U;
+        for (unsigned i = 0; i < SIZE / 4; i += 61) if (words[i] != i * 2654435761U) { same = false; break; }
+        CHECK(same, "host blob memory keeps what the guest writes");
+        /* A second blob must not alias the first. */
+        struct virtgpu_blob c = {.blob_mem = 2, .blob_flags = 1, .size = SIZE};
+        CHECK(!drm_ioctl(fd, VIRTGPU_RESOURCE_CREATE_BLOB, &c) && c.bo_handle, "second host blob");
+        struct virtgpu_map m2 = {.handle = c.bo_handle};
+        CHECK(!drm_ioctl(fd, VIRTGPU_MAP, &m2), "MAP second host blob");
+        uint32_t* other = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, m2.offset);
+        CHECK(other != MAP_FAILED, "mmap second host blob");
+        if (other != MAP_FAILED) {
+            memset(other, 0x5A, SIZE);
+            same = true;
+            for (unsigned i = 0; i < SIZE / 4; i += 61) if (words[i] != i * 2654435761U) { same = false; break; }
+            CHECK(same, "two host blobs are separate memory");
+            CHECK(!munmap(other, SIZE), "munmap second host blob");
+        }
+        struct drm_gem_close gone = {c.bo_handle, 0};
+        CHECK(!drm_ioctl(fd, DRM_GEM_CLOSE, &gone), "GEM_CLOSE host blob");
+        /* fork: the child sees the same host memory (shared mapping). */
+        words[7] = 0x11223344;
+        pid_t child = fork();
+        if (!child) { if (words[7] != 0x11223344) _exit(3); words[7] = 0x55667788; _exit(0); }
+        int status = 0; waitpid(child, &status, 0);
+        CHECK(WIFEXITED(status) && !WEXITSTATUS(status) && words[7] == 0x55667788, "host blob shared with a forked child (status %x word %x)", status, words[7]);
+        CHECK(!munmap(words, SIZE), "munmap host blob");
+    }
+    close(fd);
+    if (!failures) pass("venus: context with 64 rings, host blobs created, mapped and shared (RESOURCE_CREATE_BLOB, host-visible memory)");
+}
+
 int main(void) {
     discovery();
     render();
+    venus();
     latency();
     if (failures) { printf("[64] GPU FAILURES=%d\n", failures); return 1; }
     printf("[64] GPU ALL PASSED: discovery, virgl rendering, fences, transfers, dma-buf sharing\n");
