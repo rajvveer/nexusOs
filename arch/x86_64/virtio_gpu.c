@@ -31,6 +31,7 @@
 #define PAYLOAD_LIMIT (8U << 20)
 #define CAPSET_LIMIT 8U
 #define RESOURCE_IDS 65536U
+#define FENCE_WINDOW 65536U   /* outstanding-fence bitmap: ids modulo this (a multiple of 64) */
 enum { DESC_NEXT = 1, DESC_WRITE = 2, DESC_INDIRECT = 4 };
 enum { STATUS_ACK = 1, STATUS_DRIVER = 2, STATUS_DRIVER_OK = 4, STATUS_FEATURES_OK = 8, STATUS_FAILED = 128 };
 enum { FEATURE_VIRGL = 0, FEATURE_EDID = 1, FEATURE_UUID = 2, FEATURE_BLOB = 3, FEATURE_CONTEXT_INIT = 4,
@@ -68,6 +69,8 @@ static struct {
     uint64_t features;
     struct queue control, cursor;
     uint64_t fence_issued, fence_done, last_kick, interest_until, progress_ns, progress_fence; bool stall_logged;
+    uint64_t* fence_pending; unsigned fences_outstanding; uint64_t fence_events;   /* ids not passed yet; fence_done: all ids <= it passed */
+    uint64_t hostmem_base, hostmem_size;   /* shared memory region 1 (host-visible blobs): guest-physical, not mapped here */
     struct capset capsets[CAPSET_LIMIT]; unsigned capset_count;
     uint32_t* resource_bitmap; uint32_t resource_hint;
     uint64_t commands, fences, kicks, errors; unsigned logged;
@@ -140,6 +143,17 @@ static bool queue_setup(struct queue* q, uint16_t number) {
 }
 static void queue_notify(struct queue* q) { barrier(); *q->notify = q->number; }
 
+/* Fences of different context rings (Venus: one timeline per VkQueue; ring 0 passes at once) complete out of id
+ * order, so beside the low-water mark there is a bit per outstanding id. A fenced command holds its queue slot until
+ * its fence passed, so at most QUEUE_LIMIT are outstanding; queue_submit never issues an id whose bit (an id one
+ * window older) is still set, which keeps "bit clear and id <= issued" equal to "passed". */
+static bool fence_bit(uint64_t id) { return gpu.fence_pending && (gpu.fence_pending[(id % FENCE_WINDOW) >> 6] >> (id & 63) & 1); }
+static void fence_finished(uint64_t id) {
+    if (gpu.fence_pending) gpu.fence_pending[(id % FENCE_WINDOW) >> 6] &= ~(1ULL << (id & 63));
+    if (gpu.fences_outstanding) gpu.fences_outstanding--;
+    while (gpu.fence_done < gpu.fence_issued && !fence_bit(gpu.fence_done + 1)) gpu.fence_done++;
+    gpu.fence_events++;
+}
 static void request_free(struct request* r) {
     if (r->payload) arena_free(r->payload, r->payload_bytes);
     if (r->response_alloc) arena_free(r->response_alloc, r->response_bytes);
@@ -148,7 +162,7 @@ static void request_free(struct request* r) {
 static void complete(struct request* r) {
     const struct ctrl_hdr* answer = (const void*)r->response;
     r->result = answer->type;
-    if (r->fenced && r->fence > gpu.fence_done) gpu.fence_done = r->fence;
+    if (r->fenced) fence_finished(r->fence);
     if (r->result >= RESP_ERR) {
         gpu.errors++;
         if (gpu.logged < 32) {
@@ -176,9 +190,9 @@ static void reap(struct queue* q) {
     if (any) task_wake_channel(q);
 }
 static void reap_all(void) {
-    uint64_t before = gpu.fence_done;
+    uint64_t before = gpu.fence_events;
     reap(&gpu.control); reap(&gpu.cursor);
-    if (gpu.fence_done != before) { task_wake_channel(&gpu.fence_channel); drm_fences_signaled(); }
+    if (gpu.fence_events != before) { task_wake_channel(&gpu.fence_channel); drm_fences_signaled(); }
 }
 void virtio_gpu_poll(void) {
     if (!gpu.ready) return;
@@ -189,9 +203,9 @@ void virtio_gpu_poll(void) {
         uint32_t events = read32(gpu.device, 0);
         if (events) { write32(gpu.device, 4, events); if (events & 1) kms_display_event(); }
     }
-    if (gpu.fence_issued > gpu.fence_done) {
+    if (gpu.fences_outstanding) {
         uint64_t now = native_clock_ns();
-        if (gpu.progress_fence != gpu.fence_done || !gpu.progress_ns) { gpu.progress_fence = gpu.fence_done; gpu.progress_ns = now; gpu.stall_logged = false; }
+        if (gpu.progress_fence != gpu.fence_events || !gpu.progress_ns) { gpu.progress_fence = gpu.fence_events; gpu.progress_ns = now; gpu.stall_logged = false; }
         else if (!gpu.stall_logged && now - gpu.progress_ns > 5000000000ULL) {
             gpu.stall_logged = true; /* diagnostic: the host has not retired a fence for 5 s */
             log_hex("[64] VIRTIO-GPU fence stall done=", gpu.fence_done); log_hex(" issued=", gpu.fence_issued);
@@ -213,11 +227,17 @@ static int pause_until(void* channel, uint64_t until, bool interruptible) {
     return 0;
 }
 static void queue_submit(struct queue* q, struct request* r) {
-    while (!q->free_count) {
-        reap_all();
-        if (q->free_count) break;
-        queue_notify(q);
-        pause_until(q, native_clock_ns() + 1000000ULL, false);
+    for (;;) {   /* a free slot and, for a fenced command, a free bit for its id (see fence_bit) */
+        if (!q->free_count) {
+            reap_all();
+            if (!q->free_count) { queue_notify(q); pause_until(q, native_clock_ns() + 1000000ULL, false); continue; }
+        }
+        if (r->fenced && fence_bit(gpu.fence_issued + 1)) {
+            reap_all();
+            if (fence_bit(gpu.fence_issued + 1)) { queue_notify(q); pause_until(&gpu.fence_channel, native_clock_ns() + 1000000ULL, false); }
+            continue;
+        }
+        break;
     }
     uint16_t slot = q->free[--q->free_count];
     unsigned count = 0;
@@ -227,6 +247,8 @@ static void queue_submit(struct queue* q, struct request* r) {
     if (r->fenced) {
         struct ctrl_hdr* header = (void*)r->command;
         r->fence = ++gpu.fence_issued; header->flags |= 1; header->fence_id = r->fence; gpu.fences++;
+        if (gpu.fence_pending) gpu.fence_pending[(r->fence % FENCE_WINDOW) >> 6] |= 1ULL << (r->fence & 63);
+        gpu.fences_outstanding++;
     }
     q->slots[slot] = r;
     q->descs[slot] = (struct desc){virt_to_phys(r->table), count * (uint32_t)sizeof(struct desc), DESC_INDIRECT, 0};
@@ -292,23 +314,31 @@ unsigned virtio_gpu_scanouts(void) { if (!gpu.ready) return 0; uint32_t n = read
 bool virtio_gpu_vga(void) { return gpu.pci && pci_read16(gpu.pci->bus, gpu.pci->device, gpu.pci->function, 0x0A) == 0x0300; }
 void virtio_gpu_drain(void) {
     uint64_t deadline = native_clock_ns() + 5000000000ULL; /* a wedged host must not hang process teardown */
-    while (gpu.ready &&(gpu.control.free_count != gpu.control.size || gpu.cursor.free_count != gpu.cursor.size || gpu.fence_done < gpu.fence_issued)) {
+    while (gpu.ready &&(gpu.control.free_count != gpu.control.size || gpu.cursor.free_count != gpu.cursor.size || gpu.fences_outstanding)) {
         virtio_gpu_fence_interest();
         virtio_gpu_poll();
-        if (gpu.control.free_count == gpu.control.size && gpu.cursor.free_count == gpu.cursor.size && gpu.fence_done >= gpu.fence_issued) break;
+        if (gpu.control.free_count == gpu.control.size && gpu.cursor.free_count == gpu.cursor.size && !gpu.fences_outstanding) break;
         if (native_clock_ns() >= deadline) { vga_print("[64] VIRTIO-GPU drain timed out; freed objects stay queued\n"); break; }
         pause_until(&gpu.fence_channel, native_clock_ns() + 1000000ULL, false);
     }
 }
 bool virtio_gpu_feature(unsigned bit) { return bit < 64 && (gpu.features >> bit & 1); }
 uint64_t virtio_gpu_fence_completed(void) { return gpu.fence_done; }
+bool virtio_gpu_fence_signaled(uint64_t fence) {
+    if (fence <= gpu.fence_done) return true;
+    return fence <= gpu.fence_issued && !fence_bit(fence);
+}
+bool virtio_gpu_host_visible(uint64_t* base, uint64_t* size) {
+    if (!gpu.present || !gpu.hostmem_size || !(gpu.features >> FEATURE_BLOB & 1)) return false;
+    *base = gpu.hostmem_base; *size = gpu.hostmem_size; return true;
+}
 uint64_t virtio_gpu_fence_issued(void) { return gpu.fence_issued; }
 int virtio_gpu_fence_wait(uint64_t fence, uint64_t deadline, bool interruptible) {
     if (!gpu.ready) return 0;
-    while (gpu.fence_done < fence) {
+    while (!virtio_gpu_fence_signaled(fence)) {
         virtio_gpu_fence_interest();
         virtio_gpu_poll();
-        if (gpu.fence_done >= fence) break;
+        if (virtio_gpu_fence_signaled(fence)) break;
         uint64_t now = native_clock_ns();
         if (deadline && now >= deadline) return -110;
         uint64_t until = now + 1000000ULL; if (deadline && until > deadline) until = deadline;
@@ -382,6 +412,14 @@ bool virtio_gpu_init(void) {
         uint32_t offset = pci_read32(d->bus, d->device, d->function, (uint8_t)(cap + 8));
         uint32_t length = pci_read32(d->bus, d->device, d->function, (uint8_t)(cap + 12));
         uint64_t base = bar_address(d, bar);
+        if (type == 8 && base) {   /* VIRTIO_PCI_CAP_SHARED_MEMORY_CFG (struct virtio_pci_cap64): id 1 = host-visible blob memory */
+            uint64_t region_offset = offset | (uint64_t)pci_read32(d->bus, d->device, d->function, (uint8_t)(cap + 16)) << 32;
+            uint64_t region_length = length | (uint64_t)pci_read32(d->bus, d->device, d->function, (uint8_t)(cap + 20)) << 32;
+            if (pci_read8(d->bus, d->device, d->function, (uint8_t)(cap + 5)) == 1 && region_length >= PAGE && !((base + region_offset) & (PAGE - 1))) {
+                gpu.hostmem_base = base + region_offset; gpu.hostmem_size = region_length & ~(PAGE - 1);
+            }
+            continue;
+        }
         if (!base || type < 1 || type > 4 || type == 3) continue;
         uint64_t mapped = gpu_bar_map(base + offset, length);
         if (!mapped) { log_hex("[64] VIRTIO-GPU cannot map BAR at ", base); vga_print("\n"); return false; }
@@ -414,7 +452,9 @@ bool virtio_gpu_init(void) {
         write8(gpu.common, 0x14, STATUS_FAILED); vga_print("[64] VIRTIO-GPU queue setup failed\n"); return false;
     }
     gpu.resource_bitmap = (uint32_t*)arena_alloc(RESOURCE_IDS / 8);
-    if (!gpu.resource_bitmap) { write8(gpu.common, 0x14, STATUS_FAILED); return false; }
+    gpu.fence_pending = (uint64_t*)arena_alloc(FENCE_WINDOW / 8);
+    if (!gpu.resource_bitmap || !gpu.fence_pending) { write8(gpu.common, 0x14, STATUS_FAILED); return false; }
+    memset(gpu.fence_pending, 0, FENCE_WINDOW / 8);
     gpu.resource_hint = 1;
     write8(gpu.common, 0x14, STATUS_ACK | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
     gpu.pci = d; gpu.ready = true; gpu.present = virgl;
@@ -436,6 +476,10 @@ bool virtio_gpu_init(void) {
     }
     log_hex("[64] VIRTIO-GPU virgl ready features=", gpu.features); log_hex(" scanouts=", read32(gpu.device, 8));
     log_hex(" pci=", virtio_gpu_pci_location()); vga_print("\n");
+    if (gpu.hostmem_size) {
+        log_hex("[64] VIRTIO-GPU host-visible memory base=", gpu.hostmem_base); log_hex(" size=", gpu.hostmem_size);
+        vga_print(gpu.features >> FEATURE_BLOB & 1 ? " (blob resources)\n" : " (unused: no blob feature)\n");
+    }
     return true;
 }
 

@@ -1,0 +1,14 @@
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index c7f177666c..faafab46bb 100644
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -93,7 +93,8 @@ void sdl2_window_create(struct sdl2_console *scon)
+     } else {
+         flags |= SDL_WINDOW_RESIZABLE;
+     }
+-    if (scon->hidden) {
++    /* NexusOS tests: QEMU_SDL_HIDDEN keeps the window hidden from the start (headless runs on a desktop PC). */
++    if (scon->hidden || getenv("QEMU_SDL_HIDDEN")) {
+         flags |= SDL_WINDOW_HIDDEN;
+     }
+ #ifdef CONFIG_OPENGL

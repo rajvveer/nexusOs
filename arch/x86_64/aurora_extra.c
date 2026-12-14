@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include "aurora_extra.h"
 #include "aurora_places.h"
+#include "aurora_steam.h"   /* steam.exe opened in Files starts as from Launchpad */
 #include "../../kernel/window.h"
 #include "../../kernel/appui.h"
 #include "../../kernel/macui.h"
@@ -149,8 +150,12 @@ static bool windows_program(const char *full){
 }
 static void wine_open(const char *full){
     if(access("/usr/bin/wine",X_OK)){strcpy(message,"Windows programs need Wine: install it with wine_install.py.");return;}
+    bool steam=steam_program(full);int session=0;   /* aurora_steam.h: Wine's X11 driver, its options, first program of the session */
+    if(steam){int allowed=steam_start_allowed(&session);if(allowed){snprintf(message,sizeof(message),"%s",allowed==-EBUSY?STEAM_BUSY_TEXT:STEAM_NO_X11_TEXT);return;}}
     pid_t pid=fork();if(pid<0){error("Start Windows program");return;}
-    if(!pid){aurora_child_disconnect();if(chdir(path)){}setsid();execl("/usr/bin/wine","wine","start","/unix",full,(char *)NULL);perror("Start Windows program");_exit(127);}
+    if(!pid){aurora_child_disconnect();if(chdir(path)){}setsid();
+        if(steam){steam_child_setup(session);execl("/usr/bin/wine","wine",full,STEAM_OPTION_1,STEAM_OPTION_2,(char *)NULL);perror("Start Steam");_exit(127);}
+        execl("/usr/bin/wine","wine","start","/unix",full,(char *)NULL);perror("Start Windows program");_exit(127);}
     printf("[64] AURORA FILES WINE pid=%ld path=%s\n",(long)pid,full);fflush(stdout);strcpy(message,"Starting the Windows program with Wine...");
 }
 static void files_open(void){
