@@ -1,0 +1,184 @@
+{
+ "format": 1,
+ "debian": {
+  "suite": "trixie",
+  "index": "tools/chrome-packages/debian-Packages.xz",
+  "index_bytes": 9678380,
+  "index_sha256": "7778d3e3f303b7ddb8ce0fe7c8d57473a076c6bf2e8f241f75421d2396352498",
+  "packages": [
+   {
+    "name": "mesa-vulkan-drivers",
+    "version": "25.0.7-2+deb13u1",
+    "url": "https://deb.debian.org/debian/pool/main/m/mesa/mesa-vulkan-drivers_25.0.7-2+deb13u1_amd64.deb",
+    "bytes": 14185752,
+    "sha256": "caf2f7d296b7522efe74e40a74bce762a3ce84c33b53b5e54e1248ac2e0a13a5",
+    "license": "MIT and others (the package's copyright file is installed as /usr/share/licenses/mesa-vulkan-drivers.txt)",
+    "files": {
+     "usr/lib/x86_64-linux-gnu/libvulkan_lvp.so": {
+      "from": "usr/lib/x86_64-linux-gnu/libvulkan_lvp.so",
+      "bytes": 10883720,
+      "sha256": "0004262f4dc95585492d55925face67a79a7c869ad8760b42ae01bd0bdb807a2"
+     },
+     "usr/share/vulkan/icd.d/lvp_icd.json": {
+      "from": "usr/share/vulkan/icd.d/lvp_icd.json",
+      "bytes": 135,
+      "sha256": "9a6a0d616f3f2efc2d227f89653047e5330ff634b0519ffbf1b2c60dc1c0e0e7"
+     },
+     "usr/share/licenses/mesa-vulkan-drivers.txt": {
+      "from": "usr/share/doc/mesa-vulkan-drivers/copyright",
+      "bytes": 14847,
+      "sha256": "55268f06fbc193ee1a4fe694045a9cec58ba727d74bb17b5b1d54de36873a038"
+     }
+    }
+   }
+  ]
+ },
+ "dxvk": {
+  "version": "3.1.1",
+  "url": "https://github.com/doitsujin/dxvk/releases/download/v3.1.1/dxvk-3.1.1.tar.gz",
+  "bytes": 18041512,
+  "sha256": "40565b4a724aadc4433fa4e010b4b23916d9b1f1baeee64e17186db94f54e608",
+  "license_url": "https://raw.githubusercontent.com/doitsujin/dxvk/v3.1.1/LICENSE",
+  "license_bytes": 1074,
+  "license_sha256": "a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64",
+  "license": "zlib/libpng",
+  "files": {
+   "usr/lib/dxvk/x32/d3d9.dll": {
+    "from": "dxvk-3.1.1/x32/d3d9.dll",
+    "bytes": 7856142,
+    "sha256": "265888c31ca78dffa290c39cb7e50bfb02762590e41927906e46fb32f01497fa"
+   },
+   "usr/lib/dxvk/x32/d3d11.dll": {
+    "from": "dxvk-3.1.1/x32/d3d11.dll",
+    "bytes": 8192014,
+    "sha256": "f44543cbe5c40202915a02ed6e9ac8140c3524e846ae67b01f6faa79485d1fd3"
+   },
+   "usr/lib/dxvk/x32/d3d8.dll": {
+    "from": "dxvk-3.1.1/x32/d3d8.dll",
+    "bytes": 1687566,
+    "sha256": "9152ba43386e756790a66f61cdcee01b3287d156d4161c7456d816faa82fc364"
+   },
+   "usr/lib/dxvk/x32/d3d10core.dll": {
+    "from": "dxvk-3.1.1/x32/d3d10core.dll",
+    "bytes": 180238,
+    "sha256": "110c41a5f67a0ab6d4eea586708883ce05aede204a0df6665e6362669079c2ba"
+   },
+   "usr/lib/dxvk/x32/dxgi.dll": {
+    "from": "dxvk-3.1.1/x32/dxgi.dll",
+    "bytes": 5877774,
+    "sha256": "abd1449dc28d536a4289c256ae7f4b6bbd15fa552792b7170c2ddece473c8bda"
+   },
+   "usr/lib/dxvk/x64/d3d9.dll": {
+    "from": "dxvk-3.1.1/x64/d3d9.dll",
+    "bytes": 7286798,
+    "sha256": "c126316f7478eaff1ad8087702eda5930f2400187b9c8b3592219c34f6632780"
+   },
+   "usr/lib/dxvk/x64/d3d11.dll": {
+    "from": "dxvk-3.1.1/x64/d3d11.dll",
+    "bytes": 7483406,
+    "sha256": "0a203b6255c893430f0a8461c618962df04e62aa41538d5a875b21868317cf9f"
+   },
+   "usr/lib/dxvk/x64/d3d8.dll": {
+    "from": "dxvk-3.1.1/x64/d3d8.dll",
+    "bytes": 1564686,
+    "sha256": "bd65cebf8ece6f80a841a16d98bdf5b76894c172b7ba344180baa17a4d00680c"
+   },
+   "usr/lib/dxvk/x64/d3d10core.dll": {
+    "from": "dxvk-3.1.1/x64/d3d10core.dll",
+    "bytes": 122894,
+    "sha256": "beffdd081dce91c2bccdc87845b88cbbb7848d39d4642143462d2556d69bd5d9"
+   },
+   "usr/lib/dxvk/x64/dxgi.dll": {
+    "from": "dxvk-3.1.1/x64/dxgi.dll",
+    "bytes": 5414926,
+    "sha256": "e3c1178eb7f0dd59f91bcfcc257549e5b9cfdb5e8508719293de7f8704f53160"
+   }
+  }
+ },
+ "glx": {
+  "name": "libglx-mesa0",
+  "version": "25.0.7-2+deb13u1",
+  "url": "https://deb.debian.org/debian/pool/main/m/mesa/libglx-mesa0_25.0.7-2+deb13u1_amd64.deb",
+  "snapshot": "https://snapshot.debian.org/archive/debian/20250701T000000Z/pool/main/m/mesa/libglx-mesa0_25.0.7-2+deb13u1_amd64.deb",
+  "bytes": 143408,
+  "sha256": "2e6ab57de9931e890621d3ade04213b06e7142a4ae8a72a1756c44d0271aaeb7",
+  "license": "MIT (the package's copyright file is installed as /usr/share/licenses/libglx-mesa0.txt)",
+  "files": {
+   "usr/lib/x86_64-linux-gnu/libGLX_mesa.so.0": {
+    "from": "usr/lib/x86_64-linux-gnu/libGLX_mesa.so.0.0.0",
+    "bytes": 446776,
+    "sha256": "9abdae7df51fef149a1d343ae6f1c6c8e4afb8984b9fa0ef540a3d1010f19072"
+   },
+   "usr/share/licenses/libglx-mesa0.txt": {
+    "from": "usr/share/doc/libglx-mesa0/copyright",
+    "bytes": 14847,
+    "sha256": "55268f06fbc193ee1a4fe694045a9cec58ba727d74bb17b5b1d54de36873a038"
+   }
+  },
+  "deps": [
+   {
+    "name": "libxcb-glx0",
+    "version": "1.17.0-2+b1",
+    "url": "https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-glx0_1.17.0-2+b1_amd64.deb",
+    "snapshot": "https://snapshot.debian.org/archive/debian/20250701T000000Z/pool/main/libx/libxcb/libxcb-glx0_1.17.0-2+b1_amd64.deb",
+    "bytes": 122380,
+    "sha256": "cc59a3fa1c4ce376c3a32798179950810bd7b9be9a35bc76de1f5b5e7cc3925e",
+    "files": {
+     "usr/lib/x86_64-linux-gnu/libxcb-glx.so.0": {
+      "from": "usr/lib/x86_64-linux-gnu/libxcb-glx.so.0.0.0",
+      "bytes": 116808,
+      "sha256": "f5e5cc234f82dde4de1d1b604edb70c4ffa2dd41ce7ec9682cd7a6c985c35bca"
+     }
+    }
+   }
+  ]
+ },
+ "venus": {
+  "name": "mesa-vulkan-drivers",
+  "suite": "trixie-backports",
+  "version": "26.1.6-1~bpo13+1",
+  "url": "https://deb.debian.org/debian/pool/main/m/mesa/mesa-vulkan-drivers_26.1.6-1~bpo13+1_amd64.deb",
+  "bytes": 19718352,
+  "sha256": "e2d4a843b8c55ed17c1e8856805f67b553b013b6ce5f15faeec4db7d4d38ff90",
+  "license": "MIT and others (the package's copyright file is installed as /usr/share/licenses/mesa-vulkan-drivers-venus.txt)",
+  "files": {
+   "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so": {
+    "from": "usr/lib/x86_64-linux-gnu/libvulkan_virtio.so",
+    "bytes": 1744152,
+    "sha256": "af0035199d89d04a30d5ecf41096348843023fa580c04fa94dc03aa16b6ed635"
+   },
+   "usr/share/vulkan/icd.d/virtio_icd.json": {
+    "from": "usr/share/vulkan/icd.d/virtio_icd.json",
+    "bytes": 138,
+    "sha256": "1750a1025414936d30b9a10e6d243e2d12fe125c87f90ab1231dd6fc5593cfaa"
+   },
+   "usr/share/licenses/mesa-vulkan-drivers-venus.txt": {
+    "from": "usr/share/doc/mesa-vulkan-drivers/copyright",
+    "bytes": 14898,
+    "sha256": "6814e1f8e3f030aa74ee8cb9f357fad706631d68d59adcd7192bc96e05199688"
+   }
+  },
+  "deps": [
+   {
+    "name": "libdisplay-info2",
+    "suite": "trixie",
+    "version": "0.2.0-2",
+    "url": "https://deb.debian.org/debian/pool/main/libd/libdisplay-info/libdisplay-info2_0.2.0-2_amd64.deb",
+    "bytes": 73868,
+    "sha256": "961924d484d4c14b6decb76cf0e860a1e7b6c89bfc85e527d873a89faf24b846",
+    "files": {
+     "usr/lib/x86_64-linux-gnu/libdisplay-info.so.2": {
+      "from": "usr/lib/x86_64-linux-gnu/libdisplay-info.so.0.2.0",
+      "bytes": 218976,
+      "sha256": "8c996e9b357a4aa84de151c529e2eaa134feb65d5bf2eed870bd10b39a31815d"
+     },
+     "usr/share/licenses/libdisplay-info2.txt": {
+      "from": "usr/share/doc/libdisplay-info2/copyright",
+      "bytes": 21039,
+      "sha256": "930284fda1dc073a97421da7a6f92df5b6b05ce435707206eaf182aa51c4dae4"
+     }
+    }
+   }
+  ]
+ }
+}
