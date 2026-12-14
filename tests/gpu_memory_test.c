@@ -109,7 +109,7 @@ static void finish_discovery(void) {
 static void amd_table(bool wide, unsigned rev) {
     memset(discovery,0,sizeof(discovery));
     uint8_t* t = discovery+80;
-    unsigned len = wide ? 116 : 108;
+    unsigned len = wide ? 132 : 120;
     memcpy(discovery,"\x07\x14\x21\x28",4);
     discovery[4] = wide ? 2 : 1;
     if (wide) discovery[12] = 1;
@@ -119,21 +119,28 @@ static void amd_table(bool wide, unsigned rev) {
     t[4] = wide ? 4 : 3;
     t[6] = len; t[12] = 1; t[16] = 160;
     t[78] = wide;
-    t[82] = 2;
+    t[82] = 3;
     uint8_t* gc = t+84;
     uint8_t* dma = gc+(wide ? 16 : 12);
     gc[0] = 11; gc[3] = 1; gc[4] = 10; gc[5] = 3; gc[6] = 6;
     dma[0] = 42; dma[3] = 1; dma[4] = 5; dma[5] = 2; dma[6] = rev;
+    uint8_t* mp = dma+(wide ? 16 : 12);
+    mp[0] = 255; mp[3] = 1; mp[4] = 13; mp[6] = 5;
+    mp[9] = 0x60; mp[10] = 1;
+    if (wide) mp[11] = 0xc0;
     finish_discovery();
 }
 static unsigned reads;
-static uint32_t boot, memory;
+static uint32_t boot, memory, sos=1, mailbox=0x80000000;
 static bool hardware_read(void* ctx, unsigned bar, uint64_t reg, void* out, unsigned size) {
     assert(ctx == &reads);
     reads++;
     if (size == 10240) {
         assert(!bar && reg == ((uint64_t)memory<<20)-65536);
         memcpy(out,discovery,size);
+    } else if (bar==5 && reg>=0x58000) {
+        assert(size==4 && (reg==0x58244 || reg==0x58200));
+        memcpy(out,reg==0x58244 ? &sos : &mailbox,4);
     } else {
         assert(size == 4 && ((!bar && (!reg || reg == 0x1183a4)) || (bar == 5 && reg == 0x378c)));
         memcpy(out,reg ? &memory : &boot,4);
@@ -153,6 +160,18 @@ static void probe(void) {
         amd_table(i,6+i);
         assert(!gpu_chip_probe(0x1002,0x13c0,&bus,&chip));
         assert(chip.gc == 0x0a0306 && chip.sdma == 0x050206+i && chip.memory_mib == 512);
+        assert(chip.mp0==0x0d0005 && chip.mp0_base==0x16000 && chip.psp_ready);
+        mailbox |= 3;
+        assert(!gpu_chip_probe(0x1002,0x13c0,&bus,&chip) && !chip.psp_ready);
+        mailbox=0x80000000;
+        sos=0xffffffff;
+        assert(!gpu_chip_probe(0x1002,0x13c0,&bus,&chip) && !chip.psp_ready);
+        sos=1;
+        unsigned mp=i ? 196 : 188;
+        discovery[mp+10]=2;
+        finish_discovery();
+        assert(!gpu_chip_probe(0x1002,0x13c0,&bus,&chip) && !chip.psp_ready);
+        amd_table(i,6+i);
         for (unsigned n = 0; n < half(discovery+10); n++)
             assert(gpu_amd_discover(discovery,n,&chip) == -74);
         discovery[168] ^= 1;

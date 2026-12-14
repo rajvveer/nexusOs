@@ -43,7 +43,8 @@ int gpu_copy_submit(struct gpu_queue*, uint64_t src, uint64_t dst, uint32_t byte
 int gpu_copy_poll(struct gpu_queue*);
 uint64_t gpu_rebar_size(const volatile uint32_t* config, unsigned bar);
 struct gpu_chip {
-    uint32_t memory_mib, boot, gc, sdma;
+    uint32_t memory_mib, boot, gc, sdma, mp0, mp0_base;
+    bool psp_ready;
 };
 struct gpu_reader {
     void* context;

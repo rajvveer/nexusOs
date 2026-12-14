@@ -1,10 +1,11 @@
 /* Inspect the selected vendor image without enabling a DMA engine. All
  * file offsets refer to host memory, never to physical GPU addresses. */
 #include "gpu_memory.h"
+#include "gpu_gsp.h"
 
 enum image_kind { GSP, FMC, BOOTLOADER, GC, SDMA };
 struct gpu_image {
-    uint32_t offset, bytes, signature, signature_bytes;
+    uint32_t offset, bytes, signature, signature_bytes, hash, key;
 };
 static unsigned u16(const uint8_t* b) { return b[0] | ((unsigned)b[1] << 8); }
 static unsigned u32(const uint8_t* b) { return u16(b) | (u16(b+2) << 16); }
@@ -45,8 +46,22 @@ static bool sections(const uint8_t* b, unsigned n, bool gsp, struct gpu_image* v
             view->signature_bytes = size;
         } else if (gsp && equals(name,left,".fwversion")) {
             version = size == 8 && equals(b+off,size,"570.144");
-        } else if (!gsp && equals(name,left,"hash")) hash = size == 48;
-        else if (!gsp && equals(name,left,"publickey")) key = size == 97;
+        } else if (!gsp && equals(name,left,"hash")) {
+            if (hash || size != 48) return false;
+            hash = true; view->hash = off;
+        } else if (!gsp && equals(name,left,"publickey")) {
+            if (key || size != 97) return false;
+            key = true; view->key = off;
+        }
+    }
+    if (!gsp) {
+        unsigned pos[] = {view->hash,view->key,view->signature,view->offset};
+        unsigned len[] = {48,97,96,view->bytes};
+        for (unsigned i=0;i<4;i++) {
+            if (pos[i]<52) return false;
+            for (unsigned j=0;j<i;j++)
+                if (pos[i]<pos[j]+len[j] && pos[j]<pos[i]+len[i]) return false;
+        }
     }
     return version && hash && key && view->bytes && view->signature_bytes &&
         (view->offset + view->bytes <= view->signature || view->signature + view->signature_bytes <= view->offset);
@@ -127,7 +142,26 @@ static bool stage_payload(enum image_kind kind, const struct gpu_image* view,
     return true;
 }
 
+/* Only consume a successfully parsed, pinned image. All three allocations
+ * must remain resident while the firmware descriptor graph is in use. */
+static void collect_gsp(struct gsp_images* f, enum image_kind kind, const struct gpu_image* v,
+                        const uint8_t* file, const struct gpu_stage* stage) {
+    if (kind == FMC) {
+        f->fmc = stage->image;
+        for (unsigned i=0;i<sizeof(f->hash);i++) f->hash[i] = file[v->hash+i];
+        for (unsigned i=0;i<sizeof(f->key);i++) f->key[i] = file[v->key+i];
+        for (unsigned i=0;i<sizeof(f->sig);i++) f->sig[i] = file[v->signature+i];
+    } else if (kind == BOOTLOADER) {
+        f->boot = stage->image; f->boot_size = stage->bytes;
+        f->manifest = u32(file+56); f->data = u32(file+64); f->code = u32(file+72);
+    } else if (kind == GSP) {
+        f->radix = stage->root; f->signature = stage->signature; f->fw_size = stage->bytes;
+    }
+}
+
 #ifndef NEXUS_HOSTED
+#include "native.h"
+#include "pcidev.h"
 #include "netdrv.h"
 #include "../../kernel/vga.h"
 #define GPU_FILE(k,name,size,sha) {k,{name,size,sha}},
@@ -137,9 +171,34 @@ static const struct { enum image_kind kind; struct netdrv_firmware_pin pin; } im
 #undef GPU_FILE
 static const char* states[2] = {"unchecked","unchecked"};
 const char* gpu_firmware_state(uint16_t vendor) { return states[vendor == 0x1002]; }
+static uint32_t fsp_read(void* page, unsigned reg) {
+    return reg == 0x200bc ? mmio_read32(page,reg & 4095) : 0xffffffff;
+}
+static uint64_t boot_ms(void* page) { (void)page; return native_clock_ns()/1000000; }
+static const char* check_fsp(const pci_device_t* pci, const struct gsp_images* f, unsigned mb) {
+    struct gsp_launch launch = {0};
+    uint8_t* work = (uint8_t*)arena_alloc(GSP_WORK_BYTES);
+    if (!work) return "FMC workspace unavailable";
+    int rc = gsp_prepare(&launch,f,mb,work,virt_to_phys(work),GSP_WORK_BYTES);
+    arena_free((uint64_t)work,GSP_WORK_BYTES);
+    if (rc) return "FMC descriptor error";
+    uint64_t base = pci_bar_address(pci,0);
+    if (!base || (base & 4095) || base > ~0ULL-0x21000) return "FSP BAR unavailable";
+    volatile void* page = pci_mmio_map(base+0x20000,4096);
+    if (!page) return "FSP mapping failed";
+    struct gsp_io io = {(void*)page,fsp_read,NULL,boot_ms};
+    rc = gsp_ready(&io);
+    if (rc) return rc == -110 ? "FSP timeout" : "FSP unavailable";
+    return "FSP ready, FMC layout verified, RM offline";
+}
 void gpu_firmware_probe(void) {
     for (unsigned amd = 0; amd < 2; amd++) {
-        if (!pci_find_device(amd ? 0x1002 : 0x10de,amd ? 0x13c0 : 0x2f04)) continue;
+        const pci_device_t* pci = pci_find_device(amd ? 0x1002 : 0x10de,amd ? 0x13c0 : 0x2f04);
+        if (!pci) continue;
+        struct gsp_images bundle = {0};
+        uint8_t* held[3] = {0};
+        unsigned lengths[3] = {0};
+        bool valid = true;
         const struct gpu_adapter* a = gpu_adapter_find(amd ? 0x1002 : 0x10de,amd ? 0x13c0 : 0x2f04);
         if (!a || a->probe_error) {
             states[amd] = "hardware discovery failed";
@@ -175,19 +234,25 @@ void gpu_firmware_probe(void) {
                             if (image[0] != data[view.offset] ||
                                 image[stage.bytes-1] != data[view.offset+stage.bytes-1]) rc = -5;
                         }
-                        /* A future firmware owner must hold these mappings across
-                         * authentication. No controller has seen the address yet. */
-                        arena_free((uint64_t)block,bytes);
+                        if (!rc && kind <= BOOTLOADER && !held[kind]) {
+                            held[kind] = block; lengths[kind] = bytes;
+                            collect_gsp(&bundle,kind,&view,data,&stage);
+                        } else arena_free((uint64_t)block,bytes);
                     }
                 }
                 netdrv_firmware_free(data,size);
             }
             if (rc) {
+                valid = false;
                 states[amd] = rc == -2 ? "file missing" : "verification failed";
                 vga_print("[64] GPU firmware check failed for "); vga_print(images[i].pin.name); vga_print("\n");
                 break;
             }
         }
+        if (valid && !amd && a->chip.memory_mib)
+            states[amd] = check_fsp(pci,&bundle,a->chip.memory_mib);
+        for (unsigned i=0;i<3;i++)
+            if (held[i]) arena_free((uint64_t)held[i],lengths[i]);
         vga_print(amd ? "[64] Radeon firmware " : "[64] GB205 firmware ");
         vga_print(states[amd]); vga_print("\n");
     }

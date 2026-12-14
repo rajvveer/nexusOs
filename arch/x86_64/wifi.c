@@ -12,7 +12,7 @@
  * stations and the interface. Robust management frames are CCMP-protected to MFP peers (BIP for group addressed).
  * Everything runs under the BKL (syscalls and the network poll). */
 #include "wifi.h"
-#include "mt7922mac.h"
+#include "mt7922station.h"
 #include "nlmsg.h"
 #include "nl80211_defs.h"
 #include "../../kernel/string.h"
@@ -482,6 +482,10 @@ int wifi_authenticate(struct wifi_vif* v, const uint8_t* bssid, unsigned freq, c
     else if (!sae_next && v->sme != WIFI_IDLE) { v->sme = WIFI_IDLE; v->pending_len = 0; }
     if (r->scanning) wifi_scan_abort(v);
     if (radio_tune(r, b->freq)) return -5;
+    if (r->prepare_peer) {
+        int rc = r->prepare_peer(r,b);
+        if (rc) return rc;
+    }
     v->freq = b->freq;
     memcpy(v->bssid, bssid, 6); memcpy(v->ssid, ssid, ssid_len); v->ssid_len = (uint8_t)ssid_len; v->auth_alg = alg;
     uint8_t* f = v->pending; mgmt_header(v, f, 11, bssid, bssid);
@@ -533,7 +537,8 @@ int wifi_deauthenticate(struct wifi_vif* v, const uint8_t* bssid, uint16_t reaso
     return 0;
 }
 static void sta_auth_rx(struct wifi_vif* v, const uint8_t* f, unsigned length, const struct wifi_rx_status* st) {
-    if (v->sme != WIFI_AUTHENTICATING || memcmp(f + 10, v->bssid, 6) || length < 30) return;
+    if (length < 30 || v->sme != WIFI_AUTHENTICATING || st->freq != v->freq ||
+        memcmp(f + 10,v->bssid,6) || memcmp(f + 16,v->bssid,6)) return;
     uint16_t alg = rd16(f + 24), seq = rd16(f + 26), status = rd16(f + 28);
     if (alg != v->auth_alg) return;
     if (alg == 3) {                                                                  /* SAE: user space runs it */
@@ -549,7 +554,8 @@ static void sta_auth_rx(struct wifi_vif* v, const uint8_t* f, unsigned length, c
     nl80211_event_frame(v, NL80211_CMD_AUTHENTICATE, f, length, st->freq, st->signal_dbm);
 }
 static void sta_assoc_rx(struct wifi_vif* v, const uint8_t* f, unsigned length, const struct wifi_rx_status* st) {
-    if (v->sme != WIFI_ASSOCIATING || memcmp(f + 10, v->bssid, 6) || length < 30) return;
+    if (length < 30 || v->sme != WIFI_ASSOCIATING || st->freq != v->freq ||
+        memcmp(f + 10,v->bssid,6) || memcmp(f + 16,v->bssid,6)) return;
     uint16_t capability = rd16(f + 24), status = rd16(f + 26), aid = (uint16_t)(rd16(f + 28) & 0x3FFF);
     if (status == 30) { v->deadline_ns = native_clock_ns() + 1000000000ULL; v->tries = 1; return; }   /* comeback later (PMF SA Query) */
     v->pending_len = 0;
@@ -1225,7 +1231,7 @@ static const struct wifi_driver_ops sim_ops = {sim_tx, sim_set_channel, sim_set_
 struct rz_sim {
     struct rz_data_memory memory;
     struct rz_link link;
-    unsigned sent, received, errors;
+    unsigned sent, received, errors, profiles, protected_raw;
     uint32_t tx[4], rx[4];
 };
 static uint32_t rz_sim_read(void* context, unsigned reg) {
@@ -1240,6 +1246,18 @@ static void rz_sim_write(void* context, unsigned reg, uint32_t v) {
     if (reg >= 0xd4300 && reg < 0xd4310) dev->tx[(reg - 0xd4300)/4] = v;
     else if (reg >= 0xd4520 && reg < 0xd4530) dev->rx[(reg - 0xd4520)/4] = v;
     else dev->errors++;
+}
+static int rz_sim_prepare_peer(struct wifi_radio* r, const struct wifi_bss* b) {
+    struct rz_sim* dev = r->priv;
+    struct rz_profile profile;
+    if (b->freq >= 5000) { dev->link.legacy_2g = false; return 0; }
+    int rc = rz_rate_profile(&profile,b->beacon_int,b->capability,b->signal_mbm/100,
+                             b->ies,b->ies_len,b->beacon_ies,b->beacon_ies_len);
+    if (rc) return rc;
+    dev->link.legacy_2g = true;
+    dev->link.basic_rate = profile.rate;
+    dev->profiles++;
+    return 0;
 }
 static int rz_sim_tx(struct wifi_radio* r, const uint8_t* frame, unsigned length, uint64_t cookie) {
     struct rz_sim* dev = r->priv;
@@ -1291,6 +1309,10 @@ static void rz_sim_rx(struct wifi_radio* r, const struct sim_frame* packet) {
     memset(raw, 0, 32);
     raw[0] = (2U << 27) | n;
     raw[1] = 1U << 13;
+    if (packet->length >= 40 && (packet->data[1] & 0x40)) {
+        raw[1] |= (4U<<16) | (1U<<23);
+        dev->protected_raw++;
+    }
     raw[3] = rz_channel(packet->freq) << 8;
     raw[7] = (unsigned)(packet->signal + 110) * 2;
     memcpy(raw + 8, packet->data, packet->length);
@@ -1373,6 +1395,7 @@ int wifi_sim_command(const char* text) {
             struct wifi_radio* r;
             int e = wifi_radio_register(rz ? &rz_sim_ops : &sim_ops, dev, mac, &r);
             if (e) { if (dev) arena_free((uint64_t)dev, sizeof(*dev)); return e; }
+            if (rz) r->prepare_peer = rz_sim_prepare_peer;
         }
         return 0;
     }
@@ -1427,6 +1450,8 @@ unsigned wifi_sim_text(char* out, unsigned capacity) {
         p = put_text(p, end, "rz616-sim tx "); put_unsigned(num, dev->sent); p = put_text(p, end, num);
         p = put_text(p, end, " rx "); put_unsigned(num, dev->received); p = put_text(p, end, num);
         p = put_text(p, end, " errors "); put_unsigned(num, dev->errors); p = put_text(p, end, num);
+        p = put_text(p, end, " profiles "); put_unsigned(num, dev->profiles); p = put_text(p, end, num);
+        p = put_text(p, end, " protected-raw "); put_unsigned(num, dev->protected_raw); p = put_text(p, end, num);
         p = put_text(p, end, "\n");
     }
     p = put_text(p, end, "medium frames "); put_unsigned(num, (unsigned)sim_frames); p = put_text(p, end, num);

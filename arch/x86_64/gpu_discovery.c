@@ -39,12 +39,17 @@ int gpu_amd_discover(const uint8_t* b, unsigned size, struct gpu_chip* chip) {
             unsigned span = 8 + width*ip[3];
             if (span > end-pos) return -74;
             pos += span;
-            if (ip[2] || (half(ip) != 11 && half(ip) != 42)) continue;
+            if (ip[2] || (half(ip) != 11 && half(ip) != 42 && half(ip) != 255)) continue;
             if (!ip[3] || (ver < 3 && (ip[7] & 15))) return -95;
             unsigned id = ((unsigned)ip[4] << 16) | ((unsigned)ip[5] << 8) | ip[6];
             if (half(ip) == 11) {
                 if (found.gc) return -74;
                 found.gc = id;
+            } else if (half(ip) == 255) {
+                if (!id || found.mp0) return -74;
+                found.mp0 = id;
+                found.mp0_base = word(ip+8);
+                if (width==8) found.mp0_base &= 0x3fffffff;
             } else {
                 if (found.sdma) return -74;
                 found.sdma = id;
@@ -75,6 +80,17 @@ int gpu_chip_probe(uint16_t vendor, uint16_t device, const struct gpu_reader* io
         if (!io->read(io->context,0,offset,io->scratch,10240)) return -5;
         int rc = gpu_amd_discover(io->scratch,10240,&chip);
         if (rc) return rc;
+        /* Probe only MP0 v13.0 variants with the KM mailbox interface.
+         * Keep both dword indices inside the first 512 KiB of BAR5. */
+        if ((chip.mp0 >> 8) == 0x0d00 && (chip.mp0&255)<16 &&
+            ((1U << (chip.mp0&255)) & 0xddef) && chip.mp0_base &&
+            !(chip.mp0_base & 0x3f) && chip.mp0_base < 0x20000-0x91) {
+            uint32_t alive, state;
+            if (io->read(io->context,5,(chip.mp0_base+0x91)*4,&alive,4) &&
+                alive && alive != 0xffffffff &&
+                io->read(io->context,5,(chip.mp0_base+0x80)*4,&state,4))
+                chip.psp_ready = (state & 0x8000ffff) == 0x80000000;
+        }
     } else return -19;
     if (!mb || mb > 65536) return -34;
     chip.memory_mib = mb;

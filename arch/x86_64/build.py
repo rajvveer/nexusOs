@@ -535,7 +535,7 @@ def build():
     usbnet = [OUT / (name + '.o') for name in ('pcidev', 'nic', 'e1000', 'xhci', 'usb', 'usbhub', 'usbhid', 'netdrv', 'rtl8169', 'hwinfo', 'pcifix', 'diag', 'diagfat', 'hwnode', 'usbclass', 'uaudio', 'uvc', 'xpad', 'v4l2', 'vcam', 'hwsysfs', 'evdev', 'uinput', 'gamepad', 'vpad', 'apic', 'bluetooth', 'bt_crypto', 'bt_alg', 'bt_mgmt', 'bt_l2cap', 'bt_smp', 'bt_rfcomm', 'mt7922fw', 'mt7922dma', 'mt7922mac', 'mt7922station', 'mt7922pci', 'btusb')]  # PCI helpers, NIC selection, Intel/Realtek NICs, USB
     for obj in usbnet: run(zig, *flags, '-c', HERE / (obj.stem + '.c'), '-o', obj)
     run(zig, *flags, '-c', HERE / 'sound.c', '-o', OUT / 'sound.o')
-    for source in ('virtio_gpu', 'drm', 'sysfs', 'kms', 'gpu_memory', 'gpu_queue', 'gpu_discovery', 'gpu_firmware', 'gpu_pci'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
+    for source in ('virtio_gpu', 'drm', 'sysfs', 'kms', 'gpu_memory', 'gpu_queue', 'gpu_gsp', 'gpu_psp', 'gpu_discovery', 'gpu_firmware', 'gpu_pci'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
     for source in ('pty', 'inotify', 'fsext', 'shmfs', 'procext', 'fifo'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
     run(zig, *flags, '-c', HERE / 'network.c', '-o', OUT / 'network.o')
     run(zig, *flags, '-c', HERE / 'dhcp64.c', '-o', OUT / 'dhcp64.o')  # DHCP client
@@ -559,7 +559,7 @@ def build():
     run(nasm, '-f', 'elf64', HERE / 'pm_asm.asm', '-o', OUT / 'pm_asm.o'); drivers.append(OUT / 'pm_asm.o')  # S3 wake trampoline
     for source in ('blockdev', 'partition', 'ahci', 'nvme'):  # block layer + SATA/NVMe drivers
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    drivers += [OUT / 'virtio_gpu.o', OUT / 'drm.o', OUT / 'sysfs.o', OUT / 'kms.o', OUT / 'gpu_memory.o', OUT / 'gpu_queue.o', OUT / 'gpu_discovery.o', OUT / 'gpu_firmware.o', OUT / 'gpu_pci.o']
+    drivers += [OUT / 'virtio_gpu.o', OUT / 'drm.o', OUT / 'sysfs.o', OUT / 'kms.o', OUT / 'gpu_memory.o', OUT / 'gpu_queue.o', OUT / 'gpu_gsp.o', OUT / 'gpu_psp.o', OUT / 'gpu_discovery.o', OUT / 'gpu_firmware.o', OUT / 'gpu_pci.o']
     drivers += [OUT / 'pty.o', OUT / 'inotify.o', OUT / 'fsext.o', OUT / 'shmfs.o', OUT / 'procext.o', OUT / 'fifo.o']
     drivers += [OUT / 'vfs.o', OUT / 'ext4.o', OUT / 'ext4_journal.o', OUT / 'ext4_dev.o']
     # games round (play): filesystem type "ext4" beside the root = a second instance of ext4.c + ext4_journal.c (ext4_mount.c)

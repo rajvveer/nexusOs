@@ -221,11 +221,86 @@ static int device(struct rz_station* s, bool enable) {
     for (unsigned i = 0; i < 6; i++) data[10+i] = s->caps.address[i];
     return command(s, UNIFIED, DEVICE, data, sizeof(data));
 }
+/* Rates in 500 kbit/s units. Bits 0..3 are DSSS/CCK, 4..11 are OFDM.
+ * Only publish a complete profile after checking every mandatory rate. */
+int rz_rate_profile(struct rz_profile* out, unsigned interval, unsigned caps, int signal,
+                       const uint8_t* ies, unsigned n, const uint8_t* beacon, unsigned bn) {
+    if (!out || !interval || interval>65535 || !ies || (bn && !beacon)) return -22;
+    static const uint8_t units[]={2,4,11,22,12,18,24,36,48,72,96,108};
+    static const uint8_t hardware[]={0,1,2,3,75,79,74,78,73,77,72,76};
+    struct rz_profile p={.interval=interval,.dtim=1,.short_slot=!!(caps&1024)};
+    p.rcpi = signal < -110 ? 0 : signal > 0 ? 220 : 2*(signal+110);
+    unsigned seen=0;
+    for (unsigned i=0;i<n;) {
+        if (n-i<2 || ies[i+1]>n-i-2) return -74;
+        unsigned tag=ies[i], len=ies[i+1];
+        i+=2;
+        if (tag==1 || tag==50) {
+            unsigned bit=tag==1 ? 1 : 2;
+            if (!len || (tag==1 && len>8) || (seen&bit)) return -74;
+            seen|=bit;
+            for (unsigned j=0;j<len;j++) {
+                uint8_t rate=ies[i+j];
+                unsigned k=0;
+                while (k<12 && units[k]!=(rate&127)) k++;
+                if (k==12) {
+                    if (rate&128) return -95;
+                    continue;
+                }
+                p.supported|=1U<<k;
+                if (rate&128) p.basic|=1U<<k;
+            }
+        }
+        i+=len;
+    }
+    if (!(seen&1) || !p.basic) return -95;
+    for (unsigned i=0;i<bn;) {
+        if (bn-i<2 || beacon[i+1]>bn-i-2) return -74;
+        unsigned len=beacon[i+1];
+        if (beacon[i]==5) {
+            if (len<4 || !beacon[i+3] || beacon[i+2]>=beacon[i+3]) return -74;
+            p.dtim=beacon[i+3];
+            break;
+        }
+        i+=2+len;
+    }
+    unsigned lowest=255;
+    for (unsigned i=0;i<12;i++)
+        if ((p.basic&(1U<<i)) && units[i]<lowest) {
+            lowest=units[i];
+            p.rate=hardware[i];
+        }
+    p.phy=((p.supported&15) ? 1 : 0) | ((p.supported>>4) ? 2 : 0);
+    *out=p;
+    return 0;
+}
+int rz_station_profile(struct rz_station* s, unsigned interval, unsigned caps, int signal,
+                       const uint8_t* ies, unsigned n, const uint8_t* beacon, unsigned bn) {
+    if (!s || !s->enabled) return -19;
+    if (s->joined) return -16;
+    int rc=rz_rate_profile(&s->profile,interval,caps,signal,ies,n,beacon,bn);
+    if (!rc) s->q->link->basic_rate=s->profile.rate;
+    return rc;
+}
+
+static int set_rlm(struct rz_station* s) {
+    unsigned ch=rz_channel(s->frequency);
+    if (!ch || ch>11) return -95;
+    uint8_t data[20] = {[4]=2,[6]=16,[8]=ch,[9]=ch,[12]=s->caps.streams,
+                        [13]=(1U<<s->caps.streams)-1,[14]=s->profile.short_slot};
+    return command(s,UNIFIED,BASIC,data,sizeof(data));
+}
 static int bss(struct rz_station* s, const uint8_t* addr, bool enable) {
     /* One station on OMAC 0. Use WCID 0 for broadcast and WCID 1 for the AP. */
     uint8_t data[36] = {[6] = 32, [8] = enable, [12] = 1, [14] = 1,
         [16] = !addr, [26] = 100, [28] = 1, [29] = 6, [30] = addr ? 1 : 0};
-    if (addr) for (unsigned i = 0; i < 6; i++) data[18+i] = addr[i];
+    if (addr) {
+        for (unsigned i = 0; i < 6; i++) data[18+i] = addr[i];
+        rf16(data+26,s->profile.interval);
+        data[28]=s->profile.dtim;
+        data[29]=s->profile.phy<<1;
+        data[32]=s->profile.phy;
+    }
     return command(s, UNIFIED, BASIC, data, sizeof(data));
 }
 static int peer(struct rz_station* s, const uint8_t* addr, uint16_t aid, bool connect) {
@@ -233,7 +308,7 @@ static int peer(struct rz_station* s, const uint8_t* addr, uint16_t aid, bool co
      * associated AP. The firmware must deliver unmodified 802.11 frames
      * for the Nexus CCMP and management frame handlers. */
     uint8_t slot = addr ? 1 : 0;
-    uint8_t data[80] = {[1] = slot, [2] = 2, [4] = 1, [10] = 20,
+    uint8_t data[108] = {[1] = slot, [2] = 2, [4] = 1, [10] = 20,
         [12] = addr ? 2 : 32, [14] = 1, [16] = connect ? 2 : 0,
         [18] = (uint8_t)aid, [19] = (uint8_t)(aid >> 8), [26] = connect ? 3 : 1,
         [28] = 13, [30] = connect ? 52 : 12, [32] = slot, [33] = 1, [34] = connect ? 3 : 0};
@@ -250,6 +325,16 @@ static int peer(struct rz_station* s, const uint8_t* addr, uint16_t aid, bool co
     uint8_t* trans = data+72;
     trans[0] = 6; trans[2] = 8;
     trans[4] = trans[6] = 1;
+    if (!addr) return command(s,UNIFIED,PEER,data,80);
+    /* Two station TLVs after the WTBL container. The firmware leaves
+     * two reserved bits between its CCK and OFDM rate masks. */
+    data[2]=4;
+    data[80]=0x15; data[82]=12;
+    rf16(data+84,s->profile.basic);
+    data[86]=s->profile.phy; data[89]=s->profile.rcpi;
+    data[92]=1; data[94]=16;
+    unsigned rates=s->profile.supported;
+    rf16(data+96,(rates&15)|((rates&0xff0)<<2));
     return command(s,UNIFIED,PEER,data,sizeof(data));
 }
 int rz_station_join(struct rz_station* s, const uint8_t* addr, uint16_t aid) {
@@ -266,10 +351,18 @@ int rz_station_join(struct rz_station* s, const uint8_t* addr, uint16_t aid) {
         rc = bss(s, NULL, true);
         if (rc) return rc;
     }
-    if (!addr) return 0;
+    if (!addr) {
+        s->aid=0;
+        for (unsigned i=0;i<6;i++) s->peer[i]=0;
+        s->profile=(struct rz_profile){0};
+        s->q->link->basic_rate=0;
+        return 0;
+    }
+    if (!s->profile.basic) return -22;
     int rc = bss(s, addr, true);
     if (rc) return rc;
-    rc = peer(s, addr, aid, true);
+    rc = set_rlm(s);
+    if (!rc) rc = peer(s, addr, aid, true);
     if (rc) { bss(s, NULL, true); return rc; }
     for (unsigned i = 0; i < 6; i++) s->peer[i] = addr[i];
     s->aid = aid;
@@ -315,6 +408,8 @@ int rz_station_start(struct rz_station* s, struct rz_transport* q, const struct 
     if (!s || !q || !q->link || !q->running || q->failed || !caps || !(caps->bands & 1) ||
         !caps->streams || caps->streams > 2) return -22;
     if (s->powered) return -16;
+    s->profile=(struct rz_profile){0};
+    q->link->basic_rate=0;
     s->q = q;
     s->caps = *caps;
     const uint8_t efuse[4] = {0,1}, on[4] = {1};

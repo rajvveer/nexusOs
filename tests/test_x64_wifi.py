@@ -277,8 +277,9 @@ def scenario(g, note):
          % (st.get('sae_group'), st.get('pmf')))
     if '--rz616' in sys.argv:
         summary = g.sim_text()
-        counts = re.search(r'rz616-sim tx ([0-9]+) rx ([0-9]+) errors ([0-9]+)', summary)
+        counts = re.search(r'rz616-sim tx ([0-9]+) rx ([0-9]+) errors ([0-9]+) profiles ([0-9]+) protected-raw ([0-9]+)', summary)
         assert counts and min(int(counts[1]), int(counts[2])) > 10 and counts[3] == '0', summary
+        assert int(counts[4]) >= 1 and int(counts[5]) >= 1, summary
         note(counts.group(0))
     if '--connectivity-only' in sys.argv:
         return

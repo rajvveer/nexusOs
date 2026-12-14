@@ -26,6 +26,16 @@ With the explicit `gpu.fw` option and a matching PCI adapter, the kernel reads o
 
 On a successful probe the kernel stages each verified image in a private contiguous buffer. The GSP layout has three levels of 4 KiB page addresses and a separate GB20x signature. The Radeon layout carries a read-only GART leaf table for the primary microcode payload. These are host-side staging checks under the identity DMA assumption. The probe releases the buffers before returning. It never installs those pages in a live device or authenticates a bootloader.
 
+### Firmware processor handoff
+
+With `gpu.hw` the GB205 probe holds the three pinned images together while building the WPR metadata, LibOS regions, logging pages, shared queues, FMC boot arguments and chain-of-trust message. It checks the FSP secure boot status through BAR0. A ready FSP only confirms that the firmware processor answered. The kernel frees the unpublished buffers on exit.
+
+[GB205 transport](../arch/x86_64/gpu_gsp.c) sends the first-stage request through an injected register interface. The host tests use all three pinned files and simulated registers. They check message content, timeouts, malformed replies, stale queue state, error codes and lockdown. A request that reached the device cannot be resubmitted using the same launch state. Its owner must retain every referenced page until quiescence is confirmed.
+
+The Radeon probe decodes MP0 from the IP table. On recognized v13 variants it reads the secure OS and kernel mailbox state in BAR5. [PSP transport](../arch/x86_64/gpu_psp.c) builds the kernel ring, SDMA0 load command, response buffer and fence. It requires an exclusive ring, GPU-visible memory controller addresses, a trusted memory region and a working cache flush operation. Tests use synthetic addresses with both pinned SDMA payloads and simulated register and fence updates.
+
+Neither write transport is called on physical hardware by the probe. Live NVIDIA startup still needs RM initialization messages and device ownership. Radeon needs trusted memory allocation and a live GPU address mapping. Neither chip has kernel reset and recovery support for failed submissions.
+
 ## Command construction
 
 `gpu_copy_encode` encodes linear copies for SDMA 5.2 or an already bound Blackwell C9B5 subchannel. Both ranges must be owned by one context in its GPU virtual address map. The encoder rejects overlap, wraparound, cross-owner access and insufficient capacity before writing the first packet. Tests cover crossing 4 GiB, splitting at 4 MiB and malformed input. These tests execute on the CPU.
@@ -35,6 +45,9 @@ On a successful probe the kernel stages each verified image in a private contigu
 The hardware probe does not provision a channel. The missing steps include authenticated firmware startup, binding an address space, acquiring an exclusive device queue and doorbell, recovery and GPU readback. There is no physical vendor 3D implementation yet. The QEMU graphics tests use virtio-gpu, virgl and Venus.
 
 ## Protocol references
+
+* [NVIDIA FSP transaction](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/subdev/fsp/gh100.c) and [FMC arguments and lockdown](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gh100.c)
+* [AMD PSP v13 mailbox protocol](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/psp_v13_0.c) and [PSP ring structures](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/psp_gfx_if.h)
 
 * [NVIDIA GPFIFO](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/clc96f.h) and [Blackwell work submission](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/kernel-open/nvidia-uvm/uvm_blackwell_host.c)
 * [Nouveau GSP layout](https://github.com/torvalds/linux/blob/v6.15/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/r535.c) and [GB205 identification](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c)

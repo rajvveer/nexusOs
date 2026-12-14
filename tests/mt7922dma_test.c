@@ -95,12 +95,27 @@ static void write_reg(void* ctx, unsigned offset, uint32_t value) {
         unsigned id = uni ? command[34] : command[41];
         if (id == 8 || id == 0x4e)
             assert(n == 140 && command[64] == command[65] && command[64] <= 11);
+        if (uni && id == 2) {
+            const uint8_t* p=command+48;
+            if (p[4]==2) {
+                assert(n==68 && p[6]==16 && p[8]==p[9] && (p[8]==6 || p[8]==11));
+                assert(p[12] && p[13]==(1U<<p[12])-1 && p[14]);
+            } else if (!p[16]) {
+                assert(n==84 && p[26]==44 && p[27]==1 && p[28]==3 && p[29]==4);
+                assert(p[30]==1 && p[32]==2);
+            }
+        }
         if (uni && id == 3) {
             const uint8_t* p = command+48;
-            assert(p[1] <= 1 && p[2] == 2 && p[10] == 20 && p[28] == 13);
+            assert(p[1] <= 1 && p[2] == (p[1] && p[16] ? 4 : 2) && p[10] == 20 && p[28] == 13);
             assert(p[32] == p[1] && p[33] == 1);
             if (p[16]) {
-                assert(n == 128 && p[30] == 52 && p[34] == 3 && p[42] == 20);
+                if (p[1]) {
+                    assert(n==156 && p[80]==0x15 && p[82]==12 && p[84]==0x50 && !p[85]);
+                    assert(p[86]==2 && p[89]==114 && p[92]==1 && p[94]==16);
+                    assert(p[96]==0xc0 && p[97]==0x23);
+                } else assert(n==128);
+                assert(p[30] == 52 && p[34] == 3 && p[42] == 20);
                 assert(!memcmp(p+20,p+44,6) && !memcmp(p+18,p+56,2));
                 assert(p[60] == 1 && p[62] == 12 && p[65] && p[66] && p[67]);
                 assert(p[72] == 6 && p[74] == 8 && p[76] && p[78]);
@@ -207,6 +222,20 @@ static void data_rings(void) {
     for (unsigned i=0; i<56; i++) assert(rz_rx_decode((uint8_t*)raw,i,&packet) < 0);
     raw[1] |= 1 << 15;
     assert(rz_rx_decode((uint8_t*)raw,56,&packet) < 0);
+    raw[1]=(1U<<13)|(4U<<16)|(1U<<23);
+    raw[0]=(2U<<27)|72;
+    raw[8]=0x4008;
+    assert(!rz_rx_decode((uint8_t*)raw,72,&packet) && packet.length==40);
+    raw[1]^=(1U<<23)|(1U<<24);
+    assert(!rz_rx_decode((uint8_t*)raw,72,&packet));
+    raw[1]|=1U<<25;
+    assert(rz_rx_decode((uint8_t*)raw,72,&packet)==-74);
+    raw[1]=(1U<<13)|(4U<<16);
+    assert(rz_rx_decode((uint8_t*)raw,72,&packet)==-74);
+    raw[1]|=1U<<23;
+    raw[8]=8;
+    assert(rz_rx_decode((uint8_t*)raw,72,&packet)==-74);
+    puts("PASS RZ616 raw protected RX and cipher mismatch handling");
     assert(!rz_stop(&q) && !link.memory && !hw.regs[0xd4300/4] && !hw.regs[0xd4520/4]);
     assert(rz_link_send(&link,1,0,frame,24,1) == -19);
     puts("PASS RZ616 data rings, full queue, stale tokens, ACK timeout, FCS rejection and quiesce");
@@ -252,6 +281,18 @@ static void station(void) {
     hw.reject = 8;
     assert(rz_station_tune(&s,2462,true) == -5 && s.frequency == 2437);
     assert(!rz_station_filter(&s,false) && !hw.filter);
+    const uint8_t rates[]={1,3,0x8c,18,0x98,50,2,36,108};
+    const uint8_t beacon[]={5,4,1,3,0,0};
+    uint8_t cck[]={1,2,0x82,0x84};
+    assert(!rz_station_profile(&s,100,0,-50,cck,sizeof(cck),NULL,0));
+    assert(!link.basic_rate && s.profile.dtim==1 && s.profile.basic==3);
+    cck[3]=0xfe;
+    assert(rz_station_profile(&s,100,0,-50,cck,sizeof(cck),NULL,0)==-95);
+    assert(rz_station_profile(&s,100,0,-50,rates,sizeof(rates)-1,NULL,0)==-74);
+    assert(rz_station_profile(&s,100,0,-50,rates,sizeof(rates),beacon,5)==-74);
+    assert(s.profile.basic==3);
+    assert(!rz_station_profile(&s,300,1024,-53,rates,sizeof(rates),beacon,6));
+    assert(link.basic_rate==75 && s.profile.basic==0x50 && s.profile.dtim==3);
     hw.reject = 3;
     assert(rz_station_join(&s,ap,0) == -22);
     assert(rz_station_join(&s,ap,123) == -5 && !s.joined);
@@ -260,9 +301,9 @@ static void station(void) {
     link.completion = completed;
     link.completion_context = &link;
     for (unsigned i = 0; i < 2; i++) {
-        uint8_t frame[24] = {8};
+        uint8_t frame[24] = {i ? 0x40 : 8};
         int id = rz_link_send(&link,1,0,frame,sizeof(frame),100+i);
-        assert(id >= 0 && (md.buffers[id].txwi[2] & (1U<<31)) && md.buffers[id].txwi[6] == 4);
+        assert(id >= 0 && (md.buffers[id].txwi[2] & (1U<<31)) && md.buffers[id].txwi[6] == (4U | (i ? 0 : (75U<<16))));
         struct rz_tx_slot* slot = &link.pool.slots[id];
         uint32_t release[] = {(6U<<27)|(1U<<16)|16,0,1U<<31,slot->token<<16};
         uint32_t txs[10] = {40,0,0,0,1U<<16,(unsigned)slot->pid<<24};
@@ -274,6 +315,8 @@ static void station(void) {
         assert(!slot->active);
     }
     assert(!rz_station_join(&s,NULL,0) && !s.joined);
+    assert(!s.aid && !link.basic_rate && !s.profile.basic);
+    puts("PASS RZ616 AP rate masks, OFDM TX, probe rate, DTIM, RLM and disconnect");
     rz_station_down(&s);
     assert(!s.enabled && !s.powered && !rz_stop(&q));
     puts("PASS RZ616 station commands, rollback, timeout and reordered TXS/TX-free");
@@ -353,6 +396,9 @@ int main(int argc, char** argv) {
             assert(!rz_station_start(&s,&q,&radio,ram,(unsigned)rn));
             assert(hw.clc == 3 && hw.first_size == (board ? 374U : 386U) && hw.batches == 2);
             const uint8_t ap[6] = {2,8,7,6,5,4};
+            const uint8_t rates[]={1,3,0x8c,18,0x98,50,2,36,108};
+            const uint8_t tim[]={5,4,0,3,0,0};
+            assert(!rz_station_profile(&s,300,1024,-53,rates,sizeof(rates),tim,6));
             assert(!rz_station_tune(&s,2462,false) && !rz_station_join(&s,ap,704));
             assert(s.joined && s.aid == 704 && link.legacy_2g);
             rz_station_down(&s);

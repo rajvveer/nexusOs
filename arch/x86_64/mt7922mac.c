@@ -27,7 +27,12 @@ int rz_rx_decode(const uint8_t* data, unsigned length, struct rz_mpdu* out) {
     unsigned n = first & 0xffff;
     if ((first >> 27) != 2 || n < 24 || n > length) return -22;
     /* No header translation, hardware decryption, aggregates or damaged frames. */
-    if ((flags & 0x1e1f0000U) || (meta & 0x03802000U) || (data[16] & 3)) return -74;
+    /* CM/CLM indicate a key or cipher mismatch. The hardware can report a
+     * cipher in this case even though the protected MPDU is untouched.
+     * Preserve the IV and MIC for the software CCMP verifier. */
+    bool cipher = (flags & 0x001f0000U) != 0;
+    if (cipher && !(flags & 0x01800000U)) return -74;
+    if ((flags & 0x1e000000U) || (meta & 0x03802000U) || (data[16] & 3)) return -74;
     unsigned channel = data[13], freq = channel <= 13 ? 2407 + 5 * channel : 5000 + 5 * channel;
     if (!channel || rz_channel(freq) != channel) return -22;
     unsigned pos = 24;
@@ -47,6 +52,7 @@ int rz_rx_decode(const uint8_t* data, unsigned length, struct rz_mpdu* out) {
     } else if (flags & (1U << 15)) return -22;
     pos += ((meta >> 14) & 3) * 2;
     if (pos >= n || !header_size(data + pos, n - pos)) return -22;
+    if (cipher && (!(data[pos+1]&0x40) || n-pos < header_size(data+pos,n-pos)+16)) return -74;
     *out = (struct rz_mpdu){data + pos, n - pos, freq, signal};
     return 0;
 }
@@ -152,10 +158,11 @@ int rz_link_send(struct rz_link* q, unsigned wcid, unsigned omac, const uint8_t*
     int id = rz_tx_prepare(&q->pool, m->buffers, dma_addr(q,m->buffers), wcid, omac, frame, n, cookie);
     if (id < 0) return id;
     if (q->legacy_2g) {
-        /* Fixed 20 MHz, CCK 1 Mbps during legacy station bring-up. No
-         * firmware rate adaptation or aggregation has been negotiated. */
+        /* Probe requests use the discovery rate even during background scans.
+         * Other frames use the lowest mandatory rate advertised by the AP. */
+        unsigned rate = frame[0] == 0x40 ? 0 : q->basic_rate;
         m->buffers[id].txwi[2] |= (1U << 31) | (1U << 13);
-        m->buffers[id].txwi[6] = 1U << 2;
+        m->buffers[id].txwi[6] = (rate << 16) | (1U << 2);
     }
     d->address = dma_addr(q, m->buffers[id].txwi);
     d->second = d->info = 0;

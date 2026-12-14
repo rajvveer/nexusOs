@@ -58,6 +58,11 @@ static int tune(struct wifi_radio* r, unsigned freq) {
     if (rc && rc != -95) fail_station();
     return rc;
 }
+static int prepare_peer(struct wifi_radio* r, const struct wifi_bss* b) {
+    if (!rz_pci_active() || r != adapter.radio || b->freq != adapter.station.frequency) return -19;
+    return rz_station_profile(&adapter.station,b->beacon_int,b->capability,b->signal_mbm/100,
+                              b->ies,b->ies_len,b->beacon_ies,b->beacon_ies_len);
+}
 static int set_peer(struct wifi_radio* r, const uint8_t* bssid, uint16_t aid) {
     (void)r;
     if (!rz_pci_active()) return -19;
@@ -137,6 +142,7 @@ static int attach(const struct rz_caps* caps, const uint8_t* ram, unsigned bytes
     rc = wifi_radio_register(&station_ops, &adapter, caps->address, &r);
     if (rc) { rz_station_down(&adapter.station); return rc; }
     r->poll = pump;
+    r->prepare_peer = prepare_peer;
     r->set_peer = set_peer;
     r->station_max_freq = 2462;
     adapter.link.completion = completion;

@@ -63,6 +63,7 @@ void gpu_hardware_probe(void) {
         buf[pos] = 0;
         do { buf[--pos] = '0'+mb%10; mb /= 10; } while (mb);
         vga_print(buf+pos);
+        if (i) vga_print(a->chip.psp_ready ? " PSP mailbox ready" : " PSP mailbox unavailable");
         vga_print("\n");
     }
 }
