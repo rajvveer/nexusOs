@@ -1,0 +1,12 @@
+{
+ "comment": "Pinned inputs of the Windows graphics test programs (tests/wine_gfx.py). The Debian package is the trixie one whose size and SHA-256 are in the InRelease-verified index tools/chrome-packages/debian-Packages.xz.",
+ "vulkan-headers": {
+  "name": "libvulkan-dev",
+  "version": "1.4.309.0-1",
+  "url": "https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan-dev_1.4.309.0-1_amd64.deb",
+  "bytes": 1556388,
+  "sha256": "8d329d465e16168afff58b1bd0dd6db46aac2cc3f56054a481b25a04e90b345a",
+  "license": "Apache-2.0 OR MIT (Khronos Vulkan-Headers: usr/include/vulkan, usr/include/vk_video); only the C headers are extracted, to compile tests/wine/wgvk.c",
+  "paths": ["usr/include/vulkan/", "usr/include/vk_video/"]
+ }
+}
