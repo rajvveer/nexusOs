@@ -93,6 +93,7 @@ struct surface {
     struct region input, next_input; bool input_set, next_input_set, input_changed;
     bool attached, mapped, configured, acked, fullscreen, opaque;
     bool minimized, maximized, placed, configure_pending, configure_deferred;
+    bool boxed;                                     /* fullscreen, and the client has drawn for that state: place_filling() */
     int screen; bool screen_set; unsigned entered;   /* display slot of a toplevel; wl_output slots this surface entered */
     int tile, workspace; bool desktop_hidden;       /* aurora_wm.h: AURORA_TILE_*, workspace index, minimized by "show desktop" */
     bool parked;                                    /* another user's session's window (aurora_session.h): off the window list */
@@ -147,6 +148,10 @@ static const struct wl_output_interface output_interface;
 static enum aurora_constraint_kind constraint_kind; static bool constraint_busy;
 static int64_t motion_dx, motion_dy, motion_abs[2] = {-1, -1}, motion_abs_last[2] = {-1, -1};
 static void constraint_check(void);
+/* Games (io), defined next to shell_overlay(): the shell's shortcut keys for a focused game, the launcher's pointer switch. */
+static int game_key(unsigned key,int value);   /* 0 the shell's turn, 1 to the focused game, 2 consumed */
+static void game_lock_changed(void);
+static bool pointer_absolute;           /* the last pointer motion came from an absolute device (the launcher's tablet) */
 #define SCREEN_RECTS 32
 static struct popup_box screen_damage[SCREEN_RECTS]; static int screen_damage_count;
 /* Shell layers: the first seven (power: aurora_power.c) live on the primary display; SNAP (the drop preview of a dragged window) and WM (switcher,
@@ -164,7 +169,7 @@ static unsigned shell_dirty = SHELL_ALL;
 static struct popup_box shell_shown[SHELL_COUNT]; static bool shell_was[SHELL_COUNT];
 #define FRAME_NS 16666667ULL
 static uint64_t nanoseconds(void);
-static uint64_t last_paint_ns;
+static uint64_t last_paint_ns;   /* the frame slot of the last paint: slots are FRAME_NS apart while frames follow each other (frame_painted) */
 /* Learned oversleep of timed waits. Guest timeouts end on host timer ticks (about 15.6 ms on a
  * default Windows host), so a frame may start up to this much early instead of a whole tick late. */
 static uint64_t wake_slack_ns = 2000000;
@@ -174,6 +179,15 @@ static uint64_t wake_slack_ns = 2000000;
 static struct wl_client* boost_client; static uint64_t boost_until; static bool paint_asap;
 static void input_boost(struct surface* target) { if (target && target->resource) { boost_client = wl_resource_get_client(target->resource); boost_until = nanoseconds() + 60000000ULL; } }
 static uint64_t frame_due(void) { return last_paint_ns + FRAME_NS - (wake_slack_ns < FRAME_NS / 2 ? wake_slack_ns : FRAME_NS / 2); }
+/* A frame was painted (or frame callbacks sent) at `now`. While one frame follows the other, the next slot is a whole
+ * frame after this one's slot, not after the moment this paint happened to end: measured from `now`, every frame was
+ * late by its own cost plus the wake-up's rounding, and a program waiting for the display (swap interval 1) ran at 52
+ * to 56 frames a second instead of 60 (games round, gfx). A paint outside its slot - the first after a pause, an input
+ * boost's immediate paint, one that took longer than a frame - starts a new phase. */
+static void frame_painted(uint64_t now) {
+    uint64_t slot = last_paint_ns + FRAME_NS;
+    last_paint_ns = now + FRAME_NS / 2 >= slot && now < slot + FRAME_NS ? slot : now;
+}
 static bool stats_enabled;
 static struct { unsigned paints, cursor_only, commits; uint64_t paint_ns, paint_max_ns, present_bytes, copy_ns, copy_bytes, drawn_pixels, last_report, stage_ns[3], commit_wait_ns, client_ns, first_commit, frame_sent; unsigned waits, turns; } stats;
 static uint8_t pressed[(KEY_MAX + 8) / 8];
@@ -483,6 +497,23 @@ static void surface_input(struct wl_client* c, struct wl_resource* resource, str
     if (!region) region_clear(&surface->next_input);
     surface->input_changed = true; surface->next_input_set = region != NULL;
 }
+/* Fullscreen windows smaller than their display (games round, gfx). A game that set a 640x480 display mode has a
+ * 4:3 picture, scaled by its driver, on a 16:9 display: xdg-shell wants it in the middle on black, with nothing of
+ * the desktop or of the windows below showing beside it. The state counts once the client has acknowledged the
+ * fullscreen configure and committed (boxed), so an ordinary application going fullscreen is not shown in a black
+ * frame for the moment its old, smaller picture is still up. */
+static bool boxed(const struct surface* s) { return aurora_mode && s->kind == ROLE_TOPLEVEL && s->fullscreen && s->boxed && !s->x11; }
+static void place_filling(struct surface* s, struct popup_box a) {   /* maximized or fullscreen in area a */
+    struct popup_box b; s->x = a.x; s->y = a.y;
+    if (!boxed(s) || !s->pixels || window_bounds(s, &b) <= 0) return;
+    if (b.w < a.w) s->x = a.x + (a.w - b.w) / 2 - b.x;
+    if (b.h < a.h) s->y = a.y + (a.h - b.h) / 2 - b.y;
+}
+static bool letterboxed(struct surface* s, struct popup_box* area) {   /* the display area a smaller fullscreen picture leaves black */
+    struct popup_box b;
+    if (!boxed(s) || !s->mapped || !s->pixels || window_bounds(s, &b) <= 0) return false;
+    *area = work_area(surface_screen(s), true); return b.w < area->w || b.h < area->h;
+}
 /* An X window's configure (aurora_xwm.c): the outer frame Aurora wants, for its state. */
 static void x11_configure(struct surface* s) {
     if (!s->role || !s->resource) return;
@@ -501,7 +532,7 @@ static void configure(struct surface* surface) {
     int w=width,h=height;
     if(aurora_mode){w=surface->requested_w;h=surface->requested_h;
         if(surface->fullscreen||surface->maximized){struct popup_box a=work_area(surface_screen(surface),surface->fullscreen);
-            w=a.w;h=a.h;surface->x=a.x;surface->y=a.y;surface->screen=surface_screen(surface)->index;surface->screen_set=true;}}
+            w=a.w;h=a.h;place_filling(surface,a);surface->screen=surface_screen(surface)->index;surface->screen_set=true;}}
     if(aurora_mode&&surface->tile&&!surface->fullscreen&&!surface->maximized){struct popup_box a=wm_tile_area(surface);w=a.w;h=a.h;surface->x=a.x;surface->y=a.y;}
     printf("[64] DESKTOP CONFIGURE surface=%u %dx%d\n",wl_resource_get_id(surface->resource),w,h);fflush(stdout);
     uint32_t values[8];unsigned count=0,version=wl_resource_get_version(surface->role);
@@ -720,6 +751,11 @@ static void apply_tree(struct surface* root) {
         if(ready<0){surface->geometry_clamp=false;if(surface->xdg)wl_resource_post_error(surface->xdg,XDG_SURFACE_ERROR_INVALID_SIZE,"geometry outside surface bounds");continue;}
         surface->geometry_clamp=false;
         surface->geometry_x=bounds.x;surface->geometry_y=bounds.y;surface->geometry_w=bounds.w;surface->geometry_h=bounds.h;
+    }
+    struct surface* top=root_surface(root);   /* a fullscreen window's picture (its own or a subsurface's) may have a new size */
+    if(aurora_mode&&top&&top->kind==ROLE_TOPLEVEL&&!top->x11){
+        if(!top->fullscreen)top->boxed=false;
+        else{if(!top->configure_pending)top->boxed=true;if(top->boxed)place_filling(top,work_area(surface_screen(top),true));}
     }
     if(aurora_mode&&root->kind==ROLE_TOPLEVEL&&root->pixels&&!root->placed){
         root->placed=true;
@@ -967,9 +1003,26 @@ static void positioner_parent_configure(struct wl_client* c,struct wl_resource* 
 static const struct xdg_positioner_interface positioner_interface={.destroy=destroy_request,.set_size=positioner_size,.set_anchor_rect=positioner_rect,.set_anchor=positioner_anchor,.set_gravity=positioner_gravity,.set_constraint_adjustment=positioner_adjust,.set_offset=positioner_offset,
     .set_reactive=positioner_reactive,.set_parent_size=positioner_parent_size,.set_parent_configure=positioner_parent_configure};
 
+/* xdg-shell lets a client destroy a surface's role object (and its xdg_surface) and create them again for the same
+ * wl_surface; Wine hides and shows a window that way. The role kind used to stay for ever, so the second
+ * get_xdg_surface was a protocol error ("surface already has role or buffer") that ended the program - an
+ * installer's "Setup" window, hidden before it was ever drawn (games round). A toplevel whose role object is gone
+ * starts over as a plain surface: nothing of the old window's state survives into the next one. */
+static void role_reset(struct surface* s){
+    if(s->kind!=ROLE_TOPLEVEL)return;
+    /* Not while a popup still names this surface as its parent: with the kind gone the surface could itself become
+     * that popup's popup (or subsurface), a parent cycle the family walks never leave. It keeps its kind then, and
+     * any new role is refused as before. */
+    struct surface* p;wl_list_for_each(p,&popups,popup_link)if(p->popup_parent==s)return;
+    s->configured=s->acked=false;s->configure_pending=s->configure_deferred=false;s->geometry_w=s->geometry_h=0;s->geometry_clamp=false;
+    s->placed=s->minimized=s->maximized=s->fullscreen=s->boxed=s->desktop_hidden=s->parked=false;s->tile=0;
+    s->x=s->y=s->saved_x=s->saved_y=s->saved_w=s->saved_h=0;
+    s->requested_w=s->requested_h=s->min_w=s->min_h=s->max_w=s->max_h=0;s->title[0]=s->app_id[0]=0;
+    s->kind=ROLE_NONE;
+}
 static void role_destroy(struct wl_resource* r) { struct surface* s=wl_resource_get_user_data(r),*o;cancel_move(s);list_reset(&s->window_link);s->role=NULL;refresh_scene();
     wl_list_for_each(o,&surfaces,link)if(o->transient_for==s)o->transient_for=s->transient_for;s->transient_for=NULL; /* its children follow its parent */
-    surface_release(s); }
+    role_reset(s);surface_release(s); }
 static void top_parent(struct wl_client* c,struct wl_resource* r,struct wl_resource* parent) {
     (void)c;struct surface* s=wl_resource_get_user_data(r),*p=parent?wl_resource_get_user_data(parent):NULL;
     if(p&&(!p->resource||p->role!=parent))p=NULL; /* a parent whose wl_surface is gone counts as no parent */
@@ -1249,7 +1302,8 @@ static void pointer_update(void) {
     struct surface* active=popup_family(focus);
     if(!target&&aurora_mode)wl_list_for_each_reverse(root,&x11_overrides,window_link)if(root->mapped&&(target=hit_family(root)))break;   /* X menus are on top */
     if(!target&&active&&active->kind==ROLE_TOPLEVEL)target=hit_family(active);
-    if(!target&&aurora_mode)wl_list_for_each_reverse(root,&windows,window_link){if(!root->mapped)continue;target=hit_family(root);if(target)break;}
+    if(!target&&aurora_mode)wl_list_for_each_reverse(root,&windows,window_link){if(!root->mapped)continue;target=hit_family(root);if(target)break;
+        struct popup_box bars;if(letterboxed(root,&bars)&&box_intersect(bars,(struct popup_box){pointer_x,pointer_y,1,1},NULL))break;}   /* the black beside a fullscreen picture hides them */
     if (!target&&!aurora_mode) wl_list_for_each_reverse(root, &surfaces, link) {
         if (root==active||root->parent || !root->mapped || root->kind != ROLE_TOPLEVEL) continue;
         target=hit_family(root);
@@ -1284,7 +1338,9 @@ static void constraint_check(void) {
     constraint_busy = true;
     struct surface* target = pointer_focus && pointer_focus->resource ? pointer_focus : NULL;
     bool focused = target && focus && popup_family(target) == popup_family(focus) && !shell_overlay() && !moving;
+    enum aurora_constraint_kind constraint_before = constraint_kind;
     constraint_kind = aurora_constraints_update(target ? target->resource : NULL, (int32_t)pointer_local_x, (int32_t)pointer_local_y, focused);
+    if ((constraint_kind == AURORA_CONSTRAINT_LOCK) != (constraint_before == AURORA_CONSTRAINT_LOCK)) game_lock_changed();
     if (constraint_kind == AURORA_CONSTRAINT_CONFINE && target) {
         confine_settle(target);
         if (pointer_focus != target) constraint_kind = aurora_constraints_update(NULL, 0, 0, false);   /* warped onto another surface */
@@ -1439,12 +1495,13 @@ static void keyboard_event(unsigned key,int value) {
     if(aurora_mode&&aurora_a11y()->sticky_keys&&sticky_key(key,value))return;
     if(aurora_mode&&aurora_lock_active()&&value&&key==KEY_S&&(pressed[KEY_LEFTMETA/8]&(1U<<(KEY_LEFTMETA%8))||pressed[KEY_RIGHTMETA/8]&(1U<<(KEY_RIGHTMETA%8)))&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8))||pressed[KEY_RIGHTALT/8]&(1U<<(KEY_RIGHTALT%8)))){int a;aurora_reader_key(key,1,AURORA_MOD_SUPER|AURORA_MOD_ALT,&a);return;}   /* screen reader on the lock screen */
     if(aurora_mode){aurora_lock_activity();if(aurora_lock_active()){if(value){char text[8]={0};xkb_state_key_get_utf8(key_state,key+8,text,sizeof(text));aurora_lock_key(key,text);}return;}}
-    if(aurora_mode&&shell_key(key,value))return;
+    int game=aurora_mode?game_key(key,value):0;if(game==2)return;
+    if(aurora_mode&&!game&&shell_key(key,value))return;
     if(value){button_origin=key_origin=NULL;button_serial=key_serial=0;}
     if(key==KEY_ESC&&value&&dnd_escape())return;   /* Esc cancels a drag */
     if(key==KEY_ESC&&value&&popup_grab){popup_dismiss(popup_grab);return;}
     struct surface* family=popup_family(focus);
-    if(key==KEY_F4&&value&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8)))&&family&&family->role&&family->kind==ROLE_TOPLEVEL){if(aurora_mode)shell_keys[key/8]|=1U<<(key%8);toplevel_close(family);return;}
+    if(!game&&key==KEY_F4&&value&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8)))&&family&&family->role&&family->kind==ROLE_TOPLEVEL){if(aurora_mode)shell_keys[key/8]|=1U<<(key%8);toplevel_close(family);return;}
     if(aurora_mode&&focus){bool took=aurora_ime_key(milliseconds(),key,value?1:0);   /* an input method's keyboard grab */
         aurora_ime_modifiers(xkb_state_serialize_mods(key_state,XKB_STATE_MODS_DEPRESSED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LATCHED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LOCKED),xkb_state_serialize_layout(key_state,XKB_STATE_LAYOUT_EFFECTIVE));
         if(took){input_boost(focus);return;}}
@@ -1463,12 +1520,12 @@ static int input_event(int fd,uint32_t mask,void* data) {
             else for(unsigned k=BTN_LEFT;k<=BTN_EXTRA;k++){bool down=!!(keys[k/8]&(1U<<(k%8)));if(down!=!!(pointer_buttons&(1U<<(k-BTN_LEFT))))pointer_button(k,down);}
             *dropped=false;}continue;}
         if(!mouse){if(event->type==EV_KEY)keyboard_event(event->code,event->value);continue;}
-        if(event->type==EV_REL&&(event->code==REL_X||event->code==REL_Y)){if(event->code==REL_X)motion_dx+=event->value;else motion_dy+=event->value;}
+        if(event->type==EV_REL&&(event->code==REL_X||event->code==REL_Y)){pointer_absolute=false;if(event->code==REL_X)motion_dx+=event->value;else motion_dy+=event->value;}
         else if(event->type==EV_SYN){aurora_lock_activity();if(!pointer_motion())pointer_update();}
         else if(event->type==EV_KEY){pointer_motion();pointer_button(event->code,event->value!=0);}
         /* Absolute pointers (USB tablets): ABS_X/ABS_Y scaled from the node's EVIOCGABS range to the first display (QEMU's
          * tablet reports positions on head 0, its console), so the pointer reaches the others by relative motion. */
-        else if(event->type==EV_ABS&&event->code<=ABS_Y){static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
+        else if(event->type==EV_ABS&&event->code<=ABS_Y){pointer_absolute=true;static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
             struct aurora_output* head=aurora_output_slot(0);if(!head||!head->enabled)head=aurora_output_primary();if(head->mirror>=0&&aurora_output_slot(head->mirror))head=aurora_output_slot(head->mirror);
             int64_t span=(int64_t)range[axis].maximum-range[axis].minimum,limit=axis?head->h:head->w,origin=axis?head->y:head->x;if(known[axis]&&span>0&&limit>0){int64_t v=((int64_t)event->value-range[axis].minimum)*(limit-1)/span;v=(v<0?0:v>=limit?limit-1:v)+origin;
             if(motion_abs_last[axis]>=0){if(axis)motion_dy+=v-motion_abs_last[axis];else motion_dx+=v-motion_abs_last[axis];}motion_abs_last[axis]=v;motion_abs[axis]=v;}}
@@ -1504,15 +1561,21 @@ static void item_add(struct surface* s) {
     if (x0 < x1 && y0 < y1) box = (struct popup_box){(int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0)};
     items[item_count++] = (struct item){s, x, y, w, h, box, s->view, 1, 120};
 }
+#define BACKDROPS 4
+static struct backdrop { size_t item; struct popup_box box; } backdrops[BACKDROPS], last_backdrops[BACKDROPS];   /* black below items[item] */
+static int backdrop_count, last_backdrop_count;
 static void items_family(struct surface* root) {
     struct surface *owner = root, *s; struct wl_list* position = root->children.next;
+    struct popup_box bars; size_t first = item_count; bool box = backdrop_count < BACKDROPS && letterboxed(root, &bars);
+    if (box) backdrops[backdrop_count++] = (struct backdrop){first, bars};
     while ((s = next_plane(root, &owner, &position, false))) item_add(s);
     struct surface* popup; wl_list_for_each(popup, &popups, popup_link) if (popup->mapped && popup_family(popup) == root) {
         owner = popup; position = popup->children.next; while ((s = next_plane(popup, &owner, &position, false))) item_add(s);
     }
+    if (box && item_count == first) backdrop_count--;   /* nothing of the window is drawn */
 }
 static void items_build(void) {
-    struct surface* root; item_count = 0;
+    struct surface* root; item_count = 0; backdrop_count = 0;
     if (aurora_mode && (aurora_wm_overview() || aurora_lock_active())) return;   /* overview: thumbnails; locked: nothing */
     if (aurora_mode) { wl_list_for_each(root, &windows, window_link) if (root->mapped) items_family(root);
         wl_list_for_each(root, &x11_overrides, window_link) if (root->mapped) items_family(root);   /* X menus and tooltips */
@@ -1534,15 +1597,23 @@ static void copy_run(uint32_t* dst, const uint32_t* src, int64_t n, int scale) {
     for (int64_t i = 0; i < n; i++) dst[i] = src[i * scale];
 }
 /* Draw clip c (inside the item's screen box) of one surface: opaque spans copy, the rest blends. */
+/* A scaled surface (wp_viewport with a ratio that is not a whole number: a game's 640x480 picture over the screen).
+ * Where the client declared the surface opaque its pixels are copied whatever their alpha byte holds, as in
+ * draw_item's fast path: the damage code draws nothing below an opaque area, so blending there mixed each frame
+ * with the previous one (a game's half-transparent quad crept from 128 to 171 - games round). */
 static void draw_scaled(const struct item* it, struct popup_box c) {
-    const struct surface* s = it->s; const struct view* v = &it->v;
+    const struct surface* s = it->s; const struct view* v = &it->v; const struct opaque_map* m = &s->omap; int f = it->k > 0 ? it->k : 1, band = 0;
     for (int64_t y = c.y; y < (int64_t)c.y + c.h; y++) {
         int64_t by = (v->y0 + (y - it->y) * v->dy) / 65536; by = by < 0 ? 0 : by >= s->height ? s->height - 1 : by;
         const uint32_t* row = s->pixels + (size_t)by * (size_t)s->width; uint32_t* dst = canvas + (size_t)y * stride;
+        int64_t sy = (y - it->y) / f;   /* surface-local row (opaque map) */
+        while (band < m->bands && m->band[band].y1 <= sy) band++;
+        const struct ospan* span = band < m->bands && m->band[band].y0 <= sy ? m->span + m->band[band].first : NULL; int spans = span ? m->band[band].count : 0;
         for (int64_t x = c.x; x < (int64_t)c.x + c.w; x++) {
             int64_t bx = (v->x0 + (x - it->x) * v->dx) / 65536; bx = bx < 0 ? 0 : bx >= s->width ? s->width - 1 : bx;
-            uint32_t p = row[bx], a = p >> 24;
-            if (a == 255) dst[x] = p & 0xFFFFFF; else if (a) dst[x] = blend_pixel(p, dst[x]);
+            uint32_t p = row[bx], a = p >> 24; bool solid = a == 255;
+            if (!solid && spans) { int64_t sx = (x - it->x) / f; for (int k = 0; k < spans; k++) if (sx >= span[k].x0 && sx < span[k].x1) { solid = true; break; } }
+            if (solid) dst[x] = p & 0xFFFFFF; else if (a) dst[x] = blend_pixel(p, dst[x]);
         }
     }
 }
@@ -1576,9 +1647,19 @@ static void draw_background(struct popup_box p) {
     if (aurora_mode && painting) { aurora_output_wallpaper(painting, canvas, stride, p.x, p.y, p.w, p.h); return; }
     for (int32_t y = p.y; y < p.y + p.h; y++) for (int32_t x = p.x; x < p.x + p.w; x++) canvas[(size_t)y * stride + x] = 0x101522;
 }
+static void draw_black(struct popup_box p) {
+    for (int32_t y = p.y; y < p.y + p.h; y++) memset(canvas + (size_t)y * stride + p.x, 0, (size_t)p.w * 4);
+}
+/* start: the item whose opaque area covers the piece (nothing below it shows), or -1: down to the background. */
 static void draw_piece(struct popup_box p, ssize_t start) {
-    if (start < 0) { draw_background(p); start = 0; }
-    for (size_t j = (size_t)start; j < item_count; j++) { struct popup_box c; if (box_intersect(p, items[j].box, &c)) draw_item(&items[j], c); }
+    size_t from = start < 0 ? 0 : (size_t)start; bool background = start < 0; struct popup_box c;
+    for (int k = backdrop_count - 1; k >= 0; k--)   /* the black around a fullscreen picture covers its display: start there */
+        if ((ssize_t)backdrops[k].item > start && box_intersect(p, backdrops[k].box, &c) && box_equal(c, p)) { from = backdrops[k].item; background = false; break; }
+    if (background) draw_background(p);
+    for (size_t j = from; j < item_count; j++) {
+        for (int k = 0; k < backdrop_count; k++) if (backdrops[k].item == j && (ssize_t)j > start && box_intersect(p, backdrops[k].box, &c)) draw_black(c);
+        if (box_intersect(p, items[j].box, &c)) draw_item(&items[j], c);
+    }
     stats.drawn_pixels += (uint64_t)box_area(p);
 }
 /* Painter's algorithm per damage rectangle, starting each piece at the topmost opaque cover. */
@@ -1635,6 +1716,13 @@ static void collect_damage(void) {
     wl_list_for_each(s, &surfaces, link) {
         if (s->listed != paint_serial && s->was_shown) { damage_screen(s->shown); s->was_shown = false; }
         rects_clear(&s->content_damage);
+    }
+    bool bars = backdrop_count == last_backdrop_count;   /* the black areas as painted last time? */
+    for (int k = 0; bars && k < backdrop_count; k++) bars = backdrops[k].item == last_backdrops[k].item && box_equal(backdrops[k].box, last_backdrops[k].box);
+    if (!bars) {
+        for (int k = 0; k < last_backdrop_count; k++) damage_screen(last_backdrops[k].box);
+        for (int k = 0; k < backdrop_count; k++) damage_screen(backdrops[k].box);
+        memcpy(last_backdrops, backdrops, sizeof(backdrops)); last_backdrop_count = backdrop_count;
     }
     size_t same = 0;
     while (same < item_count && same < last_count && items[same].s == last_order[same]) same++;
@@ -1755,6 +1843,10 @@ static void paint_output(struct aurora_output* o, unsigned draw) {
         output_items[j] = it;
     }
     struct item* desktop_items = items; items = output_items;
+    /* the black around a fullscreen picture, in this output's pixels like the items (logical boxes only coincide with
+     * them on one 1x display at the origin) */
+    struct backdrop desktop_backdrops[BACKDROPS]; memcpy(desktop_backdrops, backdrops, sizeof(backdrops));
+    for (int k = 0; k < backdrop_count; k++) { struct popup_box b; backdrops[k].box = output_rect(o, backdrops[k].box, &b) ? b : (struct popup_box){0, 0, 0, 0}; }
     canvas = o->canvas; stride = (unsigned)o->mode_w; painting = o;
     bool launchpad = o->primary && (draw & (1U << SHELL_LAUNCHPAD));   /* Launchpad covers the primary screen whole */
     for (int i = 0; i < screen_damage_count && !launchpad; i++) { struct popup_box r; if (output_damage(o, screen_damage[i], &r)) paint_rect(r); }
@@ -1778,13 +1870,18 @@ static void paint_output(struct aurora_output* o, unsigned draw) {
             aurora_a11y_magnify(o->canvas, o->mode_w, o->mode_h, (size_t)o->mode_w, (int)lx, (int)ly, (int)lw, (int)lh, (int)AURORA_PHYS_X(o, pointer_x), (int)AURORA_PHYS_Y(o, pointer_y));
         }
     }
-    items = desktop_items; painting = NULL;
+    items = desktop_items; painting = NULL; memcpy(backdrops, desktop_backdrops, sizeof(backdrops));
 }
 static struct popup_box shell_global(struct popup_box b) { struct aurora_output* p = aurora_output_primary(); b.x += p->x; b.y += p->y; return b; }
 static void paint(void) {
     uint64_t start = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID);
     if (aurora_mode) { struct surface* s; wl_list_for_each(s, &windows, window_link) if (s->x11) aurora_xwm_sync(s->x11, s->x, s->y, s->minimized); }   /* X frames follow moves */
     if (ime_scene) { ime_scene = false; refresh_scene(); }
+    /* Frame callbacks first, and on the wire: what the clients committed is already copied, so they can draw their next
+     * frame while this one is composed and presented. With the GPU a 1920x1080 frame takes 8 to 10 ms to present; told
+     * only afterwards, a program waiting for the display missed every tenth slot (games round, gfx). The flush may end a
+     * client whose socket is broken: it comes before the scene is listed. */
+    bool framed = send_frames(); if (framed) wl_display_flush_clients(display);
     items_build(); collect_damage();
     struct popup_box bounds[SHELL_COUNT]; bool visible[SHELL_COUNT]; unsigned draw = 0;   /* bounds: primary-output coordinates */
     bool covered = shell_was[SHELL_LAUNCHPAD] && shell_element(SHELL_LAUNCHPAD, &bounds[SHELL_LAUNCHPAD]) && !(shell_dirty & (1U << SHELL_LAUNCHPAD));
@@ -1817,11 +1914,11 @@ static void paint(void) {
     uint64_t drawn = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID);
     if (drew || cursor_dirty) present(true);
     if (drew) { uint64_t presented = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID); stats.stage_ns[0] += staged - start; stats.stage_ns[1] += drawn - staged; stats.stage_ns[2] += presented - drawn; }
-    bool framed = send_frames(); paint_asap = false;
+    paint_asap = false;
     if (stats_enabled && drew) { uint64_t at = nanoseconds(); if (stats.first_commit) { stats.commit_wait_ns += at - stats.first_commit; stats.waits++; } stats.first_commit = 0; stats.frame_sent = at; }
     dirty = false;
     uint64_t cost = cpu_nanoseconds(CLOCK_THREAD_CPUTIME_ID) - start;
-    if (drew || framed) last_paint_ns = nanoseconds();   /* frame callbacks alone also follow the cadence */
+    if (drew || framed) frame_painted(nanoseconds());   /* frame callbacks alone also follow the cadence */
     if (drew) { stats.paints++; stats.paint_ns += cost; if (cost > stats.paint_max_ns) stats.paint_max_ns = cost; }
 }
 struct mime_type { struct mime_type* next; char name[]; };
@@ -2117,6 +2214,61 @@ static const char* chrome_arguments(const char* fallback){
 static bool key_held(unsigned key){return !!(pressed[key/8]&(1U<<(key%8)));}
 static void shell_message(const char* message){snprintf(shell_notice,sizeof(shell_notice),"%s",message);notice_until=milliseconds()+6000;shell_dirty|=1U<<SHELL_NOTICE;dirty=true;aurora_reader_notice(message);}
 static bool shell_overlay(void){return aurora_mode&&(spotlight_is_open()||launchpad_is_open()||menubar_menu_open()||aurora_power_open()||aurora_wm_overlay());}
+/* Game keys (games round, io). A focused window is treated as a game when it holds the pointer lock, or when it is
+ * fullscreen and belongs to a Wine program: it gets the keys Aurora otherwise takes for itself - the Super key alone
+ * (no Launchpad when it is hit by accident), F4, Ctrl+Space, Ctrl+Alt+T/C and Alt+F4 - as a game on Windows does.
+ * Aurora keeps what Windows keeps: every Super+key combination (Super+D shows the desktop and so ends the game's
+ * pointer lock, Super+Tab, Super+W, Super+L, Super+Esc the secure attention key), Alt+Tab (the window switcher) and
+ * the power keys. A key's release follows its press.
+ * Fullscreen alone is not enough: a native program that is merely fullscreen (a browser, a video player, an editor)
+ * keeps Aurora's keys - F4 Launchpad, Ctrl+Space Spotlight, Super, Ctrl+Alt+T and above all Alt+F4, which a native
+ * Wayland program does not act on itself: the compositor closes the window. (F12 has no meaning for Aurora on
+ * x86_64 - it was the legacy 32-bit desktop's way out - and reaches the focused program in every state.) */
+static uint8_t game_sent[(KEY_MAX+8)/8];static bool pointer_switch,pointer_switch_known;
+/* A Wine program's window: the client's executable is Wine's loader (wine, wine64, wine64-preloader ...); when /proc
+ * does not say, its app id is a Windows program's file name (winewayland sets "name.exe"). One client is remembered. */
+static bool wine_window(struct surface* s){
+    static struct wl_client* known_client;static pid_t known_pid;static bool known;
+    if(!s||!s->resource||s->x11)return false;
+    struct wl_client* client=wl_resource_get_client(s->resource);pid_t pid=0;wl_client_get_credentials(client,&pid,NULL,NULL);
+    if(client!=known_client||pid!=known_pid){
+        char link[64],path[256];ssize_t size=-1;snprintf(link,sizeof(link),"/proc/%d/exe",(int)pid);
+        if(pid>0)size=readlink(link,path,sizeof(path)-1);
+        if(size>0){path[size]=0;const char* name=strrchr(path,'/');name=name?name+1:path;known=!strncmp(name,"wine",4);}
+        else{size_t length=strlen(s->app_id);known=length>4&&!strcasecmp(s->app_id+length-4,".exe");}
+        known_client=client;known_pid=pid;
+    }
+    return known;
+}
+static bool game_keys(void){
+    struct surface* active=popup_family(focus);
+    return active&&!shell_overlay()&&!aurora_lock_active()&&(constraint_kind==AURORA_CONSTRAINT_LOCK||(active->fullscreen&&wine_window(active)));
+}
+static int game_key(unsigned key,int value){
+    unsigned mask=1U<<(key%8);bool meta=key==KEY_LEFTMETA||key==KEY_RIGHTMETA;
+    bool control=key_held(KEY_LEFTCTRL)||key_held(KEY_RIGHTCTRL),alt=key_held(KEY_LEFTALT)||key_held(KEY_RIGHTALT);
+    bool shift=key_held(KEY_LEFTSHIFT)||key_held(KEY_RIGHTSHIFT),super=key_held(KEY_LEFTMETA)||key_held(KEY_RIGHTMETA);
+    if(!value){
+        if(!(game_sent[key/8]&mask))return 0;
+        game_sent[key/8]&=~mask;
+        if(aurora_wm_overlay()){   /* Alt or Super up ends the window switcher; the game gets the release too */
+            aurora_wm_key(key,0,(shift?AURORA_MOD_SHIFT:0)|(control?AURORA_MOD_CTRL:0)|(alt?AURORA_MOD_ALT:0)|(super?AURORA_MOD_SUPER:0));shell_dirty=SHELL_ALL;dirty=true;}
+        return 1;
+    }
+    if(!game_keys()||(shell_keys[key/8]&mask))return 0;
+    if(aurora_power_key(key,value))return 2;
+    if((super&&!meta)||(key==KEY_TAB&&alt))return 0;             /* Super+key and Alt+Tab stay Aurora's */
+    game_sent[key/8]|=mask;return 1;
+}
+/* The pointer lock started or ended. With the launcher's pointer switch (kernel option nexus.pointer=switch,
+ * arch/x86_64/launcher_input.py) QEMU now needs one click in its window to grab the host mouse: say so while the
+ * pointer still comes from the tablet. */
+static void game_lock_changed(void){
+    if(!pointer_switch_known){pointer_switch_known=true;char line[1024]="";int fd=open("/proc/cmdline",O_RDONLY|O_CLOEXEC);
+        if(fd>=0){ssize_t n=read(fd,line,sizeof(line)-1);if(n>0)line[n]=0;close(fd);}pointer_switch=strstr(line,"nexus.pointer=switch")!=NULL;}
+    if(constraint_kind==AURORA_CONSTRAINT_LOCK&&pointer_switch&&pointer_absolute)
+        shell_message("Mouse captured by the program: click in the window to turn freely. Ctrl+Alt+G releases the mouse.");
+}
 /* aurora_power.c services */
 void aurora_shell_notice(const char* text){shell_message(text);}
 void aurora_shell_redraw(bool everything){if(everything){damage_screen(screen_box());shell_dirty=SHELL_ALL;}else shell_dirty|=(1U<<SHELL_POWER)|(1U<<SHELL_MENUBAR);dirty=true;}
@@ -2442,6 +2594,10 @@ int aurora_host_workspace(void){return wm_workspace;}
 void aurora_host_activate(struct aurora_window* w){
     struct surface* s=(struct surface*)w;if(!s||!s->role||s->parked)return;
     if(s->workspace!=wm_workspace)aurora_host_set_workspace(s->workspace);
+    /* Raised first (games, io): without a focus (the window switcher took it) refresh_scene() gives the keyboard to the top
+     * window - that must be this one, not the previously active window for an instant (enter + leave: two Wine programs
+     * then race for the Win32 foreground window). */
+    if(aurora_mode&&popup_family(s)->kind==ROLE_TOPLEVEL){struct surface* root=popup_family(s);wl_list_remove(&root->window_link);wl_list_insert(windows.prev,&root->window_link);}
     s->minimized=s->desktop_hidden=false;desktop_focus=false;refresh_scene();focus_surface(s);pointer_update();dirty=true;
     printf("[64] AURORA ACTIVATE app=%s\n",s->app_id);fflush(stdout);
 }
@@ -2959,6 +3115,8 @@ static int setup(void) {
     if(aurora_mode)aurora_xwm_init(display);   /* rootless Xwayland: Aurora is the X11 window manager (aurora_xwm.h) */
     if(setenv("XDG_RUNTIME_DIR","/run/user/1000",1)||setenv("WAYLAND_DISPLAY","wayland-0",1)||
        setenv("XDG_SESSION_TYPE","wayland",1)||setenv("XDG_CURRENT_DESKTOP","NexusOS",1)||wl_display_add_socket(display,"wayland-0"))return -1;
+    setenv("MESA_VK_WSI_DEBUG","sw",0);   /* Vulkan on the host GPU (Venus): Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory, so Mesa presents through wl_shm (it copies the frame out of a host-visible buffer); lavapipe presents that way anyway; a set value stays */
+    setenv("WINEDEBUG","-all",0);   /* games (io): Windows programs started from the desktop do not write Wine's fixme/err lines to the console (each character is a serial-port exit); a set value stays */
     for(unsigned i=0;i<2;i++){int fd=open(i?"/dev/input/event1":"/dev/input/event0",O_RDONLY|O_NONBLOCK|O_CLOEXEC);int clock=CLOCK_MONOTONIC;if(fd<0||ioctl(fd,EVIOCSCLOCKID,&clock)||!wl_event_loop_add_fd(wl_display_get_event_loop(display),fd,WL_EVENT_READABLE,input_event,(void*)(uintptr_t)i))return -1;}
     /* SIGCHLD wakes the event loop through a self-pipe, so no periodic polling is needed. */
     struct sigaction action={.sa_handler=child_signal,.sa_flags=SA_RESTART|SA_NOCLDSTOP};sigemptyset(&action.sa_mask);
