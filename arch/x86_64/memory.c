@@ -147,11 +147,15 @@ static uint64_t zone_alloc(uint64_t bytes, uint64_t limit, bool user) {
     if (amount > managed - allocated || amount > 0xFFFFFFFFULL) { pressure = true; return 0; }
     uint32_t needed = (uint32_t)amount;
     spin_acquire(&pmm_lock);
-    for (unsigned zi = zone_count; zi--;) {
+    /* Twice over the zones, highest first (Linux's fast and slow path): first only a zone that stays above its low
+     * watermark, then any zone (above min for user pages). Memory is short - `pressure`, which wakes kswapd - only
+     * when no zone could take the pages above low: the highest zone filling up while a lower one is free is the
+     * normal order of use, not a shortage. */
+    for (unsigned strict = 2; strict--;) for (unsigned zi = zone_count; zi--;) {
         struct zone* z = &zones[zi];
         uint32_t available = z->pages - z->reserved - z->used;
         if (z->end > limit || available < needed || (user && available - needed < z->min)) continue;
-        if (available - needed < z->low) pressure = true;
+        if (available - needed < z->low) { if (strict) continue; pressure = true; }
         for (unsigned pass = 0; pass < 2; pass++) {
             uint32_t start = pass ? z->reserved : z->hint;
             for (uint32_t i = start; i + needed <= z->pages;) {

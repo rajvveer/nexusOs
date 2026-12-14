@@ -56,14 +56,19 @@ static void compute_watermarks(void) {
         memory_zone_watermarks(i, (uint32_t)zmin, (uint32_t)(zmin + step), (uint32_t)(zmin + 2 * step));
     }
 }
-/* Zones whose free pages are below a watermark (0 min, 1 low, 2 high), as a bit mask. */
-static uint64_t zones_below(unsigned mark) {
-    uint64_t mask = 0; struct memory_zone_info z;
+/* No zone of weight (a sixty-fourth of all pages or more) has its free pages at the watermark (0 min, 1 low, 2 high).
+ * Allocations fill the highest zone first and fall back to the next (memory.c zone_alloc), so kswapd balances the
+ * zones together, as Linux balances a node: one zone above the mark is enough. With one large zone this is
+ * "that zone is below the mark". */
+static bool short_of(unsigned mark) {
+    struct memory_zone_info z; uint64_t total = memory_total_pages(); bool any = false;
     for (unsigned i = 0; i < 64 && memory_zone_get(i, &z); i++) {
+        if (z.managed < total / 64) continue;
         uint32_t level = mark == 0 ? z.min : mark == 1 ? z.low : z.high;
-        if (z.free < level) mask |= 1ULL << i;
+        if (z.free >= level) return false;
+        any = true;
     }
-    return mask;
+    return any;
 }
 bool reclaim_low(void);
 /* User pages can be allocated now: some zone keeps its min watermark after `pages` more and a few kernel pages (the
@@ -124,12 +129,12 @@ static void kswapd_main(void) {
         kswapd_idle = true;
         task_kernel_sleep(&kswapd_channel, native_clock_ns() + 1000 * MS);
         kswapd_idle = false;
-        if (!memory_pressure() && !zones_below(1)) continue;
+        if (!memory_pressure() && !short_of(1)) continue;
         kernel_lock_acquire();
         block_io_barrier();
         stat_kswapd_wakes++;
         unsigned failures = 0;
-        while (zones_below(2) && failures < 8) {
+        while (short_of(2) && failures < 8) {
             uint64_t freed = shrink(256, false, failures * 2);
             failures = freed ? 0 : failures + 1;
             if (failures == 8) stat_kswapd_failures++;
