@@ -30,10 +30,12 @@ def sparse_copy(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True); destination.touch()
     subprocess.run(['fsutil', 'sparse', 'setflag', str(destination)], check=True, stdout=subprocess.DEVNULL)
     with source.open('rb') as a, destination.open('r+b') as b:
-        b.truncate(source.stat().st_size)
+        hole = False   # no truncate() first: on Windows it extends by writing zeros, which allocates the whole image
         while block := a.read(1 << 20):
-            if block.strip(b'\0'): b.write(block)
-            else: b.seek(len(block), 1)
+            hole = not block.strip(b'\0')
+            if hole: b.seek(len(block), 1)
+            else: b.write(block)
+        if hole: b.seek(-1, 1); b.write(b'\0')   # a zero tail: one byte sets the size and leaves the hole
 
 
 def stage(disk, files):
@@ -73,6 +75,25 @@ class Qmp:
         reply = self.read()
         if 'error' in reply: raise RuntimeError(reply['error'])
         return reply.get('return')
+
+
+def venus_irqchip():
+    """The launcher's --vulkan mode runs on the hypervisor's interrupt controller unless NEXUS_WHPX_APIC=0 (build.py)."""
+    import os
+    return 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
+
+
+def venus_launch():
+    """(QEMU executable, its environment, the video device) of the Vulkan mode: a QEMU build with Venus for Windows hosts
+    (NEXUS_QEMU_VENUS = its qemu-system-x86_64.exe, from the environment or nexus_paths.py's settings file;
+    NEXUS_QEMU_VENUS_DLLS = a folder with its DLLs when they are not next to it). QEMU_SDL_HIDDEN keeps that build's
+    window hidden from the start (SW_HIDE is not enough for its SDL)."""
+    import os
+    qemu = os.environ.get('NEXUS_QEMU_VENUS') or module('aurora_vm_venus_paths', ROOT / 'arch/x86_64/nexus_paths.py').setting('NEXUS_QEMU_VENUS') or ''
+    if not qemu or not Path(qemu).is_file(): raise SystemExit('mode venus needs NEXUS_QEMU_VENUS=<qemu-system-x86_64.exe with Venus>')
+    environment = dict(os.environ, QEMU_SDL_HIDDEN='1')
+    environment['PATH'] = (os.environ.get('NEXUS_QEMU_VENUS_DLLS') or str(Path(qemu).parent)) + os.pathsep + environment['PATH']
+    return qemu, environment, 'virtio-vga-gl,blob=on,hostmem=' + os.environ.get('NEXUS_QEMU_VENUS_HOSTMEM', '4G') + ',venus=on'
 
 
 def whpx_usable():
