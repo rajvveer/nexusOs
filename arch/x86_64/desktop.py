@@ -134,7 +134,7 @@ def prepare_protocols():
     if sorted(sources) != sorted(EXTRA_PROTOCOLS): raise ValueError('wayland-protocols lacks ' + ', '.join(sorted(set(EXTRA_PROTOCOLS) - set(sources))))
     pins = {entry['name']: entry for entry in json.loads((HERE / 'protocols/protocols-lock.json').read_text())}
     for key, relative in LOCAL_PROTOCOLS.items():
-        data = (HERE / relative).read_bytes(); pin = pins[PurePosixPath(relative).name]
+        data = (HERE / relative).read_bytes().replace(b'\r\n', b'\n'); pin = pins[PurePosixPath(relative).name]   # pinned as LF (a Windows checkout may convert)
         if len(data) != pin['bytes'] or hashlib.sha256(data).hexdigest() != pin['sha256']: raise ValueError('unpinned protocol file ' + relative)
         sources[key] = data
     scanner = SDK / 'usr/bin/wayland-scanner'
@@ -231,6 +231,7 @@ def build():
         HERE / 'aurora_protocols.c', HERE / 'aurora_wineapps.c', HERE / 'aurora_outputs.c', HERE / 'aurora_control.c', HERE / 'aurora_wm.c',
         HERE / 'aurora_text.c', HERE / 'aurora_lock.c', HERE / 'aurora_auth.c', HERE / 'aurora_keyboard.c', HERE / 'aurora_a11y.c', HERE / 'aurora_ime.c',
         HERE / 'aurora_power.c', HERE / 'aurora_netstatus.c', HERE / 'aurora_services.c', HERE / 'aurora_media.c', HERE / 'aurora_sound.c', HERE / 'aurora_session.c', HERE / 'aurora_idle.c', HERE / 'aurora_capture.c', HERE / 'aurora_notices.c', HERE / 'aurora_reader.c', HERE / 'aurora_sak.c', HERE / 'aurora_clipboard.c', *protocols,
+        HERE / 'aurora_games.c',   # games round (play): Wine prefix on the games disk, frames per client
         HERE / 'aurora_xwm.c', PROTOCOL_SDK / 'xwayland-shell-v1-protocol.c',   # rootless Xwayland window manager (xwm)
         *[ROOT / 'kernel' / (name + '.c') for name in ('macui', 'dock', 'menubar', 'spotlight')], SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-server.so.0.23.1',

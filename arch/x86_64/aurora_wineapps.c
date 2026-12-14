@@ -23,6 +23,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "aurora_wineapps.h"
+#include "aurora_games.h"   /* a program of the games disk cannot start without the disk */
+#include "aurora_steam.h"   /* the Steam client: Wine's X11 driver, its options, first program of the session */
 #include "../../kernel/framebuffer.h"
 
 struct wineapp { char name[64], exec[1024], path[512], icon[160], desktop[PATH_MAX]; int64_t mtime; uint32_t* pixels; int size; bool icon_tried; };
@@ -151,18 +153,57 @@ static int split_exec(const char* exec, char* storage, size_t size, char** argv,
     }
     argv[argc] = NULL; return argc;
 }
+/* A Windows program started from the desktop writes to nothing (games round). Aurora's own output is the system
+ * console - in a VM the serial log, where every character is a VM exit - and its children inherited it: a game that
+ * prints a line per frame, or ALSA's "underrun occurred" lines under load, slowed the whole machine.
+ * NEXUS_WINE_LOG=FILE in Aurora's environment keeps the output (appended), for looking at a program that fails. */
+static void quiet_output(void) {
+    const char* log = getenv("NEXUS_WINE_LOG");
+    int fd = log && log[0] ? open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600) : -1;
+    if (fd < 0) fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    dup2(fd, STDOUT_FILENO); dup2(fd, STDERR_FILENO);
+    if (fd > STDERR_FILENO) close(fd);
+}
 int wineapps_launch(int action, char* name, unsigned name_size) {
     int i = action - WINEAPPS_ACTION_BASE;
     if (i < 0 || i >= app_count) return 0;
     if (name && name_size) snprintf(name, name_size, "%s", apps[i].name);
     char storage[2048]; char* argv[64];
-    if (split_exec(apps[i].exec, storage, sizeof(storage), argv, 64) <= 0) return -EINVAL;
+    int argc = split_exec(apps[i].exec, storage, sizeof(storage), argv, 64);
+    if (argc <= 0) return -EINVAL;
+    /* The Steam client (aurora_steam.h): its program with its options instead of the shortcut, which takes none. */
+    char steam_exe[PATH_MAX]; int session = 0;
+    bool steam = strcasestr(apps[i].exec, "steam") && steam_folder(apps[i].path, steam_exe, sizeof(steam_exe));
+    if (!steam && strcasestr(apps[i].exec, "steam.lnk")) {   /* a shortcut without a working folder: the client's usual place */
+        const char* prefix = getenv("WINEPREFIX"); char folder[PATH_MAX]; const char* home = getenv("HOME");
+        for (int k = 0; k < argc; k++) if (!strncmp(argv[k], "WINEPREFIX=", 11)) prefix = argv[k] + 11;
+        if (prefix && prefix[0]) snprintf(folder, sizeof(folder), "%s/drive_c/Program Files (x86)/Steam", prefix);
+        else snprintf(folder, sizeof(folder), "%s/.wine/drive_c/Program Files (x86)/Steam", home && home[0] == '/' ? home : "/home/nexus");
+        steam = steam_folder(folder, steam_exe, sizeof(steam_exe));
+    }
+    if (steam) {
+        int allowed = steam_start_allowed(&session); if (allowed) return allowed;
+        int wine = -1;
+        for (int k = 0; k < argc; k++) {   /* the program "wine" - not an env assignment such as WINEPREFIX=/games/wine */
+            if (strchr(argv[k], '=')) continue;
+            const char* base = strrchr(argv[k], '/'); if (!strcmp(base ? base + 1 : argv[k], "wine")) { wine = k; break; }
+        }
+        if (wine >= 0 && wine + 4 < 64) {
+            argc = wine + 1; argv[argc++] = steam_exe; argv[argc++] = (char*)STEAM_OPTION_1; argv[argc++] = (char*)STEAM_OPTION_2; argv[argc] = NULL;
+        }
+    }
+    /* An entry of a program on the games disk (winemenubuilder: Exec=env WINEPREFIX="/games/wine" wine ...) while that
+     * disk is not attached: Wine would make a whole new prefix in the folder /games of the small system disk. */
+    for (int k = 0; argv[k] && !aurora_games_disk(); k++)
+        if (!strncmp(argv[k], "WINEPREFIX=" AURORA_GAMES_ROOT "/", sizeof("WINEPREFIX=" AURORA_GAMES_ROOT "/") - 1)) return -ENODEV;
     pid_t pid = fork();
     if (pid < 0) return -errno;
     if (!pid) {
         if (apps[i].path[0] && chdir(apps[i].path)) { const char* home = getenv("HOME"); if (home && chdir(home)) {} }
-        signal(SIGPIPE, SIG_DFL); setsid();
-        execvp(argv[0], argv); perror("Windows program"); _exit(127);
+        signal(SIGPIPE, SIG_DFL); setsid(); quiet_output();
+        if (steam) steam_child_setup(session);
+        execvp(argv[0], argv); _exit(127);
     }
     for (unsigned k = 0; k < sizeof(launchers) / sizeof(*launchers); k++) if (!launchers[k]) { launchers[k] = pid; break; }
     return pid;
@@ -185,13 +226,16 @@ bool wineapps_is_windows_file(const char* path) {   /* .exe/.com need the MZ hea
 }
 int wineapps_open_file(const char* path) {
     if (access("/usr/bin/wine", X_OK)) return -ENOENT;
+    bool steam = steam_program(path); int session = 0;   /* steam.exe of an installed client: as from Launchpad */
+    if (steam) { int allowed = steam_start_allowed(&session); if (allowed) return allowed; }
     pid_t pid = fork();
     if (pid < 0) return -errno;
     if (!pid) {
         char directory[PATH_MAX]; snprintf(directory, sizeof(directory), "%s", path);
         char* slash = strrchr(directory, '/'); if (slash && slash != directory) { *slash = 0; if (chdir(directory)) {} }
-        signal(SIGPIPE, SIG_DFL); setsid();
-        execl("/usr/bin/wine", "wine", "start", "/unix", path, (char*)NULL); perror("wine"); _exit(127);
+        signal(SIGPIPE, SIG_DFL); setsid(); quiet_output();
+        if (steam) { steam_child_setup(session); execl("/usr/bin/wine", "wine", path, STEAM_OPTION_1, STEAM_OPTION_2, (char*)NULL); _exit(127); }
+        execl("/usr/bin/wine", "wine", "start", "/unix", path, (char*)NULL); _exit(127);
     }
     return pid;
 }

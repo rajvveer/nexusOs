@@ -285,8 +285,10 @@ static BOOL wgl_context_make_current(struct wgl_context *ctx, HDC draw_hdc, HDC 
     }
 '''),
 ]
+sys.path.insert(0, str(HERE)); import winewayland_gfx; PATCH += winewayland_gfx.PATCH_GFX   # games round, gfx: OpenGL table layout, 3D, fullscreen
 
 
+sys.path.insert(0, str(HERE)); import winewayland_io; PATCH = PATCH + winewayland_io.PATCH_IO   # games round (io): pointer lock for SetCursorPos / raw-input mouselook
 def module(name, path):
     spec = importlib.util.spec_from_file_location(name, path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
 
@@ -355,6 +357,7 @@ def build(cache, work):
                  *[drv / s for s in UNIX_SOURCES], *generated,
                  libs / 'win32u.so', libs / 'ntdll.so', runtime / 'libwayland-client.so.0.23.1', runtime / 'libwayland-egl.so.1.23.1',
                  runtime / 'libxkbcommon.so.0.0.0', libs / 'libxkbregistry.so.0', '-lm', '-o', target)
+    winewayland_gfx.check_build(target, libs / 'winewayland.debian.so')   # games round, gfx: the WGL table must match Debian's opengl32/win32u
     readelf = ROOT / 'tools/i686-elf/bin/i686-elf-readelf.exe'
     def needed(path): return sorted(re.findall(r'Shared library: \[(.*?)\]', subprocess.check_output([str(readelf), '-d', str(path)], text=True)))
     def exports(path):

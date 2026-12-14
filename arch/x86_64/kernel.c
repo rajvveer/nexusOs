@@ -456,13 +456,14 @@ struct vm_area {
     struct vm_area* next; uint64_t start, end, offset; unsigned prot;
     struct memory_file* memory; bool may_write, stack;
     bool file_backed, image_segment, dontdump, shared, framebuffer, device_memory; fat32_file_t file;
+    uint64_t physical; uint32_t physical_token; uint64_t physical_cache;   /* framebuffer set + physical: device pages of a host GPU blob (drm.c) */
     bool locked;               /* mlock/mlockall/MAP_LOCKED (Linux VM_LOCKED): counts against RLIMIT_MEMLOCK */
     const uint8_t* image_memory; uint64_t image_begin, image_end;
     char path[FAT32_PATH_MAX]; /* mapped file name for /proc/pid/maps */
 };
 static void area_release(struct vm_area* area) {
     if (active_space->lookup_hint == area) active_space->lookup_hint = NULL;
-    if (area->framebuffer) framebuffer_release();
+    if (area->framebuffer) { if (area->physical) device_physical_release(area->physical_token); else framebuffer_release(); }
     if (area->memory && area->image_segment && area->file_backed && area->memory->exec_maps) area->memory->exec_maps--;
     if (area->memory && area->shared && area->may_write && area->memory->writable_maps) area->memory->writable_maps--;
     if (area->memory && area->memory->maps) area->memory->maps--;
@@ -539,7 +540,7 @@ static bool area_split(uint64_t at) {
     if (b->memory && b->image_segment && b->file_backed) b->memory->exec_maps++;
     if (b->memory && b->shared && b->may_write) b->memory->writable_maps++;
     if (b->memory) b->memory->maps++;
-    if (b->framebuffer) framebuffer_retain();
+    if (b->framebuffer) { if (b->physical) device_physical_retain(b->physical_token); else framebuffer_retain(); }
     a->end = at; a->next = b; return true;
 }
 static uint64_t page_flags(unsigned prot) {
@@ -638,6 +639,9 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         return true;
     }
     uint64_t offset = a->offset + va - a->start;
+    if (a->framebuffer && a->physical) {   /* a mapped host GPU blob: its device pages, cached as the host asked */
+        *slot = (a->physical + offset) | page_flags(a->prot) | MMIO | a->physical_cache; return true;
+    }
     if (a->framebuffer) {
         if (!framebuffer || offset >= display.size) return false;
         *slot = (display.physical + offset) | page_flags(a->prot) | MMIO | framebuffer_cache; return true;
@@ -1003,7 +1007,7 @@ struct address_space* space_clone(struct address_space* source) {
         if (copy->memory && copy->image_segment && copy->file_backed) copy->memory->exec_maps++;
         if (copy->memory && copy->shared && copy->may_write) copy->memory->writable_maps++;
         if (copy->memory) copy->memory->maps++;
-        if (copy->framebuffer) framebuffer_retain();
+        if (copy->framebuffer) { if (copy->physical) device_physical_retain(copy->physical_token); else framebuffer_retain(); }
     }
     bool ok = clone_pages(source, child, source->root, 3, 0);
     space_flush(source); /* the parent's writable pages just became copy-on-write */
@@ -1611,7 +1615,11 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
     bool device = file && file->kind == FD_DEVICE && device_framebuffer(file->device);
     struct memory_file* device_memory = file && file->kind == FD_DEVICE && !device ? device_mapping(file->device, &offset, length, &file->input) : NULL;
     if (!device_memory && file && file->kind == FD_OBJECT && shared) device_memory = packet_mapping(file, &offset, length);   /* AF_PACKET ring */
-    if (file && file->kind != FD_FILE && file->kind != FD_MEMORY && !device && !device_memory) return -19;
+    uint64_t blob_physical = 0; unsigned blob_cache = 0; uint32_t blob_token = 0;   /* a mappable host GPU blob: device pages */
+    bool blob = file && file->kind == FD_DEVICE && !device && !device_memory &&
+                device_physical_mapping(file->device, offset, length, &file->input, &blob_physical, &blob_cache, &blob_token);
+    if (blob && (!shared || (prot & 4))) return -22;
+    if (file && file->kind != FD_FILE && file->kind != FD_MEMORY && !device && !device_memory && !blob) return -19;
     if (device && (!shared || (prot & 4) || offset >= display.size || length > display.size - offset)) return -22;
     if (file && (file->flags & 3) == 1) return -13;
     bool may_write = !shared || !file || (file->flags & 3) == 2;
@@ -1648,9 +1656,20 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
     if (a->memory && shared && may_write) a->memory->writable_maps++;
     if (a->memory) a->memory->maps++;
     if (device) { a->framebuffer = true; a->offset = offset; framebuffer_retain(); }
+    if (blob) {   /* VIRTIO_GPU_MAP_CACHE_*: 1 cached, 2 uncached, 3 write-combining. Write-combining blobs are mapped
+                     cached here: Vulkan's software presentation reads every frame back from one (a host-visible
+                     buffer of the GPU driver), and reads of write-combining memory are not cached at all - a
+                     1280x720 frame took tens of milliseconds. The pages are the host's (a hypervisor's second-level
+                     tables bound the effective type: guest "cached" yields whatever the host maps them as), and
+                     device access to memory is cache-coherent on x86. */
+        a->framebuffer = true; a->physical = blob_physical; a->physical_token = blob_token; a->offset = 0;
+        a->physical_cache = blob_cache == 2 ? UNCACHED : 0;
+        device_physical_retain(blob_token);
+    }
     if (file && file->kind == FD_FILE) { a->file_backed = true; a->file = file->file; a->offset = offset; }
     if (file && (file->kind == FD_FILE || file->kind == FD_MEMORY)) strcpy(a->path, file->path);
     else if (device) strcpy(a->path, "/dev/fb0");
+    else if (blob) strcpy(a->path, "/dev/dri/renderD128");
     area_insert(a);
     if (lock && !lock_special(a)) { a->locked = true; if (populate) lock_populate(address, address + length, true); }
     return address;
@@ -2289,6 +2308,7 @@ static int64_t description_write(struct open_file* f, uint64_t buffer, uint64_t 
       if (offset >= limit) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }
       if (count > limit - offset) count = limit - offset; }
     disk_write_privs(&f->file);
+    { int disk_write_room(const fat32_file_t* file, struct memory_file* cache, uint64_t offset, uint64_t* count); int room = disk_write_room(&f->file, f->memory, offset, &count); if (room) return room; }   /* games round (play): "disk full" when the write is made, not when memory has run out (write_room.c) */
     int64_t result = memory_file_io(f->memory, buffer, count, offset, true);
     if (result < 0) return result;
     if (f->file.mount && mount_write_through(&f->file)) { int error = memory_file_sync(f->memory, offset, offset + (uint64_t)result); if (error) return error; }   /* FUSE, -o sync */
