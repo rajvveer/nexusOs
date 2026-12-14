@@ -148,6 +148,10 @@ static const struct wl_output_interface output_interface;
 static enum aurora_constraint_kind constraint_kind; static bool constraint_busy;
 static int64_t motion_dx, motion_dy, motion_abs[2] = {-1, -1}, motion_abs_last[2] = {-1, -1};
 static void constraint_check(void);
+/* Games (io), defined next to shell_overlay(): the shell's shortcut keys for a focused game, the launcher's pointer switch. */
+static int game_key(unsigned key,int value);   /* 0 the shell's turn, 1 to the focused game, 2 consumed */
+static void game_lock_changed(void);
+static bool pointer_absolute;           /* the last pointer motion came from an absolute device (the launcher's tablet) */
 #define SCREEN_RECTS 32
 static struct popup_box screen_damage[SCREEN_RECTS]; static int screen_damage_count;
 /* Shell layers: the first seven (power: aurora_power.c) live on the primary display; SNAP (the drop preview of a dragged window) and WM (switcher,
@@ -1334,7 +1338,9 @@ static void constraint_check(void) {
     constraint_busy = true;
     struct surface* target = pointer_focus && pointer_focus->resource ? pointer_focus : NULL;
     bool focused = target && focus && popup_family(target) == popup_family(focus) && !shell_overlay() && !moving;
+    enum aurora_constraint_kind constraint_before = constraint_kind;
     constraint_kind = aurora_constraints_update(target ? target->resource : NULL, (int32_t)pointer_local_x, (int32_t)pointer_local_y, focused);
+    if ((constraint_kind == AURORA_CONSTRAINT_LOCK) != (constraint_before == AURORA_CONSTRAINT_LOCK)) game_lock_changed();
     if (constraint_kind == AURORA_CONSTRAINT_CONFINE && target) {
         confine_settle(target);
         if (pointer_focus != target) constraint_kind = aurora_constraints_update(NULL, 0, 0, false);   /* warped onto another surface */
@@ -1489,12 +1495,13 @@ static void keyboard_event(unsigned key,int value) {
     if(aurora_mode&&aurora_a11y()->sticky_keys&&sticky_key(key,value))return;
     if(aurora_mode&&aurora_lock_active()&&value&&key==KEY_S&&(pressed[KEY_LEFTMETA/8]&(1U<<(KEY_LEFTMETA%8))||pressed[KEY_RIGHTMETA/8]&(1U<<(KEY_RIGHTMETA%8)))&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8))||pressed[KEY_RIGHTALT/8]&(1U<<(KEY_RIGHTALT%8)))){int a;aurora_reader_key(key,1,AURORA_MOD_SUPER|AURORA_MOD_ALT,&a);return;}   /* screen reader on the lock screen */
     if(aurora_mode){aurora_lock_activity();if(aurora_lock_active()){if(value){char text[8]={0};xkb_state_key_get_utf8(key_state,key+8,text,sizeof(text));aurora_lock_key(key,text);}return;}}
-    if(aurora_mode&&shell_key(key,value))return;
+    int game=aurora_mode?game_key(key,value):0;if(game==2)return;
+    if(aurora_mode&&!game&&shell_key(key,value))return;
     if(value){button_origin=key_origin=NULL;button_serial=key_serial=0;}
     if(key==KEY_ESC&&value&&dnd_escape())return;   /* Esc cancels a drag */
     if(key==KEY_ESC&&value&&popup_grab){popup_dismiss(popup_grab);return;}
     struct surface* family=popup_family(focus);
-    if(key==KEY_F4&&value&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8)))&&family&&family->role&&family->kind==ROLE_TOPLEVEL){if(aurora_mode)shell_keys[key/8]|=1U<<(key%8);toplevel_close(family);return;}
+    if(!game&&key==KEY_F4&&value&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8)))&&family&&family->role&&family->kind==ROLE_TOPLEVEL){if(aurora_mode)shell_keys[key/8]|=1U<<(key%8);toplevel_close(family);return;}
     if(aurora_mode&&focus){bool took=aurora_ime_key(milliseconds(),key,value?1:0);   /* an input method's keyboard grab */
         aurora_ime_modifiers(xkb_state_serialize_mods(key_state,XKB_STATE_MODS_DEPRESSED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LATCHED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LOCKED),xkb_state_serialize_layout(key_state,XKB_STATE_LAYOUT_EFFECTIVE));
         if(took){input_boost(focus);return;}}
@@ -1513,12 +1520,12 @@ static int input_event(int fd,uint32_t mask,void* data) {
             else for(unsigned k=BTN_LEFT;k<=BTN_EXTRA;k++){bool down=!!(keys[k/8]&(1U<<(k%8)));if(down!=!!(pointer_buttons&(1U<<(k-BTN_LEFT))))pointer_button(k,down);}
             *dropped=false;}continue;}
         if(!mouse){if(event->type==EV_KEY)keyboard_event(event->code,event->value);continue;}
-        if(event->type==EV_REL&&(event->code==REL_X||event->code==REL_Y)){if(event->code==REL_X)motion_dx+=event->value;else motion_dy+=event->value;}
+        if(event->type==EV_REL&&(event->code==REL_X||event->code==REL_Y)){pointer_absolute=false;if(event->code==REL_X)motion_dx+=event->value;else motion_dy+=event->value;}
         else if(event->type==EV_SYN){aurora_lock_activity();if(!pointer_motion())pointer_update();}
         else if(event->type==EV_KEY){pointer_motion();pointer_button(event->code,event->value!=0);}
         /* Absolute pointers (USB tablets): ABS_X/ABS_Y scaled from the node's EVIOCGABS range to the first display (QEMU's
          * tablet reports positions on head 0, its console), so the pointer reaches the others by relative motion. */
-        else if(event->type==EV_ABS&&event->code<=ABS_Y){static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
+        else if(event->type==EV_ABS&&event->code<=ABS_Y){pointer_absolute=true;static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
             struct aurora_output* head=aurora_output_slot(0);if(!head||!head->enabled)head=aurora_output_primary();if(head->mirror>=0&&aurora_output_slot(head->mirror))head=aurora_output_slot(head->mirror);
             int64_t span=(int64_t)range[axis].maximum-range[axis].minimum,limit=axis?head->h:head->w,origin=axis?head->y:head->x;if(known[axis]&&span>0&&limit>0){int64_t v=((int64_t)event->value-range[axis].minimum)*(limit-1)/span;v=(v<0?0:v>=limit?limit-1:v)+origin;
             if(motion_abs_last[axis]>=0){if(axis)motion_dy+=v-motion_abs_last[axis];else motion_dx+=v-motion_abs_last[axis];}motion_abs_last[axis]=v;motion_abs[axis]=v;}}
@@ -2207,6 +2214,61 @@ static const char* chrome_arguments(const char* fallback){
 static bool key_held(unsigned key){return !!(pressed[key/8]&(1U<<(key%8)));}
 static void shell_message(const char* message){snprintf(shell_notice,sizeof(shell_notice),"%s",message);notice_until=milliseconds()+6000;shell_dirty|=1U<<SHELL_NOTICE;dirty=true;aurora_reader_notice(message);}
 static bool shell_overlay(void){return aurora_mode&&(spotlight_is_open()||launchpad_is_open()||menubar_menu_open()||aurora_power_open()||aurora_wm_overlay());}
+/* Game keys (games round, io). A focused window is treated as a game when it holds the pointer lock, or when it is
+ * fullscreen and belongs to a Wine program: it gets the keys Aurora otherwise takes for itself - the Super key alone
+ * (no Launchpad when it is hit by accident), F4, Ctrl+Space, Ctrl+Alt+T/C and Alt+F4 - as a game on Windows does.
+ * Aurora keeps what Windows keeps: every Super+key combination (Super+D shows the desktop and so ends the game's
+ * pointer lock, Super+Tab, Super+W, Super+L, Super+Esc the secure attention key), Alt+Tab (the window switcher) and
+ * the power keys. A key's release follows its press.
+ * Fullscreen alone is not enough: a native program that is merely fullscreen (a browser, a video player, an editor)
+ * keeps Aurora's keys - F4 Launchpad, Ctrl+Space Spotlight, Super, Ctrl+Alt+T and above all Alt+F4, which a native
+ * Wayland program does not act on itself: the compositor closes the window. (F12 has no meaning for Aurora on
+ * x86_64 - it was the legacy 32-bit desktop's way out - and reaches the focused program in every state.) */
+static uint8_t game_sent[(KEY_MAX+8)/8];static bool pointer_switch,pointer_switch_known;
+/* A Wine program's window: the client's executable is Wine's loader (wine, wine64, wine64-preloader ...); when /proc
+ * does not say, its app id is a Windows program's file name (winewayland sets "name.exe"). One client is remembered. */
+static bool wine_window(struct surface* s){
+    static struct wl_client* known_client;static pid_t known_pid;static bool known;
+    if(!s||!s->resource||s->x11)return false;
+    struct wl_client* client=wl_resource_get_client(s->resource);pid_t pid=0;wl_client_get_credentials(client,&pid,NULL,NULL);
+    if(client!=known_client||pid!=known_pid){
+        char link[64],path[256];ssize_t size=-1;snprintf(link,sizeof(link),"/proc/%d/exe",(int)pid);
+        if(pid>0)size=readlink(link,path,sizeof(path)-1);
+        if(size>0){path[size]=0;const char* name=strrchr(path,'/');name=name?name+1:path;known=!strncmp(name,"wine",4);}
+        else{size_t length=strlen(s->app_id);known=length>4&&!strcasecmp(s->app_id+length-4,".exe");}
+        known_client=client;known_pid=pid;
+    }
+    return known;
+}
+static bool game_keys(void){
+    struct surface* active=popup_family(focus);
+    return active&&!shell_overlay()&&!aurora_lock_active()&&(constraint_kind==AURORA_CONSTRAINT_LOCK||(active->fullscreen&&wine_window(active)));
+}
+static int game_key(unsigned key,int value){
+    unsigned mask=1U<<(key%8);bool meta=key==KEY_LEFTMETA||key==KEY_RIGHTMETA;
+    bool control=key_held(KEY_LEFTCTRL)||key_held(KEY_RIGHTCTRL),alt=key_held(KEY_LEFTALT)||key_held(KEY_RIGHTALT);
+    bool shift=key_held(KEY_LEFTSHIFT)||key_held(KEY_RIGHTSHIFT),super=key_held(KEY_LEFTMETA)||key_held(KEY_RIGHTMETA);
+    if(!value){
+        if(!(game_sent[key/8]&mask))return 0;
+        game_sent[key/8]&=~mask;
+        if(aurora_wm_overlay()){   /* Alt or Super up ends the window switcher; the game gets the release too */
+            aurora_wm_key(key,0,(shift?AURORA_MOD_SHIFT:0)|(control?AURORA_MOD_CTRL:0)|(alt?AURORA_MOD_ALT:0)|(super?AURORA_MOD_SUPER:0));shell_dirty=SHELL_ALL;dirty=true;}
+        return 1;
+    }
+    if(!game_keys()||(shell_keys[key/8]&mask))return 0;
+    if(aurora_power_key(key,value))return 2;
+    if((super&&!meta)||(key==KEY_TAB&&alt))return 0;             /* Super+key and Alt+Tab stay Aurora's */
+    game_sent[key/8]|=mask;return 1;
+}
+/* The pointer lock started or ended. With the launcher's pointer switch (kernel option nexus.pointer=switch,
+ * arch/x86_64/launcher_input.py) QEMU now needs one click in its window to grab the host mouse: say so while the
+ * pointer still comes from the tablet. */
+static void game_lock_changed(void){
+    if(!pointer_switch_known){pointer_switch_known=true;char line[1024]="";int fd=open("/proc/cmdline",O_RDONLY|O_CLOEXEC);
+        if(fd>=0){ssize_t n=read(fd,line,sizeof(line)-1);if(n>0)line[n]=0;close(fd);}pointer_switch=strstr(line,"nexus.pointer=switch")!=NULL;}
+    if(constraint_kind==AURORA_CONSTRAINT_LOCK&&pointer_switch&&pointer_absolute)
+        shell_message("Mouse captured by the program: click in the window to turn freely. Ctrl+Alt+G releases the mouse.");
+}
 /* aurora_power.c services */
 void aurora_shell_notice(const char* text){shell_message(text);}
 void aurora_shell_redraw(bool everything){if(everything){damage_screen(screen_box());shell_dirty=SHELL_ALL;}else shell_dirty|=(1U<<SHELL_POWER)|(1U<<SHELL_MENUBAR);dirty=true;}
@@ -2532,6 +2594,10 @@ int aurora_host_workspace(void){return wm_workspace;}
 void aurora_host_activate(struct aurora_window* w){
     struct surface* s=(struct surface*)w;if(!s||!s->role||s->parked)return;
     if(s->workspace!=wm_workspace)aurora_host_set_workspace(s->workspace);
+    /* Raised first (games, io): without a focus (the window switcher took it) refresh_scene() gives the keyboard to the top
+     * window - that must be this one, not the previously active window for an instant (enter + leave: two Wine programs
+     * then race for the Win32 foreground window). */
+    if(aurora_mode&&popup_family(s)->kind==ROLE_TOPLEVEL){struct surface* root=popup_family(s);wl_list_remove(&root->window_link);wl_list_insert(windows.prev,&root->window_link);}
     s->minimized=s->desktop_hidden=false;desktop_focus=false;refresh_scene();focus_surface(s);pointer_update();dirty=true;
     printf("[64] AURORA ACTIVATE app=%s\n",s->app_id);fflush(stdout);
 }
@@ -3049,6 +3115,8 @@ static int setup(void) {
     if(aurora_mode)aurora_xwm_init(display);   /* rootless Xwayland: Aurora is the X11 window manager (aurora_xwm.h) */
     if(setenv("XDG_RUNTIME_DIR","/run/user/1000",1)||setenv("WAYLAND_DISPLAY","wayland-0",1)||
        setenv("XDG_SESSION_TYPE","wayland",1)||setenv("XDG_CURRENT_DESKTOP","NexusOS",1)||wl_display_add_socket(display,"wayland-0"))return -1;
+    setenv("MESA_VK_WSI_DEBUG","sw",0);   /* Vulkan on the host GPU (Venus): Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory, so Mesa presents through wl_shm (it copies the frame out of a host-visible buffer); lavapipe presents that way anyway; a set value stays */
+    setenv("WINEDEBUG","-all",0);   /* games (io): Windows programs started from the desktop do not write Wine's fixme/err lines to the console (each character is a serial-port exit); a set value stays */
     for(unsigned i=0;i<2;i++){int fd=open(i?"/dev/input/event1":"/dev/input/event0",O_RDONLY|O_NONBLOCK|O_CLOEXEC);int clock=CLOCK_MONOTONIC;if(fd<0||ioctl(fd,EVIOCSCLOCKID,&clock)||!wl_event_loop_add_fd(wl_display_get_event_loop(display),fd,WL_EVENT_READABLE,input_event,(void*)(uintptr_t)i))return -1;}
     /* SIGCHLD wakes the event loop through a self-pipe, so no periodic polling is needed. */
     struct sigaction action={.sa_handler=child_signal,.sa_flags=SA_RESTART|SA_NOCLDSTOP};sigemptyset(&action.sa_mask);

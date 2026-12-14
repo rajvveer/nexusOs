@@ -134,7 +134,7 @@ def prepare_protocols():
     if sorted(sources) != sorted(EXTRA_PROTOCOLS): raise ValueError('wayland-protocols lacks ' + ', '.join(sorted(set(EXTRA_PROTOCOLS) - set(sources))))
     pins = {entry['name']: entry for entry in json.loads((HERE / 'protocols/protocols-lock.json').read_text())}
     for key, relative in LOCAL_PROTOCOLS.items():
-        data = (HERE / relative).read_bytes(); pin = pins[PurePosixPath(relative).name]
+        data = (HERE / relative).read_bytes().replace(b'\r\n', b'\n'); pin = pins[PurePosixPath(relative).name]   # pinned as LF (a Windows checkout may convert)
         if len(data) != pin['bytes'] or hashlib.sha256(data).hexdigest() != pin['sha256']: raise ValueError('unpinned protocol file ' + relative)
         sources[key] = data
     scanner = SDK / 'usr/bin/wayland-scanner'
