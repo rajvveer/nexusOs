@@ -25,6 +25,18 @@ WORK = Path(args[0]) if args else nexus_paths.runs('native64-gpu')
 WHPX = '--whpx' in sys.argv
 VGA = '--vga' in sys.argv
 DISPLAY = next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--display=')), 'sdl,gl=on')
+# --qemu=PATH another QEMU build (its DLL folder is put on PATH with --dlls=DIR); --device=virtio-vga-gl,blob=on,hostmem=4G,venus=on
+# (use + for the commas when the caller is cmd.exe); --cpu=host; --memory=MB; --venus requires the Venus section to pass.
+def option(name, default=None): return next((a.split('=', 1)[1] for a in sys.argv if a.startswith('--' + name + '=')), default)
+QEMU = Path(option('qemu', str(QEMU)))
+DEVICE = (option('device') or '').replace('+', ',')
+CPU = option('cpu', 'qemu64,+rdrand')
+MEMORY = option('memory', '512')
+VENUS = '--venus' in sys.argv
+if option('qemu') or option('dlls'):
+    import os
+    os.environ['QEMU_SDL_HIDDEN'] = '1'   # a QEMU with Venus for Windows hosts: its SDL window is hidden only this way (build.py venus_qemu)
+    if option('dlls'): os.environ['PATH'] = option('dlls') + os.pathsep + os.environ['PATH']
 WORK.mkdir(parents=True, exist_ok=True)
 spec = importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py')
 fatput = importlib.util.module_from_spec(spec); spec.loader.exec_module(fatput)
@@ -38,8 +50,8 @@ fatput.main(['fatput', str(disk), 'put', str(marker), 'nexus/test-gpu', 'put', s
 disk_hash = hashlib.sha256(disk.read_bytes()).digest()
 serial = WORK / 'serial.log'; serial.unlink(missing_ok=True)
 control = qmp_local.QmpMonitor(WORK)
-device = 'virtio-vga-gl' if VGA else 'virtio-gpu-gl-pci'
-command = [str(QEMU), *(['-accel', 'whpx,kernel-irqchip=off', '-cpu', 'qemu64,+rdrand'] if WHPX else ['-cpu', 'max']), '-m', '512',
+device = DEVICE or ('virtio-vga-gl' if VGA else 'virtio-gpu-gl-pci')
+command = [str(QEMU), *(['-accel', 'whpx,kernel-irqchip=off', '-cpu', CPU] if WHPX else ['-cpu', 'max']), '-m', MEMORY,
            '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
            '-drive', f'file={disk},format=raw,if=ide', '-boot', 'a',
            '-vga', 'none', '-device', device, '-display', DISPLAY,
@@ -77,6 +89,7 @@ for needed in ('[64] VIRTIO-GPU virgl ready', '[64] DRM render node', '[64] GPU 
     assert needed in log, (needed, log)
 assert '[64] FAIL' not in log and 'KERNEL_FAULT' not in log and 'GPU FAIL' not in log and 'USER_FAULT' not in log, log
 assert 'VIRTIO-GPU error' not in log, log
+if VENUS: assert '[64] GPU PASS venus:' in log, log
 assert hashlib.sha256(disk.read_bytes()).digest() == disk_hash, 'GPU test altered its disk'
 disk.unlink(); (WORK / 'vbe.ppm').unlink(missing_ok=True)  # keep only logs and the PNG
 print('PASS virtio-gpu virgl render node:', ', '.join(line.split('PASS ', 1)[1] for line in log.splitlines() if line.startswith('[64] GPU PASS')), flush=True)
