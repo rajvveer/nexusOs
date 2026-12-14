@@ -1983,6 +1983,13 @@ QEMU-only assumptions. Still virtual: **no physical PC was tested**. Backups: `C
 - **TSC frequency**: taken from the VMware/KVM hypervisor leaf 0x40000010 when present (the 10 ms PIT window was 0.16%
   off under VMware, and polling the PIT with interrupts off stalled VMware's virtual time for ~10 s), else PIT channel 2,
   else CPUID 0x15/0x16. Line: `Calibrated TSC Hz=... source=hypervisor|PIT|cpuid 0x15|cpuid 0x16`.
+  The PIT measurement (2026-12-10) no longer waits for one 10 ms window to end - a host that answers a single port
+  access late made that window read up to 24% long, and the whole system's clock ran that much slow. Channel 2
+  counts down from 65535 and its count is latched at both ends of a 44 ms span, each end being the tightest of 8
+  readings with a TSC read before and after the latch command; half the two brackets over the span bounds the
+  error (`bound_ppm=` in the line, about 210 on the Venus QEMU, 66 on QEMU's own build with WHPX, 2 with TCG). Up
+  to four spans, the first within 0.1% is taken; a span that ran past the terminal count is discarded. A PIT that
+  does not count is given up after 20000 equal readings (the HPET / ACPI PM timer path follows).
 - **VMware time semantics** (measured with probes): RDTSC traps (several microseconds each) and returns +1 per read while
   VMware's apparent time catches up, so two reads around a busy loop can be equal; time stalls while the guest spins with
   interrupts off and later runs fast to catch up. `dynamic.c`'s clock check now waits for the clock to advance (never

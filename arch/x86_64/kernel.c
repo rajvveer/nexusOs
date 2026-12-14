@@ -229,25 +229,63 @@ static uint64_t tsc_reported_hz(bool include_estimates, const char** source) {
     }
     return 0;
 }
+/* One reading of PIT channel 2's running count. The latch command takes effect somewhere between the two TSC reads,
+ * so the count belongs to a moment inside [*before, *after]: a reading that the host delayed has a wide bracket. */
+static uint16_t pit2_read(uint64_t* before, uint64_t* after) {
+    *before = read_tsc(); out8(0x43, 0x80); *after = read_tsc();
+    uint8_t low = in8(0x42); return (uint16_t)(low | (uint16_t)in8(0x42) << 8);
+}
+/* The reading with the tightest bracket out of 'tries'. */
+static uint16_t pit2_read_best(unsigned tries, uint64_t* middle, uint64_t* width) {
+    uint16_t best = 0; *width = ~0ULL; *middle = 0;
+    for (unsigned i = 0; i < tries; i++) {
+        uint64_t before, after; uint16_t count = pit2_read(&before, &after);
+        if (after - before < *width) { *width = after - before; *middle = before + (after - before) / 2; best = count; }
+    }
+    return best;
+}
+/* TSC ticks per second against PIT channel 2 (1193182 Hz): the count is read at both ends of a ~44 ms span, each end
+ * being the tightest of several bracketed readings, so *bound_ppm (half the two brackets over the span) bounds the
+ * error. Up to four spans; the first within 0.1% is taken, else the best one. 0: no counting PIT.
+ * Why not one "wait until OUT goes high" window: a hypervisor that is slow to answer a single port access (QEMU's
+ * main thread busy while a GPU display starts) made a 10 ms window read up to 24% long, and the whole system's clock
+ * then ran that much slow - enough to break user-space timing protocols with the host (Mesa's Venus driver does not
+ * repeat a ring wake-up within 1 ms of the last one: the host's ring thread stayed asleep and the program hung). */
+static uint64_t pit_tsc_calibrate(uint64_t* bound_ppm) {
+    enum { SPAN = 53000 };   /* of 65535 counts: 44.4 ms, 10.5 ms before the terminal count */
+    uint8_t speaker = in8(0x61); uint64_t best = 0; *bound_ppm = ~0ULL;
+    for (unsigned attempt = 0; attempt < 4 && *bound_ppm > 1000; attempt++) {
+        /* Channel 2 only (gate on, speaker off), mode 0, 65535; the BIOS/legacy IRQ0 channel is untouched. */
+        out8(0x61, (speaker & ~2U) | 1U); out8(0x43, 0xB0); out8(0x42, 0xFF); out8(0x42, 0xFF);
+        uint64_t t0, w0, t1, w1, before, after;
+        pit2_read(&before, &after);   /* the count just written may not be loaded yet */
+        uint16_t first = pit2_read_best(8, &t0, &w0), now = first; unsigned spins = 0, same = 0; bool counting = true;
+        while ((uint16_t)(first - now) < SPAN) {
+            uint16_t next = pit2_read(&before, &after);
+            same = next == now ? same + 1 : 0; now = next;
+            if (same > 20000 || ++spins > 20000000) { counting = false; break; }   /* gated or absent */
+            __asm__ volatile("pause");
+        }
+        if (!counting) break;
+        uint16_t last = pit2_read_best(8, &t1, &w1), counts = (uint16_t)(first - last);
+        if ((in8(0x61) & 0x20) || counts < SPAN) continue;   /* delayed past the terminal count: the count wrapped */
+        uint64_t elapsed = t1 - t0;
+        if (!elapsed || elapsed > ~0ULL / 1193182) continue;
+        uint64_t bound = (w0 + w1) / 2 * 1000000 / elapsed;
+        if (bound < *bound_ppm) { *bound_ppm = bound; best = elapsed * 1193182 / counts; }
+    }
+    out8(0x61, speaker);
+    return best;
+}
 static void time_init(void) {
     /* An exact platform value wins (a 10 ms PIT window was 0.16% off under VMware, and polling the PIT
      * with interrupts off stalled VMware's virtual time for ~10 s); else measure against PIT channel 2;
      * CPUID estimates are the last resort when the PIT is unusable. */
     const char* source = "PIT";
-    uint64_t reported = tsc_reported_hz(false, &source);
+    uint64_t reported = tsc_reported_hz(false, &source), pit_bound = 0;
     bool pit = !boot_option("tsc=hpet") && !boot_option("tsc=pmtimer");   /* tests: calibrate as if there were no PIT */
     if (reported) tsc_frequency = reported;
-    else if (pit) {
-        /* Calibrate channel 2 only; the BIOS/legacy IRQ0 PIT frequency is untouched. */
-        uint8_t speaker = in8(0x61);
-        out8(0x61, (speaker & ~2U) | 1U); out8(0x43, 0xB0);
-        out8(0x42, 11932 & 255); out8(0x42, 11932 >> 8);
-        uint64_t start = read_tsc(); unsigned spins = 20000000;
-        while (!(in8(0x61) & 0x20) && --spins) __asm__ volatile("pause");
-        uint64_t elapsed = read_tsc() - start;
-        out8(0x61, speaker);
-        if (spins && elapsed <= ~0ULL / 1193182) tsc_frequency = elapsed * 1193182 / 11932;
-    }
+    else if (pit) tsc_frequency = pit_tsc_calibrate(&pit_bound);
     /* PIT gated or absent (legacy-free boards; AMD has no CPUID 0x15/0x16): HPET, then the ACPI PM timer. */
     if (!reported && (tsc_frequency < 100000000ULL || tsc_frequency > 10000000000ULL)) tsc_frequency = hw_tsc_calibrate(boot_option("tsc=pmtimer"), &source);
     if (tsc_frequency < 1000000 || tsc_frequency > 10000000000ULL) tsc_frequency = tsc_reported_hz(true, &source);
@@ -261,7 +299,9 @@ static void time_init(void) {
     if (now.month > 2 && now.year % 4 == 0 && (now.year % 100 != 0 || now.year % 400 == 0)) days++;
     realtime_epoch = (days + now.day - 1) * 86400 + now.hour * 3600 + now.minute * 60 + now.second;
     boot_tsc = read_tsc();
-    say("[64] Calibrated TSC Hz="); hex(tsc_frequency); say(" source="); say(source); put('\n');
+    say("[64] Calibrated TSC Hz="); hex(tsc_frequency); say(" source="); say(source);
+    if (source[0] == 'P' && source[1] == 'I') { say(" bound_ppm="); hex(pit_bound); }   /* the PIT measurement's error bound */
+    put('\n');
 }
 static uint64_t clock_last_ns; /* smp_tsc_unstable: largest value handed out on any CPU */
 static uint64_t monotonic_ns(void) {
@@ -300,6 +340,10 @@ void native_memory_info(uint64_t* total, uint64_t* free, uint64_t* cached) {
     *total = pages * PAGE; *free = used < pages ? (pages - used) * PAGE : 0; *cached = memory_file_disk_pages() * PAGE;
 }
 uint64_t native_realtime_ns(void) { return timekeeping_realtime(monotonic_ns()); } /* settable/slewed (timekeeping.c) */
+/* CLOCK_*_COARSE step in 4 ms like a HZ=250 Linux (Debian's kernels): Wine's NtQuerySystemTime picks CLOCK_REALTIME_COARSE
+   when its resolution is 1 ms or better, and Sleep() then returns up to 1 ms early whenever a step falls between its two
+   clock reads (games round, io: measured Sleep(1) min 0.02 ms). With 4 ms Wine reads the exact clock. vdso.c matches. */
+#define COARSE_CLOCK_NS 4000000ULL
 static bool clock_ns(uint32_t id, uint64_t* value) {
     if (id == 2 || id == 3) { *value = task_cpu_time(id == 3); return true; }
     if ((int32_t)id < 0) return posix_cpu_clock((int32_t)id, value);   /* clock_getcpuclockid/pthread_getcpuclockid (posix_timers.c) */
@@ -308,7 +352,7 @@ static bool clock_ns(uint32_t id, uint64_t* value) {
     *value = monotonic_ns();
     if (id == 7) *value += suspended_ns;   /* CLOCK_BOOTTIME includes time asleep */
     if (id == 0 || id == 5) *value = timekeeping_realtime(*value);
-    if (id == 5 || id == 6) *value = *value / 1000000 * 1000000;
+    if (id == 5 || id == 6) *value = *value / COARSE_CLOCK_NS * COARSE_CLOCK_NS;
     return true;
 }
 static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_t remaining) {
@@ -3427,7 +3471,7 @@ struct registers* native_dispatch(struct registers* r) {
         else if (resolution && !r->rsi) r->rax = 0;
         else if (!accessible(r->rsi, 16, true)) r->rax = (uint64_t)-14;
         else {
-            if (resolution) value = (uint32_t)r->rdi == 5 || (uint32_t)r->rdi == 6 ? 1000000 : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
+            if (resolution) value = (uint32_t)r->rdi == 5 || (uint32_t)r->rdi == 6 ? COARSE_CLOCK_NS : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
             uint64_t ts[2] = {value / 1000000000, value % 1000000000}; r->rax = copy_to_user((void*)r->rsi, ts, 16) ? (uint64_t)-14 : 0;
         }
         break;
