@@ -180,11 +180,67 @@ static void bind_dmabuf(struct wl_client* client, void* data, uint32_t version, 
     }
 }
 
+/* ---- wl_drm (Mesa's wayland-drm.xml, version 2): how Mesa's EGL Wayland platform finds the GPU ----
+ * With linux-dmabuf below version 4 (no feedback object) Mesa learns the DRM device only from wl_drm's "device" event;
+ * without it eglInitialize falls back to software rendering (llvmpipe), which is what every EGL client that is not
+ * Chrome (its own GBM path) got on the virgl GPU: Wine's OpenGL in particular. The render node is announced, so no
+ * client authenticates; buffers arrive as dma-bufs (create_prime_buffer here, or zwp_linux_dmabuf_v1 above: Mesa
+ * uses the latter when it lists the buffer's modifier). GEM-name buffers (create_buffer) are refused. */
+#define DRM_NODE "/dev/dri/renderD128"
+static const struct wl_interface* drm_types[12] = {&wl_buffer_interface};   /* a new wl_buffer first, plain arguments after */
+static const struct wl_message drm_requests[] = {
+    {"authenticate", "u", dmabuf_types + 0}, {"create_buffer", "nuiiuu", drm_types}, {"create_planar_buffer", "nuiiuiiiiii", drm_types},
+    {"create_prime_buffer", "2nhiiuiiiiii", drm_types}};
+static const struct wl_message drm_events[] = {{"device", "s", dmabuf_types + 0}, {"format", "u", dmabuf_types + 0}, {"authenticated", "", dmabuf_types + 0},
+                                               {"capabilities", "2u", dmabuf_types + 0}};
+static const struct wl_interface wl_drm_interface = {"wl_drm", 2, 4, drm_requests, 4, drm_events};
+struct drm_interface {
+    void (*authenticate)(struct wl_client*, struct wl_resource*, uint32_t);
+    void (*create_buffer)(struct wl_client*, struct wl_resource*, uint32_t, uint32_t, int32_t, int32_t, uint32_t, uint32_t);
+    void (*create_planar_buffer)(struct wl_client*, struct wl_resource*, uint32_t, uint32_t, int32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+    void (*create_prime_buffer)(struct wl_client*, struct wl_resource*, uint32_t, int32_t, int32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+};
+enum { DRM_ERROR_AUTHENTICATE_FAIL, DRM_ERROR_INVALID_FORMAT, DRM_ERROR_INVALID_NAME };
+static void drm_authenticate(struct wl_client* client, struct wl_resource* resource, uint32_t magic) {
+    (void)client; (void)magic; wl_resource_post_error(resource, DRM_ERROR_AUTHENTICATE_FAIL, "%s is a render node: nothing to authenticate", DRM_NODE);
+}
+static void drm_create_buffer(struct wl_client* client, struct wl_resource* resource, uint32_t id, uint32_t name, int32_t width, int32_t height, uint32_t stride, uint32_t format) {
+    (void)client; (void)id; (void)name; (void)width; (void)height; (void)stride; (void)format;
+    wl_resource_post_error(resource, DRM_ERROR_INVALID_NAME, "GEM names are not supported: send a dma-buf");
+}
+static void drm_create_planar_buffer(struct wl_client* client, struct wl_resource* resource, uint32_t id, uint32_t name, int32_t width, int32_t height, uint32_t format,
+                                     int32_t offset0, int32_t stride0, int32_t offset1, int32_t stride1, int32_t offset2, int32_t stride2) {
+    (void)client; (void)id; (void)name; (void)width; (void)height; (void)format; (void)offset0; (void)stride0; (void)offset1; (void)stride1; (void)offset2; (void)stride2;
+    wl_resource_post_error(resource, DRM_ERROR_INVALID_NAME, "GEM names are not supported: send a dma-buf");
+}
+static void drm_create_prime_buffer(struct wl_client* client, struct wl_resource* resource, uint32_t id, int32_t fd, int32_t width, int32_t height, uint32_t format,
+                                    int32_t offset0, int32_t stride0, int32_t offset1, int32_t stride1, int32_t offset2, int32_t stride2) {
+    (void)offset1; (void)stride1; (void)offset2; (void)stride2;   /* single-plane formats only */
+    uint32_t error; const char* why = "";
+    if (offset0 < 0 || stride0 <= 0) { close(fd); wl_resource_post_error(resource, DRM_ERROR_INVALID_FORMAT, "invalid plane layout"); return; }
+    struct params p = {.resource = NULL, .fd = fd, .offset = (uint32_t)offset0, .stride = (uint32_t)stride0, .modifier = MODIFIER_INVALID, .set = true, .used = false};
+    struct dmabuf* buffer = import(&p, width, height, format, 0, &error, &why);
+    if (!buffer) { close(fd); wl_resource_post_error(resource, DRM_ERROR_INVALID_FORMAT, "%s", why); return; }   /* import() closed the descriptor on success */
+    buffer->resource = wl_resource_create(client, &wl_buffer_interface, 1, id);
+    if (!buffer->resource) { munmap(buffer->map, buffer->map_size); handle_release(buffer->handle); free(buffer); wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(buffer->resource, &buffer_interface, buffer, buffer_destroyed);
+}
+static const struct drm_interface drm_implementation = {drm_authenticate, drm_create_buffer, drm_create_planar_buffer, drm_create_prime_buffer};
+static void bind_drm(struct wl_client* client, void* data, uint32_t version, uint32_t id) {
+    (void)data; struct wl_resource* resource = wl_resource_create(client, &wl_drm_interface, (int)version, id);
+    if (!resource) { wl_client_post_no_memory(client); return; }
+    wl_resource_set_implementation(resource, &drm_implementation, NULL, NULL);
+    wl_resource_post_event(resource, 0, DRM_NODE);
+    wl_resource_post_event(resource, 1, FORMAT_ARGB8888); wl_resource_post_event(resource, 1, FORMAT_XRGB8888);
+    if (version >= 2) wl_resource_post_event(resource, 3, 1U);   /* capability: prime (dma-buf) buffers */
+}
+
 bool aurora_dmabuf_init(struct wl_display* display) {
-    render_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    render_fd = open(DRM_NODE, O_RDWR | O_CLOEXEC);
     if (render_fd < 0) return false;
     if (!wl_global_create(display, &zwp_linux_dmabuf_v1_interface, 3, NULL, bind_dmabuf)) { close(render_fd); render_fd = -1; return false; }
-    printf("[64] AURORA DMABUF zwp_linux_dmabuf_v1 on /dev/dri/renderD128\n"); fflush(stdout);
+    bool drm = wl_global_create(display, &wl_drm_interface, 2, NULL, bind_drm) != NULL;
+    printf("[64] AURORA DMABUF zwp_linux_dmabuf_v1%s on " DRM_NODE "\n", drm ? " + wl_drm" : ""); fflush(stdout);
     return true;
 }
 static struct dmabuf* dmabuf_of(struct wl_resource* buffer) {

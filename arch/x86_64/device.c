@@ -33,6 +33,11 @@ struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t l
     if (drm_device(device)) return drm_mapping(device - DRI_CARD, offset, length, reader);
     return sound_device(device) ? sound_mapping(sound_node(device), *offset, length, reader) : NULL;
 }
+bool device_physical_mapping(unsigned device, uint64_t offset, uint64_t length, struct input_reader* reader, uint64_t* physical, unsigned* cache, uint32_t* token) {
+    return device < DEVICE_HW && drm_device(device) && drm_blob_mapping(device - DRI_CARD, offset, length, reader, physical, cache, token);
+}
+void device_physical_retain(uint32_t token) { drm_blob_map_retain(token); }
+void device_physical_release(uint32_t token) { drm_blob_map_release(token); }
 int device_lookup(const char* path) {
     if (!strcmp(path, "/dev/ptmx")) return DEVICE_PTMX;
     if (!strcmp(path, "/dev/tty")) return DEVICE_TTY;

@@ -21,6 +21,9 @@ fresh checkout needs no setup and nothing points at someone's workspace. A setti
   NEXUS_CHROME_DEB    google-chrome-stable_current_amd64.deb (optional)    $NEXUS_CACHE/chrome/<that name>
   NEXUS_WINE_SOURCE   wine-10.0.tar.xz (optional, winewayland_build.py)     $NEXUS_CACHE/wine-src/wine-10.0.tar.xz
   NEXUS_GPU_HARNESS   the Chrome GPU perf harness folder (test_x64_gpu_chrome.py)  $NEXUS_DATA/gpu-harness
+  NEXUS_GAMES_DISK    the games disk image (games_disk.py; attached when present)   out/games64.img
+  NEXUS_QEMU_VENUS    qemu-system-x86_64.exe of a QEMU with Venus for Windows hosts (build.py desktop --vulkan, tests'
+                      mode venus; its DLLs next to it, or in NEXUS_QEMU_VENUS_DLLS for tests)       none
 
 The launcher's installed disk, arch/x86_64/out/desktop64.img, holds the user's own data (browser profile, logins):
 no default is that file, and source_disk()/test_disk()/refuse_user_disk() refuse it - and every
@@ -103,6 +106,11 @@ def test_disk():
     return refuse_user_disk(Path(setting('NEXUS_TEST_DISK') or data() / 'disks' / 'test' / 'desktop64.img'), 'NEXUS_TEST_DISK')
 
 
+def games_disk():
+    """The games disk image the launcher attaches when it exists (games_disk.py): NEXUS_GAMES_DISK, default out/games64.img."""
+    return Path(setting('NEXUS_GAMES_DISK') or OUT / 'games64.img')
+
+
 def unthrottle(pid):
     """Opt a QEMU process out of Windows 11 power throttling (build.py unthrottle); False when not possible."""
     try:
@@ -118,7 +126,7 @@ KNOWN = ('NEXUS_DATA', 'NEXUS_RUNS', 'NEXUS_CACHE', 'NEXUS_TEST_SOURCE', 'NEXUS_
          'NEXUS_APPS_CACHE', 'NEXUS_WINE_CACHE', 'NEXUS_WAYLAND_CACHE', 'NEXUS_WINE_APPS_CACHE', 'NEXUS_GPU_CACHE',
          'NEXUS_APT_PROXY_CACHE', 'NEXUS_EXT4_DEBS_CACHE', 'NEXUS_NET_PKGS', 'NEXUS_STORAGE_PKGS', 'NEXUS_MEM_PKGS',
          'NEXUS_POWER_PKGS', 'NEXUS_HW_PKGS', 'NEXUS_CHROME_DEB', 'NEXUS_WINE_SOURCE', 'NEXUS_GPU_HARNESS',
-         'NEXUS_WINE_ADDONS_CACHE', 'NEXUS_WINE_DOTNET_CACHE')
+         'NEXUS_WINE_ADDONS_CACHE', 'NEXUS_WINE_DOTNET_CACHE', 'NEXUS_GAMES_DISK', 'NEXUS_QEMU_VENUS')
 
 
 def main(argv):
