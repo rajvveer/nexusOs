@@ -2159,6 +2159,10 @@ int ext4_mount(void) {
         /* replay may have rewritten any metadata block: drop the cache and reload */
         ext4_cache_drop();
         if ((error = load_super())) return error;
+        if ((uint64_t)ext4.groups * sizeof(struct group) != gbytes) {   /* `groups` was sized before the replay (a crafted journal) */
+            ext4.groups = (uint32_t)(gbytes / sizeof(struct group));
+            ext4_log("[EXT4] the replayed journal changed the number of block groups", "", 0); return -E_FSCORRUPT;
+        }
     }
     if ((error = load_groups(true))) return error;
     ext4.free_blocks = 0; ext4.free_inodes = 0;

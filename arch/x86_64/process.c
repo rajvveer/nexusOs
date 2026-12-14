@@ -79,6 +79,8 @@ struct task {
     struct credentials* tracer_credentials;     /* recorded when the link was made (Linux ptracer_cred) */
     bool traced_stop, traced_reported; uint8_t traced_signal; int8_t traced_resume; struct registers* traced_regs;
     bool traced_exit;                           /* a zombie whose exit its tracer has not collected yet */
+    bool attach_stop;                           /* the SIGSTOP of PTRACE_ATTACH is queued and not yet taken */
+    uint64_t traced_resumed;                    /* native_clock_ns() of the last ptrace resume (debug.kstack notes) */
     bool io_free;                               /* in a system call that never reaches a filesystem (blockio.c) */
     bool uninterruptible;                       /* in task_sleep_uninterruptible (disk waits): /proc shows 'D' */
     uint64_t traced_sender;                     /* uid << 32 | pid of the tracer that resumed it (injected signals) */
@@ -89,6 +91,7 @@ struct task {
     uint16_t mempolicy, ioprio;                 /* set_mempolicy mode|flags, ioprio_set value (kabi.c); inherited */
 };
 static void ptrace_resume(struct task* t, int signal);
+static void ptrace_note(const char* what, uint32_t tid, unsigned number);
 static void ptrace_untrace(struct task* t);
 static void ptrace_collect(struct task* t);
 /* credentials.c (Linux cap_ptrace_traceme, LSM_UNSAFE_PTRACE) */
@@ -954,7 +957,7 @@ static int wait_child(int64_t pid, uint64_t group, uint64_t options, struct proc
             uint32_t visible = task_visible_pid(t->pid);
             if (!visible || (pid > 0 && visible != (uint64_t)pid)) continue;
             found = true;
-            if (t->state == ZOMBIE ? (options & 4) != 0 : t->traced_stop && !t->traced_reported) { *traced = t; return visible; }
+            if (t->state == ZOMBIE ? (options & 4) != 0 : t->traced_stop && t->traced_resume < 0 && !t->traced_reported) { *traced = t; return visible; }
         }
         for (struct process* t = processes; t; t = t->next) {
             uint32_t visible = task_visible_pid(t->pid);
@@ -1236,6 +1239,31 @@ int64_t task_session(uint64_t call, int64_t pid, int64_t group) {
     pid_retain(identity); pid_release(target->group_id); target->group_id = identity;
     target->group = group; return 0;
 }
+/* /proc/PID/task/TID/kstack: a snapshot of where the task is in the kernel (racy by nature: it may run meanwhile). */
+bool task_trace(uint32_t tid, struct task_trace* trace) {
+    extern uint8_t __text_start[], __text_end[];
+    struct task* t = find(tid);
+    if (!t || t->state == ZOMBIE) return false;
+    memset(trace, 0, sizeof(*trace));
+    sched_lock();
+    trace->state = t->state == RUNNABLE ? 'R' : t->state == WAITING ? 'W' : '?';
+    trace->on_cpu = t->on_cpu; trace->cpu = t->cpu; trace->io_free = t->io_free; trace->uninterruptible = t->uninterruptible;
+    trace->stopped = t->process->stopped; trace->futex_waiting = t->futex_waiting; trace->traced_stop = t->traced_stop;
+    trace->channel = (uint64_t)(uintptr_t)t->channel; trace->deadline = t->deadline; trace->timed = t->tw_linked;
+    trace->futex_word = t->futex.word; trace->now = native_clock_ns();
+    trace->switched_ns = t->state == RUNNABLE ? trace->now - t->runnable_since : 0;
+    uint64_t top = t->allocation + STACK_BYTES, rsp = t->kernel_rsp;
+    if (t->allocation) {
+        const struct registers* user = (const struct registers*)(top - sizeof(struct registers));
+        trace->user_rax = user->rax; trace->user_rdi = user->rdi; trace->user_rsi = user->rsi; trace->user_rdx = user->rdx;
+        trace->user_rip = user->rip; trace->user_vector = user->vector;
+    }
+    if (!t->on_cpu && t != current && t->allocation && rsp >= t->allocation && rsp < top)
+        for (const uint64_t* word = (const uint64_t*)rsp; (uint64_t)(uintptr_t)word < top - sizeof(struct registers) && trace->count < TASK_TRACE_FRAMES; word++)
+            if (*word >= (uint64_t)(uintptr_t)__text_start && *word < (uint64_t)(uintptr_t)__text_end) trace->frames[trace->count++] = *word;
+    sched_unlock();
+    return true;
+}
 /* /proc/<pid>[/task/<tid>] process information (procext.c); `thread` selects per-thread values. */
 bool task_info(uint32_t tid, bool thread, struct task_info* info) {
     struct task* t = find(tid);
@@ -1357,6 +1385,7 @@ void task_stop(unsigned number) {
     struct process* p = current->process;
     if (number != 19 && group_orphaned(p->group)) return; /* terminal stops of orphaned groups are discarded */
     if (!p->stopped && !p->exiting) {
+        ptrace_note("job-control stop of the group", current->pid, number);
         p->stopped = true; p->stop_signal = (uint8_t)number; p->report = 1; job_notify_parent(p, 5, number);
         sched_lock(); /* kick: other threads of the group must notice the stop now */
         for (struct task* t = tasks; t; t = t->next) if (t->process == p && t != current && t->state == RUNNABLE && t->on_cpu) kick(t);
@@ -1540,20 +1569,45 @@ struct address_space* task_space(uint32_t tid) { struct task* t = find(tid); ret
  * capability gain at exec is suppressed unless the credentials recorded with the link (those of the thread that
  * asked for it: the tracer at ATTACH/SEIZE, the tracee itself at TRACEME, as Linux ptrace_link records since
  * CVE-2019-13272) hold CAP_SYS_PTRACE over the tracee; a privilege the tracer gains later does not count. ---- */
-static void ptrace_resume(struct task* t, int signal) { t->traced_resume = (int8_t)signal; task_wake_channel(&t->traced_resume); }
+static void ptrace_resume(struct task* t, int signal) { t->traced_resume = (int8_t)signal; t->traced_resumed = native_clock_ns(); task_wake_channel(&t->traced_resume); }
 static int ptrace_link(struct task* t, struct task* tracer) {
     int error; struct credentials* recorded = credentials_clone(current->credentials, false, &error); if (!recorded) return error;
     t->tracer = tracer; t->tracer_credentials = recorded; return 0;
 }
+/* debug.kstack: the rare ptrace and job-control events, one line each ("[64] PTRACE what tid=N") */
+static void ptrace_note(const char* what, uint32_t tid, unsigned number) {
+    bool boot_option(const char* word);
+    static int on = -1; static unsigned lines;
+    if (on < 0) on = boot_option("debug.kstack");
+    if (!on || lines >= 200) return;
+    lines++;
+    char text[128]; unsigned n = 0;
+    for (const char* c = "[64] PTRACE "; *c; c++) text[n++] = *c;
+    for (const char* c = what; *c && n < 70; c++) text[n++] = *c;
+    for (const char* c = " tid="; *c; c++) text[n++] = *c;
+    char digits[12]; unsigned d = 0; do { digits[d++] = (char)('0' + tid % 10); tid /= 10; } while (tid);
+    while (d) text[n++] = digits[--d];
+    for (const char* c = " value="; *c; c++) text[n++] = *c;
+    d = 0; do { digits[d++] = (char)('0' + number % 10); number /= 10; } while (number);
+    while (d) text[n++] = digits[--d];
+    text[n++] = '\n'; text[n] = 0; vga_print(text);
+}
+/* The link ends. An attach's SIGSTOP that the tracee has not taken yet goes with it (Linux refuses to detach from a
+ * tracee that is not stopped; left queued, the signal would stop the whole thread group once it is taken untraced). */
 static void ptrace_unlink(struct task* t) {
+    if (t->attach_stop) {
+        t->attach_stop = false;
+        if (t->signals && t->state != ZOMBIE) { signals_discard_thread(t->signals, 1ULL << 18); ptrace_note("attach SIGSTOP dropped at unlink", t->pid, 19); }
+    }
     t->tracer = NULL; if (t->tracer_credentials) credentials_destroy(t->tracer_credentials); t->tracer_credentials = NULL;
 }
-static void ptrace_untrace(struct task* t) { ptrace_unlink(t); t->traced_exit = false; if (t->traced_stop) ptrace_resume(t, 0); }
+static void ptrace_untrace(struct task* t) { ptrace_unlink(t); t->traced_exit = false; if (t->traced_stop && t->traced_resume < 0) ptrace_resume(t, 0); }
 static void ptrace_collect(struct task* t) { t->traced_exit = false; ptrace_unlink(t); zombies_pending = true; }
 uint64_t task_ptrace_sender(void) { return current ? current->traced_sender : 0; }
 int task_ptrace_stop(struct registers* r, int number) {
     struct task* t = current;
     if (!t || !t->tracer || number == 9) return number;
+    if (number == 19) t->attach_stop = false;   /* the attach's stop is this one */
     t->traced_stop = true; t->traced_signal = (uint8_t)number; t->traced_reported = false; t->traced_resume = -1; t->traced_regs = r;
     /* any thread of the tracer's group may wait for it, each in wait_child on its own task */
     for (struct task* w = tasks; w; w = w->next) if (w->process == t->tracer->process && w->state != ZOMBIE) task_wake_channel(w);
@@ -1602,16 +1656,20 @@ int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t da
         if (!yama_attach_allowed(current, t)) return -1;   /* Yama ptrace_scope: ancestor / CAP_SYS_PTRACE / PR_SET_PTRACER */
         if (!landlock_ptrace_allowed(current->pid, t->pid)) return -1;   /* Landlock: the same or a nested domain */
         int error = ptrace_link(t, current); if (error) return error;
-        t->traced_stop = false; t->traced_resume = -1;
+        /* A tracee still inside its previous stop (resumed by that tracer's DETACH, not yet run) leaves it by itself
+         * (traced_resume >= 0) and clears traced_stop: re-arming it here would park it there for good, unreported. */
+        if (!t->traced_stop) t->traced_resume = -1;
+        else ptrace_note(t->state == WAITING ? "attach during the previous stop (asleep), us since its resume" : t->on_cpu ? "attach during the previous stop (on a cpu), us since its resume" : "attach during the previous stop (runnable), us since its resume", t->pid, (unsigned)((native_clock_ns() - t->traced_resumed) / 1000));
         if (request == 16) {   /* a thread-directed SIGSTOP brings it into a ptrace stop */
             error = signals_enqueue(t->signals, 19, 0, pid_number(current->process->identity, t->identity->space), task_kernel_uid(), 0, false);
             if (error) { ptrace_unlink(t); return error; }
+            t->attach_stop = true;
             sched_lock(); if (t->state == WAITING) task_ready(t); else if (t->on_cpu && t != current) kick(t); sched_unlock();
         }
         return 0;
     }
     if (t->tracer != current) return -3;
-    bool stopped = t->traced_stop;
+    bool stopped = t->traced_stop && t->traced_resume < 0;   /* in a ptrace stop and not resumed yet (it clears traced_stop itself, once it runs) */
     /* Linux ptrace_access_vm: the memory of a non-dumpable image (an unreadable or set-ID exec, also one made after
      * the attach) is closed to a tracer without CAP_SYS_PTRACE over the tracee's namespace */
     bool memory = space_dumpable(t->space) || credentials_capable(current->credentials, credentials_namespace(t->credentials), 19);
@@ -1633,7 +1691,7 @@ int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t da
     case 7: case 17:   /* CONT, DETACH (with an optional signal to deliver) */
         if (data > 64) return -5;
         if (!stopped && request == 7) return -3;
-        if (request == 17) ptrace_unlink(t);
+        if (request == 17) { if (!stopped) ptrace_note("detach before the stop", t->pid, 0); ptrace_unlink(t); }
         if (stopped) {   /* an injected signal comes from the tracer (Linux ptrace_signal: SI_USER, its tid and uid) */
             t->traced_sender = (uint64_t)task_kernel_uid() << 32 | pid_number(current->identity, t->identity->space);
             ptrace_resume(t, (int)data);
@@ -1757,6 +1815,7 @@ void task_scheduler_ap(void) {
 int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
              struct descriptor_table* descriptors, struct signal_state* signals, const char* executable) {
     if (tasks || processes || current) panic("nested boot process runner");
+    { bool boot_option(const char* word); if (boot_option("yama.ptrace_scope=0")) yama_ptrace_scope = 0; }   /* diagnosis: see yama_attach_allowed */
     pid_reset();
     struct task* root = allocate();
     if (!root) { space_release(space); fd_table_release(descriptors); signals_destroy(signals); return -1; }

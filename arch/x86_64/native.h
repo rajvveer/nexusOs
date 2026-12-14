@@ -511,6 +511,10 @@ int64_t device_seek(unsigned device, uint64_t* position, int64_t offset, uint64_
 int device_ioctl(unsigned device, uint64_t command, uint64_t argument, struct input_reader* reader, uint64_t flags);
 bool device_framebuffer(unsigned device);
 struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t length, struct input_reader* reader);
+/* device pages (not guest memory) behind a mapping of the device: a mappable host GPU blob (drm.c drm_blob_mapping) */
+bool device_physical_mapping(unsigned device, uint64_t offset, uint64_t length, struct input_reader* reader, uint64_t* physical, unsigned* cache, uint32_t* token);
+void device_physical_retain(uint32_t token);
+void device_physical_release(uint32_t token);
 bool sound_init(void);
 bool sound_available(void);
 bool sound_capture_available(void);   /* pcmC0D0c: the engine has an input path */
@@ -881,6 +885,7 @@ void task_stop_point(void);
 int64_t task_rusage(int64_t who, uint64_t address);
 int64_t task_times(uint64_t address);
 void signals_discard(struct signal_state* state, uint64_t mask);
+void signals_discard_thread(struct signal_state* state, uint64_t mask);   /* the thread's own queue only */
 bool signals_ignored(struct signal_state* state, unsigned number);
 bool signals_nocldstop(struct signal_state* state);
 bool signals_stop_pending(void);
@@ -897,6 +902,15 @@ struct task_info {
     struct address_space* space; struct terminal* terminal;
 };
 bool task_info(uint32_t tid, bool thread, struct task_info* info);
+/* /proc/PID/task/TID/kstack (kernel option debug.kstack): where a task sleeps in the kernel */
+#define TASK_TRACE_FRAMES 40
+struct task_trace {
+    char state; bool on_cpu, io_free, uninterruptible, stopped, futex_waiting, traced_stop, timed; uint8_t cpu;
+    uint64_t channel, deadline, now, futex_word, switched_ns;
+    uint64_t user_rax, user_rdi, user_rsi, user_rdx, user_rip, user_vector;
+    uint64_t frames[TASK_TRACE_FRAMES]; unsigned count;
+};
+bool task_trace(uint32_t tid, struct task_trace* trace);
 int task_set_oom_score(uint32_t tid, int value);
 void task_cpu_usage(uint64_t busy[MAX_CPUS], unsigned* running, unsigned* total);
 int procext_global(const char* path);
