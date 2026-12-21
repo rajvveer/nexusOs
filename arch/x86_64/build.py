@@ -436,6 +436,8 @@ def build():
         HERE / 'seccomp_user.c', '-o', OUT / 'seccomp_user.elf')  # seccomp conformance (tests/test_x64_seccomp.py)
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'aslr_user.c', '-o', OUT / 'aslr_user.elf')  # ASLR conformance (tests/test_x64_aslr.py)
+    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror', '-pthread',
+        HERE / 'binder_user.c', '-o', OUT / 'binder_user.elf')  # Android binder IPC campaign (tests/test_x64_binder.py)
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'umip_user.c', '-o', OUT / 'umip_user.elf')  # UMIP emulation (tests/test_x64_umip.py)
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
@@ -574,7 +576,7 @@ def build():
     drivers.append(OUT / 'netlink.o')
     for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211'):  # native network core (netdev.h)
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot'):  # /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init
+    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
@@ -672,6 +674,7 @@ def build():
         'put', OUT / 'memlayout_low.elf', 'bin/memlayout-low64',
         'put', OUT / 'seccomp_user.elf', 'bin/seccomp64',  # seccomp conformance (tests/test_x64_seccomp.py)
         'put', OUT / 'aslr_user.elf', 'bin/aslr64',  # ASLR conformance (tests/test_x64_aslr.py)
+        'put', OUT / 'binder_user.elf', 'bin/binder64',  # Android binder IPC campaign (tests/test_x64_binder.py)
         'put', OUT / 'umip_user.elf', 'bin/umip64',  # UMIP emulation (tests/test_x64_umip.py)
         'put', OUT / 'nsfs_user.elf', 'bin/nsfs64',  # nsfs magic links + setns (tests/test_x64_nsfs.py)
         'put', OUT / 'kabi_user.elf', 'bin/kabi64',  # Linux ABI conformance (tests/test_x64_kabi.py)
