@@ -3,24 +3,7 @@
 
 mod crc32c;
 mod dirhash;
-
-/// Count free FAT32 entries. The caller excludes the two reserved entries
-/// and sector padding. High bits belong to the implementation, not the chain.
-///
-/// # Safety
-/// `data` must identify a readable buffer of `len` bytes for this call.
-/// Do not mutate or release the buffer until the call returns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fat32_count_free(data: *const u8, len: usize) -> usize {
-    // SAFETY: bindings.py borrows the exact cluster range from the FAT.
-    let table = unsafe { std::slice::from_raw_parts(data, len) };
-    table
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|entry| u32::from_le_bytes(**entry) & 0x0fff_ffff == 0)
-        .count()
-}
+mod fat32;
 
 /// Return the first clear bit in [start, end), or -1 for a full range.
 /// ext4 numbers the low bit of each byte first.

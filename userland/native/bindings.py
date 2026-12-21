@@ -16,6 +16,10 @@ _lib.ext4_dirhash.argtypes = (ctypes.c_char_p, _size) + (_u32,) * 5
 _lib.ext4_dirhash.restype = ctypes.c_uint64
 _lib.fat32_count_free.argtypes = (_buffer, _size)
 _lib.fat32_count_free.restype = _size
+_lib.fat32_next_invalid.argtypes = (_buffer, _size, _size)
+_lib.fat32_next_invalid.restype = _size
+_lib.fat32_next_lost.argtypes = (_buffer, _size, _size, _buffer)
+_lib.fat32_next_lost.restype = _size
 _lib.ext4_find_zero.argtypes = (_buffer, _size, _size, _size)
 _lib.ext4_find_zero.restype = ctypes.c_ssize_t
 
@@ -28,10 +32,35 @@ def dirhash(name, version, seed):
     return divmod(_lib.ext4_dirhash(name, len(name), version, *seed), 1 << 32)
 
 
-def count_free(table, clusters):
+def _entries(table, clusters):
     # Skip the two reserved entries and leave sector padding out of the scan.
-    entries = (ctypes.c_ubyte * (4 * clusters)).from_buffer(table, 8)
+    return (ctypes.c_ubyte * (4 * clusters)).from_buffer(table, 8)
+
+
+def count_free(table, clusters):
+    entries = _entries(table, clusters)
     return _lib.fat32_count_free(entries, len(entries))
+
+
+def _matches(scan, entries, *args):
+    # Resume after each hit so repairs to previous links cannot affect the scan.
+    offset = 0
+    while offset < len(entries) // 4:
+        offset = scan(entries, len(entries), offset, *args)
+        if offset >= len(entries) // 4:
+            return
+        yield offset + 2
+        offset += 1
+
+
+def invalid_clusters(table, clusters):
+    return _matches(_lib.fat32_next_invalid, _entries(table, clusters))
+
+
+def lost_clusters(table, claimed):
+    clusters = len(claimed) - 2
+    owners = (ctypes.c_ubyte * clusters).from_buffer(claimed, 2)
+    return _matches(_lib.fat32_next_lost, _entries(table, clusters), owners)
 
 
 def find_zero(bitmap, start, end):

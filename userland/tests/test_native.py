@@ -85,6 +85,29 @@ class NativeFilesystemTests(unittest.TestCase):
                     self.assertEqual(self.native.Writer._find_zero(bitmap, start, end), expected)
             self.assertEqual(bitmap, data)
 
+    def test_fat_scans(self):
+        native = self.native._native
+        rng = random.Random(22)
+        bad = 0x0FFFFFF7
+        for size in (1, 2, 31, 1024, 8193):
+            end = size + 2
+            values = [rng.choice((0, 1, 2, end - 1, end, bad - 1, bad, bad + 1,
+                                  0x0FFFFFFF, rng.randrange(end))) for _ in range(size)]
+            # Invalid reserved entries and padding must never appear in either scan.
+            table = bytearray(struct.pack('<II', 1, 1))
+            for value in values:
+                table.extend(struct.pack('<I', value | rng.getrandbits(4) << 28))
+            table.extend(struct.pack('<I', 1))
+            claimed = bytearray(rng.randrange(3) for _ in range(end))
+            before = bytes(table), bytes(claimed)
+            invalid = [c for c, v in enumerate(values, 2)
+                       if v != 0 and v < bad and not 2 <= v < end]
+            lost = [c for c, v in enumerate(values, 2)
+                    if not claimed[c] and v not in (0, bad)]
+            self.assertEqual(list(native.invalid_clusters(table, size)), invalid)
+            self.assertEqual(list(native.lost_clusters(table, claimed)), lost)
+            self.assertEqual((table, claimed), before)
+
     def test_image_matches_python(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / name for name in ('python.img', 'rust.img')]

@@ -73,9 +73,11 @@ python -I userland/build.py C:\nexustest\mytest\disk.img
 
 The host image tools use Python by default. For repeated image builds or checks,
 Rust 1.88+ can accelerate ext4 directory hashes, allocation bitmap scans,
-metadata and journal CRC32C, and FAT32 free-space scans. The checksum code
-detects SSE4.2 on x86-64 and CRC on Arm64 at runtime, with a portable fallback.
-It runs on the build host only. No guest rebuild or Cargo packages are needed.
+and metadata and journal CRC32C. The checksum code detects SSE4.2 on x86-64
+and CRC on Arm64 at runtime, with a portable fallback. The FAT32 tools use
+Rust to count free clusters, validate FAT copies and locate lost clusters.
+These scans only read the tables. Python handles repair decisions and writes.
+No guest rebuild or Cargo packages are needed.
 
 From the repository root in PowerShell, build and test a local copy.
 
@@ -97,7 +99,8 @@ python3 -I userland/tests/test_native.py
 
 Only point the variable at a trusted library using its absolute path. An
 explicitly configured library must load and pass the checksum self-test before
-the tools can open an image. Unset the variable to return to Python.
+the tools can open an image. Rebuild the library after updating the native
+sources or bindings. Unset the variable to return to Python.
 
 ## Tests
 
