@@ -2,6 +2,7 @@
 #define NEXUS_AURORA_WINEAPPS_H
 /* Windows programs installed through Wine, listed in Spotlight and Launchpad (aurora_wineapps.c). */
 #include <stdbool.h>
+#include <stdint.h>
 #include "../../kernel/macui.h"
 
 #define WINEAPPS_ACTION_BASE 900   /* shell actions 900.. launch the listed programs */
@@ -18,6 +19,10 @@ int wineapps_launch(int action, char* name, unsigned name_size);
 bool wineapps_reaped(int pid);
 /* The name of the program behind an action (NULL when it is not one). */
 const char* wineapps_name(int action);
+bool wineapps_is_android(int action);   /* an Android app (android-session's entries) */
+/* The listed Android app PACKAGE's icon as size x size ARGB (cached; NULL: not listed or no icon). Windows of Android
+ * apps have the app_id "waydroid.<package>" (Waydroid's hwcomposer). */
+const uint32_t* wineapps_package_icon(const char* package, int size);
 /* Run a Windows file with Wine (Files: .exe/.msi/.bat/.cmd/.com/.lnk); returns the pid or -errno. */
 int wineapps_open_file(const char* path);
 bool wineapps_is_windows_file(const char* path);   /* by suffix; .exe/.com also need the MZ header */

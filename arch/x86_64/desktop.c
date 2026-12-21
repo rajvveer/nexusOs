@@ -12,6 +12,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -111,6 +113,7 @@ struct surface {
     struct aurora_viewport_state vp_next, vp_cached, vp; struct wl_resource* viewport; struct view view; /* wp_viewport */
     struct aurora_xwin* x11; bool x11_modal;        /* X11 role (aurora_xwm.c): the X window this Xwayland surface shows */
     uint32_t* x11_icon;                             /* its _NET_WM_ICON as AURORA_XICON^2 ARGB (the dock shows it) */
+    int android_w, android_h;                       /* an Android app's window: its size when last fitted (android_window_fit) */
 };
 struct endpoint { struct wl_list link; struct wl_resource* resource; bool keyboard; uint32_t enter_serial; struct surface* cursor; int32_t hot_x, hot_y; bool cursor_set; };
 struct output { struct wl_list link; struct wl_resource* resource; int slot; };   /* slot: aurora_output index */
@@ -525,6 +528,12 @@ static void x11_configure(struct surface* s) {
     else if (s->tile) { struct popup_box a = wm_tile_area(s); w = a.w; h = a.h; s->x = a.x; s->y = a.y; flags |= AURORA_XCONF_TILED; }
     aurora_xwm_configure(s->x11, s->x, s->y, w, h, flags);
 }
+/* Android's windows (Waydroid's hwcomposer: app_id "waydroid.<package>", or "Waydroid" for the whole Android UI) are
+ * as large as Android's display (the work area, android-session --size) and Android places and sizes the app inside
+ * (its own caption bar: back, minimize, maximize, close; input region = the app). A configure size would resize the
+ * whole Android display (hwcomposer do_hotplug), so Aurora never sends one but the work area, and never tiles them. */
+static bool android_window(const struct surface* s){return !s->x11&&(!strncmp(s->app_id,"waydroid.",9)||!strcmp(s->app_id,"Waydroid"));}
+static void android_title(struct surface* s){if(!strcmp(s->app_id,"Waydroid")&&!strcmp(s->title,"Waydroid"))snprintf(s->title,sizeof(s->title),"Android");}
 static void configure(struct surface* surface) {
     if (surface->x11) { x11_configure(surface); return; }
     if (!surface->xdg || !surface->role || !surface->resource) return;   /* role objects outliving their wl_surface are inert */
@@ -534,6 +543,8 @@ static void configure(struct surface* surface) {
     if(aurora_mode){w=surface->requested_w;h=surface->requested_h;
         if(surface->fullscreen||surface->maximized){struct popup_box a=work_area(surface_screen(surface),surface->fullscreen);
             w=a.w;h=a.h;place_filling(surface,a);surface->screen=surface_screen(surface)->index;surface->screen_set=true;}}
+    if(aurora_mode&&android_window(surface)){surface->tile=0;
+        if(surface->maximized||surface->fullscreen){struct popup_box a=work_area(surface_screen(surface),false);w=a.w;h=a.h;}else w=h=0;}
     if(aurora_mode&&surface->tile&&!surface->fullscreen&&!surface->maximized){struct popup_box a=wm_tile_area(surface);w=a.w;h=a.h;surface->x=a.x;surface->y=a.y;}
     printf("[64] DESKTOP CONFIGURE surface=%u %dx%d\n",wl_resource_get_id(surface->resource),w,h);fflush(stdout);
     uint32_t values[8];unsigned count=0,version=wl_resource_get_version(surface->role);
@@ -736,6 +747,18 @@ static void apply_cached(struct surface* surface) {
     wl_list_for_each(frame, &surface->frames, link) if (frame->state == FRAME_CACHED) frame->state = FRAME_READY;
     cache->valid = cache->buffer_changed = cache->input_changed = cache->geometry_changed = false;
 }
+/* An Android app's window (Waydroid's hwcomposer, app_id "waydroid.<package>") takes its size from Android: maximizing
+ * the app in its own caption bar makes it the Android display's size (the work area, android-session --size). It
+ * stays on its display, whole, as it grows. */
+static void android_window_fit(struct surface* s){
+    struct popup_box box;if(window_bounds(s,&box)<=0||(box.w==s->android_w&&box.h==s->android_h))return;
+    bool first=!s->android_w;s->android_w=box.w;s->android_h=box.h;
+    struct popup_box a=work_area(surface_screen(s),false);int64_t x=(int64_t)s->x+box.x,y=(int64_t)s->y+box.y;
+    if(box.w>=a.w-8&&box.h>=a.h-8){x=a.x;y=a.y;}   /* the whole Android display: the work area */
+    if(x+box.w>a.x+a.w)x=a.x+a.w-box.w;if(y+box.h>a.y+a.h)y=a.y+a.h-box.h;if(x<a.x)x=a.x;if(y<a.y)y=a.y;
+    s->x=(int)(x-box.x);s->y=(int)(y-box.y);
+    printf("[64] AURORA ANDROID WINDOW app=%s %dx%d x=%d y=%d%s\n",s->app_id,box.w,box.h,s->x+box.x,s->y+box.y,first?" mapped":"");fflush(stdout);
+}
 static void apply_tree(struct surface* root) {
     apply_cached(root);
     struct surface* surface;
@@ -774,6 +797,8 @@ static void apply_tree(struct surface* root) {
         }
         printf("[64] AURORA WINDOW app=%s title=%s x=%d y=%d\n",root->app_id,root->title,root->x,root->y);fflush(stdout);
     }
+    if(aurora_mode&&root->kind==ROLE_TOPLEVEL&&root->pixels&&root->placed&&!root->x11&&!root->maximized&&!root->fullscreen&&!root->tile&&moving!=root&&
+       android_window(root))android_window_fit(root);
     refresh_scene();
 }
 static void surface_commit(struct wl_client* client, struct wl_resource* resource) {
@@ -1030,10 +1055,10 @@ static void top_parent(struct wl_client* c,struct wl_resource* r,struct wl_resou
     for(struct surface* q=p;q;q=q->transient_for)if(q==s){wl_resource_post_error(r,XDG_TOPLEVEL_ERROR_INVALID_PARENT,"parent loop");return;}
     s->transient_for=p;
 }
-static void top_title(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);char old[sizeof(s->title)];memcpy(old,s->title,sizeof(old));snprintf(s->title,sizeof(s->title),"%s",text);
+static void top_title(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);char old[sizeof(s->title)];memcpy(old,s->title,sizeof(old));snprintf(s->title,sizeof(s->title),"%s",text);android_title(s);
     if(aurora_mode&&s->placed&&strcmp(old,s->title)){printf("[64] AURORA TITLE app=%s title=%s x=%d y=%d\n",s->app_id,s->title,s->x,s->y);fflush(stdout);} /* title changes of mapped windows (tests) */
     shell_dirty|=1U<<SHELL_MENUBAR;dirty=true; }
-static void top_app_id(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);snprintf(s->app_id,sizeof(s->app_id),"%s",text);shell_dirty|=(1U<<SHELL_MENUBAR)|(1U<<SHELL_DOCK);dirty=true; }
+static void top_app_id(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);snprintf(s->app_id,sizeof(s->app_id),"%s",text);android_title(s);shell_dirty|=(1U<<SHELL_MENUBAR)|(1U<<SHELL_DOCK);dirty=true; }
 static bool begin_move(struct wl_client* c,struct wl_resource* r,struct wl_resource* seat,uint32_t serial) {
     struct surface* s=wl_resource_get_user_data(r);struct popup_box box;
     if(!aurora_mode||!seat||wl_resource_get_client(seat)!=c||serial!=button_serial||!(pointer_buttons&1)||
@@ -2369,6 +2394,76 @@ static void shutdown_run(const char* program,char** argv){
     printf("[64] AURORA SHUTDOWN RUN %s %s\n",program,argv[1]);fflush(stdout);
     pid_t pid=fork();if(!pid){execv(program,argv);_exit(127);}
 }
+/* Android (android-session on the Android disk): its own orderly shutdown first (Android's ShutdownActivity, sys.powerctl
+ * as the fallback; the daemon waits at most 25 s), then the daemon ends ("quit": it is root, the SIGKILL step cannot end it and the VM would never power off).
+ * Android's system user is the desktop user's uid, so the SIGTERM of the later steps would otherwise end
+ * system_server and SurfaceFlinger under a running Android init, which restarts them. */
+static void android_session_stop(void){
+    static char program[]="/android/nexus/bin/android-session";if(access(program,X_OK))return;
+    char* stop[]={"android-session","quit",NULL};shutdown_run(program,stop);
+}
+/* Aurora's link to android-session (its "watch" request, kept open): the daemon tells Android's state (the menu bar's
+ * Android item shows a running Android), Aurora tells how many Android windows it shows (none for 10 minutes: the
+ * daemon stops Android to give its memory back) and asks it to stop (the item's second click, Stop Android). */
+enum { ANDROID_OFF, ANDROID_STARTING, ANDROID_RUNNING };
+static int android_link=-1,android_state=ANDROID_OFF,android_reported=-1;static bool android_present,android_link_ready;
+static uint32_t android_link_retry,android_stop_asked;static struct wl_event_source* android_link_source;
+static char android_link_text[128];static size_t android_link_used;
+static void android_set_state(int state,const char* name){
+    if(state==android_state)return;android_state=state;android_stop_asked=0;shell_dirty|=1U<<SHELL_MENUBAR;dirty=true;
+    printf("[64] AURORA ANDROID STATE %s\n",name);fflush(stdout);}
+static void android_link_close(void){
+    if(android_link_source)wl_event_source_remove(android_link_source);android_link_source=NULL;
+    if(android_link>=0)close(android_link);android_link=-1;android_link_ready=false;android_reported=-1;android_link_used=0;
+    android_link_retry=milliseconds()+2000;android_set_state(ANDROID_OFF,"stopped");}
+static bool android_link_send(const char* text){
+    size_t n=strlen(text);if(android_link>=0&&send(android_link,text,n,MSG_DONTWAIT|MSG_NOSIGNAL)==(ssize_t)n)return true;
+    android_link_close();return false;}
+static int android_link_readable(int fd,uint32_t mask,void* data){
+    (void)mask;(void)data;ssize_t n=read(fd,android_link_text+android_link_used,sizeof(android_link_text)-1-android_link_used);
+    if(n<0&&(errno==EAGAIN||errno==EINTR))return 0;
+    if(n<=0){android_link_close();return 0;}
+    android_link_used+=(size_t)n;android_link_text[android_link_used]=0;char* line=android_link_text;
+    for(char* end;(end=strchr(line,'\n'));line=end+1){*end=0;
+        if(!strncmp(line,"error",5)){printf("[64] AURORA ANDROID LINK refused: %s\n",line);fflush(stdout);android_present=false;android_link_close();return 0;}   /* an older android-session */
+        if(strncmp(line,"state ",6))continue;const char* name=line+6;android_link_ready=true;
+        android_set_state(!strcmp(name,"running")?ANDROID_RUNNING:!strcmp(name,"starting")?ANDROID_STARTING:ANDROID_OFF,name);}
+    android_link_used=strlen(line);memmove(android_link_text,line,android_link_used+1);
+    if(android_link_used==sizeof(android_link_text)-1)android_link_used=0;
+    return 0;}
+static void android_link_tick(uint32_t now){
+    if(!android_present)return;
+    if(android_link<0){
+        if((int32_t)(now-android_link_retry)<0)return;android_link_retry=now+2000;
+        const char* dir=getenv("XDG_RUNTIME_DIR");struct sockaddr_un address={.sun_family=AF_UNIX};
+        if(!dir||dir[0]!='/'||(size_t)snprintf(address.sun_path,sizeof(address.sun_path),"%s/android-session",dir)>=sizeof(address.sun_path))return;
+        int fd=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK|SOCK_CLOEXEC,0);if(fd<0)return;
+        if(connect(fd,(struct sockaddr*)&address,sizeof(address))||send(fd,"watch\n",6,MSG_NOSIGNAL)!=6){close(fd);return;}
+        android_link_source=wl_event_loop_add_fd(wl_display_get_event_loop(display),fd,WL_EVENT_READABLE,android_link_readable,NULL);
+        if(!android_link_source){close(fd);return;}
+        android_link=fd;printf("[64] AURORA ANDROID LINK up\n");fflush(stdout);return;}
+    if(!android_link_ready)return;   /* until the daemon's first state line: it has taken the watch request */
+    int count=0;struct surface* s;wl_list_for_each(s,&windows,window_link)if(s->resource&&s->role&&s->pixels&&android_window(s))count++;
+    if(count==android_reported)return;
+    char line[32];snprintf(line,sizeof(line),"windows %d\n",count);
+    if(android_link_send(line)){android_reported=count;printf("[64] AURORA ANDROID WINDOWS %d\n",count);fflush(stdout);}}
+/* The menu bar's Android item, while Android runs: its robot head (grey while Android starts). One click says what it
+ * is, a second one within 6 seconds stops Android (Stop Android in an Android app's menu stops it at once). */
+static int android_item_width(void){return android_state==ANDROID_OFF?0:24;}
+static void android_item_draw(int x,int cy){
+    static const int cosine[9]={1000,924,707,383,0,-383,-707,-924,-1000},sine[9]={0,383,707,924,1000,924,707,383,0};
+    uint32_t color=android_state==ANDROID_RUNNING?0xFFFFFF:0x9A9A9A;int cx=x+12,base=cy+4,r=8;
+    for(int i=0;i<8;i++)ui_tri(cx,base,cx+r*cosine[i]/1000,base-r*sine[i]/1000,cx+r*cosine[i+1]/1000,base-r*sine[i+1]/1000,color,255);
+    ui_line(cx-4,base-6,cx-6,base-10,1,color,255);ui_line(cx+4,base-6,cx+6,base-10,1,color,255);
+    ui_circle(cx-3,base-3,1,0x303030,255);ui_circle(cx+3,base-3,1,0x303030,255);
+    static int logged=-1;if(x!=logged){logged=x;printf("[64] AURORA ANDROID ITEM x=%d\n",x);fflush(stdout);}}
+static void android_stop_request(bool confirmed){
+    uint32_t now=milliseconds();
+    if(android_state==ANDROID_OFF||android_link<0){shell_message("Android is not running.");return;}
+    if(!confirmed&&(!android_stop_asked||now-android_stop_asked>6000)){android_stop_asked=now?now:1;
+        shell_message(android_state==ANDROID_RUNNING?"Android is running in the background. Click its icon again to stop Android and free its memory.":
+                      "Android is starting. Click its icon again to stop it.");return;}
+    android_stop_asked=0;if(android_link_send("stop\n")){printf("[64] AURORA ANDROID STOP\n");fflush(stdout);shell_message("Stopping Android...");}}
 static void shutdown_step(uint32_t now){
     struct surface* s;const char* text=NULL;int stage=shutdown_stage;
     if(shutdown_forced&&now-shutdown_began>=(shutdown_forced==1?10000U:25000U)){printf("[64] AURORA SHUTDOWN FORCED %s\n",shutdown_forced==1?"SIGTERM":"SIGKILL");fflush(stdout);
@@ -2399,6 +2494,7 @@ static void shell_action(int action){
     if(action==UI_ACT_LAUNCHPAD){launchpad_open();spotlight_close();menubar_close();focus_surface(NULL);shell_dirty=SHELL_ALL;dirty=true;return;}
     menubar_close();spotlight_close();launchpad_close();shell_dirty=SHELL_ALL;dirty=true;
     if(aurora_power_action(action))return;   /* Sleep, Hibernate, power dialog, battery panel */
+    if(action==UI_ACT_ANDROID||action==UI_ACT_ANDROID_STOP){android_stop_request(action==UI_ACT_ANDROID_STOP);return;}
     if(action==UI_ACT_RESTART||action==UI_ACT_SHUTDOWN_NOW){
         if(!shutting_down){shell_action(UI_ACT_SHUTDOWN);shutdown_forced=action==UI_ACT_SHUTDOWN_NOW;}
         aurora_power_restart(action==UI_ACT_RESTART);return;}
@@ -2409,7 +2505,7 @@ static void shell_action(int action){
     if(action==UI_ACT_INPUT_NEXT){aurora_keyboard_next();return;}
     if(action==UI_ACT_SHUTDOWN){
         shutting_down=!shutting_down;shutdown_quiet=shutdown_began=milliseconds();shutdown_stage=shutdown_forced=0;aurora_power_restart(false);aurora_ime_restarts(!shutting_down);   /* no input-method restarts while ending programs */
-        if(shutting_down){aurora_session_shutdown();struct surface* s;wl_list_for_each(s,&windows,window_link)if(s->role)toplevel_close(s);
+        if(shutting_down){aurora_session_shutdown();android_session_stop();struct surface* s;wl_list_for_each(s,&windows,window_link)if(s->role)toplevel_close(s);
             shell_message("Close applications to shut down. Choose Shut Down again to cancel.");}
         else shell_message("Shutdown cancelled.");return;
     }
@@ -2418,8 +2514,10 @@ static void shell_action(int action){
     if(action==UI_ACT_ZOOM){if(active&&active->role){if(active->maximized||active->fullscreen)top_restore(wl_resource_get_client(active->role),active->role);else top_maximize(wl_resource_get_client(active->role),active->role);}return;}
     if(action>=DOCK_EXTRA_ACTION){dock_extra_click(action-DOCK_EXTRA_ACTION);return;}   /* a running app or minimized window in the dock */
     if(shutting_down){shell_message("Finish or cancel shutdown before opening another application.");return;}
-    if(action>=WINEAPPS_ACTION_BASE&&action<WINEAPPS_ACTION_BASE+WINEAPPS_MAX){char name[64]="";int pid=wineapps_launch(action,name,sizeof(name));
-        if(pid>0){desktop_focus=false;printf("[64] AURORA LAUNCH app=wine:%s pid=%d\n",name,pid);fflush(stdout);shell_message("Opening Windows program...");}
+    if(action>=WINEAPPS_ACTION_BASE&&action<WINEAPPS_ACTION_BASE+WINEAPPS_MAX){char name[64]="";bool android=wineapps_is_android(action);int pid=wineapps_launch(action,name,sizeof(name));
+        if(pid>0&&android){desktop_focus=false;printf("[64] AURORA LAUNCH app=android:%s pid=%d\n",name,pid);fflush(stdout);char text[96];snprintf(text,sizeof(text),"Opening %s...",name);shell_message(text);}
+        else if(pid>0){desktop_focus=false;printf("[64] AURORA LAUNCH app=wine:%s pid=%d\n",name,pid);fflush(stdout);shell_message("Opening Windows program...");}
+        else if(android)shell_message("The Android app could not be started.");
         else{shell_message(pid==-ENODEV?"This program is on the games disk, which is not attached.":pid==-EBUSY?STEAM_BUSY_TEXT:pid==-ENOTSUP?STEAM_NO_X11_TEXT:
                            "The Windows program could not be started.");}
         return;}
@@ -2541,7 +2639,12 @@ static bool shell_key(unsigned key,int value){
     return false;
 }
 static bool shell_bar(void){struct surface* active=popup_family(focus);return !aurora_lock_active()&&(!active||!active->fullscreen||shell_overlay());}
+static void menubar_context(void){   /* the app menu of the window its Quit acts on (shell_action's "active") */
+    struct surface* active=popup_family(focus);
+    if(!active&&!desktop_focus){struct surface* candidate;wl_list_for_each_reverse(candidate,&windows,window_link)if(candidate->mapped){active=candidate;break;}}
+    menubar_app_android(active&&android_window(active));}
 static const char* shell_label(void){
+    menubar_context();
     struct surface* active=popup_family(focus);const char* label="Finder";
     if(active){label=active->title[0]?active->title:"Application";
         for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)if(!strcmp(active->app_id,app_commands[i].app_id))
@@ -2626,7 +2729,7 @@ static void wm_snap_update(void){
 }
 static void wm_drop(struct surface* s){
     int kind=wm_snap_kind;wm_snap_update();   /* moving is already NULL: this clears the preview */
-    if(!kind)return;
+    if(!kind||android_window(s))return;
     s->screen=wm_snap_screen;s->screen_set=true;save_window(s);
     if(kind==3){s->maximized=true;s->tile=0;}else{s->tile=kind==1?AURORA_TILE_LEFT:AURORA_TILE_RIGHT;s->maximized=false;}
     printf("[64] AURORA SNAP app=%s %s screen=%s\n",s->app_id,kind==3?"maximized":kind==1?"left":"right",surface_screen(s)->name);fflush(stdout);
@@ -2679,7 +2782,7 @@ void aurora_host_minimize(struct aurora_window* w,bool minimized){
     printf("[64] AURORA %s app=%s\n",minimized?"MINIMIZE":"RESTORE",s->app_id);fflush(stdout);
 }
 void aurora_host_tile(struct aurora_window* w,int tile,bool maximize){
-    struct surface* s=(struct surface*)w;if(!s||!s->role||s->fullscreen)return;cancel_move(s);
+    struct surface* s=(struct surface*)w;if(!s||!s->role||s->fullscreen||android_window(s))return;cancel_move(s);
     if(maximize){if(!s->tile)save_window(s);s->maximized=true;s->tile=0;}
     else if(tile){if(!s->maximized&&!s->tile)save_window(s);s->tile=tile;s->maximized=false;}
     else{if(!s->maximized&&!s->tile)return;s->maximized=false;s->tile=0;restore_geometry(s);}
@@ -2895,6 +2998,8 @@ static int dock_extra_count(void){
 /* An X program's _NET_WM_ICON: the window's own, else one of another window of the app (second windows and dialogs
  * often set none; the dock entry stands for whichever was on top when the dock was drawn). */
 static const uint32_t* dock_x11_icon(struct surface* s){
+    if(!s->x11&&!strncmp(s->app_id,"waydroid.",9))return wineapps_package_icon(s->app_id+9,AURORA_XICON);   /* an Android app's window */
+    if(!s->x11&&!strcmp(s->app_id,"Waydroid"))return wineapps_package_icon("nexus.android",AURORA_XICON);   /* the whole Android UI: the "Android" entry */
     if(s->x11_icon||!s->x11||!s->app_id[0])return s->x11_icon;
     struct surface* o;wl_list_for_each_reverse(o,&windows,window_link)if(o->x11&&o->x11_icon&&o->role&&!strcmp(o->app_id,s->app_id))return o->x11_icon;
     return NULL;
@@ -3198,7 +3303,8 @@ static int setup(void) {
     if(aurora_mode)aurora_session_init(display);   /* user sessions: the desktop user's own, others through nexus-session */
     if(aurora_mode&&!aurora_idle_init(display))return -1;   /* zwp_idle_inhibit_manager_v1 (aurora_idle.h) */
     if(aurora_mode)aurora_lock_init(wl_display_get_event_loop(display));   /* lock screen, greeter, idle and sleep */
-    if(aurora_mode){aurora_a11y_init();aurora_keyboard_init();static const menubar_status_t input_menu={input_menu_width,input_menu_draw,UI_ACT_INPUT_NEXT};menubar_status_add(&input_menu);}
+    if(aurora_mode){aurora_a11y_init();aurora_keyboard_init();static const menubar_status_t input_menu={input_menu_width,input_menu_draw,UI_ACT_INPUT_NEXT};menubar_status_add(&input_menu);
+        static const menubar_status_t android_item={android_item_width,android_item_draw,UI_ACT_ANDROID};menubar_status_add(&android_item);}
     if(aurora_outputs_event_fd()>=0&&!wl_event_loop_add_fd(wl_display_get_event_loop(display),aurora_outputs_event_fd(),WL_EVENT_READABLE,outputs_event,NULL))return -1;
     if(!wl_global_create(display,&wl_data_device_manager_interface,3,NULL,bind_data_manager))return -1;   /* v3: drag-and-drop actions */
     if(!wl_global_create(display,&wl_subcompositor_interface,1,NULL,bind_subcompositor))return -1;
@@ -3231,6 +3337,21 @@ static char** load_arguments(const char* path,const char* program,int* count){
     if(ferror(file))goto failed;free(line);fclose(file);*count=n;return command;
 failed: {int error=errno?errno:EIO;free(line);fclose(file);free_arguments(command);errno=error;return NULL;}
 }
+/* Android apps: the session helper on the Android disk (android_user.c "android-session", set-user-ID root, mounted at
+ * /android by /etc/fstab when the disk is there). It runs Android in its container when an app is opened, lists the
+ * apps for Launchpad and Spotlight (aurora_wineapps.c) and ends with the session. Android's display is the primary
+ * display's work area, in its pixels and density. */
+#define ANDROID_SESSION "/android/nexus/bin/android-session"
+static void android_session_boot(void){
+    if(getuid()==0||access(ANDROID_SESSION,X_OK))return;
+    struct aurora_output* p=aurora_output_primary();struct popup_box a=work_area(p,false);int scale=p->scale120>0?p->scale120:120;
+    char size[32],density[16];snprintf(size,sizeof(size),"%dx%d",a.w*scale/120,a.h*scale/120);snprintf(density,sizeof(density),"%d",160*scale/120);
+    pid_t pid=fork();
+    if(!pid){sigset_t none;sigemptyset(&none);sigprocmask(SIG_SETMASK,&none,NULL);signal(SIGCHLD,SIG_DFL);signal(SIGPIPE,SIG_DFL);setsid();
+        int null=open("/dev/null",O_RDWR|O_CLOEXEC);if(null>=0)dup2(null,0);   /* output: the desktop's, until the daemon opens its own log */
+        execl(ANDROID_SESSION,"android-session","daemon","--size",size,"--density",density,(char*)NULL);_exit(127);}
+    if(pid>0){printf("[64] AURORA ANDROID SESSION pid=%d size=%s density=%s\n",(int)pid,size,density);fflush(stdout);android_present=getuid()==1000;}   /* Android: the first account's */
+}
 int main(int argc,char** argv) {
     bool chrome_session=argc==2&&!strcmp(argv[1],"--chrome-session");
     if(argc==1||chrome_session){int count=0;char** command=load_arguments(chrome_session?chrome_arguments("/nexus/chrome-desktop.args"):"/nexus/desktop.args",argv[0],&count);
@@ -3253,7 +3374,7 @@ int main(int argc,char** argv) {
         }
     }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:shell_message); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
-    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
+    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot();android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
     /* Event driven: sleep until input, a client request, a child exit or the next due frame/clock/notice. */
@@ -3263,7 +3384,7 @@ int main(int argc,char** argv) {
         if(asked){uint64_t woke=nanoseconds();if(woke>=asked)wake_slack_ns=(wake_slack_ns*7+(woke-asked))/8;}
         uint32_t now=milliseconds();
         if(aurora_mode&&aurora_netstatus_poll()){shell_dirty|=1U<<SHELL_MENUBAR;dirty=true;}   /* network status item */
-        if(aurora_mode){aurora_lock_tick();aurora_reader_tick();}
+        if(aurora_mode){aurora_lock_tick();aurora_reader_tick();android_link_tick(now);}
         if(aurora_mode&&(int32_t)(now-clock_due)>=0){char next[64];clock_due=now+clock_delay();ui_format_clock(next);if(strcmp(next,clock_text)){strcpy(clock_text,next);shell_dirty|=1U<<SHELL_MENUBAR;dirty=true;}}
         if(shell_notice[0]&&(int32_t)(now-notice_until)>=0){shell_notice[0]=0;dirty=true;}
         if(child>0||aurora_mode){int result;pid_t done;

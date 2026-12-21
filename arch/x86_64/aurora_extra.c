@@ -120,7 +120,13 @@ static void files_open(void){
     if(S_ISDIR(st.st_mode)){files_navigate(full,0);return;}
     if(!S_ISREG(st.st_mode)){strcpy(message,"This item is not a regular file or folder.");return;}
     if(windows_program(full)){wine_open(full);return;}
-    size_t n=strlen(full);if(n>=4&&!strcasecmp(full+n-4,".deb")){if(child_open("/bin/xdg-open",full,NULL))strcpy(message,"Opened application installer.");}
+    size_t n=strlen(full);
+    /* Android apps (.apk): the Android disk's android-session installs them (it starts Android first when needed) */
+    if(n>=4&&!strcasecmp(full+n-4,".apk")){
+        static const char session[]="/android/nexus/bin/android-session";
+        if(access(session,X_OK)){strcpy(message,"Android apps need the Android disk: install it with android_install.py.");return;}
+        if(child_open(session,"install",full)){printf("[64] AURORA FILES APK path=%s\n",full);fflush(stdout);strcpy(message,"Installing the Android app...");}
+        return;}if(n>=4&&!strcasecmp(full+n-4,".deb")){if(child_open("/bin/xdg-open",full,NULL))strcpy(message,"Opened application installer.");}
     else {
         enum file_type kind=file_type_of(full,&st);
         if (kind==FILE_IMAGE) {

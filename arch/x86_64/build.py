@@ -439,6 +439,12 @@ def build():
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror', '-pthread',
         HERE / 'binder_user.c', '-o', OUT / 'binder_user.elf')  # Android binder IPC campaign (tests/test_x64_binder.py)
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        HERE / 'android_user.c', '-o', OUT / 'android_user.elf')  # Android container launcher (tests/test_x64_android.py)
+    run(zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', '-Wall', '-Wextra', '-Werror',
+        HERE / 'android_user.c', '-o', OUT / 'android_session.elf')  # the same, static (no loader: it is set-user-ID root on the Android disk, android_disk.py)
+    run(zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', '-s', '-Wall', '-Wextra', '-Werror',
+        HERE / 'android_iptables.c', '-o', OUT / 'android_iptables.elf')  # Android's iptables-restore without netfilter (tests/android_image.py)
+    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'umip_user.c', '-o', OUT / 'umip_user.elf')  # UMIP emulation (tests/test_x64_umip.py)
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'nsfs_user.c', '-o', OUT / 'nsfs_user.elf')  # nsfs magic links + setns (tests/test_x64_nsfs.py)
@@ -720,6 +726,9 @@ if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] in ('games-disk', 'games'):   # games round (play): the games disk and what is on it (games_disk.py)
         games_spec = importlib.util.spec_from_file_location('nexus_games_disk', HERE / 'games_disk.py')
         games_disk = importlib.util.module_from_spec(games_spec); games_spec.loader.exec_module(games_disk); sys.exit(games_disk.build_py(sys.argv[1:]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'android-disk':   # Android apps: the Android disk (android_disk.py)
+        android_spec = importlib.util.spec_from_file_location('nexus_android_disk', HERE / 'android_disk.py')
+        android_disk = importlib.util.module_from_spec(android_spec); android_spec.loader.exec_module(android_disk); sys.exit(android_disk.build_py(sys.argv[1:]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', nargs='?', default='build', choices=['build', 'run', 'test', 'chrome', 'desktop', 'vmware', 'secureboot', 'usb-image'])
     parser.add_argument('output', nargs='?', type=Path, help='usb-image: the image file to write')
@@ -812,6 +821,8 @@ if __name__ == '__main__':
         if desktop and isinstance(subprocess.Popen, type):   # games round (play): attach the games disk when there is one (games_disk.py); never while the launch is mocked
             games_spec = importlib.util.spec_from_file_location('nexus_games_disk', HERE / 'games_disk.py')
             games_disk = importlib.util.module_from_spec(games_spec); games_spec.loader.exec_module(games_disk); machine = [*machine, *games_disk.launcher_options(options.legacy_devices)]
+            android_spec = importlib.util.spec_from_file_location('nexus_android_disk', HERE / 'android_disk.py')   # Android apps: the Android disk when there is one
+            android_disk = importlib.util.module_from_spec(android_spec); android_spec.loader.exec_module(android_disk); machine = [*machine, *android_disk.launcher_options(options.legacy_devices)]
         command = [qemu, *cpu_options, *(['-smp', str(desktop_cpu_count())] if desktop else []), '-m', (str(desktop_memory_mb(options.memory)) if options.memory or isinstance(subprocess.Popen, type) else '2048') if desktop else '256', *machine,
             *(['-name', 'NexusOS - Aurora' if action == 'desktop' else 'NexusOS - Chrome',
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', *desktop_audio_options()] if desktop else []),

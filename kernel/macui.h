@@ -43,6 +43,8 @@ enum { UF_UI = 0, UF_UIB, UF_SMALL, UF_TITLE, UF_HUGE, UF_COUNT };
 #define UI_ACT_SHUTDOWN_NOW  143   /* start Shut Down (never cancels one in progress) */
 #define UI_ACT_LOGOUT        144   /* Aurora: log out of the active session (aurora_session.h) */
 #define UI_ACT_SWITCHUSER    145   /* Aurora: the greeter, the session stays */
+#define UI_ACT_ANDROID       146   /* Aurora: the menu bar's Android item (a second click stops Android) */
+#define UI_ACT_ANDROID_STOP  147   /* Aurora: Stop Android (the app menu of an Android app) */
 #define UI_ACT_SETTINGS   50     /* Aurora: System Settings (aurora-app settings) */
 #define UI_ACT_INPUT_NEXT 51     /* Aurora: the next keyboard layout (menu bar input menu) */
 
