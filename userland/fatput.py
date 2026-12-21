@@ -19,6 +19,15 @@ created on demand. Files are copied in bounded chunks.
 """
 import os, struct, sys, time, shutil, tempfile, hashlib
 
+# Only load a library explicitly selected by the build host.
+_native = None
+if os.environ.get('NEXUS_FS_NATIVE'):
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location(
+        'fs_native', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'native', 'bindings.py'))
+    _native = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_native)
+
 SECTOR = 512
 LIMIT_LBA = 20480                     # == NPFS_WINDOW_LBA in kernel/npfs.h
 LIMIT = LIMIT_LBA * SECTOR
@@ -154,6 +163,12 @@ class Fat32:
     # ---- FAT helpers --------------------------------------------------------
     def fat_get(self, c):
         return struct.unpack_from('<I', self.fat, c * 4)[0] & 0x0FFFFFFF
+
+    def free_clusters(self):
+        if _native is not None:
+            return _native.count_free(self.fat, self.nclusters)
+        entries = memoryview(self.fat)[8:(self.nclusters + 2) * 4]
+        return sum(1 for (v,) in struct.iter_unpack('<I', entries) if not v & 0x0FFFFFFF)
 
     def fat_set(self, c, v):
         old = struct.unpack_from('<I', self.fat, c * 4)[0] & 0xF0000000
@@ -542,7 +557,7 @@ def edit(argv):
                 raise SystemExit("unknown command %s" % cmd)
     finally:
         fs.close()
-    free = sum(1 for c in range(2, fs.nclusters + 2) if fs.fat_get(c) == 0)
+    free = fs.free_clusters()
     print("[fatput] done: %d of %d clusters free (%d KiB)" % (free, fs.nclusters, free * fs.cl_bytes // 1024))
     return 0
 

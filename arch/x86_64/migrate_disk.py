@@ -155,7 +155,7 @@ def ext4_read(disk, path):
 
 def fat_used_bytes(disk):
     fat = fatput.Fat32(str(disk), readonly=True)
-    try: return sum(1 for c in range(2, fat.nclusters + 2) if fat.fat_get(c)) * fat.cl_bytes
+    try: return (fat.nclusters - fat.free_clusters()) * fat.cl_bytes
     finally: fat.close()
 
 

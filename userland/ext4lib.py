@@ -54,13 +54,25 @@ def _tables():
     return tabs
 
 
+# Only load a library explicitly selected by the build host.
+_native = None
+if os.environ.get('NEXUS_FS_NATIVE'):
+    import importlib.util
+    _spec = importlib.util.spec_from_file_location(
+        'fs_native', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'native', 'bindings.py'))
+    _native = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_native)
+
 _CT = _tables()
 
 
 def crc32c(crc, data):
     """crc32c without pre/post inversion (seed ~0 gives the ext4/jbd2 convention)."""
-    t0, t1, t2, t3, t4, t5, t6, t7 = _CT
     data = bytes(data)
+    # Keep short inode and group seeds in Python to avoid call overhead.
+    if _native is not None and len(data) >= 16:
+        return _native.crc32c(crc, data)
+    t0, t1, t2, t3, t4, t5, t6, t7 = _CT
     n8 = len(data) // 8
     if n8:
         for lo, hi in struct.iter_unpack('<II', data[:n8 * 8]):
@@ -161,6 +173,9 @@ def dirhash(name, version, seed=None):
     buf = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]
     if seed and any(seed):
         buf = list(seed)
+    if _native is not None and 0 <= version <= 5 and len(buf) == 4:
+        name = bytes(name)
+        return _native.dirhash(name, version, buf)
     signed = version < 3
     v = version % 3
     minor = 0
@@ -708,6 +723,11 @@ class Writer(Ext4):
 
     @staticmethod
     def _find_zero(bm, start, n):
+        # Sequential allocations usually hit the requested block immediately.
+        if _native is not None and 0 <= start < n <= len(bm) * 8 and isinstance(bm, bytearray):
+            if bm[start >> 3] & (1 << (start & 7)) == 0:
+                return start
+            return _native.find_zero(bm, start, n)
         i = start
         while i < n:
             byte = bm[i >> 3]
@@ -941,7 +961,8 @@ class Writer(Ext4):
             blocks = [self._leaf_block(dir_ino, gen, dots + entries)]
             inode.flags = EXTENTS_FL
         else:
-            hashed = sorted(((self._hash(n)[0], self._hash(n)[1], n, i, f) for n, i, f in entries), key=lambda x: (x[0], x[1]))
+            hashed = [(*self._hash(n), n, i, f) for n, i, f in entries]
+            hashed.sort(key=lambda entry: entry[:2])
             leaves, cur, used, starts = [], [], 0, []
             fill = end * 3 // 4  # leave room for later inserts
             for h, mh, n, i, f in hashed:

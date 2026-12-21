@@ -69,6 +69,13 @@ class Checker:
         self.fat_changed = False
 
     # ---- FAT -----------------------------------------------------------------------------------------------------
+    def invalid_clusters(self, table):
+        if fatput._native is not None:
+            return fatput._native.invalid_clusters(table, self.fs.nclusters)
+        entries = struct.iter_unpack('<I', memoryview(table)[8:self.n * 4])
+        return (c for c, (raw,) in enumerate(entries, 2)
+                if not self.entry_valid(raw & 0x0FFFFFFF))
+
     def entry_valid(self, v):
         return v == 0 or v == BAD or v >= 0x0FFFFFF8 or 2 <= v < self.n
 
@@ -76,28 +83,26 @@ class Checker:
         fs, r = self.fs, self.r
         copies = [fs.fat] + [bytearray(fs.rd((fs.rsv + k * fs.fatsz) * SECTOR, fs.fatsz * SECTOR)) for k in range(1, fs.nfats)]
         if all(c == copies[0] for c in copies[1:]): return
-        def invalid(copy):
-            view = memoryview(copy).cast('I')
-            return sum(1 for c in range(2, self.n) if not self.entry_valid(view[c] & 0x0FFFFFFF))
-        scores = [invalid(c) for c in copies]
+        scores = [sum(1 for _ in self.invalid_clusters(copy)) for copy in copies]
         best = min(range(len(copies)), key=lambda i: (scores[i], i))
         r.problem('fat_copies_differ', 'FAT copies differ (invalid entries per copy: %s); using copy %d' % (scores, best + 1))
         if best: fs.fat[:] = copies[best]
         self.fat_changed = True                        # every copy is rewritten from the chosen one
 
     def check_fat_entries(self):
-        fat, r = memoryview(self.fs.fat).cast('I'), self.r
-        for c in range(2, self.n):
-            v = fat[c] & 0x0FFFFFFF
-            if not self.entry_valid(v):
-                r.problem('fat_invalid', 'FAT entry of cluster %d is 0x%07X (outside the volume); set to end of chain' % (c, v))
-                fat[c] = (fat[c] & 0xF0000000) | EOC; self.fat_changed = True
-        self.fatv = fat
+        # Keep the common chain walk on a typed view where byte order permits.
+        self.fatv = memoryview(self.fs.fat).cast('I') if sys.byteorder == 'little' else None
+        for c in self.invalid_clusters(self.fs.fat):
+            v = self.get(c)
+            self.r.problem('fat_invalid', 'FAT entry of cluster %d is 0x%07X (outside the volume); set to end of chain' % (c, v))
+            self.set(c, EOC)
 
-    def get(self, c): return self.fatv[c] & 0x0FFFFFFF
+    def get(self, c):
+        if self.fatv is None: return self.fs.fat_get(c)
+        return self.fatv[c] & 0x0FFFFFFF
 
     def set(self, c, v):
-        self.fatv[c] = (self.fatv[c] & 0xF0000000) | (v & 0x0FFFFFFF); self.fat_changed = True
+        self.fs.fat_set(c, v); self.fat_changed = True
 
     # ---- directory clusters --------------------------------------------------------------------------------------
     def cluster(self, c):
@@ -111,28 +116,33 @@ class Checker:
 
     def claim(self, first, path, owner_dir):
         """Claim the chain from `first`; truncate it at the first link that is invalid, free or already claimed.
-        Returns the claimed cluster list (empty if `first` itself is unusable)."""
+        Returns the claimed cluster list (None if `first` itself is unusable)."""
         r, claimed = self.r, self.claimed
         if not 2 <= first < self.n: return None, 'starts outside the volume'
-        if self.get(first) == 0: return None, 'starts at a free cluster'
-        if self.get(first) == BAD: return None, 'starts at a bad cluster'
+        v = self.get(first)
+        if v == 0: return None, 'starts at a free cluster'
+        if v == BAD: return None, 'starts at a bad cluster'
         if claimed[first]:
             return None, 'duplicate' if first in self.heads else 'starts at a cluster another entry uses (cross-link)'
         chain = [first]; claimed[first] = 1
-        while True:
-            c = chain[-1]; v = self.get(c)
-            if v >= 0x0FFFFFF8: break
-            why = None
-            if v == 0: why = 'runs into a free cluster'
-            elif v == BAD: why = 'runs into a bad cluster'
-            elif not 2 <= v < self.n: why = 'leaves the volume'
+        while v < 0x0FFFFFF8:
+            if not 2 <= v < self.n: why = 'leaves the volume'
             elif claimed[v]:
-                why = 'loops' if v in set(chain) else 'is cross-linked with another entry at cluster %d' % v
-            if why:
-                r.problem('cross_links' if 'cross' in why else 'bad_chains',
-                          '%s: cluster chain %s after %d clusters; truncated' % (shown(path), why, len(chain)))
-                self.set(c, EOC); break
-            claimed[v] = 1; chain.append(v)
+                why = 'loops' if v in chain else 'is cross-linked with another entry at cluster %d' % v
+            else:
+                # A free or bad marker describes the target cluster itself.
+                # Check it before claiming the target or following its link.
+                link = self.get(v)
+                if link == 0: why = 'runs into a free cluster'
+                elif link == BAD: why = 'runs into a bad cluster'
+                else:
+                    claimed[v] = 1; chain.append(v)
+                    v = link
+                    continue
+            r.problem('cross_links' if 'cross' in why else 'bad_chains',
+                      '%s: cluster chain %s after %d clusters; truncated' % (shown(path), why, len(chain)))
+            self.set(chain[-1], EOC)
+            break
         return chain, None
 
     def free_chain(self, chain):
@@ -155,7 +165,7 @@ class Checker:
             r.warnings.append('%s: an entry after the end-of-directory marker keeps its clusters' % shown(path or '/'))
             while 2 <= x < self.n and not self.claimed[x] and self.get(x) not in (0, BAD):
                 self.claimed[x] = 2; x = self.get(x)
-        r.counts['referenced'] = sum(1 for c in range(2, self.n) if self.claimed[c])
+        r.counts['referenced'] = self.n - self.claimed.count(0)
 
     def entries(self, chain):
         for c in chain:
@@ -282,7 +292,12 @@ class Checker:
     # ---- lost clusters ----------------------------------------------------------------------------------------------
     def lost(self):
         r, claimed = self.r, self.claimed
-        lost = [c for c in range(2, self.n) if not claimed[c] and self.get(c) not in (0, BAD)]
+        if fatput._native is not None:
+            lost = list(fatput._native.lost_clusters(self.fs.fat, claimed))
+        else:
+            lost = [c for c in range(2, self.n) if not claimed[c] and self.get(c) not in (0, BAD)]
+        # Every allocated cluster is either owned by the tree or lost.
+        r.counts['allocated'] = r.counts['referenced'] + len(lost)
         r.counts['lost_clusters'] = len(lost)
         if not lost: return
         lostset = bytearray(self.n)
@@ -324,15 +339,12 @@ class Checker:
         backup = struct.unpack_from('<H', self.boot, 50)[0]
         if 0 < backup < fs.rsv and fs.rd(backup * SECTOR, 90) != bytes(self.boot[:90]):
             r.warnings.append('the backup boot sector differs from the boot sector (not changed)')
-        view = memoryview(fs.fat).cast('I')
-        free = sum(1 for c in range(2, self.n) if not view[c] & 0x0FFFFFFF)   # as the first FAT says (FSInfo must agree)
-        view.release()
+        free = fs.free_clusters()   # as the first FAT says (FSInfo must agree)
         self.check_fat_copies()
         self.check_fat_entries()
         self.walk()
-        r.counts['allocated'] = sum(1 for c in range(2, self.n) if self.get(c) not in (0, BAD))
         self.lost()
-        r.counts['free'] = sum(1 for c in range(2, self.n) if self.get(c) == 0)   # after the repair
+        r.counts['free'] = fs.free_clusters()   # after the repair
         info_sector = struct.unpack_from('<H', self.boot, 48)[0]
         info = bytearray(fs.rd(info_sector * SECTOR, SECTOR)) if 0 < info_sector < fs.rsv else None
         if info is not None and struct.unpack_from('<I', info, 0)[0] == 0x41615252 and struct.unpack_from('<I', info, 484)[0] == 0x61417272:
@@ -356,7 +368,7 @@ class Checker:
         if self.recovered: self.write_recovered()
         if self.fat_changed: fs.flush_fat()
         if info is not None:   # the recovered files' directory may have taken a cluster: count again
-            struct.pack_into('<I', info, 488, sum(1 for c in range(2, self.n) if self.get(c) == 0))
+            struct.pack_into('<I', info, 488, fs.free_clusters())
             fs.wr(info_sector * SECTOR, bytes(info))
         fat1 = struct.unpack_from('<I', fs.fat, 4)[0] | CLEAN_BIT | HARD_ERROR_BIT
         struct.pack_into('<I', fs.fat, 4, fat1)
