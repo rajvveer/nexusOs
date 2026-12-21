@@ -29,11 +29,12 @@ literal substring filter. `cp`/`mv` refuse to overwrite an existing destination.
 
 ## Build
 
-`build.py` uses the vendored `tools/i686-elf` compiler. On first use it creates
-an isolated tool environment under `tools/userland-build`, installs pinned
-Meson 1.12.1/Ninja 1.13.2, and downloads checksum-pinned Picolibc 1.8.12 from
-its official release. Python 3.12+ and internet access are needed for that
-first setup. Subsequent builds use the local cache.
+Install Rust 1.88 or newer and Cargo for the host tools. The `build-apps`
+binary uses the vendored `tools/i686-elf` compiler. Its first Windows build
+uses `uv` to install Meson 1.12.1 and Ninja 1.13.2 into `tools/userland-build`,
+including Meson's isolated Python runtime. It uses `curl.exe` and `tar.exe` to
+download and unpack checksum-pinned Picolibc 1.8.12. Subsequent builds reuse
+the compiled library.
 
 [Picolibc](https://github.com/picolibc/picolibc/tree/1.8.12) supplies the C library,
 maths and stdio. `libc/src/platform.c` connects its POSIX hooks to NexusOS.
@@ -46,10 +47,39 @@ build scripts are not run. Picolibc's license collection is in
 `licenses/Picolibc.txt`; Lua's notice is in `vendor/lua-5.4.7/doc/readme.html`
 and Kilo's BSD notice is at the beginning of `vendor/kilo.c`.
 
-`fatput.py` updates a temporary copy of the disk, checks the unchanged tail,
+## Rust host tools
+
+Run these commands from the repository root. The executables in
+`userland/native/target/release` run directly without Python or a shared
+library for disk operations.
+
+```sh
+cargo build --release --locked --manifest-path userland/native/Cargo.toml
+cargo test --release --locked --manifest-path userland/native/Cargo.toml
+```
+
+With the release directory on PATH you can create a **new** example image,
+install a file, grow the image and inspect the result. Choose an unused output
+path for `mkfat32` because it replaces the specified file.
+
+```sh
+mkfat32 example.img
+fatput example.img mkdir tests put userland/tests/check.lua tests/check.lua
+fatput example.img grow 64
+fatput example.img ls tests
+```
+
+`fatput` also supports `rm` and `rmdir` for files and empty directories.
+`grow --ensure` migrates a legacy image to 1 GiB and leaves an existing
+expanded image alone. `gptwrap`, `mkuefi`, `mkiso` and `gen-kallsyms`
+produce partitioned disks, EFI boot media, ISO images and kernel symbol
+tables. `monitor qmon`, `monitor drive` and `monitor smoke` interact with
+a running QEMU monitor on localhost.
+
+`fatput` updates a temporary copy of the disk, checks the unchanged tail,
 then replaces the original. It formats only an entirely empty FAT window and
-rejects corrupt nonempty volumes. It supports the legacy FAT window and the new
-MBR FAT partition. Bytes at LBA 20480..32767 (NPFS and RAM snapshots) are preserved.
+rejects corrupt nonempty volumes. It supports legacy, MBR and GPT volumes.
+Legacy and MBR writes preserve LBAs 20480..32767 (NPFS and RAM snapshots).
 Long UTF-8 filenames are supported. Stop QEMU before installing into its disk image.
 
 `build.bat apps` and `build.bat legacy` migrate legacy images to a 1 GiB disk while
@@ -63,15 +93,18 @@ to save a complete page/image even when its preview is limited. `wget URL
 "/disk/Downloads/my file.zip"` chooses an explicit destination without overwriting
 an existing file. Default filenames are made unique automatically.
 
-To build/install on a separate test disk:
+Run the app build against a separate test disk from PowerShell.
 
 ```powershell
-python -I userland/build.py C:\nexustest\mytest\disk.img
+cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin build-apps -- C:\nexustest\mytest\disk.img
 ```
 
-## Optional Rust acceleration for host disk tools
+## Optional library for remaining Python callers
 
-The host image tools use Python by default. For repeated image builds or checks,
+The Python checker, converter and migration scripts still import the filesystem
+modules. Existing `fatput.main` and `fatput.edit` callers use Cargo to start
+the same Rust installer. Only use `--in-place` on a private staging image.
+It skips the temporary copy and cannot roll back a failed command.
 Rust 1.88+ can accelerate ext4 directory hashes, allocation bitmap scans,
 and metadata and journal CRC32C. The checksum code detects SSE4.2 on x86-64
 and CRC on Arm64 at runtime, with a portable fallback. The FAT32 tools use
@@ -79,7 +112,7 @@ Rust to validate FAT copies, count free clusters, locate lost clusters and
 walk chains. The Rust allocator checks space for the whole request before
 linking the selected clusters in memory. Python handles all disk I/O and
 repair decisions.
-No guest rebuild or Cargo packages are needed.
+The shared library builds directly with rustc and requires no guest changes.
 
 From the repository root in PowerShell, build and test a local copy.
 
@@ -107,7 +140,6 @@ sources or bindings. Unset the variable to return to Python.
 ## Tests
 
 ```powershell
-python -I userland/tests/test_fatput.py
 python -I userland/tests/test_vm.py
 ```
 
