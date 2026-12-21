@@ -527,7 +527,7 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   root-writable (procext.c; dmesg read honours dmesg_restrict in kmsg.c). New `/proc/kallsyms` lists kernel symbols;
   addresses are shown ONLY when `kptr_restrict==0` AND the reader has CAP_SYSLOG, else all-zero (mode 0400 when
   kptr_restrict==2). The symbol table is embedded in a loadable `.kallsyms` section after `.data` (linker.ld,
-  gen_kallsyms.py, kallsyms_blob.asm; build.py links twice so addresses are exact). Test: `tests/test_x64_kptr.py`.
+  gen-kallsyms, kallsyms_blob.asm; build.py links twice so addresses are exact). Test: `tests/test_x64_kptr.py`.
   KASLR boot slide still NOT applied (see Not done).
 - **Authorization broker + pkexec** (round 2, NEW additive files): `/usr/libexec/nexus-polkitd` (nexus_polkitd.c) is a
   PolicyKit1-CheckAuthorization-subset broker on the Unix socket `/run/nexus-polkit.sock`
@@ -2498,7 +2498,7 @@ Backups of every replaced file: `C:\nexustest\fix\publish_backup_final` (`python
   otherwise gets 15.6 ms timer ticks.
 
 ### Platform (UEFI, ACPI, interrupts)
-- `uefi/bootx64.c` loader (PE32+, Boot Services only) -> `boot_info.h` hand-off; `mkuefi.py` makes the GPT/ESP image; the ISO boots on BIOS and UEFI.
+- `uefi/bootx64.c` loader (PE32+, Boot Services only) -> `boot_info.h` hand-off; `mkuefi` makes the GPT/ESP image; the ISO boots on BIOS and UEFI.
 - `acpi.c`: RSDP/XSDT/RSDT, MADT (CPUs, IOAPICs, overrides), FADT (S5 power-off, reset register), MCFG; `reboot(2)` (169).
 - `irq.c`: IOAPIC mode whenever a MADT exists (`noioapic` kernel option = legacy PIC), MSI/MSI-X, dynamic vectors.
   **Drivers must not touch the PIC ports**: use `irq_attach_isa`, or `irq_alloc_vector` + `irq_register` +
@@ -2510,7 +2510,7 @@ Backups of every replaced file: `C:\nexustest\fix\publish_backup_final` (`python
   priority: GPT NexusOS root -> GPT basic data -> MBR 0x0B/0x0C -> superfloppy; ext4 roots via `ext4_dev.c`.
 - AHCI and NVMe drivers (MSI/MSI-X first, INTx fallback, polling fallback; port/controller reset on errors
   and timeouts). NVMe attaches its interrupt before creating queues (QEMU drops MSI-X otherwise).
-- `fsync`/`sync` reach the device cache flush. `userland\gptwrap.py` wraps a FAT disk in GPT.
+- `fsync`/`sync` reach the device cache flush. `gptwrap` wraps a FAT disk in GPT.
 
 ### USB and network
 - xHCI, USB2/USB3 hubs, HID (report parser; keyboard, mouse, tablet) into `/dev/input/event0/1`.
@@ -5093,7 +5093,7 @@ Verified download evidence (`C:\nexustest\downloads`):
 Repeatable checks:
 
 ```powershell
-python -I tests/test_storage.py
+cargo test --release --locked --manifest-path userland/native/Cargo.toml --test storage
 python -I tests/test_downloads.py
 python -I tests/test_download_failures.py
 python -I userland/tests/test_vm.py
@@ -5189,7 +5189,7 @@ never treat it as a disposable test copy.
 | Large-page regression | 300 KiB page reaches explicit 256 KiB cap; no 64 KiB stall, `dailyuse_browser_fixed/` |
 
 ```powershell
-python -I userland/tests/test_fatput.py
+cargo test --release --locked --manifest-path userland/native/Cargo.toml --test fatput
 python -I userland/tests/test_vm.py
 python -I handoff/tools/bootloop2.py . C:\nexustest\boot_new 10
 python -u -I handoff/tools/fullcheck.py . C:\nexustest\commands_new virtio floppy 56200

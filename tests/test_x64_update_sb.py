@@ -37,6 +37,8 @@ import tarfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+MKUEFI = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+          ROOT / 'userland/native/Cargo.toml', '--bin', 'mkuefi', '--']
 sys.path.insert(0, str(ROOT / 'tests'))
 import pkg_vm  # noqa: E402
 
@@ -208,7 +210,7 @@ def sb_case():
     sig = WORK / 'kernel.sig'; sbm.sign(OUT / 'kernel.bin', sig, sbm.DEFAULT_KEYDIR)
     loader = WORK / 'BOOTX64-signed.EFI'; efi.sign_pe(str(OUT / 'BOOTX64.EFI'), str(loader)); efi.verify_pe(loader, HERE / 'uefi/keys/db.der')
     esp = WORK / 'esp-signed.img'; esp.unlink(missing_ok=True)
-    subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(loader), str(OUT / 'kernel.bin'), str(esp), '--kernel-sig', str(sig)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([*MKUEFI, str(loader), str(OUT / 'kernel.bin'), str(esp), '--kernel-sig', str(sig)], check=True, stdout=subprocess.DEVNULL)
     code = WORK / 'secure-code.fd'; shutil.copyfile(SHARE / 'edk2-x86_64-secure-code.fd', code)
     varstore = WORK / 'vars.fd'; efi.enroll_varstore(str(SHARE / 'edk2-i386-vars.fd'), str(varstore))
     # bundles (a per-run release key; the good one exactly as `release` makes them)

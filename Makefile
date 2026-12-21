@@ -1,7 +1,7 @@
 # ============================================================================
 # NexusOS — Build System (Makefile)
 # ============================================================================
-# Requires: nasm, i686-elf-gcc, i686-elf-ld, qemu-system-i386
+# Requires: Rust 1.88+ and Cargo for apps, nasm, i686-elf-gcc, i686-elf-ld, qemu-system-i386
 #
 # Targets:
 #   make          — Build nexus.img
@@ -14,6 +14,7 @@
 CC      = i686-elf-gcc
 LD      = i686-elf-ld
 ASM     = nasm
+FATPUT  = cargo run --quiet --release --locked --manifest-path userland/native/Cargo.toml --bin fatput --
 QEMU    = qemu-system-i386
 
 # --- Flags ---
@@ -33,10 +34,10 @@ $(SMALL_OBJECTS): CFLAGS += -Os
 # Phase 57 apps: userland (libc + Lua/kilo/games/coreutils) injected into disk.img
 apps: $(OS_IMAGE)
 	$(MAKE) -C userland
-	python -I userland/fatput.py disk.img mkdir bin mkdir share mkdir home
-	for f in userland/out/bin/*; do python -I userland/fatput.py disk.img put $$f bin/$$(basename $$f) >/dev/null; done
-	for f in userland/out/share/*; do python -I userland/fatput.py disk.img put $$f share/$$(basename $$f) >/dev/null; done
-	python -I userland/fatput.py disk.img ls
+	$(FATPUT) disk.img mkdir bin mkdir share mkdir home
+	for f in userland/out/bin/*; do $(FATPUT) disk.img put "$$f" "bin/$${f##*/}" >/dev/null || exit 1; done
+	for f in userland/out/share/*; do $(FATPUT) disk.img put "$$f" "share/$${f##*/}" >/dev/null || exit 1; done
+	$(FATPUT) disk.img ls
 
 # boot2.asm loads KERNEL_SECTORS (2816) sectors: kernel.bin must not exceed this
 # (Phase 57: raised from 1984 sectors / 1015808 bytes; the heap now sits at 4MB).

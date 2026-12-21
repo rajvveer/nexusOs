@@ -25,6 +25,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+MKUEFI = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+          ROOT / 'userland/native/Cargo.toml', '--bin', 'mkuefi', '--']
 sys.path.insert(0, str(ROOT / 'tests'))
 import aurora_vm  # noqa: E402
 
@@ -49,7 +51,7 @@ results = {}
 
 def esp_image(name, cmdline):
     image = WORK / name
-    subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image),
+    subprocess.run([*MKUEFI, str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image),
                     '--cmdline', cmdline], check=True, stdout=subprocess.DEVNULL)
     return image
 

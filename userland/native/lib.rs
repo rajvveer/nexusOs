@@ -4,6 +4,7 @@
 mod crc32c;
 mod dirhash;
 mod fat32;
+mod fat32_ffi;
 
 /// Return the first clear bit in [start, end), or -1 for a full range.
 /// ext4 numbers the low bit of each byte first.

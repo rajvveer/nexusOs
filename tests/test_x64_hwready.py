@@ -28,6 +28,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+MKUEFI = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+          ROOT / 'userland/native/Cargo.toml', '--bin', 'mkuefi', '--']
 OUT = ROOT / 'arch/x86_64/out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 CASES = ['tsc_pit', 'tsc_hpet', 'tsc_pmtimer', 'tsc_nohpet', 'pci_unassigned', 'diag_uefi', 'diag_uefi_key', 'diag_bios_key', 'diag_usb']
@@ -98,7 +100,7 @@ def boot(tag, cmdline=None, machine='pc', extra=(), marker='[64] ALL TESTS PASSE
 
 
 def esp_volume(image):
-    """The ESP of a mkuefi.py GPT image (first partition entry)."""
+    """The ESP of a mkuefi GPT image (first partition entry)."""
     data = image.read_bytes()
     first, last = struct.unpack_from('<QQ', data, 2 * 512 + 32)
     return bytearray(data[first * 512:(last + 1) * 512])
@@ -193,7 +195,7 @@ for case in cases:
             print('PASS', case, results[case], flush=True); continue
         elif case == 'diag_uefi':
             image = WORK / 'diag-esp.img'; image.unlink(missing_ok=True)
-            subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image),
+            subprocess.run([*MKUEFI, str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image),
                             '--cmdline', 'diag diag.wait=0'], check=True, stdout=subprocess.DEVNULL)
             for round in (1, 2):                                          # the second boot replaces the first report
                 text = boot(f'{case}{round}', uefi=True, extra=['-drive', f'if=none,id=esp,format=raw,file={image}', '-device', 'ide-hd,drive=esp,bus=ide.0,bootindex=0',
@@ -208,7 +210,7 @@ for case in cases:
             print('PASS', case, results[case], flush=True); continue
         elif case == 'diag_uefi_key':
             image = WORK / 'diag-key.img'; image.unlink(missing_ok=True)
-            subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image)],
+            subprocess.run([*MKUEFI, str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image)],
                            check=True, stdout=subprocess.DEVNULL)
             text = boot(case, 'diag.wait=0', uefi=True, machine='q35', keys=('d', 40),     # a USB keyboard, as on most PCs
                         extra=['-device', 'qemu-xhci,id=x', '-device', 'usb-kbd,bus=x.0', '-drive', f'if=none,id=esp,format=raw,file={image}',
@@ -219,7 +221,7 @@ for case in cases:
             print('PASS', case, results[case], flush=True); continue
         elif case == 'diag_bios_key':
             image = WORK / 'diag-bios.img'; image.unlink(missing_ok=True)
-            subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image)],
+            subprocess.run([*MKUEFI, str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image)],
                            check=True, stdout=subprocess.DEVNULL)
             text = boot(case, 'diag.wait=0', keys=('d', 4), extra=['-drive', f'if=none,id=disk,format=raw,file={image}', '-device', 'ide-hd,drive=disk,bus=ide.0',
                                                                    '-nic', 'user,model=e1000'])
@@ -230,7 +232,7 @@ for case in cases:
             print('PASS', case, results[case], flush=True); continue
         elif case == 'diag_usb':
             image = WORK / 'diag-usb.img'; image.unlink(missing_ok=True)
-            subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image),
+            subprocess.run([*MKUEFI, str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'), str(image),
                             '--cmdline', 'diag diag.wait=0'], check=True, stdout=subprocess.DEVNULL)
             text = boot(case, uefi=True, machine='q35', extra=['-device', 'qemu-xhci,id=x', '-drive', f'if=none,id=stick,format=raw,file={image}',
                                                               '-device', 'usb-storage,bus=x.0,drive=stick,bootindex=0', '-nic', 'user,model=e1000'])

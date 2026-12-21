@@ -1216,7 +1216,7 @@ NexusOS/
 ├── tools/                        # Build utilities
 ├── assets/                       # Static assets (wallpapers, etc.)
 ├── img2wallpaper.py              # Convert images to embedded wallpaper data
-├── mkfat32.py                    # Generate FAT32 disk image
+├── userland/native/              # Rust build, disk image and test tools
 ├── linker.ld                     # Kernel memory layout (text @ 0x1000)
 ├── build.bat                     # Windows build script
 ├── Makefile                      # Linux/macOS build system
@@ -1237,7 +1237,8 @@ NexusOS/
 | **i686-elf-gcc** | Cross-compiler (GCC targeting i386-elf, no hosted libc) |
 | **i686-elf-ld** | Cross-linker |
 | **QEMU** | `qemu-system-x86_64` for native Aurora; `qemu-system-i386` for legacy |
-| **Python 3** | For `mkfat32.py` and `img2wallpaper.py` build tools |
+| **Rust 1.88+ and Cargo** | Build the [native host tools](userland/README.md#rust-host-tools) and run their tests |
+| **Python 3** | Required by the x86-64 build driver, image conversion and VM tests |
 
 ### Build Commands
 

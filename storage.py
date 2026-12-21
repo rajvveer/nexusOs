@@ -10,7 +10,6 @@ import importlib.util
 import os
 import struct
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py')
@@ -66,70 +65,11 @@ def migrate(src, dst, source_dir, target_dir):
 
 
 def grow(path, size_mib):
-    size = size_mib * 1024 * 1024
-    if size_mib < 64 or size > 128 * 1024**3:
-        raise ValueError('Choose 64..131072 MiB (the ATA LBA28 address range)')
-    path = Path(path).resolve()
-    if size <= path.stat().st_size:
-        raise ValueError('New size must be larger than the existing disk')
-    original_hash = digest(path)
-    src = fatput.Fat32(path)
-    if src.base == 0 and path.stat().st_size != BASE:
-        src.close(); raise ValueError('Legacy disks must have the known 16 MiB NexusOS layout')
-    if src.base and (src.base != BASE or src.base + src.total * 512 != path.stat().st_size):
-        src.close(); raise ValueError('Unsupported partition layout; refusing to discard unknown disk regions')
-    if src.base:
-        with open(path, 'rb') as image:
-            image.seek(462)
-            if any(image.read(48)):
-                src.close(); raise ValueError('Additional partitions must be migrated separately')
-    fd, temp = tempfile.mkstemp(prefix='.storage-', suffix='.img', dir=path.parent)
-    os.close(fd)
-    dst = None
-    try:
-        with open(path, 'rb') as old, open(temp, 'w+b') as new:
-            sparse(new)
-            new.truncate(size)
-            prefix = old.read(BASE)
-            if len(prefix) != BASE: raise ValueError('NexusOS disk must contain the reserved 16 MiB prefix')
-            new.seek(0); new.write(prefix)
-            mbr = bytearray(512)
-            mbr[446 + 4] = 0x0C
-            sectors = (size - BASE) // 512
-            struct.pack_into('<II', mbr, 446 + 8, fatput.DATA_LBA, sectors)
-            mbr[510:512] = b'\x55\xaa'
-            new.seek(0); new.write(mbr)
-            formatter = fatput.Fat32.__new__(fatput.Fat32)
-            formatter.f, formatter.base, formatter.limit = new, BASE, size - BASE
-            formatter.format(sectors)
-        dst = fatput.Fat32(temp)
-        migrate(src, dst, src.rootc, dst.rootc)
-        if not dst.find_name(dst.rootc, 'Downloads'):
-            dst.mkdir_name(dst.rootc, 'Downloads')
-            dst.flush_fat()
-        dst.close(); dst = None
-        src.close()
-        with open(temp, 'rb') as new:
-            new.seek(fatput.LIMIT)
-            if new.read(BASE - fatput.LIMIT) != prefix[fatput.LIMIT:]:
-                raise ValueError('Protected NPFS/persistence bytes changed')
-        if digest(path) != original_hash:
-            raise ValueError('Disk changed while growing; stop QEMU and retry')
-        os.replace(temp, path)
-        print(f'[OK] {path}: {size_mib} MiB; existing files migrated, NPFS/persistence preserved')
-    finally:
-        src.close()
-        if dst: dst.close()
-        if os.path.exists(temp): os.remove(temp)
+    fatput.main(['fatput', path, 'grow', str(size_mib)])
 
 
 def ensure(path):
-    path = Path(path)
-    volume = fatput.Fat32(path)
-    expanded = volume.base >= BASE
-    volume.close()
-    if not expanded:
-        grow(path, 1024)
+    fatput.main(['fatput', path, 'grow', '--ensure'])
 
 
 if __name__ == '__main__' and len(sys.argv) > 1 and sys.argv[1] == '--ensure':
