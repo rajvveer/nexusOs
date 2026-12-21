@@ -45,6 +45,10 @@ for i in range(size // entsz):
     bind = info >> 4
     if shndx == 0 or nameoff == 0 or typ not in (1, 2):
         continue
+    # Local data objects (file and function statics, ~1500 of them) are left out: the 2.88 MB boot floppy caps the
+    # kernel image (build.py KERNEL_MAX) and this table is part of it. Functions and global data stay listed.
+    if typ == 1 and bind == 0:
+        continue
     end = elf.index(b'\0', stroff + nameoff)
     name = elf[stroff + nameoff:end]
     if len(name) > 255 or not name:

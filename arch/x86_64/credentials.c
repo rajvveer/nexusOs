@@ -402,6 +402,10 @@ int64_t credentials_call(struct registers* r) {
     case 3: return space_dumpable(space_current());
     case 4: if (r->rsi > 1) return -22; space_set_dumpable(space_current(), r->rsi != 0); return 0;
     case PR_NEXUS_SEAT: return r->r10 || r->r8 ? -22 : seat_prctl(r->rsi, r->rdx);   /* the seat's console user (seat.c) */
+    case PR_NEXUS_NET_SHADOW:   /* one way: only ever takes power away */
+        if (r->rdx || r->r10 || r->r8 || r->rsi > 1) return -22;
+        if (r->rsi) task_set_net_shadow();
+        return task_net_shadow();
     case 23: return r->rsi > 40 ? -22 : (active->bounding >> r->rsi) & 1;
     case 24:
         if (r->rsi > 40) return -22;

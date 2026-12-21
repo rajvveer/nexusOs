@@ -418,6 +418,7 @@ static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_o
 }
 static int refresh_everywhere(fat32_file_t* file) { file_refresh_views(file); return 0; }
 static int do_chmod(struct path_target* t, uint64_t mode) {
+    if (!t->disk && !t->bound && proc_path(t->path) && capable(CAP_FOWNER)) return 0;   /* root's chmod of a proc file (Android init: /proc/cmdline 0440): accepted, the synthesized modes stay */
     if (!t->disk) return t->bound || proc_path(t->path) || device_lookup(t->path) >= 0 ? -1 : -2;
     if (!posix) {
         /* vfat: the synthesized permission bits cannot change */
@@ -697,9 +698,103 @@ static int do_fallocate(uint64_t fd, uint64_t mode, int64_t offset, int64_t leng
     file_refresh_views(disk);
     return 0;
 }
+/* ------------------------------------------------------------------ extended attributes
+ * {,l,f}{set,get,list,remove}xattr (188-199) on the ext4 root volume (ext4.c stores user., trusted. and security.).
+ * Checks as Linux's xattr_permission: trusted.* needs CAP_SYS_ADMIN (hidden from list without it), user.* exists only
+ * on regular files and directories and follows the file's mode (sticky directories: owner only), security.* changes
+ * need CAP_SYS_ADMIN (commoncap); system.posix_acl_access/default change by the owner or CAP_FOWNER, default ACLs on
+ * directories only (ext4.c keeps the ACL format and the mode in step). ext4 volumes beside the root (ext4_mount.c) the same
+ * way, through the mount's driver. Elsewhere (proc, devices, pipes, sockets, other mounts) get/set/remove are
+ * EOPNOTSUPP and the list is empty, as before. */
+bool mnt_file_xattrs(const fat32_file_t* file);
+int64_t mnt_file_xattr(fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags);
+int mnt_refresh_file(fat32_file_t* file);
+static int xattr_target(struct registers* r, bool by_fd, bool follow, struct path_target* t) {
+    if (!by_fd) {
+        int error = target_at((uint64_t)-100, r->rdi, follow, false, t);
+        if (error == -18) { t->disk = mnt_file_xattrs(&t->file); return 0; }   /* a mount's file (target_at looked it up) */
+        return error;
+    }
+    struct open_file* f = kernel_file(r->rdi); if (!f) return -9;
+    fat32_file_t* disk = kernel_file_disk(f);
+    t->bound = f; t->disk = disk != NULL; strcpy(t->path, fd_internal_path(f));
+    if (disk) { t->file = *disk; if (t->file.mount) { if (mnt_refresh_file(&t->file)) return -5; } else if (posix) ext4_refresh(&t->file); }
+    return 0;
+}
+static int64_t do_xattr(struct registers* r) {
+    unsigned call = (unsigned)r->rax;
+    bool by_fd = call == 190 || call == 193 || call == 196 || call == 199;
+    bool follow = !(call == 189 || call == 192 || call == 195 || call == 198);
+    bool set = call <= 190, get = call >= 191 && call <= 193, list = call >= 194 && call <= 196, remove = call >= 197;
+    struct path_target t; t.disk = false;
+    int error = xattr_target(r, by_fd, follow, &t); if (error) return error;
+    char name[256];                                         /* XATTR_NAME_MAX 255 + NUL: empty or longer is ERANGE */
+    if (!list) {
+        for (unsigned i = 0; ; i++) {
+            if (i == sizeof(name)) return -34;
+            if (r->rsi > ~0ULL - i || !accessible(r->rsi + i, 1, false)) return -14;
+            if (!(name[i] = (char)uget8(r->rsi + i))) break;
+        }
+        if (!name[0]) return -34;
+    }
+    uint64_t flags = set ? r->r8 : 0, size = set ? r->r10 : list ? r->rdx : get ? r->r10 : 0;
+    if (set && (flags & ~3ULL)) return -22;
+    if (set && size > 65536) return -7;
+    bool mounted = t.disk && t.file.mount && mnt_file_xattrs(&t.file);   /* an ext4 volume beside the root (the Android disk) */
+    bool ext4_file = (posix && t.disk && !t.file.mount) || mounted;
+    if (!ext4_file) return list ? 0 : -95;
+    bool trusted = !list && !strncmp(name, "trusted.", 8), user = !list && !strncmp(name, "user.", 5), security = !list && !strncmp(name, "security.", 9);
+    bool acl = !list && (!strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
+    unsigned type = t.file.mode & S_IFMT;
+    if (acl) {                                              /* posix_acl_xattr_set: the owner or CAP_FOWNER */
+        if (type == S_IFLNK) return -95;
+        if ((set || remove) && !owner_or_capable(&t.file)) return -1;
+        if ((set || remove) && name[17] == 'd' && type != S_IFDIR) return set && size ? -13 : 0;
+    }
+    if (trusted && !capable(21)) return get ? -61 : -1;    /* CAP_SYS_ADMIN */
+    if (user) {
+        if (type != S_IFREG && type != S_IFDIR) return get ? -61 : -1;
+        if ((set || remove) && type == S_IFDIR && (t.file.mode & S_ISVTX) && !owner_or_capable(&t.file)) return -1;
+        if ((error = check_mode(&t.file, set || remove ? DISK_MAY_WRITE : DISK_MAY_READ, false))) return error;
+    }
+    if (security && (set || remove) && !capable(21)) return -1;
+    if ((set || remove) && !mounted && ext4_is_readonly()) return -30;
+    uint64_t page = page_alloc(); if (!page) return -12;
+    void* buffer = (void*)page; int64_t result;
+    if (set) {
+        if (size > 4096) result = -28;
+        else if (size && !accessible(r->rdx, size, false)) result = -14;
+        else {
+            if (size) copy_from_user(buffer, (const void*)r->rdx, size);
+            result = mounted ? mnt_file_xattr(&t.file, 1, name, buffer, size, (unsigned)flags) : ext4_xattr_set(&t.file, name, buffer, (uint32_t)size, (int)flags);
+        }
+        if (!result) refresh_everywhere(&t.file);
+    } else if (remove) {
+        result = mounted ? mnt_file_xattr(&t.file, 3, name, NULL, 0, 0) : ext4_xattr_set(&t.file, name, NULL, 0, 0);
+        if (!result) refresh_everywhere(&t.file);
+    } else if (get) {
+        uint32_t room = size > 4096 ? 4096 : (uint32_t)size;
+        result = mounted ? mnt_file_xattr(&t.file, 0, name, buffer, room, 0) : ext4_xattr_get(&t.file, name, buffer, room);
+        if (result >= 0 && size) {
+            if (!accessible(r->rdx, (uint64_t)result, true)) result = -14;
+            else copy_to_user((void*)r->rdx, buffer, (uint64_t)result);
+        }
+    } else {
+        result = mounted ? mnt_file_xattr(&t.file, 2, NULL, buffer, 4096, capable(21)) : ext4_xattr_list(&t.file, buffer, 4096, capable(21));
+        if (result > 4096) result = -7;
+        else if (result >= 0 && size) {
+            if ((uint64_t)result > size) result = -34;
+            else if (!accessible(r->rsi, (uint64_t)result, true)) result = -14;
+            else copy_to_user((void*)r->rsi, buffer, (uint64_t)result);
+        }
+    }
+    page_free(page); return result;
+}
 int64_t vfs_call(struct registers* r) {
     struct path_target t; int error; int64_t times[2];
     switch (r->rax) {
+    case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197: case 198: case 199:
+        return do_xattr(r);
     case 90: case 268: case 452: {
         uint64_t dirfd = r->rax == 90 ? (uint64_t)-100 : r->rdi, path = r->rax == 90 ? r->rdi : r->rsi, mode = r->rax == 90 ? r->rsi : r->rdx;
         uint64_t flags = r->rax == 452 ? r->r10 : 0;
@@ -723,6 +818,7 @@ int64_t vfs_call(struct registers* r) {
             t.bound = f; t.disk = false;
             return do_chown(&t, (uint32_t)r->rsi, (uint32_t)r->rdx);
         }
+        if (!disk) { int s = fd_socket_chown(f, (uint32_t)r->rsi, (uint32_t)r->rdx); if (s != 1) return s; }
         if (!disk) return kernel_file_memory(f) ? 0 : -1;
         t.bound = f; t.disk = true; t.file = *disk; strcpy(t.path, fd_internal_path(f));
         if (posix) ext4_refresh(&t.file);

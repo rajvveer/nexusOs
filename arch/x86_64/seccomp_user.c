@@ -74,6 +74,13 @@ struct seccomp_notif_addfd { uint64_t id; uint32_t flags; uint32_t srcfd; uint32
 #define BPF_ALU 0x04
 #define BPF_ADD 0x00
 #define BPF_JA 0x00
+#define BPF_ST 0x02
+#define BPF_STX 0x03
+#define BPF_LDX 0x01
+#define BPF_IMM 0x00
+#define BPF_MEM 0x60
+#define BPF_MISC 0x07
+#define BPF_TXA 0x80
 struct sock_filter { uint16_t code; uint8_t jt, jf; uint32_t k; };
 struct sock_fprog { uint16_t len; struct sock_filter* filter; };
 struct seccomp_data { int32_t nr; uint32_t arch; uint64_t instruction_pointer; uint64_t args[6]; };
@@ -149,6 +156,25 @@ static void c_prctl_filter(void) {   /* the PR_SET_SECCOMP, SECCOMP_MODE_FILTER 
     struct sock_fprog prog = { 4, f };
     CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0);
     errno = 0; CHECK(raw_getpid() == -1 && errno == EPERM);
+}
+static void c_store_scratch(void) {   /* minijail/libseccomp spell stores as the bare class: BPF_STMT(BPF_ST, k) */
+    set_nnp();
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, OFF_NR),
+        BPF_STMT(BPF_ST, 3),
+        BPF_STMT(BPF_LD | BPF_IMM, 0),
+        BPF_STMT(BPF_LDX | BPF_MEM, 3),
+        BPF_STMT(BPF_MISC | BPF_TXA, 0),
+        BPF_STMT(BPF_STX, 5),
+        BPF_STMT(BPF_LD | BPF_MEM, 5),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getpid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 13),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
+    CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0);
+    errno = 0; CHECK(raw_getpid() == -1 && errno == EACCES);
+    CHECK(getppid() >= 0);
 }
 static void c_precedence(void) {   /* ALLOW-all, then ERRNO: higher severity (ERRNO) wins; newest of equal wins */
     set_nnp();
@@ -507,6 +533,7 @@ int main(int argc, char** argv) {
     RUN(c_errno_getpid); CHECK(EXITED0);
     RUN(c_errno_then_fork); CHECK(EXITED0);
     RUN(c_prctl_filter); CHECK(EXITED0);
+    RUN(c_store_scratch); CHECK(EXITED0);
     RUN(c_precedence); CHECK(EXITED0);
     RUN(c_trap); CHECK(EXITED0);
     RUN(c_int80); CHECK(EXITED0);

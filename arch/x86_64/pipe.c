@@ -114,11 +114,13 @@ int pipe_create(uint64_t address, uint64_t flags) {
     if (write < 0) { pipe->ends[1].closed = true; pipe->ends[1].users = 0; fd_close(read); return write; }
     int ends[2] = {read, write}; if (copy_to_user((void*)address, ends, sizeof(ends))) { fd_close(read); fd_close(write); return -14; } return 0;
 }
+void task_wait_briefly(const volatile unsigned* word, unsigned seen);   /* process.c */
 int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, bool nonblock) {
     if (write != end->write) return -9;
     if (!total) return 0;
     if (total > 0x7FFFF000) total = 0x7FFFF000;
     struct pipe* pipe = end->pipe; uint64_t done = 0;
+    bool brief = true;   /* a blocked spell first waits a moment for the other end (task_wait_briefly), then sleeps */
     for (;;) {
         if (write && pipe->ends[0].closed) {
             signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
@@ -128,6 +130,8 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
         if (!write && !room && pipe->ends[1].closed) return 0;
         if (!room || (write && total <= PIPE_BUF && room < total)) {
             if (nonblock) return done ? (int64_t)done : -11;
+            if (brief) { brief = false; task_wait_briefly(&pipe->used, pipe->used); continue; }
+            brief = true;
             int error = task_wait_channel(pipe); if (error) return done ? (int64_t)done : error;
             continue;
         }
@@ -138,7 +142,7 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
         ring_copy(pipe, position, vectors, count, done, bytes, write);
         if (write) pipe->used += bytes;
         else { pipe->head = (pipe->head + bytes) % pipe->capacity; pipe->used -= bytes; }
-        done += bytes; task_wake_channel(pipe);
+        done += bytes; brief = true; task_wake_channel(pipe);
         event_source_changed(&pipe->ends[0], write ? 1 : 0);
         event_source_changed(&pipe->ends[1], write ? 0 : 4);
         if (!write || done == total) return done;

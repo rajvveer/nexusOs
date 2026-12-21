@@ -250,6 +250,7 @@ static void times_and_statx(void) {
     CHECK(unlink("/tmp/posix64/times-link") == 0 && unlink("/tmp/posix64/times") == 0);
     puts("[64] POSIX STATX/TIMES PASSED: statx basic+btime, nanosecond utimensat/futimens/OMIT/NOW, symlink times, fsync/fdatasync/syncfs, mknod fifo/socket/regular");
 }
+#include "xattr_regress_ext4.h"
 static void persist_write(void) {
     cleanup("/home/nexus/posix-persist");
     CHECK(mkdir("/home/nexus/posix-persist", 0750) == 0);
@@ -269,6 +270,7 @@ static void persist_write(void) {
         snprintf(name, sizeof(name), "/home/nexus/posix-persist/index/a-rather-long-file-name-number-%05d.dat", i);
         snprintf(to, sizeof(to), "/home/nexus/posix-persist/index/renamed-%05d", i); CHECK(rename(name, to) == 0);
     }
+    xattr_persist_write();
 }
 static void persist_verify(void) {
     char buf[64]; struct stat st;
@@ -284,6 +286,7 @@ static void persist_verify(void) {
     DIR* d = opendir("/home/nexus/posix-persist/index"); int count = 0; struct dirent* e; CHECK(d);
     while ((e = readdir(d))) count++;
     CHECK(closedir(d) == 0 && count == 600 + 2 && access("/home/nexus/posix-persist/index/renamed-00001", F_OK) == 0);
+    xattr_persist_verify();
     puts("[64] POSIX PERSISTED PASSED: data, mode, owner, nanosecond mtime, hard link, symlink, >4 GiB sparse file and a 600-entry htree directory survived reboot");
 }
 
@@ -383,13 +386,13 @@ int main(int argc, char** argv) {
     CHECK(getauxval(AT_SECURE) == (argv[1][0] == 'r'));
     if (argv[1][0] == 'r') {
         CHECK(access(base, F_OK) == 0); /* created by the unprivileged run */
-        as_root(); cleanup(base);
+        as_root(); xattr_root(); cleanup(base);
         puts("[64] POSIX ROOT ALL PASSED"); return 0;
     }
     persist_verify(); linux_index();
     cleanup(base);
     CHECK(mkdir(base, 0755) == 0);
-    permissions_user(); links(); symlinks(); renames(); holes(); huge(); times_and_statx(); fsfix_regress();
+    permissions_user(); links(); symlinks(); renames(); holes(); huge(); times_and_statx(); fsfix_regress(); xattr_user();
     ptrace_self = argv[0]; ptrace_checks(base);
     persist_write();
     puts("[64] POSIX USER ALL PASSED"); fflush(stdout);

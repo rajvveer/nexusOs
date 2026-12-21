@@ -83,6 +83,124 @@ char* strcat(char* dest, const char* src) {
     return dest;
 }
 
+#if defined(__x86_64__)
+/* --------------------------------------------------------------------------
+ * memcpy / memset / memcmp of the native x86-64 kernel
+ * --------------------------------------------------------------------------
+ * The kernel is built -fno-builtin -mno-sse: these are the only copy loops it has. Nothing here depends on pointer
+ * alignment (unaligned loads and stores cost nothing on x86-64); the 32-bit versions below copy byte by byte when a
+ * pointer is not 4-byte aligned, 7-15x slower for packet payloads and other odd offsets.
+ *   - up to 64 bytes: overlapping 8/4/2-byte moves, every load before the first store;
+ *   - up to 256 bytes: 32 bytes a step, the last 32 loaded first;
+ *   - above: REP MOVSQ / REP STOSQ and one 8-byte move for the tail.
+ * memcpy keeps its memmove behaviour (callers shift buffers in place): any overlap, in either direction.
+ * The direction flag is clear in kernel code (SysV ABI; entry.asm clears it on every entry). */
+typedef uint64_t __attribute__((may_alias, aligned(1))) unaligned_u64;
+typedef uint32_t __attribute__((may_alias, aligned(1))) unaligned_u32;
+typedef uint16_t __attribute__((may_alias, aligned(1))) unaligned_u16;
+#define LOAD64(p) (*(const unaligned_u64*)(p))
+#define STORE64(p, v) (*(unaligned_u64*)(p) = (v))
+
+void* memcpy(void* dest, const void* src, size_t n) {
+    uint8_t* d = (uint8_t*)dest;
+    const uint8_t* s = (const uint8_t*)src;
+
+    if (n <= 16) {
+        if (n >= 8) { uint64_t a = LOAD64(s), b = LOAD64(s + n - 8); STORE64(d, a); STORE64(d + n - 8, b); }
+        else if (n >= 4) {
+            uint32_t a = *(const unaligned_u32*)s, b = *(const unaligned_u32*)(s + n - 4);
+            *(unaligned_u32*)d = a; *(unaligned_u32*)(d + n - 4) = b;
+        } else if (n >= 2) {
+            uint16_t a = *(const unaligned_u16*)s, b = *(const unaligned_u16*)(s + n - 2);
+            *(unaligned_u16*)d = a; *(unaligned_u16*)(d + n - 2) = b;
+        } else if (n) *d = *s;
+        return dest;
+    }
+    if (n <= 32) {
+        uint64_t a = LOAD64(s), b = LOAD64(s + 8), c = LOAD64(s + n - 16), e = LOAD64(s + n - 8);
+        STORE64(d, a); STORE64(d + 8, b); STORE64(d + n - 16, c); STORE64(d + n - 8, e);
+        return dest;
+    }
+    if (n <= 64) {
+        uint64_t a = LOAD64(s), b = LOAD64(s + 8), c = LOAD64(s + 16), e = LOAD64(s + 24);
+        uint64_t f = LOAD64(s + n - 32), g = LOAD64(s + n - 24), h = LOAD64(s + n - 16), t = LOAD64(s + n - 8);
+        STORE64(d, a); STORE64(d + 8, b); STORE64(d + 16, c); STORE64(d + 24, e);
+        STORE64(d + n - 32, f); STORE64(d + n - 24, g); STORE64(d + n - 16, h); STORE64(d + n - 8, t);
+        return dest;
+    }
+    /* dst inside the source range, above its start: copy backward. The first 8 bytes are loaded before any store. */
+    if (d > s && d < s + n) {
+        uint64_t head = LOAD64(s);
+        size_t i = n;
+        while (i >= 8) { i -= 8; STORE64(d + i, LOAD64(s + i)); }
+        STORE64(d, head);
+        return dest;
+    }
+    /* Forward (disjoint, or dst below src): a store never reaches source bytes a later step still has to read,
+     * except the tail, which is loaded first. */
+    if (n <= 256) {
+        uint64_t f = LOAD64(s + n - 32), g = LOAD64(s + n - 24), h = LOAD64(s + n - 16), t = LOAD64(s + n - 8);
+        size_t i = 0;
+        do {
+            uint64_t a = LOAD64(s + i), b = LOAD64(s + i + 8), c = LOAD64(s + i + 16), e = LOAD64(s + i + 24);
+            STORE64(d + i, a); STORE64(d + i + 8, b); STORE64(d + i + 16, c); STORE64(d + i + 24, e);
+            i += 32;
+        } while (i < n - 32);
+        STORE64(d + n - 32, f); STORE64(d + n - 24, g); STORE64(d + n - 16, h); STORE64(d + n - 8, t);
+        return dest;
+    }
+    uint64_t tail = LOAD64(s + n - 8);
+    uint8_t* end = d + n - 8;
+    size_t words = n >> 3;
+    __asm__ volatile("rep movsq" : "+D"(d), "+S"(s), "+c"(words) : : "memory");
+    STORE64(end, tail);
+    return dest;
+}
+
+void* memset(void* dest, int val, size_t n) {
+    uint8_t* d = (uint8_t*)dest;
+    uint64_t v = (uint64_t)(uint8_t)val * 0x0101010101010101ULL;   /* broadcast byte -> qword */
+
+    if (n <= 16) {
+        if (n >= 8) { STORE64(d, v); STORE64(d + n - 8, v); }
+        else if (n >= 4) { *(unaligned_u32*)d = (uint32_t)v; *(unaligned_u32*)(d + n - 4) = (uint32_t)v; }
+        else if (n >= 2) { *(unaligned_u16*)d = (uint16_t)v; *(unaligned_u16*)(d + n - 2) = (uint16_t)v; }
+        else if (n) *d = (uint8_t)v;
+        return dest;
+    }
+    if (n <= 64) {
+        STORE64(d, v); STORE64(d + 8, v); STORE64(d + n - 16, v); STORE64(d + n - 8, v);
+        if (n > 32) { STORE64(d + 16, v); STORE64(d + 24, v); STORE64(d + n - 32, v); STORE64(d + n - 24, v); }
+        return dest;
+    }
+    uint8_t* end = d + n - 8;
+    size_t words = n >> 3;
+    __asm__ volatile("rep stosq" : "+D"(d), "+c"(words) : "a"(v) : "memory");
+    STORE64(end, v);
+    return dest;
+}
+
+int memcmp(const void* s1, const void* s2, size_t n) {
+    const uint8_t* a = (const uint8_t*)s1;
+    const uint8_t* b = (const uint8_t*)s2;
+    while (n >= 8) {
+        uint64_t x = LOAD64(a), y = LOAD64(b);
+        if (x != y) {   /* little-endian: the lowest differing byte is the first in memory */
+            unsigned shift = (unsigned)__builtin_ctzll(x ^ y) & ~7u;
+            return (int)((x >> shift) & 255) - (int)((y >> shift) & 255);
+        }
+        a += 8; b += 8; n -= 8;
+    }
+    while (n--) {
+        if (*a != *b) return *a - *b;
+        a++;
+        b++;
+    }
+    return 0;
+}
+#undef LOAD64
+#undef STORE64
+#else   /* 32-bit kernel */
 /* --------------------------------------------------------------------------
  * memcpy: Copy n bytes from src to dest
  * -------------------------------------------------------------------------- */
@@ -160,6 +278,7 @@ int memcmp(const void* s1, const void* s2, size_t n) {
     }
     return 0;
 }
+#endif
 
 /* --------------------------------------------------------------------------
  * int_to_str: Convert integer to decimal string

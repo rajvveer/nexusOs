@@ -35,6 +35,7 @@ struct netlink_socket {
     bool pktinfo, cap_ack, ext_ack, strict, overrun, no_enobufs, listen_all, dumping, dump_first;
     bool passcred;                           /* SO_PASSCRED: every message carries the kernel's SCM_CREDENTIALS */
     bool batch_active; uint32_t batch_seq;
+    bool shadow;                             /* opened by a network-shadow process (PR_NEXUS_NET_SHADOW) */
     struct netlink_socket* next;
 };
 struct sockaddr_nl { uint16_t family, pad; uint32_t pid, groups; };
@@ -333,12 +334,73 @@ static void rule_fill(struct nl_builder* b, const struct rule* r, uint16_t type,
 
 /* ---- notifications ---- */
 static struct nl_builder notify_builder;
+
+/* ---- network shadow ----
+ * A process that set PR_NEXUS_NET_SHADOW (the Android container's init; children inherit it) shares the host's
+ * interfaces, routes and sockets, but its network configuration requests (rtnetlink changes, interface ioctls,
+ * /proc/sys/net writes) succeed without touching the host: Android's netd and IpClient would otherwise clear
+ * eth0's address, flush rules, install "unreachable" rules and take NexusOS offline. IPv4 addresses are kept per
+ * interface in a shadow view that shadow processes read back (address dumps, SIOCGIFADDR) and that is announced to
+ * their own netlink sockets only, so Android's IpClient sees the address it configured and completes provisioning.
+ * Their traffic uses the host's addresses and routing. */
+#define SHADOW_INTERFACES 8
+static struct shadow_interface { unsigned index; bool used; struct netdev_v4 a; /* a.used: the view has an address */ } shadow_view[SHADOW_INTERFACES];
+void netlink_shadow_reset(void) { memset(shadow_view, 0, sizeof(shadow_view)); }
+static struct shadow_interface* shadow_entry(const struct netdev* d) {
+    for (unsigned i = 0; i < SHADOW_INTERFACES; i++) if (shadow_view[i].used && shadow_view[i].index == d->index) return &shadow_view[i];
+    return NULL;
+}
+static const struct netdev_v4* host_primary4(const struct netdev* d) {
+    for (unsigned i = 0; i < NETDEV_V4_MAX; i++) if (d->v4[i].used && !d->v4[i].secondary) return &d->v4[i];
+    return NULL;
+}
+const struct netdev_v4* netlink_shadow_v4(const struct netdev* d) {   /* the shadow's own address, else the host's primary */
+    const struct shadow_interface* s = shadow_entry(d);
+    return s ? (s->a.used ? &s->a : NULL) : host_primary4(d);
+}
+/* An address notification for the sockets of shadow processes (shadow > 0) or of everyone else (shadow == 0). */
+static void notify_addr4_to(struct netdev* d, const struct netdev_v4* a, uint16_t type, int shadow) {
+    addr4_fill(&notify_builder, d, a, type, 0, 0, 0);
+    if (notify_builder.overflow) return;
+    nl_finish(&notify_builder);
+    for (struct netlink_socket* nl = sockets; nl; nl = nl->next) {
+        if (nl->protocol != NETLINK_ROUTE || nl->shadow != (shadow > 0) || !(nl->groups & (1ULL << (RTNLGRP_IPV4_IFADDR - 1)))) continue;
+        if (queue_bytes(nl, notify_builder.buffer, notify_builder.used, true, false) || nl->overrun) wake(nl);
+    }
+}
+int netlink_shadow_addr4(struct netdev* d, uint32_t address, unsigned plen, bool add) {
+    if (plen > 32) return -22;
+    struct shadow_interface* s = shadow_entry(d);
+    if (!s) {   /* the first change on this interface: the view starts as the host's primary address */
+        for (unsigned i = 0; i < SHADOW_INTERFACES && !s; i++) if (!shadow_view[i].used) s = &shadow_view[i];
+        if (!s) return -105;
+        const struct netdev_v4* host = host_primary4(d);
+        memset(s, 0, sizeof(*s)); s->used = true; s->index = d->index;
+        if (host) { s->a = *host; s->a.expires_ns = 0; }
+    }
+    struct netdev_v4 old = s->a;
+    if (!add) {
+        if (!old.used || (address && old.address != address)) return -99;   /* EADDRNOTAVAIL */
+        s->a.used = false; notify_addr4_to(d, &old, RTM_DELADDR, 1); return 0;
+    }
+    if (old.used && old.address == address && old.plen == plen) return 0;
+    if (old.used) notify_addr4_to(d, &old, RTM_DELADDR, 1);
+    uint32_t mask = plen ? 0xFFFFFFFFU << (32 - plen) : 0;
+    memset(&s->a, 0, sizeof(s->a));
+    s->a.address = address; s->a.plen = (uint8_t)plen; s->a.broadcast = plen < 31 ? (address | ~mask) : 0;
+    s->a.flags = (uint8_t)IFA_F_PERMANENT; s->a.scope = (address >> 24) == 127 ? 254 : 0;
+    memcpy(s->a.label, d->name, IFNAMSIZ); s->a.label[IFNAMSIZ - 1] = 0; s->a.used = true;
+    notify_addr4_to(d, &s->a, RTM_NEWADDR, 1);
+    return 0;
+}
+
 void rtnl_notify_link(struct netdev* dev, uint16_t type) {
     if (!has_listeners(NETLINK_ROUTE, RTNLGRP_LINK)) return;
     link_fill(&notify_builder, dev, type, 0, 0, 0); nl_multicast(NETLINK_ROUTE, RTNLGRP_LINK, &notify_builder, NULL);
 }
 void rtnl_notify_addr4(struct netdev* dev, const struct netdev_v4* address, uint16_t type) {
     if (!has_listeners(NETLINK_ROUTE, RTNLGRP_IPV4_IFADDR)) return;
+    if (shadow_entry(dev)) { notify_addr4_to(dev, address, type, 0); return; }   /* shadow processes see their own view */
     addr4_fill(&notify_builder, dev, address, type, 0, 0, 0); nl_multicast(NETLINK_ROUTE, RTNLGRP_IPV4_IFADDR, &notify_builder, NULL);
 }
 void rtnl_notify_addr6(struct netdev* dev, const struct inet6_ifaddr* address, uint16_t type) {
@@ -385,7 +447,9 @@ static void dump_links(struct netlink_socket* nl, const struct nlmsghdr* rq, str
 static void dump_addrs(struct netlink_socket* nl, const struct nlmsghdr* rq, uint8_t family, unsigned index, struct nl_builder* b) {
     for (struct netdev* d = netdevs; d; d = d->next) {
         if (index && d->index != index) continue;
-        if (!family || family == AF_INET)
+        const struct shadow_interface* s = nl->shadow ? shadow_entry(d) : NULL;
+        if ((!family || family == AF_INET) && s) { if (s->a.used) { addr4_fill(b, d, &s->a, RTM_NEWADDR, NLM_F_MULTI, rq->seq, nl->portid); send_raw(nl, b); } }
+        else if (!family || family == AF_INET)
             for (unsigned i = 0; i < NETDEV_V4_MAX; i++) if (d->v4[i].used) { addr4_fill(b, d, &d->v4[i], RTM_NEWADDR, NLM_F_MULTI, rq->seq, nl->portid); send_raw(nl, b); }
         if (!family || family == AF_INET6)
             for (struct inet6_ifaddr* a = d->addrs6; a; a = a->next) { addr6_fill(b, d, a, RTM_NEWADDR, NLM_F_MULTI, rq->seq, nl->portid); send_raw(nl, b); }
@@ -658,6 +722,22 @@ static int rule_change(const uint8_t* p, unsigned n, bool add) {
     if (r.action == 1 && !r.table) return -22;
     return rule_add(&r, true);
 }
+/* A configuration change by a network-shadow process: IPv4 addresses go to the shadow view; links, IPv6 addresses,
+ * routes, rules and neighbours are accepted and not applied (its traffic follows the host's configuration). */
+static int shadow_change(uint16_t type, const uint8_t* p, unsigned n) {
+    if (type != RTM_NEWADDR && type != RTM_DELADDR) return 0;
+    if (n < 8) return -22;
+    uint8_t family = p[0], plen = p[1]; uint32_t index; memcpy(&index, p + 4, 4);
+    struct netdev* d = netdev_by_index(index); if (!d) return -19;
+    if (family == AF_INET6) return 0;
+    if (family != AF_INET) return -97;
+    struct nl_attr_view a[16]; if (!nl_parse(p + 8, n - 8, a, 15)) return -22;
+    struct ip6a local = {{0}}, address = {{0}};
+    int has_local = parse_inet(family, &a[2], &local), has_address = parse_inet(family, &a[1], &address);
+    if (has_local < 0 || has_address < 0) return -22;
+    if (!has_local && !has_address) return type == RTM_DELADDR ? netlink_shadow_addr4(d, 0, plen, false) : -22;
+    return netlink_shadow_addr4(d, ip6a_v4(has_local ? &local : &address), plen, type == RTM_NEWADDR);
+}
 static void route_request(struct netlink_socket* nl, const struct nlmsghdr* rq, const uint8_t* p, unsigned n) {
     if (!(rq->flags & NLM_F_REQUEST)) return;
     struct nl_builder* b = (void*)arena_alloc(sizeof(struct nl_builder)); if (!b) { nl_send_error(nl, rq, -105); return; }
@@ -693,6 +773,7 @@ static void route_request(struct netlink_socket* nl, const struct nlmsghdr* rq, 
     bool change = type == RTM_NEWLINK || type == RTM_DELLINK || type == RTM_SETLINK || type == RTM_NEWADDR || type == RTM_DELADDR ||
                   type == RTM_NEWROUTE || type == RTM_DELROUTE || type == RTM_NEWNEIGH || type == RTM_DELNEIGH || type == RTM_NEWRULE || type == RTM_DELRULE;
     if (change && !netlink_admin()) error = -1;
+    else if (change && task_net_shadow()) error = shadow_change(type, p, n);
     else switch (type) {
     case RTM_GETLINK: {
         if (n < 16) { error = -22; break; }
@@ -832,6 +913,7 @@ static int create(uint64_t type, uint64_t protocol) {
     struct netlink_socket* nl = (void*)page_alloc(); if (!nl) return -12;
     _Static_assert(sizeof(struct netlink_socket) <= 4096, "netlink socket page");
     memset(nl, 0, sizeof(*nl)); nl->id = ++next_id; nl->protocol = (int)protocol; nl->receive_buffer = nl->send_buffer = 212992;
+    nl->shadow = task_net_shadow();
     int fd = fd_create_object(&netlink_operations, nl, (type & 0x800) | (type & 0x80000) | 2, "socket:[netlink]");
     if (fd < 0) page_free((uint64_t)nl); else { nl->next = sockets; sockets = nl; }
     return fd;
@@ -934,6 +1016,10 @@ int64_t netlink_call(struct registers* r) {
             if (r->r8 < 4 || !accessible(r->r10, 4, false)) { result = r->r8 < 4 ? -22 : -14; break; }
             nl->passcred = uget32(r->r10) != 0; result = 0;
         } else if (level == 1 && (option == 26 || option == 27 || option == 44 || option == 2 || option == 9 || option == 1)) result = 0; /* (DE)ATTACH_FILTER, LOCK_FILTER, REUSEADDR, KEEPALIVE */
+        else if (level == 1 && (option == 29 || option == 35)) {   /* SO_TIMESTAMP(NS): accepted, no timestamp control messages yet (netd's NFLogListener asks) */
+            if (r->r8 < 4 || !accessible(r->r10, 4, false)) { result = r->r8 < 4 ? -22 : -14; break; }
+            result = 0;
+        }
         else if (level == 270) {                                                /* SOL_NETLINK */
             if (r->r8 < 4 || !accessible(r->r10, 4, false)) { result = r->r8 < 4 ? -22 : -14; break; }
             uint32_t value = uget32(r->r10); result = 0;

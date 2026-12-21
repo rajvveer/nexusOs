@@ -58,6 +58,7 @@ int genl_request(struct netlink_socket* socket, const struct nlmsghdr* request, 
 int nl80211_request(struct netlink_socket* socket, const struct nlmsghdr* request, const uint8_t* payload, unsigned length);   /* nl80211.c */
 int nl80211_family_reply(struct netlink_socket* socket, const struct nlmsghdr* request);
 bool nl80211_family_id(uint16_t id);
+uint64_t nl80211_background_pages(void);   /* its kept reply/event builders */
 void nl80211_socket_closed(struct netlink_socket* socket);                 /* registrations / SOCKET_OWNER of a closing socket */
 int nfnl_request(struct netlink_socket* socket, const struct nlmsghdr* request, const uint8_t* payload, unsigned length,
                  bool* batch_active, uint32_t* batch_seq);

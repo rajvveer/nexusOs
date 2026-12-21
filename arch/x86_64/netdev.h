@@ -557,6 +557,10 @@ void rtnl_notify_prefix(struct netdev* dev, const struct ip6a* prefix, unsigned 
 void rtnl_notify_useropt(struct netdev* dev, const uint8_t* option, unsigned length, const struct ip6a* router);
 bool netlink_admin(void);                 /* CAP_NET_ADMIN of the caller */
 bool net_raw_capable(void);               /* CAP_NET_RAW */
+/* network shadow (netlink.c): the IPv4 view of PR_NEXUS_NET_SHADOW processes, changed without touching the host */
+void netlink_shadow_reset(void);
+const struct netdev_v4* netlink_shadow_v4(const struct netdev* d);
+int netlink_shadow_addr4(struct netdev* d, uint32_t address, unsigned plen, bool add);
 
 /* ---- /proc and /sys (netproc.c) ---- */
 /* /proc/sys/net nodes: native.h (procext.c delegates ids >= NETPROC_BASE to netproc.c). */

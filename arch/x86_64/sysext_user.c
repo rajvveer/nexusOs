@@ -1,4 +1,4 @@
-/* mremap, fallocate, sendfile, copy_file_range, statx, link, chmod/chown (vfat), truncate,
+/* mremap, fallocate, sendfile, copy_file_range, splice, statx, link, chmod/chown (vfat), truncate,
  * name_to_handle_at and MADV_REMOVE checks (run as /bin/sysext64 by the apps campaign). */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -106,6 +106,14 @@ int main(int argc, char** argv) {
     CHECK(pread(two, back, 5000, 5) == 5000 && !memcmp(back, data + 10, 5000));
     CHECK(copy_file_range(one, NULL, two, NULL, 10, 1) == -1 && errno == EINVAL);
     from = 0; to = 100; CHECK(copy_file_range(one, &from, one, &to, 1000, 0) == -1 && errno == EINVAL);  /* overlap */
+    /* ---- splice: file <-> pipe, offsets, SPLICE_F_NONBLOCK (libfuse SPLICE_READ: Android's FuseDaemon) ---- */
+    loff_t at = 2000; CHECK(splice(one, &at, pipes[1], NULL, 3000, 0) == 3000 && at == 5000 && lseek(one, 0, SEEK_CUR) == 150000);
+    CHECK(read(pipes[0], back, 3000) == 3000 && !memcmp(back, data + 2000, 3000));
+    CHECK(write(pipes[1], data + 7, 500) == 500); at = 60000;
+    CHECK(splice(pipes[0], NULL, two, &at, 4096, 0) == 500 && at == 60500 && pread(two, back, 500, 60000) == 500 && !memcmp(back, data + 7, 500));
+    CHECK(splice(pipes[0], NULL, two, NULL, 10, SPLICE_F_NONBLOCK) == -1 && errno == EAGAIN);
+    CHECK(splice(one, NULL, two, NULL, 10, 0) == -1 && errno == EINVAL);
+    CHECK(splice(pipes[0], &at, two, NULL, 10, 0) == -1 && errno == ESPIPE);
     /* ---- statx agrees with stat ---- */
     struct statx x; CHECK(statx(AT_FDCWD, HOME "/one", 0, STATX_BASIC_STATS, &x) == 0 && stat(HOME "/one", &st) == 0);
     CHECK((x.stx_mask & STATX_BASIC_STATS) == STATX_BASIC_STATS && x.stx_ino == st.st_ino && x.stx_size == (uint64_t)st.st_size);
@@ -229,6 +237,6 @@ int main(int argc, char** argv) {
     CHECK(unlink(HOME "/inner") == 0 && unlink(HOME "/outer") == 0);
     CHECK(close(one) == 0 && close(two) == 0 && unlink(HOME "/one") == 0 && unlink(HOME "/two") == 0 && rmdir(HOME) == 0);
     puts("[64] SYSEXT ALL PASSED: mremap shrink/grow/move/fixed/dontunmap/shared-dup, MADV_REMOVE, memfd fallocate keep/punch, "
-         "FAT fallocate/truncate, sendfile, copy_file_range, statx, vfat link/chmod/chown, name_to_handle_at, #! scripts, /dev/shm tmpfs and umask, nested epoll, procfs status/stat/statm/cmdline/maps/mounts/sys");
+         "FAT fallocate/truncate, sendfile, copy_file_range, splice, statx, vfat link/chmod/chown, name_to_handle_at, #! scripts, /dev/shm tmpfs and umask, nested epoll, procfs status/stat/statm/cmdline/maps/mounts/sys");
     return 0;
 }

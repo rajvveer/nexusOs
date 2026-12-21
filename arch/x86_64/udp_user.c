@@ -13,6 +13,7 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -36,6 +37,17 @@ static void packets(void) {
     value=8192;CHECK(setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&value,sizeof(value))==0);
     value=0;CHECK(getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&value,&option_size)==0&&value==16384);
     CHECK(send(fd,"X",1,0)==-1&&errno==EDESTADDRREQ);
+    /* Linux: connect() to port 0 routes and succeeds - Android's DnsResolver asks "is there an IPv4 route" with
+     * connect(8.8.8.8:0) before every lookup; a datagram to port 0 is still refused */
+    { int probe=create_socket(0);struct sockaddr_in zero={.sin_family=AF_INET,.sin_addr.s_addr=htonl(0x08080808)};
+      CHECK(connect(probe,(void*)&zero,sizeof(zero))==0);CHECK(sendto(probe,"X",1,0,(void*)&zero,sizeof(zero))==-1);close_fd(probe); }
+    /* fchown of a socket (netd and DnsResolver give sockets to apps this way): the chown rules of a file - the owner
+     * (this init: uid 1000, no capabilities) keeps or re-picks its own ids, another owner needs CAP_CHOWN */
+    { int owned=create_socket(0);struct stat st;CHECK(fstat(owned,&st)==0&&st.st_uid==getuid()&&st.st_gid==getgid());
+      CHECK(fchown(owned,getuid(),getgid())==0&&fchown(owned,-1,-1)==0);
+      if(getuid())CHECK(fchown(owned,getuid()+1,-1)==-1&&errno==EPERM);
+      else CHECK(fchown(owned,1234,-1)==0&&fstat(owned,&st)==0&&st.st_uid==1234);
+      close_fd(owned); }
     uint8_t data[1473],output[1600];for(unsigned i=0;i<sizeof(data);i++)data[i]=(i*37+11)&255;
     /* Linux: beyond the path MTU a datagram is fragmented, unless IP_PMTUDISC_DO asks for EMSGSIZE */
     int discover=IP_PMTUDISC_DO;CHECK(setsockopt(fd,IPPROTO_IP,IP_MTU_DISCOVER,&discover,sizeof(discover))==0);

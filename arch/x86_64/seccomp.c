@@ -195,10 +195,11 @@ void seccomp_filter_chain(struct seccomp_filter* f, struct seccomp_filter* prev)
 /* Forward jumps only, in-bounds targets, aligned word loads inside seccomp_data, bounded scratch (M[0..15]),
  * no packet/ancillary/LEN/MSH loads, a division or modulo by a zero constant is rejected, at most 4096
  * instructions, and the program must end in a return. Returns 0, or a negative errno. */
+static uint32_t rejected_pc;   /* the instruction validate() refused (a serial line names it) */
 static int validate(const struct sock_filter* f, uint32_t len) {
     if (len == 0 || len > BPF_MAXINSNS) return -22;
     for (uint32_t pc = 0; pc < len; pc++) {
-        const struct sock_filter* ins = &f[pc];
+        const struct sock_filter* ins = &f[pc]; rejected_pc = pc;
         uint16_t code = ins->code;
         switch (BPF_CLASS(code)) {
         case BPF_LD:
@@ -223,7 +224,9 @@ static int validate(const struct sock_filter* f, uint32_t len) {
         }
         case BPF_ST:
         case BPF_STX:
-            if (code != (BPF_ST | BPF_MEM) && code != (BPF_STX | BPF_MEM)) return -22;
+            /* classic BPF stores are the bare class (BPF_STMT(BPF_ST, k), as minijail and libseccomp emit); the
+             * BPF_MEM-mode spelling is accepted too */
+            if (code != BPF_ST && code != BPF_STX && code != (BPF_ST | BPF_MEM) && code != (BPF_STX | BPF_MEM)) return -22;
             if (ins->k >= BPF_MEMWORDS) return -22;
             break;
         case BPF_ALU: {
@@ -289,8 +292,8 @@ static uint32_t run_filter(const struct sock_filter* f, uint32_t len, const stru
         case BPF_LD | BPF_MEM: A = mem[k & (BPF_MEMWORDS - 1)]; break;
         case BPF_LDX | BPF_MEM: X = mem[k & (BPF_MEMWORDS - 1)]; break;
         case BPF_LDX | BPF_B | BPF_MSH: { uint32_t v = load_bytes(d, k, 1, &fault); if (fault) return 0; X = (v & 0xf) << 2; break; }
-        case BPF_ST | BPF_MEM: mem[k & (BPF_MEMWORDS - 1)] = A; break;
-        case BPF_STX | BPF_MEM: mem[k & (BPF_MEMWORDS - 1)] = X; break;
+        case BPF_ST: case BPF_ST | BPF_MEM: mem[k & (BPF_MEMWORDS - 1)] = A; break;
+        case BPF_STX: case BPF_STX | BPF_MEM: mem[k & (BPF_MEMWORDS - 1)] = X; break;
         case BPF_ALU | BPF_ADD | BPF_K: A += k; break;
         case BPF_ALU | BPF_SUB | BPF_K: A -= k; break;
         case BPF_ALU | BPF_MUL | BPF_K: A *= k; break;
@@ -685,7 +688,14 @@ static int64_t do_set_filter(uint64_t prog_addr, uint32_t flags, int* listener_f
     f->len = len; f->references = 1; f->flags = flags;
     f->log = (flags & SECCOMP_FILTER_FLAG_LOG) != 0;
     int error = validate(f->insns, len);
-    if (error) { arena_free((uint64_t)f, filter_bytes(len)); return error; }
+    if (error) {   /* one line per refused program: which instruction (Linux would refuse it too, or we are wrong) */
+        char n[24]; const struct sock_filter* bad = &f->insns[rejected_pc];
+        vga_print("[64] SECCOMP refused pid="); uint_to_str(task_pid(), n); vga_print(n);
+        vga_print(" len="); uint_to_str(len, n); vga_print(n); vga_print(" pc="); uint_to_str(rejected_pc, n); vga_print(n);
+        vga_print(" code="); uint_to_str(bad->code, n); vga_print(n); vga_print(" jt="); uint_to_str(bad->jt, n); vga_print(n);
+        vga_print(" jf="); uint_to_str(bad->jf, n); vga_print(n); vga_print(" k="); uint_to_str(bad->k, n); vga_print(n); vga_print("\n");
+        arena_free((uint64_t)f, filter_bytes(len)); return error;
+    }
     /* Linux seccomp_attach_filter: the instructions on any path, 4 extra per older filter, at most MAX_INSNS_PER_PATH. */
     uint64_t total = len;
     for (struct seccomp_filter* walker = task_seccomp_head(); walker; walker = walker->prev) total += walker->len + 4;

@@ -50,6 +50,7 @@ int device_lookup(const char* path) {
 }
 int device_open_check(unsigned device, uint64_t flags) {
     if (device >= DEVICE_HW) return hwnode_open_check(device, flags);
+    bool granted = flags >> 40 & 1; flags &= ~(1ULL << 40);   /* kernel.c: a container's /dev node on disk granted it */
     if (device >= DEVICE_STORAGE) return storage_open_check(device, flags);
     if ((flags & 3) == 3 || (flags & ~(3ULL | 0x40ULL | 0x80ULL | 0x100ULL | 0x200ULL | 0x400ULL | 0x800ULL |
                                       0x101000ULL | 0x80000ULL | 0x10000ULL | 0x20000ULL | 0x8000ULL))) return -22;
@@ -61,7 +62,9 @@ int device_open_check(unsigned device, uint64_t flags) {
     if (drm_device(device)) return device == DRI_CARD || device == DRI_RENDER ? drm_open_check() : -6;
     if (device == RTC_DEVICE) return rtc_device_open_check(flags);   /* power.c */
     if (sound_device(device)) {
-        if (!seat_device_access()) return -13;   /* root, pid 1 or the seat's console user (seat.c) */
+        /* root, pid 1 or the seat's console user (seat.c); or a container's node (Android's /dev/snd system:audio
+         * 0660: audioserver is in group audio) whose owner, group and mode already allowed this open */
+        if (!granted && !seat_device_access()) return -13;
         return sound_open_check(sound_node(device), flags);
     }
     if (device == FRAMEBUFFER || input_device(device)) {
@@ -72,12 +75,13 @@ int device_open_check(unsigned device, uint64_t flags) {
     return 0;
 }
 uint64_t device_open(unsigned device, uint64_t flags, struct input_reader* reader) {
+    bool granted = flags >> 40 & 1; flags &= ~(1ULL << 40);   /* kernel.c: through a container's node (sound.c sizes) */
     if (device >= DEVICE_HW) { hwnode_open(device, flags, reader); return 0; }
     if (device >= DEVICE_STORAGE) { storage_open(device, flags, reader); return 0; }
     if (device == FRAMEBUFFER && (flags & 3)) framebuffer_retain();
     if (input_device(device)) input_open(device - KEYBOARD, reader);
     if (input_device(device) || device == FRAMEBUFFER) reader->seat = seat_open_token();   /* revoked on a session switch */
-    if (sound_device(device)) sound_open(sound_node(device), reader);
+    if (sound_device(device)) sound_open(sound_node(device), reader, granted);
     if (drm_device(device) && drm_open(device - DRI_CARD, flags, reader)) reader->sequence = 0;
     if (device == RTC_DEVICE) rtc_device_open(reader);
     return 0;
@@ -225,6 +229,24 @@ int device_directory(unsigned device, uint64_t position, struct directory_item* 
     if (hwnode_directory_entry(paths[device], position - index, item)) return 1;   /* /dev/videoN, uinput, input/eventN, snd/controlC1.. */
     if (device == DIRECTORY) return storage_root_entry(position - index - hwnode_count_below("/dev"), item);   /* disks, loop/mapper/fuse */
     return 0;
+}
+/* A character special file on a disk (a container's /dev made with mknod, as under Waydroid's LXC): the kernel node
+ * with that number, which open() uses instead (block nodes: storage_rdev_path). */
+bool device_char_path(uint32_t rdev, char* out, unsigned capacity) {
+    unsigned major = (rdev >> 8) & 0xFFF, minor = (rdev & 0xFF) | ((rdev >> 12) & 0xFFF00);
+    const char* path = NULL; char pts[24];
+    if (major == 1 && minor == 11) path = "/dev/kmsg";
+    else if (major == 5 && minor == 0) path = "/dev/tty";
+    else if (major == 5 && minor == 2) path = "/dev/ptmx";
+    else if (major == 10 && minor == 200) path = "/dev/net/tun";
+    else if (major == 10 && minor == 229) path = "/dev/fuse";
+    else if (major == 10 && minor == 223) path = "/dev/uinput";
+    else if (major == 136 && minor < 4096) {
+        char digits[8]; unsigned n = 0, v = minor; do { digits[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+        strcpy(pts, "/dev/pts/"); unsigned at = strlen(pts); while (n) pts[at++] = digits[--n]; pts[at] = 0; path = pts;
+    } else for (unsigned i = 0; i < DEVICE_COUNT; i++) if (numbers[i] && numbers[i] == ((major << 8) | minor) && visible(i)) { path = paths[i]; break; }
+    if (!path || strlen(path) >= capacity) return false;
+    strcpy(out, path); return true;
 }
 int device_readlink(unsigned device, char* target, unsigned capacity) { return device >= DEVICE_HW ? -22 : device >= DEVICE_STORAGE ? storage_readlink(device, target, capacity) : -22; }
 int device_fsync(unsigned device) { return device >= DEVICE_HW ? 0 : device >= DEVICE_STORAGE ? storage_fsync(device) : 0; }

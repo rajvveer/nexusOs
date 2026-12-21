@@ -49,7 +49,7 @@ enum { E_INTR = -4, E_IO = -5, E_AGAIN = -11, E_NOMEM = -12, E_FAULT = -14, E_BU
        E_INVAL = -22, E_NOTTY = -25, E_PIPE = -32, E_NOSYS = -38, E_BADFD = -77 };
 
 struct stream {
-    int state; unsigned index, access, waiters; bool used, armed, linked, capture;
+    int state; unsigned index, access, waiters; bool used, armed, linked, capture, container;
     struct memory_file* buffer; uint64_t pages[MAX_PAGES]; unsigned page_count;
     uint64_t buffer_size, period_size, periods, boundary;
     uint64_t hw_ptr, appl_ptr, avail_min, start_threshold, stop_threshold, silence_threshold, silence_size, avail_max;
@@ -695,16 +695,20 @@ static struct nx_interval* param_interval(struct nx_hw_params* p, unsigned var) 
    BUFFER_FRAMES_MIN (8192 = 170.7 ms) is a robustness floor for this cooperative kernel: Chrome asks for 85 ms, and
    every Chrome xrun traced under load followed a 104-164 ms gap between its writes. Lower it once kernel stalls shrink. */
 #define BUFFER_FRAMES_MIN 8192U
+/* Streams opened through a container's node (Android's /dev/snd): its audio HAL asks 1024 frames (tests/android_image.py
+   patches its output to 4096) and 320 at 16 kHz for capture (960 here); Android's mixer refills 1024 at a time. */
+#define CONTAINER_FRAMES_MIN 512U
+static unsigned buffer_min = BUFFER_FRAMES_MIN;   /* the stream being refined (sound_ioctl) */
 static void constraint(unsigned var, struct nx_interval* out) {
     *out = (struct nx_interval){0, UINT_MAX32, 0, 0, 0, 0};
     switch (var) {
     case NX_PARAM_CHANNELS: *out = (struct nx_interval){CHANNELS, CHANNELS, 0, 0, 1, 0}; break;
     case NX_PARAM_RATE: *out = (struct nx_interval){RATE, RATE, 0, 0, 1, 0}; break;
     case NX_PARAM_SAMPLE_BITS: case NX_PARAM_FRAME_BITS: case NX_PARAM_PERIOD_SIZE: out->integer = 1; break;
-    case NX_PARAM_BUFFER_SIZE: out->min = BUFFER_FRAMES_MIN; out->max = BUFFER_BYTES_MAX / FRAME_BYTES; out->integer = 1; break;
+    case NX_PARAM_BUFFER_SIZE: out->min = buffer_min; out->max = BUFFER_BYTES_MAX / FRAME_BYTES; out->integer = 1; break;
     case NX_PARAM_PERIOD_BYTES: out->min = PERIOD_BYTES_MIN; out->max = PERIOD_BYTES_MAX; break;
     case NX_PARAM_PERIODS: out->min = 2; out->max = 1024; out->integer = 1; break;
-    case NX_PARAM_BUFFER_BYTES: out->min = BUFFER_FRAMES_MIN * FRAME_BYTES; out->max = BUFFER_BYTES_MAX; out->integer = 1; break;
+    case NX_PARAM_BUFFER_BYTES: out->min = buffer_min * FRAME_BYTES; out->max = BUFFER_BYTES_MAX; out->integer = 1; break;
     }
 }
 static int apply_rule(struct nx_hw_params* p, const struct rule* r) {
@@ -1106,7 +1110,7 @@ static int64_t pcm_ioctl(struct stream* s, uint32_t command, uint64_t argument, 
     case NX_PCM_IOCTL_USER_PVERSION: { int32_t version; return get_user(argument, &version, 4) ? 0 : E_FAULT; }
     case NX_PCM_IOCTL_HW_REFINE: case NX_PCM_IOCTL_HW_PARAMS: {
         struct nx_hw_params p; if (!get_user(argument, &p, sizeof(p))) return E_FAULT;
-        int error;
+        int error; buffer_min = s->container ? CONTAINER_FRAMES_MIN : BUFFER_FRAMES_MIN;
         if (command == NX_PCM_IOCTL_HW_PARAMS) error = hw_params(s, &p);
         else { error = refine(&p); if (!error) fixup(&p); p.rmask = 0; }
         if (error) return error;
@@ -1296,13 +1300,13 @@ int sound_open_check(unsigned node, uint64_t flags) {
     node = select_card(node);
     return pcm_node(node) && !free_streams() ? E_BUSY : 0;
 }
-void sound_open(unsigned node, struct input_reader* reader) {
+void sound_open(unsigned node, struct input_reader* reader, bool container) {
     node = select_card(node);
     reader->sequence = cur->generation << 8;
     if (!pcm_node(node)) return;
     for (unsigned i = 0; i < STREAMS; i++) if (!streams[i].used) {
         struct stream* s = &streams[i];
-        memset(s, 0, sizeof(*s)); s->index = i; s->used = true; s->state = NX_STATE_OPEN; s->capture = node == 2; s->owner = cur;
+        memset(s, 0, sizeof(*s)); s->index = i; s->used = true; s->state = NX_STATE_OPEN; s->capture = node == 2; s->owner = cur; s->container = container;
         reader->sequence = cur->generation << 8 | (i + 1); trace(s, 0xF4, 0, 0); return;
     }
 }
@@ -1371,7 +1375,7 @@ void* sound_source(unsigned node) { node = select_card(node); return pcm_node(no
 #include "hwnode.h"
 static int64_t node_io(unsigned node, struct input_reader* reader, uint64_t buffer, uint64_t count, bool write, uint64_t flags) { return sound_io(node, buffer, count, write, flags, reader); }
 static int64_t node_ioctl(unsigned node, struct input_reader* reader, uint64_t command, uint64_t argument, uint64_t flags) { return sound_ioctl(node, command, argument, flags, reader); }
-static void node_open(unsigned node, uint64_t flags, struct input_reader* reader) { (void)flags; sound_open(node, reader); }
+static void node_open(unsigned node, uint64_t flags, struct input_reader* reader) { (void)flags; sound_open(node, reader, false); }
 static void node_close(unsigned node, uint64_t flags, struct input_reader* reader) { (void)flags; sound_close(node, reader); }
 static uint32_t node_ready(unsigned node, const struct input_reader* reader) { return sound_ready(node, reader); }
 static void* node_source(unsigned node, const struct input_reader* reader) { (void)reader; return sound_source(node); }

@@ -31,6 +31,7 @@ static const char* const globals[] = {
     "sysvipc/", "sysvipc/shm", "sysvipc/sem", "sysvipc/msg", "sys/kernel/sem", "sys/kernel/msgmax", "sys/kernel/msgmnb",   /* sysvipc.c */
     "sys/kernel/msgmni", "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced",
     "interrupts", "timer_list", "cgroups",                                                     /* tick.c: interrupt counts, tickless idle state */
+    "pressure/", "pressure/memory", "pressure/cpu", "pressure/io",   /* PSI: no stall accounting (all zero); triggers are accepted and never fire (Android lmkd) */
 };
 unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
@@ -95,6 +96,7 @@ uint32_t procext_mode(bool task, unsigned index) {
         if (!strcmp(n, "sys/kernel/seccomp/actions_logged") || !strcmp(n, "sys/kernel/kptr_restrict") ||
             !strcmp(n, "sys/kernel/dmesg_restrict") || !strcmp(n, "sys/kernel/randomize_va_space")) return 0100644;
         if (!strcmp(n, "kallsyms")) return native_get_kptr_restrict() >= 2 ? 0100400 : 0100444;   /* kptr_restrict=2: root only */
+        if (!strncmp(n, "pressure/", 9)) return 0100666;
     }
     return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : 0100444;
 }
@@ -124,6 +126,12 @@ int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
         else if (!strcmp(globals[index], "sys/kernel/dmesg_restrict")) { if (v > 1) return -22; native_set_dmesg_restrict(v); }
         else { if (v > 2) return -22; native_set_randomize(v); }
         return (int64_t)count;
+    }
+    if (index < GLOBALS && !strncmp(globals[index], "pressure/", 9)) {   /* a PSI trigger "some|full <stall us> <window us>" */
+        char value[64]; if (!count || count >= sizeof(value)) return -22;
+        if (!accessible(address, count, false)) return -14;
+        copy_from_user(value, (void*)address, count); value[count] = 0;
+        return strncmp(value, "some ", 5) && strncmp(value, "full ", 5) ? -22 : (int64_t)count;
     }
     if (!vm_sysctl(index)) return -13;
     if (!count) return 0;
@@ -218,7 +226,9 @@ static void mountinfo(struct output* out) { mount_table(out, true); }
 static uint8_t boot_id[16]; static bool boot_id_ready;
 static void global_file(struct output* out, unsigned index) {
     const char* name = globals[index];
-    if (!strcmp(name, "cgroups")) {
+    if (!strncmp(name, "pressure/", 9)) {
+        text(out, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
+    } else if (!strcmp(name, "cgroups")) {
         text(out, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ndevices\t1\t"); decimal(out, cg_total()); text(out, "\t1\n");
     } else if (!strcmp(name, "stat")) {
         uint64_t busy[MAX_CPUS] = {0}, uptime = native_clock_ns(), total_busy = 0, total_idle = 0; unsigned running = 0, count = 0;
@@ -362,7 +372,9 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         decimal(out, info.cpu_ns / 10000000); text(out, " 0 "); decimal(out, info.child_cpu_ns / 10000000); text(out, " 0 ");
         signed_decimal(out, 20 + info.nice); text(out, " "); signed_decimal(out, info.nice); text(out, " "); decimal(out, info.threads);
         text(out, " 0 "); decimal(out, info.start_ns / 10000000); text(out, " "); decimal(out, size); text(out, " "); decimal(out, resident);
-        text(out, " 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 "); decimal(out, info.processor);
+        /* startcode endcode startstack: bionic's pthread_getattr_np (ART) finds the main thread's stack as the
+         * /proc/self/maps range that contains startstack; the argument strings lie in that mapping */
+        text(out, " 18446744073709551615 0 0 "); decimal(out, range[0]); text(out, " 0 0 0 0 0 0 0 0 0 17 "); decimal(out, info.processor);
         text(out, " 0 0 0 0 0 0 0 0 "); decimal(out, range[0]); text(out, " "); decimal(out, range[1]); text(out, " ");
         decimal(out, range[2]); text(out, " "); decimal(out, range[3]); text(out, " 0\n");
         break;

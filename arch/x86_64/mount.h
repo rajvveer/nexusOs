@@ -85,8 +85,11 @@ struct mount_ops {
 #define MOUNT_F_ALLOW_OTHER 2u           /* FUSE: users other than the mounter may enter */
 struct mount {
     unsigned id, parent, namespace_id;
-    char path[FAT32_PATH_MAX];         /* canonical absolute mount point */
     unsigned path_length;
+    struct mount* next;                /* every mount (list order: parents first, later mounts on a point win) */
+    struct mount* view_next;           /* the next mount of the same namespace (mount.c view_first/view_last) */
+    bool detached, dead, created_dir, propagation_shared;   /* (the lookup's fields share the first cache line) */
+    char path[FAT32_PATH_MAX];         /* canonical absolute mount point */
     char root_name[256];               /* last component of the mount point: the root entry's name */
     char type[32], source[160], options[256];
     uint64_t flags;                    /* MS_* */
@@ -98,9 +101,8 @@ struct mount {
     uint64_t dev_number;               /* st_dev, Linux encoding */
     uint32_t owner;                    /* user mounts: the mounting uid (may unmount); ~0: none */
     unsigned fsflags;                  /* MOUNT_F_*: FUSE access policy */
-    bool detached, dead, created_dir, propagation_shared;
+    bool bind;                         /* made by mount(MS_BIND) (or copied from one): source is its directory */
     bool frozen;                       /* its device is a suspended dm device: operations wait at entry (dm.c) */
-    struct mount* next;
 };
 void mount_freeze_device(struct block_device* dev, bool freeze);   /* dm suspend/resume: mounts on dev wait / go on */
 /* Lookup helpers for the kernel's policy code (kernel.c hunks). */
@@ -119,6 +121,7 @@ extern const struct mount_ops ext4_mount_ops;       /* ext4_mount.c: type "ext4"
 void ext4_mount_poll(void);                         /* its periodic journal commit (mnt_commit_poll) */
 void mount_device_removed(struct block_device* dev); /* block layer: the device left (mounts go dead) */
 unsigned mount_count(void);
+void mount_reap(void);   /* reap mounts of dead mount namespaces now */
 extern const struct mount_ops vfat_mount_ops, exfat_mount_ops, iso9660_mount_ops, fuse_mount_ops, fuseblk_mount_ops;
 /* Shared helpers for the drivers. */
 void mount_fill_times(fat32_file_t* file, int64_t atime, int64_t mtime, int64_t ctime);

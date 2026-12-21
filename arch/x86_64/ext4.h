@@ -51,6 +51,12 @@ const struct block_partition* ext4_dev_partition(void); /* the mounted volume (s
 struct ext4_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; };
 int  ext4_setattr(fat32_file_t* file, const struct ext4_attr* attr);
 
+/* Extended attributes by full name ("user.x", "trusted.x", "security.x"; others EOPNOTSUPP). get: value length, or
+ * -ERANGE if size (non-zero) is too small; list: total length of the NUL-separated names (written only if they fit);
+ * set: value NULL removes, flags 1 XATTR_CREATE / 2 XATTR_REPLACE. */
+int  ext4_xattr_get(fat32_file_t* file, const char* name, void* value, uint32_t size);
+int  ext4_xattr_list(fat32_file_t* file, char* list, uint32_t size, bool trusted);
+int  ext4_xattr_set(fat32_file_t* file, const char* name, const void* value, uint32_t size, int flags);
 struct ext4_volume { uint64_t block_size, blocks, free_blocks, files, free_files; uint32_t fsid[2]; };
 int  ext4_statfs(struct ext4_volume* volume);
 int  ext4_sync(void);                     /* commit the running transaction: journal + device flush */

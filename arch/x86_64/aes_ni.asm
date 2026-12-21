@@ -22,21 +22,25 @@ global aesni_xts8
 global aesni_cbc_encrypt
 global aesni_cbc_decrypt8
 
-FRAME equ 128 + 256 + 8              ; scratch (8 tweaks), 16 saved registers, alignment
+FRAME equ 128 + 256 + 8              ; scratch (8 tweaks), a slot per XMM register, alignment
 
-%macro SAVE_XMM 0
+; The XMM registers each routine writes: exactly these are saved on entry and restored (overwritten) on return.
+%define XMM_ECB1 0, 9
+%define XMM_XTS8 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15
+%define XMM_CBC_ENCRYPT 0, 1, 9
+%define XMM_CBC_DECRYPT8 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+
+%macro SAVE_XMM 1-*
     sub rsp, FRAME
-%assign i 0
-%rep 16
-    movdqu [rsp + 128 + 16*i], xmm %+ i
-%assign i i+1
+%rep %0
+    movdqu [rsp + 128 + 16*%1], xmm%1
+%rotate 1
 %endrep
 %endmacro
-%macro RESTORE_XMM 0
-%assign i 0
-%rep 16
-    movdqu xmm %+ i, [rsp + 128 + 16*i]
-%assign i i+1
+%macro RESTORE_XMM 1-*
+%rep %0
+    movdqu xmm%1, [rsp + 128 + 16*%1]
+%rotate 1
 %endrep
     add rsp, FRAME
 %endmacro
@@ -106,7 +110,7 @@ FRAME equ 128 + 256 + 8              ; scratch (8 tweaks), 16 saved registers, a
 
 ; void aesni_ecb1(const uint8_t* keys, unsigned rounds, uint8_t* block, int decrypt)
 aesni_ecb1:
-    SAVE_XMM
+    SAVE_XMM XMM_ECB1
     movdqu xmm0, [rdx]
     test ecx, ecx
     jnz .decrypt
@@ -116,13 +120,13 @@ aesni_ecb1:
     ROUNDS1 aesdec, aesdeclast
 .out:
     movdqu [rdx], xmm0
-    RESTORE_XMM
+    RESTORE_XMM XMM_ECB1
     ret
 
 ; void aesni_xts8(const uint8_t* keys, unsigned rounds, uint8_t* data, uint64_t blocks, uint8_t* tweak, int decrypt)
 ; tweak: the encrypted IV on entry, T * alpha^blocks on return (IEEE 1619 chains it through a data unit).
 aesni_xts8:
-    SAVE_XMM
+    SAVE_XMM XMM_XTS8
     movdqu xmm8, [r8]
     movdqa xmm15, [gf128mul_mask]
 .eight:
@@ -174,13 +178,13 @@ aesni_xts8:
 .done:
     movdqu [r8], xmm8
     WIPE_SCRATCH
-    RESTORE_XMM
+    RESTORE_XMM XMM_XTS8
     ret
 
 ; void aesni_cbc_encrypt(const uint8_t* keys, unsigned rounds, uint8_t* data, uint64_t blocks, uint8_t* iv)
 ; iv: in, and the last ciphertext block (the chaining value) on return
 aesni_cbc_encrypt:
-    SAVE_XMM
+    SAVE_XMM XMM_CBC_ENCRYPT
     movdqu xmm1, [r8]
 .block:
     test rcx, rcx
@@ -195,12 +199,12 @@ aesni_cbc_encrypt:
     jmp .block
 .done:
     movdqu [r8], xmm1
-    RESTORE_XMM
+    RESTORE_XMM XMM_CBC_ENCRYPT
     ret
 
 ; void aesni_cbc_decrypt8(const uint8_t* dec_keys, unsigned rounds, uint8_t* data, uint64_t blocks, uint8_t* iv)
 aesni_cbc_decrypt8:
-    SAVE_XMM
+    SAVE_XMM XMM_CBC_DECRYPT8
     movdqu xmm8, [r8]                 ; the previous ciphertext block
 .eight:
     cmp rcx, 8
@@ -241,5 +245,5 @@ aesni_cbc_decrypt8:
     jmp .tail
 .done:
     movdqu [r8], xmm8
-    RESTORE_XMM
+    RESTORE_XMM XMM_CBC_DECRYPT8
     ret

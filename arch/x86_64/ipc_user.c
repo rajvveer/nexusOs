@@ -3,7 +3,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <fcntl.h>
+#include <time.h>
 #include <signal.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -18,6 +20,56 @@ static int send_descriptor(int socket, int fd, const char* text) {
     c->cmsg_len = CMSG_LEN(sizeof(int)); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
     memcpy(CMSG_DATA(c), &fd, sizeof(fd));
     return sendmsg(socket, &message, MSG_NOSIGNAL);
+}
+static long elapsed_ms(const struct timespec* start) {
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start->tv_sec) * 1000L + (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+/* SO_RCVTIMEO/SO_SNDTIMEO and recv flags as Android's services use them (logd, lmkd, init's property socket):
+ * a bounded wait ends in EAGAIN, bad timevals are EDOM/EINVAL, flags other than MSG_OOB are accepted */
+static int timeouts(void) {
+    int pair[2]; char bytes[8];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 40;
+    struct timeval value = {0, 200000}, back = {7, 7}; socklen_t size = sizeof(back);
+    if (getsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &back, &size) || size != sizeof(back) || back.tv_sec || back.tv_usec) return 41;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value))) return 42;
+    size = sizeof(back);
+    if (getsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &back, &size) || back.tv_sec != 0 || back.tv_usec != 200000) return 43;
+    struct timeval send_value = {3, 500000};
+    if (setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &send_value, sizeof(send_value))) return 44;
+    size = sizeof(back);
+    if (getsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &back, &size) || back.tv_sec != 3 || back.tv_usec != 500000) return 45;
+    struct timeval bad = {0, 1000000};
+    if (setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &bad, sizeof(bad)) != -1 || errno != EDOM) return 46;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &value, 8) != -1 || errno != EINVAL) return 47;
+    struct timespec start; clock_gettime(CLOCK_MONOTONIC, &start);
+    if (recv(pair[0], bytes, sizeof(bytes), 0) != -1 || errno != EAGAIN) return 48;
+    long waited = elapsed_ms(&start);
+    if (waited < 150 || waited > 5000) { printf("[64] IPC TIMEOUT waited %ld ms\n", waited); return 49; }
+    /* a queued byte is still returned at once: the timeout bounds only an empty wait */
+    if (send(pair[1], "q", 1, MSG_NOSIGNAL) != 1 || recv(pair[0], bytes, sizeof(bytes), 0) != 1 || bytes[0] != 'q') return 50;
+    if (send(pair[1], "fl", 2, MSG_NOSIGNAL) != 2 ||
+        recv(pair[0], bytes, sizeof(bytes), MSG_CMSG_CLOEXEC | MSG_NOSIGNAL | MSG_DONTROUTE) != 2 || memcmp(bytes, "fl", 2)) return 51;
+    if (recv(pair[0], bytes, sizeof(bytes), MSG_OOB) != -1 || errno != EOPNOTSUPP) return 52;
+    if (close(pair[0]) || close(pair[1])) return 53;
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return 54;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value))) return 55;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    if (recv(pair[0], bytes, sizeof(bytes), 0) != -1 || errno != EAGAIN || elapsed_ms(&start) < 150) return 56;
+    if (recv(pair[0], bytes, sizeof(bytes), MSG_OOB) != -1 || errno != EOPNOTSUPP) return 57;
+    if (send(pair[1], "dg", 2, 0) != 2 || recv(pair[0], bytes, sizeof(bytes), MSG_CMSG_CLOEXEC | MSG_NOSIGNAL) != 2) return 58;
+    if (close(pair[0]) || close(pair[1])) return 59;
+    /* accept() on a listener is bounded by its SO_RCVTIMEO too */
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    memcpy(address.sun_path, "\0nexus-ipc-timeout", 18);
+    socklen_t length = (socklen_t)(sizeof(address.sun_family) + 18);
+    if (listener < 0 || bind(listener, (struct sockaddr*)&address, length) || listen(listener, 1)) return 60;
+    if (setsockopt(listener, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value))) return 61;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    if (accept(listener, 0, 0) != -1 || errno != EAGAIN || elapsed_ms(&start) < 150) return 62;
+    if (close(listener)) return 63;
+    return 0;
 }
 int main(void) {
     int pair[2], yes = 1;
@@ -88,6 +140,7 @@ int main(void) {
         if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) return 27;
         if (send_descriptor(pair[0], pair[1], "cycle") != 5 || close(pair[1]) || close(pair[0])) return 28;
     }
-    puts("[64] IPC ALL PASSED: records/streams, credentials, rights, shared offsets, dup/fcntl, EOF and cycle cleanup");
+    int timeout_status = timeouts(); if (timeout_status) return timeout_status;
+    puts("[64] IPC ALL PASSED: records/streams, credentials, rights, shared offsets, dup/fcntl, EOF, cycle cleanup and timeouts");
     return 0;
 }

@@ -48,6 +48,12 @@ static struct nl_builder* builder(struct nl_builder** slot) {
     if (!*slot) *slot = (void*)arena_alloc(sizeof(struct nl_builder));   /* kept: one for replies, one for events */
     return *slot;                                                         /* (nl_begin resets it) */
 }
+/* The kept builders, as the network stack's other kept memory (native_network_background_pages): a session that is
+ * first to ask for nl80211 (Android's wificond) does not leave them as a leak in run_image's page balance. */
+uint64_t nl80211_background_pages(void) {
+    uint64_t pages = (sizeof(struct nl_builder) + 4095) / 4096;
+    return (reply_b ? pages : 0) + (event_b ? pages : 0);
+}
 static void genl_hdr(struct nl_builder* b, uint16_t family, uint8_t cmd, uint8_t version, uint16_t flags, uint32_t seq, uint32_t portid) {
     nl_begin(b, family, flags, seq, portid);
     uint8_t g[4] = {cmd, version, 0, 0}; nl_put(b, g, 4);

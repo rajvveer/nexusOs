@@ -20,7 +20,7 @@ void pid_namespace_release(struct pid_namespace* space) {
         if (!space->references) panic("unowned PID namespace");
         if (--space->references) return;
         struct pid_namespace* parent = space->parent;
-        namespace_release(space->owner); page_free((uint64_t)space); space = parent;
+        proc_view_forget(space); namespace_release(space->owner); page_free((uint64_t)space); space = parent;
     }
 }
 struct pid_namespace* pid_namespace_create(struct pid_namespace* parent, struct credentials* owner, int* error) {

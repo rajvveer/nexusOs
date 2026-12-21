@@ -1494,6 +1494,10 @@ int nfnl_request(struct netlink_socket* nl, const struct nlmsghdr* rq, const uin
         return 0;   /* an ACK ends the transaction (nft waits for it) */
     }
     uint8_t subsys = (uint8_t)(type >> 8), msg = (uint8_t)(type & 0xFF);
+    /* nfnetlink_log (NFNL_SUBSYS_ULOG = 4): its configuration (bind/unbind a family, a group, copy mode, flags) is
+     * accepted, and no rule ever sends a packet to a log group, so listeners just stay idle. Android's netd needs
+     * this (NFLogListener: cfgCmdPfUnbind, then the wakeup and strict mode groups) or it exits. */
+    if (subsys == 4 && msg == 1) return 0;   /* NFULNL_MSG_CONFIG */
     if (subsys != NFNL_SUBSYS_NFTABLES) return -22;
     struct nfgenmsg g; const uint8_t* attrs; unsigned attr_len;
     if (!parse_nfgen(payload, length, &g, &attrs, &attr_len)) return -22;

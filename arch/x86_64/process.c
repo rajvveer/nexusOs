@@ -34,6 +34,7 @@ struct process {
     uint32_t ptracer; bool ptracer_any;        /* Yama PR_SET_PTRACER: the pid (or any) allowed to ptrace this process */
     uint32_t ns_slot[2];                        /* network / IPC namespace (namespaces.c slots; 0 = initial) */
     uint8_t exit_signal;                        /* clone/clone3 exit_signal to the parent (SIGCHLD after reparenting) */
+    bool net_shadow;                            /* PR_NEXUS_NET_SHADOW: network configuration changes take no effect (netlink.c) */
 };
 struct task {
     struct task* next;
@@ -109,6 +110,10 @@ int native_yama_scope(void) { return yama_ptrace_scope; }
 #define loaded_fs (cpu_self()->loaded_fs)
 #define loaded_gs (cpu_self()->loaded_gs)
 uint64_t task_net_namespace(void) { return current ? current->process->ns_slot[NSOBJ_NET] : 0; }
+bool task_net_shadow(void) { return current && current->process->net_shadow; }
+void netlink_shadow_reset(void);
+/* A new shadow (the Android container starting) begins from the host's addresses. */
+void task_set_net_shadow(void) { if (current && !current->process->net_shadow) { current->process->net_shadow = true; netlink_shadow_reset(); } }
 uint32_t* task_nsobj_slot(unsigned kind) { return current ? &current->process->ns_slot[kind] : NULL; }
 int task_set_children_namespace(struct pid_namespace* space) {   /* setns(CLONE_NEWPID) */
     if (!current || !space) return -22;
@@ -308,6 +313,45 @@ bool task_inspect_allowed(uint32_t tid) {
     return t && t->state != ZOMBIE && ((current && current->process == t->process) ||
            (credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) && (!current || landlock_ptrace_allowed(current->pid, tid))));
 }
+/* process_vm_readv (310) / process_vm_writev (311): rdi pid, rsi local iovecs, rdx their count, r10 remote iovecs,
+ * r8 their count, r9 flags (0). The caller's own process always; another one under the ptrace attach rules
+ * (PTRACE_MODE_ATTACH_REALCREDS, Yama). Remote pages are faulted in as for /proc/PID/mem; the copy stops at the first
+ * remote byte that cannot be reached, and EFAULT only when nothing was copied (ART's SafeCopy and crash_dump read
+ * memory that way, ART to tell a managed frame from garbage in its SIGSEGV handler). */
+static bool yama_attach_allowed(struct task* tracer, struct task* tracee);
+int64_t task_process_vm(struct registers* r, bool write) {
+    if (!current) return -38;
+    if (r->r9) return -22;
+    uint64_t local_count = r->rdx, remote_count = r->r8;
+    if (local_count > 1024 || remote_count > 1024) return -22;
+    if (!local_count || !remote_count) return 0;
+    if (!accessible(r->rsi, local_count * 16, false) || !accessible(r->r10, remote_count * 16, false)) return -14;
+    struct task* t = (int32_t)r->rdi > 0 ? find(task_internal_pid((uint32_t)r->rdi)) : NULL;
+    if (!t || t->state == ZOMBIE || !t->space) return -3;
+    if (t->process != current->process) {
+        if (!credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) || !yama_attach_allowed(current, t) ||
+            !landlock_ptrace_allowed(current->pid, t->pid)) return -1;
+    }
+    uint8_t* bounce = (uint8_t*)page_alloc(); if (!bounce) return -12;   /* remote faults may sleep: no shared buffer */
+    uint64_t total = 0, li = 0, ri = 0, lo = 0, ro = 0; bool stop = false;
+    uint64_t local[2], remote[2];
+    copy_from_user(local, (const void*)r->rsi, 16); copy_from_user(remote, (const void*)r->r10, 16);
+    while (!stop) {
+        while (lo == local[1]) { if (++li == local_count) { stop = true; break; } copy_from_user(local, (const void*)(r->rsi + li * 16), 16); lo = 0; }
+        while (!stop && ro == remote[1]) { if (++ri == remote_count) { stop = true; break; } copy_from_user(remote, (const void*)(r->r10 + ri * 16), 16); ro = 0; }
+        if (stop) break;
+        uint64_t part = local[1] - lo; if (part > remote[1] - ro) part = remote[1] - ro; if (part > 4096) part = 4096;
+        if (!accessible(local[0] + lo, part, !write)) { if (!total) total = (uint64_t)-14; break; }
+        int64_t done;
+        if (write) { copy_from_user(bounce, (const void*)(local[0] + lo), part); done = space_access(t->space, remote[0] + ro, bounce, part, true); }
+        else { done = space_access(t->space, remote[0] + ro, bounce, part, false); if (done > 0) copy_to_user((void*)(local[0] + lo), bounce, (uint64_t)done); }
+        if (done <= 0) { if (!total) total = (uint64_t)-14; break; }
+        total += (uint64_t)done; lo += (uint64_t)done; ro += (uint64_t)done;
+        if ((uint64_t)done < part) break;
+    }
+    page_free((uint64_t)bounce);
+    return (int64_t)total;
+}
 uint32_t task_next_id(uint32_t group, uint32_t after) {
     uint32_t next = 0;
     if (group) {
@@ -350,7 +394,7 @@ static struct process* process_new(struct pid_identity* identity, struct process
     p->parent = parent ? parent->pid : 0; p->group = p->group_id->numbers[0]; p->session = p->session_id->numbers[0];
     p->terminal = parent && !init ? parent->terminal : NULL;
     for (unsigned kind = 0; kind < 2; kind++) { p->ns_slot[kind] = parent ? parent->ns_slot[kind] : 0; nsobj_retain(kind, p->ns_slot[kind]); }
-    p->exit_signal = 17;
+    p->exit_signal = 17; p->net_shadow = parent && parent->net_shadow;   /* inherited, never cleared */
     p->next = processes; processes = p; return p;
 }
 static void process_reap(struct process* p) {
@@ -470,6 +514,20 @@ int task_wait_channel(void* channel) {
     sched_lock(); wait_unlink(current); current->channel = NULL; sched_unlock();
     if (!current->io_free) block_io_barrier();   /* what follows may be filesystem code: not inside another task's disk wait */
     return task_exiting() || signals_interrupt_pending() ? -4 : 0;
+}
+/* Before a sleep for something another running task is about to do (the other end of a pipe in mid-stream): wait a
+ * few microseconds with the big lock free, watching `*word`. The caller then decides again, under the lock (a
+ * decision made here could miss the other side's wake-up). A sleep costs this side a switch and the other side a
+ * wake-up IPI - tens of microseconds in a virtual machine - while the next chunk of a stream is one system call
+ * away. After the wait the same rules as after task_wait_channel. */
+void task_wait_briefly(const volatile unsigned* word, unsigned seen) {
+    if (cpu_count < 2 || !current || task_exiting() || signals_interrupt_pending()) return;
+    kernel_lock_release();
+    uint64_t end = native_clock_ns() + 5000ULL;
+    while (__atomic_load_n(word, __ATOMIC_RELAXED) == seen && native_clock_ns() < end)
+        __asm__ volatile("sti; pause; cli" ::: "memory");   /* interrupts open, as in the lock's own spin */
+    kernel_lock_acquire();
+    if (!current->io_free) block_io_barrier();
 }
 /* A killable sleep (Linux TASK_KILLABLE): only exit or a fatal signal ends it, other signals leave it waiting. */
 bool signals_fatal_pending(void);
@@ -1155,6 +1213,28 @@ static int futex_wake(uint64_t address, bool private, int count, uint32_t mask) 
     sched_lock(); int woke = futex_wake_key(&key, count, mask); sched_unlock();
     return woke;
 }
+/* FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4): wake up to rdx waiters of rdi, move up to r10 more to the futex at r8.
+ * CMP_REQUEUE first checks *rdi == r9 (else EAGAIN). Returns woken + moved, as Linux does. A moved waiter keeps its
+ * channel (&t->futex), so only its futex key and bucket change. */
+static int futex_requeue(struct registers* r, unsigned operation, bool private) {
+    int32_t wake = (int32_t)r->rdx, requeue = (int32_t)r->r10;
+    if (wake < 0 || requeue < 0) return -22;
+    struct futex_key from, to;
+    int error = memory_futex_key(r->rdi, private, &from); if (error) return error;
+    error = memory_futex_key(r->r8, private, &to); if (error) return error;
+    sched_lock();
+    if (operation == 4 && uget32(r->rdi) != (uint32_t)r->r9) { sched_unlock(); return -11; }
+    int woke = 0, moved = 0;
+    for (struct task *t = futex_buckets[futex_hash(&from)], *next; t && (woke < wake || moved < requeue); t = next) {
+        next = t->fx_next;
+        if (!(t->state == WAITING && t->futex_waiting && t->futex.kind == from.kind &&
+              t->futex.domain == from.domain && t->futex.word == from.word)) continue;
+        if (woke < wake) { t->futex_waiting = false; task_ready(t); woke++; continue; }
+        futex_unlink(t); t->futex = to; futex_link(t); moved++;
+    }
+    sched_unlock();
+    return woke + moved;
+}
 /* Private FUTEX_WAIT/WAKE(_BITSET) without the big lock. Returns FUTEX_SLOW for the locked path:
  * shared futexes, timeouts, a word not mapped yet, a possibly pending signal, odd arguments. */
 static int64_t task_futex_fast(struct registers* r) {
@@ -1201,6 +1281,7 @@ int64_t task_futex(struct registers* r) {
     uint32_t mask = operation == 9 || operation == 10 ? (uint32_t)r->r9 : 0xFFFFFFFFU;
     if (!mask) return -22;
     if (operation == 1 || operation == 10) return futex_wake(r->rdi, private, (int32_t)r->rdx, mask);
+    if (operation == 3 || operation == 4) return futex_requeue(r, operation, private);
     if (operation != 0 && operation != 9) return -38;
     if (!current) return -38;
     struct futex_key key; int error = memory_futex_key(r->rdi, private, &key); if (error) return error;

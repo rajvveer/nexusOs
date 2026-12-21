@@ -9,7 +9,8 @@
  * together.
  *
  * Limits, on purpose: ONE ext4 volume beside the root at a time (a second mount fails with EBUSY: there is one
- * extra instance), no extended attributes (as on the ext4 root), no user mounts (CAP_SYS_ADMIN or /etc/fstab).
+ * extra instance), no user mounts (CAP_SYS_ADMIN or /etc/fstab). Extended attributes as on the ext4 root (the
+ * Android disk's /data needs user.* and POSIX ACLs).
  * The instance's cache (32 MiB with 1.5 GiB of RAM or more) is allocated at the first mount and kept; each mount
  * starts from a fully reset state, so unmounting and mounting again - also another volume, also after a failed mount
  * or a volume that went read-only on an error - is safe.
@@ -228,12 +229,23 @@ static int x4m_fallocate(struct mount* m, fat32_file_t* file, unsigned mode, uin
     if (error == -E_NOSPC && x4m_reclaim()) error = ext4_fallocate(file, mode, offset, length);
     return error;
 }
+/* extended attributes (ext4.c: user., trusted., security., POSIX ACLs) - vfs.c do_xattr checks the caller first.
+ * op: 0 get, 1 set, 2 list (flags != 0: trusted.* listed too), 3 remove (mount.c mnt_file_xattr) */
+static int64_t x4m_xattr(struct mount* m, fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags) {
+    if (!x4m_is(m)) return -E_IO;
+    uint32_t room = size > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)size;
+    if (op == 0) return ext4_xattr_get(file, name, value, room);
+    if (op == 1) return ext4_xattr_set(file, name, value, room, (int)flags);
+    if (op == 2) return ext4_xattr_list(file, value, room, flags != 0);
+    if (op == 3) return ext4_xattr_set(file, name, NULL, 0, 0);
+    return -E_INVAL;
+}
 const struct mount_ops ext4_mount_ops = {
     .name = "ext4", .flags = MOUNT_NEEDS_BLOCK | MOUNT_POSIX,
     .mount = x4m_mount, .unmount = x4m_unmount, .sync = x4m_sync, .statfs = x4m_statfs, .remount = x4m_remount,
     .lookup = x4m_lookup, .refresh = x4m_refresh, .read = x4m_read, .write = x4m_write, .truncate = x4m_truncate, .readdir = x4m_readdir,
     .create = x4m_create, .unlink = x4m_unlink, .release = x4m_release, .rename = x4m_rename, .link = x4m_link, .setattr = x4m_setattr,
-    .fsync = x4m_fsync, .fallocate = x4m_fallocate, .max_file_size = EXT4_MAX_FILE_SIZE,
+    .fsync = x4m_fsync, .fallocate = x4m_fallocate, .xattr = x4m_xattr, .max_file_size = EXT4_MAX_FILE_SIZE,
 };
 /* mount.c mnt_commit_poll: the periodic commit (5 s) and checkpoint (30 s idle) of this instance, as the root's */
 void ext4_mount_poll(void) {

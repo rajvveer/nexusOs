@@ -271,6 +271,7 @@ static void apply6(struct netdev* d, const char* name, struct ipv6_conf* c) {
 }
 int64_t netproc_write(unsigned id, uint64_t address, uint64_t count) {
     if (!netlink_admin()) return -1;
+    if (task_net_shadow()) return count > 240 ? -22 : !accessible(address, count, false) ? -14 : (int64_t)count;   /* network shadow: not applied */
     if (!count) return 0;
     if (count > 240) return -22;
     if (!accessible(address, count, false)) return -14;

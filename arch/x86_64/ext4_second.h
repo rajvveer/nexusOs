@@ -38,6 +38,9 @@
 #define ext4_release ext4b_release
 #define ext4_rename ext4b_rename
 #define ext4_seek_data ext4b_seek_data
+#define ext4_xattr_get ext4b_xattr_get
+#define ext4_xattr_list ext4b_xattr_list
+#define ext4_xattr_set ext4b_xattr_set
 #define ext4_setattr ext4b_setattr
 #define ext4_statfs ext4b_statfs
 #define ext4_sync ext4b_sync
