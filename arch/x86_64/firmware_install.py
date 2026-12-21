@@ -6,7 +6,7 @@ Every file is checked against the lock (size + SHA-256) before anything is writt
 arch/x86_64/firmware/ by default, or files fetched from the pinned linux-firmware URLs into CACHE (--download).
 The files land in usr/lib/firmware/<name> (Debian's merged /usr; the kernel looks in /lib/firmware first, then
 /usr/lib/firmware), with their licence files in usr/share/doc/nexus-firmware/. FAT32 disks are written with
-userland/fatput.py, ext4 roots with userland/ext4put.py (detected from the partition table). --check only verifies.
+the Rust fatput installer, ext4 roots with userland/ext4put.py (detected from the partition table). --check only verifies.
 --mt7922 additionally installs the three pinned RZ616 files and LICENCE.mediatek supplied in DIR.
 The files may be flat or in linux-firmware layout (mediatek/ and LICENSES/). No automatic RZ616 download.
 --gpu-packages reads firmware-amd-graphics.deb and firmware-nvidia-graphics.deb from DIR.
@@ -161,7 +161,8 @@ def main(argv):
     if ext4_root(disk):
         command = [sys.executable, '-I', str(ROOT / 'userland/ext4put.py'), str(disk), '--mode', '644']
     else:
-        command = [sys.executable, '-I', str(ROOT / 'userland/fatput.py'), str(disk)]
+        command = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+                   str(ROOT / 'userland/native/Cargo.toml'), '--bin', 'fatput', '--', str(disk)]
     # Feed the image writer the verified bytes even if the input directory changes.
     with tempfile.TemporaryDirectory(prefix='nexus-fw-') as staging:
         for index, (data, target) in enumerate(items):

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-fatput.py -- add/replace files in the FAT32 volume of an EXISTING NexusOS disk.img
+fatput.py -- compatibility API for scripts that import the FAT32 image tools
 (Phase 57 "apps").
 
-    python -I fatput.py <disk.img> ls [path]
-    python -I fatput.py <disk.img> mkdir <dir> [<dir> ...]
-    python -I fatput.py <disk.img> put <host_file> <fat_path> [put <host_file> <fat_path> ...]
-    python -I fatput.py <disk.img> rm <fat_path>
-    python -I fatput.py <disk.img> rmdir <fat_dir>        (empty directories only)
+    fatput <disk.img> ls [path]
+    fatput <disk.img> mkdir <dir> [<dir> ...]
+    fatput <disk.img> put <host_file> <fat_path> [put <host_file> <fat_path> ...]
+    fatput <disk.img> rm <fat_path>
+    fatput <disk.img> rmdir <fat_dir>        (empty directories only)
 
 Legacy FAT occupies LBA 0..20479. Expanded images use an MBR FAT32 partition
 at or beyond LBA 32768. All I/O is bounded to the selected volume; the fixed NPFS
@@ -17,7 +17,7 @@ An empty legacy FAT window can be initialized, but corrupt nonempty volumes are
 never reformatted. VFAT long UTF-8 names are supported; parent directories are
 created on demand. Files are copied in bounded chunks.
 """
-import os, struct, sys, time, shutil, tempfile, hashlib
+import os, struct, sys, time, subprocess
 
 # Only load a library explicitly selected by the build host.
 _native = None
@@ -93,7 +93,7 @@ class Fat32:
         self.next_free = 2
 
     def gpt_volume(self):
-        """GPT disks (userland/gptwrap.py): the first NexusOS-root or basic-data partition."""
+        """GPT disks (gptwrap): the first NexusOS-root or basic-data partition."""
         for sector in (512, 4096):
             self.f.seek(sector); h = self.f.read(92)
             if h[:8] != b'EFI PART': continue
@@ -551,59 +551,36 @@ class Fat32:
                 self.f.close()
 
 
-def edit(argv):
+def _run(argv, *, in_place):
+    """Forward legacy command lists to Rust without the Windows argv size limit."""
     if len(argv) < 3:
-        print(__doc__); return 1
-    fs = Fat32(argv[1], create=argv[2] != 'ls')
-    try:
-        i = 2
-        while i < len(argv):
-            cmd = argv[i]
-            if cmd == 'ls':
-                fs.ls(argv[i + 1] if i + 1 < len(argv) else ''); i += 2
-            elif cmd == 'mkdir':
-                fs.mkdir(argv[i + 1]); i += 2
-            elif cmd == 'put':
-                fs.put(argv[i + 1], argv[i + 2]); i += 3
-            elif cmd == 'rm':
-                fs.rm(argv[i + 1]); i += 2
-            elif cmd == 'rmdir':
-                fs.rmdir(argv[i + 1]); i += 2
-            else:
-                raise SystemExit("unknown command %s" % cmd)
-    finally:
-        fs.close()
-    free = fs.free_clusters()
-    print("[fatput] done: %d of %d clusters free (%d KiB)" % (free, fs.nclusters, free * fs.cl_bytes // 1024))
+        print(__doc__)
+        return 1
+    manifest = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'native', 'Cargo.toml')
+    cmd = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+           manifest, '--bin', 'fatput', '--']
+    if in_place:
+        cmd.append('--in-place')
+    cmd.extend([os.path.abspath(argv[1]), '--commands0'])
+    commands = [os.fsdecode(arg) for arg in argv[2:]]
+    if any('\0' in arg for arg in commands):
+        raise ValueError('NUL in FAT command')
+    data = ('\0'.join(commands) + '\0').encode('utf-8')
+    result = subprocess.run(cmd, input=data, stderr=subprocess.PIPE)
+    if result.returncode == 2:
+        raise SystemExit(result.stderr.decode('utf-8', 'replace').strip())
+    if result.returncode == 1:
+        raise ValueError(result.stderr.decode('utf-8', 'replace').strip())
+    result.check_returncode()
     return 0
 
 
+def edit(argv):
+    return _run(argv, in_place=True)
+
+
 def main(argv):
-    if len(argv) < 3:
-        print(__doc__); return 1
-    if argv[2] == 'ls':
-        return edit(argv)
-    disk = os.path.abspath(argv[1])
-    with open(disk, 'rb') as f:
-        original = hashlib.file_digest(f, 'sha256').digest()
-        f.seek(0); gpt = is_gpt(f.read(SECTOR))  # GPT disks have no legacy NPFS window to preserve
-        f.seek(LIMIT); tail = hashlib.sha256(f.read(DATA_LBA * SECTOR - LIMIT)).digest()
-    fd, temp = tempfile.mkstemp(prefix='.fatput-', suffix='.img', dir=os.path.dirname(disk))
-    os.close(fd)
-    try:
-        shutil.copyfile(disk, temp)
-        edit([argv[0], temp, *argv[2:]])
-        with open(temp, 'rb') as f:
-            f.seek(LIMIT)
-            if not gpt and hashlib.sha256(f.read(DATA_LBA * SECTOR - LIMIT)).digest() != tail:
-                raise ValueError('NPFS/persistence region changed')
-        with open(disk, 'rb') as f:
-            if hashlib.file_digest(f, 'sha256').digest() != original:
-                raise ValueError('Disk changed during installation; retry with QEMU stopped')
-        os.replace(temp, disk)
-        return 0
-    finally:
-        if os.path.exists(temp): os.remove(temp)
+    return _run(argv, in_place=False)
 
 
 if __name__ == '__main__':
