@@ -75,8 +75,10 @@ The host image tools use Python by default. For repeated image builds or checks,
 Rust 1.88+ can accelerate ext4 directory hashes, allocation bitmap scans,
 and metadata and journal CRC32C. The checksum code detects SSE4.2 on x86-64
 and CRC on Arm64 at runtime, with a portable fallback. The FAT32 tools use
-Rust to count free clusters, validate FAT copies and locate lost clusters.
-These scans only read the tables. Python handles repair decisions and writes.
+Rust to validate FAT copies, count free clusters, locate lost clusters and
+walk chains. The Rust allocator checks space for the whole request before
+linking the selected clusters in memory. Python handles all disk I/O and
+repair decisions.
 No guest rebuild or Cargo packages are needed.
 
 From the repository root in PowerShell, build and test a local copy.

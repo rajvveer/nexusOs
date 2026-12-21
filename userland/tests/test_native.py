@@ -85,6 +85,56 @@ class NativeFilesystemTests(unittest.TestCase):
                     self.assertEqual(self.native.Writer._find_zero(bitmap, start, end), expected)
             self.assertEqual(bitmap, data)
 
+    def test_fat_allocation(self):
+        native = load('fatput')
+        with patch.dict(os.environ, NEXUS_FS_NATIVE=''):
+            reference = load('fatput')
+        rng = random.Random(19)
+        for size in (1, 17, 129, 1024):
+            entries = [rng.choice((0, 0, 0x0FFFFFF7, 0x0FFFFFFF)) | rng.getrandbits(4) << 28
+                       for _ in range(size)]
+            free = sum(1 for v in entries if v & 0x0FFFFFFF == 0)
+            table = struct.pack(f'<{size + 4}I', 0, 0, *entries, 0, 0)
+            for hint in (2, 2 + size // 2, 2 + size):
+                for n in (0, 1, free, free + 1, size + 1):
+                    results = []
+                    for module in (reference, native):
+                        fs = module.Fat32.__new__(module.Fat32)
+                        fs.nclusters, fs.next_free = size, hint
+                        fs.fat = bytearray(table)
+                        fs.cl_bytes = 512
+                        writes = []
+                        fs.cl_off = lambda c: c * 512
+                        fs.wr = lambda offset, data: writes.append((offset, data))
+                        if n > free:
+                            with self.assertRaisesRegex(SystemExit, 'FAT32 volume full'):
+                                fs.alloc(n)
+                            self.assertEqual((fs.fat, fs.next_free, writes), (table, hint, []))
+                        else:
+                            first = fs.alloc(n)
+                            chain = fs.chain(first) if first else []
+                            self.assertEqual(len(chain), n)
+                            results.append((first, chain, fs.next_free, bytes(fs.fat), writes))
+                    if n <= free:
+                        self.assertEqual(results[0], results[1])
+
+    def test_fat_chain(self):
+        native = self.native._native
+        # The last link is beyond the initial output buffer. Include high bits
+        # on every cluster, and make the last sector padding look allocated.
+        size = 4097
+        table = bytearray(struct.pack(f'<{size + 3}I', 0, 0,
+                                      *(0xA0000000 | c for c in range(3, size + 2)),
+                                      0xFFFFFFF8, 0x0FFFFFFF))
+        self.assertEqual(native.chain(table, size, 2), list(range(2, size + 2)))
+        self.assertEqual(native.chain(table, size, 0x0FFFFFFF), [])
+        for tail in (0, 1, 2, 17, size + 1, size + 2, 0x0FFFFFF7):
+            struct.pack_into('<I', table, (size + 1) * 4, tail)
+            before = bytes(table)
+            with self.assertRaisesRegex(ValueError, 'Invalid or cyclic FAT chain'):
+                native.chain(table, size, 2)
+            self.assertEqual(table, before)
+
     def test_fat_scans(self):
         native = self.native._native
         rng = random.Random(22)

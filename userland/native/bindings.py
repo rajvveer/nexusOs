@@ -20,6 +20,10 @@ _lib.fat32_next_invalid.argtypes = (_buffer, _size, _size)
 _lib.fat32_next_invalid.restype = _size
 _lib.fat32_next_lost.argtypes = (_buffer, _size, _size, _buffer)
 _lib.fat32_next_lost.restype = _size
+_lib.fat32_chain.argtypes = (_buffer, _size, _u32, ctypes.POINTER(_u32), _size)
+_lib.fat32_chain.restype = ctypes.c_ssize_t
+_lib.fat32_alloc.argtypes = (_buffer, _size, _size, ctypes.POINTER(_u32), _size)
+_lib.fat32_alloc.restype = ctypes.c_bool
 _lib.ext4_find_zero.argtypes = (_buffer, _size, _size, _size)
 _lib.ext4_find_zero.restype = ctypes.c_ssize_t
 
@@ -61,6 +65,34 @@ def lost_clusters(table, claimed):
     clusters = len(claimed) - 2
     owners = (ctypes.c_ubyte * clusters).from_buffer(claimed, 2)
     return _matches(_lib.fat32_next_lost, _entries(table, clusters), owners)
+
+
+def chain(table, clusters, first):
+    if first >= 0x0FFFFFF8:
+        return []
+    if first < 2:
+        raise ValueError("Invalid or cyclic FAT chain")
+    entries = _entries(table, clusters)
+    # Keep short walks to one call. For longer chains the first pass gives
+    # the exact size, so scratch space never scales with the entire disk.
+    out = (_u32 * 64)()
+    while True:
+        length = _lib.fat32_chain(entries, len(entries), first, out, len(out))
+        if length < 0:
+            raise ValueError("Invalid or cyclic FAT chain")
+        if length <= len(out):
+            return out[:length]
+        out = (_u32 * length)()
+
+
+def allocate(table, clusters, hint, count):
+    if count > clusters:
+        return None
+    entries = _entries(table, clusters)
+    out = (_u32 * count)()
+    if _lib.fat32_alloc(entries, len(entries), hint, out, count):
+        return out
+    return None
 
 
 def find_zero(bitmap, start, end):

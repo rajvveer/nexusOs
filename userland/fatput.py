@@ -179,6 +179,11 @@ class Fat32:
             self.wr((self.rsv + k * self.fatsz) * SECTOR, bytes(self.fat))
 
     def chain(self, c):
+        # Most directories fit in one cluster. Avoid a native call or a set.
+        if 2 <= c < self.nclusters + 2 and self.fat_get(c) >= 0x0FFFFFF8:
+            return [c]
+        if _native is not None:
+            return _native.chain(self.fat, self.nclusters, c)
         out = []
         seen = set()
         while c < 0x0FFFFFF8:
@@ -197,6 +202,19 @@ class Fat32:
         """Allocate n clusters as one chain; returns the first (0 if n == 0)."""
         if n == 0:
             return 0
+        if _native is not None:
+            got = _native.allocate(self.fat, self.nclusters, self.next_free, n)
+        else:
+            got = self._allocate_python(n)
+        if got is None:
+            raise SystemExit("FAT32 volume full (%d clusters needed)" % n)
+        zero = bytes(self.cl_bytes)
+        for c in got:
+            self.wr(self.cl_off(c), zero)
+        self.next_free = got[-1] + 1
+        return got[0]
+
+    def _allocate_python(self, n):
         got = []
         for first, last in ((self.next_free, self.nclusters + 2), (2, self.next_free)):
             for c in range(first, last):
@@ -205,12 +223,10 @@ class Fat32:
                     if len(got) == n: break
             if len(got) == n: break
         if len(got) < n:
-            raise SystemExit("FAT32 volume full (%d clusters needed)" % n)
+            return None
         for i, c in enumerate(got):
             self.fat_set(c, got[i + 1] if i + 1 < n else EOC)
-            self.wr(self.cl_off(c), bytes(self.cl_bytes))
-        self.next_free = got[-1] + 1
-        return got[0]
+        return got
 
     def cl_off(self, c):
         return (self.data_lba + (c - 2) * self.spc) * SECTOR
