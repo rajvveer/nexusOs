@@ -1964,12 +1964,14 @@ int ext4_seek_data(fat32_file_t* file, uint64_t offset, bool hole, uint64_t* res
     if (hole) { *result = size; return 0; }
     return -6;
 }
+static void acl_chmod(struct inode* in);
 int ext4_setattr(fat32_file_t* file, const struct ext4_attr* attr) {
     if (!ext4.mounted) return -E_IO;
     if (ext4.readonly) return -E_ROFS;
     int error = ext4_txn_begin(8); if (error) return error;
     struct inode in; if ((error = iget(file->ino, &in))) { ext4_txn_end(); return error; }
     if (attr->valid & EXT4_ATTR_MODE) put16(in.raw + I_MODE, (i_mode(&in) & S_IFMT_) | (attr->mode & 07777));
+    if (attr->valid & EXT4_ATTR_MODE) acl_chmod(&in);
     if (attr->valid & EXT4_ATTR_UID) { put16(in.raw + I_UID, attr->uid); put16(in.raw + I_UID_HI, attr->uid >> 16); }
     if (attr->valid & EXT4_ATTR_GID) { put16(in.raw + I_GID, attr->gid); put16(in.raw + I_GID_HI, attr->gid >> 16); }
     if (attr->valid & EXT4_ATTR_ATIME) set_time(&in, ATIME, attr->atime);
@@ -1978,6 +1980,280 @@ int ext4_setattr(fat32_file_t* file, const struct ext4_attr* attr) {
     idirty(&in);
     fill(file, &in, file->name, (unsigned)strlen(file->name), file->parent);
     iput(&in); ext4_txn_end(); return 0;
+}
+/* both instances: the root volume (vfs.c) and an ext4 volume beside it (ext4_mount.c x4m_xattr, the Android disk) */
+/* ------------------------------------------------------------------ extended attributes
+ * Linux's on-disk format, so Linux and e2fsck read what is written here: an area inside the inode after i_extra_isize
+ * (magic 0xEA020000, entries from the word after it, values packed at the area's end, value offsets relative to the
+ * first entry) and at most one external block (32-byte header with a reference count, entries sorted by index, name
+ * length and name, values at the block's end, offsets relative to the block). Values in EA inodes are not supported.
+ * A change rebuilds both places: entries stay in the inode while they fit, the rest go to the block; a block shared
+ * by several inodes (Linux's mbcache) is copied before it changes. Names arrive with their prefix; user., trusted. and
+ * security. are stored (indexes 1, 4, 6); other indexes already on disk (ACLs, system.data) are kept as they are. */
+#define XA_MAGIC 0xEA020000u
+#define XA_MAX 96
+struct xattr_item { uint8_t index, length; uint16_t size; uint32_t offset; };   /* name, then value, at xa_data + offset */
+static struct xattr_item xa_items[XA_MAX];
+static uint8_t xa_data[2 * EXT4_BLOCK];
+static unsigned xa_count, xa_used;
+static const struct { const char* prefix; uint8_t index; } xa_prefixes[] = {
+    {"user.", 1}, {"trusted.", 4}, {"security.", 6}, {"system.posix_acl_access", 2}, {"system.posix_acl_default", 3}};
+
+static unsigned xa_pad(unsigned n) { return (n + 3) & ~3u; }
+static uint32_t xa_hash(const struct xattr_item* it) {   /* ext4_xattr_hash_entry: the name, then the padded value as LE words */
+    const uint8_t* name = xa_data + it->offset; uint32_t hash = 0;
+    for (unsigned i = 0; i < it->length; i++) hash = (hash << 5) ^ (hash >> 27) ^ name[i];
+    const uint8_t* value = name + it->length;
+    for (unsigned i = 0; i < it->size; i += 4) {
+        uint32_t word = 0;
+        for (unsigned k = 0; k < 4 && i + k < it->size; k++) word |= (uint32_t)value[i + k] << (8 * k);
+        hash = (hash << 16) ^ (hash >> 16) ^ word;
+    }
+    return hash;
+}
+static unsigned xa_area(const struct inode* in) {         /* offset of the in-inode area, 0 if the inode has none */
+    if (ext4.inode_size <= 128) return 0;
+    unsigned start = 128u + le16(in->raw + I_EXTRA_ISIZE);
+    return start + 8 <= ext4.inode_size ? start : 0;
+}
+/* Append the entries at first..end (values at base + offset, inside base_size) to xa_items. */
+static bool xa_parse(const uint8_t* first, const uint8_t* end, const uint8_t* base, unsigned base_size) {
+    for (const uint8_t* e = first; e + 4 <= end && le32(e); e += xa_pad(16u + e[0])) {
+        unsigned length = e[0], offset = le16(e + 2); uint32_t size = le32(e + 8);
+        if (e + 16 + length > end || le32(e + 4) || size > EXT4_BLOCK || (size && offset + size > base_size)) return false;
+        if (xa_count == XA_MAX || xa_used + length + size > sizeof(xa_data)) return false;
+        struct xattr_item* it = &xa_items[xa_count++];
+        it->index = e[1]; it->length = (uint8_t)length; it->size = (uint16_t)size; it->offset = xa_used;
+        memcpy(xa_data + xa_used, e + 16, length); memcpy(xa_data + xa_used + length, base + offset, size);
+        xa_used += length + size;
+    }
+    return true;
+}
+static int xa_load(struct inode* in) {
+    xa_count = xa_used = 0;
+    unsigned start = xa_area(in);
+    if (start && le32(in->raw + start) == XA_MAGIC) {
+        uint8_t* first = in->raw + start + 4;
+        if (!xa_parse(first, in->raw + ext4.inode_size, first, ext4.inode_size - start - 4)) return -E_FSCORRUPT;
+    }
+    uint64_t acl = i_file_acl(in);
+    if (!acl) return 0;
+    if (acl >= ext4.blocks) return -E_FSCORRUPT;
+    struct ext4_buf* b = ext4_bread(acl); if (!b) return -E_IO;
+    bool ok = le32(b->data) == XA_MAGIC && le32(b->data + 8) == 1 && xa_parse(b->data + 32, b->data + EXT4_BLOCK, b->data, EXT4_BLOCK);
+    ext4_brelse(b); return ok ? 0 : -E_FSCORRUPT;
+}
+static int xa_find(unsigned index, const char* name, unsigned length) {
+    for (unsigned i = 0; i < xa_count; i++)
+        if (xa_items[i].index == index && xa_items[i].length == length && !memcmp(xa_data + xa_items[i].offset, name, length)) return (int)i;
+    return -1;
+}
+static int xa_split(const char* full, unsigned* index, const char** name, unsigned* length) {
+    for (unsigned i = 0; i < sizeof(xa_prefixes) / sizeof(xa_prefixes[0]); i++) {
+        unsigned n = strlen(xa_prefixes[i].prefix);
+        if (strncmp(full, xa_prefixes[i].prefix, n)) continue;
+        *index = xa_prefixes[i].index; *name = full + n; *length = strlen(full + n);
+        if (*index == 2 || *index == 3) return *length ? -E_OPNOTSUPP : 0;   /* ACLs: the whole name, no suffix */
+        if (!*length) return -E_INVAL;
+        return *length > 255 ? -34 : 0;                    /* ERANGE */
+    }
+    return -E_OPNOTSUPP;
+}
+/* POSIX ACLs (system.posix_acl_access, index 2, and system.posix_acl_default, index 3, both with an empty name):
+ * callers see the xattr form (version 2, 8-byte entries tag/perm/id), the disk keeps ext4's (version 1, 4-byte
+ * entries without the id except ACL_USER 2 and ACL_GROUP 8). As posix_acl_update_mode, setting an access ACL sets the
+ * mode's bits (group from the mask when there is one) and one that only restates the mode is not stored. Default
+ * ACLs are kept for getfacl and Linux; new files here do not inherit them (the umask applies). */
+static uint8_t xa_acl[EXT4_BLOCK];
+static int acl_to_disk(const uint8_t* v, uint32_t size, uint32_t* bits, bool* minimal) {
+    if (size < 4 || (size - 4) % 8 || le32(v) != 2 || size > sizeof(xa_acl)) return -E_INVAL;
+    unsigned out = 4, seen = 0, perm_of[0x21] = {0}; bool named = false;
+    put32(xa_acl, 1);
+    for (const uint8_t* e = v + 4; e < v + size; e += 8) {
+        unsigned tag = le16(e), perm = le16(e + 2);
+        if (perm & ~7u) return -E_INVAL;
+        put16(xa_acl + out, tag); put16(xa_acl + out + 2, perm);
+        if (tag == 2 || tag == 8) { named = true; put32(xa_acl + out + 4, le32(e + 4)); out += 8; continue; }
+        if ((tag != 1 && tag != 4 && tag != 0x10 && tag != 0x20) || (seen & tag)) return -E_INVAL;
+        seen |= tag; perm_of[tag] = perm; out += 4;
+    }
+    if ((seen & 0x25) != 0x25 || (named && !(seen & 0x10))) return -E_INVAL;
+    *bits = perm_of[1] << 6 | perm_of[seen & 0x10 ? 0x10 : 4] << 3 | perm_of[0x20];
+    *minimal = !(seen & 0x10);
+    return (int)out;
+}
+static int acl_from_disk(const uint8_t* d, uint32_t size, uint8_t* out, uint32_t room) {
+    if (size < 4 || le32(d) != 1) return -E_INVAL;
+    unsigned need = 4;
+    for (unsigned at = 4; at < size; need += 8) {
+        unsigned tag = le16(d + at), step = tag == 2 || tag == 8 ? 8 : 4;
+        if (at + step > size) return -E_INVAL;
+        if (room && room >= need + 8) {
+            put16(out + need, tag); put16(out + need + 2, le16(d + at + 2));
+            put32(out + need + 4, step == 8 ? le32(d + at + 4) : 0xFFFFFFFFu);
+        }
+        at += step;
+    }
+    if (room) { if (room < need) return -34; put32(out, 2); }
+    return (int)need;
+}
+/* chmod on a file with an access ACL (posix_acl_chmod): its owner, mask (else owning group) and other entries take
+ * the new mode's bits. */
+static int xa_store(struct inode* in);
+static void acl_chmod(struct inode* in) {
+    if (xa_load(in)) return;
+    int at = xa_find(2, "", 0); if (at < 0) return;
+    uint8_t* v = xa_data + xa_items[at].offset + xa_items[at].length; unsigned size = xa_items[at].size, mode = i_mode(in);
+    bool mask = false;
+    for (unsigned o = 4; o + 4 <= size; o += le16(v + o) == 2 || le16(v + o) == 8 ? 8 : 4) mask = mask || le16(v + o) == 0x10;
+    for (unsigned o = 4; o + 4 <= size; o += le16(v + o) == 2 || le16(v + o) == 8 ? 8 : 4) {
+        unsigned tag = le16(v + o);
+        if (tag == 1) put16(v + o + 2, mode >> 6 & 7);
+        else if (tag == 0x10 || (tag == 4 && !mask)) put16(v + o + 2, mode >> 3 & 7);
+        else if (tag == 0x20) put16(v + o + 2, mode & 7);
+    }
+    xa_store(in);
+}
+static bool xa_before(const struct xattr_item* a, const struct xattr_item* b) {   /* block order: index, length, name */
+    if (a->index != b->index) return a->index < b->index;
+    if (a->length != b->length) return a->length < b->length;
+    return memcmp(xa_data + a->offset, xa_data + b->offset, a->length) < 0;
+}
+static void xa_write_entry(uint8_t* e, const struct xattr_item* it, uint16_t value_offset) {
+    e[0] = it->length; e[1] = it->index; put16(e + 2, it->size ? value_offset : 0); put32(e + 4, 0);
+    put32(e + 8, it->size); put32(e + 12, xa_hash(it)); memcpy(e + 16, xa_data + it->offset, it->length);
+}
+/* Write xa_items back: the inode area, then the external block (allocated, reused, copied or released). */
+static int xa_store(struct inode* in) {
+    unsigned start = xa_area(in), capacity = start ? ext4.inode_size - start - 4 : 0;   /* after the magic */
+    bool inside[XA_MAX]; unsigned entries = 0, values = 0, outside = 0, block_entries = 0, block_values = 0;
+    for (unsigned i = 0; i < xa_count; i++) {
+        unsigned e = xa_pad(16u + xa_items[i].length), v = xa_pad(xa_items[i].size);
+        inside[i] = start && entries + e + 4 + values + v <= capacity;
+        if (inside[i]) { entries += e; values += v; }
+        else { outside++; block_entries += e; block_values += v; }
+    }
+    if (outside && 32 + block_entries + 4 + block_values > EXT4_BLOCK) return -E_NOSPC;
+    uint64_t old = i_file_acl(in), block = 0; struct ext4_buf* b = NULL;
+    if (outside) {
+        if (old) {                                          /* reuse an unshared block in place */
+            struct ext4_buf* ob = ext4_bread(old); if (!ob) return -E_IO;
+            if (le32(ob->data) == XA_MAGIC && le32(ob->data + 4) == 1) { b = ob; block = old; } else ext4_brelse(ob);
+        }
+        if (!b) {
+            int error = alloc_meta_block(in, &block); if (error) return error;
+            b = ext4_bnew(block); if (!b) { free_blocks(block, 1); add_blocks512(in, -8); return -E_IO; }
+            if (old) release_xattr(in);                     /* a shared block: one reference less */
+            put32(in->raw + I_FILE_ACL_LO, (uint32_t)block); put16(in->raw + I_FILE_ACL_HI, (uint16_t)(block >> 32));
+        }
+    } else if (old) release_xattr(in);
+    if (start) {
+        uint8_t* area = in->raw + start; memset(area, 0, ext4.inode_size - start);
+        if (entries) {
+            put32(area, XA_MAGIC);
+            uint8_t* first = area + 4; unsigned at = 0, value_end = capacity;
+            for (unsigned i = 0; i < xa_count; i++) {
+                if (!inside[i]) continue;
+                const struct xattr_item* it = &xa_items[i];
+                if (it->size) { value_end -= xa_pad(it->size); memcpy(first + value_end, xa_data + it->offset + it->length, it->size); }
+                xa_write_entry(first + at, it, (uint16_t)value_end); at += xa_pad(16u + it->length);
+            }
+        }
+    }
+    if (!b) return 0;
+    unsigned order[XA_MAX], n = 0;
+    for (unsigned i = 0; i < xa_count; i++) {
+        if (inside[i]) continue;
+        unsigned j = n++;
+        while (j && xa_before(&xa_items[i], &xa_items[order[j - 1]])) { order[j] = order[j - 1]; j--; }
+        order[j] = i;
+    }
+    memset(b->data, 0, EXT4_BLOCK);
+    put32(b->data, XA_MAGIC); put32(b->data + 4, 1); put32(b->data + 8, 1);
+    unsigned at = 32, value_end = EXT4_BLOCK; uint32_t hash = 0; bool zero = false;
+    for (unsigned k = 0; k < n; k++) {
+        const struct xattr_item* it = &xa_items[order[k]];
+        if (it->size) { value_end -= xa_pad(it->size); memcpy(b->data + value_end, xa_data + it->offset + it->length, it->size); }
+        xa_write_entry(b->data + at, it, (uint16_t)value_end); at += xa_pad(16u + it->length);
+        uint32_t h = le32(b->data + at - xa_pad(16u + it->length) + 12);
+        if (!h) zero = true;
+        hash = (hash << 16) ^ (hash >> 16) ^ h;             /* ext4_xattr_rehash */
+    }
+    put32(b->data + 12, zero ? 0 : hash);
+    if (ext4.csum) { uint8_t le[8]; put64(le, block); uint32_t c = ext4_crc32c(ext4.csum_seed, le, 8); put32(b->data + 16, ext4_crc32c(c, b->data, EXT4_BLOCK)); }
+    ext4_bdirty(b); ext4_brelse(b); return 0;
+}
+static void xa_feature(void) {                             /* the first attribute written sets COMPAT_EXT_ATTR, as Linux */
+    if (ext4.compat & COMPAT_EXT_ATTR) return;
+    struct ext4_buf* b = ext4_bread(0); if (!b) return;
+    put32(b->data + 1024 + SB_COMPAT, le32(b->data + 1024 + SB_COMPAT) | COMPAT_EXT_ATTR); ext4_bdirty(b); ext4_brelse(b);
+    ext4.compat |= COMPAT_EXT_ATTR;
+}
+int ext4_xattr_get(fat32_file_t* file, const char* full, void* value, uint32_t size) {
+    if (!ext4.mounted) return -E_IO;
+    unsigned index, length; const char* name; int error = xa_split(full, &index, &name, &length); if (error) return error;
+    struct inode in; if ((error = iget(file->ino, &in))) return error;
+    error = xa_load(&in); iput(&in); if (error) return error;
+    int at = xa_find(index, name, length); if (at < 0) return -E_NODATA;
+    const struct xattr_item* it = &xa_items[at];
+    if (index == 2 || index == 3) return acl_from_disk(xa_data + it->offset + it->length, it->size, value, size);
+    if (size) { if (size < it->size) return -34; memcpy(value, xa_data + it->offset + it->length, it->size); }
+    return it->size;
+}
+int ext4_xattr_list(fat32_file_t* file, char* list, uint32_t size, bool trusted) {
+    if (!ext4.mounted) return -E_IO;
+    struct inode in; int error = iget(file->ino, &in); if (error) return error;
+    error = xa_load(&in); iput(&in); if (error) return error;
+    uint32_t total = 0;
+    for (unsigned i = 0; i < xa_count; i++) {
+        const struct xattr_item* it = &xa_items[i]; const char* prefix = NULL;
+        for (unsigned p = 0; p < sizeof(xa_prefixes) / sizeof(xa_prefixes[0]); p++) if (xa_prefixes[p].index == it->index) prefix = xa_prefixes[p].prefix;
+        if (!prefix || (it->index == 4 && !trusted)) continue;
+        unsigned n = strlen(prefix);
+        if (list && total + n + it->length + 1 <= size) {
+            memcpy(list + total, prefix, n); memcpy(list + total + n, xa_data + it->offset, it->length); list[total + n + it->length] = 0;
+        }
+        total += n + it->length + 1;
+    }
+    return (int)total;
+}
+/* value NULL removes; flags 1 XATTR_CREATE (EEXIST if present), 2 XATTR_REPLACE (ENODATA if absent) */
+int ext4_xattr_set(fat32_file_t* file, const char* full, const void* value, uint32_t size, int flags) {
+    if (!ext4.mounted) return -E_IO;
+    if (ext4.readonly) return -E_ROFS;
+    unsigned index, length; const char* name; int error = xa_split(full, &index, &name, &length); if (error) return error;
+    uint32_t bits = 0; bool acl = index == 2 || index == 3, set_mode = false;
+    if (acl) {                                              /* no CREATE/REPLACE; an empty value or no ACL removes */
+        flags = 0;
+        if (value && size) {
+            bool minimal; int n = acl_to_disk(value, size, &bits, &minimal); if (n < 0) return n;
+            set_mode = index == 2; value = index == 2 && minimal ? NULL : xa_acl; size = (uint32_t)n;
+        } else value = NULL;
+    }
+    if (value && size > EXT4_BLOCK - 32 - 4 - 16 - 260) return -E_NOSPC;
+    if ((error = ext4_txn_begin(16))) return error;
+    struct inode in; if ((error = iget(file->ino, &in))) { ext4_txn_end(); return error; }
+    if ((error = xa_load(&in))) { iput(&in); ext4_txn_end(); return error; }
+    int at = xa_find(index, name, length);
+    if ((!value && !acl) || (flags & 2)) { if (at < 0) { iput(&in); ext4_txn_end(); return -E_NODATA; } }
+    if (value && (flags & 1) && at >= 0) { iput(&in); ext4_txn_end(); return -E_EXIST; }
+    if (at >= 0) {                                          /* drop the old entry (its bytes stay unused in xa_data) */
+        for (unsigned i = (unsigned)at; i + 1 < xa_count; i++) xa_items[i] = xa_items[i + 1];
+        xa_count--;
+    }
+    if (value) {
+        if (xa_count == XA_MAX || xa_used + length + size > sizeof(xa_data)) { iput(&in); ext4_txn_end(); return -E_NOSPC; }
+        struct xattr_item* it = &xa_items[xa_count++];
+        it->index = (uint8_t)index; it->length = (uint8_t)length; it->size = (uint16_t)size; it->offset = xa_used;
+        memcpy(xa_data + xa_used, name, length); memcpy(xa_data + xa_used + length, value, size); xa_used += length + size;
+    }
+    if (!(error = xa_store(&in))) {
+        if (value) xa_feature();
+        if (set_mode) put16(in.raw + I_MODE, (i_mode(&in) & ~0777u) | bits);
+        set_time(&in, CTIME, (int64_t)ext4_now_ns());
+        idirty(&in);
+    }
+    iput(&in); ext4_txn_end(); return error;
 }
 int ext4_statfs(struct ext4_volume* v) {
     if (!ext4.mounted) return -E_IO;

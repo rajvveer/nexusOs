@@ -51,6 +51,7 @@ static int ethtool(struct netdev* d, uint64_t data) {
 }
 static int routes_ioctl(bool v6, bool add, uint64_t argument) {
     if (!netlink_admin()) return -1;
+    if (task_net_shadow()) return 0;   /* network shadow (netlink.c): accepted, not applied */
     struct route r; memset(&r, 0, sizeof(r));
     if (v6) {   /* struct in6_rtmsg */
         uint8_t m[80]; if (!accessible(argument, sizeof(m), false)) return -14;
@@ -92,6 +93,24 @@ static int routes_ioctl(bool v6, bool add, uint64_t argument) {
     return route_add(&r, false, true, true);
 }
 static int ifreq_request(int family, uint32_t cmd, uint64_t argument, uint8_t* request);
+/* SIOCSIF* by a network-shadow process: IPv4 address and netmask change its shadow view (netlink.c), as Linux
+ * devinet_ioctl would (a new address takes the classful prefix, address 0 deletes it); flags, MTU, name, hardware
+ * address, broadcast and peer are accepted and not applied. */
+static int shadow_ifreq(struct netdev* d, uint32_t cmd, const uint8_t* data) {
+    if (cmd != 0x8916 && cmd != 0x891c) return 0;
+    uint16_t f; memcpy(&f, data, 2); if (f != AF_INET) return -22;
+    uint32_t value; memcpy(&value, data + 4, 4); value = __builtin_bswap32(value);
+    const struct netdev_v4* view = netlink_shadow_v4(d);
+    if (cmd == 0x8916) {
+        if (!value) return view ? netlink_shadow_addr4(d, view->address, view->plen, false) : 0;
+        if (view && view->address == value) return 0;
+        return netlink_shadow_addr4(d, value, classful(value), true);
+    }
+    if (!view) return -99;
+    unsigned plen = 0; while (plen < 32 && (value & (0x80000000U >> plen))) plen++;
+    if (plen < 32 && (value << plen)) return -22;
+    return netlink_shadow_addr4(d, view->address, plen, true);
+}
 int netif_ioctl_family(int family, uint64_t command, uint64_t argument) {
     uint32_t cmd = (uint32_t)command;
     if (cmd == 0x890B || cmd == 0x890C) return routes_ioctl(family == AF_INET6, cmd == 0x890B, argument);
@@ -128,6 +147,7 @@ static int ifreq_request(int family, uint32_t cmd, uint64_t argument, uint8_t* r
     }
     if (family == AF_INET6 && (cmd == 0x8916 || cmd == 0x8936)) {   /* SIOCSIFADDR / SIOCDIFFADDR with struct in6_ifreq */
         if (!netlink_admin()) return -1;
+        if (task_net_shadow()) return 0;
         uint8_t q[24]; if (!accessible(argument, 24, false)) return -14; memcpy(q, request, 24);
         struct ip6a address; memcpy(address.b, q, 16); uint32_t plen; memcpy(&plen, q + 16, 4); int32_t index; memcpy(&index, q + 20, 4);
         struct netdev* d = index > 0 ? netdev_by_index((unsigned)index) : NULL; if (!d) return -19;
@@ -152,6 +172,7 @@ static int ifreq_request(int family, uint32_t cmd, uint64_t argument, uint8_t* r
     case 0x8970: { memset(data, 0, 24); return 0; }                                                                                /* SIOCGIFMAP */
     case 0x8946: { uint64_t pointer; memcpy(&pointer, data, 8); return ethtool(d, pointer); }                                      /* SIOCETHTOOL */
     case 0x8915: case 0x891b: case 0x8919: case 0x8917: {   /* SIOCGIFADDR, NETMASK, BRDADDR, DSTADDR */
+        if (task_net_shadow()) a4 = (struct netdev_v4*)netlink_shadow_v4(d);   /* read only here */
         if (!a4) return -99;
         uint32_t mask = a4->plen ? 0xFFFFFFFFU << (32 - a4->plen) : 0;
         uint32_t value = cmd == 0x8915 ? a4->address : cmd == 0x891b ? mask : cmd == 0x8919 ? a4->broadcast : (a4->peer ? a4->peer : a4->address);
@@ -162,6 +183,7 @@ static int ifreq_request(int family, uint32_t cmd, uint64_t argument, uint8_t* r
     if ((cmd >= 0x8914 && cmd <= 0x8925 && (cmd & 1) == 0) || cmd == 0x8923 || cmd == 0x8943 || cmd == 0x8916 || cmd == 0x891a ||
         cmd == 0x891c || cmd == 0x8918 || cmd == 0x8924 || cmd == 0x8922 || cmd == 0x8914) {
         if (!netlink_admin()) return -1;
+        if (task_net_shadow()) return shadow_ifreq(d, cmd, data);
         switch (cmd) {
         case 0x8914: { int16_t flags; memcpy(&flags, data, 2); return netdev_set_flags(d, (uint16_t)flags, IFF_UP | IFF_PROMISC | IFF_ALLMULTI | IFF_MULTICAST | IFF_NOARP); }   /* SIOCSIFFLAGS */
         case 0x8922: { int32_t mtu; memcpy(&mtu, data, 4); return mtu < 0 ? -22 : netdev_set_mtu(d, (unsigned)mtu); }                                                 /* SIOCSIFMTU */

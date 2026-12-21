@@ -71,7 +71,8 @@ int hwnode_open_check(unsigned device, uint64_t flags) {
     if (!n) return -19;
     if ((flags & 3) == 3 || (flags & 0x10000)) return (flags & 0x10000) ? -20 : -22;   /* O_ACCMODE 3, O_DIRECTORY */
     uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
-    if (uid && uid != n->uid) {                        /* mode bits: owner rw for the console user, others by mode */
+    bool granted = flags >> 40 & 1; flags &= ~(1ULL << 40);   /* kernel.c: a container's /dev node on disk allowed it */
+    if (uid && uid != n->uid && !granted) {                        /* mode bits: owner rw for the console user, others by mode */
         bool write = (flags & 3) != 0, read = (flags & 3) != 1;
         if ((read && !(n->mode & 04)) || (write && !(n->mode & 02))) return -13;
     }

@@ -85,9 +85,10 @@ def prepare(disk, case):
     try:
         fs.put_bytes(data, 'sbin/init', 0o755, 0, 0)
         fs.put_bytes(data, 'bin/fstools-root', 0o4755, 0, 0)
-        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_basic.sh').read_bytes(), 'nexus/fs-basic.sh', 0o644, 0, 0)
-        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_fuse.sh').read_bytes(), 'nexus/fs-fuse.sh', 0o644, 0, 0)
-        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_crypt.sh').read_bytes(), 'nexus/fs-crypt.sh', 0o644, 0, 0)
+        # dash reads LF only: a Windows checkout (core.autocrlf) has CRLF scripts ("done\r" is no keyword)
+        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_basic.sh').read_bytes().replace(b'\r\n', b'\n'), 'nexus/fs-basic.sh', 0o644, 0, 0)
+        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_fuse.sh').read_bytes().replace(b'\r\n', b'\n'), 'nexus/fs-fuse.sh', 0o644, 0, 0)
+        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_crypt.sh').read_bytes().replace(b'\r\n', b'\n'), 'nexus/fs-crypt.sh', 0o644, 0, 0)
         fs.put_bytes(MODES[case], 'nexus/fstools-mode', 0o644, 0, 0)
         fs.ensure_dir(['srv'], 0o755, 0, 0)
         fs.ensure_dir(['mnt'], 0o755, 0, 0); fs.ensure_dir(['root'], 0o700, 0, 0)

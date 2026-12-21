@@ -261,6 +261,7 @@ reset_user_fpu:
     ret
 ; SYSCALL leaves RSP untouched: each CPU's LSTAR points at its own stub, which knows where that
 ; CPU's kernel stack (the running task's) and user-RSP scratch slot live. FMASK clears IF.
+; A stub pushes SS and RSP of the frame; syscall_common pushes the rest.
 %assign c 0
 %rep MAX_CPUS
 syscall_entry_%+c:
@@ -268,12 +269,7 @@ syscall_entry_%+c:
     mov rsp, [rel cpu_kstack_top + c * 8]
     push qword USER_DS
     push qword [rel cpu_user_rsp + c * 8]
-    push r11
-    push qword USER_CS
-    push rcx
-    push qword 0
-    push qword 128
-    jmp common_trap
+    jmp syscall_common
 %assign c c + 1
 %endrep
 
@@ -325,6 +321,21 @@ isr%+vector:
 %assign vector vector + 1
 %endrep
 
+; struct registers (native.h): offsets from the frame pointer trap64 takes and returns
+FRAME_R11 equ 32
+FRAME_RCX equ 96
+FRAME_VECTOR equ 120
+FRAME_RIP equ 136
+FRAME_CS equ 144
+FRAME_RFLAGS equ 152
+FRAME_RSP equ 160
+FRAME_SS equ 168
+syscall_common:                         ; from a per-CPU SYSCALL stub: RFLAGS (R11), CS, RIP (RCX), error, vector
+    push r11
+    push qword USER_CS
+    push rcx
+    push qword 0
+    push qword 128
 common_trap:
     push rax
     push rbx
@@ -346,6 +357,54 @@ common_trap:
     and rsp, -16
     call trap64
     mov rsp, rax
+    ; SYSRET returns to 64-bit user code several times cheaper than IRETQ. Take it when it restores exactly what
+    ; IRETQ would: a SYSCALL frame whose RIP and RFLAGS are still the RCX and R11 saved at entry (signal delivery,
+    ; exec, sigreturn, ptrace and syscall restarts change one of them and take IRETQ), the flat user CS/SS, a
+    ; canonical user RIP (Intel's SYSRET faults in ring 0 on a non-canonical RCX), and neither RF (SYSRET cannot
+    ; restore it) nor TF (SYSRET would trap before the first user instruction).
+    cmp qword [rsp + FRAME_VECTOR], 128
+    jne restore_registers
+    mov rax, [rsp + FRAME_RIP]
+    cmp rax, [rsp + FRAME_RCX]
+    jne restore_registers
+    shr rax, 47
+    jnz restore_registers
+    mov rax, [rsp + FRAME_RFLAGS]
+    cmp rax, [rsp + FRAME_R11]
+    jne restore_registers
+    test eax, (1 << 16) | (1 << 8)
+    jnz restore_registers
+    cmp qword [rsp + FRAME_CS], USER_CS
+    jne restore_registers
+    cmp qword [rsp + FRAME_SS], USER_DS
+    jne restore_registers
+    cli
+    ; AMD's SYSRET sets the SS selector but keeps the hidden descriptor. SS is null here after an interrupt from
+    ; ring 3 on this CPU (another task's entry): 32-bit code the process far-jumps to (WoW64) would get an
+    ; unusable stack segment. Reload the flat kernel data segment first, as Linux does at a task switch.
+    mov eax, ss
+    cmp eax, KERNEL_DS
+    je .ss_flat
+    mov eax, KERNEL_DS
+    mov ss, eax
+.ss_flat:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    mov rsp, [rsp + FRAME_RSP - FRAME_VECTOR]   ; user stack, interrupts off: the mirror of the first stub instruction
+    o64 sysret
 restore_registers:
     pop r15
     pop r14

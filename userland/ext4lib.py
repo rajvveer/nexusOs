@@ -302,6 +302,59 @@ def find_partition(f, disk_size):
     raise ValueError('no ext4 volume (whole disk or MBR type 0x83 partition at LBA >= %d)' % PART_LBA)
 
 
+XATTR_MAGIC = 0xEA020000
+
+
+def xattr_hash(name, value):
+    """ext4_xattr_hash_entry: the name bytes, then the value as zero-padded little-endian words."""
+    h = 0
+    for c in name:
+        h = ((h << 5) ^ (h >> 27) ^ c) & 0xFFFFFFFF
+    for (w,) in struct.iter_unpack('<I', value + bytes(-len(value) % 4)):
+        h = ((h << 16) ^ (h >> 16) ^ w) & 0xFFFFFFFF
+    return h
+
+
+def xattr_entries(buf, start, end, base, base_size):
+    """Entries of an xattr area as (name index, name, value, stored hash); ValueError when malformed. Values are at
+    offsets into `base` (the first entry for the in-inode area, the block start for a block)."""
+    out, off = [], start
+    while off + 4 <= end and struct.unpack_from('<I', buf, off)[0]:
+        if off + 16 > end:
+            raise ValueError('entry header past the end')
+        nlen, idx, voff, vinum, vsize, h = struct.unpack_from('<BBHIII', buf, off)
+        if off + 16 + nlen > end:
+            raise ValueError('name past the end')
+        if vinum:
+            raise ValueError('value in an EA inode')
+        if vsize and (voff % 4 or voff + vsize > base_size):
+            raise ValueError('value outside the area')
+        out.append((idx, bytes(buf[off + 16:off + 16 + nlen]), bytes(base[voff:voff + vsize]), h))
+        off += (16 + nlen + 3) & ~3
+    return out
+
+
+def acl_entries(value):
+    """ext4's POSIX ACL value (version 1; 4-byte entries, 8 with the id for ACL_USER 2 / ACL_GROUP 8) as
+    (tag, perm, id or None); ValueError when malformed."""
+    if len(value) < 4 or struct.unpack_from('<I', value, 0)[0] != 1:
+        raise ValueError('ACL version')
+    out, at = [], 4
+    while at < len(value):
+        if at + 4 > len(value):
+            raise ValueError('ACL entry past the end')
+        tag, perm = struct.unpack_from('<HH', value, at)
+        if tag in (2, 8):
+            if at + 8 > len(value):
+                raise ValueError('ACL entry past the end')
+            out.append((tag, perm, struct.unpack_from('<I', value, at + 4)[0])); at += 8
+        elif tag in (1, 4, 0x10, 0x20):
+            out.append((tag, perm, None)); at += 4
+        else:
+            raise ValueError('ACL tag %#x' % tag)
+    return out
+
+
 def has_super(group):
     if group <= 1:
         return True
@@ -525,6 +578,20 @@ class Ext4:
         ind(ptrs[12], 1, 12)
         ind(ptrs[13], 2, 12 + per)
         ind(ptrs[14], 3, 12 + per + per * per)
+        return out
+
+    def xattrs(self, inode):
+        """Extended attributes {(name index, name): value}: the in-inode area, then the external block."""
+        out, start = {}, 128 + inode.extra_isize
+        raw = inode.raw
+        if self.isize > 128 and start + 4 <= self.isize and struct.unpack_from('<I', raw, start)[0] == XATTR_MAGIC:
+            for idx, name, value, _ in xattr_entries(raw, start + 4, self.isize, raw[start + 4:], self.isize - start - 4):
+                out[(idx, name)] = value
+        if inode.file_acl:
+            b = self.rb(inode.file_acl)
+            if struct.unpack_from('<I', b, 0)[0] == XATTR_MAGIC:
+                for idx, name, value, _ in xattr_entries(b, 32, BLOCK, b, BLOCK):
+                    out[(idx, name)] = value
         return out
 
     def read_file(self, inode, limit=None):
@@ -1696,6 +1763,7 @@ class Checker:
         types = {}
         inodes = {}
         orphans = set()
+        ea_refs = {}   # xattr block -> [inodes referencing it, its h_refcount]
         o = sb.last_orphan
         seen_orphan = 0
         while o and seen_orphan < 100000:
@@ -1745,8 +1813,12 @@ class Checker:
                     self.err('inode %d has zero links and is not on the orphan list' % ino)
                 inodes[ino] = inode
                 self.check_inode_blocks(ino, inode, mark_block)
+                self.check_xattrs(ino, inode, raw, mark_block, ea_refs)
                 if (inode.mode & S_IFMT) == S_IFDIR:
                     self.check_dir(ino, inode, children, dir_parent, types)
+        for blk, (count, refcount) in ea_refs.items():
+            if count != refcount:
+                self.err('xattr block %d refcount %d, referenced by %d inodes' % (blk, refcount, count))
         # namespace reachability and link counts
         if ROOT_INO not in inodes:
             self.err('root inode missing')
@@ -1833,6 +1905,61 @@ class Checker:
         self.stats = {'inodes': len(inodes), 'free_blocks': free_b, 'free_inodes': free_i, 'replayed': self.replayed,
                       'orphans': len(orphans)}
         return self.errors
+
+    def check_xattrs(self, ino, inode, raw, mark_block, ea_refs):
+        """The in-inode xattr area and the external block (header, checksum, entry/block hashes, sort order, shared
+        block reference counts, ACL values), as e2fsck's check_ext_attr / check_ea_in_inode."""
+        fs = self.fs
+
+        def entries_ok(where, entries):
+            for idx, name, value, h in entries:
+                if h and h != xattr_hash(name, value):
+                    self.err('inode %d %s xattr %d.%r hash' % (ino, where, idx, name))
+                if idx in (2, 3):
+                    try:
+                        acl_entries(value)
+                    except ValueError as e:
+                        self.err('inode %d %s ACL: %s' % (ino, where, e))
+        start = 128 + inode.extra_isize
+        if fs.isize > 128 and start + 4 <= fs.isize and struct.unpack_from('<I', raw, start)[0] == XATTR_MAGIC:
+            try:
+                entries_ok('in-inode', xattr_entries(raw, start + 4, fs.isize, raw[start + 4:], fs.isize - start - 4))
+            except ValueError as e:
+                self.err('inode %d in-inode xattrs: %s' % (ino, e))
+        blk = inode.file_acl
+        if not blk:
+            return
+        if blk in ea_refs:
+            ea_refs[blk][0] += 1
+            return
+        mark_block(blk, 'inode %d xattr block' % ino)
+        b = fs.rb(blk)
+        magic, refcount, nblocks, bhash = struct.unpack_from('<IIII', b, 0)
+        ea_refs[blk] = [1, refcount]
+        if magic != XATTR_MAGIC or nblocks != 1:
+            self.err('inode %d xattr block %d header' % (ino, blk))
+            return
+        if fs.metadata_csum:
+            r = bytearray(b)
+            r[16:20] = bytes(4)
+            if struct.unpack_from('<I', b, 16)[0] != crc32c(crc32c(fs.seed, struct.pack('<Q', blk)), bytes(r)):
+                self.err('inode %d xattr block %d checksum' % (ino, blk))
+        try:
+            entries = xattr_entries(b, 32, BLOCK, b, BLOCK)
+        except ValueError as e:
+            self.err('inode %d xattr block %d: %s' % (ino, blk, e))
+            return
+        entries_ok('block', entries)
+        rehash, zero, last = 0, False, None
+        for idx, name, value, h in entries:
+            key = (idx, len(name), name)
+            if last is not None and key <= last:
+                self.err('inode %d xattr block %d entries out of order' % (ino, blk))
+            last = key
+            zero = zero or not h
+            rehash = ((rehash << 16) ^ (rehash >> 16) ^ h) & 0xFFFFFFFF
+        if bhash and bhash != (0 if zero else rehash):
+            self.err('inode %d xattr block %d hash' % (ino, blk))
 
     def check_inode_blocks(self, ino, inode, mark_block):
         fs = self.fs

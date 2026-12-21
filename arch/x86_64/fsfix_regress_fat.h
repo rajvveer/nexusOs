@@ -39,7 +39,9 @@ static void fsfix_regress(void) {
     attr[511] = 0; FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == ERANGE);
     attr[300] = 0; FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == ERANGE && removexattr(name, attr) == -1 && errno == ERANGE);
     attr[256] = 0; FCHECK(lsetxattr(name, attr, "v", 1, 0) == -1 && errno == ERANGE);
-    attr[255] = 0; FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == EOPNOTSUPP);
+    attr[255] = 0;   /* 255 bytes is within XATTR_NAME_MAX: stored on the ext4 root (ext4.c), not supported on FAT */
+    if (ext4_root()) FCHECK(setxattr(name, attr, "v", 1, 0) == 0 && getxattr(name, attr, got, sizeof(got)) == 1 && removexattr(name, attr) == 0);
+    else FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == EOPNOTSUPP);
     FCHECK(setxattr(name, "", "v", 1, 0) == -1 && errno == ERANGE);
     int f = open(name, O_RDONLY); memset(attr + 5, 'n', sizeof(attr) - 5); attr[400] = 0;
     FCHECK(f >= 0 && fsetxattr(f, attr, "v", 1, 0) == -1 && errno == ERANGE && fremovexattr(f, attr) == -1 && errno == ERANGE && close(f) == 0);

@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -54,6 +55,46 @@ static bool listed(const char* dir, const char* name, unsigned char type) {
     closedir(d); return found;
 }
 static long long free_blocks(const char* path) { struct statfs s; CHECK(statfs(path, &s) == 0); return (long long)s.f_bfree; }
+
+/* Mount propagation as Android's storage uses it: init makes "/" shared and /storage (a bind of /mnt/user/0) alone a
+ * slave; zygote's child (MediaProvider) has its own slave view with /storage a bind of /mnt/pass_through/0; vold's later
+ * mounts below the bind sources show through every bind, in its own view and in the child's. */
+static void phase_propagation(void) {
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_SHARED | MS_REC, NULL) == 0);
+        static const char* dirs[] = {"/mnt/prop", "/mnt/prop/user", "/mnt/prop/user/emulated", "/mnt/prop/storage", "/mnt/prop/media",
+                                     "/mnt/prop/pass", "/mnt/prop/pass/emulated", "/mnt/prop/app"};
+        for (unsigned i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) CHECK(mkdir(dirs[i], 0755) == 0 || errno == EEXIST);
+        put_file("/mnt/prop/media/file.txt", "media\n", 6);
+        CHECK(mount("/mnt/prop/user", "/mnt/prop/storage", NULL, MS_BIND | MS_REC, NULL) == 0);
+        CHECK(mount(NULL, "/mnt/prop/storage", NULL, MS_SLAVE | MS_REC, NULL) == 0);   /* the view stays shared */
+        int go[2], done[2]; CHECK(pipe(go) == 0 && pipe(done) == 0);
+        pid_t app = fork(); CHECK(app >= 0);
+        if (!app) {
+            char c;
+            CHECK(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0);
+            CHECK(mount("/mnt/prop/pass", "/mnt/prop/app", NULL, MS_BIND | MS_REC, NULL) == 0);
+            CHECK(write(go[1], "g", 1) == 1 && read(done[0], &c, 1) == 1);
+            CHECK(access("/mnt/prop/pass/emulated/file.txt", F_OK) == 0);      /* propagated */
+            CHECK(access("/mnt/prop/app/emulated/file.txt", F_OK) == 0);       /* through the child's own bind */
+            CHECK(access("/mnt/prop/storage/emulated/file.txt", F_OK) == 0);   /* through the copied slave bind */
+            CHECK(mount("/mnt/prop/media", "/mnt/prop/pass", NULL, MS_BIND, NULL) == 0);   /* a slave hands nothing back */
+            CHECK(write(go[1], "h", 1) == 1);
+            _exit(0);
+        }
+        char c; CHECK(read(go[0], &c, 1) == 1);
+        CHECK(mount("/mnt/prop/media", "/mnt/prop/pass/emulated", NULL, MS_BIND, NULL) == 0);
+        CHECK(mount("/mnt/prop/media", "/mnt/prop/user/emulated", NULL, MS_BIND, NULL) == 0);
+        CHECK(access("/mnt/prop/storage/emulated/file.txt", F_OK) == 0);
+        CHECK(write(done[1], "d", 1) == 1 && read(go[0], &c, 1) == 1);
+        CHECK(access("/mnt/prop/pass/file.txt", F_OK) == -1 && errno == ENOENT);
+        int status; CHECK(waitpid(app, &status, 0) == app && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        _exit(0);
+    }
+    int status; CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(access("/mnt/prop/storage/emulated/file.txt", F_OK) == -1 && errno == ENOENT);   /* the views died with them */
+}
 
 static void phase_root(void) {
     CHECK(geteuid() == 0);
@@ -163,7 +204,8 @@ static void phase_root(void) {
     CHECK(mount("/dev/sda1", "/mnt/usb", "vfat", 0, "bogus=1") == -1 && errno == EINVAL);
     CHECK(mount("/dev/sda1", "/mnt/usb", "vfat", 0, "") == 0 && mount("/dev/sda1", "/mnt", "vfat", 0, "") == -1 && errno == EBUSY);
     CHECK(umount("/mnt/usb") == 0);
-    say("ROOT PASSED: vfat mount/umount, /proc/mounts+mountinfo, statfs, LFN, rename/replace/move, vfat attribute rules, EXDEV, truncate/extend, holes, mmap, orphans, EBUSY, remount ro/rw, lazy unmount, errors");
+    phase_propagation();
+    say("ROOT PASSED: shared/slave propagation through binds, vfat mount/umount, /proc/mounts+mountinfo, statfs, LFN, rename/replace/move, vfat attribute rules, EXDEV, truncate/extend, holes, mmap, orphans, EBUSY, remount ro/rw, lazy unmount, errors");
 }
 static void phase_user(void) {
     /* the desktop user mounts removable media like udisks would */

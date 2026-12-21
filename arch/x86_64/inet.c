@@ -433,7 +433,10 @@ static uint64_t deadline_after(uint64_t timeout) {
     uint64_t now = native_clock_ns(); return timeout > ~0ULL - now ? ~0ULL : now + timeout;
 }
 /* May `s` send to `e`? 0 or -errno (Linux ip_route_connect / ip6_dst_lookup errors). */
-static int route_check(struct inet_socket* s, struct endpoint* e) {
+/* `connecting`: connect() on a UDP socket may name port 0 - Linux routes it and succeeds (Android's DnsResolver probes
+ * "is there an IPv4 route" with connect(8.8.8.8:0) before every lookup; refusing it makes every DNS query fail ENONET).
+ * The socket then stays unconnected here (remote_port 0), so send() without an address reports EDESTADDRREQ. */
+static int route_check(struct inet_socket* s, struct endpoint* e, bool connecting) {
     /* CLONE_NEWNET (process.c, namespaces.c): an isolated network namespace has only loopback - no route anywhere else.
      * Every outbound path (connect, sendto/sendmsg with or without a destination, ping and raw sockets) is routed here. */
     if (net_isolated(s) && !(is4(&e->address) ? (v4(&e->address) >> 24) == 0x7F : ip6a_loopback(&e->address) || ip6a_any(&e->address)))
@@ -449,7 +452,7 @@ static int route_check(struct inet_socket* s, struct endpoint* e) {
         if (broadcast) return !s->datagram ? -101 : !s->broadcast ? -13 : !e->port && s->kind == KIND_DGRAM ? -22 : 0;
         bool multicast = (ip >> 28) == 14;
         if (multicast) return s->datagram && (ip >> 28) == 14 && ip < 0xF0000000U ? 0 : -101;
-        if (!ip || (ip >> 28) >= 14 || (!e->port && s->kind != KIND_PING && s->kind != KIND_RAW)) return -101;
+        if (!ip || (ip >> 28) >= 14 || (!e->port && s->kind != KIND_PING && s->kind != KIND_RAW && !(connecting && s->kind == KIND_DGRAM))) return -101;
         if (ip_is_local(ip)) return 0;
         struct route_result r; struct ip6a src = s->bound;
         int error = route_lookup(AF_INET, &e->address, wildcard(&src) ? NULL : &src, s->bound_dev, s->mark, &r);
@@ -458,7 +461,7 @@ static int route_check(struct inet_socket* s, struct endpoint* e) {
     if (ip6a_any(&e->address)) e->address = ip6a_loopback_address;   /* "connect to self" (Linux) */
     bool multicast = ip6a_multicast(&e->address);
     if (multicast && !s->datagram) return -101;
-    if (!e->port && s->kind != KIND_PING && s->kind != KIND_RAW) return -101;
+    if (!e->port && s->kind != KIND_PING && s->kind != KIND_RAW && !(connecting && s->kind == KIND_DGRAM)) return -101;
     if (ip6a_linklocal(&e->address) || (multicast && ip6a_mc_scope(&e->address) <= 2)) {
         unsigned scope = e->scope ? e->scope : s->bound_dev ? s->bound_dev : multicast && s->mcast_if6 ? s->mcast_if6 : s->bound_scope;
         if (!scope && multicast) {   /* Linux: the multicast route's device (ff00::/8), not EINVAL */
@@ -519,7 +522,7 @@ static int connect_address(struct inet_socket* s, uint64_t pointer, uint64_t siz
     }
     if (s->family == AF_INET6 && is4(&e.address) && s->v6only) return -101;
     if (s->family == AF_INET6 && !is4(&e.address) && is4(&s->bound) && !any4(&s->bound)) return -22;   /* bound to an IPv4-mapped address */
-    error = route_check(s, &e); if (error) return error;
+    error = route_check(s, &e, true); if (error) return error;
     if (s->kind == KIND_RAW) { s->remote = e.address; s->remote_scope = e.scope; s->read_closed = s->write_closed = false; changed(s); return 0; }
     struct ip6a source; uint32_t source_scope;
     if (!choose_source(s, &e, &source, &source_scope)) return -99;
@@ -813,7 +816,7 @@ static int64_t datagram_send(struct inet_socket* s, const struct iovec64* vector
     if (control && control->ifindex && !e.scope && !is4(&e.address) &&
         (ip6a_linklocal(&e.address) || (ip6a_multicast(&e.address) && ip6a_mc_scope(&e.address) <= 2)))
         e.scope = control->ifindex;   /* IPV6_PKTINFO names the interface (avahi sends to ff02::fb this way) */
-    int error = route_check(s, &e); if (error) return error;
+    int error = route_check(s, &e, false); if (error) return error;
     bool v6 = !is4(&e.address);
     bool dontfrag = v6 ? s->dontfrag6 || s->pmtudisc6 == 2 || s->pmtudisc6 == 3 || (control && control->dontfrag) : s->pmtudisc4 == 2 || s->pmtudisc4 == 3;
     if (dontfrag && !(s->kind == KIND_RAW && s->hdrincl)) {   /* EMSGSIZE at once, as Linux's ip_append_data / ip6_append_data */

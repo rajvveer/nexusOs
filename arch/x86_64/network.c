@@ -22,7 +22,8 @@
 volatile uint32_t system_ticks;
 static bool ready,stack;   /* ready: a NIC drives the wire; stack: IP/TCP/UDP are up (loopback works without a NIC) */
 bool native_network_available(void) { return ready; }
-uint64_t native_network_background_pages(void) { tcp_collect(); return tcp_background_pages() + inet_background_pages() + net_background_pages(); }
+uint64_t nl80211_background_pages(void);   /* nl80211.c */
+uint64_t native_network_background_pages(void) { tcp_collect(); return tcp_background_pages() + inet_background_pages() + net_background_pages() + nl80211_background_pages(); }
 void igmp_poll(uint64_t now);
 void ip4_hold_poll(uint64_t now);   /* net4.c: one-shot packets waiting for ARP */
 void native_network_init(void) {

@@ -111,6 +111,9 @@ static int chmod_target(const char* path, struct open_file* bound, struct open_f
     }
     struct linux_stat st; int error = native_path_stat(path, NULL, true, &st); if (error) return error;
     if (shm_path(path)) return shm_chmod_path(path, (uint32_t)mode);
+    /* root's chmod of a proc file (Android init: /proc/cmdline 0440) is accepted and the synthesized modes stay, as on
+     * an ext4 root (vfs.c do_chmod): a container on a FAT32 desktop disk starts the same way */
+    if (proc_path(path) && credentials_capable(credentials_current(), NULL, 3)) return 0;
     if (st.dev != 1) return credentials_capable(credentials_current(), NULL, 3) ? -30 : -1;
     fat32_file_t file; if (!fat32_lookup(path, &file)) return -2;
     return fat_chmod(path, &file, mode);
@@ -374,7 +377,11 @@ int64_t fsext_call(struct registers* r) {
     case 452: return chmod_call(r->rdi, r->rsi, r->rdx, r->r10, true);
     case 91: { struct open_file* f = fd_lookup(r->rdi); return f ? chmod_target(NULL, NULL, f, r->rsi) : -9; }
     case 92: case 94: return chown_call(AT_FDCWD, r->rdi, r->rsi, r->rdx, r->rax == 94 ? AT_SYMLINK_NOFOLLOW : 0);
-    case 93: { struct open_file* f = fd_lookup(r->rdi); return f ? chown_target(NULL, f, true, r->rsi, r->rdx) : -9; }
+    case 93: {
+        struct open_file* f = fd_lookup(r->rdi); if (!f) return -9;
+        int s = fd_socket_chown(f, (uint32_t)r->rsi, (uint32_t)r->rdx);   /* sockets keep an owner on vfat roots too */
+        return s != 1 ? s : chown_target(NULL, f, true, r->rsi, r->rdx);
+    }
     case 260: return chown_call(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
     case 76: return truncate_call(r->rdi, (int64_t)r->rsi);
     case 269: return access_call(r->rdi, r->rsi, r->rdx, 0);

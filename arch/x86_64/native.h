@@ -418,6 +418,8 @@ struct pid_namespace* pid_namespace_root(void);
 struct pid_namespace* pid_namespace_create(struct pid_namespace* parent, struct credentials* owner, int* error);
 void pid_namespace_retain(struct pid_namespace* space);
 void pid_namespace_release(struct pid_namespace* space);
+struct pid_namespace* proc_pid_view(void);              /* kernel.c: the namespace of the /proc the caller sees */
+void proc_view_forget(struct pid_namespace* space);     /* kernel.c: a namespace ends (pid.c) */
 bool pid_namespace_contains(struct pid_namespace* ancestor, struct pid_namespace* space);
 struct pid_identity* pid_allocate(struct pid_namespace* space);
 void pid_publish(struct pid_identity* pid);
@@ -529,7 +531,7 @@ bool sound_available(void);
 bool sound_capture_available(void);   /* pcmC0D0c: the engine has an input path */
 void sound_poll(void);
 int sound_open_check(unsigned node, uint64_t flags);
-void sound_open(unsigned node, struct input_reader* reader);
+void sound_open(unsigned node, struct input_reader* reader, bool container);   /* container: a container's node opened it */
 void sound_close(unsigned node, struct input_reader* reader);
 int64_t sound_ioctl(unsigned node, uint64_t command, uint64_t argument, uint64_t flags, struct input_reader* reader);
 int64_t sound_io(unsigned node, uint64_t buffer, uint64_t count, bool write, uint64_t flags, struct input_reader* reader);
@@ -577,6 +579,12 @@ int64_t task_personality_call(uint64_t persona);
 void task_set_ptracer(int64_t pid);   /* Yama PR_SET_PTRACER */
 int native_yama_scope(void);          /* /proc/sys/kernel/yama/ptrace_scope */
 uint64_t task_net_namespace(void);    /* 0 = root network namespace; non-zero = isolated (CLONE_NEWNET) */
+/* PR_NEXUS_NET_SHADOW (prctl 0x4E585302, 1 = set, 0 = get): the process and its descendants change no network
+ * configuration - their netlink/ioctl/sysctl changes succeed without effect (netlink.c). The Android container's
+ * init gets it (android_user.c): Android configures "its" interface like a phone in the desktop's own stack. */
+#define PR_NEXUS_NET_SHADOW 0x4E585302
+bool task_net_shadow(void);
+void task_set_net_shadow(void);
 /* network / IPC namespaces (namespaces.c): reference-counted slots, 0 = the initial namespace */
 enum { NSOBJ_NET, NSOBJ_IPC };
 int nsobj_create(unsigned kind, struct user_namespace* owner);   /* new slot or -ENOSPC */
@@ -711,6 +719,7 @@ int proc_descriptor_path(struct proc_handle* handle, char* result, unsigned capa
 struct open_file* fd_lookup_table(struct descriptor_table* table, uint64_t fd);
 int fd_next_number(struct descriptor_table* table, uint32_t minimum);
 int fd_description_stat(struct open_file* description, struct linux_stat* stat);
+int fd_socket_chown(struct open_file* f, uint32_t uid, uint32_t gid);   /* fchown of a socket (kernel.c); 1: not a socket */
 int fd_information(struct descriptor_table* table, uint32_t fd, uint64_t values[4]);
 unsigned fd_information_text(struct descriptor_table* table, uint32_t fd, char* out, unsigned capacity);   /* fdinfo.c lines */
 unsigned kfmt(char* out, unsigned capacity, unsigned used, const char* format, ...);   /* fdinfo.c: small formatter */

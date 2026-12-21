@@ -70,6 +70,7 @@ struct unix_socket {
     struct unix_socket *pending_head, *pending_tail, *pending_next;
     unsigned pending_count, backlog;
     int error;
+    uint64_t receive_timeout, send_timeout;   /* SO_RCVTIMEO (receives, accept) / SO_SNDTIMEO, ns; 0 = wait forever */
     struct packet *head, *tail;
     struct unix_socket* closing_next;
     unsigned queued; bool dgram_connected; struct unix_address dgram_peer;   /* unconnected SOCK_DGRAM */
@@ -286,50 +287,78 @@ static int controls_write(struct unix_socket* socket, const struct packet* packe
     }
     message->control_size = written; return 0;
 }
+/* bytes [skip, skip + length) of the caller's buffers */
+static bool vectors_writable(const struct iovec64* vectors, uint64_t count, uint64_t skip, uint64_t length) {
+    for (uint64_t i = 0; i < count && length; i++) {
+        if (skip >= vectors[i].size) { skip -= vectors[i].size; continue; }
+        uint64_t size = vectors[i].size - skip < length ? vectors[i].size - skip : length;
+        if (size && !accessible(vectors[i].address + skip, size, true)) return false;
+        length -= size; skip = 0;
+    }
+    return true;
+}
+static void vectors_fill(const struct iovec64* vectors, uint64_t count, uint64_t skip, struct packet* packet, uint64_t from, uint64_t length) {
+    for (uint64_t i = 0; i < count && length; i++) {
+        if (skip >= vectors[i].size) { skip -= vectors[i].size; continue; }
+        uint64_t size = vectors[i].size - skip < length ? vectors[i].size - skip : length;
+        packet_copy(packet, from, (void*)(vectors[i].address + skip), size);
+        from += size; length -= size; skip = 0;
+    }
+}
+static uint64_t deadline_after(uint64_t timeout) {
+    if (!timeout) return 0;
+    uint64_t now = native_clock_ns(); return timeout > ~0ULL - now ? ~0ULL : now + timeout;
+}
+/* a blocking wait bounded by SO_RCVTIMEO: expiry is EAGAIN, as Linux */
+static int wait_bounded(void* channel, uint64_t deadline) {
+    if (!deadline) return task_wait_channel(channel);
+    int error = task_wait_until(channel, deadline); return error == -110 ? -11 : error;
+}
 static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count,
                                uint64_t capacity, struct message64* message, uint64_t flags) {
-    if (flags & ~(DONTWAIT | PEEK | (uint64_t)TRUNC | 0x100ULL | 0x40000000ULL)) return -95;
-    if (socket->type == 1 && (flags & 0x100)) return -95;
+    if (flags & 0x1ULL) return -95;   /* Linux unix_stream_recvmsg rejects only MSG_OOB; other flags are ignored */
+    /* MSG_WAITALL on a stream (Android init's property protocol): packets until the buffers are full, the stream
+     * ends, an error or a signal; a later packet that carries descriptors ends the call before it (its rights stay) */
+    bool waitall = socket->type == 1 && (flags & 0x100) && !(flags & PEEK);
     message->flags = 0; message->name_size = 0;
     if (socket->state != CONNECTED) return -107;
+    uint64_t total = 0, deadline = deadline_after(socket->receive_timeout);
     for (;;) {
-        struct unix_socket* peer = socket->peer;
-        if (!socket->head && socket->error) {
-            int error = socket->error; socket->error = 0; event_source_changed(socket, 0); return -error;
+        for (;;) {
+            struct unix_socket* peer = socket->peer;
+            if (!socket->head && socket->error) {
+                if (total) return (int64_t)total;
+                int error = socket->error; socket->error = 0; event_source_changed(socket, 0); return -error;
+            }
+            if (socket->read_closed || (!socket->head && (!peer || peer->write_closed))) { if (!total) message->control_size = 0; return (int64_t)total; }
+            if (!capacity && socket->type == 1) { message->control_size = 0; return 0; }
+            if (socket->head) break;
+            if (flags & DONTWAIT) return total ? (int64_t)total : -11;
+            int error = wait_bounded(socket, deadline); if (error) return total ? (int64_t)total : error;
         }
-        if (socket->read_closed || (!socket->head && (!peer || peer->write_closed))) { message->control_size = 0; return 0; }
-        if (!capacity && socket->type == 1) { message->control_size = 0; return 0; }
-        if (socket->head) break;
-        if (flags & DONTWAIT) return -11;
-        int error = task_wait_channel(socket); if (error) return error;
-    }
-    struct packet* packet = socket->head;
-    uint64_t remaining = packet->size - packet->consumed;
-    uint64_t wanted = capacity < remaining ? capacity : remaining, check = wanted;
-    for (uint64_t i = 0; i < count && check; i++) {
-        uint64_t size = vectors[i].size < check ? vectors[i].size : check;
-        if (size && !accessible(vectors[i].address, size, true)) return -14;
-        check -= size;
-    }
-    int error = controls_write(socket, packet, message, flags); if (error) return error;
-    uint64_t done = 0;
-    for (uint64_t i = 0; i < count && done < wanted; i++) {
-        uint64_t bytes = vectors[i].size < wanted - done ? vectors[i].size : wanted - done;
-        packet_copy(packet, packet->consumed + done, (void*)vectors[i].address, bytes); done += bytes;
-    }
-    if (socket->type != 1 && wanted < remaining) message->flags |= TRUNC;
-    if (!(flags & PEEK)) {
-        if (socket->type != 1 || wanted == remaining) {
-            socket->head = packet->next; if (!socket->head) socket->tail = NULL;
-            if (socket->queued) socket->queued--;
-            packet_free(packet); task_wake_channel(socket);   /* a datagram sender may wait for queue room */
-        } else {
-            packet->consumed += wanted;
-            release_rights(packet);
+        struct packet* packet = socket->head;
+        if (total && packet->rights_count) return (int64_t)total;
+        uint64_t remaining = packet->size - packet->consumed, room = capacity - total;
+        uint64_t wanted = room < remaining ? room : remaining;
+        if (!vectors_writable(vectors, count, total, wanted)) return total ? (int64_t)total : -14;
+        if (!total) { int error = controls_write(socket, packet, message, flags); if (error) return error; }
+        vectors_fill(vectors, count, total, packet, packet->consumed, wanted);
+        uint64_t done = wanted;
+        if (socket->type != 1 && wanted < remaining) message->flags |= TRUNC;
+        if (!(flags & PEEK)) {
+            if (socket->type != 1 || wanted == remaining) {
+                socket->head = packet->next; if (!socket->head) socket->tail = NULL;
+                if (socket->queued) socket->queued--;
+                packet_free(packet); task_wake_channel(socket);   /* a datagram sender may wait for queue room */
+            } else {
+                packet->consumed += wanted;
+                release_rights(packet);
+            }
         }
+        event_source_changed(socket, 0);
+        total += done;
+        if (!waitall || total == capacity) return socket->type != 1 && (flags & TRUNC) ? (int64_t)remaining : (int64_t)total;
     }
-    event_source_changed(socket, 0);
-    return socket->type != 1 && (flags & TRUNC) ? (int64_t)remaining : (int64_t)done;
 }
 /* ---- connectionless SOCK_DGRAM ---- */
 static struct binding* abstract_binding(const struct unix_address* address);
@@ -388,14 +417,15 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
 /* one datagram from the socket's own queue; *from gets the sender's address */
 static int64_t dgram_receive(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count, uint64_t capacity,
                              struct message64* message, uint64_t flags, struct unix_address* from) {
-    if (flags & ~(DONTWAIT | PEEK | (uint64_t)TRUNC | 0x100ULL | 0x40000000ULL)) return -95;
+    if (flags & 0x1ULL) return -95;   /* Linux unix_dgram_recvmsg rejects only MSG_OOB */
     message->flags = 0; message->name_size = 0; from->length = 0;
+    uint64_t deadline = deadline_after(socket->receive_timeout);
     for (;;) {
         if (!socket->head && socket->error) { int error = socket->error; socket->error = 0; return -error; }
         if (socket->head) break;
         if (socket->read_closed) { message->control_size = 0; return 0; }
         if (flags & DONTWAIT) return -11;
-        int error = task_wait_channel(socket); if (error) return error;
+        int error = wait_bounded(socket, deadline); if (error) return error;
     }
     struct packet* packet = socket->head;
     from->length = packet->source_length; memcpy(from->name, packet->source, packet->source_length);
@@ -566,11 +596,12 @@ static int socket_connect(struct unix_socket* socket, uint64_t pointer, uint64_t
 }
 static int socket_accept(struct unix_socket* listener, uint64_t address, uint64_t size_pointer, uint64_t flags, bool nonblock) {
     if (flags & ~(0x80000ULL | 0x800ULL)) return -22;
+    uint64_t deadline = deadline_after(listener->receive_timeout);
     for (;;) {
         if (listener->state != LISTENING || listener->read_closed) return -22;
         if (listener->pending_head) break;
         if (nonblock) return -11;
-        int error = task_wait_channel(listener); if (error) return error;
+        int error = wait_bounded(listener, deadline); if (error) return error;
     }
     struct unix_socket* child = listener->pending_head;
     if (address) { int error = address_output(address, size_pointer, &child->peer_address, false); if (error) return error; }
@@ -599,6 +630,24 @@ static int socketpair_create(uint64_t domain, uint64_t type, uint64_t protocol, 
 }
 static int socket_option(struct unix_socket* socket, struct registers* r, bool get) {
     if (r->rsi != 1) return -92;
+    if (r->rdx == 20 || r->rdx == 21 || r->rdx == 66 || r->rdx == 67) {   /* SO_RCVTIMEO / SO_SNDTIMEO (old and new: a 64-bit timeval) */
+        uint64_t* target = r->rdx == 21 || r->rdx == 67 ? &socket->send_timeout : &socket->receive_timeout;
+        int64_t time[2];
+        if (get) {
+            if (!accessible(r->r8, 4, true)) return -14;
+            uint32_t size = uget32(r->r8); if (size > 16) size = 16;
+            time[0] = (int64_t)(*target / 1000000000ULL); time[1] = (int64_t)(*target % 1000000000ULL / 1000);
+            if (size && !accessible(r->r10, size, true)) return -14;
+            copy_to_user((void*)r->r10, time, size); uput32(r->r8, size); return 0;
+        }
+        if (r->r8 < 16) return -22;
+        if (!accessible(r->r10, 16, false)) return -14;
+        copy_from_user(time, (void*)r->r10, 16);
+        if (time[0] < 0 || time[1] < 0 || time[1] >= 1000000) return -33;
+        uint64_t micros = (uint64_t)time[1] * 1000;
+        if ((uint64_t)time[0] > (~0ULL - micros) / 1000000000ULL) return -22;
+        *target = (uint64_t)time[0] * 1000000000ULL + micros; return 0;
+    }
     if (!get) {
         if (r->rdx != 16 && r->rdx != 2) return -92;
         if (r->r8 < 4) return -22;

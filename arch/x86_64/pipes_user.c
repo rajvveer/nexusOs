@@ -101,6 +101,18 @@ int main(int argc, char** argv) {
     record[0] = (struct iovec){output, 200}; record[1] = (struct iovec){output + 200, 300};
     CHECK(readv(pair[1], record, 2) == 444 && !memcmp(source, output, 444));
     CHECK(close(pair[0]) == 0 && close(pair[1]) == 0);
-    puts("[64] PIPE ALL PASSED: buffering/resize, nonblocking/EOF, fork transfer, atomic concurrent writev, SIGPIPE and vector validation");
+    /* FIONREAD on regular files (Linux: size less the position, negative past the end): Android's
+     * FileInputStream.available(), which AtomicFile.readFully sizes its buffer by. A disk file and a memfd. */
+    int file = open("/bin/pipes64", O_RDONLY | O_CLOEXEC); struct stat file_stat;
+    CHECK(file >= 0 && fstat(file, &file_stat) == 0 && file_stat.st_size > 200);
+    CHECK(ioctl(file, FIONREAD, &available) == 0 && available == (int)file_stat.st_size);
+    CHECK(lseek(file, 100, SEEK_SET) == 100 && ioctl(file, FIONREAD, &available) == 0 && available == (int)file_stat.st_size - 100);
+    CHECK(read(file, output, 50) == 50 && ioctl(file, FIONREAD, &available) == 0 && available == (int)file_stat.st_size - 150);
+    CHECK(lseek(file, file_stat.st_size + 10, SEEK_SET) == file_stat.st_size + 10 && ioctl(file, FIONREAD, &available) == 0 && available == -10);
+    CHECK(ioctl(file, FIONREAD, (int*)8) == -1 && errno == EFAULT && close(file) == 0);
+    int memory = (int)syscall(SYS_memfd_create, "fionread", 1U);
+    CHECK(memory >= 0 && write(memory, source, 5000) == 5000 && ioctl(memory, FIONREAD, &available) == 0 && available == 0);
+    CHECK(lseek(memory, 1000, SEEK_SET) == 1000 && ioctl(memory, FIONREAD, &available) == 0 && available == 4000 && close(memory) == 0);
+    puts("[64] PIPE ALL PASSED: buffering/resize, nonblocking/EOF, fork transfer, atomic concurrent writev, SIGPIPE and vector validation, FIONREAD of files");
     return 0;
 }

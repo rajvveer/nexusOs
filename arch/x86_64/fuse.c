@@ -711,6 +711,8 @@ static int fu_mount_common(struct mount* m, char* options, bool block) {
         else if (!strcmp(key, "allow_other")) fsflags |= MOUNT_F_ALLOW_OTHER;
         else if (!strcmp(key, "max_read") && number) max_read = (uint32_t)v;
         else if (!strcmp(key, "blksize") && number) { if (!block) return -22; }
+        else if (!strcmp(key, "context") || !strcmp(key, "fscontext") || !strcmp(key, "defcontext") || !strcmp(key, "rootcontext") ||
+                 !strcmp(key, "seclabel")) {}   /* SELinux labels (Android's vold mounts /mnt/user/N/emulated with them): no SELinux here */
         else return -22;
     }
     if (fd < 0 || !have_root || !have_uid || !have_gid || (rootmode & S_IFMT) != S_IFDIR) return -22;

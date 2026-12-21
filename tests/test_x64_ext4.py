@@ -112,7 +112,7 @@ WRITE_MARKERS = ['[64] DIRECTORY API PASSED', '[64] FILE WRITE API PASSED', '[64
                  '[64] POSIX PERMISSIONS PASSED', '[64] POSIX LINKS PASSED', '[64] POSIX SYMLINKS PASSED', '[64] POSIX RENAME PASSED',
                  '[64] POSIX HOLES PASSED', '[64] POSIX 5GiB SPARSE PASSED', '[64] POSIX STATX/TIMES PASSED', '[64] POSIX USER ALL PASSED',
                  '[64] POSIX ROOT PASSED', '[64] POSIX ROOT ALL PASSED', '[64] FSFIX EXT4 PASSED', '[64] POSIX PTRACE PASSED',
-                 '[64] FSFIX XATTR PASSED']
+                 '[64] FSFIX XATTR PASSED', '[64] XATTR USER PASSED', '[64] XATTR ROOT PASSED']
 
 
 def campaign_disk(accel):
@@ -153,6 +153,12 @@ def verify_writes(disk):
         assert persist.get_time('mtime') == 1300000000 * 10**9 + 777777777
         _, sparse = node('/home/nexus/posix-persist/sparse')
         assert sparse.size == 4 * 2**30 + 10 and sparse.blocks == 8, (sparse.size, sparse.blocks)
+        x = fs.xattrs(persist)   # xattr_regress_ext4.h: in the inode, in the external block, an access ACL
+        assert persist.file_acl and x.get((1, b'small')) == b'in-inode', sorted(x)
+        assert x.get((1, b'big')) == bytes((i * 13 + 1) & 255 for i in range(1500)), sorted(x)
+        assert ext4lib.acl_entries(x[(2, b'')]) == [(1, 6, None), (2, 4, 1234), (4, 4, None), (0x10, 4, None), (0x20, 0, None)]
+        _, pdir = node('/home/nexus/posix-persist')
+        assert ext4lib.acl_entries(fs.xattrs(pdir)[(3, b'')]) == [(1, 7, None), (4, 5, None), (0x20, 0, None)]
         dino, index = node('/home/nexus/posix-persist/index')
         assert index.flags & ext4lib.INDEX_FL, 'large directory was not indexed'
         assert len([n for n, _, _ in fs.dir_entries(dino) if n not in (b'.', b'..')]) == 600
@@ -173,7 +179,7 @@ def campaign_writes(accel):
         if round_:
             for m in ('[64] PERSISTED FILE READ PASSED', '[64] FILEMAP persisted bytes survived reboot PASS',
                       '[64] UNIX persistent socket type survived reboot PASS', '[64] UNIX persistent symlink survived reboot PASS',
-                      '[64] POSIX PERSISTED PASSED'):
+                      '[64] POSIX PERSISTED PASSED', '[64] XATTR PERSISTED PASSED'):
                 assert m in log, (m, log[-4000:])
         stats = check_image(disk)
         verify_writes(disk)
