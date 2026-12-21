@@ -1237,7 +1237,7 @@ NexusOS/
 | **i686-elf-gcc** | Cross-compiler (GCC targeting i386-elf, no hosted libc) |
 | **i686-elf-ld** | Cross-linker |
 | **QEMU** | `qemu-system-x86_64` for native Aurora; `qemu-system-i386` for legacy |
-| **Rust 1.88+ and Cargo** | Build the [native host tools](userland/README.md#rust-host-tools) and run their tests |
+| **Rust 1.88+ and Cargo** | Build the [native host tools](userland/README.md#rust-host-tools) and [x86-64 kernel routines](arch/x86_64/rust/README.md). Install the kernel target with `rustup target add x86_64-unknown-none` |
 | **Python 3** | Required by the x86-64 build driver, image conversion and VM tests |
 
 ### Build Commands

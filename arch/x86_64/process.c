@@ -1,5 +1,6 @@
 /* Preemption and blocking kernel continuations on every CPU, under the big kernel lock (smp.c). */
 #include "native.h"
+#include "rust_core.h"
 #include "gpu.h"
 #include "swap.h"
 #include "../../kernel/string.h"
@@ -194,12 +195,15 @@ static void kick(struct task* t) {
     else if (t != current) smp_send_ipi(t->cpu, VEC_WAKE); /* signal or exit must be noticed now */
 }
 static void task_ready(struct task* t) {
-    t->state = RUNNABLE; t->runnable_since = native_clock_ns(); rq_add(t); kick(t);
+    t->state = RUNNABLE; t->runnable_since = native_clock_ns(); rq_add(t);
     /* Sleepers rejoin near the front, but never with an unbounded backlog of credit. */
     uint64_t floor = min_vruntime > WAKE_CREDIT_NS ? min_vruntime - WAKE_CREDIT_NS : 0;
     if (t->vruntime < floor) t->vruntime = floor;
+    kick(t);
 }
-static uint64_t task_weight(const struct task* t);
+static uint64_t charged_runtime(const struct task* t, uint64_t elapsed) {
+    return nexus_sched_vruntime(t->vruntime, elapsed, t->nice, t->policy, t->process->pid);
+}
 static bool should_preempt(void);
 static void terminate(void) __attribute__((noreturn));
 static int futex_wake(uint64_t address, bool private, int count, uint32_t mask);
@@ -487,9 +491,9 @@ static void unlink_task(struct task* t) {
 void task_yield(void) {
     if (!current) return;
     struct task* t = current;
-    uint64_t elapsed = native_clock_ns() - t->run_started;
+    uint64_t now = native_clock_ns(), elapsed = now > t->run_started ? now - t->run_started : 0;
     t->cpu_ns += elapsed; t->process->cpu_ns += elapsed;
-    t->vruntime += elapsed * 1024 / task_weight(t);
+    t->vruntime = charged_runtime(t, elapsed);
     if (t->state == WAITING) { t->voluntary++; t->process->voluntary++; } else if (t->state == RUNNABLE) { t->involuntary++; t->process->involuntary++; }
     cpu_busy_ns[cpu_self()->index % MAX_CPUS] += elapsed;
     fpu_save(t->fpu);
@@ -1573,45 +1577,36 @@ int64_t task_times(uint64_t address) {
     }
     return (int64_t)(native_clock_ns() / 10000000);
 }
-/* Weighted fair scheduling. Weights follow Linux's nice table (nice 0 = 1024, x1.25 per step);
- * the desktop compositor runs as nice -10 and realtime-policy threads as nice -15. */
-static const uint32_t nice_weight[40] = {
-    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
-    9548, 7620, 6100, 4904, 3906, 3121, 2501, 1991, 1586, 1277,
-    1024, 820, 655, 526, 423, 335, 272, 215, 172, 137,
-    110, 87, 70, 56, 45, 36, 29, 23, 18, 15 };
-static uint64_t task_weight(const struct task* t) {
-    int nice = t->nice;
-    if (t->process->pid == 1 && nice > -10) nice = -10;
-    if ((t->policy == 1 || t->policy == 2) && nice > -15) nice = -15;
-    return nice_weight[nice + 20];
-}
 #define PREEMPT_GRANULARITY_NS 1000000ULL
 #define SLICE_MAX_NS 6000000ULL
+static bool preempt_gap(uint64_t running, uint64_t waiting) {
+    return running > waiting && running - waiting > PREEMPT_GRANULARITY_NS;
+}
 static bool should_preempt(void) {
     if (!current || pm_freezing()) return true;   /* system sleep: every task leaves its CPU (pm.c) */
-    uint64_t now = native_clock_ns(), ran = now - current->run_started;
-    bool other = false;
-    uint64_t mine = current->vruntime + ran * 1024 / task_weight(current);
+    uint64_t now = native_clock_ns(), ran = now > current->run_started ? now - current->run_started : 0;
+    uint64_t mine = charged_runtime(current, ran);
     for (struct task* t = runqueue; t; t = t->rq_next) {
         if (t == current || t->state != RUNNABLE || t->on_cpu) continue;
-        other = true;
-        if (t->vruntime + PREEMPT_GRANULARITY_NS < mine) return true;
+        if (ran >= SLICE_MAX_NS || preempt_gap(mine, t->vruntime)) return true;
     }
-    return other && ran >= SLICE_MAX_NS;
+    return false;
 }
-/* No CPU is idle for the woken task `t`: interrupt the CPU whose task is furthest ahead in virtual
+/* No CPU is idle for the woken task `t`: reschedule the CPU whose task is furthest ahead in virtual
  * time if `t` would preempt it (sched_lock held, so each CPU's task stays put). */
 static void wake_preempt(struct task* t) {
     struct cpu* me = cpu_self(); uint64_t now = native_clock_ns(), furthest = 0; int victim = -1;
     for (unsigned i = 0; i < MAX_CPUS; i++) {
         struct cpu* c = &cpus[i]; struct task* u = c->task;
-        if (!c->online || c == me || !u || u == t) continue;
+        if (!c->online || !u || u == t || u->state != RUNNABLE) continue;
         uint64_t ran = now > u->run_started ? now - u->run_started : 0;
-        uint64_t v = u->vruntime + ran * 1024 / task_weight(u);
+        uint64_t v = charged_runtime(u, ran);
         if (v > furthest) { furthest = v; victim = (int)i; }
     }
-    if (victim >= 0 && t->vruntime + PREEMPT_GRANULARITY_NS < furthest) smp_send_ipi((unsigned)victim, VEC_WAKE);
+    if (victim < 0 || !preempt_gap(furthest, t->vruntime)) return;
+    /* The return-to-user path rechecks eligibility after releasing sched_lock. */
+    if (&cpus[victim] == me) me->resched = true;
+    else smp_send_ipi((unsigned)victim, VEC_WAKE);
 }
 /* sched_yield: queue behind every runnable task. */
 void task_sched_yield(void) {
@@ -1619,7 +1614,7 @@ void task_sched_yield(void) {
     sched_lock();
     uint64_t latest = current->vruntime;
     for (struct task* t = runqueue; t; t = t->rq_next) if (t != current && t->state == RUNNABLE && t->vruntime > latest) latest = t->vruntime;
-    current->vruntime = latest + 1;
+    current->vruntime = latest == ~0ULL ? latest : latest + 1;
     sched_unlock();
     task_yield();
 }
@@ -1888,7 +1883,8 @@ static int scheduler(bool bsp) {
         sched_lock();
         struct task *chosen = NULL;
         for (struct task* t = runqueue; t; t = t->rq_next) if (t->state == RUNNABLE && !t->on_cpu) {
-            if (!chosen || t->vruntime < chosen->vruntime || (t->vruntime == chosen->vruntime && t->pid > cursor && t->pid < chosen->pid)) chosen = t;
+            if (!chosen || t->vruntime < chosen->vruntime ||
+                (t->vruntime == chosen->vruntime && nexus_sched_prefer(t->pid, chosen->pid, cursor))) chosen = t;
         }
         if (pm_freezing()) chosen = NULL;   /* system sleep: tasks stay frozen (pm.c) */
         if (!chosen && bsp && no_tasks) { sched_unlock(); break; }
