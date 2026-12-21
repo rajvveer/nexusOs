@@ -69,6 +69,36 @@ To build/install on a separate test disk:
 python -I userland/build.py C:\nexustest\mytest\disk.img
 ```
 
+## Optional Rust acceleration for host disk tools
+
+The host image tools use Python by default. For repeated image builds or checks,
+Rust 1.88+ can accelerate ext4 directory hashes, allocation bitmap scans,
+metadata and journal CRC32C, and FAT32 free-space scans. The checksum code
+detects SSE4.2 on x86-64 and CRC on Arm64 at runtime, with a portable fallback.
+It runs on the build host only. No guest rebuild or Cargo packages are needed.
+
+From the repository root in PowerShell, build and test a local copy.
+
+```powershell
+New-Item -ItemType Directory -Force out | Out-Null
+rustc --edition=2024 --crate-type=cdylib -O userland/native/lib.rs -o out/fs_native.dll
+$env:NEXUS_FS_NATIVE = (Resolve-Path out/fs_native.dll).Path
+python -I userland/tests/test_native.py
+```
+
+On Linux or macOS, use the same steps in a shell.
+
+```sh
+mkdir -p out
+rustc --edition=2024 --crate-type=cdylib -O userland/native/lib.rs -o out/fs_native.so
+export NEXUS_FS_NATIVE="$PWD/out/fs_native.so"
+python3 -I userland/tests/test_native.py
+```
+
+Only point the variable at a trusted library using its absolute path. An
+explicitly configured library must load and pass the checksum self-test before
+the tools can open an image. Unset the variable to return to Python.
+
 ## Tests
 
 ```powershell

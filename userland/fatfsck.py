@@ -324,15 +324,13 @@ class Checker:
         backup = struct.unpack_from('<H', self.boot, 50)[0]
         if 0 < backup < fs.rsv and fs.rd(backup * SECTOR, 90) != bytes(self.boot[:90]):
             r.warnings.append('the backup boot sector differs from the boot sector (not changed)')
-        view = memoryview(fs.fat).cast('I')
-        free = sum(1 for c in range(2, self.n) if not view[c] & 0x0FFFFFFF)   # as the first FAT says (FSInfo must agree)
-        view.release()
+        free = fs.free_clusters()   # as the first FAT says (FSInfo must agree)
         self.check_fat_copies()
         self.check_fat_entries()
         self.walk()
         r.counts['allocated'] = sum(1 for c in range(2, self.n) if self.get(c) not in (0, BAD))
         self.lost()
-        r.counts['free'] = sum(1 for c in range(2, self.n) if self.get(c) == 0)   # after the repair
+        r.counts['free'] = fs.free_clusters()   # after the repair
         info_sector = struct.unpack_from('<H', self.boot, 48)[0]
         info = bytearray(fs.rd(info_sector * SECTOR, SECTOR)) if 0 < info_sector < fs.rsv else None
         if info is not None and struct.unpack_from('<I', info, 0)[0] == 0x41615252 and struct.unpack_from('<I', info, 484)[0] == 0x61417272:
@@ -356,7 +354,7 @@ class Checker:
         if self.recovered: self.write_recovered()
         if self.fat_changed: fs.flush_fat()
         if info is not None:   # the recovered files' directory may have taken a cluster: count again
-            struct.pack_into('<I', info, 488, sum(1 for c in range(2, self.n) if self.get(c) == 0))
+            struct.pack_into('<I', info, 488, fs.free_clusters())
             fs.wr(info_sector * SECTOR, bytes(info))
         fat1 = struct.unpack_from('<I', fs.fat, 4)[0] | CLEAN_BIT | HARD_ERROR_BIT
         struct.pack_into('<I', fs.fat, 4, fat1)
