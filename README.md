@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Files-130+_source-yellow?style=for-the-badge" alt="Files"/>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-All_Rights_Reserved-critical?style=for-the-badge" alt="License: All Rights Reserved"/></a>
 </p>
-
+<h1 align="end">Lodu Lalit</h1>
 <h1 align="center">NexusOS</h1>
 
 <p align="center"><b>A hybrid operating system built entirely from scratch — taking the best of Windows, macOS, and Linux, with none of the bloat.</b></p>
