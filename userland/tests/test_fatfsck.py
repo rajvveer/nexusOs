@@ -13,10 +13,44 @@ base = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / 'arch/x86_64/out/apps6
 work = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(tempfile.mkdtemp(prefix='fatfsck-'))
 work.mkdir(parents=True, exist_ok=True)
 digest = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+
+def check_unusable_tail(image, marker):
+    """A link into a free or bad cluster must end at its predecessor."""
+    shutil.copyfile(base, image)
+    fs = fatfsck.fatput.Fat32(str(image))
+    try:
+        head = fs.alloc(2)
+        tail = fs.fat_get(head)
+        fs.create_entry(fs.rootc, 'TAIL.BIN', 0x20, head, 2 * fs.cl_bytes)
+        fs.fat_set(tail, marker)
+        fs.flush_fat()
+    finally:
+        fs.close()
+
+    before = digest(image)
+    status, report = fatfsck.check(image)
+    assert status == 4 and digest(image) == before
+    assert report.counts['bad_chains'] == 1, report.problems
+    status, report = fatfsck.check(image, repair=True)
+    assert status == 1, report.problems
+    fs = fatfsck.fatput.Fat32(str(image), readonly=True)
+    try:
+        assert fs.fat_get(tail) == marker, 'repair claimed a free or bad cluster'
+        assert fs.chain(head) == [head]
+        _, _, entry = fs.find_name(fs.rootc, 'TAIL.BIN')
+        assert int.from_bytes(entry[28:32], 'little') == fs.cl_bytes
+    finally:
+        fs.close()
+    assert fatfsck.check(image)[0] == 0
+
+
 try:
     clean = work / 'clean.img'; shutil.copyfile(base, clean)
     status, r = fatfsck.check(clean)
     assert status == 0, ('base image not clean', r.problems)
+    for marker in (0, fatfsck.BAD):
+        check_unusable_tail(work / 'tail.img', marker)
     img = work / 'damaged.img'; shutil.copyfile(base, img)
     expect = fatcorrupt.plant(img)
     before = digest(img)

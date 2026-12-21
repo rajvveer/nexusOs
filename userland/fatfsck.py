@@ -111,28 +111,33 @@ class Checker:
 
     def claim(self, first, path, owner_dir):
         """Claim the chain from `first`; truncate it at the first link that is invalid, free or already claimed.
-        Returns the claimed cluster list (empty if `first` itself is unusable)."""
+        Returns the claimed cluster list (None if `first` itself is unusable)."""
         r, claimed = self.r, self.claimed
         if not 2 <= first < self.n: return None, 'starts outside the volume'
-        if self.get(first) == 0: return None, 'starts at a free cluster'
-        if self.get(first) == BAD: return None, 'starts at a bad cluster'
+        v = self.get(first)
+        if v == 0: return None, 'starts at a free cluster'
+        if v == BAD: return None, 'starts at a bad cluster'
         if claimed[first]:
             return None, 'duplicate' if first in self.heads else 'starts at a cluster another entry uses (cross-link)'
         chain = [first]; claimed[first] = 1
-        while True:
-            c = chain[-1]; v = self.get(c)
-            if v >= 0x0FFFFFF8: break
-            why = None
-            if v == 0: why = 'runs into a free cluster'
-            elif v == BAD: why = 'runs into a bad cluster'
-            elif not 2 <= v < self.n: why = 'leaves the volume'
+        while v < 0x0FFFFFF8:
+            if not 2 <= v < self.n: why = 'leaves the volume'
             elif claimed[v]:
-                why = 'loops' if v in set(chain) else 'is cross-linked with another entry at cluster %d' % v
-            if why:
-                r.problem('cross_links' if 'cross' in why else 'bad_chains',
-                          '%s: cluster chain %s after %d clusters; truncated' % (shown(path), why, len(chain)))
-                self.set(c, EOC); break
-            claimed[v] = 1; chain.append(v)
+                why = 'loops' if v in chain else 'is cross-linked with another entry at cluster %d' % v
+            else:
+                # A free or bad marker describes the target cluster itself.
+                # Check it before claiming the target or following its link.
+                link = self.get(v)
+                if link == 0: why = 'runs into a free cluster'
+                elif link == BAD: why = 'runs into a bad cluster'
+                else:
+                    claimed[v] = 1; chain.append(v)
+                    v = link
+                    continue
+            r.problem('cross_links' if 'cross' in why else 'bad_chains',
+                      '%s: cluster chain %s after %d clusters; truncated' % (shown(path), why, len(chain)))
+            self.set(chain[-1], EOC)
+            break
         return chain, None
 
     def free_chain(self, chain):
