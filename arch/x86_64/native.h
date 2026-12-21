@@ -30,7 +30,7 @@ struct cpu {
     uint64_t fallback_top;              /* kernel stack when no task runs */
     uint64_t stack_top, ist_top;        /* application processor: scheduler and IST stacks */
     volatile bool arrived, online, idle, wake_pending;
-    volatile bool resched;              /* wake IPI arrived in kernel mode: re-check preemption */
+    volatile bool resched;              /* local wake or wake IPI: re-check preemption on return */
     volatile int go;
     uint64_t switches;                  /* tasks dispatched on this CPU */
     struct address_space* vm_held;      /* space lock taken with the big lock (NULL: none) */

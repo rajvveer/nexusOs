@@ -5,6 +5,7 @@
  * extents, files beyond 4 GiB), and the orphan list. All metadata changes run inside jbd2
  * transactions (ext4_journal.c); file data is written in place before its transaction commits. */
 #include "ext4_internal.h"
+#include "rust_core.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -196,58 +197,48 @@ static struct ext4_buf* inode_bitmap(uint32_t g) {
 static bool bit_test(const uint8_t* bm, uint32_t i) { return (bm[i >> 3] >> (i & 7)) & 1; }
 static void bit_set(uint8_t* bm, uint32_t i) { bm[i >> 3] |= (uint8_t)(1 << (i & 7)); }
 static void bit_clear(uint8_t* bm, uint32_t i) { bm[i >> 3] &= (uint8_t)~(1 << (i & 7)); }
-static int64_t find_zero(const uint8_t* bm, uint32_t from, uint32_t limit) {
-    uint32_t i = from;
-    while (i < limit) {
-        if (!(i & 63) && i + 64 <= limit) {
-            uint64_t word; memcpy(&word, bm + (i >> 3), 8);
-            if (word == ~0ULL) { i += 64; continue; }
-        }
-        if (!bit_test(bm, i)) return i;
-        i++;
-    }
-    return -1;
-}
 
 /* Allocate up to `want` contiguous blocks near `goal`. */
 static int alloc_blocks(uint64_t goal, uint32_t want, uint64_t* start, uint32_t* got) {
     if (!want) return -E_INVAL;
     if (goal < ext4.first_data_block || goal >= ext4.blocks) goal = ext4.first_data_block;
     uint32_t g0 = (uint32_t)((goal - ext4.first_data_block) / ext4.blocks_per_group);
+    uint32_t offset = (uint32_t)(goal - group_first(g0));
+    uint64_t visits = (uint64_t)ext4.groups + (offset != 0);
     uint32_t prefer = want < 16 ? want : 16;
-    for (int pass = 0; pass < 2; pass++)
-        for (uint32_t k = 0; k <= ext4.groups; k++) {
-            uint32_t g = (g0 + k) % ext4.groups;
-            if (k == ext4.groups && g != g0) break;
+    for (int pass = 0; pass < (prefer == 1 ? 1 : 2); pass++) {
+        uint32_t min_len = pass ? 1 : prefer, g = g0;
+        for (uint64_t k = 0; k < visits; k++, g++) {
+            if (g == ext4.groups) g = 0;
             struct group* gr = &groups[g];
-            if (!gr->free_blocks) continue;
+            if (gr->free_blocks < min_len) continue;
             struct ext4_buf* b = block_bitmap(g); if (!b) return -E_IO;
-            uint32_t n = group_blocks(g), from = (k == 0 && goal >= group_first(g)) ? (uint32_t)(goal - group_first(g)) : 0;
-            if (k == ext4.groups) { n = from; from = 0; } /* wrapped: the part of the goal group before the goal */
-            int64_t i = find_zero(b->data, from, n);
-            while (i >= 0) {
-                uint32_t j = (uint32_t)i;
-                while (j < n && j - (uint32_t)i < want && !bit_test(b->data, j)) j++;
+            uint32_t n = group_blocks(g), from = k == 0 ? offset : 0;
+            /* On wrap, only starts before the goal remain. A run can still span the goal. */
+            uint32_t limit = k == ext4.groups ? offset : n;
+            while (from < limit) {
+                uint32_t i;
+                uint32_t run = nexus_ext4_find_run(b->data, from, limit, n, min_len, want, &i);
+                if (!run) break;
                 uint64_t resume = 0;
-                uint32_t len = quarantine_clip(group_first(g) + (uint64_t)i, j - (uint32_t)i, &resume);
+                uint32_t len = quarantine_clip(group_first(g) + i, run, &resume);
                 if (!len) { /* freed by a transaction still in the log */
                     uint64_t next = resume - group_first(g);
-                    i = next < n ? find_zero(b->data, (uint32_t)next, n) : -1;
+                    if (next >= limit) break;
+                    from = (uint32_t)next;
                     continue;
                 }
-                j = (uint32_t)i + len;
-                if (len >= prefer || pass) {
-                    for (uint32_t x = (uint32_t)i; x < j; x++) bit_set(b->data, x);
-                    if (gr->flags & BG_BLOCK_UNINIT) gr->flags &= ~BG_BLOCK_UNINIT;
-                    ext4_bdirty(b); ext4_brelse(b);
-                    gr->free_blocks -= len; ext4.free_blocks -= len; gr->dirty = true;
-                    *start = group_first(g) + (uint64_t)i; *got = len;
-                    return 0;
-                }
-                i = find_zero(b->data, j, n);
+                if (len < min_len) { from = i + len; continue; }
+                for (uint32_t x = i; x < i + len; x++) bit_set(b->data, x);
+                if (gr->flags & BG_BLOCK_UNINIT) gr->flags &= ~BG_BLOCK_UNINIT;
+                ext4_bdirty(b); ext4_brelse(b);
+                gr->free_blocks -= len; ext4.free_blocks -= len; gr->dirty = true;
+                *start = group_first(g) + i; *got = len;
+                return 0;
             }
             ext4_brelse(b);
         }
+    }
     return -E_NOSPC;
 }
 static int apply_pending_frees(void) {
@@ -1235,14 +1226,14 @@ static int alloc_inode(uint32_t parent, bool dir, uint32_t* out) {
         if (!gr->free_inodes) continue;
         struct ext4_buf* b = inode_bitmap(g); if (!b) return -E_IO;
         uint32_t from = g == 0 ? ext4.first_ino - 1 : 0;
-        int64_t i = find_zero(b->data, from, ext4.inodes_per_group);
-        if (i < 0) { ext4_brelse(b); continue; }
-        bit_set(b->data, (uint32_t)i); ext4_bdirty(b); ext4_brelse(b);
+        uint32_t i, n = ext4.inodes_per_group;
+        if (!nexus_ext4_find_run(b->data, from, n, n, 1, 1, &i)) { ext4_brelse(b); continue; }
+        bit_set(b->data, i); ext4_bdirty(b); ext4_brelse(b);
         if (gr->flags & BG_INODE_UNINIT) gr->flags &= ~BG_INODE_UNINIT;
         gr->free_inodes--; ext4.free_inodes--; if (dir) gr->used_dirs++;
-        if ((uint32_t)i >= ext4.inodes_per_group - gr->itable_unused) gr->itable_unused = ext4.inodes_per_group - (uint32_t)i - 1;
+        if (i >= n - gr->itable_unused) gr->itable_unused = n - i - 1;
         gr->dirty = true;
-        *out = g * ext4.inodes_per_group + (uint32_t)i + 1; return 0;
+        *out = g * n + i + 1; return 0;
     }
     return -E_NOSPC;
 }

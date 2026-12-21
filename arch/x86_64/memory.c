@@ -3,6 +3,7 @@
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 #include "boot_info.h"
+#include "rust_core.h"
 #include "swap.h"
 
 #define PAGE 4096ULL
@@ -144,11 +145,15 @@ bool memory_kernel_buffer(const void* buffer, uint64_t bytes) {
 static uint64_t zone_alloc(uint64_t bytes, uint64_t limit, bool user) {
     if (!bytes || bytes > ~0ULL - PAGE + 1) return 0;
     uint64_t amount = (bytes + PAGE - 1) / PAGE;
-    if (amount > managed - allocated || amount > 0xFFFFFFFFULL) { pressure = true; return 0; }
-    uint32_t needed = (uint32_t)amount;
     spin_acquire(&pmm_lock);
-    /* Twice over the zones, highest first (Linux's fast and slow path): first only a zone that stays above its low
-     * watermark, then any zone (above min for user pages). Memory is short - `pressure`, which wakes kswapd - only
+    if (amount > managed - allocated || amount > 0xFFFFFFFFULL) {
+        pressure = true;
+        spin_release(&pmm_lock);
+        return 0;
+    }
+    uint32_t needed = (uint32_t)amount;
+    /* Twice over the zones, highest first (Linux's fast and slow path): first only zones that stay at or above
+     * low, then the remaining zones (at least min for user pages). Memory is short - `pressure`, which wakes kswapd - only
      * when no zone could take the pages above low: the highest zone filling up while a lower one is free is the
      * normal order of use, not a shortage. */
     for (unsigned strict = 2; strict--;) for (unsigned zi = zone_count; zi--;) {
@@ -156,22 +161,15 @@ static uint64_t zone_alloc(uint64_t bytes, uint64_t limit, bool user) {
         uint32_t available = z->pages - z->reserved - z->used;
         if (z->end > limit || available < needed || (user && available - needed < z->min)) continue;
         if (available - needed < z->low) { if (strict) continue; pressure = true; }
-        for (unsigned pass = 0; pass < 2; pass++) {
-            uint32_t start = pass ? z->reserved : z->hint;
-            for (uint32_t i = start; i + needed <= z->pages;) {
-                uint32_t free = 0;
-                while (free < needed && !z->references[i + free]) free++;
-                if (free == needed) {
-                    for (uint32_t n = 0; n < needed; n++) z->references[i + n] = 1;
-                    allocated += needed; z->used += needed; z->hint = i + needed;
-                    if (z->hint == z->pages) z->hint = z->reserved;
-                    spin_release(&pmm_lock);
-                    uint64_t address = z->begin + (uint64_t)i * PAGE;
-                    memset(phys_to_virt(address), 0, amount * PAGE); return address;
-                }
-                i += free + 1;
-            }
-        }
+        else if (!strict) continue; /* already searched under this lock */
+        uint32_t i = nexus_find_frames(z->references, z->pages, z->reserved, z->hint, needed);
+        if (i < z->reserved || i > z->pages - needed) continue;
+        for (uint32_t n = 0; n < needed; n++) z->references[i + n] = 1;
+        allocated += needed; z->used += needed; z->hint = i + needed;
+        if (z->hint == z->pages) z->hint = z->reserved;
+        spin_release(&pmm_lock);
+        uint64_t address = z->begin + (uint64_t)i * PAGE;
+        memset(phys_to_virt(address), 0, amount * PAGE); return address;
     }
     pressure = true;
     spin_release(&pmm_lock);

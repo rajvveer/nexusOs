@@ -380,6 +380,10 @@ def desktop_audio_options():
 def build():
     OUT.mkdir(exist_ok=True)
     zig = compiler()
+    # Use the freestanding target's soft-float ABI. The kernel owns the FPU state.
+    run('rustc', '--edition=2024', '--crate-type=lib', '--target=x86_64-unknown-none', '--emit=obj',
+        '-Cpanic=abort', '-Ccode-model=kernel', '-Crelocation-model=static', '-Cno-redzone=yes',
+        '-Copt-level=s', '-Cforce-unwind-tables=no', HERE / 'rust/lib.rs', '-o', OUT / 'kernel_rust.o')
     nasm = ROOT / 'tools/nasm-2.16.01/nasm.exe'
     flags = ['cc', '-target', 'x86_64-freestanding-none', '-std=c11', '-O2', '-DNEXUS_NATIVE64=1',
              '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pic',
@@ -596,7 +600,7 @@ def build():
         obj = OUT / (source + '.o')
         run(zig, *flags, '-c', ROOT / 'kernel' / (source + '.c'), '-o', obj)
         drivers.append(obj)
-    link_objs = [OUT / 'entry.o', OUT / 'kernel.o', *drivers]
+    link_objs = [OUT / 'entry.o', OUT / 'kernel.o', OUT / 'kernel_rust.o', *drivers]
     # Pass 1: link without the /proc/kallsyms table (kernel.c/procext.c reference it through weak symbols, so this
     # link resolves them to 0). gen-kallsyms then builds out/kallsyms.bin from this ELF's symbol table.
     run(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
