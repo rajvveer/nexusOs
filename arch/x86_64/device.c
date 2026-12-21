@@ -8,15 +8,17 @@
 
 enum { DIRECTORY, NULL_DEVICE, ZERO_DEVICE, RANDOM_DEVICE, URANDOM_DEVICE, FRAMEBUFFER, INPUT_DIRECTORY, KEYBOARD, MOUSE,
        SOUND_DIRECTORY, SOUND_CONTROL, SOUND_PCM, DRI_DIRECTORY, DRI_CARD, DRI_RENDER, DMABUF, SYNC_FILE, PTS_DIRECTORY, SHM_DIRECTORY, RTC_DEVICE, NET_DIRECTORY,
-       SOUND_CAPTURE, DEVICE_COUNT };
+       SOUND_CAPTURE, BINDER, HWBINDER, VNDBINDER, DEVICE_COUNT };
 static const char* paths[] = {"/dev", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/fb0", "/dev/input", "/dev/input/event0", "/dev/input/event1",
                               "/dev/snd", "/dev/snd/controlC0", "/dev/snd/pcmC0D0p", "/dev/dri", "/dev/dri/card0", "/dev/dri/renderD128",
-                              "/dmabuf:", "anon_inode:sync_file", "/dev/pts", "/dev/shm", "/dev/rtc0", "/dev/net", "/dev/snd/pcmC0D0c"};
-static const unsigned numbers[] = {0, 0x103, 0x105, 0x108, 0x109, 0x1D00, 0, 0xD40, 0xD41, 0, 0x7400, 0x7410, 0, 0xE200, 0xE280, 0, 0, 0, 0, 0xFD00, 0, 0x7418};
+                              "/dmabuf:", "anon_inode:sync_file", "/dev/pts", "/dev/shm", "/dev/rtc0", "/dev/net", "/dev/snd/pcmC0D0c",
+                              "/dev/binder", "/dev/hwbinder", "/dev/vndbinder"};   /* binder.c opens these as descriptor objects */
+static const unsigned numbers[] = {0, 0x103, 0x105, 0x108, 0x109, 0x1D00, 0, 0xD40, 0xD41, 0, 0x7400, 0x7410, 0, 0xE200, 0xE280, 0, 0, 0, 0, 0xFD00, 0, 0x7418, 0xA3C, 0xA3D, 0xA3E};
 static bool random_device(unsigned device) { return device == RANDOM_DEVICE || device == URANDOM_DEVICE; }
 static bool input_device(unsigned device) { return device == KEYBOARD || device == MOUSE; }
 static bool sound_device(unsigned device) { return device == SOUND_CONTROL || device == SOUND_PCM || device == SOUND_CAPTURE; }
 static unsigned sound_node(unsigned device) { return device == SOUND_CAPTURE ? 2 : device - SOUND_CONTROL; }   /* sound.c: 0 control, 1 playback, 2 capture */
+static bool binder_node(unsigned device) { return device >= BINDER && device <= VNDBINDER; }
 static bool drm_device(unsigned device) { return device >= DRI_CARD && device <= SYNC_FILE; }
 int device_index(unsigned node) { return DRI_CARD + (int)node; }
 int device_node(unsigned device) { return drm_device(device) ? (int)(device - DRI_CARD) : -1; }
@@ -27,7 +29,7 @@ static bool sound_visible(unsigned device) {   /* card 0 nodes (a USB card can b
 }
 static bool visible(unsigned device) { return device < SOUND_DIRECTORY || (device <= SOUND_PCM && sound_visible(device)) || ((device == DRI_DIRECTORY || device == DRI_CARD) && drm_available()) || (device == DRI_RENDER && drm_render_available()) ||
                                                 device == PTS_DIRECTORY || device == SHM_DIRECTORY || device == RTC_DEVICE || device == NET_DIRECTORY ||
-                                                (device == SOUND_CAPTURE && sound_visible(device)); }
+                                                (device == SOUND_CAPTURE && sound_visible(device)) || binder_node(device); }
 bool device_framebuffer(unsigned device) { return device == FRAMEBUFFER && framebuffer_get(); }
 struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t length, struct input_reader* reader) {
     if (device >= DEVICE_HW) return hwnode_mapping(device, offset, length, reader);
@@ -59,6 +61,7 @@ int device_open_check(unsigned device, uint64_t flags) {
     if (flags & 0x10000) return -20;
     /* shortcut: entropy injection needs a kernel mixing pool; hardware RNG nodes stay read-only. */
     if (random_device(device) && (flags & 3)) return -13;
+    if (binder_node(device)) return -6;   /* kernel.c hands these paths to binder_open() before the device table */
     if (drm_device(device)) return device == DRI_CARD || device == DRI_RENDER ? drm_open_check() : -6;
     if (device == RTC_DEVICE) return rtc_device_open_check(flags);   /* power.c */
     if (sound_device(device)) {

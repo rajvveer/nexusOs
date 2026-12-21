@@ -1631,6 +1631,11 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
     bool device = file && file->kind == FD_DEVICE && device_framebuffer(file->device);
     struct memory_file* device_memory = file && file->kind == FD_DEVICE && !device ? device_mapping(file->device, &offset, length, &file->input) : NULL;
     if (!device_memory && file && file->kind == FD_OBJECT && shared) device_memory = packet_mapping(file, &offset, length);   /* AF_PACKET ring */
+    bool binder_area = false;   /* a binder receive area (binder.c), mapped read-only once per process */
+    if (!device_memory && file && file->kind == FD_OBJECT) {
+        int error = 0; device_memory = binder_mapping(file, offset, length, prot, &error); if (error) return error;
+        binder_area = device_memory != NULL;
+    }
     uint64_t blob_physical = 0; unsigned blob_cache = 0; uint32_t blob_token = 0;   /* a mappable host GPU blob: device pages */
     bool blob = file && file->kind == FD_DEVICE && !device && !device_memory &&
                 device_physical_mapping(file->device, offset, length, &file->input, &blob_physical, &blob_cache, &blob_token);
@@ -1686,7 +1691,9 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
     if (file && (file->kind == FD_FILE || file->kind == FD_MEMORY)) strcpy(a->path, file->path);
     else if (device) strcpy(a->path, "/dev/fb0");
     else if (blob) strcpy(a->path, "/dev/dri/renderD128");
+    else if (binder_area) strcpy(a->path, file->path);
     area_insert(a);
+    if (binder_area) binder_mapped(file, address);
     if (lock && !lock_special(a)) { a->locked = true; if (populate) lock_populate(address, address + length, true); }
     return address;
 }
@@ -2624,9 +2631,12 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     unsigned requested = (flags & 3) == 0 ? 1 : (flags & 3) == 1 ? 2 : 3;
     if (kmsg_path(path) && !cg_device(0020000, 0x10b, requested)) return -1;
     if (!strcmp(path, "/dev/net/tun") && !cg_device(0020000, 0xac8, requested)) return -1;
+    int binder_minor = binder_lookup(path);
+    if (binder_minor >= 0 && !cg_device(0020000, (10U << 8) | (unsigned)binder_minor, requested)) return -1;
     if (kmsg_path(path)) return kmsg_open(flags); /* /dev/kmsg (kmsg.c) */
     if (!node_granted && !user_readable(path)) return -13;
     if (!strcmp(path, "/dev/net/tun")) return tun_open(flags);   /* TUN/TAP (tun.c): an FD_OBJECT, not a numbered device */
+    if (binder_minor >= 0) return binder_open(path, flags);       /* /dev/binder, hwbinder, vndbinder (binder.c): FD_OBJECTs */
     int device = device_lookup(path);
     if (device >= 0) {
         struct linux_stat st; device_stat((unsigned)device, &st);
@@ -4624,6 +4634,11 @@ void kernel64_main(void) {
             check(run_file("/bin/aslr64", '0') == 0, "ASLR: PIE/mmap/stack/brk randomized, AT_RANDOM fresh, ADDR_NO_RANDOMIZE honored");
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "ASLR campaign pages reclaimed");
             say("[64] ASLR CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-binder", &writeback_test)) { /* Android binder IPC (tests/test_x64_binder.py) */
+            check(run_file("/bin/binder64", '0') == 0, "BINDER: manager, service and client over /dev/binder");
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "BINDER campaign pages reclaimed");
+            say("[64] BINDER CAMPAIGN PASSED\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-memlayout", &writeback_test)) { /* user space from 64 KiB (tests/test_x64_memlayout.py) */
             char mode[2] = {'0', 0}; fat32_read_file(&writeback_test, 0, 1, mode);

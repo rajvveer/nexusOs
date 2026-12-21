@@ -742,6 +742,11 @@ extern unsigned packet_socket_count;
 bool packet_descriptor(struct open_file* description);
 struct memory_file* packet_mapping(struct open_file* description, uint64_t* offset, uint64_t length);
 int tun_open(uint64_t flags);                                      /* /dev/net/tun (tun.c) */
+/* Android binder IPC (binder.c): /dev/binder, /dev/hwbinder, /dev/vndbinder */
+int binder_lookup(const char* path);                               /* the device's minor (char 10:N), -1: not binder */
+int binder_open(const char* path, uint64_t flags);
+struct memory_file* binder_mapping(struct open_file* description, uint64_t offset, uint64_t length, uint64_t prot, int* error);
+void binder_mapped(struct open_file* description, uint64_t address);
 int netif_ioctl(uint64_t command, uint64_t argument);
 int64_t inet_ioctl(struct inet_socket* socket, uint64_t command, uint64_t argument);   /* inet.c */
 bool netif_proc_text(const char* name, char* out, unsigned capacity);
