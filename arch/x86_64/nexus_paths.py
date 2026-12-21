@@ -22,6 +22,9 @@ fresh checkout needs no setup and nothing points at someone's workspace. A setti
   NEXUS_WINE_SOURCE   wine-10.0.tar.xz (optional, winewayland_build.py)     $NEXUS_CACHE/wine-src/wine-10.0.tar.xz
   NEXUS_GPU_HARNESS   the Chrome GPU perf harness folder (test_x64_gpu_chrome.py)  $NEXUS_DATA/gpu-harness
   NEXUS_GAMES_DISK    the games disk image (games_disk.py; attached when present)   out/games64.img
+  NEXUS_ANDROID_DISK  the Android disk image (android_disk.py; attached when present) out/android64.img
+  NEXUS_ANDROID_IMAGE the Android container disk (tests/android_image.py builds it, test_x64_android.py boots overlays)
+                                                                            $NEXUS_DATA/disks/android-root.img
   NEXUS_QEMU_VENUS    qemu-system-x86_64.exe of a QEMU with Venus for Windows hosts (build.py desktop --vulkan, tests'
                       mode venus; its DLLs next to it, or in NEXUS_QEMU_VENUS_DLLS for tests)       none
 
@@ -111,6 +114,11 @@ def games_disk():
     return Path(setting('NEXUS_GAMES_DISK') or OUT / 'games64.img')
 
 
+def android_disk():
+    """The Android disk image the launcher attaches when it exists (android_disk.py): NEXUS_ANDROID_DISK, default out/android64.img."""
+    return Path(setting('NEXUS_ANDROID_DISK') or OUT / 'android64.img')
+
+
 def unthrottle(pid):
     """Opt a QEMU process out of Windows 11 power throttling (build.py unthrottle); False when not possible."""
     try:
@@ -126,7 +134,8 @@ KNOWN = ('NEXUS_DATA', 'NEXUS_RUNS', 'NEXUS_CACHE', 'NEXUS_TEST_SOURCE', 'NEXUS_
          'NEXUS_APPS_CACHE', 'NEXUS_WINE_CACHE', 'NEXUS_WAYLAND_CACHE', 'NEXUS_WINE_APPS_CACHE', 'NEXUS_GPU_CACHE',
          'NEXUS_APT_PROXY_CACHE', 'NEXUS_EXT4_DEBS_CACHE', 'NEXUS_NET_PKGS', 'NEXUS_STORAGE_PKGS', 'NEXUS_MEM_PKGS',
          'NEXUS_POWER_PKGS', 'NEXUS_HW_PKGS', 'NEXUS_CHROME_DEB', 'NEXUS_WINE_SOURCE', 'NEXUS_GPU_HARNESS',
-         'NEXUS_WINE_ADDONS_CACHE', 'NEXUS_WINE_DOTNET_CACHE', 'NEXUS_GAMES_DISK', 'NEXUS_QEMU_VENUS')
+         'NEXUS_WINE_ADDONS_CACHE', 'NEXUS_WINE_DOTNET_CACHE', 'NEXUS_GAMES_DISK', 'NEXUS_QEMU_VENUS',
+         'NEXUS_ANDROID_IMAGE', 'NEXUS_ANDROID_DISK')
 
 
 def main(argv):

@@ -87,6 +87,7 @@ static const mitem_t M_NEXUS[] = {
     {NULL,0,NULL}, {"Switch User...",UI_ACT_SWITCHUSER,NULL}, {"Log Out...",UI_ACT_LOGOUT,NULL},   /* last: tests click the rows above by position */
 };
 static const mitem_t M_APP[] = {{"Hide",UI_ACT_MINIMIZE,NULL},{"Quit",UI_ACT_CLOSEWIN,"Alt+F4"}};
+static const mitem_t M_APP_ANDROID[] = {{"Hide",UI_ACT_MINIMIZE,NULL},{"Quit",UI_ACT_CLOSEWIN,"Alt+F4"},{NULL,0,NULL},{"Stop Android",UI_ACT_ANDROID_STOP,NULL}};
 static const mitem_t M_FILE[] = {{"New Terminal Window",1,NULL},{"Open Files",2,NULL},{"Open Notes",10,NULL},{NULL,0,NULL},{"Close Window",UI_ACT_CLOSEWIN,"Alt+F4"}};
 static const mitem_t M_EDIT[] = {{"Copy (in application)",DIS,"Ctrl+C"},{"Paste (in application)",DIS,"Ctrl+V"}};
 static const mitem_t M_VIEW[] = {{"Maximize / Restore",UI_ACT_ZOOM,NULL},{"Applications",UI_ACT_LAUNCHPAD,NULL}};
@@ -96,7 +97,11 @@ static const mitem_t M_HELP[] = {{"Desktop Help",14,NULL},{"About This NexusOS",
 #endif
 
 #define N(a) (int)(sizeof(a) / sizeof(a[0]))
+#ifdef NEXUS_AURORA
+static menu_t MENUS[] = {   /* the app menu changes with the app (menubar_app_android) */
+#else
 static const menu_t MENUS[] = {
+#endif
     { "",       M_NEXUS,  N(M_NEXUS) },     /* logo */
     { NULL,     M_APP,    N(M_APP) },       /* app name */
     { "File",   M_FILE,   N(M_FILE) },
@@ -126,6 +131,13 @@ bool menubar_status_add(const menubar_status_t* item) {
 }
 #endif
 static char app_label[32] = "Finder";
+#ifdef NEXUS_AURORA
+void menubar_app_android(bool android) {
+    const mitem_t* items = android ? M_APP_ANDROID : M_APP;
+    if (MENUS[1].items == items || open_menu == 1) return;   /* an open app menu keeps its items */
+    MENUS[1].items = items; MENUS[1].count = android ? N(M_APP_ANDROID) : N(M_APP);
+}
+#endif
 
 /* --- dropdown geometry --- */
 static int menu_width(int m) {

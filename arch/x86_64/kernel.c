@@ -4640,6 +4640,22 @@ void kernel64_main(void) {
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "BINDER campaign pages reclaimed");
             say("[64] BINDER CAMPAIGN PASSED\n"); finish(0x10);
         }
+        if (fat32_lookup("/nexus/test-android", &writeback_test)) { /* Android (Waydroid image) in a container (tests/test_x64_android.py) */
+            /* /nexus/android-display: under the Aurora compositor (bin/desktop64 = desktop.elf), whose Wayland socket
+             * the launcher hands to the container's hwcomposer; the compositor exits when the launcher does.
+             * "desktop": Aurora's desktop as the desktop user, which starts android-session (set-user-ID root) itself,
+             * as on a desktop disk; it runs until the test ends the VM. */
+            fat32_file_t display_marker; const char* argv[] = {"/bin/desktop64", "/bin/android64"}, *traced[] = {"/bin/desktop64", "--trace", "/bin/android64"};
+            const char* desktop_argv[] = {"/bin/desktop64", "--aurora"};
+            bool display = fat32_lookup("/nexus/android-display", &display_marker), trace = display && display_marker.size == 5;   /* "trace": Wayland protocol log */
+            bool desktop = display && display_marker.size == 7;
+            credentials_boot_root(!desktop);   /* LXC runs the container's init as root */
+            trace_processes = !desktop;
+            int status = desktop ? run_file_args(desktop_argv[0], 2, desktop_argv) :
+                         display ? (trace ? run_file_args(traced[0], 3, traced) : run_file_args(argv[0], 2, argv)) : run_file("/bin/android64", '0');
+            say("[64] ANDROID LAUNCHER STATUS="); hex((uint64_t)(int64_t)status); put(10);
+            say("[64] ANDROID RUN DONE\n"); finish(0x10);
+        }
         if (fat32_lookup("/nexus/test-memlayout", &writeback_test)) { /* user space from 64 KiB (tests/test_x64_memlayout.py) */
             char mode[2] = {'0', 0}; fat32_read_file(&writeback_test, 0, 1, mode);
             check(run_file("/bin/memlayout64", mode[0]) == 0, "user space from 64 KiB, MAP_FIXED/MAP_32BIT, low ET_EXEC (mode in log)");

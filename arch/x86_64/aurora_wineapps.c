@@ -7,7 +7,11 @@
  * show, wineapps_launch() runs an entry (Exec unquoted per the Desktop Entry Specification, field codes dropped,
  * working folder from Path), and the icon hook draws the PNG (libpng is loaded on demand; without it, or without
  * the file, macui's generic icon is drawn). Also used by Files: wineapps_open_file() runs .exe/.msi/.lnk/.bat with
- * "wine start /unix FILE". */
+ * "wine start /unix FILE".
+ * Android apps (android_user.c "android-session") are listed the same way: the session daemon keeps one entry per
+ * launchable Android app in $HOME/.local/share/applications/android/<package>.desktop (Exec: android-session launch
+ * <package>, Icon: the PNG Android saved in its /data/icons); their windows (app_id "waydroid.<package>") get the
+ * same icon in the dock (wineapps_package_icon). */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -27,9 +31,10 @@
 #include "aurora_steam.h"   /* the Steam client: Wine's X11 driver, its options, first program of the session */
 #include "../../kernel/framebuffer.h"
 
-struct wineapp { char name[64], exec[1024], path[512], icon[160], desktop[PATH_MAX]; int64_t mtime; uint32_t* pixels; int size; bool icon_tried; };
+struct wineapp { char name[64], exec[1024], path[512], icon[160], desktop[PATH_MAX], package[160]; int64_t mtime; uint32_t* pixels; int size; bool icon_tried, android; };
 static struct wineapp apps[WINEAPPS_MAX];
 static int app_count, scan_budget;   /* directory entries one refresh may still visit */
+static bool scanning_android;       /* scan(): the Android entries (one folder, the package in the file name) */
 static ui_app_t registry[64 + WINEAPPS_MAX];
 static pid_t launchers[16];   /* running launcher processes (start.exe /exec waits for the program, see wineapps_reaped) */
 
@@ -90,6 +95,7 @@ static void scan(const char* directory, int depth) {
         if (n < 9 || strcmp(e->d_name + n - 8, ".desktop")) continue;
         struct wineapp candidate;
         if (!read_entry(full, &candidate)) continue;   /* only a regular file (also behind a symlink) */
+        if (scanning_android) { candidate.android = true; snprintf(candidate.package, sizeof(candidate.package), "%.*s", (int)(n - 8), e->d_name); }
         bool duplicate = false;
         for (int i = 0; i < app_count; i++) if (!strcmp(apps[i].name, candidate.name) && !strcmp(apps[i].exec, candidate.exec)) duplicate = true;
         if (!duplicate) apps[app_count++] = candidate;
@@ -105,6 +111,8 @@ int wineapps_refresh(const ui_app_t* fixed, int fixed_count, int dock_count) {
     const char* home = getenv("HOME"); char root[PATH_MAX];
     snprintf(root, sizeof(root), "%s/.local/share/applications/wine", home && home[0] ? home : "/home/nexus");
     scan(root, 0);
+    snprintf(root, sizeof(root), "%s/.local/share/applications/android", home && home[0] ? home : "/home/nexus");
+    scanning_android = true; scan(root, 6); scanning_android = false;   /* depth 6: that folder only */
     qsort(apps, (size_t)app_count, sizeof(apps[0]), compare_apps);
     for (int i = 0; i < app_count; i++) for (int k = 0; k < old_count; k++)
         if (old[k].pixels && old[k].mtime == apps[i].mtime && !strcmp(old[k].desktop, apps[i].desktop) && !strcmp(old[k].icon, apps[i].icon)) {
@@ -125,6 +133,9 @@ int wineapps_refresh(const ui_app_t* fixed, int fixed_count, int dock_count) {
 }
 const char* wineapps_name(int action) {
     int i = action - WINEAPPS_ACTION_BASE; return i >= 0 && i < app_count ? apps[i].name : NULL;
+}
+bool wineapps_is_android(int action) {
+    int i = action - WINEAPPS_ACTION_BASE; return i >= 0 && i < app_count && apps[i].android;
 }
 /* Exec tokenizer: shell-like quoting (backslash outside quotes; \" \` \$ \\ inside double quotes); field codes removed. */
 static int split_exec(const char* exec, char* storage, size_t size, char** argv, int max) {
@@ -300,5 +311,30 @@ static bool draw_icon(int icon, int x, int y, int size) {
         }
     }
     return true;
+}
+/* The dock's picture of an Android app's window: its listed icon scaled to size x size ARGB (box filter), cached. */
+const uint32_t* wineapps_package_icon(const char* package, int size) {
+    static struct { char package[160]; int size; uint32_t* pixels; } cache[24]; static unsigned next;
+    if (!package || !package[0] || size <= 0 || size > 256) return NULL;
+    for (unsigned k = 0; k < sizeof(cache) / sizeof(*cache); k++) if (cache[k].pixels && cache[k].size == size && !strcmp(cache[k].package, package)) return cache[k].pixels;
+    struct wineapp* app = NULL;
+    for (int i = 0; i < app_count; i++) if (apps[i].android && !strcmp(apps[i].package, package)) { app = &apps[i]; break; }
+    if (!app) return NULL;
+    if (!app->icon_tried) load_icon(app);
+    if (!app->pixels || app->size <= 0) return NULL;
+    uint32_t* out = malloc((size_t)size * size * 4); if (!out) return NULL;
+    for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
+        int x0 = x * app->size / size, x1 = (x + 1) * app->size / size, y0 = y * app->size / size, y1 = (y + 1) * app->size / size;
+        if (x1 <= x0) x1 = x0 + 1; if (y1 <= y0) y1 = y0 + 1;
+        uint32_t a = 0, r = 0, g = 0, b = 0, n = 0;
+        for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
+            uint32_t p = app->pixels[yy * app->size + xx], pa = p >> 24;
+            a += pa; r += (p >> 16 & 255) * pa; g += (p >> 8 & 255) * pa; b += (p & 255) * pa; n++;
+        }
+        out[y * size + x] = a ? (a / n) << 24 | (r / a) << 16 | (g / a) << 8 | b / a : 0;
+    }
+    unsigned k = next++ % (sizeof(cache) / sizeof(*cache));
+    free(cache[k].pixels); cache[k].pixels = out; cache[k].size = size; snprintf(cache[k].package, sizeof(cache[k].package), "%s", package);
+    return out;
 }
 __attribute__((constructor)) static void wineapps_register(void) { ui_set_icon_hook(draw_icon); }

@@ -29,6 +29,8 @@ void menubar_close(void);
 void menubar_layout(const char* app_name);
 /* Conservative rectangle menubar_draw_menu() touches; false when no menu is open. */
 bool menubar_menu_bounds(int* x, int* y, int* w, int* h);
+/* The app menu of an Android app (Hide, Quit, Stop Android) or of any other (Hide, Quit). */
+void menubar_app_android(bool android);
 /* Power status item (aurora_power.c): percent < 0 = no battery; state 1 charging, 2 discharging, 3 charged;
  * brightness = a backlight exists (shown as a sun when there is no battery). Click: UI_ACT_BATTERY. */
 void menubar_set_power(int percent, int state, bool brightness);
