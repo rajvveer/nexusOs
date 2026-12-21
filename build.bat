@@ -330,8 +330,8 @@ if not errorlevel 1 (
     mkisofs -o nexus.iso -b nexus.img -no-emul-boot -V NEXUSOS . >nul 2>&1
     if not errorlevel 1 (echo [OK] nexus.iso via mkisofs & goto :iso_done)
 )
-python mkiso.py nexus.img nexus.iso
-if errorlevel 1 (echo [WARN] ISO generation skipped ^(no tool/python^))
+cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin mkiso -- nexus.img nexus.iso
+if errorlevel 1 (echo [WARN] ISO generation failed ^(check Cargo output^))
 :iso_done
 
 echo.
@@ -345,7 +345,7 @@ goto :eof
 REM ============================================================================
 REM Phase 57 apps: build.bat apps -- kernel + userland (libc, Lua, kilo, games,
 REM coreutils) and inject the binaries into disk.img's FAT32 volume (/disk/bin,
-REM /disk/share). fatput.py only touches LBA 0..20479 (NPFS/persist stay put).
+REM /disk/share). fatput preserves the NPFS and persistence window.
 REM ============================================================================
 :build_x64
 python -I arch\x86_64\build.py %2 %3 %4 %5
@@ -368,20 +368,22 @@ exit /b %errorlevel%
 call :build
 if errorlevel 1 exit /b 1
 if not exist disk.img (
-    python mkfat32.py
+    cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin mkfat32 --
     if errorlevel 1 exit /b 1
 )
-python -I storage.py --ensure
+cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin fatput -- disk.img grow --ensure
 if errorlevel 1 exit /b 1
-python -I userland\build.py
+cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin build-apps --
 exit /b %errorlevel%
 
 :grow_storage
 if not exist disk.img (
-    python mkfat32.py
+    cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin mkfat32 --
     if errorlevel 1 exit /b 1
 )
-if "%~2"=="" (python -I storage.py) else (python -I storage.py "%~2")
+set "STORAGE_MIB=%~2"
+if not defined STORAGE_MIB set "STORAGE_MIB=1024"
+cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin fatput -- disk.img grow "%STORAGE_MIB%"
 exit /b %errorlevel%
 
 :build_and_run
@@ -396,13 +398,10 @@ if "%QEMU%"=="" (
 REM --- Create FAT32 disk image if needed ---
 if not exist disk.img (
     echo [BUILD] Creating 16MB FAT32 disk image...
-    python mkfat32.py
-    if errorlevel 1 (
-        echo [WARN] Python not found, creating raw disk image
-        fsutil file createnew disk.img 16777216 >nul 2>&1
-    )
+    cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin mkfat32 --
+    if errorlevel 1 exit /b 1
 )
-python -I storage.py --ensure
+cargo run --release --locked --manifest-path userland/native/Cargo.toml --bin fatput -- disk.img grow --ensure
 if errorlevel 1 exit /b 1
 "%QEMU%" -cpu max -m 2048 -drive file=nexus.img,format=raw,if=floppy -drive file=disk.img,format=raw,if=ide -boot a -vga none -device virtio-vga -display sdl -serial file:serial.log -netdev user,id=net0,hostfwd=tcp::8080-:8080,hostfwd=tcp::2323-:2323,hostfwd=tcp::5900-:5900,hostfwd=tcp::7070-:7070 -device rtl8139,netdev=net0 -audiodev dsound,id=snd0 -device AC97,audiodev=snd0
 goto :eof

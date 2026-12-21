@@ -133,7 +133,7 @@ def qemu(tag, *, machine='q35', uefi='pflash', whpx=False, smp=2, mem=256, debug
 
 
 def fat_read(volume, path):
-    """Independent FAT16/FAT32 reader (8.3 names) used to verify mkuefi.py output."""
+    """Independent FAT16/FAT32 reader (8.3 names) used to verify mkuefi output."""
     bps, spc, rsv, fats, root_entries = struct.unpack_from('<HBHBH', volume, 11)
     fat16_size = struct.unpack_from('<H', volume, 22)[0]
     fat32 = fat16_size == 0

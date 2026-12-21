@@ -313,6 +313,11 @@ def compiler():
     return executable
 
 
+def host_tool(name):
+    return ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+            ROOT / 'userland/native/Cargo.toml', '--bin', name, '--']
+
+
 def run(*args, cwd=ROOT):
     subprocess.run([str(arg) for arg in args], cwd=cwd, check=True)
 
@@ -593,10 +598,10 @@ def build():
         drivers.append(obj)
     link_objs = [OUT / 'entry.o', OUT / 'kernel.o', *drivers]
     # Pass 1: link without the /proc/kallsyms table (kernel.c/procext.c reference it through weak symbols, so this
-    # link resolves them to 0). gen_kallsyms.py then builds out/kallsyms.bin from this ELF's symbol table.
+    # link resolves them to 0). gen-kallsyms then builds out/kallsyms.bin from this ELF's symbol table.
     run(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
         *link_objs, '-o', OUT / 'kernel.elf')
-    run(sys.executable, '-I', HERE / 'gen_kallsyms.py', OUT / 'kernel.elf', OUT / 'kallsyms.bin')
+    run(*host_tool('gen-kallsyms'), OUT / 'kernel.elf', OUT / 'kallsyms.bin')
     run(nasm, '-f', 'elf64', HERE / 'kallsyms_blob.asm', '-o', OUT / 'kallsyms_blob.o', cwd=OUT)
     # Pass 2 (final): link with the table in its .kallsyms section (after .data, so no text/rodata/data symbol moves).
     link_objs = [*link_objs, OUT / 'kallsyms_blob.o']
@@ -625,18 +630,18 @@ def build():
     run(zig, 'cc', '-target', 'x86_64-uefi-msvc', '-std=c11', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
         '-mno-stack-arg-probe', '-mno-red-zone', '-mno-sse', '-mno-mmx', '-msoft-float', '-nostdlib', '-g0',
         '-Wall', '-Wextra', '-Werror', HERE / 'uefi/bootx64.c', '-o', OUT / 'BOOTX64.EFI')
-    run(sys.executable, '-I', ROOT / 'mkuefi.py', OUT / 'BOOTX64.EFI', OUT / 'kernel.bin', OUT / 'nexus64-uefi.img',
+    run(*host_tool('mkuefi'), OUT / 'BOOTX64.EFI', OUT / 'kernel.bin', OUT / 'nexus64-uefi.img',
         '--efiboot', OUT / 'efiboot.img')
-    run(sys.executable, '-I', ROOT / 'mkiso.py', OUT / 'nexus64.img', OUT / 'nexus64.iso', OUT / 'efiboot.img')
+    run(*host_tool('mkiso'), OUT / 'nexus64.img', OUT / 'nexus64.iso', OUT / 'efiboot.img')
     disk = OUT / 'apps64.img'
     if not disk.exists():
         with disk.open('xb') as image:
             image.truncate(16 * 1024 * 1024)
-        run(sys.executable, '-I', ROOT / 'userland/fatput.py', disk, 'mkdir', 'tmp')   # format the new volume
-        run(sys.executable, '-I', ROOT / 'storage.py', '64', disk)                     # grow before installing
+        run(*host_tool('fatput'), disk, 'mkdir', 'tmp')   # format the new volume
+        run(*host_tool('fatput'), disk, 'grow', '64')                     # grow before installing
     (OUT / 'truncated.elf').write_bytes((OUT / 'disk_user.elf').read_bytes()[:200])
     (OUT / 'native64.dat').write_bytes(bytes((i * 37 + 11) & 255 for i in range(10003)))
-    install = [sys.executable, '-I', ROOT / 'userland/fatput.py', disk,
+    install = [*host_tool('fatput'), disk,
         *[item for name in ('resolv.conf', 'nsswitch.conf', 'hosts') for item in ('put', HERE / 'etc' / name, 'etc/' + name)],
         'mkdir', 'home/nexus', 'mkdir', 'tmp', 'mkdir', 'run/user/1000',
         'put', OUT / 'disk_user.elf', 'bin/selftest64', 'put', OUT / 'truncated.elf', 'bin/truncated64',
@@ -674,8 +679,8 @@ def build():
     install += ['put', OUT / 'runtime/ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2']
     run(*install)
     if disk.stat().st_size < 64 * 1024 * 1024:
-        run(sys.executable, '-I', ROOT / 'storage.py', '64', disk)
-    run(sys.executable, '-I', ROOT / 'userland/fatput.py', disk, 'put', OUT / 'wow32_user.elf', 'bin/wow32',  # after growth: 16 MiB is full
+        run(*host_tool('fatput'), disk, 'grow', '64')
+    run(*host_tool('fatput'), disk, 'put', OUT / 'wow32_user.elf', 'bin/wow32',  # after growth: 16 MiB is full
         'put', OUT / 'memlayout_user.elf', 'bin/memlayout64', 'put', OUT / 'memlayout_exec.elf', 'bin/memlayout-exec64',
         'put', OUT / 'memlayout_low.elf', 'bin/memlayout-low64',
         'put', OUT / 'seccomp_user.elf', 'bin/seccomp64',  # seccomp conformance (tests/test_x64_seccomp.py)
@@ -768,7 +773,7 @@ if __name__ == '__main__':
         if template.exists():
             efi.enroll_varstore(str(template), str(OUT / 'sb-vars.fd'))
             efi.enroll_varstore(str(template), str(OUT / 'sb-vars-hash.fd'), loader_hash=str(OUT / 'BOOTX64.EFI'))
-        run(sys.executable, '-I', ROOT / 'mkuefi.py', OUT / 'BOOTX64-signed.EFI', OUT / 'kernel.bin',
+        run(*host_tool('mkuefi'), OUT / 'BOOTX64-signed.EFI', OUT / 'kernel.bin',
             OUT / 'nexus64-uefi-signed.img', '--kernel-sig', OUT / 'kernel.sig')
         print('[secureboot] out/kernel.sig, out/BOOTX64-signed.EFI, out/sb-vars.fd (PK/KEK/db), out/sb-vars-hash.fd '
               '(+ loader hash), out/nexus64-uefi-signed.img (signed loader) ready')

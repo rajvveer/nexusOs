@@ -24,6 +24,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+MKUEFI = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+          ROOT / 'userland/native/Cargo.toml', '--bin', 'mkuefi', '--']
 OUT = ROOT / 'arch/x86_64/out'
 QEMU = Path(r'C:\Program Files\qemu\qemu-system-x86_64.exe')
 SHARE = QEMU.parent / 'share'
@@ -44,7 +46,7 @@ VARS = WORK / 'vars.fd'; shutil.copyfile(SHARE / 'edk2-i386-vars.fd', VARS)
 
 
 def build_uefi_image(sig_path, image_path):
-    subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'),
+    subprocess.run([*MKUEFI, str(OUT / 'BOOTX64.EFI'), str(OUT / 'kernel.bin'),
                     str(image_path), '--kernel-sig', str(sig_path)], check=True)
 
 

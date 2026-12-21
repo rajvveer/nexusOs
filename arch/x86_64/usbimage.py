@@ -32,6 +32,7 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 import uuid
 import zlib
 
@@ -163,11 +164,12 @@ def build_image(output, size=None, root_from=None, cmdline='', boot_code=None, s
     output = Path(output)
     boot_code = Path(boot_code or OUT / 'usbboot.bin').read_bytes()
     stage2 = bytearray(Path(stage2 or OUT / 'boot2.bin').read_bytes())
-    kernel = Path(kernel or OUT / 'kernel.bin').read_bytes()
-    loader = Path(loader or OUT / 'BOOTX64.EFI').read_bytes()
+    kernel_path = Path(kernel or OUT / 'kernel.bin')
+    kernel = kernel_path.read_bytes()
+    loader = Path(loader or OUT / 'BOOTX64.EFI')
     root_from = Path(root_from or OUT / 'desktop64.img')
     if not root_from.is_file(): raise SystemExit(f'{root_from} not found: pass --root-from (an installed desktop64.img, or out/apps64.img)')
-    assert len(boot_code) == 440 and len(stage2) == 2048 and loader[:2] == b'MZ'
+    assert len(boot_code) == 440 and len(stage2) == 2048
     if len(kernel) > (BIOS_SECTORS - 5) * SECTOR: raise ValueError('kernel.bin does not fit the BIOS boot partition')
     root_offset, root_bytes, root_type = find_root(root_from)
     root_sectors = (root_bytes + SECTOR - 1) // SECTOR
@@ -181,14 +183,13 @@ def build_image(output, size=None, root_from=None, cmdline='', boot_code=None, s
     struct.pack_into('<I', stage2, 0x7F0, BIOS_START + 4)
     stage2[0x700:0x7F0] = (b'NXCMDLINE=' + line.encode('ascii')).ljust(0xF0, b'\0')
     # ESP: CMDLINE.TXT is exactly one data sector (the installer rewrites it in place)
-    mkuefi = module('usbimage_mkuefi', ROOT / 'mkuefi.py')
-    esp = mkuefi.Fat(ESP_SECTORS, True, 'NEXUS ESP', hidden=ESP_START)
-    cmdline_data = (line.encode('ascii') + b' ' * 512)[:511] + b'\n'
-    esp.put('EFI/BOOT/BOOTX64.EFI', loader)
-    esp.put('EFI/NEXUS/KERNEL.BIN', kernel)
-    esp.put('EFI/NEXUS/CMDLINE.TXT', cmdline_data)
-    esp.put('STARTUP.NSH', b'\\EFI\\BOOT\\BOOTX64.EFI\r\n')
-    esp_bytes = esp.finish()
+    build = module('usbimage_build', HERE / 'build.py')
+    with tempfile.TemporaryDirectory() as work:
+        esp = Path(work) / 'esp.img'
+        subprocess.run([*build.host_tool('mkuefi'), loader, kernel_path, esp, '--usb-esp', str(ESP_START),
+                        '--size-mib', str(ESP_SECTORS * SECTOR >> 20), '--cmdline', line], check=True)
+        esp_bytes = esp.read_bytes()
+    cmdline_data = line.encode('ascii').ljust(SECTOR - 1) + b'\n'
     found = [i for i in range(0, len(esp_bytes), SECTOR) if esp_bytes[i:i + SECTOR] == cmdline_data]
     if len(found) != 1: raise ValueError('CMDLINE.TXT sector not unique in the ESP')
     descriptor = bytearray(SECTOR)

@@ -20,6 +20,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+MKUEFI = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+          ROOT / 'userland/native/Cargo.toml', '--bin', 'mkuefi', '--']
 OUT = ROOT / 'arch/x86_64/out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 SHARE = Path(r'C:\Program Files\qemu\share')
@@ -45,7 +47,7 @@ sbefi.verify_pe(signed, ROOT / 'arch/x86_64/uefi/keys/db.der')   # offline edk2-
 
 def boot(tag, loader, tamper_loader, hash_enroll):
     esp = WORK / (tag + '.img')
-    subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(loader), str(OUT / 'kernel.bin'),
+    subprocess.run([*MKUEFI, str(loader), str(OUT / 'kernel.bin'),
                     str(esp), '--kernel-sig', str(sig)], check=True)
     vars_fd = WORK / (tag + '-vars.fd')
     sbefi.enroll_varstore(str(SHARE / 'edk2-i386-vars.fd'), str(vars_fd), loader_hash=str(loader) if hash_enroll else None)

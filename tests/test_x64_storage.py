@@ -5,7 +5,7 @@ python -I tests/test_x64_storage.py <work> [--accel tcg,whpx] [--cases campaign,
 Boots the kernel in QEMU (q35 for AHCI/NVMe, pc for IDE; 2 vCPUs, so application processors poll while
 holding the kernel lock) and asserts serial markers. Cases (all by default; 'timeouts' only with --timeouts):
   campaign  full on-disk campaigns of apps64.img on IDE, AHCI and NVMe; the image must stay unchanged
-  gpt       GPT copies made by userland/gptwrap.py, full campaign each: ESP decoy + NexusOS root on AHCI,
+  gpt       GPT copies made by gptwrap, full campaign each: ESP decoy + NexusOS root on AHCI,
             damaged primary header (backup GPT) on NVMe, 4 KiB logical blocks (4Kn) on NVMe
   multi     IDE (MBR) + AHCI (MBR) + NVMe (GPT NexusOS root, mdts=0 -> 2 MiB commands with chained PRP
             lists) at once: every disk self-tests and the documented root priority selects the NVMe GPT root
@@ -176,7 +176,9 @@ images = WORK / 'images'; images.mkdir(exist_ok=True)
 
 def gpt(name, *options):
     path = images / name; path.unlink(missing_ok=True)
-    subprocess.run([sys.executable, '-I', ROOT / 'userland/gptwrap.py', apps, path, *options], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(['cargo', 'run', '--locked', '--quiet', '--release', '--manifest-path',
+                    ROOT / 'userland/native/Cargo.toml', '--bin', 'gptwrap', '--', apps, path, *options],
+                   check=True, stdout=subprocess.DEVNULL)
     return path
 
 
