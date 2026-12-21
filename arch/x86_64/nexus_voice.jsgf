@@ -1,0 +1,6 @@
+#JSGF V1.0;
+grammar nexus;
+<app> = calculator | calendar | files | notes | photos | paint | settings | terminal | activity monitor | notifications;
+<number> = zero | one | two | three | four | five | six | seven | eight | nine | ten | eleven | twelve | thirteen | fourteen | fifteen | sixteen | seventeen | eighteen | nineteen | twenty;
+<math> = [what is] <number> (plus | minus | times | divided by) <number>;
+public <request> = (open | launch) <app> | what time is it | what is the date | <math> | show commands;

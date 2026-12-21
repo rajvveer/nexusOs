@@ -20,6 +20,7 @@
  * L2CAP (BTPROTO_L2CAP 0) and RFCOMM (BTPROTO_RFCOMM 3) sockets are in bt_l2cap.c / bt_rfcomm.c; AF_ALG in
  * bt_alg.c. SCO, ISO, BNEP, HIDP, CMTP: EPROTONOSUPPORT. Everything runs under the kernel lock. */
 #include "bt.h"
+#include "netdev.h"
 #include "hwnode.h"
 #include "uaccess.h"
 #include "../../kernel/string.h"
@@ -49,7 +50,7 @@ void bt_queue_purge(struct bt_queue* q) { struct bt_pkt* p; while ((p = bt_queue
 /* ---------- the worker: mgmt commands off the writer's context ---------- */
 #define WORKER_STACK (32U * 1024U)
 void usb_context_switch(uint64_t* save, uint64_t load);   /* usb.c: callee-saved registers + stack switch */
-struct mreq { struct mreq* next; void* socket; bool trusted; unsigned length; uint8_t data[]; };
+struct mreq { struct mreq* next; void* socket; bool trusted, desktop; unsigned length; uint8_t data[]; };
 static struct mreq *mreq_head, *mreq_tail; static unsigned mreq_count;
 static uint64_t worker_stack, worker_rsp, worker_caller_rsp, worker_deadline;
 static void* worker_channel; static bool worker_running, worker_ready, worker_waiting;
@@ -79,7 +80,7 @@ static void worker_main(void) {
         if (!r) { usb_context_switch(&worker_rsp, worker_caller_rsp); continue; }   /* idle */
         mreq_head = r->next; if (!mreq_head) mreq_tail = NULL; mreq_count--;
         void mgmt_socket_release_hold(void* socket); bool mgmt_socket_alive(void* socket);
-        if (r->socket && mgmt_socket_alive(r->socket)) mgmt_socket_command(r->socket, r->data, r->length, r->trusted);   /* closed meanwhile: dropped */
+        if (r->socket && mgmt_socket_alive(r->socket)) mgmt_socket_command(r->socket, r->data, r->length, r->trusted, r->desktop);   /* closed meanwhile: dropped */
         if (r->socket) mgmt_socket_release_hold(r->socket);
         bt_free(r, sizeof(*r) + r->length);
     }
@@ -115,7 +116,7 @@ enum { CH_RAW = 0, CH_USER = 1, CH_MONITOR = 2, CH_CONTROL = 3 };
 #define SOCKET_QUEUE 96U
 #define MONITOR_QUEUE 1024U   /* a monitor sees every command, event and mgmt message: room for a reader that starts late */
 struct hci_socket {
-    bool bound; unsigned channel; int dev; uint32_t dev_gen; uint64_t id; uint32_t cookie;
+    bool bound, mgmt_keys, mgmt_agent; unsigned channel; int dev; uint32_t dev_gen; uint64_t id; uint32_t cookie;
     uint32_t type_mask, event_mask[2]; uint16_t opcode; bool data_dir, hci_stamp, so_stamp, monitor_open;
     struct bt_queue rx; char comm[16]; unsigned holds; bool dead;   /* holds: queued mgmt requests (the worker frees a dead one) */
 };
@@ -915,7 +916,7 @@ static int64_t hci_send(struct hci_socket* s, const uint8_t* data, unsigned leng
         if (length < 6) return E_INVAL;
         if (mreq_count >= 64) return -105;                                 /* ENOBUFS */
         struct mreq* r = bt_zalloc(sizeof(*r) + length); if (!r) return E_NOMEM;
-        r->socket = s; r->trusted = bt_privileged(12); r->length = length; memcpy(r->data, data, length); s->holds++;
+        r->socket = s; r->trusted = bt_privileged(12); r->desktop = netlink_admin(); r->length = length; memcpy(r->data, data, length); s->holds++;
         if (mreq_tail) mreq_tail->next = r; else mreq_head = r; mreq_tail = r; mreq_count++;
         worker_run(); return length;
     }
@@ -956,6 +957,8 @@ static int hci_bind(struct hci_socket* s, const struct sockaddr_hci* a) {
             for (unsigned i = 0; i < SOCKETS; i++) if (sockets[i] && sockets[i]->bound && sockets[i]->channel == CH_CONTROL) monitor_ctrl_open(sockets[i], s);
         } else {
             static uint32_t cookies; s->cookie = ++cookies;
+            s->mgmt_keys = bt_privileged(12);
+            s->mgmt_agent = s->mgmt_keys || netlink_admin();
             const char* path = task_executable(task_tid()); const char* base = path ? path : "?";
             for (const char* p = base; p && *p; p++) if (*p == '/') base = p + 1;
             unsigned k = 0; while (base[k] && k < 15) { s->comm[k] = base[k]; k++; }
@@ -1086,6 +1089,11 @@ static int64_t hci_create(uint64_t type) {
 void mgmt_socket_send(void* socket, const uint8_t* message, unsigned length);
 void mgmt_socket_send(void* socket, const uint8_t* message, unsigned length) {
     struct hci_socket* s = socket; if (s->dead) return;
+    /* Do not broadcast key material to a normal control client, or
+     * pairing prompts and passkeys outside the authorized agent set. */
+    unsigned event = bt_get16(message);
+    if (!s->mgmt_keys && (event == 9 || event == 10 || event == 24 || event == 25)) return;
+    if (!s->mgmt_agent && ((event >= 14 && event <= 16) || event == 23)) return;
     socket_push(s, message, length, NULL, 0, true);
     mgmt_monitor_command((int)(int16_t)bt_get16(message + 2), message, length, true, s->cookie);
 }

@@ -530,6 +530,12 @@ static void pidfds(void) {
     a.stack_size = 0; a.flags = CLONE_SIGHAND | CLONE_VM | 0x100000000ULL; ERR(clone3_raw(&a, sizeof(a)), EINVAL);
     a.flags = 1ULL << 40; ERR(clone3_raw(&a, sizeof(a)), EINVAL); a.flags = 0x40; ERR(clone3_raw(&a, sizeof(a)), EINVAL);
     a.flags = CLONE_DETACHED; ERR(clone3_raw(&a, sizeof(a)), EINVAL);
+    ERR(syscall(SYS_clone, CLONE_DETACHED | CLONE_PIDFD | SIGCHLD, 0, 0, 0, 0), EINVAL);
+    pid_t detached = syscall(SYS_clone, CLONE_DETACHED | SIGCHLD, 0, 0, 0, 0);
+    if (!detached) _exit(13);
+    int detached_status;
+    CHECK(detached > 0 && waitpid(detached, &detached_status, 0) == detached);
+    CHECK(WIFEXITED(detached_status) && WEXITSTATUS(detached_status) == 13);
     a.flags = 0; pid_t wanted = 5000; a.set_tid = (uint64_t)&wanted; a.set_tid_size = 0; ERR(clone3_raw(&a, sizeof(a)), EINVAL);
     a.set_tid = 0; a.set_tid_size = 1; ERR(clone3_raw(&a, sizeof(a)), EINVAL);
     a.set_tid = (uint64_t)&wanted; a.set_tid_size = 40; ERR(clone3_raw(&a, sizeof(a)), EINVAL);

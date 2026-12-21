@@ -1,24 +1,65 @@
 /* Exercise the production parser/queue/ioctls with simulated hardware ports. */
+#define NEXUS_HOST_TEST 1
+#define NEXUS_NATIVE64 1
 #include "../arch/x86_64/native.h"
 #undef NULL
 #include <stdio.h>
 #include <stdlib.h>
 #undef NDEBUG
 #include <assert.h>
+#include "../kernel/string.h"
 #define PORT_H
 static uint8_t replies[16], reply_status[16];
 static unsigned reply_count, reply_read, commands, wakes, changes;
-static bool busy;
+static bool busy, configuring;
 static uint64_t ticks, inaccessible;
 static uint8_t port_byte_in(uint16_t port) {
     if (port == 0x64) return busy ? 2 : reply_read < reply_count ? reply_status[reply_read] | 1 : 0;
     assert(port == 0x60 && reply_read < reply_count); return replies[reply_read++];
 }
-static void port_byte_out(uint16_t port, uint8_t byte) { (void)byte; assert(port == 0x60 || port == 0x64 || port == 0x21 || port == 0xA1); commands++; }
+static void port_byte_out(uint16_t port, uint8_t byte) {
+    assert(port == 0x60 || port == 0x64); commands++;
+    if (configuring && port == 0x64 && byte == 0x20) {
+        /* Controller configuration, three keyboard ACKs, mouse rejection, keyboard enable. */
+        const uint8_t init[] = {0, 0xFA, 0xFA, 0xFA, 0xFC, 0xFA};
+        memcpy(replies, init, sizeof(init)); reply_count = sizeof(init); reply_read = 0;
+        reply_status[4] = 0x20;
+    }
+}
 #include "../arch/x86_64/input.c"
 #include "../arch/x86_64/device.c"
+#include "../arch/x86_64/seat.c"
+#include "input_device_stubs.h"
 static uint32_t fsuid = 1000, display_refs;
 static struct framebuffer_info test_display;
+static void* copy_fault;
+uint64_t uaccess_copy(void* to, const void* from, uint64_t n) {
+    if (to == copy_fault) return n;
+    memcpy(to, from, n); return 0;
+}
+uint64_t uaccess_clear(void* to, uint64_t n) { memset(to, 0, n); return 0; }
+static uint32_t pid = 2;
+uint32_t task_pid(void) { return pid; }
+bool credentials_capable(struct credentials* c, struct user_namespace* ns, unsigned cap) {
+    assert(c == (void*)1 && !ns && cap == 21); return false;
+}
+static irq_handler_t keyboard_irq;
+static bool reject_irq;
+int irq_attach_isa(unsigned line, unsigned flags, irq_handler_t handler, void* context) {
+    assert(line == 1 && !flags && handler && !context && !keyboard_irq);
+    if (reject_irq) return -1;
+    keyboard_irq = handler; return 33;
+}
+bool sound_card_present(unsigned index) { assert(index < SOUND_CARDS); return false; }
+bool sound_node_available(unsigned node) { assert(node < 3); return false; }
+bool drm_available(void) { return false; }
+bool drm_render_available(void) { return false; }
+bool hwnode_any_below(const char* path) { assert(!strcmp(path, "/dev/snd")); return false; }
+unsigned hwnode_count_below(const char* path) { assert(!strcmp(path, "/dev")); return 0; }
+int hwnode_directory_entry(const char* path, uint64_t index, struct directory_item* item) {
+    assert(!strcmp(path, "/dev/input") || !strcmp(path, "/dev")); assert(!index && item); return 0;
+}
+int storage_root_entry(uint64_t index, struct directory_item* item) { assert(!index && item); return 0; }
 const struct framebuffer_info* framebuffer_get(void) { return &test_display; }
 void framebuffer_retain(void) { display_refs++; }
 void framebuffer_release(void) { assert(display_refs); display_refs--; }
@@ -48,12 +89,20 @@ int main(void) {
     assert(command(false, 0xF4) && commands == 2 && reply_read == 2);
     commands = reply_read = 0; reply_count = 3; replies[0] = replies[1] = replies[2] = 0xFE;
     assert(!command(false, 0xF4) && commands == 3);
-    inputs[0].present = inputs[1].present = true; realtime_offset = 1700000000000000000ULL;
+    configuring = reject_irq = true;
+    input_init(); assert(!input_available(0) && !input_available(1) && !keyboard_irq);
+    reject_irq = false;
+    input_init(); assert(input_available(0) && !input_available(1) && keyboard_irq);
+    configuring = false;
+    inputs[1].present = true;
     struct input_reader a, b; input_open(0, &a); input_open(0, &b);
     assert(!input_ready(0, &a) && input_read(0, &a, 1, 0, true) == 0 && input_read(0, &a, 1, 23, true) == -22);
     assert(input_read(0, &a, (uint64_t)events, 24, true) == -11 && input_read(0, &a, (uint64_t)events, 24, false) == -4);
     keyboard_byte(0x1E); keyboard_byte(0x1E); keyboard_byte(0x9E); keyboard_byte(0x9E);
     assert(input_ready(0, &a) && input_read(0, &a, 1, 24, true) == -14 && a.sequence == 0);
+    copy_fault = events;
+    assert(input_read(0, &a, (uint64_t)events, sizeof(events), true) == -14 && a.sequence == 0);
+    copy_fault = NULL;
     assert(read_events(0, &a) == 6); exact(0,1,30,1); exact(2,1,30,2); exact(4,1,30,0); exact(5,0,0,0);
     assert(events[0].seconds >= 1700000000 && events[0].microseconds < 1000000);
     int clock = 1; assert(!input_ioctl(0, &b, 0x400445A0, (uint64_t)&clock));
@@ -91,17 +140,30 @@ int main(void) {
     assert(input_ioctl(0,&a,0x80034501,(uint64_t)bits) == -25 && input_ioctl(0,&a,0x180044501ULL,(uint64_t)bits) == -25);
     clock = 2; assert(input_ioctl(0,&a,0x400445A0,(uint64_t)&clock) == -22);
     reply_read = 0; reply_count = 2; replies[0] = 0x1E; replies[1] = 0xAA; reply_status[0] = 0; reply_status[1] = 0x80;
-    input_open(0,&a); input_irq(); assert(read_events(0,&a) == 4); exact(0,1,30,1); exact(2,0,3,0);
+    input_open(0,&a); keyboard_irq(33, NULL); assert(read_events(0,&a) == 4); exact(0,1,30,1); exact(2,0,3,0);
     assert(wakes > 300 && changes > 300);
     fsuid = 2000; assert(device_open_check(FRAMEBUFFER, 0) == -13 && device_open_check(KEYBOARD, 0) == -13);
     fsuid = 0; assert(!device_open_check(FRAMEBUFFER, 2) && !device_open_check(KEYBOARD, 0));
     fsuid = 1000; assert(!device_open_check(FRAMEBUFFER, 2) && !device_open_check(MOUSE, 0x800));
     assert(device_open_check(KEYBOARD, 2) == -13 && device_open_check(FRAMEBUFFER, 3) == -22 && device_open_check(INPUT_DIRECTORY, 2) == -21);
-    assert(!device_open(FRAMEBUFFER, 2, &a) && display_refs == 1); device_close(FRAMEBUFFER, 2); assert(!display_refs);
+    assert(!device_open(FRAMEBUFFER, 2, &a) && display_refs == 1); device_close(FRAMEBUFFER, 2, &a); assert(!display_refs);
+    assert(!device_open(KEYBOARD, 0, &a));
+    assert(seat_prctl(1, 2000) == -1 && !device_ready(KEYBOARD, &a));
+    pid = 1; assert(!seat_prctl(1, 2000)); pid = 2;
+    assert(device_ready(KEYBOARD, &a) == 1 && device_open_check(KEYBOARD, 0) == -13);
+    assert(device_ioctl(KEYBOARD, 0x80044501, (uint64_t)bits, &a, 0) == -19);
+    uint64_t position = 0;
+    assert(device_io(KEYBOARD, (uint64_t)events, sizeof(events), false, &position, 0x800, &a) == -19);
+    pid = 1; assert(!seat_prctl(1, 1000)); pid = 2;
+    assert(seat_revoked(a.seat)); device_close(KEYBOARD, 0, &a);
     inputs[1].present = false; assert(device_open_check(MOUSE, 0) == -19);
-    struct directory_item item; assert(device_directory(DIRECTORY, 7, &item) == 1 && !strcmp(item.name, "input") && item.type == 4 && !device_directory(DIRECTORY, 8, &item));
+    struct directory_item item; assert(device_directory(DIRECTORY, 7, &item) == 1 && !strcmp(item.name, "input") && item.type == 4);
+    const char* tail[] = {"pts", "shm", "rtc0", "net", "ptmx", "tty"};
+    for (unsigned i = 0; i < sizeof(tail) / sizeof(tail[0]); ++i)
+        assert(device_directory(DIRECTORY, 8 + i, &item) == 1 && !strcmp(item.name, tail[i]));
+    assert(!device_directory(DIRECTORY, 14, &item));
     assert(device_directory(INPUT_DIRECTORY, 2, &item) == 1 && !strcmp(item.name, "event0") && item.type == 2);
     assert(device_directory(INPUT_DIRECTORY, 3, &item) == 1 && !strcmp(item.name, "event1") && !device_directory(INPUT_DIRECTORY, 4, &item));
     struct linux_stat stat; device_stat(KEYBOARD, &stat); assert(stat.uid == 1000 && stat.mode == 0020400 && stat.rdev == 0xD40);
-    puts("PASS native PS/2: deadlines/ACK retries, scan codes, buttons/wheel, IRQ errors, reader overflow recovery, clocks and ioctl validation");
+    puts("PASS native PS/2: deadlines/ACK retries, scan codes, buttons/wheel, IRQ errors, reader overflow recovery, clocks, ioctl validation and seat revocation");
 }

@@ -40,6 +40,14 @@ static void abstract_tests(void) {
     CHECK(getsockname(server, (struct sockaddr*)&address, &size) == 0 && size == 2 && address.sun_family == AF_UNIX);
     CHECK(getpeername(server, (struct sockaddr*)&address, &size) == -1 && errno == ENOTCONN);
     CHECK(read(server, buffer, 1) == -1 && errno == ENOTCONN && listen(server, 1) == -1 && errno == EINVAL);
+    int reuse = 0; socklen_t reuse_size = sizeof(reuse);
+    CHECK(!getsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, &reuse_size) && !reuse && reuse_size == sizeof(reuse));
+    reuse = 1;
+    CHECK(setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, 1) == -1 && errno == EINVAL);
+    CHECK(!setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)));
+    CHECK(!setsockopt(client, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)));
+    reuse = 0;
+    CHECK(!getsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, &reuse_size) && reuse == 1);
     CHECK(bind(server, (struct sockaddr*)&endpoint, endpoint_size) == 0);
     CHECK(bind(client, (struct sockaddr*)&endpoint, endpoint_size) == -1 && errno == EADDRINUSE);
     int prefix = new_socket(0); CHECK(bind(prefix, (struct sockaddr*)&endpoint, 2 + 11) == 0 && close(prefix) == 0);

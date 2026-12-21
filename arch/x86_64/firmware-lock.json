@@ -122,11 +122,11 @@
       "install": "usr/lib/firmware/rtl_nic/rtl8168h-2.fw"
     }
   ],
-  "inventory_comment": "MediaTek MT7922 (PCI 14c3:0616 Wi-Fi, USB 0e8d:0616/13d3:* Bluetooth): firmware inventory for a future driver. NOT installed and NOT in the tree: there is no MT7922 driver yet (arch/x86_64/mt7922fw.c only validates the image layout; tests/test_mt7922fw.py --firmware DIR checks these pins). linux-firmware WHENCE: \"Licence: Redistributable. See LICENCE.mediatek for details.\"",
+  "inventory_comment": "MediaTek MT7922 (PCI 14c3:0616 Wi-Fi, USB 0e8d:0616/13d3:* Bluetooth): Pinned images are not bundled or installed. mt7922fw.c validates layout and implements transfer sequences for a supplied transport. btusb.c supports MT7922 USB firmware download. mt7922dma.c and mt7922pci.c implement opt-in boot transport. rz616.sta enables experimental polled station mode. Physical connectivity remains unverified. tests/test_mt7922fw.py --firmware DIR checks pins and simulated transfers. linux-firmware WHENCE: \"Licence: Redistributable. See LICENCE.mediatek for details.\"",
   "inventory_licenses": [
     {
       "name": "LICENCE.mediatek",
-      "url": "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENCE.mediatek?h=20260916",
+      "url": "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/LICENSES/LICENCE.mediatek?h=20260916",
       "bytes": 561,
       "sha256": "a90d3f66704d85889945fec5525ea77622549da83aced1aac99828383f8f1805"
     }
@@ -134,7 +134,7 @@
   "inventory": [
     {
       "name": "mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin",
-      "driver": "future mt7922 Wi-Fi",
+      "driver": "mt7922 PCIe firmware",
       "version": "20260724143257a",
       "purpose": "ROM patch for the WM MCU (loaded first)",
       "source": "linux-firmware 20260916",
@@ -146,7 +146,7 @@
     },
     {
       "name": "mediatek/WIFI_RAM_CODE_MT7922_1.bin",
-      "driver": "future mt7922 Wi-Fi",
+      "driver": "mt7922 PCIe firmware",
       "version": "20260724143402",
       "purpose": "WM MCU RAM code",
       "source": "linux-firmware 20260916",

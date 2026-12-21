@@ -103,10 +103,10 @@ def stage(base, overlay, files):
     fatput.open = lambda path, mode='rb', *a, **k: view if os.path.abspath(path) == str(base) else real_open(path, mode, *a, **k)
     try:
         args = ['fatput', str(base)]
-        for guest, host in files.items():
+        for index, (guest, host) in enumerate(files.items()):
             if not isinstance(host, Path):
                 data = host.encode() if isinstance(host, str) else host
-                host = work / guest.replace('/', '_'); host.write_bytes(data)
+                host = work / ('payload-%d' % index); host.write_bytes(data)
             args += ['put', str(host), guest.strip('/')]
         if fatput.edit(args) != 0: raise RuntimeError('fatput failed')
         write_qcow2(overlay, base, base.stat().st_size, view.chunks)

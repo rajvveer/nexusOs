@@ -15,6 +15,8 @@
 #include "hwinfo.h"
 #include "pcidev.h"
 #include "netdrv.h"
+#include "mt7922dma.h"
+#include "gpu_memory.h"
 #include "usb.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -175,6 +177,9 @@ static void driver_status(struct out* o, const pci_device_t* p) {
         return;
     }
     if (p->class_code == 0x02 || p->class_code == 0x0D) {
+        if (p->vendor_id == 0x14C3 && p->device_id == 0x0616) {
+            s(o,"RZ616 / MT7922 Wi-Fi 6E: "); s(o, rz_pci_status()); return;
+        }
         s(o, p->vendor_id == 0x14C3 ? "no driver (MediaTek Wi-Fi: not supported yet; see the MT7922 note in HANDOFF)" : "no driver"); return;
     }
     if (p->class_code == 0x01) {
@@ -185,7 +190,20 @@ static void driver_status(struct out* o, const pci_device_t* p) {
         s(o, p->subclass == 6 ? "ahci" : p->subclass == 8 ? "nvme" : "ide"); s(o, " ("); d(o, disks); s(o, " "); s(o, kind); s(o, " block devices in total)"); return;
     }
     if (p->class_code == 0x03) {
-        s(o, p->vendor_id == 0x1AF4 ? "virtio-gpu (2D/virgl) + firmware framebuffer" : "firmware framebuffer only (GOP/VBE): no native GPU driver, no 3D"); return;
+        if (p->vendor_id == 0x10DE && p->device_id == 0x2F04) s(o,"GeForce RTX 5070: ");
+        if (p->vendor_id == 0x1002 && p->device_id == 0x13C0) s(o,"AMD Radeon integrated graphics: ");
+        const struct gpu_adapter* a = gpu_adapter_find(p->vendor_id, p->device_id);
+        if (a) { s(o,"firmware "); s(o,gpu_firmware_state(p->vendor_id)); s(o,", "); }
+        if (a && a->chip.memory_mib) {
+            s(o,"device MiB "); d(o,a->chip.memory_mib);
+            s(o,!a->chip.sdma ? " GB205, " : a->chip.sdma == 0x050206 ? " SDMA 5.2.6, " : " SDMA 5.2.7, ");
+        }
+        if (a && a->size) {
+            s(o,"BAR"); d(o,a->bar); s(o," CPU window MiB "); d(o,(uint32_t)(a->size >> 20));
+            s(o,a->scanout ? ", boot scanout reserved" : ", no confirmed scanout");
+            s(o,", no vendor 3D"); return;
+        }
+        s(o, p->vendor_id == 0x1AF4 ? "virtio-gpu (2D/virgl/Venus) + firmware framebuffer" : "firmware framebuffer only (GOP/VBE): no native GPU driver, no 3D"); return;
     }
     if (p->class_code == 0x04 && p->subclass == 3) { s(o, same(p, hda_pci()) ? "hda: driving the PCM" : "hda: probed, not chosen (see HDA log lines)"); return; }
     if (p->class_code == 0x04 && p->subclass == 1) { s(o, "ac97"); return; }

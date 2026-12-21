@@ -31,6 +31,7 @@
 #include "aurora_outputs.h"
 #include "aurora_control.h"
 #include "aurora_wm.h"
+#include "aurora_gesture.h"
 #include "aurora_lock.h"
 #include "aurora_session.h"
 #include "aurora_idle.h"
@@ -1485,6 +1486,7 @@ static void pointer_button(unsigned code, bool down) {
     if (down) pointer_buttons |= mask; else pointer_buttons &= ~mask;
     if (!pointer_buttons) { pointer_grab = NULL; pointer_update(); }
 }
+static bool shell_workspace_scroll(int32_t steps);
 static void shell_super_used(void);   /* Super was part of a combination: its release opens nothing */
 static void keyboard_event(unsigned key,int value) {
     if(key>KEY_MAX||value==2)return;
@@ -1510,32 +1512,74 @@ static void keyboard_event(unsigned key,int value) {
     wl_list_for_each(e,&endpoints,link)if(e->keyboard&&endpoint_for(e,focus)){wl_keyboard_send_key(e->resource,serial,milliseconds(),key,value?WL_KEYBOARD_KEY_STATE_PRESSED:WL_KEYBOARD_KEY_STATE_RELEASED);modifiers(e,serial);}
     input_boost(focus);
 }
+static struct gesture_state touch;
+static bool game_keys(void);
+static void pointer_scroll(bool vertical,int32_t steps) {
+    if(!pointer_motion())pointer_update();
+    if (aurora_mode && steps && shell_workspace_scroll(steps)) return;
+    uint32_t axis=vertical?WL_POINTER_AXIS_VERTICAL_SCROLL:WL_POINTER_AXIS_HORIZONTAL_SCROLL;
+    struct endpoint* e;
+    wl_list_for_each(e,&endpoints,link)if(!e->keyboard&&endpoint_for(e,pointer_focus)){
+        bool framed=wl_resource_get_version(e->resource)>=5;
+        if(framed){wl_pointer_send_axis_source(e->resource,WL_POINTER_AXIS_SOURCE_WHEEL);wl_pointer_send_axis_discrete(e->resource,axis,steps);}
+        wl_pointer_send_axis(e->resource,milliseconds(),axis,coordinate((int64_t)steps*10));if(framed)wl_pointer_send_frame(e->resource);
+    }
+    input_boost(pointer_focus);
+}
+static void touch_dispatch(uint32_t now) {
+    if (!touch.pending) return;
+    bool blocked=aurora_lock_active()||game_keys()||pointer_buttons||moving;
+    struct gesture_result g=gesture_frame(&touch,now,blocked);
+    if (g.action==G_MOVE) { pointer_absolute=false;motion_dx+=g.x;motion_dy+=g.y;return; }
+    if (g.action==G_TAP || g.action==G_SECONDARY) {
+        unsigned button=g.action==G_TAP?BTN_LEFT:BTN_RIGHT;
+        pointer_motion();pointer_button(button,true);pointer_button(button,false);return;
+    }
+    if (!aurora_mode || popup_grab || (shell_overlay()&&!aurora_wm_overview())) return;
+    if (g.action==G_OVERVIEW) {
+        if (aurora_wm_overview()!=(g.y>0)) aurora_wm_key(KEY_W,1,AURORA_MOD_SUPER);
+    } else if (!aurora_wm_overlay()) {
+        if (g.action==G_DESKTOP) aurora_host_desktop_toggle(g.y<0);
+        if (g.action==G_SWITCH) {
+            /* Use the same per-workspace ordering and focus rules as Alt+Tab.
+             * Commit immediately so no modifier release is needed. */
+            unsigned mods=AURORA_MOD_ALT|(g.x<0?AURORA_MOD_SHIFT:0);
+            if (aurora_wm_key(KEY_TAB,1,mods)) aurora_wm_key(KEY_ENTER,1,0);
+        }
+        if (g.action==G_WORKSPACE) aurora_host_set_workspace(aurora_host_workspace()+g.x);
+        if (g.action==G_ZOOM) aurora_a11y_zoom(g.x);
+        if (g.action==G_SCROLL) pointer_scroll(g.y!=0,g.y?g.y:g.x);
+    }
+}
 static int input_event(int fd,uint32_t mask,void* data) {
     (void)mask;bool mouse=(uintptr_t)data!=0;struct input_event events[32];ssize_t size;
     while((size=read(fd,events,sizeof(events)))>0)for(size_t i=0;i<(size_t)size/sizeof(*events);i++){
         struct input_event* event=events+i;bool* dropped=mouse?&mouse_dropped:&key_dropped;
-        if(event->type==EV_SYN&&event->code==SYN_DROPPED){*dropped=true;continue;}
+        if(event->type==EV_SYN&&event->code==SYN_DROPPED){if(mouse){touch=(struct gesture_state){.blocked=true};}*dropped=true;continue;}
         if(*dropped){if(event->type==EV_SYN&&event->code==SYN_REPORT){uint8_t keys[sizeof(pressed)]={0};if(ioctl(fd,EVIOCGKEY(sizeof(keys)),keys)<0)return -1;
             if(!mouse){for(unsigned k=0;k<=KEY_MAX;k++)if((keys[k/8]^pressed[k/8])&(1U<<(k%8)))keyboard_event(k,!!(keys[k/8]&(1U<<(k%8))));}
             else for(unsigned k=BTN_LEFT;k<=BTN_EXTRA;k++){bool down=!!(keys[k/8]&(1U<<(k%8)));if(down!=!!(pointer_buttons&(1U<<(k-BTN_LEFT))))pointer_button(k,down);}
             *dropped=false;}continue;}
         if(!mouse){if(event->type==EV_KEY)keyboard_event(event->code,event->value);continue;}
         if(event->type==EV_REL&&(event->code==REL_X||event->code==REL_Y)){pointer_absolute=false;if(event->code==REL_X)motion_dx+=event->value;else motion_dy+=event->value;}
-        else if(event->type==EV_SYN){aurora_lock_activity();if(!pointer_motion())pointer_update();}
-        else if(event->type==EV_KEY){pointer_motion();pointer_button(event->code,event->value!=0);}
+        else if(event->type==EV_SYN&&event->code==SYN_REPORT){
+            aurora_lock_activity();
+            if(touch.pending)touch_dispatch((uint32_t)((uint64_t)event->time.tv_sec*1000+event->time.tv_usec/1000));
+            if(!pointer_motion())pointer_update();
+        }
+        else if(event->type==EV_KEY){if(touch.previous||touch.pending)touch.blocked=true;pointer_motion();pointer_button(event->code,event->value!=0);}
+        else if(event->type==EV_ABS&&event->code>=NX_MT_SLOT)gesture_axis(&touch,event->code,event->value);
         /* Absolute pointers (USB tablets): ABS_X/ABS_Y scaled from the node's EVIOCGABS range to the first display (QEMU's
          * tablet reports positions on head 0, its console), so the pointer reaches the others by relative motion. */
-        else if(event->type==EV_ABS&&event->code<=ABS_Y){pointer_absolute=true;static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
+        else if(event->type==EV_ABS&&event->code<=ABS_Y){if(touch.pending)touch.direct=true;pointer_absolute=true;static struct input_absinfo range[2];static bool known[2];unsigned axis=event->code;if(!known[axis]&&!ioctl(fd,EVIOCGABS(axis),&range[axis]))known[axis]=true;
             struct aurora_output* head=aurora_output_slot(0);if(!head||!head->enabled)head=aurora_output_primary();if(head->mirror>=0&&aurora_output_slot(head->mirror))head=aurora_output_slot(head->mirror);
             int64_t span=(int64_t)range[axis].maximum-range[axis].minimum,limit=axis?head->h:head->w,origin=axis?head->y:head->x;if(known[axis]&&span>0&&limit>0){int64_t v=((int64_t)event->value-range[axis].minimum)*(limit-1)/span;v=(v<0?0:v>=limit?limit-1:v)+origin;
             if(motion_abs_last[axis]>=0){if(axis)motion_dy+=v-motion_abs_last[axis];else motion_dx+=v-motion_abs_last[axis];}motion_abs_last[axis]=v;motion_abs[axis]=v;}}
         /* Wheels: axis_source + axis_discrete (seat v5) before the axis value, as winewayland and toolkits expect. */
-        else if(event->type==EV_REL&&(event->code==REL_WHEEL||event->code==REL_HWHEEL)){if(!pointer_motion())pointer_update();struct endpoint* e;bool vertical=event->code==REL_WHEEL;int32_t steps=vertical?-event->value:event->value;
-            uint32_t axis=vertical?WL_POINTER_AXIS_VERTICAL_SCROLL:WL_POINTER_AXIS_HORIZONTAL_SCROLL;
-            wl_list_for_each(e,&endpoints,link)if(!e->keyboard&&endpoint_for(e,pointer_focus)){bool framed=wl_resource_get_version(e->resource)>=5;
-                if(framed){wl_pointer_send_axis_source(e->resource,WL_POINTER_AXIS_SOURCE_WHEEL);wl_pointer_send_axis_discrete(e->resource,axis,steps);}
-                wl_pointer_send_axis(e->resource,milliseconds(),axis,coordinate((int64_t)steps*10));if(framed)wl_pointer_send_frame(e->resource);}
-            input_boost(pointer_focus);}
+        else if(event->type==EV_REL&&(event->code==REL_WHEEL||event->code==REL_HWHEEL)){
+            bool vertical=event->code==REL_WHEEL;
+            pointer_scroll(vertical,vertical?-event->value:event->value);
+        }
     }
     if(size<0&&errno!=EAGAIN&&errno!=EINTR){perror("input");return -1;}return 0;
 }
@@ -2186,6 +2230,9 @@ static const ui_app_t aurora_apps[]={
     {"Wine Configuration",45,ICON_SETTINGS,NULL},{"Windows Programs",46,ICON_FOLDER,NULL},   /* wine_install.py --only wine */
     {"Network",AURORA_ACTION_NETWORK,ICON_SETTINGS,"Network"},   /* aurora_network.c */
     {"Software",48,ICON_TASKS,NULL},   /* apt front end (sysinstall.py services: /nexus/apps/software.args) */
+    {"Activity Monitor",49,ICON_MONITOR,"Activity Monitor"},
+    {"Photos",60,ICON_PHOTOS,"Photos"},
+    {"Nexus Home",61,ICON_NEXUS_HOME,"Nexus Home"},
     {"System Settings",UI_ACT_SETTINGS,ICON_SETTINGS,"System Settings"}
 };
 static struct {int action;const char* name;const char* app_id;pid_t pid;} app_commands[]={
@@ -2197,6 +2244,8 @@ static struct {int action;const char* name;const char* app_id;pid_t pid;} app_co
     {44,"x11","org.freedesktop.Xwayland",0},{45,"winecfg","winecfg.exe",0},{46,"wineprograms","explorer.exe",0},
     {AURORA_ACTION_NETWORK,"network","nexus.network",0},
     {48,"software","nexus.software",0},
+    {49,"monitor","nexus.monitor",0},
+    {60,"photos","nexus.photos",0},{61,"home","nexus.home",0},
     {UI_ACT_SETTINGS,"settings","nexus.settings",0},
     {UI_ACT_NOTIFS,"notifications","nexus.notifications",0},   /* the Notification Centre (menu-bar bell) */
     {AURORA_ACTION_CLIPBOARD,"clipboard","nexus.clipboard",0}   /* Super+V: the clipboard history (aurora_clipboard.h) */
@@ -2437,6 +2486,19 @@ static void shell_motion(void){
 }
 static bool super_alone;   /* Super went down and nothing else since: its release opens Launchpad */
 static void shell_super_used(void){super_alone=false;}
+/* One workspace per Super+wheel or horizontal scroll gesture. Coalesce
+ * touchpad bursts and leave scroll events alone during lock, grabs and games. */
+static bool shell_workspace_scroll(int32_t steps){
+    static uint32_t last;
+    if ((!key_held(KEY_LEFTMETA) && !key_held(KEY_RIGHTMETA)) || pointer_buttons || moving ||
+        popup_grab || shell_overlay() || aurora_lock_active() || game_keys()) return false;
+    shell_super_used();
+    uint32_t now=milliseconds();
+    bool burst=last && now-last<160;
+    last=now;
+    if (!burst) aurora_host_set_workspace(aurora_host_workspace()+(steps>0?1:-1));
+    return true;
+}
 static bool shell_key(unsigned key,int value){
     if(aurora_power_key(key,value))return true;   /* power/sleep keys, Ctrl+Alt+Del, the power dialog */
     unsigned mask=1U<<(key%8);shell_canvas();
@@ -3079,6 +3141,37 @@ static void outputs_changed(void) {
     printf("[64] AURORA OUTPUTS CHANGED count=%d desktop=%ux%u\n",aurora_outputs_count(),width,height);fflush(stdout);
 }
 static int outputs_event(int fd,uint32_t mask,void* data){(void)fd;(void)mask;(void)data;if(aurora_outputs_rescan())outputs_changed();return 0;}
+/* Linux evdev assigns event numbers in probe order. A power button may be event0. */
+static int attach_input(void) {
+    bool discover = getenv("NEXUS_LINUX_INPUT") != NULL;
+    unsigned found = 0;
+    for (unsigned i = 0; i < (discover ? 64U : 2U); i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%u", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) { if (discover) continue; return -1; }
+        bool pointer = i != 0;
+        if (discover) {
+            uint8_t keys[KEY_MAX / 8 + 1] = {0};
+            if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keys)), keys) < 0) { close(fd); continue; }
+            pointer = !!(keys[BTN_LEFT / 8] & (1U << (BTN_LEFT % 8))) ||
+                      !!(keys[BTN_TOUCH / 8] & (1U << (BTN_TOUCH % 8)));
+            if (!pointer && !(keys[KEY_A / 8] & (1U << (KEY_A % 8)))) { close(fd); continue; }
+        }
+        int clock = CLOCK_MONOTONIC;
+        if (ioctl(fd, EVIOCSCLOCKID, &clock) ||
+            !wl_event_loop_add_fd(wl_display_get_event_loop(display), fd, WL_EVENT_READABLE,
+                                  input_event, (void*)(uintptr_t)pointer)) {
+            close(fd);
+            if (discover) continue;
+            return -1;
+        }
+        if (discover) printf("[64] AURORA INPUT %s %s\n", pointer ? "pointer" : "keyboard", path);
+        found++;
+    }
+    if (!found) { errno = ENODEV; return -1; }
+    return 0;
+}
 static int setup(void) {
     if(!aurora_outputs_open()){perror("Nexus desktop displays");return -1;}
     {int w,h;aurora_outputs_bounds(&w,&h);width=(unsigned)w;height=(unsigned)h;}
@@ -3117,7 +3210,7 @@ static int setup(void) {
        setenv("XDG_SESSION_TYPE","wayland",1)||setenv("XDG_CURRENT_DESKTOP","NexusOS",1)||wl_display_add_socket(display,"wayland-0"))return -1;
     setenv("MESA_VK_WSI_DEBUG","sw",0);   /* Vulkan on the host GPU (Venus): Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory, so Mesa presents through wl_shm (it copies the frame out of a host-visible buffer); lavapipe presents that way anyway; a set value stays */
     setenv("WINEDEBUG","-all",0);   /* games (io): Windows programs started from the desktop do not write Wine's fixme/err lines to the console (each character is a serial-port exit); a set value stays */
-    for(unsigned i=0;i<2;i++){int fd=open(i?"/dev/input/event1":"/dev/input/event0",O_RDONLY|O_NONBLOCK|O_CLOEXEC);int clock=CLOCK_MONOTONIC;if(fd<0||ioctl(fd,EVIOCSCLOCKID,&clock)||!wl_event_loop_add_fd(wl_display_get_event_loop(display),fd,WL_EVENT_READABLE,input_event,(void*)(uintptr_t)i))return -1;}
+    if (attach_input()) return -1;
     /* SIGCHLD wakes the event loop through a self-pipe, so no periodic polling is needed. */
     struct sigaction action={.sa_handler=child_signal,.sa_flags=SA_RESTART|SA_NOCLDSTOP};sigemptyset(&action.sa_mask);
     if(pipe2(child_pipe,O_NONBLOCK|O_CLOEXEC)||!wl_event_loop_add_fd(wl_display_get_event_loop(display),child_pipe[0],WL_EVENT_READABLE,child_ready,NULL)||sigaction(SIGCHLD,&action,NULL))return -1;
@@ -3146,6 +3239,19 @@ int main(int argc,char** argv) {
     if(argc>1&&!strcmp(argv[1],"--aurora")){aurora_mode=true;for(int i=1;i<argc;i++)argv[i]=argv[i+1];argc--;}
     if(argc>1&&!strcmp(argv[1],"--stats")){stats_enabled=true;for(int i=1;i<argc;i++)argv[i]=argv[i+1];argc--;}
     if(setup()){perror("Nexus desktop setup");return 1;}fb_mark_dirty_all();paint();puts("[64] DESKTOP READY");fflush(stdout);
+    /* Only resume the desktop owner's explicit login job, in the owner's user context. */
+    if(aurora_mode && getuid()!=0 && getuid()==geteuid() && !access("/usr/bin/rclone",X_OK)){
+        const char* home=getenv("HOME");
+        char marker[1024];
+        if(home && *home=='/'){
+            int len=snprintf(marker,sizeof(marker),"%s/.nexus-cloud/login",home);
+            if(len>0 && (size_t)len<sizeof(marker) && !access(marker,F_OK)){
+                pid_t worker=fork();
+                if(worker==0){execl("/bin/aurora-app","aurora-app","cloud","sync","resume",(char*)NULL);_exit(127);}
+                if(worker<0)perror("Cloud sync login");
+            }
+        }
+    }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:shell_message); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
     if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}

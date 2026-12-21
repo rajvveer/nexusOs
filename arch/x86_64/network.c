@@ -6,6 +6,7 @@
  * (netdev.c: lo, eth0, tun/tap, WireGuard; IPv6, routing, the packet filter)
  * starts after the legacy IPv4 modules it wraps. */
 #include "netdev.h"
+#include "mt7922dma.h"
 #include "wgcrypto.h"
 #include "../../kernel/net.h"
 #include "../../kernel/pci.h"
@@ -58,7 +59,7 @@ bool tcp_timers_idle(void);
 uint64_t native_network_next_event(uint64_t now) {
     if(!stack) return ~0ULL;
     if(net_is_busy()||(ready&&native_nic_rx_pending())||ip_loopback_pending()) return now;
-    return tcp_timers_idle()?next_timers+NET_IDLE_NS:next_timers;
+    return !rz_pci_active()&&tcp_timers_idle()?next_timers+NET_IDLE_NS:next_timers;
 }
 /* A loopback packet was queued: the BSP's scheduler loop delivers it (wake it when it halts on another CPU's behalf). */
 void native_network_kick(void) { if(cpu_count>1&&cpu_self()->index!=0&&cpus[0].idle)smp_send_ipi(0,VEC_WAKE); }

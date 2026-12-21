@@ -24,6 +24,7 @@
 
 void mgmt_socket_send(void* socket, const uint8_t* message, unsigned length);
 uint32_t mgmt_socket_cookie(void* socket);
+static bool desktop_writer;                                                /* netlink_admin at write time */
 static bool trusted_writer;                                                /* the writer had CAP_NET_ADMIN (captured at write time) */
 void mgmt_foreach_socket(void (*fn)(void* socket, void* arg), void* arg);
 enum { S_OK = 0, S_UNKNOWN = 0x01, S_NOT_CONNECTED = 0x02, S_FAILED = 0x03, S_CONNECT_FAILED = 0x04, S_AUTH_FAILED = 0x05, S_NOT_PAIRED = 0x06,
@@ -302,6 +303,9 @@ static int start_discovery(struct bt_dev* d, uint8_t type, bool limited, void* o
     bool want_bredr = type & 1, want_le = type & 6;
     if (!type || (type & ~7)) return S_INVALID;
     if ((want_bredr && !(d->settings & ST_BREDR)) || (want_le && !(d->settings & ST_LE))) return want_bredr && !(d->settings & ST_BREDR) && !(d->settings & ST_LE) ? S_REJECTED : S_REJECTED;
+    /* Zero from allocation is a real RSSI threshold, filtering almost
+     * every nearby device on the very first scan. Reset on each start. */
+    d->filter_rssi = 127; d->filter_uuids = 0;
     d->found_count = 0; d->discovery_type = type; d->discovery_owner = owner; d->name_phase = false;
     d->discovering = 1; d->discovery_deadline = 0;   /* reports that come with the scan-enable completion count already */
     d->le_scan_active = want_le;                      /* a quick Inquiry Complete must not end a discovery whose scan is starting */
@@ -479,7 +483,7 @@ void mgmt_hci_event(struct bt_dev* d, const uint8_t* e, unsigned length) {
         else if ((c->remote_auth & ~1) == 0x00) c->auth_type = (uint8_t)(c->remote_auth | (c->auth_type & 1));
         else if (c->remote_io_cap != 0x03 && c->io_cap != 0x03) c->auth_type = (uint8_t)(c->remote_auth | 1);
         else c->auth_type = (uint8_t)((c->remote_auth & ~1) | (c->auth_type & 1));
-        if (!mgmt_bondable(d)) c->auth_type &= 0x01;
+        if (!mgmt_bondable(d) && !c->pair_op) c->auth_type &= 0x01;
         uint8_t q[9]; memcpy(q, p, 6); q[6] = cap; q[7] = 0; q[8] = c->auth_type; bt_cmd_async(d, 0x042B, q, 9, NULL, NULL, 0); c->pairing = true; return;
     }
     case 0x32:                                                             /* IO Capability Response */
@@ -585,6 +589,25 @@ static const unsigned SIZES[] = {[0x05] = 1, [0x07] = 1, [0x08] = 1, [0x09] = 1,
     [0x10] = 17, [0x11] = 16, [0x14] = 7, [0x16] = 24, [0x17] = 7, [0x18] = 1, [0x19] = 8, [0x1A] = 7, [0x1B] = 8, [0x1C] = 7, [0x1D] = 7, [0x1E] = 11,
     [0x1F] = 7, [0x23] = 1, [0x24] = 1, [0x25] = 8, [0x26] = 7, [0x27] = 7, [0x28] = 8, [0x29] = 1, [0x2A] = 1, [0x2C] = 4, [0x2D] = 1, [0x2E] = 1,
     [0x31] = 7, [0x33] = 8, [0x34] = 7, [0x41] = 1, [0x43] = 2, [0x3F] = 1, [0x40] = 5, [0x4F] = 7, [0x50] = 11, [0x06] = 3};
+/* Same local desktop-owner policy as Aurora Network, checked at write
+ * time (also on inherited descriptors). No raw HCI, key loading, debug,
+ * global discoverability or advertising. Only enable optional features. */
+static bool desktop_mgmt(struct bt_dev* d, unsigned op, const uint8_t* q, unsigned size) {
+    switch (op) {
+    case 0x002D:                             /* keep Secure Connections Only intact */
+        return size == 1 && q[0] == 1 && !d->sc_only;
+    case 0x000B: case 0x000D:                /* SSP, LE */
+        return size == 1 && q[0] == 1;
+    case 0x0019:                             /* KeyboardDisplay only */
+        return size == 8 && q[7] == 4;
+    case 0x0005: case 0x0014: case 0x0016:   /* power, disconnect, PIN */
+    case 0x001A: case 0x001B:                /* cancel, unpair */
+    case 0x001C: case 0x001E:                /* confirmation, passkey */
+    case 0x0023: case 0x0024:                /* discovery */
+        return true;
+    default: return false;
+    }
+}
 static void command(void* s, unsigned op, unsigned index, const uint8_t* q, unsigned size) {
     uint8_t out[600]; memset(out, 0, sizeof(out));
     if (op < sizeof(SIZES) / sizeof(SIZES[0]) && SIZES[op] && size != SIZES[op]) { status_only(s, op, (int)index, S_INVALID); return; }
@@ -616,7 +639,7 @@ static void command(void* s, unsigned op, unsigned index, const uint8_t* q, unsi
     struct bt_dev* d = index == 0xFFFF ? NULL : bt_dev_by_index((int)index);
     if (!d || d->user || !d->setup_done) { status_only(s, op, (int)index, S_INVALID_INDEX); return; }
     if (op >= 0x0005 && op != 0x0042 && op != 0x0004 && op != 0x0049 && op != 0x0048 && op != 0x004B && op != 0x0040 && op != 0x003D && op != 0x004F && op != 0x0015 &&
-        !trusted_writer) { status_only(s, op, (int)index, S_PERMISSION); return; }
+        !trusted_writer && !(desktop_writer && desktop_mgmt(d, op, q, size))) { status_only(s, op, (int)index, S_PERMISSION); return; }
     int i0 = d->index; uint32_t gen = d->generation;
     if (!(d = lock_dev(i0, gen))) { status_only(s, op, (int)index, S_INVALID_INDEX); return; }
     switch (op) {
@@ -841,8 +864,8 @@ unlock:
 gone:
     status_only(s, op, (int)index, S_INVALID_INDEX); unlock_dev(i0);
 }
-void mgmt_socket_command(void* socket, const uint8_t* message, unsigned length, bool trusted) {
-    trusted_writer = trusted;
+void mgmt_socket_command(void* socket, const uint8_t* message, unsigned length, bool trusted, bool desktop) {
+    trusted_writer = trusted; desktop_writer = desktop;
     unsigned opcode = bt_get16(message), index = bt_get16(message + 2), size = bt_get16(message + 4);
     mgmt_monitor_command((int)(int16_t)index, message, length, false, mgmt_socket_cookie(socket));
     if (size != length - 6) { status_only(socket, opcode, (int)index, S_INVALID); return; }

@@ -96,12 +96,12 @@ static void ids(struct nl_builder* b, struct wifi_vif* v) {
 }
 
 /* ---- wiphy ---- */
-static void band_fill(struct nl_builder* b, unsigned band) {
+static void band_fill(struct nl_builder* b, unsigned band, unsigned max_freq) {
     nest(b, (uint16_t)band);
     nest(b, NL80211_BAND_ATTR_FREQS);
     unsigned n = 0;
     for (unsigned i = 0; i < WIFI_CHANNELS; i++) {
-        unsigned f = wifi_channel_freqs[i]; if ((f >= 5000) != (band == NL80211_BAND_5GHZ)) continue;
+        unsigned f = wifi_channel_freqs[i]; if (max_freq && f > max_freq) continue; if ((f >= 5000) != (band == NL80211_BAND_5GHZ)) continue;
         nest(b, (uint16_t)n++); nl_attr32(b, NL80211_FREQUENCY_ATTR_FREQ, f); nl_attr32(b, NL80211_FREQUENCY_ATTR_MAX_TX_POWER, 2000); nl_nest_end(b);
     }
     nl_nest_end(b);
@@ -141,8 +141,8 @@ static void wiphy_fill(struct nl_builder* b, struct wifi_radio* r, uint16_t flag
     nl_attr(b, NL80211_ATTR_CIPHER_SUITES, ciphers, sizeof(ciphers));
     nl_attr32(b, NL80211_ATTR_WIPHY_ANTENNA_AVAIL_TX, 1); nl_attr32(b, NL80211_ATTR_WIPHY_ANTENNA_AVAIL_RX, 1);
     nl_attr32(b, NL80211_ATTR_WIPHY_ANTENNA_TX, 1); nl_attr32(b, NL80211_ATTR_WIPHY_ANTENNA_RX, 1);
-    nest(b, NL80211_ATTR_SUPPORTED_IFTYPES); nl_attr(b, NL80211_IFTYPE_STATION, NULL, 0); nl_attr(b, NL80211_IFTYPE_AP, NULL, 0); nl_attr(b, NL80211_IFTYPE_MONITOR, NULL, 0); nl_nest_end(b);
-    nest(b, NL80211_ATTR_WIPHY_BANDS); band_fill(b, NL80211_BAND_2GHZ); band_fill(b, NL80211_BAND_5GHZ); nl_nest_end(b);
+    nest(b, NL80211_ATTR_SUPPORTED_IFTYPES); nl_attr(b, NL80211_IFTYPE_STATION, NULL, 0); if (!r->station_max_freq) { nl_attr(b, NL80211_IFTYPE_AP, NULL, 0); nl_attr(b, NL80211_IFTYPE_MONITOR, NULL, 0); } nl_nest_end(b);
+    nest(b, NL80211_ATTR_WIPHY_BANDS); band_fill(b, NL80211_BAND_2GHZ, r->station_max_freq); if (!r->station_max_freq) band_fill(b, NL80211_BAND_5GHZ, 0); nl_nest_end(b);
     nest(b, NL80211_ATTR_SUPPORTED_COMMANDS);
     for (unsigned i = 0; i < sizeof(supported_commands); i++) nl_attr32(b, (uint16_t)(i + 1), supported_commands[i]);
     nl_nest_end(b);

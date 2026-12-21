@@ -3,6 +3,7 @@
 #include <stdbool.h>
 int aurora_extra_open(const char *name, const char *path);
 bool aurora_extra_tick(void);
+void aurora_notes_input(const char *utf8);
 bool aurora_extra_close(void);
 void aurora_extra_scroll(int direction);
 void aurora_extra_cleanup(void);

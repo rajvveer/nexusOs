@@ -84,7 +84,7 @@ finally:
     control.cleanup(p)
 log = serial.read_text(errors='replace')
 assert p.returncode == 33, (p.returncode, output, log)
-for needed in ('[64] VIRTIO-GPU virgl ready', '[64] DRM render node', '[64] GPU ALL PASSED:', 'GPU objects, mappings and descriptors reclaimed',
+for needed in ('[64] GPU PASS virgl 3D triangle', '[64] VIRTIO-GPU virgl ready', '[64] DRM render node', '[64] GPU ALL PASSED:', 'GPU objects, mappings and descriptors reclaimed',
                '[64] GPU CAMPAIGN PASSED'):
     assert needed in log, (needed, log)
 assert '[64] FAIL' not in log and 'KERNEL_FAULT' not in log and 'GPU FAIL' not in log and 'USER_FAULT' not in log, log

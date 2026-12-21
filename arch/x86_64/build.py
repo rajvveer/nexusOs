@@ -138,7 +138,7 @@ def venus_qemu():
     return Path(value), environment
 
 
-def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=False):
+def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=False, *, network=True, root_format="raw", boot_image=None):
     # Default: a modern PC (q35, NVMe root, e1000e, USB keyboard + tablet on xHCI). legacy: pc, IDE, RTL8139, PS/2.
     # vulkan: virgl as with gpu, and Venus - host memory blobs in a host-visible region for Vulkan's buffers.
     gpu = gpu or vulkan
@@ -148,12 +148,16 @@ def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=Fa
         boot = ['-bios', ovmf_unified(), '-drive', f'if=none,id=esp,format=raw,snapshot=on,file={OUT / "nexus64-uefi.img"}',
                 '-device', 'ide-hd,drive=esp,bus=ide.1,unit=0,bootindex=0' if legacy else 'ide-hd,drive=esp,bus=ide.2,bootindex=0']
     else:
-        boot = ['-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on', '-boot', 'a']
+        boot_path = str(boot_image or OUT / 'nexus64.img').replace(',', ',,')
+        boot = ['-drive', f'file={boot_path},format=raw,if=floppy,readonly=on', '-boot', 'a']
+    if root_format not in ('raw', 'qcow2'):
+        raise ValueError('Unsupported disk format')
+    nic = 'rtl8139' if legacy else 'e1000e'
+    net = ['-netdev', 'user,id=network', '-device', nic + ',netdev=network'] if network else ['-nic', 'none']
     if legacy:
-        return ['-machine', 'pc', *boot, '-drive', f'file={disk},format=raw,if=ide' + (',index=0' if uefi else ''), *video,
-                '-netdev', 'user,id=network', '-device', 'rtl8139,netdev=network']
-    return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format=raw', '-device', 'nvme,serial=nexus-root,drive=root',
-            *video, '-netdev', 'user,id=network', '-device', 'e1000e,netdev=network',
+        return ['-machine', 'pc', *boot, '-drive', f'file={disk},format={root_format},if=ide' + (',index=0' if uefi else ''), *video, *net]
+    return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format={root_format}', '-device', 'nvme,serial=nexus-root,drive=root',
+            *video, *net,
             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,display=video0',
             '-device', 'usb-tablet,bus=xhci.0']   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
 
@@ -528,10 +532,10 @@ def build():
     run(zig, *flags, '-c', HERE / 'device.c', '-o', OUT / 'device.o')
     run(zig, *flags, '-c', HERE / 'input.c', '-o', OUT / 'input.o')
     run(zig, *flags, *[f'-Dnative_nic_{name}=rtl8139_nic_{name}' for name in ('init', 'poll', 'irq', 'rx_pending', 'rx_mode')], '-c', HERE / 'rtl8139.c', '-o', OUT / 'rtl8139-native.o')
-    usbnet = [OUT / (name + '.o') for name in ('pcidev', 'nic', 'e1000', 'xhci', 'usb', 'usbhub', 'usbhid', 'netdrv', 'rtl8169', 'hwinfo', 'pcifix', 'diag', 'diagfat', 'hwnode', 'usbclass', 'uaudio', 'uvc', 'xpad', 'v4l2', 'vcam', 'hwsysfs', 'evdev', 'uinput', 'gamepad', 'vpad', 'apic', 'bluetooth', 'bt_crypto', 'bt_alg', 'bt_mgmt', 'bt_l2cap', 'bt_smp', 'bt_rfcomm', 'btusb')]  # PCI helpers, NIC selection, Intel/Realtek NICs, USB
+    usbnet = [OUT / (name + '.o') for name in ('pcidev', 'nic', 'e1000', 'xhci', 'usb', 'usbhub', 'usbhid', 'netdrv', 'rtl8169', 'hwinfo', 'pcifix', 'diag', 'diagfat', 'hwnode', 'usbclass', 'uaudio', 'uvc', 'xpad', 'v4l2', 'vcam', 'hwsysfs', 'evdev', 'uinput', 'gamepad', 'vpad', 'apic', 'bluetooth', 'bt_crypto', 'bt_alg', 'bt_mgmt', 'bt_l2cap', 'bt_smp', 'bt_rfcomm', 'mt7922fw', 'mt7922dma', 'mt7922mac', 'mt7922station', 'mt7922pci', 'btusb')]  # PCI helpers, NIC selection, Intel/Realtek NICs, USB
     for obj in usbnet: run(zig, *flags, '-c', HERE / (obj.stem + '.c'), '-o', obj)
     run(zig, *flags, '-c', HERE / 'sound.c', '-o', OUT / 'sound.o')
-    for source in ('virtio_gpu', 'drm', 'sysfs', 'kms'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
+    for source in ('virtio_gpu', 'drm', 'sysfs', 'kms', 'gpu_memory', 'gpu_queue', 'gpu_gsp', 'gpu_psp', 'gpu_discovery', 'gpu_firmware', 'gpu_pci'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
     for source in ('pty', 'inotify', 'fsext', 'shmfs', 'procext', 'fifo'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
     run(zig, *flags, '-c', HERE / 'network.c', '-o', OUT / 'network.o')
     run(zig, *flags, '-c', HERE / 'dhcp64.c', '-o', OUT / 'dhcp64.o')  # DHCP client
@@ -555,7 +559,7 @@ def build():
     run(nasm, '-f', 'elf64', HERE / 'pm_asm.asm', '-o', OUT / 'pm_asm.o'); drivers.append(OUT / 'pm_asm.o')  # S3 wake trampoline
     for source in ('blockdev', 'partition', 'ahci', 'nvme'):  # block layer + SATA/NVMe drivers
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    drivers += [OUT / 'virtio_gpu.o', OUT / 'drm.o', OUT / 'sysfs.o', OUT / 'kms.o']
+    drivers += [OUT / 'virtio_gpu.o', OUT / 'drm.o', OUT / 'sysfs.o', OUT / 'kms.o', OUT / 'gpu_memory.o', OUT / 'gpu_queue.o', OUT / 'gpu_gsp.o', OUT / 'gpu_psp.o', OUT / 'gpu_discovery.o', OUT / 'gpu_firmware.o', OUT / 'gpu_pci.o']
     drivers += [OUT / 'pty.o', OUT / 'inotify.o', OUT / 'fsext.o', OUT / 'shmfs.o', OUT / 'procext.o', OUT / 'fifo.o']
     drivers += [OUT / 'vfs.o', OUT / 'ext4.o', OUT / 'ext4_journal.o', OUT / 'ext4_dev.o']
     # games round (play): filesystem type "ext4" beside the root = a second instance of ext4.c + ext4_journal.c (ext4_mount.c)
@@ -685,6 +689,31 @@ def build():
 
 
 if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] == 'hardware':
+        spec = importlib.util.spec_from_file_location('hardware', HERE / 'hardware.py')
+        hardware = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hardware)
+        sys.exit(hardware.main(sys.modules[__name__], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'workspace':
+        spec = importlib.util.spec_from_file_location('nexus_workspace', HERE / 'nexus_workspace.py')
+        workspace = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(workspace)
+        sys.exit(workspace.main(sys.modules[__name__], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'containers':
+        spec = importlib.util.spec_from_file_location('nexus_engine', HERE / 'nexus_engine.py')
+        engine = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(engine)
+        sys.exit(engine.main(sys.modules[__name__], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'preview':
+        spec = importlib.util.spec_from_file_location('nexus_preview', HERE / 'nexus_preview.py')
+        preview = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(preview)
+        sys.exit(preview.main(sys.modules[__name__], sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == 'backup':
+        spec = importlib.util.spec_from_file_location('nexus_backup', HERE / 'nexus_backup.py')
+        backup = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backup)
+        sys.exit(backup.main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] in ('games-disk', 'games'):   # games round (play): the games disk and what is on it (games_disk.py)
         games_spec = importlib.util.spec_from_file_location('nexus_games_disk', HERE / 'games_disk.py')
         games_disk = importlib.util.module_from_spec(games_spec); games_spec.loader.exec_module(games_disk); sys.exit(games_disk.build_py(sys.argv[1:]))

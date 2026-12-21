@@ -162,10 +162,30 @@ static void deliver_key(uint32_t code){
     if(sym==XKB_KEY_Up)key=(char)0x80;else if(sym==XKB_KEY_Down)key=(char)0x81;
     else if(sym==XKB_KEY_Left)key=(char)0x82;else if(sym==XKB_KEY_Right)key=(char)0x83;
     else if(sym==XKB_KEY_Home)key=(char)0x84;else if(sym==XKB_KEY_End)key=(char)0x85;
+    else if(sym==XKB_KEY_F2&&!strcmp(app,"files"))key=(char)0x86;
+    else if(sym==XKB_KEY_Escape)key=27;
     else if(sym==XKB_KEY_Delete)key=127;else if(sym==XKB_KEY_Return||sym==XKB_KEY_KP_Enter)key='\n';
     else if(sym==XKB_KEY_BackSpace)key='\b';else if(sym==XKB_KEY_Page_Up){aurora_extra_scroll(-10);redraw=true;return;}
     else if(sym==XKB_KEY_Page_Down){aurora_extra_scroll(10);redraw=true;return;}
-    else{uint32_t ch=xkb_state_key_get_utf32(key_state,code+8);if(ch&&ch<128)key=(char)ch;}
+    else{uint32_t ch=xkb_state_key_get_utf32(key_state,code+8);if(ch&&ch<128)key=(char)ch;
+        else if(ch>=160 && !strcmp(app,"notes")){
+            char utf8[8];
+            int size=xkb_state_key_get_utf8(key_state,code+8,utf8,sizeof(utf8));
+            if(size>0&&size<(int)sizeof(utf8)){aurora_notes_input(utf8);redraw=true;}
+            return;
+        }
+    }
+    if(key && !strcmp(app,"notes")){
+        bool shift=xkb_state_mod_name_is_active(key_state,XKB_MOD_NAME_SHIFT,XKB_STATE_MODS_EFFECTIVE)>0;
+        bool ctrl=xkb_state_mod_name_is_active(key_state,XKB_MOD_NAME_CTRL,XKB_STATE_MODS_EFFECTIVE)>0;
+        if((unsigned char)key>=0x80 && (unsigned char)key<=0x85)
+            key=(char)((unsigned char)key|(shift?0x10:0)|(ctrl?0x20:0));
+        else if(ctrl && shift && key==26)key=25;
+    }
+    if(key && !strcmp(app,"files") && xkb_state_mod_name_is_active(key_state,XKB_MOD_NAME_ALT,XKB_STATE_MODS_EFFECTIVE)>0){
+        if(sym==XKB_KEY_Home)key=(char)0x87;
+        if(sym==XKB_KEY_Up)key=8;
+    }
     if(key)window_send_key(key);
 }
 static void key_event(void *d,struct wl_keyboard *k,uint32_t serial,uint32_t time,uint32_t code,uint32_t state){
@@ -223,14 +243,18 @@ static void surface_leave(void *d,struct wl_surface *s,struct wl_output *o){(voi
 static const struct wl_surface_listener surface_listener={.enter=surface_enter,.leave=surface_leave};
 static const struct wl_registry_listener registry_listener={global,global_remove};
 bool settings_request(const char* request,char* reply,size_t size);   /* aurora_settings.c: the control socket */
+#include "aurora_isolate.h"
+#include "aurora_cloud.h"
 int main(int argc,char **argv){
+    if(argc>=2&&!strcmp(argv[1],"cloud"))return cloud_main(argc-2,argv+2);
+    if(argc>=2&&!strcmp(argv[1],"isolate"))return isolate_run(argv+2);
     if(argc>=3&&!strcmp(argv[1],"ctl")){   /* aurora-app ctl COMMAND [ARGS]: one control-socket line (aurora_control.h), e.g. lock, prepare-sleep */
         char request[512]="",reply[8192];for(int i=2;i<argc;i++){if(strlen(request)+strlen(argv[i])+2>=sizeof(request))return 2;strcat(request,argv[i]);strcat(request,i+1<argc?" ":"\n");}
         bool ok=settings_request(request,reply,sizeof(reply));fputs(reply,ok?stdout:stderr);if(reply[0]&&reply[strlen(reply)-1]!='\n')fputc('\n',ok?stdout:stderr);
         printf("[64] AURORA CTL %s -> %s\n",argv[2],ok?"OK":"ERROR");return ok?0:1;
     }
     if(argc>=3&&!strcmp(argv[1],"network")&&!strcmp(argv[2],"--wifi"))return aurora_wifi_cli(argc-3,argv+3);   /* Wi-Fi without the window */
-    if(argc<2||(argc>3&&strcmp(argv[1],"authenticate"))){fprintf(stderr,"Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal [PATH]\n");return 2;}
+    if(argc<2||(argc>3&&strcmp(argv[1],"authenticate"))){fprintf(stderr,"Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home [PATH]\n");return 2;}
     app=argv[1];system_ticks=(uint32_t)(milliseconds()*1193182/65536000);
     if(!strcmp(app,"network")&&argc==3&&!strcmp(argv[2],"--apply"))return aurora_network_apply();   /* boot step, no window */
     {FILE* a11y=fopen("/home/nexus/.aurora/a11y.conf","re");char line[64];if(a11y){while(fgets(line,sizeof(line),a11y))if(!strcmp(line,"larger_text=1\n"))ui_set_text_scale(125);fclose(a11y);}}   /* Larger text (aurora_a11y.h) */
@@ -254,6 +278,10 @@ int main(int argc,char **argv){
     char app_id[80];snprintf(app_id,sizeof(app_id),"nexus.%s",app);xdg_toplevel_set_app_id(top,app_id);xdg_toplevel_set_min_size(top,width,height);wl_surface_commit(surface);
     printf("[64] AURORA APP OPEN app=%s pid=%ld\n",app,(long)getpid());fflush(stdout);uint64_t animation=0;
     unsigned animation_interval=!strcmp(app,"calendar")?1000:!strcmp(app,"calculator")?500:0;
+    /* Wayland and key repeat still wake the client immediately. Static windows
+     * only need an idle tick for accessibility or the next Home sample. */
+    bool quiet=!strcmp(app,"home")||!strcmp(app,"photos")||!strcmp(app,"notes")||
+               !strcmp(app,"help")||!strcmp(app,"about");
     int status=0;
     while(!closed){
         if(wl_display_dispatch_pending(display)<0){status=3;break;}uint64_t now=milliseconds();system_ticks=(uint32_t)(now*1193182/65536000);
@@ -261,7 +289,13 @@ int main(int argc,char **argv){
         if(aurora_extra_tick()||aurora_network_tick())redraw=true;if(!strcmp(app,"settings")&&aurora_settings_tick())redraw=true;if(!strcmp(app,"notifications")&&aurora_notifications_tick())redraw=true;if(!strcmp(app,"clipboard")&&aurora_clipboard_tick())redraw=true;if(!strcmp(app,"authenticate")&&aurora_authdialog_tick())redraw=true;if(aurora_a11y_tick())redraw=true;
         if(animation_interval&&now-animation>=animation_interval){animation=now;redraw=true;}paint();
         if(wl_display_flush(display)<0&&errno!=EAGAIN){status=3;break;}
-        struct pollfd fd={wl_display_get_fd(display),POLLIN,0};int ready=poll(&fd,1,50);
+        int delay=quiet&&!busy&&!redraw?500:50;
+        if(repeat_at){
+            uint64_t at=milliseconds();
+            if(at>=repeat_at)delay=0;
+            else if(repeat_at-at<(uint64_t)delay)delay=(int)(repeat_at-at);
+        }
+        struct pollfd fd={wl_display_get_fd(display),POLLIN,0};int ready=poll(&fd,1,delay);
         if(ready<0&&errno!=EINTR){status=3;break;}if(ready>0&&fd.revents&&wl_display_dispatch(display)<0){status=3;break;}
     }
     aurora_extra_cleanup();aurora_canvas(NULL,0,0);if(viewport)wp_viewport_destroy(viewport);if(fractional)wp_fractional_scale_v1_destroy(fractional);xdg_toplevel_destroy(top);xdg_surface_destroy(xdg);wl_surface_destroy(surface);wl_display_flush(display);wl_display_disconnect(display);

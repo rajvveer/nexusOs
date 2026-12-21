@@ -229,6 +229,7 @@ struct proc_handle* proc_open(const char* path, uint64_t flags, int* error) {
         struct node link; *error = resolve(path, false, &link); if (*error) return NULL;
         struct linux_stat st;
         if ((flags & 0x200000) && link.kind == SYSFS && !sysfs_stat(link.fd, &st) && (st.mode & 0170000) == 0120000) { node = link; resolved = true; }   /* O_PATH|O_NOFOLLOW */
+        else if ((flags & 0x200000) && (link.kind == SELF || link.kind == THREAD_SELF)) { node = link; resolved = true; }
         else if (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind) || namespace_node(link.kind)) {
             *error = -40; return NULL;
         }
@@ -289,6 +290,8 @@ int proc_descriptor_path(struct proc_handle* handle, char* result, unsigned capa
     } else if (node.kind == NS_PID || node.kind == NS_CHILDREN) {
         strcpy(text, "pid:["); number64(pid_inode(handle->pid_space), number); strcat(text, number); strcat(text, "]");
     } else if (node.kind == RESOLV) strcpy(text, "/etc/resolv.conf");
+    else if (node.kind == SELF) strcat(text, "/self");
+    else if (node.kind == THREAD_SELF) strcat(text, "/thread-self");
     else if (node.kind == CPUINFO) strcat(text, "/cpuinfo");
     else if (node.kind == MEMINFO) strcat(text, "/meminfo");
     else if (node.kind == EXT_FILE || node.kind == EXT_DIR) {

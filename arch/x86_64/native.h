@@ -331,6 +331,7 @@ static inline void fpu_restore(const void* area) {
 }
 int64_t task_sched_call(struct registers* r);
 void task_sched_yield(void);
+int task_subreaper(bool set, uint64_t argument);
 void task_set_name(const char* name);
 void task_get_name(char* name);
 void memory_file_writeback_init(void);
@@ -358,6 +359,12 @@ struct filesystem_state* filesystem_current(void);
 struct filesystem_state* filesystem_clone(struct filesystem_state* source, bool share);
 void filesystem_activate(struct filesystem_state* state);
 void filesystem_release(struct filesystem_state* state);
+bool mount_detached_proc(struct open_file* file);
+unsigned filesystem_mount_space(void);
+int filesystem_new_mount_space(struct filesystem_state* state);
+int mount_space_create(void);
+void mount_space_retain(unsigned slot);
+void mount_space_release(unsigned slot);
 unsigned filesystem_users(struct filesystem_state* state);   /* tasks sharing it (CLONE_FS); setns(CLONE_NEWUSER) */
 bool filesystem_chrooted(void);
 struct open_file* filesystem_directory(struct filesystem_state* state, bool root);
@@ -377,6 +384,8 @@ uint32_t credentials_id(struct credentials* credentials, bool group, unsigned wh
 uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which);
 uint32_t credentials_visible_id(uint32_t id, bool group);
 struct user_namespace* credentials_namespace(struct credentials* credentials);
+bool credentials_kernel_from_visible(uint32_t id, bool group, uint32_t* result);
+bool credentials_in_group(struct credentials* credentials, uint32_t gid, bool real);
 bool credentials_capable(struct credentials* credentials, struct user_namespace* space, unsigned capability);
 bool credentials_signal_allowed(struct credentials* target);
 bool credentials_inspect_allowed(struct credentials* target, bool dumpable);
@@ -667,6 +676,21 @@ struct linux_stat {
     int64_t mtime; uint64_t mtime_ns; int64_t ctime; uint64_t ctime_ns, reserved[3];
 };
 struct directory_item { uint64_t inode, next; uint8_t type; char name[256]; };
+#define CG_ROOT "/sys/fs/cgroup/devices"
+#define CG_BASE 0x20000000U
+#define CG_NODE(n) ((n) >= CG_BASE && (n) < 0x40000000U)
+#define CG_PATH(p) (!strncmp(p, CG_ROOT, sizeof(CG_ROOT)-1) && (!(p)[sizeof(CG_ROOT)-1] || (p)[sizeof(CG_ROOT)-1]=='/'))
+unsigned cg_total(void);
+const char* cg_task_path(uint32_t tid);
+bool cg_device(unsigned mode, uint32_t dev, unsigned access);
+int cg_change(const char* path, bool create);
+int cg_resolve(const char* path, unsigned* node);
+int cg_stat(unsigned node, struct linux_stat* st);
+int cg_path(unsigned node, char* out, unsigned capacity);
+int cg_entry(unsigned node, uint64_t position, struct directory_item* item);
+bool cg_writable(unsigned node);
+int64_t cg_write(unsigned node, uint64_t address, uint64_t count);
+int64_t cg_read(unsigned node, uint64_t address, uint64_t count, uint64_t offset);
 void device_stat(unsigned device, struct linux_stat* stat);
 void device_description_stat(unsigned device, const struct input_reader* reader, struct linux_stat* stat);
 int device_directory(unsigned device, uint64_t position, struct directory_item* item);
@@ -733,6 +757,9 @@ struct pipe_end* pipe_reopen(struct pipe_end* any, bool write);   /* open throug
 struct open_file;
 struct open_file* proc_fd_object(const char* path);              /* /proc/PID/fd/N -> the open file, else NULL */
 int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument);
+struct pipe_end* fd_anonymous_pipe(struct open_file* file);
+void pipe_owner(struct pipe_end* end, struct linux_stat* st);
+int pipe_chown(struct pipe_end* end, uint32_t uid, uint32_t gid);
 uint64_t pipe_identity(struct pipe_end* end);
 unsigned pipe_available(struct pipe_end* end);
 uint32_t pipe_ready(struct pipe_end* end);
@@ -740,7 +767,8 @@ struct pipe_end* pipe_create_named(void);                          /* named pipe
 bool pipe_end_open(struct pipe_end* any, bool write);
 unsigned pipe_writers_seen(struct pipe_end* any);
 int pipe_wait(struct pipe_end* any);
-int fifo_open(uint64_t identity, uint64_t flags, const char* path); /* open(2) of a FIFO inode */
+int fifo_open(uint64_t identity, uint32_t generation, uint64_t flags, const char* path); /* open(2) of a FIFO inode */
+bool fifo_matches(struct open_file* description, const fat32_file_t* file);
 bool fifo_description(struct open_file* description);
 struct event_poll;
 int fd_create_epoll(struct event_poll* poll, bool close_exec);

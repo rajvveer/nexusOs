@@ -12,6 +12,7 @@
  *    after that fence passed, so the device never touches freed memory. */
 #include "native.h"
 #include "gpu.h"
+#include "gpu_memory.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -73,9 +74,8 @@ struct object {
     uint32_t blob_mem, blob_flags, map_info;    /* blob resources (0: a classic virgl resource) */
     uint64_t map_offset; bool mapped;           /* host blob mapped at this offset of the host-visible region */
 };
-/* The host-visible region is handed out in page runs, first fit; the runs in use are kept sorted. */
-struct span { uint64_t start, pages; };
-static struct span* spans; static uint32_t span_count; static uint64_t hostmem_base, hostmem_pages;
+static struct gpu_heap host_visible;
+static uint64_t hostmem_base, hostmem_pages;
 struct client {
     bool used, initialized, closing; unsigned node, busy; /* busy: ioctls in progress; closing: freed when they finish */
     uint32_t context, capset, rings, hint;
@@ -121,27 +121,6 @@ static int send_wait(const void* command, uint32_t bytes, void* response, uint32
     if (type) *type = c.response_type;
     return error;
 }
-static bool span_alloc(uint64_t pages, uint64_t* start) {
-    if (!spans || !pages || span_count >= SPANS) return false;
-    uint64_t align = pages >= 512 ? 512 : 1, cursor = 0; uint32_t at = 0;   /* large blobs on 2 MiB boundaries */
-    for (; at <= span_count; at++) {
-        uint64_t begin = (cursor + align - 1) / align * align, limit = at < span_count ? spans[at].start : hostmem_pages;
-        if (begin <= limit && pages <= limit - begin) {
-            for (uint32_t k = span_count; k > at; k--) spans[k] = spans[k - 1];   /* no memmove in the kernel */
-            spans[at] = (struct span){begin, pages}; span_count++; *start = begin; return true;
-        }
-        if (at < span_count) cursor = spans[at].start + spans[at].pages;
-    }
-    return false;
-}
-static void span_free(uint64_t start) {
-    for (uint32_t i = 0; i < span_count; i++) if (spans[i].start == start) {
-        for (uint32_t k = i; k + 1 < span_count; k++) spans[k] = spans[k + 1];
-        span_count--; return;
-    }
-    panic("DRM host-visible span ownership");
-}
-
 /* ---- objects ---- */
 static uint32_t object_index(const struct object* o) { return (uint32_t)(o - objects) + 1; }
 static struct object* object_new(uint64_t size, bool backed) {
@@ -188,7 +167,7 @@ static void reclaim(void) {
         if (!signaled(o->fence)) { link = &o->next_zombie; continue; }
         *link = o->next_zombie;
         if (o->memory) memory_file_release(o->memory);
-        if (o->mapped) { span_free(o->map_offset / PAGE); o->mapped = false; }   /* the host unmapped it before the UNREF passed */
+        if (o->mapped) { if (!gpu_heap_free(&host_visible, o->map_offset / PAGE, object_index(o))) panic("DRM span ownership"); o->mapped = false; }   /* the host unmapped it before the UNREF passed */
         o->memory = NULL; o->used = o->zombie = false; live_objects--;
     }
 }
@@ -508,13 +487,13 @@ static int resource_create_blob(struct client* c, struct virtgpu_resource_create
     if (entries) arena_free((uint64_t)entries, bytes);
     if (!error && map) {
         uint64_t start = 0;
-        if (!span_alloc(size / PAGE, &start)) error = E_NOMEM;
+        if (!gpu_heap_alloc(&host_visible, size / PAGE, object_index(o), &start)) error = E_NOMEM;
         else {
             struct { struct ctrl_hdr h; uint32_t resource, pad; uint64_t offset; } mapping = {header(CMD_RESOURCE_MAP_BLOB, 0), o->resource, 0, start * PAGE};
             struct { struct ctrl_hdr h; uint32_t map_info, pad; } answer = {{0}, 0, 0}; uint32_t type = 0;
             error = send_wait(&mapping, sizeof(mapping), &answer, sizeof(answer), &type);
             if (!error && type != RESP_OK_MAP_INFO) error = E_NOMEM;
-            if (error) span_free(start);
+            if (error) { if (!gpu_heap_free(&host_visible, start, object_index(o))) panic("DRM span rollback"); }
             else { o->mapped = true; o->map_offset = start * PAGE; o->map_info = answer.map_info; }
         }
     }
@@ -704,6 +683,7 @@ bool drm_blob_mapping(unsigned node, uint64_t offset, uint64_t length, struct in
         }
     }
     if (!o || !o->used || o->zombie || o->memory || !o->mapped || !length || inside > o->size || length > o->size - inside) return false;
+    if (!gpu_heap_contains(&host_visible, o->map_offset / PAGE, o->size / PAGE, object_index(o))) return false;
     *physical = hostmem_base + o->map_offset + inside; *cache = o->map_info & 15; *token = object_index(o); return true;
 }
 void drm_blob_map_retain(uint32_t token) {
@@ -769,6 +749,7 @@ void drm_stat(unsigned node, const struct input_reader* reader, struct linux_sta
     }
 }
 void drm_init(void) {
+    gpu_pci_init();
     _Static_assert(CLIENTS == DRM_CLIENTS, "kms.c client table");
     if (virtio_gpu_ready() && !objects) {
         objects = (void*)arena_alloc((uint64_t)OBJECTS * sizeof(struct object));
@@ -780,8 +761,11 @@ void drm_init(void) {
         if (objects) kms_init();
         uint64_t base, size;
         if (objects && virtio_gpu_host_visible(&base, &size)) {
-            spans = (void*)arena_alloc((uint64_t)(SPANS + 1) * sizeof(struct span));
-            if (spans) { hostmem_base = base; hostmem_pages = size / PAGE; vga_print("[64] DRM blob resources: host memory can be mapped (Vulkan through Venus needs this)\n"); }
+            host_visible.spans = (void*)arena_alloc((uint64_t)SPANS * sizeof(struct gpu_span));
+            if (host_visible.spans) {
+                host_visible.capacity = SPANS;
+                hostmem_base = base;
+                host_visible.pages = hostmem_pages = size / PAGE; vga_print("[64] DRM blob resources: host memory can be mapped (Vulkan through Venus needs this)\n"); }
         }
     }
     sysfs_init(); /* after the tables: the GPU's sysfs nodes exist only with a usable render node */

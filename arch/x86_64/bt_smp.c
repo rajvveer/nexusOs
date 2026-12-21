@@ -70,7 +70,7 @@ static struct smp_ctx* ctx_new(struct bt_conn* c, bool initiator) {
 static uint8_t local_io(struct bt_conn* c) { return c->io_cap <= 4 ? c->io_cap : 0x03; }
 static bool sc_enabled(struct bt_conn* c) { return (c->dev->settings & ST_SC) != 0; }
 static uint8_t auth_req(struct bt_conn* c, uint8_t level) {                /* ours as initiator (Linux smp_conn_security) */
-    uint8_t a = mgmt_bondable(c->dev) ? 0x01 : 0;
+    uint8_t a = (c->pair_op || mgmt_bondable(c->dev)) ? 0x01 : 0;
     if (local_io(c) != 0x03 || level >= SEC_HIGH) a |= 0x04;
     if (sc_enabled(c)) a |= (c->dev->settings & ST_SSP) ? 0x28 : 0x08;      /* SC (+ CT2 with SSP) */
     return a;
@@ -79,7 +79,7 @@ static uint8_t auth_req(struct bt_conn* c, uint8_t level) {                /* ou
  * user space loaded IRKs, the BR/EDR link key derived from an SC LTK (with SSP on). */
 static void dist_masks(struct bt_conn* c, bool sc, uint8_t* local, uint8_t* remote) {
     uint8_t l = 0, r = 0;
-    if (mgmt_bondable(c->dev)) { l = DIST_ENC | DIST_SIGN; r = DIST_ENC | DIST_SIGN; }
+    if (c->pair_op || mgmt_bondable(c->dev)) { l = DIST_ENC | DIST_SIGN; r = DIST_ENC | DIST_SIGN; }
     if (c->dev->rpa_resolving) r |= DIST_ID;
     if (sc && (c->dev->settings & ST_SSP)) { l |= DIST_LINK; r |= DIST_LINK; }
     *local = l; *remote = r;

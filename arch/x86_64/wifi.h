@@ -107,6 +107,10 @@ struct wifi_vif {
 };
 
 struct wifi_radio {
+    unsigned station_max_freq; /* nonzero for a station-only radio with a frequency limit */
+    void (*poll)(struct wifi_radio*);
+    int (*prepare_peer)(struct wifi_radio*, const struct wifi_bss*);
+    int (*set_peer)(struct wifi_radio*, const uint8_t*, uint16_t);
     bool used; unsigned index; char name[16]; uint8_t mac[6];
     const struct wifi_driver_ops* ops; void* priv;
     unsigned freq;                         /* the channel the radio is tuned to */

@@ -30,15 +30,15 @@ static const char* const globals[] = {
     "devices", "misc",                                                              /* majors: libdevmapper finds device-mapper here */
     "sysvipc/", "sysvipc/shm", "sysvipc/sem", "sysvipc/msg", "sys/kernel/sem", "sys/kernel/msgmax", "sys/kernel/msgmnb",   /* sysvipc.c */
     "sys/kernel/msgmni", "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced",
-    "interrupts", "timer_list",                                                     /* tick.c: interrupt counts, tickless idle state */
+    "interrupts", "timer_list", "cgroups",                                                     /* tick.c: interrupt counts, tickless idle state */
 };
 unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
 #define GLOBALS (sizeof(globals) / sizeof(globals[0]))
 static const char* const process_files[] = {"status", "stat", "statm", "cmdline", "comm", "environ", "maps", "mounts", "mountinfo", "oom_score_adj", "mem",
-                                            "smaps", "smaps_rollup", "oom_score", "kstack"};
+                                            "smaps", "smaps_rollup", "oom_score", "kstack", "cgroup"};
 #define TASK_FILES (sizeof(process_files) / sizeof(process_files[0]))
-enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, KSTACK };
+enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, KSTACK, CGROUP };
 
 static unsigned entry_length(const char* entry) { unsigned n = strlen(entry); return n && entry[n - 1] == '/' ? n - 1 : n; }
 int procext_global(const char* path) {
@@ -218,7 +218,9 @@ static void mountinfo(struct output* out) { mount_table(out, true); }
 static uint8_t boot_id[16]; static bool boot_id_ready;
 static void global_file(struct output* out, unsigned index) {
     const char* name = globals[index];
-    if (!strcmp(name, "stat")) {
+    if (!strcmp(name, "cgroups")) {
+        text(out, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ndevices\t1\t"); decimal(out, cg_total()); text(out, "\t1\n");
+    } else if (!strcmp(name, "stat")) {
         uint64_t busy[MAX_CPUS] = {0}, uptime = native_clock_ns(), total_busy = 0, total_idle = 0; unsigned running = 0, count = 0;
         task_cpu_usage(busy, &running, &count);
         unsigned online = 0; for (unsigned c = 0; c < MAX_CPUS; c++) if (cpus[c].online || c == 0) online = c + 1;
@@ -248,7 +250,7 @@ static void global_file(struct output* out, unsigned index) {
         if (!buffer) out->error = -12;
         else { int n = sysvipc_proc_text(name, buffer, 262144); if (n < 0) out->error = n; else emit(out, buffer, (uint64_t)n); arena_free((uint64_t)buffer, 262144); }
     }
-    else if (!strcmp(name, "filesystems")) text(out, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tpipefs\nnodev\tsockfs\n\tvfat\n"
+    else if (!strcmp(name, "filesystems")) text(out, "nodev\tcgroup\nnodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tpipefs\nnodev\tsockfs\n\tvfat\n"
                                                    "\text4\n\texfat\n\tiso9660\nnodev\tfuse\n\tfuseblk\nnodev\tfusectl\n");
     else if (!strcmp(name, "mounts")) mounts(out);
     else if (!strcmp(name, "partitions")) { char buffer[4096]; storage_proc_partitions(buffer, sizeof(buffer)); text(out, buffer); }
@@ -393,6 +395,7 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         text(out, "\n"); break;
     }
     case MOUNTS: mounts(out); break;
+    case CGROUP: text(out, "1:devices:"); text(out, cg_task_path(tid)); text(out, "\n"); break;
     case MOUNTINFO: mountinfo(out); break;
     case OOM_SCORE_ADJ: signed_decimal(out, info.oom_score_adj); text(out, "\n"); break;
     case OOM_SCORE: { uint64_t score = 0; if (info.space) reclaim_oom_badness(info.space, info.oom_score_adj, &score); decimal(out, score); text(out, "\n"); break; }

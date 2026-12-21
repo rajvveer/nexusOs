@@ -12,6 +12,7 @@
  * stations and the interface. Robust management frames are CCMP-protected to MFP peers (BIP for group addressed).
  * Everything runs under the BKL (syscalls and the network poll). */
 #include "wifi.h"
+#include "mt7922station.h"
 #include "nlmsg.h"
 #include "nl80211_defs.h"
 #include "../../kernel/string.h"
@@ -393,9 +394,13 @@ struct tx_wait { struct tx_wait* next; struct wifi_vif* vif; uint64_t cookie; un
 static struct tx_wait* tx_waits; static unsigned tx_wait_count;
 static uint64_t next_cookie = 1;
 
-static void radio_tune(struct wifi_radio* r, unsigned freq) {
-    if (!freq || r->freq == freq) return;
-    r->freq = freq; if (r->ops->set_channel) r->ops->set_channel(r, freq);
+static int radio_tune(struct wifi_radio* r, unsigned freq) {
+    if (!freq || (r->station_max_freq && freq > r->station_max_freq)) return -22;
+    if (r->station_max_freq && !r->poll) return -19;
+    if (r->freq == freq) return 0;
+    int rc = r->ops->set_channel ? r->ops->set_channel(r, freq) : 0;
+    if (!rc) r->freq = freq;
+    return rc;
 }
 static void radio_mode_changed(struct wifi_radio* r) { if (r->ops->set_mode) r->ops->set_mode(r); }
 static void mgmt_header(struct wifi_vif* v, uint8_t* f, unsigned subtype, const uint8_t* da, const uint8_t* bssid) {
@@ -476,7 +481,12 @@ int wifi_authenticate(struct wifi_vif* v, const uint8_t* bssid, unsigned freq, c
     if (v->sme == WIFI_ASSOCIATED && memcmp(v->bssid, bssid, 6)) sta_disconnect_local(v, 1, false);   /* mac80211: new auth */
     else if (!sae_next && v->sme != WIFI_IDLE) { v->sme = WIFI_IDLE; v->pending_len = 0; }
     if (r->scanning) wifi_scan_abort(v);
-    radio_tune(r, b->freq); v->freq = b->freq;
+    if (radio_tune(r, b->freq)) return -5;
+    if (r->prepare_peer) {
+        int rc = r->prepare_peer(r,b);
+        if (rc) return rc;
+    }
+    v->freq = b->freq;
     memcpy(v->bssid, bssid, 6); memcpy(v->ssid, ssid, ssid_len); v->ssid_len = (uint8_t)ssid_len; v->auth_alg = alg;
     uint8_t* f = v->pending; mgmt_header(v, f, 11, bssid, bssid);
     wr16(f + 24, alg); unsigned n = 26;
@@ -527,7 +537,8 @@ int wifi_deauthenticate(struct wifi_vif* v, const uint8_t* bssid, uint16_t reaso
     return 0;
 }
 static void sta_auth_rx(struct wifi_vif* v, const uint8_t* f, unsigned length, const struct wifi_rx_status* st) {
-    if (v->sme != WIFI_AUTHENTICATING || memcmp(f + 10, v->bssid, 6) || length < 30) return;
+    if (length < 30 || v->sme != WIFI_AUTHENTICATING || st->freq != v->freq ||
+        memcmp(f + 10,v->bssid,6) || memcmp(f + 16,v->bssid,6)) return;
     uint16_t alg = rd16(f + 24), seq = rd16(f + 26), status = rd16(f + 28);
     if (alg != v->auth_alg) return;
     if (alg == 3) {                                                                  /* SAE: user space runs it */
@@ -543,12 +554,18 @@ static void sta_auth_rx(struct wifi_vif* v, const uint8_t* f, unsigned length, c
     nl80211_event_frame(v, NL80211_CMD_AUTHENTICATE, f, length, st->freq, st->signal_dbm);
 }
 static void sta_assoc_rx(struct wifi_vif* v, const uint8_t* f, unsigned length, const struct wifi_rx_status* st) {
-    if (v->sme != WIFI_ASSOCIATING || memcmp(f + 10, v->bssid, 6) || length < 30) return;
+    if (length < 30 || v->sme != WIFI_ASSOCIATING || st->freq != v->freq ||
+        memcmp(f + 10,v->bssid,6) || memcmp(f + 16,v->bssid,6)) return;
     uint16_t capability = rd16(f + 24), status = rd16(f + 26), aid = (uint16_t)(rd16(f + 28) & 0x3FFF);
     if (status == 30) { v->deadline_ns = native_clock_ns() + 1000000000ULL; v->tries = 1; return; }   /* comeback later (PMF SA Query) */
     v->pending_len = 0;
     if (status == 0) {
         uint64_t now = native_clock_ns();
+        if (v->radio->set_peer && v->radio->set_peer(v->radio, v->bssid, aid)) {
+            sta_teardown(v);
+            nl80211_event_timeout(v, NL80211_CMD_ASSOCIATE, f + 10);
+            return;
+        }
         v->sme = WIFI_ASSOCIATED;
         memset(&v->ap, 0, sizeof(v->ap)); v->ap.used = true; memcpy(v->ap.addr, v->bssid, 6);
         v->ap.aid = aid; v->ap.capability = capability; v->ap.connected_ns = v->ap.last_rx_ns = now; v->ap.signal = st->signal_dbm;
@@ -928,7 +945,7 @@ static void scan_probe(struct wifi_radio* r) {
     }
 }
 static void scan_channel(struct wifi_radio* r) {
-    radio_tune(r, r->scan_freqs[r->scan_pos]);
+    if (radio_tune(r, r->scan_freqs[r->scan_pos])) { wifi_scan_abort(r->scan_vif); return; }
     scan_probe(r);
     r->scan_dwell_end = native_clock_ns() + (r->scan_nssids ? 45000000ULL : 120000000ULL);
 }
@@ -937,7 +954,7 @@ static void scan_finish(struct wifi_radio* r, bool aborted) {
     r->scanning = false; r->scan_vif = NULL; r->generation++;
     struct wifi_vif* own = r->vif;
     if (own && ((own->iftype == NL80211_IFTYPE_STATION && own->sme != WIFI_IDLE) || (own->iftype == NL80211_IFTYPE_AP && own->ap_started)))
-        radio_tune(r, own->freq);
+        if (radio_tune(r, own->freq)) aborted = true;
     if (own) own->last_beacon_ns = native_clock_ns();
     radio_mode_changed(r);
     if (v) nl80211_event_scan(v, aborted ? NL80211_CMD_SCAN_ABORTED : NL80211_CMD_NEW_SCAN_RESULTS);
@@ -954,6 +971,14 @@ int wifi_scan_start(struct wifi_vif* v, const unsigned* freqs, unsigned nfreqs, 
     unsigned count = 0;
     if (nfreqs) { for (unsigned i = 0; i < nfreqs; i++) { if (!freq_known(freqs[i])) continue; bool dup = false; for (unsigned k = 0; k < count; k++) if (r->scan_freqs[k] == freqs[i]) dup = true; if (!dup) r->scan_freqs[count++] = freqs[i]; } if (!count) return -22; }
     else for (unsigned i = 0; i < WIFI_CHANNELS; i++) r->scan_freqs[count++] = wifi_channel_freqs[i];
+    if (r->station_max_freq) {
+        if (!r->poll) return -19;
+        unsigned kept = 0;
+        for (unsigned i = 0; i < count; i++)
+            if (r->scan_freqs[i] <= r->station_max_freq) r->scan_freqs[kept++] = r->scan_freqs[i];
+        if (!kept) return -22;
+        count = kept;
+    }
     r->scan_count = count; r->scan_pos = 0; r->scan_nssids = nssids;
     for (unsigned i = 0; i < nssids; i++) memcpy(r->scan_ssids[i], ssids[i], 33);
     memcpy(r->scan_ie, ie, ie_len); r->scan_ie_len = ie_len;
@@ -1033,6 +1058,7 @@ static void vif_reset(struct wifi_vif* v) {
 }
 int wifi_set_iftype(struct wifi_vif* v, uint32_t iftype) {
     if (iftype != NL80211_IFTYPE_STATION && iftype != NL80211_IFTYPE_AP && iftype != NL80211_IFTYPE_MONITOR) return -95;
+    if (v->radio->station_max_freq && iftype != NL80211_IFTYPE_STATION) return -95;
     if (iftype == v->iftype) return 0;
     vif_reset(v);
     memset(v->regs, 0, sizeof(v->regs));
@@ -1089,6 +1115,7 @@ int wifi_radio_register(const struct wifi_driver_ops* ops, void* priv, const uin
     *out = r; return 0;
 }
 int wifi_add_vif(struct wifi_radio* r, uint32_t iftype, const char* want_name, struct wifi_vif** out) {
+    if (r->station_max_freq) return -95;
     if (r->vif2) return -16;                                                         /* one extra vif per phy */
     if (iftype != NL80211_IFTYPE_STATION && iftype != NL80211_IFTYPE_AP && iftype != NL80211_IFTYPE_MONITOR) return -95;
     char ifname[IFNAMSIZ]; int e = netdev_name_template(want_name && want_name[0] ? want_name : "wlan%d", "wlan%d", ifname); if (e) return e;
@@ -1143,6 +1170,11 @@ void wifi_poll(uint64_t now) {
     wifi_rx_flush(); now = native_clock_ns();   /* (the flush may have stamped later times) */
     for (unsigned i = 0; i < WIFI_RADIO_MAX; i++) {
         struct wifi_radio* r = wifi_radios[i]; if (!r) continue;
+        if (r->poll) {
+            r->poll(r);
+            now = native_clock_ns();
+            if (!r->poll) vif_reset(r->vif);
+        }
         if (r->scanning && now >= r->scan_dwell_end) { if (++r->scan_pos < r->scan_count) scan_channel(r); else scan_finish(r, false); }
         for (unsigned vi = 0; vi < 2; vi++) {
             struct wifi_vif* v = vi ? r->vif2 : r->vif; if (!v || !(v->dev->flags & IFF_UP)) continue;
@@ -1196,6 +1228,106 @@ static void sim_destroy(struct wifi_radio* r) {
     for (struct sim_frame* s = sim_head; s; s = s->next) if (s->from == r) s->from = NULL;
 }
 static const struct wifi_driver_ops sim_ops = {sim_tx, sim_set_channel, sim_set_mode, sim_destroy};
+struct rz_sim {
+    struct rz_data_memory memory;
+    struct rz_link link;
+    unsigned sent, received, errors, profiles, protected_raw;
+    uint32_t tx[4], rx[4];
+};
+static uint32_t rz_sim_read(void* context, unsigned reg) {
+    struct rz_sim* dev = context;
+    if (reg == 0xd4208) return 0;
+    if (reg >= 0xd4300 && reg < 0xd4310) return dev->tx[(reg - 0xd4300)/4];
+    if (reg >= 0xd4520 && reg < 0xd4530) return dev->rx[(reg - 0xd4520)/4];
+    return ~0U;
+}
+static void rz_sim_write(void* context, unsigned reg, uint32_t v) {
+    struct rz_sim* dev = context;
+    if (reg >= 0xd4300 && reg < 0xd4310) dev->tx[(reg - 0xd4300)/4] = v;
+    else if (reg >= 0xd4520 && reg < 0xd4530) dev->rx[(reg - 0xd4520)/4] = v;
+    else dev->errors++;
+}
+static int rz_sim_prepare_peer(struct wifi_radio* r, const struct wifi_bss* b) {
+    struct rz_sim* dev = r->priv;
+    struct rz_profile profile;
+    if (b->freq >= 5000) { dev->link.legacy_2g = false; return 0; }
+    int rc = rz_rate_profile(&profile,b->beacon_int,b->capability,b->signal_mbm/100,
+                             b->ies,b->ies_len,b->beacon_ies,b->beacon_ies_len);
+    if (rc) return rc;
+    dev->link.legacy_2g = true;
+    dev->link.basic_rate = profile.rate;
+    dev->profiles++;
+    return 0;
+}
+static int rz_sim_tx(struct wifi_radio* r, const uint8_t* frame, unsigned length, uint64_t cookie) {
+    struct rz_sim* dev = r->priv;
+    int id = rz_link_send(&dev->link, 1, 0, frame, length, cookie);
+    if (id < 0) { dev->errors++; return id; }
+    struct rz_descriptor* d = &dev->memory.tx[dev->tx[3]];
+    uint32_t* txwi = dev->memory.buffers[id].txwi;
+    unsigned len = txwi[11] & 4095, pos = txwi[10] - (uint32_t)dev->link.dma;
+    int error = -22;
+    if (d->control == 0x40400000 && d->address == virt_to_phys(txwi) &&
+        pos <= sizeof(dev->memory) - len && len == length && (txwi[0] & 65535) == len + 32 &&
+        (txwi[1] & 0x30000) == 0x20000 && (txwi[8] & 0x8000) && (txwi[11] & 0x8000))
+        error = sim_tx(r, (uint8_t*)&dev->memory + pos, len, (txwi[8] & 0x7fff) + 1);
+    d->control |= 1U << 31;
+    dev->tx[3] = dev->tx[2];
+    if (error) { dev->link.pool.slots[id].active = false; dev->errors++; }
+    else dev->sent++;
+    return error;
+}
+static void rz_sim_status(void* context, const struct rz_result* result) {
+    wifi_tx_status(context, result->cookie, result->acked);
+}
+static void rz_sim_complete(struct wifi_radio* r, unsigned token, bool acked) {
+    struct rz_sim* dev = r->priv;
+    uint32_t* txwi = dev->memory.buffers[token % RZ_TX_DEPTH].txwi;
+    uint32_t txs[10] = {40, 0, acked ? 0U : 1U << 16, 0, (txwi[1] & 1023) << 16, txwi[5] << 24};
+    uint32_t release[] = {(6U << 27) | (1U << 16) | 12, 0, token << 16};
+    dev->link.completion = rz_sim_status;
+    dev->link.completion_context = r;
+    if (rz_link_event(&dev->link, (const uint8_t*)release, sizeof(release)) ||
+        rz_link_event(&dev->link, (const uint8_t*)txs, sizeof(txs)) ||
+        dev->link.pool.slots[token % RZ_TX_DEPTH].active) dev->errors++;
+}
+static void rz_deliver(void* context, const struct rz_mpdu* mpdu) {
+    struct wifi_radio* r = context;
+    struct rz_sim* dev = r->priv;
+    if (mpdu->freq != r->freq) { dev->errors++; return; }
+    struct wifi_rx_status status = {mpdu->freq, mpdu->signal, 0};
+    dev->received++;
+    wifi_rx(r, mpdu->frame, mpdu->length, &status);
+}
+static void rz_sim_rx(struct wifi_radio* r, const struct sim_frame* packet) {
+    struct rz_sim* dev = r->priv;
+    unsigned n = packet->length + 32, slot = dev->rx[3];
+    struct rz_descriptor* d = &dev->memory.rx[slot];
+    uint32_t* raw = dev->memory.receive[slot];
+    if (n > RZ_RX_BYTES || d->address != virt_to_phys(raw) || d->control != RZ_RX_BYTES << 16 ||
+        slot == dev->rx[2]) { dev->errors++; return; }
+    memset(raw, 0, 32);
+    raw[0] = (2U << 27) | n;
+    raw[1] = 1U << 13;
+    if (packet->length >= 40 && (packet->data[1] & 0x40)) {
+        raw[1] |= (4U<<16) | (1U<<23);
+        dev->protected_raw++;
+    }
+    raw[3] = rz_channel(packet->freq) << 8;
+    raw[7] = (unsigned)(packet->signal + 110) * 2;
+    memcpy(raw + 8, packet->data, packet->length);
+    d->control = 0xc0000000U | (n << 16);
+    dev->rx[3] = (slot + 1) % RZ_TX_DEPTH;
+    if (rz_link_receive(&dev->link, r, rz_deliver)) dev->errors++;
+}
+static void rz_sim_destroy(struct wifi_radio* r) {
+    struct rz_sim* dev = r->priv;
+    sim_destroy(r);
+    rz_link_detach(&dev->link);
+    arena_free((uint64_t)dev, sizeof(*dev));
+}
+static const struct wifi_driver_ops rz_sim_ops = {rz_sim_tx, sim_set_channel, sim_set_mode, rz_sim_destroy};
+static bool simulated(const struct wifi_radio* r) { return r->ops == &sim_ops || r->ops == &rz_sim_ops; }
 bool wifi_rx_pending(void) { return sim_head != NULL; }
 void wifi_rx_flush(void) {
     while (sim_head) {
@@ -1209,13 +1341,17 @@ void wifi_rx_flush(void) {
                 struct wifi_rx_status st = {s->freq, s->signal, 0};
                 for (unsigned i = 0; i < WIFI_RADIO_MAX; i++) {
                     struct wifi_radio* r = wifi_radios[i];
-                    if (!r || r == s->from || r->ops != &sim_ops || r->freq != s->freq || r->sim_off || !r->vif) continue;
+                    if (!r || r == s->from || !simulated(r) || r->freq != s->freq || r->sim_off || !r->vif) continue;
                     if (!acked && ((r->vif && !memcmp(s->data + 4, r->vif->dev->addr, 6) && (r->vif->dev->flags & IFF_UP)) ||
                                    (r->vif2 && !memcmp(s->data + 4, r->vif2->dev->addr, 6) && (r->vif2->dev->flags & IFF_UP)))) acked = true;
-                    wifi_rx(r, s->data, s->length, &st);
+                    if (r->ops == &rz_sim_ops) rz_sim_rx(r, s);
+                    else wifi_rx(r, s->data, s->length, &st);
                 }
             } else acked = false;
-            if (s->from && s->cookie) wifi_tx_status(s->from, s->cookie, acked);
+            if (s->from && s->cookie) {
+                if (s->from->ops == &rz_sim_ops) rz_sim_complete(s->from, (unsigned)s->cookie - 1, acked);
+                else wifi_tx_status(s->from, s->cookie, acked);
+            }
             net_free(s, (unsigned)sizeof(*s) + s->length);
         }
     }
@@ -1242,17 +1378,31 @@ static unsigned sim_serial;
 int wifi_sim_command(const char* text) {
     char verb[16], a[IFNAMSIZ + 4]; static char b[256]; const char* p = word(text, verb, sizeof(verb));
     p = word(p, a, sizeof(a)); p = word(p, b, sizeof(b));
-    if (!strcmp(verb, "add")) {
+    bool rz = !strcmp(verb, "add-rz616");
+    if (rz || !strcmp(verb, "add")) {
         int count = 1; if (a[0] && (!parse_int(a, &count) || count < 1 || count > WIFI_RADIO_MAX)) return -22;
         for (int i = 0; i < count; i++) {
             uint8_t mac[6] = {0x02, 0x00, 0x00, 0x00, (uint8_t)(sim_serial >> 8), (uint8_t)sim_serial}; sim_serial++;
-            struct wifi_radio* r; int e = wifi_radio_register(&sim_ops, NULL, mac, &r); if (e) return e;
+            struct rz_sim* dev = NULL;
+            if (rz) {
+                dev = (void*)dma32_alloc(sizeof(*dev));
+                if (!dev) return -12;
+                memset(dev, 0, sizeof(*dev));
+                struct rz_mmio io = {dev, rz_sim_read, rz_sim_write, NULL};
+                int rc = rz_link_init(&dev->link, &dev->memory, virt_to_phys(&dev->memory), &io);
+                if (rc) { arena_free((uint64_t)dev, sizeof(*dev)); return rc; }
+            }
+            struct wifi_radio* r;
+            int e = wifi_radio_register(rz ? &rz_sim_ops : &sim_ops, dev, mac, &r);
+            if (e) { if (dev) arena_free((uint64_t)dev, sizeof(*dev)); return e; }
+            if (rz) r->prepare_peer = rz_sim_prepare_peer;
         }
         return 0;
     }
     if (!strcmp(verb, "selftest")) { wifi_selftest(); return 0; }
     struct wifi_radio* r = sim_radio(a); if (!r) return -19;
-    if (!strcmp(verb, "del")) { if (r->ops != &sim_ops) return -95; wifi_radio_unregister(r); return 0; }
+    if (!simulated(r)) return -95;
+    if (!strcmp(verb, "del")) { wifi_radio_unregister(r); return 0; }
     if (!strcmp(verb, "signal")) { int dbm; if (!parse_int(b, &dbm) || dbm < -100 || dbm > -10) return -22; r->sim_signal = dbm; return 0; }
     if (!strcmp(verb, "inject")) {                                                  /* inject RADIO HEX: a raw frame from that radio */
         static uint8_t frame[128]; unsigned n = 0;
@@ -1293,6 +1443,17 @@ unsigned wifi_sim_text(char* out, unsigned capacity) {
         p = put_text(p, end, "\n");
     }
     char num[24];
+    for (unsigned i = 0; i < WIFI_RADIO_MAX; i++) {
+        struct wifi_radio* r = wifi_radios[i];
+        if (!r || r->ops != &rz_sim_ops) continue;
+        struct rz_sim* dev = r->priv;
+        p = put_text(p, end, "rz616-sim tx "); put_unsigned(num, dev->sent); p = put_text(p, end, num);
+        p = put_text(p, end, " rx "); put_unsigned(num, dev->received); p = put_text(p, end, num);
+        p = put_text(p, end, " errors "); put_unsigned(num, dev->errors); p = put_text(p, end, num);
+        p = put_text(p, end, " profiles "); put_unsigned(num, dev->profiles); p = put_text(p, end, num);
+        p = put_text(p, end, " protected-raw "); put_unsigned(num, dev->protected_raw); p = put_text(p, end, num);
+        p = put_text(p, end, "\n");
+    }
     p = put_text(p, end, "medium frames "); put_unsigned(num, (unsigned)sim_frames); p = put_text(p, end, num);
     p = put_text(p, end, " dropped "); put_unsigned(num, (unsigned)sim_dropped); p = put_text(p, end, num);
     p = put_text(p, end, " data-protected "); put_unsigned(num, (unsigned)sim_protected); p = put_text(p, end, num);
