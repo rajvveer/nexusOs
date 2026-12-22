@@ -56,6 +56,7 @@ HASH_RE = re.compile(r'\$(6|y)\$[./A-Za-z0-9$=,]{8,240}')
 HOST_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,62}')
 ZONE_RE = re.compile(r'[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){0,3}')
 LOCALE_RE = re.compile(r'[A-Za-z0-9_.@-]{1,40}')
+ROOM_LEFT = 8 << 30     # free space the new disk starts with (Chrome keeps a large download in a file only while more than 4 GiB is free)
 EXTRA_SPACE = 3 << 29   # 1.5 GiB: the Debian base (staged .debs + unpacked), journal, metadata
 
 
@@ -249,6 +250,13 @@ def ask_password():
     return crypt.sha512_crypt(first, salt)
 
 
+def new_size_mib(before, used):
+    """The new disk is as large as the old one, or larger when that would leave too little room: at least twice what will
+    be on it, and ROOM_LEFT free. The image is a sparse file, so only its contents take space on this computer."""
+    filled = used + EXTRA_SPACE
+    return max(before >> 20, -(-(filled + max(filled, ROOM_LEFT)) >> 30) * 1024)
+
+
 def run(disk, yes=False, size_mib=None, cache=None, skips=(), request_required=False, password_hash=None):
     disk = Path(disk).resolve(); new = side(disk, '.upgrading'); kept = side(disk, '-fat.img'); lock = side(disk, '.upgrade.lock')
     if not disk.is_file(): raise Refused('no disk %s' % disk)
@@ -295,7 +303,7 @@ def run(disk, yes=False, size_mib=None, cache=None, skips=(), request_required=F
         config['PASSWORD_HASH'] = settings['password_hash']
         print('[upgrade] %s: %.2f GB used; user %s (%d); host %s; time zone %s' % (disk.name, used / 1e9, request['user'], uid, config['HOSTNAME'], config['TIMEZONE']), flush=True)
         sysinstall = module('migrate_sysinstall', HERE / 'sysinstall.py')
-        report = sysinstall.new_system(new, disk, size_mib or (before >> 20), config, cache, migrate=True, skips=skips, progress=Progress(used))
+        report = sysinstall.new_system(new, disk, size_mib or new_size_mib(before, used), config, cache, migrate=True, skips=skips, progress=Progress(used))
         print('[upgrade] 4/4 checking the new disk', flush=True)
         errors, _, checker = ext4lib.check_image(str(new)); checker.fs.f.close()
         if errors: raise Refused('the new disk failed its consistency check: ' + '; '.join(errors[:5]))
@@ -446,7 +454,7 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('action', choices=('status', 'run', 'rollback', 'finish', 'pending'))
     ap.add_argument('--disk', type=Path, default=OUT / 'desktop64.img'); ap.add_argument('--yes', action='store_true')
-    ap.add_argument('--size', type=int, help='MiB of the new disk (default: the old disk\'s size)')
+    ap.add_argument('--size', type=int, help='MiB of the new disk (default: the old disk\'s size, or enough for its contents and 8 GiB free)')
     ap.add_argument('--cache', type=Path, help='debian_base.py cache (default NEXUS_BASE_CACHE)')
     ap.add_argument('--skip', action='append', default=[], help='a path left out (never read)')
     ap.add_argument('--password-hash', help='the account\'s password hash on the new system ($6$/$y$; default: the request, the old disk, or asked)')

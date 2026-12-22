@@ -1488,6 +1488,21 @@ def sparse_file(f):
         kernel.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), 0x900C4, None, 0, None, 0, ctypes.byref(returned), None)
 
 
+def grow_file(f, size):
+    """Extend a sparse file. truncate() of the C runtime on Windows writes zeros up to the new end, which allocates them."""
+    if os.name != 'nt':
+        f.truncate(size)
+        return
+    import ctypes
+    import msvcrt
+    f.flush()
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.SetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    end = ctypes.c_int64(size)
+    if not kernel.SetFileInformationByHandle(msvcrt.get_osfhandle(f.fileno()), 6, ctypes.byref(end), 8):   # FileEndOfFileInfo
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 def mkfs(path, size_bytes=None, base=None, label=b'nexus', inode_ratio=16384, journal_blocks=None,
          uuid=None, hash_seed=None, now=None, root_mode=0o755):
     """Format an ext4 volume. If base is None and the image has an MBR partition table a Linux
@@ -1497,7 +1512,7 @@ def mkfs(path, size_bytes=None, base=None, label=b'nexus', inode_ratio=16384, jo
     with open(path, 'r+b' if exists else 'w+b') as f:
         sparse_file(f)
         if size_bytes and (not exists or os.path.getsize(path) < size_bytes):
-            f.truncate(size_bytes)
+            grow_file(f, size_bytes)
         f.seek(0, 2)
         disk = f.tell()
         if base is None:
@@ -1527,7 +1542,8 @@ def mkfs(path, size_bytes=None, base=None, label=b'nexus', inode_ratio=16384, jo
     desc = 64
     gdt_blocks = (ngroups * desc + BLOCK - 1) // BLOCK
     flex = 16
-    jblocks = default_journal_blocks(blocks) if journal_blocks is None else journal_blocks
+    # at most 64 MiB: the journal is one contiguous run, and a whole block group (128 MiB) is never free beside its metadata
+    jblocks = min(default_journal_blocks(blocks), 16384) if journal_blocks is None else journal_blocks
     uuid = uuid or uuidmod.uuid4().bytes
     hash_seed = hash_seed or uuidmod.uuid4().bytes
     sb = Super(bytes(1024))

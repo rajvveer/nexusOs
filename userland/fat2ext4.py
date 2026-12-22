@@ -268,7 +268,7 @@ def convert(src_path, dst_path, size_mib=None, skips=DEFAULT_SKIP, journal_block
     # copy the reserved prefix (MBR boot code, legacy and NPFS regions) sparsely
     with open(src_path, 'rb') as a, open(dst_path, 'w+b') as b:
         ext4lib.sparse_file(b)
-        b.truncate(size)
+        ext4lib.grow_file(b, size)
         pos = 0
         while pos < base:
             chunk = a.read(min(1 << 20, base - pos))
