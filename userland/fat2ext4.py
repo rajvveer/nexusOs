@@ -22,7 +22,9 @@ LOG, LOG.old next to a MANIFEST-*). Home entries left in lower case are listed i
 import argparse
 import importlib.util
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import time
 
@@ -56,8 +58,6 @@ class CaseMap:
     reference tree) give the exact spelling. Unknown names stay lower case."""
 
     def __init__(self, sources, lists=()):
-        import io
-        import tarfile
         self.paths, self.names, self.list_paths = {}, {}, {}
         for listing in lists:   # path lists: matched as path suffixes of two or more parts, never by bare name
             if listing and os.path.isfile(listing):
@@ -77,19 +77,34 @@ class CaseMap:
                     for n in dirs + files:
                         self.add(n if rel == '.' else rel + '/' + n)
                 continue
-            debs = [os.path.join(src, f) for f in sorted(os.listdir(src)) if f.endswith('.deb')] if os.path.isdir(src) else [src]
-            for deb in debs:
-                with open(deb, 'rb') as f:
-                    data = f.read()
-                off = 8
-                while off + 60 <= len(data):
-                    name = data[off:off + 16].decode('latin1').strip().rstrip('/')
-                    size = int(data[off + 48:off + 58].decode().strip())
-                    if name.startswith('data.tar'):
-                        with tarfile.open(fileobj=io.BytesIO(data[off + 60:off + 60 + size]), mode='r|*') as t:
-                            for m in t:
-                                self.add(m.name)
-                    off += 60 + size + (size & 1)
+            for name in self.deb_names(src):
+                self.add(name)
+
+    @staticmethod
+    def deb_names(src):
+        """The path of every file in a package or a directory of packages, in order. The Rust tool reads them in parallel and remembers them."""
+        if shutil.which('cargo'):
+            result = subprocess.run(['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+                                     os.path.join(HERE, 'native', 'Cargo.toml'), '--bin', 'deb-names', '--',
+                                     os.path.join(ROOT, 'arch', 'x86_64', 'out', 'deb-names.txt'), src],
+                                    stdout=subprocess.PIPE, check=True)
+            yield from result.stdout.decode('utf-8').split('\n')
+            return
+        import io
+        import tarfile
+        debs = [os.path.join(src, f) for f in sorted(os.listdir(src)) if f.endswith('.deb')] if os.path.isdir(src) else [src]
+        for deb in debs:
+            with open(deb, 'rb') as f:
+                data = f.read()
+            off = 8
+            while off + 60 <= len(data):
+                name = data[off:off + 16].decode('latin1').strip().rstrip('/')
+                size = int(data[off + 48:off + 58].decode().strip())
+                if name.startswith('data.tar'):
+                    with tarfile.open(fileobj=io.BytesIO(data[off + 60:off + 60 + size]), mode='r|*') as t:
+                        for m in t:
+                            yield m.name
+                off += 60 + size + (size & 1)
 
     def add(self, path):
         parts = [p for p in path.replace(os.sep, '/').split('/') if p and p != '.']
