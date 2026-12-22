@@ -4,6 +4,39 @@ Previous handoffs are preserved at `handoff/notes/HANDOFF_BEFORE_DOWNLOADS.md`
 and `handoff/notes/HANDOFF_BEFORE_DAILYUSE.md`. The ws_* trees are historical snapshots;
 **do not apply their merge recipe again**.
 
+## Kernel I/O and wake-up speed; larger disks after System Upgrade (2026-12-22)
+
+Measured on one PC (QEMU/WHPX, 4 vCPUs, 4 GB), the previous main with QEMU's APIC against this tree:
+
+| | before | now |
+|---|---|---|
+| UDP / TCP loopback, one message | 43 / 48 us | 1.3 / 0.9 us |
+| thread hand-over (futex), create + join | 18, 116 us | 1, 22 us |
+| `sleep(1 ms)` median / p99 | 1.51 / 3.0 ms | 1.04 / 2.1 ms |
+| sequential read, cold | 255 MB/s | 1270-1460 MB/s |
+| TCP upload / download through the NIC | 81 / 426 MB/s | about 200 / 645 MB/s |
+| first use of a page of RAM (average over 512 MB) | 5.5 us | 2.5 us |
+
+- **Read-ahead** (`shmem.c`): a miss read 16 pages. The run now doubles with the cached pages in front of the miss, up to
+  256 (1 MiB, one disk command); a random reader stays at 16. A new index block also starts with a run.
+- **Loopback** (`network.c`, `process.c`, `inet.c`): packets went to the boot CPU with an IPI. The CPU that queued them now
+  delivers them before its system call returns or sleeps. A long stream leaves the rest to the next call or the boot CPU.
+- **Idle polling** (`process.c`, `smp.c`): under a hypervisor an idle application processor watches for a wake-up for
+  5-50 us (adaptive, none while wake-ups come late) before it halts, and a waker sends it no IPI. Idle load on the host is
+  0.6% of a core. Boot option `idle.nopoll` turns it off; without a hypervisor it is never on.
+- **RAM ahead of use** (`memory.c`): the first access to a page of guest RAM is a fault in the host, which QEMU's
+  `prealloc` does not avoid. Idle CPUs touch free pages up to 256 MiB ahead of the allocations.
+- **NIC** (`e1000.c`, `tcp.c`): the tail register (a VM exit) is written once per TCP burst, at most every 16 frames.
+- **Size** (`build.py`, `SIZE_FIRST`): rarely run drivers are compiled with `-Os`; the kernel has 140 KB of room again.
+- **Not kept**: several NVMe commands in flight for one read were slower (930 against 1460 MB/s).
+- **ext4 images**: the journal is at most 64 MiB. It has to be one contiguous run, and from 16 GiB on the old size
+  (128 MiB, a whole block group) was never free: "journal needs 32768 contiguous blocks". New images are really sparse
+  on Windows (`ext4lib.grow_file`): the C runtime's truncate wrote zeros.
+- **System Upgrade picks a larger disk** (`migrate_disk.new_size_mib`): the new disk starts with at least 8 GiB free. A
+  full old disk left no room for the Debian base, and Chrome keeps a large response in a file only while more than 4 GiB
+  is free (twice its memory limit): below that `fetch().blob()` of more than about 10 MB fails with "Failed to fetch". It
+  is Chrome's rule, on FAT32 as well.
+
 ## Vulkan on the host GPU: Venus (games round, 2026-12-10)
 
 `build.py desktop --vulkan`: Vulkan of the guest runs on the host's graphics card, and with it DXVK (Direct3D 8-11)
@@ -24,7 +57,8 @@ and Wine's Direct3D 12. User guide: `docs/GAMES.md`; the QEMU it needs: `arch/x8
 - **Presentation**: Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory (the
   client got "cannot map the GPU buffer", and Venus's fence feedback never signalled). The session sets
   `MESA_VK_WSI_DEBUG=sw` (`desktop.c`): Mesa copies each frame out of a host-visible buffer into `wl_shm`.
-- **Interrupt controller**: `--vulkan` runs with `kernel-irqchip=on` (`NEXUS_WHPX_APIC=0` turns it off). A frame
+- **Interrupt controller**: runs with `kernel-irqchip=on`, since 2026-12-22 like every desktop start
+  (`NEXUS_WHPX_APIC=0` turns it off). A frame
   passes the game's, DXVK's and Venus's threads on several CPUs; with QEMU's own APIC every wake-up of another CPU
   is a round trip through QEMU. Heaven (Direct3D 11, 1280x720, low, with `--profile`): 39.5 frames a second with
   it off, 64.2 on; no thread used more than a tenth of a CPU in either case.
@@ -241,9 +275,8 @@ proven on own Windows test programs (`tests/wine/wi*.c`: GDI/console only, built
 - **Timing, measured** (QEMU/WHPX, 4 vCPUs; `witime.exe`, `gameio_timer_user.c`): QueryPerformanceCounter 10 MHz,
   monotonic; event wake-up p50 0.08 ms; kernel timed waits (select, poll, nanosleep, futex, epoll, timerfd) are never
   early and on average 0.5 ms late: QEMU's own local APIC (`kernel-irqchip=off`) delivers timer interrupts 0.6 ms late
-  on average on a Windows host. `set NEXUS_WHPX_APIC=1` before `build.py desktop` uses the hypervisor's APIC
-  (`kernel-irqchip=on`): 0.01 ms late, a 1 ms wait takes 1.04 ms (median). Opt-in: the regression suite runs on the
-  default.
+  on average on a Windows host. The hypervisor's APIC (`kernel-irqchip=on`) is 0.01 ms late, a 1 ms wait takes 1.04 ms
+  (median). It is the default since 2026-12-22; `set NEXUS_WHPX_APIC=0` before `build.py desktop` goes back.
 - **Tests** (a prepared disk is only read: files and guest writes go into a qcow2 overlay): `tests/test_wine_io.py`
   (`--suite sound,time,ktime,latency`: captured audio fitted with every expected sine, 3D left/right, four processes,
   busy CPUs; timers; latency from the API call to QEMU's audio output by wall clock), `tests/test_wine_io_input.py`

@@ -488,8 +488,11 @@ static void unlink_task(struct task* t) {
     if (!*link || t->allocation || t == current || t->on_cpu) panic("invalid process reaping");
     *link = t->next; page_free((uint64_t)t);
 }
+extern unsigned ip_loop_count;   /* kernel/ip.c: loopback packets waiting */
 void task_yield(void) {
     if (!current) return;
+    /* a task that exits or sleeps outside inet.c leaves its loopback packets to the boot CPU */
+    if (ip_loop_count && cpu_self()->index && cpus[0].idle) smp_send_ipi(0, VEC_WAKE);
     struct task* t = current;
     uint64_t now = native_clock_ns(), elapsed = now > t->run_started ? now - t->run_started : 0;
     t->cpu_ns += elapsed; t->process->cpu_ns += elapsed;
@@ -692,6 +695,19 @@ static void bsp_device_polls(void) {
     native_network_poll(); sound_poll(); virtio_gpu_poll(); native_io_poll(); native_gc_poll();
     current = running; task_context_reload();
 }
+/* Loopback packets the running task queued are delivered here, on its own CPU, before its system call returns or
+ * sleeps: the receiver wakes at once. What is left after a few rounds (a long stream) goes on in the next call or on
+ * the boot CPU. */
+bool native_loopback_poll(void);
+void native_network_kick(void);
+bool task_loopback_deliver(void) {
+    struct task* running = current; if (!running || !kernel_lock_held()) return false;
+    current = NULL; task_context_reload();
+    bool delivered = native_loopback_poll();
+    if (ip_loop_count) native_network_kick();
+    current = running; task_context_reload();
+    return delivered;
+}
 /* ITIMER_REAL: expired timers send SIGALRM to their process and re-arm with their interval, in phase with the
  * first expiry (Linux hrtimer_forward: missed periods are skipped). Times saturate at KTIME_MAX, never wrap. */
 #define KTIME_MAX 0x7FFFFFFFFFFFFFFFULL
@@ -825,6 +841,7 @@ struct registers* trap64(struct registers* r) {
         r = signal_dispatch(r);
     } else {
         r = native_dispatch(r);
+        if (ip_loop_count && USER_MODE(entry)) task_loopback_deliver();
         if (!USER_MODE(entry)) { if (took) kernel_lock_release(); return r; } /* kernel-mode exception */
     }
 leave:
@@ -1830,6 +1847,30 @@ void task_context_reload(void) {
     }
     activated = t;
 }
+/* Under a hypervisor a wake-up from HLT costs an IPI and several exits, more than most waits of a thread hand-over
+ * last. An idle application processor watches wake_pending for a moment first (Linux cpuidle-haltpoll): the time
+ * doubles while wake-ups come early enough to have been caught by it, and halves, down to none, while they do not. */
+#define IDLE_POLL_MAX_NS 50000U
+#define IDLE_POLL_MIN_NS 5000U
+static bool hypervisor_present(void) {
+    static int present = -1;
+    if (present < 0) { uint32_t a = 1, b, c = 0, d; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d)); bool boot_option(const char* word); present = (c >> 31) && !boot_option("idle.nopoll"); }
+    return present;
+}
+bool memory_warm_step(void);   /* memory.c */
+static bool idle_poll(struct cpu* c) {   /* true: woken, no halt needed */
+    __atomic_store_n(&c->polling, true, __ATOMIC_SEQ_CST);
+    while (!__atomic_load_n(&c->wake_pending, __ATOMIC_RELAXED) && memory_warm_step()) __asm__ volatile("sti; pause; cli" ::: "memory");
+    uint64_t end = native_clock_ns() + c->poll_ns;
+    do for (unsigned i = 0; i < 16 && !__atomic_load_n(&c->wake_pending, __ATOMIC_RELAXED); i++) __asm__ volatile("sti; pause; cli" ::: "memory");
+    while (!__atomic_load_n(&c->wake_pending, __ATOMIC_RELAXED) && native_clock_ns() < end);
+    __atomic_store_n(&c->polling, false, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&c->wake_pending, __ATOMIC_SEQ_CST);
+}
+static void idle_poll_adapt(struct cpu* c, uint64_t idle_ns) {
+    if (idle_ns <= IDLE_POLL_MAX_NS) { uint32_t next = c->poll_ns ? c->poll_ns * 2 : IDLE_POLL_MIN_NS; c->poll_ns = next < IDLE_POLL_MAX_NS ? next : IDLE_POLL_MAX_NS; }
+    else c->poll_ns = c->poll_ns / 2 >= IDLE_POLL_MIN_NS ? c->poll_ns / 2 : 0;
+}
 /* This CPU's scheduler. Runs without the big lock; picks under sched_lock. The BSP's loop also takes
  * the big lock for device polls, write-back and reaping, and returns once no task is left;
  * application processors never return. */
@@ -1895,7 +1936,10 @@ static int scheduler(bool bsp) {
              * wake-up for application processors. Wakers set wake_pending under sched_lock. */
             c->idle = true; c->wake_pending = false;
             sched_unlock();
-            do cpu_idle_enter(); while (!bsp && !__atomic_load_n(&c->wake_pending, __ATOMIC_ACQUIRE));   /* HLT/MWAIT/C-states (cpufreq.c) */
+            bool adapt = !bsp && hypervisor_present(); uint64_t idle_since = adapt ? native_clock_ns() : 0;
+            if (!adapt || !idle_poll(c))
+                do cpu_idle_enter(); while (!bsp && !__atomic_load_n(&c->wake_pending, __ATOMIC_ACQUIRE));   /* HLT/MWAIT/C-states (cpufreq.c) */
+            if (adapt) idle_poll_adapt(c, native_clock_ns() - idle_since);
             sched_lock(); c->idle = false; c->wake_pending = false; sched_unlock();
             continue;
         }

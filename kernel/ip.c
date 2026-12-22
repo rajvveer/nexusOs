@@ -71,13 +71,15 @@ uint16_t ip_checksum(const void* data, uint16_t len) {
 #define LOOP_BYTES 1500
 static uint8_t loop_ring[LOOP_SLOTS][LOOP_BYTES];
 static uint16_t loop_size[LOOP_SLOTS];
-static unsigned loop_head, loop_count;
+static unsigned loop_head;
+unsigned ip_loop_count;   /* packets waiting; read without a call where a system call ends (process.c) */
+#define loop_count ip_loop_count
 /* Native: every address of every interface (and IPv6 handles of local addresses) is local too (net4.c). */
 int ip_is_local(uint32_t ip) { return (ip >> 24) == 127 || (config.ip && ip == config.ip) || ip4_local_address(ip); }
 int ip_loopback_pending(void) { return loop_count != 0; }
 int ip_loopback_room(void) { return (int)(LOOP_SLOTS - loop_count); }
 static void ip_deliver(const void* data, uint16_t len, int loopback);
-extern void native_network_kick(void);
+extern void native_loopback_kick(void);
 void ip_loopback_poll(void) {
     unsigned n = loop_count;   /* packets queued while these are delivered wait for the next poll */
     while (n-- && loop_count) {
@@ -93,7 +95,7 @@ int ip_loopback_queue(const void* packet, uint16_t len) {
     if (loop_count == LOOP_SLOTS) return -11;   /* full: the sender retries after ip_loopback_poll */
     unsigned slot = (loop_head + loop_count) % LOOP_SLOTS;
     memcpy(loop_ring[slot], packet, len); loop_size[slot] = len; loop_count++;
-    native_network_kick();
+    native_loopback_kick();
     return 0;
 }
 void ip_deliver_reassembled(const void* data, uint16_t len, int loopback) { ip_deliver(data, len, loopback); }
@@ -237,7 +239,7 @@ int ip_send_packet_from(uint32_t src_ip, uint32_t dst_ip, uint8_t protocol,
         lip->checksum = ip_checksum(lip, IP_HEADER_LEN);
         if (payload_len) memcpy(slot + IP_HEADER_LEN, payload, payload_len);
         loop_size[(loop_head + loop_count) % LOOP_SLOTS] = loop_total; loop_count++;
-        native_network_kick();
+        native_loopback_kick();
         return 0;
     }
 #endif

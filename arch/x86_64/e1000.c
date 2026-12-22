@@ -212,7 +212,7 @@ static struct {
     uint64_t dma, dma_physical;
     struct descriptor *rx, *tx;
     enum model model;
-    unsigned pch, vector, rx_next, tx_next, tx_dirty, rx_base, tx_base, reg_icr, reg_ims, reg_imc;
+    unsigned pch, vector, rx_next, tx_next, tx_dirty, tx_unrung, rx_base, tx_base, reg_icr, reg_ims, reg_imc;
     uint64_t tx_time[TX_COUNT], next_watchdog;
     uint32_t bars[6]; uint16_t command;
     struct nic_link link;
@@ -575,6 +575,18 @@ static void rx_arm(unsigned index) {
 static void tx_reclaim(void) {
     while (nic.tx_dirty != nic.tx_next && (nic.tx[nic.tx_dirty].word3 & 1)) nic.tx_dirty = (nic.tx_dirty + 1) % TX_COUNT;
 }
+/* Hand the queued frames to the NIC. The register write is a VM exit in a virtual machine, so a TCP burst
+ * (native_nic_tx_hold/release, kernel/tcp.c) does it once for all its frames, at most TX_BURST. */
+#define TX_BURST 16U
+static unsigned tx_held;
+static void tx_ring(void) {
+    if (!nic.tx_unrung) return;
+    nic.tx_unrung = 0;
+    __asm__ volatile("sfence" ::: "memory");
+    wr(nic.tx_base + Q_TAIL, nic.tx_next);
+}
+void native_nic_tx_hold(void) { tx_held++; }
+void native_nic_tx_release(void) { if (!--tx_held && nic.active && !nic.suspended && !nic.dead) tx_ring(); }
 /* Never waits: a slot whose previous frame the NIC has not finished drops the frame; TCP/ARP retransmit. */
 static int transmit(net_device_t* device, const void* packet, uint16_t length) {
     (void)device;
@@ -585,7 +597,7 @@ static int transmit(net_device_t* device, const void* packet, uint16_t length) {
     unsigned slot = nic.tx_next;
     /* One slot stays free: TDT == TDH means an empty ring to the hardware. Completed slots (DD, status byte bit 0
      * in both formats) are reclaimed only when the ring looks full. */
-    if ((slot + 1) % TX_COUNT == nic.tx_dirty) { tx_reclaim(); if ((slot + 1) % TX_COUNT == nic.tx_dirty) return -11; }
+    if ((slot + 1) % TX_COUNT == nic.tx_dirty) { tx_ring(); tx_reclaim(); if ((slot + 1) % TX_COUNT == nic.tx_dirty) return -11; }
     struct descriptor* d = &nic.tx[slot];
     uint64_t buffer = nic.dma + TX_BUFFER_OFFSET + (uint64_t)slot * BUFFER;
     memcpy((void*)buffer, packet, length);
@@ -594,9 +606,8 @@ static int transmit(net_device_t* device, const void* packet, uint16_t length) {
     if (advanced()) { d->word2 = length | (3U << 20) | (1U << 24) | (1U << 25) | (1U << 27) | (1U << 29); d->word3 = (uint32_t)length << 14; }
     else { d->word2 = length | (1U << 24) | (1U << 25) | (1U << 27); d->word3 = 0; } /* EOP | IFCS | RS */
     nic.tx_time[slot] = native_clock_ns();
-    nic.tx_next = (slot + 1) % TX_COUNT;
-    __asm__ volatile("sfence" ::: "memory");
-    wr(nic.tx_base + Q_TAIL, nic.tx_next);
+    nic.tx_next = (slot + 1) % TX_COUNT; nic.tx_unrung++;
+    if (!tx_held || nic.tx_unrung >= TX_BURST) tx_ring();
     nic.device.stats.tx_packets++; nic.device.stats.tx_bytes += length;
     return 0;
 }
@@ -718,7 +729,7 @@ static bool hw_init(void) {
     else if (!(rd(STATUS) & STATUS_LU)) restart_autonegotiation();
     for (unsigned i = 0; i < RX_COUNT; i++) rx_arm(i);
     for (unsigned i = 0; i < TX_COUNT; i++) { nic.tx[i].address = 0; nic.tx[i].word2 = 0; nic.tx[i].word3 = 0; }
-    nic.rx_next = nic.tx_next = nic.tx_dirty = 0; nic.discarding = false;
+    nic.rx_next = nic.tx_next = nic.tx_dirty = nic.tx_unrung = 0; nic.discarding = false;
     uint64_t rx = nic.dma_physical + RX_RING_OFFSET, tx = nic.dma_physical + TX_RING_OFFSET;
     if (advanced()) { wr(nic.rx_base + Q_DCTL, 0); wr(nic.tx_base + Q_DCTL, 0); }
     wr(nic.rx_base + Q_BAL, (uint32_t)rx); wr(nic.rx_base + Q_BAH, (uint32_t)(rx >> 32));

@@ -123,8 +123,9 @@ bool smp_wake_idle(void) {
     for (unsigned k = 1; k <= MAX_CPUS; k++) {
         struct cpu* c = &cpus[k % MAX_CPUS];
         if (!c->online || !c->idle || c->wake_pending) continue;
-        c->wake_pending = true;
-        if (c != me) smp_send_ipi(c->index, VEC_WAKE);
+        __atomic_store_n(&c->wake_pending, true, __ATOMIC_SEQ_CST);
+        /* sequentially consistent with idle_poll (process.c): it sees wake_pending, or this sees polling == false */
+        if (c != me && !__atomic_load_n(&c->polling, __ATOMIC_SEQ_CST)) smp_send_ipi(c->index, VEC_WAKE);
         return true;
     }
     return false;

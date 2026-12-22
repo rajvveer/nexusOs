@@ -62,8 +62,21 @@ uint64_t native_network_next_event(uint64_t now) {
     if(net_is_busy()||(ready&&native_nic_rx_pending())||ip_loopback_pending()) return now;
     return !rz_pci_active()&&tcp_timers_idle()?next_timers+NET_IDLE_NS:next_timers;
 }
-/* A loopback packet was queued: the BSP's scheduler loop delivers it (wake it when it halts on another CPU's behalf). */
+/* A loopback packet was queued. In a system call its own CPU delivers it before the call returns or sleeps
+ * (task_loopback_deliver: no IPI, no second CPU); anywhere else the BSP's scheduler loop does (wake it when it halts). */
+static bool delivering;   /* native_loopback_poll runs (big lock) */
 void native_network_kick(void) { if(cpu_count>1&&cpu_self()->index!=0&&cpus[0].idle)smp_send_ipi(0,VEC_WAKE); }
+void native_loopback_kick(void) { if(!delivering&&!cpu_self()->task)native_network_kick(); }
+/* Deliver what the loopback device holds, and the few answers that causes (ACKs, window updates, the sender's next
+ * segments). Context as in native_network_poll: big lock, no current task. */
+#define LOOPBACK_ROUNDS 8
+bool native_loopback_poll(void) {
+    if(!stack||net_is_busy())return false;
+    system_ticks=(uint32_t)(native_clock_ns()/(1000000000ULL*65536/1193182));
+    delivering=true;
+    for(unsigned round=0;round<LOOPBACK_ROUNDS&&ip_loopback_pending();round++){tcp_batch_begin();ip_loopback_poll();tcp_batch_end();}
+    delivering=false;inet_poll();return true;
+}
 bool native_network_selftest(uint16_t port) {
     if(!ready||!port)return false;
     native_network_poll();

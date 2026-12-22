@@ -118,6 +118,15 @@ static void changed(struct inet_socket* s) {
     s->observed_ready = ready; s->observed_sequence = sequence; s->observed_space = space;
 }
 
+/* Sleep for the socket's next event. Loopback packets this call queued (a window update, a handshake) are delivered
+ * first; they may be what the caller waits for, so it looks again before it really sleeps. */
+extern unsigned ip_loop_count;   /* kernel/ip.c */
+bool task_loopback_deliver(void);
+static int inet_wait(struct inet_socket* s, uint64_t deadline) {
+    if (ip_loop_count && task_loopback_deliver()) return 0;
+    return task_wait_until(s, deadline);
+}
+
 /* ---- TCP endpoint values: IPv4 addresses or IPv6 handles ---- */
 static uint32_t tcp_value(const struct ip6a* a, uint32_t scope, bool create) {
     if (is4(a)) return v4(a);
@@ -553,7 +562,7 @@ static int connect_address(struct inet_socket* s, uint64_t pointer, uint64_t siz
     if (nonblock) return -115;
     uint64_t deadline = deadline_after(s->send_timeout);
     while (s->connection->active && !s->connection->connected) {
-        error = task_wait_until(s, deadline); if (error) return error == -110 ? -115 : error;
+        error = inet_wait(s, deadline); if (error) return error == -110 ? -115 : error;
     }
     if (s->connection->connected && s->connection->active) { s->connecting = false; return 0; }
     error = take_error(s); return error ? -error : -103;
@@ -829,7 +838,7 @@ static int64_t datagram_send(struct inet_socket* s, const struct iovec64* vector
     unsigned charge = datagram_charge((unsigned)total); uint64_t deadline = deadline_after(s->send_timeout);
     while (s->send_used > s->send_limit || charge > s->send_limit - s->send_used) {
         if (flags & DONTWAIT) return -11;
-        error = task_wait_until(s, deadline); if (error) return error == -110 ? -11 : error;
+        error = inet_wait(s, deadline); if (error) return error == -110 ? -11 : error;
         if (s->error) return -take_error(s);
         if (s->write_closed) return -32;
     }
@@ -899,7 +908,7 @@ static int64_t datagram_read(struct inet_socket* s, const struct iovec64* vector
         if (s->error) return -take_error(s);
         if (s->read_closed) { if (message) message->name_size = message->flags = message->control_size = 0; return 0; }
         if (flags & DONTWAIT) return -11;
-        int error = task_wait_until(s, deadline); if (error) return error == -110 ? -11 : error;
+        int error = inet_wait(s, deadline); if (error) return error == -110 ? -11 : error;
     }
     struct datagram* packet = errors ? s->errors : s->received;
     unsigned length = packet->length, amount = total < length ? (unsigned)total : length;
@@ -989,7 +998,7 @@ int64_t inet_vectors(struct inet_socket* s, const struct iovec64* vectors, unsig
             return write ? pipe_error(flags) : c ? 0 : -107;
         }
         if (flags & DONTWAIT) return done ? (int64_t)done : -11;
-        int error = task_wait_until(s, deadline);
+        int error = inet_wait(s, deadline);
         if (error) return done ? (int64_t)done : error == -110 ? -11 : error;
     }
 }
@@ -1490,7 +1499,7 @@ static int64_t accept_socket(struct inet_socket* s, uint64_t address, uint64_t s
     tcp_conn_t* c;
     while (!(c = tcp_accept(s->listener))) {
         if (status & 0x800) return -11;
-        int error = task_wait_until(s, deadline); if (error) return error == -110 ? -11 : error;
+        int error = inet_wait(s, deadline); if (error) return error == -110 ? -11 : error;
         if (!s->listening) return -22;   /* shutdown() stopped the listener meanwhile (Linux: EINVAL) */
     }
     tcp_retain(c); changed(s);

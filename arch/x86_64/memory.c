@@ -23,7 +23,7 @@
  * allocations prefer the highest zone, so memory below 4 GiB stays free for devices. */
 /* aux: one word per frame for the swap cache's reverse map (swap.c, under its lock). min/low/high: watermarks in
  * free pages (reclaim.c): user-page allocations keep `min` free, falling below `low` signals memory pressure. */
-struct zone { uint64_t begin, end; uint32_t* references; uint32_t* aux; uint32_t pages, reserved, hint, used, min, low, high; };
+struct zone { uint64_t begin, end; uint32_t* references; uint32_t* aux; uint32_t pages, reserved, hint, used, min, low, high, warm; };
 static struct zone zones[MAX_ZONES];
 static unsigned zone_count;
 static uint64_t allocated, managed;
@@ -174,6 +174,24 @@ static uint64_t zone_alloc(uint64_t bytes, uint64_t limit, bool user) {
     pressure = true;
     spin_release(&pmm_lock);
     return 0;
+}
+/* Under a hypervisor the first access to a page of RAM faults into the host, which maps it: about 5 us against 0.5 us
+ * for every later use. Idle CPUs (scheduler, process.c) take that ahead of the allocations: they read one byte of the
+ * next free pages of the zone that allocations use, until WARM_AHEAD pages beyond those in use have been touched. */
+#define WARM_AHEAD 65536U   /* 256 MiB */
+#define WARM_STEP 4U
+bool memory_warm_step(void) {
+    for (unsigned zi = zone_count; zi--;) {
+        struct zone* z = &zones[zi];
+        uint32_t at = __atomic_load_n(&z->warm, __ATOMIC_RELAXED);
+        if (at >= z->pages) continue;
+        if (at > z->reserved && at - z->reserved >= (uint64_t)z->used + WARM_AHEAD) return false;
+        at = __atomic_fetch_add(&z->warm, WARM_STEP, __ATOMIC_RELAXED);
+        for (uint32_t i = at; i < at + WARM_STEP && i < z->pages; i++)
+            if (i >= z->reserved && !__atomic_load_n(&z->references[i], __ATOMIC_RELAXED)) (void)*(volatile uint8_t*)phys_to_virt(z->begin + (uint64_t)i * PAGE);
+        return true;
+    }
+    return false;
 }
 uint64_t arena_alloc(uint64_t bytes) { uint64_t p = zone_alloc(bytes, ~0ULL, false); return p ? (uint64_t)phys_to_virt(p) : 0; }
 uint64_t dma32_alloc(uint64_t bytes) { uint64_t p = zone_alloc(bytes, LOW_LIMIT, false); return p ? (uint64_t)phys_to_virt(p) : 0; }
