@@ -283,13 +283,11 @@ def whpx_security_flags():
 
 def desktop_cpu_options(force_tcg=False, vulkan=False):
     if not force_tcg and whpx_available():
-        # NEXUS_WHPX_APIC=1 (games round, io; opt-in): the hypervisor's local APIC instead of QEMU's - timer interrupts
-        # arrive within ~10 us instead of ~0.6 ms late (QEMU rounds its timers to host milliseconds), see the notes.
-        # --vulkan uses it unless NEXUS_WHPX_APIC=0: a frame goes through several threads on several CPUs, and with
-        # QEMU's own APIC every wake-up of another CPU is a round trip through QEMU (Unigine Heaven, Direct3D 11 on
-        # DXVK and Venus: 24-39 frames a second with QEMU's APIC, 64 with the hypervisor's).
-        choice = os.environ.get('NEXUS_WHPX_APIC')
-        irqchip = 'on' if choice == '1' or (vulkan and choice != '0') else 'off'
+        # The hypervisor's local APIC instead of QEMU's: timer interrupts arrive within ~10 us instead of ~0.6 ms late
+        # (QEMU rounds its timers to host milliseconds), and waking another CPU is no round trip through QEMU (thread
+        # hand-over 18 -> 8 us, loopback 45 -> 18 us; Unigine Heaven, Direct3D 11 on DXVK and Venus: 24-39 frames a
+        # second -> 64). NEXUS_WHPX_APIC=0 goes back to QEMU's.
+        irqchip = 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
         return ['-accel', 'whpx,kernel-irqchip=' + irqchip, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
     return ['-cpu', 'max']
 
@@ -367,6 +365,11 @@ def disk_stamp(commands, images, fat2ext4):
 
 FLOPPY_BYTES = 2949120          # x86-64 BIOS boot image: 2.88 MB floppy (80 x 2 x 36 sectors of 512 bytes)
 KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of kernel
+# Kernel sources compiled for size: device setup, management interfaces and rare paths. The space goes to the code that
+# every system call, page and packet runs through.
+SIZE_FIRST = frozenset(('bluetooth', 'bt_mgmt', 'bt_l2cap', 'bt_rfcomm', 'bt_smp', 'btusb', 'nl80211', 'wifi', 'exfat', 'iso9660',
+                        'acpi_aml', 'acpi_os', 'power', 'hibernate', 'pm', 'diag', 'osinstall', 'sysvipc', 'landlock', 'netprocnet',
+                        'lvm_boot', 'fsprobe', 'hwinfo', 'md', 'v4l2', 'uvc', 'vcam'))
 KERNEL_VMA = 0xFFFFFFFF80000000  # the kernel runs in the top 2 GiB, linked at KERNEL_VMA + physical (linker.ld)
 
 
@@ -425,7 +428,10 @@ def build():
     zig = compiler()
     run('cargo', 'build', '--quiet', '--release', '--locked', '--manifest-path', ROOT / 'userland/native/Cargo.toml')
     jobs = Jobs()
-    make = jobs.add   # queued: nothing below exists before jobs.run()
+    def make(*command, **options):   # queued: nothing below exists before jobs.run()
+        if '-O2' in command and '-c' in command and Path(command[command.index('-c') + 1]).stem in SIZE_FIRST:
+            command = tuple('-Os' if item == '-O2' else item for item in command)
+        return jobs.add(*command, **options)
     # Use the freestanding target's soft-float ABI. The kernel owns the FPU state.
     make('rustc', '--edition=2024', '--crate-type=lib', '--target=x86_64-unknown-none', '--emit=obj',
         '-Cpanic=abort', '-Ccode-model=kernel', '-Crelocation-model=static', '-Cno-redzone=yes',

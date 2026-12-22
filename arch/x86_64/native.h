@@ -30,6 +30,8 @@ struct cpu {
     uint64_t fallback_top;              /* kernel stack when no task runs */
     uint64_t stack_top, ist_top;        /* application processor: scheduler and IST stacks */
     volatile bool arrived, online, idle, wake_pending;
+    volatile bool polling;              /* idle, watching wake_pending: a waker sends no IPI (idle_poll, process.c) */
+    uint32_t poll_ns;                   /* how long the next idle period polls before it halts */
     volatile bool resched;              /* local wake or wake IPI: re-check preemption on return */
     volatile int go;
     uint64_t switches;                  /* tasks dispatched on this CPU */

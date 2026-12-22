@@ -530,7 +530,8 @@ static void tcp_ack_policy(tcp_conn_t* c) {
     } else if (!c->delack_ns) c->delack_ns = native_clock_ns() + TCP_DELACK_NS;
 }
 static void tcp_resume(void);
-void tcp_batch_begin(void) { tcp_batching = true; }
+void native_nic_tx_hold(void); void native_nic_tx_release(void);
+void tcp_batch_begin(void) { tcp_batching = true; native_nic_tx_hold(); }
 void tcp_batch_end(void) {
     tcp_batching = false;
     if (tcp_flush_needed) {
@@ -542,6 +543,7 @@ void tcp_batch_end(void) {
         }
     }
     tcp_resume();   /* the receive batch drained the loopback ring: blocked senders go on */
+    native_nic_tx_release();
 }
 
 /* Linux-style receiver window update: once the window still open to the peer
@@ -616,6 +618,9 @@ static void tcp_output(tcp_conn_t* c) {
     if (c->tx_blocked) return;   /* waiting for its turn in tcp_resume: no overtaking the other blocked TCBs */
 #endif
 
+#ifdef NEXUS_NATIVE64
+    native_nic_tx_hold();   /* the frames of this burst reach the NIC together (e1000.c) */
+#endif
     for (;;) {
         tcp_size_t unsent = c->tx_len - c->tx_unacked;
         if (unsent == 0) break;
@@ -646,6 +651,9 @@ static void tcp_output(tcp_conn_t* c) {
         c->probe_timer = 0;
         tcp_arm_rtx(c);
     }
+#ifdef NEXUS_NATIVE64
+    native_nic_tx_release();
+#endif
 
     if (c->tx_len == c->tx_unacked && c->fin_queued && !c->fin_sent) {
 #ifdef NEXUS_NATIVE64

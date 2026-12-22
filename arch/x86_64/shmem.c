@@ -229,51 +229,67 @@ uint64_t memory_file_fault_page(struct memory_file* file, uint64_t index, bool c
     }
     spin_release(&cache_lock); return frame;
 }
+/* Read-ahead: a miss reads a run of pages. The run doubles with the cached pages in front of it (Linux
+ * count_history_pages), so a sequential reader soon gets RUN_BUFFER_PAGES per disk command and a random one stays at
+ * READ_AROUND_PAGES. `previous` is the index page before `block`, for the history across the boundary. */
+#define READ_AROUND_PAGES 16U
+#define RUN_BUFFER_PAGES 256ULL
+static unsigned read_run_pages(const struct memory_block* block, const struct memory_block* previous, unsigned at) {
+    unsigned history = 0;
+    while (history < RUN_BUFFER_PAGES / 2 && history < at && block->frames[at - 1 - history]) history++;
+    if (history == at && previous && previous->first + 510 == block->first)
+        for (unsigned i = 510; i && history < RUN_BUFFER_PAGES / 2 && previous->frames[i - 1]; i--) history++;
+    return history * 2 > READ_AROUND_PAGES ? history * 2 : READ_AROUND_PAGES;
+}
+/* Fill block->frames[at] and what read-ahead adds after it. Returns the page, or 0. */
+static uint64_t fill_run(struct memory_file* file, struct memory_block* block, const struct memory_block* previous, unsigned at) {
+    uint64_t index = block->first + at, count = 1;
+    if (file->disk_backed && writeback_buffer && !run_buffer_busy && index * PAGE < file->valid_size) {
+        unsigned limit = read_run_pages(block, previous, at);
+        while (count < limit && at + count < 510 && !block->frames[at + count] && (index + count) * PAGE < file->valid_size) count++;
+    }
+    if (count > 1) {
+        uint64_t offset = index * PAGE, bytes = count * PAGE;
+        if (offset + bytes > file->valid_size) bytes = file->valid_size - offset;
+        cache_misses++;
+        run_buffer_busy = true;
+        bool read_ok = fat32_read_file(&file->disk, offset, bytes, writeback_buffer) == (int32_t)bytes;
+        run_buffer_busy = false;
+        if (read_ok) {
+            for (uint64_t i = 0; i < count; i++) {
+                uint64_t page = frame_alloc_user(); if (!page) break;
+                uint64_t have = bytes > i * PAGE ? bytes - i * PAGE : 0; if (have > PAGE) have = PAGE;
+                memcpy(phys_to_virt(page), writeback_buffer + i * PAGE, have);
+                fsum_check(file, index + i, page, "FILE_READAHEAD_MISMATCH");
+                __atomic_store_n(&block->frames[at + i], page, __ATOMIC_RELEASE); file->pages++;
+                if (i) readahead_pages++;
+            }
+            return block->frames[at] & FRAME;
+        }
+    }
+    uint64_t fresh = new_frame(file, index);
+    __atomic_store_n(&block->frames[at], fresh, __ATOMIC_RELEASE); if (fresh) file->pages++;
+    return fresh;
+}
 /* Blocks and frames are published with release stores: the fault path may be reading the list. */
 static uint64_t cache_page(struct memory_file* file, uint64_t index, bool create) {
     uint64_t first = index / 510 * 510;
-    struct memory_block** link = &file->blocks;
-    while (*link && (*link)->first < first) link = &(*link)->next;
+    struct memory_block **link = &file->blocks, *previous = NULL;
+    while (*link && (*link)->first < first) { previous = *link; link = &previous->next; }
     struct memory_block* block = *link;
     if (!block || block->first != first) {
         if (!create) return 0;
         block = (void*)page_alloc(); if (!block) return 0;
-        uint64_t frame = new_frame(file, index); if (!frame) { page_free((uint64_t)block); return 0; }
-        block->first = first; block->frames[index - first] = frame; block->next = *link;
-        __atomic_store_n(link, block, __ATOMIC_RELEASE); file->pages++; file->index_pages++;
+        block->first = first;   /* linked once it holds a page: a failed read leaves nothing behind */
+        uint64_t frame = fill_run(file, block, previous, (unsigned)(index - first)); if (!frame) { page_free((uint64_t)block); return 0; }
+        block->next = *link;
+        __atomic_store_n(link, block, __ATOMIC_RELEASE); file->index_pages++;
         return frame;
     }
-    uint64_t* frame = &block->frames[index - first];
-    if (swap_entry_is(*frame)) return 0;   /* swapped shared memory: memory_file_page brings it back */
-    if (!*frame && create) {
-        uint64_t count = 1;
-        if (file->disk_backed && writeback_buffer && !run_buffer_busy && index * PAGE < file->valid_size) {
-            while (count < 16 && index - first + count < 510 && !block->frames[index - first + count] &&
-                   (index + count) * PAGE < file->valid_size) count++;
-        }
-        if (count > 1) {
-            uint64_t offset = index * PAGE, bytes = count * PAGE;
-            if (offset + bytes > file->valid_size) bytes = file->valid_size - offset;
-            cache_misses++;
-            run_buffer_busy = true;
-            bool read_ok = fat32_read_file(&file->disk, offset, bytes, writeback_buffer) == (int32_t)bytes;
-            run_buffer_busy = false;
-            if (read_ok) {
-                for (uint64_t i = 0; i < count; i++) {
-                    uint64_t page = frame_alloc_user(); if (!page) break;
-                    uint64_t have = bytes > i * PAGE ? bytes - i * PAGE : 0; if (have > PAGE) have = PAGE;
-                    memcpy(phys_to_virt(page), writeback_buffer + i * PAGE, have);
-                    fsum_check(file, index + i, page, "FILE_READAHEAD_MISMATCH");
-                    __atomic_store_n(&block->frames[index - first + i], page, __ATOMIC_RELEASE); file->pages++;
-                    if (i) readahead_pages++;
-                }
-                return block->frames[index - first] & FRAME;
-            }
-        }
-        uint64_t fresh = new_frame(file, index);
-        __atomic_store_n(frame, fresh, __ATOMIC_RELEASE); if (fresh) file->pages++;
-    }
-    return *frame & FRAME;
+    uint64_t frame = block->frames[index - first];
+    if (swap_entry_is(frame)) return 0;   /* swapped shared memory: memory_file_page brings it back */
+    if (!frame && create) return fill_run(file, block, previous, (unsigned)(index - first));
+    return frame & FRAME;
 }
 void memory_file_dirty(struct memory_file* file, uint64_t index) {
     file->changed = native_realtime_ns();
@@ -298,7 +314,7 @@ void memory_file_dirty(struct memory_file* file, uint64_t index) {
 #define WRITEBACK_RUN_PAGES 64ULL
 #define WRITEBACK_KEEP_PAGES 2048ULL /* clean pages kept per file; larger streams are trimmed */
 /* Allocated once at boot so later program runs see no new kernel-owned pages. */
-void memory_file_writeback_init(void) { if (!writeback_buffer) writeback_buffer = (uint8_t*)arena_alloc(WRITEBACK_RUN_PAGES * PAGE); }
+void memory_file_writeback_init(void) { if (!writeback_buffer) writeback_buffer = (uint8_t*)arena_alloc(RUN_BUFFER_PAGES * PAGE); }
 static int write_run(struct memory_file* file, uint64_t first, uint64_t pages, uint64_t** slots, bool shared) {
     uint64_t offset = first * PAGE, bytes = pages * PAGE;
     if (offset + bytes > file->size) bytes = file->size - offset;

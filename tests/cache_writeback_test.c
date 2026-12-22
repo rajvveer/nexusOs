@@ -47,7 +47,7 @@ void memory_file_invalidate_range(struct memory_file* file, uint64_t first, uint
     (void)file; (void)first; (void)last; abort();
 }
 uint64_t arena_alloc(uint64_t count) {
-    static uint8_t buffer[WRITEBACK_RUN_PAGES * PAGE];
+    static uint8_t buffer[RUN_BUFFER_PAGES * PAGE];
     assert(count == sizeof(buffer)); return (uint64_t)buffer;
 }
 static unsigned completed;
