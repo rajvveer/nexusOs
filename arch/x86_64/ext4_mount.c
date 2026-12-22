@@ -253,3 +253,4 @@ void ext4_mount_poll(void) {
     ext4_poll();
     if (ext4.readonly) x4m_mount_of->flags |= MS_RDONLY;   /* it failed meanwhile (ext4_fail): no more writes into the page cache */
 }
+uint64_t ext4_mount_next_event(uint64_t now) { return x4m_mount_of ? ext4_next_event(now) : ~0ULL; }

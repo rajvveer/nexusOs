@@ -208,7 +208,9 @@ int  blk_sysfs_resolve(const char* path, bool follow, uint32_t* node);
 bool block_io_sleep(void);          /* block_wait/ATA wait step in task context: true = slept until an IRQ or a tick */
 void block_io_completed(void);      /* storage interrupt: wake the sleeper */
 void block_io_barrier(void);        /* task with the big lock: wait until no other task owns the I/O path */
+void block_io_breathe(void);        /* task in a long operation, at a consistent point: let others have the lock and the disk */
 bool block_io_busy(void);           /* another task owns the I/O path */
+bool block_io_blocked(void);        /* ... or this task owned it last and others wait: block_io_barrier() would wait */
 bool block_io_owner_self(void);     /* this CPU's task owns it (smp.c: it gets the big lock first) */
 void block_io_request_start(void);  /* blockdev.c: a request starts (a page fault spins its first millisecond) */
 void block_io_fault(bool on);       /* kernel.c: the running task enters/leaves a page fault */

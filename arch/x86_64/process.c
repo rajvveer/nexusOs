@@ -1881,7 +1881,7 @@ static int scheduler(bool bsp) {
         bool any_runnable = false, no_tasks = false;
         if (bsp) {
             kernel_lock_acquire();
-            if (!tasks && !processes) { kernel_lock_release(); break; }
+            if (!tasks && !processes && !native_writeback_active()) { kernel_lock_release(); break; }
             uint64_t pass = native_clock_ns();
             native_network_poll(); sound_poll(); /* both return at once when idle */
             virtio_gpu_poll();
@@ -1912,12 +1912,12 @@ static int scheduler(bool bsp) {
                 }
                 p = next;
             }
-            if (!tasks && !processes) { kernel_lock_release(); break; }
-            no_tasks = !tasks;
+            if (!tasks && !processes && !native_writeback_active()) { kernel_lock_release(); break; }
+            no_tasks = !tasks && !native_writeback_active();
             sched_lock();
             for (struct task* t = runqueue; t && !any_runnable; t = t->rq_next) any_runnable = t->state == RUNNABLE && !t->on_cpu;
             sched_unlock();
-            native_writeback_poll(!any_runnable);
+            if (tasks || native_writeback_active()) native_writeback_poll(!any_runnable);
             { void tick_bsp_pass(bool work_pending); tick_bsp_pass(zombies_pending); }   /* tick.c: when these polls need this CPU next */
             kernel_lock_release();
         }

@@ -297,7 +297,8 @@ int virtio_gpu_command(struct gpu_command* c) {
         r->response = r->response_alloc = arena_alloc(response_bytes);
         if (!r->response) { request_free(r); return -12; }
     }
-    queue_submit(&gpu.control, r);
+    ((struct ctrl_hdr*)r->response)->type = 0;   /* a cursor command comes back with nothing written here */
+    queue_submit(c->cursor ? &gpu.cursor : &gpu.control, r);
     c->fence_id = r->fence;
     if (!c->wait) return 0;
     int error = request_wait(r, false);

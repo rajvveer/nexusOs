@@ -579,6 +579,40 @@ void aurora_output_present(struct aurora_output* o, const int32_t (*rects)[4], i
         if (io(DRM_IOCTL_MODE_DIRTYFB, &d) && errno != EACCES) perror("Aurora DIRTYFB");
     }
 }
+uint64_t aurora_outputs_frame_ns(void) {
+    int refresh = 0;
+    for (int i = 0; i < AURORA_OUTPUTS; i++) if (outputs[i].connected && outputs[i].enabled && outputs[i].refresh > refresh) refresh = outputs[i].refresh;
+    if (refresh < 24) refresh = 60; if (refresh > 500) refresh = 500;
+    return (1000000000ULL + (uint64_t)refresh / 2) / (uint64_t)refresh;
+}
+/* ---- host cursor ---- */
+static struct { uint32_t handle, crtc; uint32_t* pixels; bool failed, shown; } host_cursor;   /* crtc: the CRTC that shows it */
+static void host_cursor_hide(void) {
+    if (!host_cursor.shown) return;
+    struct drm_mode_cursor2 none = {.flags = DRM_MODE_CURSOR_BO, .crtc_id = host_cursor.crtc};
+    io(DRM_IOCTL_MODE_CURSOR2, &none); host_cursor.shown = false;
+}
+bool aurora_outputs_cursor(const uint32_t* pixels, int hot_x, int hot_y) {
+    struct aurora_output* only = NULL; int enabled = 0;
+    for (int i = 0; i < AURORA_OUTPUTS; i++) if (outputs[i].connected && outputs[i].enabled) { only = &outputs[i]; enabled++; }
+    if (!pixels || !kms || enabled != 1 || present_filter || host_cursor.failed) { host_cursor_hide(); return false; }
+    if (!host_cursor.pixels) {   /* one buffer for the session, written anew for every image */
+        struct drm_mode_create_dumb create = {.height = AURORA_HOST_CURSOR, .width = AURORA_HOST_CURSOR, .bpp = 32};
+        if (io(DRM_IOCTL_MODE_CREATE_DUMB, &create)) { host_cursor.failed = true; return false; }
+        struct drm_mode_map_dumb map = {.handle = create.handle}; void* memory = MAP_FAILED;
+        if (create.pitch == AURORA_HOST_CURSOR * 4 && !io(DRM_IOCTL_MODE_MAP_DUMB, &map)) memory = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, card, (off_t)map.offset);
+        if (memory == MAP_FAILED) { struct drm_mode_destroy_dumb d = {create.handle}; io(DRM_IOCTL_MODE_DESTROY_DUMB, &d); host_cursor.failed = true; return false; }
+        host_cursor.pixels = memory; host_cursor.handle = create.handle;
+    }
+    if (host_cursor.shown && host_cursor.crtc != only->crtc) host_cursor_hide();
+    memcpy(host_cursor.pixels, pixels, AURORA_HOST_CURSOR * AURORA_HOST_CURSOR * 4);
+    struct drm_mode_cursor2 set = {.flags = DRM_MODE_CURSOR_BO, .crtc_id = only->crtc, .width = AURORA_HOST_CURSOR, .height = AURORA_HOST_CURSOR, .handle = host_cursor.handle, .hot_x = hot_x, .hot_y = hot_y};
+    if (io(DRM_IOCTL_MODE_CURSOR2, &set)) {
+        if (errno != EACCES && errno != EINTR) { perror("Aurora host cursor"); host_cursor.failed = true; }
+        host_cursor_hide(); return false;
+    }
+    host_cursor.crtc = only->crtc; host_cursor.shown = true; return true;
+}
 int aurora_outputs_event_fd(void) { return uevents; }
 void aurora_outputs_filter(void (*filter)(uint32_t* pixels, size_t stride, int x, int y, int w, int h)) {
     if (filter == present_filter) return;

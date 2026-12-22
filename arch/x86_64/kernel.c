@@ -1450,7 +1450,13 @@ struct event_poll* fd_epoll(struct open_file* f) { return f && f->kind == FD_EPO
 /* blockio.c syscall_io_free: descriptions whose read/write never reach a filesystem or a disk. */
 bool fd_io_free(uint64_t fd) {
     struct open_file* f = fd_lookup(fd);
-    return f && (f->kind == FD_CONSOLE || f->kind == FD_PIPE || f->kind == FD_SOCKET || f->kind == FD_INET || f->kind == FD_COUNTER || f->kind == FD_EPOLL);
+    if (!f) return false;
+    if (f->kind == FD_DEVICE) return device_io_free(f->device);
+    if (f->kind == FD_OBJECT) return posix_timer_operations(f->ops) || pty_operations(f->ops);
+    return f->kind == FD_CONSOLE || f->kind == FD_PIPE || f->kind == FD_SOCKET || f->kind == FD_INET || f->kind == FD_COUNTER || f->kind == FD_EPOLL;
+}
+bool fd_ioctl_io_free(uint64_t fd, uint32_t command) {
+    struct open_file* f = fd_lookup(fd); return f && f->kind == FD_DEVICE && device_ioctl_io_free(f->device, command);
 }
 static bool mounts_file(const struct open_file* f) {   /* /proc/[self|PID/]mounts, mountinfo: Linux polls them for mount changes */
     unsigned n = strlen(f->path);
@@ -1924,20 +1930,60 @@ void memory_file_writeprotect_range(struct memory_file* file, uint64_t first, ui
         if (locked) spin_release(&space->vm_lock);
     }
 }
-/* Background write-back: short budgeted passes so interactive tasks are never held up. */
-void native_writeback_poll(bool idle) {
-    static uint64_t last_idle, last_busy;
-    if (block_io_defer()) return;
-    disk_commit_poll();
-    if (!memory_file_dirty_files()) return;
-    uint64_t now = native_clock_ns();
-    if (idle) {
-        if (now - last_idle < 20000000ULL) return;
-        last_idle = now; memory_file_writeback(false, 200000000ULL, 512 * 1024);
-    } else {
-        if (now - last_busy < 250000000ULL) return;
-        last_busy = now; memory_file_writeback(false, 3000000000ULL, 256 * 1024);
+/* Background write-back (Linux's flusher and jbd2 threads): the boot CPU's scheduler loop decides when some is due, the
+ * kernel thread "flush" does it. The loop has no task, so its disk waits would hold the big lock - tens of milliseconds
+ * for a journal commit, with every other CPU's system calls and timer interrupts waiting - while a thread sleeps in
+ * them without the lock (blockio.c). Budgeted passes in short pieces: between two of them the others get the disk. */
+#define FLUSH_PIECE (128 * 1024ULL)
+#define FLUSH_SLICE_NS 1500000ULL   /* and no further file after this long */
+static int flush_channel;
+static bool flush_thread, flush_idle_pass;
+static volatile bool flush_wanted;   /* requested, or being done (big lock) */
+static uint64_t flush_last;
+bool disk_posix(void);
+bool native_writeback_active(void) { return flush_wanted; }
+static void flush_pass(bool idle) {
+    uint64_t age = idle ? 200000000ULL : 3000000000ULL, budget = idle ? 512 * 1024 : 256 * 1024;
+    flush_last = native_clock_ns();
+    if (!disk_posix()) { memory_file_writeback(false, age, budget); return; }   /* FAT32 ends each pass with a device flush: one pass */
+    for (unsigned done = 0; done < budget / FLUSH_PIECE * 4 && memory_file_dirty_files(); done++) {
+        if (done) block_io_breathe();
+        if (!memory_file_writeback_slice(false, age, FLUSH_PIECE, FLUSH_SLICE_NS)) break;
     }
+}
+static bool flush_due(bool idle) {
+    uint64_t now = native_clock_ns();
+    return disk_commit_next_event(now) <= now || (memory_file_dirty_files() && now - flush_last >= (idle ? 20000000ULL : 250000000ULL));
+}
+static void flush_main(void) {
+    for (;;) {
+        while (!flush_wanted) task_kernel_sleep(&flush_channel, native_clock_ns() + 1000000000ULL);
+        kernel_lock_acquire(); block_io_barrier();
+        disk_commit_poll();
+        if (memory_file_dirty_files()) { block_io_breathe(); flush_pass(flush_idle_pass); }
+        flush_wanted = false;
+        kernel_lock_release();
+    }
+}
+static void flush_init(void) {   /* at boot, with kswapd: permanent, part of the ownership checks' baseline */
+    if (!(flush_thread = task_kernel_thread(flush_main, "flush"))) say("[64] WRITEBACK no memory for the flush thread\n");
+}
+void native_writeback_poll(bool idle) {
+    if (flush_wanted) { task_wake_channel(&flush_channel); return; }   /* again: it may have been about to sleep */
+    if (!flush_due(idle) || block_io_defer()) return;
+    if (!flush_thread) {   /* no memory for it at boot: the old way */
+        disk_commit_poll(); if (memory_file_dirty_files()) flush_pass(idle);
+        return;
+    }
+    flush_idle_pass = idle; flush_wanted = true; task_wake_channel(&flush_channel);
+}
+/* sync(2), syncfs(2). What was dirty at the call goes to disk in pieces first, so other programs' file calls wait for
+ * one piece and not for all of it; the last pass writes the rest, retries failed files and commits the journal. */
+static void file_sync_all(void) {
+    uint64_t start = native_clock_ns();
+    uint64_t pieces = memory_file_dirty_total() / (FLUSH_PIECE / PAGE) + 2 * memory_file_dirty_files();   /* a busy writer must not hold it up for ever */
+    if (disk_posix()) while (pieces-- && memory_file_writeback_slice(false, native_clock_ns() - start, FLUSH_PIECE, FLUSH_SLICE_NS)) block_io_breathe();
+    memory_file_writeback(true, 0, ~0ULL); block_flush_all();
 }
 static int64_t memory_core(uint64_t address, uint64_t length, uint64_t vector) { return vm_mincore(address, length, vector); }
 static int memory_sync(uint64_t address, uint64_t length, uint64_t flags) {
@@ -3452,7 +3498,7 @@ struct registers* native_dispatch(struct registers* r) {
     }
     uint64_t wide[6]; uint16_t narrowed = kabi_narrow(r, wide);   /* int arguments ignore their upper halves (kabi.c) */
     bool io_free = syscall_io_free(r); task_set_io_free(io_free);   /* blockio.c: such calls run beside a sleeping disk wait */
-    if (!io_free && block_io_busy()) block_io_barrier();
+    if (!io_free && block_io_blocked()) block_io_barrier();
     int64_t landlocked = landlock_users ? landlock_check(r) : 0;   /* landlock.c: the caller's domain allows it */
     if (landlocked) r->rax = (uint64_t)landlocked;
     else switch (r->rax) {
@@ -3546,9 +3592,9 @@ struct registers* native_dispatch(struct registers* r) {
     }
     case 17: r->rax = file_read(r->rdi, r->rsi, r->rdx, r->r10, true); break;
     case 18: r->rax = file_write(r->rdi, r->rsi, r->rdx, r->r10, true); break;
-    case 162: memory_file_writeback(true, 0, ~0ULL); block_flush_all(); r->rax = 0; break;
+    case 162: file_sync_all(); r->rax = 0; break;
     case 169: r->rax = platform_reboot_call(r); break;
-    case 306: r->rax = file_get(r->rdi) ? (memory_file_writeback(true, 0, ~0ULL), block_flush_all(), 0) : (uint64_t)-9; break;
+    case 306: r->rax = file_get(r->rdi) ? (file_sync_all(), 0) : (uint64_t)-9; break;
     case 74: case 75: {
         struct open_file* f = file_get(r->rdi);
         r->rax = f ? file_sync(f) : -9;
@@ -4412,8 +4458,8 @@ void native_io_poll(void) {
 /* tick.c (tickless idle): when the boot CPU's write-back, journal commit, descriptor collection and trace polls need it
  * next: dirty file pages every 20 ms (native_writeback_poll's idle pass), ext4's 5 s commit / 30 s checkpoint, the
  * 100 ms collector, the 5 s IOSTAT/MEMSTAT trace. */
-uint64_t disk_commit_next_event(uint64_t now);
 uint64_t native_polls_next_event(uint64_t now) {
+    if (native_writeback_active()) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
     uint64_t due = disk_commit_next_event(now);
     if (memory_file_dirty_files() && now + 20000000ULL < due) due = now + 20000000ULL;
     if ((gc_pending || prune_pending) && now + 100000000ULL < due) due = now + 100000000ULL;
@@ -4467,6 +4513,7 @@ void kernel64_main(void) {
     cpus[0].loaded_space = &kernel_space; smp_kernel_root = kernel_space.root; smp_init();
     input_init();
     memory_file_writeback_init();
+    flush_init();     /* the write-back thread (permanent: before the stack pool and the baselines below) */
     reclaim_init();   /* watermarks, kswapd (permanent: before the baselines below) */
     vdso_init();
     { /* ~4 MiB set-associative metadata cache (directory/FAT sectors) */

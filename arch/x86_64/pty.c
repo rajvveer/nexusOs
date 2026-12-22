@@ -708,3 +708,4 @@ uint32_t terminal_device(struct terminal* t, uint32_t* foreground) {
     return t ? (t->index & 0xFF) | (136U << 8) | ((t->index & ~0xFFU) << 12) : 0;
 }
 static const struct object_operations terminal_operations = {terminal_io, terminal_ioctl, ready, source, terminal_release, terminal_stat};
+bool pty_operations(const struct object_operations* operations) { return operations == &terminal_operations; }

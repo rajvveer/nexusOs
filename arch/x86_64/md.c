@@ -44,7 +44,6 @@
 #define SAFE_MODE_NS 200000000ULL   /* idle time before a dirty RAID1 array is marked clean */
 int block_spec_matches(struct block_partition* p, const char* spec);
 void kernel_io_sleep(void* channel, uint64_t deadline);
-bool task_kernel_thread(void (*entry)(void), const char* name);
 void task_kernel_sleep(void* channel, uint64_t deadline);
 
 struct member {

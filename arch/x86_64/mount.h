@@ -118,6 +118,7 @@ int64_t mount_call(struct registers* r);            /* mount, umount2, pivot_roo
 unsigned mount_proc_text(char* out, unsigned capacity, bool mountinfo);
 void mount_fstab(void);                             /* boot: mount /etc/fstab entries */
 extern const struct mount_ops ext4_mount_ops;       /* ext4_mount.c: type "ext4" beside the root (one volume) */
+uint64_t ext4_mount_next_event(uint64_t now);       /* when that has work next (~0: none) */
 void ext4_mount_poll(void);                         /* its periodic journal commit (mnt_commit_poll) */
 void mount_device_removed(struct block_device* dev); /* block layer: the device left (mounts go dead) */
 unsigned mount_count(void);

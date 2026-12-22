@@ -635,7 +635,9 @@ void mnt_writeback_complete(bool all, bool wrote) {
 }
 __attribute__((weak)) const struct mount_ops ext4_mount_ops = {0};   /* ext4_mount.c (games round): the real one */
 __attribute__((weak)) void ext4_mount_poll(void) {}
+__attribute__((weak)) uint64_t ext4_mount_next_event(uint64_t now) { (void)now; return ~0ULL; }
 void mnt_commit_poll(void) { disk_commit_poll(); ext4_mount_poll(); }
+uint64_t mnt_commit_next_event(uint64_t now) { uint64_t root = disk_commit_next_event(now), other = ext4_mount_next_event(now); return root < other ? root : other; }
 static int unmount_one(struct mount* m, bool force);
 bool mount_write_through(const fat32_file_t* file) {
     struct mount* m = file->mount ? mount_by_id(file->mount) : NULL;

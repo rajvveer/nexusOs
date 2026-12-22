@@ -69,6 +69,13 @@ bool aurora_outputs_kms(void);
 void aurora_outputs_clamp(int64_t* x, int64_t* y);
 /* Copy n physical rectangles of o's canvas to its scanout (and to its scaled mirrors) and present them. */
 void aurora_output_present(struct aurora_output* o, const int32_t (*rects)[4], int n);
+/* Time of one frame: the highest refresh rate among the enabled outputs (nanoseconds). */
+uint64_t aurora_outputs_frame_ns(void);
+/* The host's mouse cursor (KMS cursor plane): AURORA_HOST_CURSOR x AURORA_HOST_CURSOR pixels, straight ARGB, hot spot in
+ * pixels; NULL hides it. False when there is none to use: no KMS, more than one display (each host window would need
+ * its own), a colour filter (the host's cursor would show unfiltered), or the kernel refused. */
+#define AURORA_HOST_CURSOR 64
+bool aurora_outputs_cursor(const uint32_t* pixels, int hot_x, int hot_y);
 /* Wallpaper for output-local physical rectangle x,y,w,h into dst (stride in pixels). */
 void aurora_output_wallpaper(const struct aurora_output* o, uint32_t* dst, size_t stride, int x, int y, int w, int h);
 int aurora_outputs_event_fd(void);             /* uevent socket, -1 without KMS */
