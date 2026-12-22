@@ -18,3 +18,5 @@ unicase = "2"
 uuid = { version = "1", features = ["v5"] }
 crc32fast = "1"
 png = "0.18"
+tar = { version = "0.4.47", default-features = false }
+lzma-rust2 = "0.27.0"

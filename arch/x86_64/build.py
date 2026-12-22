@@ -322,6 +322,49 @@ def run(*args, cwd=ROOT):
     subprocess.run([str(arg) for arg in args], cwd=cwd, check=True)
 
 
+class Jobs:
+    """Commands for the build-jobs host tool. It runs them in parallel, in the order their files require, and skips
+    those whose command, output and inputs (headers included) have not changed since they last succeeded."""
+
+    def __init__(self):
+        self.fields = []
+
+    def add(self, *args, cwd=ROOT, needs=(), outputs=()):
+        """needs: inputs that are not arguments; outputs: files written besides the -o one."""
+        self.fields.append(cwd)
+        for items in (needs, outputs, args):
+            self.fields += [len(items), *items]
+
+    def run(self):
+        data = ''.join(f'{field}\0' for field in self.fields).encode()
+        self.fields = []
+        subprocess.run([str(arg) for arg in (*host_tool('build-jobs'), OUT / 'jobs')], input=data, check=True)
+
+
+def disk_stamp(commands, images, fat2ext4):
+    """Identify the test disks: what is installed on them, the code that writes them and their present state."""
+    digest = hashlib.sha256()
+    for field in (field for command in commands for field in command):
+        digest.update(f'{field}\0'.encode())
+        if isinstance(field, Path) and field not in images and field.is_file():
+            digest.update(hashlib.sha256(field.read_bytes()).digest())
+    native = ROOT / 'userland/native'
+    for source in (Path(__file__), *sorted((ROOT / 'userland').glob('*.py')), *sorted((native / 'fatput').glob('*.rs')),
+                   native / 'src/bin/deb-names.rs', native / 'Cargo.lock', *map(Path, fat2ext4.DEFAULT_CASE_LISTS)):
+        digest.update(hashlib.sha256(source.read_bytes()).digest())
+    for source in map(Path, fat2ext4.DEFAULT_CASE_SOURCES):   # only the names inside these decide anything
+        for folder, folders, files in os.walk(source):
+            folders.sort()
+            digest.update(f'{folder}\0{folders}'.encode())
+            for name in sorted(files):
+                state = (Path(folder) / name).stat() if name.endswith('.deb') else None
+                digest.update(f'{name}\0{state and (state.st_size, state.st_mtime_ns)}\0'.encode())
+    for image in images:
+        state = image.stat() if image.exists() else None
+        digest.update(f'{state and (state.st_size, state.st_mtime_ns)}\0'.encode())
+    return digest.hexdigest()
+
+
 FLOPPY_BYTES = 2949120          # x86-64 BIOS boot image: 2.88 MB floppy (80 x 2 x 36 sectors of 512 bytes)
 KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of kernel
 KERNEL_VMA = 0xFFFFFFFF80000000  # the kernel runs in the top 2 GiB, linked at KERNEL_VMA + physical (linker.ld)
@@ -380,8 +423,11 @@ def desktop_audio_options():
 def build():
     OUT.mkdir(exist_ok=True)
     zig = compiler()
+    run('cargo', 'build', '--quiet', '--release', '--locked', '--manifest-path', ROOT / 'userland/native/Cargo.toml')
+    jobs = Jobs()
+    make = jobs.add   # queued: nothing below exists before jobs.run()
     # Use the freestanding target's soft-float ABI. The kernel owns the FPU state.
-    run('rustc', '--edition=2024', '--crate-type=lib', '--target=x86_64-unknown-none', '--emit=obj',
+    make('rustc', '--edition=2024', '--crate-type=lib', '--target=x86_64-unknown-none', '--emit=obj',
         '-Cpanic=abort', '-Ccode-model=kernel', '-Crelocation-model=static', '-Cno-redzone=yes',
         '-Copt-level=s', '-Cforce-unwind-tables=no', HERE / 'rust/lib.rs', '-o', OUT / 'kernel_rust.o')
     nasm = ROOT / 'tools/nasm-2.16.01/nasm.exe'
@@ -390,237 +436,244 @@ def build():
              '-fno-delete-null-pointer-checks', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
              '-mno-red-zone', '-mno-sse', '-mno-sse2', '-mno-mmx', '-msoft-float',
              '-Wall', '-Wextra', '-Werror']
-    run(nasm, '-DNEXUS_X86_64=1', '-f', 'bin', ROOT / 'boot/boot.asm', '-o', OUT / 'boot.bin')
-    run(nasm, '-DNEXUS_X86_64=1', '-f', 'bin', ROOT / 'boot/boot2.asm', '-o', OUT / 'boot2.bin')  # x86-64: EDID-native VBE mode
-    run(nasm, '-f', 'bin', HERE / 'usbboot.asm', '-o', OUT / 'usbboot.bin')   # GPT disk boot code (usb-image)
-    run(nasm, '-f', 'elf64', HERE / 'user_entry.asm', '-o', OUT / 'user_entry.o')
-    run(zig, *flags, '-mcmodel=large', '-c', HERE / 'user.c', '-o', OUT / 'user.o')
+    make(nasm, '-DNEXUS_X86_64=1', '-f', 'bin', ROOT / 'boot/boot.asm', '-o', OUT / 'boot.bin')
+    make(nasm, '-DNEXUS_X86_64=1', '-f', 'bin', ROOT / 'boot/boot2.asm', '-o', OUT / 'boot2-unpatched.bin')  # x86-64: EDID-native VBE mode
+    make(nasm, '-f', 'bin', HERE / 'usbboot.asm', '-o', OUT / 'usbboot.bin')   # GPT disk boot code (usb-image)
+    make(nasm, '-f', 'elf64', HERE / 'user_entry.asm', '-o', OUT / 'user_entry.o')
+    make(zig, *flags, '-mcmodel=large', '-c', HERE / 'user.c', '-o', OUT / 'user.o')
     link = ['cc', '-target', 'x86_64-freestanding-none', '-nostdlib', '-static', '-Wl,--build-id=none']
-    run(zig, *link, '-Wl,-T,' + str(HERE / 'user.ld'), OUT / 'user_entry.o', OUT / 'user.o', '-o', OUT / 'user.elf')
-    run(zig, *flags, '-mcmodel=large', '-DDISK_PROGRAM=1', '-c', HERE / 'user.c', '-o', OUT / 'disk_user.o')
-    run(zig, *link, '-Wl,-T,' + str(HERE / 'user.ld'), OUT / 'user_entry.o', OUT / 'disk_user.o', '-o', OUT / 'disk_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, *link, '-Wl,-T,' + str(HERE / 'user.ld'), OUT / 'user_entry.o', OUT / 'user.o', '-o', OUT / 'user.elf')
+    make(zig, *flags, '-mcmodel=large', '-DDISK_PROGRAM=1', '-c', HERE / 'user.c', '-o', OUT / 'disk_user.o')
+    make(zig, *link, '-Wl,-T,' + str(HERE / 'user.ld'), OUT / 'user_entry.o', OUT / 'disk_user.o', '-o', OUT / 'disk_user.elf')
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'dynamic.c', '-o', OUT / 'dynamic.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'signals.c', '-o', OUT / 'signals.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'ipc_user.c', '-o', OUT / 'ipc_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'process_user.c', '-o', OUT / 'process_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'threads_user.c', '-o', OUT / 'threads_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'vmstress_user.c', '-o', OUT / 'vmstress_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'pipes_user.c', '-o', OUT / 'pipes_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'events_user.c', '-o', OUT / 'events_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'namespaces_user.c', '-o', OUT / 'namespaces_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'unix_user.c', '-o', OUT / 'unix_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'pid_user.c', '-o', OUT / 'pid_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'fs_user.c', '-o', OUT / 'fs_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'shmem_user.c', '-o', OUT / 'shmem_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'limits_user.c', '-o', OUT / 'limits_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'filemap_user.c', '-o', OUT / 'filemap_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'jit_user.c', '-o', OUT / 'jit_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'locks_user.c', '-o', OUT / 'locks_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'statfs_user.c', '-o', OUT / 'statfs_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'rename_user.c', '-o', OUT / 'rename_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'display_user.c', '-o', OUT / 'display_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'gpu_user.c', '-o', OUT / 'gpu_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'seccomp_user.c', '-o', OUT / 'seccomp_user.elf')  # seccomp conformance (tests/test_x64_seccomp.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'aslr_user.c', '-o', OUT / 'aslr_user.elf')  # ASLR conformance (tests/test_x64_aslr.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror', '-pthread',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror', '-pthread',
         HERE / 'binder_user.c', '-o', OUT / 'binder_user.elf')  # Android binder IPC campaign (tests/test_x64_binder.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'android_user.c', '-o', OUT / 'android_user.elf')  # Android container launcher (tests/test_x64_android.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', '-Wall', '-Wextra', '-Werror',
         HERE / 'android_user.c', '-o', OUT / 'android_session.elf')  # the same, static (no loader: it is set-user-ID root on the Android disk, android_disk.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', '-s', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-musl', '-O2', '-static', '-s', '-Wall', '-Wextra', '-Werror',
         HERE / 'android_iptables.c', '-o', OUT / 'android_iptables.elf')  # Android's iptables-restore without netfilter (tests/android_image.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'umip_user.c', '-o', OUT / 'umip_user.elf')  # UMIP emulation (tests/test_x64_umip.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'nsfs_user.c', '-o', OUT / 'nsfs_user.elf')  # nsfs magic links + setns (tests/test_x64_nsfs.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'kabi_user.c', '-o', OUT / 'kabi_user.elf')  # Linux ABI conformance: timers, signalfd, pidfd, clone3 (tests/test_x64_kabi.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kabi2_user.c', '-o', OUT / 'kabi2_user.elf')  # SysV IPC, Landlock, mount API, fdinfo, RLIMIT_SIGPENDING (tests/test_x64_kabi.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kguard_user.c', '-o', OUT / 'kguard_user.elf')  # kguard oops containment (tests/test_x64_kguard.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'secfs_user.c', '-o', OUT / 'secfs_user.elf')  # securityfs lockdown (tests/test_x64_lockdown.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kptr_user.c', '-o', OUT / 'kptr_user.elf')  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kms_user.c', '-o', OUT / 'kms_user.elf')  # KMS campaign (tests/test_x64_kms.py)
     for source in ('pty', 'inotify', 'sysext', 'apps_postinst'):  # apps campaign (/nexus/test-apps); apps_postinst.py helper
-        run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             HERE / (source + '_user.c'), '-o', OUT / (source + '_user.elf'))
     for program in ('posixfs', 'crash'):  # ext4 root campaigns (tests/test_x64_ext4*.py)
-        run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             HERE / (program + '_user.c'), '-o', OUT / (program + '_user.elf'))
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'svc_test_user.c', '-o', OUT / 'svc_test_user.elf')   # tests/test_x64_services.py helper
     for program in ('nexusd', 'nexusctl'):  # service manager + journal, its CLI (sysinstall.py installs them)
-        run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             HERE / (program + '.c'), '-o', OUT / (program + '.elf'))
     services_sdk = OUT / 'services-sdk'   # libdbus headers: debian_base.py sdk (pinned, signature-verified libdbus-1-dev)
     if not (services_sdk / 'usr/include/dbus-1.0/dbus/dbus.h').exists():
         run(sys.executable, '-I', HERE / 'debian_base.py', 'sdk', services_sdk)
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
         HERE / 'nexus_notifyd.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / 'nexus_notifyd.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
         HERE / 'notify_test_user.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / 'notify_test_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # UPower + power profiles (system bus)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # UPower + power profiles (system bus)
         '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
         HERE / 'nexus_upowerd.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / 'nexus_upowerd.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # its API client (tests/test_x64_upower.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # its API client (tests/test_x64_upower.py)
         '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
         HERE / 'upower_test_user.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / 'upower_test_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'tickless_user.c', '-o', OUT / 'tickless_user.elf')  # tickless idle campaign (tests/test_x64_tickless.py)
     for program in ('nexus_logind', 'logind_test_user', 'nexus_portal', 'portal_test_user', 'aurora_a11y_bridge'):  # login1, the desktop portal backend (sysinstall.py) + test clients
-        run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
             HERE / (program + '.c'), OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / (program + '.elf'))
     # User space from 64 KiB (tests/test_x64_memlayout.py): PIE checks, glibc ET_EXEC at 0x400000, static ET_EXEC at 0x10000.
     memlayout = HERE / 'memlayout_user.c'
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror', memlayout, '-o', OUT / 'memlayout_user.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fno-pie', '-no-pie', '-Wl,--image-base=0x400000', '-DMEMLAYOUT_EXEC=1',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror', memlayout, '-o', OUT / 'memlayout_user.elf')
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fno-pie', '-no-pie', '-Wl,--image-base=0x400000', '-DMEMLAYOUT_EXEC=1',
         '-Wall', '-Wextra', '-Werror', memlayout, '-o', OUT / 'memlayout_exec.elf')
-    run(zig, 'cc', '-target', 'x86_64-freestanding-none', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pie',
+    make(zig, 'cc', '-target', 'x86_64-freestanding-none', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pie',
         '-nostdlib', '-static', '-DMEMLAYOUT_LOW=1', '-Wall', '-Wextra', '-Werror', '-Wl,--image-base=0x10000', '-Wl,-e,_start',
         '-Wl,--build-id=none', memlayout, '-o', OUT / 'memlayout_low.elf')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-fno-stack-protector', '-Wall', '-Wextra', '-Werror',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-fno-stack-protector', '-Wall', '-Wextra', '-Werror',
         HERE / 'wow32_user.c', '-o', OUT / 'wow32_user.elf')  # WoW64 CPU modes (tests/test_x64_wow32.py)
     spec = importlib.util.spec_from_file_location('nexus_runtime', HERE / 'runtime.py')
     runtime = importlib.util.module_from_spec(spec); spec.loader.exec_module(runtime)
     runtime.prepare(OUT / 'runtime')
-    run(zig, 'cc', '-target', 'x86_64-linux-gnu', '-O2', '-fPIC', '-shared', '-nostdlib', '-fno-stack-protector',
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu', '-O2', '-fPIC', '-shared', '-nostdlib', '-fno-stack-protector',
         '-fno-asynchronous-unwind-tables', '-fno-unwind-tables', '-mno-red-zone', '-Wall', '-Wextra', '-Werror',
         '-Wl,--version-script=' + str(HERE / 'vdso.lds'), '-Wl,-T,' + str(HERE / 'vdso_layout.lds'), '-Wl,-soname,linux-vdso.so.1', '-Wl,--hash-style=both',
         '-Wl,-z,norelro', '-Wl,--build-id=none', HERE / 'vdso.c', '-o', OUT / 'vdso.so')
-    run(nasm, '-f', 'elf64', HERE / 'entry.asm', '-o', OUT / 'entry.o', cwd=OUT)
+    make(nasm, '-f', 'elf64', HERE / 'entry.asm', '-o', OUT / 'entry.o', cwd=OUT,
+         needs=[OUT / 'user.elf', OUT / 'vdso.so'])   # incbin
     # kernel objects from here on: higher-half image (KERNEL_VMA), with a stack-protector canary (hardening.c holds
     # __stack_chk_guard/__stack_chk_fail; -mstack-protector-guard=global reads the symbol, not %fs which ring 0 lacks).
     flags = [*flags, '-mcmodel=kernel', '-fstack-protector-strong', '-mstack-protector-guard=global']
-    run(zig, *flags, '-c', HERE / 'kernel.c', '-o', OUT / 'kernel.o')
-    run(zig, *flags, '-c', HERE / 'signal.c', '-o', OUT / 'signal.o')
-    run(zig, *flags, '-c', HERE / 'memory.c', '-o', OUT / 'memory.o')
-    run(zig, *flags, '-c', HERE / 'process.c', '-o', OUT / 'process.o')
-    run(zig, *flags, '-c', HERE / 'smp.c', '-o', OUT / 'smp.o')
-    run(zig, *flags, '-c', HERE / 'segments.c', '-o', OUT / 'segments.o')  # GDT/LDT/TLS, compatibility mode (WoW64)
-    run(zig, *flags, '-c', HERE / 'pid.c', '-o', OUT / 'pid.o')
-    run(zig, *flags, '-c', HERE / 'shmem.c', '-o', OUT / 'shmem.o')
-    run(zig, *flags, '-c', HERE / 'locks.c', '-o', OUT / 'locks.o')
-    run(zig, *flags, '-c', HERE / 'inode.c', '-o', OUT / 'inode.o')
+    make(zig, *flags, '-c', HERE / 'kernel.c', '-o', OUT / 'kernel.o')
+    make(zig, *flags, '-c', HERE / 'signal.c', '-o', OUT / 'signal.o')
+    make(zig, *flags, '-c', HERE / 'memory.c', '-o', OUT / 'memory.o')
+    make(zig, *flags, '-c', HERE / 'process.c', '-o', OUT / 'process.o')
+    make(zig, *flags, '-c', HERE / 'smp.c', '-o', OUT / 'smp.o')
+    make(zig, *flags, '-c', HERE / 'segments.c', '-o', OUT / 'segments.o')  # GDT/LDT/TLS, compatibility mode (WoW64)
+    make(zig, *flags, '-c', HERE / 'pid.c', '-o', OUT / 'pid.o')
+    make(zig, *flags, '-c', HERE / 'shmem.c', '-o', OUT / 'shmem.o')
+    make(zig, *flags, '-c', HERE / 'locks.c', '-o', OUT / 'locks.o')
+    make(zig, *flags, '-c', HERE / 'inode.c', '-o', OUT / 'inode.o')
     for source in ('vfs', 'ext4', 'ext4_journal', 'ext4_dev'):  # root filesystem dispatch + ext4 driver + block seam
-        run(zig, *flags, '-Os', '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
-    run(zig, *flags, '-c', HERE / 'pipe.c', '-o', OUT / 'pipe.o')
-    run(zig, *flags, '-c', HERE / 'event.c', '-o', OUT / 'event.o')
-    run(zig, *flags, '-c', HERE / 'credentials.c', '-o', OUT / 'credentials.o')
-    run(zig, *flags, '-c', HERE / 'seccomp.c', '-o', OUT / 'seccomp.o')
-    run(zig, *flags, '-c', HERE / 'hardening.c', '-o', OUT / 'hardening.o')
-    run(zig, *flags, '-c', HERE / 'uaccess.c', '-o', OUT / 'uaccess.o')   # SMAP user copies (uaccess.h) + their fault fixups
-    run(nasm, '-f', 'elf64', HERE / 'uaccess.asm', '-o', OUT / 'uaccess_asm.o')
-    run(zig, *flags, '-c', HERE / 'umip.c', '-o', OUT / 'umip.o')
-    run(zig, *flags, '-c', HERE / 'lockdown.c', '-o', OUT / 'lockdown.o')   # kernel lockdown (kernel_lockdown_level for power2)
-    run(zig, *flags, '-fno-optimize-sibling-calls', '-c', HERE / 'kguard.c', '-o', OUT / 'kguard.o')   # kguard oops-containment test triggers
-    run(zig, *flags, '-c', HERE / 'namespaces.c', '-o', OUT / 'namespaces.o')  # net/IPC namespaces, setns
-    run(zig, *flags, '-c', HERE / 'proc.c', '-o', OUT / 'proc.o')
-    run(zig, *flags, '-c', HERE / 'device.c', '-o', OUT / 'device.o')
-    run(zig, *flags, '-c', HERE / 'input.c', '-o', OUT / 'input.o')
-    run(zig, *flags, *[f'-Dnative_nic_{name}=rtl8139_nic_{name}' for name in ('init', 'poll', 'irq', 'rx_pending', 'rx_mode')], '-c', HERE / 'rtl8139.c', '-o', OUT / 'rtl8139-native.o')
+        make(zig, *flags, '-Os', '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
+    make(zig, *flags, '-c', HERE / 'pipe.c', '-o', OUT / 'pipe.o')
+    make(zig, *flags, '-c', HERE / 'event.c', '-o', OUT / 'event.o')
+    make(zig, *flags, '-c', HERE / 'credentials.c', '-o', OUT / 'credentials.o')
+    make(zig, *flags, '-c', HERE / 'seccomp.c', '-o', OUT / 'seccomp.o')
+    make(zig, *flags, '-c', HERE / 'hardening.c', '-o', OUT / 'hardening.o')
+    make(zig, *flags, '-c', HERE / 'uaccess.c', '-o', OUT / 'uaccess.o')   # SMAP user copies (uaccess.h) + their fault fixups
+    make(nasm, '-f', 'elf64', HERE / 'uaccess.asm', '-o', OUT / 'uaccess_asm.o')
+    make(zig, *flags, '-c', HERE / 'umip.c', '-o', OUT / 'umip.o')
+    make(zig, *flags, '-c', HERE / 'lockdown.c', '-o', OUT / 'lockdown.o')   # kernel lockdown (kernel_lockdown_level for power2)
+    make(zig, *flags, '-fno-optimize-sibling-calls', '-c', HERE / 'kguard.c', '-o', OUT / 'kguard.o')   # kguard oops-containment test triggers
+    make(zig, *flags, '-c', HERE / 'namespaces.c', '-o', OUT / 'namespaces.o')  # net/IPC namespaces, setns
+    make(zig, *flags, '-c', HERE / 'proc.c', '-o', OUT / 'proc.o')
+    make(zig, *flags, '-c', HERE / 'device.c', '-o', OUT / 'device.o')
+    make(zig, *flags, '-c', HERE / 'input.c', '-o', OUT / 'input.o')
+    make(zig, *flags, *[f'-Dnative_nic_{name}=rtl8139_nic_{name}' for name in ('init', 'poll', 'irq', 'rx_pending', 'rx_mode')], '-c', HERE / 'rtl8139.c', '-o', OUT / 'rtl8139-native.o')
     usbnet = [OUT / (name + '.o') for name in ('pcidev', 'nic', 'e1000', 'xhci', 'usb', 'usbhub', 'usbhid', 'netdrv', 'rtl8169', 'hwinfo', 'pcifix', 'diag', 'diagfat', 'hwnode', 'usbclass', 'uaudio', 'uvc', 'xpad', 'v4l2', 'vcam', 'hwsysfs', 'evdev', 'uinput', 'gamepad', 'vpad', 'apic', 'bluetooth', 'bt_crypto', 'bt_alg', 'bt_mgmt', 'bt_l2cap', 'bt_smp', 'bt_rfcomm', 'mt7922fw', 'mt7922dma', 'mt7922mac', 'mt7922station', 'mt7922pci', 'btusb')]  # PCI helpers, NIC selection, Intel/Realtek NICs, USB
-    for obj in usbnet: run(zig, *flags, '-c', HERE / (obj.stem + '.c'), '-o', obj)
-    run(zig, *flags, '-c', HERE / 'sound.c', '-o', OUT / 'sound.o')
-    for source in ('virtio_gpu', 'drm', 'sysfs', 'kms', 'gpu_memory', 'gpu_queue', 'gpu_gsp', 'gpu_psp', 'gpu_discovery', 'gpu_firmware', 'gpu_pci'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
-    for source in ('pty', 'inotify', 'fsext', 'shmfs', 'procext', 'fifo'): run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
-    run(zig, *flags, '-c', HERE / 'network.c', '-o', OUT / 'network.o')
-    run(zig, *flags, '-c', HERE / 'dhcp64.c', '-o', OUT / 'dhcp64.o')  # DHCP client
-    run(zig, *flags, '-Wframe-larger-than=32768', '-c', HERE / 'inet.c', '-o', OUT / 'inet.o')
-    run(zig, *flags, '-Wframe-larger-than=32768', '-c', HERE / 'ipc.c', '-o', OUT / 'ipc.o')
+    for obj in usbnet: make(zig, *flags, '-c', HERE / (obj.stem + '.c'), '-o', obj)
+    make(zig, *flags, '-c', HERE / 'sound.c', '-o', OUT / 'sound.o')
+    for source in ('virtio_gpu', 'drm', 'sysfs', 'kms', 'gpu_memory', 'gpu_queue', 'gpu_gsp', 'gpu_psp', 'gpu_discovery', 'gpu_firmware', 'gpu_pci'): make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
+    for source in ('pty', 'inotify', 'fsext', 'shmfs', 'procext', 'fifo'): make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
+    make(zig, *flags, '-c', HERE / 'network.c', '-o', OUT / 'network.o')
+    make(zig, *flags, '-c', HERE / 'dhcp64.c', '-o', OUT / 'dhcp64.o')  # DHCP client
+    make(zig, *flags, '-Wframe-larger-than=32768', '-c', HERE / 'inet.c', '-o', OUT / 'inet.o')
+    make(zig, *flags, '-Wframe-larger-than=32768', '-c', HERE / 'ipc.c', '-o', OUT / 'ipc.o')
     drivers = [OUT / 'signal.o', OUT / 'memory.o', OUT / 'process.o', OUT / 'smp.o', OUT / 'segments.o', OUT / 'pid.o', OUT / 'shmem.o', OUT / 'locks.o', OUT / 'inode.o', OUT / 'pipe.o', OUT / 'event.o', OUT / 'credentials.o', OUT / 'seccomp.o', OUT / 'hardening.o', OUT / 'uaccess.o', OUT / 'uaccess_asm.o', OUT / 'umip.o', OUT / 'lockdown.o', OUT / 'kguard.o', OUT / 'namespaces.o', OUT / 'proc.o', OUT / 'device.o', OUT / 'input.o', OUT / 'ipc.o']
     drivers += [OUT / 'rtl8139-native.o', OUT / 'network.o', OUT / 'dhcp64.o', OUT / 'inet.o', OUT / 'sound.o', *usbnet]
     for source in ('ac97', 'hda'):  # PCM engines behind sound.c's ALSA layer (sound_hw.h)
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('boot_info', 'acpi', 'irq', 'platform_test'):  # platform: boot hand-off, ACPI, IOAPIC/MSI
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))
         drivers.append(OUT / (source + '.o'))
     # ACPI interpreter: uACPI 6.1.1 (MIT, uacpi/LICENSE, pinned in power-lock.json) built -Os, and the power-management layer
     # on it (power.h: acpi_os = uACPI kernel API, acpi_aml = namespace + ACPI devices, power = policy/sysfs, pm = sleep states).
     uacpi = ['-DUACPI_OVERRIDE_TYPES', '-DUACPI_OVERRIDE_LIBC', '-DUACPI_OVERRIDE_ARCH_HELPERS', '-DUACPI_SIZED_FREES',
              '-DUACPI_NATIVE_ALLOC_ZEROED', '-I', HERE / 'uacpi_port', '-I', HERE / 'uacpi/include']
     for source in sorted((HERE / 'uacpi/source').glob('*.c')):
-        run(zig, *flags, '-Os', *uacpi, '-c', source, '-o', OUT / ('uacpi_' + source.stem + '.o')); drivers.append(OUT / ('uacpi_' + source.stem + '.o'))
+        make(zig, *flags, '-Os', *uacpi, '-c', source, '-o', OUT / ('uacpi_' + source.stem + '.o')); drivers.append(OUT / ('uacpi_' + source.stem + '.o'))
     for source in ('acpi_os', 'acpi_aml', 'acpi_ec', 'power', 'pm', 'hibernate', 'cpufreq', 'tick'):  # tick: tickless idle
-        run(zig, *flags, *uacpi, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    run(nasm, '-f', 'elf64', HERE / 'pm_asm.asm', '-o', OUT / 'pm_asm.o'); drivers.append(OUT / 'pm_asm.o')  # S3 wake trampoline
+        make(zig, *flags, *uacpi, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+    make(nasm, '-f', 'elf64', HERE / 'pm_asm.asm', '-o', OUT / 'pm_asm.o'); drivers.append(OUT / 'pm_asm.o')  # S3 wake trampoline
     for source in ('blockdev', 'partition', 'ahci', 'nvme'):  # block layer + SATA/NVMe drivers
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     drivers += [OUT / 'virtio_gpu.o', OUT / 'drm.o', OUT / 'sysfs.o', OUT / 'kms.o', OUT / 'gpu_memory.o', OUT / 'gpu_queue.o', OUT / 'gpu_gsp.o', OUT / 'gpu_psp.o', OUT / 'gpu_discovery.o', OUT / 'gpu_firmware.o', OUT / 'gpu_pci.o']
     drivers += [OUT / 'pty.o', OUT / 'inotify.o', OUT / 'fsext.o', OUT / 'shmfs.o', OUT / 'procext.o', OUT / 'fifo.o']
     drivers += [OUT / 'vfs.o', OUT / 'ext4.o', OUT / 'ext4_journal.o', OUT / 'ext4_dev.o']
     # games round (play): filesystem type "ext4" beside the root = a second instance of ext4.c + ext4_journal.c (ext4_mount.c)
-    run(zig, *flags, '-Os', '-c', HERE / 'ext4_mount.c', '-o', OUT / 'ext4_mount.o'); drivers.append(OUT / 'ext4_mount.o')
-    run(zig, *flags, '-Os', '-c', HERE / 'write_room.c', '-o', OUT / 'write_room.o'); drivers.append(OUT / 'write_room.o')   # games round (play): ENOSPC at write(2) time
+    make(zig, *flags, '-Os', '-c', HERE / 'ext4_mount.c', '-o', OUT / 'ext4_mount.o'); drivers.append(OUT / 'ext4_mount.o')
+    make(zig, *flags, '-Os', '-c', HERE / 'write_room.c', '-o', OUT / 'write_room.o'); drivers.append(OUT / 'write_room.o')   # games round (play): ENOSPC at write(2) time
     for source in ('storage_alloc', 'scsi', 'usbstorage', 'blkdev_node', 'mount', 'fatfs', 'fsprobe', 'console_prompt', 'osinstall', 'loop', 'iso9660', 'exfat', 'fuse', 'keyring', 'aes', 'sha256', 'argon2', 'luks', 'cryptroot', 'crypttab', 'keymaps', 'lvm_boot', 'md', 'dm'):  # storage: SCSI disks over USB Bulk-Only/UAS
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    run(nasm, '-f', 'elf64', HERE / 'aes_ni.asm', '-o', OUT / 'aes_ni.o'); drivers.append(OUT / 'aes_ni.o')  # dm-crypt AES-NI
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+    make(nasm, '-f', 'elf64', HERE / 'aes_ni.asm', '-o', OUT / 'aes_ni.o'); drivers.append(OUT / 'aes_ni.o')  # dm-crypt AES-NI
     for source in ('swap', 'reclaim', 'blockio'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    run(zig, *flags, '-c', HERE / 'netlink.c', '-o', OUT / 'netlink.o')  # AF_NETLINK, SIOCGIF* ioctls, /proc/net (Wine nsiproxy)
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+    make(zig, *flags, '-c', HERE / 'netlink.c', '-o', OUT / 'netlink.o')  # AF_NETLINK, SIOCGIF* ioctls, /proc/net (Wine nsiproxy)
     drivers.append(OUT / 'netlink.o')
     for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211'):  # native network core (netdev.h)
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
-        run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    run(zig, *flags, '-c', HERE / 'seat.c', '-o', OUT / 'seat.o'); drivers.append(OUT / 'seat.o')  # the seat's console user (device access)
+        make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+    make(zig, *flags, '-c', HERE / 'seat.c', '-o', OUT / 'seat.o'); drivers.append(OUT / 'seat.o')  # the seat's console user (device access)
     for source in ('ata', 'fat32', 'string', 'rtc', 'pci', 'net', 'arp', 'ip', 'icmp', 'udp', 'tcp', 'firewall'):
         obj = OUT / (source + '.o')
-        run(zig, *flags, '-c', ROOT / 'kernel' / (source + '.c'), '-o', obj)
+        make(zig, *flags, '-c', ROOT / 'kernel' / (source + '.c'), '-o', obj)
         drivers.append(obj)
     link_objs = [OUT / 'entry.o', OUT / 'kernel.o', OUT / 'kernel_rust.o', *drivers]
     # Pass 1: link without the /proc/kallsyms table (kernel.c/procext.c reference it through weak symbols, so this
     # link resolves them to 0). gen-kallsyms then builds out/kallsyms.bin from this ELF's symbol table.
-    run(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
-        *link_objs, '-o', OUT / 'kernel.elf')
-    run(*host_tool('gen-kallsyms'), OUT / 'kernel.elf', OUT / 'kallsyms.bin')
-    run(nasm, '-f', 'elf64', HERE / 'kallsyms_blob.asm', '-o', OUT / 'kallsyms_blob.o', cwd=OUT)
+    make(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
+        *link_objs, '-o', OUT / 'kernel-pass1.elf')
+    make('@tool:gen-kallsyms', OUT / 'kernel-pass1.elf', OUT / 'kallsyms.bin', outputs=[OUT / 'kallsyms.bin'])
+    make(nasm, '-f', 'elf64', HERE / 'kallsyms_blob.asm', '-o', OUT / 'kallsyms_blob.o', cwd=OUT,
+         needs=[OUT / 'kallsyms.bin'])   # incbin
     # Pass 2 (final): link with the table in its .kallsyms section (after .data, so no text/rodata/data symbol moves).
     link_objs = [*link_objs, OUT / 'kallsyms_blob.o']
-    run(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
+    make(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
         *link_objs, '-o', OUT / 'kernel.elf')
-    (OUT / 'kernel.bin').write_bytes(flat_kernel((OUT / 'kernel.elf').read_bytes()))
     # KASLR (tests/test_x64_kaslr.py, uefi/kaslr.py): record the exact link so the kernel can be re-linked at a
     # different virtual base, and emit a reloc-bearing ELF with `ld.lld --emit-relocs` (zig cc drops the relocs).
     import json as _json
     (OUT / 'kernel-link.json').write_text(_json.dumps({
         'zig': str(zig), 'script': str(HERE / 'linker.ld'), 'objs': [str(o) for o in link_objs]}))
-    run(zig, 'ld.lld', '--emit-relocs', '-T', str(HERE / 'linker.ld'), '-e', 'start32', '--build-id=none',
+    make(zig, 'ld.lld', '--emit-relocs', '-T', str(HERE / 'linker.ld'), '-e', 'start32', '--build-id=none',
         '-static', '-o', OUT / 'kernel-relocs.elf', *link_objs)
+    # UEFI: BOOTX64.EFI (PE32+ EFI application) + GPT/ESP disk image + El Torito EFI entry in the ISO.
+    make(zig, 'cc', '-target', 'x86_64-uefi-msvc', '-std=c11', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
+        '-mno-stack-arg-probe', '-mno-red-zone', '-mno-sse', '-mno-mmx', '-msoft-float', '-nostdlib', '-g0',
+        '-Wall', '-Wextra', '-Werror', HERE / 'uefi/bootx64.c', '-o', OUT / 'BOOTX64.EFI')
+    jobs.run()
+    (OUT / 'kernel.bin').write_bytes(flat_kernel((OUT / 'kernel.elf').read_bytes()))
     boot = (OUT / 'boot.bin').read_bytes()
-    stage2 = (OUT / 'boot2.bin').read_bytes()
+    stage2 = (OUT / 'boot2-unpatched.bin').read_bytes()
     kernel = (OUT / 'kernel.bin').read_bytes()
     assert len(boot) == 512 and boot[-2:] == b'\x55\xaa'
     assert len(stage2) == 2048 and 0 < len(kernel) <= KERNEL_MAX, ('kernel.bin exceeds the 2.88 MB boot floppy', len(kernel))
@@ -630,19 +683,11 @@ def build():
     (OUT / 'boot2.bin').write_bytes(stage2)
     image = boot + stage2 + kernel
     (OUT / 'nexus64.img').write_bytes(image.ljust(FLOPPY_BYTES, b'\0'))   # 2.88 MB: 80 x 2 x 36 sectors
-    # UEFI: BOOTX64.EFI (PE32+ EFI application) + GPT/ESP disk image + El Torito EFI entry in the ISO.
-    run(zig, 'cc', '-target', 'x86_64-uefi-msvc', '-std=c11', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
-        '-mno-stack-arg-probe', '-mno-red-zone', '-mno-sse', '-mno-mmx', '-msoft-float', '-nostdlib', '-g0',
-        '-Wall', '-Wextra', '-Werror', HERE / 'uefi/bootx64.c', '-o', OUT / 'BOOTX64.EFI')
-    run(*host_tool('mkuefi'), OUT / 'BOOTX64.EFI', OUT / 'kernel.bin', OUT / 'nexus64-uefi.img',
-        '--efiboot', OUT / 'efiboot.img')
-    run(*host_tool('mkiso'), OUT / 'nexus64.img', OUT / 'nexus64.iso', OUT / 'efiboot.img')
+    make('@tool:mkuefi', OUT / 'BOOTX64.EFI', OUT / 'kernel.bin', OUT / 'nexus64-uefi.img',
+         '--efiboot', OUT / 'efiboot.img', outputs=[OUT / 'nexus64-uefi.img', OUT / 'efiboot.img'])
+    make('@tool:mkiso', OUT / 'nexus64.img', OUT / 'nexus64.iso', OUT / 'efiboot.img', outputs=[OUT / 'nexus64.iso'])
+    jobs.run()
     disk = OUT / 'apps64.img'
-    if not disk.exists():
-        with disk.open('xb') as image:
-            image.truncate(16 * 1024 * 1024)
-        run(*host_tool('fatput'), disk, 'mkdir', 'tmp')   # format the new volume
-        run(*host_tool('fatput'), disk, 'grow', '64')                     # grow before installing
     (OUT / 'truncated.elf').write_bytes((OUT / 'disk_user.elf').read_bytes()[:200])
     (OUT / 'native64.dat').write_bytes(bytes((i * 37 + 11) & 255 for i in range(10003)))
     install = [*host_tool('fatput'), disk,
@@ -681,10 +726,7 @@ def build():
     for library in runtime.LIBRARIES:
         install += ['put', OUT / 'runtime' / library, 'lib/x86_64-linux-gnu/' + library]
     install += ['put', OUT / 'runtime/ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2']
-    run(*install)
-    if disk.stat().st_size < 64 * 1024 * 1024:
-        run(*host_tool('fatput'), disk, 'grow', '64')
-    run(*host_tool('fatput'), disk, 'put', OUT / 'wow32_user.elf', 'bin/wow32',  # after growth: 16 MiB is full
+    install_late = [*host_tool('fatput'), disk, 'put', OUT / 'wow32_user.elf', 'bin/wow32',  # after growth: 16 MiB is full
         'put', OUT / 'memlayout_user.elf', 'bin/memlayout64', 'put', OUT / 'memlayout_exec.elf', 'bin/memlayout-exec64',
         'put', OUT / 'memlayout_low.elf', 'bin/memlayout-low64',
         'put', OUT / 'seccomp_user.elf', 'bin/seccomp64',  # seccomp conformance (tests/test_x64_seccomp.py)
@@ -696,13 +738,26 @@ def build():
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
         'put', OUT / 'kguard_user.elf', 'bin/kguard64',  # kguard oops containment (tests/test_x64_kguard.py)
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
-        'put', OUT / 'kptr_user.elf', 'bin/kptr64')  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+        'put', OUT / 'kptr_user.elf', 'bin/kptr64']  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
     # The same applications on an ext4 root volume (MBR type 0x83 at LBA 32768); posix64-root is set-user-ID root.
     spec = importlib.util.spec_from_file_location('nexus_fat2ext4', ROOT / 'userland/fat2ext4.py')
     fat2ext4 = importlib.util.module_from_spec(spec); spec.loader.exec_module(fat2ext4)
-    ext4_disk = OUT / 'apps64-ext4.img'; ext4_disk.unlink(missing_ok=True)
-    fat2ext4.convert(str(disk), str(ext4_disk))
-    volume = fat2ext4.ext4lib.Writer(str(ext4_disk)); volume.setattr('bin/posix64-root', mode=0o4755); volume.close()
+    ext4_disk, stamp = OUT / 'apps64-ext4.img', OUT / 'apps64.stamp'
+    state = lambda: disk_stamp((install, install_late), (disk, ext4_disk), fat2ext4)
+    if not (disk.exists() and ext4_disk.exists() and stamp.exists() and stamp.read_text() == state()):
+        stamp.unlink(missing_ok=True); ext4_disk.unlink(missing_ok=True)
+        if not disk.exists():
+            with disk.open('xb') as image:
+                image.truncate(16 * 1024 * 1024)
+            run(*host_tool('fatput'), disk, 'mkdir', 'tmp')   # format the new volume
+            run(*host_tool('fatput'), disk, 'grow', '64')                     # grow before installing
+        run(*install)
+        if disk.stat().st_size < 64 * 1024 * 1024:
+            run(*host_tool('fatput'), disk, 'grow', '64')
+        run(*install_late)
+        fat2ext4.convert(str(disk), str(ext4_disk))
+        volume = fat2ext4.ext4lib.Writer(str(ext4_disk)); volume.setattr('bin/posix64-root', mode=0o4755); volume.close()
+        stamp.write_text(state())
     print(f'BUILD64 PASS: {len(kernel)} bytes; {OUT / "nexus64.img"}', flush=True)
 
 
