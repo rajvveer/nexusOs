@@ -86,6 +86,8 @@ struct user_segments* task_segments(void);             /* process.c: the running
 void segments_selftest(void);
 void smp_init(void);
 bool kernel_lock_held(void);
+bool task_kernel_thread(void (*entry)(void), const char* name);   /* process.c: starts without the big lock */
+void task_kernel_sleep(void* channel, uint64_t deadline);           /* such a thread, not holding it, waits */
 void kernel_lock_acquire(void);
 void kernel_lock_release(void);
 void smp_send_ipi(unsigned cpu, unsigned vector);
@@ -316,7 +318,9 @@ void memory_file_writeprotect_range(struct memory_file* file, uint64_t first, ui
 uint64_t memory_file_dirty_total(void);
 uint64_t memory_file_dirty_files(void);
 int memory_file_writeback(bool all, uint64_t min_age_ns, uint64_t budget_bytes);
+int memory_file_writeback_slice(bool all, uint64_t min_age_ns, uint64_t budget_bytes, uint64_t slice_ns);
 void native_writeback_poll(bool idle);
+bool native_writeback_active(void);   /* the flush thread has work: tasks may not be all gone for shutdown yet */
 void memory_file_refresh_views(struct memory_file* file);
 void native_gc_poll(void);
 bool ipc_rights_inflight(void);
@@ -876,6 +880,8 @@ struct terminal;
 #define DEVICE_TTY 0x10001U    /* /dev/tty: the caller's controlling terminal */
 #define DEVICE_PTS 0x10100U    /* /dev/pts/N = DEVICE_PTS + N */
 int pty_lookup(const char* name);
+bool pty_operations(const struct object_operations* operations);   /* a terminal side (blockio.c: I/O-free) */
+bool device_io_free(unsigned device); bool device_ioctl_io_free(unsigned device, uint32_t command);   /* device.c, for blockio.c */
 void pty_device_stat(unsigned device, struct linux_stat* stat);
 int pty_directory(uint64_t position, struct directory_item* item);
 int pty_open_device(unsigned device, uint64_t flags);
@@ -1032,6 +1038,7 @@ void posix_timers_expire(uint64_t now);                      /* process.c trap64
 void posix_timers_exit(uint32_t pid);
 void posix_timers_exec(uint32_t pid);
 void posix_clock_was_set(void);                              /* timekeeping.c: CLOCK_REALTIME stepped / resume */
+bool posix_timer_operations(const struct object_operations* operations);   /* a timerfd (blockio.c: I/O-free) */
 int64_t posix_timer_call(struct registers* r);               /* timer_create .. timer_delete, timerfd_* */
 int64_t posix_itimer_cpu(uint64_t call, uint64_t which, uint64_t value, uint64_t old);   /* ITIMER_VIRTUAL/PROF */
 bool posix_cpu_clock(int32_t clock, uint64_t* value);        /* clock ids < 0: CPU clocks of threads/processes */

@@ -14,7 +14,11 @@
  * outside the I/O-free set (syscall_io_free), resuming from a generic sleep (task_wait_channel), page faults that may
  * read a file or swap, reclaim and kswapd, the block layer's own entry points -- and contexts without a task (the
  * BSP's scheduler loop: reaping, write-back, descriptor collection) skip such work until the owner is done.
- * I/O-free calls (process/time/signal/futex/scheduling queries, pipes, sockets, eventfd, poll/epoll, anonymous
+ * The owner's next system call usually comes before a waiter it woke has run (a package manager reading and writing in
+ * a loop), so without an order one busy task could keep the disk for a long time. The task that owned the path last
+ * therefore lets those who wait go first: once, for at most GIVE_WAY_NS.
+ * I/O-free calls (process/time/signal/futex/scheduling queries, pipes, sockets, eventfd, poll/epoll, terminals, input
+ * devices, timer descriptors, presenting a frame through KMS, anonymous
  * page faults) run concurrently with the sleeping owner. Request and queue state of every controller is touched only
  * by the owner and by the storage interrupt handlers, both under the big lock. */
 #include "native.h"
@@ -26,11 +30,15 @@
 void kernel_io_sleep(void* channel, uint64_t deadline);   /* kernel.c: uninterruptible, the kernel globals kept */
 unsigned spin_held_count(void);                           /* smp.c */
 bool fd_io_free(uint64_t fd);                                         /* kernel.c: pipe, socket, eventfd, epoll, ... */
+bool fd_ioctl_io_free(uint64_t fd, uint32_t command);                 /* kernel.c: a display update */
 
 static void* volatile owner;          /* cpu_self()->task of the I/O sequence in progress, NULL: none */
 static volatile bool owner_sleeping;  /* the owner sleeps in a disk wait (its big-lock release keeps the role) */
-static int completion_channel, barrier_channel;
+static int completion_channel, barrier_channel, turn_channel;
 static uint64_t sleeps, barrier_waits, skipped;
+#define GIVE_WAY_NS 500000ULL
+static void* volatile previous;       /* the task that owned the path last, while it has not given way since */
+static volatile unsigned waiting;     /* tasks inside block_io_barrier's wait */
 /* Page faults (code page-in, mapped files, swap-in) wait the first millisecond of a request the old way (no switch, no
  * wake-up latency): a latency-sensitive task (an audio player resuming playback) must not pay a sleep per read
  * (test_x64_hda pause/resume). Requests made by system calls (read, write, fsync, write-back) sleep at once, which is
@@ -54,10 +62,25 @@ static inline void* self(void) { return cpu_self()->task; }
  * is switched out); any other spinlock would make CPUs spin, interrupts off, through the whole disk wait. */
 static bool may_sleep(void) { return self() && kernel_lock_held() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u); }
 bool block_io_busy(void) { void* o = owner; return o && o != self(); }
+static bool gives_way(void) { return waiting && !owner && previous == self(); }
+bool block_io_blocked(void) { return block_io_busy() || gives_way(); }
 bool block_io_owner_self(void) { void* o = owner; return o && o == self(); }
 void block_io_barrier(void) {
     if (!may_sleep()) return;   /* callers holding other locks did their barrier before taking them (space_access) */
-    while (block_io_busy()) { barrier_waits++; kernel_io_sleep(&barrier_channel, native_clock_ns() + 1000000ULL); }
+    if (gives_way()) { previous = NULL; kernel_io_sleep(&turn_channel, native_clock_ns() + GIVE_WAY_NS); }
+    if (!block_io_busy()) return;
+    waiting++;
+    do { barrier_waits++; kernel_io_sleep(&barrier_channel, native_clock_ns() + 1000000ULL); } while (block_io_busy());
+    if (!--waiting) task_wake_channel(&turn_channel);
+}
+/* A long operation (sync, write-back) is at a point where the filesystem and the page cache are consistent and no
+ * pointer into them is kept: end this task's I/O sequence and let those who wait for the lock or the disk go first. */
+void block_io_breathe(void) {
+    if (!may_sleep()) return;
+    kernel_lock_release();
+    for (unsigned i = 0; i < 64; i++) __asm__ volatile("sti; pause; cli" ::: "memory");   /* a CPU spinning for the lock sees it free */
+    kernel_lock_acquire();
+    block_io_barrier();
 }
 /* One step of a completion wait in task context: sleep until a storage interrupt or the next tick. False: the caller
  * must wait the old way (no task, the big lock not held, or the switch is off). */
@@ -76,7 +99,7 @@ bool block_io_sleep(void) {
 void block_io_completed(void) { task_wake_channel(&completion_channel); }   /* storage interrupt handlers */
 /* kernel_lock_release: a big-lock release outside a disk wait ends the owner's I/O sequence. */
 void block_io_unlocking(void) {
-    if (owner && owner == self() && !owner_sleeping) { owner = NULL; task_wake_channel(&barrier_channel); }
+    if (owner && owner == self() && !owner_sleeping) { previous = owner; owner = NULL; task_wake_channel(&barrier_channel); }
 }
 /* Contexts without a task (BSP loop polls) must not start filesystem or block work while an owner sleeps. */
 bool block_io_defer(void) { if (!block_io_busy()) return false; skipped++; return true; }
@@ -93,12 +116,16 @@ bool syscall_io_free(const struct registers* r) {
     case 186: case 200: case 201: case 202: case 203: case 204: case 218: case 228: case 229: case 230: case 234: case 273:
     case 274: case 302: case 309: case 318:
         return true;   /* signals, ids, time, sleeps, scheduling, futex, limits, uname/sysinfo, getrandom, arch_prctl */
+    case 61: return true;             /* wait4: what an ended child still held is released by the boot CPU, not here */
+    case 247: return r->rdi != 3;     /* waitid, as wait4 (P_PIDFD looks a descriptor up: not needed here) */
     case 7: case 23: case 213: case 232: case 233: case 270: case 271: case 281: case 284: case 290: case 291:
         return true;   /* poll/select/epoll/eventfd: readiness only (regular files are always ready) */
     case 41: case 44: case 45: case 46: case 47: case 48: case 51: case 52: case 53: case 54: case 55: case 299: case 307:
         return true;   /* sockets without names (Unix-domain bind/connect resolve paths: not here) */
     case 0: case 1: case 19: case 20:
-        return fd_io_free(r->rdi);   /* read/write/readv/writev on a pipe, socket, eventfd, ... */
+    case 286: case 287:
+        return fd_io_free(r->rdi);   /* read/write/readv/writev on a pipe, socket, eventfd, ...; timerfd_settime/gettime */
+    case 16: return fd_ioctl_io_free(r->rdi, (uint32_t)r->rsi);
     default:
         return false;
     }

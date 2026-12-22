@@ -404,7 +404,9 @@ int memory_file_sync(struct memory_file* file, uint64_t begin, uint64_t end) {
 /* Flush dirty caches older than min_age (all: every dirty cache, unbudgeted, retrying errors).
  * Caches no longer referenced by any descriptor or mapping are released once clean.
  * Returns how many dirty caches remain unwritten. */
-int memory_file_writeback(bool all, uint64_t min_age_ns, uint64_t budget) {
+int memory_file_writeback(bool all, uint64_t min_age_ns, uint64_t budget) { return memory_file_writeback_slice(all, min_age_ns, budget, 0); }
+/* slice_ns: start no further file once that much time passed (0: no limit); what is left counts as unwritten. */
+int memory_file_writeback_slice(bool all, uint64_t min_age_ns, uint64_t budget, uint64_t slice_ns) {
     uint64_t now = native_clock_ns(), spent = 0; int pending = 0;
     if (all) budget = ~0ULL;
     kstat.flush_passes++;
@@ -413,6 +415,7 @@ int memory_file_writeback(bool all, uint64_t min_age_ns, uint64_t budget) {
         struct memory_file* f = *link;
         bool dirty = f->metadata_dirty || f->dirty_pages;
         if (dirty && !f->disk.detached && (all || (!f->io_error && now - f->dirty_since >= min_age_ns))) {
+            if (spent && slice_ns && native_clock_ns() - now >= slice_ns) budget = spent;
             if (spent < budget) {
                 uint64_t wrote = 0; bool complete = true;
                 int error = sync_file(f, 0, ~0ULL, budget - spent, &wrote, &complete);

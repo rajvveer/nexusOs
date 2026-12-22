@@ -503,7 +503,7 @@ void power_orderly(bool reboot, const char* reason) {
     orderly_signal(15, false);
 }
 static void orderly_step(void) {
-    if (!orderly_stage) return;
+    if (!orderly_stage || block_io_defer()) return;   /* it writes files back: not inside another task's disk wait */
     uint64_t elapsed = native_clock_ns() - orderly_at;
     bool urgent = thermal_shutdown_started;      /* thermal: Linux's emergency power-off delay is short */
     if (orderly_stage == 1 && (orderly_only_init() || elapsed > (urgent ? 3000000000ULL : 10000000000ULL))) {

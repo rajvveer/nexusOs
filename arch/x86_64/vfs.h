@@ -87,6 +87,7 @@ int      vfs_flush_devices(void);                       /* FAT32 root: flush the
 int      disk_sync(void);                               /* fsync/syncfs: journal commit + device flush */
 void     disk_writeback_complete(bool all, bool wrote);
 void     disk_commit_poll(void);
+uint64_t disk_commit_next_event(uint64_t now);      /* when it has work: the periodic commit or checkpoint (~0: none) */
 void     disk_shutdown(void);                           /* clean unmount before power-off */
 void     disk_test_poweroff_after(unsigned commits);    /* crash tests: stop after the Nth durable journal commit */
 struct linux_stat;
@@ -138,6 +139,7 @@ void     mnt_write_privs(fat32_file_t* file);
 int      mnt_sync(void);
 void     mnt_writeback_complete(bool all, bool wrote);
 void     mnt_commit_poll(void);
+uint64_t mnt_commit_next_event(uint64_t now);
 void     mnt_shutdown(void);
 bool     mnt_stat(const fat32_file_t* file, struct memory_file* cache, struct linux_stat* st);
 int      mnt_seek_data(fat32_file_t* file, struct memory_file* cache, uint64_t offset, bool hole, uint64_t* result);
@@ -197,6 +199,7 @@ int      mnt_vfs_fchmod(void* description, uint64_t mode);
 #define disk_sync mnt_sync
 #define disk_writeback_complete mnt_writeback_complete
 #define disk_commit_poll mnt_commit_poll
+#define disk_commit_next_event mnt_commit_next_event
 #define disk_shutdown mnt_shutdown
 #define disk_stat mnt_stat
 #define disk_seek_data mnt_seek_data

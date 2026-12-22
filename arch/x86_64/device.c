@@ -20,6 +20,13 @@ static bool sound_device(unsigned device) { return device == SOUND_CONTROL || de
 static unsigned sound_node(unsigned device) { return device == SOUND_CAPTURE ? 2 : device - SOUND_CONTROL; }   /* sound.c: 0 control, 1 playback, 2 capture */
 static bool binder_node(unsigned device) { return device >= BINDER && device <= VNDBINDER; }
 static bool drm_device(unsigned device) { return device >= DRI_CARD && device <= SYNC_FILE; }
+/* blockio.c: reads and writes of these never reach a filesystem or a disk, so they need not wait for one. */
+bool device_io_free(unsigned device) { return input_device(device) || device == DRI_CARD; }
+/* DIRTYFB, PAGE_FLIP and the cursor: a compositor shows its frame whatever the disk does. */
+bool device_ioctl_io_free(unsigned device, uint32_t command) {
+    uint32_t nr = command & 0xFF;
+    return device == DRI_CARD && (command >> 8 & 0xFF) == 'd' && (nr == 0xB1 || nr == 0xB0 || nr == 0xA3 || nr == 0xBB);
+}
 int device_index(unsigned node) { return DRI_CARD + (int)node; }
 int device_node(unsigned device) { return drm_device(device) ? (int)(device - DRI_CARD) : -1; }
 static bool directory(unsigned device) { return device == DIRECTORY || device == INPUT_DIRECTORY || device == SOUND_DIRECTORY || device == DRI_DIRECTORY || device == PTS_DIRECTORY || device == SHM_DIRECTORY || device == NET_DIRECTORY; }

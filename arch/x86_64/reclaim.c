@@ -19,7 +19,6 @@
 
 #define PAGE 4096ULL
 #define MS 1000000ULL
-bool task_kernel_thread(void (*entry)(void), const char* name);   /* process.c */
 void task_kernel_sleep(void* channel, uint64_t deadline);
 int task_oom_kill(uint32_t pid);
 bool task_process_alive(uint32_t pid);

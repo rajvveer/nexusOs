@@ -424,6 +424,7 @@ static unsigned timerfd_fdinfo(void* object, char* out, unsigned capacity) {
                 t->clock, t->ticks, t->settime_flags, (uint64_t)v[2], (uint64_t)v[3], (uint64_t)v[0], (uint64_t)v[1]);
 }
 static const struct object_operations timerfd_operations = {timerfd_io, timerfd_ioctl, timerfd_ready, timerfd_source, timerfd_release, anon_stat};
+bool posix_timer_operations(const struct object_operations* operations) { return operations == &timerfd_operations; }
 unsigned timerfd_fdinfo_text(struct open_file* description, char* out, unsigned capacity) {   /* kernel.c fd_information_text */
     void* object = fd_object(description, &timerfd_operations); return object ? timerfd_fdinfo(object, out, capacity) : 0;
 }
