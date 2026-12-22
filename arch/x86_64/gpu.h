@@ -11,6 +11,7 @@ struct gpu_command {
     void* response; uint32_t response_bytes;       /* filled only when wait is set */
     bool fence;                                    /* VIRTIO_GPU_FLAG_FENCE with the next fence id */
     bool wait;                                     /* block until the device answered */
+    bool cursor;                                   /* on the cursor queue (UPDATE_CURSOR, MOVE_CURSOR): the device answers without a response */
     uint64_t fence_id;                             /* out: fence id assigned to a fenced command */
     uint32_t response_type;                        /* out (wait): VIRTIO_GPU_RESP_* */
 };

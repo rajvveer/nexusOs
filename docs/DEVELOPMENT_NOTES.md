@@ -277,6 +277,15 @@ proven on own Windows test programs (`tests/wine/wi*.c`: GDI/console only, built
   early and on average 0.5 ms late: QEMU's own local APIC (`kernel-irqchip=off`) delivers timer interrupts 0.6 ms late
   on average on a Windows host. The hypervisor's APIC (`kernel-irqchip=on`) is 0.01 ms late, a 1 ms wait takes 1.04 ms
   (median). It is the default since 2026-12-22; `set NEXUS_WHPX_APIC=0` before `build.py desktop` goes back.
+- **Smoothness at the monitor's rate** (2026-12-22): the launcher reads the primary monitor's refresh rate and passes it on
+  (`nexus.refresh=240`; `set NEXUS_REFRESH=60` before `build.py desktop` goes back). The kernel then lists every mode at
+  that rate first (kms.c), Aurora paints on a timerfd at the rate of the mode in use. With `nexus.cursor=host` Aurora hands its
+  cursor to virtio-gpu's cursor queue and QEMU's window shows it as the host's own: moving the mouse needs no frame. A
+  program with the pointer locked or confined, the magnifier, a colour filter or a second display get the drawn arrow
+  as before. `launcher_input.PointerMotion` sends the pointer's position at the monitor's rate over a local socket
+  (QEMU 9.1's window looks for input every 10 ms). Measured, 240 Hz, window drag: 240 frames/s, largest gap 7 ms; with
+  a copy/tar/sync loop on the disk 237/s, p99 7.4 ms, largest gap 10 ms (before: 136/s, 99.5 ms, 236 ms); with six busy
+  loops on top 230/s, 11 ms. Chrome's own animations stay at 60: Aurora has no wp_presentation yet.
 - **Tests** (a prepared disk is only read: files and guest writes go into a qcow2 overlay): `tests/test_wine_io.py`
   (`--suite sound,time,ktime,latency`: captured audio fitted with every expected sine, 3D left/right, four processes,
   busy CPUs; timers; latency from the API call to QEMU's audio output by wall clock), `tests/test_wine_io_input.py`
@@ -2015,14 +2024,19 @@ Hibernation is not part of this (power agent).
   - The sleeping task is the *I/O owner* until its next non-I/O lock release.
   - Other tasks wait in `block_io_barrier`:
     - at system call entry, except the `syscall_io_free` set: signals, ids, time, futex, scheduling, poll/epoll,
-      eventfd, socket and pipe I/O;
+      eventfd, socket and pipe I/O, wait4/waitid, timerfds, terminals, input devices, KMS frame and cursor updates;
     - on resume from a sleep (a page fault clears the per-task io_free flag);
     - in file and swap faults, reclaim, kswapd, `space_access`, and the block layer.
   - Page faults (code page-in, mapped files, swap-in) wait the first millisecond of a request the old way
     (`SPIN_FIRST_NS`, `block_io_fault`). Sleeping on every short page-in read broke test_x64_hda's pause/resume timing
     (2 of 2 runs). Requests from system calls and write-back sleep at once, which is what lets other CPUs run beside
     heavy I/O.
-  - Task-less BSP work (write-back, gc, reaping) is deferred.
+  - Task-less BSP work (gc, reaping) is deferred. Write-back and journal commits left that loop on 2026-12-22: the
+    kernel thread `flush` does them (kernel.c `flush_main`; the boot CPU's loop only decides when), because a wait
+    without a task holds the big lock - up to 67 ms, with every CPU's system calls and timer interrupts behind it. It
+    writes in pieces (128 KiB, no further file after 1.5 ms) and lets waiting tasks go between them
+    (`block_io_breathe`); sync(2) and syncfs(2) do the same before their last, complete pass.
+  - The task that owned the disk path last gives way once (at most 0.5 ms) to tasks that wait for it.
   - The owner takes the BKL first when it wakes (`lock_urgent`).
   - A disk wait sleeps only with no spinlock other than its own vm_lock. `blockio.spin` restores the old behaviour.
 

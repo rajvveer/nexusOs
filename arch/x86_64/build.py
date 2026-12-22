@@ -909,11 +909,17 @@ if __name__ == '__main__':
             while True:
                 # the VM's monitor for the pointer switch: a named pipe with a new random name per start, never a TCP port
                 pointer_pipe = pointer_input.pipe_name() if pointer_input else None
-                vm = subprocess.Popen([str(value) for value in (command + pointer_input.launch_arguments(pointer_pipe) if pointer_input else command)],
+                # the pointer's position at the monitor's rate (launcher_input.PointerMotion); QEMU's Venus build reads its window's input every millisecond itself
+                motion_channel = pointer_input.MotionChannel() if pointer_input and not vulkan else None
+                motion_arguments = motion_channel.arguments() if motion_channel else []
+                vm = subprocess.Popen([str(value) for value in (command + pointer_input.launch_arguments(pointer_pipe) + motion_arguments if pointer_input else command)],
                                       cwd=ROOT, startupinfo=hidden_startup() if tablet else None, **({'env': qemu_environment} if qemu_environment else {}))
                 unthrottle(vm.pid)
                 pointer_switch = pointer_input.PointerSwitch(OUT / 'desktop-serial.log', pointer_input.PipeChannel(pointer_pipe), alive=lambda vm=vm: vm.poll() is None,
                                                              log=pointer_log) if pointer_input else None
+                pointer_motion = pointer_input.PointerMotion(motion_channel, pointer_input.monitor_refresh(), surface=lambda switch=pointer_switch: switch.layouts[-1] if switch.layouts else None,
+                                                             paused=lambda switch=pointer_switch: switch.locked, alive=lambda vm=vm: vm.poll() is None,
+                                                             pointer=lambda vm=vm: pointer_input.HostPointer(vm.pid), log=pointer_log) if motion_arguments else None
                 try:
                     if pointer_switch:
                         pointer_switch.start()
@@ -921,10 +927,13 @@ if __name__ == '__main__':
                             print('[pointer] no connection to the VM\'s monitor pipe: starting again without the mouse capture switch', flush=True)
                             vm.kill(); vm.wait(); pointer_input = None
                             continue
+                    if pointer_motion: pointer_motion.start()
                     if tablet:   # the Venus QEMU needs about 9 s (more on a busy host) before the kernel runs: it gets a longer wait
                         reveal_window(vm, OUT / 'desktop-serial.log', timeout=60.0 if vulkan else 15.0)
                     returncode = vm.wait()
                 finally:
+                    if pointer_motion: pointer_motion.stop()
+                    elif motion_channel: motion_channel.close()
                     if pointer_switch: pointer_switch.stop()        # a VM that still runs gets its seamless tablet back
                 if returncode not in (0, 33): raise SystemExit(returncode)
                 if not (upgrades and upgrades.launcher_step(disk)): break   # asked for in this session: done, start the result

@@ -246,10 +246,30 @@ int main(void) {
     struct drm_mode_obj_get_properties noobj = {.obj_id = 4242, .obj_type = DRM_MODE_OBJECT_CONNECTOR}; CHECK(fails(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &noobj) == ENOENT, "unknown object");
     struct drm_mode_card_res badres = {.count_crtcs = 4, .crtc_id_ptr = 16}; CHECK(fails(fd, DRM_IOCTL_MODE_GETRESOURCES, &badres) == EFAULT, "resource ids at a bad address");
     struct drm_set_client_cap atomic = {.capability = DRM_CLIENT_CAP_ATOMIC, .value = 1}; CHECK(fails(fd, DRM_IOCTL_SET_CLIENT_CAP, &atomic) == EOPNOTSUPP, "no atomic modesetting");
-    struct drm_mode_cursor cursor = {.flags = DRM_MODE_CURSOR_BO, .crtc_id = crtcs[0]}; CHECK(fails(fd, DRM_IOCTL_MODE_CURSOR, &cursor) == ENXIO, "no cursor plane");
+    struct drm_mode_cursor cursor = {.crtc_id = crtcs[0]}; CHECK(fails(fd, DRM_IOCTL_MODE_CURSOR, &cursor) == EINVAL, "CURSOR without flags");
+    cursor.flags = DRM_MODE_CURSOR_BO; cursor.crtc_id = 4242; CHECK(fails(fd, DRM_IOCTL_MODE_CURSOR, &cursor) == ENOENT, "CURSOR on an unknown CRTC");
+    cursor.crtc_id = crtcs[0]; cursor.width = cursor.height = 64; cursor.handle = 0x01000000 + 250; CHECK(fails(fd, DRM_IOCTL_MODE_CURSOR, &cursor) == ENOENT, "CURSOR with a free handle");
     union drm_wait_vblank vblank = {.request = {.type = _DRM_VBLANK_RELATIVE, .sequence = 1}}; CHECK(fails(fd, DRM_IOCTL_WAIT_VBLANK, &vblank) == EOPNOTSUPP, "no vblank waits");
     struct drm_gem_close close_bad = {.handle = 0x01000000 + 251}; CHECK(fails(fd, DRM_IOCTL_GEM_CLOSE, &close_bad) == EINVAL, "GEM_CLOSE of a free dumb handle");
     pass("hostile KMS arguments");
+
+    /* cursor: a 64x64 ARGB dumb buffer; it stays the host's image after its handle is closed */
+    struct drm_mode_create_dumb sprite = {.width = 64, .height = 64, .bpp = 32}, wide = {.width = 128, .height = 128, .bpp = 32};
+    CHECK(!io(fd, DRM_IOCTL_MODE_CREATE_DUMB, &sprite) && !io(fd, DRM_IOCTL_MODE_CREATE_DUMB, &wide), "cursor buffers");
+    struct drm_mode_map_dumb sprite_map = {.handle = sprite.handle}; CHECK(!io(fd, DRM_IOCTL_MODE_MAP_DUMB, &sprite_map), "map the cursor buffer");
+    uint32_t* image = mmap(NULL, sprite.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)sprite_map.offset); CHECK(image != MAP_FAILED, "mmap the cursor buffer");
+    for (unsigned n = 0; n < 64 * 64; n++) image[n] = n % 64 <= n / 64 ? 0xFFFF8000U : 0;
+    struct drm_mode_cursor2 set = {.flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = crtcs[0], .x = 100, .y = 80, .width = 128, .height = 128, .handle = wide.handle};
+    CHECK(fails(fd, DRM_IOCTL_MODE_CURSOR2, &set) == EINVAL, "only 64x64 cursors");
+    set.width = set.height = 64; CHECK(fails(fd, DRM_IOCTL_MODE_CURSOR2, &set) == EINVAL, "a buffer with another stride refused");
+    set.handle = sprite.handle; set.hot_x = 64; CHECK(fails(fd, DRM_IOCTL_MODE_CURSOR2, &set) == EINVAL, "hot spot outside the image");
+    set.hot_x = 3; set.hot_y = 2; CHECK(!io(fd, DRM_IOCTL_MODE_CURSOR2, &set), "CURSOR2");
+    for (int n = 0; n < 300; n++) { struct drm_mode_cursor move = {.flags = DRM_MODE_CURSOR_MOVE, .crtc_id = crtcs[0], .x = n, .y = n}; CHECK(!io(fd, DRM_IOCTL_MODE_CURSOR, &move), "move the cursor"); }
+    image[0] = 0xFF00FF00U; CHECK(!io(fd, DRM_IOCTL_MODE_CURSOR2, &set), "the same buffer with a new image");
+    struct drm_mode_destroy_dumb gone = {.handle = sprite.handle}; CHECK(!io(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &gone), "destroy the shown cursor's handle");
+    struct drm_mode_cursor hide = {.flags = DRM_MODE_CURSOR_BO, .crtc_id = crtcs[0]}; CHECK(!io(fd, DRM_IOCTL_MODE_CURSOR, &hide) && !io(fd, DRM_IOCTL_MODE_CURSOR, &hide), "hide the cursor (twice)");
+    gone.handle = wide.handle; CHECK(!io(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &gone) && !munmap(image, sprite.size), "cursor buffers released");
+    pass("KMS cursor");
 
     /* universal planes */
     struct drm_set_client_cap universal = {.capability = DRM_CLIENT_CAP_UNIVERSAL_PLANES, .value = 1};

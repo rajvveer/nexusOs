@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -142,6 +143,7 @@ static struct aurora_output* painting; static struct popup_box output_cursor[AUR
 #define SHELL_Y(value) ((int)((value) - aurora_output_primary()->y))
 static void shell_canvas(void) { struct aurora_output* p = aurora_output_primary(); if (p->canvas) aurora_canvas_scaled(p->canvas, p->mode_w, p->mode_h, p->scale120); else aurora_canvas(NULL, 0, 0); }
 /* dirty: a paint pass is pending (scene diff + damage); cursor_dirty: only the sprite moved. */
+static unsigned cursor_image_serial;   /* a cursor surface got new contents */
 static int pointer_x, pointer_y; static bool dirty = true, cursor_dirty = true, key_dropped, mouse_dropped;
 static int cursor_x, cursor_y; static bool cursor_shown;
 /* Client cursors (wl_pointer.set_cursor): the endpoint whose cursor is in effect while its client has pointer focus,
@@ -171,10 +173,10 @@ static bool sticky_key(unsigned key,int value);
 #define SHELL_ALL ((1U<<SHELL_COUNT)-1)
 static unsigned shell_dirty = SHELL_ALL;
 static struct popup_box shell_shown[SHELL_COUNT]; static bool shell_was[SHELL_COUNT];
-#define FRAME_NS 16666667ULL
+static uint64_t frame_ns = 16666667ULL;   /* one frame at the display's refresh rate (aurora_outputs_frame_ns) */
 static uint64_t nanoseconds(void);
-static uint64_t last_paint_ns;   /* the frame slot of the last paint: slots are FRAME_NS apart while frames follow each other (frame_painted) */
-/* Learned oversleep of timed waits. Guest timeouts end on host timer ticks (about 15.6 ms on a
+static uint64_t last_paint_ns;   /* the frame slot of the last paint: slots are frame_ns apart while frames follow each other (frame_painted) */
+/* Learned oversleep of the frame timer. Guest timeouts end on host timer ticks (up to 15.6 ms on a
  * default Windows host), so a frame may start up to this much early instead of a whole tick late. */
 static uint64_t wake_slack_ns = 2000000;
 /* Input boost: for 60 ms after a key, button or wheel event, commits from the client that received it
@@ -182,15 +184,15 @@ static uint64_t wake_slack_ns = 2000000;
  * delayed behind an animation's frame slot. */
 static struct wl_client* boost_client; static uint64_t boost_until; static bool paint_asap;
 static void input_boost(struct surface* target) { if (target && target->resource) { boost_client = wl_resource_get_client(target->resource); boost_until = nanoseconds() + 60000000ULL; } }
-static uint64_t frame_due(void) { return last_paint_ns + FRAME_NS - (wake_slack_ns < FRAME_NS / 2 ? wake_slack_ns : FRAME_NS / 2); }
+static uint64_t frame_due(void) { return last_paint_ns + frame_ns - (wake_slack_ns < frame_ns / 2 ? wake_slack_ns : frame_ns / 2); }
 /* A frame was painted (or frame callbacks sent) at `now`. While one frame follows the other, the next slot is a whole
  * frame after this one's slot, not after the moment this paint happened to end: measured from `now`, every frame was
  * late by its own cost plus the wake-up's rounding, and a program waiting for the display (swap interval 1) ran at 52
  * to 56 frames a second instead of 60 (games round, gfx). A paint outside its slot - the first after a pause, an input
  * boost's immediate paint, one that took longer than a frame - starts a new phase. */
 static void frame_painted(uint64_t now) {
-    uint64_t slot = last_paint_ns + FRAME_NS;
-    last_paint_ns = now + FRAME_NS / 2 >= slot && now < slot + FRAME_NS ? slot : now;
+    uint64_t slot = last_paint_ns + frame_ns;
+    last_paint_ns = now + frame_ns / 2 >= slot && now < slot + frame_ns ? slot : now;
 }
 static bool stats_enabled;
 static struct { unsigned paints, cursor_only, commits; uint64_t paint_ns, paint_max_ns, present_bytes, copy_ns, copy_bytes, drawn_pixels, last_report, stage_ns[3], commit_wait_ns, client_ns, first_commit, frame_sent; unsigned waits, turns; } stats;
@@ -814,7 +816,7 @@ static void surface_commit(struct wl_client* client, struct wl_resource* resourc
     aurora_constraints_commit(resource);
     if (cache_surface(surface) && !effective_sync(surface)) apply_tree(surface);
     if (boost_client && surface->resource && wl_resource_get_client(surface->resource) == boost_client && nanoseconds() < boost_until) paint_asap = true;
-    if (surface->kind == ROLE_CURSOR) cursor_dirty = true;
+    if (surface->kind == ROLE_CURSOR) { cursor_dirty = true; cursor_image_serial++; }
     if(unmap){surface->configured=surface->acked=false;surface->configure_pending=surface->configure_deferred=false;surface->geometry_w=surface->geometry_h=0;surface->geometry_clamp=false;surface->popup_grabbed=false;
         if(surface->kind==ROLE_TOPLEVEL){surface->placed=surface->minimized=surface->maximized=surface->fullscreen=false;
             surface->x=surface->y=surface->saved_x=surface->saved_y=surface->saved_w=surface->saved_h=0;
@@ -1859,9 +1861,64 @@ static struct item item_on(const struct aurora_output* o, struct item it, int bw
     it.k = o->scale120 % 120 ? 0 : o->scale120 / 120; it.k120 = o->scale120;
     return it;
 }
+/* The host's own mouse cursor instead of an arrow drawn into the frame (kernel option nexus.cursor=host, passed by the
+ * launcher when QEMU's window is there and the pointer is its tablet). The window shows the image as the host's cursor,
+ * so it moves at the monitor's rate and with the host's latency, whatever the guest is doing; a moving pointer costs no
+ * frame. The guest draws it (as everywhere else: other machines, screenshots of tests) when the host's position is not
+ * the pointer's: relative motion, a program's pointer lock or confinement; when the image is larger than the host
+ * takes; and for a drag icon and the magnifier. */
+static bool host_cursor_allowed, host_cursor_on;
+static bool host_cursor_image(int shape, struct popup_box box, struct surface* image) {
+    enum { SIDE = 160, ARROW = 16 };
+    static uint32_t drawn[2][SIDE * SIDE], sprite[AURORA_HOST_CURSOR * AURORA_HOST_CURSOR], saved[AURORA_CURSOR_SAVE];
+    static struct { int shape, scale; struct surface* image; unsigned serial; int32_t w, h, hot_x, hot_y; } last, now;
+    struct aurora_output* o = aurora_output_primary(); int left = 0, top = 0, w, h, hot_x, hot_y; struct item it = {0};
+    if (shape == 1) {
+        aurora_canvas_scaled(drawn[0], SIDE, SIDE, o->scale120);
+        aurora_cursor_box(ARROW, ARROW, aurora_mode, &left, &top, &w, &h);
+        hot_x = ARROW * o->scale120 / 120 - left; hot_y = ARROW * o->scale120 / 120 - top;
+    } else {
+        if (image->kind != ROLE_CURSOR) return false;
+        struct aurora_output at = {.w = o->w, .h = o->h, .mode_w = o->mode_w, .mode_h = o->mode_h, .scale120 = o->scale120};
+        it = item_on(&at, (struct item){image, 0, 0, box.w, box.h, box, image->view, 1, 120}, image->width, image->height);
+        w = it.w; h = it.h; it.box = (struct popup_box){0, 0, w, h};
+        hot_x = (pointer_x - box.x) * o->scale120 / 120; hot_y = (pointer_y - box.y) * o->scale120 / 120;
+    }
+    if (w <= 0 || h <= 0 || w > AURORA_HOST_CURSOR || h > AURORA_HOST_CURSOR || left < 0 || top < 0 || left + w > SIDE || top + h > SIDE ||
+        hot_x < 0 || hot_y < 0 || hot_x >= AURORA_HOST_CURSOR || hot_y >= AURORA_HOST_CURSOR) return false;
+    memset(&now, 0, sizeof(now)); now.shape = shape; now.scale = o->scale120; now.image = image; now.serial = cursor_image_serial; now.w = w; now.h = h; now.hot_x = hot_x; now.hot_y = hot_y;
+    if (host_cursor_on && !memcmp(&now, &last, sizeof(now))) return true;
+    /* The drawing code blends into opaque pixels: drawn over black and over white, the difference is the coverage. */
+    for (int k = 0; k < 2; k++) {
+        memset(drawn[k], k ? 0xFF : 0, sizeof(drawn[k])); canvas = drawn[k]; stride = SIDE; aurora_canvas_scaled(drawn[k], SIDE, SIDE, o->scale120);
+        if (shape == 1) aurora_cursor_draw_scaled(ARROW, ARROW, aurora_mode, saved); else draw_item(&it, it.box);
+    }
+    memset(sprite, 0, sizeof(sprite));
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        uint32_t black = drawn[0][(size_t)(top + y) * SIDE + left + x], white = drawn[1][(size_t)(top + y) * SIDE + left + x], out = 0;
+        int alpha = 0;
+        for (int s = 0; s < 24; s += 8) { int a = 255 - (int)(white >> s & 255) + (int)(black >> s & 255); if (a > alpha) alpha = a; }
+        if (alpha <= 0) continue;
+        if (alpha > 255) alpha = 255;
+        for (int s = 0; s < 24; s += 8) { uint32_t c = ((black >> s & 255) * 255 + (uint32_t)alpha / 2) / (uint32_t)alpha; out |= (c > 255 ? 255 : c) << s; }   /* straight alpha */
+        sprite[(size_t)y * AURORA_HOST_CURSOR + x] = out | (uint32_t)alpha << 24;
+    }
+    if (!aurora_outputs_cursor(sprite, hot_x, hot_y)) return false;
+    last = now; return true;
+}
+/* The pointer is the host's cursor now (shape 0: hidden by the program, also at the host). */
+static bool host_cursor_show(int shape, struct popup_box box, struct surface* image) {
+    int x, y, w, h;
+    bool on = shape && host_cursor_allowed && pointer_absolute && constraint_kind == AURORA_CONSTRAINT_NONE && !aurora_a11y_lens(pointer_x, pointer_y, &x, &y, &w, &h) &&
+              host_cursor_image(shape, box, image);
+    if (!on && host_cursor_on) aurora_outputs_cursor(NULL, 0, 0);
+    if (on != host_cursor_on) { printf("[64] AURORA HOST CURSOR %s\n", on ? "on" : "off"); fflush(stdout); }
+    host_cursor_on = on; return on;
+}
 static void present(bool scene) {
     static uint32_t saved[AURORA_CURSOR_SAVE]; struct popup_box box = {0}; struct surface* image;
     int shape = cursor_current(&box, &image);
+    if (host_cursor_allowed && host_cursor_show(shape, box, image)) shape = 0;
     for (int slot = 0; slot < AURORA_OUTPUTS; slot++) {
         struct aurora_output* o = aurora_output_slot(slot);
         if (!o || !o->enabled || !o->canvas) continue;
@@ -2334,12 +2391,18 @@ static int game_key(unsigned key,int value){
     if((super&&!meta)||(key==KEY_TAB&&alt))return 0;             /* Super+key and Alt+Tab stay Aurora's */
     game_sent[key/8]|=mask;return 1;
 }
+/* A word of the kernel's command line. */
+static bool kernel_option(const char* word){
+    char line[1024]="";int fd=open("/proc/cmdline",O_RDONLY|O_CLOEXEC);if(fd<0)return false;
+    ssize_t n=read(fd,line,sizeof(line)-1);close(fd);if(n<=0)return false;line[n]=0;
+    char* save=NULL;for(char* w=strtok_r(line," \n",&save);w;w=strtok_r(NULL," \n",&save))if(!strcmp(w,word))return true;
+    return false;
+}
 /* The pointer lock started or ended. With the launcher's pointer switch (kernel option nexus.pointer=switch,
  * arch/x86_64/launcher_input.py) QEMU now needs one click in its window to grab the host mouse: say so while the
  * pointer still comes from the tablet. */
 static void game_lock_changed(void){
-    if(!pointer_switch_known){pointer_switch_known=true;char line[1024]="";int fd=open("/proc/cmdline",O_RDONLY|O_CLOEXEC);
-        if(fd>=0){ssize_t n=read(fd,line,sizeof(line)-1);if(n>0)line[n]=0;close(fd);}pointer_switch=strstr(line,"nexus.pointer=switch")!=NULL;}
+    if(!pointer_switch_known){pointer_switch_known=true;pointer_switch=kernel_option("nexus.pointer=switch");}
     if(constraint_kind==AURORA_CONSTRAINT_LOCK&&pointer_switch&&pointer_absolute)
         shell_message("Mouse captured by the program: click in the window to turn freely. Ctrl+Alt+G releases the mouse.");
 }
@@ -3173,9 +3236,27 @@ static void child_signal(int number){(void)number;int saved=errno;if(child_pipe[
 static int child_ready(int fd,uint32_t mask,void* data){(void)mask;(void)data;char drain[64];while(read(fd,drain,sizeof(drain))>0){}return 0;}
 /* Milliseconds until the menu-bar clock (minute resolution) can next change. */
 static uint32_t clock_delay(void){struct timespec t;clock_gettime(CLOCK_REALTIME,&t);return 60000-(uint32_t)((t.tv_sec%60)*1000+t.tv_nsec/1000000)+20;}
+/* The next frame's slot: a timer descriptor in the event loop, because the loop's own timeout counts whole milliseconds
+ * and a frame at 240 Hz has 4.2 of them. */
+static int frame_timer=-1;static uint64_t frame_timer_at;
+static int frame_timer_event(int fd,uint32_t mask,void* data){
+    (void)mask;(void)data;uint64_t fired;if(read(fd,&fired,sizeof(fired))!=(ssize_t)sizeof(fired))return 0;
+    uint64_t woke=nanoseconds();if(frame_timer_at&&woke>=frame_timer_at)wake_slack_ns=(wake_slack_ns*7+(woke-frame_timer_at))/8;
+    frame_timer_at=0;return 0;
+}
+static void frame_timer_open(void){
+    frame_timer=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC);
+    if(frame_timer>=0&&!wl_event_loop_add_fd(wl_display_get_event_loop(display),frame_timer,WL_EVENT_READABLE,frame_timer_event,NULL)){close(frame_timer);frame_timer=-1;}
+}
+static bool frame_timer_set(uint64_t due){
+    if(frame_timer<0)return false;if(frame_timer_at==due)return true;
+    struct itimerspec at={.it_value={(time_t)(due/1000000000ULL),(long)(due%1000000000ULL)}};
+    if(timerfd_settime(frame_timer,TFD_TIMER_ABSTIME,&at,NULL))return false;
+    frame_timer_at=due;return true;
+}
 static int loop_timeout(uint32_t now,uint32_t clock_due){
     int timeout=-1;
-    if(dirty){uint64_t at=nanoseconds(),due=frame_due();timeout=at>=due||paint_asap?0:(int)((due-at+999999)/1000000);}
+    if(dirty){uint64_t at=nanoseconds(),due=frame_due();if(at>=due||paint_asap)timeout=0;else if(!frame_timer_set(due))timeout=(int)((due-at+999999)/1000000);}
     if(cursor_dirty)timeout=0;
     if(aurora_mode){int32_t left=(int32_t)(clock_due-now);if(left<0)left=0;if(timeout<0||left<timeout)timeout=left;}
     if(shell_notice[0]){int32_t left=(int32_t)(notice_until-now);if(left<0)left=0;if(timeout<0||left<timeout)timeout=left;}
@@ -3240,6 +3321,7 @@ static void outputs_changed(void) {
     motion_abs_last[0]=motion_abs_last[1]=-1;   /* the tablet's display may have moved */
     screens_remember();
     memset(output_cursor,0,sizeof(output_cursor));last_count=0;
+    frame_ns=aurora_outputs_frame_ns();if(host_cursor_on){aurora_outputs_cursor(NULL,0,0);host_cursor_on=false;}
     wl_list_for_each(s,&surfaces,link)s->was_shown=false;
     screen_damage_count=0;damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;
     refresh_scene();
@@ -3283,6 +3365,8 @@ static int setup(void) {
     struct aurora_output* primary=aurora_output_primary();
     pointer_x=primary->x+primary->w/2;pointer_y=primary->y+primary->h/2;
     shell_canvas();screens_remember();
+    frame_ns=aurora_outputs_frame_ns();host_cursor_allowed=aurora_mode&&kernel_option("nexus.cursor=host");
+    if(kernel_option("nexus.stats=aurora"))stats_enabled=true;   /* as --stats, without changing the disk */
     if(aurora_mode){
         if(primary->mode_w<640||primary->mode_h<480){errno=ENOTSUP;return -1;}
         if(!ui_set_apps(aurora_apps,sizeof(aurora_apps)/sizeof(*aurora_apps),8)){errno=EINVAL;return -1;}
@@ -3296,6 +3380,7 @@ static int setup(void) {
     display=wl_display_create();if(!display||wl_display_init_shm(display))return -1;
     aurora_dmabuf_init(display); /* GPU clients: zwp_linux_dmabuf_v1 when /dev/dri/renderD128 exists */
     if(!wl_global_create(display,&wl_compositor_interface,4,NULL,bind_compositor)||!wl_global_create(display,&xdg_wm_base_interface,5,NULL,bind_shell)||!wl_global_create(display,&wl_seat_interface,5,NULL,bind_seat))return -1;
+    frame_timer_open();
     outputs_sync();   /* one wl_output per display */
     if(aurora_control_init(wl_display_get_event_loop(display)))aurora_outputs_control(outputs_changed);   /* Settings > Displays */
     if(aurora_mode)aurora_games_init();   /* games round (play): WINEPREFIX on the games disk when one is mounted; control command "frames" */
@@ -3374,12 +3459,12 @@ int main(int argc,char** argv) {
         }
     }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:shell_message); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
-    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot();android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
+    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
     /* Event driven: sleep until input, a client request, a child exit or the next due frame/clock/notice. */
     for(;;){wl_display_flush_clients(display);
-        int timeout=loop_timeout(milliseconds(),clock_due);uint64_t asked=timeout>0?nanoseconds()+(uint64_t)timeout*1000000:0;
+        int timeout=loop_timeout(milliseconds(),clock_due);uint64_t asked=frame_timer<0&&timeout>0?nanoseconds()+(uint64_t)timeout*1000000:0;
         if(wl_event_loop_dispatch(wl_display_get_event_loop(display),timeout)<0&&errno!=EINTR){perror("desktop dispatch");status=1;break;}
         if(asked){uint64_t woke=nanoseconds();if(woke>=asked)wake_slack_ns=(wake_slack_ns*7+(woke-asked))/8;}
         uint32_t now=milliseconds();

@@ -18,6 +18,15 @@
  * seeing the screen; the first SETCRTC switches QEMU from VGA to the virtio scanout. When the master goes away the
  * boot fb is restored on CRTC 0 (Linux fbdev "lastclose" restore).
  *
+ * Cursor: DRM_IOCTL_MODE_CURSOR(2) with a 64x64 ARGB dumb buffer (the only size the host takes) goes to the virtio
+ * cursor queue. The host's window shows that image as its own mouse cursor, so an absolute pointer moves at the
+ * host monitor's rate without a guest frame. The image is copied by the host when it is set; a changed buffer has to
+ * be set again. One buffer per head is kept as a host resource until another replaces it or its owner goes away.
+ *
+ * Refresh rate: virtio-gpu has no vertical blank and its EDID says 60 Hz whatever the monitor is. The launcher passes
+ * the monitor's rate (kernel option nexus.refresh=N): the preferred mode then has that rate, and every 60 Hz mode of
+ * the EDID is listed at that rate too, before the 60 Hz one. It is what compositors pace their frames by.
+ *
  * Hot-plug: virtio_gpu_poll() reports VIRTIO_GPU_EVENT_DISPLAY; the next probe re-reads the heads and a
  * "change@.../drm/card0 ... HOTPLUG=1" kernel uevent goes to NETLINK_KOBJECT_UEVENT listeners (netlink_uevent).
  *
@@ -26,6 +35,7 @@
  * flag and sends the uevent. */
 #include "native.h"
 #include "gpu.h"
+#include "boot_info.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -33,13 +43,14 @@
 #define HEADS 16U
 #define FBS 64U
 #define DUMBS 256U
-#define MODES 32U
+#define MODES 48U
 #define EVENTS 16U
 #define EDID_MAX 1024U
 #define MAX_SIZE 8192U
 #define DUMB_LIMIT (128ULL << 20)
 #define DUMB_TOTAL (768ULL << 20)
 #define CLIPS_MAX 256U
+#define CURSOR_SIZE 64U               /* the host takes no other size */
 enum { E_PERM = -1, E_NOENT = -2, E_INTR = -4, E_IO = -5, E_NXIO = -6, E_BADF = -9, E_AGAIN = -11, E_NOMEM = -12, E_ACCES = -13,
        E_FAULT = -14, E_BUSY = -16, E_INVAL = -22, E_NOSPC = -28, E_NOSYS = -38, E_OPNOTSUPP = -95 };
 /* object ids (one id space, as the DRM mode-object IDR) */
@@ -57,6 +68,7 @@ enum { PROP_EDID = 1, PROP_DPMS = 2, PROP_TYPE = 3, CRTC_BASE = 16, ENCODER_BASE
 #define FORMAT_ABGR8888 FOURCC('A', 'B', '2', '4')
 enum { CMD_GET_DISPLAY_INFO = 0x100, CMD_RESOURCE_CREATE_2D = 0x101, CMD_RESOURCE_UNREF = 0x102, CMD_SET_SCANOUT = 0x103,
        CMD_RESOURCE_FLUSH = 0x104, CMD_TRANSFER_TO_HOST_2D = 0x105, CMD_ATTACH_BACKING = 0x106, CMD_GET_EDID = 0x10A,
+       CMD_UPDATE_CURSOR = 0x300, CMD_MOVE_CURSOR = 0x301,
        RESP_OK_NODATA = 0x1100, RESP_OK_DISPLAY_INFO = 0x1101, RESP_OK_EDID = 0x1104 };
 enum { FEATURE_EDID = 1 };
 enum { MODE_TYPE_PREFERRED = 1 << 3, MODE_TYPE_DRIVER = 1 << 6, MODE_FLAG_PHSYNC = 1, MODE_FLAG_NHSYNC = 2, MODE_FLAG_PVSYNC = 4,
@@ -84,6 +96,7 @@ struct get_blob { uint32_t blob_id, length; uint64_t data; };
 struct fb_cmd { uint32_t fb_id, width, height, pitch, bpp, depth, handle; };
 struct fb_cmd2 { uint32_t fb_id, width, height, pixel_format, flags, handles[4], pitches[4], offsets[4], pad; uint64_t modifier[4]; };
 struct page_flip { uint32_t crtc_id, fb_id, flags, reserved; uint64_t user_data; };
+struct cursor_cmd { uint32_t flags, crtc_id; int32_t x, y; uint32_t width, height, handle; int32_t hot_x, hot_y; };   /* drm_mode_cursor2; drm_mode_cursor ends before hot_x */
 struct dirty_cmd { uint32_t fb_id, flags, color, num_clips; uint64_t clips_ptr; };
 struct clip_rect { uint16_t x1, y1, x2, y2; };
 struct create_dumb { uint32_t height, width, bpp, flags, handle, pitch; uint64_t size; };
@@ -96,7 +109,7 @@ _Static_assert(sizeof(struct modeinfo) == 68 && sizeof(struct card_res) == 64 &&
                sizeof(struct get_property) == 64 && sizeof(struct property_enum) == 40 && sizeof(struct obj_get_properties) == 32 &&
                sizeof(struct obj_set_property) == 24 && sizeof(struct fb_cmd2) == 104 && sizeof(struct page_flip) == 24 && sizeof(struct dirty_cmd) == 24 &&
                sizeof(struct create_dumb) == 32 && sizeof(struct get_plane) == 32 && sizeof(struct set_plane) == 48 && sizeof(struct event_vblank) == 32 &&
-               sizeof(struct plane_res) == 16 && sizeof(struct fb_cmd) == 28, "DRM KMS uapi layout");
+               sizeof(struct plane_res) == 16 && sizeof(struct fb_cmd) == 28 && sizeof(struct cursor_cmd) == 36, "DRM KMS uapi layout");
 
 struct head {
     bool connected, probed; uint32_t want_w, want_h, mm_w, mm_h;
@@ -107,6 +120,7 @@ struct head {
     bool mode_valid, active;     /* active: the connector drives this CRTC */
     bool virtio_scanout;         /* the host shows our resource (false: VGA or nothing) */
     struct modeinfo mode; uint32_t x, y, dpms, sequence;
+    struct cursor { uint32_t dumb /* dumb + 1, 0 = none */, resource; uint16_t owner; int32_t x, y, hot_x, hot_y; } cursor;
     bool lid_off;                /* kms_lid: head 0, the built-in panel, dark while the lid is closed */
 };
 struct dumb { bool used; uint16_t owner; uint32_t width, height, pitch, bpp, references; bool handle; uint64_t size; struct memory_file* memory; };
@@ -118,7 +132,7 @@ static struct {
     bool ready, locked, event_pending, boot_valid; unsigned heads; int master;   /* client + 1 */
     bool deferred;               /* some client has close_pending */
     struct head* head; struct dumb* dumbs; struct framebuffer fbs[FBS]; struct kclient* clients;
-    uint32_t next_blob; uint64_t dumb_bytes, uevents;
+    uint32_t next_blob; uint64_t dumb_bytes, uevents; unsigned refresh;   /* nexus.refresh: the monitor behind the host window, 0 = not told */
     uint8_t channel;
 } kms;
 
@@ -250,6 +264,19 @@ static void parse_edid(struct head* hd) {
     }
 }
 /* Re-read the heads from the host: connection, the size the host asks for, EDID, modes. */
+/* Every 60 Hz mode also at the host monitor's rate, the faster one first (modes that find no room are left out). */
+static void modes_at_refresh(struct head* hd) {
+    static struct modeinfo old[MODES]; unsigned count = hd->mode_count;
+    memcpy(old, hd->modes, count * sizeof(*old)); hd->mode_count = 0;
+    for (unsigned i = 0; i < count; i++) {
+        if (old[i].vrefresh == 60 && hd->mode_count + 1 + (count - i) <= MODES) {
+            struct modeinfo m = mode_cvt(old[i].hdisplay, old[i].vdisplay, kms.refresh); m.type |= old[i].type & MODE_TYPE_PREFERRED;
+            if (m.type & MODE_TYPE_PREFERRED) old[i].type &= ~(uint32_t)MODE_TYPE_PREFERRED;
+            mode_add(hd, &m);
+        }
+        mode_add(hd, &old[i]);
+    }
+}
 static void probe(void) {
     struct { struct ctrl_hdr h; struct { struct rect r; uint32_t enabled, flags; } pmodes[16]; } info;
     struct ctrl_hdr request = header(CMD_GET_DISPLAY_INFO);
@@ -290,6 +317,7 @@ static void probe(void) {
                                                  {1366, 768}, {1280, 1024}, {1280, 800}, {1280, 720}, {1024, 768}, {800, 600}, {640, 480}};
             for (unsigned k = 0; k < sizeof(common) / sizeof(common[0]); k++) mode_add_cvt(hd, common[k][0], common[k][1], 60);
         }
+        if (kms.refresh && kms.refresh != 60) modes_at_refresh(hd);
         if (!hd->mm_w || !hd->mm_h) { hd->mm_w = w * 254 / 960; hd->mm_h = h * 254 / 960; }   /* 96 dpi */
     }
 }
@@ -341,14 +369,19 @@ static int fb_resource(struct framebuffer* f) {
     if (error) { virtio_gpu_resource_id_free(id); return error; }
     f->resource = id; return 0;
 }
-static int transfer_flush(struct framebuffer* f, uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool wait) {
-    if (!w || !h) return 0;
+static int transfer(struct framebuffer* f, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     struct { struct ctrl_hdr h; struct rect r; uint64_t offset; uint32_t resource, pad; } t = {header(CMD_TRANSFER_TO_HOST_2D), {x, y, w, h},
         (uint64_t)y * f->pitch + (uint64_t)x * 4, f->resource, 0};
-    int error = command(&t, sizeof(t), NULL, 0, NULL, 0, RESP_OK_NODATA, false);
-    struct { struct ctrl_hdr h; struct rect r; uint32_t resource, pad; } flush = {header(CMD_RESOURCE_FLUSH), {x, y, w, h}, f->resource, 0};
-    if (!error) error = command(&flush, sizeof(flush), NULL, 0, NULL, 0, RESP_OK_NODATA, wait);
-    return error;
+    return command(&t, sizeof(t), NULL, 0, NULL, 0, RESP_OK_NODATA, false);
+}
+static int flush(struct framebuffer* f, uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool wait) {
+    struct { struct ctrl_hdr h; struct rect r; uint32_t resource, pad; } show = {header(CMD_RESOURCE_FLUSH), {x, y, w, h}, f->resource, 0};
+    return command(&show, sizeof(show), NULL, 0, NULL, 0, RESP_OK_NODATA, wait);
+}
+static int transfer_flush(struct framebuffer* f, uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool wait) {
+    if (!w || !h) return 0;
+    int error = transfer(f, x, y, w, h);
+    return error ? error : flush(f, x, y, w, h, wait);
 }
 static int scanout_off(unsigned i) {
     struct head* hd = &kms.head[i];
@@ -522,17 +555,76 @@ static int dirty_fb(unsigned client, struct dirty_cmd* d) {
     struct clip_rect clips[CLIPS_MAX]; unsigned count = d->num_clips;
     if (!count) { clips[0] = (struct clip_rect){0, 0, (uint16_t)(f->width > 0xFFFF ? 0xFFFF : f->width), (uint16_t)(f->height > 0xFFFF ? 0xFFFF : f->height)}; count = 1; }
     else { int error = copy_in(clips, d->clips_ptr, (uint64_t)count * sizeof(struct clip_rect)); if (error) return error; }
-    int error = 0; unsigned last = count;
+    int error = 0; unsigned last = count, used = 0; uint64_t area = 0; uint32_t left = f->width, top = f->height, right = 0, bottom = 0;
     for (unsigned k = 0; k < count; k++) {   /* clamp; the last non-empty clip waits for the host */
         uint32_t x1 = clips[k].x1 < f->width ? clips[k].x1 : f->width, x2 = clips[k].x2 < f->width ? clips[k].x2 : f->width;
         uint32_t y1 = clips[k].y1 < f->height ? clips[k].y1 : f->height, y2 = clips[k].y2 < f->height ? clips[k].y2 : f->height;
         clips[k] = (struct clip_rect){(uint16_t)x1, (uint16_t)y1, (uint16_t)x2, (uint16_t)y2};
-        if (x2 > x1 && y2 > y1) last = k;
+        if (x2 <= x1 || y2 <= y1) continue;
+        last = k; used++; area += (uint64_t)(x2 - x1) * (y2 - y1);
+        if (x1 < left) left = x1; if (y1 < top) top = y1; if (x2 > right) right = x2; if (y2 > bottom) bottom = y2;
+    }
+    /* Every flush makes the host redraw its window: one for the whole frame shows its parts together and costs one
+     * redraw. Only clips far apart (their box much larger than they are) are still flushed one by one. */
+    if (used > 1 && (uint64_t)(right - left) * (bottom - top) <= 2 * area + (256U << 10)) {
+        for (unsigned k = 0; !error && k < count; k++)
+            if (clips[k].x2 > clips[k].x1 && clips[k].y2 > clips[k].y1) error = transfer(f, clips[k].x1, clips[k].y1, clips[k].x2 - clips[k].x1, clips[k].y2 - clips[k].y1);
+        if (!error) error = flush(f, left, top, right - left, bottom - top, true);
+        return error ? E_IO : 0;
     }
     for (unsigned k = 0; !error && k < count; k++)
         if (clips[k].x2 > clips[k].x1 && clips[k].y2 > clips[k].y1)
             error = transfer_flush(f, clips[k].x1, clips[k].y1, clips[k].x2 - clips[k].x1, clips[k].y2 - clips[k].y1, k == last);
     return error ? E_IO : 0;
+}
+/* ---- cursor ---- */
+static void dumb_release(struct dumb* d) {
+    if (!--d->references) { memory_file_release(d->memory); kms.dumb_bytes -= d->size; memset(d, 0, sizeof(*d)); }
+}
+/* The head's cursor as it is (update: image, hot spot and position; else only the position; resource 0 hides it). */
+static int cursor_send(unsigned i, bool update) {
+    struct cursor* c = &kms.head[i].cursor;
+    struct { struct ctrl_hdr h; uint32_t scanout, x, y, pad; uint32_t resource, hot_x, hot_y, pad2; } u = {header(update ? CMD_UPDATE_CURSOR : CMD_MOVE_CURSOR),
+        i, (uint32_t)c->x, (uint32_t)c->y, 0, c->resource, (uint32_t)c->hot_x, (uint32_t)c->hot_y, 0};
+    struct gpu_command g = {.command = &u, .command_bytes = sizeof(u), .cursor = true};
+    int error = virtio_gpu_command(&g); return error == -19 ? E_IO : error;
+}
+static struct framebuffer cursor_buffer(const struct cursor* c) {
+    return (struct framebuffer){true, c->owner, CURSOR_SIZE, CURSOR_SIZE, CURSOR_SIZE * 4, FORMAT_ARGB8888, 32, 32, c->dumb, c->resource};
+}
+static void cursor_drop(unsigned i, bool tell) {
+    struct cursor* c = &kms.head[i].cursor; uint32_t resource = c->resource, dumb = c->dumb;
+    c->resource = c->dumb = 0; c->owner = 0;
+    if (!dumb) return;
+    if (tell) cursor_send(i, true);
+    struct { struct ctrl_hdr h; uint32_t resource, pad; } unref = {header(CMD_RESOURCE_UNREF), resource, 0};
+    command(&unref, sizeof(unref), NULL, 0, NULL, 0, RESP_OK_NODATA, true);   /* the host no longer reads the pages */
+    virtio_gpu_resource_id_free(resource); dumb_release(&kms.dumbs[dumb - 1]);
+}
+static int cursor(unsigned client, const struct cursor_cmd* q, bool hot) {
+    if (!q->flags || q->flags & ~3U) return E_INVAL;
+    if (!master(client)) return E_ACCES;
+    int i = crtc_index(q->crtc_id); if (i < 0) return E_NOENT;
+    struct cursor* c = &kms.head[i].cursor;
+    if (q->flags & 2) { c->x = q->x; c->y = q->y; }                      /* DRM_MODE_CURSOR_MOVE */
+    if (!(q->flags & 1)) return c->dumb ? cursor_send((unsigned)i, false) : 0;
+    if (!q->handle) { cursor_drop((unsigned)i, true); return 0; }        /* DRM_MODE_CURSOR_BO without a buffer: no cursor */
+    int n = dumb_of(client, q->handle); if (n < 0) return E_NOENT;
+    struct dumb* d = &kms.dumbs[n];
+    if (q->width != CURSOR_SIZE || q->height != CURSOR_SIZE || d->bpp != 32 || d->pitch != CURSOR_SIZE * 4 || d->height < CURSOR_SIZE) return E_INVAL;
+    if (hot && (q->hot_x < 0 || q->hot_y < 0 || q->hot_x >= (int32_t)CURSOR_SIZE || q->hot_y >= (int32_t)CURSOR_SIZE)) return E_INVAL;
+    int error;
+    if (c->dumb != (uint32_t)n + 1) {
+        struct cursor next = {.dumb = (uint32_t)n + 1, .owner = (uint16_t)(client + 1), .x = c->x, .y = c->y}; struct framebuffer f = cursor_buffer(&next);
+        if ((error = fb_resource(&f))) return error == E_NOMEM ? error : E_IO;
+        next.resource = f.resource; d->references++;
+        cursor_drop((unsigned)i, false); *c = next;
+    }
+    c->hot_x = hot ? q->hot_x : 0; c->hot_y = hot ? q->hot_y : 0;
+    /* the other queue is read independently: the image has to be at the host before the cursor command names it */
+    struct { struct ctrl_hdr h; struct rect r; uint64_t offset; uint32_t resource, pad; } t = {header(CMD_TRANSFER_TO_HOST_2D), {0, 0, CURSOR_SIZE, CURSOR_SIZE}, 0, c->resource, 0};
+    error = command(&t, sizeof(t), NULL, 0, NULL, 0, RESP_OK_NODATA, true);
+    return error ? E_IO : cursor_send((unsigned)i, true);
 }
 static int create_dumb(unsigned client, struct create_dumb* c) {
     if (c->flags || !c->width || !c->height || c->width > MAX_SIZE || c->height > MAX_SIZE) return E_INVAL;
@@ -554,9 +646,7 @@ static int create_dumb(unsigned client, struct create_dumb* c) {
 }
 static int handle_drop(unsigned client, uint32_t handle) {
     int n = dumb_of(client, handle); if (n < 0) return E_INVAL;
-    struct dumb* d = &kms.dumbs[n]; d->handle = false;
-    if (!--d->references) { memory_file_release(d->memory); kms.dumb_bytes -= d->size; memset(d, 0, sizeof(*d)); }
-    return 0;
+    struct dumb* d = &kms.dumbs[n]; d->handle = false; dumb_release(d); return 0;
 }
 static int add_fb(unsigned client, uint32_t* id, uint32_t width, uint32_t height, uint32_t format, uint32_t handle, uint32_t pitch, uint32_t offset) {
     if (!width || !height || width > MAX_SIZE || height > MAX_SIZE || !virtio_format(format)) return E_INVAL;
@@ -657,7 +747,7 @@ int kms_ioctl(unsigned client, unsigned node, uint32_t nr, void* data) {
     case 0xA0: r = get_resources(client, data); break;
     case 0xA1: r = get_crtc(data); break;
     case 0xA2: r = set_crtc(client, data); break;
-    case 0xA3: case 0xBB: r = master(client) ? E_NXIO : E_ACCES; break;  /* CURSOR(2): no hardware cursor plane (software cursors) */
+    case 0xA3: case 0xBB: r = cursor(client, data, nr == 0xBB); break;    /* CURSOR, CURSOR2 (with a hot spot) */
     case 0xA4: case 0xA5: r = crtc_index(((uint32_t*)data)[0]) < 0 ? E_NOENT : E_INVAL; break;   /* gamma: gamma_size 0 */
     case 0xA6: {
         struct get_encoder* e = data;
@@ -739,7 +829,7 @@ int kms_get_cap(uint64_t capability, uint64_t* value) {
     case 3: *value = 24; return 0;           /* DUMB_PREFERRED_DEPTH */
     case 4: *value = 0; return 0;            /* DUMB_PREFER_SHADOW */
     case 7: *value = 0; return 0;            /* ASYNC_PAGE_FLIP */
-    case 8: case 9: *value = 64; return 0;   /* CURSOR_WIDTH/HEIGHT (no cursor plane: CURSOR answers ENXIO) */
+    case 8: case 9: *value = 64; return 0;   /* CURSOR_WIDTH/HEIGHT */
     case 0x10: *value = 0; return 0;         /* ADDFB2_MODIFIERS */
     case 0x11: *value = 0; return 0;         /* PAGE_FLIP_TARGET */
     case 0x12: *value = 1; return 0;         /* CRTC_IN_VBLANK_EVENT */
@@ -801,6 +891,7 @@ void kms_open(unsigned client, unsigned node) {
     if (node == DRM_NODE_CARD && !kms.master) { kms.master = (int)client + 1; kms.clients[client].master_before = true; }
 }
 static void close_client(unsigned client) {   /* with the lock */
+    for (unsigned i = 0; i < kms.heads; i++) if (kms.head[i].cursor.owner == client + 1) cursor_drop(i, true);
     for (unsigned s = 1; s < FBS; s++) if (kms.fbs[s].used && kms.fbs[s].owner == client + 1) fb_destroy(s);
     for (unsigned n = 0; n < DUMBS; n++) if (kms.dumbs[n].used && kms.dumbs[n].owner == client + 1 && kms.dumbs[n].handle) handle_drop(client, KMS_HANDLE_BASE + n);
     bool was_master = master(client);
@@ -857,6 +948,13 @@ void kms_resume(void) {
         if (command(&s, sizeof(s), NULL, 0, NULL, 0, RESP_OK_NODATA, true) || transfer_flush(f, hd->x, hd->y, hd->mode.hdisplay, hd->mode.vdisplay, true)) continue;
         hd->virtio_scanout = true; shown++;
     }
+    for (unsigned i = 0; i < kms.heads; i++) {
+        struct cursor* c = &kms.head[i].cursor; if (!c->dumb) continue;
+        struct framebuffer f = cursor_buffer(c);
+        struct { struct ctrl_hdr h; struct rect r; uint64_t offset; uint32_t resource, pad; } t = {header(CMD_TRANSFER_TO_HOST_2D), {0, 0, CURSOR_SIZE, CURSOR_SIZE}, 0, c->resource, 0};
+        if (fb_resource_create(&f, c->resource)) { virtio_gpu_resource_id_free(c->resource); dumb_release(&kms.dumbs[c->dumb - 1]); c->dumb = c->resource = 0; c->owner = 0; continue; }
+        if (!command(&t, sizeof(t), NULL, 0, NULL, 0, RESP_OK_NODATA, true)) cursor_send(i, true);
+    }
     log_number("[64] KMS resumed resources=", restored); log_number(" scanouts=", shown); vga_print("\n");
 }
 unsigned kms_live_objects(void) {   /* dumb buffers and framebuffers other than the boot framebuffer (campaign leak check) */
@@ -875,6 +973,7 @@ void kms_init(void) {
     memset(kms.head, 0, (uint64_t)HEADS * sizeof(struct head)); memset(kms.dumbs, 0, (uint64_t)DUMBS * sizeof(struct dumb));
     memset(kms.clients, 0, (uint64_t)DRM_CLIENTS * sizeof(struct kclient));
     kms.heads = heads; kms.next_blob = BLOB_BASE + HEADS; kms.ready = true;
+    uint32_t refresh = boot_option_number("nexus.refresh="); if (refresh >= 24 && refresh <= 500) kms.refresh = refresh;
     probe();
     const struct framebuffer_info* boot = framebuffer_get();
     /* The firmware framebuffer is this device's VRAM: framebuffer object FB_BASE, shown on CRTC 0 (through VGA for now). */

@@ -2,23 +2,32 @@
  * online (a running interface with an address and a default route), grey when offline, plus a "VPN" badge while a
  * WireGuard or TUN interface is up. Clicking it opens the Network settings (aurora-app network, desktop action 47).
  * The desktop also runs `aurora-app network --apply` once at startup so the saved settings (static address, DNS,
- * firewall) take effect at every boot. State is sampled at most every 2 s from /proc/net and interface ioctls; a
- * change asks the desktop to redraw the menu bar. Wired by one-line hooks in desktop.c and kernel/menubar.c. */
+ * firewall) take effect at every boot. State is sampled at most every 2 s from /proc/net and interface ioctls, by a
+ * thread: opening files waits its turn behind other programs' disk work, and the desktop must not miss frames for it.
+ * A change asks the desktop to redraw the menu bar. Wired by one-line hooks in desktop.c and kernel/menubar.c. */
 #define _GNU_SOURCE
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <wayland-server-core.h>
 #include "../../kernel/macui.h"
 #include "aurora_netstatus.h"
 
-static struct { bool online, vpn; char address[48]; } state, shown;
+static struct netstate { bool online, vpn; char address[48]; } state, shown;   /* state: the sampler's (a thread once it runs) */
+static struct netstate latest; static pthread_mutex_t latest_lock = PTHREAD_MUTEX_INITIALIZER;
+static int ask_fd = -1, done_fd = -1;   /* eventfds: take a sample, a sample is there */
+static atomic_bool fresh;
 static unsigned long long sampled_ms;
 static unsigned long long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned long long)t.tv_sec * 1000 + (unsigned long long)t.tv_nsec / 1000000; }
 
@@ -52,15 +61,41 @@ static void sample(void) {
     }
     close(s);
 }
+static void* sampler(void* data) {
+    (void)data; uint64_t n;
+    while (read(ask_fd, &n, sizeof(n)) == sizeof(n)) {
+        sample();
+        pthread_mutex_lock(&latest_lock); latest = state; pthread_mutex_unlock(&latest_lock);
+        atomic_store(&fresh, true); n = 1; if (write(done_fd, &n, sizeof(n)) != sizeof(n)) break;   /* wakes the desktop's loop */
+    }
+    return NULL;
+}
+static int sampled(int fd, uint32_t mask, void* data) { (void)mask; (void)data; uint64_t n; return read(fd, &n, sizeof(n)) == sizeof(n); }
+static void sampler_start(struct wl_event_loop* loop) {
+    ask_fd = eventfd(0, EFD_CLOEXEC); done_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    struct wl_event_source* source = ask_fd >= 0 && done_fd >= 0 ? wl_event_loop_add_fd(loop, done_fd, WL_EVENT_READABLE, sampled, NULL) : NULL;
+    pthread_t thread; sigset_t all, before; sigfillset(&all); bool started = false;
+    if (source) { pthread_sigmask(SIG_BLOCK, &all, &before); started = !pthread_create(&thread, NULL, sampler, NULL); pthread_sigmask(SIG_SETMASK, &before, NULL); }
+    if (started) { pthread_detach(thread); return; }
+    if (source) wl_event_source_remove(source);
+    if (ask_fd >= 0) close(ask_fd);
+    if (done_fd >= 0) close(done_fd);
+    ask_fd = done_fd = -1;   /* the desktop samples itself, as without a loop */
+}
 bool aurora_netstatus_poll(void) {
-    unsigned long long now = now_ms(); if (now - sampled_ms < 2000) return false;
-    sampled_ms = now; sample();
-    bool changed = state.online != shown.online || state.vpn != shown.vpn;
-    shown = state; return changed;
+    unsigned long long now = now_ms(); struct netstate next = shown; bool due = now - sampled_ms >= 2000;
+    if (due) sampled_ms = now;
+    if (ask_fd >= 0) {
+        uint64_t one = 1; if (due && write(ask_fd, &one, sizeof(one)) != sizeof(one)) return false;
+        if (!atomic_exchange(&fresh, false)) return false;
+        pthread_mutex_lock(&latest_lock); next = latest; pthread_mutex_unlock(&latest_lock);
+    } else if (due) { sample(); next = state; } else return false;
+    bool changed = next.online != shown.online || next.vpn != shown.vpn;
+    shown = next; return changed;
 }
 /* Draw the item ending at `right` (vertically centred on cy); returns its left edge. */
 int aurora_netstatus_draw(int right, int cy) {
-    if (!sampled_ms) { sampled_ms = now_ms(); sample(); shown = state; }
+    if (!sampled_ms) { sampled_ms = now_ms(); sample(); shown = state; }   /* the first frame, before the thread starts */
     int x = right - 22;
     unsigned color = shown.online ? 0xFFFFFF : UI_RGB(120, 120, 126);
     /* three ascending bars (a wired/any-network glyph) */
@@ -74,7 +109,8 @@ int aurora_netstatus_draw(int right, int cy) {
     return x;
 }
 /* One boot-time run of the saved network settings (fire and forget; the desktop reaps it). */
-void aurora_netstatus_boot(void) {
+void aurora_netstatus_boot(struct wl_event_loop* loop) {
+    sampler_start(loop);
     if (getenv("NEXUS_EXTERNAL_NETWORK")) return; /* The Linux guest manages its own DHCP lease. */
     if (access("/bin/aurora-app", X_OK)) return;
     pid_t child = fork();

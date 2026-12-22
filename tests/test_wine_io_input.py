@@ -444,7 +444,9 @@ try:
                 time.sleep(1.5); vm.move_to(700, 500); time.sleep(0.6); a = c.shot('after-exit-a'); vm.move_to(900, 620); time.sleep(0.6); b = c.shot('after-exit-b')
                 if a and b:
                     def box(p, x, y): return [p.getpixel((x + i, y + j)) for i in range(0, 12, 2) for j in range(0, 16, 2)]
-                    check('exit', 'Aurora draws its own cursor again and it follows the pointer', box(a, 700, 500) != box(b, 700, 500) and box(a, 900, 620) != box(b, 900, 620), '')
+                    drawn = box(a, 700, 500) != box(b, 700, 500) and box(a, 900, 620) != box(b, 900, 620); shown = c.all(r'AURORA HOST CURSOR (?:on|off)', after=0)
+                    if shown: check('exit', 'the host shows the cursor again (nexus.cursor=host): Aurora hands it over and draws none itself', shown[-1].endswith('on') and not drawn, (shown[-3:], drawn))
+                    else: check('exit', 'Aurora draws its own cursor again and it follows the pointer', drawn, '')
             return
         phase_name = table[serial][0]
         if not check(phase_name, r.tag('phase "%s" starts' % phase_name), start is not None, c.log()[-300:]): r.state['previous'] = None; return

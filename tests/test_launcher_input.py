@@ -14,10 +14,14 @@ qemu   the same against QEMU itself - a process without a guest (no disk, 64 MiB
        the tablet the active mouse; and, on the TCP channel only tests use (wine_io_vm.TcpChannel on --qmp-port + 1),
        the connection killed while a lock lasts: the switch opens it again and the state is right, during the lock and
        after it.
+motion the pointer at the monitor's rate (PointerMotion, MotionChannel): where a point of the window is in the guest's
+       picture, the refresh rate and the kernel options, then against QEMU itself a pointer that this test moves: the
+       positions a second, a pause while a program has the pointer locked, QEMU killed, the socket's directory gone.
 Result: WORK/result.json."""
 from pathlib import Path
 import argparse
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -117,12 +121,13 @@ class FakeMonitor(threading.Thread):
 def fake_part():
     P = 'fake'; work = WORK / 'fake'; work.mkdir(exist_ok=True)
     # ---- the launcher's arguments
-    one, two = li.pipe_name(), li.pipe_name(); arguments = li.launch_arguments(one); text = ' '.join(arguments).lower()
+    one, two = li.pipe_name(), li.pipe_name(); arguments = li.launch_arguments(one); text = ' '.join(arguments).replace('nexus.cursor=host', '').lower()
     check(P, 'launch_arguments: a pipe chardev and a control monitor on it, no socket of any kind (%s)' % ' '.join(arguments[:4]),
           arguments[:4] == ['-chardev', 'pipe,id=nexusqmp,path=' + one, '-mon', 'chardev=nexusqmp,mode=control'] and '-qmp' not in arguments and not any(w in text for w in ('tcp', 'socket', 'telnet', 'port', 'host', '127.0.0.1', 'localhost')), arguments)
     check(P, 'the pipe\'s name is random: 128 bits, new per start', one != two and len(one.split('-')[-1]) == 32 and int(one.split('-')[-1], 16) >= 0, (one, two))
     source = (ROOT / 'arch/x86_64/launcher_input.py').read_text(encoding='utf-8')
-    check(P, 'launcher_input.py has no network code and build.py asks for no port', 'import socket' not in source and 'create_connection' not in source and 'free_port' not in source
+    check(P, 'launcher_input.py has no network code (its one socket is a local one, AF_UNIX) and build.py asks for no port', not any(w in source for w in ('create_connection', '.bind(', '.listen(', 'AF_INET6', 'free_port'))
+          and source.count('.connect(') == 1 and 'winsock.socket(1, 1, 0)' in source
           and 'free_port' not in (ROOT / 'arch/x86_64/build.py').read_text(encoding='utf-8'), '')
 
     # ---- a session: connection, the old log, lock on/off
@@ -186,6 +191,63 @@ def fake_part():
     check(P, 'a pipe that never appears: wait_connected() says no after its time (%.1f s), and at once when the VM ended (%.2f s) - build.py then starts the VM without the switch' % (waited, quick),
           not never and 1.4 < waited < 2.5 and not gone and quick < 0.5, (never, waited, gone, quick))
     switch.stop()
+
+
+class TestPointer:
+    """A host pointer that moves with every look at it, on a circle inside the picture."""
+    def __init__(self): self.looks = 0; self.still = False; self.surfaces = set()
+    def position(self, surface):
+        self.surfaces.add(surface)
+        if not self.still: self.looks += 1
+        return 100 + self.looks % 700, 100 + self.looks % 500
+
+
+def motion_part():
+    P = 'motion'; work = WORK / 'motion'; work.mkdir(exist_ok=True); at = li.surface_position; full = (1920, 1080)
+    check(P, 'a point of the window -> a pixel of the guest\'s picture: same size, half size, with bars beside and above it, beside the picture, no window',
+          at(0, 0, 1920, 1080, full) == (0, 0) and at(1919, 1079, 1920, 1080, full) == (1919, 1079) and at(480, 270, 960, 540, full) == (960, 540)
+          and at(100, 0, 2120, 1080, full) == (0, 0) and at(99, 0, 2120, 1080, full) is None and at(0, 50, 1920, 1180, full) == (0, 0) and at(0, 1130, 1920, 1180, full) is None
+          and at(5, 5, 0, 0, full) is None, at(480, 270, 960, 540, full))
+    before = os.environ.get('NEXUS_REFRESH'); options = {}
+    try:
+        for value in ('144', '9999', '60', None):
+            if value is None: os.environ.pop('NEXUS_REFRESH', None)
+            else: os.environ['NEXUS_REFRESH'] = value
+            options[value] = (li.monitor_refresh(), li.kernel_options())
+    finally:
+        if before is None: os.environ.pop('NEXUS_REFRESH', None)
+        else: os.environ['NEXUS_REFRESH'] = before
+    check(P, 'NEXUS_REFRESH decides the rate, nonsense is no rate; else Windows says it (%d Hz here)' % options[None][0], options['144'][0] == 144 and options['144'][1].endswith(' nexus.refresh=144')
+          and options['9999'][0] == 0 and 'nexus.refresh' not in options['9999'][1] and (options[None][0] == 0 or 24 <= options[None][0] <= 500) and all(o[1].startswith(li.KERNEL_OPTION + ' nexus.cursor=host') for o in options.values()), options)
+    if args.no_qemu: return
+    channel = li.MotionChannel(); more = channel.arguments(); name = li.pipe_name(); log = Log(work / 'serial.log')
+    check(P, 'the motion monitor is a local socket in a new directory of the temporary folder', more[:1] == ['-chardev'] and more[1] == 'socket,id=nexusmotion,path=' + channel.path + ',server=on,wait=off' and Path(channel.directory).is_dir(), more)
+    proc = subprocess.Popen([str(aurora_vm.QEMU), '-accel', 'tcg', '-machine', 'q35', '-m', '64', '-nodefaults', '-display', 'none', '-device', 'qemu-xhci,id=xhci', '-device', 'usb-tablet,bus=xhci.0'] + li.launch_arguments(name) + more,
+                            stdout=(work / 'qemu.log').open('wb'), stderr=subprocess.STDOUT)
+    try:
+        switch = li.PointerSwitch(log.path, li.PipeChannel(name), alive=lambda: proc.poll() is None); switch.start(); connected = switch.wait_connected(20)
+        pointer = TestPointer(); notes = []; rate = 240
+        motion = li.PointerMotion(channel, rate, surface=lambda: switch.layouts[-1] if switch.layouts else None, paused=lambda: switch.locked, alive=lambda: proc.poll() is None, pointer=lambda: pointer, log=notes.append)
+        motion.start(); time.sleep(1.0)
+        check(P, 'nothing is sent before the desktop has printed the size of its picture', connected and motion.is_alive() and motion.sent == 0 and not pointer.looks, (motion.sent, motion.error))
+        log.add(b'[64] AURORA LAYOUT Virtual-1 on 1920x1080@240 at 0,0 size 1920x1080 scale=100 primary=1 mirror=-\r\n'); until(lambda: motion.sent > 0, 5)
+        first = motion.sent; begin = time.monotonic(); time.sleep(2.0); sent = (motion.sent - first) / (time.monotonic() - begin)
+        check(P, 'a moving pointer reaches QEMU\'s tablet %.0f times a second (asked: %d)' % (sent, rate), sent >= 0.85 * rate and sent <= 1.1 * rate and pointer.surfaces == {(1920, 1080)} and not notes, (sent, notes, motion.error))
+        pointer.still = True; time.sleep(0.3); first = motion.sent; time.sleep(0.6)
+        check(P, 'a resting pointer: nothing is sent', motion.sent == first and motion.is_alive(), motion.sent - first)
+        pointer.still = False; log.add(LOCK_ON); until(lambda: switch.locked); time.sleep(0.1); first = motion.sent; time.sleep(0.5); paused = motion.sent - first
+        log.add(LOCK_OFF); check(P, 'a program locks the pointer: nothing is sent until it lets go', paused == 0 and until(lambda: motion.sent > first + 20, 5), (paused, motion.sent - first))
+        check(P, 'the QEMU process listens on no TCP port', not listeners(proc.pid), listeners(proc.pid))
+        proc.kill(); proc.wait(10)
+        check(P, 'QEMU is gone: the thread ends by itself, without a word, and the socket\'s directory with it', until(lambda: not motion.is_alive(), 5) and not notes and not Path(channel.directory).exists(), (notes, motion.error))
+        motion.stop(); switch.stop()
+        # a socket nobody serves
+        channel = li.MotionChannel(); motion = li.PointerMotion(channel, rate, surface=lambda: full, paused=lambda: False, pointer=TestPointer, log=notes.append); motion.start(); time.sleep(0.5)
+        waiting = motion.is_alive() and motion.sent == 0; begin = time.monotonic(); motion.stop()
+        check(P, 'a socket that never appears: the thread waits, and stop() ends it at once', waiting and not motion.is_alive() and time.monotonic() - begin < 1 and not Path(channel.directory).exists(), (motion.error, notes))
+    finally:
+        if proc.poll() is None: proc.kill()
+        proc.wait(10); channel.close()
 
 
 def listeners(pid):
@@ -280,6 +342,7 @@ def qemu_part():
 
 try:
     fake_part()
+    motion_part()
     if not args.no_qemu: qemu_part()
     result['passed'] = all(c['ok'] for c in checks)
 finally:

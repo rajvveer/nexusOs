@@ -47,6 +47,15 @@ pipe with a random name (launch_arguments: `-chardev pipe` + `-mon mode=control`
     and the VM runs on - QEMU keeps the relative mouse (the pointer works, with QEMU's grab instead of seamlessly)
     until the VM is started again.
 
+Pointer motion at the monitor's rate. QEMU 9.1's window looks for host input every 10 ms (30 ms after a pause), so a
+window dragged on a 240 Hz monitor moved in 100 steps a second. PointerMotion reads the host's pointer at the monitor's
+rate while it is over the VM's window and hands every new position to the tablet (QMP input-send-event); buttons, wheel
+and keys stay with the window. That needs a channel QEMU answers at once, and the pipe is not one (it is looked at when
+the main loop happens to turn: up to 30 ms): MotionChannel is a second monitor on a local (AF_UNIX) socket in a new
+directory of the user's temporary folder, which other users cannot enter and a web page cannot reach. It is an extra:
+without it - the socket cannot be made, an error, a lock of the pointer - the window's own input is all there is, as
+before.
+
     name = pipe_name(); command += launch_arguments(name)
     switch = PointerSwitch(serial_log_path, PipeChannel(name), alive=lambda: vm.poll() is None); switch.start()
     if not switch.wait_connected(): ...          # QEMU waits for the client
@@ -54,13 +63,18 @@ pipe with a random name (launch_arguments: `-chardev pipe` + `-mon mode=control`
 """
 from pathlib import Path
 import json
+import os
 import re
 import secrets
+import shutil
+import socket
 import sys
+import tempfile
 import threading
 import time
 
 KERNEL_OPTION = 'nexus.pointer=switch'      # /proc/cmdline: Aurora shows its "click to capture the mouse" notice
+LAYOUT_LINE = re.compile(rb'AURORA LAYOUT \S+ on (\d+)x(\d+)@')
 LOCK_LINE = re.compile(rb'AURORA CONSTRAINT lock (on|off)|AURORA (READY)')
 REASSERT = 0.5                              # seconds between two checks of QEMU's active mouse while a lock lasts
 IDLE_CHECK = 2.0                            # ... and otherwise
@@ -74,10 +88,35 @@ def available():
 def pipe_name(): return 'nexus-qmp-' + secrets.token_hex(16)
 
 
+def monitor_refresh():
+    """The refresh rate (Hz) of the monitor the VM's window opens on, the primary one; 0 when Windows does not say.
+    NEXUS_REFRESH=N in the environment decides instead (60: the fixed rate of before)."""
+    try: wanted = int(os.environ.get('NEXUS_REFRESH', ''))
+    except ValueError: wanted = 0
+    if wanted: return wanted if 24 <= wanted <= 500 else 0
+    if sys.platform != 'win32': return 0
+    try:
+        import ctypes
+        mode = (ctypes.c_ubyte * 220)()                                             # DEVMODEW: dmSize at 68, dmDisplayFrequency at 184
+        ctypes.c_uint16.from_buffer(mode, 68).value = 220
+        if not ctypes.windll.user32.EnumDisplaySettingsW(None, -1, ctypes.byref(mode)): return 0      # ENUM_CURRENT_SETTINGS
+        rate = ctypes.c_uint32.from_buffer(mode, 184).value
+    except (OSError, AttributeError, ValueError): return 0
+    if rate + 1 in (24, 30, 60, 72, 120, 144, 240, 360): rate += 1                  # 59.94, 119.88, 239.76 Hz are reported rounded down
+    return rate if 24 <= rate <= 500 else 0
+
+
+def kernel_options():
+    """The kernel options of a desktop VM in QEMU's window: the pointer switch, the window's mouse cursor as the
+    guest's (nexus.cursor=host: it moves at the monitor's rate), the monitor's refresh rate."""
+    rate = monitor_refresh()
+    return ' '.join([KERNEL_OPTION, 'nexus.cursor=host', *(['nexus.refresh=%d' % rate] if rate else [])])
+
+
 def launch_arguments(name):
     """What build.py adds to the desktop VM's command line for the pointer switch: QEMU's monitor on the named pipe
-    \\\\.\\pipe\\<name> (no network socket) and the kernel option."""
-    return ['-chardev', 'pipe,id=nexusqmp,path=' + name, '-mon', 'chardev=nexusqmp,mode=control', '-fw_cfg', 'name=opt/nexus/cmdline,string=' + KERNEL_OPTION]
+    \\\\.\\pipe\\<name> (no network socket) and the kernel options."""
+    return ['-chardev', 'pipe,id=nexusqmp,path=' + name, '-mon', 'chardev=nexusqmp,mode=control', '-fw_cfg', 'name=opt/nexus/cmdline,string=' + kernel_options()]
 
 
 class QmpTimeout(Exception): pass
@@ -143,7 +182,7 @@ class Qmp:
             message = self.message()
             if message is None:
                 if time.monotonic() > deadline or not self.keep_going(): raise QmpTimeout('no answer from QEMU within %.1f s' % timeout)
-                time.sleep(0.004)
+                getattr(self.channel, 'idle', time.sleep)(0.004)
             elif wanted(message): return message
 
     def drain(self):
@@ -198,6 +237,7 @@ class PointerSwitch(threading.Thread):
         self.serial, self.channel, self.alive, self.log = Path(serial), channel, alive, log
         self.locked = False; self.events = []; self.started = time.time(); self.switches = self.errors = self.opens = self.polls = 0; self.error = None; self.released = False
         self.connected = threading.Event()          # the channel was opened (QEMU starts the machine after that)
+        self.layouts = []                           # (width, height) of every display Aurora lit up, as last printed
         self._halt = threading.Event(); self._qmp = None; self._offset = 0; self._tail = b''
         self._stale = self._signature()             # the log of the session before: QEMU truncates it when it gets to its serial port
 
@@ -223,6 +263,8 @@ class PointerSwitch(threading.Thread):
         if not data: return False
         text = self._tail + data; cut = text.rfind(b'\n') + 1; self._tail = text[cut:][-200:]; before = self.locked
         for m in LOCK_LINE.finditer(text[:cut]): self.locked = m.group(1) == b'on'
+        sizes = [(int(m.group(1)), int(m.group(2))) for m in LAYOUT_LINE.finditer(text[:cut])]
+        if sizes: self.layouts = sizes[-1:]                                         # the launcher's machine has one display
         return self.locked != before
 
     def apply(self):
@@ -302,3 +344,134 @@ class PointerSwitch(threading.Thread):
     def stop(self):
         self._halt.set()
         if self.is_alive(): self.join(8)
+
+
+class MotionChannel:
+    """The launcher's end of the motion monitor: a local socket (AF_UNIX, which Python's socket module does not offer on
+    Windows: made with Winsock, then used as any socket). path: at most 107 bytes. close() removes the directory."""
+    def __init__(self):
+        self.directory = tempfile.mkdtemp(prefix='nexus-'); self.path = os.path.join(self.directory, 'motion'); self.socket = None
+
+    def arguments(self):
+        """QEMU's side ([] when the path is too long or has a character QEMU's option syntax gives a meaning)."""
+        if len(os.fsencode(self.path)) > 107 or ',' in self.path or not self.path.isascii(): return []
+        return ['-chardev', 'socket,id=nexusmotion,path=' + self.path + ',server=on,wait=off', '-mon', 'chardev=nexusmotion,mode=control']
+
+    def open(self):
+        import ctypes
+        if self.socket is not None: self.socket.close(); self.socket = None
+        socket.socket().close()                                                     # Winsock is started
+        winsock = ctypes.WinDLL('ws2_32', use_last_error=True); winsock.socket.restype = ctypes.c_size_t
+        handle = winsock.socket(1, 1, 0)                                            # AF_UNIX, SOCK_STREAM
+        if handle == ctypes.c_size_t(-1).value: raise OSError('no local sockets (%d)' % winsock.WSAGetLastError())
+        address = ((1).to_bytes(2, 'little') + os.fsencode(self.path)).ljust(110, b'\0')
+        if winsock.connect(ctypes.c_size_t(handle), address, len(address)):
+            error = winsock.WSAGetLastError(); winsock.closesocket(ctypes.c_size_t(handle)); raise OSError('motion socket: %d' % error)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM, 0, fileno=handle); self.socket.settimeout(1.0)
+
+    def send(self, data):
+        if self.socket is None: raise OSError('the motion socket is closed')
+        self.socket.sendall(data)
+
+    def receive(self):
+        if self.socket is None: raise OSError('the motion socket is closed')
+        if not self._readable(0): return b''
+        data = self.socket.recv(65536)
+        if not data: raise EOFError('QEMU closed the motion socket')
+        return data
+
+    def _readable(self, seconds):
+        import select
+        return bool(select.select([self.socket], [], [], seconds)[0])
+
+    def idle(self, seconds): self._readable(seconds)                                # Qmp.wait: until something arrives
+
+    def close(self):
+        if self.socket is not None:
+            try: self.socket.close()
+            except OSError: pass
+            self.socket = None
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+
+def surface_position(x, y, width, height, surface):
+    """Client-area point x,y of a window of width x height -> pixel of the guest's picture, which SDL shows as large as
+    fits, centred (None: beside it)."""
+    if width <= 0 or height <= 0: return None
+    scale = min(width / surface[0], height / surface[1])
+    px = int((x - (width - surface[0] * scale) / 2) // scale); py = int((y - (height - surface[1] * scale) / 2) // scale)
+    return (px, py) if 0 <= px < surface[0] and 0 <= py < surface[1] else None
+
+
+class HostPointer:
+    """Where the host's pointer is in the VM's window, in pixels of the guest's picture."""
+    def __init__(self, pid):
+        import ctypes
+        from ctypes import wintypes
+        self.pid, self.ctypes, self.wintypes = pid, ctypes, wintypes; user32 = self.user32 = ctypes.WinDLL('user32')
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]; user32.WindowFromPoint.restype = wintypes.HWND
+        user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]; user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        try:   # one coordinate system whatever the windows' DPI awareness: physical pixels (per monitor, version 2; of this thread)
+            user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]; user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        except AttributeError: pass
+
+    def position(self, surface):
+        point = self.wintypes.POINT()
+        if not self.user32.GetCursorPos(self.ctypes.byref(point)): return None       # the secure desktop (lock screen, UAC)
+        window = self.user32.WindowFromPoint(point); owner = self.wintypes.DWORD()
+        if not window: return None
+        self.user32.GetWindowThreadProcessId(window, self.ctypes.byref(owner))
+        if owner.value != self.pid: return None
+        area = self.wintypes.RECT()
+        if not self.user32.ScreenToClient(window, self.ctypes.byref(point)) or not self.user32.GetClientRect(window, self.ctypes.byref(area)): return None
+        return surface_position(point.x, point.y, area.right, area.bottom, surface)
+
+
+class PointerMotion(threading.Thread):
+    """Hands the host pointer's position to the guest's tablet `rate` times a second while it moves over the VM's window.
+
+    surface(): the guest picture's (width, height), None while it is not known; paused(): a program has the pointer
+    locked (the relative mouse is in charge). pointer: position(surface) as HostPointer. Ends by itself on any error."""
+    def __init__(self, channel, rate, surface, paused, alive=lambda: True, pointer=None, log=None):
+        super().__init__(daemon=True, name='nexus-pointer-motion')
+        self.channel, self.rate, self.surface, self.paused, self.alive, self.make_pointer, self.log = channel, max(60, rate or 0), surface, paused, alive, pointer, log
+        self.sent = 0; self.error = None; self._halt = threading.Event()
+
+    def _connect(self):
+        while self.alive() and not self._halt.is_set():
+            try: self.channel.open(); return True
+            except OSError as error: self.error = str(error)                         # QEMU has not made the socket yet
+            if self._halt.wait(0.2): break
+        return False
+
+    def run(self):
+        try:
+            pointer = self.make_pointer()
+            if not self._connect(): return
+            self.error = None; qmp = Qmp(self.channel, keep_going=self.alive); qmp.ready()
+            step = 1.0 / self.rate; last = None; moved = 0.0; due = time.perf_counter()
+            while self.alive() and not self._halt.is_set():
+                surface = self.surface(); now = time.perf_counter()
+                place = pointer.position(surface) if surface and not self.paused() else None
+                if place is not None and place != last:
+                    # the value QEMU's own window computes for this pixel: both sources agree
+                    qmp.cmd('input-send-event', {'events': [{'type': 'abs', 'data': {'axis': axis, 'value': value * 0x7fff // size}}
+                                                            for axis, value, size in (('x', place[0], surface[0]), ('y', place[1], surface[1]))]})
+                    self.sent += 1; moved = now
+                last = place
+                qmp.drain()                                                          # QEMU's events: read as they come
+                due += step if now - moved < 1.0 else 0.012                          # a resting pointer is looked at less often
+                now = time.perf_counter()
+                if due > now: time.sleep(due - now)
+                else: due = now
+        except Exception as error:      # noqa: BLE001 - the window's own input goes on
+            if not self._halt.wait(0.3) and self.alive():                            # not just QEMU ending: its socket closes a moment before the process is gone
+                self.error = '%s: %s' % (type(error).__name__, error)
+                if self.log: self.log('[motion] ended: ' + self.error[:300])
+        finally: self.channel.close()
+
+    def stop(self):
+        self._halt.set()
+        if self.is_alive(): self.join(8)
+        else: self.channel.close()
