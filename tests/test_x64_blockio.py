@@ -4,9 +4,13 @@ synchronous disk I/O (arch/x86_64/blockio_user.c booted as /sbin/init, as root).
 Each controller (NVMe on q35, AHCI on q35, IDE on pc) runs twice on the same kernel: with the kernel option
 blockio.spin (disk waits keep the big lock, the previous behaviour: "before") and without it ("after"). The test asserts
 that "after" keeps at least MIN_RATIO (0.2) of the syscall rate measured alone and 20 points more than "before" (which
-is ~0%), and that the disk I/O keeps at least half its "before" throughput (it must not starve either). What "after"
+is ~0%), and that the disk I/O keeps at least half its throughput (it must not starve either): half of "before", or half
+of what the disk does alone in the same run, because the speed of the host's disk changes between two runs. What "after"
 still loses is the I/O task's CPU time under the big lock (copies, FAT, page cache), not its disk waits: measured 28-98%,
 the lower values with fast host disks (2026-10-29: ~240 MiB/s, 28-46%).
+The guest measures in short windows that take turns. A controller whose rates miss the limits is measured once more, both
+runs: other work on the PC does not hit twice, a kernel that keeps the lock misses them every time (~0%, as "before"
+shows). A crash, a failed check or a hang is never repeated.
 
 Usage: test_x64_blockio.py [work dir] [out dir] [--smp N] [--bus nvme,ahci,ide] [--whpx] [--min-ratio R] [--repeat N]"""
 from pathlib import Path
@@ -57,26 +61,34 @@ def run(bus, spin, attempt):
     except subprocess.TimeoutExpired: code = 'timeout'
     log = serial.read_text(errors='replace') if serial.exists() else ''
     disk.unlink(missing_ok=True)
-    m = re.search(r'BLOCKIO RESULT ratio=([0-9.]+) io_mib_s=([0-9.]+)', log)
+    m = re.search(r'BLOCKIO RESULT ratio=([0-9.]+) io_mib_s=([0-9.]+) io_alone=([0-9.]+)', log)
     bad = [w for w in ('BLOCKIO FAIL', 'KERNEL_FAULT', '[64] FAIL', 'uncontained', 'BLOCKIO request from a task-less') if w in log]
     if code != 33 or not m or bad or (spin and 'keep the big lock' not in log):
         print('FAIL', tag, 'exit', code, bad); print(log[-5000:]); return None
     for line in log.splitlines():
         if 'BLOCKIO syscall rate' in line: print('   ', tag, line.split('BLOCKIO ', 1)[1])
-    return float(m.group(1)), float(m.group(2))
+    return tuple(float(value) for value in m.groups())
+
+
+def measure(bus, attempt):
+    """'PASS', 'FAIL' (it broke) or 'MISSED' (it ran to the end, but too slowly)."""
+    before, after = run(bus, True, attempt), run(bus, False, attempt)
+    if not before or not after: return 'FAIL'
+    # on a busy host the calls get less of the CPU than the disk thread: 30 times the rate with the lock held is as good a proof
+    faster = after[0] >= options.min_ratio and after[0] >= before[0] + 0.2 or after[0] >= 0.05 and after[0] >= before[0] * 30
+    pace = after[1] >= min(before[1], after[2]) * 0.5   # the disk keeps its pace too
+    result = 'PASS' if faster and pace else 'MISSED'
+    print(result, f'{bus}: syscall rate during disk I/O {before[0]:.0%} of alone with the big lock held in disk waits, '
+          f'{after[0]:.0%} without; disk I/O {before[1]:.1f} -> {after[1]:.1f} MiB/s ({after[2]:.1f} alone)', flush=True)
+    return result
 
 
 failures = 0
 for bus in options.bus.split(','):
     for attempt in range(options.repeat):
-        before, after = run(bus, True, attempt), run(bus, False, attempt)
-        if not before or not after: failures += 1; continue
-        # on a busy host the calls get less of the CPU than the disk thread: 30 times the rate with the lock held is as good a proof
-        faster = after[0] >= options.min_ratio and after[0] >= before[0] + 0.2 or after[0] >= 0.05 and after[0] >= before[0] * 30
-        ok = faster and after[1] >= before[1] * 0.5   # the disk keeps its pace too
-        print('PASS' if ok else 'FAIL', f'{bus}: syscall rate during disk I/O {before[0]:.0%} of alone with the big lock held in disk waits, '
-              f'{after[0]:.0%} without; disk I/O {before[1]:.1f} -> {after[1]:.1f} MiB/s', flush=True)
-        if not ok: failures += 1
+        result = measure(bus, attempt)
+        if result == 'MISSED': print(f'{bus}: measured once more', flush=True); result = measure(bus, f'{attempt}-again')
+        if result != 'PASS': failures += 1; print('FAIL', bus, flush=True)
 base.unlink(missing_ok=True)
 print('BLOCKIO TESTS', 'PASSED' if not failures else f'FAILED ({failures})')
 sys.exit(1 if failures else 0)
