@@ -6205,6 +6205,26 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - **Time server**: a server changed while a query runs replaces that query; a failed query is repeated after 30 s, then
   after doubled pauses up to an hour.
 
+## Files of a FUSE daemon: what may wait for it, and for how long (2026-12-24)
+
+- A daemon is another process: slow, wrong, stopped, dead or silent. Whoever asks it something waits without locks and can
+  be killed (`fuse.c call`); other signals wait for the answer. After the answer everything is looked up again: the file may
+  have been cut, closed, renamed, unlinked or unmounted meanwhile, and the daemon may have put another file under the name.
+- Work on everybody's behalf (`flush-fuse`, sync(2), the end of a lazily detached mount) has a limit per answer
+  (`DAEMON_PATIENCE`, 5 s: `task_set_daemon_patience`). A daemon that let it pass is left out until it answers anything
+  (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
+  A plain umount waits without limit; killed, it leaves the mount and the data. `umount -f` ends the connection at once:
+  every waiting call returns an error, also in a mount that is still in use.
+- The kernel knows a daemon's file by its node (nodeid + generation, `fuse.c new_node`), never by the inode number the daemon
+  reports. A node keeps its type; attributes with an impossible type or size are EIO. RELEASE is only waited for at umount.
+- `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 14 cases with a time limit each;
+  its daemon has knobs per opcode (hang, delay, error). `--case NAME` runs one of them. Also in `tests/ci.py boot`.
+- The daemon is asked at every open(2), opendir, exec and access(2), with the caller's ids (`mnt_open_file`, `mnt_access`):
+  what one user has open or in the page cache says nothing about the next one.
+- Open: the first read, write and directory handle of a file stay with it until umount or unlink (a further one is released
+  at once); FLUSH only at umount; no FUSE_INTERRUPT; nodes are kept until umount; unprivileged mounts in a user namespace
+  are EPERM (Linux allows them since 4.18).
+
 ## Building from a clean clone, checks on GitHub (2026-12-24)
 
 - `python -I arch/x86_64/build.py build` on a fresh clone needs only Python (with Pillow), Rust with
