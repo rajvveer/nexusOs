@@ -892,6 +892,7 @@ int64_t bt_copy_in_vectors(const struct iovec64* v, unsigned count, uint64_t tot
     unsigned at = 0;
     for (unsigned i = 0; i < count; i++) {
         if (!v[i].size) continue;
+        if (v[i].size > max - at) return E_MSGSIZE;                        /* the room decides, whatever the caller summed up */
         if (bt_from_user(data + at, v[i].address, v[i].size)) return E_FAULT;
         at += (unsigned)v[i].size;
     }

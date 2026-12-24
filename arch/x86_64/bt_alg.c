@@ -4,11 +4,15 @@
  * bytes); accept() gives an operation socket (ENOKEY without a key). skcipher: sendmsg/write data (ALG_SET_OP control
  * message: ALG_OP_ENCRYPT/DECRYPT; ALG_SET_IV accepted, unused by ECB), read returns the processed whole blocks (a
  * partial block is EINVAL, as in Linux). hash: send/write data (MSG_MORE keeps the message open), read returns the
- * 16-byte AES-CMAC tag and starts a new message. Keys are wiped when the sockets close. Software AES (bt_crypto.c). */
+ * 16-byte AES-CMAC tag and starts a new message. Keys are wiped when the sockets close. Software AES (bt_crypto.c).
+ * Every length comes from the caller: it is compared with the room that is left, never added to something first. The
+ * software AES makes about 1.4 MB/s under the kernel lock, so a hash call takes at most 64 KiB (a short count, the
+ * message stays open for the rest) and lets others run after every 4 KiB. */
 #include "bt.h"
 #include "../../kernel/string.h"
 
 #define ALG_DATA 4096U
+#define ALG_HASH_CALL 65536U
 struct alg { uint64_t id; bool op, bound, keyed, encrypt, finished; int kind; uint8_t key[32]; unsigned key_bytes; struct bt_aes aes; struct bt_cmac cmac; bool cmac_open; unsigned used; uint8_t data[ALG_DATA], tag[16]; };
 static uint64_t alg_ids;
 static int64_t alg_io(void* object, const struct iovec64* v, unsigned count, uint64_t total, bool write, uint64_t flags);
@@ -22,13 +26,14 @@ bool alg_descriptor(struct open_file* f) { return fd_object(f, &alg_operations) 
 static struct alg* alg_new(void) { struct alg* a = bt_zalloc(sizeof(*a)); if (a) a->id = ++alg_ids; return a; }
 static void cmac_begin(struct alg* a) { if (!a->cmac_open) { bt_cmac_init(&a->cmac, &a->aes); a->cmac_open = true; } }
 static int64_t take(struct alg* a, const struct iovec64* v, unsigned count, uint64_t total, bool more) {
-    if (a->kind == 1 && a->used + total > ALG_DATA) return E_MSGSIZE;
+    if (a->kind == 1 && total > ALG_DATA - a->used) return E_MSGSIZE;       /* used never passes ALG_DATA */
     uint8_t chunk[256]; uint64_t at = 0;
     for (unsigned i = 0; i < count; i++) for (uint64_t off = 0; off < v[i].size;) {
+        if (at >= ALG_HASH_CALL) return (int64_t)at;                        /* a short count: no tag yet, the message stays open */
         unsigned n = v[i].size - off < sizeof(chunk) ? (unsigned)(v[i].size - off) : sizeof(chunk);
         if (bt_from_user(chunk, v[i].address + off, n)) return E_FAULT;
-        if (a->kind == 1) { memcpy(a->data + a->used, chunk, n); a->used += n; }
-        else { cmac_begin(a); bt_cmac_update(&a->cmac, chunk, n); }
+        if (a->kind == 1) { if (n > ALG_DATA - a->used) return at ? (int64_t)at : E_MSGSIZE; memcpy(a->data + a->used, chunk, n); a->used += n; }
+        else { cmac_begin(a); bt_cmac_update(&a->cmac, chunk, n); if ((at + n) / ALG_DATA != at / ALG_DATA) task_yield(); }
         off += n; at += n;
     }
     if (a->kind == 2 && !more) { cmac_begin(a); bt_cmac_final(&a->cmac, a->tag); a->cmac_open = false; a->finished = true; }
@@ -41,10 +46,13 @@ static int64_t give(struct alg* a, const struct iovec64* v, unsigned count, uint
         return bt_copy_out_vectors(v, count, a->tag, total < 16 ? (unsigned)total : 16);
     }
     if (a->used % 16) return E_INVAL;
-    unsigned n = (unsigned)(total < a->used ? total : a->used) & ~15U;
-    for (unsigned i = 0; i < n; i += 16) { if (a->encrypt) bt_aes_encrypt(&a->aes, a->data + i); else bt_aes_decrypt(&a->aes, a->data + i); }
-    int64_t r = bt_copy_out_vectors(v, count, a->data, n);
-    bt_move(a->data, a->data + n, a->used - n); a->used -= n; return r;
+    unsigned n = (unsigned)(total < a->used ? total : a->used) & ~15U; if (!n) return 0;
+    uint8_t* out = bt_zalloc(n); if (!out) return E_NOMEM;
+    memcpy(out, a->data, n); bt_move(a->data, a->data + n, a->used - n); a->used -= n;   /* off the socket first: nothing below looks at it again */
+    for (unsigned i = 0; i < n; i += 16) { if (a->encrypt) bt_aes_encrypt(&a->aes, out + i); else bt_aes_decrypt(&a->aes, out + i); }
+    int64_t r = bt_copy_out_vectors(v, count, out, n);
+    { volatile uint8_t* p = out; for (unsigned i = 0; i < n; i++) p[i] = 0; }
+    bt_free(out, n); return r;
 }
 static int64_t alg_io(void* object, const struct iovec64* v, unsigned count, uint64_t total, bool write, uint64_t flags) {
     struct alg* a = object; if (!a->op) return E_NOTCONN;
@@ -109,7 +117,7 @@ int64_t alg_call(struct registers* r, struct open_file* f) {
             if (bt_from_user(control, m.control, n)) { result = E_FAULT; break; }
             for (uint64_t at = 0; at + 16 <= n;) {
                 uint64_t len; int level, type; memcpy(&len, control + at, 8); memcpy(&level, control + at + 8, 4); memcpy(&type, control + at + 12, 4);
-                if (len < 16 || at + len > n) { result = E_INVAL; break; }
+                if (len < 16 || len > n - at) { result = E_INVAL; break; }
                 if (level == 279 && type == 3) { if (len < 20) { result = E_INVAL; break; } uint32_t op; memcpy(&op, control + at + 16, 4); if (op > 1) { result = E_INVAL; break; } a->encrypt = op == 1; }
                 at += (len + 7) & ~7ULL;
             }

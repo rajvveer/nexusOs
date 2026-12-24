@@ -793,8 +793,8 @@ static int64_t sock_io(void* object, const struct iovec64* v, unsigned count, ui
     struct l2sock* s = object;
     if (s->listening) return E_NOTCONN;
     if (write) {
+        if (total > 65535) return E_MSGSIZE;                               /* the raw length of the caller: before anything is allocated for it */
         uint8_t* buffer = bt_zalloc(total ? total : 1); if (!buffer) return E_NOMEM;
-        if (total > 65535) { bt_free(buffer, total); return E_MSGSIZE; }
         int64_t n = bt_copy_in_vectors(v, count, total, buffer, (unsigned)total);
         if (n >= 0) n = sock_send(s, buffer, (unsigned)n, flags);
         bt_free(buffer, total ? total : 1); return n;
