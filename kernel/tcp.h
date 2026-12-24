@@ -218,6 +218,15 @@ typedef struct tcp_conn {
     uint8_t     listen_family;  /* listener: 0 both, 4 IPv4 only, 6 IPv6 only (IPv6 endpoints are address handles) */
     uint32_t    queue_seq;      /* listener: handshakes completed; child: its place in the queue */
     struct tcp_conn* parent;    /* child: its listener until accepted */
+
+    /* A closing connection no socket owns any more (tcp_reap_unowned): the tick it was seen first (0 = owned) and the
+     * tick the peer last acknowledged something new. */
+    uint32_t    unowned_since, unowned_progress;
+
+    /* RFC 5961: the largest window the peer ever offered (how far behind an old acknowledgement may lie) and the
+     * time of the last challenge ACK. */
+    uint32_t    max_window;
+    uint64_t    challenge_ns;
 #else
     uint16_t    last_adv_wnd;   /* window value in the last segment we sent */
 #endif
