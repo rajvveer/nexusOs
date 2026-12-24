@@ -219,11 +219,11 @@ follow() {   # url file limit seconds
 gave_up() { fail "${WHY%% *}" "${WHY#* }"; }
 small() {   # name file limit: a small file, whole
     : > "$2"
-    if ! follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; then
-        [ "$HTTP" != 404 ] || fail 5 "the update server has no update information for channel $CHANNEL"
-        gave_up
-    fi
+    follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; bad=$?
     [ "$(size_of "$2")" -le "$3" ] || fail 6 "refused: $1 on the update server is larger than an index can be"
+    [ "$bad" = 0 ] && return
+    [ "$HTTP" != 404 ] || fail 5 "the update server has no update information for channel $CHANNEL"
+    gave_up
 }
 prepare_network() {
     need_slots

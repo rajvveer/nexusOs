@@ -4,6 +4,7 @@
  * apt list. Changes run /usr/lib/nexus/nexus-pkg-helper through sudo with the password typed into the window, so
  * sudoers (group sudo) and PAM decide; the helper reports apt's progress (APT::Status-Fd) on stdout and its log on
  * stderr. A change that runs is finished even when the window is closed.
+ * The Updates page starts with NexusOS itself: what nexus-update found (aurora_update.h), Download, Install and restart.
  * /usr/bin/nexus-software starts "aurora-app software". "[64] SOFTWARE ..." lines on stdout: tests/test_x64_software.py. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -16,11 +17,13 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <xkbcommon/xkbcommon.h>
 #include "aurora_apps.h"
 #include "aurora_host.h"
 #include "aurora_ui.h"
+#include "aurora_update.h"
 #include "../../kernel/window.h"
 
 enum tab { EXPLORE, INSTALLED, UPDATES };
@@ -52,9 +55,11 @@ static struct ui_scroll scroll, log_scroll; static int win_w, win_h, total, log_
 static char message[256], log_text[16384]; static bool message_bad; static uint64_t told_at; static size_t log_size; static int progress;
 static char op[16], args[8][96], op_label[96]; static int arg_count;
 static pid_t job_pid = -1; static int job_out = -1, job_err = -1; static char status_line[512]; static size_t status_len;
-enum { TAB = 1, CATEGORY, FIND, ROW, BACK, PRIMARY, CHECK, SCOPE, BAR, STRIP_LOG, STRIP_CLOSE, LOG_BAR };
-static int mark[7][2];   /* control centres for the log: primary, search, row 0, tab 1, tab 2, check, password button */
-enum { M_PRIMARY, M_SEARCH, M_ROW, M_TAB1, M_TAB2, M_CHECK, M_AUTH };
+enum { TAB = 1, CATEGORY, FIND, ROW, BACK, PRIMARY, CHECK, SCOPE, BAR, STRIP_LOG, STRIP_CLOSE, LOG_BAR, CORE };
+static int mark[8][2];   /* control centres for the log: primary, search, row 0, tab 1, tab 2, check, password button, NexusOS */
+enum { M_PRIMARY, M_SEARCH, M_ROW, M_TAB1, M_TAB2, M_CHECK, M_AUTH, M_CORE };
+static struct aurora_update core; static uint64_t core_at;   /* NexusOS itself */
+static bool core_waits(void) { return core.status == UPDATE_AVAILABLE || core.status == UPDATE_READY || core.status == UPDATE_INSTALLED; }
 
 static void say(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char* fmt, ...) { va_list ap; va_start(ap, fmt); printf("[64] SOFTWARE "); vprintf(fmt, ap); printf("\n"); va_end(ap); fflush(stdout); }
@@ -132,9 +137,10 @@ static void read_details(char* text) {
 static void start_job(const char* password);
 static void ask_password(void) {
     static const struct { const char *op, *title, *what, *yes; } texts[] = {{"install", "Install %s?", "It is downloaded from the Debian servers together with the packages it needs.", "Install"}, {"remove", "Remove %s?", "", "Remove"},
-        {"update", "Look for updates?", "Downloads the current list of software from the Debian servers.", "Continue"}, {"upgrade", "Install all updates?", "Programs that are open keep their old version until they are started again.", "Update all"}};
-    char title[160], text[700]; int k = 0; while (k < 3 && strcmp(texts[k].op, op)) k++;
-    snprintf(title, sizeof(title), k == 0 ? "Install %s?" : k == 1 ? "Remove %s?" : "%s", k < 2 ? op_label : texts[k].title);
+        {"update", "Look for updates?", "Downloads the current list of software from the Debian servers.", "Continue"}, {"upgrade", "Install all updates?", "Programs that are open keep their old version until they are started again.", "Update all"},
+        {"system-download", "Download NexusOS %s?", "Only downloads and checks it. Nothing changes until you install it.", "Download"}, {"system-upgrade", "Install NexusOS %s?", "The computer restarts to start the new version: save your work first. If it does not start, the version you have now comes back by itself.", "Install and restart"}};
+    char title[160], text[700]; int k = 0; while (k < 5 && strcmp(texts[k].op, op)) k++;
+    snprintf(title, sizeof(title), k == 0 ? "Install %s?" : k == 1 ? "Remove %s?" : k == 4 ? "Download NexusOS %s?" : k == 5 ? "Install NexusOS %s?" : "%s", k < 2 || k > 3 ? op_label : texts[k].title);
     char others[400] = "", *sim = queries[Q_SIMULATE].buf; int more = 0;
     if (k == 1 && sim) for (char* l = strstr(sim, "Remv "); l; l = strstr(l + 5, "\nRemv ")) { if (*l == '\n') l++; char name[96]; if (sscanf(l + 5, "%95[^ ]", name) != 1 || !strcmp(name, args[0])) continue; size_t n = strlen(others); if (more++ < 6) snprintf(others + n, sizeof(others) - n, "%s%s", n ? ", " : "", name); }
     if (more) { char tail[32] = ""; if (more > 6) snprintf(tail, sizeof(tail), " and %d more", more - 6); snprintf(text, sizeof(text), "This also removes %d package%s that need%s it: %s%s.\n\nType your password to allow it.", more, more == 1 ? "" : "s", more == 1 ? "s" : "", others, tail); }
@@ -217,13 +223,13 @@ static void start_job(const char* password) {
     close(in[0]); close(out[1]); close(err[1]); char secret[1100]; int len = snprintf(secret, sizeof(secret), "%s\n", password); if (len > 0 && write(in[1], secret, (size_t)len) < 0) {} close(in[1]); explicit_bzero(secret, sizeof(secret));
     job_out = out[0]; job_err = err[0]; fcntl(job_out, F_SETFL, O_NONBLOCK); fcntl(job_err, F_SETFL, O_NONBLOCK); job_pid = pid; progress = 0; log_size = 0; log_text[0] = 0; status_len = 0;
     say("JOB start op=%s count=%d first=%s", op, arg_count, arg_count ? args[0] : "-"); char line[160];
-    if (!strcmp(op, "install")) snprintf(line, sizeof(line), "Installing %s...", op_label); else if (!strcmp(op, "remove")) snprintf(line, sizeof(line), "Removing %s...", op_label); else snprintf(line, sizeof(line), "%s", !strcmp(op, "update") ? "Getting the list of software..." : "Installing updates...");
+    if (!strcmp(op, "install")) snprintf(line, sizeof(line), "Installing %s...", op_label); else if (!strcmp(op, "remove")) snprintf(line, sizeof(line), "Removing %s...", op_label); else if (!strncmp(op, "system-", 7)) snprintf(line, sizeof(line), "%s NexusOS %s...", !strcmp(op, "system-upgrade") ? "Installing" : "Downloading", op_label); else snprintf(line, sizeof(line), "%s", !strcmp(op, "update") ? "Getting the list of software..." : "Installing updates...");
     tell(false, line);
 }
 static void status_input(const char* line) {   /* dlstatus:N:PERCENT:text  pmstatus:PKG:PERCENT:text  pmerror:PKG:PERCENT:text */
     char kind[16], rest[400]; if (sscanf(line, "%15[^:]:%399[^\n]", kind, rest) != 2) return;
     char* a = strchr(rest, ':'); if (!a) return; char* b = strchr(a + 1, ':'); if (!b) return; *b = 0; double pct = atof(a + 1); bool load = !strcmp(kind, "dlstatus");
-    if (load || !strcmp(kind, "pmstatus")) { int p = !strcmp(op, "update") ? (int)pct : load ? (int)(pct * 0.3) : 30 + (int)(pct * 0.7); if (p > progress) progress = p > 100 ? 100 : p; if (b[1]) snprintf(message, sizeof(message), "%s", b + 1); say("PROGRESS %d %s", progress, kind); }
+    if (load || !strcmp(kind, "pmstatus")) { int p = !strcmp(op, "update") || !strcmp(op, "system-download") ? (int)pct : load ? (int)(pct * 0.3) : 30 + (int)(pct * 0.7); if (p > progress) progress = p > 100 ? 100 : p; if (b[1]) snprintf(message, sizeof(message), "%s", b + 1); say("PROGRESS %d %s", progress, kind); }
     else if (!strcmp(kind, "pmerror")) { snprintf(message, sizeof(message), "%s", b + 1); message_bad = true; }
 }
 static bool job_events(void) {
@@ -236,8 +242,13 @@ static bool job_events(void) {
     job_pid = -1; int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status); char line[200];
     bool auth = strstr(log_text, "incorrect password") || strstr(log_text, "no password was provided") || strstr(log_text, "Sorry, try again"), denied = strstr(log_text, "not in the sudoers") || strstr(log_text, "not allowed to execute");
     bool offline = strstr(log_text, "Could not resolve") || strstr(log_text, "Temporary failure resolving") || strstr(log_text, "Could not connect") || strstr(log_text, "Network is unreachable");
-    say("JOB done op=%s status=%d auth=%d denied=%d", op, code, auth, denied); progress = 100;
-    if (!code && !offline) { if (!strcmp(op, "install") || !strcmp(op, "remove")) snprintf(line, sizeof(line), "%s is %s.", op_label, op[0] == 'i' ? "installed" : "removed"); else snprintf(line, sizeof(line), "%s", !strcmp(op, "update") ? "The list of software is up to date." : "All updates are installed."); tell(false, line); }
+    say("JOB done op=%s status=%d auth=%d denied=%d", op, code, auth, denied); progress = 100; aurora_update_read(&core);
+    if (!strncmp(op, "system-", 7) && !auth && !denied) {   /* nexus-update says itself what is wrong (pmerror) */
+        if (code) { snprintf(line, sizeof(line), "%.190s", message_bad ? message : "It did not work. The log tells why"); if (line[0] >= 'a' && line[0] <= 'z') line[0] -= 32; size_t n = strlen(line); if (n && line[n - 1] != '.' && line[n - 1] != ')') strcat(line, "."); tell(true, line); }
+        else { snprintf(line, sizeof(line), !strcmp(op, "system-upgrade") ? "NexusOS %s is installed. The computer restarts now." : core.status == UPDATE_READY ? "NexusOS %s is ready to install." : "NexusOS is up to date.%.0s", op_label); tell(false, line); }
+        return true;
+    }
+    if (!code && !offline) { if (!strcmp(op, "install") || !strcmp(op, "remove")) snprintf(line, sizeof(line), "%s is %s.", op_label, op[0] == 'i' ? "installed" : "removed"); else snprintf(line, sizeof(line), "%s", !strcmp(op, "update") ? "The list of software is up to date." : "All updates are installed."); if (!strcmp(op, "update") && (core.status == UPDATE_AVAILABLE || core.status == UPDATE_READY)) snprintf(line, sizeof(line), "NexusOS %s is available. The list of software is up to date.", core.version); tell(false, line); }
     else if (denied) tell(true, "Your account may not change software. Ask an administrator."); else if (auth) tell(true, "Wrong password. Nothing was changed.");
     else if (offline) tell(true, "The Debian servers cannot be reached. Check the network connection."); else if (strstr(log_text, "Unable to locate package")) tell(true, "The servers no longer have this version. Check for updates, then try again.");
     else if (strstr(log_text, "Could not get lock") || strstr(log_text, "is held by process")) tell(true, "Another program is changing software now. Try again in a moment."); else if (strstr(log_text, "enough free space")) tell(true, "There is not enough free space on the disk."); else tell(true, "It did not work. The log tells why.");
@@ -272,6 +283,48 @@ static void icon(int x, int y, int size, const char* name) {
     char letter[2] = {name[0], 0}; const char* l = label_of(name); letter[0] = l[0] >= 'a' && l[0] <= 'z' ? l[0] - 32 : l[0]; ui_txt_c(x + size / 2, y + size / 2, letter, size * 48 / 100, 1, 0xFFFFFF);
 }
 static const char* bytes_text(char* out, size_t size, long bytes) { if (bytes >= 1L << 30) snprintf(out, size, "%.1f GB", (double)bytes / (1L << 30)); else if (bytes >= 1 << 20) snprintf(out, size, "%.1f MB", (double)bytes / (1 << 20)); else snprintf(out, size, "%ld KB", (bytes + 1023) / 1024); return out; }
+/* NexusOS itself: the card at the top of Updates */
+static void restart_now(bool yes) {   /* logind lets the user at the screen restart the computer (nexus_logind.c) */
+    if (!yes) return;
+    pid_t pid = fork(); if (pid < 0) { tell(true, "The restart could not be started."); return; }
+    if (!pid) { if (!fork()) { execlp("dbus-send", "dbus-send", "--system", "--dest=org.freedesktop.login1", "--type=method_call", "/org/freedesktop/login1", "org.freedesktop.login1.Manager.Reboot", "boolean:false", (char*)NULL); _exit(127); } _exit(0); }
+    waitpid(pid, NULL, 0); say("CORE restart"); tell(false, "The computer restarts now.");
+}
+static void core_act(void) {
+    if (job_pid > 0 || ui_asking() || core.activity != UPDATE_IDLE) return;
+    snprintf(op_label, sizeof(op_label), "%s", core.version);
+    if (core.status == UPDATE_AVAILABLE || core.status == UPDATE_ROLLED_BACK) request("system-download", NULL); else if (core.status == UPDATE_READY) request("system-upgrade", NULL);
+    else if (core.status == UPDATE_INSTALLED) ui_ask("Restart now?", "Open programs are closed: save your work first.", "Restart", 0, restart_now);
+}
+static int draw_core(int x, int y, int w) {   /* returns its bottom */
+    bool mine = job_pid > 0 && !strncmp(op, "system-", 7), busy = mine || core.activity != UPDATE_IDLE; char title[160], text[600], size[32], when[48] = ""; const char* button = NULL; uint32_t tint = 0x5E5CE6; int glyph = G_ARROW_UP, tx = x + 78;
+    const char* now = core.running[0] ? core.running : "an older version"; snprintf(title, sizeof(title), "NexusOS %s", core.running); text[0] = 0;
+    if (core.checked > 0) { time_t t = (time_t)core.checked; struct tm tm; if (localtime_r(&t, &tm)) strftime(when, sizeof(when), "%e %B, %H:%M", &tm); }
+    switch (core.status) {
+    case UPDATE_NONE: glyph = G_INFO; tint = 0x64697A; snprintf(text, sizeof(text), "Check for updates also looks for a new version of the system."); break;
+    case UPDATE_CURRENT: glyph = G_CHECK; tint = 0x34C759; snprintf(text, sizeof(text), "This is the newest version.%s%s%s", when[0] ? " Last looked on " : "", when + (when[0] == ' '), when[0] ? "." : ""); break;
+    case UPDATE_AVAILABLE: snprintf(title, sizeof(title), "NexusOS %s is available", core.version); snprintf(text, sizeof(text), "This computer runs %s. The download is %s.", now, bytes_text(size, sizeof(size), (long)core.size)); button = "Download"; break;
+    case UPDATE_READY: snprintf(title, sizeof(title), "NexusOS %s is ready", core.version); snprintf(text, sizeof(text), "It is downloaded and its signature is checked. This computer runs %s; it restarts once for the update.", now); button = "Install and restart"; break;
+    case UPDATE_INSTALLED: glyph = G_CLOCK; tint = 0xFF9F0A; snprintf(title, sizeof(title), "NexusOS %s is installed", core.version); snprintf(text, sizeof(text), "It starts with the next restart. If it does not start, %s comes back by itself.", now); button = "Restart"; break;
+    case UPDATE_ROLLED_BACK: glyph = G_RESTORE; tint = 0xFF9F0A; snprintf(title, sizeof(title), "NexusOS %s did not start", core.version); snprintf(text, sizeof(text), "This computer went back to %s. Nothing of yours was changed. It is not downloaded again unless you want to try once more.", now); button = "Download again"; break;
+    case UPDATE_UNSUPPORTED: glyph = G_INFO; tint = 0x64697A; snprintf(text, sizeof(text), "%s%s.", core.reason[0] >= 'a' && core.reason[0] <= 'z' ? (char[]){(char)(core.reason[0] - 32), 0} : "", core.reason + (core.reason[0] >= 'a' && core.reason[0] <= 'z')); break;
+    }
+    int bw = button ? ui_button_w(button, 0) : 0, tw = w - 78 - 18 - (bw ? bw + 16 : 0), percent = mine ? progress : core.activity == UPDATE_DOWNLOADING ? core.percent : 0;
+    static int height; ui_card(x, y, w, height); int top = y; y += 18;   /* the height of the last frame; the first one is not seen */
+    ui_grad(x + 18, y, 44, 44, 12, ui_shade(tint, 8), ui_shade(tint, -24)); ui_glyph(glyph, x + 29, y + 11, 22, 0xFFFFFF); if (button) { ui_button(UI_ID(CORE, 0), x + w - 18 - bw, y + 5, bw, 34, button, 0, (core.status == UPDATE_ROLLED_BACK ? 0 : UI_PRIMARY) | (busy || job_pid > 0 ? UI_OFF : 0)); set_mark(M_CORE, x + w - 18 - bw / 2, y + 22); }
+    ui_txt_fit(tx, y + 10, tw, title, 16, 1, UI_TEXT); y = ui_para(tx, y + 24, tw, text, 13, 18, UI_SUB, 5);
+    if (busy) {
+        const char* what = mine ? message : core.activity == UPDATE_CHECKING ? "Asking the update server..." : core.activity == UPDATE_INSTALLING ? "Installing..." : "Downloading in the background..."; char p[16]; snprintf(p, sizeof(p), "%d %%", percent);
+        y += 16; ui_txt_fit(tx, y, w - 78 - 80, what, 13, 0, UI_TEXT); if (mine || core.activity == UPDATE_DOWNLOADING) { ui_txt_r(x + w - 18, y, p, 13, 1, UI_SUB); ui_progress(tx, y + 13, w - 78 - 18, 5, percent * 10, ui_accent); y += 20; } y += 8;
+    } else if (core.error[0] && core.status != UPDATE_UNSUPPORTED) {
+        bool refused = core.error_code == 6; snprintf(text, sizeof(text), "Last attempt: %s", core.error); ui_glyph(G_WARN, tx, y + 7, 15, refused ? UI_RED : UI_ORANGE); y = ui_para(tx + 22, y + 6, w - 78 - 18 - 22, text, 13, 18, refused ? 0xFF8A80 : UI_SUB, 4);
+    }
+    if (core.notes[0] && core.status != UPDATE_CURRENT && core.status != UPDATE_NONE && core.status != UPDATE_UNSUPPORTED) {
+        y += 12; ui_hair(tx, y, w - 78); y += 10; ui_txt(tx, y + 7, "What is new", 13, 1, UI_TEXT); y += 20;
+        for (const char* s = core.notes; *s;) { int n = (int)strcspn(s, "\n"); char note[320]; snprintf(note, sizeof(note), "%.*s", n, s); ui_dot(tx + 4, y + 9, 2, UI_FAINT); y = ui_para(tx + 16, y, w - 78 - 18 - 16, note, 13, 18, 0xC9CBD2, 6) + 2; s += n; if (*s) s++; }
+    }
+    y += 16; if (y - top != height) { height = y - top; app_redraw(); } return y;
+}
 static void primary(int right, int cy, bool small) {   /* Install / Remove, or how far it is */
     bool mine = job_pid > 0 && arg_count && !strcmp(args[0], sel.name); int w = small ? 92 : 116, h = 34, x = right - w; set_mark(M_PRIMARY, x + w / 2, cy);
     if (mine) { char line[24]; snprintf(line, sizeof(line), "%d %%", progress); ui_txt_c(x + w / 2, cy - 6, line, 13, 1, UI_TEXT); ui_progress(x, cy + 6, w, 5, progress * 10, ui_accent); return; }
@@ -320,8 +373,8 @@ static void draw_side(int h) {
     enum { SW = 214 }; ui_fill(0, 0, SW, h, UI_SIDE); ui_vhair(SW, 0, h); char badge[16]; int y = UI_HEADER + 4;
     ui_entry(UI_ID(FIND, 0), 12, y, SW - 24, 32, &search, !detail || search.text[0], "Search", G_SEARCH, 0); set_mark(M_SEARCH, SW / 2, y + 16); y += 46;
     ui_side_item(UI_ID(TAB, EXPLORE), 8, y, SW - 16, G_STAR, 0x0A84FF, "Explore", NULL, tab == EXPLORE && category < 0); y += 34; snprintf(badge, sizeof(badge), "%d", app_count);
-    ui_side_item(UI_ID(TAB, INSTALLED), 8, y, SW - 16, G_CHECK_CIRCLE, 0x30A852, "Installed", app_count ? badge : NULL, tab == INSTALLED); set_mark(M_TAB1, SW / 2, y + 16); y += 34; snprintf(badge, sizeof(badge), "%d", update_count);
-    ui_side_item(UI_ID(TAB, UPDATES), 8, y, SW - 16, G_REFRESH, 0xFF7A1A, "Updates", update_count > 0 ? badge : NULL, tab == UPDATES); set_mark(M_TAB2, SW / 2, y + 16); y += 46;
+    ui_side_item(UI_ID(TAB, INSTALLED), 8, y, SW - 16, G_CHECK_CIRCLE, 0x30A852, "Installed", app_count ? badge : NULL, tab == INSTALLED); set_mark(M_TAB1, SW / 2, y + 16); y += 34; int waiting = (update_count > 0 ? update_count : 0) + core_waits(); snprintf(badge, sizeof(badge), "%d", waiting);
+    ui_side_item(UI_ID(TAB, UPDATES), 8, y, SW - 16, G_REFRESH, 0xFF7A1A, "Updates", waiting ? badge : NULL, tab == UPDATES); set_mark(M_TAB2, SW / 2, y + 16); y += 46;
     ui_side_head(20, y, "Categories"); y += 26; for (int i = 0; i < C_COUNT; i++, y += 34) ui_side_item(UI_ID(CATEGORY, i), 8, y, SW - 16, categories[i].glyph, categories[i].tint, categories[i].name, NULL, tab == EXPLORE && category == i);
 }
 static int strip_height(void) { return strip || job_pid > 0 ? 56 + (log_open ? 190 : 0) : 0; }
@@ -351,10 +404,10 @@ static void draw(int id, int a, int b, int c, int d) {
         ui_empty(mx, my - 40, G_PACKAGE, "Get the list of software", "Once, then you can search more than 60,000 packages."); int bw = ui_button_w("Download the list", G_DOWNLOAD) + 12; ui_button(UI_ID(CHECK, 0), mx - bw / 2, my + 48, bw, 36, "Download the list", G_DOWNLOAD, UI_PRIMARY | (job_pid > 0 ? UI_OFF : 0)); set_mark(M_CHECK, mx, my + 66); y = top;
     } else if (tab == EXPLORE && !search.text[0]) y = draw_cards(x, top, cw, UI_HEADER, UI_HEADER + view);
     else {
-        y = top; bool waiting = tab == EXPLORE ? search_at || queries[Q_SEARCH].pid > 0 : tab == UPDATES ? update_count < 0 : queries[Q_INSTALLED].pid > 0;
+        y = top; if (tab == UPDATES) { y = draw_core(x, y, cw) + 22; my = y + 96 > my ? y + 96 : my; } bool waiting = tab == EXPLORE ? search_at || queries[Q_SEARCH].pid > 0 : tab == UPDATES ? update_count < 0 : queries[Q_INSTALLED].pid > 0;
         if (item_count) { snprintf(line, sizeof(line), tab == UPDATES ? (item_count == 1 ? "%d update is ready" : "%d updates are ready") : item_count == 1 ? "%d package" : item_count >= 400 && tab == EXPLORE ? "The best %d matches" : "%d packages", item_count); if (tab == INSTALLED && !all_packages && !search.text[0]) snprintf(line, sizeof(line), item_count == 1 ? "%d program" : "%d programs", item_count); ui_txt(x + 2, y + 6, line, 13, 0, UI_SUB); y = draw_rows(x, y + 24, cw, UI_HEADER, UI_HEADER + view); }
         else if (waiting) ui_empty(mx, my, tab == UPDATES ? G_REFRESH : G_SEARCH, tab == UPDATES ? "Looking for updates" : tab == EXPLORE ? "Searching" : "Reading the list", "One moment.");
-        else if (tab == UPDATES) ui_empty(mx, my, catalogue ? G_CHECK_CIRCLE : G_REFRESH, catalogue ? "Everything is up to date" : "No list of software yet", catalogue ? "Check for updates asks the servers again." : "Check for updates downloads it.");
+        else if (tab == UPDATES) { ui_empty(mx, my, catalogue ? G_CHECK_CIRCLE : G_REFRESH, catalogue ? (core_waits() ? "All programs are up to date" : "Everything is up to date") : "No list of software yet", catalogue ? "Check for updates asks the servers again." : "Check for updates downloads it."); y = my + 60; }
         else ui_empty(mx, my, G_SEARCH, "Nothing found", tab == INSTALLED ? "No installed package has this name." : "Try another word, or fewer letters.");
     }
     ui_unclip(); if (y - top + 44 != total) { total = y - top + 44; app_redraw(); } ui_scrollbar(UI_ID(BAR, 0), win_w - 11, UI_HEADER, view, &scroll); draw_strip(sx + 1, w - 1, h);
@@ -367,7 +420,7 @@ static void click(int id, int x, int y) {
     (void)id; int hit = ui_at(x, y), i = UI_INDEX(hit);
     switch (UI_KIND(hit)) {
     case TAB: show_tab((enum tab)i, C_ALL); break; case CATEGORY: show_tab(EXPLORE, i); break; case FIND: ui_edit_click(&search, hit, x); break;
-    case ROW: if (i < item_count) open_details(&items[i]); break; case BACK: go_back(); break; case PRIMARY: act(); break; case CHECK: request("update", NULL); break;
+    case ROW: if (i < item_count) open_details(&items[i]); break; case BACK: go_back(); break; case PRIMARY: act(); break; case CHECK: request("update", NULL); break; case CORE: core_act(); break;
     case SCOPE: all_packages = i; scroll.pos = scroll.target = 0; list_installed(); break; case STRIP_LOG: log_open = !log_open; log_scroll.pos = log_scroll.target = 1e9; break; case STRIP_CLOSE: strip = log_open = false; break;
     }
     app_redraw();
@@ -391,11 +444,12 @@ static void drag(int x, int y, int phase) {
 }
 static bool tick(void) {
     static char last[400]; char line[400]; bool changed = query_events(); if (job_events()) changed = true;
+    if (!core_at || (tab == UPDATES && app_ms() - core_at >= 1000)) { struct aurora_update before = core; aurora_update_read(&core); core_at = app_ms(); if (memcmp(&before, &core, sizeof(core))) { changed = true; say("CORE status=%d activity=%d percent=%d running=%s version=%s error=%d", core.status, core.activity, core.percent, core.running[0] ? core.running : "-", core.version[0] ? core.version : "-", core.error_code); } }
     if (search_at && app_ms() >= search_at && !ask_search()) { item_count = 0; changed = true; }
     if (strip && !message_bad && !log_open && job_pid <= 0 && app_ms() - told_at > 8000) { strip = false; changed = true; }   /* good news leaves by itself */
     int ax = 0, ay = 0; if (!ui_ask_centre(&ax, &ay)) ax = ay = 0;
-    snprintf(line, sizeof(line), "UI tab=%d items=%d selected=%s asking=%d primary=%d,%d search=%d,%d row0=%d,%d tab1=%d,%d tab2=%d,%d check=%d,%d auth=%d,%d", tab, item_count, detail ? sel.name : "-", ui_asking(), mark[M_PRIMARY][0], mark[M_PRIMARY][1],
-        mark[M_SEARCH][0], mark[M_SEARCH][1], mark[M_ROW][0], mark[M_ROW][1], mark[M_TAB1][0], mark[M_TAB1][1], mark[M_TAB2][0], mark[M_TAB2][1], mark[M_CHECK][0], mark[M_CHECK][1], ax, ay);
+    snprintf(line, sizeof(line), "UI tab=%d items=%d selected=%s asking=%d primary=%d,%d search=%d,%d row0=%d,%d tab1=%d,%d tab2=%d,%d check=%d,%d auth=%d,%d core=%d,%d", tab, item_count, detail ? sel.name : "-", ui_asking(), mark[M_PRIMARY][0], mark[M_PRIMARY][1],
+        mark[M_SEARCH][0], mark[M_SEARCH][1], mark[M_ROW][0], mark[M_ROW][1], mark[M_TAB1][0], mark[M_TAB1][1], mark[M_TAB2][0], mark[M_TAB2][1], mark[M_CHECK][0], mark[M_CHECK][1], ax, ay, mark[M_CORE][0], mark[M_CORE][1]);
     if (strcmp(line, last) && win_w) { snprintf(last, sizeof(last), "%s", line); say("%s", line); }
     return changed;
 }

@@ -1,0 +1,9 @@
+[Unit]
+Description=Look for a NexusOS update and download it (AUTO in /etc/nexus/update.conf)
+ConditionPathExists=/usr/sbin/nexus-update
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nexus-update auto
+Nice=10
+TimeoutStartSec=4h

@@ -3,6 +3,8 @@
 # user's password and the sudoers policy (group sudo) decide who may change the system. stdout carries apt's machine
 # readable progress (APT::Status-Fd: dlstatus/pmstatus/pmerror lines), stderr the readable log.
 #   nexus-pkg-helper update | install PACKAGE... | remove PACKAGE... | upgrade
+#   nexus-pkg-helper system-check | system-download | system-upgrade     NexusOS itself (nexus-update), the same lines on
+#                                                                        stdout; system-upgrade restarts the computer
 set -u
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [ "$(id -u)" = 0 ] || { echo "nexus-pkg-helper: must run as root (through sudo)" >&2; exit 4; }
@@ -15,11 +17,17 @@ OPTS="-y -o APT::Status-Fd=3 -o Dpkg::Options::=--force-confdef -o Dpkg::Options
 exec 3>&1 1>&2
 action=${1:-}; [ $# -gt 0 ] && shift
 case "$action" in
-    update)  apt-get -o APT::Status-Fd=3 update ;;
+    # "Check for updates" asks NexusOS's update server too: its answer is in the state file Software reads, and a
+    # system that cannot be updated this way (exit status 4) or a missing answer does not spoil the list of packages
+    update)  apt-get -o APT::Status-Fd=3 update; status=$?
+             [ ! -x /usr/sbin/nexus-update ] || nexus-update check; (exit $status) ;;
     install) [ $# -gt 0 ] || exit 2; for p in "$@"; do valid "$p"; done; apt-get $OPTS install -- "$@" ;;
     remove)  [ $# -gt 0 ] || exit 2; for p in "$@"; do valid "$p"; done; apt-get $OPTS remove -- "$@" && apt-get $OPTS autoremove ;;
     upgrade) apt-get -o APT::Status-Fd=3 update && apt-get $OPTS full-upgrade ;;
-    *) echo "usage: nexus-pkg-helper update | install PACKAGE... | remove PACKAGE... | upgrade" >&2; exit 2 ;;
+    system-check|system-download) nexus-update "${action#system-}" --status-fd 3; status=$?
+             [ $status != 3 ] || status=0; (exit $status) ;;   # 3: nothing newer
+    system-upgrade) nexus-update upgrade --restart --status-fd 3 ;;
+    *) echo "usage: nexus-pkg-helper update | install PACKAGE... | remove PACKAGE... | upgrade | system-check | system-download | system-upgrade" >&2; exit 2 ;;
 esac
 status=$?
 echo "nexus-pkg-helper: $action finished with status $status" >&2

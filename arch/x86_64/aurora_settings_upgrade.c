@@ -30,6 +30,7 @@
 #include "aurora_filekit.h"
 #include "aurora_settings.h"
 #include "aurora_ui.h"
+#include "aurora_update.h"
 
 #define DIR_PATH "/home/nexus/.local/state/nexus/upgrade"   /* = migrate_disk.py UPDIR */
 #define REQUEST_PATH DIR_PATH "/request.json"
@@ -196,7 +197,8 @@ static int draw(int x, int y, int w) {
         } else y = buttons(x, y, firstboot_failed ? NULL : "Keep the full system", &hit_keep, KEEP, G_CHECK, "Go back to the old disk", &hit_back, BACK);   /* a broken full system is never kept: only the way back is offered */
     } else {
         bool full = root_kind == ROOT_EXT4; y = hero(x, y, w, full ? G_CHECK : G_INFO, full ? 0x34C759 : 0x64697A, full ? "This is the full system" : "Nothing to upgrade", full ? "There is nothing to upgrade. Programs and updates come from Software." : "Upgrades are for desktop disks with the basic system (FAT32).");
-        y += SET_GAP; ui_card(x, y, w, full ? 3 * 42 : 42); fact(x, y, w, "Computer", hostname); y += 42;
+        char release[72]; aurora_release(release, sizeof(release)); bool known = release[0] != 0;   /* what nexus-update compares with */
+        y += SET_GAP; ui_card(x, y, w, (known + (full ? 3 : 1)) * 42); if (known) { fact(x, y, w, "NexusOS version", release); y += 42; set_line(x, y, w); } fact(x, y, w, "Computer", hostname); y += 42;
         if (full) { snprintf(text, sizeof(text), "%s of %s", used, total); set_line(x, y, w); fact(x, y, w, "In use on this disk", text); y += 42; snprintf(text, sizeof(text), "%u", packages); set_line(x, y, w); fact(x, y, w, "Installed packages", text); y += 42; }
     }
     static char reported[400]; char controls[400];   /* window-local control centres (tests drive the page by them) */

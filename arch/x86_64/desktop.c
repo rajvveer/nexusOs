@@ -57,6 +57,7 @@
 #include "aurora_screenshot.h"
 #include "aurora_datetime.h"
 #include "aurora_autostart.h"
+#include "aurora_update.h"
 #include "viewporter-server-protocol.h"
 #include "../../kernel/macui.h"
 #include "../../kernel/dock.h"
@@ -3600,6 +3601,7 @@ int main(int argc,char** argv) {
     }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
     if(aurora_mode){void aurora_crash_boot_notice(void);aurora_crash_boot_notice();}   /* "NexusOS restarted because of a problem" (aurora_crash.c) */
+    if(aurora_mode)aurora_update_notices(wl_display_get_event_loop(display));   /* NexusOS core updates: ready, started, did not start */
     if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);aurora_mediasession_start(wl_display_get_event_loop(display));aurora_appvolume_init(wl_display_get_event_loop(display));} /* USB drives: automount + notices */
     if(aurora_mode){aurora_datetime_init(wl_display_get_event_loop(display));aurora_autostart_run();}   /* Date & Time without a root service, login items (aurora_datetime.h, aurora_autostart.h) */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
