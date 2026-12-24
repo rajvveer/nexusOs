@@ -30,7 +30,17 @@ void spin_acquire(volatile int* lock) { assert(!*lock); *lock = 1; }
 void spin_release(volatile int* lock) { assert(*lock == 1); *lock = 0; }
 bool memory_pressure(void) { return false; }
 bool signals_interrupt_pending(void) { return false; }
+bool signals_fatal_pending(void) { return false; }
 bool task_exiting(void) { return false; }
+bool task_in_user_access(void) { return false; }
+uint64_t task_starved(void) { return 0; }
+/* Files of a FUSE daemon take a path of their own (shmem.c daemon_*); this test has none. */
+bool mount_waits_for_daemon(const fat32_file_t* file) { (void)file; return false; }
+void native_daemon_flush(bool now) { (void)now; abort(); }
+int task_wait_channel_killable(void* channel) { (void)channel; abort(); }
+void task_wake_channel(void* channel) { (void)channel; abort(); }
+void* kalloc(uint64_t size) { (void)size; abort(); }
+void kfree(void* object, uint64_t size) { (void)object; (void)size; abort(); }
 bool swap_file_busy(const struct memory_file* file) { (void)file; return false; }
 bool swap_writable(void) { return false; }
 void reclaim_wake(void) { abort(); }
@@ -47,10 +57,9 @@ void audit_report(const char* what, const char* name, uint64_t a, uint64_t b, ui
 void memory_file_invalidate_range(struct memory_file* file, uint64_t first, uint64_t last) {
     (void)file; (void)first; (void)last; abort();
 }
-uint64_t arena_alloc(uint64_t count) {
-    static uint8_t buffer[RUN_BUFFER_PAGES * PAGE];
-    assert(count == sizeof(buffer)); return (uint64_t)buffer;
-}
+static uint8_t run_buffer[RUN_BUFFER_PAGES * PAGE];
+uint64_t arena_alloc(uint64_t count) { assert(count == sizeof(run_buffer)); return (uint64_t)run_buffer; }
+void arena_free(uint64_t address, uint64_t count) { (void)count; assert(address == (uint64_t)run_buffer); }
 static unsigned completed;
 void disk_writeback_complete(bool all, bool wrote) { assert(all && wrote); completed++; }
 bool disk_inode_live(const fat32_file_t* file) { return memory_file_disk_find(file) != NULL; }

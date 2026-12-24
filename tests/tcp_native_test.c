@@ -24,6 +24,10 @@ bool native_random(void* data,uint64_t size) { assert(size==4);if(entropy_failur
 void vga_print(const char* text) { (void)text; }
 void vga_print_color(const char* text,uint8_t color) { (void)text;(void)color; }
 void net_poll(void) { tcp_timer(); }
+/* A burst is held back until its last frame (e1000.c); here every segment is recorded at once, the calls must be paired. */
+static int tx_holds;
+void native_nic_tx_hold(void) { tx_holds++; }
+void native_nic_tx_release(void) { assert(tx_holds>0);tx_holds--; }
 bool net_is_busy(void) { return false; }
 static int nic_holds;   /* frames of one burst are handed to the NIC together: every hold is released */
 void native_nic_tx_hold(void) { nic_holds++; }

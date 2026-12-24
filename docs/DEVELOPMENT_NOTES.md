@@ -6241,7 +6241,7 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   snapshot.debian.org: the same path on two known days, else the day that first had the file. The callers check size and
   SHA-256 as before. New downloaders of Debian files use it (wine_install.py's `fetch_package` has its own).
 - **GitHub** (`.github/workflows/build.yml`): every pull request and every commit on main is built from a clean checkout
-  (release and debug kernel, desktop, applications), then `tests/ci.py host` (drivers against simulated hardware) and
+  (release and debug kernel, desktop, applications), then `tests/ci.py host` (kernel, desktop and tool code without a VM) and
   `tests/ci.py boot` (kernel self-tests, Linux ABI, block I/O, ext4 in QEMU without hardware virtualisation) run; logs and
   images are kept for 14 days. The actions are pinned by commit, the job has read access only and no secrets: releases are
   signed on the owner's PC. `tests/ci.py` works the same on any PC; its lists are written by hand (see its header).
@@ -6483,3 +6483,6 @@ in place yet, read from the log`.
 - Long desktop runs: `test_x64_soak.py WORK --hours 10 --disk DESKTOP.img`; the short form is `--hours 0.05 --cycle 1
   --suspend-every 1.5 --net-every 1` (one cycle, about 5 minutes). `--judge` gives the verdict on a run that was cut short or is
   still running; the last line names the growth of kernel memory per cycle.
+  `test_x64.py` runs its configurations two at a time on four or more processors: `--only NAME,...` picks some, `--jobs N`
+  sets how many run at once. Checks must not depend on the speed of the PC: a guest program compares counts and times with
+  the time that really passed, gives what has to come a minute, and waits until the other side sleeps instead of pausing.

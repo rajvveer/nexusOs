@@ -1,6 +1,6 @@
 """The checks that run on every pull request (.github/workflows/build.yml); the same command works on any PC.
 
-    python -I tests/ci.py host [--work DIR] [--only NAME,...]     drivers against simulated hardware, no VM (about a minute)
+    python -I tests/ci.py host [--work DIR] [--only NAME,...]     kernel, desktop and tool code on this PC, no VM (a few minutes)
     python -I tests/ci.py boot [--work DIR] [--only NAME,...]     the built kernel in QEMU without hardware virtualisation
 
 The lists are written out by hand: a test belongs here only when it writes nothing outside its work directory, needs no
@@ -21,6 +21,16 @@ HOST = {   # name: (seconds allowed, command)
     'cpufreq': (300, ['test_cpufreq_host.py']), 'acpi-ec': (300, ['test_acpi_ec_host.py']), 'wifi-firmware': (300, ['test_mt7922fw.py']),
     'downloads': (300, ['test_downloads_host.py']),
     'update-slots': (300, ['test_uefi_abslot.py']),
+    # more of the kernel and of what starts it
+    'usb-classes': (300, ['test_usbclass_sim.py']), 'input': (300, ['test_input.py']), 'network': (300, ['test_native_network.py']),
+    'gpu-memory': (300, ['test_gpu_memory.py']), 'sound-abi': (300, ['test_sound_abi.py']), 'boot-image': (300, ['test_x64_image.py']),
+    'uefi-display': (300, ['test_uefi_gop.py']), 'session-choice': (300, ['test_fw_session.py']),
+    # the desktop's code that needs no screen
+    'desktop-damage': (300, ['test_aurora_damage.py']), 'desktop-drawing': (300, ['test_aurora_graphics.py']), 'desktop-gestures': (300, ['test_aurora_gestures.py']),
+    'desktop-popups': (300, ['test_popup_position.py']), 'desktop-search': (300, ['test_task_search.py']), 'desktop-bluetooth': (300, ['test_aurora_bluetooth.py']),
+    'terminal-monitor': (300, ['test_aurora_models.py']), 'local-files': (300, ['test_local_file.py']), 'devtools-json': (300, ['test_inspect_json.py']),
+    # the tools that make disks
+    'rootfs-import': (300, ['test_nexus_rootfs.py']), 'disk-overlay': (300, ['test_overlay_base.py']),
 }
 BOOT = {
     'kernel': (900, ['test_x64.py', '{work}']),
@@ -54,7 +64,7 @@ def main():
     unknown = [n for n in names if n not in suite]
     if unknown: parser.error('no such check: ' + ', '.join(unknown))
     work = options.work.resolve() / options.suite
-    # VMs one after another (a guest that shares its processors with another one runs into the time limits of the tests)
+    # VMs one after another (a guest that shares its processors with another one runs into the time limits of the tests; test_x64.py has none and runs two)
     with ThreadPoolExecutor(max(2, (os.cpu_count() or 2) // 2) if options.suite == 'host' else 1) as pool:
         results = list(pool.map(lambda name: run(name, *suite[name], work), names))
     if os.environ.get('GITHUB_STEP_SUMMARY'):

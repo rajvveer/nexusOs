@@ -37,7 +37,7 @@ static void ping_gateway(int sequence) {
     unsigned char echo[64] = {8, 0, 0, 0, 0, 0, 0, (unsigned char)sequence};
     for (int i = 8; i < 64; i++) echo[i] = (unsigned char)(0xA0 + i);
     CHECK(sendto(fd, echo, sizeof(echo), 0, (void*)&to, sizeof(to)) == sizeof(echo), "ping send");
-    struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 3000) == 1, "ping reply");
+    struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 60000) == 1, "ping reply");
     unsigned char back[256]; CHECK(recv(fd, back, sizeof(back), 0) == 64 && back[0] == 0, "echo reply");
     close(fd);
 }
@@ -48,10 +48,10 @@ static int packet_socket(int type, int protocol) {
     return fd;
 }
 static void drain(int fd) { char b[2048]; while (recv(fd, b, sizeof(b), MSG_DONTWAIT) > 0) {} }
-/* the next frame accepted by `want` within 3 s */
+/* the next frame accepted by `want`; only a hang ends the wait */
 static ssize_t next_frame(int fd, unsigned char* buffer, size_t size, struct sockaddr_ll* from, int (*want)(const unsigned char*, ssize_t, const struct sockaddr_ll*)) {
     for (int tries = 0; tries < 200; tries++) {
-        struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, 3000) != 1) return -1;
+        struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, 60000) != 1) return -1;
         socklen_t n = sizeof(*from); ssize_t got = recvfrom(fd, buffer, size, 0, (void*)from, &n);
         if (got < 0) return -1;
         CHECK(n == sizeof(struct sockaddr_ll), "sockaddr_ll length %u", n);
@@ -101,7 +101,7 @@ static void cooked_and_auxdata(void) {
         CHECK(tries < 50, "cooked echo reply");
         struct iovec v = {f, sizeof(f)}; char control[128];
         struct msghdr m = {.msg_name = &a, .msg_namelen = sizeof(a), .msg_iov = &v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
-        struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 3000) == 1, "cooked frame");
+        struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 60000) == 1, "cooked frame");
         ssize_t got = recvmsg(fd, &m, 0); CHECK(got > 0, "recvmsg");
         if (!cooked_reply(f, got, &a)) continue;
         struct tpacket_auxdata* aux = NULL;
@@ -230,7 +230,7 @@ static void ring_v2(void) {
     unsigned frame = 0, requests = 0, replies = 0;
     for (int rounds = 0; rounds < 40 && !(requests && replies); rounds++) {
         struct tpacket2_hdr* h = (void*)(ring + frame * 2048);
-        if (!(h->tp_status & TP_STATUS_USER)) { struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 2000) == 1, "V2 poll"); continue; }
+        if (!(h->tp_status & TP_STATUS_USER)) { struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 60000) == 1, "V2 poll"); continue; }
         unsigned char* f = (unsigned char*)h + h->tp_mac; struct sockaddr_ll* a = (void*)((unsigned char*)h + TPACKET_ALIGN(sizeof(*h)));
         CHECK(h->tp_snaplen == h->tp_len && h->tp_len >= 42 && h->tp_net == h->tp_mac + 14 && a->sll_ifindex == eth0 && h->tp_sec > 0, "V2 frame header");
         if (f[12] == 8 && f[13] == 0 && f[23] == 1) { if (f[34] == 8) requests++; else if (f[34] == 0) replies++; }
@@ -253,7 +253,7 @@ static void ring_v3(void) {
     unsigned block = 0, packets = 0, echo = 0, blocks = 0;
     for (int rounds = 0; rounds < 40 && echo < 4; rounds++) {
         struct tpacket_block_desc* d = (void*)(ring + block * 16384);
-        if (!(d->hdr.bh1.block_status & TP_STATUS_USER)) { struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 2000) == 1, "V3 poll"); continue; }
+        if (!(d->hdr.bh1.block_status & TP_STATUS_USER)) { struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 60000) == 1, "V3 poll"); continue; }
         CHECK(d->version == TPACKET_V3 && d->hdr.bh1.num_pkts > 0 && d->hdr.bh1.offset_to_first_pkt >= 48 && d->hdr.bh1.blk_len <= 16384, "V3 block header");
         struct tpacket3_hdr* h = (void*)((unsigned char*)d + d->hdr.bh1.offset_to_first_pkt);
         for (unsigned i = 0; i < d->hdr.bh1.num_pkts; i++) {

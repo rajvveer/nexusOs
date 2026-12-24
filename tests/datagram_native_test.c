@@ -21,6 +21,8 @@ void panic(const char* message) { fprintf(stderr,"panic: %s\n",message);abort();
 uint64_t native_clock_ns(void) { return clock_ns; }
 uint64_t native_realtime_ns(void) { return 1700000000000000000ULL+clock_ns; }
 bool native_network_available(void) { return true; }
+unsigned ip_loop_count;   /* no loopback packet waits: the datagrams of this test leave through ip4_output */
+bool task_loopback_deliver(void) { assert(0);return false; }
 static uint64_t net_namespace;   /* CLONE_NEWNET (namespaces.c): non-zero = isolated, loopback only */
 uint64_t task_net_namespace(void) { return net_namespace; }
 bool native_random(void* data,uint64_t size) { assert(size==4);*(uint32_t*)data=++random_value;return true; }

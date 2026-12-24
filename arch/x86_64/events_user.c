@@ -37,10 +37,14 @@ static void* cpu_worker(void* unused) {
     for (unsigned i = 0; i < 2000000; i++) value = value * 3 + i;
     worker_cpu_ns = read_clock(CLOCK_THREAD_CPUTIME_ID) - before; return NULL;
 }
-static void* delayed(void* signal) {
+/* A busy PC may run this thread long before or long after the wait it ends: the waits below last a minute or an hour, a
+ * blocked signal (ONCE) stays pending until the wait, and one that is not blocked is sent AGAIN until the wait has ended. */
+enum { DATA, ONCE, AGAIN };
+static volatile sig_atomic_t wait_ended;
+static void* delayed(void* what) {
     CHECK(poll(NULL, 0, 80) == 0);
-    if (signal) CHECK(pthread_kill(main_thread, SIGUSR1) == 0);
-    else CHECK(write(delayed_fd, "D", 1) == 1);
+    if ((intptr_t)what == DATA) CHECK(write(delayed_fd, "D", 1) == 1);
+    else do CHECK(pthread_kill(main_thread, SIGUSR1) == 0 && poll(NULL, 0, 20) == 0); while ((intptr_t)what == AGAIN && !wait_ended);
     return NULL;
 }
 static void* counter_worker(void* writing) {
@@ -86,7 +90,7 @@ int main(void) {
     CHECK(close(file) == 0);
     pthread_t worker; delayed_fd = pair[1]; uint64_t start = now();
     CHECK(pthread_create(&worker, NULL, delayed, NULL) == 0);
-    CHECK(epoll_wait(ep, events, 8, 1000) == 1 && (events[0].events & EPOLLIN) && now() - start >= 80000000);
+    CHECK(epoll_wait(ep, events, 8, 60000) == 1 && (events[0].events & EPOLLIN) && now() - start >= 80000000);
     CHECK(pthread_join(worker, NULL) == 0 && read(pair[0], data, sizeof(data)) == 1 && data[0] == 'D');
     start = now(); CHECK(epoll_wait(ep, events, 8, 50) == 0 && now() - start >= 50000000);
     CHECK(epoll_wait(ep, events, 0, 0) == -1 && errno == EINVAL);
@@ -158,16 +162,16 @@ int main(void) {
     CHECK(sigaction(SIGUSR1, &action, NULL) == 0);
     sigset_t blocked, empty, current; sigemptyset(&blocked); sigaddset(&blocked, SIGUSR1); sigemptyset(&empty);
     CHECK(pthread_sigmask(SIG_BLOCK, &blocked, NULL) == 0);
-    CHECK(pthread_create(&worker, NULL, delayed, (void*)1) == 0);
-    CHECK(epoll_pwait(ep, events, 8, 1000, &empty) == -1 && errno == EINTR && seen == SIGUSR1 && saved_mask == 1);
+    CHECK(pthread_create(&worker, NULL, delayed, (void*)ONCE) == 0);
+    CHECK(epoll_pwait(ep, events, 8, 60000, &empty) == -1 && errno == EINTR && seen == SIGUSR1 && saved_mask == 1);
     CHECK(pthread_join(worker, NULL) == 0 && pthread_sigmask(SIG_SETMASK, NULL, &current) == 0 && sigismember(&current, SIGUSR1));
     CHECK(epoll_pwait(ep, events, 8, 30, &empty) == 0 && pthread_sigmask(SIG_SETMASK, NULL, &current) == 0 && sigismember(&current, SIGUSR1));
     struct timespec timeout = {.tv_nsec = 20000000}; start = now();
     CHECK(syscall(SYS_ppoll, NULL, 0, &timeout, NULL, 8) == 0 && now() - start >= 20000000 && timeout.tv_sec == 0 && timeout.tv_nsec == 0);
-    timeout = (struct timespec){.tv_sec = 1}; seen = saved_mask = 0;
-    CHECK(pthread_create(&worker, NULL, delayed, (void*)1) == 0);
+    timeout = (struct timespec){.tv_sec = 60}; seen = saved_mask = 0;
+    CHECK(pthread_create(&worker, NULL, delayed, (void*)ONCE) == 0);
     CHECK(ppoll(NULL, 0, &timeout, &empty) == -1 && errno == EINTR && seen == SIGUSR1 && saved_mask == 1);
-    CHECK(timeout.tv_sec == 1 && timeout.tv_nsec == 0 && pthread_join(worker, NULL) == 0);
+    CHECK(timeout.tv_sec == 60 && timeout.tv_nsec == 0 && pthread_join(worker, NULL) == 0);
     CHECK(pthread_sigmask(SIG_SETMASK, NULL, &current) == 0 && sigismember(&current, SIGUSR1));
     timeout = (struct timespec){.tv_nsec = 1000000000}; CHECK(ppoll(NULL, 0, &timeout, NULL) == -1 && errno == EINVAL);
     CHECK(syscall(SYS_ppoll, NULL, 0, (void*)1, NULL, 8) == -1 && errno == EFAULT);
@@ -180,13 +184,14 @@ int main(void) {
     timeout = (struct timespec){.tv_nsec = 1000000000}; CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &timeout, NULL) == EINVAL);
     CHECK(syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, 0, (void*)1, NULL) == -1 && errno == EFAULT);
     CHECK(clock_nanosleep(CLOCK_THREAD_CPUTIME_ID, 0, &(struct timespec){0}, NULL) == EINVAL);
-    timeout = (struct timespec){.tv_sec = 1}; seen = 0;
-    CHECK(pthread_create(&worker, NULL, delayed, (void*)1) == 0);
-    CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &timeout, &remaining) == EINTR && seen == SIGUSR1);
-    CHECK(timeout.tv_sec == 1 && remaining.tv_sec == 0 && remaining.tv_nsec > 0 && remaining.tv_nsec < 1000000000 && pthread_join(worker, NULL) == 0);
-    CHECK(clock_gettime(CLOCK_REALTIME, &timeout) == 0); timeout.tv_sec++; remaining = (struct timespec){99, 88}; seen = 0;
-    CHECK(pthread_create(&worker, NULL, delayed, (void*)1) == 0);
-    CHECK(clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &timeout, &remaining) == EINTR && seen == SIGUSR1);
+    const uint64_t hour = 3600000000000; timeout = (struct timespec){.tv_sec = 3600}; seen = wait_ended = 0;
+    CHECK(pthread_create(&worker, NULL, delayed, (void*)AGAIN) == 0); start = now();
+    CHECK(clock_nanosleep(CLOCK_MONOTONIC, 0, &timeout, &remaining) == EINTR && seen == SIGUSR1); uint64_t slept = now() - start;
+    uint64_t left = (uint64_t)remaining.tv_sec * 1000000000 + remaining.tv_nsec; wait_ended = 1;
+    CHECK(timeout.tv_sec == 3600 && remaining.tv_nsec < 1000000000 && left < hour && left + slept >= hour && pthread_join(worker, NULL) == 0);
+    CHECK(clock_gettime(CLOCK_REALTIME, &timeout) == 0); timeout.tv_sec += 3600; remaining = (struct timespec){99, 88}; seen = wait_ended = 0;
+    CHECK(pthread_create(&worker, NULL, delayed, (void*)AGAIN) == 0);
+    CHECK(clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &timeout, &remaining) == EINTR && seen == SIGUSR1); wait_ended = 1;
     CHECK(remaining.tv_sec == 99 && remaining.tv_nsec == 88 && pthread_join(worker, NULL) == 0);
     puts("[64] SLEEP PASS: real deadlines, absolute clocks, EINTR despite SA_RESTART and relative remainder");
     start = now(); uint64_t cpu = read_clock(CLOCK_THREAD_CPUTIME_ID);
