@@ -615,6 +615,17 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   paths and recovery after it expires). Client API +
   "move the Network panel behind the broker / drop the session's implicit CAP_NET_ADMIN" steps are in
   `C:\nexustest\wave2\ws_sec2_notes.md` (deferred from live code because net2 is editing netlink.c/aurora_network.c).
+- **Accounts** (nexus-auth, nexus_auth_user.c): `verify` tells only root and the account itself that an account is locked
+  or has no password. Anybody else hears right or wrong; only an empty try at an account without a password is right (the
+  login screen asks that way). An account that has no line in /etc/shadow is locked, as in pam_unix; "no password" is an
+  empty field. A new account gets a number above every login account, every group, every owner of a folder in /home and
+  the highest number ever given (`/var/lib/nexus-auth/.last-uid`), so nobody inherits the files of a deleted account; its
+  folder /home/NAME steps aside as /home/NAME.NUMBER when the name is used again.
+- **An administrator without a password** is root for every program it runs: pkexec, nexus-polkitd and nexus-auth accept the
+  empty password (pam_unix `nullok`, Debian's default), so nothing asks. nexus-auth therefore does not make an account
+  without a password an administrator, and Settings > Users shows "No password" where it can read that. A system disk
+  without /etc/shadow (FAT32) has no passwords at all and always works that way.
+- **pkexec** waits at most a minute for the password on its standard input or $PKEXEC_PASSFD.
 - **Use**: default build is SMAP-on; add `nosmap` to the kernel cmdline to disable, `lockdown=integrity` to lock down.
   power2: `int kernel_lockdown_level(void);` (weak) then `if (kernel_lockdown_level() >= 1) /* refuse unauth hibernate */`.
   desk2/pkg2: gate a privileged GUI action via `/run/nexus-polkit.sock` (QUERY then CHECK), then act through pkexec or a
@@ -1566,8 +1577,10 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
   Network panel then runs the Aurora authentication dialog (`aurora-app authenticate`) and repeats the request
   (netcfg.c `netd_request`); a request may also carry `AUTH <password>`. Hostile input: 5 s / 8 KiB per request, strict
   validation, NUL refused, interface names `wl[a-z0-9]`, Wi-Fi strings without quotes/backslashes.
-- **nexus-polkitd** gained auth_*_keep (5-minute temporary authorization of uid+action after a successful CHECK; QUERY
-  answers AUTHORIZED meanwhile; a CHECK with a password is always verified), root subjects authorized, `auth_admin` falls
+- **nexus-polkitd** gained auth_*_keep (5-minute temporary authorization of one process (uid, pid, start time) for an
+  action after a successful CHECK, as polkit's unix-process subject: QUERY answers AUTHORIZED for it meanwhile, another
+  program of the same user is challenged again; the requests name the process as `UID:PID`: nexus-netd and nexus-diskd
+  their client, the dialog its starter; a CHECK with a password is always verified), root subjects authorized, `auth_admin` falls
   back to root's identity only when no account is an administrator (polkit's behaviour), passwordless identities
   authorized as pam_unix `nullok` (the FAT32 desktop without accounts keeps working without prompts), strict parsing, a
   5 s read timeout per client, `DENIED <reason>`. Network actions are `auth_admin_keep`.

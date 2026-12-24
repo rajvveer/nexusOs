@@ -1612,6 +1612,14 @@ static int user_setup(uid_t uid, char* home, size_t hsize) {
     setenv("HOME", home, 1); setenv("USER", pw->pw_name, 1); setenv("LOGNAME", pw->pw_name, 1); setenv("XDG_RUNTIME_DIR", runtime, 1);
     return 0;
 }
+/* Whether pid 1 itself started this process to be the system's manager. Being its child proves nothing: every orphan is
+ * one, and what the Dock opened is even in its session. The descriptor with its message does (nexusd_proto.h). */
+static bool started_by_desktop(void) {
+    char word[sizeof(NEXUSD_START) + 1]; struct ucred peer; socklen_t size = sizeof(peer), length = sizeof(int); int type = 0;
+    return getppid() == 1 && !getsockopt(NEXUSD_START_FD, SOL_SOCKET, SO_TYPE, &type, &length) && type == SOCK_SEQPACKET &&
+           !getsockopt(NEXUSD_START_FD, SOL_SOCKET, SO_PEERCRED, &peer, &size) && size == sizeof(peer) && peer.pid == 1 &&
+           recv(NEXUSD_START_FD, word, sizeof(word), MSG_DONTWAIT) == (ssize_t)sizeof(NEXUSD_START) - 1 && !memcmp(word, NEXUSD_START, sizeof(NEXUSD_START) - 1);
+}
 int main(int argc, char** argv) {
     bool system_mode = argc > 1 && !strcmp(argv[1], "--system");
     user_mode = argc > 1 && !strcmp(argv[1], "--user");
@@ -1622,9 +1630,7 @@ int main(int argc, char** argv) {
         uid_t uid = getuid(); gid_t gid = getgid();
         if (setresgid(gid, gid, gid) || setresuid(uid, uid, uid) || geteuid() != uid || getegid() != gid) { perror("nexusd --user: cannot drop privileges"); return 1; }
         const char* ns = getenv("NOTIFY_SOCKET"); if (ns && ns[0] == '/') copy_str(notify_socket, sizeof(notify_socket), ns);
-    } else if (getuid() != 0 && (getppid() != 1 || getsid(0) != getsid(1))) {
-        /* set-user-ID root: only the desktop (pid 1) or root may start the system's service manager. Orphans are children
-         * of pid 1 too, but those of a terminal, a service or a launched program are in another session. */
+    } else if (getuid() != 0 && !started_by_desktop()) {   /* set-user-ID root */
         fprintf(stderr, "nexusd: only the desktop (pid 1) or root starts the service manager\n"); return 1;
     }
     if (clearenv()) return 1;

@@ -58,8 +58,44 @@ static int promote(void) {   /* /bin/authtest-root promote: nexus joins sudo (te
     return 0;
 }
 
+/* /bin/authtest-root others: dave (locked), erin (no password), frank (no line in /etc/shadow), a group with a high number
+ * and the folder of an earlier bob; tidy: the folders of both bobs go; ask USER: verify, asked by root */
+static void append(const char* path, const char* text) { int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC); CHECK(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !close(fd)); }
+static int setup(const char* what, const char* user) {
+    CHECK(!setresuid(0, 0, 0));
+    if (!strcmp(what, "ask")) return HELPER("x\n", "verify", user);
+    if (!strcmp(what, "tidy")) { CHECK(!unlink("/home/bob.1400/old") && !rmdir("/home/bob.1400") && !rmdir("/home/bob")); return 0; }
+    append("/etc/passwd", "dave:x:1500:1500::/home/dave:/bin/bash\nerin:x:1501:1501::/home/erin:/bin/bash\nfrank:x:1502:1502::/home/frank:/bin/bash\n");
+    append("/etc/shadow", "dave:!:20000:0:99999:7:::\nerin::20000:0:99999:7:::\n"); append("/etc/group", "crowd:x:1600:\n");
+    CHECK(!mkdir("/home/bob", 0700) && !close(creat("/home/bob/old", 0644)) && !chown("/home/bob", 1400, 1400)); return 0;
+}
+static int as_root(const char* what, const char* user) {
+    int status; pid_t pid = fork(); CHECK(pid >= 0);
+    if (!pid) { char* args[] = {"/bin/authtest-root", (char*)what, (char*)user, NULL}; execve(args[0], args, environment); _exit(120); }
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status)); return WEXITSTATUS(status);
+}
+/* nexus is an administrator now: what a stranger hears about an account, whom it can make one, which numbers new accounts
+ * get. The accounts are the same afterwards. */
+static void other_accounts(void) {
+    char line[300]; struct stat st; CHECK(!as_root("others", NULL));
+    CHECK(HELPER("x\n", "verify", "dave") == AURORA_AUTH_WRONG && HELPER("x\n", "verify", "erin") == AURORA_AUTH_WRONG && HELPER("x\n", "verify", "frank") == AURORA_AUTH_WRONG);
+    CHECK(HELPER("\n", "verify", "dave") == AURORA_AUTH_WRONG && HELPER("\n", "verify", "erin") == AURORA_AUTH_NO_PASSWORD && HELPER("\n", "verify", "frank") == AURORA_AUTH_WRONG);
+    CHECK(as_root("ask", "dave") == AURORA_AUTH_LOCKED && as_root("ask", "erin") == AURORA_AUTH_NO_PASSWORD && as_root("ask", "frank") == AURORA_AUTH_LOCKED);
+    PASS("verify: that an account is locked or has no password is told to root, not to strangers; one without a line in shadow is locked");
+    snprintf(line, sizeof(line), "%s\n", NEW_PW); CHECK(HELPER(line, "admin", "erin", "1") == AURORA_AUTH_NO_PASSWORD && !file_has("/etc/group", "erin"));
+    snprintf(line, sizeof(line), "%s\nbobPw1\n", NEW_PW); CHECK(HELPER(line, "useradd", "bob", "Bob", "0") == AURORA_AUTH_OK && !strcmp(out, "created bob uid=1601"));   /* above the group */
+    CHECK(!stat("/home/bob", &st) && st.st_uid == 1601 && !stat("/home/bob.1400", &st) && st.st_uid == 1400);
+    static const char* const all[] = {"bob", "dave", "erin", "frank"}; snprintf(line, sizeof(line), "%s\n", NEW_PW);
+    for (int i = 0; i < 4; i++) CHECK(HELPER(line, "userdel", all[i]) == AURORA_AUTH_OK);
+    CHECK(!as_root("tidy", NULL)); snprintf(line, sizeof(line), "%s\ncarolPw1\n", NEW_PW);
+    CHECK(HELPER(line, "useradd", "carol", "Carol", "0") == AURORA_AUTH_OK && !strcmp(out, "created carol uid=1602"));   /* only the helper knows that there was a 1601 */
+    snprintf(line, sizeof(line), "%s\n", NEW_PW); CHECK(HELPER(line, "userdel", "carol") == AURORA_AUTH_OK);
+    PASS("no administrator without a password; a new account gets neither the number nor the folder of a deleted one");
+}
+
 int main(int argc, char** argv, char** envp) {
     environment = envp; signal(SIGPIPE, SIG_IGN);
+    if (argc >= 2 && (!strcmp(argv[1], "others") || !strcmp(argv[1], "tidy") || !strcmp(argv[1], "ask"))) return setup(argv[1], argv[2]);
     if (argc == 2 && !strcmp(argv[1], "promote")) return promote();
     if (argc == 2 && !strcmp(argv[1], "probe")) return 0;   /* LD_PRELOAD positive control */
     CHECK(getuid() == 1000 && geteuid() == 1000);
@@ -126,6 +162,7 @@ int main(int argc, char** argv, char** envp) {
     CHECK(HELPER("alicePw1\n", "verify", "alice") == AURORA_AUTH_OK);
     snprintf(line, sizeof(line), "%s\n", NEW_PW); CHECK(HELPER(line, "admin", "alice", "1") == AURORA_AUTH_OK && file_has("/etc/group", "sudo:x:27:nexus,alice\n"));
     CHECK(HELPER(line, "admin", "nexus", "0") == AURORA_AUTH_DENIED && HELPER(line, "userdel", "nexus") == AURORA_AUTH_DENIED);
+    other_accounts();
     CHECK(HELPER(line, "userdel", "alice") == AURORA_AUTH_OK && !file_has("/etc/passwd", "alice:") && file_has("/etc/group", "sudo:x:27:nexus\n"));
     CHECK(HELPER("alicePw1\n", "verify", "alice") == AURORA_AUTH_UNKNOWN_USER);
     PASS("administrator: useradd (uid 1001, group, /home/alice 0700), admin grant, no self-demotion or self-deletion, userdel");

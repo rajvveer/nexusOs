@@ -26,6 +26,10 @@
 #define NEXUSD_SYSLOG "/run/nexus/log"           /* /dev/log is a symbolic link here */
 #define NEXUSD_NOTIFY_DIR "/run/nexus/notify"     /* one datagram socket per Type=notify unit (above) */
 #define NEXUSD_LOCK "/run/nexus/nexusd.lock"
+/* nexusd --system is set-user-ID root, and besides root only the desktop (pid 1) may start it: the proof is descriptor
+ * NEXUSD_START_FD, an end of a SOCK_SEQPACKET pair that pid 1 made (SO_PEERCRED), with this message waiting in it. */
+#define NEXUSD_START_FD 3
+#define NEXUSD_START "start the service manager"
 #define NEXUS_VENDOR_UNITS "/usr/lib/nexus/services"
 #define NEXUS_ADMIN_UNITS "/etc/nexus/services"
 #define NEXUS_ENABLED_DIR "/etc/nexus/enabled"     /* <unit> symlinks: enabled */
