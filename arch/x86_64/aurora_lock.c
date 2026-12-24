@@ -34,11 +34,14 @@ static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 static void wipe(void) { memset(typed, 0, sizeof(typed)); typed_len = 0; }
 static void say(const char* text) { snprintf(message, sizeof(message), "%s", text); aurora_host_lock_redraw(); }
 static const struct aurora_user* current(void) { return user_count ? &users[selected < user_count ? selected : 0] : NULL; }
+/* Only a test disk (/nexus/init-as-root) runs the desktop as root, whose account has no password that could open it. */
+static bool root_desktop(const struct aurora_user* u) { return !getuid() && !u->uid && u->password == AURORA_PW_LOCKED; }
 static void load_users(bool all) {   /* greeter: every account; locked: the active session's user */
     user_count = 0; selected = 0; unsigned me = aurora_session_active_uid();
-    struct aurora_user list[16]; int n = aurora_users(list, 16, false);
-    for (int i = 0; i < n && user_count < 16; i++) if (all || list[i].uid == me) users[user_count++] = list[i];
-    if (!user_count) { memset(&users[0], 0, sizeof(users[0])); snprintf(users[0].name, sizeof(users[0].name), "nexus"); users[0].uid = me; users[0].password = AURORA_PW_NONE; user_count = 1; }
+    if (all) user_count = aurora_users(users, 16, false);
+    else if (aurora_user_by_uid(me, &users[0])) { user_count = 1; if (root_desktop(&users[0])) users[0].password = AURORA_PW_NONE; }
+    if (!user_count) {   /* the accounts cannot be read (or this one is gone): a password is asked for, and the checker decides */
+        memset(&users[0], 0, sizeof(users[0])); snprintf(users[0].name, sizeof(users[0].name), "%s", aurora_session_active_name()); users[0].uid = me; users[0].password = AURORA_PW_UNKNOWN; user_count = 1; }
     for (int i = 0; i < user_count; i++) if (users[i].uid == me) selected = i;
 }
 /* Accounts added or removed while the greeter is shown (Settings, useradd) appear without a restart. */
@@ -52,7 +55,7 @@ static void reload_if_changed(void) {
     printf("[64] AURORA GREETER USERS users=%d\n", user_count); fflush(stdout); aurora_host_lock_redraw();
 }
 static bool session_has_password(void) {
-    struct aurora_user u; if (!aurora_user_by_uid(aurora_session_active_uid(), &u)) return false;
+    struct aurora_user u; if (!aurora_user_by_uid(aurora_session_active_uid(), &u)) return true;   /* it cannot be read: the locks stay on */
     return u.password == AURORA_PW_SET || u.password == AURORA_PW_UNKNOWN;   /* unknown: an ext4 root hides /etc/shadow */
 }
 /* The sleep path reads no file: the kernel freezes user space sleep_delay_ms (500 ms) after PM_EVENT=*-prepare, and a
@@ -87,6 +90,12 @@ static void finish_unlock(unsigned uid) {
     else aurora_session_activate_uid(uid);
     unlock();
 }
+/* Whether u needs no password is asked of the account files at that moment: the list shown may be old (a password set
+ * since), and what cannot be read now goes to the checker. */
+static bool opens_without_password(const struct aurora_user* u) {
+    struct aurora_user now; if (u->password != AURORA_PW_NONE || !aurora_user_find(u->name, &now) || now.uid != u->uid) return false;
+    return now.password == AURORA_PW_NONE || root_desktop(&now);
+}
 /* The first start of a new system installs its packages; the accounts are ready only near its end. */
 static bool first_start(void) { return !access("/var/lib/nexus/bootstrap/debs.list", F_OK) && access("/var/lib/nexus/bootstrap/done", F_OK) && errno == ENOENT; }
 static void refused(int code) {
@@ -108,10 +117,11 @@ static void submit(void) {
     if (u->uid != getuid() && !aurora_session_running(u->uid)) {   /* a new session: the launcher checks the password */
         signing_in = u->uid; say("Signing in..."); aurora_session_start(u->name, typed); wipe(); return;
     }
-    if (u->password == AURORA_PW_NONE) { finish_unlock(u->uid); return; }
+    if (opens_without_password(u)) { finish_unlock(u->uid); return; }
     pid_t pid = fork();
     if (pid < 0) { say("Could not check the password (process limit)."); wipe(); return; }
-    if (!pid) { int code = aurora_auth_verify(u->name, typed); memset(typed, 0, sizeof(typed)); _exit(code); }
+    if (!pid) { signal(SIGPIPE, SIG_DFL); close_range(3, ~0U, 0);   /* room for the checker's pipe even when Aurora has no descriptor left */
+        int code = aurora_auth_verify(u->name, typed); memset(typed, 0, sizeof(typed)); _exit(code); }
     checking = pid; wipe(); say("Checking...");
 }
 bool aurora_lock_reaped(pid_t pid, int status) {

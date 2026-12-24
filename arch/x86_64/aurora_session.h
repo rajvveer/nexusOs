@@ -18,6 +18,8 @@
 
 void aurora_session_init(struct wl_display* display);
 unsigned aurora_session_active_uid(void);
+const char* aurora_session_active_name(void);      /* its account name */
+const char* aurora_session_home(void);             /* its home folder. HOME is Aurora's own user's, whoever is active */
 bool aurora_session_foreign(void);                 /* the active session is not the desktop user's own */
 bool aurora_session_running(unsigned uid);         /* signed in (boot: logged in; others: an agent) */
 bool aurora_session_client_visible(struct wl_client* client);   /* belongs to the active session (or root) */
@@ -28,7 +30,8 @@ void aurora_session_boot_login(bool logged_in);    /* the desktop user's own ses
 void aurora_session_boot_greeter(void);            /* at boot the greeter comes first: not signed in yet */
 void aurora_session_logout(void);                  /* end the active session; the greeter follows */
 void aurora_session_shutdown(void);                /* Shut Down: every other session logs out */
-/* Start a program in the active (foreign) session: leading KEY=VALUE entries become its environment. -1 on failure. */
+/* Start a program in the active (foreign) session: leading KEY=VALUE entries become its environment. -1 on failure,
+ * never 0. */
 pid_t aurora_session_run(char** command, const char* tag);
 bool aurora_session_reaped(pid_t pid, int status); /* a launcher/agent process of ours exited */
 void aurora_session_idle_inhibit(int delta);      /* idle inhibitors (zwp_idle_inhibit, logind "idle"): no idle lock */

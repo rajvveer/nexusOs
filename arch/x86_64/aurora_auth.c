@@ -204,6 +204,7 @@ int aurora_users(struct aurora_user* out, int capacity, bool with_root) {
         struct aurora_user u; if (!parse_user(line, &u)) continue;
         if ((u.uid >= 1000 && u.uid < 60000) || (with_root && u.uid == 0)) out[n++] = u;
     }
+    if (ferror(f)) n = 0;   /* half a list would miss accounts */
     fclose(f); return n;
 }
 bool aurora_user_find(const char* name, struct aurora_user* out) {

@@ -13,7 +13,9 @@
 #include "aurora_control.h"
 
 #define COMMANDS 64
-#define CLIENTS 16
+#define PER_USER 12   /* connections of one user: nobody can take the places of the others */
+#define CLIENTS (8 * PER_USER + 8)   /* the last 8 are root's: logind and the other services always get through */
+#define ROUNDS 4      /* reads (and accepts) of one event: a client that never stops sending must not hold up the desktop */
 #define REQUEST_MAX 65536
 struct command { char name[32]; bool block; aurora_control_handler handler; };
 struct aurora_control_reply { char* text; size_t used, size; bool failed; };
@@ -58,6 +60,7 @@ static void client_close(struct client* c) {
 }
 static int client_ready(int fd, uint32_t mask, void* data);
 static void client_queue(struct client* c, const char* text, size_t size) {
+    if (c->fd < 0) return;   /* the command itself ended this connection */
     if (c->out_used + size > REQUEST_MAX * 8) { client_close(c); return; }   /* a peer that never reads */
     char* grown = realloc(c->out, c->out_used + size); if (!grown) { client_close(c); return; }
     c->out = grown; memcpy(c->out + c->out_used, text, size); c->out_used += size;
@@ -121,7 +124,7 @@ static int client_ready(int fd, uint32_t mask, void* data) {
         if (c->out_sent == c->out_used) { c->out_sent = c->out_used = 0; wl_event_source_fd_update(c->source, WL_EVENT_READABLE); }
     }
     if (mask & WL_EVENT_READABLE) {
-        for (;;) {
+        for (int round = 0; round < ROUNDS; round++) {
             if (c->used == REQUEST_MAX) { client_close(c); return 0; }   /* an over-long request */
             /* one descriptor may come with a request (SCM_RIGHTS: screenshot / frame targets); extras are closed */
             char control[CMSG_SPACE(sizeof(int) * 4)]; struct iovec iov = {c->buffer + c->used, REQUEST_MAX - c->used};
@@ -134,7 +137,7 @@ static int client_ready(int fd, uint32_t mask, void* data) {
                 }
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-            if (n <= 0) { if (c->out_used > c->out_sent) shutdown(c->fd, SHUT_RD); else { client_close(c); return 0; } break; }
+            if (n <= 0) { if (c->out_used > c->out_sent) wl_event_source_fd_update(c->source, WL_EVENT_WRITABLE); else { client_close(c); return 0; } break; }   /* the peer said its last word: only its answers are left */
             c->used += (size_t)n;
             process(c); if (c->fd < 0) return 0;
         }
@@ -143,20 +146,22 @@ static int client_ready(int fd, uint32_t mask, void* data) {
 }
 static int accept_ready(int fd, uint32_t mask, void* data) {
     (void)mask; const struct extra_listener* extra = data;   /* NULL: the desktop user's own socket */
-    for (;;) {
+    for (int round = 0; round < ROUNDS; round++) {
         int peer = accept4(fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-        if (peer < 0) { if (errno == EINTR) continue; return 0; }
+        if (peer < 0) { if (errno == EINTR) continue; break; }
         struct ucred cred; socklen_t size = sizeof(cred);
         if (getsockopt(peer, SOL_SOCKET, SO_PEERCRED, &cred, &size) || (cred.uid != 0 && cred.uid != (extra ? extra->owner : session_uid))) {
             static const char refusal[] = "ERROR permission denied\n"; ssize_t ignored = send(peer, refusal, sizeof(refusal) - 1, MSG_NOSIGNAL | MSG_DONTWAIT); (void)ignored;
             close(peer); continue;
         }
-        struct client* c = NULL; for (int i = 0; i < CLIENTS; i++) if (clients[i].fd < 0) { c = &clients[i]; break; }
-        if (!c) { close(peer); continue; }
+        struct client* c = NULL; unsigned same = 0;
+        for (int i = 0; i < (cred.uid ? CLIENTS - 8 : CLIENTS); i++) if (clients[i].fd < 0) { if (!c) c = &clients[i]; } else if (cred.uid && clients[i].uid == cred.uid) same++;
+        if (!c || same >= PER_USER) { close(peer); continue; }
         c->fd = peer; c->uid = cred.uid; c->pid = cred.pid; c->passed = -1; c->buffer = malloc(REQUEST_MAX);
         c->source = c->buffer ? wl_event_loop_add_fd(event_loop, peer, WL_EVENT_READABLE, client_ready, c) : NULL;
         if (!c->source) client_close(c);
     }
+    return 0;
 }
 static bool ping(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
     (void)args; (void)body; (void)error; (void)size; aurora_control_print(reply, "pong\n"); return true;

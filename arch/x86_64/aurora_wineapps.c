@@ -6,8 +6,7 @@
  * wineapps_refresh() lists the visible entries after the fixed Aurora apps in the registry Spotlight and Launchpad
  * show, wineapps_launch() runs an entry (Exec unquoted per the Desktop Entry Specification, field codes dropped,
  * working folder from Path), and the icon hook draws the PNG (libpng is loaded on demand; without it, or without
- * the file, macui's generic icon is drawn). Also used by Files: wineapps_open_file() runs .exe/.msi/.lnk/.bat with
- * "wine start /unix FILE".
+ * the file, macui's generic icon is drawn).
  * Android apps (android_user.c "android-session") are listed the same way: the session daemon keeps one entry per
  * launchable Android app in $HOME/.local/share/applications/android/<package>.desktop (Exec: android-session launch
  * <package>, Icon: the PNG Android saved in its /data/icons); their windows (app_id "waydroid.<package>") get the
@@ -17,7 +16,8 @@
  * missing TryExec and the names of Aurora's own applications are left out); icons also from /usr/share/icons/hicolor and
  * /usr/share/pixmaps. They are logged as "AURORA DESKTOP ENTRIES count= names=" and get Aurora's X display
  * (aurora_xwm.c) besides WAYLAND_DISPLAY. In another user's session only the system-wide entries are listed, and the
- * session's agent starts them as that user (aurora_session_run). */
+ * session's agent starts them as that user (aurora_session_run), never Aurora itself. Whoever is active, a file that
+ * belongs to somebody else than that user or root is not an entry. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>
@@ -66,8 +66,11 @@ static FILE* open_regular(const char* file, off_t limit, struct stat* st) {
     if (!f) close(fd);
     return f;
 }
+/* The active session's user (or root) owns it: what an entry says is run as that user. */
+static bool of_session(const struct stat* st) { return !st->st_uid || st->st_uid == aurora_session_active_uid(); }
 static bool read_entry(const char* file, struct wineapp* app) {
     struct stat st; FILE* f = open_regular(file, 65536, &st); if (!f) return false;
+    if (!of_session(&st)) { fclose(f); return false; }
     char line[2048]; bool group = false, visible = true, application = false, terminal = false, shown = true; char tryexec[256] = ""; memset(app, 0, sizeof(*app));
     app->mtime = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
     while (ftell(f) <= 65536 && fgets(line, sizeof(line), f)) {
@@ -285,33 +288,6 @@ bool wineapps_reaped(int pid) {
     for (unsigned k = 0; k < sizeof(launchers) / sizeof(*launchers); k++) if (pid > 0 && launchers[k] == pid) { launchers[k] = 0; return true; }
     return false;
 }
-static bool has_suffix(const char* path, const char* suffix) {
-    size_t n = strlen(path), k = strlen(suffix); return n > k && !strcasecmp(path + n - k, suffix);
-}
-bool wineapps_is_windows_file(const char* path) {   /* .exe/.com need the MZ header: "example.com" may be a text file */
-    static const char* const kinds[] = {".exe", ".msi", ".lnk", ".bat", ".cmd", ".com"};
-    for (unsigned i = 0; i < sizeof(kinds) / sizeof(*kinds); i++) if (has_suffix(path, kinds[i])) {
-        if (i && i + 1 < sizeof(kinds) / sizeof(*kinds)) return true;
-        char magic[2]; int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY); if (fd < 0) return false;
-        bool program = read(fd, magic, 2) == 2 && magic[0] == 'M' && magic[1] == 'Z'; close(fd); return program;
-    }
-    return false;
-}
-int wineapps_open_file(const char* path) {
-    if (access("/usr/bin/wine", X_OK)) return -ENOENT;
-    bool steam = steam_program(path); int session = 0;   /* steam.exe of an installed client: as from Launchpad */
-    if (steam) { int allowed = steam_start_allowed(&session); if (allowed) return allowed; }
-    pid_t pid = fork();
-    if (pid < 0) return -errno;
-    if (!pid) {
-        char directory[PATH_MAX]; snprintf(directory, sizeof(directory), "%s", path);
-        char* slash = strrchr(directory, '/'); if (slash && slash != directory) { *slash = 0; if (chdir(directory)) {} }
-        signal(SIGPIPE, SIG_DFL); setsid(); quiet_output();
-        if (steam) { steam_child_setup(session); execl("/usr/bin/wine", "wine", path, STEAM_OPTION_1, STEAM_OPTION_2, (char*)NULL); _exit(127); }
-        execl("/usr/bin/wine", "wine", "start", "/unix", path, (char*)NULL); _exit(127);
-    }
-    return pid;
-}
 
 /* ---- icons: PNG through libpng's simplified API, loaded with dlopen ---- */
 typedef struct { void* opaque; uint32_t version, width, height, format, flags, colormap_entries, warning_or_error; char message[64]; } png_image_t;
@@ -332,10 +308,11 @@ static bool png_ready(void) {
 static void load_icon(struct wineapp* app) {
     app->icon_tried = true;
     if (!app->icon[0] || !png_ready()) return;
-    const char* home = getenv("HOME"); char file[PATH_MAX];
+    const char* home = getenv("HOME"); char file[PATH_MAX]; bool own = !aurora_session_foreign();   /* another user's session: the system's icons only */
     static const char* const sizes[] = {"256x256", "48x48", "64x64", "32x32", "16x16"};
     for (unsigned s = 0; s <= sizeof(sizes) / sizeof(*sizes); s++) {
         if (s == sizeof(sizes) / sizeof(*sizes)) { if (app->icon[0] != '/' && !app->system) return; snprintf(file, sizeof(file), "%s", app->icon); }
+        else if (!own) file[0] = 0;
         else snprintf(file, sizeof(file), "%s/.local/share/icons/hicolor/%s/apps/%s.png", home && home[0] ? home : "/home/nexus", sizes[s], app->icon);
         struct stat st; FILE* f = open_regular(file, 4 << 20, &st);
         if (!f && app->system && app->icon[0] != '/') {   /* the system's icon theme, then pixmaps */
