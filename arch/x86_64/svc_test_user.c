@@ -1,5 +1,9 @@
 /* nexus-svc-test - helper for tests/test_x64_services.py (installed only on test disks).
  *   notify DELAY_MS        sleep, send READY=1 + STATUS to $NOTIFY_SOCKET, then sleep forever
+ *   notify-own DIR         the main process of a notify unit: writes DIR/pid and DIR/socket; its child reports first (ignored:
+ *                          NotifyAccess=main), then it does, with MAINPID= values that are not its unit's; sleeps forever
+ *   control-load SECONDS   one user's load on /run/nexus/control: 40 connections held open (16 stay), then questions about 600
+ *                          instances nobody has, which must not stay in the unit list; prints "LOAD held N of 40", "LOAD ok"
  *   crash FILE             append the monotonic time to FILE, exit 3 (restart/backoff/start-limit checks)
  *   flaky FILE N           like crash for the first N starts (counted in FILE), then run forever
  *   env FILE               write uid, gid, groups, cwd, $FOO, $HOME, $USER, $INVOCATION_ID set? to FILE
@@ -55,6 +59,29 @@ static int notify_mode(int delay) {
     if (sendto(fd, msg, sizeof(msg) - 1, 0, (struct sockaddr*)&a, sizeof(a)) < 0) return fail("NOTIFY", "sendto");
     for (;;) pause();
 }
+static bool notify_send(const char* path, const char* text) {
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0); struct sockaddr_un a = {.sun_family = AF_UNIX};
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    bool ok = sendto(fd, text, strlen(text), 0, (struct sockaddr*)&a, sizeof(a)) == (ssize_t)strlen(text);
+    close(fd); return ok;
+}
+static int notify_own_mode(const char* folder) {
+    const char* path = getenv("NOTIFY_SOCKET"); if (!path) return fail("NOTIFY", "no NOTIFY_SOCKET");
+    char name[256], text[128];
+    snprintf(name, sizeof(name), "%s/socket", folder); FILE* f = fopen(name, "w"); if (!f) return fail("NOTIFY", name); fprintf(f, "%s\n", path); fclose(f);
+    snprintf(name, sizeof(name), "%s/pid", folder); f = fopen(name, "w"); if (!f) return fail("NOTIFY", name); fprintf(f, "%ld\n", (long)getpid()); fclose(f);
+    pid_t child = fork();
+    if (!child) {
+        snprintf(text, sizeof(text), "READY=1\nSTATUS=child\nMAINPID=%ld\nSTOPPING=1", (long)getpid());
+        if (!notify_send(path, text)) fail("NOTIFY", "child sendto");
+        for (;;) pause();
+    }
+    sleep(1); if (!notify_send(path, "READY=1\nSTATUS=main")) return fail("NOTIFY", "sendto");
+    static const char* const wrong[] = {"MAINPID=1", "MAINPID=0", "MAINPID=-1", "MAINPID=99999999999", "MAINPID=4294967297", "MAINPID=x"};
+    for (unsigned i = 0; i < sizeof(wrong) / sizeof(*wrong); i++) notify_send(path, wrong[i]);
+    snprintf(text, sizeof(text), "MAINPID=%ld", (long)getppid()); notify_send(path, text);   /* the manager itself */
+    for (;;) pause();
+}
 static int crash_mode(const char* file) {
     FILE* f = fopen(file, "a"); if (f) { fprintf(f, "%lld\n", mono_ms()); fclose(f); }
     return 3;
@@ -107,6 +134,23 @@ static int control_mode(void) {
     if (control_reply("ping\n", 5, reply, sizeof(reply)) || !strstr(reply, "pong")) { printf("CONTROL FAIL ping with an idle client: %s\n", reply); return 1; }
     close(idle);
     printf("CONTROL ok\n"); return 0;
+}
+static int load_mode(int seconds) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; strcpy(a.sun_path, "/run/nexus/control"); int fds[40], held = 0;
+    for (int i = 0; i < 40; i++) { fds[i] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (fds[i] < 0 || connect(fds[i], (struct sockaddr*)&a, sizeof(a))) return fail("LOAD", "connect"); }
+    usleep(500000);
+    for (int i = 0; i < 40; i++) { struct pollfd p = {fds[i], POLLIN, 0}; held += poll(&p, 1, 0) == 0; }   /* one too many is answered and closed */
+    printf("LOAD held %d of 40\n", held); sleep((unsigned)seconds);
+    for (int i = 0; i < 40; i++) close(fds[i]);
+    static char reply[1 << 18]; char line[64];
+    for (int i = 0; i < 600; i++) {
+        snprintf(line, sizeof(line), "status t-conn@x%d.service\n", i);
+        if (control_reply(line, strlen(line), reply, sizeof(reply))) return fail("LOAD", "connect");
+    }
+    if (control_reply("list\n", 5, reply, sizeof(reply))) return fail("LOAD", "connect");
+    if (strstr(reply, "t-conn@x")) { printf("LOAD FAIL invented instances stay in the list\n"); return 1; }
+    if (!strstr(reply, "t-sock.socket")) { printf("LOAD FAIL list: %.200s\n", reply); return 1; }
+    printf("LOAD ok\n"); return 0;
 }
 static int time_mode(void) {
     struct timespec ts; struct timeval tv; struct timex tx;
@@ -361,6 +405,8 @@ int main(int argc, char** argv) {
     if (argc >= 4 && !strcmp(argv[1], "seqclient")) return client_mode(argv[2], argv[3], 0, SOCK_SEQPACKET);
     if (argc >= 4 && !strcmp(argv[1], "dgram")) return dgram_mode(argv[2], argv[3]);
     if (argc >= 3 && !strcmp(argv[1], "notify")) return notify_mode(atoi(argv[2]));
+    if (argc >= 3 && !strcmp(argv[1], "notify-own")) return notify_own_mode(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "control-load")) return load_mode(atoi(argv[2]));
     if (argc >= 3 && !strcmp(argv[1], "crash")) return crash_mode(argv[2]);
     if (argc >= 4 && !strcmp(argv[1], "flaky")) return flaky_mode(argv[2], atoi(argv[3]));
     if (argc >= 3 && !strcmp(argv[1], "env")) return env_mode(argv[2]);
@@ -368,7 +414,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && !strcmp(argv[1], "time")) return time_mode();
     if (argc >= 2 && !strcmp(argv[1], "kmsg")) return kmsg_mode();
     if (argc >= 2 && !strcmp(argv[1], "rlimit")) return rlimit_mode();
-    fprintf(stderr, "usage: nexus-svc-test notify MS | crash FILE | flaky FILE N | env FILE | control | time | kmsg | rlimit | listen | inetd | conn |\n"
+    fprintf(stderr, "usage: nexus-svc-test notify MS | notify-own DIR | control-load S | crash FILE | flaky FILE N | env FILE | control | time | kmsg | rlimit | listen | inetd | conn |\n"
                     "       client ADDR TEXT [HOLD_MS] | dgram PATH TEXT\n");
     return 2;
 }

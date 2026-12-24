@@ -7,6 +7,9 @@
  *   3 /proc/PID/oom_score_adj of another user's process was writable    -> EACCES
  *   4 seat devices (/dev/uinput, /dev/input/event*) belonged to uid 1000 for good: a background session could inject
  *     input into the active user's session                              -> EACCES
+ *     and: a root daemon that opens them for a user (setfsuid, logind's TakeDevice) got them for one without the seat;
+ *     the console user's programs could read the keyboard, so every password typed; a virtual keyboard made while its
+ *     user had the seat went on typing into the next user's session     -> EACCES
  *   5 TUN/TAP creation needed only CAP_NET_RAW (the desktop owner had it) -> EPERM
  *   + hardened usercopy (kguard.probe trigger 0x6B03): kernel text / past the stack top refused, a stack object copied
  * Then "audit64 p" measures syscall cost (getrandom 16 B, read 64 B of /dev/zero, getppid) for the overhead report. */
@@ -16,6 +19,7 @@
 #include <grp.h>
 #include <linux/if_tun.h>
 #include <linux/netlink.h>
+#include <linux/uinput.h>
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
@@ -25,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fsuid.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
@@ -118,6 +123,44 @@ static void seat_checks(void* arg) {
     if (expect_open) CHECK(fd >= 0 || errno == ENOENT || errno == EBUSY); else CHECK(fd < 0 && (errno == EACCES || errno == ENOENT));
     if (fd >= 0) close(fd);
 }
+static int open_for(unsigned uid, const char* path, int flags) {   /* as a root daemon does it for a user */
+    setfsuid(uid); int fd = open(path, flags | O_CLOEXEC | O_NONBLOCK), error = errno; setfsuid(0); errno = error; return fd;
+}
+static void keyboard_refused(void* arg) {
+    (void)arg; int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    CHECK(fd < 0 && (errno == EACCES || errno == ENODEV || errno == ENOENT)); if (fd >= 0) close(fd);
+}
+static bool key(int fd, int value) {   /* Shift: harmless whoever reads it */
+    struct input_event e[2]; memset(e, 0, sizeof(e)); e[0].type = EV_KEY; e[0].code = KEY_LEFTSHIFT; e[0].value = value; e[1].type = EV_SYN;
+    errno = 0; return write(fd, e, sizeof(e)) == (ssize_t)sizeof(e);
+}
+static int last_shift(int fd) {   /* Shift in the console keyboard's queue: its last state, -1 without an event */
+    struct input_event e; int value = -1; while (read(fd, &e, sizeof(e)) == (ssize_t)sizeof(e)) if (e.type == EV_KEY && e.code == KEY_LEFTSHIFT) value = e.value;
+    return value;
+}
+static int virtual_keyboard(void) {   /* uid 1000's */
+    int u = open_for(1000, "/dev/uinput", O_RDWR); CHECK(u >= 0);
+    struct uinput_setup setup; memset(&setup, 0, sizeof(setup)); setup.id.bustype = BUS_VIRTUAL; setup.id.vendor = 1; strcpy(setup.name, "audit keyboard");
+    CHECK(!ioctl(u, UI_SET_EVBIT, EV_KEY) && !ioctl(u, UI_SET_KEYBIT, KEY_LEFTSHIFT) && !ioctl(u, UI_DEV_SETUP, &setup) && !ioctl(u, UI_DEV_CREATE)); return u;
+}
+static void seat_owner_checks(void) {   /* the seat is uid 1000's on entry and on return */
+    struct stat st; bool keyboard = !stat("/dev/input/event0", &st);
+    int fd = open_for(1000, "/dev/input/event0", O_RDONLY), other = open_for(1001, "/dev/input/event0", O_RDONLY);
+    if (keyboard) CHECK(fd >= 0 && other < 0 && errno == EACCES);
+    CHECK(as_user(1000, keyboard_refused, NULL) == 0);
+    int u = virtual_keyboard(), all = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC); CHECK(all >= 0);   /* what the display server reads */
+    errno = 0; CHECK(open_for(1001, "/dev/uinput", O_RDWR) < 0 && errno == EACCES);
+    CHECK(key(u, 1) && key(u, 0) && last_shift(all) == 0 && key(u, 1) && last_shift(all) == 1);
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1001, 0, 0) == 0);
+    CHECK(last_shift(all) == 0);                                                      /* it does not stay down in 1001's session */
+    CHECK(!key(u, 1) && (errno == EACCES || errno == ENODEV) && last_shift(all) == -1);   /* nor does it type there */
+    char b[64]; errno = 0; if (keyboard) CHECK(read(fd, b, sizeof(b)) == -1 && errno == ENODEV);   /* revoked */
+    errno = 0; CHECK(open_for(1000, "/dev/uinput", O_RDWR) < 0 && errno == EACCES);
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == 0);
+    close(u); u = virtual_keyboard(); CHECK(key(u, 1) && last_shift(all) == 1); close(u); CHECK(last_shift(all) == 0);   /* a device that goes away lets go */
+    close(all); if (fd >= 0) close(fd); if (other >= 0) close(other);
+    printf("[64] AUDIT PASS console input only for its user (keyboard %d)\n", keyboard);
+}
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static void perf(void) {
     char buffer[64]; int zero = open("/dev/zero", O_RDONLY);
@@ -151,6 +194,7 @@ int main(int argc, char** argv) {
     CHECK(prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == 0);
     CHECK(as_user(1000, seat_checks, &open_ok) == 0);
     printf("[64] AUDIT PASS seat devices follow the console user\n");
+    seat_owner_checks();
     /* hardened usercopy */
     static uint8_t page[4096] __attribute__((aligned(4096))); memset(page, 0xEE, sizeof(page));
     long r0 = syscall(0x6B03, 0, page), r1 = syscall(0x6B03, 1, page), r2 = syscall(0x6B03, 2, page);

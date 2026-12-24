@@ -28,9 +28,11 @@ static void port_byte_out(uint16_t port, uint8_t byte) {
 }
 #include "../arch/x86_64/input.c"
 #include "../arch/x86_64/device.c"
+static uint32_t seat_told; void uinput_seat_changed(uint32_t uid) { seat_told = uid; }
 #include "../arch/x86_64/seat.c"
 #include "input_device_stubs.h"
-static uint32_t fsuid = 1000, display_refs;
+static uint32_t fsuid = 1000, euid = 1000, display_refs;
+static bool capable;
 static struct framebuffer_info test_display;
 static void* copy_fault;
 uint64_t uaccess_copy(void* to, const void* from, uint64_t n) {
@@ -38,10 +40,11 @@ uint64_t uaccess_copy(void* to, const void* from, uint64_t n) {
     memcpy(to, from, n); return 0;
 }
 uint64_t uaccess_clear(void* to, uint64_t n) { memset(to, 0, n); return 0; }
+bool usercopy_check(const void* kernel, uint64_t n, bool to_user) { (void)kernel; (void)n; (void)to_user; return true; }
 static uint32_t pid = 2;
 uint32_t task_pid(void) { return pid; }
 bool credentials_capable(struct credentials* c, struct user_namespace* ns, unsigned cap) {
-    assert(c == (void*)1 && !ns && cap == 21); return false;
+    assert(c == (void*)1 && !ns && cap == 21); return capable;
 }
 static irq_handler_t keyboard_irq;
 static bool reject_irq;
@@ -66,7 +69,7 @@ void framebuffer_release(void) { assert(display_refs); display_refs--; }
 bool native_random_available(void) { return false; }
 bool native_random(void* data, uint64_t count) { (void)data; (void)count; return false; }
 struct credentials* credentials_current(void) { return (void*)1; }
-uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which) { assert(credentials == (void*)1 && !group && which == 3); return fsuid; }
+uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which) { assert(credentials == (void*)1 && !group && (which == 1 || which == 3)); return which == 3 ? fsuid : euid; }
 uint32_t credentials_visible_id(uint32_t id, bool group) { (void)group; return id; }
 uint64_t native_clock_ns(void) { return ticks += 1000; }
 uint64_t native_realtime_ns(void) { return native_clock_ns() + 1700000000000000000ULL; }
@@ -142,14 +145,21 @@ int main(void) {
     reply_read = 0; reply_count = 2; replies[0] = 0x1E; replies[1] = 0xAA; reply_status[0] = 0; reply_status[1] = 0x80;
     input_open(0,&a); keyboard_irq(33, NULL); assert(read_events(0,&a) == 4); exact(0,1,30,1); exact(2,0,3,0);
     assert(wakes > 300 && changes > 300);
-    fsuid = 2000; assert(device_open_check(FRAMEBUFFER, 0) == -13 && device_open_check(KEYBOARD, 0) == -13);
-    fsuid = 0; assert(!device_open_check(FRAMEBUFFER, 2) && !device_open_check(KEYBOARD, 0));
-    fsuid = 1000; assert(!device_open_check(FRAMEBUFFER, 2) && !device_open_check(MOUSE, 0x800));
+    fsuid = euid = 2000; assert(device_open_check(FRAMEBUFFER, 0) == -13 && device_open_check(KEYBOARD, 0) == -13);
+    fsuid = euid = 0; assert(!device_open_check(FRAMEBUFFER, 2) && !device_open_check(KEYBOARD, 0));
+    /* the console user's own programs: the console's devices, but not what everybody types and points */
+    fsuid = euid = 1000; assert(!device_open_check(FRAMEBUFFER, 2) && device_open_check(KEYBOARD, 0) == -13 && device_open_check(MOUSE, 0x800) == -13);
+    pid = 1; assert(!device_open_check(KEYBOARD, 0) && !device_open_check(MOUSE, 0x800)); pid = 2;
+    /* a root daemon opens for a user (logind's TakeDevice): for the one who has the seat, not for another */
+    capable = true; euid = 0; assert(!device_open_check(FRAMEBUFFER, 2) && !device_open_check(KEYBOARD, 0) && !device_open_check(MOUSE, 0x800));
+    fsuid = 2000; assert(device_open_check(FRAMEBUFFER, 0) == -13 && device_open_check(KEYBOARD, 0) == -13 && device_open_check(MOUSE, 0) == -13);
+    euid = 2000; assert(!device_open_check(FRAMEBUFFER, 0) && device_open_check(KEYBOARD, 0) == -13);   /* an administrator who is not root, as itself */
+    euid = 0; fsuid = 1000;
     assert(device_open_check(KEYBOARD, 2) == -13 && device_open_check(FRAMEBUFFER, 3) == -22 && device_open_check(INPUT_DIRECTORY, 2) == -21);
     assert(!device_open(FRAMEBUFFER, 2, &a) && display_refs == 1); device_close(FRAMEBUFFER, 2, &a); assert(!display_refs);
-    assert(!device_open(KEYBOARD, 0, &a));
+    assert(!device_open(KEYBOARD, 0, &a)); capable = false;
     assert(seat_prctl(1, 2000) == -1 && !device_ready(KEYBOARD, &a));
-    pid = 1; assert(!seat_prctl(1, 2000)); pid = 2;
+    pid = 1; assert(!seat_told && !seat_prctl(1, 2000) && seat_told == 2000); pid = 2;
     assert(device_ready(KEYBOARD, &a) == 1 && device_open_check(KEYBOARD, 0) == -13);
     assert(device_ioctl(KEYBOARD, 0x80044501, (uint64_t)bits, &a, 0) == -19);
     uint64_t position = 0;

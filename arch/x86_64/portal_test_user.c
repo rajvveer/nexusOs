@@ -220,6 +220,42 @@ static int remotedesktop(void) {
     if (ok2) { rd_call(DEST, session, "NotifyKeyboardKeycode", "iu", KEY_LEFTSHIFT_, 1u); usleep(200000); rd_close_session(session); }   /* Shift left down */
     out("RD DONE"); return ok2 ? 0 : 1;
 }
+/* a call straight to the backend that has to ask the user: its dialog is closed from outside, as the frontend does; only
+ * then it answers, with "ended" (2) - an answer of 0 was given without asking */
+static void must_ask(const char* name, DBusMessage* m, const char* handle) {
+    char error[600]; DBusPendingCall* pending = NULL; dbus_connection_send_with_reply(bus, m, &pending, 30000); dbus_message_unref(m); dbus_connection_flush(bus);
+    usleep(1500000);   /* the dialog is up */
+    DBusMessage* r = call(dbus_message_new_method_call("org.freedesktop.impl.portal.desktop.aurora", handle, "org.freedesktop.impl.portal.Request", "Close"), error, sizeof(error)); if (r) dbus_message_unref(r);
+    dbus_pending_call_block(pending); r = dbus_pending_call_steal_reply(pending); dbus_pending_call_unref(pending);
+    dbus_uint32_t code = 77; if (r && dbus_message_get_type(r) == DBUS_MESSAGE_TYPE_METHOD_RETURN) { DBusMessageIter ri; dbus_message_iter_init(r, &ri); dbus_message_iter_get_basic(&ri, &code); }
+    out("HOSTILE %s %s response=%u", name, code == 2 ? "PASS" : "FAIL", code); if (r) dbus_message_unref(r);
+}
+/* what only the frontend may say - "the user has allowed it", restore data - from another program of the session */
+static void unasked(void) {
+    const char *dest = "org.freedesktop.impl.portal.desktop.aurora", *handle = "/org/freedesktop/portal/desktop/request/x/hostile3", *none = "", *session = "/org/freedesktop/portal/desktop/session/x/hostile";
+    DBusMessageIter it, dict; char error[600]; DBusMessage *r, *m = dbus_message_new_method_call(dest, OBJ, "org.freedesktop.impl.portal.Screenshot", "Screenshot"); dbus_message_iter_init_append(m, &it);
+    dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &handle); dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &none); dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &none);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict); dict_entry_b(&dict, "interactive", false); dict_entry_b(&dict, "permission_store_checked", true); dbus_message_iter_close_container(&it, &dict);
+    must_ask("stored-permission-from-a-stranger", m, handle);
+    static const char* const steps[] = {"CreateSession", "SelectDevices", "Start"};   /* keyboard and pointer: needs no PipeWire */
+    for (int step = 0; step < 3; step++) {
+        m = dbus_message_new_method_call(dest, OBJ, "org.freedesktop.impl.portal.RemoteDesktop", steps[step]); dbus_message_iter_init_append(m, &it);
+        dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &handle); dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &session); dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &none);
+        if (step == 2) dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &none);
+        dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
+        if (step == 1) {
+            const char *key = "restore_data", *vendor = "aurora", *data = "devices 3"; dbus_uint32_t version = 1; DBusMessageIter e, v, st, inner; dict_entry_u(&dict, "types", 3);
+            dbus_message_iter_open_container(&dict, DBUS_TYPE_DICT_ENTRY, NULL, &e); dbus_message_iter_append_basic(&e, DBUS_TYPE_STRING, &key); dbus_message_iter_open_container(&e, DBUS_TYPE_VARIANT, "(suv)", &v);
+            dbus_message_iter_open_container(&v, DBUS_TYPE_STRUCT, NULL, &st); dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &vendor); dbus_message_iter_append_basic(&st, DBUS_TYPE_UINT32, &version);
+            dbus_message_iter_open_container(&st, DBUS_TYPE_VARIANT, "s", &inner); dbus_message_iter_append_basic(&inner, DBUS_TYPE_STRING, &data); dbus_message_iter_close_container(&st, &inner);
+            dbus_message_iter_close_container(&v, &st); dbus_message_iter_close_container(&e, &v); dbus_message_iter_close_container(&dict, &e);
+        }
+        dbus_message_iter_close_container(&it, &dict);
+        if (step == 2) { must_ask("restore-data-from-a-stranger", m, handle); break; }
+        r = call(m, error, sizeof(error)); if (!r) { out("HOSTILE restore-data-from-a-stranger FAIL %s: %s", steps[step], error); return; } else dbus_message_unref(r);
+    }
+    r = call(dbus_message_new_method_call(dest, session, "org.freedesktop.impl.portal.Session", "Close"), error, sizeof(error)); if (r) dbus_message_unref(r); else out("HOSTILE session-close FAIL %s", error);
+}
 static void hostile(void) {
     char error[600]; const char* s = "x"; dbus_uint32_t u = 99;
     struct { const char* dest; const char* path; const char* iface; const char* member; } calls[] = {
@@ -247,13 +283,20 @@ static void hostile(void) {
       const char* bytes = "/etc/../root"; dbus_message_iter_append_fixed_array(&a, DBUS_TYPE_BYTE, &bytes, 12); dbus_message_iter_close_container(&v, &a);
       dbus_message_iter_close_container(&e, &v); dbus_message_iter_close_container(&dict, &e); }
     dict_entry_s(&dict, "accept_label", "_Op\x01en"); dbus_message_iter_close_container(&it, &dict);
-    DBusPendingCall* pending = NULL; dbus_connection_send_with_reply(bus, m, &pending, 30000); dbus_message_unref(m); dbus_connection_flush(bus);
-    usleep(1500000);   /* the dialog is up: close the request from outside, as the frontend does */
-    DBusMessage* close_call = dbus_message_new_method_call("org.freedesktop.impl.portal.desktop.aurora", handle, "org.freedesktop.impl.portal.Request", "Close");
-    DBusMessage* cr = call(close_call, error, sizeof(error)); if (cr) dbus_message_unref(cr);
-    dbus_pending_call_block(pending); DBusMessage* r = dbus_pending_call_steal_reply(pending); dbus_pending_call_unref(pending);
-    dbus_uint32_t code = 77; if (r && dbus_message_get_type(r) == DBUS_MESSAGE_TYPE_METHOD_RETURN) { DBusMessageIter ri; dbus_message_iter_init(r, &ri); dbus_message_iter_get_basic(&ri, &code); }
-    out("HOSTILE request-closed-mid-dialog %s response=%u", code == 2 ? "PASS" : "FAIL", code); if (r) dbus_message_unref(r);
+    must_ask("request-closed-mid-dialog", m, handle); unasked();
+    /* a long reason and application name go on to logind, cut inside a character: the backend must live on */
+    static char wide[600]; for (unsigned i = 0; i + 3 < sizeof(wide); i += 3) memcpy(wide + i, "\xE0\xA4\x95", 3);
+    static char far[400]; snprintf(far, sizeof(far), "/org/freedesktop/portal/desktop/request/x/"); memset(far + strlen(far), 'h', 300);
+    const char *paths[] = {"/org/freedesktop/portal/desktop/request/x/hostile2", far}, *names[] = {"wide-inhibit-reason", "over-long-handle"}; app = wide;
+    for (int i = 0; i < 2; i++) {
+        m = dbus_message_new_method_call("org.freedesktop.impl.portal.desktop.aurora", OBJ, "org.freedesktop.impl.portal.Inhibit", "Inhibit"); u = 8; dbus_message_iter_init_append(m, &it);
+        dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &paths[i]); dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &app);
+        dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent); dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &u);
+        dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict); dict_entry_s(&dict, "reason", wide); dbus_message_iter_close_container(&it, &dict);
+        DBusMessage* r = call(m, error, sizeof(error)); out("HOSTILE %s %s %s", names[i], i ? (!r && strstr(error, "LimitsExceeded") ? "PASS" : "FAIL") : r ? "PASS" : "FAIL", r ? "accepted" : error);
+        if (!r) continue;
+        dbus_message_unref(r); r = call(dbus_message_new_method_call("org.freedesktop.impl.portal.desktop.aurora", paths[i], "org.freedesktop.impl.portal.Request", "Close"), error, sizeof(error)); if (r) dbus_message_unref(r); else out("HOSTILE inhibit-close FAIL %s", error);
+    }
     out("HOSTILE DONE");
 }
 int main(int argc, char** argv) {

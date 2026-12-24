@@ -16,7 +16,8 @@ Debian's xdg-desktop-portal with apt (signed archive, through the host's caching
          current_name: Enter -> the URI in ~/Documents; OpenFile cancelled with Esc -> response 1; Inhibit idle through
          the portal -> Aurora's idle inhibition (logind) while held; OpenURI.OpenFile of report.txt (text/plain) -> Notes opens it;
          Notification -> Aurora's notice; hostile calls to the backend (signatures, a bad folder, a request closed
-         during its dialog) fail cleanly; Settings > Appearance > Dark (the real UI) -> SettingChanged color-scheme 1.
+         during its dialog) fail cleanly, and a stored permission or restore data from a program that is not the
+         portal frontend does not replace the question; Settings > Appearance > Dark (the real UI) -> SettingChanged color-scheme 1.
 Result: WORK/result.json.
 """
 from pathlib import Path

@@ -494,9 +494,11 @@ struct input_reader { uint64_t sequence; int clock; bool report; uint32_t seat; 
 /* seat.c: the console user (logind-style device access for the one seat; pid 1 sets it on session switches) */
 uint32_t seat_console_uid(void);
 bool seat_device_access(void);                 /* root, pid 1 or the console user may open console devices */
+bool seat_input_access(void);                  /* ... and the console's keyboard and pointer: not the console user's own programs */
 uint32_t seat_open_token(void);                /* stored in an input reader at open */
 bool seat_revoked(uint32_t token);             /* the console user changed since (not for root/pid 1 readers) */
 int64_t seat_prctl(uint64_t operation, uint64_t value);   /* prctl(PR_NEXUS_SEAT, 0 get | 1 set, uid) */
+void uinput_seat_changed(uint32_t uid);        /* uinput.c: what the virtual keyboards of other users hold down goes up */
 #define PR_NEXUS_SEAT 0x4E585301
 #define PR_NEXUS_CAMERA 0x4E585303                  /* camera privacy rules (v4l2.c v4l2_privacy_prctl) */
 int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c);

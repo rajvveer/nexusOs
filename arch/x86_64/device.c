@@ -87,8 +87,7 @@ int device_open_check(unsigned device, uint64_t flags) {
     }
     if (device == FRAMEBUFFER || input_device(device)) {
         if (device == FRAMEBUFFER ? !framebuffer_get() : !input_available(device - KEYBOARD)) return -19;
-        if (!seat_device_access()) return -13;
-        if (input_device(device) && (flags & 3)) return -13;
+        if (input_device(device) ? !seat_input_access() || (flags & 3) : !seat_device_access()) return -13;
     }
     return 0;
 }

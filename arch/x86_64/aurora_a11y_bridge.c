@@ -42,6 +42,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "nexus_text.h"
 
 #define ROOT_PATH "/org/a11y/atspi/accessible/root"
 #define NODE_PREFIX "/org/a11y/atspi/accessible/"
@@ -140,6 +141,7 @@ static bool parse(const char* text, size_t size, struct tree* t, const char* pre
         }
         snprintf(n->name, sizeof(n->name), "%s", field[4]); snprintf(n->description, sizeof(n->description), "%s", field[5]);
         snprintf(n->text, sizeof(n->text), "%s", got >= 7 && n->role != ROLE_PASSWORD_TEXT ? field[6] : "");
+        utf8_clean(n->name); utf8_clean(n->description); utf8_clean(n->text);   /* any program's titles, cut to size */
         n->id = id_of(n->key); t->count++;
     }
     free(copy);
@@ -452,7 +454,7 @@ static void app_gone(int k) {
 static void show_notice(const char* text) {
     int k = 0; for (int i = 0; i < NOTICES; i++) if (!notices[i].id || notices[i].until < notices[k].until) { k = i; if (!notices[i].id) break; }
     if (notices[k].id) { int index = NOTICE_INDEX(k); emit(-1, OBJECT, "ChildrenChanged", "remove", index_among_top(index), 0, index); }
-    notices[k].id = next_id++; snprintf(notices[k].text, sizeof(notices[k].text), "%s", text); notices[k].until = now_ms() + 10000;
+    notices[k].id = next_id++; snprintf(notices[k].text, sizeof(notices[k].text), "%s", text); utf8_clean(notices[k].text); notices[k].until = now_ms() + 10000;
     int index = NOTICE_INDEX(k);
     emit(-1, OBJECT, "ChildrenChanged", "add", index_among_top(index), 0, index);
     emit(index, OBJECT, "StateChanged", "showing", 1, 0, -3);
