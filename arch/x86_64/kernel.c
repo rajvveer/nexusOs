@@ -500,7 +500,7 @@ static void areas_reap(struct address_space* space) {
     while (space->retired) {
         struct vm_area* area = space->retired; space->retired = area->retired_next;
         if (space->lookup_hint == area) space->lookup_hint = NULL;
-        page_free((uint64_t)area);
+        kstr_put(area->name); page_free((uint64_t)area);
     }
     space->retired_count = 0;
 }
@@ -2284,7 +2284,7 @@ int native_unmap_memory(uint64_t address, uint64_t size, struct memory_file* mem
 static bool area_mergeable(const struct vm_area* a, const struct vm_area* b) {
     return a->end == b->start && !a->memory && !b->memory && !a->file_backed && !b->file_backed && !a->shared && !b->shared &&
            !a->framebuffer && !b->framebuffer && !a->device_memory && !b->device_memory && !a->image_segment &&
-           !b->image_segment && !a->image_memory && !b->image_memory && a->prot == b->prot && a->stack == b->stack &&
+           !b->image_segment && !a->image_memory && !b->image_memory && a->prot == b->prot && a->stack == b->stack && a->growsdown == b->growsdown &&
            a->dontdump == b->dontdump && a->locked == b->locked && a->may_write == b->may_write &&
            b->offset == a->offset + (a->end - a->start) && (a->name == b->name || !strcmp(kstr_text(a->name), kstr_text(b->name)));
 }
@@ -2293,7 +2293,7 @@ static void areas_merge(uint64_t start, uint64_t end) {
         struct vm_area* b = a->next;
         if (b && a->end >= start && area_mergeable(a, b)) {   /* nothing behind b: only its record goes (area_release may sleep) */
             a->end = b->end; a->next = b->next; if (active_space->lookup_hint == b) active_space->lookup_hint = NULL;
-            page_free((uint64_t)b); continue;
+            kstr_put(b->name); page_free((uint64_t)b); continue;
         }
         a = b;
     }

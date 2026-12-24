@@ -102,11 +102,15 @@ int pipe_chown(struct pipe_end* end, uint32_t uid, uint32_t gid) {
 }
 uint64_t pipe_identity(struct pipe_end* end) { return end->pipe->id; }
 unsigned pipe_available(struct pipe_end* end) { return end->pipe->used; }
+static bool packets_full(const struct pipe* p) {   /* every slot holds a packet: a packet write waits, however many bytes are free */
+    unsigned slots = p->capacity / PIPE_PAGE; if (slots > PIPE_SEGMENTS - 1) slots = PIPE_SEGMENTS - 1;
+    return p->segs >= slots;
+}
 uint32_t pipe_ready(struct pipe_end* end) {
     struct pipe* pipe = end->pipe;
     /* kabi3: writable while a page-sized slot is free, as Linux's page-buffer pipes (pipe_full; LTP epoll_wait06) */
     uint32_t slot = pipe->capacity < 4096 ? pipe->capacity : 4096;
-    return end->write ? (pipe->capacity - pipe->used >= slot ? 4U : 0) | (pipe->ends[0].closed ? 8U : 0) :
+    return end->write ? (pipe->capacity - pipe->used >= slot && !(end->packet && packets_full(pipe)) ? 4U : 0) | (pipe->ends[0].closed ? 8U : 0) :
                         (pipe->used ? 1U : 0) | (pipe->ends[1].closed ? 16U : 0);
 }
 static struct pipe_user* pipe_users;
@@ -202,8 +206,7 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
         }
         unsigned room = write ? pipe->capacity - pipe->used : pipe->used;
         bool packet_write = write && end->packet;   /* abi3b: O_DIRECT - one packet of at most PIPE_BUF per pass, a slot each */
-        unsigned slots = pipe->capacity / PIPE_PAGE; if (slots > PIPE_SEGMENTS - 1) slots = PIPE_SEGMENTS - 1;
-        if (packet_write && (pipe->segs >= slots || room < (total - done < PIPE_BUF ? total - done : PIPE_BUF))) room = 0;
+        if (packet_write && (packets_full(pipe) || room < (total - done < PIPE_BUF ? total - done : PIPE_BUF))) room = 0;
         if (!write && !room && pipe->ends[1].closed) return 0;
         if (!room || (write && total <= PIPE_BUF && room < total)) {
             if (nonblock) return done ? (int64_t)done : -11;

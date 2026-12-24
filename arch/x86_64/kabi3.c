@@ -339,11 +339,12 @@ static int64_t vmsplice_call(uint64_t fd, uint64_t vectors, uint64_t count, uint
                       * 64 KiB pipe returns 64 KiB; it blocked until a reader that only runs afterwards: LTP vmsplice01) */
         bool nonblock = (flags & 2) || (status & 0x800);
         int64_t result = pipe_wait_room(end, nonblock);
+        if (!result && fd_peek(fd) != f) result = -9;   /* closed while it waited: the number may be another file's by now */
         if (!result) {
-            uint64_t saved = fd_flags_exchange(f, status | 0x800);
+            uint64_t saved = fd_flags_exchange(f, fd_status_flags(f) | 0x800);
             result = sys(20, fd, vectors, count, 0, 0, 0);
             fd_flags_exchange(f, (fd_status_flags(f) & ~0x800ULL) | (saved & 0x800));
-            if (result == -11 && !nonblock) result = sys(20, fd, vectors, count, 0, 0, 0);   /* an atomic (<= PIPE_BUF) write the room cannot take yet */
+            if (result == -11 && !nonblock && fd_peek(fd) == f) result = sys(20, fd, vectors, count, 0, 0, 0);   /* an atomic (<= PIPE_BUF) write the room cannot take yet */
         }
         fd_unpin(f); return result;
     }

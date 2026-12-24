@@ -24,8 +24,8 @@ static bool nb_anon(const struct vm_area* a) {
 }
 static void nb_lock(struct address_space* s) { spin_acquire(&s->vm_lock); }
 static void nb_unlock(struct address_space* s) { spin_release(&s->vm_lock); }
-static bool nb_free_range(struct address_space* s, uint64_t start, uint64_t end) {
-    for (struct vm_area* a = s->maps; a; a = a->next) if (start < a->end && end > a->start) return false;
+static bool nb_free_range(struct address_space* s, uint64_t start, uint64_t end) {   /* area_free_gap (kernel.c) of space `s` */
+    for (struct vm_area* a = s->maps; a; a = a->next) if (start < a->end && end > area_gap_start(a)) return false;
     return true;
 }
 /* memory_growth for space `s` (RLIMIT_AS / RLIMIT_DATA); false also when the accounting looks inconsistent (locked path). */
@@ -50,7 +50,7 @@ static bool nb_split(struct address_space* s, uint64_t at) {   /* the area at `a
     struct vm_area* a = space_area(s, at);
     if (!a || a->start == at) return true;
     struct vm_area* b = (void*)page_alloc(); if (!b) return false;
-    *b = *a; b->start = at; b->offset += at - a->start;
+    *b = *a; b->start = at; b->offset += at - a->start; kstr_get(b->name);
     __atomic_store_n(&a->next, b, __ATOMIC_RELEASE); a->end = at; return true;
 }
 /* areas_merge (kernel.c) for [start, end) of space `s`: the merged-away area goes to the retired list, its own `next` stays
@@ -164,7 +164,8 @@ int64_t space_map_unlocked(uint64_t address, uint64_t length, uint64_t prot, uin
         address = floor;
         for (struct vm_area* b = s->maps; b; b = b->next) {
             if (b->end <= address) continue;
-            if (b->start >= address && length <= b->start - address) break;
+            uint64_t begin = area_gap_start(b);   /* (not into a grows-down area's guard gap) */
+            if (begin >= address && length <= begin - address) break;
             address = b->end;
         }
     }
