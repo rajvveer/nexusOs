@@ -753,14 +753,17 @@ static void terminate(void) {
         }
         uint64_t resident = space_resident_pages(t->space) * 4; if (resident > p->maxrss_kb) p->maxrss_kb = resident;
         if (p->pid == p->session && p->terminal) terminal_session_exit(p->terminal); /* the session loses its terminal */
-        p->terminal = NULL; orphan_hangup(p->group);
+        /* Linux kill_orphaned_pgrp: only the exit that cuts a group's last tie to its session (a parent in another group) hangs up
+         * its stopped jobs. A group that had no tie before is left alone: any exit in it would end them all while one is stopped. */
+        struct process* father = find_process(p->parent);
+        p->terminal = NULL; if (father && father->group != p->group && father->session == p->session) orphan_hangup(p->group);
         for (struct process* child = processes; child; child = child->next) if (child->parent == p->pid) {
             child->parent = reaper ? reaper->pid : 0; child->exit_signal = 17;   /* Linux reparent_leader */
             for (struct task* c = tasks; c; c = c->next) {   /* PR_SET_PDEATHSIG (kabi.c): the parent is gone */
                 unsigned number = c->process == child && c->state != ZOMBIE ? kabi_pdeath_signal(c->pid) : 0;
                 if (number) { signals_enqueue(c->signals, number, 0, 0, 0, 0, true); wake_process(child); }
             }
-            if (!child->threads) notify_parent(child); else orphan_hangup(child->group);
+            if (!child->threads) notify_parent(child); else if (child->group != p->group && child->session == p->session) orphan_hangup(child->group);
         }
         notify_parent(p);
         pidfd_process_changed(p->identity);   /* pidfds of the process become readable (pidfd.c) */
@@ -1511,7 +1514,7 @@ static int64_t task_futex_fast(struct registers* r) {
     t->futex = key; t->futex_mask = mask; t->futex_waiting = true; futex_link(t);
     t->deadline = 0; t->timed_out = false;
     t->channel = &t->futex; t->state = WAITING; rq_remove(t); wait_link(t);
-    if (task_exiting() || signals_maybe_pending(t->signals)) { /* raced with a signal or exit */
+    if (task_exiting() || signals_maybe_pending(t->signals) || (t->pt && ptrace_trap_wanted(t))) { /* raced with a signal, an exit or a tracer's INTERRUPT */
         wait_unlink(t); futex_unlink(t); t->channel = NULL; t->futex_waiting = false;
         t->state = RUNNABLE; rq_add(t); sched_unlock(); return FUTEX_SLOW;
     }
