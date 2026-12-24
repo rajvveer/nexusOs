@@ -6221,3 +6221,51 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   `tests/ci.py boot` (kernel self-tests, Linux ABI, block I/O, ext4 in QEMU without hardware virtualisation) run; logs and
   images are kept for 14 days. The actions are pinned by commit, the job has read access only and no secrets: releases are
   signed on the owner's PC. `tests/ci.py` works the same on any PC; its lists are written by hand (see its header).
+
+## Automatic NexusOS updates (2026-12-24)
+
+The system looks for new versions of itself, fetches them and installs them when the user agrees. The A/B slots, the trial
+boot and the rollback are the ones described above ("Core updates"); new is everything before `nexus-update apply`.
+
+- **Version**: `arch/x86_64/RELEASE` (one line, dpkg ordering, e.g. `2026.12.24`; later on the same day `2026.12.24.2`).
+  `sysinstall.py` installs it as `/usr/lib/nexus/release`: the version of the factory slot, i.e. of the kernel on the ESP and
+  /sbin/init. A slot that was updated has its own VERSION. `nexus-update status`, About NexusOS and Settings > System Upgrade
+  show the running one. Raise RELEASE with every version that is published or installed.
+- **Channel index** (`update_bundle.py`, header): `nexusos-stable.txt` (channel, version, date, bundle name + bytes + SHA-256,
+  notes) with a detached signature of the release key, next to the bundle at `SOURCE`. Default `SOURCE` is the newest GitHub
+  release of the project; `/etc/nexus/update.conf` changes SOURCE, CHANNEL and AUTO (`download`, `check`, `off`).
+- **Publishing** (owner's PC, the release key stays there):
+  1. raise `arch/x86_64/RELEASE`, build (`build.py build`, `aurora.py build`), test;
+  2. `python -I arch/x86_64/update_bundle.py publish-folder D:/release --note "What is new"` makes bundle, index, signatures
+     and SHA256SUMS, checks them like a system would and prints the files;
+  3. upload these files together as one GitHub release that is marked as the latest. A later release without them would take
+     the updates away (`releases/latest`), so every "latest" release needs them. `verify DIR` checks a folder again.
+  To withdraw a version, publish an older one with `--bundle OLD.nxu`: systems that only downloaded the bad one drop it.
+- **On the system** (`services/nexus-update`): `check`, `download`, `upgrade [--restart]`, `auto`; exit status 3 nothing newer,
+  4 not possible here, 5 no usable connection, 6 refused, 7 no space, 8 another run. `nexus-update-fetch.timer` runs `auto`
+  10 minutes after the start and every 5 hours (plus up to an hour at random); one answer in 20 hours is enough, offline it is
+  silent. Nothing is ever installed without the user: an update needs a restart.
+- **What is checked, in this order** (the network and the server are the attacker, the signing key is not):
+  1. the index signature, before any of its values is used; its first line keeps a signed bundle MANIFEST from being passed off
+     as an index, and the other way round; the channel must be the configured one;
+  2. the date: an index older than the newest one seen is refused (`seen-CHANNEL`), so a server cannot offer an old version with
+     a known hole again; the version must be newer than the running one;
+  3. the bundle: never more than the signed size is written, then size and SHA-256 of the index, then the bundle's own
+     signature and version; `apply` checks every member against the signed manifest again before a slot is touched;
+  4. addresses: https only, also for every redirect (followed by the script, not by wget); http only if SOURCE itself is http.
+  wget runs as `_apt` without capabilities, without new privileges and without a file it could write: root's `head` stores what
+  comes through the pipe. One run at a time (`flock`, a lock only root can open). What an attacker can still do: answer nothing,
+  or keep answering with the newest index the system knows. `status` and Software show when the server last answered.
+- **Broken connections** are resumed (byte ranges), by the next run too; a resumed file with a wrong SHA-256 is fetched once more
+  from the start (a power cut leaves zeros). A version that was rolled back is not fetched again by the timer.
+- **Not possible** without the UEFI loader's slots: BIOS starts, FAT32 roots, encrypted (LUKS) or LVM roots, a separate /boot.
+  The commands and Software say so. `/sys/firmware/efi` (with `fw_platform_size`) exists on UEFI starts now.
+- **Desktop**: `/var/lib/nexus/update/state` (world-readable, replaced atomically) is all the user interface reads
+  (`aurora_update.c`). Software > Updates starts with a NexusOS card (`draw_core`); its buttons run `nexus-pkg-helper
+  system-download` and `system-upgrade` through sudo with apt's progress lines. `aurora_update_notice.c` (in Aurora) tells once:
+  an update is ready, NexusOS was updated, an update did not start.
+- **Limits**: a bundle holds the kernel, Aurora and the loader, not `aurora-app`, nexusd, the scripts or Debian packages (those
+  come with apt, or with a new installation). There is no information about metered connections in NexusOS: AUTO=check or off.
+- **Tests**: `tests/test_update_script.py` (the real script in dash on the host, a server that lies: `tests/update_server.py`;
+  no VM), `tests/test_x64_update.py` (the same server with the real wget over http and https, install, trial boot, rollback),
+  `tests/test_x64_update_ui.py` (Software from "Check for updates" to the restart and the new version). All make their own keys.

@@ -200,7 +200,7 @@ request() {   # url file limit seconds -> HTTP (000: no answer), LOCATION, RESUL
 follow() {   # url file limit seconds
     at=$1; hops=0
     while request "$at" "$2" "$3" "$4"; case "$HTTP" in 301|302|303|307|308) true ;; *) false ;; esac; do
-        hops=$((hops + 1)); [ "$hops" -le 8 ] || { WHY="6 the update server redirects in a circle"; return 1; }
+        hops=$((hops + 1)); [ "$hops" -le 8 ] || { WHY="6 refused: the update server redirects in a circle"; return 1; }
         case "$LOCATION" in /*) LOCATION=$(printf '%s' "$at" | sed 's,^\([a-z]*://[^/]*\).*,\1,')$LOCATION ;; esac
         address_ok "$LOCATION" || { WHY="6 refused: the update server points to an address that is not https: $(clean "$LOCATION")"; return 1; }
         at=$LOCATION
