@@ -134,23 +134,31 @@ static bool key(int fd, int value) {   /* Shift: harmless whoever reads it */
     struct input_event e[2]; memset(e, 0, sizeof(e)); e[0].type = EV_KEY; e[0].code = KEY_LEFTSHIFT; e[0].value = value; e[1].type = EV_SYN;
     errno = 0; return write(fd, e, sizeof(e)) == (ssize_t)sizeof(e);
 }
+static int last_shift(int fd) {   /* Shift in the console keyboard's queue: its last state, -1 without an event */
+    struct input_event e; int value = -1; while (read(fd, &e, sizeof(e)) == (ssize_t)sizeof(e)) if (e.type == EV_KEY && e.code == KEY_LEFTSHIFT) value = e.value;
+    return value;
+}
+static int virtual_keyboard(void) {   /* uid 1000's */
+    int u = open_for(1000, "/dev/uinput", O_RDWR); CHECK(u >= 0);
+    struct uinput_setup setup; memset(&setup, 0, sizeof(setup)); setup.id.bustype = BUS_VIRTUAL; setup.id.vendor = 1; strcpy(setup.name, "audit keyboard");
+    CHECK(!ioctl(u, UI_SET_EVBIT, EV_KEY) && !ioctl(u, UI_SET_KEYBIT, KEY_LEFTSHIFT) && !ioctl(u, UI_DEV_SETUP, &setup) && !ioctl(u, UI_DEV_CREATE)); return u;
+}
 static void seat_owner_checks(void) {   /* the seat is uid 1000's on entry and on return */
     struct stat st; bool keyboard = !stat("/dev/input/event0", &st);
     int fd = open_for(1000, "/dev/input/event0", O_RDONLY), other = open_for(1001, "/dev/input/event0", O_RDONLY);
     if (keyboard) CHECK(fd >= 0 && other < 0 && errno == EACCES);
     CHECK(as_user(1000, keyboard_refused, NULL) == 0);
-    int u = open_for(1000, "/dev/uinput", O_RDWR); CHECK(u >= 0);
+    int u = virtual_keyboard(), all = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC); CHECK(all >= 0);   /* what the display server reads */
     errno = 0; CHECK(open_for(1001, "/dev/uinput", O_RDWR) < 0 && errno == EACCES);
-    struct uinput_setup setup; memset(&setup, 0, sizeof(setup)); setup.id.bustype = BUS_VIRTUAL; setup.id.vendor = 1; strcpy(setup.name, "audit keyboard");
-    CHECK(!ioctl(u, UI_SET_EVBIT, EV_KEY) && !ioctl(u, UI_SET_KEYBIT, KEY_LEFTSHIFT) && !ioctl(u, UI_DEV_SETUP, &setup) && !ioctl(u, UI_DEV_CREATE));
-    CHECK(key(u, 1) && key(u, 0));
+    CHECK(key(u, 1) && key(u, 0) && last_shift(all) == 0 && key(u, 1) && last_shift(all) == 1);
     CHECK(prctl(PR_NEXUS_SEAT, 1, 1001, 0, 0) == 0);
-    CHECK(!key(u, 1) && errno == EACCES);                                             /* it would type into 1001's session */
+    CHECK(last_shift(all) == 0);                                                      /* it does not stay down in 1001's session */
+    CHECK(!key(u, 1) && (errno == EACCES || errno == ENODEV) && last_shift(all) == -1);   /* nor does it type there */
     char b[64]; errno = 0; if (keyboard) CHECK(read(fd, b, sizeof(b)) == -1 && errno == ENODEV);   /* revoked */
     errno = 0; CHECK(open_for(1000, "/dev/uinput", O_RDWR) < 0 && errno == EACCES);
     CHECK(prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == 0);
-    CHECK(key(u, 1) && key(u, 0));
-    CHECK(!ioctl(u, UI_DEV_DESTROY)); close(u); if (fd >= 0) close(fd); if (other >= 0) close(other);
+    close(u); u = virtual_keyboard(); CHECK(key(u, 1) && last_shift(all) == 1); close(u); CHECK(last_shift(all) == 0);   /* a device that goes away lets go */
+    close(all); if (fd >= 0) close(fd); if (other >= 0) close(other);
     printf("[64] AUDIT PASS console input only for its user (keyboard %d)\n", keyboard);
 }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }

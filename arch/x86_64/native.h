@@ -499,6 +499,7 @@ bool seat_input_access(void);                  /* ... and the console's keyboard
 uint32_t seat_open_token(void);                /* stored in an input reader at open */
 bool seat_revoked(uint32_t token);             /* the console user changed since (not for root/pid 1 readers) */
 int64_t seat_prctl(uint64_t operation, uint64_t value);   /* prctl(PR_NEXUS_SEAT, 0 get | 1 set, uid) */
+void uinput_seat_changed(uint32_t uid);        /* uinput.c: what the virtual keyboards of other users hold down goes up */
 #define PR_NEXUS_SEAT 0x4E585301
 #define PR_NEXUS_CAMERA 0x4E585303                  /* camera privacy rules (v4l2.c v4l2_privacy_prctl) */
 int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c);

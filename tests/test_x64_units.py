@@ -22,7 +22,8 @@ hook (tests/units_guest.sh, served on this run's port) checks, as root after eve
            PathExistsGlob, the trigger limit of a condition that stays true
   users    user@1000.service (nexusd --user) with the session, its units at login (/etc/nexus/user), on-demand start,
            its own journal, timers and sockets as the user, ~/.config/nexus/user + daemon-reload, enable, another user
-           and nobody refused, session-end / session
+           and nobody refused, session-end / session; a socket of the user's own at the display server's path: logind
+           sees who listens there and asks nothing
   journal  rate limit per source: 2000 of 30000 records kept, the "Suppressed N messages" record, another source
            unaffected
   parity   sockets: a plain PORT is dual stack (IPv4 and IPv6 clients, IPv4-mapped peer), [::]:PORT with
@@ -165,6 +166,8 @@ USER = {
     'u-tick.service': '[Service]\nType=oneshot\nExecStart=/bin/sh -c "date >> %h/u-tick.ran"\n',
     'u-sock.socket': '[Socket]\nListenStream=%t/u-sock.sock\n' + INSTALL % 'sockets',
     'u-sock.service': '[Service]\nExecStart=%s listen\n' % T,
+    'u-ctl.socket': '[Socket]\nListenStream=%t/aurora-control\n',   # the display server's path (no display server in this test)
+    'u-ctl.service': '[Service]\nExecStart=%s listen\n' % T,
 }
 JOURNALD = ('[Journal]\nSystemMaxFileSize=4M\nSystemMaxFiles=8\nForwardToConsole=no\nMaxLevelConsole=3\n'
             'RateLimitIntervalSec=10s\nRateLimitBurst=2000\n')

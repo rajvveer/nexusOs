@@ -28,6 +28,7 @@ static void port_byte_out(uint16_t port, uint8_t byte) {
 }
 #include "../arch/x86_64/input.c"
 #include "../arch/x86_64/device.c"
+static uint32_t seat_told; void uinput_seat_changed(uint32_t uid) { seat_told = uid; }
 #include "../arch/x86_64/seat.c"
 #include "input_device_stubs.h"
 static uint32_t fsuid = 1000, euid = 1000, display_refs;
@@ -158,7 +159,7 @@ int main(void) {
     assert(!device_open(FRAMEBUFFER, 2, &a) && display_refs == 1); device_close(FRAMEBUFFER, 2, &a); assert(!display_refs);
     assert(!device_open(KEYBOARD, 0, &a)); capable = false;
     assert(seat_prctl(1, 2000) == -1 && !device_ready(KEYBOARD, &a));
-    pid = 1; assert(!seat_prctl(1, 2000)); pid = 2;
+    pid = 1; assert(!seat_told && !seat_prctl(1, 2000) && seat_told == 2000); pid = 2;
     assert(device_ready(KEYBOARD, &a) == 1 && device_open_check(KEYBOARD, 0) == -13);
     assert(device_ioctl(KEYBOARD, 0x80044501, (uint64_t)bits, &a, 0) == -19);
     uint64_t position = 0;
