@@ -1,6 +1,6 @@
 """Run one desk-group Aurora test on qcow2 overlays only (no writable copy of the 8 GB desktop disk).
 
-    python -I tests/desk_overlay_run.py WORK TEST.py [ARGS...]     (base: $NEXUS_DESK_BASE, default the integ desk disk)
+    python -I tests/desk_overlay_run.py WORK TEST.py [ARGS...]     (base: $NEXUS_DESK_BASE, default nexus_paths NEXUS_DESK_SOURCE)
 
 The test gets --disk = the read-only base; aurora_vm.stage() and the test's own fatput edits go into a copy-on-write
 view of the base (tests/x64_overlay.py), and every DeskVm boot runs on a fresh qcow2 over a snapshot of that view (a test
@@ -10,7 +10,8 @@ import atexit, os, runpy, subprocess, sys
 from pathlib import Path
 
 TREE = Path(__file__).resolve().parents[1]
-BASE = Path(os.environ.get('NEXUS_DESK_BASE', r'D:\nexustest\prod\integ_desk_disk\desktop64.img')).resolve()
+sys.path.insert(0, str(TREE / 'tests')); import nexus_paths  # noqa: E402
+BASE = Path(os.environ.get('NEXUS_DESK_BASE') or nexus_paths.desk_source()).resolve()
 work, test, rest = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3:]
 work.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(TREE / 'tests'))

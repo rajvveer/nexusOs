@@ -11,6 +11,7 @@
 #include "gpu.h"
 #include "swap.h"
 #include "random.h"   /* kernel CRNG (random.c) */
+#include "kdebug.h"   /* watchdog, crash log, debug-kernel hooks */
 
 #define PAGE 4096ULL
 #define PRESENT 1ULL
@@ -165,12 +166,15 @@ void vga_print_color(const char* s, uint8_t color) { (void)color; say(s); }
 static void hex(uint64_t n) { say("0x"); for (int i = 60; i >= 0; i -= 4) put("0123456789ABCDEF"[(n >> i) & 15]); }
 static void finish(unsigned code) __attribute__((noreturn));
 static void finish(unsigned code) {
+#ifdef NEXUS_DEBUG_KERNEL
+    { unsigned lockdep_stats_text(char* out, unsigned capacity); char s[200]; lockdep_stats_text(s, sizeof(s)); say("[64] KDEBUG "); say(s); }   /* coverage of this boot */
+#endif
     if (code == 0x10) { memory_file_writeback(true, 0, ~0ULL); disk_shutdown(); block_flush_all(); nvme_shutdown_all(); }
     block_report();
     serial_drain();
     platform_shutdown(code); /* isa-debug-exit under QEMU, else ACPI S5 on success (acpi.c) */
 }
-void panic(const char* why) { display_references = 0; serial_drain(); serial_direct = true; say("[64] FAIL: "); say(why); put('\n'); finish(0x12); }
+void panic(const char* why) { display_references = 0; serial_drain(); serial_direct = true; say("[64] FAIL: "); say(why); put('\n'); crashlog_panic(why, 0, 0, 0); finish(0x12); }
 static void check(bool ok, const char* what) { if (!ok) panic(what); say("[64] PASS "); say(what); put('\n'); }
 
 static uint64_t tsc_frequency, boot_tsc, realtime_epoch;
@@ -1242,6 +1246,8 @@ static void fd_release_test_sleep(struct open_file* f) {
     if (on && f->kind == FD_FILE && task_active() && kernel_lock_held() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u)) {   /* blockio.c may_sleep */
         if (on == 1) { on = 2; vga_print("[64] TEST fd-release-sleep active\n"); }
         kernel_io_sleep(&channel, native_clock_ns() + 1000000ULL);
+        block_io_barrier();   /* stab3: a real disk wait here keeps this task the I/O owner; the injected plain sleep must not
+                               * resume beside another task's disk wait either (debug kernel KDEBUG_IO_OWNED, fdrace inject) */
     }
 }
 void fd_release(struct open_file* f) {
@@ -2625,6 +2631,8 @@ static int directory_change(uint64_t directory, uint64_t address, bool create, u
 }
 static uint64_t file_identity(const fat32_file_t* file) { return disk_inode_id(file); }
 int unix_path_inode(const char* source, bool create, uint64_t* inode) {
+    task_set_io_free(false); block_io_barrier();   /* stab3: sendto/write on a Unix datagram socket (I/O-free calls) reach a path
+                                                    * lookup = filesystem code: never beside another task's disk wait (blockio.c) */
     char path[FAT32_PATH_MAX];
     unsigned size = strlen(source); if (!size || size >= sizeof(path)) return -36;
     if (source[size - 1] == '/') return -22;
@@ -3453,6 +3461,7 @@ struct registers* native_dispatch(struct registers* r) {
                 say("[64] kguard: killed pid="); hex(task_pid()); say(" tid="); hex(task_tid());
                 say(overflow ? " (kernel stack overflow)" : (r->vector == 14 && uaccess_smap_violation(r, cr2)) ? " (SMAP violation)" : " (kernel fault)");
                 say(" - system alive\n"); serial_drain();
+                crashlog_oops("kguard: oops contained, task killed", r);   /* persistent crash log (crashlog.c) */
                 task_kguard_kill();   /* noreturn: terminates this task and returns to the scheduler */
             }
             /* uncontained: likely return addresses on the rest of this stack page, for symbolizing kernel.elf */
@@ -3461,6 +3470,7 @@ struct registers* native_dispatch(struct registers* r) {
                 if (word - kaslr_image_va(0x100000) < 0x700000ULL) { say("[64] KERNEL_STACK "); hex(word); put('\n'); shown++; }
             }
             say("[64] KERNEL_OFFSET "); hex(kaslr_info.slide); say(" (KASLR slide: subtract from rip/KERNEL_STACK for kernel.elf; ksymbolize.py)\n");
+            crashlog_oops("uncontained kernel exception", r);
             panic("uncontained kernel exception");
         }
         fault_location("[64] FAULT_IMAGE ", r->rip);
@@ -3833,6 +3843,8 @@ struct registers* native_dispatch(struct registers* r) {
     case 0x6B01: { extern int64_t kguard_probe_smap(uint64_t); r->rax = (uint64_t)kguard_probe_smap(r->rdi); break; } /* kguard.c: stray SMAP read (test only) */
     case 0x6B02: { extern int64_t kguard_probe_overflow(void); r->rax = (uint64_t)kguard_probe_overflow(); break; }   /* kguard.c: kernel-stack overflow (test only) */
     case 0x6B03: { extern int64_t usercopy_probe(uint64_t, uint64_t); r->rax = (uint64_t)usercopy_probe(r->rdi, r->rsi); break; }   /* uaccess.c: hardened usercopy (test only) */
+    case 0x6B10: case 0x6B11: case 0x6B12: case 0x6B13: case 0x6B14: case 0x6B15: case 0x6B16: case 0x6B17:
+    case 0x6B18: case 0x6B19: r->rax = (uint64_t)stab_probe(r->rax, r->rdi, r->rsi); break;   /* crashlog.c: watchdog/debug-kernel test triggers (stab.probe) */
     case 135: r->rax = task_personality_call(r->rdi); break; /* personality(2): ADDR_NO_RANDOMIZE etc. (process.c) */
     case 36: case 37: case 38: r->rax = task_itimer(call, r->rdi, r->rsi, r->rdx); break;     /* getitimer, alarm, setitimer */
     case 103: r->rax = kmsg_syslog(r->rdi, r->rsi, r->rdx); break;                           /* syslog(2) (kmsg.c) */
@@ -4135,6 +4147,9 @@ uint64_t swap_kernel_pages(void);   /* swap.c: active areas' metadata (a session
 static int run_image(struct image_source* source, int argc, const char* const* argv) {
     uint64_t network_pages = native_network_background_pages(), storage_pages = storage_background_pages() + swap_kernel_pages();
     uint64_t checkpoint = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
+#ifdef NEXUS_DEBUG_KERNEL
+    memdebug_mark();
+#endif
     const char* environment[] = {"HOME=/home/nexus", "USER=nexus", "LANG=C.UTF-8", "PATH=/bin:/usr/bin:/opt/google/chrome"};
     struct loaded_image loaded = {0}; int result = -1;
     if (!prepare_image(source, argc, argv, 4, environment, executable_path, &loaded)) {
@@ -4153,6 +4168,15 @@ static int run_image(struct image_source* source, int argc, const char* const* a
     network_pages = native_network_background_pages(); storage_pages = storage_background_pages() + swap_kernel_pages();
     uint64_t after = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
     if (after != checkpoint) {
+#ifdef NEXUS_DEBUG_KERNEL
+        memdebug_report_since_mark();   /* which allocation sites still hold pages (memdebug.c) */
+#endif
+        {   /* both sides of the balance (a page freed that predates the checkpoint shows as a negative delta) */
+            char n[24]; const struct { const char* name; uint64_t pages; } part[] = {{"[64] OWNERSHIP checkpoint=", checkpoint}, {" now=", after}, {" (used=", memory_used_pages()},
+                {" file=", memory_file_disk_pages()}, {" inode=", disk_inode_pages()}, {" net=", network_pages}, {" storage=", storage_pages}};
+            for (unsigned i = 0; i < sizeof(part) / sizeof(part[0]); i++) { say(part[i].name); number64(part[i].pages, n); say(n); }
+            say(")\n");
+        }
         say("[64] LEAK pages="); hex((uint64_t)((int64_t)after - (int64_t)checkpoint)); say(" mounts="); hex(mount_count()); put(10);
         say("[64] FAIL: process allocation ownership leak\n");   /* a report for the tests: the shutdown goes on (it used to hang here for a few lost pages) */
     }
@@ -4446,7 +4470,7 @@ static void vdso_init(void) {
 static void ata_halt_wait(void) {
     if (block_io_sleep()) return;   /* task context: sleep without the big lock until IRQ14 or a tick (blockio.c) */
     /* Device IRQs reach only the BSP: an application processor polls the controller instead. */
-    if (cpu_self()->index) { smp_tlb_poll(); __asm__ volatile("pause"); return; }
+    if (cpu_self()->index || block_poll_only) { smp_tlb_poll(); __asm__ volatile("pause"); return; }   /* block_poll_only: panic-time writes */
     /* Only the tick and IDE (IRQ_WAKE vectors) may interrupt a disk wait: NIC/input handlers must
      * not run while a syscall is mid-way through kernel state (irq.c). */
     irq_wait_restricted();
@@ -4538,6 +4562,7 @@ void kernel64_main(void) {
     input_init();
     memory_file_writeback_init();
     flush_init();     /* the write-back thread (permanent: before the stack pool and the baselines below) */
+    watchdog_init();  /* soft-lockup / hung-task watchdog, watchdogd (watchdog.c); a permanent thread: before the stack pool */
     reclaim_init();   /* watermarks, kswapd (permanent: before the baselines below) */
     vdso_init();
     { /* ~4 MiB set-associative metadata cache (directory/FAT sectors) */
@@ -4774,6 +4799,7 @@ void kernel64_main(void) {
             { bool credentials_init_privdrop(fat32_file_t* file); void credentials_boot_init_root(bool on);   /* Aurora's root phase (credentials.c) */
               bool privdrop = credentials_init_privdrop(&init); credentials_boot_init_root(privdrop);
               if (privdrop) say("[64] INIT starts as root: it drops to the desktop user after starting the root services\n"); }
+            crashlog_boot();   /* only a system that starts init: map /nexus/crash/pstore.bin, archive the last crash (crashlog.c) */
             swap_boot();   /* /etc/fstab swap entries (swap.c) */
             trace_processes = true; const char* argv[] = {init_path, "--chrome-session"};
             bool chrome_session = fw_chrome_session(session_select, session_read);

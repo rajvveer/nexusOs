@@ -163,6 +163,10 @@ def install_services(disk, aurora=False, test_units=(), tests=False, fs=None):
     img.put('/usr/bin/nexus-software', (OUT / 'nexus_software.elf').read_bytes(), 0o755)
     img.put('/usr/lib/nexus/nexus-pkg-helper', (HERE / 'services' / 'nexus-pkg-helper').read_bytes().replace(b'\r\n', b'\n'), 0o755)
     img.put('/nexus/apps/software.args', b'/usr/bin/nexus-software\n', 0o644)
+    # crash log (crashlog.c, stab3): /nexus/crash/pstore.bin opts the system in (panic reports survive the restart);
+    # nexus-bugreport collects logs and crash reports for a bug report
+    img.put('/nexus/crash/pstore.bin', bytes(128 * 1024), 0o600)
+    if (OUT / 'nexus_bugreport.elf').exists(): img.put('/usr/bin/nexus-bugreport', (OUT / 'nexus_bugreport.elf').read_bytes(), 0o755)
     # desktop notifications: org.freedesktop.Notifications, started on demand by the session bus (D-Bus activation)
     img.put('/usr/lib/nexus/nexus-notifyd', (OUT / 'nexus_notifyd.elf').read_bytes(), 0o755)
     img.put('/usr/share/dbus-1/services/org.freedesktop.Notifications.service', NOTIFY_ACTIVATION, 0o644)

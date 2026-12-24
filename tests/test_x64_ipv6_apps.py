@@ -35,6 +35,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 import x64_overlay  # noqa: E402
 
@@ -47,7 +48,7 @@ FIREFOX = '/opt/firefox/firefox-bin'
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path)
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\prod\integ_desk_disk\desktop64.img'))
+ap.add_argument('--disk', type=Path, default=nexus_paths.desk_source())
 ap.add_argument('--variants', default='dual,v6only,slirp')
 ap.add_argument('--apps', default='chrome,firefox,wine')
 ap.add_argument('--smp', type=int, default=2)
@@ -227,8 +228,7 @@ def boot(variant, overlay, serial):
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=4']
     proc = subprocess.Popen(command, stdout=(WORK / f'{variant}-qemu.log').open('wb'), stderr=subprocess.STDOUT)
     try:
-        hostqos = x64_overlay._load('ipv6apps_hostqos', Path(r'C:\nexustest\fix\core_harness\hostqos.py'))
-        hostqos.unthrottle(proc.pid)
+        nexus_paths.unthrottle(proc.pid)
     except Exception: pass
     print(f'[{variant}] VM pid {proc.pid}', flush=True)
     return proc

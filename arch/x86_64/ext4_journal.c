@@ -9,6 +9,7 @@
  * checkpointed (ext4.c quarantine), so replay never overwrites reused blocks and no revoke records
  * are needed. */
 #include "ext4_internal.h"
+#include "kdebug.h"
 #include "../../kernel/string.h"
 
 /* ------------------------------------------------------------------ crc32c */
@@ -117,6 +118,7 @@ static int write_home(struct ext4_buf* b) {
     return 0;
 }
 static struct ext4_buf* get(uint64_t block, bool read) {
+    KDEBUG_IO_OWNED("ext4 metadata");   /* stab3 debug kernel: after block_io_barrier only */
     if (block >= ext4.blocks) { ext4_log("[EXT4] metadata block out of range ", "", block); ext4_fail("block number out of range"); return NULL; }
     struct ext4_buf* b = find(block);
     if (b) {

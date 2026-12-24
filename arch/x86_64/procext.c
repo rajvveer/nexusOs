@@ -27,6 +27,10 @@ static const char* const globals[] = {
     "net/igmp", "net/igmp6", "net/packet", "net/netstat", "net/sockstat", "net/sockstat6", "net/dev_mcast", "net/nf_conntrack",
     "net/unix", "net/protocols", "net/wireless", "net/mcfilter", "net/mcfilter6",
     "kallsyms",                                                                     /* kernel symbols (addresses gated by kptr_restrict + CAP_SYSLOG) */
+    "kmemleak",                                                                     /* memdebug.c: suspected kernel leaks (debug kernel; scans at offset 0) */
+    "sys/kernel/tainted",                                                           /* crashlog.c: Linux taint flags (D oops, W warning, L soft lockup) */
+    "sys/kernel/nexus_crash_dir",                                                   /* crashlog.c: this boot's crash report directory (Aurora) */
+    "sysrq-trigger",                                                                /* crashlog.c: root writes c (crash), t (tasks), w (blocked), l (backtrace), s (sync) */
     "cmdline",                                                                    /* the kernel command line (bootslot.c) */
     "partitions",                                                                   /* blkdev_node.c */
     "mdstat",                                                                       /* md.c */
@@ -101,6 +105,7 @@ uint32_t procext_mode(bool task, unsigned index) {
         if (!strcmp(n, "kallsyms")) return native_get_kptr_restrict() >= 2 ? 0100400 : 0100444;   /* kptr_restrict=2: root only */
         if (!strncmp(n, "pressure/", 9)) return 0100666;
         if (!strncmp(n, "sys/kernel/random/", 18) && n[18]) return random_sysctl_mode(n + 18);
+        if (!strcmp(n, "sysrq-trigger")) return 0100200;
     }
     return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : 0100444;
 }
@@ -138,6 +143,12 @@ int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
         if (!accessible(address, count, false)) return -14;
         copy_from_user(value, (void*)address, count); value[count] = 0;
         return strncmp(value, "some ", 5) && strncmp(value, "full ", 5) ? -22 : (int64_t)count;
+    }
+    if (index < GLOBALS && !strcmp(globals[index], "sysrq-trigger")) {   /* crashlog.c: Linux magic SysRq, root only */
+        if (!credentials_capable(credentials_current(), NULL, 21 /* CAP_SYS_ADMIN */)) return -1;
+        char key; if (!count) return 0; if (!accessible(address, 1, false)) return -14;
+        copy_from_user(&key, (const void*)address, 1); int64_t crashlog_sysrq(char key); int64_t error = crashlog_sysrq(key);
+        return error < 0 ? error : (int64_t)count;
     }
     if (!vm_sysctl(index)) return -13;
     if (!count) return 0;
@@ -298,6 +309,15 @@ static void global_file(struct output* out, unsigned index) {
         decimal(out, (uint64_t)(unsigned)native_get_dmesg_restrict()); text(out, "\n");
     } else if (!strcmp(name, "kallsyms")) {
         kallsyms_emit(out);
+    } else if (!strcmp(name, "sys/kernel/tainted")) {
+        extern volatile uint32_t kernel_taint; decimal(out, kernel_taint); text(out, "\n");
+    } else if (!strcmp(name, "sys/kernel/nexus_crash_dir")) {
+        const char* crashlog_archive_dir(void); const char* dir = crashlog_archive_dir(); if (*dir) { text(out, dir); text(out, "\n"); }
+    } else if (!strcmp(name, "kmemleak")) {
+        unsigned memdebug_kmemleak_text(char* out, unsigned capacity, bool rescan);
+        char* buffer = (void*)arena_alloc(65536);
+        if (!buffer) out->error = -12;
+        else { unsigned n = memdebug_kmemleak_text(buffer, 65536, out->skip == 0); emit(out, buffer, n); arena_free((uint64_t)buffer, 65536); }
     } else if (!strcmp(name, "sys/kernel/seccomp/actions_avail") || !strcmp(name, "sys/kernel/seccomp/actions_logged")) {
         char buffer[128]; unsigned n = seccomp_actions_text(name[18] == 'l', buffer, sizeof(buffer)); emit(out, buffer, n);   /* seccomp.c */
     } else if (!strcmp(name, "sys/kernel/yama/ptrace_scope")) {

@@ -378,7 +378,7 @@ def overlay(base, target, cache, extra=()):
         saved_os = os
         try:
             os = ov._OsProxy()
-            run_install(base, cache, cache / 'ime-overlay-report.json')
+            run_install(base, cache, target.parent / 'ime-overlay-report.json')   # next to the overlay: the cache may be shared read-only
         finally:
             os = saved_os
         if extra:

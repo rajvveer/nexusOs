@@ -456,9 +456,14 @@ def hibernate_swap(tag, variant):
             assert swap_signature(area) == b'SWAPSPACE2', 'the swap signature was not restored'
             for bad in ('KERNEL_FAULT', '[64] FAIL', 'POWER FAIL', 'USER_FAULT', 'NVS test marker LOST'): assert bad not in text, (bad, text[-4000:])
             check_disk(disk, 1)
-            if variant == 'squeeze': assert re.search(r'PM: freeing \d+ pages for the image', saved) and re.search(r'PM: \d+ pages freed', saved), saved[-3000:]
+            how = ''
+            if variant == 'squeeze':   # memory freed into swap for the image, or (timing) the pressure was in swap already
+                freed = re.search(r'PM: freeing \d+ pages for the image', saved) and re.search(r'PM: \d+ pages freed', saved)
+                used_kib = [int(u) for u in re.findall(r'/dev/nvme1n1p1\s+partition\s+\d+\s+(\d+)', saved)]   # /proc/swaps Used
+                assert freed or (used_kib and max(used_kib) >= 256 * 1024), (used_kib, saved[-3000:])
+                how = ' (memory freed into swap first)' if freed else f' (the pressure was in swap already: {max(used_kib) >> 10} MiB used)'
             print(f'PASS {tag}: restored from the swap partition, swapped-out and in-memory pages intact, ACPI NVS restored, SWAPSPACE2 back'
-                  + (' (memory freed into swap first)' if variant == 'squeeze' else ''), flush=True)
+                  + how, flush=True)
         else:
             text = wait_for(vm, serial, r'\[64\] PM: hibernation image discarded', 300)
             text = wait_for(vm, serial, r'\[64\] POWER WAIT sleep-1\b', 300)

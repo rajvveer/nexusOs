@@ -28,6 +28,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 from netfix import a4, a6, t4, t6  # noqa: E402
 
@@ -37,7 +38,7 @@ def option(name, default):   # removes the option and its value from args
     if name not in args: return default
     i = args.index(name); value = int(args[i + 1]); del args[i:i + 2]; return value
 PORT, QMP_PORT = option('--port', 9124), option('--qmp-port', 4723)
-WORK = Path(args[0]) if args else Path(r'D:\nexustest\wave2\ws_net2_runs\multicast')
+WORK = Path(args[0]) if args else nexus_paths.runs('multicast')
 SMP = args[1] if len(args) > 1 and args[1].isdigit() else '1'
 WORK.mkdir(parents=True, exist_ok=True)
 GUEST4, GUEST6 = '192.168.50.10', '2001:db8:1::5054:ff:fe12:3456'

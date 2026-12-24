@@ -261,6 +261,9 @@ static uint64_t fill_run(struct memory_file* file, struct memory_block* block, c
                 uint64_t have = bytes > i * PAGE ? bytes - i * PAGE : 0; if (have > PAGE) have = PAGE;
                 memcpy(phys_to_virt(page), writeback_buffer + i * PAGE, have);
                 fsum_check(file, index + i, page, "FILE_READAHEAD_MISMATCH");
+#ifdef NEXUS_DEBUG_KERNEL
+                if (block->frames[at + i]) { vga_print("[64] KDEBUG BUG: page cache slot filled twice: "); vga_print(file->disk.name); vga_print("\n"); }
+#endif
                 __atomic_store_n(&block->frames[at + i], page, __ATOMIC_RELEASE); file->pages++;
                 if (i) readahead_pages++;
             }

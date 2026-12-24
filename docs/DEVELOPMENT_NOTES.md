@@ -237,11 +237,12 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   (no EC/WMI), wake-on-LAN (QEMU NICs);
   **hardware**: MT7922 Wi-Fi (`struct wifi_driver_ops`, `arch/x86_64/wifi.h`) and btmtk firmware, Bluetooth SCO/ISO
   audio, HID host/uhid, rfkill, LE privacy, SDL2/ffmpeg application checks; every driver still unverified on real hardware;
-  **size**: kernel.bin is 2,768,896 of the 2,946,560-byte floppy cap (177,664 left, 94% used): the next wave needs a
-  compressed kernel image or a larger cap;
-  **workspace**: new wave-2 tests and installers again name `D:\nexustest` paths (32 tests; bluez/wifi caches default to
-  the agents' folders `D:\nexustest\wave2\ws_hw2_pkgs` / `ws_net2_pkgs`): move them to nexus_paths + shared read-only
-  caches like `D:\nexustest\pkgs\storage2`;
+  **size**: solved by the compressed kernel image (boot chain section below);
+  **workspace**: [wave 3, stab3: done - the 32 tests and the bluez/wifi installers use nexus_paths; shared read-only caches
+  D:\nexustest\pkgs\{bluez,wifi,desk-apt,polkit-tools,ime,pkgbase}];
+  **stability** (wave 3, stab3): no NMI watchdog (a CPU spinning with interrupts off is reported by its neighbours,
+  without its own backtrace); the crash log is opt-in per disk (crashlog_tools.py enable; the user's FAT32 disk needs it
+  at publish); pid 1 is not SIGNAL_UNKILLABLE yet (kabi3);
   **the user's disk** (publish steps, with a backup): its 6,576 lost FAT clusters from before wave 2 (`userland/fatfsck.py -a`
   or one boot with `fsck.mode=force`), pkg2's patched winewayland.so (`winewayland_build.py install`), fcitx5 optional
   (`ime_install.py`, 55 MiB).
@@ -1614,6 +1615,139 @@ run), full 30/30, sec 9/9, w2sec 7/7, power_aurora 1/1 (the desk disk needs `/ne
 build before the last fsext.c chmod change: desk 11/11, w2desk 8/8 without the pkg-base tests (sessions, portal, orca,
 polkit_agent: not run), test_x64_kabi, test_aurora_fcitx5, test_x64_swap_chrome. `test_x64_swap --only debian` cannot
 run on a copy of the integ desk disk (no Debian `swapon` on it).
+
+## Stability and reliability: debug kernel, lockup watchdog, crash log, crash reports, fuzzing, soak (wave 3, stab3, 2026-11-13)
+
+- **Debug kernel** (`python -I arch/x86_64/build.py build --debug` -> `out/kernel-debug{,-flat}.bin`, `kernel-debug.elf`,
+  `nexus64-debug.img`, `nexus64-debug-uefi.img`, `nexus64-debug.iso`, `efiboot-debug.img`; the release outputs stay as they
+  were): `-DNEXUS_DEBUG_KERNEL=1 -fno-omit-frame-pointer`, hooks compile to nothing in the release build (`kdebug.h`).
+  - **lockdep** (`lockdep.c`, hooks in smp.c `kernel_lock_*`, `spin_acquire/try/release`, `sched_lock/unlock`): a class per
+    static lock (named from kallsyms: pmm_lock, cache_lock, swap_lock, kmsg_lock, serial_lock, dm_lock, ...; new static locks
+    of any wave-3 area are classified automatically) and per acquiring function for embedded locks (`lock@space_lock_task`,
+    `lock@space_lock_other`, `lock@space_fault_fast`, uACPI's); per-CPU held-lock stacks; order graph with cycle reports
+    ("possible circular locking dependency" + the existing chain + held locks + backtrace); hard-IRQ vs IRQs-enabled
+    usage; sleeping with a spinlock held / in an IRQ handler (task_yield). Reports continue (Linux behaviour).
+  - **page/slab sanitizer** (`memdebug.c`, hooks in memory.c `zone_alloc`/`page_free`/`page_index`/`memory_page_claim` and
+    the allocation wrappers, kslab.c debug layout): freed pages filled with 0x6b and held in a 1024-page quarantine
+    (64 when free memory is low; counted as free, so every page baseline still balances; drained when an allocation
+    finds no free page, else reclaim stops early and writes fail short - test_x64_swap), poison verified when they
+    leave it and when reallocated (use-after-free WRITE with alloc + free sites); retain/free/references of a free or
+    quarantined page panics with both sites (double free); kslab objects get redzones (overflow either side), a
+    256-object quarantine, double free / invalid free / UAF-write reports; kalloc too.
+  - **kmemleak** (`/proc/kmemleak`: a read from offset 0 scans; watchdogd scans every 10 minutes): roots = kernel
+    .data/.bss + page tables, conservative scan of every reachable page/slab object (direct-map and physical
+    addresses, end-of-object pointers), objects unreferenced in two scans and older than 10 s reported with their
+    allocation site; `[64] KMEMLEAK ...` console lines.
+  - run_file_args' "process allocation ownership leak" panic first prints the pages allocated since its checkpoint and
+    still held, by allocation site (debug kernel). List checks on the runqueue / wait / timer queues (KDEBUG_LIST_CHECK);
+    `KDEBUG_REFCOUNT` (the core refcounts - address space, fs state, open file, pid - already panic on overflow/underflow).
+  - **I/O ownership** (`KDEBUG_IO_OWNED`, blockio.c's rule): a task inside ext4 metadata code (`ext4_journal.c` get) or the
+    orphan collector (`inode.c`) while another task sleeps in a disk wait as the I/O owner reports "filesystem code
+    entered while another task owns the I/O path (missing block_io_barrier)" (the terminate()/io_free race class; the
+    lead's one-line fix is in process.c terminate()). lockdep's stats line counts them (`io_owner=`).
+  - Running the suite on it: `python -I tests/debug_tree.py D:\...\dbgtree` (a copy of the tree whose out/ holds the debug
+    images under the usual names; tools + chrome-root are junctions), `w3_suite.py ... <dbgtree>\NexusOS RUNS group...`,
+    then `python -I tests/debug_tree.py --scan RUNS` lists every distinct KDEBUG/KMEMLEAK/WATCHDOG report.
+- **Lockup watchdog, release kernel, on by default** (`watchdog.c`): soft lockup = a CPU in kernel mode for
+  `watchdog_thresh` (20 s) without returning to user, a scheduler pass or idle (per-CPU progress counters bumped in
+  trap64's return path and the scheduler loop; checked from every interrupt, rate-limited, so neighbours report a CPU
+  spinning with interrupts off); lock waits over the threshold in the big-lock / sched-lock / spinlock spin loops report
+  the lock, its holder CPU and the waiter's stack; hung task = uninterruptible sleep (D) over `hung_task_timeout_secs`
+  (120 s) found by the kernel thread `watchdogd` (every 10 s); "init exited but tasks remain" dumps every task (SysRq-t
+  style: `task_dump_all`). Reports: `[64] WATCHDOG: BUG: soft lockup - CPU#n stuck for Ns! [comm:pid]`, `... waited Ns for
+  the big kernel lock held by CPU#m`, `INFO: task comm:pid blocked for more than N seconds.` + symbolized backtrace,
+  written to COM1 directly (a stuck console-lock holder cannot block it) and into the crash log. Boot options
+  `nowatchdog`/`watchdog=off`, `watchdog_thresh=N`, `hung_task_timeout_secs=N` (0 off), `watchdog.panic`.
+- **Persistent crash log** (`crashlog.c`, `crashlog_tools.py`): opt-in per disk - only a disk with `/nexus/crash` keeps
+  one (`python -I arch/x86_64/crashlog_tools.py enable DISK` makes `/nexus/crash/pstore.bin`, 128 KiB; test disks without
+  it are never written). At boot (init path only) the kernel maps pstore.bin to sectors and writes this boot's header
+  into its first sector; at panic that sector is read back first and nothing is written unless it is still there (a
+  pstore.bin deleted, replaced or moved since boot - its sectors maybe another file's now - is left alone); `panic()` parks the other CPUs
+  (wake IPI + checks in trap64 and every spin loop), prints a symbolized backtrace and writes the report (reason, CPU,
+  task, backtrace, earlier oops/watchdog reports, the newest kernel-log records) into those sectors with the driver's
+  own write op and polled completion (`block_poll_only`; IDE, AHCI, NVMe tested), header last + flush. The next boot
+  archives it as `crash-YYYYMMDD-HHMMSS.txt` in `/var/log/nexus-crash` (a root with /var/log) or `/nexus/crash`, names it
+  in `LATEST` ("file kind reason") and clears the record. kguard oopses and watchdog reports are archived by watchdogd
+  within 10 s (`oops-*.txt`, `softlockup-*`, `lockwait-*`, `hungtask-*`). On ext4: directories 0755, reports 0600 (kernel
+  addresses, like dmesg_restrict), LATEST 0644. Host side: `crashlog_tools.py status|read DISK` (read = the pending
+  panic report of a machine that no longer boots). Boot option `crashlog=off`.
+- **User crash reports + core files**: a process killed by a core signal (SEGV BUS ILL FPE ABRT TRAP SYS QUIT XCPU XFSZ)
+  gets `<dir>/user/<name>-<pid>-<time>.txt` (owned by its user, 0600 on ext4): signal, code, fault address, registers,
+  the faulting mapping + file offset, return addresses on its stack mapped to files, its memory map; at most 10 a
+  minute, 200 per boot. With `RLIMIT_CORE` > 0 (`ulimit -c unlimited`) an ELF core `core.<pid>` in its working
+  directory (NT_PRSTATUS/NT_PRPSINFO/NT_FILE, PT_LOAD per readable mapping, file-backed read-only mappings only their
+  ELF header page = Linux's default coredump_filter, never-touched pages written as zeros without populating them,
+  RLIMIT_CORE bytes at most) and WCOREDUMP in the wait status. signal.c deliver() hook.
+- **Aurora** (`aurora_crash.c`, 3 hooks in desktop.c): at startup "NexusOS restarted because of a problem (<kind>:
+  <reason>). The report is in <dir>/<file>." once per LATEST (~/.aurora/crash-seen); an app Aurora started that crashes:
+  "<name> quit unexpectedly (Segmentation fault). A crash report was saved: <path>" instead of the generic notice.
+- **Linux interfaces**: `/proc/sys/kernel/nexus_crash_dir` (this boot's report directory; Aurora reads it),
+  `/proc/sys/kernel/tainted` (D 128 = oops/die, W 512 = warning/KDEBUG report, L 16384 = soft
+  lockup; trinity stops on taint like on Linux), `/proc/sysrq-trigger` (root/CAP_SYS_ADMIN: `c` panic, `t`/`w` task dump,
+  `l` backtrace, `s` sync; others EINVAL).
+- **nexus-bugreport** (`nexus_bugreport.c`, `/bin/nexus-bugreport` on apps64.img; install it as /usr/bin/nexus-bugreport):
+  one tar with uname/os-release, /proc (version cmdline cpuinfo meminfo vmstat zoneinfo swaps interrupts mounts
+  partitions timer_list kmemleak ...), process list, dmesg (syslog(2); CAP_SYSLOG or dmesg_restrict=0), the nexusd
+  journal (last 4 MiB of each), crash reports (not pstore.bin or cores), MANIFEST; nothing from home directories.
+  `nexus-bugreport [-o FILE.tar | --stdout] [--no-journal]`.
+- **Fixes in other areas** (found by the debug kernel, fuzzing and the debug regression): nft.c parsed nf_tables
+  attributes into `a[16]` but read `a[17]` (stack overread; every set failed with EOPNOTSUPP on the debug build) ->
+  `a[18]`; acpi_os.c uACPI mutex release / event signal wake under irq_save (sched_lock was taken with IF=1 from
+  hibernate_write; storage IRQs take it too);
+  hibernate prepare: writer buffers retry after reclaim (+ smaller stream fallback);
+  terminate()/io_free race confirmed by the page sanitizer (page double free of a disk_orphan record);
+  kernel.c unix_path_inode: sendto/write on an AF_UNIX datagram socket (I/O-free calls) resolved the path in ext4 beside
+  another task's disk wait (KDEBUG_IO_OWNED in 7 pkg-style runs) -> task_set_io_free(false) + block_io_barrier() first;
+  nft.c: a socket closed mid-batch drops its staging ruleset (nf_socket_closed from netlink.c), an empty live ruleset
+  is freed at commit (struct fuzzing: 500 pages held); kernel.c test.fd-release-sleep injection resumes through the
+  barrier; pm.c (debug only) forgets free-page poison after a hibernation restore;
+  ext4lib.py Checker/reader bounds for hostile images; test harness: pkg_vm.py HookServer cache_store (per-process
+  .part name, retry on WinError 5/32, identical target accepted, never raises - shared read-only apt caches),
+  test_x64_kabi_debian/firefox_esr/mdns/upower take w2fix's hook_port hunks (+ nexus_paths defaults),
+  test_x64_suspend squeeze precondition (freed into swap OR already in swap), ime_install.py overlay report next to
+  the overlay, power_user.c cpufreq-powersave race (boot3 has the same line).
+- **Fuzzing** (`fuzz_user.c` = /sbin/init of `tests/test_x64_fuzz.py`; pinned Debian debs in `arch/x86_64/fuzz-lock.json`,
+  cache `nexus_paths.cache('fuzz')` / NEXUS_FUZZ_CACHE): `--mode trinity` (Debian trixie trinity 1.9+git20241022, GPL-2,
+  test tool only) as root (kill family + reboot/kexec/module/swap/umount excluded) or uid 1000; `--mode struct`
+  (netlink route / nftables batches / genl, ioctls of drm/snd/v4l2/evdev/uinput/dm/loop/tun/rtc/pty, SCM_RIGHTS cycles,
+  ptrace, seccomp + classic BPF + Landlock); `--mode fsimg` (damaged MBR/GPT vfat, ISO 9660, exFAT made in the guest by
+  Debian's mkfs.exfat, LUKS2 headers: loop + partscan, mount, walk, write); `--mode ext4root` (a damaged ext4 root per
+  boot, walked). Each boot ends with kill-everything + `ipcrm -a` + `nft flush ruleset` so the kernel's ownership check
+  at init exit finds real leaks only. `tests/fuzz_host_checkers.py` fuzzes userland/fatfsck.py and ext4lib's Checker on
+  the host (every worker in a 1 GiB Windows Job Object + watchdog, one at a time).
+- **Soak** (`tests/test_x64_soak.py`, `tests/soak/`): the read-only desktop disk through a qcow2 overlay (nothing copied),
+  this tree's Aurora, `soak.sh` cycling Chrome (fresh profile: WebM record + playback, WebAudio, canvas/DOM/worker,
+  IndexedDB), Firefox, Wine Notepad, a verified copy loop, a bash "build", aurora-app loops, /dev/shm pressure; the host
+  sleeps the machine (S3 via Aurora's sleep key) and drops the link periodically; `--program stressng` runs Debian
+  stress-ng 0.19.02 class by class. Pass rules in the test's docstring (kernel memory: Slab+PageTables+KernelStack).
+- **Tests**: `tests/test_x64_stab.py` (release: probes off, disk without /nexus/crash unchanged, user report + core,
+  oops, bugreport; watchdog: soft lockup + hung task; panic on IDE/AHCI/NVMe + host read; ext4 root; debug: lockdep,
+  slab, page UAF, sleep-in-atomic, kmemleak, page double free), `userland/tests/test_ext4check_hostile.py`,
+  `tests/test_x64_fuzz.py`, `tests/test_x64_soak.py`, `tests/fuzz_host_checkers.py`.
+- **Test paths**: the 32 wave-2 tests + bluez/wifi installers use nexus_paths (no `C:\nexustest`/`D:\nexustest` left);
+  new settings NEXUS_DESK_SOURCE (desk_source(): read-only full desktop disk), NEXUS_PKG_BASE, caches bluez, wifi,
+  desk-apt, polkit-tools, ime (shared read-only copies in D:\nexustest\pkgs\<name>, pkgbase in D:\nexustest\pkgs\pkgbase).
+- **Results (2026-11-12..15; stab3 r2)**: debug kernel: the stab debug group catches every planted bug (lockdep cycle, slab
+  redzone/double free/UAF, page UAF, sleep-in-atomic, kmemleak, page double free). Full debug-kernel regression (all
+  wave-3 groups + desk) found and got fixed: the terminate()/io_free race (page double free of a disk_orphan record),
+  sched_lock taken with IF=1 from uACPI (hibernate), the nft.c a[17] overread, a Unix-datagram path lookup beside
+  another task's disk wait (KDEBUG_IO_OWNED, 7 runs), and harness bugs (hook_port, read-only caches, Appearance row,
+  power_user race, debug-tree boot2.bin, quarantine vs reclaim, hibernation restore poison). Release stab groups
+  18/18 (smp 1+2), Aurora crash notice 6/6, hibernate writer retry verified (test_x64_suspend incl. squeeze,
+  crypttab, acpi). Fuzzing (debug kernel): struct ~546,000 execs over 10 boots (4 of them launched as trinity, see below) (one leak found and fixed: nf_tables
+  staging/live ruleset kept after a socket died mid-batch; remaining init-exit residue under investigation: an orphan
+  record, nl80211 lazily created state, a keyring key); the trinity/fsimg/ext4root modes only really ran after the
+  fuzz.conf CRLF fix of 11-15 22:15 (results: ws_stab3_notes.md); host checkers 18,400 execs (ext4lib: 5 hostile-image
+  bugs fixed). Soak (release, 4 vCPU, 2 GiB): 7.0 h desktop soak, 39 cycles of Chrome/Firefox/Wine Notepad/copy
+  verify/bash build/24 app open-close/638 MiB /dev/shm, 21 network down/up, 0 kernel faults/watchdog/kguard reports,
+  0 crashes; its sleep requests never reached the guest (soak harness: QEMU's USB keyboard has no Sleep key - fixed),
+  a separate 29 min run did 3 S3 suspend/resume cycles under load, all woke. Kernel memory (meminfo Slab): +3.7 MiB
+  over 6 h, linear (~117 KiB per cycle) - within the 16 MiB rule but a real slow leak, site not identified yet
+  (open item). Tickless: late-wakeup outliers under host load on base and stab3 alike (integ3's interleave decides).
+- **Limits**: no NMI (backtraces of a CPU spinning with interrupts off come from its neighbours' view only); the crash
+  log needs the disk opted in and a 512-byte-sector root device for the panic-time write; kmemleak is conservative
+  (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
+  function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

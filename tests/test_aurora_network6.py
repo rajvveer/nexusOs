@@ -27,6 +27,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 import x64_overlay  # noqa: E402
 
@@ -35,7 +36,7 @@ QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 CPU = 'qemu64,+rdrand,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+xsave,+avx,+avx2,+fma,+f16c,+bmi1,+bmi2,+movbe,+abm'
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path)
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\prod\integ_desk_disk\desktop64.img'))
+ap.add_argument('--disk', type=Path, default=nexus_paths.desk_source())
 ap.add_argument('--smp', default='2'); ap.add_argument('--qmp-port', type=int, default=4722)
 ap.add_argument('--port', type=int, default=9123, help='fixture UDP port; +1 = QEMU dgram port')
 ap.add_argument('--tcg', action='store_true')

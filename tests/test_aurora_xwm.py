@@ -3,7 +3,7 @@
     python -I tests/test_aurora_xwm.py [WORK] [--base DESKTOP64.img] [--smp 1,2] [--tcg] [--apps xterm,xeyes,wine,firefox] [--cache DIR]
            [--no-fallback]
 
-The base image (default D:\\nexustest\\prod\\integ_desk_disk\\desktop64.img: Debian's Xwayland 24.1 + xkbcomp) is never
+The base image (default nexus_paths NEXUS_DESK_SOURCE: Debian's Xwayland 24.1 + xkbcomp) is never
 written: one qcow2 overlay gets xterm, x11-apps (xeyes) and xdotool (arch/x86_64/wine_install.py --only x11-tools, the
 pinned debs of wine-lock.json, installed into a copy-on-write view of the base), out/desktop.elf as /sbin/init,
 aurora-app, /bin/xwmtest (arch/x86_64/xwm_test_user.c) and the new /usr/bin/nexus-x11-session; every boot runs on a
@@ -46,6 +46,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import desk_vm  # noqa: E402
 import aurora_vm  # noqa: E402
 
@@ -55,15 +56,15 @@ argv = sys.argv[1:]
 def option(name, default=None):
     if name in argv: i = argv.index(name); value = argv[i + 1]; del argv[i:i + 2]; return value
     return default
-BASE = Path(option('--base', r'D:\nexustest\prod\integ_desk_disk\desktop64.img')).resolve()
+BASE = Path(option('--base', str(nexus_paths.desk_source()))).resolve()
 SMPS = [int(v) for v in option('--smp', '1,2').split(',')]
 APPS = option('--apps', 'xterm,xeyes,wine,firefox')
 FALLBACK = '--no-fallback' not in argv
 if not FALLBACK: argv.remove('--no-fallback')
-CACHE = Path(option('--cache', r'C:\nexustest\fix\ws_wayland_pkgs\cache'))
+CACHE = Path(option('--cache', str(nexus_paths.cache('wayland'))))
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 if '--tcg' in argv: argv.remove('--tcg')
-WORK = Path(argv[0] if argv else r'D:\nexustest\wave2\ws_desk2_runs\xwm').resolve(); WORK.mkdir(parents=True, exist_ok=True)
+WORK = Path(argv[0] if argv else nexus_paths.runs('xwm')).resolve(); WORK.mkdir(parents=True, exist_ok=True)
 checks = []
 
 

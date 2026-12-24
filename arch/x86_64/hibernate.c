@@ -514,6 +514,7 @@ struct region { uint64_t address, bytes; };
 static struct {
     uint8_t* bitmap; uint64_t bitmap_bytes, pfn_limit;
     uint8_t* stream; uint8_t* block; uint32_t* table; struct hib_header* header;
+    uint32_t stream_bytes;   /* stab3: STREAM_BYTES, or less after the writer_alloc retry */
     struct region excluded[EXCLUDED_MAX]; unsigned excluded_count;
     uint8_t disk[32]; bool header_valid;
 } w;
@@ -595,9 +596,31 @@ int hibernate_prepare(void) {
         if (dm_crypt_in_use() && !encrypted_root) { say("[64] PM: hibernation refused: an encrypted volume is open and the hibernation area is not encrypted\n"); return -1; }
     }
     w.pfn_limit = pool_limit(); w.bitmap_bytes = ((w.pfn_limit + 7) / 8 + PAGE - 1) & ~(PAGE - 1);
+    w.stream_bytes = STREAM_BYTES;
     w.header = writer_alloc(HEADER_BYTES); w.bitmap = writer_alloc(w.bitmap_bytes); w.stream = writer_alloc(STREAM_BYTES);
     w.block = writer_alloc(BLOCK_PAGES * PAGE); w.table = writer_alloc((1U << LZ_HASH_BITS) * 4);
-    if (!w.header || !w.bitmap || !w.stream || !w.block || !w.table || w.excluded_count != 5) { hibernate_release(); return -12; }
+    /* stab3: writer_alloc retry - with RAM full (pages pushed to swap: test_x64_suspend hibernate-swap-squeeze) there may
+     * be no free contiguous run for the 2 MiB stream yet: free memory the way the image preparation below does and try
+     * again, then with a smaller stream (halved down to STREAM_MIN_BYTES: a block, its header and the extent table fit;
+     * the image format and the restore side do not depend on the writer's stream size). */
+    if (!w.header || !w.bitmap || !w.stream || !w.block || !w.table || w.excluded_count != 5) {
+#define STREAM_MIN_BYTES (256U << 10)
+        hibernate_release();
+        say("[64] PM: no memory for the hibernation writer buffers: freeing memory first\n");
+        reclaim_hibernate(memory_free_pages() + STREAM_BYTES / PAGE + BLOCK_PAGES + 64);
+        for (uint32_t bytes = STREAM_BYTES; ; bytes /= 2) {
+            w.stream_bytes = bytes;
+            w.header = writer_alloc(HEADER_BYTES); w.bitmap = writer_alloc(w.bitmap_bytes); w.stream = writer_alloc(bytes);
+            w.block = writer_alloc(BLOCK_PAGES * PAGE); w.table = writer_alloc((1U << LZ_HASH_BITS) * 4);
+            if (w.header && w.bitmap && w.stream && w.block && w.table && w.excluded_count == 5) break;
+            hibernate_release();
+            if (bytes / 2 < STREAM_MIN_BYTES) return -12;
+        }
+        say("[64] PM: hibernation writer stream "); say_number(w.stream_bytes >> 10); say(" KiB (after reclaim)\n");
+    }
+    _Static_assert(STREAM_MIN_BYTES >= sizeof(struct hib_block) + BLOCK_PAGES * PAGE + 64 + 4096 && STREAM_MIN_BYTES >= AREA_EXTENTS * sizeof(struct extent),
+                   "hibernation writer stream minimum");
+    /* stab3: end */
     uint64_t pages = build_bitmap(), managed = memory_total_pages(), boot = restore_point_pages ? restore_point_pages : 16384;
     uint64_t room = managed + LOW_LIMIT / PAGE, need = pages + boot + boot / 4 + 8192, target = pm_image_size() / PAGE;
     if (need > room || pages > target) {   /* free memory first (page cache, swap): what /sys/power/image_size asks, and */
@@ -621,7 +644,7 @@ int hibernate_prepare(void) {
         if (area.extents[0].count * 512 < HEADER_BYTES + table) { say("[64] PM: the swap area's free space is too fragmented for the image\n"); hibernate_release(); return -28; }
         if (got < want) { say("[64] PM: swap has room for "); say_number(got); say(" of "); say_number(want); say(" pages; the compressed image must fit\n"); }
     }
-    if (disk_identity(w.stream, STREAM_BYTES, w.disk)) { hibernate_release(); return -5; }
+    if (disk_identity(w.stream, w.stream_bytes, w.disk)) { hibernate_release(); return -5; }
     /* Restoring needs room for the image's pages, the restoring kernel's own and the spare frames it copies through. */
     if (pages + boot + boot / 4 + 8192 > managed + LOW_LIMIT / PAGE) {
         say("[64] PM: hibernation needs "); say_number(pages); say(" pages saved + "); say_number(boot); say(" for the restoring kernel; only ");
@@ -642,13 +665,13 @@ static int stream_flush(uint64_t* offset, uint32_t* used, bool all) {
 }
 /* The written image read back: the bitmap's CRC, then every block's magic, sequence, size and CRC, the page count. */
 static int verify_image(const struct hib_header* h) {
-    if (area_io(h->bitmap_offset, w.stream, w.bitmap_bytes < STREAM_BYTES ? w.bitmap_bytes : STREAM_BYTES, false)) return -5;
-    if (w.bitmap_bytes <= STREAM_BYTES && block_crc32(w.stream, w.bitmap_bytes) != h->bitmap_crc) return -5;
+    if (area_io(h->bitmap_offset, w.stream, w.bitmap_bytes < w.stream_bytes ? w.bitmap_bytes : w.stream_bytes, false)) return -5;
+    if (w.bitmap_bytes <= w.stream_bytes && block_crc32(w.stream, w.bitmap_bytes) != h->bitmap_crc) return -5;
     uint64_t offset = h->data_offset, end = h->data_offset + h->data_bytes, pages = 0, blocks = 0; uint32_t have = 0, at = 0;
     while (pages < h->pages) {
         if (have - at < sizeof(struct hib_block) + BLOCK_PAGES * PAGE && offset < end) {
             acpi_os_memmove(w.stream, w.stream + at, have - at); have -= at; at = 0;
-            uint64_t take = STREAM_BYTES - have; if (take > end - offset) take = end - offset; take &= ~511ULL;
+            uint64_t take = w.stream_bytes - have; if (take > end - offset) take = end - offset; take &= ~511ULL;
             if (take && area_io(offset, w.stream + have, take, false)) return -5;
             offset += take; have += (uint32_t)take;
         }
@@ -695,7 +718,7 @@ int hibernate_write(void) {
             count++;
         }
         if (!count) return -5;
-        if (used + sizeof(struct hib_block) + BLOCK_PAGES * PAGE + 64 > STREAM_BYTES && (error = stream_flush(&offset, &used, false))) return error;
+        if (used + sizeof(struct hib_block) + BLOCK_PAGES * PAGE + 64 > w.stream_bytes && (error = stream_flush(&offset, &used, false))) return error;
         struct hib_block* b = (struct hib_block*)(w.stream + used);
         uint8_t* payload = (uint8_t*)(b + 1); uint32_t raw_bytes = stored * (uint32_t)PAGE, bytes = 0;
         if (raw_bytes) bytes = lz_compress(w.block, raw_bytes, payload, raw_bytes - 1, w.table);

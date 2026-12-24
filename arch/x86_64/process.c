@@ -3,6 +3,7 @@
 #include "rust_core.h"
 #include "gpu.h"
 #include "swap.h"
+#include "kdebug.h"   /* watchdog, crash log, debug-kernel checks (stab3) */
 #include "../../kernel/string.h"
 #include "../../kernel/fat32.h"
 #include "../../kernel/vga.h"
@@ -147,6 +148,7 @@ static void rq_add(struct task* t) {
 static void rq_remove(struct task* t) {
     if (!sched_lock_held()) panic("runqueue change without the scheduler lock");
     if (!t->on_rq) return;
+    KDEBUG_LIST_CHECK("runqueue", t, rq_next, rq_prev);
     if (t->rq_prev) t->rq_prev->rq_next = t->rq_next; else runqueue = t->rq_next;
     if (t->rq_next) t->rq_next->rq_prev = t->rq_prev;
     t->on_rq = false; t->rq_next = t->rq_prev = NULL;
@@ -159,6 +161,7 @@ static void wait_link(struct task* t) {
 }
 static void wait_unlink(struct task* t) {
     if (!t->w_linked) return;
+    KDEBUG_LIST_CHECK("wait queue", t, w_next, w_prev);
     if (t->w_prev) t->w_prev->w_next = t->w_next; else wait_buckets[t->w_bucket] = t->w_next;
     if (t->w_next) t->w_next->w_prev = t->w_prev;
     t->w_linked = false; t->w_next = t->w_prev = NULL;
@@ -183,6 +186,7 @@ static void timed_link(struct task* t) {
 }
 static void timed_unlink(struct task* t) {
     if (!t->tw_linked) return;
+    KDEBUG_LIST_CHECK("timer queue", t, tw_next, tw_prev);
     if (t->tw_prev) t->tw_prev->tw_next = t->tw_next; else timed_waiters = t->tw_next;
     if (t->tw_next) t->tw_next->tw_prev = t->tw_prev;
     t->tw_linked = false; t->tw_next = t->tw_prev = NULL;
@@ -245,7 +249,9 @@ uint32_t task_gid(void) { return credentials_id(credentials_current(), true, 0);
 uint32_t task_kernel_uid(void) { return credentials_kernel_id(credentials_current(), false, 0); }
 static int limit_index(unsigned resource) { return resource == 2 ? 0 : resource == 7 ? 1 : resource == 9 ? 2 : resource == 8 ? 3 : -1; }
 uint64_t task_resource_soft(unsigned resource) {
-    int index = limit_index(resource); if (index < 0) panic("unsupported resource quota");
+    int index = limit_index(resource);
+    if (index < 0 && resource < 16) return current ? current->process->other_limits[resource].soft : default_limits[resource].soft;   /* RLIMIT_CORE ... (crashlog.c) */
+    if (index < 0) panic("unsupported resource quota");
     return current ? current->process->limits[index].soft : initial_limits[index].soft;
 }
 void task_set_clear_tid(uint64_t address) { if (!current) panic("no task for clear_tid"); current->clear_tid = address; }
@@ -494,6 +500,7 @@ void task_yield(void) {
     /* a task that exits or sleeps outside inet.c leaves its loopback packets to the boot CPU */
     if (ip_loop_count && cpu_self()->index && cpus[0].idle) smp_send_ipi(0, VEC_WAKE);
     struct task* t = current;
+    LOCKDEP_MIGHT_SLEEP("task_yield");   /* debug kernel: no spinlock (but the own space lock) across a switch */
     uint64_t now = native_clock_ns(), elapsed = now > t->run_started ? now - t->run_started : 0;
     t->cpu_ns += elapsed; t->process->cpu_ns += elapsed;
     t->vruntime = charged_runtime(t, elapsed);
@@ -596,6 +603,9 @@ static void notify_parent(struct process* p) {
 static void terminate(void) {
     struct task* t = current;
     if (!t) panic("task exit outside user execution");
+    /* What follows may run filesystem code (exit_mm write-back, orphan disposal, a page of the thread's tid word): never
+     * inside another task's disk wait. A task killed in an I/O-free call (poll, futex, nanosleep) skipped the barrier. */
+    t->io_free = false; block_io_barrier();
     clear_child_tid();
     t->status = user_termination_signal ? (int)user_termination_signal : (user_result & 255) << 8;
     struct process* p = t->process;
@@ -614,12 +624,7 @@ static void terminate(void) {
     }
     /* Linux exit_mm: the last thread drops the mappings (shm_nattch, mapped files) while it can still sleep, before any
      * waitpid can see the exit; the page tables go when the zombie is released */
-    if (p->threads == 1 && t->space == space_current()) {
-        /* that is filesystem work (shared-map write-back, orphan disposal): wait out another task's disk wait first,
-         * also when the last call was I/O-free (a task killed in epoll_wait skipped the barrier) - blockio.c */
-        t->io_free = false; block_io_barrier();
-        space_exit_mappings();
-    }
+    if (p->threads == 1 && t->space == space_current()) space_exit_mappings();
     sched_lock(); t->state = ZOMBIE; rq_remove(t); timed_unlink(t); futex_unlink(t); wait_unlink(t); sched_unlock();
     zombies_pending = true;
     release_vfork(t);
@@ -778,6 +783,7 @@ uint64_t task_next_deadline(void) { return __atomic_load_n(&next_deadline, __ATO
 struct registers* trap64(struct registers* r) {
     struct registers* entry = r;
     if (smap_enabled) __asm__ volatile("clac" ::: "cc", "memory");   /* SMAP: a ring-3 AC or an interrupted copy window ends here (iretq restores it) */
+    CRASH_PARK_CHECK();   /* another CPU is writing a panic record (crashlog.c) */
     extern uint8_t user_read32_fault[], user_read32_fixup[];
     if (r->vector == 14 && !USER_MODE(r) && r->rip == (uint64_t)user_read32_fault) { r->rip = (uint64_t)user_read32_fixup; return r; }
     extern uint8_t hw_rdmsr_fault[], hw_rdmsr_fixup[];   /* hwinfo.c: an MSR the CPU does not have */
@@ -787,6 +793,7 @@ struct registers* trap64(struct registers* r) {
     /* Stale user selector: a kernel segment load retries with null; a faulting iretq becomes a user fault. */
     if ((r->vector == 11 || r->vector == 12 || r->vector == 13) && !USER_MODE(r) && segments_fixup(r)) return r;
     if (r->vector >= 32 && r->vector < 256 && r->vector != 128) { void tick_trap_count(unsigned vector); tick_trap_count((unsigned)r->vector); }   /* /proc/interrupts (tick.c) */
+    if (r->vector >= 32 && r->vector < 256 && r->vector != 128) watchdog_tick(r);   /* soft-lockup checks, rate-limited (watchdog.c) */
     if (r->vector == VEC_TLB) { smp_tlb_ipi(); if (USER_MODE(r) && current) segments_user_return(current->space); return r; }
     if (r->vector == VEC_SPURIOUS) return r;
     bool big = false; /* this task holds the big lock while in here */
@@ -826,7 +833,7 @@ struct registers* trap64(struct registers* r) {
     if (r->vector == 128 || r->vector == IA32_SYSCALL_VECTOR) kstat.syscalls++; else if (r->vector == 14) { kstat.faults++; if (current && USER_MODE(r)) { current->faults++; current->process->faults++; } } else if (r->vector >= 32) kstat.irqs++;
     if (irq_device_vector((unsigned)r->vector)) {
         { void random_irq(unsigned vector, uint64_t ip); random_irq((unsigned)r->vector, r->rip); }   /* interrupt timing entropy (random.c) */
-        irq_dispatch((unsigned)r->vector); /* registered handlers: PS/2 input, NIC, MSI devices (irq.c) */
+        LOCKDEP_IRQ_ENTER(); irq_dispatch((unsigned)r->vector); LOCKDEP_IRQ_EXIT(); /* registered handlers: PS/2 input, NIC, MSI devices (irq.c) */
         uint64_t now = native_clock_ns();
         if (now >= next_deadline && !pm_snapshotting()) {   /* hibernation: no wake-ups while memory is saved */
             sched_lock();
@@ -857,6 +864,7 @@ leave:
         terminate();
     }
     if (cpu_self()->resched) { cpu_self()->resched = false; if (preempt_due()) task_yield(); }
+    WATCHDOG_TOUCH(cpu_self()->index);   /* back to user mode: this CPU made progress (watchdog.c) */
     r->flags = (r->flags & ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18))) | 0x202;
     if (big) kernel_lock_release(); /* back to user mode (possibly on another CPU than the one that trapped) */
     serial_drain(); /* console output this syscall queued (its lock spin may acknowledge an LDT shootdown) */
@@ -1488,6 +1496,53 @@ bool task_kernel_thread(void (*entry)(void), const char* name) {
     sched_lock(); t->state = RUNNABLE; t->runnable_since = native_clock_ns(); rq_add(t); smp_wake_idle(); sched_unlock();
     return true;
 }
+/* watchdog.c (stab3): tasks in uninterruptible sleep for the hung-task detector, and a task's pid/name. Big lock held. */
+unsigned task_hung_view(struct hung_view* out, unsigned capacity) {
+    unsigned n = 0;
+    sched_lock();
+    for (struct task* t = tasks; t && n < capacity; t = t->next) {
+        if (t->state != WAITING || !t->uninterruptible || !t->allocation) continue;
+        out[n] = (struct hung_view){t, t->voluntary + t->involuntary, t->kernel_rsp, t->allocation + STACK_BYTES, t->pid, {0}};
+        memcpy(out[n].comm, t->comm, 15); n++;
+    }
+    sched_unlock();
+    return n;
+}
+void task_describe(const struct task* t, uint32_t* pid, char* comm) { *pid = t ? t->pid : 0; memcpy(comm, t ? t->comm : "-", t ? 15 : 2); comm[15] = 0; }
+/* SysRq-t for hangs (watchdog.c): every task and process record. Big lock held; the text is built under sched_lock
+ * and printed after it (the console locks are leaves too). True when the root namespace's init is gone but tasks or
+ * process records remain (the boot CPU waits for them forever). */
+bool task_dump_all(char* out, unsigned capacity) {
+    unsigned n = 0; bool init = false;
+    if (!out) {   /* only the question: is init gone while tasks remain (cheap, no text) */
+        for (struct process* p = processes; p; p = p->next) if (p->pid == 1) return false;
+        return tasks || processes;
+    }
+    #define DUMP(s) do { const char* s_ = (s); while (*s_ && n + 1 < capacity) out[n++] = *s_++; } while (0)
+    #define DUMPN(v) do { char b_[24]; number64((uint64_t)(v), b_); DUMP(b_); } while (0)
+    sched_lock();
+    for (struct task* t = tasks; t; t = t->next) {
+        char state = t->state == ZOMBIE ? 'Z' : t->state == RUNNABLE ? 'R' : t->traced_stop ? 't' : t->process->stopped ? 'T' : t->uninterruptible ? 'D' : 'S';
+        DUMP("[64] TASK pid="); DUMPN(t->pid); DUMP(" tgid="); DUMPN(t->process->pid); DUMP(" ppid="); DUMPN(t->process->parent);
+        DUMP(" comm="); char comm[16]; memcpy(comm, t->comm, 15); comm[15] = 0; DUMP(comm[0] ? comm : "-");
+        char st[2] = {state, 0}; DUMP(" state="); DUMP(st); DUMP(t->on_cpu ? " on_cpu" : ""); DUMP(t->process->exiting ? " exiting" : "");
+        if (t->tracer) { DUMP(" tracer="); DUMPN(t->tracer->pid); }
+        if (t->traced_exit) DUMP(" traced_exit");
+        if (t->state == WAITING && t->channel) { char sym[64]; ksym_format((uint64_t)t->channel, sym, sizeof(sym)); DUMP(" wchan="); DUMP(sym); }
+        DUMP("\n");
+    }
+    for (struct process* p = processes; p; p = p->next) {
+        if (p->pid == 1) init = true;
+        DUMP("[64] PROCESS pid="); DUMPN(p->pid); DUMP(" ppid="); DUMPN(p->parent); DUMP(" threads="); DUMPN(p->threads);
+        DUMP(p->exiting ? " exiting" : ""); DUMP(p->stopped ? " stopped" : ""); DUMP(" status="); DUMPN((uint32_t)p->status); DUMP("\n");
+    }
+    bool orphaned = !init && (tasks || processes);
+    sched_unlock();
+    out[n] = 0;
+    #undef DUMP
+    #undef DUMPN
+    return orphaned;
+}
 /* ---- Job control: stopped thread groups, orphaned process groups, controlling terminals (pty.c) ---- */
 static bool group_orphaned(uint32_t group) {
     /* POSIX: orphaned when no member has a live parent in another group of the same session. */
@@ -1902,6 +1957,7 @@ static int scheduler(bool bsp) {
     struct cpu* c = cpu_self();
     for (;;) {
         bool any_runnable = false, no_tasks = false;
+        WATCHDOG_TOUCH(c->index);   /* a scheduler pass (watchdog.c) */
         if (bsp) {
             kernel_lock_acquire();
             if (!tasks && !processes && !native_writeback_active()) { kernel_lock_release(); break; }

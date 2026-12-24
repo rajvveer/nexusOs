@@ -881,6 +881,7 @@ static void netlink_release(void* object) {
     struct netlink_socket* nl = object;
     for (struct netlink_socket** link = &sockets; *link; link = &(*link)->next) if (*link == nl) { *link = nl->next; break; }
     if (nl->protocol == NETLINK_GENERIC) nl80211_socket_closed(nl);          /* Wi-Fi frame registrations, socket owners */
+    { void nf_socket_closed(const void* nl); nf_socket_closed(nl); }          /* stab3: its unfinished nf_tables batch */
     while (nl->head) { struct nl_datagram* d = nl->head; nl->head = d->next; arena_free((uint64_t)d, d->charge); }
     page_free((uint64_t)nl);
 }

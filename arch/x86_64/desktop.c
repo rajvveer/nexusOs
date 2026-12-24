@@ -218,6 +218,7 @@ static void shell_motion(void);
 static void shell_click(int x,int y);
 static bool shell_key(unsigned key,int value);
 static void shell_reaped(pid_t pid);
+bool aurora_crash_reaped(int pid,int status);   /* aurora_crash.c */
 static void shell_draw(unsigned mask);
 static bool shell_element(int element,struct popup_box* bounds);
 static char** load_arguments(const char* path,const char* program,int* count);
@@ -3544,6 +3545,7 @@ int main(int argc,char** argv) {
         }
     }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
+    if(aurora_mode){void aurora_crash_boot_notice(void);aurora_crash_boot_notice();}   /* "NexusOS restarted because of a problem" (aurora_crash.c) */
     if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
@@ -3565,7 +3567,7 @@ int main(int argc,char** argv) {
                 if(aurora_mode&&aurora_session_reaped(done,result))continue;   /* a session launcher/agent (aurora_session.h) */
                 if(aurora_mode&&aurora_reader_reaped(done))continue;   /* the screen reader (aurora_reader.h) */
                 if(aurora_mode&&aurora_xwm_reaped(done,result))continue;   /* rootless Xwayland (aurora_xwm.h) */
-                if(aurora_mode){shell_reaped(done);printf("[64] AURORA CHILD EXIT pid=%ld status=%d\n",(long)done,result);fflush(stdout);if(!aurora_power_reaped(done,result)&&!wineapps_reaped(done)&&result&&!shutting_down)shell_message("An application exited. The desktop is still running.");}
+                if(aurora_mode){shell_reaped(done);printf("[64] AURORA CHILD EXIT pid=%ld status=%d\n",(long)done,result);fflush(stdout);if(!aurora_power_reaped(done,result)&&!wineapps_reaped(done)&&result&&!shutting_down&&!aurora_crash_reaped((int)done,result))shell_message("An application exited. The desktop is still running.");}   /* aurora_crash.c: crash notice + report */
                 else if(done==child&&!main_done){status=WIFEXITED(result)?WEXITSTATUS(result):1;main_done=true;}
             }
             /* Adopted installers/apps must finish even if their launching browser has closed. */
