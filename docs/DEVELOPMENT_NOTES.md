@@ -6333,8 +6333,8 @@ ConnectToEIS, touch, keysyms of other layouts, the media session and the Screens
 - **Disk service** `nexus-diskd` (`nexus_diskd.c/.h`, /usr/libexec/nexus-diskd): a root process that does for the desktop
   what udisksd does on Linux. FAT32 roots: a child of Aurora's root phase (`aurora_netstatus.c`); ext4 roots:
   `services/nexus-diskd.service`. One request per connection on /run/nexus-diskd.sock: MOUNT, UNMOUNT, DETACH, EJECT,
-  POWEROFF, FORMAT, PARTITION, CHECK, LUKSFORMAT, UNLOCK, LOCK, HEALTH (NVMe log), LIST, PING; the format is in
-  `nexus_diskd.h`.
+  POWEROFF, FORMAT, PARTITION, CHECK, LUKSFORMAT, UNLOCK, LOCK, HEALTH (NVMe log), LIST, PING, and AUTOMOUNT, with which
+  Aurora (pid 1, the first account) mounts for the user who has the screen; the format is in `nexus_diskd.h`.
 - **Block devices belong to root** (`blkdev_node.c`): the desktop user has no access to raw USB drives, BLKRRPART and
   BLKFLSBUF need CAP_SYS_ADMIN, mount(2) of a block device by a user is EPERM. The boot option
   `mount.allow_user_block=1` brings the old mount rule back.
@@ -6347,8 +6347,10 @@ ConnectToEIS, touch, keysyms of other layouts, the media session and the Screens
   not hold the running system (also through dm and md; if that cannot be found out, nothing is written); the state is
   read again after the drive's lock is held; labels follow the file system's rules; tools are started without a shell
   and with fixed paths; mounts are always nosuid,nodev at /media/USER/LABEL. /media/USER belongs to root (0750, the
-  user's group), so nobody can swap a mount point. At most 16 requests at a time, 12 per user, 5 s to send one.
-- **Clients**: the automounter (`aurora_media.c`, never blocks, repeats while a drive is busy), Unmount and Eject in
+  user's group), so nobody can swap a mount point; FAT, exFAT and NTFS files are the user's alone (umask 0077), ISO 9660
+  is 0500. At most 16 requests at a time, 12 per user, 5 s to send one.
+- **Clients**: the automounter (`aurora_media.c`, never blocks, repeats while a drive is busy; a drive that comes while
+  the screen is locked is mounted after the unlock, for the user who unlocked), Unmount and Eject in
   Files, Disk Utility (`aurora_diskutil.c`; internal disks and LUKS now work on FAT32 desktops too) and `udisksctl`
   (`udisksctl_user.c`: mount, unmount, unlock, lock, power-off, info, status; only where Debian's is not installed).
   Pulling out a mounted drive unmounts it and closes its LUKS volume.
