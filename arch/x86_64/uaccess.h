@@ -7,8 +7,10 @@
  * table lookup used by the #PF/#GP path in native_dispatch). Any other ring-0 user access is an SMAP violation:
  * reported (KERNEL_FAULT ... SMAP) and contained, never silently allowed.
  *
- * The validation (accessible(), user_range()) is unchanged and still required before an access: these helpers do
- * not decide what a process may touch, they make the touch itself safe. Conventions:
+ * The validation (accessible(), user_range()) is unchanged and still belongs before an access: it brings the pages in and
+ * gives EFAULT before a call has done anything. The helpers themselves refuse every address outside the program's half
+ * (Linux access_ok inside copy_*_user), so a call without that check fails instead of handing the program a kernel read or
+ * write at an address of its choice. Conventions:
  *   copy_to_user(user, kernel, n) / copy_from_user(kernel, user, n): 0 or the bytes NOT copied (a failed
  *       copy_from_user zero-fills the rest of the kernel buffer, as Linux).
  *   uget8/16/32/64(address): value (0 if it faulted); uput8/16/32/64(address, value): 0 or -EFAULT (-14).
@@ -23,7 +25,14 @@
 extern bool smap_enabled;
 uint64_t uaccess_copy(void* to, const void* from, uint64_t n);   /* uaccess.asm: bytes NOT copied */
 uint64_t uaccess_clear(void* to, uint64_t n);                    /* uaccess.asm: bytes NOT zeroed */
-static inline uint64_t clear_user(uint64_t address, uint64_t n) { return n ? uaccess_clear((void*)address, n) : 0; }
+#define UACCESS_END 0x7FFFFFFFF000ULL   /* kernel.c USER_END */
+#ifdef NEXUS_DEBUG_KERNEL
+bool uaccess_refused(uint64_t user);                       /* uaccess.c: says who; false */
+#else
+static inline bool uaccess_refused(uint64_t user) { (void)user; return false; }
+#endif
+static inline bool uaccess_range(uint64_t user, uint64_t n) { return (user < UACCESS_END && n <= UACCESS_END - user) || uaccess_refused(user); }
+static inline uint64_t clear_user(uint64_t address, uint64_t n) { return !n ? 0 : uaccess_range(address, n) ? uaccess_clear((void*)address, n) : n; }
 int64_t strncpy_from_user(char* out, uint64_t address, uint64_t capacity);   /* uaccess.c */
 int64_t native_random_user(uint64_t address, uint64_t length);   /* uaccess.c: kernel CRNG bytes into validated user memory: length or -14 */
 struct registers;
@@ -34,9 +43,9 @@ static inline void uaccess_begin(void) { if (smap_enabled) __asm__ volatile("sta
 static inline void uaccess_end(void)   { if (smap_enabled) __asm__ volatile("clac" ::: "cc", "memory"); }
 
 bool usercopy_check(const void* kernel, uint64_t n, bool to_user);   /* uaccess.c: hardened usercopy (false: refused) */
-static inline uint64_t copy_to_user(void* user, const void* kernel, uint64_t n) { return !n ? 0 : usercopy_check(kernel, n, true) ? uaccess_copy(user, kernel, n) : n; }
+static inline uint64_t copy_to_user(void* user, const void* kernel, uint64_t n) { return !n ? 0 : uaccess_range((uint64_t)user, n) && usercopy_check(kernel, n, true) ? uaccess_copy(user, kernel, n) : n; }
 static inline uint64_t copy_from_user(void* kernel, const void* user, uint64_t n) {
-    uint64_t left = !n ? 0 : usercopy_check(kernel, n, false) ? uaccess_copy(kernel, user, n) : n;
+    uint64_t left = !n ? 0 : uaccess_range((uint64_t)user, n) && usercopy_check(kernel, n, false) ? uaccess_copy(kernel, user, n) : n;
     if (left) __builtin_memset((uint8_t*)kernel + (n - left), 0, left);
     return left;
 }

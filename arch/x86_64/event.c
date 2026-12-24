@@ -277,7 +277,7 @@ static int poll_requests(uint64_t address, struct pollfd64* requests, uint64_t c
     for (uint64_t i = 0; i < count; i++) {
         if (requests) memcpy(&items[i].request, &requests[i], sizeof(struct pollfd64));
         else copy_from_user(&items[i].request, (void*)(address + i * sizeof(struct pollfd64)), sizeof(struct pollfd64));
-        if (items[i].request.fd >= 0) items[i].description = fd_lookup((uint64_t)items[i].request.fd);
+        if (items[i].request.fd >= 0) items[i].description = fd_peek((uint64_t)items[i].request.fd);
         if (items[i].description) {
             fd_pin(items[i].description);
             items[i].hook.source = fd_event_source(items[i].description); items[i].hook.channel = items; items[i].hook.notify = NULL; hook_index(&items[i].hook);
@@ -341,7 +341,7 @@ static int64_t select_call(struct registers* r) {
         if (sets[1] && fdset_test(sets[1], fd)) events |= 0x104;  /* POLLOUT | POLLWRNORM */
         if (sets[2] && fdset_test(sets[2], fd)) events |= 0x2;    /* POLLPRI */
         if (!events) continue;
-        if (!fd_lookup((uint64_t)fd)) { arena_free((uint64_t)requests, count * sizeof(*requests)); return -9; }
+        if (!fd_peek((uint64_t)fd)) { arena_free((uint64_t)requests, count * sizeof(*requests)); return -9; }
         requests[used++] = (struct pollfd64){fd, events, 0};
     }
     int result = poll_requests(0, requests, count, deadline, immediate);

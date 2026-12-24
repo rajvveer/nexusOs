@@ -162,6 +162,7 @@ static int bind(struct loop* lo, uint32_t fd, uint32_t block_size, const struct 
     uint64_t flags = 0; const char* path = NULL;
     struct memory_file* cache = kernel_file_cache(f, &flags, &path);   /* regular and memory files: no loops of block devices */
     if (!cache) return -22;
+    if (cache->daemon) return -22;   /* a FUSE file: the wait for its daemon would let others into the half-done file system operation above */
     if (block_size && (block_size < 512 || block_size > 4096 || (block_size & (block_size - 1)))) return -22;
     if (info && (info->lo_encrypt_type || info->lo_encrypt_key_size)) return -22;   /* cryptoloop is gone from Linux too */
     struct linux_stat st; memset(&st, 0, sizeof(st)); fd_description_stat(f, &st);

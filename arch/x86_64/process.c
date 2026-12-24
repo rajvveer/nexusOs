@@ -97,6 +97,7 @@ struct task {
     bool io_free;                               /* in a system call that never reaches a filesystem (blockio.c) */
     bool in_call, user_access;                  /* inside a system call's handler; that handler waits for a user page (blockio.c) */
     uint64_t starved;                           /* a handler's user access found no memory: page | write (kernel.c page_resolve_held) */
+    struct call_files call_files;               /* descriptions the running system call looked up (kernel.c call_keep) */
     bool uninterruptible;                       /* in task_sleep_uninterruptible (disk waits): /proc shows 'D' */
     uint64_t traced_sender;                     /* uid << 32 | pid of the tracer that resumed it (injected signals) */
     uint8_t seccomp_mode;                       /* seccomp.c: 0 disabled, 1 strict, 2 filter */
@@ -666,6 +667,7 @@ static void terminate(void) {
     /* What follows may run filesystem code (io_uring/AIO file release, exit_mm write-back, orphan inodes): never inside
      * another task's disk wait. A task killed in an I/O-free call (poll, futex, nanosleep) skipped the barrier. */
     t->io_free = t->in_call = false; block_io_barrier();
+    fd_call_end(0);   /* killed in the middle of a call (kguard) */
     clear_child_tid();
     {   /* kabi3: io_uring requests and workers of a process left without user threads end too (Linux io_uring_files_cancel) */
         struct process* q = t->process; bool last_user = !t->io_worker && q->threads - q->io_workers == 1;
@@ -1719,6 +1721,7 @@ bool task_set_in_call(bool on) { bool was = task_in_call(); if (current) current
 bool task_in_user_access(void) { return current && current->user_access; }
 bool task_set_user_access(bool on) { bool was = task_in_user_access(); if (current) current->user_access = on; return was; }
 uint64_t task_starved(void) { return current ? current->starved : 0; }
+struct call_files* task_call_files(void) { return current ? &current->call_files : NULL; }
 void task_set_starved(uint64_t page) { if (current) current->starved = page; }
 uint64_t task_yields(void) { return current ? current->voluntary + current->involuntary : 0; } /* changes when the task slept */
 /* Kernel threads (reclaim.c kswapd): scheduled like tasks but never in `tasks` (no PID, signals, reaping or /proc).
