@@ -28,7 +28,11 @@
  * CQ overflow (IORING_FEAT_NODROP): CQEs that do not fit are kept in order in a kernel list (IORING_SQ_CQ_OVERFLOW
  * set), flushed as the application consumes; beyond max(4096, 4 x CQ entries) kept entries cq.overflow counts the
  * dropped ones (bounded kernel memory per ring).
- * Locking: the big kernel lock (submitters, workers and the SQPOLL thread all hold it while touching ring state). */
+ * Kernel memory (rings, requests, tables, buffer groups, kept CQEs, credentials) counts for the user who made the ring, at
+ * most an eighth of the memory (ENOMEM; EAGAIN for submissions).
+ * Locking: the big kernel lock (submitters, workers and the SQPOLL thread all hold it while touching ring state). It is let
+ * go inside a request's call and when the last reference of a file goes (fd_unpin): whatever is given up leaves its table
+ * first, a request that a thread is at has a state that no walk touches, and rings and buffer groups are counted. */
 #include "native.h"
 #include "uaccess.h"
 #include "../../kernel/string.h"
@@ -133,7 +137,9 @@ static const uint8_t op_info[OP_LAST] = {
 #define CANCEL_USERDATA 16u
 #define CANCEL_OP 32u
 
-enum { RQ_LINKWAIT, RQ_DEFER, RQ_POLL, RQ_TIMEOUT, RQ_QUEUED, RQ_RUNNING, RQ_ISSUING };
+/* Whoever walks over the requests to cancel or complete some leaves alone: LINKWAIT (its chain's turn comes), ISSUING (a
+ * thread is at it and completes it), DONE (being completed: that may sleep) and GONE (freed, but a walk stands on it). */
+enum { RQ_LINKWAIT, RQ_DEFER, RQ_POLL, RQ_TIMEOUT, RQ_QUEUED, RQ_RUNNING, RQ_ISSUING, RQ_DONE, RQ_GONE };
 struct iou_ring;
 struct iou_req {
     struct iou_req *next, *prev;          /* ring->reqs: every live request */
@@ -143,6 +149,7 @@ struct iou_req {
     struct iou_ring* ring;
     struct sqe sqe;
     uint32_t pid, worker;                  /* submitting process; tid of the worker running it */
+    unsigned holds;                        /* walks that stand on it (walk_next) */
     uint8_t state, op, sflags, phase;
     bool multishot, cancelled, sel, issued, deferred;   /* deferred: to be issued by a worker of its process */
     bool finished;   /* a multishot poll posted its last CQE from a wake-up: the pump frees it */
@@ -151,13 +158,13 @@ struct iou_req {
     struct iou_req *knext, *kprev; bool kicked;   /* ring->kick list: its file changed (or check now) */
     uint64_t deadline, interval, target; uint32_t repeats, tflags;
     uint64_t done;                         /* MSG_WAITALL progress */
-    uint32_t bid, blen; uint64_t baddr; struct buf_group* group;   /* the selected provided buffer */
+    uint32_t bid, blen; uint16_t bindex; uint64_t baddr; struct buf_group* group;   /* the selected provided buffer (a reference), its place in a buffer ring */
     struct credentials* creds;             /* a registered personality, or its submitter's (keep_creds) */
 };
 struct ovf { struct ovf* next; uint64_t user_data; int32_t res; uint32_t flags; uint64_t big[2]; };
 struct rbuf { uint64_t addr, len, tag; };
 struct buf_group {
-    struct buf_group* next; uint16_t bgid; bool ring;
+    struct buf_group* next; unsigned refs; uint16_t bgid; bool ring; uint64_t charged;   /* refs: the ring's list, requests with one of its buffers */
     struct { uint64_t addr; uint32_t len; uint16_t bid; } *list; uint32_t first, count, capacity;   /* PROVIDE_BUFFERS */
     uint64_t ring_addr; uint32_t entries; uint16_t head;                                           /* PBUF_RING */
     struct memory_file* memory; uint64_t* pages; unsigned page_count;                               /* IOU_PBUF_RING_MMAP */
@@ -169,8 +176,9 @@ struct iou_ring {
     uint32_t setup, sq_entries, cq_entries, cqe_size, sqe_size, array_off;
     struct memory_file *rmem, *smem; uint64_t *rpage, *spage; unsigned rpages, spages;
     uint32_t sq_head, cq_tail;
-    uint32_t owner, issuer, sq_tid, sq_idle_ms, clock; uint64_t exit_epoch;
-    struct iou_req* reqs; unsigned live, inflight, timeouts_by_count; uint64_t gen, cq_events;
+    uint32_t owner, issuer, submitter, sq_tid, sq_idle_ms, clock;   /* submitter: the thread that submits inline just now */
+    uint32_t id, uid; uint64_t charged;     /* the user who made it, and what it holds of kernel memory (ring_charge) */
+    struct iou_req* reqs; unsigned live, room, inflight, timeouts_by_count; uint64_t cq_events;   /* room: requests charged for */
     struct iou_req *defer, *defer_tail;
     struct iou_req *ready, *ready_tail; bool issuing;   /* chain members to issue (no recursion) */
     struct iou_req *kick_head, *kick_tail; uint64_t next_timeout;   /* polls to retry; the earliest timeout */
@@ -188,6 +196,7 @@ static const struct object_operations ring_operations;
 int iouring_disabled;              /* /proc/sys/kernel/io_uring_disabled: 0 on, 1 io_uring_group or CAP_SYS_ADMIN, 2 off */
 int64_t iouring_group = -1;        /* /proc/sys/kernel/io_uring_group */
 
+uint64_t task_yields(void);        /* process.c: changes when the task slept */
 static uint64_t now_ns(void) { return native_clock_ns(); }
 static inline volatile uint32_t* rp32(struct iou_ring* r, uint64_t off) { return (volatile uint32_t*)((uint8_t*)r->rpage[off >> 12] + (off & 4095)); }
 static inline uint32_t ld(struct iou_ring* r, uint64_t off) { return __atomic_load_n(rp32(r, off), __ATOMIC_ACQUIRE); }
@@ -195,6 +204,27 @@ static inline void st(struct iou_ring* r, uint64_t off, uint32_t v) { __atomic_s
 static void sq_flag(struct iou_ring* r, uint32_t bit, bool on) {
     if (on) __atomic_fetch_or(rp32(r, R_SQ_FLAGS), bit, __ATOMIC_SEQ_CST); else __atomic_fetch_and(rp32(r, R_SQ_FLAGS), ~bit, __ATOMIC_SEQ_CST);
 }
+
+/* ---- kernel memory of rings: counted for the user who made them, an eighth of the memory at most (Linux: memory cgroup) ---- */
+#define PAGES_OF(bytes) (((uint64_t)(bytes) + 4095) & ~4095ULL)
+static bool ring_charge(struct iou_ring* r, uint64_t bytes) {
+    if (!object_charge(r->uid, USER_RINGS, bytes, memory_total_pages() * (4096 / 8))) return false;
+    r->charged += bytes; return true;
+}
+static void ring_uncharge(struct iou_ring* r, uint64_t bytes) { object_uncharge(r->uid, USER_RINGS, bytes); r->charged -= bytes; }
+static void* ring_alloc(struct iou_ring* r, uint64_t bytes) {
+    if (!ring_charge(r, bytes)) return NULL;
+    void* p = kalloc(bytes); if (!p) ring_uncharge(r, bytes);
+    return p;
+}
+static void ring_free(struct iou_ring* r, void* p, uint64_t bytes) { if (p) { kfree(p, bytes); ring_uncharge(r, bytes); } }
+#define CREDENTIAL_BYTES 4096   /* credentials_clone takes a page */
+static struct credentials* creds_copy(struct iou_ring* r, struct credentials* from, int* error) {
+    *error = -12; if (!ring_charge(r, CREDENTIAL_BYTES)) return NULL;
+    struct credentials* c = credentials_clone(from, false, error); if (!c) ring_uncharge(r, CREDENTIAL_BYTES);
+    return c;
+}
+static void creds_free(struct iou_ring* r, struct credentials* c) { credentials_destroy(c); ring_uncharge(r, CREDENTIAL_BYTES); }
 
 /* ---- pinned regions (packet.c ring_setup) ---- */
 static struct memory_file* region_alloc(uint64_t bytes, uint64_t** pages, unsigned* count) {
@@ -215,28 +245,30 @@ static void region_free(struct memory_file* file, uint64_t* pages, unsigned coun
     kfree(pages, (uint64_t)count * 8); memory_file_release(file);
 }
 
-/* ---- the request's file as a system-call descriptor (file_get), per thread ---- */
-static struct { uint32_t tid; struct open_file* f[2]; } overrides[256];
+/* ---- the request's file as a system-call descriptor (file_get): in the thread that runs it ---- */
 struct open_file* iouring_fixed_file(uint64_t fd) {
-    uint32_t tid = task_tid(), which = (uint32_t)fd - IOURING_FIXED_FD;
-    if (which > 1) return NULL;
-    for (unsigned i = 0; i < 256; i++) if (overrides[i].tid == tid) return overrides[i].f[which];
-    return NULL;
+    struct open_file** files = task_fixed_files(); uint32_t which = (uint32_t)fd - IOURING_FIXED_FD;
+    return files && which < 2 ? files[which] : NULL;
 }
-static int override_set(struct open_file* a, struct open_file* b) {
-    uint32_t tid = task_tid();
-    for (unsigned i = 0; i < 256; i++) if (!overrides[i].tid || overrides[i].tid == tid) {
-        overrides[i].tid = tid; overrides[i].f[0] = a; overrides[i].f[1] = b; return (int)i;
-    }
-    return -1;
+/* A page that a call reached for while it kept the big lock needs memory or a FUSE daemon (kernel.c page_resolve_held): wait
+ * for it here, where only the request itself is held. True: run the call again. */
+static bool page_waited(int64_t res) {
+    uint64_t page = task_starved(); if (!page) return false;
+    task_set_starved(0);
+    return res == -14 && user_touch(page & ~4095ULL, 1, page & 1);
 }
-static void override_clear(int slot) { if (slot >= 0) { overrides[slot].tid = 0; overrides[slot].f[0] = overrides[slot].f[1] = NULL; } }
-static int64_t sys(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
-    struct registers r; memset(&r, 0, sizeof(r));
-    r.rax = nr; r.rdi = a; r.rsi = b; r.rdx = c; r.r10 = d; r.r8 = e; r.r9 = f;
-    r.cs = USER_CS; r.ss = USER_DS; r.flags = 0x202; r.vector = IOURING_SYSCALL_VECTOR;
-    native_dispatch(&r); return (int64_t)r.rax;
+/* A system call for a request (here and aio.c): its result. */
+int64_t inner_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    struct registers r;
+    do {
+        memset(&r, 0, sizeof(r));
+        r.rax = nr; r.rdi = a; r.rsi = b; r.rdx = c; r.r10 = d; r.r8 = e; r.r9 = f;
+        r.cs = USER_CS; r.ss = USER_DS; r.flags = 0x202; r.vector = IOURING_SYSCALL_VECTOR;
+        native_dispatch(&r);
+    } while (page_waited((int64_t)r.rax));
+    return (int64_t)r.rax;
 }
+#define sys inner_call
 #define FX ((uint64_t)IOURING_FIXED_FD)
 
 /* ---- CQ ---- */
@@ -251,17 +283,17 @@ static bool cq_write(struct iou_ring* r, uint64_t user_data, int32_t res, uint32
 static void flush_overflow(struct iou_ring* r) {
     while (r->ovf && cq_write(r, r->ovf->user_data, r->ovf->res, r->ovf->flags, r->ovf->big)) {
         struct ovf* o = r->ovf; r->ovf = o->next; if (!r->ovf) r->ovf_tail = NULL;
-        r->novf--; kfree(o, sizeof(*o));
+        r->novf--; ring_free(r, o, sizeof(*o));
     }
     if (!r->ovf && (ld(r, R_SQ_FLAGS) & SQ_CQ_OVERFLOW)) sq_flag(r, SQ_CQ_OVERFLOW, false);
 }
-static unsigned submitting;   /* > 0 while io_uring_enter submits inline (IORING_REGISTER_EVENTFD_ASYNC) */
 static unsigned uring_wake;   /* > 0 while a CQE's own notifications run (Linux EPOLL_URING_WAKE) */
 static void post(struct iou_ring* r, uint64_t user_data, int32_t res, uint32_t flags, bool timeout) {
+    if (!r->refs) return;   /* it is being torn down (ring_put): nobody reads it any more */
     if (r->ovf) flush_overflow(r);
     if (r->ovf || !cq_write(r, user_data, res, flags, NULL)) {
         unsigned cap = r->cq_entries * 4 > OVERFLOW_MAX ? r->cq_entries * 4 : OVERFLOW_MAX;   /* bounded kernel memory per ring */
-        struct ovf* o = r->novf < cap ? kalloc(sizeof(*o)) : NULL;
+        struct ovf* o = r->novf < cap ? ring_alloc(r, sizeof(*o)) : NULL;
         if (!o) __atomic_fetch_add(rp32(r, R_CQ_OVERFLOW), 1, __ATOMIC_SEQ_CST);
         else {
             o->user_data = user_data; o->res = res; o->flags = flags;
@@ -271,7 +303,7 @@ static void post(struct iou_ring* r, uint64_t user_data, int32_t res, uint32_t f
     }
     if (!timeout) r->cq_events++;
     task_wake_channel(r); uring_wake++; event_source_changed(r, 1); uring_wake--;
-    if (r->evfd && !(ld(r, R_CQ_FLAGS) & 1) && (!r->evfd_async || !submitting)) {
+    if (r->evfd && !(ld(r, R_CQ_FLAGS) & 1) && (!r->evfd_async || r->submitter != task_tid())) {   /* IORING_REGISTER_EVENTFD_ASYNC: not what completes inline */
         struct event_counter* c = fd_counter(r->evfd); if (c) { uring_wake++; counter_signal(c); uring_wake--; }
     }
 }
@@ -319,29 +351,44 @@ static void hook_notify(struct poll_hook* h) {
     }
     kick(q);
 }
+#define REQ_STEP 32u   /* requests are charged for in steps */
 static void timeout_armed(struct iou_ring* r, uint64_t deadline) { if (deadline && deadline < r->next_timeout) r->next_timeout = deadline; }
 static void ring_put(struct iou_ring* r);
 static void req_unlink_wq(struct iou_req* q);
+static void buf_done(struct iou_req* q);
+static void req_remove(struct iou_req* q) {
+    if (q->prev) q->prev->next = q->next; else q->ring->reqs = q->next;
+    if (q->next) q->next->prev = q->prev;
+    kfree(q, sizeof(*q));
+}
+/* First nobody finds the request any more, then its files go: the last reference of one is closed here, and that may sleep. */
 static void req_free(struct iou_req* q) {
-    struct iou_ring* r = q->ring;
+    struct iou_ring* r = q->ring; struct open_file *file = q->file, *file2 = q->file2; struct credentials* creds = q->creds;
+    q->state = RQ_GONE; q->file = q->file2 = NULL; q->creds = NULL;
     if (q->hook.linked) event_hook_remove(&q->hook);
-    unkick(q);
-    if (q->file) fd_unpin(q->file);
-    if (q->file2) fd_unpin(q->file2);
-    if (q->creds) credentials_destroy(q->creds);
-    if (q->state == RQ_TIMEOUT && q->target) r->timeouts_by_count--;
+    unkick(q); buf_done(q);
+    if (q->target) r->timeouts_by_count--;
     if (q->lt) { q->lt->lt_target = NULL; q->lt = NULL; }
     if (q->lt_target) { q->lt_target->lt = NULL; q->lt_target = NULL; }
-    if (q->prev) q->prev->next = q->next; else r->reqs = q->next;
-    if (q->next) q->next->prev = q->prev;
     if (q->issued) r->inflight--;
-    r->live--; r->gen++;
-    kfree(q, sizeof(*q)); ring_put(r);
+    if (!q->holds) req_remove(q);
+    if (!--r->live && r->room > REQ_STEP) { ring_uncharge(r, (uint64_t)(r->room - REQ_STEP) * sizeof(*q)); r->room = REQ_STEP; }
+    if (creds) creds_free(r, creds);
+    if (file) fd_unpin(file);
+    if (file2) fd_unpin(file2);
+    ring_put(r);
 }
+/* A walk that completes requests on its way, which may sleep and free others meanwhile: it holds the one it stands on, whose
+ * place in the list then stays. The caller holds the ring. Requests that come meanwhile are put before it. */
+static struct iou_req* walk_first(struct iou_ring* r) { if (r->reqs) r->reqs->holds++; return r->reqs; }
+static void walk_end(struct iou_req* q) { if (!--q->holds && q->state == RQ_GONE) req_remove(q); }
+static struct iou_req* walk_next(struct iou_req* q) { struct iou_req* next = q->next; if (next) next->holds++; walk_end(q); return next; }
+static bool at_rest(const struct iou_req* q) { return q->state != RQ_LINKWAIT && q->state < RQ_ISSUING; }
 static void issue(struct iou_req* q);
 static void drain_check(struct iou_ring* r);
 static void issue_later(struct iou_req* q) {
-    struct iou_ring* r = q->ring; q->qnext = NULL;
+    struct iou_ring* r = q->ring; q->qnext = NULL; q->state = RQ_ISSUING;
+    if (!q->issued) { q->issued = true; r->inflight++; }   /* a drain waits for it, too */
     if (r->ready_tail) r->ready_tail->qnext = q; else r->ready = q;
     r->ready_tail = q;
 }
@@ -354,6 +401,7 @@ static void issue_ready(struct iou_ring* r) {   /* the outermost caller issues w
 static void buf_recycle(struct iou_req* q);
 /* Cancel the rest of a broken chain: every request posts -ECANCELED. */
 static void cancel_chain_quiet(struct iou_req* q, bool quiet) {
+    for (struct iou_req* member = q; member; member = member->link) member->state = RQ_DONE;
     while (q) {
         struct iou_req* next = q->link; q->link = NULL;
         if (q->lt) { struct iou_req* lt = q->lt; q->lt = NULL; lt->lt_target = NULL; if (!quiet) post(q->ring, lt->sqe.user_data, -125, 0, true); req_free(lt); }
@@ -365,8 +413,8 @@ static void cancel_chain(struct iou_req* q) { cancel_chain_quiet(q, false); }
 static void poll_disarm_early(struct iou_req* q) { if (q->hook.linked) event_hook_remove(&q->hook); }
 /* A request finished: its CQE (unless IOSQE_CQE_SKIP_SUCCESS hides a success), then its chain goes on or breaks. */
 static void complete(struct iou_req* q, int32_t res, uint32_t cflags, bool failed) {
-    struct iou_ring* r = q->ring;
-    if (q->sel) { if (res < 0) buf_recycle(q); else cflags |= CQE_F_BUFFER | q->bid << 16; q->sel = false; }
+    struct iou_ring* r = q->ring; q->state = RQ_DONE;
+    if (q->sel) { if (res < 0) buf_recycle(q); else cflags |= CQE_F_BUFFER | q->bid << 16; buf_done(q); }
     if (res < 0 && !(q->op == OP_TIMEOUT && res == -62 && (q->tflags & 32u)) && !(q->op == OP_LINK_TIMEOUT && res == -62)) failed = true;   /* IORING_TIMEOUT_ETIME_SUCCESS */
     if (q->cancelled && res >= 0) failed = true;
     bool quiet_links = failed && (q->sflags & SQE_CQE_SKIP_SUCCESS);   /* REQ_F_SKIP_LINK_CQES */
@@ -377,9 +425,11 @@ static void complete(struct iou_req* q, int32_t res, uint32_t cflags, bool faile
         if (!(lt->sflags & SQE_CQE_SKIP_SUCCESS)) post(r, lt->sqe.user_data, -125, 0, true);   /* (io_req_queue_tw_complete keeps CQE_SKIP) */
         req_free(lt);
     }
-    struct iou_req* next = q->link; bool hard = (q->sflags & SQE_IO_HARDLINK) != 0;
-    q->link = NULL; ring_get(r); req_free(q);
-    if (next) { if (failed && !hard) cancel_chain_quiet(next, quiet_links); else issue_later(next); }
+    struct iou_req* next = q->link; bool stop = failed && !(q->sflags & SQE_IO_HARDLINK);
+    q->link = NULL; ring_get(r);
+    if (next && !stop) issue_later(next);   /* before the request goes: a drain must not start in between */
+    req_free(q);
+    if (next && stop) cancel_chain_quiet(next, quiet_links);
     drain_check(r); issue_ready(r); ring_put(r);
 }
 static void post_more(struct iou_req* q, int32_t res, uint32_t cflags);
@@ -392,7 +442,7 @@ static bool mshot_post(struct iou_req* q, int32_t res, uint32_t cflags) {
 }
 /* A multishot request posts a CQE and stays (IORING_CQE_F_MORE). */
 static void post_more(struct iou_req* q, int32_t res, uint32_t cflags) {
-    if (q->sel) { cflags |= CQE_F_BUFFER | q->bid << 16; q->sel = false; }
+    if (q->sel) { cflags |= CQE_F_BUFFER | q->bid << 16; buf_done(q); }
     post(q->ring, q->sqe.user_data, res, cflags | CQE_F_MORE, q->op == OP_TIMEOUT);
 }
 
@@ -400,6 +450,29 @@ static void post_more(struct iou_req* q, int32_t res, uint32_t cflags) {
 static struct buf_group* group_find(struct iou_ring* r, uint16_t bgid) {
     for (struct buf_group* g = r->groups; g; g = g->next) if (g->bgid == bgid) return g;
     return NULL;
+}
+static void group_put(struct iou_ring* r, struct buf_group* g) {
+    if (--g->refs) return;
+    if (g->list) kfree(g->list, (uint64_t)g->capacity * sizeof(g->list[0]));
+    region_free(g->memory, g->pages, g->page_count);
+    ring_uncharge(r, g->charged); kfree(g, sizeof(*g));
+}
+static struct buf_group* group_new(struct iou_ring* r, uint16_t bgid) {
+    struct buf_group* g = ring_alloc(r, sizeof(*g)); if (!g) return NULL;
+    g->bgid = bgid; g->refs = 1; g->charged = sizeof(*g); g->next = r->groups; r->groups = g; return g;
+}
+static void group_drop(struct iou_ring* r, struct buf_group* g) {   /* a request that holds one of its buffers keeps it a while longer */
+    for (struct buf_group** link = &r->groups; *link; link = &(*link)->next) if (*link == g) { *link = g->next; break; }
+    group_put(r, g);
+}
+static int group_room(struct iou_ring* r, struct buf_group* g, uint32_t more) {   /* for `more` buffers after the last one: compact or grow */
+    if (g->first + g->count + more <= g->capacity) return 0;
+    if (g->count + more <= g->capacity / 2) { for (uint32_t i = 0; i < g->count; i++) g->list[i] = g->list[g->first + i]; g->first = 0; return 0; }
+    uint32_t capacity = 16; while (capacity < 2 * (g->count + more)) capacity *= 2;
+    uint64_t bytes = (uint64_t)capacity * sizeof(g->list[0]), old = (uint64_t)g->capacity * sizeof(g->list[0]);
+    void* list = ring_alloc(r, bytes); if (!list) return -12;
+    if (g->list) { memcpy(list, &g->list[g->first], (uint64_t)g->count * sizeof(g->list[0])); ring_free(r, g->list, old); }
+    g->charged += bytes - old; g->list = list; g->capacity = capacity; g->first = 0; return 0;
 }
 static uint8_t* group_page(struct buf_group* g, uint64_t off) { return (uint8_t*)g->pages[off >> 12] + (off & 4095); }
 static int ring_entry(struct buf_group* g, uint32_t index, uint64_t* addr, uint32_t* len, uint16_t* bid) {
@@ -424,26 +497,24 @@ static int buf_select(struct iou_req* q, uint64_t* addr, uint32_t* len) {
         uint16_t tail; if (ring_tail(g, &tail)) return -14;
         if (tail == g->head) return -105;
         uint16_t bid; int e = ring_entry(g, g->head, &q->baddr, &q->blen, &bid); if (e) return e;
-        q->bid = bid; g->head++;
+        q->bid = bid; q->bindex = g->head++;
     }
-    q->group = g; q->sel = true;
+    q->group = g; g->refs++; q->sel = true;
     if (!*len || *len > q->blen) *len = q->blen;
     *addr = q->baddr; return 0;
 }
-static void buf_recycle(struct iou_req* q) {
-    struct buf_group* g = q->group; q->sel = false; if (!g) return;
-    if (g->ring) { g->head--; return; }
-    if (g->first) g->first--;
-    else {
-        if (g->count == g->capacity) return;   /* (cannot happen: the slot it came from is free) */
-        for (uint32_t i = g->count; i > 0; i--) g->list[i] = g->list[i - 1];
-    }
-    g->list[g->first].addr = q->baddr; g->list[g->first].len = q->blen; g->list[g->first].bid = (uint16_t)q->bid; g->count++;
+static void buf_done(struct iou_req* q) {
+    struct buf_group* g = q->group; q->sel = false; q->group = NULL; if (g) group_put(q->ring, g);
 }
-static void group_free(struct buf_group* g) {
-    if (g->list) kfree(g->list, (uint64_t)g->capacity * sizeof(g->list[0]));
-    region_free(g->memory, g->pages, g->page_count);
-    kfree(g, sizeof(*g));
+static void buf_recycle(struct iou_req* q) {   /* the request did not use it: it is the group's next one again */
+    struct buf_group* g = q->group;
+    if (g && g->ring) { if (g->head == (uint16_t)(q->bindex + 1)) g->head--; }   /* others took the ones after it meanwhile: it is used up (as by a Linux io-wq worker) */
+    else if (g && (g->first || !group_room(q->ring, g, 1))) {
+        if (g->first) g->first--;
+        else for (uint32_t i = g->count; i > 0; i--) g->list[i] = g->list[i - 1];
+        g->list[g->first].addr = q->baddr; g->list[g->first].len = q->blen; g->list[g->first].bid = (uint16_t)q->bid; g->count++;
+    }
+    buf_done(q);
 }
 static int64_t provide_buffers(struct iou_ring* r, const struct sqe* s, bool remove) {
     uint32_t nbufs = (uint32_t)s->fd; uint16_t bgid = s->buf_index;
@@ -458,19 +529,11 @@ static int64_t provide_buffers(struct iou_ring* r, const struct sqe* s, bool rem
     if (s->off > 0xFFFF || !s->len || s->len > 0x7FFFFFFF) return -22;
     if (s->off + nbufs > 0x10000) return -22;
     if ((uint64_t)s->len * nbufs / nbufs != s->len || s->addr + (uint64_t)s->len * nbufs < s->addr) return -22;
-    if (!accessible(s->addr, (uint64_t)s->len * nbufs, true)) return -14;
-    if (!g) {
-        g = kalloc(sizeof(*g)); if (!g) return -12;
-        g->bgid = bgid; g->next = r->groups; r->groups = g;
-    } else if (g->ring) return -22;
+    if (!user_range(s->addr, (uint64_t)s->len * nbufs)) return -14;   /* (looked at when used, as on Linux: it may be terabytes) */
+    if (!g && !(g = group_new(r, bgid))) return -12;
+    if (g->ring) return -22;
     if (g->count + nbufs > 65536) return -28;
-    uint32_t need = g->first + g->count + nbufs;
-    if (need > g->capacity) {   /* compact and grow */
-        uint32_t capacity = g->capacity ? g->capacity : 16; while (capacity < g->count + nbufs) capacity *= 2;
-        void* list = kalloc((uint64_t)capacity * sizeof(g->list[0])); if (!list) return -12;
-        if (g->list) { memcpy(list, &g->list[g->first], (uint64_t)g->count * sizeof(g->list[0])); kfree(g->list, (uint64_t)g->capacity * sizeof(g->list[0])); }
-        g->list = list; g->capacity = capacity; g->first = 0;
-    }
+    if (group_room(r, g, nbufs)) return -12;
     for (uint32_t i = 0; i < nbufs; i++) {
         uint32_t at = g->first + g->count + i;
         g->list[at].addr = s->addr + (uint64_t)s->len * i; g->list[at].len = s->len; g->list[at].bid = (uint16_t)(s->off + i);
@@ -481,11 +544,11 @@ static int64_t provide_buffers(struct iou_ring* r, const struct sqe* s, bool rem
 /* ---- registered files ---- */
 static bool is_ring(struct open_file* f) { return fd_object(f, &ring_operations) != NULL; }
 static void file_slot_set(struct iou_ring* r, uint32_t slot, struct open_file* f, uint64_t tag) {
-    if (r->files[slot]) {
-        fd_unpin(r->files[slot]);
-        if (r->file_tags && r->file_tags[slot]) post(r, r->file_tags[slot], 0, 0, true);
-    }
+    struct open_file* old = r->files[slot]; uint64_t old_tag = r->file_tags ? r->file_tags[slot] : 0;
     r->files[slot] = f; if (r->file_tags) r->file_tags[slot] = tag;
+    if (!old) return;
+    fd_unpin(old);   /* the last reference closes the file, which may sleep: the table may be another one afterwards */
+    if (old_tag) post(r, old_tag, 0, 0, true);
 }
 static int file_alloc_slot(struct iou_ring* r) {
     uint32_t lo = r->alloc_lo, hi = r->alloc_hi ? r->alloc_hi : r->nfiles;
@@ -498,19 +561,19 @@ static int file_alloc_slot(struct iou_ring* r) {
 /* A descriptor the request created goes into the registered table instead (file_index; IORING_FILE_INDEX_ALLOC). */
 static int64_t install_direct(struct iou_ring* r, int64_t fd, uint32_t file_index) {
     if (fd < 0 || !file_index) return fd;
-    struct open_file* f = fd_lookup((uint64_t)fd); if (!f) return -9;
-    if (!r->files) { fd_close((uint64_t)fd); return file_index == FILE_INDEX_ALLOC ? -23 : -6; }
-    int slot = file_index == FILE_INDEX_ALLOC ? file_alloc_slot(r) : file_index - 1 < r->nfiles ? (int)(file_index - 1) : -22;
-    if (slot < 0) { fd_close((uint64_t)fd); return slot; }
+    struct open_file* f = fd_peek((uint64_t)fd); if (!f) return -9;
     fd_pin(f); fd_close((uint64_t)fd);
+    int slot = !r->files ? (file_index == FILE_INDEX_ALLOC ? -23 : -6) :
+               file_index == FILE_INDEX_ALLOC ? file_alloc_slot(r) : file_index - 1 < r->nfiles ? (int)(file_index - 1) : -22;
+    if (slot < 0) { fd_unpin(f); return slot; }
     file_slot_set(r, (uint32_t)slot, f, 0);
     return file_index == FILE_INDEX_ALLOC ? slot : 0;
 }
-static void files_free(struct iou_ring* r) {
-    for (uint32_t i = 0; i < r->nfiles; i++) if (r->files[i]) file_slot_set(r, i, NULL, 0);
-    kfree(r->files, (uint64_t)r->nfiles * 8); r->files = NULL;
-    if (r->file_tags) kfree(r->file_tags, (uint64_t)r->nfiles * 8);
-    r->file_tags = NULL; r->nfiles = r->alloc_lo = r->alloc_hi = r->alloc_hint = 0;
+static void files_free(struct iou_ring* r) {   /* the table is out of sight before the files go: closing one may sleep */
+    struct open_file** files = r->files; uint64_t* tags = r->file_tags; uint32_t n = r->nfiles;
+    r->files = NULL; r->file_tags = NULL; r->nfiles = r->alloc_lo = r->alloc_hi = r->alloc_hint = 0;
+    for (uint32_t i = 0; i < n; i++) if (files[i]) { fd_unpin(files[i]); if (tags && tags[i]) post(r, tags[i], 0, 0, true); }
+    ring_free(r, files, (uint64_t)n * 8); ring_free(r, tags, (uint64_t)n * 8);
 }
 /* fds[i]: -1 empty, -2 (IORING_REGISTER_FILES_SKIP) unchanged in an update. */
 static int64_t files_update(struct iou_ring* r, uint32_t offset, uint64_t fds, uint64_t tags, uint32_t count) {
@@ -519,7 +582,7 @@ static int64_t files_update(struct iou_ring* r, uint32_t offset, uint64_t fds, u
         int64_t done = 0;
         for (; done < count; done++) {
             int32_t fd; if (copy_from_user(&fd, (const void*)(fds + done * 4ULL), 4)) return done ? done : -14;
-            struct open_file* f = fd_lookup((uint64_t)(int64_t)fd); if (!f) return done ? done : -9;
+            struct open_file* f = fd_peek((uint64_t)(int64_t)fd); if (!f) return done ? done : -9;
             if (is_ring(f)) return done ? done : -9;
             int slot = file_alloc_slot(r); if (slot < 0) return done ? done : slot;
             if (uput32(fds + done * 4ULL, (uint32_t)slot)) return done ? done : -14;
@@ -531,11 +594,12 @@ static int64_t files_update(struct iou_ring* r, uint32_t offset, uint64_t fds, u
     int64_t done = 0;
     for (; done < count; done++) {
         int32_t fd; uint64_t tag = 0;
+        if (offset + done >= r->nfiles) return done;   /* the table went while a file was being closed */
         if (copy_from_user(&fd, (const void*)(fds + done * 4ULL), 4)) return done ? done : -14;
         if (tags && copy_from_user(&tag, (const void*)(tags + done * 8ULL), 8)) return done ? done : -14;
         if (fd == -2) continue;
         if (fd == -1) { if (tag) return done ? done : -22; file_slot_set(r, offset + done, NULL, 0); continue; }
-        struct open_file* f = fd_lookup((uint64_t)(int64_t)fd); if (!f) return done ? done : -9;
+        struct open_file* f = fd_peek((uint64_t)(int64_t)fd); if (!f) return done ? done : -9;
         if (is_ring(f)) return done ? done : -9;
         fd_pin(f); file_slot_set(r, offset + done, f, tag);
     }
@@ -545,34 +609,34 @@ static int64_t files_register(struct iou_ring* r, uint64_t fds, uint32_t count, 
     if (r->files) return -16;
     if (!count || count > (1u << 20)) return -22;
     if (count > task_rlimit_soft(7)) return -24;
-    r->files = kalloc((uint64_t)count * 8); if (!r->files) return -12;
-    if (tags && !(r->file_tags = kalloc((uint64_t)count * 8))) { kfree(r->files, (uint64_t)count * 8); r->files = NULL; return -12; }
-    r->nfiles = count; r->alloc_lo = 0; r->alloc_hi = count;
-    if (sparse || !fds) return 0;
-    for (uint32_t i = 0; i < count; i++) {
+    uint64_t bytes = (uint64_t)count * 8; int64_t e = 0; uint32_t n = 0;
+    struct open_file** files = ring_alloc(r, bytes); uint64_t* file_tags = files && tags ? ring_alloc(r, bytes) : NULL;
+    if (!files || (tags && !file_tags)) { ring_free(r, files, bytes); return -12; }
+    for (; n < count && !sparse && fds; n++) {
         int32_t fd; uint64_t tag = 0;
-        int64_t e = copy_from_user(&fd, (const void*)(fds + i * 4ULL), 4) ? -14 : 0;
-        if (!e && tags && copy_from_user(&tag, (const void*)(tags + i * 8ULL), 8)) e = -14;
-        if (!e && fd == -1 && tag) e = -22;
-        struct open_file* f = !e && fd != -1 ? fd_lookup((uint64_t)(int64_t)fd) : NULL;
-        if (!e && fd != -1 && (!f || is_ring(f))) e = -9;
-        if (e) { if (r->file_tags) { kfree(r->file_tags, (uint64_t)count * 8); r->file_tags = NULL; } files_free(r); return e; }
-        if (f) { fd_pin(f); r->files[i] = f; if (r->file_tags) r->file_tags[i] = tag; }
+        if (copy_from_user(&fd, (const void*)(fds + n * 4ULL), 4) || (tags && copy_from_user(&tag, (const void*)(tags + n * 8ULL), 8))) { e = -14; break; }
+        if (fd == -1) { if (tag) { e = -22; break; } continue; }
+        struct open_file* f = fd_peek((uint64_t)(int64_t)fd); if (!f || is_ring(f)) { e = -9; break; }
+        fd_pin(f); files[n] = f; if (tags) file_tags[n] = tag;
     }
+    if (e) {
+        while (n--) if (files[n]) fd_unpin(files[n]);
+        ring_free(r, files, bytes); ring_free(r, file_tags, bytes); return e;
+    }
+    r->files = files; r->file_tags = file_tags; r->nfiles = count; r->alloc_lo = r->alloc_hint = 0; r->alloc_hi = count;
     return 0;
 }
 
 /* ---- registered buffers ---- */
 static void bufs_free(struct iou_ring* r) {
     for (uint32_t i = 0; i < r->nbufs; i++) if (r->bufs[i].tag) post(r, r->bufs[i].tag, 0, 0, true);
-    if (r->bufs) kfree(r->bufs, (uint64_t)r->nbufs * sizeof(struct rbuf));
+    ring_free(r, r->bufs, (uint64_t)r->nbufs * sizeof(struct rbuf));
     r->bufs = NULL; r->nbufs = 0; r->locked = 0;
 }
-static int buf_check(uint64_t base, uint64_t len, uint64_t* pages) {
+static int buf_check(uint64_t base, uint64_t len, uint64_t* pages) {   /* the caller asks memlock_ok, then faults the pages in */
     *pages = 0;
     if (!base) return len ? -14 : 0;
-    if (!len || len > (1ULL << 30) || base + len < base) return -14;
-    if (len && !accessible(base, len, true)) return -14;   /* (faults the pages in; Linux pins them) */
+    if (!len || len > (1ULL << 30) || !user_range(base, len)) return -14;
     *pages = ((base + len + 4095) >> 12) - (base >> 12); return 0;
 }
 static bool memlock_ok(struct iou_ring* r, uint64_t pages) {
@@ -582,7 +646,7 @@ static bool memlock_ok(struct iou_ring* r, uint64_t pages) {
 static int64_t bufs_register(struct iou_ring* r, uint64_t iovs, uint32_t count, uint64_t tags, bool sparse) {
     if (r->bufs) return -16;
     if (!count || count > (1u << 14)) return -22;
-    struct rbuf* b = kalloc((uint64_t)count * sizeof(*b)); if (!b) return -12;
+    struct rbuf* b = ring_alloc(r, (uint64_t)count * sizeof(*b)); if (!b) return -12;
     uint64_t locked = 0;
     for (uint32_t i = 0; i < count && !sparse; i++) {
         uint64_t v[2], tag = 0, pages; int e = copy_from_user(v, (const void*)(iovs + i * 16ULL), 16) ? -14 : 0;
@@ -590,7 +654,8 @@ static int64_t bufs_register(struct iou_ring* r, uint64_t iovs, uint32_t count, 
         if (!e) e = buf_check(v[0], v[1], &pages);
         if (!e && !v[0] && tag) e = -22;
         if (!e && !memlock_ok(r, locked + pages)) e = -12;
-        if (e) { kfree(b, (uint64_t)count * sizeof(*b)); return e; }
+        if (!e && v[0] && !accessible(v[0], v[1], true)) e = -14;   /* (Linux pins them) */
+        if (e) { ring_free(r, b, (uint64_t)count * sizeof(*b)); return e; }
         b[i].addr = v[0]; b[i].len = v[1]; b[i].tag = tag; locked += pages;
     }
     r->bufs = b; r->nbufs = count; r->locked = locked; return 0;
@@ -608,6 +673,7 @@ static int64_t bufs_update(struct iou_ring* r, uint32_t offset, uint64_t iovs, u
         struct rbuf* b = &r->bufs[offset + done];
         uint64_t old = b->addr ? ((b->addr + b->len + 4095) >> 12) - (b->addr >> 12) : 0;
         if (pages > old && !memlock_ok(r, pages - old)) return done ? done : -12;
+        if (v[0] && !accessible(v[0], v[1], true)) return done ? done : -14;
         if (b->tag) post(r, b->tag, 0, 0, true);
         r->locked = r->locked - old + pages; b->addr = v[0]; b->len = v[1]; b->tag = tag;
     }
@@ -652,11 +718,11 @@ static uint64_t deadline_for(uint64_t value, uint32_t flags) {
 }
 static void timeout_fire(struct iou_req* q) {
     if (q->op == OP_LINK_TIMEOUT) {   /* cancel the request it guards, then report -ETIME */
-        struct iou_req* t = q->lt_target; q->lt_target = NULL;
+        struct iou_req* t = q->lt_target; q->lt_target = NULL; q->state = RQ_ISSUING;   /* completing that one may sleep: this one is ours */
         if (t) {
             t->lt = NULL;
             if (t->state == RQ_RUNNING || t->state == RQ_ISSUING) { t->cancelled = true; if (t->worker) task_io_worker_zap(t->worker); }   /* a thread is running it: that one completes it (settle) */
-            else { poll_disarm(t); req_unlink_wq(t); complete(t, -125, 0, true); }
+            else if (at_rest(t)) { poll_disarm(t); req_unlink_wq(t); complete(t, -125, 0, true); }
         }
         complete(q, -62, 0, false); return;   /* (not a failure: CQE_SKIP_SUCCESS hides it, io_req_task_link_timeout) */
     }
@@ -669,7 +735,7 @@ static void timeout_fire(struct iou_req* q) {
 /* ---- io-wq workers and the poller ---- */
 static struct iou_wq* wq_get(struct iou_ring* r, uint32_t pid) {
     for (struct iou_wq* w = r->wqs; w; w = w->next) if (w->pid == pid) return w;
-    struct iou_wq* w = kalloc(sizeof(*w)); if (!w) return NULL;
+    struct iou_wq* w = ring_alloc(r, sizeof(*w)); if (!w) return NULL;
     w->ring = r; w->pid = pid; w->next = r->wqs; r->wqs = w; return w;
 }
 static void worker_main(void* argument);
@@ -695,7 +761,7 @@ static void req_unlink_wq(struct iou_req* q) {
  * worker it takes a copy of the submitter's credentials (user, capabilities, Landlock domain) along, because from then
  * on any thread may run it. */
 static int keep_creds(struct iou_req* q) {
-    int error = 0; if (!q->creds) q->creds = credentials_clone(credentials_current(), false, &error);
+    int error = 0; if (!q->creds) q->creds = creds_copy(q->ring, credentials_current(), &error);
     return q->creds ? 0 : error;
 }
 /* The submitter's context: an io-wq worker of its process runs `q` (blocking class, IOSQE_ASYNC, or a request
@@ -815,26 +881,32 @@ static int64_t do_call(struct iou_req* q, bool nowait, uint64_t addr, uint32_t l
     return -22;
 }
 /* Run the request's call once: nowait = O_NONBLOCK for a pollable file (a -EAGAIN then arms a poll). */
-static int64_t run(struct iou_req* q, bool nowait) {
+static int64_t attempt(struct iou_req* q, bool nowait) {
     uint64_t addr = q->sqe.addr; uint32_t len = q->sqe.len;
     if ((q->sflags & SQE_BUFFER_SELECT) && (op_info[q->op] & F_BUFSEL)) {
         if (q->op == OP_READV) {   /* one iovec: its length caps the buffer */
             uint64_t v[2]; if (q->sqe.len != 1 || copy_from_user(v, (const void*)q->sqe.addr, 16)) return q->sqe.len != 1 ? -22 : -14;
             len = (uint32_t)(v[1] > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : v[1]);
         }
-        int e = buf_select(q, &addr, &len); if (e) return e;
+        if (q->sel) { if (!len || len > q->blen) len = q->blen; addr = q->baddr; }   /* MSG_WAITALL goes on in the buffer it has */
+        else { int e = buf_select(q, &addr, &len); if (e) return e; }
     }
     if ((q->op == OP_RECV || q->op == OP_SEND) && q->done) { addr += q->done; len -= (uint32_t)q->done; }
     bool toggle = nowait && stream(q->file); uint64_t saved = 0;
     if (toggle) saved = fd_flags_exchange(q->file, fd_status_flags(q->file) | 0x800);
-    int slot = override_set(q->file, q->file2);
+    struct open_file **files = task_fixed_files(), *before[2] = {files[0], files[1]};
+    files[0] = q->file; files[1] = q->file2;
     struct credentials *own = q->creds, *caller = NULL;   /* lent to this thread for the call: no copy that could fail */
     if (own) { q->creds = NULL; caller = task_credentials_exchange(own); }
-    int64_t res = slot < 0 ? -23 : do_call(q, nowait, addr, len);
+    int64_t res = do_call(q, nowait, addr, len);
     if (own) q->creds = task_credentials_exchange(caller);
-    override_clear(slot);
+    files[0] = before[0]; files[1] = before[1];
     if (toggle) fd_flags_exchange(q->file, (fd_status_flags(q->file) & ~0x800ULL) | (saved & 0x800));
-    if (q->sel && res < 0) buf_recycle(q);
+    if (q->sel && res < 0 && !q->done) buf_recycle(q);
+    return res;
+}
+static int64_t run(struct iou_req* q, bool nowait) {
+    int64_t res; do res = attempt(q, nowait); while (page_waited(res));   /* (its own look at an iovec or a buffer ring) */
     return res;
 }
 /* Linux: a read/write that moved fewer bytes than asked fails its link (REQ_F_FAIL). */
@@ -851,7 +923,8 @@ static bool waitall(struct iou_req* q) { return (q->op == OP_RECV || q->op == OP
 /* The outcome of one attempt: complete, post a multishot CQE and continue, or wait (poll). Returns true while the
  * request still exists. */
 static bool settle(struct iou_req* q, int64_t res, bool nowait) {
-    if (q->cancelled && (res == -11 || res == -4)) res = -125;   /* cancelled while it ran (cancel_one, timeout_fire): it does not wait again */
+    bool over = q->cancelled || q->ring->dead;   /* cancelled while it ran (cancel_one, timeout_fire, a closed ring): it does not wait again */
+    if (over && (res == -11 || res == -4)) res = -125;
     uint32_t direction = op_info[q->op] & F_IN ? 1 : 4;
     bool nonblock_file = q->file && (fd_status_flags(q->file) & 0x800) && !fd_nowait_capable(q->file);
     bool msg_op = q->op == OP_RECV || q->op == OP_SEND || q->op == OP_RECVMSG || q->op == OP_SENDMSG || q->op == OP_SEND_ZC || q->op == OP_SENDMSG_ZC;
@@ -864,25 +937,26 @@ static bool settle(struct iou_req* q, int64_t res, bool nowait) {
             return true;
         }
     }
-    if (q->multishot && res >= 0 && !(res == 0 && (q->op == OP_RECV || q->op == OP_READ_MULTISHOT)) && !q->cancelled && !keep_creds(q)) {
+    if (q->multishot && res >= 0 && !(res == 0 && (q->op == OP_RECV || q->op == OP_READ_MULTISHOT)) && !over && !keep_creds(q)) {
         if (!mshot_post(q, (int32_t)res, 0)) return false;
         poll_hook_arm(q, direction); kick(q);   /* retry at once, until -EAGAIN */
         if (task_pid() == q->pid) need_poller(q->ring);
         return true;
     }
-    if (waitall(q) && res > 0 && q->done + (uint64_t)res < q->sqe.len && !q->multishot && !q->cancelled && !keep_creds(q)) {
+    uint64_t want = q->sel && q->blen < q->sqe.len ? q->blen : q->sqe.len;
+    if (waitall(q) && res > 0 && q->done + (uint64_t)res < want && !q->multishot && !over && !keep_creds(q)) {
         q->done += (uint64_t)res; poll_arm(q, direction); if (task_pid() == q->pid) need_poller(q->ring); return true;
     }
     if (waitall(q) && res >= 0) res += (int64_t)q->done;
     else if (waitall(q) && q->done) res = (int64_t)q->done;
-    bool failed = short_transfer(q, res) || (waitall(q) && (uint64_t)res < q->sqe.len);
+    bool failed = short_transfer(q, res) || (waitall(q) && (uint64_t)res < want);
     if (q->op == OP_SEND_ZC || q->op == OP_SENDMSG_ZC) {   /* copied, so the buffer is free at once: the notification follows */
         struct iou_ring* r = q->ring; uint64_t ud = q->sqe.user_data;
         complete(q, (int32_t)res, CQE_F_MORE, failed); post(r, ud, 0, CQE_F_NOTIF, false); return false;
     }
     complete(q, (int32_t)(res < -4095 ? -22 : res), 0, failed); return false;
 }
-static int64_t cancel_matching(struct iou_ring* r, const struct sqe* s, uint32_t flags, uint64_t user_data, struct iou_req* self);
+static int64_t cancel_call(struct iou_ring* r, const struct sqe* s, uint32_t flags, uint64_t user_data, struct iou_req* self);
 static int64_t msg_ring(struct iou_req* q, const struct sqe* s, struct open_file* target);
 static int64_t poll_remove(struct iou_ring* r, const struct sqe* s);
 static int64_t timeout_remove(struct iou_ring* r, const struct sqe* s);
@@ -890,7 +964,7 @@ static int64_t timeout_remove(struct iou_ring* r, const struct sqe* s);
 static int inline_op(struct iou_req* q, int64_t* res) {
     struct iou_ring* r = q->ring; struct sqe* s = &q->sqe;
     switch (q->op) {
-    case OP_ASYNC_CANCEL: *res = cancel_matching(r, s, s->op_flags, s->addr, q); return 1;
+    case OP_ASYNC_CANCEL: *res = cancel_call(r, s, s->op_flags, s->addr, q); return 1;
     case OP_POLL_REMOVE: *res = poll_remove(r, s); return 1;
     case OP_TIMEOUT_REMOVE: *res = timeout_remove(r, s); return 1;
     case OP_PROVIDE_BUFFERS: case OP_REMOVE_BUFFERS: *res = provide_buffers(r, s, q->op == OP_REMOVE_BUFFERS); return 1;
@@ -901,7 +975,7 @@ static int inline_op(struct iou_req* q, int64_t* res) {
             uint32_t slot = s->file_index - 1;
             *res = !r->files ? -6 : slot >= r->nfiles ? -22 : !r->files[slot] ? -9 : (file_slot_set(r, slot, NULL, 0), 0); return 1;
         } else {
-            struct open_file* f = fd_lookup((uint64_t)(int64_t)s->fd);
+            struct open_file* f = fd_peek((uint64_t)(int64_t)s->fd);
             *res = !f || is_ring(f) ? -9 : sys(3, (uint64_t)(int64_t)s->fd, 0, 0, 0, 0, 0); return 1;
         }
     case OP_FIXED_FD_INSTALL: {
@@ -913,8 +987,9 @@ static int inline_op(struct iou_req* q, int64_t* res) {
 /* Run a request in its submitter's process: ring-only ops, polls and timeouts, else the call (inline, or an io-wq
  * worker for the blocking class / IOSQE_ASYNC). */
 static void execute(struct iou_req* q) {
-    int64_t res; struct iou_ring* r = q->ring;
-    if (inline_op(q, &res)) { complete(q, (int32_t)res, 0, res < 0); return; }
+    int64_t res = 0; struct iou_ring* r = q->ring;
+    int handled; do handled = inline_op(q, &res); while (handled && page_waited(res));
+    if (handled) { complete(q, (int32_t)res, 0, res < 0); return; }
     if (q->op == OP_POLL_ADD) {
         uint32_t ready = fd_ready(q->file) & poll_mask(q);
         if (ready && !q->multishot) { complete(q, (int32_t)ready, 0, false); return; }
@@ -1056,7 +1131,7 @@ static int prep_files(struct iou_req* q) {
         struct open_file* f;
         if (q->sflags & SQE_FIXED_FILE) {
             if (!r->files || (uint32_t)s->fd >= r->nfiles || !(f = r->files[(uint32_t)s->fd])) return -9;
-        } else if (q->op == OP_FIXED_FD_INSTALL || !(f = fd_lookup((uint64_t)(int64_t)s->fd))) return -9;
+        } else if (q->op == OP_FIXED_FD_INSTALL || !(f = fd_peek((uint64_t)(int64_t)s->fd))) return -9;   /* (pinned below; a closed descriptor's file goes with the request, not with io_uring_enter) */
         fd_pin(f); q->file = f;
     }
     if ((q->op == OP_SPLICE || q->op == OP_TEE) && (s->op_flags & 0x80000000u)) {   /* SPLICE_F_FD_IN_FIXED */
@@ -1069,7 +1144,7 @@ static int prep_files(struct iou_req* q) {
 }
 static void issue(struct iou_req* q) {
     struct iou_ring* r = q->ring;
-    if (r->dead) { cancel_chain(q); return; }
+    if (r->dead || q->cancelled) { cancel_chain(q); return; }   /* (its process exited while it was on the ready list) */
     if (q->link && q->link->op == OP_LINK_TIMEOUT) {   /* pair it with its linked timeout */
         struct iou_req* lt = q->link; q->link = lt->link; lt->link = NULL;
         lt->deadline = deadline_for(lt->interval, lt->tflags);
@@ -1083,17 +1158,17 @@ static void issue(struct iou_req* q) {
     execute(q);
 }
 /* IOSQE_IO_DRAIN: start only when everything submitted before has completed; later requests queue behind it. */
+static struct iou_req* defer_pop(struct iou_ring* r);
 static void drain_check(struct iou_ring* r) {
     while (r->defer) {
         struct iou_req* q = r->defer;
         if ((q->sflags & SQE_IO_DRAIN) && r->inflight) return;
-        r->defer = q->qnext; if (!r->defer) r->defer_tail = NULL;
-        q->qnext = NULL; issue_later(q);
+        issue_later(defer_pop(r));
     }
 }
 static void queue_chain(struct iou_req* q) {
     struct iou_ring* r = q->ring;
-    if (r->defer || ((q->sflags & SQE_IO_DRAIN) && r->inflight)) {
+    if (!r->dead && (r->defer || ((q->sflags & SQE_IO_DRAIN) && r->inflight))) {
         int e = keep_creds(q); if (e) { complete(q, e, 0, true); return; }
         q->state = RQ_DEFER; q->qnext = NULL;
         if (r->defer_tail) r->defer_tail->qnext = q; else r->defer = q;
@@ -1114,35 +1189,36 @@ static bool cancel_one(struct iou_req* q) {   /* true: cancelled now; false: run
     }
     complete(q, -125, 0, true); return true;
 }
-static bool cancel_match(struct iou_ring* r, const struct sqe* s, uint32_t flags, uint64_t user_data, struct iou_req* q) {
+/* IORING_ASYNC_CANCEL_FD: the file is looked up once and kept, because cancelling may sleep. */
+static int cancel_file(struct iou_ring* r, const struct sqe* s, uint32_t flags, struct open_file** file) {
+    *file = NULL; if (!(flags & CANCEL_FD)) return 0;
+    if (!(flags & CANCEL_FD_FIXED)) *file = fd_peek((uint64_t)(int64_t)s->fd);
+    else if (r->files && (uint32_t)s->fd < r->nfiles) *file = r->files[(uint32_t)s->fd];
+    if (!*file) return -9;
+    fd_pin(*file); return 0;
+}
+static bool cancel_match(const struct sqe* s, uint32_t flags, uint64_t user_data, const struct open_file* file, const struct iou_req* q) {
     if (flags & CANCEL_ANY) return true;
-    if (flags & CANCEL_FD) {
-        struct open_file* f = flags & CANCEL_FD_FIXED ? (r->files && (uint32_t)s->fd < r->nfiles ? r->files[(uint32_t)s->fd] : NULL)
-                                                      : fd_lookup((uint64_t)(int64_t)s->fd);
-        if (!f || q->file != f) return false;
-    }
+    if ((flags & CANCEL_FD) && q->file != file) return false;
     if ((flags & CANCEL_OP) && q->op != s->len) return false;
     if ((!(flags & (CANCEL_FD | CANCEL_OP | CANCEL_ANY)) || (flags & CANCEL_USERDATA)) && q->sqe.user_data != user_data) return false;
     return true;
 }
-static int64_t cancel_matching(struct iou_ring* r, const struct sqe* s, uint32_t flags, uint64_t user_data, struct iou_req* self) {
+static int64_t cancel_matching(struct iou_ring* r, const struct sqe* s, uint32_t flags, uint64_t user_data, const struct open_file* file, struct iou_req* self) {
     int64_t found = 0; bool running = false;
-    struct iou_req* from = r->reqs;
-    for (;;) {
-        struct iou_req* hit = NULL;
-        for (struct iou_req* q = from; q; q = q->next) {
-            if (q == self || q->state == RQ_LINKWAIT || q->state == RQ_ISSUING || (q->cancelled && q->state == RQ_RUNNING)) continue;
-            if (cancel_match(r, s, flags, user_data, q)) { hit = q; break; }
-        }
-        if (!hit) break;
-        struct iou_req* next = hit->next; uint64_t gen = r->gen;
-        if (cancel_one(hit)) found++; else running = true;
-        from = r->gen == gen || r->gen == gen + 1 ? next : r->reqs;   /* resume after it unless others went too */
-        if (!(flags & (CANCEL_ALL | CANCEL_ANY))) return running ? -114 : 0;
-        if (flags & CANCEL_ANY && !(flags & CANCEL_ALL)) return running ? -114 : 0;
+    for (struct iou_req* q = walk_first(r); q; q = walk_next(q)) {
+        if (q == self || !at_rest(q) || (q->cancelled && q->state == RQ_RUNNING) || !cancel_match(s, flags, user_data, file, q)) continue;
+        if (cancel_one(q)) found++; else running = true;
+        if (!(flags & CANCEL_ALL)) { walk_end(q); return running ? -114 : 0; }   /* the first one */
     }
     if (flags & (CANCEL_ALL | CANCEL_ANY)) return found ? found : running ? -114 : -2;
     return running ? -114 : -2;
+}
+static int64_t cancel_call(struct iou_ring* r, const struct sqe* s, uint32_t flags, uint64_t user_data, struct iou_req* self) {
+    struct open_file* file; int e = cancel_file(r, s, flags, &file); if (e) return e;
+    int64_t result = cancel_matching(r, s, flags, user_data, file, self);
+    if (file) fd_unpin(file);
+    return result;
 }
 static int64_t poll_remove(struct iou_ring* r, const struct sqe* s) {
     uint32_t flags = s->len;
@@ -1158,12 +1234,12 @@ static int64_t poll_remove(struct iou_ring* r, const struct sqe* s) {
     return -2;
 }
 static int64_t timeout_remove(struct iou_ring* r, const struct sqe* s) {
-    uint32_t flags = s->op_flags;
+    uint32_t flags = s->op_flags; uint64_t value = 0;
+    if (flags & (T_UPDATE | T_LINK_UPDATE)) { int e = timespec_ns(s->off, &value); if (e) return e; }
     for (struct iou_req* q = r->reqs; q; q = q->next) {
         if (q->state != RQ_TIMEOUT || q->sqe.user_data != s->addr) continue;
         if ((q->op == OP_LINK_TIMEOUT) != ((flags & T_LINK_UPDATE) != 0) && (flags & (T_UPDATE | T_LINK_UPDATE))) continue;
         if (!(flags & (T_UPDATE | T_LINK_UPDATE))) { if (q->op == OP_LINK_TIMEOUT) continue; cancel_one(q); return 0; }
-        uint64_t value; int e = timespec_ns(s->off, &value); if (e) return e;
         q->tflags = (q->tflags & ~(T_ABS | T_BOOTTIME | T_REALTIME)) | (flags & (T_ABS | T_BOOTTIME | T_REALTIME));
         q->interval = value; q->deadline = deadline_for(value, q->tflags); timeout_armed(r, q->deadline); task_wake_channel(r); return 0;
     }
@@ -1195,34 +1271,27 @@ static int64_t msg_ring(struct iou_req* q, const struct sqe* s, struct open_file
 
 /* ---- the pump: armed polls and due timeouts of the caller's process ---- */
 static void timeouts_by_count(struct iou_ring* r) {
-    if (!r->timeouts_by_count) return;
-    for (bool again = true; again;) {
-        again = false;
-        for (struct iou_req* q = r->reqs; q; q = q->next)
-            if (q->state == RQ_TIMEOUT && q->target && r->cq_events >= q->target) { complete(q, 0, 0, false); again = true; break; }
+    for (uint64_t seen = ~r->cq_events; r->timeouts_by_count && seen != r->cq_events;) {   /* again when a chain went on and completed more */
+        seen = r->cq_events;
+        for (struct iou_req* q = walk_first(r); q; q = walk_next(q))
+            if (q->state == RQ_TIMEOUT && q->target && r->cq_events >= q->target) complete(q, 0, 0, false);
     }
 }
 /* Due timeouts fire (whichever process armed them: a timeout only posts CQEs and cancels); r->next_timeout becomes
  * the earliest one left. */
 static void expire_timeouts(struct iou_ring* r, uint64_t now) {
-    uint64_t earliest = ~0ULL; r->next_timeout = ~0ULL;   /* timeouts armed meanwhile (a fired one's hard-linked next) lower it */
-    for (struct iou_req* q = r->reqs; q;) {
-        if (q->state == RQ_TIMEOUT && q->deadline) {
-            if (now >= q->deadline) {
-                uint64_t gen = r->gen; struct iou_req* next = q->next;
-                timeout_fire(q);
-                if (r->gen != gen + 1 && r->gen != gen) { q = r->reqs; earliest = ~0ULL; continue; }   /* more than it went */
-                if (r->gen == gen && q->state == RQ_TIMEOUT && q->deadline && q->deadline < earliest) earliest = q->deadline;   /* multishot */
-                q = next; continue;
-            }
-            if (q->deadline < earliest) earliest = q->deadline;
-        }
-        q = q->next;
+    uint64_t earliest = ~0ULL, yields = task_yields(); r->next_timeout = ~0ULL;   /* timeouts armed meanwhile (a fired one's hard-linked next, a multishot one) lower it */
+    for (struct iou_req* q = walk_first(r); q; q = walk_next(q)) {
+        if (q->state != RQ_TIMEOUT || !q->deadline) continue;
+        if (now >= q->deadline) timeout_fire(q); else if (q->deadline < earliest) earliest = q->deadline;
     }
     if (earliest < r->next_timeout) r->next_timeout = earliest;
+    if (task_yields() != yields) task_wake_channel(r);   /* it slept (a file was closed): others began to wait without a deadline */
 }
 static void pump(struct iou_ring* r) {
     uint32_t pid = task_pid();
+    for (struct iou_wq* w = r->wqs; w; w = w->next)   /* cancelling a request ended the last worker of a queue (task_io_worker_zap) */
+        if (w->pid == pid) { if (w->head && !w->head->deferred && !w->blockers && !task_exiting()) spawn(w, false); break; }
     timeouts_by_count(r);
     uint64_t now = now_ns();
     if (now >= r->next_timeout) expire_timeouts(r, now);
@@ -1258,8 +1327,9 @@ static void pump(struct iou_ring* r) {
 static void worker_main(void* argument) {
     struct iou_wq* w = (void*)((uintptr_t)argument & ~(uintptr_t)1); bool poller = (uintptr_t)argument & 1;
     struct iou_ring* r = w->ring; uint64_t idle_since = now_ns();
+    task_set_in_call(true);   /* as a system call's handler: its user accesses keep the big lock (page_waited), what it looks up stays */
     while (!task_exiting() && !r->dead) {
-        pump(r);
+        fd_call_end(0); pump(r); if (r->dead) break;
         struct iou_req* q = w->head;
         while (q && poller && !q->deferred) q = q->qnext;
         if (q) {
@@ -1289,6 +1359,7 @@ static void worker_main(void* argument) {
         if (!poller) w->idle--;
     }
     if (poller) w->poller = false; else w->blockers--;
+    if (w->head) task_wake_channel(r);   /* (see pump) */
     ring_put(r);
 }
 static void sq_thread_main(void* argument);
@@ -1296,37 +1367,41 @@ static uint32_t submit(struct iou_ring* r, uint32_t want, int* error);
 
 /* ---- ring lifetime ---- */
 static void ring_cancel_all(struct iou_ring* r, uint32_t pid) {
-    for (bool again = true; again;) {
+    for (bool again = true; again;) {   /* until nothing waits any more: a hard link goes on when the one before it is cancelled */
         again = false;
-        for (struct iou_req* q = r->reqs; q;) {
-            if ((pid && q->pid != pid) || q->state == RQ_LINKWAIT || q->state == RQ_ISSUING || (q->state == RQ_RUNNING && q->cancelled) ||
-                (q->state == RQ_TIMEOUT && q->op == OP_LINK_TIMEOUT && q->lt_target)) { q = q->next; continue; }   /* (a link timeout goes with its target) */
-            struct iou_req* next = q->next; uint64_t gen = r->gen;
-            if (!cancel_one(q)) { q = next; continue; }
-            if (r->gen != gen + 1) { again = true; break; }   /* more than it went: from the head again */
-            q = next;
+        for (struct iou_req* q = walk_first(r); q; q = walk_next(q)) {
+            if (pid && q->pid != pid) continue;
+            if (q->state == RQ_ISSUING) q->cancelled = true;   /* its thread does not let it wait again (settle) */
+            if (!at_rest(q) || (q->state == RQ_RUNNING && q->cancelled) ||
+                (q->state == RQ_TIMEOUT && q->op == OP_LINK_TIMEOUT && q->lt_target)) continue;   /* (a link timeout goes with its target) */
+            if (cancel_one(q)) again = true;
         }
     }
 }
+/* The last reference. Closing the ring's files may sleep: first nobody finds the ring any more (iouring_task_exit walks the list). */
 static void ring_put(struct iou_ring* r) {
     if (--r->refs) return;
-    while (r->ovf) { struct ovf* o = r->ovf; r->ovf = o->next; kfree(o, sizeof(*o)); }
+    r->dead = true;
+    for (struct iou_ring** link = &rings; *link; link = &(*link)->next_ring) if (*link == r) { *link = r->next_ring; break; }
+    struct open_file* evfd = r->evfd; r->evfd = NULL; if (evfd) fd_unpin(evfd);
     if (r->files) files_free(r);
     bufs_free(r);
-    while (r->groups) { struct buf_group* g = r->groups; r->groups = g->next; group_free(g); }
-    if (r->evfd) fd_unpin(r->evfd);
-    for (uint32_t i = 0; i < r->npers; i++) if (r->pers[i]) credentials_destroy(r->pers[i]);
-    if (r->pers) kfree(r->pers, (uint64_t)r->npers * 8);
-    while (r->wqs) { struct iou_wq* w = r->wqs; r->wqs = w->next; kfree(w, sizeof(*w)); }
-    for (struct iou_ring** link = &rings; *link; link = &(*link)->next_ring) if (*link == r) { *link = r->next_ring; break; }
+    while (r->groups) group_drop(r, r->groups);
+    for (uint32_t i = 0; i < r->npers; i++) if (r->pers[i]) creds_free(r, r->pers[i]);
+    ring_free(r, r->pers, (uint64_t)r->npers * 8);
+    while (r->wqs) { struct iou_wq* w = r->wqs; r->wqs = w->next; ring_free(r, w, sizeof(*w)); }
+    while (r->ovf) { struct ovf* o = r->ovf; r->ovf = o->next; ring_free(r, o, sizeof(*o)); }
     region_free(r->rmem, r->rpage, r->rpages); region_free(r->smem, r->spage, r->spages);
-    kfree(r, sizeof(*r));
+    ring_uncharge(r, r->charged); kfree(r, sizeof(*r));
+}
+static struct iou_req* defer_pop(struct iou_ring* r) {
+    struct iou_req* q = r->defer; r->defer = q->qnext; if (!r->defer) r->defer_tail = NULL;
+    q->qnext = NULL; return q;
 }
 static void ring_release(void* object) {
     struct iou_ring* r = object;
     r->dead = true; ring_get(r);
-    while (r->defer) { struct iou_req* q = r->defer; r->defer = q->qnext; q->qnext = NULL; cancel_chain(q); }
-    r->defer_tail = NULL;
+    while (r->defer) cancel_chain(defer_pop(r));
     ring_cancel_all(r, 0);
     if (r->sq_tid) task_io_worker_zap(r->sq_tid);
     task_wake_channel(r); event_source_changed(r, 0);
@@ -1345,11 +1420,12 @@ static int64_t ring_io(void* object, const struct iovec64* v, unsigned count, ui
 }
 static int ring_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) { (void)object; (void)command; (void)argument; (void)flags; return -25; }
 static void ring_stat(void* object, struct linux_stat* stat) {
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
+    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = ((struct iou_ring*)object)->id; stat->nlink = 1; stat->mode = 0600;
     stat->uid = credentials_visible_id(credentials_kernel_id(credentials_current(), false, 1), false);
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }
 static const struct object_operations ring_operations = {ring_io, ring_ioctl, ring_ready, ring_source, ring_release, ring_stat};
+bool iouring_descriptor(struct open_file* description) { return is_ring(description); }   /* ipc.c: SCM_RIGHTS refuses it */
 struct memory_file* iouring_mapping(struct open_file* description, uint64_t* offset, uint64_t length) {
     struct iou_ring* r = fd_object(description, &ring_operations); if (!r || r->dead) return NULL;
     uint64_t at = *offset;
@@ -1365,22 +1441,23 @@ struct memory_file* iouring_mapping(struct open_file* description, uint64_t* off
 /* ---- submission ---- */
 static uint32_t sq_pending(struct iou_ring* r) { uint32_t n = ld(r, R_SQ_TAIL) - r->sq_head; return n > r->sq_entries ? r->sq_entries : n; }
 static uint32_t submit(struct iou_ring* r, uint32_t want, int* error) {
-    uint32_t n = sq_pending(r); if (want < n) n = want;
-    struct iou_req *head = NULL, *tail = NULL; uint32_t done = 0; *error = 0;
-    submitting++;
-    while (done < n) {
+    uint32_t n = sq_pending(r); if (want < n) n = want;   /* what the program adds from now on waits for the next call */
+    struct iou_req *head = NULL, *tail = NULL; uint32_t done = 0, before = r->submitter; *error = 0;
+    r->submitter = task_tid();
+    while (done < n && !r->dead && sq_pending(r)) {   /* a request may sleep, and another thread submit the rest meanwhile */
         uint32_t index = r->setup & SETUP_NO_SQARRAY ? r->sq_head & (r->sq_entries - 1) : ld(r, r->array_off + (uint64_t)(r->sq_head & (r->sq_entries - 1)) * 4);
         r->sq_head++;
         if (index >= r->sq_entries) { __atomic_fetch_add(rp32(r, R_SQ_DROPPED), 1, __ATOMIC_SEQ_CST); break; }
-        struct iou_req* q = kalloc(sizeof(*q));
+        if (r->live == r->room && ring_charge(r, REQ_STEP * sizeof(struct iou_req))) r->room += REQ_STEP;
+        struct iou_req* q = r->live < r->room ? kalloc(sizeof(*q)) : NULL;
         if (!q) { r->sq_head--; if (!done) *error = -11; break; }
         uint64_t off = (uint64_t)index * r->sqe_size;
         memcpy(&q->sqe, (uint8_t*)r->spage[off >> 12] + (off & 4095), sizeof(struct sqe));
         q->ring = r; ring_get(r); q->pid = task_pid(); q->op = q->sqe.opcode; q->sflags = q->sqe.flags;
         q->next = r->reqs; if (r->reqs) r->reqs->prev = q;
-        r->reqs = q; r->live++; r->gen++; done++;
-        int bad = prep_check(q);
-        if (!bad && q->sqe.personality) q->creds = credentials_clone(r->pers[q->sqe.personality - 1], false, &bad);
+        r->reqs = q; r->live++; done++;
+        int bad; do bad = prep_check(q); while (page_waited(bad));
+        if (!bad && q->sqe.personality) q->creds = creds_copy(r, r->pers[q->sqe.personality - 1], &bad);
         else if (!bad && head && q->op != OP_LINK_TIMEOUT) bad = keep_creds(q);   /* the rest of a chain: whoever completes the one before issues it */
         if (bad) {   /* fails at once, with the chain it belongs to; submission stops (IORING_SETUP_SUBMIT_ALL: goes on) */
             if (head) { post(r, q->sqe.user_data, bad, 0, false); req_free(q); struct iou_req* h = head; head = tail = NULL; cancel_chain(h); }
@@ -1395,7 +1472,7 @@ static uint32_t submit(struct iou_ring* r, uint32_t want, int* error) {
     if (head) queue_chain(head);   /* a chain left open by the last SQE is submitted as is */
     issue_ready(r);
     st(r, R_SQ_HEAD, r->sq_head);
-    submitting--;
+    r->submitter = before;
     if (done) task_wake_channel(r);
     return done;
 }
@@ -1406,6 +1483,7 @@ struct params {
     uint32_t sq_off[8]; uint64_t sq_user; uint32_t cq_off[8]; uint64_t cq_user;
 };
 _Static_assert(sizeof(struct params) == 120, "io_uring_params ABI");
+static uint32_t ring_ids;
 static uint32_t pow2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
 static int64_t setup_call(uint32_t entries, uint64_t address) {
     struct params p;
@@ -1421,7 +1499,7 @@ static int64_t setup_call(uint32_t entries, uint64_t address) {
     if ((p.flags & SETUP_SQPOLL) && (p.flags & (SETUP_COOP_TASKRUN | SETUP_TASKRUN_FLAG | SETUP_DEFER_TASKRUN))) return -22;
     if ((p.flags & SETUP_SQ_AFF) && !(p.flags & SETUP_SQPOLL)) return -22;
     if ((p.flags & SETUP_SQ_AFF) && p.sq_thread_cpu >= cpu_count) return -22;
-    if (p.flags & SETUP_ATTACH_WQ) { struct open_file* f = fd_lookup(p.wq_fd); if (!f) return -9; if (!is_ring(f)) return -22; }
+    if (p.flags & SETUP_ATTACH_WQ) { struct open_file* f = fd_peek(p.wq_fd); if (!f) return -9; if (!is_ring(f)) return -22; }
     if (!entries) return -22;
     if (entries > 32768) { if (!(p.flags & SETUP_CLAMP)) return -22; entries = 32768; }
     uint32_t sq = pow2(entries), cq = 2 * sq;
@@ -1431,13 +1509,14 @@ static int64_t setup_call(uint32_t entries, uint64_t address) {
         cq = pow2(p.cq_entries); if (cq < sq) return -22;
     }
     struct iou_ring* r = kalloc(sizeof(*r)); if (!r) return -12;
-    r->refs = 1; r->setup = p.flags; r->sq_entries = sq; r->cq_entries = cq; r->next_timeout = ~0ULL;
+    r->refs = 1; r->setup = p.flags; r->sq_entries = sq; r->cq_entries = cq; r->next_timeout = ~0ULL; r->id = ++ring_ids; r->uid = task_kernel_uid();
     r->cqe_size = p.flags & SETUP_CQE32 ? 32 : 16; r->sqe_size = p.flags & SETUP_SQE128 ? 128 : 64;
     r->array_off = R_CQES + cq * r->cqe_size;
     uint64_t ring_bytes = r->array_off + (p.flags & SETUP_NO_SQARRAY ? 0 : (uint64_t)sq * 4);
+    if (!ring_charge(r, sizeof(*r) + PAGES_OF(ring_bytes) + PAGES_OF((uint64_t)sq * r->sqe_size))) { kfree(r, sizeof(*r)); return -12; }
     r->rmem = region_alloc(ring_bytes, &r->rpage, &r->rpages);
     r->smem = r->rmem ? region_alloc((uint64_t)sq * r->sqe_size, &r->spage, &r->spages) : NULL;
-    if (!r->smem) { region_free(r->rmem, r->rpage, r->rpages); kfree(r, sizeof(*r)); return -12; }
+    if (!r->smem) { region_free(r->rmem, r->rpage, r->rpages); ring_uncharge(r, r->charged); kfree(r, sizeof(*r)); return -12; }
     *rp32(r, R_SQ_MASK) = sq - 1; *rp32(r, R_CQ_MASK) = cq - 1; *rp32(r, R_SQ_ENTRIES) = sq; *rp32(r, R_CQ_ENTRIES) = cq;
     r->owner = task_pid(); r->disabled = (p.flags & SETUP_R_DISABLED) != 0;
     if ((p.flags & SETUP_SINGLE_ISSUER) && !r->disabled) r->issuer = task_tid();
@@ -1459,8 +1538,9 @@ static int64_t setup_call(uint32_t entries, uint64_t address) {
 }
 static void sq_thread_main(void* argument) {
     struct iou_ring* r = argument; uint64_t last = now_ns();
-    r->sq_tid = task_tid();
+    r->sq_tid = task_tid(); task_set_in_call(true);   /* as worker_main */
     while (!task_exiting() && !r->dead) {
+        fd_call_end(0);
         if (sq_pending(r) && !r->disabled) { int e; submit(r, ~0u, &e); last = now_ns(); task_sched_yield(); continue; }
         pump(r);
         if (now_ns() - last >= (uint64_t)r->sq_idle_ms * 1000000ULL) {
@@ -1487,8 +1567,8 @@ static struct regrings* regrings_of(uint32_t tid, bool create) {
 static struct iou_ring* ring_lookup(uint64_t fd, bool registered, struct open_file** file) {
     struct open_file* f;
     if (registered) { struct regrings* g = regrings_of(task_tid(), false); f = g && fd < MAX_RING_FDS ? g->f[fd] : NULL; }
-    else f = fd_lookup(fd);
-    if (file) *file = f;
+    else f = fd_peek(fd);
+    if (file) *file = f;   /* (the callers pin it) */
     return f ? fd_object(f, &ring_operations) : NULL;
 }
 /* process.c: a thread exits (its registered ring fds go) or, last_user, the process's requests are cancelled
@@ -1507,18 +1587,12 @@ static void task_cancel(uint32_t tid, uint32_t pid, bool last_user, bool all) {
         kfree(g, sizeof(*g)); break;
     }
     if (!last_user) return;
-    static uint64_t epoch; epoch++;
-    for (struct iou_ring* r = rings; r;) {
-        if (r->exit_epoch == epoch) { r = r->next_ring; continue; }
-        r->exit_epoch = epoch; ring_get(r);
+    struct iou_ring* r = rings; if (r) ring_get(r);
+    while (r) {   /* cancelling may sleep: a reference keeps this ring, and with it its place in the list */
         if (!all) for (struct iou_req* q = r->reqs; q; q = q->next) if (q->pid == pid && exit_keeps(q)) q->pid = 0;   /* orphaned: any pump */
-        ring_cancel_all(r, pid);
-        for (struct iou_wq* w = r->wqs; w; w = w->next) if (w->pid == pid) {
-            while (w->head) { struct iou_req* q = w->head; w->head = q->qnext; q->qnext = NULL; q->state = RQ_ISSUING; complete(q, -125, 0, true); }
-            w->tail = NULL;
-        }
-        task_wake_channel(r); ring_put(r);
-        r = rings;   /* the list may have changed: restart (visited rings carry this epoch) */
+        ring_cancel_all(r, pid); task_wake_channel(r);
+        struct iou_ring* next = r->next_ring; if (next) ring_get(next);
+        ring_put(r); r = next;
     }
 }
 
@@ -1601,8 +1675,7 @@ static int64_t pbuf_register(struct iou_ring* r, uint64_t address, uint32_t nr, 
         if (reg.flags || reg.ring_addr || reg.ring_entries) return -22;
         if (!g) return -2;
         if (!g->ring) return -22;
-        for (struct buf_group** link = &r->groups; *link; link = &(*link)->next) if (*link == g) { *link = g->next; break; }
-        group_free(g); return 0;
+        group_drop(r, g); return 0;
     }
     if (reg.flags & ~1u) return -22;   /* IOU_PBUF_RING_MMAP (IOU_PBUF_RING_INC: not supported) */
     if (!reg.ring_entries || reg.ring_entries > 32768 || (reg.ring_entries & (reg.ring_entries - 1))) return -22;
@@ -1611,12 +1684,14 @@ static int64_t pbuf_register(struct iou_ring* r, uint64_t address, uint32_t nr, 
     if (mapped ? reg.ring_addr != 0 : (!reg.ring_addr || (reg.ring_addr & 4095))) return -22;
     uint64_t bytes = (uint64_t)reg.ring_entries * 16;
     if (!mapped && !accessible(reg.ring_addr, bytes, true)) return -14;
-    if (!g) { g = kalloc(sizeof(*g)); if (!g) return -12; g->bgid = reg.bgid; g->next = r->groups; r->groups = g; }
-    g->ring = true; g->entries = reg.ring_entries; g->head = 0; g->ring_addr = reg.ring_addr;
-    if (mapped && !(g->memory = region_alloc(bytes, &g->pages, &g->page_count))) {
-        for (struct buf_group** link = &r->groups; *link; link = &(*link)->next) if (*link == g) { *link = g->next; break; }
-        group_free(g); return -12;
+    struct buf_group* fresh = group_new(r, reg.bgid); if (!fresh) return -12;   /* not the empty old one: a request may still hold one of its buffers */
+    fresh->ring = true; fresh->entries = reg.ring_entries; fresh->ring_addr = reg.ring_addr;
+    if (mapped) {
+        if (!ring_charge(r, PAGES_OF(bytes))) { group_drop(r, fresh); return -12; }
+        fresh->charged += PAGES_OF(bytes); fresh->memory = region_alloc(bytes, &fresh->pages, &fresh->page_count);
+        if (!fresh->memory) { group_drop(r, fresh); return -12; }
     }
+    if (g) group_drop(r, g);
     return 0;
 }
 static int64_t restrictions(struct iou_ring* r, uint64_t address, uint32_t count) {
@@ -1649,14 +1724,13 @@ static int64_t ring_fds(uint64_t address, uint32_t count, bool add) {
         if (u[1]) return done ? done : -22;
         if (!add) {
             if (offset >= MAX_RING_FDS) return done ? done : -22;
-            if (g->f[offset]) { fd_unpin(g->f[offset]); g->f[offset] = NULL; }
+            struct open_file* old = g->f[offset]; g->f[offset] = NULL; if (old) fd_unpin(old);
             done++; continue;
         }
-        struct open_file* f = fd_lookup((uint64_t)(int64_t)fd); if (!f || !is_ring(f)) return done ? done : -9;
+        struct open_file* f = fd_peek((uint64_t)(int64_t)fd); if (!f || !is_ring(f)) return done ? done : -9;
         if (offset == 0xFFFFFFFFu) { for (offset = 0; offset < MAX_RING_FDS && g->f[offset]; offset++) {} if (offset == MAX_RING_FDS) return done ? done : -16; }
         else if (offset >= MAX_RING_FDS) return done ? done : -22;
-        if (g->f[offset]) fd_unpin(g->f[offset]);
-        fd_pin(f); g->f[offset] = f; u[0] = offset;
+        struct open_file* old = g->f[offset]; fd_pin(f); g->f[offset] = f; u[0] = offset; if (old) fd_unpin(old);
         if (copy_to_user((void*)(address + i * 16ULL), u, 4)) return done ? done : -14;
         done++;
     }
@@ -1671,17 +1745,20 @@ static int64_t sync_cancel(struct iou_ring* r, uint64_t address) {
     uint64_t deadline = 0;
     if (c.ts[0] != -1 || c.ts[1] != -1) {
         if (c.ts[0] < 0 || c.ts[1] < 0 || c.ts[1] >= (int64_t)NSEC) return -22;
-        deadline = now_ns() + (uint64_t)c.ts[0] * NSEC + (uint64_t)c.ts[1];
+        deadline = (uint64_t)c.ts[0] >= (~0ULL - now_ns()) / NSEC - 1 ? ~0ULL : now_ns() + (uint64_t)c.ts[0] * NSEC + (uint64_t)c.ts[1];
     }
     struct sqe s; memset(&s, 0, sizeof(s)); s.fd = c.fd; s.len = c.opcode;
+    struct open_file* file; int64_t result = cancel_file(r, &s, c.flags, &file); if (result) return result;
     for (bool first = true;; first = false) {   /* cancel, then wait until the running ones it interrupted are gone */
-        int64_t result = cancel_matching(r, &s, c.flags, c.addr, NULL);
+        result = cancel_matching(r, &s, c.flags, c.addr, file, NULL);
         bool left = false;
-        for (struct iou_req* q = r->reqs; q && !left; q = q->next) left = q->state == RQ_RUNNING && q->cancelled && cancel_match(r, &s, c.flags, c.addr, q);
-        if (result != -114 && !left) return result >= 0 || !first ? 0 : result;
-        if (deadline && now_ns() >= deadline) return -62;
-        int e = task_wait_until(r, deadline ? deadline : now_ns() + 10000000ULL); if (e == -4) return -4;
+        for (struct iou_req* q = r->reqs; q && !left; q = q->next) left = q->state == RQ_RUNNING && q->cancelled && cancel_match(&s, c.flags, c.addr, file, q);
+        if (result != -114 && !left) { if (result >= 0 || !first) result = 0; break; }
+        if (deadline && now_ns() >= deadline) { result = -62; break; }
+        if (task_wait_until(r, deadline ? deadline : now_ns() + 10000000ULL) == -4) { result = -4; break; }
     }
+    if (file) fd_unpin(file);
+    return result;
 }
 static int64_t register_call(struct registers* a) {
     uint64_t fd = a->rdi, arg = a->rdx; uint32_t opcode = (uint32_t)a->rsi, nr = (uint32_t)a->r10;
@@ -1713,7 +1790,11 @@ static int64_t register_call(struct registers* a) {
         if (!fd_counter(e)) { result = -22; break; }
         fd_pin(e); r->evfd = e; r->evfd_async = opcode == 7; result = 0; break;
     }
-    case 5: result = arg || nr ? -22 : !r->evfd ? -6 : (fd_unpin(r->evfd), r->evfd = NULL, 0); break;
+    case 5: {
+        struct open_file* e = r->evfd; result = arg || nr ? -22 : !e ? -6 : 0;
+        if (!result) { r->evfd = NULL; fd_unpin(e); }
+        break;
+    }
     case 6: {   /* IORING_REGISTER_FILES_UPDATE: struct io_uring_files_update */
         uint32_t u[4]; if (!nr) { result = -22; break; }
         if (!accessible(arg, 16, false) || copy_from_user(u, (const void*)arg, 16)) { result = -14; break; }
@@ -1723,17 +1804,22 @@ static int64_t register_call(struct registers* a) {
     case 8: result = probe(arg, nr); break;
     case 9: {   /* IORING_REGISTER_PERSONALITY */
         if (arg || nr) { result = -22; break; }
-        if (r->npers >= 65535) { result = -16; break; }
-        int error; struct credentials* c = credentials_clone(credentials_current(), false, &error); if (!c) { result = error; break; }
         uint32_t slot = 0; while (slot < r->npers && r->pers[slot]) slot++;
+        if (slot >= 65535) { result = -16; break; }
         if (slot == r->npers) {
-            struct credentials** grown = kalloc((uint64_t)(r->npers + 8) * 8); if (!grown) { credentials_destroy(c); result = -12; break; }
-            if (r->pers) { memcpy(grown, r->pers, (uint64_t)r->npers * 8); kfree(r->pers, (uint64_t)r->npers * 8); }
-            r->pers = grown; r->npers += 8;
+            uint32_t n = slot ? slot * 2 : 8; struct credentials** grown = ring_alloc(r, (uint64_t)n * 8); if (!grown) { result = -12; break; }
+            if (r->pers) memcpy(grown, r->pers, (uint64_t)slot * 8);
+            ring_free(r, r->pers, (uint64_t)slot * 8); r->pers = grown; r->npers = n;
         }
-        r->pers[slot] = c; result = slot + 1; break;
+        int error; struct credentials* c = creds_copy(r, credentials_current(), &error);
+        if (c) r->pers[slot] = c;
+        result = c ? (int64_t)slot + 1 : error; break;
     }
-    case 10: result = arg || !nr || nr > r->npers || !r->pers[nr - 1] ? -22 : (credentials_destroy(r->pers[nr - 1]), r->pers[nr - 1] = NULL, 0); break;
+    case 10: {
+        struct credentials* c = arg || !nr || nr > r->npers ? NULL : r->pers[nr - 1]; result = c ? 0 : -22;
+        if (c) { r->pers[nr - 1] = NULL; creds_free(r, c); }
+        break;
+    }
     case 11: result = restrictions(r, arg, nr); break;
     case 12: {   /* IORING_REGISTER_ENABLE_RINGS */
         if (arg || nr) { result = -22; break; }
@@ -1766,9 +1852,8 @@ static int64_t register_call(struct registers* a) {
     case 19: {   /* IORING_REGISTER_IOWQ_MAX_WORKERS */
         uint32_t v[2]; if (nr != 2) { result = -22; break; }
         if (!accessible(arg, 8, true) || copy_from_user(v, (const void*)arg, 8)) { result = -14; break; }
-        uint32_t old[2] = {r->wq_max[0], r->wq_max[1]};
-        if (v[0]) r->wq_max[0] = v[0] > 0x10000 ? 0x10000 : v[0];
-        if (v[1]) r->wq_max[1] = v[1] > 0x10000 ? 0x10000 : v[1];
+        uint32_t old[2] = {r->wq_max[0], r->wq_max[1]}; uint64_t most = task_rlimit_soft(6); if (most > 0x10000) most = 0x10000;   /* RLIMIT_NPROC, as Linux */
+        for (unsigned i = 0; i < 2; i++) if (v[i]) r->wq_max[i] = v[i] > most ? (uint32_t)most : v[i];
         result = copy_to_user((void*)arg, old, 8) ? -14 : 0; break;
     }
     case 20: case 21: result = ring_fds(arg, nr, opcode == 20); break;
@@ -1808,7 +1893,7 @@ static int64_t register_call(struct registers* a) {
         if (source == r) { result = -22; break; }
         if (r->bufs) { result = -16; break; }
         if (!source->bufs) { result = -6; break; }
-        struct rbuf* b = kalloc((uint64_t)source->nbufs * sizeof(*b)); if (!b) { result = -12; break; }
+        struct rbuf* b = ring_alloc(r, (uint64_t)source->nbufs * sizeof(*b)); if (!b) { result = -12; break; }
         memcpy(b, source->bufs, (uint64_t)source->nbufs * sizeof(*b));
         for (uint32_t i = 0; i < source->nbufs; i++) b[i].tag = 0;
         r->bufs = b; r->nbufs = source->nbufs; r->locked = source->locked; result = 0; break;

@@ -1177,8 +1177,11 @@ uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* ke
 int kernel_open_path(char* path, uint64_t flags, uint64_t mode);           /* kernel.c: open(2) of a resolved absolute path */
 int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
 int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
+struct open_file** task_fixed_files(void);                                  /* process.c: of the calling thread */
+int64_t inner_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);   /* a system call for a request (iouring.c, aio.c) */
 struct open_file* iouring_fixed_file(uint64_t fd);
 struct memory_file* iouring_mapping(struct open_file* description, uint64_t* offset, uint64_t length);
+bool iouring_descriptor(struct open_file* description);
 bool fd_nowait_capable(struct open_file* description);
 void iouring_task_exec(uint32_t tid, uint32_t pid);
 void iouring_task_exit(uint32_t tid, uint32_t pid, bool last_user);         /* process.c: thread exit; exit/exec of the process */

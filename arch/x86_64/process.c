@@ -109,6 +109,7 @@ struct task {
     uint64_t prof_entry;                        /* perfprof.c: when that system call entered (pid 1's slow calls are logged) */
     struct task_rseq rseq;                      /* kabi3: rseq(2) registration (kabi3.c) */
     bool zapped, io_worker;                     /* kabi3: must exit (exec de_thread, io-wq cancel); an io_uring worker */
+    struct open_file* fixed_files[2];           /* iouring.c: the files of the request it runs (IOURING_FIXED_FD) */
 };
 static void ptrace_resume(struct task* t, int signal);
 static void ptrace_note(const char* what, uint32_t tid, unsigned number);
@@ -1722,6 +1723,7 @@ bool task_in_user_access(void) { return current && current->user_access; }
 bool task_set_user_access(bool on) { bool was = task_in_user_access(); if (current) current->user_access = on; return was; }
 uint64_t task_starved(void) { return current ? current->starved : 0; }
 struct call_files* task_call_files(void) { return current ? &current->call_files : NULL; }
+struct open_file** task_fixed_files(void) { return current ? current->fixed_files : NULL; }
 void task_set_starved(uint64_t page) { if (current) current->starved = page; }
 uint64_t task_yields(void) { return current ? current->voluntary + current->involuntary : 0; } /* changes when the task slept */
 /* Kernel threads (reclaim.c kswapd): scheduled like tasks but never in `tasks` (no PID, signals, reaping or /proc).
