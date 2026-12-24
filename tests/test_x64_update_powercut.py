@@ -14,8 +14,9 @@ it gives the length.
 What must hold after every cut:
   - on the host: ext4check (the journal replayed in memory) finds a consistent volume, in which the default slot and a
     slot on trial are complete (every file as in the slot's signed manifest);
-  - the loader starts the version that ran before or the one being installed, nothing else; once `nexus-update apply` has
-    reported success, the new one. Not the factory slot, not a rollback: nothing is wrong with these updates;
+  - the loader finds the slots (its serial line, also in a boot that is cut) and starts the version that ran before or the
+    one being installed, nothing else; once `nexus-update apply` has reported success, the new one. Not the factory slot,
+    not a rollback: nothing is wrong with these updates;
   - the boot check makes a started trial the default; no kernel fault, no ext4 error.
 The loader reads the disk before anything has replayed the journal. "loader" in the output is that state (what the home
 blocks say), "disk" the state after the replay: they differ when the cut left /boot/nexus only in the log.
@@ -162,7 +163,7 @@ try:
     print('stage overlay: %d blocks' % pkg_vm.edit_overlay(base, WORK / 'stage.qcow2', stage), flush=True)
     server = pkg_vm.HookServer(b'', {}, WORK / 'uploads')
     confirmed, offered, durable = 'factory', None, False   # the version that ran, the one being installed, its installation reported success
-    length = boot_length = None; cuts = boot_cuts = moved = differ = 0; n = 0; cut_boot_next = False
+    length = boot_length = control = None; cuts = boot_cuts = moved = differ = 0; n = 0; cut_boot_next = False
     while cuts < args.cuts or n == 0:
         version = '2026.12.24.%d' % (n + 1); bundler('build', bundle, '--version', version, '--key', keys / 'update-key.json')
         server.files = {'next.nxu': bundle.read_bytes()}
@@ -171,6 +172,7 @@ try:
         seen = boot(n, version, cut_boot=moment if kind == 'boot' else None, cut_apply=moment if kind == 'apply' else None)
         cuts += kind != 'none'; boot_cuts += kind == 'boot'; cut_boot_next = False
         line = seen['running']; ran = None
+        if control and '[uefi] no A/B slots' in seen['log']: fail(n, 'the loader found no slots, but the disk has them: ' + after)   # control, after: of the round before
         if line:
             ran = field(line, 'version')
             if ran not in (confirmed, offered): fail(n, 'version %s runs, neither the one before (%s) nor the one installed (%s): %s' % (ran, confirmed, offered, line))

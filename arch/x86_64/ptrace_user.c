@@ -793,7 +793,7 @@ static char task_state(pid_t pid) {
     int fd = open(path, O_RDONLY); ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1; if (fd >= 0) close(fd);
     text[n > 0 ? n : 0] = 0; char* p = strrchr(text, ')'); return p && p[1] ? p[2] : '?';
 }
-struct shared { volatile uint64_t beats, handled; };
+struct shared { volatile uint64_t beats, handled; volatile double late; };
 static struct shared* shared_page(void) { void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : p; }
 static struct shared* beat;
 static void on_usr1(int sig) { (void)sig; beat->handled++; }
@@ -957,30 +957,45 @@ static int finish(pid_t c, int* st) {   /* a traced child reports the signals it
     return -1;
 }
 static void settle(pid_t c) { for (int i = 0; i < 500; i++) { usleep(10000); if (task_state(c) == 'S') return; } }   /* it sleeps (in its call) */
+/* A process that sleeps 20 ms at a time and adds up how much too long that took: when the whole machine stands still for
+ * seconds (a busy host), a sleep ends late through no fault of the kernel. */
+static void watch_delays(void) {
+    pid_t parent = getpid(); if (fork()) return;
+    for (double last = seconds(); getppid() == parent; ) { usleep(20000); double now = seconds(); if (now - last > .05) beat->late += now - last - .02; last = now; }
+    _exit(0);
+}
+static pid_t round_child;
+/* One sleep, stopped again and again. how 0: SEIZE + INTERRUPT, 1: ATTACH + DETACH, 2: SIGSTOP + SIGCONT */
+static int asleep_round(int kind, int how, double* longest, int* rounds) {
+    int fd[2], over = 0, st; bool timed = kind <= SL_WAIT4; FAILIF(pipe(fd), "pipe"); double started = seconds();
+    pid_t c = round_child = fork();
+    if (!c) {
+        struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_usr1; sigaction(SIGUSR1, &sa, NULL);
+        sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR1); if (kind == SL_SIGSUSPEND) sigprocmask(SIG_BLOCK, &set, NULL);
+        close(fd[1]); _exit(sleep_in(kind, fd[0]));
+    }
+    close(fd[0]);
+    usleep(150000);
+    if (how == 0) FAILIF(PT(P_SEIZE, c, 0, O_SYSGOOD) && !timed, "SEIZE errno %d", errno);
+    for (int i = 0; !over && (timed ? seconds() - started < 1.8 : i < 4); i++) {   /* to the end of the sleep, and beyond it if that moved */
+        over = disturb(c, kind, how, fd, i == 3, &st, longest); FAILIF(over < 0, "%s, round %d", sleep_names[kind], i);
+        (*rounds)++; if (!over) usleep(50000);
+    }
+    FAILIF(over && !timed, "%s ended by itself: %x", sleep_names[kind], st);
+    if (kind == SL_POLL || (kind == SL_READ && how)) FAILIF(write(fd[1], "x", 1) != 1, "write");
+    if (kind == SL_FUTEX) syscall(SYS_futex, sleep_word, 1, 1, NULL, NULL, 0);
+    if (kind == SL_SIGSUSPEND) kill(c, SIGUSR1);
+    FAILIF(!over && finish(c, &st), "%s (%d): it did not end (state %c)", sleep_names[kind], how, task_state(c));
+    FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "%s (%d): status %x", sleep_names[kind], how, st);
+    close(fd[1]); return 0;
+}
 static int case_asleep(void) {
     beat = shared_page(); FAILIF(!beat, "mmap"); sleep_word = (volatile int*)shared_page(); FAILIF(!sleep_word, "mmap"); *sleep_word = 7;
-    double longest = 0; int st, rounds = 0;
-    for (int kind = 0; kind < SL_COUNT; kind++) for (int how = 0; how < 3; how++) {   /* how 0: SEIZE + INTERRUPT, 1: ATTACH + DETACH, 2: SIGSTOP + SIGCONT */
-        int fd[2], over = 0; bool timed = kind <= SL_WAIT4; FAILIF(pipe(fd), "pipe"); double started = seconds();
-        pid_t c = fork();
-        if (!c) {
-            struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_usr1; sigaction(SIGUSR1, &sa, NULL);
-            sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR1); if (kind == SL_SIGSUSPEND) sigprocmask(SIG_BLOCK, &set, NULL);
-            close(fd[1]); _exit(sleep_in(kind, fd[0]));
-        }
-        usleep(150000);
-        if (how == 0) FAILIF(PT(P_SEIZE, c, 0, O_SYSGOOD) && !timed, "SEIZE errno %d", errno);
-        for (int i = 0; !over && (timed ? seconds() - started < 1.8 : i < 4); i++) {   /* to the end of the sleep, and beyond it if that moved */
-            over = disturb(c, kind, how, fd, i == 3, &st, &longest); FAILIF(over < 0, "%s, round %d", sleep_names[kind], i);
-            rounds++; if (!over) usleep(50000);
-        }
-        FAILIF(over && !timed, "%s ended by itself: %x", sleep_names[kind], st);
-        if (kind == SL_POLL || (kind == SL_READ && how)) FAILIF(write(fd[1], "x", 1) != 1, "write");
-        if (kind == SL_FUTEX) syscall(SYS_futex, sleep_word, 1, 1, NULL, NULL, 0);
-        if (kind == SL_SIGSUSPEND) kill(c, SIGUSR1);
-        FAILIF(!over && finish(c, &st), "%s (%d): it did not end (state %c)", sleep_names[kind], how, task_state(c));
-        FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "%s (%d): status %x", sleep_names[kind], how, st);
-        close(fd[0]); close(fd[1]);
+    double longest = 0; int st, rounds = 0; signal(SIGPIPE, SIG_IGN); watch_delays();
+    for (int kind = 0; kind < SL_COUNT; kind++) for (int how = 0; how < 3; how++) for (int again = 0;; again++) {
+        beat->late = 0; if (!asleep_round(kind, how, &longest, &rounds)) break;
+        kill(round_child, SIGKILL); waitpid(round_child, NULL, __WALL); usleep(100000); double late = beat->late;
+        printf("[64] PTRACE   detail: that round had %.2f s of delays of the whole machine\n", late); FAILIF(again == 2 || late < .5, "%s (%d)", sleep_names[kind], how);
     }
     /* a signal that arrives during the stop and has a handler ends the call as it does without a stop: EINTR, only the
      * read under SA_RESTART goes on */
@@ -994,7 +1009,7 @@ static int case_asleep(void) {
             if (what == 1) _exit(poll(&p, 1, -1) == -1 && errno == EINTR ? 0 : 2);
             long n = read(fd[0], &x, 1); _exit(what == 2 ? (n == -1 && errno == EINTR ? 0 : 3) : n == 1 && x == 'x' ? 0 : 4);
         }
-        usleep(100000);
+        settle(c);
         if (!how) { FAILIF(PT(P_SEIZE, c, 0, 0) || PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || event(st) != E_STOP, "INTERRUPT: %x errno %d", st, errno); kill(c, SIGUSR1); PT(P_CONT, c, 0, 0); }
         else { kill(c, SIGSTOP); FAILIF(wait_for(c, &st, WUNTRACED, 3) != c || !WIFSTOPPED(st), "SIGSTOP: %x", st); kill(c, SIGUSR1); kill(c, SIGCONT); }
         if (what == 3) { for (double t0 = seconds(); beat->handled == before && seconds() - t0 < 3; ) { if (!how && waitpid(c, &st, WNOHANG) == c && WIFSTOPPED(st)) PT(P_CONT, c, 0, stopsig(st)); usleep(1000); } usleep(20000); FAILIF(write(fd[1], "x", 1) != 1, "write"); }
