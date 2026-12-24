@@ -22,11 +22,11 @@ static volatile unsigned char image_zero[8193] __attribute__((aligned(4096)));
 static volatile sig_atomic_t notified, child_pid, child_status;
 static int acknowledge = -1;
 static void notify(int number) { notified = number; if (acknowledge >= 0 && write(acknowledge, "A", 1) != 1) _exit(98); }
-/* Waits (up to ~2 s) until `pid` sleeps interruptibly ("State:\tS", e.g. blocked in read(2)): a signal sent earlier would
+/* Waits (up to a minute) until `pid` sleeps interruptibly ("State:\tS", e.g. blocked in read(2)): a signal sent earlier would
  * be handled before that read starts, and the EINTR check below would race (disk waits show 'D', not 'S'). */
 static void await_sleeping(pid_t pid) {
     char path[64], text[256]; snprintf(path, sizeof(path), "/proc/%d/status", (int)pid);
-    for (int i = 0; i < 2000; i++) {
+    for (int i = 0; i < 60000; i++) {
         int fd = open(path, O_RDONLY); if (fd < 0) return;
         ssize_t n = read(fd, text, sizeof(text) - 1); close(fd);
         if (n > 0) { text[n] = 0; const char* s = strstr(text, "State:\t"); if (s && s[7] == 'S') return; }

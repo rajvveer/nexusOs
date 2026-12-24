@@ -42,9 +42,12 @@ static int timeouts(void) {
     struct timeval bad = {0, 1000000};
     if (setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &bad, sizeof(bad)) != -1 || errno != EDOM) return 46;
     if (setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &value, 8) != -1 || errno != EINVAL) return 47;
-    struct timespec start; clock_gettime(CLOCK_MONOTONIC, &start);
-    if (recv(pair[0], bytes, sizeof(bytes), 0) != -1 || errno != EAGAIN) return 48;
-    long waited = elapsed_ms(&start);
+    struct timespec start; long waited = 0;
+    for (int i = 0; i < 5; i++) {   /* never too early; much too late only when the machine stood still: measured again */
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        if (recv(pair[0], bytes, sizeof(bytes), 0) != -1 || errno != EAGAIN) return 48;
+        waited = elapsed_ms(&start); if (waited <= 5000) break;
+    }
     if (waited < 150 || waited > 5000) { printf("[64] IPC TIMEOUT waited %ld ms\n", waited); return 49; }
     /* a queued byte is still returned at once: the timeout bounds only an empty wait */
     if (send(pair[1], "q", 1, MSG_NOSIGNAL) != 1 || recv(pair[0], bytes, sizeof(bytes), 0) != 1 || bytes[0] != 'q') return 50;

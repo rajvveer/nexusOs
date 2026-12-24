@@ -17,7 +17,8 @@
 
 #define CHECK(test) do { if (!(test)) { dprintf(2, "[64] LOCK FAIL line=%d errno=%d pid=%d\n", __LINE__, errno, getpid()); _exit(99); } } while (0)
 static volatile sig_atomic_t seen;
-static void signal_handler(int number) { seen = number; }
+static int told = -1;   /* the handler writes here that it has run */
+static void signal_handler(int number) { int saved = errno; seen = number; if (told >= 0 && write(told, "h", 1) != 1) _exit(98); errno = saved; }
 static int set(int fd, int command, short type, off_t start, off_t length, short whence) {
     struct flock lock = {.l_type = type, .l_whence = whence, .l_start = start, .l_len = length};
     return fcntl(fd, command, &lock);
@@ -29,6 +30,18 @@ static struct flock query(int fd, int command, short type, off_t start, off_t le
 static void waited(pid_t child) { int status; CHECK(waitpid(child, &status, 0) == child && status == 0); }
 static int reopen(int fd, int flags) { char path[64]; snprintf(path, sizeof(path), "/proc/self/fd/%d", fd); int result = open(path, flags); CHECK(result >= 0); return result; }
 static void byte_read(int fd) { char byte; CHECK(read(fd, &byte, 1) == 1); }
+/* Waits until thread `tid` of process `pid` sleeps in the kernel ("State:\tS"): on a busy machine no fixed pause is long
+ * enough. Only a hang ends the wait (a minute). */
+static void sleeping(pid_t pid, pid_t tid) {
+    char path[96], text[256]; snprintf(path, sizeof(path), "/proc/%d/task/%d/status", (int)pid, (int)tid);
+    for (int i = 0; i < 60000; i++) {
+        int file = open(path, O_RDONLY); CHECK(file >= 0);
+        ssize_t n = read(file, text, sizeof(text) - 1); CHECK(close(file) == 0 && n > 0);
+        text[n] = 0; const char* state = strstr(text, "State:\t"); if (state && state[7] == 'S') return;
+        usleep(1000);
+    }
+    CHECK(!"the thread never went to sleep");
+}
 static void ranges(int fd) {
     CHECK(set(fd, F_SETLK, F_WRLCK, 10, 20, SEEK_SET) == 0);
     CHECK(query(fd, F_GETLK, F_WRLCK, 0, 100).l_type == F_UNLCK);
@@ -97,7 +110,7 @@ static void deadlocks(int fd) {
         CHECK(set(fd, F_SETLK, F_WRLCK, 1, 1, SEEK_SET) == 0 && write(ready[1], "r", 1) == 1);
         CHECK(set(fd, F_SETLKW, F_WRLCK, 0, 1, SEEK_SET) == 0); _exit(0);
     }
-    byte_read(ready[0]); CHECK(poll(NULL, 0, 80) == 0);
+    byte_read(ready[0]); sleeping(child, child);
     CHECK(set(fd, F_SETLKW, F_WRLCK, 1, 1, SEEK_SET) == -1 && errno == EDEADLK);
     CHECK(set(fd, F_SETLK, F_UNLCK, 0, 0, SEEK_SET) == 0); waited(child);
     CHECK(close(ready[0]) == 0 && close(ready[1]) == 0);
@@ -105,19 +118,23 @@ static void deadlocks(int fd) {
 static void interruption(int fd, int restart) {
     struct sigaction action = {.sa_handler = signal_handler, .sa_flags = restart ? SA_RESTART : 0}; sigemptyset(&action.sa_mask);
     CHECK(sigaction(SIGUSR1, &action, NULL) == 0); seen = 0;
-    int ready[2]; CHECK(pipe(ready) == 0); pid_t parent = getpid(), child = fork(); CHECK(child >= 0);
-    if (!child) {
+    int ready[2], ran[2]; CHECK(pipe(ready) == 0 && pipe(ran) == 0); pid_t parent = getpid(), child = fork(); CHECK(child >= 0);
+    if (!child) {   /* holds the lock until the parent has handled the signal and sleeps again: in the restarted lock, or in waitpid */
         CHECK(set(fd, F_SETLK, F_WRLCK, 0, 1, SEEK_SET) == 0 && write(ready[1], "r", 1) == 1);
-        CHECK(poll(NULL, 0, 120) == 0 && kill(parent, SIGUSR1) == 0 && poll(NULL, 0, 120) == 0); _exit(0);
+        sleeping(parent, parent); CHECK(kill(parent, SIGUSR1) == 0);
+        byte_read(ran[0]); sleeping(parent, parent); _exit(0);
     }
+    told = ran[1];
     byte_read(ready[0]); int result = set(fd, F_SETLKW, F_WRLCK, 0, 1, SEEK_SET);
     CHECK(seen == SIGUSR1 && (restart ? result == 0 : result == -1 && errno == EINTR));
-    waited(child); CHECK(set(fd, F_SETLK, F_UNLCK, 0, 0, SEEK_SET) == 0); close(ready[0]); close(ready[1]);
+    waited(child); told = -1; CHECK(set(fd, F_SETLK, F_UNLCK, 0, 0, SEEK_SET) == 0);
+    close(ready[0]); close(ready[1]); close(ran[0]); close(ran[1]);
 }
 static int thread_fd;
-static int canceled_fd, canceled_result, canceled_error;
+static int canceled_fd, canceled_result, canceled_error, canceled_tid;
 static void* canceled_lock(void* unused) {
-    (void)unused; canceled_result = set(canceled_fd, F_SETLKW, F_WRLCK, 0, 1, SEEK_SET); canceled_error = errno; return NULL;
+    (void)unused; __atomic_store_n(&canceled_tid, (int)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
+    canceled_result = set(canceled_fd, F_SETLKW, F_WRLCK, 0, 1, SEEK_SET); canceled_error = errno; return NULL;
 }
 static void close_waiter(int fd) {
     int ready[2], gate[2]; CHECK(pipe(ready) == 0 && pipe(gate) == 0);
@@ -128,7 +145,9 @@ static void close_waiter(int fd) {
     }
     byte_read(ready[0]); canceled_fd = reopen(fd, O_RDWR);
     pthread_t worker; CHECK(pthread_create(&worker, NULL, canceled_lock, NULL) == 0);
-    CHECK(poll(NULL, 0, 120) == 0 && close(canceled_fd) == 0 && pthread_join(worker, NULL) == 0);
+    while (!__atomic_load_n(&canceled_tid, __ATOMIC_SEQ_CST)) usleep(1000);
+    sleeping(getpid(), canceled_tid);
+    CHECK(close(canceled_fd) == 0 && pthread_join(worker, NULL) == 0);
     CHECK(canceled_result == -1 && canceled_error == EBADF);
     CHECK(write(gate[1], "g", 1) == 1); waited(child);
     close(ready[0]); close(ready[1]); close(gate[0]); close(gate[1]);

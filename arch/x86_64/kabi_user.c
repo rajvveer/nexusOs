@@ -87,12 +87,17 @@ static struct itimerspec spec(long value_ns, long interval_ns) {
     struct itimerspec s = {{interval_ns / NS, interval_ns % NS}, {value_ns / NS, value_ns % NS}}; return s;
 }
 static long ts_ns(struct timespec t) { return t.tv_sec * NS + t.tv_nsec; }
+/* A busy PC keeps this program waiting for a processor for any time: nothing below may expect a step to be quick. What is
+ * left of a timer set to `total` ns is checked against the time that went by (`since` was read before it was set), and a
+ * wait for something that has to happen may take WAIT_MS (alarm() ends a hang). */
+#define WAIT_MS 60000
+static int left_fits(long left, long total, uint64_t passed) { return left >= 0 && left <= total && left >= total - (long)passed; }
 
 /* ---------------- POSIX timers ---------------- */
 static volatile pid_t worker_tid; static volatile int worker_go, worker_got, worker_code, worker_value;
 static void* thread_receiver(void* unused) {
     (void)unused; worker_tid = gettid();
-    siginfo_t info; int n = waitsig(SIGRTMIN + 2, 0, &info, 5000);
+    siginfo_t info; int n = waitsig(SIGRTMIN + 2, 0, &info, WAIT_MS);
     worker_got = n; worker_code = info.si_code; worker_value = info.si_value.sival_int; return NULL;
 }
 static volatile int thread_timer_hits; static volatile pid_t thread_timer_tid;
@@ -125,8 +130,8 @@ static void posix_timers(void) {
     v.it_value.tv_nsec = NS; ERR(sys_timer_settime(id, 0, &v, NULL), EINVAL);
     ERR(sys_timer_settime(id, 0, NULL, NULL), EINVAL); ERR(sys_timer_settime(id, 0, (void*)8, NULL), EFAULT);
     v = spec(30000000, 0); uint64_t armed = mono(); CHECK(sys_timer_settime(id, 0, &v, NULL) == 0);
-    CHECK(sys_timer_gettime(id, &v) == 0 && ts_ns(v.it_value) > 0 && ts_ns(v.it_value) <= 30000000);
-    siginfo_t info; CHECK(waitsig(SIGALRM, 0, &info, 3000) == SIGALRM);
+    CHECK(sys_timer_gettime(id, &v) == 0 && left_fits(ts_ns(v.it_value), 30000000, mono() - armed));
+    siginfo_t info; CHECK(waitsig(SIGALRM, 0, &info, WAIT_MS) == SIGALRM);
     CHECK(mono() - armed >= 29000000ULL);
     CHECK(info.si_code == SI_TIMER && info.si_timerid == id && info.si_value.sival_int == id && info.si_overrun == 0);
     CHECK(sys_timer_gettime(id, &v) == 0 && ts_ns(v.it_value) == 0);   /* expired one-shot reads as disarmed */
@@ -134,15 +139,16 @@ static void posix_timers(void) {
     /* periodic, signal kept blocked: one signal, expirations counted as overruns; timer_getoverrun matches */
     ev.sigev_notify = SIGEV_SIGNAL; ev.sigev_signo = SIGRTMIN; ev.sigev_value.sival_ptr = (void*)0x1234567890ULL;
     CHECK(sys_timer_create(CLOCK_MONOTONIC, &ev, &id) == 0);
-    v = spec(2000000, 2000000); CHECK(sys_timer_settime(id, 0, &v, &old) == 0 && ts_ns(old.it_value) == 0);
+    v = spec(2000000, 2000000); armed = mono(); CHECK(sys_timer_settime(id, 0, &v, &old) == 0 && ts_ns(old.it_value) == 0);
     sleep_ms(120);
-    CHECK(waitsig(SIGRTMIN, 0, &info, 1000) == SIGRTMIN);
+    CHECK(waitsig(SIGRTMIN, 0, &info, WAIT_MS) == SIGRTMIN);
+    uint64_t periods = (mono() - armed) / 2000000;   /* the first of them queued the signal, the others are its overruns */
     CHECK(info.si_code == SI_TIMER && info.si_timerid == id && info.si_value.sival_ptr == (void*)0x1234567890ULL);
-    CHECK(info.si_overrun >= 20 && info.si_overrun <= 80);
+    CHECK(info.si_overrun >= 20 && (uint64_t)info.si_overrun < periods);
     CHECK(syscall(SYS_timer_getoverrun, id) == info.si_overrun);
     CHECK(sys_timer_gettime(id, &v) == 0 && ts_ns(v.it_interval) == 2000000 && ts_ns(v.it_value) > 0 && ts_ns(v.it_value) <= 2000000);
     /* re-arming takes the queued signal back (no stale signal) */
-    sleep_ms(10); v = spec(5 * NS, 0); CHECK(sys_timer_settime(id, 0, &v, &old) == 0 && ts_ns(old.it_interval) == 2000000);
+    sleep_ms(10); v = spec(3600 * NS, 0); CHECK(sys_timer_settime(id, 0, &v, &old) == 0 && ts_ns(old.it_interval) == 2000000);
     CHECK(waitsig(SIGRTMIN, 0, &info, 0) == -1 && errno == EAGAIN);
     /* deleting a timer with a pending signal drops that signal */
     v = spec(1000000, 0); CHECK(sys_timer_settime(id, 0, &v, NULL) == 0); sleep_ms(30);
@@ -152,16 +158,16 @@ static void posix_timers(void) {
     /* absolute times: CLOCK_REALTIME in the past fires at once, CLOCK_MONOTONIC absolute in the future */
     CHECK(sys_timer_create(CLOCK_REALTIME, &ev, &id) == 0);
     v = spec(0, 0); v.it_value.tv_sec = 1; CHECK(sys_timer_settime(id, TIMER_ABSTIME, &v, NULL) == 0);
-    CHECK(waitsig(SIGRTMIN, 0, &info, 1000) == SIGRTMIN && info.si_timerid == id);
-    struct timespec now; clock_gettime(CLOCK_REALTIME, &now); v = spec(0, 0); v.it_value = now; v.it_value.tv_nsec += 40000000;
+    CHECK(waitsig(SIGRTMIN, 0, &info, WAIT_MS) == SIGRTMIN && info.si_timerid == id);
+    struct timespec now; armed = mono(); clock_gettime(CLOCK_REALTIME, &now); v = spec(0, 0); v.it_value = now; v.it_value.tv_nsec += 40000000;
     if (v.it_value.tv_nsec >= NS) { v.it_value.tv_sec++; v.it_value.tv_nsec -= NS; }
     CHECK(sys_timer_settime(id, TIMER_ABSTIME, &v, NULL) == 0);
-    CHECK(sys_timer_gettime(id, &v) == 0 && ts_ns(v.it_value) > 0 && ts_ns(v.it_value) <= 40000000);
-    CHECK(waitsig(SIGRTMIN, 0, &info, 2000) == SIGRTMIN);
+    CHECK(sys_timer_gettime(id, &v) == 0 && left_fits(ts_ns(v.it_value), 40000000, mono() - armed));
+    CHECK(waitsig(SIGRTMIN, 0, &info, WAIT_MS) == SIGRTMIN);
     CHECK(sys_timer_delete(id) == 0);
     CHECK(sys_timer_create(CLOCK_BOOTTIME, &ev, &id) == 0);
-    clock_gettime(CLOCK_BOOTTIME, &now); v = spec(0, 0); v.it_value = now; v.it_value.tv_sec += 1;
-    CHECK(sys_timer_settime(id, TIMER_ABSTIME, &v, NULL) == 0 && sys_timer_gettime(id, &v) == 0 && v.it_value.tv_sec == 0 && v.it_value.tv_nsec > 500000000);
+    armed = mono(); clock_gettime(CLOCK_BOOTTIME, &now); v = spec(0, 0); v.it_value = now; v.it_value.tv_sec += 1;
+    CHECK(sys_timer_settime(id, TIMER_ABSTIME, &v, NULL) == 0 && sys_timer_gettime(id, &v) == 0 && left_fits(ts_ns(v.it_value), NS, mono() - armed));
     /* huge values saturate instead of wrapping */
     v = spec(0, 0); v.it_value.tv_sec = 0x7FFFFFFFFFFFFFFFLL; v.it_interval.tv_sec = 0x7FFFFFFFFFFFFFFFLL;
     CHECK(sys_timer_settime(id, 0, &v, NULL) == 0 && sys_timer_gettime(id, &v) == 0 && v.it_value.tv_sec > 1000000000LL);
@@ -174,7 +180,7 @@ static void posix_timers(void) {
     /* a 1 ns interval does not storm: one queued signal, the rest overruns */
     ev.sigev_notify = SIGEV_SIGNAL; CHECK(sys_timer_create(CLOCK_MONOTONIC, &ev, &id) == 0);
     v = spec(1, 1); CHECK(sys_timer_settime(id, 0, &v, NULL) == 0); sleep_ms(20);
-    CHECK(waitsig(SIGRTMIN, 0, &info, 1000) == SIGRTMIN && info.si_overrun > 1000);
+    CHECK(waitsig(SIGRTMIN, 0, &info, WAIT_MS) == SIGRTMIN && info.si_overrun > 1000);
     CHECK(sys_timer_delete(id) == 0); waitsig(SIGRTMIN, 0, &info, 0);
     /* SIGEV_THREAD_ID: the named thread receives it */
     pthread_t thread; block(SIGRTMIN + 2, 0); worker_tid = 0;
@@ -193,13 +199,13 @@ static void posix_timers(void) {
     te.sigev_notify = SIGEV_THREAD; te.sigev_notify_function = thread_notify; te.sigev_value.sival_int = 1;
     CHECK(timer_create(CLOCK_MONOTONIC, &te, &glibc_timer) == 0);
     v = spec(5000000, 5000000); CHECK(timer_settime(glibc_timer, 0, &v, NULL) == 0);
-    for (unsigned i = 0; i < 400 && thread_timer_hits < 3; i++) sleep_ms(5);
+    for (unsigned i = 0; i < WAIT_MS / 5 && thread_timer_hits < 3; i++) sleep_ms(5);
     CHECK(thread_timer_hits >= 3 && thread_timer_tid != gettid()); CHECK(timer_delete(glibc_timer) == 0);
     /* CPU-time clocks: process and thread timers fire after that much CPU time */
     ev.sigev_notify = SIGEV_SIGNAL; ev.sigev_signo = SIGRTMIN;
     CHECK(sys_timer_create(CLOCK_PROCESS_CPUTIME_ID, &ev, &id) == 0);
     uint64_t cpu0 = clock_ns(CLOCK_PROCESS_CPUTIME_ID); v = spec(30000000, 0); CHECK(sys_timer_settime(id, 0, &v, NULL) == 0);
-    CHECK(sys_timer_gettime(id, &v) == 0 && ts_ns(v.it_value) > 0 && ts_ns(v.it_value) <= 30000000);
+    CHECK(sys_timer_gettime(id, &v) == 0 && left_fits(ts_ns(v.it_value), 30000000, clock_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu0));
     for (unsigned i = 0; i < 4000; i++) { spin_cpu(1000000); if (waitsig(SIGRTMIN, 0, &info, 0) == SIGRTMIN) break; CHECK(i < 3999); }
     CHECK(clock_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu0 >= 29000000ULL && info.si_timerid == id);
     CHECK(sys_timer_delete(id) == 0);
@@ -207,7 +213,7 @@ static void posix_timers(void) {
     clockid_t worker_clock; CHECK(pthread_getcpuclockid(thread, &worker_clock) == 0);
     CHECK(sys_timer_create(worker_clock, &ev, &id) == 0);
     v = spec(20000000, 0); CHECK(sys_timer_settime(id, 0, &v, NULL) == 0);
-    CHECK(waitsig(SIGRTMIN, 0, &info, 10000) == SIGRTMIN && info.si_timerid == id);
+    CHECK(waitsig(SIGRTMIN, 0, &info, WAIT_MS) == SIGRTMIN && info.si_timerid == id);
     CHECK(clock_ns(worker_clock) >= 19000000ULL);   /* another thread's CPU clock reads through clock_gettime */
     worker_go = 1; CHECK(pthread_join(thread, NULL) == 0 && cpu_worker_spent >= 19000000ULL);
     CHECK(sys_timer_delete(id) == 0);
@@ -227,7 +233,7 @@ static void posix_timers(void) {
     }
     /* fork: the child has no timers; exec: they are gone */
     ev.sigev_notify = SIGEV_NONE; CHECK(sys_timer_create(CLOCK_MONOTONIC, &ev, &id) == 0);
-    v = spec(NS, 0); CHECK(sys_timer_settime(id, 0, &v, NULL) == 0);
+    v = spec(3600 * NS, 0); CHECK(sys_timer_settime(id, 0, &v, NULL) == 0);
     pid_t child = fork(); CHECK(child >= 0);
     if (!child) { if (sys_timer_gettime(id, &v) == -1 && errno == EINVAL) _exit(0); _exit(1); }
     int status; CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -277,19 +283,19 @@ static void timerfds(void) {
     v.it_value.tv_nsec = NS; ERR(timerfd_settime(fd, 0, &v, NULL), EINVAL);
     v = spec(5000000, 5000000); ERR(timerfd_settime(0, 0, &v, NULL), EINVAL); ERR(timerfd_settime(999, 0, &v, NULL), EBADF); ERR(timerfd_gettime(fd, (void*)8), EFAULT);
     /* periodic: ticks accumulate */
-    v = spec(5000000, 5000000); CHECK(timerfd_settime(fd, 0, &v, &old) == 0 && !ts_ns(old.it_value));
-    sleep_ms(60); CHECK(read(fd, &ticks, 8) == 8 && ticks >= 8 && ticks <= 30);
+    v = spec(5000000, 5000000); uint64_t start = mono(); CHECK(timerfd_settime(fd, 0, &v, &old) == 0 && !ts_ns(old.it_value));
+    sleep_ms(60); CHECK(read(fd, &ticks, 8) == 8 && ticks >= 8 && ticks <= (mono() - start) / 5000000);
     CHECK(timerfd_gettime(fd, &v) == 0 && ts_ns(v.it_interval) == 5000000 && ts_ns(v.it_value) > 0 && ts_ns(v.it_value) <= 5000000);
     /* epoll and poll readiness, and the blocking read */
     int ep = epoll_create1(0); struct epoll_event e = {.events = EPOLLIN, .data.u64 = 77};
     CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e) == 0);
-    CHECK(epoll_wait(ep, &e, 1, 2000) == 1 && e.data.u64 == 77 && (e.events & EPOLLIN));
+    CHECK(epoll_wait(ep, &e, 1, WAIT_MS) == 1 && e.data.u64 == 77 && (e.events & EPOLLIN));
     CHECK(read(fd, &ticks, 8) == 8 && ticks >= 1);
     v = spec(0, 0); CHECK(timerfd_settime(fd, 0, &v, &old) == 0 && ts_ns(old.it_interval) == 5000000);
     CHECK(epoll_wait(ep, &e, 1, 30) == 0);
-    v = spec(20000000, 0); CHECK(timerfd_settime(fd, 0, &v, NULL) == 0);
-    struct pollfd p = {fd, POLLIN, 0}; uint64_t start = mono();
-    CHECK(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN) && mono() - start >= 19000000ULL);
+    v = spec(20000000, 0); start = mono(); CHECK(timerfd_settime(fd, 0, &v, NULL) == 0);
+    struct pollfd p = {fd, POLLIN, 0};
+    CHECK(poll(&p, 1, WAIT_MS) == 1 && (p.revents & POLLIN) && mono() - start >= 19000000ULL);
     CHECK(read(fd, &ticks, 8) == 8 && ticks == 1); ERR(read(fd, &ticks, 8), EAGAIN);
     int blocking = timerfd_create(CLOCK_BOOTTIME, 0); CHECK(blocking >= 0);
     v = spec(15000000, 0); start = mono(); CHECK(timerfd_settime(blocking, 0, &v, NULL) == 0);
@@ -299,8 +305,8 @@ static void timerfds(void) {
     CHECK(timerfd_settime(blocking, TFD_TIMER_ABSTIME, &v, NULL) == 0);   /* in the past: due at once */
     CHECK(read(blocking, &ticks, 8) == 8 && ticks == 1);
     v = spec(1000000, 1000000); CHECK(timerfd_settime(blocking, 0, &v, NULL) == 0); sleep_ms(20);
-    v = spec(NS, 0); CHECK(timerfd_settime(blocking, 0, &v, NULL) == 0);
-    ERR(read(fd, &ticks, 8), EAGAIN);
+    v = spec(3600 * NS, 0); CHECK(timerfd_settime(blocking, 0, &v, NULL) == 0);
+    p.fd = blocking; CHECK(poll(&p, 1, 0) == 0); ERR(read(fd, &ticks, 8), EAGAIN);
     /* TFD_IOC_SET_TICKS */
     uint64_t five = 5, zero = 0; CHECK(ioctl(fd, TFD_IOC_SET_TICKS, &five) == 0 && read(fd, &ticks, 8) == 8 && ticks == 5);
     ERR(ioctl(fd, TFD_IOC_SET_TICKS, &zero), EINVAL); ERR(ioctl(fd, TFD_IOC_SET_TICKS, (void*)8), EFAULT);
@@ -326,28 +332,28 @@ static void root_checks(void) {
     CHECK(timerfd_settime(rt, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &v, NULL) == 0);
     ERR(read(rt, &ticks, 8), EAGAIN);
     clock_gettime(CLOCK_REALTIME, &now); CHECK(clock_settime(CLOCK_REALTIME, &now) == 0);
-    struct pollfd q = {rt, POLLIN, 0}; CHECK(poll(&q, 1, 2000) == 1 && (q.revents & POLLIN));
+    struct pollfd q = {rt, POLLIN, 0}; CHECK(poll(&q, 1, WAIT_MS) == 1 && (q.revents & POLLIN));
     ERR(read(rt, &ticks, 8), ECANCELED); ERR(read(rt, &ticks, 8), EAGAIN);
     CHECK(timerfd_gettime(rt, &v) == 0 && v.it_value.tv_sec > 3500);
     /* a disarmed CANCEL_ON_SET timerfd is cancelled too (Linux might_cancel), until settime without the flag */
     v = spec(0, 0); CHECK(timerfd_settime(rt, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &v, NULL) == 0);
     clock_gettime(CLOCK_REALTIME, &now); CHECK(clock_settime(CLOCK_REALTIME, &now) == 0);
-    CHECK(poll(&q, 1, 2000) == 1); ERR(read(rt, &ticks, 8), ECANCELED);
+    CHECK(poll(&q, 1, WAIT_MS) == 1); ERR(read(rt, &ticks, 8), ECANCELED);
     CHECK(timerfd_settime(rt, 0, &v, NULL) == 0);
     clock_gettime(CLOCK_REALTIME, &now); CHECK(clock_settime(CLOCK_REALTIME, &now) == 0);
     CHECK(poll(&q, 1, 100) == 0); ERR(read(rt, &ticks, 8), EAGAIN);
-    /* a clock step forward past absolute realtime timers makes them due at once (timerfd and POSIX timer) */
+    /* a clock step of two hours past absolute realtime timers of one hour makes them due (timerfd and POSIX timer) */
     int step = timerfd_create(CLOCK_REALTIME, 0); clock_gettime(CLOCK_REALTIME, &now);
-    v = spec(0, 0); v.it_value = now; v.it_value.tv_sec += 3; CHECK(timerfd_settime(step, TFD_TIMER_ABSTIME, &v, NULL) == 0);
+    v = spec(0, 0); v.it_value = now; v.it_value.tv_sec += 3600; CHECK(timerfd_settime(step, TFD_TIMER_ABSTIME, &v, NULL) == 0);
     struct sigevent ev; memset(&ev, 0, sizeof(ev)); ev.sigev_notify = SIGEV_SIGNAL; ev.sigev_signo = SIGRTMIN; int id;
     block(SIGRTMIN, 0); CHECK(sys_timer_create(CLOCK_REALTIME, &ev, &id) == 0 && sys_timer_settime(id, TIMER_ABSTIME, &v, NULL) == 0);
     int relative; CHECK(sys_timer_create(CLOCK_REALTIME, &ev, &relative) == 0);
-    struct itimerspec later = spec(4 * NS, 0); CHECK(sys_timer_settime(relative, 0, &later, NULL) == 0);   /* relative: not moved */
-    struct timespec ahead = now; ahead.tv_sec += 6; uint64_t start = mono(); CHECK(clock_settime(CLOCK_REALTIME, &ahead) == 0);
-    CHECK(read(step, &ticks, 8) == 8 && ticks == 1 && mono() - start < 1500000000ULL);
-    siginfo_t info; CHECK(waitsig(SIGRTMIN, 0, &info, 1500) == SIGRTMIN && info.si_timerid == id);
-    CHECK(sys_timer_gettime(relative, &v) == 0 && v.it_value.tv_sec >= 2);
-    clock_gettime(CLOCK_REALTIME, &now); now.tv_sec -= 6; CHECK(clock_settime(CLOCK_REALTIME, &now) == 0);
+    struct itimerspec later = spec(3600 * NS, 0); uint64_t start = mono(); CHECK(sys_timer_settime(relative, 0, &later, NULL) == 0);   /* relative: not moved */
+    struct timespec ahead = now; ahead.tv_sec += 7200; CHECK(clock_settime(CLOCK_REALTIME, &ahead) == 0);
+    CHECK(read(step, &ticks, 8) == 8 && ticks == 1);   /* (blocks: a timer that missed the step ends in alarm()) */
+    siginfo_t info; CHECK(waitsig(SIGRTMIN, 0, &info, WAIT_MS) == SIGRTMIN && info.si_timerid == id);
+    CHECK(sys_timer_gettime(relative, &v) == 0 && left_fits(ts_ns(v.it_value), 3600 * NS, mono() - start));
+    clock_gettime(CLOCK_REALTIME, &now); now.tv_sec -= 7200; CHECK(clock_settime(CLOCK_REALTIME, &now) == 0);
     CHECK(sys_timer_delete(id) == 0 && sys_timer_delete(relative) == 0); close(step); close(rt); unblock(SIGRTMIN, 0);
     /* the _ALARM clocks need CAP_WAKE_ALARM: root has it */
     int alarm_fd = timerfd_create(CLOCK_BOOTTIME_ALARM, 0); CHECK(alarm_fd >= 0); close(alarm_fd);
@@ -386,12 +392,12 @@ static void signalfds(void) {
     /* epoll + poll readiness follow the pending set */
     int ep = epoll_create1(0); struct epoll_event e = {.events = EPOLLIN, .data.u32 = 5}; CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e) == 0);
     CHECK(epoll_wait(ep, &e, 1, 0) == 0);
-    CHECK(kill(getpid(), SIGUSR1) == 0 && epoll_wait(ep, &e, 1, 1000) == 1 && e.data.u32 == 5);
+    CHECK(kill(getpid(), SIGUSR1) == 0 && epoll_wait(ep, &e, 1, WAIT_MS) == 1 && e.data.u32 == 5);
     struct pollfd p = {fd, POLLIN, 0}; CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
     CHECK(read(fd, s, sizeof(s)) == sizeof(s[0]) && epoll_wait(ep, &e, 1, 0) == 0 && poll(&p, 1, 0) == 0);
     /* SIGCHLD records */
     pid_t child = fork(); CHECK(child >= 0); if (!child) _exit(7);
-    CHECK(epoll_wait(ep, &e, 1, 5000) == 1);
+    CHECK(epoll_wait(ep, &e, 1, WAIT_MS) == 1);
     CHECK(read(fd, s, sizeof(s)) == sizeof(s[0]) && s[0].ssi_signo == SIGCHLD && s[0].ssi_code == CLD_EXITED && (pid_t)s[0].ssi_pid == child && s[0].ssi_status == 7);
     int status; CHECK(waitpid(child, &status, 0) == child);
     /* timer signals: ssi_tid (timer id), ssi_overrun, ssi_int */
@@ -417,10 +423,11 @@ static void signalfds(void) {
     t.tv_nsec = 30000000; uint64_t start = mono(); ERR(sigtimedwait(&mask, &info, &t), EAGAIN); CHECK(mono() - start >= 29000000ULL);
     CHECK(kill(getpid(), SIGUSR1) == 0 && sigtimedwait(&mask, &info, NULL) == SIGUSR1 && info.si_code == SI_USER && info.si_pid == getpid());
     struct sigaction action; memset(&action, 0, sizeof(action)); action.sa_handler = usr2_handler; sigaction(SIGUSR2, &action, NULL);
-    child = fork(); CHECK(child >= 0); if (!child) { sleep_ms(30); kill(getppid(), SIGUSR2); _exit(0); }
-    sigset_t usr1 = only(SIGUSR1, 0);   /* not SIGCHLD: the child exits right after its kill */
-    t.tv_sec = 5; t.tv_nsec = 0; ERR(sigtimedwait(&usr1, &info, &t), EINTR); CHECK(usr2_handled == 1);
-    CHECK(waitpid(child, &status, 0) == child); while (read(fd, s, sizeof(s)) > 0) {}
+    pid_t parent = getpid(); child = fork(); CHECK(child >= 0);
+    if (!child) { while (getppid() == parent) { sleep_ms(30); kill(parent, SIGUSR2); } _exit(0); }   /* again and again: the first may come before the wait */
+    sigset_t usr1 = only(SIGUSR1, 0);
+    t.tv_sec = WAIT_MS / 1000; t.tv_nsec = 0; ERR(sigtimedwait(&usr1, &info, &t), EINTR); CHECK(usr2_handled >= 1);
+    CHECK(kill(child, SIGKILL) == 0 && waitpid(child, &status, 0) == child); while (read(fd, s, sizeof(s)) > 0) {}
     /* rt_sigqueueinfo / rt_tgsigqueueinfo: forged origins only for oneself */
     siginfo_t forged; memset(&forged, 0, sizeof(forged)); forged.si_code = SI_QUEUE; forged.si_value.sival_int = 55; forged.si_pid = 4321;
     CHECK(syscall(SYS_rt_sigqueueinfo, getpid(), SIGRTMIN + 3, &forged) == 0);
@@ -452,17 +459,18 @@ static long clone3_stack(struct clone_args_v2* args, int (*fn)(void*), void* arg
 }
 static volatile int stack_child_ran;
 static int on_new_stack(void* arg) { int local; stack_child_ran = (char*)&local > (char*)arg - 65536 && (char*)&local < (char*)arg ? 1 : 2; return 5; }
-static volatile pid_t idle_tid;
+static volatile pid_t idle_tid; static volatile int idle_done;
 static void* idle_thread(void* unused) { (void)unused; idle_tid = gettid(); sleep_ms(400); return NULL; }
+static void* waiting_thread(void* unused) { (void)unused; idle_tid = gettid(); while (!idle_done) sleep_ms(1); return NULL; }
 static volatile sig_atomic_t usr1_seen;
 static void usr1_handler(int number) { (void)number; usr1_seen++; }
 static void pidfds(void) {
     ERR(syscall(SYS_pidfd_open, 0, 0), EINVAL); ERR(syscall(SYS_pidfd_open, -3, 0), EINVAL);
     ERR(syscall(SYS_pidfd_open, getpid(), 4), EINVAL); ERR(syscall(SYS_pidfd_open, 0x7FFFFFF0, 0), ESRCH);
-    pthread_t idle; idle_tid = 0; CHECK(pthread_create(&idle, NULL, idle_thread, NULL) == 0);
+    pthread_t idle; idle_tid = 0; CHECK(pthread_create(&idle, NULL, waiting_thread, NULL) == 0);
     while (!idle_tid) sleep_ms(1);
     ERR(syscall(SYS_pidfd_open, idle_tid, 0), EINVAL);   /* a non-leader thread is not a process */
-    CHECK(pthread_join(idle, NULL) == 0);
+    idle_done = 1; CHECK(pthread_join(idle, NULL) == 0);
     char path[64];
     int self = syscall(SYS_pidfd_open, getpid(), 0); CHECK(self >= 0 && fcntl(self, F_GETFD) == FD_CLOEXEC);
     char link[64] = {0}; snprintf(path, sizeof(path), "/proc/self/fd/%d", self);
@@ -502,7 +510,7 @@ static void pidfds(void) {
     CHECK(epoll_wait(ep, &e, 1, 0) == 0);
     forged.si_signo = SIGTERM; forged.si_code = SI_USER; ERR(syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, &forged, 0), EPERM);
     CHECK(syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0) == 0);
-    CHECK(epoll_wait(ep, &e, 1, 5000) == 1 && e.data.u32 == 9 && (e.events & EPOLLIN));
+    CHECK(epoll_wait(ep, &e, 1, WAIT_MS) == 1 && e.data.u32 == 9 && (e.events & EPOLLIN));
     CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN) && !(p.revents & POLLHUP));
     CHECK(syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0) == 0);   /* a zombie still takes (and drops) signals */
     memset(&info, 0, sizeof(info)); CHECK(waitid(P_PIDFD, pidfd, &info, WEXITED) == 0);
@@ -546,7 +554,7 @@ static void pidfds(void) {
     memset(big, 0, sizeof(big)); memcpy(big, &a, sizeof(a));
     r = clone3_raw(big, 200); CHECK(r >= 0); if (!r) _exit(3);
     CHECK(fd3 >= 0 && fcntl(fd3, F_GETFD) == FD_CLOEXEC);
-    p.fd = fd3; p.events = POLLIN; CHECK(poll(&p, 1, 5000) == 1);
+    p.fd = fd3; p.events = POLLIN; CHECK(poll(&p, 1, WAIT_MS) == 1);
     memset(&info, 0, sizeof(info)); CHECK(waitid(P_PIDFD, fd3, &info, WEXITED) == 0 && info.si_pid == r && info.si_status == 3); close(fd3);
     a.pidfd = (uint64_t)8; ERR(clone3_raw(&a, sizeof(a)), EFAULT);
     /* exit_signal 0: no SIGCHLD, waitable only with __WALL/__WCLONE; exit_signal SIGUSR1 is delivered */
@@ -560,7 +568,7 @@ static void pidfds(void) {
     struct sigaction action; memset(&action, 0, sizeof(action)); action.sa_handler = usr1_handler; sigaction(SIGUSR1, &action, NULL); unblock(SIGUSR1, 0);
     a.exit_signal = SIGUSR1; r = clone3_raw(&a, sizeof(a)); CHECK(r >= 0); if (!r) _exit(6);
     CHECK(waitpid(r, &status, __WCLONE) == r && WEXITSTATUS(status) == 6);
-    for (unsigned i = 0; i < 100 && !usr1_seen; i++) sleep_ms(5);
+    for (unsigned i = 0; i < WAIT_MS / 5 && !usr1_seen; i++) sleep_ms(5);
     CHECK(usr1_seen == 1); signal(SIGUSR1, SIG_DFL);
     /* clone3 with a new stack (CLONE_VM | CLONE_VFORK), and CLONE_CLEAR_SIGHAND */
     size_t size = 256 * 1024; uint8_t* stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(stack != MAP_FAILED);

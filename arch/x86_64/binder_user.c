@@ -478,7 +478,7 @@ int main(void) {
         r = call(c, echo, ONEWAY, &p, TF_ONE_WAY, 0); CHECK(r.cmd == BR_TRANSACTION_COMPLETE, "one-way %u: %#x", i, r.cmd);
     }
     /* a synchronous call is not ordered after pending one-way calls (Linux neither): ask until all five ran */
-    for (uint64_t until = now_ms() + 3000;; usleep(20000)) {
+    for (uint64_t until = now_ms() + 60000;; usleep(20000)) {
         r = call(c, echo, GETSEQ, NULL, 0, 0);
         if (r.cmd != BR_REPLY || tr_u32(&r.tr, 0) == 5 || now_ms() > until) break;
         free_reply(c, &r);

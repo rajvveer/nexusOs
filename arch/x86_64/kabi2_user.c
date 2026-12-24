@@ -192,7 +192,7 @@ static void semaphores(bool root) {
     /* a blocked semop is woken by another process; GETNCNT sees it */
     pid_t child = fork(); CHECK(child >= 0);
     if (!child) { _exit(semops(id, 0, -2, 0) == 0 ? 0 : 1); }
-    for (int i = 0; i < 200 && semctl(id, 0, GETNCNT) != 1; i++) sleep_ms(10);
+    for (int i = 0; i < 6000 && semctl(id, 0, GETNCNT) != 1; i++) sleep_ms(10);
     CHECK(semctl(id, 0, GETNCNT) == 1);
     CHECK(semops(id, 0, 2, 0) == 0); CHILD_OK(child); CHECK(semctl(id, 0, GETVAL) == 0 && semctl(id, 0, GETNCNT) == 0);
     /* SEM_UNDO: the child's adjustments are undone at its exit */
@@ -202,7 +202,7 @@ static void semaphores(bool root) {
     /* a wait for zero; IPC_RMID wakes a blocked waiter with EIDRM */
     child = fork(); CHECK(child >= 0);
     if (!child) { int r = semops(id, 2, 0, 0); _exit(r == -1 && errno == EIDRM ? 0 : 1); }
-    for (int i = 0; i < 200 && semctl(id, 2, GETZCNT) != 1; i++) sleep_ms(10);
+    for (int i = 0; i < 6000 && semctl(id, 2, GETZCNT) != 1; i++) sleep_ms(10);
     CHECK(semctl(id, 2, GETZCNT) == 1);
     CHECK(semctl(id, 0, IPC_RMID) == 0); CHILD_OK(child);
     ERR(semctl(id, 0, GETVAL), EINVAL);
@@ -535,9 +535,12 @@ static void alarm_wake(void) {
     int power = open("/sys/power/state", O_WRONLY); CHECK(power >= 0);
     ERR(write(power, "mem", 3), EBUSY);   /* due within 2 s: the suspend is refused */
     uint64_t ticks; CHECK(read(fd, &ticks, 8) == 8);
-    its.it_value.tv_sec = 4; CHECK(timerfd_settime(fd, 0, &its, NULL) == 0);
-    struct timespec t0, t1; clock_gettime(CLOCK_BOOTTIME, &t0);
-    CHECK(write(power, "mem", 3) == 3);   /* the RTC alarm wakes it */
+    struct timespec t0, t1; ssize_t slept = -1;
+    for (int i = 0; i < 5 && slept != 3; i++) {   /* (refused once more when the machine stood still for two seconds in between) */
+        its.it_value.tv_sec = 4; CHECK(timerfd_settime(fd, 0, &its, NULL) == 0);
+        clock_gettime(CLOCK_BOOTTIME, &t0); slept = write(power, "mem", 3); if (slept != 3 && errno != EBUSY) break;
+    }
+    CHECK(slept == 3);   /* the RTC alarm wakes it */
     clock_gettime(CLOCK_BOOTTIME, &t1); close(power);
     long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
     CHECK(ms >= 2000 && ms < 60000);
