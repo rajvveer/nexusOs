@@ -15,7 +15,6 @@
 #include <stdint.h>
 #include <wayland-server.h>
 
-#define UI_ACT_CAPTURE_STOP 146   /* menu-bar screen-sharing indicator: stop all captures */
 #define AURORA_CAPTURE_CONF ".aurora/screen-capture.conf"   /* under $HOME: allow=/path lines (Settings > Privacy) */
 
 struct aurora_output;

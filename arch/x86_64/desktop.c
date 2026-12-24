@@ -2652,6 +2652,15 @@ static void shutdown_step(uint32_t now){
     /* keep the reason on screen for as long as the wait lasts */
     if(text&&(stage!=shutdown_stage||!shell_notice[0]||(int32_t)(notice_until-now)<1000))shell_message(text);
 }
+/* Every shell action has its own number, also those of other headers: two equal ones (the screen-sharing indicator once
+ * had the Android item's, so a click on it stopped nothing) do not compile here. */
+__attribute__((unused)) static void shell_actions_differ(int action){switch(action){
+    case 1:case 2:case 3:case 10:case 12:case 14:case 15:case 16:case 32:case 40:case 41:case 42:case 43:case 44:case 45:case 46:case 48:case 49:case 60:case 61:   /* app_commands */
+    case UI_ACT_LAUNCHPAD:case UI_ACT_ABOUT:case UI_ACT_SPOTLIGHT:case UI_ACT_LOCK:case UI_ACT_RESTART:case UI_ACT_SHUTDOWN:case UI_ACT_CONSOLE:case UI_ACT_SLEEP:
+    case UI_ACT_FORCEQUIT:case UI_ACT_CLOSEWIN:case UI_ACT_MINIMIZE:case UI_ACT_ZOOM:case UI_ACT_SHORTCUTS:case UI_ACT_NOTIFS:case UI_ACT_NEWFILE:
+    case UI_ACT_HIBERNATE:case UI_ACT_BATTERY:case UI_ACT_POWERDIALOG:case UI_ACT_SHUTDOWN_NOW:case UI_ACT_LOGOUT:case UI_ACT_SWITCHUSER:
+    case UI_ACT_ANDROID:case UI_ACT_ANDROID_STOP:case UI_ACT_CAPTURE_STOP:case UI_ACT_SETTINGS:case UI_ACT_INPUT_NEXT:
+    case AURORA_ACTION_NETWORK:case AURORA_ACTION_CLIPBOARD:case AURORA_ACTION_SCREENSHOT:case AURORA_ACTION_PREVIEW:case AURORA_ACTION_PLAYER:case AURORA_ACTION_DISKUTIL:break;}}
 static void shell_action(int action){
     if(!action)return;
     shell_canvas();
