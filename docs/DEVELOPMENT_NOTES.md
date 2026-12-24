@@ -1924,7 +1924,8 @@ native.h.
   enforced as Linux map_deny_write_exec: EACCES from mmap, mprotect, shmat and the exec of an image with a writable and
   executable segment; registrations go over fork, end with execve, and a vfork child's exit leaves them alone); the timer
   slack is the thread's; the RLIMIT_MSGQUEUE charge is summed over the queues; the key table and the request-key defaults
-  grow (keys: up to a page in 16 of RAM) and shrink again. kabi3_user.c test_own_state.
+  grow (keys: up to a page in 16 of RAM) and shrink again; fs.inotify.max_user_instances and max_user_watches count for each
+  user. Still for the whole system: O_ASYNC descriptions (128), file leases (64). kabi3_user.c test_own_state.
 - **ioctl/fcntl/prctl/sockopt surface** (audit): prctl options credentials.c does not handle now go to kabi3x.c
   (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting - cont3 has its own, keep one at the merge,
   TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE, MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
