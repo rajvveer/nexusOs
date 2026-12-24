@@ -11,7 +11,6 @@
 #include "../../kernel/string.h"
 
 struct ip4_stats ip4_counters;
-static uint16_t ip_id;
 
 bool ip4_local_address(uint32_t address) {
     if (ip6h_is(address)) {
@@ -51,6 +50,7 @@ static void header(uint8_t* p, uint32_t src, uint32_t dst, uint8_t protocol, uns
 #define HOLD_NS 3000000000ULL
 int ip4_hold_unresolved;
 static struct { bool used; uint32_t nexthop; uint64_t since; unsigned length; uint8_t* frame; } hold[HOLD_MAX];
+static void reasm_expire(uint64_t now);
 static void hold_drop(unsigned i) { arena_free((uint64_t)hold[i].frame, hold[i].length); hold[i].used = false; }
 static void hold_add(struct netdev* dev, uint32_t nexthop, const uint8_t* packet, unsigned length) {
     unsigned slot = HOLD_MAX, oldest = 0;
@@ -74,6 +74,7 @@ void ip4_hold_poll(uint64_t now) {
             hold_drop(i);
         } else if (now - hold[i].since > HOLD_NS) { hold_drop(i); if (netdev_eth0) netdev_eth0->stats.tx_dropped++; }
     }
+    reasm_expire(now);
 }
 /* Hand one complete IPv4 packet to its interface. */
 static int transmit(struct netdev* dev, const struct ip6a* nexthop, bool broadcast, const uint8_t* packet, unsigned length) {
@@ -175,7 +176,10 @@ int ip4_output(uint32_t src, uint32_t dst, uint8_t protocol, const void* payload
     if (dev == netdev_lo) mtu = 1500;   /* the loopback ring's slots */
     unsigned total = raw ? length : length + 20;
     uint8_t small[1600]; uint8_t* packet = total <= sizeof(small) ? small : (void*)arena_alloc(total); if (!packet) return -105;
-    uint16_t id = ip_id++;
+    /* The identification matters only for a packet that may be fragmented (RFC 6864): 0 with DF, else random. A counter
+     * would tell every host that gets an answer how much this machine sends to others, which finds its connections. */
+    bool df = raw ? (((const uint8_t*)payload)[6] & 0x40) != 0 : dontfrag || (df_when_fits && total <= mtu);
+    uint16_t id = df ? 0 : (uint16_t)net_random32();
     if (raw) {
         memcpy(packet, payload, length); put16(packet + 2, (uint16_t)total);
         if (!be16(packet + 4)) put16(packet + 4, id);
@@ -183,7 +187,7 @@ int ip4_output(uint32_t src, uint32_t dst, uint8_t protocol, const void* payload
         if (!be32(packet + 12)) put32(packet + 12, src);
         uint16_t sum = ip_checksum(packet, (uint16_t)ihl); memcpy(packet + 10, &sum, 2);
     } else {
-        header(packet, src, dst, protocol, total, id, dontfrag || (df_when_fits && total <= mtu) ? 0x4000 : 0, ttl, tos);
+        header(packet, src, dst, protocol, total, id, df ? 0x4000 : 0, ttl, tos);
         if (length) memcpy(packet + 20, payload, length);
     }
     int result = filter_out(packet, total, dev, mark, NF_INET_LOCAL_OUT);
@@ -265,7 +269,7 @@ void ip4_input_device(struct netdev* dev, const void* packet, unsigned length) {
     netdev_rx_current = saved;
 }
 /* Fragment reassembly: queues keyed by (source, destination, id, protocol); RFC 5722-style rejection of overlaps;
- * 64 queues and 256 KiB at most; a queue lives 30 s. */
+ * 64 queues and 256 KiB at most (the oldest datagram makes room); a queue lives 30 s. */
 #define REASM_QUEUES 64
 #define REASM_BYTES (256U * 1024U)
 struct fragment { struct fragment* next; unsigned offset, length; uint8_t data[]; };
@@ -276,13 +280,17 @@ struct reasm {
     uint8_t header[60]; unsigned header_length;
     struct fragment* fragments;
     uint64_t expires_ns;
-    struct netdev* dev;
+    struct netdev* dev;                   /* where the first piece arrived (a reference) */
 };
 static struct reasm queues[REASM_QUEUES];
-static unsigned reasm_bytes;
+static unsigned reasm_bytes, reasm_open;
 static void reasm_free(struct reasm* q) {
     while (q->fragments) { struct fragment* f = q->fragments; q->fragments = f->next; reasm_bytes -= sizeof(*f) + f->length; net_free(f, sizeof(*f) + f->length); }
-    q->used = false;
+    if (q->dev) netdev_release(q->dev);
+    q->dev = NULL; q->used = false; reasm_open--;
+}
+static void reasm_expire(uint64_t now) {   /* (ip4_hold_poll) */
+    for (unsigned i = 0; reasm_open && i < REASM_QUEUES; i++) if (queues[i].used && (queues[i].expires_ns <= now || (queues[i].dev && !queues[i].dev->present))) reasm_free(&queues[i]);
 }
 void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
     const uint8_t* p = data; unsigned ihl = (p[0] & 15) * 4u;
@@ -303,7 +311,8 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
     if (!q) {
         if (!spare) { reasm_free(oldest); spare = oldest; }   /* evict the oldest incomplete datagram */
         q = spare; memset(q, 0, sizeof(*q)); q->used = true; q->src = src; q->dst = dst; q->id = id; q->protocol = protocol;
-        q->expires_ns = now + 30000000000ULL; q->dev = netdev_rx_current;
+        q->expires_ns = now + 30000000000ULL; q->dev = netdev_rx_current; if (q->dev) netdev_retain(q->dev);
+        reasm_open++;
     }
     if (q->bad) return;
     if (!more) { if (q->last_seen && q->total != offset + part) { q->bad = true; return; } q->last_seen = true; q->total = offset + part; }
@@ -313,7 +322,11 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
             if (f->offset == offset && f->length == part) return;   /* exact duplicate */
             q->bad = true; return;                                   /* overlap: the datagram is discarded */
         }
-    if (reasm_bytes + sizeof(struct fragment) + part > REASM_BYTES) { reasm_free(q); return; }
+    while (reasm_bytes + sizeof(struct fragment) + part > REASM_BYTES) {   /* a few incomplete datagrams must not block all others */
+        struct reasm* old = NULL;
+        for (unsigned i = 0; i < REASM_QUEUES; i++) if (queues[i].used && &queues[i] != q && (!old || queues[i].expires_ns < old->expires_ns)) old = &queues[i];
+        reasm_free(old ? old : q); if (!old) return;
+    }
     struct fragment* f = net_alloc(sizeof(*f) + part); if (!f) return;
     f->offset = offset; f->length = part; memcpy(f->data, p + ihl, part);
     struct fragment** link = &q->fragments; while (*link && (*link)->offset < offset) link = &(*link)->next;
@@ -329,10 +342,14 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
     for (struct fragment* g = q->fragments; g; g = g->next) memcpy(packet + q->header_length + g->offset, g->data, g->length);
     put16(packet + 2, (uint16_t)whole); put16(packet + 6, 0); packet[10] = packet[11] = 0;
     uint16_t sum = ip_checksum(packet, (uint16_t)q->header_length); memcpy(packet + 10, &sum, 2);
-    struct netdev* saved = netdev_rx_current; netdev_rx_current = q->dev;
+    struct netdev* saved = netdev_rx_current, *arrival = q->dev; if (arrival) netdev_retain(arrival);
     reasm_free(q);
-    if (loopback) ip_loopback_queue(packet, (uint16_t)whole); else ip_handle_packet(packet, (uint16_t)whole);
-    netdev_rx_current = saved;
+    if (!arrival || arrival->present) {   /* (the interface may be gone since the first piece) */
+        netdev_rx_current = arrival;
+        if (loopback) ip_deliver_reassembled(packet, (uint16_t)whole, 1); else ip_handle_packet(packet, (uint16_t)whole);   /* (a slot of the loopback ring holds 1500 bytes) */
+        netdev_rx_current = saved;
+    }
+    if (arrival) netdev_release(arrival);
     arena_free((uint64_t)packet, whole);
 }
 /* Local delivery hook (kernel/ip.c, after validation): filter INPUT, then copies for raw and ping sockets.

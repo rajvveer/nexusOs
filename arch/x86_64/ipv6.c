@@ -333,17 +333,23 @@ static void fragment_input(struct netdev* dev, const uint8_t* p, unsigned length
             if (f->offset == fragment_offset && f->length == part) return;   /* duplicate */
             goto discard;                                                    /* RFC 5722 overlap */
         }
-    if (reasm_bytes + sizeof(struct fragment6) + part + (fragment_offset ? 0 : offset + length) > REASM_BYTES) goto discard;
+    while (reasm_bytes + sizeof(struct fragment6) + part + (fragment_offset ? 0 : offset + length) > REASM_BYTES) {   /* the oldest other datagram makes room */
+        struct reasm6* old = NULL;
+        for (unsigned i = 0; i < REASM_QUEUES; i++) if (queues[i].used && &queues[i] != q && (!old || queues[i].expires_ns < old->expires_ns)) old = &queues[i];
+        if (!old) goto discard;
+        reasm6_free(old); ip6_stats.reasm_fails++;
+    }
     struct fragment6* f = net_alloc(sizeof(*f) + part); if (!f) goto discard;
     f->offset = fragment_offset; f->length = part; memcpy(f->data, fh + 8, part);
     struct fragment6** link = &q->fragments; while (*link && (*link)->offset < fragment_offset) link = &(*link)->next;
     f->next = *link; *link = f; q->received += part; reasm_bytes += sizeof(*f) + part;
     if (!fragment_offset && !q->first_seen) {
-        q->unfragmentable = net_alloc(offset); q->first_packet = net_alloc(length);
-        if (!q->unfragmentable || !q->first_packet) goto discard;
-        memcpy(q->unfragmentable, p, offset); q->unfragmentable_length = offset; q->next_offset = next_offset; q->next_header = fh[0];
-        memcpy(q->first_packet, p, length); q->first_length = length; reasm_bytes += offset + length;
-        q->first_seen = true;
+        q->unfragmentable = net_alloc(offset); if (!q->unfragmentable) goto discard;
+        q->unfragmentable_length = offset; reasm_bytes += offset;   /* (each length with its block: reasm6_free needs both) */
+        q->first_packet = net_alloc(length); if (!q->first_packet) goto discard;
+        q->first_length = length; reasm_bytes += length;
+        memcpy(q->unfragmentable, p, offset); q->next_offset = next_offset; q->next_header = fh[0];
+        memcpy(q->first_packet, p, length); q->first_seen = true;
     }
     if (!q->last_seen || !q->first_seen || q->received != q->total) return;
     /* the lengths add up; the pieces must also lie end to end: one that came before the last fragment may reach beyond the total */

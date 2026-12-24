@@ -663,6 +663,7 @@ uint32_t conntrack_expiration_ms(const struct nf_packet* p);
 bool conntrack_tuple_field(const struct nf_packet* p, int direction, unsigned field, uint8_t* out, unsigned* length);
 void conntrack_track(struct nf_packet* p);
 void conntrack_lookup(struct nf_packet* p);
+void conntrack_drop(struct nf_packet* p);
 bool conntrack_nat_pending(const struct nf_packet* p, int manip);
 void conntrack_nat_done(struct nf_packet* p, int manip);
 int conntrack_nat_bind(struct nf_packet* p, int manip, const struct ip6a* low, const struct ip6a* high, uint16_t port_low, uint16_t port_high,
@@ -1106,7 +1107,7 @@ static int nat_step(struct eval* e, struct nft_chain** chains, unsigned n, int m
     if (p->writable && conntrack_nat_translate(p, p->writable, p->length, manip)) p->nat_changed = true;
     return NF_ACCEPT;
 }
-int nf_hook(struct nf_packet* p) {
+static int run_hook(struct nf_packet* p) {
     if (!live) return NF_ACCEPT;
     bool first = p->hook == NF_INET_PRE_ROUTING || p->hook == NF_INET_LOCAL_OUT;
     int manip = first ? 1 : (p->hook == NF_INET_POST_ROUTING || p->hook == NF_INET_LOCAL_IN) ? 0 : -1;
@@ -1143,6 +1144,7 @@ int nf_hook(struct nf_packet* p) {
     if (!nat_done && (nn || conntrack_any_nat())) { if (nat_step(&e, nat, nn, manip) == NF_DROP) return NF_DROP; }
     return NF_ACCEPT;
 }
+int nf_hook(struct nf_packet* p) { int verdict = run_hook(p); if (verdict == NF_DROP) conntrack_drop(p); return verdict; }
 bool nf_active(void) { return any_base; }
 /* any nat chain registered: the ingress paths give nf_hook a writable copy and decide again after it */
 bool nf_nat_active(void) {

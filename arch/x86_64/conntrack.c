@@ -1,8 +1,10 @@
 /* Connection tracking for the nf_tables filter (nft.c). Tracks TCP, UDP, ICMP and ICMPv6 flows by their original
  * and reply tuples and gives each packet an IP_CT_* state (NEW / ESTABLISHED / RELATED / INVALID, +REPLY) that the
  * `ct state` expression reads. ICMP/ICMPv6 error messages that quote a tracked packet are RELATED. TCP gets a small
- * state machine (SYN -> SYN/ACK -> established, FIN/RST shorten the timeout); UDP becomes assured after a reply.
- * Entries expire on a per-protocol timeout (conntrack_poll). Everything runs under the kernel lock, like the hooks.
+ * state machine (SYN -> SYN/ACK -> established, FIN/RST shorten the timeout); UDP becomes assured after a reply, TCP
+ * when the handshake is complete. Entries expire on a per-protocol timeout (conntrack_poll); an entry whose first packet
+ * a hook dropped goes at once (conntrack_drop), and a full table gives up the entry it can spare best (evict_one).
+ * Everything runs under the kernel lock, like the hooks.
  *
  * NAT (Linux nf_nat): a connection's first packet meets the nat chains of each NAT hook once (dst manip at
  * PREROUTING/OUTPUT: dnat, redirect; src manip at POSTROUTING/INPUT: snat, masquerade); a binding changes the reply
@@ -144,7 +146,18 @@ static void tcp_transition(struct conntrack* c, const struct nf_packet* p, bool 
     if (flags & 0x01) { if (c->state < TCP_FIN) c->state = TCP_FIN; return; } /* FIN */
     if ((flags & 0x12) == 0x12) { if (!reply) ; else c->state = TCP_SYN_RECV; }   /* SYN|ACK from the responder */
     else if (flags & 0x02) c->state = reply ? c->state : TCP_SYN_SENT;        /* SYN */
-    else if ((flags & 0x10) && c->state == TCP_SYN_RECV) c->state = TCP_ESTABLISHED;   /* ACK completes the handshake */
+    else if ((flags & 0x10) && c->state == TCP_SYN_RECV) { c->state = TCP_ESTABLISHED; c->assured = true; c->status |= IPS_ASSURED; }   /* ACK completes the handshake */
+}
+/* A full table: flows without an answer (a flood of new ones) and finished ones go first, then answered datagram flows,
+ * established TCP connections last; among equals the one that is idle for the longest time. */
+static void evict_one(void) {
+    struct conntrack** victim = NULL; unsigned lowest = 0; uint64_t oldest = 0;
+    for (struct conntrack** link = &entries; *link; link = &(*link)->next) {
+        const struct conntrack* c = *link; uint64_t seen = c->expires_ns - (uint64_t)timeout_s(c) * 1000000000ULL;
+        unsigned worth = !c->assured || c->state >= TCP_FIN ? 0 : c->orig.proto == IPPROTO_TCP ? 2 : 1;
+        if (!victim || worth < lowest || (worth == lowest && seen < oldest)) { victim = link; lowest = worth; oldest = seen; }
+    }
+    if (victim) ct_free(victim);
 }
 
 /* Assign p->ct and p->ct_info. `update` (the first hook a packet meets: PRE_ROUTING / LOCAL_OUT) advances the
@@ -180,7 +193,7 @@ static void classify(struct nf_packet* p, bool update) {
         return;
     }
     if (!update) { p->ct = NULL; p->ct_info = IP_CT_NEW; return; }   /* not seen at the first hook: treat as new */
-    if (count >= CT_MAX) { p->ct = NULL; p->ct_info = IP_CT_NEW; return; }
+    if (count >= CT_MAX) evict_one();
     struct conntrack* c = net_alloc(sizeof(*c)); if (!c) { p->ct = NULL; p->ct_info = IP_CT_NEW; return; }
     memset(c, 0, sizeof(*c)); c->orig = t; c->reply = invert(&t); c->id = next_id++; c->status = IPS_CONFIRMED;
     if (t.proto == IPPROTO_TCP) tcp_transition(c, p, false);
@@ -190,6 +203,16 @@ static void classify(struct nf_packet* p, bool update) {
 }
 void conntrack_track(struct nf_packet* p) { classify(p, true); }
 void conntrack_lookup(struct nf_packet* p) { classify(p, false); }
+/* A hook dropped `p`: if it is the packet that made its entry, there is no connection (Linux confirms an entry only when
+ * its first packet has passed every hook). Our own reject answer may have been counted as a reply meanwhile. */
+void conntrack_drop(struct nf_packet* p) {
+    for (struct conntrack** link = &entries; p->ct && *link; link = &(*link)->next) {
+        if (*link != p->ct) continue;
+        if (p->ct_info == IP_CT_NEW && (*link)->packets[0] == 1) ct_free(link);
+        break;
+    }
+    p->ct = NULL;
+}
 /* The `ct state` bitmask (nft_ct) for p->ct_info. */
 uint32_t conntrack_state_bits(const struct nf_packet* p) {
     switch (p->ct_info) {
@@ -333,13 +356,13 @@ int conntrack_nat_bind(struct nf_packet* p, int manip, const struct ip6a* low, c
         uint32_t get_random_u32_below(uint32_t ceiling);   /* random.c: NF_NAT_RANGE_PROTO_RANDOM draws from the CRNG (was the TSC) */
         uint32_t span = (uint32_t)hi - lo + 1, start = random ? get_random_u32_below(span) : (original >= lo && original <= hi ? original - lo : (uint32_t)(c->id * 2654435761u) % span);
         bool found = false;
-        for (uint32_t i = 0; i < span && i < 65536; i++) {
-            uint16_t candidate = (uint16_t)(lo + (start + i) % span);
+        for (uint32_t i = 0; i < span && i < 128; i++) {   /* each try walks the table: some ports in a row, then random ones (Linux: 128 a round) */
+            uint16_t candidate = (uint16_t)(lo + (i < 32 || span <= 128 ? (start + i) % span : get_random_u32_below(span)));
             if (is_icmp) reply.src_port = candidate; else *port = candidate;
             if (!manip && !reply_taken(c, &reply)) { found = true; break; }
             if (manip) { found = true; break; }
         }
-        if (!found) return -28;   /* every port of the range is in use */
+        if (!found) return -28;   /* no free port of the range found */
     }
     c->reply = reply;
     if (manip) c->status |= IPS_DST_NAT | IPS_DST_NAT_DONE; else c->status |= IPS_SRC_NAT | IPS_SRC_NAT_DONE;
