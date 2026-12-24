@@ -5,11 +5,15 @@
  * only on what needs nothing else:
  *   - anonymous private areas (no memory file, file, image, framebuffer or device memory): no page-cache, file or
  *     refcount state of other objects is touched;
- *   - mprotect may split such areas, mmap inserts a new one, madvise(DONTNEED/FREE) zaps their pages: the VMA list only
- *     grows here and no area is ever freed, so code that walks another space's list with the big lock alone (rename and
- *     mount updates of file mappings, /proc/PID/maps) never sees freed memory - at worst a split half-way (an anonymous
- *     area it does not look at). munmap, MAP_FIXED, file/shared/locked/mlockall mappings and every error take the locked
- *     path (NOBKL_SLOW; native_dispatch then decides and reports exactly as before).
+ *   - mprotect may split such areas and merges equal neighbours again (areas_merge: bionic needs it), mmap inserts a new
+ *     one, madvise(DONTNEED/FREE) zaps their pages. No area is freed here: one that a merge took out of the list keeps its
+ *     links and waits on space->retired (kernel.c areas_reap frees it), so code that walks another space's list with the
+ *     big lock alone (rename and mount updates of file mappings, /proc/PID/maps) never sees freed memory - at worst a split
+ *     or merge half-way (an anonymous area it does not look at). munmap, MAP_FIXED, file/shared/locked/mlockall mappings
+ *     and every error take the locked path (NOBKL_SLOW; native_dispatch then decides and reports exactly as before).
+ *   - these calls do not wait at the I/O barrier (blockio.c), so a task of the same process may be asleep in a disk wait
+ *     inside the locked fault path: it looks areas and slots up again after a sleep where they can be anonymous (swap-in),
+ *     and page tables are never freed here.
  * Everyone else who edits this space's areas or page tables holds its vm_lock too: the big-lock holder of a sibling
  * thread (kernel_lock_acquire takes the own space lock), the unlocked fault path, reclaim, ptrace/space_access, the
  * cross-space file-mapping updates. Nothing here touches user memory while the lock is held (a fault would take the big
@@ -48,6 +52,18 @@ static bool nb_split(struct address_space* s, uint64_t at) {   /* the area at `a
     struct vm_area* b = (void*)page_alloc(); if (!b) return false;
     *b = *a; b->start = at; b->offset += at - a->start;
     __atomic_store_n(&a->next, b, __ATOMIC_RELEASE); a->end = at; return true;
+}
+/* areas_merge (kernel.c) for [start, end) of space `s`: the merged-away area goes to the retired list, its own `next` stays
+ * valid for a reader that stands on it. */
+#define NB_RETIRED_MAX 16   /* more: the next mprotect takes the locked path, which frees them */
+static void nb_merge(struct address_space* s, uint64_t start, uint64_t end) {
+    for (struct vm_area* a = s->maps; a && a->start <= end;) {
+        struct vm_area* b = a->next;
+        if (!b || a->end < start || !area_mergeable(a, b)) { a = b; continue; }
+        a->end = b->end; __atomic_store_n(&a->next, b->next, __ATOMIC_RELEASE);
+        if (s->lookup_hint == b) s->lookup_hint = a;
+        b->retired_next = s->retired; s->retired = b; s->retired_count++;
+    }
 }
 /* page_change(prot >= 0) of space `s` (anonymous private areas: COW stays write-protected while the frame is shared). */
 static void nb_page_prot(struct address_space* s, uint64_t physical, unsigned level, uint64_t base, uint64_t start, uint64_t end, unsigned prot, unsigned* changed) {
@@ -110,10 +126,11 @@ int64_t space_protect_unlocked(uint64_t address, uint64_t length, uint64_t prot)
     uint64_t end = address + length, removed = 0, added = 0;
     if (!user_range(address, length)) return NOBKL_SLOW;
     nb_lock(s);
-    if (!nb_covered(s, address, end, true, prot, &removed, &added) || !nb_growth(s, 0, removed, added) ||
+    if (s->retired_count >= NB_RETIRED_MAX || !nb_covered(s, address, end, true, prot, &removed, &added) || !nb_growth(s, 0, removed, added) ||
         !nb_split(s, address) || !nb_split(s, end)) { nb_unlock(s); return NOBKL_SLOW; }   /* (a split that happened stays: harmless) */
     for (struct vm_area* a = space_area(s, address); a && a->start < end; a = a->next) a->prot = (unsigned)prot;
     unsigned changed = 0; nb_page_prot(s, s->root, 3, 0, address, end, (unsigned)prot, &changed);
+    nb_merge(s, address, end);
     if (changed) space_flush_lazy(s);   /* nothing resident changed: no CPU can hold a stale entry */
     nb_unlock(s);
     return 0;

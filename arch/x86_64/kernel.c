@@ -368,7 +368,7 @@ static bool clock_ns(uint32_t id, uint64_t* value) {
  * seqlock): not the CPU-time clocks (2, 3, negative ids), which walk task records under the big lock. */
 bool native_clock_unlocked(uint32_t id, uint64_t* value, bool resolution) {
     if (id == 2 || id == 3 || (int32_t)id < 0 || !clock_ns(id, value)) return false;
-    if (resolution) *value = id == 5 || id == 6 ? 1000000 : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
+    if (resolution) *value = id == 5 || id == 6 ? COARSE_CLOCK_NS : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
     return true;
 }
 static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_t remaining) {
@@ -406,6 +406,7 @@ struct address_space {
     struct address_space* next; struct vm_area* maps;
     uint64_t root, map_hint, brk, brk_floor; unsigned references; bool dumpable;
     struct vm_area* lookup_hint; /* last VMA found (cleared when that VMA is released) */
+    struct vm_area* retired; unsigned retired_count; /* lock3b: VMAs an unlocked mprotect merged away (vm_nobkl.inc), freed by areas_reap */
     volatile int vm_lock; /* maps, lookup_hint and the user page tables (see space_lock_task) */
     uint64_t arg_start, arg_end, env_start, env_end; /* argv/envp strings on the initial stack (/proc/pid/cmdline) */
     bool lock_future, lock_onfault; /* mlockall MCL_FUTURE [MCL_ONFAULT]: new mappings are locked (Linux def_flags) */
@@ -482,8 +483,20 @@ struct vm_area {
     uint64_t physical; uint32_t physical_token; uint64_t physical_cache;   /* framebuffer set + physical: device pages of a host GPU blob (drm.c) */
     bool locked;               /* mlock/mlockall/MAP_LOCKED (Linux VM_LOCKED): counts against RLIMIT_MEMLOCK */
     const uint8_t* image_memory; uint64_t image_begin, image_end;
+    struct vm_area* retired_next; /* lock3b: on address_space.retired */
     char path[FAT32_PATH_MAX]; /* mapped file name for /proc/pid/maps */
 };
+/* lock3b: free the areas that an mprotect without the big lock merged into their neighbours. Another space's list is walked
+ * with the big lock alone, and a task asleep in a disk wait may hold area pointers, so they go only where munmap frees
+ * areas: in a call that holds the big lock and came through the I/O barrier, or with the space. */
+static void areas_reap(struct address_space* space) {
+    while (space->retired) {
+        struct vm_area* area = space->retired; space->retired = area->retired_next;
+        if (space->lookup_hint == area) space->lookup_hint = NULL;
+        page_free((uint64_t)area);
+    }
+    space->retired_count = 0;
+}
 static void area_release(struct vm_area* area) {
     if (active_space->lookup_hint == area) active_space->lookup_hint = NULL;
     if (area->framebuffer) { if (area->physical) device_physical_release(area->physical_token); else framebuffer_release(); }
@@ -600,15 +613,22 @@ static void page_change(uint64_t physical, unsigned level, uint64_t base,
     }
 }
 static int area_unmap(uint64_t start, uint64_t end);
+static uint64_t* vm_next_slot(uint64_t root, uint64_t* va, uint64_t end);   /* vm_reclaim.inc */
 /* process.c terminate (Linux exit_mm): the last user of an address space drops its mappings before the parent hears of
  * the exit (System V shm_nattch, mapped files); the page-table root goes when the zombie is released. */
 void space_exit_mappings(void) {
     if (active_space == &kernel_space || active_space->references != 1) return;
-    /* lock3b: 32 MiB of address space at a time (only resident pages cost), CPUs waiting for the big lock let in between
-     * (exit_group of a large renderer held it 30-300 ms, perf3); a failed step (write-back error) ends it as before */
+    /* lock3b: 16 existing page tables (at most 32 MiB of resident pages) at a time, CPUs waiting for the big lock let in
+     * between (exit_group of a large renderer held it 30-300 ms, perf3). Missing tables cost nothing, so a sparse terabyte
+     * reservation is one step. A failed step (write-back error) ends it as before; one that finds no memory to split an
+     * area (the out-of-memory killer's victim) is done at once, which needs no split. */
     while (areas) {
-        uint64_t start = areas->start, end = areas->end - start > (32ULL << 20) ? start + (32ULL << 20) : areas->end;
-        if (area_unmap(start, end)) return;
+        uint64_t start = areas->start, end = start;
+        for (unsigned tables = 16; tables && end < USER_END && vm_next_slot(process_root, &end, USER_END); tables--) end = (end | 0x1FFFFFULL) + 1;
+        if (end <= start || end > USER_END) end = USER_END;
+        int error = area_unmap(start, end);
+        if (error == -12) error = area_unmap(USER_START, USER_END);
+        if (error) return;
         kernel_lock_break();
     }
 }
@@ -618,7 +638,7 @@ static int area_unmap(uint64_t start, uint64_t end) {
     page_change(process_root, 3, 0, start, end, -1);
     space_flush(active_space); /* before the freed frames can be reused */
     struct vm_area** link = &areas;
-    while (*link) {
+    while (*link && (*link)->start < end) {   /* (sorted by address) */
         struct vm_area* a = *link;
         if (a->start >= start && a->end <= end) { *link = a->next; area_release(a); }
         else link = &a->next;
@@ -861,6 +881,7 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
         if (!slot || (*slot & need) != need) break;
         if (*slot & MMIO) break;   /* possibly outside the direct map (a framebuffer above 4 GiB) */
         if (force && page_references(*slot & ADDRESS) != 1) {   /* page cache or fork sharing: break it like a COW fault */
+            if (!(a = space_area(space, va))) break;   /* again: the fault above may have slept (own space), and mprotect runs without the big lock */
             uint64_t old = *slot & ADDRESS, copy = frame_alloc(); if (!copy) break;
             memcpy(phys_to_virt(copy), phys_to_virt(old), PAGE);
             *slot = copy | page_flags(a->prot); space_flush_page(space, page); page_free(old);
@@ -1013,6 +1034,7 @@ void space_release(struct address_space* space) {
     *link = space->next;
     page_change(space->root, 3, 0, USER_START, USER_END, -1);
     while (space->maps) { struct vm_area* area = space->maps; space->maps = area->next; area_release(area); }
+    areas_reap(space);
     page_free(space->root); page_free((uint64_t)space);
 }
 static bool clone_pages(struct address_space* source, struct address_space* child, uint64_t physical, unsigned level, uint64_t base) {
@@ -1955,6 +1977,7 @@ static void areas_merge(uint64_t start, uint64_t end) {
     }
 }
 static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
+    if (active_space->retired && !block_io_busy()) areas_reap(active_space);
     if ((address & (PAGE - 1)) || (prot & ~7ULL) || length > USER_END - USER_START) return -22;
     if (!length) return 0;
     length = (length + PAGE - 1) & ~(PAGE - 1);
@@ -1980,6 +2003,7 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
     space_flush_lazy(active_space); return 0;   /* lazy: narrowing frees no page table */
 }
 static int memory_unmap(uint64_t address, uint64_t length) {
+    if (active_space->retired && !block_io_busy()) areas_reap(active_space);
     if (!length || length > USER_END - USER_START || (address & (PAGE - 1))) return -22;
     length = (length + PAGE - 1) & ~(PAGE - 1);
     return user_range(address, length) ? area_unmap(address, address + length) : -22;
@@ -3232,7 +3256,8 @@ static int64_t memory_file_read_breaking(struct memory_file* m, uint64_t buffer,
     return (int64_t)done;
 }
 static int64_t description_read(struct open_file* f, uint64_t buffer, uint64_t count, uint64_t offset, bool positional) {
-    bool may_break = read_step_break; read_step_break = false;   /* lock3b */
+    /* lock3b: not where another descriptor or thread shares the file position (it would read the same bytes in a break) */
+    bool may_break = read_step_break && (positional || (f->references - f->kernel_references <= 1 && active_descriptors->references <= 1)); read_step_break = false;
     if ((f->flags & 3) == 1 || (f->flags & 0x200000)) return -9;   /* write-only, or O_PATH */
     if (f->kind == FD_MEMORY) {
         if (!positional) offset = f->position;

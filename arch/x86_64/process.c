@@ -661,6 +661,9 @@ static void terminate(void) {
     struct task* t = current;
     if (!t) panic("task exit outside user execution");
     if (t->zapped && !t->process->exiting) { user_termination_signal = 0; user_result = 0; }   /* a thread exec or io-wq ended */
+    /* The exit status first: what follows may sleep, and the two globals then belong to whoever exits next. */
+    bool killed = user_termination_signal != 0;
+    t->status = killed ? (int)user_termination_signal : (user_result & 255) << 8;
     /* What follows may run filesystem code (io_uring/AIO file release, exit_mm write-back, orphan inodes): never inside
      * another task's disk wait. A task killed in an I/O-free call (poll, futex, nanosleep) skipped the barrier. */
     t->io_free = false; block_io_barrier();
@@ -671,10 +674,9 @@ static void terminate(void) {
         if (last_user && q->io_workers) for (struct task* w = tasks; w; w = w->next) if (w->process == q && w->io_worker) task_io_worker_zap(w->pid);
         if (t->io_worker) q->io_workers--;
     }
-    t->status = user_termination_signal ? (int)user_termination_signal : (user_result & 255) << 8;
     struct process* p = t->process;
     if (t->pid == p->pid) p->uid = task_kernel_uid();
-    if (user_termination_signal && !p->exiting) { p->status = t->status; p->exiting = true; wake_process(p); }
+    if (killed && !p->exiting) { p->status = t->status; p->exiting = true; wake_process(p); }
     if (!p->exiting && t->pid == p->pid) p->status = t->status;
     /* kabi3 r3: Linux exit_files in do_exit - the last user of the descriptor table closes its descriptors now, under the
      * barrier taken above, not in the reaper pass: when a wait*, waitid, pidfd, SIGCHLD or a tracer's report shows the
@@ -682,6 +684,12 @@ static void terminate(void) {
      * returned). The empty table and the system-wide prune stay with the reaper (release_exit_resources), off this path. */
     fd_table_exit_close(t->descriptors);
     for (struct task* other = tasks; other; other = other->next) if (other->tracer == t) ptrace_untrace(other); /* tracer gone: detach */
+    /* Linux exit_mm: the last thread drops the mappings (shm_nattch, mapped files) while it can still sleep, before any
+     * waitpid can see the exit; the page tables go when the zombie is released */
+    if (t->space) { uint64_t peak = space_resident_pages(t->space) * 4; if (peak > p->maxrss_kb) p->maxrss_kb = peak; }   /* kabi3: before the mappings go (LTP getrusage03) */
+    if (p->threads == 1 && t->space == space_current()) space_exit_mappings();
+    /* After the mappings: their steps let other CPUs in, and a tracer that heard of the exit before the zombie state below
+     * would find nothing to collect and sleep for good. */
     if (t->tracer) {   /* the tracer collects this exit (a leader traced by its parent's group: the process report does) */
         struct task* tracer = t->tracer; unsigned signal;
         if (p->exiting) t->status = p->status;
@@ -691,10 +699,6 @@ static void terminate(void) {
                                             credentials_kernel_id(t->credentials, false, 0), signal ? (int)signal : t->status >> 8, true);
         wake_process(tracer->process);
     }
-    /* Linux exit_mm: the last thread drops the mappings (shm_nattch, mapped files) while it can still sleep, before any
-     * waitpid can see the exit; the page tables go when the zombie is released */
-    if (t->space) { uint64_t peak = space_resident_pages(t->space) * 4; if (peak > p->maxrss_kb) p->maxrss_kb = peak; }   /* kabi3: before the mappings go (LTP getrusage03) */
-    if (p->threads == 1 && t->space == space_current()) space_exit_mappings();
     sched_lock(); t->state = ZOMBIE; rq_remove(t); timed_unlink(t); futex_unlink(t); wait_unlink(t); sched_unlock();
     zombies_pending = true;
     release_vfork(t);
@@ -904,7 +908,9 @@ struct registers* trap64(struct registers* r) {
     }
     if (r->vector == 128 && USER_MODE(r) && !current->tracer && nobkl_wanted(r, current->seccomp_mode)) {   /* lock3b: futex + BKL-free calls (nobkl.c); seccomp: ALLOW only; traced tasks: the locked path (ptrace stops) */
         uint64_t call = r->rax;
-        int64_t result = call == 202 ? task_futex_fast(r) : syscall_nobkl(r);
+        int64_t result;
+        if (call == 202) { task_syscall_mark(r, 202); result = task_futex_fast(r); task_syscall_mark(NULL, -1); }   /* it may sleep: /proc/PID/syscall */
+        else result = syscall_nobkl(r);
         if (result != FUTEX_SLOW) {
             __atomic_fetch_add(&kstat.syscalls, 1, __ATOMIC_RELAXED); r->rax = (uint64_t)result;
             if (__builtin_expect(perfprof_on, 0)) perfprof_nobkl((uint16_t)call);
@@ -971,7 +977,8 @@ leave:
     if (__builtin_expect(perfprof_on, 0) && current->process->pid == 1 && current->prof_entry) {   /* the compositor's slow kernel entries */
         perfprof_slow(current->prof_bucket, native_clock_ns() - current->prof_entry, current->pid); current->prof_entry = 0;
     }
-    if (current->rseq.event && (big || !nobkl_enabled() || !rseq_user_return_unlocked(r))) {   /* rseq (kabi3.c): after a switch, migration or signal; lock3b: unlocked first */
+    while (current->rseq.event) {   /* rseq (kabi3.c): after a switch, migration or signal; again when a user copy of the update slept (another CPU) */
+        if (!big && nobkl_enabled() && rseq_user_return_unlocked(r)) continue;   /* lock3b: unlocked first */
         if (!big) { kernel_lock_acquire(); big = true; }
         r = rseq_user_return(r);
         if (!r || task_exiting()) { if (!r) native_exit_trace(entry, user_termination_signal ? user_termination_signal : (user_result & 255) << 8); terminate(); }
