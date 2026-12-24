@@ -240,18 +240,12 @@ static void robust_exit(uint32_t tid, uint64_t head) {
 #define MB_PRIVATE_EXPEDITED_RSEQ 128
 #define MB_REGISTER_PRIVATE_EXPEDITED_RSEQ 256
 #define MB_GET_REGISTRATIONS 512
-static struct { struct address_space* space; uint32_t flags; } mb_registered[256];
-static uint32_t* mb_flags(bool create) {
-    struct address_space* space = space_current();
-    for (unsigned i = 0; i < 256; i++) if (mb_registered[i].space == space) return &mb_registered[i].flags;
-    if (!create) return NULL;
-    for (unsigned i = 0; i < 256; i++) if (!mb_registered[i].space) { mb_registered[i].space = space; mb_registered[i].flags = 0; return &mb_registered[i].flags; }
-    return NULL;
-}
+uint32_t* space_membarrier(struct address_space* space);   /* kernel.c: registrations belong to the memory (Linux mm->membarrier_state): shared by
+                                                            * CLONE_VM and vfork children, copied by fork, gone with execve */
 static int64_t membarrier_call(int32_t command, uint32_t flags, int32_t cpu) {
     (void)cpu;
     if (command == MB_PRIVATE_EXPEDITED_RSEQ ? (flags & ~1U) : flags) return -22;
-    uint32_t* reg = mb_flags(false); uint32_t have = reg ? *reg : 0;
+    uint32_t* reg = space_membarrier(space_current()); uint32_t have = *reg;
     switch (command) {
     case 0: return MB_GLOBAL | MB_GLOBAL_EXPEDITED | MB_REGISTER_GLOBAL_EXPEDITED | MB_PRIVATE_EXPEDITED | MB_REGISTER_PRIVATE_EXPEDITED |
                    MB_PRIVATE_EXPEDITED_SYNC_CORE | MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE | MB_PRIVATE_EXPEDITED_RSEQ |
@@ -260,7 +254,6 @@ static int64_t membarrier_call(int32_t command, uint32_t flags, int32_t cpu) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST); smp_tlb_shootdown(0, false); return 0;   /* every CPU takes a serializing IPI */
     case MB_REGISTER_GLOBAL_EXPEDITED: case MB_REGISTER_PRIVATE_EXPEDITED: case MB_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE:
     case MB_REGISTER_PRIVATE_EXPEDITED_RSEQ:
-        reg = mb_flags(true); if (!reg) return -12;
         *reg |= (uint32_t)command; return 0;
     case MB_PRIVATE_EXPEDITED: case MB_PRIVATE_EXPEDITED_SYNC_CORE: case MB_PRIVATE_EXPEDITED_RSEQ:
         if (!(have & ((uint32_t)command << 1))) return -1;   /* EPERM: not registered */
@@ -516,21 +509,9 @@ int64_t kabi3x_call(struct registers* r) {
     }
     return -38;
 }
-/* process.c: a thread exits (exec: the whole old image) - robust futexes, membarrier registrations */
 /* prctl options beyond credentials.c's (kabi3 surface audit). Unknown options answer EINVAL, as Linux. */
 int64_t task_prctl_state(unsigned what, uint64_t value);   /* process.c */
-static struct { uint32_t tid; uint64_t slack, standard; } slacks[64];   /* kabi3: standard = the thread's default slack (Linux default_timer_slack_ns) */
-static int slack_slot(uint32_t tid, bool create) {
-    for (unsigned i = 0; i < 64; i++) if (slacks[i].tid == tid) return (int)i;
-    if (create) for (unsigned i = 0; i < 64; i++) if (!slacks[i].tid) { slacks[i].tid = tid; slacks[i].slack = slacks[i].standard = 50000; return (int)i; }
-    return -1;
-}
-/* process.c task_clone: the child's slack and default slack are the parent's current slack (Linux copy_process; LTP prctl08) */
-void kabi3_task_clone(uint32_t parent, uint32_t child) {
-    int from = slack_slot(parent, false); if (from < 0 || slacks[from].slack == 50000) return;
-    uint64_t slack = slacks[from].slack; int to = slack_slot(child, true); if (to < 0) return;
-    slacks[to].slack = slacks[to].standard = slack;
-}
+uint8_t* space_mdwe(struct address_space* space);           /* kernel.c: exec_denied */
 int64_t kabi3_prctl(struct registers* r) {
     uint64_t option = r->rdi, a2 = r->rsi, a3 = r->rdx, a4 = r->r10, a5 = r->r8;
     switch (option) {
@@ -538,14 +519,8 @@ int64_t kabi3_prctl(struct registers* r) {
     case 14: return a2 ? -22 : 0;                                          /* PR_SET_TIMING: only statistical */
     case 25: { uint32_t mode = 1; return copy_to_user((void*)a2, &mode, 4) ? -14 : 0; }   /* PR_GET_TSC: PR_TSC_ENABLE */
     case 26: return a2 == 1 ? 0 : -22;                                     /* PR_SET_TSC: no CR4.TSD trapping */
-    case 29: {                                                             /* PR_SET_TIMERSLACK (per thread; 0: back to the thread's default) */
-        int slot = slack_slot(task_tid(), a2 != 0);
-        if (slot < 0) return a2 ? -12 : 0;
-        slacks[slot].slack = a2 ? a2 : slacks[slot].standard;
-        if (slacks[slot].slack == 50000 && slacks[slot].standard == 50000) slacks[slot].tid = 0;
-        return 0;
-    }
-    case 30: { int slot = slack_slot(task_tid(), false); return slot < 0 ? 50000 : (int64_t)slacks[slot].slack; }   /* PR_GET_TIMERSLACK */
+    case 29: return task_prctl_state(5, a2);                               /* PR_SET_TIMERSLACK (per thread; 0: back to the thread's default) */
+    case 30: return task_prctl_state(6, 0);                                /* PR_GET_TIMERSLACK */
     case 31: case 32: return 0;                                            /* PR_TASK_PERF_EVENTS_DISABLE/ENABLE */
     case 33:                                                               /* PR_MCE_KILL */
         if (a4 || a5) return -22;
@@ -566,19 +541,17 @@ int64_t kabi3_prctl(struct registers* r) {
     }
     case 52: return a2 <= 2 && !a3 && !a4 && !a5 ? 0 : -22;              /* PR_GET_SPECULATION_CTRL: PR_SPEC_NOT_AFFECTED */
     case 53: return a2 <= 2 ? -6 : -22;                                    /* PR_SET_SPECULATION_CTRL: ENXIO (not affected) */
-    case 65: {                                                             /* PR_SET_MDWE (memory-deny-write-execute: kept, not enforced) */
-        if (a3 || a4 || a5 || (a2 & ~3ULL) || (a2 == 2)) return -22;
-        uint8_t flags = (uint8_t)task_prctl_state(3, 0), now = (uint8_t)((a2 & 1 ? 4 : 0) | (a2 & 2 ? 8 : 0));
-        if ((flags & 4) && (flags & 12) != now) return -1;                 /* once set it cannot be changed */
-        return task_prctl_state(4, (flags & ~12) | now);
+    case 65: {                                                             /* PR_SET_MDWE: memory-deny-write-execute (mmap, mprotect: exec_denied) */
+        if (a3 || a4 || a5 || (a2 & ~3ULL) || (a2 == 2)) return -22;       /* PR_MDWE_NO_INHERIT goes with REFUSE_EXEC_GAIN only */
+        uint8_t* mdwe = space_mdwe(space_current()); if (*mdwe && *mdwe != a2) return -1;   /* once set it cannot be changed */
+        *mdwe = (uint8_t)a2; return 0;
     }
-    case 66: return a2 || a3 || a4 || a5 ? -22 : ((uint8_t)task_prctl_state(3, 0) & 4 ? 1 : 0) | ((uint8_t)task_prctl_state(3, 0) & 8 ? 2 : 0);
+    case 66: return a2 || a3 || a4 || a5 ? -22 : *space_mdwe(space_current());
     }
     return -22;   /* (PR_GET/SET_ENDIAN, FPEMU, FPEXC, UNALIGN, TAGGED_ADDR, SME/SVE, RISC-V... do not exist on x86-64) */
 }
+/* process.c: a thread exits (exec: the whole old image) - robust futexes */
 void kabi3_task_exit(uint32_t tid, bool last_user) {
-    for (unsigned i = 0; i < 64; i++) if (slacks[i].tid == tid) slacks[i].tid = 0;
-    struct robust** link = robust_slot(tid);
+    (void)last_user; struct robust** link = robust_slot(tid);
     if (*link) { struct robust* r = *link; *link = r->next; if (r->head) robust_exit(tid, r->head); kfree(r, sizeof(*r)); }
-    if (last_user) { uint32_t* reg = mb_flags(false); if (reg) for (unsigned i = 0; i < 256; i++) if (&mb_registered[i].flags == reg) mb_registered[i].space = NULL; }
 }

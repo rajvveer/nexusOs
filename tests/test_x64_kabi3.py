@@ -59,6 +59,7 @@ EXPECT = [
     '[64] KABI3 PASS: exec from a multithreaded process',
     '[64] KABI3 PASS: rseq: glibc registration', '[64] KABI3 PASS: rseq: preemption', '[64] KABI3 PASS: rseq raw',
     '[64] KABI3 PASS: POSIX message queues', '[64] KABI3 PASS: openat2', '[64] KABI3 PASS: splice',
+    '[64] KABI3 PASS: own state',
     '[64] KABI3 PASS: statmount/listmount', '[64] KABI3 PASS: kernel.io_uring_disabled',
     '[64] KABI3 PASS: ENOSYS audit calls', '[64] KABI3 PASS: init protection', '[64] KABI3 PASS: ext4 quarantine', '[64] KABI3 PASS: O_ASYNC', '[64] KABI3 PASS: zombie', '[64] KABI3 PASS: exit releases files', '[64] KABI3 PASS: pthread_exit', '[64] KABI3 PASS: unlinked FIFO', '[64] KABI3 ALL PASSED (user)', '[64] KABI3 ALL PASSED (root)',
     '[64] PASS kabi3: io_uring, rseq, POSIX mqueue', '[64] PASS kabi3 as root',

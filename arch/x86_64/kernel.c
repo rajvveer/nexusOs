@@ -408,6 +408,7 @@ struct vm_area;
 struct address_space {
     struct address_space* next; struct vm_area* maps;
     uint64_t root, map_hint, brk, brk_floor; unsigned references; bool dumpable;
+    uint8_t mdwe; uint32_t membarrier; /* PR_SET_MDWE bits, membarrier(2) registrations (kabi3x.c) */
     struct vm_area* lookup_hint; /* last VMA found (cleared when that VMA is released) */
     struct vm_area* retired; unsigned retired_count; /* lock3b: VMAs an unlocked mprotect merged away (vm_nobkl.inc), freed by areas_reap */
     volatile int vm_lock; /* maps, lookup_hint and the user page tables (see space_lock_task) */
@@ -531,6 +532,11 @@ static struct vm_area* space_area(struct address_space* space, uint64_t address)
 }
 static struct vm_area* area_find(uint64_t address) { return space_area(active_space, address); }
 static bool data_mapping(unsigned prot, bool shared, bool stack) { return (prot & 2) && !shared && !stack; }
+/* Linux map_deny_write_exec: with PR_SET_MDWE no mapping is writable and executable, and none becomes executable that was
+ * not (old: a new mapping's own protection). */
+static bool exec_denied(const struct address_space* space, unsigned old, uint64_t prot) {
+    return (space->mdwe & 1) && (prot & 4) && ((prot & 2) || !(old & 4));
+}
 static bool memory_growth(uint64_t total_removed, uint64_t total_added, uint64_t data_removed, uint64_t data_added) {
     bool grows = total_added > total_removed, data_grows = data_added > data_removed;
     uint64_t span = USER_END - USER_START;
@@ -1092,6 +1098,8 @@ int space_map_line_at(struct address_space* space, uint64_t address, char* line,
 }
 bool space_executable(struct address_space* space, uint64_t address) { struct vm_area* a = space_area(space, address); return a && (a->prot & 4); }
 uint64_t space_root(struct address_space* space) { return space ? space->root : 0; }   /* membarrier (kabi3x.c) */
+uint32_t* space_membarrier(struct address_space* space) { return &space->membarrier; }
+uint8_t* space_mdwe(struct address_space* space) { return &space->mdwe; }
 uint64_t space_resident_pages(struct address_space* space) { return space && space != &kernel_space ? present_pages(space->root, 3, 0) : 0; }
 struct address_space* space_current(void) { return active_space; }
 bool space_dumpable(struct address_space* space) { return space->dumpable; }
@@ -1149,6 +1157,7 @@ static struct address_space* space_create(void) {
     struct address_space* space = (void*)page_alloc(); if (!space) return NULL;
     space->root = frame_alloc();
     if (!space->root) { page_free((uint64_t)space); return NULL; }
+    space->mdwe = active_space->mdwe & 2 ? 0 : active_space->mdwe;   /* over fork and execve, unless PR_MDWE_NO_INHERIT */
     /* Lower half (user) starts empty; kernel entries 256-511 are shared (all exist before the first space). */
     memcpy((uint64_t*)phys_to_virt(space->root) + 256, boot_pml4 + 256, PAGE / 2);
     static uint64_t images; space->image = ++images;
@@ -1204,6 +1213,7 @@ struct address_space* space_clone(struct address_space* source) {
     if (!source || source == &kernel_space) return NULL;
     struct address_space* child = space_create(); if (!child) return NULL;
     child->map_hint = source->map_hint; child->brk = source->brk; child->brk_floor = source->brk_floor;
+    child->membarrier = source->membarrier;
     child->arg_start = source->arg_start; child->arg_end = source->arg_end; child->env_start = source->env_start; child->env_end = source->env_end;
     child->auxv_start = source->auxv_start; child->auxv_end = source->auxv_end;   /* app3b */
     child->dumpable = source->dumpable; child->touched = source->touched;
@@ -2071,6 +2081,7 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
     /* + MAP_POPULATE / MAP_NONBLOCK: read-ahead hints, the pages fault in on use (libime's kenlm maps its models so) */
     if (flags & ~(3ULL | 0x10ULL | 0x20ULL | 0x40ULL | 0x800ULL | 0x1000ULL | 0x2000ULL | 0x4000ULL | 0x8000ULL | 0x10000ULL | 0x20000ULL | 0x100000ULL)) return -22;
     if ((flags & 0x2000) && !memlock_permitted()) return -1;   /* MAP_LOCKED with RLIMIT_MEMLOCK 0 */
+    if (exec_denied(active_space, (unsigned)prot, prot)) return -13;
     length = (length + PAGE - 1) & ~(PAGE - 1);
     bool fixed = (flags & (0x10 | 0x100000)) != 0;
     /* Linux mmap_min_addr: nothing maps below 64 KiB (EPERM); a lower hint is raised to it. MAP_32BIT
@@ -2217,7 +2228,7 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
     while (cursor < end) {
         struct vm_area* a = area_find(cursor); if (!a) return -12;
         if ((a->shared || a->device_memory) && (prot & 2) && !a->may_write) return -13;   /* a private one: a binder receive area */
-        if (a->framebuffer && (prot & 4)) return -13;
+        if ((a->framebuffer && (prot & 4)) || exec_denied(active_space, a->prot, prot)) return -13;
         uint64_t next = a->end < end ? a->end : end;
         if (data_mapping(a->prot, a->shared, a->stack)) removed_data += next - cursor;
         if (data_mapping(prot, a->shared, a->stack)) added_data += next - cursor;
@@ -4814,6 +4825,7 @@ static int load_segments(uint64_t root, struct image_source* source, const struc
         if (h->phoff >= ph[i].offset && h->phoff - ph[i].offset <= ph[i].filesz &&
             (uint64_t)h->phnum * h->phsize <= ph[i].filesz - (h->phoff - ph[i].offset))
             *phdr = ph[i].va + h->phoff - ph[i].offset;
+        if (exec_denied(active_space, prot, prot)) return -13;
         if (!area_add(ph[i].va & ~(PAGE - 1), end, prot, false)) return -12;
         struct vm_area* area = area_find(ph[i].va);
         area->image_segment = true; area->file_backed = source->memory == NULL;

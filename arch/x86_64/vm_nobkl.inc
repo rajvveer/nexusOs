@@ -122,6 +122,7 @@ static bool nb_covered(struct address_space* s, uint64_t address, uint64_t end, 
 int64_t space_protect_unlocked(uint64_t address, uint64_t length, uint64_t prot) {
     struct address_space* s = task_nobkl_space();
     if (!s || s == &kernel_space || (address & (PAGE - 1)) || (prot & ~7ULL) || !length || length > USER_END - USER_START) return NOBKL_SLOW;
+    if (s->mdwe && (prot & 4)) return NOBKL_SLOW;   /* PR_SET_MDWE: exec_denied decides there */
     length = (length + PAGE - 1) & ~(PAGE - 1);
     uint64_t end = address + length, removed = 0, added = 0;
     if (!user_range(address, length)) return NOBKL_SLOW;
@@ -152,7 +153,7 @@ int64_t space_map_unlocked(uint64_t address, uint64_t length, uint64_t prot, uin
     struct address_space* s = task_nobkl_space();
     const uint64_t simple = 3ULL | 0x20 | 0x40 | 0x800 | 0x1000 | 0x4000 | 0x8000 | 0x10000 | 0x20000;   /* no FIXED, LOCKED, HUGETLB, ... */
     if (!s || s == &kernel_space || (flags & 3) != 2 || !(flags & 0x20) || (flags & ~simple) || (offset & (PAGE - 1)) ||
-        !length || length > USER_END - USER_START || (prot & ~7ULL)) return NOBKL_SLOW;
+        !length || length > USER_END - USER_START || (prot & ~7ULL) || (s->mdwe && (prot & 4))) return NOBKL_SLOW;
     length = (length + PAGE - 1) & ~(PAGE - 1);
     struct vm_area* a = (void*)page_alloc(); if (!a) return NOBKL_SLOW;   /* (zeroed) */
     nb_lock(s);

@@ -44,7 +44,7 @@ struct process {
     uint8_t exit_signal;                        /* clone/clone3 exit_signal to the parent (SIGCHLD after reparenting) */
     bool net_shadow;                            /* PR_NEXUS_NET_SHADOW: network configuration changes take no effect (netlink.c) */
     unsigned io_workers;                        /* kabi3: io_uring worker threads among `threads` (task_io_worker) */
-    uint8_t prctl_flags;                        /* kabi3: 1 THP_DISABLE, 2 IO_FLUSHER, 4 MDWE refuse-exec-gain, 8 MDWE no-inherit, 16 MEMORY_MERGE */
+    uint8_t prctl_flags;                        /* kabi3: 1 THP_DISABLE, 2 IO_FLUSHER, 16 MEMORY_MERGE */
     char exit_comm[16]; uint32_t exit_gid;      /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
     uint8_t exit_policy, exit_rt_priority; int8_t exit_nice; bool exit_reset_on_fork;   /* kabi3 r3: sched_get* of the zombie */
     uint16_t exit_ioprio; uint32_t exit_cpu_mask;                                          /* kabi3 r3: ioprio_get, sched_getaffinity */
@@ -115,6 +115,7 @@ struct task {
     uint8_t seccomp_mode;                       /* seccomp.c: 0 disabled, 1 strict, 2 filter */
     struct seccomp_filter* seccomp_filters;     /* newest filter; ->prev chains to older ones (shared, refcounted) */
     uint32_t persona;                           /* personality(2): ADDR_NO_RANDOMIZE etc.; survives fork and execve */
+    uint64_t slack, slack_default;              /* timer slack in ns (PR_SET_TIMERSLACK; 0: 50 us); survives execve */
     const struct clone3_request* clone3;        /* clone3 in progress (pidfd.c): the caller's frame, pidfd, extra flags */
     uint16_t mempolicy, ioprio;                 /* set_mempolicy mode|flags, ioprio_set value (kabi.c); inherited */
     uint16_t prof_bucket;                       /* perfprof.c (boot option perf.prof): why it last entered the kernel */
@@ -313,6 +314,8 @@ int64_t task_prctl_state(unsigned what, uint64_t value) {
     case 2: return (int64_t)current->clear_tid;
     case 3: return p->prctl_flags;
     case 4: p->prctl_flags = (uint8_t)value; return 0;
+    case 5: current->slack = value ? value : current->slack_default; return 0;   /* PR_SET_TIMERSLACK */
+    case 6: return (int64_t)(current->slack ? current->slack : 50000);
     }
     return -22;
 }
@@ -480,7 +483,7 @@ static struct process* process_new(struct pid_identity* identity, struct process
     p->terminal = parent && !init ? parent->terminal : NULL;
     for (unsigned kind = 0; kind < 2; kind++) { p->ns_slot[kind] = parent ? parent->ns_slot[kind] : 0; nsobj_retain(kind, p->ns_slot[kind]); }
     p->exit_signal = 17; p->net_shadow = parent && parent->net_shadow;   /* inherited, never cleared */
-    if (parent) p->prctl_flags = parent->prctl_flags & 8 ? parent->prctl_flags & ~12 : parent->prctl_flags;   /* kabi3: fork keeps THP_DISABLE, IO_FLUSHER, MERGE, MDWE (unless NO_INHERIT) */
+    if (parent) p->prctl_flags = parent->prctl_flags;   /* kabi3: fork keeps THP_DISABLE, IO_FLUSHER, MERGE */
     p->exec_id = ++exec_id_last; p->parent_exec_id = parent ? parent->exec_id : 0;
     p->next = processes; processes = p; population++; return p;
 }
@@ -1212,7 +1215,7 @@ int64_t task_clone(struct registers* r) {
         if (error) { release_resources(child); if (!thread) process_reap(child->process); page_free((uint64_t)child); return error; }
     }
     if (thread) child->process->threads++;
-    kabi3_task_clone(current->pid, child->pid);   /* kabi3: timer slack (kabi3x.c) */
+    child->slack = child->slack_default = current->slack;   /* kabi3: the creator's current one is both (Linux copy_process; LTP prctl08) */
     unsigned traced_event = current->pt ? ptrace_clone_attach(child, flags) : 0;   /* app3b: before the child can run */
     if (flags & 0x4000) { child->vfork_parent = current; current->vfork_child = child; }   /* the child may be through, and gone, before the parent leaves its event stop */
     uint32_t child_tid = child->pid;
@@ -1806,8 +1809,9 @@ int64_t task_session(uint64_t call, int64_t pid, int64_t group) {
         for (struct process* p = processes; p; p = p->next) if (p->group == caller->pid) return -1;
         pid_retain(caller->identity); pid_retain(caller->identity);
         pid_release(caller->group_id); pid_release(caller->session_id);
-        caller->group_id = caller->session_id = caller->identity;
-        caller->group = caller->session = caller->pid; caller->terminal = NULL; return task_visible_pid(caller->pid);
+        caller->group_id = caller->session_id = caller->identity; uint32_t left = caller->session;
+        caller->group = caller->session = caller->pid; caller->terminal = NULL; keyring_session_left(left);
+        return task_visible_pid(caller->pid);
     }
     struct process* target = !pid ? caller : pid > 0 && pid <= 0x7FFFFFFF ? find_process(task_internal_pid((uint32_t)pid)) : NULL;
     if (!target && pid > 0 && pid <= 0x7FFFFFFF && (call == 121 || call == 124)) {
