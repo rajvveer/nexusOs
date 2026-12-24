@@ -284,9 +284,9 @@ int storage_mknod(const char* path, uint32_t rdev) {
     for (unsigned i = 0; i < 32; i++) if (!user_nodes[i].name[0]) { strcpy(user_nodes[i].name, name); user_nodes[i].rdev = rdev; return 0; }
     return -28;
 }
-bool storage_unlink_node(const char* path) {
+bool storage_unlink_node(const char* path) {   /* /dev is root's: CAP_DAC_OVERRIDE, else the caller answers EPERM */
     const char* name = below_dev(path);
-    if (name) for (unsigned i = 0; i < 32; i++) if (user_nodes[i].name[0] && !strcmp(user_nodes[i].name, name)) { user_nodes[i].name[0] = 0; return true; }
+    if (name && credentials_capable(credentials_current(), NULL, 1)) for (unsigned i = 0; i < 32; i++) if (user_nodes[i].name[0] && !strcmp(user_nodes[i].name, name)) { user_nodes[i].name[0] = 0; return true; }
     return false;
 }
 int storage_readlink(unsigned device, char* target, unsigned capacity) {

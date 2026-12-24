@@ -314,14 +314,13 @@ int mnt_read_dir_entry(const fat32_file_t* dir, uint32_t index, fat32_file_t* ou
         dir_cursors[pick].mount = dir->mount; dir_cursors[pick].ino = dir->ino; dir_cursors[pick].next_index = 0; dir_cursors[pick].cookie = 0;
     }
     dir_cursors[pick].used = ++dir_clock;
+    uint64_t at = dir_cursors[pick].next_index, cookie = dir_cursors[pick].cookie;   /* copies: the reads wait, and somebody else may take the entry meanwhile */
     fat32_file_t skip;
-    while (dir_cursors[pick].next_index < index) {
-        int r = mnt_read_dir_at(dir, &dir_cursors[pick].cookie, &skip);
-        if (r <= 0) { dir_cursors[pick].mount = 0; return r; }
-        dir_cursors[pick].next_index++;
-    }
-    int r = mnt_read_dir_at(dir, &dir_cursors[pick].cookie, out);
-    if (r == 1) dir_cursors[pick].next_index++; else dir_cursors[pick].mount = 0;
+    int r = 1;
+    for (; r == 1 && at < index; at++) r = mnt_read_dir_at(dir, &cookie, &skip);
+    if (r == 1) r = mnt_read_dir_at(dir, &cookie, out);
+    if (dir_cursors[pick].mount != dir->mount || dir_cursors[pick].ino != dir->ino) return r;
+    if (r == 1) { dir_cursors[pick].next_index = at + 1; dir_cursors[pick].cookie = cookie; } else dir_cursors[pick].mount = 0;
     return r;
 }
 static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char* link_target, fat32_file_t* out, bool posix_ids) {
