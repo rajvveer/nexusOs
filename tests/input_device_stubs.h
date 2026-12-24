@@ -63,4 +63,14 @@ int storage_readlink(unsigned device, char* target, unsigned capacity) { abort()
 uint32_t storage_ready(unsigned device, const struct input_reader* reader) { abort(); }
 int64_t storage_seek(unsigned device, uint64_t* position, int64_t offset, uint64_t whence) { abort(); }
 void storage_stat(unsigned device, struct linux_stat* stat) { abort(); }
+void mqueue_device_stat(unsigned device, struct linux_stat* stat) { abort(); }
+int mqueue_directory(uint64_t position, struct directory_item* item) { abort(); }
+int mqueue_lookup(const char* name) { abort(); }
+void* random_event_source(void) { abort(); }
+int random_ioctl(uint64_t command, uint64_t argument) { abort(); }
+uint32_t random_poll(void) { abort(); }
+int64_t random_read_user(uint64_t address, uint64_t length, bool random_device, bool nonblock) { abort(); }
+int64_t random_write_user(uint64_t address, uint64_t length) { abort(); }
 #pragma clang diagnostic pop
+/* The test's buffers are the program's own memory, not kernel objects with bounds of their own (uaccess.c). */
+bool usercopy_check(const void* kernel, uint64_t n, bool to_user) { (void)to_user; return kernel || !n; }

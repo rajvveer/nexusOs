@@ -24,6 +24,10 @@ bool native_random(void* data,uint64_t size) { assert(size==4);if(entropy_failur
 void vga_print(const char* text) { (void)text; }
 void vga_print_color(const char* text,uint8_t color) { (void)text;(void)color; }
 void net_poll(void) { tcp_timer(); }
+/* A burst is held back until its last frame (e1000.c); here every segment is recorded at once, the calls must be paired. */
+static int tx_holds;
+void native_nic_tx_hold(void) { tx_holds++; }
+void native_nic_tx_release(void) { assert(tx_holds>0);tx_holds--; }
 bool net_is_busy(void) { return false; }
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
 /* IPv6 address handles never occur in these IPv4 segments; the route MSS is Ethernet's. */
