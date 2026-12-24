@@ -55,15 +55,12 @@ static uint64_t queue_bytes(int64_t maxmsg, int64_t msgsize) {
     uint64_t nodes = (uint64_t)(maxmsg < MQ_PRIO_MAX ? maxmsg : MQ_PRIO_MAX);
     return (uint64_t)maxmsg * 48 + nodes * 48 + (uint64_t)maxmsg * (uint64_t)msgsize;
 }
-static uint64_t charged[64]; static uint32_t charged_uid[64];
-static uint64_t* user_charge(uint32_t uid) {
-    for (unsigned i = 0; i < 64; i++) if (charged_uid[i] == uid && charged[i]) return &charged[i];
-    for (unsigned i = 0; i < 64; i++) if (!charged[i]) { charged_uid[i] = uid; return &charged[i]; }
-    return NULL;
+static uint64_t user_charge(uint32_t uid) {   /* of all queues that uid made and that are still there */
+    uint64_t bytes = 0; for (struct mqueue* q = queues; q; q = q->next) if (q->charge_uid == uid) bytes += q->charge;
+    return bytes;
 }
 static void queue_free(struct mqueue* q) {
     while (q->head) { struct mq_msg* m = q->head; q->head = m->next; kfree(m, sizeof(*m) + m->size); }
-    if (q->charge) { uint64_t* c = user_charge(q->charge_uid); if (c) *c -= q->charge < *c ? q->charge : *c; }
     if (q->nl) fd_unpin(q->nl);
     for (struct mqueue** link = &queues; *link; link = &(*link)->next) if (*link == q) { *link = q->next; break; }
     kfree(q, sizeof(*q));
@@ -177,15 +174,14 @@ static int do_open(const char* name, uint64_t flags, uint32_t mode, uint64_t att
     }
     if (l->queues >= l->queues_max && !capable(24)) return -28;   /* ENOSPC (mq_open(3), LTP mq_open01) */
     uint64_t bytes = queue_bytes(maxmsg, msgsize); struct credentials* c = credentials_current();
-    uint32_t ruid = credentials_kernel_id(c, false, 0); uint64_t* used = user_charge(ruid);
+    uint32_t ruid = credentials_kernel_id(c, false, 0); uint64_t used = user_charge(ruid);
     uint64_t limit = task_rlimit_soft(12);   /* RLIMIT_MSGQUEUE */
-    if (!used) return -12;
-    if (limit != ~0ULL && (*used + bytes > limit || *used + bytes < *used)) return -24;
+    if (limit != ~0ULL && (used + bytes > limit || used + bytes < used)) return -24;
     q = kalloc(sizeof(*q)); if (!q) return -12;
     strcpy(q->name, name); q->ns = ns; q->id = next_id++; q->linked = true; q->refs = 1;
     q->mode = mode & 07777 & ~filesystem_umask(); q->uid = credentials_kernel_id(c, false, 3); q->gid = credentials_kernel_id(c, true, 3);
     q->atime = q->mtime = q->ctime = realtime_seconds(); q->maxmsg = maxmsg; q->msgsize = msgsize;
-    q->charge_uid = ruid; q->charge = bytes; *used += bytes;
+    q->charge_uid = ruid; q->charge = bytes;
     q->next = queues; queues = q; l->queues++;
     int fd = open_descriptor(q, flags);
     if (fd < 0) unlink_queue(q);

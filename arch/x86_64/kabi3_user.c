@@ -1638,6 +1638,62 @@ static void test_tcp_more(void) {
     close(c); close(d); close(listener);
     PASS("TCP MSG_MORE: corked until the next send, 200 ms limit, TCP_NODELAY pushes (60 loopback connections)");
 }
+/* ---------------- what belongs to a memory, a thread or a user is kept there: no table of the system that a few can fill ---------------- */
+static long own_prctl(int option, long value) { return syscall(SYS_prctl, option, value, 0L, 0L, 0L); }
+static bool own_child(void (*work)(void)) {
+    fflush(stdout); pid_t kid = fork(); if (!kid) { failures = 0; work(); fflush(stdout); _exit(failures ? 1 : 0); }
+    int status; return kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+#define OWN_RW (PROT_READ | PROT_WRITE)
+#define OWN_RX (PROT_READ | PROT_EXEC)
+static void* own_map(int prot) { return mmap(NULL, 8192, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); }
+static void mdwe_kept(void) { CHECK(own_prctl(66, 0) == 1); ERR(own_map(OWN_RW | PROT_EXEC), EACCES); }
+static void mdwe_left(void) { CHECK(own_prctl(66, 0) == 0 && own_map(OWN_RW | PROT_EXEC) != MAP_FAILED); }
+static void mdwe_on(void) {   /* PR_SET_MDWE (65), PR_GET_MDWE (66): nothing writable becomes executable */
+    char *data = own_map(OWN_RW), *code = own_map(OWN_RX); CHECK(data != MAP_FAILED && code != MAP_FAILED);
+    ERR(own_prctl(65, 2), EINVAL); CHECK(own_prctl(65, 1) == 0 && own_prctl(66, 0) == 1); ERR(own_prctl(65, 0), EPERM);
+    ERR(own_map(OWN_RW | PROT_EXEC), EACCES); ERR(mprotect(data, 4096, OWN_RX), EACCES); ERR(mprotect(data, 4096, OWN_RW | PROT_EXEC), EACCES);
+    ERR(syscall(SYS_pkey_mprotect, data, 4096, OWN_RX, -1), EACCES); ERR(mprotect(code, 4096, OWN_RW | PROT_EXEC), EACCES);
+    CHECK(mprotect(code, 8192, OWN_RX) == 0 && mprotect(code, 4096, PROT_READ) == 0); ERR(mprotect(code, 4096, OWN_RX), EACCES);
+    CHECK(own_map(OWN_RX) != MAP_FAILED && mprotect(data, 8192, PROT_READ) == 0 && mprotect(data, 8192, OWN_RW) == 0);
+    CHECK(own_child(mdwe_kept));
+}
+static void mdwe_alone(void) { CHECK(own_prctl(65, 3) == 0 && own_prctl(66, 0) == 3); ERR(own_map(OWN_RW | PROT_EXEC), EACCES); CHECK(own_child(mdwe_left)); }   /* NO_INHERIT */
+static void barrier_on(void) {   /* a registration outlives a vfork child, which has the same memory, and a fork copies it */
+    CHECK(syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0);
+    int status = -1; pid_t kid = vfork(); if (!kid) _exit(0);
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0);
+    kid = fork(); if (!kid) _exit(syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) ? 1 : 0);
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && status == 0);
+}
+static void keys_many(void) {   /* root: 1159 keys, all of them found again */
+    long rings[19] = {0}, last[19] = {0}; char name[32]; CHECK(setsid() > 0);
+    for (int r = 0; r < 19; r++) {
+        snprintf(name, sizeof(name), "kabi3_many_%d", r); rings[r] = r2_add_key("keyring", name, NULL, 0, -2);
+        for (int k = 0; k < 60; k++) { snprintf(name, sizeof(name), "kabi3_%d_%d", r, k); last[r] = r2_add_key("user", name, "x", 1, rings[r]); if (last[r] <= 0) break; }
+        CHECK(rings[r] > 0 && last[r] > 0);
+    }
+    for (int r = 0; r < 19; r++) { snprintf(name, sizeof(name), "kabi3_%d_59", r); CHECK(r2_key(10, rings[r], (long)"user", (long)name, 0) == last[r]); }
+}
+static void test_own_state(bool root) {
+    CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) CHECK(own_child(keys_many));
+    /* 70 processes at once (for root: 70 users), each with a timer slack, a request-key default and a message queue */
+    enum { CROWD = 70 }; int ready[2], gate[2], good = 0, status; pid_t kids[CROWD]; char c; CHECK(pipe(ready) == 0 && pipe(gate) == 0); fflush(stdout);
+    for (int i = 0; i < CROWD; i++) {
+        kids[i] = fork(); if (kids[i]) { CHECK(kids[i] > 0); continue; }
+        char name[32]; snprintf(name, sizeof(name), "/kabi3-crowd-%d", i); struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 16}; close(gate[1]);
+        c = own_prctl(29, 1000 + i) == 0 && own_prctl(30, 0) == 1000 + i && r2_key(14, 2, 0, 0, 0) == 0 && r2_key(14, -1, 0, 0, 0) == 2;
+        if (root && setresuid(3000 + i, 3000 + i, 3000 + i)) c = 0;
+        if (mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0600, &attr) == (mqd_t)-1) c = 0;
+        if (write(ready[1], &c, 1) != 1 || read(gate[0], &status, 1)) c = 0;   /* all of them hold theirs until the gate closes */
+        _exit(mq_unlink(name) == 0 && c ? 0 : 1);
+    }
+    close(ready[1]); for (int i = 0; i < CROWD; i++) if (read(ready[0], &c, 1) == 1) good += c;
+    CHECK(good == CROWD); close(gate[1]); close(gate[0]); close(ready[0]);
+    for (int i = 0; i < CROWD; i++) CHECK(kids[i] > 0 && waitpid(kids[i], &status, 0) == kids[i] && status == 0);
+    PASS("own state: PR_SET_MDWE is enforced and inherited, membarrier over vfork and fork, 70 processes with a timer slack, a request-key default and a message queue each");
+}
+
 static void test_round2(bool root) {
     sigset_t set, old; sigemptyset(&set); sigaddset(&set, SIGRTMIN + 1); sigaddset(&set, SIGIO); sigprocmask(SIG_BLOCK, &set, &old);
     struct timespec two = {2, 0}, brief = {0, 50000000}; siginfo_t info;
@@ -1921,6 +1977,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "init") && root) test_init_protection();
         if (!strcmp(only, "quarantine") && root) test_ext4_quarantine();
         if (!strcmp(only, "round2")) test_round2(root);
+        if (!strcmp(only, "own")) test_own_state(root);
         if (!strcmp(only, "forkbench")) { struct timespec f0, f1; clock_gettime(CLOCK_MONOTONIC, &f0); for (int i = 0; i < 20000; i++) { pid_t k = fork(); if (!k) _exit(i & 255); int st; if (k < 0 || waitpid(k, &st, 0) != k) { failures++; break; } } clock_gettime(CLOCK_MONOTONIC, &f1); printf("[64] KABI3 forkbench 20000 fork/exit/wait: %ld us each\n", ((f1.tv_sec - f0.tv_sec) * 1000000L + (f1.tv_nsec - f0.tv_nsec) / 1000) / 20000); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpmore", 7)) { if (atoi(only + 7) > 0) tcp_more_rounds = atoi(only + 7); test_tcp_more(); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpspin", 7)) test_tcp_spin(atoi(only + 7) > 0 ? atoi(only + 7) : 1000);   /* kabi3 r3 */
@@ -1937,6 +1994,7 @@ int main(int argc, char** argv) {
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     test_mqueue(root); test_openat2(); test_splice(); test_statmount(); test_sysctl(root); test_audit(root);
     test_round2(root);
+    test_own_state(root);
     if (root) { test_init_protection(); test_ext4_quarantine(); }
     if (failures) { printf("[64] KABI3 FAIL: %d failures\n", failures); return 1; }
     printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user");

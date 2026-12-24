@@ -694,6 +694,7 @@ bool task_channel_waiting(void* channel);
 bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
 bool task_uid_alive(uint32_t uid);
 void keyring_process_exit(uint32_t pid, uint32_t session);   /* kabi3: keyring.c, process.c terminate */
+void keyring_session_left(uint32_t session);                 /* keyring.c, process.c setsid */
 void task_syscall_mark(struct registers* frame, int64_t number);   /* kabi3: /proc/PID/syscall */
 void task_restart_note(uint64_t deadline); void task_restart_arm(uint64_t call); bool task_restart_deadline(uint64_t* deadline);   /* timed sleeps ended by a stop only keep their deadline (process.c) */
 int task_syscall_text(uint32_t tid, char* out, unsigned capacity);   /* kabi3: EPOLLEXCLUSIVE (event.c) */
@@ -1239,8 +1240,7 @@ int netlink_send_raw(struct open_file* description, const void* data, unsigned s
 int64_t kabi3x_call(struct registers* r);                                   /* kabi3x.c: the ENOSYS audit's calls */
 bool device_seekable(unsigned device);                                      /* device.c: /dev/null, zero, random, urandom take pread/pwrite */
 void kabi3_handle_note(uint64_t inode, uint64_t dev, const char* path);     /* fsext.c name_to_handle_at -> open_by_handle_at */
-void kabi3_task_clone(uint32_t parent, uint32_t child);   /* kabi3x.c: timer slack inheritance */
-void kabi3_task_exit(uint32_t tid, bool last_user);                         /* kabi3x.c: robust futex lists, membarrier */
+void kabi3_task_exit(uint32_t tid, bool last_user);                         /* kabi3x.c: robust futex lists */
 int64_t aio_call(struct registers* r);                                      /* aio.c: io_setup .. io_pgetevents */
 void aio_exit(uint32_t pid);                                                /* aio.c: exit/exec drop the process's contexts */
 unsigned aio_objects(void);

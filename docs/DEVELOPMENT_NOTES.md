@@ -1919,9 +1919,15 @@ native.h.
   data), **Linux AIO** (aio_ring at the context address with AIO_RING_MAGIC; PREAD/PWRITE/PREADV/PWRITEV/FSYNC/FDSYNC
   complete at submission as on Linux without O_DIRECT, POLL completes on readiness, io_cancel EINPROGRESS, RESFD),
   **futex_waitv** (449: up to 128 32-bit futexes, index of the woken one; process.c futex_vwaits beside the futex hash).
+- **No table of the system for what one user makes** (a few could fill it for everybody): PR_SET_MDWE and the
+  membarrier(2) registrations are fields of the address space (MDWE goes over fork and execve unless NO_INHERIT, and is
+  enforced as Linux map_deny_write_exec: EACCES from mmap, mprotect, shmat and the exec of an image with a writable and
+  executable segment; registrations go over fork, end with execve, and a vfork child's exit leaves them alone); the timer
+  slack is the thread's; the RLIMIT_MSGQUEUE charge is summed over the queues; the key table and the request-key defaults
+  grow (keys: up to a page in 16 of RAM) and shrink again. kabi3_user.c test_own_state.
 - **ioctl/fcntl/prctl/sockopt surface** (audit): prctl options credentials.c does not handle now go to kabi3x.c
   (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting - cont3 has its own, keep one at the merge,
-  TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE (kept, not enforced), MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
+  TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE, MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
   affected), PERF_EVENTS_*; unknown options EINVAL instead of ENOSYS); fcntl F_SETOWN/F_GETOWN(_EX) and F_SETSIG/
   F_GETSIG with O_ASYNC signal-driven I/O and leases (F_SETLEASE/F_GETLEASE) since round 2, F_DUPFD_QUERY,
   F_GET/SET_RW_HINT; F_NOTIFY stays EINVAL; AF_UNIX takes the generic SOL_SOCKET options (SO_SNDBUF/RCVBUF(FORCE) doubled, RCVLOWAT, KEEPALIVE,
@@ -2178,7 +2184,7 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   - Timeouts (LTP's own, not diagnosed): fork14, io_submit04, munmap04, splice07, vmsplice01; crashes: sigaction02
     (SIGSEGV); fallocate06 (loop image ENOSPC).
   The per-test list with the first failure message of each is in the run's ltp-summary.txt (WORK dir).
-- **Surface**: AF_UNIX SO_RCVTIMEO/SO_SNDTIMEO are stored but not applied; PR_SET_MDWE is recorded but not enforced;
+- **Surface**: AF_UNIX SO_RCVTIMEO/SO_SNDTIMEO are stored but not applied;
   PR_SET_TSC accepts only PR_TSC_ENABLE; F_NOTIFY answers EINVAL; pipe2(O_DIRECT) packet pipes are EINVAL; TCP
   MSG_MORE is accepted but does not cork (round 3 tried and took it out again, see there); PIDs below pid_max are reused
   only after a wrap (Linux idr_alloc_cyclic).

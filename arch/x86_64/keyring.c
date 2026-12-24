@@ -5,8 +5,8 @@
  * "<subtype>:" prefix), "keyring". Special keyrings: thread (-1) and process (-2) keyrings belong to the calling process
  * (identified by PID and start time, so a recycled PID never inherits them), session (-3) belongs to the session ID
  * (KEYCTL_JOIN_SESSION_KEYRING gives the caller a new anonymous or named one), user (-4) and user-session (-5) to the
- * UID. A key lives while a keyring links it; keys of exited processes' private keyrings are reclaimed when a later call
- * notices the process is gone. Payloads are wiped when keys are freed.
+ * UID. A key lives while a keyring links it; a process's private keyrings go with it (keyring_process_exit). Payloads are
+ * wiped when keys are freed.
  * ---- kabi3 (wave 3): Linux semantics throughout ----
  * lookup_user_key (special IDs; state checks negative/revoked/expired -> ENOKEY/EKEYREVOKED/EKEYEXPIRED), and
  * key_task_permission: possessor/owner/group/other permission bytes, no capability bypass; a key is possessed when it is
@@ -26,7 +26,6 @@
 #include "storage_util.h"
 bool credentials_kernel_from_visible(uint32_t id, bool group, uint32_t* result);   /* credentials.c */
 
-#define MAX_KEYS 1024
 #define MAX_LINKS 64
 #define PAYLOAD_MAX 32767
 #define MAX_DEPTH 6                                       /* Linux KEYRING_SEARCH_MAX_DEPTH */
@@ -47,8 +46,12 @@ struct key {
     uint64_t alias_session;                               /* a second session this session keyring serves */
     uint32_t seen; unsigned seen_depth;                   /* graph walk generation and the depth it was seen at */
 };
-static struct key* keys[MAX_KEYS];
-static struct key* by_serial[MAX_KEYS];                   /* serial & (MAX_KEYS - 1) -> key: find() fast path */
+/* The table grows: a user's quota bounds what he adds, but every process may have two keyrings of its own besides, so a
+ * fixed size would let a few users leave none for the others. */
+static struct key *first_keys[1024], *first_serials[1024], **keys = first_keys;
+static struct key** by_serial = first_serials;            /* serial & (MAX_KEYS - 1) -> key: find() fast path */
+static unsigned key_slots = 1024, key_count;              /* a power of two */
+#define MAX_KEYS key_slots
 static int32_t next_serial = 0x10000;
 static uint32_t walk_generation;
 static struct key* find(int32_t serial) {
@@ -68,6 +71,10 @@ static void wipe_free(struct key* k) {
     if (by_serial[(uint32_t)k->serial & (MAX_KEYS - 1)] == k) by_serial[(uint32_t)k->serial & (MAX_KEYS - 1)] = NULL;
     if (k->payload) { memset(k->payload, 0, k->length); arena_free((uint64_t)k->payload, (k->length + 4095) / 4096 * 4096); }
     memset(k, 0, sizeof(*k)); arena_free((uint64_t)k, sizeof(*k));
+    if (--key_count || keys == first_keys) return;
+    arena_free((uint64_t)keys, key_slots * sizeof(*keys)); arena_free((uint64_t)by_serial, key_slots * sizeof(*keys));   /* all gone: the small table again */
+    keys = first_keys; by_serial = first_serials; key_slots = 1024;
+    memset(first_keys, 0, sizeof(first_keys)); memset(first_serials, 0, sizeof(first_serials));
 }
 static void unlink_member(struct key* ring, unsigned index);
 static void drop(struct key* k) {   /* a link (or pin) went: free it when nothing links it and it is not someone's special keyring */
@@ -82,9 +89,25 @@ static void unlink_member(struct key* ring, unsigned index) {
     ring->links[index] = ring->links[--ring->link_count];
     if (member) drop(member);
 }
+/* A copy of a table, twice as big (arena_alloc: zeroed); `first`: the static one that it began as. NULL: no memory. */
+static void* table_grow(void* table, const void* first, uint64_t bytes) {
+    void* more = (void*)arena_alloc(2 * bytes); if (!more) return NULL;
+    memcpy(more, table, bytes); if (table != first) arena_free((uint64_t)table, bytes);
+    return more;
+}
+static bool keys_grow(void) {
+    uint64_t bytes = key_slots * sizeof(*keys);
+    if (key_slots >= memory_total_pages() / 16) return false;   /* (a key takes a page) */
+    struct key** serials = (void*)arena_alloc(2 * bytes); if (!serials) return false;
+    struct key** more = table_grow(keys, first_keys, bytes); if (!more) { arena_free((uint64_t)serials, 2 * bytes); return false; }
+    if (by_serial != first_serials) arena_free((uint64_t)by_serial, bytes);
+    keys = more; by_serial = serials; key_slots *= 2;
+    for (unsigned i = 0; i < key_slots; i++) if (keys[i]) by_serial[(uint32_t)keys[i]->serial & (key_slots - 1)] = keys[i];
+    return true;
+}
 static struct key* new_key(unsigned type, const char* description, const uint8_t* payload, uint32_t length) {
     unsigned slot = 0; while (slot < MAX_KEYS && keys[slot]) slot++;
-    if (slot == MAX_KEYS) return NULL;
+    if (slot == MAX_KEYS && !keys_grow()) return NULL;
     struct key* k = (void*)arena_alloc(sizeof(*k)); if (!k) return NULL;
     memset(k, 0, sizeof(*k));
     if (length) {
@@ -92,13 +115,13 @@ static struct key* new_key(unsigned type, const char* description, const uint8_t
         if (!k->payload) { arena_free((uint64_t)k, sizeof(*k)); return NULL; }
         memcpy(k->payload, payload, length); k->length = length;
     }
-    k->serial = next_serial++; if (next_serial < 0x10000) next_serial = 0x10000;
+    do { k->serial = next_serial; next_serial = next_serial == 0x7FFFFFFF ? 0x10000 : next_serial + 1; } while (find(k->serial));   /* keyrings name their keys by it: never one in use */
     k->type = type; strncpy(k->description, description, 255);
     struct credentials* who = credentials_current();
     k->uid = credentials_kernel_id(who, false, 3); k->gid = credentials_kernel_id(who, true, 3);   /* fsuid/fsgid (Linux) */
     /* Linux key_create_or_update default: possessor view/search/link/setattr (+read if the type reads, +write if it updates), owner view */
     k->perm = type == K_LOGON ? 0x3d010000 : 0x3f010000;
-    keys[slot] = k; by_serial[(uint32_t)k->serial & (MAX_KEYS - 1)] = k; return k;
+    keys[slot] = k; key_count++; by_serial[(uint32_t)k->serial & (MAX_KEYS - 1)] = k; return k;
 }
 /* Keyring graph: is target reachable from ring? 0, -EDEADLK, or -ELOOP when a path is deeper than Linux allows. */
 static int contains(struct key* ring, const struct key* target, unsigned depth) {
@@ -139,15 +162,6 @@ static void process_identity(uint64_t* id, uint64_t* stamp, uint64_t* session) {
     struct task_info info; uint32_t tid = task_tid();
     if (!task_info(tid, false, &info)) { *id = tid; *stamp = 0; *session = 0; return; }
     *id = info.pid; *stamp = info.start_ns; *session = info.session;
-}
-static void reap(void) {   /* private keyrings of processes that are gone (run at syscall entry: never frees a key in use) */
-    for (unsigned i = 0; i < MAX_KEYS; i++) {
-        struct key* k = keys[i];
-        if (!k || (k->owner_kind != OWNER_PROCESS && k->owner_kind != OWNER_THREAD)) continue;
-        struct task_info info;
-        if (task_info((uint32_t)k->owner_id, false, &info) && info.start_ns == k->owner_stamp) continue;
-        k->owner_kind = 0; k->referenced++; drop(k);
-    }
 }
 static struct key* special(int32_t id, bool create) {
     uint64_t pid, stamp, session; process_identity(&pid, &stamp, &session);
@@ -375,8 +389,8 @@ static int64_t add_key(struct registers* r) {   /* Linux order: lengths, type, d
 }
 /* The request-key default keyring (KEYCTL_SET_REQKEY_KEYRING), per process (Linux keeps it in the credentials). */
 struct reqkey_choice { uint64_t pid, stamp; int value; };
-#define REQKEY_SLOTS 64
-static struct reqkey_choice reqkey_choices[REQKEY_SLOTS];
+static struct reqkey_choice first_choices[64], *reqkey_choices = first_choices; static unsigned reqkey_slots = 64;   /* grows */
+#define REQKEY_SLOTS reqkey_slots
 static int reqkey_get(void) {
     uint64_t pid, stamp, session; process_identity(&pid, &stamp, &session);
     for (unsigned i = 0; i < REQKEY_SLOTS; i++)
@@ -387,13 +401,22 @@ static bool reqkey_set(int value) {
     uint64_t pid, stamp, session; process_identity(&pid, &stamp, &session);
     struct reqkey_choice* free_slot = NULL;
     for (unsigned i = 0; i < REQKEY_SLOTS; i++) {
-        struct reqkey_choice* c = &reqkey_choices[i]; struct task_info info;
+        struct reqkey_choice* c = &reqkey_choices[i];
         if (c->value && c->pid == pid && c->stamp == stamp) { c->value = value; return true; }
-        if (!free_slot && (!c->value || !task_info((uint32_t)c->pid, false, &info) || info.start_ns != c->stamp)) free_slot = c;
+        if (!free_slot && !c->value) free_slot = c;   /* (keyring_process_exit empties them) */
     }
     if (!value) return true;
-    if (!free_slot) return false;
+    if (!free_slot) {
+        struct reqkey_choice* more = table_grow(reqkey_choices, first_choices, reqkey_slots * sizeof(*reqkey_choices)); if (!more) return false;
+        reqkey_choices = more; free_slot = &more[reqkey_slots]; reqkey_slots *= 2;
+    }
     *free_slot = (struct reqkey_choice){pid, stamp, value}; return true;
+}
+static void reqkey_shrink(void) {
+    if (reqkey_choices == first_choices) return;
+    for (unsigned i = 0; i < REQKEY_SLOTS; i++) if (reqkey_choices[i].value) return;
+    arena_free((uint64_t)reqkey_choices, reqkey_slots * sizeof(*reqkey_choices)); reqkey_choices = first_choices; reqkey_slots = 64;
+    memset(first_choices, 0, sizeof(first_choices));
 }
 static struct key* reqkey_destination(void) {   /* Linux construct_get_dest_keyring */
     int choice = reqkey_get(); struct key* k;
@@ -632,6 +655,13 @@ static int64_t keyctl(struct registers* r) {
     }
     return -95;
 }
+/* A process has ended or made a session of its own (process.c): the keyring of a session goes with its last process. */
+void keyring_session_left(uint32_t session) {
+    bool serves = false;
+    for (unsigned i = 0; i < MAX_KEYS && !serves; i++)
+        serves = keys[i] && keys[i]->owner_kind == OWNER_SESSION && (keys[i]->owner_id == session || (session && keys[i]->alias_session == session));
+    if (serves && !task_session_alive(session)) session_release(session, NULL);
+}
 /* process.c terminate (the last thread): the process's thread and process keyrings go with it (Linux exit_creds), its
  * request-key default too; a session keyring goes once no live process of its session is left, the user and
  * user-session keyrings once no live task runs as their UID (Linux frees them with the user_struct). */
@@ -642,30 +672,14 @@ void keyring_process_exit(uint32_t pid, uint32_t session) {
         k->owner_kind = 0; k->referenced++; drop(k);
     }
     for (unsigned i = 0; i < REQKEY_SLOTS; i++) if (reqkey_choices[i].value && reqkey_choices[i].pid == pid) reqkey_choices[i].value = 0;
-    bool sessions = false, users = false;
-    for (unsigned i = 0; i < MAX_KEYS; i++) if (keys[i]) {
-        if (keys[i]->owner_kind == OWNER_SESSION) sessions = true;
-        if (keys[i]->owner_kind == OWNER_USER || keys[i]->owner_kind == OWNER_USER_SESSION) users = true;
-    }
-    if (sessions) {
-        if (session && !task_session_alive(session)) session_release(session, NULL);
-        for (unsigned i = 0; i < MAX_KEYS; i++) {   /* (aliases and older sessions whose processes are all gone) */
-            struct key* k = keys[i];
-            if (!k || k->owner_kind != OWNER_SESSION) continue;
-            if (k->alias_session && !task_session_alive((uint32_t)k->alias_session)) k->alias_session = 0;
-            if (task_session_alive((uint32_t)k->owner_id)) continue;
-            if (k->alias_session) { k->owner_id = k->alias_session; k->alias_session = 0; continue; }
-            k->owner_kind = 0; k->referenced++; drop(k);
-        }
-    }
-    if (users) for (unsigned i = 0; i < MAX_KEYS; i++) {
+    reqkey_shrink(); keyring_session_left(session);
+    for (unsigned i = 0; i < MAX_KEYS; i++) {
         struct key* k = keys[i];
         if (!k || (k->owner_kind != OWNER_USER && k->owner_kind != OWNER_USER_SESSION) || task_uid_alive((uint32_t)k->owner_id)) continue;
         k->owner_kind = 0; k->referenced++; drop(k);
     }
 }
 int64_t keyring_call(struct registers* r) {
-    reap();
     switch (r->rax) {
     case 248: return add_key(r);
     case 249: return request_key(r);
