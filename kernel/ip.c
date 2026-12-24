@@ -163,8 +163,8 @@ void ip_handle_packet(const void* data, uint16_t len) {
     /* Check destination: must be for us or broadcast */
     uint32_t dst = ntohl(hdr->dst_ip);
 #ifdef NEXUS_NATIVE64
-    /* DHCP replies may be unicast to the offered address before it is configured. */
-    bool dhcp_reply = hdr->protocol == IP_PROTO_UDP && total_len >= hdr_len + 8U &&
+    /* DHCP replies may be unicast to the offered address before it is configured (the kernel's client: initial namespace). */
+    bool dhcp_reply = net_cur == &init_net && hdr->protocol == IP_PROTO_UDP && total_len >= hdr_len + 8U &&
                       ((const uint8_t*)data)[hdr_len + 2] == 0 && ((const uint8_t*)data)[hdr_len + 3] == 68;
 #else
     bool dhcp_reply = false;

@@ -86,6 +86,8 @@ void route_init(void);
 void netdev_destroy_net(void);        /* netdev.c: unregister every interface of net_cur */
 void route_destroy_net(void);         /* route.c: free routes, rules, exceptions */
 void ndisc_destroy_net(void);         /* ndisc.c: neighbours */
+void ip4_destroy_net(void);           /* net4.c, ipv6.c: datagrams being reassembled */
+void ipv6_destroy_net(void);
 void conntrack_flush(void);
 void nf_destroy_net(void);            /* nft.c: live and staged rulesets */
 void tcp_destroy_net(void);           /* kernel/tcp.c: connections still closing */
@@ -139,7 +141,7 @@ static void netns_teardown(struct net* n) {
     tcp_destroy_net();
     conntrack_flush();
     nf_destroy_net();
-    ndisc_destroy_net();
+    ndisc_destroy_net(); ip4_destroy_net(); ipv6_destroy_net();
     route_destroy_net();
     netproc_destroy_net();
     net_leave(previous);

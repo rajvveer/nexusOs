@@ -287,6 +287,8 @@ static void reasm_free(struct reasm* q) {
     if (q->dev) { netdev_release(q->dev); q->dev = NULL; }
     q->used = false;
 }
+/* net3b: a namespace going away (netns.c): its incomplete datagrams go (the next namespace may get its address). */
+void ip4_destroy_net(void) { for (unsigned i = 0; i < REASM_QUEUES; i++) if (queues[i].used && queues[i].net == net_cur) reasm_free(&queues[i]); }
 void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
     const uint8_t* p = data; unsigned ihl = (p[0] & 15) * 4u;
     uint16_t field = be16(p + 6); unsigned offset = (field & 0x1FFF) * 8u, part = length - ihl; bool more = (field & 0x2000) != 0;
@@ -346,7 +348,7 @@ bool ip4_local_deliver_hook(const void* data, unsigned length, int loopback) {
     /* loopback: 1 the loopback device, 2 a multicast loop copy, 3 PREROUTING already done (forward.c ingress),
      * 4 every hook done (a packet INPUT NAT rewrote, delivered again) */
     struct netdev* in = loopback == 1 ? netdev_lo : netdev_rx_current ? netdev_rx_current : netdev_eth0;
-    bool dhcp = p[9] == IPPROTO_UDP && length >= ihl + 8 && be16(p + ihl) == 67 && be16(p + ihl + 2) == 68;
+    bool dhcp = net_cur == &init_net && p[9] == IPPROTO_UDP && length >= ihl + 8 && be16(p + ihl) == 67 && be16(p + ihl + 2) == 68;
     bool nat = nf_nat_active();
     if ((nf_active() || nat) && !dhcp && loopback != 4) {
         uint8_t* copy = NULL;

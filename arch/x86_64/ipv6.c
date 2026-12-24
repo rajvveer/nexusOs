@@ -293,6 +293,8 @@ static void reasm6_free(struct reasm6* q) {
     if (q->dev) netdev_release(q->dev);
     memset(q, 0, sizeof(*q));
 }
+/* net3b: a namespace going away (netns.c): its incomplete datagrams go (the next namespace may get its address). */
+void ipv6_destroy_net(void) { for (unsigned i = 0; i < REASM_QUEUES; i++) if (queues[i].used && queues[i].dev && queues[i].dev->net == net_cur) reasm6_free(&queues[i]); }
 static void process(struct netdev* dev, const uint8_t* p, unsigned length, uint8_t pkttype, bool loopback, bool reassembled);
 /* One fragment of `p` whose fragment header is at `offset` (the next-header byte naming it at `next_offset`). */
 static void fragment_input(struct netdev* dev, const uint8_t* p, unsigned length, unsigned offset, unsigned next_offset, uint8_t pkttype, bool loopback) {

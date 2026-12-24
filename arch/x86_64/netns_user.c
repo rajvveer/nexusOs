@@ -270,8 +270,10 @@ static int udp_echo_server(void* argument) {
     }
     close(fd); return 0;
 }
-static int udp_echo(const char* ip, int port) {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in a = {AF_INET, htons((uint16_t)port), {0}, {0}}; inet_pton(AF_INET, ip, &a.sin_addr);
+static int udp_echo_from(int source, const char* ip, int port) {   /* source: our port, 0 = any */
+    int fd = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in a = {AF_INET, htons((uint16_t)source), {0}, {0}};
+    if (source && bind(fd, (struct sockaddr*)&a, sizeof(a))) return -errno;
+    a.sin_port = htons((uint16_t)port); inet_pton(AF_INET, ip, &a.sin_addr);
     char message[512]; for (unsigned i = 0; i < sizeof(message); i++) message[i] = (char)pattern(i);
     for (int tries = 0; tries < 20; tries++) {
         sendto(fd, message, sizeof(message), 0, (struct sockaddr*)&a, sizeof(a));
@@ -280,6 +282,7 @@ static int udp_echo(const char* ip, int port) {
     }
     close(fd); return -ETIMEDOUT;
 }
+static int udp_echo(const char* ip, int port) { return udp_echo_from(0, ip, port); }
 static uint16_t checksum(const void* data, unsigned length) {
     const uint8_t* p = data; uint32_t sum = 0;
     for (unsigned i = 0; i + 1 < length; i += 2) sum += (uint32_t)p[i] << 8 | p[i + 1];
@@ -353,6 +356,7 @@ static int part_ping(void* argument) { struct target* t = argument; return ping(
 static int part_no_ping(void* argument) { struct target* t = argument; return ping(t->ip, 2) ? 0 : 71; }
 static int part_tcp(void* argument) { struct target* t = argument; int r = tcp_echo(t->ip, t->port, 1048576); return r == t->tag ? 0 : 72; }
 static int part_udp(void* argument) { struct target* t = argument; int r = udp_echo(t->ip, t->port); return r == t->tag ? 0 : 73; }
+static int part_dhcp_port(void* argument) { struct target* t = argument; int r = udp_echo_from(67, t->ip, t->port); return r == t->tag ? 0 : 74; }
 static int part_sysctl(void* unused) {
     (void)unused; char text[64]; int r;
     if ((r = read_file("/proc/sys/net/ipv4/ip_forward", text, sizeof(text))) < 0 || text[0] != '0') { printf("ip_forward read %d '%s'\n", r, r > 0 ? text : ""); return 80; }   /* not the initial namespace's 1 */
@@ -487,7 +491,11 @@ int main(int argc, char** argv) {
     CHECK(in_ns(b.fd, part_udp, &b_to_a_udp) == 0, "UDP B -> A");
     CHECK(udp_echo("10.77.0.2", 7003) == 'u', "UDP host -> A");
     CHECK(reap(udp_a) == 0, "UDP server");
-    PASS("TCP 1 MiB streams verified B->A, host->A, A->host, B->host, A over its own lo; UDP B->A, host->A");
+    /* (the kernel's own DHCP client takes 67 -> 68 in the initial namespace only) */
+    struct server da = {"0.0.0.0", 68, 1, true, 'd'}; pid_t dhcp_a = in_ns_background(a.fd, udp_echo_server, &da); wait_ready(0);
+    struct target b_to_a_dhcp = {"10.77.0.2", 68, 'd'}; CHECK(in_ns(b.fd, part_dhcp_port, &b_to_a_dhcp) == 0, "UDP B:67 -> A:68");
+    CHECK(reap(dhcp_a) == 0, "UDP server on port 68");
+    PASS("TCP 1 MiB streams verified B->A, host->A, A->host, B->host, A over its own lo; UDP B->A, host->A, DHCP's ports B->A");
     /* 5. routing between namespaces through the host: only with ip_forward */
     struct ns c = ns_new();
     CHECK(veth_add("vc0", "eth0", c.fd) == 0 && addr_add("vc0", "10.78.0.1", 24) == 0 && link_set("vc0", 1, -1, -1, NULL) == 0, "veth vc0 to C");

@@ -331,7 +331,7 @@ unsigned native_dhcp_resolv(char* text, unsigned capacity) {
         if (ip6a_is4(&servers[i])) ip_to_string(ip6a_v4(&servers[i]), address);
         else {
             ip6a_text(&servers[i], address);
-            if (ip6a_linklocal(&servers[i]) && netdev_eth0) { strcat(address, "%"); strcat(address, netdev_eth0->name); }
+            if (ip6a_linklocal(&servers[i]) && init_net.eth0) { strcat(address, "%"); strcat(address, init_net.eth0->name); }   /* (the same file for a reader in any namespace) */
         }
         strcat(line, address); strcat(line, "\n");
         if (!append(text, capacity, &used, line)) break;

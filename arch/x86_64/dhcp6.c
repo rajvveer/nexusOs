@@ -3,7 +3,8 @@
  * retransmission from 1 s up to INF_MAX_RT, a random initial delay up to 1 s) asking for DNS servers (23), the
  * domain search list (24) and the information refresh time (32). The REPLY's servers feed /etc/resolv.conf
  * (dhcp64.c) next to RDNSS; they are refreshed after the refresh time (default 86400 s, at least 600 s).
- * Addresses from a DHCPv6 server (IA_NA, the M flag's stateful mode) are not requested. */
+ * Addresses from a DHCPv6 server (IA_NA, the M flag's stateful mode) are not requested. Only for interfaces of the
+ * initial network namespace: they feed the system resolver, and interface indices repeat in other namespaces. */
 #include "netdev.h"
 #include "../../kernel/string.h"
 
@@ -20,6 +21,7 @@ struct dhcp6 {
 };
 static struct dhcp6 clients[4];
 static struct dhcp6* client_for(struct netdev* dev, bool create) {
+    if (dev->net != &init_net) return NULL;
     for (unsigned i = 0; i < 4; i++) if (clients[i].used && clients[i].ifindex == dev->index) return &clients[i];
     if (!create) return NULL;
     for (unsigned i = 0; i < 4; i++) if (!clients[i].used) { memset(&clients[i], 0, sizeof(clients[i])); clients[i].used = true; clients[i].ifindex = dev->index; return &clients[i]; }

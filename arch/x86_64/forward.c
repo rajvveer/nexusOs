@@ -115,7 +115,7 @@ bool ip4_ingress(const void* data, unsigned length, bool local) {
     if (!packet) return true;
     memcpy(packet, data, length);
     struct nf_packet pre; memset(&pre, 0, sizeof(pre)); nf_packet4(&pre, NF_INET_PRE_ROUTING, packet, length, in, NULL);
-    bool dhcp = p[9] == IPPROTO_UDP && length >= (p[0] & 15) * 4u + 8 && be16(p + (p[0] & 15) * 4u) == 67;
+    bool dhcp = net_cur == &init_net && p[9] == IPPROTO_UDP && length >= (p[0] & 15) * 4u + 8 && be16(p + (p[0] & 15) * 4u) == 67;
     bool handled = true;
     if (nf_active() && !dhcp && nf_hook(&pre) != NF_ACCEPT) goto done;   /* dropped (rejects were answered) */
     uint32_t dst = be32(packet + 16);
