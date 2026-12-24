@@ -575,7 +575,26 @@ def _run(argv, *, in_place):
     return 0
 
 
+def _edit_view(argv):
+    """The commands on whatever this module's `open` gives for the image (see edit)."""
+    fs = Fat32(argv[1], create=True)
+    try:
+        i = 2
+        while i < len(argv):
+            command, count = argv[i], 2 if argv[i] == 'put' else 1
+            if command not in ('put', 'mkdir', 'rm', 'rmdir') or i + count >= len(argv):
+                raise SystemExit('unknown command %s' % command)
+            getattr(fs, command)(*argv[i + 1:i + 1 + count]); i += 1 + count
+    finally:
+        fs.close()
+    return 0
+
+
 def edit(argv):
+    # Overlay builders (tests/x64_overlay.py, ime_install.py, apps_postinst.py) replace this module's `open` so that an
+    # image is only read and the changes stay in memory. The Rust command opens the file itself and would write the image.
+    if 'open' in globals():
+        return _edit_view(argv)
     return _run(argv, in_place=True)
 
 
