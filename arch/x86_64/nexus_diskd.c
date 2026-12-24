@@ -284,12 +284,12 @@ static bool broker(const char* line, char* reply, size_t size) {
     close(s); reply[used] = 0; reply[strcspn(reply, "\n")] = 0;
     return used > 0;
 }
-/* 1 authorized, 0 authentication required, -1 denied (why) */
-static int authorize(unsigned uid, const char* action, const char* password, char* why, size_t size) {
+/* 1 authorized, 0 authentication required, -1 denied (why). pid: the client; what the user allowed is remembered for that process */
+static int authorize(unsigned uid, pid_t pid, const char* action, const char* password, char* why, size_t size) {
     if (uid == 0) return 1;
     char line[512], reply[128];
-    if (password) snprintf(line, sizeof(line), "CHECK %u %s %s\n", uid, action, password);
-    else snprintf(line, sizeof(line), "QUERY %u %s\n", uid, action);
+    if (password) snprintf(line, sizeof(line), "CHECK %u:%d %s %s\n", uid, (int)pid, action, password);
+    else snprintf(line, sizeof(line), "QUERY %u:%d %s\n", uid, (int)pid, action);
     bool ok = broker(line, reply, sizeof(reply)); wipe(line, sizeof(line));
     if (!ok) { snprintf(why, size, "no-broker"); return -1; }
     if (!strcmp(reply, "AUTHORIZED")) return 1;
@@ -299,7 +299,7 @@ static int authorize(unsigned uid, const char* action, const char* password, cha
 }
 
 /* ---------------------------------------------------------------- the request being served */
-static int client = -1; static unsigned peer_uid; static gid_t peer_gid; static char peer_name[64];
+static int client = -1; static unsigned peer_uid; static pid_t peer_pid; static gid_t peer_gid; static char peer_name[64];
 static const char* password; static const char* passphrase;
 static char op[16], arg1[128];
 static bool interactive; static char app_name[64];         /* the client waits while the user answers a dialog; its name */
@@ -314,7 +314,7 @@ static void reply(const char* format, ...) {
 /* 1 go on; 0 replied (AUTH-REQUIRED / DENIED) */
 static int gate(const char* action) {
     if (agreed[0] && strcmp(agreed, sentence)) { reply("BUSY the drive has changed while the password dialog was open"); return 0; }
-    char why[96]; int a = authorize(peer_uid, action, password, why, sizeof(why));
+    char why[96]; int a = authorize(peer_uid, peer_pid, action, password, why, sizeof(why));
     if (a == 1) return 1;
     if (a == 0 && interactive) { snprintf(wanted, sizeof(wanted), "%s", action); return 0; }   /* serve() asks once the drive's lock is free, then starts over */
     if (a == 0) reply("AUTH-REQUIRED %s", action); else reply("DENIED %s", why);
@@ -690,7 +690,7 @@ static void serve(int c) {
     client = c;
     struct ucred peer; socklen_t len = sizeof(peer);
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len)) return;
-    peer_uid = peer.uid; struct passwd* pw = getpwuid(peer.uid);
+    peer_uid = peer.uid; peer_pid = peer.pid; struct passwd* pw = getpwuid(peer.uid);
     peer_gid = pw ? pw->pw_gid : peer.gid; snprintf(peer_name, sizeof(peer_name), "%s", pw ? pw->pw_name : peer.uid == 1000 ? "nexus" : "");
     snprintf(op, sizeof(op), "request"); arg1[0] = 0;
     int got = read_request(c, request, sizeof(request));

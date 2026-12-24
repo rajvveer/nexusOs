@@ -68,12 +68,13 @@ static bool broker(const char* line, char* reply, size_t size) {
     close(s); reply[used] = 0; reply[strcspn(reply, "\n")] = 0;
     return used > 0;
 }
-/* 1 authorized, 0 authentication required, -1 denied (why) */
-static int authorize(unsigned uid, const char* password, char* why, size_t size) {
+/* 1 authorized, 0 authentication required, -1 denied (why). c: the client; what the user allowed is remembered for its process */
+static int authorize(int c, unsigned uid, const char* password, char* why, size_t size) {
     if (uid == 0) return 1;
-    char line[400], reply[128];
-    if (password) snprintf(line, sizeof(line), "CHECK %u %s %s\n", uid, NETCFG_ACTION, password);
-    else snprintf(line, sizeof(line), "QUERY %u %s\n", uid, NETCFG_ACTION);
+    char line[400], reply[128]; struct ucred peer; socklen_t length = sizeof(peer);
+    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &length)) { snprintf(why, size, "not-authorized"); return -1; }
+    if (password) snprintf(line, sizeof(line), "CHECK %u:%d %s %s\n", uid, (int)peer.pid, NETCFG_ACTION, password);
+    else snprintf(line, sizeof(line), "QUERY %u:%d %s\n", uid, (int)peer.pid, NETCFG_ACTION);
     bool ok = broker(line, reply, sizeof(reply)); wipe(line, sizeof(line));
     if (!ok) { snprintf(why, size, "no-broker"); return -1; }
     if (!strcmp(reply, "AUTHORIZED")) return 1;
@@ -213,7 +214,7 @@ static const char* auth_line(char** cursor) {
     char* line = next_line(cursor); return line + 5;
 }
 static int gate(int c, unsigned uid, const char* password, const char* what) {   /* replies itself unless authorized */
-    char why[96]; int a = authorize(uid, password, why, sizeof(why));
+    char why[96]; int a = authorize(c, uid, password, why, sizeof(why));
     if (a == 1) return 1;
     char out[160]; snprintf(out, sizeof(out), a == 0 ? "AUTH-REQUIRED\n" : "DENIED %s\n", why); reply_text(c, out);
     printf("[64] NETD %s uid=%u -> %s", what, uid, out); fflush(stdout);

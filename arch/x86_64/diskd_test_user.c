@@ -232,7 +232,9 @@ static void modify_open_volume(void) {   /* uid 1000 */
     if (!tools) return;
     char req[160], mapper[96]; snprintf(mapper, sizeof(mapper), "/dev/mapper/luks-%s1", stick);
     snprintf(req, sizeof(req), "MOUNT %s", mapper); CHECK(starts(ask(req, NULL, NULL), "OK /media/nexus/SECRET"));
-    snprintf(req, sizeof(req), "FORMAT /dev/%s1 fat32 PLAIN", stick); CHECK(starts(ask(req, NEXUS_PW, NULL), "OK"));   /* the partition below the open volume */
+    snprintf(req, sizeof(req), "FORMAT /dev/%s1 fat32 PLAIN", stick);
+    CHECK(starts(ask(req, NULL, NULL), "AUTH-REQUIRED org.freedesktop.udisks2.modify-device"));   /* what modify() may still do, another process may not */
+    CHECK(starts(ask(req, NEXUS_PW, NULL), "OK"));   /* the partition below the open volume */
     CHECK(!exists(mapper) && !exists("/media/nexus/SECRET"));
     /* back to a plain FAT32 stick for the rest */
     snprintf(req, sizeof(req), "FORMAT /dev/%s fat32 TESTSTICK", stick); CHECK(starts(ask(req, NULL, NULL), "OK"));

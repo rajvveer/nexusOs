@@ -175,7 +175,7 @@ bool aurora_shadow_hash(const char* user, char* hash, size_t size) {
     char line[1024]; bool found = false; hash[0] = 0;
     while (!found && fgets(line, sizeof(line), f)) { char name[64]; if (field(line, 0, name, sizeof(name)) && !strcmp(name, user)) { found = true; field(line, 1, hash, size); } }
     bool failed = !found && ferror(f); memset(line, 0, sizeof(line)); fclose(f);
-    if (!found) hash[0] = 0;   /* no entry: no password */
+    if (!found && size > 1) memcpy(hash, "!", 2);   /* no line: locked, as pam_unix (only an empty field means "no password") */
     return !failed;            /* (but not when the rest of the file could not be read) */
 }
 static int password_state(const char* user) {

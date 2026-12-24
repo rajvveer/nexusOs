@@ -81,7 +81,7 @@ static bool tick(void) {   /* how the dialog ended: aurora_authdialog.h */
     if (code && code < AURORA_AUTH_HELPER_FAILED) { fflush(stdout); settings_message(code == 1 ? "Nothing was changed." : code == 3 ? "Only administrators can change accounts." : code == 4 ? "Too many wrong passwords. Try again in a minute." : "The password dialog did not start."); return true; }
     if (code) code -= AURORA_AUTH_HELPER_FAILED;
     printf("[64] SETTINGS USERS %s code=%d\n", dialog_what, code); fflush(stdout);
-    if (!code) { settings_message(dialog_done); form = FORM_NONE; clear_inputs(); } else settings_message(code == AURORA_AUTH_INVALID ? "This name is in use or not allowed." : aurora_auth_message(code));
+    if (!code) { settings_message(dialog_done); form = FORM_NONE; clear_inputs(); } else settings_message(code == AURORA_AUTH_INVALID ? "This name is in use or not allowed." : code == AURORA_AUTH_NO_PASSWORD ? "An administrator needs a password. Set one for this account first." : aurora_auth_message(code));
     load(); return true;
 }
 /* NULL when the helper (nexus_auth_user.c valid_name) will accept it. */

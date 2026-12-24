@@ -403,6 +403,7 @@ int64_t task_process_vm(struct registers* r, bool write) {
     if (t->process != current->process) {
         if (!credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) || !yama_attach_allowed(current, t) ||
             !landlock_ptrace_allowed(current->credentials, t->credentials)) return -1;
+        space_touch(t->space);
     }
     uint8_t* bounce = (uint8_t*)page_alloc(); if (!bounce) return -12;   /* remote faults may sleep: no shared buffer */
     struct address_space* space = t->space; space_retain(space);         /* ... and the target may exit meanwhile */
@@ -1360,6 +1361,7 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     struct signal_state* previous_signals = current->signals;
     struct credentials* previous_credentials = current->credentials;
     struct filesystem_state* previous_filesystem = current->filesystem;
+    if (current->tracer) space_touch(space);
     current->space = space; current->descriptors = descriptors; current->signals = signals;
     current->credentials = credentials;
     /* Another program: signals that were chosen for the one before it do not reach it (Linux begin_new_exec) */
@@ -2771,9 +2773,11 @@ int task_pidfd_state(uint32_t pid) { struct process* p = find_process(pid); retu
 /* PTRACE_MODE_ATTACH_REALCREDS (pidfd_getfd): credentials, dumpability and Yama's ptrace_scope. */
 bool task_attach_allowed(uint32_t tid) {
     struct task* t = find(tid);
-    return t && current && t->state != ZOMBIE && (t->process == current->process ||
+    bool allowed = t && current && t->state != ZOMBIE && (t->process == current->process ||
            (credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) && yama_attach_allowed(current, t) &&
             landlock_ptrace_allowed(current->credentials, t->credentials)));
+    if (allowed && t->process != current->process) space_touch(t->space);
+    return allowed;
 }
 int64_t task_clone3(const struct clone3_request* request, struct registers* arguments) {   /* pidfd.c: clone3 */
     if (!current) return -38;

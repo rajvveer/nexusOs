@@ -60,6 +60,11 @@ static inline bool diskd_label(const char* label, const char* type, char* clean,
     return true;
 }
 
+/* A connection for the next exchange, made before that is in a child process: diskd_open() here, diskd_use() there. The
+ * service takes the process that connected for its client, and an administrator's permission holds for that one (5 minutes,
+ * nexus_polkitd.c). -1: not running. */
+int diskd_open(void);
+void diskd_use(int fd);
 /* One exchange: the reply's text (all lines, trailing newline removed) in reply. false: the service
  * cannot be reached (reply says why). */
 bool diskd_exchange(const char* request, char* reply, size_t size);

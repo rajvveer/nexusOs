@@ -37,12 +37,13 @@
 
 static void wipe(char* s) { if (s) memset(s, 0, strlen(s)); }
 
-/* Read one password line (no newline) from $PKEXEC_PASSFD if set, else stdin. */
+/* Read one password line (no newline) from $PKEXEC_PASSFD if set, else stdin. After a minute without it pkexec ends. */
 static int read_password(char* out, size_t size) {
     int fd = 0; const char* passfd = getenv("PKEXEC_PASSFD");
     if (passfd) { fd = atoi(passfd); if (fd < 0) return -1; }
-    size_t used = 0; ssize_t n;
+    size_t used = 0; ssize_t n = 0; alarm(60);
     while (used < size - 1 && (n = read(fd, out + used, 1)) == 1) { if (out[used] == '\n') break; used++; }
+    alarm(0);   /* (it would stay set across execve) */
     if (n < 0) return -1;
     if (fd > 2) close(fd);   /* the program has no use for it */
     out[used] = 0; return 0;

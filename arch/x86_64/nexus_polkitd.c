@@ -6,8 +6,8 @@
  * apps ask it; it never runs the privileged work itself - the mechanism does, once AUTHORIZED.
  *
  * Wire protocol on the SOCK_STREAM Unix socket /run/nexus-polkit.sock (one request line per connection):
- *   QUERY <uid> <action>                -> AUTHORIZED | CHALLENGE | DENIED <reason>
- *   CHECK <uid> <action> [<password>]   -> AUTHORIZED | DENIED <reason>
+ *   QUERY <uid>[:<pid>] <action>                -> AUTHORIZED | CHALLENGE | DENIED <reason>
+ *   CHECK <uid>[:<pid>] <action> [<password>]   -> AUTHORIZED | DENIED <reason>
  *   ACTIONS                             -> one "<action> <rule>[ active=<rule>]" line per known action, then END
  * This is the CheckAuthorization subset of org.freedesktop.PolicyKit1: QUERY is a check without
  * AllowUserInteraction (CHALLENGE == is_challenge), CHECK carries the authentication an auth agent collected
@@ -18,8 +18,11 @@
  * Rules (freedesktop semantics): yes = always; auth_self = the subject's own password; auth_admin = an administrator's
  * password: the subject's own when it is an administrator (sudo/wheel), root's when the system has no administrator
  * account at all (polkit then offers root), otherwise denied; no = never. The *_keep rules remember a successful
- * authentication of (subject uid, action) for 5 minutes (polkit's temporary authorization), so the mechanism's later
- * QUERY is AUTHORIZED without a second dialog. An identity without a password (empty hash, the FAT32 desktop's
+ * authentication for an action for 5 minutes (polkit's temporary authorization), so the mechanism's later QUERY is
+ * AUTHORIZED without a second dialog. It is remembered for one process and ends with it: another program of the same user
+ * has to ask the user itself. That process is <pid> - a mechanism names its client (SO_PEERCRED), the dialog the program
+ * that started it -, else the one that asks; when root asks and names none, nothing is remembered or used. An identity
+ * without a password (empty hash, the FAT32 desktop's
  * accounts) authenticates without one, as pam_unix "nullok" (Debian's default) does: QUERY answers AUTHORIZED.
  * An action may carry a different rule for a subject in the active local session (polkit's allow_active, ACTIVE[]):
  * that is the seat's console user (prctl PR_NEXUS_SEAT), e.g. mounting removable media is "yes" there (desk3b).
@@ -103,21 +106,38 @@ static int rule_for(const char* action) {
 }
 static time_t monotonic(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec; }
 
-/* temporary authorizations (auth_*_keep) */
-static struct { unsigned uid; char action[128]; time_t until; } kept[32];
-static bool kept_valid(unsigned uid, const char* action) {
+/* temporary authorizations (auth_*_keep), each for one process: its number and start time, for the number alone may be
+ * another process's later (polkit's unix-process subject). pid 0: no process, nothing is remembered for it or used. */
+struct subject { unsigned uid, pid; unsigned long long start; };
+static struct { struct subject who; char action[128]; time_t until; } kept[32];
+static bool same_process(const struct subject* a, const struct subject* b) { return a->uid == b->uid && a->pid == b->pid && a->start == b->start; }
+static bool kept_valid(const struct subject* who, const char* action) {
     time_t now = monotonic();
-    for (unsigned i = 0; i < sizeof(kept) / sizeof(kept[0]); i++)
-        if (kept[i].until > now && kept[i].uid == uid && !strcmp(kept[i].action, action)) return true;
+    for (unsigned i = 0; who->pid && i < sizeof(kept) / sizeof(kept[0]); i++)
+        if (kept[i].until > now && same_process(&kept[i].who, who) && !strcmp(kept[i].action, action)) return true;
     return false;
 }
-static void keep(unsigned uid, const char* action) {
-    unsigned slot = 0; time_t now = monotonic();
+static void keep(const struct subject* who, const char* action) {
+    unsigned slot = 0; time_t now = monotonic(); if (!who->pid) return;
     for (unsigned i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
-        if (kept[i].uid == uid && !strcmp(kept[i].action, action)) { slot = i; break; }
+        if (same_process(&kept[i].who, who) && !strcmp(kept[i].action, action)) { slot = i; break; }
         if (kept[i].until < kept[slot].until) slot = i;   /* the oldest (or an expired) entry */
     }
-    kept[slot].uid = uid; snprintf(kept[slot].action, sizeof(kept[slot].action), "%s", action); kept[slot].until = now + KEEP_SECONDS;
+    kept[slot].who = *who; snprintf(kept[slot].action, sizeof(kept[slot].action), "%s", action); kept[slot].until = now + KEEP_SECONDS;
+}
+static bool proc_text(unsigned pid, const char* name, char* text, size_t size) {
+    char path[48]; snprintf(path, sizeof(path), "/proc/%u/%s", pid, name);
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    ssize_t n = read(fd, text, size - 1); close(fd); text[n > 0 ? n : 0] = 0; return n > 0;
+}
+/* The start time of who->pid; one that is gone or runs as somebody else is no process of this subject. */
+static void find_process(struct subject* who) {
+    char text[4096]; unsigned real = ~0U; const char* p = text;
+    if (who->pid && proc_text(who->pid, "status", text, sizeof(text)))
+        for (; (p = strstr(p, "\nUid:")); p++) if (sscanf(p + 5, "%u", &real) != 1) real = ~0U;   /* the last one: the name above it is the process's own choice */
+    p = real == who->uid && proc_text(who->pid, "stat", text, sizeof(text)) ? strrchr(text, ')') : NULL;   /* "PID (NAME) S PPID ...": the start time is field 22 */
+    for (int field = 2; p && field < 22; field++) p = strchr(p + 1, ' ');
+    if (!p || sscanf(p, "%llu", &who->start) != 1) who->pid = 0;
 }
 static bool administrators_exist(void) {   /* an account other than root in sudo/wheel */
     struct aurora_user list[64]; int n = aurora_users(list, 64, false);
@@ -125,11 +145,11 @@ static bool administrators_exist(void) {   /* an account other than root in sudo
     return false;
 }
 
-/* Decide (uid, action, password?). Returns 1 authorized, 0 challenge (needs auth, none given), -1 denied, -2 locked out.
+/* Decide (subject, action, password?). Returns 1 authorized, 0 challenge (needs auth, none given), -1 denied, -2 locked out.
  * password NULL: QUERY. The password is checked only by the nexus-auth helper (aurora_auth_verify_helper), never in this
  * process: the broker gets the same per-account five-tries lockout and 2 s wrong-password delay as the lock screen. */
-static int decide(unsigned uid, const char* action, const char* password, const char** why) {
-    int rule = rule_for(action);
+static int decide(const struct subject* who, const char* action, const char* password, const char** why) {
+    int rule = rule_for(action); unsigned uid = who->uid;
     *why = "not-authorized";
     if (rule < 0) { *why = "unknown-action"; return -1; }   /* implicit "no" */
     if (uid != 0 && active_rule(action) >= 0 && active_subject(uid)) rule = active_rule(action);   /* <allow_active> (desk3b) */
@@ -142,12 +162,12 @@ static int decide(unsigned uid, const char* action, const char* password, const 
     if (admin_rule && !subject.admin) {
         if (administrators_exist() || !aurora_user_by_uid(0, &identity)) { *why = "not-an-administrator"; return -1; }   /* polkit offers root only without administrators */
     }
-    if (keep_rule && (!password || !password[0]) && kept_valid(uid, action)) return 1;   /* a CHECK with a password is always verified */
+    if (keep_rule && (!password || !password[0]) && kept_valid(who, action)) return 1;   /* a CHECK with a password is always verified */
     if (identity.password == AURORA_PW_LOCKED) { *why = "account-locked"; return -1; }
-    if (identity.password == AURORA_PW_NONE) { if (keep_rule) keep(uid, action); return 1; }   /* pam_unix nullok */
+    if (identity.password == AURORA_PW_NONE) return 1;                  /* pam_unix nullok */
     if (!password || !password[0]) return 0;                            /* QUERY, or CHECK without a password: challenge */
     int r = aurora_auth_verify_helper(identity.name, password);        /* the helper sleeps 2 s on a wrong password */
-    if (r == AURORA_AUTH_OK) { if (keep_rule) keep(uid, action); return 1; }
+    if (r == AURORA_AUTH_OK) { if (keep_rule) keep(who, action); return 1; }
     if (r == AURORA_AUTH_THROTTLED) { *why = "throttled"; return -2; }
     if (r == AURORA_AUTH_UNAVAILABLE) *why = "no-helper";
     return -1;
@@ -158,6 +178,10 @@ static bool parse_uid(const char* s, unsigned* out) {
     unsigned long v = 0; for (const char* p = s; *p; p++) { if (!isdigit((unsigned char)*p)) return false; v = v * 10 + (unsigned)(*p - '0'); }
     if (v > 0x7FFFFFFFUL) return false;
     *out = (unsigned)v; return true;
+}
+static bool parse_subject(char* s, struct subject* who) {   /* <uid>[:<pid>] */
+    char* pid = strchr(s, ':'); if (pid) *pid++ = 0;
+    memset(who, 0, sizeof(*who)); return parse_uid(s, &who->uid) && (!pid || (parse_uid(pid, &who->pid) && who->pid));
 }
 static bool action_ok(const char* s) {
     size_t n = strlen(s); if (!n || n > 127) return false;
@@ -189,17 +213,19 @@ static void serve(struct client* k, int state) {
         if (uid_text && action) {
             *uid_text++ = 0; *action++ = 0;
             char* password = strchr(action, ' '); if (password) *password++ = 0;
-            unsigned uid; bool query = !strcmp(verb, "QUERY"), check = !strcmp(verb, "CHECK");
-            if ((query || check) && parse_uid(uid_text, &uid) && action_ok(action) && (!password || strlen(password) <= 255) && !(query && password)) {
+            struct subject who; bool query = !strcmp(verb, "QUERY"), check = !strcmp(verb, "CHECK");
+            if ((query || check) && parse_subject(uid_text, &who) && action_ok(action) && (!password || strlen(password) <= 255) && !(query && password)) {
                 /* The subject is the connecting process (SO_PEERCRED), never just the uid it claims: a client may only ask
                  * about itself; root may ask on behalf of another uid (as polkit lets a privileged mechanism do). */
                 struct ucred peer; socklen_t len = sizeof(peer);
-                if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len) || (peer.uid != 0 && peer.uid != uid)) reply = "DENIED subject-mismatch\n";
+                if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len) || (peer.uid != 0 && peer.uid != who.uid)) reply = "DENIED subject-mismatch\n";
                 else {
-                    const char* why; int d = decide(uid, action, query ? NULL : password ? password : "", &why);
+                    if (!who.pid && peer.uid) who.pid = (unsigned)peer.pid;
+                    find_process(&who);
+                    const char* why; int d = decide(&who, action, query ? NULL : password ? password : "", &why);
                     if (d == 1) reply = "AUTHORIZED\n"; else if (d == 0) reply = "CHALLENGE\n";
                     else { snprintf(out, sizeof(out), "DENIED %s\n", why); reply = out; }
-                    printf("[64] POLKIT %s uid=%u action=%s peer=%u -> %s", verb, uid, action, (unsigned)peer.uid, reply); fflush(stdout);
+                    printf("[64] POLKIT %s uid=%u action=%s peer=%u -> %s", verb, who.uid, action, (unsigned)peer.uid, reply); fflush(stdout);
                 }
             }
         }
