@@ -11,8 +11,7 @@ KERNEL_FAULT, and lists every `ENOSYS syscall=` seen.
 Kernel trace records (kmsg.c): the boot's serial log carries the process traces (EXEC_ARGS, PROCESS_EXIT, ...), but
 neither dmesg nor the persistent journal (nexusctl logs -k) has one; a second boot with the `kmsg.trace` boot option
 (QEMU fw_cfg opt/nexus/cmdline) finds them in dmesg as KERN_DEBUG (<7>) records.
-pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py; the refreshed test hook fetches this run's --port
-(nexus.testhook=PORT, pkg_vm.Vm(hook_port=...); kernel options go through Vm(cmdline=...))."""
+pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py (the base's test hook uses the fixed host port 8979)."""
 from pathlib import Path
 import argparse, http.server, re, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
@@ -116,13 +115,12 @@ def png_pixel(data, x, y):
     return tuple(previous[x * bpp:x * bpp + 3]), width, height
 
 
-servers = [http.server.ThreadingHTTPServer(('127.0.0.1', p), Handler) for p in (options.port,)]   # the hook's port: Vm(hook_port=)
+servers = [http.server.ThreadingHTTPServer(('127.0.0.1', p), Handler) for p in (options.port, 8979)]
 for s in servers: s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start()
 failures = []
 try:
     print('stage overlay: %d blocks' % pkg_vm.edit_overlay(base, work / 'stage.qcow2', pkg_vm.refresh_services), flush=True)
-    vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='ffesr', accel='auto', smp=options.smp, memory=options.memory,
-                    hook_port=options.port)
+    vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='ffesr', accel='auto', smp=options.smp, memory=options.memory)
     try:
         vm.wait(r'APT DONE', seconds=3600, fail=r'KERNEL_FAULT|\[64\] FAIL')
         vm.exited(240); log = vm.text()
@@ -130,7 +128,7 @@ try:
         vm.close()
     FILES['/files/probe.sh'] = TRACE_GUEST.encode()   # second boot: the kernel traces reach /dev/kmsg on request
     vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='trace', accel='auto', smp=options.smp, memory=options.memory,
-                   hook_port=options.port, cmdline='kmsg.trace')
+                   extra=('-fw_cfg', 'name=opt/nexus/cmdline,string=kmsg.trace'))
     try:
         vm.wait(r'APT DONE', seconds=900, fail=r'KERNEL_FAULT|\[64\] FAIL')
         vm.exited(240); trace_log = vm.text()

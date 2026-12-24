@@ -520,10 +520,7 @@ class Vm:
         if not self.overlay.exists():
             backing_format = 'qcow2' if self.disk.suffix == '.qcow2' else 'raw'
             subprocess.run([QEMU_IMG, 'create', '-q', '-f', 'qcow2', '-b', str(self.disk), '-F', backing_format, str(self.overlay)], check=True)
-        # uefi_pflash (Secure Boot OVMF) needs SMM (q35,smm=on): WHPX has none ("System Management Mode not supported
-        # by this hypervisor", QEMU exits at once), so such a machine always runs under TCG
-        if accel == 'auto': accel = 'tcg' if uefi_pflash else ('whpx' if whpx_usable() else 'tcg')
-        if accel == 'whpx' and uefi_pflash: raise ValueError('uefi_pflash (Secure Boot, SMM) needs accel tcg: WHPX has no System Management Mode')
+        if accel == 'auto': accel = 'whpx' if whpx_usable() else 'tcg'
         self.accel = accel
         acceleration = ['-accel', 'tcg', '-cpu', 'max'] if accel == 'tcg' else ['-accel', 'whpx,kernel-irqchip=off', '-cpu', CPU]
         if uefi:   # uefi: an ESP image (BOOTX64.EFI + KERNEL.BIN); OVMF as one ROM (-bios), as the launcher's --uefi does

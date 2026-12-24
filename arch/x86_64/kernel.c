@@ -1171,8 +1171,6 @@ void fd_release(struct open_file* f) {
          * collection wait for the disk); I/O-free calls on other CPUs run meanwhile. Until it ends nobody may reuse
          * (descriptor_new) or free (descriptors_prune) this description, and its page-cache view goes first. */
         f->releasing = true;
-        task_set_io_free(false); block_io_barrier();   /* also from an I/O-free call (recvmsg dropping SCM_RIGHTS): the teardown
-                                                        * (orphan disposal) is filesystem work, never beside another disk wait */
         struct memory_file* memory = f->memory; f->memory = NULL;
         if (memory) {
             if (f->view_prev) f->view_prev->view_next = f->view_next;

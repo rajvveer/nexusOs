@@ -1497,7 +1497,7 @@ int nfnl_request(struct netlink_socket* nl, const struct nlmsghdr* rq, const uin
     if (subsys != NFNL_SUBSYS_NFTABLES) return -22;
     struct nfgenmsg g; const uint8_t* attrs; unsigned attr_len;
     if (!parse_nfgen(payload, length, &g, &attrs, &attr_len)) return -22;
-    struct nl_attr_view a[18]; if (!nl_parse(attrs, attr_len, a, 17)) return -22;
+    struct nl_attr_view a[16]; if (!nl_parse(attrs, attr_len, a, 15)) return -22;
     bool dump = (rq->flags & NLM_F_DUMP) == NLM_F_DUMP;
     switch (msg) {
     case NFT_MSG_GETGEN: {

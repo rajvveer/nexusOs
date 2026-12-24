@@ -15,8 +15,7 @@ new downloads go to --write-cache), then:
   * mount(8) through libmount (LIBMOUNT_DEBUG shows open_tree/move_mount/fsopen/fsmount/mount_setattr): a bind mount,
     remount,bind,ro (writes fail), umount; a vfat image on a loop device (fsopen("vfat") ... move_mount).
 Fails on KERNEL_FAULT and on any expectation; lists every `ENOSYS syscall=`.
-pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py; the refreshed test hook fetches this run's --port
-(nexus.testhook=PORT, pkg_vm.Vm(hook_port=...))."""
+pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py (the base's test hook uses the fixed host port 8979)."""
 from pathlib import Path
 import argparse, http.server, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
@@ -128,13 +127,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.reply(200, body)
 
 
-servers = [http.server.ThreadingHTTPServer(('127.0.0.1', p), Handler) for p in (options.port,)]   # the hook's port: Vm(hook_port=)
+servers = [http.server.ThreadingHTTPServer(('127.0.0.1', p), Handler) for p in (options.port, 8979)]
 for s in servers: s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start()
 failures = []
 try:
     print('stage overlay: %d blocks' % pkg_vm.edit_overlay(base, work / 'stage.qcow2', pkg_vm.refresh_services), flush=True)
-    vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='kabideb', accel='auto', smp=options.smp, memory=options.memory,
-                    hook_port=options.port)
+    vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='kabideb', accel='auto', smp=options.smp, memory=options.memory)
     try:
         vm.wait(r'APT DONE', seconds=3600, fail=r'KERNEL_FAULT|\[64\] FAIL')
         vm.exited(240); log = vm.text()

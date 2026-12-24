@@ -2,7 +2,7 @@
 # NexusOS mDNS / DNS-SD checks on an installed system (tests/test_x64_mdns.py), run as root by the test hook.
 # Prints "MDNS <check> PASS|FAIL <detail>" and ends with "MDNS DONE". The host side (tests/netfix.py) is the network:
 # it answers mDNS for fixture.local and advertises "Fixture Printer" (_ipp._tcp, relayed to tests/ipp_printer.py).
-H=${NEXUS_TEST_HOST:-http://10.0.2.2:8979}   # test-hook: this run's hook server (nexus.testhook=PORT)
+H=http://10.0.2.2:8979
 r() { if [ "$2" = 0 ]; then echo "MDNS $1 PASS $3"; else echo "MDNS $1 FAIL $3"; fi; }
 gate() { i=0; while [ $i -lt "${2:-120}" ]; do wget -q -O /dev/null "$H/gate/$1" 2>/dev/null && return 0; sleep 1; i=$((i + 1)); done; return 1; }
 event() { wget -q -O /dev/null --post-data=x "$H/event/$1" 2>/dev/null; }

@@ -537,12 +537,7 @@ static void terminate(void) {
     }
     /* Linux exit_mm: the last thread drops the mappings (shm_nattch, mapped files) while it can still sleep, before any
      * waitpid can see the exit; the page tables go when the zombie is released */
-    if (p->threads == 1 && t->space == space_current()) {
-        /* that is filesystem work (shared-map write-back, orphan disposal): wait out another task's disk wait first,
-         * also when the last call was I/O-free (a task killed in epoll_wait skipped the barrier) - blockio.c */
-        t->io_free = false; block_io_barrier();
-        space_exit_mappings();
-    }
+    if (p->threads == 1 && t->space == space_current()) space_exit_mappings();
     sched_lock(); t->state = ZOMBIE; rq_remove(t); timed_unlink(t); futex_unlink(t); wait_unlink(t); sched_unlock();
     zombies_pending = true;
     release_vfork(t);

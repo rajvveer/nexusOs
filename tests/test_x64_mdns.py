@@ -8,8 +8,7 @@ guest's own IPP Everywhere printer (ippeveprinter) announced on the wire. Checke
 BASE (default: the production round's installed test base, read only) gets the worktree's services through
 WORK/stage.qcow2 (pkg_vm.edit_overlay; qemu-nbd on --port+3). The network is tests/netfix.py (QEMU -netdev dgram):
 DHCPv4 10.0.2.15 with the gateway 10.0.2.2 as QEMU's user network would give, an IPv6 prefix, and on 10.0.2.2 a relay
-of TCP PORT to the test hook server (pkg_vm.HookServer on a free port; the guest's test hook gets it as
-nexus.testhook=PORT through pkg_vm.Vm(hook_port=)) and of TCP 631 to
+of TCP 8979 to the test hook server (pkg_vm.HookServer, fixed port: run under pkgvm_lock.py) and of TCP 631 to
 tests/ipp_printer.py (--port+2). Its mDNS responder answers fixture.local (A, AAAA, reverse PTR) and advertises
 "Fixture Printer" (_ipp._tcp: PTR/SRV/TXT). tests/mdns_guest.sh runs as root (test hook) and checks: avahi-daemon
 running by default, avahi-publish + ippeveprinter publishing, avahi-resolve (A/AAAA/reverse), getent through
@@ -61,7 +60,7 @@ def make_pdf(text):
     return out + b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, xref)
 
 
-HOOK = 'wget -q -O /tmp/mdns_guest.sh @HOST@/files/mdns_guest.sh && sh /tmp/mdns_guest.sh\n'   # @HOST@: HookServer.text()
+HOOK = 'wget -q -O /tmp/mdns_guest.sh http://10.0.2.2:8979/files/mdns_guest.sh && sh /tmp/mdns_guest.sh\n'
 
 
 def main():
@@ -81,7 +80,7 @@ def main():
     lan.router6(prefixes=(('fd00:2::', 64, 0xC0, 86400, 14400),))
     lan.onlink6.add(netfix.a6('fd00:2::2'))
     fx.host('10.0.2.2', 'fd00:2::2'); fx.dns_server('10.0.2.3'); lan.onlink4.add(netfix.a4('10.0.2.3'))
-    fx.relay(server.port, server.port); fx.relay(631, args.port + 2)
+    fx.relay(8979, 8979); fx.relay(631, args.port + 2)
     mdns = netfix.Mdns(fx, lan)
     mdns.host('fixture.local', ['10.0.2.2', 'fd00:2::2'])
     mdns.service('Fixture Printer', '_ipp._tcp.local', 'fixture.local', 631,
@@ -93,8 +92,7 @@ def main():
     try:
         net = (f'dgram,id=network,local.type=inet,local.host=127.0.0.1,local.port={args.port + 1},'
                f'remote.type=inet,remote.host=127.0.0.1,remote.port={args.port}')
-        vm = pkg_vm.Vm(WORK, stage, args.qmp_port, tag='mdns', accel=args.accel, smp=args.smp, memory='2048', net=net,
-                        hook_port=server.port)
+        vm = pkg_vm.Vm(WORK, stage, args.qmp_port, tag='mdns', accel=args.accel, smp=args.smp, memory='2048', net=net)
         deadline = time.time() + args.timeout; handled = set(); hostname = None
         while time.time() < deadline and vm.proc.poll() is None:
             log = vm.text()

@@ -35,7 +35,7 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
 - **Known open items** (consolidated at the wave-2 merge, 2026-11-06; fixed in wave 2: firefox-esr, POSIX timers,
   timerfd/signalfd, the journal flood, SMAP default-on, the FAT lost-cluster cause, fatput rmdir, workspace paths in the
   scripts pkg2 converted, Notepad++ x86 under Wine - see the wave-2 sections below):
-  the `test_x64_hda` click is QEMU's timer-mode hda-codec overrun, attributed by the test (hw2 section; interleaved on the merged tree 2026-11-12: test_x64_hda 4/4 vs base 4/4, test_x64_audio 4/4 vs base 4/4);
+  the `test_x64_hda` click is QEMU's timer-mode hda-codec overrun, attributed by the test (hw2 section; AUDIO_VERDICT);
   **security**: Secure Boot signs KERNEL.BIN only - the command line (EFI LoadOptions, `\EFI\NEXUS\CMDLINE.TXT`) is not
   signed, so ESP access can set `lockdown=none`, `nosmap`, `roothash=`, `init=` (needs a signed/built-in command line or
   an allowlist under Secure Boot); the kernel has no entropy source besides RDRAND (Bluetooth SC pairing, getrandom on
@@ -51,8 +51,7 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   (no EC/WMI), wake-on-LAN (QEMU NICs);
   **hardware**: MT7922 Wi-Fi (`struct wifi_driver_ops`, `arch/x86_64/wifi.h`) and btmtk firmware, Bluetooth SCO/ISO
   audio, HID host/uhid, rfkill, LE privacy, SDL2/ffmpeg application checks; every driver still unverified on real hardware;
-  **size**: kernel.bin is 2,768,896 of the 2,946,560-byte floppy cap (177,664 left, 94% used): the next wave needs a
-  compressed kernel image or a larger cap;
+  **size**: KERNEL_HEADROOM_LINE;
   **workspace**: new wave-2 tests and installers again name `D:\nexustest` paths (32 tests; bluez/wifi caches default to
   the agents' folders `D:\nexustest\wave2\ws_hw2_pkgs` / `ws_net2_pkgs`): move them to nexus_paths + shared read-only
   caches like `D:\nexustest\pkgs\storage2`;
@@ -90,23 +89,8 @@ where a bracketed "[wave-2 merge: ...]" note says what the merge changed. Record
   first (see Known open items).
 - **Storage tool cache**: `D:\nexustest\pkgs\storage2` (read only) holds every .deb of the merged storage-lock.json not in
   the apps cache; this host's `%USERPROFILE%\.nexusos\paths.json` `NEXUS_STORAGE_PKGS` points there.
-- **Post-merge fixes** (2026-11-12/14, found by the final chain; record `C:\nexustest\wave2\w2fix_notes.md`): a kernel
-  race - kabi's `space_exit_mappings()` in `process.c terminate()` and `kernel.c fd_release()` (SCM_RIGHTS dropped by an
-  I/O-free recvmsg) did filesystem work (shared-map write-back, orphan disposal) without `block_io_barrier()` when the task
-  was inside an I/O-free call, seen once as an ext4 "double free of an inode" at shutdown; both now take the barrier.
-  nft.c read `a[17]` past its 16-entry attribute table (now `a[18]`, max 17). Test seams: kabi_debian, firefox_esr, mdns
-  and upower pass pkg2's per-run hook port (`hook_port`, `@HOST@`); update_sb picks TCG for its Secure Boot (SMM) case
-  (`pkg_vm.py` auto -> TCG with `uefi_pflash`); aurora_portal looks the Appearance row up in `aurora_settings.c pages[]`;
-  test_x64_upgrade waits for 40 s without disk writes before its power-failure edge; the w2pkg upgrade spec uses the
-  Wine-carrying integ disk.
-- **Kernel size** (kernel.bin; floppy cap 2,946,560 = build.py KERNEL_MAX): 2,768,896 bytes (177,664 left); the UEFI
-  loader's KERNEL_LIMIT is 6 MiB and new USB sticks / installs have an 8 MiB BIOS boot partition.
-- **Verification** (QEMU, sequential, final kernel with the post-merge fixes, 2026-11-14): full + storage + mem + w2stor
-  51/51 (osinstall passed on its rerun after a host-load timeout), power net sec hw power_hw 42/42 (test_x64_acpi's
-  cpufreq-powersave read race and test_x64_suspend's hibernate-swap-squeeze precondition passed on their reruns),
-  w2nodisk (w2kabi w2sec w2net w2stor w2hw w2power w2desk without the pkg-base tests) 46/46, fdrace smp 1+2 8/8, nettools
-  firewall nat 6/6, desk 11/11 + w2desk 6/6, power_aurora 1/1, mem_disk 2/2, wine 2/2, the pkg base (services 98) + its 10
-  tests 10/10, test_x64_upgrade 49/49 checks; audio interleaved against the base on 2026-11-12 (see Known open items).
+- **Kernel size** (kernel.bin; floppy cap 2,946,560 = build.py KERNEL_MAX): KERNEL_SIZE_LINE
+- **Verification**: VERIFICATION_LINE
 
 ## Linux ABI completeness: POSIX timers, timerfd, signalfd, pidfd/clone3, System V IPC, Landlock, new mount API, firefox-esr, fcitx5 (wave 2, kabi, 2026-10-30)
 
@@ -1891,7 +1875,7 @@ were tested; **no physical PC**.
 
 Backups and rollback:
 - Sources: `C:\nexustest\fix\publish_backup_wine` (`python -I C:\nexustest\fix\publish_wine.py rollback`; manifest lists
-  72 modified + 36 added files). This file's previous version is kept in the local `publish_backup_wine` backup.
+  72 modified + 36 added files). This file's previous version: `publish_backup_wine\HANDOFF_CODEX.md.before`.
 - Desktop disk (before Wine was installed, SHA-256 `d63ead6f...`): `publish_backup_wine\disk\desktop64.img`
   (`python -I C:\nexustest\fix\publish_disk_wine.py rollback`).
 - Final tree and history: `C:\nexustest\fix\ws_fix` (base `base_wine`, merge `merge_w1`, Wine bring-up `ws_wine`).
