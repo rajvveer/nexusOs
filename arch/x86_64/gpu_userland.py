@@ -28,6 +28,8 @@ import urllib.parse
 import urllib.request
 _nexus_paths_spec = importlib.util.spec_from_file_location('nexus_paths', Path(__file__).resolve().parent / 'nexus_paths.py')
 nexus_paths = importlib.util.module_from_spec(_nexus_paths_spec); _nexus_paths_spec.loader.exec_module(nexus_paths)   # data locations
+_debmirror_spec = importlib.util.spec_from_file_location('debmirror', Path(__file__).resolve().parent / 'debmirror.py')
+debmirror = importlib.util.module_from_spec(_debmirror_spec); _debmirror_spec.loader.exec_module(debmirror)   # Debian's mirror, then its archive
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -91,7 +93,7 @@ def fetch(package, cache):
     if url.scheme != 'https' or url.hostname != 'deb.debian.org': raise ValueError('Unexpected package origin')
     path = cache / PurePosixPath(url.path).name
     if not path.exists() or path.stat().st_size != package['bytes'] or digest(path.read_bytes()) != package['sha256']:
-        with urllib.request.urlopen(package['url'], timeout=120) as response: data = response.read(package['bytes'] + 1)
+        with debmirror.open(package['url']) as response: data = response.read(package['bytes'] + 1)
         if len(data) != package['bytes'] or digest(data) != package['sha256']: raise ValueError('Package verification failed: ' + package['name'])
         path.write_bytes(data)
     return path

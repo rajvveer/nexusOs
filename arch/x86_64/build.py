@@ -23,6 +23,8 @@ OUT = HERE / 'out'
 VERSION = '0.15.2'
 NAME = 'zig-x86_64-windows-' + VERSION
 SHA256 = '3a0ed1e8799a2f8ce2a6e6290a9ff22e6906f8227865911fb7ddedc3cc14cb0c'
+NASM_VERSION = '2.16.01'
+NASM_SHA256 = '029eed31faf0d2c5f95783294432cbea6c15bf633430f254bb3c1f195c67ca3a'
 QEMU = Path(r'C:\Program Files\qemu\qemu-system-x86_64.exe')
 
 
@@ -306,23 +308,33 @@ def desktop_cpu_options(force_tcg=False, vulkan=False):
     return ['-cpu', 'max']
 
 
-def compiler():
-    executable = ROOT / 'tools' / NAME / 'zig.exe'
+def pinned_tool(url, sha256, executable):
+    """tools/<executable>; a fresh clone downloads the pinned archive first and checks it."""
+    executable = ROOT / 'tools' / executable
     if not executable.exists():
-        archive = ROOT / 'tools' / (NAME + '.zip')
+        archive = ROOT / 'tools' / url.rsplit('/', 1)[1]
         if not archive.exists():
+            archive.parent.mkdir(exist_ok=True)
             temporary = archive.with_suffix('.part')
-            url = f'https://ziglang.org/download/{VERSION}/{NAME}.zip'
-            print('Downloading pinned compiler:', url, flush=True)
+            print('Downloading pinned tool:', url, flush=True)
             with urllib.request.urlopen(url, timeout=60) as response, temporary.open('wb') as output:
                 while block := response.read(1024 * 1024):
                     output.write(block)
             temporary.replace(archive)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
-            raise RuntimeError('Compiler archive checksum mismatch: ' + str(archive))
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != sha256:
+            raise RuntimeError('Tool archive checksum mismatch: ' + str(archive))
         with zipfile.ZipFile(archive) as package:
             package.extractall(ROOT / 'tools')
     return executable
+
+
+def compiler():
+    return pinned_tool(f'https://ziglang.org/download/{VERSION}/{NAME}.zip', SHA256, NAME + '/zig.exe')
+
+
+def assembler():
+    return pinned_tool(f'https://www.nasm.us/pub/nasm/releasebuilds/{NASM_VERSION}/win64/nasm-{NASM_VERSION}-win64.zip',
+                       NASM_SHA256, f'nasm-{NASM_VERSION}/nasm.exe')
 
 
 def host_tool(name):
@@ -450,7 +462,7 @@ def build(debug=False):
     make('rustc', '--edition=2024', '--crate-type=lib', '--target=x86_64-unknown-none', '--emit=obj',
         '-Cpanic=abort', '-Ccode-model=kernel', '-Crelocation-model=static', '-Cno-redzone=yes',
         '-Copt-level=s', '-Cforce-unwind-tables=no', HERE / 'rust/lib.rs', '-o', OUT / 'kernel_rust.o')
-    nasm = ROOT / 'tools/nasm-2.16.01/nasm.exe'
+    nasm = assembler()
     flags = ['cc', '-target', 'x86_64-freestanding-none', '-std=c11', '-O2', '-DNEXUS_NATIVE64=1',
              '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pic',
              '-fno-delete-null-pointer-checks', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
@@ -555,6 +567,8 @@ def build(debug=False):
     for program in ('nexusd', 'nexusctl'):  # service manager + journal, its CLI (sysinstall.py installs them)
         make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             HERE / (program + '.c'), '-o', OUT / (program + '.elf'))
+    if not (OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3').exists():   # a fresh clone: the pinned Debian libraries
+        run(sys.executable, '-I', HERE / 'chrome.py', '--runtime')
     services_sdk = OUT / 'services-sdk'   # libdbus headers: debian_base.py sdk (pinned, signature-verified libdbus-1-dev)
     if not (services_sdk / 'usr/include/dbus-1.0/dbus/dbus.h').exists():
         run(sys.executable, '-I', HERE / 'debian_base.py', 'sdk', services_sdk)

@@ -57,8 +57,7 @@ def prepare():
     runtime = OUT / 'chrome-root/usr/lib/x86_64-linux-gnu'
     libraries = {}
     def dependencies(path):
-        text = subprocess.check_output([str(ROOT / 'tools/i686-elf/bin/i686-elf-readelf.exe'), '-d', str(path)], text=True)
-        for name in re.findall(r'Shared library: \[(.*?)\]', text):
+        for name in module('desktop_elfneeded', HERE / 'elfneeded.py').needed(path):
             if PurePosixPath(name).name != name: raise ValueError('Invalid library name')
             if name in libraries: continue
             candidates = [runtime / name] if (runtime / name).exists() else list(runtime.glob(name + '.*'))
@@ -74,7 +73,7 @@ def prepare():
     p = subprocess.run([str(build.QEMU), '-cpu', 'max', '-m', '128',
         '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on', '-drive', f'file={disk},format=raw,if=ide',
         '-boot', 'a', '-display', 'none', '-vga', 'none', '-device', 'virtio-vga', '-serial', f'file:{serial}',
-        '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4'], timeout=60)
+        '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4'], timeout=180)
     log = serial.read_text()
     if p.returncode != 33 or '[64] PROTOCOL GENERATION PASSED' not in log or '[64] INIT SESSION RETURNED' not in log:
         raise AssertionError(log)
@@ -162,8 +161,7 @@ def prepare_protocols():
     runtime = OUT / 'chrome-root/usr/lib/x86_64-linux-gnu'
     libraries = {}
     def dependencies(path):
-        text = subprocess.check_output([str(ROOT / 'tools/i686-elf/bin/i686-elf-readelf.exe'), '-d', str(path)], text=True)
-        for name in re.findall(r'Shared library: \[(.*?)\]', text):
+        for name in module('desktop_elfneeded', HERE / 'elfneeded.py').needed(path):
             if PurePosixPath(name).name != name: raise ValueError('Invalid library name')
             if name in libraries: continue
             candidates = [runtime / name] if (runtime / name).exists() else list(runtime.glob(name + '.*'))
