@@ -166,7 +166,8 @@ static void pictures_many(struct connection* c) {   /* 64 MB each */
     for (int i = 0; i < 100; i++) { show(wl_compositor_create_surface(c->compositor), buffer, 4096, 4096); if (!more(c)) return; }
 }
 
-/* A file system with one file whose content never comes: from the first read on its daemon answers nothing at all. */
+/* A file system with one file whose content never comes. From the first read on its daemon answers pid 1 nothing at all (this
+ * process still gets its answers: it closes its own descriptors of that file). */
 static void fuse_reply(int fd, uint64_t unique, int error, void* data, size_t size) {
     struct fuse_out_header head = {.len = (uint32_t)(sizeof(head) + size), .error = error, .unique = unique};
     struct iovec parts[2] = {{&head, sizeof(head)}, {data, size}}; if (writev(fd, parts, size ? 2 : 1) < 0) perror("robust: /dev/fuse");
@@ -183,7 +184,7 @@ static void fuse_daemon(int fd) {
         if (n < (ssize_t)sizeof(struct fuse_in_header)) _exit(0);
         struct fuse_in_header* h = (void*)in; const char* name = in + sizeof(*h);
         if (h->opcode == FUSE_READ && !silent) { silent = true; printf("[64] ROBUST FUSE read by pid=%u: no answer\n", h->pid); fflush(stdout); }
-        if (silent || h->opcode == FUSE_FORGET || h->opcode == FUSE_BATCH_FORGET || h->opcode == FUSE_INTERRUPT) continue;
+        if (h->opcode == FUSE_READ || (silent && h->pid == 1) || h->opcode == FUSE_FORGET || h->opcode == FUSE_BATCH_FORGET || h->opcode == FUSE_INTERRUPT) continue;
         if (h->opcode == FUSE_INIT) { struct fuse_init_out out = {.major = 7, .minor = 31, .max_write = 65536}; fuse_reply(fd, h->unique, 0, &out, sizeof(out)); }
         else if (h->opcode == FUSE_LOOKUP && !strcmp(name, "pool")) { struct fuse_entry_out out = {.nodeid = 2, .entry_valid = 3600, .attr_valid = 3600}; fuse_attributes(&out.attr, 2); fuse_reply(fd, h->unique, 0, &out, sizeof(out)); }
         else if (h->opcode == FUSE_LOOKUP) fuse_reply(fd, h->unique, -ENOENT, NULL, 0);
