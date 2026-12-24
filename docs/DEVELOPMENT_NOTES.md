@@ -6367,9 +6367,20 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
   A plain umount waits without limit; killed, it leaves the mount and the data. `umount -f` ends the connection at once:
   every waiting call returns an error, also in a mount that is still in use.
+- The same work also has a limit for all answers together (`task_set_daemon_until`): a daemon that is only slow answers each
+  request in time and would still hold everybody up. A mount has a turn of 5 s in each pass of the flusher
+  (`memory_file_sync_daemons`); sync(2) writes the disks first and then asks daemons for 15 s in all, the rest follows in the
+  background (Linux does not wait for FUSE files there); syncfs(2) writes its own mount's files, or the disks.
+- A lazily detached mount with a living daemon is taken down by `flush-fuse` (`mount_reap_daemons`), not by whoever mounts or
+  unmounts something next. One that is still writing keeps its turns, a silent one goes after 5 s with what it did not take.
+- Dirty pages of FUSE files are counted apart (`shmem.c daemon_pages`): they neither slow the writers of the disks down nor
+  count as space on them. Past 10% of RAM a program that stores into a mapping waits for its own daemon
+  (`memory_file_daemon_throttle`). What a connection that has ended did not take is dropped; fsync reports EIO once.
+- A mount without allow_other is its user's alone: others, root included, cause no request there by a name, stat or statfs
+  (`fuse.c may_enter`), and umount2 takes a mount point's full path without a walk through the mount.
 - The kernel knows a daemon's file by its node (nodeid + generation, `fuse.c new_node`), never by the inode number the daemon
   reports. A node keeps its type; attributes with an impossible type or size are EIO. RELEASE is only waited for at umount.
-- `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 14 cases with a time limit each;
+- `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 15 cases with a time limit each;
   its daemon has knobs per opcode (hang, delay, error). `--case NAME` runs one of them. Also in `tests/ci.py boot`.
 - The daemon is asked at every open(2), opendir, exec and access(2), with the caller's ids (`mnt_open_file`, `mnt_access`):
   what one user has open or in the page cache says nothing about the next one.

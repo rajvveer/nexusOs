@@ -423,14 +423,21 @@ static int walk(struct conn* c, const char* path, uint32_t* parent_out, const ch
 static void leaf_copy(const char* leaf, char* name) { unsigned n = 0; while (leaf[n] && leaf[n] != '/' && n < 255) { name[n] = leaf[n]; n++; } name[n] = 0; }
 
 /* ---- mount ops ---- */
+/* A mount without allow_other is its user's alone (mount.c mode_check). Nobody else, root included, makes requests there by
+ * a name or for attributes (Linux fuse_allow_current_process), so its daemon cannot hold up a df, find or ls of others. */
+static bool may_enter(const struct mount* m) { return (m->fsflags & MOUNT_F_ALLOW_OTHER) || m->owner == ~0U || mount_current_uid() == m->owner; }
 static int do_lookup(struct conn* c, struct mount* m, const char* path, fat32_file_t* out) {
-    (void)m; if (c->aborted) return -107;
+    if (c->aborted) return -107;
+    bool enters = may_enter(m); if (!enters && path[0]) return -13;
     uint32_t index; const char* leaf; int e = walk(c, path, &index, &leaf, false); if (e) return e;
-    if ((e = getattr(c, index, false))) return e;
+    /* The mount point itself is there without asking, also when the daemon is silent and umount(2) is what remains to be
+     * done; stat() asks for its attributes (do_refresh), and permission checks need its mode. */
+    if ((index || (enters && (m->fsflags & MOUNT_F_DEFAULT_PERMISSIONS))) && (e = getattr(c, index, false))) return e;
     fill(c, index, out); return 0;
 }
 static int do_refresh(struct conn* c, struct mount* m, fat32_file_t* f) {
-    (void)m; if (c->aborted) return -107;
+    if (c->aborted) return -107;
+    if (!may_enter(m) && !memory_file_passing()) return 0;   /* as last seen; write-back is everybody's */
     struct node* n = node_at(c, f->first); if (!n) return -5;
     int e = getattr(c, f->first, false); if (e) return e;
     char name[FAT32_LFN_MAX + 1]; strcpy(name, f->name);   /* as it is now: it may have been renamed or unlinked while the daemon was asked */
@@ -713,7 +720,8 @@ static int do_link(struct conn* c, struct mount* m, fat32_file_t* f, const char*
     return e;
 }
 static int do_statfs(struct conn* c, struct mount* m, struct mount_statfs* s) {
-    (void)m; if (c->aborted) return -107;
+    if (c->aborted) return -107;
+    if (!may_enter(m)) { s->type = 0x65735546; return 0; }   /* as Linux fuse_statfs */
     struct request* r = new_request(c, STATFS, 1, 0, 80); if (!r) return -12;
     int e = call(c, r);
     if (!e && r->out_length >= 56) {
@@ -834,7 +842,7 @@ static int fub_mount(struct mount* m, char* options) { return fu_mount_common(m,
 static int fu_unmount(struct mount* m, bool force) {
     struct conn* c = hold(m); if (!c) return 0;
     if (!c->aborted && !force) {
-        for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i, true);
+        for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i, !task_daemon_over());
         if (c->block && c->initialized) { struct request* r = new_request(c, DESTROY, 0, 0, 0); if (r) { int e = call(c, r); done_with(r, e); } }
     }
     c->mounted = false; c->m = NULL; m->sb = NULL;

@@ -68,6 +68,7 @@ void disk_orphan_refresh(const fat32_file_t* file) {
     for (struct disk_orphan* orphan = orphans; orphan; orphan = orphan->next)
         if (disk_same_inode(&orphan->file, file)) { orphan->file = *file; return; }
     if (orphans_shut) return;   /* another CPU/task still using one while the machine stops (the volume is write-blocked) */
+    if (file->mount) return;    /* never the machine for what a FUSE daemon says: the mount's driver has the inode */
     panic("detached inode has no chain owner");
 }
 static void orphans_dispose(bool shutdown) {

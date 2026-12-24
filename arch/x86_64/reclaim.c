@@ -100,6 +100,7 @@ static uint64_t shrink(uint64_t target, bool direct, unsigned priority) {
         vm_reclaim_scan(budget, max_anon, true, priority, &scanned); total_scanned += scanned;
         swap_writeback(written, &f); freed += f;
         freed += memory_file_reclaim(target);
+        if (freed < target && memory_file_daemons_dirty()) native_daemon_flush(true);   /* nobody waits for a FUSE daemon here */
         if (freed < target && memory_file_dirty_total()) {   /* aged dirty data first; it is clean (droppable) afterwards */
             memory_file_writeback(false, direct ? 0 : 500 * MS, 2 << 20);
             freed += memory_file_reclaim(target - (freed < target ? freed : target));

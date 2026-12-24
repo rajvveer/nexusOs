@@ -705,6 +705,7 @@ static bool page_resolve_once(uint64_t address, bool write, bool execute, uint64
             __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
         }
         if (write && (*slot & FILE_WRITE) && a->memory && a->shared) {
+            int waited = memory_file_daemon_throttle(a->memory); if (waited) return waited > 0;
             memory_file_dirty(a->memory, (a->offset + va - a->start) / PAGE);
             *slot = (*slot | WRITE) & ~FILE_WRITE;
             __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
@@ -732,6 +733,7 @@ static bool page_resolve_once(uint64_t address, bool write, bool execute, uint64
     bool partial_image_page = a->image_segment && (offset < a->image_begin || offset + PAGE > a->image_end);
     if (a->memory && !partial_image_page) {
         if (offset >= a->memory->size) return false;
+        if (write && a->shared) { int waited = memory_file_daemon_throttle(a->memory); if (waited) return waited > 0; }
         uint64_t yields = task_yields(); struct memory_file* file = a->memory;
         memory_file_retain(file);   /* the read may wait for a FUSE daemon, and another thread may unmap the area meanwhile */
         uint64_t backing = memory_file_page(file, offset / PAGE, true); bool failed = !backing && memory_file_read_failed();
@@ -2423,7 +2425,8 @@ static bool flush_thread, flush_idle_pass;
 static volatile bool flush_wanted;   /* requested, or being done (big lock) */
 static uint64_t flush_last;
 bool disk_posix(void);
-bool native_writeback_active(void) { return flush_wanted; }
+static volatile bool daemon_flush_busy;    /* flush-fuse works (daemon_flush_main): not in the middle of an unmount when a session ends */
+bool native_writeback_active(void) { return flush_wanted || daemon_flush_busy; }
 static void flush_pass(bool idle) {
     uint64_t age = idle ? 200000000ULL : 3000000000ULL, budget = idle ? 512 * 1024 : 256 * 1024;
     flush_last = native_clock_ns();
@@ -2448,17 +2451,19 @@ static void flush_main(void) {
     }
 }
 /* Files of a FUSE daemon (only their mappings leave dirty pages behind: write(2) writes through) have a flusher of their
- * own, as every backing device has on Linux: it sleeps until the daemon answers, and nobody else waits with it. */
+ * own, as every backing device has on Linux: nobody else waits for the daemon with it. One daemon that does not answer
+ * does not keep it from the other mounts either (shmem.c memory_file_sync_daemons). It also takes detached mounts down. */
 static int daemon_flush_channel;
 static volatile int daemon_flush_wanted;   /* 1: look after them again, 2: write them now */
 static bool daemon_flush_timed;            /* it looks again within a second anyway */
 static void daemon_flush_main(void) {
     for (;;) {
         task_kernel_sleep_unless(&daemon_flush_channel, daemon_flush_timed ? native_clock_ns() + 1000000000ULL : 0, &daemon_flush_wanted);
-        kernel_lock_acquire(); block_io_barrier();
+        kernel_lock_acquire(); block_io_barrier(); daemon_flush_busy = true;
         bool now = __atomic_exchange_n(&daemon_flush_wanted, 0, __ATOMIC_SEQ_CST) == 2;
         memory_file_sync_daemons(0, now ? 0 : 3000000000ULL, false);
-        daemon_flush_timed = memory_file_daemons_dirty() != 0;
+        mount_reap_daemons();
+        daemon_flush_timed = memory_file_daemons_dirty() != 0; daemon_flush_busy = false;
         kernel_lock_release();
     }
 }
@@ -2480,11 +2485,24 @@ void native_writeback_poll(bool idle) {
 }
 /* sync(2), syncfs(2). What was dirty at the call goes to disk in pieces first, so other programs' file calls wait for
  * one piece and not for all of it; the last pass writes the rest, retries failed files and commits the journal. */
-static void file_sync_all(void) {
+static void file_sync_disks(void) {
     uint64_t start = native_clock_ns();
     uint64_t pieces = memory_file_dirty_total() / (FLUSH_PIECE / PAGE) + 2 * memory_file_dirty_files();   /* a busy writer must not hold it up for ever */
     if (disk_posix()) while (pieces-- && memory_file_writeback_slice(false, native_clock_ns() - start, FLUSH_PIECE, FLUSH_SLICE_NS)) block_io_breathe();
-    memory_file_sync_daemons(0, 0, true); memory_file_writeback(true, 0, ~0ULL); block_flush_all();
+    memory_file_writeback(true, 0, ~0ULL); block_flush_all();
+}
+/* The files of FUSE mounts come after the disks, and for a limited time: a daemon may be slow or never answer (Linux does
+ * not wait for them at all, wait_sb_inodes). What they wrote into files and devices of their own then goes to the disks. */
+static void file_sync_all(void) {
+    file_sync_disks(); if (!memory_file_daemons_dirty()) return;
+    uint64_t outer = task_set_daemon_until(native_clock_ns() + 3 * DAEMON_PATIENCE);
+    memory_file_sync_daemons(0, 0, true); task_set_daemon_until(outer);
+    file_sync_disks();
+}
+static int file_sync_mount(struct open_file* f) {   /* syncfs(2): the caller's own mount, as long as its daemon takes */
+    if (!f) return -9;
+    if (f->kind == FD_FILE && mount_waits_for_daemon(&f->file)) return memory_file_sync_daemons(f->file.mount, 0, true);
+    file_sync_disks(); return 0;
 }
 static int64_t memory_core(uint64_t address, uint64_t length, uint64_t vector) { return vm_mincore(address, length, vector); }
 static int memory_sync(uint64_t address, uint64_t length, uint64_t flags) {
@@ -4421,7 +4439,7 @@ struct registers* native_dispatch(struct registers* r) {
     case 18: r->rax = file_write(r->rdi, r->rsi, r->rdx, r->r10, true); break;
     case 162: file_sync_all(); r->rax = 0; break;
     case 169: r->rax = platform_reboot_call(r); break;
-    case 306: r->rax = file_get(r->rdi) ? (file_sync_all(), 0) : (uint64_t)-9; break;
+    case 306: r->rax = (uint64_t)(int64_t)file_sync_mount(file_get(r->rdi)); break;
     case 74: case 75: {
         struct open_file* f = file_get(r->rdi);
         if (f && f->kind != FD_FILE && f->kind != FD_MEMORY && !(f->kind == FD_DEVICE && f->device >= DEVICE_STORAGE)) { r->rax = (uint64_t)-22; break; }   /* kabi3: no fsync method (Linux EINVAL: pipes, sockets, /dev/null; LTP fdatasync02) */
@@ -5363,7 +5381,7 @@ void native_io_poll(void) {
  * 100 ms collector. The 5 s IOSTAT/KSTAT/MEMSTAT trace is deferrable (Linux's deferrable timers): it is written when
  * the boot CPU passes anyway, never by waking an idle machine. */
 uint64_t native_polls_next_event(uint64_t now) {
-    if (native_writeback_active()) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
+    if (flush_wanted) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
     uint64_t due = disk_commit_next_event(now);
     if (memory_file_dirty_files() && now + 20000000ULL < due) due = now + 20000000ULL;
     if ((gc_pending || prune_pending) && now + 100000000ULL < due) due = now + 100000000ULL;
