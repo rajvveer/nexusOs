@@ -2,7 +2,9 @@
  * portal backend's uinput devices "Aurora remote desktop ..."), an orange menu-bar item shows it - also for sessions that
  * share no screen (input only, where the purple screen-sharing indicator does not appear). Clicking it stops every such
  * session: LED_MISC is written into each device's evdev node, uinput hands it to its owner (nexus_screencast.c), which
- * ends the session (the portal's Session.Closed). */
+ * ends the session (the portal's Session.Closed).
+ * A program that opens /dev/uinput itself makes game controllers only (uinput.c). The portal backend, which has asked the
+ * user, gets a descriptor that Aurora opened: control command "remote-input" with one end of a socket pair (SCM_RIGHTS). */
 #ifndef AURORA_REMOTE_H
 #define AURORA_REMOTE_H
 #include <stdbool.h>

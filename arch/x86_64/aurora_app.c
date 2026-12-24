@@ -453,7 +453,7 @@ static int open_application(int argc, char** argv) {
     if (is("authenticate")) { aurora_authdialog_main(argc, argv); return 0; }   /* the authentication agent (aurora_authdialog.h) */
     if (is("settings")) return aurora_settings_open(argument);
     if (is("screenshare")) return aurora_sharepicker_open();              /* the screen-sharing question (aurora_sharepicker.h) */
-    if (is("screenshot")) return aurora_screenshot_panel();               /* Shift+Super+5 */
+    if (is("screenshot")) return aurora_screenshot_open(argc, argv);      /* Shift+Super+5: the panel */
     if (is("player")) return player_app_open(argc - 2, argv + 2); if (is("preview")) return preview_app_open(argument); if (is("diskutil")) return diskutil_app_open();
     if (is("software")) return software_app_open(argument); if (is("package")) return package_app_open(argument);
     if (is("photos")) return photos_app_open(argument); if (is("home")) return home_app_open(); if (is("about")) return about_app_open(); if (is("help")) return help_app_open();
@@ -475,10 +475,10 @@ int main(int argc, char** argv) {
         printf("[64] AURORA CTL %s -> %s\n", argv[2], ok ? "OK" : "ERROR"); return ok ? 0 : 1;
     }
     if (argc >= 3 && !strcmp(argv[1], "network") && !strcmp(argv[2], "--wifi")) return aurora_wifi_cli(argc - 3, argv + 3);   /* Wi-Fi without the window */
-    if (argc >= 3 && !strcmp(argv[1], "screenshot") && argv[2][0] == '-') return aurora_screenshot_main(argc, argv);   /* taking a picture: its own connection */
+    if (argc >= 3 && !strcmp(argv[1], "screenshot") && argv[2][0] == '-') { int status = aurora_screenshot_main(argc, argv); if (status != AURORA_SCREENSHOT_ASK) return status; }   /* taking a picture: its own connection; the user is asked in a window below */
     if (argc >= 2 && !strcmp(argv[1], "diskutil-helper")) return diskutil_helper(argc - 1, argv + 1);                   /* Disk Utility's half that changes disks */
     if (argc == 4 && !strcmp(argv[1], "player") && !strcmp(argv[2], "--probe")) return player_probe(argv[3]);
-    if (argc < 2 || (argc > 3 && strcmp(argv[1], "authenticate") && strcmp(argv[1], "player"))) { fprintf(stderr, "Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home|player|preview|screenshot|diskutil|help|about|settings|network|software|package|open [PATH]\n"); return 2; }
+    if (argc < 2 || (argc > 3 && strcmp(argv[1], "authenticate") && strcmp(argv[1], "player") && strcmp(argv[1], "screenshot"))) { fprintf(stderr, "Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home|player|preview|screenshot|diskutil|help|about|settings|network|software|package|open [PATH]\n"); return 2; }
     app = argv[1]; system_ticks = (uint32_t)(app_ms() * 1193182 / 65536000);
     if (is("open") && argc == 3) return app_open_file(argv[2]);   /* no window of its own */
     if (is("network") && argc == 3 && !strcmp(argv[2], "--apply")) return aurora_network_apply();   /* boot step, no window */

@@ -438,7 +438,7 @@ self-tests and diagnostics only; the desktop needs the root disk. Hardware suppo
 - **Game controllers:** Xbox 360 / One / Series pads (USB), DualShock 4 and DualSense (USB) and generic HID gamepads
   and joysticks appear as `/dev/input/eventN` + `/dev/input/jsN` with rumble (found through libudev); Chrome's
   Gamepad API sees them with the standard mapping.
-  `/dev/uinput` lets programs create virtual input devices. The kernel option `vpad` adds a virtual Xbox 360 pad.
+  `/dev/uinput` lets programs create virtual controllers. The kernel option `vpad` adds a virtual Xbox 360 pad.
 - **CPUs:** many-core PCs whose firmware enables x2APIC mode keep it (the kernel option `x2apic` turns it on,
   `nox2apic` off).
 - **Bluetooth:** Debian's BlueZ 5.82 (`bluetoothd`, `bluetoothctl`, `btmon`; `arch/x86_64/bluez_install.py`) runs on

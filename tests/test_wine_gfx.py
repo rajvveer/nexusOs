@@ -230,7 +230,7 @@ try:
     script = guest_script(); (WORK / 'gfx-test.script').write_text(script)
     files = {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'usr/bin/nexus-wine-runner': OUT / 'wine_runner_user.elf',
              'nexus/gfx-test.script': script, 'nexus/desktop.args': '--aurora\n/usr/bin/nexus-wine-runner\n/nexus/gfx-test.script\n',
-             'usr/bin/nexus-gfx-tool': wine_gfx.build_guest_tool(WORK / 'bin')}
+             'usr/bin/nexus-gfx-tool': wine_gfx.build_guest_tool(WORK / 'bin'), **wine_gfx.ALLOW_SHOTS}
     if (OUT / 'winegfx_user.elf').is_file(): files['usr/bin/winegfx'] = OUT / 'winegfx_user.elf'   # the tree's build over the disk's
     for name, path in programs.items(): files['home/nexus/wg/' + name] = path
     for item in args.stage: guest, host = item.split('=', 1); files[guest.lstrip('/')] = Path(host); result.setdefault('staged', []).append(item)

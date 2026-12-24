@@ -1262,6 +1262,16 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   user are revoked (ENODEV), like EVIOCREVOKE). `/dev/input/event0` and `event1` carry what everybody types, passwords
   included: only pid 1, root and logind's TakeDevice open them, not the active user's programs (as on Linux). A root
   program with a user's fsuid is judged as that user, and a uinput device takes events only while its user has the seat.
+  The nodes of plugged-in and virtual keyboards, mice, touchscreens and tablets follow the same rule (`HWNODE_INPUT`).
+  Game controllers stay the active user's (udev's uaccess rule): a descriptor in a background session gets nothing and
+  goes on with SYN_DROPPED when its user is back; its camera gets no frames and its microphone silence. `/dev/uinput`
+  makes game controllers only, except on a descriptor that root or Aurora opened (remote desktop, below).
+  **Nothing waits for an agent**: it runs as its user, who can stop it. `aurora_session_run()` returns a number of
+  Aurora's own at once; "started"/"failed"/"exit" records are matched with it (16 unanswered, 64 running per session).
+  **Accounts that cannot be read stay locked**: only a missing /etc/passwd means "no accounts"; an unknown password state
+  goes to the checker. A user gets 256 Wayland and 12 control connections (Aurora: 65536 descriptors), so nobody can use
+  them up for the others. HOME of Aurora is always its own user's; `aurora_session_home()` is the active user's. In
+  another user's session Aurora starts only applications installed for everybody, through the agent.
   Menu N > Switch User... / Log Out... (appended LAST: tests click rows by
   position), Tab on the lock screen = Switch User. **FAT roots** (the user's desktop disk): only the boot account (no
   set-ID bits, private-path rule in the kernel), documented; file privacy between users needs an ext4 root.
@@ -1584,7 +1594,7 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
    owner (Linux task_dump_owner) or CAP_DAC_OVERRIDE at open.
 4. Seat devices (`/dev/uinput`, `/dev/input/event*`, ALSA hw nodes, video4linux) were fixed to uid 1000: with another user
    at the console a background session could read its input or inject keystrokes -> hwnode.c follows the console user
-   (seat_device_access). Open descriptors are not revoked at a switch (limit).
+   (seat_device_access). What was open before the switch is refused too, or gets nothing (the seat section below).
 5. TUN/TAP creation needed only CAP_NET_RAW -> CAP_NET_ADMIN (owner attach as Linux tun_not_capable).
 6. Landlock: a restricted thread could change the mount topology -> mount, umount2, pivot_root and the new mount API are
    EPERM for a domain that handles fs rights (Linux hook_sb_mount & co).
@@ -6103,11 +6113,14 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   enter/leave/position, buffer_constraints on resize, `stopped` when a display/window goes or the user stops it).
   Output frames are the composed canvas after `present()` (active session only; locked = the lock screen); window
   frames render the surface tree at 1:1 (`aurora_host_thumbnail`), also covered/minimized windows, not while locked.
-  **Only trusted clients see the globals** (`aurora_ime.c` global filter): /bin/aurora-app, the portal backend
-  /usr/libexec/xdg-desktop-portal-aurora, or a program listed as `allow=/path` in `~/.aurora/screen-capture.conf`,
-  without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, of the active session (a same-user program can edit that file: the
-  boundary is against sandboxed/other users' programs). A capture session older than 1 s shows a purple menu-bar
-  indicator; clicking it stops every capture (`UI_ACT_CAPTURE_STOP`). Control `capture-windows` (ids + rectangles).
+  **One rule for every way to a picture** (`aurora_screencopy.h`; these protocols and `screenshot`/`frame` of the control
+  socket): always the portal backend /usr/libexec/xdg-desktop-portal-aurora (it asks the user) and programs listed as
+  `allow=/path` in `~/.aurora/screen-capture.conf` (a same-user program can edit that file: the boundary is against
+  sandboxed/other users' programs); /bin/aurora-app, which every program can start, only when the user asked: the Print
+  key, or a key or button pressed in a window of the same process. A program is known by its installed file (path and
+  inode) when it connects, without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, debugger or foreign namespaces, in the active
+  session. A capture session older than 1 s, or a series of socket pictures, shows a purple menu-bar indicator; clicking
+  it stops every capture (`UI_ACT_CAPTURE_STOP`). Control `capture-windows` (ids + rectangles).
   desktop.c hooks: present() loop end, apply_cached content, role_destroy, shell_action, two host functions.
 - **ScreenCast portal** (Chrome `getDisplayMedia()` works): `nexus_screencast.c` in xdg-desktop-portal-aurora
   (`org.freedesktop.impl.portal.ScreenCast` v5: CreateSession/SelectSources/Start, monitor + window sources, cursor
@@ -6144,7 +6157,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - **Screenshot** (`aurora_screenshot.c`, `aurora-app screenshot`): Print Screen whole screen, Shift+Print drag a
   portion of the frozen screen (Space: click a window = its own pixels), Ctrl+ any = to the clipboard (image/png,
   served until replaced), Shift+Super+5 / Launchpad "Screenshot" = the panel incl. **Record
-  Entire Screen** (animated PNG, 10 fps, stopped by the indicator); files in ~/Pictures.
+  Entire Screen** (animated PNG, 10 fps, stopped by the indicator); files in ~/Pictures. Started by another program, or
+  typed in a terminal, `aurora-app screenshot --screen|...` asks first ("Take a picture of the screen?"; Deny = exit 1).
   Not macOS's Shift+Super+3/4: Aurora's Shift+Super+1..4 already move the focused window to workspace N (aurora_wm.c).
 - **Tests**: `test_aurora_capture.py` (27 checks per CPU count: visibility, frames, damage, ARGB, 56 fps at 1080p,
   cursors, window frames incl. minimized, hostile requests, indicator), `test_aurora_screencast.py --browser chrome
@@ -6188,7 +6202,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   session, Start (the share picker asks "Allow Remote Control"), NotifyPointerMotion/MotionAbsolute (screen streams;
   another display = absolute corner + relative)/Button/Axis/AxisDiscrete, NotifyKeyboardKeycode/Keysym (US layout,
   Shift added) through one /dev/uinput device per session (the kernel feeds it to the console nodes Aurora reads, so no
-  compositor change); Notify* only from the frontend connection that created the session; keys still down are
+  compositor change; the descriptor comes from Aurora, control command `remote-input`, only for the portal backend in the
+  desktop user's own session); Notify* only from the frontend connection that created the session; keys still down are
   released when the session ends; restore tokens ("devices N" + sources).
 - **Wine clipboard and file drops** (winewayland_clipboard.c, compiled into winewayland.so by winewayland_build.py with
   hooks in wayland.c/wayland_keyboard.c/waylanddrv_main.c/waylanddrv.h): unix side only - Wine 10.0's win32u already

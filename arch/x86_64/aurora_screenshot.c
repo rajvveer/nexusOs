@@ -15,7 +15,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -39,6 +38,7 @@ void aurora_child_disconnect(void);   /* aurora_app.c: in a forked child, drop t
 
 static void say(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char* fmt, ...) { va_list a; va_start(a, fmt); printf("[64] AURORA SCREENSHOT "); vprintf(fmt, a); printf("\n"); va_end(a); fflush(stdout); }
+#define FROM "AURORA_SCREENSHOT_FROM"   /* the window whose button started this tool: "panel" or "question" */
 static uint64_t ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
 struct image { int w, h; uint32_t* px; };   /* 0x00RRGGBB */
@@ -197,6 +197,14 @@ static bool grab_window(const char* id, struct image* im) {
         bool ok = grab(src, false, im); ext_image_capture_source_v1_destroy(src); return ok;
     }
     return false;
+}
+
+/* Aurora stops the capture of a tool that the user did not ask for a picture (aurora_screencopy.h) */
+static bool permitted(void) {
+    struct ext_image_capture_source_v1* src = ext_output_image_capture_source_manager_v1_create_source(osrc, output);
+    struct shot st = {0}; st.s = ext_image_copy_capture_manager_v1_create_session(copier, src, 0); ext_image_copy_capture_session_v1_add_listener(st.s, &s_l, &st);
+    pump_until(&st.done, &st.stopped, 5000); ext_image_copy_capture_session_v1_destroy(st.s); ext_image_capture_source_v1_destroy(src); wl_display_flush(wd);
+    return !st.stopped;
 }
 
 /* ---- Aurora's control socket: the windows and their rectangles (capture-windows) ---- */
@@ -492,6 +500,9 @@ int aurora_screenshot_main(int argc, char** argv) {
     struct wl_registry* r = wl_display_get_registry(wd); wl_registry_add_listener(r, &reg_l, NULL);
     if (wl_display_roundtrip(wd) < 0 || wl_display_roundtrip(wd) < 0 || !comp || !shm || !wm || !out_count || !osrc || !copier) { say("FAILED no screen capture (Aurora refused this program?)"); return 2; }
     displays_load();   /* the primary display; mirrors */
+    const char* from = getenv(FROM);
+    if (!permitted()) { if (from) { say("FAILED no permission to see the screen"); return 2; } wl_display_disconnect(wd); return AURORA_SCREENSHOT_ASK; }
+    if (from && !strcmp(from, "panel")) { pid_t child = fork(); if (child > 0) _exit(0); }   /* the panel is closed: for the desktop its process ends here, not after the recording */
     if (!strcmp(mode, "record")) return record(seconds, out);
     if (!strcmp(mode, "screen")) return screens(clipboard, out);
     int x = 0, y = 0, w = 0, h = 0, which = -1; char window[64] = "";
@@ -505,22 +516,20 @@ int aurora_screenshot_main(int argc, char** argv) {
 }
 
 /* ---------------------------------------------------------------- the panel (aurora-app screenshot) */
-enum { MODE = 1, TARGET, GO };
+enum { MODE = 1, TARGET, GO, DENY, ALLOW };
+/* The user pressed a button in a window of this process, so this process may see the screen: it becomes the tool. */
+static void take(char** args, const char* from) {
+    setenv(FROM, from, 1); aurora_child_disconnect(); usleep(400000);   /* the window is gone from the screen first */
+    execv("/bin/aurora-app", args); say("FAILED to start: %s", strerror(errno)); _exit(2);
+}
 static const struct { const char *name, *detail, *option; int glyph; } modes[] = {
     {"Whole screen", "Everything you see now", "--screen", G_DISPLAY}, {"Window", "Click the window you want", "--window", G_LAYERS},
     {"Selection", "Drag over a part of the screen", "--region", G_RECT}, {"Record", "The screen as a moving picture", "--record", G_CIRCLE}};
 static int panel_selected; static bool panel_clipboard;
 static void panel_run(void) {
-    pid_t pid = fork();
-    if (pid == 0) {
-        aurora_child_disconnect(); if (fork()) _exit(0); setsid();
-        char* args[6]; int n = 0; args[n++] = "/bin/aurora-app"; args[n++] = "screenshot"; args[n++] = (char*)modes[panel_selected].option;
-        if (panel_clipboard && panel_selected < 3) args[n++] = "--clipboard"; args[n] = NULL;
-        usleep(400000);   /* the panel is gone from the screen first */
-        execv(args[0], args); _exit(127);
-    }
-    if (pid > 0) waitpid(pid, NULL, 0);
-    app_quit();
+    char* args[6]; int n = 0; args[n++] = "/bin/aurora-app"; args[n++] = "screenshot"; args[n++] = (char*)modes[panel_selected].option;
+    if (panel_clipboard && panel_selected < 3) args[n++] = "--clipboard"; args[n] = NULL;
+    take(args, "panel");
 }
 static void panel_draw(int id, int a, int b, int c, int d) {
     (void)a; (void)b; (void)c; (void)d; int w, h; window_content_px(id, NULL, NULL, &w, &h); ui_txt_c(w / 2, 27, "Screenshot", 15, 1, UI_TEXT);
@@ -548,7 +557,37 @@ static void panel_click(int id, int x, int y) {
         case MODE: if (UI_INDEX(hit) == panel_selected && app_clicks() == 2) panel_run(); else panel_selected = UI_INDEX(hit); break;
         case TARGET: panel_clipboard = UI_INDEX(hit) == 1; break; case GO: panel_run(); break; default: break; }
 }
-int aurora_screenshot_panel(void) {
+
+/* ---------------------------------------------------------------- the question: another program started the tool
+ * "Deny" has the focus, and for a moment after the window got the keyboard nothing counts: what the user was typing
+ * elsewhere is no answer. */
+static char** ask_args; static bool ask_record, ask_allow; static uint64_t ask_since;
+static void ask_deny(void) { say("CANCELLED"); exit(1); }
+static bool ask_close(void) { ask_deny(); return true; }
+static bool ask_ready(void) { return ask_since && app_ms() - ask_since >= 700; }
+static bool ask_tick(void) { if (!app_focused()) ask_since = 0; else if (!ask_since) ask_since = app_ms(); return false; }
+static bool ask_key(uint32_t sym, unsigned mods, const char* utf8) {
+    (void)mods; (void)utf8; if (!ask_ready()) return true;
+    if (sym == XKB_KEY_Escape) ask_deny();
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab || sym == XKB_KEY_Left || sym == XKB_KEY_Right) ask_allow = !ask_allow;
+    else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (ask_allow) take(ask_args, "question"); ask_deny(); }
+    return true;
+}
+static void ask_click(int id, int x, int y) { (void)id; int hit = ui_at(x, y); if (UI_KIND(hit) == DENY) ask_deny(); if (UI_KIND(hit) == ALLOW && ask_ready()) take(ask_args, "question"); }
+static void ask_draw(int id, int a, int b, int c, int d) {
+    (void)a; (void)b; (void)c; (void)d; int w, h; window_content_px(id, NULL, NULL, &w, &h);
+    ui_box(28, 54, 52, 52, 14, ui_mix_colors(UI_BG, ui_accent, 60)); ui_glyph(G_SHIELD, 40, 66, 28, ui_shade(ui_accent, 25));
+    ui_txt_fit(98, 66, w - 122, ask_record ? "Record the screen?" : "Take a picture of the screen?", 17, 1, UI_TEXT);
+    ui_para(98, 84, w - 122, ask_record ? "Another program started this. The recording shows everything that is on your screen." : "Another program started this. The picture shows everything that is on your screen.", 14, 21, UI_SUB, 3);
+    ui_button(UI_ID(ALLOW, 0), w - 24 - 104, h - 56, 104, 34, "Allow", 0, ask_allow ? UI_PRIMARY : 0); ui_button(UI_ID(DENY, 0), w - 36 - 208, h - 56, 104, 34, "Deny", 0, ask_allow ? 0 : UI_PRIMARY);
+}
+int aurora_screenshot_open(int argc, char** argv) {
+    if (argc >= 3 && argv[2][0] == '-') {
+        static const struct app_hooks question = {.key = ask_key, .close = ask_close, .tick = ask_tick, .tick_ms = 100};
+        ask_args = argv; for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--record")) ask_record = true;
+        say("ASK record=%d", ask_record); int id = window_create("Screenshot", 0, 0, 60, 14, ask_draw, NULL); if (id < 0) return id;
+        app_size(500, 240, 380, 200); app_unified(44); app_hooks(&question); window_set_on_click(id, ask_click); return id;
+    }
     static const struct app_hooks hooks = {.key = panel_key}; printf("[64] AURORA SCREENSHOT PANEL\n"); fflush(stdout);
     int id = window_create("Screenshot", 0, 0, 60, 18, panel_draw, NULL); if (id < 0) return id;
     app_size(560, 300, 560, 300); app_unified(UI_HEADER); app_hooks(&hooks); window_set_on_click(id, panel_click); return id;
