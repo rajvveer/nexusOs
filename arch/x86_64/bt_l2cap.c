@@ -572,13 +572,21 @@ void l2cap_conn_ready(struct bt_conn* c) {
     ch->imtu = 517; start_outgoing(ch, c);
 }
 void l2cap_conn_down(struct bt_conn* c, int error) { while (c->chans) chan_closed(c->chans, error ? error : E_CONNRESET); }
+/* HIGH for a channel that our own program opens, on a device without input and output: nobody can compare numbers here, no
+ * pairing gives more than MEDIUM. As in Linux it goes on after the authentication; BT_SECURITY tells what the link has. What
+ * the peer opens never gets less than the service asks for, and a pairing that this device could compare is not covered. */
+static bool settle_for_medium(struct l2cap_chan* ch, const struct bt_conn* c) {
+    if (!ch->initiator || ch->sec_level != SEC_HIGH || c->link != LINK_ACL || c->io_cap != 0x03 || !c->authenticated || !bt_conn_secure(c, SEC_MEDIUM)) return false;
+    ch->sec_level = SEC_MEDIUM; return true;
+}
 /* A channel that waits for the link's level goes on only when the link has it. After a success below it (an attempt for a
  * lower level was running, or the key is not authenticated enough) the level is asked for once more, then it is refused. */
 static void security_waiter(struct l2cap_chan* ch, struct bt_conn* c, int status) {
     bool secure = chan_secure(ch, c);
     if (!secure && !status) {
         if (c->auth_pending || c->enc_pending || c->smp) return;           /* still in progress */
-        if (!ch->sec_tries++) { if (!(secure = bt_conn_security(c, ch->sec_level, ch->initiator))) return; }
+        if (settle_for_medium(ch, c)) secure = true;
+        else if (!ch->sec_tries++) { if (!(secure = bt_conn_security(c, ch->sec_level, ch->initiator))) return; }
     }
     if (!secure) { if (ch->pending_rsp) refuse_pending(ch, 0x0003); else chan_closed(ch, status ? status : E_ACCES); return; }
     if (!ch->pending_rsp) { start_outgoing(ch, c); return; }
@@ -591,6 +599,7 @@ static void security_connected(struct l2cap_chan* ch, struct bt_conn* c, int sta
     if (chan_secure(ch, c)) { chan_resume(ch); return; }
     if (ch->raising) {
         if (!status && (c->auth_pending || c->enc_pending || c->smp)) return;   /* still in progress */
+        if (!status && settle_for_medium(ch, c)) { chan_resume(ch); return; }
         if (!status && !ch->sec_tries++) { if (bt_conn_security(c, ch->sec_level, true)) chan_resume(ch); return; }   /* that was somebody else's attempt */
         chan_abort(ch, status ? status : E_ACCES); return;
     }
