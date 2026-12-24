@@ -232,6 +232,10 @@ static void status_input(const char* line) {   /* dlstatus:N:PERCENT:text  pmsta
     if (load || !strcmp(kind, "pmstatus")) { int p = !strcmp(op, "update") || !strcmp(op, "system-download") ? (int)pct : load ? (int)(pct * 0.3) : 30 + (int)(pct * 0.7); if (p > progress) progress = p > 100 ? 100 : p; if (b[1]) snprintf(message, sizeof(message), "%s", b + 1); say("PROGRESS %d %s", progress, kind); }
     else if (!strcmp(kind, "pmerror")) { snprintf(message, sizeof(message), "%s", b + 1); message_bad = true; }
 }
+static bool core_look(void) {   /* the state nexus-update leaves; true: it changed */
+    struct aurora_update before = core; aurora_update_read(&core); core_at = app_ms(); if (!memcmp(&before, &core, sizeof(core))) return false;
+    say("CORE status=%d activity=%d percent=%d running=%s version=%s error=%d", core.status, core.activity, core.percent, core.running[0] ? core.running : "-", core.version[0] ? core.version : "-", core.error_code); return true;
+}
 static bool job_events(void) {
     if (job_pid <= 0) return false;
     char data[4096]; bool any = false; ssize_t n;
@@ -242,7 +246,7 @@ static bool job_events(void) {
     job_pid = -1; int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status); char line[200];
     bool auth = strstr(log_text, "incorrect password") || strstr(log_text, "no password was provided") || strstr(log_text, "Sorry, try again"), denied = strstr(log_text, "not in the sudoers") || strstr(log_text, "not allowed to execute");
     bool offline = strstr(log_text, "Could not resolve") || strstr(log_text, "Temporary failure resolving") || strstr(log_text, "Could not connect") || strstr(log_text, "Network is unreachable");
-    say("JOB done op=%s status=%d auth=%d denied=%d", op, code, auth, denied); progress = 100; aurora_update_read(&core);
+    say("JOB done op=%s status=%d auth=%d denied=%d", op, code, auth, denied); progress = 100; core_look();
     if (!strncmp(op, "system-", 7) && !auth && !denied) {   /* nexus-update says itself what is wrong (pmerror) */
         if (code) { snprintf(line, sizeof(line), "%.190s", message_bad ? message : "It did not work. The log tells why"); if (line[0] >= 'a' && line[0] <= 'z') line[0] -= 32; size_t n = strlen(line); if (n && line[n - 1] != '.' && line[n - 1] != ')') strcat(line, "."); tell(true, line); }
         else { snprintf(line, sizeof(line), !strcmp(op, "system-upgrade") ? "NexusOS %s is installed. The computer restarts now." : core.status == UPDATE_READY ? "NexusOS %s is ready to install." : "NexusOS is up to date.%.0s", op_label); tell(false, line); }
@@ -444,7 +448,7 @@ static void drag(int x, int y, int phase) {
 }
 static bool tick(void) {
     static char last[400]; char line[400]; bool changed = query_events(); if (job_events()) changed = true;
-    if (!core_at || (tab == UPDATES && app_ms() - core_at >= 1000)) { struct aurora_update before = core; aurora_update_read(&core); core_at = app_ms(); if (memcmp(&before, &core, sizeof(core))) { changed = true; say("CORE status=%d activity=%d percent=%d running=%s version=%s error=%d", core.status, core.activity, core.percent, core.running[0] ? core.running : "-", core.version[0] ? core.version : "-", core.error_code); } }
+    if ((!core_at || (tab == UPDATES && app_ms() - core_at >= 1000)) && core_look()) changed = true;
     if (search_at && app_ms() >= search_at && !ask_search()) { item_count = 0; changed = true; }
     if (strip && !message_bad && !log_open && job_pid <= 0 && app_ms() - told_at > 8000) { strip = false; changed = true; }   /* good news leaves by itself */
     int ax = 0, ay = 0; if (!ui_ask_centre(&ax, &ay)) ax = ay = 0;

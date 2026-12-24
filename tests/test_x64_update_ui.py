@@ -47,7 +47,7 @@ gate rolled-back; put 'Status: rolled-back\\nRunning: @V@\\nVersion: @NEW@\\nSiz
 gate refused; put 'Status: available\\nRunning: @V@\\nVersion: @NEW@\\nSize: 6400000\\nError: 6 refused: the update on the server is not the one that was signed (SHA-256)\\nNotes: The desktop starts faster.\\n' refused
 gate unsupported; put 'Status: unsupported\\nRunning: @V@\\nReason: this computer did not start through UEFI: only the UEFI loader has the two update slots, so this installation cannot take core updates this way\\n' unsupported
 gate end
-'''.replace('@V@', V).replace('@NEW@', NEW)
+'''.replace('@V@', NEW).replace('@NEW@', V + '.3')   # boot 2 runs NEW
 
 
 class Desk:
