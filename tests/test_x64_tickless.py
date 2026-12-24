@@ -15,6 +15,8 @@ The kernel's power campaign (/nexus/test-power "t <modes>") runs arch/x86_64/tic
   devices   the same accuracy run on every one-shot event device: tick=tsc-deadline (when the CPU has it),
             tick=lapic, tick=pit, and the legacy 8259 PIC mode (noapic: PIT one-shot only).
   nohz      nohz=off keeps the old periodic ticks and the accuracy run still passes.
+  handover  (2 CPUs and more) mode r with test.idle-delay=1000: one thread, on every CPU in turn, sets a short timer and goes to
+            sleep while the boot CPU is held up for 1 ms between its look at the timers and its look at the other CPUs.
   audio     a 440 Hz tone played through Debian's libasound (out/chrome-root) on AC'97 and on HD Audio (QEMU wav
             capture) for --seconds per phase, blocking 500 ms-buffer writes then poll-paced 100 ms-buffer writes,
             measured like `measure`: asserts the boot CPU's wake-ups/timer interrupts stay far below the 1 kHz the
@@ -35,7 +37,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument('work', nargs='?', type=Path, default=nexus_paths.runs('tickless'))
 parser.add_argument('--smp', default='1,2')
 parser.add_argument('--whpx', action='store_true')
-parser.add_argument('--cases', default='measure,accuracy,devices,nohz,audio')
+parser.add_argument('--cases', default='measure,accuracy,devices,nohz,handover,audio')
 parser.add_argument('--qmp-port', type=int, default=4760)
 parser.add_argument('--seconds', type=int, default=8)
 parser.add_argument('--compare-kernel', type=Path)
@@ -170,6 +172,11 @@ for smp in [int(n) for n in options.smp.split(',')]:
     if 'nohz' in cases:
         tag = f'nohz-off-smp{smp}'; text, _ = run(tag, 'a b', smp, 'nohz=off'); check(tag, text)
         results.append(f'{tag}: PASS')
+    if 'handover' in cases and smp > 1:
+        tag = f'handover-smp{smp}'; text, _ = run(tag, 'r4', smp, 'test.idle-delay=1000'); check(tag, text)
+        if '[64] TEST idle-delay active' not in text: raise AssertionError(f'{tag}: the delay never ran')
+        results.append(f'{tag}: ' + '; '.join(f'cpu{c} {n} sleeps, {over} over 5 ms, max {top} us' for c, n, over, top in
+                                              re.findall(r'HANDOVER cpu(\d+) sleeps=(\d+) over_5ms=(\d+) max_us=(\d+)', text)))
     if 'audio' in cases:
         wav_check = module('wav_check', HERE / 'wav_check.py')
         root = OUT / 'chrome-root'; libasound = root / 'usr/lib/x86_64-linux-gnu/libasound.so.2.0.0'

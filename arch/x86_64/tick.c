@@ -35,7 +35,8 @@
  * Observability: /proc/interrupts (LOC local timer, RES, TLB, PIT and device vectors per CPU), /proc/timer_list
  * (Linux's tick-sched fields: nohz_mode, tick_stopped, idle_calls, idle_sleeps, idle_sleeptime, ...),
  * /sys/devices/system/clockevents/clockevent<N>/current_device, /sys/devices/system/clocksource/clocksource0.
- * Boot options: nohz=off (periodic ticks always, the previous behaviour), tick=... (above). */
+ * Boot options: nohz=off (periodic ticks always, the previous behaviour), tick=... (above), test.idle-delay=N (microseconds, for
+ * tests/test_x64_tickless.py --cases handover: widens the boot CPU's part of the handshake, as a busy host does by chance). */
 #include "native.h"
 #include "power.h"
 #include "boot_info.h"
@@ -82,6 +83,7 @@ static bool enabled, arat, tsc_deadline, tsc_invariant;
 static volatile int bsp_nohz;             /* 1: the boot CPU stops (or stopped) its tick: APs leaving idle kick it */
 static uint64_t bsp_poll_due = 0;         /* tick_bsp_pass: when the boot CPU's polls need it next (0: at once) */
 static uint64_t test_events;              /* self-test: event interrupts seen */
+static uint64_t test_delay_ns;            /* boot option test.idle-delay=N (us): the boot CPU is held up between its look at the timers and at the CPUs */
 static uint32_t* vector_counts;           /* [cpu][vector - 32] interrupts per CPU (arena, from tick_init) */
 static unsigned counted_cpus;
 struct poller { const char* name; uint64_t (*next)(uint64_t now); };
@@ -243,6 +245,8 @@ static bool lapic_calibrate(void) {
 
 void tick_init(void) {
     enabled = !boot_option("nohz=off");
+    test_delay_ns = boot_option_number("test.idle-delay=") * 1000ULL; if (test_delay_ns > 10000000ULL) test_delay_ns = 10000000ULL;
+    if (test_delay_ns) say("[64] TEST idle-delay active\n");
     uint32_t r[4]; cpuid(0, r); uint32_t max = r[0];
     cpuid(1, r); bool lapic = (r[3] >> 9) & 1; tsc_deadline = (r[2] >> 24) & 1;
     if (max >= 6) { cpuid(6, r); arat = (r[0] >> 2) & 1; }
@@ -311,12 +315,14 @@ uint64_t tick_idle_enter(uint64_t predicted_ns) {
     if (bsp_poll_due < due) due = bsp_poll_due;
     uint64_t until_tick = due > now && due - now < 1000000ULL ? due - now : 1000000ULL;
     if (!enabled || device == DEV_NONE || predicted_ns < TICK_PREDICT_MIN_NS || due < now + TICK_STOP_MIN_NS) return until_tick;
+    if (__builtin_expect(test_delay_ns != 0, 0)) while (native_clock_ns() < now + test_delay_ns) __asm__ volatile("pause");
     __atomic_store_n(&bsp_nohz, 1, __ATOMIC_SEQ_CST);
     if (!others_idle()) { __atomic_store_n(&bsp_nohz, 0, __ATOMIC_SEQ_CST); return until_tick; }
     /* A CPU that was still busy at the first look may have set a timer since and gone idle: nothing would tell this CPU of it. From here on a
      * CPU that leaves idle does. */
-    uint64_t latest = task_next_deadline();
-    if (latest < due && (due = latest) < now + TICK_STOP_MIN_NS) { __atomic_store_n(&bsp_nohz, 0, __ATOMIC_SEQ_CST); return until_tick; }
+    uint64_t latest = task_next_deadline(); if (latest < due) due = latest;
+    now = native_clock_ns();
+    if (due < now + TICK_STOP_MIN_NS) { __atomic_store_n(&bsp_nohz, 0, __ATOMIC_SEQ_CST); return until_tick; }
     uint64_t delta = due - now; if (delta > TICK_MAX_SLEEP_NS) delta = TICK_MAX_SLEEP_NS;
     unsigned why = delta == TICK_MAX_SLEEP_NS ? 9 : due == task_next_deadline() ? 0 : bsp_poll_source;
     tick_wake_sources[why]++;

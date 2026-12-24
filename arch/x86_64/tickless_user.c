@@ -11,6 +11,8 @@
  *               remaining time, huge timeouts, zero timeouts, many concurrent sleepers with distinct deadlines.
  *   b           busy CPUs: a thread spins (an application processor or the boot CPU is never idle) while other threads
  *               sleep short periods; their sleeps stay accurate (the tick runs where it is needed).
+ *   r<seconds>  idle hand-over: one thread alone, on every CPU in turn, sleeps 0.6 to 3 ms at a time. The moment it goes to sleep is the one
+ *               in which the boot CPU looks at the timers and at the other CPUs to stop its tick: a timer it missed would come seconds late.
  *   p<seconds>  audio playback: a 440 Hz tone through libasound (hw:0,0) as media players feed it, measured like m:
  *               blocking snd_pcm_writei with a 500 ms buffer, then non-blocking writes paced by snd_pcm_wait (poll)
  *               with a 100 ms buffer. Prints "[64] TICK MEASURE audio-<phase> ..."; underruns are failures.
@@ -25,6 +27,7 @@
 #include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -445,6 +448,25 @@ static void busy(void) {
     stats_report(&alt);
 }
 
+/* ---- idle hand-over ---- */
+static void handover(unsigned seconds) {
+    unsigned cpus = online_cpus(); uint32_t seed = 1; cpu_set_t all; if (sched_getaffinity(0, sizeof(all), &all)) { fail("sched_getaffinity: %s", strerror(errno)); return; }
+    for (unsigned cpu = 0; cpu < cpus; cpu++) {
+        cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpu, &set);
+        if (sched_setaffinity(0, sizeof(set), &set)) { fail("sched_setaffinity(%u): %s", cpu, strerror(errno)); return; }
+        uint64_t end = mono() + seconds * 1000000000ULL, worst = 0; unsigned n = 0, late_5ms = 0;
+        while (mono() < end) {
+            seed = seed * 1103515245U + 12345U; uint64_t delay = 600000 + (seed >> 8) % 2400000; struct timespec t = ts(delay);
+            uint64_t start = mono(); nanosleep(&t, NULL); uint64_t took = mono() - start, late = took > delay ? took - delay : 0;
+            n++; if (late > 5000000ULL) late_5ms++; if (late > worst) worst = late;
+        }
+        say("HANDOVER cpu%u sleeps=%u over_5ms=%u max_us=%llu interrupt_max_us=%lld", cpu, n, late_5ms, (unsigned long long)(worst / 1000), interrupt_late());
+        if (late_5ms * 4 > n) fail("cpu%u: %u of %u sleeps ended more than 5 ms late: timers set on the way to idle are missed", cpu, late_5ms, n);
+        else if (worst > 500000000ULL) fail("cpu%u: a sleep ended %llu ms late: its timer was missed", cpu, (unsigned long long)(worst / 1000000));   /* (more than a hiccup of a busy host) */
+    }
+    sched_setaffinity(0, sizeof(all), &all);
+}
+
 int main(int argc, char** argv) {
     char config[256] = {0};
     int fd = open("/nexus/test-power", O_RDONLY);
@@ -460,6 +482,7 @@ int main(int argc, char** argv) {
         case 'a': accuracy(); break;
         case 'h': hostile(); break;
         case 'b': busy(); break;
+        case 'r': handover(m[1] ? (unsigned)atoi(m + 1) : 5); break;
         case 'p': audio(m[1] ? (unsigned)atoi(m + 1) : 6); break;
         case 'P': audio_sleep(); break;
         default: fail("unknown mode %s", m);
