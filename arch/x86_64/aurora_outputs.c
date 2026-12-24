@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_outputs.h"
 #include "aurora_control.h"
 #include "aurora_graphics.h"
@@ -48,7 +49,7 @@ static void identity(const struct aurora_output* o, char* text, size_t size) {
 /* ---- saved layout ---- */
 static void load_saved(void) {
     saved_count = 0;
-    FILE* f = fopen(AURORA_DISPLAYS_CONF, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(AURORA_DISPLAYS_CONF); if (!f) return;
     char line[512];
     while (saved_count < 16 && fgets(line, sizeof(line), f)) {
         struct saved s = {.enabled = true, .scale = 100, .automode = true}; char key[16];
@@ -57,7 +58,7 @@ static void load_saved(void) {
             int a, b, c;
             if (sscanf(t, "enabled=%d", &a) == 1) s.enabled = a != 0;
             else if (sscanf(t, "primary=%d", &a) == 1) s.primary = a != 0;
-            else if (sscanf(t, "pos=%d,%d", &a, &b) == 2) { s.x = a; s.y = b; }
+            else if (sscanf(t, "pos=%d,%d", &a, &b) == 2) { if (a >= -32768 && a <= 32768 && b >= -32768 && b <= 32768) { s.x = a; s.y = b; } }   /* as apply-displays */
             else if (sscanf(t, "mode=%dx%d@%d", &a, &b, &c) == 3) { s.mode_w = a; s.mode_h = b; s.refresh = c; s.automode = false; }
             else if (sscanf(t, "scale=%d", &a) == 1 && AURORA_SCALE_VALID(a <= 4 ? a * 100 : a)) s.scale = a <= 4 ? a * 100 : a;   /* "150%" or 1..4 */
             else if (!strncmp(t, "mirror=", 7)) snprintf(s.mirror, sizeof(s.mirror), "%s", strcmp(t + 7, "-") ? t + 7 : "");
@@ -69,7 +70,7 @@ static void load_saved(void) {
 static void save(void) {
     mkdir(AURORA_STATE_DIR, 0755);
     char temp[] = AURORA_DISPLAYS_CONF ".tmp";
-    FILE* f = fopen(temp, "we"); if (!f) { perror("Aurora displays.conf"); return; }
+    FILE* f = aurora_conf_write(temp); if (!f) { perror("Aurora displays.conf"); return; }
     fprintf(f, "# Aurora display layout (Settings > Displays). One line per monitor: connector, make:model:serial.\n");
     struct saved keep[16]; int kept = 0;
     for (int i = 0; i < AURORA_OUTPUTS; i++) {

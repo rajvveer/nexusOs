@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "aurora_ime.h"
 #include "aurora_clipboard.h"
 #include "aurora_xwm.h"
@@ -99,9 +100,9 @@ static void bind_ti_manager(struct wl_client* c, void* data, uint32_t version, u
 
 /* ---- zwp_input_method_v2 ---- */
 static void im_commit_string(struct wl_client* c, struct wl_resource* r, const char* text) {
-    (void)c; if (r != im.resource) return; free(im.commit); im.commit = strdup(text); im.has_commit = true; }
+    (void)c; if (r != im.resource) return; free(im.commit); im.commit = strdup(text); im.has_commit = im.commit != NULL; }
 static void im_preedit(struct wl_client* c, struct wl_resource* r, const char* text, int32_t begin, int32_t end) {
-    (void)c; if (r != im.resource) return; free(im.preedit); im.preedit = strdup(text); im.begin = begin; im.end = end; im.has_preedit = true; }
+    (void)c; if (r != im.resource) return; free(im.preedit); im.preedit = strdup(text); im.begin = begin; im.end = end; im.has_preedit = im.preedit != NULL; }
 static void im_delete(struct wl_client* c, struct wl_resource* r, uint32_t before, uint32_t after) {
     (void)c; if (r != im.resource) return; im.before = before; im.after = after; im.has_delete = true; }
 static void im_commit(struct wl_client* c, struct wl_resource* r, uint32_t serial) {
@@ -223,7 +224,7 @@ void aurora_ime_restarts(bool allowed) {
     if (allowed && ime_display && !trusted && starts && starts < AURORA_IME_RESTARTS) wl_event_loop_add_idle(wl_display_get_event_loop(ime_display), start_program, NULL);
 }
 static void start_program(void* data) {
-    (void)data; char line[512], *argv[9], *save = NULL; int argc = 0; FILE* f = fopen(AURORA_IME_CONF, "re");
+    (void)data; char line[512], *argv[9], *save = NULL; int argc = 0; FILE* f = aurora_conf_read(AURORA_IME_CONF);
     if (!f || trusted || restarts_off) { if (f) fclose(f); return; }
     bool found = false;
     while (!found && fgets(line, sizeof(line), f)) found = !strncmp(line, "program=", 8);

@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_auth.h"
 
 /* ---- SHA-512 ---- */
@@ -286,7 +287,7 @@ const char* aurora_auth_message(int code) {
 /* ---- login.conf ---- */
 void aurora_login_conf(struct aurora_login_conf* conf) {
     *conf = (struct aurora_login_conf){.autologin = false, .lock_on_sleep = true, .lock_after = 300};
-    FILE* f = fopen(AURORA_LOGIN_CONF, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(AURORA_LOGIN_CONF); if (!f) return;
     char line[128]; int v;
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "autologin=%d", &v) == 1) conf->autologin = v != 0;
@@ -297,7 +298,7 @@ void aurora_login_conf(struct aurora_login_conf* conf) {
 }
 bool aurora_login_conf_save(const struct aurora_login_conf* conf) {
     mkdir("/home/nexus/.aurora", 0755);
-    FILE* f = fopen(AURORA_LOGIN_CONF ".tmp", "we"); if (!f) return false;
+    FILE* f = aurora_conf_write(AURORA_LOGIN_CONF ".tmp"); if (!f) return false;
     fprintf(f, "# Aurora login and lock settings (System Settings > Users).\nautologin=%d\nlock_after=%d\nlock_on_sleep=%d\n", conf->autologin, conf->lock_after, conf->lock_on_sleep);
     bool ok = !fflush(f) && !fsync(fileno(f)); fclose(f);
     return ok && !rename(AURORA_LOGIN_CONF ".tmp", AURORA_LOGIN_CONF);

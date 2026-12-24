@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_sound.h"
 
 #define HEADER "# NexusOS default sound devices, written by Aurora (Settings > Sound); regenerated on every change.\n"
@@ -63,7 +64,7 @@ static void choose(const struct aurora_sound_state* state, const char* want, boo
     snprintf(out, 16, "%s", best ? best->id : "");
 }
 static char* read_file(const char* path) {
-    FILE* f = fopen(path, "re"); if (!f) return NULL;
+    FILE* f = aurora_conf_read(path); if (!f) return NULL;
     char* text = calloc(1, 16385); size_t n = text ? fread(text, 1, 16384, f) : 0; fclose(f);
     if (text) text[n] = 0;
     return text;
@@ -98,7 +99,7 @@ static bool replace_file(const char* path, const char* text, int* error) {
     bool same = old && !strcmp(old, text); free(old);
     if (same) return true;
     char temporary[256]; snprintf(temporary, sizeof(temporary), "%s.aurora-new", path);
-    FILE* f = fopen(temporary, "we");
+    FILE* f = aurora_conf_write(temporary);
     if (!f || fputs(text, f) < 0 || fflush(f) || fsync(fileno(f))) { *error = errno; if (f) fclose(f); unlink(temporary); return false; }
     fclose(f); chmod(temporary, 0644);
     if (rename(temporary, path)) { *error = errno; unlink(temporary); return false; }   /* a new inode: alsa-lib sees the change */
