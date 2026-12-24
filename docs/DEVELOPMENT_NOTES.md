@@ -245,7 +245,7 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   D:\nexustest\pkgs\{bluez,wifi,desk-apt,polkit-tools,ime,pkgbase}];
   **stability** (wave 3, stab3): no NMI watchdog (a CPU spinning with interrupts off is reported by its neighbours,
   without its own backtrace); the crash log is opt-in per disk (crashlog_tools.py enable; the user's FAT32 disk needs it
-  at publish); pid 1 is not SIGNAL_UNKILLABLE yet (kabi3);
+  at publish);
   **the user's disk** (publish steps, with a backup): its 6,576 lost FAT clusters from before wave 2 (`userland/fatfsck.py -a`
   or one boot with `fsck.mode=force`), pkg2's patched winewayland.so (`winewayland_build.py install`), fcitx5 optional
   (`ime_install.py`, 55 MiB).
@@ -2933,6 +2933,24 @@ Hibernation is not part of this (power agent).
   big lock released (`delay()`, blockio.c). `tests/test_x64_kabi.py` and `test_x64_kabi3.py` pass it with
   `--cmdline test.sleep-delay=2000 --only smp4`; any test does through fw_cfg `opt/nexus/cmdline`. A debug kernel shows
   more, as freed pages are poisoned: `build.py build --debug`, then `--image arch/x86_64/out/nexus64-debug.img`.
+- **A signal that an init has blocked does not end it later** (signal.c `default_nothing`). `init_ignores()` refuses what an
+  init has no handler for, but not a signal that is blocked when it is sent (Linux `sig_ignored`) - and glibc blocks every
+  signal around fork(): a child that signalled its init at once got it queued, and the default action ended the init (of a
+  container, or the desktop) while fork() returned. A default action from the queue of an init does nothing now, SIGKILL and
+  SIGSTOP apart (Linux `get_signal`). It follows that alarm() without a handler does not end pid 1 (the test programs that
+  run as /sbin/init have one), that reboot(2) in a pid namespace kills its init and the parent sees SIGHUP or SIGINT as the
+  reason (`space->reboot`, Linux `reboot_pid_ns`), and that an orderly shutdown ends an init without a SIGTERM handler at
+  once. Test: kabi3 "init protection"; `--area "init 300"` goes through it 300 times with pauses from 100 ms to none, and
+  a step that stands still for two minutes is named, with every task of the system.
+- **Timers and idle CPUs** (tick.c): a processor tells the boot CPU that it works again in one place, after its idle loop
+  (`tick_idle_leave`); a second look at the wake-up flag inside the loop could disagree with the loop's and sent it to work
+  with its tick off. The boot CPU reads the next deadline again once it has seen every other CPU idle: one that had set a
+  timer and gone idle between the two looks was missed, and the timer came with whatever event followed (up to 10 s).
+  `test.idle-delay=N` (microseconds) holds the boot CPU up between them: `tests/test_x64_tickless.py --cases handover`. A
+  late wake-up in that test says how late the timer interrupts themselves came at most: of the same size, the host was busy.
+- A signal sent while its target is inside exec is not lost: the queues move when the new state takes over (`signals_take`),
+  after the work that may sleep. A wake-up IPI that arrives in the kernel, waiting for the big lock, makes the return to user
+  mode look for signals again (trap64 `leave`), and a disk wait inside a timed one gives it back its deadline and outcome.
 - Limits that count everything a user holds: RLIMIT_NPROC counts threads, io_uring workers and exits nobody collected, its
   default (and RLIMIT_SIGPENDING's) is memory pages / 64 as in Linux, at most 63408; `fs.pipe-user-pages-soft/-hard` count
   pipe capacity; `fs.file-max` (a tenth of the memory, as every descriptor is a page here; one user gets half) gives ENFILE.
