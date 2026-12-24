@@ -1073,8 +1073,6 @@ char* kpath_alloc(void);
 void kpath_free(char* buffer);
 void kpath_cleanup(char** buffer);
 #define KPATH(name) char* name __attribute__((cleanup(kpath_cleanup))) = kpath_alloc()
-bool mount_virtual_active(void);   /* mount.c: the caller's mount namespace has proc/sys/dev views (mount_virtual_path) */
-#define KPATH_VIEW(name) char* name __attribute__((cleanup(kpath_cleanup))) = mount_virtual_active() ? kpath_alloc() : NULL
 struct kstr;
 struct kstr* kstr_new(const char* text);
 struct kstr* kstr_get(struct kstr* s);

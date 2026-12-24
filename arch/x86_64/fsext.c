@@ -30,7 +30,6 @@ static int resolve(uint64_t directory, uint64_t address, uint64_t flags, bool fo
 }
 static uint32_t dev_major(uint64_t dev) { return (uint32_t)(((dev >> 8) & 0xFFF) | ((dev >> 32) & ~0xFFFULL)); }
 static uint32_t dev_minor(uint64_t dev) { return (uint32_t)((dev & 0xFF) | ((dev >> 12) & ~0xFFULL)); }
-static uint64_t mount_id(uint64_t dev) { return 20 + dev; }
 /* ---- statx(2): generic, from the stat data ---- */
 struct statx_time { int64_t seconds; uint32_t nanoseconds; int32_t reserved; };
 struct statx64 {
@@ -347,7 +346,9 @@ static int handle_call(uint64_t directory, uint64_t address, uint64_t handle, ui
     if (capacity > 128) return -22;                          /* MAX_HANDLE_SZ */
     struct { uint64_t inode; uint32_t device; } __attribute__((packed)) payload = {st.ino, (uint32_t)st.dev};
     uint32_t header[2] = {sizeof(payload), st.dev == 1 ? 0x71U : 0x1U}; /* FILEID_FAT_WITHOUT_PARENT / FILEID_INO32_GEN */
-    if (flags & 1) uput64(mount, mount_id(st.dev)); else uput32(mount, (uint32_t)mount_id(st.dev));
+    uint64_t mount_statx_id(const char* path, uint64_t dev);   /* mount.c: the id mountinfo and statx give this mount */
+    uint64_t id = mount_statx_id(description ? fd_internal_path(description) : bound ? fd_internal_path(bound) : path, st.dev);
+    if (flags & 1) uput64(mount, id); else uput32(mount, (uint32_t)id);
     if (capacity < sizeof(payload)) { uput32(handle, sizeof(payload)); return -75; }
     if (!accessible(handle, 8 + sizeof(payload), true)) return -14;
     kabi3_handle_note(st.ino, st.dev, description ? fd_internal_path(description) : path);   /* open_by_handle_at (kabi3x.c) */

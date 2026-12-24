@@ -25,6 +25,8 @@ void vga_print(const char* text) { (void)text; }
 void vga_print_color(const char* text,uint8_t color) { (void)text;(void)color; }
 void net_poll(void) { tcp_timer(); }
 bool net_is_busy(void) { return false; }
+void native_nic_tx_hold(void) {}
+void native_nic_tx_release(void) {}
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
 /* IPv6 address handles never occur in these IPv4 segments; the route MSS is Ethernet's. */
 uint16_t ip_route_mss(uint32_t local,uint32_t remote) { (void)local;assert(!tcp_handle6(remote));return 1460; }

@@ -477,6 +477,7 @@ bool procext_image_file(unsigned index) { return index == MEM || index == ENVIRO
 uint64_t space_pagemap_entry(struct address_space* space, uint64_t va, bool show_frame);
 static int64_t pagemap_read(struct address_space* space, uint64_t address, uint64_t count, uint64_t offset) {
     if ((offset & 7) || (count & 7)) return -22;
+    if (count > 1U << 20) count = 1U << 20;   /* (a short read; the big lock is held: 131072 pages take a few milliseconds) */
     bool frames = credentials_capable(credentials_current(), NULL, 21);
     uint64_t done = 0;
     while (done < count) {
