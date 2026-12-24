@@ -34,9 +34,8 @@ ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 SCRIPT = '#!/bin/sh\n/bin/robust-client\nexec /bin/aurora-app calculator\n'
 # case: what its connection has to come to (errno 71 EPROTO: a protocol error; the reason of the others is in Aurora's log)
 ENDS = {'buffer-side': 'refused errno=71 wl_surface', 'subsurfaces-deep': 'refused errno=71 wl_subcompositor', 'pool-short': 'refused errno=71 wl_buffer',
-        'region-long': 'alive', 'types-many': 'alive', 'screenshots': 'alive'}
-REASONS = {'regions-many': 'too many regions or MIME types', 'objects-many': 'too many objects', 'surfaces-many': 'too many surfaces', 'pictures-many': 'too large pictures',
-           'connections-many': 'the most connections and objects'}
+        'region-long': 'alive', 'types-many': 'alive', 'screenshots': 'alive', 'connections-many': 'alive'}
+REASONS = {'regions-many': 'too many regions or MIME types', 'objects-many': 'too many objects', 'surfaces-many': 'too many surfaces', 'pictures-many': 'too large pictures'}
 checks = []
 
 
@@ -79,6 +78,7 @@ try:
     for case, wanted in ENDS.items(): check('%s: %s' % (case, wanted), ends.get(case, ('', ''))[1].startswith(wanted), ends.get(case))
     for case, why in REASONS.items():
         check('%s: %s' % (case, why), case in ends and re.search(r'AURORA CLIENT REFUSED pid=%s uid=\d+ %s' % (ends[case][0], why), log), re.findall(r'AURORA CLIENT REFUSED[^\n]*', log))
+    check('connections-many: a program gets a quarter of its user\'s connections', 'connections-many' in ends and re.search(r'AURORA CLIENTS uid=\d+ pid=%s refused: 64 connections already of this program' % ends['connections-many'][0], log), re.findall(r'AURORA CLIENTS [^\n]*', log))
     check('a screenshot goes into a memfd and not into a pipe', re.search(r'ROBUST FRAME pipe: ERROR[^\n]*memfd', log) and 'ROBUST FRAME memfd: OK' in log, re.findall(r'ROBUST FRAME[^\n]*', log))
     check('a window title stays on its line of the log', 'a title of two lines' in log and not re.search(r'(?m)^\[64\] a title of two lines', log))
     check('what Aurora starts has the usual SIGPIPE', 'ROBUST START sigpipe=default' in log, re.findall(r'ROBUST START[^\n]*', log))
