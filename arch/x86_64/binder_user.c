@@ -403,6 +403,14 @@ int main(void) {
     CHECK(mmap(NULL, VM_SIZE, PROT_READ, MAP_PRIVATE, proc.fd, 0) == MAP_FAILED && errno == EBUSY, "second mmap not EBUSY");
     int other = open("/dev/binder", O_RDWR | O_CLOEXEC);
     CHECK(other >= 0 && mmap(NULL, VM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE, other, 0) == MAP_FAILED && errno == EPERM, "writable mapping not EPERM");
+    /* a receive area can never become writable for its owner: private (libbinder's way) or shared, also when it moved */
+    CHECK(mprotect(proc.map, VM_SIZE, PROT_READ | PROT_WRITE) < 0 && errno == EACCES, "private receive area made writable");
+    CHECK(mprotect(proc.map + 4096, 4096, PROT_WRITE) < 0 && errno == EACCES, "a page of the receive area made writable");
+    uint8_t* area = mmap(NULL, 65536, PROT_READ, MAP_SHARED, other, 0); CHECK(area != MAP_FAILED, "shared receive area");
+    CHECK(mprotect(area, 65536, PROT_READ | PROT_WRITE) < 0 && errno == EACCES, "shared receive area made writable");
+    area = mremap(area, 65536, 131072, MREMAP_MAYMOVE); CHECK(area != MAP_FAILED, "mremap of a receive area");
+    CHECK(mprotect(area, 65536, PROT_READ | PROT_WRITE) < 0 && errno == EACCES, "moved receive area made writable");
+    CHECK(mprotect(area, 65536, PROT_READ) == 0, "mprotect to read-only"); munmap(area, 131072);
     CHECK(ioctl(other, _IOW('b', 99, int), 0) < 0 && errno == EINVAL, "unknown ioctl not EINVAL");
     struct flat_binder_object mgr; memset(&mgr, 0, sizeof(mgr));
     CHECK(ioctl(other, BINDER_SET_CONTEXT_MGR_EXT, &mgr) < 0 && errno == EBUSY, "second context manager not EBUSY");
