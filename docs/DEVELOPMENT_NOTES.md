@@ -2393,7 +2393,8 @@ clones, SBX_* env at exec, each seccomp filter install with its executable).
   every exec clears the thread name and the thread and process keyrings. F_SETOWN/F_SETLEASE hold a reference to the target
   and the setter's IDs: O_ASYNC signals and lease breaks reach only whom he may signal (`task_send_sigio`).
   `fs.protected_hardlinks` and `fs.protected_symlinks` (both 1, 0600). RLIMIT_NPROC counts threads and io_uring workers;
-  default: their kernel stacks fill an eighth of the RAM, 1024 to 63408. An ELF file has 64 KiB of program headers at most.
+  it and RLIMIT_SIGPENDING default to RAM / 256 KiB (2 GB: 8192), at most 63408. An ELF file has 64 KiB of program headers
+  at most.
 - **Kernel hardening.** SMEP per CPU; stack protector with a boot-seeded canary (entry.asm); W^X audit at boot; UMIP ON with
   Linux-compatible emulation (`tests/test_x64_umip.py`); kptr/dmesg_restrict. SMAP: mechanism + `smap` boot option, OFF by
   default (151 direct user-access sites, incl. memory.c self-tests, still need uaccess windows - list in the sec notes;

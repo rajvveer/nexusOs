@@ -506,7 +506,7 @@ struct registers* signal_return(struct registers* r) {
             if (copy_from_user(fpu, (void*)s->fpstate, xsave_size + 4)) return bad_frame();
             if (*(uint32_t*)(fpu + xsave_size) != FP_XSTATE_MAGIC2) extended = false;
         }
-        if (*(uint32_t*)(fpu + 24) & ~mxcsr_mask) return bad_frame();   /* after the last copy: another thread may write the frame between two */
+        if (*(uint32_t*)(fpu + 24) & ~mxcsr_mask) return bad_frame();   /* after the last copy: another thread may change the frame between the two */
         if (xsave_mask) {
             /* XRSTOR #GPs on bad headers: accept only standard-form state for enabled features. */
             if (!extended) { memset(fpu + 512, 0, sizeof(fpu) - 512); *(uint64_t*)(fpu + 512) = 3; }

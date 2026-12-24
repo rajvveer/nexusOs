@@ -258,7 +258,6 @@ static int64_t set_ids(struct registers* r) {
         break;
     }
     for (int i = 0; i < 4; i++) ids[i] = next[i];
-    if (!group && old[0] != next[0]) task_user_changed();
     if (old[1] != next[1] || old[3] != next[3]) { space_set_dumpable(space_current(), false); task_set_pdeath(0); }   /* Linux commit_creds */
     if (!group && !(active->securebits & 4)) {
         uint32_t root = 0; map_id(active->space, false, 0, true, &root);
