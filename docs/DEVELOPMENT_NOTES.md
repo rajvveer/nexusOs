@@ -411,7 +411,7 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   legacy clone), exit_signal (0 or any signal; such "clone children" are waited for with __WALL/__WCLONE, as Linux),
   stack + stack_size, tls, CLONE_CLEAR_SIGHAND, every Linux argument check (E2BIG for non-zero tails). glibc 2.41 now
   creates every thread and posix_spawn child through clone3. set_tid: EPERM unprivileged, else EINVAL (pid numbers here
-  only grow); CLONE_INTO_CGROUP: EBADF (no cgroup2); PIDFD_THREAD: EINVAL.
+  only grow); PIDFD_THREAD: EINVAL.
 - **quotactl/quotactl_fd** answer as Linux does without quotas (ENOENT/ENOTBLK/ENODEV, vfat ENOSYS, ext4 ESRCH/EPERM per
   command); **getcpu**; **pkey_alloc/free/mprotect** (no PKU: ENOSPC, keys -1/0 = mprotect); **set/get_mempolicy, mbind**
   (one node, mode kept per thread); **ioprio_set/get** (kept per thread, inherited; not used by the block layer);
@@ -538,9 +538,8 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   operation are two steps (a concurrent rename of a parent in between is not excluded); open_by_handle_at is refused
   while a layer handles filesystem rights; no ABI v5+ (IOCTL_DEV, scopes, audit).
 - New mount API: a detached mount is only a description until move_mount attaches it (the filesystem is created there,
-  so device/option errors appear at move_mount, not at CMD_CREATE); AT_RECURSIVE clones no submounts;
-  MOVE_MOUNT_SET_GROUP/BENEATH and MOUNT_ATTR_IDMAP are EINVAL; filesystem types are mount.c's (vfat, exfat, iso9660,
-  fuse, fuseblk): tmpfs, proc, ext4 and the others are ENODEV through either API.
+  so device/option errors appear at move_mount, not at CMD_CREATE);
+  MOVE_MOUNT_SET_GROUP/BENEATH and MOUNT_ATTR_IDMAP are EINVAL; filesystem types are mount.c's.
 - RLIMIT_SIGPENDING counters are per kernel uid (not per user namespace); /proc/PID/status has no SigQ line.
 - PR_SET_PDEATHSIG fires when the parent process is gone (Linux: the parent thread) and is not cleared by a set-user-ID
   exec or a credential change.
@@ -1605,8 +1604,7 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
 Reviewed without findings: kill/pidfd signal permissions, ptrace/Yama and /proc/PID/{mem,maps,environ,fd,ns,cwd,root,exe},
 set-ID exec (mapped owners only, no_new_privs, tracer), SCM_CREDENTIALS (own ids only), SysV IPC (ipcperms), prlimit,
 ioprio, keyctl, loop/dm/md/blockdev, mount (CAP_SYS_ADMIN, user USB mounts under /media/USER), sysfs power writes (the
-session owner by policy), uts/time/swap syscalls. Requirements for cont3's mount/user/cgroup namespaces and overlayfs:
-`C:\nexustest\wave3\ws_sec3_notes.md`.
+session owner by policy), uts/time/swap syscalls.
 
 **Self-protection added**: hardened usercopy (uaccess.c `usercopy_check` before every copy_to/from_user: size > INT_MAX
 or wrap, kernel text copied out, task-stack objects that run past the stack or into its guard page are refused and
@@ -1929,14 +1927,13 @@ native.h.
   (the RESOLVE_* rules applied component by component during the walk: IN_ROOT keeps `..` and absolute symlinks inside
   dirfd, BENEATH refuses escapes with EXDEV, NO_SYMLINKS on every component, magic links ELOOP with NO_MAGICLINKS and
   EXDEV under BENEATH/IN_ROOT as Linux nd_jump_link, NO_XDEV against dirfd's mount including root jumps; RESOLVE_CACHED
-  EAGAIN for O_CREAT/O_TRUNC/O_TMPFILE; open_how E2BIG/EINVAL/mode rules; tested with crun's container-rootfs pattern;
-  cont3 wrote another openat2 for crun - this one replaces it at the merge),
+  EAGAIN for O_CREAT/O_TRUNC/O_TMPFILE; open_how E2BIG/EINVAL/mode rules; tested with crun's container-rootfs pattern),
   **splice/tee/vmsplice** (pipe.c moves bytes between rings; file<->pipe through a bounce buffer, never losing pipe
   data), **Linux AIO** (aio_ring at the context address with AIO_RING_MAGIC; PREAD/PWRITE/PREADV/PWRITEV/FSYNC/FDSYNC
   complete at submission as on Linux without O_DIRECT, POLL completes on readiness, io_cancel EINPROGRESS, RESFD),
   **futex_waitv** (449: up to 128 32-bit futexes, index of the woken one; process.c futex_vwaits beside the futex hash).
 - **ioctl/fcntl/prctl/sockopt surface** (audit): prctl options credentials.c does not handle now go to kabi3x.c
-  (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting - cont3 has its own, keep one at the merge,
+  (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting,
   TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE (kept, not enforced), MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
   affected), PERF_EVENTS_*; unknown options EINVAL instead of ENOSYS); fcntl F_SETOWN/F_GETOWN(_EX) and F_SETSIG/
   F_GETSIG with O_ASYNC signal-driven I/O and leases (F_SETLEASE/F_GETLEASE) since round 2, F_DUPFD_QUERY,
@@ -1986,7 +1983,6 @@ numbers dispatched, the runtime calls are exercised by /bin/kabi3 and LTP). The 
 | 163 | acct | BSD process accounting: as Linux with CONFIG_BSD_PROCESS_ACCT=n |
 | 246, 320 | kexec_load, kexec_file_load | no kexec (CONFIG_KEXEC=n) |
 | 300, 301 | fanotify_init/mark | no fanotify (CONFIG_FANOTIFY=n); inotify is implemented |
-| 321 | bpf | no eBPF here (seccomp classic BPF is implemented); cont3's merge adds cgroup-device programs only - update this row then |
 | 323 | userfaultfd | no userfaultfd (CONFIG_USERFAULTFD=n) |
 | 335 | uretprobe | no uprobes |
 | 447 | memfd_secret | secretmem disabled (Linux's answer without it) |
@@ -2174,9 +2170,9 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   threads as Linux's). The kernel.org selftests pass completely.
 - **LTP**: applicable pass rate 93.8% after round 3 (1091 of 1163; round 2: 93.4%, round 1: 76.7%). What still fails,
   by cause:
-  - Owned by cont3 (namespaces/containers; expected to pass after the merge): unshare/clone of CLONE_NEWNS/NEWCGROUP/
-    NEWUTS (unshare01/02/04, clone11, clone304, pivot_root01, statmount03, mount_setattr02, ioctl_ns02/03), tmpfs
-    mounts (madvise01, move_mount03), tests that create a network namespace for raw/packet sockets or interface
+  - Added since ("Containers", at the end; LTP was not run again): unshare/clone of CLONE_NEWNS/NEWCGROUP/NEWUTS
+    (unshare01/02/04, clone11, clone304, pivot_root01, statmount03, mount_setattr02, ioctl_ns02/03) and tmpfs mounts
+    (madvise01, move_mount03). Still open: tests that create a network namespace for raw/packet sockets or interface
     ioctls (bind06, clone09, sendmsg03, sendto03, setsockopt05/06/07/09), mount API pollability (epoll_ctl06 fspick,
     epoll_wait10 /proc/mounts POLLPRI): 21 tests, 95.6% with them.
   - Test environment: no core dumps (abort01, kill11, waitpid01, waitid10, madvise08 coredump_filter); hackbench01/02
@@ -6486,3 +6482,56 @@ in place yet, read from the log`.
   `test_x64.py` runs its configurations two at a time on four or more processors: `--only NAME,...` picks some, `--jobs N`
   sets how many run at once. Checks must not depend on the speed of the PC: a guest program compares counts and times with
   the time that really passed, gives what has to come a minute, and waits until the other side sleeps instead of pausing.
+## Containers: control groups, mount namespaces, tmpfs, overlayfs (2026-12-24)
+
+What podman, docker, bubblewrap (Flatpak), AppImages and Android's container (Waydroid) stand on. One implementation for
+all of them:
+
+- **Mount namespaces** (`mount.c`, `mount.h`): `struct mnt_namespace` holds a list of entries in mount order; each entry
+  knows the entry it is mounted on (`above`). A filesystem instance (superblock) is shared by all entries that show it
+  and ends with the last entry, open file or overlay layer (`sb_users`, `pins`, `orphans`). Files keep the path strings
+  of their namespace: the root filesystem has no entry of its own, pivot_root changes which entry is the root
+  (`rooted`), not the names. Every driver call runs between `enter()` and `unpin()`, because it can sleep.
+- **Propagation** is Linux's: shared, private, slave and unbindable, peer groups and masters in mountinfo, copies for
+  mounts, unmounts and moves (`graft`, `copies_leave`). The initial `/` says `shared:1`, but copies of the initial
+  namespace only receive from it until a program makes it shared itself; a namespace of another user namespace gets
+  locked slave copies.
+- **Kernel views**: proc, sysfs, cgroup2, devpts and binds of `/proc`, `/sys`, `/dev` nodes are entries that translate a
+  path to the kernel's own (`mount_virtual_path`); a proc mounted in a pid namespace shows that namespace (`pid_view`).
+  A real filesystem mounted over `/proc`, `/sys`, `/dev` or `/etc/resolv.conf` hides the kernel's files.
+- **Mount calls**: mount, umount2, pivot_root, fsopen/fsmount/open_tree/move_mount/mount_setattr/fspick (with
+  AT_RECURSIVE), setns, statmount/listmount. In a user namespace: tmpfs, overlay, proc (with a pid namespace of its
+  own), sysfs (with a network namespace of its own), cgroup2, devpts, mqueue, binds; always nodev; Landlock domains get
+  EPERM. The path rules of a FAT32 root (`kernel.c` private_path) are applied to the place a bind or overlay layer comes
+  from (`mount_source_path`, `kernel_fat_owner`); a new proc or sysfs there must not show what an outer container hides
+  (`fully_visible`).
+- **tmpfs** (`tmpfs.c`): Linux options, swappable pages that are the page cache, links, nodes, all rename flags, xattrs.
+  **overlayfs** (`overlay.c`, see its header): whiteouts, opaque directories, copy-up through workdir, userxattr,
+  volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. **ext4 xattrs** live in the inode body (ENOSPC beyond it).
+- **Control groups** (`cgroup.c`): v2 at `/sys/fs/cgroup` with cpu, cpuset, memory, io, pids, freezer, cgroup.kill,
+  namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices` hierarchy Android and older engines use is at
+  `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:` only for tasks in one of its groups). Device
+  access is one question for both (`kernel_device_denied`): v1 rules, then the device programs of the group and its
+  ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is counted while no group has limits or
+  children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
+- **nexusd** puts each unit in `system.slice/UNIT` (cpu, memory, pids and io enabled), delegates `user@UID.service`, and
+  removes empty groups when units stop and at power-off.
+- **Android's container** (network-shadow tasks, `task_net_shadow`): real tmpfs, shared `/`, slave copies for apps and
+  vold's later mounts as on Linux; three exceptions keep its known paths: a bind of something that is not a directory is
+  EINVAL, bpf(2) is ENOSYS, and cgroup v1/cpuset/tracefs/configfs/pstore mounts are ENODEV. A cgroup tree under a
+  read-only sysfs view answers EROFS before EEXIST.
+
+**Use**: `apt install podman` (or `docker.io`) on an ext4 system, then `podman run --rm --network host alpine echo hi`,
+as root or as the desktop user with /etc/subuid entries. A FAT32 root can run namespaces, tmpfs and overlays, not image
+stores.
+
+**Tests**: `tests/test_x64_mntns.py`, `test_x64_overlay.py` (`--disks fat,ext4`) and `test_x64_cgroup.py` (kernel
+campaigns, 1 and 2 CPUs, every page reclaimed at the end; `mntns_user.c android_sequence()` replays the Android
+launcher, init, apexd, vold and zygote); with real programs from Debian `tests/test_x64_containers.py` (podman as root
+and as user, builds, nginx, `--phase docker`) and `tests/test_x64_appimage.py` (AppImage, Flatpak), pinned in
+`tests/containers.lock`.
+
+**Limits**: network namespaces have only a loopback, so containers use the host's network and `flatpak run` stops where
+bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no xattr blocks
+on ext4, no redirect_dir, metacopy, index, idmapped mounts or NFS export in overlayfs; open directories below a mount
+that is moved (MS_MOVE) keep their old names.

@@ -467,9 +467,12 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         if (n < 0) out->error = n; else emit(out, line, (uint64_t)n);
         break;
     }
-    case CGROUP: {   /* the v1 device hierarchy (devices_cgroup.h) and the unified one (cgroup.c) */
+    case CGROUP: {   /* the unified hierarchy (cgroup.c). The v1 device hierarchy (devices_cgroup.h) has a line, before it, only for tasks in one
+                      * of its groups: programs that know of cgroup v2 only take the first line (conmon, for memory.events) */
         char buffer[1100]; int n = cgroup_proc_text(tid, buffer, sizeof(buffer)); if (n < 0) { out->error = n; break; }
-        text(out, "1:devices:"); text(out, cg_task_path(tid)); text(out, "\n"); emit(out, buffer, (uint64_t)n); break;
+        const char* devices = cg_task_path(tid);
+        if (strcmp(devices, "/")) { text(out, "1:devices:"); text(out, devices); text(out, "\n"); }
+        emit(out, buffer, (uint64_t)n); break;
     }
     case SMAPS: case SMAPS_ROLLUP: {   /* reads the live space (Linux binds it at open; proc.c does that for maps) */
         if (!task_inspect_allowed(tid)) { out->error = -13; break; }   /* addresses: ptrace read access, like maps */

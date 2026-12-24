@@ -3,11 +3,11 @@
  *   android64 [ROOT [SECONDS]]          default /android (a Waydroid system image with the vendor image at /vendor), 600 s
  *   (or /nexus/android.conf: "ROOT SECONDS")
  *
- * 1. The directories LXC covers with tmpfs (dev, mnt, tmp, var, run, ...) are emptied: inside a container root the
- *    kernel's tmpfs mount is the directory itself (mount.c), so a fresh start needs empty ones.
+ * 1. The directories LXC covers with tmpfs (dev, mnt, tmp, var, run, ...) are emptied: here they are the image's own
+ *    directories until init mounts something on them, so a fresh start needs empty ones.
  * 2. /dev gets Waydroid's nodes (config_nodes: null, zero, tty, binder, hwbinder, vndbinder, tun) as character special
  *    files; the kernel opens its own device for such a node (device.c device_char_path).
- * 3. proc, sysfs (read-only) and devpts are mounted below ROOT (kernel aliases of /proc, /sys, /dev/pts).
+ * 3. proc, sysfs (read-only) and devpts are mounted below ROOT (views of the kernel's /proc, /sys, /dev/pts: mount.c).
  * 4. A child in a new PID namespace chroots to ROOT and executes /init (Waydroid's init skips SELinux and the mounts
  *    above) as PID 1 of the container.
  * 5. Until the deadline the launcher forwards the container's /dev/kmsg records (init and its services log there) to
@@ -373,9 +373,8 @@ static pid_t container_setup(const char* xdg, const char* display, bool open_soc
     if (unshare(CLONE_NEWNS)) say("unshare(CLONE_NEWNS): %s (mounts land in the host namespace)", strerror(errno));
     /* and its own System V IPC and message queues: Android's system user has the desktop user's number (uid 1000) */
     if (unshare(CLONE_NEWIPC)) say("unshare(CLONE_NEWIPC): %s (shared memory segments are the host's)", strerror(errno));
-    /* 3. LXC's lxc.mount.auto = proc sys:ro, and devpts (proc below, by init: its PID namespace's process numbers). Here
-     * they are the kernel's aliases of /proc, /sys and /dev/pts (mount.c), which outlive the container: a later start
-     * mounts them again (proc then shows its new PID namespace), and emptying dev/ must not follow dev/pts. */
+    /* 3. LXC's lxc.mount.auto = proc sys:ro, and devpts (proc below, by init: its PID namespace's process numbers). They
+     * go with this mount namespace; only without one (above) do they stay, and emptying dev/ must not follow dev/pts. */
     pseudo("sysfs", "sys", MS_RDONLY); pseudo("devpts", "dev/pts", 0);
     /* 4. /init as PID 1 of a new PID namespace (below) */
     /* Under a Wayland compositor (Aurora): its $XDG_RUNTIME_DIR at the container's /run/user/1000, where Waydroid's
