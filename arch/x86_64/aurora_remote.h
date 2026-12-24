@@ -7,7 +7,6 @@
 #define AURORA_REMOTE_H
 #include <stdbool.h>
 struct wl_event_loop;
-#define UI_ACT_REMOTE_STOP 147   /* menu-bar remote-control indicator: stop every remote session */
 bool aurora_remote_init(struct wl_event_loop* loop);
 void aurora_remote_stop_all(void);
 bool aurora_remote_active(void);
