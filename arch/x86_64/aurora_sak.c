@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <linux/input-event-codes.h>
 #include <wayland-server-core.h>
@@ -56,8 +57,18 @@ static bool genuine_dialog(pid_t pid, char* app, size_t app_size, char* action, 
     char command[1200]; if (ask.account) auth_account_text(ask.account, ask.accounts, asks, asks_size); else if (ask.program && auth_command_text(ask.program, ask.programs, command, sizeof(command))) snprintf(asks, asks_size, "run %s", command); else auth_action_text(ask.action, asks, asks_size);
     return true;
 }
-/* The dialog's Wayland connection is judged when it is made, not when the key is pressed: a process that connected
- * first and then ran /bin/aurora-app (keeping the connection in a child) does not pass. */
+/* What /proc says about a process holds for its connection only with the kernel's word for that connection (native.h
+ * SO_NEXUS_PEER_IMAGE): the program that connected is still the one that runs there, and no other process had a way into
+ * it (as a debugger, through /proc/PID/mem or its descriptors, with LD_PRELOAD, whatever its environment shows by now).
+ * Else a program could connect, leave the connection to a child and become /bin/aurora-app itself. Asked after /proc was
+ * read: then both are about the same program. */
+#define SO_NEXUS_PEER_IMAGE 0x4E585301
+bool aurora_same_program(int fd) {
+    int same = 0; socklen_t size = sizeof(same);
+    return !getsockopt(fd, SOL_SOCKET, SO_NEXUS_PEER_IMAGE, &same, &size) && same == 1;
+}
+/* The dialog's connection is judged when Aurora accepts it (later the dialog closes its /proc files), the kernel's part
+ * once more when the key is pressed. */
 #define DIALOGS 8
 struct dialog { struct wl_listener gone; struct wl_client* client; pid_t pid; char app[96], action[128], asks[1300]; };
 static struct dialog dialogs[DIALOGS];
@@ -68,6 +79,7 @@ static void dialog_gone(struct wl_listener* listener, void* data) {
 static void client_created(struct wl_listener* listener, void* data) {
     (void)listener; struct wl_client* client = data; pid_t pid = 0; wl_client_get_credentials(client, &pid, NULL, NULL);
     char app[96], action[128], asks[1300] = ""; if (pid <= 0 || !genuine_dialog(pid, app, sizeof(app), action, sizeof(action), asks, sizeof(asks))) return;
+    if (!aurora_same_program(wl_client_get_fd(client))) { printf("[64] AURORA SAK connection of pid=%d was made by another program, or somebody reached into it\n", (int)pid); fflush(stdout); return; }
     struct dialog* d = NULL; for (int i = 0; i < DIALOGS && !d; i++) if (!dialogs[i].client) d = &dialogs[i];
     if (!d) return;
     d->client = client; d->pid = pid; snprintf(d->app, sizeof(d->app), "%s", app); snprintf(d->action, sizeof(d->action), "%s", action); snprintf(d->asks, sizeof(d->asks), "%s", asks);
@@ -86,7 +98,7 @@ bool aurora_sak_key(unsigned key, bool pressed, bool super_held) {
         puts("[64] AURORA SAK lock-screen genuine=1"); fflush(stdout); return true;
     }
     char app_id[96] = ""; struct wl_client* client = NULL; pid_t pid = aurora_host_focus_pid(app_id, sizeof(app_id), &client);
-    const struct dialog* d = NULL; for (int i = 0; i < DIALOGS && !d; i++) if (client && dialogs[i].client == client) d = &dialogs[i];
+    const struct dialog* d = NULL; for (int i = 0; i < DIALOGS && !d; i++) if (client && dialogs[i].client == client && aurora_same_program(wl_client_get_fd(client))) d = &dialogs[i];
     if (d) {
         char text[160], words[160]; int left = (int)sizeof(text) - 1 - snprintf(text, sizeof(text), "Genuine NexusOS dialog: %s wants to ", d->app);
         if (left > 4) { auth_clean(words, sizeof(words), d->asks, strlen(d->asks) <= (size_t)left ? (size_t)left : (size_t)left - 3); strncat(text, words, (size_t)left); }   /* (what the banner holds; the dialog shows all of it) */

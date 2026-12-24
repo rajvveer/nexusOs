@@ -81,7 +81,7 @@ struct unix_socket {
     struct socket_pair* pair; struct unix_socket* peer; unsigned type; enum socket_state state;
     bool closed, read_closed, write_closed, pass_credentials, have_peer_credentials, reuse_address;
     uint32_t peer_credentials[3], listen_credentials[3];
-    struct pid_identity *peer_pid, *listen_pid;
+    struct pid_identity *peer_pid, *listen_pid; uint64_t peer_image;   /* the program that connected (space_image) */
     struct unix_address local_address, peer_address;
     struct binding* binding;
     struct unix_socket *pending_head, *pending_tail, *pending_next;
@@ -648,7 +648,7 @@ static int socket_connect(struct unix_socket* socket, uint64_t pointer, uint64_t
             child->local_address = listener->local_address; child->peer_address = socket->local_address;
             socket->peer_address = child->local_address; child->pass_credentials = listener->pass_credentials;
             child->reuse_address = listener->reuse_address;
-            child->peer_pid = current_credentials(child->peer_credentials); child->have_peer_credentials = true;
+            child->peer_pid = current_credentials(child->peer_credentials); child->have_peer_credentials = true; child->peer_image = space_image(space_current());
             memcpy(socket->peer_credentials, listener->listen_credentials, sizeof(socket->peer_credentials)); socket->have_peer_credentials = true;
             socket->peer_pid = listener->listen_pid; pid_retain(socket->peer_pid);
             if (listener->pending_tail) listener->pending_tail->pending_next = child; else listener->pending_head = child;
@@ -767,6 +767,7 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
         value[1] = socket->have_peer_credentials ? credentials_visible_id(socket->peer_credentials[1], false) : 0xFFFFFFFFU;
         value[2] = socket->have_peer_credentials ? credentials_visible_id(socket->peer_credentials[2], true) : 0xFFFFFFFFU;
         size = 12; break;
+    case SO_NEXUS_PEER_IMAGE: value[0] = socket->peer_image && space_image(task_space(pid_number(socket->peer_pid, pid_namespace_root()))) == socket->peer_image; break;
     case 30: value[0] = socket->state == LISTENING; break;
     case 7: case 8: value[0] = socket->option_buffer[r->rdx == 8]; break;   /* SO_SNDBUF bounds what the socket has queued (send_limit); SO_RCVBUF is only reported, as Linux */
     case 18: value[0] = socket->option_lowat ? socket->option_lowat : 1; break;

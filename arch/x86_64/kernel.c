@@ -413,6 +413,7 @@ struct address_space {
     uint64_t arg_start, arg_end, env_start, env_end; /* argv/envp strings on the initial stack (/proc/pid/cmdline) */
     uint64_t auxv_start, auxv_end;                   /* app3b: the auxiliary vector on the initial stack (/proc/pid/auxv) */
     bool lock_future, lock_onfault; /* mlockall MCL_FUTURE [MCL_ONFAULT]: new mappings are locked (Linux def_flags) */
+    uint64_t image; bool touched;   /* space_image(): a number no other space ever has; another process had a way into it */
 };
 static struct address_space kernel_space, *spaces, *active_space = &kernel_space;
 #define process_root (active_space->root)
@@ -1078,6 +1079,8 @@ uint64_t space_resident_pages(struct address_space* space) { return space && spa
 struct address_space* space_current(void) { return active_space; }
 bool space_dumpable(struct address_space* space) { return space->dumpable; }
 void space_set_dumpable(struct address_space* space, bool dumpable) { space->dumpable = dumpable; }
+uint64_t space_image(struct address_space* space) { return space && !space->touched ? space->image : 0; }
+void space_touch(struct address_space* space) { if (space && space != &kernel_space) space->touched = true; }
 static void cr3_load(struct address_space* space) {
     set_cr3(space->root); cpu_self()->loaded_space = space;
 }
@@ -1131,6 +1134,7 @@ static struct address_space* space_create(void) {
     if (!space->root) { page_free((uint64_t)space); return NULL; }
     /* Lower half (user) starts empty; kernel entries 256-511 are shared (all exist before the first space). */
     memcpy((uint64_t*)phys_to_virt(space->root) + 256, boot_pml4 + 256, PAGE / 2);
+    static uint64_t images; space->image = ++images;
     space->references = 1; space->dumpable = true; space->next = spaces; spaces = space; return space;
 }
 void space_retain(struct address_space* space) {
@@ -1185,7 +1189,7 @@ struct address_space* space_clone(struct address_space* source) {
     child->map_hint = source->map_hint; child->brk = source->brk; child->brk_floor = source->brk_floor;
     child->arg_start = source->arg_start; child->arg_end = source->arg_end; child->env_start = source->env_start; child->env_end = source->env_end;
     child->auxv_start = source->auxv_start; child->auxv_end = source->auxv_end;   /* app3b */
-    child->dumpable = source->dumpable;
+    child->dumpable = source->dumpable; child->touched = source->touched;
     if (!segments_space_clone(source, child)) { space_release(child); return NULL; } /* fork copies the LDT */
     struct vm_area** tail = &child->maps;
     for (struct vm_area* a = source->maps; a; a = a->next) {
@@ -4871,6 +4875,12 @@ static void exec_ids(uint32_t ids[6]) {
     struct credentials* c = credentials_current();
     for (unsigned i = 0; i < 6; i++) ids[i] = credentials_kernel_id(c, i >= 3, i % 3 == 2 ? 3 : i % 3);
 }
+/* The environment tells the dynamic loader or the C library to run code of the caller's choice in the new program. */
+static bool foreign_code(int count, char* const* environment) {
+    static const char* const names[] = {"LD_PRELOAD=", "LD_LIBRARY_PATH=", "LD_AUDIT=", "GCONV_PATH="};
+    for (int i = 0; i < count; i++) for (unsigned k = 0; k < sizeof(names) / sizeof(*names); k++) if (!strncmp(environment[i], names[k], strlen(names[k]))) return true;
+    return false;
+}
 static int native_exec(struct registers* r, bool at) {
     uint64_t argv = at ? r->rdx : r->rsi, envp = at ? r->r10 : r->rdx;
     uint32_t flags = at ? (uint32_t)r->r8 : 0;
@@ -4948,6 +4958,7 @@ static int native_exec(struct registers* r, bool at) {
     error = prepare_image(&source, actual_argc, (const char* const*)arguments, envc, (const char* const*)environment, requested, &loaded);
     if (!error) {
         if (unreadable) space_set_dumpable(loaded.space, false);
+        if (foreign_code(envc, environment)) space_touch(loaded.space);
         uint32_t ids[6], now[6]; exec_ids(ids);
         error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached, &source.file);
         if (error) space_release(loaded.space);

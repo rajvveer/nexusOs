@@ -469,6 +469,15 @@ void pid_selftest(void);
 struct address_space* space_current(void);
 bool space_dumpable(struct address_space* space);
 void space_set_dumpable(struct address_space* space, bool dumpable);
+/* Which program image runs in a space: a number of its own for every execve and fork, 0 once somebody else could have
+ * changed it or read its secrets: another process traced it, opened its /proc/PID/mem, used process_vm_readv/writev or
+ * pidfd_getfd on it, or its environment made the loader run other code (LD_PRELOAD, ...). A Unix socket remembers the
+ * image that connected; getsockopt(SOL_SOCKET, SO_NEXUS_PEER_IMAGE) says 1 while that very image still runs there.
+ * SO_PEERCRED cannot tell this: its process may have connected first and called execve afterwards. (Super+Esc in
+ * Aurora, aurora_sak.c, relies on it.) */
+#define SO_NEXUS_PEER_IMAGE 0x4E585301
+uint64_t space_image(struct address_space* space);
+void space_touch(struct address_space* space);
 struct address_space* space_clone(struct address_space* source);
 void space_activate(struct address_space* space);
 void space_retain(struct address_space* space);

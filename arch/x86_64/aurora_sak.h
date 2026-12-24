@@ -20,6 +20,9 @@
 /* A key event (evdev code) with Super held or not: true when it is (part of) the secure attention key. */
 bool aurora_sak_key(unsigned key, bool pressed, bool super_held);
 void aurora_sak_init(struct wl_display* display);   /* watches new clients for the dialog */
+/* fd: a Unix connection. The program that connected still runs in the peer process, and no other process had a way into
+ * it: only then does /proc/PEER describe who is at the other end (ask this after reading /proc). */
+bool aurora_same_program(int fd);
 
 /* ---- services of desktop.c ---- */
 pid_t aurora_host_focus_pid(char* app_id, unsigned size, struct wl_client** client);   /* the focused toplevel's client, 0 when none */
