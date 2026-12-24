@@ -4,6 +4,7 @@
 #include "gpu.h"
 #include "swap.h"
 #include "kdebug.h"   /* watchdog, crash log, debug-kernel checks (stab3) */
+#include "perfprof.h"
 #include "../../kernel/string.h"
 #include "../../kernel/fat32.h"
 #include "../../kernel/vga.h"
@@ -93,6 +94,8 @@ struct task {
     uint32_t persona;                           /* personality(2): ADDR_NO_RANDOMIZE etc.; survives fork and execve */
     const struct clone3_request* clone3;        /* clone3 in progress (pidfd.c): the caller's frame, pidfd, extra flags */
     uint16_t mempolicy, ioprio;                 /* set_mempolicy mode|flags, ioprio_set value (kabi.c); inherited */
+    uint16_t prof_bucket;                       /* perfprof.c (boot option perf.prof): why it last entered the kernel */
+    uint64_t prof_entry;                        /* perfprof.c: when that system call entered (pid 1's slow calls are logged) */
 };
 static void ptrace_resume(struct task* t, int signal);
 static void ptrace_note(const char* what, uint32_t tid, unsigned number);
@@ -624,6 +627,7 @@ static void terminate(void) {
     }
     /* Linux exit_mm: the last thread drops the mappings (shm_nattch, mapped files) while it can still sleep, before any
      * waitpid can see the exit; the page tables go when the zombie is released */
+    current->io_free = false; block_io_barrier();   /* (lead fix, w8) killed inside an I/O-free call: unmapping reaches files */
     if (p->threads == 1 && t->space == space_current()) space_exit_mappings();
     sched_lock(); t->state = ZOMBIE; rq_remove(t); timed_unlink(t); futex_unlink(t); wait_unlink(t); sched_unlock();
     zombies_pending = true;
@@ -780,6 +784,15 @@ static bool preempt_due(void) { sched_lock(); bool due = should_preempt(); sched
 #define FUTEX_SLOW ((int64_t)1 << 62)
 static int64_t task_futex_fast(struct registers* r);
 uint64_t task_next_deadline(void) { return __atomic_load_n(&next_deadline, __ATOMIC_RELAXED); }   /* tick.c: the boot CPU's next timer event */
+uint16_t task_prof_bucket(void) { struct task* t = current; return t ? t->prof_bucket : 515; }   /* perfprof.c: 515 = no task */
+uint64_t tick_bsp_due(void);   /* tick.c: when the boot CPU's polls need their next pass */
+void task_timer_owner(char out[16]) {   /* tick.c (wake-up attribution): the thread whose timer is due first */
+    struct task* best = NULL; sched_lock();
+    for (struct task* t = timed_waiters; t; t = t->tw_next) if (t->deadline && (!best || t->deadline < best->deadline)) best = t;
+    for (unsigned i = 0; i < 16; i++) out[i] = best && i < 15 ? best->comm[i] : 0;
+    if (best && !best->comm[0] && best->process) out[0] = '?';
+    sched_unlock();
+}
 struct registers* trap64(struct registers* r) {
     struct registers* entry = r;
     if (smap_enabled) __asm__ volatile("clac" ::: "cc", "memory");   /* SMAP: a ring-3 AC or an interrupted copy window ends here (iretq restores it) */
@@ -794,6 +807,10 @@ struct registers* trap64(struct registers* r) {
     if ((r->vector == 11 || r->vector == 12 || r->vector == 13) && !USER_MODE(r) && segments_fixup(r)) return r;
     if (r->vector >= 32 && r->vector < 256 && r->vector != 128) { void tick_trap_count(unsigned vector); tick_trap_count((unsigned)r->vector); }   /* /proc/interrupts (tick.c) */
     if (r->vector >= 32 && r->vector < 256 && r->vector != 128) watchdog_tick(r);   /* soft-lockup checks, rate-limited (watchdog.c) */
+    if (__builtin_expect(perfprof_on, 0)) {   /* perfprof.c (boot option perf.prof): timer samples, big-lock accounting */
+        if (current && USER_MODE(r)) { current->prof_bucket = perfprof_bucket(r); current->prof_entry = native_clock_ns(); }
+        perfprof_trap(r, current ? current->comm : NULL, current ? current->pid : 0);
+    }
     if (r->vector == VEC_TLB) { smp_tlb_ipi(); if (USER_MODE(r) && current) segments_user_return(current->space); return r; }
     if (r->vector == VEC_SPURIOUS) return r;
     bool big = false; /* this task holds the big lock while in here */
@@ -828,7 +845,9 @@ struct registers* trap64(struct registers* r) {
         }
     }
     bool took = !kernel_lock_held();
+    uint64_t prof_wait = __builtin_expect(perfprof_on, 0) && took && current && current->process->pid == 1 ? native_clock_ns() : 0;
     if (took) kernel_lock_acquire();
+    if (prof_wait) perfprof_wait("pid1-bkl", (uint16_t)perfprof_bucket(r), native_clock_ns() - prof_wait);   /* pid 1: the big lock's wait */
     big = took;
     if (r->vector == 128 || r->vector == IA32_SYSCALL_VECTOR) kstat.syscalls++; else if (r->vector == 14) { kstat.faults++; if (current && USER_MODE(r)) { current->faults++; current->process->faults++; } } else if (r->vector >= 32) kstat.irqs++;
     if (irq_device_vector((unsigned)r->vector)) {
@@ -865,6 +884,10 @@ leave:
     }
     if (cpu_self()->resched) { cpu_self()->resched = false; if (preempt_due()) task_yield(); }
     WATCHDOG_TOUCH(cpu_self()->index);   /* back to user mode: this CPU made progress (watchdog.c) */
+    if (__builtin_expect(memory_pressure(), 0)) reclaim_wake();   /* an allocation fell below a low watermark: kswapd (no timer) */
+    if (__builtin_expect(perfprof_on, 0) && current->process->pid == 1 && current->prof_entry) {   /* the compositor's slow kernel entries */
+        perfprof_slow(current->prof_bucket, native_clock_ns() - current->prof_entry, current->pid); current->prof_entry = 0;
+    }
     r->flags = (r->flags & ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18))) | 0x202;
     if (big) kernel_lock_release(); /* back to user mode (possibly on another CPU than the one that trapped) */
     serial_drain(); /* console output this syscall queued (its lock spin may acknowledge an LDT shootdown) */
@@ -1479,19 +1502,23 @@ void task_sleep_uninterruptible(void* channel, uint64_t deadline) {
     task_yield();
     sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->deadline = 0; current->uninterruptible = false; sched_unlock();
 }
-void task_kernel_sleep(void* channel, uint64_t deadline) {
+/* pending (or NULL) is checked under sched_lock, which task_wake_channel takes after the waker set it: a wake-up between
+ * the thread's own check and this sleep is never lost (perf3: kswapd and flush-0 sleep without a timeout). */
+void task_kernel_sleep_unless(void* channel, uint64_t deadline, volatile int* pending) {
     if (!current || current->process != &kernel_threads || kernel_lock_held()) panic("kernel thread sleep");
     sched_lock();
+    if (pending && __atomic_load_n(pending, __ATOMIC_SEQ_CST)) { sched_unlock(); return; }
     current->deadline = deadline; current->timed_out = false; timed_link(current);
     current->channel = channel; current->state = WAITING; rq_remove(current); wait_link(current);
     sched_unlock();
     task_yield();
     sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->deadline = 0; sched_unlock();
 }
+void task_kernel_sleep(void* channel, uint64_t deadline) { task_kernel_sleep_unless(channel, deadline, NULL); }
 bool task_kernel_thread(void (*entry)(void), const char* name) {
     struct task* t = allocate(); if (!t) return false;
     ((uint64_t*)t->kernel_rsp)[6] = (uint64_t)kernel_thread_start;
-    t->process = &kernel_threads; t->initial.rip = (uint64_t)entry; strncpy(t->comm, name, 15);
+    t->process = &kernel_threads; t->initial.rip = (uint64_t)entry; strncpy(t->comm, name, 15); t->prof_bucket = 515;   /* perfprof: kernel thread */
     reset_user_fpu(); fpu_save(t->fpu);
     sched_lock(); t->state = RUNNABLE; t->runnable_since = native_clock_ns(); rq_add(t); smp_wake_idle(); sched_unlock();
     return true;
@@ -1952,13 +1979,24 @@ static void idle_poll_adapt(struct cpu* c, uint64_t idle_ns) {
 /* This CPU's scheduler. Runs without the big lock; picks under sched_lock. The BSP's loop also takes
  * the big lock for device polls, write-back and reaping, and returns once no task is left;
  * application processors never return. */
+bool sound_active(void);   /* sound.c */
 static int scheduler(bool bsp) {
     uint32_t cursor = 0; int result = -1;
     struct cpu* c = cpu_self();
+    uint64_t last_pass = 0; bool idle_pass = false;
     for (;;) {
         bool any_runnable = false, no_tasks = false;
         WATCHDOG_TOUCH(c->index);   /* a scheduler pass (watchdog.c) */
-        if (bsp) {
+        /* The device/housekeeping pass takes the big lock: while tasks keep switching on this CPU it runs when one of
+         * its polls is due (tick_bsp_pass), a device flagged work, a zombie waits, or at least once a millisecond (the
+         * busy 1 kHz tick's cadence) - not at every context switch (thousands per second under Chrome) - and always
+         * before the boot CPU halts (the halt's timer comes from that pass's poll deadlines: tick_bsp_pass). */
+        uint64_t passing = bsp ? native_clock_ns() : 0;
+        bool device_pass = bsp && (idle_pass || !(passing - last_pass < 1000000ULL && passing < tick_bsp_due() && !zombies_pending &&
+                                   !native_nic_rx_pending() && !ip_loopback_pending() && !virtio_gpu_busy() && !sound_active() && tasks));
+        idle_pass = false;
+        if (device_pass) {
+            last_pass = passing;
             kernel_lock_acquire();
             if (!tasks && !processes && !native_writeback_active()) { kernel_lock_release(); break; }
             uint64_t pass = native_clock_ns();
@@ -1967,23 +2005,30 @@ static int scheduler(bool bsp) {
             native_io_poll();
             power_poll(); /* ACPI worker, power events, pending system sleep (power.c) */
             native_gc_poll();
+            if (memory_pressure()) reclaim_wake();   /* kernel allocations of interrupt and poll work (kswapd has no timer) */
             static uint64_t last_process_scan;
             bool reap = (zombies_pending || pass - last_process_scan >= 10000000ULL) && !block_io_defer();   /* releases may write */
             if (reap) { zombies_pending = false; last_process_scan = pass; }
             bool released = false;
+            bool reap_more = false;   /* a release budget per pass: the big lock is let go between passes (perf3) */
             if (reap) for (struct task* t = tasks; t;) {
                 struct task* next = t->next;
                 sched_lock(); bool idle_zombie = t->state == ZOMBIE && !t->on_cpu; sched_unlock();
                 if (idle_zombie && (!t->traced_exit || t->allocation)) {
+                    /* Tearing down a large address space (a Chrome renderer) takes milliseconds under the big lock; after
+                     * 2 ms the rest waits for the next pass (zombies_pending makes it come at once) */
+                    if (released && native_clock_ns() - pass > 2000000ULL) { zombies_pending = reap_more = true; break; }
                     space_activate(NULL); /* its space may still be the loaded one */
+                    uint64_t released_at = __builtin_expect(perfprof_on, 0) ? native_clock_ns() : 0;
                     if (!t->traced_exit) { release_resources(t); unlink_task(t); }
                     else release_exit_resources(t); /* only the zombie waits for its tracer to collect it */
+                    if (released_at) perfprof_wait("reap", 515, native_clock_ns() - released_at);   /* (logged over 4 ms) */
                     released = true;
                 }
                 t = next;
             }
             if (released) proc_release_dead_images();
-            if (reap) for (struct process* p = processes; p;) {
+            if (reap && !reap_more) for (struct process* p = processes; p;) {   /* (after every idle zombie task is gone) */
                 struct process* next = p->next;
                 if (!p->threads && !p->parent) {
                     if (p->pid == 1) result = (p->status & 127) ? 128 + (p->status & 127) : p->status >> 8;
@@ -2010,6 +2055,7 @@ static int scheduler(bool bsp) {
         if (!chosen && bsp && no_tasks) { sched_unlock(); break; }
         if (!chosen && bsp && ip_loopback_pending()) { sched_unlock(); continue; } /* deliver queued loopback packets first */
         if (!chosen && !bsp && pm_freezing()) { sched_unlock(); pm_cpu_park(); continue; }
+        if (!chosen && bsp && !device_pass) { sched_unlock(); idle_pass = true; continue; }   /* (perf3) the pass first */
         if (!chosen) {
             /* Halt until there may be work: any interrupt for the BSP (its loop polls devices), a
              * wake-up for application processors. Wakers set wake_pending under sched_lock. */
@@ -2030,6 +2076,8 @@ static int scheduler(bool bsp) {
         segments_switch_in(&chosen->seg, chosen->space, chosen->fs, chosen->gs); /* TLS slots, LDT, selectors, bases */
         fpu_restore(chosen->fpu);
         chosen->run_started = native_clock_ns();
+        if (__builtin_expect(perfprof_on, 0) && chosen->process->pid == 1 && chosen->runnable_since)   /* perfprof.c: run-queue delay */
+            perfprof_late(chosen->run_started - chosen->runnable_since, chosen->pid);
         kstat.switches++; c->switches++;
         switch_context(&scheduler_rsp, chosen->kernel_rsp);
         /* The task that ran here yielded back; its kernel stack is free to run elsewhere. */

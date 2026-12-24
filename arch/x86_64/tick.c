@@ -54,7 +54,11 @@
 #define TICK_ADVANCE_MAX_NS 1000000ULL    /* at most this much early arming for interrupt delivery latency */
 #define TICK_SPIN_EXTRA_NS 100000ULL      /* an early event this close (beyond the advance) is waited out */
 #define TICK_PREDICT_MIN_NS 500000ULL     /* recent idle periods shorter than this: keep the tick (IPI ping-pong) */
-#define TICK_MAX_SLEEP_NS 1000000000ULL   /* safety net: the boot CPU passes its scheduler loop at least once a second */
+/* Safety net: the boot CPU passes its scheduler loop at least this often. Every poll of that loop reports its next
+ * event (tick_bsp_pass, tick_register_poller) and the boot CPU stops its tick only while every other CPU idles (they
+ * kick it when they leave idle), so this is no longer a timer anything relies on: 60 s (was 1 s; perf3, wave 3). The
+ * local APIC one-shot reaches ~68 s at divide 16; the PIT is re-armed in 54.9 ms steps (tick_idle_exit). */
+#define TICK_MAX_SLEEP_NS 60000000000ULL
 #define TICK_POLLERS 16
 
 enum { DEV_NONE, DEV_PIT, DEV_LAPIC, DEV_TSC_DEADLINE };
@@ -82,6 +86,13 @@ static unsigned counted_cpus;
 struct poller { const char* name; uint64_t (*next)(uint64_t now); };
 static struct poller pollers[TICK_POLLERS];
 static unsigned poller_count;
+/* Why the boot CPU armed its idle events (perf3: tests/perf_vm.py reads tick_wake_sources with QMP): 0 a task timer,
+ * 1 work pending, 2 network, 3 sound, 4 USB, 5 write-back/journal/collector, 6 adjtime, 7 power, 8 GPU, 9 the safety
+ * cap, 10.. registered pollers in registration order. */
+#define WAKE_SOURCES (10 + TICK_POLLERS)
+uint64_t tick_wake_sources[WAKE_SOURCES];
+char tick_wake_comm[16][16]; unsigned tick_wake_comm_next;   /* the last task timers' owners (thread names) */
+static unsigned bsp_poll_source;
 
 uint32_t lapic_reg_read(unsigned reg);                 /* smp.c: local APIC registers (xAPIC MMIO or x2APIC MSRs) */
 void lapic_reg_write(unsigned reg, uint32_t value);
@@ -105,6 +116,10 @@ static void say(const char* s) { vga_print(s); }
 static void say_number(uint64_t v) { char t[24]; number64(v, t); vga_print(t); }
 
 bool tick_nohz_enabled(void) { return enabled; }
+uint64_t tick_bsp_due(void) { return __atomic_load_n(&bsp_poll_due, __ATOMIC_RELAXED); }   /* process.c: busy-pass gate */
+bool tick_timer_vector(unsigned v) {   /* perfprof.c: the periodic ticks (samples) */
+    return v == VEC_LAPIC_TIMER || (event_vector >= 0 && v == (unsigned)event_vector) || (device == DEV_PIT && pit_vector >= 0 && v == (unsigned)pit_vector);
+}
 void tick_register_poller(const char* name, uint64_t (*next)(uint64_t now)) {
     if (poller_count < TICK_POLLERS && next) pollers[poller_count++] = (struct poller){name, next};
 }
@@ -298,6 +313,9 @@ uint64_t tick_idle_enter(uint64_t predicted_ns) {
     __atomic_store_n(&bsp_nohz, 1, __ATOMIC_SEQ_CST);
     if (!others_idle()) { __atomic_store_n(&bsp_nohz, 0, __ATOMIC_SEQ_CST); return until_tick; }
     uint64_t delta = due - now; if (delta > TICK_MAX_SLEEP_NS) delta = TICK_MAX_SLEEP_NS;
+    unsigned why = delta == TICK_MAX_SLEEP_NS ? 9 : due == task_next_deadline() ? 0 : bsp_poll_source;
+    tick_wake_sources[why]++;
+    if (!why) { void task_timer_owner(char out[16]); task_timer_owner(tick_wake_comm[tick_wake_comm_next++ % 16]); }   /* which task's timer */
     /* a task's timer (not a housekeeping poll): armed `advance` early, the rest waited out (tick_idle_exit) */
     t->precise = due == task_next_deadline() && device != DEV_PIT && delta == due - now;
     uint64_t lead = t->precise && delta > advance_ns + TICK_STOP_MIN_NS ? advance_ns : 0;
@@ -349,18 +367,18 @@ bool tick_idle_exit(void) {
 bool tick_deep_idle_allowed(void) { return arat || device == DEV_PIT || cpu_self()->index != 0; }   /* APs: no timer duty while idle */
 /* Boot CPU scheduler pass (big lock held), after its polls: when they need the boot CPU again. */
 void tick_bsp_pass(bool work_pending) {
-    uint64_t now = native_clock_ns(), due = work_pending ? now : ~0ULL, at;
-#define TAKE(x) do { at = (x); if (at < due) due = at; } while (0)
-    TAKE(native_network_next_event(now));
-    TAKE(sound_next_event(now));
-    TAKE(usb_next_event(now));
-    TAKE(native_polls_next_event(now));
-    TAKE(timekeeping_next_event());
-    TAKE(power_next_event(now));
-    if (virtio_gpu_busy()) TAKE(now + 1000000ULL);
-    for (unsigned k = 0; k < poller_count; k++) TAKE(pollers[k].next(now));
+    uint64_t now = native_clock_ns(), due = work_pending ? now : ~0ULL, at; unsigned source = 1;
+#define TAKE(x, s) do { at = (x); if (at < due) { due = at; source = (s); } } while (0)
+    TAKE(native_network_next_event(now), 2);
+    TAKE(sound_next_event(now), 3);
+    TAKE(usb_next_event(now), 4);
+    TAKE(native_polls_next_event(now), 5);
+    TAKE(timekeeping_next_event(), 6);
+    TAKE(power_next_event(now), 7);
+    if (virtio_gpu_busy()) TAKE(now + 1000000ULL, 8);
+    for (unsigned k = 0; k < poller_count; k++) TAKE(pollers[k].next(now), 10 + k);
 #undef TAKE
-    bsp_poll_due = due;
+    bsp_poll_due = due; bsp_poll_source = source;
 }
 /* pm.c: an application processor parks for a system sleep (its tick off), or leaves the park. */
 void tick_cpu_park(bool parked) {

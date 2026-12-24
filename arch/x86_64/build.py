@@ -289,14 +289,20 @@ def whpx_security_flags():
         return ''
 
 
+def whpx_irqchip():
+    """WHPX local APIC: 'on' = inside the hypervisor (timer interrupts within ~10 us instead of ~0.6 ms late, because QEMU
+    rounds its timers to host milliseconds; waking another CPU needs no round trip through QEMU: thread hand-over 18 -> 8 us,
+    loopback 45 -> 18 us; Unigine Heaven, Direct3D 11 on DXVK and Venus: 24-39 frames a second -> 64; Chrome cold start
+    5.6 -> 4.0 s). NEXUS_WHPX_APIC=0 goes back to QEMU's own. With 'on' the firmware offers no S3 (desktop_cpu_options): QEMU
+    exits at S3 entry ("WHPX: Unexpected VP exit code 4"), so Sleep is suspend-to-idle there (power.c pm_mem_is_deep)."""
+    return 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
+
+
 def desktop_cpu_options(force_tcg=False, vulkan=False):
     if not force_tcg and whpx_available():
-        # The hypervisor's local APIC instead of QEMU's: timer interrupts arrive within ~10 us instead of ~0.6 ms late
-        # (QEMU rounds its timers to host milliseconds), and waking another CPU is no round trip through QEMU (thread
-        # hand-over 18 -> 8 us, loopback 45 -> 18 us; Unigine Heaven, Direct3D 11 on DXVK and Venus: 24-39 frames a
-        # second -> 64). NEXUS_WHPX_APIC=0 goes back to QEMU's.
-        irqchip = 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
-        return ['-accel', 'whpx,kernel-irqchip=' + irqchip, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
+        irqchip = whpx_irqchip()
+        no_s3 = ['-global', 'ICH9-LPC.disable_s3=1', '-global', 'PIIX4_PM.disable_s3=1'] if irqchip == 'on' else []   # see whpx_irqchip
+        return ['-accel', 'whpx,kernel-irqchip=' + irqchip, *no_s3, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
     return ['-cpu', 'max']
 
 
@@ -655,7 +661,7 @@ def build(debug=False):
     for source in ('storage_alloc', 'scsi', 'usbstorage', 'blkdev_node', 'mount', 'fatfs', 'fsprobe', 'console_prompt', 'osinstall', 'loop', 'iso9660', 'exfat', 'fuse', 'keyring', 'aes', 'sha256', 'argon2', 'luks', 'cryptroot', 'crypttab', 'keymaps', 'lvm_boot', 'md', 'dm'):  # storage: SCSI disks over USB Bulk-Only/UAS
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(nasm, '-f', 'elf64', HERE / 'aes_ni.asm', '-o', OUT / 'aes_ni.o'); drivers.append(OUT / 'aes_ni.o')  # dm-crypt AES-NI
-    for source in ('swap', 'reclaim', 'blockio'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL
+    for source in ('swap', 'reclaim', 'blockio', 'perfprof'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL; perf.prof profiler
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'netlink.c', '-o', OUT / 'netlink.o')  # AF_NETLINK, SIOCGIF* ioctls, /proc/net (Wine nsiproxy)
     drivers.append(OUT / 'netlink.o')

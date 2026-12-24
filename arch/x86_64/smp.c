@@ -6,6 +6,7 @@
 #include "apic.h"
 #include "boot_info.h"
 #include "kdebug.h"   /* lockdep hooks (debug build), lock-spin watchdog (stab3) */
+#include "perfprof.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -50,6 +51,7 @@ static volatile int lock_urgent = -1;   /* a CPU resuming the block I/O owner (b
 bool kernel_lock_held(void) { return lock_owner == (int)cpu_self()->index; }
 void kernel_lock_acquire(void) {
     int me = (int)cpu_self()->index, free = -1;
+    uint64_t prof_started = __builtin_expect(perfprof_on, 0) ? native_clock_ns() : 0;   /* perfprof.c */
     bool urgent = block_io_owner_self();   /* its disk wait ended: syscall-heavy CPUs must not starve it */
     if (urgent) __atomic_store_n(&lock_urgent, me, __ATOMIC_RELAXED);
     uint64_t since = 0; unsigned spins = 0;   /* watchdog.c: a holder that never lets go is reported */
@@ -64,11 +66,13 @@ void kernel_lock_acquire(void) {
     }
     if (urgent || __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED) == me) __atomic_store_n(&lock_urgent, -1, __ATOMIC_RELAXED);
     LOCKDEP_ACQUIRE(&lock_owner, LD_BKL);
+    if (__builtin_expect(perfprof_on, 0)) perfprof_lock_acquired(prof_started, (uint64_t)__builtin_return_address(0));
     task_context_reload(); /* kernel globals now describe this CPU's task */
     space_lock_task();     /* and its address space may be changed by this CPU only */
 }
 void kernel_lock_release(void) {
     if (lock_owner != (int)cpu_self()->index) panic("kernel lock released by a non-owner");
+    if (__builtin_expect(perfprof_on, 0)) perfprof_lock_released();
     block_io_unlocking();   /* outside a disk wait: the task's block I/O sequence is over (blockio.c) */
     space_unlock_held();
     LOCKDEP_RELEASE(&lock_owner, LD_BKL);

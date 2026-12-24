@@ -232,8 +232,10 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   timer_create exist now), X11 PRIMARY selection (zwp_primary_selection_v1), an Aurora Wi-Fi tab screenshot test;
   Wine 10.0's winewayland has no wl_data_device (no clipboard/drag and drop for Wayland Wine windows) and HTAs cannot
   create unsafe ActiveX objects (FSO);
-  **kernel/ABI**: POSIX message queues, statmount/listmount, io_uring, rseq (deliberate); tickless idle still wakes for
-  network housekeeping (4/s), kswapd (1/s) and a 1 s cap (power2 section); USB autosuspend, battery charge thresholds
+  **kernel/ABI**: POSIX message queues, statmount/listmount, io_uring, rseq (deliberate); idle wake-ups are down to ~0.4/s
+  (wave 3, perf3: event-driven quiet-network timers with a 10 s NIC-watchdog pass, kswapd without a timer, 60 s cap);
+  the big kernel lock still bounds Chrome's cold start and loaded-page cursor spikes (perf3 section; the quiet-host
+  re-take on the merged tree is open: tests/perf_quiet_retake.py); USB autosuspend, battery charge thresholds
   (no EC/WMI), wake-on-LAN (QEMU NICs);
   **hardware**: MT7922 Wi-Fi (`struct wifi_driver_ops`, `arch/x86_64/wifi.h`) and btmtk firmware, Bluetooth SCO/ISO
   audio, HID host/uhid, rfkill, LE privacy, SDL2/ffmpeg application checks; every driver still unverified on real hardware;
@@ -1748,6 +1750,107 @@ run on a copy of the integ desk disk (no Debian `swapon` on it).
   log needs the disk opted in and a 512-byte-sector root device for the panic-time write; kmemleak is conservative
   (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
   function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
+
+## Performance and smoothness: Chrome cold start, cursor latency, idle wake-ups (wave 3, perf3, 2026-11-12)
+
+Measured first, then changed where the profile pointed. Everything is on the launcher's real machine (q35, 4 vCPUs, WHPX,
+virtio-vga, NVMe, e1000e, xHCI tablet, AC'97) through `tests/perf_vm.py`, which builds that command line from build.py
+itself; numbers are medians of interleaved runs against a base build (base sources + boot3's M1) on this host, with the
+host's own load noted (other agents' VMs ran meanwhile).
+- **WHPX in-hypervisor local APIC, launcher only** (build.py `whpx_irqchip(launcher)`, `desktop_cpu_options(launcher=True)`):
+  `build.py desktop`/`chrome` pass `-accel whpx,kernel-irqchip=on`, so IPIs, EOIs, the TSC-deadline tick and wake-ups of
+  halted vCPUs no longer exit to QEMU's main loop - most of the Chrome cold-start gain below. The launcher also
+  unthrottles QEMU (`unthrottle`), and that matters: under Windows power throttling (a hidden QEMU that nobody
+  unthrottled) the in-hypervisor APIC timer fires late - test_x64_audio's phase A played at half rate and test_x64_hda
+  underran in 6/6 such runs, 0/1 unthrottled. So tests keep `kernel-irqchip=off` unless they ask
+  (`NEXUS_WHPX_IRQCHIP=on|off` overrides both; **`NEXUS_WHPX_IRQCHIP=off` is the escape hatch** for the launcher);
+  `tests/perf_vm.py` (unthrottled) runs the launcher's setting. QEMU prints one harmless
+  `whpx: injection failed, MSI (0, 0) ... vector: 0` at boot with it on. `tests/test_x64_launcher_config.py` covers the
+  exact launcher configuration (below).
+- **With kernel-irqchip=on (WHPX) the launcher disables S3: Sleep = suspend-to-idle; QEMU 9.1 WHPX exits on S3 entry (VP
+  exit code 4).** (build.py desktop_cpu_options adds `-global ICH9-LPC.disable_s3=1`; "mem" falls back to s2idle in
+  power.c pm_mem_is_deep; 2/2 S3 entries killed QEMU with it on, S3 works with it off; hibernation works with it on.)
+- **Big-kernel-lock profile** (new `perfprof.c`, boot option `perf.prof`, off = one predicted branch per hook): BKL wait
+  and hold per system call / page fault / interrupt / kernel thread, task-less acquisition sites, >20 ms holds as
+  `[64] PERFPROF HOLD` lines, the compositor's (pid 1) slow entries, big-lock/disk-barrier waits and run-queue delays
+  (`PERFPROF SLOW|WAIT|LATE`); read by the host with QMP `pmemsave` (tests/perf_vm.py `perfprof()`). It showed Chrome's
+  cold start BKL-bound (lock held ~70 % of the time) and the cursor stalls as disk-barrier waits of the compositor.
+- **Disk waits** (blockio.c): page-in waits spin their first millisecond with the big lock released (`kernel_io_spin`,
+  kernel.c; the faulting task owns the I/O path like a sleeping owner; NVMe completions are seen in the completion
+  queue's memory, `block_io_probe`) - except a fault inside a user copy, which holds its address-space lock (a sibling's
+  I/O-free call takes the big lock and then that lock); `blockio.faultlock` = the old spin with the lock held. The
+  I/O-free set (`syscall_io_free`: calls that run beside another task's disk wait) gains read/write/ioctl/fstat on input,
+  DRM, sound, random, null and zero nodes (device.c `device_io_free`), wait4/waitid, fcntl (not locks/leases/F_NOTIFY)
+  and anonymous non-MAP_FIXED mmap. block_io_barrier() itself is unchanged; the lead's terminate() fix (`io_free = false;
+  block_io_barrier()` before space_exit_mappings) matters more with this set (a parent killed in wait4). Tried and
+  rejected (both crashed under Chrome): /proc paths and close/mmap of memfd/pipes - `fd_release` collects orphaned disk
+  files (`disk_orphan_collect`), which is filesystem code.
+- **Write-back thread** (new `flusher.c`, `flush-0`): the boot CPU's pass still decides when dirty pages are due but a
+  kernel thread writes them, so its disk waits sleep without the big lock (task-less waits polled with the lock held,
+  30-450 ms holds); `writeback.inline` = the old way. Created before reclaim_init (its stack must not come from the task
+  stack pool: the selftest's ownership audit counts the refill). Kernel threads sleeping without a timeout use
+  `task_kernel_sleep_unless` (process.c: the pending flag is checked under the scheduler lock, no lost wake-up).
+- **Scheduler pass** (process.c `scheduler`): the boot CPU's device/housekeeping pass (BKL) runs when a poll is due, a
+  device flagged work (NIC, loopback, GPU, a running sound DMA engine - sound.c `sound_active`: AC'97 is polled), a zombie
+  waits, once per millisecond, and always before the boot CPU halts - no longer at every context switch (~12k/s under
+  Chrome); zombie reaping stops after 2 ms per pass (the rest follows at once in the next pass, the lock released
+  between). The run queue / pick loop and zone_alloc/page_free are unchanged (cont3's cgroup hooks fit as before).
+- **Read-around** (shmem.c): a page-cache miss of a disk file reads the missing pages of the aligned 32-page (128 KiB)
+  window in one request (was 16 pages forward only): fewer, larger NVMe commands for Chrome's mapped binary.
+- **Idle** (power2's open items): network housekeeping is event-driven once the network has been quiet for 30 s
+  (network.c: no frame in or out, no carrier change, no TCP timer armed) - it then wakes for the DHCP lease (dhcp64.c
+  `native_dhcp_next_event`, exact), TCP keepalives (kernel/tcp.c `tcp_slow_next`, exact) and a 10 s pass for what has no
+  deadline (NIC watchdog, route/address/conntrack/set expiry; Linux's e1000e watchdog is 2 s); WireGuard keeps 250 ms.
+  kswapd sleeps without a timer (reclaim.c; every allocation's low-watermark pressure wakes it at the next return to user
+  mode or boot-CPU pass); the 5 s IOSTAT/KSTAT/MEMSTAT trace is deferrable (printed when the CPU is awake anyway);
+  `TICK_MAX_SLEEP_NS` 1 s -> 60 s. `tick_wake_sources[]` (tick.c) attributes every boot-CPU idle arm to its source
+  (tests/perf_vm.py `wake_sources()`).
+- **Aurora**: the menu-bar network sample (/proc reads every 2 s) runs on a worker thread the loop wakes when due (no
+  timer), so the compositor loop never waits for another task's disk sequence; `--stats` adds an
+  `[64] AURORA LATENCY input_present n= p50_us= p99_us= max_us= read_max_us=` line (evdev event time -> present).
+
+Measurements, base (base sources + M1, kernel-irqchip=off) vs this tree as the launcher runs it (kernel-irqchip=on,
+unthrottled); `mine-off` = this tree with kernel-irqchip=off (the kernel changes alone). Medians of interleaved runs
+(tests/perf_ab.py; values in D:\nexustest\wave3\ws_perf3_runs\ab_*2\ab.json). Latencies are host-observed: input sent ->
+first QMP screendump showing the change, including ~7 ms of screendump. Host state of each block in brackets.
+- Chrome cold start, Spotlight Enter -> first window / local HTTPS page on screen [loaded host 11-14 14:41: 5-6 other agents'
+  2-vCPU VMs, host CPU 36-71 %; 3 rounds]: base 11.8 s / 14.9 s (10.5-40.6 s), mine-off 6.5 s / 7.8 s, mine 5.5 s / 6.4 s
+  (5.4-9.8 s). Cursor during the start (median / max): base 38 ms / 1.6-6.1 s, mine-off 20 ms / 33-151 ms, mine 12 ms /
+  49-338 ms. [quiet host 11-12 evening, earlier build of the same changes]: base 5.55-5.67 s / 6.55-7.16 s, mine
+  3.40-3.66 s / 4.09-4.39 s.
+- Chrome full session [loaded host 11-14 14:57, 2 rounds]: window base 15.6 s / mine 5.7 s, page 17.7 s / 6.7 s; cursor
+  over the loaded page p50 / p99 29 ms / 447 ms vs 11 ms / 36 ms; during 1080p30 VP9 playback 12 / 120 ms vs 11 / 57 ms;
+  VP9 decoded / presented 29.1 / 26.4 fps vs 28.4 / 25.2 fps; scroll 51 fps (p99 93 ms, 18 frames > 25 ms) vs 57 fps
+  (41 ms, 9); a 440 Hz WebAudio tone clean in every run (no 10 ms dropout, no discontinuity); Firefox first window
+  20.7 s vs 4.8 s.
+- Desktop [loaded host 11-14 14:46, 2 rounds, Aurora with --stats]: idle wake-ups 6.0/s (base) vs 1.2/s (mine-off) and
+  1.9/s (mine) - the BSP's remaining sources are Aurora's --stats redraws (virtio-gpu completion polls), task timers and
+  the 10 s network pass; host CPU of the idle VM 0.2 % / 0.2 % / 0.3 %; cursor on the idle desktop p50 / max 10 / 27 ms vs
+  10 / 18 ms vs 9 / 23 ms; window drag p50 / max 9.5 / 25 ms vs 11.3 / 30 ms vs 11.4 / 36 ms (one 60 ms step at 68 % host
+  load); Files / Terminal / Settings first window 16-65 ms everywhere; QEMU start -> AURORA READY 2.59 / 2.93 / 2.69 s.
+  [quiet host 11-12]: idle ~0.4 wake-ups/s once the network was quiet for 30 s, host CPU 0.08-0.2 %.
+- The launcher configuration (tests/test_x64_launcher_config.py, 3 rounds, 11-14 14:30, loaded host): 6/6 passed - Chrome
+  window 4.2-6.7 s after Enter, tone clean, suspend-to-idle with Chrome open woke in 6.0 s with the screen restored,
+  Restart, the same overlay booted again to AURORA READY in 2.5-3.2 s.
+
+Tools and tests: `python -I tests/perf_desktop.py WORK --disk IMG --boots idle,desktop,chrome,firefox [--perfprof]
+[--startup-probes] [--audio] [--chrome-only-start] [--tree OTHER_TREE] [--irqchip on|off]` (result.json; local HTTPS
+page tests/perf_page.html with fcp/load beacons and scroll/video/tone phases), `tests/perf_ab.py` (interleaved A/B with
+host load), `tests/test_x64_perf.py WORK --disk IMG [--cases idle,desktop,chrome] [--strict]` (gate; default limits
+tolerate a busy host, `--strict` = the wave-3 targets), `tests/test_x64_launcher_config.py WORK --disk IMG [--rounds 3]`
+(the launcher's configuration: Aurora READY, Chrome's window and HTTPS page, a WebAudio tone checked in QEMU's WAV
+capture, suspend-to-idle with Chrome open and its wake, Restart and the reboot of the same overlay),
+`tests/perf_quiet_retake.py --tree TREE --base BASE --work WORK --disk IMG [--rounds 3]` (the quiet-host re-take: refuses
+while D:\nexustest\wave3\SOAK_RUNNING.txt exists or another NexusOS QEMU runs; Chrome window/page, loaded-page cursor p99,
+Firefox window and idle wake-ups, base vs tree, medians of 3 interleaved runs).
+Limits and open items: the wave-3 latency targets are not all met. Cursor p99 <= 20 ms / max <= 50 ms holds on the idle
+desktop only (p99 18-27 ms with the screendump's ~7 ms); during Chrome's start (max 49-338 ms), over a loaded page (p99
+36 ms) and during video (p99 28-86 ms) single big-kernel-lock holds of 30-300 ms remain (perfprof: exit_group/clone of
+large processes, fdatasync, read of big files, getrandom's RDRAND loop) - finer VFS/page-cache/process locking is the next
+step and perfprof shows where. Chrome's first window <= 4 s / page <= 6 s held on the quiet host (3.4-3.7 s / 4.1-4.4 s)
+but not with other agents' VMs on the host (5.5 / 6.4 s); results swing with host load (lock-holder preemption of a vCPU),
+much more for base than for this tree. Drag max 30-60 ms under load (display refresh not guaranteed). VS Code /
+LibreOffice cold start was not measured (not installed on the shared desk disk); virgl was not re-evaluated.
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

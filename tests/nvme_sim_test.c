@@ -220,6 +220,8 @@ void block_wait(unsigned line) {
     else if (!line) s.irq_pending = false;
 }
 uint64_t block_ticks(void) { return clock_ns; }
+static unsigned probe_set, probe_cleared;   /* the unlocked page-in spin's completion probe (blockio.c) */
+void block_io_probe(bool (*probe)(void*), void* argument) { if (probe) { probe_set++; (void)probe(argument); } else probe_cleared++; }
 static bool direct = true; static uint8_t* bounce;
 bool block_dma_direct(const void* buffer, uint64_t bytes, uint64_t limit) { (void)buffer; (void)bytes; (void)limit; return direct; }
 uint8_t* block_bounce(uint64_t* bytes) { *bytes = 256 * 1024; return bounce; }
@@ -319,6 +321,7 @@ int main(void) {
     reset_world(512, 0, 0); s.lbaf_metadata = 8;
     nvme_probe_all(); assert(registered_count == 0 && logged("namespace format unsupported") && logged("no usable namespaces"));
     puts("apst=keep, never-ready controller, metadata namespace passed");
+    assert(probe_set && probe_set == probe_cleared);   /* every completion wait armed the memory probe and cleared it */
     puts("NVME SIMULATOR TESTS PASSED");
     return 0;
 }

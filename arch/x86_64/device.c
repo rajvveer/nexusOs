@@ -21,12 +21,17 @@ static bool sound_device(unsigned device) { return device == SOUND_CONTROL || de
 static unsigned sound_node(unsigned device) { return device == SOUND_CAPTURE ? 2 : device - SOUND_CONTROL; }   /* sound.c: 0 control, 1 playback, 2 capture */
 static bool binder_node(unsigned device) { return device >= BINDER && device <= VNDBINDER; }
 static bool drm_device(unsigned device) { return device >= DRI_CARD && device <= SYNC_FILE; }
-/* blockio.c: reads and writes of these never reach a filesystem or a disk, so they need not wait for one. */
-bool device_io_free(unsigned device) { return input_device(device) || device == DRI_CARD; }
-/* DIRTYFB, PAGE_FLIP and the cursor: a compositor shows its frame whatever the disk does. */
+/* blockio.c (syscall_io_free via kernel.c fd_io_free): reads and writes of these never reach a filesystem, the page cache
+ * or a block device, so they need not wait for one: the compositor's input and display and the sound engine keep running
+ * while another task owns the disk path. */
+bool device_io_free(unsigned device) {
+    return input_device(device) || sound_device(device) || random_device(device) || device == DRI_CARD || device == NULL_DEVICE || device == ZERO_DEVICE;
+}
+/* Of the display's ioctls DIRTYFB, PAGE_FLIP and the cursor: a compositor shows its frame whatever the disk does. */
 bool device_ioctl_io_free(unsigned device, uint32_t command) {
     uint32_t nr = command & 0xFF;
-    return device == DRI_CARD && (command >> 8 & 0xFF) == 'd' && (nr == 0xB1 || nr == 0xB0 || nr == 0xA3 || nr == 0xBB);
+    if (device != DRI_CARD) return device_io_free(device);
+    return (command >> 8 & 0xFF) == 'd' && (nr == 0xB1 || nr == 0xB0 || nr == 0xA3 || nr == 0xBB);
 }
 int device_index(unsigned node) { return DRI_CARD + (int)node; }
 int device_node(unsigned device) { return drm_device(device) ? (int)(device - DRI_CARD) : -1; }

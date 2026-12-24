@@ -12,6 +12,7 @@
 #include "swap.h"
 #include "random.h"   /* kernel CRNG (random.c) */
 #include "kdebug.h"   /* watchdog, crash log, debug-kernel hooks */
+#include "perfprof.h"
 
 #define PAGE 4096ULL
 #define PRESENT 1ULL
@@ -1475,12 +1476,19 @@ void* fd_object(struct open_file* f, const struct object_operations* operations)
 uint64_t fd_status_flags(struct open_file* f) { return f->flags; }
 struct event_poll* fd_epoll(struct open_file* f) { return f && f->kind == FD_EPOLL ? f->poll : NULL; }
 /* blockio.c syscall_io_free: descriptions whose read/write never reach a filesystem or a disk. */
+bool device_io_free(unsigned device);   /* device.c: input, DRM, sound, random, null, zero */
 bool fd_io_free(uint64_t fd) {
     struct open_file* f = fd_lookup(fd);
     if (!f) return false;
     if (f->kind == FD_DEVICE) return device_io_free(f->device);
     if (f->kind == FD_OBJECT) return posix_timer_operations(f->ops) || pty_operations(f->ops);
     return f->kind == FD_CONSOLE || f->kind == FD_PIPE || f->kind == FD_SOCKET || f->kind == FD_INET || f->kind == FD_COUNTER || f->kind == FD_EPOLL;
+}
+/* fstat on an I/O-free device node. (procfs is not I/O-free: /proc/N/maps, status and the magic links reach file
+ * metadata, and a non-owner entered FAT code while another task slept in a disk wait.) */
+bool fd_read_io_free(uint64_t fd) {
+    struct open_file* f = fd_lookup(fd);
+    return f && f->kind == FD_DEVICE && device_io_free(f->device);
 }
 bool fd_ioctl_io_free(uint64_t fd, uint32_t command) {
     struct open_file* f = fd_lookup(fd); return f && f->kind == FD_DEVICE && device_ioctl_io_free(f->device, command);
@@ -3326,6 +3334,21 @@ void kernel_io_sleep(void* channel, uint64_t deadline) {
     space_activate(space); fd_table_activate(files); signals_activate(signals); credentials_activate(credentials); filesystem_activate(fs);
     strcpy(executable_path, path);
 }
+/* blockio.c: a short page-in wait spins on this CPU (no switch, no wake-up latency) but without the big lock, until
+ * *counter changes (a storage interrupt) or `until`; the same state rules as kernel_io_sleep. */
+void kernel_io_spin(const volatile uint64_t* counter, uint64_t until, bool (*probe)(void*), void* argument) {
+    struct address_space* space = active_space; struct descriptor_table* files = active_descriptors;
+    struct signal_state* signals = signals_current(); struct credentials* credentials = credentials_current();
+    struct filesystem_state* fs = active_filesystem; char path[FAT32_PATH_MAX];
+    strcpy(path, executable_path);
+    uint64_t seen = __atomic_load_n(counter, __ATOMIC_ACQUIRE);
+    kernel_lock_release();
+    while (__atomic_load_n(counter, __ATOMIC_ACQUIRE) == seen && native_clock_ns() < until && !(probe && probe(argument)))
+        __asm__ volatile("sti; pause; cli" ::: "memory");
+    kernel_lock_acquire();
+    space_activate(space); fd_table_activate(files); signals_activate(signals); credentials_activate(credentials); filesystem_activate(fs);
+    strcpy(executable_path, path);
+}
 unsigned user_termination_signal;
 static int native_exec(struct registers* r, bool at);
 struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; const char* name; struct memory_file* orphan; };
@@ -3530,7 +3553,11 @@ struct registers* native_dispatch(struct registers* r) {
     }
     uint64_t wide[6]; uint16_t narrowed = kabi_narrow(r, wide);   /* int arguments ignore their upper halves (kabi.c) */
     bool io_free = syscall_io_free(r); task_set_io_free(io_free);   /* blockio.c: such calls run beside a sleeping disk wait */
-    if (!io_free && block_io_blocked()) block_io_barrier();
+    if (!io_free && block_io_blocked()) {
+        uint64_t waited = perfprof_on && task_pid() == 1 ? native_clock_ns() : 0;
+        block_io_barrier();
+        if (waited) perfprof_wait("pid1-barrier", (uint16_t)r->rax, native_clock_ns() - waited);   /* perfprof.c: pid 1 */
+    }
     int64_t landlocked = landlock_users ? landlock_check(r) : 0;   /* landlock.c: the caller's domain allows it */
     if (landlocked) r->rax = (uint64_t)landlocked;
     else switch (r->rax) {
@@ -4497,15 +4524,15 @@ void native_io_poll(void) {
     previous = s; kprev = kstat;
     reclaim_trace();   /* [64] MEMSTAT: free memory, swap, OOM kills, disk-wait sleeps (reclaim.c) */
 }
-/* tick.c (tickless idle): when the boot CPU's write-back, journal commit, descriptor collection and trace polls need it
+/* tick.c (tickless idle): when the boot CPU's write-back, journal commit and descriptor collection polls need it
  * next: dirty file pages every 20 ms (native_writeback_poll's idle pass), ext4's 5 s commit / 30 s checkpoint, the
- * 100 ms collector, the 5 s IOSTAT/MEMSTAT trace. */
+ * 100 ms collector. The 5 s IOSTAT/KSTAT/MEMSTAT trace is deferrable (Linux's deferrable timers): it is written when
+ * the boot CPU passes anyway, never by waking an idle machine. */
 uint64_t native_polls_next_event(uint64_t now) {
     if (native_writeback_active()) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
     uint64_t due = disk_commit_next_event(now);
     if (memory_file_dirty_files() && now + 20000000ULL < due) due = now + 20000000ULL;
     if ((gc_pending || prune_pending) && now + 100000000ULL < due) due = now + 100000000ULL;
-    if (trace_processes && now + 5000000000ULL < due) due = now + 5000000000ULL;
     return due;
 }
 static void cpuid2(uint32_t leaf, uint32_t sub, uint32_t* a, uint32_t* b, uint32_t* c, uint32_t* d) {
@@ -4564,6 +4591,7 @@ void kernel64_main(void) {
     flush_init();     /* the write-back thread (permanent: before the stack pool and the baselines below) */
     watchdog_init();  /* soft-lockup / hung-task watchdog, watchdogd (watchdog.c); a permanent thread: before the stack pool */
     reclaim_init();   /* watermarks, kswapd (permanent: before the baselines below) */
+    { void perfprof_init(void); perfprof_init(); }   /* boot option perf.prof: sampling profiler table (perfprof.c) */
     vdso_init();
     { /* ~4 MiB set-associative metadata cache (directory/FAT sectors) */
         uint64_t bytes = 1024ULL * 4112, cache = arena_alloc(bytes); if (cache) fat32_set_volume_cache((void*)cache, bytes);
