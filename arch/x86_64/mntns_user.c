@@ -356,7 +356,24 @@ static void binds_and_hostile(void) {
     CHECK(mount("tmpfs", "/tmp/nonexist", "tmpfs", 0, NULL) == -1 && errno == ENOENT);
     CHECK(mount("tmpfs", "/tmp/h1", "tmpfs", 0, (const char*)1) == -1 && errno == EFAULT);
     CHECK(syscall(SYS_pivot_root, (const char*)1, "/") == -1 && errno == EFAULT);
-    unlink("/tmp/hf"); rmdir("/tmp/h1"); rmdir("/tmp/h2");
+    int file = open("/tmp/hf", O_RDONLY | O_CLOEXEC); char magic[64]; snprintf(magic, sizeof magic, "/proc/self/fd/%d", file); CHECK(file >= 0);
+    int link = open(magic, O_PATH | O_NOFOLLOW | O_CLOEXEC); snprintf(magic, sizeof magic, "/proc/self/fd/%d", link); CHECK(link >= 0);
+    CHECK(mount("/tmp/hf", magic, NULL, MS_BIND, NULL) == -1 && errno == ENOENT);   /* the link itself, not what it leads to */
+    close(link); close(file);
+    pid_t child = fork(); REQUIRE(child >= 0);
+    if (!child) {   /* pivot_root(2)'s errors */
+        CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 && mkdir("/tmp/h1/old", 0755) == 0, 2);
+        CHILD(pivot("/tmp/h1", "/tmp/h1/old") == -1 && errno == EBUSY, 3);           /* no mount: on the root filesystem */
+        CHILD(mount("tmpfs", "/tmp/h2", "tmpfs", 0, NULL) == 0 && pivot("/tmp/h2", "/tmp/h1") == -1 && errno == EBUSY, 4);
+        CHILD(mount("tmpfs", "/tmp/h1", "tmpfs", 0, NULL) == 0 && pivot("/tmp/h2", "/tmp/h1") == -1 && errno == EINVAL, 5);   /* put_old not below new_root */
+        CHILD(pivot("/tmp/h2", "/tmp/hf") == -1 && errno == ENOTDIR && mkdir("/tmp/h2/old", 0755) == 0, 6);
+        CHILD(mount(NULL, "/tmp/h2", NULL, MS_SHARED, NULL) == 0 && pivot("/tmp/h2", "/tmp/h2/old") == -1 && errno == EINVAL, 7);
+        CHILD(mount(NULL, "/tmp/h2", NULL, MS_PRIVATE, NULL) == 0 && pivot("/tmp/h2", "/tmp/h2/old") == 0, 8);
+        _exit(0);
+    }
+    int code = wait_child(child); if (code) printf("[64] MNTNS pivot_root errors child exit %d\n", code);
+    CHECK(code == 0);
+    rmdir("/tmp/h1/old"); unlink("/tmp/hf"); rmdir("/tmp/h1"); rmdir("/tmp/h2");
     puts("[64] MNTNS PASS: binds outlive their source, propagation flags in mountinfo, unbindable, hostile arguments"); fflush(stdout);
 }
 
