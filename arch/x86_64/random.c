@@ -444,10 +444,13 @@ void random_init_early(void) {
     if (!kat) panic("random: BLAKE2s/ChaCha20/CRNG known-answer self-test failed");
     if (trust_cpu) credit_init_bits(arch_bits, SRC_CPU);
 }
-void random_add_bootloader(const void* data, unsigned length) {
+void random_add_bootloader(const void* data, unsigned length, uint32_t sources) {
     if (!data || !length) return;
     mix_pool_bytes(data, length);
-    if (trust_bootloader) credit_init_bits(length * 8, SRC_BOOT);
+    /* credit only what the loader really had (boot_info rng_seed_flags): the firmware RNG with trust_bootloader; a seed
+     * from RDSEED/RDRAND alone is the CPU's RNG, so random.trust_cpu=off must hold for it too; TSC jitter is no credit */
+    bool firmware = sources & NEXUS_KASLR_EFI_RNG, cpu = sources & (NEXUS_KASLR_RDSEED | NEXUS_KASLR_RDRAND);
+    if (trust_bootloader && !(sources & NEXUS_KASLR_WEAK) && (firmware || (cpu && trust_cpu))) credit_init_bits(length * 8, SRC_BOOT);
 }
 void random_add_device(const void* data, unsigned length) { if (data && length) mix_pool_bytes(data, length); }
 void random_init(void) {

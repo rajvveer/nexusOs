@@ -13,7 +13,9 @@ Cases:
   bios_corrupt  the floppy with one payload byte changed: the stub refuses it ("[zboot] cannot start the kernel"), exit 39
   bios_short    stage 2 told to load fewer sectors than kernel.bin has: the stub refuses the truncated image
   uefi_corrupt  the same changed kernel.bin on an ESP: BOOTX64.EFI refuses it before ExitBootServices
-  flat_v1       the flat image (header version 1, out/kernel-flat.bin) still boots on both paths
+  flat_v1       the flat image (header version 1, out/kernel-flat.bin) still boots on both paths (BIOS: from the floppy
+                while it fits, else from a GPT disk - usbboot.asm + stage 2 over INT 13h LBA - as the merged kernel is
+                too large for a flat floppy since wave 3)
   headroom      the kernel re-linked with +1.5 MiB of code (a copy of its own .text, compresses like code) in .rodata:
                 text/rodata end above 4 MiB, image + BSS above 6 MiB (both limits before wave 3) -> BIOS floppy + UEFI boot
   headroom_max  as headroom, plus BSS up to 16 KiB below the 8 MiB limit -> BIOS floppy + UEFI boot
@@ -78,7 +80,7 @@ def esp(kernel, path):
     return path
 
 
-def qemu(tag, *, image=None, esp_image=None, expect=33, timeout=240, whpx=False, memory=256, until=None):
+def qemu(tag, *, image=None, esp_image=None, disk=None, expect=33, timeout=240, whpx=False, memory=256, until=None):
     """Boot and wait for QEMU's exit status `expect`, or (until=(marker, count)) for the marker's count-th serial line."""
     serial = WORK / (tag + '.log'); serial.unlink(missing_ok=True)
     command = [str(QEMU), *(['-accel', 'whpx,kernel-irqchip=off', '-cpu', 'qemu64,+rdrand'] if whpx else ['-cpu', 'max']),
@@ -87,6 +89,8 @@ def qemu(tag, *, image=None, esp_image=None, expect=33, timeout=240, whpx=False,
     if esp_image:
         command += ['-machine', 'q35', '-bios', str(build.ovmf_unified()), '-drive', f'if=none,id=esp,format=raw,snapshot=on,file={esp_image}',
                     '-device', 'ide-hd,drive=esp,bus=ide.2,bootindex=0']
+    elif disk:   # a GPT disk (build.py usb-image) on the BIOS: usbboot.asm, stage 2 from the BIOS boot partition
+        command += ['-drive', f'file={disk},format=raw,if=ide,snapshot=on', '-boot', 'c']
     else:
         command += ['-drive', f'file={image},format=raw,if=floppy,readonly=on', '-boot', 'a']
     start = time.monotonic()
@@ -241,8 +245,20 @@ def _():
 
 @case('flat_v1')
 def _():
-    image = floppy(flat, WORK / 'flat.img')
-    selftests_passed(qemu('flat_v1_bios', image=image)); image.unlink()
+    if len(flat) <= build.KERNEL_MAX:
+        image = floppy(flat, WORK / 'flat.img')
+        selftests_passed(qemu('flat_v1_bios', image=image)); image.unlink()
+    else:   # wave 3: the flat image outgrew the floppy; the GPT disk's BIOS boot partition (8 MiB) carries it
+        usbimage = module('zb_usbimage', HERE / 'usbimage.py')
+        source = WORK / 'flat-kernel.bin'; source.write_bytes(flat); disk = WORK / 'flat-gpt.img'
+        stage2 = bytearray((OUT / 'boot2.bin').read_bytes())   # kernel_sectors (0x7F4): the flat image's count, not the floppy default
+        struct.pack_into('<H', stage2, 0x7F4, (len(flat) + 511) // 512); (WORK / 'flat-boot2.bin').write_bytes(bytes(stage2))
+        usbimage.build_image(disk, None, OUT / 'apps64.img', kernel=source, stage2=WORK / 'flat-boot2.bin')
+        source.unlink(); (WORK / 'flat-boot2.bin').unlink()
+        log = qemu('flat_v1_bios_disk', disk=disk, timeout=900)
+        assert '[64] ALL TESTS PASSED' in log and 'KERNEL_FAULT' not in log and '[64] FAIL:' not in log, log[-4000:]
+        assert 'BOOT source=BIOS' in log and '[zboot] kernel unpacked' not in log, log[-3000:]   # stage 2 ran the v1 image itself
+        disk.unlink()
     image = esp(flat, WORK / 'flat-esp.img')
     log = qemu('flat_v1_uefi', esp_image=image); selftests_passed(log)
     assert 'compressed image unpacked' not in log, log[-3000:]

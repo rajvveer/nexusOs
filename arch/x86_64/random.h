@@ -19,7 +19,8 @@ void random_late_init(void);      /* after the PCI scan: virtio-rng, suspend/res
 void random_seed_load(void);      /* after the root mount: /var/lib/nexus/random-seed (credit rules: random.c) */
 void random_seed_save(void);      /* disk_shutdown: a fresh seed for the next boot */
 void random_irq(unsigned vector, uint64_t ip);   /* trap64, device interrupts (interrupts off, big lock held) */
-void random_add_bootloader(const void* data, unsigned length);   /* boot loader seed (credited per trust_bootloader) */
+void random_add_bootloader(const void* data, unsigned length, uint32_t sources);   /* boot loader seed + its NEXUS_KASLR_*
+                                 * source flags (credit: EFI RNG per trust_bootloader, CPU RNG also per trust_cpu, TSC none) */
 void random_add_device(const void* data, unsigned length);       /* device identity (MACs, serials): mixed, no credit */
 
 void get_random_bytes(void* out, uint64_t length);   /* never blocks; before the CRNG is ready: Linux semantics */

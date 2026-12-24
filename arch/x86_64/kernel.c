@@ -4514,14 +4514,6 @@ void fpu_cpu_init(void) {
 }
 void kernel64_main(void) {
     boot_info_init(); screen_init();
-    {   /* loader entropy (boot_info.h rng_seed: EFI_RNG / RDSEED / RDRAND) for sec3's CRNG, then wiped */
-        extern void random_add_bootloader(const void*, unsigned) __attribute__((weak));
-        void (*add)(const void*, unsigned) = random_add_bootloader;
-        __asm__ volatile("" : "+r"(add));   /* an indirect call: a direct call to an undefined weak symbol (address 0) is a
-                                              * PC-relative displacement that no KASLR relocation can keep right */
-        if (add && boot_info.rng_seed_size) add(boot_info.rng_seed, boot_info.rng_seed_size);
-        memset(boot_info.rng_seed, 0, sizeof(boot_info.rng_seed));
-    }
     say("NexusOS native x86-64 - custom kernel development target\n\n"); boot_info_print(); kaslr_report();
     sandbox_trace = boot_option("sbxtrace");   /* log sandbox setup: namespaces, SBX_* env, seccomp installs */
     smap_wanted = !boot_option("nosmap");   /* CR4.SMAP on unless `nosmap` (uaccess.h) */
@@ -4533,6 +4525,9 @@ void kernel64_main(void) {
     cpu_tables(); fpu_init(); acpi_init(); protect_kernel(); memory_init(); memory_selftest(); serial_ring_init(); kmsg_init();
     platform_init(); screen_map_high();
     random_init_early();   /* CRNG: CPU RNG (random.trust_cpu), boot information, known-answer self-test (random.c) */
+    /* the loader's entropy (boot_info.h rng_seed: EFI_RNG / RDSEED / RDRAND), once random.trust_bootloader is known; then wiped */
+    if (boot_info.rng_seed_size) random_add_bootloader(boot_info.rng_seed, boot_info.rng_seed_size, boot_info.rng_seed_flags);
+    memset(boot_info.rng_seed, 0, sizeof(boot_info.rng_seed));
     uint64_t kernel_pages = memory_used_pages();
     space_selftest(); descriptor_selftest(); signals_selftest(); credentials_selftest(); pid_selftest(); time_init(); kmsg_clock_start(); timekeeping_init(realtime_epoch);
     random_init();   /* CPU-jitter entropy until the CRNG is ready (CPUs without RDRAND) */
