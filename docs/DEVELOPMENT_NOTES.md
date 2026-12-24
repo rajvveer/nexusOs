@@ -6435,6 +6435,10 @@ enough for gdb, strace, valgrind, Wine's server and LTP:
   poll and a futex wait with a timeout go on with their old deadline (`task_restart_note` / `_arm` / `_deadline` in process.c,
   Linux's restart_block); epoll_wait, semop and sigtimedwait give EINTR, as on Linux. A signal that arrives during the stop and
   has a handler still ends the call with EINTR (`signal_dispatch_restart`): programs that wait for SIGCONT need that.
+- **INTERRUPT and other stops** (Linux's rules): whatever stop comes first answers it (`ptrace_stop` clears `trap_pending`); sent
+  while the thread is in a stop, it gives one more stop after that one. Under PTRACE_SYSCALL the answer is the stop at the call's
+  exit, and the call still runs again, even if the tracer detaches there: whether an INTERRUPT ended it is noted before that stop
+  (`trapped` in native_syscall_finish). Without this, `strace -p` ended with Ctrl-C left the program with EINTR from its read.
 - Limits: interrupted calls show EINTR at the exit stop (no ERESTARTSYS); a seccomp SIGSYS (RET_TRAP) gives no signal stop;
   SYSEMU and SECCOMP_GET_FILTER are EIO; no 32-bit tracees; watchpoints hit by the kernel's own user copies are not reported;
   select, pselect and ppoll go on with the time they wrote back, not with the deadline.

@@ -347,10 +347,11 @@ bool signals_kill_pending(void) {   /* Linux __fatal_signal_pending for a traced
 bool signals_maybe_pending(struct signal_state* state) {
     return state && (__atomic_load_n(&state->queue, __ATOMIC_RELAXED) || __atomic_load_n(&state->group->queue, __ATOMIC_RELAXED));
 }
-/* ERESTARTNOHAND: the next signal only stops the process, so pause/sigsuspend resume afterwards. */
-bool signals_stop_pending(void) {
+/* ERESTARTNOHAND: the next signal only stops the process, so pause/sigsuspend resume afterwards. trapped (here and in
+ * signals_should_restart): a tracer's INTERRUPT was pending when the call ended. */
+bool signals_stop_pending(bool trapped) {
     struct queued_signal** chosen = next_signal(true);
-    if (!chosen) return trap_pending();
+    if (!chosen) return trapped;
     unsigned number = (*chosen)->info.number; return number >= 19 && number <= 22 && !actions[number].handler;
 }
 /* Job control: drop queued signals in `mask` (thread and process queues). */
@@ -381,9 +382,9 @@ bool signals_nocldstop(struct signal_state* state) { return (state->handlers->en
 bool signals_reap_children(struct signal_state* state) {
     return state->handlers->entries[17].handler == 1 || (state->handlers->entries[17].flags & 2);
 }
-bool signals_should_restart(void) {
+bool signals_should_restart(bool trapped) {
     struct queued_signal** chosen = next_signal(true);
-    if (!chosen) return trap_pending();
+    if (!chosen) return trapped;
     unsigned number = (*chosen)->info.number; struct action action = actions[number];
     /* A default-action stop runs no handler: the call resumes after SIGCONT (Linux ERESTARTSYS). */
     return action.handler > 1 ? (action.flags & 0x10000000) != 0 : number >= 19 && number <= 22;
@@ -485,7 +486,8 @@ struct registers* signal_dispatch_restart(struct registers* r, unsigned again) {
         if (actions[number].handler == 1 || (!actions[number].handler && default_ignore(number))) continue;
         if (number >= 19 && number <= 22 && !actions[number].handler) { task_stop(number); continue; }
         if (again && r->rax == call && r->rip == rip && (again == 2 || !(actions[number].flags & 0x10000000))) { r->rax = (uint64_t)-4; r->rip += 2; task_restart_arm(~0ULL); }
-        return deliver(r, &info);
+        r = deliver(r, &info); if (!r || !trap_pending()) return r;
+        again = 0;   /* INTERRUPT during the stop for this signal: the next stop, at the handler's first instruction (Linux) */
     }
 }
 struct registers* signal_fault(struct registers* r, unsigned number, int code, uint64_t address) {

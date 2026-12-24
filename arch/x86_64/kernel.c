@@ -4664,15 +4664,16 @@ struct registers* native_dispatch(struct registers* r) {
 /* The common syscall exit: restart after a SA_RESTART handler, then deliver signals (BKL held). */
 struct registers* native_syscall_finish(struct registers* r, uint64_t call) {
     task_syscall_mark(NULL, -1);   /* kabi3 */
+    bool trapped = __builtin_expect(ptrace_active, 0) && task_trap_pending();   /* the tracer's INTERRUPT ended the call; the exit stop answers it, and the tracer may detach there */
     if (__builtin_expect(ptrace_active, 0) && task_ptraced()) task_ptrace_syscall_exit(r, call);   /* app3b: syscall-exit stop */
     if (!user_range(r->rip, 1) || !user_range(r->rsp, 1)) { user_termination_signal = 11; user_result = 139; return NULL; }
     r->flags &= ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18));
     unsigned again = 0;   /* the call runs again: 1 also after a handler with SA_RESTART, 2 only after a stop */
     if ((int64_t)r->rax == -4 && (call == 0 || call == 1 || call == 16 || call == 19 || call == 20 || (call >= 42 && call <= 47) || call == 61 || call == 247 || call == 288 || call == 307 ||
-        (call == 202 && !r->r10) || call == 73 || (call == 72 && (r->rsi == 7 || r->rsi == 38))) && signals_should_restart()) {
+        (call == 202 && !r->r10) || call == 73 || (call == 72 && (r->rsi == 7 || r->rsi == 38))) && signals_should_restart(trapped)) {
         r->rax = call; r->rip -= 2; again = 1;
     } else if ((int64_t)r->rax == -4 && (call == 7 || call == 23 || call == 34 || call == 130 || call == 270 || call == 271 ||
-                                         call == 35 || call == 230 || (call == 202 && r->r10)) && signals_stop_pending()) {
+                                         call == 35 || call == 230 || (call == 202 && r->r10)) && signals_stop_pending(trapped)) {
         r->rax = call; r->rip -= 2; again = 2; task_restart_arm(call);   /* the timed ones keep their deadline */
     }
     return signal_dispatch_restart(r, again);

@@ -30,7 +30,8 @@
  *   asleep         INTERRUPT of a thread asleep in a system call (nanosleep, poll, read, futex, wait4, sigsuspend): it stops
  *                  at once, and the call goes on as if nothing had happened - no EINTR, a timed one with its old deadline;
  *                  with PTRACE_SYSCALL the next stop is the entry of the same call (strace -p); attach + detach and
- *                  SIGSTOP + SIGCONT leave timed sleeps alone too
+ *                  SIGSTOP + SIGCONT leave timed sleeps alone too. INTERRUPT during another stop: one more stop after it; in
+ *                  a traced call: the exit stop, and the call goes on after CONT or DETACH
  *   thread-parent  TRACEME of a child forked by a second thread: that thread is the tracer (Go's debugger)
  *   storm          attach, wait, PEEKUSER, detach and at once the same again, while signals arrive (Wine's server does
  *                  it for every GetThreadContext): no attach is lost, the target is never left stopped
@@ -494,6 +495,13 @@ static int case_sec_privdrop(void) {   /* root -> uid 1000 (Aurora's root phase 
     FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "a process that dropped root could be traced by uid 1000 (%d)", WEXITSTATUS(st));
     return 0;
 }
+static double seconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+/* A tracer that comes too early (its target has not made its exec or its prctl yet: a slow host) tries again. */
+static long patient(long request, pid_t pid) {
+    double begin = seconds(); long error;
+    while ((error = PT(request, pid, 0, 0)) && errno == EPERM && seconds() - begin < 5) usleep(10000);
+    return error;
+}
 static int case_sec_yama(void) {
     int sync[2]; if (pipe(sync)) return 1;
     pid_t v = fork();
@@ -508,7 +516,7 @@ static int case_sec_yama(void) {
     if (write(sync[1], "x", 1) != 1) return 1;
     usleep(100000);
     int st2 = 0; pid_t u2 = fork();
-    if (!u2) { as_user(1000); if (PT(P_ATTACH, v, 0, 0)) _exit(51); int s; waitpid(v, &s, __WALL); PT(P_DETACH, v, 0, 0); _exit(0); }
+    if (!u2) { as_user(1000); if (patient(P_ATTACH, v)) _exit(51); int s; waitpid(v, &s, __WALL); PT(P_DETACH, v, 0, 0); _exit(0); }
     waitpid(u2, &st2, 0);
     kill(v, SIGKILL); waitpid(v, NULL, 0);
     FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "Yama: a non-descendant was traced (%d)", WEXITSTATUS(st));
@@ -540,7 +548,7 @@ static int case_attach_exec(void) {   /* root -> uid 1000 (setpriv) then exec: t
     int st2 = 0; pid_t u = fork();
     if (!u) {
         as_user(1000);
-        if (PT(P_SEIZE, v, 0, 0)) _exit(60);
+        if (patient(P_SEIZE, v)) _exit(60);
         if (PT(P_INTERRUPT, v, 0, 0)) _exit(61);
         int s; if (waitpid(v, &s, __WALL) != v || !WIFSTOPPED(s) || (s >> 16) != 0x80) _exit(62);   /* EVENT_STOP */
         long rip = 0; if (PT(P_PEEKUSER, v, offsetof(struct user_regs_struct, rip), &rip) || !rip) _exit(63);   /* the raw call stores at data */
@@ -697,7 +705,6 @@ static int case_exec_traced(void) {
     FAILIF(!WIFEXITED(st) || WEXITSTATUS(st) != 7, "status after the threaded exec %x", st);
     munmap((void*)former, 4096); return 0;
 }
-static double seconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
 static int case_vfork(void) {
     pid_t c = fork();
     if (!c) {
@@ -924,6 +931,7 @@ static int disturb(pid_t c, int kind, int how, const int* fd, bool last, int* st
     static const char* const names[] = {"INTERRUPT", "ATTACH", "SIGSTOP"}; struct user_regs_struct r; double t0 = seconds(); *st = 0;
     long error = how == 0 ? PT(P_INTERRUPT, c, 0, 0) : how == 1 ? PT(P_ATTACH, c, 0, 0) : kill(c, SIGSTOP); int number = errno;
     pid_t w = wait_for(c, st, how == 2 ? WUNTRACED : 0, 3); double took = seconds() - t0;
+    if (w == c && how < 2 && stopsig(*st) == SIGCHLD && !event(*st)) { PT(P_CONT, c, 0, SIGCHLD); w = wait_for(c, st, 0, 3); }   /* wait4: its child ended just now, that stop came first */
     if (w == c && !WIFSTOPPED(*st)) return 1;
     if (error || w != c || (how == 0 ? event(*st) != E_STOP : WSTOPSIG(*st) != SIGSTOP) || task_state(c) != (how == 2 ? 'T' : 't')) {
         printf("[64] PTRACE   detail: %s in %s: errno %d, status %x, state %c after %.2f s\n", names[how], sleep_names[kind], error ? number : 0, *st, task_state(c), took); return -1;
@@ -948,6 +956,7 @@ static int finish(pid_t c, int* st) {   /* a traced child reports the signals it
     }
     return -1;
 }
+static void settle(pid_t c) { for (int i = 0; i < 500; i++) { usleep(10000); if (task_state(c) == 'S') return; } }   /* it sleeps (in its call) */
 static int case_asleep(void) {
     beat = shared_page(); FAILIF(!beat, "mmap"); sleep_word = (volatile int*)shared_page(); FAILIF(!sleep_word, "mmap"); *sleep_word = 7;
     double longest = 0; int st, rounds = 0;
@@ -990,6 +999,28 @@ static int case_asleep(void) {
         else { kill(c, SIGSTOP); FAILIF(wait_for(c, &st, WUNTRACED, 3) != c || !WIFSTOPPED(st), "SIGSTOP: %x", st); kill(c, SIGUSR1); kill(c, SIGCONT); }
         if (what == 3) { for (double t0 = seconds(); beat->handled == before && seconds() - t0 < 3; ) { if (!how && waitpid(c, &st, WNOHANG) == c && WIFSTOPPED(st)) PT(P_CONT, c, 0, stopsig(st)); usleep(1000); } usleep(20000); FAILIF(write(fd[1], "x", 1) != 1, "write"); }
         FAILIF(finish(c, &st) || !WIFEXITED(st) || WEXITSTATUS(st) || beat->handled != before + 1, "signal during the stop (%d, %d): status %x, state %c, %d handled", what, how, st, task_state(c), (int)(beat->handled - before));
+        close(fd[0]); close(fd[1]);
+    }
+    /* INTERRUPT while the thread is in another stop: one more stop after that one, before the handler's first instruction */
+    beat->handled = 0; pid_t c = fork();
+    if (!c) { signal(SIGUSR1, on_usr1); while (!beat->handled) pause(); _exit(6); }
+    settle(c); siginfo_t si; struct user_regs_struct r; memset(&si, 0, sizeof(si));
+    FAILIF(PT(P_SEIZE, c, 0, 0) || kill(c, SIGUSR1) || waitid(P_PID, (id_t)c, &si, WSTOPPED | WNOWAIT | __WALL) || si.si_status != SIGUSR1, "no signal stop: %d errno %d", si.si_status, errno);
+    FAILIF(PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || st != (SIGUSR1 << 8 | 0x7F), "INTERRUPT in a signal stop: %x errno %d", st, errno);
+    FAILIF(PT(P_CONT, c, 0, SIGUSR1) || wait_for(c, &st, 0, 3) != c || event(st) != E_STOP || PT(P_GETREGS, c, 0, &r) || r.rip != (unsigned long)on_usr1, "INTERRUPT in a signal stop: next stop %x, rip %lx", st, (unsigned long)r.rip);
+    FAILIF(PT(P_CONT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || st != 6 << 8, "INTERRUPT in a signal stop: end %x", st);
+    /* INTERRUPT of a call under PTRACE_SYSCALL: the stop at its exit is the answer, and the call goes on, also when the
+     * tracer detaches there (strace -p ended with Ctrl-C while the program waits for input) */
+    for (int how = 0; how < 2; how++) {
+        int fd[2]; FAILIF(pipe(fd), "pipe");
+        if (!(c = fork())) { char x = 0; close(fd[1]); errno = 0; long n = read(fd[0], &x, 1); _exit(n == 1 && x == 'x' ? 0 : errno); }
+        settle(c); int in = 0, out = 0;
+        FAILIF(PT(P_SEIZE, c, 0, O_SYSGOOD) || PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || event(st) != E_STOP, "INTERRUPT: %x", st);
+        FAILIF(PT(P_SYSCALL, c, 0, 0) || wait_for(c, &in, 0, 3) != c || stopsig(in) != (SIGTRAP | 0x80) || PT(P_SYSCALL, c, 0, 0), "entry stop %x errno %d", in, errno);
+        settle(c); FAILIF(PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &out, 0, 3) != c || stopsig(out) != (SIGTRAP | 0x80), "INTERRUPT in a traced call: %x errno %d", out, errno);
+        FAILIF(PT(how ? P_DETACH : P_CONT, c, 0, 0), "resume errno %d", errno);
+        usleep(50000); pid_t w = waitpid(c, &st, WNOHANG | __WALL); FAILIF(w, "after the exit stop (%d): %x", how, st);
+        FAILIF(write(fd[1], "x", 1) != 1 || wait_for(c, &st, 0, 3) != c || st, "the interrupted read (%d): %x", how, st);
         close(fd[0]); close(fd[1]);
     }
     printf("[64] PTRACE   %d kinds of sleep, %d stops, the slowest after %.1f ms\n", SL_COUNT, rounds, longest * 1000);

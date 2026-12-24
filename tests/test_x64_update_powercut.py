@@ -117,7 +117,7 @@ class Volume:
     def close(self): self.fs.close()
 
 
-def field(line, key): return re.search(r' %s=(\S+?)[. ]' % key, line + ' ').group(1)
+def field(line, key): return re.search(r' %s=(\S+)' % key, line).group(1).rstrip('.')   # the last field ends with a full stop
 
 
 def boot(n, version, cut_boot=None, cut_apply=None):
