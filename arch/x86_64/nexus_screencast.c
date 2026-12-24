@@ -664,7 +664,7 @@ static bool restore_session(struct cast_session* c, bool sources) {
  * data, so nobody else may start it or choose its sources. */
 static bool by_creator(const struct cast_session* c, DBusMessage* m, const char* member) {
     const char* sender = dbus_message_get_sender(m); if (sender && !strcmp(sender, c->creator)) return true;
-    note("session %s: %s from %s refused (not the session's portal)", c->path, member, sender ? sender : "-");
+    note("%s %s: %s from %s refused (not the session's portal)", c->remote ? "RemoteDesktop" : "session", c->path, member, sender ? sender : "-");
     DBusMessage* r = dbus_message_new_error(m, "org.freedesktop.DBus.Error.AccessDenied", "not the session's portal"); if (r) { dbus_connection_send(bus, r, NULL); dbus_message_unref(r); }
     return false;
 }
