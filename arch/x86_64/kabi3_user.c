@@ -2044,7 +2044,7 @@ static void keys_many(void) {   /* root: 1159 keys, all of them found again */
     for (int r = 0; r < 19; r++) { snprintf(name, sizeof(name), "kabi3_%d_59", r); CHECK(r2_key(10, rings[r], (long)"user", (long)name, 0) == last[r]); }
 }
 static void watchers_other(void) {   /* another user has his own number of inotify instances and watches */
-    CHECK(!setresuid(3501, 3501, 3501)); int fd = inotify_init1(0); CHECK(fd >= 0 && inotify_add_watch(fd, "/tmp", IN_CREATE) >= 0);
+    CHECK(!setresuid(3501, 3501, 3501)); int fd = inotify_init1(0); CHECK(fd >= 0 && inotify_add_watch(fd, "/", IN_CREATE) >= 0);
 }
 static void watchers_all(void) {   /* root: one user takes all of his */
     int count = 0, fd = -1; CHECK(!setresuid(3500, 3500, 0)); while (count < 1000 && (fd = inotify_init1(0)) >= 0) count++;
