@@ -56,7 +56,7 @@ static struct session* by_uid(unsigned uid) {
     return NULL;
 }
 unsigned aurora_session_active_uid(void) { return sessions[active].uid; }
-bool aurora_session_foreign(void) { return !sessions[active].boot; }
+bool aurora_session_foreign(void) { return active != 0; }   /* 0 is the desktop user's own, also before aurora_session_init (the first list of installed programs) */
 bool aurora_session_running(unsigned uid) {
     struct session* s = by_uid(uid); if (!s) return false;
     return s->boot ? s->logged_in : s->state == READY;
