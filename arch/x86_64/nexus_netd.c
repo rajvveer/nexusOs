@@ -3,10 +3,10 @@
  * The desktop session (uid 1000) holds no network administration rights (netlink.c netlink_admin is CAP_NET_ADMIN
  * only). This service runs as root - started by Aurora's root phase on both root types (aurora_netstatus.c privsep:
  * pid 1 starts as root, starts it, then becomes the desktop user) - and is the one place where network settings change:
- *   - at start: /etc/nexus/network.conf is applied (the settings the session used to keep in
- *     /home/nexus/.aurora/network.conf are imported once, through the same strict validation), then saved Wi-Fi
- *     networks reconnect through the system wpa_supplicant it runs (/run/nexus-wpa, /var/lib/nexus/wpa_supplicant-IFACE.conf:
- *     root-private, also on FAT32 by kernel policy)
+ *   - at start: /etc/nexus/network.conf is applied (none yet: the defaults), then saved Wi-Fi networks reconnect through
+ *     the system wpa_supplicant it runs (/run/nexus-wpa, /var/lib/nexus/wpa_supplicant-IFACE.conf: root-private, also on
+ *     FAT32 by kernel policy). The files the session kept before there was a nexus-netd (/home/nexus/.aurora) are never
+ *     read: any program of the user can write them, and a change needs the authorization below
  *   - requests on /run/nexus-netd.sock (SOCK_STREAM, mode 0666, one request per connection, the subject is the peer's
  *     SO_PEERCRED uid). Changes are authorized through nexus-polkitd (org.nexus.network.configure, auth_admin_keep):
  *     QUERY on behalf of the peer; CHALLENGE becomes "AUTH-REQUIRED" (the client runs the Aurora authentication dialog,
@@ -15,15 +15,14 @@
  * Requests (first line; replies are one line unless stated):
  *   PING                                  -> OK nexus-netd 1
  *   GET                                   -> the settings file text, then END
- *   APPLY                                 -> OK <message> | ERROR <message>       (re-apply the saved settings)
  *   SET  [AUTH <password>] key=value... END -> OK <message> | AUTH-REQUIRED | DENIED <why> | INVALID <why> | ERROR <message>
+ *   APPLY [AUTH <password>]               -> as SET                               (the saved settings once more)
  *   WPA IFACE COMMAND                     -> wpa_supplicant's reply; read-only commands and SCAN only
  *   WIFI-START IFACE                      -> OK | ERROR <why>
  *   WIFI-CONNECT IFACE SSIDHEX SECURITY [SECRETHEX] [AUTH <password> on the next line] -> as SET
  *   WIFI-FORGET IFACE SSIDHEX [AUTH ...]  -> as SET
  * Hostile input: a request must arrive within 5 s and fit 8 KiB; every value is validated (netcfg_validate, Wi-Fi names
- * and passphrases without quotes/backslashes/control characters, interface names wl[a-z0-9]); imported legacy Wi-Fi
- * networks keep only whitelisted keys (a user file must never reach wpa_supplicant's engine/module options as root).
+ * and passphrases without quotes/backslashes/control characters, interface names wl[a-z0-9]).
  * Log lines "[64] NETD ..." go to the console (never a password or passphrase). */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -48,7 +47,6 @@
 #define BROKER "/run/nexus-polkit.sock"
 #define WPA_DIR "/run/nexus-wpa"
 #define WPA_CONF_FMT "/var/lib/nexus/wpa_supplicant-%s.conf"
-#define USER_WPA_FMT "/home/nexus/.aurora/wpa_supplicant-%s.conf"
 #define REQUEST_MAX 8192
 
 static struct netcfg current;
@@ -63,7 +61,7 @@ static bool broker(const char* line, char* reply, size_t size) {
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", BROKER);
     struct timeval tv = {15, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     size_t used = 0;
-    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, line, strlen(line)) == (ssize_t)strlen(line))
+    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && root_peer(s) && write(s, line, strlen(line)) == (ssize_t)strlen(line))   /* only root's broker decides, and sees the password */
         while (used + 1 < size) { ssize_t n = read(s, reply + used, size - 1 - used); if (n <= 0) break; used += (size_t)n; if (memchr(reply, '\n', used)) break; }
     close(s); reply[used] = 0; reply[strcspn(reply, "\n")] = 0;
     return used > 0;
@@ -84,15 +82,7 @@ static int authorize(unsigned uid, const char* password, char* why, size_t size)
 
 /* ---- settings ---- */
 static void boot_settings(void) {
-    netcfg_defaults(&current);
-    if (!netcfg_load_file(&current, NETCFG_CONF)) {
-        struct netcfg legacy; netcfg_defaults(&legacy); char why[64];
-        if (netcfg_load_file(&legacy, NETCFG_USER_CONF) && !netcfg_validate(&legacy, why, sizeof(why))) {   /* once: the session's old copy */
-            mkdir("/etc/nexus", 0755);
-            if (!netcfg_save(&legacy, NETCFG_CONF)) say("[64] NETD imported %s%s\n", NETCFG_USER_CONF, "");
-            current = legacy;
-        }
-    }
+    netcfg_defaults(&current); netcfg_load_file(&current, NETCFG_CONF);
     char why[64]; if (netcfg_validate(&current, why, sizeof(why))) { say("[64] NETD saved settings invalid (%s): defaults used\n", why, NULL); netcfg_defaults(&current); }
     char message[200] = ""; int errors = netcfg_apply(&current, true, NULL, message, sizeof(message));
     printf("[64] NETWORK SETTINGS APPLIED dhcp=%d static4=%s dns=%s firewall=%d allow_tcp=%s slaac=%d static6=%s errors=%d %s (nexus-netd)\n",
@@ -126,30 +116,6 @@ static bool wpa(const char* iface, const char* command, char* reply, size_t size
     return ok;
 }
 static bool wpa_ok(const char* iface, const char* command) { char r[64]; return wpa(iface, command, r, sizeof(r)) && !strncmp(r, "OK", 2); }
-/* A value from a legacy (user-written) configuration: a quoted string without quotes/backslashes, or a plain token. */
-static bool safe_value(const char* v) {
-    size_t n = strlen(v); if (!n || n > 130) return false;
-    if (v[0] == '"') { if (n < 2 || v[n - 1] != '"') return false; for (size_t i = 1; i + 1 < n; i++) if (v[i] == '"' || v[i] == '\\' || (unsigned char)v[i] < 0x20 || (unsigned char)v[i] > 0x7E) return false; return true; }
-    for (const char* p = v; *p; p++) if (!(isalnum((unsigned char)*p) || *p == '-' || *p == '_' || *p == ' ')) return false;
-    return true;
-}
-/* Import the session's saved networks once (only network blocks, only whitelisted keys). */
-static void import_networks(const char* iface, FILE* out) {
-    char path[128]; snprintf(path, sizeof(path), USER_WPA_FMT, iface);
-    FILE* in = fopen(path, "re"); if (!in) return;
-    static const char* const keys[] = {"ssid", "psk", "key_mgmt", "ieee80211w", "sae_password", "priority", "scan_ssid"};
-    char line[256]; bool inside = false; unsigned imported = 0;
-    while (fgets(line, sizeof(line), in)) {
-        line[strcspn(line, "\r\n")] = 0; char* p = line; while (*p == ' ' || *p == '\t') p++;
-        if (!inside) { if (!strcmp(p, "network={")) { inside = true; fputs("network={\n", out); } continue; }
-        if (!strcmp(p, "}")) { inside = false; fputs("}\n", out); imported++; continue; }
-        char* eq = strchr(p, '='); if (!eq) continue; *eq = 0;
-        for (unsigned i = 0; i < sizeof(keys) / sizeof(*keys); i++) if (!strcmp(p, keys[i]) && safe_value(eq + 1)) { fprintf(out, "\t%s=%s\n", p, eq + 1); break; }
-    }
-    if (inside) fputs("}\n", out);
-    fclose(in); wipe(line, sizeof(line));
-    printf("[64] NETD imported %u Wi-Fi network(s) of the session\n", imported); fflush(stdout);
-}
 static bool ensure_supplicant(const char* iface, char* why, size_t size) {
     char r[64]; if (wpa(iface, "PING", r, sizeof(r)) && !strncmp(r, "PONG", 4)) return true;
     if (access("/usr/sbin/wpa_supplicant", X_OK)) { snprintf(why, size, "wpa_supplicant is not installed"); return false; }
@@ -159,9 +125,9 @@ static bool ensure_supplicant(const char* iface, char* why, size_t size) {
         mkdir("/var/lib/nexus", 0700);
         int fd = open(conf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) { snprintf(why, size, "cannot create %s: %s", conf, strerror(errno)); return false; }
-        FILE* f = fdopen(fd, "w"); if (!f) { close(fd); return false; }
-        fprintf(f, "ctrl_interface=" WPA_DIR "\nupdate_config=1\nsae_pwe=2\n");
-        import_networks(iface, f); fclose(f);
+        static const char head[] = "ctrl_interface=" WPA_DIR "\nupdate_config=1\nsae_pwe=2\n";
+        bool good = write(fd, head, sizeof(head) - 1) == (ssize_t)sizeof(head) - 1; good = !close(fd) && good;
+        if (!good) { snprintf(why, size, "cannot write %s", conf); unlink(conf); return false; }
     }
     pid_t child = fork();
     if (!child) {
@@ -221,8 +187,8 @@ static void wifi_boot(void) {
     struct if_nameindex* list = if_nameindex();
     for (struct if_nameindex* i = list; list && i->if_index; i++) {
         if (!iface_ok(i->if_name)) continue;
-        char conf[128], user[128]; snprintf(conf, sizeof(conf), WPA_CONF_FMT, i->if_name); snprintf(user, sizeof(user), USER_WPA_FMT, i->if_name);
-        if (access(conf, F_OK) && access(user, F_OK)) continue;   /* nothing saved */
+        char conf[128]; snprintf(conf, sizeof(conf), WPA_CONF_FMT, i->if_name);
+        if (access(conf, F_OK)) continue;   /* nothing saved */
         char why[160]; if (!ensure_supplicant(i->if_name, why, sizeof(why))) say("[64] NETD Wi-Fi %s: %s\n", i->if_name, why);
         else say("[64] NETD Wi-Fi supplicant running on %s%s\n", i->if_name, "");
     }
@@ -278,7 +244,8 @@ static void serve(int c) {
     if (!first) { reply_text(c, "INVALID empty\n"); goto done; }
     if (!strcmp(first, "PING")) { reply_text(c, "OK nexus-netd 1\n"); goto done; }
     if (!strcmp(first, "GET")) { char text[700]; netcfg_format(&current, text, sizeof(text)); reply_text(c, text); reply_text(c, "END\n"); goto done; }
-    if (!strcmp(first, "APPLY")) {   /* the saved, already authorized settings once more */
+    if (!strcmp(first, "APPLY")) {   /* the saved settings once more: they take back what was changed since by hand, so this is a change too */
+        const char* password = auth_line(&cursor); if (!gate(c, peer.uid, password, "APPLY")) goto done;
         char message[200] = ""; int errors = netcfg_apply(&current, false, NULL, message, sizeof(message));
         snprintf(out, sizeof(out), "%s %s\n", errors ? "ERROR" : "OK", message); reply_text(c, out); goto done;
     }

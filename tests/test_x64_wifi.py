@@ -125,11 +125,11 @@ def main():
                     '-DNEXUS_HOSTED=1', '-DNEXUS_AURORA=1', '-Wall', '-Wextra', '-Werror', '-I', str(OUT / 'desktop-sdk/usr/include'), str(ROOT / 'arch/x86_64/aurora_wifi.c'),
                     str(ROOT / 'tests/wifi/aurora_wifi_cli.c'), str(ROOT / 'arch/x86_64/netcfg.c'), '-o', str(cli)], check=True)
     assert (OUT / 'nexus-netd.elf').exists(), 'build nexus-netd first (build_desktop.py)'
-    legacy = WORK / 'legacy-wpa.conf'   # the session's saved network from before nexus-netd: imported once, whitelisted keys only
-    legacy.write_bytes(b'ctrl_interface=/tmp/aurora-wpa\nopensc_engine_path=/tmp/evil.so\nnetwork={\n ssid="NexusSAE"\n psk="nexus sae secret"\n'
+    session = WORK / 'session-wpa.conf'   # a network saved in the session's own folder, where any program of the user can write: nexus-netd must not take it over
+    session.write_bytes(b'ctrl_interface=/tmp/aurora-wpa\nopensc_engine_path=/tmp/evil.so\nnetwork={\n ssid="NexusSAE"\n psk="nexus sae secret"\n'
                        b' key_mgmt=SAE\n ieee80211w=2\n ca_cert="/etc/shadow"\n}\n')
     fatput.main(['fatput', str(disk), 'put', str(cli), 'usr/bin/aurora-wifi', 'put', str(OUT / 'nexus-netd.elf'), 'usr/libexec/nexus-netd',
-                 'put', str(legacy), 'home/nexus/.aurora/wpa_supplicant-wlan0.conf', 'mkdir', 'var/lib/nexus'])
+                 'put', str(session), 'home/nexus/.aurora/wpa_supplicant-wlan0.conf', 'mkdir', 'var/lib/nexus'])
     nettools = load('wifi_nettools', ROOT / 'arch/x86_64/nettools_install.py')
     assert nettools.install([str(disk), '--cache', str(NET_CACHE), '--report', str(WORK / 'nettools.json')]) == 0
     wifi = load('wifi_install', ROOT / 'arch/x86_64/wifi_install.py')
@@ -336,14 +336,12 @@ def scenario(g, note):
     netd = g.spawn('/usr/libexec/nexus-netd')
     g.wait(lambda: 'NETD READY' in g.serial.read_text(errors='replace'), 30, 'nexus-netd')
     log = g.serial.read_text(errors='replace')
-    assert 'NETD imported 1 Wi-Fi network(s) of the session' in log and 'NETD Wi-Fi supplicant running on wlan0' in log, log[-3000:]
-    conf = g.file(system_conf)
-    assert 'ctrl_interface=/run/nexus-wpa' in conf and 'ssid="NexusSAE"' in conf and 'evil' not in conf and 'shadow' not in conf, conf
+    assert 'NETD Wi-Fi' not in log, log[-3000:]   # nothing is saved in the system's own file: no supplicant at start
     cli = '/usr/bin/aurora-wifi'
-    g.wait(lambda: 'state=COMPLETED' in g.run(cli + ' status', want=None), 40, 'the imported network joined at start')
-    g.run(cli + ' status', contains=('ssid=NexusSAE', 'bssid=' + AP2))
     out = g.run(cli + ' connect NexusNet wrong%20passphrase', seconds=40, want=1)
     assert 'bssid=' + AP1 not in out, out
+    conf = g.file(system_conf)
+    assert 'ctrl_interface=/run/nexus-wpa' in conf and 'NexusSAE' not in conf and 'evil' not in conf and 'shadow' not in conf, conf
     g.run(cli + ' forget NexusNet', want=0)
     out = g.run(cli + ' connect NexusNet correct%20horse%20battery', seconds=40, contains=('security=WPA2', 'state=COMPLETED', 'bssid=' + AP1))
     out = g.run(cli + ' connect NexusSAE nexus%20sae%20secret', seconds=40, contains=('security=WPA3', 'state=COMPLETED', 'bssid=' + AP2))
@@ -354,15 +352,15 @@ def scenario(g, note):
     g.run(cli + ' scan', seconds=20, contains=('NexusNet\t', 'NexusSAE\t', 'WPA3', 'connected'))
     g.kill(netd); g.run('/usr/sbin/wpa_cli -p /run/nexus-wpa -i wlan0 terminate', want=None); time.sleep(1.5)
     netd = g.spawn('/usr/libexec/nexus-netd')                                                  # the boot step: netd starts again
-    g.wait(lambda: g.serial.read_text(errors='replace').count('NETD Wi-Fi supplicant running on wlan0') == 2, 30, 'nexus-netd restart')
+    g.wait(lambda: g.serial.read_text(errors='replace').count('NETD Wi-Fi supplicant running on wlan0') == 1, 30, 'nexus-netd restart')
     g.wait(lambda: 'state=COMPLETED' in g.run(cli + ' status', want=None), 40, 'reconnect at start')
     g.run(cli + ' forget NexusNet', contains=('Forgot NexusNet',))
     g.run(cli + ' saved', contains=('saved NexusSAE',), absent=('saved NexusNet',))
     assert 'NexusNet' not in g.file(system_conf)
     g.kill(netd); g.run('/usr/sbin/wpa_cli -p /run/nexus-wpa -i wlan0 terminate', want=None); time.sleep(1.5)
-    note('Aurora Network Wi-Fi (aurora_wifi.c, headless) through nexus-netd: the session\'s old saved NexusSAE was imported once '
-         '(network keys only: no engine path, no ca_cert) into the system wpa_supplicant (/run/nexus-wpa, ' + system_conf + ') '
-         'and joined at start; wrong password refused; WIFI-CONNECT saved NexusNet (WPA2) and NexusSAE (WPA3, ieee80211w=2) and '
+    note('Aurora Network Wi-Fi (aurora_wifi.c, headless) through nexus-netd: a network saved in the session\'s own folder was not '
+         'taken over by the system wpa_supplicant (/run/nexus-wpa, ' + system_conf + '); '
+         'wrong password refused; WIFI-CONNECT saved NexusNet (WPA2) and NexusSAE (WPA3, ieee80211w=2) and '
          'joined each; Scan lists both with security and "connected"; a netd restart reconnected; WIFI-FORGET removed NexusNet')
 
     # ---- teardown ----
