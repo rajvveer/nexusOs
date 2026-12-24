@@ -23,6 +23,7 @@
 #include <linux/netlink.h>
 #include <wayland-server.h>
 #include "aurora_media.h"
+#include "privileged.h"
 
 #define MEDIA_UID 1000
 static void (*notify)(const char* text);
@@ -116,8 +117,7 @@ static int fuse_helper(const char* const* candidates, const char* device, const 
     pid_t child = fork();
     if (child < 0) return -errno;
     if (!child) { execl(helper, helper, device, point, "-o", options, (char*)NULL); _exit(127); }
-    int status = 0; while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) { rmdir(point); return -EIO; }
+    if (child_status(child)) { rmdir(point); return -EIO; }
     return 0;
 }
 static void automount(const char* name, const char* type, const char* label, const char* uuid) {

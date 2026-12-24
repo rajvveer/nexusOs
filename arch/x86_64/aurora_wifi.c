@@ -32,6 +32,7 @@
 #include "aurora_host.h"
 #include "aurora_settings.h"
 #include "aurora_ui.h"
+#include "privileged.h"
 
 #define OWN_DIR "/tmp/aurora-wpa"
 #define SYSTEM_DIR "/run/wpa_supplicant"
@@ -128,7 +129,7 @@ static bool ensure_supplicant(void) {
         execve(args[0], args, env); _exit(127);
     }
     if (child < 0) return false;
-    int status = 0; waitpid(child, &status, 0);
+    int status = child_status(child);
     for (int i = 0; i < 40; i++) { if (wpa("PING", r, sizeof(r)) && !strncmp(r, "PONG", 4)) return true; usleep(100000); }
     snprintf(wifi_message, sizeof(wifi_message), "wpa_supplicant did not start (status %d)", status);
     return false;

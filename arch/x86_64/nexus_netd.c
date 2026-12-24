@@ -43,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "netcfg.h"
+#include "privileged.h"
 
 #define BROKER "/run/nexus-polkit.sock"
 #define WPA_DIR "/run/nexus-wpa"
@@ -170,7 +171,7 @@ static bool ensure_supplicant(const char* iface, char* why, size_t size) {
         umask(077); execve(args[0], args, env); _exit(127);
     }
     if (child < 0) { snprintf(why, size, "fork: %s", strerror(errno)); return false; }
-    int status = 0; while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    int status = child_status(child);
     for (int i = 0; i < 40; i++) { if (wpa(iface, "PING", r, sizeof(r)) && !strncmp(r, "PONG", 4)) return true; usleep(100000); }
     snprintf(why, size, "wpa_supplicant did not start (status %d)", status);
     return false;
