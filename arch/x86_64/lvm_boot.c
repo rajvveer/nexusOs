@@ -179,7 +179,7 @@ static void probe_pv(struct block_partition* part, uint8_t* sector) {
 }
 static char* read_text(const struct pv* v, unsigned m, uint32_t* length) {   /* the current metadata text of one area */
     uint64_t start = v->mda_offset[m], size = v->mda_size[m], sectors = block_part_sectors(v->part) * 512;
-    if (start % 512 || size < 2 * MDA_HEADER || size > (1ULL << 30) || start + size > sectors) return NULL;
+    if (start % 512 || size < 2 * MDA_HEADER || size > (1ULL << 30) || size > sectors || start > sectors - size) return NULL;
     uint8_t header[512];
     if (block_part_read(v->part, start / 512, 1, header) < 0) return NULL;
     if (lvm_crc(LVM_INITIAL_CRC, header + 4, 512 - 4) != get_le32(header) || memcmp(header + 4, " LVM2 x[5A%r0N*>", 16) ||

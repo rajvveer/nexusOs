@@ -25,6 +25,7 @@
 #define ATTR_LFN 0x0F
 #define S_IFDIR 0040000
 #define S_IFREG 0100000
+#define DIR_ENTRIES 65536u        /* a directory has at most 2 MiB (specification; Linux FAT_MAX_DIR_ENTRIES) */
 
 struct sector_cache { uint64_t sector; uint8_t* data; uint64_t used; bool valid, dirty; };
 struct ident { uint64_t slot, ino; };
@@ -33,7 +34,8 @@ struct fatfs {
     uint32_t sector_size, scale, cluster_sectors, cluster_bytes, reserved, fats, fat_sectors, root_entries, root_sectors;
     uint64_t total_sectors, data_start, root_start;
     uint32_t clusters, type, root_cluster, fsinfo, free_count, next_free, epoch;
-    bool free_known, fsinfo_dirty, readonly, marked_dirty, found_dirty, io_failed;
+    bool free_known, counted, fsinfo_dirty, readonly, marked_dirty, found_dirty, io_failed;   /* counted: from the FAT, not from FSInfo */
+    uint32_t scan_first, scan_cursor, scan_index, scan_epoch;   /* where the last directory scan stopped (a chain position hint) */
     uint32_t serial; char label[12];
     uint32_t uid, gid; uint16_t fmask, dmask; bool showexec, quiet, flush; int64_t offset_ns;
     struct sector_cache cache[CACHE_SECTORS]; uint64_t clock;
@@ -157,10 +159,16 @@ static int count_free(struct fatfs* fs) {
         }
         arena_free((uint64_t)chunk, 65536);
     }
-    fs->free_count = free; fs->free_known = true; return 0;
+    fs->free_count = free; fs->free_known = fs->counted = true; return 0;
+}
+/* Room for n more clusters? FSInfo's number is a hint (old, or a lie): the FAT is counted once before "no space". */
+static int room(struct fatfs* fs, uint64_t n) {
+    if (fs->free_known && n <= fs->free_count) return 0;
+    if (!fs->counted) { int e = count_free(fs); if (e) return e; }
+    return n <= fs->free_count ? 0 : -28;
 }
 static int allocate(struct fatfs* fs, uint32_t previous, uint32_t* out) {
-    if (fs->free_known && !fs->free_count) return -28;
+    int e = room(fs, 1); if (e) return e;
     uint32_t start = valid_cluster(fs, fs->next_free) ? fs->next_free : 2;
     for (uint32_t step = 0; step < fs->clusters; step++) {
         uint32_t c = start + step; if (c >= fs->clusters + 2) c -= fs->clusters;
@@ -172,7 +180,7 @@ static int allocate(struct fatfs* fs, uint32_t previous, uint32_t* out) {
         fs->next_free = c + 1; fs->fsinfo_dirty = true; *out = c;
         return 0;
     }
-    fs->free_count = 0; fs->free_known = true;
+    fs->free_count = 0; fs->free_known = fs->counted = true;
     return -28;
 }
 static int free_chain(struct fatfs* fs, uint32_t cluster) {
@@ -189,36 +197,37 @@ static int free_chain(struct fatfs* fs, uint32_t cluster) {
     }
     return 0;
 }
+/* A walk along a chain. A chain never comes back to a cluster it passed: `mark` stays behind and moves up at every power
+ * of two (Brent), so a loop ends the walk soon after it was entered, not after as many steps as the volume has clusters. */
+struct chain { uint32_t at, mark; uint64_t steps, move; };
+static void chain_begin(struct chain* w, uint32_t first) { w->at = w->mark = first; w->steps = 0; w->move = 1; }
+static int chain_next(struct fatfs* fs, struct chain* w) {   /* 0, -1 behind the last cluster, -5 broken */
+    uint32_t next; if (fat_get(fs, w->at, &next)) return -5;
+    if (is_eoc(fs, next)) return -1;
+    if (!valid_cluster(fs, next) || next == w->mark) return -5;
+    w->at = next;
+    if (++w->steps == w->move) { w->mark = next; w->move *= 2; }
+    return 0;
+}
 /* Cluster number `index` (0-based) of a handle's chain, from its position hint when still valid.
  * 0 found, -1 past the end of the chain, -5 broken. */
 static int chain_at(struct fatfs* fs, fat32_file_t* f, uint32_t first, uint64_t index, uint32_t* out) {
-    uint32_t c = first; uint64_t i = 0;
-    if (f && f->chain_epoch == fs->epoch + 1 && f->first == first && valid_cluster(fs, f->cursor) && f->cursor_index <= index) { c = f->cursor; i = f->cursor_index; }
-    for (; i < index; i++) {
-        if (!valid_cluster(fs, c) || i > fs->clusters) return -5;
-        uint32_t next; if (fat_get(fs, c, &next)) return -5;
-        if (is_eoc(fs, next)) return -1;
-        if (!valid_cluster(fs, next)) return -5;
-        c = next;
-    }
-    if (!valid_cluster(fs, c)) return -5;
-    if (f && index <= 0xFFFFFFFFULL) { f->cursor = c; f->cursor_index = (uint32_t)index; f->chain_epoch = fs->epoch + 1; }
-    *out = c; return 0;
+    struct chain w; chain_begin(&w, first); uint64_t i = 0;
+    if (f && f->chain_epoch == fs->epoch + 1 && f->first == first && valid_cluster(fs, f->cursor) && f->cursor_index <= index) { chain_begin(&w, f->cursor); i = f->cursor_index; }
+    if (!valid_cluster(fs, w.at) || index > fs->clusters) return -5;
+    for (; i < index; i++) { int e = chain_next(fs, &w); if (e) return e; }
+    if (f) { f->cursor = w.at; f->cursor_index = (uint32_t)index; f->chain_epoch = fs->epoch + 1; }
+    *out = w.at; return 0;
 }
-/* Number of clusters in a chain (bounded; -5 when broken). */
+/* Number of clusters in a chain (-5 when broken). */
 static int64_t chain_length(struct fatfs* fs, fat32_file_t* f, uint32_t first, uint32_t* last_out) {
     if (!valid_cluster(fs, first)) { if (last_out) *last_out = 0; return 0; }
-    uint32_t c = first; uint64_t i = 0;
-    if (f && f->chain_epoch == fs->epoch + 1 && f->first == first && valid_cluster(fs, f->cursor)) { c = f->cursor; i = f->cursor_index; }
-    for (;; i++) {
-        if (i > fs->clusters) return -5;
-        uint32_t next; if (fat_get(fs, c, &next)) return -5;
-        if (is_eoc(fs, next)) break;
-        if (!valid_cluster(fs, next)) return -5;
-        c = next;
-    }
-    if (f && i <= 0xFFFFFFFFULL) { f->cursor = c; f->cursor_index = (uint32_t)i; f->chain_epoch = fs->epoch + 1; }
-    if (last_out) *last_out = c;
+    struct chain w; chain_begin(&w, first); uint32_t i = 0; int e;
+    if (f && f->chain_epoch == fs->epoch + 1 && f->first == first && valid_cluster(fs, f->cursor)) { chain_begin(&w, f->cursor); i = f->cursor_index; }
+    while (!(e = chain_next(fs, &w))) i++;
+    if (e != -1) return -5;
+    if (f) { f->cursor = w.at; f->cursor_index = i; f->chain_epoch = fs->epoch + 1; }
+    if (last_out) *last_out = w.at;
     return (int64_t)i + 1;
 }
 static uint64_t cluster_sector(struct fatfs* fs, uint32_t c) { return fs->data_start + (uint64_t)(c - 2) * fs->cluster_sectors; }
@@ -372,11 +381,14 @@ struct dirent_info {
     uint8_t raw[32]; uint64_t index, sector; unsigned offset, lfn_count; uint64_t lfn_first;
     char name[FAT32_LFN_MAX * 3 + 1];
 };
-/* Next live entry at or after *index (volume labels skipped, dot entries only with `dots`); 1, 0 end, -errno. */
+/* Next live entry at or after *index (volume labels skipped, dot entries only with `dots`); 1, 0 end, -errno.
+ * first: dir_first (1: a directory without a cluster, nothing in it). */
 static int dir_next(struct fatfs* fs, uint32_t first, uint64_t* index, struct dirent_info* out, bool dots) {
     uint16_t lfn[260]; unsigned lfn_units = 0, lfn_expect = 0, lfn_count = 0; uint8_t lfn_sum = 0; uint64_t lfn_first = 0;
+    if (first == 1) return 0;
     fat32_file_t hint; memset(&hint, 0, sizeof(hint)); hint.first = first ? first : fs->root_cluster;
-    for (uint64_t guard = 0; guard < 2097152; guard++) {
+    if (fs->scan_first == hint.first) { hint.cursor = fs->scan_cursor; hint.cursor_index = fs->scan_index; hint.chain_epoch = fs->scan_epoch; }
+    while (*index < DIR_ENTRIES) {
         uint64_t sector; unsigned offset;
         int e = dir_sector(fs, &hint, first, *index, &sector, &offset);
         if (e == -1) return 0; if (e) return e;
@@ -409,9 +421,11 @@ static int dir_next(struct fatfs* fs, uint32_t first, uint64_t* index, struct di
         } else if (dot) strcpy(out->name, d[1] == '.' ? ".." : ".");
         else short_display(d, out->name);
         if (!out->name[0]) short_display(d, out->name);
+        if (!dot && out->name[0] == '.' && (!out->name[1] || (out->name[1] == '.' && !out->name[2]))) out->name[0] = '_';   /* a file that calls itself "." or ".." */
+        fs->scan_first = hint.first; fs->scan_cursor = hint.cursor; fs->scan_index = hint.cursor_index; fs->scan_epoch = hint.chain_epoch;
         return 1;
     }
-    return -5;
+    return 0;
 }
 static uint32_t entry_cluster(struct fatfs* fs, const uint8_t* e) { return (fs->type == 32 ? (uint32_t)get_le16(e + 20) << 16 : 0) | get_le16(e + 26); }
 static void fill_file(struct fatfs* fs, const struct dirent_info* info, uint32_t parent, fat32_file_t* f) {
@@ -447,7 +461,8 @@ static void root_file(struct fatfs* fs, fat32_file_t* f) {
     f->mode = S_IFDIR | (0777 & ~fs->dmask); f->uid = fs->uid; f->gid = fs->gid; f->nlink = 2; f->blocks = fs->cluster_bytes / 512;
     f->mtime = f->ctime = f->atime = f->btime = 315532800LL * 1000000000LL;
 }
-static uint32_t dir_first(struct fatfs* fs, const fat32_file_t* dir) { return dir->dir_lba == MOUNT_ROOT_LBA ? (fs->type == 32 ? fs->root_cluster : 0) : dir->first; }
+/* 0: the root's own region; 1 (never a cluster): a damaged directory without one, empty as on Linux and not the root again. */
+static uint32_t dir_first(struct fatfs* fs, const fat32_file_t* dir) { return dir->dir_lba == MOUNT_ROOT_LBA ? (fs->type == 32 ? fs->root_cluster : 0) : dir->first ? dir->first : 1; }
 static int find(struct fatfs* fs, uint32_t first, const char* name, struct dirent_info* out) {
     uint64_t index = 0; int r;
     while ((r = dir_next(fs, first, &index, out, false)) == 1) {
@@ -460,8 +475,8 @@ static int find(struct fatfs* fs, uint32_t first, const char* name, struct diren
 static void leaf_name(const char* leaf, char* name, unsigned capacity) {
     unsigned n = 0; while (leaf[n] && leaf[n] != '/' && n + 1 < capacity) { name[n] = leaf[n]; n++; } name[n] = 0;
 }
-/* Walk a relative path to its last component's directory. */
-static int walk(struct fatfs* fs, const char* path, fat32_file_t* dir, const char** leaf) {
+/* Walk a relative path to its last component's directory. `avoid` (a first cluster, 0: none): EINVAL when that directory is on the way. */
+static int walk(struct fatfs* fs, const char* path, fat32_file_t* dir, const char** leaf, uint32_t avoid) {
     root_file(fs, dir);
     char part[FAT32_LFN_MAX * 3 + 1];
     for (const char* p = path;;) {
@@ -475,13 +490,14 @@ static int walk(struct fatfs* fs, const char* path, fat32_file_t* dir, const cha
         if (!(info.raw[11] & ATTR_DIR)) return -20;
         uint32_t parent = dir_first(fs, dir);
         fill_file(fs, &info, parent, dir);
+        if (avoid && dir->first == avoid) return -22;
         p = after;
     }
 }
 static int fat_lookup(struct mount* m, const char* path, fat32_file_t* out) {
     struct fatfs* fs = fs_of(m);
     if (!path[0]) { root_file(fs, out); return 0; }
-    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf); if (e) return e;
+    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf, 0); if (e) return e;
     char name[FAT32_LFN_MAX * 3 + 1]; leaf_name(leaf, name, sizeof(name));
     if (!name[0]) { *out = dir; return 0; }
     struct dirent_info info; e = find(fs, dir_first(fs, &dir), name, &info); if (e) return e;
@@ -578,9 +594,10 @@ static int grow(struct fatfs* fs, fat32_file_t* f, uint64_t bytes, uint64_t zero
     uint32_t last; int64_t have = chain_length(fs, f, f->first, &last);
     if (have < 0) return -5;
     uint64_t have_bytes = (uint64_t)have * fs->cluster_bytes;
-    uint64_t need = (bytes + fs->cluster_bytes - 1) / fs->cluster_bytes;
+    uint64_t need = (bytes + fs->cluster_bytes - 1) / fs->cluster_bytes; int e;
+    if (need > (uint64_t)have && (e = room(fs, need - (uint64_t)have))) return e;   /* at once: not after taking every free cluster */
     for (uint64_t count = (uint64_t)have; count < need; count++) {
-        uint32_t fresh; int e = allocate(fs, last, &fresh); if (e) return e;
+        uint32_t fresh; if ((e = allocate(fs, last, &fresh))) return e;
         if (count * fs->cluster_bytes < zero_before && (e = zero_cluster(fs, fresh))) return e;
         if (!f->first) f->first = fresh;
         last = fresh;
@@ -654,7 +671,7 @@ static int fat_readdir(struct mount* m, const fat32_file_t* dir, uint64_t* cooki
 static int find_free_run(struct fatfs* fs, uint32_t first, unsigned count, uint64_t* out) {
     uint64_t run_start = 0; unsigned run = 0;
     fat32_file_t hint; memset(&hint, 0, sizeof(hint)); hint.first = first ? first : fs->root_cluster;
-    for (uint64_t index = 0; index < 65536; index++) {
+    for (uint64_t index = 0; index < DIR_ENTRIES; index++) {
         uint64_t sector; unsigned offset;
         int e = dir_sector(fs, &hint, first, index, &sector, &offset);
         if (e == -1) {
@@ -697,16 +714,21 @@ static void basis_name(const char* name, uint8_t* out) {   /* Windows basis-name
         out[8 + n++] = (uint8_t)c;
     }
 }
+/* ~1 to ~9; then two characters of the name, four random digits and ~1, as Linux: every try reads the whole directory,
+ * so a directory full of similar names must not cost one try per name. */
 static int unique_short(struct fatfs* fs, uint32_t first, const char* name, uint8_t* out) {
+    uint32_t get_random_u32(void);   /* random.c */
     basis_name(name, out);
     unsigned base = 0; while (base < 8 && out[base] != ' ') base++;
-    for (unsigned tail = 1; tail < 1000000; tail++) {
-        char digits[8], reverse[8]; unsigned d = 0, t = tail; do { reverse[d++] = (char)('0' + t % 10); t /= 10; } while (t);
-        unsigned k = 0; digits[k++] = '~'; while (d) digits[k++] = reverse[--d];
-        unsigned keep = base + k > 8 ? 8 - k : base;
+    for (unsigned attempt = 1; attempt < 64; attempt++) {
+        char tail[8]; unsigned k = 0, keep = base < 6 ? base : 6;
+        if (attempt >= 10) {
+            uint32_t r = get_random_u32(); keep = base < 2 ? base : 2;
+            for (; k < 4; r >>= 4) tail[k++] = "0123456789ABCDEF"[r & 15];
+        }
+        tail[k++] = '~'; tail[k++] = attempt < 10 ? (char)('0' + attempt) : '1';
         uint8_t candidate[11]; memcpy(candidate, out, 11);
-        for (unsigned i = keep; i < 8; i++) candidate[i] = ' ';
-        for (unsigned i = 0; i < k; i++) candidate[keep + i] = (uint8_t)digits[i];
+        for (unsigned i = keep; i < 8; i++) candidate[i] = i - keep < k ? (uint8_t)tail[i - keep] : ' ';
         if (!short_taken(fs, first, candidate)) { memcpy(out, candidate, 11); return 0; }
     }
     return -17;
@@ -780,11 +802,11 @@ static int fat_create(struct mount* m, const char* path, uint32_t mode, uint32_t
     struct fatfs* fs = fs_of(m);
     uint32_t type = mode & 0170000;
     if (type != S_IFREG && type != S_IFDIR) return -1;     /* vfat: no symlinks, sockets, fifos or devices */
-    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf); if (e) return e;
+    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf, 0); if (e) return e;
     char name[FAT32_LFN_MAX * 3 + 1]; if ((e = clean_name(leaf, name, sizeof(name)))) return e;
     struct dirent_info info;
     uint32_t parent = dir_first(fs, &dir);
-    if (!find(fs, parent, name, &info)) return -17;
+    if ((e = find(fs, parent, name, &info)) != -2) return e ? e : -17;
     uint8_t entry[32]; uint32_t cluster = 0;
     if (type == S_IFDIR) {
         if ((e = allocate(fs, 0, &cluster))) return e;
@@ -804,7 +826,7 @@ static int fat_create(struct mount* m, const char* path, uint32_t mode, uint32_t
 }
 static int fat_unlink(struct mount* m, const char* path, int directory, fat32_file_t* victim) {
     struct fatfs* fs = fs_of(m);
-    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf); if (e) return e;
+    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf, 0); if (e) return e;
     char name[FAT32_LFN_MAX * 3 + 1]; leaf_name(leaf, name, sizeof(name));
     struct dirent_info info; uint32_t parent = dir_first(fs, &dir);
     if ((e = find(fs, parent, name, &info))) return e;
@@ -813,7 +835,7 @@ static int fat_unlink(struct mount* m, const char* path, int directory, fat32_fi
     if (directory == 0 && victim->is_dir) return -21;
     if (victim->is_dir) {   /* only "." and ".." may remain */
         uint64_t index = 0; struct dirent_info child;
-        int r = dir_next(fs, victim->first, &index, &child, false);
+        int r = dir_next(fs, dir_first(fs, victim), &index, &child, false);
         if (r < 0) return r;
         if (r == 1) return -39;
     }
@@ -833,8 +855,8 @@ static int fat_release(struct mount* m, fat32_file_t* f) {
 static int fat_rename(struct mount* m, const char* from, const char* to, unsigned flags, fat32_file_t* moved, fat32_file_t* replaced) {
     struct fatfs* fs = fs_of(m);
     fat32_file_t sdir, tdir; const char *sleaf, *tleaf;
-    int e = walk(fs, from, &sdir, &sleaf); if (e) return e;
-    if ((e = walk(fs, to, &tdir, &tleaf))) return e;
+    int e = walk(fs, from, &sdir, &sleaf, 0); if (e) return e;
+    if ((e = walk(fs, to, &tdir, &tleaf, 0))) return e;
     char sname[FAT32_LFN_MAX * 3 + 1], tname[FAT32_LFN_MAX * 3 + 1];
     leaf_name(sleaf, sname, sizeof(sname));
     if ((e = clean_name(tleaf, tname, sizeof(tname)))) return e;
@@ -842,19 +864,10 @@ static int fat_rename(struct mount* m, const char* from, const char* to, unsigne
     struct dirent_info source, target;
     if ((e = find(fs, sparent, sname, &source))) return e;
     fat32_file_t sfile; fill_file(fs, &source, sparent, &sfile);
-    if (sfile.is_dir) {   /* not into itself or a descendant: walk tparent's ".." chain */
-        uint32_t walker = tparent;
-        for (unsigned depth = 0; depth < 1024; depth++) {
-            if (walker == sfile.first) return -22;
-            if (!walker || (fs->type == 32 && walker == fs->root_cluster)) break;
-            uint64_t index = 0; struct dirent_info up; int r;
-            uint32_t next = 0; bool found = false;
-            while ((r = dir_next(fs, walker, &index, &up, true)) == 1) if (!memcmp(up.raw, "..         ", 11)) { next = entry_cluster(fs, up.raw); found = true; break; }
-            if (!found) break;
-            walker = next;
-        }
-    }
-    bool exists = !find(fs, tparent, tname, &target);
+    /* not into itself or a descendant: its first cluster must not be on the way to the target (the ".." entries on the medium are not asked) */
+    if (sfile.is_dir && sfile.first && (e = walk(fs, to, &tdir, &tleaf, sfile.first))) return e;
+    if ((e = find(fs, tparent, tname, &target)) && e != -2) return e;
+    bool exists = !e;
     memset(replaced, 0, sizeof(*replaced));
     if (exists && target.sector == source.sector && target.offset == source.offset) {
         if (!strcmp(target.name, tname)) { *moved = sfile; return 0; }   /* same name: nothing to do */
@@ -863,7 +876,7 @@ static int fat_rename(struct mount* m, const char* from, const char* to, unsigne
         if (flags & 1) return -17;
         fat32_file_t tfile; fill_file(fs, &target, tparent, &tfile);
         if (tfile.is_dir != sfile.is_dir) return tfile.is_dir ? -21 : -20;
-        if (tfile.is_dir) { uint64_t index = 0; struct dirent_info child; int r = dir_next(fs, tfile.first, &index, &child, false); if (r < 0) return r; if (r == 1) return -39; }
+        if (tfile.is_dir) { uint64_t index = 0; struct dirent_info child; int r = dir_next(fs, dir_first(fs, &tfile), &index, &child, false); if (r < 0) return r; if (r == 1) return -39; }
         if ((e = erase_entry(fs, tparent, target.lfn_first, target.lfn_count + 1))) return e;
         ident_set(fs, slot_of(fs, target.sector, target.offset), fresh_ino(fs));
         *replaced = tfile; replaced->detached = true;
@@ -876,7 +889,7 @@ static int fat_rename(struct mount* m, const char* from, const char* to, unsigne
     if ((e = insert_entry(fs, tparent, tname, entry, &placed))) { insert_entry(fs, sparent, source.name, entry, NULL); return e; }
     ident_set(fs, sslot, fresh_ino(fs));
     ident_set(fs, slot_of(fs, placed.sector, placed.offset), identity);
-    if (sfile.is_dir && sparent != tparent) {   /* the moved directory's '..' */
+    if (sfile.is_dir && sfile.first && sparent != tparent) {   /* the moved directory's '..' */
         uint64_t sector; unsigned offset;
         if (!dir_sector(fs, NULL, sfile.first, 1, &sector, &offset)) {
             uint8_t* s = sector_get(fs, sector);
