@@ -341,6 +341,8 @@ static void global_file(struct output* out, unsigned index) {
         decimal(out, (uint64_t)(unsigned)native_get_dmesg_restrict()); text(out, "\n");
     } else if (!strcmp(name, "kallsyms")) {
         kallsyms_emit(out);
+    } else if (!strcmp(name, "sys/fs/file-max")) {
+        uint64_t fd_records_max(void); decimal(out, fd_records_max()); text(out, "\n");   /* kernel.c descriptor_room */
     } else if (!strcmp(name, "sys/kernel/nexus_crash_dir")) {
         const char* crashlog_archive_dir(void); const char* dir = crashlog_archive_dir(); if (*dir) { text(out, dir); text(out, "\n"); }
     } else if (!strcmp(name, "kmemleak")) {

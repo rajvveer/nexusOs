@@ -2885,6 +2885,36 @@ Hibernation is not part of this (power agent).
   - The owner takes the BKL first when it wakes (`lock_urgent`).
   - A disk wait sleeps only with no spinlock other than its own vm_lock. `blockio.spin` restores the old behaviour.
 
+### State over a sleep: the rules, and a boot option that finds what breaks them (security review, 2026-12-24)
+- A system call lets others run in an explicit wait (`task_wait_*`), in disk and file-system work, when it releases the
+  last reference of a description, and in a request to a FUSE daemon (as long as the daemon likes). User memory access inside
+  a handler never does. What was read before such a point is held by a reference or looked up again
+  (`task_yields()` changes when the task slept). Found in this review and fixed:
+  - a page fault that got its frame from the reserve after a sleep, an open that waited for a lease, a mount table walk;
+  - a **walk along a global list whose body closes something**: exec and the release of a descriptor table followed `files`
+    while another task's prune freed the entry just closed. They go by descriptor number now;
+  - a **new description is visible before its call has returned**: another thread may close the number while O_TRUNC waits
+    for a FUSE daemon. The openers `call_keep()` it; chdir and truncate check what the number names afterwards;
+  - the socket garbage collector starts again when a discard slept: sockets made meanwhile carry no mark yet;
+  - **unmapping releases files**, and the last user of an unlinked file waits for its disposal: `area_unmap()` takes all
+    areas off the list before it releases the first, mmap(MAP_FIXED) and mremap(MREMAP_FIXED) look at the list again;
+  - the **records of unlinked files** (inode.c `orphans_dispose()`): one task disposes of a record (`busy`); a second close
+    during a FUSE daemon's RELEASE freed it twice.
+- **`test.sleep-delay=N`** (microseconds, off by default): every such point takes a pseudo-random time up to N longer, the
+  big lock released (`delay()`, blockio.c). `tests/test_x64_kabi.py` and `test_x64_kabi3.py` pass it with
+  `--cmdline test.sleep-delay=2000 --only smp4`; any test does through fw_cfg `opt/nexus/cmdline`. A debug kernel shows
+  more, as freed pages are poisoned: `build.py build --debug`, then `--image arch/x86_64/out/nexus64-debug.img`.
+- Limits that count everything a user holds: RLIMIT_NPROC counts threads, io_uring workers and exits nobody collected, its
+  default (and RLIMIT_SIGPENDING's) is memory pages / 64 as in Linux, at most 63408; `fs.pipe-user-pages-soft/-hard` count
+  pipe capacity; `fs.file-max` (a tenth of the memory, as every descriptor is a page here; one user gets half) gives ENFILE.
+  Root (CAP_SYS_ADMIN, CAP_SYS_RESOURCE) is exempt.
+- **Android's container** (android_user.c `confine()`): init runs with a capability bounding set without modules, raw I/O,
+  reboot, clock, MAC, BPF and perf; a seccomp filter refuses pivot_root, chroot, swap, kexec, module, file-handle and perf
+  calls; a devices group allows only the nodes it was given; its own IPC namespace; /sys, /proc/sys (but net) and
+  sysrq-trigger are read-only. no_new_privs is not set, because programs inside may rely on set-user-ID bits or file
+  capabilities (run-as, su); what they can gain ends at the bounding set and the filter. A user namespace is still missing:
+  uid 0 and 1000 inside are the host's.
+
 ### Tests
 - `python -I tests\test_x64_swap.py <work> [--only api,stress,oom,ext4,debian] [--smp 1,2,4] [--repeat N] [--desktop-disk IMG]`.
   - It boots `arch/x86_64/swap_user.c` as `/sbin/init` (as root) in a 256 MiB guest.

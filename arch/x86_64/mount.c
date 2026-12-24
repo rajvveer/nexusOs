@@ -1753,6 +1753,14 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
     if ((error = mnt_parent_access(path))) return error;
     return mnt_create_node(path, type | ((uint32_t)mode & 07777), (uint32_t)dev, NULL, &file);
 }
+/* A punched or zeroed range reads as zeros through the page cache and every mapping too. */
+static void cache_zero(struct memory_file* cache, uint64_t offset, uint64_t end) {
+    for (uint64_t at = offset & ~4095ULL; at < end && at < cache->size; at += 4096) {
+        uint64_t frame = memory_file_page(cache, at / 4096, false); if (!frame) continue;
+        uint64_t from = at < offset ? offset - at : 0, to = end - at < 4096 ? end - at : 4096;
+        memset((uint8_t*)phys_to_virt(frame) + from, 0, to - from);
+    }
+}
 int64_t fsext_call(struct registers* registers);
 int64_t mnt_vfs_call(struct registers* r) {
     { int64_t result; if (cgroupfs_attribute(r, &result)) return result; }
@@ -1818,6 +1826,7 @@ int64_t mnt_vfs_call(struct registers* r) {
         if (!e) { e = m->ops->fallocate(m, disk, (unsigned)r->rsi, r->rdx, r->r10); disk->mount = m->id; }
         unpin(m); if (e) return e;
         if (cache) { if (own) cache->disk = *disk; if (disk->size > cache->size) { cache->size = disk->size; cache->valid_size = disk->size; } }
+        if (cache && (r->rsi & 0x12)) cache_zero(cache, r->rdx, r->rdx + r->r10);   /* punched or zeroed */
         file_refresh_views(disk); return 0;
     }
     }
