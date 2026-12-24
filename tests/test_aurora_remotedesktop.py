@@ -6,8 +6,10 @@ python -I tests/test_aurora_remotedesktop.py [WORK] [--disk DESKTOP64.img] [--tc
 
 The desktop disk (read only; media_install.py --groups screencast) boots with this tree's Aurora, portal backend and
 portal-test (arch/x86_64/portal_test_user.c "remotedesktop"):
+  0. the consent dialog alone, for a request nobody wants: Enter pressed 12 times while it opens and once more later
+     (Cancel has the focus) allows nothing;
   1. RemoteDesktop.CreateSession + SelectDevices (keyboard|pointer, persist_mode 2) + ScreenCast.SelectSources (monitor) +
-     RemoteDesktop.Start: Aurora's picker asks "Allow Remote Control" (Enter allows): devices 3, one stream, a token;
+     RemoteDesktop.Start: Aurora's picker asks "Allow Remote Control" (Tab, Enter allows): devices 3, one stream, a token;
   2. NotifyPointerMotionAbsolute on that stream + NotifyPointerButton click the dock's Calculator: it opens;
   3. a press on its title bar, NotifyPointerMotion x10, release: Aurora moves the window by exactly (+300,+150);
   4. Notes on an empty file, NotifyKeyboardKeycode "remote" + NotifyKeyboardKeysym "OK!" (Shift added for the keysyms)
