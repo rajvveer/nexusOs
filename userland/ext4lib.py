@@ -1368,7 +1368,7 @@ def journal_scan(fs, js, verbose=False):
     if not v3:
         tag_bytes = (12 if js['incompat'] & JBD2_64BIT else 8) + (2 if js['incompat'] & JBD2_CSUM_V2 else 0)
     seq, blk = js['sequence'], js['start']
-    txns, revoked, cur = [], {}, []
+    txns, revoked, cur, gone = [], {}, [], []   # gone: this transaction's revoked blocks, which count once it is committed
     steps = 0
 
     def nxt(b):
@@ -1410,7 +1410,9 @@ def journal_scan(fs, js, verbose=False):
                 if stored != crc32c(seed, bytes(r)):
                     break
             txns.append((seq, cur))
-            cur = []
+            for b in gone:
+                revoked[b] = max(revoked.get(b, 0), seq)
+            cur, gone = [], []
             seq = (seq + 1) & 0xFFFFFFFF
             blk = nxt(blk)
             steps += 1
@@ -1421,7 +1423,7 @@ def journal_scan(fs, js, verbose=False):
             off = 16
             while off + width <= count:
                 b = struct.unpack_from('>Q' if width == 8 else '>I', raw, off)[0]
-                revoked[b] = max(revoked.get(b, 0), seq)
+                gone.append(b)
                 off += width
             blk = nxt(blk)
             steps += 1
