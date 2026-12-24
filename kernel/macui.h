@@ -48,7 +48,7 @@ enum { UF_UI = 0, UF_UIB, UF_SMALL, UF_TITLE, UF_HUGE, UF_COUNT };
 #define UI_ACT_CAPTURE_STOP  148   /* Aurora: the menu bar's screen-sharing indicator: stop all captures (aurora_screencopy.h) */
 #define UI_ACT_SETTINGS   50     /* Aurora: System Settings (aurora-app settings) */
 #define UI_ACT_INPUT_NEXT 51     /* Aurora: the next keyboard layout (menu bar input menu) */
-#define UI_ACT_REMOTE_STOP 149   /* Aurora: the menu bar's remote-control indicator: stop every remote session (aurora_remote.h) */
+#define UI_ACT_REMOTE_STOP 155   /* Aurora: the menu bar's remote-control indicator: stop every remote session (aurora_remote.h); 47 and 149..154 are AURORA_ACTION_* of the aurora_*.h headers */
 
 /* Colour helpers */
 uint32_t ui_mix(uint32_t dst, uint32_t src, int a);      /* a = 0..256 */
