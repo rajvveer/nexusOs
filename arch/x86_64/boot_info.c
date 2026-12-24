@@ -103,13 +103,41 @@ static void fw_cfg_cmdline(void) {
     boot_info.cmdline[used] = 0;
 }
 
+/* BIOS: the compressed image's stub (zboot.c) left its CRNG entropy and kernel.bin's built-in command line at
+ * NEXUS_BIOS_HANDOFF; the built-in line goes first (boot_value takes the first value), the block is wiped. */
+static void bios_handoff(void) {
+    volatile struct nexus_bios_handoff* h = phys_to_virt(NEXUS_BIOS_HANDOFF);
+    if (h->magic != NEXUS_BIOS_HANDOFF_MAGIC) return;
+    unsigned size = h->seed_size <= sizeof(boot_info.rng_seed) ? h->seed_size : sizeof(boot_info.rng_seed);
+    for (unsigned i = 0; i < size; i++) boot_info.rng_seed[i] = h->seed[i];
+    boot_info.rng_seed_size = size; boot_info.rng_seed_flags = h->seed_flags;
+    char line[NEXUS_BOOT_CMDLINE_MAX]; unsigned n = 0;
+    for (; n + 1 < sizeof(line) && h->cmdline[n]; n++) line[n] = h->cmdline[n] >= ' ' && h->cmdline[n] < 127 ? h->cmdline[n] : ' ';
+    line[n] = 0;
+    if (n) {
+        unsigned rest = (unsigned)strlen(boot_info.cmdline);
+        if (rest && n + 1 < sizeof(line)) line[n++] = ' ';
+        for (unsigned i = 0; i < rest && n + 1 < sizeof(line); i++) line[n++] = boot_info.cmdline[i];
+        line[n] = 0; memcpy(boot_info.cmdline, line, n + 1);
+    }
+    for (unsigned i = 0; i < sizeof(*h); i++) ((volatile uint8_t*)h)[i] = 0;
+}
+
 static void print_number(uint64_t value) { char text[12]; uint_to_str((uint32_t)value, text); vga_print(text); }
 void boot_info_init(void) {
     const struct nexus_boot_info* uefi = boot_info_physical ? phys_to_virt(boot_info_physical) : NULL;
     if (uefi && uefi->magic == NEXUS_BOOT_MAGIC && uefi->version == NEXUS_BOOT_VERSION &&
-        (uefi->size == sizeof(boot_info) || uefi->size == NEXUS_BOOT_INFO_V1_SIZE) && uefi->memory_count <= NEXUS_BOOT_MEMORY_MAX) {
+        (uefi->size == sizeof(boot_info) || uefi->size == NEXUS_BOOT_INFO_V2_SIZE || uefi->size == NEXUS_BOOT_INFO_V1_SIZE) &&
+        uefi->memory_count <= NEXUS_BOOT_MEMORY_MAX) {
         memset(&boot_info, 0, sizeof(boot_info));
-        memcpy(&boot_info, uefi, uefi->size);                 /* an older loader has no display block */
+        memcpy(&boot_info, uefi, uefi->size);                 /* an older loader has no display block / no CRNG seed */
+        boot_info.cmdline_refused[NEXUS_BOOT_CMDLINE_MAX - 1] = 0;
+        for (unsigned i = 0; boot_info.cmdline_refused[i]; i++)
+            if (boot_info.cmdline_refused[i] < ' ' || boot_info.cmdline_refused[i] > '~') boot_info.cmdline_refused[i] = '?';
+        if (uefi->size == sizeof(boot_info)) {                /* the loader's copy of the seed is not left in its memory */
+            memset((void*)((struct nexus_boot_info*)uefi)->rng_seed, 0, sizeof(uefi->rng_seed));
+            if (boot_info.rng_seed_size > sizeof(boot_info.rng_seed)) boot_info.rng_seed_size = sizeof(boot_info.rng_seed);
+        }
         boot_info.cmdline[NEXUS_BOOT_CMDLINE_MAX - 1] = 0;
         struct nexus_boot_display* d = &boot_info.display;
         if (d->edid_size > sizeof(d->edid)) d->edid_size = sizeof(d->edid);
@@ -119,6 +147,7 @@ void boot_info_init(void) {
     } else {
         memset(&boot_info, 0, sizeof(boot_info));
         bios_boot_info();
+        bios_handoff();
         /* boot2.asm (x86-64): D held while stage 2 started -> diagnostics (diag.c) */
         if (*(volatile uint32_t*)phys_to_virt(0x97F0) == 0x47414944) {
             unsigned used = (unsigned)strlen(boot_info.cmdline);
@@ -139,7 +168,10 @@ void boot_info_print(void) {
     if (boot_info.cmdline[0]) { vga_print(" cmdline=\""); vga_print(boot_info.cmdline); vga_print("\""); }
     vga_print("\n");
     vga_print("[64] SECUREBOOT firmware="); vga_print(boot_info.flags & NEXUS_BOOT_SECURE_BOOT ? "on" : "off");
-    vga_print(" kernel_verified="); vga_print(boot_info.flags & NEXUS_BOOT_KERNEL_VERIFIED ? "yes" : "no"); vga_print("\n");
+    vga_print(" kernel_verified="); vga_print(boot_info.flags & NEXUS_BOOT_KERNEL_VERIFIED ? "yes" : "no");
+    if (boot_info.flags & NEXUS_BOOT_CMDLINE_POLICY) vga_print(" cmdline=signed+allowlist");
+    vga_print("\n");
+    if (boot_info.cmdline_refused[0]) { vga_print("[64] SECUREBOOT refused unsigned kernel options: "); vga_print(boot_info.cmdline_refused); vga_print("\n"); }
 }
 bool boot_secure_boot(void) { return (boot_info.flags & NEXUS_BOOT_SECURE_BOOT) != 0; }
 bool boot_kernel_verified(void) { return (boot_info.flags & NEXUS_BOOT_KERNEL_VERIFIED) != 0; }

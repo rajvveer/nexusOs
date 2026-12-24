@@ -38,6 +38,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
+MKUEFI = ['cargo', 'run', '--quiet', '--release', '--locked', '--manifest-path',
+          ROOT / 'userland/native/Cargo.toml', '--bin', 'mkuefi', '--']
 HERE = ROOT / 'arch/x86_64'
 OUT = HERE / 'out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
@@ -117,6 +119,25 @@ def wait_status(qmp, status, timeout):
         if qmp.command('query-status')['status'] == status: return
         time.sleep(0.1)
     raise AssertionError('guest never reached ' + status)
+
+
+def other_kernel_media(path):
+    """Boot media of 'another kernel': kernel.bin is a compressed image (arch/x86_64/zimage.py), so the flat image is
+    unpacked, one byte of a .rodata string changed (its build identity - the hibernation kernel identity - changes with it)
+    and packed again (without a KASLR table: it boots at the linked addresses), then put on a floppy or a UEFI ESP."""
+    zimage = module('suspend_zimage', HERE / 'zimage.py')
+    flat = bytearray(zimage.unpack((OUT / 'kernel.bin').read_bytes()))
+    at = flat.index(b'custom kernel development target'); flat[at] ^= 0x20
+    kernel = zimage.pack((OUT / 'zboot.bin').read_bytes(), bytes(flat))
+    if isinstance(kernel, tuple): kernel = kernel[0]   # zimage.pack returns (kernel.bin, flat image) since boot3's M2
+    if options.uefi:
+        staged = path.with_suffix('.bin'); staged.write_bytes(kernel)
+        subprocess.run([*MKUEFI, str(OUT / 'BOOTX64.EFI'), str(staged), str(path)], check=True, stdout=subprocess.DEVNULL)
+        staged.unlink()
+    else:
+        stage2 = bytearray((OUT / 'boot2.bin').read_bytes()); struct.pack_into('<H', stage2, 0x7F4, (len(kernel) + 511) // 512)
+        path.write_bytes(((OUT / 'boot.bin').read_bytes() + bytes(stage2) + kernel).ljust(2949120, b'\0'))
+    return path
 
 
 def boot(tag, config, devices=False, root='nvme', extra=(), again=False, floppy=None, files=(), gpu=False):
@@ -327,8 +348,7 @@ def hibernate(tag, variant, config='s disk 1'):
             at = AREA_LBA * 512 + header['data_offset'] + header['data_bytes'] // 2
             f.seek(at); data = bytearray(f.read(16)); f.seek(at); f.write(bytes(b ^ 0x5A for b in data))
     elif variant == 'kernel':
-        floppy = WORK / (tag + '-other.img'); image = bytearray((OUT / ('nexus64-uefi.img' if options.uefi else 'nexus64.img')).read_bytes())
-        at = image.index(b'custom kernel development target'); image[at] ^= 0x20; floppy.write_bytes(bytes(image))
+        floppy = other_kernel_media(WORK / (tag + '-other.img'))
     elif variant == 'disk':
         changed = WORK / (tag + '.changed'); changed.write_bytes(b'changed while hibernated\n')
         fatput.main(['fatput', str(disk), 'put', str(changed), 'home/nexus/changed-while-hibernated'])

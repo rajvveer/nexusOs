@@ -371,7 +371,7 @@ def disk_stamp(commands, images, fat2ext4):
 
 
 FLOPPY_BYTES = 2949120          # x86-64 BIOS boot image: 2.88 MB floppy (80 x 2 x 36 sectors of 512 bytes)
-KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of kernel
+KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of (compressed, zimage.py) kernel.bin
 # Kernel sources compiled for size: device setup, management interfaces and rare paths. The space goes to the code that
 # every system call, page and packet runs through.
 SIZE_FIRST = frozenset(('bluetooth', 'bt_mgmt', 'bt_l2cap', 'bt_rfcomm', 'bt_smp', 'btusb', 'nl80211', 'wifi', 'exfat', 'iso9660',
@@ -398,12 +398,12 @@ def flat_kernel(elf):
             continue
         if filesz > memsz or offset > len(elf) or filesz > len(elf) - offset:
             raise ValueError('Truncated kernel segment')
-        if va != pa + KERNEL_VMA or pa < 0x100000 or pa + memsz > 0x600000:   # image + BSS within 6 MiB (linker.ld)
+        if va != pa + KERNEL_VMA or pa < 0x100000 or pa + memsz > 0x800000:   # image + BSS within 8 MiB (linker.ld, boot_info.h)
             raise ValueError('Kernel segment outside bootstrap mapping')
         if not filesz:
             continue
         begin, end = pa - 0x100000, pa - 0x100000 + filesz
-        if end > KERNEL_MAX or any(begin < b and end > a for a, b in ranges):
+        if end > 0x700000 or any(begin < b and end > a for a, b in ranges):
             raise ValueError('Overlapping/oversized kernel segments')
         ranges.append((begin, end))
         if end > len(image):
@@ -651,7 +651,7 @@ def build():
     drivers.append(OUT / 'netlink.o')
     for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211'):  # native network core (netdev.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init
+    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
@@ -683,8 +683,13 @@ def build():
     make(zig, 'cc', '-target', 'x86_64-uefi-msvc', '-std=c11', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
         '-mno-stack-arg-probe', '-mno-red-zone', '-mno-sse', '-mno-mmx', '-msoft-float', '-nostdlib', '-g0',
         '-Wall', '-Wextra', '-Werror', HERE / 'uefi/bootx64.c', '-o', OUT / 'BOOTX64.EFI')
+    # kernel.bin = compressed image (zimage.py: BIOS stub + DEFLATE payload + the KASLR table from kernel-relocs.elf; every
+    # loader unpacks it); kernel-flat.bin stays (with the build identity zimage.py stores in kaslr_info)
+    zimage_spec = importlib.util.spec_from_file_location('nexus_zimage', HERE / 'zimage.py')
+    zimage = importlib.util.module_from_spec(zimage_spec); zimage_spec.loader.exec_module(zimage)
+    zimage.stub_commands(zig, nasm, HERE, OUT, make)
     jobs.run()
-    (OUT / 'kernel.bin').write_bytes(flat_kernel((OUT / 'kernel.elf').read_bytes()))
+    zimage.build(OUT, flat_kernel((OUT / 'kernel.elf').read_bytes()))
     boot = (OUT / 'boot.bin').read_bytes()
     stage2 = (OUT / 'boot2-unpatched.bin').read_bytes()
     kernel = (OUT / 'kernel.bin').read_bytes()

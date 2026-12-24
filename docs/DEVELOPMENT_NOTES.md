@@ -222,10 +222,11 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   timerfd/signalfd, the journal flood, SMAP default-on, the FAT lost-cluster cause, fatput rmdir, workspace paths in the
   scripts pkg2 converted, Notepad++ x86 under Wine - see the wave-2 sections below):
   the `test_x64_hda` click is QEMU's timer-mode hda-codec overrun, attributed by the test (hw2 section; interleaved on the merged tree 2026-11-12: test_x64_hda 4/4 vs base 4/4, test_x64_audio 4/4 vs base 4/4);
-  **security**: Secure Boot signs KERNEL.BIN only - the command line (EFI LoadOptions, `\EFI\NEXUS\CMDLINE.TXT`) is not
-  signed, so ESP access can set `lockdown=none`, `nosmap`, `roothash=`, `init=` (needs a signed/built-in command line or
-  an allowlist under Secure Boot); the kernel has no entropy source besides RDRAND (Bluetooth SC pairing, getrandom on
-  CPUs without it); KASLR has no boot-time slide; the desktop owner (uid 1000) still administers the network implicitly
+  **security**: the command line is covered under Secure Boot (signed built-in line + allowlist) and KASLR has a boot-time
+  slide: see "Boot chain" below; unsigned `root=`/`cryptroot=` still pick the root volume under Secure
+  Boot (no measured boot/TPM), the physical load address and the direct-map base are not randomized; the kernel has no
+  entropy source besides RDRAND (Bluetooth SC pairing, getrandom on CPUs without it; the loaders now hand a seed to
+  the kernel); the desktop owner (uid 1000) still administers the network implicitly
   (netlink.c `desktop_owner`): moving the Network panel and the Wi-Fi supplicant behind nexus-polkitd needs a root
   network service first (FAT32 roots have no set-ID and no root process);
   **desktop**: logind InteractiveAuthorization through the broker, the ScreenCast portal (PipeWire; timerfd/signalfd/
@@ -1425,6 +1426,75 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   dialog's exec and its connection (the kernel reports TracerPid 0); the fully trusted path is a prompt drawn by
   Aurora itself. Logind's challenges still answer InteractiveAuthorizationRequired; switching users needs the target's
   password even for the previous user (macOS behaviour).
+
+## Boot chain: compressed kernel, KASLR slide, Secure Boot command line, boot time (wave 3, boot3, 2026-11-12)
+
+- **Compressed kernel.bin (M1)**: `arch/x86_64/zimage.py` packs the flat image (`out/kernel-flat.bin`) into
+  `out/kernel.bin` = NXKRNL64 header **version 2** + a 32-bit BIOS stub (`zboot.asm` + `zboot.c`, i686, runs at 16 MiB)
+  + the image as one raw DEFLATE stream + the KASLR relocation table + a 256-byte built-in command line. Every boot
+  path loads that file: BIOS stage 2 (floppy, El Torito, BIOS boot partition; `boot/boot2.asm` loads it at 0x100000 as
+  before) jumps into the stub, which copies itself to 16 MiB, unpacks (`inflate.h`, own bounds-checked decoder, CRC-32)
+  and jumps to start32; BOOTX64.EFI verifies the signature over the compressed file and unpacks it itself. Version 1
+  (flat) still boots. Image + BSS limit 8 MiB (linker.ld, `NEXUS_KERNEL_LIMIT` in boot_info.h; OVMF keeps 8 MiB.. for
+  itself), text/rodata 4 KiB-protected up to 8 MiB (`protect_kernel` image_pt). Sizes: kernel.bin 1.43 MB (flat
+  2.77 MB, DEFLATE 50.5%); floppy headroom 1.51 MB compressed (~3 MB of kernel growth), image+BSS headroom 3.37 MB.
+  `zimage.py info|unpack|relocs|cmdline KERNEL.BIN`. Record: `C:\nexustest\wave3\boot3_M1.md`.
+- **KASLR (M2)**: the loaders pick a random 2 MiB-aligned slide in [0, 1016 MiB] (509 slots; entropy: UEFI
+  EFI_RNG_PROTOCOL, RDSEED, RDRAND, folded with TSC/PIT jitter; without RDSEED/RDRAND the boot log says WEAK) and add it
+  to the ~25,900 in-image absolute relocation sites (table from `kernel-relocs.elf`, checked byte-identical to the
+  shipped image; `kaslr_boot.h` validates every entry before writing). `kaslr.c` holds `kaslr_info` (slide, flags,
+  slots, the build's SHA-256 of the unrelocated text+rodata); start32 maps the image at KERNEL_VMA + slide through
+  `boot_kpd` (entry.asm), `virt_to_phys` subtracts the slide (native.h; `kaslr_offset()` is the accessor for
+  symbolizers), protect_kernel unmaps the rest of the image window. `/proc/kallsyms` reveals slid addresses
+  (kptr_restrict + CAP_SYSLOG as before); the crash path prints `[64] KERNEL_OFFSET`; `arch/x86_64/ksymbolize.py LOG`
+  symbolizes RIP/KERNEL_STACK lines with the logged slide. Hibernation: the identity is the build SHA (the same for
+  every slide); the image records its slide and the resuming kernel jumps into the image's layout (CR3 switch and a
+  small GDT through the direct map: `hibernate_restore_tail`, pm_asm.asm). `nokaslr` keeps the linked addresses;
+  `kaslr.slide=N` forces one (tests; refused under Secure Boot). Boot log:
+  `[64] KASLR on slide=0x... text=0x... slots=509 by=bios-stub|uefi entropy=efi-rng+rdseed+rdrand+tsc`.
+  Not randomized: the physical load address (0x100000) and the direct-map base. Callers must not call an undefined
+  weak function directly (its PC-relative displacement cannot be relocated; kernel.c's CRNG hook calls indirectly).
+- **CRNG seed seam (sec3)**: struct nexus_boot_info gains at its end `rng_seed_size, rng_seed_flags, rng_seed[64]`
+  (UEFI: EFI_RNG + RDSEED/RDRAND/TSC; BIOS: the stub's hand-off block at 0x9A00, `struct nexus_bios_handoff`, copied and
+  wiped by boot_info.c) and `cmdline_refused[256]`; kernel.c feeds the seed to sec3's weak `random_add_bootloader` and
+  wipes it. A loader starting a pre-wave-3 kernel passes the old boot_info size (A/B rollbacks stay bootable).
+- **Secure Boot covers the command line (M3)**: under firmware Secure Boot the command line is kernel.bin's built-in
+  line (signed with the kernel; `zimage.py cmdline kernel.bin "..."` or `NEXUS_KERNEL_CMDLINE` at build time, then
+  sign), the loader's own options (nexus.secureboot=1, A/B, `diag` when D is held), then only the options of
+  CMDLINE.TXT / EFI LoadOptions that `uefi/cmdline_policy.h` allows: `rootwait noresume diag quiet noswap
+  lockdown=confidentiality` + hardware workarounds (`noioapic noapic nox2apic x2apic nosmp acpi=off acpi.noaml nohz=off
+  tsc=pmtimer|hpet tick=pit|lapic nvme.apst=keep usb-storage.no_uas hda.* ac97.capture=line rd.lvm=0 lvm=0 rd.md=0 md=0
+  raid=noautodetect nexus.install.encrypt nexus.install.poweroff`) and the keys `root= resume= resume_offset=
+  cryptroot= cryptroot.name= cryptroot.tries= rd.luks.uuid= rd.lvm.vg= rd.lvm.lv= vconsole.keymap=
+  rd.vconsole.keymap= video= diag.wait= acpi_osi= nexus.install= loglevel=`; the A/B keys only from LoadOptions
+  carrying nexus.chained=1. Everything else (lockdown=none|integrity, nosmap, nokaslr, kaslr.slide=, init=, roothash=,
+  nexus.slot=, nexus.secureboot=, kguard.probe, traces, test hooks, nexus.install.yes, unknown words) is refused:
+  `Secure Boot: refused unsigned kernel option X (CMDLINE.TXT|LoadOptions)` on the console/COM1 and
+  `[64] SECUREBOOT refused unsigned kernel options: ...` in the kernel log; `[64] SECUREBOOT ... cmdline=signed+allowlist`.
+  QEMU fw_cfg `opt/nexus/cmdline` is hypervisor input and not filtered. A/B bundles carry the signed built-in line in
+  their kernel.bin. Also: a hibernation image is not restored under kernel lockdown (CRC-checked, not authenticated).
+  Residual risks: unsigned `root=`/`cryptroot=` still choose the root volume (redirection to another partition stays
+  possible; needs measured boot/TPM); someone who can write EFI boot entries can choose the other signed A/B slot
+  (rollback to an older signed kernel).
+- **Boot time (M4)**, WHPX, launcher machine (q35, NVMe, e1000e, xHCI, AC97, 4 CPUs, 2 GiB), QEMU start ->
+  `[64] LOADING /sbin/init` (`tests/boot_phases.py DISK WORK [--uefi]`, host timestamps of every serial line):
+  BIOS 2.82 s -> 1.80 s, UEFI 2.47 s -> 2.21 s (OVMF itself varied 1.10-1.37 s between runs; the loader phase
+  0.63 -> 0.18 s, USB 0.27 -> 0.18 s). Cuts: stage 2's D-key window 0.5 s -> 0.1 s and multi-sector INT 13h reads (a
+  track / a 32 KiB chunk per call; the floppy read was 0.65 s) - x86-64 parts of boot2.asm only, the i386 stage 2 is
+  byte-identical; the compressed kernel (1.36 MB less to read); UEFI loader D-key window 300 -> 60 ms and the A/B root
+  search connects only PCI storage/USB controllers instead of every handle (180 ms + a 94 ms ExitBootServices: the
+  firmware's network stack); USB root ports debounced together (one 100 ms TATTDB instead of one per device, usb.c).
+  Not ours: QEMU/WHPX start ~0.6 s, SeaBIOS ~0.3 s, OVMF ~1.1-1.4 s. Left: SMP/TSC sync 50 ms, AHCI link settle 100 ms
+  (Linux's debounce timing), LAPIC/TSC calibration, boot self-tests (~80 ms; kept, tests grep their markers).
+- **Tests**: `tests/test_x64_zboot.py [--whpx]` (format, inflate fuzz vs zlib on x86-64+i686, corrupt/short images,
+  flat v1, BIOS/UEFI boots, +1.5 MiB / 8 MiB headroom relinks), `tests/test_x64_kaslr_boot.py [--whpx]` (table vs
+  kaslr.py, C applier vs zimage.slid, hostile tables, identity, slot choice, forced/random/weak/UEFI/SMP boots, kallsyms
+  address = kernel.elf + slide, kguard faults symbolized), `tests/test_x64_sb_cmdline.py` (policy fuzz, hostile
+  CMDLINE.TXT and EFI boot-entry LoadOptions under Secure Boot, signed built-in line honoured, tampered built-in line
+  refused, Secure Boot off unfiltered), `tests/test_x64_update_sb.py` (now also: hostile CMDLINE.TXT refused on every
+  boot, the bundle's signed built-in line in slot b, a slot-a kernel whose built-in line was changed after signing
+  refused), `tests/test_x64_suspend.py` (hibernation across different slides on BIOS and UEFI; hibernate-kernel builds
+  its other kernel with zimage), `tests/boot_phases.py` (measurement).
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

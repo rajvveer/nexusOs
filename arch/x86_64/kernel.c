@@ -31,6 +31,7 @@ static uint64_t framebuffer_cache = UNCACHED; /* user /dev/fb0 mapping type: WRI
 #define STACK_SIZE NATIVE_STACK_SIZE
 
 extern uint64_t boot_pml4[], boot_pdpt[], boot_pd[], gdt64[], isr_table[];
+extern uint64_t boot_kpd[];   /* entry.asm: the kernel image map at KERNEL_VMA + KASLR slide (kaslr.c) */
 extern uint8_t __text_start[], __text_end[], __rodata_start[], __rodata_end[];
 extern uint8_t kernel_stack_guard[], syscall_stack_top[], ist_stack_top[];
 extern uint8_t test_elf[], test_elf_end[];
@@ -403,23 +404,28 @@ static void space_flush_page(struct address_space* space, uint64_t va);
 #define program_break (active_space->brk)
 #define break_floor (active_space->brk_floor)
 static uint64_t first_pt[512] __attribute__((aligned(4096))), second_pt[512] __attribute__((aligned(4096)));
+static uint64_t image_pt[2][512] __attribute__((aligned(4096)));   /* physical 4-8 MiB (linker.ld: image + BSS below 8 MiB) */
 static void protect_kernel(void) {
-    /* Keep the executing 4 MiB (kernel image) mapping executable until its replacement is ready. */
-    for (unsigned i = 2; i < 2048; i++) boot_pd[i] |= NX;
+    /* Keep the executing 8 MiB (kernel image) mapping executable until its replacement is ready. */
+    for (unsigned i = 4; i < 2048; i++) boot_pd[i] |= NX;
     if (framebuffer) {
         /* Firmware mappings may have cached writes before both aliases become UC. */
         __asm__ volatile("wbinvd" ::: "memory");
         for (uint64_t i = display.physical >> 21; i <= (display.physical + display.size - 1) >> 21; i++) boot_pd[i] |= UNCACHED;
     }
-    for (unsigned i = 1; i < 1024; i++) { /* physical 0-4 MiB (the kernel image): through the direct map and the kernel image map */
-        uint64_t a = (uint64_t)i * PAGE, v = KERNEL_VMA + a, flags = PRESENT | WRITE | NX;
+    for (unsigned i = 1; i < 2048; i++) { /* physical 0-8 MiB (the kernel image): through the direct map and the kernel image map */
+        uint64_t a = (uint64_t)i * PAGE, v = kaslr_image_va(a), flags = PRESENT | WRITE | NX;
         if (v >= (uint64_t)__text_start && v < (uint64_t)__text_end) flags = PRESENT;
         if (v >= (uint64_t)__rodata_start && v < (uint64_t)__rodata_end) flags = PRESENT | NX;
         if (v == (uint64_t)kernel_stack_guard) flags = 0;
-        (i < 512 ? first_pt : second_pt)[i & 511] = a | flags;
+        (i < 512 ? first_pt : i < 1024 ? second_pt : image_pt[(i >> 9) - 2])[i & 511] = a | flags;
     }
     boot_pd[0] = virt_to_phys(first_pt) | PRESENT | WRITE;
     boot_pd[1] = virt_to_phys(second_pt) | PRESENT | WRITE;
+    boot_pd[2] = virt_to_phys(image_pt[0]) | PRESENT | WRITE;
+    boot_pd[3] = virt_to_phys(image_pt[1]) | PRESENT | WRITE;
+    /* the kernel image map (KERNEL_VMA + KASLR slide) shares these tables and maps nothing but the image's 8 MiB */
+    for (unsigned i = 0, first = (unsigned)(kaslr_info.slide >> 21); i < 512; i++) boot_kpd[i] = i >= first && i < first + 4 ? boot_pd[i - first] : 0;
     boot_pml4[0] = 0; /* the boot identity map ends: the lower half belongs to user space */
     kernel_space.root = virt_to_phys(boot_pml4);
     set_cr3(kernel_space.root);
@@ -3437,8 +3443,9 @@ struct registers* native_dispatch(struct registers* r) {
             /* uncontained: likely return addresses on the rest of this stack page, for symbolizing kernel.elf */
             for (uint64_t at = r->rsp & ~7ULL, end = (r->rsp | 4095) + 1, shown = 0; at < end && shown < 24; at += 8) {
                 uint64_t word = *(volatile uint64_t*)at;
-                if (word >= 0xFFFFFFFF80100000ULL && word < 0xFFFFFFFF80800000ULL) { say("[64] KERNEL_STACK "); hex(word); put('\n'); shown++; }
+                if (word - kaslr_image_va(0x100000) < 0x700000ULL) { say("[64] KERNEL_STACK "); hex(word); put('\n'); shown++; }
             }
+            say("[64] KERNEL_OFFSET "); hex(kaslr_info.slide); say(" (KASLR slide: subtract from rip/KERNEL_STACK for kernel.elf; ksymbolize.py)\n");
             panic("uncontained kernel exception");
         }
         fault_location("[64] FAULT_IMAGE ", r->rip);
@@ -4496,7 +4503,15 @@ void fpu_cpu_init(void) {
 }
 void kernel64_main(void) {
     boot_info_init(); screen_init();
-    say("NexusOS native x86-64 - custom kernel development target\n\n"); boot_info_print();
+    {   /* loader entropy (boot_info.h rng_seed: EFI_RNG / RDSEED / RDRAND) for sec3's CRNG, then wiped */
+        extern void random_add_bootloader(const void*, unsigned) __attribute__((weak));
+        void (*add)(const void*, unsigned) = random_add_bootloader;
+        __asm__ volatile("" : "+r"(add));   /* an indirect call: a direct call to an undefined weak symbol (address 0) is a
+                                              * PC-relative displacement that no KASLR relocation can keep right */
+        if (add && boot_info.rng_seed_size) add(boot_info.rng_seed, boot_info.rng_seed_size);
+        memset(boot_info.rng_seed, 0, sizeof(boot_info.rng_seed));
+    }
+    say("NexusOS native x86-64 - custom kernel development target\n\n"); boot_info_print(); kaslr_report();
     sandbox_trace = boot_option("sbxtrace");   /* log sandbox setup: namespaces, SBX_* env, seccomp installs */
     smap_wanted = !boot_option("nosmap");   /* CR4.SMAP on unless `nosmap` (uaccess.h) */
     { extern bool kguard_probe_armed; kguard_probe_armed = boot_option("kguard.probe"); }   /* kguard.c test triggers */
@@ -4763,7 +4778,9 @@ void kernel64_main(void) {
     loader_tests();
     check(run_program(test_elf, test_elf_end - test_elf, '0') == 0, "ELF64 ring-3 + SYSCALL + pointers above 4 GiB");
     const unsigned vectors[] = {14, 14, 14, 14, 6, 13};
-    const unsigned errors[] = {5, 4, 7, 21, 0, 0};
+    /* '1' reads KERNEL_VMA + 1 MiB: the image (supervisor page, error 5) at the linked addresses, an unmapped address (4)
+     * when KASLR moved the image */
+    const unsigned errors[] = {kaslr_info.slide ? 4U : 5U, 4, 7, 21, 0, 0};
     for (unsigned i = 0; i < 6; i++) {
         int status = run_program(test_elf, test_elf_end - test_elf, '1' + i);
         if (status != (i == 4 ? 132 : 139) || last_fault != vectors[i] || last_error != errors[i]) panic("user isolation test");

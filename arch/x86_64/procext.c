@@ -195,7 +195,7 @@ static void uuid(struct output* out, const uint8_t bytes[16]) {
 /* /proc/kallsyms: "ADDRESS TYPE name" per line, like Linux. The address is shown only when kptr_restrict is 0 and the
  * reader has CAP_SYSLOG; otherwise it is all-zero (the kernel.map on the host symbolizes offline). The symbol table is
  * the compact blob linked into the .kallsyms section (gen_kallsyms.py, build.py); weak symbols so a kernel built
- * without it just yields an empty file. Addresses assume no KASLR slide (the kernel runs at its link addresses). */
+ * without it just yields an empty file. The table holds link addresses: revealed ones get the KASLR slide (kaslr.c). */
 extern const uint8_t kallsyms_blob[] __attribute__((weak));
 extern const uint8_t kallsyms_blob_end[] __attribute__((weak));
 static void kallsyms_emit(struct output* out) {
@@ -207,7 +207,7 @@ static void kallsyms_emit(struct output* out) {
         if (p + 10 > end) break;
         uint64_t addr; memcpy(&addr, p, 8); uint8_t type = p[8], len = p[9]; p += 10;
         if (p + len > end) break;
-        hexadecimal(out, reveal ? addr : 0, 16);
+        hexadecimal(out, reveal ? addr + kaslr_info.slide : 0, 16);
         text(out, " "); { char t[2] = {(char)type, 0}; text(out, t); } text(out, " ");
         char name[256]; memcpy(name, p, len); name[len] = 0; text(out, name); text(out, "\n");
         p += len;
