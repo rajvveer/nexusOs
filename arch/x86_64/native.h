@@ -939,6 +939,7 @@ struct signal_state;
 struct signal_state* signals_current(void);
 struct signal_state* signals_create(struct signal_state* source, bool share_handlers);
 struct signal_state* signals_exec(struct signal_state* source);
+void signals_take(struct signal_state* state, struct signal_state* source);   /* exec: the signals pending in the old state */
 bool signals_share_pending(struct signal_state* state, struct signal_state* source);
 void signals_disable_altstack(struct signal_state* state);
 bool signals_masked(struct signal_state* state, unsigned number);

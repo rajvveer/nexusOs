@@ -1383,6 +1383,7 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     struct credentials* previous_credentials = current->credentials;
     struct filesystem_state* previous_filesystem = current->filesystem;
     if (current->tracer) space_touch(space);
+    signals_take(signals, previous_signals);
     current->space = space; current->descriptors = descriptors; current->signals = signals;
     current->credentials = credentials;
     /* Another program: signals that were chosen for the one before it do not reach it (Linux begin_new_exec) */

@@ -135,14 +135,19 @@ void signals_destroy(struct signal_state* state) {
     if (!--state->handlers->references) page_free((uint64_t)state->handlers);
     page_free((uint64_t)state);
 }
+/* exec: the new program's state. What is pending stays with the old one until the new one takes its place (signals_take): exec may sleep in
+ * between, and a signal sent then - a SIGKILL as well - went away with the old state. */
 struct signal_state* signals_exec(struct signal_state* source) {
     struct signal_state* state = signals_create(source, false); if (!state) return NULL;
     for (unsigned n = 1; n <= 64; n++)
         if (state->handlers->entries[n].handler != 1) memset(&state->handlers->entries[n], 0, sizeof(struct action));
     state->stack = (struct altstack){0, 2, 0, 0};
+    return state;
+}
+void signals_take(struct signal_state* state, struct signal_state* source) {
     state->queue = source->queue; source->queue = NULL;
     state->group->queue = source->group->queue; source->group->queue = NULL;
-    return state;
+    for (struct queued_signal* p = state->group->queue; p; p = p->next) p->target = NULL;   /* one thread is left (for_another_thread must not look at the old state) */
 }
 static void discard(unsigned number) {
     for (unsigned group = 0; group < 2; group++) {
