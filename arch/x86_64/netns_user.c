@@ -32,6 +32,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -379,6 +380,13 @@ static int part_socket_keeper(void* argument) {
     struct cmsghdr* cm = CMSG_FIRSTHDR(&m); cm->cmsg_level = SOL_SOCKET; cm->cmsg_type = SCM_RIGHTS; cm->cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(cm), &u, sizeof(int));
     return sendmsg(channel, &m, 0) == 1 ? 0 : 102;
 }
+static int part_pin(void* argument) {   /* `ip netns add`: unshare, bind-mount /proc/self/ns/net, exit */
+    const char* path = argument;
+    if (unshare(CLONE_NEWNET) || if_up("lo")) return 110;
+    if (mount("/proc/self/ns/net", path, "none", MS_BIND, NULL)) { printf("bind mount errno %d\n", errno); return 111; }
+    return 0;
+}
+static int part_pinned_lo_up(void* unused) { (void)unused; int f = if_flags("lo"); return f >= 0 && (f & IFF_UP) && link_dump(NULL, NULL, NULL) == 1 ? 0 : 112; }
 static int part_unprivileged(void* unused) {   /* a user namespace's root: its own network namespace only */
     (void)unused;
     int initial = open("/proc/self/ns/net", O_RDONLY);                                  /* (opened while still root here) */
@@ -562,6 +570,14 @@ int main(int argc, char** argv) {
         CHECK(!if_nametoindex(name), "%s gone with its namespace", name);
     }
     PASS("40 namespaces with a bridged veth each created and destroyed");
+    /* 11. nsfs pin (ip netns add) */
+    int pin = open("/run/netns-pin", O_CREAT | O_RDWR, 0644); CHECK(pin >= 0, "pin file"); close(pin);
+    CHECK(in_ns(-1, part_pin, "/run/netns-pin") == 0, "bind-mount /proc/self/ns/net");
+    int pinned = open("/run/netns-pin", O_RDONLY); CHECK(pinned >= 0, "open the pinned namespace");
+    struct stat st; CHECK(fstat(pinned, &st) == 0 && st.st_size == 0, "nsfs inode");
+    CHECK(in_ns(pinned, part_pinned_lo_up, NULL) == 0, "setns into the pinned namespace (its lo still up)");
+    close(pinned); CHECK(umount("/run/netns-pin") == 0, "umount the pin"); unlink("/run/netns-pin");
+    PASS("an nsfs bind mount pins a namespace after its creator exited (setns works); umount releases it");
     /* teardown */
     ns_end(&a);
     for (int w = 0; w < 100 && if_nametoindex("va0"); w++) usleep(20000);

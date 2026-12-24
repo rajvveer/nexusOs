@@ -52,7 +52,7 @@ fatput = load('netns_fatput', ROOT / 'userland/fatput.py')
 CORE_EXPECT = ['a new namespace has only lo', 'port 7200 bound in three namespaces', 'bridge nbr0 + veth pairs',
                'ping A->B over the bridge', 'TCP 1 MiB streams verified', 'A->C routed by the host only with ip_forward=1',
                'deleting vc0 deleted', 'a socket passed out of a namespace',
-               'a user namespace\'s root manages', 'network shadow changes nothing', 'an io_uring worker thread works', '40 namespaces', 'NETNS ALL PASSED', 'NETNS CAMPAIGN PASSED']
+               'a user namespace\'s root manages', 'network shadow changes nothing', 'an io_uring worker thread works', '40 namespaces', 'an nsfs bind mount pins', 'NETNS ALL PASSED', 'NETNS CAMPAIGN PASSED']
 # faults, and the debug kernel's reports (lockdep, KDEBUG_IO_OWNED, memdebug, watchdog: stab3)
 BAD = ('[64] FAIL', 'KERNEL_FAULT', 'USER_FAULT', '!KR:', 'KDEBUG BUG', '[64] KMEMLEAK', '[64] WATCHDOG:', 'soft lockup', 'hung task')
 
