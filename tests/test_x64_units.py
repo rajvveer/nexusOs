@@ -19,12 +19,12 @@ hook (tests/units_guest.sh, served on this run's port) checks, as root after eve
   users    user@1000.service (nexusd --user) with the session, its units at login (/etc/nexus/user), on-demand start,
            its own journal, timers and sockets as the user, ~/.config/nexus/user + daemon-reload, enable, another user
            and nobody refused, session-end / session
+  journal  rate limit per source: 2000 of 30000 records kept, the "Suppressed N messages" record, another source
+           unaffected
   sandbox  PrivateTmp= (empty at each start, shared by the commands of a unit, deleted afterwards without following a
            link), ProtectSystem=full/strict, ProtectHome=, nested ReadWritePaths/ReadOnlyPaths/InaccessiblePaths, State-
            and RuntimeDirectory stay writable, "+" runs outside, CapabilityBoundingSet=, a place that does not exist
            fails the start, a drive that is unmounted outside goes from the sandbox too, what is not applied is named
-  journal  rate limit per source: 2000 of 30000 records kept, the "Suppressed N messages" record, another source
-           unaffected
   parity   sockets: a plain PORT is dual stack (IPv4 and IPv6 clients, IPv4-mapped peer), [::]:PORT with
            BindIPv6Only=ipv6-only refuses IPv4, BindIPv6Only=both takes IPv4 datagrams; ListenSequentialPacket;
            ListenFIFO (made with SocketMode/DirectoryMode, fd 3 read by the service, a second write while it runs,

@@ -128,11 +128,11 @@ if [ "$boot" = 1 ]; then
   check user-debian-gpg-agent sh -c 'ls /etc/systemd/user/sockets.target.wants/; [ -L /etc/systemd/user/sockets.target.wants/gpg-agent.socket ] && asuser "nexusctl --user is-active gpg-agent.socket" && [ -S /run/user/1000/gnupg/S.gpg-agent ] &&
     asuser "gpg-connect-agent \"GETINFO version\" /bye" | grep "^D 2\." && asuser "nexusctl --user is-active gpg-agent.service"'
   # ------------------------------------------------------------------ the sandbox of a service
-  # t-box FOLDER...: "box FOLDER rw|ro ENTRIES", tried with a file of its own
-  printf '#!/bin/sh\nfor d in "$@"; do n=$(ls -A "$d" | wc -l); if touch "$d/t-box.try" 2>/dev/null; then rm -f "$d/t-box.try"; m=rw; else m=ro; fi; echo "box $d $m $n"; done\n' > /usr/local/bin/t-box
+  # t-box FOLDER...: "box FOLDER rw|ro ENTRIES", tried with a file of its own; the first one still has the device number of /
+  printf '#!/bin/sh\n[ "$(stat -c %%d "$1")" = "$(stat -c %%d /)" ] && echo "box device of /"\nfor d in "$@"; do n=$(ls -A "$d" | wc -l); if touch "$d/t-box.try" 2>/dev/null; then rm -f "$d/t-box.try"; m=rw; else m=ro; fi; echo "box $d $m $n"; done\n' > /usr/local/bin/t-box
   chmod 0755 /usr/local/bin/t-box; touch /tmp/t-box.outside; mkdir -p /var/log/t-box/in /media/t-box; mount -t tmpfs none /media/t-box; touch /media/t-box/file
   check box-full sh -c 'nexusctl start t-boxfull && nexusctl start t-boxfull; out=$(nexusctl logs -u t-boxfull -o cat); echo "$out";
-    for want in "/usr ro [1-9]" "/etc ro [1-9]" "/var rw [1-9]" "/run rw [1-9]" "/tmp rw 0" "/var/tmp rw 0" "/home ro 0" "/root ro 0" "/run/user ro 0"; do [ "$(echo "$out" | grep -c "^box $want")" = 2 ] || { echo "not twice: $want"; exit 1; }; done;
+    for want in "device of /" "/usr ro [1-9]" "/etc ro [1-9]" "/var rw [1-9]" "/run rw [1-9]" "/tmp rw 0" "/var/tmp rw 0" "/home ro 0" "/root ro 0" "/run/user ro 0"; do [ "$(echo "$out" | grep -c "^box $want")" = 2 ] || { echo "not twice: $want"; exit 1; }; done;
     nexusctl show t-boxfull | grep -qx Result=success && [ "$(cat /etc/t-box.pre)" = outside ] && [ -e /tmp/t-box.outside ] && [ ! -e /tmp/a ]'
   check box-tmp-deleted sh -c 'i=0; while [ "$(ls -A /run/nexus/private | tr "\n" " ")" != "empty file none " ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done; ls -A /run/nexus/private; [ $i -lt 40 ] && [ -s /etc/passwd ] && [ "$(stat -c %a /run/nexus/private)" = 700 ]'
   check box-strict sh -c 'nexusctl start t-boxstrict; sleep 2; out=$(nexusctl logs -u t-boxstrict -o cat); echo "$out";
