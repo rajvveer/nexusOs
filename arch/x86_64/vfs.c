@@ -741,6 +741,7 @@ static int do_fallocate(uint64_t fd, uint64_t mode, int64_t offset, int64_t leng
     if (disk->is_dir) return -21;
     if (!posix) return -95;
     if (!(mode & 1) && (uint64_t)offset + (uint64_t)length > task_file_size_limit()) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }   /* RLIMIT_FSIZE */
+    disk_write_privs(disk);   /* set-ID bits go as with a write (Linux file_modified) */
     struct memory_file* cache = kernel_file_memory(f);
     if (cache) { int error = memory_file_sync(cache, 0, ~0ULL); if (error) return error; *disk = cache->disk; }
     /* An orphan is never written back, so a cut made in its cache alone (O_TRUNC, ftruncate after unlink) still

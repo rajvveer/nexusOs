@@ -745,7 +745,7 @@ static int spawn(struct iou_wq* w, bool poller) {
     char name[16] = "iou-wrk-"; char digits[12]; uint_to_str(w->pid, digits); strncpy(name + 8, digits, 7);
     if (poller) w->poller = true; else w->blockers++;
     ring_get(w->ring);
-    int e = task_io_worker(worker_main, (void*)((uintptr_t)w | (poller ? 1 : 0)), name);
+    int e = task_io_worker(worker_main, (void*)((uintptr_t)w | (poller ? 1 : 0)), name, !poller);
     if (e < 0) { if (poller) w->poller = false; else w->blockers--; ring_put(w->ring); }
     return e < 0 ? e : 0;
 }
@@ -779,9 +779,13 @@ static void queue_async(struct iou_req* q) {
     }
     task_wake_channel(q->ring);
 }
-static void need_poller(struct iou_ring* r) {
-    struct iou_wq* w = wq_get(r, task_pid());
-    if (w && !w->poller) spawn(w, true);
+/* `q` waits for its file or its time, in its own process: the process's poller sees to it, however the program waits (an
+ * eventfd, epoll, the mapped CQ). Linux needs no thread for that, so RLIMIT_NPROC does not refuse this one. Without one all
+ * the same (no memory) the request fails instead of waiting for ever: false, and it is gone. */
+static bool need_poller(struct iou_req* q) {
+    struct iou_wq* w = wq_get(q->ring, task_pid());
+    if (w && (w->poller || !spawn(w, true))) return true;
+    complete(q, q->done ? (int32_t)q->done : -11, 0, true); return false;
 }
 /* Waiting requests of `pid`: the earliest timeout deadline (0: none), *any: polls or timeouts exist. */
 static uint64_t next_deadline(struct iou_ring* r, uint32_t pid, bool* any) {
@@ -933,19 +937,17 @@ static bool settle(struct iou_req* q, int64_t res, bool nowait) {
         if (q->op == OP_ACCEPT && (q->sqe.ioprio & 2) && !q->multishot) { complete(q, -11, 0, true); return false; }   /* IORING_ACCEPT_DONTWAIT */
         if (!(res = keep_creds(q))) {
             poll_arm(q, q->op == OP_CONNECT ? 4 : direction);
-            if (task_pid() == q->pid) need_poller(q->ring);
-            return true;
+            return task_pid() != q->pid || need_poller(q);
         }
     }
     if (q->multishot && res >= 0 && !(res == 0 && (q->op == OP_RECV || q->op == OP_READ_MULTISHOT)) && !over && !keep_creds(q)) {
         if (!mshot_post(q, (int32_t)res, 0)) return false;
         poll_hook_arm(q, direction); kick(q);   /* retry at once, until -EAGAIN */
-        if (task_pid() == q->pid) need_poller(q->ring);
-        return true;
+        return task_pid() != q->pid || need_poller(q);
     }
     uint64_t want = q->sel && q->blen < q->sqe.len ? q->blen : q->sqe.len;
     if (waitall(q) && res > 0 && q->done + (uint64_t)res < want && !q->multishot && !over && !keep_creds(q)) {
-        q->done += (uint64_t)res; poll_arm(q, direction); if (task_pid() == q->pid) need_poller(q->ring); return true;
+        q->done += (uint64_t)res; poll_arm(q, direction); return task_pid() != q->pid || need_poller(q);
     }
     if (waitall(q) && res >= 0) res += (int64_t)q->done;
     else if (waitall(q) && q->done) res = (int64_t)q->done;
@@ -995,14 +997,14 @@ static void execute(struct iou_req* q) {
         if (ready && !q->multishot) { complete(q, (int32_t)ready, 0, false); return; }
         if (ready && !mshot_post(q, (int32_t)ready, 0)) return;
         poll_hook_arm(q, q->events); if (!ready && (fd_ready(q->file) & poll_mask(q))) kick(q);
-        need_poller(r); return;
+        need_poller(q); return;
     }
     if (q->op == OP_TIMEOUT) {
         q->deadline = deadline_for(q->interval, q->tflags);
         if (q->sqe.off && !q->multishot) q->target = r->cq_events + (uint32_t)q->sqe.off;
         q->state = RQ_TIMEOUT; if (q->target) r->timeouts_by_count++;
         timeout_armed(r, q->deadline);
-        need_poller(r); return;
+        need_poller(q); return;
     }
     if (q->op == OP_LINK_TIMEOUT) { complete(q, -22, 0, true); return; }   /* (not after a linked request) */
     if ((q->sflags & SQE_ASYNC) || (op_info[q->op] & F_BLOCK)) { queue_async(q); return; }
@@ -1011,7 +1013,7 @@ static void execute(struct iou_req* q) {
                       (q->sqe.ioprio & (q->op == OP_ACCEPT ? 4 : 1));   /* IORING_RECVSEND_POLL_FIRST / IORING_ACCEPT_POLL_FIRST */
     if (poll_first) {
         int e = keep_creds(q); if (e) { complete(q, e, 0, true); return; }
-        poll_arm(q, op_info[q->op] & F_IN ? 1 : 4); need_poller(r); return;
+        poll_arm(q, op_info[q->op] & F_IN ? 1 : 4); need_poller(q); return;
     }
     if ((r->setup & SETUP_IOPOLL) && (op_info[q->op] & F_RW)) { complete(q, -95, 0, true); return; }
     q->state = RQ_ISSUING;
@@ -1143,17 +1145,17 @@ static int prep_files(struct iou_req* q) {
     return 0;
 }
 static void issue(struct iou_req* q) {
-    struct iou_ring* r = q->ring;
+    struct iou_ring* r = q->ring; struct iou_req* lt = NULL;
     if (r->dead || q->cancelled) { cancel_chain(q); return; }   /* (its process exited while it was on the ready list) */
     if (q->link && q->link->op == OP_LINK_TIMEOUT) {   /* pair it with its linked timeout */
-        struct iou_req* lt = q->link; q->link = lt->link; lt->link = NULL;
+        lt = q->link; q->link = lt->link; lt->link = NULL;
         lt->deadline = deadline_for(lt->interval, lt->tflags);
         lt->state = RQ_TIMEOUT; lt->lt_target = q; q->lt = lt; lt->issued = true; r->inflight++; timeout_armed(r, lt->deadline);
-        if (task_pid() == lt->pid) need_poller(r);
     }
     if (!q->issued) { q->issued = true; r->inflight++; }
     if (task_pid() != q->pid) { q->deferred = true; queue_async(q); return; }   /* another process's context: its own workers */
     q->state = RQ_ISSUING;   /* a linked timeout that fires meanwhile leaves it to this thread */
+    if (lt) need_poller(lt);
     int e = prep_files(q); if (e) { complete(q, e, 0, true); return; }
     execute(q);
 }
@@ -1525,7 +1527,7 @@ static int64_t setup_call(uint32_t entries, uint64_t address) {
     int fd = fd_create_object(&ring_operations, r, 2 | 0x80000, "anon_inode:[io_uring]");
     if (fd < 0) { r->refs = 1; ring_put(r); return fd; }
     if ((p.flags & SETUP_SQPOLL) && !r->disabled) {
-        ring_get(r); int e = task_io_worker(sq_thread_main, r, "iou-sqp");
+        ring_get(r); int e = task_io_worker(sq_thread_main, r, "iou-sqp", true);
         if (e < 0) { ring_put(r); fd_close((uint64_t)fd); return e; }
     }
     p.sq_entries = sq; p.cq_entries = cq; p.features = FEATURES;
@@ -1825,7 +1827,7 @@ static int64_t register_call(struct registers* a) {
         if (!r->disabled) { result = -77; break; }
         r->disabled = false; if (r->setup & SETUP_SINGLE_ISSUER) r->issuer = task_tid();
         result = 0;
-        if (r->setup & SETUP_SQPOLL) { ring_get(r); int e = task_io_worker(sq_thread_main, r, "iou-sqp"); if (e < 0) { ring_put(r); result = e; } }
+        if (r->setup & SETUP_SQPOLL) { ring_get(r); int e = task_io_worker(sq_thread_main, r, "iou-sqp", true); if (e < 0) { ring_put(r); result = e; } }
         break;
     }
     case 13: case 15: {   /* IORING_REGISTER_FILES2 / BUFFERS2: struct io_uring_rsrc_register */

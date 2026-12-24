@@ -1274,7 +1274,7 @@ void iouring_task_exec(uint32_t tid, uint32_t pid);
 void iouring_task_exit(uint32_t tid, uint32_t pid, bool last_user);         /* process.c: thread exit; exit/exec of the process */
 unsigned iouring_objects(void);
 extern int iouring_disabled; extern int64_t iouring_group;                  /* kernel.io_uring_disabled / io_uring_group */
-int task_io_worker(void (*entry)(void*), void* argument, const char* name); /* process.c: a kernel-only thread of the caller's process */
+int task_io_worker(void (*entry)(void*), void* argument, const char* name, bool limited); /* process.c: a kernel-only thread of the caller's process (limited: by RLIMIT_NPROC) */
 void task_io_worker_zap(uint32_t tid);                                      /* ... ends it (its waits return -EINTR) */
 struct credentials* task_credentials_exchange(struct credentials* credentials);
 void task_sched_yield(void);

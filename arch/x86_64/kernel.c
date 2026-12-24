@@ -2938,6 +2938,10 @@ void memory_file_refresh_views(struct memory_file* cache) {
 }
 void file_refresh_views(const fat32_file_t* file) {
     disk_orphan_refresh(file);
+    /* The cache has a record of its own, and exec goes by it (executable_file): owner and set-ID bits count there at once,
+     * not only after the next write-back. */
+    struct memory_file* cache = file->is_dir ? NULL : memory_file_disk_find(file);
+    if (cache && same_file(&cache->disk, file)) { cache->disk.mode = file->mode; cache->disk.uid = file->uid; cache->disk.gid = file->gid; }
     for (struct open_file* f = files; f; f = f->next)
         if (!f->description && f->references && f->kind == FD_FILE && same_file(&f->file, file)) f->file = *file;
     for (struct address_space* space = spaces; space; space = space->next)
@@ -2992,6 +2996,7 @@ static int file_truncate(struct open_file* f, uint64_t size) {
     if (disk_file_readonly(&f->file)) return -30;
     if (file_executing(&f->file)) return -26;
     if (truncate_over_limit(f->memory, size)) return -27;
+    disk_write_privs(&f->file);   /* set-ID bits go as with a write (Linux do_truncate) */
     int error = memory_file_truncate(f->memory, size);
     if (!error && f->file.mount && mount_write_through(&f->file)) error = memory_file_sync(f->memory, 0, ~0ULL);
     if (!error && inotify_watches) inotify_event(f->path, &f->file, IN_MODIFY, 0);
@@ -3553,14 +3558,18 @@ int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* open_by_h
 /* crashlog.c: the file a core dump goes into, by the rules of Linux do_coredump. Nothing that exists is ever written: what
  * has the name goes away first, with the rights of the dying program, and the file is created exclusively. It has to be
  * what was asked for - a regular file of the program's user with this one name, which nobody else can open - or there is
- * no dump. The description comes pinned (fd_unpin). */
+ * no dump. The other threads still run: the dying one goes on with descriptors and directories of its own (do_coredump's
+ * unshare_files), so that nobody can close the file's number or put another file there, or let go of the directory it is
+ * looked up in, while the open waits. The description comes pinned (fd_unpin). */
 struct open_file* kernel_core_create(const char* name) {
+    if (task_unshare_call(0x200 | 0x400)) return NULL;   /* CLONE_FS, CLONE_FILES */
     char path[FAT32_PATH_MAX]; struct open_file* bound; struct linux_stat st; strcpy(path, name);
     if (path_at_bound((uint64_t)-100, path, false, &bound) || bound || proc_path(path) || device_lookup(path) >= 0 || mqueue_path(path)) return NULL;
     if (landlock_users && landlock_core_check(path, !resolved_stat(path, NULL, false, &st))) return NULL;
     int error = shm_path(path) ? shm_unlink_path(path) : unlink_name(path); if (error && error != -2) return NULL;
     int fd = file_open_resolved(path, 1 | 0x40 | 0x80 | 0x20000 | 0x80000, NULL, true, 0600); if (fd < 0) return NULL;   /* O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC */
-    struct open_file* f = file_get((uint64_t)fd); fd_pin(f); fd_close((uint64_t)fd);
+    struct open_file* f = file_get((uint64_t)fd); if (!f) return NULL;
+    fd_pin(f); fd_close((uint64_t)fd);
     uint32_t me = credentials_kernel_id(credentials_current(), false, 3);
     bool owned = f->kind == FD_FILE && (disk_posix() || f->file.mount);   /* stored owners; a FAT root invents them (stat_fill) */
     if (f->memory && !fd_description_stat(f, &st) && (st.mode & 0170000) == 0100000 && st.nlink <= 1 && (st.mode & 0677) == 0600 &&

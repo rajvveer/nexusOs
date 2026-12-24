@@ -1360,14 +1360,22 @@ int task_unshare_call(uint64_t flags) {
     if (flags & (0x40000 | 0x08000000)) sysvipc_unshare_sem(p->pid);
     return 0;
 }
-static int signal_kernel(struct process* p, unsigned number);
+int task_oom_kill(uint32_t pid);
 int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct address_space* space, const char* executable, uint64_t inode, bool deleted, const void* file) {
     if (!current) return -38;
-    bool alone = current->process->threads == 1;
-    if (!alone) { int error = task_kill_other_threads(); if (error) return error; }   /* Linux de_thread */
+    if (current->process->threads != 1) { int error = task_kill_other_threads(); if (error) return error; }   /* Linux de_thread */
+    /* What the old program arranged goes first: the last reference to a ring or a file can sleep here for as long as a FUSE
+     * daemon likes. After the barrier nothing sleeps until the new program is in place, so that a tracer which attached
+     * meanwhile limits the new credentials, and one that comes later is judged by them. */
+    block_io_barrier();   /* (as in terminate: files are released) */
+    clear_child_tid();
+    iouring_task_exec(current->pid, current->process->pid);   /* io_uring_task_cancel (iouring.c) */
+    kabi3_task_exit(current->pid, true); aio_exit(current->process->pid);   /* robust list, membarrier, AIO contexts */
+    mqueue_process_gone(current->process->pid);   /* mq_notify registrations (mqueue.c) */
+    current->rseq = (struct task_rseq){0};
     block_io_barrier();   /* what other tasks may be looking at (credentials, signals, the address space) goes below */
-    /* past the point of no return: with the other threads gone a failure is fatal (Linux force_fatal_sig) */
-    #define EXEC_FAIL(e) do { if (!alone) signal_kernel(current->process, 9); return (e); } while (0)
+    /* No way back to the old program: a failure ends the process as SIGKILL would (Linux point_of_no_return) */
+    #define EXEC_FAIL(e) do { task_oom_kill(current->process->pid); return (e); } while (0)
     struct descriptor_table* descriptors = fd_table_clone(current->descriptors, false); if (!descriptors) EXEC_FAIL(-12);
     /* The set-ID bits of `file` count for this exec alone: armed after the last sleep, taken back at once. (Armed before the
      * wait for the other threads, they were given to whatever program another task started in between.) */
@@ -1380,11 +1388,6 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     struct filesystem_state* filesystem = filesystem_clone(current->filesystem, false);
     if (!filesystem) { signals_destroy(signals); credentials_destroy(credentials); fd_table_release(descriptors); EXEC_FAIL(-12); }
     #undef EXEC_FAIL
-    clear_child_tid();
-    iouring_task_exec(current->pid, current->process->pid);   /* io_uring_task_cancel (iouring.c) */
-    kabi3_task_exit(current->pid, true); aio_exit(current->process->pid);   /* robust list, membarrier, AIO contexts */
-    mqueue_process_gone(current->process->pid);   /* mq_notify registrations (mqueue.c) */
-    current->rseq = (struct task_rseq){0};
     struct address_space* previous_space = current->space;
     struct descriptor_table* previous_descriptors = current->descriptors;
     struct signal_state* previous_signals = current->signals;
@@ -2062,15 +2065,16 @@ bool task_dump_all(char* out, unsigned capacity) {
 /* ---- kabi3: io_uring workers, exec's de_thread, rseq state ---- */
 /* An io-wq / SQPOLL worker (iouring.c): a thread of the caller's process (its memory, files, filesystem, handlers;
  * a copy of its credentials) that runs entry(argument) in the kernel and never enters ring 3; it ends when entry
- * returns. All signals are blocked; exec and unshare's single-thread rules do not count it (Linux PF_IO_WORKER). */
+ * returns. All signals are blocked; exec and unshare's single-thread rules do not count it (Linux PF_IO_WORKER).
+ * `limited`: RLIMIT_NPROC can refuse it, as Linux's create_io_thread. */
 static void io_worker_start(void) {
     kernel_lock_acquire();
     ((void (*)(void*))current->initial.rip)((void*)current->initial.rdi);
     user_termination_signal = 0; user_result = 0; terminate();
 }
-int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
+int task_io_worker(void (*entry)(void*), void* argument, const char* name, bool limited) {
     if (!current || task_exiting()) return -4;
-    if (nproc_exceeded()) return -11;
+    if (limited && nproc_exceeded()) return -11;
     struct cgroup* cg; int error = cgroup_fork_prepare(current->cgroup, NULL, true, &cg); if (error) return error;   /* a thread like the others: pids.max, and the group's limits hold for its work */
     struct task* child = allocate(); if (!child) { cgroup_fork_cancel(cg); return -12; }
     child->cgroup = cg; child->cgns = current->cgns ? cgroup_ns_get(current->cgns) : NULL; child->uts = current->uts ? uts_ns_get(current->uts) : NULL;
