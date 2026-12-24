@@ -1881,8 +1881,16 @@ static void keys_many(void) {   /* root: 1159 keys, all of them found again */
     }
     for (int r = 0; r < 19; r++) { snprintf(name, sizeof(name), "kabi3_%d_59", r); CHECK(r2_key(10, rings[r], (long)"user", (long)name, 0) == last[r]); }
 }
+static void watchers_other(void) {   /* another user has his own number of inotify instances and watches */
+    CHECK(!setresuid(3501, 3501, 3501)); int fd = inotify_init1(0); CHECK(fd >= 0 && inotify_add_watch(fd, "/tmp", IN_CREATE) >= 0);
+}
+static void watchers_all(void) {   /* root: one user takes all of his */
+    int count = 0, fd = -1; CHECK(!setresuid(3500, 3500, 0)); while (count < 1000 && (fd = inotify_init1(0)) >= 0) count++;
+    CHECK(fd < 0 && errno == EMFILE && count >= 64 && count < 1000); CHECK(!setresuid(0, 0, 0) && own_child(watchers_other));
+    CHECK(!setresuid(3500, 3500, 0)); ERR(inotify_init1(0), EMFILE); CHECK(!close(3 + count / 2) && inotify_init1(0) >= 0);
+}
 static void test_own_state(bool root) {
-    CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) CHECK(own_child(keys_many));
+    CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) { CHECK(own_child(keys_many)); CHECK(own_child(watchers_all)); }
     /* 70 processes at once (for root: 70 users), each with a timer slack, a request-key default and a message queue */
     enum { CROWD = 70 }; int ready[2], gate[2], good = 0, status; pid_t kids[CROWD]; char c; CHECK(pipe(ready) == 0 && pipe(gate) == 0); fflush(stdout);
     for (int i = 0; i < CROWD; i++) {

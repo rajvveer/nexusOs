@@ -33,9 +33,10 @@ struct inotify {
     struct inotify* next; struct watch* watches; uint8_t* queue;
     unsigned head, used, last, last_size; /* last: offset (from head) of the newest queued event */
     int next_wd; bool overflowed; uint64_t id;
+    uint32_t uid; unsigned count; /* who made it; its watches */
 };
 unsigned inotify_watches;
-static unsigned instances;
+static struct inotify* instances;
 static uint64_t next_id;
 static uint32_t cookies;
 static struct watch_page* watch_pages;
@@ -104,7 +105,7 @@ static void watch_remove(struct watch* w, bool ignored) {
     if (*link) *link = w->next;
     link = &buckets[bucket(w->device, w->inode)]; while (*link && *link != w) link = &(*link)->hash_next;
     if (*link) *link = w->hash_next;
-    watch_free(w);
+    watch_free(w); in->count--;
     if (!--inotify_watches) { page_free((uint64_t)buckets); buckets = NULL; }
 }
 static void deliver_on(uint64_t device, uint64_t inode, uint32_t mask, uint32_t cookie, const char* name, bool unlinked) {
@@ -188,7 +189,9 @@ static void* inotify_source(void* object) { return object; }
 static void inotify_release(void* object) {
     struct inotify* in = object;
     while (in->watches) watch_remove(in->watches, false);
-    arena_free((uint64_t)in->queue, QUEUE_BYTES); page_free((uint64_t)in); instances--;
+    struct inotify** link = &instances; while (*link && *link != in) link = &(*link)->next;
+    if (*link) *link = in->next;
+    arena_free((uint64_t)in->queue, QUEUE_BYTES); page_free((uint64_t)in);
 }
 static void inotify_stat(void* object, struct linux_stat* stat) {
     memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = ((struct inotify*)object)->id; stat->nlink = 1; stat->mode = 0600;
@@ -213,16 +216,23 @@ static const struct object_operations inotify_operations = {inotify_io, inotify_
 unsigned inotify_fdinfo_text(struct open_file* description, char* out, unsigned capacity) {   /* kernel.c fd_information_text */
     void* object = fd_object(description, &inotify_operations); return object ? inotify_fdinfo(object, out, capacity) : 0;
 }
+/* The two limits are for each user: what is there of the instances he made, whoever uses them now. */
+static unsigned user_instances(uint32_t uid, unsigned* watches) {
+    unsigned count = 0; *watches = 0;
+    for (struct inotify* in = instances; in; in = in->next) if (in->uid == uid) { count++; *watches += in->count; }
+    return count;
+}
 static int create(uint64_t flags) {
     if (flags & ~(0x800ULL | 0x80000ULL)) return -22;
-    if (instances >= (unsigned)kabi3_knob("sys/fs/inotify/max_user_instances")) return -24;   /* kabi3: the sysctl */
+    uint32_t uid = credentials_kernel_id(credentials_current(), false, 1); unsigned watches;
+    if (user_instances(uid, &watches) >= (unsigned)kabi3_knob("sys/fs/inotify/max_user_instances")) return -24;   /* kabi3: the sysctl */
     struct inotify* in = (void*)page_alloc(); if (!in) return -12;
     in->queue = (void*)arena_alloc(QUEUE_BYTES);
     if (!in->queue) { page_free((uint64_t)in); return -12; }
-    in->id = ++next_id; instances++;
+    in->id = ++next_id; in->uid = uid;
     int fd = fd_create_object(&inotify_operations, in, flags | 0, "anon_inode:inotify");
-    if (fd < 0) { arena_free((uint64_t)in->queue, QUEUE_BYTES); page_free((uint64_t)in); instances--; }
-    return fd;
+    if (fd < 0) { arena_free((uint64_t)in->queue, QUEUE_BYTES); page_free((uint64_t)in); return fd; }
+    in->next = instances; instances = in; return fd;
 }
 static int add_watch(struct inotify* in, uint64_t address, uint32_t mask) {
     if (!(mask & ALL_EVENTS)) return -22;
@@ -237,14 +247,15 @@ static int add_watch(struct inotify* in, uint64_t address, uint32_t mask) {
         if (mask & IN_MASK_CREATE) return -17;
         w->mask = (mask & IN_MASK_ADD) ? w->mask | stored : stored; return w->wd;
     }
-    if (inotify_watches >= (unsigned)kabi3_knob("sys/fs/inotify/max_user_watches")) return -28;   /* kabi3: the sysctl */
+    unsigned watches; user_instances(in->uid, &watches);
+    if (watches >= (unsigned)kabi3_knob("sys/fs/inotify/max_user_watches")) return -28;   /* kabi3: the sysctl */
     if (!buckets) { buckets = (void*)page_alloc(); if (!buckets) return -12; }
     struct watch* w = watch_alloc();
     if (!w) { if (!inotify_watches) { page_free((uint64_t)buckets); buckets = NULL; } return -12; }
     if (in->next_wd == 0x7FFFFFFF) in->next_wd = 0;
     *w = (struct watch){in->watches, NULL, in, stat.dev, stat.ino, stored, ++in->next_wd};
     in->watches = w; unsigned b = bucket(w->device, w->inode); w->hash_next = buckets[b]; buckets[b] = w;
-    inotify_watches++; return w->wd;
+    inotify_watches++; in->count++; return w->wd;
 }
 int64_t inotify_call(struct registers* r) {
     if (r->rax == 253) return create(0);
