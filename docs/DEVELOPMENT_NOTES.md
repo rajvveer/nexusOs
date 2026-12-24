@@ -6560,7 +6560,7 @@ enough for gdb, strace, valgrind, Wine's server and LTP:
 - `/proc/PID/auxv` (owner only; gdb finds AT_ENTRY of position-independent programs there), `TracerPid` and State
   `t (tracing stop)` in /proc/PID/status, State `t` in stat.
 - Tests: `tests/test_x64_ptrace.py WORK [--only smp1,smp2,whpx1,whpx2,ext4] [--kernel debug]` runs `/bin/ptrace64`
-  (`ptrace_user.c`, 32 cases, listed in its header) in the campaign `/nexus/test-ptrace`; LTP: `tests/test_x64_ltp.py WORK LTP
+  (`ptrace_user.c`, 33 cases, listed in its header) in the campaign `/nexus/test-ptrace`; LTP: `tests/test_x64_ltp.py WORK LTP
   --groups ptrace --minimal`; `tests/bench_ipc.py --ptrace --storm N` for the attach storm with timings.
 - **Sleeping threads**: INTERRUPT ends a sleep as a signal does (`signals_interrupt_pending` is also true for a pending trap;
   disk waits go on): the call unwinds, the thread stops on its way to user mode and the call runs again. So `strace -p` and
@@ -6572,6 +6572,9 @@ enough for gdb, strace, valgrind, Wine's server and LTP:
   while the thread is in a stop, it gives one more stop after that one. Under PTRACE_SYSCALL the answer is the stop at the call's
   exit, and the call still runs again, even if the tracer detaches there: whether an INTERRUPT ended it is noted before that stop
   (`trapped` in native_syscall_finish). Without this, `strace -p` ended with Ctrl-C left the program with EINTR from its read.
+- **Orphaned process groups** (Linux kill_orphaned_pgrp): SIGHUP + SIGCONT go to a group with stopped members only from the exit
+  that cuts its last tie to the session (a parent in another group). Before, any exit in a group without such a tie did it: a
+  debugger that had stopped one child lost its whole group when some other child ended (case `hangup`).
 - Limits: interrupted calls show EINTR at the exit stop (no ERESTARTSYS); a seccomp SIGSYS (RET_TRAP) gives no signal stop;
   SYSEMU and SECCOMP_GET_FILTER are EIO; no 32-bit tracees; watchpoints hit by the kernel's own user copies are not reported;
   select, pselect and ppoll go on with the time they wrote back, not with the deadline.
@@ -6584,8 +6587,9 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
   `--quick` (12 applications, about 15 minutes), `--apps a,b` for some of them, `--offline` with the kept package caches;
   `--batches diag --diag SCRIPT --pkgs "..."` runs a script as root in the session instead. Results: `WORK/<batch>/result.json`,
   `WORK/matrix.md`, screenshots `WORK/<batch>/shots`.
-- Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has;
-  artifacts are checked by size and SHA-256; a rerun names every version that differs from the lock.
+- Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has
+  (the guest's apt takes one whose Valid-Until date has passed); artifacts are checked by size and SHA-256; a rerun names every
+  version that differs from the lock.
 - Matrix (Debian 13 packages, 2026-11-15):
   - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
     SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over

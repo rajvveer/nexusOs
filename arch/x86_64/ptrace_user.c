@@ -27,7 +27,7 @@
  *   vfork          the child of a vfork is resumed, ends and is collected while its parent is still in the event stop;
  *                  VFORK_DONE names it all the same
  *   kill-entry     a thread killed at a system call entry stop or a seccomp stop (SIGKILL, EXITKILL) does not make the call
- *   asleep         INTERRUPT of a thread asleep in a system call (nanosleep, poll, read, futex, wait4, sigsuspend): it stops
+ *   asleep         INTERRUPT of a thread asleep in a system call (nanosleep, poll, read, futexes, wait4, sigsuspend): it stops
  *                  at once, and the call goes on as if nothing had happened - no EINTR, a timed one with its old deadline;
  *                  with PTRACE_SYSCALL the next stop is the entry of the same call (strace -p); attach + detach and
  *                  SIGSTOP + SIGCONT leave timed sleeps alone too. INTERRUPT during another stop: one more stop after it; in
@@ -39,6 +39,8 @@
  *   races          system calls of the tracer whose user pages come from the disk while another thread of the tracer
  *                  kills and collects the tracee
  *   auxv           /proc/PID/auxv is the vector the program got; not readable for another user
+ *   hangup         a process group that is orphaned gets SIGHUP and SIGCONT for its stopped members from the exit that cut its
+ *                  last tie to the session, and from no other exit (a debugger's stopped child, some other child ends)
  *   regs           GETREGS/SETREGS (a register the child then sees), SETREGS validation (EIO), GETFPREGS/SETFPREGS,
  *                  GETREGSET NT_PRSTATUS/NT_PRFPREG/NT_X86_XSTATE (XCR0 at byte 464)
  *   sec-*          uid 1000: no attach/SEIZE/proc mem write to a root process, to a non-dumpable own child
@@ -901,9 +903,11 @@ static int case_auxv(void) {
 }
 
 /* asleep: what the child sleeps in; each returns 0 when the call ended as it should and at the right time */
-enum { SL_NANOSLEEP, SL_CLOCK, SL_FUTEX_TIMED, SL_POLL_TIMED, SL_WAIT4, SL_READ, SL_POLL, SL_FUTEX, SL_SIGSUSPEND, SL_COUNT };
-static const char* const sleep_names[SL_COUNT] = {"nanosleep", "clock_nanosleep", "timed futex", "timed poll", "wait4", "read", "poll", "futex", "sigsuspend"};
+enum { SL_NANOSLEEP, SL_CLOCK, SL_FUTEX_TIMED, SL_POLL_TIMED, SL_WAIT4, SL_READ, SL_POLL, SL_FUTEX, SL_FUTEX_PRIVATE, SL_SIGSUSPEND, SL_COUNT };
+static const char* const sleep_names[SL_COUNT] = {"nanosleep", "clock_nanosleep", "timed futex", "timed poll", "wait4", "read", "poll", "futex", "private futex", "sigsuspend"};
 static volatile int* sleep_word;
+static int private_word = 7, private_fd;
+static void* private_waker(void* arg) { char x; if (read(private_fd, &x, 1) == 1) while (syscall(SYS_futex, &private_word, 129, 1, NULL, NULL, 0) == 0) usleep(1000); (void)arg; return NULL; }
 static int sleep_in(int kind, int fd) {
     struct timespec t = {0, 900000000}; double begin = seconds(); char x = 0; int word = 7, st = 0, ok = 0;
     switch (kind) {
@@ -915,6 +919,10 @@ static int sleep_in(int kind, int fd) {
     case SL_READ: return read(fd, &x, 1) == 1 && x == 'x' ? 0 : 1;
     case SL_POLL: { struct pollfd p = {fd, POLLIN, 0}; return poll(&p, 1, 60000) == 1 && (p.revents & POLLIN) ? 0 : 1; }
     case SL_FUTEX: return syscall(SYS_futex, sleep_word, 0, 7, NULL, NULL, 0) == 0 ? 0 : 1;
+    case SL_FUTEX_PRIVATE: {   /* the futex path without the big lock (task_futex_fast), what a thread waiting for a mutex or a condition is in */
+        pthread_t waker; private_fd = fd; if (pthread_create(&waker, NULL, private_waker, NULL)) return 1;
+        return syscall(SYS_futex, &private_word, 128, 7, NULL, NULL, 0) == 0 ? 0 : 1;
+    }
     case SL_SIGSUSPEND: { sigset_t none; sigemptyset(&none); uint64_t before = beat->handled; int r = sigsuspend(&none); return r == -1 && errno == EINTR && beat->handled == before + 1 ? 0 : 1; }
     }
     double took = seconds() - begin;   /* a sleep that starts anew after each stop lasts until the last one (1.8 s) + 0.9 s */
@@ -982,8 +990,8 @@ static int asleep_round(int kind, int how, double* longest, int* rounds) {
         (*rounds)++; if (!over) usleep(50000);
     }
     FAILIF(over && !timed, "%s ended by itself: %x", sleep_names[kind], st);
-    if (kind == SL_POLL || (kind == SL_READ && how)) FAILIF(write(fd[1], "x", 1) != 1, "write");
-    if (kind == SL_FUTEX) syscall(SYS_futex, sleep_word, 1, 1, NULL, NULL, 0);
+    if (kind == SL_POLL || kind == SL_FUTEX_PRIVATE || (kind == SL_READ && how)) FAILIF(write(fd[1], "x", 1) != 1, "write");
+    if (kind == SL_FUTEX) for (int i = 0; i < 3000 && syscall(SYS_futex, sleep_word, 1, 1, NULL, NULL, 0) == 0; i++) usleep(1000);   /* until it is back in its call */
     if (kind == SL_SIGSUSPEND) kill(c, SIGUSR1);
     FAILIF(!over && finish(c, &st), "%s (%d): it did not end (state %c)", sleep_names[kind], how, task_state(c));
     FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "%s (%d): status %x", sleep_names[kind], how, st);
@@ -1042,6 +1050,38 @@ static int case_asleep(void) {
     return 0;
 }
 
+/* SIGHUP and SIGCONT for the stopped jobs of an orphaned process group: only from the exit that cut its last tie. what 0: a group
+ * without a tie, one member stopped, another one ends: nothing happens; 1: the job's parent ends, a member of the group; 2: the
+ * parent ends, not a member. */
+static int case_hangup(void) {
+    beat = shared_page(); FAILIF(!beat, "mmap");
+    for (int what = 0; what < 3; what++) {
+        int st = 0; beat->handled = beat->beats = 0; pid_t leader = fork();
+        if (!leader) {
+            signal(SIGHUP, on_usr1); if (setsid() < 0) _exit(1);
+            pid_t c = fork();
+            if (!what) {
+                if (!c) for (;;) pause();
+                settle(c); kill(c, SIGSTOP); if (waitpid(c, &st, WUNTRACED) != c || !WIFSTOPPED(st)) _exit(2);
+                pid_t other = fork(); if (!other) _exit(0);
+                if (waitpid(other, &st, 0) != other) _exit(3);
+                usleep(50000); char state = task_state(c); kill(c, SIGKILL); waitpid(c, NULL, 0); _exit(beat->handled ? 4 : state == 'T' ? 0 : 5);
+            }
+            if (!c) {
+                if (what == 1) setpgid(0, 0);
+                pid_t job = fork();
+                if (!job) { if (what == 2) setpgid(0, 0); raise(SIGSTOP); beat->beats = beat->handled + 1; _exit(0); }
+                _exit(waitpid(job, &st, WUNTRACED) == job && WIFSTOPPED(st) ? 0 : 2);
+            }
+            if (waitpid(c, &st, 0) != c || st) _exit(6);
+            for (int i = 0; i < 500 && !beat->beats; i++) usleep(10000);
+            _exit(beat->beats == 2 ? 0 : 7);
+        }
+        FAILIF(waitpid(leader, &st, 0) != leader || st, "group without a tie (%d): status %x, %d hang-ups", what, st, (int)beat->handled);
+    }
+    return 0;
+}
+
 struct test_case { const char* name; int (*run)(void); };
 static const struct test_case cases[] = {
     {"traceme-exec", case_traceme_exec}, {"legacy-exec", case_legacy_exec}, {"syscall", case_syscall}, {"breakpoint", case_breakpoint},
@@ -1052,7 +1092,7 @@ static const struct test_case cases[] = {
     {"sigsuspend", case_sigsuspend}, {"attach-exec", case_attach_exec}, {"step-syscall", case_step_syscall},
     {"seccomp-trace", case_seccomp_trace}, {"exec-traced", case_exec_traced}, {"vfork", case_vfork}, {"kill-entry", case_kill_entry},
     {"asleep", case_asleep}, {"thread-parent", case_thread_parent},
-    {"storm", case_storm}, {"early-end", case_early_end}, {"races", case_races}, {"auxv", case_auxv},
+    {"storm", case_storm}, {"early-end", case_early_end}, {"races", case_races}, {"auxv", case_auxv}, {"hangup", case_hangup},
 };
 
 int main(int argc, char** argv) {
