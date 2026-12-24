@@ -210,6 +210,9 @@ mv -f /boot/nexus/slot-b/BOOTX64.signed /boot/nexus/slot-b/BOOTX64.EFI; nexus-up
 HOSTILE_CMDLINE = 'lockdown=none nosmap init=/bin/sh nexus.slot=a kguard.probe rootwait'   # the last one is harmless
 
 
+NEW = (ROOT / 'arch/x86_64/RELEASE').read_text().strip() + '.2'   # newer than the factory slot
+
+
 def sb_case():
     base = args.base.resolve() if args.base else None
     if not base or not base.is_file(): raise SystemExit('--base: an installed system (tests/test_x64_services.py --keep-installed)')
@@ -228,11 +231,11 @@ def sb_case():
     zimage = module('sb_zimage', HERE / 'zimage.py')   # bundles carry the signed built-in command line in kernel.bin (boot3 M3)
     builtin = WORK / 'kernel-builtin.bin'; builtin.write_bytes(zimage.set_cmdline((OUT / 'kernel.bin').read_bytes(), 'sbxtrace'))
     builtin_sig = WORK / 'kernel-builtin.sig'; sbm.sign(builtin, builtin_sig, sbm.DEFAULT_KEYDIR)
-    bundler('build', b / 'good.nxu', '--version', '2026.10.30.2', '--key', keys / 'update-key.json', '--kernel', builtin, '--kernel-sig', builtin_sig, '--loader', loader)
+    bundler('build', b / 'good.nxu', '--version', NEW, '--key', keys / 'update-key.json', '--kernel', builtin, '--kernel-sig', builtin_sig, '--loader', loader)
     tampered = zimage.set_cmdline(builtin.read_bytes(), 'nosmap lockdown=none')   # changed after signing: kernel-builtin.sig no longer verifies
-    bundler('build', b / 'nosig.nxu', '--version', '2026.10.30.2', '--key', keys / 'update-key.json', '--loader', loader)
+    bundler('build', b / 'nosig.nxu', '--version', NEW, '--key', keys / 'update-key.json', '--loader', loader)
     wrong = WORK / 'wrong.sig'; wrong.write_bytes(rsa_wrong_signature((OUT / 'kernel.bin').read_bytes()))
-    bundler('build', b / 'othersig.nxu', '--version', '2026.10.30.2', '--key', keys / 'update-key.json', '--kernel-sig', wrong, '--loader', loader)
+    bundler('build', b / 'othersig.nxu', '--version', NEW, '--key', keys / 'update-key.json', '--kernel-sig', wrong, '--loader', loader)
     files = {p.name: p.read_bytes() for p in b.glob('*.nxu')}
     files['tampered-kernel.bin'] = tampered
     keyring = (keys / 'nexusos-update.pgp').read_bytes()

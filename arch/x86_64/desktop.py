@@ -236,6 +236,7 @@ def build():
         HERE / 'aurora_games.c',   # games round (play): Wine prefix on the games disk, frames per client
         HERE / 'aurora_xwm.c', PROTOCOL_SDK / 'xwayland-shell-v1-protocol.c',   # rootless Xwayland window manager (xwm)
         HERE / 'aurora_crash.c',   # crash notices: restarted after a crash, an application crashed (stab3)
+        HERE / 'aurora_update.c', HERE / 'aurora_update_notice.c',   # notices about NexusOS core updates
         HERE / 'aurora_screencopy.c', HERE / 'aurora_mediasession.c', HERE / 'aurora_primary.c', HERE / 'aurora_appvolume.c', HERE / 'aurora_datetime.c', HERE / 'aurora_autostart.c',   # screen capture, session bus + PipeWire, primary selection, per-app volume (desk3)
         *[ROOT / 'kernel' / (name + '.c') for name in ('macui', 'dock', 'menubar', 'spotlight')], SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-server.so.0.23.1',
