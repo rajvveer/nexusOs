@@ -61,7 +61,18 @@ int fsprobe_type(struct block_partition* part, char* type, unsigned capacity);
 #define MAX_MOUNTS 8192
 
 static struct mount* mounts;
+static struct mount* retired;   /* unmounted, waiting to be freed (free_retired) */
 static unsigned mount_total, next_id = 2, anonymous_minor = 40;
+/* An id that no mount has. Ids are 19 bits (MOUNT_INO) and every unshare(CLONE_NEWNS) uses some: after the counter's
+ * wrap a second mount with the same id would let one filesystem's files be looked up on another. */
+static unsigned new_id(void) {
+    static bool wrapped;
+    for (;;) {
+        unsigned id = next_id++; bool used = false; if (next_id >= (1U << 19)) { next_id = 2; wrapped = true; }
+        if (wrapped) { for (struct mount* m = mounts; m && !used; m = m->next) used = m->id == id; for (struct mount* m = retired; m && !used; m = m->next) used = m->id == id; }
+        if (!used) return id;
+    }
+}
 /* Namespace 0 owns the boot mounts. Private views share the boot filesystem
  * and built-in pseudo filesystems, with independent directory binds. Reject
  * unshare if cloning a live driver or bind would silently lose a mount. */
@@ -104,7 +115,7 @@ int mount_space_create(void) {
         *c = *m;
         c->namespace_id = slot; c->next = NULL; c->part = NULL; c->created_dir = false;
         if (m->ops && !m->bound) { c->bound = m; c->subdir[0] = 0; c->sb = NULL; }   /* a driver mount: bind its root */
-        c->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
+        c->id = new_id();
         c->parent = m->parent;
         for (unsigned i = 0; i < mapped; i++) if (old_ids[i] == m->parent) c->parent = new_ids[i];
         old_ids[mapped] = m->id; new_ids[mapped] = c->id; mapped++;
@@ -597,6 +608,7 @@ bool mnt_stat(const fat32_file_t* file, struct memory_file* cache, struct linux_
     if (!file || !file->mount) return disk_stat(file, cache, st);
     struct mount* m = mount_by_id(file->mount);
     fat32_file_t now = *file;
+    if (cache) memory_file_retain(cache);   /* the refresh may wait for a FUSE daemon while the file's last user closes it */
     if (m && !m->dead && !now.detached) mnt_refresh_file(&now);
     memset(st, 0, sizeof(*st));
     st->dev = m ? m->dev_number : 0; st->ino = mount_identity(&now); st->nlink = now.detached ? 0 : now.nlink ? now.nlink : 1;
@@ -607,6 +619,7 @@ bool mnt_stat(const fat32_file_t* file, struct memory_file* cache, struct linux_
         st->size = (int64_t)cache->size;
         if (cache->dirty_pages || cache->metadata_dirty || cache->disk.detached) { mtime = (int64_t)cache->changed; if ((int64_t)cache->changed > ctime) ctime = (int64_t)cache->changed; }
         if ((int64_t)(cache->pages * 8) > st->blocks && cache->disk.detached) st->blocks = (int64_t)(cache->pages * 8);
+        memory_file_release(cache);
     }
     st->atime = now.atime / 1000000000LL; st->atime_ns = (uint64_t)(now.atime % 1000000000LL);
     st->mtime = mtime / 1000000000LL; st->mtime_ns = (uint64_t)(mtime % 1000000000LL);
@@ -652,9 +665,9 @@ void mnt_shutdown(void) {
     /* FUSE daemons cannot be waited for while the machine stops: their mounts go dead first (no requests) */
     for (struct mount* m = mounts; m; m = m->next) if (m->ops && (m->ops->flags & MOUNT_FUSE)) m->dead = true;
     memory_file_writeback(true, 0, ~0ULL);
-    for (;;) {   /* newest first: children before their parents */
+    for (;;) {   /* newest first: children before their parents (one that a task is unmounting right now stays that task's) */
         struct mount* last = NULL;
-        for (struct mount* m = mounts; m; m = m->next) last = m;
+        for (struct mount* m = mounts; m; m = m->next) if (!m->going) last = m;
         if (!last) break;
         unmount_one(last, true);
     }
@@ -750,7 +763,7 @@ static void copy_into(const struct mount* m, unsigned w, const char* path, unsig
     *k = *m; k->namespace_id = w; k->part = NULL; k->created_dir = false; k->next = NULL; k->parent = parent;
     if (m->ops && !m->bound) { k->bound = (struct mount*)m; k->subdir[0] = 0; k->sb = NULL; }
     strcpy(k->path, path); k->path_length = strlen(path); basename_of(path, k->root_name);
-    k->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
+    k->id = new_id();
     link_mount(k);
 }
 /* m, just attached (the list's tail), reaches the views below its own (not past a private one), and in its own view and
@@ -779,7 +792,7 @@ static int attach(struct mount* m, const char* target) {
     m->namespace_id = filesystem_mount_space();
     strcpy(m->path, target); m->path_length = strlen(target);
     basename_of(target, m->root_name);
-    m->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
+    if (!m->id) m->id = new_id();
     struct mount* parent = mount_find(target, NULL); m->parent = parent ? parent->id : 1;
     link_mount(m);
     propagate(m);
@@ -794,26 +807,25 @@ static void unlink_mount(struct mount* m) {
 /* An operation that waits for a FUSE daemon looks at its mount once more when the answer is there, and the mount may have
  * been unmounted meanwhile: the records go when no such operation is left. */
 unsigned fuse_operations(void);
-static struct mount* retired;
 static void free_retired(void) { while (retired && !fuse_operations()) { struct mount* m = retired; retired = m->next; arena_free((uint64_t)m, sizeof(*m)); } }
 static void free_mount(struct mount* m) {
     if (id_cache[m->id & 255] == m) id_cache[m->id & 255] = NULL;
     if (m->part) { if (m->part->holders) m->part->holders--; block_put(m->part->dev); m->part = NULL; }
     m->dead = true; m->sb = NULL; m->next = retired; retired = m; free_retired();
 }
+static void binds_die(const struct mount* m) { for (struct mount* c = mounts; c; c = c->next) if (c->bound == m && c != m) { c->bound = NULL; c->dead = true; } }
 /* Release a detached or forced mount: write back, driver unmount, holders. */
 static int unmount_one(struct mount* m, bool force) {
-    m->going = true;
-    for (struct mount* c = mounts; c; c = c->next) if (c->bound == m && c != m) { c->bound = NULL; c->dead = true; }   /* binds of it go dead */
+    m->going = true; binds_die(m);
     if (!m->dead && !m->bound && m->ops && (m->ops->flags & MOUNT_FUSE)) memory_file_sync_daemons(m->id, 0, true);
     if (!m->dead) memory_file_writeback(true, 0, ~0ULL);
     memory_file_forget_mount(m->id);
     if (m->ops && !m->bound && m->ops->unmount) m->ops->unmount(m, force || m->dead);
+    m->dead = true; unlink_mount(m); binds_die(m);   /* again: a bind or a new mount namespace may have copied it while this waited */
     if (m->created_dir) {   /* udisks-style mount point under /media/<user> */
         fat32_file_t gone; char path[FAT32_PATH_MAX]; strcpy(path, m->path);
-        unlink_mount(m);
         if (!mount_find(path, NULL) || !mount_path(path)) { if (!mnt_detach_path(path, &gone) && gone.detached) mnt_dispose_file(&gone); }
-    } else unlink_mount(m);
+    }
     vga_print("[64] MOUNT unmounted "); vga_print(m->path); vga_print("\n");
     free_mount(m);
     return 0;
@@ -837,6 +849,7 @@ static bool user_may_mount_block(struct block_partition* part, const char* targe
     if ((flags & (MS_NOSUID | MS_NODEV)) != (MS_NOSUID | MS_NODEV)) return false;
     return user_media_target(target, parent);
 }
+static int mount_filesystem(const struct mount_ops* ops, struct block_partition* part, const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel);
 static int mount_new(const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel) {
     const struct mount_ops* ops = type_named(type);
     if (!ops || !ops->mount) return -19;              /* ENODEV: unknown filesystem type */
@@ -865,6 +878,11 @@ static int mount_new(const char* source, const char* target, const char* type, u
         if (part->holders) return -16;               /* mounted elsewhere or opened exclusively */
         if (part->dev->read_only) flags |= MS_RDONLY;
     }
+    struct block_device* dev = part ? part->dev : NULL; block_get(dev);   /* an unplugged disk's records stay while the lookups wait */
+    int error = mount_filesystem(ops, part, source, target, type, flags, data, kernel);
+    block_put(dev); return error;
+}
+static int mount_filesystem(const struct mount_ops* ops, struct block_partition* part, const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel) {
     char parent[FAT32_PATH_MAX]; bool created = false;
     if (!kernel && !capable(CAP_SYS_ADMIN)) {
         if (part && user_may_mount_block(part, target, flags, parent) && (ops->flags & MOUNT_USER_OK)) {
@@ -890,7 +908,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
     strncpy(m->type, type, sizeof(m->type) - 1); strncpy(m->source, source ? source : "none", sizeof(m->source) - 1);
     m->dev_number = part ? storage_linux_dev(part->major, part->minor) : new_anonymous_dev();
     strcpy(m->path, target);   /* drivers may log it */
-    m->id = next_id;           /* MOUNT_INO during the driver's mount (attach assigns the same) */
+    m->id = new_id();          /* MOUNT_INO during the driver's mount (attach keeps it) */
     if (part) { part->holders++; block_get(part->dev); }
     char options[256]; strncpy(options, data ? data : "", sizeof(options) - 1); options[sizeof(options) - 1] = 0;
     int error = ops->mount(m, options);
@@ -931,7 +949,7 @@ static int mount_bind(const char* source, const char* target, uint64_t flags) {
         if (!in_view(c) || c->detached || strncmp(c->path, source, n) || c->path[n] != '/' || strlen(target) + strlen(c->path + n) >= sizeof(path)) continue;
         strcpy(path, target); strcat(path, c->path + n);
         struct mount* k = (void*)arena_alloc(sizeof(*k)); if (!k) break;
-        *k = *c; k->part = NULL; k->created_dir = false;
+        *k = *c; k->id = 0; k->part = NULL; k->created_dir = false;
         if (c->ops && !c->bound) { k->bound = c; k->subdir[0] = 0; k->sb = NULL; }
         if (attach(k, path)) { arena_free((uint64_t)k, sizeof(*k)); break; }
     }
@@ -939,11 +957,11 @@ static int mount_bind(const char* source, const char* target, uint64_t flags) {
 }
 static int mount_move(const char* source, const char* target) {
     if (!capable(CAP_SYS_ADMIN)) return -1;
+    fat32_file_t t; if (!mnt_lookup(target, &t)) return -2;   /* before the mount is looked up: this may wait, and another task may unmount it */
+    if (!t.is_dir) return -20;
     struct mount* m = NULL;
     for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, source)) m = c;
     if (!m) return -22;
-    fat32_file_t t; if (!mnt_lookup(target, &t)) return -2;
-    if (!t.is_dir) return -20;
     if (prefix_of(m, target)) return -40;          /* into itself */
     unsigned old_length = m->path_length;
     for (struct mount* c = mounts; c; c = c->next)  /* children move along */
@@ -969,13 +987,12 @@ static int remount(const char* target, uint64_t flags, char* data) {
     bool to_ro = (flags & MS_RDONLY) && !(m->flags & MS_RDONLY), to_rw = !(flags & MS_RDONLY) && (m->flags & MS_RDONLY);
     if (to_rw && m->part && m->part->dev->read_only) return -13;
     if (m->going) return -16;
-    if (to_ro && m->ops && (m->ops->flags & MOUNT_FUSE)) {
-        m->going = true; memory_file_sync_daemons(m->bound ? m->bound->id : m->id, 0, true); m->going = false;
-    }
-    if (to_ro) { memory_file_writeback(true, 0, ~0ULL); if (sync_mount(m) < 0) return -5; }
-    if ((to_ro || to_rw) && m->ops && !m->bound && m->ops->remount) { int e = m->ops->remount(m, flags, data); if (e) return e; }
-    m->flags = (m->flags & ~keep) | (flags & keep);
-    return 0;
+    int error = 0; m->going = true;   /* nobody unmounts it while this waits */
+    if (to_ro && m->ops && (m->ops->flags & MOUNT_FUSE)) memory_file_sync_daemons(m->bound ? m->bound->id : m->id, 0, true);
+    if (to_ro) { memory_file_writeback(true, 0, ~0ULL); if (sync_mount(m) < 0) error = -5; }
+    if (!error && (to_ro || to_rw) && m->ops && !m->bound && m->ops->remount) error = m->ops->remount(m, flags, data);
+    if (!error) m->flags = (m->flags & ~keep) | (flags & keep);
+    m->going = false; return error;
 }
 static int resolve_target(uint64_t address, char* path, bool follow) {
     int error = kernel_user_path(address, path); if (error) return error;
@@ -1216,6 +1233,16 @@ static int64_t to_ns(int64_t sec, int64_t ns) {
     if (sec > limit) sec = limit; if (sec < -limit) sec = -limit;
     return sec * 1000000000LL + ns;
 }
+static int utimes_cached(fat32_file_t* f, struct memory_file* cache, int64_t atime, int64_t mtime) {
+    if (cache) { int error = memory_file_sync(cache, 0, ~0ULL); if (error) return error; mnt_refresh_file(f); }
+    int64_t now = (int64_t)native_realtime_ns();
+    struct mount_attr attr = {.valid = EXT4_ATTR_CTIME, .ctime = now};
+    if (atime != TIME_OMIT) { attr.valid |= EXT4_ATTR_ATIME; attr.atime = atime == TIME_NOW ? now : atime; }
+    if (mtime != TIME_OMIT) { attr.valid |= EXT4_ATTR_MTIME; attr.mtime = mtime == TIME_NOW ? now : mtime; }
+    int error = setattr_file(f, &attr); if (error) return error;
+    if (cache && mtime != TIME_OMIT) cache->changed = (uint64_t)f->mtime;
+    file_refresh_views(f); return 0;
+}
 static int utimes_file(struct resolved* t, int64_t atime, int64_t mtime) {
     if (!t->disk) return -2;
     if (atime == TIME_OMIT && mtime == TIME_OMIT) return 0;
@@ -1228,14 +1255,10 @@ static int utimes_file(struct resolved* t, int64_t atime, int64_t mtime) {
         if (mode_check(m, f, DISK_MAY_WRITE, false)) return -13;
     }
     struct memory_file* cache = f->is_dir ? NULL : memory_file_disk_find(f);
-    if (cache) { int error = memory_file_sync(cache, 0, ~0ULL); if (error) return error; mnt_refresh_file(f); }
-    int64_t now = (int64_t)native_realtime_ns();
-    struct mount_attr attr = {.valid = EXT4_ATTR_CTIME, .ctime = now};
-    if (atime != TIME_OMIT) { attr.valid |= EXT4_ATTR_ATIME; attr.atime = atime == TIME_NOW ? now : atime; }
-    if (mtime != TIME_OMIT) { attr.valid |= EXT4_ATTR_MTIME; attr.mtime = mtime == TIME_NOW ? now : mtime; }
-    int error = setattr_file(f, &attr); if (error) return error;
-    if (cache && mtime != TIME_OMIT) cache->changed = (uint64_t)f->mtime;
-    file_refresh_views(f); return 0;
+    if (cache) memory_file_retain(cache);   /* waits for a FUSE daemon below: the file's last user may close it meanwhile */
+    int error = utimes_cached(f, cache, atime, mtime);
+    if (cache) memory_file_release(cache);
+    return error;
 }
 static int read_times(uint64_t call, uint64_t value, int64_t* times) {
     if (!value) { times[0] = times[1] = TIME_NOW; return 0; }

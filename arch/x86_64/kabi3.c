@@ -13,7 +13,8 @@
  *
  * openat2: Linux's open_how checks (E2BIG for unknown non-zero tails, strict flag/mode rules); RESOLVE_NO_SYMLINKS,
  * NO_MAGICLINKS, NO_XDEV, BENEATH and IN_ROOT walk the path component by component (lstat, readlink), RESOLVE_CACHED
- * with O_CREAT/O_TRUNC/O_TMPFILE is EAGAIN; the resolved path is then opened (the walk and the open are two steps).
+ * with O_CREAT/O_TRUNC/O_TMPFILE is EAGAIN; the resolved path is then opened without following any link: one that was put
+ * into the path after the walk (it may have waited for a FUSE daemon) is EAGAIN, as in Linux a rename during the walk.
  *
  * splice/tee/vmsplice: pipe-to-pipe and tee move bytes between the pipe rings (pipe.c pipe_splice); pipe-to-file/
  * socket peeks into a bounce buffer, writes, and consumes what was written; file-to-pipe reads at most the pipe's

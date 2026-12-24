@@ -842,6 +842,7 @@ int pipe_wait(struct pipe_end* any);
 int fifo_open(uint64_t identity, uint32_t generation, uint64_t flags, const char* path); /* open(2) of a FIFO inode */
 bool fifo_matches(struct open_file* description, const fat32_file_t* file);
 bool fifo_description(struct open_file* description);
+bool fifo_inode_open(uint64_t identity);                    /* a description of this FIFO inode is open */
 struct event_poll;
 int fd_create_epoll(struct event_poll* poll, bool close_exec);
 struct event_poll* fd_epoll(struct open_file* description);

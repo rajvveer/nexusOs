@@ -148,8 +148,8 @@ static uint64_t attrs_to_flags(uint64_t attrs) {
 static int64_t fsopen_call(uint64_t name_address, uint64_t flags) {
     if (!may_mount()) return -1;
     if (flags & ~1ULL) return -22;
-    char name[64]; int error = kernel_user_path(name_address, name);
-    if (error) return error == -36 ? -19 : error;
+    char name[64]; int64_t copied = strncpy_from_user(name, name_address, sizeof(name));   /* bounded by the buffer (kernel_user_path copies up to PATH_MAX) */
+    if (copied < 0) return copied == -36 ? -19 : (int)copied;
     if (!name[0] || !mount_type_known(name)) return -19;   /* ENODEV */
     struct mount_object* o = object_new(CONTEXT); if (!o) return -12;
     strncpy(o->type, name, sizeof(o->type) - 1);
@@ -199,9 +199,9 @@ static int64_t fsconfig_call(uint64_t fd, uint64_t command, uint64_t key_address
         return error;
     }
     if (o->phase) return -16;   /* parameters after CMD_CREATE */
-    char key[64], value[256] = "";
-    int error = kernel_user_path(key_address, key); if (error) return error == -36 ? -22 : error;
-    if (command == 1 && (error = kernel_user_path(value_address, value))) return error == -36 ? -22 : error;
+    char key[256], value[256] = "";   /* Linux strndup_user(key/value, 256); bounded copies (kernel_user_path copies up to PATH_MAX) */
+    int64_t copied = strncpy_from_user(key, key_address, sizeof(key)); if (copied < 0) return copied == -36 ? -22 : (int)copied;
+    if (command == 1 && (copied = strncpy_from_user(value, value_address, sizeof(value))) < 0) return copied == -36 ? -22 : (int)copied;
     if (!strcmp(key, "source")) {
         if (command != 1) return -22;
         if (o->source[0]) { note(o, "VFS: Multiple sources"); return -22; }
