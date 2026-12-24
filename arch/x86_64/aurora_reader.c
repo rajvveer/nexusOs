@@ -31,14 +31,18 @@
  * grab_all, the screen reader's modifier keys (keysyms) and keystrokes (keysym + X modifier mask) it takes, how many
  * of its modifier keys are held now, and the keys whose press it took (their release is taken too). */
 struct watcher {
-    int fd; unsigned uid; uint64_t sent; bool was_active; struct wl_event_source* source;
-    bool trusted, keys, grab_all; int modifier_count, stroke_count, held;   /* trusted: the bridge Aurora started (keys) */ uint32_t modifiers[GRAB_MODIFIERS]; uint32_t strokes[GRAB_KEYS][2];
+    int fd; unsigned uid; pid_t pid; uint64_t sent; bool was_active; struct wl_event_source* source;
+    bool keys, grab_all; int modifier_count, stroke_count, held; uint32_t modifiers[GRAB_MODIFIERS]; uint32_t strokes[GRAB_KEYS][2];
     uint8_t taken[KEY_MAX / 8 + 1];
 };
 static struct wl_event_loop* loop;
 struct reader { unsigned uid; pid_t pid; };
 static struct watcher watchers[WATCHERS];
 static struct reader readers[READERS];
+static bool trusted(const struct watcher* w) {   /* the bridge Aurora started: only it gets keys */
+    for (int i = 0; i < READERS; i++) if (w->pid > 0 && readers[i].pid > 0 && readers[i].uid == w->uid && aurora_session_pid(readers[i].pid) == w->pid) return true;
+    return false;
+}
 static struct reader* reader_of(unsigned uid) { for (int i = 0; i < READERS; i++) if (readers[i].pid > 0 && readers[i].uid == uid) return &readers[i]; return NULL; }
 static char record[AURORA_READER_RECORD]; static size_t used; static bool overflow;
 
@@ -267,7 +271,7 @@ bool aurora_reader_key(unsigned key, int value, unsigned mods, int* action) {
  * Aurora answers with "key\tPRESSED\tSTATE\tKEYSYM\tUNICHAR\tKEYCODE\n" for every key while its session is on
  * screen and nothing is locked (the greeter's and the lock screen's keys never leave Aurora). */
 static void request(struct watcher* w, char* line) {
-    if (!strncmp(line, "keys ", 5) && !w->trusted) { printf("[64] AURORA READER KEYS REFUSED uid=%u (not the screen reader Aurora started)\n", w->uid); fflush(stdout); return; }
+    if (!strncmp(line, "keys ", 5) && !trusted(w)) { printf("[64] AURORA READER KEYS REFUSED uid=%u (not the screen reader Aurora started)\n", w->uid); fflush(stdout); return; }
     if (!strncmp(line, "keys ", 5)) { w->keys = line[5] == '1'; if (!w->keys) { w->grab_all = false; w->held = 0; } printf("[64] AURORA READER KEYS uid=%u watch=%d\n", w->uid, w->keys); fflush(stdout); }
     else if (!strncmp(line, "grab-all ", 9)) w->grab_all = line[9] == '1';
     else if (!strncmp(line, "grabs ", 6)) {
@@ -326,10 +330,9 @@ static bool control_watch(const char* args, const char* body, struct aurora_cont
     for (int i = 0; !w && i < WATCHERS; i++) if (watchers[i].fd < 0) w = &watchers[i];
     if (!w) { close(fd); snprintf(error, size, "too many screen reader watchers"); return false; }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); fcntl(fd, F_SETFD, FD_CLOEXEC);
-    memset(w, 0, sizeof(*w)); w->fd = fd; w->uid = uid;
-    for (int i = 0; i < READERS; i++) if (readers[i].pid > 0 && readers[i].uid == uid && readers[i].pid == aurora_control_peer_pid()) w->trusted = true;
+    memset(w, 0, sizeof(*w)); w->fd = fd; w->uid = uid; w->pid = aurora_control_peer_pid();
     w->source = loop ? wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, readable, w) : NULL;
-    printf("[64] AURORA READER WATCH uid=%u screen_reader=%d\n", uid, w->trusted); fflush(stdout); return true;
+    printf("[64] AURORA READER WATCH uid=%u screen_reader=%d\n", uid, trusted(w)); fflush(stdout); return true;
 }
 static bool control_get(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
     (void)args; (void)body; (void)error; (void)size; unsigned uid = (unsigned)aurora_control_peer_uid();
