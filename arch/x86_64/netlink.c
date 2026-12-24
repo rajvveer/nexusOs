@@ -1018,9 +1018,11 @@ int64_t netlink_call(struct registers* r) {
         uint64_t level = r->rsi, option = r->rdx;
         if (level == 1 && (option == 8 || option == 7 || option == 32 || option == 33)) {   /* SO_RCVBUF(FORCE), SO_SNDBUF(FORCE) */
             if (r->r8 < 4 || !accessible(r->r10, 4, false)) { result = r->r8 < 4 ? -22 : -14; break; }
-            uint32_t value = uget32(r->r10);
-            if (value > 0x3FFFFFFF) value = 0x3FFFFFFF;
-            if (option == 8 || option == 33) nl->receive_buffer = value * 2 < 2304 ? 2304 : value * 2; else nl->send_buffer = value * 2 < 4608 ? 4608 : value * 2;
+            bool send = option == 7 || option == 32, force = option >= 32; if (force && !netlink_admin()) { result = -1; break; }
+            uint32_t value = uget32(r->r10), most = force ? 0x3FFFFFFF : (uint32_t)(send ? sysctl_wmem_max : sysctl_rmem_max);   /* net.core.[rw]mem_max */
+            if (most > 0x3FFFFFFF) most = 0x3FFFFFFF;
+            if (value > most) value = most;
+            if (!send) nl->receive_buffer = value * 2 < 2304 ? 2304 : value * 2; else nl->send_buffer = value * 2 < 4608 ? 4608 : value * 2;
             result = 0;
         } else if (level == 1 && option == 16) {                               /* SO_PASSCRED */
             if (r->r8 < 4 || !accessible(r->r10, 4, false)) { result = r->r8 < 4 ? -22 : -14; break; }

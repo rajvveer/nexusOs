@@ -91,10 +91,7 @@ static void transport_error(struct netdev* dev, const struct ip6a* reporter, uin
     if (length < 40 || (inner[0] >> 4) != 6) return;
     const struct ip6a* isrc = (const void*)(inner + 8); const struct ip6a* idst = (const void*)(inner + 24);
     if (!ip6a_loopback(isrc) && !addrconf_local(isrc, ip6a_linklocal(isrc) ? dev->index : 0, true)) return;   /* not a packet of ours */
-    if (type == 2) {
-        unsigned mtu = info < 1280 ? 1280 : info;
-        pmtu_update(AF_INET6, idst, mtu);
-    }
+    unsigned mtu = info < 1280 ? 1280 : info;
     uint8_t next = inner[6]; unsigned at = 40, depth = 0;
     while ((next == IPPROTO_HOPOPTS || next == IPPROTO_DSTOPTS || next == IPPROTO_ROUTING || next == IPPROTO_FRAGMENT) && depth++ < 16) {
         if (length < at + 8) break;
@@ -105,7 +102,7 @@ static void transport_error(struct netdev* dev, const struct ip6a* reporter, uin
         uint32_t local = ip6h_find(isrc, ip6_scope_of(dev, isrc)), remote = ip6h_find(idst, ip6_scope_of(dev, idst));
         if (!local || !remote) return;
         uint16_t lport = be16(inner + at), rport = be16(inner + at + 2); uint32_t seq = be32(inner + at + 4);
-        if (type == 2) tcp_pmtu_update(local, lport, remote, rport, info < 1280 ? 1280 : info);
+        if (type == 2) { if (tcp_pmtu_update(local, lport, remote, rport, seq, mtu)) pmtu_update(AF_INET6, idst, mtu); }
         else if (type == 1) {
             int error = code == 0 ? 101 : code == 1 ? 13 : code == 3 ? 113 : code == 4 ? 111 : code == 5 || code == 6 ? 13 : 113;
             tcp_icmp_error(local, lport, remote, rport, seq, error);
@@ -113,7 +110,9 @@ static void transport_error(struct netdev* dev, const struct ip6a* reporter, uin
         /* Time Exceeded is a soft error for TCP (Linux keeps retrying) */
         return;
     }
-    inet_icmp6_error(reporter, type, code, info, inner, length);
+    /* Anybody can send "packet too big" for any destination: the path MTU changes only for a flow this machine has. */
+    bool ours = inet_icmp6_error(reporter, type, code, info, inner, length);
+    if (type == 2 && (ours || inet_raw_protocol(AF_INET6, next))) pmtu_update(AF_INET6, idst, mtu);
 }
 
 /* A packet of ours died before leaving (neighbour resolution failed): the sender learns it as from an ICMPv6 error
