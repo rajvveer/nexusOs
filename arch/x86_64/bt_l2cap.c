@@ -589,7 +589,11 @@ static void security_waiter(struct l2cap_chan* ch, struct bt_conn* c, int status
  * come back within 5 s (an old device switches roles without it); an attempt to raise the level that failed ends it. */
 static void security_connected(struct l2cap_chan* ch, struct bt_conn* c, int status) {
     if (chan_secure(ch, c)) { chan_resume(ch); return; }
-    if (ch->raising) { if (status || !(c->auth_pending || c->enc_pending || c->smp)) chan_abort(ch, status ? status : E_ACCES); return; }
+    if (ch->raising) {
+        if (!status && (c->auth_pending || c->enc_pending || c->smp)) return;   /* still in progress */
+        if (!status && !ch->sec_tries++) { if (bt_conn_security(c, ch->sec_level, true)) chan_resume(ch); return; }   /* that was somebody else's attempt */
+        chan_abort(ch, status ? status : E_ACCES); return;
+    }
     if (ch->sec_level >= SEC_HIGH) chan_abort(ch, E_ACCES); else if (!ch->suspended) chan_suspend(ch, 5000000000ULL, false);
 }
 /* The link's security changed (or an attempt failed): every channel is looked at once; the list may change meanwhile. */
@@ -927,6 +931,7 @@ static void raise_level(struct l2sock* s) {
     struct l2cap_chan* ch = s->chan; if (!ch) return;
     struct bt_conn* c = l2cap_chan_conn(ch); ch->sec_level = s->sec_level;
     if (!c || ch->state != CHAN_CONNECTED || ch->raw) return;
+    ch->sec_tries = !(c->auth_pending || c->enc_pending || c->smp);
     if (bt_conn_security(c, ch->sec_level, true)) chan_resume(ch); else chan_suspend(ch, 40000000000ULL, true);
 }
 static int set_option(struct l2sock* s, uint64_t level, uint64_t name, uint64_t value, uint64_t size) {

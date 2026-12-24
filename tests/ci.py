@@ -31,6 +31,7 @@ HOST = {   # name: (seconds allowed, command)
     'terminal-monitor': (300, ['test_aurora_models.py']), 'local-files': (300, ['test_local_file.py']), 'devtools-json': (300, ['test_inspect_json.py']),
     # the tools that make disks
     'rootfs-import': (300, ['test_nexus_rootfs.py']), 'disk-overlay': (300, ['test_overlay_base.py']),
+    'downloads': (300, ['test_downloads_host.py']), 'bluetooth': (300, ['test_bt_host.py']),
 }
 BOOT = {
     'kernel': (900, ['test_x64.py', '{work}']),
