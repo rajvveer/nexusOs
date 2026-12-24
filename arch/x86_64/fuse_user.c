@@ -616,18 +616,23 @@ static void case_exec(void) {
 static void stranger(struct fs* f, int how) {   /* root at a user's mount: it learns nothing there, and the daemon is not asked */
     (void)how; struct stat st; struct statfs fs; CHECK(stat(at(f, "x"), &st) == -1 && errno == EACCES); CHECK(!stat(f->point, &st) && S_ISDIR(st.st_mode)); CHECK(!statfs(f->point, &fs) && fs.f_type == 0x65735546);
 }
+static void fill(struct fs* f, int pages) {   /* every second page; stays like `store`, so that it leaves its data to the kernel */
+    uint8_t* m = map_file(at(f, "slow-pages"), (size_t)pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED); for (int i = 0; i < pages; i += 2) m[i * 4096] = 200;
+    f->ready = f->ready + 1; for (;;) pause();
+}
 static void case_limits(void) {
     struct fs *a = make("a"), *b = make("b"); struct node *pages = put(a, 1, "slow-pages", S_IFREG | 0600, 40 * 4096, 60), *mine = put(b, 1, "mine", S_IFREG | 0600, 4096, 61); start(a, ""); start(b, "");
-    uint8_t *m = map_file(at(a, "slow-pages"), 40 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED), *k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED);
-    a->delay[FUSE_WRITE] = 3000; for (int i = 0; i < 40; i += 2) m[i * 4096] = 200;   /* twenty requests: each is answered in time, all of them take a minute */
-    pid_t p = user(b, sync_all, 0); pause_ms(500); k[100] = 201; CHECK(WAIT(bytes(b, mine)[100] == 201, 30000)); CHECK(ends(p, 0, 30000));
+    uint8_t* k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); a->delay[FUSE_WRITE] = 3000;   /* twenty requests: each is answered in time, all of them take a minute */
+    pid_t w = user(a, fill, 40); CHECK(WAIT(a->ready, 20000)); pid_t p = user(b, sync_all, 0); pause_ms(500); k[100] = 201; CHECK(WAIT(bytes(b, mine)[100] == 201, 30000)); CHECK(ends(p, 0, 30000));
     int fd = open(b->point, O_RDONLY | O_DIRECTORY); k[200] = 202; int64_t begun = now(); CHECK(fd >= 0 && !syncfs(fd) && bytes(b, mine)[200] == 202); CHECK(now() - begun < 20000); close(fd);   /* only the files of its own mount */
-    munmap(m, 40 * 4096); CHECK(ends(user(a, detach, MNT_DETACH), 0, 30000)); CHECK(!mounted(a->point)); a->delay[FUSE_WRITE] = 0; ended(a);   /* nobody waits for the end of that mount, and nothing is lost */
+    kill(w, SIGKILL); CHECK(ends(w, -SIGKILL, 10000)); CHECK(a->count[FUSE_WRITE] < 20); a->delay[FUSE_WRITE] = 500;
+    CHECK(ends(user(a, detach, MNT_DETACH), 0, 10000)); CHECK(!mounted(a->point)); ended(a);   /* nobody waits for the end of that mount, and nothing is lost */
     for (int i = 0; i < 40; i++) CHECK(bytes(a, pages)[i * 4096] == (i & 1 ? pattern(60, (uint64_t)i * 4096) : 200));
     drop(a); munmap(k, 4096); stop(b); drop(b);
 
-    struct fs *c = make("c"), *d = make("d"); c->valid = 0; put(c, 1, "one", S_IFREG | 0600, 4096, 62); start(c, ""); m = map_file(at(c, "one"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); m[0] = 1; hang_all(c, true); munmap(m, 4096);
-    CHECK(ends(user(c, detach, MNT_DETACH), 0, 20000)); CHECK(!mounted(c->point));   /* silent, and what it said about its root directory is too old: the way to a mount point does not lead through its daemon */
+    struct fs *c = make("c"), *d = make("d"); c->valid = 0; put(c, 1, "two", S_IFREG | 0600, 4096, 62); start(c, "");
+    w = user(c, store, 0); CHECK(WAIT(c->ready, 20000)); hang_all(c, true); kill(w, SIGKILL); CHECK(ends(w, -SIGKILL, 10000));
+    CHECK(ends(user(c, detach, MNT_DETACH), 0, 10000)); CHECK(!mounted(c->point));   /* silent, and what it said about its root directory is too old: the way to a mount point does not lead through its daemon */
     start(d, ""); quick(d, 0); stop(d); for (unsigned i = 0; i < DAEMONS; i++) pthread_join(c->threads[i], NULL); close(c->dev); drop(c); drop(d);
     d = make("d"); d->uid = d->node[0].uid = 1000; d->valid = 0; put(d, 1, "x", S_IFREG | 0600, 100, 63); start(d, ""); CHECK(WAIT(d->count[FUSE_INIT], 10000)); hang_all(d, true);
     CHECK(ends(user(d, stranger, 0), 0, 10000)); CHECK(!d->held); stop(d); drop(d);

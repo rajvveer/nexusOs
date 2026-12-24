@@ -6227,8 +6227,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   The wait gives the kernel globals back as a disk wait does (`kernel_io_wait`): exec reads a program that a daemon serves
   while the next address space is active. What a daemon answers to LOOKUP reaches the caller (EIO, EACCES; ENOTCONN when it
   is gone): only ENOENT means that there is no such file.
-- munmap, msync and a normal exit wait until what was stored through a shared mapping is written; a killed process does not,
-  its data is left to `flush-fuse`. Calls that only name a range (munmap, mprotect, madvise, mremap...) bring no page in.
+- munmap and msync wait until what was stored through a shared mapping is written; a process that ends does not, killed or
+  by exit_group, its data is left to `flush-fuse`. Calls that only name a range (munmap, mprotect, madvise, mremap...) bring no page in.
 - Work on everybody's behalf (`flush-fuse`, sync(2), the end of a lazily detached mount) has a limit per answer
   (`DAEMON_PATIENCE`, 5 s: `task_set_daemon_patience`). A daemon that let it pass is left out until it answers anything
   (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
