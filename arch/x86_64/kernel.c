@@ -1079,9 +1079,14 @@ static int map_line(struct address_space* space, struct vm_area* a, char* line, 
     }
     text[n++] = '\n'; memcpy(line, text, n); return (int)n;
 }
-int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity) {
-    struct vm_area* a = space->maps; while (a && index--) a = a->next;
-    return a ? map_line(space, a, line, capacity) : 0;
+/* The cursor stands on the mapping that came last, so a long list is gone through once (it was the square of its length, with
+ * the big lock). A mapping that another CPU merges away meanwhile keeps its link (vm_nobkl.inc); after a sleep the place is
+ * looked up again by its address. */
+int space_map_line(struct address_space* space, struct map_cursor* at, char* line, unsigned capacity) {
+    struct vm_area* a = at->area && at->yields == task_yields() ? at->area->next : space->maps;
+    while (a && a->end <= at->end) a = a->next;
+    if (!a) return 0;
+    at->area = a; at->end = a->end; at->yields = task_yields(); return map_line(space, a, line, capacity);
 }
 int space_map_line_at(struct address_space* space, uint64_t address, char* line, unsigned capacity) {   /* crashlog.c: the mapping that holds address */
     struct vm_area* a = space_area(space, address); return a ? map_line(space, a, line, capacity) : 0;

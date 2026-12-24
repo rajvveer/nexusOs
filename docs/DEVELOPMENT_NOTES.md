@@ -1919,6 +1919,8 @@ native.h.
   data), **Linux AIO** (aio_ring at the context address with AIO_RING_MAGIC; PREAD/PWRITE/PREADV/PWRITEV/FSYNC/FDSYNC
   complete at submission as on Linux without O_DIRECT, POLL completes on readiness, io_cancel EINPROGRESS, RESFD),
   **futex_waitv** (449: up to 128 32-bit futexes, index of the woken one; process.c futex_vwaits beside the futex hash).
+- **Long lists are gone through once**: /proc/PID/maps, smaps and the crash report walk the mappings with a cursor (struct
+  map_cursor), not by number: with some thousand mappings each read held the big lock for the square of that.
 - **No table of the system for what one user makes** (a few could fill it for everybody): PR_SET_MDWE and the
   membarrier(2) registrations are fields of the address space (MDWE goes over fork and execve unless NO_INHERIT, and is
   enforced as Linux map_deny_write_exec: EACCES from mmap, mprotect, shmat and the exec of an image with a writable and
