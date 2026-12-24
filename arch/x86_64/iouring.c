@@ -1070,17 +1070,17 @@ static int prep_files(struct iou_req* q) {
     return 0;
 }
 static void issue(struct iou_req* q) {
-    struct iou_ring* r = q->ring; struct iou_req* lt = NULL;
+    struct iou_ring* r = q->ring;
     if (r->dead) { cancel_chain(q); return; }
     if (q->link && q->link->op == OP_LINK_TIMEOUT) {   /* pair it with its linked timeout */
-        lt = q->link; q->link = lt->link; lt->link = NULL;
+        struct iou_req* lt = q->link; q->link = lt->link; lt->link = NULL;
         lt->deadline = deadline_for(lt->interval, lt->tflags);
         lt->state = RQ_TIMEOUT; lt->lt_target = q; q->lt = lt; lt->issued = true; r->inflight++; timeout_armed(r, lt->deadline);
     }
     if (!q->issued) { q->issued = true; r->inflight++; }
     if (task_pid() != q->pid) { q->deferred = true; queue_async(q); return; }   /* another process's context: its own workers */
     q->state = RQ_ISSUING;   /* a linked timeout that fires meanwhile leaves it to this thread */
-    if (lt) need_poller(lt);
+    if (q->lt) need_poller(q->lt);
     int e = prep_files(q); if (e) { complete(q, e, 0, true); return; }
     execute(q);
 }
