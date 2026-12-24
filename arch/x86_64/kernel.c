@@ -3488,12 +3488,15 @@ again:
         if (free_slot->view_next) free_slot->view_next->view_prev = free_slot;
         free_slot->memory->views = free_slot;
     }
+    if (internal) fd_pin(free_slot);   /* also outside a system call (a core dump), where call_keep does nothing */
     if (inotify_watches) inotify_event(path, &entry, IN_OPEN, 0);
     if ((flags & 0x200) && exists) {   /* kabi3: a file this open created is not truncated (Linux do_open: no IN_MODIFY; LTP inotify02) */
         int error = file_truncate(free_slot, 0);
-        if (error) { descriptor_close(free_slot); return error; }
+        if (error) { descriptor_close(free_slot); if (internal) fd_unpin(free_slot); return error; }
     }
-    if (internal && descriptor_get((uint64_t)free_slot->fd) != free_slot) return -9;   /* the caller finds the file by its number, and another thread closed that */
+    if (internal) {   /* the caller finds the file by its number: another thread may have closed that, or put another file there */
+        bool lost = descriptor_get((uint64_t)free_slot->fd) != free_slot; fd_unpin(free_slot); if (lost) return -9;
+    }
     return free_slot->fd;
 }
 static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode) {
