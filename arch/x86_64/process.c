@@ -1529,10 +1529,11 @@ int task_waitid(uint64_t kind, uint64_t id, uint64_t address, uint64_t options, 
 static const void* custom_info;
 /* Linux SIGNAL_UNKILLABLE (sig_task_ignored): the init of a pid namespace (the global one included) gets from kill(2),
  * tkill/tgkill, rt_sig(tg)queueinfo and pidfd_send_signal only the signals it handles; SIGKILL/SIGSTOP from an ancestor
- * namespace still reach a namespace's init, never the global init (kill(-1) skips init already). */
+ * namespace still reach a namespace's init, never the global init (kill(-1) skips init already). SIGCONT resumes one that
+ * is stopped. The kernel's own signals to a process group (terminals, orphan_hangup) follow the same rule. */
 static bool init_ignores(struct process* p, struct signal_state* state, uint64_t number) {
     struct pid_namespace* space = p->identity->space;
-    if (!number || space->init != p->pid || signals_has_handler(state, (unsigned)number)) return false;
+    if (!number || number == 18 || space->init != p->pid || signals_has_handler(state, (unsigned)number)) return false;
     if (number != 9 && number != 19 && signals_masked(state, (unsigned)number)) return false;   /* blocked: never ignored (sig_ignored) */
     return space == pid_namespace_root() || !((number == 9 || number == 19) && space != task_pid_namespace());
 }
@@ -2189,18 +2190,20 @@ bool task_group_exists(uint32_t group, uint32_t session) {
 }
 bool task_group_orphaned(uint32_t group) { return group_orphaned(group); }
 /* Kernel-generated (SI_KERNEL) signals from the terminal driver. */
-static int signal_kernel(struct process* p, unsigned number) {
+static int signal_from_kernel(struct process* p, unsigned number, bool force) {   /* force: an init gets what it does not handle too */
     struct task* recipient = signal_recipient(p, find(p->pid), number);
     if (!recipient) return -3;
+    if (!force && init_ignores(p, recipient->signals, number)) return 0;   /* SIGNAL_UNKILLABLE */
     job_signal(p, number);
     int error = signals_enqueue(recipient->signals, number, 0x80, 0, 0, 0, true);
     if (!error) wake_process(p);
     return error;
 }
+static int signal_kernel(struct process* p, unsigned number) { return signal_from_kernel(p, number, true); }   /* one process: also to end an init (the reboot of a PID namespace, the orderly shutdown) */
 int task_signal_group(uint32_t group, unsigned number) {
     int result = -3;
     for (struct process* p = processes; p; p = p->next) if (p->threads && p->group == group) {
-        int error = signal_kernel(p, number); if (!error || result == -3) result = error;
+        int error = signal_from_kernel(p, number, false); if (!error || result == -3) result = error;
     }
     return result;
 }

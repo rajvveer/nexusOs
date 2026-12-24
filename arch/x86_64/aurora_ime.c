@@ -241,7 +241,7 @@ static void start_program(void* data) {
     size_t k = 0; for (size_t i = 0; i < n; i++) if (strncmp(environ[i], "WAYLAND_SOCKET=", 15)) env[k++] = environ[i];
     env[k++] = "WAYLAND_SOCKET=3"; env[k] = NULL;
     starts++; pid_t pid = fork();
-    if (!pid) { if (dup2(sv[1], 3) < 0 || fcntl(3, F_SETFD, 0) < 0) _exit(127); execve(argv[0], argv, env); _exit(127); }
+    if (!pid) { setsid(); if (dup2(sv[1], 3) < 0 || fcntl(3, F_SETFD, 0) < 0) _exit(127); execve(argv[0], argv, env); _exit(127); }
     free(env); close(sv[1]);
     if (pid < 0 || !(trusted = wl_client_create(ime_display, sv[0]))) { close(sv[0]); if (pid > 0) kill(pid, SIGTERM); return; }
     trusted_gone.notify = trusted_destroyed; wl_client_add_destroy_listener(trusted, &trusted_gone);

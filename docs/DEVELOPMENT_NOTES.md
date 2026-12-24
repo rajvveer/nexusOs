@@ -1314,6 +1314,8 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   makes game controllers only, except on a descriptor that root or Aurora opened (remote desktop, below).
   **Nothing waits for an agent**: it runs as its user, who can stop it. `aurora_session_run()` returns a number of
   Aurora's own at once; "started"/"failed"/"exit" records are matched with it (16 unanswered, 64 running per session).
+  The agent, like every program Aurora starts for its user, leads a process session of its own (`setsid()`): in pid 1's
+  are only its helpers (nexusd trusts them), and nobody else's stopped program or group signal is pid 1's business.
   **Accounts that cannot be read stay locked**: only a missing /etc/passwd means "no accounts"; an unknown password state
   goes to the checker. A user gets 256 Wayland and 12 control connections (Aurora: 65536 descriptors), so nobody can use
   them up for the others. HOME of Aurora is always its own user's; `aurora_session_home()` is the active user's. In
@@ -2034,7 +2036,10 @@ native.h.
   the handshake ended (inet.c, Linux tcp_poll); **init is unkillable** (process.c init_ignores, Linux
   SIGNAL_UNKILLABLE/sig_ignored): a pid namespace's init (the global one included) gets from kill/tkill/tgkill/
   rt_sig(tg)queueinfo/pidfd_send_signal only signals it handles or blocks; SIGKILL/SIGSTOP from an ancestor namespace
-  still reach a namespace's init, never the global init (tests that relied on killing pid 1 now fork: threads_user.c
+  still reach a namespace's init, never the global init, and the kernel's own signals to a process group (a terminal's, the
+  hang-up of an orphaned one) follow the same rule. That hang-up comes only when an exit takes a group with a stopped
+  member its last parent in the session (Linux kill_orphaned_pgrp; init's own group never had one: a user who stopped the
+  agent of their session once took the desktop down with the next exit) (tests that relied on killing pid 1 now fork: threads_user.c
   'f'); **descriptors >= 510** had no index (every lookup and every allocation walked all descriptions in the system:
   O(n^2) per allocation, a process with 10,000 pipes spent minutes in fd_create_pipe) - descriptor tables now carry a
   growable `big[]` index and descriptor_new no longer walks for a dead description to reuse (descriptors_prune frees

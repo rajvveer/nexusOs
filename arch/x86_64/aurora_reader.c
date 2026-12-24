@@ -216,7 +216,7 @@ static bool start(bool debug) {   /* debug: the bridge traces, Orca writes $XDG_
     char* traced[] = {(char*)AURORA_READER_PROGRAM, (char*)"--orca", (char*)"--trace", (char*)"--", debug_file, NULL};
     char** command = debug ? traced : plain;
     pid_t pid = aurora_session_foreign() ? aurora_session_run(command, "screen-reader") : fork();
-    if (!pid) { execv(command[0], command); _exit(127); }
+    if (!pid) { setsid(); execv(command[0], command); _exit(127); }
     if (pid < 0) { printf("[64] AURORA READER START FAILED uid=%u\n", uid); fflush(stdout); return false; }
     r->uid = uid; r->pid = pid; printf("[64] AURORA READER START uid=%u pid=%ld\n", uid, (long)pid); fflush(stdout);
     return true;

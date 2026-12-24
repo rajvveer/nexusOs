@@ -14,6 +14,8 @@
  *     (the answer to any question on the screen); the controller of a session in the background told it what the next
  *     user pressed                                                      -> EACCES, no events
  *   5 TUN/TAP creation needed only CAP_NET_RAW (the desktop owner had it) -> EPERM
+ *   6 a user who stopped one program in init's process group (the agent of their session) took init down, the desktop:
+ *     the next program of that group that ended had the whole group hung up  -> init's group is not, and init ignores it
  *   + hardened usercopy (kguard.probe trigger 0x6B03): kernel text / past the stack top refused, a stack object copied
  * Then "audit64 p" measures syscall cost (getrandom 16 B, read 64 B of /dev/zero, getppid) for the overhead report. */
 #define _GNU_SOURCE
@@ -214,6 +216,42 @@ static void input_node_checks(void) {   /* the seat is uid 1000's on entry and o
 /* What a root daemon opens for a user: in a process of its own, because this program is pid 1 in the campaign, and pid 1
  * is the display server, which may open them all. */
 static void daemon_checks(void* arg) { (void)arg; CHECK(getpid() != 1); seat_owner_checks(); input_node_checks(); }
+/* Run before anything else is in init's process group: the last case hangs that group up. */
+static void hangup_checks(void) {
+    int status, p[2]; CHECK(getpid() == 1 && getpgrp() == 1);
+    pid_t stopped = fork(); if (!stopped) for (;;) pause();
+    CHECK(kill(stopped, SIGSTOP) == 0 && waitpid(stopped, &status, WUNTRACED) == stopped && WIFSTOPPED(status));
+    pid_t other = fork(); if (!other) _exit(0);
+    CHECK(waitpid(other, &status, 0) == other && WIFEXITED(status));
+    CHECK(waitpid(stopped, &status, WNOHANG | WUNTRACED | WCONTINUED) == 0);   /* nobody was hung up: it is still stopped */
+    kill(stopped, SIGKILL); CHECK(waitpid(stopped, &status, 0) == stopped && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    /* a stopped job whose parent ends is hung up as before: in its parent's group, in one of its own, and in init's (which
+     * init itself survives) */
+    for (int where = 0; where < 3; where++) {
+        CHECK(pipe2(p, O_CLOEXEC) == 0); pid_t job = 0, session = fork();
+        if (!session) {
+            if (where < 2) setsid();
+            pid_t parent = fork();
+            if (!parent) {
+                setpgid(0, 0); job = fork();
+                if (!job) {
+                    if (where && setpgid(0, where == 1 ? 0 : 1)) _exit(1);
+                    job = getpid(); if (write(p[1], &job, sizeof(job)) != (ssize_t)sizeof(job)) _exit(1);
+                    raise(SIGSTOP); for (;;) pause();
+                }
+                waitpid(job, &status, WUNTRACED); _exit(0);
+            }
+            close(p[1]); waitpid(parent, &status, 0); for (;;) pause();
+        }
+        close(p[1]); struct pollfd gone = {.fd = p[0], .events = POLLIN};   /* the job had the last writing end */
+        bool ended = read(p[0], &job, sizeof(job)) == (ssize_t)sizeof(job) && poll(&gone, 1, 10000) == 1; CHECK(ended); close(p[0]);
+        if (job > 0) { if (!ended) kill(job, SIGKILL); CHECK(waitpid(job, &status, 0) == job && WIFSIGNALED(status) && WTERMSIG(status) == SIGHUP); }
+        kill(session, where < 2 ? SIGKILL : SIGHUP);   /* (the last one was in init's group: hung up already) */
+        CHECK(waitpid(session, &status, 0) == session && WIFSIGNALED(status));
+        while (waitpid(-1, &status, WNOHANG) > 0) {}   /* what the session had not waited for */
+    }
+    printf("[64] AUDIT PASS a stopped program beside init: init goes on, orphaned jobs are hung up\n");
+}
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static void perf(void) {
     char buffer[64]; int zero = open("/dev/zero", O_RDONLY);
@@ -233,6 +271,7 @@ int main(int argc, char** argv) {
     CHECK(getuid() == 0);
     CHECK(!status_is("CapEff", "0000000000000000") && status_is("CapAmb", "0000000000000000"));
     printf("[64] AUDIT /proc/self/status capability lines present (root CapEff non-zero)\n");
+    hangup_checks();
     pid_t root_pid = sleeper(0), alice = sleeper(1001);
     CHECK(as_user(1000, user_checks, &root_pid) == 0);
     /* root may do all of it to others (CAP_SYS_NICE, CAP_DAC_OVERRIDE) */
