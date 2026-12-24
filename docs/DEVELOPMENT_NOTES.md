@@ -6376,6 +6376,11 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - A daemon is another process: slow, wrong, stopped, dead or silent. Whoever asks it something waits without locks and can
   be killed (`fuse.c call`); other signals wait for the answer. After the answer everything is looked up again: the file may
   have been cut, closed, renamed, unlinked or unmounted meanwhile, and the daemon may have put another file under the name.
+  The wait gives the kernel globals back as a disk wait does (`kernel_io_wait`): exec reads a program that a daemon serves
+  while the next address space is active. What a daemon answers to LOOKUP reaches the caller (EIO, EACCES; ENOTCONN when it
+  is gone): only ENOENT means that there is no such file.
+- munmap, msync and a normal exit wait until what was stored through a shared mapping is written; a killed process does not,
+  its data is left to `flush-fuse`. Calls that only name a range (munmap, mprotect, madvise, mremap...) bring no page in.
 - Work on everybody's behalf (`flush-fuse`, sync(2), the end of a lazily detached mount) has a limit per answer
   (`DAEMON_PATIENCE`, 5 s: `task_set_daemon_patience`). A daemon that let it pass is left out until it answers anything
   (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).

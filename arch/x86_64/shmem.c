@@ -564,7 +564,7 @@ static int daemon_pass(struct memory_file* file, uint64_t begin, uint64_t end, u
 }
 static int daemon_sync(struct memory_file* file, uint64_t begin, uint64_t end, bool* complete) {
     uint64_t patience = task_daemon_patience(), until = patience ? native_clock_ns() + patience : 0;
-    while (file->syncing) { int e = task_wait_channel_killable_until(&file->syncing, until); if (e) { *complete = false; return e; } }
+    while (file->syncing) { int e = kernel_io_wait(&file->syncing, until, true); if (e) { *complete = false; return e; } }
     if (!file->metadata_dirty && !file->dirty_pages) { file->io_error = 0; mark_clean_file(file); return 0; }
     kstat.syncs++; kstat.sync_pages += file->dirty_pages; file->syncing = cpu_self()->task;
     uint8_t* run = file->dirty_pages > 1 ? (uint8_t*)arena_alloc(DAEMON_WRITE_PAGES * PAGE) : NULL;   /* none: page by page */
