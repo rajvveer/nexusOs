@@ -66,14 +66,20 @@ static void disk_of(const char* name, char* disk, size_t size) {   /* sdb1 -> sd
         if (last && !strcmp(last + 1, name) && !access(part, F_OK)) { *last = 0; char* parent = strrchr(target, '/'); if (parent) { snprintf(disk, size, "%s", parent + 1); return; } } }
     snprintf(disk, size, "%s", name);
 }
-static bool system_disk(const char* name) {   /* a disk (or partition of one) with a mount outside /media */
+static bool lies_on(const char* leaf, const char* disk, int depth) {   /* LEAF is on DISK, also through encryption or RAID (its slaves) */
+    char other[64], path[300]; disk_of(leaf, other, sizeof(other)); if (!strcmp(other, disk)) return true; if (depth > 4) return true;
+    snprintf(path, sizeof(path), "/sys/class/block/%s/slaves", leaf); DIR* d = opendir(path); struct dirent* e; bool found = false;
+    while (d && !found && (e = readdir(d))) if (e->d_name[0] != '.') found = lies_on(e->d_name, disk, depth + 1);
+    if (d) closedir(d); return found;
+}
+static bool system_disk(const char* name) {   /* a disk (or partition of one) with a mount outside /media; every disk when the system's own is not known */
     char disk[64]; disk_of(name, disk, sizeof(disk));
     FILE* f = fopen("/proc/self/mounts", "re"); if (!f) return true; char line[2048]; bool found = false;
     while (!found && fgets(line, sizeof(line), f)) {
         char* s = NULL; char* d = strtok_r(line, " ", &s); char* p = strtok_r(NULL, " ", &s); if (!d || !p) continue; unescape(d); unescape(p);
         if (strncmp(d, "/dev/", 5) || !strncmp(p, "/media/", 7) || !strncmp(p, "/run/media/", 11)) continue;
-        char other[64]; const char* leaf = d + 5; if (!strncmp(leaf, "mapper/", 7)) continue; disk_of(leaf, other, sizeof(other));
-        if (!strcmp(other, disk)) found = true;
+        char real[PATH_MAX], path[300]; const char* leaf = d + 5; if (!strncmp(leaf, "mapper/", 7) && realpath(d, real) && !strncmp(real, "/dev/", 5)) leaf = real + 5;
+        snprintf(path, sizeof(path), "/sys/class/block/%.200s", leaf); if (!strcmp(p, "/") && access(path, F_OK)) found = true; else if (lies_on(leaf, disk, 0)) found = true;
     }
     fclose(f); return found;
 }
@@ -287,9 +293,10 @@ static bool scan(void) {   /* true: something changed */
 }
 static void size_text(unsigned long long b, char* out, size_t n) { if (b >= 1000000000000ULL) snprintf(out, n, "%.2f TB", b / 1e12); else if (b >= 1000000000ULL) snprintf(out, n, "%.1f GB", b / 1e9); else if (b >= 1000000ULL) snprintf(out, n, "%.1f MB", b / 1e6); else snprintf(out, n, "%llu KB", b / 1000); }
 static const char* title_of(const struct vol* v) { return v->label[0] ? v->label : v->disk && v->model[0] ? v->model : v->name; }
+static bool divided(const struct vol* v) { for (int i = 0; i < nvol; i++) if (vols[i].parent[0] && strcmp(vols[i].name, v->name) && !strcmp(vols[i].parent, v->name)) return true; return false; }   /* a disk with partitions */
 static const char* kind_of(const struct vol* v) {
     static const char* const names[][2] = {{"vfat", "FAT32"}, {"exfat", "exFAT"}, {"ntfs", "NTFS"}, {"crypto_LUKS", "Encrypted (LUKS)"}, {"iso9660", "CD image"}, {"swap", "Swap space"}};
-    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); i++) if (!strcmp(names[i][0], v->fstype)) return names[i][1]; return v->fstype[0] ? v->fstype : v->disk ? "Disk with partitions" : "No file system";
+    for (unsigned i = 0; i < sizeof(names) / sizeof(*names); i++) if (!strcmp(names[i][0], v->fstype)) return names[i][1]; return v->fstype[0] ? v->fstype : v->disk && divided(v) ? "Disk with partitions" : "Not formatted";
 }
 
 /* ---- work: the helper, as the user or through the authorization dialog and pkexec ---- */
@@ -364,7 +371,7 @@ static void draw_sheet(void) {
     char size[32]; size_text(v->bytes, size, sizeof(size)); snprintf(text, sizeof(text), "Everything on %s (%s%s) is lost. This cannot be undone.", v->name, size, v->usb ? ", USB" : ""); y = ui_para(fx, y + 14, fw, text, 13, 18, UI_SUB, 2) + 14;
     ui_entry(UI_ID(S_NAME, 0), fx, y, fw, 34, &sheet_name, sheet_focus == S_NAME, "Name", G_NONE, 0); y += 46; ui_segments(UI_ID(S_FORMAT, 0), fx, y, fw, 32, FORMATS, 3, sheet_format); y += 42; ui_txt_fit(fx, y + 6, fw, FORMAT_TEXT[sheet_format], 12, 0, UI_FAINT); y += 28;
     ui_txt(fx, y + 11, "Encrypt with a password", 13, 0, UI_TEXT); ui_switch(UI_ID(S_ENCRYPT, 0), fx + fw - 38, y, sheet_encrypt, 0); y += 36;
-    if (sheet_encrypt) { ui_entry(UI_ID(S_ONE, 0), fx, y, fw, 34, &sheet_one, sheet_focus == S_ONE, "Password", G_LOCK, 0); y += 40; ui_entry(UI_ID(S_TWO, 0), fx, y, fw, 34, &sheet_two, sheet_focus == S_TWO, "The same password again", G_LOCK, 0); y += 40; }
+    if (sheet_encrypt) { ui_entry(UI_ID(S_ONE, 0), fx, y, fw, 34, &sheet_one, sheet_focus == S_ONE, "Password", G_LOCK, UI_SECRET); y += 40; ui_entry(UI_ID(S_TWO, 0), fx, y, fw, 34, &sheet_two, sheet_focus == S_TWO, "The same password again", G_LOCK, UI_SECRET); y += 40; }
     if (sheet_note[0]) ui_txt_fit(fx, y + 6, fw, sheet_note, 12, 0, UI_RED);
     y = (win_h - h) / 2; if (y < 20) y = 20; y += h - 54; ui_button(UI_ID(S_ERASE, 0), x + w - 24 - 96, y, 96, 32, "Erase", G_NONE, UI_DANGER); ui_button(UI_ID(S_CANCEL, 0), x + w - 24 - 96 - 10 - 90, y, 90, 32, "Cancel", G_NONE, 0);
 }
@@ -386,9 +393,9 @@ static void draw(int id, int a, int b, int c, int d) {
         char used[32], room[32]; size_text(v->used, used, sizeof(used)); size_text(v->total - v->used, room, sizeof(room)); ui_card(x, y, pw, 92); ui_txt(x + 16, y + 24, "Space", 13, 1, UI_TEXT); int part = (int)(v->used * 1000 / v->total); ui_progress(x + 16, y + 42, pw - 32, 10, part, part > 900 ? UI_RED : ui_accent);
         snprintf(text, sizeof(text), "%s used", used); ui_dot(x + 20, y + 71, 4, part > 900 ? UI_RED : ui_accent); ui_txt(x + 32, y + 71, text, 12, 0, UI_SUB); snprintf(text, sizeof(text), "%s free", room); ui_txt_r(x + pw - 16, y + 71, text, 12, 0, UI_SUB); y += 106;
     }
-    int rows = 3 + (v->uuid[0] != 0) + (v->mapper[0] && v->luks); ui_card(x, y, pw, rows * 40); int row = 0;
+    bool place = v->mount[0] || v->fstype[0]; int rows = 2 + place + (v->uuid[0] != 0) + (v->mapper[0] && v->luks); ui_card(x, y, pw, rows * 40); int row = 0;
     fact(x, &y, pw, "Device", v->dev, ++row == rows); fact(x, &y, pw, "Format", kind_of(v), ++row == rows);
-    if (v->mount[0]) { ui_button(UI_ID(SHOW, 0), x + pw - 76, y + 7, 64, 26, "Show", G_NONE, UI_SMALL); fact(x, &y, pw - 76, "Mounted at", v->mount, true); row++; if (row < rows) ui_hair(x + 16, y, pw - 32); } else fact(x, &y, pw, "Mounted at", v->luks ? "It is locked or its volume is listed on its own" : volume ? "Not mounted" : "-", ++row == rows);
+    if (v->mount[0]) { ui_button(UI_ID(SHOW, 0), x + pw - 76, y + 7, 64, 26, "Show", G_NONE, UI_SMALL); fact(x, &y, pw - 76, "Mounted at", v->mount, true); row++; if (row < rows) ui_hair(x + 16, y, pw - 32); } else if (place) fact(x, &y, pw, "Mounted at", v->luks ? "It is locked or its volume is listed on its own" : "Not mounted", ++row == rows);
     if (v->uuid[0]) fact(x, &y, pw, "Identifier", v->uuid, ++row == rows); if (v->mapper[0] && v->luks) fact(x, &y, pw, "Unlocked as", v->mapper, true);
     if (busy) { int bw = 380 < pw ? 380 : pw, bx = left + (w - left - bw) / 2, by = h - 72; ui_tint(bx, by, bw, 52, 14, 0x2F3036, 245); ui_stroke(bx, by, bw, 52, 14, 34); ui_txt_fit(bx + 18, by + 20, bw - 36, job_what, 13, 1, UI_TEXT); int at = (int)(app_ms() / 3 % 1300) - 300, from = at < 0 ? 0 : at, to = at + 300 > 1000 ? 1000 : at + 300; ui_box(bx + 18, by + 34, bw - 36, 4, 2, UI_FIELD); if (to > from) ui_box(bx + 18 + (bw - 36) * from / 1000, by + 34, (bw - 36) * (to - from) / 1000 + 1, 4, 2, ui_accent); app_animate(); }
     if (sheet) draw_sheet();

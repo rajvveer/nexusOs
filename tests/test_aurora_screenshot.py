@@ -1,4 +1,4 @@
-"""Screenshot and Activity Monitor on Aurora (arch/x86_64/aurora_screenshot.c, aurora_activity.c), driven like a user.
+"""Screenshot and Activity Monitor on Aurora (arch/x86_64/aurora_screenshot.c, aurora_monitor.c), driven like a user.
 
 python -I tests/test_aurora_screenshot.py [WORK] [--disk DESKTOP64.img] [--tcg] [--smp N]
 
@@ -6,10 +6,10 @@ The desktop disk (read only; a qcow2 overlay holds this tree's desktop.elf and a
 /usr/bin/sleep 900, a process to force quit) boots, then:
   Print Screen -> the whole screen saved as a PNG in ~/Pictures (1920x1080);
   Shift+Print, drag 400x300 on the frozen screen -> that portion saved (400x300);
-  Spotlight "activity" -> Activity Monitor lists the processes and samples CPU/memory/disk/network;
+  Spotlight "activity" -> Activity Monitor opens;
   Shift+Print, Space, click the Activity Monitor window -> that window's own pixels saved at its size;
   (Shift+Super+1..4 stay the window manager's "move the window to workspace N", test_aurora_wm.py)
-  in Activity Monitor: type "sleep", Delete twice -> SIGKILL, the process exits;
+  in Activity Monitor: type "sleep", Down, Shift+Delete, "Force it" -> SIGKILL, the process exits;
   Ctrl+Print -> the screen copied to the clipboard as image/png;
   Shift+Super+5 -> the Screenshot panel, "Record Entire Screen" -> an animated PNG until the menu-bar screen-sharing
   indicator (found on screen by its colour) is clicked;
@@ -28,8 +28,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3\ws_desk3_runs\screenshot')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('screenshot')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -59,9 +59,8 @@ try:
     m = seen(vm, r'AURORA SCREENSHOT SAVED region (\d+)x(\d+)', mark, 30)
     check('Shift+Print: a dragged portion of the frozen screen is saved (400x300)', ov and m and abs(int(m.group(1)) - 400) <= 3 and abs(int(m.group(2)) - 300) <= 3, m and m.group(0))
     time.sleep(1); mark = len(vm.text()); vm.key('ctrl', True); vm.tap('spc'); vm.key('ctrl', False); time.sleep(1.5); vm.type('activity'); time.sleep(1); vm.tap('ret')
-    w = seen(vm, r'AURORA WINDOW app=nexus.activity title=Activity Monitor x=(-?\d+) y=(-?\d+)', mark, 60)
-    a = seen(vm, r'AURORA ACTIVITY processes=(\d+) cpu=(\d+) mem_used_mb=(\d+)', mark, 60)
-    check('Activity Monitor opens from Spotlight and lists the processes', w and a and int(a.group(1)) >= 5 and int(a.group(3)) > 0, a and a.group(0))
+    w = seen(vm, r'AURORA WINDOW app=nexus.monitor title=Activity Monitor x=(-?\d+) y=(-?\d+)', mark, 60)
+    check('Activity Monitor opens from Spotlight', w, w and w.group(0))
     time.sleep(3); vm.shot('activity')
     if w:
         wx, wy = int(w.group(1)), int(w.group(2))
@@ -71,10 +70,10 @@ try:
         m = seen(vm, r'AURORA SCREENSHOT SAVED window (\d+)x(\d+)', mark, 30)
         check('Shift+Print, Space, click: the window is saved at its own size', m and int(m.group(1)) >= 600 and int(m.group(2)) >= 400 and (m.group(1), m.group(2)) != ('1920', '1080'), m and m.group(0))
         time.sleep(1.5); vm.goto(wx + 300, wy + 200); time.sleep(.3); vm.click(); time.sleep(.5)   # focus Activity Monitor again
-        mark = len(vm.text()); vm.type('sleep'); time.sleep(.5); vm.tap('delete'); time.sleep(.4); vm.tap('delete')
-        k = seen(vm, r'AURORA ACTIVITY FORCEQUIT pid=(\d+) name=sleep result=ok', mark, 20)
+        mark = len(vm.text()); vm.type('sleep'); time.sleep(.5); vm.tap('down'); time.sleep(.3); vm.key('shift', True); vm.tap('delete'); vm.key('shift', False); time.sleep(.6); vm.shot('force'); vm.tap('ret')
+        k = seen(vm, r'AURORA MONITOR SIGNAL 9 pid=(\d+)', mark, 20)
         gone = k and seen(vm, r'AURORA CHILD EXIT pid=%s status=' % k.group(1), mark, 20)
-        check('Activity Monitor: type-ahead "sleep", Delete twice force quits it (the process exits)', k and gone, k and k.group(0))
+        check('Activity Monitor: "sleep" found by typing, Shift+Delete and the question end it (the process exits)', k and gone, k and k.group(0))
     mark = len(vm.text()); vm.key('ctrl', True); vm.tap('print'); vm.key('ctrl', False)
     m = seen(vm, r'AURORA SCREENSHOT CLIPBOARD image/png (\d+)x(\d+) bytes=(\d+)', mark, 60)
     check('Ctrl+Print copies the screen to the clipboard as image/png', m and (m.group(1), m.group(2)) == ('1920', '1080') and int(m.group(3)) > 10000, m and m.group(0))

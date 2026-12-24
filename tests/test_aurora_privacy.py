@@ -26,8 +26,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3\ws_desk3_runs\privacy')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('privacy')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -43,7 +43,7 @@ def seen(vm, pattern, mark, seconds):
 
 
 SCRIPT = r'''#!/bin/sh
-sleep 3
+export AURORA_UI_TRACE=1; sleep 3
 echo "[64] PRTEST STEP 1"; /bin/appvoltest record 3
 /bin/aurora-app ctl set-privacy kind=microphone app=appvoltest allow=0
 echo "[64] PRTEST STEP 2"; /bin/appvoltest record 3
@@ -68,14 +68,10 @@ try:
     s2 = vm.wait(r'PRTEST STEP 2', mark, 60, fail=None); mark = mark + s2.end() if s2 else mark   # (match positions are relative to mark)
     de = seen(vm, r'AURORA PRIVACY microphone denied app=appvoltest', mark, 20); r2 = seen(vm, r'APPVOL RECORD frames=(\d+) peak=(\d+)', mark, 30)
     check('denied (set-privacy): Aurora mutes the recorder, the recording is silent', de and r2 and int(r2.group(2)) < 50, (de and de.group(0), r2 and r2.group(0)))
-    w = vm.wait(r'AURORA WINDOW app=nexus.settings title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, 60, fail=None); time.sleep(2.5); vm.shot('privacy-page')
-    wx, wy = (int(w.group(1)), int(w.group(2))) if w else (512, 204); px, py = wx + 1 + 201, wy + 29
-    # the page (aurora_settings_privacy.c, no Screen Recording entries): list 126, field 126+34+16=176, Microphone title
-    # 176+48=224, its first row 250 (30 high), the switch at x 540
-    target = py + 250 + 12
-    mark2 = len(vm.text()); vm.goto(px + 560, target); time.sleep(.3); vm.click(); time.sleep(.5); vm.shot('privacy-switch')
+    vm.wait(r'AURORA WINDOW app=nexus.settings title=', mark, 60, fail=None); time.sleep(1.5); vm.shot('privacy-page')
+    mark2 = len(vm.text()); target = vm.press('nexus.settings', re.compile('(?i)appvoltest'), 'switch'); vm.shot('privacy-switch')
     sw = seen(vm, r'AURORA PRIVACY settings microphone appvoltest allow=1 ok=1', mark2, 10)
-    vm.goto(wx + 15, wy + 14); time.sleep(.3); vm.click()
+    vm.shut('nexus.settings')
     s3 = vm.wait(r'PRTEST STEP 3', mark, 60, fail=None); mark = mark + s3.end() if s3 else mark
     r3 = seen(vm, r'APPVOL RECORD frames=(\d+) peak=(\d+)', mark, 30)
     check('Settings > Privacy & Security lists it under Microphone; its switch allows it again (the tone is back)', sw and r3 and int(r3.group(2)) > 1000, (target, bool(sw), r3 and r3.group(0)))

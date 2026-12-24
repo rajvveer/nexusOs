@@ -24,8 +24,8 @@ OUT = ROOT / 'arch/x86_64/out'
 PORTAL = ROOT / 'arch/x86_64/portal'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3\ws_desk3_runs\screencast_restore')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('screencast_restore')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []

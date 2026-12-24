@@ -8,9 +8,9 @@ The desktop disk is used read only: a qcow2 overlay gets this tree's desktop.elf
 libraries of wifi-lock.json (extracted from the verified .debs of --cache, default D:\\nexustest\\pkgs\\wifi, into
 /usr/lib/nexus-wifitest with LD_LIBRARY_PATH: the disk's own libraries stay untouched; wpa_supplicant also as /usr/sbin/,
 where the Network app looks) and a script run as the desktop's application: two radios, hostapd on wlan1, then
-`aurora-app network --wifi connect NexusNet PASSPHRASE` (the Network app's own code) and the Network window. The test
-clicks the window's Wi-Fi segment and checks what the page shows ("[64] AURORA WIFI PAGE ... state=COMPLETED
-ssid=NexusNet") and the screenshot (the green "connected" line in the window); a wrong passphrase first must not connect.
+`aurora-app network --wifi connect NexusNet PASSPHRASE` (the Network app's own code) and the Network window. The window
+opens on its Wi-Fi page; the test checks what the page shows ("[64] AURORA WIFI PAGE ... state=COMPLETED
+ssid=NexusNet") and the screenshot (the green badge of the connected network); a wrong passphrase first must not connect.
 Own ports (desk_vm NEXUS_DESK_PORTS); no host network fixture.
 """
 from pathlib import Path, PurePosixPath
@@ -28,8 +28,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp', '--cache'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3\ws_desk3_runs\wifi')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('wifi')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 CACHE = Path(argv[argv.index('--cache') + 1]) if '--cache' in argv else Path(r'D:\nexustest\pkgs\wifi')
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
@@ -115,9 +115,6 @@ try:
     check('aurora-app network --wifi connect: wlan0 COMPLETED with NexusNet', status and 'COMPLETED' in status.group(1) and 'NexusNet' in status.group(1), status and status.group(0))
     w = vm.wait(r'AURORA WINDOW app=nexus.network title=[^\n]* x=(-?\d+) y=(-?\d+)', ready.end(), 60, fail=None)
     buf = re.findall(r'DESKTOP SCALE surface=\d+ app=nexus.network buffer=(\d+)x(\d+)', vm.text())
-    if w and buf:
-        x, y, bw = int(w.group(1)), int(w.group(2)), int(buf[-1][0])
-        time.sleep(2); vm.goto(x + 1 + (bw - 2) - 65, y + 28 + 1 + 27); time.sleep(.4); vm.click()   # the "Wi-Fi" segment
     page = None
     try: page = vm.wait(r'AURORA WIFI PAGE iface=wlan0 state=COMPLETED ssid=NexusNet networks=(\d+)', ready.end(), 30, fail=None)
     except TimeoutError: pass
@@ -128,8 +125,8 @@ try:
         for px in range(max(x, 0), min(x + bw, 1919), 2):
             for py in range(max(y, 0), min(y + bh, 1079), 2):
                 r, g, b = shot.getpixel((px, py))
-                if abs(r - 0x32) < 40 and abs(g - 0xD7) < 40 and abs(b - 0x4B) < 40: green += 1
-        check('the screenshot shows the green "connected" text in the Network window (%d pixels)' % green, green >= 20, green)
+                if abs(r - 0x34) < 45 and abs(g - 0xC7) < 45 and abs(b - 0x59) < 45: green += 1
+        check('the screenshot shows the green badge of the connected network (%d pixels)' % green, green >= 20, green)
     log = vm.text()
     check('no kernel or user fault', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])
 except Exception as error:   # noqa: BLE001

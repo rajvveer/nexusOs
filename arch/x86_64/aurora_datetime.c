@@ -8,11 +8,13 @@
 #include <netdb.h>
 #include <poll.h>
 #include <pwd.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server.h>
@@ -22,6 +24,7 @@
 void aurora_shell_redraw(bool everything);   /* desktop.c: the menu-bar clock */
 static char zone[128], server[128] = "pool.ntp.org", last[200] = "never";
 static bool ntp; static pid_t sync_child = -1; static struct wl_event_source* timer;
+static char asked[128]; static bool again; static int retry_ms;   /* the server of the running query, a new query is due when it ends, the pause after a failure */
 
 static const char* home(void) { const char* h = getenv("HOME"); if (h && h[0] == '/') return h; struct passwd* p = getpwuid(getuid()); return p && p->pw_dir ? p->pw_dir : "/home/nexus"; }
 static void file_of(const char* leaf, char* out, size_t size) { snprintf(out, size, "%s/.aurora/%s", home(), leaf); }
@@ -82,7 +85,8 @@ static int sntp(const char* where, char* report, size_t size) {
     return 0;
 }
 static void start_sync(void) {
-    if (sync_child > 0) return;
+    if (sync_child > 0) { if (strcmp(asked, server)) { again = true; kill(sync_child, SIGKILL); } return; }   /* another server now: do not wait for the old one */
+    snprintf(asked, sizeof(asked), "%s", server); again = false;
     char status[PATH_MAX]; snprintf(status, sizeof(status), "/run/user/%u/aurora-ntp-status", (unsigned)getuid());
     pid_t pid = fork(); if (pid < 0) return;
     if (!pid) {
@@ -97,7 +101,11 @@ bool aurora_datetime_reaped(pid_t pid, int status) {
     if (pid != sync_child) return false;
     sync_child = -1; char path[PATH_MAX]; snprintf(path, sizeof(path), "/run/user/%u/aurora-ntp-status", (unsigned)getuid());
     FILE* f = fopen(path, "re"); if (f) { if (fgets(last, sizeof(last), f)) last[strcspn(last, "\n")] = 0; fclose(f); }
-    (void)status; aurora_shell_redraw(false); return true;
+    bool good = WIFEXITED(status) && !WEXITSTATUS(status);
+    if (again && ntp) start_sync();
+    else if (ntp && !good) { retry_ms = retry_ms ? retry_ms * 2 : 30000; if (retry_ms > 3600000) retry_ms = 3600000; if (timer) wl_event_source_timer_update(timer, retry_ms); }   /* no network yet, for example */
+    if (good) retry_ms = 0;
+    again = false; aurora_shell_redraw(false); return true;
 }
 static int tick(void* data) { (void)data; if (ntp) start_sync(); wl_event_source_timer_update(timer, 3600 * 1000); return 0; }
 
@@ -128,7 +136,8 @@ static bool set(const char* args, const char* body, struct aurora_control_reply*
             for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)s[i]) && !strchr(".-:[]", s[i])) { snprintf(error, error_size, "bad server"); return false; }
             memcpy(server, s, n); server[n] = 0; }
         save_conf(); printf("[64] AURORA DATETIME NTP %s server=%s\n", ntp ? "on" : "off", server); fflush(stdout);
-        if (ntp) start_sync(); return true;
+        retry_ms = 0; if (ntp) start_sync(); else if (sync_child > 0) { again = false; kill(sync_child, SIGKILL); }
+        return true;
     }
     if (!strcmp(args, "sync")) { start_sync(); return true; }
     snprintf(error, error_size, "usage: set-datetime zone=Z | time=EPOCH | ntp=0|1 [server=S] | sync"); return false;

@@ -32,13 +32,14 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 import aurora_vm  # noqa: E402
+import nexus_paths  # noqa: E402
 import overlay_stage  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 PORTAL = ROOT / 'arch/x86_64/portal'
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-ap.add_argument('--work', type=Path, default=Path(r'D:\nexustest\wave3\ws_desk3_runs\screencast'))
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img'))   # read only
+ap.add_argument('--work', type=Path, default=nexus_paths.runs('screencast'))
+ap.add_argument('--disk', type=Path, default=Path(nexus_paths.desk_source()))   # read only
 ap.add_argument('--port', type=int, default=9240); ap.add_argument('--qmp-port', type=int, default=4840)
 ap.add_argument('--browser', default='chrome', choices=('chrome', 'firefox'))
 ap.add_argument('--source', default='screen', choices=('screen', 'window'))

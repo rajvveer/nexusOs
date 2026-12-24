@@ -407,7 +407,7 @@ static void cleanup(void) {   /* a change that runs is not cut off: apt and dpkg
 }
 int software_app_open(const char* argument) {
     signal(SIGPIPE, SIG_IGN); for (int k = 0; k < Q_COUNT; k++) queries[k].fd = -1;
-    if (argument && !strcmp(argument, "--updates")) tab = UPDATES;
+    if (argument && !strcmp(argument, "--updates")) tab = UPDATES; else if (argument && argument[0] && argument[0] != '-') { ui_edit_set(&search, argument); search_at = app_ms(); }   /* a package another application needs */
     static const struct app_hooks hooks = {.key = key, .wheel = wheel, .drag = drag, .tick = tick, .tick_ms = 80, .cleanup = cleanup};
     int id = window_create("Software", 0, 0, 80, 40, draw, NULL); if (id < 0) return id;
     app_size(1000, 680, 640, 440); app_unified(UI_HEADER); app_hooks(&hooks); window_set_on_click(id, click);

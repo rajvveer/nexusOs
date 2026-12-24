@@ -136,7 +136,7 @@ static void draw_side(void) {
     ui_scroll_range(&thumbs, vh, total); ui_clip(0, top, SIDE_W, vh); int y = top + 8 - (int)thumbs.pos, x = (SIDE_W - THUMB_W) / 2; char number[16];
     for (int i = 0; i < pages; i++) {
         int h = (int)(THUMB_W * tall_of(i) / wide_of(i)), at = y; y += h + 34; if (at + h + 34 < top) continue; if (at > win_h) break;
-        ui_hot(UI_ID(THUMB, i), x - 8, at, THUMB_W + 16, h + 30); if (i == current) ui_box(x - 8, at, THUMB_W + 16, h + 30, 8, UI_CARD2); else if (ui_over(UI_ID(THUMB, i))) ui_box(x - 8, at, THUMB_W + 16, h + 30, 8, UI_CARD);
+        snprintf(number, sizeof(number), "Page %d", i + 1); ui_hot(UI_ID(THUMB, i), x - 8, at, THUMB_W + 16, h + 30); ui_note_button(x - 8, at, THUMB_W + 16, h + 30, number); if (i == current) ui_box(x - 8, at, THUMB_W + 16, h + 30, 8, UI_CARD2); else if (ui_over(UI_ID(THUMB, i))) ui_box(x - 8, at, THUMB_W + 16, h + 30, 8, UI_CARD);
         ui_fill(x, at + 8, THUMB_W, h, 0xFFFFFF); struct shot* s = &sheets[i].thumb; if (s->px && s->turn == turned) ui_image(x, at + 8, THUMB_W, h, s->px, s->w, s->h, s->w, false); else ask_for(i, THUMB_W * dpi / 120, h * dpi / 120 > 0 ? h * dpi / 120 : 1, true);
         snprintf(number, sizeof(number), "%d", i + 1); ui_txt_c(SIDE_W / 2, at + h + 19, number, 11, i == current, i == current ? UI_TEXT : UI_FAINT);
     }
@@ -213,7 +213,7 @@ bool preview_ready(void) { return !access("/usr/bin/pdftoppm", X_OK) && !access(
 int preview_app_open(const char* argument) {
     static const struct app_hooks hooks = {.key = key, .context = context, .wheel = wheel, .drag = drag, .tick = tick, .tick_ms = 1000, .cleanup = cleanup}; int id = window_create("Preview", 0, 0, 110, 44, draw, NULL); if (id < 0) return id;
     app_size(900, 760, 420, 320); app_unified(UI_HEADER); app_hooks(&hooks); window_set_on_click(id, click); struct stat st;
-    if (argument && (!realpath(argument, path) || stat(path, &st) || !S_ISREG(st.st_mode))) { int e = errno; snprintf(path, sizeof(path), "%s%s", strchr(argument, '/') ? "" : "./", argument); snprintf(problem, sizeof(problem), "%s", strerror(e ? e : EINVAL)); printf("[64] AURORA PREVIEW ERROR path=%s why=%s\n", path, problem); fflush(stdout); return id; }
+    if (argument && (!realpath(argument, path) || stat(path, &st) || !S_ISREG(st.st_mode))) { int e = stat(argument, &st) ? errno : S_ISDIR(st.st_mode) ? EISDIR : EINVAL; snprintf(path, sizeof(path), "%s%s", strchr(argument, '/') ? "" : "./", argument); snprintf(problem, sizeof(problem), "%s", strerror(e ? e : EINVAL)); printf("[64] AURORA PREVIEW ERROR path=%s why=%s\n", path, problem); fflush(stdout); return id; }
     if (!argument) return id;
     char title[200]; snprintf(title, sizeof(title), "%.150s - Preview", strrchr(path, '/') + 1); app_title(title);
     if (!preview_ready()) { printf("[64] AURORA PREVIEW ERROR path=%s why=poppler-utils is not installed\n", path); fflush(stdout); return id; }

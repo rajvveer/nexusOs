@@ -98,6 +98,7 @@ bool ui_over(int id);
 bool ui_held(int id);
 void ui_icon_button(int id, int x, int y, int size, int glyph, int flags, const char* tip);
 void ui_button(int id, int x, int y, int w, int h, const char* label, int glyph, int flags);
+void ui_say(const char* name);   /* what a screen reader calls the next button ("Add Notes" for an "Add" in a list) */
 int  ui_button_w(const char* label, int glyph);
 void ui_segments(int first_id, int x, int y, int w, int h, const char* const* labels, int n, int selected);
 void ui_icon_segments(int first_id, int x, int y, int h, const int* glyphs, const char* const* tips, int n, int selected);
