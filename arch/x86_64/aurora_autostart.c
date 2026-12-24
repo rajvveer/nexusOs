@@ -21,6 +21,21 @@ static bool listed(const char* list, const char* a, const char* b) {
     for (char* s = NULL, *t = strtok_r(copy, ";", &s); t; t = strtok_r(NULL, ";", &s)) if (!strcasecmp(t, a) || !strcasecmp(t, b)) return true;
     return false;
 }
+/* desk3b (app3b's gap): an X11-only program started from a .desktop entry finds Aurora's rootless X display (Xwayland
+ * starts on its first connection; $XDG_RUNTIME_DIR/aurora-x11.env, written by aurora_xwm.c). Wayland programs keep using
+ * WAYLAND_DISPLAY. Called in the forked child only. */
+static void x11_env(void) {
+    if (getenv("DISPLAY")) return;
+    const char* run = getenv("XDG_RUNTIME_DIR"); if (!run || run[0] != '/') return;
+    char path[256], line[200]; snprintf(path, sizeof(path), "%s/aurora-x11.env", run);
+    FILE* f = fopen(path, "re"); if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strncmp(line, "DISPLAY=:", 9)) setenv("DISPLAY", line + 8, 1);
+        else if (!strncmp(line, "XAUTHORITY=/", 12)) setenv("XAUTHORITY", line + 11, 1);
+    }
+    fclose(f);
+}
 static void launch(const char* file, const char* name) {
     FILE* f = fopen(file, "re"); if (!f) return;
     char line[1024], exec[1024] = "", only[256] = "", not_in[256] = "", try_exec[512] = ""; bool entry = false, hidden = false;
@@ -52,7 +67,7 @@ static void launch(const char* file, const char* name) {
     }
     if (!n) return; args[n] = NULL;
     pid_t pid = fork();
-    if (!pid) { setsid(); if (args[0][0] == '/') execv(args[0], args); else execvp(args[0], args); _exit(127); }
+    if (!pid) { setsid(); x11_env(); if (args[0][0] == '/') execv(args[0], args); else execvp(args[0], args); _exit(127); }
     printf("[64] AURORA AUTOSTART name=%s pid=%ld exec=%s\n", name, (long)pid, args[0]); fflush(stdout);
 }
 void aurora_autostart_run(void) {

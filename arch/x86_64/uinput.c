@@ -117,7 +117,8 @@ static int create(struct handle* h) {
     if (!h->device) return E_NOSPC;
     h->state = CREATED;
     for (unsigned k = 1; k < 0x100 && !h->keyboard; k++) h->keyboard = evdev_test_bit(d->key, k);
-    h->absolute = evdev_test_bit(d->abs, ABS_X) && evdev_test_bit(d->abs, ABS_Y) && (evdev_test_bit(d->key, 0x110) || evdev_test_bit(d->key, 0x14A)) && !evdev_is_joystick(d);
+    h->absolute = evdev_test_bit(d->abs, ABS_X) && evdev_test_bit(d->abs, ABS_Y) && (evdev_test_bit(d->key, 0x110) || evdev_test_bit(d->key, 0x14A)) && !evdev_is_joystick(d)
+                  && !evdev_is_touchscreen(d);   /* desk3b: a touchscreen goes to Aurora's touch path, not the console pointer */
     h->pointer = h->absolute || ((evdev_test_bit(d->rel, 0) || evdev_test_bit(d->rel, 1)) && evdev_test_bit(d->ev, EV_REL));
     if (h->keyboard) { uint8_t keys[96]; memcpy(keys, d->key, 96); for (unsigned k = 0x100; k < 96 * 8; k++) keys[k / 8] &= (uint8_t)~(1U << (k % 8)); input_source_attach(0, keys, false); }
     if (h->pointer) { uint8_t buttons[96] = {0}; for (unsigned k = 0x110; k < 0x118; k++) if (evdev_test_bit(d->key, k)) evdev_set_bit(buttons, k); input_source_attach(1, buttons, h->absolute); }

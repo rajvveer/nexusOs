@@ -18,6 +18,7 @@ int wineapps_launch(int action, char* name, unsigned name_size);
 bool wineapps_reaped(int pid);
 /* The name of the program behind an action (NULL when it is not one). */
 const char* wineapps_name(int action);
+bool wineapps_system(int action);   /* desk3b: an installed application's entry (not a Windows program) */
 /* Run a Windows file with Wine (Files: .exe/.msi/.bat/.cmd/.com/.lnk); returns the pid or -errno. */
 int wineapps_open_file(const char* path);
 bool wineapps_is_windows_file(const char* path);   /* by suffix; .exe/.com also need the MZ header */

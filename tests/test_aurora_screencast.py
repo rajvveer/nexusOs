@@ -3,7 +3,13 @@ xdg-desktop-portal-aurora's ScreenCast (arch/x86_64/nexus_screencast.c) -> Auror
 screenshare) -> ext-image-copy-capture-v1 (aurora_screencopy.c) -> a PipeWire stream -> the browser's video track.
 
     python -I tests/test_aurora_screencast.py [--browser chrome|firefox] [--source screen|window] [--work DIR]
-           [--disk DESKTOP64.img] [--port 9240] [--qmp-port 4840] [--smp 2]
+           [--disk DESKTOP64.img] [--port 9240] [--qmp-port 4840] [--smp 2] [--gpu [--memfd]] [--gpu-cache DIR]
+
+--gpu (desk3b): QEMU virtio-vga-gl with a hidden SDL GL window, the verified Mesa virgl userland (gpu_userland.py files())
+staged into the overlay, Chrome with its GPU process: the backend hands PipeWire dma-bufs (virtio-gpu resources, LINEAR)
+and Aurora copies the screen into them (CAPTURE FRAME ... buffer=dmabuf); --memfd stages the portal's D-Bus service with
+NEXUS_SCREENCAST_DMABUF=0 (the memfd path on the same GPU set-up: the "before"). Both print the CPU per captured frame
+(the backend's "end ... system_cpu_ms_per_frame=" line: all CPUs' busy time / frames) into WORK/cpu.json.
 
 --disk: a desktop disk with Chrome/Firefox and media_install.py's screencast group (PipeWire, WirePlumber,
 xdg-desktop-portal, dbus-daemon), used read only: this tree's desktop.elf, aurora-app and portal backend (+ its portal
@@ -24,6 +30,7 @@ import argparse
 import http.server
 import json
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -43,18 +50,22 @@ ap.add_argument('--port', type=int, default=9240); ap.add_argument('--qmp-port',
 ap.add_argument('--browser', default='chrome', choices=('chrome', 'firefox'))
 ap.add_argument('--source', default='screen', choices=('screen', 'window'))
 ap.add_argument('--smp', type=int, default=2)
+ap.add_argument('--gpu', action='store_true'); ap.add_argument('--memfd', action='store_true')
+ap.add_argument('--gpu-cache', type=Path, default=Path(r'D:\nexustest\wave3b\ws_desk3b_pkgs\gpu'))
 args = ap.parse_args()
-WORK = (args.work / (args.browser + '_' + args.source)).resolve(); WORK.mkdir(parents=True, exist_ok=True)
+WORK = (args.work / (args.browser + '_' + args.source + ('_gpu' if args.gpu else '') + ('_memfd' if args.memfd else ''))).resolve(); WORK.mkdir(parents=True, exist_ok=True)
 for old in WORK.iterdir():
     if old.is_file() and old.suffix in ('.log', '.qcow2', '.png', '.ppm', '.json'): old.unlink()
 assert 'new folder' not in str(args.disk).lower(), 'never boot the real desktop disk'
 PAGE = (ROOT / 'tests/fixtures/screencast/getdisplaymedia.html').read_bytes()
 url = f'http://10.0.2.2:{args.port}/share?{args.source}'
 chrome_args = '\n'.join([
-    '/home/nexus/Applications/chrome/opt/google/chrome/chrome', '--ozone-platform=wayland', '--disable-gpu', '--no-first-run',
+    '/home/nexus/Applications/chrome/opt/google/chrome/chrome', '--ozone-platform=wayland', '--disable-gpu-watchdog' if args.gpu else '--disable-gpu', '--no-first-run',
     '--ipc-connection-timeout=120', '--user-data-dir=/tmp/nx-screencast-profile', '--start-maximized',
     '--enable-features=WebRTCPipeWireCapturer', '--use-fake-ui-for-media-stream',   # Chrome's own source dialog: the portal chooses
-    f'--unsafely-treat-insecure-origin-as-secure=http://10.0.2.2:{args.port}', url, ''])
+    f'--unsafely-treat-insecure-origin-as-secure=http://10.0.2.2:{args.port}',
+    *(['--enable-logging=stderr', '--vmodule=*/desktop_capture/*=2'] if args.gpu else []),   # desk3b: webrtc's PipeWire/EGL dma-buf decisions in the log
+    url, ''])
 firefox_args = '\n'.join(['MOZ_ENABLE_WAYLAND=1', 'MOZ_CRASHREPORTER_DISABLE=1', '/opt/firefox/firefox-bin', '--profile', '/home/nexus/ff-screencast-profile',
                           '--no-remote', url, ''])
 firefox_prefs = (ROOT / 'arch/x86_64/apps-config/firefox-user.js').read_text() + ''.join(f'user_pref("{k}", {v});\n' for k, v in (
@@ -98,18 +109,27 @@ try:
              'usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.aurora.service': (PORTAL / 'org.freedesktop.impl.portal.desktop.aurora.service').read_bytes().replace(b'\r\n', b'\n'),
              'nexus/chrome-desktop.args': chrome_args}
     if args.browser == 'firefox': files.update({'nexus/apps/firefox.args': firefox_args, 'home/nexus/ff-screencast-profile/user.js': firefox_prefs})
+    if args.gpu:   # desk3b: Mesa virgl (EGL/GLES/GBM) for Chrome's GPU process and its PipeWire dma-buf import
+        files.update({name: source for name, source in aurora_vm.module('screencast_gpu', ROOT / 'arch/x86_64/gpu_userland.py').files(args.gpu_cache).items()})
+    if args.memfd:
+        service = (PORTAL / 'org.freedesktop.impl.portal.desktop.aurora.service').read_bytes().replace(b'\r\n', b'\n')
+        files['usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.aurora.service'] = service.replace(
+            b'Exec=/usr/libexec/xdg-desktop-portal-aurora', b'Exec=/usr/bin/env NEXUS_SCREENCAST_DMABUF=0 /usr/libexec/xdg-desktop-portal-aurora')
     overlay_stage.stage(args.disk, overlay, files)   # the desktop disk itself is never written
+    if args.gpu:
+        for stale in args.gpu_cache.glob('ws_gpu_stage_*'): shutil.rmtree(stale, ignore_errors=True)   # gpu_userland.files()' staging copies
     accel = ['-accel', 'whpx,kernel-irqchip=off', '-cpu', aurora_vm.CPU] if aurora_vm.whpx_usable() else ['-accel', 'tcg', '-cpu', 'max']
     command = [aurora_vm.QEMU, *accel, '-smp', str(args.smp), '-m', '2048',
                '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
-               '-drive', f'file={overlay},format=qcow2,if=ide', '-boot', 'a', '-vga', 'none', '-device', 'virtio-vga',
-               '-display', 'none', '-netdev', 'user,id=network', '-device', 'rtl8139,netdev=network',
+               '-drive', f'file={overlay},format=qcow2,if=ide', '-boot', 'a', '-vga', 'none', '-device', 'virtio-vga-gl' if args.gpu else 'virtio-vga',
+               '-display', 'sdl,gl=on' if args.gpu else 'none', '-netdev', 'user,id=network', '-device', 'rtl8139,netdev=network',
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-serial', f'file:{serial}',
                '-qmp', f'tcp:127.0.0.1:{args.qmp_port},server=on,wait=off', '-no-reboot']
     (WORK / 'cmd.json').write_text(json.dumps(command, indent=1))
-    process = subprocess.Popen(command, stdout=(WORK / 'qemu.log').open('wb'), stderr=subprocess.STDOUT)
+    build = aurora_vm.module('screencast_build', ROOT / 'arch/x86_64/build.py')
+    process = subprocess.Popen(command, stdout=(WORK / 'qemu.log').open('wb'), stderr=subprocess.STDOUT, startupinfo=build.hidden_startup() if args.gpu else None)
     print('VM', process.pid, flush=True)
-    try: aurora_vm.module('screencast_build', ROOT / 'arch/x86_64/build.py').unthrottle(process.pid)
+    try: build.unthrottle(process.pid)
     except Exception: pass
     q = aurora_vm.Qmp(args.qmp_port)
     def wait(pattern, seconds, after=0):
@@ -205,6 +225,19 @@ try:
         no_stream = re.search(r'AURORA SCREENCAST Start \S+ -> 1 \(0 streams\)', text()[mark:])
         refused = (done.get('cancelled') and done.get('name') == 'NotAllowedError') or (done.get('resolved') and done.get('ended') and (done.get('frames2') or 0) <= 1 and no_stream)
         check('a request cancelled in the picker gets no frames (rejected, or its track ends at once with no stream)', refused, ({k: v for k, v in done.items() if k != 'result'}, bool(no_stream)))
+    if args.gpu:   # desk3b: the buffer type both sides used, and what a frame cost
+        time.sleep(3); log = text()
+        stream = re.findall(r'AURORA SCREENCAST stream \S+: BGR\w+ \d+x\d+ up to \d+/\d+ frames/s buffers=(\w+)', log)
+        aurora = re.findall(r'AURORA CAPTURE FRAME (?:output|window) \S+ \d+x\d+ frames=\d+ buffer=(\w+)', log)
+        end = re.findall(r'AURORA SCREENCAST stream \S+: end frames=(\d+) fps=([\d.]+) buffers=(\w+) system_cpu_ms_per_frame=([\d.]+) backend_cpu_ms_per_frame=([\d.]+)', log)
+        want = 'memfd' if args.memfd else 'dmabuf'
+        check('GPU: the stream negotiated %s buffers and Aurora copied into %s' % (want, 'shm' if args.memfd else 'dma-bufs'),
+              stream and stream[0] == want and aurora and aurora[0] == ('shm' if args.memfd else 'dmabuf'), (stream, aurora[:3]))
+        if end:
+            frames, fps, kind, system, backend = end[0]
+            cpu = {'mode': want, 'frames': int(frames), 'fps': float(fps), 'system_cpu_ms_per_frame': float(system), 'backend_cpu_ms_per_frame': float(backend), 'smp': args.smp}
+            (WORK / 'cpu.json').write_text(json.dumps(cpu, indent=1)); print('INFO cpu per captured frame', cpu, flush=True)
+        check('GPU: the stream-end line reports the CPU per captured frame', end, end)
     shot('final')
 except TimeoutError as error:
     check('the test ran to the end', False, error)

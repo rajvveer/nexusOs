@@ -8,12 +8,13 @@
  * system inside; Unlock / Lock). The tools come from media_install.py --groups disktools (Debian's dosfstools, exfatprogs,
  * e2fsprogs, fdisk, cryptsetup-bin, fuse2fs).
  *
- * Who runs an operation: the helper runs as the user when the user may do it (USB drives belong to the desktop user,
- * blkdev_node.c; user mounts of them are allowed, mount.c); otherwise - an internal disk, device-mapper (LUKS) - through
- * the authorization broker: aurora-app authenticate org.nexus.disks.manage (the Aurora password dialog, nexus-polkitd,
- * auth_admin) runs it with pkexec as root. Without the broker (FAT32 desktop disks) those operations are refused with a
- * reason. The helper refuses disks that hold a system mount (anything mounted outside /media), mounted targets, and
- * device names that are not plain /dev nodes; passphrases arrive on its standard input, never as arguments.
+ * Who runs an operation (desk3b): the root disk service nexus-diskd (nexus_diskd.h) - on FAT32 and ext4 desktops alike,
+ * internal disks and LUKS included. The helper (`aurora-app diskutil-helper OP ...`, a child of the window) is its client:
+ * it checks the arguments, sends the request and, when the service answers AUTH-REQUIRED (polkit: formatting and
+ * internal disks need an administrator; the active session mounts, ejects and unlocks removable media without one),
+ * runs the Aurora authentication dialog and repeats the request with the password. The service refuses disks that hold
+ * a system mount (anything mounted outside /media), device names that are not plain /dev nodes, and another user's
+ * mounts without authorization; passphrases arrive on the helper's standard input, never as arguments.
  * Lines "[64] AURORA DISKUTIL ..." for tests. */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -38,16 +39,12 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 #include "aurora_apps2.h"
 #include "aurora_authdialog.h"
+#include "nexus_diskd.h"
 #include "../../kernel/window.h"
 #include "../../kernel/appui.h"
 #include "../../kernel/macui.h"
 
-#define ACTION_DISKS "org.nexus.disks.manage"
-static const char* const SBIN[] = {"/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/"};
-static bool tool(const char* name, char* path, size_t size) {
-    for (unsigned i = 0; i < sizeof(SBIN) / sizeof(*SBIN); i++) { snprintf(path, size, "%s%s", SBIN[i], name); if (!access(path, X_OK)) return true; }
-    return false;
-}
+
 
 /* ---------------------------------------------------------------- shared helpers */
 static void unescape(char* t) { char* o = t; for (char* i = t; *i;) { if (i[0] == '\\' && i[1] >= '0' && i[1] <= '3' && i[2] >= '0' && i[2] <= '7' && i[3] >= '0' && i[3] <= '7') { *o++ = (char)((i[1] - '0') << 6 | (i[2] - '0') << 3 | (i[3] - '0')); i += 4; } else *o++ = *i++; } *o = 0; }
@@ -87,26 +84,8 @@ static bool device_ok(const char* dev) {   /* /dev/NAME or /dev/mapper/NAME */
     if (!strncmp(dev, "/dev/mapper/", 12)) return safe_name(dev + 12) && strcmp(dev + 12, "control");
     return !strncmp(dev, "/dev/", 5) && safe_name(dev + 5) && strchr(dev + 5, '.') == NULL;
 }
-static const char* user_home_name(char* out, size_t size) {   /* the desktop user (pkexec: the caller) */
-    const char* who = getenv("PKEXEC_UID"); uid_t uid = who ? (uid_t)atoi(who) : getuid(); struct passwd* p = getpwuid(uid);
-    snprintf(out, size, "%s", p ? p->pw_name : uid ? "nexus" : "root"); return out;
-}
 
-/* ---------------------------------------------------------------- the helper */
-static int run_tool(char* const argv[], const char* input, char* tail, size_t tail_size) {   /* status; last output line in tail */
-    int in[2], out[2]; if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC)) return -1;
-    pid_t pid = fork(); if (pid < 0) return -1;
-    if (!pid) { dup2(in[0], 0); dup2(out[1], 1); dup2(out[1], 2); execv(argv[0], argv); _exit(127); }
-    close(in[0]); close(out[1]);
-    if (input) { size_t n = strlen(input); if (write(in[1], input, n) != (ssize_t)n) {} } close(in[1]);
-    char buffer[8192]; size_t used = 0; ssize_t n;
-    while ((n = read(out[0], buffer + used, sizeof(buffer) - 1 - used)) > 0) { used += (size_t)n; if (used > sizeof(buffer) - 512) { memmove(buffer, buffer + used - 1024, 1024); used = 1024; } }
-    close(out[0]); buffer[used] = 0;
-    int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    while (used && (buffer[used - 1] == '\n' || buffer[used - 1] == ' ')) buffer[--used] = 0;
-    char* last = strrchr(buffer, '\n'); snprintf(tail, tail_size, "%s", last ? last + 1 : buffer);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-}
+/* ---------------------------------------------------------------- the helper: a nexus-diskd client */
 static int result(bool ok, const char* op, const char* dev, const char* detail) {
     printf("[64] AURORA DISKUTIL RESULT op=%s dev=%s ok=%d detail=%s\n", op, dev, ok, detail && *detail ? detail : "-"); fflush(stdout); return ok ? 0 : 1;
 }
@@ -122,125 +101,44 @@ static bool label_ok(const char* label, const char* type, char* clean, size_t si
     clean[n] = 0; if (!n) snprintf(clean, size, "%s", !strcmp(type, "fat32") ? "UNTITLED" : "Untitled");
     return strlen(label) <= max;
 }
-static bool partition_of(const char* disk_dev, char* out, size_t size) {   /* the first partition's node after sfdisk */
-    const char* name = disk_dev + 5; size_t n = strlen(name); bool digit = n && isdigit((unsigned char)name[n - 1]);
-    snprintf(out, size, "/dev/%s%s1", name, digit ? "p" : "");
-    for (int i = 0; i < 100; i++) { if (!access(out, F_OK)) return true; struct timespec t = {0, 100000000}; nanosleep(&t, NULL); }
-    return false;
-}
-static int mkfs(const char* dev, const char* type, const char* label, char* tail, size_t size) {
-    char path[64];
-    if (!strcmp(type, "fat32")) { if (!tool("mkfs.fat", path, sizeof(path))) { snprintf(tail, size, "mkfs.fat is not installed"); return 127; }
-        char* argv[] = {path, "-F", "32", "-n", (char*)label, (char*)dev, NULL}; return run_tool(argv, NULL, tail, size); }
-    if (!strcmp(type, "exfat")) { if (!tool("mkfs.exfat", path, sizeof(path))) { snprintf(tail, size, "mkfs.exfat is not installed"); return 127; }
-        char* argv[] = {path, "-L", (char*)label, (char*)dev, NULL}; return run_tool(argv, NULL, tail, size); }
-    if (!tool("mkfs.ext4", path, sizeof(path))) { snprintf(tail, size, "mkfs.ext4 is not installed"); return 127; }
-    char* argv[] = {path, "-F", "-q", "-L", (char*)label, (char*)dev, NULL}; return run_tool(argv, NULL, tail, size);
-}
-static int do_mount(const char* dev, const char* type, const char* label, char* point, size_t size, char* tail, size_t tail_size) {
-    char user[64], base[128], name[80]; user_home_name(user, sizeof(user)); snprintf(base, sizeof(base), "/media/%s", user);
-    size_t n = 0; for (const char* p = label && *label ? label : "disk"; *p && n < 60; p++) name[n++] = *p == '/' || (unsigned char)*p < 32 ? '_' : *p; name[n] = 0;
-    mkdir("/media", 0755); mkdir(base, 0755);
-    for (int i = 0; i < 10; i++) { if (i) snprintf(point, size, "%s/%s%d", base, name, i); else snprintf(point, size, "%s/%s", base, name); struct stat st; if (stat(point, &st) || (S_ISDIR(st.st_mode) && !mount_of(point, NULL, 0))) break; }
-    const char* who = getenv("PKEXEC_UID"); int uid = who ? atoi(who) : (int)getuid(); char options[160]; unsigned long flags = MS_NOSUID | MS_NODEV;
-    if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%d,gid=%d,shortname=mixed,utf8,showexec,flush", uid, uid);
-    else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%d,gid=%d,iocharset=utf8", uid, uid);
-    else if (!strncmp(type, "ext", 3)) {
-        if (!geteuid()) { options[0] = 0; mkdir(point, 0755); if (mount(dev, point, type, flags, NULL)) { snprintf(tail, tail_size, "%s", strerror(errno)); return 1; } if (chown(point, (uid_t)uid, (gid_t)uid)) {} return 0; }
-        char helper[64]; if (!tool("fuse2fs", helper, sizeof(helper))) { snprintf(tail, tail_size, "ext4 needs fuse2fs"); return 127; }
-        mkdir(point, 0700); char* argv[] = {helper, (char*)dev, point, "-o", "fakeroot,nosuid,nodev", NULL}; int s = run_tool(argv, NULL, tail, tail_size); if (s) rmdir(point); return s;
-    } else { snprintf(tail, tail_size, "cannot mount %s", type); return 1; }
-    if (mount(dev, point, type, flags, options)) { snprintf(tail, tail_size, "%s", strerror(errno)); rmdir(point); return 1; }
-    return 0;
-}
-static int unmount_dev(const char* dev, char* tail, size_t size) {
-    char point[PATH_MAX]; int n = 0;
-    while (mount_of(dev, point, sizeof(point))) { sync(); if (umount2(point, 0)) { snprintf(tail, size, "%s is in use (%s)", point, strerror(errno)); return 1; } rmdir(point); if (++n > 8) break; }
-    return 0;
-}
 int aurora_diskutil_helper(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: aurora-app diskutil-helper format DEV fat32|exfat|ext4 LABEL | check DEV | mount DEV | unmount DEV | eject DISK |"
-                                    " luksformat DEV fat32|exfat|ext4 LABEL | unlock DEV | lock NAME   (passphrases on stdin)\n"); return 2; }
-    const char* op = argv[1]; const char* dev = argv[2]; char tail[512] = "", path[64];
-    if (!strcmp(op, "lock")) {   /* NAME of /dev/mapper */
-        if (!safe_name(dev)) return result(false, op, dev, "bad name");
-        char mapper[128]; snprintf(mapper, sizeof(mapper), "/dev/mapper/%s", dev); if (unmount_dev(mapper, tail, sizeof(tail))) return result(false, op, dev, tail);
-        if (!tool("cryptsetup", path, sizeof(path))) return result(false, op, dev, "cryptsetup is not installed");
-        char* a[] = {path, "close", (char*)dev, NULL}; int s = run_tool(a, NULL, tail, sizeof(tail)); return result(!s, op, dev, s ? tail : "locked");
+                                    " poweroff DISK | partition DISK gpt|dos | health DISK | luksformat DEV fat32|exfat|ext4 LABEL | unlock DEV | lock NAME"
+                                    "   (passphrases on stdin)\n"); return 2; }
+    const char* op = argv[1]; const char* dev = argv[2];
+    static const struct { const char* op; const char* verb; int args; bool key; } OPS[] = {
+        {"format", "FORMAT", 5, false}, {"luksformat", "LUKSFORMAT", 5, true}, {"partition", "PARTITION", 4, false}, {"check", "CHECK", 3, false},
+        {"mount", "MOUNT", 3, false}, {"unmount", "UNMOUNT", 3, false}, {"eject", "EJECT", 3, false}, {"poweroff", "POWEROFF", 3, false},
+        {"unlock", "UNLOCK", 3, true}, {"lock", "LOCK", 3, false}, {"health", "HEALTH", 3, false}};
+    int which = -1; for (unsigned i = 0; i < sizeof(OPS) / sizeof(*OPS); i++) if (!strcmp(OPS[i].op, op)) which = (int)i;
+    if (which < 0) return result(false, op, dev, "unknown operation");
+    if (!strcmp(op, "lock") ? !(safe_name(dev) || device_ok(dev)) : !device_ok(dev)) return result(false, op, dev, !strcmp(op, "lock") ? "bad name" : "not a device name");
+    if (argc != OPS[which].args) return result(false, op, dev, "wrong number of arguments");
+    char request[256], clean[32] = "";
+    if (OPS[which].args == 5) {
+        if (strcmp(argv[3], "fat32") && strcmp(argv[3], "exfat") && strcmp(argv[3], "ext4")) return result(false, op, dev, "usage: DEV fat32|exfat|ext4 LABEL");
+        if (!label_ok(argv[4], argv[3], clean, sizeof(clean))) return result(false, op, dev, "the name has characters or a length this format does not allow");
+        snprintf(request, sizeof(request), "%s %s %s %s", OPS[which].verb, dev, argv[3], clean);
+    } else if (OPS[which].args == 4) {
+        if (strcmp(argv[3], "gpt") && strcmp(argv[3], "dos")) return result(false, op, dev, "usage: DISK gpt|dos");
+        snprintf(request, sizeof(request), "%s %s %s", OPS[which].verb, dev, argv[3]);
+    } else snprintf(request, sizeof(request), "%s %s", OPS[which].verb, dev);
+    char secret[256] = "";
+    if (OPS[which].key && !read_secret(secret, sizeof(secret))) return result(false, op, dev, "no passphrase");
+    static char reply[2048];
+    bool reached = diskd_request(request, OPS[which].key ? secret : NULL, reply, sizeof(reply), true, "Disk Utility");
+    memset(secret, 0, sizeof(secret));
+    if (!reached) { printf("[64] AURORA DISKUTIL REFUSED op=%s why=no-service\n", op); fflush(stdout); return result(false, op, dev, reply[0] ? reply + (strncmp(reply, "ERROR ", 6) ? 0 : 6) : "the disk service is not running"); }
+    bool ok = !strncmp(reply, "OK", 2);
+    const char* detail = ok ? (reply[2] == ' ' ? reply + 3 : "done") : reply;
+    if (!ok && !strncmp(reply, "ERROR ", 6)) detail = reply + 6;
+    if (!ok && !strncmp(reply, "DENIED cancelled", 16)) detail = "cancelled";
+    if (ok && OPS[which].args == 5) {   /* the lines the window's tests read */
+        if (strcmp(detail, dev) && !strncmp(detail, "/dev/", 5) && strncmp(detail, "/dev/mapper/", 12)) { printf("[64] AURORA DISKUTIL PARTITIONED dev=%s part=%s\n", dev, detail); }
+        if (!strcmp(op, "luksformat")) printf("[64] AURORA DISKUTIL ENCRYPTED dev=%s mapper=%s\n", dev, detail);
+        printf("[64] AURORA DISKUTIL FORMATTED dev=%s type=%s label=%s\n", detail, argv[3], clean); fflush(stdout);
     }
-    if (!device_ok(dev)) return result(false, op, dev, "not a device name");
-    struct stat st; if (stat(dev, &st)) return result(false, op, dev, strerror(errno));
-    const char* leaf = !strncmp(dev, "/dev/mapper/", 12) ? NULL : dev + 5;
-    bool writes = strcmp(op, "mount") && strcmp(op, "unmount");
-    if (writes && leaf && system_disk(leaf)) return result(false, op, dev, "this disk holds the running system");
-    char type[32] = "", label[64] = "";
-    if (leaf) { uevent_value(leaf, "ID_FS_TYPE", type, sizeof(type)); uevent_value(leaf, "ID_FS_LABEL", label, sizeof(label)); }
-    else { char real[PATH_MAX]; if (realpath(dev, real)) { uevent_value(real + 5, "ID_FS_TYPE", type, sizeof(type)); uevent_value(real + 5, "ID_FS_LABEL", label, sizeof(label)); } }
-    if (!strcmp(op, "format") || !strcmp(op, "luksformat")) {
-        if (argc != 5 || (strcmp(argv[3], "fat32") && strcmp(argv[3], "exfat") && strcmp(argv[3], "ext4"))) return result(false, op, dev, "usage: DEV fat32|exfat|ext4 LABEL");
-        char clean[32]; if (!label_ok(argv[4], argv[3], clean, sizeof(clean))) return result(false, op, dev, "the name has characters or a length this format does not allow");
-        if (unmount_dev(dev, tail, sizeof(tail))) return result(false, op, dev, tail);
-        char target[64]; snprintf(target, sizeof(target), "%s", dev);
-        char part[300]; snprintf(part, sizeof(part), "/sys/class/block/%s/partition", leaf ? leaf : "-");
-        if (leaf && access(part, F_OK)) {   /* a whole disk: a new GPT with one partition */
-            DIR* d = opendir("/sys/class/block"); struct dirent* e; while (d && (e = readdir(d))) { char p2[300], dk[64]; snprintf(p2, sizeof(p2), "/sys/class/block/%s/partition", e->d_name);
-                if (!access(p2, F_OK)) { disk_of(e->d_name, dk, sizeof(dk)); if (!strcmp(dk, leaf)) { char node[80]; snprintf(node, sizeof(node), "/dev/%s", e->d_name); if (unmount_dev(node, tail, sizeof(tail))) { closedir(d); return result(false, op, dev, tail); } } } }
-            if (d) closedir(d);
-            if (!tool("sfdisk", path, sizeof(path))) return result(false, op, dev, "sfdisk is not installed");
-            const char* guid = !strcmp(argv[3], "ext4") || !strcmp(op, "luksformat") ? "0FC63DAF-8483-4772-8E79-3D69D8477DE4" : "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
-            char script[160]; snprintf(script, sizeof(script), "label: gpt\n,,%s\n", guid);
-            char* a[] = {path, "--wipe", "always", "--wipe-partitions", "always", "-q", (char*)dev, NULL};
-            int s = run_tool(a, script, tail, sizeof(tail)); if (s) return result(false, op, dev, tail);
-            if (!partition_of(dev, target, sizeof(target))) return result(false, op, dev, "the new partition did not appear");
-            printf("[64] AURORA DISKUTIL PARTITIONED dev=%s part=%s\n", dev, target); fflush(stdout);
-        }
-        if (!strcmp(op, "luksformat")) {
-            char secret[256]; if (!read_secret(secret, sizeof(secret))) return result(false, op, dev, "no passphrase");
-            if (!tool("cryptsetup", path, sizeof(path))) return result(false, op, dev, "cryptsetup is not installed");
-            char* a[] = {path, "luksFormat", "--batch-mode", "--type", "luks2", "--pbkdf", "argon2id", "--pbkdf-memory", "65536", "--iter-time", "500", "--key-file=-", target, NULL};
-            int s = run_tool(a, secret, tail, sizeof(tail)); if (s) { memset(secret, 0, sizeof(secret)); return result(false, op, dev, tail); }
-            char name[96]; snprintf(name, sizeof(name), "luks-%s", strrchr(target, '/') + 1);
-            char* o[] = {path, "open", "--key-file=-", target, name, NULL}; s = run_tool(o, secret, tail, sizeof(tail)); memset(secret, 0, sizeof(secret));
-            if (s) return result(false, op, dev, tail);
-            snprintf(target, sizeof(target), "/dev/mapper/%s", name);
-            printf("[64] AURORA DISKUTIL ENCRYPTED dev=%s mapper=%s\n", dev, target); fflush(stdout);
-        }
-        int s = mkfs(target, argv[3], clean, tail, sizeof(tail));
-        if (!s) { printf("[64] AURORA DISKUTIL FORMATTED dev=%s type=%s label=%s\n", target, argv[3], clean); fflush(stdout); }
-        return result(!s, op, dev, s ? tail : target);
-    }
-    if (!strcmp(op, "check")) {
-        if (mount_of(dev, NULL, 0)) return result(false, op, dev, "unmount it first");
-        int s;
-        if (!strcmp(type, "vfat")) { if (!tool("fsck.fat", path, sizeof(path))) return result(false, op, dev, "fsck.fat is not installed"); char* a[] = {path, "-a", "-w", (char*)dev, NULL}; s = run_tool(a, NULL, tail, sizeof(tail)); s = s == 1 ? 0 : s; }
-        else if (!strcmp(type, "exfat")) { if (!tool("fsck.exfat", path, sizeof(path))) return result(false, op, dev, "fsck.exfat is not installed"); char* a[] = {path, "-y", (char*)dev, NULL}; s = run_tool(a, NULL, tail, sizeof(tail)); s = s == 1 ? 0 : s; }
-        else if (!strncmp(type, "ext", 3)) { if (!tool("e2fsck", path, sizeof(path))) return result(false, op, dev, "e2fsck is not installed"); char* a[] = {path, "-f", "-p", (char*)dev, NULL}; s = run_tool(a, NULL, tail, sizeof(tail)); s = s == 1 ? 0 : s; }
-        else return result(false, op, dev, type[0] ? "First Aid knows FAT, exFAT and ext2/3/4" : "no file system");
-        return result(!s, op, dev, s ? tail : "the volume appears to be OK");
-    }
-    if (!strcmp(op, "mount")) {
-        char point[PATH_MAX]; if (mount_of(dev, point, sizeof(point))) return result(true, op, dev, point);
-        if (!type[0]) return result(false, op, dev, "no file system");
-        int s = do_mount(dev, type, label, point, sizeof(point), tail, sizeof(tail)); return result(!s, op, dev, s ? tail : point);
-    }
-    if (!strcmp(op, "unmount")) { int s = unmount_dev(dev, tail, sizeof(tail)); return result(!s, op, dev, s ? tail : "unmounted"); }
-    if (!strcmp(op, "eject")) {
-        DIR* d = opendir("/sys/class/block"); struct dirent* e;
-        while (d && (e = readdir(d))) { char dk[64]; disk_of(e->d_name, dk, sizeof(dk)); if (strcmp(dk, leaf ? leaf : "")) continue;
-            char node[80]; snprintf(node, sizeof(node), "/dev/%s", e->d_name); if (unmount_dev(node, tail, sizeof(tail))) { closedir(d); return result(false, op, dev, tail); } }
-        if (d) closedir(d); sync();
-        int fd = open(dev, O_RDONLY | O_NONBLOCK | O_CLOEXEC); int error = fd < 0 || ioctl(fd, CDROMEJECT, 0) ? errno : 0; if (fd >= 0) close(fd);
-        return result(true, op, dev, error ? "unmounted; the drive could not be stopped but is safe to remove" : "ejected");
-    }
-    if (!strcmp(op, "unlock")) {
-        char secret[256]; if (!read_secret(secret, sizeof(secret))) return result(false, op, dev, "no passphrase");
-        if (!tool("cryptsetup", path, sizeof(path))) return result(false, op, dev, "cryptsetup is not installed");
-        char name[96]; snprintf(name, sizeof(name), "luks-%s", leaf ? leaf : "volume");
-        char* a[] = {path, "open", "--key-file=-", (char*)dev, name, NULL}; int s = run_tool(a, secret, tail, sizeof(tail)); memset(secret, 0, sizeof(secret));
-        char mapper[128]; snprintf(mapper, sizeof(mapper), "/dev/mapper/%s", name);
-        return result(!s, op, dev, s ? (s == 2 ? "wrong passphrase" : tail) : mapper);
-    }
-    return result(false, op, dev, "unknown operation");
+    return result(ok, op, dev, detail);
 }
 
 /* ---------------------------------------------------------------- the window */
@@ -277,24 +175,29 @@ static void scan(void) {
     if (d) closedir(d);
     qsort(vols, (size_t)nvol, sizeof(*vols), by_name);
     for (int i = 0; i < nvol; i++) if (vols[i].luks) {   /* an unlocked LUKS volume: its dm device has it as slave */
-        char path[300]; for (int k = 0; k < nvol; k++) if (vols[k].dm) { snprintf(path, sizeof(path), "/sys/class/block/%s/slaves/%s", vols[k].name, vols[i].name); if (!access(path, F_OK)) snprintf(vols[i].mapper, sizeof(vols[i].mapper), "%s", vols[k].mapper); }
+        char path[300]; for (int k = 0; k < nvol; k++) if (vols[k].dm) {   /* read the slaves directory (desk3b: sysfs lists it, a path lookup inside it fails) */
+            snprintf(path, sizeof(path), "/sys/class/block/%s/slaves", vols[k].name); DIR* sd = opendir(path); struct dirent* se;
+            while (sd && (se = readdir(sd))) if (!strcmp(se->d_name, vols[i].name)) snprintf(vols[i].mapper, sizeof(vols[i].mapper), "%s", vols[k].mapper);
+            if (sd) closedir(sd);
+            char named[80]; snprintf(named, sizeof(named), "luks-%s", vols[i].name);   /* the kernel lists a partition's disk as the slave: nexus-diskd's name */
+            if (!vols[i].mapper[0] && !strcmp(vols[k].mapper, named)) snprintf(vols[i].mapper, sizeof(vols[i].mapper), "%s", vols[k].mapper); }
     }
     sel = 0; for (int i = 0; i < nvol; i++) if (!strcmp(vols[i].name, keep)) sel = i;
-    printf("[64] AURORA DISKUTIL LIST count=%d", nvol); for (int i = 0; i < nvol; i++) printf(" %s:%s:%s%s", vols[i].name, vols[i].fstype[0] ? vols[i].fstype : "-", vols[i].mount[0] ? "mounted" : "-", vols[i].system ? ":system" : "");
+    printf("[64] AURORA DISKUTIL LIST count=%d", nvol); for (int i = 0; i < nvol; i++) printf(" %s:%s:%s%s%s", vols[i].name, vols[i].fstype[0] ? vols[i].fstype : "-", vols[i].mount[0] ? "mounted" : "-", vols[i].system ? ":system" : "", vols[i].luks && vols[i].mapper[0] ? ":unlocked" : "");
     printf("\n"); fflush(stdout);
 }
 static void size_text(unsigned long long b, char* out, size_t n) { if (b >= 1000000000ULL) snprintf(out, n, "%.1f GB", b / 1e9); else if (b >= 1000000ULL) snprintf(out, n, "%.1f MB", b / 1e6); else snprintf(out, n, "%llu KB", b / 1000); }
 /* Start the helper: as the user, or through the broker's dialog + pkexec. input: the passphrase (or NULL). */
 static void start_job(const char* op, char* const args[], int nargs, const char* input, bool as_root, const char* what) {
+    (void)as_root;   /* desk3b: nexus-diskd authorizes every operation (polkit), the helper always runs as the user */
     if (job > 0) { snprintf(status_text, sizeof(status_text), "Wait for the running operation to finish."); return; }
-    if (as_root && !aurora_authz_available()) {
-        snprintf(status_text, sizeof(status_text), "%s needs an administrator, and this system has no authorization broker (nexus-polkitd).", what);
-        printf("[64] AURORA DISKUTIL REFUSED op=%s why=no-broker\n", op); fflush(stdout); return;
+    if (!diskd_available()) {
+        snprintf(status_text, sizeof(status_text), "Cannot %s: the disk service (nexus-diskd) is not running.", what);
+        printf("[64] AURORA DISKUTIL REFUSED op=%s why=no-service\n", op); fflush(stdout); return;
     }
-    int out[2], in[2]; if (pipe2(out, O_CLOEXEC) || pipe2(in, O_CLOEXEC)) return;
+    int out[2], in[2]; if (pipe2(out, O_CLOEXEC)) return;
+    if (pipe2(in, O_CLOEXEC)) { close(out[0]); close(out[1]); return; }
     char* argv[24]; int n = 0;
-    if (as_root) { argv[n++] = "/bin/aurora-app"; argv[n++] = "authenticate"; argv[n++] = aurora_authz_known(ACTION_DISKS) ? ACTION_DISKS : AURORA_ACTION_EXEC;
-        argv[n++] = "--app"; argv[n++] = "Disk Utility"; argv[n++] = "--description"; argv[n++] = (char*)what; argv[n++] = "--"; }
     argv[n++] = "/bin/aurora-app"; argv[n++] = "diskutil-helper"; argv[n++] = (char*)op; for (int i = 0; i < nargs && n < 23; i++) argv[n++] = args[i]; argv[n] = NULL;
     pid_t pid = fork();
     if (pid < 0) { close(out[0]); close(out[1]); close(in[0]); close(in[1]); return; }
@@ -322,11 +225,11 @@ static bool tick(void) {
     scan();
     if (!code && (!strcmp(job_op, "format") || !strcmp(job_op, "luksformat")) && job_target[0]) {   /* a new volume is mounted, as macOS does */
         char target[96]; snprintf(target, sizeof(target), "%s", job_target); job_target[0] = 0; char* a[] = {target}; char what[140]; snprintf(what, sizeof(what), "mount %s", target);
-        start_job("mount", a, 1, NULL, access(target, R_OK | W_OK) != 0 && geteuid() != 0, what);
+        start_job("mount", a, 1, NULL, false, what);
     }
     return true;
 }
-static bool needs_root(const struct vol* v, const char* op) { if (!strcmp(op, "luksformat") || !strcmp(op, "unlock") || !strcmp(op, "lock")) return geteuid() != 0; return !v->mine && geteuid() != 0; }
+static bool needs_root(const struct vol* v, const char* op) { (void)v; (void)op; return false; }   /* desk3b: the service decides */
 static const char* const FORMATS[] = {"FAT32", "exFAT", "ext4"};
 static const char* const FORMAT_ARG[] = {"fat32", "exfat", "ext4"};
 static void action(const char* op) {
@@ -434,6 +337,6 @@ int aurora_diskutil_open(void) {
     aurora_app_set_key_hook(key_hook); aurora_app_set_tick(tick);
     int id = window_create("Disk Utility", 0, 0, 120, 40, draw, legacy_key); if (id < 0) return id;
     window_set_on_click(id, click); scan();
-    snprintf(status_text, sizeof(status_text), aurora_authz_available() ? "Internal disks and encryption ask for an administrator's password." : "No authorization broker: internal disks and encryption are not available here.");
+    snprintf(status_text, sizeof(status_text), diskd_available() ? "Erasing and internal disks ask for an administrator's password." : "The disk service (nexus-diskd) is not running: disks cannot be changed here.");
     return id;
 }

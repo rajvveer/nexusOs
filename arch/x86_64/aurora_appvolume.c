@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <dirent.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -16,6 +17,7 @@
 #include <wayland-server.h>
 #include "aurora_appvolume.h"
 #include "aurora_control.h"
+#include "aurora_session.h"
 #include "../../kernel/menubar.h"
 #include "../../kernel/macui.h"
 
@@ -107,7 +109,9 @@ static void remember(const char* app, int percent) {
 /* ---- Privacy & Security: microphone and camera, per application (desk3) ----
  * ~/.aurora/privacy.conf: "microphone.seen=APP", "microphone.deny=APP", "camera.seen=APP", "camera.deny=APP" (APP: the
  * program's file name, as for the volumes). A denied recorder hears silence (its capture substream's volume is 0, the
- * kernel scales what it records, sound.c); a denied program that opens a camera (/dev/video*) is stopped (SIGTERM).
+ * kernel scales what it records, sound.c); a denied program cannot open a camera: Aurora hands the active user's camera
+ * rules to the kernel (prctl PR_NEXUS_CAMERA, v4l2.c: /dev/video* opens fail with EACCES, handles it already holds are
+ * revoked; desk3b) and posts a notice for each refusal; without that kernel a denied camera user is stopped (SIGTERM).
  * The menu bar shows an orange dot while something records and a green one while a camera is in use (macOS-style);
  * clicking either opens System Settings. Control: "privacy" lists, "set-privacy kind=microphone|camera app=APP allow=0|1". */
 #define PRIVACY_MAX 64
@@ -115,6 +119,9 @@ struct privacy { char kind[12], app[64]; bool deny; };
 static struct privacy privacy[PRIVACY_MAX]; static int privacy_count; static bool privacy_loaded; static int mic_users, cam_users;
 static struct wl_event_source* camera_timer;
 void aurora_shell_notice(const char* text); void aurora_shell_redraw(bool everything);   /* desktop.c */
+#define PR_NEXUS_CAMERA 0x4E585302
+static int kernel_camera = -1;    /* the kernel refuses denied programs per open (1), or not (0: Aurora stops them) */
+static long camera_refusals;      /* the kernel's refusal count last seen */
 static bool privacy_path(char* out, size_t size) { char path[PATH_MAX]; if (!conf_path(path, sizeof(path))) return false; char* slash = strrchr(path, '/'); if (!slash) return false; *slash = 0; return (size_t)snprintf(out, size, "%s/privacy.conf", path) < size; }
 static void privacy_load(void) {
     char path[PATH_MAX], line[160]; privacy_count = 0; privacy_loaded = true; if (!privacy_path(path, sizeof(path))) return;
@@ -153,8 +160,36 @@ static void microphone_opened(int card, int sub, pid_t pid) {
     if (deny && ctl_fd[card] >= 0) { int zero = 0; volume_rw(ctl_fd[card], sub, &zero, true); char text[160]; snprintf(text, sizeof(text), "%s cannot use the microphone (Privacy & Security).", app); aurora_shell_notice(text); }
     printf("[64] AURORA PRIVACY microphone %s app=%s pid=%ld card=%d sub=%d\n", deny ? "denied" : "allowed", app, (long)pid, card, sub); fflush(stdout);
 }
+/* The active user's camera.deny entries -> the kernel's rules for that uid (replacing what it had for the uid). */
+static void camera_rules_push(void) {
+    if (kernel_camera == 0) return;
+    long count = prctl(PR_NEXUS_CAMERA, 0, 0, 0, 0);
+    if (count < 0) { kernel_camera = 0; return; }
+    if (kernel_camera < 0) camera_refusals = count;
+    unsigned uid = aurora_session_active_uid(); int denied = 0; if (!uid) uid = (unsigned)getuid();   /* the boot session recorded before the root phase ended */
+    if (!privacy_loaded) privacy_load();
+    if (prctl(PR_NEXUS_CAMERA, 3, (unsigned long)uid, 0, 0)) { kernel_camera = 0; return; }   /* not allowed to (not pid 1): the old way */
+    kernel_camera = 1;
+    for (int i = 0; i < privacy_count; i++) if (privacy[i].deny && !strcmp(privacy[i].kind, "camera")) {
+        if (prctl(PR_NEXUS_CAMERA, 1, (unsigned long)uid, (unsigned long)privacy[i].app, 0)) printf("[64] AURORA PRIVACY camera rule app=%s: %s\n", privacy[i].app, strerror(errno));
+        else denied++;
+    }
+    printf("[64] AURORA PRIVACY camera rules uid=%u denied=%d kernel=1\n", uid, denied); fflush(stdout);
+}
+static void camera_refused_notice(void) {   /* the kernel refused an open since the last look */
+    if (kernel_camera != 1) return;
+    long count = prctl(PR_NEXUS_CAMERA, 0, 0, 0, 0); if (count <= camera_refusals) return;
+    struct { uint32_t uid; char program[64]; } last; memset(&last, 0, sizeof(last));
+    long fresh = count - camera_refusals; camera_refusals = count;
+    if (prctl(PR_NEXUS_CAMERA, 4, (unsigned long)&last, sizeof(last), 0)) return;
+    last.program[sizeof(last.program) - 1] = 0;
+    unsigned active = aurora_session_active_uid(); if (!active) active = (unsigned)getuid(); bool here = last.uid == active;
+    printf("[64] AURORA PRIVACY camera refused app=%s uid=%u opens=%ld%s\n", last.program, last.uid, fresh, here ? "" : " (background session: no notice)"); fflush(stdout);
+    if (here) { char text[160]; snprintf(text, sizeof(text), "%s cannot use the camera (Privacy & Security).", last.program); aurora_shell_notice(text); }
+}
 static int camera_scan(void* data) {   /* who has /dev/video* open (only while cameras exist) */
     (void)data; int users = 0; DIR* proc = opendir("/proc"); struct dirent* e;
+    camera_refused_notice();
     while (proc && (e = readdir(proc))) {
         if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
         char dir[64], link[96], target[128]; snprintf(dir, sizeof(dir), "/proc/%s/fd", e->d_name); DIR* fds = opendir(dir); struct dirent* f; bool uses = false;
@@ -163,6 +198,7 @@ static int camera_scan(void* data) {   /* who has /dev/video* open (only while c
         if (!uses) continue;
         pid_t pid = (pid_t)atoi(e->d_name); char app[64]; if (!app_of(pid, app, sizeof(app))) continue;
         struct privacy* p = privacy_entry("camera", app, true);
+        if (p && p->deny && kernel_camera == 1) continue;   /* the kernel revoked its handles: it runs on without the camera */
         if (p && p->deny) { kill(pid, SIGTERM); char text[160]; snprintf(text, sizeof(text), "%s cannot use the camera (Privacy & Security): it was stopped.", app); aurora_shell_notice(text);
             printf("[64] AURORA PRIVACY camera denied app=%s pid=%ld stopped\n", app, (long)pid); fflush(stdout); continue; }
         users++;
@@ -185,6 +221,7 @@ static bool control_set_privacy(const char* args, const char* body, struct auror
     if (sscanf(args, "kind=%15s app=%63s allow=%d", kind, app, &allow) != 3 || (strcmp(kind, "microphone") && strcmp(kind, "camera"))) { snprintf(error, size, "usage: set-privacy kind=microphone|camera app=APP allow=0|1"); return false; }
     struct privacy* p = privacy_entry(kind, app, true); if (!p) { snprintf(error, size, "too many programs"); return false; }
     p->deny = !allow; privacy_save();
+    if (!strcmp(kind, "camera")) camera_rules_push();   /* at once: new opens refused, open handles revoked (or allowed again) */
     if (!strcmp(kind, "microphone")) for (int card = 0; card < CARDS; card++) for (int sub = 0; sub < SUBS; sub++) {   /* recording now: at once */
         bool capture; pid_t pid = status_of(card, sub, &capture); char who[64];
         if (pid > 0 && capture && app_of(pid, who, sizeof(who)) && !strcmp(who, app) && ctl_fd[card] >= 0) { int percent = allow ? 100 : 0; volume_rw(ctl_fd[card], sub, &percent, true); } }
@@ -261,5 +298,6 @@ void aurora_appvolume_init(struct wl_event_loop* loop) {
     aurora_control_register("privacy", false, control_privacy); aurora_control_register("set-privacy", false, control_set_privacy);
     menubar_status_add(&privacy_dots);
     camera_timer = wl_event_loop_add_timer(loop, camera_scan, NULL); if (camera_timer) wl_event_source_timer_update(camera_timer, 3000);
+    camera_rules_push();
 }
-void aurora_appvolume_session_changed(void) { loaded = false; privacy_loaded = false; }
+void aurora_appvolume_session_changed(void) { loaded = false; privacy_loaded = false; if (event_loop) camera_rules_push(); }   /* that user's camera rules */

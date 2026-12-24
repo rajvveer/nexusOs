@@ -455,6 +455,7 @@ int64_t credentials_call(struct registers* r) {
     case 3: return space_dumpable(space_current());
     case 4: if (r->rsi > 1) return -22; space_set_dumpable(space_current(), r->rsi != 0); return 0;
     case PR_NEXUS_SEAT: return r->r10 || r->r8 ? -22 : seat_prctl(r->rsi, r->rdx);   /* the seat's console user (seat.c) */
+    case PR_NEXUS_CAMERA: return v4l2_privacy_prctl(r->rsi, r->rdx, r->r10, r->r8);     /* camera privacy rules (v4l2.c) */
     case 23: return r->rsi > 40 ? -22 : (active->bounding >> r->rsi) & 1;
     case 24:
         if (r->rsi > 40) return -22;

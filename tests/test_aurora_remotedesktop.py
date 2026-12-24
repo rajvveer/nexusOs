@@ -79,7 +79,7 @@ try:
     check('RemoteDesktop + screen: the picker asks to allow remote control; devices 3, one stream, a restore token',
           p1 and started and started.group(1) == '1' and started.group(2) == '3' and started.group(3) == '1' and started.group(5) != '-', (p1 and p1.group(0), started and started.group(0)))
     win, mark2 = after(vm, r'AURORA WINDOW app=nexus.calculator title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, 30)
-    pointed = seen(vm, r'RemoteDesktop \S+: pointer to 1120,1040 on ', mark, 5)
+    pointed = seen(vm, r'RemoteDesktop \S+: pointer to 1120,1040 ', mark, 5)   # desk3b: "... (desktop) from stream N"
     check('absolute motion on the screen stream + a click open the dock\'s Calculator', win and pointed, (win and win.group(0), bool(pointed)))
     moved, mark3 = after(vm, r'AURORA MOVED app=nexus.calculator x=(-?\d+) y=(-?\d+)', mark2, 30)
     dx = int(moved.group(1)) - int(win.group(1)) if moved and win else None; dy = int(moved.group(2)) - int(win.group(2)) if moved and win else None
@@ -92,7 +92,7 @@ try:
           (saved and saved.group(0), content and content.group(1)))
     log = vm.text()
     hostile = re.search(r'PT RD HOSTILE direct-to-backend (\S+)', log)
-    refused = [w for w in ('keycode refused', 'keysym refused', 'not the session\'s portal') if not re.search(r'AURORA SCREENCAST RemoteDesktop \S+: [^\n]*' + re.escape(w), log)]
+    refused = [w for w in ('keycode refused', 'keysym 0x20ac refused', 'not the session\'s portal') if not re.search(r'AURORA SCREENCAST RemoteDesktop \S+: [^\n]*' + re.escape(w), log)]   # desk3b: the keysym is logged
     check('hostile: a call straight to the backend and out-of-range values are refused; the portal keeps running',
           hostile and hostile.group(1) == 'PASS' and not refused and 'PT RD HOSTILE DONE' in log, (hostile and hostile.group(0), refused))
     restored, mark5 = after(vm, r'PT RD RESTORED ok=(\d) devices=(\d+) streams=(\d+) ms=(\d+)', mark3, 60)

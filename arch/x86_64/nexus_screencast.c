@@ -11,11 +11,16 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/uinput.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+#include <libeis.h>
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
@@ -44,6 +49,20 @@ static void note(const char* format, ...) {
     size_t length = m < 0 ? (size_t)n : strlen(line); if (length > sizeof(line) - 2) length = sizeof(line) - 2; line[length++] = '\n'; if (write(2, line, length) < 0) {}
 }
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+/* desk3b: what a captured frame costs - the whole system's busy time (/proc/stat, every CPU: the browser, Aurora, PipeWire,
+ * this backend) and this process's own, both divided by the frames delivered; logged when a stream ends. */
+static uint64_t system_busy_ms(void) {
+    FILE* f = fopen("/proc/stat", "re"); unsigned long long v[8] = {0}; uint64_t busy = 0;
+    if (f && fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) >= 4) {
+        long hz = sysconf(_SC_CLK_TCK); busy = (v[0] + v[1] + v[2] + v[5] + v[6] + v[7]) * 1000ull / (uint64_t)(hz > 0 ? hz : 100);
+    }
+    if (f) fclose(f);
+    return busy;
+}
+static uint64_t self_cpu_us(void) {
+    struct rusage u; if (getrusage(RUSAGE_SELF, &u)) return 0;
+    return (uint64_t)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000ull + (uint64_t)(u.ru_utime.tv_usec + u.ru_stime.tv_usec);
+}
 
 /* ---------------------------------------------------------------- libpipewire, loaded on first use */
 #define PW_FUNCS(X) X(pw_init) X(pw_loop_new) X(pw_context_new) X(pw_context_connect) X(pw_properties_new) X(pw_stream_new) \
@@ -93,6 +112,48 @@ static struct ext_foreign_toplevel_list_v1* toplevel_list;
 static struct ext_output_image_capture_source_manager_v1* output_sources;
 static struct ext_foreign_toplevel_image_capture_source_manager_v1* window_sources;
 static struct ext_image_copy_capture_manager_v1* copier;
+/* desk3b: the active XKB keymap from Aurora's wl_keyboard (no focus ever comes here: only keymap + modifiers events) */
+static struct wl_proxy* linux_dmabuf; extern const struct wl_interface zwp_linux_dmabuf_v1_interface;   /* desk3b: dma-buf capture targets (below) */
+static struct wl_seat* wl_seat_; static struct wl_keyboard* wl_keyboard_;
+static struct xkb_context* xkb_ctx; static struct xkb_keymap* xkb_map; static char* keymap_text; static size_t keymap_size; static uint32_t keymap_group;
+/* libxkbcommon is loaded at run time (as libpipewire): without it keysyms use the US table */
+#define XKB_FUNCS(X) X(xkb_context_new) X(xkb_keymap_new_from_buffer) X(xkb_keymap_unref) X(xkb_keymap_num_layouts) X(xkb_keymap_mod_get_index) \
+    X(xkb_keymap_min_keycode) X(xkb_keymap_max_keycode) X(xkb_keymap_num_levels_for_key) X(xkb_keymap_key_get_syms_by_level) X(xkb_keymap_key_get_mods_for_level)
+#define XKB_DECLARE(name) static __typeof__(name)* x_##name;
+XKB_FUNCS(XKB_DECLARE)
+static bool xkb_loaded, xkb_failed;
+static bool xkb_load(void) {
+    if (xkb_loaded || xkb_failed) return xkb_loaded;
+    void* lib = dlopen("libxkbcommon.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { xkb_failed = true; return false; }
+#define XKB_LOAD(name) if (!(x_##name = (__typeof__(name)*)dlsym(lib, #name))) { xkb_failed = true; return false; }
+    XKB_FUNCS(XKB_LOAD)
+    xkb_loaded = true; return true;
+}
+static void kb_keymap(void* d, struct wl_keyboard* k, uint32_t format, int32_t fd, uint32_t size) {
+    (void)d; (void)k;
+    if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size < 2 || size > 4 * 1024 * 1024) { close(fd); return; }
+    char* text = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
+    if (text == MAP_FAILED) return;
+    if (!xkb_load()) { munmap(text, size); return; }
+    if (!xkb_ctx) xkb_ctx = x_xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES | XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
+    struct xkb_keymap* map = xkb_ctx ? x_xkb_keymap_new_from_buffer(xkb_ctx, text, strnlen(text, size), XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    char* copy = map ? malloc(size) : NULL;
+    if (copy) { memcpy(copy, text, size); free(keymap_text); keymap_text = copy; keymap_size = size; if (xkb_map) x_xkb_keymap_unref(xkb_map); xkb_map = map; }
+    else if (map) x_xkb_keymap_unref(map);
+    munmap(text, size);
+}
+static void kb_enter(void* d, struct wl_keyboard* k, uint32_t serial, struct wl_surface* s, struct wl_array* keys) { (void)d; (void)k; (void)serial; (void)s; (void)keys; }
+static void kb_leave(void* d, struct wl_keyboard* k, uint32_t serial, struct wl_surface* s) { (void)d; (void)k; (void)serial; (void)s; }
+static void kb_key(void* d, struct wl_keyboard* k, uint32_t serial, uint32_t time, uint32_t key, uint32_t state) { (void)d; (void)k; (void)serial; (void)time; (void)key; (void)state; }
+static void kb_modifiers(void* d, struct wl_keyboard* k, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) { (void)d; (void)k; (void)serial; (void)dep; (void)lat; (void)lock; keymap_group = group; }
+static void kb_repeat(void* d, struct wl_keyboard* k, int32_t rate, int32_t delay) { (void)d; (void)k; (void)rate; (void)delay; }
+static const struct wl_keyboard_listener keyboard_listener = {kb_keymap, kb_enter, kb_leave, kb_key, kb_modifiers, kb_repeat};
+static void seat_caps(void* d, struct wl_seat* seat, uint32_t caps) {
+    (void)d; if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !wl_keyboard_) { wl_keyboard_ = wl_seat_get_keyboard(seat); wl_keyboard_add_listener(wl_keyboard_, &keyboard_listener, NULL); }
+}
+static void seat_name(void* d, struct wl_seat* seat, const char* name) { (void)d; (void)seat; (void)name; }
+static const struct wl_seat_listener seat_listener = {seat_caps, seat_name};
 struct output { struct wl_output* o; uint32_t id; char name[64], description[128]; int w, h, x, y; };
 static struct output outputs[MAX_OUTPUTS]; static int output_count;
 struct window { struct ext_foreign_toplevel_handle_v1* h; char id[64], title[128], app_id[96]; bool done, closed; };
@@ -130,6 +191,8 @@ static void global(void* d, struct wl_registry* r, uint32_t id, const char* name
     else if (!strcmp(name, "ext_output_image_capture_source_manager_v1")) output_sources = wl_registry_bind(r, id, &ext_output_image_capture_source_manager_v1_interface, 1);
     else if (!strcmp(name, "ext_foreign_toplevel_image_capture_source_manager_v1")) window_sources = wl_registry_bind(r, id, &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1);
     else if (!strcmp(name, "ext_image_copy_capture_manager_v1")) copier = wl_registry_bind(r, id, &ext_image_copy_capture_manager_v1_interface, 1);
+    else if (!strcmp(name, "zwp_linux_dmabuf_v1") && version >= 3 && !linux_dmabuf) linux_dmabuf = wl_registry_bind(r, id, &zwp_linux_dmabuf_v1_interface, 3);   /* desk3b */
+    else if (!strcmp(name, "wl_seat") && !wl_seat_) { wl_seat_ = wl_registry_bind(r, id, &wl_seat_interface, version < 5 ? version : 5); wl_seat_add_listener(wl_seat_, &seat_listener, NULL); }
 }
 static void global_remove(void* d, struct wl_registry* r, uint32_t id) {
     (void)d; (void)r;
@@ -151,7 +214,7 @@ static bool aurora_up(void) {
 }
 
 /* ---------------------------------------------------------------- sessions and streams */
-struct pwbuf { struct pw_buffer* b; int fd; void* map; size_t size; struct wl_buffer* wl; };
+struct pwbuf { struct pw_buffer* b; int fd; void* map; size_t size; struct wl_buffer* wl; bool dmabuf; uint32_t handle; };   /* desk3b: a virtio-gpu dma-buf */
 struct stream;
 struct cast_session {
     bool used, selected, started, closing; char path[256], app[256];
@@ -163,14 +226,19 @@ struct cast_session {
     /* RemoteDesktop (desk3 round 2): devices asked for / granted, the frontend that created the session, the uinput device */
     bool remote; uint32_t devices, granted; char creator[96]; int uinput; double rx, ry, wheel_x, wheel_y; int auto_shift;
     uint8_t down[(KEY_MAX + 1) / 8];
+    /* desk3b: the touchscreen device, its slots (-1 free) and tracking ids; the keysym modifiers added; the EIS server */
+    int touch; int32_t slot_id[10]; int32_t eis_touch[10]; int next_tracking, touches; unsigned auto_mods;
+    struct eis* eis; bool eis_dirty_pointer, eis_dirty_touch; double eis_rx, eis_ry, eis_wheel;
+    struct eis_device *d_rel, *d_abs, *d_kbd, *d_touch;
 };
 struct stream {
     struct cast_session* owner; uint32_t kind; char key[64], label[192];
-    struct ext_image_copy_capture_session_v1* session; int w, h; bool constraints, stopped, shm_xrgb, shm_argb;
+    struct ext_image_copy_capture_session_v1* session; int w, h; bool constraints, stopped, shm_xrgb, shm_argb, dmabuf_ok, use_dmabuf;
     struct ext_image_copy_capture_frame_v1* frame; struct pw_buffer* frame_buf; struct pw_buffer* held;
     struct pw_stream* pw; struct spa_hook listener; uint32_t node; enum pw_stream_state state; bool streaming;
     uint32_t format; int fps_num, fps_den; bool negotiated; int nw, nh;   /* nw/nh: the size the stream was offered */
     uint64_t due, seq, frames;
+    uint64_t t0_ns, t0_busy, t0_self_us, t0_frames;   /* desk3b: CPU per frame, from the first frame on */
 };
 static DBusConnection* bus;
 static struct cast_session sessions[MAX_SESSIONS];
@@ -208,7 +276,76 @@ static bool option_bool(DBusMessageIter* options, const char* name) {
     DBusMessageIter v; dbus_bool_t b = 0; if (option(options, name, &v) && dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_BOOLEAN) dbus_message_iter_get_basic(&v, &b); return b;
 }
 
+/* ---- desk3b: dma-buf buffers for the GPU path (--gpu, virgl). The backend allocates virtio-gpu resources on the render
+ * node (DRM_IOCTL_VIRTGPU_RESOURCE_CREATE, linear B8G8R8X8), exports them as dma-bufs (PRIME), hands each to Aurora as a
+ * zwp_linux_dmabuf_v1 wl_buffer (the capture target: Aurora writes it and uploads the changed box to the host resource)
+ * and to PipeWire as SPA_DATA_DmaBuf with the LINEAR modifier, which the consumer imports into its GPU (EGL) instead of
+ * uploading a shared-memory frame. Offered first when Aurora advertises dma-buf targets; memfd stays the fallback (the
+ * second format, for consumers without dma-buf import). NEXUS_SCREENCAST_DMABUF=0 turns it off (measurements). ---- */
+extern const struct wl_interface zwp_linux_buffer_params_v1_interface;
+static const struct wl_interface* lindmabuf_types[] = {NULL, NULL, NULL, NULL, NULL, NULL, &zwp_linux_buffer_params_v1_interface, &wl_buffer_interface, NULL, NULL, NULL, NULL, &wl_buffer_interface};
+static const struct wl_message lindmabuf_requests[] = {{"destroy", "", lindmabuf_types + 0}, {"create_params", "n", lindmabuf_types + 6}};
+static const struct wl_message lindmabuf_events[] = {{"format", "u", lindmabuf_types + 0}, {"modifier", "3uuu", lindmabuf_types + 0}};
+const struct wl_interface zwp_linux_dmabuf_v1_interface = {"zwp_linux_dmabuf_v1", 3, 2, lindmabuf_requests, 2, lindmabuf_events};
+static const struct wl_message linparams_requests[] = {{"destroy", "", lindmabuf_types + 0}, {"add", "huuuuu", lindmabuf_types + 0}, {"create", "iiuu", lindmabuf_types + 0}, {"create_immed", "2niiuu", lindmabuf_types + 7}};
+static const struct wl_message linparams_events[] = {{"created", "n", lindmabuf_types + 12}, {"failed", "", lindmabuf_types + 0}};
+const struct wl_interface zwp_linux_buffer_params_v1_interface = {"zwp_linux_buffer_params_v1", 3, 4, linparams_requests, 2, linparams_events};
+static int render_fd = -2;              /* -2: not opened yet, -1: none */
+static bool dmabuf_wanted(void) {
+    const char* off = getenv("NEXUS_SCREENCAST_DMABUF"); if (off && !strcmp(off, "0")) return false;
+    if (render_fd == -2) render_fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    return render_fd >= 0 && linux_dmabuf;
+}
+struct virtgpu_create { uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags, bo_handle, res_handle, size, stride; };
+struct drm_prime { uint32_t handle, flags; int32_t fd; };
+#define VIRTGPU_IOWR(nr, size) (0xC0000000U | ((uint32_t)(size) << 16) | ('d' << 8) | (nr))
+static int drm_ioctl(unsigned long request, void* argument) { int r; do r = ioctl(render_fd, request, argument); while (r == -1 && (errno == EINTR || errno == EAGAIN)); return r; }
+/* a linear BGRX (or BGRA) resource w x h: its dma-buf (or -1); handle out */
+static int dmabuf_alloc(int w, int h, uint32_t* handle, bool alpha) {
+    struct virtgpu_create c; memset(&c, 0, sizeof(c));
+    c.target = 2; c.format = alpha ? 1 : 2;   /* PIPE_TEXTURE_2D, VIRGL_FORMAT_B8G8R8A8_UNORM / B8G8R8X8_UNORM */
+    c.bind = (1u << 1) | (1u << 3) | (1u << 20);   /* render target, sampler view, shared */
+    c.width = (uint32_t)w; c.height = (uint32_t)h; c.depth = 1; c.array_size = 1; c.size = (uint32_t)w * 4u * (uint32_t)h; c.stride = (uint32_t)w * 4u;
+    if (drm_ioctl(VIRTGPU_IOWR(0x44, sizeof(c)), &c)) return -1;
+    struct drm_prime prime = {c.bo_handle, O_CLOEXEC | O_RDWR, -1};
+    if (drm_ioctl(VIRTGPU_IOWR(0x2D, sizeof(prime)), &prime) || prime.fd < 0) { struct { uint32_t handle, pad; } close_request = {c.bo_handle, 0}; drm_ioctl(0x40086409, &close_request); return -1; }
+    *handle = c.bo_handle; return prime.fd;
+}
+static void dmabuf_free(int fd, uint32_t handle) {
+    if (fd >= 0) close(fd);
+    if (handle) { struct { uint32_t handle, pad; } close_request = {handle, 0}; drm_ioctl(0x40086409, &close_request); }   /* DRM_IOCTL_GEM_CLOSE */
+}
+static struct wl_buffer* dmabuf_wl_buffer(int fd, int w, int h, uint32_t format) {   /* zwp_linux_dmabuf_v1: params.add + create_immed */
+    struct wl_proxy* params = wl_proxy_marshal_flags(linux_dmabuf, 1, &zwp_linux_buffer_params_v1_interface, wl_proxy_get_version(linux_dmabuf), 0, NULL);
+    if (!params) return NULL;
+    wl_proxy_marshal_flags(params, 1, NULL, wl_proxy_get_version(params), 0, fd, 0u, 0u, (uint32_t)w * 4u, 0u, 0u);   /* plane 0, LINEAR */
+    struct wl_proxy* buffer = wl_proxy_marshal_flags(params, 3, &wl_buffer_interface, wl_proxy_get_version(params), 0, NULL, w, h, format, 0u);
+    wl_proxy_marshal_flags(params, 0, NULL, wl_proxy_get_version(params), WL_MARSHAL_FLAG_DESTROY);
+    return (struct wl_buffer*)buffer;
+}
+
 /* ---- the PipeWire side of a stream ---- */
+#define MOD_IMPLICIT 0x00ffffffffffffffLL   /* DRM_FORMAT_MOD_INVALID: the driver's own layout (linear for these resources) */
+static const struct spa_pod* format_dmabuf(struct spa_pod_builder* b, int w, int h, bool fixate, int64_t chosen, uint32_t format) {   /* BGRx/BGRA + LINEAR/implicit (desk3b) */
+    struct spa_rectangle size = SPA_RECTANGLE((uint32_t)w, (uint32_t)h);
+    struct spa_fraction zero = SPA_FRACTION(0, 1), def = SPA_FRACTION(30, 1), min = SPA_FRACTION(1, 1), max = SPA_FRACTION(60, 1);
+    struct spa_pod_frame f, c;
+    spa_pod_builder_push_object(b, &f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                        0);
+    if (fixate) spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(format), 0);
+    else spa_pod_builder_add(b, SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA), 0);
+    if (fixate) { spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY); spa_pod_builder_long(b, chosen); }
+    else {   /* LINEAR (default) or the implicit modifier */
+        spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+        spa_pod_builder_push_choice(b, &c, SPA_CHOICE_Enum, 0); spa_pod_builder_long(b, 0); spa_pod_builder_long(b, 0); spa_pod_builder_long(b, MOD_IMPLICIT); spa_pod_builder_pop(b, &c);
+    }
+    spa_pod_builder_add(b, SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size), SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&zero),
+                        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&def, &min, &max), 0);
+    return spa_pod_builder_pop(b, &f);
+}
+/* the formats a stream offers: dma-buf first when possible, shared memory always */
+static int stream_formats(struct stream* s, struct spa_pod_builder* b, const struct spa_pod** params, int w, int h);
 static const struct spa_pod* format_param(struct spa_pod_builder* b, int w, int h) {
     struct spa_rectangle size = SPA_RECTANGLE((uint32_t)w, (uint32_t)h);
     struct spa_fraction zero = SPA_FRACTION(0, 1), def = SPA_FRACTION(30, 1), min = SPA_FRACTION(1, 1), max = SPA_FRACTION(60, 1);
@@ -225,28 +362,60 @@ static void on_state(void* data, enum pw_stream_state old, enum pw_stream_state 
     s->streaming = state == PW_STREAM_STATE_STREAMING;
     if (state == PW_STREAM_STATE_ERROR && s->owner) session_closed(s->owner, true);
 }
+static int stream_formats(struct stream* s, struct spa_pod_builder* b, const struct spa_pod** params, int w, int h) {
+    int n = 0;
+    if (s->dmabuf_ok && dmabuf_wanted()) params[n++] = format_dmabuf(b, w, h, false, 0, SPA_VIDEO_FORMAT_BGRx);
+    params[n++] = format_param(b, w, h);
+    return n;
+}
 static void on_param(void* data, uint32_t id, const struct spa_pod* param) {
     struct stream* s = data; if (id != SPA_PARAM_Format || !param) return;
     struct spa_video_info_raw info; memset(&info, 0, sizeof(info));
     if (spa_format_video_raw_parse(param, &info) < 0) { note("stream %s: unusable format", s->key); return; }
+    const struct spa_pod_prop* modifier = spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier);
+    s->use_dmabuf = modifier && s->dmabuf_ok && dmabuf_wanted();   /* desk3b: the consumer took the dma-buf format */
+    int64_t chosen = 0; bool linear = false, implicit = false;   /* the modifier(s) left: LINEAR preferred, else the implicit one */
+    if (modifier) {
+        uint32_t count = 0, choice = 0; const struct spa_pod* values = spa_pod_get_values(&modifier->value, &count, &choice);
+        if (values && SPA_POD_TYPE(values) == SPA_TYPE_Long) {
+            const int64_t* v = SPA_POD_BODY_CONST(values);
+            for (uint32_t i = choice == SPA_CHOICE_None ? 0 : (count > 1 ? 1 : 0); i < count; i++) { if (v[i] == 0) linear = true; if (v[i] == MOD_IMPLICIT) implicit = true; }
+            if (choice == SPA_CHOICE_None && count >= 1) { linear = v[0] == 0; implicit = v[0] == MOD_IMPLICIT; }
+        }
+        chosen = linear ? 0 : implicit ? MOD_IMPLICIT : 0;
+        if (s->use_dmabuf && !linear && !implicit) s->use_dmabuf = false;   /* a layout we cannot produce */
+    }
     s->format = info.format; s->fps_num = info.max_framerate.num ? (int)info.max_framerate.num : 30; s->fps_den = info.max_framerate.denom ? (int)info.max_framerate.denom : 1;
     if (s->fps_num > 60 * s->fps_den) { s->fps_num = 60; s->fps_den = 1; }
     s->negotiated = true;
     int stride = s->nw * 4, size = stride * s->nh;
-    uint8_t buffer[512]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer)); const struct spa_pod* params[2];
-    params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+    uint8_t buffer[1024]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer)); const struct spa_pod* params[3]; int n = 0;
+    if (s->use_dmabuf && (modifier->flags & SPA_POD_PROP_FLAG_DONT_FIXATE)) params[n++] = format_dmabuf(&b, s->nw, s->nh, true, chosen, info.format);   /* we fixate */
+    params[n++] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8), SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
         SPA_PARAM_BUFFERS_size, SPA_POD_Int(size), SPA_PARAM_BUFFERS_stride, SPA_POD_Int(stride),
-        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_MemFd));
-    params[1] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(s->use_dmabuf ? 1 << SPA_DATA_DmaBuf : 1 << SPA_DATA_MemFd));
+    params[n++] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
         SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header), SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
-    p_pw_stream_update_params(s->pw, params, 2);
-    note("stream %s: %s %dx%d up to %d/%d frames/s", s->key, s->format == SPA_VIDEO_FORMAT_BGRA ? "BGRA" : "BGRx", s->nw, s->nh, s->fps_num, s->fps_den);
+    p_pw_stream_update_params(s->pw, params, (uint32_t)n);
+    note("stream %s: %s %dx%d up to %d/%d frames/s buffers=%s modifier=%s", s->key, s->format == SPA_VIDEO_FORMAT_BGRA ? "BGRA" : "BGRx", s->nw, s->nh, s->fps_num, s->fps_den,
+         s->use_dmabuf ? "dmabuf" : "memfd", !modifier ? "none" : linear ? "linear" : implicit ? "implicit" : "other");
 }
 static void on_add_buffer(void* data, struct pw_buffer* b) {
     struct stream* s = data; struct spa_data* d = &b->buffer->datas[0];
+    if (s->use_dmabuf && (d->type & (1u << SPA_DATA_DmaBuf))) {   /* desk3b: a virtio-gpu dma-buf */
+        struct pwbuf* pb = calloc(1, sizeof(*pb)); if (!pb) return;
+        int stride = s->nw * 4; pb->size = (size_t)stride * (size_t)s->nh; pb->b = b; pb->dmabuf = true;
+        bool alpha = s->format == SPA_VIDEO_FORMAT_BGRA; pb->fd = dmabuf_alloc(s->nw, s->nh, &pb->handle, alpha);
+        if (pb->fd < 0) { note("stream %s: dma-buf allocation failed: %s", s->key, strerror(errno)); free(pb); return; }
+        pb->wl = dmabuf_wl_buffer(pb->fd, s->nw, s->nh, alpha ? 0x34325241u : 0x34325258u);   /* ARGB8888 / XRGB8888 */
+        if (!pb->wl) { dmabuf_free(pb->fd, pb->handle); free(pb); return; }
+        d->type = SPA_DATA_DmaBuf; d->flags = SPA_DATA_FLAG_READABLE; d->fd = pb->fd; d->mapoffset = 0; d->maxsize = (uint32_t)pb->size; d->data = NULL;
+        d->chunk->offset = 0; d->chunk->size = 0; d->chunk->stride = stride;
+        b->user_data = pb; return;
+    }
     if (!(d->type & (1u << SPA_DATA_MemFd))) { note("stream %s: consumer offers no shared-memory buffers", s->key); return; }
-    struct pwbuf* pb = calloc(1, sizeof(*pb)); if (!pb) return;
+    struct pwbuf* pb = calloc(1, sizeof(*pb)); if (!pb) return;   /* shared memory: the capture's wl_shm buffer itself */
     int stride = s->nw * 4; pb->size = (size_t)stride * (size_t)s->nh; pb->b = b;
     pb->fd = memfd_create("aurora-screencast", MFD_CLOEXEC);
     if (pb->fd < 0 || ftruncate(pb->fd, (off_t)pb->size)) { if (pb->fd >= 0) close(pb->fd); free(pb); return; }
@@ -264,7 +433,8 @@ static void on_remove_buffer(void* data, struct pw_buffer* b) {
     if (s->frame_buf == b && s->frame) { ext_image_copy_capture_frame_v1_destroy(s->frame); s->frame = NULL; s->frame_buf = NULL; }
     if (s->held == b) s->held = NULL;
     if (pb->wl) wl_buffer_destroy(pb->wl);
-    munmap(pb->map, pb->size); close(pb->fd); free(pb); b->user_data = NULL;
+    if (pb->dmabuf) dmabuf_free(pb->fd, pb->handle); else { munmap(pb->map, pb->size); close(pb->fd); }
+    free(pb); b->user_data = NULL;
 }
 static const struct pw_stream_events stream_events = {PW_VERSION_STREAM_EVENTS, .state_changed = on_state, .param_changed = on_param,
     .add_buffer = on_add_buffer, .remove_buffer = on_remove_buffer};
@@ -276,8 +446,8 @@ static bool stream_publish(struct stream* s) {
     s->pw = p_pw_stream_new(pw_conn, "aurora-screencast", props);
     if (!s->pw) { note("stream %s: pw_stream_new failed", s->key); return false; }
     p_pw_stream_add_listener(s->pw, &s->listener, &stream_events, s);
-    uint8_t buffer[1024]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer)); const struct spa_pod* params[1] = {format_param(&b, s->w, s->h)};
-    if (p_pw_stream_connect(s->pw, PW_DIRECTION_OUTPUT, PW_ID_ANY, PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_ALLOC_BUFFERS, params, 1) < 0) {
+    uint8_t buffer[2048]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer)); const struct spa_pod* params[2]; int n = stream_formats(s, &b, params, s->w, s->h);
+    if (p_pw_stream_connect(s->pw, PW_DIRECTION_OUTPUT, PW_ID_ANY, PW_STREAM_FLAG_DRIVER | PW_STREAM_FLAG_ALLOC_BUFFERS, params, (uint32_t)n) < 0) {
         note("stream %s: pw_stream_connect failed", s->key); return false; }
     return true;
 }
@@ -286,13 +456,16 @@ static bool stream_publish(struct stream* s) {
 static void cs_size(void* d, struct ext_image_copy_capture_session_v1* x, uint32_t w, uint32_t h) { (void)x; struct stream* s = d; s->w = (int)w; s->h = (int)h; }
 static void cs_shm(void* d, struct ext_image_copy_capture_session_v1* x, uint32_t f) { (void)x; struct stream* s = d; if (f == WL_SHM_FORMAT_XRGB8888) s->shm_xrgb = true; if (f == WL_SHM_FORMAT_ARGB8888) s->shm_argb = true; }
 static void cs_dev(void* d, struct ext_image_copy_capture_session_v1* x, struct wl_array* a) { (void)d; (void)x; (void)a; }
-static void cs_dmabuf(void* d, struct ext_image_copy_capture_session_v1* x, uint32_t f, struct wl_array* m) { (void)d; (void)x; (void)f; (void)m; }
+static void cs_dmabuf(void* d, struct ext_image_copy_capture_session_v1* x, uint32_t f, struct wl_array* m) {   /* desk3b: XRGB8888 with LINEAR */
+    (void)x; struct stream* s = d; uint64_t* mod; if (f != 0x34325258u) return;
+    wl_array_for_each(mod, m) if (*mod == 0) s->dmabuf_ok = true;
+}
 static void cs_done(void* d, struct ext_image_copy_capture_session_v1* x) {
     (void)x; struct stream* s = d; bool first = !s->constraints; s->constraints = true;
     if (!first && s->pw && (s->w != s->nw || s->h != s->nh)) {   /* a window was resized: offer the new size */
         s->nw = s->w; s->nh = s->h; s->negotiated = false;
-        uint8_t buffer[1024]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer)); const struct spa_pod* params[1] = {format_param(&b, s->w, s->h)};
-        p_pw_stream_update_params(s->pw, params, 1); note("stream %s: new size %dx%d", s->key, s->w, s->h);
+        uint8_t buffer[2048]; struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer)); const struct spa_pod* params[2]; int n = stream_formats(s, &b, params, s->w, s->h);
+        p_pw_stream_update_params(s->pw, params, (uint32_t)n); note("stream %s: new size %dx%d", s->key, s->w, s->h);
     }
 }
 static void cs_stopped(void* d, struct ext_image_copy_capture_session_v1* x) {
@@ -313,6 +486,7 @@ static void fr_ready(void* d, struct ext_image_copy_capture_frame_v1* f) {
     p_pw_stream_queue_buffer(s->pw, b);
     uint64_t now = now_ns(); s->due = now + 1000000000ull * (uint64_t)s->fps_den / (uint64_t)(s->fps_num > 0 ? s->fps_num : 30);
     if (++s->frames == 1 || s->frames % 300 == 0) note("stream %s: %llu frames", s->key, (unsigned long long)s->frames);
+    if (s->frames == 1) { s->t0_ns = now_ns(); s->t0_busy = system_busy_ms(); s->t0_self_us = self_cpu_us(); s->t0_frames = 1; }
 }
 static void fr_failed(void* d, struct ext_image_copy_capture_frame_v1* f, uint32_t reason) {
     struct stream* s = d; ext_image_copy_capture_frame_v1_destroy(f); s->frame = NULL;
@@ -323,6 +497,12 @@ static const struct ext_image_copy_capture_frame_v1_listener fr_listener = {fr_t
 
 static void stream_free(struct stream* s) {
     if (!s) return;
+    if (s->frames > s->t0_frames + 10) {
+        uint64_t n = s->frames - s->t0_frames, busy = system_busy_ms() - s->t0_busy, self = self_cpu_us() - s->t0_self_us;
+        double seconds = (double)(now_ns() - s->t0_ns) / 1e9;
+        note("stream %s: end frames=%llu fps=%.1f buffers=%s system_cpu_ms_per_frame=%.2f backend_cpu_ms_per_frame=%.3f", s->key, (unsigned long long)n,
+             seconds > 0 ? (double)n / seconds : 0.0, s->use_dmabuf ? "dmabuf" : "memfd", (double)busy / (double)n, (double)self / 1000.0 / (double)n);
+    }
     if (s->frame) { ext_image_copy_capture_frame_v1_destroy(s->frame); s->frame = NULL; }
     if (s->pw) { p_pw_stream_destroy(s->pw); s->pw = NULL; }   /* removes (frees) its buffers first */
     if (s->session) ext_image_copy_capture_session_v1_destroy(s->session);
@@ -357,6 +537,7 @@ static struct stream* stream_new(struct cast_session* c, const char* line) {
  * Aurora maps onto its first display; positions on another display go there by absolute (0,0) + relative motion. ---- */
 #define DEVICE_KEYBOARD 1u
 #define DEVICE_POINTER 2u
+#define DEVICE_TOUCHSCREEN 4u   /* desk3b */
 static void ev(struct input_event* e, unsigned type, unsigned code, int value) { memset(e, 0, sizeof(*e)); e->type = (uint16_t)type; e->code = (uint16_t)code; e->value = value; }
 static void rd_write(struct cast_session* c, const struct input_event* events, int n) {
     if (c->uinput < 0 || n <= 0) return;
@@ -368,11 +549,31 @@ static void rd_emit(struct cast_session* c, unsigned type, unsigned code, int va
     struct input_event e[2]; ev(&e[0], type, code, value); ev(&e[1], EV_SYN, SYN_REPORT, 0); rd_write(c, e, 2);
 }
 static bool rd_pressed(const struct cast_session* c, unsigned k) { return k <= KEY_MAX && (c->down[k / 8] & (1u << (k % 8))); }
+/* desk3b: the touchscreen (INPUT_PROP_DIRECT, protocol B over the whole desktop: Aurora maps a device named "Aurora remote
+ * desktop touch" onto the bounding box of its displays, aurora_touch.c), and the stop channel: Aurora's menu-bar indicator
+ * writes LED_MISC into a remote device's evdev node (aurora_remote.c), uinput hands it to us, the session ends. */
+static int rd_open_touch(struct cast_session* c) {
+    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { note("RemoteDesktop: /dev/uinput: %s", strerror(errno)); return -1; }
+    bool ok = !ioctl(fd, UI_SET_EVBIT, EV_KEY) && !ioctl(fd, UI_SET_EVBIT, EV_ABS) && !ioctl(fd, UI_SET_EVBIT, EV_SYN) && !ioctl(fd, UI_SET_EVBIT, EV_LED) &&
+              !ioctl(fd, UI_SET_LEDBIT, LED_MISC) && !ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH) && !ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+    static const struct { int code, max; } axes[] = {{ABS_X, 32767}, {ABS_Y, 32767}, {ABS_MT_SLOT, 9}, {ABS_MT_TRACKING_ID, 65535}, {ABS_MT_POSITION_X, 32767}, {ABS_MT_POSITION_Y, 32767}};
+    for (unsigned i = 0; ok && i < sizeof(axes) / sizeof(*axes); i++) { struct uinput_abs_setup a; memset(&a, 0, sizeof(a)); a.code = (uint16_t)axes[i].code; a.absinfo.maximum = axes[i].max; ok = !ioctl(fd, UI_ABS_SETUP, &a); }
+    struct uinput_setup s; memset(&s, 0, sizeof(s)); s.id.bustype = BUS_VIRTUAL; s.id.vendor = 0x4e58; s.id.product = 0x5254; s.id.version = 1;
+    snprintf(s.name, sizeof(s.name), "Aurora remote desktop touch");
+    ok = ok && !ioctl(fd, UI_DEV_SETUP, &s) && !ioctl(fd, UI_DEV_CREATE);
+    if (!ok) { note("RemoteDesktop: touch device setup failed: %s", strerror(errno)); close(fd); return -1; }
+    for (int i = 0; i < 10; i++) { c->slot_id[i] = -1; c->eis_touch[i] = -1; }
+    c->touches = 0; return fd;
+}
 static bool rd_open(struct cast_session* c) {
-    if (c->uinput >= 0) return true;
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+    if (c->uinput >= 0 || c->touch >= 0) return true;
+    if ((c->granted & DEVICE_TOUCHSCREEN) && (c->touch = rd_open_touch(c)) < 0) return false;
+    if (!(c->granted & (DEVICE_KEYBOARD | DEVICE_POINTER))) { note("RemoteDesktop %s: touch device ready", c->path); return true; }
+    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) { note("RemoteDesktop: /dev/uinput: %s", strerror(errno)); return false; }
-    bool ok = !ioctl(fd, UI_SET_EVBIT, EV_KEY) && !ioctl(fd, UI_SET_EVBIT, EV_REL) && !ioctl(fd, UI_SET_EVBIT, EV_ABS) && !ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    bool ok = !ioctl(fd, UI_SET_EVBIT, EV_KEY) && !ioctl(fd, UI_SET_EVBIT, EV_REL) && !ioctl(fd, UI_SET_EVBIT, EV_ABS) && !ioctl(fd, UI_SET_EVBIT, EV_SYN) &&
+              !ioctl(fd, UI_SET_EVBIT, EV_LED) && !ioctl(fd, UI_SET_LEDBIT, LED_MISC);
     for (int k = 1; ok && k < 0x100; k++) ok = !ioctl(fd, UI_SET_KEYBIT, k);
     for (int k = BTN_LEFT; ok && k <= BTN_TASK; k++) ok = !ioctl(fd, UI_SET_KEYBIT, k);
     static const int rel[4] = {REL_X, REL_Y, REL_WHEEL, REL_HWHEEL}; for (int i = 0; ok && i < 4; i++) ok = !ioctl(fd, UI_SET_RELBIT, rel[i]);
@@ -384,11 +585,51 @@ static bool rd_open(struct cast_session* c) {
     c->uinput = fd; c->rx = c->ry = c->wheel_x = c->wheel_y = 0; c->auto_shift = 0; memset(c->down, 0, sizeof(c->down));
     note("RemoteDesktop %s: input device ready (devices=%u)", c->path, (unsigned)c->granted); return true;
 }
-static void rd_close(struct cast_session* c) {   /* nothing stays pressed after the session */
+static void eis_end(struct cast_session* c);
+static void rd_close(struct cast_session* c) {   /* nothing stays pressed (or touched) after the session */
+    eis_end(c);
+    if (c->touch >= 0) {
+        struct input_event e[4]; int lifted = 0;
+        for (int i = 0; i < 10; i++) if (c->slot_id[i] >= 0) { ev(&e[0], EV_ABS, ABS_MT_SLOT, i); ev(&e[1], EV_ABS, ABS_MT_TRACKING_ID, -1); ev(&e[2], EV_SYN, SYN_REPORT, 0); if (write(c->touch, e, 3 * sizeof(*e)) < 0) {} lifted++; }
+        if (lifted) { ev(&e[0], EV_KEY, BTN_TOUCH, 0); ev(&e[1], EV_SYN, SYN_REPORT, 0); if (write(c->touch, e, 2 * sizeof(*e)) < 0) {} }
+        ioctl(c->touch, UI_DEV_DESTROY); close(c->touch); c->touch = -1;
+        note("RemoteDesktop %s: touch device removed (%d touches lifted)", c->path, lifted);
+    }
     if (c->uinput < 0) return;
     int released = 0; for (unsigned k = 1; k <= KEY_MAX; k++) if (rd_pressed(c, k)) { rd_emit(c, EV_KEY, k, 0); released++; }
     ioctl(c->uinput, UI_DEV_DESTROY); close(c->uinput); c->uinput = -1;
     note("RemoteDesktop %s: input device removed (%d keys released)", c->path, released);
+}
+/* desk3b: a keysym through Aurora's active keymap (the layout in use, e.g. German "z" on KEY_Y, "@" = AltGr+Q): the evdev key
+ * and the modifiers its level needs (1 Shift, 2 AltGr/Level3); false when no key of the active layout makes it. */
+#define RD_MOD_SHIFT 1u
+#define RD_MOD_LEVEL3 2u
+static bool rd_keymap_sym(uint32_t sym, unsigned* code, unsigned* mods) {
+    if (!xkb_map) return false;
+    xkb_layout_index_t layout = keymap_group < x_xkb_keymap_num_layouts(xkb_map) ? keymap_group : 0;
+    xkb_mod_index_t shift = x_xkb_keymap_mod_get_index(xkb_map, XKB_MOD_NAME_SHIFT), mod5 = x_xkb_keymap_mod_get_index(xkb_map, "Mod5"), lv3 = x_xkb_keymap_mod_get_index(xkb_map, "LevelThree");
+    xkb_mod_mask_t allowed = 0, level3_bits = 0;
+    if (shift != XKB_MOD_INVALID) allowed |= 1u << shift;
+    if (mod5 != XKB_MOD_INVALID) { allowed |= 1u << mod5; level3_bits |= 1u << mod5; }
+    if (lv3 != XKB_MOD_INVALID) { allowed |= 1u << lv3; level3_bits |= 1u << lv3; }
+    int best_cost = 99; xkb_keycode_t best_key = 0; xkb_mod_mask_t best_mask = 0;
+    for (xkb_keycode_t kc = x_xkb_keymap_min_keycode(xkb_map); kc <= x_xkb_keymap_max_keycode(xkb_map) && kc < 256 + 8; kc++) {
+        if (kc < 9) continue;
+        xkb_level_index_t levels = x_xkb_keymap_num_levels_for_key(xkb_map, kc, layout);
+        for (xkb_level_index_t level = 0; level < levels && level < 8; level++) {
+            const xkb_keysym_t* syms; int n = x_xkb_keymap_key_get_syms_by_level(xkb_map, kc, layout, level, &syms);
+            if (n != 1 || syms[0] != sym) continue;
+            xkb_mod_mask_t masks[16]; size_t m = x_xkb_keymap_key_get_mods_for_level(xkb_map, kc, layout, level, masks, 16);
+            for (size_t i = 0; i < m; i++) {
+                if (masks[i] & ~allowed) continue;
+                int cost = __builtin_popcount(masks[i]) * 2 + (kc - 8 > 88);   /* fewer modifiers, then the main block */
+                if (cost < best_cost) { best_cost = cost; best_key = kc; best_mask = masks[i]; }
+            }
+        }
+    }
+    if (!best_key) return false;
+    *code = best_key - 8; *mods = (shift != XKB_MOD_INVALID && (best_mask & (1u << shift)) ? RD_MOD_SHIFT : 0) | (best_mask & level3_bits ? RD_MOD_LEVEL3 : 0);
+    return true;
 }
 /* A keysym on the US layout: the key code (0: not on the keyboard) and whether Shift makes it. */
 static unsigned rd_keysym(int32_t sym, bool* shift) {
@@ -438,7 +679,7 @@ static void session_closed(struct cast_session* c, bool signal_closed) {
     note("session %s closed", c->path);
     dbus_connection_unregister_object_path(bus, c->path);
     pid_t picker = c->picker;
-    memset(c, 0, sizeof(*c)); c->pipe = -1; c->uinput = -1; c->picker = picker > 0 ? -picker : 0;   /* a negative pid: reap it silently */
+    memset(c, 0, sizeof(*c)); c->pipe = -1; c->uinput = -1; c->touch = -1; c->picker = picker > 0 ? -picker : 0;   /* a negative pid: reap it silently */
 }
 static DBusHandlerResult session_object(DBusConnection* conn, DBusMessage* m, void* data) {
     (void)conn; struct cast_session* c = data;
@@ -531,7 +772,8 @@ static void clean(char* out, size_t size, const char* in) {   /* one picker fiel
 static bool spawn_picker(struct cast_session* c) {
     static char items[16384]; size_t used = 0; items[0] = 0; int n = 0;
     bool sources = !c->remote || c->selected;   /* a remote desktop session shows the screen only after SelectSources */
-    const char* control = c->devices == DEVICE_KEYBOARD ? "your keyboard" : c->devices == DEVICE_POINTER ? "your pointer" : "your keyboard and pointer";
+    const char* control = c->devices == DEVICE_KEYBOARD ? "your keyboard" : c->devices == DEVICE_POINTER ? "your pointer" : c->devices == DEVICE_TOUCHSCREEN ? "the touchscreen" :
+                          (c->devices & DEVICE_TOUCHSCREEN) ? "your keyboard, pointer and touchscreen" : "your keyboard and pointer";
     if (!sources) { snprintf(items, sizeof(items), "input devices\tControl %s\n", control); used = strlen(items); n = 1; }
     for (int i = 0; sources && i < output_count && (c->types & SOURCE_MONITOR); i++) if (outputs[i].name[0]) {
         char name[64], desc[128]; clean(name, sizeof(name), outputs[i].name); clean(desc, sizeof(desc), outputs[i].description);
@@ -667,7 +909,7 @@ static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remo
         if (session_at(path)) return fail(m, "session exists");
         struct cast_session* c = NULL; for (int i = 0; i < MAX_SESSIONS && !c; i++) if (!sessions[i].used && sessions[i].picker == 0) c = &sessions[i];
         if (!c) { reply_empty(m, 2); note("CreateSession refused: %d sessions", MAX_SESSIONS); return DBUS_HANDLER_RESULT_HANDLED; }
-        memset(c, 0, sizeof(*c)); c->pipe = -1; c->uinput = -1; snprintf(c->path, sizeof(c->path), "%s", path); snprintf(c->app, sizeof(c->app), "%s", app);
+        memset(c, 0, sizeof(*c)); c->pipe = -1; c->uinput = -1; c->touch = -1; snprintf(c->path, sizeof(c->path), "%s", path); snprintf(c->app, sizeof(c->app), "%s", app);
         c->types = SOURCE_MONITOR; c->cursor = CURSOR_HIDDEN; c->remote = remote; c->devices = remote ? DEVICE_KEYBOARD | DEVICE_POINTER : 0;
         const char* sender = dbus_message_get_sender(m); snprintf(c->creator, sizeof(c->creator), "%s", sender ? sender : "");   /* only it may drive the session */
         if (!dbus_connection_register_object_path(bus, c->path, &session_vtable, c)) { reply_empty(m, 2); return DBUS_HANDLER_RESULT_HANDLED; }
@@ -689,8 +931,8 @@ static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remo
     }
     if (!strcmp(member, "SelectDevices")) {
         uint32_t types = DEVICE_KEYBOARD | DEVICE_POINTER; option_u32(&options, "types", &types);
-        if (!(types & (DEVICE_KEYBOARD | DEVICE_POINTER))) { reply_empty(m, 2); note("SelectDevices %s: types=%u not offered", c->path, (unsigned)types); return DBUS_HANDLER_RESULT_HANDLED; }   /* touchscreen only */
-        c->devices = types & (DEVICE_KEYBOARD | DEVICE_POINTER); read_restore(c, &options);
+        if (!(types & (DEVICE_KEYBOARD | DEVICE_POINTER | DEVICE_TOUCHSCREEN))) { reply_empty(m, 2); note("SelectDevices %s: types=%u not offered", c->path, (unsigned)types); return DBUS_HANDLER_RESULT_HANDLED; }
+        c->devices = types & (DEVICE_KEYBOARD | DEVICE_POINTER | DEVICE_TOUCHSCREEN); read_restore(c, &options);
         note("SelectDevices %s types=%u persist=%u restore=%s", c->path, (unsigned)c->devices, (unsigned)c->persist, c->restore[0] ? "yes" : "-");
         reply_empty(m, 0); return DBUS_HANDLER_RESULT_HANDLED;
     }
@@ -698,6 +940,7 @@ static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remo
     if (c->start_call || c->started || c->picker > 0) { reply_empty(m, 2); return DBUS_HANDLER_RESULT_HANDLED; }
     bool sources = !c->remote || c->selected;
     if (sources && !aurora_up()) { reply_empty(m, 2); return DBUS_HANDLER_RESULT_HANDLED; }
+    if (!sources && aurora_up()) wl_display_roundtrip(wl);   /* desk3b: an input-only session too (displays, keymap) */
     if (sources) wl_display_roundtrip(wl);   /* the current windows */
     c->start_call = dbus_message_ref(m);
     if (dbus_validate_path(handle, NULL) && dbus_connection_register_object_path(bus, handle, &request_vtable, c)) { snprintf(c->request, sizeof(c->request), "%s", handle); c->request_registered = true; }
@@ -716,18 +959,90 @@ static DBusHandlerResult done(DBusMessage* m) { DBusMessage* r = dbus_message_ne
 static bool take(DBusMessageIter* it, int type, void* out) { if (dbus_message_iter_get_arg_type(it) != type) return false; dbus_message_iter_get_basic(it, out); dbus_message_iter_next(it); return true; }
 static bool sane(double v) { return v == v && v > -100000.0 && v < 100000.0; }   /* not NaN, not absurd */
 static int64_t whole(double v) { return (int64_t)v; }   /* toward zero */
+/* desk3b: a window's desktop rectangle (Aurora's control socket "capture-windows", the identifier of its capture source) */
+static bool window_rect(const char* id, int* x, int* y, int* w, int* h) {
+    const char* run = getenv("XDG_RUNTIME_DIR"); if (!run || strlen(run) > 80) return false;
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return false;
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s/aurora-control", run);
+    struct timeval tv = {3, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    static char buf[32768]; size_t used = 0; bool found = false;
+    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, "capture-windows\n", 16) == 16) {
+        ssize_t r; while (used < sizeof(buf) - 1 && (r = read(s, buf + used, sizeof(buf) - 1 - used)) > 0) { used += (size_t)r; buf[used] = 0; if (strstr(buf, "\nOK") || !strncmp(buf, "OK", 2) || strstr(buf, "ERROR")) break; }
+    }
+    close(s); buf[used] = 0;
+    for (char* save = NULL, *line = strtok_r(buf, "\n", &save); line && !found; line = strtok_r(NULL, "\n", &save)) {
+        char wid[64]; int minimized = 1, ws = 0;
+        if (sscanf(line, "window id=%63s x=%d y=%d w=%d h=%d minimized=%d workspace=%d", wid, x, y, w, h, &minimized, &ws) == 7 && !strcmp(wid, id) && !minimized && *w > 0 && *h > 0) found = true;
+    }
+    return found;
+}
+static void desktop_box(int* x0, int* y0, int* x1, int* y1) {   /* the bounding box of the displays */
+    *x0 = *y0 = 0; *x1 = *y1 = 1;
+    for (int k = 0; k < output_count; k++) {
+        const struct output* o = &outputs[k]; if (o->w <= 0 || o->h <= 0) continue;
+        if (!k || o->x < *x0) *x0 = o->x; if (!k || o->y < *y0) *y0 = o->y;
+        if (!k || o->x + o->w > *x1) *x1 = o->x + o->w; if (!k || o->y + o->h > *y1) *y1 = o->y + o->h;
+    }
+}
+/* a point of a stream (screen: that display, window: that window) in desktop coordinates; false (why) if it has none */
+static bool stream_point(struct cast_session* c, uint32_t node, double dx, double dy, int64_t* x, int64_t* y, const char** why) {
+    struct stream* s = NULL; for (int k = 0; k < c->nstreams && !s; k++) if (c->streams[k]->node == node) s = c->streams[k];
+    if (!s) { *why = "not a stream of this session"; return false; }
+    int64_t px = whole(dx), py = whole(dy);
+    if (s->kind == SOURCE_MONITOR) {
+        struct output* o = NULL; for (int k = 0; k < output_count && !o; k++) if (!strcmp(outputs[k].name, s->key)) o = &outputs[k];
+        if (!o || o->w < 2 || o->h < 2) { *why = "the stream's display is gone"; return false; }
+        if (px < 0) px = 0; if (py < 0) py = 0; if (px >= o->w) px = o->w - 1; if (py >= o->h) py = o->h - 1;
+        *x = o->x + px; *y = o->y + py; return true;
+    }
+    int wx, wy, ww, wh;
+    if (!window_rect(s->key, &wx, &wy, &ww, &wh)) { *why = "the stream's window is gone or minimized"; return false; }
+    if (px < 0) px = 0; if (py < 0) py = 0; if (px >= ww) px = ww - 1; if (py >= wh) py = wh - 1;
+    *x = wx + px; *y = wy + py; return true;
+}
+/* the pointer to a desktop point: the console's absolute range covers the first display; elsewhere its corner + relative */
+static void rd_pointer_to(struct cast_session* c, int64_t x, int64_t y, bool sync) {
+    struct input_event e[8]; int n = 0;
+    struct output* first = output_count ? &outputs[0] : NULL;
+    if (!first || first->w < 2 || first->h < 2) return;
+    if (x >= first->x && y >= first->y && x < first->x + first->w && y < first->y + first->h) {
+        int64_t lx = x - first->x, ly = y - first->y;
+        ev(&e[n++], EV_ABS, ABS_X, (int)((lx * 32767 + first->w - 2) / (first->w - 1))); ev(&e[n++], EV_ABS, ABS_Y, (int)((ly * 32767 + first->h - 2) / (first->h - 1)));
+        if (sync) ev(&e[n++], EV_SYN, SYN_REPORT, 0);
+    } else {
+        ev(&e[n++], EV_ABS, ABS_X, 0); ev(&e[n++], EV_ABS, ABS_Y, 0); ev(&e[n++], EV_SYN, SYN_REPORT, 0);
+        ev(&e[n++], EV_REL, REL_X, (int)(x - first->x)); ev(&e[n++], EV_REL, REL_Y, (int)(y - first->y)); if (sync) ev(&e[n++], EV_SYN, SYN_REPORT, 0);
+    }
+    rd_write(c, e, n); c->rx = c->ry = 0;
+}
+/* touch: a desktop point to the device's 0..32767 over the desktop box; slot = the protocol's slot (0..9) */
+static void rd_touch(struct cast_session* c, int kind, unsigned slot, int64_t x, int64_t y, bool sync) {   /* kind: 0 down, 1 motion, 2 up */
+    if (c->touch < 0 || slot >= 10) return;
+    struct input_event e[8]; int n = 0; int x0, y0, x1, y1; desktop_box(&x0, &y0, &x1, &y1);
+    int64_t span_x = x1 - x0 - 1 > 0 ? x1 - x0 - 1 : 1, span_y = y1 - y0 - 1 > 0 ? y1 - y0 - 1 : 1;
+    int rx = (int)(((x - x0) * 32767 + span_x - 1) / span_x), ry = (int)(((y - y0) * 32767 + span_y - 1) / span_y);
+    if (rx < 0) rx = 0; if (rx > 32767) rx = 32767; if (ry < 0) ry = 0; if (ry > 32767) ry = 32767;
+    ev(&e[n++], EV_ABS, ABS_MT_SLOT, (int)slot);
+    if (kind == 0) { c->slot_id[slot] = c->next_tracking++ & 0xFFFF; ev(&e[n++], EV_ABS, ABS_MT_TRACKING_ID, c->slot_id[slot]); if (!c->touches++) ev(&e[n++], EV_KEY, BTN_TOUCH, 1); }
+    if (kind == 2) { c->slot_id[slot] = -1; ev(&e[n++], EV_ABS, ABS_MT_TRACKING_ID, -1); if (c->touches && !--c->touches) ev(&e[n++], EV_KEY, BTN_TOUCH, 0); }
+    else { ev(&e[n++], EV_ABS, ABS_MT_POSITION_X, rx); ev(&e[n++], EV_ABS, ABS_MT_POSITION_Y, ry); if (slot == 0) { ev(&e[n++], EV_ABS, ABS_X, rx); ev(&e[n++], EV_ABS, ABS_Y, ry); } }
+    if (sync) ev(&e[n++], EV_SYN, SYN_REPORT, 0);
+    if (write(c->touch, e, (size_t)n * sizeof(*e)) < 0) note("RemoteDesktop %s: touch write: %s", c->path, strerror(errno));
+}
+static DBusHandlerResult connect_to_eis(DBusMessage* m);
 DBusHandlerResult remote_call(DBusMessage* m, const char* member) {
     if (!strcmp(member, "CreateSession") || !strcmp(member, "SelectDevices") || !strcmp(member, "Start")) return cast_call(m, member, true);
-    if (!strcmp(member, "ConnectToEIS") || !strncmp(member, "NotifyTouch", 11)) return error_reply(m, "org.freedesktop.DBus.Error.NotSupported", "no EIS and no touchscreen on Aurora's remote desktop");
-    bool pointer = !strncmp(member, "NotifyPointer", 13), keyboard = !strncmp(member, "NotifyKeyboard", 14);
-    if (!pointer && !keyboard) return fail(m, "unknown RemoteDesktop method");
+    if (!strcmp(member, "ConnectToEIS")) return connect_to_eis(m);
+    bool pointer = !strncmp(member, "NotifyPointer", 13), keyboard = !strncmp(member, "NotifyKeyboard", 14), touch = !strncmp(member, "NotifyTouch", 11);
+    if (!pointer && !keyboard && !touch) return fail(m, "unknown RemoteDesktop method");
     DBusMessageIter it; const char* path = NULL;
     if (!dbus_message_iter_init(m, &it) || !take(&it, DBUS_TYPE_OBJECT_PATH, &path) || dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_ARRAY) return fail(m, "RemoteDesktop: (o a{sv} ...) expected");
     DBusMessageIter options = it; dbus_message_iter_next(&it);
     struct cast_session* c = session_at(path); const char* sender = dbus_message_get_sender(m);
-    if (!c || !c->remote || !c->started || c->uinput < 0) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "no started remote desktop session");
+    if (!c || !c->remote || !c->started || (touch ? c->touch < 0 : c->uinput < 0)) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "no started remote desktop session");
     if (!sender || strcmp(sender, c->creator)) { note("RemoteDesktop %s: %s from %s refused (not the session's portal)", c->path, member, sender ? sender : "-"); return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "not the session's portal"); }
-    if (!(c->granted & (pointer ? DEVICE_POINTER : DEVICE_KEYBOARD))) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "device not granted");
+    if (!(c->granted & (touch ? DEVICE_TOUCHSCREEN : pointer ? DEVICE_POINTER : DEVICE_KEYBOARD))) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "device not granted");
+    if (c->eis) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "the session sends its input through EIS");
     struct input_event e[6]; double dx, dy; dbus_uint32_t u, state; dbus_int32_t i;
     if (!strcmp(member, "NotifyPointerMotion")) {
         if (!take(&it, DBUS_TYPE_DOUBLE, &dx) || !take(&it, DBUS_TYPE_DOUBLE, &dy) || !sane(dx) || !sane(dy)) return fail(m, "NotifyPointerMotion: (o a{sv} d d)");
@@ -737,23 +1052,30 @@ DBusHandlerResult remote_call(DBusMessage* m, const char* member) {
         if (n) { ev(&e[n++], EV_SYN, SYN_REPORT, 0); rd_write(c, e, n); }
         return done(m);
     }
-    if (!strcmp(member, "NotifyPointerMotionAbsolute")) {
+    if (!strcmp(member, "NotifyPointerMotionAbsolute")) {   /* screen streams and (desk3b) window streams */
         if (!take(&it, DBUS_TYPE_UINT32, &u) || !take(&it, DBUS_TYPE_DOUBLE, &dx) || !take(&it, DBUS_TYPE_DOUBLE, &dy) || !sane(dx) || !sane(dy)) return fail(m, "NotifyPointerMotionAbsolute: (o a{sv} u d d)");
-        struct stream* s = NULL; for (int k = 0; k < c->nstreams && !s; k++) if (c->streams[k]->node == u) s = c->streams[k];
-        if (!s) return fail(m, "not a stream of this session");
-        if (s->kind != SOURCE_MONITOR) return error_reply(m, "org.freedesktop.DBus.Error.NotSupported", "absolute motion needs a screen stream");
-        struct output* o = NULL; for (int k = 0; k < output_count && !o; k++) if (!strcmp(outputs[k].name, s->key)) o = &outputs[k];
-        if (!o || o->w < 2 || o->h < 2 || !output_count) return fail(m, "the stream's display is gone");
-        int64_t x = whole(dx), y = whole(dy); if (x < 0) x = 0; if (y < 0) y = 0; if (x >= o->w) x = o->w - 1; if (y >= o->h) y = o->h - 1;
-        struct output* first = &outputs[0]; int n = 0;
-        if (o == first) {   /* the console's 0..32767, rounded up so that Aurora's scaling gives back x,y */
-            ev(&e[n++], EV_ABS, ABS_X, (int)((x * 32767 + o->w - 2) / (o->w - 1))); ev(&e[n++], EV_ABS, ABS_Y, (int)((y * 32767 + o->h - 2) / (o->h - 1))); ev(&e[n++], EV_SYN, SYN_REPORT, 0);
-        } else {            /* to the first display's corner, then relative to the place on this one */
-            ev(&e[n++], EV_ABS, ABS_X, 0); ev(&e[n++], EV_ABS, ABS_Y, 0); ev(&e[n++], EV_SYN, SYN_REPORT, 0);
-            ev(&e[n++], EV_REL, REL_X, (int)(o->x + x - first->x)); ev(&e[n++], EV_REL, REL_Y, (int)(o->y + y - first->y)); ev(&e[n++], EV_SYN, SYN_REPORT, 0);
-        }
-        rd_write(c, e, n); c->rx = c->ry = 0;
-        note("RemoteDesktop %s: pointer to %lld,%lld on %s", c->path, (long long)x, (long long)y, o->name);
+        int64_t x, y; const char* why = "";
+        if (!stream_point(c, u, dx, dy, &x, &y, &why)) return fail(m, why);
+        rd_pointer_to(c, x, y, true);
+        note("RemoteDesktop %s: pointer to %lld,%lld (desktop) from stream %u", c->path, (long long)x, (long long)y, (unsigned)u);
+        return done(m);
+    }
+    if (!strcmp(member, "NotifyTouchDown") || !strcmp(member, "NotifyTouchMotion")) {   /* (o a{sv} u stream, u slot, d x, d y) */
+        dbus_uint32_t slot;
+        if (!take(&it, DBUS_TYPE_UINT32, &u) || !take(&it, DBUS_TYPE_UINT32, &slot) || !take(&it, DBUS_TYPE_DOUBLE, &dx) || !take(&it, DBUS_TYPE_DOUBLE, &dy) || !sane(dx) || !sane(dy) || slot >= 10) {
+            note("RemoteDesktop %s: touch refused (bad arguments or slot)", c->path); return fail(m, "NotifyTouch: (o a{sv} u u d d), slot 0..9"); }
+        bool down = member[11] == 'D';
+        if (down ? c->slot_id[slot] >= 0 : c->slot_id[slot] < 0) { note("RemoteDesktop %s: touch refused (slot %u %s)", c->path, (unsigned)slot, down ? "down already" : "not down"); return fail(m, down ? "the slot is down already" : "the slot is not down"); }
+        int64_t x, y; const char* why = "";
+        if (!stream_point(c, u, dx, dy, &x, &y, &why)) return fail(m, why);
+        rd_touch(c, down ? 0 : 1, slot, x, y, true);
+        if (down) note("RemoteDesktop %s: touch %u down at %lld,%lld (desktop)", c->path, (unsigned)slot, (long long)x, (long long)y);
+        return done(m);
+    }
+    if (!strcmp(member, "NotifyTouchUp")) {
+        dbus_uint32_t slot;
+        if (!take(&it, DBUS_TYPE_UINT32, &slot) || slot >= 10 || c->slot_id[slot] < 0) { note("RemoteDesktop %s: touch refused (up of a slot that is not down)", c->path); return fail(m, "NotifyTouchUp: (o a{sv} u), a slot that is down"); }
+        rd_touch(c, 2, slot, 0, 0, true); note("RemoteDesktop %s: touch %u up", c->path, (unsigned)slot);
         return done(m);
     }
     if (!strcmp(member, "NotifyPointerButton")) {
@@ -781,17 +1103,28 @@ DBusHandlerResult remote_call(DBusMessage* m, const char* member) {
         rd_emit(c, EV_KEY, (unsigned)i, (int)state); note("RemoteDesktop %s: key %d %s", c->path, (int)i, state ? "pressed" : "released");
         return done(m);
     }
-    if (!strcmp(member, "NotifyKeyboardKeysym")) {
-        bool shift = false; unsigned code = 0;
-        if (!take(&it, DBUS_TYPE_INT32, &i) || !take(&it, DBUS_TYPE_UINT32, &state) || state > 1 || !(code = rd_keysym(i, &shift))) { note("RemoteDesktop %s: keysym refused", c->path); return fail(m, "NotifyKeyboardKeysym: (o a{sv} i u), a keysym of the US layout, state 0/1"); }
+    if (!strcmp(member, "NotifyKeyboardKeysym")) {   /* through the active keymap (desk3b), the US table when there is none */
+        bool shift = false; unsigned code = 0, mods = 0; bool active = false;
+        if (!take(&it, DBUS_TYPE_INT32, &i) || !take(&it, DBUS_TYPE_UINT32, &state) || state > 1) return fail(m, "NotifyKeyboardKeysym: (o a{sv} i u), state 0/1");
+        if (aurora_up() && (wl_display_roundtrip(wl), rd_keymap_sym((uint32_t)i, &code, &mods))) active = true;
+        else if ((code = rd_keysym(i, &shift))) mods = shift ? RD_MOD_SHIFT : 0;
+        if (!code) { note("RemoteDesktop %s: keysym 0x%x refused (no key of the active layout)", c->path, (unsigned)i); return fail(m, "NotifyKeyboardKeysym: a keysym no key of the active layout makes"); }
         if (state) {
-            if (shift && !rd_pressed(c, KEY_LEFTSHIFT) && !rd_pressed(c, KEY_RIGHTSHIFT)) { rd_emit(c, EV_KEY, KEY_LEFTSHIFT, 1); c->auto_shift = (int)code; }
+            unsigned add = 0;
+            if ((mods & RD_MOD_SHIFT) && !rd_pressed(c, KEY_LEFTSHIFT) && !rd_pressed(c, KEY_RIGHTSHIFT)) { rd_emit(c, EV_KEY, KEY_LEFTSHIFT, 1); add |= RD_MOD_SHIFT; }
+            if ((mods & RD_MOD_LEVEL3) && !rd_pressed(c, KEY_RIGHTALT)) { rd_emit(c, EV_KEY, KEY_RIGHTALT, 1); add |= RD_MOD_LEVEL3; }
             rd_emit(c, EV_KEY, code, 1);
+            if (add) { c->auto_shift = (int)code; c->auto_mods = add; }
         } else {
             rd_emit(c, EV_KEY, code, 0);
-            if (c->auto_shift == (int)code) { rd_emit(c, EV_KEY, KEY_LEFTSHIFT, 0); c->auto_shift = 0; }
+            if (c->auto_shift == (int)code) {
+                if (c->auto_mods & RD_MOD_LEVEL3) rd_emit(c, EV_KEY, KEY_RIGHTALT, 0);
+                if (c->auto_mods & RD_MOD_SHIFT) rd_emit(c, EV_KEY, KEY_LEFTSHIFT, 0);
+                c->auto_shift = 0; c->auto_mods = 0;
+            }
         }
-        note("RemoteDesktop %s: keysym 0x%x -> key %u%s %s", c->path, (unsigned)i, code, shift ? "+shift" : "", state ? "pressed" : "released");
+        note("RemoteDesktop %s: keysym 0x%x -> key %u%s%s %s (%s)", c->path, (unsigned)i, code, mods & RD_MOD_SHIFT ? "+shift" : "", mods & RD_MOD_LEVEL3 ? "+altgr" : "",
+             state ? "pressed" : "released", active ? "active keymap" : "US table");
         return done(m);
     }
     return fail(m, "unknown RemoteDesktop method");
@@ -821,8 +1154,200 @@ DBusHandlerResult screencast_properties(DBusMessage* m, const char* member) {
 }
 DBusHandlerResult remote_properties(DBusMessage* m, const char* member) {
     static const char* const keys[2] = {"version", "AvailableDeviceTypes"};
-    static const dbus_uint32_t values[2] = {2, DEVICE_KEYBOARD | DEVICE_POINTER};
+    static const dbus_uint32_t values[2] = {2, DEVICE_KEYBOARD | DEVICE_POINTER | DEVICE_TOUCHSCREEN};
     return properties(m, member, keys, values, 2);
+}
+
+/* ---- RemoteDesktop.ConnectToEIS (desk3b): an EIS server per session through libeis (libeis.so.1, media_install.py
+ * remotedesktop; loaded on first use). The client (libei, e.g. Input Leap, Deskflow, RustDesk) gets the socket's other end
+ * as the method's fd; it may only send (a receiver context is refused) and only the devices the user allowed: a
+ * relative pointer, an absolute pointer and a touchscreen whose regions are Aurora's displays (desktop coordinates), a
+ * keyboard with Aurora's active XKB keymap. Its events go into the session's uinput devices exactly as Notify* calls do,
+ * each libei frame one SYN_REPORT. Notify* calls are refused once a session has EIS (as xdg-desktop-portal does). ---- */
+#define EIS_FUNCS(X) X(eis_new) X(eis_setup_backend_fd) X(eis_backend_fd_add_client) X(eis_get_fd) X(eis_dispatch) X(eis_get_event) \
+    X(eis_event_unref) X(eis_event_get_type) X(eis_event_get_client) X(eis_event_get_seat) X(eis_event_get_device) X(eis_event_seat_has_capability) \
+    X(eis_client_is_sender) X(eis_client_get_name) X(eis_client_connect) X(eis_client_disconnect) X(eis_client_new_seat) \
+    X(eis_seat_configure_capability) X(eis_seat_add) X(eis_seat_unref) X(eis_seat_new_device) X(eis_device_configure_name) \
+    X(eis_device_configure_capability) X(eis_device_configure_type) X(eis_device_new_region) X(eis_region_set_size) X(eis_region_set_offset) \
+    X(eis_region_add) X(eis_region_unref) X(eis_device_new_keymap) X(eis_keymap_add) X(eis_keymap_unref) X(eis_device_add) X(eis_device_resume) \
+    X(eis_device_unref) X(eis_device_remove) X(eis_unref) \
+    X(eis_event_pointer_get_dx) X(eis_event_pointer_get_dy) X(eis_event_pointer_get_absolute_x) X(eis_event_pointer_get_absolute_y) \
+    X(eis_event_button_get_button) X(eis_event_button_get_is_press) X(eis_event_scroll_get_dx) X(eis_event_scroll_get_dy) \
+    X(eis_event_scroll_get_discrete_dy) X(eis_event_scroll_get_discrete_dx) X(eis_event_keyboard_get_key) X(eis_event_keyboard_get_key_is_press) \
+    X(eis_event_touch_get_id) X(eis_event_touch_get_x) X(eis_event_touch_get_y)
+#define EIS_DECLARE(name) static __typeof__(name)* e_##name;
+EIS_FUNCS(EIS_DECLARE)
+static bool eis_loaded, eis_failed;
+static bool eis_load(void) {
+    if (eis_loaded || eis_failed) return eis_loaded;
+    void* lib = dlopen("libeis.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { note("ConnectToEIS: libeis.so.1: %s", dlerror()); eis_failed = true; return false; }
+#define EIS_LOAD(name) if (!(e_##name = (__typeof__(name)*)dlsym(lib, #name))) { note("ConnectToEIS: libeis lacks %s", #name); eis_failed = true; return false; }
+    EIS_FUNCS(EIS_LOAD)
+    eis_loaded = true; return true;
+}
+static void eis_drop(struct eis_device** d) { if (*d) { e_eis_device_remove(*d); e_eis_device_unref(*d); *d = NULL; } }
+static void eis_end(struct cast_session* c) {
+    if (!c->eis) return;
+    eis_drop(&c->d_rel); eis_drop(&c->d_abs); eis_drop(&c->d_kbd); eis_drop(&c->d_touch);
+    e_eis_unref(c->eis); c->eis = NULL; note("RemoteDesktop %s: EIS server closed", c->path);
+}
+static void eis_regions(struct eis_device* d) {   /* one region per display, in desktop coordinates */
+    for (int k = 0; k < output_count; k++) {
+        const struct output* o = &outputs[k]; if (o->w <= 0 || o->h <= 0 || o->x < 0 || o->y < 0) continue;
+        struct eis_region* r = e_eis_device_new_region(d); if (!r) continue;
+        e_eis_region_set_offset(r, (uint32_t)o->x, (uint32_t)o->y); e_eis_region_set_size(r, (uint32_t)o->w, (uint32_t)o->h); e_eis_region_add(r); e_eis_region_unref(r);
+    }
+}
+static struct eis_device* eis_device(struct eis_seat* seat, const char* name, const enum eis_device_capability* caps, int ncaps, bool regions, bool keymap) {
+    struct eis_device* d = e_eis_seat_new_device(seat); if (!d) return NULL;
+    e_eis_device_configure_name(d, name); e_eis_device_configure_type(d, EIS_DEVICE_TYPE_VIRTUAL);
+    for (int i = 0; i < ncaps; i++) e_eis_device_configure_capability(d, caps[i]);
+    if (regions) eis_regions(d);
+    if (keymap && keymap_text && keymap_size) {   /* Aurora's active keymap, as its wl_keyboard gave it */
+        int fd = memfd_create("aurora-keymap", MFD_CLOEXEC);
+        if (fd >= 0 && write(fd, keymap_text, keymap_size) == (ssize_t)keymap_size) {
+            struct eis_keymap* km = e_eis_device_new_keymap(d, EIS_KEYMAP_TYPE_XKB, fd, keymap_size);
+            if (km) { e_eis_keymap_add(km); e_eis_keymap_unref(km); }
+        }
+        if (fd >= 0) close(fd);
+    }
+    e_eis_device_add(d); e_eis_device_resume(d);
+    return d;
+}
+static int eis_slot(struct cast_session* c, int32_t id, bool create) {
+    for (int i = 0; i < 10; i++) if (c->eis_touch[i] == id && c->slot_id[i] >= 0) return i;
+    if (!create) return -1;
+    for (int i = 0; i < 10; i++) if (c->slot_id[i] < 0) { c->eis_touch[i] = id; return i; }
+    return -1;
+}
+static void eis_process(struct cast_session* c) {
+    e_eis_dispatch(c->eis);
+    struct eis_event* e; struct input_event out[4];
+    while (c->eis && (e = e_eis_get_event(c->eis))) {
+        enum eis_event_type type = e_eis_event_get_type(e);
+        switch (type) {
+        case EIS_EVENT_CLIENT_CONNECT: {
+            struct eis_client* client = e_eis_event_get_client(e); const char* name = e_eis_client_get_name(client);
+            if (!e_eis_client_is_sender(client)) { note("RemoteDesktop %s: EIS client %s refused (a receiver)", c->path, name ? name : "-"); e_eis_client_disconnect(client); break; }
+            e_eis_client_connect(client);
+            struct eis_seat* seat = e_eis_client_new_seat(client, "aurora");
+            if (seat) {
+                if (c->granted & DEVICE_POINTER) { e_eis_seat_configure_capability(seat, EIS_DEVICE_CAP_POINTER); e_eis_seat_configure_capability(seat, EIS_DEVICE_CAP_POINTER_ABSOLUTE);
+                                                   e_eis_seat_configure_capability(seat, EIS_DEVICE_CAP_BUTTON); e_eis_seat_configure_capability(seat, EIS_DEVICE_CAP_SCROLL); }
+                if (c->granted & DEVICE_KEYBOARD) e_eis_seat_configure_capability(seat, EIS_DEVICE_CAP_KEYBOARD);
+                if (c->granted & DEVICE_TOUCHSCREEN) e_eis_seat_configure_capability(seat, EIS_DEVICE_CAP_TOUCH);
+                e_eis_seat_add(seat); e_eis_seat_unref(seat);
+            }
+            note("RemoteDesktop %s: EIS client %s connected (devices=%u)", c->path, name ? name : "-", (unsigned)c->granted);
+            break;
+        }
+        case EIS_EVENT_SEAT_BIND: {
+            struct eis_seat* seat = e_eis_event_get_seat(e);
+            static const enum eis_device_capability rel[] = {EIS_DEVICE_CAP_POINTER, EIS_DEVICE_CAP_BUTTON, EIS_DEVICE_CAP_SCROLL};
+            static const enum eis_device_capability abs_caps[] = {EIS_DEVICE_CAP_POINTER_ABSOLUTE, EIS_DEVICE_CAP_BUTTON, EIS_DEVICE_CAP_SCROLL};
+            static const enum eis_device_capability kbd[] = {EIS_DEVICE_CAP_KEYBOARD}, tch[] = {EIS_DEVICE_CAP_TOUCH};
+            bool want_rel = e_eis_event_seat_has_capability(e, EIS_DEVICE_CAP_POINTER), want_abs = e_eis_event_seat_has_capability(e, EIS_DEVICE_CAP_POINTER_ABSOLUTE);
+            bool want_kbd = e_eis_event_seat_has_capability(e, EIS_DEVICE_CAP_KEYBOARD), want_tch = e_eis_event_seat_has_capability(e, EIS_DEVICE_CAP_TOUCH);
+            if (want_rel && !c->d_rel && (c->granted & DEVICE_POINTER)) c->d_rel = eis_device(seat, "Aurora pointer", rel, 3, false, false);
+            if (!want_rel) eis_drop(&c->d_rel);
+            if (want_abs && !c->d_abs && (c->granted & DEVICE_POINTER)) c->d_abs = eis_device(seat, "Aurora absolute pointer", abs_caps, 3, true, false);
+            if (!want_abs) eis_drop(&c->d_abs);
+            if (want_kbd && !c->d_kbd && (c->granted & DEVICE_KEYBOARD)) { if (aurora_up()) wl_display_roundtrip(wl); c->d_kbd = eis_device(seat, "Aurora keyboard", kbd, 1, false, true); }
+            if (!want_kbd) eis_drop(&c->d_kbd);
+            if (want_tch && !c->d_touch && (c->granted & DEVICE_TOUCHSCREEN)) c->d_touch = eis_device(seat, "Aurora touchscreen", tch, 1, true, false);
+            if (!want_tch) eis_drop(&c->d_touch);
+            note("RemoteDesktop %s: EIS seat bound pointer=%d absolute=%d keyboard=%d touch=%d", c->path, c->d_rel != NULL, c->d_abs != NULL, c->d_kbd != NULL, c->d_touch != NULL);
+            break;
+        }
+        case EIS_EVENT_DEVICE_CLOSED: {
+            struct eis_device* d = e_eis_event_get_device(e);
+            if (d == c->d_rel) eis_drop(&c->d_rel); else if (d == c->d_abs) eis_drop(&c->d_abs); else if (d == c->d_kbd) eis_drop(&c->d_kbd); else if (d == c->d_touch) eis_drop(&c->d_touch);
+            break;
+        }
+        case EIS_EVENT_CLIENT_DISCONNECT:
+            eis_drop(&c->d_rel); eis_drop(&c->d_abs); eis_drop(&c->d_kbd); eis_drop(&c->d_touch);
+            note("RemoteDesktop %s: EIS client disconnected", c->path); break;
+        case EIS_EVENT_POINTER_MOTION: {
+            c->eis_rx += e_eis_event_pointer_get_dx(e); c->eis_ry += e_eis_event_pointer_get_dy(e);
+            int64_t x = whole(c->eis_rx), y = whole(c->eis_ry); c->eis_rx -= (double)x; c->eis_ry -= (double)y; int n = 0;
+            if (x && x > -100000 && x < 100000) ev(&out[n++], EV_REL, REL_X, (int)x);
+            if (y && y > -100000 && y < 100000) ev(&out[n++], EV_REL, REL_Y, (int)y);
+            if (n) { rd_write(c, out, n); c->eis_dirty_pointer = true; }
+            break;
+        }
+        case EIS_EVENT_POINTER_MOTION_ABSOLUTE: {
+            double x = e_eis_event_pointer_get_absolute_x(e), y = e_eis_event_pointer_get_absolute_y(e);
+            if (sane(x) && sane(y)) { rd_pointer_to(c, whole(x), whole(y), false); c->eis_dirty_pointer = true; }
+            break;
+        }
+        case EIS_EVENT_BUTTON_BUTTON: {
+            uint32_t b = e_eis_event_button_get_button(e);
+            if (b >= BTN_LEFT && b <= BTN_TASK) { ev(&out[0], EV_KEY, b, e_eis_event_button_get_is_press(e) ? 1 : 0); rd_write(c, out, 1); c->eis_dirty_pointer = true; }
+            break;
+        }
+        case EIS_EVENT_SCROLL_DELTA: {   /* pixels: 10 per wheel step, as NotifyPointerAxis */
+            double dy = e_eis_event_scroll_get_dy(e); if (!sane(dy)) break;
+            c->eis_wheel += dy / 10.0; int64_t steps = whole(c->eis_wheel); c->eis_wheel -= (double)steps;
+            if (steps) { ev(&out[0], EV_REL, REL_WHEEL, (int)-steps); rd_write(c, out, 1); c->eis_dirty_pointer = true; }
+            break;
+        }
+        case EIS_EVENT_SCROLL_DISCRETE: {   /* 120 per detent */
+            int32_t v = e_eis_event_scroll_get_discrete_dy(e), h = e_eis_event_scroll_get_discrete_dx(e); int n = 0;
+            if (v / 120) ev(&out[n++], EV_REL, REL_WHEEL, -(v / 120));
+            if (h / 120) ev(&out[n++], EV_REL, REL_HWHEEL, h / 120);
+            if (n) { rd_write(c, out, n); c->eis_dirty_pointer = true; }
+            break;
+        }
+        case EIS_EVENT_KEYBOARD_KEY: {
+            uint32_t key = e_eis_event_keyboard_get_key(e);
+            if (key >= 1 && key <= 0xFF) { ev(&out[0], EV_KEY, key, e_eis_event_keyboard_get_key_is_press(e) ? 1 : 0); rd_write(c, out, 1); c->eis_dirty_pointer = true; }
+            break;
+        }
+        case EIS_EVENT_TOUCH_DOWN: case EIS_EVENT_TOUCH_MOTION: case EIS_EVENT_TOUCH_UP: {
+            if (c->touch < 0) break;
+            int32_t id = (int32_t)e_eis_event_touch_get_id(e); int slot = eis_slot(c, id, type == EIS_EVENT_TOUCH_DOWN);
+            if (slot < 0 || (type == EIS_EVENT_TOUCH_DOWN && c->slot_id[slot] >= 0)) break;
+            double x = type == EIS_EVENT_TOUCH_UP ? 0 : e_eis_event_touch_get_x(e), y = type == EIS_EVENT_TOUCH_UP ? 0 : e_eis_event_touch_get_y(e);
+            if (!sane(x) || !sane(y)) break;
+            rd_touch(c, type == EIS_EVENT_TOUCH_DOWN ? 0 : type == EIS_EVENT_TOUCH_MOTION ? 1 : 2, (unsigned)slot, whole(x), whole(y), false);
+            c->eis_dirty_touch = true; break;
+        }
+        case EIS_EVENT_FRAME:
+            if (c->eis_dirty_pointer) { ev(&out[0], EV_SYN, SYN_REPORT, 0); rd_write(c, out, 1); c->eis_dirty_pointer = false; }
+            if (c->eis_dirty_touch && c->touch >= 0) { ev(&out[0], EV_SYN, SYN_REPORT, 0); if (write(c->touch, out, sizeof(out[0])) < 0) {} c->eis_dirty_touch = false; }
+            break;
+        default: break;
+        }
+        e_eis_event_unref(e);
+    }
+}
+static DBusHandlerResult connect_to_eis(DBusMessage* m) {   /* (o session_handle, s app_id, a{sv} options) -> (h fd) */
+    DBusMessageIter it; const char* path = NULL; const char* app = NULL;
+    if (!dbus_message_iter_init(m, &it) || !take(&it, DBUS_TYPE_OBJECT_PATH, &path) || !take(&it, DBUS_TYPE_STRING, &app) || dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_ARRAY)
+        return fail(m, "ConnectToEIS: (o s a{sv}) expected");
+    struct cast_session* c = session_at(path); const char* sender = dbus_message_get_sender(m);
+    if (!c || !c->remote || !c->started) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "no started remote desktop session");
+    if (!sender || strcmp(sender, c->creator)) { note("ConnectToEIS %s from %s refused (not the session's portal)", c->path, sender ? sender : "-"); return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "not the session's portal"); }
+    if (!eis_load()) return error_reply(m, "org.freedesktop.DBus.Error.NotSupported", "libeis is not installed (media_install.py remotedesktop)");
+    if (!c->eis) {
+        c->eis = e_eis_new(c);
+        if (!c->eis || e_eis_setup_backend_fd(c->eis)) { if (c->eis) e_eis_unref(c->eis); c->eis = NULL; return error_reply(m, "org.freedesktop.DBus.Error.Failed", "the EIS server could not start"); }
+        aurora_up(); if (wl) wl_display_roundtrip(wl);   /* the displays (regions) and the keymap */
+    }
+    int fd = e_eis_backend_fd_add_client(c->eis);
+    if (fd < 0) return error_reply(m, "org.freedesktop.DBus.Error.Failed", "no EIS client socket");
+    DBusMessage* r = dbus_message_new_method_return(m);
+    if (!r || !dbus_message_append_args(r, DBUS_TYPE_UNIX_FD, &fd, DBUS_TYPE_INVALID)) { if (r) dbus_message_unref(r); close(fd); return error_reply(m, "org.freedesktop.DBus.Error.Failed", "cannot pass the EIS socket"); }
+    dbus_connection_send(bus, r, NULL); dbus_message_unref(r); close(fd);
+    note("ConnectToEIS %s app=%s: EIS socket passed (devices=%u)", c->path, app && app[0] ? app : "-", (unsigned)c->granted);
+    return DBUS_HANDLER_RESULT_HANDLED;
+}
+/* Aurora's menu-bar indicator stops a remote session by writing LED_MISC into its device (aurora_remote.c) */
+static void rd_owner_read(struct cast_session* c, int fd) {
+    struct input_event e[16]; ssize_t n; bool stop = false;
+    while ((n = read(fd, e, sizeof(e))) > 0) for (ssize_t i = 0; i < n / (ssize_t)sizeof(*e); i++) if (e[i].type == EV_LED && e[i].code == LED_MISC && e[i].value) stop = true;
+    if (stop) { note("RemoteDesktop %s: stopped from Aurora's menu bar", c->path); session_closed(c, true); }
 }
 
 /* ---- the event loop ---- */
@@ -861,6 +1386,11 @@ int screencast_pollfds(struct pollfd* fds, int capacity) {
     if (wl && n < capacity) { wl_display_flush(wl); fds[n++] = (struct pollfd){wl_display_get_fd(wl), POLLIN, 0}; }
     if (pw_ready && n < capacity) fds[n++] = (struct pollfd){pw_loop_get_fd(pw_main), POLLIN, 0};
     for (int i = 0; i < MAX_SESSIONS && n < capacity; i++) if (sessions[i].used && sessions[i].pipe >= 0) fds[n++] = (struct pollfd){sessions[i].pipe, POLLIN, 0};
+    for (int i = 0; i < MAX_SESSIONS; i++) if (sessions[i].used) {   /* desk3b: EIS servers, the remote devices' stop channel */
+        if (sessions[i].eis && n < capacity) fds[n++] = (struct pollfd){e_eis_get_fd(sessions[i].eis), POLLIN, 0};
+        if (sessions[i].uinput >= 0 && n < capacity) fds[n++] = (struct pollfd){sessions[i].uinput, POLLIN, 0};
+        if (sessions[i].touch >= 0 && n < capacity) fds[n++] = (struct pollfd){sessions[i].touch, POLLIN, 0};
+    }
     return n;
 }
 void screencast_dispatch(const struct pollfd* fds, int n) {
@@ -869,6 +1399,12 @@ void screencast_dispatch(const struct pollfd* fds, int n) {
         if (wl && fds[i].fd == wl_display_get_fd(wl)) { if (wl_display_dispatch(wl) < 0) note("Aurora connection error %d", wl_display_get_error(wl)); continue; }
         if (pw_ready && fds[i].fd == pw_loop_get_fd(pw_main)) { pw_loop_iterate(pw_main, 0); continue; }
         for (int k = 0; k < MAX_SESSIONS; k++) if (sessions[k].used && sessions[k].pipe == fds[i].fd) picker_read(&sessions[k]);
+        for (int k = 0; k < MAX_SESSIONS; k++) {
+            struct cast_session* c = &sessions[k]; if (!c->used) continue;
+            if (c->eis && fds[i].fd == e_eis_get_fd(c->eis)) eis_process(c);
+            else if (c->uinput >= 0 && fds[i].fd == c->uinput) rd_owner_read(c, c->uinput);
+            else if (c->touch >= 0 && fds[i].fd == c->touch) rd_owner_read(c, c->touch);
+        }
     }
     if (wl) wl_display_dispatch_pending(wl);
     if (pw_ready) pw_loop_iterate(pw_main, 0);
@@ -892,5 +1428,5 @@ int screencast_timeout(int timeout) {
 }
 void screencast_init(DBusConnection* connection) {
     bus = connection;
-    for (int i = 0; i < MAX_SESSIONS; i++) { sessions[i].pipe = -1; sessions[i].uinput = -1; }
+    for (int i = 0; i < MAX_SESSIONS; i++) { sessions[i].pipe = -1; sessions[i].uinput = -1; sessions[i].touch = -1; }
 }

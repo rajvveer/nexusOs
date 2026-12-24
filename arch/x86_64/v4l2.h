@@ -62,4 +62,9 @@ void v4l2_frame_end(struct v4l2_cam* cam, struct v4l2_frame* frame, uint32_t byt
 void v4l2_frame_drop(struct v4l2_cam* cam);                         /* a frame was lost: the sequence moves on */
 void v4l2_poll(uint64_t now);                                       /* scheduler loop: drivers' periodic work */
 void vcam_init(void);                                               /* virtual camera (boot option vcam) */
+/* Camera privacy (desk3b), prctl(PR_NEXUS_CAMERA = 0x4E585302, op, ...): 0 -> refusals so far (anyone); 1 uid name: deny
+   the program file name for that user (opens EACCES, its open handles revoked); 2 uid name: allow again; 3 uid: forget
+   the user's rules (0xFFFFFFFF all); 4 buf size: the last refused {u32 uid; char program[64]}. 1-4: pid 1 or
+   CAP_SYS_ADMIN, else EPERM; at most 32 rules (ENOSPC). */
+int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c);
 #endif

@@ -4,10 +4,10 @@
  * below. A path is matched against the attached mount points (longest prefix, the latest mount on a point wins);
  * a handle carries its mount id. The root filesystem keeps its own code (vfs.c: FAT32 or ext4) untouched.
  *
- * Policy: mount(2) needs CAP_SYS_ADMIN, except two desktop cases a udisks/fusermount setup would allow the
- * active session user: a hot-plugged USB block device mounted nosuid,nodev at /media/<user>/<name> (the
- * directory is created by the kernel when missing, as udisks does, and removed at unmount), and FUSE mounts
- * with nosuid,nodev, user_id = the caller, on a directory the caller may write. Such mounts record their owner,
+ * Policy: mount(2) needs CAP_SYS_ADMIN, except FUSE mounts with nosuid,nodev, user_id = the caller, on a directory
+ * the caller may write (what fusermount allows). Removable media go through the root disk service nexus-diskd
+ * (desk3b); the old desktop-user rule (a hot-plugged USB block device nosuid,nodev at /media/<user>/<name>, the
+ * directory made and removed by the kernel) only with the boot option mount.allow_user_block=1. Such mounts record their owner,
  * who may unmount them. umount2 honours MNT_DETACH (lazy: unreachable at once, released when no file, cwd or
  * mapping uses it), MNT_FORCE (FUSE: the connection is aborted) and EBUSY otherwise. MS_REMOUNT switches
  * ro/rw and the per-mount flags, MS_BIND makes a directory visible elsewhere, MS_MOVE moves a mount,
@@ -791,6 +791,12 @@ static void reap_detached(void) {
     }
 }
 static bool user_may_mount_block(struct block_partition* part, const char* target, uint64_t flags, char* parent) {
+    /* desk3b: no more - the desktop user mounts removable media through the root disk service nexus-diskd (polkit
+     * "filesystem-mount"), so mount(2) of a block device needs CAP_SYS_ADMIN as on Linux. mount.allow_user_block=1
+     * (boot option) restores the old desktop-user rule for disks without the service. */
+    bool boot_option(const char* word);
+    static int allowed = -1; if (allowed < 0) allowed = boot_option("mount.allow_user_block=1") ? 1 : 0;
+    if (!allowed) return false;
     if (mount_current_uid() != DESKTOP_UID) return false;
     struct block_device* dev = part->dev;
     if (!dev->hotplug || !dev->kind || (strcmp(dev->kind, "USB") && strcmp(dev->kind, "UAS") && strcmp(dev->kind, "loop"))) return false;

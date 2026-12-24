@@ -238,6 +238,7 @@ def build():
         HERE / 'aurora_xwm.c', PROTOCOL_SDK / 'xwayland-shell-v1-protocol.c',   # rootless Xwayland window manager (xwm)
         HERE / 'aurora_screencopy.c', HERE / 'aurora_mediasession.c', HERE / 'aurora_primary.c', HERE / 'aurora_appvolume.c', HERE / 'aurora_datetime.c', HERE / 'aurora_autostart.c',   # screen capture, session bus + PipeWire, primary selection, per-app volume (desk3)
         HERE / 'aurora_crash.c',   # crash notices: restarted after a crash, an application crashed (stab3)
+        HERE / 'aurora_touch.c', HERE / 'aurora_remote.c',   # touchscreens: wl_touch, pointer emulation, gestures; the remote-control indicator (desk3b)
         *[ROOT / 'kernel' / (name + '.c') for name in ('macui', 'dock', 'menubar', 'spotlight')], SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-server.so.0.23.1',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libxkbcommon.so.0.0.0', '-o', OUT / 'desktop.elf')
@@ -270,6 +271,12 @@ def build():
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # idle-inhibit client (tests/test_aurora_idle.py)
         '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, HERE / 'idle_user.c', SDK / 'xdg-shell-protocol.c', *protocols,
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'idle_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # touch test client (tests/test_aurora_touch.py, desk3b)
+        '-I', SDK / 'usr/include', '-I', SDK, HERE / 'touch_user.c', SDK / 'xdg-shell-protocol.c',
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'touch_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # a window that grows after mapping (tests/test_aurora_window_refit.py, desk3b)
+        '-I', SDK / 'usr/include', '-I', SDK, HERE / 'grow_user.c', SDK / 'xdg-shell-protocol.c',
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'grow_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # drag-and-drop pair (tests/test_aurora_dnd.py)
         '-I', SDK / 'usr/include', '-I', SDK, HERE / 'dnd_user.c', SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'dnd_user.elf')
@@ -281,6 +288,9 @@ def build():
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # screen capture client (tests/test_aurora_capture.py)
         '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, HERE / 'capture_user.c', SDK / 'xdg-shell-protocol.c', *protocols,
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'capture_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # dma-buf capture client (tests/test_aurora_capture_dmabuf.py, desk3b)
+        '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, HERE / 'dmacap_user.c', *protocols,
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'dmacap_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # clipboard + drag and drop client (tests/test_aurora_wine_clipboard.py)
         '-I', SDK / 'usr/include', '-I', SDK, HERE / 'wdnd_user.c', SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'wdnd_user.elf')
@@ -302,6 +312,10 @@ def build():
                  HERE / 'nexus_netd.c', HERE / 'netcfg.c', '-o', OUT / 'nexus-netd.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # tests/test_x64_netd.py
                  HERE / 'netd_test_user.c', '-o', OUT / 'netd_test_user.elf')
+    for name, sources in (('nexus-diskd', ['nexus_diskd.c']), ('udisksctl', ['udisksctl_user.c', 'nexus_diskd_client.c']),   # desk3b: the root disk service,
+                          ('diskd_test_user', ['diskd_test_user.c', 'nexus_diskd_client.c'])):                              # its udisksctl and tests/test_x64_diskd.py
+        compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+                     *[HERE / source for source in sources], '-o', OUT / (name + '.elf'))
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # tests/test_x64_polkit.py
                  HERE / 'polkit_test_user.c', '-o', OUT / 'polkit_test_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIC', '-shared', '-Wall', '-Wextra', '-Werror',
@@ -312,10 +326,16 @@ def build():
     media = module('desktop_media_install', HERE / 'media_install.py').prepare_sdk()
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
-        '-I', SDK / 'usr/include', '-I', PROTOCOL_SDK, '-I', media / 'pipewire-0.3', '-I', media / 'spa-0.2',
+        '-I', SDK / 'usr/include', '-I', PROTOCOL_SDK, '-I', media / 'pipewire-0.3', '-I', media / 'spa-0.2', '-I', media / 'libei-1.0',   # desk3b: libeis.h (dlopen'ed)
         HERE / 'nexus_portal.c', HERE / 'nexus_screencast.c', *[PROTOCOL_SDK / (key + '-protocol.c') for key in ('ext-foreign-toplevel-list-v1', 'ext-image-capture-source-v1', 'ext-image-copy-capture-v1')],
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1',
         '-o', OUT / 'nexus_portal.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # RemoteDesktop/EIS test client (tests/test_aurora_remotedesktop2.py, desk3b)
+        '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include', '-I', media / 'libei-1.0',
+        HERE / 'eis_test_user.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / 'eis_test_user.elf')
+    for name, source in (('campriv_user', 'campriv_user.c'), ('fakemedia_user', 'fakemedia_user.c')):   # desk3b: camera privacy client (test_aurora_privacy.py), PipeWire stand-in (test_aurora_sessions.py)
+        compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+                     HERE / source, '-o', OUT / (name + '.elf'))
     for name in ('x11_session_user', 'x11_test_user', 'wine_fs_user', 'wine_runner_user'):   # Xwayland session launcher, X test client, Wine prefix FS check, Wine campaign runner
         compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
                      HERE / (name + '.c'), '-o', OUT / (name + '.elf'))

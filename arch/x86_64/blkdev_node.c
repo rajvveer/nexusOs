@@ -4,9 +4,9 @@
  * DEVICE_STORAGE | generation << 10 | slot, so a descriptor of a removed device never reaches a device that
  * reuses its slot (I/O on it fails with EIO, ioctls with ENODEV, close releases its reference). Slots appear
  * lazily (boot disks) or on block-layer "add" events (hot-plug, loop, device mapper) and retire on "remove".
- * Fixed slots: /dev/loop-control, /dev/mapper(/control), /dev/fuse, /dev/disk/by-*. Block nodes are root:disk 0660;
- * hot-plugged removable disks belong to the desktop user (uid 1000), as logind's uaccess gives the active
- * session its removable media. read/write/pread/pwrite go through block_part_read/write in 64 KiB pieces
+ * Fixed slots: /dev/loop-control, /dev/mapper(/control), /dev/fuse, /dev/disk/by-*. Block nodes are root:disk 0660,
+ * hot-plugged USB disks too: the session uses them through the root disk service nexus-diskd (desk3b).
+ * read/write/pread/pwrite go through block_part_read/write in 64 KiB pieces
  * (unaligned heads and tails read-modify-written), O_DIRECT requires logical-block alignment of the offset,
  * length and buffer, O_EXCL opens are exclusive against mounts and other exclusive opens (EBUSY).
  * Ioctls: BLKGETSIZE(64), BLKSSZGET, BLKPBSZGET, BLKBSZGET/SET, BLKIOMIN/OPT, BLKALIGNOFF, BLKROGET/SET, BLKRRPART,
@@ -307,8 +307,9 @@ int storage_readlink(unsigned device, char* target, unsigned capacity) {
 /* ---- permissions ---- */
 static bool capable_now(unsigned capability) { return credentials_capable(credentials_current(), NULL, capability); }
 bool credentials_in_group(struct credentials* credentials, uint32_t gid, bool real);
-/* USB drives (removable media or not) belong to the desktop session's user, as udisks/logind treat hot-plug drives. */
-static uint32_t owner_of(const struct block_device* dev) { return dev->hotplug && dev->kind && (!strcmp(dev->kind, "USB") || !strcmp(dev->kind, "UAS")) ? 1000 : 0; }
+/* Every block node is root:disk 0660, USB drives too (desk3b): the desktop session reaches removable media only through
+ * the root disk service nexus-diskd (mount, format, eject ... authorized by nexus-polkitd), as udisks does on Linux. */
+static uint32_t owner_of(const struct block_device* dev) { (void)dev; return 0; }
 static int block_access(const struct block_device* dev, uint64_t flags) {
     uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
     unsigned want = (flags & 3) == 0 ? 4 : (flags & 3) == 1 ? 2 : 6;
@@ -531,10 +532,10 @@ int storage_ioctl(unsigned device, uint64_t command, uint64_t argument, struct i
     case 0x1262: case 0x1264: return capable_now(21) ? 0 : -13;                                           /* BLKRASET, BLKFRASET */
     case 0x1267: { uint16_t v = (uint16_t)(dev->max_blocks * (dev->block_size / 512) > 0xFFFF ? 0xFFFF : dev->max_blocks * (dev->block_size / 512)); return put_value(argument, &v, 2); } /* BLKSECTGET */
     case 0x80081280: { uint64_t v = dev->generation; return put_value(argument, &v, 8); }               /* BLKGETDISKSEQ */
-    case 0x1261: if (!capable_now(21) && owner_of(dev) != credentials_kernel_id(credentials_current(), false, 3)) return -13;   /* BLKFLSBUF */
+    case 0x1261: if (!capable_now(21)) return -13;                                                           /* BLKFLSBUF */
         memory_file_writeback(true, 0, ~0ULL); return block_flush(dev) < 0 ? -5 : 0;
     case 0x125F:                                                                                          /* BLKRRPART */
-        if (!capable_now(21) && owner_of(dev) != credentials_kernel_id(credentials_current(), false, 3)) return -13;   /* or the USB drive's owner (desk3: Disk Utility's sfdisk) */
+        if (!capable_now(21)) return -13;   /* CAP_SYS_ADMIN, as Linux (desk3b: the USB owner rule is gone) */
         if (p->number) return -22;
         return block_rescan(dev);
     case 0x1269: return blkpg(n, argument);                                                               /* BLKPG */

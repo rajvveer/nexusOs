@@ -471,6 +471,8 @@ uint32_t seat_open_token(void);                /* stored in an input reader at o
 bool seat_revoked(uint32_t token);             /* the console user changed since (not for root/pid 1 readers) */
 int64_t seat_prctl(uint64_t operation, uint64_t value);   /* prctl(PR_NEXUS_SEAT, 0 get | 1 set, uid) */
 #define PR_NEXUS_SEAT 0x4E585301
+#define PR_NEXUS_CAMERA 0x4E585302                  /* camera privacy rules (v4l2.c v4l2_privacy_prctl) */
+int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c);
 void input_init(void);
 void input_irq(void);
 bool native_nic_init(void);

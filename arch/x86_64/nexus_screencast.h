@@ -10,7 +10,10 @@
  * persist_mode), ScreenCast.SelectSources on the same session, Start (the same picker asks "Allow Remote Control"),
  * NotifyPointerMotion/MotionAbsolute (screen streams)/Button/Axis/AxisDiscrete, NotifyKeyboardKeycode/Keysym (US
  * layout) - accepted only from the frontend connection that created the session - through one /dev/uinput device per
- * session (its pressed keys are released when the session ends). No touchscreen, no ConnectToEIS (NotSupported). */
+ * session (its pressed keys are released when the session ends). desk3b: touchscreen (NotifyTouchDown/Motion/Up, a
+ * direct-touch uinput device over the desktop), ConnectToEIS (libeis: pointer, absolute pointer, keyboard with Aurora's
+ * active keymap, touch), keysyms through the active keymap (Shift/AltGr as its levels need), absolute motion on window
+ * streams, and the stop channel of Aurora's menu-bar indicator for input sessions (LED_MISC written into the device). */
 #ifndef NEXUS_SCREENCAST_H
 #define NEXUS_SCREENCAST_H
 #include <dbus/dbus.h>
@@ -19,7 +22,7 @@
 #include <sys/types.h>
 
 #define I_CAST "org.freedesktop.impl.portal.ScreenCast"
-#define CAST_POLLFDS 12
+#define CAST_POLLFDS 40   /* desk3b: + EIS servers and remote devices */
 void screencast_init(DBusConnection* bus);
 DBusHandlerResult screencast_call(DBusMessage* m, const char* member);            /* a method of I_CAST */
 DBusHandlerResult screencast_properties(DBusMessage* m, const char* member);      /* Properties.Get/GetAll of I_CAST */

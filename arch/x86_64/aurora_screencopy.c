@@ -7,7 +7,14 @@
  * surface tree at its logical size (aurora_host_thumbnail at 1:1) after the window committed new content (also while it
  * is covered, minimized or on another workspace). A frame whose buffer is not a wl_shm XRGB8888/ARGB8888 buffer of the
  * session's size fails with buffer_constraints; a source that disappears (display unplugged, window closed) stops its
- * sessions; the menu-bar indicator stops every session. */
+ * sessions; the menu-bar indicator stops every session.
+ * desk3b: dma-buf targets - with the virtio-gpu render node (aurora_dmabuf.c), sessions also advertise dmabuf_device and
+ * XRGB8888/ARGB8888 with the LINEAR modifier, and a frame may attach a zwp_linux_dmabuf_v1 buffer: the copy goes into its
+ * mapping and the changed box is pushed to the GPU resource. And zwlr_screencopy_manager_v1 version 3 (wlr-screencopy) for
+ * older clients (grim, wf-recorder, OBS wlrobs): capture_output / capture_output_region frames with shm or dma-buf
+ * buffers, copy and copy_with_damage (waits for the display's next damage), the cursor overlaid on request; the same
+ * trust rule, indicator and stop button as the ext protocols (a client counts as capturing while it took a frame in the
+ * last two seconds). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -31,6 +38,7 @@
 #include "aurora_power.h"
 #include "aurora_lock.h"
 #include "aurora_control.h"
+#include "aurora_dmabuf.h"
 #include "../../kernel/menubar.h"
 #include "../../kernel/macui.h"
 
@@ -127,8 +135,9 @@ static bool trusted(const struct wl_client* client) {
     }
     return ok;
 }
+static struct wl_global* wlr_global;   /* desk3b: zwlr_screencopy_manager_v1 */
 bool aurora_screencopy_global_visible(const struct wl_client* client, const struct wl_global* global) {
-    if (!global || (global != list_global && global != output_source_global && global != toplevel_source_global && global != copy_global)) return true;
+    if (!global || (global != list_global && global != output_source_global && global != toplevel_source_global && global != copy_global && global != wlr_global)) return true;
     return trusted(client);
 }
 
@@ -282,6 +291,18 @@ static void send_constraints(struct session* s) {
     ext_image_copy_capture_session_v1_send_buffer_size(s->resource, (uint32_t)w, (uint32_t)h);
     ext_image_copy_capture_session_v1_send_shm_format(s->resource, WL_SHM_FORMAT_XRGB8888);
     ext_image_copy_capture_session_v1_send_shm_format(s->resource, WL_SHM_FORMAT_ARGB8888);
+    dev_t device;
+    if (aurora_dmabuf_device(&device)) {   /* desk3b: dma-buf targets on the render node, linear layout */
+        struct wl_array dev, mods; wl_array_init(&dev); wl_array_init(&mods);
+        dev_t* d = wl_array_add(&dev, sizeof(device)); uint64_t* m = wl_array_add(&mods, sizeof(uint64_t));
+        if (d && m) {
+            *d = device; *m = 0;   /* DRM_FORMAT_MOD_LINEAR */
+            ext_image_copy_capture_session_v1_send_dmabuf_device(s->resource, &dev);
+            ext_image_copy_capture_session_v1_send_dmabuf_format(s->resource, 0x34325258u, &mods);   /* XRGB8888 */
+            ext_image_copy_capture_session_v1_send_dmabuf_format(s->resource, 0x34325241u, &mods);   /* ARGB8888 */
+        }
+        wl_array_release(&dev); wl_array_release(&mods);
+    }
     ext_image_copy_capture_session_v1_send_done(s->resource);
     if (s->frame && s->frame->pending) frame_fail(s->frame, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS);
 }
@@ -293,12 +314,28 @@ static void session_stop(struct session* s) {
     printf("[64] AURORA CAPTURE STOPPED %s %s\n", s->kind == SOURCE_OUTPUT ? "output" : "window", s->kind == SOURCE_OUTPUT ? s->output : (s->t ? s->t->id : "-")); fflush(stdout);
 }
 /* Copy the source into the frame's buffer and complete it. */
+/* desk3b: a capture target - a wl_shm buffer or a dma-buf (aurora_dmabuf.c); false if it is neither of w x h */
+struct target { struct wl_shm_buffer* shm; struct wl_resource* dmabuf; uint8_t* data; int32_t stride; bool alpha; };
+static bool target_get(struct wl_resource* buffer, int w, int h, struct target* t) {
+    memset(t, 0, sizeof(*t));
+    struct wl_shm_buffer* shm = wl_shm_buffer_get(buffer);
+    if (shm) {
+        uint32_t format = wl_shm_buffer_get_format(shm);
+        if (wl_shm_buffer_get_width(shm) != w || wl_shm_buffer_get_height(shm) != h || (format != WL_SHM_FORMAT_XRGB8888 && format != WL_SHM_FORMAT_ARGB8888) ||
+            wl_shm_buffer_get_stride(shm) < w * 4) return false;
+        t->shm = shm; t->stride = wl_shm_buffer_get_stride(shm); t->alpha = format == WL_SHM_FORMAT_ARGB8888; return true;
+    }
+    int bw, bh, stride; uint32_t format; uint8_t* data = aurora_dmabuf_target(buffer, &bw, &bh, &stride, &format);
+    if (!data || bw != w || bh != h || stride < w * 4) return false;
+    t->dmabuf = buffer; t->data = data; t->stride = stride; t->alpha = format == WL_SHM_FORMAT_ARGB8888; return true;
+}
+static uint8_t* target_begin(struct target* t) { if (t->shm) { wl_shm_buffer_begin_access(t->shm); return wl_shm_buffer_get_data(t->shm); } return t->data; }
+static void target_end(struct target* t, int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (t->shm) wl_shm_buffer_end_access(t->shm); else aurora_dmabuf_flush(t->dmabuf, x, y, w, h);
+}
 static void frame_copy(struct session* s, struct frame* f) {
-    struct wl_shm_buffer* shm = wl_shm_buffer_get(f->buffer);
-    int w, h; bool sized = session_size(s, &w, &h);
-    if (!shm || !sized || w != s->w || h != s->h || wl_shm_buffer_get_width(shm) != w || wl_shm_buffer_get_height(shm) != h ||
-        (wl_shm_buffer_get_format(shm) != WL_SHM_FORMAT_XRGB8888 && wl_shm_buffer_get_format(shm) != WL_SHM_FORMAT_ARGB8888) ||
-        wl_shm_buffer_get_stride(shm) < w * 4) {
+    int w, h; bool sized = session_size(s, &w, &h); struct target target;
+    if (!sized || w != s->w || h != s->h || !target_get(f->buffer, w, h, &target)) {
         if (!sized) { session_stop(s); return; }
         send_constraints(s); if (f->pending) frame_fail(f, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS); return;
     }
@@ -318,20 +355,20 @@ static void frame_copy(struct session* s, struct frame* f) {
     for (int i = 0; i < f->damage.n && !copy.full; i++) rects_add(&copy, f->damage.r[i][0], f->damage.r[i][1], f->damage.r[i][2], f->damage.r[i][3], w, h);
     if (f->damage.full) copy.full = true;
     if (s->cursors && s->kind == SOURCE_OUTPUT) copy.full = true;   /* the pointer is painted into the copy: the whole frame is fresh */
-    int32_t stride = wl_shm_buffer_get_stride(shm); bool alpha = wl_shm_buffer_get_format(shm) == WL_SHM_FORMAT_ARGB8888;
-    wl_shm_buffer_begin_access(shm);
-    uint8_t* dst = wl_shm_buffer_get_data(shm);
-    int count = copy.full ? 1 : copy.n;
+    int32_t stride = target.stride; bool alpha = target.alpha;
+    uint8_t* dst = target_begin(&target);
+    int count = copy.full ? 1 : copy.n; int32_t bx0 = w, by0 = h, bx1 = 0, by1 = 0;   /* the box that changed (the dma-buf upload) */
     for (int i = 0; i < count; i++) {
         int32_t x = copy.full ? 0 : copy.r[i][0], y = copy.full ? 0 : copy.r[i][1], cw = copy.full ? w : copy.r[i][2], ch = copy.full ? h : copy.r[i][3];
+        if (x < bx0) bx0 = x; if (y < by0) by0 = y; if (x + cw > bx1) bx1 = x + cw; if (y + ch > by1) by1 = y + ch;
         for (int32_t row = y; row < y + ch; row++) {
             uint32_t* out = (uint32_t*)(dst + (size_t)row * (size_t)stride) + x; const uint32_t* in = src + (size_t)row * src_pitch + x;
             if (alpha) for (int32_t k = 0; k < cw; k++) out[k] = in[k] | 0xFF000000u;
             else memcpy(out, in, (size_t)cw * 4);
         }
     }
-    if (s->cursors && shown && stride == w * 4) aurora_host_cursor_paint(owner, (uint32_t*)dst, w, h, w);
-    wl_shm_buffer_end_access(shm);
+    if (s->cursors && shown && stride == w * 4) { aurora_host_cursor_paint(owner, (uint32_t*)dst, w, h, w); bx0 = by0 = 0; bx1 = w; by1 = h; }
+    target_end(&target, bx0, by0, bx1 - bx0, by1 - by0);
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     ext_image_copy_capture_frame_v1_send_transform(f->resource, WL_OUTPUT_TRANSFORM_NORMAL);
     if (s->damage.full || s->never) ext_image_copy_capture_frame_v1_send_damage(f->resource, 0, 0, w, h);
@@ -340,7 +377,7 @@ static void frame_copy(struct session* s, struct frame* f) {
     ext_image_copy_capture_frame_v1_send_ready(f->resource);
     wl_list_remove(&f->buffer_gone.link); f->buffer = NULL; f->pending = false;
     s->damage = (struct rects16){0}; s->never = false; s->frames++;
-    if (s->frames == 1 || s->frames % 300 == 0) { printf("[64] AURORA CAPTURE FRAME %s %s %dx%d frames=%llu\n", s->kind == SOURCE_OUTPUT ? "output" : "window", s->kind == SOURCE_OUTPUT ? s->output : s->t->id, w, h, (unsigned long long)s->frames); fflush(stdout); }
+    if (s->frames == 1 || s->frames % 300 == 0) { printf("[64] AURORA CAPTURE FRAME %s %s %dx%d frames=%llu buffer=%s\n", s->kind == SOURCE_OUTPUT ? "output" : "window", s->kind == SOURCE_OUTPUT ? s->output : s->t->id, w, h, (unsigned long long)s->frames, target.dmabuf ? "dmabuf" : "shm"); fflush(stdout); }
 }
 static void frame_buffer_gone(struct wl_listener* l, void* data) {
     (void)data; struct frame* f = wl_container_of(l, f, buffer_gone); wl_list_remove(&f->buffer_gone.link); f->buffer = NULL;
@@ -450,6 +487,183 @@ static void bind_copy(struct wl_client* c, void* data, uint32_t version, uint32_
     if (!r) { wl_client_post_no_memory(c); return; } wl_resource_set_implementation(r, &copy_interface, NULL, NULL);
 }
 
+/* ---- zwlr_screencopy_manager_v1 version 3 (desk3b): protocol glue as wayland-scanner emits it for
+ * wlr-screencopy-unstable-v1.xml, then the implementation on the output canvases. ---- */
+extern const struct wl_interface zwlr_screencopy_frame_v1_interface;
+static const struct wl_interface* wlr_types[] = {
+    NULL, NULL, NULL, NULL,
+    &zwlr_screencopy_frame_v1_interface, NULL, &wl_output_interface,                       /* capture_output */
+    &zwlr_screencopy_frame_v1_interface, NULL, &wl_output_interface, NULL, NULL, NULL, NULL,   /* capture_output_region */
+    &wl_buffer_interface,                                                                   /* copy, copy_with_damage */
+};
+static const struct wl_message wlr_manager_requests[] = {{"capture_output", "nio", wlr_types + 4}, {"capture_output_region", "nioiiii", wlr_types + 7}, {"destroy", "", wlr_types + 0}};
+const struct wl_interface zwlr_screencopy_manager_v1_interface = {"zwlr_screencopy_manager_v1", 3, 3, wlr_manager_requests, 0, NULL};
+static const struct wl_message wlr_frame_requests[] = {{"copy", "o", wlr_types + 14}, {"destroy", "", wlr_types + 0}, {"copy_with_damage", "2o", wlr_types + 14}};
+static const struct wl_message wlr_frame_events[] = {{"buffer", "uuuu", wlr_types + 0}, {"flags", "u", wlr_types + 0}, {"ready", "uuu", wlr_types + 0}, {"failed", "", wlr_types + 0},
+                                                     {"damage", "2uuuu", wlr_types + 0}, {"linux_dmabuf", "3uuu", wlr_types + 0}, {"buffer_done", "3", wlr_types + 0}};
+const struct wl_interface zwlr_screencopy_frame_v1_interface = {"zwlr_screencopy_frame_v1", 3, 3, wlr_frame_requests, 7, wlr_frame_events};
+struct wlr_manager_interface {
+    void (*capture_output)(struct wl_client*, struct wl_resource*, uint32_t, int32_t, struct wl_resource*);
+    void (*capture_output_region)(struct wl_client*, struct wl_resource*, uint32_t, int32_t, struct wl_resource*, int32_t, int32_t, int32_t, int32_t);
+    void (*destroy)(struct wl_client*, struct wl_resource*);
+};
+struct wlr_frame_interface {
+    void (*copy)(struct wl_client*, struct wl_resource*, struct wl_resource*);
+    void (*destroy)(struct wl_client*, struct wl_resource*);
+    void (*copy_with_damage)(struct wl_client*, struct wl_resource*, struct wl_resource*);
+};
+enum { WLR_EVENT_BUFFER, WLR_EVENT_FLAGS, WLR_EVENT_READY, WLR_EVENT_FAILED, WLR_EVENT_DAMAGE, WLR_EVENT_LINUX_DMABUF, WLR_EVENT_BUFFER_DONE };
+enum { WLR_ERROR_ALREADY_USED, WLR_ERROR_INVALID_BUFFER };
+
+/* one per client: its capture is "on" while it took a frame within WLR_ACTIVE_MS (for the indicator), its damage per
+ * display accumulates between its copy_with_damage frames */
+#define WLR_ACTIVE_MS 2000
+#define WLR_CLIENTS 16
+struct wlr_client { struct wl_client* client; uint64_t first_ms, last_ms; bool stopped; struct wl_listener gone; char output[32]; struct rects16 damage; bool fresh; };
+static struct wlr_client wlr_clients[WLR_CLIENTS];
+struct wlr_frame {
+    struct wl_resource* resource; struct wlr_client* owner; char output[32]; int32_t x, y, w, h;   /* region in canvas pixels */
+    bool cursor, used, waiting, with_damage; struct wl_resource* buffer; struct wl_listener buffer_gone; struct wl_list link;
+};
+static struct wl_list wlr_waiting;   /* frames waiting for damage */
+static struct wl_event_source* wlr_timer;
+static bool wlr_capturing(uint64_t now) {
+    for (int i = 0; i < WLR_CLIENTS; i++) { struct wlr_client* c = &wlr_clients[i];
+        if (c->client && !c->stopped && now - c->last_ms < WLR_ACTIVE_MS && c->last_ms - c->first_ms >= INDICATOR_MS) return true; }
+    return false;
+}
+static void wlr_client_gone(struct wl_listener* l, void* data) { (void)data; struct wlr_client* c = wl_container_of(l, c, gone); wl_list_remove(&c->gone.link); memset(c, 0, sizeof(*c)); indicator_check(); }
+static struct wlr_client* wlr_client_of(struct wl_client* client) {
+    struct wlr_client* free_slot = NULL;
+    for (int i = 0; i < WLR_CLIENTS; i++) { if (wlr_clients[i].client == client) return &wlr_clients[i]; if (!wlr_clients[i].client && !free_slot) free_slot = &wlr_clients[i]; }
+    if (!free_slot) return NULL;
+    free_slot->client = client; free_slot->fresh = true; free_slot->gone.notify = wlr_client_gone; wl_client_add_destroy_listener(client, &free_slot->gone);
+    return free_slot;
+}
+static int wlr_tick(void* data) {   /* the indicator goes when a client stopped taking frames */
+    (void)data; indicator_check();
+    if (wlr_capturing(now_ms()) || indicator_shown) wl_event_source_timer_update(wlr_timer, 500);
+    return 0;
+}
+static void wlr_unwait(struct wlr_frame* f) { if (f->waiting) { wl_list_remove(&f->link); f->waiting = false; } }
+static void wlr_frame_fail(struct wlr_frame* f) {
+    wlr_unwait(f); if (f->buffer) { wl_list_remove(&f->buffer_gone.link); f->buffer = NULL; }
+    wl_resource_post_event(f->resource, WLR_EVENT_FAILED);
+}
+static struct aurora_output* wlr_output(const char* name, struct aurora_output** owner) {
+    for (int i = 0; i < AURORA_OUTPUTS; i++) {
+        struct aurora_output* o = aurora_output_slot(i);
+        if (!o || !o->enabled || strcmp(o->name, name)) continue;
+        struct aurora_output* c = o->mirror >= 0 ? aurora_output_slot(o->mirror) : o;
+        if (!c || !c->canvas || c->mode_w <= 0 || c->mode_h <= 0) return NULL;
+        if (owner) *owner = c; return o;
+    }
+    return NULL;
+}
+static void wlr_do_copy(struct wlr_frame* f) {
+    struct aurora_output* owner = NULL; struct aurora_output* shown = wlr_output(f->output, &owner);
+    struct target t;
+    if (!shown || f->x + f->w > owner->mode_w || f->y + f->h > owner->mode_h || !target_get(f->buffer, f->w, f->h, &t) || f->owner->stopped || !aurora_session_client_visible(wl_resource_get_client(f->resource))) {
+        wlr_frame_fail(f); return; }
+    uint8_t* dst = target_begin(&t);
+    for (int32_t row = 0; row < f->h; row++) {
+        uint32_t* out = (uint32_t*)(dst + (size_t)row * (size_t)t.stride); const uint32_t* in = owner->canvas + (size_t)(f->y + row) * (size_t)owner->mode_w + f->x;
+        if (t.alpha) for (int32_t k = 0; k < f->w; k++) out[k] = in[k] | 0xFF000000u; else memcpy(out, in, (size_t)f->w * 4);
+    }
+    if (f->cursor && !f->x && !f->y && f->w == owner->mode_w && f->h == owner->mode_h && t.stride == f->w * 4) aurora_host_cursor_paint(owner, (uint32_t*)dst, f->w, f->h, f->w);
+    target_end(&t, 0, 0, f->w, f->h);
+    wl_resource_post_event(f->resource, WLR_EVENT_FLAGS, 0u);
+    if (f->with_damage && wl_resource_get_version(f->resource) >= 2) {
+        struct wlr_client* c = f->owner;
+        if (c->fresh || c->damage.full || strcmp(c->output, f->output)) wl_resource_post_event(f->resource, WLR_EVENT_DAMAGE, 0u, 0u, (uint32_t)f->w, (uint32_t)f->h);
+        else for (int i = 0; i < c->damage.n; i++) {   /* the client's region: canvas damage moved into frame coordinates */
+            int32_t x0 = c->damage.r[i][0] - f->x, y0 = c->damage.r[i][1] - f->y, x1 = x0 + c->damage.r[i][2], y1 = y0 + c->damage.r[i][3];
+            if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > f->w) x1 = f->w; if (y1 > f->h) y1 = f->h;
+            if (x1 > x0 && y1 > y0) wl_resource_post_event(f->resource, WLR_EVENT_DAMAGE, (uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0));
+        }
+        c->damage = (struct rects16){0}; c->fresh = false; snprintf(c->output, sizeof(c->output), "%s", f->output);
+    }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    wl_resource_post_event(f->resource, WLR_EVENT_READY, (uint32_t)((uint64_t)ts.tv_sec >> 32), (uint32_t)ts.tv_sec, (uint32_t)ts.tv_nsec);
+    wl_list_remove(&f->buffer_gone.link); f->buffer = NULL;
+    uint64_t now = now_ms(); struct wlr_client* c = f->owner;
+    if (!c->first_ms || now - c->last_ms >= WLR_ACTIVE_MS) c->first_ms = now;
+    c->last_ms = now; static unsigned counted; if (++counted <= 2 || counted % 300 == 0) { printf("[64] AURORA WLR SCREENCOPY FRAME %s %dx%d buffer=%s frames=%u\n", f->output, f->w, f->h, t.dmabuf ? "dmabuf" : "shm", counted); fflush(stdout); }
+    if (wlr_timer) wl_event_source_timer_update(wlr_timer, INDICATOR_MS + 50);
+}
+static void wlr_buffer_gone(struct wl_listener* l, void* data) { (void)data; struct wlr_frame* f = wl_container_of(l, f, buffer_gone); wl_list_remove(&f->buffer_gone.link); f->buffer = NULL; wlr_frame_fail(f); }
+static void wlr_copy_common(struct wl_resource* r, struct wl_resource* buffer, bool with_damage) {
+    struct wlr_frame* f = wl_resource_get_user_data(r);
+    if (f->used) { wl_resource_post_error(r, WLR_ERROR_ALREADY_USED, "frame already used"); return; }
+    struct target t;
+    if (!buffer || !target_get(buffer, f->w, f->h, &t)) { wl_resource_post_error(r, WLR_ERROR_INVALID_BUFFER, "the buffer is not %dx%d XRGB/ARGB8888 shm or dma-buf", f->w, f->h); return; }
+    f->used = true; f->with_damage = with_damage; f->buffer = buffer; f->buffer_gone.notify = wlr_buffer_gone; wl_resource_add_destroy_listener(buffer, &f->buffer_gone);
+    struct wlr_client* c = f->owner;
+    if (with_damage && !c->fresh && !strcmp(c->output, f->output) && !c->damage.full && !c->damage.n) { wl_list_insert(&wlr_waiting, &f->link); f->waiting = true; return; }   /* the next damage */
+    wlr_do_copy(f);
+}
+static void wlr_copy(struct wl_client* client, struct wl_resource* r, struct wl_resource* buffer) { (void)client; wlr_copy_common(r, buffer, false); }
+static void wlr_copy_with_damage(struct wl_client* client, struct wl_resource* r, struct wl_resource* buffer) { (void)client; wlr_copy_common(r, buffer, true); }
+static void wlr_frame_destroy_request(struct wl_client* client, struct wl_resource* r) { (void)client; wl_resource_destroy(r); }
+static const struct wlr_frame_interface wlr_frame_implementation = {wlr_copy, wlr_frame_destroy_request, wlr_copy_with_damage};
+static void wlr_frame_gone(struct wl_resource* r) {
+    struct wlr_frame* f = wl_resource_get_user_data(r); wlr_unwait(f);
+    if (f->buffer) wl_list_remove(&f->buffer_gone.link);
+    free(f);
+}
+static void wlr_capture(struct wl_client* client, struct wl_resource* manager, uint32_t id, int32_t cursor, struct wl_resource* output, bool region, int32_t rx, int32_t ry, int32_t rw, int32_t rh) {
+    struct wl_resource* r = wl_resource_create(client, &zwlr_screencopy_frame_v1_interface, wl_resource_get_version(manager), id);
+    struct wlr_frame* f = r ? calloc(1, sizeof(*f)) : NULL;
+    if (!f) { if (r) wl_resource_destroy(r); wl_client_post_no_memory(client); return; }
+    f->resource = r; f->cursor = cursor != 0; wl_resource_set_implementation(r, &wlr_frame_implementation, f, wlr_frame_gone);
+    f->owner = wlr_client_of(client);
+    int32_t ox, oy, ow, oh; char name[128] = "", description[128];
+    struct aurora_output* owner = NULL; struct aurora_output* shown = NULL;
+    if (f->owner && output && aurora_host_output_info(output, &ox, &oy, &ow, &oh, name, description, sizeof(name))) { snprintf(f->output, sizeof(f->output), "%s", name); shown = wlr_output(f->output, &owner); }
+    if (!f->owner || !shown || f->owner->stopped) { wl_resource_post_event(r, WLR_EVENT_FAILED); return; }
+    f->x = 0; f->y = 0; f->w = owner->mode_w; f->h = owner->mode_h;
+    if (region) {   /* output-local logical coordinates -> canvas pixels, clipped */
+        if (rw <= 0 || rh <= 0) { wl_resource_post_event(r, WLR_EVENT_FAILED); return; }
+        int64_t x0 = aurora_output_phys(rx < 0 ? 0 : rx, shown->scale120, shown->w, owner->mode_w), y0 = aurora_output_phys(ry < 0 ? 0 : ry, shown->scale120, shown->h, owner->mode_h);
+        int64_t x1 = aurora_output_phys((int64_t)rx + rw, shown->scale120, shown->w, owner->mode_w), y1 = aurora_output_phys((int64_t)ry + rh, shown->scale120, shown->h, owner->mode_h);
+        if (x1 > owner->mode_w) x1 = owner->mode_w; if (y1 > owner->mode_h) y1 = owner->mode_h;
+        if (x1 <= x0 || y1 <= y0) { wl_resource_post_event(r, WLR_EVENT_FAILED); return; }
+        f->x = (int32_t)x0; f->y = (int32_t)y0; f->w = (int32_t)(x1 - x0); f->h = (int32_t)(y1 - y0);
+    }
+    wl_resource_post_event(r, WLR_EVENT_BUFFER, (uint32_t)WL_SHM_FORMAT_XRGB8888, (uint32_t)f->w, (uint32_t)f->h, (uint32_t)f->w * 4u);
+    dev_t device;
+    if (wl_resource_get_version(r) >= 3) {
+        if (aurora_dmabuf_device(&device)) wl_resource_post_event(r, WLR_EVENT_LINUX_DMABUF, 0x34325258u, (uint32_t)f->w, (uint32_t)f->h);   /* XRGB8888 */
+        wl_resource_post_event(r, WLR_EVENT_BUFFER_DONE);
+    }
+    indicator_arm();
+}
+static void wlr_capture_output(struct wl_client* c, struct wl_resource* r, uint32_t id, int32_t cursor, struct wl_resource* output) { wlr_capture(c, r, id, cursor, output, false, 0, 0, 0, 0); }
+static void wlr_capture_region(struct wl_client* c, struct wl_resource* r, uint32_t id, int32_t cursor, struct wl_resource* output, int32_t x, int32_t y, int32_t w, int32_t h) { wlr_capture(c, r, id, cursor, output, true, x, y, w, h); }
+static void wlr_manager_destroy(struct wl_client* c, struct wl_resource* r) { (void)c; wl_resource_destroy(r); }
+static const struct wlr_manager_interface wlr_manager_implementation = {wlr_capture_output, wlr_capture_region, wlr_manager_destroy};
+static void bind_wlr(struct wl_client* c, void* data, uint32_t version, uint32_t id) {
+    (void)data; struct wl_resource* r = wl_resource_create(c, &zwlr_screencopy_manager_v1_interface, (int)version, id);
+    if (!r) { wl_client_post_no_memory(c); return; } wl_resource_set_implementation(r, &wlr_manager_implementation, NULL, NULL);
+}
+static void wlr_presented(struct aurora_output* o, const int32_t (*rects)[4], int n, bool scene) {
+    for (int i = 0; i < WLR_CLIENTS; i++) {   /* every capturing client's damage of this display */
+        struct wlr_client* c = &wlr_clients[i]; if (!c->client || !c->output[0]) continue;
+        struct aurora_output* owner = NULL; if (!wlr_output(c->output, &owner) || owner != o || !scene) continue;
+        for (int k = 0; k < n; k++) rects_add(&c->damage, rects[k][0], rects[k][1], rects[k][2], rects[k][3], owner->mode_w, owner->mode_h);
+    }
+    struct wlr_frame *f, *next;
+    wl_list_for_each_safe(f, next, &wlr_waiting, link) {
+        struct aurora_output* owner = NULL; if (!wlr_output(f->output, &owner)) { wlr_frame_fail(f); continue; }
+        if (owner != o || (!f->owner->damage.full && !f->owner->damage.n)) continue;
+        wlr_unwait(f); wlr_do_copy(f);
+    }
+}
+static void wlr_stop_all(void) {
+    for (int i = 0; i < WLR_CLIENTS; i++) if (wlr_clients[i].client) wlr_clients[i].stopped = true;
+    struct wlr_frame *f, *next; wl_list_for_each_safe(f, next, &wlr_waiting, link) wlr_frame_fail(f);
+}
+
 /* ---- desktop.c hooks ---- */
 static void cursor_positions(void) {
     int px, py; aurora_host_pointer(&px, &py);
@@ -473,9 +687,11 @@ static void cursor_positions(void) {
         if (in && (lx != s->cursor_x || ly != s->cursor_y)) { s->cursor_x = (int)lx; s->cursor_y = (int)ly; ext_image_copy_capture_cursor_session_v1_send_position(s->cursor_resource, s->cursor_x, s->cursor_y); }
     }
 }
+static bool wlr_capturing(uint64_t now);
 static void indicator_check(void) {
     bool on = false; uint64_t now = now_ms(); struct session* s;
     wl_list_for_each(s, &sessions, link) if (!s->stopped && !s->cursor_session && now - s->created_ms >= INDICATOR_MS) on = true;
+    if (wlr_capturing(now)) on = true;
     if (on != indicator_shown) { indicator_shown = on; printf("[64] AURORA SCREEN SHARING %s\n", on ? "on" : "off"); fflush(stdout); aurora_shell_redraw(false); }
 }
 /* The indicator appears INDICATOR_MS after a session started, even when nothing is painted: one timer per new session
@@ -518,6 +734,7 @@ void aurora_screencopy_presented(struct aurora_output* o, const int32_t (*rects)
         for (int i = 0; i < n; i++) rects_add(&s->damage, rects[i][0], rects[i][1], rects[i][2], rects[i][3], s->w, s->h);
         if (s->frame && s->frame->pending && !rects_empty(&s->damage)) frame_copy(s, s->frame);
     }
+    wlr_presented(o, rects, n, scene);   /* desk3b */
     cursor_positions();
 }
 void aurora_screencopy_content(struct aurora_window* w) {
@@ -530,6 +747,8 @@ void aurora_screencopy_stop_all(void) {
     struct session* s; int n = 0;
     if (!display) return;
     wl_list_for_each(s, &sessions, link) if (!s->stopped && !s->cursor_session) { session_stop(s); n++; }
+    for (int i = 0; i < WLR_CLIENTS; i++) n += wlr_clients[i].client && !wlr_clients[i].stopped;
+    wlr_stop_all();
     printf("[64] AURORA SCREEN SHARING STOPPED BY USER sessions=%d\n", n); fflush(stdout);
     indicator_check();
 }
@@ -562,6 +781,9 @@ bool aurora_screencopy_init(struct wl_display* d) {
     output_source_global = wl_global_create(d, &ext_output_image_capture_source_manager_v1_interface, 1, NULL, bind_output_sources);
     toplevel_source_global = wl_global_create(d, &ext_foreign_toplevel_image_capture_source_manager_v1_interface, 1, NULL, bind_toplevel_sources);
     copy_global = wl_global_create(d, &ext_image_copy_capture_manager_v1_interface, 1, NULL, bind_copy);
+    wl_list_init(&wlr_waiting);
+    wlr_global = wl_global_create(d, &zwlr_screencopy_manager_v1_interface, 3, NULL, bind_wlr);   /* desk3b: wlr-screencopy */
+    wlr_timer = wl_event_loop_add_timer(wl_display_get_event_loop(d), wlr_tick, NULL);
     indicator_timer_source = wl_event_loop_add_timer(wl_display_get_event_loop(d), indicator_timer, NULL);
     if (!list_global || !output_source_global || !toplevel_source_global || !copy_global || !indicator_timer_source) return false;
     static const menubar_status_t indicator = {indicator_width, indicator_draw, UI_ACT_CAPTURE_STOP};

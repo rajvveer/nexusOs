@@ -79,7 +79,7 @@ static uint8_t* png_memory(const struct image* im, size_t* size) {
 /* ---------------------------------------------------------------- Wayland */
 static struct wl_display* wd; static struct wl_compositor* comp; static struct wl_shm* shm; static struct xdg_wm_base* wm;
 static struct wl_seat* seat; static struct wl_pointer* pointer; static struct wl_keyboard* keyboard; static struct wp_viewporter* viewporter;
-static struct wl_output* output; static struct ext_output_image_capture_source_manager_v1* osrc;
+static struct wl_output* output; static struct ext_output_image_capture_source_manager_v1* osrc;   /* output: the primary display */
 static struct ext_foreign_toplevel_image_capture_source_manager_v1* tsrc; static struct ext_image_copy_capture_manager_v1* copier;
 static struct ext_foreign_toplevel_list_v1* tl; static struct wl_data_device_manager* ddm; static struct wl_data_device* ddev;
 struct handle { struct ext_foreign_toplevel_handle_v1* h; char id[64]; bool closed; };
@@ -97,13 +97,31 @@ static void l_toplevel(void* d, struct ext_foreign_toplevel_list_v1* l, struct e
 }
 static void l_finished(void* d, struct ext_foreign_toplevel_list_v1* l) { (void)d; (void)l; }
 static const struct ext_foreign_toplevel_list_v1_listener l_l = {l_toplevel, l_finished};
+/* Every display (desk3b): its wl_output with the desktop position (geometry) and pixel size (current mode); Aurora's
+ * "displays" control command adds the primary flag and mirrors. The panel's screen shot covers each display, the
+ * selection overlay is shown on all of them, window rectangles are desktop coordinates (any display, any offset). */
+#define OUTPUTS 8
+struct out { struct wl_output* o; char name[32]; int x, y, mode_w, mode_h; bool primary, mirror; };
+static struct out outs[OUTPUTS]; static int out_count, primary_out;
+static void o_geometry(void* d, struct wl_output* o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sp, const char* make, const char* model, int32_t t) {
+    (void)o; (void)pw; (void)ph; (void)sp; (void)make; (void)model; (void)t; ((struct out*)d)->x = x; ((struct out*)d)->y = y;
+}
+static void o_mode(void* d, struct wl_output* o, uint32_t flags, int32_t w, int32_t h, int32_t r) { (void)o; (void)r; if (flags & WL_OUTPUT_MODE_CURRENT) { ((struct out*)d)->mode_w = w; ((struct out*)d)->mode_h = h; } }
+static void o_done(void* d, struct wl_output* o) { (void)d; (void)o; }
+static void o_scale(void* d, struct wl_output* o, int32_t f) { (void)d; (void)o; (void)f; }
+static void o_name(void* d, struct wl_output* o, const char* name) { (void)o; snprintf(((struct out*)d)->name, sizeof(((struct out*)d)->name), "%s", name); }
+static void o_description(void* d, struct wl_output* o, const char* text) { (void)d; (void)o; (void)text; }
+static const struct wl_output_listener o_l = {o_geometry, o_mode, o_done, o_scale, o_name, o_description};
 static void global(void* d, struct wl_registry* r, uint32_t id, const char* name, uint32_t version) {
     (void)d;
     if (!strcmp(name, "wl_compositor")) comp = wl_registry_bind(r, id, &wl_compositor_interface, 4);
     else if (!strcmp(name, "wl_shm")) shm = wl_registry_bind(r, id, &wl_shm_interface, 1);
     else if (!strcmp(name, "xdg_wm_base")) { wm = wl_registry_bind(r, id, &xdg_wm_base_interface, 1); xdg_wm_base_add_listener(wm, &wm_l, NULL); }
     else if (!strcmp(name, "wl_seat") && !seat) seat = wl_registry_bind(r, id, &wl_seat_interface, version < 5 ? version : 5);
-    else if (!strcmp(name, "wl_output") && !output) output = wl_registry_bind(r, id, &wl_output_interface, 1);
+    else if (!strcmp(name, "wl_output") && out_count < OUTPUTS) {
+        struct out* o = &outs[out_count++]; o->o = wl_registry_bind(r, id, &wl_output_interface, version < 4 ? version : 4);
+        wl_output_add_listener(o->o, &o_l, o); snprintf(o->name, sizeof(o->name), "output-%d", out_count);
+    }
     else if (!strcmp(name, "wp_viewporter")) viewporter = wl_registry_bind(r, id, &wp_viewporter_interface, 1);
     else if (!strcmp(name, "wl_data_device_manager")) ddm = wl_registry_bind(r, id, &wl_data_device_manager_interface, version < 3 ? version : 3);
     else if (!strcmp(name, "ext_output_image_capture_source_manager_v1")) osrc = wl_registry_bind(r, id, &ext_output_image_capture_source_manager_v1_interface, 1);
@@ -164,8 +182,8 @@ static bool grab(struct ext_image_capture_source_v1* src, bool cursors, struct i
     }
     shm_free(&sb); ext_image_copy_capture_session_v1_destroy(st.s); wl_display_flush(wd); return ok;
 }
-static bool grab_screen(struct image* im) {
-    struct ext_image_capture_source_v1* src = ext_output_image_capture_source_manager_v1_create_source(osrc, output);
+static bool grab_output(struct wl_output* which, struct image* im) {
+    struct ext_image_capture_source_v1* src = ext_output_image_capture_source_manager_v1_create_source(osrc, which);
     bool ok = grab(src, false, im); ext_image_capture_source_v1_destroy(src); return ok;
 }
 static bool grab_window(const char* id, struct image* im) {
@@ -179,15 +197,36 @@ static bool grab_window(const char* id, struct image* im) {
 
 /* ---- Aurora's control socket: the windows and their rectangles (capture-windows) ---- */
 struct win { char id[64]; int x, y, w, h; };
-static int list_windows(struct win* out, int capacity) {
-    const char* run = getenv("XDG_RUNTIME_DIR"); if (!run) return 0;
-    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return 0;
+static char control_buf[32768];
+static char* control_request(const char* request) {   /* the reply in control_buf ("" when Aurora cannot be asked) */
+    const char* run = getenv("XDG_RUNTIME_DIR"); control_buf[0] = 0; if (!run) return control_buf;
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return control_buf;
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s/aurora-control", run);
-    int n = 0; static char buf[32768]; size_t used = 0;
-    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, "capture-windows\n", 16) == 16) {
-        ssize_t r; while (used < sizeof(buf) - 1 && (r = read(s, buf + used, sizeof(buf) - 1 - used)) > 0) { used += (size_t)r; buf[used] = 0; if (strstr(buf, "\nOK") || !strncmp(buf, "OK", 2) || strstr(buf, "ERROR")) break; }
+    size_t used = 0, length = strlen(request);
+    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, request, length) == (ssize_t)length) {
+        ssize_t r; while (used < sizeof(control_buf) - 1 && (r = read(s, control_buf + used, sizeof(control_buf) - 1 - used)) > 0) {
+            used += (size_t)r; control_buf[used] = 0; if (strstr(control_buf, "\nOK") || !strncmp(control_buf, "OK", 2) || strstr(control_buf, "ERROR")) break; }
     }
-    close(s); buf[used] = 0;
+    close(s); control_buf[used] = 0; return control_buf;
+}
+/* Aurora's "displays": the primary flag and mirrors by name (positions and sizes come with the wl_outputs). Without it the
+ * display at 0,0 (else the first) is taken as the primary one. */
+static void displays_load(void) {
+    char* buf = control_request("displays\n");
+    for (char* save = NULL, *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char name[32]; int enabled, primary, x, y;
+        if (sscanf(line, "output %31s enabled=%d primary=%d x=%d y=%d", name, &enabled, &primary, &x, &y) != 5) continue;
+        const char* mirror = strstr(line, " mirror=");
+        for (int i = 0; i < out_count; i++) if (!strcmp(outs[i].name, name)) { outs[i].primary = primary != 0; outs[i].mirror = mirror && mirror[8] != '-'; }
+    }
+    primary_out = -1;
+    for (int i = 0; i < out_count && primary_out < 0; i++) if (outs[i].primary && !outs[i].mirror) primary_out = i;
+    for (int i = 0; i < out_count && primary_out < 0; i++) if (!outs[i].mirror && !outs[i].x && !outs[i].y) primary_out = i;
+    if (primary_out < 0) primary_out = 0;
+    if (out_count) output = outs[primary_out].o;
+}
+static int list_windows(struct win* out, int capacity) {
+    int n = 0; char* buf = control_request("capture-windows\n");
     for (char* save = NULL, *line = strtok_r(buf, "\n", &save); line && n < capacity; line = strtok_r(NULL, "\n", &save)) {
         int minimized = 1, ws = 0; struct win w;
         if (sscanf(line, "window id=%63s x=%d y=%d w=%d h=%d minimized=%d workspace=%d", w.id, &w.x, &w.y, &w.w, &w.h, &minimized, &ws) == 7 && !minimized && w.w > 0 && w.h > 0) out[n++] = w;
@@ -195,43 +234,65 @@ static int list_windows(struct win* out, int capacity) {
     return n;
 }
 
-/* ---------------------------------------------------------------- the selection overlay (frozen screen) */
-static struct wl_surface* ov_surface; static struct xdg_surface* ov_xdg; static struct xdg_toplevel* ov_top; static struct wp_viewport* ov_view;
-static struct shm_buffer ov_buf; static bool ov_configured, ov_done, ov_cancel, ov_window_mode, ov_dragging; static int ov_lw, ov_lh;
+/* ---------------------------------------------------------------- the selection overlay (frozen screens) */
+/* One fullscreen overlay per display (mirrors excepted), each showing that display's frozen picture; a region is dragged
+ * on one of them (in its pixels), window mode hit-tests Aurora's window rectangles in desktop coordinates (the pointer's
+ * overlay-local position + its display's desktop position), so displays left of / above the primary one work. */
+struct ov { struct out* out; struct image im; struct wl_surface* surface; struct xdg_surface* xdg; struct xdg_toplevel* top; struct wp_viewport* view;
+            struct shm_buffer buf; bool configured; int lw, lh; };
+static struct ov ovs[OUTPUTS]; static int ov_count, ov_cur = -1, ov_drag = -1;
+static bool ov_done, ov_cancel, ov_window_mode, ov_dragging;
 static int px_, py_, sx_, sy_; static uint32_t last_serial; static struct win ov_wins[64]; static int ov_win_count, ov_hover = -1;
-static const struct image* ov_image;
-static void ov_xdg_configure(void* d, struct xdg_surface* s, uint32_t serial) { (void)d; xdg_surface_ack_configure(s, serial); ov_configured = true; }
+static void ov_xdg_configure(void* d, struct xdg_surface* s, uint32_t serial) { xdg_surface_ack_configure(s, serial); ((struct ov*)d)->configured = true; }
 static const struct xdg_surface_listener ov_xdg_l = {ov_xdg_configure};
-static void ov_top_configure(void* d, struct xdg_toplevel* t, int32_t w, int32_t h, struct wl_array* s) { (void)d; (void)t; (void)s; if (w > 0) ov_lw = w; if (h > 0) ov_lh = h; }
+static void ov_top_configure(void* d, struct xdg_toplevel* t, int32_t w, int32_t h, struct wl_array* s) { (void)t; (void)s; struct ov* v = d; if (w > 0) v->lw = w; if (h > 0) v->lh = h; }
 static void ov_top_close(void* d, struct xdg_toplevel* t) { (void)d; (void)t; ov_cancel = ov_done = true; }
 static const struct xdg_toplevel_listener ov_top_l = {.configure = ov_top_configure, .close = ov_top_close};
 static int to_px(int v, int logical, int physical) { return logical > 0 ? (int)((int64_t)v * physical / logical) : v; }
-static void ov_paint(void) {
-    const struct image* im = ov_image; int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    if (ov_window_mode && ov_hover >= 0) { struct win* w = &ov_wins[ov_hover]; x0 = to_px(w->x, ov_lw, im->w); y0 = to_px(w->y, ov_lh, im->h); x1 = to_px(w->x + w->w, ov_lw, im->w); y1 = to_px(w->y + w->h, ov_lh, im->h); }
-    else if (ov_dragging) { x0 = to_px(px_ < sx_ ? px_ : sx_, ov_lw, im->w); y0 = to_px(py_ < sy_ ? py_ : sy_, ov_lh, im->h); x1 = to_px(px_ > sx_ ? px_ : sx_, ov_lw, im->w); y1 = to_px(py_ > sy_ ? py_ : sy_, ov_lh, im->h); }
+static void ov_paint(int i) {
+    struct ov* v = &ovs[i]; const struct image* im = &v->im; int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    if (!v->configured) return;
+    if (ov_window_mode && ov_hover >= 0) {   /* the window's desktop rectangle, in this display's pixels (maybe partly or not at all) */
+        struct win* w = &ov_wins[ov_hover]; int lx = w->x - v->out->x, ly = w->y - v->out->y;
+        x0 = to_px(lx, v->lw, im->w); y0 = to_px(ly, v->lh, im->h); x1 = to_px(lx + w->w, v->lw, im->w); y1 = to_px(ly + w->h, v->lh, im->h);
+    } else if (ov_dragging && i == ov_drag) {
+        x0 = to_px(px_ < sx_ ? px_ : sx_, v->lw, im->w); y0 = to_px(py_ < sy_ ? py_ : sy_, v->lh, im->h);
+        x1 = to_px(px_ > sx_ ? px_ : sx_, v->lw, im->w); y1 = to_px(py_ > sy_ ? py_ : sy_, v->lh, im->h);
+    }
     for (int y = 0; y < im->h; y++) for (int x = 0; x < im->w; x++) {
         uint32_t p = im->px[(size_t)y * im->w + x]; bool inside = x >= x0 && x < x1 && y >= y0 && y < y1;
         bool edge = inside && (x < x0 + 2 || x >= x1 - 2 || y < y0 + 2 || y >= y1 - 2);
         if (edge) p = ov_window_mode ? 0x0A84FF : 0xFFFFFF;
         else if (!inside) p = ((p >> 16 & 255) * 5 / 8) << 16 | ((p >> 8 & 255) * 5 / 8) << 8 | ((p & 255) * 5 / 8);
-        ov_buf.px[(size_t)y * im->w + x] = p;
+        v->buf.px[(size_t)y * im->w + x] = p;
     }
-    wl_surface_attach(ov_surface, ov_buf.b, 0, 0); wl_surface_damage_buffer(ov_surface, 0, 0, im->w, im->h); wl_surface_commit(ov_surface);
+    wl_surface_attach(v->surface, v->buf.b, 0, 0); wl_surface_damage_buffer(v->surface, 0, 0, im->w, im->h); wl_surface_commit(v->surface);
 }
+static void ov_paint_all(void) { for (int i = 0; i < ov_count; i++) ov_paint(i); }
 static int window_at(int x, int y) { for (int i = 0; i < ov_win_count; i++) if (x >= ov_wins[i].x && y >= ov_wins[i].y && x < ov_wins[i].x + ov_wins[i].w && y < ov_wins[i].y + ov_wins[i].h) return i; return -1; }
-static void p_enter(void* d, struct wl_pointer* p, uint32_t serial, struct wl_surface* s, wl_fixed_t x, wl_fixed_t y) { (void)d; (void)s; last_serial = serial; px_ = wl_fixed_to_int(x); py_ = wl_fixed_to_int(y); wl_pointer_set_cursor(p, serial, NULL, 0, 0); }
+static void hover_update(void) {   /* window mode: the window under the pointer, in desktop coordinates */
+    if (ov_cur < 0) return;
+    int h = window_at(ovs[ov_cur].out->x + px_, ovs[ov_cur].out->y + py_); if (h != ov_hover) { ov_hover = h; ov_paint_all(); }
+}
+static void p_enter(void* d, struct wl_pointer* p, uint32_t serial, struct wl_surface* s, wl_fixed_t x, wl_fixed_t y) {
+    (void)d; last_serial = serial; wl_pointer_set_cursor(p, serial, NULL, 0, 0);
+    int at = -1; for (int i = 0; i < ov_count; i++) if (ovs[i].surface == s) at = i;
+    if (at < 0 || (ov_dragging && at != ov_drag)) return;   /* a drag stays on the display where it began */
+    ov_cur = at; px_ = wl_fixed_to_int(x); py_ = wl_fixed_to_int(y);
+    if (ov_window_mode) hover_update();
+}
 static void p_leave(void* d, struct wl_pointer* p, uint32_t serial, struct wl_surface* s) { (void)d; (void)p; (void)serial; (void)s; }
 static void p_motion(void* d, struct wl_pointer* p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
-    (void)d; (void)p; (void)t; px_ = wl_fixed_to_int(x); py_ = wl_fixed_to_int(y);
-    if (ov_window_mode) { int h = window_at(px_, py_); if (h != ov_hover) { ov_hover = h; ov_paint(); } }
-    else if (ov_dragging) ov_paint();
+    (void)d; (void)p; (void)t; if (ov_cur < 0 || (ov_dragging && ov_cur != ov_drag)) return;
+    px_ = wl_fixed_to_int(x); py_ = wl_fixed_to_int(y);
+    if (ov_window_mode) hover_update();
+    else if (ov_dragging) ov_paint(ov_drag);
 }
 static void p_button(void* d, struct wl_pointer* p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state) {
-    (void)d; (void)p; (void)t; last_serial = serial; if (button != 0x110) return;
+    (void)d; (void)p; (void)t; last_serial = serial; if (button != 0x110 || ov_cur < 0) return;
     if (ov_window_mode) { if (!state && ov_hover >= 0) ov_done = true; return; }
-    if (state) { ov_dragging = true; sx_ = px_; sy_ = py_; }
-    else if (ov_dragging) { ov_done = abs(px_ - sx_) >= 4 && abs(py_ - sy_) >= 4; if (!ov_done) ov_dragging = false; ov_paint(); }
+    if (state) { ov_dragging = true; ov_drag = ov_cur; sx_ = px_; sy_ = py_; }
+    else if (ov_dragging) { ov_done = abs(px_ - sx_) >= 4 && abs(py_ - sy_) >= 4; if (!ov_done) ov_dragging = false; ov_paint(ov_drag); }
 }
 static void p_axis(void* d, struct wl_pointer* p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d; (void)p; (void)t; (void)a; (void)v; }
 static void p_frame(void* d, struct wl_pointer* p) { (void)d; (void)p; }
@@ -243,7 +304,7 @@ static void k_leave(void* d, struct wl_keyboard* k, uint32_t serial, struct wl_s
 static void k_key(void* d, struct wl_keyboard* k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state) {
     (void)d; (void)k; (void)t; last_serial = serial; if (!state) return;
     if (key == 1) { ov_cancel = ov_done = true; }                                       /* Esc */
-    else if (key == 57) { ov_window_mode = !ov_window_mode; ov_dragging = false; ov_hover = ov_window_mode ? window_at(px_, py_) : -1; ov_paint(); }   /* Space */
+    else if (key == 57) { ov_window_mode = !ov_window_mode; ov_dragging = false; ov_hover = -1; if (ov_window_mode) hover_update(); ov_paint_all(); }   /* Space */
     else if (key == 28 && ov_window_mode && ov_hover >= 0) ov_done = true;               /* Enter */
 }
 static void k_mods(void* d, struct wl_keyboard* k, uint32_t s, uint32_t a, uint32_t b, uint32_t c, uint32_t g) { (void)d; (void)k; (void)s; (void)a; (void)b; (void)c; (void)g; }
@@ -254,30 +315,54 @@ static void input_setup(void) {
     if (!pointer) { pointer = wl_seat_get_pointer(seat); wl_pointer_add_listener(pointer, &p_l, NULL); }
     if (!keyboard) { keyboard = wl_seat_get_keyboard(seat); wl_keyboard_add_listener(keyboard, &k_l, NULL); }
 }
-/* The frozen screen fullscreen: returns a region (physical pixels of im) or a window id; false: cancelled. */
-static bool overlay(const struct image* im, bool window_mode, int* rx, int* ry, int* rw, int* rh, char* window, size_t wsize) {
-    ov_image = im; ov_window_mode = window_mode; ov_win_count = list_windows(ov_wins, 64);
-    if (!shm_make(&ov_buf, im->w, im->h)) return false;
-    ov_surface = wl_compositor_create_surface(comp); ov_xdg = xdg_wm_base_get_xdg_surface(wm, ov_surface); xdg_surface_add_listener(ov_xdg, &ov_xdg_l, NULL);
-    ov_top = xdg_surface_get_toplevel(ov_xdg); xdg_toplevel_add_listener(ov_top, &ov_top_l, NULL);
-    xdg_toplevel_set_title(ov_top, "Screenshot"); xdg_toplevel_set_app_id(ov_top, "nexus.screenshot.overlay"); xdg_toplevel_set_fullscreen(ov_top, output);
-    if (viewporter) ov_view = wp_viewporter_get_viewport(viewporter, ov_surface);
-    wl_surface_commit(ov_surface); input_setup();
-    if (!pump_until(&ov_configured, &ov_cancel, 5000)) return false;
-    if (ov_lw <= 0) ov_lw = im->w; if (ov_lh <= 0) ov_lh = im->h;
-    if (ov_view) wp_viewport_set_destination(ov_view, ov_lw, ov_lh);
-    ov_paint(); say("OVERLAY mode=%s windows=%d", window_mode ? "window" : "region", ov_win_count);
-    pump_until(&ov_done, NULL, 300000);
-    bool ok = ov_done && !ov_cancel;
-    if (ok && ov_window_mode && ov_hover >= 0) { snprintf(window, wsize, "%s", ov_wins[ov_hover].id); *rw = 0; }
-    else if (ok) {
-        int x0 = px_ < sx_ ? px_ : sx_, y0 = py_ < sy_ ? py_ : sy_, x1 = px_ > sx_ ? px_ : sx_, y1 = py_ > sy_ ? py_ : sy_;
-        *rx = to_px(x0, ov_lw, im->w); *ry = to_px(y0, ov_lh, im->h); *rw = to_px(x1, ov_lw, im->w) - *rx; *rh = to_px(y1, ov_lh, im->h) - *ry;
-        if (*rx < 0) *rx = 0; if (*ry < 0) *ry = 0; if (*rx + *rw > im->w) *rw = im->w - *rx; if (*ry + *rh > im->h) *rh = im->h - *ry;
-        window[0] = 0; ok = *rw > 0 && *rh > 0;
+/* The frozen displays fullscreen: a region (*which = the overlay, pixels of ovs[*which].im) or a window id; false: cancelled. */
+static bool overlay(bool window_mode, int* which, int* rx, int* ry, int* rw, int* rh, char* window, size_t wsize) {
+    ov_window_mode = window_mode; ov_win_count = list_windows(ov_wins, 64); ov_count = 0;
+    for (int i = 0; i < out_count; i++) {   /* every picture first: no overlay may show up in another display's shot */
+        if (outs[i].mirror) continue;
+        struct ov* v = &ovs[ov_count]; memset(v, 0, sizeof(*v)); v->out = &outs[i];
+        if (!grab_output(outs[i].o, &v->im)) { say("FAILED capture display=%s", outs[i].name); continue; }
+        ov_count++;
     }
-    if (ov_view) wp_viewport_destroy(ov_view); xdg_toplevel_destroy(ov_top); xdg_surface_destroy(ov_xdg); wl_surface_destroy(ov_surface); shm_free(&ov_buf);
-    ov_view = NULL; wl_display_roundtrip(wd); return ok;
+    if (!ov_count) return false;
+    input_setup();
+    for (int i = 0; i < ov_count; i++) {
+        struct ov* v = &ovs[i];
+        if (!shm_make(&v->buf, v->im.w, v->im.h)) return false;
+        v->surface = wl_compositor_create_surface(comp); v->xdg = xdg_wm_base_get_xdg_surface(wm, v->surface); xdg_surface_add_listener(v->xdg, &ov_xdg_l, v);
+        v->top = xdg_surface_get_toplevel(v->xdg); xdg_toplevel_add_listener(v->top, &ov_top_l, v);
+        xdg_toplevel_set_title(v->top, "Screenshot"); xdg_toplevel_set_app_id(v->top, "nexus.screenshot.overlay"); xdg_toplevel_set_fullscreen(v->top, v->out->o);
+        if (viewporter) v->view = wp_viewporter_get_viewport(viewporter, v->surface);
+        wl_surface_commit(v->surface);
+    }
+    for (int i = 0; i < ov_count; i++) if (!pump_until(&ovs[i].configured, &ov_cancel, 5000)) return false;
+    for (int i = 0; i < ov_count; i++) {
+        struct ov* v = &ovs[i]; if (v->lw <= 0) v->lw = v->im.w; if (v->lh <= 0) v->lh = v->im.h;
+        if (v->view) wp_viewport_set_destination(v->view, v->lw, v->lh);
+        ov_paint(i);
+        if (ov_count > 1 || v->out->x || v->out->y) say("OVERLAY DISPLAY %s x=%d y=%d %dx%d", v->out->name, v->out->x, v->out->y, v->im.w, v->im.h);
+    }
+    say("OVERLAY mode=%s windows=%d displays=%d", window_mode ? "window" : "region", ov_win_count, ov_count);
+    pump_until(&ov_done, NULL, 300000);
+    bool ok = ov_done && !ov_cancel; *which = -1;
+    if (ok && ov_window_mode && ov_hover >= 0) { snprintf(window, wsize, "%s", ov_wins[ov_hover].id); *rw = 0; }
+    else if (ok && ov_drag >= 0) {
+        struct ov* v = &ovs[ov_drag]; const struct image* im = &v->im; *which = ov_drag;
+        int x0 = px_ < sx_ ? px_ : sx_, y0 = py_ < sy_ ? py_ : sy_, x1 = px_ > sx_ ? px_ : sx_, y1 = py_ > sy_ ? py_ : sy_;
+        *rx = to_px(x0, v->lw, im->w); *ry = to_px(y0, v->lh, im->h); *rw = to_px(x1, v->lw, im->w) - *rx; *rh = to_px(y1, v->lh, im->h) - *ry;
+        if (*rx < 0) { *rw += *rx; *rx = 0; } if (*ry < 0) { *rh += *ry; *ry = 0; }
+        if (*rx + *rw > im->w) *rw = im->w - *rx; if (*ry + *rh > im->h) *rh = im->h - *ry;
+        window[0] = 0; ok = *rw > 0 && *rh > 0;
+    } else ok = false;
+    for (int i = 0; i < ov_count; i++) {
+        struct ov* v = &ovs[i];
+        if (v->view) wp_viewport_destroy(v->view);
+        if (v->top) xdg_toplevel_destroy(v->top);
+        if (v->xdg) xdg_surface_destroy(v->xdg);
+        if (v->surface) wl_surface_destroy(v->surface);
+        shm_free(&v->buf); v->view = NULL; v->top = NULL; v->xdg = NULL; v->surface = NULL;
+    }
+    wl_display_roundtrip(wd); return ok;
 }
 
 /* ---------------------------------------------------------------- saving and the clipboard */
@@ -287,7 +372,12 @@ static bool default_path(char* out, size_t size, const char* kind, const char* e
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm); char stamp[64]; strftime(stamp, sizeof(stamp), "%Y-%m-%d at %H.%M.%S", &tm);
     return (size_t)snprintf(out, size, "%s/%s %s.%s", dir, kind, stamp, extension) < size;
 }
-static uint8_t* clip_data; static size_t clip_size; static bool clip_cancelled;
+static uint8_t* clip_data; static size_t clip_size; static bool clip_cancelled, clip_configured;
+static void clip_xdg_configure(void* d, struct xdg_surface* s, uint32_t serial) { (void)d; xdg_surface_ack_configure(s, serial); clip_configured = true; }
+static const struct xdg_surface_listener clip_xdg_l = {clip_xdg_configure};
+static void clip_top_configure(void* d, struct xdg_toplevel* t, int32_t w, int32_t h, struct wl_array* s) { (void)d; (void)t; (void)w; (void)h; (void)s; }
+static void clip_top_close(void* d, struct xdg_toplevel* t) { (void)d; (void)t; }
+static const struct xdg_toplevel_listener clip_top_l = {.configure = clip_top_configure, .close = clip_top_close};
 static void src_target(void* d, struct wl_data_source* s, const char* m) { (void)d; (void)s; (void)m; }
 static void src_send(void* d, struct wl_data_source* s, const char* mime, int32_t fd) {
     (void)d; (void)s; (void)mime; size_t done = 0; signal(SIGPIPE, SIG_IGN);
@@ -302,9 +392,9 @@ static bool to_clipboard(const struct image* im) {
     input_setup(); ddev = wl_data_device_manager_get_data_device(ddm, seat);
     struct shm_buffer sb = {0}; if (!shm_make(&sb, 260, 44)) return false;
     for (int i = 0; i < 260 * 44; i++) sb.px[i] = 0x2C2C30;
-    struct wl_surface* s = wl_compositor_create_surface(comp); struct xdg_surface* x = xdg_wm_base_get_xdg_surface(wm, s); xdg_surface_add_listener(x, &ov_xdg_l, NULL);
-    struct xdg_toplevel* t = xdg_surface_get_toplevel(x); xdg_toplevel_add_listener(t, &ov_top_l, NULL); xdg_toplevel_set_title(t, "Screenshot copied"); xdg_toplevel_set_app_id(t, "nexus.screenshot");
-    ov_configured = false; wl_surface_commit(s); pump_until(&ov_configured, NULL, 5000);
+    struct wl_surface* s = wl_compositor_create_surface(comp); struct xdg_surface* x = xdg_wm_base_get_xdg_surface(wm, s); xdg_surface_add_listener(x, &clip_xdg_l, NULL);
+    struct xdg_toplevel* t = xdg_surface_get_toplevel(x); xdg_toplevel_add_listener(t, &clip_top_l, NULL); xdg_toplevel_set_title(t, "Screenshot copied"); xdg_toplevel_set_app_id(t, "nexus.screenshot");
+    clip_configured = false; wl_surface_commit(s); pump_until(&clip_configured, NULL, 5000);
     wl_surface_attach(s, sb.b, 0, 0); wl_surface_damage_buffer(s, 0, 0, 260, 44); wl_surface_commit(s);
     pump_until(&key_focus, NULL, 5000);
     struct wl_data_source* src = wl_data_device_manager_create_data_source(ddm); wl_data_source_add_listener(src, &src_l, NULL);
@@ -362,6 +452,29 @@ static int record(double seconds, const char* path_arg) {
     return ok ? 0 : 2;
 }
 
+/* Each display (mirrors excepted), the primary one first under the usual name, the others with " (2)", " (3)" ... before
+ * the extension (macOS-style); the clipboard gets the primary display. */
+static int screens(bool clipboard, const char* path_arg) {
+    int order[OUTPUTS], n = 0; order[n++] = primary_out;
+    for (int i = 0; i < out_count; i++) if (i != primary_out && !outs[i].mirror) order[n++] = i;
+    if (clipboard) { struct image im = {0}; if (!grab_output(outs[primary_out].o, &im)) { say("FAILED capture"); return 2; } return deliver(&im, true, NULL, "screen"); }
+    char base[PATH_MAX]; if (path_arg) snprintf(base, sizeof(base), "%s", path_arg); else if (!default_path(base, sizeof(base), "Screenshot", "png")) return 2;
+    int status = 0;
+    for (int k = 0; k < n; k++) {
+        struct out* o = &outs[order[k]]; struct image im = {0};
+        if (!grab_output(o->o, &im)) { say("FAILED capture display=%s", o->name); status = 2; continue; }
+        char path[PATH_MAX + 16]; snprintf(path, sizeof(path), "%s", base);
+        if (k) {   /* "NAME (k+1).ext" */
+            char* slash = strrchr(path, '/'); char* dot = strrchr(path, '.'); char ext[32] = "";
+            if (dot && (!slash || dot > slash) && strlen(dot) < sizeof(ext)) { snprintf(ext, sizeof(ext), "%s", dot); *dot = 0; }
+            size_t used = strlen(path); snprintf(path + used, sizeof(path) - used, " (%d)%s", k + 1, ext);
+        }
+        if (n > 1 || o->x || o->y) say("DISPLAY %s x=%d y=%d %dx%d primary=%d", o->name, o->x, o->y, im.w, im.h, k == 0);
+        int r = deliver(&im, false, path, "screen"); if (r) status = r;
+        free(im.px);
+    }
+    return status;
+}
 int aurora_screenshot_main(int argc, char** argv) {
     const char* mode = "screen"; const char* out = NULL; bool clipboard = false; double seconds = 300;
     for (int i = 2; i < argc; i++) {
@@ -373,15 +486,17 @@ int aurora_screenshot_main(int argc, char** argv) {
     if (seconds <= 0 || seconds > 3600) seconds = 300;
     wd = wl_display_connect(NULL); if (!wd) { perror("aurora-app screenshot: Aurora"); return 2; }
     struct wl_registry* r = wl_display_get_registry(wd); wl_registry_add_listener(r, &reg_l, NULL);
-    if (wl_display_roundtrip(wd) < 0 || wl_display_roundtrip(wd) < 0 || !comp || !shm || !wm || !output || !osrc || !copier) { say("FAILED no screen capture (Aurora refused this program?)"); return 2; }
+    if (wl_display_roundtrip(wd) < 0 || wl_display_roundtrip(wd) < 0 || !comp || !shm || !wm || !out_count || !osrc || !copier) { say("FAILED no screen capture (Aurora refused this program?)"); return 2; }
+    displays_load();   /* the primary display; mirrors */
     if (!strcmp(mode, "record")) return record(seconds, out);
-    struct image full = {0}; if (!grab_screen(&full)) { say("FAILED capture"); return 2; }
-    if (!strcmp(mode, "screen")) return deliver(&full, clipboard, out, "screen");
-    int x = 0, y = 0, w = 0, h = 0; char window[64] = "";
-    if (!overlay(&full, !strcmp(mode, "window"), &x, &y, &w, &h, window, sizeof(window))) { say("CANCELLED"); return 1; }
+    if (!strcmp(mode, "screen")) return screens(clipboard, out);
+    int x = 0, y = 0, w = 0, h = 0, which = -1; char window[64] = "";
+    if (!overlay(!strcmp(mode, "window"), &which, &x, &y, &w, &h, window, sizeof(window))) { say("CANCELLED"); return 1; }
     if (window[0]) { struct image win = {0}; if (!grab_window(window, &win)) { say("FAILED window %s", window); return 2; } return deliver(&win, clipboard, out, "window"); }
+    const struct image* full = &ovs[which].im;
+    if (ov_count > 1 || ovs[which].out->x || ovs[which].out->y) say("REGION display=%s x=%d y=%d w=%d h=%d", ovs[which].out->name, x, y, w, h);
     struct image part = {w, h, malloc((size_t)w * h * 4)}; if (!part.px) return 2;
-    for (int row = 0; row < h; row++) memcpy(part.px + (size_t)row * w, full.px + (size_t)(y + row) * full.w + x, (size_t)w * 4);
+    for (int row = 0; row < h; row++) memcpy(part.px + (size_t)row * w, full->px + (size_t)(y + row) * full->w + x, (size_t)w * 4);
     return deliver(&part, clipboard, out, "region");
 }
 

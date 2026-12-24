@@ -1,6 +1,7 @@
 /* Files sidebar: Home, Computer and the removable drives the desktop mounted below /media (aurora_media.c),
- * each with Unmount and Eject. Eject unmounts every volume of that drive, then asks the kernel to stop it
- * (CDROMEJECT: SCSI START STOP UNIT; a USB stick then leaves /dev like udisks' power-off). */
+ * each with Unmount and Eject - both through the root disk service nexus-diskd (desk3b: the mounts are root's, the
+ * session owns no block device). Eject unmounts every volume of that drive and stops it (SCSI START STOP UNIT; a USB
+ * stick then leaves /dev like udisks' power-off). Without the service (an older disk) the old direct calls remain. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 #include <unistd.h>
 #include <linux/cdrom.h>
 #include "aurora_places.h"
+#include "nexus_diskd.h"
 #include "../../kernel/macui.h"
 #include "../../kernel/appui.h"
 
@@ -99,6 +101,15 @@ static int unmount_point(const char* point) {
     rmdir(point);   /* a FUSE mount's directory (the kernel removes the ones it created) */
     return 0;
 }
+static bool service(void) { return !access("/usr/libexec/nexus-diskd", X_OK) || !access(DISKD_SOCKET, F_OK); }
+/* through nexus-diskd: 0 done, else the reply's reason in why */
+static int ask(const char* verb, const char* target, char* why, size_t size) {
+    char request[400], reply[600]; snprintf(request, sizeof(request), "%s %s", verb, target);
+    bool reached = diskd_request(request, NULL, reply, sizeof(reply), true, "Files");
+    if (reached && !strncmp(reply, "OK", 2)) { snprintf(why, size, "%s", reply[2] == ' ' ? reply + 3 : ""); return 0; }
+    const char* text = reply; if (!strncmp(text, "ERROR ", 6)) text += 6; else if (!strncmp(text, "DENIED ", 7)) text += 7;
+    snprintf(why, size, "%s", text); return -1;
+}
 int places_click(int x, int y, char* path, size_t capacity, char* message, size_t message_capacity) {
     if (x < 0 || x >= PLACES_WIDTH) return 0;
     for (int i = 0; i < 2; i++) if (y >= 26 + i * 28 && y < 52 + i * 28) { snprintf(path, capacity, "%s", i ? "/" : home_dir()); return 1; }
@@ -109,7 +120,16 @@ int places_click(int x, int y, char* path, size_t capacity, char* message, size_
         if (y < top + 24) { snprintf(path, capacity, "%s", d.point); return 1; }
         bool eject = x >= PLACES_WIDTH - 44;
         sync();
-        if (!eject) {
+        if (service()) {
+            char why[400]; int error = ask(eject ? "EJECT" : "UNMOUNT", eject ? d.source : d.point, why, sizeof(why));
+            if (error) snprintf(message, message_capacity, "\"%s\" could not be %s: %s.", d.name, eject ? "ejected" : "unmounted", why);
+            else if (eject && strstr(why, "safe to remove")) snprintf(message, message_capacity, "\"%s\" was unmounted, but the drive could not be stopped. It is safe to remove.", d.name);
+            else if (eject) snprintf(message, message_capacity, "\"%s\" can be removed safely now.", d.name);
+            else snprintf(message, message_capacity, "\"%s\" was unmounted.", d.name);
+            if (eject) { char disk[64]; disk_of(d.source, disk, sizeof(disk)); printf("[64] AURORA FILES EJECT source=%s disk=%s result=%d via=nexus-diskd detail=%s\n", d.source, disk, error, why); }
+            else printf("[64] AURORA FILES UNMOUNT source=%s point=%s result=%d via=nexus-diskd detail=%s\n", d.source, d.point, error, why);
+            fflush(stdout);
+        } else if (!eject) {
             int error = unmount_point(d.point);
             if (error) snprintf(message, message_capacity, "\"%s\" is in use: close what uses it and try again (%s).", d.name, strerror(-error));
             else snprintf(message, message_capacity, "\"%s\" was unmounted.", d.name);

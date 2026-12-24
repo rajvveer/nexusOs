@@ -206,6 +206,21 @@ bool aurora_mime_set_default(const char* type, const char* id) {
 }
 
 /* Exec= split on blanks with "double quotes" and \ escapes (the Desktop Entry specification), field codes expanded. */
+/* desk3b (app3b's gap): an X11-only program started from a .desktop entry finds Aurora's rootless X display (Xwayland
+ * starts on its first connection; $XDG_RUNTIME_DIR/aurora-x11.env, written by aurora_xwm.c). Wayland programs keep using
+ * WAYLAND_DISPLAY. Called in the forked child only. */
+static void x11_env(void) {
+    if (getenv("DISPLAY")) return;
+    const char* run = getenv("XDG_RUNTIME_DIR"); if (!run || run[0] != '/') return;
+    char path[256], line[200]; snprintf(path, sizeof(path), "%s/aurora-x11.env", run);
+    FILE* f = fopen(path, "re"); if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strncmp(line, "DISPLAY=:", 9)) setenv("DISPLAY", line + 8, 1);
+        else if (!strncmp(line, "XAUTHORITY=/", 12)) setenv("XAUTHORITY", line + 11, 1);
+    }
+    fclose(f);
+}
 long aurora_mime_launch(const struct aurora_mime_app* app, const char* path) {
     char buffer[1024]; char* args[64]; int n = 0; size_t used = 0; const char* p = app->exec; bool placed = false;
     while (*p && n < 62) {
@@ -232,7 +247,7 @@ long aurora_mime_launch(const struct aurora_mime_app* app, const char* path) {
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (!pid) {
-        setsid();
+        setsid(); x11_env();
         if (args[0][0] == '/') execv(args[0], args); else execvp(args[0], args);
         _exit(127);
     }

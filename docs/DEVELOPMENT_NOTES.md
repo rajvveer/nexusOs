@@ -43,11 +43,11 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   lines are trusted; seat-device descriptors are not revoked at a session switch; no vDSO getrandom; the stack-protector
   guard is seeded before the CRNG exists; a BIOS boot on a CPU without RDRAND/RDSEED credits no loader entropy (TSC
   only: the CRNG then waits for interrupt timing/jitter);
-  **desktop**: no dmabuf screen capture (shm frames only); RemoteDesktop has no EIS (ConnectToEIS) and no touch; Disk
-  Utility needs the broker (ext4 installs) for internal disks and LUKS; partitioning is done in the kernel's owner rule
-  for removable USB drives (a deviation from Linux, where BLKRRPART needs CAP_SYS_ADMIN and udisks does it as root after
-  polkit) - to restore Linux semantics: a root disk helper behind nexus-polkitd (org.nexus.disks.manage), Disk Utility
-  calling it, then drop the owner rule; HTAs cannot create unsafe ActiveX objects (FSO);
+  **desktop** (wave 3b, desk3b closed: dma-buf capture + wlr-screencopy, RemoteDesktop EIS/touch/keysyms of any layout,
+  the root disk helper nexus-diskd - the owner rule is gone, Disk Utility reaches internal disks and LUKS on FAT32 too,
+  installed apps in Launchpad/Spotlight): the dma-buf ScreenCast path is no cheaper than memfd with Aurora's CPU
+  compositor; no udisks2 D-Bus API; touch: no pen/tablet tool, no USB HID multitouch; HTAs cannot create unsafe
+  ActiveX objects (FSO);
   **performance**: big-kernel-lock holds of 30-300 ms (exit_group/clone of large processes, fdatasync, big reads) make
   the cursor p99 miss its 20 ms target while Chrome starts or under load (perf3 section; follow-up: a BKL split guided
   by `perf.prof`); perf3's quiet re-take of the Chrome cold start on the final tree is pending;
@@ -70,8 +70,8 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   cgroup-device programs), creat09, fallocate04/05, fgetxattr02, fsconfig03, fsmount01, fspick01, getdents02,
   ioctl_ficlone02, mkdir03, mount03/07, mount_setattr01, open14, openat02, preadv203(_64), setxattr03,
   statmount04/05/09, unlink09, utimes01; the mount-API tests that failed before cont3 too (mount_setattr02, statmount03,
-  move_mount03, pivot_root01); the BKL split (perf3); the root disk helper (above); desk3's dmabuf capture, EIS and
-  touch;
+  move_mount03, pivot_root01); the BKL split (perf3); done by desk3b (its section): the root disk helper, desk3's dmabuf
+  capture, EIS and touch;
   **tests**: some wave-3 tests default to the agents' workspaces (the merge runs passed every path explicitly): kabi3's
   conformance-suite build scripts (`C:\nexustest\wave3\ws_kabi3_tools`: build_ltp/build_liburing/build_rseq/
   build_uring_examples.py, cc.py, deb_extract.py - named by kabi3-lock.json, not in the tree) and its built suites
@@ -2254,6 +2254,132 @@ tests/containers.lock; ext4 xattrs with Linux:
   log needs the disk opted in and a 512-byte-sector root device for the panic-time write; kmemleak is conservative
   (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
   function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
+
+## Root disk helper, dma-buf capture, RemoteDesktop EIS + touch, desk3 leftovers (wave 3b, desk3b, 2026-11-15)
+
+Worktree `C:\nexustest\wave3b\ws_desk3b\NexusOS` (base m9), notes `C:\nexustest\wave3b\ws_desk3b_notes.md`.
+
+- **Root disk helper `nexus-diskd`** (`nexus_diskd.c/.h`, `/usr/libexec/nexus-diskd`, NexusOS's udisksd): a root
+  service on `/run/nexus-diskd.sock` (fork per connection, SO_PEERCRED, 4 KiB / 5 s per request, at most 8 children,
+  flock per drive, lifeline fd) - started by Aurora's root phase on FAT32 roots (aurora_netstatus.c privsep, "[64] AURORA
+  PRIVSEP nexus-diskd pid="), by `services/nexus-diskd.service` on ext4. Requests (wire format in nexus_diskd.h): PING,
+  LIST, MOUNT, UNMOUNT, DETACH, EJECT, POWEROFF, FORMAT (vfat/exfat/ext4/ntfs, label checks, ext4 take-ownership),
+  PARTITION (sfdisk GPT/MBR, one partition), CHECK (fsck), LUKSFORMAT/UNLOCK/LOCK (cryptsetup; passphrase as a KEY line,
+  never logged), HEALTH (NVMe SMART log through the new NVME_IOCTL_ADMIN_CMD, sysfs for others). Each is authorized for
+  the peer through nexus-polkitd with udisks2's action names (filesystem-mount(-system), filesystem-unmount-others,
+  eject-media(-system), power-off-drive(-system), modify-device(-system), encrypted-unlock(-system),
+  encrypted-lock-others, org.nexus.disks.health); "-system" = neither USB nor removable; a disk that holds the running
+  system is never written. Mounts at `/media/<user>/<label>` (root-owned 0755 parent, label sanitized), vfat/exFAT/ISO
+  with uid=/gid=, ext2/3/4 through fuse2fs and NTFS through ntfs-3g (the kernel mounts ext4 only as the root fs) with
+  nosuid,nodev forced and checked in /proc/self/mounts; after a FUSE unmount the service waits for the daemon (fuse2fs
+  writes the clean flag on exit) before the next mount or power-off. Kernel uevent "remove" while mounted -> lazy
+  unmount ("[64] DISKD UNSAFE REMOVAL"). Unlocked LUKS volumes belong to their unlocker (/run/nexus-diskd/unlocked).
+- **polkit `allow_active`** (`nexus_polkitd.c`): ACTIVE[] rules apply when the subject is the seat's console user
+  (prctl PR_NEXUS_SEAT); 14 udisks2 rows + org.nexus.disks.health: the active session mounts, ejects, powers off and
+  unlocks removable media without a password; format/partition/check, internal disks and other users' mounts are
+  auth_admin(_keep 5 min). `ACTIONS` lists `active=<rule>`.
+- **Clients moved onto it**: the automounter (`aurora_media.c`, async MOUNT/DETACH on the event loop, coldplug from
+  /sys/class/block/*/uevent, 30 s retry while the service starts, "[64] AURORA MEDIA MOUNTED ... via=nexus-diskd"; a disk
+  without the service mounts directly as before), Files' Unmount/Eject (`aurora_places.c`), Disk Utility's helper
+  (`aurora_diskutil.c`: erase/partition/check/encrypt/unlock/lock/mount/eject/power-off/health through the client
+  library `nexus_diskd_client.c`; an AUTH-REQUIRED answer runs `aurora-app authenticate <action> --passfd 3`, i.e. the
+  authentication dialog, and retries with "AUTH <password>"), so Disk Utility reaches internal disks and LUKS on FAT32
+  desktops too; `udisksctl` subset (`udisksctl_user.c`: mount, unmount, power-off, unlock, lock, info, status;
+  installed as /usr/bin/udisksctl only where Debian's is absent). `aurora_authdialog.c` names the udisks2 actions.
+- **The owner rule is gone** (Linux semantics; approved by the lead, it replaces integ3's wave-3 decision (7)):
+  `blkdev_node.c` owner_of() = root; BLKRRPART/BLKFLSBUF need CAP_SYS_ADMIN; `mount.c` no longer lets a user mount a
+  block device it owns (boot option `mount.allow_user_block=1` restores that); `kernel.c` root_state_path lets the FAT32
+  root keep /media. `nvme.c`: NVME_IOCTL_ID and NVME_IOCTL_ADMIN_CMD (Identify 0x06, Get Log Page 0x02 only;
+  CAP_SYS_ADMIN; data <= 4 KiB).
+- **dma-buf screen capture** (`aurora_dmabuf.c/.h`, `aurora_screencopy.c`): on the virgl path (`--gpu`, a render node)
+  ext-image-copy-capture sessions advertise `dmabuf_device` (the render node) and XRGB/ARGB8888 with the LINEAR modifier;
+  a zwp_linux_dmabuf_v1 buffer is a valid frame target (mapped read/write, the changed box pushed to the host resource
+  with TRANSFER_TO_HOST + WAIT: aurora_dmabuf_target/flush), log "CAPTURE FRAME ... buffer=dmabuf|shm".
+  **wlr-screencopy** v3 (`zwlr_screencopy_manager_v1`, hand-written glue as wayland-scanner emits it): capture_output /
+  capture_output_region, buffer + linux_dmabuf + buffer_done, copy and copy_with_damage (waits for the next damage),
+  shm or dma-buf targets, invalid_buffer for a wrong buffer, only for the clients the ext capture globals are visible to
+  (Screen Recording allow list), counted for the purple indicator. **ScreenCast** (`nexus_screencast.c`): with a render
+  node and Aurora's dma-buf targets the stream offers SPA_DATA_DmaBuf first (BGRx or BGRA, modifier LINEAR or the
+  implicit one; virtio-gpu resources made on the render node, B8G8R8X8/B8G8R8A8 linear, PRIME-exported, each also a
+  zwp_linux_dmabuf_v1 wl_buffer for Aurora; DONT_FIXATE handled) and memfd second; NEXUS_SCREENCAST_DMABUF=0 forces memfd.
+  Each stream's end logs "end frames= fps= buffers= system_cpu_ms_per_frame= backend_cpu_ms_per_frame=". CPU per
+  captured frame (Chrome getDisplayMedia on --gpu, 1920x1080): both paths work on virgl (Chrome takes BGRA + LINEAR dma-bufs: "buffers=dmabuf modifier=linear", every frame shows the page's live colour); three interleaved pairs on a loaded host (2 vCPUs, all CPUs' busy time per frame): dma-buf 45.5 / 56.8 / 87.3 ms (21.3 / 19.1 / 16.9 fps), memfd 71.1 / 48.0 / 68.7 ms (17.5 / 23.0 / 19.1 fps) - means 63.2 vs 62.6 ms, no measurable difference within the host's load noise (single runs at other times: memfd 38-41 ms on a quieter host, dma-buf 124.6 vs memfd 98.3 ms on a busier one). The reason there is no win yet: Aurora composites on the CPU (each frame is still a CPU copy into the buffer + TRANSFER_TO_HOST) and webrtc reads every imported frame back with glReadPixels for its CPU encoder; the path pays off for consumers that keep frames on the GPU. memfd stays the fallback (consumers without dma-buf import, NEXUS_SCREENCAST_DMABUF=0)
+- **RemoteDesktop** (`nexus_screencast.c`, portal impl v2): **ConnectToEIS** (libeis 1.3.901 dlopen'ed, media group
+  `remotedesktop`: libei1, libeis1; SDK libei-dev/libeis-dev): a socketpair fd for the client's libei, keyboard (with the
+  session's keymap), pointer (relative + absolute regions per stream) and touch devices; **keysyms through the active
+  keymap** (wl_keyboard keymap + xkbcommon dlopen'ed: keysym -> keycode + Shift/AltGr level; unknown keysyms refused with
+  a note); **absolute motion on window streams** (the window's desktop rectangle from Aurora's "capture-windows");
+  **touch**: device type 4, NotifyTouchDown/Motion/Up through a uinput multitouch device (protocol B, 10 slots, refusals
+  noted); **input-only sessions** show an orange menu-bar indicator (`aurora_remote.c`, UI_ACT_REMOTE_STOP 147; clicking
+  it ends control: the backend's uinput LED_MISC channel), AvailableDeviceTypes 7.
+- **Touch end to end**: kernel `virtio_input.c` (virtio 1.x input over modern PCI with MSI-X: QEMU virtio-multitouch-pci,
+  virtio-tablet/keyboard/mouse; touchscreens become /dev/input/eventN with ABS_MT_*), `evdev.c` per-slot multitouch
+  (protocol B filtering, EVIOCGMTSLOTS, tracking ids from -1), `uinput.c` (touchscreens are not console pointers).
+  Aurora `aurora_touch.c/.h`: wl_seat touch capability, wl_touch to the surface under the first finger (down/motion/
+  up/frame/cancel), pointer emulation for clients without wl_touch (tap = click, drag), two-finger scroll, three-finger
+  horizontal swipe = previous/next workspace (cancels the clients' touches), the remote-desktop touch device maps to
+  the whole desktop. Log "[64] AURORA TOUCH ...".
+- **Smaller desk3 items**: the **media session for every signed-in user** (`nexus_session_user.c`: the session agent
+  starts PipeWire then WirePlumber as the user once the session bus exists - nothing when pipewire-0 already answers, a
+  user manager's socket; 3 restarts; ended by logout; "[64] NEXUS-SESSION media session user=... ready"); the
+  **Screenshot tool on every display** (`aurora_screenshot.c`: binds every wl_output + Aurora's "displays" for the
+  primary/mirrors; Print Screen saves one PNG per display, the primary first, the others as "... (2).png"; the selection
+  overlay is shown fullscreen on each display with its own frozen picture; window mode hit-tests desktop coordinates, so
+  displays left of/above the primary work; "DISPLAY", "OVERLAY DISPLAY", "REGION display=" lines); **per-open camera
+  refusal** (kernel `v4l2.c` + prctl `PR_NEXUS_CAMERA` 0x4E585302 in native.h/credentials.c/v4l2.h: rules (uid, program
+  file name) set by pid 1 or CAP_SYS_ADMIN, opens of /dev/video* by a denied program fail with EACCES, handles it holds
+  are revoked when the rule is added (ENODEV, POLLERR|POLLHUP, stream stopped); refusal count + last refused program
+  readable; `aurora_appvolume.c` hands the active user's camera.deny entries to the kernel and posts "... cannot use the
+  camera" notices; without that kernel it stops the program as before).
+- **app3b's desktop gaps** (its notes, "DESKTOP GAPS"): (1) Spotlight and Launchpad list **installed applications**
+  (`aurora_wineapps.c`: the visible entries of /usr/share/applications, /usr/local/share/applications,
+  ~/.local/share/applications and flatpak's exports after the Windows programs; Terminal=true, OnlyShowIn without
+  NexusOS, NotShowIn NexusOS, a missing TryExec and names of Aurora's own apps are left out; icons also from
+  /usr/share/icons/hicolor and /usr/share/pixmaps; "[64] AURORA DESKTOP ENTRIES count= names=", "AURORA LAUNCH
+  app=desktop:NAME"; test_wine.py's Launchpad page count includes them); (2) programs started from entries
+  (Launchpad/Spotlight), Open With / `aurora-app open` / xdg-open (`aurora_mime.c`) and Login Items
+  (`aurora_autostart.c`) get Aurora's rootless X display from $XDG_RUNTIME_DIR/aurora-x11.env when it is offered, so
+  X11-only applications start (Wayland ones keep WAYLAND_DISPLAY); (3) a new window that **grows after its first map**
+  (firefox-esr's CSD buffer wider than the screen after the first configure) is moved back into its display's work area
+  during its first 5 s, or configured to the work area when wider (desktop.c `fit_until`, "[64] AURORA WINDOW REFIT").
+  (4), the idle lock parking windows during long CLI runs, is expected behaviour (tests set lock_after=0).
+- **Tests** (new): `test_x64_diskd.py` (fat and ext4 roots, three disks, polkit allow/deny, a removable mount without a
+  password, format refused without auth, hostile requests, QMP device_del of a mounted stick), `test_aurora_touch.py`
+  (virtio-multitouch: wl_touch, emulation, scroll, gestures), `test_aurora_remotedesktop2.py` (EIS keyboard/pointer/touch,
+  non-US keysyms, window-stream absolute motion, input-only indicator, hostile Notify*), `test_aurora_capture_dmabuf.py`
+  (--gpu: dmacaptest = dmacap_user.c, ext + wlr with shm and dma-buf, pixels equal, wrong sizes refused),
+  `test_aurora_screenshot_displays.py` (two displays, the primary at 1280,0), `test_aurora_desktop_entries.py`
+  (installed entries listed/filtered/launched, icon, DISPLAY), `test_aurora_window_refit.py` (growtest = grow_user.c);
+  rewritten `test_aurora_diskutil.py` (auth dialog, LUKS, eject through the service); extended `test_aurora_privacy.py`
+  (camera round with kernel option vcam; camtest = campriv_user.c), `test_aurora_sessions.py` (alice's media session,
+  stand-ins `fakemedia_user.c`), `test_aurora_screencast.py --gpu [--memfd] [--gpu-cache DIR]` (Mesa virgl staged from
+  gpu_userland.files(); cpu.json), `usbstor_user.c`/`test_x64_usbstorage.py` (USER phase), `mount_user.c`/
+  `test_x64_mount.py` (user mounts now EPERM), `test_x64_automount.py` (stages diskd), `test_aurora_remotedesktop.py`
+  (regexes). Results: (desk3b runs D:\nexustest\wave3b\ws_desk3b_runs\c2..c7) test_x64_diskd fat+ext4 at 1 and 2 CPUs,
+  test_aurora_diskutil 14/14, test_aurora_touch 12/12, test_aurora_remotedesktop 8/8, test_aurora_remotedesktop2 10/10,
+  test_aurora_privacy 8/8 (camera: revoked while streaming at frame 150 with ENODEV, the program ran on; the next open
+  EACCES + notice; allowed again: open ok), test_aurora_screenshot_displays 6/6, test_aurora_screenshot 9/9,
+  test_aurora_capture_dmabuf 15/15 (dma-buf and shm captures pixel-identical, same=1.0000 on both protocols),
+  test_aurora_screencast --gpu 13/13 (buffers=dmabuf modifier=linear) and --gpu --memfd 13/13 (three interleaved pairs
+  each), test_aurora_desktop_entries 6/6 (XENVTEST display=:0), test_aurora_window_refit 3/3, test_x64_camera; the
+  debug kernel (out/*-debug.*: lockdep, sanitizer, kmemleak) over diskd, touch, remotedesktop2, privacy,
+  screenshot_displays, camera, capture_dmabuf, desktop_entries and window_refit: all pass, 0 KDEBUG/KMEMLEAK/WATCHDOG
+  reports (debug_tree.py --scan); groups: storage 5/5, w3desk3 20/20, desk 11/11, w2desk 12/12, sec 9/9, w3sec3 3/3,
+  w2stor 14/14, full 30/30 (load-sensitive cases that failed once on the busy host and passed on rerun:
+  test_aurora_screencast_firefox (1.4 fps once), test_aurora_screenshot (a recording of 9 of 10 frames),
+  test_aurora_a11y and test_aurora_sessions (doubled keystrokes typed through QMP), test_x64_ext4 (its test_x64_audio
+  rate check), test_x64_osinstall (events64 in the stick's boot campaign, a known flake))
+- **Limits / open**: dma-buf only on the virgl render node (LINEAR or implicit modifier, BGRx/BGRA), no CPU win with Aurora's CPU compositor (above); wlr-screencopy captures outputs only (as the protocol); touch: no pen/tablet tool axes, USB HID multitouch digitizers not parsed (virtio-multitouch only), Aurora's gestures are fixed (no pinch/rotate gesture protocol to clients); EIS: one libei connection per RemoteDesktop session; the media session of other users is checked with stand-in programs (the pkg base has no PipeWire); nexus-diskd: no udisks2 D-Bus API (Debian's GNOME/KDE tools that need udisksd do not work; its own socket protocol + udisksctl subset), no loop-device setup, no SMART for SATA (NVMe only), partitioning = one partition per disk; the camera rule names a program by its executable's file name (a renamed copy is another program); the Screenshot recording covers the primary display only
+- **Merge notes**: shared files touched (compact edits): kernel.c, build.py (virtio_input.o), credentials.c, native.h,
+  mount.c, blkdev_node.c, nvme.c, evdev.c/.h, uinput.c, v4l2.c/.h; desktop.c (touch host block, seat TOUCH, remote stop
+  action, init calls, window refit, desktop-entry launch log), desktop.py (new programs + sources), aurora.py,
+  sysinstall.py, media_install.py + media-lock.json (group `remotedesktop`, SDK libei-dev/libeis-dev, additive),
+  gpu_userland.py (files()), nexus_polkitd.c, nexus_screencast.c/.h, nexus_session_user.c, aurora_screencopy.c,
+  aurora_dmabuf.c/.h, aurora_netstatus.c, aurora_authdialog.c, aurora_media.c, aurora_places.c, aurora_diskutil.c,
+  aurora_appvolume.c, aurora_settings_privacy.c, aurora_screenshot.c, aurora_wineapps.c/.h, aurora_mime.c,
+  aurora_autostart.c, tests/test_wine.py, README. UI_ACT 147 (remote stop), prctl 0x4E585302 (camera). Publish:
+  /usr/libexec/nexus-diskd (+ /usr/bin/udisksctl where Debian's is absent), media group `remotedesktop`, the
+  out/media-sdk libei headers.
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

@@ -148,10 +148,13 @@ void aurora_netstatus_privsep(void) {
     if (getpid() != 1 || geteuid() != 0) return;
     root_phase_done = true;
     struct statfs fs; bool fat_root = !statfs("/", &fs) && fs.f_type == 0x4d44;   /* MSDOS_SUPER_MAGIC: no nexusd as root here */
-    pid_t polkitd = -1, netd = -1;
+    pid_t polkitd = -1, netd = -1, diskd = -1;
     mkdir("/var", 0755); mkdir("/var/lib", 0755); mkdir("/var/lib/nexus", 0700);   /* system state (the kernel's random seed, netd) */
     if (pipe2(lifeline, O_CLOEXEC)) lifeline[0] = lifeline[1] = -1;
     if (fat_root && !access("/usr/libexec/nexus-polkitd", X_OK)) { polkitd = spawn_service("/usr/libexec/nexus-polkitd", "nexus-polkitd"); socket_up("/run/nexus-polkit.sock", 30); }
+    /* desk3b: the root disk service (mounts, formats, ejects for the session: it owns no block device); ext4: nexusd's unit */
+    if (fat_root && !access("/usr/libexec/nexus-diskd", X_OK)) { diskd = spawn_service("/usr/libexec/nexus-diskd", "nexus-diskd"); socket_up("/run/nexus-diskd.sock", 30);
+        printf("[64] AURORA PRIVSEP nexus-diskd pid=%ld\n", (long)diskd); fflush(stdout); }
     if (!access("/usr/libexec/nexus-netd", X_OK)) { netd = spawn_service("/usr/libexec/nexus-netd", "nexus-netd"); socket_up("/run/nexus-netd.sock", 50); }
     else if (!access("/bin/aurora-app", X_OK)) {   /* a disk without the service: the boot step once, as root, before the drop */
         pid_t apply = fork();
@@ -159,7 +162,7 @@ void aurora_netstatus_privsep(void) {
         if (apply > 0) { int st; while (waitpid(apply, &st, 0) < 0 && errno == EINTR) {} }
     }
     if (lifeline[0] >= 0) { close(lifeline[0]); lifeline[0] = -1; }
-    if (lifeline[1] >= 0 && polkitd <= 0 && netd <= 0) { close(lifeline[1]); lifeline[1] = -1; }
+    if (lifeline[1] >= 0 && polkitd <= 0 && netd <= 0 && diskd <= 0) { close(lifeline[1]); lifeline[1] = -1; }
     if (!access("/nexus/init-as-root", F_OK)) { puts("[64] AURORA PRIVSEP keeps root (test disk /nexus/init-as-root)"); fflush(stdout); return; }
     if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000) || getuid() != 1000 || geteuid() != 1000 || getegid() != 1000 ||
         !setresuid(0, 0, 0)) {

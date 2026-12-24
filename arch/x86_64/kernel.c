@@ -2355,7 +2355,7 @@ static bool private_path(const char* path) {
 static bool root_private_path(const char* path) {   /* + the password tally, nexus-netd's wpa_supplicant control sockets */
     return path_below(path, "/var/lib/nexus") || path_below(path, "/var/lib/nexus-auth") || path_below(path, "/run/nexus-wpa");
 }
-static bool root_state_path(const char* path) { return path_below(path, "/etc/nexus") || path_below(path, "/run") || root_private_path(path); }   /* /run: root services' sockets */
+static bool root_state_path(const char* path) { return path_below(path, "/etc/nexus") || path_below(path, "/run") || root_private_path(path) || path_below(path, "/media"); }   /* /run: root services' sockets; /media: nexus-diskd's mount points (desk3b) */
 static bool user_readable(const char* path) {
     if (!disk_posix() && root_private_path(path)) return credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
     return disk_posix() || !private_path(path) || credentials_kernel_id(credentials_current(), false, 3) == 1000 ||
@@ -4653,6 +4653,7 @@ struct kernel_counters kstat;
 void native_io_poll(void) {
     static uint64_t last; static struct block_stats previous; static struct kernel_counters kprev;
     usb_poll(); /* USB events, hot-plug worker, key repeat (BSP only, like the other device polls) */
+    { void virtio_input_poll(void); virtio_input_poll(); }   /* desk3b: virtio-input event queues (virtio_input.c) */
     kmsg_poll(); /* wake /dev/kmsg readers (put() itself never wakes) */
     hwnode_poll(native_clock_ns()); /* cameras, force-feedback durations (hwnode.c) */
     timekeeping_poll(); /* end a finished adjtime slew */
@@ -4760,6 +4761,7 @@ void kernel64_main(void) {
     if (!have_disk) have_disk = disk_root_present();
     kernel_pages=memory_used_pages();
     hwnode_init(); /* /dev/uinput; the virtual camera when booted with vcam (hwnode.c) */
+    { void virtio_input_init(void); virtio_input_init(); kernel_pages = memory_used_pages(); }   /* desk3b: virtio-multitouch/tablet/keyboard (virtio_input.c) */
     usb_init(); kernel_pages = memory_used_pages(); /* xHCI + boot-time USB devices (PCI was scanned above) */
     { bool md_boot(void); bool cryptroot_boot(void); bool lvm_boot(void); bool verity_boot(void);   /* md (md.c), LUKS (cryptroot.c), LVM (lvm_boot.c), dm-verity (dm_verity.inc), stacked, then a hibernation image */
       if (!have_disk) { bool md = md_boot(), unlocked = cryptroot_boot(), lvm = lvm_boot(), verity = verity_boot();

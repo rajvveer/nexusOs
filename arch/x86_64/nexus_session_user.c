@@ -12,7 +12,9 @@
  * XDG user folders at the first login, binds the session's sockets in its runtime folder (so no root process ever
  * touches a path the user controls), starts the user's D-Bus session bus (nexusd "session UID"), sends them to Aurora
  * and serves as the session agent until logout (all session programs are its children; logout = the user's session
- * units stopped, SIGTERM then SIGKILL to every process of the user, the runtime folder emptied). */
+ * units stopped, SIGTERM then SIGKILL to every process of the user, the runtime folder emptied). The agent also runs
+ * the session's media services (PipeWire + WirePlumber, desk3b) as Aurora's aurora_mediasession.c does for the desktop
+ * user, unless a user manager already serves pipewire-0. */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dirent.h>
@@ -245,11 +247,87 @@ static void build_env(const char* session_id, bool first) {
     if (first) env_put("NEXUS_FIRST_LOGIN", "1");
 }
 
+/* ---- the session's media services (desk3b): PipeWire + WirePlumber for every signed-in user ----
+ * Started once the session bus is up (5 s at most), PipeWire first, WirePlumber once pipewire-0 exists; nothing is started
+ * when pipewire-0 already answers (a user manager's pipewire.socket; with its unit installed the agent gives it 3 s to
+ * appear); each restarted at most 3 times (1, 2, 3 s later; WirePlumber follows a new PipeWire); they end with the session
+ * (logout's SIGTERM/SIGKILL to every process of the user). Their exits are the agent's business, not reported to Aurora. */
+#define MEDIA_RESTARTS 3
+enum { MEDIA_PW, MEDIA_WP, MEDIA_SERVICES };
+static const char* const media_program[MEDIA_SERVICES] = {"/usr/bin/pipewire", "/usr/bin/wireplumber"};
+static const char* const media_name[MEDIA_SERVICES] = {"pipewire", "wireplumber"};
+static pid_t media_pid[MEDIA_SERVICES] = {-1, -1};
+static unsigned media_restarts[MEDIA_SERVICES], media_waited, media_grace;
+static bool media_wanted[MEDIA_SERVICES], media_ready_said, media_stopping;
+static long long media_due = -1;   /* CLOCK_MONOTONIC ms of the next step; -1: none */
+static long long mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000; }
+static bool runtime_socket(const char* name, bool answering) {   /* answering: something accepts connections on it */
+    char path[128]; struct stat st; snprintf(path, sizeof(path), "%s/%s", runtime, name);
+    if (stat(path, &st) || !S_ISSOCK(st.st_mode)) return false;
+    if (!answering) return true;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (fd < 0) return false;
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    bool ok = !connect(fd, (struct sockaddr*)&a, sizeof(a)); close(fd); return ok;
+}
+static void media_spawn(int which) {
+    pid_t pid = fork();
+    if (pid < 0) { note("media session user=%s %s: %s", user.name, media_name[which], strerror(errno)); return; }
+    if (!pid) {
+        setsid();
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+        for (int s = 1; s < NSIG; s++) signal(s, SIG_DFL);
+        close(ctl); close(chld_pipe[0]); close(chld_pipe[1]);
+        if (chdir(user.home)) { if (chdir("/")) {} }
+        char* argv[] = {(char*)media_name[which], NULL};
+        execve(media_program[which], argv, session_env); _exit(127);
+    }
+    media_pid[which] = pid; note("media session user=%s %s pid=%ld", user.name, media_name[which], (long)pid);
+}
+static void media_step(void) {
+    media_due = -1; if (media_stopping) return;
+    bool again = false, bus_ready = access("/usr/bin/dbus-daemon", X_OK) || runtime_socket("bus", false);   /* no dbus-daemon: no bus to wait for */
+    if (media_wanted[MEDIA_PW] && media_pid[MEDIA_PW] <= 0) {
+        if (!bus_ready && media_waited < 50) again = true;
+        else if (runtime_socket("pipewire-0", true)) {
+            note("media session user=%s: pipewire-0 is served already (user manager): not started", user.name);
+            media_wanted[MEDIA_PW] = media_wanted[MEDIA_WP] = false; return;
+        } else if (!media_restarts[MEDIA_PW] && !access("/usr/lib/systemd/user/pipewire.socket", F_OK) && media_grace < 30) { media_grace++; again = true; }
+        else media_spawn(MEDIA_PW);
+    }
+    if (!again && media_wanted[MEDIA_WP] && media_pid[MEDIA_WP] <= 0) {
+        if (media_pid[MEDIA_PW] > 0 && runtime_socket("pipewire-0", false)) media_spawn(MEDIA_WP);
+        else if (media_waited < 100) again = true;
+    }
+    if (again) { media_waited++; media_due = mono_ms() + 100; return; }
+    if (!media_ready_said && media_pid[MEDIA_PW] > 0) {
+        media_ready_said = true;
+        note("media session user=%s ready bus=%d pipewire=%d wireplumber=%d", user.name, runtime_socket("bus", false), runtime_socket("pipewire-0", false), media_pid[MEDIA_WP] > 0);
+    }
+    media_waited = 0;
+}
+static void media_begin(void) {
+    media_wanted[MEDIA_PW] = !access(media_program[MEDIA_PW], X_OK);
+    media_wanted[MEDIA_WP] = media_wanted[MEDIA_PW] && !access(media_program[MEDIA_WP], X_OK);
+    if (media_wanted[MEDIA_PW]) media_step();
+}
+static bool media_reaped(pid_t pid, int status) {
+    for (int i = 0; i < MEDIA_SERVICES; i++) if (pid > 0 && media_pid[i] == pid) {
+        media_pid[i] = -1; note("media session user=%s %s exited status=%d", user.name, media_name[i], status);
+        if (!media_stopping && media_restarts[i] < MEDIA_RESTARTS) {
+            media_restarts[i]++;
+            if (i == MEDIA_PW && media_pid[MEDIA_WP] > 0) kill(media_pid[MEDIA_WP], SIGTERM);   /* WirePlumber follows a new PipeWire */
+            long long due = mono_ms() + 1000LL * media_restarts[i]; if (media_due < 0 || due < media_due) media_due = due;
+        }
+        return true;
+    }
+    return false;
+}
+
 /* ---- agent ---- */
 static void child_signal(int sig) { (void)sig; int saved = errno; if (write(chld_pipe[1], "c", 1) < 0) {} errno = saved; }
 static void report_exits(void) {
     int status; pid_t pid;
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) say_number("exit", pid, status);
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) if (!media_reaped(pid, status)) say_number("exit", pid, status);
 }
 static void run_program(const char* tag, char** argv, char** env, unsigned envc) {
     pid_t pid = fork();
@@ -301,7 +379,7 @@ static void remove_tree(int dir, unsigned depth) {
     closedir(d);
 }
 static void logout(const char* why) {
-    note("logout user=%s reason=%s", user.name, why);
+    note("logout user=%s reason=%s", user.name, why); media_stopping = true;
     nexusd_stop_session_units();
     signal(SIGTERM, SIG_IGN); signal(SIGHUP, SIG_IGN);
     kill(-1, SIGTERM); kill(-1, SIGCONT);   /* every process of this user (kill(-1) spares init and the caller) */
@@ -334,8 +412,12 @@ static void agent(void) {
     static char record[NEXUS_SESSION_RECORD + 1];
     for (;;) {
         struct pollfd p[2] = {{ctl, POLLIN, 0}, {chld_pipe[0], POLLIN, 0}};
-        if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; logout("poll"); _exit(1); }
+        long long wait = media_due < 0 ? -1 : media_due - mono_ms(); if (media_due >= 0 && wait < 0) wait = 0;
+        int ready = poll(p, 2, (int)wait);
+        if (ready < 0) { if (errno == EINTR) continue; logout("poll"); _exit(1); }
         if (p[1].revents) { char b[64]; while (read(chld_pipe[0], b, sizeof(b)) > 0) {} report_exits(); }
+        if (media_due >= 0 && mono_ms() >= media_due) media_step();
+        if (!ready) continue;
         if (p[0].revents & POLLIN) {
             char control[CMSG_SPACE(sizeof(int) * 16)]; struct iovec iov = {record, NEXUS_SESSION_RECORD};
             struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
@@ -394,6 +476,7 @@ int main(int argc, char** argv) {
     if (!send_fields(fds, 3, "ready", pid, uid, gid, created ? "1" : "0", user.home, runtime, (char*)NULL)) { logout("ready not delivered"); return 1; }
     for (int i = 0; i < 3; i++) close(fds[i]);
     note("session user=%s uid=%u id=%s first=%d agent=%s", user.name, user.uid, session_id, created, pid);
+    media_begin();   /* PipeWire + WirePlumber for this user (desk3b) */
     agent();
     return 0;
 }

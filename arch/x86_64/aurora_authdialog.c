@@ -54,6 +54,14 @@ static const struct { const char* action; const char* what; } WHAT[] = {
     {"org.nexus.network.configure", "change the network settings"}, {"org.nexus.network.vpn", "connect or disconnect a VPN"},
     {"org.nexus.settings.datetime", "set the date and time"}, {"org.nexus.settings.hostname", "change the computer's name"},
     {"org.nexus.disks.manage", "manage disks (erase, check, encrypt)"},
+    /* desk3b: nexus-diskd's udisks2 actions */
+    {"org.freedesktop.udisks2.modify-device", "erase or change a removable drive"}, {"org.freedesktop.udisks2.modify-device-system", "erase or change an internal disk"},
+    {"org.freedesktop.udisks2.filesystem-mount", "mount a removable drive"}, {"org.freedesktop.udisks2.filesystem-mount-system", "mount an internal disk"},
+    {"org.freedesktop.udisks2.filesystem-unmount-others", "unmount a volume another user mounted"},
+    {"org.freedesktop.udisks2.eject-media", "eject a drive"}, {"org.freedesktop.udisks2.eject-media-system", "eject an internal drive"},
+    {"org.freedesktop.udisks2.power-off-drive", "power off a drive"}, {"org.freedesktop.udisks2.power-off-drive-system", "power off an internal drive"},
+    {"org.freedesktop.udisks2.encrypted-unlock", "unlock an encrypted drive"}, {"org.freedesktop.udisks2.encrypted-unlock-system", "unlock an encrypted internal disk"},
+    {"org.freedesktop.udisks2.encrypted-lock-others", "lock a volume another user unlocked"}, {"org.nexus.disks.health", "read a disk's health data"},
 };
 static char action[128], app_name[96], what[160], who[160], typed[256], status_line[160], **program;
 static int typed_len, failures, pass_fd = -1;

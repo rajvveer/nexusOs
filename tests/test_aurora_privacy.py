@@ -11,6 +11,12 @@ record (Debian's alsa-lib) three times:
   2. after `aurora-app ctl set-privacy kind=microphone app=appvoltest allow=0`: Aurora mutes its capture substream
      ("denied"), the recording is silent, a notice says why;
   3. System Settings > Privacy & Security lists appvoltest under Microphone; its switch turns it back on; the tone is back;
+then the camera (desk3b: per-open refusal; kernel option vcam = the virtual test camera, /bin/camtest = campriv_user.c):
+  4. camtest streams /dev/video0 (the green camera dot); a user cannot set kernel camera rules (EPERM); `set-privacy
+     kind=camera app=camtest allow=0` -> Aurora hands the rule to the kernel, which revokes camtest's handle (ENODEV):
+     camtest runs on (not stopped);
+  5. camtest opens /dev/video0 again: EACCES from the kernel, Aurora's notice names it;
+  6. allowed again: the open works;
 no kernel or user fault.
 """
 from pathlib import Path
@@ -49,15 +55,21 @@ echo "[64] PRTEST STEP 1"; /bin/appvoltest record 3
 echo "[64] PRTEST STEP 2"; /bin/appvoltest record 3
 /bin/aurora-app settings privacy
 echo "[64] PRTEST STEP 3"; /bin/appvoltest record 3
+echo "[64] PRTEST STEP 4"; /bin/camtest rules; /bin/camtest hold 10 & sleep 5
+/bin/aurora-app ctl set-privacy kind=camera app=camtest allow=0
+wait
+echo "[64] PRTEST STEP 5"; /bin/camtest open; sleep 4
+/bin/aurora-app ctl set-privacy kind=camera app=camtest allow=1
+echo "[64] PRTEST STEP 6"; /bin/camtest open
 echo "[64] PRTEST DONE"
 '''
 WORK.mkdir(parents=True, exist_ok=True)
 stage_dir = WORK / 'stage'; stage_dir.mkdir(exist_ok=True); overlay = stage_dir / 'overlay.qcow2'; overlay.unlink(missing_ok=True)
-overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'bin/appvoltest': OUT / 'appvol_user.elf',
+overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'bin/appvoltest': OUT / 'appvol_user.elf', 'bin/camtest': OUT / 'campriv_user.elf',
                                     'nexus/desktop.args': b'--aurora\n/bin/sh\n/home/nexus/prtest.sh\n', 'home/nexus/prtest.sh': SCRIPT.encode()})
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay,
                     extra=('-audiodev', 'none,id=snd0', '-device', 'intel-hda', '-device', 'hda-duplex,audiodev=snd0',
-                           '-fw_cfg', 'name=opt/nexus/cmdline,string=snd.test-capture=tone'))
+                           '-fw_cfg', 'name=opt/nexus/cmdline,string=snd.test-capture=tone vcam'))
 try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
     s1 = vm.wait(r'PRTEST STEP 1', seconds=60, fail=None); mark = s1.end() if s1 else 0
@@ -79,6 +91,27 @@ try:
     s3 = vm.wait(r'PRTEST STEP 3', mark, 60, fail=None); mark = mark + s3.end() if s3 else mark
     r3 = seen(vm, r'APPVOL RECORD frames=(\d+) peak=(\d+)', mark, 30)
     check('Settings > Privacy & Security lists it under Microphone; its switch allows it again (the tone is back)', sw and r3 and int(r3.group(2)) > 1000, (target, bool(sw), r3 and r3.group(0)))
+    # -- the camera (desk3b): per-open refusal by the kernel, open handles revoked, the program not stopped
+    s4 = vm.wait(r'PRTEST STEP 4', mark, 60, fail=None); mark = mark + s4.end() if s4 else mark
+    rules = seen(vm, r'CAMTEST rules count=(\d+) errno=0 set=(\d+) clear=(\d+)', mark, 20)
+    check('camera: a user cannot set the kernel camera rules (EPERM), the refusal count is readable', rules and rules.group(2) == '1' and rules.group(3) == '1', rules and rules.group(0))
+    streaming = seen(vm, r'CAMTEST streaming', mark, 20); dot = seen(vm, r'AURORA PRIVACY camera in use on', mark, 20)
+    pushed = seen(vm, r'AURORA PRIVACY camera rules uid=1000 denied=1 kernel=1', mark, 30)
+    revoked = seen(vm, r'V4L2 camera revoked: camtest', mark, 30)
+    after = seen(vm, r'CAMTEST revoked frames=(\d+) errno=(\d+)', mark, 30)
+    alive = seen(vm, r'CAMTEST alive frames=(\d+) revoked=1', mark, 30)
+    killed = re.search(r'AURORA PRIVACY camera denied app=camtest pid=\d+ stopped', vm.text()[mark:])
+    check('camera: denied while streaming -> the kernel revokes the handle (ENODEV), the program runs on (not stopped)',
+          streaming and dot and pushed and revoked and after and int(after.group(1)) > 0 and after.group(2) == '19' and alive and not killed,
+          (bool(streaming), bool(dot), bool(pushed), bool(revoked), after and after.group(0), alive and alive.group(0), bool(killed)))
+    s5 = vm.wait(r'PRTEST STEP 5', mark, 60, fail=None); mark = mark + s5.end() if s5 else mark
+    refused = seen(vm, r'CAMTEST open errno=(\d+)', mark, 20); kernel = seen(vm, r'V4L2 camera refused: camtest', mark, 20)
+    notice = seen(vm, r'AURORA PRIVACY camera refused app=camtest uid=1000 opens=\d+', mark, 20)
+    check('camera: a denied program\'s open is refused per open (EACCES), Aurora names it in a notice', refused and refused.group(1) == '13' and kernel and notice,
+          (refused and refused.group(0), bool(kernel), bool(notice)))
+    s6 = vm.wait(r'PRTEST STEP 6', mark, 60, fail=None); mark = mark + s6.end() if s6 else mark
+    again = seen(vm, r'CAMTEST open (ok|errno=\d+)', mark, 20)
+    check('camera: allowed again -> the open works', s6 and again and again.group(1) == 'ok', again and again.group(0))
     seen(vm, r'PRTEST DONE', 0, 30)
     log = vm.text()
     check('no kernel or user fault', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])

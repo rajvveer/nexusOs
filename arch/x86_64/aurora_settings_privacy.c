@@ -19,7 +19,7 @@
 static char allowed[MAX_ALLOWED][PATH_MAX]; static int allowed_count, list_y, page_y;
 static char typed[PATH_MAX]; static bool typing;
 /* Microphone and Camera (desk3 round 2): the programs Aurora saw using them, each with a switch (aurora_appvolume.c:
- * "privacy" / "set-privacy"; a denied recorder hears silence, a denied camera user is stopped). */
+ * "privacy" / "set-privacy"; a denied recorder hears silence, a denied program cannot open a camera: the kernel refuses it, desk3b). */
 struct device_app { char kind[12], app[64]; bool allow; };
 static struct device_app device_apps[32]; static int device_count, devices_y;
 static void load_devices(void) {

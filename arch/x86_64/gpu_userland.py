@@ -121,7 +121,8 @@ def wanted(name):
             name.startswith(('usr/share/glvnd/egl_vendor.d/', 'usr/share/drirc.d/')))
 
 
-def install(disk, cache, chrome_args=None):
+def files(cache):
+    """The verified packages' files as {guest path: staged host file} (symlinks materialized, /usr/lib also as /lib)."""
     packages = json.loads(LOCK.read_text())
     cache.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix='ws_gpu_stage_', dir=str(cache)))
@@ -152,6 +153,11 @@ def install(disk, cache, chrome_args=None):
         if source: installed[name] = source
     for name, source in list(installed.items()):
         if name.startswith('usr/lib/'): installed[name[4:]] = source
+    return installed
+
+
+def install(disk, cache, chrome_args=None):
+    packages = json.loads(LOCK.read_text()); installed = files(cache)
     # Every NEEDED library of what we add must be on the disk or in this set.
     spec = importlib.util.spec_from_file_location('gpu_fatput', ROOT / 'userland/fatput.py')
     fatput = importlib.util.module_from_spec(spec); spec.loader.exec_module(fatput)

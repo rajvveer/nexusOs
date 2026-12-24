@@ -544,7 +544,8 @@ def gate_spotlight(c):
     if win: time.sleep(2); c.shot('spotlight-putty-window'); c.close(win)
     time.sleep(3)
     # Launchpad: 17 fixed entries plus the Windows programs, 35 per page at 1080p (kernel/spotlight.c), page dots at y=960
-    count = int(names.group(1)) if names else 0; items = 17 + count; pages = max(1, -(-items // 35))
+    count = int(names.group(1)) if names else 0; installed = c.all(r'AURORA DESKTOP ENTRIES count=(\d+)', after=0)   # desk3b: installed apps' entries are listed too
+    items = 17 + count + (int(installed[-1]) if installed else 0); pages = max(1, -(-items // 35))
     def dots(picture): return [sum(picture.getpixel((960 - (pages - 1) * 9 + p * 18, 960))) // 3 for p in range(pages)]
     c.vm.tap('f4'); time.sleep(1.5); picture = c.shot('launchpad')
     if pages > 1 and picture:

@@ -166,17 +166,15 @@ static void phase_root(void) {
     say("ROOT PASSED: vfat mount/umount, /proc/mounts+mountinfo, statfs, LFN, rename/replace/move, vfat attribute rules, EXDEV, truncate/extend, holes, mmap, orphans, EBUSY, remount ro/rw, lazy unmount, errors");
 }
 static void phase_user(void) {
-    /* the desktop user mounts removable media like udisks would */
+    /* desk3b: the desktop user mounts removable media through the root disk service nexus-diskd (polkit), never itself:
+     * mount(2) of a block device needs CAP_SYS_ADMIN, also under /media/<user> with nosuid,nodev (Linux semantics) */
     CHECK(getuid() == 1000);
     CHECK(mount("/dev/sda1", "/mnt", "vfat", MS_NOSUID | MS_NODEV, "") == -1 && errno == EPERM);
-    CHECK(mount("/dev/sda1", "/media/nexus/STICK", "vfat", MS_NODEV, "") == -1 && errno == EPERM);   /* nosuid missing */
-    CHECK(mount("/dev/sda1", "/media/nexus/STICK", "vfat", MS_NOSUID | MS_NODEV, "uid=1000,gid=1000,shortname=mixed,utf8,showexec,flush") == 0);
-    struct stat st; CHECK(stat("/media/nexus/STICK/HELLO.TXT", &st) == 0 && (st.st_mode & 0111) == 0);   /* showexec */
-    put_file("/media/nexus/STICK/from-user.txt", "desktop\n", 8);
-    char text[4096]; CHECK(slurp("/proc/mounts", text, sizeof(text)) > 0 && strstr(text, "/media/nexus/STICK vfat"));
-    CHECK(umount("/media/nexus/STICK") == 0);
-    CHECK(access("/media/nexus/STICK", F_OK) == -1 && errno == ENOENT);   /* the kernel-made mount point went with it */
-    say("USER PASSED: session-user mount of a USB stick under /media/nexus (created/removed), nosuid/nodev required, EPERM elsewhere");
+    CHECK(mount("/dev/sda1", "/media/nexus/STICK", "vfat", MS_NODEV, "") == -1 && errno == EPERM);
+    CHECK(mount("/dev/sda1", "/media/nexus/STICK", "vfat", MS_NOSUID | MS_NODEV, "uid=1000,gid=1000,shortname=mixed,utf8,showexec,flush") == -1 && errno == EPERM);
+    CHECK(access("/media/nexus/STICK", F_OK) == -1 && errno == ENOENT);   /* no mount point was made for it */
+    char text[4096]; CHECK(slurp("/proc/mounts", text, sizeof(text)) > 0 && !strstr(text, "/media/nexus/STICK"));
+    say("USER PASSED: the desktop user cannot mount a USB stick itself (EPERM, also under /media/nexus with nosuid,nodev: nexus-diskd does it)");
 }
 /* Corrupted FAT images must never fault the kernel: mount fails or files read with errors. */
 static uint32_t rng = 12345;

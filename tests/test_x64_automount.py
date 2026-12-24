@@ -4,7 +4,9 @@
            [--smp 2]
 
 --source (a published desktop64 image, default the fresh lead copy) is only read: out/desktop.elf (/sbin/init) and
-out/aurora_app.elf (/bin/aurora-app) go into WORK/staged.qcow2, a few-MiB overlay on it (tests/overlay_stage.py),
+out/aurora_app.elf (/bin/aurora-app) and the root disk service with its broker (desk3b: out/nexus-diskd.elf,
+nexus-polkitd.elf, nexus-auth.elf in /usr/libexec - Aurora's root phase starts them; the mounts are the service's)
+go into WORK/staged.qcow2, a few-MiB overlay on it (tests/overlay_stage.py),
 and every boot adds its own throw-away overlay on top, on a PC with an xHCI controller. Two FAT sticks are built on the host (FAT32 "NEXUSUSB", FAT16 "PHOTOS").
 
 boot 1 (hot-plug, QMP device_add/device_del usb-storage):
@@ -169,7 +171,10 @@ def boot_coldplug(disk, sticks):
 import overlay_stage  # noqa: E402
 disk = WORK / 'staged.qcow2'
 try:
-    staged = overlay_stage.stage(args.source, disk, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'nexus/desktop.args': '--aurora\n'})
+    staged = overlay_stage.stage(args.source, disk, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'nexus/desktop.args': '--aurora\n',
+                                                     # desk3b: the root disk service mounts for the session (polkit: yes for the active session)
+                                                     'usr/libexec/nexus-diskd': OUT / 'nexus-diskd.elf', 'usr/libexec/nexus-polkitd': OUT / 'nexus-polkitd.elf',
+                                                     'usr/libexec/nexus-auth': OUT / 'nexus-auth.elf'})
     print(f'staged {staged >> 10} KiB into {disk.name} over {args.source}', flush=True)
     sticks = {'usb': WORK / 'nexususb.img', 'photos': WORK / 'photos.img'}
     mbr_stick(sticks['usb'], 64 * 1024 * 1024, 32, 'NEXUSUSB', {'HELLO.TXT': b'hello from a USB stick\n', 'DATA/README.TXT': b'nested\n'})

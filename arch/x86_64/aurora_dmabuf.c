@@ -6,7 +6,10 @@
  * DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST + DRM_IOCTL_VIRTGPU_WAIT. The host processes the client's
  * rendering and this transfer in queue order, and WAIT returns after the transfer's fence, so the
  * copy that follows reads finished pixels. Composition itself stays the CPU compositor used for wl_shm.
- * Formats: ARGB8888/XRGB8888, single plane, linear or implicit (DRM_FORMAT_MOD_INVALID) layout. */
+ * Formats: ARGB8888/XRGB8888, single plane, linear or implicit (DRM_FORMAT_MOD_INVALID) layout.
+ * desk3b: screen capture into dma-buf buffers (aurora_screencopy.c: ext-image-copy-capture and wlr-screencopy frames):
+ * the capture writes the mapping and pushes the changed box to the host resource (DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST +
+ * WAIT), so a GPU consumer (a browser importing the PipeWire dma-buf) samples the new frame without a CPU upload. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-server.h>
 #include "aurora_dmabuf.h"
@@ -116,7 +120,7 @@ static struct dmabuf* import(struct params* p, int32_t width, int32_t height, ui
         free(buffer); handle_release(prime.handle); *why = "cannot inspect the GPU buffer"; return NULL;
     }
     buffer->map_size = info.size;
-    buffer->map = mmap(NULL, buffer->map_size, PROT_READ, MAP_SHARED, render_fd, (off_t)map.offset);
+    buffer->map = mmap(NULL, buffer->map_size, PROT_READ | PROT_WRITE, MAP_SHARED, render_fd, (off_t)map.offset);   /* write: capture targets (desk3b) */
     if (buffer->map == MAP_FAILED) { free(buffer); handle_release(prime.handle); *why = "cannot map the GPU buffer"; return NULL; }
     buffer->handle = prime.handle; buffer->width = (uint32_t)width; buffer->height = (uint32_t)height; buffer->format = format;
     buffer->stride = p->stride; buffer->offset = p->offset;
@@ -221,3 +225,30 @@ bool aurora_view_begin(struct aurora_view* view, int32_t x, int32_t y, int32_t w
     return true;
 }
 void aurora_view_end(struct aurora_view* view) { if (view->shm) wl_shm_buffer_end_access(view->shm); }
+/* ---- capture targets (desk3b) ---- */
+bool aurora_dmabuf_device(dev_t* device) {
+    struct stat st; if (render_fd < 0 || fstat(render_fd, &st) || !S_ISCHR(st.st_mode)) return false;
+    *device = st.st_rdev; return true;
+}
+uint8_t* aurora_dmabuf_target(struct wl_resource* resource, int* width, int* height, int* stride, uint32_t* format) {
+    struct dmabuf* buffer = dmabuf_of(resource); if (!buffer || !buffer->map) return NULL;
+    *width = (int)buffer->width; *height = (int)buffer->height; *stride = (int)buffer->stride;
+    *format = buffer->format == FORMAT_ARGB8888 ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+    return buffer->map + buffer->offset;
+}
+bool aurora_dmabuf_flush(struct wl_resource* resource, int32_t x, int32_t y, int32_t w, int32_t h) {
+    struct dmabuf* buffer = dmabuf_of(resource); if (!buffer) return false;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w > (int32_t)buffer->width - x) w = (int32_t)buffer->width - x;
+    if (h > (int32_t)buffer->height - y) h = (int32_t)buffer->height - y;
+    if (w <= 0 || h <= 0) return true;
+    struct transfer t = {buffer->handle, (uint32_t)x, (uint32_t)y, 0, (uint32_t)w, (uint32_t)h, 1, 0,
+                         buffer->offset + (uint32_t)y * buffer->stride + (uint32_t)x * 4, 0, 0};
+    struct wait_request wait = {buffer->handle, 0};
+    if (drm(IOW(0x47, sizeof(t)), &t) || drm(IOWR(0x48, sizeof(wait)), &wait)) {
+        if (logged < 8) { logged++; printf("[64] AURORA DMABUF upload failed errno=%d\n", errno); fflush(stdout); }
+        return false;
+    }
+    return true;
+}
