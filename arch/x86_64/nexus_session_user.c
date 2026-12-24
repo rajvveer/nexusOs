@@ -38,6 +38,7 @@
 #include "aurora_auth.h"
 #include "aurora_session_proto.h"
 #include "nexusd_proto.h"
+#include "privileged.h"
 
 static const int ctl = NEXUS_SESSION_FD;
 static struct aurora_user user;
@@ -104,9 +105,8 @@ static int helper_verify(const char* name, const char* password) {
     }
     close(in[0]);
     size_t length = strlen(password); ssize_t wrote = write(in[1], password, length); ssize_t nl = write(in[1], "\n", 1); close(in[1]);
-    int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (wrote != (ssize_t)length || nl != 1 || !WIFEXITED(status)) return AURORA_AUTH_UNAVAILABLE;
-    return WEXITSTATUS(status);
+    int code = child_status(pid);
+    return wrote != (ssize_t)length || nl != 1 || code < 0 || code > AURORA_AUTH_THROTTLED ? AURORA_AUTH_UNAVAILABLE : code;
 }
 static bool login_shell(const char* shell) {
     static const char* const refused[] = {"/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"};
@@ -351,7 +351,8 @@ static void agent(void) {
 }
 
 int main(int argc, char** argv) {
-    umask(022);
+    privileged_start();
+    umask(022);   /* the session's programs inherit it; private folders are made with their own mode */
     if (argc != 4 || strcmp(argv[1], "start")) { fprintf(stderr, "usage: nexus-session start USER SESSION-ID (from the display server)\n"); return AURORA_AUTH_INVALID; }
     struct stat st; int type = 0; socklen_t length = sizeof(type); struct ucred peer; socklen_t plen = sizeof(peer);
     if (fstat(ctl, &st) || !S_ISSOCK(st.st_mode) || getsockopt(ctl, SOL_SOCKET, SO_TYPE, &type, &length) || type != SOCK_SEQPACKET) {

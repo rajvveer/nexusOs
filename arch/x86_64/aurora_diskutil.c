@@ -41,6 +41,7 @@
 #include "aurora_host.h"
 #include "aurora_launch.h"
 #include "aurora_ui.h"
+#include "privileged.h"
 #include "../../kernel/macui.h"
 #include "../../kernel/window.h"
 extern void aurora_child_disconnect(void);
@@ -102,7 +103,7 @@ static const char* user_home_name(char* out, size_t size) {   /* the desktop use
 }
 
 /* ---------------------------------------------------------------- the helper */
-static int run_tool(char* const argv[], const char* input, char* tail, size_t tail_size) {   /* status; last output line in tail */
+static int run_tool(char* const argv[], const char* input, char* tail, size_t tail_size) {   /* exit status or -1 (child_status); last output line in tail */
     int in[2], out[2]; if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC)) return -1;
     pid_t pid = fork(); if (pid < 0) return -1;
     if (!pid) { dup2(in[0], 0); dup2(out[1], 1); dup2(out[1], 2); execv(argv[0], argv); _exit(127); }
@@ -111,10 +112,10 @@ static int run_tool(char* const argv[], const char* input, char* tail, size_t ta
     char buffer[8192]; size_t used = 0; ssize_t n;
     while ((n = read(out[0], buffer + used, sizeof(buffer) - 1 - used)) > 0) { used += (size_t)n; if (used > sizeof(buffer) - 512) { memmove(buffer, buffer + used - 1024, 1024); used = 1024; } }
     close(out[0]); buffer[used] = 0;
-    int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    int status = child_status(pid);
     while (used && (buffer[used - 1] == '\n' || buffer[used - 1] == ' ')) buffer[--used] = 0;
     char* last = strrchr(buffer, '\n'); snprintf(tail, tail_size, "%s", last ? last + 1 : buffer);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    return status;
 }
 static int result(bool ok, const char* op, const char* dev, const char* detail) {
     printf("[64] AURORA DISKUTIL RESULT op=%s dev=%s ok=%d detail=%s\n", op, dev, ok, detail && *detail ? detail : "-"); fflush(stdout); return ok ? 0 : 1;

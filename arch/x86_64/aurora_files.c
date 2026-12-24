@@ -37,6 +37,7 @@
 #include "aurora_file_types.h"
 #include "aurora_trash.h"
 #include "aurora_steam.h"
+#include "privileged.h"
 #include "../../kernel/window.h"
 extern void aurora_child_disconnect(void);
 
@@ -195,7 +196,7 @@ static uint64_t tree_size(const char* path, int depth) {
     struct stat st; if (depth > 48 || lstat(path, &st)) return 0; if (!S_ISDIR(st.st_mode)) return S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0;
     uint64_t sum = 0; DIR* d = opendir(path); if (!d) return 0; struct dirent* e; while ((e = readdir(d))) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { char next[PATH_MAX]; if (snprintf(next, sizeof(next), "%s/%s", path, e->d_name) < (int)sizeof(next)) sum += tree_size(next, depth + 1); } closedir(d); return sum;
 }
-static int run_tool(char* const argv[], const char* dir) { pid_t pid = fork(); if (!pid) { if (chdir(dir)) _exit(126); int null = open("/dev/null", O_RDWR); if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); } execvp(argv[0], argv); _exit(127); } int status = 0; if (pid < 0) return -1; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {} if (WIFEXITED(status) && !WEXITSTATUS(status)) return 0; return af_fail(WIFEXITED(status) && WEXITSTATUS(status) == 127 ? ENOTSUP : EBADMSG); }
+static int run_tool(char* const argv[], const char* dir) { pid_t pid = fork(); if (!pid) { if (chdir(dir)) _exit(126); int null = open("/dev/null", O_RDWR); if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); } execvp(argv[0], argv); _exit(127); } if (pid < 0) return -1; int status = child_status(pid); return status ? af_fail(status == 127 ? ENOTSUP : EBADMSG) : 0; }
 static bool tar_name(const char* name) { static const char* const kinds[] = {".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst"}; size_t n = strlen(name); for (unsigned i = 0; i < sizeof(kinds) / sizeof(*kinds); i++) { size_t k = strlen(kinds[i]); if (n > k && !strcasecmp(name + n - k, kinds[i])) return true; } return false; }
 static int untar(const char* archive, const char* dir, const char* leaf) {
     char temp[PATH_MAX], dest[PATH_MAX]; if (af_join(temp, dir, ".nexus-extract-XXXXXX") || af_join(dest, dir, leaf) || !mkdtemp(temp)) return -1;

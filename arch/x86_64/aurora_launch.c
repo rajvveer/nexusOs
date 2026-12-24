@@ -13,6 +13,7 @@
 #include "aurora_filekit.h"
 #include "aurora_launch.h"
 #include "aurora_mime.h"
+#include "privileged.h"
 #include "../../kernel/macui.h"
 extern void aurora_child_disconnect(void);
 
@@ -26,9 +27,9 @@ static bool start(const char* folder, const char* program, char* const argv[], c
         for (int i = 0; i < variables; i++) putenv(environment[i]);
         execvp(program, argv); int e = errno; if (write(report[1], &e, sizeof(e))) {} _exit(127);
     }
-    close(report[1]); int status, e = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    close(report[1]); int e = 0, first = child_status(pid);   /* 1: it could not start the second one, which would report */
     ssize_t n; do n = read(report[0], &e, sizeof(e)); while (n < 0 && errno == EINTR); close(report[0]);
-    if (n == (ssize_t)sizeof(e)) { errno = e; return false; }
+    if (n == (ssize_t)sizeof(e) || first == 1) { errno = first == 1 ? EAGAIN : e; return false; }
     return true;
 }
 bool app_start(const char* folder, char* const argv[]) { return start(folder, argv[0], argv, NULL, 0); }
