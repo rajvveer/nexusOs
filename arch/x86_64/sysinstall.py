@@ -60,6 +60,12 @@ UPDATE_CONF = b'''# NexusOS core updates (nexus-update; sourced by /bin/sh as ro
 #VERIFY_COMMAND="sqv --keyring /usr/share/keyrings/nexusos-update.pgp"
 # Trial boots of a new slot before the UEFI loader rolls back to the previous one (1-9).
 #TRIES=3
+# Where updates come from: the folder with nexusos-CHANNEL.txt, its signature and the bundle. https; plain http only
+# works when it is written here (the signatures are checked either way).
+#SOURCE=https://github.com/rajvveer/nexusOs/releases/latest/download
+#CHANNEL=stable
+# What the daily look for updates does: check (only tell), download (fetch it too; installing always waits for you), off.
+#AUTO=download
 '''
 OFF_BY_DEFAULT = {}
 # Disabled-markers earlier installers wrote for units that work now: removed (a user's own `nexusctl disable` stays)
@@ -207,7 +213,10 @@ def install_services(disk, aurora=False, test_units=(), tests=False, fs=None):
         if (OUT / 'portal_test_user.elf').exists(): img.put('/usr/lib/nexus/tests/portal-test', (OUT / 'portal_test_user.elf').read_bytes(), 0o755)
         img.put('/usr/lib/nexus/tests/atspi-watch', (HERE / 'a11y' / 'atspi-watch').read_bytes().replace(b'\r\n', b'\n'), 0o755)   # tests/test_aurora_orca.py
     if not img.exists('/etc/nexus/journald.conf'): img.put('/etc/nexus/journald.conf', JOURNALD_CONF, 0o644)
-    # core updates: the release signing key's public half (arch/x86_64/keys/, provided by the release process)
+    # core updates: this release's number (the version of the factory slot), nexus-update's state folder and the release
+    # signing key's public half (arch/x86_64/keys/, provided by the release process)
+    release = (HERE / 'RELEASE').read_text().strip()
+    img.put('/usr/lib/nexus/release', (release + '\n').encode(), 0o644); img.mkdir('/var/lib/nexus/update')
     if (HERE / 'keys' / 'nexusos-update.pgp').is_file():
         img.put('/usr/share/keyrings/nexusos-update.pgp', (HERE / 'keys' / 'nexusos-update.pgp').read_bytes(), 0o644)
     if not img.exists('/etc/nexus/update.conf'): img.put('/etc/nexus/update.conf', UPDATE_CONF, 0o644)

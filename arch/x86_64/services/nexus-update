@@ -1,38 +1,107 @@
 #!/bin/sh
 # nexus-update: NexusOS core updates (kernel, Aurora, UEFI loader) from signed bundles into A/B boot slots.
 #
-#   nexus-update apply BUNDLE [--allow-downgrade]   verify and install into the other slot; it boots once on trial
-#   nexus-update status                             slots, versions, the booted slot, the last result
+#   nexus-update check                              ask the update server for a newer version
+#   nexus-update download                           check, then fetch the newer version and verify it
+#   nexus-update upgrade [--restart]                install the fetched version (fetches it first when needed); it
+#                                                   starts at the next boot, --restart: now
+#   nexus-update auto                               (nexus-update-fetch.timer) what AUTO in update.conf says, once a day
+#   nexus-update apply BUNDLE [--allow-downgrade]   verify a bundle file and install it into the other slot; it boots
+#                                                   once on trial
+#   nexus-update status                             version, slots, the booted slot, the last results
 #   nexus-update boot-check                         (nexus-update-check.service) make a trial that booted the default,
 #                                                   or record a rollback
 #   nexus-update cancel                             drop a pending trial
 #
+# Exit status: 0 done (check: a newer version exists)  1 error  2 usage  3 nothing newer  4 this installation cannot take
+# core updates  5 no usable connection to the update server  6 refused (signature, size, SHA-256, replay, address)
+# 7 not enough free space  8 another run is active.
+# --status-fd N (3-7): progress as lines like apt's APT::Status-Fd (dlstatus/pmstatus/pmerror:NAME:PERCENT:TEXT).
+#
 # Layout (/boot/nexus, read by the UEFI loader, arch/x86_64/uefi/abslot.c): bootctl (default, trial, tries, nonce),
 # bootcount (the loader's attempt counter, 64 bytes, rewritten in place by the loader), slot-a/ and slot-b/ with
 # kernel.bin, init, BOOTX64.EFI, VERSION, MANIFEST, MANIFEST.sig. A slot without a kernel uses the ESP's kernel and
-# /sbin/init (the factory slot). Bundle format and signature: arch/x86_64/update_bundle.py. The signature check is
-# VERIFY_COMMAND SIGNATURE MANIFEST (exit 0 = good), set in /etc/nexus/update.conf.
+# /sbin/init (the factory slot; its version is /usr/lib/nexus/release). Bundle format and signature:
+# arch/x86_64/update_bundle.py. The signature check is VERIFY_COMMAND SIGNATURE MANIFEST (exit 0 = good), set in
+# /etc/nexus/update.conf.
 # Secure Boot: a bundle's kernel.bin comes with kernel.sig (RSA-2048/SHA-256 of the NexusOS kernel key, the UEFI loader
 # checks it before the slot boots); it is checked here too against /usr/share/nexus/secureboot/kernel.crt. While the
 # firmware's Secure Boot is active (the loader puts nexus.secureboot=1 on the command line) a kernel without a valid
 # kernel.sig is refused, otherwise it is installed with a warning. Slots need an ext4 root: on a FAT32 root (no file
 # permissions, no Debian tools) updates are refused; the loader ignores /boot/nexus there too.
+#
+# Updates from the network: SOURCE/nexusos-CHANNEL.txt (the channel index, update_bundle.py publish-folder) with its
+# signature, made by the same key as a bundle's. The server and the network are not trusted: nothing in the index is used
+# before its signature is checked; an index older than the newest one seen is refused (an old release cannot be offered
+# again), as is a version that is not newer than the running one. The bundle must have exactly the size and SHA-256 of
+# the index and then pass its own signature check. What an attacker on the network can still do is to answer with nothing
+# or with the newest index this system knows: `status` shows its date. wget runs as an unprivileged user without
+# capabilities or any writable file: the bytes go through a pipe, cut at the size that is expected. Redirects are
+# followed here, only to https (plain http only if SOURCE itself is http).
+# $STATE (root writes, everyone reads): state (what Software and the desktop show), last (the last install or boot
+# result), index (the newest index), seen-CHANNEL (its date), failed (the version that was rolled back), checked (time of
+# the last answer). $STATE/download (root only): the fetched bundle, or the part of it that has arrived.
 set -u
-PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+CONF=/etc/nexus/update.conf
 BOOT=/boot/nexus
 STATE=/var/lib/nexus/update
+RELEASE=/usr/lib/nexus/release
+CMDLINE=/proc/cmdline
+FIRMWARE=/sys/firmware/efi
 VERIFY_COMMAND="sqv --keyring /usr/share/keyrings/nexusos-update.pgp"
 KERNEL_CERT=/usr/share/nexus/secureboot/kernel.crt
 TRIES=3
-[ -r /etc/nexus/update.conf ] && . /etc/nexus/update.conf
+SOURCE=https://github.com/rajvveer/nexusOs/releases/latest/download
+CHANNEL=stable
+AUTO=download
+[ -r "$CONF" ] && . "$CONF"
+NET=$STATE/download
+VERSION_RE='[0-9][0-9A-Za-z.+~-]{0,63}'
+MIB=1048576
+WORK="" WATCHER="" STATUS="" QUIET="" RECORD=""
 
 say() { echo "nexus-update: $*"; }
-die() { echo "nexus-update: $*" >&2; [ -n "${WORK:-}" ] && rm -rf "$WORK"; exit 1; }
 log() { logger -t nexus-update -- "$*" 2>/dev/null || true; }
+tell() { [ -z "$STATUS" ] || echo "$1" >&8; } 2>/dev/null   # a progress line for the user interface
+cleanup() {
+    [ -z "$WATCHER" ] || { kill "$WATCHER"; wait "$WATCHER"; } 2>/dev/null
+    [ -z "$WORK" ] || rm -rf "$WORK"
+    WATCHER="" WORK=""
+}
+fail() {   # exit status, reason: said, shown in Software (network actions), end
+    code=$1; shift; cleanup
+    if [ -n "$QUIET" ] && [ "$code" = 5 ]; then [ -z "$RECORD" ] || write_state "" ""; exit 5; fi   # the timer, offline
+    echo "nexus-update: $*" >&2
+    tell "pmerror:nexusos:0:$*"
+    [ -z "$RECORD" ] || write_state "" "$code $*"
+    exit "$code"
+}
+die() { fail 1 "$*"; }
+trap cleanup EXIT
+trap 'exit 143' TERM; trap 'exit 130' INT; trap 'exit 129' HUP; trap '' PIPE   # a closed window does not stop an update
+
 ctl() { sed -n "s/^$1=//p" "$BOOT/bootctl" 2>/dev/null | tail -1; }
-arg() { tr ' ' '\n' < /proc/cmdline 2>/dev/null | sed -n "s/^$1=//p" | tail -1; }
-version_of() { if [ -s "$BOOT/slot-$1/VERSION" ]; then cat "$BOOT/slot-$1/VERSION"; else echo factory; fi; }
+arg() { tr ' ' '\n' < "$CMDLINE" 2>/dev/null | sed -n "s/^$1=//p" | tail -1; }
+first() { head -n 1 "$1" 2>/dev/null; }
+size_of() { stat -c %s "$1" 2>/dev/null || echo 0; }
+uptime_seconds() { read -r up rest < /proc/uptime; echo "${up%%.*}"; }
+# the whole text is one line of this form (grep alone accepts a text when one of its lines is good)
+matches() { [ "$(printf '%s\n' "$1" | wc -l)" -eq 1 ] && printf '%s\n' "$1" | grep -Eqx "$2"; }
+is_version() { matches "$1" "$VERSION_RE"; }
+newer() { [ "$2" = factory ] || dpkg --compare-versions "$1" gt "$2" 2>/dev/null; }
+mib() { echo "$(($1 / MIB)).$((($1 % MIB) * 10 / MIB)) MB"; }
+sha_of() { sha256sum < "$1" 2>/dev/null | cut -d' ' -f1; }
+clean() { printf '%s' "$1" | tr -cd ' -~' | cut -c1-200; }   # text from the network, for messages
+# the factory slot has the version of the release that is installed on the disk
+factory_version() { v=$(first "$RELEASE"); if is_version "$v"; then echo "$v"; else echo factory; fi; }
+version_of() { if [ -s "$BOOT/slot-$1/VERSION" ]; then cat "$BOOT/slot-$1/VERSION"; else factory_version; fi; }
+running_version() { slot=$(arg nexus.slot); case "$slot" in a|b) version_of "$slot" ;; *) factory_version ;; esac; }
 other() { if [ "$1" = a ]; then echo b; else echo a; fi; }
+pending_slot() { p=$(ctl trial); case "$p" in a|b) echo "$p" ;; esac; }
+# small state files are replaced atomically and reach the disk before their new name (a power cut leaves old or new)
+put() { printf '%s\n' "$2" > "$1.new" && sync "$1.new" 2>/dev/null; mv -f "$1.new" "$1"; }
 # bootctl and bootcount are replaced atomically (written beside, synced, renamed)
 write_ctl() {   # default trial nonce
     printf '# NexusOS boot slots (nexus-update; read by the UEFI loader)\ndefault=%s\ntrial=%s\ntries=%s\nnonce=%s\n' "$1" "$2" "$TRIES" "$3" > "$BOOT/bootctl.new" &&
@@ -44,11 +113,250 @@ write_count() {   # nonce: the 64-byte counter the loader rewrites in place
     [ "$(wc -c < "$BOOT/bootcount.new")" -eq 64 ] && mv -f "$BOOT/bootcount.new" "$BOOT/bootcount" && sync
 }
 need_root() { [ "$(id -u)" = 0 ] || die "$1 needs root (sudo nexus-update $1)"; }
-# the root must be ext4 (statfs magic ef53): a FAT32 root cannot hold slots safely
-need_ext4_root() {
-    magic=$(stat -f -c %t / 2>/dev/null)
-    [ "$magic" = ef53 ] || die "core updates need the full NexusOS system on an ext4 root; this root is $(stat -f -c %T / 2>/dev/null || echo unknown). Upgrade the disk first (Settings > System > Upgrade to the full system, or on the host: python -I arch/x86_64/migrate_disk.py)"
+# Why this installation cannot boot from update slots (nothing: it can). The root must be ext4 (statfs magic ef53: a FAT32
+# root cannot hold slots safely), readable for the UEFI loader (not LUKS, LVM; /boot on it) and started by UEFI.
+unsupported() {
+    if [ "$(stat -f -c %t / 2>/dev/null)" != ef53 ]; then
+        echo "core updates need the full NexusOS system on an ext4 root; this root is $(stat -f -c %T / 2>/dev/null || echo unknown). Upgrade the disk first (Settings > System > Upgrade to the full system, or on the host: python -I arch/x86_64/migrate_disk.py)"; return
+    fi
+    device=""; while read -r dev dir rest; do [ "$dir" != / ] || device=$dev; done < /proc/mounts 2>/dev/null
+    case "$device" in /dev/mapper/*|/dev/dm-*) echo "this system disk is encrypted or a logical volume: the UEFI loader cannot read the update slots on it, so it cannot take core updates this way"; return ;; esac
+    if [ -d /boot ] && [ "$(stat -c %d /boot)" != "$(stat -c %d /)" ]; then echo "/boot is a file system of its own: the UEFI loader looks for the update slots on the root file system, so this installation cannot take core updates this way"; return; fi
+    if [ ! -d "$FIRMWARE" ] && [ -z "$(arg nexus.slot)" ]; then echo "this computer did not start through UEFI: only the UEFI loader has the two update slots, so this installation cannot take core updates this way"; fi
 }
+need_slots() { why=$(unsupported); [ -z "$why" ] || fail 4 "$why"; }
+# one run at a time; the lock file is root's alone, so no other user can hold it. 1: another run has it, 2: no folder
+take_lock() {   # seconds to wait
+    mkdir -p "$STATE" && (umask 077; : >> "$STATE/lock") 2>/dev/null || return 2
+    exec 9> "$STATE/lock"
+    flock -w "$1" 9 || return 1
+    rm -rf "$STATE"/apply.??????   # left by a power cut
+}
+lock() { take_lock "$1" || { [ $? = 1 ] || die "cannot write $STATE"; fail 8 "another update run is active (NexusOS may be fetching an update in the background); try again in a few minutes"; }; }
+need_space() {   # bytes beyond a reserve of 64 MiB
+    free=$(stat -f -c '%a %S' "$STATE" 2>/dev/null) || return 0
+    blocks=${free% *}; free=$((blocks * ${free#* }))
+    [ "$free" -ge $(($1 + 64 * MIB)) ] || fail 7 "not enough free space on the system disk: the update needs $(mib $(($1 + 64 * MIB))), $(mib "$free") are free"
+}
+
+# ---- the channel index and the state the user interface reads
+field() { sed -n "/^$2: /{s///p;q;}" "$1" 2>/dev/null; }
+stamp() { matches "$1" '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' && printf '%s' "$1" | tr -cd 0-9; }
+# a verified index -> I_VERSION I_DATE I_NAME I_SIZE I_SHA; 1: not a complete index of this channel
+load_index() {
+    [ "$(first "$1")" = "NexusOS-Channel: 1" ] && [ "$(field "$1" Channel)" = "$CHANNEL" ] || return 1
+    I_VERSION=$(field "$1" Version); I_DATE=$(field "$1" Date); line=$(field "$1" Bundle)
+    is_version "$I_VERSION" && stamp "$I_DATE" >/dev/null || return 1
+    matches "$line" '[0-9A-Za-z][0-9A-Za-z._-]{0,120}\.nxu [1-9][0-9]{0,9} [0-9a-f]{64}' || return 1
+    I_NAME=${line%% *}; I_SHA=${line##* }; I_SIZE=${line#* }; I_SIZE=${I_SIZE% *}
+    [ "$I_SIZE" -le $((1024 * MIB)) ]
+}
+fetched() { [ -f "$NET/bundle.nxu" ] && [ "$(first "$NET/fetched")" = "$I_SHA $I_VERSION" ]; }
+# $STATE/state from the facts on the disk; it is only parsed, never sourced. Status: none (never asked), current,
+# available, ready (fetched), installed (starts at the next boot), rolled-back (did not start), unsupported
+write_state() (   # activity ("downloading 42"), error ("5 no connection")
+    run=$(running_version); pending=$(pending_slot); status=none; version=""; have=""; why=""
+    if [ -s "$STATE/index" ] && load_index "$STATE/index"; then have=1; fi
+    if [ -n "$pending" ]; then status=installed; version=$(version_of "$pending")
+    elif why=$(unsupported); [ -n "$why" ]; then status=unsupported
+    elif [ -n "$have" ] && newer "$I_VERSION" "$run"; then
+        version=$I_VERSION
+        if fetched; then status=ready; elif [ "$version" = "$(first "$STATE/failed")" ]; then status=rolled-back; else status=available; fi
+    elif [ -n "$have" ]; then status=current; fi
+    {
+        printf 'Status: %s\nRunning: %s\n' "$status" "$run"
+        [ -z "$version" ] || printf 'Version: %s\n' "$version"
+        [ -z "$why" ] || printf 'Reason: %s\n' "$why"
+        [ -z "$have" ] || printf 'Date: %s\n' "$I_DATE"
+        [ ! -s "$STATE/checked" ] || printf 'Checked: %s\n' "$(first "$STATE/checked" | tr -cd 0-9)"
+        [ ! -s "$STATE/last" ] || printf 'Last: %s\n' "$(first "$STATE/last")"
+        [ -z "${1:-}" ] || printf 'Activity: %s\nPid: %s\n' "$1" "$$"
+        [ -z "${2:-}" ] || printf 'Error: %s\n' "$2"
+        if [ -n "$have" ] && [ "$version" = "$I_VERSION" ]; then
+            printf 'Size: %s\n' "$I_SIZE"; grep -m 20 '^Notes: ' "$STATE/index" | tr -d '\000-\010\013-\037\177'
+        fi
+    } > "$STATE/state.new" && mv -f "$STATE/state.new" "$STATE/state"
+)
+
+# ---- the network
+address_ok() {   # https; http too when the configured SOURCE is http
+    case "$SOURCE" in http://*) scheme='https?' ;; *) scheme=https ;; esac
+    [ "${#1}" -le 4096 ] && matches "$1" "$scheme://[0-9A-Za-z]([0-9A-Za-z.-]*[0-9A-Za-z])?(:[0-9]{1,5})?(/[!-~]*)?"
+}
+# One request: the body goes through a pipe and is cut at the limit; wget has no file it can write, no capabilities, no
+# home, and ulimit cuts its messages. Redirects are only reported.
+request() {   # url file limit seconds -> HTTP (000: no answer), LOCATION, RESULT (wget's exit status)
+    offset=$(size_of "$2"); start=""; [ "$offset" = 0 ] || start=--start-pos=$offset
+    : > "$NET/log"; echo 1 > "$NET/exit"
+    {
+        ( ulimit -f 512; exec env -i PATH="$PATH" LC_ALL=C HOME=/nonexistent timeout -k 5 "$4" setpriv --reuid "$NETUSER" --regid 65534 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all \
+            wget -nv -S --max-redirect=0 --tries=1 --timeout=30 --no-hsts --no-cookies --no-netrc --no-iri -U nexus-update $start -O - -- "$1" ) < /dev/null 2> "$NET/log"
+        echo $? > "$NET/exit"
+    } 8>&- 9>&- | head -c $(($3 - offset)) >> "$2" 2>/dev/null
+    RESULT=$(cat "$NET/exit"); HTTP=$(sed -n 's/^ *HTTP\/[0-9.]* \([0-9][0-9][0-9]\).*/\1/p' "$NET/log" | tail -n 1); HTTP=${HTTP:-000}
+    LOCATION=$(sed -n 's/^ *[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]: *//p' "$NET/log" | tail -n 1 | tr -d '\r')
+}
+# A request with its redirects: 0 good, else WHY = "EXIT-STATUS REASON"
+follow() {   # url file limit seconds
+    at=$1; hops=0
+    while request "$at" "$2" "$3" "$4"; case "$HTTP" in 301|302|303|307|308) true ;; *) false ;; esac; do
+        hops=$((hops + 1)); [ "$hops" -le 8 ] || { WHY="6 the update server redirects in a circle"; return 1; }
+        case "$LOCATION" in /*) LOCATION=$(printf '%s' "$at" | sed 's,^\([a-z]*://[^/]*\).*,\1,')$LOCATION ;; esac
+        address_ok "$LOCATION" || { WHY="6 refused: the update server points to an address that is not https: $(clean "$LOCATION")"; return 1; }
+        at=$LOCATION
+    done
+    case "$HTTP:$RESULT" in
+        *:0) return 0 ;;
+        [45]*) WHY="5 the update server answers with an error (HTTP $HTTP)" ;;
+        *:124|*:137) WHY="5 the update server is too slow" ;;
+        *:5) WHY="5 the update server's certificate is not valid (is the clock of this computer right?)" ;;
+        000:[3478]) WHY="5 no connection to the update server" ;;
+        000:*) WHY="1 cannot start the download: $(clean "$(grep -m 1 . "$NET/log")")" ;;   # setpriv, wget's options
+        *) WHY="5 the connection to the update server broke off" ;;
+    esac
+    return 1
+}
+gave_up() { fail "${WHY%% *}" "${WHY#* }"; }
+small() {   # name file limit: a small file, whole
+    : > "$2"
+    if ! follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; then
+        [ "$HTTP" != 404 ] || fail 5 "the update server has no update information for channel $CHANNEL"
+        gave_up
+    fi
+    [ "$(size_of "$2")" -le "$3" ] || fail 6 "refused: $1 on the update server is larger than an index can be"
+}
+prepare_network() {
+    need_slots
+    address_ok "$SOURCE/" || die "SOURCE in $CONF is not an https address"
+    matches "$CHANNEL" '[a-z][a-z0-9-]{0,31}' || die "CHANNEL in $CONF is not a channel name"
+    for tool in wget setpriv timeout; do command -v $tool >/dev/null 2>&1 || die "$tool is not installed"; done
+    if id -u _apt >/dev/null 2>&1; then NETUSER=_apt; else NETUSER=nobody; fi
+    [ -d "$NET" ] || (umask 077; mkdir "$NET") || die "cannot write $STATE"
+}
+# The newest index of the channel, signature first, then its age: I_*, $STATE/index. 1: it offers nothing newer
+get_index() {
+    write_state checking ""; [ -n "$QUIET" ] || say "asking ${SOURCE#*://} (channel $CHANNEL)"; tell "dlstatus:1:0:Looking for a new version"
+    good=""; name=nexusos-$CHANNEL.txt
+    for attempt in 1 2; do   # twice: a release that is being replaced right now has a new index and an old signature
+        [ $attempt = 1 ] || sleep 3
+        small "$name" "$NET/index" 65536; small "$name.sig" "$NET/index.sig" 8192
+        # shellcheck disable=SC2086
+        if $VERIFY_COMMAND "$NET/index.sig" "$NET/index" > "$NET/verify.log" 2>&1 9>&-; then good=1; break; fi
+    done
+    if [ -z "$good" ]; then
+        log "refused the update information of $SOURCE: bad signature"
+        fail 6 "refused: the update information is not signed by NexusOS (or the clock of this computer is wrong)"
+    fi
+    seen=$(first "$STATE/seen-$CHANNEL"); [ -n "$(stamp "$seen")" ] || seen=""
+    if [ -z "$seen" ] && [ -s "$STATE/index" ] && load_index "$STATE/index"; then seen=$I_DATE; fi
+    load_index "$NET/index" || fail 6 "refused: the signed update information is not one of channel $CHANNEL"
+    if [ -n "$seen" ] && [ "$(stamp "$I_DATE")" -lt "$(stamp "$seen")" ]; then
+        log "refused update information of $I_DATE: $seen was seen already"
+        fail 6 "refused: the update server offers old information ($I_DATE, but $seen is known already)"
+    fi
+    put "$STATE/seen-$CHANNEL" "$I_DATE" && sync "$NET/index" && mv -f "$NET/index" "$STATE/index" && put "$STATE/checked" "$(date +%s)" || die "cannot write $STATE"
+    fetched || rm -f "$NET/bundle.nxu" "$NET/fetched"   # another version is offered now
+    run=$(running_version); newer "$I_VERSION" "$run"
+}
+watch() {   # the progress of the download, once a second
+    shown=-1; saved=0
+    while kill -0 $$ 2>/dev/null; do
+        have=$(size_of "$NET/bundle.part"); percent=$((have * 100 / I_SIZE)); [ $percent -le 100 ] || percent=100
+        if [ $percent != $shown ]; then shown=$percent; tell "dlstatus:1:$percent:Downloading NexusOS $I_VERSION ($(mib "$have") of $(mib "$I_SIZE"))"; fi
+        if [ $((percent - saved)) -ge 5 ]; then saved=$percent; write_state "downloading $percent" ""; fi
+        sleep 1
+    done
+}
+# $NET/bundle.part grows to I_SIZE bytes; broken connections are resumed, by the next run too
+receive() {
+    end=$(($(uptime_seconds) + 120 + I_SIZE / 1024)); idle=0; short=0
+    while have=$(size_of "$NET/bundle.part"); [ "$have" -lt "$I_SIZE" ]; do
+        left=$((end - $(uptime_seconds))); [ $left -gt 0 ] || fail 5 "the update server is too slow; the next try continues at $(mib "$have")"
+        if follow "$SOURCE/$I_NAME" "$NET/bundle.part" $((I_SIZE + 1)) $left; then
+            now=$(size_of "$NET/bundle.part"); short=$((short + 1))
+            if [ "$now" -lt "$I_SIZE" ] && [ $short -ge 2 ]; then rm -f "$NET/bundle.part"; fail 6 "refused: the update on the server is shorter than its signed size"; fi
+            continue
+        fi
+        now=$(size_of "$NET/bundle.part"); need_space $((I_SIZE - now))
+        case "${WHY%% *}:$HTTP" in 5:4*) gave_up ;; 5:*) ;; *) gave_up ;; esac
+        if [ $((now - have)) -ge 65536 ]; then idle=0; else idle=$((idle + 1)); fi
+        [ $idle -lt 4 ] || fail 5 "${WHY#* }; the next try continues at $(mib "$now")"
+        sleep $((idle * 3 + 1))
+    done
+    [ "$have" = "$I_SIZE" ] || { rm -f "$NET/bundle.part"; fail 6 "refused: the update on the server is larger than its signed size"; }
+}
+download() {   # the bundle the index names -> $NET/bundle.nxu, verified
+    if fetched; then say "version $I_VERSION is downloaded already"; return 0; fi
+    part=$NET/bundle.part; [ "$(first "$NET/part-of")" = "$I_SHA" ] || rm -f "$part"
+    put "$NET/part-of" "$I_SHA" || die "cannot write $NET"
+    old=$(size_of "$part"); need_space $((3 * I_SIZE - old))   # the file, its unpacked members, the slot
+    say "downloading $I_NAME ($(mib "$I_SIZE"))$([ "$old" = 0 ] || echo ", continuing at $(mib "$old")")"
+    write_state "downloading 0" ""; watch 2>/dev/null & WATCHER=$!
+    receive
+    if [ "$(sha_of "$part")" != "$I_SHA" ] && [ "$old" != 0 ]; then   # the part from an earlier run was bad: once more, whole
+        say "the resumed file is damaged: downloading it again"; rm -f "$part"; receive
+    fi
+    { kill $WATCHER; wait $WATCHER; } 2>/dev/null; WATCHER=""
+    [ "$(sha_of "$part")" = "$I_SHA" ] || { rm -f "$part"; log "refused $I_NAME: wrong SHA-256"; fail 6 "refused: the update on the server is not the one that was signed (SHA-256)"; }
+    tell "dlstatus:1:100:Checking the signature"
+    WORK=$(mktemp -d "$STATE/apply.XXXXXX") || die "no work directory"
+    if ! (RECORD="" STATUS=""; open_bundle "$part"; [ "$version" = "$I_VERSION" ] || die "the bundle is version $version, the update information says $I_VERSION"); then
+        rm -f "$part"; log "refused $I_NAME: not a valid bundle of version $I_VERSION"; fail 6 "refused: the downloaded update is not a valid NexusOS bundle of version $I_VERSION"
+    fi
+    rm -rf "$WORK"; WORK=""
+    sync "$part" && mv -f "$part" "$NET/bundle.nxu" && put "$NET/fetched" "$I_SHA $I_VERSION" || die "cannot write $NET"
+    log "downloaded version $I_VERSION"; say "version $I_VERSION is downloaded and verified"
+}
+offer() { say "version $I_VERSION is available ($(mib "$I_SIZE"), $(echo "$I_DATE" | cut -c1-10)); this system runs $run"; }
+nothing() { say "NexusOS $run is up to date (channel $CHANNEL, information of $I_DATE)"; tell "pmstatus:nexusos:100:NexusOS is up to date"; exit 3; }
+
+check() {
+    need_root check; lock 0; RECORD=1; prepare_network
+    if get_index; then write_state "" ""; offer; tell "pmstatus:nexusos:100:NexusOS $I_VERSION is available"; else write_state "" ""; nothing; fi
+}
+fetch() {
+    need_root download; lock 0; RECORD=1; prepare_network
+    get_index || { write_state "" ""; nothing; }
+    pending=$(pending_slot)
+    if [ -n "$pending" ] && [ "$(version_of "$pending")" = "$I_VERSION" ]; then write_state "" ""; say "version $I_VERSION is installed already; it starts at the next boot"; return 0; fi
+    offer; download; write_state "" ""; tell "pmstatus:nexusos:100:NexusOS $I_VERSION is ready to install"
+}
+restart() {
+    [ -n "$RESTART" ] || return 0
+    say "restarting"; tell "pmstatus:nexusos:100:Restarting"
+    dbus-send --system --print-reply --reply-timeout=20000 --dest=org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager.Reboot boolean:false > /dev/null 2>&1 9>&- ||
+        fail 1 "the update is installed, but the restart could not be started: restart the computer yourself"
+}
+upgrade() {
+    need_root upgrade; lock 0; RECORD=1; need_slots
+    pending=$(pending_slot)
+    if [ -n "$pending" ]; then say "version $(version_of "$pending") is installed already; it starts at the next boot"; restart; return 0; fi
+    # what is on the disk was offered and verified: no network needed (unless a power cut damaged it)
+    if ! { [ -s "$STATE/index" ] && load_index "$STATE/index" && fetched && [ "$(sha_of "$NET/bundle.nxu")" = "$I_SHA" ] && newer "$I_VERSION" "$(running_version)"; }; then
+        rm -f "$NET/bundle.nxu" "$NET/fetched"
+        prepare_network; get_index || { write_state "" ""; nothing; }
+        download
+    fi
+    write_state installing ""; tell "pmstatus:nexusos:5:Installing NexusOS $I_VERSION"
+    apply "$NET/bundle.nxu" "" "$I_VERSION"
+    rm -f "$NET/bundle.nxu" "$NET/fetched" "$NET/part-of"; write_state "" ""
+    tell "pmstatus:nexusos:100:NexusOS $I_VERSION is installed"; restart
+}
+# The timer asks every few hours; one answer in 20 hours is enough. Without a connection it is silent.
+auto() {
+    need_root auto
+    [ "$AUTO" != off ] || return 0
+    take_lock 0 || return 0
+    write_state "" ""; [ -z "$(unsupported)" ] && [ -z "$(pending_slot)" ] || return 0
+    checked=$(first "$STATE/checked" | tr -cd 0-9); age=$(($(date +%s) - ${checked:-0}))
+    if [ $age -ge 0 ] && [ $age -lt 72000 ]; then   # asked today: only an interrupted download goes on
+        [ "$AUTO" != check ] && [ "$(field "$STATE/state" Status)" = available ] || return 0
+    fi
+    ( QUIET=1 RECORD=1; prepare_network; get_index || { write_state "" ""; exit 3; }
+      offer; if [ "$AUTO" != check ] && [ "$I_VERSION" != "$(first "$STATE/failed")" ]; then download; fi; write_state "" "" )
+    code=$?; case $code in 3|4|5|7) return 0 ;; *) return $code ;; esac   # a refusal (6) makes the unit fail: it is in the log
+}
+
 # kernel.sig against the kernel certificate: 0 good, 1 bad, 2 cannot check (no openssl or certificate)
 kernel_signature() {
     command -v openssl >/dev/null 2>&1 && [ -r "$KERNEL_CERT" ] || return 2
@@ -57,39 +365,46 @@ kernel_signature() {
     return 1
 }
 
-apply() {
-    need_root apply
-    need_ext4_root
-    bundle=$1; allow=${2:-}
-    [ -f "$bundle" ] || die "no such bundle: $bundle"
-    mkdir -p "$STATE" "$BOOT" || die "cannot create $BOOT"
-    WORK=$(mktemp -d "$STATE/apply.XXXXXX") || die "no work directory"
-    tar -tf "$bundle" > "$WORK/members" 2>/dev/null || die "not a NexusOS update bundle (tar)"
+open_bundle() {   # bundle -> $WORK/{members,MANIFEST,MANIFEST.sig} with a good signature, $version
+    tar -tf "$1" > "$WORK/members" 2>/dev/null || die "not a NexusOS update bundle (tar)"
     # regular files only: no links, devices or folders that extraction would create
-    tar -tvf "$bundle" 2>/dev/null | cut -c1 | grep -qv '^-' && die "the bundle holds something other than regular files"
+    tar -tvf "$1" 2>/dev/null | cut -c1 | grep -v '^-' > /dev/null && die "the bundle holds something other than regular files"
     seen=""
     while read -r member; do
         case "$member" in MANIFEST|MANIFEST.sig|kernel.bin|kernel.sig|init|BOOTX64.EFI) ;; *) die "unexpected member in the bundle: $member" ;; esac
         case " $seen " in *" $member "*) die "duplicate member in the bundle: $member" ;; esac
         seen="$seen $member"
     done < "$WORK/members"
-    tar -xf "$bundle" -C "$WORK" --no-same-owner --no-same-permissions MANIFEST MANIFEST.sig 2>/dev/null || die "the bundle has no MANIFEST/MANIFEST.sig"
+    tar -xf "$1" -C "$WORK" --no-same-owner --no-same-permissions MANIFEST MANIFEST.sig 2>/dev/null || die "the bundle has no MANIFEST/MANIFEST.sig"
     # shellcheck disable=SC2086
-    $VERIFY_COMMAND "$WORK/MANIFEST.sig" "$WORK/MANIFEST" >"$WORK/verify.log" 2>&1 || { cat "$WORK/verify.log" >&2; log "rejected $bundle: bad signature"; die "the bundle's signature is not valid: not installed"; }
+    $VERIFY_COMMAND "$WORK/MANIFEST.sig" "$WORK/MANIFEST" >"$WORK/verify.log" 2>&1 || { cat "$WORK/verify.log" >&2; log "rejected $1: bad signature"; die "the bundle's signature is not valid: not installed"; }
     [ "$(head -1 "$WORK/MANIFEST")" = "NexusOS-Update: 1" ] || die "unknown bundle format"
     version=$(sed -n 's/^Version: //p' "$WORK/MANIFEST" | head -1)
-    printf '%s' "$version" | grep -Eq '^[0-9][0-9A-Za-z.+~-]{0,63}$' || die "bad version in the manifest"
+    is_version "$version" || die "bad version in the manifest"
+}
+
+apply() {   # bundle, --allow-downgrade, the version it must have ("": any)
+    need_root apply
+    need_slots
+    bundle=$1; allow=${2:-}
+    [ -f "$bundle" ] || die "no such bundle: $bundle"
+    mkdir -p "$STATE" "$BOOT" || die "cannot create $BOOT"
+    need_space $((2 * $(size_of "$bundle")))
+    WORK=$(mktemp -d "$STATE/apply.XXXXXX") || die "no work directory"
+    open_bundle "$bundle"
+    [ -z "${3:-}" ] || [ "$version" = "$3" ] || die "the bundle is version $version, not $3: not installed"
     default=$(ctl default); [ "$default" = a ] || [ "$default" = b ] || default=a
     target=$(other "$default"); current=$(version_of "$default")
-    if [ "$current" != factory ] && ! dpkg --compare-versions "$version" gt "$current" && [ "$allow" != --allow-downgrade ]; then
+    if ! newer "$version" "$current" && [ "$allow" != --allow-downgrade ]; then
         die "version $version is not newer than the running $current (--allow-downgrade to install it anyway)"
     fi
     files=$(sed -n 's/^File: //p' "$WORK/MANIFEST")
     [ -n "$files" ] || die "the manifest lists no files"
+    tell "pmstatus:nexusos:20:Checking NexusOS $version"
     echo "$files" | while read -r name size sum; do
         case "$name" in kernel.bin|kernel.sig|init|BOOTX64.EFI) ;; *) exit 3 ;; esac
         tar -xf "$bundle" -C "$WORK" --no-same-owner --no-same-permissions "$name" 2>/dev/null || exit 4
-        [ "$(wc -c < "$WORK/$name")" = "$size" ] || exit 5
+        [ -f "$WORK/$name" ] && [ ! -L "$WORK/$name" ] && [ "$(wc -c < "$WORK/$name")" = "$size" ] || exit 5
         [ "$(sha256sum "$WORK/$name" | cut -d' ' -f1)" = "$sum" ] || exit 6
     done || die "a bundle file does not match its signed manifest (name, size or SHA-256): not installed"
     # every member must be listed (the manifest is what is signed)
@@ -110,6 +425,7 @@ apply() {
             say "warning: the bundle's kernel is not signed for Secure Boot; it will not boot once Secure Boot is turned on"
         fi
     fi
+    tell "pmstatus:nexusos:50:Installing NexusOS $version"
     rm -rf "$BOOT/slot-$target.new"; mkdir -p "$BOOT/slot-$target.new" || die "cannot write $BOOT"
     for name in kernel.bin kernel.sig init BOOTX64.EFI; do
         [ -f "$WORK/$name" ] && { cp "$WORK/$name" "$BOOT/slot-$target.new/$name" || die "cannot copy $name"; }
@@ -132,47 +448,72 @@ apply() {
 boot_check() {
     need_root boot-check
     [ -f "$BOOT/bootctl" ] || exit 0
+    take_lock 20   # whatever it says: a trial that booted must be recorded
     slot=$(arg nexus.slot); trial=$(arg nexus.trial); rollback=$(arg nexus.rollback)
     default=$(ctl default); pending=$(ctl trial); nonce=$(ctl nonce)
     if [ -n "$rollback" ] && [ "$rollback" = "$pending" ]; then
         write_ctl "$default" none ""
-        printf 'rolled-back %s slot=%s\n' "$(version_of "$rollback")" "$rollback" > "$STATE/last"
-        log "slot $rollback (version $(version_of "$rollback")) did not start; running slot $default again"
+        bad=$(version_of "$rollback")
+        printf 'rolled-back %s slot=%s nonce=%s\n' "$bad" "$rollback" "$nonce" > "$STATE/last"; put "$STATE/failed" "$bad"
+        log "slot $rollback (version $bad) did not start; running slot $default again"
         say "the update in slot $rollback did not start: rolled back to slot $default ($(version_of "$default"))"
-        return 0
-    fi
-    if [ -n "$trial" ] && [ "$trial" = "$nonce" ] && [ "$slot" = "$pending" ]; then
+    elif [ -n "$trial" ] && [ "$trial" = "$nonce" ] && [ "$slot" = "$pending" ]; then
         write_ctl "$slot" none ""
-        printf 'updated %s slot=%s\n' "$(version_of "$slot")" "$slot" > "$STATE/last"
+        printf 'updated %s slot=%s nonce=%s\n' "$(version_of "$slot")" "$slot" "$nonce" > "$STATE/last"; rm -f "$STATE/failed"
         log "slot $slot (version $(version_of "$slot")) booted: it is the default now"
         say "slot $slot booted: version $(version_of "$slot") is the default now"
     fi
+    write_state "" ""
     return 0
 }
 
 status() {
-    default=$(ctl default); pending=$(ctl trial)
+    default=$(ctl default); pending=$(ctl trial); why=$(unsupported)
+    echo "Version:       $(running_version)"
     echo "Booted slot:   $(arg nexus.slot | grep . || echo "none (no A/B boot)")"
     echo "Secure Boot:   $([ "$(arg nexus.secureboot)" = 1 ] && echo active || echo "not active (or not a UEFI boot)")"
     echo "Default slot:  ${default:-a} ($(version_of "${default:-a}"))"
     if [ -n "$pending" ] && [ "$pending" != none ]; then echo "Pending trial: $pending ($(version_of "$pending"))"; else echo "Pending trial: none"; fi
-    for s in a b; do echo "Slot $s:        $(version_of $s)$([ -f "$BOOT/slot-$s/kernel.bin" ] && echo ' kernel')$([ -f "$BOOT/slot-$s/init" ] && echo ' init')$([ -f "$BOOT/slot-$s/BOOTX64.EFI" ] && echo ' loader')"; done
+    for s in a b; do echo "Slot $s:        $(version_of $s)$([ -s "$BOOT/slot-$s/VERSION" ] || echo ' (factory)')$([ -f "$BOOT/slot-$s/kernel.bin" ] && echo ' kernel')$([ -f "$BOOT/slot-$s/init" ] && echo ' init')$([ -f "$BOOT/slot-$s/BOOTX64.EFI" ] && echo ' loader')"; done
     [ -s "$STATE/last" ] && echo "Last result:   $(cat "$STATE/last")"
     [ -s "$BOOT/bootcount" ] && echo "Boot counter:  $(head -c 64 "$BOOT/bootcount" | tr -d '\n')"
+    if [ -n "$why" ]; then echo "Updates:       not possible: $why"; return 0; fi
+    echo "Updates:       channel $CHANNEL of $SOURCE, automatic: $AUTO"
+    checked=$(first "$STATE/checked" | tr -cd 0-9)
+    if [ -n "$checked" ] && [ -s "$STATE/index" ] && load_index "$STATE/index"; then
+        echo "Last answer:   $(date -d "@$checked" '+%Y-%m-%d %H:%M' 2>/dev/null) (information of $I_DATE)"
+        if newer "$I_VERSION" "$(running_version)"; then echo "Offered:       $I_VERSION$([ "$(field "$STATE/state" Status)" = ready ] && echo ' (downloaded)')"; else echo "Offered:       nothing newer"; fi
+    else echo "Last answer:   never asked"; fi
+    error=$(field "$STATE/state" Error); [ -z "$error" ] || echo "Last error:    ${error#* }"
     return 0
 }
 
 cancel() {
     need_root cancel
     [ -f "$BOOT/bootctl" ] || { say "nothing pending"; return 0; }
-    write_ctl "$(ctl default)" none ""; say "pending trial dropped"
+    lock 20; write_ctl "$(ctl default)" none ""; write_state "" ""; say "pending trial dropped"
 }
 
-WORK=""
-case "${1:-}" in
-    apply) [ $# -ge 2 ] || die "usage: nexus-update apply BUNDLE [--allow-downgrade]"; apply "$2" "${3:-}" ;;
+usage() { sed -n '2,19s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+action="" file="" allow="" RESTART=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --status-fd) case "${2:-}" in [3-7]) eval "exec 8>&$2 $2>&-"; STATUS=1; shift ;; *) usage ;; esac ;;
+        --restart) RESTART=1 ;;
+        --allow-downgrade) allow=$1 ;;
+        -*) usage ;;
+        *) if [ -z "$action" ]; then action=$1; elif [ "$action" = apply ] && [ -z "$file" ]; then file=$1; else usage; fi ;;
+    esac
+    shift
+done
+case "$action" in
+    check) check ;;
+    download) fetch ;;
+    upgrade) upgrade ;;
+    auto) auto; exit $? ;;
+    apply) [ -n "$file" ] || usage; need_root apply; lock 20; apply "$file" "$allow"; write_state "" "" ;;
     boot-check) boot_check ;;
     status) status ;;
     cancel) cancel ;;
-    *) sed -n '2,8s/^# \{0,1\}//p' "$0"; exit 2 ;;
+    *) usage ;;
 esac
