@@ -72,6 +72,14 @@ static unsigned space_users[MOUNT_SPACES];
  * except views made MS_PRIVATE. Mode per view: 1 shared, 2 slave, 3 private; unshare copies it. Not the boot view. */
 static unsigned space_master[MOUNT_SPACES]; static uint8_t space_mode[MOUNT_SPACES];
 static bool in_view(const struct mount* m) { return m->namespace_id == filesystem_mount_space(); }
+/* The next mount id: from the first wrap on, ids of mounts that still exist or have open files are passed over. */
+static unsigned new_id(void) {
+    static bool wrapped;
+    for (;;) {
+        unsigned id = next_id++; if (next_id >= MOUNT_IDS) { next_id = 2; wrapped = true; }
+        if (!wrapped || (!mount_by_id(id) && !kernel_mount_busy(id))) return id;
+    }
+}
 /* Each namespace's mounts in list order (view_next), so path lookups walk only the caller's view, not every app's. */
 static struct mount *view_first[MOUNT_SPACES], *view_last[MOUNT_SPACES];
 static void view_add(struct mount* m) {
@@ -102,9 +110,9 @@ int mount_space_create(void) {
             return -12;
         }
         *c = *m;
-        c->namespace_id = slot; c->next = NULL; c->part = NULL; c->created_dir = false;
+        c->namespace_id = slot; c->next = NULL; c->part = NULL; c->created_dir = c->going = c->frozen = false;   /* (an unmount or a device's suspend is the original's) */
         if (m->ops && !m->bound) { c->bound = m; c->subdir[0] = 0; c->sb = NULL; }   /* a driver mount: bind its root */
-        c->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
+        c->id = new_id();
         c->parent = m->parent;
         for (unsigned i = 0; i < mapped; i++) if (old_ids[i] == m->parent) c->parent = new_ids[i];
         old_ids[mapped] = m->id; new_ids[mapped] = c->id; mapped++;
@@ -511,6 +519,16 @@ int mnt_access(const fat32_file_t* file, unsigned mask, bool effective_ids) {
     if ((mask & DISK_MAY_EXEC) && (m->flags & MS_NOEXEC) && (file->mode & S_IFMT) == S_IFREG) return -13;
     return mask ? mode_check(m, file, mask, !effective_ids) : 0;
 }
+/* Linux may_open_dev: a device node opens the kernel's device only when neither its filesystem nor the mount it is reached
+ * through is "nodev"; a node that a FUSE daemon answers with never does. Its own owner and mode stand for the kernel node's
+ * (a container's /dev: Android's sound nodes) only where an administrator vouches for it: on the root filesystem, or on a
+ * mount made by the kernel or with CAP_SYS_ADMIN. */
+int mount_device_access(const char* path, const fat32_file_t* node, bool* trusted) {
+    struct mount* view = mount_find(path, NULL); struct mount* m = node->mount ? mount_by_id(node->mount) : NULL;
+    *trusted = !node->mount || (m && m->owner == ~0U);
+    if (view && (view->flags & MS_NODEV)) return -13;
+    return node->mount && (!m || !m->ops || (m->ops->flags & MOUNT_FUSE) || (m->flags & MS_NODEV)) ? -13 : 0;
+}
 /* A bind of a root-filesystem directory has no driver, so mount_path() is false for paths below it, yet they live
  * under the bind's source: permission checks must look there (an Android init binds /linkerconfig/bootstrap onto
  * /linkerconfig, then writes /linkerconfig/<apex>/ld.config.txt). The mount point itself stays a name in the
@@ -747,10 +765,10 @@ static void link_mount(struct mount* m) {   /* at the tail of the list and of it
 static void copy_into(const struct mount* m, unsigned w, const char* path, unsigned parent) {
     struct mount* k = mount_total < MAX_MOUNTS && strlen(path) < FAT32_PATH_MAX ? (void*)arena_alloc(sizeof(*k)) : NULL;
     if (!k) return;
-    *k = *m; k->namespace_id = w; k->part = NULL; k->created_dir = false; k->next = NULL; k->parent = parent;
+    *k = *m; k->namespace_id = w; k->part = NULL; k->created_dir = k->going = k->frozen = false; k->next = NULL; k->parent = parent;
     if (m->ops && !m->bound) { k->bound = (struct mount*)m; k->subdir[0] = 0; k->sb = NULL; }
     strcpy(k->path, path); k->path_length = strlen(path); basename_of(path, k->root_name);
-    k->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
+    k->id = new_id();
     link_mount(k);
 }
 /* m, just attached (the list's tail), reaches the views below its own (not past a private one), and in its own view and
@@ -774,12 +792,12 @@ static void propagate(struct mount* m) {
         }
     }
 }
-static int attach(struct mount* m, const char* target) {
+static int attach(struct mount* m, const char* target) {   /* m->id 0: a new one */
     if (mount_total >= MAX_MOUNTS) return -12;
     m->namespace_id = filesystem_mount_space();
     strcpy(m->path, target); m->path_length = strlen(target);
     basename_of(target, m->root_name);
-    m->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
+    if (!m->id) m->id = new_id();
     struct mount* parent = mount_find(target, NULL); m->parent = parent ? parent->id : 1;
     link_mount(m);
     propagate(m);
@@ -801,14 +819,17 @@ static void free_mount(struct mount* m) {
     if (m->part) { if (m->part->holders) m->part->holders--; block_put(m->part->dev); m->part = NULL; }
     m->dead = true; m->sb = NULL; m->next = retired; retired = m; free_retired();
 }
+static void drop_binds(struct mount* m) { for (struct mount* c = mounts; c; c = c->next) if (c->bound == m && c != m) { c->bound = NULL; c->dead = true; } }   /* binds of it go dead */
 /* Release a detached or forced mount: write back, driver unmount, holders. */
 static int unmount_one(struct mount* m, bool force) {
     m->going = true;
-    for (struct mount* c = mounts; c; c = c->next) if (c->bound == m && c != m) { c->bound = NULL; c->dead = true; }   /* binds of it go dead */
+    drop_binds(m);
     if (!m->dead && !m->bound && m->ops && (m->ops->flags & MOUNT_FUSE)) memory_file_sync_daemons(m->id, 0, true);
     if (!m->dead) memory_file_writeback(true, 0, ~0ULL);
     memory_file_forget_mount(m->id);
     if (m->ops && !m->bound && m->ops->unmount) m->ops->unmount(m, force || m->dead);
+    m->dead = true;         /* the driver's state is gone: a file opened meanwhile (umount -f) gets EIO, also while the directory below is removed */
+    drop_binds(m);          /* those that others made of it (mount --bind, unshare) while the steps above waited */
     if (m->created_dir) {   /* udisks-style mount point under /media/<user> */
         fat32_file_t gone; char path[FAT32_PATH_MAX]; strcpy(path, m->path);
         unlink_mount(m);
@@ -890,7 +911,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
     strncpy(m->type, type, sizeof(m->type) - 1); strncpy(m->source, source ? source : "none", sizeof(m->source) - 1);
     m->dev_number = part ? storage_linux_dev(part->major, part->minor) : new_anonymous_dev();
     strcpy(m->path, target);   /* drivers may log it */
-    m->id = next_id;           /* MOUNT_INO during the driver's mount (attach assigns the same) */
+    m->id = new_id();          /* MOUNT_INO during the driver's mount (attach keeps it) */
     if (part) { part->holders++; block_get(part->dev); }
     char options[256]; strncpy(options, data ? data : "", sizeof(options) - 1); options[sizeof(options) - 1] = 0;
     int error = ops->mount(m, options);
@@ -931,7 +952,7 @@ static int mount_bind(const char* source, const char* target, uint64_t flags) {
         if (!in_view(c) || c->detached || strncmp(c->path, source, n) || c->path[n] != '/' || strlen(target) + strlen(c->path + n) >= sizeof(path)) continue;
         strcpy(path, target); strcat(path, c->path + n);
         struct mount* k = (void*)arena_alloc(sizeof(*k)); if (!k) break;
-        *k = *c; k->part = NULL; k->created_dir = false;
+        *k = *c; k->part = NULL; k->created_dir = k->going = k->frozen = false; k->id = 0;
         if (c->ops && !c->bound) { k->bound = c; k->subdir[0] = 0; k->sb = NULL; }
         if (attach(k, path)) { arena_free((uint64_t)k, sizeof(*k)); break; }
     }

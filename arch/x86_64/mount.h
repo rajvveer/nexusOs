@@ -45,6 +45,9 @@
 #define MNT_EXPIRE 4u
 #define UMOUNT_NOFOLLOW 8u
 
+/* The identity of a mounted file's page cache: the mount id is in it, so ids stay below MOUNT_IDS (bit 62 marks mounted
+ * files) and one still in use is never given out again (mount.c new_id). */
+#define MOUNT_IDS (1u << 18)
 #define MOUNT_INO(m, ino) (0x4000000000000000ULL | ((uint64_t)(m)->id << 44) | ((uint64_t)(ino) & ((1ULL << 44) - 1)))
 #define MOUNT_ROOT_LBA 0xFFFFFFFFU
 
@@ -110,6 +113,8 @@ void mount_freeze_device(struct block_device* dev, bool freeze);   /* dm suspend
 struct mount* mount_find(const char* path, const char** rest);   /* NULL: the root filesystem */
 struct mount* mount_by_id(unsigned id);
 bool mount_path(const char* path);                  /* path is inside a mounted filesystem (not the root's) */
+/* May a device node found at `path` open the kernel's device (0 or -EACCES)? *trusted: its own owner and mode count for that device. */
+int mount_device_access(const char* path, const fat32_file_t* node, bool* trusted);
 bool disk_file_readonly(const fat32_file_t* file);  /* EROFS for writes to this handle (root or mount) */
 uint64_t disk_file_max_size(const fat32_file_t* file);
 bool mount_waits_for_daemon(const fat32_file_t* file);
