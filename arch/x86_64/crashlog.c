@@ -142,6 +142,9 @@ void crashlog_oops(const char* what, const struct registers* r) {
         char symbol[112]; ksym_format(r->rip, symbol, sizeof(symbol));
         put_text(&t, "rip: "); put_text(&t, symbol); put_text(&t, "\n"); registers_text(&t, r);
         emit_target = &t; kdebug_backtrace("  ", r->rbp, r->rsp, stack_top_for(r->rsp), emit_into); emit_target = NULL;
+        /* stab3 r2: on the console too (a fuzz disk has no crash log; trinity's contained oopses came without a trace) */
+        vga_print("[64] CRASHLOG oops at "); vga_print(symbol); vga_print("\n");
+        kdebug_backtrace("[64]   ", r->rbp, r->rsp, stack_top_for(r->rsp), NULL);
     }
     put_text(&t, "\nkernel log (newest records):\n");
     t.length += kmsg_tail_text(buffer + t.length, t.capacity - 1 - t.length); buffer[t.length] = 0;
