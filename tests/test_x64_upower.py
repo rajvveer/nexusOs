@@ -33,6 +33,7 @@ HERE = ROOT / 'tests'
 OUT = ROOT / 'arch/x86_64/out'
 sys.path.insert(0, str(HERE))
 import pkg_vm  # noqa: E402
+sys.stdout.reconfigure(errors='backslashreplace')   # hostile cases send Devanagari text; a Windows console is cp1252
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path); ap.add_argument('--base', type=Path, required=True)
