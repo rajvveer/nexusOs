@@ -6,15 +6,30 @@
 #include "netdev.h"
 #include "../../kernel/string.h"
 
-struct route* routes;
-struct rule* rules;
+/* net3b: routes, rules, their counts and the exception caches belong to the current namespace (netns.h) */
+#define rules (net_cur->rules)
 #define ROUTES_MAX 4096
 #define RULES_MAX 256
 #define PMTU_ENTRIES 128
 #define EXCEPTIONS 64
-static unsigned route_count, rule_count;
-static struct { uint8_t family; struct ip6a dst; unsigned mtu; uint64_t expires_ns, used_ns; } pmtu[PMTU_ENTRIES];
-static struct { struct ip6a dst, target; unsigned oif; uint64_t expires_ns; bool used; } redirects[EXCEPTIONS];
+#define route_count (net_cur->route_count)
+#define rule_count (net_cur->rule_count)
+struct route_cache {
+    struct { uint8_t family; struct ip6a dst; unsigned mtu; uint64_t expires_ns, used_ns; } pmtu[PMTU_ENTRIES];
+    struct { struct ip6a dst, target; unsigned oif; uint64_t expires_ns; bool used; } redirects[EXCEPTIONS];
+};
+static struct route_cache initial_cache, fallback_cache;   /* the initial namespace's; one used when an allocation fails */
+static struct route_cache* route_cache_of(void) {
+    if (net_cur == &init_net) return &initial_cache;
+    if (!net_cur->route_cache) {
+        struct route_cache* c = net_alloc(sizeof(struct route_cache));   /* (network memory: never charged to a process) */
+        if (!c) { memset(&fallback_cache, 0, sizeof(fallback_cache)); return &fallback_cache; }
+        net_cur->route_cache = c;
+    }
+    return net_cur->route_cache;
+}
+#define pmtu (route_cache_of()->pmtu)
+#define redirects (route_cache_of()->redirects)
 
 static bool route_same(const struct route* a, const struct route* b) {
     if (a->family != b->family || a->table != b->table || a->plen != b->plen || !ip6a_eq(&a->dst, &b->dst) || a->metric != b->metric) return false;
@@ -405,7 +420,7 @@ uint16_t ip_route_mss(uint32_t local, uint32_t remote) {
     return (uint16_t)(mtu < 576 ? 536 : mtu - 40);
 }
 void route_poll(uint64_t now) {
-    static uint64_t next; if (now < next) return; next = now + 1000000000ULL;
+    static uint64_t next, pass; if (!net_tick_due(now, &next, &pass)) return;   /* net3b: in every namespace of the pass */
     for (struct route** link = &routes; *link;) {
         struct route* r = *link;
         if (r->expires_ns && r->expires_ns <= now) route_unlink(link, true); else link = &r->next;
@@ -418,7 +433,8 @@ void route_init(void) {
         {AF_INET6, 0, RT_TABLE_LOCAL}, {AF_INET6, 32766, RT_TABLE_MAIN},
     };
     for (unsigned i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
-        struct rule* r = net_alloc(sizeof(*r)); if (!r) panic("routing rules");
+        struct rule* r = net_alloc(sizeof(*r));
+        if (!r) { if (net_cur == &init_net) panic("routing rules"); return; }   /* net3b: a new namespace fails (netns_create checks) */
         memset(r, 0, sizeof(*r));
         r->family = defaults[i].family; r->priority = defaults[i].priority; r->table = defaults[i].table; r->action = FR_ACT_TO_TBL;
         r->suppress_prefixlen = -1; r->suppress_ifgroup = -1; r->protocol = RTPROT_KERNEL;
@@ -426,4 +442,11 @@ void route_init(void) {
         while (*link && (*link)->priority <= r->priority) link = &(*link)->next;
         r->next = *link; *link = r; rule_count++;
     }
+}
+/* net3b: a namespace going away (netns.c, after its interfaces): what is left of its routes, rules and caches. */
+void route_destroy_net(void) {
+    while (routes) { struct route* r = routes; routes = r->next; net_free(r, sizeof(*r)); }
+    while (rules) { struct rule* r = rules; rules = r->next; net_free(r, sizeof(*r)); }
+    route_count = rule_count = 0;
+    if (net_cur != &init_net && net_cur->route_cache) { net_free(net_cur->route_cache, sizeof(struct route_cache)); net_cur->route_cache = NULL; }
 }

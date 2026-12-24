@@ -164,7 +164,11 @@ static int send_udp(struct wg_device* w, struct wg_peer* p, const uint8_t* messa
         if (!route_lookup(AF_INET, &p->endpoint, NULL, 0, w->fwmark, &r) && ip6a_is4(&r.source)) src = ip6a_v4(&r.source);
         uint32_t sum = (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + IPPROTO_UDP + 8 + length;
         uint16_t c = net_fold(net_sum(sum, buffer, 8 + length)); put16(buffer + 6, c ? c : 0xFFFF);
-        result = ip4_output(src, dst, IPPROTO_UDP, buffer, 8 + length, &o);
+        /* net3b: nothing resends these (a handshake initiation is retried only after REKEY_TIMEOUT, 5 s): while eth0
+         * resolves the next hop they wait in net4.c's hold queue, as on Linux's neighbour queue, instead of being lost
+         * (the "first ping through the tunnel" flake: no ARP entry for the peer yet, the initiation was dropped) */
+        extern int ip4_hold_unresolved;
+        ip4_hold_unresolved++; result = ip4_output(src, dst, IPPROTO_UDP, buffer, 8 + length, &o); ip4_hold_unresolved--;
     } else {
         struct route_result r; struct ip6a src;
         if (route_lookup(AF_INET6, &p->endpoint, NULL, ip6a_linklocal(&p->endpoint) ? 0 : 0, w->fwmark, &r)) { result = -101; goto done; }
@@ -363,14 +367,15 @@ static bool consume_data(struct wg_device* w, const uint8_t* msg, unsigned lengt
 /* UDP delivery hook (inet.c): true when a WireGuard device consumed the datagram */
 bool inet_wireguard_port(uint16_t port, uint8_t family) {
     (void)family;
-    for (unsigned i = 0; i < WG_DEVICES; i++) if (devices[i] && devices[i]->listen_port == port && devices[i]->dev && (devices[i]->dev->flags & IFF_UP)) return true;
+    for (unsigned i = 0; i < WG_DEVICES; i++) if (devices[i] && devices[i]->listen_port == port && devices[i]->dev && (devices[i]->dev->flags & IFF_UP) &&
+                                                  devices[i]->dev->net == net_cur) return true;   /* net3b: its UDP port is in its namespace */
     return false;
 }
 bool wireguard_receive(const struct inet_rx_info* info, const void* data, unsigned length) {
     const uint8_t* msg = data; if (length < 4) return true;
     for (unsigned i = 0; i < WG_DEVICES; i++) {
         struct wg_device* w = devices[i];
-        if (!w || w->listen_port != info->dst_port || !w->dev || !(w->dev->flags & IFF_UP)) continue;
+        if (!w || w->listen_port != info->dst_port || !w->dev || !(w->dev->flags & IFF_UP) || w->dev->net != net_cur) continue;
         if (msg[1] || msg[2] || msg[3]) return true;            /* reserved bytes must be zero */
         switch (msg[0]) {
         case MSG_INITIATION: consume_initiation(w, msg, length, info); break;
@@ -434,8 +439,10 @@ void wireguard_poll(uint64_t now) {
     /* `now` was read before this poll's frames were processed (network.c): a keypair a handshake response created in
      * between is newer than it, and `now - created_ns` wrapped, wiping the fresh session (the first tunnel ping lost) */
     uint64_t fresh = native_clock_ns(); if (fresh > now) now = fresh;
+    struct net* previous = net_enter(net_cur);   /* net3b: each device's timers run in its namespace (its UDP transport) */
     for (unsigned d = 0; d < WG_DEVICES; d++) {
         struct wg_device* w = devices[d]; if (!w || !w->dev || !(w->dev->flags & IFF_UP)) continue;
+        net_enter(w->dev->net);
         for (unsigned i = 0; i < WG_PEERS; i++) {
             struct wg_peer* p = &w->peers[i]; if (!p->used) continue;
             if (p->hs.state == 1 && now - p->hs.sent_ns >= REKEY_TIMEOUT_NS) {
@@ -454,6 +461,7 @@ void wireguard_poll(uint64_t now) {
             } else if (p->keepalive_s && p->has_endpoint && p->hs.state != 1 && now - p->last_sent_ns >= (uint64_t)p->keepalive_s * 1000000000ULL) send_initiation(w, p);
         }
     }
+    net_leave(previous);
 }
 
 /* ====================================================================================================

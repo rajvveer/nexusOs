@@ -600,12 +600,14 @@ uint32_t task_personality(void);
 int64_t task_personality_call(uint64_t persona);
 void task_set_ptracer(int64_t pid);   /* Yama PR_SET_PTRACER */
 int native_yama_scope(void);          /* /proc/sys/kernel/yama/ptrace_scope */
-uint64_t task_net_namespace(void);    /* 0 = root network namespace; non-zero = isolated (CLONE_NEWNET) */
+uint64_t task_net_namespace(void);    /* the calling thread's network namespace: a namespaces.c slot, 0 = the initial one (netns.h) */
 /* PR_NEXUS_NET_SHADOW (prctl 0x4E585302, 1 = set, 0 = get): the process and its descendants change no network
  * configuration - their netlink/ioctl/sysctl changes succeed without effect (netlink.c). The Android container's
- * init gets it (android_user.c): Android configures "its" interface like a phone in the desktop's own stack. */
+ * init gets it (android_user.c): Android configures "its" interface like a phone in the desktop's own stack. It covers
+ * the initial network namespace only: in one of its own such a process configures the real thing (netns.h). */
 #define PR_NEXUS_NET_SHADOW 0x4E585302
-bool task_net_shadow(void);
+bool task_net_shadow(void);           /* set, and the network code works in the initial namespace: do not apply */
+bool task_net_shadowed(void);         /* set */
 void task_set_net_shadow(void);
 /* network / IPC namespaces (namespaces.c): reference-counted slots, 0 = the initial namespace */
 enum { NSOBJ_NET, NSOBJ_IPC };
@@ -1091,6 +1093,7 @@ void sigpending_uncharge(uint32_t charged);
 uint32_t sigpending_count(uint32_t uid);
 /* pidfd.c */
 struct clone3_request { struct registers* frame; uint64_t pidfd; bool clear_sighand; };
+struct proc_handle* kernel_file_proc(struct open_file* description);   /* kernel.c: an FD_PROC description's handle */
 int64_t pidfd_call(struct registers* r);                     /* pidfd_open/send_signal/getfd, clone3, waitid(P_PIDFD) */
 void pidfd_process_changed(struct pid_identity* identity);   /* process.c: exited / reaped */
 int pidfd_clone_install(struct pid_identity* identity, uint64_t address);   /* process.c: CLONE_PIDFD */

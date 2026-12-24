@@ -2377,12 +2377,10 @@ clones, SBX_* env at exec, each seccomp filter install with its executable).
   through them work (this was why Chrome's "Network namespaces" row was red: access(F_OK) on ns/net failed), an open ns file
   keeps its namespace alive and works with `setns(2)` (net/ipc/user/pid, Linux capability rules: a userns root cannot setns
   back into the initial netns; owner-only user entry, not with a CLONE_FS-shared fs). CLONE_NEWNET/NEWIPC in clone/unshare
-  (namespaces.c: refcounted slots owned by a user namespace); a non-initial netns is loopback-only (inet.c `route_check`:
-  connect and sendto/sendmsg get ENETUNREACH, bind of a non-loopback address EADDRNOTAVAIL; sockets created there receive
-  only loopback traffic and their listeners reset non-loopback connections; netlink.c `netlink_admin`/`net_raw_capable`
-  are false there, so raw/packet sockets, TUN/TAP, WireGuard/rtnetlink/nftables changes and net sysctl writes are EPERM). IPC namespaces are trivially isolated (no SysV IPC/mqueue exists). Opening
-  `/proc/PID/fd/N` of a pipe reopens the pipe by access mode (`/dev/stdin` on a pipe). Limits: net/IPC namespaces are
-  per-process (unshare of them from a multithreaded process is EINVAL); netlink dumps still show the host interfaces. Test: `tests/test_x64_nsfs.py` (1+2 CPUs).
+  (namespaces.c: refcounted slots owned by a user namespace); a network namespace has its own stack (last section of
+  this file: "Network namespaces with their own network stack"). IPC namespaces are trivially isolated (no SysV IPC/mqueue exists). Opening
+  `/proc/PID/fd/N` of a pipe reopens the pipe by access mode (`/dev/stdin` on a pipe). Limits: IPC namespaces are
+  per-process (unshare of them from a multithreaded process is EINVAL). Test: `tests/test_x64_nsfs.py` (1+2 CPUs).
 - **Yama** ptrace_scope=1 (ancestor / CAP_SYS_PTRACE / PR_SET_PTRACER), `/proc/sys/kernel/yama/ptrace_scope`.
 - **ASLR (complete).** PIE/ld.so (20 bits, 2 MiB), mmap (28 bits), stack gap, brk gap (level 2), AT_RANDOM;
   `personality(ADDR_NO_RANDOMIZE)`, `/proc/sys/kernel/randomize_va_space`. Test: `tests/test_x64_aslr.py`.
@@ -6221,3 +6219,52 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   `tests/ci.py boot` (kernel self-tests, Linux ABI, block I/O, ext4 in QEMU without hardware virtualisation) run; logs and
   images are kept for 14 days. The actions are pinned by commit, the job has read access only and no secrets: releases are
   signed on the owner's PC. `tests/ci.py` works the same on any PC; its lists are written by hand (see its header).
+
+## Network namespaces with their own network stack: veth, bridges, forwarding between them (2026-12-24)
+
+- **What a namespace has** (`arch/x86_64/netns.h`, `netns.c`: `struct net`): interfaces with their own `lo` and index
+  numbers, IPv4/IPv6 addresses, routing tables, rules, PMTU/redirect caches, neighbours, inet sockets and ports, TCP
+  connections (`kernel/tcp.c`), conntrack, the nf_tables ruleset and the `net.*` sysctls. eth0, Wi-Fi, DHCP, the paths
+  in `kernel/ip.c`/`arp.c` and the `nexus/*` sysctls belong to the initial namespace, which behaves as before. A new
+  namespace's `lo` is down without an address (connect: ENETUNREACH) and gets 127.0.0.1 and ::1 when it is brought up.
+- **How the code works with it**: everything is written against `net_cur`; what used to be a global list (`netdevs`,
+  `routes`, `neighbours`, `sysctl_*`, the lists in inet.c, tcp.c, conntrack.c, nft.c) is a macro over its fields.
+  `net_cur` belongs to the big kernel lock like the active address space: a lock acquisition restores it from the task
+  (`netns_activate(task->net_ctx)`, else the task's own namespace), `net_enter`/`net_leave` change it for a call on a
+  socket or for a received frame. Timers, TCP batches and pollers visit every namespace with `netns_foreach`. Code that
+  needs eth0 from an arbitrary context uses `init_net`. New per-namespace state goes into `struct net` (or hangs off it)
+  and is freed in `netns_destroy`; allocate it with `net_alloc` (network memory, not charged to the process).
+- **Threads, not processes**, are in a network namespace (`task->net_slot`, as Linux's nsproxy): clone, unshare and setns
+  change the calling thread, also in a process with several threads (Go programs do that); io_uring workers take the
+  namespace of the task that made the ring. References: threads, open `/proc/PID/ns/net` files, sockets. The last one
+  removes the namespace with its interfaces (and the other end of its veths), at once or from the next network poll.
+- **rtnetlink** acts on the namespace the socket was made in. Kinds `veth` (peer in another namespace with
+  IFLA_NET_NS_FD/PID) and `bridge` (learning, ageing, flooding, its own IP address); IFLA_NET_NS_* moves an interface
+  (it arrives down, without addresses; `lo`, eth0, Wi-Fi and bridges stay where they are), IFLA_MASTER puts it into a
+  bridge, RTM_GETNSID. By hand: `ip link add v0 type veth peer name eth0 netns PID`, `ip link add br0 type bridge`,
+  `ip link set v0 master br0 up`, then forwarding and NAT with `sysctl net.ipv4.ip_forward=1` and nft
+  (masquerade, dnat at prerouting and output) as between any two interfaces.
+- **Frames between namespaces** (`veth.c`) and on the `lo` of a namespace other than the initial one wait in one bounded
+  queue (`netns_backlog_poll`); like the loopback ring of `kernel/ip.c` it is emptied when the sending thread leaves its
+  system call or waits (`task_loopback_deliver`, `inet_wait`), so a round trip needs no timer tick.
+- **Rights** are judged against the user namespace that owns the network namespace: CAP_NET_ADMIN (links, addresses,
+  routes, nft, sysctls, TUN/TAP), CAP_NET_RAW, CAP_NET_BIND_SERVICE; making an interface in, or moving one to, another
+  namespace needs CAP_NET_ADMIN over that one too. So bubblewrap, a sandbox or a container configures its own network
+  without any right over the host's.
+- **Android** keeps running in the initial namespace: `PR_NEXUS_NET_SHADOW` (its netd sees the settings it made, the
+  host's stay) applies to that namespace only. A shadowed process that unshares gets a real stack of its own and still
+  cannot put an interface into the host's.
+- **iptables-nft**: the `match`/`target` expressions of nf_tables with Linux's xt layouts, for the extensions docker's
+  firewall uses: addrtype, conntrack, state, comment, tcp, udp, MASQUERADE, DNAT, SNAT. Others are refused at load.
+- **Also changed for everybody**: a FIFO reader opened while a writer existed gets POLLHUP when the last writer leaves
+  (only a non-blocking reader opened without a writer has to wait for one); PACKET_VNET_HDR and larger TPACKET rings,
+  SO_NO_CHECK, SO_RCVTIMEO/SO_SNDTIMEO on netlink sockets, route dumps in Linux's order, `route_localnet`, the signal
+  masks in `/proc/PID/status`; a WireGuard datagram waits for the neighbour entry of its peer instead of being dropped.
+- **Tests**: `tests/test_x64_netns.py WORK --phase core --smp 1,2` (kernel campaign `/nexus/test-netns`,
+  `netns_user.c`: own lo, one port in three namespaces, bridge and veths, ping, 1 MiB TCP and UDP both ways, routing
+  only with ip_forward, sysctls, a socket that keeps its namespace, rights, hostile netlink input, 40 namespaces; the
+  kernel compares its page count), `--phase tools --net-cache DIR` (Debian's iproute2 and nftables: `ip netns`, NAT out,
+  DNAT in from the host), host side `tests/test_native_network.py`.
+- **Limits**: `ip netns add NAME` and the tools phase need bind mounts of files, which the kernel does not have yet; no
+  br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
+  `/sys/class/net` are the same in every namespace; a WireGuard device's UDP side follows the device when it moves.

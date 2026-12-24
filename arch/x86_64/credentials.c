@@ -443,7 +443,7 @@ int64_t credentials_call(struct registers* r) {
     case PR_NEXUS_NET_SHADOW:   /* one way: only ever takes power away */
         if (r->rdx || r->r10 || r->r8 || r->rsi > 1) return -22;
         if (r->rsi) task_set_net_shadow();
-        return task_net_shadow();
+        return task_net_shadowed();
     case 23: return r->rsi > 40 ? -22 : (active->bounding >> r->rsi) & 1;
     case 24:
         if (r->rsi > 40) return -22;

@@ -108,8 +108,9 @@ static void user_checks(void* arg) {
     fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
     if (fd >= 0) { struct ifreq ifr; memset(&ifr, 0, sizeof(ifr)); ifr.ifr_flags = IFF_TAP | IFF_NO_PI; errno = 0; CHECK(ioctl(fd, TUNSETIFF, &ifr) == -1 && errno == EPERM); close(fd); }
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && status_is("NoNewPrivs", "1"));
-    /* 1b a sandbox: its own user + network namespace is no route to the host firewall */
-    if (!unshare(CLONE_NEWUSER | CLONE_NEWNET)) CHECK(nft_newtable() == -EPERM);
+    /* 1b a sandbox: its own user + network namespace is no route to the host firewall (net3b: the namespace has a
+     * ruleset of its own now - its root may fill that one, as on Linux; the host's stays refused, checked above) */
+    if (!unshare(CLONE_NEWUSER | CLONE_NEWNET)) CHECK(nft_newtable() == 0);
     printf("[64] AUDIT PASS uid 1000: nftables, scheduling, oom_score_adj, TUN refused\n");
 }
 static void seat_checks(void* arg) {

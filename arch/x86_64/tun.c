@@ -147,8 +147,8 @@ static int set_iff(struct tun_file* tf, uint64_t argument) {
     uint16_t want = (uint16_t)req.u.flags; bool tap = (want & IFF_TAP) != 0;
     if (!(want & (IFF_TUN | IFF_TAP)) || (want & IFF_TUN && want & IFF_TAP)) return -22;
     if (want & (IFF_VNET_HDR | IFF_MULTI_QUEUE)) { /* accepted but single-queue, no vnet header offered */ }
-    /* CLONE_NEWNET (namespaces.c): TUN/TAP interfaces live in the single initial stack; an isolated netns has only lo */
-    if (task_net_namespace()) return -1;
+    /* net3b: the interface lives in the caller's network namespace (slirp4netns/pasta make it inside a container's);
+     * CAP_NET_ADMIN is checked over that namespace's owner (netlink_admin) */
     char name[IFNAMSIZ + 1] = {0}; memcpy(name, req.name, IFNAMSIZ);
     struct tun_device* t = NULL;
     if (name[0]) {
@@ -197,7 +197,9 @@ static int tun_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t
     case TUNSETSNDBUF: if (!t || !accessible(argument, 4, false)) return t ? -14 : -22; t->sndbuf = uget32(argument); return 0;
     case 0x541B: if (!accessible(argument, 4, true)) return -14; return uput32(argument, (uint32_t)(t && t->head ? (int)(t->head->length + (t->no_pi ? 0 : 4)) : 0));
     }
-    if (t && ((uint32_t)command & 0xFF00) == 0x8900) return netif_ioctl(command, argument);
+    if (t && ((uint32_t)command & 0xFF00) == 0x8900) {   /* net3b: in the interface's namespace */
+        struct net* previous = net_enter(t->dev ? t->dev->net : net_cur); int result = netif_ioctl(command, argument); net_leave(previous); return result;
+    }
     return -25;
 }
 /* read: hand the reader one queued frame (prefixed with the 4-byte packet info unless IFF_NO_PI). */
@@ -237,7 +239,10 @@ static int64_t tun_write(struct tun_device* t, const struct iovec64* vectors, un
 }
 static int64_t tun_io(void* object, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
     struct tun_file* tf = object; if (!tf->tun || !tf->tun->dev) return -77;    /* EBADFD until TUNSETIFF / after the interface went */
-    return write ? tun_write(tf->tun, vectors, count, total) : tun_read(tf->tun, vectors, count, total, flags, 0);
+    if (!write) return tun_read(tf->tun, vectors, count, total, flags, 0);
+    struct net* previous = net_enter(tf->tun->dev->net);   /* net3b: injected into the interface's namespace (the writer may be elsewhere) */
+    int64_t result = tun_write(tf->tun, vectors, count, total);
+    net_leave(previous); return result;
 }
 static uint32_t tun_ready(void* object) {
     struct tun_file* tf = object; if (!tf->tun) return 4;

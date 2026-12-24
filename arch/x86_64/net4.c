@@ -78,6 +78,7 @@ void ip4_hold_poll(uint64_t now) {
 /* Hand one complete IPv4 packet to its interface. */
 static int transmit(struct netdev* dev, const struct ip6a* nexthop, bool broadcast, const uint8_t* packet, unsigned length) {
     uint32_t dst = be32(packet + 16);
+    if (dev == netdev_lo && net_cur != &init_net) return netns_loopback_queue(packet, length, ETH_TYPE_IPV4);   /* net3b */
     if (dev == netdev_lo) {
         int result = ip_loopback_queue(packet, (uint16_t)length);
         if (!result) { netdev_lo->stats.tx_packets++; netdev_lo->stats.tx_bytes += length; netdev_lo->stats.rx_packets++; netdev_lo->stats.rx_bytes += length; }
@@ -111,12 +112,14 @@ static int transmit(struct netdev* dev, const struct ip6a* nexthop, bool broadca
     return net_send_packet(dev->hw, frame, (uint16_t)(ETH_HEADER_LEN + length)) == 0 ? 0 : -11;
 }
 /* LOCAL_OUT / POSTROUTING on the packet being built (writable: NAT may rewrite it) */
-static int filter_out(uint8_t* packet, unsigned length, struct netdev* out, uint32_t mark, uint8_t hook) {
+/* net3b: the packet's mark lives on from OUTPUT to POSTROUTING as skb->mark does (netavark marks a localhost
+ * port-forward connection at OUTPUT - `meta mark set ... | 0x2000` - and masquerades it at POSTROUTING by that mark) */
+static int filter_out(uint8_t* packet, unsigned length, struct netdev* out, uint32_t* mark, uint8_t hook) {
     if (!nf_active() && !nf_nat_active()) return NF_ACCEPT;
-    struct nf_packet p = {.family = AF_INET, .hook = hook, .data = packet, .writable = packet, .length = length, .out = out, .mark = mark};
+    struct nf_packet p = {.family = AF_INET, .hook = hook, .data = packet, .writable = packet, .length = length, .out = out, .mark = *mark};
     unsigned ihl = (packet[0] & 15) * 4u;
     p.l4_proto = packet[9]; p.l4_offset = ihl; p.fragment = (be16(packet + 6) & 0x1FFF) != 0;
-    return nf_hook(&p);
+    int verdict = nf_hook(&p); *mark = p.mark; return verdict;
 }
 int ip4_transmit(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length) {   /* forward.c */
     return transmit(dev, nexthop, false, packet, length);
@@ -186,7 +189,7 @@ int ip4_output(uint32_t src, uint32_t dst, uint8_t protocol, const void* payload
         header(packet, src, dst, protocol, total, id, dontfrag || (df_when_fits && total <= mtu) ? 0x4000 : 0, ttl, tos);
         if (length) memcpy(packet + 20, payload, length);
     }
-    int result = filter_out(packet, total, dev, mark, NF_INET_LOCAL_OUT);
+    int result = filter_out(packet, total, dev, &mark, NF_INET_LOCAL_OUT);
     if (result == NF_ACCEPT && be32(packet + 16) != dst) {   /* destination NAT at OUTPUT: route the new destination */
         dst = be32(packet + 16); nexthop = ip6a_from4(dst); multicast = (dst >> 28) == 14; broadcast = dst == 0xFFFFFFFFU;
         if (netdev_v4_local(dst)) { dev = netdev_lo; mtu = 1500; }
@@ -196,7 +199,7 @@ int ip4_output(uint32_t src, uint32_t dst, uint8_t protocol, const void* payload
             else { dev = rr.type == RTN_LOCAL ? netdev_lo : rr.dev; nexthop = rr.nexthop; mtu = dev == netdev_lo ? 1500 : rr.mtu; }
         }
     }
-    if (result == NF_ACCEPT) result = filter_out(packet, total, dev, mark, NF_INET_POST_ROUTING);
+    if (result == NF_ACCEPT) result = filter_out(packet, total, dev, &mark, NF_INET_POST_ROUTING);
     src = be32(packet + 12); dst = be32(packet + 16);   /* (source NAT): the fragments below carry the final addresses */
     if (result != NF_ACCEPT) { if (packet != small) arena_free((uint64_t)packet, total); ip4_counters.out_discards++; return -1; }
     /* IP_MULTICAST_LOOP (on by default for sockets): local members get a copy, as if it arrived on `dev` */
@@ -272,12 +275,14 @@ struct reasm {
     uint8_t header[60]; unsigned header_length;
     struct fragment* fragments;
     uint64_t expires_ns;
-    struct netdev* dev;
+    struct netdev* dev;                   /* (a reference: net3b) */
+    struct net* net;                      /* net3b: datagrams are reassembled per namespace */
 };
 static struct reasm queues[REASM_QUEUES];
 static unsigned reasm_bytes;
 static void reasm_free(struct reasm* q) {
     while (q->fragments) { struct fragment* f = q->fragments; q->fragments = f->next; reasm_bytes -= sizeof(*f) + f->length; net_free(f, sizeof(*f) + f->length); }
+    if (q->dev) { netdev_release(q->dev); q->dev = NULL; }
     q->used = false;
 }
 void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
@@ -293,13 +298,14 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
         struct reasm* c = &queues[i];
         if (c->used && c->expires_ns <= now) reasm_free(c);
         if (!c->used) { if (!spare) spare = c; continue; }
-        if (c->src == src && c->dst == dst && c->id == id && c->protocol == protocol) { q = c; break; }
+        if (c->src == src && c->dst == dst && c->id == id && c->protocol == protocol && c->net == net_cur) { q = c; break; }
         if (!oldest || c->expires_ns < oldest->expires_ns) oldest = c;
     }
     if (!q) {
         if (!spare) { reasm_free(oldest); spare = oldest; }   /* evict the oldest incomplete datagram */
         q = spare; memset(q, 0, sizeof(*q)); q->used = true; q->src = src; q->dst = dst; q->id = id; q->protocol = protocol;
-        q->expires_ns = now + 30000000000ULL; q->dev = netdev_rx_current;
+        q->expires_ns = now + 30000000000ULL; q->dev = netdev_rx_current; q->net = net_cur;
+        if (q->dev) netdev_retain(q->dev);
     }
     if (q->bad) return;
     if (!more) { if (q->last_seen && q->total != offset + part) { q->bad = true; return; } q->last_seen = true; q->total = offset + part; }
@@ -322,10 +328,12 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
     for (struct fragment* g = q->fragments; g; g = g->next) memcpy(packet + q->header_length + g->offset, g->data, g->length);
     put16(packet + 2, (uint16_t)whole); put16(packet + 6, 0); packet[10] = packet[11] = 0;
     uint16_t sum = ip_checksum(packet, (uint16_t)q->header_length); memcpy(packet + 10, &sum, 2);
-    struct netdev* saved = netdev_rx_current; netdev_rx_current = q->dev;
+    struct netdev* saved = netdev_rx_current, *arrival = q->dev; netdev_rx_current = arrival; q->dev = NULL;
     reasm_free(q);
-    if (loopback) ip_loopback_queue(packet, (uint16_t)whole); else ip_handle_packet(packet, (uint16_t)whole);
+    if (loopback && net_cur != &init_net) netns_loopback_queue(packet, whole, ETH_TYPE_IPV4);   /* net3b */
+    else if (loopback) ip_loopback_queue(packet, (uint16_t)whole); else ip_handle_packet(packet, (uint16_t)whole);
     netdev_rx_current = saved;
+    if (arrival) netdev_release(arrival);
     arena_free((uint64_t)packet, whole);
 }
 /* Local delivery hook (kernel/ip.c, after validation): filter INPUT, then copies for raw and ping sockets.

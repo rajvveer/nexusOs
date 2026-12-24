@@ -5,12 +5,13 @@
  *  - O_RDWR never waits and is a reader and a writer (reads never see end-of-file through it);
  *  - the pipe and its data live while any description is open (pipe.c frees it when both ends are closed): the inode
  *    only names it, nothing is stored on disk.
- * A reader sees POLLHUP only after a writer that came after its open went away (Linux pipe->w_counter). */
+ * A reader sees POLLHUP when no writer is left; one opened with O_NONBLOCK while nobody wrote sees it only after a writer
+ * came and went (Linux pipe->w_counter). */
 #include "native.h"
 #include "../../kernel/string.h"
 
 struct fifo_node { uint64_t identity; struct pipe_end* any; unsigned opens; struct fifo_node* next; };
-struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; uint32_t generation; char path[1024]; };
+struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; uint32_t generation; bool hup_needs_writer; char path[1024]; };
 _Static_assert(sizeof(struct fifo_file) <= 4096, "fifo description record");
 static struct fifo_node* nodes;
 static const struct object_operations fifo_operations;
@@ -43,7 +44,11 @@ static uint32_t file_ready(void* object) {
     struct fifo_file* f = object; uint32_t ready = 0;
     if (f->reader) {
         ready |= pipe_ready(f->reader);
-        if (f->writer || pipe_writers_seen(f->reader) == f->writers_at_open) ready &= ~16U;   /* no POLLHUP without a writer that left */
+        /* net3b: POLLHUP once no writer is left, except for an O_NONBLOCK reader opened without a writer, until one came
+         * (Linux pipe_poll: f_version is set only in that case). Was: a reader opened while a writer existed never saw
+         * POLLHUP when it left - runc start's epoll (Go netpoller) read of exec.fifo never got its EOF, so containerd's
+         * task Start never returned and every docker run hung in "Created" (exit 137 from the CLI's timeout). */
+        if (f->writer || (f->hup_needs_writer && pipe_writers_seen(f->reader) == f->writers_at_open)) ready &= ~16U;
     }
     if (f->writer) ready |= pipe_ready(f->writer) & (f->reader ? ~8U : ~0U);   /* O_RDWR: never POLLERR (it is its own reader) */
     return ready;
@@ -81,6 +86,7 @@ int fifo_open(uint64_t identity, uint32_t generation, uint64_t flags, const char
     size_t length = strlen(path); if (length >= sizeof(f->path)) length = sizeof(f->path) - 1;
     memcpy(f->path, path, length); f->path[length] = 0;
     f->writers_at_open = pipe_writers_seen(node->any);
+    f->hup_needs_writer = access == 0 && nonblock && !pipe_end_open(node->any, true);
     if (access == 0 || access == 2) f->reader = pipe_reopen(node->any, false);
     if (access == 1 || access == 2) f->writer = pipe_reopen(node->any, true);
     if ((access != 1 && !f->reader) || (access != 0 && !f->writer)) { file_release(f); return -23; }

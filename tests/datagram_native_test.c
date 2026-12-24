@@ -21,8 +21,13 @@ void panic(const char* message) { fprintf(stderr,"panic: %s\n",message);abort();
 uint64_t native_clock_ns(void) { return clock_ns; }
 uint64_t native_realtime_ns(void) { return 1700000000000000000ULL+clock_ns; }
 bool native_network_available(void) { return true; }
-static uint64_t net_namespace;   /* CLONE_NEWNET (namespaces.c): non-zero = isolated, loopback only */
-uint64_t task_net_namespace(void) { return net_namespace; }
+/* net3b: the stack works in the current network namespace (netns.h); this test has the initial one only */
+struct net init_net; struct net* net_cur = &init_net;
+struct net* net_enter(struct net* net) { struct net* previous = net_cur; net_cur = net; return previous; }
+void net_leave(struct net* previous) { net_cur = previous; }
+void net_retain(struct net* net) { (void)net; }
+void net_release(struct net* net) { (void)net; }
+struct user_namespace* net_owner(struct net* net) { (void)net; return NULL; }
 bool native_random(void* data,uint64_t size) { assert(size==4);*(uint32_t*)data=++random_value;return true; }
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
 uint16_t ip_checksum(const void* data,uint16_t length) { (void)data;assert(length==20);return invalid_checksum?1:0; }
@@ -49,7 +54,7 @@ uint16_t net_fold(uint32_t sum) { while(sum>>16)sum=(sum&0xFFFF)+(sum>>16);retur
 uint32_t ip6h_get(const struct ip6a* a,uint32_t scope) { (void)a;(void)scope;assert(0);return 0; }
 uint32_t ip6h_find(const struct ip6a* a,uint32_t scope) { (void)a;(void)scope;assert(0);return 0; }
 bool ip6h_address(uint32_t h,struct ip6a* a,uint32_t* scope) { (void)h;(void)a;(void)scope;assert(0);return false; }
-struct netdev* netdevs; struct netdev* netdev_eth0; struct netdev* netdev_rx_current;
+struct netdev* netdev_rx_current;
 const struct ip6a ip6a_unspecified = {{0}}, ip6a_loopback_address = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
 struct netdev* netdev_by_index(unsigned index) { (void)index;return NULL; }
 struct netdev* netdev_by_name(const char* name) { (void)name;return NULL; }
@@ -77,8 +82,7 @@ int netif_ioctl_family(int family,uint64_t command,uint64_t argument) { (void)fa
 bool netlink_admin(void) { return false; }
 bool net_raw_capable(void) { return false; }
 void uint_to_str(uint32_t value,char* text) { sprintf(text,"%u",value); }
-int32_t sysctl_ping_group_low=0,sysctl_ping_group_high=2147483647,sysctl_ip_default_ttl=64,sysctl_local_port_low=32768,sysctl_local_port_high=60999;
-int32_t sysctl_ip_nonlocal_bind,sysctl_ipv6_nonlocal_bind,sysctl_bindv6only;
+
 void task_wake_channel(void* channel) { assert(channel);wakes++; }
 void event_source_changed(void* source,uint32_t events) { (void)events;assert(source); }
 int task_wait_until(void* channel,uint64_t deadline) { assert(channel);clock_ns=deadline;return -110; }
@@ -140,15 +144,16 @@ bool credentials_capable(struct credentials* credentials,struct user_namespace* 
 static struct inet_socket* endpoint(void) {
     struct inet_socket* s=(void*)page_alloc();assert(s);s->family=AF_INET;s->kind=KIND_DGRAM;s->protocol=17;s->datagram=true;s->send_limit=s->receive_limit=8192;
     s->local=s->bound=s->remote=ip6a_from4(0);s->ttl=-1;s->mcast_ttl=1;s->pmtudisc4=1;s->checksum_offset=-1;
-    s->local_port=unused_port(s);s->next=sockets;sockets=s;return s;
+    s->net=&init_net;s->local_port=unused_port(s);s->next=sockets;sockets=s;return s;
 }
 static void receive(uint32_t source,uint16_t port,const char* text,unsigned length,uint16_t to) {
     inet_datagram_receive(source,ip_get_addr(),port,to,text,(uint16_t)length);
 }
 int main(void) {
+    init_net.sysctl.ping_group_high=2147483647;init_net.sysctl.ip_default_ttl=64;init_net.sysctl.local_port_low=32768;init_net.sysctl.local_port_high=60999;
+    init_net.sysctl.ip_unprivileged_port_start=1024;
     struct inet_socket* s=endpoint();struct endpoint peer={.address=ip6a_from4(0x0A000202),.port=9999,.family=AF_INET};
     struct iovec64 vector={(uint64_t)"abc",3};
-    net_namespace=1;assert(datagram_send(s,&vector,1,3,DONTWAIT,&peer,NULL)==-101&&!s->send_used&&!sent);net_namespace=0;   /* isolated netns: ENETUNREACH */
     output_error=-2;s->send_limit=4100;
     assert(datagram_send(s,&vector,1,3,DONTWAIT,&peer,NULL)==3&&s->send_used==4096&&!sent&&!(inet_ready(s)&4));s->send_limit=8192;
     assert(datagram_send(s,&vector,1,3,DONTWAIT,&peer,NULL)==3&&s->send_used==8192&&!(inet_ready(s)&4));
