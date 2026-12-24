@@ -159,6 +159,7 @@ int pipe_create(uint64_t address, uint64_t flags) {
     int ends[2] = {read, write}; if (copy_to_user((void*)address, ends, sizeof(ends))) { fd_close(read); fd_close(write); return -14; } return 0;
 }
 void task_wait_briefly(const volatile unsigned* word, unsigned seen);   /* process.c */
+uint64_t task_yields(void);   /* process.c: changes when the task slept */
 int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, bool nonblock) {
     if (write != end->write) return -9;
     if (!total) return 0;
@@ -170,6 +171,7 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
             signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
             return done ? (int64_t)done : -32;
         }
+        uint64_t yields = task_yields();
         unsigned room = write ? pipe->capacity - pipe->used : pipe->used;
         if (!write && !room && pipe->ends[1].closed) return 0;
         if (!room || (write && total <= PIPE_BUF && room < total)) {
@@ -181,6 +183,7 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
         }
         unsigned bytes = total - done < room ? (unsigned)(total - done) : room;
         if (!iov_access(vectors, count, done, bytes, !write)) return done ? (int64_t)done : -14;
+        if (task_yields() != yields) continue;   /* it waited for a disk access of somebody who may have used the pipe: look again */
         unsigned position = write ? (pipe->head + pipe->used) % pipe->capacity : pipe->head;
         if (write && !ring_reserve(pipe, position, bytes)) return done ? (int64_t)done : -12;
         ring_copy(pipe, position, vectors, count, done, bytes, write);
