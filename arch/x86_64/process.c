@@ -103,6 +103,7 @@ struct task {
     bool io_free;                               /* in a system call that never reaches a filesystem (blockio.c) */
     bool in_call, user_access;                  /* inside a system call's handler; that handler waits for a user page (blockio.c) */
     uint64_t starved;                           /* a handler's user access found no memory: page | write (kernel.c page_resolve_held) */
+    uint64_t daemon_patience;                   /* it waits for FUSE daemons on everybody's behalf: so long for each answer (0: no limit) */
     struct call_files call_files;               /* descriptions the running system call looked up (kernel.c call_keep) */
     bool uninterruptible;                       /* in task_sleep_uninterruptible (disk waits): /proc shows 'D' */
     uint64_t traced_sender;                     /* uid << 32 | pid of the tracer that resumed it (injected signals) */
@@ -270,7 +271,7 @@ int task_subreaper(bool set, uint64_t argument) {
     return uput32(argument, current->process->subreaper) ? -14 : 0;
 }
 uint32_t task_parent_pid(void) { return current ? current->process->parent : 0; }
-struct pid_namespace* task_pid_namespace(void) { return current ? current->identity->space : pid_namespace_root(); }
+struct pid_namespace* task_pid_namespace(void) { return current && current->identity ? current->identity->space : pid_namespace_root(); }   /* (a kernel thread has no identity) */
 uint32_t task_visible_pid(uint32_t internal) {
     return current ? pid_number(pid_lookup(internal, pid_namespace_root()), task_pid_namespace()) : internal;
 }
@@ -609,6 +610,14 @@ int task_wait_channel_killable(void* channel) {
     sched_lock(); wait_unlink(current); current->channel = NULL; sched_unlock();
     resumed();
     return task_exiting() || signals_fatal_pending() ? -4 : 0;
+}
+int task_wait_channel_killable_until(void* channel, uint64_t deadline) {   /* deadline 0: none; -110 when it has passed */
+    if (!current || !deadline) return task_wait_channel_killable(channel);
+    if (native_clock_ns() >= deadline) return -110;
+    sched_lock(); current->deadline = deadline; current->timed_out = false; timed_link(current); sched_unlock();
+    int result = task_wait_channel_killable(channel);
+    sched_lock(); timed_unlink(current); current->deadline = 0; sched_unlock();
+    return current->timed_out && !result ? -110 : result;
 }
 int task_wait_until(void* channel, uint64_t deadline) {
     if (!current) return -38;
@@ -1811,6 +1820,8 @@ bool task_set_user_access(bool on) { bool was = task_in_user_access(); if (curre
 uint64_t task_starved(void) { return current ? current->starved : 0; }
 struct call_files* task_call_files(void) { return current ? &current->call_files : NULL; }
 void task_set_starved(uint64_t page) { if (current) current->starved = page; }
+uint64_t task_daemon_patience(void) { return current ? current->daemon_patience : 0; }
+uint64_t task_set_daemon_patience(uint64_t ns) { uint64_t was = task_daemon_patience(); if (current) current->daemon_patience = ns; return was; }
 uint64_t task_yields(void) { return current ? current->voluntary + current->involuntary : 0; } /* changes when the task slept */
 /* Kernel threads (reclaim.c kswapd): scheduled like tasks but never in `tasks` (no PID, signals, reaping or /proc).
  * They start without the big lock and take it around their work (task_kernel_sleep waits without it). */

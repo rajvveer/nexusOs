@@ -878,7 +878,7 @@ bool user_touch(uint64_t a, uint64_t n, bool write) {
         for (unsigned attempt = 0; ; attempt++) {
             uint64_t need = PRESENT | USER | (write ? WRITE : 0), *slot = pte(process_root, page, false);
             if (slot && (*slot & need) == need) break;
-            if (attempt == 4096 || task_exiting() || !page_resolve(page, write, false)) return false;
+            if (attempt == 4096 || task_exiting() || signals_fatal_pending() || !page_resolve(page, write, false)) return false;
         }
     return true;
 }
@@ -1637,12 +1637,14 @@ void fd_unpin(struct open_file* f) {
 static int descriptor_close(struct open_file* entry) {
     if (!entry || !entry->open) return -9;
     struct open_file* d = entry->description ? entry->description : entry;
-    int error = d->kind == FD_FILE && d->memory && d->memory->io_error ? file_sync(d) : 0;
-    if (task_active() && entry->table == active_descriptors) file_locks_close(d, task_pid());
+    bool mine = task_active() && entry->table == active_descriptors;
     if (entry->table && (unsigned)entry->fd < FD_INDEX_SLOTS && entry->table->slots[entry->fd] == entry) entry->table->slots[entry->fd] = NULL;
     else if (entry->table && (unsigned)entry->fd >= FD_INDEX_SLOTS && (unsigned)entry->fd - FD_INDEX_SLOTS < entry->table->big_size &&
              entry->table->big[entry->fd - FD_INDEX_SLOTS] == entry) entry->table->big[entry->fd - FD_INDEX_SLOTS] = NULL;
-    entry->open = false; prune_pending = true; fd_release(d); return error;
+    entry->open = false; prune_pending = true;   /* the number is free before anything waits: another thread may close it as well, or get it for a new file */
+    int error = d->kind == FD_FILE && d->memory && d->memory->io_error ? file_sync(d) : 0;
+    if (mine) file_locks_close(d, task_pid());
+    fd_release(d); return error;
 }
 static bool collect_after(struct open_file* entry) {
     /* Unreachable sockets only exist while SCM_RIGHTS descriptors are queued in messages. */
@@ -1849,7 +1851,8 @@ void fd_table_release(struct descriptor_table* table) {
     if (!table || !table->references) panic("invalid descriptor table release");
     if (--table->references) return;
     if (table == active_descriptors) panic("releasing active descriptor table");
-    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == table) descriptor_close(f);
+    /* By number, never along `files`: closing may sleep, and what is closed may then be freed by another task's prune. */
+    for (uint64_t fd = 0; fd < FD_INDEX_SLOTS + (uint64_t)table->big_size; fd++) descriptor_close(descriptor_in(table, fd));
     descriptors_collect();
     descriptors_prune();
     if (!files && ipc_live_pairs()) panic("socket endpoint ownership leak");
@@ -1899,8 +1902,9 @@ struct descriptor_table* fd_table_clone(struct descriptor_table* source, bool sh
     active_descriptors = saved; return table;
 }
 void fd_close_exec(void) {
-    for (struct open_file* f = files; f; f = f->next)
-        if (f->table == active_descriptors && f->open && f->close_exec) descriptor_close(f);
+    for (uint64_t fd = 0; fd < FD_INDEX_SLOTS + (uint64_t)active_descriptors->big_size; fd++) {   /* (by number: fd_table_release) */
+        struct open_file* f = descriptor_get(fd); if (f && f->close_exec) descriptor_close(f);
+    }
     descriptors_collect(); descriptors_prune();
 }
 static int64_t descriptor_control(uint64_t fd, uint64_t command, uint64_t argument) {
@@ -2919,7 +2923,10 @@ static int64_t file_write(uint64_t fd, uint64_t buffer, uint64_t count, uint64_t
 int path_moved(char* path, const char* from, const char* to, bool apply) {
     unsigned old = strlen(from), replacement = strlen(to), length = strlen(path);
     if (strncmp(path, from, old) || (path[old] && path[old] != '/')) return 0;
-    if (replacement + length - old >= FAT32_PATH_MAX) return -36;
+    if (replacement + length - old >= FAT32_PATH_MAX) {
+        if (!apply) return -36;
+        path[0] = '/'; memset(path + 1, '?', 299); path[300] = 0; return 0;   /* opened while the rename waited: a name that no file can have */
+    }
     if (apply) { char tail[FAT32_PATH_MAX]; strcpy(tail, path + old); strcpy(path, to); strcat(path, tail); }
     return 0;
 }
@@ -3026,11 +3033,13 @@ static int file_rename(uint64_t old_dir, uint64_t old_address, uint64_t new_dir,
     fat32_file_t moved, replaced;
     error = fat32_rename_path(from, to, (flags & 1) || !exists, &moved, &replaced);
     if (error) { disk_orphan_cancel(owner); return error; }
-    if (exists && !replaced.detached && replaced.native_ino) { disk_orphan_cancel(owner); file_refresh_views(&replaced); exists = false; }
+    /* A FUSE daemon was asked again: what had the name may be gone by now, or be another file. */
+    if (exists && !replaced.detached) { disk_orphan_cancel(owner); if (replaced.native_ino) file_refresh_views(&replaced); exists = false; }
+    if (exists && mount_waits_for_daemon(&replaced) && !same_file(&target, &replaced)) target = replaced;
     if (exists) file_retired(owner, &target, &replaced, to);
     moved.native_ino = source.native_ino;
     file_views_moved(&source, &moved);
-    if (file_paths_moved(&source, from, to, true)) panic("rename path changed after validation");
+    file_paths_moved(&source, from, to, true);   /* (cannot fail: path_moved) */
     disk_inode_rekey(&source, &moved); disk_orphan_collect();
     if (inotify_watches) {
         uint32_t cookie = inotify_cookie();
@@ -3300,6 +3309,7 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     if (entry.is_dir && (flags & (3 | 0x200))) return -21;
     if (exists && (flags & 0x40000) && credentials_kernel_id(credentials_current(), false, 3) != entry.uid &&
         !credentials_capable(credentials_current(), NULL, 3)) return -1;   /* kabi3: O_NOATIME, owner or CAP_FOWNER (LTP open02) */
+    if (exists && !internal && entry.mount) { int error = mnt_open_file(&entry, flags); if (error) return error; }   /* a FUSE daemon decides about every open itself */
     if (exists && lease_count && !entry.is_dir) {   /* kabi3: a conflicting open breaks file leases (and may wait) */
         int error = lease_break(entry.mount, disk_inode_id(&entry), (flags & 3) || (flags & 0x200), (flags & 0x800) != 0); if (error) return error;
     }
@@ -3309,6 +3319,9 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     struct open_file* free_slot = descriptor_new(next_fd); if (!free_slot) return -12;
     entry.native_ino = disk_inode_id(&entry);
     free_slot->file = entry; free_slot->position = 0; free_slot->open = true;
+    /* The number is in the table already: another thread may close it while the rest waits for the disk or a FUSE daemon
+     * (O_TRUNC, inotify's lookup). The description itself then stays until this call has returned. */
+    if (!call_keep(free_slot)) { descriptor_close(free_slot); return -12; }
     free_slot->created = !exists;   /* kabi3: F_CREATED_QUERY */
     free_slot->flags = flags;
     free_slot->close_exec = (flags & 0x80000) != 0;
@@ -3325,6 +3338,7 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
         int error = file_truncate(free_slot, 0);
         if (error) { descriptor_close(free_slot); return error; }
     }
+    if (internal && descriptor_get((uint64_t)free_slot->fd) != free_slot) return -9;   /* the caller finds the file by its number, and another thread closed that */
     return free_slot->fd;
 }
 static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode) {
@@ -3402,7 +3416,8 @@ int kernel_truncate_path(const char* source, uint64_t size) {
     char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound;
     int error = path_at_bound((uint64_t)-100, path, true, &bound); if (error) return error;
     int fd = file_open_resolved(path, 1, bound, true, 0); if (fd < 0) return fd;
-    struct open_file* f = file_get(fd); fd_pin(f); error = file_truncate(f, size); fd_unpin(f); fd_close(fd);
+    struct open_file* f = file_get(fd); if (!f) return -9;   /* (another thread closed the number while the open waited) */
+    fd_pin(f); error = file_truncate(f, size); fd_unpin(f); fd_close(fd);
     return error;
 }
 static int filesystem_change(uint64_t call, uint64_t argument) {
@@ -3425,7 +3440,9 @@ static int filesystem_change(uint64_t call, uint64_t argument) {
     if (call == 161 && !credentials_capable(credentials_current(), credentials_namespace(credentials_current()), 18)) return -1;
     /* The retained directory is a kernel reference, independent of user fd slots. */
     int fd = file_open_resolved(path, 0x10000, bound, true, 0); if (fd < 0) return fd;
-    struct open_file* captured = file_get(fd); fd_pin(captured); fd_close(fd);
+    struct open_file* captured = file_get(fd);   /* another thread may have closed or reused the number while the open waited */
+    if (!captured || (captured->kind == FD_FILE ? !captured->file.is_dir : captured->kind != FD_PROC && captured->kind != FD_DEVICE)) return -9;
+    fd_pin(captured); fd_close(fd);
     struct open_file** target = call == 161 ? &active_filesystem->root : &active_filesystem->cwd;
     struct open_file* previous = *target; *target = captured;
     if (previous) fd_unpin(previous);
@@ -4255,6 +4272,7 @@ struct registers* native_dispatch(struct registers* r) {
         if (f && f->kind != FD_FILE && f->kind != FD_MEMORY && !(f->kind == FD_DEVICE && f->device >= DEVICE_STORAGE)) { r->rax = (uint64_t)-22; break; }   /* kabi3: no fsync method (Linux EINVAL: pipes, sockets, /dev/null; LTP fdatasync02) */
         r->rax = f ? file_sync(f) : -9;
         if (!r->rax && f && f->kind == FD_FILE && disk_sync() < 0) r->rax = (uint64_t)-5;
+        if (!r->rax && f && f->kind == FD_FILE) r->rax = (uint64_t)(int64_t)mnt_fsync_file(&f->file);   /* a FUSE daemon's own buffers */
         break;
     }
     case 73: {
@@ -5426,6 +5444,14 @@ void kernel64_main(void) {
             check(!iouring_objects() && !mqueue_objects(), "kabi3 campaign rings and message queues released");
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "kabi3 campaign pages reclaimed");
             say("[64] KABI3 CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-fuse", &writeback_test)) { /* files of a FUSE daemon that is slow, wrong, dead or silent (tests/test_x64_fuse.py) */
+            unsigned mounts = mount_count(); credentials_boot_root(true);
+            check(run_file("/bin/fuse64", 'r') == 0, "FUSE: files, write-back, signals, errors, buffers, lazy and forced umount, dead and silent daemons");
+            credentials_boot_root(false);
+            check(mount_count() == mounts, "FUSE campaign mounts released");
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "FUSE campaign pages reclaimed");
+            say("[64] FUSE CAMPAIGN PASSED\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-aslr", &writeback_test)) { /* ASLR (tests/test_x64_aslr.py) */
             check(run_file("/bin/aslr64", '0') == 0, "ASLR: PIE/mmap/stack/brk randomized, AT_RANDOM fresh, ADDR_NO_RANDOMIZE honored");

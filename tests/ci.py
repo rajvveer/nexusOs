@@ -25,6 +25,7 @@ HOST = {   # name: (seconds allowed, command)
 BOOT = {
     'kernel': (900, ['test_x64.py', '{work}']),
     'linux-abi': (900, ['test_x64_kabi3.py', '{work}', '--only', 'smp2', '--accel', 'tcg']),
+    'fuse': (900, ['test_x64_fuse.py', '{work}', '--only', 'smp2', '--accel', 'tcg']),
     'block-io': (900, ['test_x64_blockio.py', '{work}']),
     'ext4': (1200, ['test_x64_ext4.py', '{work}', '--accel', 'tcg', '--no-scripts']),
 }

@@ -233,6 +233,10 @@ bool user_touch(uint64_t address, uint64_t size, bool write);   /* kernel.c: bri
  * memory for (blockio.c, kernel.c page_resolve_held). The setters return the previous value. */
 bool task_in_call(void); bool task_set_in_call(bool on); bool task_in_user_access(void); bool task_set_user_access(bool on);
 uint64_t task_starved(void); void task_set_starved(uint64_t page); bool task_io_free(void);
+/* Work on everybody's behalf (the flusher, sync(2), the end of a detached mount) gives a FUSE daemon this long for each
+ * answer; one that let it pass is left out until it answers something (fuse.c call, mount_daemon_silent). */
+#define DAEMON_PATIENCE 5000000000ULL
+uint64_t task_daemon_patience(void); uint64_t task_set_daemon_patience(uint64_t ns);   /* returns the previous one */
 #include "uaccess.h"   /* SMAP: every user access goes through copy_to_user, copy_from_user, uget32, uput32... */
 /* ---- Address layout (memory.c) ----
  * Lower half (PML4 entries 0-255): user space only, 0x10000 .. 0x7FFFFFFFF000 (each space's own tables).
@@ -341,6 +345,7 @@ int memory_file_sync_daemons(unsigned mount, uint64_t min_age_ns, bool retry);  
 uint64_t memory_file_daemons_dirty(void);
 void native_daemon_flush(bool now);                                                /* kernel.c: wake their flusher */
 bool mount_waits_for_daemon(const fat32_file_t* file);                             /* mount.c */
+bool mount_daemon_silent(unsigned mount);                                          /* mount.c */
 int memory_file_writeback_slice(bool all, uint64_t min_age_ns, uint64_t budget_bytes, uint64_t slice_ns);
 void native_writeback_poll(bool idle);
 bool native_writeback_active(void);   /* the flush thread has work: tasks may not be all gone for shutdown yet */
@@ -687,6 +692,7 @@ int task_waitid(uint64_t kind, uint64_t id, uint64_t info, uint64_t options, uin
 void task_yield(void);
 int task_wait_channel(void* channel);
 int task_wait_channel_killable(void* channel);   /* only a fatal signal ends it */
+int task_wait_channel_killable_until(void* channel, uint64_t deadline);
 bool signals_fatal_pending(void);
 int task_wait_until(void* channel, uint64_t deadline);
 void task_wake_channel(void* channel);
