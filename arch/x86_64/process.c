@@ -1683,6 +1683,7 @@ static int64_t task_futex_fast(struct registers* r) {
     if ((operation != 0 && operation != 9) || task_exiting() || signals_maybe_pending(t->signals) || (r->r10 && !lock3b_on(LOCK3B_FUTEXTO))) return FUTEX_SLOW;
     uint64_t deadline = 0, now = native_clock_ns();
     if (r->r10) {   /* lock3b: timed waits too (as task_futex: WAIT relative, WAIT_BITSET absolute on MONOTONIC or REALTIME) */
+        if (t->restart_armed) return FUTEX_SLOW;   /* it runs again after a stop and keeps its deadline (task_restart_deadline) */
         int64_t timeout[2];
         if (!user_range(r->r10, 16) || copy_from_user(timeout, (const void*)r->r10, 16)) return FUTEX_SLOW;   /* EFAULT: locked path */
         if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000) return FUTEX_SLOW;                 /* EINVAL: locked path */
@@ -1712,7 +1713,7 @@ static int64_t task_futex_fast(struct registers* r) {
     if (woken) return 0;
     if (expired) return -110;
     kernel_lock_acquire(); /* woken by a signal or exit: decide exactly as the locked path does */
-    bool interrupted = task_exiting() || signals_interrupt_pending();
+    bool interrupted = task_exiting() || signals_interrupt_pending(); if (interrupted && r->r10) task_restart_note(deadline);
     /* lock3b: a timed wait goes on under the lock with its deadline (re-running the call would restart a relative timeout) */
     int64_t timed = interrupted || !r->r10 ? 0 : !accessible(r->rdi, 4, false) ? -14 : futex_wait_until(r, key, mask, deadline, native_clock_ns());   /* (page present, as memory_futex_key) */
     kernel_lock_release();
@@ -2130,7 +2131,11 @@ struct task_rseq* task_rseq_state(void) { return current ? &current->rseq : NULL
  * pid_lookup's walk of every identity: a task's identities and namespaces do not change while it runs) and its affinity. */
 uint32_t task_nobkl_pid(bool thread) { struct task* t = current; return pid_number(thread ? t->identity : t->process->identity, t->identity->space); }
 struct address_space* task_nobkl_space(void) { return current ? current->space : NULL; }   /* lock3b: vm_nobkl.inc (not exec_space: no user call runs during the own exec) */
-uint64_t task_nobkl_affinity(void) { uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1; uint32_t m = current->cpu_mask; return m ? (m & online) : online; }
+uint64_t task_nobkl_affinity(void) {
+    uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1; uint32_t m = current->cpu_mask;
+    if (cgroup_sched_on) { sched_lock(); m = task_cpus(current); sched_unlock(); }   /* its cgroup's cpuset */
+    return m ? (m & online) : online;
+}
 void task_rseq_mark_process(void) {   /* membarrier RSEQ: every thread of the caller's process restarts its critical section */
     for (struct task* t = tasks; t; t = t->next) if (t->process == current->process && t->rseq.area) t->rseq.event = true;
 }
