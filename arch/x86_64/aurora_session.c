@@ -3,12 +3,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -56,6 +58,8 @@ static struct session* by_uid(unsigned uid) {
     return NULL;
 }
 unsigned aurora_session_active_uid(void) { return sessions[active].uid; }
+const char* aurora_session_active_name(void) { return sessions[active].name[0] ? sessions[active].name : "nexus"; }
+const char* aurora_session_home(void) { return sessions[active].home[0] == '/' ? sessions[active].home : "/home/nexus"; }
 bool aurora_session_foreign(void) { return !sessions[active].boot; }
 bool aurora_session_running(unsigned uid) {
     struct session* s = by_uid(uid); if (!s) return false;
@@ -81,7 +85,7 @@ static void activate(int index) {
     active = index;
     if (prctl(PR_NEXUS_SEAT, 1, s->uid, 0, 0)) {}   /* console devices follow the active user (no-op on older kernels) */
     aurora_control_session_user(s->uid);
-    setenv("HOME", s->home, 1);   /* per-user things the shell reads (Windows program shortcuts) are the active user's */
+    if (s->boot) setenv("HOME", s->home, 1);   /* always Aurora's own user's: what Aurora starts by itself runs as that user and reads its settings there (aurora_session_home(): the active user's) */
     if (changed) aurora_host_session_switched();
     printf("[64] AURORA SESSION ACTIVE user=%s uid=%u id=%d\n", s->name, s->uid, s->id); fflush(stdout);
     logind_poke();
@@ -99,20 +103,64 @@ void aurora_session_boot_login(bool logged_in) {
     logind_poke();
 }
 
-/* ---- a foreign session's sockets ---- */
+/* ---- descriptors ----
+ * Each connection costs Aurora one. Without any left it can neither read the accounts nor start a program, and every
+ * session shares them: a user gets CONNECTIONS (a busy desktop with browsers and Windows programs needs a few dozen),
+ * Aurora itself many more than the usual 1024. */
+#define CONNECTIONS 256
+#define DESCRIPTORS 65536
+struct share { uid_t uid; unsigned count; };
+static rlim_t usual_descriptors; static struct wl_listener joined; static struct wl_event_source* trimming;
+static void child_descriptors(void) {   /* programs get the usual limit back: some walk through all numbers below it, or use select() */
+    struct rlimit r; if (!getrlimit(RLIMIT_NOFILE, &r) && r.rlim_cur > usual_descriptors) { r.rlim_cur = usual_descriptors; setrlimit(RLIMIT_NOFILE, &r); }
+}
+static void trim(void* data) {   /* an idle callback: a client may not be destroyed while libwayland announces it to its listeners */
+    (void)data; trimming = NULL;
+    for (bool again = true; again;) {
+        struct share seen[16]; unsigned users = 0; again = false;
+        struct wl_list *list = wl_display_get_client_list(display), *link;
+        for (link = list->next; link != list && !again; link = link->next) {   /* oldest first */
+            struct wl_client* c = wl_client_from_link(link); pid_t pid; uid_t uid; wl_client_get_credentials(c, &pid, &uid, NULL);
+            if (pid == getpid()) continue;   /* Aurora's own ends: Xwayland, the input method */
+            unsigned i = 0; while (i < users && seen[i].uid != uid) i++;
+            if (i == 16) i = 15; else if (i == users) seen[users++] = (struct share){uid, 0};
+            if (++seen[i].count <= CONNECTIONS) continue;
+            static uint64_t said; uint64_t now = realtime_us();
+            if (now - said > 5000000) { said = now; printf("[64] AURORA CLIENTS uid=%u pid=%ld refused: %d connections already\n", (unsigned)uid, (long)pid, CONNECTIONS); fflush(stdout); }
+            wl_client_destroy(c); again = true;
+        }
+    }
+}
+static void client_joined(struct wl_listener* listener, void* data) {
+    (void)listener; (void)data; if (!trimming) trimming = wl_event_loop_add_idle(wl_display_get_event_loop(display), trim, NULL);
+}
+static void descriptors_init(void) {
+    struct rlimit r;
+    if (!getrlimit(RLIMIT_NOFILE, &r) && r.rlim_cur < DESCRIPTORS) {
+        usual_descriptors = r.rlim_cur; r.rlim_cur = r.rlim_max < DESCRIPTORS ? r.rlim_max : DESCRIPTORS;
+        if (pthread_atfork(NULL, NULL, child_descriptors) || setrlimit(RLIMIT_NOFILE, &r)) perror("aurora: descriptor limit");
+    }
+    joined.notify = client_joined; wl_display_add_client_created_listener(display, &joined);
+}
+
+/* ---- a foreign session's sockets ----
+ * A few items at a time: a program that never stops sending must not keep Aurora's one thread from everybody else (the
+ * event loop calls again for what is left). */
+#define AT_A_TIME 16
 static int wayland_ready(int fd, uint32_t mask, void* data) {
     struct session* s = data; (void)mask;
-    for (;;) {
+    for (int i = 0; i < AT_A_TIME; i++) {
         int client = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
-        if (client < 0) { if (errno == EINTR) continue; return 0; }
+        if (client < 0) { if (errno == EINTR) continue; break; }
         struct ucred cred; socklen_t size = sizeof(cred);
         if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &size) || (cred.uid != 0 && cred.uid != s->uid) || !wl_client_create(display, client)) close(client);
     }
+    return 0;
 }
 static int notify_ready(int fd, uint32_t mask, void* data) {
     struct session* s = data; (void)mask;
-    for (;;) {
-        char buf[1024]; ssize_t n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT); if (n <= 0) return 0;
+    for (int k = 0; k < AT_A_TIME; k++) {
+        char buf[1024]; ssize_t n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT); if (n <= 0) break;
         buf[n] = 0; char* fields[3] = {buf, "", ""}; unsigned count = 1;
         for (char* p = buf; *p && count < 3; p++) if (*p == '\x1f') { *p = 0; fields[count++] = p + 1; }
         for (unsigned i = 0; i < 3; i++) for (char* p = fields[i]; *p; p++) if ((unsigned char)*p < 0x20) *p = ' ';
@@ -120,6 +168,7 @@ static int notify_ready(int fd, uint32_t mask, void* data) {
         bool banner = post(s->uid, fields[0], fields[1], fields[2]);   /* history (Notification Centre); Do Not Disturb */
         if (s == &sessions[active] && banner) aurora_shell_banner(fields[0], fields[1], fields[2]);   /* one user's notifications are not shown to another */
     }
+    return 0;
 }
 static void release(struct session* s) {
     bool was_active = s == &sessions[active]; unsigned uid = s->uid;
@@ -159,7 +208,7 @@ static void record(struct session* s, char* data, size_t size, int* fds, int nfd
     }
     if (!strcmp(f[0], "ready") && n == 7 && nfds == 3 && s->state == STARTING) {
         if ((unsigned)atoi(f[2]) != s->uid || (pid_t)atoi(f[1]) != s->agent) { printf("[64] AURORA SESSION refused: the launcher reported uid %s pid %s\n", f[2], f[1]); fflush(stdout); goto drop; }
-        s->gid = (unsigned)atoi(f[3]); snprintf(s->home, sizeof(s->home), "%s", f[5]);
+        /* gid and home stay those of the account database: the agent runs as the user and could name any */
         s->listen_fd = fds[0]; s->control_fd = fds[1]; s->notify_fd = fds[2]; fds[0] = fds[1] = fds[2] = -1;
         struct wl_event_loop* loop = wl_display_get_event_loop(display);
         fcntl(s->listen_fd, F_SETFL, O_NONBLOCK); fcntl(s->notify_fd, F_SETFL, O_NONBLOCK);
@@ -278,7 +327,9 @@ pid_t aurora_session_run(char** command, const char* tag) {
         size_t size; int fds[4], nfds;
         if (!read_record(s, buffer, &size, fds, &nfds)) return -1;   /* closed: ctl_ready will release it */
         if (!size) continue;
-        if (size > 8 && !memcmp(buffer, "started", 8) && !strcmp(buffer + 8, tag)) { for (int i = 0; i < nfds; i++) close(fds[i]); return (pid_t)atol(buffer + 8 + strlen(tag) + 1); }
+        if (size > 8 && !memcmp(buffer, "started", 8) && !strcmp(buffer + 8, tag)) {   /* never 0 to a caller that goes on as after fork(): it would run the program in Aurora itself */
+            for (int i = 0; i < nfds; i++) close(fds[i]);
+            size_t at = 8 + strlen(tag) + 1; long pid = at < size ? strtol(buffer + at, NULL, 10) : 0; return pid > 1 && pid <= INT32_MAX ? (pid_t)pid : -1; }
         if (size > 7 && !memcmp(buffer, "failed", 7) && !strcmp(buffer + 7, tag)) { for (int i = 0; i < nfds; i++) close(fds[i]); return -1; }
         record(s, buffer, size, fds, nfds);
     }
@@ -360,7 +411,7 @@ void aurora_session_init(struct wl_display* d) {
     b->state = READY; b->boot = true; b->id = 1; b->uid = (unsigned)getuid(); b->gid = (unsigned)getgid(); b->logged_in = true; b->since_us = realtime_us();
     if (aurora_user_by_uid(b->uid, &u)) { snprintf(b->name, sizeof(b->name), "%s", u.name); snprintf(b->home, sizeof(b->home), "%s", u.home); }
     else { snprintf(b->name, sizeof(b->name), "nexus"); snprintf(b->home, sizeof(b->home), "/home/nexus"); }
-    active = 0; aurora_control_session_user(b->uid);
+    active = 0; aurora_control_session_user(b->uid); descriptors_init();
     aurora_control_register("sessions", false, control_sessions);
     aurora_control_register("switch-user", false, control_switch);
     aurora_control_register("logout", false, control_logout);

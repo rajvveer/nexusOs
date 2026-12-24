@@ -6,8 +6,9 @@
  * wineapps_refresh() lists the visible entries after the fixed Aurora apps in the registry Spotlight and Launchpad
  * show, wineapps_launch() runs an entry (Exec unquoted per the Desktop Entry Specification, field codes dropped,
  * working folder from Path), and the icon hook draws the PNG (libpng is loaded on demand; without it, or without
- * the file, macui's generic icon is drawn). Also used by Files: wineapps_open_file() runs .exe/.msi/.lnk/.bat with
- * "wine start /unix FILE".
+ * the file, macui's generic icon is drawn).
+ * The home folder is the active session's: another user's shortcut is started by the agent of that session, as that
+ * user, never by Aurora itself, and a file that belongs to somebody else is not one of its entries.
  * Android apps (android_user.c "android-session") are listed the same way: the session daemon keeps one entry per
  * launchable Android app in $HOME/.local/share/applications/android/<package>.desktop (Exec: android-session launch
  * <package>, Icon: the PNG Android saved in its /data/icons); their windows (app_id "waydroid.<package>") get the
@@ -28,6 +29,7 @@
 #include <unistd.h>
 #include "aurora_wineapps.h"
 #include "aurora_games.h"   /* a program of the games disk cannot start without the disk */
+#include "aurora_session.h"
 #include "aurora_steam.h"   /* the Steam client: Wine's X11 driver, its options, first program of the session */
 #include "../../kernel/framebuffer.h"
 
@@ -56,8 +58,12 @@ static FILE* open_regular(const char* file, off_t limit, struct stat* st) {
     if (!f) close(fd);
     return f;
 }
+/* The active session's user (or root) owns it. Aurora reads with the desktop user's rights: behind a link in another
+ * user's folder could be the desktop user's own file. */
+static bool of_session(const struct stat* st) { return !st->st_uid || st->st_uid == aurora_session_active_uid(); }
 static bool read_entry(const char* file, struct wineapp* app) {
     struct stat st; FILE* f = open_regular(file, 65536, &st); if (!f) return false;
+    if (!of_session(&st)) { fclose(f); return false; }
     char line[2048]; bool group = false, visible = true, application = false; memset(app, 0, sizeof(*app));
     app->mtime = (int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec;
     while (ftell(f) <= 65536 && fgets(line, sizeof(line), f)) {
@@ -108,10 +114,10 @@ int wineapps_refresh(const ui_app_t* fixed, int fixed_count, int dock_count) {
     if (old) memcpy(old, apps, (size_t)old_count * sizeof(*old));
     else for (int i = 0; i < app_count; i++) free(apps[i].pixels);
     app_count = 0; scan_budget = 4096;
-    const char* home = getenv("HOME"); char root[PATH_MAX];
-    snprintf(root, sizeof(root), "%s/.local/share/applications/wine", home && home[0] ? home : "/home/nexus");
+    const char* home = aurora_session_home(); char root[PATH_MAX];
+    snprintf(root, sizeof(root), "%s/.local/share/applications/wine", home);
     scan(root, 0);
-    snprintf(root, sizeof(root), "%s/.local/share/applications/android", home && home[0] ? home : "/home/nexus");
+    snprintf(root, sizeof(root), "%s/.local/share/applications/android", home);
     scanning_android = true; scan(root, 6); scanning_android = false;   /* depth 6: that folder only */
     qsort(apps, (size_t)app_count, sizeof(apps[0]), compare_apps);
     for (int i = 0; i < app_count; i++) for (int k = 0; k < old_count; k++)
@@ -180,20 +186,21 @@ int wineapps_launch(int action, char* name, unsigned name_size) {
     int i = action - WINEAPPS_ACTION_BASE;
     if (i < 0 || i >= app_count) return 0;
     if (name && name_size) snprintf(name, name_size, "%s", apps[i].name);
-    char storage[2048]; char* argv[64];
+    char storage[2048]; char* argv[64]; bool foreign = aurora_session_foreign();
     int argc = split_exec(apps[i].exec, storage, sizeof(storage), argv, 64);
     if (argc <= 0) return -EINVAL;
     /* The Steam client (aurora_steam.h): its program with its options instead of the shortcut, which takes none. */
     char steam_exe[PATH_MAX]; int session = 0;
     bool steam = strcasestr(apps[i].exec, "steam") && steam_folder(apps[i].path, steam_exe, sizeof(steam_exe));
     if (!steam && strcasestr(apps[i].exec, "steam.lnk")) {   /* a shortcut without a working folder: the client's usual place */
-        const char* prefix = getenv("WINEPREFIX"); char folder[PATH_MAX]; const char* home = getenv("HOME");
+        const char* prefix = foreign ? NULL : getenv("WINEPREFIX"); char folder[PATH_MAX];
         for (int k = 0; k < argc; k++) if (!strncmp(argv[k], "WINEPREFIX=", 11)) prefix = argv[k] + 11;
         if (prefix && prefix[0]) snprintf(folder, sizeof(folder), "%s/drive_c/Program Files (x86)/Steam", prefix);
-        else snprintf(folder, sizeof(folder), "%s/.wine/drive_c/Program Files (x86)/Steam", home && home[0] == '/' ? home : "/home/nexus");
+        else snprintf(folder, sizeof(folder), "%s/.wine/drive_c/Program Files (x86)/Steam", aurora_session_home());
         steam = steam_folder(folder, steam_exe, sizeof(steam_exe));
     }
     if (steam) {
+        if (foreign) return -ENOTSUP;   /* Aurora's X11 display is the desktop user's own */
         int allowed = steam_start_allowed(&session); if (allowed) return allowed;
         int wine = -1;
         for (int k = 0; k < argc; k++) {   /* the program "wine" - not an env assignment such as WINEPREFIX=/games/wine */
@@ -208,6 +215,10 @@ int wineapps_launch(int action, char* name, unsigned name_size) {
      * disk is not attached: Wine would make a whole new prefix in the folder /games of the small system disk. */
     for (int k = 0; argv[k] && !aurora_games_disk(); k++)
         if (!strncmp(argv[k], "WINEPREFIX=" AURORA_GAMES_ROOT "/", sizeof("WINEPREFIX=" AURORA_GAMES_ROOT "/") - 1)) return -ENODEV;
+    if (foreign) {   /* another user's: his session's agent starts it as him; the shell finds the folder and the program with his rights */
+        char* command[6 + 64] = {"WINEDEBUG=-all", "/bin/sh", "-c", "cd -- \"$1\" 2>/dev/null; shift; exec \"$@\" >/dev/null 2>&1", "sh", apps[i].path};
+        memcpy(command + 6, argv, (size_t)(argc + 1) * sizeof(*argv)); return aurora_session_run(command, "shortcut");
+    }
     pid_t pid = fork();
     if (pid < 0) return -errno;
     if (!pid) {
@@ -222,33 +233,6 @@ int wineapps_launch(int action, char* name, unsigned name_size) {
 bool wineapps_reaped(int pid) {
     for (unsigned k = 0; k < sizeof(launchers) / sizeof(*launchers); k++) if (pid > 0 && launchers[k] == pid) { launchers[k] = 0; return true; }
     return false;
-}
-static bool has_suffix(const char* path, const char* suffix) {
-    size_t n = strlen(path), k = strlen(suffix); return n > k && !strcasecmp(path + n - k, suffix);
-}
-bool wineapps_is_windows_file(const char* path) {   /* .exe/.com need the MZ header: "example.com" may be a text file */
-    static const char* const kinds[] = {".exe", ".msi", ".lnk", ".bat", ".cmd", ".com"};
-    for (unsigned i = 0; i < sizeof(kinds) / sizeof(*kinds); i++) if (has_suffix(path, kinds[i])) {
-        if (i && i + 1 < sizeof(kinds) / sizeof(*kinds)) return true;
-        char magic[2]; int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY); if (fd < 0) return false;
-        bool program = read(fd, magic, 2) == 2 && magic[0] == 'M' && magic[1] == 'Z'; close(fd); return program;
-    }
-    return false;
-}
-int wineapps_open_file(const char* path) {
-    if (access("/usr/bin/wine", X_OK)) return -ENOENT;
-    bool steam = steam_program(path); int session = 0;   /* steam.exe of an installed client: as from Launchpad */
-    if (steam) { int allowed = steam_start_allowed(&session); if (allowed) return allowed; }
-    pid_t pid = fork();
-    if (pid < 0) return -errno;
-    if (!pid) {
-        char directory[PATH_MAX]; snprintf(directory, sizeof(directory), "%s", path);
-        char* slash = strrchr(directory, '/'); if (slash && slash != directory) { *slash = 0; if (chdir(directory)) {} }
-        signal(SIGPIPE, SIG_DFL); setsid(); quiet_output();
-        if (steam) { steam_child_setup(session); execl("/usr/bin/wine", "wine", path, STEAM_OPTION_1, STEAM_OPTION_2, (char*)NULL); _exit(127); }
-        execl("/usr/bin/wine", "wine", "start", "/unix", path, (char*)NULL); _exit(127);
-    }
-    return pid;
 }
 
 /* ---- icons: PNG through libpng's simplified API, loaded with dlopen ---- */
@@ -270,12 +254,13 @@ static bool png_ready(void) {
 static void load_icon(struct wineapp* app) {
     app->icon_tried = true;
     if (!app->icon[0] || !png_ready()) return;
-    const char* home = getenv("HOME"); char file[PATH_MAX];
+    const char* home = aurora_session_home(); char file[PATH_MAX];
     static const char* const sizes[] = {"256x256", "48x48", "64x64", "32x32", "16x16"};
     for (unsigned s = 0; s <= sizeof(sizes) / sizeof(*sizes); s++) {
         if (s == sizeof(sizes) / sizeof(*sizes)) { if (app->icon[0] != '/') return; snprintf(file, sizeof(file), "%s", app->icon); }
-        else snprintf(file, sizeof(file), "%s/.local/share/icons/hicolor/%s/apps/%s.png", home && home[0] ? home : "/home/nexus", sizes[s], app->icon);
+        else snprintf(file, sizeof(file), "%s/.local/share/icons/hicolor/%s/apps/%s.png", home, sizes[s], app->icon);
         struct stat st; FILE* f = open_regular(file, 4 << 20, &st); if (!f) continue;
+        if (aurora_session_foreign() && !of_session(&st)) { fclose(f); continue; }
         png_image_t image; memset(&image, 0, sizeof(image)); image.version = 1;
         if (!png_begin(&image, f)) { fclose(f); continue; }
         image.format = 0x13;   /* PNG_FORMAT_BGRA: little-endian 0xAARRGGBB words */

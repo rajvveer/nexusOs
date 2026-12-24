@@ -172,9 +172,9 @@ bool aurora_shadow_hash(const char* user, char* hash, size_t size) {
     }
     char line[1024]; bool found = false; hash[0] = 0;
     while (!found && fgets(line, sizeof(line), f)) { char name[64]; if (field(line, 0, name, sizeof(name)) && !strcmp(name, user)) { found = true; field(line, 1, hash, size); } }
-    memset(line, 0, sizeof(line)); fclose(f);
+    bool failed = !found && ferror(f); memset(line, 0, sizeof(line)); fclose(f);
     if (!found) hash[0] = 0;   /* no entry: no password */
-    return true;
+    return !failed;            /* (but not when the rest of the file could not be read) */
 }
 static int password_state(const char* user) {
     char hash[512]; if (!aurora_shadow_hash(user, hash, sizeof(hash))) return AURORA_PW_UNKNOWN;
@@ -193,8 +193,8 @@ static bool parse_user(const char* line, struct aurora_user* u) {
 }
 int aurora_users(struct aurora_user* out, int capacity, bool with_root) {
     FILE* f = fopen("/etc/passwd", "re"); int n = 0;
-    if (!f) {   /* no account database (a bare disk): the session user only */
-        if (capacity > 0) { memset(&out[0], 0, sizeof(out[0])); snprintf(out[0].name, sizeof(out[0].name), "nexus"); snprintf(out[0].gecos, sizeof(out[0].gecos), "nexus");
+    if (!f) {   /* no account database (a bare disk): the session user only. Any other error (no descriptor left) is no account at all: the made-up one has no password */
+        if (errno == ENOENT && capacity > 0) { memset(&out[0], 0, sizeof(out[0])); snprintf(out[0].name, sizeof(out[0].name), "nexus"); snprintf(out[0].gecos, sizeof(out[0].gecos), "nexus");
             snprintf(out[0].home, sizeof(out[0].home), "/home/nexus"); snprintf(out[0].shell, sizeof(out[0].shell), "/bin/sh"); out[0].uid = out[0].gid = 1000; out[0].password = AURORA_PW_NONE; return 1; }
         return 0;
     }
@@ -203,6 +203,7 @@ int aurora_users(struct aurora_user* out, int capacity, bool with_root) {
         struct aurora_user u; if (!parse_user(line, &u)) continue;
         if ((u.uid >= 1000 && u.uid < 60000) || (with_root && u.uid == 0)) out[n++] = u;
     }
+    if (ferror(f)) n = 0;   /* half a list would miss accounts */
     fclose(f); return n;
 }
 bool aurora_user_find(const char* name, struct aurora_user* out) {

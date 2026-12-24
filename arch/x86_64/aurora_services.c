@@ -26,9 +26,9 @@
 static void (*notify_show)(const char* app, const char* summary, const char* body);
 static int notify_ready(int fd, uint32_t mask, void* data) {
     (void)mask; (void)data;
-    for (;;) {
+    for (int k = 0; k < 16; k++) {   /* a program that never stops sending gets its turn like everybody else */
         char buf[1024]; ssize_t n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
-        if (n <= 0) return 0;
+        if (n <= 0) break;
         buf[n] = 0;
         char* fields[3] = {buf, "", ""}; unsigned count = 1;
         for (char* p = buf; *p && count < 3; p++) if (*p == '\x1f') { *p = 0; fields[count++] = p + 1; }
@@ -36,6 +36,7 @@ static int notify_ready(int fd, uint32_t mask, void* data) {
         printf("[64] AURORA NOTIFY app=%s summary=%s\n", fields[0], fields[1]); fflush(stdout);
         if (notify_show) notify_show(fields[0], fields[1], fields[2]);
     }
+    return 0;
 }
 static void notify_listen(struct wl_event_loop* loop) {
     const char* dir = getenv("XDG_RUNTIME_DIR"); if (!loop || !dir || dir[0] != '/') return;
