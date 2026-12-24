@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <sys/vfs.h>
 /* FAT32 roots refuse writes outside the user's areas with EROFS; ext4 roots enforce modes (EACCES). */
@@ -110,6 +111,38 @@ static void abstract_tests(void) {
         CHECK(sendmsg(client, &message, 0) == 1 && close(server) == 0 && close(client) == 0);
     }
     puts("[64] UNIX ALL PASSED: bind/listen/connect/accept, names, backlog wakeups, pending rights, peer close and accept-queue cycle cleanup");
+}
+/* SO_NEXUS_PEER_IMAGE (native.h): 1 while the program that connected runs in that process and nobody reached into it */
+#define SO_NEXUS_PEER_IMAGE 0x4E585301
+static int same_program(int fd) { int value = -1; socklen_t size = sizeof(value); return getsockopt(fd, SOL_SOCKET, SO_NEXUS_PEER_IMAGE, &value, &size) || size != sizeof(value) ? -1 : value; }
+static void image_address(void) { endpoint.sun_family = AF_UNIX; memcpy(endpoint.sun_path, "\0nexus-image", 12); endpoint_size = 2 + 12; }
+static int image_child(int fd) {   /* unix64 i FD: speaks on the connection FD, or on one of its own (-1), and waits for its end */
+    char c; image_address(); if (fd < 0) { fd = new_socket(0); CHECK(!connect(fd, (struct sockaddr*)&endpoint, endpoint_size)); }
+    CHECK(write(fd, "r", 1) == 1); while (read(fd, &c, 1) > 0) {}
+    return 0;
+}
+static void image_tests(void) {
+    int server = new_socket(SOCK_CLOEXEC), status; char c; image_address(); CHECK(!bind(server, (struct sockaddr*)&endpoint, endpoint_size) && !listen(server, 4));
+    for (int how = 0; how < 3; how++) {   /* 0: a program that connects itself; 1: one that LD_PRELOAD was set for; 2: its process had connected before it called execve */
+        pid_t child = fork(); CHECK(child >= 0);
+        if (!child) {
+            char number[12] = "-1"; if (how == 2) { int fd = new_socket(0); CHECK(!connect(fd, (struct sockaddr*)&endpoint, endpoint_size)); snprintf(number, sizeof(number), "%d", fd); }
+            char* args[] = {"unix64", "i", number, NULL}; char* environment[] = {how == 1 ? "LD_PRELOAD=/none.so" : "A=LD_PRELOAD=", NULL};
+            execve("/proc/self/exe", args, environment); _exit(98);
+        }
+        int fd = accept4(server, NULL, NULL, SOCK_CLOEXEC); CHECK(fd >= 0 && read(fd, &c, 1) == 1 && c == 'r');
+        CHECK(same_program(fd) == (how == 0));
+        if (!how) {   /* its memory opened by another process: from then on 0 */
+            char path[64]; snprintf(path, sizeof(path), "/proc/%d/status", (int)child); int file = open(path, O_RDONLY); CHECK(file >= 0 && !close(file) && same_program(fd) == 1);
+            snprintf(path, sizeof(path), "/proc/%d/mem", (int)child); file = open(path, O_RDONLY); CHECK(file >= 0 && !close(file) && same_program(fd) == 0);
+        }
+        CHECK(!close(fd) && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    pid_t child = fork(); CHECK(child >= 0); if (!child) { int fd = new_socket(0); CHECK(!connect(fd, (struct sockaddr*)&endpoint, endpoint_size)); CHECK(write(fd, "r", 1) == 1); while (read(fd, &c, 1) > 0) {} _exit(0); }
+    int fd = accept4(server, NULL, NULL, SOCK_CLOEXEC); CHECK(fd >= 0 && read(fd, &c, 1) == 1 && same_program(fd) == 1);
+    CHECK(!shutdown(fd, SHUT_WR) && waitpid(child, &status, 0) == child && !status && same_program(fd) == 0);   /* it has ended */
+    CHECK(!close(fd) && !close(server));
+    puts("[64] UNIX the program behind a connection: replaced by execve, preloaded, its memory opened, ended PASS");
 }
 /* SOCK_DGRAM: connectionless sendto/recvfrom with sender addresses, connect as default destination, boundaries and
  * MSG_TRUNC, SCM_CREDENTIALS, queue limit, readiness, errors (syslog's /dev/log, sd_notify, chronyc use these) */
@@ -223,4 +256,7 @@ static void named_tests(void) {
     } else { CHECK(errno == ENOENT); CHECK(symlink("data.bin", persisted_link) == 0); }
     puts("[64] UNIX NAMED PASSED: persisted inode type, symlinks, permission resolution, unlink/rebind and live connection identity");
 }
-int main(int argc, char** argv) { CHECK(argc == 2); if (argv[1][0] == 'd') named_tests(); else { abstract_tests(); datagram_tests(); } return 0; }
+int main(int argc, char** argv) {
+    if (argc == 3 && argv[1][0] == 'i') return image_child(atoi(argv[2]));
+    CHECK(argc == 2); if (argv[1][0] == 'd') named_tests(); else { abstract_tests(); image_tests(); datagram_tests(); } return 0;
+}

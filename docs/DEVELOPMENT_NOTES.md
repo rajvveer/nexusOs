@@ -1340,6 +1340,16 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   sysinstall/unit lines that install pkexec 04755 + nexus-polkitd and start the broker as root [all done at the
   wave-2 merge]. Without the broker everything behaves as before. Test: `tests/test_aurora_polkit_agent.py` (the
   tree's own out/nexus-polkitd.elf + out/pkexec.elf; `--polkit-dir DIR` for others).
+- **Whose connection is it?** (secure attention key) What `/proc/PID` says about the process behind a Wayland connection
+  can be right and still be about another program: a process may connect first, leave the connection to a child and only
+  then become `/bin/aurora-app`, or put code of its own into the dialog. So the kernel numbers the program images (kernel.c
+  `space_image`: a new number for every execve and fork) and marks an image when another process gets a way into it
+  (ptrace, `/proc/PID/mem`, process_vm_readv/writev, pidfd_getfd) or when it starts with foreign code (LD_PRELOAD,
+  LD_LIBRARY_PATH, LD_AUDIT, GCONV_PATH). connect() leaves the number with the socket, and
+  `getsockopt(SOL_SOCKET, SO_NEXUS_PEER_IMAGE)` answers 1 only while the process that connected still runs that very
+  image and nobody reached into it. Aurora asks after it has read /proc, when the dialog connects and once more when
+  Super+Esc is pressed (aurora_sak.c `aurora_same_program`, for every other place that trusts /proc of a client, too).
+  Test: `/bin/unix64` (`image_tests`).
 - **Clipboard history** (`aurora_clipboard.c/.h`, picker `aurora_clipboard_app.c` = `aurora-app clipboard`, Super+V):
   Aurora reads every text selection an application sets (as a clipboard manager does), keeps 25 per user (256 KiB
   each) in memory only, forgets a user's at logout; the picker puts an entry back (Aurora serves it), Delete removes,
@@ -6331,6 +6341,10 @@ boot and the rollback are the ones described above ("Core updates"); new is ever
   3. the bundle: never more than the signed size is written, then size and SHA-256 of the index, then the bundle's own
      signature and version; `apply` checks every member against the signed manifest again before a slot is touched;
   4. addresses: https only, also for every redirect (followed by the script, not by wget); http only if SOURCE itself is http.
+  A bundle given as a file (`apply FILE`) may lie where the user's programs can write: it is read once, into `$STATE/apply.*`
+  (0700, root), and only that copy is listed, checked, unpacked and installed. tar creates no file (members come through a
+  pipe into new plain files), so a link or folder in a bundle is refused and could not be followed. Cases in
+  `tests/test_update_script.py` (`--local` runs only those).
   wget runs as `_apt` without capabilities and new privileges, and gets no file but its log: root's `head` stores what comes
   through the pipe. One run at a time (`flock`, a lock only root can open). What an attacker can still do: answer nothing, or
   keep answering with the newest index the system knows (a system that never had one: with any genuine one that is newer than

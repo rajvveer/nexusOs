@@ -143,7 +143,7 @@ static void ptrace_note(const char* what, uint32_t tid, unsigned number) {
 static void ptrace_resume(struct task* t, int signal) { t->traced_resume = (int8_t)signal; t->traced_resumed = native_clock_ns(); task_wake_channel(&t->traced_resume); }
 static int ptrace_link(struct task* t, struct task* tracer) {
     int error; struct credentials* recorded = credentials_clone(current->credentials, false, &error); if (!recorded) return error;
-    t->tracer = tracer; t->tracer_credentials = recorded; ptrace_active++;
+    t->tracer = tracer; t->tracer_credentials = recorded; ptrace_active++; space_touch(t->space);
     if (t->signals) signals_set_traced(t->signals, true);
     return 0;
 }
