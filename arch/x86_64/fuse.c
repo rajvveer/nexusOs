@@ -106,11 +106,7 @@ static void release_conn(struct conn* c) {
     if (c->chunks) arena_free((uint64_t)c->chunks, 4096);
     arena_free((uint64_t)c, sizeof(*c));
 }
-static void let_go(struct conn* c) { if (!--c->active) release_conn(c); }
-static unsigned operations;   /* mount operations in progress, all connections: mount.c keeps the records of unmounted ones meanwhile */
-unsigned fuse_operations(void) { return operations; }
-static struct conn* hold(struct mount* m) { struct conn* c = m->sb; if (c) { c->active++; operations++; } return c; }
-static void put(struct conn* c) { operations--; let_go(c); }
+static void waited(struct conn* c) { if (!--c->active) release_conn(c); }   /* a device read's wait is over (it is no mount operation: hold, put) */
 static struct request* new_request(struct conn* c, uint32_t opcode, uint64_t nodeid, uint32_t args, uint32_t out) {
     struct request* r = (void*)arena_alloc(sizeof(*r)); if (!r) return NULL;
     memset(r, 0, sizeof(*r));
@@ -199,7 +195,7 @@ static int64_t dev_io(struct input_reader* reader, uint64_t buffer, uint64_t cou
             if (c->queue) break;
             if (!c->mounted && c->initialized) return -19;   /* unmounted: the daemon's loop ends */
             if (flags & 0x800) return -11;
-            c->active++; int e = task_wait_channel(c); let_go(c); if (e) return e;
+            c->active++; int e = task_wait_channel(c); waited(c); if (e) return e;
         }
         struct request* r = c->queue;
         if (r->in_length > count) return -22;
@@ -362,6 +358,10 @@ static int lookup_child(struct conn* c, uint32_t parent, const char* name, uint3
     done_with(r, e);
     return e;
 }
+static unsigned operations;   /* mount operations in progress, all connections: mount.c keeps the records of unmounted ones meanwhile */
+unsigned fuse_operations(void) { return operations; }
+static struct conn* hold(struct mount* m) { struct conn* c = m->sb; if (c) { c->active++; operations++; } return c; }
+static void put(struct conn* c) { operations--; if (!--c->active) release_conn(c); }
 static int walk(struct conn* c, const char* path, uint32_t* parent_out, const char** leaf, bool want_parent) {
     uint32_t at = 0; char part[256];
     for (const char* p = path;;) {
