@@ -5,7 +5,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "aurora_conf.h"
 #include "aurora_a11y.h"
 #include "aurora_control.h"
 
@@ -13,7 +12,7 @@ static struct aurora_a11y settings = {.zoom = 200};
 const struct aurora_a11y* aurora_a11y(void) { return &settings; }
 bool aurora_a11y_load(struct aurora_a11y* out) {
     *out = (struct aurora_a11y){.zoom = 200};
-    FILE* f = aurora_conf_read(AURORA_A11Y_CONF); if (!f) return false;
+    FILE* f = fopen(AURORA_A11Y_CONF, "re"); if (!f) return false;
     char line[128]; int v;
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "larger_text=%d", &v) == 1) out->larger_text = v;
@@ -28,7 +27,7 @@ bool aurora_a11y_load(struct aurora_a11y* out) {
 }
 static void save(void) {
     mkdir("/home/nexus/.aurora", 0755);
-    FILE* f = aurora_conf_write(AURORA_A11Y_CONF ".tmp"); if (!f) return;
+    FILE* f = fopen(AURORA_A11Y_CONF ".tmp", "we"); if (!f) return;
     fprintf(f, "# Aurora accessibility (System Settings > Accessibility)\nlarger_text=%d\ncontrast=%d\ninvert=%d\nmagnifier=%d\nreduce_motion=%d\nsticky_keys=%d\nzoom=%d\n",
             settings.larger_text, settings.contrast, settings.invert, settings.magnifier, settings.reduce_motion, settings.sticky_keys, settings.zoom);
     bool ok = !fflush(f) && !fsync(fileno(f)); fclose(f);

@@ -3189,7 +3189,7 @@ void aurora_host_lock_changed(bool locked){
         struct surface* back=(struct surface*)aurora_wm_close();focus_before_lock=back?back:popup_family(focus);
         menubar_close();spotlight_close();launchpad_close();moving=NULL;focus_surface(NULL);}
     else{struct surface* s;bool alive=false;wl_list_for_each(s,&windows,window_link)if(s==focus_before_lock&&s->mapped)alive=true;
-        if(alive)focus_surface(focus_before_lock);focus_before_lock=NULL;aurora_media_unlocked();}
+        if(alive)focus_surface(focus_before_lock);focus_before_lock=NULL;}
     refresh_scene();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
 }
 void aurora_host_lock_redraw(void){shell_dirty|=1U<<SHELL_LOCK;dirty=true;}
@@ -3764,7 +3764,6 @@ int main(int argc,char** argv) {
                 if(aurora_mode&&aurora_lock_reaped(done,result))continue;   /* a lock screen password check */
                 if(aurora_mode&&aurora_session_reaped(done,result))continue;   /* a session launcher/agent (aurora_session.h) */
                 if(aurora_mode&&aurora_reader_reaped(done))continue;   /* the screen reader (aurora_reader.h) */
-                if(aurora_mode&&aurora_media_reaped(done))continue;   /* it mounted a drive (aurora_media.h) */
                 if(aurora_mode&&aurora_xwm_reaped(done,result))continue;   /* rootless Xwayland (aurora_xwm.h) */
                 if(aurora_mode&&aurora_mediasession_reaped(done,result))continue;   /* session bus, PipeWire, WirePlumber */
                 if(aurora_mode&&aurora_datetime_reaped(done,result))continue;   /* an SNTP query (aurora_datetime.h) */

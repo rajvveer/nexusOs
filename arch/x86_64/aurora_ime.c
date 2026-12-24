@@ -8,7 +8,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <wayland-server.h>
-#include "aurora_conf.h"
 #include "aurora_ime.h"
 #include "aurora_clipboard.h"
 #include "aurora_xwm.h"
@@ -224,7 +223,7 @@ void aurora_ime_restarts(bool allowed) {
     if (allowed && ime_display && !trusted && starts && starts < AURORA_IME_RESTARTS) wl_event_loop_add_idle(wl_display_get_event_loop(ime_display), start_program, NULL);
 }
 static void start_program(void* data) {
-    (void)data; char line[512], *argv[9], *save = NULL; int argc = 0; FILE* f = aurora_conf_read(AURORA_IME_CONF);
+    (void)data; char line[512], *argv[9], *save = NULL; int argc = 0; FILE* f = fopen(AURORA_IME_CONF, "re");
     if (!f || trusted || restarts_off) { if (f) fclose(f); return; }
     bool found = false;
     while (!found && fgets(line, sizeof(line), f)) found = !strncmp(line, "program=", 8);
