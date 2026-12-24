@@ -246,7 +246,9 @@ static void wake_preempt(struct task* t);
 static void kick(struct task* t) {
     if (!t->on_cpu && t->cpu_mask) {   /* kabi3: pinned (sched_setaffinity): its own CPUs re-check */
         unsigned me = cpu_self()->index;
-        for (unsigned i = 0; i < cpu_count && i < 32; i++) if ((t->cpu_mask >> i & 1) && i != me && cpus[i].online) { cpus[i].wake_pending = true; smp_send_ipi(i, VEC_WAKE); }
+        for (unsigned i = 0; i < cpu_count && i < 32; i++) if ((t->cpu_mask >> i & 1) && cpus[i].online) {
+            if (i == me) cpus[i].resched = true; else { cpus[i].wake_pending = true; smp_send_ipi(i, VEC_WAKE); }
+        }
         return;
     }
     if (!t->on_cpu) { if (!smp_wake_idle()) wake_preempt(t); }
@@ -1065,9 +1067,19 @@ struct registers* trap64(struct registers* r) {
     }
 leave:
     current->in_call = false;
-    if (cgroup_return_work && r && current && current->cgroup && !task_exiting()) {   /* freezer, memory.high (cgroup.c) */
-        if (!big) { kernel_lock_acquire(); big = true; }
-        if (cgroup_user_return() && !task_exiting()) r = signal_dispatch(r);
+    for (;;) {
+        if (cgroup_return_work && r && current && current->cgroup && !task_exiting()) {   /* freezer, memory.high (cgroup.c) */
+            if (!big) { kernel_lock_acquire(); big = true; }
+            if (cgroup_user_return() && !task_exiting()) r = signal_dispatch(r);
+        }
+        if (!r || task_exiting() || !cpu_self()->resched) break;
+        /* a wake IPI taken in here, spinning for the big lock: another task is due, or a signal for this one (which may also have come while
+         * it was off the CPU). Looked for again, as after an IPI from user mode: the next tick would be late and an idle one's never. */
+        cpu_self()->resched = false; if (preempt_due()) task_yield();
+        if (signals_maybe_pending(current->signals) || (current->pt && ptrace_trap_wanted(current))) {
+            if (!big) { kernel_lock_acquire(); big = true; }
+            if (!task_exiting()) r = signal_dispatch(r);
+        }
     }
     if (!r || task_exiting()) {
         if (!big) { kernel_lock_acquire(); big = true; }
@@ -1075,7 +1087,6 @@ leave:
         if (current->pt) task_ptrace_exit_event(entry);   /* app3b: PTRACE_EVENT_EXIT */
         terminate();
     }
-    if (cpu_self()->resched) { cpu_self()->resched = false; if (preempt_due()) task_yield(); }
     WATCHDOG_TOUCH(cpu_self()->index);   /* back to user mode: this CPU made progress (watchdog.c) */
     if (__builtin_expect(memory_pressure(), 0)) reclaim_wake();   /* an allocation fell below a low watermark: kswapd (no timer) */
     if (__builtin_expect(perfprof_on, 0) && current->process->pid == 1 && current->prof_entry) {   /* the compositor's slow kernel entries */
@@ -1091,6 +1102,7 @@ leave:
             terminate();
         }
     }
+    if (__builtin_expect(cpu_self()->resched, 0)) goto leave;   /* (the wait for the lock just above) */
     r->flags = (r->flags & ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18))) | 0x202;
     if (big) kernel_lock_release(); /* back to user mode (possibly on another CPU than the one that trapped) */
     serial_drain(); /* console output this syscall queued (its lock spin may acknowledge an LDT shootdown) */
