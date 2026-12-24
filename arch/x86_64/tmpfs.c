@@ -370,16 +370,21 @@ static int t_rename(struct mount* m, const char* from, const char* to, unsigned 
         if (sdirectory && !tdirectory) { if (whiteout) node_free(sb, whiteout); return -20; }
         if (!sdirectory && tdirectory) { if (whiteout) node_free(sb, whiteout); return -21; }
         if (tdirectory && !empty_dir(target)) { if (whiteout) node_free(sb, whiteout); return -39; }
+    }
+    /* the new entries first: without memory for them nothing has changed yet */
+    if ((e = link_entry(tdir, source, tname, tn))) { if (whiteout) node_free(sb, whiteout); return e; }
+    if (whiteout && (e = link_entry(sdir, whiteout, sname, sn))) {   /* RENAME_WHITEOUT: a 0:0 char device */
+        unlink_entry(tdir, tdir->last); node_free(sb, whiteout); return e;
+    }
+    if (target) {
+        bool tdirectory = (target->mode & S_IFMT) == S_IFDIR;
         fill(sb, target, tname, replaced);
         unlink_entry(tdir, te);
         if (tdirectory) { target->nlink = 0; tdir->nlink--; } else target->nlink--;
         if (!target->nlink) { target->detached = true; replaced->detached = true; }
     }
-    /* move the entry: unlink from the source directory, link under the new name */
     unlink_entry(sdir, se);
-    if ((e = link_entry(tdir, source, tname, tn))) { if (whiteout) node_free(sb, whiteout); return e; }   /* (memory: the entry is lost) */
     if (sdirectory && sdir != tdir) { sdir->nlink--; tdir->nlink++; source->parent = tdir; }
-    if (whiteout) { if (link_entry(sdir, whiteout, sname, sn)) node_free(sb, whiteout); }   /* RENAME_WHITEOUT: a 0:0 char device */
     source->ctime = (int64_t)now_ns();
     fill(sb, source, tname, moved);
     return 0;
