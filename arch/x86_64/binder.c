@@ -16,10 +16,15 @@
  * reports no calling SID), BINDER_FREEZE (EINVAL: Android's freezer reports itself unsupported), priority
  * inheritance, binderfs, oneway-spam detection (accepted, never reported).
  *
- * Locking: every entry runs under the big kernel lock. A thread can only lose it while it sleeps (task_wait_channel)
- * or while a user copy faults, so a transaction is staged in two steps: first everything that reads the caller's
- * memory is copied into kernel pages (it may sleep), then the target is resolved, its buffer allocated and filled,
- * the objects translated and the work queued without any sleep in between. */
+ * Locking: every entry runs under the big kernel lock. A thread only loses it while it waits for work
+ * (task_wait_channel) and where the last reference to a file goes (fixups_release). A transaction is staged in two
+ * steps: first everything it takes from the caller's memory is copied into kernel pages, then the target is resolved,
+ * its buffer allocated, the objects translated in the kernel's copy, the finished bytes put into the receive area and
+ * the work queued without any sleep in between.
+ *
+ * The receive area belongs to the receiver: the kernel only writes to it. Its owner can never make the mapping
+ * writable (kernel.c memory_map, memory_protect), and still nothing in it is read back: what an object of a delivered
+ * buffer refers to is remembered in struct buffer. */
 #include "native.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -183,10 +188,12 @@ struct ref {
     struct death* death;
 };
 struct fixup { struct fixup* next; struct open_file* file; uint64_t offset; int fd; };
+struct held { struct node* node; uint32_t desc; bool strong; };   /* one reference: the owner's own node, or its handle */
 struct buffer {
     struct blist link;                  /* proc->buffers, sorted by offset */
     uint64_t offset, size, data_size, offsets_size;
     struct transaction* transaction; struct node* target_node;
+    struct held* held; uint32_t holds, room;   /* what its objects refer to, until the buffer goes */
     bool allow_user_free, async, clear_on_free;
 };
 struct transaction {
@@ -236,16 +243,6 @@ static bool area_write(struct proc* p, uint64_t offset, const void* source, uint
     }
     return true;
 }
-static bool area_read(struct proc* p, uint64_t offset, void* target, uint64_t n) {
-    uint8_t* to = target;
-    while (n) {
-        uint64_t frame = memory_file_page(p->memory, offset / PAGE, true); if (!frame) { memset(to, 0, n); return false; }
-        uint64_t in = offset % PAGE, chunk = PAGE - in < n ? PAGE - in : n;
-        memcpy(to, (uint8_t*)phys_to_virt(frame) + in, chunk);
-        offset += chunk; to += chunk; n -= chunk;
-    }
-    return true;
-}
 static bool area_clear(struct proc* p, uint64_t offset, uint64_t n) {
     while (n) {
         uint64_t frame = memory_file_page(p->memory, offset / PAGE, true); if (!frame) return false;
@@ -290,6 +287,14 @@ static void stage_read(const struct stage* s, uint64_t offset, void* target, uin
         offset += chunk; to += chunk; n -= chunk;
     }
 }
+static void stage_write(struct stage* s, uint64_t offset, const void* source, uint64_t n) {
+    const uint8_t* from = source;
+    while (n) {
+        uint64_t in = offset % PAGE, chunk = PAGE - in < n ? PAGE - in : n;
+        memcpy((uint8_t*)s->pages[offset / PAGE] + in, from, chunk);
+        offset += chunk; from += chunk; n -= chunk;
+    }
+}
 static bool stage_to_area(const struct stage* s, struct proc* p, uint64_t at) {
     for (uint64_t done = 0; done < s->size;) {
         uint64_t chunk = PAGE - done % PAGE; if (chunk > s->size - done) chunk = s->size - done;
@@ -321,7 +326,7 @@ static struct buffer* buffer_alloc(struct proc* p, uint64_t data_size, uint64_t 
 static void buffer_free(struct proc* p, struct buffer* b) {
     if (b->clear_on_free) area_clear(p, b->offset, b->size);
     if (b->async) p->free_async += b->size;
-    blist_del(&b->link); kfree(b, sizeof(*b));
+    kfree(b->held, b->room * sizeof(struct held)); blist_del(&b->link); kfree(b, sizeof(*b));
 }
 static struct buffer* buffer_by_user(struct proc* p, uint64_t address) {
     for (struct blist* e = p->buffers.next; e != &p->buffers; e = e->next) {
@@ -412,14 +417,15 @@ static bool dec_ref(struct ref* r, bool strong) {
 }
 
 /* ---- transactions ---- */
-static void fixups_release(struct transaction* t) {
-    for (struct fixup* f = t->fixups, *next; f; f = next) { next = f->next; fd_unpin(f->file); kfree(f, sizeof(*f)); }
-    t->fixups = NULL;
+/* The files of a transaction, already taken off it: the last reference to one may sleep in its release. */
+static void fixups_release(struct fixup* f) {
+    for (struct fixup* next; f; f = next) { next = f->next; struct open_file* file = f->file; kfree(f, sizeof(*f)); fd_unpin(file); }
 }
 static void free_transaction(struct transaction* t) {
     if (t->buffer) t->buffer->transaction = NULL;
-    work_dequeue(&t->work); fixups_release(t);
-    kfree(t, sizeof(*t));
+    work_dequeue(&t->work);
+    struct fixup* fixups = t->fixups; kfree(t, sizeof(*t));
+    fixups_release(fixups);
 }
 /* A synchronous call failed or its callee died: the waiting caller gets `error` (Linux binder_send_failed_reply). */
 static void send_failed_reply(struct transaction* t, uint32_t error) {
@@ -434,21 +440,16 @@ static void send_failed_reply(struct transaction* t, uint32_t error) {
         free_transaction(t); t = next;
     }
 }
-/* Drops the references a buffer's objects hold in its owner (Linux binder_transaction_buffer_release); `count` objects. */
-static void buffer_release(struct proc* p, struct buffer* b, uint64_t count) {
+/* Drops the target node and what the buffer's objects hold in its owner (Linux binder_transaction_buffer_release), as
+ * translate noted it. A node cannot go before its last note: each one is a count of its own. */
+static void buffer_release(struct proc* p, struct buffer* b) {
     if (b->target_node) { struct node* n = b->target_node; b->target_node = NULL; dec_node(n, true, false); }
-    uint64_t offsets = b->offset + ALIGN8(b->data_size);
-    for (uint64_t i = 0; i < count && i < b->offsets_size / 8; i++) {
-        uint64_t at = 0; struct flat_binder_object o;
-        area_read(p, offsets + i * 8, &at, 8);
-        if (at > b->data_size || b->data_size - at < sizeof(o)) continue;
-        area_read(p, b->offset + at, &o, sizeof(o));
-        if (o.type == TYPE_BINDER || o.type == TYPE_WEAK_BINDER) {
-            struct node* n = node_get(p, o.binder); if (n) dec_node(n, o.type == TYPE_BINDER, false);
-        } else if (o.type == TYPE_HANDLE || o.type == TYPE_WEAK_HANDLE) {
-            struct ref* r = ref_by_desc(p, (uint32_t)o.binder); if (r) dec_ref(r, o.type == TYPE_HANDLE);
-        }
+    for (uint32_t i = 0; i < b->holds; i++) {
+        struct held* h = &b->held[i];
+        if (h->node) { dec_node(h->node, h->strong, false); continue; }
+        struct ref* r = ref_by_desc(p, h->desc); if (r) dec_ref(r, h->strong);
     }
+    b->holds = 0;
 }
 /* BC_FREE_BUFFER and failure paths: the next one-way call of the node may run, the objects' references go. */
 static void free_buffer(struct proc* p, struct buffer* b) {
@@ -457,7 +458,7 @@ static void free_buffer(struct proc* p, struct buffer* b) {
         struct node* n = b->target_node; struct blist* next = blist_pop(&n->async_todo);
         if (!next) n->has_async = false; else proc_work(p, CONTAINER(next, struct work, entry));
     }
-    buffer_release(p, b, ~0ULL);
+    buffer_release(p, b);
     buffer_free(p, b);
 }
 static void release_work(struct proc* p, struct blist* list, bool dying) {
@@ -496,104 +497,102 @@ static bool add_fixup(struct transaction* t, uint32_t fd, uint64_t offset) {
     struct fixup** tail = &t->fixups; while (*tail) tail = &(*tail)->next;   /* in object order */
     *tail = f; return true;
 }
-/* Rewrites the objects of a filled buffer for the receiver (Linux binder_translate_*). Returns the number of objects
- * done; *error is set when one failed. */
-static uint64_t translate(struct proc* p, struct thread* th, struct proc* tp, struct buffer* b, struct transaction* t, bool fds_ok, int* error) {
-    uint64_t count = b->offsets_size / 8, offsets = b->offset + ALIGN8(b->data_size);
-    uint64_t sg = ALIGN8(b->data_size) + ALIGN8(b->offsets_size), sg_end = b->size, end_of_last = 0;
+static void buffer_hold(struct buffer* b, struct node* node, uint32_t desc, bool strong) { b->held[b->holds++] = (struct held){node, desc, strong}; }
+/* The earlier scatter-gather object `index` of a staged transaction (translated already), for object `i`. */
+static bool stage_parent(const struct stage* s, uint64_t offsets, uint64_t index, uint64_t i, struct binder_buffer_object* parent) {
+    uint64_t at; uint32_t type; if (index >= i) return false;
+    stage_read(s, offsets + index * 8, &at, 8); stage_read(s, at, &type, 4); if (type != TYPE_PTR) return false;
+    stage_read(s, at, parent, sizeof(*parent)); return true;
+}
+/* Rewrites the objects of a staged transaction for the receiver (Linux binder_translate_*): 0 or -errno. It reads and
+ * writes the kernel's copy, which has the layout of the buffer (data, offsets, scatter-gather bytes) and passed the
+ * checks of transaction(): object offsets in rising order, types, sizes and the lengths of the scatter-gather buffers. */
+static int translate(struct proc* p, struct thread* th, struct proc* tp, struct stage* s, struct buffer* b, struct transaction* t, bool fds_ok) {
+    uint64_t count = b->offsets_size / 8, offsets = ALIGN8(b->data_size), sg = offsets + ALIGN8(b->offsets_size);
     uint64_t user = tp->user_base + b->offset;
     for (uint64_t i = 0; i < count; i++) {
-        uint64_t at; area_read(tp, offsets + i * 8, &at, 8);
-        uint32_t type = 0;
-        if ((at & 3) || at < end_of_last || at > b->data_size || b->data_size - at < 4) { *error = -22; return i; }
-        area_read(tp, b->offset + at, &type, 4);
-        unsigned size = object_size(type);
-        if (!size || b->data_size - at < size) { *error = -22; return i; }
-        end_of_last = at + size;
+        uint64_t at; uint32_t type; stage_read(s, offsets + i * 8, &at, 8); stage_read(s, at, &type, 4);
         if (type == TYPE_BINDER || type == TYPE_WEAK_BINDER) {
-            struct flat_binder_object o; area_read(tp, b->offset + at, &o, sizeof(o));
+            struct flat_binder_object o; stage_read(s, at, &o, sizeof(o));
             struct node* n = node_get(p, o.binder);
-            if (!n && !(n = node_new(p, o.binder, o.cookie, o.flags))) { *error = -12; return i; }
-            if (n->cookie != o.cookie) { *error = -22; return i; }
-            struct ref* r = ref_for_node(tp, n); if (!r) { *error = -12; return i; }
-            inc_ref(r, type == TYPE_BINDER, th);
+            if (!n && !(n = node_new(p, o.binder, o.cookie, o.flags))) return -12;
+            if (n->cookie != o.cookie) return -22;
+            struct ref* r = ref_for_node(tp, n); if (!r) return -12;
+            inc_ref(r, type == TYPE_BINDER, th); buffer_hold(b, NULL, r->desc, type == TYPE_BINDER);
             o.type = type == TYPE_BINDER ? TYPE_HANDLE : TYPE_WEAK_HANDLE; o.binder = r->desc; o.cookie = 0;
-            area_write(tp, b->offset + at, &o, sizeof(o));
+            stage_write(s, at, &o, sizeof(o));
         } else if (type == TYPE_HANDLE || type == TYPE_WEAK_HANDLE) {
-            struct flat_binder_object o; area_read(tp, b->offset + at, &o, sizeof(o));
+            struct flat_binder_object o; stage_read(s, at, &o, sizeof(o));
             struct ref* r = ref_by_desc(p, (uint32_t)o.binder);
-            if (!r || (type == TYPE_HANDLE && !r->strong)) { *error = -22; return i; }
+            if (!r || (type == TYPE_HANDLE && !r->strong)) return -22;
             struct node* n = r->node;
             if (n->proc == tp) {   /* back to its owner: the object itself */
                 o.type = type == TYPE_HANDLE ? TYPE_BINDER : TYPE_WEAK_BINDER; o.binder = n->ptr; o.cookie = n->cookie;
-                inc_node(n, type == TYPE_HANDLE, false, NULL);
+                inc_node(n, type == TYPE_HANDLE, false, NULL); buffer_hold(b, n, 0, type == TYPE_HANDLE);
             } else {
-                struct ref* other = ref_for_node(tp, n); if (!other) { *error = -12; return i; }
-                inc_ref(other, type == TYPE_HANDLE, NULL);
+                struct ref* other = ref_for_node(tp, n); if (!other) return -12;
+                inc_ref(other, type == TYPE_HANDLE, NULL); buffer_hold(b, NULL, other->desc, type == TYPE_HANDLE);
                 o.binder = other->desc; o.cookie = 0;
             }
-            area_write(tp, b->offset + at, &o, sizeof(o));
+            stage_write(s, at, &o, sizeof(o));
         } else if (type == TYPE_FD) {
-            struct binder_fd_object o; area_read(tp, b->offset + at, &o, sizeof(o));
-            if (!fds_ok) { *error = -1; return i; }
-            if (!add_fixup(t, (uint32_t)o.fd, at + 8)) { *error = -9; return i; }
+            struct binder_fd_object o; stage_read(s, at, &o, sizeof(o));
+            if (!fds_ok) return -1;
+            if (!add_fixup(t, (uint32_t)o.fd, at + 8)) return -9;
         } else if (type == TYPE_PTR) {
-            struct binder_buffer_object o; area_read(tp, b->offset + at, &o, sizeof(o));
-            uint64_t length = ALIGN8(o.length);
-            if (o.length > sg_end - sg || length > sg_end - sg) { *error = -22; return i; }
+            struct binder_buffer_object o; stage_read(s, at, &o, sizeof(o));
             uint64_t copy = sg;   /* stage A put its bytes here, in object order */
-            sg += length;
+            sg += ALIGN8(o.length);
             if (o.flags & BUFFER_HAS_PARENT) {   /* the parent's pointer to this buffer now points at the copy */
-                struct binder_buffer_object parent; uint64_t parent_at = 0;
-                if (o.parent >= i) { *error = -22; return i; }
-                area_read(tp, offsets + o.parent * 8, &parent_at, 8); area_read(tp, b->offset + parent_at, &parent, sizeof(parent));
-                if (parent.type != TYPE_PTR || o.parent_offset > parent.length || parent.length - o.parent_offset < 8 || (o.parent_offset & 3)) { *error = -22; return i; }
-                uint64_t pointer = user + copy, where = parent.buffer - user + o.parent_offset;
-                area_write(tp, b->offset + where, &pointer, 8);
+                struct binder_buffer_object parent;
+                if (!stage_parent(s, offsets, o.parent, i, &parent) || o.parent_offset > parent.length || parent.length - o.parent_offset < 8 || (o.parent_offset & 3)) return -22;
+                uint64_t pointer = user + copy; stage_write(s, parent.buffer - user + o.parent_offset, &pointer, 8);
             }
             o.buffer = user + copy;
-            area_write(tp, b->offset + at, &o, sizeof(o));
+            stage_write(s, at, &o, sizeof(o));
         } else {   /* TYPE_FDA: descriptors inside an earlier scatter-gather buffer */
-            struct binder_fd_array_object o; area_read(tp, b->offset + at, &o, sizeof(o));
-            struct binder_buffer_object parent; uint64_t parent_at = 0;
-            if (!fds_ok) { *error = -1; return i; }
-            if (o.parent >= i || o.num_fds > 0x10000) { *error = -22; return i; }
-            area_read(tp, offsets + o.parent * 8, &parent_at, 8); area_read(tp, b->offset + parent_at, &parent, sizeof(parent));
-            if (parent.type != TYPE_PTR || (o.parent_offset & 3) || o.parent_offset > parent.length || (parent.length - o.parent_offset) / 4 < o.num_fds) { *error = -22; return i; }
+            struct binder_fd_array_object o; stage_read(s, at, &o, sizeof(o));
+            struct binder_buffer_object parent;
+            if (!fds_ok) return -1;
+            if (o.num_fds > 0x10000 || !stage_parent(s, offsets, o.parent, i, &parent) || (o.parent_offset & 3) || o.parent_offset > parent.length ||
+                (parent.length - o.parent_offset) / 4 < o.num_fds) return -22;
             uint64_t array = parent.buffer - user + o.parent_offset;
             for (uint64_t k = 0; k < o.num_fds; k++) {
-                uint32_t fd = 0; area_read(tp, b->offset + array + k * 4, &fd, 4);
-                if (!add_fixup(t, fd, array + k * 4)) { *error = -9; return i; }
+                uint32_t fd; stage_read(s, array + k * 4, &fd, 4);
+                if (!add_fixup(t, fd, array + k * 4)) return -9;
             }
         }
     }
-    *error = 0; return count;
+    return 0;
 }
 static void fail_thread(struct thread* th, uint32_t error, int param, uint32_t command) {
     th->ee.id = ++error_ids; th->ee.command = error; th->ee.param = param; (void)command;
     if (th->return_error.cmd == BR_OK) { th->return_error.cmd = error; enqueue_thread(th, &th->return_error.work); }
 }
-static void transaction(struct proc* p, struct thread* th, const struct binder_transaction_data* tr, bool reply, uint64_t extra_size) {
-    uint32_t error = BR_FAILED_REPLY; int param = -22;
+/* A call or reply. What goes wrong is reported to the threads as return commands (0); -14 only when no memory was free
+ * for a page of the caller's data: nothing has happened yet, and the command runs again (kernel.c native_dispatch). */
+static int transaction(struct proc* p, struct thread* th, const struct binder_transaction_data* tr, bool reply, uint64_t extra_size) {
+    uint32_t error = BR_FAILED_REPLY, holds = 0; int param = -22;
     struct stage s = {0};
     uint64_t data_al = ALIGN8(tr->data_size), offsets_al = ALIGN8(tr->offsets_size), total;
     if ((tr->offsets_size & 7) || (extra_size & 7) || tr->data_size > MAX_AREA || tr->offsets_size > MAX_AREA || extra_size > MAX_AREA) goto fail;
     total = data_al + offsets_al + extra_size;
     if (total > MAX_AREA) goto fail;
-    /* Stage A (may sleep): the caller's bytes, offsets and scatter-gather buffers into kernel pages. */
+    /* Stage A: the caller's bytes, offsets and scatter-gather buffers into kernel pages, and all checks of their form. */
     param = -12; if (!stage_alloc(&s, total)) goto fail;
-    param = -14;
-    if (!stage_from_user(&s, 0, tr->buffer, tr->data_size) || !stage_from_user(&s, data_al, tr->offsets, tr->offsets_size)) goto fail;
-    for (uint64_t i = 0, sg = data_al + offsets_al; i < tr->offsets_size / 8; i++) {
-        uint64_t at; uint32_t type = 0; stage_read(&s, data_al + i * 8, &at, 8);
-        param = -22;
-        if ((at & 3) || at > tr->data_size || tr->data_size - at < 4) goto fail;
+    if (!stage_from_user(&s, 0, tr->buffer, tr->data_size) || !stage_from_user(&s, data_al, tr->offsets, tr->offsets_size)) goto fault;
+    param = -22;
+    for (uint64_t i = 0, sg = data_al + offsets_al, end_of_last = 0; i < tr->offsets_size / 8; i++) {
+        uint64_t at; uint32_t type; stage_read(&s, data_al + i * 8, &at, 8);
+        if ((at & 3) || at < end_of_last || at > tr->data_size || tr->data_size - at < 4) goto fail;
         stage_read(&s, at, &type, 4);
-        if (!object_size(type) || tr->data_size - at < object_size(type)) goto fail;
+        unsigned size = object_size(type); if (!size || tr->data_size - at < size) goto fail;
+        end_of_last = at + size;
+        if (size == sizeof(struct flat_binder_object) && type != TYPE_FD) holds++;
         if (type != TYPE_PTR) continue;
         struct binder_buffer_object o; stage_read(&s, at, &o, sizeof(o));
         if (o.length > total - sg || ALIGN8(o.length) > total - sg) goto fail;
-        param = -14; if (!stage_from_user(&s, sg, o.buffer, o.length)) goto fail;
+        if (!stage_from_user(&s, sg, o.buffer, o.length)) goto fault;
         sg += ALIGN8(o.length);
     }
     /* Stage B (no sleep from here on): the target, its buffer, the objects, the queues. */
@@ -640,11 +639,12 @@ static void transaction(struct proc* p, struct thread* th, const struct binder_t
     }
     b->transaction = t; t->buffer = b; b->clear_on_free = (tr->flags & TF_CLEAR_BUF) != 0;
     if (target_node) { b->target_node = target_node; inc_node(target_node, true, false, NULL); }
-    if (s.size && !stage_to_area(&s, tp, b->offset)) { param = -12; goto fail_buffer_none; }
-    if (b->size > s.size) area_clear(tp, b->offset + s.size, b->size - s.size);
-    int translate_error = 0;
-    uint64_t done = translate(p, th, tp, b, t, fds_ok, &translate_error);
-    if (translate_error) { param = translate_error; buffer_release(tp, b, done); goto fail_buffer; }
+    param = -12;
+    if (holds && !(b->held = kalloc(holds * sizeof(struct held)))) goto fail_buffer;
+    b->room = holds;
+    param = translate(p, th, tp, &s, b, t, fds_ok); if (param) goto fail_buffer;
+    param = -12;
+    if (!stage_to_area(&s, tp, b->offset) || !area_clear(tp, b->offset + s.size, b->size - s.size)) goto fail_buffer;
     stage_free(&s);
     if (reply) {
         enqueue_thread(th, complete);
@@ -660,22 +660,25 @@ static void transaction(struct proc* p, struct thread* th, const struct binder_t
         if (target_node->has_async) blist_add_tail(&target_node->async_todo, &t->work.entry);   /* one at a time per node */
         else { target_node->has_async = true; proc_work(tp, &t->work); }
     }
-    return;
-fail_buffer_none:
-    buffer_release(tp, b, 0);
+    return 0;
 fail_buffer:
-    b->transaction = NULL; t->buffer = NULL; buffer_free(tp, b);
-    fixups_release(t); kfree(t, sizeof(*t)); kfree(complete, sizeof(*complete));
+    b->transaction = NULL; t->buffer = NULL; buffer_release(tp, b); buffer_free(tp, b);
+    kfree(complete, sizeof(*complete)); free_transaction(t);
     if (reply) goto fail_reply;
+    goto fail;
+fault:
+    if (task_starved()) { stage_free(&s); return -14; }
+    param = -14;
 fail:
     stage_free(&s);
     fail_thread(th, error, param, reply ? BC_REPLY : BC_TRANSACTION);
-    return;
+    return 0;
 fail_reply:
     stage_free(&s);
     th->ee.id = ++error_ids; th->ee.command = error; th->ee.param = param;
     if (th->return_error.cmd == BR_OK) { th->return_error.cmd = BR_TRANSACTION_COMPLETE; enqueue_thread(th, &th->return_error.work); }
     send_failed_reply(in_reply_to, error);
+    return 0;
 }
 
 /* ---- threads and processes ---- */
@@ -792,7 +795,7 @@ static int thread_write(struct proc* p, struct thread* th, uint64_t buffer, uint
             struct binder_transaction_data tr; uint64_t extra = 0;
             memcpy(&tr, payload, sizeof(tr));
             if (cmd == BC_TRANSACTION_SG || cmd == BC_REPLY_SG) memcpy(&extra, payload + 64, 8);
-            transaction(p, th, &tr, cmd == BC_REPLY || cmd == BC_REPLY_SG, extra);
+            int error = transaction(p, th, &tr, cmd == BC_REPLY || cmd == BC_REPLY_SG, extra); if (error) return error;
             break;
         }
         case BC_REGISTER_LOOPER:
@@ -863,7 +866,7 @@ static int apply_fixups(struct proc* p, struct transaction* t) {
         f->fd = fd; uint32_t value = (uint32_t)fd;
         area_write(p, t->buffer->offset + f->offset, &value, 4);
     }
-    fixups_release(t);
+    struct fixup* done = t->fixups; t->fixups = NULL; fixups_release(done);
     return 0;
 }
 /* One work item for user space: 0 go on, 1 stop reading, <0 error. */
@@ -930,7 +933,7 @@ static int deliver(struct proc* p, struct thread* th, struct work* w, uint64_t* 
 static int thread_read(struct proc* p, struct thread* th, uint64_t buffer, uint64_t size, uint64_t* consumed, bool nonblock) {
     if (*consumed > size) return -22;
     uint64_t at = buffer + *consumed, end = buffer + size;
-    bool initial = *consumed == 0;
+    bool initial = *consumed == 0, delivered = false;
     if (initial) { int error = put32(&at, end, BR_NOOP); if (error) return error; }
     for (;;) {
         bool proc_work_ok = !th->stack && blist_empty(&th->todo) && (th->looper & (LOOPER_REGISTERED | LOOPER_ENTERED));
@@ -945,18 +948,23 @@ static int thread_read(struct proc* p, struct thread* th, uint64_t buffer, uint6
             else if (proc_work_ok && !blist_empty(&p->todo)) list = &p->todo;
             else { retry = at - buffer == 4 && initial && !th->need_return; break; }
             if (end - at < 72 + 4) break;
+            /* Room for any one item before it leaves its queue: a page that cannot be had must not lose a transaction or a
+             * change of a reference count. What was delivered before counts; the rest waits for the next read. */
+            if (!accessible(at, 72 + 4, true)) {
+                if (delivered) break;
+                *consumed = at - buffer; return -14;
+            }
             int result = deliver(p, th, CONTAINER(blist_pop(list), struct work, entry), &at, end);
             if (result < 0) { *consumed = at - buffer; return result; }
+            delivered = true;
             if (result > 0) break;
         }
         if (!retry) break;
     }
     *consumed = at - buffer;
     if (initial && !p->requested_threads && blist_empty(&p->waiting) && p->started_threads < p->max_threads &&
-        (th->looper & (LOOPER_REGISTERED | LOOPER_ENTERED))) {
-        p->requested_threads++;
-        if (!accessible(buffer, 4, true) || uput32(buffer, BR_SPAWN_LOOPER)) return -14;   /* replaces the leading BR_NOOP */
-    }
+        (th->looper & (LOOPER_REGISTERED | LOOPER_ENTERED)) && accessible(buffer, 4, true) && !uput32(buffer, BR_SPAWN_LOOPER))
+        p->requested_threads++;   /* it replaced the leading BR_NOOP */
     return 0;
 }
 
@@ -984,7 +992,8 @@ static int binder_ioctl(void* object, uint64_t command, uint64_t argument, uint6
         struct flat_binder_object o; memset(&o, 0, sizeof(o));
         if (command == BINDER_SET_CONTEXT_MGR_EXT && (!accessible(argument, sizeof(o), false) || copy_from_user(&o, (const void*)argument, sizeof(o)))) { result = -14; break; }
         if (p->context->manager) { result = -16; break; }
-        struct node* n = node_new(p, o.binder, o.cookie, o.flags); if (!n) { result = -12; break; }
+        struct node* n = node_get(p, o.binder);   /* one node per object, also when it was sent to somebody before */
+        if (!n && !(n = node_new(p, o.binder, o.cookie, o.flags))) { result = -12; break; }
         n->local_weak++; n->local_strong++; n->has_strong = n->has_weak = true;
         p->context->manager = n; break;
     }

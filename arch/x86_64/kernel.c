@@ -1973,6 +1973,7 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
         if (prot & 2) return -1;
         may_write = false;
     }
+    if (binder_area) may_write = false;   /* its owner only ever reads it (Linux binder_mmap clears VM_MAYWRITE) */
     if (file && ((file->kind == FD_FILE && file->file.is_dir) || (int64_t)offset < 0 || offset > ~0ULL - length)) return -22;
     uint64_t removed = 0, removed_data = 0;
     if (fixed) for (struct vm_area* old = areas; old; old = old->next) {
@@ -2066,7 +2067,7 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
     uint64_t end = address + length, cursor = address, removed_data = 0, added_data = 0;
     while (cursor < end) {
         struct vm_area* a = area_find(cursor); if (!a) return -12;
-        if (a->shared && (prot & 2) && !a->may_write) return -13;
+        if ((a->shared || a->device_memory) && (prot & 2) && !a->may_write) return -13;   /* a private one: a binder receive area */
         if (a->framebuffer && (prot & 4)) return -13;
         uint64_t next = a->end < end ? a->end : end;
         if (data_mapping(a->prot, a->shared, a->stack)) removed_data += next - cursor;

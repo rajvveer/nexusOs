@@ -173,7 +173,14 @@ static bool publish(unsigned kind, struct ipc_object* o, int32_t key, unsigned m
 }
 static void unlink_object(unsigned kind, struct ipc_object* o) {
     struct ipc_object** link = &objects[kind]; while (*link && *link != o) link = &(*link)->next;
-    if (*link) { *link = o->next; in_use[kind]--; }
+    if (*link) {
+        *link = o->next; in_use[kind]--;
+        /* What the namespace counts goes here, not with the last reference: a sleeper may drop that one when the
+         * namespace is gone and its slot belongs to a new one. */
+        struct ipc_limits* l = ns_limits(o->ns);
+        if (kind == SEM) l->used_sems -= ((struct sem_set*)o)->count;
+        else if (kind == SHM) { uint64_t pages = (((struct shm_segment*)o)->size + PAGE - 1) / PAGE; l->shm_pages = l->shm_pages > pages ? l->shm_pages - pages : 0; }
+    }
     o->next = NULL;
 }
 /* sizes of the variable parts, for arena_free */
@@ -183,7 +190,6 @@ static void object_free(unsigned kind, struct ipc_object* o) {
     if (kind == SEM) {
         struct sem_set* s = (struct sem_set*)o;
         while (s->undos) { struct sem_undo* u = s->undos; s->undos = u->next; kfree(u, undo_bytes(s->count)); }
-        ns_limits(o->ns)->used_sems -= s->count;
         kfree(s, sem_bytes(s->count));
     } else if (kind == MSG) {
         struct msg_queue* q = (struct msg_queue*)o;
@@ -191,8 +197,6 @@ static void object_free(unsigned kind, struct ipc_object* o) {
         kfree(q, sizeof(*q));
     } else {
         struct shm_segment* g = (struct shm_segment*)o;
-        struct ipc_limits* l = ns_limits(o->ns); uint64_t pages = (g->size + PAGE - 1) / PAGE;
-        l->shm_pages = l->shm_pages > pages ? l->shm_pages - pages : 0;
         if (g->memory) memory_file_release(g->memory);
         kfree(g, sizeof(*g));
     }
@@ -348,11 +352,14 @@ static int64_t semop_call(int64_t id, uint64_t address, uint64_t count, uint64_t
     if (!result && !s) result = -22;
     if (!result && top >= s->count) result = -27;   /* EFBIG */
     if (!result && !permitted(&s->obj, alter ? 0222 : 0444)) result = -13;
-    struct sem_undo* u = NULL;
-    if (!result && undo && !(u = undo_of(s, task_pid(), true))) result = -12;
-    while (!result) {
+    for (bool interrupted = false; !result;) {
+        /* Looked up in every round: while this task slept another thread may have dropped the process's records
+         * (unshare(CLONE_SYSVSEM): sem_exit). The set itself is held by the sleeper's reference. */
+        struct sem_undo* u = undo ? undo_of(s, task_pid(), true) : NULL;
+        if (undo && !u) { result = -12; break; }
         unsigned blocker = 0; int state = semop_try(s, ops, (unsigned)count, u, &blocker);
         if (state <= 0) { if (!state) task_wake_channel(&s->obj); result = state; break; }
+        if (interrupted) { result = -4; break; }   /* that was one last try after a signal */
         if (ops[blocker].flags & IPC_NOWAIT) { result = -11; break; }
         struct sem_value* v = &s->sems[ops[blocker].num]; bool zero = !ops[blocker].op;
         if (zero) v->zcnt++; else v->ncnt++;
@@ -362,11 +369,7 @@ static int64_t semop_call(int64_t id, uint64_t address, uint64_t count, uint64_t
         bool gone = s->obj.removed; object_put(SEM, &s->obj);
         if (gone) { result = -43; break; }
         if (error == -110) { result = -11; break; }   /* semtimedop: EAGAIN when the time ran out */
-        if (error) {   /* a signal: one last try, then EINTR */
-            int last = semop_try(s, ops, (unsigned)count, u, &blocker);
-            if (!last) task_wake_channel(&s->obj);
-            result = last == 1 ? -4 : last; break;
-        }
+        interrupted = error != 0;
     }
     if (ops != local) kfree(ops, bytes);
     return result;
@@ -470,8 +473,9 @@ static int64_t msgsnd_call(int64_t id, uint64_t address, uint64_t size, uint32_t
     m->next = NULL; m->type = type; m->size = size;
     if ((error = copy_in(m->text, address + 8, size))) { kfree(m, sizeof(*m) + size); return error; }
     struct msg_queue* q = (struct msg_queue*)by_id(MSG, id);
-    int64_t result = !q ? -22 : !permitted(&q->obj, 0222) ? -13 : 1;
+    int64_t result = q ? 1 : -22;
     while (result == 1) {
+        if (!permitted(&q->obj, 0222)) { result = -13; break; }   /* in every round: IPC_SET may have come in between */
         if (q->cbytes + size <= q->qbytes && q->qnum + 1 <= q->qbytes) {
             if (q->tail) q->tail->next = m; else q->head = m;
             q->tail = m; q->qnum++; q->cbytes += size; q->lspid = task_pid(); q->stime = now_seconds();
@@ -511,6 +515,8 @@ static int64_t msgrcv_call(int64_t id, uint64_t address, int64_t size, int64_t t
             struct message* m = *chosen;
             if ((uint64_t)size < m->size && !(flags & MSG_NOERROR)) return -7;   /* E2BIG: it stays queued */
             uint64_t copied = m->size < (uint64_t)size ? m->size : (uint64_t)size;
+            /* no memory for the reader's page: the message stays queued and the call runs again (kernel.c native_dispatch) */
+            if (!accessible(address, 8 + copied, true) && task_starved()) return -14;
             if (!(flags & MSG_COPY)) {
                 *chosen = m->next; if (q->tail == m) { q->tail = NULL; for (struct message* t = q->head; t; t = t->next) q->tail = t; }
                 q->qnum--; q->cbytes -= m->size; q->lrpid = task_pid(); q->rtime = now_seconds(); task_wake_channel(&q->obj);
@@ -608,11 +614,11 @@ static int64_t shmat_call(int64_t id, uint64_t address, uint32_t flags) {
     if (!permitted(&g->obj, access)) return -13;
     char path[40]; kfmt(path, sizeof(path), 0, "/SYSV%08x (deleted)", (uint32_t)g->obj.key);
     uint64_t length = (g->size + PAGE - 1) & ~(PAGE - 1);
+    g->obj.references++;   /* mapping may sleep (SHM_REMAP writes back what it replaces, locked memory is filled) */
     int64_t result = native_map_shared(g->memory, address, length, prot, how, path);
-    if (result == -17) return -22;   /* overlaps a mapping without SHM_REMAP */
-    if (result < 0 && result > -4096) return result;
-    g->atime = now_seconds(); g->lpid = task_pid();
-    return result;
+    if (result >= 0 || result <= -4096) { g->atime = now_seconds(); g->lpid = task_pid(); }
+    object_put(SHM, &g->obj);
+    return result == -17 ? -22 : result;   /* EEXIST: it overlaps a mapping without SHM_REMAP */
 }
 static int64_t shmdt_call(uint64_t address) {
     if (address & (PAGE - 1)) return -22;
@@ -620,8 +626,11 @@ static int64_t shmdt_call(uint64_t address) {
     struct shm_segment* g = NULL;
     for (struct ipc_object* o = objects[SHM]; memory && o && !g; o = o->next) if (((struct shm_segment*)o)->memory == memory) g = (struct shm_segment*)o;
     if (!g) return -22;
-    int error = native_unmap_memory(address, (g->size + PAGE - 1) & ~(PAGE - 1), memory); if (error) return error;
-    g->dtime = now_seconds(); g->lpid = task_pid();
+    g->obj.references++;   /* unmapping may sleep; a removed segment goes with its last mapping */
+    int error = native_unmap_memory(address, (g->size + PAGE - 1) & ~(PAGE - 1), memory);
+    if (!error) { g->dtime = now_seconds(); g->lpid = task_pid(); }
+    object_put(SHM, &g->obj);
+    if (error) return error;
     shm_reap(); return 0;
 }
 static int64_t shmctl_call(int64_t id, int64_t command, uint64_t argument) {
