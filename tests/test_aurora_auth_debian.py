@@ -166,7 +166,9 @@ try:
     mark = len(vm.text()); vm.click(sx + int(c.group(1)), sy + int(c.group(2))); time.sleep(1)
     f = vm.wait(r'\[64\] SETTINGS USERS CONTROLS [^\n]*field0=(\d+),(\d+)', mark, 30)
     vm.click(sx + int(f.group(1)), sy + int(f.group(2))); time.sleep(.5); vm.shot('settings-form')
-    mark = len(vm.text()); vm.type(PW1 + '\n' + PW2 + '\n' + PW2 + '\n')
+    mark = len(vm.text()); vm.type(PW2 + '\n' + PW2 + '\n')   # the new password twice; the dialog asks for the present one
+    vm.wait(r'\[64\] AURORA AUTH ASKS System Settings wants to change the password of nexus', mark, 60)
+    vm.wait(r'\[64\] AURORA WINDOW app=nexus.authenticate', mark, 60); time.sleep(1.5); vm.shot('settings-dialog'); vm.type(PW1 + '\n')
     changed = vm.wait(r'\[64\] SETTINGS USERS Change password code=(\d+)', mark, 60); vm.shot('settings-changed')
     check('Settings > Users changes the password (helper exit 0)', changed.group(1) == '0', changed.group(0))
     server.open_gate('changed'); check('sudo agrees with the new password (event sudo2)', wait_event(server, vm, 'sudo2', 300))
