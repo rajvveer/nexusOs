@@ -1306,7 +1306,11 @@ static int resolve_target(uint64_t address, char* path, bool follow) {
     int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound = NULL;
-    return kernel_path_at((uint64_t)-100, path, follow, &bound);
+    if ((error = kernel_path_at((uint64_t)-100, path, follow, &bound))) return error;
+    char view[FAT32_PATH_MAX]; const char* p = mount_virtual_path(path, view);   /* what /proc/PID/fd and the like show comes and goes: no place for a mount (Linux d80b065bb172) */
+    if (!strncmp(p, "/proc/", 6) && ((p[6] >= '1' && p[6] <= '9') || !strncmp(p + 6, "self/", 5) || !strncmp(p + 6, "thread-self/", 12)))
+        for (p += 7; *p; p++) if (!strncmp(p, "/fd/", 4) || !strncmp(p, "/fdinfo/", 8) || !strncmp(p, "/map_files/", 11)) return -2;
+    return 0;
 }
 static int do_umount(const char* path, unsigned flags) {
     if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -22;
@@ -1365,10 +1369,13 @@ static int pivot_root(const char* new_root, const char* put_old) {
     /* (from here nothing sleeps) */
     bool whole = !strcmp(old_root, "/") && !entry_at("/");
     struct mount *top = entry_at(new_root), *old = whole ? &ns->root : entry_at(old_root), *onto = find_in(ns, put_old), *view = NULL;
+    struct mount *under = find_in(ns, new_root), *root = whole ? &ns->root : find_in(ns, old_root);   /* what they are on */
     error = -22;
-    if (!top || !old || top == old || top->locked) goto out;            /* both must be mount points, and different ones */
+    if (shared(onto) || (under->above && shared(under->above)) || (root->above && shared(root->above)) || under->locked) goto out;
+    error = -16; if (under == root || onto == root) goto out;           /* on the root's own mount */
+    error = -22;
+    if (!top || !old) goto out;                                         /* both must be mount points */
     if (!below(onto, top) || !below(top, old)) goto out;                /* put_old at or below new_root, new_root below the root */
-    if (shared(onto) || shared(top->above) || (old->above && shared(old->above))) goto out;
     unsigned cut = whole ? 0 : old->path_length == 1 ? 0 : old->path_length; char path[FAT32_PATH_MAX];
     tree_of(top); struct mount *first = NULL, *last = NULL;             /* the entries that move: the old tree without the new root's */
     for (struct mount* c = whole ? ns->root.next : old; c; c = c->next) {
