@@ -2060,9 +2060,13 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   about 277 small messages; `net.core.wmem_max` caps the option), else it waits (SO_SNDTIMEO), answers EAGAIN or, on a
   stream, the bytes written so far. POLLOUT comes back when a quarter is left. A stream write goes out in pieces of at
   most half the limit, so one recv returns at most one piece; a datagram or record above SO_SNDBUF - 32 is EMSGSIZE.
-  When all queues together hold more than an eighth of the memory, every socket is down to 4608 bytes. Descriptors in
+  The pages of all queues are counted per user (`struct ipc_user`: who made the socket, or who connected); a user's share
+  is what all queues leave of a quarter of the memory, an eighth for one user alone. Past it each of his sockets passes
+  one message of up to 1792 bytes at a time, larger records wait or get EAGAIN; other users notice nothing. Descriptors in
   flight are counted per user (ETOOMANYREFS), an io_uring descriptor is refused. A message leaves its queue only when
-  the reader's addresses are good, and nothing sleeps between choosing it and taking it. The collector of descriptors in
+  the reader's addresses are good. Checking those can wait for another task's disk access (blockio.c gate); that task goes
+  on inside its call first, so the code chooses the message, the peer or the pipe's bytes again when `task_yields()` has
+  changed, and `fd_release` and `fd_transfer` end with `block_io_barrier()`. The collector of descriptors in
   flight (kernel.c `descriptors_collect`) sleeps between two discards, so a new socket starts as reachable: before, one
   created meanwhile lost its queue (`test_x64_fdrace.py`, worker litter). A program that must never wait
   for a client uses MSG_DONTWAIT (nexusd cuts such a client off; Wayland clients have 1 MiB in the compositor).
