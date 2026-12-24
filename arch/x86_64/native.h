@@ -237,11 +237,19 @@ bool accessible(uint64_t address, uint64_t size, bool write);
  * take physical ones (virt_to_phys, frame_alloc). page_free/page_retain/page_references accept either form. */
 #define DIRECT_MAP_BASE 0xFFFF800000000000ULL
 #define KERNEL_VMA 0xFFFFFFFF80000000ULL
+#include "boot_info.h"
 #ifndef NEXUS_HOST_TEST
+extern struct nexus_kaslr_info kaslr_info;   /* kaslr.c: the image runs at KERNEL_VMA + kaslr_info.slide + physical */
+/* KASLR virtual offset of the running kernel image (0 with nokaslr or an old loader): a running address minus
+ * kaslr_offset() is its link address (kernel.elf, the .kallsyms table); a link address plus it is where it runs now. */
+static inline uint64_t kaslr_offset(void) { return kaslr_info.slide; }
 static inline void* phys_to_virt(uint64_t physical) { return (void*)(physical + DIRECT_MAP_BASE); }
 static inline uint64_t virt_to_phys(const volatile void* address) {
-    uint64_t a = (uint64_t)address; return a >= KERNEL_VMA ? a - KERNEL_VMA : a - DIRECT_MAP_BASE;
+    uint64_t a = (uint64_t)address; return a >= KERNEL_VMA ? a - KERNEL_VMA - kaslr_info.slide : a - DIRECT_MAP_BASE;
 }
+uint64_t kaslr_image_va(uint64_t physical);   /* kaslr.c: the kernel image map's address of a physical one */
+void kaslr_report(void);
+bool kaslr_build_identity(uint8_t out[32]);
 #else /* host-side driver tests (tests/hda_codec_test.c): simulated devices take pointers as bus addresses */
 static inline void* phys_to_virt(uint64_t physical) { return (void*)physical; }
 static inline uint64_t virt_to_phys(const volatile void* address) { return (uint64_t)address; }
@@ -361,6 +369,14 @@ void disk_orphan_refresh(const fat32_file_t* file);
 void disk_orphan_collect(void);
 bool disk_inode_live(const fat32_file_t* file);
 void memory_file_disk_moved(const fat32_file_t* old, const fat32_file_t* moved);
+/* kabi3: O_TMPFILE - unnamed ext4 inodes (vfs.c), linkable once (inode.c, Linux I_LINKABLE), named by linkat (kernel.c) */
+int disk_create_tmpfile(const char* directory, const char* name_path, uint32_t mode, fat32_file_t* out);
+int disk_link_tmpfile(fat32_file_t* file, const char* path);
+int kernel_link_tmpfile(const fat32_file_t* file, const char* path);
+void disk_orphan_mark_linkable(const fat32_file_t* file);
+bool disk_orphan_linkable(const fat32_file_t* file);
+void disk_orphan_forget(const fat32_file_t* file);
+void memory_file_disk_relinked(const fat32_file_t* linked);
 struct filesystem_state* filesystem_current(void);
 struct filesystem_state* filesystem_clone(struct filesystem_state* source, bool share);
 void filesystem_activate(struct filesystem_state* state);
@@ -460,7 +476,7 @@ int diagfat_write(const uint8_t* data, uint64_t bytes, char* where, unsigned siz
 const pci_device_t* hda_pci(void);   /* hda.c: the controller driving the PCM, NULL if none */
 void framebuffer_retain(void);
 void framebuffer_release(void);
-struct input_reader { uint64_t sequence; int clock; bool report; uint32_t seat; };
+struct input_reader { uint64_t sequence; int clock; bool report; uint32_t seat; uint32_t events_seen; };   /* events_seen: ALSA control events read (sound.c) */
 /* seat.c: the console user (logind-style device access for the one seat; pid 1 sets it on session switches) */
 uint32_t seat_console_uid(void);
 bool seat_device_access(void);                 /* root, pid 1 or the console user may open console devices */
@@ -632,6 +648,14 @@ int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
              struct descriptor_table* descriptors, struct signal_state* signals, const char* executable);
 int64_t task_clone(struct registers* registers);
 int task_unshare(uint64_t flags);
+int task_unshare_call(uint64_t flags);
+int kernel_proc_process(struct open_file* f, uint32_t* tid);   /* kabi3: a /proc/<pid> directory descriptor's process (pidfd.c) */   /* kabi3: unshare(2) and close_range CLOSE_RANGE_UNSHARE (CLONE_FILES, THREAD/SIGHAND/VM, SYSVSEM) */
+bool fd_table_shared(struct descriptor_table* table);   /* kabi3 */
+void fd_table_exit_close(struct descriptor_table* table);   /* kabi3 r3: exit_files (process.c terminate) */
+unsigned space_reference_count(struct address_space* space);   /* kabi3 */
+unsigned signals_handler_references(struct signal_state* state);   /* kabi3 */
+void sysvipc_unshare_sem(uint32_t pid);
+bool sysvipc_has_undo(uint32_t pid);   /* kabi3: kcmp KCMP_SYSVSEM */   /* kabi3: unshare(CLONE_SYSVSEM) = Linux exit_sem */
 int task_exec(struct registers* registers, uint64_t entry, uint64_t stack, struct address_space* space, const char* executable, uint64_t inode, bool deleted);
 int64_t task_wait4(int64_t pid, uint64_t status, uint64_t options, uint64_t usage);
 int task_waitid(uint64_t kind, uint64_t id, uint64_t info, uint64_t options, uint64_t usage);
@@ -639,6 +663,12 @@ void task_yield(void);
 int task_wait_channel(void* channel);
 int task_wait_until(void* channel, uint64_t deadline);
 void task_wake_channel(void* channel);
+bool task_channel_waiting(void* channel);
+bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
+bool task_uid_alive(uint32_t uid);
+void keyring_process_exit(uint32_t pid, uint32_t session);   /* kabi3: keyring.c, process.c terminate */
+void task_syscall_mark(struct registers* frame, int64_t number);   /* kabi3: /proc/PID/syscall */
+int task_syscall_text(uint32_t tid, char* out, unsigned capacity);   /* kabi3: EPOLLEXCLUSIVE (event.c) */
 /* Internal IDs serve the scheduler and the initial procfs mount. */
 uint32_t task_pid(void);
 uint32_t task_tid(void);
@@ -675,6 +705,11 @@ bool task_kernel_stack_overflow(uint64_t fault_address, uint64_t rsp);
 int task_signal(int64_t pid, uint64_t number, int code);
 int task_thread_signal(int32_t group, int32_t tid, uint64_t number);
 int64_t task_futex(struct registers* registers);
+int64_t task_futex_waitv(struct registers* registers);   /* futex_waitv (449, kabi3) */
+int64_t kabi3_knob(const char* name);   /* kabi3.c: an integer sysctl's value (-1: none) */
+extern unsigned fd_async_count; void fd_async_event(void* source);
+void inotify_self_event(const fat32_file_t* file, uint32_t mask);   /* kabi3: inotify.c, the object's own watches only */
+int task_signal_poll(uint32_t pid, bool group, unsigned number, int code, int64_t band, int fd);   /* kabi3: F_SETSIG siginfo (process.c) */   /* kernel.c: O_ASYNC / SIGIO */
 int64_t task_session(uint64_t call, int64_t pid, int64_t group);
 void task_set_clear_tid(uint64_t address);
 void native_set_executable(const char* path);
@@ -961,6 +996,9 @@ struct task_trace {
     uint64_t frames[TASK_TRACE_FRAMES]; unsigned count;
 };
 bool task_trace(uint32_t tid, struct task_trace* trace);
+bool task_zombie_process(uint32_t pid);                  /* kabi3: exited, not yet reaped (/proc/PID state Z) */
+bool task_zombie_info(uint32_t pid, struct task_info* info);   /* kabi3: its /proc/PID/stat|status fields */
+bool procext_task_zombie(unsigned index);                /* kabi3: per-process files a zombie keeps */
 int task_set_oom_score(uint32_t tid, int value);
 void task_cpu_usage(uint64_t busy[MAX_CPUS], unsigned* running, unsigned* total);
 int procext_global(const char* path);
@@ -1008,6 +1046,7 @@ int native_path_resolve(uint64_t directory, uint64_t address, bool follow, char*
 int native_path_stat(const char* path, struct open_file* bound, bool follow, struct linux_stat* stat);
 bool native_path_private(const char* path);
 int64_t fd_transfer(struct open_file* description, uint64_t buffer, uint64_t count, uint64_t offset, bool positional, bool write);
+bool fd_positional(struct open_file* description);   /* kabi3: pread/pwrite capable (else ESPIPE) */
 int native_path_canonical(uint64_t directory, char* path, bool follow, struct open_file** bound);
 bool native_parent_writable(const char* path);
 bool native_path_writable(const char* path);
@@ -1095,4 +1134,65 @@ int64_t kabi_pdeath_set(uint64_t number);                   /* kabi.c: PR_SET_PD
 int64_t kabi_pdeath_get(uint64_t address);
 unsigned kabi_pdeath_signal(uint32_t tid);
 void kabi_pdeath_forget(uint32_t tid);
+/* ---- kabi3 (wave 3): io_uring, rseq, POSIX message queues, statmount/listmount, openat2, splice/tee ---- */
+#define IOURING_SYSCALL_VECTOR 0x1F0U     /* native_dispatch: a request issued as its system call (no seccomp, no signal delivery) */
+#define IOURING_FIXED_FD 0x7FFFFF00U      /* file_get: the file of the io_uring request in progress (+1: its second file) */
+struct poll_hook { struct poll_hook *s_next, *s_prev; void* source; void* channel; unsigned s_bucket; bool linked; uint32_t fired; void (*notify)(struct poll_hook* hook); };
+void event_hook_add(struct poll_hook* hook, void* source, void* channel);   /* event.c: wake `channel` (and count) on changes */
+void event_hook_remove(struct poll_hook* hook);
+void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
+struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
+uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode);           /* kernel.c: open(2) of a resolved absolute path */
+int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
+int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
+struct open_file* iouring_fixed_file(uint64_t fd);
+struct memory_file* iouring_mapping(struct open_file* description, uint64_t* offset, uint64_t length);
+bool fd_nowait_capable(struct open_file* description);
+void iouring_task_exec(uint32_t tid, uint32_t pid);
+void iouring_task_exit(uint32_t tid, uint32_t pid, bool last_user);         /* process.c: thread exit; exit/exec of the process */
+unsigned iouring_objects(void);
+extern int iouring_disabled; extern int64_t iouring_group;                  /* kernel.io_uring_disabled / io_uring_group */
+int task_io_worker(void (*entry)(void*), void* argument, const char* name); /* process.c: a kernel-only thread of the caller's process */
+void task_io_worker_zap(uint32_t tid);                                      /* ... ends it (its waits return -EINTR) */
+struct credentials* task_credentials_exchange(struct credentials* credentials);
+void task_sched_yield(void);
+bool credentials_in_group(struct credentials* c, uint32_t gid, bool real);
+struct task_rseq { uint64_t area; uint32_t len, sig; bool event; };
+struct task_rseq* task_rseq_state(void);                                    /* process.c: the caller's rseq registration */
+struct registers* rseq_user_return(struct registers* r);                     /* kabi3.c: cpu_id update / abort before ring 3 */
+void rseq_signal_deliver(struct registers* r);                               /* signal.c: before a handler frame is built */
+int64_t kabi3_call(struct registers* r);                                     /* kabi3.c: rseq, openat2, splice/tee/vmsplice, statmount/listmount */
+int64_t kabi3_splice(uint64_t in, int64_t off_in, uint64_t out, int64_t off_out, uint64_t length, uint32_t flags);
+int64_t kabi3_tee(uint64_t in, uint64_t out, uint64_t length, uint32_t flags);
+uint32_t kabi3_proc_mode(const char* name);                                  /* sysvipc.c hooks: kernel.io_uring_*, fs.mqueue.* */
+int kabi3_proc_text(const char* name, char* out, unsigned capacity);
+int64_t kabi3_sysctl_write(const char* name, const char* value);
+struct pipe_end* fd_pipe(struct open_file* description);                    /* kernel.c: a pipe's end, else NULL */
+int64_t pipe_splice(struct pipe_end* in, struct pipe_end* out, uint64_t length, bool nonblock, bool tee);   /* pipe.c */
+int64_t pipe_peek_user(struct pipe_end* end, uint64_t address, uint64_t count);   /* pipe.c: copy without consuming */
+void pipe_consume(struct pipe_end* end, uint64_t count);
+unsigned pipe_room(struct pipe_end* end);
+int64_t mqueue_call(struct registers* r);                                    /* mqueue.c: mq_open .. mq_getsetattr */
+bool mqueue_path(const char* path);                                          /* /dev/mqueue/<name> */
+int mqueue_lookup(const char* name);
+int mqueue_open_path(const char* path, uint64_t flags, uint32_t mode, uint32_t umask);
+int mqueue_unlink_path(const char* path);
+void mqueue_device_stat(unsigned device, struct linux_stat* stat);
+int mqueue_directory(uint64_t position, struct directory_item* item);
+void mqueue_namespace_gone(uint32_t slot);
+unsigned mqueue_objects(void);
+uint32_t mqueue_proc_mode(const char* name);                                 /* /proc/sys/fs/mqueue */
+int mqueue_proc_text(const char* name, char* out, unsigned capacity);
+int64_t mqueue_sysctl_write(const char* name, const char* text);
+int netlink_send_raw(struct open_file* description, const void* data, unsigned size);   /* netlink.c */
+int64_t kabi3x_call(struct registers* r);                                   /* kabi3x.c: the ENOSYS audit's calls */
+bool device_seekable(unsigned device);                                      /* device.c: /dev/null, zero, random, urandom take pread/pwrite */
+void kabi3_handle_note(uint64_t inode, uint64_t dev, const char* path);     /* fsext.c name_to_handle_at -> open_by_handle_at */
+void kabi3_task_clone(uint32_t parent, uint32_t child);   /* kabi3x.c: timer slack inheritance */
+void kabi3_task_exit(uint32_t tid, bool last_user);                         /* kabi3x.c: robust futex lists, membarrier */
+int64_t aio_call(struct registers* r);                                      /* aio.c: io_setup .. io_pgetevents */
+void aio_exit(uint32_t pid);                                                /* aio.c: exit/exec drop the process's contexts */
+unsigned aio_objects(void);
+#define DEVICE_MQUEUE 0x1800000U   /* /dev/mqueue/<name> = DEVICE_MQUEUE + queue id (mqueue.c) */
 #endif

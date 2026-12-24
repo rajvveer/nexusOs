@@ -7,7 +7,8 @@
  *   3. an X protocol client on the -wm socket (little endian, no libxcb): output buffer + reply cookies;
  *   4. window management: managed windows (MapRequest -> properties -> frame -> Aurora window), override-redirect
  *      windows, focus, stacking, ICCCM/EWMH properties and client messages, frames drawn with macui;
- *   5. the CLIPBOARD bridge (X <-> wl_data_device selection, TARGETS, INCR both ways).
+ *   5. the CLIPBOARD bridge (X <-> wl_data_device selection, TARGETS, INCR both ways) and the same for PRIMARY (X <->
+ *      zwp_primary_selection_v1, aurora_primary.c: middle-click paste).
  * Every X request goes out through the buffer; replies call back with the window id (never a pointer), so a window
  * that disappears meanwhile is simply not found. Hostile values (sizes, lengths, ids, forged ClientMessages, property
  * contents) are bounded and checked; oddities are logged a limited number of times. */
@@ -29,6 +30,7 @@
 #include <unistd.h>
 #include <wayland-server.h>
 #include "aurora_xwm.h"
+#include "aurora_primary.h"
 #include "aurora_control.h"
 #include "aurora_graphics.h"
 #include "xwayland-shell-v1-server-protocol.h"
@@ -215,7 +217,7 @@ static void x_put_image(uint32_t drawable, const uint32_t* pixels, int w, int h)
     X(_NET_REQUEST_FRAME_EXTENTS) X(_NET_WM_ALLOWED_ACTIONS) X(_NET_WM_ACTION_MOVE) X(_NET_WM_ACTION_RESIZE) \
     X(_NET_WM_ACTION_MINIMIZE) X(_NET_WM_ACTION_MAXIMIZE_HORZ) X(_NET_WM_ACTION_MAXIMIZE_VERT) X(_NET_WM_ACTION_FULLSCREEN) \
     X(_NET_WM_ACTION_CLOSE) X(_NET_WM_ICON) X(_MOTIF_WM_HINTS) X(_GTK_FRAME_EXTENTS) X(UTF8_STRING) X(TEXT) X(COMPOUND_TEXT) X(CLIPBOARD) \
-    X(TARGETS) X(TIMESTAMP) X(INCR) X(MULTIPLE) X(_AURORA_TARGETS) X(_AURORA_DATA) X(WL_SURFACE_ID) X(WL_SURFACE_SERIAL)
+    X(TARGETS) X(TIMESTAMP) X(INCR) X(MULTIPLE) X(_AURORA_TARGETS) X(_AURORA_PTARGETS) X(_AURORA_DATA) X(WL_SURFACE_ID) X(WL_SURFACE_SERIAL)
 enum {
 #define X(n) A_##n,
     ATOM_LIST(X)
@@ -753,15 +755,38 @@ static void forget(struct aurora_xwin* w) {
 /* ================================================================================================================
  * 5. CLIPBOARD bridge
  * ================================================================================================================ */
-struct incoming { int fd; char mime[96]; uint32_t target; uint8_t* data; size_t size, cap, written; bool incr, finished; struct wl_event_source* source, *timer; };
-struct outgoing { int fd; uint32_t requestor, property, type; uint8_t* data; size_t size, cap, sent; bool incr, reading, waiting; struct wl_event_source* source, *timer; };
+struct incoming { int fd; char mime[96]; uint32_t target; uint8_t* data; size_t size, cap, written; bool incr, finished, cancel; int sel; struct wl_event_source* source, *timer; };
+struct outgoing { int fd; uint32_t requestor, property, type, selection; uint8_t* data; size_t size, cap, sent; bool incr, reading, waiting; struct wl_event_source* source, *timer; };
 #define TRANSFERS 8
 static struct incoming in_queue[TRANSFERS]; static int in_head, in_count;   /* X -> Wayland, one conversion at a time */
 static struct outgoing out[TRANSFERS];                                     /* Wayland -> X */
-static uint32_t sel_owner; static unsigned sel_generation; static bool sel_from_x;
-static struct { char mime[96]; uint32_t atom; } sel_targets[32]; static int sel_target_count, sel_names_pending;
-static bool own_clipboard; static const void* last_selection; static bool last_from_x = true;
-static struct { char mime[96]; uint32_t atom; } wl_atoms[32]; static int wl_atom_count;   /* atoms of the Wayland selection's types */
+/* One state per selection: sels[0] CLIPBOARD (wl_data_device), sels[1] PRIMARY (zwp_primary_selection_v1). The code below
+ * works on S (set by each entry point); X replies carry a tag = generation << 1 | selection index. */
+struct xsel {
+    uint32_t owner; unsigned generation; bool from_x;
+    struct { char mime[96]; uint32_t atom; } targets[32]; int target_count, names_pending;
+    bool own; const void* last; bool last_from_x;
+    struct { char mime[96]; uint32_t atom; } wl_atoms[32]; int wl_atom_count;   /* atoms of the Wayland selection's types */
+};
+static struct xsel sels[2] = {{.last_from_x = true}, {.last_from_x = true}};
+static struct xsel* S = &sels[0];
+#define sel_owner (S->owner)
+#define sel_generation (S->generation)
+#define sel_from_x (S->from_x)
+#define sel_targets (S->targets)
+#define sel_target_count (S->target_count)
+#define sel_names_pending (S->names_pending)
+#define own_clipboard (S->own)
+#define last_selection (S->last)
+#define last_from_x (S->last_from_x)
+#define wl_atoms (S->wl_atoms)
+#define wl_atom_count (S->wl_atom_count)
+#define SEL_INDEX ((int)(S - sels))
+#define SEL_ATOM (S == &sels[1] ? (uint32_t)XA_PRIMARY : ATOM(CLIPBOARD))
+#define SEL_NAME (S == &sels[1] ? "PRIMARY" : "CLIPBOARD")
+#define SEL_TAG ((uint32_t)(sel_generation << 1) | (uint32_t)SEL_INDEX)
+static bool sel_tagged(uint32_t tag) { S = &sels[tag & 1]; return (tag >> 1) == (uint32_t)(sel_generation << 1) >> 1; }   /* sets S; false: stale */
+static struct xsel* sel_of_atom(uint32_t atom) { return atom == ATOM(CLIPBOARD) ? &sels[0] : atom == XA_PRIMARY ? &sels[1] : NULL; }
 
 static void in_next(void);
 static struct incoming* in_current(void) { return in_count ? &in_queue[in_head] : NULL; }
@@ -807,9 +832,9 @@ static void in_flush(void) {   /* write what arrived; finished transfers end onc
 }
 static int in_timeout(void* data) { (void)data; struct incoming* t = in_current(); if (t) { ODD("X selection owner did not answer"); in_finish(false); } return 0; }   /* in_finish removes the timer (safe in its own callback) */
 static void in_property(const uint8_t* r, size_t size, uint32_t a, uint32_t b);
-static void in_read(uint32_t offset) { x_get_property(wm_window, ATOM(_AURORA_DATA), false, 0, offset, CHUNK / 4, in_property, sel_generation, offset); }
-static void in_property(const uint8_t* r, size_t size, uint32_t generation, uint32_t offset) {
-    struct incoming* t = in_current(); if (!t || generation != sel_generation) return;
+static void in_read(uint32_t offset) { struct incoming* t = in_current(); if (t) S = &sels[t->sel]; x_get_property(wm_window, ATOM(_AURORA_DATA), false, 0, offset, CHUNK / 4, in_property, SEL_TAG, offset); }
+static void in_property(const uint8_t* r, size_t size, uint32_t tag, uint32_t offset) {
+    struct incoming* t = in_current(); if (!t || (int)(tag & 1) != t->sel || !sel_tagged(tag)) return;
     struct prop p = {0};
     if (!prop_parse(r, size, &p)) { if (t->incr && r) { t->finished = true; x_delete_property(wm_window, ATOM(_AURORA_DATA)); in_flush(); } else in_finish(false); return; }
     if (p.type == ATOM(INCR) && !t->incr && offset == 0) { t->incr = true; x_delete_property(wm_window, ATOM(_AURORA_DATA)); return; }   /* chunks follow */
@@ -823,20 +848,28 @@ static void in_property(const uint8_t* r, size_t size, uint32_t generation, uint
 }
 static void in_next(void) {
     struct incoming* t = in_current(); if (!t || t->target || xstate != XS_READY) return;
-    if (!sel_owner) { in_finish(false); return; }
+    S = &sels[t->sel];
+    if (t->cancel || !sel_owner) { in_finish(false); return; }
     t->target = XA_STRING;
     for (int i = 0; i < sel_target_count; i++) if (!strcmp(sel_targets[i].mime, t->mime)) { t->target = sel_targets[i].atom; break; }
-    x_convert_selection(wm_window, ATOM(CLIPBOARD), t->target, ATOM(_AURORA_DATA), last_time);
+    x_convert_selection(wm_window, SEL_ATOM, t->target, ATOM(_AURORA_DATA), last_time);
     t->timer = wl_event_loop_add_timer(loop, in_timeout, NULL); if (t->timer) wl_event_source_timer_update(t->timer, 5000);
 }
-void aurora_xwm_selection_send(const char* mime, int fd) {
+static void selection_send(int sel, const char* mime, int fd) {   /* a Wayland program pastes what an X program owns */
     if (fd < 0) return;
+    S = &sels[sel];
     if (xstate != XS_READY || !sel_owner || !mime || in_count == TRANSFERS) { close(fd); return; }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    struct incoming* t = &in_queue[(in_head + in_count) % TRANSFERS]; *t = (struct incoming){.fd = fd}; snprintf(t->mime, sizeof(t->mime), "%s", mime); in_count++;
+    struct incoming* t = &in_queue[(in_head + in_count) % TRANSFERS]; *t = (struct incoming){.fd = fd, .sel = sel}; snprintf(t->mime, sizeof(t->mime), "%s", mime); in_count++;
     if (in_count == 1) in_next();
 }
+void aurora_xwm_selection_send(const char* mime, int fd) { selection_send(0, mime, fd); }
+void aurora_xwm_primary_send(const char* mime, int fd) { selection_send(1, mime, fd); }
 static void in_clear(void) { while (in_count) in_finish(false); }
+static void in_clear_sel(int sel) {   /* only this selection's transfers (the other one's go on) */
+    for (int k = 0; k < in_count; k++) { struct incoming* t = &in_queue[(in_head + k) % TRANSFERS]; if (t->sel == sel) t->cancel = true; }
+    while (in_count && in_current()->cancel) in_finish(false);
+}
 /* the owner's TARGETS become the Wayland source's MIME types */
 static void targets_publish(void) {
     if (sel_names_pending) return;
@@ -844,22 +877,22 @@ static void targets_publish(void) {
     for (int i = 0; i < sel_target_count && n < 40; i++) { bool dup = false; for (int k = 0; k < n; k++) if (!strcmp(mimes[k], sel_targets[i].mime)) dup = true; if (!dup) mimes[n++] = sel_targets[i].mime; }
     if (!n) return;
     sel_from_x = true; last_selection = NULL; last_from_x = true;
-    aurora_host_x11_selection(mimes, n);
-    say("CLIPBOARD from X owner=0x%x types=%d", sel_owner, n);
+    if (SEL_INDEX) aurora_primary_from_x11(mimes, n); else aurora_host_x11_selection(mimes, n);
+    say("%s from X owner=0x%x types=%d", SEL_NAME, sel_owner, n);
 }
 static void target_add(const char* mime, uint32_t atom) {
     if (sel_target_count < 32) { snprintf(sel_targets[sel_target_count].mime, sizeof(sel_targets[0].mime), "%s", mime); sel_targets[sel_target_count++].atom = atom; }
 }
-static void atom_name_reply(const uint8_t* r, size_t size, uint32_t generation, uint32_t atom) {
-    if (generation != sel_generation) return;
+static void atom_name_reply(const uint8_t* r, size_t size, uint32_t tag, uint32_t atom) {
+    if (!sel_tagged(tag)) return;
     if (r && size >= 32) { size_t n = get16(r + 8); if (n <= size - 32 && n > 0 && n < 96) { char name[96]; memcpy(name, r + 32, n); name[n] = 0;
         bool ok = strchr(name, '/') || !strcmp(name, "x-kde-passwordManagerHint");
         for (size_t i = 0; i < n && ok; i++) ok = name[i] > 0x20 && name[i] < 0x7F;
         if (ok) target_add(name, atom); } }
     if (sel_names_pending > 0 && --sel_names_pending == 0) targets_publish();
 }
-static void targets_reply(const uint8_t* r, size_t size, uint32_t generation, uint32_t unused) {
-    (void)unused; if (generation != sel_generation) return;
+static void targets_reply(const uint8_t* r, size_t size, uint32_t tag, uint32_t unused) {
+    (void)unused; if (!sel_tagged(tag)) return;
     struct prop p = {0}; sel_target_count = 0; sel_names_pending = 0;
     if (!prop_parse(r, size, &p) || p.format != 32) { target_add("text/plain;charset=utf-8", ATOM(UTF8_STRING)); target_add("UTF8_STRING", ATOM(UTF8_STRING)); targets_publish(); return; }
     for (uint32_t i = 0; i < p.count && i < 64; i++) {
@@ -868,55 +901,64 @@ static void targets_reply(const uint8_t* r, size_t size, uint32_t generation, ui
         else if (a == XA_STRING) { target_add("STRING", a); target_add("text/plain", a); }
         else if (a == ATOM(TEXT)) target_add("TEXT", a);
         else if (a == ATOM(TARGETS) || a == ATOM(TIMESTAMP) || a == ATOM(MULTIPLE) || a == ATOM(COMPOUND_TEXT) || !a) continue;
-        else if (sel_names_pending < 24) { uint8_t* q = x_reserve(8); if (q) { q[0] = 17; put32(q + 4, a); sel_names_pending++; x_call(8, atom_name_reply, sel_generation, a); } }
+        else if (sel_names_pending < 24) { uint8_t* q = x_reserve(8); if (q) { q[0] = 17; put32(q + 4, a); sel_names_pending++; x_call(8, atom_name_reply, SEL_TAG, a); } }
     }
     if (!sel_names_pending) targets_publish();
 }
-static void selection_owner_changed(uint32_t owner) {   /* XFixes: CLIPBOARD has a new owner */
+static void x_selection_gone(void) { if (sel_from_x) { sel_from_x = false; if (SEL_INDEX) aurora_primary_from_x11(NULL, 0); else aurora_host_x11_selection(NULL, 0); } }
+static void selection_owner_changed(uint32_t owner) {   /* XFixes: CLIPBOARD (PRIMARY) has a new owner; S is set */
     if (owner == wm_window) return;
-    sel_generation++; in_clear(); sel_owner = 0; sel_target_count = 0;
-    if (!owner) { if (sel_from_x) { sel_from_x = false; aurora_host_x11_selection(NULL, 0); } return; }
+    sel_generation++; in_clear_sel(SEL_INDEX); sel_owner = 0; sel_target_count = 0;
+    if (!owner) { x_selection_gone(); return; }
     if (!aurora_host_x11_focused()) {   /* only while X has the keyboard (Wine owns it from another connection: no same-client test) */
-        ODD("CLIPBOARD taken by X window 0x%x without the keyboard focus: not shared", owner); if (sel_from_x) { sel_from_x = false; aurora_host_x11_selection(NULL, -1); } return; }
+        ODD("%s taken by X window 0x%x without the keyboard focus: not shared", SEL_NAME, owner);
+        if (sel_from_x) { sel_from_x = false; if (SEL_INDEX) aurora_primary_from_x11(NULL, 0); else aurora_host_x11_selection(NULL, -1); } return; }
     own_clipboard = false; sel_owner = owner;
-    x_convert_selection(wm_window, ATOM(CLIPBOARD), ATOM(TARGETS), ATOM(_AURORA_TARGETS), last_time);
+    x_convert_selection(wm_window, SEL_ATOM, ATOM(TARGETS), S == &sels[1] ? ATOM(_AURORA_PTARGETS) : ATOM(_AURORA_TARGETS), last_time);
 }
 static void selection_notify(const uint8_t* e) {   /* an answer to our ConvertSelection */
     uint32_t requestor = get32(e + 8), selection = get32(e + 12), target = get32(e + 16), property = get32(e + 20);
-    if (requestor != wm_window || selection != ATOM(CLIPBOARD)) return;
-    if (target == ATOM(TARGETS)) { if (!sel_owner) return;   /* the clipboard changed since it was asked */
-        if (property) x_get_property(wm_window, ATOM(_AURORA_TARGETS), true, XA_ATOM, 0, 64, targets_reply, sel_generation, 0); else targets_reply(NULL, 0, sel_generation, 0); return; }
-    struct incoming* t = in_current(); if (!t || t->target != target) return;
+    struct xsel* s = sel_of_atom(selection); if (requestor != wm_window || !s) return;
+    S = s;
+    if (target == ATOM(TARGETS)) { if (!sel_owner) return;   /* the selection changed since it was asked */
+        uint32_t list = S == &sels[1] ? ATOM(_AURORA_PTARGETS) : ATOM(_AURORA_TARGETS);
+        if (property) x_get_property(wm_window, list, true, XA_ATOM, 0, 64, targets_reply, SEL_TAG, 0); else targets_reply(NULL, 0, SEL_TAG, 0); return; }
+    struct incoming* t = in_current(); if (!t || t->target != target || t->sel != SEL_INDEX) return;
     if (t->timer) wl_event_source_timer_update(t->timer, 10000);   /* from now on: 10 s without progress ends it (INCR owners too) */
     if (!property) { in_finish(false); return; }
     in_read(0);
 }
 /* ---- Wayland -> X: Aurora owns CLIPBOARD on the X side while a Wayland program's copy is the selection ---- */
-static void wl_atom_reply(const uint8_t* r, size_t size, uint32_t index, uint32_t generation) {
-    if (generation != sel_generation || (int)index >= wl_atom_count) return;
+static void wl_atom_reply(const uint8_t* r, size_t size, uint32_t index, uint32_t tag) {
+    if (!sel_tagged(tag) || (int)index >= wl_atom_count) return;
     wl_atoms[index].atom = r && size >= 12 ? get32(r + 8) : 0;
 }
-bool aurora_xwm_selection_pending(void) { return xstate == XS_READY && sel_owner && !sel_from_x; }
-void aurora_xwm_selection_changed(const void* selection, bool from_x11) {
+static bool x_owner_pending(const struct xsel* s) { return xstate == XS_READY && s->owner && !s->from_x; }
+bool aurora_xwm_selection_pending(void) { return x_owner_pending(&sels[0]); }
+static int wl_types(const char** types, int capacity) { return SEL_INDEX ? aurora_primary_types(types, capacity) : aurora_host_selection_types(types, capacity); }
+static void selection_changed(int sel, const void* selection, bool from_x11) {
+    S = &sels[sel];
     if (xstate != XS_READY) { last_selection = NULL; return; }
     if (selection == last_selection && from_x11 == last_from_x) return;
     last_selection = selection; last_from_x = from_x11;
-    if (from_x11 || (!selection && aurora_xwm_selection_pending())) return;   /* the X owner's own copy */
-    sel_generation++; in_clear(); wl_atom_count = 0;
+    if (from_x11 || (!selection && x_owner_pending(S))) return;   /* the X owner's own copy */
+    sel_generation++; in_clear_sel(sel); wl_atom_count = 0;
     if (sel_from_x) sel_from_x = false;
-    if (!selection) { sel_owner = 0; if (own_clipboard) { x_set_selection_owner(0, ATOM(CLIPBOARD), 0); own_clipboard = false; } return; }
-    sel_owner = 0; own_clipboard = true; x_set_selection_owner(wm_window, ATOM(CLIPBOARD), 0);
-    const char* types[32]; int n = aurora_host_selection_types(types, 32);
+    if (!selection) { sel_owner = 0; if (own_clipboard) { x_set_selection_owner(0, SEL_ATOM, 0); own_clipboard = false; } return; }
+    sel_owner = 0; own_clipboard = true; x_set_selection_owner(wm_window, SEL_ATOM, 0);
+    const char* types[32]; int n = wl_types(types, 32);
     for (int i = 0; i < n && wl_atom_count < 32; i++) {
         if (!strcmp(types[i], "text/plain;charset=utf-8") || !strcmp(types[i], "text/plain") || !strcmp(types[i], "UTF8_STRING") || !strcmp(types[i], "TEXT") || !strcmp(types[i], "STRING")) continue;
         size_t len = strlen(types[i]); if (!len || len >= sizeof(wl_atoms[0].mime)) continue;
         snprintf(wl_atoms[wl_atom_count].mime, sizeof(wl_atoms[0].mime), "%s", types[i]); wl_atoms[wl_atom_count].atom = 0;
         uint8_t* q = x_reserve(8 + ((len + 3) & ~(size_t)3)); if (!q) continue;
-        q[0] = 16; q[1] = 0; put16(q + 4, (uint16_t)len); memcpy(q + 8, types[i], len); x_call(8 + ((len + 3) & ~(size_t)3), wl_atom_reply, (uint32_t)wl_atom_count, sel_generation);
+        q[0] = 16; q[1] = 0; put16(q + 4, (uint16_t)len); memcpy(q + 8, types[i], len); x_call(8 + ((len + 3) & ~(size_t)3), wl_atom_reply, (uint32_t)wl_atom_count, SEL_TAG);
         wl_atom_count++;
     }
-    say("CLIPBOARD to X types=%d", n);
+    say("%s to X types=%d", SEL_NAME, n);
 }
+void aurora_xwm_selection_changed(const void* selection, bool from_x11) { selection_changed(0, selection, from_x11); }
+void aurora_xwm_primary_changed(const void* owner, bool from_x11) { selection_changed(1, owner, from_x11); }
 static void notify_requestor(uint32_t requestor, uint32_t selection, uint32_t target, uint32_t property, uint32_t time) {
     uint8_t e[32] = {31}; put32(e + 4, time); put32(e + 8, requestor); put32(e + 12, selection); put32(e + 16, target); put32(e + 20, property);
     x_send_event(requestor, 0, e);
@@ -936,17 +978,17 @@ static void out_chunk(struct outgoing* o) {   /* INCR: the next piece (zero leng
 }
 static void out_deliver(struct outgoing* o) {
     size_t limit = xmax - 32 < CHUNK ? xmax - 32 : CHUNK;
-    if (o->size <= limit) { x_change_property(o->requestor, o->property, o->type, 8, o->data, (uint32_t)o->size); notify_requestor(o->requestor, ATOM(CLIPBOARD), o->type == XA_STRING ? XA_STRING : o->type, o->property, last_time); out_end(o); return; }
+    if (o->size <= limit) { x_change_property(o->requestor, o->property, o->type, 8, o->data, (uint32_t)o->size); notify_requestor(o->requestor, o->selection, o->type == XA_STRING ? XA_STRING : o->type, o->property, last_time); out_end(o); return; }
     o->incr = true; x_change_attributes(o->requestor, 1u << 11, M_PROPERTY | (find_client(o->requestor) && find_client(o->requestor)->managed ? M_FOCUS : 0));
     uint32_t size = (uint32_t)o->size; x_change_property(o->requestor, o->property, ATOM(INCR), 32, &size, 1);
-    notify_requestor(o->requestor, ATOM(CLIPBOARD), o->type, o->property, last_time); o->waiting = true; o->sent = 0;
+    notify_requestor(o->requestor, o->selection, o->type, o->property, last_time); o->waiting = true; o->sent = 0;
     if (o->timer) wl_event_source_timer_update(o->timer, 10000);   /* 10 s for the requestor to take the INCR announcement */
 }
 static int out_readable(int fd, uint32_t mask, void* data) {
     struct outgoing* o = data; (void)mask;
     for (;;) {
-        if (o->size == o->cap) { size_t cap = o->cap ? o->cap * 2 : 4096; if (cap > MAX_TRANSFER) { notify_requestor(o->requestor, ATOM(CLIPBOARD), o->type, 0, last_time); out_end(o); return 0; }
-            uint8_t* grown = realloc(o->data, cap); if (!grown) { notify_requestor(o->requestor, ATOM(CLIPBOARD), o->type, 0, last_time); out_end(o); return 0; } o->data = grown; o->cap = cap; }
+        if (o->size == o->cap) { size_t cap = o->cap ? o->cap * 2 : 4096; if (cap > MAX_TRANSFER) { notify_requestor(o->requestor, o->selection, o->type, 0, last_time); out_end(o); return 0; }
+            uint8_t* grown = realloc(o->data, cap); if (!grown) { notify_requestor(o->requestor, o->selection, o->type, 0, last_time); out_end(o); return 0; } o->data = grown; o->cap = cap; }
         ssize_t n = read(fd, o->data + o->size, o->cap - o->size);
         if (n > 0) { o->size += (size_t)n; if (o->timer) wl_event_source_timer_update(o->timer, 10000); continue; }   /* 10 s without progress */
         if (n < 0 && errno == EINTR) continue;
@@ -956,12 +998,13 @@ static int out_readable(int fd, uint32_t mask, void* data) {
     wl_event_source_remove(o->source); o->source = NULL; close(o->fd); o->fd = -1; o->reading = false;
     out_deliver(o); return 0;
 }
-static int out_timeout(void* data) { struct outgoing* o = data; ODD("CLIPBOARD transfer to X window 0x%x timed out", o->requestor); if (o->reading) notify_requestor(o->requestor, ATOM(CLIPBOARD), o->type, 0, last_time); out_end(o); return 0; }
+static int out_timeout(void* data) { struct outgoing* o = data; ODD("selection transfer to X window 0x%x timed out", o->requestor); if (o->reading) notify_requestor(o->requestor, o->selection, o->type, 0, last_time); out_end(o); return 0; }
 static void selection_request(const uint8_t* e) {
     uint32_t time = get32(e + 4), owner = get32(e + 8), requestor = get32(e + 12), selection = get32(e + 16), target = get32(e + 20), property = get32(e + 24);
     if (!property) property = target;   /* an obsolete client */
-    if (owner != wm_window || selection != ATOM(CLIPBOARD) || !own_clipboard || !requestor) { notify_requestor(requestor, selection, target, 0, time); return; }
-    const char* types[32]; int n = aurora_host_selection_types(types, 32);
+    struct xsel* s = sel_of_atom(selection); if (s) S = s;
+    if (owner != wm_window || !s || !own_clipboard || !requestor) { notify_requestor(requestor, selection, target, 0, time); return; }
+    const char* types[32]; int n = wl_types(types, 32);
     if (target == ATOM(TARGETS)) {
         uint32_t list[40]; uint32_t k = 0; list[k++] = ATOM(TARGETS); list[k++] = ATOM(TIMESTAMP);
         bool text = false; for (int i = 0; i < n; i++) if (!strncmp(types[i], "text/plain", 10) || !strcmp(types[i], "UTF8_STRING") || !strcmp(types[i], "STRING") || !strcmp(types[i], "TEXT")) text = true;
@@ -978,14 +1021,14 @@ static void selection_request(const uint8_t* e) {
     struct outgoing* o = NULL; for (int i = 0; i < TRANSFERS && !o; i++) if (out[i].fd < 0 && !out[i].incr && !out[i].reading) o = &out[i];
     bool allowed = aurora_host_x11_focused();   /* while X has the keyboard (X itself has no isolation between its clients) */
     if (!mime || !o || !allowed) {
-        if (mime && !allowed) ODD("CLIPBOARD request from X window 0x%x without the keyboard focus: refused", requestor);
+        if (mime && !allowed) ODD("%s request from X window 0x%x without the keyboard focus: refused", SEL_NAME, requestor);
         notify_requestor(requestor, selection, target, 0, time); return; }
     int p[2]; if (pipe2(p, O_CLOEXEC)) { notify_requestor(requestor, selection, target, 0, time); return; }
     fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK);   /* only Aurora's end: the source writes as it likes */
-    *o = (struct outgoing){.fd = p[0], .requestor = requestor, .property = property, .type = target == ATOM(TEXT) ? ATOM(UTF8_STRING) : target, .reading = true};
+    *o = (struct outgoing){.fd = p[0], .requestor = requestor, .property = property, .type = target == ATOM(TEXT) ? ATOM(UTF8_STRING) : target, .selection = selection, .reading = true};
     o->source = wl_event_loop_add_fd(loop, p[0], WL_EVENT_READABLE, out_readable, o);
     o->timer = wl_event_loop_add_timer(loop, out_timeout, o); if (o->timer) wl_event_source_timer_update(o->timer, 10000);
-    if (!o->source || !aurora_host_selection_send(mime, p[1])) { notify_requestor(requestor, selection, target, 0, time); out_end(o); }
+    if (!o->source || !(SEL_INDEX ? aurora_primary_send(mime, p[1]) : aurora_host_selection_send(mime, p[1]))) { notify_requestor(requestor, selection, target, 0, time); out_end(o); }
 }
 static void out_property_deleted(uint32_t window, uint32_t property) {
     for (int i = 0; i < TRANSFERS; i++) if (out[i].incr && out[i].waiting && out[i].requestor == window && out[i].property == property) { out[i].waiting = false; out_chunk(&out[i]); return; }
@@ -1100,12 +1143,12 @@ static void handle_event(const uint8_t* e) {
         int n; const uint32_t* list = property_atoms(&n);
         for (int i = 0; i < n; i++) if (list[i] == atom) { read_property(w, atom); break; }
         break; }
-    case 29: last_time = get32(e + 4); if (get32(e + 8) == wm_window && get32(e + 12) == ATOM(CLIPBOARD)) own_clipboard = false; break;   /* SelectionClear */
+    case 29: { last_time = get32(e + 4); struct xsel* s = sel_of_atom(get32(e + 12)); if (get32(e + 8) == wm_window && s) s->own = false; break; }   /* SelectionClear */
     case 30: if (get32(e + 4)) last_time = get32(e + 4); selection_request(e); break;
     case 31: selection_notify(e); break;
     case 33: client_message(e); break;
     default:
-        if (xfixes_event && code == xfixes_event) { last_time = get32(e + 16); if (get32(e + 12) == ATOM(CLIPBOARD)) selection_owner_changed(get32(e + 8)); }
+        if (xfixes_event && code == xfixes_event) { last_time = get32(e + 16); struct xsel* s = sel_of_atom(get32(e + 12)); if (s) { S = s; selection_owner_changed(get32(e + 8)); } }
         break;
     }
 }
@@ -1156,6 +1199,7 @@ static void finish_init(void) {
     if (xfixes_major) {
         p = x_reserve(12); if (p) { p[0] = xfixes_major; p[1] = 0; put32(p + 4, 5); put32(p + 8, 0); x_call(12, ignore_reply, 0, 0); }   /* QueryVersion 5.0 */
         p = x_reserve(16); if (p) { p[0] = xfixes_major; p[1] = 2; put32(p + 4, wm_window); put32(p + 8, ATOM(CLIPBOARD)); put32(p + 12, 7); x_commit(16); }   /* SelectSelectionInput */
+        p = x_reserve(16); if (p) { p[0] = xfixes_major; p[1] = 2; put32(p + 4, wm_window); put32(p + 8, XA_PRIMARY); put32(p + 12, 7); x_commit(16); }        /* ... and PRIMARY */
     } else say("no XFIXES: the clipboard is not shared with X programs");
     x_change_property(root, ATOM(_NET_SUPPORTING_WM_CHECK), XA_WINDOW, 32, &wm_window, 1);
     x_change_property(wm_window, ATOM(_NET_SUPPORTING_WM_CHECK), XA_WINDOW, 32, &wm_window, 1);
@@ -1244,8 +1288,8 @@ static void teardown(const char* why) {
     if (xfd < 0 && xstate == XS_DOWN) return;
     say("window manager stopped (%s)", why);
     in_clear(); out_clear();
-    if (sel_from_x) { sel_from_x = false; aurora_host_x11_selection(NULL, 0); }
-    sel_owner = 0; own_clipboard = false; last_selection = NULL; last_from_x = true; wl_atom_count = 0; sel_target_count = 0; sel_names_pending = 0; sel_generation++;
+    for (int k = 0; k < 2; k++) { S = &sels[k]; x_selection_gone();
+        sel_owner = 0; own_clipboard = false; last_selection = NULL; last_from_x = true; wl_atom_count = 0; sel_target_count = 0; sel_names_pending = 0; sel_generation++; }
     struct aurora_xwin* w, *t; wl_list_for_each_safe(w, t, &xwins, link) { detach(w); w->gone = true; wl_list_remove(&w->link); free(w->icon); free(w); }
     xwin_count = 0; focused = NULL; free(stack_last); stack_last = NULL; stack_last_n = 0;
     c_head = c_count = 0;

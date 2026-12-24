@@ -328,6 +328,8 @@ static int64_t tls_get(uint64_t address) {
     return copy_to_user((void*)address, &u, sizeof(u)) ? -14 : 0;
 }
 
+int64_t segments_thread_area(bool set, uint64_t address) { return set ? tls_set(address) : tls_get(address); }   /* 64-bit set/get_thread_area (kabi3x.c) */
+
 /* ---- int $0x80: IA-32 numbers, arguments in EBX, ECX, EDX (pointers are 32-bit) ---- */
 struct registers* segments_int80(struct registers* r) {
     uint32_t number = (uint32_t)r->rax, first = (uint32_t)r->rbx;

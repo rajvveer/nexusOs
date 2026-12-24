@@ -10,8 +10,9 @@ and boots twice on tests/netfix.py (RA with prefix 2001:db8:1::/64 + RDNSS, DHCP
           not exist, the default route is the static one (not an RA route), resolv.conf has only the static server
           and search domain (the RA's RDNSS and the DHCP server are not used); then the test opens Network from
           Spotlight and types a new static IPv6 setting (2001:db8:7::b/64 2001:db8:7::1) + Enter: the old address and
-          route are gone, the new ones work from the wire, the new setting is saved (on this FAT32 disk the session
-          may only write its home folder: /home/nexus/.aurora/network.conf, which overrides /etc/nexus/network.conf)
+          route are gone, the new ones work from the wire, the new setting is saved (the app asks nexus-netd, the root
+          network service, which nexus-polkitd authorizes - no prompt for this disk's passwordless accounts - and which
+          writes /etc/nexus/network.conf)
   boot 2  (same overlay = the same disk) the new setting is applied at boot
 No kernel or user fault; the overlay is deleted at the end."""
 from pathlib import Path
@@ -26,6 +27,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 import x64_overlay  # noqa: E402
 
@@ -34,7 +36,7 @@ QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 CPU = 'qemu64,+rdrand,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+xsave,+avx,+avx2,+fma,+f16c,+bmi1,+bmi2,+movbe,+abm'
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path)
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\prod\integ_desk_disk\desktop64.img'))
+ap.add_argument('--disk', type=Path, default=nexus_paths.desk_source())
 ap.add_argument('--smp', default='2'); ap.add_argument('--qmp-port', type=int, default=4722)
 ap.add_argument('--port', type=int, default=9123, help='fixture UDP port; +1 = QEMU dgram port')
 ap.add_argument('--tcg', action='store_true')
@@ -173,7 +175,9 @@ def main():
     (staging / 'desktop.args').write_text('--aurora\n/usr/bin/nexus-wine-runner\n/nexus/net6.script\n', newline='\n')
     overlay = WORK / 'overlay.qcow2'
     puts = [(OUT / 'desktop.elf', 'sbin/init'), (OUT / 'aurora_app.elf', 'bin/aurora-app'), (OUT / 'wine_runner_user.elf', 'usr/bin/nexus-wine-runner'),
-            (staging / 'net6.script', 'nexus/net6.script'), (staging / 'desktop.args', 'nexus/desktop.args'), (staging / 'network.conf', 'etc/nexus/network.conf')]
+            (staging / 'net6.script', 'nexus/net6.script'), (staging / 'desktop.args', 'nexus/desktop.args'), (staging / 'network.conf', 'etc/nexus/network.conf'),
+            # the root network service + broker Aurora's root phase starts (the session itself has no network rights)
+            (OUT / 'nexus-netd.elf', 'usr/libexec/nexus-netd'), (OUT / 'nexus-polkitd.elf', 'usr/libexec/nexus-polkitd'), (OUT / 'nexus-auth.elf', 'usr/libexec/nexus-auth')]
     proc = q = None
     try:
         x64_overlay.stage(args.disk, overlay, puts)
@@ -215,7 +219,7 @@ def main():
         log = text(); second = section(log, 'changed')
         conf = [l for l in second if l.startswith(('static6=', 'slaac='))]
         have = addresses(second); routes = defaults(second)
-        note('static6=' + NEW_SETTING in conf, 'Network app: the typed setting is saved (FAT32 disk: /home/nexus/.aurora/network.conf)', conf)
+        note('static6=' + NEW_SETTING in conf, 'Network app: the typed setting is saved (nexus-netd: /etc/nexus/network.conf)', conf)
         note(B in have and A not in have, 'Network app: new static address live, the replaced one removed', sorted(have))
         note([g for g, _ in routes] == [B_GW], 'Network app: default route replaced (via 2001:db8:7::1 only)', routes)
         note(ping(fx, lan, B) and not ping(fx, lan, A, tries=1), 'Network app: the wire reaches the new address, not the old one')

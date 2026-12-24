@@ -90,6 +90,24 @@ void kmsg_init(void) {
     spin_release(&kmsg_lock);
 }
 void kmsg_clock_start(void) { clock_ready = true; }
+/* crashlog.c (stab3): the newest records' text, oldest first, "[seconds.micro] text" lines, at most capacity bytes.
+ * No lock: it runs at panic time while another CPU may hold kmsg_lock (a record being written may come out torn). */
+unsigned kmsg_tail_text(char* out, unsigned capacity) {
+    if (!ring || !capacity) return 0;
+    uint64_t end = next_seq, first = end > KMSG_SLOTS ? end - KMSG_SLOTS : 0, start = end, used = 0;
+    while (start > first && used + ring[(start - 1) % KMSG_SLOTS].length + 24 < capacity) { start--; used += ring[start % KMSG_SLOTS].length + 24; }
+    unsigned n = 0;
+    for (uint64_t seq = start; seq < end; seq++) {
+        const struct kmsg_slot* s = &ring[seq % KMSG_SLOTS];
+        char stamp[32] = "[", number[24]; number64(s->usec / 1000000, number); strcat(stamp, number); strcat(stamp, ".");
+        uint64_t micro = s->usec % 1000000; for (uint64_t d = 100000; d; d /= 10) { char c[2] = {(char)('0' + micro / d % 10), 0}; strcat(stamp, c); }
+        strcat(stamp, "] ");
+        unsigned a = (unsigned)strlen(stamp), b = s->length < KMSG_TEXT ? s->length : KMSG_TEXT;
+        if (n + a + b + 1 >= capacity) break;
+        memcpy(out + n, stamp, a); n += a; memcpy(out + n, s->text, b); n += b; out[n++] = '\n';
+    }
+    return n;
+}
 void kmsg_poll(void) {
     if (!__atomic_load_n(&wake_pending, __ATOMIC_RELAXED)) return;
     wake_pending = false;
@@ -217,16 +235,17 @@ int64_t kmsg_syslog(uint64_t type, uint64_t buffer, uint64_t length) {
     if (type == 10 && !may_read()) return -1;
     switch (type) {
     case 0: case 1: return 0;
-    case 6: case 7: case 8: return 0;            /* console level: the console is the serial log, always on */
+    case 6: case 7: return 0;                    /* console level: the console is the serial log, always on */
+    case 8: return (int64_t)length < 1 || length > 8 ? -22 : 0;   /* kabi3: SYSLOG_ACTION_CONSOLE_LEVEL 1..8 (Linux; LTP syslog12) */
     case 10: return (int64_t)KMSG_SLOTS * KMSG_TEXT;
     case 5: spin_acquire(&kmsg_lock); clear_seq = next_seq; spin_release(&kmsg_lock); return 0;
     case 9: { spin_acquire(&kmsg_lock); uint64_t first = next_seq > KMSG_SLOTS ? next_seq - KMSG_SLOTS : 0, from = syslog_seq < first ? first : syslog_seq;
               uint64_t bytes = 0; for (uint64_t q = from; q < next_seq; q++) bytes += ring[q % KMSG_SLOTS].length + 20;
               spin_release(&kmsg_lock); return (int64_t)bytes; }
     }
-    if ((int64_t)length < 0) return -22;
+    if ((int64_t)length < 0 || !buffer) return -22;   /* kabi3: NULL buffer EINVAL before a zero length (Linux do_syslog) */
     if (!length) return 0;
-    if (!buffer || !accessible(buffer, length, true)) return -14;
+    if (!accessible(buffer, length, true)) return -14;
     if (!ring) return 0;
     uint64_t written = 0;
     if (type == 2) {   /* destructive read from the syslog position; blocks until something is there */

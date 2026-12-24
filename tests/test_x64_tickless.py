@@ -27,11 +27,12 @@ from pathlib import Path
 import argparse, ctypes, importlib.util, os, re, shutil, subprocess, sys, time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 HERE = ROOT / 'arch/x86_64'
 OUT = HERE / 'out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('work', nargs='?', type=Path, default=Path(r'D:\nexustest\wave2\ws_power2_runs\tickless'))
+parser.add_argument('work', nargs='?', type=Path, default=nexus_paths.runs('tickless'))
 parser.add_argument('--smp', default='1,2')
 parser.add_argument('--whpx', action='store_true')
 parser.add_argument('--cases', default='measure,accuracy,devices,nohz,audio')

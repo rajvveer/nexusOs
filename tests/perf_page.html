@@ -1,0 +1,63 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>NexusOS perf page</title>
+<style>
+body{margin:0;font:18px/1.5 sans-serif;background:#fff;color:#222}
+#banner{background:#12a4b7;color:#fff;height:120px;font:bold 40px sans-serif;padding:36px 48px;box-sizing:border-box}
+main{margin:24px 48px;max-width:1500px}
+h2{color:#333}
+p{margin:12px 0}
+.row{display:flex;gap:16px;margin:16px 0}
+.card{flex:1;background:#f3f5f7;border-radius:12px;padding:16px;height:120px}
+#stage{position:fixed;left:0;top:0;width:960px;height:540px;background:#000;display:none}
+#tail{height:6000px;background:linear-gradient(#fff,#e8eef5)}
+</style></head>
+<body>
+<div id="banner">NexusOS performance page</div>
+<main>
+<h1>Cold start test document</h1>
+<p>This page stands in for an ordinary web document: text in several weights, a few blocks of colour, a script that
+reports when the first contentful paint and the load event happened, and a long tail for scrolling.</p>
+<div class="row"><div class="card">Card one: system fonts and layout.</div><div class="card">Card two: a second block.</div><div class="card">Card three: and a third.</div></div>
+<h2>Section</h2>
+<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna
+aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat.
+Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur.</p>
+<p><b>Bold text</b>, <i>italic text</i>, <code>monospace text</code> and a <a href="#tail">link</a>.</p>
+<div id="tail"></div>
+</main>
+<video id="stage" muted playsinline></video>
+<script>
+const post=(kind,data)=>fetch('/beacon',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({kind,now:performance.now(),data:data||{}})}).catch(()=>{});
+try{new PerformanceObserver(l=>{for(const e of l.getEntries())if(e.name==='first-contentful-paint')post('fcp',{t:e.startTime});}).observe({type:'paint',buffered:true});}catch(e){post('error',{fcp:String(e)});}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const pct=(a,p)=>{const s=[...a].sort((x,y)=>x-y);return s.length?s[Math.min(s.length-1,Math.floor(s.length*p))]:null;};
+function frames(ms){return new Promise(res=>{const iv=[];let last=null;const end=performance.now()+ms;
+  function f(t){if(last!==null)iv.push(t-last);last=t;if(performance.now()<end)requestAnimationFrame(f);else res(iv);}requestAnimationFrame(f);});}
+function summary(iv,ms){return {frames:iv.length,fps:iv.length*1000/ms,median_ms:pct(iv,.5),p95_ms:pct(iv,.95),p99_ms:pct(iv,.99),max_ms:iv.length?Math.max(...iv):null,
+  long_25ms:iv.filter(x=>x>25).length,long_50ms:iv.filter(x=>x>50).length};}
+async function scroll(){const before=scrollY;await post('phase',{name:'scroll'});const iv=await frames(5000);
+  post('result',{scroll:{...summary(iv,5000),scrolled_px:scrollY-before}});scrollTo(0,0);}
+async function video(name,secs){
+  const a=performance.now();const blob=await (await fetch('/'+name)).blob();const dl=(performance.now()-a)/1000;
+  const V=document.getElementById('stage');V.style.display='block';V.src=URL.createObjectURL(blob);V.loop=true;
+  let presented=0;const cb=()=>{presented++;V.requestVideoFrameCallback(cb);};V.requestVideoFrameCallback(cb);
+  let playError=null;try{await V.play();}catch(e){playError=String(e);}
+  await sleep(3000);await post('phase',{name:'video'});
+  const q0=V.getVideoPlaybackQuality(),t0=V.currentTime,p0=presented,w0=performance.now();
+  const iv=await frames(secs*1000);
+  const q1=V.getVideoPlaybackQuality(),t1=V.currentTime,p1=presented,wall=(performance.now()-w0)/1000;
+  V.pause();V.removeAttribute('src');V.load();V.style.display='none';
+  post('result',{video:{name,bytes:blob.size,download_s:dl,width:V.videoWidth,height:V.videoHeight,playError,wall_s:wall,
+    playback_speed:(t1-t0)/wall,decoded_fps:(q1.totalVideoFrames-q0.totalVideoFrames)/wall,dropped:q1.droppedVideoFrames-q0.droppedVideoFrames,
+    presented_fps:(p1-p0)/wall,raf:summary(iv,secs*1000)}});}
+async function tone(secs){
+  const ac=new AudioContext();try{await ac.resume();}catch(e){}
+  const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=440;g.gain.value=0.5;o.connect(g).connect(ac.destination);
+  await post('phase',{name:'tone',state:ac.state});o.start();await sleep(secs*1000);o.stop();await sleep(300);
+  post('result',{tone:{secs,state:ac.state,sampleRate:ac.sampleRate,baseLatency:ac.baseLatency}});await ac.close();}
+async function control(){for(;;){let c='';try{c=await (await fetch('/cmd')).text();}catch(e){await sleep(500);continue;}
+  if(c==='scroll')await scroll();else if(c.startsWith('video:')){const[,n,s]=c.split(':');await video(n,+s);}
+  else if(c.startsWith('tone:'))await tone(+c.split(':')[1]);else if(c==='done')return;else await sleep(200);}}
+addEventListener('load',()=>{post('load',{});control();});
+</script>
+</body></html>

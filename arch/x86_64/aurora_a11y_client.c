@@ -1,5 +1,7 @@
 /* aurora-app's accessible tree (aurora_a11y_client.h): what the appui kit drew in the last frame, as text, sent to the
- * screen reader bridge (aurora-a11y-bridge) on $XDG_RUNTIME_DIR/aurora-a11y-apps when it changed. */
+ * screen reader bridge (aurora-a11y-bridge) on $XDG_RUNTIME_DIR/aurora-a11y-apps when it changed. With AURORA_UI_TRACE
+ * set it also goes to the output as one "[64] UI" line per change, with the middle of every control in the window: the
+ * desktop tests press controls by name (tests/desk_vm.py, press()). A password field never gives its text. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
@@ -48,7 +50,8 @@ bool aurora_a11y_tick(void) {
     }
     return connected();
 }
-void aurora_a11y_paint_begin(void) { count = 0; appui_a11y_note = connected() ? note_drawn : NULL; }
+static bool traced(void) { static int on = -1; if (on < 0) { const char* v = getenv("AURORA_UI_TRACE"); on = v && *v && *v != '0'; } return on; }
+void aurora_a11y_paint_begin(void) { count = 0; appui_a11y_note = connected() || traced() ? note_drawn : NULL; }
 static void put(const char* format, ...) __attribute__((format(printf, 1, 2)));
 static void put(const char* format, ...) {
     va_list list; va_start(list, format); int n = vsnprintf(record + used, sizeof(record) - used, format, list); va_end(list);
@@ -67,6 +70,16 @@ static int label_for(int control) {
     }
     return best;
 }
+static void trace(const char* app, char names[][128]) {   /* kind:state:x,y:name, separated by tabs */
+    static uint64_t shown; used = 0; put("[64] UI app=%s", app);
+    for (int i = 0; i < count; i++) {
+        const struct drawn* d = &drawn[i]; const char* kind = d->kind == APPUI_A11Y_BUTTON ? "button" : d->kind == APPUI_A11Y_FIELD ? "field" : d->kind == APPUI_A11Y_TOGGLE ? "switch" : d->kind == APPUI_A11Y_ROW ? "row" : d->kind == APPUI_A11Y_SEGMENT ? "segment" : NULL;
+        if (kind) put("\t%s:%d:%d,%d:%s", kind, d->state, d->x + d->w / 2, d->y + d->h / 2, names[i][0] ? names[i] : d->kind == APPUI_A11Y_FIELD ? "" : d->text);
+    }
+    uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < used; i++) { h ^= (unsigned char)record[i]; h *= 1099511628211ULL; }
+    if (h != shown) { shown = h; printf("%s\n", record); fflush(stdout); }
+    used = 0;
+}
 static bool secret(const char* text) { if (!text[0]) return false; for (const char* p = text; *p; p++) if (*p != '*') return false; return true; }
 void aurora_a11y_paint_end(const char* app, const char* title, bool active) {
     if (!appui_a11y_note) return;
@@ -83,6 +96,8 @@ void aurora_a11y_paint_end(const char* app, const char* title, bool active) {
     for (int i = 0; i < count; i++) if (drawn[i].kind == APPUI_A11Y_TOGGLE || drawn[i].kind == APPUI_A11Y_FIELD) {
         int l = label_for(i); if (l >= 0) { snprintf(names[i], sizeof(names[i]), "%s", drawn[l].text); drawn[l].used = true; }
     }
+    if (traced()) trace(app, names);
+    if (fd < 0) return;
     for (int i = 0; i < count && focus < 0; i++) if (drawn[i].kind == APPUI_A11Y_FIELD && (drawn[i].state & 1)) focus = i;
     for (int i = 0; i < count && focus < 0; i++) if (drawn[i].kind == APPUI_A11Y_ROW && drawn[i].state) focus = i;
     put("app\t%ld\t%s\t%s\t%d\n", (long)getpid(), app, title, active);

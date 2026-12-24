@@ -76,9 +76,17 @@ static int resolve(const char* path, bool follow, struct node* node) {
         node->tid = task_tid(); if (!*path && !follow) { node->kind = THREAD_SELF; return 0; }
     } else if (!decimal(&path, &node->tid, false)) return -2;
     else if (!(node->tid = internal_id(node->tid))) return -2;
-    node->group = task_process_id(node->tid); if (!node->group) return -2;
+    node->group = task_process_id(node->tid);
+    bool zombie = !node->group && task_zombie_process(node->tid);   /* kabi3: an exited, unreaped process (state Z) */
+    if (zombie) node->group = node->tid;
+    if (!node->group) return -2;
     node->kind = PROCESS;
     if (!*path) return 0;
+    if (zombie) {   /* kabi3: only what describes the exit stays (stat, status, statm, cmdline, comm) */
+        int index = procext_task(path);
+        if (index < 0 || !procext_task_zombie((unsigned)index)) return -2;
+        node->fd = (uint32_t)index; node->kind = EXT_TASK; return 0;
+    }
     if (component(&path, "task")) {
         node->kind = TASKS; if (!*path) return 0;
         uint32_t tid;
@@ -208,6 +216,11 @@ static int open_check(struct node node, uint64_t flags) {
     if (write && node.kind != UID_MAP && node.kind != GID_MAP && node.kind != SETGROUPS && !(node.kind == SYSFS && sysfs_writable(node.fd)) &&
         !(node.kind == EXT_TASK && (procext_mode(true, node.fd & ~EXT_THREAD) & 0200)) &&
         !(node.kind == EXT_FILE && node.fd >= NETPROC_BASE && (procext_mode(false, node.fd) & 0200))) return node_directory(node) ? -21 : -13;
+    if (write && node.kind == EXT_TASK) {   /* 0644 files owned by the task's euid (Linux task_dump_owner): owner or CAP_DAC_OVERRIDE (sec3 audit: any user could raise a root daemon's oom_score_adj) */
+        struct credentials* owner = task_credentials(node.tid);
+        uint32_t uid = owner && task_is_dumpable(node.tid) ? credentials_kernel_id(owner, false, 1) : 0;
+        if (credentials_kernel_id(credentials_current(), false, 3) != uid && !credentials_capable(credentials_current(), NULL, 1)) return -13;
+    }
     if (write && node.kind != SYSFS && !(node.kind == EXT_FILE && node.fd >= NETPROC_BASE) &&   /* (sysctls: netproc_write decides) */
         !task_is_dumpable(node.tid) && credentials_kernel_id(credentials_current(), false, 3) != 0 &&
         !credentials_capable(credentials_current(), NULL, 1)) return -13;
@@ -299,6 +312,10 @@ void proc_close(struct proc_handle* handle) {
     }
     credentials_destroy(handle->opener); page_free((uint64_t)handle);
     release_dead_images();
+}
+int proc_process_directory(struct proc_handle* handle, uint32_t* tid) {   /* kabi3: a /proc/<pid> directory's process (pidfd_send_signal) */
+    if (!handle || handle->node.kind != PROCESS) return -9;
+    *tid = handle->node.group; return 0;   /* (the process: /proc/thread-self resolves to its thread group too) */
 }
 int proc_descriptor_path(struct proc_handle* handle, char* result, unsigned capacity) {
     struct node node = handle->node; char text[96] = "/proc", number[24];
@@ -403,6 +420,7 @@ static void cpu_text(char text[1024]) {
     if (c & 1) strcat(text, " pni"); if (c & (1u << 9)) strcat(text, " ssse3");
     if (c & (1u << 19)) strcat(text, " sse4_1"); if (c & (1u << 20)) strcat(text, " sse4_2");
     if (c & (1u << 23)) strcat(text, " popcnt"); if (c & (1u << 25)) strcat(text, " aes"); if (c & (1u << 30)) strcat(text, " rdrand");
+    if (c & (1u << 31)) strcat(text, " hypervisor");   /* kabi3: X86_FEATURE_HYPERVISOR (CPUID.1:ECX[31]) as Linux lists it */
     /* AVX/XSAVE are not advertised until the scheduler saves the extended state. */
     strcat(text, "\n");
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000000u), "c"(0));

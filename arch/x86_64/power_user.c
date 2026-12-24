@@ -294,6 +294,7 @@ static void scripted(void) {
     step("cpufreq-powersave");     /* register 2; then _PPC = 0 */
     if (!wait_text(15, CPUFREQ "/bios_limit", "2400000")) fail("_PPC back to 0 not applied: bios_limit %s", read_text(CPUFREQ "/bios_limit"));
     passed("cpufreq-powersave");
+    usleep(1500000);   /* the harness reads the register (1200 MHz) after this PASS: schedutil may raise it right after */
     set_governor("schedutil");
     usleep(500000);
     step("cpufreq-schedutil-busy");   /* every CPU busy for 2 s: schedutil raises them all to 2400 MHz (the _PCT port is shared) */

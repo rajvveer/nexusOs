@@ -359,7 +359,8 @@ uacpi_status uacpi_kernel_acquire_mutex(uacpi_handle handle, uacpi_u16 timeout) 
 void uacpi_kernel_release_mutex(uacpi_handle handle) {
     struct acpi_mutex* m = handle;
     __atomic_store_n(&m->owner, NULL, __ATOMIC_RELEASE);
-    task_wake_channel(m);
+    uint64_t f = irq_save(); task_wake_channel(m); irq_restore(f);   /* stab3 lockdep: the scheduler lock is taken in IRQ handlers
+                                                                     * too, never with IF=1 (hibernate_write runs uACPI with interrupts on) */
 }
 struct acpi_event { volatile uint64_t count; };
 uacpi_handle uacpi_kernel_create_event(void) { return acpi_os_alloc(sizeof(struct acpi_event)); }
@@ -374,7 +375,7 @@ uacpi_bool uacpi_kernel_wait_for_event(uacpi_handle handle, uacpi_u16 timeout) {
         wait_slice(e, deadline);
     }
 }
-void uacpi_kernel_signal_event(uacpi_handle handle) { struct acpi_event* e = handle; __atomic_add_fetch(&e->count, 1, __ATOMIC_RELEASE); task_wake_channel(e); }
+void uacpi_kernel_signal_event(uacpi_handle handle) { struct acpi_event* e = handle; __atomic_add_fetch(&e->count, 1, __ATOMIC_RELEASE); uint64_t f = irq_save(); task_wake_channel(e); irq_restore(f); }
 void uacpi_kernel_reset_event(uacpi_handle handle) { struct acpi_event* e = handle; __atomic_store_n(&e->count, 0, __ATOMIC_RELEASE); }
 uacpi_interrupt_state uacpi_kernel_disable_interrupts(void) { return irq_save(); }
 void uacpi_kernel_restore_interrupts(uacpi_interrupt_state state) { irq_restore(state); }

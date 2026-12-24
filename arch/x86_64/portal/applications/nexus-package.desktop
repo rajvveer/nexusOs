@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Package
+Comment=Installs a downloaded package
+Exec=/bin/aurora-app package %f
+Icon=package-x-generic
+MimeType=application/vnd.debian.binary-package;
+Categories=System;
+NoDisplay=true
+Terminal=false

@@ -56,6 +56,7 @@ static int statx_call(uint64_t directory, uint64_t address, uint64_t flags, uint
     x.ctime = (struct statx_time){st.ctime, (uint32_t)st.ctime_ns, 0};
     x.rdev_major = dev_major(st.rdev); x.rdev_minor = dev_minor(st.rdev);
     x.dev_major = dev_major(st.dev); x.dev_minor = dev_minor(st.dev); x.mnt_id = mount_id(st.dev);
+    if (mask & 0x4000) { x.mask = (x.mask & ~0x1000U) | 0x4000; x.mnt_id += 0x80000000ULL; }   /* STATX_MNT_ID_UNIQUE (statmount, kabi3.c) */
     return copy_to_user((void*)buffer, &x, sizeof(x)) ? -14 : 0;
 }
 /* ---- link(2): the FAT root has no hard links (Linux vfat has no ->link: EPERM) ---- */
@@ -84,6 +85,9 @@ static bool owner_or(const char* path, unsigned capability) {
 /* path names the file for the (path-based) vfat policy; file is the inode itself, which may be unlinked. */
 static int fat_chmod(const char* path, fat32_file_t* file, uint64_t mode) {
     if (!owner_or(path, 3)) return -1;                       /* CAP_FOWNER */
+    bool native_path_root_private(const char* path);         /* sec3: root services' private state (kernel.c FAT32 policy) is */
+    if (!fat32_is_readonly() && !native_path_private(path) && native_path_root_private(path) && credentials_capable(credentials_current(), NULL, 3))
+        return 0;                                            /* fixed root-only 0700: root's chmod is accepted, as vfat "quiet" */
     if (fat32_is_readonly() || !native_path_private(path)) return -30;
     if (mode & 07000) return -1;                             /* outside FAT_VALID_MODE */
     /* Read/execute bits must stay complete (mask 077); write bits are all or none, kept as ATTR_RO. */
@@ -166,6 +170,7 @@ static int fallocate_call(uint64_t fd, uint64_t mode, int64_t offset, int64_t le
     if (kind == 0) { struct linux_stat st; fd_description_stat(f, &st); return (st.mode & 0170000) == 0010000 ? -29 : -19; }
     if ((uint64_t)offset > 0x7FFFFFFFFFFFFFFFULL - (uint64_t)length) return -27;
     uint64_t end = (uint64_t)offset + (uint64_t)length;
+    if (!(mode & 1) && end > task_file_size_limit()) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }   /* RLIMIT_FSIZE (inode_newsize_ok) */
     if (view.flags & 0x400 && (mode & ~1ULL)) return -9;    /* append-only files only grow */
     if (kind == 1) {
         /* Linux vfat: mode 0 is an expanding truncate; no hole punching or ranges. */
@@ -338,6 +343,7 @@ static int handle_call(uint64_t directory, uint64_t address, uint64_t handle, ui
     if (flags & 1) uput64(mount, mount_id(st.dev)); else uput32(mount, (uint32_t)mount_id(st.dev));
     if (capacity < sizeof(payload)) { uput32(handle, sizeof(payload)); return -75; }
     if (!accessible(handle, 8 + sizeof(payload), true)) return -14;
+    kabi3_handle_note(st.ino, st.dev, description ? fd_internal_path(description) : path);   /* open_by_handle_at (kabi3x.c) */
     copy_to_user((void*)handle, header, 8); return copy_to_user((void*)(handle + 8), &payload, sizeof(payload)) ? -14 : 0;
 }
 /* ---- extended attributes: neither root filesystem stores them (Linux vfat: no xattr handlers). The target is

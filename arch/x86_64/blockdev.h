@@ -123,6 +123,7 @@ unsigned block_pci_irq_msix(pci_device_t* pci, void (*handler)(void* context), v
 void block_irq_detach(pci_device_t* pci, unsigned irq, void* context);
 volatile void* block_pci_bar(pci_device_t* pci, unsigned index, uint64_t bytes);
 void block_wait(unsigned line);
+void block_io_probe(bool (*probe)(void*), void* argument);   /* blockio.c: the awaited completion, checked in memory */
 bool block_irq_attach(unsigned line, void (*handler)(void* context), void* context); /* ISA/INTx line (irq.c) */
 volatile void* block_mmio(uint64_t physical, uint64_t bytes); /* uncached mapping (identity, or the MMIO window above 4 GiB) */
 bool block_dma_direct(const void* buffer, uint64_t bytes, uint64_t limit); /* kernel RAM ending below limit: DMA-able as is */
@@ -208,6 +209,7 @@ int  blk_sysfs_resolve(const char* path, bool follow, uint32_t* node);
 bool block_io_sleep(void);          /* block_wait/ATA wait step in task context: true = slept until an IRQ or a tick */
 void block_io_completed(void);      /* storage interrupt: wake the sleeper */
 void block_io_barrier(void);        /* task with the big lock: wait until no other task owns the I/O path */
+void block_io_wait_owner(void);   /* the same wait inside a filesystem operation (blockdev.c): never gives its turn away */
 void block_io_breathe(void);        /* task in a long operation, at a consistent point: let others have the lock and the disk */
 bool block_io_busy(void);           /* another task owns the I/O path */
 bool block_io_blocked(void);        /* ... or this task owned it last and others wait: block_io_barrier() would wait */

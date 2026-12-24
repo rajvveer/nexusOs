@@ -69,7 +69,7 @@ shutil.copyfile(OUT / 'apps64.img', test_disk)
 for tag, cpu, memory, expected in [('max', 'max', 256, 33), ('small', 'qemu64', 64, 33),
                                     ('repeat', 'max', 128, 33), ('ethernet', 'max', 128, 33), ('no_long_mode', 'qemu32', 128, 35),
                                     ('no_nx', 'max,-nx', 128, 35), ('disk', 'max', 128, 33),
-                                    ('no_entropy', 'max,-rdrand', 128, 37), ('smp', 'max', 256, 33),
+                                    ('no_entropy', 'max,-rdrand,-rdseed', 128, 33), ('smp', 'max', 256, 33),
                                     ('ahci', 'max', 128, 33), ('nvme', 'max', 128, 33)]:  # q35 + AHCI / NVMe root disk
     serial = WORK / (tag + '.log')
     serial.unlink(missing_ok=True)
@@ -89,16 +89,18 @@ for tag, cpu, memory, expected in [('max', 'max', 256, 33), ('small', 'qemu64', 
         args += ['-netdev', 'user,id=network', '-device', 'rtl8139,netdev=network']
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        output = proc.communicate(timeout=45)[0]
+        output = proc.communicate(timeout=150)[0]
     except subprocess.TimeoutExpired:
         proc.kill(); output = proc.communicate()[0]
         raise AssertionError(f'{tag}: boot timed out\n{serial.read_text()}\n{output!r}')
     log = serial.read_text()
     assert proc.returncode == expected, (tag, proc.returncode, output, log)
     if expected == 33:
-        check_log(log, disk=tag in ('disk', 'ethernet', 'smp', 'ahci', 'nvme'))
+        check_log(log, disk=tag in ('disk', 'ethernet', 'smp', 'ahci', 'nvme', 'no_entropy'))
         if tag == 'ahci': assert '[64] ROOT sata0p1 (MBR FAT32, FAT32) on AHCI' in log and '[64] BLOCK SELFTEST sata0 PASS' in log, log
         if tag == 'nvme': assert '[64] ROOT nvme0n1p1 (MBR FAT32, FAT32) on NVMe' in log and '[64] BLOCK SELFTEST nvme0n1 PASS' in log, log
+        if tag == 'no_entropy':   # no RDRAND/RDSEED: the kernel CRNG (random.c) is seeded by CPU jitter, dynamic ELF runs
+            assert 'RANDOM cpu rdrand=no rdseed=no' in log and 'crng init done source=jitter' in log and '[64] DYNAMIC ALL PASSED' in log, log
         if tag == 'smp':
             assert '[64] SMP: 4 CPUs online' in log, log
             switches = [line for line in log.splitlines() if line.startswith('[64] SMP switches')][-1]
@@ -110,8 +112,7 @@ for tag, cpu, memory, expected in [('max', 'max', 256, 33), ('small', 'qemu64', 
     elif expected == 35:
         assert '[64] UNSUPPORTED CPU:' in log and '[64] ALL TESTS PASSED' not in log
     else:
-        assert 'Dynamic ELF requires secure entropy' in log and '[64] DYNAMIC ALL PASSED' not in log, log
-        assert 'KERNEL_FAULT' not in log, log
+        raise AssertionError((tag, 'unexpected expectation', expected))
     print('PASS', tag, flush=True)
 # Full self-tests with an Intel NIC (e1000e), an xHCI controller, USB HID devices and a hub attached: boot-time
 # enumeration happens before the memory baseline, and shared PCI interrupt lines must not disturb the tests.

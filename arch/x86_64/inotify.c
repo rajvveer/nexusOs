@@ -108,6 +108,9 @@ static void watch_remove(struct watch* w, bool ignored) {
     if (!--inotify_watches) { page_free((uint64_t)buckets); buckets = NULL; }
 }
 static void deliver_on(uint64_t device, uint64_t inode, uint32_t mask, uint32_t cookie, const char* name, bool unlinked) {
+    /* The parent-directory delivery can remove the last watch (IN_ONESHOT, IN_DELETE_SELF), which frees the bucket page;
+     * inotify_event then delivers the self event here with buckets == NULL (LTP inotify12: a fault at 0x700). */
+    if (!buckets) return;
     for (struct watch *w = buckets[bucket(device, inode)], *next; w; w = next) {
         next = w->hash_next;
         if (w->device != device || w->inode != inode) continue;
@@ -140,7 +143,13 @@ void inotify_event(const char* path, const fat32_file_t* file, uint32_t mask, ui
         if (path[leaf] && fat32_lookup(parent, &directory_entry))
             deliver(disk_inode_id(&directory_entry), (mask & CHILD_EVENTS) | directory, cookie, path + leaf, unlinked);
     }
-    if (mask & SELF_EVENTS) deliver(inode, (mask & SELF_EVENTS) | directory, cookie, NULL, unlinked);
+    if (mask & SELF_EVENTS)   /* (DELETE_SELF and MOVE_SELF carry no IN_ISDIR on Linux: LTP inotify02/04) */
+        deliver(inode, (mask & SELF_EVENTS) | ((mask & (IN_DELETE_SELF | IN_MOVE_SELF)) ? 0 : directory), cookie, NULL, unlinked);
+}
+/* kabi3: an event for the object's own watches only (Linux fsnotify_inode: unlink's IN_ATTRIB, fsnotify_link_count) */
+void inotify_self_event(const fat32_file_t* file, uint32_t mask) {
+    if (!inotify_watches || !buckets || !file) return;
+    deliver(disk_inode_id(file), (mask & SELF_EVENTS) | (file->is_dir && !(mask & (IN_DELETE_SELF | IN_MOVE_SELF)) ? IN_ISDIR : 0), 0, NULL, file->detached);
 }
 /* ---- descriptor operations ---- */
 static int64_t inotify_io(void* object, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
@@ -206,7 +215,7 @@ unsigned inotify_fdinfo_text(struct open_file* description, char* out, unsigned 
 }
 static int create(uint64_t flags) {
     if (flags & ~(0x800ULL | 0x80000ULL)) return -22;
-    if (instances >= MAX_INSTANCES) return -24;
+    if (instances >= (unsigned)kabi3_knob("sys/fs/inotify/max_user_instances")) return -24;   /* kabi3: the sysctl */
     struct inotify* in = (void*)page_alloc(); if (!in) return -12;
     in->queue = (void*)arena_alloc(QUEUE_BYTES);
     if (!in->queue) { page_free((uint64_t)in); return -12; }
@@ -228,7 +237,7 @@ static int add_watch(struct inotify* in, uint64_t address, uint32_t mask) {
         if (mask & IN_MASK_CREATE) return -17;
         w->mask = (mask & IN_MASK_ADD) ? w->mask | stored : stored; return w->wd;
     }
-    if (inotify_watches >= MAX_WATCHES) return -28;
+    if (inotify_watches >= (unsigned)kabi3_knob("sys/fs/inotify/max_user_watches")) return -28;   /* kabi3: the sysctl */
     if (!buckets) { buckets = (void*)page_alloc(); if (!buckets) return -12; }
     struct watch* w = watch_alloc();
     if (!w) { if (!inotify_watches) { page_free((uint64_t)buckets); buckets = NULL; } return -12; }

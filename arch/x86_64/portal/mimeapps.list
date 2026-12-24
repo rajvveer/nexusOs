@@ -4,6 +4,20 @@
 [Default Applications]
 text/plain=nexus-notes.desktop
 inode/directory=nexus-files.desktop
+image/png=nexus-photos.desktop
+image/jpeg=nexus-photos.desktop
+image/gif=nexus-photos.desktop
+image/bmp=nexus-photos.desktop
+image/webp=nexus-photos.desktop
+application/pdf=nexus-preview.desktop
+audio/mpeg=nexus-player.desktop
+audio/ogg=nexus-player.desktop
+audio/flac=nexus-player.desktop
+audio/x-wav=nexus-player.desktop
+video/mp4=nexus-player.desktop
+video/x-matroska=nexus-player.desktop
+video/webm=nexus-player.desktop
+application/vnd.debian.binary-package=nexus-package.desktop
 
 [Added Associations]
 text/plain=nexus-notes.desktop;
