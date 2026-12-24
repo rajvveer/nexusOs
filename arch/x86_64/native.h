@@ -301,7 +301,11 @@ struct memory_file {
     unsigned maps;                     /* live VMAs using this cache */
     struct open_file* views;           /* descriptions using this cache */
     struct memory_file* shmem_prev; bool swappable; /* shared memory whose pages may go to swap (shmem.c list via next) */
+    struct memory_quota* quota; uint64_t quota_pages; /* tmpfs size= (tmpfs.c): pages this file charged to its filesystem */
 };
+struct memory_quota { uint64_t used, limit; };   /* pages; limit 0: none */
+bool memory_quota_grow(struct memory_file* file, uint64_t new_size);   /* shmem.c: charge growth to file->quota (false: ENOSPC) */
+void memory_quota_detach(struct memory_file* file);                     /* shmem.c: return the charge, forget the quota */
 struct memory_file* memory_file_create(unsigned flags);
 void memory_file_retain(struct memory_file* file);
 void memory_file_release(struct memory_file* file);
@@ -382,11 +386,6 @@ struct filesystem_state* filesystem_clone(struct filesystem_state* source, bool 
 void filesystem_activate(struct filesystem_state* state);
 void filesystem_release(struct filesystem_state* state);
 bool mount_detached_proc(struct open_file* file);
-unsigned filesystem_mount_space(void);
-int filesystem_new_mount_space(struct filesystem_state* state);
-int mount_space_create(void);
-void mount_space_retain(unsigned slot);
-void mount_space_release(unsigned slot);
 unsigned filesystem_users(struct filesystem_state* state);   /* tasks sharing it (CLONE_FS); setns(CLONE_NEWUSER) */
 bool filesystem_chrooted(void);
 struct open_file* filesystem_directory(struct filesystem_state* state, bool root);
@@ -440,8 +439,6 @@ struct pid_namespace* pid_namespace_root(void);
 struct pid_namespace* pid_namespace_create(struct pid_namespace* parent, struct credentials* owner, int* error);
 void pid_namespace_retain(struct pid_namespace* space);
 void pid_namespace_release(struct pid_namespace* space);
-struct pid_namespace* proc_pid_view(void);              /* kernel.c: the namespace of the /proc the caller sees */
-void proc_view_forget(struct pid_namespace* space);     /* kernel.c: a namespace ends (pid.c) */
 bool pid_namespace_contains(struct pid_namespace* ancestor, struct pid_namespace* space);
 struct pid_identity* pid_allocate(struct pid_namespace* space);
 void pid_publish(struct pid_identity* pid);
@@ -732,6 +729,7 @@ struct directory_item { uint64_t inode, next; uint8_t type; char name[256]; };
 unsigned cg_total(void);
 const char* cg_task_path(uint32_t tid);
 bool cg_device(unsigned mode, uint32_t dev, unsigned access);
+bool kernel_device_denied(uint32_t mode, uint64_t rdev, unsigned access);   /* kernel.c: by the v1 rules or a v2 device program; 1 read, 2 write, 4 mknod */
 int cg_change(const char* path, bool create);
 int cg_resolve(const char* path, unsigned* node);
 int cg_stat(unsigned node, struct linux_stat* st);
@@ -1090,7 +1088,25 @@ bool sigpending_charge_current(uint32_t* charged);           /* a POSIX timer's 
 void sigpending_uncharge(uint32_t charged);
 uint32_t sigpending_count(uint32_t uid);
 /* pidfd.c */
-struct clone3_request { struct registers* frame; uint64_t pidfd; bool clear_sighand; };
+struct cgroup;
+struct clone3_request { struct registers* frame; uint64_t pidfd; bool clear_sighand; struct cgroup* cgroup; };   /* cgroup: CLONE_INTO_CGROUP */
+struct proc_handle* kernel_file_proc(struct open_file* description);   /* kernel.c: an FD_PROC description's handle */
+/* cont3: mount namespaces (mount.c; filesystem_state.mntns, NULL = initial) and UTS namespaces (uts.c) */
+struct mnt_namespace; struct uts_ns;
+struct mnt_namespace* filesystem_mntns(struct filesystem_state* state);   /* NULL state: the active one */
+void filesystem_set_mntns(struct filesystem_state* state, struct mnt_namespace* ns);
+struct mnt_namespace* mntns_copy(struct mnt_namespace* from, struct user_namespace* owner, int* error);
+struct mnt_namespace* mntns_get(struct mnt_namespace* ns);
+void mntns_put(struct mnt_namespace* ns);
+struct uts_ns* uts_ns_new(struct uts_ns* from, int* error);
+struct uts_ns* uts_ns_get(struct uts_ns* ns);
+void uts_ns_put(struct uts_ns* ns);
+const char* mount_virtual_path(const char* path, char* buffer);   /* mount.c: a path inside proc/sys/dev views -> the kernel path */
+bool mount_virtual_nodev(const char* path);                       /* mount.c: the view covering path is nodev */
+bool mount_path_nodev(const char* path);                          /* mount.c: the mount covering path is nodev */
+bool mount_path_readonly(const char* path);                       /* mount.c: a read-only mount (or bind) covers path */
+bool cgroupfs_path(const char* path);
+struct cgroup* proc_cgroup_directory(struct proc_handle* handle);      /* proc.c: an open cgroup2 directory */
 int64_t pidfd_call(struct registers* r);                     /* pidfd_open/send_signal/getfd, clone3, waitid(P_PIDFD) */
 void pidfd_process_changed(struct pid_identity* identity);   /* process.c: exited / reaped */
 int pidfd_clone_install(struct pid_identity* identity, uint64_t address);   /* process.c: CLONE_PIDFD */

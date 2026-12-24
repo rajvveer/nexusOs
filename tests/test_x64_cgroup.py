@@ -1,0 +1,57 @@
+"""cgroup v2 campaign: /bin/cgroup64 (arch/x86_64/cgroup_user.c) as root under the kernel campaign /nexus/test-cgroup:
+hierarchy and core files, hostile writes, subtree_control and the no-internal-process rule, migration, pids, freezer,
+cgroup.kill, cpu.max throttling accuracy and cpu.weight shares on a cpuset, memory.max OOM inside a group with an
+outsider intact, page cache under memory.max, io.stat/io.max, cgroup namespaces (nsdelegate), CLONE_INTO_CGROUP,
+delegation to uid 1000, threaded cgroups; then every cgroup and page must be reclaimed. Runs on 1 and 2 CPUs.
+Usage: python -I tests/test_x64_cgroup.py [WORKDIR] [--smp 1,2]"""
+from pathlib import Path
+import argparse, importlib.util, shutil, subprocess, sys, time
+sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'arch/x86_64/out'
+QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
+parser = argparse.ArgumentParser()
+parser.add_argument('work', nargs='?')
+parser.add_argument('--smp', default='1,2')
+options = parser.parse_args()
+smps = [int(x) for x in options.smp.split(',')]
+WORK = Path(options.work) if options.work else nexus_paths.runs('native64-cgroup')
+WORK.mkdir(parents=True, exist_ok=True)
+fatput = importlib.util.module_from_spec(importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py'))
+importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py').loader.exec_module(fatput)
+
+EXPECT = ['[64] CGROUP PASS: hierarchy', '[64] CGROUP PASS: subtree_control', '[64] CGROUP PASS: pids.max',
+          '[64] CGROUP PASS: cgroup.freeze', '[64] CGROUP PASS: cpu.max', '[64] CGROUP PASS: memory.max',
+          '[64] CGROUP PASS: io.stat', '[64] CGROUP PASS: cgroup namespaces', '[64] CGROUP PASS: delegation',
+          '[64] CGROUP PASS: threaded', '[64] CGROUP ALL PASSED', '[64] CGROUP CAMPAIGN PASSED']
+for smp in smps:
+    tag = f'smp{smp}'
+    disk = WORK / (tag + '-disk.img'); shutil.copyfile(OUT / 'apps64.img', disk)
+    marker = WORK / 'marker'; marker.write_bytes(b'1')
+    fatput.main(['fatput', str(disk), 'put', str(marker), 'nexus/test-cgroup'])
+    serial = WORK / (tag + '.log'); serial.unlink(missing_ok=True)
+    command = [QEMU, '-cpu', 'max', '-m', '512', '-smp', str(smp),
+               '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
+               '-drive', f'file={disk},format=raw,if=ide',
+               '-boot', 'a', '-display', 'none', '-vga', 'none', '-device', 'virtio-vga',
+               '-netdev', 'user,id=n0', '-device', 'e1000,netdev=n0',
+               '-serial', f'file:{serial}', '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4']
+    started = time.monotonic()
+    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        out = p.communicate(timeout=420)[0]
+    except subprocess.TimeoutExpired:
+        p.kill(); out = p.communicate()[0]
+        disk.unlink(missing_ok=True)
+        raise AssertionError(f'{tag}: timed out\n' + serial.read_text(errors="replace")[-4000:])
+    log = serial.read_text(errors='replace'); disk.unlink(missing_ok=True); marker.unlink(missing_ok=True)
+    for line in log.splitlines():
+        if 'CGROUP' in line or 'FAIL' in line or 'FAULT' in line or 'OOM' in line: print(' ', line)
+    assert p.returncode == 33, (tag, p.returncode, out, log[-4000:])
+    for bad in ('[64] FAIL', 'KERNEL_FAULT', 'CGROUP FAIL', 'USER_FAULT'):
+        assert bad not in log, (tag, bad, log[-4000:])
+    for t in EXPECT:
+        assert t in log, (tag, 'missing: ' + t, log[-4000:])
+    print(f'PASS {tag} (smp={smp}) in {time.monotonic() - started:.1f} s', flush=True)
+print('PASS cgroup v2 campaign: core, pids, freezer, kill, cpu, memory, io, namespaces, CLONE_INTO_CGROUP, delegation, threaded')

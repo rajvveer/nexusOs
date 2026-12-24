@@ -13,6 +13,7 @@
  * its memory; while a victim is still exiting no second one is chosen. */
 #include "native.h"
 #include "swap.h"
+#include "cgroup.h"
 #include "boot_info.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -175,6 +176,7 @@ static uint32_t oom_kill(unsigned pages) {
     for (uint32_t pid = task_next_id(0, 0); pid; pid = task_next_id(0, pid)) {
         struct task_info info;
         if (pid == 1 || !task_info(pid, false, &info) || !info.space || info.oom_score_adj == -1000) continue;
+        if (memcg_scope && !memcg_oom_candidate(pid)) continue;   /* a cgroup's OOM: its own processes only (cgroup.c) */
         struct vm_usage u; vm_space_usage(info.space, &u);
         int64_t points = (int64_t)(u.resident + u.swap + u.page_tables) + (int64_t)info.oom_score_adj * (int64_t)(total / 1000);
         if (!best || points > best_points) { best = pid; best_points = points; chosen = info; usage = u; }
@@ -213,6 +215,8 @@ static bool oom_wait(struct address_space* victim, unsigned pages) {
 static bool reclaim(unsigned pages, bool may_oom) {
     if (!cpu_self()->task || !kernel_lock_held()) return false;
     if (task_exiting()) return true;
+    /* the page was refused by a cgroup's memory.max: that group reclaims alone and runs its own OOM killer (cgroup.c) */
+    if (memcg_on && memcg_failed_pending() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u)) { block_io_barrier(); return memcg_reclaim_direct(pages, may_oom); }
     /* Another spinlock held (space_access keeps a foreign address space locked): nothing below may sleep -- one pass
      * over the clean page cache only, no swap I/O, no OOM wait. */
     if (spin_held_count() != (cpu_self()->vm_held ? 1u : 0u)) { memory_file_reclaim(32 + pages); return user_room(pages); }
@@ -236,6 +240,22 @@ static bool reclaim(unsigned pages, bool may_oom) {
     return oom_wait(oom_victim_space, pages);
 }
 bool reclaim_direct(unsigned pages) { return reclaim(pages, true); }
+/* cgroup.c memory controller (memcg_scope set by the caller): one reclaim round restricted to the cgroup, and its OOM
+ * killer (1: a victim was killed or is still exiting, 0: nothing in the group can be killed). */
+bool reclaim_cgroup_shrink(unsigned pages, unsigned priority) { return shrink(pages, true, priority) != 0; }
+int reclaim_cgroup_oom(unsigned pages) {
+    int channel;
+    if (oom_victim && task_space_held(oom_victim_space) && memcg_oom_candidate(oom_victim) && native_clock_ns() - oom_victim_since < 10000 * MS) {
+        for (unsigned i = 0; i < 200 && task_space_held(oom_victim_space) && !task_exiting(); i++) task_wait_until(&channel, native_clock_ns() + 10 * MS);
+        return 1;
+    }
+    uint32_t victim = oom_kill(pages);
+    if (!victim) return 0;
+    if (victim == task_pid()) return 1;
+    struct address_space* space = oom_victim_space;
+    for (unsigned i = 0; i < 200 && task_space_held(space) && !task_exiting(); i++) task_wait_until(&channel, native_clock_ns() + 10 * MS);
+    return 1;
+}
 bool reclaim_oom_hopeless(void) { return oom_hopeless; }
 /* Direct reclaim may sleep here (a task with the big lock and no spinlock but its own address-space lock). */
 bool reclaim_may_sleep(void) {

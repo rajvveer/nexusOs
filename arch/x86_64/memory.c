@@ -6,6 +6,7 @@
 #include "rust_core.h"
 #include "swap.h"
 #include "kdebug.h"   /* debug kernel: page sanitizer + kmemleak tracking (memdebug.c, stab3) */
+#include "cgroup.h"
 
 #define PAGE 4096ULL
 #define PRESENT 1ULL
@@ -24,7 +25,7 @@
  * allocations prefer the highest zone, so memory below 4 GiB stays free for devices. */
 /* aux: one word per frame for the swap cache's reverse map (swap.c, under its lock). min/low/high: watermarks in
  * free pages (reclaim.c): user-page allocations keep `min` free, falling below `low` signals memory pressure. */
-struct zone { uint64_t begin, end; uint32_t* references; uint32_t* aux; uint32_t pages, reserved, hint, used, min, low, high, warm; };
+struct zone { uint64_t begin, end; uint32_t* references; uint32_t* aux; uint32_t pages, reserved, hint, used, min, low, high, warm; uint16_t* memcg; };   /* memcg: cgroup.c tag per frame */
 static struct zone zones[MAX_ZONES];
 static unsigned zone_count;
 static uint64_t allocated, managed;
@@ -36,12 +37,12 @@ extern uint8_t __text_start[], __bss_end[];
 static void zone_init(uint64_t begin, uint64_t end) {
     uint64_t pages = (end - begin) / PAGE;
     if (pages > 0xFFFFFFF0ULL) pages = 0xFFFFFFF0ULL;
-    uint32_t reserved = (uint32_t)((pages * 2 * sizeof(uint32_t) + PAGE - 1) / PAGE); /* references + aux */
+    uint32_t reserved = (uint32_t)((pages * (2 * sizeof(uint32_t) + sizeof(uint16_t)) + PAGE - 1) / PAGE); /* references + aux + memcg */
     if (zone_count == MAX_ZONES || pages <= reserved + 64) return;
     struct zone* z = &zones[zone_count++];
     *z = (struct zone){.begin = begin, .end = begin + pages * PAGE, .references = phys_to_virt(begin), .pages = (uint32_t)pages,
                        .reserved = reserved, .hint = reserved};
-    z->aux = z->references + pages;
+    z->aux = z->references + pages; z->memcg = (uint16_t*)(z->aux + pages);
     memset(z->references, 0, (uint64_t)reserved * PAGE);
     for (uint32_t i = 0; i < reserved; i++) z->references[i] = 0xFFFFFFFFU;
     managed += pages - reserved;
@@ -149,10 +150,14 @@ bool memory_kernel_buffer(const void* buffer, uint64_t bytes) {
 static uint64_t zone_alloc(uint64_t bytes, uint64_t limit, bool user) {
     if (!bytes || bytes > ~0ULL - PAGE + 1) return 0;
     uint64_t amount = (bytes + PAGE - 1) / PAGE;
+    if (amount > 0xFFFFFFFFULL) { pressure = true; return 0; }
+    uint16_t tag = memcg_on ? memcg_charge_frames(amount, user) : 0;   /* cgroup.c: memory.max refuses user pages */
+    if (tag == MEMCG_REFUSED) return 0;
     spin_acquire(&pmm_lock);
-    if (amount > managed - allocated || amount > 0xFFFFFFFFULL) {
+    if (amount > managed - allocated) {
         pressure = true;
         spin_release(&pmm_lock);
+        if (tag) memcg_uncharge(tag, amount);
         return 0;
     }
     uint32_t needed = (uint32_t)amount;
@@ -172,7 +177,7 @@ retry:
         else if (!strict) continue; /* already searched under this lock */
         uint32_t i = nexus_find_frames(z->references, z->pages, z->reserved, z->hint, needed);
         if (i < z->reserved || i > z->pages - needed) continue;
-        for (uint32_t n = 0; n < needed; n++) z->references[i + n] = 1;
+        for (uint32_t n = 0; n < needed; n++) { z->references[i + n] = 1; z->memcg[i + n] = tag; }
         allocated += needed; z->used += needed; z->hint = i + needed;
         if (z->hint == z->pages) z->hint = z->reserved;
         spin_release(&pmm_lock);
@@ -188,6 +193,7 @@ retry:
 #endif
     pressure = true;
     spin_release(&pmm_lock);
+    if (tag) memcg_uncharge(tag, amount);
     return 0;
 }
 /* Under a hypervisor the first access to a page of RAM faults into the host, which maps it: about 5 us against 0.5 us
@@ -263,16 +269,34 @@ void page_retain(uint64_t address) {
 }
 void page_free(uint64_t address) {
     spin_acquire(&pmm_lock);
-    struct zone* z; uint32_t index = page_index(address, &z);
+    struct zone* z; uint32_t index = page_index(address, &z); uint16_t tag = 0;
     if (!--z->references[index]) {
-        allocated--; z->used--;
+        allocated--; z->used--; tag = z->memcg[index]; z->memcg[index] = 0;
 #ifdef NEXUS_DEBUG_KERNEL   /* poisoned and held back, counted as free (memdebug.c) */
-        if (memdebug_page_freed(z->begin + (uint64_t)index * PAGE, __builtin_return_address(0))) { z->references[index] = PAGE_QUARANTINED; spin_release(&pmm_lock); return; }
+        if (memdebug_page_freed(z->begin + (uint64_t)index * PAGE, __builtin_return_address(0))) {
+            z->references[index] = PAGE_QUARANTINED; spin_release(&pmm_lock); if (tag) memcg_uncharge(tag, 1);
+            return;
+        }
 #endif
         if (index < z->hint) z->hint = index;
     }
     spin_release(&pmm_lock);
+    if (tag) memcg_uncharge(tag, 1);   /* cgroup.c */
 }
+/* cgroup.c memory controller: a charged frame's tag (kind for memory.stat, scope tests) */
+void memory_frame_memcg_kind(uint64_t frame, unsigned kind) {
+    spin_acquire(&pmm_lock);
+    struct zone* z; uint32_t index = page_index(frame, &z); uint16_t tag = z->memcg[index];
+    spin_release(&pmm_lock);
+    if (!tag) return;
+    uint16_t next = memcg_set_kind(tag, kind);
+    spin_acquire(&pmm_lock); if (z->memcg[index] == tag) z->memcg[index] = next; spin_release(&pmm_lock);
+}
+uint16_t memory_frame_memcg(uint64_t frame) {
+    spin_acquire(&pmm_lock); struct zone* z; uint32_t index = page_index(frame, &z); uint16_t tag = z->memcg[index]; spin_release(&pmm_lock);
+    return tag;
+}
+bool memory_frame_in_memcg_scope(uint64_t frame) { return memcg_tag_in_scope(memory_frame_memcg(frame)); }
 #ifdef NEXUS_DEBUG_KERNEL
 void memory_debug_hibernation_restored(void) { spin_acquire(&pmm_lock); memdebug_forget_poison(); spin_release(&pmm_lock); }   /* pm.c */
 void memory_debug_unquarantine(uint64_t physical) {   /* memdebug.c, pmm_lock held: a quarantined page goes back to the pool */

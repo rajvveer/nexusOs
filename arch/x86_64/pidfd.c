@@ -6,10 +6,11 @@
  * and POLLIN|POLLHUP once the process was reaped; process.c reports both moments (pidfd_process_changed), and the
  * identity is the event source of every pidfd of that process. read/write: EINVAL (Linux). A pidfd is O_CLOEXEC.
  * Not supported: PIDFD_THREAD pidfds (EINVAL, as before Linux 6.9), /proc/<pid> directory fds as pidfds (EBADF),
- * clone3 set_tid (EPERM without CAP_SYS_ADMIN, else EINVAL: pid numbers here only grow), CLONE_INTO_CGROUP (EBADF: no
- * cgroup2 directories), CLONE_NEWTIME (EINVAL). Locking: big kernel lock. */
+ * clone3 set_tid (EPERM without CAP_SYS_ADMIN, else EINVAL: pid numbers here only grow), CLONE_NEWTIME (EINVAL).
+ * CLONE_INTO_CGROUP takes an open cgroup2 directory (cgroup.c checks it like a cgroup.procs write). Locking: big lock. */
 #include "native.h"
 #include "uaccess.h"
+#include "cgroup.h"
 #include "../../kernel/string.h"
 
 #define CLONE_PIDFD 0x1000ULL
@@ -161,12 +162,17 @@ static int64_t clone3_call(struct registers* r) {
         if (!credentials_capable(credentials_current(), NULL, 21)) return -1;
         return -22;   /* set_tid: pid numbers here only grow, a chosen number cannot be given out */
     }
-    if (args.flags & CLONE_INTO_CGROUP) return -9;
+    struct cgroup* into = NULL;
+    if (args.flags & CLONE_INTO_CGROUP) {   /* an open cgroup2 directory (cgroup.c): as a cgroup.procs write of the child */
+        struct proc_handle* handle = kernel_file_proc(fd_lookup(args.cgroup));
+        into = handle ? proc_cgroup_directory(handle) : NULL; if (!into) return -9;
+        int error = cgroup_attach_check(into); if (error) return error;
+    }
     struct registers arguments = *r;
     arguments.rax = 56; arguments.rdi = (args.flags & 0xFFFFFF00ULL) | args.exit_signal;
     arguments.rsi = args.stack ? args.stack + args.stack_size : 0;
     arguments.rdx = args.parent_tid; arguments.r10 = args.child_tid; arguments.r8 = args.tls;
-    struct clone3_request request = {.frame = r, .pidfd = args.pidfd, .clear_sighand = (args.flags & CLONE_CLEAR_SIGHAND) != 0};
+    struct clone3_request request = {.frame = r, .pidfd = args.pidfd, .clear_sighand = (args.flags & CLONE_CLEAR_SIGHAND) != 0, .cgroup = into};
     return task_clone3(&request, &arguments);
 }
 int64_t pidfd_call(struct registers* r) {
