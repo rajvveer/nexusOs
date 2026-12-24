@@ -90,6 +90,8 @@ bool task_kernel_thread(void (*entry)(void), const char* name);   /* process.c: 
 void task_kernel_sleep(void* channel, uint64_t deadline);           /* such a thread, not holding it, waits */
 void kernel_lock_acquire(void);
 void kernel_lock_release(void);
+bool kernel_lock_contended(void);   /* lock3b: another CPU spins for the big lock */
+bool kernel_lock_break(void);       /* lock3b (kernel.c): let it in and take the lock back (long sections), see there */
 void smp_send_ipi(unsigned cpu, unsigned vector);
 bool smp_wake_idle(void); /* false: no CPU was idle */
 void smp_tlb_shootdown(uint64_t root, bool drop);

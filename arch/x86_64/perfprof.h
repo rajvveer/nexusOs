@@ -9,6 +9,7 @@ uint16_t perfprof_bucket(const struct registers* r);                   /* system
 void perfprof_trap(const struct registers* r, const char* comm, uint32_t pid);   /* trap64: timer interrupts are samples */
 void perfprof_lock_acquired(uint64_t started, uint64_t caller);        /* smp.c: big-lock wait (caller: acquiring site) */
 void perfprof_lock_released(void);                                     /* smp.c: big-lock hold */
+void perfprof_nobkl(uint16_t call);                                    /* lock3b: process.c, a call without the big lock */
 void perfprof_slow(uint16_t bucket, uint64_t ns, uint32_t tid);         /* process.c: a pid-1 kernel entry took ns */
 void perfprof_late(uint64_t ns, uint32_t tid);                          /* process.c: a pid-1 thread waited ns to run */
 void perfprof_wait(const char* what, uint16_t bucket, uint64_t ns);     /* pid 1 waited ns for the big lock / the disk barrier */
