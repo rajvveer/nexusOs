@@ -9,8 +9,8 @@ pidfd_open/send_signal/getfd, waitid(P_PIDFD), clone(CLONE_PIDFD), clone3 (CLONE
 CLONE_CLEAR_SIGHAND, argument errors; glibc 2.41 pthread_create/posix_spawn go through it), quotactl/quotactl_fd,
 getcpu and the rseq fallback; then /bin/kabi2 (arch/x86_64/kabi2_user.c, as the user and as root): RLIMIT_SIGPENDING for
 every queued signal, /proc/PID/fdinfo, System V semaphores/message queues/shared memory with /proc/sysvipc, the IPC
-sysctls and IPC namespaces, Landlock ABI v4 (with seccomp, over fork and exec), the new mount API and an _ALARM timer
-waking suspend-to-idle; then checks that every timer, IPC object, Landlock domain and page was reclaimed.
+sysctls and IPC namespaces, Landlock ABI v4 (with seccomp, over fork and exec), the new mount API, an _ALARM timer
+waking suspend-to-idle, who may send a file's signals, what a set-user-ID program starts with, RLIMIT_NPROC, protected links; then checks that every timer, IPC object, Landlock domain and page was reclaimed.
 Runs on 1, 2 and 4 CPUs (FAT root) and on 2 CPUs with the ext4 root (quotactl ESRCH path).
 Usage: python -I tests/test_x64_kabi.py [WORKDIR] [--only smp1,smp2,smp4,ext4]
 """
@@ -48,6 +48,7 @@ EXPECT = [
     '[64] KABI2 PASS: RLIMIT_SIGPENDING', '[64] KABI2 PASS: preadv/pwritev', '[64] KABI2 PASS: PR_SET_PDEATHSIG', '[64] KABI2 PASS: /proc/PID/fdinfo', '[64] KABI2 PASS: System V semaphores',
     '[64] KABI2 PASS: System V message queues', '[64] KABI2 PASS: System V shared memory', '[64] KABI2 PASS: Landlock ABI v4',
     '[64] KABI2 PASS: new mount API: EPERM', '[64] KABI2 PASS: new mount API: fsopen', '[64] KABI2 PASS: IPC sysctls',
+    '[64] KABI2 PASS: file owners', '[64] KABI2 PASS: O_ASYNC signals need',
     '[64] KABI2 PASS: CLOCK_BOOTTIME_ALARM', '[64] KABI2 ALL PASSED (user)', '[64] KABI2 ALL PASSED (root)',
     '[64] PASS kabi2: System V IPC, Landlock', '[64] PASS kabi2 as root: System V IPC',
     '[64] PASS kabi campaign System V IPC objects and Landlock domains released',

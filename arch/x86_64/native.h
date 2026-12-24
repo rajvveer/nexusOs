@@ -407,6 +407,7 @@ struct credentials* credentials_clone(struct credentials* source, bool new_user_
 struct credentials* credentials_exec(struct credentials* source);
 bool credentials_exec_raised(struct credentials* old, struct credentials* next);   /* the new program has other rights than the one that started it */
 bool credentials_exec_secure(bool file_setid);   /* AT_SECURE for the execve being prepared */
+bool credentials_exec_gains(void);               /* an execve gives root the capabilities back that it has given up */
 void credentials_destroy(struct credentials* credentials);
 uint32_t credentials_id(struct credentials* credentials, bool group, unsigned which);
 uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which);
@@ -675,6 +676,7 @@ bool task_channel_waiting(void* channel);
 bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
 bool task_uid_alive(uint32_t uid);
 void keyring_process_exit(uint32_t pid, uint32_t session);   /* kabi3: keyring.c, process.c terminate */
+void keyring_process_exec(uint32_t pid);
 void task_syscall_mark(struct registers* frame, int64_t number);   /* kabi3: /proc/PID/syscall */
 int task_syscall_text(uint32_t tid, char* out, unsigned capacity);   /* kabi3: EPOLLEXCLUSIVE (event.c) */
 /* Internal IDs serve the scheduler and the initial procfs mount. */
@@ -1181,6 +1183,7 @@ void iouring_task_exit(uint32_t tid, uint32_t pid, bool last_user);         /* p
 unsigned iouring_objects(void);
 extern int iouring_disabled; extern int64_t iouring_group;                  /* kernel.io_uring_disabled / io_uring_group */
 int task_io_worker(void (*entry)(void*), void* argument, const char* name); /* process.c: a kernel-only thread of the caller's process */
+void task_user_changed(void);                                               /* process.c: the calling thread has another real user ID */
 void task_io_worker_zap(uint32_t tid);                                      /* ... ends it (its waits return -EINTR) */
 struct credentials* task_credentials_exchange(struct credentials* credentials);
 void task_sched_yield(void);

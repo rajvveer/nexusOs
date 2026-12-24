@@ -4423,7 +4423,7 @@ static bool elf_headers(struct image_source* source, struct elf_header* h, struc
     if (!image_read(source, 0, h, sizeof(*h))) return false;
     if (h->ident[0] != 127 || h->ident[1] != 'E' || h->ident[2] != 'L' || h->ident[3] != 'F' ||
         h->ident[4] != 2 || h->ident[5] != 1 || h->ident[6] != 1 || h->version != 1 ||
-        (h->type != 2 && h->type != 3) || h->machine != 62 || h->ehsize != 64 || h->phsize != 56 || !h->phnum ||
+        (h->type != 2 && h->type != 3) || h->machine != 62 || h->ehsize != 64 || h->phsize != 56 || !h->phnum || h->phnum > 65536 / 56 ||
         h->phoff > n || h->phnum > (n - h->phoff) / 56) return false;
     if (h->type == 2) bias = 0;
     if (h->entry > ~0ULL - bias || !user_range(h->entry + bias, 1)) return false;
@@ -4512,7 +4512,7 @@ static bool stack_bytes(uint64_t root, uint64_t* cursor, const void* source, uin
     *cursor -= count; *address = *cursor;
     return copy_into(root, *cursor, source, count);
 }
-struct loaded_image { struct address_space* space; uint64_t entry, stack; };
+struct loaded_image { struct address_space* space; uint64_t entry, stack; uint32_t persona; };
 static int prepare_image(struct image_source* source, int argc, const char* const* argv,
                          int envc, const char* const* environment, const char* executable, struct loaded_image* loaded) {
     if (argc < 1 || envc < 0 || (uint64_t)argc + envc > STACK_SIZE / 16) return -7;
@@ -4539,7 +4539,10 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
      * 2 MiB-granular because modern PIE segments carry p_align 0x200000; mmap/stack/brk are page-granular. */
     uint64_t extra = 0; native_random(&extra, sizeof(extra));
     int aslr_level = native_randomize_va_space;
-    bool aslr = randomized && aslr_level != 0 && !(task_personality() & 0x0040000 /*ADDR_NO_RANDOMIZE*/);
+    /* Linux PER_CLEAR_ON_SETID: how a program with other rights than its caller is laid out is not the caller's to say */
+    uint32_t persona = task_personality();
+    if (!source->memory && (disk_exec_secure(&source->file) || credentials_exec_gains())) persona &= ~0x0740000U;   /* READ_IMPLIES_EXEC, ADDR_NO_RANDOMIZE, ADDR_COMPAT_LAYOUT, MMAP_PAGE_ZERO */
+    bool aslr = randomized && aslr_level != 0 && !(persona & 0x0040000 /*ADDR_NO_RANDOMIZE*/);
     uint64_t app_bias = 0x10000000000ULL + (aslr ? (seed[0] & 0xFFFFFULL) << 21 : 0);      /* 20 bits, 2 MiB */
     uint64_t interp_bias = 0x40000000000ULL + (aslr ? (seed[1] & 0xFFFFFULL) << 21 : 0);   /* 20 bits, 2 MiB */
     mmap_base = 0x200000000000ULL + (aslr ? (seed[2] & 0xFFFFFFFULL) << 12 : 0);           /* 28 bits, 4 KiB */
@@ -4615,7 +4618,7 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
     words[wi++] = 0; memcpy(words + wi, aux, sizeof(aux));
     uint64_t sp = (cursor - words_size) & ~15ULL;
     if (!copy_into(root, sp, words, words_size)) goto bad;
-    *loaded = (struct loaded_image){space, entry, sp}; result = 0; space = NULL;
+    *loaded = (struct loaded_image){space, entry, sp, persona}; result = 0; space = NULL;
 bad:
     space_activate(saved_space);
     if (space) space_release(space);
@@ -4783,7 +4786,7 @@ static int native_exec(struct registers* r, bool at) {
         error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached, &source.file);
         if (error) space_release(loaded.space);
         else {
-            exec_ids(now);
+            exec_ids(now); task_personality_call(loaded.persona);
             if (ids[1] != ids[0] || ids[4] != ids[3] || memcmp(ids, now, sizeof(ids))) space_set_dumpable(loaded.space, false);
         }
     }

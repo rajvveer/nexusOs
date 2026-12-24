@@ -267,7 +267,7 @@ void disk_exec_arm(const fat32_file_t* file) {
 }
 void disk_exec_finished(void) { if (pending_setid) { credentials_exec_setid(false, 0, false, 0); pending_setid = false; } }
 bool disk_exec_secure(const fat32_file_t* file) {   /* the set-ID bits of file would change the caller's real IDs */
-    if (!posix || (file->mode & S_IFMT) != S_IFREG) return false;
+    if ((!posix && !file->mount) || (file->mode & S_IFMT) != S_IFREG) return false;   /* (a FAT root has none, its mounted volumes may) */
     struct credentials* c = credentials_current();
     return ((file->mode & S_ISUID) && file->uid != credentials_kernel_id(c, false, 0)) ||
            ((file->mode & S_ISGID) && (file->mode & 010) && file->gid != credentials_kernel_id(c, true, 0));
