@@ -43,6 +43,7 @@ struct bt_queue { struct bt_pkt *head, *tail; unsigned count, bytes; };
 void bt_queue_put(struct bt_queue* q, struct bt_pkt* p);
 struct bt_pkt* bt_queue_take(struct bt_queue* q);
 void bt_queue_purge(struct bt_queue* q);
+bool bt_queue_append(struct bt_queue* q, const uint8_t* data, unsigned n);   /* byte stream: fills the last packet first, so small pieces do not cost a page each */
 
 /* ---------- controllers ---------- */
 enum { HCI_UP = 1U << 0, HCI_INIT = 1U << 1, HCI_RUNNING = 1U << 2, HCI_RAW = 1U << 8, HCI_USER = 1U << 13 };
@@ -157,6 +158,9 @@ int bt_acl_send2(struct bt_conn* c, uint16_t cid, const uint8_t* head, unsigned 
 /* security: start authentication/encryption so the link reaches level; true if already there */
 bool bt_conn_security(struct bt_conn* c, uint8_t level, bool initiator);
 void bt_conn_security_changed(struct bt_conn* c, int status);   /* -> L2CAP/RFCOMM waiters, mgmt pair */
+/* The level the link has now (an authenticated link that is not encrypted has none), and whether that is enough. */
+static inline uint8_t bt_conn_level(const struct bt_conn* c) { return c && c->encrypted && c->sec_level > SEC_LOW ? c->sec_level : SEC_LOW; }
+static inline bool bt_conn_secure(const struct bt_conn* c, uint8_t level) { return level <= SEC_LOW || (c && c->encrypted && c->sec_level >= level); }
 const char* bt_conn_text(const struct bt_conn* c);
 
 /* ---------- mgmt (bt_mgmt.c) ---------- */

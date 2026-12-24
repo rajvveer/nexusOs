@@ -3,8 +3,12 @@
  * UIH with FCS (CRC-8 over address + control [+ length]), PN (credit-based flow control negotiated, MTU), MSC, RPN,
  * RLS, TEST, FCON/FCOFF, NSC for unknown commands. DLCI = server channel << 1 | (session initiator ? 0 : 1).
  * Credit-based flow control (7 initial credits, returned as the reader consumes data). A DLC needs its socket's
- * security level on the ACL link before SABM (outgoing) or UA (incoming). Bad FCS, unknown DLCIs, frames beyond the
- * MTU and malformed control messages are dropped or answered with DM/NSC; 20 s timeouts for SABM/DISC/PN. */
+ * security level on the ACL link before SABM (outgoing) or UA (incoming), and keeps it: without it nothing is sent, data
+ * in clear ends the DLC, and so does a level that does not come back (MEDIUM 5 s, HIGH at once).
+ * What a peer can make us keep is bounded: one accepted session per link (30 s without a DLC end it), a DLC only for a
+ * server channel somebody listens on with room in its backlog, 128 KiB of unread data per socket in full pages. A DLC
+ * gets its socket exactly once: a repeated SABM is ignored (Linux). Bad FCS, unknown DLCIs, frames beyond the MTU and
+ * malformed control messages are dropped or answered with DM/NSC; 20 s timeouts for SABM/DISC/PN. */
 #include "bt.h"
 #include "../../kernel/string.h"
 
@@ -14,9 +18,10 @@
 struct rc_session;
 struct rc_dlc {
     struct rc_dlc* next; struct rc_session* session; uint8_t dlci, state; bool initiator, cfc, msc_sent;
-    uint16_t mtu; unsigned tx_credits, rx_credits; uint64_t deadline; struct rcsock* sock; uint8_t sec_level; bool security_wait;
+    uint16_t mtu; unsigned tx_credits, rx_credits; uint64_t deadline; struct rcsock* sock; uint8_t sec_level;
+    bool raising;                    /* connected, and its program asked for a higher level: sending waits for it */
 };
-enum { D_PN = 1, D_SABM, D_CONNECTED, D_DISC, D_SECURITY };
+enum { D_PN = 1, D_SABM, D_CONNECTED, D_DISC, D_SECURITY };   /* 0: not started (ours, waiting for the session) or a peer's PN before its SABM */
 struct rc_session {
     struct rc_session* next; struct l2cap_chan* chan; bool initiator, open, closing; uint8_t peer[6]; int dev_index; uint32_t dev_gen;
     struct rc_dlc* dlcs; uint64_t deadline, idle_deadline; uint16_t mtu;
@@ -53,7 +58,7 @@ static void send_mcc(struct rc_session* s, uint8_t type, bool command, const uin
 }
 static void send_pn(struct rc_session* s, struct rc_dlc* d, bool command) {
     uint8_t v[8] = {d->dlci, (uint8_t)(command ? 0xF0 : (d->cfc ? 0xE0 : 0x00)), 0, 0, 0, 0, 0, (uint8_t)(d->cfc || command ? 7 : 0)};
-    bt_put16(v + 4, d->mtu); if (d->cfc || command) d->rx_credits = 7;
+    bt_put16(v + 4, d->mtu); if (command) d->rx_credits = 7;
     send_mcc(s, 0x20, command, v, 8);
 }
 static void send_msc(struct rc_session* s, struct rc_dlc* d, bool command, uint8_t signals) { uint8_t v[2] = {(uint8_t)(d->dlci << 2 | 2 | 1), signals}; send_mcc(s, 0x38, command, v, 2); if (command) d->msc_sent = true; }
@@ -82,6 +87,13 @@ static void dlc_free(struct rc_dlc* d, int error) {
     if (k) { k->dlc = NULL; k->eof = true; if (error && (!k->connected_once || error != E_CONNRESET)) k->error = error; if (!k->connected_once && !error) k->error = E_CONNREFUSED; sock_wake(k); }
     bt_free(d, sizeof(*d));
     if (!s->dlcs && !s->closing) s->idle_deadline = bt_now() + 2000000000ULL;   /* the last DLC: the session goes after 2 s */
+}
+/* The link has the level the DLC asks for: checked for every frame, not only when the DLC starts. */
+static bool dlc_secure(const struct rc_dlc* d) { return d->sec_level < SEC_MEDIUM || (d->session->chan && bt_conn_secure(l2cap_chan_conn(d->session->chan), d->sec_level)); }
+static void dlc_abort(struct rc_dlc* d, int error) {                       /* a connected DLC ends from our side: its program learns why now, the peer gets DISC */
+    struct rcsock* k = d->sock;
+    if (k) { k->dlc = NULL; d->sock = NULL; k->eof = true; k->error = error; sock_wake(k); }
+    d->state = D_DISC; d->deadline = bt_now() + 2000000000ULL; send_frame(d->session, d->dlci, 0x53, true, NULL, 0, -1);
 }
 static void dlc_connected(struct rc_dlc* d) {
     d->state = D_CONNECTED; d->deadline = 0;
@@ -117,25 +129,32 @@ static void dlc_start(struct rc_dlc* d) {                                  /* in
 static void dlc_sabm(struct rc_dlc* d) {
     struct rc_session* s = d->session; struct bt_conn* c = l2cap_chan_conn(s->chan);
     if (!c) return;
-    if (!bt_conn_security(c, d->sec_level, true)) { d->state = D_SECURITY; d->security_wait = true; d->deadline = bt_now() + 40000000000ULL; return; }
+    if (!bt_conn_security(c, d->sec_level, true)) { d->state = D_SECURITY; d->deadline = bt_now() + 40000000000ULL; return; }
     d->state = D_SABM; d->deadline = bt_now() + 20000000000ULL; send_frame(s, d->dlci, 0x3F, true, NULL, 0, -1);   /* SABM + P */
 }
+static void session_opened(struct rc_session* s) {                        /* the multiplexer runs: our own DLCs that waited for it start */
+    s->open = true; s->deadline = 0;
+    for (struct rc_dlc* x = s->dlcs; x; x = x->next) if (x->initiator && !x->state) dlc_start(x);
+}
+/* Who takes a DLC the peer asks for: a listener on its server channel with room, on the peer's side of the session. */
+static struct rcsock* incoming_listener(struct rc_session* s, uint8_t dlci, struct bt_dev** dev) {
+    *dev = bt_dev_get(s->dev_index, s->dev_gen);
+    if (!*dev || !s->open || (dlci & 1) != (s->initiator ? 1 : 0)) return NULL;
+    struct rcsock* k = listener_for((uint8_t)(dlci >> 1), (*dev)->bdaddr);
+    return k && k->accept_count < k->backlog ? k : NULL;
+}
+static void refuse_dlc(struct rc_session* s, uint8_t dlci) { send_frame(s, dlci, 0x1F, false, NULL, 0, -1); }   /* DM + F */
 static void incoming_sabm(struct rc_session* s, uint8_t dlci) {
-    if (dlci == 0) { s->open = true; send_frame(s, 0, 0x73, false, NULL, 0, -1); return; }   /* UA + F */
+    if (dlci == 0) { send_frame(s, 0, 0x73, false, NULL, 0, -1); if (!s->initiator && !s->open) session_opened(s); return; }   /* UA + F; our own SABM is answered by a UA */
     struct rc_dlc* d = dlc_find(s, dlci);
-    struct bt_dev* dev = bt_dev_get(s->dev_index, s->dev_gen);
-    struct rcsock* listener = dev ? listener_for((uint8_t)(dlci >> 1), dev->bdaddr) : NULL;
-    if ((d && d->state == D_CONNECTED) || !listener || listener->accept_count >= listener->backlog || (dlci & 1) != (s->initiator ? 1 : 0) || !s->open) {
-        if (d && d->state != D_CONNECTED) dlc_free(d, E_CONNREFUSED);
-        send_frame(s, dlci, 0x1F, false, NULL, 0, -1); return;               /* DM + F */
-    }
-    if (!d && !(d = dlc_new(s, dlci, false))) { send_frame(s, dlci, 0x1F, false, NULL, 0, -1); return; }
-    struct rcsock* k = sock_alloc(); if (!k) { dlc_free(d, E_NOMEM); send_frame(s, dlci, 0x1F, false, NULL, 0, -1); return; }
+    if (d && d->state) return;                                             /* known already (connected, waiting for security, closing): repeated, ignored as Linux does */
+    struct bt_dev* dev; struct rcsock* listener = incoming_listener(s, dlci, &dev); struct bt_conn* c = l2cap_chan_conn(s->chan);
+    struct rcsock* k = listener && c && (d || (d = dlc_new(s, dlci, false))) ? sock_alloc() : NULL;
+    if (!k) { if (d && !d->initiator) dlc_free(d, E_CONNREFUSED); refuse_dlc(s, dlci); return; }
     k->parent = listener; k->bound = true; memcpy(k->src, dev->bdaddr, 6); k->channel = listener->channel; memcpy(k->dst, s->peer, 6); k->dchannel = (uint8_t)(dlci >> 1);
     k->sec_level = listener->sec_level; k->dlc = d; d->sock = k; d->sec_level = listener->sec_level;
     struct rcsock** tail = &listener->accept_head; while (*tail) tail = &(*tail)->accept_next; *tail = k; listener->accept_count++;
-    struct bt_conn* c = l2cap_chan_conn(s->chan);
-    if (c && !bt_conn_security(c, d->sec_level, false)) { d->state = D_SECURITY; d->security_wait = true; d->deadline = bt_now() + 40000000000ULL; return; }
+    if (!bt_conn_security(c, d->sec_level, false)) { d->state = D_SECURITY; d->deadline = bt_now() + 40000000000ULL; return; }
     send_frame(s, dlci, 0x73, false, NULL, 0, -1); dlc_connected(d);
 }
 static void mcc(struct rc_session* s, const uint8_t* data, unsigned length) {
@@ -152,10 +171,17 @@ static void mcc(struct rc_session* s, const uint8_t* data, unsigned length) {
          * answers 0xF0 with 255 credits) */
         bool cfc = v[1] == 0xF0 || v[1] == 0xE0;
         if (command) {
-            if (!d) { if (!(d = dlc_new(s, dlci, false))) return; d->state = 0; }
-            if (d->state != D_CONNECTED) { d->cfc = cfc; d->tx_credits = cfc ? v[7] : 0; }
-            if (mtu < d->mtu && mtu >= 23) d->mtu = mtu; else if (mtu < 23) d->mtu = 23;
-            send_pn(s, d, false); d->deadline = bt_now() + 20000000000ULL; return;
+            struct bt_dev* dev;
+            if (!d) {                                                      /* its SABM follows within 20 s; nothing is kept for a channel nobody serves */
+                if (!incoming_listener(s, dlci, &dev) || !(d = dlc_new(s, dlci, false))) { refuse_dlc(s, dlci); return; }
+                d->deadline = bt_now() + 20000000000ULL;
+            }
+            if (!d->state && !d->initiator) {                              /* negotiated before the DLC starts; later a repeat of the answer */
+                d->cfc = cfc; d->tx_credits = cfc ? v[7] : 0;
+                if (mtu < 23) d->mtu = 23; else if (mtu < d->mtu) d->mtu = mtu;
+                d->rx_credits = cfc ? 7 : 0;
+            }
+            send_pn(s, d, false); return;
         }
         if (!d || d->state != D_PN) return;
         d->cfc = cfc; d->tx_credits = cfc ? v[7] : 0;
@@ -183,8 +209,7 @@ static void mcc(struct rc_session* s, const uint8_t* data, unsigned length) {
 static void deliver(struct rc_dlc* d, const uint8_t* data, unsigned length) {
     struct rcsock* k = d->sock; if (!k || k->shut_rd || !length) return;
     if (k->rx.bytes + length > RX_LIMIT) return;
-    struct bt_pkt* p = bt_pkt_new(length); if (!p) return;
-    memcpy(p->data, data, length); bt_queue_put(&k->rx, p); bt_wake(k);
+    if (bt_queue_append(&k->rx, data, length)) bt_wake(k);
 }
 static void give_credits(struct rc_dlc* d) {
     if (!d->cfc || d->state != D_CONNECTED || !d->sock) return;
@@ -206,7 +231,7 @@ static void l2_recv(void* owner, const uint8_t* f, unsigned length) {
     switch (type) {
     case 0x2F: incoming_sabm(s, dlci); return;                             /* SABM */
     case 0x63:                                                             /* UA */
-        if (!dlci) { if (!s->open) { s->open = true; s->deadline = 0; for (struct rc_dlc* x = s->dlcs; x; x = x->next) if (!x->state) dlc_start(x); } else if (s->closing) {} return; }
+        if (!dlci) { if (s->initiator && !s->open) session_opened(s); return; }   /* the answer to our SABM; an accepted session is opened by the peer's */
         if (!d) return;
         if (d->state == D_SABM) { dlc_connected(d); return; }
         if (d->state == D_DISC) { dlc_free(d, 0); return; }
@@ -223,6 +248,7 @@ static void l2_recv(void* owner, const uint8_t* f, unsigned length) {
     case 0xEF:                                                             /* UIH */
         if (!dlci) { mcc(s, data, n); return; }
         if (!d || d->state != D_CONNECTED) { if (!d) send_frame(s, dlci, 0x1F, false, NULL, 0, -1); return; }
+        if (!d->raising && !dlc_secure(d)) { dlc_abort(d, E_ACCES); return; }   /* the encryption went away: data in clear is not this DLC's */
         if (credits) d->tx_credits = d->tx_credits + credits > 255 ? 255 : d->tx_credits + credits;
         if (d->sock) bt_wake(d->sock);
         if (!n) return;
@@ -243,26 +269,44 @@ static void l2_state(void* owner, int state, int error) {
 }
 static void* session_accept(struct l2cap_chan* ch) {
     struct bt_conn* c = l2cap_chan_conn(ch); if (!c) return NULL;
+    for (struct rc_session* o = sessions; o; o = o->next) if (!o->initiator && !o->closing && l2cap_chan_conn(o->chan) == c) return NULL;   /* one per link: "no resources" */
     struct rc_session* s = bt_zalloc(sizeof(*s)); if (!s) return NULL;
     s->chan = ch; s->initiator = false; memcpy(s->peer, c->peer, 6); s->dev_index = c->dev->index; s->dev_gen = c->dev->generation; s->mtu = DEFAULT_MTU;
+    s->idle_deadline = bt_now() + 30000000000ULL;                          /* no DLC by then: the channel does not hold the link for ever */
     s->next = sessions; sessions = s; l2cap_kernel_attach(ch, s); return s;
 }
 void rfcomm_init(void) {
     for (unsigned i = 0; i < 256; i++) { uint8_t r = (uint8_t)i; for (unsigned b = 0; b < 8; b++) r = (r & 1) ? (uint8_t)((r >> 1) ^ 0xE0) : (uint8_t)(r >> 1); crc_table[i] = r; }
     l2cap_kernel_listen(RFCOMM_PSM, &session_ops, session_accept);
 }
-/* security changes reach DLCs waiting for them (called from the poll and after sends) */
+/* Security changes reach the DLCs (called from the poll and while a caller waits): one that waited goes on, a connected one
+ * whose link lost the level gets it back in time (the switch of an old device: MEDIUM, 5 s) or ends. */
 static void security_check(void) {
     for (struct rc_session* s = sessions; s; s = s->next) for (struct rc_dlc *d = s->dlcs, *next; d; d = next) {
         next = d->next;
-        if (d->state != D_SECURITY) continue;
+        if (d->state != D_SECURITY && d->state != D_CONNECTED) continue;
         struct bt_conn* c = l2cap_chan_conn(s->chan); if (!c) continue;
-        if (c->encrypted && c->sec_level >= d->sec_level) { d->security_wait = false; if (d->initiator) dlc_sabm(d); else { send_frame(s, d->dlci, 0x73, false, NULL, 0, -1); dlc_connected(d); } }
-        else if (!c->auth_pending && !c->enc_pending && !c->smp && c->sec_level < d->sec_level && d->deadline && d->deadline - bt_now() < 38000000000ULL) {
+        bool secure = dlc_secure(d), idle = !c->auth_pending && !c->enc_pending && !c->smp;
+        if (d->state == D_CONNECTED) {
+            if (secure) { if (d->deadline || d->raising) { d->deadline = 0; d->raising = false; sock_wake(d->sock); } continue; }
+            if (!d->raising && !d->deadline) { d->deadline = bt_now() + 5000000000ULL; if (d->sec_level >= SEC_HIGH) dlc_abort(d, E_ACCES); }
+            else if (d->raising && idle && d->deadline - bt_now() < 38000000000ULL) dlc_abort(d, E_ACCES);   /* the attempt failed */
+            continue;
+        }
+        if (secure) { if (d->initiator) dlc_sabm(d); else { send_frame(s, d->dlci, 0x73, false, NULL, 0, -1); dlc_connected(d); } }
+        else if (idle && d->deadline && d->deadline - bt_now() < 38000000000ULL) {
             if (!d->initiator) send_frame(s, d->dlci, 0x1F, false, NULL, 0, -1);
             dlc_free(d, E_ACCES); next = s->dlcs;
         }
     }
+}
+/* BT_SECURITY / RFCOMM_LM on a connected socket: sending waits until the link has the level; without it the DLC ends. */
+static void raise_level(struct rcsock* k) {
+    struct rc_dlc* d = k->dlc; if (!d) return;
+    d->sec_level = k->sec_level;
+    if (d->state != D_CONNECTED || dlc_secure(d)) return;
+    struct bt_conn* c = d->session->chan ? l2cap_chan_conn(d->session->chan) : NULL; if (!c) return;
+    d->raising = true; d->deadline = bt_now() + 40000000000ULL; bt_conn_security(c, d->sec_level, true);
 }
 void rfcomm_poll(uint64_t now) {
     security_check();
@@ -274,7 +318,8 @@ void rfcomm_poll(uint64_t now) {
             nd = d->next;
             if (!d->deadline || now < d->deadline) continue;
             d->deadline = 0;
-            if (d->state != D_CONNECTED) { if (d->state == D_SECURITY && !d->initiator) send_frame(s, d->dlci, 0x1F, false, NULL, 0, -1); dlc_free(d, d->state == D_DISC ? 0 : E_TIMEDOUT); nd = s->dlcs; }
+            if (d->state == D_CONNECTED) { if (!dlc_secure(d)) dlc_abort(d, E_ACCES); }
+            else { if (d->state == D_SECURITY && !d->initiator) send_frame(s, d->dlci, 0x1F, false, NULL, 0, -1); dlc_free(d, d->state == D_DISC ? 0 : E_TIMEDOUT); nd = s->dlcs; }
         }
     }
 }
@@ -283,7 +328,7 @@ uint64_t rfcomm_next_event(uint64_t now) {
     for (struct rc_session* s = sessions; s; s = s->next) {
         if (s->deadline && s->deadline < next) next = s->deadline;
         if (s->idle_deadline && s->idle_deadline < next) next = s->idle_deadline;
-        for (struct rc_dlc* d = s->dlcs; d; d = d->next) { if (d->deadline && d->deadline < next) next = d->deadline; waiting |= d->state == D_SECURITY; }
+        for (struct rc_dlc* d = s->dlcs; d; d = d->next) { if (d->deadline && d->deadline < next) next = d->deadline; waiting |= d->state == D_SECURITY || (d->state == D_CONNECTED && (d->raising || !dlc_secure(d))); }
     }
     if (waiting && now + 50000000ULL < next) next = now + 50000000ULL;      /* security outcome polled */
     return next;
@@ -302,7 +347,7 @@ static uint32_t sock_ready(void* object) {
     struct rcsock* k = object; uint32_t mask = 0;
     if (k->listening) { for (struct rcsock* c = k->accept_head; c; c = c->accept_next) if (!c->dlc || c->dlc->state == D_CONNECTED) mask |= 1U | 64U; return mask; }
     if (k->rx.count) mask |= 1U | 64U;
-    if (k->dlc && k->dlc->state == D_CONNECTED && (!k->dlc->cfc || k->dlc->tx_credits)) mask |= 4U | 256U;
+    if (k->dlc && k->dlc->state == D_CONNECTED && (!k->dlc->cfc || k->dlc->tx_credits) && dlc_secure(k->dlc)) mask |= 4U | 256U;
     if (!k->dlc && (k->connected_once || k->error)) mask |= 1U | 4U | 16U | 8192U | (k->error && k->error != E_CONNRESET ? 8U : 0);   /* POLLOUT too, as Linux */
     return mask;
 }
@@ -372,18 +417,13 @@ static int64_t sock_send(struct rcsock* k, const uint8_t* data, unsigned length,
     while (at < length) {
         struct rc_dlc* d = k->dlc;
         if (k->shut_wr) return at ? (int64_t)at : E_PIPE;
-        if (!d) return at ? (int64_t)at : (k->connected_once ? E_PIPE : E_NOTCONN);
-        if (d->state != D_CONNECTED || (d->cfc && !d->tx_credits)) {
+        if (!d) { if (at) return at; if (k->error == E_ACCES) { k->error = 0; return E_ACCES; } return k->connected_once ? E_PIPE : E_NOTCONN; }
+        /* Security can change while a sender sleeps waiting for credits: the live link is looked at before each frame;
+         * without the level the sender waits until it is back or the DLC ends (security_check, the poll). */
+        if (d->state != D_CONNECTED || (d->cfc && !d->tx_credits) || !dlc_secure(d)) {
             if (flags & 0x800) return at ? (int64_t)at : E_AGAIN;
             int e = task_wait_until(k, bt_now() + 100000000ULL); if (e == E_INTR) return at ? (int64_t)at : e;
             continue;
-        }
-        /* Security can change while a sender sleeps waiting for credits.
-         * Recheck the live ACL before each secured data frame. */
-        if (d->sec_level >= SEC_MEDIUM) {
-            struct bt_conn* c = d->session->chan ? l2cap_chan_conn(d->session->chan) : NULL;
-            if (!c || !c->encrypted || !c->authenticated || c->sec_level < d->sec_level)
-                return at ? (int64_t)at : E_ACCES;
         }
         unsigned n = length - at < d->mtu ? length - at : d->mtu;
         int give = -1;
@@ -501,8 +541,8 @@ int64_t rfcomm_call(struct registers* r, struct open_file* f) {
         bt_wake(k); break;
     case 54: {
         uint32_t v = 0;
-        if (r->rsi == 18 && r->rdx == 3) { if (bt_set_int_option(r->r10, r->r8, &v)) { result = E_FAULT; break; } k->sec_level = lm_level(v); if (k->dlc) k->dlc->sec_level = k->sec_level; break; }   /* RFCOMM_LM */
-        if (r->rsi == 274 && r->rdx == 4) { uint8_t o[2] = {0}; if (r->r8 < 1 || bt_from_user(o, r->r10, r->r8 < 2 ? r->r8 : 2)) { result = E_INVAL; break; } if (o[0] > SEC_FIPS) { result = E_INVAL; break; } k->sec_level = o[0] < SEC_LOW ? SEC_LOW : o[0]; if (k->dlc) k->dlc->sec_level = k->sec_level; break; }
+        if (r->rsi == 18 && r->rdx == 3) { if (bt_set_int_option(r->r10, r->r8, &v)) { result = E_FAULT; break; } k->sec_level = lm_level(v); raise_level(k); break; }   /* RFCOMM_LM */
+        if (r->rsi == 274 && r->rdx == 4) { uint8_t o[2] = {0}; if (r->r8 < 1 || bt_from_user(o, r->r10, r->r8 < 2 ? r->r8 : 2)) { result = E_INVAL; break; } if (o[0] > SEC_FIPS) { result = E_INVAL; break; } k->sec_level = o[0] < SEC_LOW ? SEC_LOW : o[0]; raise_level(k); break; }
         if (r->rsi == 274 && r->rdx == 7) { if (bt_set_int_option(r->r10, r->r8, &v)) { result = E_FAULT; break; } k->defer = v != 0; break; }
         if (r->rsi == 1) break;                                            /* SOL_SOCKET options: accepted */
         result = E_NOPROTOOPT; break;
@@ -515,7 +555,10 @@ int64_t rfcomm_call(struct registers* r, struct open_file* f) {
             if (!c || k->dlc->state != D_CONNECTED) { result = E_NOTCONN; break; }
             uint8_t o[6] = {0}; bt_put16(o, c->handle); memcpy(o + 2, c->dev_class, 3); result = bt_get_bytes_option(r->r10, r->r8, o, 6); break;
         }
-        if (r->rsi == 274 && r->rdx == 4) { uint8_t o[2] = {k->sec_level, 16}; result = bt_get_bytes_option(r->r10, r->r8, o, 2); break; }
+        if (r->rsi == 274 && r->rdx == 4) {                                /* BT_SECURITY: what the link has when connected, else what was asked for */
+            struct bt_conn* c = k->dlc && k->dlc->state == D_CONNECTED && k->dlc->session->chan ? l2cap_chan_conn(k->dlc->session->chan) : NULL;
+            uint8_t o[2] = {c ? bt_conn_level(c) : k->sec_level, c && c->encrypted ? c->enc_key_size : 0}; result = bt_get_bytes_option(r->r10, r->r8, o, 2); break;
+        }
         if (r->rsi == 274 && r->rdx == 7) { result = bt_get_int_option(r->r10, r->r8, k->defer); break; }
         result = E_NOPROTOOPT; break;
     }

@@ -46,6 +46,14 @@ struct bt_pkt* bt_queue_take(struct bt_queue* q) {
     q->head = p->next; if (!q->head) q->tail = NULL; q->count--; q->bytes -= p->len; p->next = NULL; return p;
 }
 void bt_queue_purge(struct bt_queue* q) { struct bt_pkt* p; while ((p = bt_queue_take(q))) bt_pkt_free(p); }
+bool bt_queue_append(struct bt_queue* q, const uint8_t* data, unsigned n) {
+    struct bt_pkt* p = q->tail; const unsigned page = 4096U - (unsigned)sizeof(struct bt_pkt);
+    if (!p || p->alloc - sizeof(*p) - p->len < n) {
+        if (!(p = bt_pkt_new(n > page ? n : page))) return false;
+        p->len = 0; bt_queue_put(q, p);
+    }
+    memcpy(p->data + p->len, data, n); p->len += n; q->bytes += n; return true;
+}
 
 /* ---------- the worker: mgmt commands off the writer's context ---------- */
 #define WORKER_STACK (32U * 1024U)
