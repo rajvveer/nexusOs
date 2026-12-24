@@ -67,7 +67,7 @@ APPS = {
     'vlc': app('media', 'Media', 'VLC', 'vlc ffmpeg', 4, audio=True),
     'audacity': app('media', 'Media', 'Audacity', 'audacity', 5, outputs={'audacity.wav': 'wav'}, audio=True),
     'obs': app('media', 'Media', 'OBS Studio (PipeWire screen capture)', 'obs-studio pipewire wireplumber xdg-desktop-portal ffmpeg', 5,
-               keys=[('key', 'ret')], outputs={'obs.mkv': ''}),
+               keys=[('key', 'tab'), ('sleep', .3), ('key', 'ret')], outputs={'obs.mkv': ''}),   # from Cancel to Share
     'supertuxkart': app('media', 'Games', 'SuperTuxKart', 'supertuxkart', 10),
     'openttd': app('media', 'Games', 'OpenTTD (SDL2)', 'openttd openttd-opengfx', 6),
     'gcc': app('dev', 'Development', 'gcc + make (SQLite from source)', 'build-essential', artifacts=['sqlite.tar.gz']),

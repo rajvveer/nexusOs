@@ -8,7 +8,8 @@
  *   AURORA_DIALOG_PATTERNS glob patterns of files to list, ';'-separated (folders are always listed)
  * Keyboard: Up/Down select, Enter opens a folder or chooses, Backspace goes up (or edits the name when saving), Space
  * marks files (open-multiple; also Ctrl or Shift and a click), Tab moves between the name field and the list / between
- * the buttons, typing searches in the list, Esc cancels.
+ * the buttons, typing searches in the list, Esc cancels. A program can open these while the user types in another window:
+ * no answer counts before the window has had the keyboard for a moment (app_calm).
  * Exit status 0 with a result, 1 cancelled, 2 bad parameters. Lines "[64] AURORA DIALOG ..." go to stdout for tests. */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -110,7 +111,7 @@ static void made(const char* text) {
     if (mkdir(full, 0755)) { ui_toastf("The folder could not be created: %s", strerror(errno)); return; } if (mode == FOLDER) { load(); for (size_t i = 0; i < count; i++) if (!strcmp(entries[i].name, text)) pick(i); } else go(full);
 }
 static bool chooser_key(uint32_t sym, unsigned mods, const char* utf8) {
-    bool enter_key = sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter;
+    bool enter_key = sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter; if (enter_key && !app_calm(false)) return true;
     if (sym == XKB_KEY_Escape) { if (search_focus) { ui_edit_set(&search, ""); search_focus = false; load(); } else finish(NULL, 1); return true; }
     if (sym == XKB_KEY_Tab && mode == SAVE) { name_focus = !name_focus; search_focus = false; return true; }
     if (search_focus) { if (enter_key || sym == XKB_KEY_Down) { search_focus = false; if (enter_key && count) enter(); return true; } char before[1024]; strcpy(before, search.text); if (ui_edit_key(&search, sym, mods, utf8)) { if (strcmp(before, search.text)) load(); return true; } }
@@ -125,6 +126,7 @@ static bool chooser_key(uint32_t sym, unsigned mods, const char* utf8) {
 static void crumb_path(int back, char* out) { snprintf(out, PATH_MAX, "%s", folder); while (back-- > 0) { char* s = strrchr(out, '/'); if (!s || s == out) { strcpy(out, "/"); return; } *s = 0; } }
 static void chooser_click(int id, int x, int y) {
     (void)id; int hit = ui_at(x, y), i = UI_INDEX(hit); char path[PATH_MAX];
+    if (!app_calm(false) && (UI_KIND(hit) == ACCEPT || (UI_KIND(hit) == ROW && app_clicks() == 2))) return;
     switch (UI_KIND(hit)) {
     case SIDE: if (i >= FILE_SIDE_EJECT) { char at[PATH_MAX]; const struct place_drive* d = places_drive(i - FILE_SIDE_EJECT); snprintf(at, sizeof(at), "%s", d ? d->point : "-"); size_t n = strlen(at); if (!strncmp(folder, at, n) && (!folder[n] || folder[n] == '/')) go(file_home()); places_eject(i - FILE_SIDE_EJECT); } else if (file_side_path(i, path, sizeof(path))) go(path); break;
     case UP: up(); break; case CRUMB: crumb_path(i, path); go(path); break; case SEARCH: search_focus = true; name_focus = false; ui_edit_click(&search, hit, x); break;
@@ -167,15 +169,17 @@ static bool cancelled(void) { finish(NULL, 1); return true; }
 /* ---- prompt ---- */
 static void answer(bool allow) { finish(allow ? "allow\n" : "deny\n", allow ? 0 : 1); }
 static bool prompt_key(uint32_t sym, unsigned mods, const char* utf8) {
-    (void)mods; (void)utf8; if (sym == XKB_KEY_Escape) answer(false);
+    (void)mods; (void)utf8; if (!app_calm(true)) return true;
+    if (sym == XKB_KEY_Escape) answer(false);
     if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab || sym == XKB_KEY_Left || sym == XKB_KEY_Right) deny_focus = !deny_focus; else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) answer(!deny_focus);
     return true;
 }
-static void prompt_click(int id, int x, int y) { (void)id; int hit = ui_at(x, y); if (UI_KIND(hit) == CANCEL) answer(false); if (UI_KIND(hit) == ACCEPT) answer(true); }
+static bool prompt_tick(void) { static bool shown; bool calm = app_calm(false); if (calm == shown) return false; shown = calm; return true; }   /* the buttons go on */
+static void prompt_click(int id, int x, int y) { (void)id; int hit = ui_at(x, y); if (!app_calm(true)) return; if (UI_KIND(hit) == CANCEL) answer(false); if (UI_KIND(hit) == ACCEPT) answer(true); }
 static void prompt_draw(int id, int a, int b, int c, int d) {
     (void)a; (void)b; (void)c; (void)d; int w, h; window_content_px(id, NULL, NULL, &w, &h); ui_box(28, 54, 52, 52, 14, ui_mix_colors(UI_BG, ui_accent, 60)); ui_glyph(G_SHIELD, 40, 66, 28, ui_shade(ui_accent, 25)); ui_txt_fit(98, 66, w - 122, title, 17, 1, UI_TEXT);
     int y = 84; char copy[sizeof(body)]; snprintf(copy, sizeof(copy), "%s", body); for (char* save = NULL, *line = strtok_r(copy, "\n", &save); line && y < h - 90; line = strtok_r(NULL, "\n", &save)) y = ui_para(98, y, w - 122, line, 14, 21, UI_SUB, (h - 84 - y) / 21) + 4;
-    const char* yes = accept_label[0] ? accept_label : "Allow"; int yw = ui_button_w(yes, 0); if (yw < 104) yw = 104; ui_button(UI_ID(ACCEPT, 0), w - 24 - yw, h - 56, yw, 34, yes, 0, deny_focus ? 0 : UI_PRIMARY); ui_button(UI_ID(CANCEL, 0), w - 36 - yw - 104, h - 56, 104, 34, "Deny", 0, deny_focus ? UI_PRIMARY : 0);
+    const char* yes = accept_label[0] ? accept_label : "Allow"; int yw = ui_button_w(yes, 0); if (yw < 104) yw = 104; int wait = app_calm(false) ? 0 : UI_OFF; ui_button(UI_ID(ACCEPT, 0), w - 24 - yw, h - 56, yw, 34, yes, 0, wait | (deny_focus ? 0 : UI_PRIMARY)); ui_button(UI_ID(CANCEL, 0), w - 36 - yw - 104, h - 56, 104, 34, "Deny", 0, wait | (deny_focus ? UI_PRIMARY : 0));
 }
 static bool denied(void) { answer(false); return true; }
 static void copy_env(char* out, size_t size, const char* key, const char* fallback) {
@@ -189,7 +193,7 @@ int aurora_dialog_open(const char* kind) {
     copy_env(title, sizeof(title), "AURORA_DIALOG_TITLE", !strcmp(kind, "prompt") ? "Permission" : "Choose a File");
     copy_env(accept_label, sizeof(accept_label), "AURORA_DIALOG_ACCEPT", "");
     if (!strcmp(kind, "prompt")) {
-        static const struct app_hooks hooks = {.key = prompt_key, .close = denied}; copy_env(body, sizeof(body), "AURORA_DIALOG_BODY", "Allow this?");
+        static const struct app_hooks hooks = {.key = prompt_key, .close = denied, .tick = prompt_tick, .tick_ms = 100}; copy_env(body, sizeof(body), "AURORA_DIALOG_BODY", "Allow this?");
         printf("[64] AURORA DIALOG PROMPT title=%s\n", title); fflush(stdout);
         int id = window_create(title, 0, 0, 60, 14, prompt_draw, NULL); app_size(500, 240, 380, 200); app_unified(44); app_hooks(&hooks); window_set_on_click(id, prompt_click); return id;
     }

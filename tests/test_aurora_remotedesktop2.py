@@ -82,7 +82,7 @@ try:
     # ---- notify
     p1, mark = after(vm, r'AURORA SHARE PICKER items=(\d+) [^\n]*remote=1', mark, 120); time.sleep(1.5)
     if p1: vm.shot('picker-notify')
-    vm.tap('ret')
+    vm.tap('tab'); time.sleep(.3); vm.tap('ret')   # from Cancel to Allow
     started, mark = after(vm, r'ET NOTIFY STARTED ok=(\d) devices=(\d+) streams=(\d+) node=(\d+)', mark, 60)
     check('RemoteDesktop with a touchscreen + a window stream: devices 7, one stream', started and started.group(1) == '1' and started.group(2) == '7' and started.group(3) == '1', started and started.group(0))
     pt, _ = after(vm, r'ET NOTIFY WINDOW POINTER ok=(\d)', mark, 20)
@@ -107,7 +107,7 @@ try:
     # ---- eis (input only)
     p2, mark = after(vm, r'AURORA SHARE PICKER items=(\d+) [^\n]*remote=1', mark, 120); time.sleep(1.5)
     if p2: vm.shot('picker-eis')
-    vm.tap('ret')
+    vm.tap('tab'); time.sleep(.3); vm.tap('ret')
     started, mark = after(vm, r'ET EIS STARTED ok=(\d) devices=(\d+) streams=(\d+)', mark, 60)
     indicator = seen(vm, r'AURORA REMOTE CONTROL on devices=(\d+)', mark - 3000 if mark > 3000 else 0, 20)
     position = seen(vm, r'AURORA REMOTE CONTROL indicator x=(\d+) cy=(\d+)', mark - 3000 if mark > 3000 else 0, 20)

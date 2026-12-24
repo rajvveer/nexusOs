@@ -186,7 +186,7 @@ try:
         except Exception as error: print('screendump failed', error)
     if not picker: shot('no-picker'); raise TimeoutError('no picker')
     time.sleep(1.5)
-    mark = len(text()); tap('ret')
+    mark = len(text()); tap('tab'); time.sleep(.3); tap('ret')   # from Cancel to Share
     chosen = wait(r'AURORA SHARE PICKER (SHARE|CANCEL) ?([^\n]*)', 30, mark)
     check('the user\'s choice is shared (%s)' % args.source, chosen.group(1) == 'SHARE' and chosen.group(2).startswith('output ' if args.source == 'screen' else 'window '), chosen.group(0))
     end = time.time() + 120
@@ -211,11 +211,11 @@ try:
         log = text()
         on = log.find('AURORA SCREEN SHARING on'); off = log.find('AURORA SCREEN SHARING off', max(on, 0))
         check('the menu-bar indicator came on while sharing and went after track.stop()', on >= 0 and off > on, (on, off))
-    # a second request, cancelled in the picker
+    # a second request, cancelled in the picker: Enter without moving to Share
     if cap:
         time.sleep(2); mark = len(text()); move_to(960, 600); click()
         try:
-            wait(r'AURORA SHARE PICKER items=', 60, mark); time.sleep(1); tap('esc')
+            wait(r'AURORA SHARE PICKER items=', 60, mark); time.sleep(1.5); tap('ret')
             wait(r'AURORA SHARE PICKER CANCEL', 30, mark)
         except TimeoutError as error: print('cancel step:', error)
         end = time.time() + 60

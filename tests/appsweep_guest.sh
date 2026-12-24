@@ -286,7 +286,7 @@ app_chromium() { newdir $S/chr
     gate browser-done 150 && b=$(wget -q -O - "$H/files/browser-result.txt") || b="no result posted"
     gui_close chromium 40
     case "$b" in ok*) verdict chromium "$b" ;; *) verdict chromium "page: $b" ;; esac; }
-# OBS Studio: a PipeWire screen capture through desk3's ScreenCast portal (its share dialog: the host presses Enter),
+# OBS Studio: a PipeWire screen capture through desk3's ScreenCast portal (its share dialog: the host presses Tab, Enter),
 # recording from the start (--startrecording) for 10 s, Alt+F4 stops it; the MKV is checked with ffprobe
 app_obs() { C=/home/nexus/.config/obs-studio; rm -rf $C /home/nexus/Videos; mkdir -p $C/basic/profiles/Sweep $C/basic/scenes /home/nexus/Videos
     printf '[General]\nFirstRun=false\nLastVersion=503447552\n[Basic]\nProfile=Sweep\nProfileDir=Sweep\nSceneCollection=Sweep\nSceneCollectionFile=Sweep\n[BasicWindow]\nWarnBeforeStoppingRecord=false\nWarnBeforeStoppingStream=false\nSysTrayEnabled=false\n' > $C/global.ini

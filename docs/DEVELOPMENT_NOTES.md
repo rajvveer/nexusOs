@@ -6102,7 +6102,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - **ScreenCast portal** (Chrome `getDisplayMedia()` works): `nexus_screencast.c` in xdg-desktop-portal-aurora
   (`org.freedesktop.impl.portal.ScreenCast` v5: CreateSession/SelectSources/Start, monitor + window sources, cursor
   hidden/embedded, session Close/Closed; libpipewire loaded at run time) shows the consent dialog `aurora-app
-  screenshare` (aurora_sharepicker.c: displays then windows, Enter/click shares, Esc cancels) and publishes each source
+  screenshare` (aurora_sharepicker.c: displays then windows; Cancel has the focus, Tab + Enter or "Share" shares, Esc
+  cancels, nothing counts in the first 700 ms with the keyboard: aurora_host.h app_calm) and publishes each source
   as a PipeWire `Video/Source` stream whose memfd buffers are the capture's wl_shm buffers (no copy), damage-driven up
   to the negotiated rate (<= 60 fps). The portal backend is now built by desktop.py (build.py's loop no longer builds
   nexus_portal). **The stack on a desktop disk**: `python -I arch/x86_64/media_install.py install DISK --groups
