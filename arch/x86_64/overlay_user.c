@@ -330,7 +330,39 @@ static void mount_api(void) {
     if (mfd >= 0) close(mfd);
     close(fs);
     CHECK(umount(P("m2")) == 0);
-    puts("[64] OVL PASS: new mount API (fsopen overlay, fsconfig lowerdir+ twice, upperdir, workdir, fsmount, move_mount)"); fflush(stdout);
+    /* open_tree(CLONE | AT_RECURSIVE) takes the mounts below along; mount_setattr(AT_RECURSIVE) reaches them, not the source */
+    enum { CLONE_TREE = 1, RECURSIVE = 0x8000 }; struct { uint64_t set, clr, propagation, userns; } ro = {1, 0, 0, 0}, rw = {0, 1, 0, 0};
+    mkdir(P("rt"), 0755); mkdir(P("rd"), 0755); CHECK(mount("tmpfs", P("rt"), "tmpfs", 0, NULL) == 0);
+    mkdir(P("rt/sub"), 0755); CHECK(mount("tmpfs", P("rt/sub"), "tmpfs", 0, NULL) == 0 && wr(P("rt/sub/f"), "deep") == 0);
+    int one = (int)syscall(SYS_open_tree, AT_FDCWD, P("rt"), CLONE_TREE | O_CLOEXEC); CHECK(one >= 0);
+    CHECK(syscall(SYS_move_mount, one, "", AT_FDCWD, P("rd"), 4) == 0 && absent(P("rd/sub/f")) && umount(P("rd")) == 0); close(one);
+    int all = (int)syscall(SYS_open_tree, AT_FDCWD, P("rt"), CLONE_TREE | RECURSIVE | O_CLOEXEC); CHECK(all >= 0);
+    CHECK(syscall(SYS_move_mount, all, "", AT_FDCWD, P("rd"), 4) == 0 && is(P("rd/sub/f"), "deep")); close(all);
+    CHECK(syscall(442, AT_FDCWD, P("rd"), 0, &ro, sizeof ro) == 0 && wr(P("rd/x"), "1") == -EROFS && wr(P("rd/sub/x"), "1") == 0);
+    CHECK(syscall(442, AT_FDCWD, P("rd"), RECURSIVE, &ro, sizeof ro) == 0 && wr(P("rd/sub/y"), "1") == -EROFS && wr(P("rt/sub/y"), "1") == 0 && wr(P("rt/y"), "1") == 0);
+    CHECK(syscall(442, AT_FDCWD, P("rd"), RECURSIVE, &rw, sizeof rw) == 0 && wr(P("rd/sub/z"), "1") == 0 && wr(P("rd/z"), "1") == 0);
+    CHECK(umount(P("rd")) == -1 && errno == EBUSY && umount2(P("rd"), MNT_DETACH) == 0 && umount(P("rt/sub")) == 0 && umount(P("rt")) == 0);
+    puts("[64] OVL PASS: new mount API (fsopen overlay, fsconfig lowerdir+ twice, upperdir, workdir, fsmount, move_mount, recursive open_tree and mount_setattr)"); fflush(stdout);
+}
+/* 8b. names made below a bind (ln, mkfifo, mknod, O_TMPFILE + linkat) land in the source directory; a read-only bind refuses them */
+static void bind_names(bool ext4) {
+    struct stat st; mkdir(P("rs"), 0755); mkdir(P("rb"), 0755); CHECK(wr(P("rs/a"), "a") == 0);
+    CHECK(mount(P("rs"), P("rb"), NULL, MS_BIND, NULL) == 0);
+    CHECK(link(P("rb/a"), P("rb/b")) == 0 && is(P("rs/b"), "a") && stat(P("rs/a"), &st) == 0 && st.st_nlink == 2);
+    CHECK(mkfifo(P("rb/fifo"), 0600) == 0 && stat(P("rs/fifo"), &st) == 0 && S_ISFIFO(st.st_mode));
+    CHECK(mknod(P("rb/null"), S_IFCHR | 0666, makedev(1, 3)) == 0 && stat(P("rs/null"), &st) == 0 && S_ISCHR(st.st_mode));
+    CHECK(link(P("rb/a"), P("rb/b")) == -1 && errno == EEXIST && mkfifo(P("rb/fifo"), 0600) == -1 && errno == EEXIST);
+    if (ext4) {
+        int fd = open(P("rb"), O_TMPFILE | O_RDWR, 0600); CHECK(fd >= 0 && write(fd, "t", 1) == 1);
+        char self[64]; snprintf(self, sizeof self, "/proc/self/fd/%d", fd);
+        CHECK(linkat(AT_FDCWD, self, AT_FDCWD, P("rb/tmp"), AT_SYMLINK_FOLLOW) == 0 && is(P("rs/tmp"), "t")); if (fd >= 0) close(fd);
+    }
+    CHECK(mount(NULL, P("rb"), NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) == 0);
+    CHECK(link(P("rb/a"), P("rb/c")) == -1 && errno == EROFS); CHECK(mkfifo(P("rb/p"), 0600) == -1 && errno == EROFS);
+    CHECK(mkdir(P("rb/d"), 0700) == -1 && errno == EROFS && wr(P("rb/a"), "x") == -EROFS && unlink(P("rb/a")) == -1 && errno == EROFS);
+    if (ext4) CHECK(open(P("rb"), O_TMPFILE | O_RDWR, 0600) == -1 && errno == EROFS);
+    CHECK(umount(P("rb")) == 0 && rmdir(P("rb")) == 0 && rm_rf(P("rs")) == 0);   /* nothing was left below the mount point */
+    puts("[64] OVL PASS: hard links, fifos, device nodes and unnamed files below a bind land in its source, EROFS on a read-only bind"); fflush(stdout);
 }
 
 /* 9. a container root: overlay of "/" (the root filesystem) + a tmpfs upper, pivot_root, exec inside */
@@ -670,7 +702,7 @@ int main(int argc, char** argv) {
     printf("[64] OVL layers on %s (%s, xattrs %s)\n", B, ext4 ? "the ext4 root" : "tmpfs", xattrs ? "yes" : "no"); fflush(stdout);
     if (ext4) { CHECK(xattrs); if (xattrs) ext4_xattrs(); }
     merged(); copy_up(); removal(); creation(); renames(); links_and_xattrs();
-    rules(); mount_api(); container(); unprivileged(); userns_caps(); runtime_plumbing();
+    rules(); mount_api(); bind_names(ext4); container(); unprivileged(); userns_caps(); runtime_plumbing();
     if (ext4) CHECK(rm_rf(B) == 0); else CHECK(umount(B) == 0);
     if (failures) { printf("[64] OVL FAILED: %d checks\n", failures); return 1; }
     puts("[64] OVL ALL PASSED: overlayfs merged view, copy-up, whiteouts, rename, links, xattrs, rules, mount API, container root, user namespaces");

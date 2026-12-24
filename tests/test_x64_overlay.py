@@ -30,6 +30,7 @@ fatput = module('fatput', ROOT / 'userland/fatput.py')
 ext4lib = module('overlay_ext4lib', ROOT / 'userland/ext4lib.py')
 EXPECT = ['[64] OVL PASS: merged view', '[64] OVL PASS: copy-up', '[64] OVL PASS: removal', '[64] OVL PASS: creation',
           '[64] OVL PASS: rename', '[64] OVL PASS: hard links', '[64] OVL PASS: rules', '[64] OVL PASS: new mount API',
+          '[64] OVL PASS: hard links, fifos, device nodes',
           '[64] OVL PASS: container root', '[64] OVL PASS: unprivileged', '[64] OVL PASS: runtime plumbing', '[64] OVL ALL PASSED', '[64] OVERLAY CAMPAIGN PASSED']
 for kind in options.disks.split(','):
     for smp in smps:

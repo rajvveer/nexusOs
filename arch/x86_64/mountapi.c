@@ -8,16 +8,19 @@
  *   fsmount(context)        a detached mount (fd "[fsmount]") with its MOUNT_ATTR_* flags; move_mount attaches it,
  *                           which is where mount.c creates the filesystem (errors of the device or the options appear
  *                           there, not at CMD_CREATE as on Linux);
- *   open_tree(path, CLONE)  a detached bind mount of path (AT_RECURSIVE as a plain bind: no submounts are copied);
+ *   open_tree(path, CLONE)  a detached bind mount of path, AT_RECURSIVE with the mounts below it (all taken when it is
+ *                           attached, not at the call);
  *   open_tree(path)         a reference to the mount at path (move_mount moves it, as MS_MOVE);
  *   fspick(path)            a context to reconfigure the mount at path (FSCONFIG_CMD_RECONFIGURE = remount with the
  *                           superblock flags and options, per-mount flags kept);
  *   mount_setattr(path)     per-mount flags (ro, nosuid, nodev, noexec, atime, nosymfollow) and propagation of an
- *                           attached mount (remount with the same flags) or of a detached one (kept until attached).
- * The filesystem types are mount.c's (vfat, exfat, iso9660, fuse, fuseblk): others are ENODEV, as mount(2) gives.
+ *                           attached mount, AT_RECURSIVE of the mounts below it too, or of a detached one (kept until
+ *                           attached).
+ * The filesystem types are mount.c's: others are ENODEV, as mount(2) gives.
  * Legacy-style parameters only: FSCONFIG_SET_BINARY/SET_PATH/SET_PATH_EMPTY/SET_FD and CMD_CREATE_EXCL are
  * EOPNOTSUPP (Linux legacy_fs_context). MOUNT_ATTR_IDMAP is EINVAL (no idmapped mounts). Reading a context fd gives its
- * last error message ("e ..."), else ENODATA. Every call needs CAP_SYS_ADMIN (EPERM). Locking: the big kernel lock. */
+ * last error message ("e ..."), else ENODATA. Every call needs CAP_SYS_ADMIN over the mount namespace's owner (EPERM).
+ * Locking: the big kernel lock. */
 #include "native.h"
 #include "uaccess.h"
 #include "mount.h"
@@ -36,6 +39,7 @@ int mount_api_move(const char* source, const char* target);
 int mount_api_remount(const char* target, uint64_t flags, char* data);
 int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capacity);
 int mount_api_propagation(const char* path, uint64_t kind, bool recursive);
+int mount_api_flags(const char* path, uint64_t set, uint64_t clear, bool recursive);
 bool mount_may_mount(void);
 void fd_object_set_path(struct open_file* f, const char* path);   /* kernel.c (cont3) */
 
@@ -64,10 +68,11 @@ void fd_object_set_path(struct open_file* f, const char* path);   /* kernel.c (c
 enum { CONTEXT, DETACHED_NEW, DETACHED_BIND, ATTACHED };
 struct mount_object {
     unsigned kind, phase;          /* CONTEXT: 0 parameters, 1 created, 2 mounted (fsmount done); reconfigure: fspick */
-    bool reconfigure;
+    bool reconfigure, recursive;   /* recursive: open_tree(CLONE | AT_RECURSIVE) */
     char type[32], source[FAT32_PATH_MAX], path[FAT32_PATH_MAX], data[512], message[128];
     uint64_t sb_set, sb_clear;     /* superblock flags from fsconfig */
     uint64_t attrs;                /* MS_* per-mount flags of a detached mount */
+    uint64_t deep_set, deep_clear; /* those of the mounts below it (mount_setattr(AT_RECURSIVE) on a recursive clone) */
     uint64_t propagation;          /* MS_SHARED/SLAVE/PRIVATE/UNBINDABLE asked for a detached mount: applied when attached (cont3) */
     struct block_partition* held;  /* the source block device, held from CMD_CREATE (Linux opens it there): a loop
                                     * device with autoclear stays bound after libmount closes its descriptor */
@@ -252,6 +257,7 @@ static int64_t open_tree_call(uint64_t directory, uint64_t address, uint64_t fla
     error = path_of(directory, address, flags & AT_EMPTY_PATH, !(flags & AT_SYMLINK_NOFOLLOW), path); if (error) return error;
     struct mount_object* o = object_new(flags & OPEN_TREE_CLONE ? DETACHED_BIND : ATTACHED); if (!o) return -12;
     if (flags & OPEN_TREE_CLONE) strcpy(o->source, path); else strcpy(o->path, path);
+    o->recursive = (flags & AT_RECURSIVE) != 0;
     return install(o, flags & OPEN_TREE_CLOEXEC, flags & OPEN_TREE_CLONE ? "anon_inode:[open_tree]" : path);
 }
 /* ---- cont3 mount objects in mount(2) BEGIN: crun mounts through fsmount and then sets propagation with
@@ -290,7 +296,8 @@ static int64_t move_mount_call(uint64_t from_dir, uint64_t from_address, uint64_
         return error;
     }
     if (o && o->kind == DETACHED_BIND) {
-        error = mount_api_bind(o->source, target, o->attrs);
+        error = mount_api_bind(o->source, target, o->attrs | (o->recursive ? MS_REC : 0));
+        if (!error && (o->deep_set | o->deep_clear)) error = mount_api_flags(target, o->deep_set, o->deep_clear, true);
         if (!error) { o->kind = ATTACHED; strcpy(o->path, target); attached(o, from_dir); }
         return error;
     }
@@ -325,16 +332,20 @@ static int64_t mount_setattr_call(uint64_t directory, uint64_t address, uint64_t
     char first = 1; if (accessible(address, 1, false)) first = (char)uget8(address);
     struct mount_object* o = (flags & AT_EMPTY_PATH) && !first ? object_at(directory) : NULL;
     if (o && o->kind == CONTEXT) return -22;
-    if (o && o->kind != ATTACHED) { o->attrs = (o->attrs & ~clear) | set; if (attr[2]) o->propagation = attr[2]; return 0; }   /* a detached mount */
+    if (o && o->kind != ATTACHED) {   /* a detached mount */
+        o->attrs = (o->attrs & ~clear) | set; if (attr[2]) o->propagation = attr[2];
+        if ((flags & AT_RECURSIVE) && o->recursive) { o->deep_set = (o->deep_set & ~clear) | set; o->deep_clear = (o->deep_clear & ~set) | clear; }
+        return 0;
+    }
     char path[FAT32_PATH_MAX]; int error;
     if (o) strcpy(path, o->path);
     else if ((error = path_of(directory, address, flags & AT_EMPTY_PATH, !(flags & AT_SYMLINK_NOFOLLOW), path))) return error;
     uint64_t current; char type[32]; int root = mount_api_root(path, &current, type, sizeof(type)); if (root < 0) return root;
     if (attr[2] && (error = mount_api_propagation(path, attr[2], (flags & AT_RECURSIVE) != 0))) return error;
     if (!set && !clear) return 0;
-    uint64_t next = ((current & ~clear) | set) & (PER_MOUNT | SB_FLAGS);
-    if (!root && (next & ~MS_RDONLY) == (current & ~MS_RDONLY & (PER_MOUNT | SB_FLAGS)) && (next & MS_RDONLY) == (current & MS_RDONLY)) return 0;
-    return mount_api_remount(path, next | MS_REMOUNT, NULL);
+    if (root) return mount_api_flags(path, set, clear, (flags & AT_RECURSIVE) != 0);
+    uint64_t next = ((current & ~clear) | set) & (PER_MOUNT | SB_FLAGS);   /* the root filesystem itself */
+    return next == (current & (PER_MOUNT | SB_FLAGS)) ? 0 : mount_api_remount(path, next | MS_REMOUNT, NULL);
 }
 
 /* 428 open_tree, 429 move_mount, 430 fsopen, 431 fsconfig, 432 fsmount, 433 fspick, 442 mount_setattr */

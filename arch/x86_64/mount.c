@@ -1926,6 +1926,20 @@ int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capac
 }
 /* mount_setattr's propagation (MS_SHARED/SLAVE/PRIVATE/UNBINDABLE, AT_RECURSIVE: the whole subtree), as mount(2) */
 int mount_api_propagation(const char* path, uint64_t kind, bool recursive) { return propagation(path, kind | (recursive ? MS_REC : 0)); }
+/* mount_setattr's per-mount flags for the mount at path, recursive: and for all below it, or for none (Linux) */
+int mount_api_flags(const char* path, uint64_t set, uint64_t clear, bool recursive) {
+    if (!ns_admin()) return -1;
+    reap_detached();
+    struct mount* m = entry_at(path); if (!m) return -22;
+    tree_of(m); if (!recursive) { tree_done(m); m->work = NULL; }
+    int error = 0;
+    for (struct mount* c = m; c; c = c->work) {
+        uint64_t next = (c->flags & ~clear) | set;
+        if ((c->lock_flags & ~next & LOCKABLE) || (in_user_namespace_mount() && !c->virtual_mount && (c->flags & MS_NODEV) && !(next & MS_NODEV))) error = -1;
+    }
+    for (struct mount* c = m; c; c = c->work) { c->moving = false; if (!error) c->flags = (c->flags & ~clear) | set; }
+    return error;
+}
 /* Linux may_mount(): CAP_SYS_ADMIN over the user namespace that owns the caller's mount namespace (the new mount API) */
 bool mount_may_mount(void) { return ns_admin(); }
 /* ---- mount namespaces: lifetime, copies (CLONE_NEWNS), setns, /proc/PID/ns/mnt ---- */

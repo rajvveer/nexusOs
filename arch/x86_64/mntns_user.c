@@ -2,7 +2,8 @@
  * /nexus/test-mntns as root): tmpfs semantics and limits, xattrs, CLONE_NEWNS isolation and setns, proc/sysfs/cgroup2/
  * devpts and /dev node binds inside a namespace, pivot_root + umount of the old root (runc's and bwrap's sequences),
  * exec inside the new root, UTS namespaces, unprivileged user-namespace mounts (nodev, MNT_LOCKED, proc ownership),
- * propagation flags, hostile arguments. */
+ * propagation flags, mounts over /proc, /sys and /etc/resolv.conf, Android's container sequence (android_user.c, then
+ * its init, apexd, vold and zygote), hostile arguments. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -318,6 +319,155 @@ static void binds_and_hostile(void) {
     puts("[64] MNTNS PASS: binds outlive their source, propagation flags in mountinfo, unbindable, hostile arguments"); fflush(stdout);
 }
 
+/* 7. a filesystem or file mounted over the kernel's own places hides them, in that namespace only (ip netns exec binds a
+ * resolv.conf; sandboxes hide /sys and /proc) */
+static void hidden_places(void) {
+    pid_t child = fork(); REQUIRE(child >= 0);
+    if (!child) {
+        char b[256]; struct stat st;
+        CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL) == 0, 2);
+        CHILD(access("/sys/kernel", F_OK) == 0 && mount("tmpfs", "/sys", "tmpfs", 0, NULL) == 0, 3);
+        CHILD(access("/sys/kernel", F_OK) == -1 && errno == ENOENT && wr("/sys/mine", "x") == 0 && rd("/sys/mine", b, sizeof b) == 1, 4);
+        CHILD(umount("/sys") == 0 && access("/sys/kernel", F_OK) == 0 && access("/sys/mine", F_OK) == -1, 5);
+        CHILD(mkdir("/tmp/keep", 0755) == 0 || errno == EEXIST, 6);
+        CHILD(mount("/proc", "/tmp/keep", NULL, MS_BIND | MS_REC, NULL) == 0 && mount("tmpfs", "/proc", "tmpfs", 0, NULL) == 0, 7);
+        CHILD(rd("/proc/self/stat", b, sizeof b) == -ENOENT && rd("/tmp/keep/self/stat", b, sizeof b) > 0, 8);
+        CHILD(umount("/proc") == 0 && rd("/proc/self/stat", b, sizeof b) > 0 && umount("/tmp/keep") == 0, 9);
+        wr("/tmp/resolv", "nameserver 192.0.2.7\n");
+        if (stat("/etc/resolv.conf", &st) == 0 || wr("/etc/resolv.conf", "") == 0) {
+            CHILD(mount("/tmp/resolv", "/etc/resolv.conf", NULL, MS_BIND, NULL) == 0, 10);
+            CHILD(rd("/etc/resolv.conf", b, sizeof b) == 21 && strstr(b, "192.0.2.7"), 11);
+            CHILD(umount("/etc/resolv.conf") == 0 && !contains("/etc/resolv.conf", "192.0.2.7"), 12);
+        }
+        CHILD(mount("/", "/", NULL, MS_BIND, NULL) == 0 && rd("/proc/self/stat", b, sizeof b) > 0, 13);   /* seen only after a chroot or pivot_root */
+        _exit(0);
+    }
+    int code = wait_child(child); if (code) printf("[64] MNTNS hidden places child exit %d\n", code);
+    CHECK(code == 0);
+    CHECK(access("/sys/kernel", F_OK) == 0 && access("/proc/self/stat", F_OK) == 0 && !contains("/etc/resolv.conf", "192.0.2.7"));
+    unlink("/tmp/resolv"); rmdir("/tmp/keep");
+    puts("[64] MNTNS PASS: mounts over /proc, /sys and /etc/resolv.conf hide the kernel's files, umount shows them again"); fflush(stdout);
+}
+
+/* 8. Android's container: the launcher neither makes "/" private nor uses pivot_root; init shares "/", keeps /apex and
+ * /linkerconfig private, apexd and init bind directories on tmpfs, zygote and every app take a slave copy and vold's later
+ * mounts below /mnt/user/0 and /mnt/pass_through/0 must reach the apps' /storage. */
+#define AT(p) "/tmp/and" p
+static void unmount_tree(const char* path) {   /* zygote UnmountTree: every line of /proc/mounts below path, lazily */
+    static char text[32768]; char* found[32]; unsigned n = 0; if (rd("/proc/self/mounts", text, sizeof text) < 0) return;
+    for (char* line = strtok(text, "\n"); line && n < 32; line = strtok(NULL, "\n")) {
+        char* at = strchr(line, ' '); if (!at) continue; char* end = strchr(++at, ' '); if (!end) continue; *end = 0;
+        if (!strncmp(at, path, strlen(path))) found[n++] = at;
+    }
+    while (n) umount2(found[--n], MNT_DETACH);
+}
+static void step(int fd) { if (write(fd, "s", 1) != 1) _exit(99); }
+static void await(int fd) { char c; if (read(fd, &c, 1) != 1) _exit(98); }
+static void android_app(const char* source, int ready, int go) {   /* an app process, forked by zygote */
+    CHILD(unshare(CLONE_NEWNS) == 0 && mount(source, "/storage", NULL, MS_BIND | MS_REC, NULL) == 0, 60);
+    CHILD(access("/storage/emulated", F_OK) == 0 && access("/storage/emulated/0/DCIM", F_OK) == -1, 61);
+    CHILD(mount("tmpfs", "/data/app", "tmpfs", MS_NOSUID, "mode=0751") == 0 && wr("/data/app/private", "p") == 0, 62);
+    step(ready); await(go);
+    CHILD(access("/storage/emulated/0/DCIM", F_OK) == 0, 63);                       /* vold's mount came later, from init's namespace */
+    CHILD(contains("/apex/com.android.art/lib", "art") && contains("/linkerconfig/ld.config.txt", "default"), 64);
+    step(ready); await(go);
+    CHILD(access("/storage/emulated/0/DCIM", F_OK) == -1, 65);                      /* and its unmount too */
+    _exit(0);
+}
+static void android_init(int ready, int go) {   /* pid 1 of the container, chrooted */
+    char b[4096]; struct stat st;
+    CHILD(getpid() == 1 && rd("/proc/self/stat", b, sizeof b) > 0 && b[0] == '1' && b[1] == ' ', 20);
+    CHILD(prctl(0x4E585302, 1, 0, 0, 0) == 1, 21);
+    CHILD(open("/sys/kernel/x", O_WRONLY | O_CREAT, 0600) == -1 && errno == EROFS, 22);                  /* sys:ro */
+    CHILD(open("/dev/ptmx", O_RDWR) >= 0 || errno == ENOENT, 23);
+    CHILD(mount("tmpfs", "/mnt", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0755,uid=0,gid=1000") == 0, 24);
+    CHILD(mount("tmpfs", "/apex", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0755,uid=0,gid=0") == 0, 25);
+    CHILD(mount("tmpfs", "/linkerconfig", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0755,uid=0,gid=0") == 0, 26);
+    CHILD(stat("/mnt", &st) == 0 && st.st_gid == 1000 && (st.st_mode & 07777) == 0755, 27);
+    CHILD(mount(NULL, "/", NULL, MS_SHARED | MS_REC, NULL) == 0, 28);                                     /* SetupMountNamespaces */
+    CHILD(mount(NULL, "/apex", NULL, MS_PRIVATE, NULL) == 0 && mount(NULL, "/linkerconfig", NULL, MS_PRIVATE, NULL) == 0, 29);
+    CHILD(mount("tracefs", "/sys/kernel/tracing", "tracefs", 0, "gid=3012") == -1, 30);
+    CHILD(mount("rootfs", "/", "rootfs", MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NODEV, NULL) == -1 && errno == EINVAL, 31);
+    /* apexd (flattened packages) and init's linker configuration */
+    CHILD(mkdir("/apex/com.android.art", 0755) == 0 && mount("/system/apex/com.android.art", "/apex/com.android.art", NULL, MS_BIND, NULL) == 0, 32);
+    CHILD(contains("/apex/com.android.art/lib", "art"), 33);
+    CHILD(mkdir("/linkerconfig/bootstrap", 0755) == 0 && mkdir("/linkerconfig/default", 0755) == 0 && wr("/linkerconfig/bootstrap/ld.config.txt", "bootstrap") == 0, 34);
+    CHILD(mount("/linkerconfig/bootstrap", "/linkerconfig", NULL, MS_BIND | MS_REC, NULL) == 0 && contains("/linkerconfig/ld.config.txt", "bootstrap"), 35);
+    CHILD(umount("/linkerconfig") == 0 && wr("/linkerconfig/default/ld.config.txt", "default") == 0, 36);
+    CHILD(mount("/linkerconfig/default", "/linkerconfig", NULL, MS_BIND | MS_REC, NULL) == 0 && contains("/linkerconfig/ld.config.txt", "default"), 37);
+    CHILD(mkdir("/linkerconfig/com.android.art", 0755) == 0 && wr("/linkerconfig/com.android.art/ld.config.txt", "art") == 0, 38);
+    /* storage views and data mirrors */
+    static const char* const made[] = {"/mnt/user", "/mnt/user/0", "/mnt/user/0/emulated", "/mnt/pass_through", "/mnt/pass_through/0", "/mnt/pass_through/0/emulated", "/mnt/installer", "/mnt/androidwritable"};
+    for (unsigned i = 0; i < sizeof made / sizeof *made; i++) CHILD(mkdir(made[i], 0755) == 0, 39);
+    CHILD(mount("/mnt/user", "/mnt/installer", NULL, MS_BIND | MS_REC, NULL) == 0 && mount("/mnt/user", "/mnt/androidwritable", NULL, MS_BIND | MS_REC, NULL) == 0, 40);
+    CHILD(mount("/mnt/user/0", "/storage", NULL, MS_BIND | MS_REC, NULL) == 0 && mount(NULL, "/storage", NULL, MS_SLAVE | MS_REC, NULL) == 0, 41);
+    CHILD(mount("tmpfs", "/data_mirror", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0700,uid=0,gid=1000") == 0 && mkdir("/data_mirror/null", 0700) == 0, 42);
+    CHILD(mount("/data/user", "/data_mirror/null", NULL, MS_BIND | MS_REC, NULL) == 0, 43);
+    CHILD(mount("/data/data", "/data/user/0", NULL, MS_BIND, NULL) == 0 && access("/data_mirror/null/0/pkg", F_OK) == 0, 44);   /* reaches the mirror */
+    CHILD(mount("/system/bin", "/data/file", NULL, MS_BIND, NULL) == -1 && errno == ENOTDIR, 45);
+    int up[2], down[2]; CHILD(pipe(up) == 0 && pipe(down) == 0, 46);
+    pid_t zygote = fork(); CHILD(zygote >= 0, 47);
+    if (!zygote) {
+        CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0, 50);
+        unmount_tree("/storage"); CHILD(access("/storage/emulated", F_OK) == -1, 51);
+        CHILD(access("/apex/com.android.art/lib", F_OK) == 0 && mount("tmpfs", "/data_mirror", "tmpfs", 0, NULL) == 0, 52);
+        pid_t apps[2]; for (int i = 0; i < 2; i++) { apps[i] = fork(); CHILD(apps[i] >= 0, 53); if (!apps[i]) android_app(i ? "/mnt/pass_through/0" : "/mnt/user/0", up[1], down[0]); }
+        for (int i = 0; i < 2; i++) { int s = wait_child(apps[i]); CHILD(s == 0, 54); }
+        _exit(0);
+    }
+    await(up[0]); await(up[0]);
+    CHILD(access("/data/app/private", F_OK) == -1 && access("/data_mirror/null/0/pkg", F_OK) == 0 && access("/storage/emulated", F_OK) == 0, 70);   /* the apps' own mounts stay theirs */
+    CHILD(mount("/data/media", "/mnt/user/0/emulated", NULL, MS_BIND, NULL) == 0 && mount("/data/media", "/mnt/pass_through/0/emulated", NULL, MS_BIND, NULL) == 0, 71);   /* vold */
+    CHILD(access("/storage/emulated/0/DCIM", F_OK) == 0 && access("/mnt/installer/0/emulated/0/DCIM", F_OK) == 0, 72);
+    step(down[1]); step(down[1]); await(up[0]); await(up[0]);
+    CHILD(umount("/mnt/user/0/emulated") == 0 && umount2("/mnt/pass_through/0/emulated", MNT_DETACH) == 0, 73);
+    CHILD(access("/storage/emulated/0/DCIM", F_OK) == -1 && access("/mnt/androidwritable/0/emulated/0/DCIM", F_OK) == -1, 74);
+    step(down[1]); step(down[1]);
+    int code = wait_child(zygote); CHILD(code == 0, 75);
+    step(ready); await(go);
+    _exit(0);
+}
+static void android_sequence(void) {
+    static const char* const dirs[] = {"", "/proc", "/sys", "/dev", "/dev/pts", "/run", "/run/user", "/run/user/1000", "/apex", "/linkerconfig", "/mnt", "/storage", "/data", "/data/app", "/data/user",
+        "/data/user/0", "/data/data", "/data/data/pkg", "/data/media", "/data/media/0", "/data/media/0/DCIM", "/data_mirror", "/system", "/system/bin", "/system/apex", "/system/apex/com.android.art"};
+    for (unsigned i = 0; i < sizeof dirs / sizeof *dirs; i++) { char p[128]; snprintf(p, sizeof p, AT("%s"), dirs[i]); CHECK(mkdir(p, 0755) == 0); }
+    CHECK(wr(AT("/system/apex/com.android.art/lib"), "art") == 0 && wr(AT("/data/file"), "f") == 0);
+    CHECK(mkdir("/tmp/xdg", 0700) == 0 && wr("/tmp/xdg/wayland-1", "w") == 0 && mkdir("/tmp/late", 0755) == 0);
+    int up[2], down[2]; REQUIRE(pipe(up) == 0 && pipe(down) == 0);
+    pid_t launcher = fork(); REQUIRE(launcher >= 0);
+    if (!launcher) {
+        CHILD(unshare(CLONE_NEWNS) == 0, 2);
+        CHILD(mount("sysfs", AT("/sys"), "sysfs", MS_RDONLY, NULL) == 0 && mount("devpts", AT("/dev/pts"), "devpts", 0, NULL) == 0, 3);
+        CHILD(mount("/tmp/xdg", AT("/run/user/1000"), NULL, MS_BIND, NULL) == 0, 4);
+        CHILD(unshare(CLONE_NEWPID) == 0, 5);
+        int r[2], g[2]; CHILD(pipe(r) == 0 && pipe(g) == 0, 6);
+        pid_t init = fork(); CHILD(init >= 0, 7);
+        if (!init) {
+            CHILD(mount("proc", AT("/proc"), "proc", 0, NULL) == 0 && chroot("/tmp/and") == 0 && chdir("/") == 0, 8);
+            android_init(r[1], g[0]);
+        }
+        close(r[1]); char c; if (read(r[0], &c, 1) != 1) { int s = wait_child(init); printf("[64] MNTNS Android init exit %d\n", s); _exit(9); }
+        CHILD(contains(AT("/apex/com.android.art/lib"), "art") && access(AT("/run/user/1000/wayland-1"), F_OK) == 0, 10);   /* the launcher shares init's namespace */
+        pid_t shell = fork(); CHILD(shell >= 0, 11);
+        if (!shell) { CHILD(chroot("/tmp/and") == 0 && chdir("/") == 0 && contains("/linkerconfig/ld.config.txt", "default") && contains("/proc/mounts", " /apex/com.android.art ") && !contains("/proc/mounts", "/tmp/and"), 12); _exit(0); }
+        CHILD(wait_child(shell) == 0, 13);
+        step(up[1]); await(down[0]);
+        CHILD(access("/tmp/late/later", F_OK) == 0, 14);                 /* the host's later mounts arrive, one way */
+        step(g[1]); CHILD(wait_child(init) == 0, 15);
+        _exit(0);
+    }
+    close(up[1]); char c; bool alive = read(up[0], &c, 1) == 1; CHECK(alive);
+    CHECK(!contains("/proc/self/mountinfo", "/tmp/and") && access(AT("/apex/com.android.art"), F_OK) == -1 && access(AT("/sys/kernel"), F_OK) == -1);   /* nothing leaks to the host */
+    CHECK(mount("tmpfs", "/tmp/late", "tmpfs", 0, NULL) == 0 && wr("/tmp/late/later", "l") == 0);
+    if (alive) step(down[1]);
+    int code = wait_child(launcher); if (code) printf("[64] MNTNS Android launcher exit %d\n", code);
+    CHECK(code == 0 && umount("/tmp/late") == 0);
+    unlink("/tmp/xdg/wayland-1"); rmdir("/tmp/xdg"); rmdir("/tmp/late"); unlink(AT("/system/apex/com.android.art/lib")); unlink(AT("/data/file"));
+    for (unsigned i = sizeof dirs / sizeof *dirs; i--;) { char p[128]; snprintf(p, sizeof p, AT("%s"), dirs[i]); CHECK(rmdir(p) == 0); }
+    close(up[0]); close(down[0]); close(down[1]);
+    puts("[64] MNTNS PASS: Android's container (chroot below a directory, shared / with private /apex, linker configuration binds, slave copies of zygote and apps, vold's later mounts and unmounts reach them)"); fflush(stdout);
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "inside")) return in_container();
@@ -328,7 +478,9 @@ int main(int argc, char** argv) {
     bwrap_sequence();
     unprivileged();
     binds_and_hostile();
+    hidden_places();
+    android_sequence();
     if (failures) { printf("[64] MNTNS FAILED: %d checks\n", failures); return 1; }
-    puts("[64] MNTNS ALL PASSED: tmpfs, mount/UTS namespaces, virtual mounts, pivot_root, unprivileged rules");
+    puts("[64] MNTNS ALL PASSED: tmpfs, mount/UTS namespaces, virtual mounts, pivot_root, unprivileged rules, Android's container");
     return 0;
 }

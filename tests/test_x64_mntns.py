@@ -2,7 +2,9 @@
 tmpfs (files, links, nodes, rename flags, xattrs, size/nr_inodes limits, remount, busy/detach), CLONE_NEWNS isolation,
 setns, UTS namespaces, a runc-style container root (proc, read-only /proc/sys, sysfs, cgroup2, tmpfs /dev with a
 /dev/null bind, devpts, pivot_root . ., exec inside), the bubblewrap sequence, unprivileged user-namespace mounts
-(nodev, MNT_LOCKED, proc ownership), propagation flags and hostile arguments; then every page must be reclaimed.
+(nodev, MNT_LOCKED, proc ownership), propagation flags, hostile arguments, mounts over the kernel's own /proc, /sys and
+/etc/resolv.conf, and Android's container sequence (chroot, shared "/", slave copies, vold's later mounts); then every
+page must be reclaimed.
 Usage: python -I tests/test_x64_mntns.py [WORKDIR] [--smp 1,2]"""
 from pathlib import Path
 import argparse, importlib.util, shutil, subprocess, sys, time
@@ -22,7 +24,7 @@ fatput = importlib.util.module_from_spec(importlib.util.spec_from_file_location(
 importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py').loader.exec_module(fatput)
 
 EXPECT = ['[64] MNTNS PASS: tmpfs', '[64] MNTNS PASS: CLONE_NEWNS', '[64] MNTNS PASS: runc-style', '[64] MNTNS PASS: bubblewrap',
-          '[64] MNTNS PASS: unprivileged', '[64] MNTNS PASS: binds', '[64] MNTNS ALL PASSED', '[64] MNTNS CAMPAIGN PASSED']
+          '[64] MNTNS PASS: unprivileged', '[64] MNTNS PASS: binds', '[64] MNTNS PASS: mounts over', "[64] MNTNS PASS: Android's container", '[64] MNTNS ALL PASSED', '[64] MNTNS CAMPAIGN PASSED']
 for smp in smps:
     tag = f'smp{smp}'
     disk = WORK / (tag + '-disk.img'); shutil.copyfile(OUT / 'apps64.img', disk)
