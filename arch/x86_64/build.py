@@ -541,6 +541,8 @@ def build(debug=False):
         HERE / 'kabi2_user.c', '-o', OUT / 'kabi2_user.elf')  # SysV IPC, Landlock, mount API, fdinfo, RLIMIT_SIGPENDING (tests/test_x64_kabi.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'kabi3_user.c', '-o', OUT / 'kabi3_user.elf')  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'fuse_user.c', '-o', OUT / 'fuse_user.elf')  # files of a FUSE daemon that is slow, wrong, dead or silent (tests/test_x64_fuse.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kguard_user.c', '-o', OUT / 'kguard_user.elf')  # kguard oops containment (tests/test_x64_kguard.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
@@ -797,6 +799,7 @@ def build(debug=False):
         'put', OUT / 'kabi_user.elf', 'bin/kabi64',  # Linux ABI conformance (tests/test_x64_kabi.py)
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
         'put', OUT / 'kabi3_user.elf', 'bin/kabi3',  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
+        'put', OUT / 'fuse_user.elf', 'bin/fuse64',  # files of a FUSE daemon (tests/test_x64_fuse.py)
         'put', OUT / 'kguard_user.elf', 'bin/kguard64',  # kguard oops containment (tests/test_x64_kguard.py)
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
         'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)

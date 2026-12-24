@@ -113,6 +113,11 @@ uint32_t mount_current_uid(void) { return credentials_kernel_id(credentials_curr
 uint32_t mount_current_gid(void) { return credentials_kernel_id(credentials_current(), true, 3); }
 /* A driver's inode number: ino, with generation as its upper 32 bits (FUSE node ids, large FAT slots). */
 uint64_t mount_identity(const fat32_file_t* f) { uint64_t id = (uint64_t)f->generation << 32 | f->ino; return id ? id : 1; }
+/* What the kernel knows a file by. A FUSE daemon reports any inode number it likes, one for several files or another one
+ * later: there it is the node (fuse.c fill), except for a directory's entries, which are only names with a number yet. */
+static uint64_t kernel_inode(const struct mount* m, const fat32_file_t* f) {
+    return MOUNT_INO(m, (m->ops->flags & MOUNT_FUSE) && f->first != 0xFFFFFFFFu ? f->dir_lba : mount_identity(f));
+}
 static bool capable(unsigned capability) { return credentials_capable(credentials_current(), NULL, capability); }
 /* credentials.c: a capability over a file counts in the caller's user namespace when the
  * file's owner and group are mapped there (Linux capable_wrt_inode_uidgid) */
@@ -238,7 +243,7 @@ static uint8_t kind_of(uint32_t mode) {   /* the kernel's native kinds (ext4 mod
 static void stamp(struct mount* fs, fat32_file_t* f, const char* name) {   /* name: of the mount point, for a root */
     f->mount = fs->id; f->native_kind = kind_of(f->mode);
     if (!f->dir_lba) f->dir_lba = MOUNT_ROOT_LBA;
-    f->native_ino = MOUNT_INO(fs, mount_identity(f));
+    f->native_ino = kernel_inode(fs, f);
     if (name) { strncpy(f->name, name, FAT32_LFN_MAX); f->name[FAT32_LFN_MAX] = 0; }
 }
 static int fs_lookup(struct mount* fs, const char* rest, const char* name, fat32_file_t* out) {
@@ -303,7 +308,7 @@ int32_t mnt_read_file(fat32_file_t* file, uint64_t offset, uint64_t length, void
     file->mount = m->id; unpin(m);
     return r < 0 ? -1 : (int32_t)r;
 }
-static struct { unsigned mount; uint64_t ino, next_index, cookie, used; } dir_cursors[16];
+static struct dir_cursor { unsigned mount; uint64_t ino, next_index, cookie, used; } dir_cursors[16];
 static uint64_t dir_clock;
 int mnt_read_dir_at(const fat32_file_t* dir, uint64_t* cookie, fat32_file_t* out) {
     if (!dir->mount) { int r = disk_read_dir_at(dir, cookie, out); if (r > 0) out->mount = 0; return r; }
@@ -319,19 +324,13 @@ int mnt_read_dir_entry(const fat32_file_t* dir, uint32_t index, fat32_file_t* ou
     for (unsigned i = 0; i < 16; i++)
         if (dir_cursors[i].mount == dir->mount && dir_cursors[i].ino == dir->ino && dir_cursors[i].next_index <= index &&
             (!found || dir_cursors[i].next_index > dir_cursors[pick].next_index)) { pick = i; found = true; }
-    if (!found) {
-        for (unsigned i = 1; i < 16; i++) if (dir_cursors[i].used < dir_cursors[pick].used) pick = i;
-        dir_cursors[pick].mount = dir->mount; dir_cursors[pick].ino = dir->ino; dir_cursors[pick].next_index = 0; dir_cursors[pick].cookie = 0;
-    }
-    dir_cursors[pick].used = ++dir_clock;
-    fat32_file_t skip;
-    while (dir_cursors[pick].next_index < index) {
-        int r = mnt_read_dir_at(dir, &dir_cursors[pick].cookie, &skip);
-        if (r <= 0) { dir_cursors[pick].mount = 0; return r; }
-        dir_cursors[pick].next_index++;
-    }
-    int r = mnt_read_dir_at(dir, &dir_cursors[pick].cookie, out);
-    if (r == 1) dir_cursors[pick].next_index++; else dir_cursors[pick].mount = 0;
+    if (!found) for (unsigned i = 1; i < 16; i++) if (dir_cursors[i].used < dir_cursors[pick].used) pick = i;
+    /* A copy: the driver may sleep, and another task use the same place in the table meanwhile. */
+    struct dir_cursor at = {.mount = dir->mount, .ino = dir->ino}; if (found) at = dir_cursors[pick];
+    int r;
+    do { r = mnt_read_dir_at(dir, &at.cookie, out); if (r > 0) at.next_index++; } while (r > 0 && at.next_index <= index);
+    if (r > 0) { at.used = ++dir_clock; dir_cursors[pick] = at; }
+    else if (dir_cursors[pick].mount == dir->mount && dir_cursors[pick].ino == dir->ino) dir_cursors[pick].mount = 0;
     return r;
 }
 static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char* link_target, fat32_file_t* out, bool posix_ids) {
@@ -380,6 +379,18 @@ int mnt_write_file(fat32_file_t* file, uint64_t offset, uint64_t length, const v
     int64_t r = readonly(m) ? -30 : m->ops->write(m, file, offset, length, buffer);
     file->mount = m->id; unpin(m);
     return r == -28 ? -2 : r < 0 ? -1 : (int)r;
+}
+/* fuse.c, beside its mount_ops */
+int fuse_open(struct mount* m, const fat32_file_t* file, uint64_t flags); int fuse_access(struct mount* m, const fat32_file_t* file, unsigned mask, bool real_ids); void fuse_abort(struct mount* m);
+int mnt_open_file(const fat32_file_t* file, uint64_t flags) {
+    if ((flags & 0x200000) || !mount_waits_for_daemon(file)) return 0;   /* (not for O_PATH) */
+    struct mount* m = enter(file->mount); if (!m) return -107;
+    int error = fuse_open(m, file, flags); unpin(m); return error;
+}
+int mnt_fsync_file(fat32_file_t* file) {   /* fsync(2), after the pages were written: a FUSE daemon has buffers of its own (the other drivers: disk_sync) */
+    if (!mount_waits_for_daemon(file)) return 0;
+    struct mount* m = enter(file->mount); if (!m) return -107;
+    int error = m->ops->fsync(m, file); unpin(m); return error;
 }
 int mnt_truncate_file(fat32_file_t* file, uint64_t size) {
     if (!file->mount) return disk_truncate_file(file, size);
@@ -459,7 +470,7 @@ static int setattr_file(fat32_file_t* file, const struct mount_attr* attr) {
     struct mount* m = enter(file->mount); if (!m) return -5;
     int e = readonly(m) ? -30 : !m->ops->setattr ? -1 : m->ops->setattr(m, file, attr);
     file->mount = m->id;   /* drivers rebuild handles (refresh): the mount id is the mount layer's */
-    if (!e) file->native_ino = MOUNT_INO(m, mount_identity(file));
+    if (!e) file->native_ino = kernel_inode(m, file);
     unpin(m); return e;
 }
 static int64_t fat_time_ns(uint16_t date, uint16_t time) { return (int64_t)fat32_time_to_unix(date, time) * 1000000000LL; }
@@ -521,7 +532,10 @@ int mnt_access(const fat32_file_t* file, unsigned mask, bool effective_ids) {
         if (type == S_IFREG || type == S_IFDIR || type == S_IFLNK) return -30;
     }
     if ((mask & DISK_MAY_EXEC) && (m->flags & MS_NOEXEC) && (file->mode & S_IFMT) == S_IFREG) return -13;
-    return mask ? mode_check(m, file, mask, !effective_ids) : 0;
+    int error = mask ? mode_check(m, file, mask, !effective_ids) : 0;
+    if (error || !mask || !(m->ops->flags & MOUNT_FUSE) || (m->fsflags & MOUNT_F_DEFAULT_PERMISSIONS)) return error;
+    if (!(m = enter(file->mount))) return -107;
+    error = fuse_access(m, file, mask, !effective_ids); unpin(m); return error;   /* mode_check left it to the daemon */
 }
 int mnt_may_search(const char* directory) {
     if (!mount_path(directory)) { char full[FAT32_PATH_MAX]; root_target(directory, full); return disk_may_search(full); }   /* binds of root directories: their real path */
@@ -610,8 +624,8 @@ int mnt_exec_access(const fat32_file_t* file) {
     struct mount* m = mount_by_id(file->mount);
     if (!m) return -5;
     if (m->flags & MS_NOEXEC) return -13;
-    if ((file->mode & S_IFMT) != S_IFREG) return -13;
-    return mode_check(m, file, DISK_MAY_EXEC, false);
+    if ((file->mode & S_IFMT) != S_IFREG || ((m->ops->flags & MOUNT_FUSE) && !(file->mode & 0111))) return -13;   /* (Linux fuse_permission) */
+    int error = mode_check(m, file, DISK_MAY_EXEC, false); return error ? error : mnt_open_file(file, 0);
 }
 void mnt_exec_arm(const fat32_file_t* file) {
     if (!file->mount) { disk_exec_arm(file); return; }
@@ -691,6 +705,10 @@ bool mount_write_through(const fat32_file_t* file) {
 /* Its reads and writes wait for a FUSE daemon, and every other task runs meanwhile (a disk wait keeps files as they are: blockio.c). */
 bool mount_waits_for_daemon(const fat32_file_t* file) {
     struct mount* m = file->mount ? mount_by_id(file->mount) : NULL; return m && m->ops && (m->ops->flags & MOUNT_FUSE);
+}
+bool fuse_silent(const struct mount* m);
+bool mount_daemon_silent(unsigned id) {   /* it let work on everybody's behalf wait for too long (DAEMON_PATIENCE), and has not answered anything since */
+    struct mount* m = mount_by_id(id); return m && !m->dead && m->ops && (m->ops->flags & MOUNT_FUSE) && fuse_silent(m);
 }
 void mnt_shutdown(void) {
     /* FUSE daemons cannot be waited for while the machine stops: their mounts go dead first (no requests) */
@@ -843,9 +861,9 @@ static bool has_backing(const struct mount* sb) { return sb->part || (sb->ops->f
 static bool sb_busy(const struct mount* sb) { return sb->pins || kernel_mount_busy(sb->id); }
 /* Everything written to a filesystem goes out: the files of a FUSE mount are written outside the page cache's own pass, as
  * their daemon answers when it likes (shmem.c daemon_sync). The caller keeps sb (pins, dying). */
-static void write_out(struct mount* sb) {
-    if (sb->ops->flags & MOUNT_FUSE) memory_file_sync_daemons(sb->id, 0, true);
-    memory_file_writeback(true, 0, ~0ULL);
+static bool write_out(struct mount* sb) {   /* false: killed while it waited for the daemon */
+    if ((sb->ops->flags & MOUNT_FUSE) && memory_file_sync_daemons(sb->id, 0, true) == -4) return false;
+    memory_file_writeback(true, 0, ~0ULL); return true;
 }
 /* An orphan with no entry left and no open file, mapping or working directory on it: the driver instance goes. It stays
  * on the list meanwhile, so that the write-back of its files finds it by id. */
@@ -881,6 +899,8 @@ static void unmount_from(struct mnt_namespace* ns, struct mount* m, bool force) 
     if (created && !mount_path(path) && !mnt_detach_path(path, &gone) && gone.detached) mnt_dispose_file(&gone);   /* udisks-style mount point under /media/<user> */
 }
 static void reap_detached(void) {   /* entries that left (umount, propagated umounts), superblocks whose last user was busy */
+    /* Whoever mounts or unmounts something comes by here: a FUSE daemon that hangs must not keep him. */
+    uint64_t patience = task_set_daemon_patience(DAEMON_PATIENCE);
     for (bool again = true; again;) {   /* releasing one sleeps: the lists are read again after each */
         again = false;
         for (struct mnt_namespace* ns = leaving ? all_namespaces : NULL; ns && !again; ns = ns->next_ns)
@@ -889,6 +909,7 @@ static void reap_detached(void) {   /* entries that left (umount, propagated umo
         for (struct mount* sb = again ? NULL : orphans; sb; sb = sb->next)
             if (!sb->sb_users && !sb->dying && !sb_busy(sb)) { sb_teardown(sb, false); again = true; break; }
     }
+    task_set_daemon_patience(patience);
 }
 void mount_reap(void) { reap_detached(); }
 struct pid_namespace* mount_proc_view(const char* path) {   /* the pid namespace a mounted proc shows; NULL: the initial one (the kernel's own numbering) */
@@ -1326,15 +1347,15 @@ static int do_umount(const char* path, unsigned flags) {
         if (flags & MNT_EXPIRE) return -11;
         struct mount* sb = m->virtual_mount || !m->ops ? NULL : mount_superblock(m);
         if (force && !capable(CAP_SYS_ADMIN) && (!sb || sb->owner != mount_current_uid())) return -1;
+        if (force && sb && (sb->ops->flags & MOUNT_FUSE)) { sb->dead = true; fuse_abort(sb); }   /* whoever waits for the daemon gets ENOTCONN, also an umount without -f, and also when this one is refused */
         if (!lazy && tree_of(m) > 1) { tree_done(m); return -16; }
         tree_done(m);
-        if (force && sb && (sb->ops->flags & MOUNT_FUSE)) { sb->dead = true; fuse_abort(sb); }   /* whoever waits for the daemon gets ENOTCONN */
         if (!lazy && sb && sb->syncers && may_wait()) { kernel_io_sleep(&thaw_channel, native_clock_ns() + 1000000ULL); continue; }
         /* The data goes out first. A filesystem of the initial namespace (a USB drive about to be pulled) is written even
          * when copies of it live on in containers; elsewhere only the last user of a filesystem writes. */
         if (!lazy && !written && sb && has_backing(sb) && !sb->dead && (sb->sb_users <= 1 || ns == &init_mntns)) {
-            sb->pins++; write_out(sb);
-            int error = sync_mount(sb); unpin(sb);
+            sb->pins++; bool out = write_out(sb); int error = out ? sync_mount(sb) : 0; unpin(sb);
+            if (!out) return -4;                               /* killed: the mount stays, and the data with it */
             if (error < 0 && !force) return -5;
             written = true; continue;
         }
