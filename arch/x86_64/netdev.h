@@ -512,6 +512,8 @@ void inet_dev_down(struct netdev* dev);
 unsigned inet_proc_lines(int family, int kind, char* out, unsigned capacity);   /* /proc/net/{tcp,udp,raw}[6]; kind 1..4 */
 bool inet_wireguard_port(uint16_t port, uint8_t family);                        /* wireguard.c */
 bool wireguard_receive(const struct inet_rx_info* info, const void* data, unsigned length);
+bool wireguard_rx_pending(void);                                                 /* decrypted packets that wait for the network poll */
+void wireguard_rx_flush(void);
 void wifi_poll(uint64_t now);                                                    /* wifi.c: MLME timers, beacons, scans */
 bool wifi_rx_pending(void);                                                      /* frames on the virtual radio medium */
 void wifi_rx_flush(void);
