@@ -2689,11 +2689,9 @@ static int file_paths_moved(const fat32_file_t* file, const char* from, const ch
 static int sync_inode(fat32_file_t* file) {
     struct memory_file* cache = memory_file_disk_find(file);
     if (cache) {
-        memory_file_retain(cache); int error = memory_file_sync(cache, 0, ~0ULL);
-        if (!error && cache->disk.mount == file->mount) *file = cache->disk;   /* (an overlay file keeps its handle) */
-        memory_file_release(cache); if (error) return error;
+        int error = memory_file_sync(cache, 0, ~0ULL); if (error) return error;
+        if (cache->disk.mount == file->mount) *file = cache->disk; else { file->size = cache->disk.size; file->mtime = cache->disk.mtime; }   /* (an overlay file keeps its handle) */
     }
-    if (file->mount && (cache = memory_file_disk_find(file)) && cache->disk.mount != file->mount) { file->size = cache->disk.size; file->mtime = cache->disk.mtime; }   /* what its layer's file has now */
     file->native_ino = disk_inode_id(file); return 0;
 }
 static void file_views_moved(const fat32_file_t* old, const fat32_file_t* moved) {

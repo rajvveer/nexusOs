@@ -138,14 +138,14 @@ static int r_refresh(fat32_file_t* real) {
     if (disk_posix()) return ext4_refresh(real);
     return disk_refresh_file(real) ? -5 : 0;   /* (a FAT32 entry has no owner or mode: they stay as r_lookup set them) */
 }
-/* What programs wrote may be in the page cache only, and the inode on the disk still has the size from before: write it out, then ask again. */
+/* What programs wrote may be in the page cache only, and the inode on the disk still has the size and times from before: on disk first, then ask again. */
 static int r_settle(fat32_file_t* real) {
     struct memory_file* cache = (real->mode & S_IFMT) == S_IFREG ? memory_file_disk_find(real) : NULL; if (!cache) return 0;
     memory_file_retain(cache); int e = memory_file_sync(cache, 0, ~0ULL); memory_file_release(cache);
     return e ? e : r_refresh(real);
 }
 static int64_t r_read(fat32_file_t* real, uint64_t offset, uint64_t length, void* buffer) {
-    struct memory_file* cache = memory_file_disk_find(real);   /* written through the page cache: on disk first */
+    struct memory_file* cache = memory_file_disk_find(real);
     if (cache && (cache->dirty_pages || cache->metadata_dirty)) { int e = r_settle(real); if (e) return e; }
     if (real->mount) {
         struct mount* fs = fs_of(real); if (!fs || fs->dead) return -5;
@@ -515,8 +515,7 @@ static void set_times(fat32_file_t* real, const fat32_file_t* like) {
 static int copy_object(struct ovl* o, const char* rel, fat32_file_t* source, bool data) {
     char temp[24]; temp_name(o, temp);
     fat32_file_t* made = kalloc(sizeof(*made)), *moved = kalloc(sizeof(*moved)), *replaced = kalloc(sizeof(*replaced));
-    int e = made && moved && replaced ? 0 : -12;
-    if (!e && data) e = r_settle(source);
+    int e = made && moved && replaced ? r_settle(source) : -12;
     uint32_t type = source->mode & S_IFMT, mode = source->mode & 07777;
     if (!e) {
         if (type == S_IFLNK) {

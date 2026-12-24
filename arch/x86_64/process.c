@@ -41,9 +41,9 @@ struct process {
     bool net_shadow;                            /* PR_NEXUS_NET_SHADOW: network configuration changes take no effect (netlink.c) */
     unsigned io_workers;                        /* kabi3: io_uring worker threads among `threads` (task_io_worker) */
     uint8_t prctl_flags;                        /* kabi3: 1 THP_DISABLE, 2 IO_FLUSHER, 4 MDWE refuse-exec-gain, 8 MDWE no-inherit, 16 MEMORY_MERGE */
-    char exit_comm[16]; uint32_t exit_gid;      /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
+    char exit_comm[16]; uint32_t exit_gid; uint8_t exit_cpu;   /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
     uint8_t exit_policy, exit_rt_priority; int8_t exit_nice; bool exit_reset_on_fork;   /* kabi3 r3: sched_get* of the zombie */
-    uint16_t exit_ioprio; uint32_t exit_cpu_mask; uint8_t exit_cpu;                                        /* kabi3 r3: ioprio_get, sched_getaffinity */
+    uint16_t exit_ioprio; uint32_t exit_cpu_mask;                                          /* kabi3 r3: ioprio_get, sched_getaffinity */
 };
 struct task {
     struct task* next;
@@ -2589,8 +2589,7 @@ static int scheduler(bool bsp) {
         cpu_task_stack(chosen->allocation + STACK_BYTES);
         segments_switch_in(&chosen->seg, chosen->space, chosen->fs, chosen->gs); /* TLS slots, LDT, selectors, bases */
         fpu_restore(chosen->fpu);
-        chosen->run_started = native_clock_ns();
-        chosen->quota_charged = chosen->run_started;
+        chosen->run_started = chosen->quota_charged = native_clock_ns();
         if (__builtin_expect(perfprof_on, 0) && chosen->process->pid == 1 && chosen->runnable_since)   /* perfprof.c: run-queue delay */
             perfprof_late(chosen->run_started - chosen->runnable_since, chosen->pid);
         kstat.switches++; c->switches++;

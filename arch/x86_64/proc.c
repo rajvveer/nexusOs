@@ -303,9 +303,8 @@ struct proc_handle* proc_open(const char* path, uint64_t flags, int* error) {
     if (flags & 0x20000) {
         struct node link; *error = resolve(path, false, &link); if (*error) return NULL;
         struct linux_stat st;
-        if ((flags & 0x200000) && magic_link(link.kind)) { node = link; resolved = true; } else   /* the link itself, not what it leads to */
         if ((flags & 0x200000) && link.kind == SYSFS && !sysfs_stat(link.fd, &st) && (st.mode & 0170000) == 0120000) { node = link; resolved = true; }   /* O_PATH|O_NOFOLLOW */
-        else if ((flags & 0x200000) && (link.kind == SELF || link.kind == THREAD_SELF)) { node = link; resolved = true; }
+        else if ((flags & 0x200000) && (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind))) { node = link; resolved = true; }
         else if (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind) || namespace_node(link.kind)) {
             *error = -40; return NULL;
         }
