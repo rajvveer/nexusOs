@@ -1498,6 +1498,8 @@ void fd_release(struct open_file* f) {
         fd_release_test_sleep(f);   /* tests/test_x64_fdrace.py: the disk wait inotify_event's lookup may take, on demand */
         if (memory) memory_file_release(memory);
         disk_orphan_collect();
+        block_io_barrier();   /* and at the end: the caller goes on with the queue that held this description, and a call on it that
+                               * waits for its buffer's page (it closed the gate, blockio.c) has to end first */
         f->releasing = false; prune_pending = true;
     }
 }
@@ -3702,6 +3704,7 @@ bool fd_positional(struct open_file* f) {   /* kabi3: Linux FMODE_PREAD/FMODE_PW
 int64_t fd_transfer(struct open_file* f, uint64_t buffer, uint64_t count, uint64_t offset, bool positional, bool write) {
     fd_pin(f);
     int64_t result = write ? description_write(f, buffer, count, offset, positional) : description_read(f, buffer, count, offset, positional);
+    block_io_barrier();   /* sendfile, splice: as at the end of fd_release, for the pipe or socket on the other side */
     fd_unpin(f); return result;
 }
 static int64_t directory_read(uint64_t fd, uint64_t address, uint64_t capacity) {
