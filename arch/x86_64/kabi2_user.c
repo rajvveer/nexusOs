@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -169,6 +170,7 @@ static void fdinfo(void) {
 /* ---- System V semaphores ---- */
 union semun { int val; struct semid_ds* buf; unsigned short* array; struct seminfo* info; };
 static int semops(int id, unsigned short num, short op, short flags) { struct sembuf b = {num, op, flags}; return semop(id, &b, 1); }
+static void* undo_waiter(void* id) { return semops(*(int*)id, 0, -1, SEM_UNDO) ? id : NULL; }
 static void semaphores(bool root) {
     int id = semget(IPC_PRIVATE, 3, IPC_CREAT | 0600); CHECK(id >= 0);
     union semun arg; struct semid_ds ds; arg.buf = &ds;
@@ -199,6 +201,15 @@ static void semaphores(bool root) {
     child = fork(); CHECK(child >= 0);
     if (!child) { _exit(semops(id, 2, 3, SEM_UNDO) == 0 && semops(id, 1, -1, SEM_UNDO) == 0 ? 0 : 1); }
     CHILD_OK(child); CHECK(semctl(id, 2, GETVAL) == 7 && semctl(id, 1, GETVAL) == 2);
+    /* the process's undo records go (unshare) while one of its threads sleeps in a semop that adds to them */
+    child = fork(); CHECK(child >= 0);
+    if (!child) {
+        pthread_t waiter; void* failed = &waiter; if (pthread_create(&waiter, NULL, undo_waiter, &id)) _exit(1);
+        for (int i = 0; i < 200 && semctl(id, 0, GETNCNT) != 1; i++) sleep_ms(10);
+        if (semctl(id, 0, GETNCNT) != 1 || unshare(CLONE_SYSVSEM) || semops(id, 0, 1, 0)) _exit(2);
+        _exit(pthread_join(waiter, &failed) || failed ? 3 : 0);
+    }
+    CHILD_OK(child); CHECK(semctl(id, 0, GETVAL) == 1);   /* taken by the waiter, given back at its exit */
     /* a wait for zero; IPC_RMID wakes a blocked waiter with EIDRM */
     child = fork(); CHECK(child >= 0);
     if (!child) { int r = semops(id, 2, 0, 0); _exit(r == -1 && errno == EIDRM ? 0 : 1); }

@@ -370,7 +370,7 @@ int task_files_moved(const char* from, const char* to, uint64_t inode, bool dire
         if (!t->executable_inode || t->state == ZOMBIE) continue;
         if (!to) { if (apply && t->executable_inode == inode) t->executable_deleted = true; continue; }
         if (!directory && t->executable_inode != inode) continue;
-        int error = path_moved(t->executable, from, to, apply); if (error) return error;
+        int error = path_moved(t->executable, from, to, apply); if (error && !apply) return error;   /* (kernel.c file_paths_moved) */
     }
     return 0;
 }
@@ -745,6 +745,7 @@ static void terminate(void) {
     /* Linux exit_mm: the last thread drops the mappings (shm_nattch, mapped files) while it can still sleep, before any
      * waitpid can see the exit; the page tables go when the zombie is released */
     if (t->space) { uint64_t peak = space_resident_pages(t->space) * 4; if (peak > p->maxrss_kb) p->maxrss_kb = peak; }   /* kabi3: before the mappings go (LTP getrusage03) */
+    if (p->threads == 1) mqueue_process_gone(p->pid);   /* mq_notify registrations, while it can still sleep (mqueue.c) */
     if (p->threads == 1 && t->space == space_current()) space_exit_mappings();
     /* After the mappings: their steps let other CPUs in, and a tracer that heard of the exit before the zombie state below
      * would find nothing to collect and sleep for good. */
@@ -1336,6 +1337,7 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     clear_child_tid();
     iouring_task_exec(current->pid, current->process->pid);   /* io_uring_task_cancel (iouring.c) */
     kabi3_task_exit(current->pid, true); aio_exit(current->process->pid);   /* robust list, membarrier, AIO contexts */
+    mqueue_process_gone(current->process->pid);   /* mq_notify registrations (mqueue.c) */
     current->rseq = (struct task_rseq){0};
     struct address_space* previous_space = current->space;
     struct descriptor_table* previous_descriptors = current->descriptors;

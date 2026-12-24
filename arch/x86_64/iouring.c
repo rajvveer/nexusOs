@@ -1350,6 +1350,7 @@ static void ring_stat(void* object, struct linux_stat* stat) {
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }
 static const struct object_operations ring_operations = {ring_io, ring_ioctl, ring_ready, ring_source, ring_release, ring_stat};
+bool iouring_descriptor(struct open_file* description) { return is_ring(description); }   /* ipc.c: SCM_RIGHTS refuses it */
 struct memory_file* iouring_mapping(struct open_file* description, uint64_t* offset, uint64_t length) {
     struct iou_ring* r = fd_object(description, &ring_operations); if (!r || r->dead) return NULL;
     uint64_t at = *offset;

@@ -11,8 +11,9 @@
  *   timeouts, ETIMEDOUT; EINTR) unless O_NONBLOCK (EAGAIN); EMSGSIZE, EBADF for the wrong access mode.
  * - mq_notify: SIGEV_NONE, SIGEV_SIGNAL (si_code SI_MESGQ, si_value, the sender's pid/uid), SIGEV_THREAD (glibc: the
  *   32-byte cookie is sent to its netlink socket, NOTIFY_WOKENUP / NOTIFY_REMOVED); one registration per queue (EBUSY),
- *   fired when a message arrives on an empty queue with no blocked receiver, then removed; mq_notify(NULL) or closing
- *   a descriptor in the registering process removes it.
+ *   fired when a message arrives on an empty queue with no blocked receiver, then removed; mq_notify(NULL), closing
+ *   a descriptor in the registering process, its exec and its end remove it (mqueue_process_gone: the process number
+ *   in notify_pid never outlives its process).
  * Locking: the big kernel lock. */
 #include "native.h"
 #include "uaccess.h"
@@ -62,11 +63,11 @@ static uint64_t* user_charge(uint32_t uid) {
     return NULL;
 }
 static void queue_free(struct mqueue* q) {
+    for (struct mqueue** link = &queues; *link; link = &(*link)->next) if (*link == q) { *link = q->next; break; }
     while (q->head) { struct mq_msg* m = q->head; q->head = m->next; kfree(m, sizeof(*m) + m->size); }
     if (q->charge) { uint64_t* c = user_charge(q->charge_uid); if (c) *c -= q->charge < *c ? q->charge : *c; }
-    if (q->nl) fd_unpin(q->nl);
-    for (struct mqueue** link = &queues; *link; link = &(*link)->next) if (*link == q) { *link = q->next; break; }
-    kfree(q, sizeof(*q));
+    struct open_file* nl = q->nl; kfree(q, sizeof(*q));
+    if (nl) fd_unpin(nl);   /* last: closing a socket can sleep, and nobody may find the queue meanwhile */
 }
 static void queue_put(struct mqueue* q) { if (!--q->refs) queue_free(q); }
 static void unlink_queue(struct mqueue* q) {
@@ -77,13 +78,19 @@ static void unlink_queue(struct mqueue* q) {
 static void changed(struct mqueue* q, uint32_t events) { task_wake_channel(q); event_source_changed(q, events); }
 
 /* ---- notification ---- */
-static void notify_remove(struct mqueue* q, bool tell) {
-    if (!q->notify_pid) return;
-    if (q->notify_kind == 2 && q->nl) {
-        if (tell) { q->cookie[31] = 2; netlink_send_raw(q->nl, q->cookie, 32); }   /* NOTIFY_REMOVED */
-        fd_unpin(q->nl); q->nl = NULL;
+static void notify_remove(struct mqueue* q, bool tell) {   /* the caller holds the queue: fd_unpin can sleep */
+    struct open_file* nl = q->nl; if (!q->notify_pid) return;
+    q->notify_pid = 0; q->nl = NULL;
+    if (!nl) return;
+    if (tell) { q->cookie[31] = 2; netlink_send_raw(nl, q->cookie, 32); }   /* NOTIFY_REMOVED */
+    fd_unpin(nl);
+}
+/* The end of a process, or its exec (process.c): its registrations go. The next process with this number never gets them. */
+void mqueue_process_gone(uint32_t pid) {
+    for (bool again = true; again;) {
+        again = false;
+        for (struct mqueue* q = queues; q; q = q->next) if (q->notify_pid == pid) { q->refs++; notify_remove(q, false); queue_put(q); again = true; break; }
     }
-    q->notify_pid = 0;
 }
 static void notify_fire(struct mqueue* q) {
     if (!q->notify_pid || q->receivers) return;
@@ -184,7 +191,10 @@ static int do_open(const char* name, uint64_t flags, uint32_t mode, uint64_t att
     if (!used) return -12;
     if (limit != ~0ULL && (*used + bytes > limit || *used + bytes < *used)) return -24;
     q = kalloc(sizeof(*q)); if (!q) return -12;
-    strcpy(q->name, name); q->ns = ns; q->id = next_id++; q->linked = true; q->refs = 1;
+    for (struct mqueue* other = queues; other;) {   /* numbers wrap (DEVICE_MQUEUE + id stays positive): never one in use */
+        if (other->id != next_id) other = other->next; else { next_id = next_id < 0xFFFFFFF ? next_id + 1 : 1; other = queues; }
+    }
+    strcpy(q->name, name); q->ns = ns; q->id = next_id; next_id = next_id < 0xFFFFFFF ? next_id + 1 : 1; q->linked = true; q->refs = 1;
     q->mode = mode & 07777 & ~filesystem_umask(); q->uid = credentials_kernel_id(c, false, 3); q->gid = credentials_kernel_id(c, true, 3);
     q->atime = q->mtime = q->ctime = realtime_seconds(); q->maxmsg = maxmsg; q->msgsize = msgsize;
     q->charge_uid = ruid; q->charge = bytes; *used += bytes;
@@ -250,7 +260,7 @@ static int64_t timedsend(uint64_t fd, uint64_t address, uint64_t length, uint32_
     struct open_file* f = fd_lookup(fd); struct mqueue* q = f ? queue_of(f) : NULL;
     if (!q) return -9;
     uint64_t status = fd_status_flags(f); if ((status & 3) == 0) return -9;
-    if ((int64_t)length > q->msgsize) return -90;
+    if (length > (uint64_t)q->msgsize) return -90;
     struct mq_msg* m = kalloc(sizeof(*m) + length); if (!m) return -12;
     m->priority = priority; m->size = (uint32_t)length;
     if (length && (!accessible(address, length, false) || copy_from_user(m->data, (const void*)address, length))) { kfree(m, sizeof(*m) + length); return -14; }
@@ -259,7 +269,7 @@ static int64_t timedsend(uint64_t fd, uint64_t address, uint64_t length, uint32_
         if (status & 0x800) { error = -11; break; }
         if (deadline == 1) { error = -110; break; }
         q->senders++; error = deadline ? task_wait_until(q, deadline) : task_wait_channel(q); q->senders--;
-        if (error) { if (error == -110) error = -110; break; }
+        if (error) break;
         status = fd_status_flags(f);
     }
     if (!error) {
@@ -280,8 +290,7 @@ static int64_t timedreceive(uint64_t fd, uint64_t address, uint64_t length, uint
     struct open_file* f = fd_lookup(fd); struct mqueue* q = f ? queue_of(f) : NULL;
     if (!q) return -9;
     uint64_t status = fd_status_flags(f); if ((status & 3) == 1) return -9;
-    if ((int64_t)length < q->msgsize) return -90;
-    if (!accessible(address, length, true)) return -14;
+    if (length < (uint64_t)q->msgsize) return -90;
     fd_pin(f); q->refs++;
     int64_t result = 0;
     while (!q->curmsgs) {
@@ -292,8 +301,9 @@ static int64_t timedreceive(uint64_t fd, uint64_t address, uint64_t length, uint
         status = fd_status_flags(f);
     }
     if (!result) {
-        struct mq_msg* m = q->head;
-        if (copy_to_user((void*)address, m->data, m->size) || (priority_address && (!accessible(priority_address, 4, true) || uput32(priority_address, m->priority)))) result = -14;
+        struct mq_msg* m = q->head;   /* leaves the queue once it has arrived: a bad address loses nothing */
+        if ((m->size && !accessible(address, m->size, true)) || (priority_address && !accessible(priority_address, 4, true)) ||
+            (m->size && copy_to_user((void*)address, m->data, m->size)) || (priority_address && uput32(priority_address, m->priority))) result = -14;
         else {
             q->head = m->next; q->curmsgs--; q->qbytes -= m->size; result = m->size;
             q->atime = q->ctime = realtime_seconds();
