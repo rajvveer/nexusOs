@@ -669,6 +669,63 @@ static void test_exec_threads(const char* self) {
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
     PASS("exec from a multithreaded process with io_uring workers (de_thread)");
 }
+/* What another process sends while its target is inside execve() is pending in the new program. exec may sleep in there: it
+ * ends the old program's requests, that closes files, and a closed file may wait for the disk (with the boot option
+ * test.sleep-delay it always waits: a signal lost there shows in the first round). In every other round a second thread takes
+ * the signals until exec ends it; the one it holds at that moment is the only one that may be missing. */
+static int* exec_taken;
+static void on_exec_signal(int sig) { (void)sig; __atomic_fetch_add(exec_taken, 1, __ATOMIC_RELAXED); }
+static void* exec_taker(void* arg) { sigset_t none; sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &none, NULL); return sleeper(arg); }
+static int exec_signals_left(int fd) {   /* the new program: are those there that the sender counts? 42: all, 43: all but one, 44 less */
+    int want, got = 0; if (read(fd, &want, sizeof(want)) != sizeof(want)) return 2;
+    sigset_t set; sigemptyset(&set); sigaddset(&set, SIGRTMIN); struct timespec now = {0, 0};
+    while (sigtimedwait(&set, NULL, &now) == SIGRTMIN) got++;
+    return got == want ? 42 : got == want - 1 ? 43 : 44;
+}
+static void test_exec_signals(const char* self) {
+    exec_taken = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (exec_taken == MAP_FAILED) { CHECK(!"mmap"); return; }
+    pid_t busy = fork(); CHECK(busy >= 0);
+    if (!busy) {   /* the disk is in use all the time */
+        char data[4096] = {0}; int fd = open("/tmp/kabi3-exec-disk", O_RDWR | O_CREAT, 0600); if (fd < 0) _exit(1);
+        for (;;) if (pwrite(fd, data, sizeof(data), 0) != (ssize_t)sizeof(data) || fsync(fd)) _exit(1);
+    }
+    int most = 0;
+    for (int round = 0; round < 40 && busy > 0 && failures == area_failures; round++) {
+        bool threaded = round & 1; int inside[2], count[2]; *exec_taken = 0;
+        if (pipe2(inside, O_CLOEXEC) || pipe(count)) { CHECK(!"pipe"); break; }
+        pid_t kid = fork(); if (kid < 0) { CHECK(!"fork"); break; }
+        if (!kid) {
+            sigset_t set; sigemptyset(&set); sigaddset(&set, SIGRTMIN); sigprocmask(SIG_BLOCK, &set, NULL);
+            signal(SIGRTMIN, on_exec_signal);
+            pthread_t t; if (threaded && pthread_create(&t, NULL, exec_taker, NULL)) _exit(3);
+            struct ring r; int pipes[8][2]; static char byte[8]; if (ring_init(&r, 8, NULL)) _exit(4);
+            for (int i = 0; i < 8; i++) {   /* requests with the last reference to their files */
+                if (pipe(pipes[i])) _exit(5);
+                struct io_uring_sqe* s = get_sqe(&r); prep(s, IORING_OP_READ, pipes[i][0], &byte[i], 1, (uint64_t)-1, (uint64_t)i); s->flags = i & 1 ? IOSQE_ASYNC : 0;
+            }
+            if (submit(&r) != 8) _exit(6);
+            for (int i = 0; i < 8; i++) close(pipes[i][0]);
+            char fd[16]; snprintf(fd, sizeof(fd), "%d", count[0]); close(count[1]);
+            if (write(inside[1], "x", 1) != 1) _exit(7);
+            execl(self, self, "exec-signals", fd, NULL); _exit(8);
+        }
+        close(inside[1]); close(count[0]); char byte; int sent = 0; union sigval none = {0};
+        CHECK(read(inside[0], &byte, 1) == 1);
+        struct pollfd end = {inside[0], POLLIN, 0};
+        while (poll(&end, 1, 0) == 0) if (!sigqueue(kid, SIGRTMIN, none)) sent++; else if (errno != EAGAIN) break;   /* until exec closed the pipe */
+        int want = sent - __atomic_load_n(exec_taken, __ATOMIC_RELAXED), status = 0; if (want > most) most = want;
+        CHECK(write(count[1], &want, sizeof(want)) == (ssize_t)sizeof(want)); close(count[1]); close(inside[0]);
+        CHECK(waitpid(kid, &status, 0) == kid);
+        if (!WIFEXITED(status) || !(WEXITSTATUS(status) == 42 || (threaded && WEXITSTATUS(status) == 43))) {
+            printf("[64] KABI3 FAIL exec lost signals: round %d, %d sent during exec%s, status 0x%x\n", round, want, threaded ? ", a second thread" : "", status); failures++;
+        }
+    }
+    CHECK(busy <= 0 || (kill(busy, SIGKILL) == 0 && waitpid(busy, NULL, 0) == busy));
+    unlink("/tmp/kabi3-exec-disk"); munmap(exec_taken, 4096);
+    printf("[64] KABI3 signals during exec: up to %d waited for the new program\n", most);
+    CHECK(most > 0);
+    PASS("signals sent during exec are pending in the new program, also those chosen for a thread that exec ends");
+}
 
 /* ---------------- rseq ---------------- */
 extern const unsigned int __rseq_size __attribute__((weak));
@@ -2337,6 +2394,7 @@ static void test_lifetimes(bool root) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-ok")) return 42;
+    if (argc > 2 && !strcmp(argv[1], "exec-signals")) return exec_signals_left(atoi(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "hold")) { char end; return read(atoi(argv[2]), &end, 1) == 0 ? 42 : 1; }   /* test_mqueue: until the parent closes its end */
     if (argc > 1 && !strcmp(argv[1], "rseq-raw")) return rseq_raw();
     bool root = argc > 1 && argv[1][0] == 'r';
@@ -2347,6 +2405,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "poll")) test_uring_poll();
         if (!strncmp(only, "pollx", 5)) { int times = atoi(only + 5) > 0 ? atoi(only + 5) : 20; for (int i = 0; i < times && !failures; i++) test_uring_poll(); printf("[64] KABI3 pollx %d rounds, %d failures\n", times, failures); }   /* kabi3 r3: SMP repeat (POLL_REMOVE race) */
         if (!strcmp(only, "misc")) test_uring_misc();
+        if (!strcmp(only, "exec")) { test_exec_threads(argv[0]); test_exec_signals(argv[0]); }
         if (!strcmp(only, "sandbox")) test_uring_sandbox();
         if (!strcmp(only, "ends")) test_async_ends(root);
         if (!strcmp(only, "audit")) test_audit(root);
@@ -2366,7 +2425,7 @@ int main(int argc, char** argv) {
     }
     test_uring_setup(); test_uring_files(); test_uring_poll(); test_uring_net(); test_uring_misc(); test_uring_sandbox();
     test_async_ends(root);
-    test_exec_threads(argv[0]);
+    test_exec_threads(argv[0]); test_exec_signals(argv[0]);
     test_rseq_glibc(); test_rseq_preempt();
     pid_t kid = fork(); CHECK(kid >= 0);
     if (!kid) {

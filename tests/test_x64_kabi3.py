@@ -19,7 +19,7 @@ Usage: python -I tests/test_x64_kabi3.py [WORKDIR] [--only smp1,smp2,smp4,ext4] 
   --cmdline TEXT   kernel boot options (fw_cfg), for example test.sleep-delay=2000: every sleep inside a system call takes
                    up to 2 ms longer (blockio.c), which shows state used across a sleep
   --image FILE     boot this kernel instead of out/nexus64.img: out/nexus64-debug.img after `build.py build --debug`
-  --area NAME      only one part of /bin/kabi3, for example net, poll, audit, round2, lifetimes or own; "init 300" goes 300 times
+  --area NAME      only one part of /bin/kabi3, for example net, poll, exec, audit, round2, lifetimes or own; "init 300" goes 300 times
                    through the protection of init and pid namespaces, with pauses from 100 ms to none between the steps
 """
 from pathlib import Path
@@ -58,7 +58,7 @@ EXPECT = [
     '[64] KABI3 PASS: io_uring setup', '[64] KABI3 PASS: io_uring files', '[64] KABI3 PASS: io_uring poll',
     '[64] KABI3 PASS: io_uring net', '[64] KABI3 PASS: io_uring misc', '[64] KABI3 PASS: io_uring in a Landlock sandbox',
     '[64] KABI3 PASS: async lifetimes: select', '[64] KABI3 PASS: async lifetimes: a watched', '[64] KABI3 PASS: async lifetimes: io_destroy', '[64] KABI3 PASS: async lifetimes: io_uring',
-    '[64] KABI3 PASS: exec from a multithreaded process',
+    '[64] KABI3 PASS: exec from a multithreaded process', '[64] KABI3 PASS: signals sent during exec',
     '[64] KABI3 PASS: rseq: glibc registration', '[64] KABI3 PASS: rseq: preemption', '[64] KABI3 PASS: rseq raw',
     '[64] KABI3 PASS: POSIX message queues', '[64] KABI3 PASS: openat2', '[64] KABI3 PASS: splice',
     '[64] KABI3 PASS: own state',
