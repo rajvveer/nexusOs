@@ -1,5 +1,6 @@
 /* Screen capture for the desktop portal (xdg-desktop-portal-aurora: Screenshot, ScreenCast), over the control socket.
- *   screenshot [OUTPUT]   + one descriptor (SCM_RIGHTS, a file or memfd opened for writing by the requester)
+ *   screenshot [OUTPUT]   + one descriptor (SCM_RIGHTS, a memfd of the requester). Nothing else is written to: a pipe,
+ *                           a terminal, a socket or a file on a FUSE mount could make Aurora, whose one thread this is, wait.
  *   frame [OUTPUT]          the same, for screen-cast frames
  * Aurora writes "NXFRAME 1 <width> <height> <stride bytes> <x> <y>\n" and the display's composed picture (XRGB8888,
  * the last presented frame: only the active session's windows are ever composed, aurora_session.h) into it. The
@@ -8,6 +9,7 @@
  * primary display. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,9 +26,10 @@ static bool write_all(int fd, const void* data, size_t size) {
 static bool capture(const char* args, struct aurora_control_reply* reply, char* error, size_t size, const char* what) {
     int fd = aurora_control_peer_fd();
     if (fd < 0) { snprintf(error, size, "%s needs a descriptor (SCM_RIGHTS)", what); return false; }
+    if (fcntl(fd, F_GET_SEALS) < 0) { close(fd); snprintf(error, size, "%s writes only into a memfd", what); return false; }
     struct aurora_output* o = NULL; char name[32] = "";
     if (sscanf(args, "%31s", name) == 1) {
-        for (int i = 0; i < aurora_outputs_count() && !o; i++) { struct aurora_output* c = aurora_output_slot(i); if (c && c->enabled && !strcmp(c->name, name)) o = c; }
+        for (int i = 0; i < AURORA_OUTPUTS && !o; i++) { struct aurora_output* c = aurora_output_slot(i); if (c && c->enabled && !strcmp(c->name, name)) o = c; }
         if (!o) { close(fd); snprintf(error, size, "no display %.31s", name); return false; }
     } else o = aurora_output_primary();
     if (o && o->mirror >= 0) o = aurora_output_slot(o->mirror);

@@ -18,6 +18,7 @@
 #define AURORA_CLIPBOARD_H
 #include <stdbool.h>
 #include <stddef.h>
+#include <sys/types.h>
 #include <wayland-server-core.h>
 
 #define AURORA_CLIPBOARD_ENTRIES 25
@@ -34,6 +35,11 @@ void aurora_clipboard_source_gone(const void* source, bool current);
 /* desktop.c, a client receives Aurora's own selection: data goes into fd (the history's copy; fd is the history's now) */
 void aurora_clipboard_serve(int fd, const char* data, size_t size);
 void aurora_clipboard_forget(unsigned uid);   /* that user's session ended */
+/* Writing into a descriptor that came from a client (also aurora_xwm.c). The client shares the open file and can take
+ * O_NONBLOCK away at any time, so aurora_give() does not depend on it: as write(), but EAGAIN instead of waiting. Only for a
+ * descriptor that aurora_give_ok() accepts (a pipe or a stream socket). */
+bool aurora_give_ok(int fd);
+ssize_t aurora_give(int fd, const void* data, size_t size);
 
 /* ---- services of desktop.c ---- */
 bool aurora_host_set_text_selection(const char* data, size_t size);   /* Aurora's own source with the text types */

@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -40,7 +41,7 @@ static bool ready(int fd, short events, int ms) {
 static int shot(const char* file) {
     const char* runtime = getenv("XDG_RUNTIME_DIR"); if (!runtime || runtime[0] != '/') runtime = "/run/user/1000";
     struct sockaddr_un address = {.sun_family = AF_UNIX}; snprintf(address.sun_path, sizeof(address.sun_path), "%s/aurora-control", runtime);
-    int target = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (target < 0) { perror(file); return 1; }
+    int target = memfd_create("nexus-gfx-tool", MFD_CLOEXEC); if (target < 0) { perror("memfd_create"); return 1; }
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s < 0 || connect(s, (struct sockaddr*)&address, sizeof(address))) { perror("aurora-control"); close(target); if (s >= 0) close(s); return 1; }
     char request[] = "screenshot\n"; char control[CMSG_SPACE(sizeof(int))]; memset(control, 0, sizeof(control));
@@ -49,7 +50,6 @@ static int shot(const char* file) {
     struct cmsghdr* header = CMSG_FIRSTHDR(&message); header->cmsg_level = SOL_SOCKET; header->cmsg_type = SCM_RIGHTS; header->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(header), &target, sizeof(int));
     if (sendmsg(s, &message, MSG_NOSIGNAL) != (ssize_t)(sizeof(request) - 1)) { perror("sendmsg"); close(target); close(s); return 1; }
-    close(target);
     char reply[512]; size_t used = 0; bool ok = false, done = false;
     while (!done && used < sizeof(reply) - 1) {
         if (!ready(s, POLLIN, SHOT_MS)) break;
@@ -62,8 +62,12 @@ static int shot(const char* file) {
         }
     }
     close(s);
-    if (!ok) { fprintf(stderr, "nexus-gfx-tool: screenshot failed: %s", used ? reply : "no reply\n"); return 1; }
-    return 0;
+    if (!ok) { close(target); fprintf(stderr, "nexus-gfx-tool: screenshot failed: %s", used ? reply : "no reply\n"); return 1; }
+    int out = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); static char part[65536]; off_t at = 0; ssize_t n = 0;
+    while (out >= 0 && (n = pread(target, part, sizeof(part), at)) > 0 && write(out, part, (size_t)n) == n) at += n;
+    ok = out >= 0 && !n && at; if (out >= 0 && close(out)) ok = false;
+    if (!ok) perror(file);
+    close(target); return ok ? 0 : 1;
 }
 /* HTTP/1.0 to the host test server. Returns the status code (<0: no connection); the body (text) into reply; upload: a file to POST. */
 static int http(const char* address, int port, const char* method, const char* target, const char* upload, char* reply, size_t size) {
