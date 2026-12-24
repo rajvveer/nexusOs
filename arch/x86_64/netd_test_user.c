@@ -4,9 +4,11 @@
  * does, then checks:
  *   - as uid 1000: rtnetlink address/route/link changes, nftables, SIOCSIF*, TUN creation and network sysctls are
  *     refused (EPERM/EACCES); raw sockets stay (owner_raw)
- *   - netd: SET without authorization -> AUTH-REQUIRED; with a wrong password -> DENIED; after the broker authorized
- *     the session (the Aurora dialog's CHECK) -> OK and applied (the address appears, network.conf root-owned), kept
- *     for the next change; a non-administrator -> DENIED; root -> OK
+ *   - netd: the network.conf in the session's own folder (written by the test script) is not taken over
+ *   - netd: SET and APPLY without authorization -> AUTH-REQUIRED; with a wrong password -> DENIED; after the broker
+ *     authorized the session (the Aurora dialog's CHECK) -> OK and applied (the address appears, network.conf
+ *     root-owned), kept for the next change; a non-administrator -> DENIED; root -> OK
+ *   - the firewall's table is replaced as a whole: a second process never sees it missing while settings are applied
  *   - hostile netd requests (bad keys/values, missing END, 9 KiB, NUL bytes, a stalled client, WPA commands that change
  *     state, bad interface names, bad Wi-Fi hex) and hostile broker requests (negative/overflowing uids, missing
  *     fields, long passwords, bad action names, another subject, a stalled client, binary garbage)
@@ -39,7 +41,7 @@
 #include <unistd.h>
 
 #define NEXUS_PW "nexusPass1"
-static int failures;
+static int failures; static bool whole_reply;
 #define CHECK(c) do { if (!(c)) { printf("[64] NETD TEST FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); fflush(stdout); failures++; } } while (0)
 
 static bool exchange(const char* path, const void* request, size_t length, char* reply, size_t size, bool close_write) {
@@ -51,7 +53,7 @@ static bool exchange(const char* path, const void* request, size_t length, char*
     bool ok = !connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, request, length) == (ssize_t)length;
     if (ok && close_write) shutdown(s, SHUT_WR);
     while (ok && used + 1 < size) { ssize_t n = read(s, reply + used, size - 1 - used); if (n <= 0) break; used += (size_t)n; }
-    reply[used] = 0; close(s); reply[strcspn(reply, "\n")] = 0;
+    reply[used] = 0; close(s); if (!whole_reply) reply[strcspn(reply, "\n")] = 0;
     return ok && used > 0;
 }
 static bool netd(const char* request, char* reply, size_t size) { return exchange("/run/nexus-netd.sock", request, strlen(request), reply, size, true); }
@@ -81,6 +83,35 @@ static bool has_address(const char* text) {
         char t[32]; inet_ntop(AF_INET, &((struct sockaddr_in*)i->ifa_addr)->sin_addr, t, sizeof(t)); if (!strcmp(t, text)) found = true;
     }
     freeifaddrs(list); return found;
+}
+
+/* Whether the firewall's table "nexus" exists (a dump of the tables): 1, 0, or -1 */
+static int firewall_table(int fd) {
+    struct { struct nlmsghdr h; uint8_t g[4]; } q = {{sizeof(q), (10 << 8) | 1 /* GETTABLE */, NLM_F_REQUEST | NLM_F_DUMP, 7, 0}, {0}};
+    if (send(fd, &q, sizeof(q), 0) != (ssize_t)sizeof(q)) return -1;
+    char buffer[8192]; struct pollfd p = {fd, POLLIN, 0}; int found = 0;
+    while (poll(&p, 1, 5000) > 0) {
+        ssize_t n = recv(fd, buffer, sizeof(buffer), 0); if (n <= 0) break;
+        for (struct nlmsghdr* h = (void*)buffer; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
+            if (h->nlmsg_type == NLMSG_DONE) return found;
+            if (h->nlmsg_type == NLMSG_ERROR) return -1;
+            if (h->nlmsg_type == (10 << 8) && memmem(h, h->nlmsg_len, "nexus", 6)) found = 1;
+        }
+    }
+    return -1;
+}
+static void firewall_stays(void) {   /* root */
+    char reply[256]; int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER); CHECK(fd >= 0 && firewall_table(fd) == 1);
+    int stop[2]; CHECK(!pipe2(stop, O_CLOEXEC)); fflush(stdout); pid_t watcher = fork();
+    if (!watcher) {
+        close(stop[1]); int looks = 0; struct pollfd p = {stop[0], POLLIN, 0}; close(fd); fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER);
+        while (poll(&p, 1, 0) == 0) { int there = firewall_table(fd); if (there != 1) { printf("[64] NETD TEST firewall table: %d at look %d\n", there, looks); fflush(stdout); _exit(1); } looks++; }
+        printf("[64] NETD TEST firewall table there in %d looks\n", looks); fflush(stdout); _exit(looks >= 20 ? 0 : 2);
+    }
+    close(stop[0]); for (int i = 0; i < 6; i++) CHECK(netd("APPLY\n", reply, sizeof(reply)) && starts(reply, "OK"));
+    close(stop[1]); int status = 0; CHECK(waitpid(watcher, &status, 0) == watcher && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(netd("SET\nfirewall=0\nEND\n", reply, sizeof(reply)) && starts(reply, "OK") && firewall_table(fd) == 0); close(fd);
+    printf("[64] NETD TEST PASS the firewall stays up while the settings are applied again, and goes when it is switched off\n");
 }
 
 static void unprivileged_network(void) {   /* uid 1000 */
@@ -127,6 +158,8 @@ static void session_changes(void) {   /* uid 1000, administrator with a password
     char reply[512];
     CHECK(netd("PING\n", reply, sizeof(reply)) && starts(reply, "OK nexus-netd"));
     CHECK(netd("GET\n", reply, sizeof(reply)) && strstr(reply, "# Managed by NexusOS"));
+    CHECK(netd("APPLY\n", reply, sizeof(reply)) && !strcmp(reply, "AUTH-REQUIRED"));
+    CHECK(netd("APPLY\nAUTH wrongPassword\n", reply, sizeof(reply)) && starts(reply, "DENIED"));
     const char* set = "SET\ndhcp=0\nstatic4=10.0.2.77/24 10.0.2.2\ndns=10.0.2.3,search=corp.test\nfirewall=0\nEND\n";
     CHECK(netd(set, reply, sizeof(reply)) && !strcmp(reply, "AUTH-REQUIRED"));
     char wrong[256]; snprintf(wrong, sizeof(wrong), "SET\nAUTH wrongPassword\ndhcp=0\nstatic4=10.0.2.77/24 10.0.2.2\nEND\n");
@@ -141,6 +174,7 @@ static void session_changes(void) {   /* uid 1000, administrator with a password
     char text[600] = ""; int fd = open("/etc/nexus/network.conf", O_RDONLY); if (fd >= 0) { ssize_t n = read(fd, text, sizeof(text) - 1); text[n > 0 ? n : 0] = 0; close(fd); }
     CHECK(strstr(text, "static4=10.0.2.77/24 10.0.2.2") && strstr(text, "dhcp=0"));
     fd = open("/etc/nexus/network.conf", O_WRONLY); CHECK(fd < 0); if (fd >= 0) close(fd);   /* the session cannot write it */
+    CHECK(netd("APPLY\n", reply, sizeof(reply)) && starts(reply, "OK"));
     /* kept: one more change without a dialog, then back to DHCP */
     CHECK(netd("SET\ndhcp=1\nstatic4=\nEND\n", reply, sizeof(reply)) && starts(reply, "OK"));
     CHECK(!has_address("10.0.2.77"));
@@ -201,6 +235,7 @@ static void hostile_broker(void) {   /* uid 1000 */
 static void non_admin(void) {   /* uid 1001 */
     char reply[256];
     CHECK(netd("SET\ndhcp=1\nEND\n", reply, sizeof(reply)) && starts(reply, "DENIED not-an-administrator"));
+    CHECK(netd("APPLY\n", reply, sizeof(reply)) && starts(reply, "DENIED not-an-administrator"));
     printf("[64] NETD TEST PASS non-administrator denied\n");
 }
 static int as_user(unsigned uid, void (*body)(void)) {
@@ -227,6 +262,9 @@ int main(void) {
     pid_t netd_pid = start("/usr/libexec/nexus-netd", "nexus-netd", "/run/nexus-netd.sock"); CHECK(netd_pid > 0);
     bool leased = false; for (int i = 0; i < 100 && !leased; i++) { leased = has_address("10.0.2.15"); if (!leased) usleep(100000); }
     CHECK(leased);   /* the boot settings (dhcp=1): the kernel's DHCP client got QEMU's lease */
+    char settings[900]; whole_reply = true;   /* the session's own file says firewall=1, allow_tcp=22,8080 */
+    CHECK(!access("/home/nexus/.aurora/network.conf", R_OK) && netd("GET\n", settings, sizeof(settings)) && strstr(settings, "firewall=0\n") && strstr(settings, "allow_tcp=22\n"));
+    whole_reply = false; printf("[64] NETD TEST PASS the settings in the session's own folder are not taken over\n");
     CHECK(as_user(1000, unprivileged_network) == 0);
     CHECK(as_user(1000, session_changes) == 0);
     CHECK(as_user(1000, hostile_netd) == 0);
@@ -234,8 +272,8 @@ int main(void) {
     CHECK(as_user(1001, non_admin) == 0);
     char reply[256];   /* root: authorized without the broker's challenge */
     CHECK(netd("SET\ndhcp=1\nfirewall=1\nallow_tcp=22,80\nEND\n", reply, sizeof(reply)) && starts(reply, "OK"));
-    CHECK(netd("SET\nfirewall=0\nEND\n", reply, sizeof(reply)) && starts(reply, "OK"));
     printf("[64] NETD TEST PASS root changes without a dialog\n");
+    firewall_stays();
     if (fat) {   /* kernel policy: /var/lib/nexus root-private, /etc/nexus root-writable */
         mkdir("/var/lib/nexus", 0700); int fd = open("/var/lib/nexus/probe", O_WRONLY | O_CREAT | O_TRUNC, 0600); CHECK(fd >= 0 && write(fd, "x", 1) == 1); if (fd >= 0) close(fd);
         pid_t pid = fork();

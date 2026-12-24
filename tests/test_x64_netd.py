@@ -4,11 +4,12 @@ python -I tests/test_x64_netd.py WORK [--smp 1,2] [--roots fat,ext4]
 
 For each root type (a FAT32 copy of out/apps64.img, an ext4 copy of out/apps64-ext4.img) and CPU count the disk gets
 /sbin/init = out/netd_test_user.elf (arch/x86_64/netd_test_user.c, root through /nexus/init-as-root),
-/usr/libexec/{nexus-netd,nexus-polkitd,nexus-auth}, accounts nexus (1000, sudo, password) and alice (1001), and - FAT32
-only - the session's old /home/nexus/.aurora/network.conf, which nexus-netd must import once. The driver starts the broker
-and netd as Aurora's root phase does and checks (netd_test_user.c): uid 1000 gets EPERM for rtnetlink/nftables/
-SIOCSIF*/TUN/sysctl changes; netd answers AUTH-REQUIRED, refuses a wrong password, applies a broker-authorized change
-(kept 5 minutes), denies a non-administrator, lets root change without a dialog; hostile netd and broker requests are
+/usr/libexec/{nexus-netd,nexus-polkitd,nexus-auth}, accounts nexus (1000, sudo, password) and alice (1001), and the
+session's old /home/nexus/.aurora/network.conf, which nexus-netd must not take over (every program of the user can write
+it). The driver starts the broker and netd as Aurora's root phase does and checks (netd_test_user.c): uid 1000 gets EPERM
+for rtnetlink/nftables/SIOCSIF*/TUN/sysctl changes; netd answers AUTH-REQUIRED to SET and APPLY, refuses a wrong password,
+applies a broker-authorized change (kept 5 minutes), denies a non-administrator, lets root change without a dialog, and
+the firewall's table is there all the time while settings are applied again; hostile netd and broker requests are
 refused; on FAT32 /var/lib/nexus is root-private and /etc/nexus root-writable. QEMU TCG (-cpu max), user networking with
 an e1000e (DHCP lease 10.0.2.15)."""
 from pathlib import Path
@@ -33,16 +34,16 @@ ETC = {
     'group': 'root:x:0:\nshadow:x:42:\nsudo:x:27:nexus\n' + ''.join(f'{n}:x:{u}:\n' for n, u, _, _, _ in ACCOUNTS),
     'shadow': 'root:%s:20000:0:99999:7:::\n' % sha512_crypt('rootSecret8', 'RootSaltValue123')
               + ''.join('%s:%s:20000:0:99999:7:::\n' % (n, sha512_crypt(p, s)) for n, _, _, p, s in ACCOUNTS)}
-LEGACY = '# Managed by NexusOS Aurora Network settings\ndhcp=1\nstatic4=\ndns=\nfirewall=0\nallow_tcp=22,8080\nslaac=1\nstatic6=\n'
+SESSION = '# Managed by NexusOS Aurora Network settings\ndhcp=1\nstatic4=\ndns=\nfirewall=1\nallow_tcp=22,8080\nslaac=1\nstatic6=\n'
 
 def fat_disk(path):
     shutil.copyfile(OUT / 'apps64.img', path); staged = args.work / 'staged'; staged.mkdir(exist_ok=True)
     for name, text in ETC.items(): (staged / name).write_text(text, newline='\n')
-    (staged / 'legacy').write_text(LEGACY, newline='\n'); (staged / 'marker').write_bytes(b'1')
+    (staged / 'session').write_text(SESSION, newline='\n'); (staged / 'marker').write_bytes(b'1')
     fatput.main(['fatput', str(path), 'mkdir', 'usr/libexec', 'mkdir', 'home/nexus/.aurora', 'mkdir', 'var/lib',
                  'put', str(OUT / 'netd_test_user.elf'), 'sbin/init', 'put', str(OUT / 'nexus-netd.elf'), 'usr/libexec/nexus-netd',
                  'put', str(OUT / 'nexus-polkitd.elf'), 'usr/libexec/nexus-polkitd', 'put', str(OUT / 'nexus-auth.elf'), 'usr/libexec/nexus-auth',
-                 *[x for n in ETC for x in ('put', str(staged / n), 'etc/' + n)], 'put', str(staged / 'legacy'), 'home/nexus/.aurora/network.conf',
+                 *[x for n in ETC for x in ('put', str(staged / n), 'etc/' + n)], 'put', str(staged / 'session'), 'home/nexus/.aurora/network.conf',
                  'put', str(staged / 'marker'), 'nexus/init-as-root'])
     shutil.rmtree(staged)
 
@@ -55,6 +56,7 @@ def ext4_disk(path):
         w.put_file(str(OUT / 'nexus-auth.elf'), 'usr/libexec/nexus-auth', mode=0o4755, uid=0, gid=0)
         w.put_bytes(ETC['passwd'].encode(), 'etc/passwd', mode=0o644); w.put_bytes(ETC['group'].encode(), 'etc/group', mode=0o644)
         w.put_bytes(ETC['shadow'].encode(), 'etc/shadow', mode=0o640, uid=0, gid=42)
+        w.put_bytes(SESSION.encode(), 'home/nexus/.aurora/network.conf', mode=0o644, uid=1000, gid=1000)
         w.put_bytes(b'1', 'nexus/init-as-root', mode=0o644)
     finally: w.close()
 
@@ -76,7 +78,7 @@ for root in args.roots.split(','):
         lines = [l for l in log.splitlines() if 'NETD' in l or 'POLKIT' in l or 'NETWORK SETTINGS' in l or 'FAULT' in l]
         for l in lines: print('   ', l.strip()[:200])
         ok = p.returncode == 33 and '[64] NETD TEST ALL PASSED' in log and 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log
-        if root == 'fat': ok = ok and '[64] NETD imported /home/nexus/.aurora/network.conf' in log and 'allow_tcp=22,8080' in log
+        ok = ok and 'allow_tcp=22,8080' not in log   # (the boot step's line names the settings it applied)
         if ok: print(f'PASS {tag} in {time.monotonic() - started:.0f} s', flush=True)
         else: failed.append(tag); print(f'FAIL {tag} (exit {p.returncode})\n' + log[-4000:], flush=True)
 print(('FAIL netd: ' + ','.join(failed)) if failed else 'PASS netd: root network service, authorization, hostile requests', flush=True)

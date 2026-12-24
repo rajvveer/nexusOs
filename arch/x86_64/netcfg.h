@@ -13,7 +13,7 @@
 #include <stddef.h>
 
 #define NETCFG_CONF "/etc/nexus/network.conf"
-#define NETCFG_USER_CONF "/home/nexus/.aurora/network.conf"   /* before nexus-netd: the session's own copy (FAT32) */
+#define NETCFG_USER_CONF "/home/nexus/.aurora/network.conf"   /* before nexus-netd: the session's own copy (FAT32). Never for root: any program of the user can write it */
 #define NETCFG_SOCKET "/run/nexus-netd.sock"
 #define NETCFG_ACTION "org.nexus.network.configure"
 #define NETCFG_MARKER "# Managed by NexusOS Aurora Network settings"

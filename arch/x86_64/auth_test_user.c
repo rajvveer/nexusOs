@@ -3,10 +3,11 @@
  * set-user-ID root) used once to make nexus an administrator. Every helper answer is checked (exit status AURORA_AUTH_*):
  *   status (privileged, writable); /etc/shadow unreadable to the user; LD_PRELOAD ignored by the set-ID helper (AT_SECURE)
  *   while a plain program loads it; verify right/wrong; a non-administrator cannot add users, change others' passwords or
- *   grant rights; own password change (wrong old refused); five wrong root passwords throttle root's checks (even the
- *   right one, also from three parallel helpers) while nexus still verifies; path-like and over-long input refused;
- *   as an administrator: useradd (uid 1001, private group, /home/alice 0700), admin grant, no self-demotion or
- *   self-deletion, userdel. Log: [64] AUTHTEST ... ; failures: [64] AUTHTEST FAIL. */
+ *   grant rights; own password change (wrong old refused; the new shadow file is never open to the caller's group); five wrong root
+ *   passwords throttle root's checks (even the right one, also from three parallel helpers, also when the caller lets no
+ *   file grow and ignores SIGCHLD and SIGXFSZ) while nexus still verifies; path-like and over-long input refused;
+ *   as an administrator: useradd (uid 1001, private group, /home/alice 0700; no names of system accounts or groups),
+ *   admin grant, no self-demotion or self-deletion, userdel. Log: [64] AUTHTEST ... ; failures: [64] AUTHTEST FAIL. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -24,7 +26,7 @@
 #define PASS(...) do { printf("[64] AUTHTEST PASS " __VA_ARGS__); printf("\n"); fflush(stdout); } while (0)
 static const char* ROOT_PW = "rootSecret8", *NEXUS_PW = "nexusPass1", *NEW_PW = "nexusNew22";
 static char out[256];
-static char* const* environment;
+static char* const* environment; static bool hostile;   /* hostile: what the caller leaves behind for the helper (privileged.h) */
 
 /* Run the helper with argv (NULL-terminated, without the program) and stdin text; exit status, first output line in out. */
 static int helper_env(const char* in, char* const* env, const char* const* args) {
@@ -33,6 +35,7 @@ static int helper_env(const char* in, char* const* env, const char* const* args)
     if (!pid) {
         dup2(pin[0], 0); dup2(pout[1], 1);
         const char* argv[8] = {"nexus-auth"}; for (int i = 0; i < 6 && args[i]; i++) argv[i + 1] = args[i];
+        if (hostile) { struct rlimit none = {0, 0}; sigset_t all; sigfillset(&all); signal(SIGCHLD, SIG_IGN); signal(SIGXFSZ, SIG_IGN); sigprocmask(SIG_SETMASK, &all, NULL); setrlimit(RLIMIT_FSIZE, &none); }
         execve(AURORA_HELPER, (char* const*)argv, env); _exit(120);
     }
     close(pin[0]); close(pout[1]);
@@ -95,18 +98,22 @@ int main(int argc, char** argv, char** envp) {
     PASS("a non-administrator cannot add users, change root's password or grant rights");
 
     snprintf(line, sizeof(line), "wrong-old\n%s\n", NEW_PW); CHECK(HELPER(line, "passwd", "nexus") == AURORA_AUTH_WRONG);
+    fflush(stdout); pid_t reader = fork(); CHECK(reader >= 0);
+    if (!reader) for (;;) if (open("/etc/shadow+", O_RDONLY | O_CLOEXEC) >= 0) _exit(1);   /* the file that becomes /etc/shadow */
     snprintf(line, sizeof(line), "%s\n%s\n", NEXUS_PW, NEW_PW); CHECK(HELPER(line, "passwd", "nexus") == AURORA_AUTH_OK);
+    CHECK(!kill(reader, SIGKILL) && waitpid(reader, &status, 0) == reader && WIFSIGNALED(status)); struct stat shadow;
+    CHECK(!stat("/etc/shadow", &shadow) && shadow.st_uid == 0 && shadow.st_gid == 42 && (shadow.st_mode & 07777) == 0640 && !exists("/etc/shadow+"));
     snprintf(line, sizeof(line), "%s\n", NEW_PW); CHECK(HELPER(line, "verify", "nexus") == AURORA_AUTH_OK);
     snprintf(line, sizeof(line), "%s\n", NEXUS_PW); CHECK(HELPER(line, "verify", "nexus") == AURORA_AUTH_WRONG);
-    PASS("own password changed (a wrong old password refused)");
+    PASS("own password changed (a wrong old password refused; nobody could read the new shadow file while it was written)");
 
-    for (int i = 0; i < 5; i++) CHECK(HELPER("guess\n", "verify", "root") == AURORA_AUTH_WRONG);
-    snprintf(line, sizeof(line), "%s\n", ROOT_PW); CHECK(HELPER(line, "verify", "root") == AURORA_AUTH_THROTTLED);
+    hostile = true; for (int i = 0; i < 5; i++) CHECK(HELPER("guess\n", "verify", "root") == AURORA_AUTH_WRONG);
+    snprintf(line, sizeof(line), "%s\n", ROOT_PW); CHECK(HELPER(line, "verify", "root") == AURORA_AUTH_THROTTLED); hostile = false;
     pid_t kids[3];
     for (int i = 0; i < 3; i++) { kids[i] = fork(); CHECK(kids[i] >= 0); if (!kids[i]) _exit(HELPER(line, "verify", "root")); }
     for (int i = 0; i < 3; i++) CHECK(waitpid(kids[i], &status, 0) == kids[i] && WIFEXITED(status) && WEXITSTATUS(status) == AURORA_AUTH_THROTTLED);
     snprintf(line, sizeof(line), "%s\n", NEW_PW); CHECK(HELPER(line, "verify", "nexus") == AURORA_AUTH_OK);
-    PASS("throttle: 5 wrong root passwords stop root's checks for 60 s (also 3 parallel helpers); nexus unaffected");
+    PASS("throttle: 5 wrong root passwords stop root's checks for 60 s (also 3 parallel helpers, also with FSIZE 0 and SIGCHLD ignored); nexus unaffected");
 
     CHECK(HELPER("x\n", "verify", "../../etc/passwd") == AURORA_AUTH_INVALID);
     CHECK(open("/var/lib/nexus-auth/root", O_RDONLY | O_CLOEXEC) < 0 && errno == EACCES);   /* the tally is root's */
@@ -120,6 +127,9 @@ int main(int argc, char** argv, char** envp) {
     if (!pid) { char* args[] = {"/bin/authtest-root", "promote", NULL}; execve(args[0], args, envp); _exit(120); }
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status) && file_has("/etc/group", "sudo:x:27:nexus\n"));
     snprintf(line, sizeof(line), "%s\nalicePw1\n", NEW_PW);
+    static const char* const taken[] = {"root", "nexus", "shadow", "sudo", "wheel"};   /* accounts, and groups that would become the new account's own */
+    for (unsigned i = 0; i < sizeof(taken) / sizeof(*taken); i++) CHECK(HELPER(line, "useradd", taken[i], "Taken", "0") == AURORA_AUTH_INVALID);
+    CHECK(HELPER(line, "useradd", "alice", "Alice Example", "yes") == AURORA_AUTH_INVALID && !file_has("/etc/passwd", "alice:"));
     CHECK(HELPER(line, "useradd", "alice", "Alice Example", "0") == AURORA_AUTH_OK && !strcmp(out, "created alice uid=1001"));
     struct stat st; CHECK(!stat("/home/alice", &st) && S_ISDIR(st.st_mode) && st.st_uid == 1001 && st.st_gid == 1001 && (st.st_mode & 0777) == 0700);
     CHECK(file_has("/etc/passwd", "alice:x:1001:1001:Alice Example:/home/alice:/bin/bash\n") && file_has("/etc/group", "alice:x:1001:\n"));
@@ -128,7 +138,7 @@ int main(int argc, char** argv, char** envp) {
     CHECK(HELPER(line, "admin", "nexus", "0") == AURORA_AUTH_DENIED && HELPER(line, "userdel", "nexus") == AURORA_AUTH_DENIED);
     CHECK(HELPER(line, "userdel", "alice") == AURORA_AUTH_OK && !file_has("/etc/passwd", "alice:") && file_has("/etc/group", "sudo:x:27:nexus\n"));
     CHECK(HELPER("alicePw1\n", "verify", "alice") == AURORA_AUTH_UNKNOWN_USER);
-    PASS("administrator: useradd (uid 1001, group, /home/alice 0700), admin grant, no self-demotion or self-deletion, userdel");
+    PASS("administrator: useradd (uid 1001, group, /home/alice 0700; no names of system accounts and groups), admin grant, no self-demotion or self-deletion, userdel");
     puts("[64] AUTHTEST ALL PASSED"); fflush(stdout);
     return 0;
 }

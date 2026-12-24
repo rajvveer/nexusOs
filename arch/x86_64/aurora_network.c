@@ -19,8 +19,9 @@
  * is written to /etc/nftables.conf when that file is absent or ours, so Debian's `nft -f /etc/nftables.conf` loads the
  * same rules (netcfg.c). The session has no network administration rights: Apply sends the settings to nexus-netd (root),
  * which asks nexus-polkitd (org.nexus.network.configure, auth_admin_keep); "AUTH-REQUIRED" opens the Aurora
- * authentication dialog and the request is repeated. `aurora-app network --apply` asks nexus-netd to apply the saved
- * settings; without nexus-netd (an older disk) it applies them itself, which needs root (Aurora's root phase).
+ * authentication dialog and the request is repeated. `aurora-app network --apply`: nexus-netd applied the saved settings
+ * at its start, and does it once more for root; without nexus-netd (an older disk) it applies them itself, which needs
+ * root (Aurora's root phase).
  * Wi-Fi is aurora_wifi.c, Bluetooth aurora_bluetooth.c. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -57,10 +58,10 @@ void aurora_wifi_boot(void);
 
 static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
-/* The system settings; before nexus-netd imported them, the session's own copy (FAT32 desktops) wins. */
+/* The system settings; without nexus-netd the session's own copy (FAT32 desktops) wins, but root never reads that one. */
 static void load_settings(struct netcfg* s) {
     netcfg_defaults(s); netcfg_load_file(s, NETCFG_CONF);
-    if (!netd_available()) netcfg_load_file(s, NETCFG_USER_CONF);
+    if (geteuid() != 0 && !netd_available()) netcfg_load_file(s, NETCFG_USER_CONF);
 }
 /* Apply through nexus-netd (authorization: the broker, the dialog on AUTH-REQUIRED) */
 static bool apply_settings(const struct netcfg* s) {
@@ -78,14 +79,15 @@ static bool apply_settings(const struct netcfg* s) {
 }
 int aurora_network_apply(void) {
     char reply[300];
-    if (netd_request("APPLY\n", reply, sizeof(reply), false, NULL)) {   /* nexus-netd applied them at its start: once more */
+    if (geteuid() != 0 && netd_available()) { puts("[64] NETWORK SETTINGS APPLIED by nexus-netd at its start"); fflush(stdout); return 0; }   /* (it answers only after that; once more is a change that needs an authorization) */
+    if (netd_request("APPLY\n", reply, sizeof(reply), false, NULL)) {
         reply[strcspn(reply, "\n")] = 0; printf("[64] NETWORK SETTINGS APPLIED by nexus-netd: %s\n", reply); fflush(stdout);
         return strncmp(reply, "OK", 2) ? 1 : 0;
     }
     struct netcfg s; load_settings(&s);   /* no service (an older disk): only root can (Aurora's root phase) */
     char why[64]; if (netcfg_validate(&s, why, sizeof(why))) { printf("[64] NETWORK SETTINGS invalid (%s): defaults\n", why); netcfg_defaults(&s); }
     int errors = netcfg_apply(&s, true, NULL, message, sizeof(message));
-    aurora_wifi_boot();                          /* saved Wi-Fi networks reconnect */
+    if (geteuid() != 0) aurora_wifi_boot();      /* saved Wi-Fi networks reconnect (their file is the user's: no wpa_supplicant of root's reads it) */
     printf("[64] NETWORK SETTINGS APPLIED dhcp=%d static4=%s dns=%s firewall=%d allow_tcp=%s slaac=%d static6=%s errors=%d %s\n",
            s.dhcp, s.static4[0] ? s.static4 : "-", s.dns[0] ? s.dns : "-", s.firewall, s.allow_tcp, s.slaac, s.static6[0] ? s.static6 : "-",
            errors, errors ? message : "");
