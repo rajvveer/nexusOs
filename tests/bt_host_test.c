@@ -493,6 +493,11 @@ static int legitimate(void) {
         pair(type, 3, 1, true, false); CHECK(refused() && user[1].asked == 1, "%s, a device without display starts, the other user says no: %s", name, told()); forget();
         pair(type, 1, 3, true, true); CHECK(bonded_as(weak) && !user[1].asked, "%s, pairing with a device without display: %s", name, told()); forget();
     }
+    pair(0, 3, 1, true, true); forget(); client_level = 3;                  /* HIGH, asked for on a device that cannot compare numbers (BlueZ's l2cap-tester: "SSP - Success 2") */
+    struct pair_of own = connect_pair(false, false, 0x1001, 1); client_level = 0;
+    CHECK(own.server >= 0 && level_of(own.client) == 2, "our program gets what such a device can have, and BT_SECURITY says so: %d", level_of(own.client));
+    CHECK(!set_security(own.client, 3), "asked for again on the open socket"); on_air(1000); transfer_check("L2CAP on a device without display", own.client, own.server, 20000, 600, 0); close_pair(own); forget();
+    pair(0, 1, 3, true, true); client_level = 1; own = connect_pair(false, false, 0x1003, 3); client_level = 0; CHECK(own.server < 0, "its service of level HIGH is not reached with such a key"); close_pair(own); forget();
     pair(1, 2, 0, true, true); CHECK(bonded_as(3) && user[1].shown, "LE, a passkey is typed: %s", told()); forget();
     memset(user, 0, sizeof(user)); { uint8_t q[8]; memcpy(q, radio[1].address, 6); q[6] = 1; q[7] = 2; user[0].wrong = true; manage(0, 0x0019, q, 8); on_air(5000); } CHECK(refused() && user[1].shown, "LE, a wrong passkey: %s", told()); forget();
     liars();

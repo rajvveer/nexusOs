@@ -804,7 +804,8 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   (`bt_conn_secure`: encryption on, key size known and at least 7 bytes, worth of the key), also while it is connected; the
   user is asked for every pairing without a comparison that he did not start; a key made without a comparison never replaces
   a stored one by itself; what a peer can make the kernel keep has a limit (32 channels per link, 256 unread frames per
-  socket, one accepted RFCOMM session per link). After a wait (`bt_conn_security` false) ask again when the link is idle: the
+  socket, one accepted RFCOMM session per link). One exception, as in Linux: a channel that our own program opens with HIGH on a
+  device without input and output goes on with MEDIUM (`settle_for_medium`, l2cap-tester "SSP - Success 2"). After a wait (`bt_conn_security` false) ask again when the link is idle: the
   attempt that ran may have been somebody else's.
 - **Bluetooth limits**: no SCO/eSCO or ISO (no Bluetooth audio: HFP/A2DP need SCO/ISO + PipeWire), no BNEP, no
   HIDP/uhid (Bluetooth keyboards/mice), no /dev/rfkill, no LE privacy (RPA generation/resolution), legacy advertising/
