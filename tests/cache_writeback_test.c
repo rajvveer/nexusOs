@@ -30,7 +30,17 @@ void spin_acquire(volatile int* lock) { assert(!*lock); *lock = 1; }
 void spin_release(volatile int* lock) { assert(*lock == 1); *lock = 0; }
 bool memory_pressure(void) { return false; }
 bool signals_interrupt_pending(void) { return false; }
+bool signals_fatal_pending(void) { return false; }
 bool task_exiting(void) { return false; }
+bool task_in_user_access(void) { return false; }
+uint64_t task_starved(void) { return 0; }
+/* Files of a FUSE daemon take a path of their own (shmem.c daemon_*); this test has none. */
+bool mount_waits_for_daemon(const fat32_file_t* file) { (void)file; return false; }
+void native_daemon_flush(bool now) { (void)now; abort(); }
+int task_wait_channel_killable(void* channel) { (void)channel; abort(); }
+void task_wake_channel(void* channel) { (void)channel; abort(); }
+void* kalloc(uint64_t size) { (void)size; abort(); }
+void kfree(void* object, uint64_t size) { (void)object; (void)size; abort(); }
 bool swap_file_busy(const struct memory_file* file) { (void)file; return false; }
 bool swap_writable(void) { return false; }
 void reclaim_wake(void) { abort(); }
@@ -40,6 +50,10 @@ void swap_free(uint64_t value) { (void)value; abort(); }
 uint64_t swap_read(uint64_t value, bool may_oom, int* error) { (void)value; (void)may_oom; (void)error; abort(); }
 uint64_t swap_out_page(uint64_t frame, bool dirty) { (void)frame; (void)dirty; abort(); }
 void memory_file_audit_free(struct memory_file* file) { (void)file; abort(); }
+volatile bool memcg_on; struct cgroup* volatile memcg_scope;   /* cgroup.c: no control groups here */
+void memory_frame_memcg_kind(uint64_t frame, unsigned kind) { (void)frame; (void)kind; abort(); }
+bool memory_frame_in_memcg_scope(uint64_t frame) { (void)frame; abort(); }
+struct memory_file* mount_file_cache(const fat32_file_t* disk, bool create) { (void)disk; (void)create; return NULL; }   /* mount.c: no filesystem with its own cache */
 uint32_t audit_sum(const void* data, uint64_t count) { (void)data; (void)count; abort(); }
 void audit_report(const char* what, const char* name, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     (void)what; (void)name; (void)a; (void)b; (void)c; (void)d; abort();
@@ -47,14 +61,19 @@ void audit_report(const char* what, const char* name, uint64_t a, uint64_t b, ui
 void memory_file_invalidate_range(struct memory_file* file, uint64_t first, uint64_t last) {
     (void)file; (void)first; (void)last; abort();
 }
-uint64_t arena_alloc(uint64_t count) {
-    static uint8_t buffer[RUN_BUFFER_PAGES * PAGE];
-    assert(count == sizeof(buffer)); return (uint64_t)buffer;
-}
+static uint8_t run_buffer[RUN_BUFFER_PAGES * PAGE];
+uint64_t arena_alloc(uint64_t count) { assert(count == sizeof(run_buffer)); return (uint64_t)run_buffer; }
+void arena_free(uint64_t address, uint64_t count) { (void)count; assert(address == (uint64_t)run_buffer); }
 static unsigned completed;
 void disk_writeback_complete(bool all, bool wrote) { assert(all && wrote); completed++; }
 bool disk_inode_live(const fat32_file_t* file) { return memory_file_disk_find(file) != NULL; }
-int fat32_dispose_file(fat32_file_t* file) { assert(file->detached); disposed++; file->first = file->size = 0; return 0; }
+static unsigned closes, fail_dispose;   /* closes of other tasks that come in while a disposal waits; disposals that fail */
+int fat32_dispose_file(fat32_file_t* file) {
+    assert(file->detached); disposed++;
+    if (closes) { closes--; disk_orphan_collect(); }
+    if (fail_dispose) { fail_dispose--; return -1; }
+    file->first = file->size = 0; return 0;
+}
 uint64_t page_alloc(void) {
     for (unsigned i = 0; i < 256; i++) if (!allocations[i].refs) {
         void* p = _aligned_malloc(4096, 4096); assert(p); memset(p, 0, 4096);
@@ -191,4 +210,17 @@ int main(void) {
     assert(!memory_file_pinned_pages());
     memory_file_release(replacement); assert(allocated == disk_inode_pages() && memory_file_disk_pages() == 0);
     puts("PASS stable inode identities across 700 moves/unlinks, slot reuse, orphan data survives reclaim and last-reference reclamation");
+    /* The disposal of an unlinked file waits (a FUSE daemon's RELEASE), and other tasks close files meanwhile. */
+    unsigned pages = allocated; disposed = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        fat32_file_t gone = {.dir_lba = 3000000 + i, .native_ino = 0x7000000000000000ULL + i, .detached = true};
+        orphan = disk_orphan_prepare(); assert(orphan); disk_orphan_adopt(orphan, &gone);
+    }
+    closes = 2; disk_orphan_collect();
+    assert(disposed == 3 && allocated == pages && !orphans);
+    fat32_file_t gone = {.dir_lba = 3000003, .native_ino = 0x7000000000000003ULL, .detached = true};
+    orphan = disk_orphan_prepare(); assert(orphan); disk_orphan_adopt(orphan, &gone);
+    fail_dispose = 1; disk_orphan_collect(); assert(disposed == 4 && orphans == orphan);
+    disk_orphan_collect(); assert(disposed == 5 && allocated == pages && !orphans);
+    puts("PASS unlinked files are given back once while other closes come in, and again after a failure");
 }
