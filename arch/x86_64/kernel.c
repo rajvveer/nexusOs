@@ -3510,7 +3510,9 @@ int fd_description_stat(struct open_file* f, struct linux_stat* st) {
     if (f->kind == FD_MEMORY) { memory_file_stat(f->memory, st); return 0; }
     if (f->kind == FD_DEVICE) { device_description_stat(f->device, &f->input, st); return 0; }
     if (f->kind == FD_PROC) return proc_stat(f->proc, st);
-    if (f->kind == FD_OBJECT) { f->ops->stat(f->object, st); return 0; }
+    if (f->kind == FD_OBJECT) {   /* an anonymous object without a number of its own shows the description's (never its address) */
+        f->ops->stat(f->object, st); if (st->dev == 6 && !st->ino) st->ino = f->id; return 0;
+    }
     stat_fill(f->kind == FD_FILE ? &f->file : NULL, f->path, st);
     if (f->kind != FD_FILE) {
         st->uid = credentials_visible_id(f->owner_uid, false); st->gid = credentials_visible_id(f->owner_gid, true);

@@ -177,7 +177,7 @@ struct iou_ring {
     struct memory_file *rmem, *smem; uint64_t *rpage, *spage; unsigned rpages, spages;
     uint32_t sq_head, cq_tail;
     uint32_t owner, issuer, submitter, sq_tid, sq_idle_ms, clock;   /* submitter: the thread that submits inline just now */
-    uint32_t id, uid; uint64_t charged;     /* the user who made it, and what it holds of kernel memory (ring_charge) */
+    uint32_t uid; uint64_t charged;         /* the user who made it, and what it holds of kernel memory (ring_charge) */
     struct iou_req* reqs; unsigned live, room, inflight, timeouts_by_count; uint64_t cq_events;   /* room: requests charged for */
     struct iou_req *defer, *defer_tail;
     struct iou_req *ready, *ready_tail; bool issuing;   /* chain members to issue (no recursion) */
@@ -1420,7 +1420,7 @@ static int64_t ring_io(void* object, const struct iovec64* v, unsigned count, ui
 }
 static int ring_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) { (void)object; (void)command; (void)argument; (void)flags; return -25; }
 static void ring_stat(void* object, struct linux_stat* stat) {
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = ((struct iou_ring*)object)->id; stat->nlink = 1; stat->mode = 0600;
+    (void)object; memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->nlink = 1; stat->mode = 0600;
     stat->uid = credentials_visible_id(credentials_kernel_id(credentials_current(), false, 1), false);
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }
@@ -1483,7 +1483,6 @@ struct params {
     uint32_t sq_off[8]; uint64_t sq_user; uint32_t cq_off[8]; uint64_t cq_user;
 };
 _Static_assert(sizeof(struct params) == 120, "io_uring_params ABI");
-static uint32_t ring_ids;
 static uint32_t pow2(uint32_t v) { uint32_t p = 1; while (p < v) p <<= 1; return p; }
 static int64_t setup_call(uint32_t entries, uint64_t address) {
     struct params p;
@@ -1509,7 +1508,7 @@ static int64_t setup_call(uint32_t entries, uint64_t address) {
         cq = pow2(p.cq_entries); if (cq < sq) return -22;
     }
     struct iou_ring* r = kalloc(sizeof(*r)); if (!r) return -12;
-    r->refs = 1; r->setup = p.flags; r->sq_entries = sq; r->cq_entries = cq; r->next_timeout = ~0ULL; r->id = ++ring_ids; r->uid = task_kernel_uid();
+    r->refs = 1; r->setup = p.flags; r->sq_entries = sq; r->cq_entries = cq; r->next_timeout = ~0ULL; r->uid = task_kernel_uid();
     r->cqe_size = p.flags & SETUP_CQE32 ? 32 : 16; r->sqe_size = p.flags & SETUP_SQE128 ? 128 : 64;
     r->array_off = R_CQES + cq * r->cqe_size;
     uint64_t ring_bytes = r->array_off + (p.flags & SETUP_NO_SQARRAY ? 0 : (uint64_t)sq * 4);
