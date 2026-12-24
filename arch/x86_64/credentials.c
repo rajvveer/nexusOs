@@ -254,7 +254,7 @@ static int64_t set_ids(struct registers* r) {
         break;
     }
     for (int i = 0; i < 4; i++) ids[i] = next[i];
-    if (old[1] != next[1] || old[3] != next[3]) space_set_dumpable(space_current(), false);
+    if (old[1] != next[1] || old[3] != next[3]) { space_set_dumpable(space_current(), false); task_set_pdeath(0); }   /* Linux commit_creds */
     if (!group && !(active->securebits & 4)) {
         uint32_t root = 0; map_id(active->space, false, 0, true, &root);
         bool had_root = old[0] == root || old[1] == root || old[2] == root;
@@ -267,6 +267,13 @@ static int64_t set_ids(struct registers* r) {
     }
     if (r->rax == 122 || r->rax == 123) { uint32_t v; return map_id(active->space, group, old[3], false, &v) ? v : OVERFLOW_ID; }
     return 0;
+}
+/* An execve that gives the process other rights - the file's user or group, more capabilities - or leaves it with effective
+ * IDs that are not its real ones (Linux bprm->secureexec): its memory is nobody's to read, and what the program before it
+ * set up (PR_SET_PDEATHSIG, personality bits, the stack limit) does not count (process.c task_exec). */
+bool credentials_exec_raised(struct credentials* old, struct credentials* next) {
+    return next->uid[1] != next->uid[0] || next->gid[1] != next->gid[0] || next->uid[1] != old->uid[1] || next->gid[1] != old->gid[1] ||
+           (next->permitted & ~old->permitted);
 }
 /* `tracer`: the credentials recorded when the ptrace link was made (Linux ptracer_cred), NULL when untraced. An
  * unsafe exec (no_new_privs, or a tracer without CAP_SYS_PTRACE over the tracee's namespace: LSM_UNSAFE_PTRACE)
@@ -287,8 +294,7 @@ struct credentials* credentials_exec_traced(struct credentials* source, struct c
     }
     next->permitted = permitted; next->effective = root_effective ? permitted : next->ambient;
     next->uid[2] = next->uid[3] = next->uid[1]; next->gid[2] = next->gid[3] = next->gid[1]; next->securebits &= ~16U;
-    if (space && (next->uid[1] != next->uid[0] || next->gid[1] != next->gid[0] || next->uid[1] != source->uid[1] ||
-                  next->gid[1] != source->gid[1] || (next->permitted & ~source->permitted))) space_set_dumpable(space, false);
+    if (space && credentials_exec_raised(source, next)) space_set_dumpable(space, false);
     return next;
 }
 struct credentials* credentials_exec(struct credentials* source) { return credentials_exec_traced(source, NULL, NULL); }

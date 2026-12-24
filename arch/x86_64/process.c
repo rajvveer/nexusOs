@@ -43,6 +43,7 @@ struct process {
     char exit_comm[16]; uint32_t exit_gid;      /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
     uint8_t exit_policy, exit_rt_priority; int8_t exit_nice; bool exit_reset_on_fork;   /* kabi3 r3: sched_get* of the zombie */
     uint16_t exit_ioprio; uint32_t exit_cpu_mask;                                          /* kabi3 r3: ioprio_get, sched_getaffinity */
+    uint64_t exec_id, parent_exec_id;           /* task_exec_id: new at every execve; that of the parent when it made this process */
 };
 struct task {
     struct task* next;
@@ -73,6 +74,7 @@ struct task {
     uint8_t devices_group;
     int8_t nice; uint8_t policy, rt_priority; /* setpriority / sched_setscheduler */
     bool reset_on_fork;                         /* kabi3: SCHED_RESET_ON_FORK */
+    uint8_t pdeath;                             /* PR_SET_PDEATHSIG (0: none); not inherited */
     struct registers* syscall_frame; int64_t syscall_nr;   /* kabi3: the system call in progress (/proc/PID/syscall) */
     uint32_t cpu_mask;                          /* kabi3: sched_setaffinity (CPU indexes; 0 = every CPU) */
     uint64_t runnable_since;                    /* when it last became ready to run */
@@ -110,6 +112,7 @@ struct task {
     bool zapped, io_worker;                     /* kabi3: must exit (exec de_thread, io-wq cancel); an io_uring worker */
 };
 static void ptrace_resume(struct task* t, int signal);
+static bool init_ignores(struct process* p, struct signal_state* state, uint64_t number);
 static void ptrace_note(const char* what, uint32_t tid, unsigned number);
 static void ptrace_untrace(struct task* t);
 static int task_kill_other_threads(void);
@@ -252,6 +255,8 @@ uint64_t task_cpu_time(bool thread) {
 }
 uint32_t task_pid(void) { return current ? current->process->pid : 1; }
 uint32_t task_tid(void) { return current ? current->pid : 1; }
+unsigned task_pdeath(void) { return current ? current->pdeath : 0; }
+void task_set_pdeath(unsigned number) { if (current) current->pdeath = (uint8_t)number; }
 int task_subreaper(bool set, uint64_t argument) {
     if (!current) return -3;
     if (set) { current->process->subreaper = argument != 0; return 0; }
@@ -411,6 +416,10 @@ static struct process* find_process(uint32_t pid) {
     for (struct process* p = processes; p; p = p->next) if (p->pid == pid) return p;
     return NULL;
 }
+/* Which program of which process (Linux self_exec_id, here never used twice): what one program arranged for itself - the
+ * exit signal of its children, a message queue's notification - must not reach the one it or a later process executes. */
+static uint64_t exec_id_last;
+uint64_t task_exec_id(uint32_t pid) { struct process* p = find_process(pid); return p ? p->exec_id : 0; }
 unsigned task_thread_count(uint32_t group) {
     struct process* p = find_process(group); return p ? p->threads : 0;
 }
@@ -442,6 +451,7 @@ static struct process* process_new(struct pid_identity* identity, struct process
     for (unsigned kind = 0; kind < 2; kind++) { p->ns_slot[kind] = parent ? parent->ns_slot[kind] : 0; nsobj_retain(kind, p->ns_slot[kind]); }
     p->exit_signal = 17; p->net_shadow = parent && parent->net_shadow;   /* inherited, never cleared */
     if (parent) p->prctl_flags = parent->prctl_flags & 8 ? parent->prctl_flags & ~12 : parent->prctl_flags;   /* kabi3: fork keeps THP_DISABLE, IO_FLUSHER, MERGE, MDWE (unless NO_INHERIT) */
+    p->exec_id = ++exec_id_last; p->parent_exec_id = parent ? parent->exec_id : 0;
     p->next = processes; processes = p; return p;
 }
 static void process_reap(struct process* p) {
@@ -516,7 +526,6 @@ static void release_exit_resources(struct task* t) {
     if (t->signals) { signals_destroy(t->signals); t->signals = NULL; }
     if (t->seccomp_filters) { seccomp_filter_release(t->seccomp_filters); t->seccomp_filters = NULL; }
     t->seccomp_mode = 0;
-    kabi_pdeath_forget(t->pid);
     if (t->space) { space_release(t->space); t->space = NULL; }
     if (t->allocation) { stack_give(t->allocation); t->allocation = 0; }
 }
@@ -647,6 +656,7 @@ static void clear_child_tid(void) {
 static void notify_parent(struct process* p) {
     struct process* parent = find_process(p->parent); struct task* recipient = NULL;
     unsigned number = p->exit_signal <= 64 ? p->exit_signal : 0;   /* clone/clone3 exit_signal; 0: no signal */
+    if (parent && p->parent_exec_id != parent->exec_id) number = 17;   /* the parent runs another program now (Linux do_notify_parent) */
     for (struct task* other = tasks; parent && other; other = other->next)
         if (other->process == parent && other->state != ZOMBIE) {
             recipient = other; if (!signals_masked(other->signals, number)) break;
@@ -739,8 +749,12 @@ static void terminate(void) {
         for (struct process* child = processes; child; child = child->next) if (child->parent == p->pid) {
             child->parent = reaper ? reaper->pid : 0; child->exit_signal = 17;   /* Linux reparent_leader */
             for (struct task* c = tasks; c; c = c->next) {   /* PR_SET_PDEATHSIG (kabi.c): the parent is gone */
-                unsigned number = c->process == child && c->state != ZOMBIE ? kabi_pdeath_signal(c->pid) : 0;
-                if (number) { signals_enqueue(c->signals, number, 0, 0, 0, 0, true); wake_process(child); }
+                unsigned number = c->process == child && c->state != ZOMBIE ? c->pdeath : 0;
+                /* it comes from the parent, who may only signal what kill(2) lets him (Linux group_send_sig_info) */
+                if (!number || (!credentials_signal_allowed(c->credentials) && !(number == 18 && child->session == p->session)) ||
+                    init_ignores(child, c->signals, number)) continue;
+                job_signal(child, number);
+                signals_enqueue(c->signals, number, 0, pid_number(p->identity, child->identity->space), task_kernel_uid(), 0, true); wake_process(child);
             }
             if (!child->threads) notify_parent(child); else orphan_hangup(child->group);
         }
@@ -1029,6 +1043,7 @@ int64_t task_clone(struct registers* r) {
     if (!thread) child->process->exit_signal = (uint8_t)(flags & 255);
     if (!thread && (flags & 0x8000)) {   /* kabi3: CLONE_PARENT - a sibling: the caller's parent, and the caller's exit signal (Linux copy_process) */
         child->process->parent = current->process->parent; child->process->exit_signal = current->process->exit_signal;
+        child->process->parent_exec_id = current->process->parent_exec_id;
     }
     if (!thread) for (unsigned kind = 0; kind < 2; kind++) if (flags & (kind == NSOBJ_NET ? 0x40000000ULL : 0x08000000ULL)) {
         /* owned by the child's user namespace: the new one when CLONE_NEWUSER is combined */
@@ -1209,6 +1224,9 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     struct filesystem_state* previous_filesystem = current->filesystem;
     current->space = space; current->descriptors = descriptors; current->signals = signals;
     current->credentials = credentials;
+    /* Another program: signals that were chosen for the one before it do not reach it (Linux begin_new_exec) */
+    current->process->exec_id = ++exec_id_last; current->process->exit_signal = 17;
+    if (credentials_exec_raised(previous_credentials, credentials)) current->pdeath = 0;
     current->filesystem = filesystem; filesystem_activate(filesystem); filesystem_release(previous_filesystem);
     current->clear_tid = current->fs = current->gs = 0; current->process->executed = true;
     posix_timers_exec(current->process->pid);   /* POSIX timers end at exec, itimers stay (posix_timers.c) */
@@ -1956,25 +1974,42 @@ int task_signal_group(uint32_t group, unsigned number) {
     }
     return result;
 }
-/* kabi3: O_ASYNC with F_SETSIG (kernel.c fd_async_event): the owner process (or process group) gets a queued siginfo
- * with si_code (POLL_IN 1 / POLL_OUT 2), si_band and si_fd, as Linux send_sigio_to_task. */
-int task_signal_poll(uint32_t pid, bool group, unsigned number, int code, int64_t band, int fd) {
-    int32_t info[32] = {0}; info[0] = (int32_t)number; info[2] = code; memcpy(&info[4], &band, 8); info[6] = fd;
-    int result = -3;
+/* The signal of a description - O_ASYNC, a lease break - for the thread (type 1), process (2) or process group (3) that
+ * F_SETOWN named (kernel.c owner_set), as Linux send_sigio. `number` 0: a plain SIGIO; else F_SETSIG's signal, with
+ * si_code `reason` (1 POLL_IN, 2 POLL_OUT, 3 POLL_MSG), si_band and si_fd, or SIGIO when it cannot be queued. Any task and
+ * the interrupts come here, so the rights of the one who named the target count, not the caller's (sigio_perm): by[1], his
+ * effective user, was root, or one of his two IDs is the target's real or saved one. An init gets only what it handles. */
+void task_send_sigio(struct pid_identity* owner, unsigned type, const uint32_t by[2], unsigned number, unsigned reason, int fd) {
+    static const int64_t bands[3] = {0x41, 0x304, 0x441};
+    const uint64_t specific = 1ULL << 4 | 1ULL << 5 | 1ULL << 7 | 1ULL << 8 | 1ULL << 11 | 1ULL << 17 | 1ULL << 31;   /* their si_codes mean something else: SI_SIGIO */
+    if (reason < 1 || reason > 3) panic("reason of a descriptor signal");
+    struct task* named = NULL;
+    for (struct task* t = tasks; t && type != 3 && !named; t = t->next) if (t->identity == owner && t->state != ZOMBIE) named = t;
+    if (type == 1 && !named) return;
     for (struct process* p = processes; p; p = p->next) {
-        if (!p->threads || (group ? p->group != pid : p->pid != pid)) continue;
-        struct task* recipient = NULL;
-        for (struct task* t = tasks; t; t = t->next) if (t->process == p && t->state != ZOMBIE) {
-            recipient = t; if (!signals_masked(t->signals, number)) break;
+        if (!p->threads || (type == 3 ? p->group_id != owner : named ? named->process != p : p->identity != owner)) continue;
+        struct task* recipient = type == 1 ? named : NULL;
+        for (struct task* t = tasks; t && type != 1; t = t->next) if (t->process == p && t->state != ZOMBIE) {
+            recipient = t; if (!signals_masked(t->signals, number ? number : 29)) break;
         }
         if (!recipient) continue;
-        job_signal(p, number);
-        int error = signals_enqueue_info(recipient->signals, info, true, NULL);
-        if (error == 1) error = 0;
+        uint32_t real = credentials_kernel_id(recipient->credentials, false, 0), saved = credentials_kernel_id(recipient->credentials, false, 2);
+        if (by[1] && by[0] != real && by[0] != saved && by[1] != real && by[1] != saved) continue;
+        bool init = p->identity->space->init == p->pid;
+        int error = -11;
+        if (number && !(init && (number == 9 || number == 19)) && !init_ignores(p, recipient->signals, number)) {
+            int32_t info[32] = {0}; info[0] = (int32_t)number; info[2] = number < 32 && (specific >> number & 1) ? -5 : (int32_t)reason;
+            memcpy(&info[4], &bands[reason - 1], 8); info[6] = fd;
+            job_signal(p, number); error = signals_enqueue_info(recipient->signals, info, type != 1, NULL);
+        } else if (number) continue;
+        if (error < 0 && !init_ignores(p, recipient->signals, 29)) error = signals_enqueue(recipient->signals, 29, 0x80, 0, 0, 0, type != 1);
         if (!error) wake_process(p);
-        if (!error || result == -3) result = error;
     }
-    return result;
+}
+bool task_owner_exists(struct pid_identity* owner, unsigned type) {   /* F_GETOWN; a zombie nobody has waited for is still there */
+    for (struct process* p = processes; p; p = p->next) if (type == 3 ? p->group_id == owner : p->identity == owner) return true;
+    for (struct task* t = tasks; t && type != 3; t = t->next) if (t->identity == owner && t->state != ZOMBIE) return true;
+    return false;
 }
 int task_signal_process(uint32_t pid, unsigned number) {
     struct process* p = find_process(pid); return p && p->threads ? signal_kernel(p, number) : -3;

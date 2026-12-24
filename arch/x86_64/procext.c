@@ -373,6 +373,7 @@ static void memory_range(struct output* out, struct address_space* space, uint64
 }
 static void task_file(struct output* out, unsigned index, uint32_t tid, bool thread) {
     struct task_info info; if (!task_info(tid, thread, &info) && (thread || !task_zombie_info(tid, &info))) { out->error = -3; return; }   /* kabi3: zombies */
+    if (info.space) space_retain(info.space);   /* reading it waits for swapped pages: the process may end, and be reaped, meanwhile */
     uint64_t stack = 0, data = 0, size = info.space ? space_virtual_bytes(info.space, &stack, &data) : 0;
     uint64_t resident = info.space ? space_resident_pages(info.space) : 0, swapped = 0;
     if (index == STATUS && info.space) { struct vm_usage usage; vm_space_usage(info.space, &usage); swapped = usage.swap; }
@@ -469,6 +470,7 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         page_free((uint64_t)buffer); break;
     }
     }
+    if (info.space) space_release(info.space);
 }
 /* mem, environ and maps read the address space bound at open (proc.c image files: ptrace access was checked for the
  * opener then, and the file ends with that image, as Linux binds the mm in __mem_open/proc_maps_open). */

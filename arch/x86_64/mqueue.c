@@ -28,7 +28,7 @@ struct mqueue {
     uint32_t mode, uid, gid, charge_uid; uint64_t charge; int64_t atime, mtime, ctime;
     int64_t maxmsg, msgsize, curmsgs; uint64_t qbytes;
     struct mq_msg* head; unsigned receivers, senders;
-    uint32_t notify_pid; int notify_kind; uint32_t signo; uint64_t sigval; struct open_file* nl; uint8_t cookie[32];
+    uint32_t notify_pid; uint64_t notify_exec; /* task_exec_id of the program that asked */ int notify_kind; uint32_t signo; uint64_t sigval; struct open_file* nl; uint8_t cookie[32];
 };
 struct mq_limits { bool set; int64_t queues_max, msg_max, msgsize_max, msg_default, msgsize_default; unsigned queues; };
 static struct mq_limits limits[NS_SLOTS];
@@ -93,7 +93,9 @@ static void notify_fire(struct mqueue* q) {
         uint32_t pid = task_visible_pid(task_pid()), uid = credentials_id(credentials_current(), false, 0);
         memcpy(info + 16, &pid, 4); memcpy(info + 20, &uid, 4); memcpy(info + 24, &q->sigval, 8);
         uint32_t target = q->notify_pid; q->notify_pid = 0;
-        task_queue_info(target, 0, info, NULL);   /* kernel-sent: no kill(2) permission check (Linux __do_notify) */
+        /* kernel-sent: no kill(2) permission check, but only for the program that asked - not for what it has executed since,
+         * nor a later process with its number while a child keeps the queue open (Linux __do_notify: self_exec_id) */
+        if (task_exec_id(target) == q->notify_exec) task_queue_info(target, 0, info, NULL);
         return;
     }
     if (q->notify_kind == 2 && q->nl) { q->cookie[31] = 1; netlink_send_raw(q->nl, q->cookie, 32); }   /* NOTIFY_WOKENUP */
@@ -312,6 +314,7 @@ static int64_t notify_call(uint64_t fd, uint64_t address) {
     }
     if (!q) return -9;
     if (!address) { if (q->notify_pid == task_pid()) notify_remove(q, false); return 0; }
+    if (q->notify_pid && !task_exec_id(q->notify_pid)) notify_remove(q, true);   /* the process is gone, a child has kept the queue open */
     if (q->notify_pid) return -16;
     if (kind == 2) {   /* SIGEV_THREAD: glibc's netlink socket and 32-byte cookie */
         struct open_file* nl = fd_lookup((uint64_t)(int64_t)signo); if (!nl) return -9;
@@ -319,7 +322,7 @@ static int64_t notify_call(uint64_t fd, uint64_t address) {
         if (netlink_send_raw(nl, NULL, 0) < 0) return -9;   /* not a netlink socket */
         fd_pin(nl); q->nl = nl; memcpy(q->cookie, cookie, 32);
     }
-    q->notify_pid = task_pid(); q->notify_kind = kind; q->signo = (uint32_t)signo; q->sigval = value;
+    q->notify_pid = task_pid(); q->notify_exec = task_exec_id(q->notify_pid); q->notify_kind = kind; q->signo = (uint32_t)signo; q->sigval = value;
     return 0;
 }
 static int64_t getsetattr(uint64_t fd, uint64_t new_address, uint64_t old_address) {
