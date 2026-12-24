@@ -1771,8 +1771,9 @@ static void touch_dispatch(uint32_t now) {
     }
 }
 static int input_event(int fd,uint32_t mask,void* data) {
-    (void)mask;bool mouse=(uintptr_t)data!=0;struct input_event events[32];ssize_t size;
-    while((size=read(fd,events,sizeof(events)))>0)for(size_t i=0;i<(size_t)size/sizeof(*events);i++){
+    (void)mask;bool mouse=(uintptr_t)data!=0;struct input_event events[32];ssize_t size=0;
+    /* A program with /dev/uinput can write as fast as this reads: after 2048 events the others get their turn (the event loop calls again). */
+    for(int round=0;round<64&&(size=read(fd,events,sizeof(events)))>0;round++)for(size_t i=0;i<(size_t)size/sizeof(*events);i++){
         struct input_event* event=events+i;bool* dropped=mouse?&mouse_dropped:&key_dropped;
         if(event->type==EV_SYN&&event->code==SYN_DROPPED){if(mouse){touch=(struct gesture_state){.blocked=true};}*dropped=true;continue;}
         if(*dropped){if(event->type==EV_SYN&&event->code==SYN_REPORT){uint8_t keys[sizeof(pressed)]={0};if(ioctl(fd,EVIOCGKEY(sizeof(keys)),keys)<0)return -1;

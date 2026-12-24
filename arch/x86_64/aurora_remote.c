@@ -36,8 +36,8 @@ static void drop(struct remote* r) {
     r->fd = -1; r->source = NULL; r->number = -1;
 }
 static int readable(int fd, uint32_t mask, void* data) {
-    struct remote* r = data; struct input_event e[32]; ssize_t n;
-    while ((n = read(fd, e, sizeof(e))) > 0) {}   /* its events reach the desktop through the console nodes anyway */
+    struct remote* r = data; struct input_event e[32]; ssize_t n = 0;
+    for (int round = 0; round < 32 && (n = read(fd, e, sizeof(e))) > 0; round++) {}   /* its events reach the desktop through the console nodes anyway */
     if ((n < 0 && errno != EAGAIN && errno != EINTR) || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) { drop(r); update(); }
     return 0;
 }
