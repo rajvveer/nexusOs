@@ -223,15 +223,15 @@ static int64_t openat2_call(int64_t directory, uint64_t address, uint64_t how_ad
 
 /* ---- splice / tee / vmsplice ---- */
 static int pipe_wait_data(struct pipe_end* end, bool nonblock) {
-    while (!pipe_available(end)) {
-        if (!pipe_end_open(end, true)) return 1;   /* no writer: end of data */
+    while (pipe_busy(end) || !pipe_available(end)) {
+        if (!pipe_busy(end) && !pipe_end_open(end, true)) return 1;   /* no writer: end of data */
         if (nonblock) return -11;
         int e = pipe_wait(end); if (e) return e;
     }
     return 0;
 }
 static int pipe_wait_room(struct pipe_end* end, bool nonblock) {
-    while (!pipe_room(end)) {
+    while (pipe_busy(end) || !pipe_room(end) || !pipe_end_open(end, false)) {
         if (!pipe_end_open(end, false)) { signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false); return -32; }
         if (nonblock) return -11;
         int e = pipe_wait(end); if (e) return e;
@@ -243,8 +243,9 @@ static int pipe_wait_room(struct pipe_end* end, bool nonblock) {
 static int64_t splice_copy(struct open_file* fi, int64_t off_in, struct open_file* fo, int64_t off_out, uint64_t length, bool nonblock) {
     struct pipe_end *pi = fd_pipe(fi), *po = fd_pipe(fo);
     int e = pi ? pipe_wait_data(pi, nonblock) : pipe_wait_room(po, nonblock); if (e) return e > 0 ? 0 : e;
+    pipe_hold(pi ? pi : po, true);   /* the transfers sleep: no other reader takes the bytes counted here, no other writer the room */
     uint64_t n = pi ? pipe_available(pi) : pipe_room(po); if (n > length) n = length; if (n > (1u << 20)) n = 1u << 20;
-    uint64_t size = (n + 4095) & ~4095ULL, buffer = native_scratch_map(size); if ((int64_t)buffer < 0) return (int64_t)buffer;
+    uint64_t size = (n + 4095) & ~4095ULL, buffer = native_scratch_map(size); if ((int64_t)buffer < 0) { pipe_hold(pi ? pi : po, false); return (int64_t)buffer; }
     int64_t result;
     if (pi) {   /* pipe -> file/socket: peek, write, consume what was written */
         result = pipe_peek_user(pi, buffer, n);
@@ -254,7 +255,7 @@ static int64_t splice_copy(struct open_file* fi, int64_t off_in, struct open_fil
         result = fd_transfer(fi, buffer, n, off_in >= 0 ? (uint64_t)off_in : 0, off_in >= 0, false);
         if (result > 0) result = fd_transfer(fo, buffer, (uint64_t)result, 0, false, true);
     }
-    native_scratch_unmap(buffer, size); return result;
+    pipe_hold(pi ? pi : po, false); native_scratch_unmap(buffer, size); return result;
 }
 int64_t kabi3_splice(uint64_t in, int64_t off_in, uint64_t out, int64_t off_out, uint64_t length, uint32_t flags) {
     struct open_file *fi = fd_lookup(in), *fo = fd_lookup(out);
