@@ -166,8 +166,9 @@ static void click(int id, int x, int y) {
     case OK: submit(); break;
     }
 }
-/* Text broken into rows that are at most w wide, at spaces where a word fits into a row; false: it needs more than most rows. */
-struct rows { int n; struct { int at, length; } row[COMMAND_ROWS]; };
+/* Text broken into rows that are at most w wide, at a blank where a word fits into a row: that blank is not drawn. cut: the
+ * row ends inside a word. false: it needs more than most rows. */
+struct rows { int n; struct { int at, length; bool cut; } row[COMMAND_ROWS]; };
 static bool wrap(struct rows* r, const char* text, int px, int w, int most) {
     r->n = 0;
     for (const char* s = text; *s;) {
@@ -176,7 +177,7 @@ static bool wrap(struct rows* r, const char* text, int px, int w, int most) {
         if (ui_txt_wn(s, rest, px, 0) <= w) take = rest;
         else for (int i = 1; i < rest; i++) if (s[i] == ' ') { if (ui_txt_wn(s, i, px, 0) > w) break; take = i; }
         if (!take) { take = 1; while (take < rest && ui_txt_wn(s, take + 1, px, 0) <= w) take++; while (take > 1 && ((unsigned char)s[take] & 0xC0) == 0x80) take--; }
-        r->row[r->n].at = (int)(s - text); r->row[r->n++].length = take; s += take; if (*s == ' ') s++;
+        r->row[r->n].at = (int)(s - text); r->row[r->n].length = take; s += take; r->row[r->n++].cut = *s && *s != ' '; if (*s == ' ') s++;
     }
     return true;
 }
@@ -188,7 +189,8 @@ static int lay_out(int w, bool show) {
     y = text + 34 > 122 ? text + 34 : 122;
     if (command[0]) {   /* every byte of it, or no permission */
         if (!wrap(&r, command, 13, cw - 24, COMMAND_ROWS)) fits = false;
-        if (show) { ui_box(x, y, cw, r.n * 18 + 18, 8, UI_FIELD); for (int i = 0; i < r.n; i++) { char row[600]; snprintf(row, sizeof(row), "%.*s", r.row[i].length, command + r.row[i].at); ui_txt(x + 12, y + 18 + i * 18, row, 13, 0, UI_TEXT); } }
+        if (show) { ui_box(x, y, cw, r.n * 18 + 18, 8, UI_FIELD); for (int i = 0; i < r.n; i++) { char row[600]; snprintf(row, sizeof(row), "%.*s", r.row[i].length, command + r.row[i].at); ui_txt(x + 12, y + 18 + i * 18, row, 13, 0, UI_TEXT);
+            if (r.row[i].cut) ui_glyph(G_RIGHT, x + cw - 12, y + 13 + i * 18, 11, UI_ORANGE); } }   /* the word goes on in the next row: `a b` and `ab` must not look alike there */
         y += r.n * 18 + 30;
     }
     if (says[0]) { wrap(&r, says, 13, cw, 2); if (show) ui_para(x, y, cw, says, 13, 18, UI_SUB, r.n); y += r.n * 18 + 12; }
@@ -206,11 +208,26 @@ static void draw(int id, int a, int b, int c, int d) {
     ui_button(UI_ID(CANCEL, 0), w - 28 - 218, by, 100, 34, "Cancel", 0, 0); if (cancel_focus) ui_stroke_color(w - 28 - 218, by, 100, 34, 8, ui_accent, 255);
     ui_button(UI_ID(OK, 0), w - 28 - 110, by, 110, 34, checker > 0 ? "Checking..." : "Allow", 0, UI_PRIMARY | (blocked || !whole || (!typed.text[0] && !empty_ok) ? UI_OFF : 0));
 }
-/* The password may go to fd: the socketpair of the program that started this dialog, and that program is root's. Not
- * just any connection to one of root's services, for nobody knows what the service does with the text. */
+/* The password may go to fd: the socketpair of the program that started this dialog, and that program is root's. Not a
+ * connection to one of root's services, for a service may send back what it cannot understand, and one that adopts
+ * orphans (nexusd) is the parent of programs it never started. A connection has the listener's name on one of its two
+ * ends, a socketpair has none. */
 static bool root_starter(int fd) {
-    struct ucred peer; socklen_t size = sizeof(peer); struct sockaddr_un name = {0}; socklen_t length = sizeof(name);
-    return !getsockname(fd, (struct sockaddr*)&name, &length) && name.sun_family == AF_UNIX && root_peer(fd) && !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) && peer.pid == getppid();
+    struct ucred peer = {0}; socklen_t size = sizeof(peer); struct sockaddr_un name = {0}; socklen_t length = sizeof(name);
+    if (getsockname(fd, (struct sockaddr*)&name, &length) || name.sun_family != AF_UNIX || length != sizeof(sa_family_t)) return false;
+    length = sizeof(name); if (getpeername(fd, (struct sockaddr*)&name, &length) || length != sizeof(sa_family_t)) return false;
+    return root_peer(fd) && !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) && peer.pid == getppid();
+}
+/* Any program of the user can start this dialog, and the libraries it is made of listen to the environment: WAYLAND_DEBUG
+ * has every key that is typed here written to the starter's stderr, others choose fonts, key maps and modules. Only where
+ * Aurora is stays, the language, and the tests' trace (it never holds a password). false: no memory. */
+static bool own_environment(void) {
+    static const char* const kept[] = {"XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "LANG", "LC_ALL", "LC_CTYPE", "AURORA_UI_TRACE"};
+    enum { KEPT = sizeof(kept) / sizeof(*kept) }; char* value[KEPT]; bool good = true;
+    for (int i = 0; i < KEPT; i++) { const char* v = getenv(kept[i]); value[i] = v ? strdup(v) : NULL; if (v && !value[i]) good = false; }
+    if (clearenv()) good = false;
+    for (int i = 0; i < KEPT; i++) if (value[i]) { if (setenv(kept[i], value[i], 1)) good = false; free(value[i]); }
+    return good;
 }
 static bool read_fresh(int fd) {   /* the new password: one line */
     size_t used = 0; ssize_t n; while (used < sizeof(fresh) - 1 && ((n = read(fd, fresh + used, sizeof(fresh) - 1 - used)) > 0 || (n < 0 && errno == EINTR))) if (n > 0) used += (size_t)n;
@@ -222,6 +239,7 @@ int aurora_authdialog_main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN); signal(SIGCHLD, SIG_DFL);   /* (ignored, as some starters leave it, a child has no status) */
     unsetenv("WAYLAND_DEBUG");   /* libwayland would write every key that is typed here to the starter's stderr */
     const char* wrong = auth_parse(argc, (const char* const*)argv, &ask);
+    if (!wrong && !own_environment()) wrong = "no memory";
     if (!wrong && ask.pass_fd >= 0 && !root_starter(ask.pass_fd)) wrong = "--passfd is for root's own services";
     if (!wrong && ask.new_fd >= 0 && !read_fresh(ask.new_fd)) wrong = "--newpass gave no password";
     if (!wrong && ask.program && !auth_command_text(ask.program, ask.programs, command, sizeof(command))) wrong = "the command is too long to be shown";
@@ -232,13 +250,17 @@ int aurora_authdialog_main(int argc, char** argv) {
     if (!app_name[0]) {   /* the requesting program: the parent's name */
         char path[64], name[64] = ""; snprintf(path, sizeof(path), "/proc/%d/comm", (int)getppid()); FILE* f = fopen(path, "re");
         if (f) { if (fgets(name, sizeof(name), f)) name[strcspn(name, "\n")] = 0; fclose(f); }
-        auth_clean(app_name, sizeof(app_name), name[0] ? name : "An application", 40);
+        auth_clean(app_name, sizeof(app_name), name[0] ? name : "An application", 40); auth_quotable(app_name);
     }
     /* The sentence: from the request itself; from the starter only when that is one of root's services. */
     char what[200], words[180] = ""; if (ask.description) auth_clean(words, sizeof(words), ask.description, 160);
     if (ask.account) auth_account_text(ask.account, ask.accounts, what, sizeof(what)); else if (ask.pass_fd >= 0 && words[0]) snprintf(what, sizeof(what), "%s", words); else auth_action_text(action, what, sizeof(what));
-    snprintf(sentence, sizeof(sentence), "%s wants to %s%s", app_name, what, ask.program ? ":" : "");
-    if (words[0] && strcmp(words, what)) { auth_clean(words, sizeof(words), ask.description, 110); for (char* q = words; *q; q++) if (*q == '"') *q = '\''; snprintf(says, sizeof(says), "%s says: \"%s\"", app_name, words); }
+    snprintf(sentence, sizeof(sentence), "\"%s\" wants to %s%s", app_name, what, ask.program ? ":" : "");   /* (the name is the starter's choice too: a quote) */
+    if (words[0] && strcmp(words, what)) for (size_t most = 110; most; most -= 10) {   /* as much of it as two rows hold together with the closing mark */
+        struct rows r; auth_clean(words, sizeof(words), ask.description, most); auth_quotable(words);
+        snprintf(says, sizeof(says), "\"%s\" says: \"%s\"", app_name, words); if (wrap(&r, says, 13, 500 - 56, 2)) break;
+        says[0] = 0;
+    }
     int height = lay_out(500, false); if (!fits) refuse("the command is too long to be shown");
     struct aurora_user me; bool known = aurora_user_by_uid((unsigned)getuid(), &me), own = ask.account && known && !strcmp(ask.account[0], "passwd") && !strcmp(ask.account[1], me.name);
     char line[256], reply[128]; snprintf(line, sizeof(line), "QUERY %s %s\n", subject, action); bool asked = aurora_authz_request(line, reply, sizeof(reply));
@@ -254,7 +276,9 @@ int aurora_authdialog_main(int argc, char** argv) {
     else if (!strcmp(full, me.name)) snprintf(who, sizeof(who), "Type the password of %s%s to allow it.", me.name, me.admin ? ", an administrator," : "");
     else snprintf(who, sizeof(who), "Type the password of %s (%s)%s to allow it.", full, me.name, me.admin ? ", an administrator," : "");
     if (empty_ok) strncat(who, " Leave it empty if there is none.", sizeof(who) - strlen(who) - 1);
-    printf("[64] AURORA AUTH DIALOG action=%s app=%s user=%s\n[64] AURORA AUTH ASKS %s%s%s\n", action, app_name, known ? me.name : "?", sentence, command[0] ? " " : "", command); fflush(stdout);
+    printf("[64] AURORA AUTH DIALOG action=%s app=%s user=%s\n[64] AURORA AUTH ASKS %s%s%s\n", action, app_name, known ? me.name : "?", sentence, command[0] ? " " : "", command);
+    if (says[0]) printf("[64] AURORA AUTH QUOTE %s\n", says);
+    fflush(stdout);
     static const struct app_hooks hooks = {.key = key, .tick = tick, .tick_ms = 50, .close = cancel, .cleanup = wipe};
     int id = window_create("Authentication Required", 0, 0, 60, 20, draw, NULL); if (id < 0) return id;
     if (height < 330) height = 330;

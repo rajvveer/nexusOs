@@ -607,9 +607,13 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   PolicyKit1-CheckAuthorization-subset broker on the Unix socket `/run/nexus-polkit.sock`
   (`QUERY uid action` -> AUTHORIZED|CHALLENGE|DENIED; `CHECK uid action password` -> AUTHORIZED|DENIED; rules
   yes/auth_self/auth_admin/no); the subject is bound to the peer (SO_PEERCRED). `/usr/bin/pkexec` (pkexec_user.c,
-  set-uid root) runs a program as root after the caller (an admin) authenticates (via the broker if up, else itself).
+  set-uid root) runs a program as root after the caller (an admin) authenticates (via the broker if up, else itself),
+  in root's home folder as polkit's does (the dialog shows no folder that relative names could belong to).
   Both check passwords ONLY through the nexus-auth helper (`aurora_auth_verify_helper`, aurora_auth.c), never in
-  process, so they share its per-account lockout (5 wrong -> 60 s) and 2 s delay with the lock screen and login.
+  process, so they share its per-account lockout (5 wrong -> 60 s) and 2 s delay with the lock screen and login. (Known
+  limit, as with pam_faillock: whoever can run a program here can block an account for that minute.) nexus-session checks
+  without the tally only when the helper is not installed. Once the user ID 59999 is taken a new account gets the lowest
+  free one.
   **Rules for every program that checks a password or changes its user** (`privileged.h`): a set-user-ID program starts with
   `privileged_start()` (the caller's ignored and blocked signals, timers, limits, closed descriptors and umask are put
   back); a child's answer is `child_status()` (no status, e.g. SIGCHLD ignored, is never "right password"); an answer from a
@@ -1369,20 +1373,26 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   keeps drawing), wrong ones show how many tries are left, 5 failures or "DENIED throttled" lock it with a countdown.
   Exit 0/1 cancel/2 no broker, or refused/3 not allowed/4 locked/10 + AURORA_AUTH_*: the account helper could not do it.
   Every program of the user can start it, so it believes nothing its starter says: the sentence is made from the request,
-  the starter's TEXT is shown as a quote. `-- PROGRAM` always asks for pkexec's action `org.freedesktop.policykit.exec`,
+  the starter's NAME and TEXT are quotes in printable ASCII (any other character could come from a font of the user's and
+  be large enough to cover the rest), and of the starter's environment only the way to Aurora and the language are kept
+  (WAYLAND_DEBUG=1 has libwayland write every key to stderr). In the command a mark in the margin says that a row ends
+  inside a word. `-- PROGRAM` always asks for pkexec's action `org.freedesktop.policykit.exec`,
   shows the whole command line (anything but printable ASCII as \xNN; refused when it does not fit) and runs it via
   /usr/bin/pkexec with $PKEXEC_PASSFD. `--account passwd USER | useradd USER FULLNAME 0|1 | userdel USER | admin USER 0|1`
   runs nexus-auth with the typed password (`--newpass N`: a pipe with the new one): Settings > Users uses it for every
   change and never has the administrator's password. `--passfd N` hands the password only to root's own service that
-  started the dialog: N must be a socketpair whose SO_PEERCRED is uid 0 and the parent's pid (nexus-logind).
+  started the dialog: N must be a socketpair whose SO_PEERCRED is uid 0 and the parent's pid (nexus-logind). A connection
+  to a service is none (one of its ends has a name): nexusd adopts orphans and sends back a command it does not know.
   **Secure attention key** (`aurora_sak.c/.h`): Super+Esc is handled before anything else sees the keyboard (clients,
   input method, the screen reader's grabs). On the genuine dialog a banner confirms it and says what it does ("Genuine
   NexusOS dialog: APP wants to run COMMAND"); anything else - another window, a look-alike - brings the real lock screen up
   at once; on the lock screen it confirms that screen. "Genuine" is decided when the dialog's Wayland connection is
   made (pid via SO_PEERCRED: /proc/PID/exe is /bin/aurora-app, argv[1] "authenticate", no LD_PRELOAD / LD_LIBRARY_PATH /
-  LD_AUDIT in the whole environment, Aurora's own namespaces), so a process that connected first and then exec'd aurora-app
+  LD_AUDIT in the whole environment, no system call filter - its maker could answer for the kernel -, Aurora's own
+  namespaces), so a process that connected first and then exec'd aurora-app
   does not pass; the dialog makes itself non-dumpable once connected (no ptrace / /proc/PID/mem from the user's other
-  processes).
+  processes). While it has the keyboard no window, unmanaged X window or pointer picture of another program is drawn over
+  it (desktop.c `dialog_client`).
   **Integrator seams (ws_sec2)**: `nexus_polkitd.c` (+ add `{"org.nexus.accounts.manage", RULE_AUTH_ADMIN}` to POLICY[]),
   `pkexec_user.c`, sec2's `aurora_auth.c`/`.h` (`aurora_auth_verify_helper`), their desktop.py build lines and the
   sysinstall/unit lines that install pkexec 04755 + nexus-polkitd and start the broker as root [all done at the
@@ -1627,7 +1637,8 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
   of the user can write), runs the system wpa_supplicant (`/run/nexus-wpa`, `/var/lib/nexus/wpa_supplicant-IFACE.conf`),
   and serves `/run/nexus-netd.sock`: PING, GET, APPLY, SET
   (key=value ... END), WPA (read-only commands + SCAN), WIFI-START, WIFI-CONNECT, WIFI-FORGET. Changes (APPLY too: it puts
-  back what root changed by hand) are authorized
+  back what root changed by hand; WIFI-START unless the supplicant runs: the Wi-Fi page then asks when Search is pressed,
+  not when it opens) are authorized
   through nexus-polkitd for the peer's SO_PEERCRED uid (`org.nexus.network.configure`): CHALLENGE -> `AUTH-REQUIRED`, the
   Network panel then runs the Aurora authentication dialog (`aurora-app authenticate`) and repeats the request
   (netcfg.c `netd_request`); a request may also carry `AUTH <password>`. Hostile input: 5 s / 8 KiB per request, strict

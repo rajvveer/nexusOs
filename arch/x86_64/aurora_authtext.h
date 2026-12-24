@@ -12,17 +12,25 @@
 #define AUTH_LINE_MAX 4096   /* the whole command line and its arguments: the secure attention key reads no more */
 #define AUTH_ARGS_MAX 64
 struct auth_request {
-    char action[128], app[52];                          /* app: the name the starter gives itself, shortened; "" none */
+    char action[128], app[52];                          /* app: the name the starter gives itself, shortened, without quotation marks; "" none */
     const char* description;                            /* the starter's own words, NULL none */
     const char* const* account; int accounts;           /* --account: the operation and its arguments */
     const char* const* program; int programs;           /* -- PROGRAM ARG... */
     int pass_fd, new_fd;                                /* -1 none */
 };
-/* text without control characters, at most about most bytes long (then it ends with "...") */
+/* Somebody else's words in printable ASCII, every other byte as \xNN; what does not fit in most bytes ends with "...". No
+ * other character is drawn: its picture would come from a font that the user's own files choose, at any size, and could
+ * cover what the dialog itself says. */
 static inline void auth_clean(char* out, size_t size, const char* text, size_t most) {
-    size_t n = strlen(text); bool cut = n > most; if (cut) { n = most; while (n && ((unsigned char)text[n] & 0xC0) == 0x80) n--; }
-    snprintf(out, size, "%.*s%s", (int)n, text, cut ? "..." : ""); for (char* p = out; *p; p++) if ((unsigned char)*p < 32 || *p == 127) *p = ' ';
+    size_t used = 0; const unsigned char* p = (const unsigned char*)text;
+    for (; *p; p++) {
+        bool plain = *p >= 32 && *p <= 126; size_t need = plain ? 1 : 4; if (used + need > most || used + need + 4 > size) break;
+        if (plain) out[used++] = (char)*p; else used += (size_t)snprintf(out + used, 5, "\\x%02X", *p);
+    }
+    snprintf(out + used, size - used, "%s", *p ? "..." : "");
 }
+/* text will stand between quotation marks: it has none itself, so nobody ends the quote from inside */
+static inline void auth_quotable(char* text) { for (; *text; text++) if (*text == '"') *text = '\''; }
 static inline bool auth_account_name(const char* s) {   /* as nexus-auth takes it */
     if (!((*s >= 'a' && *s <= 'z') || *s == '_') || strlen(s) > 31) return false;
     for (; *s; s++) if (!((*s >= 'a' && *s <= 'z') || (*s >= '0' && *s <= '9') || *s == '_' || *s == '-')) return false;
@@ -40,8 +48,8 @@ static inline bool auth_account_text(const char* const* a, int count, char* out,
     return true;
 }
 /* A program and its arguments as one line that can be read in one way only: what is not made of letters, digits and
- * _@%+=:,./- stands in double quotes, with a \ before " and \ and every byte that is no printable ASCII as \xNN.
- * false: too long for out. */
+ * _@%+=:,./- stands in double quotes, with a \ before " and \ and as \xNN every byte that is no printable ASCII and a
+ * blank that follows a blank (so where a row ends at a blank, there was one). false: too long for out. */
 static inline bool auth_command_text(const char* const* a, int count, char* out, size_t size) {
     size_t used = 0;
     for (int i = 0; i < count; i++) {
@@ -52,7 +60,7 @@ static inline bool auth_command_text(const char* const* a, int count, char* out,
         if (!plain) out[used++] = '"';
         for (const char* p = a[i]; *p; p++) {
             if (used + 6 > size) return false;   /* an escape, the closing quote and the end */
-            if ((unsigned char)*p < 32 || (unsigned char)*p > 126) used += (size_t)snprintf(out + used, 5, "\\x%02X", (unsigned char)*p);
+            if ((unsigned char)*p < 32 || (unsigned char)*p > 126 || (*p == ' ' && p > a[i] && p[-1] == ' ')) used += (size_t)snprintf(out + used, 5, "\\x%02X", (unsigned char)*p);
             else { if (*p == '"' || *p == '\\') out[used++] = '\\'; out[used++] = *p; }
         }
         if (!plain) out[used++] = '"';
@@ -74,7 +82,7 @@ static inline const char* auth_parse(int argc, const char* const* argv, struct a
         if (i + 1 >= argc) return "an option has no value";
         if (!strcmp(argv[i], "--")) { r->program = argv + i + 1; r->programs = argc - i - 1; break; }
         if (!strcmp(argv[i], "--account")) { r->account = argv + i + 1; r->accounts = argc - i - 1; break; }
-        if (!strcmp(argv[i], "--app")) auth_clean(r->app, sizeof(r->app), argv[++i], 40);
+        if (!strcmp(argv[i], "--app")) { auth_clean(r->app, sizeof(r->app), argv[++i], 40); auth_quotable(r->app); }
         else if (!strcmp(argv[i], "--description")) r->description = argv[++i];
         else if (!strcmp(argv[i], "--passfd")) { if (!auth_fd(argv[++i], &r->pass_fd)) return "bad --passfd"; }
         else if (!strcmp(argv[i], "--newpass")) { if (!auth_fd(argv[++i], &r->new_fd)) return "bad --newpass"; }
