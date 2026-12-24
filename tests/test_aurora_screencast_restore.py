@@ -57,7 +57,7 @@ overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/auror
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay)
 try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
-    p1 = vm.wait(r'AURORA SHARE PICKER items=(\d+) screens=(\d+)', seconds=180, fail=None); time.sleep(1.5); vm.tap('ret')
+    p1 = vm.wait(r'AURORA SHARE PICKER items=(\d+) screens=(\d+)', seconds=180, fail=None); time.sleep(1.5); vm.tap('tab'); time.sleep(.3); vm.tap('ret')   # from Cancel to Share
     first = seen(vm, r'PT SCREENCAST FIRST ok=(\d) streams=(\d+) token=(\S+)', 0, 60)
     check('persist_mode 2: the picker asks, the screen is shared, a restore token comes back', p1 and first and first.group(1) == '1' and first.group(2) == '1' and first.group(3) != '-', (bool(p1), first and first.group(0)))
     mark = first.end() if first else 0   # (seen from 0: absolute)

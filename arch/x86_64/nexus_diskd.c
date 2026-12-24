@@ -9,14 +9,16 @@
  *   filesystem-mount(-system), filesystem-unmount-others, eject-media(-system), power-off-drive(-system),
  *   modify-device(-system), encrypted-unlock(-system), encrypted-lock-others, org.nexus.disks.health.
  * "-system" = a drive that is neither USB-attached nor removable, or the one the system runs from. The active local session's user (the seat's console
- * user) mounts, ejects and unlocks removable media without a password; format/partition/check and everything on internal
+ * user) mounts, ejects and unlocks removable media without a password (Aurora, which runs as the first account, asks for
+ * that user when a drive is plugged in: AUTOMOUNT); format/partition/check and everything on internal
  * disks need an administrator: for an INTERACTIVE request this service starts Aurora's password dialog in the caller's
  * session itself (ask_user, as nexus-logind does), with a sentence that names the operation and the drive; the password
  * goes from the dialog to this service only, and what is done is exactly what the dialog said. A disk that holds
  * the running system (a mount outside the media folders or swap, also through encryption, a volume group or a RAID; every
  * disk when the system's own is not known) is never written, checked or ejected; the state is looked up again once the
  * drive's lock is held. A mount belongs to the user below whose /media/<user> it is (root's folder, readable by that
- * user's group only); an unlocked LUKS volume to the user that unlocked it (/run/nexus-diskd/unlocked/<name>).
+ * user's group only), and files of a file system without owners are that user's alone (umask); an unlocked LUKS volume
+ * belongs to the user that unlocked it (/run/nexus-diskd/unlocked/<name>).
  * Volumes whose device disappears while mounted are lazily unmounted and their LUKS mapping closed (kernel uevents), as
  * udisks' cleanup does.
  * Tools: Debian's dosfstools, exfatprogs, e2fsprogs, fdisk (sfdisk), cryptsetup, ntfs-3g (media_install.py disktools);
@@ -44,6 +46,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -299,6 +302,7 @@ static int authorize(unsigned uid, pid_t pid, const char* action, const char* pa
 }
 
 /* ---------------------------------------------------------------- the request being served */
+#define PR_NEXUS_SEAT 0x4E585301   /* the user who has the screen (seat.c) */
 static int client = -1; static unsigned peer_uid; static pid_t peer_pid; static gid_t peer_gid; static char peer_name[64];
 static const char* password; static const char* passphrase;
 static char op[16], arg1[128];
@@ -442,15 +446,15 @@ static int mount_at(const struct dev* d, const char* base, char* point, size_t s
         chosen = !mkdir(point, 0700);
     }
     if (!chosen) { snprintf(msg, msize, "no free mount point in %s", base); return -1; }
-    unsigned long flags = MS_NOSUID | MS_NODEV; char options[200] = ""; const char* type = d->fstype;
-    if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,shortname=mixed,utf8,showexec,flush,errors=remount-ro", peer_uid, (unsigned)peer_gid);
-    else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,iocharset=utf8,errors=remount-ro", peer_uid, (unsigned)peer_gid);
-    else if (!strcmp(type, "iso9660") || !strcmp(type, "udf")) { flags |= MS_RDONLY; snprintf(options, sizeof(options), "uid=%u,gid=%u,iocharset=utf8", peer_uid, (unsigned)peer_gid); }
+    unsigned long flags = MS_NOSUID | MS_NODEV; char options[200] = ""; const char* type = d->fstype;   /* no owners on the disk: the masks keep everybody else out */
+    if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,umask=0077,shortname=mixed,utf8,showexec,flush,errors=remount-ro", peer_uid, (unsigned)peer_gid);
+    else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,umask=0077,iocharset=utf8,errors=remount-ro", peer_uid, (unsigned)peer_gid);
+    else if (!strcmp(type, "iso9660") || !strcmp(type, "udf")) { flags |= MS_RDONLY; snprintf(options, sizeof(options), "uid=%u,gid=%u,mode=0500,dmode=0500,iocharset=utf8", peer_uid, (unsigned)peer_gid); }
     else if (!strcmp(type, "ext4") || !strcmp(type, "ext3") || !strcmp(type, "ext2")) {   /* POSIX ownership on disk (take-ownership at format) */
         if (fuse_mount("fuse2fs", d->node, point, "allow_other,nosuid,nodev", msg, msize)) { rmdir(point); return -1; }
         return 0;
     } else if (!strcmp(type, "ntfs") || !strcmp(type, "ntfs3")) {
-        snprintf(options, sizeof(options), "uid=%u,gid=%u,windows_names,allow_other,nosuid,nodev", peer_uid, (unsigned)peer_gid);
+        snprintf(options, sizeof(options), "uid=%u,gid=%u,umask=0077,windows_names,allow_other,nosuid,nodev", peer_uid, (unsigned)peer_gid);
         if (fuse_mount("ntfs-3g", d->node, point, options, msg, msize)) { rmdir(point); return -1; }
         return 0;
     } else { rmdir(point); snprintf(msg, msize, "cannot mount a %s file system", type[0] ? type : "unknown"); return -1; }
@@ -738,6 +742,13 @@ static void handle(const char* first) {
     if (!strcmp(op, "PING")) { reply("OK nexus-diskd 1"); return; }
     if (!strcmp(op, "LIST")) { list_devices(); return; }
     if (fields < 2) { reply("INVALID missing device"); return; }
+    if (!strcmp(op, "AUTOMOUNT")) {   /* from here on this is MOUNT, asked by the user who has the screen */
+        if (peer_pid != 1) { reply("DENIED only the desktop can ask for another user"); return; }
+        char* end; errno = 0; unsigned long uid = strtoul(a2, &end, 10); if (fields != 3 || a2[0] < '0' || a2[0] > '9' || *end || errno) { reply("INVALID usage: AUTOMOUNT DEV UID"); return; }
+        long seat = prctl(PR_NEXUS_SEAT, 0, 0, 0, 0); if (seat < 0 || uid != (unsigned long)seat) { reply("DENIED user %lu does not have the screen", uid); return; }
+        struct passwd* pw = getpwuid((uid_t)uid); if (!pw) { reply("DENIED unknown-user"); return; }
+        peer_uid = pw->pw_uid; peer_gid = pw->pw_gid; snprintf(peer_name, sizeof(peer_name), "%s", pw->pw_name); snprintf(op, sizeof(op), "MOUNT");
+    }
     /* LABEL may contain spaces: the rest of the line after the type */
     const char* label_text = a3;
     if (fields >= 4) { const char* p = first; for (int f = 0; f < 3; f++) { while (*p && *p != ' ') p++; while (*p == ' ') p++; } label_text = p; }

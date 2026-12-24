@@ -196,11 +196,12 @@ static uint64_t tree_size(const char* path, int depth) {
     struct stat st; if (depth > 48 || lstat(path, &st)) return 0; if (!S_ISDIR(st.st_mode)) return S_ISREG(st.st_mode) ? (uint64_t)st.st_size : 0;
     uint64_t sum = 0; DIR* d = opendir(path); if (!d) return 0; struct dirent* e; while ((e = readdir(d))) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { char next[PATH_MAX]; if (snprintf(next, sizeof(next), "%s/%s", path, e->d_name) < (int)sizeof(next)) sum += tree_size(next, depth + 1); } closedir(d); return sum;
 }
-static int run_tool(char* const argv[], const char* dir) { pid_t pid = fork(); if (!pid) { if (chdir(dir)) _exit(126); int null = open("/dev/null", O_RDWR); if (null >= 0) { dup2(null, 0); dup2(null, 1); dup2(null, 2); } execvp(argv[0], argv); _exit(127); } if (pid < 0) return -1; int status = child_status(pid); return status ? af_fail(status == 127 ? ENOTSUP : EBADMSG) : 0; }
+/* out: where the output goes, or -1 */
+static int run_tool(char* const argv[], const char* dir, int out) { pid_t pid = fork(); if (!pid) { if (chdir(dir)) _exit(126); int null = open("/dev/null", O_RDWR); if (null < 0 || dup2(null, 0) < 0 || dup2(out >= 0 ? out : null, 1) < 0 || dup2(null, 2) < 0) _exit(126); execvp(argv[0], argv); _exit(127); } if (pid < 0) return -1; int status = child_status(pid); return status ? af_fail(status == 127 ? ENOTSUP : EBADMSG) : 0; }
 static bool tar_name(const char* name) { static const char* const kinds[] = {".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst"}; size_t n = strlen(name); for (unsigned i = 0; i < sizeof(kinds) / sizeof(*kinds); i++) { size_t k = strlen(kinds[i]); if (n > k && !strcasecmp(name + n - k, kinds[i])) return true; } return false; }
 static int untar(const char* archive, const char* dir, const char* leaf) {
     char temp[PATH_MAX], dest[PATH_MAX]; if (af_join(temp, dir, ".nexus-extract-XXXXXX") || af_join(dest, dir, leaf) || !mkdtemp(temp)) return -1;
-    char* argv[] = {"tar", "-xf", (char*)archive, "--no-same-owner", NULL}; int rc = run_tool(argv, temp); if (!rc) rc = chmod(temp, 0755); if (!rc) rc = af_move(temp, dest); if (rc) { int e = errno; af_discard(AT_FDCWD, temp); errno = e; } return rc;
+    char* argv[] = {"tar", "-xf", (char*)archive, "--no-same-owner", NULL}; int rc = run_tool(argv, temp, -1); if (!rc) rc = chmod(temp, 0755); if (!rc) rc = af_move(temp, dest); if (rc) { int e = errno; af_discard(AT_FDCWD, temp); errno = e; } return rc;
 }
 static int job_work(void) {
     struct record* r = job.shared; af_watch = &r->progress; if (job.kind == WORK_COPY) for (int i = 0; i < job.count; i++) r->progress.total += tree_size(job.sources[i], 0);
@@ -209,9 +210,12 @@ static int job_work(void) {
         if (job.kind == WORK_DROP) { rc = trash_drop(source[0] == '/' ? leaf : source); if (rc) return -1; continue; }
         if (job.kind == WORK_EXTRACT) { char stem[NAME_MAX + 1]; snprintf(stem, sizeof(stem), "%s", leaf); char* dot = strrchr(stem, '.'); if (dot && dot != stem) *dot = 0; dot = strrchr(stem, '.'); if (dot && dot != stem && !strcasecmp(dot, ".tar")) *dot = 0; if (!free_name(job.folder, stem, name)) return -1; rc = tar_name(leaf) ? untar(source, job.folder, name) : af_extract(source, job.folder, name); }
         else if (job.kind == WORK_COMPRESS) {
-            char wanted[NAME_MAX + 1], part[PATH_MAX]; const char* base = strrchr(job.folder, '/'); snprintf(wanted, sizeof(wanted), "%.240s.tar.gz", job.count == 1 ? leaf : base && base[1] ? base + 1 : "Archive"); if (!free_name(job.folder, wanted, name) || af_join(dest, job.folder, name) || af_join(part, job.folder, ".nexus-archive.part")) return -1;
-            char** argv = calloc((size_t)job.count + 6, sizeof(*argv)); if (!argv) return -1; int n = 0; argv[n++] = "tar"; argv[n++] = "-czf"; argv[n++] = part; argv[n++] = "--"; for (int k = 0; k < job.count; k++) argv[n++] = strrchr(job.sources[k], '/') + 1;
-            rc = run_tool(argv, job.folder); if (!rc) rc = af_move(part, dest); if (rc) { int e = errno; unlink(part); errno = e; } i = job.count;
+            char wanted[NAME_MAX + 1], part[PATH_MAX]; const char* base = strrchr(job.folder, '/'); snprintf(wanted, sizeof(wanted), "%.240s.tar.gz", job.count == 1 ? leaf : base && base[1] ? base + 1 : "Archive"); if (!free_name(job.folder, wanted, name) || af_join(dest, job.folder, name) || af_join(part, job.folder, ".nexus-archive-XXXXXX")) return -1;
+            int fd = mkostemp(part, O_CLOEXEC); if (fd < 0) return -1; mode_t mask = umask(0); umask(mask);   /* a new file, which tar gets as its output: a fixed name could be a link that came with an unpacked archive */
+            char** argv = calloc((size_t)job.count + 5, sizeof(*argv)); int n = 0; if (!argv) { close(fd); unlink(part); return af_fail(ENOMEM); } argv[n++] = "tar"; argv[n++] = "-czf"; argv[n++] = "-"; argv[n++] = "--"; for (int k = 0; k < job.count; k++) argv[n++] = strrchr(job.sources[k], '/') + 1;
+            rc = run_tool(argv, job.folder, fd); if (!rc && fchmod(fd, 0666 & ~mask) && errno != EPERM) rc = -1;   /* (EPERM: a drive whose files have no permissions of their own) */
+            int e = errno; if (close(fd) && !rc) rc = -1; else errno = e;
+            if (!rc) rc = af_move(part, dest); if (rc) { e = errno; unlink(part); errno = e; } i = job.count;
         } else {
             size_t n = strlen(source); if (!strncmp(job.folder, source, n) && (!job.folder[n] || job.folder[n] == '/')) return af_fail(ELOOP);
             char parent[PATH_MAX]; snprintf(parent, sizeof(parent), "%s", source); char* s = strrchr(parent, '/'); s[s == parent] = 0; if (job.kind == WORK_MOVE && !strcmp(parent, job.folder)) continue;     /* it is already there */

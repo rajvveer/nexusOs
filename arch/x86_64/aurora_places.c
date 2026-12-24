@@ -34,6 +34,9 @@ static void unescape(char* text) {
     *out = 0;
 }
 static bool media_point(const char* point) { return !strncmp(point, "/media/", 7) || !strncmp(point, "/run/media/", 11); }
+static bool can_enter(const char* point) {   /* another user's drives are in a folder that only that user can enter */
+    char folder[1024]; const char* leaf = strrchr(point, '/'); snprintf(folder, sizeof(folder), "%.*s", (int)(leaf - point), point); return !access(folder, X_OK);
+}
 /* Re-reads the mounts; true when the list of drives changed. */
 static bool load(void) {
     FILE* f = fopen("/proc/self/mounts", "re"); if (!f) return false;
@@ -42,7 +45,7 @@ static bool load(void) {
         char* save = NULL; char* source = strtok_r(line, " ", &save); char* point = strtok_r(NULL, " ", &save);
         if (!source || !point) continue;
         unescape(source); unescape(point);
-        if (!media_point(point) || count >= DRIVES || strlen(source) >= sizeof(found[0].source) || strlen(point) >= sizeof(found[0].point)) continue;
+        if (!media_point(point) || count >= DRIVES || strlen(source) >= sizeof(found[0].source) || strlen(point) >= sizeof(found[0].point) || !can_enter(point)) continue;
         strcpy(found[count].source, source); strcpy(found[count].point, point);
         const char* leaf = strrchr(point, '/'); snprintf(found[count].name, sizeof(found[count].name), "%s", leaf ? leaf + 1 : point);
         if (strlen(next) + strlen(point) + 2 < sizeof(next)) { strcat(next, point); strcat(next, "\n"); }

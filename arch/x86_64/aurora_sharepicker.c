@@ -7,8 +7,11 @@
  *   AURORA_DIALOG_REMOTE    RemoteDesktop (desk3 round 2): what the application will control ("your keyboard and pointer");
  *                           the dialog then asks to allow that (and to share the chosen screen, if it lists any); an item
  *                           "input KEY" stands for the remote control alone
- * Keyboard: Up/Down select, Space marks (multiple), Enter or "Share" shares, Esc or "Cancel" cancels; a double click shares. Nothing is shared
- * unless the user chooses: closing the window cancels. Exit 0 with a choice, 1 cancelled, 2 bad parameters. */
+ * Keyboard: Up/Down select, Space marks (multiple), Tab or Left/Right moves between "Cancel", which has the focus first, and
+ * "Share"; Enter presses the one with the focus, Esc cancels. A double click on a screen or window shares it, but only the
+ * button allows remote control. A program can open this dialog while the user types in another window, so nothing counts
+ * before the window has had the keyboard for a moment (app_calm). Nothing is shared unless the user chooses: closing the
+ * window cancels. Exit 0 with a choice, 1 cancelled, 2 bad parameters. */
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <stdbool.h>
@@ -27,7 +30,7 @@
 struct item { char key[80], label[160]; bool window, marked, input; };
 enum { ITEM = 1, SHARE, CANCEL, BAR };
 static struct item items[MAX_ITEMS]; static int count, selected, screens; static struct ui_scroll scroll;
-static bool multiple; static int result_fd = -1;
+static bool multiple, cancel_focus = true; static int result_fd = -1;
 static char app[128], heading[256], remote[96], title[96];
 
 static void finish(bool share) {
@@ -45,21 +48,23 @@ enum { ROW = 52, HEAD = 30, LIST_TOP = UI_HEADER + 92, FOOT = 72 };
 static int item_y(int index) { return (index >= screens && screens ? HEAD : 0) + HEAD + index * ROW; }   /* in the list */
 static void show(int index) { selected = index < 0 ? 0 : index >= count ? count - 1 : index; ui_scroll_show(&scroll, item_y(selected) - HEAD, item_y(selected) + ROW); }
 static bool picker_key(uint32_t sym, unsigned mods, const char* utf8) {
-    (void)mods; (void)utf8;
+    (void)mods; (void)utf8; if (!app_calm(true)) return true;
     if (sym == XKB_KEY_Escape) finish(false);
-    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { finish(true); }
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) finish(!cancel_focus);
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab || sym == XKB_KEY_Left || sym == XKB_KEY_Right) { cancel_focus = !cancel_focus; return true; }
     if (sym == XKB_KEY_Up) { show(selected - 1); return true; }
     if (sym == XKB_KEY_Down) { show(selected + 1); return true; }
     if (sym == XKB_KEY_space && multiple) { items[selected].marked = !items[selected].marked; return true; }
     return false;
 }
 static void picker_click(int id, int x, int y) {
-    (void)id; int hit = ui_at(x, y), i = UI_INDEX(hit);
+    (void)id; int hit = ui_at(x, y), i = UI_INDEX(hit); if (!app_calm(true)) return;
     if (UI_KIND(hit) == CANCEL) finish(false);
     if (UI_KIND(hit) == SHARE && chosen()) finish(true);
     if (UI_KIND(hit) != ITEM || i >= count) return;
-    selected = i; if (multiple) items[i].marked = !items[i].marked; else if (app_clicks() == 2) finish(true);
+    selected = i; if (multiple) items[i].marked = !items[i].marked; else if (app_clicks() == 2 && !remote[0]) finish(true);
 }
+static bool picker_tick(void) { static bool shown; bool calm = app_calm(false); if (calm == shown) return false; shown = calm; return true; }   /* the buttons go on */
 static void picker_wheel(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; ui_scroll_by(&scroll, dy); }
 static void picker_draw(int id, int a, int b, int c, int d) {
     (void)a; (void)b; (void)c; (void)d; int w, h; window_content_px(id, NULL, NULL, &w, &h); bool input_only = items[0].input;
@@ -80,7 +85,8 @@ static void picker_draw(int id, int a, int b, int c, int d) {
     }
     ui_unclip(); ui_scrollbar(UI_ID(BAR, 0), w - 12, LIST_TOP, view, &scroll); ui_hair(0, h - FOOT, w);
     ui_glyph(G_SHIELD, 24, h - FOOT + 28, 16, UI_FAINT); ui_txt_fit(48, h - FOOT + 36, w - 290, remote[0] ? "Allow only programs you trust." : "Stop it any time from the menu bar.", 12, 0, UI_SUB);
-    ui_button(UI_ID(CANCEL, 0), w - 228, h - FOOT + 19, 100, 34, "Cancel", 0, 0); ui_button(UI_ID(SHARE, 0), w - 120, h - FOOT + 19, 100, 34, remote[0] ? "Allow" : "Share", 0, UI_PRIMARY | (chosen() ? 0 : UI_OFF));
+    int wait = app_calm(false) ? 0 : UI_OFF; ui_button(UI_ID(CANCEL, 0), w - 228, h - FOOT + 19, 100, 34, "Cancel", 0, wait | (cancel_focus ? UI_PRIMARY : 0));
+    ui_button(UI_ID(SHARE, 0), w - 120, h - FOOT + 19, 100, 34, remote[0] ? "Allow" : "Share", 0, wait | (cancel_focus ? 0 : UI_PRIMARY) | (chosen() ? 0 : UI_OFF));
 }
 static void copy_env(char* out, size_t size, const char* key, const char* fallback) {
     const char* v = getenv(key); snprintf(out, size, "%s", v ? v : fallback);
@@ -116,7 +122,7 @@ int aurora_sharepicker_open(void) {
     else snprintf(heading, sizeof(heading), "%.120s wants to share your screen.", who);
     copy_env(title, sizeof(title), "AURORA_DIALOG_TITLE", "Share Your Screen");
     printf("[64] AURORA SHARE PICKER items=%d screens=%d app=%s%s\n", count, screens, app, remote[0] ? " remote=1" : ""); fflush(stdout);
-    static const struct app_hooks hooks = {.key = picker_key, .wheel = picker_wheel};
+    static const struct app_hooks hooks = {.key = picker_key, .wheel = picker_wheel, .tick = picker_tick, .tick_ms = 100};
     int id = window_create(title, 0, 0, 70, 24, picker_draw, NULL); if (id < 0) return id;
     app_size(560, LIST_TOP + FOOT + (count > 7 ? 7 * ROW + 2 * HEAD : item_y(count - 1) + ROW + 12), 440, 360); app_unified(UI_HEADER); app_hooks(&hooks); window_set_on_click(id, picker_click); return id;
 }

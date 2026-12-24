@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <sound/asound.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "aurora_appvolume.h"
 #include "aurora_control.h"
 #include "aurora_session.h"
@@ -40,6 +41,10 @@ static pid_t status_of(int card, int sub, bool* capture) {   /* the opener of a 
     p = strchr(p, ':'); return p ? (pid_t)strtol(p + 1, NULL, 10) : 0;
 }
 static pid_t owner_of(int card, int sub) { bool capture; pid_t pid = status_of(card, sub, &capture); return capture ? 0 : pid; }   /* playback only */
+/* The characters a name keeps in the lists, in the two files and in the kernel's camera rules (v4l2.c opener_program() has
+ * the same ones); anything else becomes '_', so that no program's name is more than one word of one line. */
+static bool plain(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c && strchr("._+-", c)); }
+static void plain_name(char* name) { for (; *name; name++) if (!plain(*name)) *name = '_'; }
 /* The application's name: its program's file name (the same for every run, unlike the pid). */
 static bool app_of(pid_t pid, char* out, size_t size) {
     char link[64], exe[PATH_MAX]; snprintf(link, sizeof(link), "/proc/%ld/exe", (long)pid);
@@ -47,12 +52,10 @@ static bool app_of(pid_t pid, char* out, size_t size) {
     if (n <= 0) {   /* another user's process: its comm */
         snprintf(link, sizeof(link), "/proc/%ld/comm", (long)pid); int fd = open(link, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
         n = read(fd, exe, 63); close(fd); if (n <= 0) return false; exe[n] = 0; exe[strcspn(exe, "\n")] = 0;
-        snprintf(out, size, "%s", exe); return out[0] != 0;
+        snprintf(out, size, "%s", exe); plain_name(out); return out[0] != 0;
     }
     exe[n] = 0; const char* base = strrchr(exe, '/'); base = base ? base + 1 : exe;
-    snprintf(out, size, "%s", base);
-    for (char* p = out; *p; p++) if ((unsigned char)*p <= ' ' || *p == '=') *p = '_';
-    return out[0] != 0;
+    snprintf(out, size, "%s", base); plain_name(out); return out[0] != 0;
 }
 static int ctl_open(int card) {
     char path[32]; snprintf(path, sizeof(path), "/dev/snd/controlC%d", card);
@@ -66,44 +69,47 @@ static bool volume_rw(int fd, int sub, int* percent, bool write) {
     *percent = (int)((v.value.integer.value[0] + v.value.integer.value[1] + 1) / 2); return true;
 }
 
-/* ---- what the user chose, by application (~/.aurora/app-volumes.conf: "APP=PERCENT" lines) ---- */
+/* ---- what the user chose, by application (~/.aurora/app-volumes.conf: "APP=PERCENT" lines) ----
+ * Aurora runs as the desktop user: in another user's home it neither reads nor writes (a link there would lead it into the
+ * desktop user's files). The choices of the other users stay in memory (struct visitor, below) until the power goes off. */
 static bool conf_path(char* out, size_t size) {
+    if (aurora_session_foreign()) return false;
     struct passwd pw, *found = NULL; char buffer[2048];
     const char* home = !getpwuid_r(getuid(), &pw, buffer, sizeof(buffer), &found) && found ? found->pw_dir : getenv("HOME");
-    if (getenv("HOME") && getenv("HOME")[0] == '/') home = getenv("HOME");   /* the active session's user (aurora_session.c sets HOME) */
+    if (getenv("HOME") && getenv("HOME")[0] == '/') home = getenv("HOME");
     return home && home[0] == '/' && (size_t)snprintf(out, size, "%s/" AURORA_APP_VOLUMES, home) < size;
 }
 static void conf_load(void) {
     char path[PATH_MAX], line[128]; remembered_count = 0; loaded = true;
     if (!conf_path(path, sizeof(path))) return;
-    FILE* f = fopen(path, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(path); if (!f) return;
     while (fgets(line, sizeof(line), f) && remembered_count < MAX_REMEMBERED) {
         char* eq = strchr(line, '='); if (!eq || eq == line || eq - line >= 64) continue;
         int percent = atoi(eq + 1); if (percent < 0 || percent > 100) continue;
-        *eq = 0; snprintf(remembered[remembered_count].app, sizeof(remembered[0].app), "%s", line); remembered[remembered_count++].percent = percent;
+        *eq = 0; plain_name(line); snprintf(remembered[remembered_count].app, sizeof(remembered[0].app), "%s", line); remembered[remembered_count++].percent = percent;
     }
     fclose(f);
 }
-static void conf_save(void) {
-    char path[PATH_MAX], tmp[PATH_MAX + 8]; if (!conf_path(path, sizeof(path))) return;
-    { char dir[PATH_MAX]; snprintf(dir, sizeof(dir), "%s", path); char* slash = strrchr(dir, '/'); if (slash) { *slash = 0; mkdir(dir, 0700); } }
-    snprintf(tmp, sizeof(tmp), "%s.new", path);
-    FILE* f = fopen(tmp, "we"); if (!f) return;
+static bool conf_save(void) {   /* false: not on the disk (another user's, or the disk refused it) */
+    char path[PATH_MAX], *text = NULL; size_t size = 0; if (!conf_path(path, sizeof(path))) return false;
+    FILE* f = open_memstream(&text, &size); if (!f) return false;
     fputs("# Settings > Sound: volume per application (0..100), applied when it starts playing\n", f);
     for (int i = 0; i < remembered_count; i++) fprintf(f, "%s=%d\n", remembered[i].app, remembered[i].percent);
-    if (fclose(f) || rename(tmp, path)) unlink(tmp);
+    bool ok = !fclose(f) && aurora_conf_save(path, text, size, false); free(text);
+    if (!ok) perror("aurora: app-volumes.conf");
+    return ok;
 }
 static int remembered_percent(const char* app) {
     if (!loaded) conf_load();
     for (int i = 0; i < remembered_count; i++) if (!strcmp(remembered[i].app, app)) return remembered[i].percent;
     return -1;
 }
-static void remember(const char* app, int percent) {
+static bool remember(const char* app, int percent) {
     if (!loaded) conf_load();
     int i = 0; while (i < remembered_count && strcmp(remembered[i].app, app)) i++;
     if (i == remembered_count) { if (remembered_count == MAX_REMEMBERED) i = remembered_count - 1; else remembered_count++; }
     snprintf(remembered[i].app, sizeof(remembered[i].app), "%s", app); remembered[i].percent = percent;
-    conf_save();
+    return conf_save();
 }
 
 /* ---- Privacy & Security: microphone and camera, per application (desk3) ----
@@ -125,23 +131,26 @@ static long camera_refusals;      /* the kernel's refusal count last seen */
 static bool privacy_path(char* out, size_t size) { char path[PATH_MAX]; if (!conf_path(path, sizeof(path))) return false; char* slash = strrchr(path, '/'); if (!slash) return false; *slash = 0; return (size_t)snprintf(out, size, "%s/privacy.conf", path) < size; }
 static void privacy_load(void) {
     char path[PATH_MAX], line[160]; privacy_count = 0; privacy_loaded = true; if (!privacy_path(path, sizeof(path))) return;
-    FILE* f = fopen(path, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(path); if (!f) return;
     while (fgets(line, sizeof(line), f) && privacy_count < PRIVACY_MAX) {
         line[strcspn(line, "\r\n")] = 0; char* dot = strchr(line, '.'); char* eq = strchr(line, '='); if (!dot || !eq || dot > eq) continue;
         struct privacy* p = &privacy[privacy_count]; *dot = 0; *eq = 0;
         if ((strcmp(line, "microphone") && strcmp(line, "camera")) || (strcmp(dot + 1, "seen") && strcmp(dot + 1, "deny")) || !eq[1] || strlen(eq + 1) >= sizeof(p->app)) continue;
+        plain_name(eq + 1);
         int found = -1; for (int i = 0; i < privacy_count; i++) if (!strcmp(privacy[i].kind, line) && !strcmp(privacy[i].app, eq + 1)) found = i;
         if (found >= 0) { if (!strcmp(dot + 1, "deny")) privacy[found].deny = true; continue; }
         snprintf(p->kind, sizeof(p->kind), "%s", line); snprintf(p->app, sizeof(p->app), "%s", eq + 1); p->deny = !strcmp(dot + 1, "deny"); privacy_count++;
     }
     fclose(f);
 }
-static void privacy_save(void) {
-    char path[PATH_MAX], tmp[PATH_MAX + 8]; if (!privacy_path(path, sizeof(path))) return; snprintf(tmp, sizeof(tmp), "%s.new", path);
-    FILE* f = fopen(tmp, "we"); if (!f) return;
+static bool privacy_save(void) {   /* false: not on the disk */
+    char path[PATH_MAX], *text = NULL; size_t size = 0; if (!privacy_path(path, sizeof(path))) return false;
+    FILE* f = open_memstream(&text, &size); if (!f) return false;
     fputs("# System Settings > Privacy & Security: programs that used the microphone or a camera, and the ones denied\n", f);
     for (int i = 0; i < privacy_count; i++) fprintf(f, "%s.%s=%s\n", privacy[i].kind, privacy[i].deny ? "deny" : "seen", privacy[i].app);
-    if (fclose(f) || rename(tmp, path)) unlink(tmp);
+    bool ok = !fclose(f) && aurora_conf_save(path, text, size, true); free(text);
+    if (!ok) perror("aurora: privacy.conf");
+    return ok;
 }
 static struct privacy* privacy_entry(const char* kind, const char* app, bool add) {
     if (!privacy_loaded) privacy_load();
@@ -217,10 +226,11 @@ static bool control_privacy(const char* args, const char* body, struct aurora_co
     aurora_control_print(reply, "in-use microphone=%d camera=%d\n", mic_users, cam_users); return true;
 }
 static bool control_set_privacy(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
-    (void)body; (void)reply; char kind[16], app[64]; int allow;
+    (void)body; char kind[16], app[64]; int allow;
     if (sscanf(args, "kind=%15s app=%63s allow=%d", kind, app, &allow) != 3 || (strcmp(kind, "microphone") && strcmp(kind, "camera"))) { snprintf(error, size, "usage: set-privacy kind=microphone|camera app=APP allow=0|1"); return false; }
+    for (const char* c = app; *c; c++) if (!plain(*c)) { snprintf(error, size, "a program's name has letters, digits and . _ + - only"); return false; }
     struct privacy* p = privacy_entry(kind, app, true); if (!p) { snprintf(error, size, "too many programs"); return false; }
-    p->deny = !allow; privacy_save();
+    p->deny = !allow; if (!privacy_save()) aurora_control_print(reply, "not-saved\n");
     if (!strcmp(kind, "camera")) camera_rules_push();   /* at once: new opens refused, open handles revoked (or allowed again) */
     if (!strcmp(kind, "microphone")) for (int card = 0; card < CARDS; card++) for (int sub = 0; sub < SUBS; sub++) {   /* recording now: at once */
         bool capture; pid_t pid = status_of(card, sub, &capture); char who[64];
@@ -286,9 +296,9 @@ static bool control_set(const char* args, const char* body, struct aurora_contro
     bool ok = fd >= 0 && volume_rw(fd, sub, &percent, true); int saved = errno;
     if (fd >= 0 && fd != ctl_fd[card]) close(fd);
     if (!ok) { snprintf(error, size, "cannot set the volume: %s", strerror(saved)); return false; }
-    remember(app, percent);
+    bool stored = remember(app, percent);
     printf("[64] AURORA APP VOLUME set app=%s pid=%ld card=%d sub=%d percent=%d\n", app, (long)pid, card, sub, percent); fflush(stdout);
-    aurora_control_print(reply, "app %s volume %d\n", app, percent); return true;
+    aurora_control_print(reply, "app %s volume %d\n%s", app, percent, stored ? "" : "not-saved\n"); return true;
 }
 void aurora_appvolume_init(struct wl_event_loop* loop) {
     event_loop = loop; watch_cards();
@@ -299,4 +309,18 @@ void aurora_appvolume_init(struct wl_event_loop* loop) {
     camera_timer = wl_event_loop_add_timer(loop, camera_scan, NULL); if (camera_timer) wl_event_source_timer_update(camera_timer, 3000);
     camera_rules_push();
 }
-void aurora_appvolume_session_changed(void) { loaded = false; privacy_loaded = false; if (event_loop) camera_rules_push(); }   /* that user's camera rules */
+/* The choices of a user who is not the desktop user, while someone else has the screen; one for each who had it. */
+static struct visitor { struct visitor* next; unsigned uid; int volumes, programs; struct remembered volume[MAX_REMEMBERED]; struct privacy program[PRIVACY_MAX]; } *visitors;
+void aurora_appvolume_session_changed(void) {
+    static struct visitor* here;   /* whose choices are in use now; NULL: the desktop user's, which are on the disk */
+    if (here) { here->volumes = remembered_count; memcpy(here->volume, remembered, sizeof(remembered)); here->programs = privacy_count; memcpy(here->program, privacy, sizeof(privacy)); here = NULL; }
+    loaded = privacy_loaded = false; remembered_count = privacy_count = 0;
+    if (aurora_session_foreign()) {
+        unsigned uid = aurora_session_active_uid(); for (here = visitors; here && here->uid != uid;) here = here->next;
+        if (!here && (here = calloc(1, sizeof(*here)))) { here->uid = uid; here->next = visitors; visitors = here; }
+        if (here) { remembered_count = here->volumes; memcpy(remembered, here->volume, sizeof(remembered)); privacy_count = here->programs; memcpy(privacy, here->program, sizeof(privacy)); }
+        else perror("aurora: another user's volumes and permissions");
+        loaded = privacy_loaded = true;
+    }
+    if (event_loop) camera_rules_push();   /* that user's camera rules */
+}

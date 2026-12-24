@@ -108,7 +108,8 @@ static uint64_t refusals; static uint32_t refused_uid; static char refused_progr
 static void opener_program(char* out, unsigned size) {
     const char* exe = task_executable(task_tid()); const char* base = exe ? exe : "";
     for (const char* p = base; *p; p++) if (*p == '/') base = p + 1;
-    unsigned n = 0; for (; base[n] && n + 1 < size; n++) out[n] = (unsigned char)base[n] <= ' ' || base[n] == '=' ? '_' : base[n];
+    unsigned n = 0;   /* the characters Aurora's names keep (aurora_appvolume.c plain()): a rule has the name as Aurora writes it */
+    for (; base[n] && n + 1 < size; n++) { char c = base[n]; bool plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '+' || c == '-'; out[n] = plain ? c : '_'; }
     out[n] = 0;
 }
 static bool rule_matches(const struct privacy_rule* r, uint32_t uid, const char* program) {

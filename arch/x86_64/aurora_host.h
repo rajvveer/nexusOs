@@ -31,6 +31,9 @@ uint64_t app_ms(void);                                 /* monotonic milliseconds
 int app_clicks(void);                                  /* 1, 2, 3: this press is a single, double, triple click */
 unsigned app_mods(void);
 bool app_focused(void);
+/* For dialogs that give something away: false until the window has had the keyboard for 700 ms - what is typed or clicked
+ * in that time was meant for the window before it. pressed: a key or a button now, which starts the time again. */
+bool app_calm(bool pressed);
 bool app_maximized(void);
 bool app_fullscreen(void);
 void app_set_fullscreen(bool on);

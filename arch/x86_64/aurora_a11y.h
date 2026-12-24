@@ -20,6 +20,7 @@ void aurora_host_a11y_changed(void);                /* repaint everything with t
 
 /* ---- aurora_a11y.c (compositor) ---- */
 void aurora_a11y_init(void);                         /* load, apply, control commands */
+void aurora_a11y_session_changed(void);              /* the desktop user is back: the saved settings instead of another user's choice */
 void aurora_a11y_zoom(int step);                     /* +1 / -1: magnifier zoom (switches it on/off at the ends) */
 /* Colour filter on physical pixels x,y,w,h of canvas (stride in pixels); no-op when neither contrast nor invert. */
 void aurora_a11y_filter(uint32_t* canvas, size_t stride, int x, int y, int w, int h);

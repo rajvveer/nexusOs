@@ -3246,7 +3246,7 @@ void aurora_host_lock_changed(bool locked){
         struct surface* back=(struct surface*)aurora_wm_close();focus_before_lock=back?back:popup_family(focus);
         menubar_close();spotlight_close();launchpad_close();moving=NULL;focus_surface(NULL);}
     else{struct surface* s;bool alive=false;wl_list_for_each(s,&windows,window_link)if(s==focus_before_lock&&s->mapped)alive=true;
-        if(alive)focus_surface(focus_before_lock);focus_before_lock=NULL;}
+        if(alive)focus_surface(focus_before_lock);focus_before_lock=NULL;aurora_media_unlocked();}
     refresh_scene();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
 }
 void aurora_host_lock_redraw(void){shell_dirty|=1U<<SHELL_LOCK;dirty=true;}
@@ -3260,6 +3260,7 @@ void aurora_host_session_switched(void){
     if(selection){if(selection->resource)wl_data_source_send_cancelled(selection->resource);source_release(selection);selection=NULL;}
     aurora_primary_clear();   /* the primary selection too */
     aurora_appvolume_session_changed();   /* that user's per-application volumes */
+    aurora_keyboard_session_changed();aurora_a11y_session_changed();aurora_sound_session_changed();   /* the desktop user's own settings come back */
     for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)app_commands[i].pid=0;   /* "starting" belongs to the session left */
     moving=NULL;focus_before_lock=NULL;focus_surface(NULL);refresh_scene();pointer_update();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
 }
@@ -3697,7 +3698,8 @@ static int setup(void) {
         apps_refresh();
         ui_wallpaper_init();dock_init();dock_set_running_query(app_running);dock_set_extra(dock_extra_count,dock_extra_draw,dock_extra_name,dock_extra_running);
     }
-    wl_list_init(&surfaces);wl_list_init(&endpoints);wl_list_init(&data_devices);wl_list_init(&outputs);wl_list_init(&popups);wl_list_init(&windows);xkb_context=xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    wl_list_init(&surfaces);wl_list_init(&endpoints);wl_list_init(&data_devices);wl_list_init(&outputs);wl_list_init(&popups);wl_list_init(&windows);xkb_context=xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES);   /* the system's layouts only: ~/.config/xkb could have a FIFO, and reading it would hold up pid 1 */
+    if(xkb_context){xkb_context_include_path_append(xkb_context,"/etc/xkb");xkb_context_include_path_append(xkb_context,"/usr/share/X11/xkb");}
     wl_list_init(&x11_overrides);
     if(!xkb_context)return -1;
     if(!keymap_build("us",""))return -1;
@@ -3824,6 +3826,7 @@ int main(int argc,char** argv) {
                 if(aurora_mode&&aurora_lock_reaped(done,result))continue;   /* a lock screen password check */
                 if(aurora_mode&&aurora_session_reaped(done,result))continue;   /* a session launcher/agent (aurora_session.h) */
                 if(aurora_mode&&aurora_reader_reaped(done))continue;   /* the screen reader (aurora_reader.h) */
+                if(aurora_mode&&aurora_media_reaped(done))continue;   /* it mounted a drive (aurora_media.h) */
                 if(aurora_mode&&aurora_xwm_reaped(done,result))continue;   /* rootless Xwayland (aurora_xwm.h) */
                 if(aurora_mode&&aurora_mediasession_reaped(done,result))continue;   /* session bus, PipeWire, WirePlumber */
                 if(aurora_mode&&aurora_datetime_reaped(done,result))continue;   /* an SNTP query (aurora_datetime.h) */

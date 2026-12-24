@@ -12,6 +12,7 @@
  *   PING                              -> OK nexus-diskd 1
  *   LIST                              -> one "name=... node=... key=value ..." line per block device, then END
  *   MOUNT DEV                         -> OK <mount point>          (/media/<user>/<label>, nosuid,nodev, owned by the caller)
+ *   AUTOMOUNT DEV UID                 -> as MOUNT, for user UID  (only from Aurora, pid 1, and only for the user who has the screen)
  *   UNMOUNT DEV|POINT                 -> OK
  *   DETACH POINT                      -> OK detached | OK not mounted   (lazy unmount of a mount whose device is gone; "detached" also
  *                                        when the service did it on its own in the last minute)

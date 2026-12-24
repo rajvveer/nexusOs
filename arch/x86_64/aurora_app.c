@@ -26,6 +26,7 @@
 #include "viewporter-client-protocol.h"
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "aurora_graphics.h"
+#include "aurora_conf.h"
 #include "aurora_host.h"
 #include "aurora_ui.h"
 #include "aurora_apps.h"
@@ -105,6 +106,12 @@ void app_redraw(void) { redraw = true; }
 void app_animate(void) { animate = true; }
 int app_clicks(void) { return click_count; }
 bool app_focused(void) { return focused; }
+static uint64_t calm_since;   /* 0: without the keyboard */
+bool app_calm(bool pressed) {
+    uint64_t now = app_ms(); bool calm = calm_since && now - calm_since >= 700;
+    if (pressed && calm_since && !calm) calm_since = now;
+    return calm;
+}
 bool app_maximized(void) { return maximized; }
 bool app_fullscreen(void) { return fullscreen; }
 void app_set_fullscreen(bool on) { if (!top) return; if (on) xdg_toplevel_set_fullscreen(top, NULL); else xdg_toplevel_unset_fullscreen(top); }
@@ -313,8 +320,8 @@ static void keymap(void* d, struct wl_keyboard* k, uint32_t format, int fd, uint
     struct xkb_state* state = xkb_state_new(map); if (!state) { xkb_keymap_unref(map); return; }
     if (key_state) xkb_state_unref(key_state); if (key_map) xkb_keymap_unref(key_map); key_map = map; key_state = state;
 }
-static void key_enter(void* d, struct wl_keyboard* k, uint32_t serial, struct wl_surface* s, struct wl_array* keys) { (void)d; (void)k; (void)serial; (void)s; (void)keys; if (!focused) frame_stale = true; focused = true; ui_theme_load(); redraw = true; }
-static void key_leave(void* d, struct wl_keyboard* k, uint32_t serial, struct wl_surface* s) { (void)d; (void)k; (void)serial; (void)s; focused = false; frame_stale = true; repeat_at = 0; redraw = true; }
+static void key_enter(void* d, struct wl_keyboard* k, uint32_t serial, struct wl_surface* s, struct wl_array* keys) { (void)d; (void)k; (void)serial; (void)s; (void)keys; if (!focused) frame_stale = true; focused = true; calm_since = app_ms(); ui_theme_load(); redraw = true; }
+static void key_leave(void* d, struct wl_keyboard* k, uint32_t serial, struct wl_surface* s) { (void)d; (void)k; (void)serial; (void)s; focused = false; calm_since = 0; frame_stale = true; repeat_at = 0; redraw = true; }
 static void deliver_key(uint32_t code) {
     if (closed || !key_state) return;
     xkb_keysym_t sym = xkb_state_key_get_one_sym(key_state, code + 8); char key = 0, utf8[16] = ""; unsigned mods = app_mods(); redraw = true;
@@ -482,7 +489,7 @@ int main(int argc, char** argv) {
     app = argv[1]; system_ticks = (uint32_t)(app_ms() * 1193182 / 65536000);
     if (is("open") && argc == 3) return app_open_file(argv[2]);   /* no window of its own */
     if (is("network") && argc == 3 && !strcmp(argv[2], "--apply")) return aurora_network_apply();   /* boot step, no window */
-    { FILE* a11y = fopen("/home/nexus/.aurora/a11y.conf", "re"); char line[64]; if (a11y) { while (fgets(line, sizeof(line), a11y)) if (!strcmp(line, "larger_text=1\n")) ui_set_text_scale(125); fclose(a11y); } }   /* Larger text (aurora_a11y.h) */
+    { FILE* a11y = aurora_conf_read("/home/nexus/.aurora/a11y.conf"); char line[64]; if (a11y) { while (fgets(line, sizeof(line), a11y)) if (!strcmp(line, "larger_text=1\n")) ui_set_text_scale(125); fclose(a11y); } }   /* Larger text (aurora_a11y.h) */
     ui_theme_load();
     if (open_application(argc, argv) < 0) { fprintf(stderr, "Unknown application: %s\n", app); return 2; }
     if (!min_width) { min_width = width; min_height = height; }

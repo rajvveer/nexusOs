@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <pwd.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "ext-foreign-toplevel-list-v1-server-protocol.h"
 #include "ext-image-capture-source-v1-server-protocol.h"
 #include "ext-image-copy-capture-v1-server-protocol.h"
@@ -116,7 +117,7 @@ static bool user_allowed(const char* exe, uid_t uid) {
     struct passwd pw, *found = NULL; char pwbuf[2048], path[PATH_MAX], line[PATH_MAX + 16];
     const char* home = !getpwuid_r(uid, &pw, pwbuf, sizeof(pwbuf), &found) && found && found->pw_dir ? found->pw_dir : getenv("HOME");
     if (!home || home[0] != '/' || (size_t)snprintf(path, sizeof(path), "%s/%s", home, AURORA_CAPTURE_CONF) >= sizeof(path)) return false;
-    FILE* f = fopen(path, "re"); if (!f) return false;
+    FILE* f = aurora_conf_read(path); if (!f) return false;
     bool allowed = false;
     while (!allowed && fgets(line, sizeof(line), f)) {
         size_t n = strlen(line); while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;

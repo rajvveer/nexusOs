@@ -6,8 +6,10 @@ python -I tests/test_aurora_remotedesktop.py [WORK] [--disk DESKTOP64.img] [--tc
 
 The desktop disk (read only; media_install.py --groups screencast) boots with this tree's Aurora, portal backend and
 portal-test (arch/x86_64/portal_test_user.c "remotedesktop"):
+  0. the consent dialog alone, for a request nobody wants: Enter pressed 12 times while it opens and once more later
+     (Cancel has the focus) allows nothing;
   1. RemoteDesktop.CreateSession + SelectDevices (keyboard|pointer, persist_mode 2) + ScreenCast.SelectSources (monitor) +
-     RemoteDesktop.Start: Aurora's picker asks "Allow Remote Control" (Enter allows): devices 3, one stream, a token;
+     RemoteDesktop.Start: Aurora's picker asks "Allow Remote Control" (Tab, Enter allows): devices 3, one stream, a token;
   2. NotifyPointerMotionAbsolute on that stream + NotifyPointerButton click the dock's Calculator: it opens;
   3. a press on its title bar, NotifyPointerMotion x10, release: Aurora moves the window by exactly (+300,+150);
   4. Notes on an empty file, NotifyKeyboardKeycode "remote" + NotifyKeyboardKeysym "OK!" (Shift added for the keysyms)
@@ -58,6 +60,10 @@ SCRIPT = b'''#!/bin/sh
 sleep 25   # the session bus, PipeWire and the portal are started by Aurora
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 : > /home/nexus/rdtest.txt
+# the consent dialog alone, for a request the user does not want: the host presses Enter as somebody who types elsewhere does
+AURORA_DIALOG_FD=3 AURORA_DIALOG_ITEMS="$(printf 'input devices\tKeyboard and pointer')" AURORA_DIALOG_REMOTE='your keyboard and pointer' AURORA_DIALOG_APP=test.unwanted \
+    /bin/aurora-app screenshare 3>/home/nexus/rdchoice.txt
+echo "[64] RDTEST UNWANTED status=$? choice=$(cat /home/nexus/rdchoice.txt)."
 /usr/bin/portal-test remotedesktop
 echo "[64] RDTEST FILE $(cat /home/nexus/rdtest.txt)"
 echo "[64] RDTEST DONE"
@@ -73,9 +79,14 @@ overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/auror
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay)
 try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
-    p1, mark = after(vm, r'AURORA SHARE PICKER items=(\d+) screens=(\d+) app=[^\n]* remote=1', 0, 180); time.sleep(1.5)
+    asked, mark = after(vm, r'AURORA SHARE PICKER items=1 screens=1 app=test\.unwanted remote=1', 0, 180)
+    for _ in range(12): vm.tap('ret'); time.sleep(.2)   # typing goes on while the dialog opens: none of these allows it
+    time.sleep(1.2); vm.shot('unwanted'); vm.tap('ret')
+    unwanted, mark = after(vm, r'RDTEST UNWANTED status=(\d+) choice=([^\n]*)\.', mark, 60); log = vm.text()
+    check('Enter in the untouched consent dialog, at once and later, allows nothing', asked and unwanted and unwanted.groups() == ('1', '') and 'AURORA SHARE PICKER SHARE' not in log, unwanted and unwanted.group(0))
+    p1, mark = after(vm, r'AURORA SHARE PICKER items=(\d+) screens=(\d+) app=[^\n]* remote=1', mark, 180); time.sleep(1.5)
     if p1: vm.shot('picker')
-    vm.tap('ret')
+    vm.tap('tab'); time.sleep(.3); vm.tap('ret')   # from Cancel to Allow
     started, mark = after(vm, r'PT RD STARTED ok=(\d) devices=(\d+) streams=(\d+) node=(\d+) token=(\S+)', mark, 60)
     check('RemoteDesktop + screen: the picker asks to allow remote control; devices 3, one stream, a restore token',
           p1 and started and started.group(1) == '1' and started.group(2) == '3' and started.group(3) == '1' and started.group(5) != '-', (p1 and p1.group(0), started and started.group(0)))

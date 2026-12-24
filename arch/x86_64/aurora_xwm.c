@@ -29,6 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "aurora_xwm.h"
 #include "aurora_primary.h"
 #include "aurora_clipboard.h"
@@ -1417,7 +1418,7 @@ static bool write_auth(void) {
 }
 static void read_config(void) {
     const char* home = getenv("HOME"); char path[256]; snprintf(path, sizeof(path), "%s/.aurora/x11.conf", home && home[0] == '/' && strcmp(home, "/") ? home : "/home/nexus");
-    FILE* f = fopen(path, "re"); if (!f) return; char line[128];
+    FILE* f = aurora_conf_read(path); if (!f) return; char line[128];
     while (fgets(line, sizeof(line), f)) { if (!strncmp(line, "export=", 7)) export_display = line[7] == '1'; else if (!strncmp(line, "rootless=", 9)) enabled = line[9] != '0';
         else if (!strncmp(line, "shell=", 6)) use_shell = line[6] != '0'; }   /* shell=0: WL_SURFACE_ID as with Xwayland before 23.1 */
     fclose(f);

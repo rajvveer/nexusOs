@@ -3,33 +3,45 @@
  *
  * The kernel broadcasts block uevents on NETLINK_KOBJECT_UEVENT (group 1) with udev's blkid properties already filled
  * in (ID_FS_TYPE/USAGE/UUID/LABEL, ID_BUS=usb; blkdev_node.c). For each USB filesystem that appears, and for those
- * attached before the desktop started (/sys/class/block/X/uevent carries the same properties), nexus-diskd is asked to
- * mount it ("MOUNT /dev/sdb1" on /run/nexus-diskd.sock): nosuid,nodev at /media/<user>/<label> for the session's user
- * (polkit filesystem-mount: "yes" for the active session), and Aurora shows a notice. A drive pulled out while still
- * mounted is lazily unmounted (the service sees the same uevent; it is also asked, DETACH) and Aurora warns. Files
+ * attached before the desktop started (/sys/class/block/X/uevent carries the same properties), Aurora asks nexus-diskd
+ * to mount it ("MOUNT /dev/sdb1" on /run/nexus-diskd.sock, without blocking the compositor: the reply arrives on the
+ * event loop); the service mounts it nosuid,nodev at /media/<user>/<label> for the session's user (polkit
+ * filesystem-mount: "yes" for the active session) and Aurora shows a notice. A drive pulled out while still mounted is
+ * lazily unmounted (the service sees the same uevent; Aurora also asks DETACH) and Aurora warns. Files
  * (aurora_places.c) lists the mounts below /media and unmounts/ejects them through the service. Disks holding a system
  * mount (the root when booted from USB) are never touched. While the service is starting (an ext4 unit), requests are
  * retried for 30 s. A disk without the service (older install) falls back to mounting directly, which the kernel only
- * allows with the boot option mount.allow_user_block=1. */
+ * allows with the boot option mount.allow_user_block=1.
+ *
+ * While the screen is locked, or nobody is signed in, a drive waits in the queue: a stranger's drive is not mounted
+ * behind the lock screen, and it belongs to the user who unlocks (in another user's session "AUTOMOUNT DEV UID"). Aurora
+ * has one thread and is pid 1, so it never waits for a drive: the service answers later, and a direct mount is done by a
+ * child that answers in the same way. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <linux/netlink.h>
 #include <wayland-server.h>
 #include "aurora_media.h"
+#include "aurora_lock.h"
+#include "aurora_session.h"
 #include "privileged.h"
 #include "nexus_diskd.h"
 
 #define MEDIA_UID 1000
+#define PENDING 32
 static void (*notify)(const char* text);
 static int uevents = -1;
 static struct wl_event_loop* event_loop;
@@ -114,7 +126,7 @@ static void say(const char* format, const char* name, const char* detail) {
     if (notify) notify(text);
 }
 
-/* ---- the media below /media (for the removal warning: the service may detach before we look) ---- */
+/* ---- the media Aurora mounted (for the removal warning: the service may detach before we look) ---- */
 #define KNOWN 16
 static struct { char device[64], point[256]; } known[KNOWN];
 static bool remember(const char* device, const char* point, const char* type, void* context) {
@@ -125,38 +137,78 @@ static bool remember(const char* device, const char* point, const char* type, vo
 }
 static void refresh_known(void) { memset(known, 0, sizeof(known)); each_mount(remember, NULL); }
 
-/* ---- nexus-diskd ---- */
+/* ---- the queue: requests to nexus-diskd, on the event loop ---- */
+struct pending { int fd; struct wl_event_source* source; char kind; char device[64], title[80], point[256], type[24]; char reply[512]; size_t used; unsigned tries; struct wl_event_source* timer; };
+static struct pending pending[PENDING];
 static bool service_installed(void) { return !access("/usr/libexec/nexus-diskd", X_OK); }
-static bool service_used(void) { return service_installed() || !access(DISKD_SOCKET, F_OK); }
-/* A request about `name`, by the child. Asked again for 30 s while the service starts or the drive is being erased or
- * checked (BUSY). false: the drive left meanwhile. */
-static bool ask(const char* request, const char* name, char* reply, size_t size) {
-    char path[96]; snprintf(path, sizeof(path), "/sys/class/block/%s", name);
-    for (unsigned tries = 1; ; tries++) {
-        bool reached = diskd_request(request, NULL, reply, size, false, NULL);
-        if ((reached && strncmp(reply, "BUSY", 4)) || tries == 30 || (!reached && !service_installed())) return true;
-        if (access(path, F_OK)) return false;
-        sleep(1);
-    }
+static bool direct(void) { return !service_installed() && access(DISKD_SOCKET, F_OK); }
+static void forget(struct pending* p) {
+    if (p->source) wl_event_source_remove(p->source);
+    if (p->timer) wl_event_source_remove(p->timer);
+    if (p->fd >= 0) close(p->fd);
+    memset(p, 0, sizeof(*p)); p->fd = -1;
 }
-static void automount_service(const char* name, const char* device, const char* type, const char* title) {
-    char request[96], reply[512]; snprintf(request, sizeof(request), "MOUNT %s", device);
-    printf("[64] AURORA MEDIA MOUNT %s type=%s (asking nexus-diskd)\n", device, type); fflush(stdout);
-    bool there = ask(request, name, reply, sizeof(reply)); reply[strcspn(reply, "\n")] = 0;
-    if (there && !strncmp(reply, "OK ", 3)) {
-        printf("[64] AURORA MEDIA MOUNTED source=%s point=%s type=%s via=nexus-diskd\n", device, reply + 3, type); fflush(stdout);
-        say("\"%s\" is ready. Open it from the sidebar in Files.%s", title, ""); return;
+static int retry_timer(void* data);
+static bool again(struct pending* p) {   /* in a second, 30 times at most */
+    if (++p->tries >= 30) return false;
+    if (!p->timer) p->timer = wl_event_loop_add_timer(event_loop, retry_timer, p);
+    if (p->timer) wl_event_source_timer_update(p->timer, 1000);
+    return p->timer != NULL;
+}
+static void finish(struct pending* p) {
+    if (p->source) wl_event_source_remove(p->source);
+    if (p->fd >= 0) close(p->fd);
+    p->source = NULL; p->fd = -1; char* nl = strchr(p->reply, '\n'); if (nl) *nl = 0;
+    if (p->kind == 'M' && !strncmp(p->reply, "BUSY", 4) && again(p)) return;   /* the drive is being erased or checked */
+    if (p->kind == 'M') {
+        char path[96]; snprintf(path, sizeof(path), "/sys/class/block/%s", p->device + 5);
+        if (!strncmp(p->reply, "OK ", 3)) {
+            printf("[64] AURORA MEDIA MOUNTED source=%s point=%s type=%s via=%s\n", p->device, p->reply + 3, p->type, direct() ? "aurora" : "nexus-diskd"); fflush(stdout);
+            say("\"%s\" is ready. Open it from the sidebar in Files.%s", p->title, "");
+            refresh_known();
+        } else if (access(path, F_OK)) { printf("[64] AURORA MEDIA GONE %s before it was mounted\n", p->device); fflush(stdout);
+        } else {
+            printf("[64] AURORA MEDIA MOUNT FAILED %s reply=%s\n", p->device, p->reply[0] ? p->reply : "(none)"); fflush(stdout);
+            const char* why = !strncmp(p->reply, "ERROR ", 6) ? p->reply + 6 : !strncmp(p->reply, "DENIED ", 7) ? p->reply + 7 : p->reply[0] ? p->reply : "no answer from the disk service";
+            if (strstr(why, "needs ntfs-3g") || strstr(why, "cannot mount a")) say("\"%s\" cannot be opened: %s.", p->title, why);
+            else say("\"%s\" could not be opened: %s.", p->title, why);
+        }
+    } else if (strcmp(p->reply, "OK not mounted")) {   /* (else it was ejected before it was pulled out) */
+        printf("[64] AURORA MEDIA UNSAFE REMOVAL source=%s point=%s detach=%s\n", p->device, p->point, !strncmp(p->reply, "OK", 2) ? "0" : p->reply); fflush(stdout);
+        const char* leaf = strrchr(p->point, '/'); leaf = leaf ? leaf + 1 : p->point;
+        say("\"%s\" was removed without ejecting it first. Recent changes may be lost.%s", leaf, "");
     }
-    char path[96]; snprintf(path, sizeof(path), "/sys/class/block/%s", name);
-    if (!there || access(path, F_OK)) { printf("[64] AURORA MEDIA GONE %s before it was mounted\n", device); fflush(stdout); return; }
-    printf("[64] AURORA MEDIA MOUNT FAILED %s reply=%s\n", device, reply); fflush(stdout);
-    const char* why = !strncmp(reply, "ERROR ", 6) ? reply + 6 : !strncmp(reply, "DENIED ", 7) ? reply + 7 : reply;
-    if (strstr(why, "needs ntfs-3g") || strstr(why, "cannot mount a")) say("\"%s\" cannot be opened: %s.", title, why);
-    else say("\"%s\" could not be opened: %s.", title, why);
+    forget(p);
+}
+static int readable_reply(int fd, uint32_t mask, void* data) {
+    struct pending* p = data; (void)mask;
+    for (;;) {
+        ssize_t n = read(fd, p->reply + p->used, sizeof(p->reply) - 1 - p->used);
+        if (n > 0) { p->used += (size_t)n; p->reply[p->used] = 0; if (p->used + 1 < sizeof(p->reply)) continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) return 0;
+        break;   /* EOF, error or full */
+    }
+    finish(p); return 0;
+}
+static bool answer_on(struct pending* p, int fd) {   /* false: errno, fd is closed */
+    p->fd = fd; p->used = 0; p->reply[0] = 0; p->source = wl_event_loop_add_fd(event_loop, fd, WL_EVENT_READABLE, readable_reply, p); if (p->source) return true;
+    int e = errno; close(fd); p->fd = -1; errno = e; return false;
+}
+static bool send_request(struct pending* p) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); if (fd < 0) return false;
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", DISKD_SOCKET);
+    if (connect(fd, (struct sockaddr*)&a, sizeof(a))) { close(fd); return false; }   /* a local socket connects at once or not at all */
+    char line[400]; int n = p->kind != 'M' ? snprintf(line, sizeof(line), "DETACH %s\n", p->point) : aurora_session_foreign() ?
+        snprintf(line, sizeof(line), "AUTOMOUNT %s %u\n", p->device, aurora_session_active_uid()) : snprintf(line, sizeof(line), "MOUNT %s\n", p->device);
+    if (n <= 0 || n >= (int)sizeof(line) || send(fd, line, (size_t)n, MSG_NOSIGNAL) != n) { close(fd); return false; }   /* fits the socket buffer; no SIGPIPE (it would end Aurora) when the service is gone */
+    shutdown(fd, SHUT_WR); return answer_on(p, fd);
 }
 
-/* ---- without the service (an older disk): the old direct mount, which needs mount.allow_user_block=1 ---- */
-/* A FUSE driver run as the desktop user: helper SOURCE POINT -o OPTIONS (it mounts through /dev/fuse itself). */
+/* ---- without the service (an older disk): mount(2) by a child, which needs mount.allow_user_block=1. It answers with the
+ * service's words, on descriptor 3 ---- */
+static pid_t workers[PENDING];
+bool aurora_media_reaped(pid_t pid) { for (unsigned i = 0; i < PENDING; i++) if (workers[i] == pid) { workers[i] = 0; return true; } return false; }
 static int fuse_helper(const char* const* candidates, const char* device, const char* point, const char* options) {
     const char* helper = NULL;
     for (unsigned i = 0; candidates[i] && !helper; i++) if (!access(candidates[i], X_OK)) helper = candidates[i];
@@ -165,68 +217,85 @@ static int fuse_helper(const char* const* candidates, const char* device, const 
     pid_t child = fork();
     if (child < 0) return -errno;
     if (!child) { execl(helper, helper, device, point, "-o", options, (char*)NULL); _exit(127); }
-    int status = 0; while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) { rmdir(point); return -EIO; }
+    if (child_status(child)) { rmdir(point); return -EIO; }
     return 0;
 }
-static void automount_direct(const char* device, const char* type, const char* title) {
-    char point[256];
-    struct stat st;
-    if (stat("/media/nexus", &st) && errno == ENOENT) { mkdir("/media", 0755); }
+static void work(const struct pending* p) {
+    static const char* const ntfs[] = {"/usr/bin/ntfs-3g", "/bin/ntfs-3g", NULL}, *const ext[] = {"/usr/bin/fuse2fs", "/usr/sbin/fuse2fs", "/sbin/fuse2fs", NULL};
+    if (p->kind == 'D') { if (!umount2(p->point, MNT_DETACH)) dprintf(3, "OK detached\n"); else if (errno == EINVAL || errno == ENOENT) dprintf(3, "OK not mounted\n"); else dprintf(3, "ERROR %s\n", strerror(errno)); return; }
+    char point[256], options[160]; const char* type = p->type; unsigned long flags = MS_NOSUID | MS_NODEV; int error = 0; mkdir("/media", 0755);
     for (unsigned i = 0; i < 10; i++) {
-        if (i) snprintf(point, sizeof(point), "/media/nexus/%s%u", title, i); else snprintf(point, sizeof(point), "/media/nexus/%s", title);
+        if (i) snprintf(point, sizeof(point), "/media/nexus/%s%u", p->title, i); else snprintf(point, sizeof(point), "/media/nexus/%s", p->title);
         if (!each_mount(point_used, point)) break;
     }
-    unsigned long flags = MS_NOSUID | MS_NODEV; const char* fs = type; char options[160]; int error = 0;
-    if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%d,gid=%d,shortname=mixed,utf8,showexec,flush,errors=remount-ro", MEDIA_UID, MEDIA_UID);
-    else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%d,gid=%d,iocharset=utf8,errors=remount-ro", MEDIA_UID, MEDIA_UID);
-    else if (!strcmp(type, "iso9660") || !strcmp(type, "udf")) { flags |= MS_RDONLY; snprintf(options, sizeof(options), "uid=%d,gid=%d,iocharset=utf8", MEDIA_UID, MEDIA_UID); }
-    else if (!strcmp(type, "ntfs") || !strcmp(type, "ext4") || !strcmp(type, "ext3") || !strcmp(type, "ext2")) {
-        static const char* const ntfs[] = {"/usr/bin/ntfs-3g", "/bin/ntfs-3g", NULL};
-        static const char* const ext[] = {"/usr/bin/fuse2fs", "/usr/sbin/fuse2fs", "/sbin/fuse2fs", NULL};
+    if (!strcmp(type, "ntfs") || !strcmp(type, "ext4") || !strcmp(type, "ext3") || !strcmp(type, "ext2")) {
         bool windows = !strcmp(type, "ntfs");
-        if (windows) snprintf(options, sizeof(options), "uid=%d,gid=%d,windows_names,nosuid,nodev", MEDIA_UID, MEDIA_UID);
-        else snprintf(options, sizeof(options), "fakeroot,nosuid,nodev");
-        error = fuse_helper(windows ? ntfs : ext, device, point, options);
-        if (error == -ENOENT) {
-            printf("[64] AURORA MEDIA UNSUPPORTED %s type=%s (no FUSE driver)\n", device, type); fflush(stdout);
-            say("\"%s\" uses %s: install it to open this drive.", title, windows ? "NTFS (ntfs-3g)" : "ext4 (fuse2fs)"); return;
-        }
-        fs = windows ? "fuseblk" : "fuse";
-        goto done;
+        if (windows) snprintf(options, sizeof(options), "uid=%d,gid=%d,umask=0077,windows_names,nosuid,nodev", MEDIA_UID, MEDIA_UID); else snprintf(options, sizeof(options), "fakeroot,nosuid,nodev");
+        error = fuse_helper(windows ? ntfs : ext, p->device, point, options);
+        if (error == -ENOENT) { dprintf(3, "ERROR this file system needs %s (not installed)\n", windows ? "ntfs-3g" : "fuse2fs"); return; }
     } else {
-        printf("[64] AURORA MEDIA UNSUPPORTED %s type=%s\n", device, type); fflush(stdout);
-        say("\"%s\" has a filesystem NexusOS cannot open (%s).", title, type); return;
+        if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%d,gid=%d,umask=0077,shortname=mixed,utf8,showexec,flush,errors=remount-ro", MEDIA_UID, MEDIA_UID);
+        else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%d,gid=%d,umask=0077,iocharset=utf8,errors=remount-ro", MEDIA_UID, MEDIA_UID);
+        else if (!strcmp(type, "iso9660") || !strcmp(type, "udf")) { flags |= MS_RDONLY; snprintf(options, sizeof(options), "uid=%d,gid=%d,mode=0500,dmode=0500,iocharset=utf8", MEDIA_UID, MEDIA_UID); }
+        else { dprintf(3, "ERROR cannot mount a %s file system\n", type); return; }
+        if (mount(p->device, point, type, flags, options)) error = -errno;
     }
-    if (mount(device, point, fs, flags, options)) error = -errno;
-done:
-    if (error) {
-        printf("[64] AURORA MEDIA MOUNT FAILED %s type=%s errno=%d\n", device, type, -error); fflush(stdout);
-        say("\"%s\" could not be opened: %s.", title, error == -EPERM ? "this system has no disk service (nexus-diskd)" : strerror(-error)); return;
-    }
-    printf("[64] AURORA MEDIA MOUNTED source=%s point=%s type=%s\n", device, point, fs); fflush(stdout);
-    say("\"%s\" is ready. Open it from the sidebar in Files.%s", title, "");
+    if (error) dprintf(3, "ERROR %s\n", error == -EPERM ? "this system has no disk service (nexus-diskd)" : strerror(-error)); else dprintf(3, "OK %s\n", point);
 }
+static bool start_worker(struct pending* p) {
+    int ends[2]; if (pipe2(ends, O_CLOEXEC)) return false;
+    fflush(stdout); pid_t pid = fork();
+    if (pid < 0) { int e = errno; close(ends[0]); close(ends[1]); errno = e; return false; }
+    if (!pid) {   /* nothing of the desktop's stays open here or in a FUSE program */
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); signal(SIGCHLD, SIG_DFL);
+        if (ends[1] != 3 && dup3(ends[1], 3, O_CLOEXEC) < 0) _exit(1);
+        syscall(436, 4, ~0U, 0);   /* close_range */
+        work(p); fflush(stdout); _exit(0);
+    }
+    close(ends[1]); fcntl(ends[0], F_SETFL, O_NONBLOCK);
+    for (unsigned i = 0; i < PENDING; i++) if (!workers[i]) { workers[i] = pid; break; }
+    return answer_on(p, ends[0]);
+}
+
+static void start(struct pending* p) {
+    if (p->kind == 'M' && aurora_lock_active()) return;   /* it waits for aurora_media_unlocked() */
+    bool own = direct(); if (own ? start_worker(p) : send_request(p)) return;
+    if (p->kind == 'M' && !own && service_installed() && again(p)) return;   /* the service is starting */
+    snprintf(p->reply, sizeof(p->reply), "ERROR %s", own ? strerror(errno) : "the disk service (nexus-diskd) is not running");
+    finish(p);
+}
+void aurora_media_unlocked(void) { for (unsigned i = 0; i < PENDING; i++) if (pending[i].kind == 'M' && pending[i].fd < 0 && !pending[i].timer) start(&pending[i]); }
+static int retry_timer(void* data) {
+    struct pending* p = data;
+    if (p->timer) { wl_event_source_remove(p->timer); p->timer = NULL; }
+    start(p); return 0;
+}
+static struct pending* new_request(char kind, const char* device) {
+    struct pending* p = NULL;
+    for (unsigned i = 0; i < PENDING; i++) if (!pending[i].kind) { if (!p) p = &pending[i]; } else if (pending[i].kind == kind && !strcmp(pending[i].device, device)) return NULL;   /* already asked */
+    if (p) { memset(p, 0, sizeof(*p)); p->fd = -1; p->kind = kind; snprintf(p->device, sizeof(p->device), "%s", device); return p; }
+    printf("[64] AURORA MEDIA QUEUE FULL %s\n", device); fflush(stdout); if (kind == 'M') say("Too many drives at once: %s was not opened. Plug it in again later.%s", device, "");
+    return NULL;
+}
+
 static void automount(const char* name, const char* type, const char* label, const char* uuid) {
     char device[64], title[80]; snprintf(device, sizeof(device), "/dev/%s", name);
     volume_name(label, uuid, title, sizeof(title));
     if (mounted_at(device, NULL, 0)) return;
     if (system_disk(name)) { printf("[64] AURORA MEDIA SKIP %s (system disk)\n", device); fflush(stdout); return; }
-    if (service_used()) automount_service(name, device, type, title); else automount_direct(device, type, title);
+    struct pending* p = new_request('M', device); if (!p) return;
+    snprintf(p->title, sizeof(p->title), "%s", title); snprintf(p->type, sizeof(p->type), "%s", type);
+    printf("[64] AURORA MEDIA MOUNT %s type=%s (%s)\n", device, type, aurora_lock_active() ? "waits for the unlock" : direct() ? "directly" : "asking nexus-diskd"); fflush(stdout);
+    start(p);
 }
 static void removed(const char* name) {
-    char device[64], point[256] = "", reply[512]; snprintf(device, sizeof(device), "/dev/%s", name);
-    bool mounted = mounted_at(device, point, sizeof(point));
-    for (unsigned i = 0; i < KNOWN && !point[0]; i++) if (!strcmp(known[i].device, device)) snprintf(point, sizeof(point), "%s", known[i].point);
-    if (!point[0]) return;
-    if (service_used()) {
-        char request[300]; snprintf(request, sizeof(request), "DETACH %s", point); ask(request, name, reply, sizeof(reply)); reply[strcspn(reply, "\n")] = 0;
-        if (!strcmp(reply, "OK not mounted")) return;   /* ejected before it was pulled out */
-        if (!strncmp(reply, "OK", 2)) strcpy(reply, "0");
-    } else if (!mounted) return; else snprintf(reply, sizeof(reply), "%d", umount2(point, MNT_DETACH) ? -errno : 0);
-    printf("[64] AURORA MEDIA UNSAFE REMOVAL source=%s point=%s detach=%s\n", device, point, reply); fflush(stdout);
-    const char* leaf = strrchr(point, '/'); leaf = leaf ? leaf + 1 : point;
-    say("\"%s\" was removed without ejecting it first. Recent changes may be lost.%s", leaf, "");
+    char device[64], point[256] = ""; snprintf(device, sizeof(device), "/dev/%s", name);
+    for (unsigned i = 0; i < PENDING; i++) if (pending[i].kind == 'M' && !strcmp(pending[i].device, device)) { printf("[64] AURORA MEDIA GONE %s before it was mounted\n", device); fflush(stdout); forget(&pending[i]); }   /* another drive may get this name */
+    for (unsigned i = 0; i < KNOWN; i++) if (!strcmp(known[i].device, device)) { snprintf(point, sizeof(point), "%s", known[i].point); known[i].device[0] = 0; break; }
+    if (!point[0] && !mounted_at(device, point, sizeof(point))) return;
+    struct pending* p = new_request('D', device); if (!p) return;   /* the warning comes with the answer (finish) */
+    snprintf(p->point, sizeof(p->point), "%s", point);
+    start(p);
 }
 static void handle(const char* data, size_t size) {
     const char* action = property(data, size, "ACTION"), *subsystem = property(data, size, "SUBSYSTEM"), *name = property(data, size, "DEVNAME");

@@ -94,8 +94,9 @@ bool picture_save_png(const char* path, const uint32_t* pixels, int w, int h, bo
     if (w < 1 || h < 1 || !api_open()) return false;
     int n = alpha ? 4 : 3; uint8_t* bytes = malloc((size_t)w * h * n); if (!bytes) return false;
     for (size_t i = 0; i < (size_t)w * h; i++) { uint8_t* p = bytes + i * n; p[0] = (uint8_t)(pixels[i] >> 16); p[1] = (uint8_t)(pixels[i] >> 8); p[2] = (uint8_t)pixels[i]; if (alpha) p[3] = (uint8_t)(pixels[i] >> 24); }
-    void* image = api.wrap(bytes, 0, alpha, 8, w, h, w * n, NULL, NULL); char part[4200]; snprintf(part, sizeof(part), "%s.part", path);
-    bool ok = image && api.save(image, part, "png", NULL, NULL, NULL) && !rename(part, path); if (!ok) { int e = errno; unlink(part); errno = e; } if (image) api.unref(image); free(bytes); return ok;
+    void* image = api.wrap(bytes, 0, alpha, 8, w, h, w * n, NULL, NULL); char part[4200]; snprintf(part, sizeof(part), "%s.XXXXXX", path);
+    int fd = image ? mkostemp(part, O_CLOEXEC) : -1; if (fd >= 0) { if (fchmod(fd, 0644)) {} close(fd); }   /* a new file: a fixed name could be a link that came with an unpacked archive */
+    bool ok = fd >= 0 && api.save(image, part, "png", NULL, NULL, NULL) && !rename(part, path); if (!ok && fd >= 0) { int e = errno; unlink(part); errno = e; } if (image) api.unref(image); free(bytes); return ok;
 }
 
 /* ---- thumbnails: a table of entries; the worker takes the entry that was asked for last ---- */
