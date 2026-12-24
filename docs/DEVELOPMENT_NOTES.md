@@ -6245,14 +6245,17 @@ new lock and the lock order is unchanged (see "Finer kernel locking").
 - **Unmapping** (`space_zap`): frames and page tables go back to the allocator only after the TLB shootdown, 512 at a time.
 - **Lazy TLB** (`smp.c`): a shootdown that freed no page table (mprotect, copy-on-write, unmapped leaves) marks a CPU that
   idles as stale instead of waking it with an interrupt; it flushes in `smp_tlb_idle_exit` before it runs a task (Dekker
-  order on `cpus[].idle` and `tlb_stale`). Freed page tables and dying spaces interrupt every CPU as before: an idle CPU's
-  paging-structure caches may still point into them.
+  order on `cpus[].idle` and `cpu_flags[].stale`). Freed page tables and dying spaces interrupt every CPU as before: an idle
+  CPU's paging-structure caches may still point into them.
 - **Lock breaks** (`kernel_lock_break`: only when another CPU spins for the BKL): read/pread of cached files every 256 KiB
   (not when a dup, a thread or a child shares the file position), the exit of a process every 16 page tables
-  (`space_exit_mappings`). As on Linux a parent can now see its child between exit and zombie, so wait4 may return EINTR
-  for a handler without SA_RESTART there.
+  (`space_exit_mappings`). Only between two steps, never after the last: taking the lock back goes through the I/O barrier,
+  so a break can last as long as another task's disk wait. As on Linux a parent can see the child of such a longer exit
+  between exit and zombie, so wait4 may return EINTR for a handler without SA_RESTART there.
 - **Wake-up interrupts** for idle CPUs are sent when the waker leaves its lock section (`wake_ipi_flush`), except to a CPU
   that polls in its idle loop.
+- What a CPU says about itself in these paths (it spins for the BKL, CPUs to wake, stale TLB) is in `cpu_flags[]`, one cache
+  line per CPU, so the lock's hot path writes no line that the other CPUs need.
 
 | Path | Lock now | Rule |
 |---|---|---|

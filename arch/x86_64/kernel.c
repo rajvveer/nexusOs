@@ -645,7 +645,7 @@ void space_exit_mappings(void) {
         int error = area_unmap(start, end);
         if (error == -12) error = area_unmap(USER_START, USER_END);
         if (error) return;
-        kernel_lock_break();
+        if (areas) kernel_lock_break();   /* (a small process: no break, and no wait behind another task's disk I/O) */
     }
 }
 static int area_unmap(uint64_t start, uint64_t end) {

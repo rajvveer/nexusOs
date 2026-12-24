@@ -49,9 +49,12 @@ static uint32_t timer_period; /* LAPIC timer ticks per AP_HZ period (divide by 1
 /* ---- the big kernel lock ---- */
 static volatile int lock_owner = -1;
 static volatile int lock_urgent = -1;   /* a CPU resuming the block I/O owner (blockio.c): the others let it in first */
-static volatile int lock_waiters;       /* lock3b: CPUs spinning for it (kernel_lock_break lets them in) */
+/* lock3b: flags of each CPU on a cache line of its own (a counter shared by all CPUs would move between them twice in every
+ * contended lock section). waiting: it spins for the big lock (a number: an interrupt in the spin may wait too);
+ * wake: CPUs it wakes when it leaves its lock sections (only it touches this, IF=0); stale: see smp_tlb_idle_exit. */
+static struct { volatile unsigned waiting; volatile uint32_t wake; volatile bool stale; } __attribute__((aligned(64))) cpu_flags[MAX_CPUS];
 bool kernel_lock_held(void) { return lock_owner == (int)cpu_self()->index; }
-bool kernel_lock_contended(void) { return __atomic_load_n(&lock_waiters, __ATOMIC_RELAXED) > 0; }
+bool kernel_lock_contended(void) { for (unsigned i = 0; i < cpu_count; i++) if (cpu_flags[i].waiting) return true; return false; }
 void kernel_lock_acquire(void) {
     int me = (int)cpu_self()->index, free = -1;
     uint64_t prof_started = __builtin_expect(perfprof_on, 0) ? native_clock_ns() : 0;   /* perfprof.c */
@@ -63,13 +66,13 @@ void kernel_lock_acquire(void) {
         int first = __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED);
         if ((first < 0 || first == me) && __atomic_compare_exchange_n(&lock_owner, &free, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
         free = -1;
-        if (!waiting) { waiting = true; __atomic_fetch_add(&lock_waiters, 1, __ATOMIC_RELAXED); }
+        if (!waiting) { waiting = true; cpu_flags[me].waiting++; }   /* (kernel_lock_break lets it in) */
         /* Spin with interrupts open: the holder may be waiting for this CPU's TLB acknowledgement. */
         do { __asm__ volatile("sti; pause; cli" ::: "memory"); if (!(++spins & 4095)) { CRASH_PARK_CHECK(); watchdog_spin(&since, &lock_owner, lock_owner, "the big kernel lock"); } }
         while (__atomic_load_n(&lock_owner, __ATOMIC_RELAXED) != -1 ||
                ((first = __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED)) >= 0 && first != me));
     }
-    if (waiting) __atomic_fetch_sub(&lock_waiters, 1, __ATOMIC_RELAXED);
+    if (waiting) cpu_flags[me].waiting--;
     if (urgent || __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED) == me) __atomic_store_n(&lock_urgent, -1, __ATOMIC_RELAXED);
     LOCKDEP_ACQUIRE(&lock_owner, LD_BKL);
     if (__builtin_expect(perfprof_on, 0)) perfprof_lock_acquired(prof_started, (uint64_t)__builtin_return_address(0));
@@ -150,11 +153,10 @@ void smp_send_ipi(unsigned cpu, unsigned vector) {
  * inside them: under a hypervisor an IPI is a VM exit, and a task woken inside a big-lock section (a pipe or socket
  * reader that slept with the lock) needs that lock to go on anyway. wake_pending is set at once (no second IPI, the
  * halted CPU's loop sees it). Shootdown and preemption IPIs stay immediate. */
-static volatile uint32_t wake_ipis[MAX_CPUS];   /* per CPU: targets to wake (only its own CPU touches its slot, IF=0) */
 static void wake_ipi_flush(void) {
-    unsigned me = cpu_self()->index; uint32_t targets = wake_ipis[me];
+    unsigned me = cpu_self()->index; uint32_t targets = cpu_flags[me].wake;
     if (!targets || lock_owner == (int)me || sched_owner == (int)me) return;
-    wake_ipis[me] = 0;
+    cpu_flags[me].wake = 0;
     for (unsigned i = 0; i < MAX_CPUS; i++) if (targets & (1U << i)) smp_send_ipi(i, VEC_WAKE);
 }
 /* A task became runnable: wake one halted CPU (application processors first; the BSP also polls). */
@@ -167,7 +169,7 @@ bool smp_wake_idle(void) {
         __atomic_store_n(&c->wake_pending, true, __ATOMIC_SEQ_CST);
         /* sequentially consistent with idle_poll (process.c): it sees wake_pending, or this sees polling == false */
         if (c != me && !__atomic_load_n(&c->polling, __ATOMIC_SEQ_CST)) {
-            if ((lock_owner == (int)me->index || sched_owner == (int)me->index) && lock3b_on(LOCK3B_WAKEDEFER)) wake_ipis[me->index] |= 1U << c->index;   /* sent by wake_ipi_flush */
+            if ((lock_owner == (int)me->index || sched_owner == (int)me->index) && lock3b_on(LOCK3B_WAKEDEFER)) cpu_flags[me->index].wake |= 1U << c->index;   /* sent by wake_ipi_flush */
             else smp_send_ipi(c->index, VEC_WAKE);
         }
         return true;
@@ -207,11 +209,11 @@ void smp_tlb_shootdown_lazy(uint64_t root) {   /* lock3b: no page-table page was
  * (smp_tlb_shootdown_lazy: PTE narrowing, COW breaks, zaps of leaf entries): a halted CPU's paging-structure caches may
  * still point into a freed table that is reused, and a speculative walk there could set Accessed bits in what is now
  * data (Linux IPIs lazy CPUs when tables are freed, for the same reason). Plain and drop requests IPI every CPU. */
-static volatile bool tlb_stale[MAX_CPUS];
 void smp_tlb_idle_exit(void) {   /* process.c scheduler: idle = false was just stored */
     unsigned me = cpu_self()->index;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (__atomic_exchange_n(&tlb_stale[me], false, __ATOMIC_SEQ_CST)) __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
+    if (__atomic_load_n(&cpu_flags[me].stale, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&cpu_flags[me].stale, false, __ATOMIC_SEQ_CST))
+        __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
 }
 static void tlb_request(uint64_t root, bool drop) {
     /* Our PTE stores must be visible before we read which CPUs have the root loaded: schedulers
@@ -222,7 +224,7 @@ static void tlb_request(uint64_t root, bool drop) {
         struct cpu* c = &cpus[i];
         if (c != me && c->online && (!root || c->loaded_root == root)) {
             if (tlb_lazy_request && !drop && root && __atomic_load_n(&c->idle, __ATOMIC_SEQ_CST) && lock3b_on(LOCK3B_LAZYTLB)) {   /* lock3b: lazy TLB (above) */
-                __atomic_store_n(&tlb_stale[i], true, __ATOMIC_SEQ_CST);
+                __atomic_store_n(&cpu_flags[i].stale, true, __ATOMIC_SEQ_CST);
                 if (__atomic_load_n(&c->idle, __ATOMIC_SEQ_CST)) continue;
             }
             targets |= 1U << i;
