@@ -243,6 +243,24 @@ static void command(char* text) {
         int fd = socket(AF_INET, SOCK_DGRAM, 0), r = connect(fd, (void*)&to, sizeof(to)), error = r ? errno : 0;
         ssize_t n = r ? -1 : send(fd, data, size, 0);
         snprintf(reply, sizeof(reply), "RESULT %d %zd %d", error, n, n < 0 ? errno : 0); close(fd);
+    } else if (!strcmp(verb, "LOOP4")) {   /* LOOP4 <size>: a datagram to ourselves over 127.0.0.1 */
+        struct sockaddr_in self = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; socklen_t n = sizeof(self); struct timeval wait = {3, 0};
+        static char out[65536], in[65536]; size_t size = (size_t)atoi(a1); for (size_t i = 0; i < size; i++) out[i] = (char)(i * 7 + 3);
+        int fd = socket(AF_INET, SOCK_DGRAM, 0); setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait)); ssize_t got = -1;
+        if (!bind(fd, (void*)&self, sizeof(self)) && !getsockname(fd, (void*)&self, &n) && sendto(fd, out, size, 0, (void*)&self, sizeof(self)) == (ssize_t)size) got = recv(fd, in, sizeof(in), 0);
+        snprintf(reply, sizeof(reply), "RESULT %d %zd", got < 0 ? errno : memcmp(in, out, size) != 0, got); close(fd);
+    } else if (!strcmp(verb, "CONNRACE")) {   /* CONNRACE <ms>: two processes connect one socket to a closed port of ours, over and over */
+        struct sockaddr_in to = {.sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)}; struct timeval wait = {3, 0};
+        int fd = socket(AF_INET, SOCK_STREAM, 0), other = 0, status = -1; unsigned refused = 0; setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof(wait));
+        pid_t child = fork(); struct timespec start, now; clock_gettime(CLOCK_MONOTONIC, &start);
+        do {
+            int r = connect(fd, (void*)&to, sizeof(to)), error = r ? errno : -1;
+            if (error == ECONNREFUSED) refused++; else if (error != EALREADY && error != ECONNABORTED) other = error;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+        } while ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000 < atoi(a1));
+        if (!child) _exit(other != 0);
+        if (child < 0) other = errno; else waitpid(child, &status, 0);
+        snprintf(reply, sizeof(reply), "RESULT %d %d %u", other, status, refused); close(fd);
     } else if (!strcmp(verb, "UDPERR")) {   /* connected socket with IPV6_RECVERR: send, wait for an error, report it and IPV6_MTU */
         struct sockaddr_in6 to; if (parse(a1, &to)) { strcpy(reply, "ERR bad address"); return; }
         to.sin6_port = htons((uint16_t)atoi(a2)); int fd = socket(AF_INET6, SOCK_DGRAM, 0), one = 1;
