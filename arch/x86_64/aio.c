@@ -99,8 +99,11 @@ static int64_t submit_one(struct aio_ctx* c, uint64_t iocb_address) {
         if (write ? !(status & 3) : (status & 3) == 1) return -9;
         if (rw_flags & ~0x1F) return -95;
         bool stream = fd_pollable(f);
+        /* abi3b: RWF_NOWAIT on a stream (pipe, socket): EAGAIN instead of blocking io_submit (Linux FMODE_NOWAIT; LTP io_submit04) */
+        bool nowait = stream && (rw_flags & 8); uint64_t saved = nowait ? fd_flags_exchange(f, status | 0x800) : 0;
         if (vector) res = rw_flags || !stream ? sys(write ? 328 : 327, fildes, buf, nbytes, stream ? ~0ULL : (uint64_t)offset, 0, (uint32_t)rw_flags) : sys(write ? 20 : 19, fildes, buf, nbytes, 0, 0, 0);
         else res = stream ? sys(write ? 1 : 0, fildes, buf, nbytes, 0, 0, 0) : sys(write ? 18 : 17, fildes, buf, nbytes, (uint64_t)offset, 0, 0);
+        if (nowait) fd_flags_exchange(f, (fd_status_flags(f) & ~0x800ULL) | (saved & 0x800));
         break;
     }
     case 2: case 3: res = sys(opcode == 2 ? 74 : 75, fildes, 0, 0, 0, 0, 0); break;   /* FSYNC, FDSYNC */

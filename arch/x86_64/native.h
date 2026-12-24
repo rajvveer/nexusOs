@@ -1065,6 +1065,21 @@ void* kslab_alloc(struct kslab* slab);          /* zeroed object, NULL without m
 void kslab_free(struct kslab* slab, void* object);
 void* kalloc(uint64_t bytes);                    /* zeroed; size classes up to 2016 bytes, else the arena */
 void kfree(void* object, uint64_t bytes);       /* the size given to kalloc */
+/* abi3b (wave 3b) kpath.c: FAT32_PATH_MAX (4096, Linux PATH_MAX) path buffers off the kernel stack. KPATH(name) declares
+ * `char* name` = an empty buffer of FAT32_PATH_MAX bytes, released at scope exit (never NULL; sizeof(name) is a
+ * pointer's: use FAT32_PATH_MAX). kstr: immutable reference-counted strings (NULL = ""). */
+void kpath_init(void);
+char* kpath_alloc(void);
+void kpath_free(char* buffer);
+void kpath_cleanup(char** buffer);
+#define KPATH(name) char* name __attribute__((cleanup(kpath_cleanup))) = kpath_alloc()
+bool mount_virtual_active(void);   /* mount.c: the caller's mount namespace has proc/sys/dev views (mount_virtual_path) */
+#define KPATH_VIEW(name) char* name __attribute__((cleanup(kpath_cleanup))) = mount_virtual_active() ? kpath_alloc() : NULL
+struct kstr;
+struct kstr* kstr_new(const char* text);
+struct kstr* kstr_get(struct kstr* s);
+void kstr_put(struct kstr* s);
+const char* kstr_text(const struct kstr* s);
 /* signal.c additions */
 int signals_enqueue_info(struct signal_state* state, const void* siginfo, bool group, void* timer);   /* 0, 1 ignored, -errno */
 int signals_dequeue(uint64_t mask, void* siginfo);           /* the caller's lowest pending signal of mask (0: none) */

@@ -92,7 +92,9 @@ uint64_t native_network_next_event(uint64_t now) {
 /* A loopback packet was queued. In a system call its own CPU delivers it before the call returns or sleeps
  * (task_loopback_deliver: no IPI, no second CPU); anywhere else the BSP's scheduler loop does (wake it when it halts). */
 static bool delivering;   /* native_loopback_poll runs (big lock) */
-void native_network_kick(void) { if(cpu_count>1&&cpu_self()->index!=0&&cpus[0].idle)smp_send_ipi(0,VEC_WAKE); }
+void native_network_kick(void) {   /* abi3b: the fence orders the queueing before the idle check (tick.c tick_idle_enter) */
+    if(cpu_count>1&&cpu_self()->index!=0){ __atomic_thread_fence(__ATOMIC_SEQ_CST); if(__atomic_load_n(&cpus[0].idle,__ATOMIC_SEQ_CST))smp_send_ipi(0,VEC_WAKE); }
+}
 void native_loopback_kick(void) { if(!delivering&&!cpu_self()->task)native_network_kick(); }
 /* Deliver what the loopback device holds, and the few answers that causes (ACKs, window updates, the sender's next
  * segments). Context as in native_network_poll: big lock, no current task. */

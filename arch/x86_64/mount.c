@@ -80,6 +80,12 @@ static void view_add(struct mount* m) {
     if (view_last[v]) view_last[v]->view_next = m; else view_first[v] = m;
     view_last[v] = m;
 }
+/* Linux ns->event: bumped by every change of a view's mounts (mount, unmount, move, remount). /proc/[self/]mounts and
+ * mountinfo opened or read before it poll EPOLLPRI|EPOLLERR until read again (proc.c proc_handle_ready). */
+static uint64_t view_event[MOUNT_SPACES];
+static bool strictatime_used;   /* some mount has MS_STRICTATIME (mount_file_accessed) */
+static void touch_view(unsigned v) { if (v < MOUNT_SPACES) { view_event[v]++; event_source_changed(&view_event[v], 2 | 8); } }
+uint64_t mount_namespace_event(void** source) { unsigned v = filesystem_mount_space(); if (v >= MOUNT_SPACES) v = 0; *source = &view_event[v]; return view_event[v]; }
 /* unshare(CLONE_NEWNS): the new view starts as a copy of the caller's mounts. A copy of a driver mount is a bind of
  * it (the driver instance stays with the original); a copy of a bind binds the same source. Copies are appended in
  * list order, so parents come first and keep their children's parent ids through the id map. */
@@ -191,14 +197,22 @@ uint64_t disk_file_max_size(const fat32_file_t* file) {
 
 /* ---- path translation for bind mounts ----
  * A mount resolves a path to (filesystem mount or NULL for the root fs, path below that filesystem's root). */
-struct target { struct mount* m; struct mount* fs; char rest[FAT32_PATH_MAX]; char full[FAT32_PATH_MAX]; };
+/* rest/full are PATH_MAX buffers that translate() allocates once it found a mount; TARGET(t) frees them at scope exit.
+ * After a false translate() they may be NULL. */
+struct target { struct mount* m; struct mount* fs; char* rest; char* full; };
+static void target_done(struct target* t) { kpath_free(t->rest); kpath_free(t->full); }
+#define TARGET(name) struct target name __attribute__((cleanup(target_done))) = {0}
 static bool translate(const char* path, struct target* t) {
-    const char* rest = NULL; t->m = mount_find(path, &rest); t->fs = NULL; t->rest[0] = 0;
+    const char* rest = NULL; t->m = mount_find(path, &rest); t->fs = NULL;
+    if (t->rest) t->rest[0] = 0;
     while (t->m && filesystem_of_frozen(t->m) && may_wait()) {   /* a suspended dm device below: wait, then resolve again */
         kernel_io_sleep(&thaw_channel, native_clock_ns() + 20000000ULL); t->m = mount_find(path, &rest);
     }
     if (!t->m) return false;
-    char tail[FAT32_PATH_MAX]; strcpy(tail, rest);
+    if (!t->rest) t->rest = kpath_alloc();
+    if (!t->full) t->full = kpath_alloc();
+    t->rest[0] = t->full[0] = 0;
+    const char* tail = rest;   /* (inside the caller's path, never one of t's buffers) */
     struct mount* m = t->m;
     if (m->bound || !m->ops) {   /* bind: prefix the source directory */
         if (strlen(m->subdir) + 1 + strlen(tail) >= FAT32_PATH_MAX) return false;
@@ -232,7 +246,7 @@ static int fs_lookup(struct mount* view, struct mount* fs, const char* rest, fat
 
 /* ---- fat32_* / disk_* routing ---- */
 bool mnt_lookup(const char* path, fat32_file_t* out) {
-    struct target t;
+    TARGET(t);
     if (!translate(path, &t)) { bool found = disk_lookup(path, out); if (found) out->mount = 0; return found; }
     if (!t.fs) {
         bool found = disk_lookup(t.full, out); if (!found) return false;
@@ -243,7 +257,7 @@ bool mnt_lookup(const char* path, fat32_file_t* out) {
     return fs_lookup(t.m, t.fs, t.rest, out) == 0;
 }
 int mnt_lookup_status(const char* path, fat32_file_t* out) {
-    struct target t;
+    TARGET(t);
     if (!translate(path, &t)) { int r = disk_lookup_status(path, out); if (!r) out->mount = 0; return r; }
     if (!t.fs) { int r = disk_lookup_status(t.full, out); if (!r) { out->mount = 0; if (!t.rest[0]) strcpy(out->name, t.m->root_name); } return r; }
     int error = fs_lookup(t.m, t.fs, t.rest, out);
@@ -317,7 +331,7 @@ int mnt_read_dir_entry(const fat32_file_t* dir, uint32_t index, fat32_file_t* ou
     return r;
 }
 static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char* link_target, fat32_file_t* out, bool posix_ids) {
-    struct target t;
+    TARGET(t);
     if (!translate(path, &t)) return 1;   /* not mine */
     if (!t.fs) return 2;                  /* bind of a root directory: the caller uses the root with t.full */
     if (readonly(t.fs) || readonly(t.m)) return -30;
@@ -326,10 +340,12 @@ static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char*
     if (posix_ids && (mode & S_IFMT) != S_IFLNK) mode = (mode & S_IFMT) | (mode & 07777 & ~filesystem_umask());
     /* setgid directories pass their group on (POSIX filesystems) */
     if (t.fs->ops->flags & MOUNT_POSIX) {
-        char parent[FAT32_PATH_MAX]; strcpy(parent, t.rest); char* slash = s_strrchr(parent, '/');
+        KPATH(parent); strcpy(parent, t.rest); char* slash = s_strrchr(parent, '/');
         if (slash) *slash = 0; else parent[0] = 0;
         fat32_file_t dir;
         if (!fs_lookup(NULL, t.fs, parent, &dir) && (dir.mode & S_ISGID)) { gid = dir.gid; if ((mode & S_IFMT) == S_IFDIR) mode |= S_ISGID; }
+        if (posix_ids && (mode & S_IFMT) != S_IFDIR && (mode & S_ISGID) && !credentials_in_group(credentials_current(), gid, false) && !capable(CAP_FSETID))
+            mode &= ~S_ISGID;   /* abi3b: a non-member's file in a set-group-ID directory loses S_ISGID (Linux mode_strip_sgid; LTP creat09) */
     }
     if (t.fs->dead) return -5;
     memset(out, 0, sizeof(*out));
@@ -337,25 +353,25 @@ static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char*
     if (!error) stamp(t.m, t.fs, out, false);
     return error;
 }
-static void root_target(const char* path, char* full) { struct target t; if (translate(path, &t) && !t.fs) strcpy(full, t.full); else strcpy(full, path); }
+static void root_target(const char* path, char* full) { TARGET(t); if (translate(path, &t) && !t.fs) strcpy(full, t.full); else strcpy(full, path); }
 static int fat_create_code(int error) { return !error ? 0 : error == -17 ? -2 : error == -2 || error == -20 ? -3 : error == -28 ? -4 : -1; }
 int mnt_create_path(const char* path, bool is_dir, fat32_file_t* out) {
     int r = create_in(path, is_dir ? S_IFDIR | 0777 : S_IFREG | 0666, 0, NULL, out, true);
-    if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); int e = disk_create_path(full, is_dir, out); if (!e) out->mount = 0; return e; }
+    if (r == 1 || r == 2) { KPATH(full); root_target(path, full); int e = disk_create_path(full, is_dir, out); if (!e) out->mount = 0; return e; }
     return fat_create_code(r);
 }
 int mnt_create_socket_path(const char* path, fat32_file_t* out) {
     int r = create_in(path, S_IFSOCK | 0777, 0, NULL, out, true);
-    if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); int e = disk_create_socket_path(full, out); if (!e) out->mount = 0; return e; }
+    if (r == 1 || r == 2) { KPATH(full); root_target(path, full); int e = disk_create_socket_path(full, out); if (!e) out->mount = 0; return e; }
     return fat_create_code(r);
 }
 int mnt_create_node(const char* path, uint32_t mode, uint32_t rdev, const char* target, fat32_file_t* out) {
-    struct target t;
+    TARGET(t);
     if (translate(path, &t) && t.fs && (t.m->flags & MS_NODEV) && ((mode & S_IFMT) == S_IFCHR || (mode & S_IFMT) == S_IFBLK)) {
         /* nodev: nodes may be created (Linux allows mknod), they just cannot be opened as devices */
     }
     int r = create_in(path, mode, rdev, target, out, true);
-    if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); int e = disk_create_node(full, mode, rdev, target, out); if (!e) out->mount = 0; return e; }
+    if (r == 1 || r == 2) { KPATH(full); root_target(path, full); int e = disk_create_node(full, mode, rdev, target, out); if (!e) out->mount = 0; return e; }
     return r;
 }
 int mnt_write_file(fat32_file_t* file, uint64_t offset, uint64_t length, const void* buffer) {
@@ -377,7 +393,7 @@ int mnt_truncate_file(fat32_file_t* file, uint64_t size) {
     return r == -28 ? -2 : r ? -1 : 0;
 }
 static int unlink_in(const char* path, int directory, fat32_file_t* victim) {
-    struct target t;
+    TARGET(t);
     if (!translate(path, &t)) return 1;
     if (!t.fs) return 2;
     if (!t.rest[0] || (t.m->bound && !strcmp(t.rest, t.m->subdir))) return -16;   /* the mount root itself */
@@ -391,14 +407,14 @@ static int unlink_in(const char* path, int directory, fat32_file_t* victim) {
 int mnt_remove_path(const char* path) {
     fat32_file_t victim;
     int r = unlink_in(path, -1, &victim);
-    if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); return disk_remove_path(full); }
+    if (r == 1 || r == 2) { KPATH(full); root_target(path, full); return disk_remove_path(full); }
     if (r) return r == -2 ? -1 : r == -39 ? -3 : r == -16 ? -2 : -1;
     if (victim.detached) { struct mount* m = mount_by_id(victim.mount); if (m && m->ops->release) m->ops->release(m, &victim); }
     return 0;
 }
 int mnt_detach_path(const char* path, fat32_file_t* detached) {
     int r = unlink_in(path, -1, detached);
-    if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); int e = disk_detach_path(full, detached); if (!e) detached->mount = 0; return e; }
+    if (r == 1 || r == 2) { KPATH(full); root_target(path, full); int e = disk_detach_path(full, detached); if (!e) detached->mount = 0; return e; }
     return r;
 }
 int mnt_dispose_file(fat32_file_t* file) {
@@ -409,7 +425,7 @@ int mnt_dispose_file(fat32_file_t* file) {
     return m->ops->release(m, file) < 0 ? -1 : 0;
 }
 int mnt_rename_path(const char* from, const char* to, bool no_replace, fat32_file_t* moved, fat32_file_t* replaced) {
-    struct target a, b; bool am = translate(from, &a), bm = translate(to, &b);
+    TARGET(a); TARGET(b); bool am = translate(from, &a), bm = translate(to, &b);
     if (!am && !bm) { int e = disk_rename_path(from, to, no_replace, moved, replaced); if (!e) { moved->mount = 0; replaced->mount = 0; } return e; }
     struct mount* fa = am ? a.fs : NULL; struct mount* fb = bm ? b.fs : NULL;
     if (fa != fb || (am && !bm) || (!am && bm)) {
@@ -451,6 +467,19 @@ static int setattr_file(fat32_file_t* file, const struct mount_attr* attr) {
     return e;
 }
 static int64_t fat_time_ns(uint16_t date, uint16_t time) { return (int64_t)fat32_time_to_unix(date, time) * 1000000000LL; }
+/* abi3b: FS_IOC_GETFLAGS / SETFLAGS of a file on a mounted ext4 volume (as vfs.c disk_inode_flags for the root:
+ * IMMUTABLE APPEND NODUMP NOATIME change, EXTENTS shows); other mounted filesystems keep no such flags: ENOTTY.
+ * Owner or CAP_FOWNER; IMMUTABLE/APPEND changes need CAP_LINUX_IMMUTABLE. */
+int mnt_inode_flags(fat32_file_t* file, bool set, uint32_t* flags) {
+    struct mount* m = filesystem_of(mount_by_id(file->mount));
+    if (!m || m->ops != &ext4_mount_ops) return -25;
+    mnt_refresh_file(file);
+    if (!set) { *flags = file->iflags & (0xF0U | 0x80000U); return 0; }
+    if (mount_current_uid() != file->uid && !capable(3 /* CAP_FOWNER */)) return -1;
+    if (((*flags ^ file->iflags) & 0x30U) && !capable(9 /* CAP_LINUX_IMMUTABLE */)) return -1;
+    struct mount_attr a; memset(&a, 0, sizeof(a)); a.valid = EXT4_ATTR_FLAGS; a.iflags = *flags & 0xF0U;
+    return setattr_file(file, &a);
+}
 int mnt_set_times(fat32_file_t* file, uint16_t date, uint16_t time) {
     if (!file->mount) return disk_set_times(file, date, time);
     struct mount_attr attr = {.valid = EXT4_ATTR_MTIME | EXT4_ATTR_CTIME, .mtime = fat_time_ns(date, time), .ctime = (int64_t)native_realtime_ns()};
@@ -515,17 +544,23 @@ int mnt_access(const fat32_file_t* file, unsigned mask, bool effective_ids) {
  * under the bind's source: permission checks must look there (an Android init binds /linkerconfig/bootstrap onto
  * /linkerconfig, then writes /linkerconfig/<apex>/ld.config.txt). The mount point itself stays a name in the
  * covering filesystem unless `mount_point_too` (searching it searches the mounted directory). */
-static bool root_bind_full(const char* path, char* full, bool mount_point_too) {
+static bool in_root_bind(const char* path, bool mount_point_too) {
     const char* rest = NULL; struct mount* m = mount_find(path, &rest);
-    if (!m || m->ops || m->bound || (!mount_point_too && (!rest || !*rest))) return false;
-    struct target t; if (!translate(path, &t) || t.fs) return false;
+    return m && !m->ops && !m->bound && (mount_point_too || (rest && *rest));
+}
+static bool root_bind_full(const char* path, char* full, bool mount_point_too) {
+    if (!in_root_bind(path, mount_point_too)) return false;
+    TARGET(t); if (!translate(path, &t) || t.fs) return false;
     strcpy(full, t.full); return true;
 }
 /* kernel.c: a socket below a root-directory bind (Aurora's /run/user/1000 bound into Android's container on a FAT
  * root) is checked at its source path, where the desktop user's private folders are recognised. */
 bool mount_root_bind_source(const char* path, char* full) { return root_bind_full(path, full, false); }
 int mnt_may_search(const char* directory) {
-    if (!mount_path(directory)) { char full[FAT32_PATH_MAX]; return disk_may_search(root_bind_full(directory, full, true) ? full : directory); }
+    if (!mount_path(directory)) {
+        if (!in_root_bind(directory, true)) return disk_may_search(directory);   /* (the common way needs no path buffer) */
+        KPATH(full); return disk_may_search(root_bind_full(directory, full, true) ? full : directory);
+    }
     fat32_file_t dir;
     if (!mnt_lookup(directory, &dir) || !dir.is_dir) return 0;
     if (!dir.mount) return disk_may_search(directory);
@@ -540,11 +575,14 @@ static void parent_of(const char* path, char* parent) {
     parent[end] = 0;
 }
 int mnt_parent_access(const char* path) {
-    if (!mount_path(path)) { char full[FAT32_PATH_MAX]; return disk_parent_access(root_bind_full(path, full, false) ? full : path); }
-    struct target t; translate(path, &t);
+    if (!mount_path(path)) {
+        if (!in_root_bind(path, false)) return disk_parent_access(path);
+        KPATH(full); return disk_parent_access(root_bind_full(path, full, false) ? full : path);
+    }
+    TARGET(t); if (!translate(path, &t)) return -2;
     if (!t.fs) return disk_parent_access(t.full);
     if (!t.rest[0]) return -16;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent); parent_of(path, parent);
     fat32_file_t dir;
     if (!mnt_lookup(parent, &dir)) return -2;
     if (!dir.is_dir) return -20;
@@ -552,17 +590,26 @@ int mnt_parent_access(const char* path) {
     return mode_check(t.fs, &dir, DISK_MAY_WRITE | DISK_MAY_EXEC, false);
 }
 int mnt_delete_access(const char* path, const fat32_file_t* victim) {
-    if (!mount_path(path)) { char full[FAT32_PATH_MAX]; return disk_delete_access(root_bind_full(path, full, false) ? full : path, victim); }
+    if (victim && (victim->iflags & 0x30U)) return -1;   /* abi3b: immutable / append-only (kernel.c's disk_delete_access is this) */
+    if (!mount_path(path)) {
+        if (!in_root_bind(path, false)) return disk_delete_access(path, victim);
+        KPATH(full); return disk_delete_access(root_bind_full(path, full, false) ? full : path, victim);
+    }
     int error = mnt_parent_access(path); if (error) return error;
-    struct target t; translate(path, &t);
+    TARGET(t); if (!translate(path, &t)) return -2;
     if (!t.fs) return disk_delete_access(t.full, victim);
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent); parent_of(path, parent);
     fat32_file_t dir; if (!mnt_lookup(parent, &dir)) return -2;
     uint32_t uid = mount_current_uid();
     if ((t.fs->ops->flags & MOUNT_POSIX) && (dir.mode & S_ISVTX) && victim && uid != victim->uid && uid != dir.uid && !capable(CAP_FOWNER)) return -1;
     return 0;
 }
 int mnt_open_access(const fat32_file_t* file, uint64_t flags) {
+    if ((file->iflags & 0x30U) && !(flags & 0x200000)) {   /* abi3b: Linux may_open (as vfs.c disk_open_access for the root) */
+        bool writing = (flags & 3) != 0;
+        if ((file->iflags & 0x10U) && (writing || (flags & 0x200))) return -1;
+        if ((file->iflags & 0x20U) && ((writing && !(flags & 0x400)) || (flags & 0x200))) return -1;
+    }
     if (!file->mount) return disk_open_access(file, flags);
     unsigned mask = 0, access = flags & 3;
     if (access != 1) mask |= DISK_MAY_READ;
@@ -712,7 +759,7 @@ static bool user_media_target(const char* path, char* parent_out) {
 static int ensure_directory(const char* path) {   /* kernel-created mount points (udisks style) */
     fat32_file_t f;
     if (mnt_lookup(path, &f)) return f.is_dir ? 0 : -20;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent); parent_of(path, parent);
     if (strcmp(parent, "/")) { int e = ensure_directory(parent); if (e) return e; }
     int e = mnt_create_node(path, S_IFDIR | 0755, 0, NULL, &f);
     if (!e && !f.mount) disk_file_touch(&f);
@@ -728,7 +775,10 @@ static void options_text(struct mount* m, char* out, unsigned capacity, bool sup
         if (m->flags & MS_NOEXEC) strcat(out, ",noexec");
         if (m->flags & MS_SYNCHRONOUS) strcat(out, ",sync");
         if (m->flags & MS_DIRSYNC) strcat(out, ",dirsync");
-        strcat(out, (m->flags & MS_NOATIME) ? ",noatime" : (m->flags & MS_STRICTATIME) ? "" : ",relatime");
+        if (m->flags & MS_NOATIME) strcat(out, ",noatime");   /* abi3b: Linux show_mnt_opts order */
+        if (m->flags & MS_NODIRATIME) strcat(out, ",nodiratime");
+        if (!(m->flags & (MS_NOATIME | MS_STRICTATIME))) strcat(out, ",relatime");
+        if (m->flags & MS_NOSYMFOLLOW) strcat(out, ",nosymfollow");
         return;
     }
     if (m->options[0] && strlen(out) + 1 + strlen(m->options) < capacity) { strcat(out, ","); strcat(out, m->options); }
@@ -736,7 +786,7 @@ static void options_text(struct mount* m, char* out, unsigned capacity, bool sup
 static void link_mount(struct mount* m) {   /* at the tail of the list and of its view */
     m->next = NULL;
     struct mount** link = &mounts; while (*link) link = &(*link)->next;
-    *link = m; mount_total++; view_add(m);
+    *link = m; mount_total++; view_add(m); touch_view(m->namespace_id);
 }
 /* A copy of m in view w at path, as unshare makes them (a driver mount's: a bind of it). */
 static void copy_into(const struct mount* m, unsigned w, const char* path, unsigned parent) {
@@ -761,10 +811,10 @@ static void propagate(struct mount* m) {
         if (!reach) continue;
         if (i) copy_into(m, w, m->path, m->parent);
         for (struct mount* b = mounts; b && b != m; b = b->next) {   /* binds made before m (copies come after it) */
-            size_t n = strlen(b->source); char path[FAT32_PATH_MAX];
+            size_t n = strlen(b->source);
             if (b->namespace_id != w || !b->bind || b->detached || n < 2 || strncmp(m->path, b->source, n) || (m->path[n] && m->path[n] != '/') ||
-                b->path_length + strlen(m->path + n) >= sizeof(path)) continue;
-            strcpy(path, b->path); strcat(path, m->path + n);
+                b->path_length + strlen(m->path + n) >= FAT32_PATH_MAX) continue;
+            KPATH(path); strcpy(path, b->path); strcat(path, m->path + n);
             copy_into(m, w, path, b->id);
         }
     }
@@ -784,7 +834,7 @@ static void unlink_mount(struct mount* m) {
     for (struct mount** link = &mounts; *link; link = &(*link)->next) if (*link == m) { *link = m->next; mount_total--; break; }
     unsigned v = m->namespace_id; struct mount* before = NULL;
     if (v < MOUNT_SPACES) for (struct mount** link = &view_first[v]; *link; before = *link, link = &(*link)->view_next)
-        if (*link == m) { *link = m->view_next; if (view_last[v] == m) view_last[v] = before; break; }
+        if (*link == m) { *link = m->view_next; if (view_last[v] == m) view_last[v] = before; touch_view(v); break; }
 }
 static void free_mount(struct mount* m) {
     if (id_cache[m->id & 255] == m) id_cache[m->id & 255] = NULL;
@@ -798,7 +848,7 @@ static int unmount_one(struct mount* m, bool force) {
     memory_file_forget_mount(m->id);
     if (m->ops && !m->bound && m->ops->unmount) m->ops->unmount(m, force || m->dead);
     if (m->created_dir) {   /* udisks-style mount point under /media/<user> */
-        fat32_file_t gone; char path[FAT32_PATH_MAX]; strcpy(path, m->path);
+        fat32_file_t gone; KPATH(path); strcpy(path, m->path);
         unlink_mount(m);
         if (!mount_find(path, NULL) || !mount_path(path)) { if (!mnt_detach_path(path, &gone) && gone.detached) mnt_dispose_file(&gone); }
     } else unlink_mount(m);
@@ -834,7 +884,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
     struct block_partition* part = NULL;
     if (ops->flags & MOUNT_NEEDS_BLOCK) {
         if (!source || !source[0]) return -15;        /* ENOTBLK */
-        char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound = NULL;
+        KPATH(path); strcpy(path, source); struct open_file* bound = NULL;
         int error = kernel ? 0 : kernel_path_at((uint64_t)-100, path, true, &bound);
         if (error) return error;
         int device = device_lookup(path);
@@ -852,7 +902,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
         if (part->holders) return -16;               /* mounted elsewhere or opened exclusively */
         if (part->dev->read_only) flags |= MS_RDONLY;
     }
-    char parent[FAT32_PATH_MAX]; bool created = false;
+    KPATH(parent); bool created = false;
     if (!kernel && !capable(CAP_SYS_ADMIN)) {
         if (part && user_may_mount_block(part, target, flags, parent) && (ops->flags & MOUNT_USER_OK)) {
             fat32_file_t f;
@@ -871,6 +921,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
     if (!m) return -12;
     memset(m, 0, sizeof(*m));
     m->ops = ops; m->part = part; m->flags = flags & ~(MS_REMOUNT | MS_BIND | MS_MOVE | MS_REC | MS_SILENT | MS_PROPAGATION | MS_KERNMOUNT);
+    if (flags & MS_STRICTATIME) strictatime_used = true;
     m->owner = kernel || capable(CAP_SYS_ADMIN) ? ~0U : mount_current_uid();
     m->created_dir = created;
     strncpy(m->type, type, sizeof(m->type) - 1); strncpy(m->source, source ? source : "none", sizeof(m->source) - 1);
@@ -878,7 +929,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
     strcpy(m->path, target);   /* drivers may log it */
     m->id = next_id;           /* MOUNT_INO during the driver's mount (attach assigns the same) */
     if (part) { part->holders++; block_get(part->dev); }
-    char options[256]; strncpy(options, data ? data : "", sizeof(options) - 1); options[sizeof(options) - 1] = 0;
+    KPATH(options); strncpy(options, data ? data : "", FAT32_PATH_MAX - 1); options[FAT32_PATH_MAX - 1] = 0;   /* (Linux: a page) */
     int error = ops->mount(m, options);
     if (error) {
         if (part) { part->holders--; block_put(part->dev); }
@@ -898,10 +949,11 @@ static int mount_bind(const char* source, const char* target, uint64_t flags) {
     if (!mnt_lookup(target, &t)) return -2;
     if (s.is_dir != t.is_dir) return -20;
     if (!s.is_dir) return -22;   /* file bind mounts are not supported: directories only */
-    struct target st; bool inside = translate(source, &st);
+    TARGET(st); bool inside = translate(source, &st);
     struct mount* m = (void*)arena_alloc(sizeof(*m)); if (!m) return -12;
     memset(m, 0, sizeof(*m));
-    m->flags = flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
+    m->flags = flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NODIRATIME | MS_NOSYMFOLLOW | MS_NOATIME | MS_STRICTATIME | MS_RELATIME);   /* abi3b: + nosymfollow and the atime flags (open_tree + mount_setattr) */
+    if (m->flags & MS_STRICTATIME) strictatime_used = true;
     m->owner = ~0U;
     if (inside) { m->bound = st.fs; strcpy(m->subdir, st.rest); m->ops = st.fs ? st.fs->ops : NULL; m->dev_number = st.fs ? st.fs->dev_number : 1; }
     else { m->bound = NULL; m->ops = NULL; strcpy(m->subdir, source[0] == '/' ? source + 1 : source); m->dev_number = 1; }
@@ -913,9 +965,8 @@ static int mount_bind(const char* source, const char* target, uint64_t flags) {
      * onto MediaProvider's /storage recursively: vold's bind of /data/media is below it, else FUSE lookups ENOENT) */
     size_t n = strlen(source);
     for (struct mount* c = mounts; (flags & MS_REC) && c != m; c = c->next) {
-        char path[FAT32_PATH_MAX];
-        if (!in_view(c) || c->detached || strncmp(c->path, source, n) || c->path[n] != '/' || strlen(target) + strlen(c->path + n) >= sizeof(path)) continue;
-        strcpy(path, target); strcat(path, c->path + n);
+        if (!in_view(c) || c->detached || strncmp(c->path, source, n) || c->path[n] != '/' || strlen(target) + strlen(c->path + n) >= FAT32_PATH_MAX) continue;
+        KPATH(path); strcpy(path, target); strcat(path, c->path + n);
         struct mount* k = (void*)arena_alloc(sizeof(*k)); if (!k) break;
         *k = *c; k->part = NULL; k->created_dir = false;
         if (c->ops && !c->bound) { k->bound = c; k->subdir[0] = 0; k->sb = NULL; }
@@ -934,11 +985,12 @@ static int mount_move(const char* source, const char* target) {
     unsigned old_length = m->path_length;
     for (struct mount* c = mounts; c; c = c->next)  /* children move along */
         if (in_view(c) && c != m && !c->detached && !strncmp(c->path, m->path, old_length) && c->path[old_length] == '/') {
-            char tail[FAT32_PATH_MAX]; strcpy(tail, c->path + old_length);
+            KPATH(tail); strcpy(tail, c->path + old_length);
             if (strlen(target) + strlen(tail) >= FAT32_PATH_MAX) return -36;
             strcpy(c->path, target); strcat(c->path, tail); c->path_length = strlen(c->path);
         }
     strcpy(m->path, target); m->path_length = strlen(target); basename_of(target, m->root_name);
+    touch_view(m->namespace_id);
     return 0;
 }
 static int remount(const char* target, uint64_t flags, char* data) {
@@ -951,19 +1003,27 @@ static int remount(const char* target, uint64_t flags, char* data) {
     struct mount* m = NULL;
     for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, target)) m = c;
     if (!m) return -22;
-    uint64_t keep = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_DIRSYNC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME | MS_LAZYTIME;
+    uint64_t keep = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_DIRSYNC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME | MS_LAZYTIME | MS_NOSYMFOLLOW;   /* abi3b: + nosymfollow */
     bool to_ro = (flags & MS_RDONLY) && !(m->flags & MS_RDONLY), to_rw = !(flags & MS_RDONLY) && (m->flags & MS_RDONLY);
     if (to_rw && m->part && m->part->dev->read_only) return -13;
     if (to_ro) { memory_file_writeback(true, 0, ~0ULL); if (sync_mount(m) < 0) return -5; }
-    if ((to_ro || to_rw) && m->ops && !m->bound && m->ops->remount) { int e = m->ops->remount(m, flags, data); if (e) return e; }
+    char no_options[1] = "";   /* abi3b: drivers parse the option string (fspick + CMD_RECONFIGURE has none) */
+    if ((to_ro || to_rw) && m->ops && !m->bound && m->ops->remount) { int e = m->ops->remount(m, flags, data ? data : no_options); if (e) return e; }
     m->flags = (m->flags & ~keep) | (flags & keep);
+    if (flags & MS_STRICTATIME) strictatime_used = true;
+    touch_view(m->namespace_id);
     return 0;
 }
 static int resolve_target(uint64_t address, char* path, bool follow) {
     int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound = NULL;
-    return kernel_path_at((uint64_t)-100, path, follow, &bound);
+    error = kernel_path_at((uint64_t)-100, path, follow, &bound); if (error) return error;
+    {   /* abi3b: a magic link to an O_PATH descriptor of a link is no mount point (Linux: ENOENT; LTP mount08) */
+        struct proc_handle* kernel_file_proc(struct open_file* f); bool proc_handle_link_itself(struct proc_handle* handle);
+        if (bound && proc_handle_link_itself(kernel_file_proc(bound))) return -2;
+    }
+    return 0;
 }
 static int do_umount(const char* path, unsigned flags) {
     reap_detached();
@@ -980,18 +1040,19 @@ static int do_umount(const char* path, unsigned flags) {
         for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && c != m && prefix_of(m, c->path) && c->path_length > m->path_length) c->detached = true;
         m->detached = true;
         if ((flags & MNT_FORCE) && m->ops && (m->ops->flags & MOUNT_FUSE) && m->ops->unmount) m->dead = true;
+        touch_view(m->namespace_id);
         reap_detached();
         return 0;
     }
     if (children) return -16;
     if ((flags & MNT_FORCE) && m->ops && (m->ops->flags & MOUNT_FUSE)) m->dead = true;   /* abort the connection */
     memory_file_writeback(true, 0, ~0ULL);
-    if (kernel_mount_busy(m->id)) { if (m->dead && (flags & MNT_FORCE)) { m->detached = true; return 0; } return -16; }
+    if (kernel_mount_busy(m->id)) { if (m->dead && (flags & MNT_FORCE)) { m->detached = true; touch_view(m->namespace_id); return 0; } return -16; }
     if (!m->dead && sync_mount(m) < 0 && !(flags & MNT_FORCE)) return -5;
     return unmount_one(m, (flags & MNT_FORCE) != 0);
 }
 int64_t mount_call(struct registers* r) {
-    char target[FAT32_PATH_MAX]; int error;
+    KPATH(target); int error;
     if (r->rax == 166) {                                    /* umount2(target, flags) */
         if ((error = resolve_target(r->rdi, target, !(r->rsi & UMOUNT_NOFOLLOW)))) return error;
         return do_umount(target, (unsigned)r->rsi);
@@ -1000,31 +1061,31 @@ int64_t mount_call(struct registers* r) {
     /* mount(source, target, fstype, flags, data) */
     uint64_t flags = r->r10;
     if ((flags & 0xFFFF0000ULL) == 0xC0ED0000ULL) flags &= 0xFFFF;   /* MS_MGC_VAL */
-    char source[FAT32_PATH_MAX] = "", type[64] = "", data[512] = "";
-    if (r->rdi && (error = copy_user_string(r->rdi, source, sizeof(source)))) return error;
+    KPATH(source); KPATH(data); char type[64] = "";   /* (the option string: up to one page, as Linux) */
+    if (r->rdi && (error = copy_user_string(r->rdi, source, FAT32_PATH_MAX))) return error;
     if ((error = resolve_target(r->rsi, target, true))) {
         /* udisks-style user mounts: /media/<user>/<name> may not exist yet, mount_new creates it */
-        char parent[FAT32_PATH_MAX];
+        KPATH(parent);
         if (error != -2 || kernel_user_path(r->rsi, target) || !user_media_target(target, parent)) return error;
     }
     if (r->rdx && (error = copy_user_string(r->rdx, type, sizeof(type)))) return error;
-    if (r->r8 && (error = copy_user_string(r->r8, data, sizeof(data)))) return error == -36 ? -22 : error;
+    if (r->r8 && (error = copy_user_string(r->r8, data, FAT32_PATH_MAX))) return error == -36 ? -22 : error;
     reap_detached();
     if (flags & MS_REMOUNT) return remount(target, flags, data);
     if (flags & MS_BIND) {
-        char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound = NULL;
+        KPATH(path); strcpy(path, source); struct open_file* bound = NULL;
         if ((error = kernel_path_at((uint64_t)-100, path, true, &bound))) return error;
         return mount_bind(path, target, flags);
     }
     if (flags & MS_MOVE) {
-        char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound = NULL;
+        KPATH(path); strcpy(path, source); struct open_file* bound = NULL;
         if ((error = kernel_path_at((uint64_t)-100, path, true, &bound))) return error;
         return mount_move(path, target);
     }
     if (flags & MS_PROPAGATION) {                           /* --make-rshared/rslave/rprivate: the view's mode (propagate) */
         if (!capable(CAP_SYS_ADMIN)) return -1;
         /* the view's mode comes from its root ("/" of the caller): Android's init also makes /storage alone a slave */
-        char root[FAT32_PATH_MAX]; caller_root(root);
+        KPATH(root); caller_root(root);
         if ((flags & MS_REC) && !strcmp(root, target))
             space_mode[filesystem_mount_space()] = flags & MS_SHARED ? 1 : flags & MS_SLAVE ? 2 : 3;
         fat32_file_t f; return mnt_lookup(target, &f) || !strcmp(target, "/") ? 0 : -2;
@@ -1038,7 +1099,7 @@ int64_t mount_call(struct registers* r) {
              * to the kernel's own directory. That alias is mounted again (the directory as named: its parent resolved,
              * the last name kept), so a proc one shows the new PID namespace -- else the restarted Android saw the
              * ended one's view (none: the root's numbers) and no /proc/PID of its own processes. */
-            char named[FAT32_PATH_MAX];
+            KPATH(named);
             if (!strcmp(target, to) && !kernel_user_path(r->rsi, named)) {
                 bool path_alias_is(const char* from, const char* to);
                 unsigned cut = strlen(named); while (cut && named[cut - 1] != '/') cut--;
@@ -1048,7 +1109,7 @@ int64_t mount_call(struct registers* r) {
                     if (!cut) strcpy(named, "."); else named[cut > 1 ? cut - 1 : 1] = 0;
                 }
                 struct open_file* bound = NULL;
-                if (leaf[0] && leaf[0] != '.' && !kernel_path_at((uint64_t)-100, named, true, &bound) && strlen(named) + strlen(leaf) + 2 < sizeof(named)) {
+                if (leaf[0] && leaf[0] != '.' && !kernel_path_at((uint64_t)-100, named, true, &bound) && strlen(named) + strlen(leaf) + 2 < FAT32_PATH_MAX) {
                     if (strcmp(named, "/")) strcat(named, "/");
                     strcat(named, leaf);
                     if (path_alias_is(named, to)) strcpy(target, named);
@@ -1083,6 +1144,24 @@ bool mount_statfs_dev(uint64_t dev, uint64_t values[12]) {
     values[11] = f;
     return true;
 }
+/* abi3b: statfs f_flags of the mount `path` resolves through (Linux calculate_f_flags: that mount's per-mount flags and
+ * its superblock's), so a bind mount's ro/nosuid/nodev/noexec/nodiratime/nosymfollow show; false: not on a mount */
+bool mount_statfs_flags(const char* path, uint64_t* flags) {
+    struct mount* m = mount_find(path, NULL); if (!m) return false;
+    struct mount* sb = filesystem_of(m); uint64_t both = m->flags | (sb ? sb->flags & (MS_SYNCHRONOUS | MS_MANDLOCK) : 0);
+    uint64_t f = 0x20;   /* ST_VALID */
+    if (readonly(m)) f |= 1;
+    if (both & MS_NOSUID) f |= 2;
+    if (both & MS_NODEV) f |= 4;
+    if (both & MS_NOEXEC) f |= 8;
+    if (both & MS_SYNCHRONOUS) f |= 16;
+    if (both & MS_MANDLOCK) f |= 64;
+    if (both & MS_NOATIME) f |= 1024;
+    if (both & MS_NODIRATIME) f |= 2048;
+    if (!(both & (MS_NOATIME | MS_STRICTATIME))) f |= 4096;   /* ST_RELATIME */
+    if (both & MS_NOSYMFOLLOW) f |= 8192;
+    *flags = f; return true;
+}
 /* Block device left (blockdev.c hot-remove path via mount_device_removed): its mounts return EIO from now on. */
 void mount_device_removed(struct block_device* dev) {
     for (struct mount* m = mounts; m; m = m->next) if (m->part && m->part->dev == dev) m->dead = true;
@@ -1095,7 +1174,9 @@ void mount_device_removed(struct block_device* dev) {
 #define AT_NOFOLLOW 0x100ULL
 #define AT_EMPTY 0x1000ULL
 #define AT_FOLLOW 0x400ULL
-struct resolved { char path[FAT32_PATH_MAX]; struct open_file* bound; fat32_file_t file; bool disk, mounted; };
+struct resolved { char* path; struct open_file* bound; fat32_file_t file; bool disk, mounted; };
+static void resolved_done(struct resolved* t) { kpath_free(t->path); }   /* abi3b: path = a PATH_MAX buffer (kpath.c) */
+#define RESOLVED(name) struct resolved name __attribute__((cleanup(resolved_done))) = {.path = kpath_alloc()}
 static int resolve_at(uint64_t directory, uint64_t address, bool follow, bool empty_ok, struct resolved* t) {
     t->bound = NULL; t->disk = false; t->mounted = false;
     int error;
@@ -1121,7 +1202,7 @@ static int resolve_at(uint64_t directory, uint64_t address, bool follow, bool em
     return 0;
 }
 static bool path_argument_on_mount(uint64_t directory, uint64_t address, bool follow, bool empty_ok) {
-    struct resolved t;
+    RESOLVED(t);
     if (resolve_at(directory, address, follow, empty_ok, &t)) return false;
     if (t.disk) return t.mounted;
     return mount_path(t.path);    /* not existing yet: the parent's filesystem decides (mknod) */
@@ -1149,6 +1230,7 @@ bool mount_syscall_targets_mount(struct registers* r) {
 }
 static int chmod_file(struct resolved* t, uint64_t mode) {
     if (!t->disk) return -2;
+    if (t->file.iflags & 0x30U) return -1;   /* abi3b: immutable / append-only (Linux notify_change) */
     struct mount* m = mount_by_id(t->file.mount); if (!m) return -5;
     if (readonly(m)) return -30;
     if (mount_current_uid() != t->file.uid && !capable(CAP_FOWNER)) return -1;
@@ -1162,11 +1244,12 @@ static int chmod_file(struct resolved* t, uint64_t mode) {
 int mnt_vfs_fchmod(void* description, uint64_t mode) {
     struct open_file* f = description; fat32_file_t* disk = kernel_file_disk(f);
     if (!disk || !disk->mount) return vfs_fchmod(description, mode);
-    struct resolved t; t.bound = f; t.disk = true; t.mounted = true; t.file = *disk; mnt_refresh_file(&t.file);
+    RESOLVED(t); t.bound = f; t.disk = true; t.mounted = true; t.file = *disk; mnt_refresh_file(&t.file);
     return chmod_file(&t, mode);
 }
 static int chown_file(struct resolved* t, uint32_t user_uid, uint32_t user_gid) {
     if (!t->disk) return -2;
+    if (t->file.iflags & 0x30U) return -1;   /* abi3b */
     struct mount* m = mount_by_id(t->file.mount); if (!m) return -5;
     uint32_t uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu;
     if (user_uid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_uid, false, &uid)) return -22;
@@ -1196,6 +1279,8 @@ static int64_t to_ns(int64_t sec, int64_t ns) {
 }
 static int utimes_file(struct resolved* t, int64_t atime, int64_t mtime) {
     if (!t->disk) return -2;
+    /* abi3b: Linux vfs_utimes/notify_change - both UTIME_OMIT does nothing; immutable: EPERM; append-only: only "now" for both */
+    if (!(atime == TIME_OMIT && mtime == TIME_OMIT) && ((t->file.iflags & 0x10U) || ((t->file.iflags & 0x20U) && !(atime == TIME_NOW && mtime == TIME_NOW)))) return -1;
     if (atime == TIME_OMIT && mtime == TIME_OMIT) return 0;
     struct mount* m = mount_by_id(t->file.mount); if (!m) return -5;
     if (readonly(m)) return -30;
@@ -1240,16 +1325,16 @@ static int read_times(uint64_t call, uint64_t value, int64_t* times) {
 static int link_paths(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t newaddr, uint64_t flags) {
     if (flags & ~(AT_FOLLOW | AT_EMPTY)) return -22;
     if ((flags & AT_EMPTY) && !capable(CAP_DAC_READ_SEARCH)) return -2;
-    struct resolved source;
+    RESOLVED(source);
     int error = resolve_at(olddir, oldaddr, (flags & AT_FOLLOW) != 0, (flags & AT_EMPTY) != 0, &source); if (error) return error;
-    char path[FAT32_PATH_MAX]; struct open_file* bound;
+    KPATH(path); struct open_file* bound;
     if ((error = kernel_user_path(newaddr, path))) return error;
     if (!path[0]) return -2;
     if ((error = kernel_path_at(newdir, path, false, &bound))) return error;
     fat32_file_t existing;
     if (bound || mnt_lookup(path, &existing)) return -17;
     if (!source.disk) return -2;
-    struct target a, b; bool am = translate(source.path[0] ? source.path : path, &a), bm = translate(path, &b);
+    TARGET(a); TARGET(b); bool am = translate(source.path[0] ? source.path : path, &a), bm = translate(path, &b);
     if (!source.file.mount || !bm || !b.fs || b.fs->id != source.file.mount || (am && a.fs != b.fs)) return -18;
     if (source.file.is_dir) return -1;
     if ((error = mnt_parent_access(path))) return error;
@@ -1264,7 +1349,7 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
     if (!type) type = S_IFREG;
     if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO && type != S_IFSOCK) return -22;
     if ((type == S_IFCHR || type == S_IFBLK) && !capable(CAP_MKNOD)) return -1;
-    char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
+    KPATH(path); int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
     if ((error = kernel_path_at(directory, path, false, &bound))) return error;
@@ -1276,7 +1361,7 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
 int64_t fsext_call(struct registers* registers);
 int64_t mnt_vfs_call(struct registers* r) {
     if (!mount_syscall_targets_mount(r)) return vfs_call(r);
-    struct resolved t; int error; int64_t times[2];
+    RESOLVED(t); int error; int64_t times[2];
     switch (r->rax) {
     case 76: return vfs_call(r);       /* generic: truncate through an open description and the page cache */
     case 332: return fsext_call(r);    /* generic statx from stat */
@@ -1310,6 +1395,7 @@ int64_t mnt_vfs_call(struct registers* r) {
         uint64_t dirfd = r->rax == 261 || r->rax == 280 ? r->rdi : AT_FDCWD, path = r->rax == 261 || r->rax == 280 ? r->rsi : r->rdi;
         uint64_t value = r->rax == 261 || r->rax == 280 ? r->rdx : r->rsi, flags = r->rax == 280 ? r->r10 : 0;
         if (flags & ~(AT_NOFOLLOW | AT_EMPTY)) return -22;
+        if (!path && (int32_t)dirfd == -100) return -14;   /* abi3b: Linux do_utimes - no name with AT_FDCWD: EFAULT */
         if ((error = read_times(r->rax, value, times))) return error;
         if ((error = resolve_at(dirfd, path, !(flags & AT_NOFOLLOW), !path || (flags & AT_EMPTY), &t))) return error;
         return utimes_file(&t, times[0], times[1]);
@@ -1375,12 +1461,18 @@ static unsigned caller_root(char* root) {
     if (kernel_path_at((uint64_t)-100, root, true, &bound)) strcpy(root, "/");
     return strcmp(root, "/") ? strlen(root) : 0;
 }
+/* mountinfo ids: a driver's own mount and the root 20 + st_dev, as name_to_handle_at gives them; binds and the copies
+ * in other views have their own (above every st_dev in use), so no two lines of a view share one. */
+static unsigned entry_id(const struct mount* m) { return m->ops && !m->bound ? (unsigned)(20 + m->dev_number) : 0x100000U + m->id; }
+#define ESCAPED_PATH (FAT32_PATH_MAX + 512)   /* a PATH_MAX mount point, escaped (longer escapes are cut) */
 /* Mount points as the reader sees them (Linux): below its root, relative to it; mounts outside it are not listed
  * (vold and fs_mgr in Android's chroot match /proc/mounts against /mnt/user/..., /storage/...). */
 unsigned mount_proc_text(char* out, unsigned capacity, bool info) {
     unsigned used = 0; out[0] = 0;
-    char top[FAT32_PATH_MAX]; unsigned skip = caller_root(top);
-    char line[1024], root[64], number[24];
+    char* work = kalloc(4 * ESCAPED_PATH + FAT32_PATH_MAX + 1310); if (!work) return 0;   /* off the stack */
+    char *line = work, *point = line + 2 * ESCAPED_PATH + 1300, *sub = point + ESCAPED_PATH, *top = sub + ESCAPED_PATH;
+    unsigned skip = caller_root(top);
+    char root[64], number[24];
     root_source(root);
     const char* root_type = disk_posix() ? "ext4" : "vfat";
     const char* root_rw = disk_is_readonly() ? "ro" : "rw";
@@ -1407,8 +1499,8 @@ unsigned mount_proc_text(char* out, unsigned capacity, bool info) {
     }
     for (struct mount* m = mounts; m; m = m->next) {
         if (!in_view(m) || m->detached || (skip && (strncmp(m->path, top, skip) || (m->path[skip] && m->path[skip] != '/')))) continue;
-        char point[600], source[400], per[160], super[300];
-        escape(m->path[skip] ? m->path + skip : "/", point, sizeof(point)); escape(m->source, source, sizeof(source));
+        char source[400], per[160], super[300];
+        escape(m->path[skip] ? m->path + skip : "/", point, ESCAPED_PATH); escape(m->source, source, sizeof(source));
         options_text(m, per, sizeof(per), false); options_text(m, super, sizeof(super), true);
         line[0] = 0;
         if (!info) {
@@ -1417,16 +1509,17 @@ unsigned mount_proc_text(char* out, unsigned capacity, bool info) {
             strcat(line, per); if (m->options[0]) { strcat(line, ","); strcat(line, m->options); } strcat(line, " 0 0\n");
         } else {
             struct mount* parent = mount_by_id(m->parent);
-            number64(20 + m->dev_number, number); strcat(line, number); strcat(line, " ");
-            number64(parent ? 20 + parent->dev_number : 21, number); strcat(line, number); strcat(line, " ");
+            number64(entry_id(m), number); strcat(line, number); strcat(line, " ");
+            number64(parent ? entry_id(parent) : 21, number); strcat(line, number); strcat(line, " ");
             uint64_t dev = m->dev_number; uint32_t major = (uint32_t)(((dev >> 8) & 0xFFF) | ((dev >> 32) & ~0xFFFULL)), minor = (uint32_t)((dev & 0xFF) | ((dev >> 12) & ~0xFFULL));
             number64(major, number); strcat(line, number); strcat(line, ":"); number64(minor, number); strcat(line, number);
-            strcat(line, " /"); if (m->subdir[0]) { char sub[600]; escape(m->subdir, sub, sizeof(sub)); strcat(line, sub); }
+            strcat(line, " /"); if (m->subdir[0]) { escape(m->subdir, sub, ESCAPED_PATH); strcat(line, sub); }
             strcat(line, " "); strcat(line, point); strcat(line, " "); strcat(line, per); strcat(line, " - "); strcat(line, m->type);
             strcat(line, " "); strcat(line, source); strcat(line, " "); strcat(line, super); strcat(line, "\n");
         }
         used = add(out, used, capacity, line);
     }
+    kfree(work, 4 * ESCAPED_PATH + FAT32_PATH_MAX + 1310);
     return used;
 }
 
@@ -1439,7 +1532,7 @@ static uint64_t flag_option(const char* key, bool* consumed) {
         {"defaults", 0, 0}, {"rw", 0, MS_RDONLY}, {"ro", MS_RDONLY, 0}, {"nosuid", MS_NOSUID, 0}, {"suid", 0, MS_NOSUID},
         {"nodev", MS_NODEV, 0}, {"dev", 0, MS_NODEV}, {"noexec", MS_NOEXEC, 0}, {"exec", 0, MS_NOEXEC}, {"sync", MS_SYNCHRONOUS, 0},
         {"async", 0, MS_SYNCHRONOUS}, {"noatime", MS_NOATIME, 0}, {"relatime", MS_RELATIME, 0}, {"strictatime", MS_STRICTATIME, 0},
-        {"nodiratime", MS_NODIRATIME, 0}, {"dirsync", MS_DIRSYNC, 0}, {"auto", 0, 0}, {"nofail", 0, 0}, {"user", MS_NOSUID | MS_NODEV | MS_NOEXEC, 0},
+        {"nodiratime", MS_NODIRATIME, 0}, {"nosymfollow", MS_NOSYMFOLLOW, 0}, {"dirsync", MS_DIRSYNC, 0}, {"auto", 0, 0}, {"nofail", 0, 0}, {"user", MS_NOSUID | MS_NODEV | MS_NOEXEC, 0},
         {"users", MS_NOSUID | MS_NODEV | MS_NOEXEC, 0}, {"nouser", 0, 0}, {"lazytime", MS_LAZYTIME, 0}, {"x-systemd.automount", 0, 0}};
     for (unsigned i = 0; i < sizeof(table) / sizeof(table[0]); i++) if (!strcmp(key, table[i].name)) { *consumed = true; return table[i].set | (table[i].clear << 32); }
     *consumed = !strncmp(key, "x-", 2) || !strncmp(key, "comment=", 8);
@@ -1474,10 +1567,10 @@ void mount_fstab(void) {
             if (strlen(options) + strlen(key) + strlen(value) + 3 < sizeof(options)) { if (options[0]) strcat(options, ","); strcat(options, key); if (value[0]) { strcat(options, "="); strcat(options, value); } }
         }
         if (noauto || !strncmp(fields[2], "fuse", 4)) continue;
-        char device[FAT32_PATH_MAX];
+        KPATH(device);
         if (!strncmp(fields[0], "UUID=", 5) || !strncmp(fields[0], "LABEL=", 6) || !strncmp(fields[0], "PARTUUID=", 9) || !strncmp(fields[0], "PARTLABEL=", 10)) {
-            if (fsprobe_resolve(fields[0], device, sizeof(device))) { if (!nofail) { vga_print("[64] FSTAB no device for "); vga_print(fields[0]); vga_print("\n"); } continue; }
-        } else strncpy(device, fields[0], sizeof(device) - 1), device[sizeof(device) - 1] = 0;
+            if (fsprobe_resolve(fields[0], device, FAT32_PATH_MAX)) { if (!nofail) { vga_print("[64] FSTAB no device for "); vga_print(fields[0]); vga_print("\n"); } continue; }
+        } else strncpy(device, fields[0], FAT32_PATH_MAX - 1), device[FAT32_PATH_MAX - 1] = 0;
         int error;
         bool bind = false; { char* c = raw; while (mount_option(&c, key, sizeof(key), value, sizeof(value))) if (!strcmp(key, "bind")) bind = true; }
         if (bind) error = mount_bind(device, fields[1], flags);
@@ -1495,6 +1588,30 @@ void mount_reap(void) { reap_detached(); }
 int mount_api_new(const char* source, const char* target, const char* type, uint64_t flags, char* data) { reap_detached(); return mount_new(source, target, type, flags, data, false); }
 int mount_api_bind(const char* source, const char* target, uint64_t flags) { reap_detached(); return mount_bind(source, target, flags); }
 int mount_api_move(const char* source, const char* target) { reap_detached(); return mount_move(source, target); }
+static struct mount* entry_at(const char* path) {   /* the topmost mount exactly at path in the caller's view */
+    struct mount* m = NULL; unsigned v = filesystem_mount_space();
+    for (struct mount* c = v < MOUNT_SPACES ? view_first[v] : NULL; c; c = c->view_next) if (!c->detached && !strcmp(c->path, path)) m = c;
+    return m;
+}
+/* abi3b: move_mount(MOVE_MOUNT_BENEATH) of a cloned tree (Linux 6.5): the new entry goes just below the topmost mount at
+ * target - that one stays what the path shows, the new one shows once it is unmounted (LTP move_mount03). Lookups take
+ * the last of equally long matches (mount_find, do_umount), so below = before it in the list and in its view. Not in a
+ * view that hands its mounts on (propagate would put the copies on top there): EINVAL. */
+int mount_api_bind_beneath(const char* source, const char* target, uint64_t flags) {
+    reap_detached();
+    struct mount* top = entry_at(target); unsigned v = filesystem_mount_space();
+    if (!top || !strcmp(target, "/") || space_mode[v] == 1) return -22;   /* only beneath a mount, never the root's */
+    int error = mount_bind(source, target, flags); if (error) return error;
+    struct mount *fresh = entry_at(target), *before = NULL; if (!fresh || fresh == top) return 0;
+    for (struct mount** link = &mounts; *link; link = &(*link)->next) if (*link == fresh) { *link = fresh->next; break; }
+    for (struct mount** link = &mounts; *link; link = &(*link)->next) if (*link == top) { fresh->next = top; *link = fresh; break; }
+    for (struct mount** link = &view_first[v]; *link; before = *link, link = &(*link)->view_next)
+        if (*link == fresh) { *link = fresh->view_next; if (view_last[v] == fresh) view_last[v] = before; break; }
+    for (struct mount** link = &view_first[v]; *link; link = &(*link)->view_next) if (*link == top) { fresh->view_next = top; *link = fresh; break; }
+    fresh->parent = top->parent; top->parent = fresh->id;
+    touch_view(v);
+    return 0;
+}
 int mount_api_remount(const char* target, uint64_t flags, char* data) { reap_detached(); return remount(target, flags, data); }
 /* the mount whose root `path` is: 1 (*flags, *type), 0 the root filesystem ("/"), -EINVAL not a mount root */
 int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capacity) {
@@ -1507,3 +1624,41 @@ int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capac
 void mount_api_propagation(const char* path, bool shared) {
     for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) c->propagation_shared = shared;
 }
+/* statx STATX_MNT_ID(_UNIQUE) and fdinfo mnt_id: the mountinfo id of the mount `path` resolves through (a bind mount has
+ * its own), else 20 + st_dev (the root filesystem: 21) */
+uint64_t mount_statx_id(const char* path, uint64_t dev) {
+    struct mount* m = path && path[0] == '/' ? mount_find(path, NULL) : NULL;
+    return m ? entry_id(m) : 20 + dev;
+}
+/* a mountinfo id of the caller's view, reachable from its root or not (statmount/listmount: EPERM for a mount outside a
+ * chroot without CAP_SYS_ADMIN, Linux is_path_reachable) */
+bool mount_id_in_namespace(uint32_t id) {
+    if (id == 21 || id == 27 || (id >= 29 && id <= 33)) return true;   /* the fixed lines (mount_proc_text) */
+    for (struct mount* m = mounts; m; m = m->next) if (in_view(m) && !m->detached && entry_id(m) == id) return true;
+    return false;
+}
+/* abi3b: atime on read and readdir (Linux touch_atime + relatime_need_update) for files of mounted filesystems that set
+ * attributes: not with O_NOATIME, noatime, nodiratime for directories, a read-only mount, nor FUSE (Linux S_NOATIME: the
+ * daemon keeps its times); with relatime (the default) only when atime is not newer than mtime/ctime or older than a day;
+ * strictatime always. The root filesystem keeps noatime (its statfs says ST_NOATIME): no inode write per first read there.
+ * Every read(2) of a mounted file comes here: a handle whose atime is recent answers without a lookup or a refresh. */
+void mount_file_accessed(const char* path, fat32_file_t* file, uint64_t open_flags) {
+    if (!file->mount || (open_flags & 0x40000) || file->detached) return;
+    int64_t now = (int64_t)native_realtime_ns();
+#define ATIME_RECENT(f) ((f)->atime > (f)->mtime && (f)->atime > (f)->ctime && now - (f)->atime < 24LL * 3600 * 1000000000LL)
+    if (!strictatime_used && ATIME_RECENT(file)) return;
+    struct mount* fs = mount_by_id(file->mount);
+    if (!fs || !fs->ops || !fs->ops->setattr || (fs->ops->flags & MOUNT_FUSE)) return;
+    struct mount* view = mount_find(path, NULL); if (!view) return;
+    uint64_t mf = view->flags;
+    if ((mf & MS_NOATIME) || (file->is_dir && (mf & MS_NODIRATIME))) return;
+    if (fs->dead || readonly(view) || readonly(fs) || !(fs = thawed_by_id(file->mount))) return;
+    if (mnt_refresh_file(file)) return;
+    if ((!(mf & MS_STRICTATIME) && ATIME_RECENT(file)) || file->atime == now) return;
+#undef ATIME_RECENT
+    struct mount_attr attr; memset(&attr, 0, sizeof(attr));
+    attr.valid = EXT4_ATTR_ATIME | EXT4_ATTR_CTIME; attr.atime = now; attr.ctime = file->ctime;   /* (the change time stays) */
+    setattr_file(file, &attr);   /* (restores the mount layer's fields of the handle) */
+}
+bool mount_path_nodev(const char* path) { struct mount* m = mount_find(path, NULL); return m && (m->flags & MS_NODEV); }
+bool mount_path_nosymfollow(const char* path) { struct mount* m = mount_find(path, NULL); return m && (m->flags & MS_NOSYMFOLLOW); }

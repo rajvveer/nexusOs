@@ -527,6 +527,26 @@ int memory_file_truncate(struct memory_file* file, uint64_t size) {
     if (file->disk_backed && !file->disk.detached) { file->metadata_dirty = true; mark_dirty_file(file); }
     file->size = size; file->changed = native_realtime_ns(); return 0;
 }
+/* abi3b: lseek SEEK_DATA/SEEK_HOLE on a file whose data is its cache (memfd, /dev/shm): a page that holds a frame or a swap
+ * entry is data, a page never written or punched is a hole (Linux shmem_file_llseek, page granular). */
+int memory_file_seek_data(struct memory_file* file, uint64_t offset, bool hole, uint64_t* result) {
+    uint64_t size = file->size;
+    if (offset >= size) return -6;   /* ENXIO */
+    uint64_t pages = (size + PAGE - 1) / PAGE, index = offset / PAGE, found = pages;
+    spin_acquire(&cache_lock);
+    while (index < pages) {   /* block by block: a sparse file may be terabytes long */
+        struct memory_block* b = file->blocks; uint64_t next = pages;
+        for (; b && !(index >= b->first && index < b->first + 510); b = b->next) if (b->first > index && b->first < next) next = b->first;
+        if (!b) { if (hole) { found = index; break; } index = next; continue; }
+        uint64_t stop = b->first + 510 < pages ? b->first + 510 : pages;
+        while (index < stop && (b->frames[index - b->first] != 0) == hole) index++;
+        if (index < stop) { found = index; break; }
+    }
+    spin_release(&cache_lock);
+    if (found >= pages) { if (!hole) return -6; *result = size; return 0; }   /* no more data: ENXIO; the end is a hole */
+    uint64_t at = found * PAGE; *result = at < offset ? offset : at > size ? size : at;
+    return 0;
+}
 /* fallocate(PUNCH_HOLE) / madvise(MADV_REMOVE): free whole pages in the range, zero partial ones. */
 int memory_file_punch(struct memory_file* file, uint64_t offset, uint64_t length) {
     if (file->disk_backed) return -95;

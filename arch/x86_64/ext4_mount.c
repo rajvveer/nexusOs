@@ -154,7 +154,7 @@ static bool x4m_path(const char* rest, char* out) {
     return true;
 }
 static int x4m_lookup(struct mount* m, const char* rest, fat32_file_t* out) {
-    char path[FAT32_PATH_MAX]; if (!x4m_is(m)) return -E_IO;
+    KPATH(path); if (!x4m_is(m)) return -E_IO;
     if (!x4m_path(rest, path)) return -E_NAMETOOLONG;
     return ext4_lookup(path, out);
 }
@@ -188,20 +188,20 @@ static int x4m_readdir(struct mount* m, const fat32_file_t* dir, uint64_t* cooki
     return x4m_is(m) ? ext4_read_dir(dir, cookie, out) : -E_IO;
 }
 static int x4m_create(struct mount* m, const char* rest, uint32_t mode, uint32_t uid, uint32_t gid, uint32_t rdev, const char* target, fat32_file_t* out) {
-    char path[FAT32_PATH_MAX]; if (!x4m_is(m)) return -E_IO;
+    KPATH(path); if (!x4m_is(m)) return -E_IO;
     if (!x4m_path(rest, path)) return -E_NAMETOOLONG;
     int error = ext4_create(path, mode, uid, gid, rdev, target, out);
     if (error == -E_NOSPC && x4m_reclaim()) error = ext4_create(path, mode, uid, gid, rdev, target, out);
     return error;
 }
 static int x4m_unlink(struct mount* m, const char* rest, int directory, fat32_file_t* victim) {
-    char path[FAT32_PATH_MAX]; if (!x4m_is(m)) return -E_IO;
+    KPATH(path); if (!x4m_is(m)) return -E_IO;
     if (!x4m_path(rest, path)) return -E_NAMETOOLONG;
     return ext4_unlink(path, directory, victim);
 }
 static int x4m_release(struct mount* m, fat32_file_t* file) { return x4m_is(m) ? ext4_release(file) : 0; }
 static int x4m_rename(struct mount* m, const char* from, const char* to, unsigned flags, fat32_file_t* moved, fat32_file_t* replaced) {
-    char a[FAT32_PATH_MAX], b[FAT32_PATH_MAX]; if (!x4m_is(m)) return -E_IO;
+    KPATH(a); KPATH(b); if (!x4m_is(m)) return -E_IO;
     if (flags & ~1u) return -22;                        /* RENAME_NOREPLACE only */
     if (!x4m_path(from, a) || !x4m_path(to, b)) return -E_NAMETOOLONG;
     int error = ext4_rename(a, b, (flags & 1u) != 0, moved, replaced);
@@ -209,7 +209,7 @@ static int x4m_rename(struct mount* m, const char* from, const char* to, unsigne
     return error;
 }
 static int x4m_link(struct mount* m, fat32_file_t* file, const char* rest) {
-    char path[FAT32_PATH_MAX]; if (!x4m_is(m)) return -E_IO;
+    KPATH(path); if (!x4m_is(m)) return -E_IO;
     if (!x4m_path(rest, path)) return -E_NAMETOOLONG;
     int error = ext4_link(file, path);
     if (error == -E_NOSPC && x4m_reclaim()) error = ext4_link(file, path);
@@ -218,8 +218,8 @@ static int x4m_link(struct mount* m, fat32_file_t* file, const char* rest) {
 static int x4m_setattr(struct mount* m, fat32_file_t* file, const struct mount_attr* attr) {
     if (!x4m_is(m)) return -E_IO;
     if (attr->valid & MOUNT_ATTR_SIZE) { int error = ext4_truncate(file, attr->size); if (error) return error; }
-    struct ext4_attr a = {.valid = attr->valid & (EXT4_ATTR_MODE | EXT4_ATTR_UID | EXT4_ATTR_GID | EXT4_ATTR_ATIME | EXT4_ATTR_MTIME | EXT4_ATTR_CTIME),
-                          .mode = attr->mode, .uid = attr->uid, .gid = attr->gid, .atime = attr->atime, .mtime = attr->mtime, .ctime = attr->ctime};
+    struct ext4_attr a = {.valid = attr->valid & (EXT4_ATTR_MODE | EXT4_ATTR_UID | EXT4_ATTR_GID | EXT4_ATTR_ATIME | EXT4_ATTR_MTIME | EXT4_ATTR_CTIME | EXT4_ATTR_FLAGS),
+                          .mode = attr->mode, .uid = attr->uid, .gid = attr->gid, .atime = attr->atime, .mtime = attr->mtime, .ctime = attr->ctime, .iflags = attr->iflags};
     return a.valid ? ext4_setattr(file, &a) : 0;
 }
 static int x4m_fsync(struct mount* m, fat32_file_t* file) { (void)file; return x4m_sync(m); }

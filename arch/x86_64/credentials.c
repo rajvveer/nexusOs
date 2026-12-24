@@ -84,6 +84,8 @@ void credentials_activate(struct credentials* credentials) { active = credential
 struct user_namespace* credentials_namespace(struct credentials* credentials) { return credentials->space; }
 uint64_t namespace_id(struct user_namespace* space) { return space->id; }
 bool namespace_groups_allowed(struct user_namespace* space) { return space->groups_allowed; }
+struct user_namespace* namespace_parent_of(struct user_namespace* space) { return space ? space->parent : NULL; }   /* abi3b: nsfs ioctls (proc.c) */
+uint32_t namespace_owner_uid(struct user_namespace* space) { return space ? space->owner : 0; }
 void namespace_retain(struct user_namespace* space) {
     if (space == &initial_namespace) return;
     if (!space->references || space->references == 0xFFFFFFFFU) panic("user namespace reference overflow");

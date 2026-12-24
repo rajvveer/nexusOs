@@ -15,7 +15,7 @@ pub extern "C" fn nexus_sched_vruntime(
     pid: u32,
 ) -> u64 {
     let ceiling = match policy {
-        1 | 2 => -15,
+        1 | 2 | 6 => -15, // FIFO, RR, DEADLINE
         _ if pid == 1 => -10,
         _ => 19,
     };
@@ -79,7 +79,7 @@ mod tests {
     fn weights_and_boosts() {
         assert_eq!(nexus_sched_vruntime(10, 123, 0, 0, 2), 133);
         assert_eq!(nexus_sched_vruntime(0, 9548, 19, 0, 1), 1024);
-        for policy in [1, 2] {
+        for policy in [1, 2, 6] {
             assert_eq!(nexus_sched_vruntime(0, 29154, 0, policy, 1), 1024);
             assert_eq!(nexus_sched_vruntime(0, 88761, -20, policy, 2), 1024);
         }

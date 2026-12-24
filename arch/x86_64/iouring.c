@@ -62,7 +62,7 @@ static const uint8_t op_info[OP_LAST] = {
     [OP_NOP] = F_OK, [OP_READV] = F_OK | F_FILE | F_IN | F_RW | F_BUFSEL, [OP_WRITEV] = F_OK | F_FILE | F_OUT | F_RW,
     [OP_FSYNC] = F_OK | F_FILE | F_BLOCK, [OP_READ_FIXED] = F_OK | F_FILE | F_IN | F_RW,
     [OP_WRITE_FIXED] = F_OK | F_FILE | F_OUT | F_RW, [OP_POLL_ADD] = F_OK | F_FILE, [OP_POLL_REMOVE] = F_OK,
-    [OP_SYNC_FILE_RANGE] = F_OK | F_FILE | F_BLOCK, [OP_SENDMSG] = F_OK | F_FILE | F_OUT, [OP_RECVMSG] = F_OK | F_FILE | F_IN,
+    [OP_SYNC_FILE_RANGE] = F_OK | F_FILE | F_BLOCK, [OP_SENDMSG] = F_OK | F_FILE | F_OUT, [OP_RECVMSG] = F_OK | F_FILE | F_IN | F_BUFSEL,
     [OP_TIMEOUT] = F_OK, [OP_TIMEOUT_REMOVE] = F_OK, [OP_ACCEPT] = F_OK | F_FILE | F_IN, [OP_ASYNC_CANCEL] = F_OK,
     [OP_LINK_TIMEOUT] = F_OK, [OP_CONNECT] = F_OK | F_FILE | F_OUT, [OP_FALLOCATE] = F_OK | F_FILE | F_BLOCK,
     [OP_OPENAT] = F_OK | F_BLOCK, [OP_CLOSE] = F_OK, [OP_FILES_UPDATE] = F_OK, [OP_STATX] = F_OK | F_BLOCK,
@@ -108,6 +108,7 @@ static const uint8_t op_info[OP_LAST] = {
 #define CQE_F_NOTIF 8u
 #define SQ_NEED_WAKEUP 1u
 #define SQ_CQ_OVERFLOW 2u
+#define SQ_TASKRUN 4u   /* abi3b: IORING_SQ_TASKRUN - deferred completions wait for io_uring_enter(GETEVENTS) */
 #define FILE_INDEX_ALLOC 0xFFFFFFFFu
 /* ring region layout (reported through io_uring_params) */
 #define R_SQ_HEAD 0
@@ -153,8 +154,12 @@ struct iou_req {
     uint64_t done;                         /* MSG_WAITALL progress */
     uint32_t bid, blen; uint64_t baddr; struct buf_group* group;   /* the selected provided buffer */
     struct credentials* creds;             /* registered personality */
+    void* fx_handle; unsigned fx_count; volatile int32_t fx_fired;   /* abi3b: futex wait armed at submission (process.c) */
+    uint64_t msg[7]; uint32_t msg_cap; bool msg_saved;               /* abi3b: recvmsg's msghdr, read at submission */
+    bool wa_checked, wa_off; uint64_t wa_total;                      /* abi3b: MSG_WAITALL - stream socket? recvmsg total */
+    bool child_wait;                                                 /* abi3b: an armed waitid, retried by pump on child events */
 };
-struct ovf { struct ovf* next; uint64_t user_data; int32_t res; uint32_t flags; uint64_t big[2]; };
+struct ovf { struct ovf* next; uint64_t user_data; int32_t res; uint32_t flags; uint64_t big[2]; bool timeout; };
 struct rbuf { uint64_t addr, len, tag; };
 struct buf_group {
     struct buf_group* next; uint16_t bgid; bool ring;
@@ -175,6 +180,8 @@ struct iou_ring {
     struct iou_req *ready, *ready_tail; bool issuing;   /* chain members to issue (no recursion) */
     struct iou_req *kick_head, *kick_tail; uint64_t next_timeout;   /* polls to retry; the earliest timeout */
     struct ovf *ovf, *ovf_tail; unsigned novf;
+    struct ovf *dfr, *dfr_tail; unsigned ndfr; uint32_t enter_tid; bool flushing;   /* abi3b: IORING_SETUP_DEFER_TASKRUN completions */
+    unsigned notify_hold; bool notify_owed;   /* abi3b: pollers of this ring told once per batch of CQEs (notify_release) */
     struct open_file** files; uint64_t* file_tags; uint32_t nfiles, alloc_lo, alloc_hi, alloc_hint;
     struct rbuf* bufs; uint32_t nbufs; uint64_t locked;
     struct buf_group* groups;
@@ -182,6 +189,7 @@ struct iou_ring {
     struct credentials** pers; uint32_t npers;
     struct iou_wq* wqs; uint32_t wq_max[2];
     uint64_t reg_allowed[4], op_allowed; uint8_t flags_allowed, flags_required;
+    volatile unsigned fx_counter; unsigned fx_seen;   /* abi3b: futex waits fired by FUTEX_WAKE / completed by pump */
 };
 static struct iou_ring* rings;
 static const struct object_operations ring_operations;
@@ -257,7 +265,33 @@ static void flush_overflow(struct iou_ring* r) {
 }
 static unsigned submitting;   /* > 0 while io_uring_enter submits inline (IORING_REGISTER_EVENTFD_ASYNC) */
 static unsigned uring_wake;   /* > 0 while a CQE's own notifications run (Linux EPOLL_URING_WAKE) */
+/* abi3b: a CQE tells the ring's pollers (poll/epoll/other rings, and polls on the ring's own fd) - once per batch while
+ * a pump, a flush or a cancellation runs (Linux wakes the poll queue once per flush). Each notification walks every
+ * hook on the ring: per CQE, n polls on the ring's own fd completing cost n^2 (liburing poll.t test_self_poll: 65536,
+ * a 20 s soft lockup). notify_release: true if it told them. */
+static void notify_pollers(struct iou_ring* r) {
+    if (r->notify_hold) { r->notify_owed = true; return; }
+    uring_wake++; event_source_changed(r, 1); uring_wake--;
+}
+static bool notify_release(struct iou_ring* r) {
+    if (--r->notify_hold || !r->notify_owed) return false;
+    r->notify_owed = false; uring_wake++; event_source_changed(r, 1); uring_wake--; return true;
+}
 static void post(struct iou_ring* r, uint64_t user_data, int32_t res, uint32_t flags, bool timeout) {
+    if ((r->setup & SETUP_DEFER_TASKRUN) && r->enter_tid != task_tid() && !r->dead) {
+        /* abi3b: Linux DEFER_TASKRUN - a completion outside the issuer's io_uring_enter becomes local task work: the CQE
+         * waits for the next io_uring_enter(GETEVENTS) (flush_deferred); waiters, pollers and the eventfd learn of it now */
+        struct ovf* o = kalloc(sizeof(*o));
+        if (o) {
+            o->user_data = user_data; o->res = res; o->flags = flags; o->timeout = timeout; o->next = NULL;
+            if (r->dfr_tail) r->dfr_tail->next = o; else r->dfr = o;
+            r->dfr_tail = o; r->ndfr++;
+            if (r->setup & SETUP_TASKRUN_FLAG) sq_flag(r, SQ_TASKRUN, true);
+            task_wake_channel(r); notify_pollers(r);
+            if (r->evfd && !(ld(r, R_CQ_FLAGS) & 1)) { struct event_counter* c = fd_counter(r->evfd); if (c) { uring_wake++; counter_signal(c); uring_wake--; } }
+            return;
+        }   /* (no memory: posted at once) */
+    }
     if (r->ovf) flush_overflow(r);
     if (r->ovf || !cq_write(r, user_data, res, flags, NULL)) {
         unsigned cap = r->cq_entries * 4 > OVERFLOW_MAX ? r->cq_entries * 4 : OVERFLOW_MAX;   /* bounded kernel memory per ring */
@@ -270,16 +304,30 @@ static void post(struct iou_ring* r, uint64_t user_data, int32_t res, uint32_t f
         }
     }
     if (!timeout) r->cq_events++;
-    task_wake_channel(r); uring_wake++; event_source_changed(r, 1); uring_wake--;
-    if (r->evfd && !(ld(r, R_CQ_FLAGS) & 1) && (!r->evfd_async || !submitting)) {
+    task_wake_channel(r); notify_pollers(r);
+    if (r->evfd && !r->flushing && !(ld(r, R_CQ_FLAGS) & 1) && (!r->evfd_async || !submitting)) {
         struct event_counter* c = fd_counter(r->evfd); if (c) { uring_wake++; counter_signal(c); uring_wake--; }
     }
+}
+/* abi3b: the deferred completions of a DEFER_TASKRUN ring into the CQ, in order (the issuer's io_uring_enter(GETEVENTS)) */
+static void flush_deferred(struct iou_ring* r) {
+    if (!r->dfr) return;
+    uint32_t saved = r->enter_tid; r->enter_tid = task_tid(); r->flushing = true; r->notify_hold++;
+    while (r->dfr) {
+        struct ovf* o = r->dfr; r->dfr = o->next; if (!r->dfr) r->dfr_tail = NULL;
+        r->ndfr--; post(r, o->user_data, o->res, o->flags, o->timeout); kfree(o, sizeof(*o));
+    }
+    notify_release(r); r->flushing = false; r->enter_tid = saved;
+    if (r->setup & SETUP_TASKRUN_FLAG) sq_flag(r, SQ_TASKRUN, false);
 }
 
 /* ---- requests ---- */
 static void ring_get(struct iou_ring* r) { r->refs++; }
 static void kick(struct iou_req* q) {
     struct iou_ring* r = q->ring;
+    /* abi3b: a DEFER_TASKRUN ring's request woke up: task work pending for its issuer (Linux sets IORING_SQ_TASKRUN at
+     * the wake-up; liburing defer-taskrun.t test_flag); pump clears it once nothing waits */
+    if ((r->setup & SETUP_DEFER_TASKRUN) && (r->setup & SETUP_TASKRUN_FLAG)) sq_flag(r, SQ_TASKRUN, true);
     if (!q->kicked) {
         q->kicked = true; q->knext = NULL; q->kprev = r->kick_tail;
         if (r->kick_tail) r->kick_tail->knext = q; else r->kick_head = q;
@@ -322,12 +370,18 @@ static void hook_notify(struct poll_hook* h) {
 static void timeout_armed(struct iou_ring* r, uint64_t deadline) { if (deadline && deadline < r->next_timeout) r->next_timeout = deadline; }
 static void ring_put(struct iou_ring* r);
 static void req_unlink_wq(struct iou_req* q);
+void task_futex_async_disarm(void* handle, unsigned count);   /* process.c (abi3b) */
+int task_futex_async_arm(unsigned count, const uint64_t* address, const uint32_t* value, const bool* private_word, uint32_t mask,
+                         void* channel, volatile unsigned* counter, volatile int32_t* fired, void** handle);
 static void req_free(struct iou_req* q) {
     struct iou_ring* r = q->ring;
+    if (q->fx_handle) { task_futex_async_disarm(q->fx_handle, q->fx_count); q->fx_handle = NULL; }   /* abi3b */
     if (q->hook.linked) event_hook_remove(&q->hook);
     unkick(q);
-    if (q->file) fd_unpin(q->file);
-    if (q->file2) fd_unpin(q->file2);
+    /* abi3b: the files are unpinned after the request left the ring: a poll on the ring's own fd can hold the ring's last
+     * reference, and its release (ring_release cancelling every request) found this one half freed and unpinned it again
+     * - "descriptor pin underflow" at exit after liburing poll.t test_self_poll */
+    struct open_file *file = q->file, *file2 = q->file2;
     if (q->creds) credentials_destroy(q->creds);
     if (q->state == RQ_TIMEOUT && q->target) r->timeouts_by_count--;
     if (q->lt) { q->lt->lt_target = NULL; q->lt = NULL; }
@@ -336,7 +390,10 @@ static void req_free(struct iou_req* q) {
     if (q->next) q->next->prev = q->prev;
     if (q->issued) r->inflight--;
     r->live--; r->gen++;
-    kfree(q, sizeof(*q)); ring_put(r);
+    kfree(q, sizeof(*q));
+    if (file) fd_unpin(file);
+    if (file2) fd_unpin(file2);
+    ring_put(r);
 }
 static void issue(struct iou_req* q);
 static void drain_check(struct iou_ring* r);
@@ -653,12 +710,15 @@ static uint64_t deadline_for(uint64_t value, uint32_t flags) {
 static void timeout_fire(struct iou_req* q) {
     if (q->op == OP_LINK_TIMEOUT) {   /* cancel the request it guards, then report -ETIME */
         struct iou_req* t = q->lt_target; q->lt_target = NULL;
+        /* abi3b: Linux io_req_task_link_timeout reports io_try_cancel's result when it is not 0 - the waitid and futex
+         * cancel paths return how many they cancelled (1): liburing waitid.t test_noexit */
+        int32_t res = t && (t->op == OP_WAITID || t->op == OP_FUTEX_WAIT || t->op == OP_FUTEX_WAITV) ? 1 : -62;
         if (t) {
             t->lt = NULL;
             if (t->state == RQ_RUNNING) { t->cancelled = true; if (t->worker) task_io_worker_zap(t->worker); }
             else { poll_disarm(t); req_unlink_wq(t); complete(t, -125, 0, true); }
         }
-        complete(q, -62, 0, false); return;   /* (not a failure: CQE_SKIP_SUCCESS hides it, io_req_task_link_timeout) */
+        complete(q, res, 0, false); return;   /* (not a failure: CQE_SKIP_SUCCESS hides it, io_req_task_link_timeout) */
     }
     if (q->multishot && (!q->repeats || --q->repeats)) {
         post_more(q, -62, 0); q->deadline = deadline_for(q->interval, q->tflags & ~T_ABS); timeout_armed(q->ring, q->deadline); return;
@@ -725,6 +785,7 @@ static uint64_t next_deadline(struct iou_ring* r, uint32_t pid, bool* any) {
 
 /* ---- execution ---- */
 static bool stream(struct open_file* f) { return f && fd_pollable(f); }
+static int64_t recvmsg_staged(struct iou_req* q, uint64_t addr, uint32_t len);   /* abi3b */
 static int64_t do_call(struct iou_req* q, bool nowait, uint64_t addr, uint32_t len) {
     struct sqe* s = &q->sqe; struct iou_ring* r = q->ring; bool pos = !stream(q->file) && s->off != ~0ULL;
     bool write = q->op == OP_WRITE || q->op == OP_WRITE_FIXED || q->op == OP_WRITEV;
@@ -747,7 +808,7 @@ static int64_t do_call(struct iou_req* q, bool nowait, uint64_t addr, uint32_t l
     case OP_FSYNC: return sys(s->op_flags & 1 ? 75 : 74, FX, 0, 0, 0, 0, 0);
     case OP_SYNC_FILE_RANGE: return sys(277, FX, s->off, s->len, s->op_flags, 0, 0);
     case OP_SENDMSG: case OP_SENDMSG_ZC: return sys(46, FX, s->addr, s->op_flags & ~0x4000000ULL, 0, 0, 0);
-    case OP_RECVMSG: return sys(47, FX, s->addr, s->op_flags, 0, 0, 0);
+    case OP_RECVMSG: return q->msg_saved ? recvmsg_staged(q, addr, len) : sys(47, FX, s->addr, s->op_flags, 0, 0, 0);   /* abi3b */
     case OP_ACCEPT: return install_direct(r, sys(288, FX, s->addr, s->off, s->op_flags, 0, 0), s->file_index);
     case OP_CONNECT: {
         int64_t res = sys(42, FX, s->addr, s->off, 0, 0, 0);
@@ -809,6 +870,53 @@ static int64_t do_call(struct iou_req* q, bool nowait, uint64_t addr, uint32_t l
     }
     return -22;
 }
+/* abi3b: MSG_WAITALL gathers only on SOCK_STREAM / SOCK_SEQPACKET (Linux io_net_retry; a datagram is one message:
+ * liburing recv-msgall), and recvmsg gathers too (recv-msgall-stream): its total from the saved msghdr. */
+static void wa_setup(struct iou_req* q) {
+    q->wa_checked = true;
+    uint64_t scratch = native_scratch_map(4096); if ((int64_t)scratch < 0) return;
+    uint32_t size = 4, type = 0;
+    int64_t e = copy_to_user((void*)(scratch + 8), &size, 4) ? -14 : sys(55, FX, 1, 3 /* SO_TYPE */, scratch, scratch + 8, 0);
+    if (!e) copy_from_user(&type, (const void*)scratch, 4);
+    native_scratch_unmap(scratch, 4096);
+    q->wa_off = !e && type != 1 && type != 5;
+    if (q->op == OP_RECVMSG) {
+        if (!q->msg_saved || q->sel) { q->wa_off = true; return; }
+        for (uint64_t i = 0; i < q->msg[3]; i++) { uint64_t v[2]; if (copy_from_user(v, (const void*)(q->msg[2] + i * 16), 16)) { q->wa_off = true; return; } q->wa_total += v[1]; }
+    }
+}
+/* abi3b: recvmsg through the msghdr saved at submission, staged in scratch user memory: the provided buffer as its one
+ * iovec (IOSQE_BUFFER_SELECT), or the iovecs past what MSG_WAITALL already received; msg_namelen, msg_controllen and
+ * msg_flags then go back to the caller's msghdr, as Linux's __sys_recvmsg_sock writes them. */
+static int64_t recvmsg_staged(struct iou_req* q, uint64_t addr, uint32_t len) {
+    if (!q->sel && !q->done) {   /* the caller's msghdr is still what it was at submission: use it directly (no staging) */
+        uint64_t now[7]; if (!copy_from_user(now, (const void*)q->sqe.addr, 56) && !memcmp(now, q->msg, 56)) return sys(47, FX, q->sqe.addr, q->sqe.op_flags, 0, 0, 0);
+    }
+    uint64_t count = q->sel ? 1 : q->msg[3], bytes = (64 + count * 16 + 4095) & ~4095ULL;
+    uint64_t scratch = native_scratch_map(bytes); if ((int64_t)scratch < 0) return (int64_t)scratch;
+    uint64_t m[7]; memcpy(m, q->msg, sizeof(m)); m[2] = scratch + 64; int64_t res = 0;
+    if (q->sel) { uint64_t v[2] = {addr, len}; m[3] = 1; if (copy_to_user((void*)m[2], v, 16)) res = -14; }
+    else {
+        uint64_t skip = q->done, n = 0;
+        for (uint64_t i = 0; i < count && !res; i++) {
+            uint64_t v[2]; if (copy_from_user(v, (const void*)(q->msg[2] + i * 16), 16)) { res = -14; break; }
+            if (skip >= v[1]) { skip -= v[1]; continue; }
+            v[0] += skip; v[1] -= skip; skip = 0;
+            if (copy_to_user((void*)(m[2] + n++ * 16), v, 16)) res = -14;
+        }
+        m[3] = n;
+        if (q->done) { m[0] = 0; m[1] = 0; m[4] = 0; m[5] = 0; }   /* a MSG_WAITALL continuation: only more data */
+    }
+    if (!res) res = copy_to_user((void*)scratch, m, 56) ? -14 : sys(47, FX, scratch, q->sqe.op_flags, 0, 0, 0);
+    if (res >= 0 && !q->done) {
+        uint64_t out[7];
+        if (!copy_from_user(out, (const void*)scratch, 56)) {   /* (best effort: the caller's msghdr may be gone, as Linux's put_user) */
+            uint32_t namelen = (uint32_t)out[1], flags = (uint32_t)out[6];
+            copy_to_user((void*)(q->sqe.addr + 8), &namelen, 4); copy_to_user((void*)(q->sqe.addr + 40), &out[5], 8); copy_to_user((void*)(q->sqe.addr + 48), &flags, 4);
+        }
+    }
+    native_scratch_unmap(scratch, bytes); return res;
+}
 /* Run the request's call once: nowait = O_NONBLOCK for a pollable file (a -EAGAIN then arms a poll). */
 static int64_t run(struct iou_req* q, bool nowait) {
     uint64_t addr = q->sqe.addr; uint32_t len = q->sqe.len;
@@ -817,6 +925,7 @@ static int64_t run(struct iou_req* q, bool nowait) {
             uint64_t v[2]; if (q->sqe.len != 1 || copy_from_user(v, (const void*)q->sqe.addr, 16)) return q->sqe.len != 1 ? -22 : -14;
             len = (uint32_t)(v[1] > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : v[1]);
         }
+        if (q->op == OP_RECVMSG) len = q->msg_cap;   /* abi3b */
         int e = buf_select(q, &addr, &len); if (e) return e;
     }
     if ((q->op == OP_RECV || q->op == OP_SEND) && q->done) { addr += q->done; len -= (uint32_t)q->done; }
@@ -825,6 +934,7 @@ static int64_t run(struct iou_req* q, bool nowait) {
     int slot = override_set(q->file, q->file2);
     struct credentials* previous = NULL;
     if (q->creds) { int error; struct credentials* c = credentials_clone(q->creds, false, &error); if (c) previous = task_credentials_exchange(c); }
+    if (slot >= 0 && (q->sqe.op_flags & 0x100) && !q->wa_checked && (q->op == OP_RECV || q->op == OP_SEND || q->op == OP_RECVMSG)) wa_setup(q);   /* abi3b */
     int64_t res = slot < 0 ? -23 : do_call(q, nowait, addr, len);
     if (previous) credentials_destroy(task_credentials_exchange(previous));
     override_clear(slot);
@@ -842,7 +952,10 @@ static bool short_transfer(struct iou_req* q, int64_t res) {
     }
     return (uint64_t)res < want;
 }
-static bool waitall(struct iou_req* q) { return (q->op == OP_RECV || q->op == OP_SEND) && (q->sqe.op_flags & 0x100); }
+static bool waitall(struct iou_req* q) {   /* abi3b: + recvmsg, and stream sockets only (wa_setup) */
+    return (q->op == OP_RECV || q->op == OP_SEND || (q->op == OP_RECVMSG && q->msg_saved && !q->sel)) && (q->sqe.op_flags & 0x100) && !q->wa_off;
+}
+static uint64_t wa_len(struct iou_req* q) { return q->op == OP_RECVMSG ? q->wa_total : q->sqe.len; }
 /* The outcome of one attempt: complete, post a multishot CQE and continue, or wait (poll). Returns true while the
  * request still exists. */
 static bool settle(struct iou_req* q, int64_t res, bool nowait) {
@@ -862,12 +975,12 @@ static bool settle(struct iou_req* q, int64_t res, bool nowait) {
         if (task_pid() == q->pid) need_poller(q->ring);
         return true;
     }
-    if (waitall(q) && res > 0 && q->done + (uint64_t)res < q->sqe.len && !q->multishot) {
+    if (waitall(q) && res > 0 && q->done + (uint64_t)res < wa_len(q) && !q->multishot) {
         q->done += (uint64_t)res; poll_arm(q, direction); if (task_pid() == q->pid) need_poller(q->ring); return true;
     }
     if (waitall(q) && res >= 0) res += (int64_t)q->done;
     else if (waitall(q) && q->done) res = (int64_t)q->done;
-    bool failed = short_transfer(q, res) || (waitall(q) && (uint64_t)res < q->sqe.len);
+    bool failed = short_transfer(q, res) || (waitall(q) && (uint64_t)res < wa_len(q));
     if (q->op == OP_SEND_ZC || q->op == OP_SENDMSG_ZC) {   /* copied, so the buffer is free at once: the notification follows */
         struct iou_ring* r = q->ring; uint64_t ud = q->sqe.user_data;
         complete(q, (int32_t)res, CQE_F_MORE, failed); post(r, ud, 0, CQE_F_NOTIF, false); return false;
@@ -902,6 +1015,64 @@ static int inline_op(struct iou_req* q, int64_t* res) {
     }
     return 0;
 }
+/* abi3b: FUTEX_WAIT / FUTEX_WAITV are armed at issue (Linux io_futex_wait): the words checked and the waiter queued
+ * under one sched_lock (process.c task_futex_async_arm), so a FUTEX_WAKE submitted right after finds it (liburing
+ * futex.t test_order; they ran on io-wq workers and could queue after the wake). FUTEX_WAKE marks it fired and wakes
+ * the ring; pump completes it (0, or the index of the woken word). A mismatch: -EAGAIN at once. */
+static void need_poller(struct iou_ring* r);
+static void futex_arm(struct iou_req* q) {
+    struct sqe* s = &q->sqe; unsigned count = q->op == OP_FUTEX_WAIT ? 1 : s->len;
+    uint64_t* address = kalloc(count * (sizeof(uint64_t) + sizeof(uint32_t) + sizeof(bool)));
+    if (!address) { complete(q, -12, 0, true); return; }
+    uint32_t* value = (uint32_t*)(address + count); bool* private_word = (bool*)(value + count);
+    int e = 0;
+    if (q->op == OP_FUTEX_WAIT) { address[0] = s->addr; value[0] = (uint32_t)s->off; private_word[0] = ((uint32_t)s->fd & 128) != 0; }
+    else for (unsigned i = 0; i < count && !e; i++) {
+        struct { uint64_t val, uaddr; uint32_t flags, reserved; } w;
+        if (copy_from_user(&w, (const void*)(s->addr + i * 24ULL), 24)) e = -14;
+        else { address[i] = w.uaddr; value[i] = (uint32_t)w.val; private_word[i] = (w.flags & 128) != 0; }
+    }
+    if (!e) e = task_futex_async_arm(count, address, value, private_word, q->op == OP_FUTEX_WAIT ? (uint32_t)s->addr3 : 0xFFFFFFFFU,
+                                     q->ring, &q->ring->fx_counter, &q->fx_fired, &q->fx_handle);
+    kfree(address, count * (sizeof(uint64_t) + sizeof(uint32_t) + sizeof(bool)));
+    if (e) { complete(q, e, 0, true); return; }
+    q->fx_count = count; q->state = RQ_POLL; need_poller(q->ring);
+}
+/* abi3b: IORING_OP_WAITID armed, as Linux io_waitid (a wait-queue entry, no io-wq worker): tried with WNOHANG at issue
+ * and by every pump of the submitting process (a child's exit wakes all its tasks: the poller, an io_uring_enter); a
+ * cancel or link timeout then ends it at once with -ECANCELED (on a worker, the interrupted waitid only gave up once the
+ * child was reaped elsewhere: liburing waitid.t test_noexit). Without an infop (nothing tells a found child from none)
+ * it still blocks a worker. true: completed. */
+static bool waitid_try(struct iou_req* q) {
+    struct sqe* s = &q->sqe; uint32_t zero = 0;
+    if (copy_to_user((void*)(s->off + 16), &zero, 4)) { complete(q, -14, 0, true); return true; }   /* si_pid */
+    int64_t res = sys(247, s->len, (uint64_t)(int64_t)s->fd, s->off, s->file_index | 1 /* WNOHANG */, 0, 0);
+    uint32_t found = 0; if (res >= 0 && copy_from_user(&found, (const void*)(s->off + 16), 4)) res = -14;
+    if (res < 0 || found || (s->file_index & 1)) { complete(q, (int32_t)res, 0, res < 0); return true; }
+    return false;
+}
+static void waitid_retries(struct iou_ring* r) {
+    uint32_t pid = task_pid();
+    for (bool again = true; again;) {
+        again = false;
+        for (struct iou_req* q = r->reqs; q; q = q->next)
+            if (q->child_wait && q->state == RQ_POLL && q->pid == pid) { q->state = RQ_ISSUING; if (waitid_try(q)) { again = true; break; } q->state = RQ_POLL; }
+    }
+}
+static void futex_completions(struct iou_ring* r) {   /* pump: the futex waits FUTEX_WAKE fired */
+    unsigned seen = __atomic_load_n(&r->fx_counter, __ATOMIC_ACQUIRE);
+    if (seen == r->fx_seen) return;
+    r->fx_seen = seen;
+    for (bool again = true; again;) {
+        again = false;
+        for (struct iou_req* q = r->reqs; q; q = q->next)
+            if (q->fx_handle && q->state == RQ_POLL && q->fx_fired >= 0) {
+                int32_t res = q->op == OP_FUTEX_WAIT ? 0 : q->fx_fired;
+                task_futex_async_disarm(q->fx_handle, q->fx_count); q->fx_handle = NULL;
+                complete(q, res, 0, false); again = true; break;   /* (the list changed) */
+            }
+    }
+}
 /* Run a request in its submitter's process: ring-only ops, polls and timeouts, else the call (inline, or an io-wq
  * worker for the blocking class / IOSQE_ASYNC). */
 static void execute(struct iou_req* q) {
@@ -910,7 +1081,11 @@ static void execute(struct iou_req* q) {
     if (q->op == OP_POLL_ADD) {
         uint32_t ready = fd_ready(q->file) & poll_mask(q);
         if (ready && !q->multishot) { complete(q, (int32_t)ready, 0, false); return; }
-        if (ready && !mshot_post(q, (int32_t)ready, 0)) return;
+        if (ready && (r->setup & SETUP_DEFER_TASKRUN)) {   /* abi3b: Linux runs a multishot poll found ready at arm as task
+            work (__io_poll_execute): a DEFER_TASKRUN ring sees its CQE at the next GETEVENTS (liburing poll.t test_missing_events) */
+            uint32_t saved = r->enter_tid; r->enter_tid = 0; bool alive = mshot_post(q, (int32_t)ready, 0); r->enter_tid = saved;
+            if (!alive) return;
+        } else if (ready && !mshot_post(q, (int32_t)ready, 0)) return;
         poll_hook_arm(q, q->events); if (!ready && (fd_ready(q->file) & poll_mask(q))) kick(q);
         need_poller(r); return;
     }
@@ -922,6 +1097,11 @@ static void execute(struct iou_req* q) {
         need_poller(r); return;
     }
     if (q->op == OP_LINK_TIMEOUT) { complete(q, -22, 0, true); return; }   /* (not after a linked request) */
+    if (q->op == OP_FUTEX_WAIT || q->op == OP_FUTEX_WAITV) { futex_arm(q); return; }   /* abi3b: queued now, as Linux io_futex_wait */
+    if (q->op == OP_WAITID && q->sqe.off) {   /* abi3b: armed, not on a worker */
+        q->state = RQ_ISSUING; if (waitid_try(q)) return;
+        q->child_wait = true; q->state = RQ_POLL; need_poller(r); return;
+    }
     if ((q->sflags & SQE_ASYNC) || (op_info[q->op] & F_BLOCK)) { queue_async(q); return; }
     bool poll_first = (op_info[q->op] & (F_IN | F_OUT)) && stream(q->file) &&
                       (q->op == OP_RECV || q->op == OP_SEND || q->op == OP_RECVMSG || q->op == OP_SENDMSG || q->op == OP_ACCEPT) &&
@@ -973,7 +1153,14 @@ static int prep_check(struct iou_req* q) {
             if (!(q->sflags & SQE_BUFFER_SELECT) || q->op != OP_RECV || (s->op_flags & 0x100)) return -22;
             q->multishot = true;
         }
-        if (q->op == OP_RECVMSG && (q->sflags & SQE_BUFFER_SELECT)) return -22;   /* (provided buffers with recvmsg: not supported) */
+        if (q->op == OP_RECVMSG) {   /* abi3b: the msghdr is read now (Linux io_recvmsg_prep copies it: the caller's may be gone) */
+            if (copy_from_user(q->msg, (const void*)s->addr, 56)) return -14;
+            q->msg_saved = true;
+            if (q->sflags & SQE_BUFFER_SELECT) {   /* one iovec at most: its length caps the provided buffer (liburing send_recvmsg) */
+                if (q->msg[3] > 1) return -22;
+                if (q->msg[3] == 1) { uint64_t v[2]; if (copy_from_user(v, (const void*)q->msg[2], 16)) return -14; q->msg_cap = (uint32_t)(v[1] > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : v[1]); }
+            } else if (q->msg[3] > 1024) return -90;   /* UIO_MAXIOV: EMSGSIZE */
+        }
         break;
     case OP_SEND_ZC: case OP_SENDMSG_ZC: if (s->ioprio & ~1u) return -22; break;
     case OP_ACCEPT:
@@ -1127,10 +1314,13 @@ static int64_t cancel_matching(struct iou_ring* r, const struct sqe* s, uint32_t
         }
         if (!hit) break;
         struct iou_req* next = hit->next; uint64_t gen = r->gen;
-        if (cancel_one(hit)) found++; else running = true;
+        /* abi3b: Linux io_try_cancel returns what the waitid / futex cancel paths count (1) - a waitid that runs here on an
+         * io-wq worker is interrupted, which Linux's (armed, not running) one never is (liburing futex.t, waitid.t) */
+        bool counted = hit->op == OP_WAITID || hit->op == OP_FUTEX_WAIT || hit->op == OP_FUTEX_WAITV;
+        if (cancel_one(hit)) found++; else if (counted) found++; else running = true;
         from = r->gen == gen || r->gen == gen + 1 ? next : r->reqs;   /* resume after it unless others went too */
-        if (!(flags & (CANCEL_ALL | CANCEL_ANY))) return running ? -114 : 0;
-        if (flags & CANCEL_ANY && !(flags & CANCEL_ALL)) return running ? -114 : 0;
+        if (!(flags & (CANCEL_ALL | CANCEL_ANY))) return running ? -114 : counted ? 1 : 0;
+        if (flags & CANCEL_ANY && !(flags & CANCEL_ALL)) return running ? -114 : counted ? 1 : 0;
     }
     if (flags & (CANCEL_ALL | CANCEL_ANY)) return found ? found : running ? -114 : -2;
     return running ? -114 : -2;
@@ -1214,11 +1404,16 @@ static void expire_timeouts(struct iou_ring* r, uint64_t now) {
 }
 static void pump(struct iou_ring* r) {
     uint32_t pid = task_pid();
+    futex_completions(r);   /* abi3b */
+    waitid_retries(r);      /* abi3b */
     timeouts_by_count(r);
     uint64_t now = now_ns();
     if (now >= r->next_timeout) expire_timeouts(r, now);
     unsigned budget = 4096;   /* bounded work per call: the rest wakes a worker again */
-    struct iou_req* q = r->kick_head;
+    struct iou_req* q;
+    r->notify_hold++;   /* abi3b: the ring's pollers told once per batch (notify_pollers) */
+again:
+    q = r->kick_head;
     while (q && budget) {
         if ((q->pid && q->pid != pid) || q->state != RQ_POLL) {   /* another process's (its own threads pump it), or no longer waiting */
             struct iou_req* next = q->knext;
@@ -1241,10 +1436,25 @@ static void pump(struct iou_ring* r) {
         }
         q = r->kick_head;   /* completions may have freed anything: from the head again */
     }
+    if (notify_release(r) && r->kick_head && budget) { r->notify_hold++; goto again; }   /* abi3b: what that woke */
     if (q) task_wake_channel(r);
     timeouts_by_count(r);
+    if ((r->setup & SETUP_DEFER_TASKRUN) && (r->setup & SETUP_TASKRUN_FLAG) && !r->dfr && !r->kick_head) sq_flag(r, SQ_TASKRUN, false);   /* abi3b */
 }
 
+/* abi3b: Linux task_work - wake-ups of this process's requests on its other rings (a poll of this ring's fd...) are
+ * run before io_uring_enter returns, not by a poller later (liburing poll.t test_disabled_ring_lazy_polling polls a
+ * DEFER_TASKRUN ring from a second ring and looks at once after io_uring_submit). */
+static void task_work_rings(struct iou_ring* entered) {
+    uint32_t pid = task_pid();
+    for (struct iou_ring* o = rings; o;) {
+        bool mine = false;
+        if (o != entered && !o->dead && o->kick_head) for (struct iou_req* q = o->kick_head; q && !mine; q = q->knext) mine = q->pid == pid;
+        if (!mine) { o = o->next_ring; continue; }
+        ring_get(o); pump(o);
+        struct iou_ring* next = o->next_ring; ring_put(o); o = next;
+    }
+}
 /* ---- workers ---- */
 static void worker_main(void* argument) {
     struct iou_wq* w = (void*)((uintptr_t)argument & ~(uintptr_t)1); bool poller = (uintptr_t)argument & 1;
@@ -1287,6 +1497,7 @@ static uint32_t submit(struct iou_ring* r, uint32_t want, int* error);
 
 /* ---- ring lifetime ---- */
 static void ring_cancel_all(struct iou_ring* r, uint32_t pid) {
+    r->notify_hold++;   /* abi3b: one notification for all the -ECANCELED CQEs */
     for (bool again = true; again;) {
         again = false;
         for (struct iou_req* q = r->reqs; q;) {
@@ -1298,10 +1509,12 @@ static void ring_cancel_all(struct iou_ring* r, uint32_t pid) {
             q = next;
         }
     }
+    notify_release(r);
 }
 static void ring_put(struct iou_ring* r) {
     if (--r->refs) return;
     while (r->ovf) { struct ovf* o = r->ovf; r->ovf = o->next; kfree(o, sizeof(*o)); }
+    while (r->dfr) { struct ovf* o = r->dfr; r->dfr = o->next; kfree(o, sizeof(*o)); }   /* abi3b */
     if (r->files) files_free(r);
     bufs_free(r);
     while (r->groups) { struct buf_group* g = r->groups; r->groups = g->next; group_free(g); }
@@ -1326,7 +1539,7 @@ static void ring_release(void* object) {
 }
 static uint32_t ring_ready(void* object) {
     struct iou_ring* r = object; uint32_t ready = 0;
-    if (r->cq_tail != ld(r, R_CQ_HEAD) || r->ovf) ready |= 1;
+    if (r->cq_tail != ld(r, R_CQ_HEAD) || r->ovf || r->dfr) ready |= 1;   /* abi3b: deferred work counts (Linux io_has_work) */
     if (ld(r, R_SQ_TAIL) - r->sq_head < r->sq_entries) ready |= 4;
     return ready;
 }
@@ -1521,6 +1734,7 @@ static int64_t enter_call(struct registers* a) {
     if (r->disabled) return -77;
     if (r->issuer && r->issuer != task_tid() && ((to_submit && !(r->setup & SETUP_SQPOLL)) || ((flags & 1) && (r->setup & SETUP_DEFER_TASKRUN)))) return -17;
     fd_pin(file); ring_get(r);
+    uint32_t outer_enter = r->enter_tid; r->enter_tid = task_tid();   /* abi3b: completions posted inside this call go to the CQ */
     int64_t submitted = 0, result = 0;
     flush_overflow(r);
     if (r->setup & SETUP_SQPOLL) {
@@ -1547,17 +1761,22 @@ static int64_t enter_call(struct registers* a) {
         if (sigmask) { int e = signals_wait_mask(sigmask, sigsize); if (e) { result = e; goto out; } }
         if (min_complete > r->cq_entries) min_complete = r->cq_entries;
         for (;;) {
+            flush_deferred(r);   /* abi3b: DEFER_TASKRUN work runs here */
             flush_overflow(r); pump(r);
             if (r->cq_tail - ld(r, R_CQ_HEAD) >= min_complete) break;
             if (r->dead) break;
             if (deadline && now_ns() >= deadline) { result = -62; break; }
             uint64_t wake = r->next_timeout == ~0ULL ? 0 : r->next_timeout;
             if (!wake || (deadline && deadline < wake)) wake = deadline;
+            r->enter_tid = outer_enter;   /* (asleep: completions defer as usual) */
             int e = task_wait_until(r, wake);
+            r->enter_tid = task_tid();
             if (e == -4) { result = -4; break; }
         }
     }
 out:
+    r->enter_tid = outer_enter;
+    task_work_rings(r);   /* abi3b */
     ring_put(r); fd_unpin(file);
     return submitted ? submitted : result;
 }
@@ -1663,11 +1882,13 @@ static int64_t sync_cancel(struct iou_ring* r, uint64_t address) {
         deadline = now_ns() + (uint64_t)c.ts[0] * NSEC + (uint64_t)c.ts[1];
     }
     struct sqe s; memset(&s, 0, sizeof(s)); s.fd = c.fd; s.len = c.opcode;
+    int64_t outcome = -2;
     for (bool first = true;; first = false) {   /* cancel, then wait until the running ones it interrupted are gone */
         int64_t result = cancel_matching(r, &s, c.flags, c.addr, NULL);
+        if (first) outcome = result;
         bool left = false;
         for (struct iou_req* q = r->reqs; q && !left; q = q->next) left = q->state == RQ_RUNNING && q->cancelled && cancel_match(r, &s, c.flags, c.addr, q);
-        if (result != -114 && !left) return result >= 0 || !first ? 0 : result;
+        if (result != -114 && !left) return outcome >= 0 ? outcome : !first ? 0 : outcome;   /* abi3b: the first pass's count (futex/waitid: 1) */
         if (deadline && now_ns() >= deadline) return -62;
         int e = task_wait_until(r, deadline ? deadline : now_ns() + 10000000ULL); if (e == -4) return -4;
     }

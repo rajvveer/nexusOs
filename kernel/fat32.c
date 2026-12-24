@@ -1231,11 +1231,19 @@ static bool f57_parent(const char* path, fat32_file_t* parent, const char** leaf
     int ll = 0; while (last[ll] && last[ll] != '/') ll++;
     *leaflen = ll;
     if (last == path) { f57_root(parent); return true; }
-    char dir[FAT32_PATH_MAX];
     int dl = (int)(last - path - 1);
     if (dl >= FAT32_PATH_MAX) return false;
+#ifdef NEXUS_NATIVE64
+    char* kpath_alloc(void); void kpath_free(char* buffer);   /* abi3b: 4096-byte path buffers off the stack (arch/x86_64/kpath.c) */
+    char* dir = kpath_alloc();
+    memcpy(dir, path, dl); dir[dl] = 0;
+    bool found = fat32_lookup(dir, parent) && parent->is_dir;
+    kpath_free(dir); return found;
+#else
+    char dir[FAT32_PATH_MAX];
     memcpy(dir, path, dl); dir[dl] = 0;
     return fat32_lookup(dir, parent) && parent->is_dir;
+#endif
 }
 
 bool fat32_lookup(const char* path, fat32_file_t* out) {

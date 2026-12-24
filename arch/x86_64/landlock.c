@@ -267,12 +267,12 @@ static int resolve(uint64_t directory, uint64_t address, bool follow, char* path
 static int64_t check(const struct domain* d, const char* path, uint64_t access) { return allowed(d, path, access, 0) ? 0 : -13; }
 static int64_t check_open(const struct domain* d, uint64_t directory, uint64_t address, uint64_t flags) {
     if (flags & 0x200000) return 0;   /* O_PATH */
-    char path[FAT32_PATH_MAX]; bool exists; uint32_t mode;
+    KPATH(path); bool exists; uint32_t mode;
     if (resolve(directory, address, !(flags & 0x20000) && !((flags & 0xC0) == 0xC0), path, &exists, &mode)) return 0;
     if (exists && (flags & 0xC0) == 0xC0) return 0;   /* O_CREAT|O_EXCL: EEXIST from the handler */
     if (!exists) {
         if (!(flags & 0x40)) return 0;   /* ENOENT from the handler */
-        char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+        KPATH(parent); parent_of(path, parent);
         if (!allowed(d, parent, FS_MAKE_REG, 0)) return -13;
         return check(d, path, ((flags & 3) != 1 ? FS_READ_FILE : 0) | ((flags & 3) ? FS_WRITE_FILE : 0));
     }
@@ -284,7 +284,7 @@ static int64_t check_open(const struct domain* d, uint64_t directory, uint64_t a
 /* rename/link (Linux current_check_refer_path); exchange: RENAME_EXCHANGE */
 static int64_t check_refer(const struct domain* d, uint64_t old_dir, uint64_t old_address, uint64_t new_dir, uint64_t new_address,
                            bool follow_old, bool removable, bool exchange) {
-    char old_path[FAT32_PATH_MAX], new_path[FAT32_PATH_MAX], old_parent[FAT32_PATH_MAX], new_parent[FAT32_PATH_MAX];
+    KPATH(old_path); KPATH(new_path); KPATH(old_parent); KPATH(new_parent);
     bool old_exists, new_exists; uint32_t old_mode, new_mode;
     if (resolve(old_dir, old_address, follow_old, old_path, &old_exists, &old_mode) || !old_exists) return 0;
     if (resolve(new_dir, new_address, false, new_path, &new_exists, &new_mode)) return 0;
@@ -306,12 +306,12 @@ static int64_t check_refer(const struct domain* d, uint64_t old_dir, uint64_t ol
     return denied ? -13 : exdev ? -18 : 0;
 }
 static int64_t check_parent(const struct domain* d, uint64_t directory, uint64_t address, uint64_t access) {
-    char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; bool exists; uint32_t mode;
+    KPATH(path); KPATH(parent); bool exists; uint32_t mode;
     if (resolve(directory, address, false, path, &exists, &mode)) return 0;
     parent_of(path, parent); return check(d, parent, access);
 }
 static int64_t check_remove(const struct domain* d, uint64_t directory, uint64_t address, bool directory_only) {
-    char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; bool exists; uint32_t mode;
+    KPATH(path); KPATH(parent); bool exists; uint32_t mode;
     if (resolve(directory, address, false, path, &exists, &mode) || !exists) return 0;
     parent_of(path, parent); return check(d, parent, directory_only ? FS_REMOVE_DIR : remove_right(mode));
 }
@@ -327,7 +327,7 @@ static int64_t check_net(const struct domain* d, uint64_t fd, uint64_t address, 
         char name[110]; uint64_t n = length - 2 < sizeof(name) - 1 ? length - 2 : sizeof(name) - 1;
         if (!accessible(address + 2, n, false)) return 0;
         copy_from_user(name, (const void*)(address + 2), n); name[n] = 0;
-        char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; strcpy(path, name); struct open_file* bound = NULL;
+        KPATH(path); KPATH(parent); strcpy(path, name); struct open_file* bound = NULL;
         if (kernel_path_at((uint64_t)-100, path, false, &bound) || bound) return 0;
         parent_of(path, parent); return check(d, parent, FS_MAKE_SOCK);
     }
@@ -366,7 +366,7 @@ int64_t landlock_check(struct registers* r) {
         how = uget64(r->rdx); return check_open(d, r->rdi, r->rsi, how);
     }
     case 59: case 322: {
-        char path[FAT32_PATH_MAX]; bool exists; uint32_t mode;
+        KPATH(path); bool exists; uint32_t mode;
         uint64_t directory = r->rax == 59 ? (uint64_t)-100 : r->rdi, address = r->rax == 59 ? r->rdi : r->rsi;
         if (r->rax == 322 && (r->r8 & 0x1000)) {   /* AT_EMPTY_PATH */
             char first = 1; if (accessible(address, 1, false)) first = (char)uget8(address);
@@ -390,7 +390,7 @@ int64_t landlock_check(struct registers* r) {
     case 86: return check_refer(d, (uint64_t)-100, r->rdi, (uint64_t)-100, r->rsi, false, false, false);
     case 265: return check_refer(d, r->rdi, r->rsi, r->rdx, r->r10, (r->r8 & 0x400) != 0, false, false);
     case 76: {
-        char path[FAT32_PATH_MAX]; bool exists; uint32_t mode;
+        KPATH(path); bool exists; uint32_t mode;
         if (resolve((uint64_t)-100, r->rdi, true, path, &exists, &mode) || !exists) return 0;
         return check(d, path, FS_TRUNCATE);
     }

@@ -50,7 +50,7 @@
 
 struct mount;
 struct mount_statfs { uint64_t type, block_size, blocks, free, available, files, free_files, name_max; uint32_t fsid[2]; };
-struct mount_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; uint64_t size; };   /* EXT4_ATTR_* + SIZE */
+struct mount_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; uint64_t size; uint32_t iflags; };   /* EXT4_ATTR_* + SIZE (abi3b: + FLAGS) */
 #define MOUNT_ATTR_SIZE 64u
 struct mount_ops {
     const char* name;

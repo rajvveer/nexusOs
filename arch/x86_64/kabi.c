@@ -84,7 +84,7 @@ static int64_t quotactl_call(uint32_t cmd, uint64_t special, uint32_t id, uint64
     uint32_t type = cmd & 0xFF, command = cmd >> 8;
     if (type >= 3) return -22;
     if (!special) return command == Q_SYNC ? 0 : -19;   /* Q_SYNC of every filesystem; anything else needs a device */
-    char path[FAT32_PATH_MAX]; struct open_file* bound = NULL;
+    KPATH(path); struct open_file* bound = NULL;
     int error = native_path_resolve((uint64_t)-100, special, true, path, &bound); if (error) return error;
     struct linux_stat stat; error = native_path_stat(path, bound, true, &stat); if (error) return error;
     if ((stat.mode & 0170000) != 0060000) return -15;   /* ENOTBLK */
@@ -196,7 +196,8 @@ static int64_t get_mempolicy_call(uint64_t policy_address, uint64_t mask, uint64
 int task_ioprio(uint32_t tid, int set, uint16_t* value, int* nice, uint32_t* uid);
 uint32_t task_next_thread(uint32_t after);
 uint32_t task_thread_group(uint32_t tid);
-static uint16_t effective_ioprio(uint16_t value, int nice) { return value >> 13 ? value : (uint16_t)(2 << 13 | (unsigned)(nice + 20) / 5); }
+#define IOPRIO_SET_NONE 0x8000   /* abi3b: an explicitly set IOPRIO_CLASS_NONE (class 4 is never stored otherwise) reads back as NONE (LTP ioprio_set02) */
+static uint16_t effective_ioprio(uint16_t value, int nice) { return value == IOPRIO_SET_NONE ? 0 : value >> 13 ? value : (uint16_t)(2 << 13 | (unsigned)(nice + 20) / 5); }
 static int64_t ioprio_call(bool set, int32_t which, int32_t who, uint32_t value) {
     if (which < 1 || which > 3) return -22;   /* IOPRIO_WHO_PROCESS, _PGRP, _USER */
     if (set) {
@@ -219,7 +220,7 @@ static int64_t ioprio_call(bool set, int32_t which, int32_t who, uint32_t value)
         any = true;
         if (set) {
             if (uid != my_uid && uid != my_euid && !credentials_capable(c, NULL, 23)) { denied = true; continue; }
-            uint16_t v = (uint16_t)value;
+            uint16_t v = value >> 13 ? (uint16_t)value : IOPRIO_SET_NONE;
             if (task_ioprio(tid, 1, &v, NULL, NULL) && which == 1) return -3;   /* kabi3 r3: an unreaped zombie answers ioprio_get, but ioprio_set is ESRCH (Linux set_task_ioprio: PF_EXITING) */
         } else {   /* PGRP/USER: the best (lowest class, then lowest level) priority, as Linux ioprio_best */
             uint16_t e = effective_ioprio(value_now, nice);
