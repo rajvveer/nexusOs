@@ -32,12 +32,13 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 HERE = ROOT / 'arch/x86_64'
 OUT = HERE / 'out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 CASES = ['usb', 'both', 'hotplug', 'default', 'stay']
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('work', nargs='?', type=Path, default=Path(r'D:\nexustest\native64-usbaudio'))
+parser.add_argument('work', nargs='?', type=Path, default=nexus_paths.runs('native64-usbaudio'))
 parser.add_argument('--tcg', action='store_true'); parser.add_argument('--qmp-port', type=int, default=4750)
 parser.add_argument('--smp', type=int, default=1)
 parser.add_argument('--throttled', action='store_true', help='leave Windows power throttling on for the QEMU process')

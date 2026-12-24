@@ -75,6 +75,7 @@ struct nx_elem_info {
 struct nx_elem_value { struct nx_elem_id id; uint32_t indirect, pad; union { int64_t integer[128]; uint8_t reserved[1024]; } value; uint8_t reserved[128]; };
 struct nx_ctl_tlv { uint32_t numid, length; };
 #define NX_ELEM_IFACE_MIXER 2
+#define NX_ELEM_IFACE_PCM 3   /* per-substream elements (sound.c: per-application volume) */
 #define NX_ELEM_ACCESS_READWRITE 3U
 #define NX_ELEM_ACCESS_TLV_READ 0x10U
 #define NX_TLVT_DB_SCALE 1U

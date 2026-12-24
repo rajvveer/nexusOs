@@ -193,7 +193,7 @@ int main(int argc, char** argv) {
             else if (!strncmp(a, "u:", 2)) { dbus_uint32_t u = (dbus_uint32_t)strtoul(a + 2, NULL, 0); dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &u); }
             else if (!strncmp(a, "s:", 2)) { const char* s = a + 2; dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &s); }
         }
-        DBusMessage* r = dbus_connection_send_with_reply_and_block(bus, m, 15000, &e); dbus_message_unref(m);
+        DBusMessage* r = dbus_connection_send_with_reply_and_block(bus, m, 180000, &e); dbus_message_unref(m);   /* interactive authorization waits for the user */
         if (r) { char label[96]; snprintf(label, sizeof(label), "CALL %s OK", argv[first + 1]); dump_reply(label, r); dbus_message_unref(r); }
         else { out("CALL %s ERROR %s %s", argv[first + 1], e.name ? e.name : "?", e.message ? e.message : ""); dbus_error_free(&e); }
         return 0;

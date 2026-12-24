@@ -12,7 +12,7 @@ KERNEL_VMA equ 0xFFFFFFFF80000000       ; linked at KERNEL_VMA + physical (linke
 bits 32
 section .entry
 global start32
-extern __bss_start, __bss_end, kernel64_main, trap64, __stack_chk_guard
+extern __bss_start, __bss_end, kernel64_main, trap64, __stack_chk_guard, kaslr_info
 global start64, nexus_kernel_header, boot_info_physical
 start32:
     cli
@@ -70,10 +70,23 @@ start32:
     mov eax, PA(boot_kpdpt)
     or eax, 3
     mov [PA(boot_pml4) + 511 * 8], eax
+    mov eax, PA(boot_kpd)               ; KASLR (kaslr.c): the image map is boot_kpd, KERNEL_VMA + slide -> physical 0
+    or eax, 3
+    mov [PA(boot_kpdpt) + 510 * 8], eax
+    mov ebx, [PA(kaslr_info) + 8]       ; the loader's slide (2 MiB multiple below 1 GiB), 0 without KASLR
+    and ebx, 0x3FE00000
+    shr ebx, 18                         ; its page-directory entry's byte offset
+    add ebx, PA(boot_kpd)
+    mov edx, 0x83
+.kpd:
+    mov [ebx], edx
+    add ebx, 8
+    add edx, 0x200000
+    cmp ebx, PA(boot_kpd) + 4096
+    jb .kpd
     mov edi, PA(boot_pdpt)
     mov eax, PA(boot_pd)
     or eax, 3
-    mov [PA(boot_kpdpt) + 510 * 8], eax
     mov ecx, 4
 .pdpt:
     mov [edi], eax
@@ -217,7 +230,7 @@ bits 64
 
 global syscall_entries, gdt64, isr_table, cpu_kstack_top
 global switch_context, resume_user, user_iretq
-global boot_pml4, boot_pdpt, boot_pd, kernel_stack_guard
+global boot_pml4, boot_pdpt, boot_pd, boot_kpd, kernel_stack_guard
 global syscall_stack_top, ist_stack_top, user_result
 global ap_trampoline, ap_trampoline_end, ap_gdtr, ap_cr3, ap_entry, ap_start64, ap_stacks
 extern ap_main
@@ -496,6 +509,7 @@ boot_pml4: resb 4096
 boot_pdpt: resb 4096
 boot_kpdpt: resb 4096
 boot_pd: resb 4 * 4096
+boot_kpd: resb 4096                     ; the kernel image map (KASLR slide), see start32
 kernel_stack_guard: resb 4096
 kernel_stack: resb 64 * 1024
 kernel_stack_top:

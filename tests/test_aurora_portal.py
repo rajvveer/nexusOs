@@ -28,6 +28,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import pkg_vm  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
@@ -35,7 +36,7 @@ ap.add_argument('work', type=Path); ap.add_argument('--base', type=Path, require
 ap.add_argument('--accel', default='auto', choices=('auto', 'whpx', 'tcg')); ap.add_argument('--smp', type=int, default=2)
 ap.add_argument('--qmp-port', type=int, default=4745); ap.add_argument('--hook-port', type=int, default=9145)
 ap.add_argument('--nbd-port', type=int, default=9146)
-ap.add_argument('--apt-cache', type=Path, default=Path(r'D:\nexustest\wave2\ws_desk2_aptcache'))
+ap.add_argument('--apt-cache', type=Path, default=nexus_paths.cache('desk-apt'))
 args = ap.parse_args()
 WORK = args.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)
 results = {'test': 'aurora_portal', 'checks': [], 'passed': False}
@@ -178,7 +179,9 @@ try:
     if wait_event(server, vm, 'ui', 600):
         mark = len(vm.text()); vm.point(960, 540); vm.key('ctrl', True); vm.tap('spc'); vm.key('ctrl', False); time.sleep(1.5); vm.type('system settings'); time.sleep(1); vm.tap('ret')
         win = vm.wait(r'\[64\] AURORA WINDOW app=nexus.settings title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, 120); sx, sy = int(win.group(1)), int(win.group(2)); time.sleep(2)
-        mark = len(vm.text()); vm.click(sx + 100, sy + 29 + 12 + 4 * 34 + 17)   # sidebar row 5: Appearance (title bar 29; rows of 34 px from 12, aurora_settings.c)
+        sidebar = re.findall(r'&settings_(\w+)', re.search(r'pages\[\] = \{(.*?)\};', (ROOT / 'arch/x86_64/aurora_settings.c').read_text(), re.S).group(1))
+        row = sidebar.index('appearance')   # the sidebar order of the tree's aurora_settings.c (merged trees add pages before it)
+        mark = len(vm.text()); vm.click(sx + 100, sy + 29 + 12 + row * 34 + 17)   # sidebar row: Appearance (title bar 29; rows of 34 px from 12, aurora_settings.c)
         grid = vm.wait(r'\[64\] SETTINGS APPEARANCE GRID scheme_x=(\d+) scheme_y=(\d+) scheme_w=(\d+)', mark, 30)
         x0, y0, w = (int(g) for g in grid.groups())
         mark = len(vm.text()); vm.click(sx + 201 + x0 + w * 5 // 6, sy + 29 + y0)   # third segment: Dark (the page starts right of the 200 px sidebar)

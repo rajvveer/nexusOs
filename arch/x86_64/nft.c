@@ -1470,9 +1470,16 @@ static void commit(void) {
     if (!work) return;
     collect_anonymous(work);
     if (live) net_free(live, sizeof(*live));
-    live = work; work = NULL; generation++; recount_base();
+    live = work; work = NULL; generation++;
+    /* stab3 (struct fuzzing): an empty ruleset (the last table deleted) gives its ~2 MiB back, as before the first batch */
+    bool any = false; for (unsigned i = 0; i < TABLE_MAX && !any; i++) any = live->tables[i].used;
+    if (!any) { net_free(live, sizeof(*live)); live = NULL; }
+    recount_base();
 }
 static void abort_batch(void) { if (work) { net_free(work, sizeof(*work)); work = NULL; } }
+/* netlink.c: a socket closed in the middle of its batch (killed process): the staging copy goes now, not at the next
+ * batch of some other socket (stab3, struct fuzzing: 500 pages held after the fuzzer's children were killed) */
+void nf_socket_closed(const void* nl) { if (batch_owner == nl) { abort_batch(); batch_owner = NULL; batch_failed = false; } }
 
 /* ====================================================================================================
  * nfnetlink entry point
@@ -1497,7 +1504,7 @@ int nfnl_request(struct netlink_socket* nl, const struct nlmsghdr* rq, const uin
     if (subsys != NFNL_SUBSYS_NFTABLES) return -22;
     struct nfgenmsg g; const uint8_t* attrs; unsigned attr_len;
     if (!parse_nfgen(payload, length, &g, &attrs, &attr_len)) return -22;
-    struct nl_attr_view a[16]; if (!nl_parse(attrs, attr_len, a, 15)) return -22;
+    struct nl_attr_view a[18]; if (!nl_parse(attrs, attr_len, a, 17)) return -22;
     bool dump = (rq->flags & NLM_F_DUMP) == NLM_F_DUMP;
     switch (msg) {
     case NFT_MSG_GETGEN: {

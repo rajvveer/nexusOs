@@ -35,7 +35,9 @@ int mount_api_bind(const char* source, const char* target, uint64_t flags);
 int mount_api_move(const char* source, const char* target);
 int mount_api_remount(const char* target, uint64_t flags, char* data);
 int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capacity);
-void mount_api_propagation(const char* path, bool shared);
+int mount_api_propagation(const char* path, uint64_t kind, bool recursive);
+bool mount_may_mount(void);
+void fd_object_set_path(struct open_file* f, const char* path);   /* kernel.c (cont3) */
 
 #define AT_FDCWD ((uint64_t)-100)
 #define AT_SYMLINK_NOFOLLOW 0x100ULL
@@ -66,10 +68,13 @@ struct mount_object {
     char type[32], source[FAT32_PATH_MAX], path[FAT32_PATH_MAX], data[512], message[128];
     uint64_t sb_set, sb_clear;     /* superblock flags from fsconfig */
     uint64_t attrs;                /* MS_* per-mount flags of a detached mount */
+    uint64_t propagation;          /* MS_SHARED/SLAVE/PRIVATE/UNBINDABLE asked for a detached mount: applied when attached (cont3) */
     struct block_partition* held;  /* the source block device, held from CMD_CREATE (Linux opens it there): a loop
                                     * device with autoclear stays bound after libmount closes its descriptor */
 };
-static bool may_mount(void) { return credentials_capable(credentials_current(), NULL, 21); }
+/* Linux may_mount(): CAP_SYS_ADMIN over the owner of the caller's mount namespace (a user namespace's root may use
+ * the new API there, util-linux 2.39+ does for propagation and binds); which types it may create is mount_new's rule */
+static bool may_mount(void) { return mount_may_mount(); }
 static void note(struct mount_object* o, const char* text) {
     unsigned n = 2; strcpy(o->message, "e ");
     while (*text && n < sizeof(o->message) - 1) o->message[n++] = *text++;
@@ -233,11 +238,38 @@ static int64_t open_tree_call(uint64_t directory, uint64_t address, uint64_t fla
     if (flags & ~(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)) return -22;
     if ((flags & (AT_RECURSIVE | OPEN_TREE_CLONE)) == AT_RECURSIVE) return -22;
     if ((flags & OPEN_TREE_CLONE) && !may_mount()) return -1;
-    char path[FAT32_PATH_MAX]; int error = path_of(directory, address, flags & AT_EMPTY_PATH, !(flags & AT_SYMLINK_NOFOLLOW), path); if (error) return error;
+    char path[FAT32_PATH_MAX]; int error;
+    if (flags & OPEN_TREE_CLONE) {   /* a bind of /proc/PID/exe: EINVAL, as for mount(2) (mount.c mount_proc_exe_source) */
+        bool mount_proc_exe_source(const char* source);
+        if (!kernel_user_path(address, path) && mount_proc_exe_source(path)) return -22;
+    }
+    error = path_of(directory, address, flags & AT_EMPTY_PATH, !(flags & AT_SYMLINK_NOFOLLOW), path); if (error) return error;
     struct mount_object* o = object_new(flags & OPEN_TREE_CLONE ? DETACHED_BIND : ATTACHED); if (!o) return -12;
     if (flags & OPEN_TREE_CLONE) strcpy(o->source, path); else strcpy(o->path, path);
     return install(o, flags & OPEN_TREE_CLOEXEC, flags & OPEN_TREE_CLONE ? "anon_inode:[open_tree]" : path);
 }
+/* ---- cont3 mount objects in mount(2) BEGIN: crun mounts through fsmount and then sets propagation with
+ * mount(NULL, "/proc/self/fd/N", MS_REC|MS_PRIVATE...): the fd leads to the attached mount (its path), and a request on a
+ * still detached one is kept for its attach (Linux changes the detached tree itself) ---- */
+static void attached(struct mount_object* o, uint64_t fd) {
+    fd_object_set_path(fd_lookup(fd), o->path);
+    if (o->propagation) { mount_api_propagation(o->path, o->propagation, true); o->propagation = 0; }
+}
+int mount_api_fd_propagation(const char* path, uint64_t kind, bool recursive) {   /* mount.c propagation(): a path that is no mount */
+    if (strncmp(path, "/proc/", 6)) return -22;
+    const char* p = path + 6; uint32_t tid = 0;
+    while (*p >= '0' && *p <= '9' && tid < 100000000U) tid = tid * 10 + (uint32_t)(*p++ - '0');
+    if (!tid || strncmp(p, "/fd/", 4)) return -22;
+    p += 4; uint64_t fd = 0; if (!*p) return -22;
+    while (*p >= '0' && *p <= '9' && fd < 100000000ULL) fd = fd * 10 + (uint64_t)(*p++ - '0');
+    if (*p) return -22;
+    struct open_file* f = fd_lookup_table(task_files(tid), fd);
+    struct mount_object* o = f ? fd_object(f, &mount_operations) : NULL;
+    if (!o || o->kind == CONTEXT) return -22;
+    if (o->kind == ATTACHED) return mount_api_propagation(o->path, kind, recursive);
+    o->propagation = kind; return 0;
+}
+/* ---- cont3 mount objects in mount(2) END ---- */
 static int64_t move_mount_call(uint64_t from_dir, uint64_t from_address, uint64_t to_dir, uint64_t to_address, uint64_t flags) {
     if (flags & ~0x377ULL) return -22;   /* F_SYMLINKS F_AUTOMOUNTS F_EMPTY_PATH T_SYMLINKS T_AUTOMOUNTS T_EMPTY_PATH SET_GROUP BENEATH */
     if (!may_mount()) return -1;
@@ -248,12 +280,12 @@ static int64_t move_mount_call(uint64_t from_dir, uint64_t from_address, uint64_
     if (o && o->kind == CONTEXT) return -22;
     if (o && o->kind == DETACHED_NEW) {
         error = mount_api_new(o->source[0] ? o->source : NULL, target, o->type, o->attrs | o->sb_set, o->data[0] ? o->data : NULL);
-        if (!error) { o->kind = ATTACHED; strcpy(o->path, target); release_hold(o); }   /* the mount holds the device now */
+        if (!error) { o->kind = ATTACHED; strcpy(o->path, target); release_hold(o); attached(o, from_dir); }   /* the mount holds the device now */
         return error;
     }
     if (o && o->kind == DETACHED_BIND) {
         error = mount_api_bind(o->source, target, o->attrs);
-        if (!error) { o->kind = ATTACHED; strcpy(o->path, target); }
+        if (!error) { o->kind = ATTACHED; strcpy(o->path, target); attached(o, from_dir); }
         return error;
     }
     char source[FAT32_PATH_MAX];
@@ -287,12 +319,12 @@ static int64_t mount_setattr_call(uint64_t directory, uint64_t address, uint64_t
     char first = 1; if (accessible(address, 1, false)) first = (char)uget8(address);
     struct mount_object* o = (flags & AT_EMPTY_PATH) && !first ? object_at(directory) : NULL;
     if (o && o->kind == CONTEXT) return -22;
-    if (o && o->kind != ATTACHED) { o->attrs = (o->attrs & ~clear) | set; return 0; }   /* a detached mount */
+    if (o && o->kind != ATTACHED) { o->attrs = (o->attrs & ~clear) | set; if (attr[2]) o->propagation = attr[2]; return 0; }   /* a detached mount */
     char path[FAT32_PATH_MAX]; int error;
     if (o) strcpy(path, o->path);
     else if ((error = path_of(directory, address, flags & AT_EMPTY_PATH, !(flags & AT_SYMLINK_NOFOLLOW), path))) return error;
     uint64_t current; char type[32]; int root = mount_api_root(path, &current, type, sizeof(type)); if (root < 0) return root;
-    if (attr[2]) mount_api_propagation(path, attr[2] == MS_SHARED);
+    if (attr[2] && (error = mount_api_propagation(path, attr[2], (flags & AT_RECURSIVE) != 0))) return error;
     if (!set && !clear) return 0;
     uint64_t next = ((current & ~clear) | set) & (PER_MOUNT | SB_FLAGS);
     if (!root && (next & ~MS_RDONLY) == (current & ~MS_RDONLY & (PER_MOUNT | SB_FLAGS)) && (next & MS_RDONLY) == (current & MS_RDONLY)) return 0;

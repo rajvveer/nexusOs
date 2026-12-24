@@ -1,10 +1,10 @@
 #!/bin/sh
 # Guest side of tests/test_x64_upower.py: root, run by test-hook.service on an installed system whose ACPI tables carry
 # the power test SSDT (tests/acpi_test_ssdt.py: AC adapter, battery BAT0, lid, processors with _PSS). The host
-# (10.0.2.2:8979) serves upower-test, takes events (POST /event/NAME) and opens gates (GET /gate/NAME) after it changed
+# ($NEXUS_TEST_HOST, http://10.0.2.2:PORT) serves upower-test, takes events (POST /event/NAME) and opens gates (GET /gate/NAME) after it changed
 # the simulated hardware. Every check prints "UPW <name> PASS|FAIL <detail>"; the end is "UPW DONE".
 PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
-HOST=http://10.0.2.2:8979
+HOST=${NEXUS_TEST_HOST:-http://10.0.2.2:8979}   # test-hook: this run's hook server (nexus.testhook=PORT)
 ok() { echo "UPW $1 PASS ${2:-}"; }
 bad() { echo "UPW $1 FAIL ${2:-}"; }
 check() { name=$1; shift; if "$@" >/tmp/upw.out 2>&1; then ok "$name" "$(tail -c 300 /tmp/upw.out | tr '\n' ' ')"; else bad "$name" "$(tail -c 900 /tmp/upw.out | tr '\n' ' ')"; fi; }
@@ -58,6 +58,7 @@ else navigator.getBattery().then(b => {
 }, e => fetch('http://10.0.2.2:8979/event/chrome-error', {method: 'POST', mode: 'no-cors', body: String(e)}));
 </script>
 EOF
+    sed -i "s|http://10.0.2.2:8979|$HOST|g" /tmp/battery.html   # the page posts to this run's hook server
     chmod 644 /tmp/battery.html; rm -rf /tmp/upw-chrome
     as_user "$CHROME" $CHROME_ARGS --headless=new --user-data-dir=/tmp/upw-chrome --no-first-run --no-default-browser-check file:///tmp/battery.html >/tmp/upw-chrome.log 2>&1 &
     CHROME_PID=$!

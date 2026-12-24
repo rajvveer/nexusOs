@@ -381,6 +381,30 @@ class Results(http.server.ThreadingHTTPServer):
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 
+def cache_store(cache, body):
+    """stab3: store a proxied download in a cache several agents share (nexus_paths caches, often read-only): a per-process
+    temporary name, a brief retry on WinError 5/32 (another process holds or replaces the file), an existing target with the
+    same content accepted, and never an exception in the request handler (the body is served either way)."""
+    import os
+    part = cache.with_name('%s.part.%d.%d' % (cache.name, os.getpid(), threading.get_ident()))
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True); part.write_bytes(body)
+    except OSError:
+        return False   # a read-only cache: serve without storing
+    try:
+        for attempt in range(5):
+            try: part.replace(cache); return True
+            except PermissionError:
+                try:
+                    if cache.is_file() and cache.read_bytes() == body: return True   # someone stored the same file
+                except OSError: pass
+                time.sleep(0.2 * (attempt + 1))
+        return False   # e.g. a read-only (shared) older copy: keep it, the fresh body was served
+    finally:
+        try: part.unlink(missing_ok=True)
+        except OSError: pass
+
+
 class HookServer(http.server.ThreadingHTTPServer):
     """Host side of a test on an installed system with sysinstall.py --tests: test-hook.service runs, as root after every
     boot unit, the script served at http://10.0.2.2:PORT/hook.sh, then the session ends and the machine powers off.
@@ -434,7 +458,7 @@ class HookServer(http.server.ThreadingHTTPServer):
                 except urllib.error.HTTPError as e: return self.reply(e.code)
                 except OSError: return self.reply(502)
                 server.proxied += 1
-                cache.parent.mkdir(parents=True, exist_ok=True); part = cache.with_name(cache.name + '.part'); part.write_bytes(body); part.replace(cache)
+                cache_store(cache, body)
                 return self.reply(200, body)
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get('content-length', 0)))
@@ -520,7 +544,10 @@ class Vm:
         if not self.overlay.exists():
             backing_format = 'qcow2' if self.disk.suffix == '.qcow2' else 'raw'
             subprocess.run([QEMU_IMG, 'create', '-q', '-f', 'qcow2', '-b', str(self.disk), '-F', backing_format, str(self.overlay)], check=True)
-        if accel == 'auto': accel = 'whpx' if whpx_usable() else 'tcg'
+        # uefi_pflash (Secure Boot OVMF) needs SMM (q35,smm=on): WHPX has none ("System Management Mode not supported
+        # by this hypervisor", QEMU exits at once), so such a machine always runs under TCG
+        if accel == 'auto': accel = 'tcg' if uefi_pflash else ('whpx' if whpx_usable() else 'tcg')
+        if accel == 'whpx' and uefi_pflash: raise ValueError('uefi_pflash (Secure Boot, SMM) needs accel tcg: WHPX has no System Management Mode')
         self.accel = accel
         acceleration = ['-accel', 'tcg', '-cpu', 'max'] if accel == 'tcg' else ['-accel', 'whpx,kernel-irqchip=off', '-cpu', CPU]
         if uefi:   # uefi: an ESP image (BOOTX64.EFI + KERNEL.BIN); OVMF as one ROM (-bios), as the launcher's --uefi does

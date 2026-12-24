@@ -3,7 +3,7 @@
     python -I tests/test_aurora_xwm.py [WORK] [--base DESKTOP64.img] [--smp 1,2] [--tcg] [--apps xterm,xeyes,wine,firefox] [--cache DIR]
            [--no-fallback]
 
-The base image (default D:\\nexustest\\prod\\integ_desk_disk\\desktop64.img: Debian's Xwayland 24.1 + xkbcomp) is never
+The base image (default nexus_paths NEXUS_DESK_SOURCE: Debian's Xwayland 24.1 + xkbcomp) is never
 written: one qcow2 overlay gets xterm, x11-apps (xeyes) and xdotool (arch/x86_64/wine_install.py --only x11-tools, the
 pinned debs of wine-lock.json, installed into a copy-on-write view of the base), out/desktop.elf as /sbin/init,
 aurora-app, /bin/xwmtest (arch/x86_64/xwm_test_user.c) and the new /usr/bin/nexus-x11-session; every boot runs on a
@@ -46,6 +46,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import desk_vm  # noqa: E402
 import aurora_vm  # noqa: E402
 
@@ -55,15 +56,15 @@ argv = sys.argv[1:]
 def option(name, default=None):
     if name in argv: i = argv.index(name); value = argv[i + 1]; del argv[i:i + 2]; return value
     return default
-BASE = Path(option('--base', r'D:\nexustest\prod\integ_desk_disk\desktop64.img')).resolve()
+BASE = Path(option('--base', str(nexus_paths.desk_source()))).resolve()
 SMPS = [int(v) for v in option('--smp', '1,2').split(',')]
 APPS = option('--apps', 'xterm,xeyes,wine,firefox')
 FALLBACK = '--no-fallback' not in argv
 if not FALLBACK: argv.remove('--no-fallback')
-CACHE = Path(option('--cache', r'C:\nexustest\fix\ws_wayland_pkgs\cache'))
+CACHE = Path(option('--cache', str(nexus_paths.cache('wayland'))))
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 if '--tcg' in argv: argv.remove('--tcg')
-WORK = Path(argv[0] if argv else r'D:\nexustest\wave2\ws_desk2_runs\xwm').resolve(); WORK.mkdir(parents=True, exist_ok=True)
+WORK = Path(argv[0] if argv else nexus_paths.runs('xwm')).resolve(); WORK.mkdir(parents=True, exist_ok=True)
 checks = []
 
 
@@ -133,7 +134,7 @@ def run(smp, staged, tag=None):
                 if me and re.search(r'AURORA CHILD EXIT pid=%s status=' % me.group(1), log): raise AssertionError('xwmtest exited early: ' + log[-1500:])
                 time.sleep(.2); continue
             pos = st.end(); name, p = st.group(1), params(st.group(2)); print('STEP', name, p, flush=True)
-            if name in ('focus', 'transient', 'clipboard_x', 'clipboard_x2', 'close', 'zoom', 'unzoom', 'minimize'):
+            if name in ('focus', 'transient', 'clipboard_x', 'clipboard_x2', 'primary_x', 'close', 'zoom', 'unzoom', 'minimize'):
                 if name == 'transient': vm.shot(f'{tag}_dialog')
                 vm.goto(int(p['x']), int(p['y'])); time.sleep(.4); vm.click()
             elif name in ('move', 'resize'):
@@ -168,6 +169,10 @@ def run(smp, staged, tag=None):
                 except TimeoutError: got = None
                 want = 'x11 to wayland \u2713'.encode().decode('latin1')
                 check(f'{tag}: a Wayland window pastes the X copy', got == want, repr(got))
+            elif name == 'primary_wayland':   # middle-click paste: the X PRIMARY selection read by a new Wayland window
+                try: got = vm.wait(r'\[64\] XWMTEST WL primary: ([^\n]*)', pos, 60, fail=None).group(1)
+                except TimeoutError: got = None
+                check(f'{tag}: a Wayland window pastes the X PRIMARY selection (zwp_primary_selection_v1)', got == 'x11 primary \u2713'.encode().decode('latin1'), repr(got))
             elif name == 'clipboard_big':   # the new Wayland window reads 400 kB the X window copied (INCR into Aurora)
                 want = sum(ord('\n') if i % 64 == 63 else ord('a') + i % 26 for i in range(400000)) & 0xFFFFFFFF
                 try: got = vm.wait(r'\[64\] XWMTEST WL selection bytes=(\d+) sum=(\d+)', pos, 90, fail=None).groups()

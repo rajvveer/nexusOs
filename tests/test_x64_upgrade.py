@@ -138,6 +138,23 @@ def controls(vm, mark, latest=False):
 FAILING_STAGE2 = b'#!/bin/sh\necho "[stage2] forced failure (test_x64_upgrade)" >&2\nexit 1\n'
 
 
+def settle(vm, quiet=40, limit=150):
+    """Wait until the guest has written nothing to its disk for `quiet` s (at most `limit` s), going by the kernel's
+    5-second `[64] IOSTAT ... wr=N` deltas: ext4 checkpoints 30 s after the last commit, and that checkpoint is a write
+    too, so `quiet` s without any write means the log is empty. Otherwise a checkpoint forced by a later commit (full
+    checkpoint list or cache, ext4_journal.c) can write the request home before the power fails - seen on the
+    integrator's disk, whose user 1000 brings a user manager and more writes. (The serial log itself never goes quiet:
+    the page polls its state every few seconds.) The limit stays well under Aurora's idle lock (lock_after=300 s)."""
+    start = time.time(); end = start + limit; seen = len(vm.text()); last_write = start
+    while time.time() < end:
+        time.sleep(1); text = vm.text()
+        done = text.rfind('\n') + 1   # whole lines only
+        if any(int(w, 16) for w in re.findall(r'\[64\] IOSTAT [^\n]*? wr=(?:0x)?([0-9A-Fa-f]+)', text[seen:done])): last_write = time.time()
+        seen = max(seen, done)
+        if time.time() - last_write >= quiet: return True
+    return False
+
+
 def edge_cases():
     """On overlays over the freshly upgraded D (never committed): (1) the first start fails (stage2 replaced by a
     failing script): the page says so and offers only the way back; (2) "Go Back" right before a power failure: the
@@ -157,6 +174,7 @@ def edge_cases():
         st = vm.wait(r'\[64\] UPGRADE STATE upgraded used=\d+ firstboot=2 packages=\d+', 0, 180)
         sx, sy = page(vm); time.sleep(3); c = controls(vm, 0, latest=True); vm.shot('edge-failed')
         check('edge: the page shows the failed first start and offers only the way back', c.get('keep') == (0, 0) and c.get('back', (0, 0)) != (0, 0), (st.group(0), c))
+        quiet = settle(vm); print('edge: no disk writes for 40 s before "Go Back":', quiet, flush=True)
         mark = len(vm.text()); vm.click(sx + c['back'][0], sy + c['back'][1])
         vm.wait(r'\[64\] UPGRADE ROLLBACK requested', mark, 60)
         vm.proc.kill(); vm.proc.wait(30)   # power failure right after the request

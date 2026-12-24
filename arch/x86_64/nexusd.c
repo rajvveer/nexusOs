@@ -103,6 +103,9 @@ static void sl_words(struct strlist* l, const char* value) {
 /* ------------------------------------------------------------------------------------------------ paths of this manager */
 /* the system manager's, or a user manager's (nexusd --user: set up in main) */
 static bool root_mode, user_mode;
+struct unit; struct identity;
+static void cgroup_enter(const struct unit* u, const struct identity* id);
+static void cgroup_leave(const struct unit* u);
 static char run_dir[PATH_MAX] = NEXUSD_RUN, control_path[PATH_MAX] = NEXUSD_CONTROL, notify_dir[PATH_MAX] = NEXUSD_NOTIFY_DIR,
             lock_path[PATH_MAX] = NEXUSD_LOCK, enabled_dir[PATH_MAX] = NEXUS_ENABLED_DIR, disabled_dir[PATH_MAX] = NEXUS_DISABLED_DIR,
             journal_dir[PATH_MAX] = NEXUS_JOURNAL_DIR, journal_file[64] = NEXUS_JOURNAL_FILE, timers_dir[PATH_MAX] = NEXUS_TIMERS_DIR;
@@ -763,6 +766,7 @@ static pid_t spawn(struct unit* u, const char* line, bool main_command) {
         sigset_t all; sigemptyset(&all); sigprocmask(SIG_SETMASK, &all, NULL);
         for (int s = 1; s < 65; s++) signal(s, SIG_DFL);
         setsid();
+        cgroup_enter(u, &id);
         int out = u->output == 1 ? devnull : u->output == 2 ? 1 : u->out_wr >= 0 ? u->out_wr : devnull;
         if (npass && u->stdin_socket) {   /* inetd style: the connection is stdin/stdout (and stderr unless set) */
             dup2(pass[0], 0); dup2(pass[0], 1); if (u->output_explicit) dup2(out, 2); else dup2(pass[0], 2);
@@ -941,6 +945,7 @@ static void unit_enter(struct unit* u, enum ustate s, const char* result) {
     u->state = s;
     if ((s == S_INACTIVE || s == S_FAILED) && old != S_INACTIVE && old != S_FAILED) { u->inactive_enter_ms = now_ms(); recheck_paths = true; }
     if (s == S_INACTIVE || s == S_FAILED) {
+        cgroup_leave(u);
         close_notify(u); drain_output(u, true); u->main_pid = 0; u->control_pid = 0; u->phase = P_NONE; u->deadline_ms = INFINITE_MS;
         bool success = !strcmp(u->result, "success") || !strcmp(u->result, "condition") || !u->result[0];
         bool abnormal = !strcmp(u->result, "signal") || !strcmp(u->result, "timeout") || !strcmp(u->result, "core-dump");
@@ -1387,6 +1392,75 @@ static void become_root(void) {
         root_mode = true;
     }
 }
+/* cgroup v2 (cont3, wave 3): the system manager runs each unit in /sys/fs/cgroup/system.slice/<unit> and user@UID.service
+ * in /sys/fs/cgroup/user.slice/user-UID.slice/user@UID.service, owned by UID (delegation, as systemd's Delegate=yes); a
+ * user manager moves itself to init.scope there (no processes in inner groups) and runs its units in app.slice/<unit>.
+ * cpu, memory, pids and io are enabled down to the units: /proc/PID/cgroup names the unit, memory.current/pids.current
+ * account it, and an empty unit group goes when the unit does. Without cgroup2 (or as the desktop user): unchanged. */
+static char cg_units[PATH_MAX];   /* where unit groups go ("" = no cgroups) */
+static bool cg_write(const char* path, const char* text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC); if (fd < 0) return false;
+    bool ok = write(fd, text, strlen(text)) == (ssize_t)strlen(text); close(fd); return ok;
+}
+static void cg_enable(const char* dir) {   /* best effort: a controller the parent lacks is simply not there */
+    char p[PATH_MAX]; snprintf(p, sizeof(p), "%s/cgroup.subtree_control", dir);
+    if (!cg_write(p, "+cpu +memory +pids +io")) { cg_write(p, "+memory"); cg_write(p, "+pids"); cg_write(p, "+cpu"); }
+}
+static void cgroup_setup(void) {
+    if (access("/sys/fs/cgroup/cgroup.controllers", F_OK)) return;
+    if (root_mode) {
+        cg_enable("/sys/fs/cgroup");
+        mkdir("/sys/fs/cgroup/system.slice", 0755); cg_enable("/sys/fs/cgroup/system.slice");
+        mkdir("/sys/fs/cgroup/user.slice", 0755); cg_enable("/sys/fs/cgroup/user.slice");
+        copy_str(cg_units, sizeof(cg_units), "/sys/fs/cgroup/system.slice");
+        return;
+    }
+    if (!user_mode) return;
+    char line[512] = ""; FILE* f = fopen("/proc/self/cgroup", "re");
+    if (!f) return;
+    if (!fgets(line, sizeof(line), f)) line[0] = 0;
+    fclose(f);
+    char* path = strstr(line, "::"); if (!path) return;
+    path += 2; path[strcspn(path, "\n")] = 0;
+    if (!strcmp(path, "/")) return;   /* not delegated */
+    char base[PATH_MAX], p[PATH_MAX]; snprintf(base, sizeof(base), "/sys/fs/cgroup%s", path);
+    snprintf(p, sizeof(p), "%s/cgroup.procs", base); if (access(p, W_OK)) return;
+    snprintf(p, sizeof(p), "%s/init.scope", base); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/init.scope/cgroup.procs", base); if (!cg_write(p, "0")) return;
+    cg_enable(base);
+    snprintf(p, sizeof(p), "%s/app.slice", base); mkdir(p, 0755); cg_enable(p);
+    copy_str(cg_units, sizeof(cg_units), p);
+}
+static void cgroup_path(const struct unit* u, char* dir, size_t size) {
+    unsigned uid;
+    if (root_mode && sscanf(u->name, "user@%u.service", &uid) == 1) snprintf(dir, size, "/sys/fs/cgroup/user.slice/user-%u.slice/%s", uid, u->name);
+    else snprintf(dir, size, "%s/%s", cg_units, u->name);
+}
+static void cgroup_enter(const struct unit* u, const struct identity* id) {   /* in the unit's child, before it drops privileges */
+    if (!cg_units[0]) return;
+    char dir[PATH_MAX], p[PATH_MAX]; unsigned uid; cgroup_path(u, dir, sizeof(dir));
+    if (root_mode && sscanf(u->name, "user@%u.service", &uid) == 1) {   /* the user manager's delegated group */
+        snprintf(p, sizeof(p), "/sys/fs/cgroup/user.slice/user-%u.slice", uid); mkdir(p, 0755); cg_enable(p);
+        mkdir(dir, 0755);
+        static const char* const owned[] = {"", "/cgroup.procs", "/cgroup.subtree_control", "/cgroup.threads"};
+        for (unsigned i = 0; i < 4; i++) { snprintf(p, sizeof(p), "%s%s", dir, owned[i]); if (chown(p, id->set ? id->uid : uid, id->set ? id->gid : (gid_t)-1)) {} }
+    } else mkdir(dir, 0755);
+    snprintf(p, sizeof(p), "%s/cgroup.procs", dir); cg_write(p, "0");
+}
+static void cg_remove(const char* dir, unsigned depth) {   /* empty groups, children first (a user manager's init.scope, app.slice/...) */
+    DIR* d = depth < 8 ? opendir(dir) : NULL;
+    if (d) {
+        struct dirent* e; char names[64][256]; unsigned n = 0;
+        while ((e = readdir(d)) && n < 64) if (e->d_type == DT_DIR && strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) copy_str(names[n++], sizeof(names[0]), e->d_name);
+        closedir(d);
+        for (unsigned i = 0; i < n; i++) { char p[PATH_MAX]; snprintf(p, sizeof(p), "%s/%s", dir, names[i]); cg_remove(p, depth + 1); }
+    }
+    rmdir(dir);
+}
+static void cgroup_leave(const struct unit* u) {   /* the unit ended: its group goes once empty (processes left behind keep it) */
+    if (!cg_units[0]) return;
+    char dir[PATH_MAX]; cgroup_path(u, dir, sizeof(dir)); cg_remove(dir, 0);
+}
 /* nexusd --user: the paths of uid's manager; its runtime directory must be the user's own (0700) */
 static int user_setup(uid_t uid, char* home, size_t hsize) {
     struct passwd* pw = getpwuid(uid);
@@ -1448,6 +1522,7 @@ int main(int argc, char** argv) {
     mlog(5, "NexusOS service manager starting (%s mode, boot %s)", user_mode ? "user-manager" : root_mode ? "system" : "user", journal.boot_id);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1) && errno != EINVAL) {}
     if (root_mode) boot_records(), set_hostname();
+    cgroup_setup();
     if (!user_mode) {
         syslog_fd = listen_unix(NEXUSD_SYSLOG, SOCK_DGRAM, 0666);
         if (syslog_fd < 0) mlog(3, "cannot receive syslog messages on %s: %s", NEXUSD_SYSLOG, strerror(errno));
@@ -1506,6 +1581,23 @@ int main(int argc, char** argv) {
                     kill(-1, SIGTERM);
                     for (int i = 0; i < 30; i++) { while (waitpid(-1, NULL, WNOHANG) > 0) {} struct timespec ts = {0, 100000000}; nanosleep(&ts, NULL); }
                     kill(-1, SIGKILL); while (waitpid(-1, NULL, WNOHANG) > 0) {}
+                    /* integ3 (wave-3 merge): every empty cgroup goes before pid 1 exits (the slices made in cgroup_setup,
+                     * what a container engine left): the kernel counts live cgroups as pid 1's leaked allocations
+                     * (run_image) and panics before the final sync. A group whose killed processes are still exiting
+                     * frees up within moments: up to 2 s of retries. */
+                    if (cg_units[0])
+                        for (int i = 0; i < 20; i++) {
+                            cg_remove("/sys/fs/cgroup/system.slice", 0); cg_remove("/sys/fs/cgroup/user.slice", 0);
+                            DIR* d = opendir("/sys/fs/cgroup"); bool left = false; struct dirent* e;
+                            while (d && (e = readdir(d))) if (e->d_type == DT_DIR && strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+                                char g[PATH_MAX]; snprintf(g, sizeof(g), "/sys/fs/cgroup/%s", e->d_name); left = true;
+                                if (strcmp(e->d_name, "system.slice") && strcmp(e->d_name, "user.slice")) cg_remove(g, 0);
+                            }
+                            if (d) closedir(d);
+                            if (!left) break;
+                            while (waitpid(-1, NULL, WNOHANG) > 0) {}
+                            struct timespec ts = {0, 100000000}; nanosleep(&ts, NULL);
+                        }
                 }
                 mlog(5, "service manager stopped"); journal_sync(true); return 0;
             }

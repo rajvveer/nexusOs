@@ -19,7 +19,14 @@
    its own engine, streams, mixer ring and capture ring; device nodes are numbered card * 3 + (0 controlCn, 1 pcmCnD0p,
    2 pcmCnD0c) and every entry point selects the card (`cur`) before the single-card code below runs; a stream
    re-selects its card after anything that may sleep (waits, user copies that fault). A removed card's open streams
-   report -ENODEV (state DISCONNECTED) until they are closed; then its slot is freed. */
+   report -ENODEV (state DISCONNECTED) until they are closed; then its slot is freed.
+   Per-application volume (desk3): every playback substream has its own stereo gain, the control element
+   "PCM Playback Volume" on the PCM interface (iface PCM, device 0, index = substream; 0..100 %, inactive while the
+   substream is closed: like emu10k1's per-voice PCM controls - never on the mixer interface, where a card may have
+   its own "PCM Playback Volume", e.g. USB Audio; integ3 "desk3 x hw2 mixer id"); a change re-mixes the substream's frames the DMA has not reached
+   yet. /proc/asound/cardN/pcm0p/subM/status names the substream's owner_pid. Control descriptors deliver ALSA
+   events (SNDRV_CTL_EVENT_ELEM, read() after SUBSCRIBE_EVENTS) when a substream opens/closes or its volume changes,
+   so a mixer (Aurora's sound settings) follows the applications as they come and go. */
 #include "native.h"
 #include "sound_abi.h"
 #include "sound_hw.h"
@@ -58,6 +65,7 @@ struct stream {
     uint64_t client_base, slave_base, mixed; /* while linked: device position of client frame p = slave_base + (p - client_base) */
     uint64_t writes, xruns, starts, played;
     struct card_state* owner;
+    uint32_t gain[2], owner_pid;              /* per-application volume (Q16 per channel, 65536 = 100 %), the opener */
 };
 /* Device timeline (absolute frames): played = DMA read position, queued = end of what the engine was given, cleared =
    ring zeroed below. idle_ns: since when a cyclic engine has had nothing to play. */
@@ -73,7 +81,9 @@ uint64_t sound_capture_ring;
 struct cap_state {
     int16_t* ring; bool engine; unsigned test; uint64_t run_base, written, read_ns, idle_ns, overruns;
 };
-struct card_state { bool present, gone, owned; uint64_t generation; struct sound_engine hw_; struct stream streams_[STREAMS]; struct mix_state mix_; struct cap_state cap_; };
+#define CTL_EVENTS 32U
+struct card_state { bool present, gone, owned; uint64_t generation; struct sound_engine hw_; struct stream streams_[STREAMS]; struct mix_state mix_; struct cap_state cap_;
+                    uint32_t ev_serial; struct { uint32_t numid, mask; } ev_ring[CTL_EVENTS]; };   /* control events (SUBSCRIBE_EVENTS readers) */
 static struct card_state cards[SOUND_CARDS], *cur = &cards[0];
 static uint64_t card_generations;
 void (*sound_cards_changed)(unsigned card, bool added);   /* other listeners (optional) */
@@ -357,6 +367,8 @@ static void capture_copy(struct stream* s, uint64_t device, uint64_t position, u
             if (cap.test == 1) { out[2 * i] = (int16_t)(uint16_t)d; out[2 * i + 1] = (int16_t)(uint16_t)(d >> 16); }
             else out[2 * i] = out[2 * i + 1] = sine_1khz[d % 48];
         }
+        if (s->gain[0] != 65536 || s->gain[1] != 65536)   /* the recorder's volume (Aurora: Privacy & Security > Microphone off = 0) */
+            for (uint64_t i = 0; i < n * CHANNELS; i++) out[i] = (int16_t)(((int32_t)out[i] * (int32_t)s->gain[i & 1]) >> 16);
         device += n; position = fwd(s, position, n); frames -= n;
     }
 }
@@ -389,7 +401,10 @@ static void mix_frames(const struct stream* s, uint64_t from, uint64_t to, int s
         uint64_t skip = device >= floor ? 0 : floor - device > frames ? frames : floor - device;
         const int16_t* source = (const int16_t*)(s->pages[byte / 4096] + byte % 4096) + skip * CHANNELS;
         int32_t* sum = mix.sum + (index + skip) * CHANNELS; int16_t* dst = mix.dst + (index + skip) * CHANNELS;
-        for (uint64_t i = 0; i < (frames - skip) * CHANNELS; i++) { int32_t v = sum[i] + sign * source[i]; sum[i] = v; dst[i] = clip(v); }
+        if (s->gain[0] == 65536 && s->gain[1] == 65536)
+            for (uint64_t i = 0; i < (frames - skip) * CHANNELS; i++) { int32_t v = sum[i] + sign * source[i]; sum[i] = v; dst[i] = clip(v); }
+        else   /* the same scaled value is added and later removed: unlink/regain stay exact */
+            for (uint64_t i = 0; i < (frames - skip) * CHANNELS; i++) { int32_t v = sum[i] + sign * (int32_t)(((int64_t)source[i] * s->gain[i & 1]) >> 16); sum[i] = v; dst[i] = clip(v); }
         if (hw.flush && frames > skip) hw.flush(dst, (frames - skip) * FRAME_BYTES);
         from = fwd(s, from, frames);
     }
@@ -428,6 +443,24 @@ static uint64_t unlink_stream(struct stream* s) {
     trace(s, 0xF8, 0, 0);
     return from;
 }
+
+/* A new volume for a running substream: its frames the DMA has not reached (beyond the margin) are taken out with the
+   old gain and put back with the new one. */
+static void stream_regain(struct stream* s, const uint32_t gain[2]) {
+    if (s->capture || !s->linked || dist(s, s->mixed, s->hw_ptr) > s->buffer_size) { s->gain[0] = gain[0]; s->gain[1] = gain[1]; return; }
+    uint64_t floor = mix.played + (engine_running() ? MARGIN_FRAMES : 0), from = s->hw_ptr;
+    if (floor > s->slave_base) { uint64_t skip = floor - s->slave_base; if (skip < s->boundary) from = fwd(s, s->client_base, skip); }
+    if (dist(s, from, s->hw_ptr) > dist(s, s->mixed, s->hw_ptr)) from = s->mixed;
+    if (from != s->mixed) mix_frames(s, from, s->mixed, -1);
+    s->gain[0] = gain[0]; s->gain[1] = gain[1];
+    if (from != s->mixed) mix_frames(s, from, s->mixed, 1);
+}
+/* ---------- control events ---------- */
+static void ctl_event(struct card_state* c, uint32_t numid, uint32_t mask) {
+    c->ev_ring[c->ev_serial % CTL_EVENTS].numid = numid; c->ev_ring[c->ev_serial % CTL_EVENTS].mask = mask; c->ev_serial++;
+    event_source_changed(c, POLL_IN);
+}
+static void volume_event(struct stream* s, uint32_t mask) { ctl_event(cur, cur->hw_.controls + 1 + s->index, mask); }   /* playback and capture (desk3) */
 
 /* ---------- client state ---------- */
 static void set_hw_ptr(struct stream* s, uint64_t position, uint64_t now) {
@@ -508,6 +541,13 @@ void sound_poll(void) {
     struct card_state* saved = cur;
     for (unsigned i = 0; i < SOUND_CARDS; i++) if (cards[i].present) { cur = &cards[i]; card_poll(); }
     cur = saved;
+}
+/* process.c: while a DMA engine runs, the boot CPU's pass (sound_poll) stays at every scheduler round. AC'97 is polled
+ * and its BDL reaches only as far as the mixer committed: a pass at most once a millisecond halted the bus master
+ * (perf3: test_x64_audio phase A at 21-29k frames/s instead of 44.1k). */
+bool sound_active(void) {
+    for (unsigned i = 0; i < SOUND_CARDS; i++) if (cards[i].present && (cards[i].mix_.engine || cards[i].cap_.engine)) return true;
+    return false;
 }
 static void card_poll(void) {
     uint64_t now = native_clock_ns();
@@ -1192,17 +1232,27 @@ static int64_t pcm_ioctl(struct stream* s, uint32_t command, uint64_t argument, 
     }
     return E_NOTTY;
 }
-/* Control elements: numid = index + 1, mixer interface, unique names. */
+/* Control elements: numid = index + 1. The engine's (mixer interface, unique names), then "PCM Playback Volume" on the
+   PCM interface, index 0..STREAMS-1 (one per substream; a recording substream's volume scales what it captures).
+   Lookups by id compare the whole id (interface, device, subdevice, name, index). */
+#define VOLUME_NAME "PCM Playback Volume"
+static unsigned element_count(void) { return hw.controls + STREAMS; }
 static void element_id(struct nx_elem_id* id, unsigned index) {
     memset(id, 0, sizeof(*id)); id->numid = index + 1; id->iface = NX_ELEM_IFACE_MIXER;
+    if (index >= hw.controls) { id->iface = NX_ELEM_IFACE_PCM; memcpy(id->name, VOLUME_NAME, sizeof(VOLUME_NAME)); id->index = index - hw.controls; return; }
     memcpy(id->name, hw.control[index].name, sizeof(hw.control[index].name));
 }
 static int element_find(const struct nx_elem_id* id) {
-    if (id->numid) return id->numid <= hw.controls ? (int)id->numid - 1 : -1;
+    if (id->numid) return id->numid <= element_count() ? (int)id->numid - 1 : -1;
+    if (id->device || id->subdevice) return -1;   /* one PCM device (pcm0) and no per-subdevice elements */
+    if (id->iface == NX_ELEM_IFACE_PCM)
+        return !strncmp((const char*)id->name, VOLUME_NAME, sizeof(id->name)) && id->index < STREAMS ? (int)(hw.controls + id->index) : -1;
+    if (id->iface != NX_ELEM_IFACE_MIXER) return -1;
     for (unsigned i = 0; i < hw.controls; i++)
-        if (id->iface == NX_ELEM_IFACE_MIXER && !id->index && !strncmp((const char*)id->name, hw.control[i].name, sizeof(id->name))) return (int)i;
+        if (!id->index && !strncmp((const char*)id->name, hw.control[i].name, sizeof(id->name))) return (int)i;
     return -1;
 }
+static int64_t percent_of(uint32_t gain) { return ((int64_t)gain * 100 + 32768) / 65536; }
 static int64_t control_ioctl(uint32_t command, uint64_t argument, bool* subscribed) {
     switch (command) {
     case NX_CTL_IOCTL_PVERSION: { int32_t version = NX_CTL_VERSION; return put_user(argument, &version, 4) ? 0 : E_FAULT; }
@@ -1214,8 +1264,8 @@ static int64_t control_ioctl(uint32_t command, uint64_t argument, bool* subscrib
     }
     case NX_CTL_IOCTL_ELEM_LIST: {
         struct nx_elem_list list; if (!get_user(argument, &list, sizeof(list))) return E_FAULT;
-        list.count = hw.controls; list.used = 0;
-        for (unsigned i = list.offset; i < hw.controls && list.used < list.space; i++, list.used++) {
+        list.count = element_count(); list.used = 0;
+        for (unsigned i = list.offset; i < element_count() && list.used < list.space; i++, list.used++) {
             struct nx_elem_id id; element_id(&id, i);
             if (!put_user(list.pids + list.used * sizeof(id), &id, sizeof(id))) return E_FAULT;
         }
@@ -1224,6 +1274,13 @@ static int64_t control_ioctl(uint32_t command, uint64_t argument, bool* subscrib
     case NX_CTL_IOCTL_ELEM_INFO: {
         struct nx_elem_info info; if (!get_user(argument, &info, sizeof(info))) return E_FAULT;
         int index = element_find(&info.id); if (index < 0) return E_NOENT;
+        if ((unsigned)index >= hw.controls) {   /* a substream's volume: inactive while it is closed */
+            const struct stream* s = &streams[index - (int)hw.controls];
+            memset(&info, 0, sizeof(info)); element_id(&info.id, (unsigned)index);
+            info.type = SOUND_CONTROL_INTEGER; info.count = CHANNELS; info.access = NX_ELEM_ACCESS_READWRITE | (s->used ? 0 : 0x100U);
+            info.value.integer.min = 0; info.value.integer.max = 100; info.value.integer.step = 1;
+            return put_user(argument, &info, sizeof(info)) ? 0 : E_FAULT;
+        }
         const struct sound_control* c = &hw.control[index];
         memset(&info, 0, sizeof(info)); element_id(&info.id, (unsigned)index);
         info.type = c->type; info.count = c->channels;
@@ -1235,6 +1292,19 @@ static int64_t control_ioctl(uint32_t command, uint64_t argument, bool* subscrib
         static struct nx_elem_value value;                /* 1224 bytes: off the kernel stack (serialised by the kernel lock) */
         if (!get_user(argument, &value, sizeof(value))) return E_FAULT;
         int index = element_find(&value.id); if (index < 0) return E_NOENT;
+        if ((unsigned)index >= hw.controls) {
+            struct stream* s = &streams[index - (int)hw.controls];
+            if (command == NX_CTL_IOCTL_ELEM_WRITE) {
+                for (unsigned k = 0; k < CHANNELS; k++) if (value.value.integer[k] < 0 || value.value.integer[k] > 100) return E_INVAL;
+                uint32_t gain[2] = {(uint32_t)(value.value.integer[0] * 65536 / 100), (uint32_t)(value.value.integer[1] * 65536 / 100)};
+                if (!s->used) return -1;   /* EPERM: an inactive element (the substream is closed), as Linux */
+                if (gain[0] != s->gain[0] || gain[1] != s->gain[1]) { engine_update(true); stream_regain(s, gain); engine_feed(); volume_event(s, 1); }
+                return 0;
+            }
+            memset(&value.value, 0, sizeof(value.value)); element_id(&value.id, (unsigned)index);
+            for (unsigned k = 0; k < CHANNELS; k++) value.value.integer[k] = s->used ? percent_of(s->gain[k]) : 100;
+            return put_user(argument, &value, sizeof(value)) ? 0 : E_FAULT;
+        }
         struct sound_control* c = &hw.control[index];
         if (command == NX_CTL_IOCTL_ELEM_WRITE) {
             bool changed = false;
@@ -1299,10 +1369,11 @@ int sound_open_check(unsigned node, uint64_t flags) {
 void sound_open(unsigned node, struct input_reader* reader) {
     node = select_card(node);
     reader->sequence = cur->generation << 8;
-    if (!pcm_node(node)) return;
+    if (!pcm_node(node)) { reader->events_seen = cur->ev_serial; return; }   /* control: only events from now on */
     for (unsigned i = 0; i < STREAMS; i++) if (!streams[i].used) {
         struct stream* s = &streams[i];
         memset(s, 0, sizeof(*s)); s->index = i; s->used = true; s->state = NX_STATE_OPEN; s->capture = node == 2; s->owner = cur;
+        s->gain[0] = s->gain[1] = 65536; s->owner_pid = task_pid(); volume_event(s, 3);   /* its volume became active */
         reader->sequence = cur->generation << 8 | (i + 1); trace(s, 0xF4, 0, 0); return;
     }
 }
@@ -1323,7 +1394,42 @@ void sound_close(unsigned node, struct input_reader* reader) {
     }
     trace(s, 0xF5, 0, 0);
     buffer_release(s); s->used = false; s->state = NX_STATE_OPEN; s->armed = false; reader->sequence = 0; notify(s);
+    s->owner_pid = 0; s->gain[0] = s->gain[1] = 65536; volume_event(s, 3);   /* inactive again */
     engine_update(true);
+}
+/* read() on a control descriptor: queued element events (struct snd_ctl_event, 72 bytes) after SUBSCRIBE_EVENTS. */
+static int64_t control_read(struct input_reader* reader, uint64_t buffer, uint64_t count) {
+    if (!reader->report) return E_BADFD;
+    if (cur->ev_serial - reader->events_seen > CTL_EVENTS) reader->events_seen = cur->ev_serial - CTL_EVENTS;   /* overrun: the oldest are gone */
+    if (reader->events_seen == cur->ev_serial) return E_AGAIN;
+    if (count < 72) return E_INVAL;
+    uint64_t done = 0;
+    while (reader->events_seen != cur->ev_serial && count - done >= 72) {
+        uint8_t event[72]; memset(event, 0, sizeof(event));
+        uint32_t numid = cur->ev_ring[reader->events_seen % CTL_EVENTS].numid, mask = cur->ev_ring[reader->events_seen % CTL_EVENTS].mask;
+        struct nx_elem_id id; element_id(&id, numid - 1);
+        memcpy(event + 4, &mask, 4); memcpy(event + 8, &id, sizeof(id));   /* type 0 = SNDRV_CTL_EVENT_ELEM */
+        if (!put_user(buffer + done, event, sizeof(event))) return done ? (int64_t)done : E_FAULT;
+        reader->events_seen++; done += 72;
+    }
+    return (int64_t)done;
+}
+/* /proc/asound/cardN/pcm0p/subM/status (Linux's format, the fields a mixer uses): state, owner_pid, positions. */
+unsigned sound_proc_status(unsigned card, unsigned sub, char* out, unsigned capacity) {
+    if (card >= SOUND_CARDS || sub >= STREAMS || capacity < 256 || !cards[card].present) { if (capacity) out[0] = 0; return 0; }
+    const struct stream* s = &cards[card].streams_[sub];
+    if (!s->used) { strcpy(out, "closed\n"); return 7; }
+    static const char* const names[] = {"OPEN", "SETUP", "PREPARED", "RUNNING", "XRUN", "DRAINING", "PAUSED", "SUSPENDED", "DISCONNECTED"};
+    char number[24]; unsigned n = 0;
+#define PUT(text) do { const char* t_ = (text); while (*t_ && n + 1 < capacity) out[n++] = *t_++; } while (0)
+    PUT("state: "); PUT(s->state >= 0 && s->state < 9 ? names[s->state] : "OPEN"); PUT("\n");
+    PUT("owner_pid   : "); number64(s->owner_pid, number); PUT(number); PUT("\n");
+    PUT("direction   : "); PUT(s->capture ? "capture" : "playback"); PUT("\n");   /* (NexusOS: one substream table for both) */
+    PUT("volume      : "); number64((uint64_t)percent_of(s->gain[0]), number); PUT(number); PUT(" "); number64((uint64_t)percent_of(s->gain[1]), number); PUT(number); PUT("\n");
+    PUT("hw_ptr      : "); number64(s->hw_ptr, number); PUT(number); PUT("\n");
+    PUT("appl_ptr    : "); number64(s->appl_ptr, number); PUT(number); PUT("\n");
+#undef PUT
+    out[n] = 0; return n;
 }
 int64_t sound_ioctl(unsigned node, uint64_t command, uint64_t argument, uint64_t flags, struct input_reader* reader) {
     node = select_card(node);
@@ -1347,6 +1453,7 @@ int64_t sound_ioctl(unsigned node, uint64_t command, uint64_t argument, uint64_t
 }
 int64_t sound_io(unsigned node, uint64_t buffer, uint64_t count, bool write, uint64_t flags, struct input_reader* reader) {
     node = select_card(node);
+    if (!pcm_node(node) && !write && cur->present && reader_current(reader)) { (void)flags; return control_read(reader, buffer, count); }   /* control events */
     struct stream* s = pcm_node(node) ? stream_of(reader) : NULL;
     if (!s) return write ? E_INVAL : E_AGAIN;
     if (!cur->present) return -19;
@@ -1358,7 +1465,7 @@ int64_t sound_io(unsigned node, uint64_t buffer, uint64_t count, bool write, uin
 uint32_t sound_ready(unsigned node, const struct input_reader* reader) {
     node = select_card(node);
     struct stream* s = pcm_node(node) ? stream_of(reader) : NULL;
-    if (!s) return 0;
+    if (!s) return !pcm_node(node) && reader->report && reader->events_seen != cur->ev_serial ? POLL_IN : 0;   /* control events waiting */
     if (!cur->present) return POLL_IN | POLL_OUT | POLL_ERR;
     if (!mix.notifying) update(s, false);
     uint32_t mask = ready_mask(s);

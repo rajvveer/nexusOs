@@ -46,11 +46,12 @@ void nsobj_retain(unsigned type, unsigned slot) {
 void nsobj_release(unsigned type, unsigned slot) {
     struct nsobj* ns = slot_of(type, slot);
     if (!slot || --ns->references) return;
-    if (type == NSOBJ_IPC) sysvipc_namespace_gone(slot);
+    if (type == NSOBJ_IPC) { sysvipc_namespace_gone(slot); mqueue_namespace_gone(slot); }
     if (ns->owner) namespace_release(ns->owner);
     ns->owner = NULL;
 }
 uint64_t nsobj_inode(unsigned type, unsigned slot) { return slot_of(type, slot)->inode; }
+struct user_namespace* nsobj_owner(unsigned type, unsigned slot) { return slot_of(type, slot)->owner; }   /* mount.c: sysfs in a user namespace */
 
 /* setns(2) on an opened /proc/PID/ns/<type> file; proc.c resolves the handle to what it names. type is the CLONE_NEW*
  * bit of the file's namespace, nstype the caller's filter (0 = any). Checks as Linux *_install(). */

@@ -13,6 +13,7 @@
  * its memory; while a victim is still exiting no second one is chosen. */
 #include "native.h"
 #include "swap.h"
+#include "cgroup.h"
 #include "boot_info.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -21,6 +22,7 @@
 #define MS 1000000ULL
 bool task_kernel_thread(void (*entry)(void), const char* name);   /* process.c */
 void task_kernel_sleep(void* channel, uint64_t deadline);
+void task_kernel_sleep_unless(void* channel, uint64_t deadline, volatile int* pending);
 int task_oom_kill(uint32_t pid);
 bool task_process_alive(uint32_t pid);
 bool task_space_held(struct address_space* space);
@@ -29,7 +31,7 @@ void task_sched_yield(void);
 static int swappiness = 60, page_cluster = 3, watermark_scale = 10;
 static uint64_t min_free_kbytes, user_min_free_kbytes;
 static int kswapd_channel;
-static volatile bool kswapd_idle;   /* sleeping: a wake-up is worth sending */
+static volatile int kswapd_kicked;   /* a wake-up is pending (kswapd has no timeout: it must never be lost) */
 static uint32_t oom_victim; static uint64_t oom_victim_since;
 static struct address_space* oom_victim_space;   /* compared only, never dereferenced: held until the victim is reaped */
 static uint64_t stat_kswapd_wakes, stat_direct, stat_steal_kswapd, stat_steal_direct, stat_scan_kswapd, stat_scan_direct;
@@ -119,11 +121,12 @@ static void kswapd_main(void) {
         if (vm_audit_on && native_clock_ns() - audited > 5000 * MS) {
             audited = native_clock_ns(); kernel_lock_acquire(); block_io_barrier(); vm_audit(); kernel_lock_release();
         }
-        /* Woken by the fault and file I/O paths when the allocator reported pressure; the timeout only catches
-         * pressure from other allocations. It never runs, and never preempts anybody, while memory is plentiful. */
-        kswapd_idle = true;
-        task_kernel_sleep(&kswapd_channel, native_clock_ns() + 1000 * MS);
-        kswapd_idle = false;
+        /* Woken by the fault and file I/O paths when the allocator reported pressure, and for every other allocation
+         * (kernel memory, network buffers) when a CPU returns to user mode or the boot CPU makes its device pass
+         * (process.c: memory_pressure() -> reclaim_wake()). No timeout: it never runs, never preempts anybody and never
+         * wakes an idle machine while memory is plentiful (perf3; mm.audit keeps its 5 s audit timer). */
+        task_kernel_sleep_unless(&kswapd_channel, vm_audit_on ? native_clock_ns() + 5000 * MS : 0, &kswapd_kicked);
+        __atomic_store_n(&kswapd_kicked, 0, __ATOMIC_SEQ_CST);   /* consumed; (full barrier) the check below sees the waker's pressure */
         if (!memory_pressure() && !zones_below(1)) continue;
         kernel_lock_acquire();
         block_io_barrier();
@@ -139,7 +142,7 @@ static void kswapd_main(void) {
         kernel_lock_release();
     }
 }
-void reclaim_wake(void) { if (kswapd_idle) { kswapd_idle = false; task_wake_channel(&kswapd_channel); } }
+void reclaim_wake(void) { if (!kswapd_kicked) { __atomic_store_n(&kswapd_kicked, 1, __ATOMIC_SEQ_CST); task_wake_channel(&kswapd_channel); } }
 void reclaim_init(void) {
     vm_audit_on = boot_option("mm.audit");
     compute_watermarks();
@@ -169,6 +172,7 @@ static uint32_t oom_kill(unsigned pages) {
     for (uint32_t pid = task_next_id(0, 0); pid; pid = task_next_id(0, pid)) {
         struct task_info info;
         if (pid == 1 || !task_info(pid, false, &info) || !info.space || info.oom_score_adj == -1000) continue;
+        if (memcg_scope && !memcg_oom_candidate(pid)) continue;   /* a cgroup's OOM: its own processes only (cgroup.c) */
         struct vm_usage u; vm_space_usage(info.space, &u);
         int64_t points = (int64_t)(u.resident + u.swap + u.page_tables) + (int64_t)info.oom_score_adj * (int64_t)(total / 1000);
         if (!best || points > best_points) { best = pid; best_points = points; chosen = info; usage = u; }
@@ -207,6 +211,8 @@ static bool oom_wait(struct address_space* victim, unsigned pages) {
 static bool reclaim(unsigned pages, bool may_oom) {
     if (!cpu_self()->task || !kernel_lock_held()) return false;
     if (task_exiting()) return true;
+    /* the page was refused by a cgroup's memory.max: that group reclaims alone and runs its own OOM killer (cgroup.c) */
+    if (memcg_on && memcg_failed_pending() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u)) { block_io_barrier(); return memcg_reclaim_direct(pages, may_oom); }
     /* Another spinlock held (space_access keeps a foreign address space locked): nothing below may sleep -- one pass
      * over the clean page cache only, no swap I/O, no OOM wait. */
     if (spin_held_count() != (cpu_self()->vm_held ? 1u : 0u)) { memory_file_reclaim(32 + pages); return user_room(pages); }
@@ -230,6 +236,22 @@ static bool reclaim(unsigned pages, bool may_oom) {
     return oom_wait(oom_victim_space, pages);
 }
 bool reclaim_direct(unsigned pages) { return reclaim(pages, true); }
+/* cgroup.c memory controller (memcg_scope set by the caller): one reclaim round restricted to the cgroup, and its OOM
+ * killer (1: a victim was killed or is still exiting, 0: nothing in the group can be killed). */
+bool reclaim_cgroup_shrink(unsigned pages, unsigned priority) { return shrink(pages, true, priority) != 0; }
+int reclaim_cgroup_oom(unsigned pages) {
+    int channel;
+    if (oom_victim && task_space_held(oom_victim_space) && memcg_oom_candidate(oom_victim) && native_clock_ns() - oom_victim_since < 10000 * MS) {
+        for (unsigned i = 0; i < 200 && task_space_held(oom_victim_space) && !task_exiting(); i++) task_wait_until(&channel, native_clock_ns() + 10 * MS);
+        return 1;
+    }
+    uint32_t victim = oom_kill(pages);
+    if (!victim) return 0;
+    if (victim == task_pid()) return 1;
+    struct address_space* space = oom_victim_space;
+    for (unsigned i = 0; i < 200 && task_space_held(space) && !task_exiting(); i++) task_wait_until(&channel, native_clock_ns() + 10 * MS);
+    return 1;
+}
 bool reclaim_oom_hopeless(void) { return oom_hopeless; }
 /* Direct reclaim may sleep here (a task with the big lock and no spinlock but its own address-space lock). */
 bool reclaim_may_sleep(void) {

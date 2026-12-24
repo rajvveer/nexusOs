@@ -4,28 +4,33 @@
 #include "gpu.h"
 #include "hwnode.h"
 #include "sound_hw.h"
+#include "random.h"
 
 enum { DIRECTORY, NULL_DEVICE, ZERO_DEVICE, RANDOM_DEVICE, URANDOM_DEVICE, FRAMEBUFFER, INPUT_DIRECTORY, KEYBOARD, MOUSE,
        SOUND_DIRECTORY, SOUND_CONTROL, SOUND_PCM, DRI_DIRECTORY, DRI_CARD, DRI_RENDER, DMABUF, SYNC_FILE, PTS_DIRECTORY, SHM_DIRECTORY, RTC_DEVICE, NET_DIRECTORY,
-       SOUND_CAPTURE, DEVICE_COUNT };
+       SOUND_CAPTURE, MQUEUE_DIRECTORY, FULL_DEVICE, DEVICE_COUNT };   /* kabi3: FULL_DEVICE (/dev/full) */
 static const char* paths[] = {"/dev", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/fb0", "/dev/input", "/dev/input/event0", "/dev/input/event1",
                               "/dev/snd", "/dev/snd/controlC0", "/dev/snd/pcmC0D0p", "/dev/dri", "/dev/dri/card0", "/dev/dri/renderD128",
-                              "/dmabuf:", "anon_inode:sync_file", "/dev/pts", "/dev/shm", "/dev/rtc0", "/dev/net", "/dev/snd/pcmC0D0c"};
-static const unsigned numbers[] = {0, 0x103, 0x105, 0x108, 0x109, 0x1D00, 0, 0xD40, 0xD41, 0, 0x7400, 0x7410, 0, 0xE200, 0xE280, 0, 0, 0, 0, 0xFD00, 0, 0x7418};
+                              "/dmabuf:", "anon_inode:sync_file", "/dev/pts", "/dev/shm", "/dev/rtc0", "/dev/net", "/dev/snd/pcmC0D0c", "/dev/mqueue", "/dev/full"};
+static const unsigned numbers[] = {0, 0x103, 0x105, 0x108, 0x109, 0x1D00, 0, 0xD40, 0xD41, 0, 0x7400, 0x7410, 0, 0xE200, 0xE280, 0, 0, 0, 0, 0xFD00, 0, 0x7418, 0, 0x107};
 static bool random_device(unsigned device) { return device == RANDOM_DEVICE || device == URANDOM_DEVICE; }
 static bool input_device(unsigned device) { return device == KEYBOARD || device == MOUSE; }
 static bool sound_device(unsigned device) { return device == SOUND_CONTROL || device == SOUND_PCM || device == SOUND_CAPTURE; }
 static unsigned sound_node(unsigned device) { return device == SOUND_CAPTURE ? 2 : device - SOUND_CONTROL; }   /* sound.c: 0 control, 1 playback, 2 capture */
 static bool drm_device(unsigned device) { return device >= DRI_CARD && device <= SYNC_FILE; }
 int device_index(unsigned node) { return DRI_CARD + (int)node; }
+/* blockio.c (syscall_io_free via kernel.c fd_io_free): nodes whose read/write/ioctl never reach a filesystem, the page
+ * cache or a block device - the compositor's input and display and the sound engine keep running while another task
+ * owns the disk path (perf3: Aurora's DIRTYFB ioctl waited out Chrome's write-back sequences, 0.6 s cursor stalls). */
+bool device_io_free(unsigned device) { return input_device(device) || drm_device(device) || sound_device(device) || random_device(device) || device == NULL_DEVICE || device == ZERO_DEVICE; }
 int device_node(unsigned device) { return drm_device(device) ? (int)(device - DRI_CARD) : -1; }
-static bool directory(unsigned device) { return device == DIRECTORY || device == INPUT_DIRECTORY || device == SOUND_DIRECTORY || device == DRI_DIRECTORY || device == PTS_DIRECTORY || device == SHM_DIRECTORY || device == NET_DIRECTORY; }
+static bool directory(unsigned device) { return device == DIRECTORY || device == INPUT_DIRECTORY || device == SOUND_DIRECTORY || device == DRI_DIRECTORY || device == PTS_DIRECTORY || device == SHM_DIRECTORY || device == NET_DIRECTORY || device == MQUEUE_DIRECTORY; }
 static bool sound_visible(unsigned device) {   /* card 0 nodes (a USB card can be card 0 without a PCI one) */
     if (device == SOUND_DIRECTORY) { for (unsigned i = 0; i < SOUND_CARDS; i++) if (sound_card_present(i)) return true; return hwnode_any_below("/dev/snd"); }
     return sound_node_available(device == SOUND_CAPTURE ? 2 : device - SOUND_CONTROL);
 }
 static bool visible(unsigned device) { return device < SOUND_DIRECTORY || (device <= SOUND_PCM && sound_visible(device)) || ((device == DRI_DIRECTORY || device == DRI_CARD) && drm_available()) || (device == DRI_RENDER && drm_render_available()) ||
-                                                device == PTS_DIRECTORY || device == SHM_DIRECTORY || device == RTC_DEVICE || device == NET_DIRECTORY ||
+                                                device == PTS_DIRECTORY || device == SHM_DIRECTORY || device == RTC_DEVICE || device == NET_DIRECTORY || device == MQUEUE_DIRECTORY || device == FULL_DEVICE ||
                                                 (device == SOUND_CAPTURE && sound_visible(device)); }
 bool device_framebuffer(unsigned device) { return device == FRAMEBUFFER && framebuffer_get(); }
 struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t length, struct input_reader* reader) {
@@ -33,11 +38,26 @@ struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t l
     if (drm_device(device)) return drm_mapping(device - DRI_CARD, offset, length, reader);
     return sound_device(device) ? sound_mapping(sound_node(device), *offset, length, reader) : NULL;
 }
+/* A character special file made by mknod (a container's /dev on tmpfs, ext4): the kernel node with that number */
+bool device_rdev_path(uint32_t rdev, char* out, unsigned capacity) {
+    unsigned major = (rdev >> 8) & 0xFFF, minor = (rdev & 0xFF) | ((rdev >> 12) & 0xFFF00);
+    char text[40] = "";
+    if (major == 5 && minor == 0) strcpy(text, "/dev/tty");
+    else if (major == 5 && minor == 2) strcpy(text, "/dev/ptmx");
+    else if (major == 10 && minor == 200) strcpy(text, "/dev/net/tun");
+    else if (major == 10 && minor == 229) strcpy(text, "/dev/fuse");
+    else if (major == 136) { strcpy(text, "/dev/pts/"); char n[12]; uint_to_str(minor, n); strcat(text, n); }
+    else for (unsigned i = 1; i < DEVICE_COUNT; i++) if (numbers[i] && numbers[i] == ((major << 8) | minor) && visible(i)) { strcpy(text, paths[i]); break; }
+    if (!text[0] || strlen(text) >= capacity) return false;
+    strcpy(out, text); return true;
+}
 int device_lookup(const char* path) {
+    char view[FAT32_PATH_MAX]; path = mount_virtual_path(path, view);   /* a container's /dev view (mount.c) */
     if (!strcmp(path, "/dev/ptmx")) return DEVICE_PTMX;
     if (!strcmp(path, "/dev/tty")) return DEVICE_TTY;
     if (!strncmp(path, "/dev/pts/", 9)) return pty_lookup(path + 9);
     if (!strncmp(path, "/dev/shm/", 9)) return shm_lookup(path + 9);
+    if (!strncmp(path, "/dev/mqueue/", 12)) return mqueue_lookup(path + 12);   /* mqueue.c */
     for (unsigned i = 0; i < DEVICE_COUNT; i++) if (visible(i) && !strcmp(path, paths[i])) return i;
     int hw = hwnode_lookup(path); if (hw >= 0) return hw;   /* hot-plug class devices (hwnode.c) */
     return storage_lookup(path);   /* disks, partitions, loop/mapper/fuse nodes (blkdev_node.c) */
@@ -50,8 +70,7 @@ int device_open_check(unsigned device, uint64_t flags) {
     if ((flags & 0xC0) == 0xC0) return -17;
     if (directory(device)) return flags & (3 | 0x200) ? -21 : 0;
     if (flags & 0x10000) return -20;
-    /* shortcut: entropy injection needs a kernel mixing pool; hardware RNG nodes stay read-only. */
-    if (random_device(device) && (flags & 3)) return -13;
+    /* /dev/random and /dev/urandom are 0666: writes mix into the kernel pool without credit (random.c) */
     if (drm_device(device)) return device == DRI_CARD || device == DRI_RENDER ? drm_open_check() : -6;
     if (device == RTC_DEVICE) return rtc_device_open_check(flags);   /* power.c */
     if (sound_device(device)) {
@@ -93,7 +112,9 @@ int64_t device_io(unsigned device, uint64_t buffer, uint64_t count, bool write, 
     if (drm_device(device)) return drm_io(device - DRI_CARD, buffer, count, write, flags, reader);
     if (device == RTC_DEVICE) return write ? -9 : rtc_device_read(buffer, count, (flags & 0x800) != 0, reader);
     if (count > 0x7FFFF000) count = 0x7FFFF000;
+    if (random_device(device)) return write ? random_write_user(buffer, count) : random_read_user(buffer, count, device == RANDOM_DEVICE, (flags & 0x800) != 0);
     if (!count || (!write && device == NULL_DEVICE)) return 0;
+    if (write && device == FULL_DEVICE) return -28;   /* kabi3: /dev/full: writes ENOSPC, reads zeros (Linux mem.c; LTP splice08) */
     if (device == FRAMEBUFFER) {
         const struct framebuffer_info* fb = framebuffer_get(); if (!fb) return -19;
         if (*position >= fb->size) return write ? -28 : 0;
@@ -105,10 +126,9 @@ int64_t device_io(unsigned device, uint64_t buffer, uint64_t count, bool write, 
         if (write ? copy_from_user((void*)video, data, count) : copy_to_user(data, (const void*)video, count)) return -14;
         *position += count; return count;
     }
-    if (write) return device == NULL_DEVICE || device == ZERO_DEVICE ? (int64_t)count : -9;
+    if (write) return device == NULL_DEVICE || device == ZERO_DEVICE ? (int64_t)count : device == FULL_DEVICE ? -28 : -9;   /* /dev/full: ENOSPC */
     if (!accessible(buffer, count, true)) return -14;
-    if (device == ZERO_DEVICE) { if (clear_user(buffer, count)) return -14; }
-    else if (native_random_user(buffer, count) < 0) return -11;
+    if (device == ZERO_DEVICE || device == FULL_DEVICE) { if (clear_user(buffer, count)) return -14; }
     return count;
 }
 int64_t device_seek(unsigned device, uint64_t* position, int64_t offset, uint64_t whence, struct input_reader* reader) {
@@ -116,7 +136,7 @@ int64_t device_seek(unsigned device, uint64_t* position, int64_t offset, uint64_
     if (device >= DEVICE_STORAGE) return storage_seek(device, position, offset, whence);
     if (whence > 2) return -22;
     if (drm_device(device)) return drm_seek(device - DRI_CARD, position, offset, whence, reader);
-    if (device == NULL_DEVICE || device == ZERO_DEVICE) { *position = 0; return 0; }
+    if (device == NULL_DEVICE || device == ZERO_DEVICE || device == FULL_DEVICE) { *position = 0; return 0; }
     if ((!directory(device) && device != FRAMEBUFFER) || (directory(device) && whence == 2)) return -29;
     int64_t base = whence == 1 ? (int64_t)*position : whence == 2 ? framebuffer_get()->size : 0, result;
     if (__builtin_add_overflow(base, offset, &result) || result < 0) return -22;
@@ -142,6 +162,7 @@ int device_ioctl(unsigned device, uint64_t command, uint64_t argument, struct in
     if (sound_device(device)) return (int)sound_ioctl(sound_node(device), command, argument, flags, reader);
     if (drm_device(device)) return drm_ioctl(device - DRI_CARD, command, argument, reader, flags);
     if (device == RTC_DEVICE) return rtc_device_ioctl(command, argument);
+    if (random_device(device)) return random_ioctl(command, argument);   /* RNDGETENTCNT ... RNDRESEEDCRNG */
     if (device != FRAMEBUFFER) return -25;
     const struct framebuffer_info* fb = framebuffer_get(); if (!fb) return -19;
     if (command == 0x4602) {
@@ -166,6 +187,7 @@ void* device_event_source(unsigned device, const struct input_reader* reader) {
     if (device >= DEVICE_STORAGE) return storage_event_source(device, reader);
     if (drm_device(device)) return drm_event_source(device - DRI_CARD, reader);
     if (device == RTC_DEVICE) return rtc_device_source();
+    if (random_device(device)) return random_event_source();   /* readable once the CRNG is ready */
     return input_device(device) ? input_source(device - KEYBOARD) : sound_device(device) ? sound_source(sound_node(device)) : NULL;
 }
 uint32_t device_ready(unsigned device, const struct input_reader* reader) {
@@ -174,17 +196,20 @@ uint32_t device_ready(unsigned device, const struct input_reader* reader) {
     if (sound_device(device)) return sound_ready(sound_node(device), reader);
     if (drm_device(device)) return drm_ready(device - DRI_CARD, reader);
     if (device == RTC_DEVICE) return rtc_device_ready(reader);
-    return input_device(device) ? (seat_revoked(reader->seat) ? 1U : input_ready(device - KEYBOARD, reader)) : random_device(device) ? (native_random_available() ? 1U : 0) : 5U;
+    return input_device(device) ? (seat_revoked(reader->seat) ? 1U : input_ready(device - KEYBOARD, reader)) : random_device(device) ? random_poll() : 5U;
 }
+bool device_seekable(unsigned device) { return device == NULL_DEVICE || device == ZERO_DEVICE || device == FULL_DEVICE || random_device(device); }   /* pread/pwrite as Linux mem.c (kabi3) */
 bool device_pollable(unsigned device) { if (device >= DEVICE_HW) return true; if (device >= DEVICE_STORAGE) return storage_pollable(device); return input_device(device) || random_device(device) || sound_device(device) || drm_device(device) || device == RTC_DEVICE; }
 void device_stat(unsigned device, struct linux_stat* stat) {
     if (device >= DEVICE_HW) { hwnode_stat(device, stat); return; }
     if (device >= DEVICE_STORAGE) { storage_stat(device, stat); return; }
+    if (device >= DEVICE_MQUEUE) { mqueue_device_stat(device, stat); return; }
     if (device >= DEVICE_SHM) { shm_device_stat(device, stat); return; }
     if (device >= DEVICE_PTMX) { pty_device_stat(device, stat); return; }
     memset(stat, 0, sizeof(*stat)); stat->dev = 9; stat->ino = device + 1; stat->nlink = directory(device) ? 2 : 1;
     if (device == PTS_DIRECTORY || device == SHM_DIRECTORY) stat->dev = device == PTS_DIRECTORY ? 11 : 10;   /* devpts / tmpfs mount roots (mountinfo 0:11, 0:10) */
-    stat->mode = device == SHM_DIRECTORY ? 0041777 : directory(device) ? 0040555 : device == FRAMEBUFFER ? 0020600 : input_device(device) ? 0020400 : random_device(device) ? 0020444 :
+    if (device == MQUEUE_DIRECTORY) stat->dev = 0x13;
+    stat->mode = device == SHM_DIRECTORY || device == MQUEUE_DIRECTORY ? 0041777 : directory(device) ? 0040555 : device == FRAMEBUFFER ? 0020600 : input_device(device) ? 0020400 : random_device(device) ? 0020666 :
                  sound_device(device) ? 0020660 : 0020666;
     stat->rdev = numbers[device]; stat->block_size = 4096;
     if (drm_device(device)) stat->mode = device == DRI_CARD || device == DRI_RENDER ? 0020666 : 0600;
@@ -204,6 +229,7 @@ int device_directory(unsigned device, uint64_t position, struct directory_item* 
     if (position < 2) { strcpy(item->name, position ? ".." : "."); item->inode = position ? 1 : device + 1; item->type = 4; return 1; }
     if (device == PTS_DIRECTORY) return pty_directory(position - 2, item);
     if (device == SHM_DIRECTORY) return shm_directory(position - 2, item);
+    if (device == MQUEUE_DIRECTORY) return mqueue_directory(position - 2, item);
     uint64_t index = 2; size_t prefix = strlen(paths[device]);
     for (unsigned child = 0; child < DEVICE_COUNT; child++) {
         const char* name = paths[child] + prefix;

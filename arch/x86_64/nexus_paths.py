@@ -18,9 +18,17 @@ fresh checkout needs no setup and nothing points at someone's workspace. A setti
                       NEXUS_MEM_PKGS, NEXUS_POWER_PKGS, NEXUS_HW_PKGS, NEXUS_DEB_CACHE
   NEXUS_TEST_SOURCE   a FAT32 desktop disk tests COPY from (only read)      $NEXUS_DATA/disks/desktop64-source.img
   NEXUS_TEST_DISK     a writable desktop-disk COPY Aurora tests stage into  $NEXUS_DATA/disks/test/desktop64.img
+  NEXUS_DESK_SOURCE   a read-only desktop disk with Chrome, Firefox, Wine + Xwayland that Aurora/app tests boot
+                      through qcow2 overlays (never written)              NEXUS_TEST_SOURCE
+  NEXUS_PKG_BASE      an installed ext4 Debian base qcow2 (test_x64_services.py --keep-installed), read only
   NEXUS_CHROME_DEB    google-chrome-stable_current_amd64.deb (optional)    $NEXUS_CACHE/chrome/<that name>
   NEXUS_WINE_SOURCE   wine-10.0.tar.xz (optional, winewayland_build.py)     $NEXUS_CACHE/wine-src/wine-10.0.tar.xz
   NEXUS_GPU_HARNESS   the Chrome GPU perf harness folder (test_x64_gpu_chrome.py)  $NEXUS_DATA/gpu-harness
+  Durable folders of the build host (D:), filled once and shared by every tree (wave 3):
+  NEXUS_CONFORMANCE   kabi3's cross-built conformance suites (tests/conformance/build_*.py): liburing/bin, rseq/bin,
+                      uringex/bin, ltp/{bin,runtest}, busybox/busybox, libgcc/libgcc_s.so.1  D:\\nexustest\\pkgs\\conformance
+  NEXUS_CONT_CACHE    cont3's container test caches: apt-proxy/ (write cache), appimage/  D:\\nexustest\\pkgs\\cont-cache
+  NEXUS_PERF_WWW      perf3's media page folder (s_vp9_1080p30.webm, perf_desktop.py)   D:\\nexustest\\pkgs\\perf-www
 
 The launcher's installed disk, arch/x86_64/out/desktop64.img, holds the user's own data (browser profile, logins):
 no default is that file, and source_disk()/test_disk()/refuse_user_disk() refuse it - and every
@@ -78,6 +86,21 @@ def file(name, default):
     return Path(setting(name) or default)
 
 
+def conformance():
+    """kabi3's built conformance suites (LTP, liburing, rseq selftests, uring examples) and their pinned helpers."""
+    return file('NEXUS_CONFORMANCE', r'D:\nexustest\pkgs\conformance')
+
+
+def cont_cache():
+    """cont3's container test caches (apt-proxy write cache, AppImage/flatpak artifacts)."""
+    return file('NEXUS_CONT_CACHE', r'D:\nexustest\pkgs\cont-cache')
+
+
+def perf_www():
+    """perf3's media page folder (the VP9 clip of the Chrome video case)."""
+    return file('NEXUS_PERF_WWW', r'D:\nexustest\pkgs\perf-www')
+
+
 def is_user_disk(path):
     """True for the launcher's installed desktop disk of any NexusOS tree (<tree>/arch/x86_64/out/desktop64.img)."""
     try: p = Path(path).resolve()
@@ -103,6 +126,12 @@ def test_disk():
     return refuse_user_disk(Path(setting('NEXUS_TEST_DISK') or data() / 'disks' / 'test' / 'desktop64.img'), 'NEXUS_TEST_DISK')
 
 
+def desk_source():
+    """A read-only desktop disk with the full application set (Chrome, Firefox, Wine, Xwayland) for overlay boots."""
+    value = setting('NEXUS_DESK_SOURCE')
+    return refuse_user_disk(Path(value), 'NEXUS_DESK_SOURCE') if value else source_disk()
+
+
 def unthrottle(pid):
     """Opt a QEMU process out of Windows 11 power throttling (build.py unthrottle); False when not possible."""
     try:
@@ -118,7 +147,9 @@ KNOWN = ('NEXUS_DATA', 'NEXUS_RUNS', 'NEXUS_CACHE', 'NEXUS_TEST_SOURCE', 'NEXUS_
          'NEXUS_APPS_CACHE', 'NEXUS_WINE_CACHE', 'NEXUS_WAYLAND_CACHE', 'NEXUS_WINE_APPS_CACHE', 'NEXUS_GPU_CACHE',
          'NEXUS_APT_PROXY_CACHE', 'NEXUS_EXT4_DEBS_CACHE', 'NEXUS_NET_PKGS', 'NEXUS_STORAGE_PKGS', 'NEXUS_MEM_PKGS',
          'NEXUS_POWER_PKGS', 'NEXUS_HW_PKGS', 'NEXUS_CHROME_DEB', 'NEXUS_WINE_SOURCE', 'NEXUS_GPU_HARNESS',
-         'NEXUS_WINE_ADDONS_CACHE', 'NEXUS_WINE_DOTNET_CACHE')
+         'NEXUS_WINE_ADDONS_CACHE', 'NEXUS_WINE_DOTNET_CACHE', 'NEXUS_DESK_SOURCE', 'NEXUS_PKG_BASE', 'NEXUS_BLUEZ_CACHE',
+         'NEXUS_WIFI_CACHE', 'NEXUS_DESK_APT_CACHE', 'NEXUS_POLKIT_TOOLS_CACHE', 'NEXUS_IME_CACHE', 'NEXUS_CONFORMANCE',
+         'NEXUS_CONT_CACHE', 'NEXUS_PERF_WWW')
 
 
 def main(argv):

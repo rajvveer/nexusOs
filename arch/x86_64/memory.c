@@ -4,6 +4,8 @@
 #include "../../kernel/vga.h"
 #include "boot_info.h"
 #include "swap.h"
+#include "cgroup.h"
+#include "kdebug.h"   /* debug kernel: page sanitizer + kmemleak tracking (memdebug.c, stab3) */
 
 #define PAGE 4096ULL
 #define PRESENT 1ULL
@@ -22,7 +24,7 @@
  * allocations prefer the highest zone, so memory below 4 GiB stays free for devices. */
 /* aux: one word per frame for the swap cache's reverse map (swap.c, under its lock). min/low/high: watermarks in
  * free pages (reclaim.c): user-page allocations keep `min` free, falling below `low` signals memory pressure. */
-struct zone { uint64_t begin, end; uint32_t* references; uint32_t* aux; uint32_t pages, reserved, hint, used, min, low, high; };
+struct zone { uint64_t begin, end; uint32_t* references; uint32_t* aux; uint32_t pages, reserved, hint, used, min, low, high; uint16_t* memcg; };   /* memcg: cgroup.c tag per frame */
 static struct zone zones[MAX_ZONES];
 static unsigned zone_count;
 static uint64_t allocated, managed;
@@ -34,12 +36,12 @@ extern uint8_t __text_start[], __bss_end[];
 static void zone_init(uint64_t begin, uint64_t end) {
     uint64_t pages = (end - begin) / PAGE;
     if (pages > 0xFFFFFFF0ULL) pages = 0xFFFFFFF0ULL;
-    uint32_t reserved = (uint32_t)((pages * 2 * sizeof(uint32_t) + PAGE - 1) / PAGE); /* references + aux */
+    uint32_t reserved = (uint32_t)((pages * (2 * sizeof(uint32_t) + sizeof(uint16_t)) + PAGE - 1) / PAGE); /* references + aux + memcg */
     if (zone_count == MAX_ZONES || pages <= reserved + 64) return;
     struct zone* z = &zones[zone_count++];
     *z = (struct zone){.begin = begin, .end = begin + pages * PAGE, .references = phys_to_virt(begin), .pages = (uint32_t)pages,
                        .reserved = reserved, .hint = reserved};
-    z->aux = z->references + pages;
+    z->aux = z->references + pages; z->memcg = (uint16_t*)(z->aux + pages);
     memset(z->references, 0, (uint64_t)reserved * PAGE);
     for (uint32_t i = 0; i < reserved; i++) z->references[i] = 0xFFFFFFFFU;
     managed += pages - reserved;
@@ -110,6 +112,9 @@ void memory_init(void) {
             boot_pd[i] = frame | PRESENT | WRITE | NX;
         }
     __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
+#ifdef NEXUS_DEBUG_KERNEL
+    memdebug_init();   /* per-frame records, lockdep tables (memdebug.c, lockdep.c) */
+#endif
     char number[24];
     vga_print("[64] E820 managed physical pages="); number64(managed, number); vga_print(number);
     vga_print(" zones="); number64(zone_count, number); vga_print(number);
@@ -146,7 +151,13 @@ static uint64_t zone_alloc(uint64_t bytes, uint64_t limit, bool user) {
     uint64_t amount = (bytes + PAGE - 1) / PAGE;
     if (amount > managed - allocated || amount > 0xFFFFFFFFULL) { pressure = true; return 0; }
     uint32_t needed = (uint32_t)amount;
+    uint16_t tag = memcg_on ? memcg_charge_frames(amount, user) : 0;   /* cgroup.c: memory.max refuses user pages */
+    if (tag == MEMCG_REFUSED) return 0;
     spin_acquire(&pmm_lock);
+#ifdef NEXUS_DEBUG_KERNEL
+    bool drained = false;
+retry:
+#endif
     for (unsigned zi = zone_count; zi--;) {
         struct zone* z = &zones[zi];
         uint32_t available = z->pages - z->reserved - z->used;
@@ -158,27 +169,35 @@ static uint64_t zone_alloc(uint64_t bytes, uint64_t limit, bool user) {
                 uint32_t free = 0;
                 while (free < needed && !z->references[i + free]) free++;
                 if (free == needed) {
-                    for (uint32_t n = 0; n < needed; n++) z->references[i + n] = 1;
+                    for (uint32_t n = 0; n < needed; n++) { z->references[i + n] = 1; z->memcg[i + n] = tag; }
                     allocated += needed; z->used += needed; z->hint = i + needed;
                     if (z->hint == z->pages) z->hint = z->reserved;
                     spin_release(&pmm_lock);
                     uint64_t address = z->begin + (uint64_t)i * PAGE;
+#ifdef NEXUS_DEBUG_KERNEL
+                    memdebug_pages_alloc(address, amount);   /* verify the poison of reused pages */
+#endif
                     memset(phys_to_virt(address), 0, amount * PAGE); return address;
                 }
                 i += free + 1;
             }
         }
     }
+#ifdef NEXUS_DEBUG_KERNEL
+    /* the quarantine's pages count as free (page baselines): when they are what is missing, give them all back first */
+    if (!drained) { drained = true; if (memdebug_quarantine_drain()) goto retry; }
+#endif
     pressure = true;
     spin_release(&pmm_lock);
+    if (tag) memcg_uncharge(tag, amount);
     return 0;
 }
-uint64_t arena_alloc(uint64_t bytes) { uint64_t p = zone_alloc(bytes, ~0ULL, false); return p ? (uint64_t)phys_to_virt(p) : 0; }
-uint64_t dma32_alloc(uint64_t bytes) { uint64_t p = zone_alloc(bytes, LOW_LIMIT, false); return p ? (uint64_t)phys_to_virt(p) : 0; }
+uint64_t arena_alloc(uint64_t bytes) { uint64_t p = zone_alloc(bytes, ~0ULL, false); MEMDEBUG_TRACK(p, bytes, 1); return p ? (uint64_t)phys_to_virt(p) : 0; }
+uint64_t dma32_alloc(uint64_t bytes) { uint64_t p = zone_alloc(bytes, LOW_LIMIT, false); MEMDEBUG_TRACK(p, bytes, 1); return p ? (uint64_t)phys_to_virt(p) : 0; }
 uint64_t page_alloc(void) { return arena_alloc(PAGE); }
-uint64_t frame_alloc(void) { return zone_alloc(PAGE, ~0ULL, false); }
+uint64_t frame_alloc(void) { uint64_t p = zone_alloc(PAGE, ~0ULL, false); MEMDEBUG_TRACK(p, PAGE, 2); return p; }
 /* ---- reclaim support (swap.h) ---- */
-uint64_t frame_alloc_user(void) { return zone_alloc(PAGE, ~0ULL, true); }
+uint64_t frame_alloc_user(void) { uint64_t p = zone_alloc(PAGE, ~0ULL, true); MEMDEBUG_TRACK(p, PAGE, 4); return p; }
 bool memory_pressure(void) { return __atomic_load_n(&pressure, __ATOMIC_RELAXED); }
 void memory_pressure_clear(void) { __atomic_store_n(&pressure, false, __ATOMIC_RELAXED); }
 uint64_t memory_free_pages(void) { return managed - __atomic_load_n(&allocated, __ATOMIC_RELAXED); }
@@ -212,6 +231,9 @@ static uint32_t page_index(uint64_t address, struct zone** owner) {
     for (unsigned i = 0; i < zone_count && !z; i++) if (address >= zones[i].begin && address < zones[i].end) z = &zones[i];
     if (!z || address < z->begin + (uint64_t)z->reserved * PAGE || (address & (PAGE - 1))) panic("invalid physical page");
     uint32_t index = (uint32_t)((address - z->begin) / PAGE);
+#ifdef NEXUS_DEBUG_KERNEL
+    if (!z->references[index] || z->references[index] == PAGE_QUARANTINED) memdebug_page_misuse(address, z->references[index], __builtin_return_address(0));
+#endif
     if (!z->references[index] || z->references[index] == 0xFFFFFFFFU) panic("unowned physical page");
     *owner = z; return index;
 }
@@ -225,10 +247,45 @@ void page_retain(uint64_t address) {
 }
 void page_free(uint64_t address) {
     spin_acquire(&pmm_lock);
-    struct zone* z; uint32_t index = page_index(address, &z);
-    if (!--z->references[index]) { allocated--; z->used--; if (index < z->hint) z->hint = index; }
+    struct zone* z; uint32_t index = page_index(address, &z); uint16_t tag = 0;
+    if (!--z->references[index]) {
+        allocated--; z->used--; tag = z->memcg[index]; z->memcg[index] = 0;
+#ifdef NEXUS_DEBUG_KERNEL   /* poisoned and held back, counted as free (memdebug.c) */
+        if (memdebug_page_freed(z->begin + (uint64_t)index * PAGE, __builtin_return_address(0))) {
+            z->references[index] = PAGE_QUARANTINED; spin_release(&pmm_lock); if (tag) memcg_uncharge(tag, 1); return;
+        }
+#endif
+        if (index < z->hint) z->hint = index;
+    }
     spin_release(&pmm_lock);
+    if (tag) memcg_uncharge(tag, 1);   /* cgroup.c */
 }
+/* cgroup.c memory controller: a charged frame's tag (kind for memory.stat, scope tests) */
+void memory_frame_memcg_kind(uint64_t frame, unsigned kind) {
+    spin_acquire(&pmm_lock);
+    struct zone* z; uint32_t index = page_index(frame, &z); uint16_t tag = z->memcg[index];
+    spin_release(&pmm_lock);
+    if (!tag) return;
+    uint16_t next = memcg_set_kind(tag, kind);
+    spin_acquire(&pmm_lock); if (z->memcg[index] == tag) z->memcg[index] = next; spin_release(&pmm_lock);
+}
+uint16_t memory_frame_memcg(uint64_t frame) {
+    spin_acquire(&pmm_lock); struct zone* z; uint32_t index = page_index(frame, &z); uint16_t tag = z->memcg[index]; spin_release(&pmm_lock);
+    return tag;
+}
+bool memory_frame_in_memcg_scope(uint64_t frame) { return memcg_tag_in_scope(memory_frame_memcg(frame)); }
+#ifdef NEXUS_DEBUG_KERNEL
+void memory_debug_hibernation_restored(void) { spin_acquire(&pmm_lock); memdebug_forget_poison(); spin_release(&pmm_lock); }   /* pm.c */
+void memory_debug_unquarantine(uint64_t physical) {   /* memdebug.c, pmm_lock held: a quarantined page goes back to the pool */
+    for (unsigned i = 0; i < zone_count; i++) {
+        struct zone* z = &zones[i];
+        if (physical < z->begin || physical >= z->end) continue;
+        uint32_t index = (uint32_t)((physical - z->begin) / PAGE);
+        if (z->references[index] == PAGE_QUARANTINED) { z->references[index] = 0; if (index < z->hint) z->hint = index; }
+        return;
+    }
+}
+#endif
 /* ---- mm.audit (debugging, vm_reclaim.inc): frames by one global index, raw reference counts (no panic) ---- */
 uint64_t memory_frame_slots(void) { uint64_t n = 0; for (unsigned i = 0; i < zone_count; i++) n += zones[i].pages; return n; }
 int64_t memory_frame_slot(uint64_t address, uint32_t* references) {
@@ -287,6 +344,9 @@ bool memory_page_claim(uint64_t physical) {
         struct zone* z = &zones[i];
         if (physical < z->begin + (uint64_t)z->reserved * PAGE || physical >= z->end || (physical & (PAGE - 1))) continue;
         uint32_t index = (uint32_t)((physical - z->begin) / PAGE);
+#ifdef NEXUS_DEBUG_KERNEL
+        if (z->references[index] == PAGE_QUARANTINED && memdebug_claim(physical)) z->references[index] = 0;
+#endif
         if (!z->references[index]) { z->references[index] = 1; allocated++; z->used++; claimed = true; }
         break;
     }

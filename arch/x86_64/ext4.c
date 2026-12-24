@@ -122,18 +122,27 @@ static struct pending_free* quarantine;
 static unsigned quarantine_count, quarantine_committed; /* [0, committed) belong to committed transactions */
 #define QUARANTINE_CAP (2 * PFREE_CAP)
 bool ext4_quarantine_full(void) { return quarantine_count + PFREE_CAP > QUARANTINE_CAP; }
+/* kabi3 (LTP): freed blocks are counted free (statfs) but cannot be allocated before the commit (pending) and the
+ * checkpoint (quarantine), and nothing else forced those: once large files were deleted most free space could stay
+ * unusable (ENOSPC with 700 MB free; a failed fallocate deleted afterwards made every later allocation fail). Commit and
+ * checkpoint once a quarter of the free space is held so (Linux: ext4_should_retry_alloc forces a journal commit). */
+static uint64_t quarantine_blocks;
+bool ext4_quarantine_pressure(void) {   /* frees not yet committed (pending) are not allocatable either */
+    uint64_t held = quarantine_blocks + ext4.pending_free; return held > 256 && held * 4 > ext4.free_blocks + ext4.pending_free;
+}
 /* Only frees of transactions that are now checkpointed leave quarantine; a checkpoint taken while a
  * transaction is being committed keeps that transaction's frees (they are not in the emptied log). */
 void ext4_after_checkpoint(void) {
     unsigned keep = quarantine_count - quarantine_committed;
     ext4_move(quarantine, quarantine + quarantine_committed, (uint64_t)keep * sizeof(*quarantine));
     quarantine_count = keep; quarantine_committed = 0;
+    quarantine_blocks = 0; for (unsigned i = 0; i < quarantine_count; i++) quarantine_blocks += quarantine[i].count;
 }
 static void quarantine_add(uint64_t start, uint32_t count) {
     struct pending_free* last = quarantine_count ? &quarantine[quarantine_count - 1] : NULL;
-    if (last && last->start + last->count == start && last->count + (uint64_t)count < 0xFFFFFFFFu) { last->count += count; return; }
+    if (last && last->start + last->count == start && last->count + (uint64_t)count < 0xFFFFFFFFu) { last->count += count; quarantine_blocks += count; return; }
     if (quarantine_count == QUARANTINE_CAP) { ext4_fail("free-block quarantine overflow"); return; }
-    quarantine[quarantine_count++] = (struct pending_free){start, count};
+    quarantine[quarantine_count++] = (struct pending_free){start, count}; quarantine_blocks += count;
 }
 /* Allowed length of [start, start+len) before a quarantined block; 0 if start itself is quarantined
  * (then *resume is the first block after that range). */
@@ -1264,7 +1273,7 @@ static int init_inode(uint32_t ino, uint32_t mode, uint32_t uid, uint32_t gid, s
     put16(in->raw + I_MODE, mode); put16(in->raw + I_UID, uid); put16(in->raw + I_UID_HI, uid >> 16);
     put16(in->raw + I_GID, gid); put16(in->raw + I_GID_HI, gid >> 16);
     if (ext4.inode_size > 128) put16(in->raw + I_EXTRA_ISIZE, 32);
-    next_generation = next_generation * 1103515245u + 12345u;
+    { uint32_t get_random_u32(void); next_generation = get_random_u32(); }   /* random.c (Linux: i_generation = get_random_u32()) */
     put32(in->raw + I_GENERATION, next_generation);
     int64_t now = (int64_t)ext4_now_ns();
     set_time(in, ATIME, now); set_time(in, CTIME, now); set_time(in, MTIME, now);
@@ -2174,4 +2183,147 @@ int ext4_mount(void) {
     number64(ext4.free_blocks * 4, number); vga_print(number); vga_print(" KiB free");
     vga_print(ext4.readonly ? ", read-only\n" : "\n");
     return 0;
+}
+
+/* ------------------------------------------------------------------ extended attributes (cont3, wave 3)
+ * In the inode body (after i_extra_isize: magic 0xEA020000, entries from the front, values packed at the end, offsets
+ * relative to the first entry) - read and written; in an external block (i_file_acl, images made by Linux) - read only:
+ * changing a name that lives there is EOPNOTSUPP, a new name that does not fit in the body is ENOSPC (no new xattr
+ * blocks). Namespaces: user. (index 1), trusted. (4), security. (6); others (POSIX ACLs) are EOPNOTSUPP. Entry hashes are
+ * Linux's (ext4_xattr_hash_entry). The first write sets COMPAT_EXT_ATTR, as Linux does. op: 0 get, 1 set (flags 1
+ * CREATE, 2 REPLACE), 2 list, 3 remove; the caller checked namespace permissions. */
+#define XA_MAGIC 0xEA020000u
+#define XA_MAX 64
+struct xa_item { uint8_t index, length; const uint8_t* name; const uint8_t* value; uint32_t size; bool block; };
+static const struct { uint8_t index; const char* prefix; } xa_prefixes[] = {{1, "user."}, {4, "trusted."}, {6, "security."}};
+static int xa_split(const char* name, uint8_t* index, const char** suffix) {
+    for (unsigned i = 0; i < 3; i++) {
+        unsigned n = (unsigned)strlen(xa_prefixes[i].prefix);
+        if (!strncmp(name, xa_prefixes[i].prefix, n)) { *index = xa_prefixes[i].index; *suffix = name + n; return strlen(*suffix) > 255 ? -34 : 0; }
+    }
+    return -95;
+}
+static uint32_t xa_hash(const uint8_t* name, unsigned length, const uint8_t* value, uint32_t size) {
+    uint32_t hash = 0;
+    for (unsigned i = 0; i < length; i++) hash = (hash << 5) ^ (hash >> 27) ^ (uint32_t)(int32_t)(int8_t)name[i];
+    for (uint32_t i = 0; i < (size + 3) / 4; i++) {
+        uint8_t w[4] = {0, 0, 0, 0}; for (unsigned k = 0; k < 4 && i * 4 + k < size; k++) w[k] = value[i * 4 + k];
+        hash = (hash << 16) ^ (hash >> 16) ^ le32(w);
+    }
+    return hash;
+}
+/* entries of a body (base = first entry, room bytes from base) or a block (base = block start, entries at +32) */
+static int xa_parse(const uint8_t* base, unsigned first, unsigned room, bool block, struct xa_item* items, unsigned* count) {
+    for (unsigned at = first; at + 4 <= room && le32(base + at); ) {
+        if (at + 16 > room) return -E_FSCORRUPT;
+        uint8_t length = base[at], index = base[at + 1]; uint32_t offset = le16(base + at + 2), inum = le32(base + at + 4), size = le32(base + at + 8);
+        if (at + 16 + length > room || inum || offset + (uint64_t)size > room) return -E_FSCORRUPT;   /* (no EA inodes here) */
+        if (*count >= XA_MAX) return -E_NOSPC;
+        items[(*count)++] = (struct xa_item){index, length, base + at + 16, base + offset, size, block};
+        at += (16 + length + 3) & ~3u;
+    }
+    return 0;
+}
+static int xa_body(struct inode* in, uint8_t** base, unsigned* room) {   /* the body region after the magic */
+    if (ext4.inode_size <= 128) return -E_NOSPC;
+    unsigned extra = le16(in->raw + I_EXTRA_ISIZE);
+    if (128 + extra + 4 >= ext4.inode_size) return -E_NOSPC;
+    *base = in->raw + 128 + extra + 4; *room = ext4.inode_size - 128 - extra - 4;
+    return le32(in->raw + 128 + extra) == XA_MAGIC ? 1 : 0;
+}
+static int xa_collect(struct inode* in, struct xa_item* items, unsigned* count, struct ext4_buf** block) {
+    *count = 0; *block = NULL; uint8_t* base; unsigned room;
+    int present = xa_body(in, &base, &room);
+    if (present > 0) { int e = xa_parse(base, 0, room, false, items, count); if (e) return e; }
+    uint64_t acl = i_file_acl(in);
+    if (acl && acl < ext4.blocks) {
+        struct ext4_buf* b = ext4_bread(acl); if (!b) return -E_IO;
+        if (le32(b->data) != XA_MAGIC || le32(b->data + 8) != 1) { ext4_brelse(b); return 0; }   /* not one we read: ignored */
+        *block = b;
+        return xa_parse(b->data, 32, EXT4_BLOCK, true, items, count);
+    }
+    return 0;
+}
+static int xa_store(struct inode* in, const struct xa_item* items, unsigned count) {   /* the body's entries (block ones skipped) */
+    uint8_t* base; unsigned room; int present = xa_body(in, &base, &room);
+    unsigned body = 0, need = 4;
+    for (unsigned i = 0; i < count; i++) if (!items[i].block) { body++; need += ((16 + items[i].length + 3) & ~3u) + ((items[i].size + 3) & ~3u); }
+    if (present < 0) return body ? present : 0;
+    if (need > room) return -E_NOSPC;
+    uint8_t tmp[1024]; if (room > sizeof(tmp)) return -E_NOSPC;
+    memset(tmp, 0, room);
+    unsigned entry = 0, value_end = room;
+    for (unsigned i = 0; i < count; i++) {
+        const struct xa_item* x = &items[i]; if (x->block) continue;
+        value_end -= (x->size + 3) & ~3u;
+        memcpy(tmp + value_end, x->value, x->size);
+        tmp[entry] = x->length; tmp[entry + 1] = x->index; put16(tmp + entry + 2, (uint16_t)value_end); put32(tmp + entry + 4, 0);
+        put32(tmp + entry + 8, x->size); put32(tmp + entry + 12, xa_hash(x->name, x->length, x->value, x->size));
+        memcpy(tmp + entry + 16, x->name, x->length);
+        entry += (16 + x->length + 3) & ~3u;
+    }
+    memcpy(base, tmp, room);
+    put32(base - 4, body ? XA_MAGIC : 0);
+    return 0;
+}
+static bool xa_named(const struct xa_item* x, uint8_t index, const char* suffix) {
+    unsigned n = (unsigned)strlen(suffix); return x->index == index && x->length == n && !memcmp(x->name, suffix, n);
+}
+int64_t ext4_xattr(fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags) {
+    if (!ext4.mounted || !file->ino) return -E_IO;
+    uint8_t index = 0; const char* suffix = NULL;
+    if (op != 2) { int e = xa_split(name, &index, &suffix); if (e) return e; }
+    if ((op == 1 || op == 3) && ext4.readonly) return -E_ROFS;
+    if (op == 1 && size > 65536) return -7;
+    bool write = op == 1 || op == 3;
+    int error = write ? ext4_txn_begin(4) : 0; if (error) return error;
+    struct inode in; if ((error = iget(file->ino, &in))) { if (write) ext4_txn_end(); return error; }
+    struct xa_item items[XA_MAX + 1]; unsigned count; struct ext4_buf* block;
+    int64_t result = xa_collect(&in, items, &count, &block);
+    if (!result) {
+        int found = -1;
+        if (op != 2) for (unsigned i = 0; i < count; i++) if (xa_named(&items[i], index, suffix)) { found = (int)i; break; }
+        if (op == 0) {
+            if (found < 0) result = -E_NODATA;
+            else if (!size) result = items[found].size;
+            else if (items[found].size > size) result = -34;
+            else { memcpy(value, items[found].value, items[found].size); result = items[found].size; }
+        } else if (op == 2) {
+            uint64_t need = 0;
+            for (unsigned i = 0; i < count; i++) for (unsigned k = 0; k < 3; k++) if (xa_prefixes[k].index == items[i].index) need += strlen(xa_prefixes[k].prefix) + items[i].length + 1;
+            if (size && need > size) result = -34;
+            else {
+                if (size) {
+                    char* out = value; uint64_t at = 0;
+                    for (unsigned i = 0; i < count; i++) for (unsigned k = 0; k < 3; k++) if (xa_prefixes[k].index == items[i].index) {
+                        unsigned p = (unsigned)strlen(xa_prefixes[k].prefix);
+                        memcpy(out + at, xa_prefixes[k].prefix, p); memcpy(out + at + p, items[i].name, items[i].length); at += p + items[i].length; out[at++] = 0;
+                    }
+                }
+                result = (int64_t)need;
+            }
+        } else if (found >= 0 && items[found].block) result = -95;   /* in a Linux xattr block: read only here */
+        else if (op == 3 && found < 0) result = -E_NODATA;
+        else if (op == 1 && (flags & 1) && found >= 0) result = -17;
+        else if (op == 1 && (flags & 2) && found < 0) result = -E_NODATA;
+        else {
+            if (op == 3) { for (unsigned i = (unsigned)found; i + 1 < count; i++) items[i] = items[i + 1]; count--; }
+            else {
+                struct xa_item fresh = {index, (uint8_t)strlen(suffix), (const uint8_t*)suffix, value, (uint32_t)size, false};
+                if (found >= 0) items[found] = fresh; else if (count < XA_MAX) items[count++] = fresh; else result = -E_NOSPC;
+            }
+            if (!result) result = xa_store(&in, items, count);
+            if (!result) {
+                set_time(&in, CTIME, (int64_t)ext4_now_ns()); idirty(&in);
+                if (op == 1 && !(ext4.compat & 8)) {   /* COMPAT_EXT_ATTR, as Linux sets it on the first xattr */
+                    struct ext4_buf* sb = ext4_bread(0);
+                    if (sb) { put32(sb->data + 1024 + SB_COMPAT, le32(sb->data + 1024 + SB_COMPAT) | 8); ext4.compat |= 8; ext4_bdirty(sb); ext4_brelse(sb); }
+                }
+                fill(file, &in, file->name, (unsigned)strlen(file->name), file->parent);
+            }
+        }
+    }
+    if (block) ext4_brelse(block);
+    iput(&in); if (write) ext4_txn_end();
+    return result;
 }

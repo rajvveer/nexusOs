@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Archive Utility
+Comment=Aurora archive extractor
+Exec=/bin/aurora-app archive %f
+Icon=package-x-generic
+MimeType=application/zip;application/x-tar;application/x-compressed-tar;application/x-xz-compressed-tar;application/x-zstd-compressed-tar;application/gzip;application/x-xz;application/zstd;
+Categories=Utility;Archiving;
+Terminal=false

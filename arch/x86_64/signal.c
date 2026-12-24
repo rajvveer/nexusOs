@@ -19,8 +19,10 @@ struct sigcontext64 {
 struct ucontext64 { uint64_t flags, link; struct altstack stack; struct sigcontext64 registers; uint64_t mask; };
 struct info64 { int32_t number, error, code, pad; uint64_t data[14]; };
 struct signal_frame { uint64_t restorer; struct ucontext64 context; struct info64 info; };
+struct signal_state;
 struct queued_signal { struct queued_signal* next; struct info64 info; void* timer; /* POSIX timer cookie (posix_timers.c) */
-                       uint32_t charged; /* RLIMIT_SIGPENDING charge (kabi.c sigpending_*): uid + 1, 0 none */ };
+                       uint32_t charged; /* RLIMIT_SIGPENDING charge (kabi.c sigpending_*): uid + 1, 0 none */
+                       struct signal_state* target; /* cont3: a process signal's chosen thread (Linux complete_signal), NULL any */ };
 /* Entries come from a slab (kslab.c), not a page each; one with a timer cookie reports its removal to the timer. */
 static struct kslab entry_slab = {.size = sizeof(struct queued_signal)};
 static struct queued_signal* entry_new(void) { return kslab_alloc(&entry_slab); }
@@ -94,15 +96,19 @@ static void clear_queue(struct queued_signal* queue) {
     while (queue) { struct queued_signal* next = queue->next; entry_drop(queue); queue = next; }
 }
 void signals_disable_altstack(struct signal_state* state) { state->stack = (struct altstack){0, 2, 0, 0}; }
+void signals_block_all(struct signal_state* state) { state->mask = ~0ULL; }   /* io_uring workers (process.c) */
+void* signals_handlers_id(struct signal_state* state) { return state ? state->handlers : NULL; }   /* kcmp KCMP_SIGHAND (kabi3x.c) */
 bool signals_share_pending(struct signal_state* state, struct signal_state* source) {
     if (state->group->references != 1 || state->group->queue) panic("sharing nonempty signal group");
     if (source->group->references == 0xFFFFFFFFU) return false;
     page_free((uint64_t)state->group); state->group = source->group; state->group->references++; return true;
 }
 bool signals_masked(struct signal_state* state, unsigned number) { return number && (state->mask & (1ULL << (number - 1))); }
+unsigned signals_handler_references(struct signal_state* state) { return state && state->handlers ? state->handlers->references : 0; }   /* kabi3 */
 bool signals_has_handler(struct signal_state* state, unsigned number) { return number && number <= 64 && state->handlers->entries[number].handler > 1; }
 void signals_destroy(struct signal_state* state) {
     if (!state || state == active_signals || state == &boot_signals) panic("invalid signal context release");
+    for (struct queued_signal* p = state->group->queue; p; p = p->next) if (p->target == state) p->target = NULL;   /* cont3: any thread now */
     clear_queue(state->queue);
     if (!state->group->references) panic("unowned process pending signals");
     if (!--state->group->references) { clear_queue(state->group->queue); page_free((uint64_t)state->group); }
@@ -202,7 +208,7 @@ int signals_enqueue(struct signal_state* state, uint64_t number, int code, uint3
     if (over < 0) return over;
     if (over) { if (infoless_pending(group ? state->group->queue : state->queue, (unsigned)number)) return 0; code = 0; sender = uid = 0; }
     struct queued_signal* entry = entry_new(); if (!entry) { if (charged) sigpending_uncharge(charged); return -11; }
-    entry->info.number = number; entry->info.code = code; entry->charged = charged;
+    entry->info.number = number; entry->info.code = code; entry->charged = charged; entry->target = group ? state : NULL;
     entry->info.data[0] = ((uint64_t)uid << 32) | sender;
     if (number == 17 && code > 0) entry->info.data[1] = (uint32_t)status;
     *link = entry; signalfd_queued(state, (unsigned)number); return 0;
@@ -234,7 +240,8 @@ int signals_enqueue_info(struct signal_state* state, const void* siginfo, bool g
         memset(&info, 0, sizeof(info)); info.number = (int32_t)number;
     }
     struct queued_signal* entry = entry_new(); if (!entry) { if (charged) sigpending_uncharge(charged); return -11; }
-    entry->info = info; entry->timer = timer; entry->charged = charged; *link = entry; signalfd_queued(state, number); return 0;
+    entry->info = info; entry->timer = timer; entry->charged = charged; entry->target = group ? state : NULL;
+    *link = entry; signalfd_queued(state, number); return 0;
 }
 /* si_uid of kill/tkill/SIGCHLD records holds the kernel uid: the receiver sees it through its user namespace. */
 static void visible_sender(struct info64* info) {
@@ -282,12 +289,20 @@ void signals_reset_handlers(struct signal_state* state) {
     for (unsigned n = 1; n <= 64; n++)
         if (state->handlers->entries[n].handler != 1) memset(&state->handlers->entries[n], 0, sizeof(struct action));
 }
+/* ---- cont3 signal target: a process-directed signal is delivered by the thread it was given to (Linux complete_signal
+ * picks one - the named task, i.e. a process's leader, first - and only that thread sees it pending), unless that thread
+ * blocks it now or is gone; others keep sleeping. A thread that sends its own process a signal does not take it while
+ * the chosen thread waits (an AppImage runtime's keep-alive thread SIGTERMs its FUSE loop thread so). ---- */
+static bool for_another_thread(const struct queued_signal* entry, unsigned n) {
+    return entry->target && entry->target != active_signals && !(entry->target->mask & (1ULL << (n - 1)));
+}
 static struct queued_signal** next_signal(bool actionable) {
     struct queued_signal** chosen = NULL; unsigned number = 65;
     for (unsigned group = 0; group < 2; group++) {
         struct queued_signal** head = group ? &active_signals->group->queue : &pending;
         for (struct queued_signal** link = head; *link; link = &(*link)->next) {
             unsigned n = (*link)->info.number;
+            if (group && for_another_thread(*link, n)) continue;   /* cont3 signal target */
             if (!(blocked & (1ULL << (n - 1))) && n < number &&
                 (!actionable || (actions[n].handler != 1 && (actions[n].handler || !default_ignore(n))))) {
                 number = n; chosen = link;
@@ -357,7 +372,12 @@ static struct registers* bad_frame(void) {
 static struct registers* deliver(struct registers* r, const struct info64* info) {
     unsigned number = info->number; struct action action = actions[number];
     if (action.handler == 1 || (!action.handler && default_ignore(number))) return r;
-    if (!action.handler) { user_termination_signal = number; user_result = 128 + number; return NULL; }
+    if (!action.handler) {
+        unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, uint64_t address);   /* crashlog.c: report + core */
+        unsigned core = crashlog_user_signal(r, number, info->code, info->data[0]);
+        user_termination_signal = number | core; user_result = 128 + number; return NULL;
+    }
+    rseq_signal_deliver(r);   /* an interrupted rseq critical section restarts at its abort handler (kabi3.c) */
     uint64_t top = r->rsp;
     bool use_alt = (action.flags & SA_ONSTACK) && !(alternate.flags & 2) && !on_altstack(top);
     if (use_alt) top = alternate.sp + alternate.size;

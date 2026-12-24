@@ -201,13 +201,22 @@ static bool ab_scan(EFI_HANDLE esp_device, struct ab_volume* v, UINTN* seen_fs, 
     return false;
 }
 /* The root file system with /boot/nexus/bootctl. Firmware may not have connected the root disk's controller (it is not
- * the boot device): if nothing is found, connect every handle (as a boot manager's "connect all") and look again. */
+ * the boot device): if nothing is found, connect the PCI storage and USB controllers (not "connect all": that started
+ * the firmware's network stack too - ~180 ms per boot without A/B slots and a slower ExitBootServices; boot3 M4) and
+ * look again. */
+typedef struct { void* poll[2]; void* mem[2]; void* io[2]; EFI_STATUS (*pci_read)(void* self, uint32_t width, uint32_t offset, UINTN count, void* buffer); } AB_PCI_IO;
+static const EFI_GUID pci_io_guid = {0x4CF5B200, 0x68B8, 0x4CA5, {0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A}};
 typedef EFI_STATUS (*ab_connect_fn)(EFI_HANDLE controller, EFI_HANDLE* drivers, void* remaining, bool recursive);
 static bool ab_find_root(EFI_HANDLE esp_device, struct ab_volume* v) {
     UINTN fs = 0, ext4 = 0, count = 0; EFI_HANDLE* handles = NULL;
     if (ab_scan(esp_device, v, &fs, &ext4)) return true;
-    if (!EFI_ERROR(((ab_locate_buffer_fn)bs->locate_handle_buffer)(0, NULL, NULL, &count, &handles)))
-        for (UINTN i = 0; i < count; i++) ((ab_connect_fn)bs->connect_controller)(handles[i], NULL, NULL, true);
+    if (!EFI_ERROR(((ab_locate_buffer_fn)bs->locate_handle_buffer)(2, &pci_io_guid, NULL, &count, &handles)))
+        for (UINTN i = 0; i < count; i++) {
+            AB_PCI_IO* pci; uint32_t class_code = 0;
+            if (EFI_ERROR(bs->handle_protocol(handles[i], &pci_io_guid, (void**)&pci)) || EFI_ERROR(pci->pci_read(pci, 2, 8, 1, &class_code))) continue;
+            if (class_code >> 24 == 0x01 || class_code >> 16 == 0x0C03)   /* mass storage (IDE, SATA, NVMe, SCSI, virtio-blk), USB */
+                ((ab_connect_fn)bs->connect_controller)(handles[i], NULL, NULL, true);
+        }
     fs = ext4 = 0;
     bool found = ab_scan(esp_device, v, &fs, &ext4);
     if (!found && ext4 + fs) {
@@ -265,10 +274,10 @@ static const char* ab_cmdline_value(const char* cmdline, const char* key, char* 
     return NULL;
 }
 static bool ab_kernel_header(const uint8_t* kernel, uint64_t size) {
-    for (uint64_t at = 0; at + sizeof(struct nexus_kernel_header) <= size && at < 0x10000; at += 8) {
+    for (uint64_t at = 0; at + NEXUS_KERNEL_HEADER_V1_SIZE <= size && at < 0x10000; at += 8) {
         const struct nexus_kernel_header* h = (const void*)(kernel + at);
-        if (h->magic == NEXUS_KERNEL_MAGIC) return h->version == 1 && h->load_address == 0x100000 && h->entry64 >= h->load_address &&
-                                                   h->entry64 < h->load_address + size;
+        if (h->magic == NEXUS_KERNEL_MAGIC)
+            return kernel_header_ok(h, at, size);
     }
     return false;
 }

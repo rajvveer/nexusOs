@@ -53,6 +53,7 @@ static const struct { const char* action; const char* what; } WHAT[] = {
     {AURORA_ACTION_ACCOUNTS, "change user accounts"}, {AURORA_ACTION_EXEC, "run a program as an administrator"},
     {"org.nexus.network.configure", "change the network settings"}, {"org.nexus.network.vpn", "connect or disconnect a VPN"},
     {"org.nexus.settings.datetime", "set the date and time"}, {"org.nexus.settings.hostname", "change the computer's name"},
+    {"org.nexus.disks.manage", "manage disks (erase, check, encrypt)"},
 };
 static char action[128], app_name[96], what[160], who[160], typed[256], status_line[160], **program;
 static int typed_len, failures, pass_fd = -1;

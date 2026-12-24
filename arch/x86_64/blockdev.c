@@ -6,6 +6,9 @@
 #include "../../kernel/ata.h"
 #include "../../kernel/pci.h"
 #include "storage_util.h"
+#include "cgroup.h"
+void kernel_io_sleep(void* channel, uint64_t deadline);
+unsigned spin_held_count(void);
 
 #define BLOCK_PAGE 32              /* device slots per page; pages are allocated as slots are first used, never freed */
 #define BLOCK_PAGES 16
@@ -108,9 +111,10 @@ void block_irq_detach(pci_device_t* pci, unsigned irq, void* context) {
 }
 /* One step of a completion wait. Device interrupts reach only the bootstrap CPU: there it halts until
  * a storage interrupt (or the tick); application processors, and devices without an interrupt, poll. */
+extern volatile bool block_poll_only;   /* crashlog.c: a panic record is being written (no sleeps, no IRQ waits) */
 void block_wait(unsigned irq) {
-    if (block_io_sleep()) return;   /* task context: sleep without the big lock (blockio.c) */
-    if (!irq || cpu_self()->index) {
+    if (!block_poll_only && block_io_sleep()) return;   /* task context: sleep without the big lock (blockio.c) */
+    if (!irq || cpu_self()->index || block_poll_only) {
         /* Polling: pace register reads (~4 us apart). In a VM every MMIO read is an exit that takes the
          * device model's global lock, and a tight loop of them delays the very completion awaited.
          * Shootdowns aimed at this CPU are answered meanwhile (the big lock is held here). */
@@ -191,14 +195,24 @@ static bool io_allowed(void) {
     if (!block_io_busy()) { block_io_request_start(); return true; }
     vga_print("[64] BLOCKIO request from a task-less context while a disk wait sleeps (refused)\n"); return false;
 }
+/* cgroup io controller (cgroup.c): io.stat per device, io.max delays a request issued from a context that may sleep
+ * (a disk wait: the caller keeps the I/O path, as for the transfer itself) */
+static void io_cgroup(struct block_device* dev, uint32_t count, bool write) {
+    uint64_t delay = cgroup_io_account(dev->major, dev->minor, (uint64_t)count * dev->block_size, write, false);
+    static int channel;
+    if (delay && cpu_self()->task && kernel_lock_held() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u))
+        kernel_io_sleep(&channel, native_clock_ns() + delay);
+}
 int block_read(struct block_device* dev, uint64_t lba, uint32_t count, void* buffer) {
     if (!count) return 0;
     if (!in_range(dev, lba, count, buffer) || !io_allowed()) return -1;
+    if (cgroup_tracking) io_cgroup(dev, count, false);
     return dev->ops->read(dev, lba, count, buffer) < 0 ? -1 : 0;
 }
 int block_write(struct block_device* dev, uint64_t lba, uint32_t count, const void* buffer) {
     if (!count) return 0;
     if (!in_range(dev, lba, count, buffer) || !io_allowed()) return -1;
+    if (cgroup_tracking) io_cgroup(dev, count, true);
     if (dev->ops->write(dev, lba, count, buffer) < 0) { dev->flush_pending = true; return -1; }
     dev->flush_pending = true;
     return 0;

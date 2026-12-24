@@ -50,6 +50,9 @@ const struct block_partition* ext4_dev_partition(void); /* the mounted volume (s
 #define EXT4_ATTR_CTIME 32
 struct ext4_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; };
 int  ext4_setattr(fat32_file_t* file, const struct ext4_attr* attr);
+/* extended attributes (op 0 get, 1 set, 2 list, 3 remove; flags XATTR_CREATE 1 / XATTR_REPLACE 2): user., trusted.,
+ * security. in the inode body (read/write) and a Linux xattr block (read); the caller checks permissions */
+int64_t ext4_xattr(fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags);
 
 struct ext4_volume { uint64_t block_size, blocks, free_blocks, files, free_files; uint32_t fsid[2]; };
 int  ext4_statfs(struct ext4_volume* volume);

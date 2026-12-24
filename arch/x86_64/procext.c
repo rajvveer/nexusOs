@@ -5,15 +5,19 @@
 #include "uaccess.h"
 #include "../../kernel/string.h"
 #include "swap.h"
+#include "random.h"
+#include "cgroup.h"
 
 /* Global entries; a trailing '/' marks a directory. */
 static const char* const globals[] = {
     "stat", "uptime", "loadavg", "version", "filesystems", "mounts", "sys/",
     "sys/fs/", "sys/fs/inotify/", "sys/fs/inotify/max_user_watches", "sys/fs/inotify/max_user_instances",
     "sys/fs/inotify/max_queued_events", "sys/fs/file-max", "sys/fs/nr_open",
-    "sys/kernel/", "sys/kernel/osrelease", "sys/kernel/ostype", "sys/kernel/hostname", "sys/kernel/pid_max",
+    "sys/kernel/", "sys/kernel/osrelease", "sys/kernel/ostype", "sys/kernel/hostname", "sys/kernel/domainname", "sys/kernel/pid_max",
     "sys/kernel/threads-max", "sys/kernel/ngroups_max", "sys/kernel/cap_last_cap", "sys/kernel/unprivileged_userns_clone",
-    "sys/kernel/random/", "sys/kernel/random/boot_id", "sys/kernel/random/uuid", "sys/kernel/yama/", "sys/kernel/yama/ptrace_scope",
+    "sys/kernel/random/", "sys/kernel/random/boot_id", "sys/kernel/random/entropy_avail", "sys/kernel/random/poolsize",   /* random.c */
+    "sys/kernel/random/urandom_min_reseed_secs", "sys/kernel/random/uuid", "sys/kernel/random/write_wakeup_threshold",
+    "sys/kernel/yama/", "sys/kernel/yama/ptrace_scope",
     "sys/kernel/randomize_va_space", "sys/kernel/kptr_restrict", "sys/kernel/dmesg_restrict",
     "sys/kernel/seccomp/", "sys/kernel/seccomp/actions_avail", "sys/kernel/seccomp/actions_logged",
     "sys/user/", "sys/user/max_user_namespaces", "sys/vm/", "sys/vm/overcommit_memory", "sys/vm/max_map_count",
@@ -24,6 +28,9 @@ static const char* const globals[] = {
     "net/igmp", "net/igmp6", "net/packet", "net/netstat", "net/sockstat", "net/sockstat6", "net/dev_mcast", "net/nf_conntrack",
     "net/unix", "net/protocols", "net/wireless", "net/mcfilter", "net/mcfilter6",
     "kallsyms",                                                                     /* kernel symbols (addresses gated by kptr_restrict + CAP_SYSLOG) */
+    "kmemleak",                                                                     /* memdebug.c: suspected kernel leaks (debug kernel; scans at offset 0) */
+    "sys/kernel/nexus_crash_dir",                                                   /* crashlog.c: this boot's crash report directory (Aurora) */
+    "sysrq-trigger",                                                                /* crashlog.c: root writes c (crash), t (tasks), w (blocked), l (backtrace), s (sync) */
     "cmdline",                                                                    /* the kernel command line (bootslot.c) */
     "partitions",                                                                   /* blkdev_node.c */
     "mdstat",                                                                       /* md.c */
@@ -31,14 +38,35 @@ static const char* const globals[] = {
     "sysvipc/", "sysvipc/shm", "sysvipc/sem", "sysvipc/msg", "sys/kernel/sem", "sys/kernel/msgmax", "sys/kernel/msgmnb",   /* sysvipc.c */
     "sys/kernel/msgmni", "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced",
     "interrupts", "timer_list",                                                     /* tick.c: interrupt counts, tickless idle state */
+    /* sound.c: playback substreams and their owners (per-application volume, desk3) */
+    "asound/", "asound/card0/", "asound/card0/pcm0p/", "asound/card0/pcm0p/sub0/", "asound/card0/pcm0p/sub0/status",
+    "asound/card0/pcm0p/sub1/", "asound/card0/pcm0p/sub1/status", "asound/card0/pcm0p/sub2/",
+    "asound/card0/pcm0p/sub2/status", "asound/card0/pcm0p/sub3/", "asound/card0/pcm0p/sub3/status",
+    "asound/card0/pcm0p/sub4/", "asound/card0/pcm0p/sub4/status", "asound/card0/pcm0p/sub5/",
+    "asound/card0/pcm0p/sub5/status", "asound/card0/pcm0p/sub6/", "asound/card0/pcm0p/sub6/status",
+    "asound/card0/pcm0p/sub7/", "asound/card0/pcm0p/sub7/status", "asound/card1/", "asound/card1/pcm0p/",
+    "asound/card1/pcm0p/sub0/", "asound/card1/pcm0p/sub0/status", "asound/card1/pcm0p/sub1/",
+    "asound/card1/pcm0p/sub1/status", "asound/card1/pcm0p/sub2/", "asound/card1/pcm0p/sub2/status",
+    "asound/card1/pcm0p/sub3/", "asound/card1/pcm0p/sub3/status", "asound/card1/pcm0p/sub4/",
+    "asound/card1/pcm0p/sub4/status", "asound/card1/pcm0p/sub5/", "asound/card1/pcm0p/sub5/status",
+    "asound/card1/pcm0p/sub6/", "asound/card1/pcm0p/sub6/status", "asound/card1/pcm0p/sub7/",
+    "asound/card1/pcm0p/sub7/status",
+    "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/kernel/tainted", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
+    "sys/fs/pipe-max-size", "sys/fs/pipe-user-pages-soft", "sys/fs/pipe-user-pages-hard", "sys/fs/lease-break-time", "sys/fs/leases-enable",
+    "sys/kernel/version", "sys/kernel/printk", "sys/kernel/core_pattern", "sys/kernel/core_uses_pid", "sys/kernel/keys/",
+    "sys/kernel/keys/root_maxkeys", "sys/kernel/keys/root_maxbytes", "sys/kernel/keys/maxkeys", "sys/kernel/keys/maxbytes",
+    "sys/kernel/keys/gc_delay", "sys/kernel/msg_next_id", "sys/kernel/sem_next_id", "sys/kernel/shm_next_id",   /* kabi3.c, sysvipc.c */
+    "sys/fs/mqueue/msg_max", "sys/fs/mqueue/msgsize_max", "sys/fs/mqueue/msg_default", "sys/fs/mqueue/msgsize_default",
+    "cgroups",                                                                      /* cgroup.c: controllers */
+    "sys/kernel/overflowuid", "sys/kernel/overflowgid",                             /* cont3: bubblewrap (flatpak) reads them */
 };
 unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
 #define GLOBALS (sizeof(globals) / sizeof(globals[0]))
 static const char* const process_files[] = {"status", "stat", "statm", "cmdline", "comm", "environ", "maps", "mounts", "mountinfo", "oom_score_adj", "mem",
-                                            "smaps", "smaps_rollup", "oom_score"};
+                                            "smaps", "smaps_rollup", "oom_score", "syscall", "cgroup"};   /* kabi3: syscall; cont3: cgroup */
 #define TASK_FILES (sizeof(process_files) / sizeof(process_files[0]))
-enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE };
+enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, SYSCALL, CGROUP };
 
 static unsigned entry_length(const char* entry) { unsigned n = strlen(entry); return n && entry[n - 1] == '/' ? n - 1 : n; }
 int procext_global(const char* path) {
@@ -85,6 +113,7 @@ int procext_task(const char* name) {
     return -1;
 }
 const char* procext_task_name(unsigned index) { return index < TASK_FILES ? process_files[index] : NULL; }
+bool procext_task_zombie(unsigned index) { return index == STATUS || index == STAT || index == STATM || index == CMDLINE || index == COMM; }   /* kabi3 */
 static bool vm_sysctl(unsigned index) { return index < GLOBALS && !strncmp(globals[index], "sys/vm/", 7) && globals[index][7] && strcmp(globals[index], "sys/vm/overcommit_memory") && strcmp(globals[index], "sys/vm/max_map_count"); }
 uint32_t procext_mode(bool task, unsigned index) {
     if (!task && index >= NETPROC_BASE) return netproc_mode(index - NETPROC_BASE);
@@ -95,11 +124,15 @@ uint32_t procext_mode(bool task, unsigned index) {
         if (!strcmp(n, "sys/kernel/seccomp/actions_logged") || !strcmp(n, "sys/kernel/kptr_restrict") ||
             !strcmp(n, "sys/kernel/dmesg_restrict") || !strcmp(n, "sys/kernel/randomize_va_space")) return 0100644;
         if (!strcmp(n, "kallsyms")) return native_get_kptr_restrict() >= 2 ? 0100400 : 0100444;   /* kptr_restrict=2: root only */
+        if (!strncmp(n, "sys/kernel/random/", 18) && n[18]) return random_sysctl_mode(n + 18);
+        if (!strcmp(n, "sysrq-trigger")) return 0100200;
     }
     return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : 0100444;
 }
 /* /proc/sys/vm writes (proc.c checked the mode for the opener): the value from the start of the buffer. */
 int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
+    if (index < GLOBALS && !strncmp(globals[index], "sys/kernel/random/", 18) && globals[index][18])   /* random.c (accepted, ignored) */
+        return random_sysctl_write(globals[index] + 18, address, count);
     if (index < GLOBALS && sysvipc_proc_mode(globals[index]) == 0100644) {   /* sysvipc.c sysctls */
         char text[96]; if (!count) return 0; if (count >= sizeof(text)) return -22;
         if (!accessible(address, count, false)) return -14;
@@ -124,6 +157,12 @@ int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
         else if (!strcmp(globals[index], "sys/kernel/dmesg_restrict")) { if (v > 1) return -22; native_set_dmesg_restrict(v); }
         else { if (v > 2) return -22; native_set_randomize(v); }
         return (int64_t)count;
+    }
+    if (index < GLOBALS && !strcmp(globals[index], "sysrq-trigger")) {   /* crashlog.c: Linux magic SysRq, root only */
+        if (!credentials_capable(credentials_current(), NULL, 21 /* CAP_SYS_ADMIN */)) return -1;
+        char key; if (!count) return 0; if (!accessible(address, 1, false)) return -14;
+        copy_from_user(&key, (const void*)address, 1); int64_t crashlog_sysrq(char key); int64_t error = crashlog_sysrq(key);
+        return error < 0 ? error : (int64_t)count;
     }
     if (!vm_sysctl(index)) return -13;
     if (!count) return 0;
@@ -180,14 +219,10 @@ static void hundredths(struct output* out, uint64_t ns) {
     decimal(out, ns / 1000000000ULL); text(out, ".");
     uint64_t fraction = ns % 1000000000ULL / 10000000ULL; if (fraction < 10) text(out, "0"); decimal(out, fraction);
 }
-static void uuid(struct output* out, const uint8_t bytes[16]) {
-    for (unsigned i = 0; i < 16; i++) { if (i == 4 || i == 6 || i == 8 || i == 10) text(out, "-"); hexadecimal(out, bytes[i], 2); }
-    text(out, "\n");
-}
 /* /proc/kallsyms: "ADDRESS TYPE name" per line, like Linux. The address is shown only when kptr_restrict is 0 and the
  * reader has CAP_SYSLOG; otherwise it is all-zero (the kernel.map on the host symbolizes offline). The symbol table is
  * the compact blob linked into the .kallsyms section (gen_kallsyms.py, build.py); weak symbols so a kernel built
- * without it just yields an empty file. Addresses assume no KASLR slide (the kernel runs at its link addresses). */
+ * without it just yields an empty file. The table holds link addresses: revealed ones get the KASLR slide (kaslr.c). */
 extern const uint8_t kallsyms_blob[] __attribute__((weak));
 extern const uint8_t kallsyms_blob_end[] __attribute__((weak));
 static void kallsyms_emit(struct output* out) {
@@ -199,7 +234,7 @@ static void kallsyms_emit(struct output* out) {
         if (p + 10 > end) break;
         uint64_t addr; memcpy(&addr, p, 8); uint8_t type = p[8], len = p[9]; p += 10;
         if (p + len > end) break;
-        hexadecimal(out, reveal ? addr : 0, 16);
+        hexadecimal(out, reveal ? addr + kaslr_info.slide : 0, 16);
         text(out, " "); { char t[2] = {(char)type, 0}; text(out, t); } text(out, " ");
         char name[256]; memcpy(name, p, len); name[len] = 0; text(out, name); text(out, "\n");
         p += len;
@@ -208,17 +243,22 @@ static void kallsyms_emit(struct output* out) {
 /* The mount table (mount.c): the root, the virtual filesystems and every mounted filesystem. In mountinfo the
  * ids match name_to_handle_at/statx (20 + device) and device numbers match stat st_dev. */
 unsigned mount_proc_text(char* out, unsigned capacity, bool mountinfo);
-static void mount_table(struct output* out, bool info) {
+static void mount_table(struct output* out, bool info, uint32_t tid) {   /* tid: that task's mount namespace and root (0: the caller's) */
     char* buffer = (void*)arena_alloc(32768); if (!buffer) { out->error = -12; return; }
-    unsigned length = mount_proc_text(buffer, 32768, info); emit(out, buffer, length);
+    struct filesystem_state* saved = filesystem_current(), *view = tid ? task_filesystem(tid) : NULL;
+    if (view) filesystem_activate(view);
+    unsigned length = mount_proc_text(buffer, 32768, info);
+    if (view) filesystem_activate(saved);
+    emit(out, buffer, length);
     arena_free((uint64_t)buffer, 32768);
 }
-static void mounts(struct output* out) { mount_table(out, false); }
-static void mountinfo(struct output* out) { mount_table(out, true); }
-static uint8_t boot_id[16]; static bool boot_id_ready;
+static void mounts(struct output* out) { mount_table(out, false, 0); }
+unsigned sound_proc_status(unsigned card, unsigned sub, char* out, unsigned capacity);   /* sound.c */
 static void global_file(struct output* out, unsigned index) {
     const char* name = globals[index];
-    if (!strcmp(name, "stat")) {
+    if (!strncmp(name, "asound/card", 11) && strlen(name) == 30) {   /* asound/cardN/pcm0p/subM/status */
+        char status[512]; sound_proc_status((unsigned)(name[11] - '0'), (unsigned)(name[22] - '0'), status, sizeof(status)); text(out, status);
+    } else if (!strcmp(name, "stat")) {
         uint64_t busy[MAX_CPUS] = {0}, uptime = native_clock_ns(), total_busy = 0, total_idle = 0; unsigned running = 0, count = 0;
         task_cpu_usage(busy, &running, &count);
         unsigned online = 0; for (unsigned c = 0; c < MAX_CPUS; c++) if (cpus[c].online || c == 0) online = c + 1;
@@ -249,7 +289,8 @@ static void global_file(struct output* out, unsigned index) {
         else { int n = sysvipc_proc_text(name, buffer, 262144); if (n < 0) out->error = n; else emit(out, buffer, (uint64_t)n); arena_free((uint64_t)buffer, 262144); }
     }
     else if (!strcmp(name, "filesystems")) text(out, "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tpipefs\nnodev\tsockfs\n\tvfat\n"
-                                                   "\text4\n\texfat\n\tiso9660\nnodev\tfuse\n\tfuseblk\nnodev\tfusectl\n");
+                                                   "\text4\n\texfat\n\tiso9660\nnodev\tfuse\n\tfuseblk\nnodev\tfusectl\nnodev\tcgroup2\nnodev\tmqueue\nnodev\toverlay\n");
+    else if (!strcmp(name, "cgroups")) { char buffer[512]; int n = cgroup_proc_cgroups(buffer, sizeof(buffer)); emit(out, buffer, n > 0 ? (uint64_t)n : 0); }
     else if (!strcmp(name, "mounts")) mounts(out);
     else if (!strcmp(name, "partitions")) { char buffer[4096]; storage_proc_partitions(buffer, sizeof(buffer)); text(out, buffer); }
     else if (!strcmp(name, "mdstat")) { char buffer[4096]; md_proc_mdstat(buffer, sizeof(buffer)); text(out, buffer); }
@@ -274,17 +315,9 @@ static void global_file(struct output* out, unsigned index) {
         if (!buffer) out->error = -12;
         else { if (netif_proc_text(name + 4, buffer, 65536)) text(out, buffer); else out->error = -2; arena_free((uint64_t)buffer, 65536); }
     }
-    else if (!strcmp(name, "sys/kernel/random/boot_id") || !strcmp(name, "sys/kernel/random/uuid")) {
-        uint8_t fresh[16], *value = fresh;
-        if (!strcmp(name, "sys/kernel/random/boot_id")) {
-            if (!boot_id_ready && native_random(boot_id, 16)) { boot_id[6] = (boot_id[6] & 15) | 0x40; boot_id[8] = (boot_id[8] & 0x3F) | 0x80; boot_id_ready = true; }
-            if (!boot_id_ready) { out->error = -11; return; }
-            value = boot_id;
-        } else {
-            if (!native_random(fresh, 16)) { out->error = -11; return; }
-            fresh[6] = (fresh[6] & 15) | 0x40; fresh[8] = (fresh[8] & 0x3F) | 0x80;
-        }
-        uuid(out, value);
+    else if (!strncmp(name, "sys/kernel/random/", 18) && name[18]) {   /* boot_id, uuid, entropy_avail, ... (random.c) */
+        char value[48]; int n = random_sysctl_text(name + 18, value, sizeof(value));
+        if (n < 0) out->error = n; else emit(out, value, (uint64_t)n);
     } else if (!strcmp(name, "sys/kernel/randomize_va_space")) {
         decimal(out, (uint64_t)(unsigned)native_get_randomize()); text(out, "\n");   /* ASLR level 0/1/2, honoured by the ELF loader */
     } else if (!strcmp(name, "sys/kernel/kptr_restrict")) {
@@ -293,6 +326,13 @@ static void global_file(struct output* out, unsigned index) {
         decimal(out, (uint64_t)(unsigned)native_get_dmesg_restrict()); text(out, "\n");
     } else if (!strcmp(name, "kallsyms")) {
         kallsyms_emit(out);
+    } else if (!strcmp(name, "sys/kernel/nexus_crash_dir")) {
+        const char* crashlog_archive_dir(void); const char* dir = crashlog_archive_dir(); if (*dir) { text(out, dir); text(out, "\n"); }
+    } else if (!strcmp(name, "kmemleak")) {
+        unsigned memdebug_kmemleak_text(char* out, unsigned capacity, bool rescan);
+        char* buffer = (void*)arena_alloc(65536);
+        if (!buffer) out->error = -12;
+        else { unsigned n = memdebug_kmemleak_text(buffer, 65536, out->skip == 0); emit(out, buffer, n); arena_free((uint64_t)buffer, 65536); }
     } else if (!strcmp(name, "sys/kernel/seccomp/actions_avail") || !strcmp(name, "sys/kernel/seccomp/actions_logged")) {
         char buffer[128]; unsigned n = seccomp_actions_text(name[18] == 'l', buffer, sizeof(buffer)); emit(out, buffer, n);   /* seccomp.c */
     } else if (!strcmp(name, "sys/kernel/yama/ptrace_scope")) {
@@ -306,7 +346,7 @@ static void global_file(struct output* out, unsigned index) {
             {"sys/kernel/osrelease", "6.12.0-nexusos-amd64\n"}, {"sys/kernel/ostype", "Linux\n"},
             {"sys/kernel/pid_max", "4194304\n"}, {"sys/kernel/threads-max", "63431\n"}, {"sys/kernel/ngroups_max", "65536\n"},
             {"sys/kernel/cap_last_cap", "40\n"}, {"sys/kernel/unprivileged_userns_clone", "1\n"},
-            {"sys/user/max_user_namespaces", "15000\n"}, {"sys/vm/overcommit_memory", "0\n"}, {"sys/vm/max_map_count", "65530\n"},
+            {"sys/user/max_user_namespaces", "15000\n"}, {"sys/kernel/overflowuid", "65534\n"}, {"sys/kernel/overflowgid", "65534\n"}, {"sys/vm/overcommit_memory", "0\n"}, {"sys/vm/max_map_count", "65530\n"},
         };
         for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) if (!strcmp(name, values[i].name)) { text(out, values[i].value); return; }
         out->error = -21;
@@ -323,7 +363,7 @@ static void memory_range(struct output* out, struct address_space* space, uint64
     }
 }
 static void task_file(struct output* out, unsigned index, uint32_t tid, bool thread) {
-    struct task_info info; if (!task_info(tid, thread, &info)) { out->error = -3; return; }
+    struct task_info info; if (!task_info(tid, thread, &info) && (thread || !task_zombie_info(tid, &info))) { out->error = -3; return; }   /* kabi3: zombies */
     uint64_t stack = 0, data = 0, size = info.space ? space_virtual_bytes(info.space, &stack, &data) : 0;
     uint64_t resident = info.space ? space_resident_pages(info.space) : 0, swapped = 0;
     if (index == STATUS && info.space) { struct vm_usage usage; vm_space_usage(info.space, &usage); swapped = usage.swap; }
@@ -332,7 +372,7 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
     switch (index) {
     case STATUS:
         text(out, "Name:\t"); text(out, info.name); text(out, "\nState:\t"); emit(out, &info.state, 1);
-        text(out, info.state == 'R' ? " (running)" : info.state == 'T' ? " (stopped)" : info.state == 'D' ? " (disk sleep)" : " (sleeping)");
+        text(out, info.state == 'R' ? " (running)" : info.state == 'T' ? " (stopped)" : info.state == 'D' ? " (disk sleep)" : info.state == 'Z' ? " (zombie)" : " (sleeping)");
         text(out, "\nTgid:\t"); decimal(out, pid); text(out, "\nNgid:\t0\nPid:\t"); decimal(out, thread ? id : pid);
         text(out, "\nPPid:\t"); decimal(out, ppid); text(out, "\nTracerPid:\t0\nUid:");
         for (unsigned k = 0; k < 4; k++) { text(out, "\t"); decimal(out, info.uid[k]); }
@@ -345,6 +385,11 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         text(out, " kB\nVmRSS:\t"); padded(out, resident * 4, 8); text(out, " kB\nVmData:\t"); padded(out, data / 1024, 8);
         text(out, " kB\nVmStk:\t"); padded(out, stack / 1024, 8); text(out, " kB\nVmSwap:\t"); padded(out, swapped * 4, 8);
         text(out, " kB\nThreads:\t"); decimal(out, info.threads);
+        { struct credentials* task_credentials(uint32_t tid); bool credentials_status_caps(const struct credentials* c, uint64_t caps[5]);   /* sec3 */
+          static const char* const cap_lines[5] = {"\nCapInh:\t", "\nCapPrm:\t", "\nCapEff:\t", "\nCapBnd:\t", "\nCapAmb:\t"};
+          uint64_t caps[5]; bool nnp = credentials_status_caps(task_credentials(tid), caps);
+          for (unsigned k = 0; k < 5; k++) { text(out, cap_lines[k]); hexadecimal(out, caps[k], 16); }
+          text(out, "\nNoNewPrivs:\t"); decimal(out, nnp); }
         { int sc_mode; unsigned sc_filters; task_seccomp_info(tid, &sc_mode, &sc_filters);
           text(out, "\nSeccomp:\t"); decimal(out, (uint64_t)sc_mode); text(out, "\nSeccomp_filters:\t"); decimal(out, sc_filters); }
         text(out, "\nCpus_allowed_list:\t0-"); decimal(out, cpu_count ? cpu_count - 1 : 0);
@@ -374,10 +419,17 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         break;
     }
     case COMM: text(out, info.name); text(out, "\n"); break;
-    case MOUNTS: mounts(out); break;
-    case MOUNTINFO: mountinfo(out); break;
+    case MOUNTS: mount_table(out, false, tid); break;
+    case MOUNTINFO: mount_table(out, true, tid); break;
     case OOM_SCORE_ADJ: signed_decimal(out, info.oom_score_adj); text(out, "\n"); break;
     case OOM_SCORE: { uint64_t score = 0; if (info.space) reclaim_oom_badness(info.space, info.oom_score_adj, &score); decimal(out, score); text(out, "\n"); break; }
+    case SYSCALL: {   /* kabi3: Linux proc_pid_syscall (ptrace access) */
+        if (!task_inspect_allowed(tid)) { out->error = -13; break; }
+        char line[200]; int n = task_syscall_text(thread ? info.tid : info.pid, line, sizeof(line));
+        if (n < 0) out->error = n; else emit(out, line, (uint64_t)n);
+        break;
+    }
+    case CGROUP: { char buffer[1100]; int n = cgroup_proc_text(tid, buffer, sizeof(buffer)); if (n < 0) out->error = n; else emit(out, buffer, (uint64_t)n); break; }   /* cgroup.c */
     case SMAPS: case SMAPS_ROLLUP: {   /* reads the live space (Linux binds it at open; proc.c does that for maps) */
         if (!task_inspect_allowed(tid)) { out->error = -13; break; }   /* addresses: ptrace read access, like maps */
         char* buffer = (void*)page_alloc(); if (!buffer) { out->error = -12; break; }

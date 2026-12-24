@@ -25,6 +25,8 @@ static const struct settings_page* const pages[] = {
     &settings_a11y,
     &settings_sound,
     &settings_appearance,
+    &settings_privacy,   /* Privacy & Security: Screen Recording (aurora_settings_privacy.c, desk3) */
+    &settings_datetime, &settings_defaults, &settings_startup, &settings_storage,   /* Date & Time, Default Apps, Login Items, Storage (desk3) */
 };
 #define PAGE_COUNT ((int)(sizeof(pages) / sizeof(pages[0])))
 #define SIDEBAR_W 200

@@ -199,16 +199,19 @@ def build():
     if not (sdk/'generated.json').is_file():raise RuntimeError('Prepare the verified Wayland SDK before building Aurora')
     desktop=module('aurora_desktop',HERE/'desktop.py');compiler=module('aurora_compiler',HERE/'build.py')
     desktop.build()
-    sources=['aurora_app.c','aurora_extra.c','aurora_graphics.c','aurora_text.c','aurora_settings.c','aurora_settings_displays.c','aurora_settings_users.c','aurora_settings_keyboard.c','aurora_settings_a11y.c','aurora_settings_upgrade.c','aurora_settings_sound.c','aurora_auth.c','aurora_network.c','aurora_wifi.c','aurora_places.c','aurora_settings_appearance.c','aurora_dialogs.c','aurora_notifications.c','aurora_authdialog.c','aurora_a11y_client.c','aurora_clipboard_app.c']   # System Settings pages: aurora_settings.h
+    sources=['aurora_app.c','aurora_extra.c','aurora_graphics.c','aurora_text.c','aurora_settings.c','aurora_settings_displays.c','aurora_settings_users.c','aurora_settings_keyboard.c','aurora_settings_a11y.c','aurora_settings_upgrade.c','aurora_settings_sound.c','aurora_auth.c','aurora_network.c','aurora_wifi.c','aurora_places.c','aurora_settings_appearance.c','aurora_dialogs.c','aurora_notifications.c','aurora_authdialog.c','aurora_a11y_client.c','aurora_clipboard_app.c','aurora_sharepicker.c','aurora_screenshot.c','aurora_activity.c','aurora_settings_privacy.c','aurora_trash.c',
+        'aurora_apps2.c','aurora_mime.c','aurora_archive.c','aurora_archive_app.c','aurora_textedit.c','aurora_image.c','aurora_preview.c','aurora_player.c','aurora_diskutil.c','aurora_files_more.c',
+        'aurora_settings_datetime.c','aurora_settings_defaults.c','aurora_settings_startup.c','aurora_settings_storage.c']   # desk3 round 2: aurora_apps2.h   # System Settings pages: aurora_settings.h
     legacy=['macui','gui','font','gfx','theme','appui','calculator','calendar','paint','minesweeper']
+    media=module('aurora_media_install',HERE/'media_install.py').prepare_sdk()   # zlib/lzma/zstd/stb/FFmpeg headers (libraries: dlopen, libz linked)
     compiler.run(compiler.compiler(),'cc','-target','x86_64-linux-gnu.2.41','-O2','-fPIE','-pie','-DNEXUS_HOSTED=1','-DNEXUS_AURORA=1',
-        '-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-Wall','-Wextra','-Werror','-I',sdk/'usr/include','-I',sdk,*desktop.text_flags(),
-        '-I',OUT/'protocol-sdk',*[HERE/name for name in sources],OUT/'protocol-sdk/fractional-scale-v1-protocol.c',OUT/'protocol-sdk/viewporter-protocol.c',*[ROOT/'kernel'/(name+'.c') for name in legacy],sdk/'xdg-shell-protocol.c',
+        '-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-Wall','-Wextra','-Werror','-I',sdk/'usr/include','-I',sdk,*desktop.text_flags(),'-idirafter',media,'-idirafter',media/'x86_64-linux-gnu',
+        '-I',OUT/'protocol-sdk',*[HERE/name for name in sources],OUT/'protocol-sdk/fractional-scale-v1-protocol.c',OUT/'protocol-sdk/viewporter-protocol.c',*[OUT/'protocol-sdk'/(k+'-protocol.c') for k in ('ext-foreign-toplevel-list-v1','ext-image-capture-source-v1','ext-image-copy-capture-v1')],*[ROOT/'kernel'/(name+'.c') for name in legacy],sdk/'xdg-shell-protocol.c',
         OUT/'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1',
-        OUT/'chrome-root/usr/lib/x86_64-linux-gnu/libxkbcommon.so.0.0.0','-o',OUT/'aurora_app.elf')
+        OUT/'chrome-root/usr/lib/x86_64-linux-gnu/libxkbcommon.so.0.0.0',OUT/'chrome-root/usr/lib/x86_64-linux-gnu/libz.so.1.3.1','-o',OUT/'aurora_app.elf')   # libz: Screenshot's PNGs
     compiler.run(compiler.compiler(),'cc','-target','x86_64-linux-gnu.2.41','-O2','-fPIE','-pie','-DNEXUS_HOSTED=1','-DNEXUS_AURORA=1',
         '-ffunction-sections','-fdata-sections','-Wl,--gc-sections','-Wall','-Wextra','-Werror',
-        ROOT/'tests/aurora_extra_test.c','-o',OUT/'aurora_extra_fixed_test.elf')
+        ROOT/'tests/aurora_extra_test.c',HERE/'aurora_trash.c',HERE/'aurora_mime.c','-o',OUT/'aurora_extra_fixed_test.elf')   # aurora_trash.c: Files' Trash (desk3)
 
 def publish(disk,legacy,evidence,result_file,artifacts=None):
     disk=Path(disk);legacy=Path(legacy)

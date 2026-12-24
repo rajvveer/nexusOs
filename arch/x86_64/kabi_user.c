@@ -611,7 +611,7 @@ static void misc(void) {
     unsigned cpu = 99, node = 99; CHECK(syscall(SYS_getcpu, &cpu, &node, NULL) == 0 && cpu < (unsigned)sysconf(_SC_NPROCESSORS_CONF) && node == 0);
     ERR(syscall(SYS_getcpu, (void*)8, NULL, NULL), EFAULT);
     CHECK(sched_getcpu() >= 0);
-    /* sched_getcpu (rseq unregistered: the vDSO's getcpu) agrees with the kernel whenever no migration came between */
+    /* sched_getcpu (glibc's rseq cpu_id since wave 3) agrees with the kernel whenever no migration came between */
     unsigned agreed = 0;
     for (unsigned i = 0; i < 2000; i++) {
         int a = sched_getcpu(); unsigned k; CHECK(syscall(SYS_getcpu, &k, NULL, NULL) == 0); int c = sched_getcpu();
@@ -686,9 +686,9 @@ static void misc(void) {
     kid = fork(); CHECK(kid >= 0); if (!kid) _exit(syscall(SYS_ioprio_get, 1, 0) == before_fork ? 0 : 1);
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     CHECK(syscall(SYS_ioprio_get, 2, 0) >= 0 && syscall(SYS_ioprio_set, 1, 0, 0) == 0 && syscall(SYS_ioprio_get, 1, 0) == (2 << 13 | 4));
-    ERR(syscall(SYS_rseq, NULL, 32, 0, 0x53053053), ENOSYS);   /* not implemented on purpose: glibc's fallback is used */
-    CHECK(&__rseq_size == NULL || __rseq_size == 0);
-    puts("[64] KABI MISC PASS: quotactl/quotactl_fd errno, getcpu, rseq fallback (glibc __rseq_size 0, sched_getcpu)");
+    ERR(syscall(SYS_rseq, NULL, 32, 0, 0x53053053), EINVAL);   /* wave 3: glibc registered this thread's area (kabi3.c) */
+    CHECK(&__rseq_size == NULL || __rseq_size >= 20);
+    puts("[64] KABI MISC PASS: quotactl/quotactl_fd errno, getcpu, rseq registered by glibc (sched_getcpu from cpu_id)");
 }
 /* /proc/mounts, /proc/self/mountinfo and statfs agree with each other and with Linux: filesystem magics, a real root
  * device, mountinfo major:minor = st_dev of the mount point (what findmnt, df and systemd match on). */

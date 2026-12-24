@@ -1,12 +1,13 @@
 /* FAT slots can move or be reused; live native inode identities must not. */
 #include "native.h"
+#include "kdebug.h"
 #include "../../kernel/string.h"
 
 struct slot_identity { uint64_t slot, inode; struct slot_identity* chain; };
 #define IDENTITIES_PER_PAGE 170
 #define IDENTITY_BUCKETS 4096
 struct identity_page { struct identity_page* next; unsigned used; struct slot_identity entries[IDENTITIES_PER_PAGE]; };
-struct disk_orphan { struct disk_orphan* next; fat32_file_t file; };
+struct disk_orphan { struct disk_orphan* next; fat32_file_t file; bool linkable; };   /* kabi3: linkable - an O_TMPFILE inode (Linux I_LINKABLE) */
 _Static_assert(sizeof(struct identity_page) <= 4096 && sizeof(struct disk_orphan) <= 4096, "inode metadata allocation");
 static struct identity_page* identities;
 static struct slot_identity* identity_buckets[IDENTITY_BUCKETS];
@@ -46,7 +47,20 @@ struct disk_orphan* disk_orphan_prepare(void) { return (void*)page_alloc(); }
 void disk_orphan_cancel(struct disk_orphan* orphan) { if (orphan) page_free((uint64_t)orphan); }
 void disk_orphan_adopt(struct disk_orphan* orphan, const fat32_file_t* file) {
     if (!orphan || !file->detached || !file->native_ino) panic("invalid detached inode");
-    orphan->file = *file; orphan->next = orphans; orphans = orphan;
+    orphan->file = *file; orphan->linkable = false; orphan->next = orphans; orphans = orphan;
+}
+/* ---- kabi3: O_TMPFILE (kernel.c): the orphan linkat(2) may name once (Linux I_LINKABLE); once named it is no orphan ---- */
+static struct disk_orphan* orphan_of(const fat32_file_t* file) {
+    for (struct disk_orphan* orphan = orphans; orphan; orphan = orphan->next)
+        if (!orphan->file.mount && disk_same_inode(&orphan->file, file)) return orphan;
+    return NULL;
+}
+void disk_orphan_mark_linkable(const fat32_file_t* file) { struct disk_orphan* orphan = orphan_of(file); if (orphan) orphan->linkable = true; }
+bool disk_orphan_linkable(const fat32_file_t* file) { struct disk_orphan* orphan = orphan_of(file); return orphan && orphan->linkable; }
+void disk_orphan_forget(const fat32_file_t* file) {
+    struct disk_orphan* orphan = orphan_of(file); if (!orphan) return;
+    struct disk_orphan** link = &orphans; while (*link != orphan) link = &(*link)->next;
+    *link = orphan->next; page_free((uint64_t)orphan);
 }
 static bool orphans_shut;   /* disk_orphan_shutdown ran: open orphans lost their chain owner on purpose */
 void disk_orphan_refresh(const fat32_file_t* file) {
@@ -57,6 +71,7 @@ void disk_orphan_refresh(const fat32_file_t* file) {
     panic("detached inode has no chain owner");
 }
 void disk_orphan_collect(void) {
+    KDEBUG_IO_OWNED("orphan collection");   /* stab3 debug kernel */
     struct disk_orphan** link = &orphans;
     while (*link) {
         struct disk_orphan* orphan = *link;

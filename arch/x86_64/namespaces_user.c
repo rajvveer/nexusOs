@@ -90,7 +90,7 @@ int main(int argc, char** argv) {
     CHECK(write(device, random_b, sizeof(random_b)) == sizeof(random_b) && lseek(device, 99, SEEK_SET) == 0 && close(device) == 0);
     device = open("/dev/null", O_RDWR); CHECK(device >= 0 && read(device, random_a, sizeof(random_a)) == 0);
     CHECK(syscall(SYS_write, device, (void*)1, 128) == 128 && close(device) == 0);
-    CHECK(open("/dev/urandom", O_WRONLY) == -1 && errno == EACCES);
+    { int pool = open("/dev/urandom", O_WRONLY); CHECK(pool >= 0 && write(pool, random_b, 16) == 16 && close(pool) == 0); }   /* 0666: mixes, no credit (Linux) */
     CHECK(open("/proc/self/ns/user", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP);
     puts("[64] DEVICE PASS: real random streams, null/zero semantics, metadata and device-directory entries");
     check_directory("/bin", "namespaces64"); check_directory("/proc/self/fd", "1");

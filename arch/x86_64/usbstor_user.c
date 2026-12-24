@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/blkpg.h>
 #include <linux/fs.h>
 #include <linux/hdreg.h>
@@ -90,7 +91,10 @@ static void phase_basic(void) {
     int ro = -1; CHECK(ioctl(fd, BLKROGET, &ro) == 0 && ro == 0);
     unsigned short rotational = 9; CHECK(ioctl(fd, BLKROTATIONAL, &rotational) == 0 && rotational == 0);
     struct hd_geometry g; CHECK(ioctl(fd, HDIO_GETGEO, &g) == 0 && g.heads == 255 && g.sectors == 63 && g.start == 0);
-    CHECK(ioctl(fd, BLKRRPART) == -1 && errno == EACCES);              /* needs CAP_SYS_ADMIN */
+    /* integ3: removable-drive owner rule (desk3): the owner of a hot-plugged USB drive may re-read its partitions and
+     * flush it - it can write the raw device anyway (Linux needs CAP_SYS_ADMIN; udisks does it as root after polkit) */
+    CHECK(ioctl(fd, BLKRRPART) == 0);
+    CHECK(ioctl(fd, BLKFLSBUF) == 0);
     CHECK(ioctl(fd, 0x12345678) == -1 && errno == ENOTTY);
     CHECK(lseek(fd, 0, SEEK_END) == (off_t)bytes);
     uint8_t mbr[512]; CHECK(pread(fd, mbr, 512, 0) == 512 && mbr[510] == 0x55 && mbr[511] == 0xAA);
@@ -155,6 +159,19 @@ static void phase_basic(void) {
     CHECK(open("/dev/sda9", O_RDONLY) == -1 && errno == ENOENT);
     say("BASIC PASSED: nodes, stat, block ioctls, sysfs, /proc/partitions, pattern I/O, O_DIRECT, ENOSPC, O_EXCL");
 }
+/* integ3: an ioctl on an inherited descriptor in a child running as `uid` without capabilities: 0 or its errno */
+static int as_user(uid_t uid, int fd, unsigned long request) {
+    pid_t pid = fork(); if (pid < 0) return -1;
+    if (!pid) { if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(97); _exit(ioctl(fd, request) == 0 ? 0 : errno & 0x7f); }
+    int status; if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+static int open_as_user(uid_t uid, const char* path) {   /* 0 if `uid` could open path read-only, else its errno */
+    pid_t pid = fork(); if (pid < 0) return -1;
+    if (!pid) { if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(97); _exit(open(path, O_RDONLY | O_CLOEXEC) >= 0 ? 0 : errno & 0x7f); }
+    int status; if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
 static void phase_root(void) {
     CHECK(geteuid() == 0);
     int events = uevent_socket();
@@ -163,6 +180,14 @@ static void phase_root(void) {
     CHECK(ioctl(disk, BLKRRPART) == -1 && errno == EBUSY);                  /* a partition is open */
     CHECK(ioctl(part, BLKRRPART) == -1 && errno == EINVAL);                 /* not on a partition */
     close(part);
+    CHECK(as_user(1001, disk, BLKRRPART) == EACCES && as_user(1001, disk, BLKFLSBUF) == EACCES);   /* integ3: another user */
+    int nvme = open("/dev/nvme0n1", O_RDONLY | O_CLOEXEC); CHECK(nvme >= 0);   /* integ3: a non-removable disk: CAP_SYS_ADMIN only */
+    CHECK(as_user(1000, nvme, BLKRRPART) == EACCES && as_user(1000, nvme, BLKFLSBUF) == EACCES);
+    struct stat ns; CHECK(fstat(nvme, &ns) == 0); close(nvme);
+    unlink("/root-usbstor-nvme");   /* its node made by root and given to the user grants nothing either */
+    CHECK(mknod("/root-usbstor-nvme", S_IFBLK | 0600, ns.st_rdev) == 0 && chown("/root-usbstor-nvme", 1000, 1000) == 0);
+    CHECK(open_as_user(1000, "/root-usbstor-nvme") == EACCES);
+    CHECK(unlink("/root-usbstor-nvme") == 0);
     CHECK(ioctl(disk, BLKRRPART) == 0);
     CHECK(wait_uevent(events, "remove", "sda2", 10) && wait_uevent(events, "add", "sda2", 10) && wait_uevent(events, "change", "sda", 10));
     struct stat st; CHECK(stat("/dev/sda2", &st) == 0 && S_ISBLK(st.st_mode));
