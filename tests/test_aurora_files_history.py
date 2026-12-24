@@ -1,5 +1,5 @@
 """Aurora Files, the real application without a display, on two disposable offline images: navigation, search, copy, move,
-rename, undo, drag and drop, the Trash and what a double click starts (tests/aurora_files_history_test.c).
+rename, undo, drag and drop, the Trash, what a double click starts and Compress (tests/aurora_files_history_test.c).
 Requires the x64 boot image and unpacked glibc runtime under arch/x86_64/out.
 """
 from pathlib import Path
