@@ -245,12 +245,16 @@ static bool vm_swap_fault(struct address_space* space, uint64_t* slot, uint64_t 
  * mapping never fails for want of memory. The reserve below the min watermark stays for the kernel and for exiting
  * tasks (OOM victims: they finish unwinding, so the OOM path cannot deadlock); others get it only when the OOM killer
  * found nothing to kill, or where reclaim cannot sleep (space_access holds another space's lock). 0 otherwise: no
- * memory even in the reserve. */
-static uint64_t vm_user_frame(bool* retry) {
-    uint64_t frame = frame_alloc_user(); if (frame) return frame;
+ * memory even in the reserve. A page of the reserve that came after a sleep goes to *spare, also with *retry: the
+ * next look at the tables uses it, so a hopeless shortage still makes progress (page_resolve). */
+static uint64_t vm_user_frame(bool* retry, uint64_t* spare) {
+    uint64_t frame = *spare; if (frame) { *spare = 0; return frame; }
+    frame = frame_alloc_user(); if (frame) return frame;
+    uint64_t yields = task_yields();
     if (!task_exiting() && reclaim_may_sleep() && (reclaim_direct(1) || !reclaim_oom_hopeless())) { *retry = true; return 0; }
     frame = frame_alloc();
     if (!frame && !task_exiting()) *retry = true;
+    if (frame && task_yields() != yields) { *spare = frame; *retry = true; return 0; }
     return frame;
 }
 

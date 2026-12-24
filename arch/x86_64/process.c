@@ -143,6 +143,7 @@ struct credentials* credentials_exec_traced(struct credentials* source, struct c
 _Static_assert(sizeof(struct task) <= 4096, "task allocation size");
 static struct task *tasks;
 static struct process* processes;
+static unsigned population;   /* linked tasks and process records (nproc_exceeded) */
 int yama_ptrace_scope = 1;   /* /proc/sys/kernel/yama/ptrace_scope: 1 = restricted (ancestors only) by default */
 int native_yama_scope(void) { return yama_ptrace_scope; }
 /* Per-CPU state (re-evaluated at every use: a task may continue on another CPU after it blocks). */
@@ -443,14 +444,17 @@ uint64_t task_exec_id(uint32_t pid) { struct process* p = find_process(pid); ret
 unsigned task_thread_count(uint32_t group) {
     struct process* p = find_process(group); return p ? p->threads : 0;
 }
-/* RLIMIT_NPROC: processes whose real user is the caller's (Linux: not for root, CAP_SYS_RESOURCE or CAP_SYS_ADMIN) */
+/* RLIMIT_NPROC: threads (io_uring's workers too: each has a kernel stack) and exits nobody has collected yet whose real user
+ * is the caller's (Linux: not for root, CAP_SYS_RESOURCE or CAP_SYS_ADMIN). `population` bounds the count, so that the usual
+ * thread creation far below the limit walks nothing. */
 static bool nproc_exceeded(void) {
-    uint64_t limit = current->process->other_limits[6].soft; if (limit == ~0ULL) return false;
+    uint64_t limit = current->process->other_limits[6].soft; if (population < limit) return false;
     struct credentials* c = credentials_current(); uint32_t uid = credentials_kernel_id(c, false, 0);
     if (!uid || credentials_capable(c, NULL, 24) || credentials_capable(c, NULL, 21)) return false;
     uint64_t count = 0;
     for (struct task* t = tasks; t; t = t->next)
-        if (t->state != ZOMBIE && t->pid == t->process->pid && t->credentials && credentials_kernel_id(t->credentials, false, 0) == uid) count++;
+        if ((t->state != ZOMBIE || t->traced_exit) && t->credentials && credentials_kernel_id(t->credentials, false, 0) == uid) count++;
+    for (struct process* p = processes; p; p = p->next) if (!p->threads && p->uid == uid) count++;
     return count >= limit;
 }
 /* RLIMIT_FSIZE of the caller (kernel.c write path) */
@@ -459,6 +463,8 @@ static struct process* process_new(struct pid_identity* identity, struct process
     struct process* p = (void*)page_alloc(); if (!p) return NULL;
     memcpy(p->limits, parent ? parent->limits : initial_limits, sizeof(p->limits));
     memcpy(p->other_limits, parent ? parent->other_limits : default_limits, sizeof(p->other_limits));
+    if (!parent && memory_total_pages() / 64 < default_limits[6].hard)   /* Linux: NPROC and SIGPENDING follow the memory (2 GB: 8192) */
+        p->other_limits[6] = p->other_limits[11] = (struct resource_limit){memory_total_pages() / 64, memory_total_pages() / 64};
     uint32_t pid = identity->numbers[0];
     p->identity = identity; pid_retain(identity);
     bool init = identity->numbers[identity->space->depth] == 1;
@@ -474,12 +480,12 @@ static struct process* process_new(struct pid_identity* identity, struct process
     p->exit_signal = 17; p->net_shadow = parent && parent->net_shadow;   /* inherited, never cleared */
     if (parent) p->prctl_flags = parent->prctl_flags & 8 ? parent->prctl_flags & ~12 : parent->prctl_flags;   /* kabi3: fork keeps THP_DISABLE, IO_FLUSHER, MERGE, MDWE (unless NO_INHERIT) */
     p->exec_id = ++exec_id_last; p->parent_exec_id = parent ? parent->exec_id : 0;
-    p->next = processes; processes = p; return p;
+    p->next = processes; processes = p; population++; return p;
 }
 static void process_reap(struct process* p) {
     struct process** link = &processes; while (*link && *link != p) link = &(*link)->next;
     if (!*link || (current && current->process == p)) panic("invalid process wait record");
-    *link = p->next;
+    *link = p->next; population--;
     pidfd_process_changed(p->identity);   /* pidfds of a reaped process report POLLHUP (pidfd.c) */
     for (unsigned kind = 0; kind < 2; kind++) nsobj_release(kind, p->ns_slot[kind]);
     pid_release(p->group_id); pid_release(p->session_id); pid_release(p->identity); page_free((uint64_t)p);
@@ -566,7 +572,7 @@ static void release_resources(struct task* t) {
 static void unlink_task(struct task* t) {
     struct task** link = &tasks; while (*link && *link != t) link = &(*link)->next;
     if (!*link || t->allocation || t == current || t->on_cpu) panic("invalid process reaping");
-    *link = t->next; page_free((uint64_t)t);
+    *link = t->next; population--; page_free((uint64_t)t);
 }
 extern unsigned ip_loop_count;   /* kernel/ip.c: loopback packets waiting */
 void task_yield(void) {
@@ -1103,7 +1109,7 @@ int64_t task_clone(struct registers* r) {
     if (stack && !user_range(stack, 1)) return -14;
     if ((flags & 0x00100000) && !accessible(r->rdx, 4, true)) return -14;
     if ((flags & 0x01000000) && !user_range(r->r10, 4)) return -14;
-    if (!thread && nproc_exceeded()) return -11;   /* RLIMIT_NPROC */
+    if (nproc_exceeded()) return -11;   /* RLIMIT_NPROC: processes and threads */
     /* CLONE_NEWCGROUP/NEWUTS/NEWNS: CAP_SYS_ADMIN in the child's user namespace (a new one grants it) */
     if ((flags & 0x06020000) && !(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
     if ((flags & 0x00020200) == 0x00020200) return -22;   /* CLONE_NEWNS with CLONE_FS */
@@ -1202,7 +1208,7 @@ int64_t task_clone(struct registers* r) {
     uint32_t child_tid = child->pid;
     cgroup_fork_commit(child->cgroup, !thread);
     pid_publish(child->identity);
-    child->next = tasks; tasks = child;
+    child->next = tasks; tasks = child; population++;
     sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
     uint32_t pid = pid_number(child->identity, task_pid_namespace());
     if (traced_event) ptrace_clone_event(r, traced_event, child_tid);   /* app3b: PTRACE_EVENT_FORK/VFORK/CLONE */
@@ -2000,6 +2006,7 @@ static void io_worker_start(void) {
 }
 int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     if (!current || task_exiting()) return -4;
+    if (nproc_exceeded()) return -11;
     struct task* child = allocate(); if (!child) return -12;
     ((uint64_t*)child->kernel_rsp)[6] = (uint64_t)io_worker_start;
     int error = -12;
@@ -2022,7 +2029,7 @@ int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     child->nice = current->nice; child->runnable_since = native_clock_ns(); child->vruntime = current->vruntime > min_vruntime ? current->vruntime : min_vruntime;
     child->io_worker = true; child->process->threads++; child->process->io_workers++;
     pid_publish(child->identity);
-    child->next = tasks; tasks = child;
+    child->next = tasks; tasks = child; population++;
     sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
     return (int)child->pid;
 failed:
@@ -2622,7 +2629,7 @@ int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
     root->initial = (struct registers){.rip = entry, .rsp = stack, .cs = USER_CS, .ss = USER_DS, .flags = 0x202};
     reset_user_fpu(); fpu_save(root->fpu);
     { struct cgroup* cg; if (!cgroup_fork_prepare(NULL, NULL, false, &cg)) { root->cgroup = cg; cgroup_fork_commit(cg, true); } }   /* init: the root cgroup */
-    pid_publish(root->identity); tasks = root;
+    pid_publish(root->identity); tasks = root; population++;
     sched_lock(); rq_add(root); smp_wake_idle(); sched_unlock();
     kernel_lock_release(); /* the scheduler loops run without the big lock */
     int result = scheduler(true);

@@ -465,9 +465,9 @@ static int64_t open_by_handle_call(int32_t mount_fd, uint64_t address, uint32_t 
     uint64_t inode; uint32_t dev; memcpy(&inode, payload, 8); memcpy(&dev, payload + 8, 4);
     for (unsigned i = 0; i < HANDLES; i++) {
         if (handles[i].inode != inode || handles[i].dev != dev || !handles[i].path[0]) continue;
-        struct linux_stat st; char path[FAT32_PATH_MAX]; strcpy(path, handles[i].path); uint64_t yields = task_yields();
+        struct linux_stat st; char path[FAT32_PATH_MAX]; strcpy(path, handles[i].path);
         if (native_path_stat(path, NULL, false, &st) || st.ino != inode || st.dev != dev) continue;   /* gone or replaced */
-        int fd = kernel_open_path(path, flags | 0x20000, 0, yields); return fd == -11 && !(flags & 0x800) ? -116 : fd;   /* the object itself, never a symlink's target */
+        int fd = kernel_open_path(path, flags | 0x20000, 0); return fd == -11 && !(flags & 0x800) ? -116 : fd;   /* the object itself, never a symlink's target */
     }
     return -116;
 }

@@ -674,7 +674,7 @@ static bool page_file_read(fat32_file_t* file, uint32_t offset, uint32_t count, 
     return false;
 }
 #include "vm_reclaim.inc"
-static bool page_resolve(uint64_t address, bool write, bool execute) {
+static bool page_resolve_once(uint64_t address, bool write, bool execute, uint64_t* spare) {
     if (!user_range(address, 1)) return false;
     task_set_io_free(false);   /* blockio.c: a fault may reach file, swap and reclaim code, so every sleep below (direct
                                 * reclaim, the OOM wait) resumes behind a sleeping I/O owner, whatever the last syscall was */
@@ -701,7 +701,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         if (!write || !(*slot & COW)) return false;
         uint64_t frame = *slot & ADDRESS, old = 0;
         if (page_references(frame) > 1) {
-            bool retry = false; uint64_t replacement = vm_user_frame(&retry); if (!replacement) return retry;
+            bool retry = false; uint64_t replacement = vm_user_frame(&retry, spare); if (!replacement) return retry;
             memcpy(phys_to_virt(replacement), phys_to_virt(frame), PAGE); old = frame; frame = replacement;
         }
         *slot = frame | page_flags(a->prot);
@@ -731,7 +731,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         if (slept) return true;   /* (a disk, a daemon, swapped shared memory): the tables may have changed */
         uint64_t frame = backing, flags = page_flags(a->prot);
         if (!a->shared && write) {
-            bool retry = false; frame = vm_user_frame(&retry); if (!frame) return retry;
+            bool retry = false; frame = vm_user_frame(&retry, spare); if (!frame) return retry;
             memcpy(phys_to_virt(frame), phys_to_virt(backing), PAGE);
         } else {
             page_retain(frame);
@@ -744,7 +744,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         *slot = frame | flags; __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
     }
     if (a->file_backed && !a->image_segment && offset >= a->file.size) return false;
-    bool retry = false; uint64_t frame = vm_user_frame(&retry); if (!frame) return retry;
+    bool retry = false; uint64_t frame = vm_user_frame(&retry, spare); if (!frame) return retry;
     uint8_t* data = phys_to_virt(frame);
     if (a->image_segment) {
         uint64_t begin = offset > a->image_begin ? offset : a->image_begin;
@@ -771,6 +771,12 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
     }
     *slot = frame | page_flags(a->prot);
     __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
+}
+static bool page_resolve(uint64_t address, bool write, bool execute) {
+    uint64_t spare = 0; bool ok = page_resolve_once(address, write, execute, &spare);
+    if (ok && spare) ok = page_resolve_once(address, write, execute, &spare);   /* the reserve's page came after a sleep: area and table entry looked up again, the page in hand */
+    if (spare) page_free(spare);
+    return ok;
 }
 /* A resident page-cache page for a not-present fault (the space lock is held): mapped the way
  * page_resolve maps it. False: the locked path decides (dirty tracking, disk I/O, SIGBUS). */
@@ -963,8 +969,8 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
     if (!space || space == &kernel_space) return 0;
     bool call = task_in_call(), io_free = task_io_free(), outer = task_set_user_access(call);   /* a handler's access, as page_resolve_held */
     task_set_starved(0);
+    space_retain(space);   /* the barrier and a fault may sleep on the disk while the last task of that space exits or executes another image */
     block_io_barrier();   /* faults below may read files: no other task may be inside a disk wait (blockio.c) */
-    space_retain(space);   /* a fault may sleep on the disk while the last task of that space exits */
     bool locked = space_lock_other(space); struct address_space* saved = active_space; uint64_t done = 0;
     while (done < count) {
         uint64_t va = address + done, page = va & ~(PAGE - 1), offset = va & (PAGE - 1), part = PAGE - offset; if (part > count - done) part = count - done;
@@ -2640,8 +2646,11 @@ bool kernel_may_follow(const char* path) {   /* the same for a walk of its own (
     if (parent > 1) parent--;
     return proc_path(path) || device_lookup(path) >= 0 || !fat32_lookup(path, &file) || may_follow_link(path, parent, &file);
 }
-static int resolve_path(char* path, bool follow_final, struct open_file* base, struct open_file** bound) {
+#define FOLLOW_LAST 1u    /* resolve_path: a symbolic link as the last component is followed (the others always are) */
+#define FOLLOW_NOTHING 2u /* the path was resolved before and names no link: one that appeared meanwhile is EAGAIN */
+static int resolve_path(char* path, unsigned follow, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
+    bool follow_final = (follow & FOLLOW_LAST) != 0;
     if (bound) *bound = NULL;
     struct open_file* anchor = path[0] != '/' && base ? base : filesystem_directory(active_filesystem, path[0] == '/');
     char pending[FAT32_PATH_MAX], out[FAT32_PATH_MAX]; strcpy(pending, path); strcpy(out, anchor ? anchor->path : "/");
@@ -2692,6 +2701,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
                 strcpy(out + start, file.name); count = start + name_size;
             }
         }
+        if ((follow & FOLLOW_NOTHING) && link && (more || trailing || follow_final)) return -11;
         if (error && (error != -2 || more || trailing)) return error;
         if (link && (more || trailing || follow_final)) {
             if (!more && !virtual && device < 0 && !may_follow_link(out, parent, &file)) return -13;
@@ -2727,7 +2737,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
     out[count] = 0; strcpy(path, out); if (bound) *bound = anchor; return 0;
 }
 static int canonical_path(char* path) { return resolve_path(path, true, NULL, NULL); }
-static int path_at_bound(uint64_t directory, char* path, bool follow_final, struct open_file** bound) {
+static int path_at_bound(uint64_t directory, char* path, unsigned follow, struct open_file** bound) {
     if (!path[0]) return -2;
     struct open_file* base = NULL;
     if (path[0] != '/' && (int32_t)directory != -100) {
@@ -2735,7 +2745,7 @@ static int path_at_bound(uint64_t directory, char* path, bool follow_final, stru
         struct linux_stat stat; int error = fd_description_stat(base, &stat); if (error) return error;
         if ((stat.mode & 0170000) != 0040000) return -20;
     }
-    return resolve_path(path, follow_final, base, bound);
+    return resolve_path(path, follow, base, bound);
 }
 static int path_at(uint64_t directory, char* path, bool follow_final) { return path_at_bound(directory, path, follow_final, NULL); }
 static bool path_below(const char* path, const char* prefix) {
@@ -2745,6 +2755,13 @@ static bool path_below(const char* path, const char* prefix) {
         if (c != (unsigned char)prefix[i]) return false;
     }
     return !path[i] || path[i] == '/';
+}
+/* What Android's container may not write, although its root's credentials are the host root's (it has no user namespace): the
+ * host's knobs, as LXC's sys:ro and proc:mixed have it - /sys, /proc/sys but net (the network shadow keeps those apart) and
+ * /proc/sysrq-trigger. Its launcher put it into a device group of its own, which only the host changes (devices_cgroup.h).
+ * `path`: the kernel's own, whatever mount it was reached through (mount_virtual_path). */
+static bool container_protects(const char* path) {
+    return cg_confined() && (path_below(path, "/sys") || !strcmp(path, "/proc/sysrq-trigger") || (path_below(path, "/proc/sys") && !path_below(path, "/proc/sys/net")));
 }
 static bool private_path(const char* path) {
     return path_below(path, "/home/nexus") || path_below(path, "/tmp") || path_below(path, "/run/user/1000");
@@ -2817,11 +2834,14 @@ void file_refresh_views(const fat32_file_t* file) {
 }
 bool disk_inode_live(const fat32_file_t* file) {
     if (memory_file_disk_find(file)) return true;
-    /* Regular-file descriptions (open) and file mappings (mmap, image segments) all hold the cache. */
-    if (!file->is_dir) return false;
+    /* Regular-file descriptions (open) and file mappings (mmap, image segments) all hold the cache. Directories and what
+     * O_PATH names (a symbolic link, FIFO, socket or device node) have none: their descriptions are looked for, or a new
+     * file with the freed inode number would be read through the old descriptor (readlinkat(fd, "")). */
+    if (!file->is_dir && !file->native_kind) return false;
+    if (file->native_kind == 3 && fifo_inode_open(disk_inode_id(file))) return true;   /* a FIFO's own descriptions (fifo.c) */
     for (struct open_file* f = files; f; f = f->next)
         if (!f->description && f->references && f->kind == FD_FILE && same_file(&f->file, file)) return true;
-    for (struct address_space* space = spaces; space; space = space->next)
+    if (file->is_dir) for (struct address_space* space = spaces; space; space = space->next)
         for (struct vm_area* a = space->maps; a; a = a->next) if (a->file_backed && same_file(&a->file, file)) return true;
     return false;
 }
@@ -2949,7 +2969,7 @@ static int sync_inode(fat32_file_t* file) {
 }
 static void file_views_moved(const fat32_file_t* old, const fat32_file_t* moved) {
     struct memory_file* cache = old->is_dir ? NULL : memory_file_disk_find(old);
-    if (!old->is_dir) {
+    if (!old->is_dir && !old->native_kind) {
         /* Every description and mapping of a regular file holds its cache (none: nothing to move). */
         if (cache) {
             for (struct open_file* f = cache->views; f; f = f->view_next)
@@ -3278,6 +3298,7 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     }
     if (proc_path(path)) {
         int error;
+        if ((flags & (3 | 0x200)) && !(flags & 0x200000ULL) && container_protects(vpath)) return -30;
         struct open_file* object = bound ? NULL : proc_fd_object(path);
         if (object && object->kind == FD_PIPE) return pipe_reopen_descriptor(object, flags);
         struct proc_handle* proc = bound && bound->kind == FD_PROC ? proc_clone(bound->proc, flags, &error) : proc_open(path, flags, &error);
@@ -3301,6 +3322,7 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
                   0x80000ULL | 0x10000ULL | 0x20000ULL | 0x8000ULL | 0x200000ULL | 0x4000ULL | 0x40000ULL)) return -22;   /* O_DIRECT: block nodes only (below) */
     fat32_file_t entry;
     bool exists;
+again:
     if (bound && bound->kind == FD_FILE) { entry = bound->file; exists = true; }
     else exists = fat32_lookup(path, &entry);
     /* kabi3: O_DIRECTORY on a FIFO or device node is ENOTDIR before anything opens it (a FIFO open would wait for a writer:
@@ -3349,7 +3371,9 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     if (exists && (flags & 0x40000) && credentials_kernel_id(credentials_current(), false, 3) != entry.uid &&
         !credentials_capable(credentials_current(), NULL, 3)) return -1;   /* kabi3: O_NOATIME, owner or CAP_FOWNER (LTP open02) */
     if (exists && lease_count && !entry.is_dir) {   /* kabi3: a conflicting open breaks file leases (and may wait) */
+        uint64_t yields = task_yields();
         int error = lease_break(entry.mount, disk_inode_id(&entry), (flags & 3) || (flags & 0x200), (flags & 0x800) != 0); if (error) return error;
+        if (task_yields() != yields) goto again;   /* it waited: the name may have got another file by now, the file another owner or mode */
     }
     if ((flags & (3 | 0x200)) && entry.read_only && !credentials_capable(credentials_current(), NULL, 1)) return -13;
     if ((flags & 3) && file_executing(&entry)) return -26;
@@ -3400,13 +3424,11 @@ int kernel_readlink(const char* path, char* target, unsigned capacity) {   /* op
     if ((unsigned)length >= capacity) return -36;
     memcpy(target, text, (unsigned)length); target[length] = 0; return length;
 }
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode, uint64_t yields) {   /* openat2 (kabi3.c): an absolute path it resolved since task_yields() was `yields` */
-    char walked[FAT32_PATH_MAX]; strcpy(walked, path);
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (kabi3.c): an absolute path it resolved (no link is followed any more: EAGAIN) */
     if (!path[0]) return -2;
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound;
-    int error = path_at_bound((uint64_t)-100, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
-    if (!error && task_yields() != yields && strcmp(path, walked)) error = -11;   /* others ran, and a part of the path has become a symbolic link */
+    int error = path_at_bound((uint64_t)-100, path, (!(flags & 0x20000) && (flags & 0xC0) != 0xC0 ? FOLLOW_LAST : 0) | FOLLOW_NOTHING, &bound);
     if (!error) error = landlock_open(path, bound, flags);
     return error ? error : file_open_resolved(path, flags, bound, false, mode);
 }
@@ -3725,7 +3747,9 @@ int fd_description_stat(struct open_file* f, struct linux_stat* st) {
     if (f->kind == FD_MEMORY) { memory_file_stat(f->memory, st); return 0; }
     if (f->kind == FD_DEVICE) { device_description_stat(f->device, &f->input, st); return 0; }
     if (f->kind == FD_PROC) return proc_stat(f->proc, st);
-    if (f->kind == FD_OBJECT) { f->ops->stat(f->object, st); return 0; }
+    if (f->kind == FD_OBJECT) {   /* an anonymous object without a number of its own shows the description's (never its address) */
+        f->ops->stat(f->object, st); if (st->dev == 6 && !st->ino) st->ino = f->id; return 0;
+    }
     stat_fill(f->kind == FD_FILE ? &f->file : NULL, f->path, st);
     if (f->kind != FD_FILE) {
         st->uid = credentials_visible_id(f->owner_uid, false); st->gid = credentials_visible_id(f->owner_gid, true);
@@ -5543,7 +5567,10 @@ void kernel64_main(void) {
             say("[64] ASLR CAMPAIGN PASSED\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-binder", &writeback_test)) { /* Android binder IPC (tests/test_x64_binder.py) */
+            check(run_file("/bin/binder64", 'u') == 0, "BINDER: the desktop user cannot become the service manager");
+            credentials_boot_root(true);
             check(run_file("/bin/binder64", '0') == 0, "BINDER: manager, service and client over /dev/binder");
+            credentials_boot_root(false);
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "BINDER campaign pages reclaimed");
             say("[64] BINDER CAMPAIGN PASSED\n"); finish(0x10);
         }

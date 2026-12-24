@@ -761,6 +761,7 @@ struct directory_item { uint64_t inode, next; uint8_t type; char name[256]; };
 unsigned cg_total(void);
 const char* cg_task_path(uint32_t tid);
 bool cg_device(unsigned mode, uint32_t dev, unsigned access);
+bool cg_confined(void);
 bool kernel_device_denied(uint32_t mode, uint64_t rdev, unsigned access);   /* kernel.c: by the v1 rules or a v2 device program; 1 read, 2 write, 4 mknod */
 int cg_change(const char* path, bool create);
 int cg_resolve(const char* path, unsigned* node);
@@ -856,6 +857,7 @@ int pipe_wait(struct pipe_end* any);
 int fifo_open(uint64_t identity, uint32_t generation, uint64_t flags, const char* path); /* open(2) of a FIFO inode */
 bool fifo_matches(struct open_file* description, const fat32_file_t* file);
 bool fifo_description(struct open_file* description);
+bool fifo_inode_open(uint64_t identity);                    /* a description of this FIFO inode is open */
 struct event_poll;
 int fd_create_epoll(struct event_poll* poll, bool close_exec);
 struct event_poll* fd_epoll(struct open_file* description);
@@ -1228,7 +1230,7 @@ bool signalfd_descriptor(struct open_file* description);                    /* s
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode, uint64_t yields);   /* kernel.c: open(2) of a resolved absolute path; `yields`: task_yields() before it was resolved */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode);   /* kernel.c: open(2) of a resolved absolute path; -EAGAIN: a part of it has become a symbolic link */
 int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
 int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
 struct open_file** task_fixed_files(void);                                  /* process.c: of the calling thread */

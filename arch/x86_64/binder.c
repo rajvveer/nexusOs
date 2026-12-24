@@ -151,6 +151,14 @@ static void work_dequeue(struct work* w) { blist_del(&w->entry); }
 struct context { const char* path; unsigned minor; struct node* manager; bool claimed; uint32_t manager_uid; };
 static struct context contexts[] = {{.path = "/dev/binder", .minor = 60}, {.path = "/dev/hwbinder", .minor = 61}, {.path = "/dev/vndbinder", .minor = 62}};
 #define CONTEXTS (sizeof(contexts) / sizeof(contexts[0]))
+/* Who may become a context's manager (Linux: an SELinux rule and the first manager's uid). The contexts are the whole
+ * machine's: root, and Android's system user (servicemanager) in the container that root started - not the desktop user,
+ * who has the same number outside of it, and no app after servicemanager has died. */
+static bool may_manage(void) {
+    struct credentials* who = credentials_current();
+    if (credentials_capable(who, NULL, 21)) return true;   /* CAP_SYS_ADMIN */
+    return credentials_kernel_id(who, false, 1) == 1000 && !namespace_id(credentials_namespace(who)) && task_pid_namespace() != pid_namespace_root();
+}
 
 struct error_work { struct work work; uint32_t cmd; };
 struct proc {
@@ -996,6 +1004,7 @@ static int binder_ioctl(void* object, uint64_t command, uint64_t argument, uint6
     case BINDER_SET_CONTEXT_MGR: case BINDER_SET_CONTEXT_MGR_EXT: {
         struct flat_binder_object o; memset(&o, 0, sizeof(o));
         if (command == BINDER_SET_CONTEXT_MGR_EXT && (!accessible(argument, sizeof(o), false) || copy_from_user(&o, (const void*)argument, sizeof(o)))) { result = -14; break; }
+        if (!may_manage()) { result = -1; break; }
         if (p->context->manager) { result = -16; break; }
         uint32_t euid = credentials_kernel_id(credentials_current(), false, 1);
         if (p->context->claimed && p->context->manager_uid != euid) { result = -1; break; }

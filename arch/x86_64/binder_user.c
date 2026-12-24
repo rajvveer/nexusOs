@@ -385,9 +385,15 @@ static void info(struct tctx* c, uint32_t* strong, uint32_t* weak) {
     *strong = r.cmd == BR_REPLY ? tr_u32(&r.tr, 0) : 0; *weak = r.cmd == BR_REPLY ? tr_u32(&r.tr, 4) : 0;
     free_reply(c, &r);
 }
-int main(void) {
+int main(int argc, char** argv) {
     alarm(100);
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && argv[1][0] == 'u') {   /* the desktop user, outside of Android's container: never everybody's service manager */
+        int fd = open("/dev/binder", O_RDWR | O_CLOEXEC); struct flat_binder_object mgr; memset(&mgr, 0, sizeof(mgr)); role = "user";
+        CHECK(fd >= 0 && ioctl(fd, BINDER_SET_CONTEXT_MGR_EXT, &mgr) < 0 && errno == EPERM, "the desktop user became the context manager");
+        CHECK(fd >= 0 && ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) < 0 && errno == EPERM, "the desktop user became the context manager (old call)");
+        return failures ? 1 : 0;
+    }
     int ready[2]; REQUIRE(pipe(ready) == 0, "pipe");
     pid_t manager = fork(); REQUIRE(manager >= 0, "fork");
     if (!manager) { close(ready[0]); _exit(run_manager(ready[1])); }
