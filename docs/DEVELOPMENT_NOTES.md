@@ -6221,3 +6221,57 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   `tests/ci.py boot` (kernel self-tests, Linux ABI, block I/O, ext4 in QEMU without hardware virtualisation) run; logs and
   images are kept for 14 days. The actions are pinned by commit, the job has read access only and no secrets: releases are
   signed on the owner's PC. `tests/ci.py` works the same on any PC; its lists are written by hand (see its header).
+
+## System calls without the big kernel lock, lazy TLB, lock breaks (lock3b, 2026-12-24)
+
+What takes the big kernel lock (BKL) most often no longer does, and what holds it long lets others in between. There is no
+new lock and the lock order is unchanged (see "Finer kernel locking").
+
+- **Calls that run before trap64 takes the BKL** (`nobkl.c`): getpid, gettid, getcpu, sched_getaffinity(0), sched_yield,
+  time, gettimeofday, clock_gettime/clock_getres (not the CPU-time clocks), getrandom (up to 64 KiB); private futexes also
+  with a timeout (`process.c` `task_futex_fast`; a wake-up that is neither FUTEX_WAKE nor the timeout goes on under the BKL
+  with the same deadline: `futex_wait_until`); anonymous private mmap (not MAP_FIXED/MAP_LOCKED), mprotect and madvise
+  (hints, DONTNEED, FREE) on anonymous private areas (`vm_nobkl.inc`, under the caller's own `vm_lock`). The rseq update at
+  the return to user mode runs without it too (`rseq_user_return_unlocked`).
+  - Anything unusual (errors, file or shared mappings, mlockall, an uninitialised CRNG) returns `NOBKL_SLOW` and takes the
+    locked path, which decides and reports. **A change to one of these calls belongs in both places.**
+  - Seccomp: only when every filter of the chain returns ALLOW (`seccomp_allows_unlocked`); any other action takes the
+    locked path, which evaluates the chain again. Traced tasks always take the locked path (ptrace stops).
+  - A user copy that faults inside such a call goes to `space_fault_fast`, else to the locked fault path (EFAULT through
+    the uaccess fixup as everywhere).
+- **Areas**: the unlocked mprotect splits and merges areas like the locked one, but frees none: other CPUs walk a space's
+  list with the BKL alone (/proc/PID/maps, renames of mapped files). A merged-away area waits on `address_space.retired`
+  until a locked mprotect/munmap behind the I/O barrier (`areas_reap`; 16 of them send the next mprotect there).
+- **Unmapping** (`space_zap`): frames and page tables go back to the allocator only after the TLB shootdown, 512 at a time.
+- **Lazy TLB** (`smp.c`): a shootdown that freed no page table (mprotect, copy-on-write, unmapped leaves) marks a CPU that
+  idles as stale instead of waking it with an interrupt; it flushes in `smp_tlb_idle_exit` before it runs a task (Dekker
+  order on `cpus[].idle` and `tlb_stale`). Freed page tables and dying spaces interrupt every CPU as before: an idle CPU's
+  paging-structure caches may still point into them.
+- **Lock breaks** (`kernel_lock_break`: only when another CPU spins for the BKL): read/pread of cached files every 256 KiB
+  (not when a dup, a thread or a child shares the file position), the exit of a process every 16 page tables
+  (`space_exit_mappings`). As on Linux a parent can now see its child between exit and zombie, so wait4 may return EINTR
+  for a handler without SA_RESTART there.
+- **Wake-up interrupts** for idle CPUs are sent when the waker leaves its lock section (`wake_ipi_flush`), except to a CPU
+  that polls in its idle loop.
+
+| Path | Lock now | Rule |
+|---|---|---|
+| ids, clocks, getcpu, own affinity | none | no kernel globals (`active_space` ...), no other task |
+| getrandom | the CRNG's own locks | up to 64 KiB, CRNG ready |
+| sched_yield, private futex | `sched_lock` | a possible signal: the BKL decides |
+| mmap/mprotect/madvise, anonymous private | own `vm_lock` | no user memory and no BKL while it is held; no area is freed |
+| user copy that faults in such a call | own `vm_lock`, or the BKL | no spinlock held at the copy |
+| lazy shootdown | `tlb_lock` | only when no page-table page was freed |
+
+Switches (kernel command line): `nobkl=off` turns everything off (every call takes the BKL again; for A/B runs and as an
+escape hatch), `lock3b.nolazytlb`, `lock3b.nowakedefer`, `lock3b.nobreak`, `lock3b.nofutexto` one part each.
+
+Tests: `python -I tests/test_x64_lockbench.py WORK [--smp 1,2,4] [--quick] [--perfprof] [--debug] [--tree BASE]` boots
+`lockbench_user.c` as init: throughput per call and thread count with checked results, contention with exact totals (eventfd,
+pipe, futex, epoll), the unlocked calls against /proc/self/maps readers and forks, timed futexes with blocked signals, a big
+read beside busy threads, hackbench and a parallel build. `--debug` fails on any lockdep, leak or watchdog report.
+`tests/lock_ab.py` compares two trees with interleaved runs (also `tests/perf_desktop.py --perfprof`, which reports the BKL's
+wait and hold time per second); `tests/ltp_compare.py` compares two LTP summaries.
+
+Limits: munmap, brk, fork, execve, pipes, sockets, epoll/poll, eventfd and every filesystem call still take the BKL;
+hackbench on 4 CPUs is bound by it and by `sched_lock`.

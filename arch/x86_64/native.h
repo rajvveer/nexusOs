@@ -91,6 +91,8 @@ void task_kernel_sleep(void* channel, uint64_t deadline);           /* such a th
 void task_kernel_sleep_unless(void* channel, uint64_t deadline, volatile int* pending);   /* not when *pending is set; 0: no deadline */
 void kernel_lock_acquire(void);
 void kernel_lock_release(void);
+bool kernel_lock_contended(void);   /* lock3b: another CPU spins for the big lock */
+bool kernel_lock_break(void);       /* lock3b (kernel.c): let it in and take the lock back (long sections), see there */
 void smp_send_ipi(unsigned cpu, unsigned vector);
 bool smp_wake_idle(void); /* false: no CPU was idle */
 void smp_tlb_shootdown(uint64_t root, bool drop);
