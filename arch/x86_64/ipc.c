@@ -18,6 +18,7 @@
 #define PEEK 2ULL
 #define TRUNC 0x20U
 #define CTRUNC 8U
+uint64_t task_yields(void);   /* process.c: changes when the task slept */
 struct control64 { uint64_t size; int32_t level, type; };
 struct chunk { struct chunk* next; uint32_t used, room; uint8_t data[]; };
 struct rights_owner { struct rights_owner* next; uint64_t count; uint32_t uid; };
@@ -294,7 +295,7 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
     if (socket->state != CONNECTED) return -107;
     bool stream = socket->type == 1; uint64_t done = 0, deadline = deadline_after(socket->send_timeout);
     for (;;) {   /* a stream write goes out in pieces of up to half the limit (Linux unix_stream_sendmsg), a record in one */
-        struct unix_socket* peer = socket->peer;   /* again after every wait: it may be gone */
+        struct unix_socket* peer = socket->peer; uint64_t yields = task_yields();   /* again after every wait: it may be gone */
         if (socket->write_closed || !peer || peer->read_closed) return done ? (int64_t)done : broken_pipe(flags);
         if (stream && !total) return 0;
         if (!stream && total > socket->option_buffer[0] - 32) return -90;
@@ -304,8 +305,9 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
         }
         uint64_t piece = total - done, most = send_limit(socket) / 2 - 64; if (most > MAX_PIECE) most = MAX_PIECE;
         if (stream && piece > most) piece = most;
-        struct packet* packet;
-        int error = iov_access(vectors, (unsigned)count, done, piece, false) ? packet_build(socket, vectors, count, done, piece, rights, &packet) : -14;
+        if (!iov_access(vectors, (unsigned)count, done, piece, false)) return done ? (int64_t)done : -14;
+        if (task_yields() != yields) continue;   /* see receive_vectors */
+        struct packet* packet; int error = packet_build(socket, vectors, count, done, piece, rights, &packet);
         if (error) return done ? (int64_t)done : error;
         packet_queue(peer, packet); done += piece;
         if (done == total) return (int64_t)done;
@@ -415,11 +417,14 @@ static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64*
             if (flags & DONTWAIT) return total ? (int64_t)total : -11;
             int error = wait_bounded(socket, deadline); if (error) return total ? (int64_t)total : error;
         }
-        struct packet* packet = socket->head;   /* nothing sleeps from here until the packet has left the queue */
+        struct packet* packet = socket->head; uint64_t yields = task_yields();
         if (total && packet->rights_count) return (int64_t)total;
         uint64_t remaining = packet->size - packet->consumed, room = capacity - total;
         uint64_t wanted = room < remaining ? room : remaining;
         if (!iov_access(vectors, (unsigned)count, total, wanted, true) || (!total && !reply_writable(out, socket, packet))) return total ? (int64_t)total : -14;
+        /* A page of the caller's that had to come from the disk may have waited for the task that was using the disk, and
+         * that task may have run on into this queue: choose again. From here on nothing sleeps until the packet is out. */
+        if (task_yields() != yields) continue;
         vectors_fill(vectors, count, total, packet, packet->consumed, wanted);
         if (socket->type != 1 && wanted < remaining) out->message.flags |= TRUNC;
         if (!total) { controls_write(socket, packet, &out->message, flags); reply_write(out, packet); }
@@ -461,12 +466,13 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
         if (socket->write_closed) return broken_pipe(flags);
         if (total > socket->option_buffer[0] - 32) return -90;                  /* EMSGSIZE: larger than the socket buffer */
         target = dgram_target(&target_address, &error); if (!target) return error;
+        uint64_t yields = task_yields();
         void* full = !send_room(socket) ? (void*)&socket->sent : target->queued >= UNIX_DGRAM_QLEN ? (void*)target : NULL;
-        if (!full) break;
-        if ((error = flags & DONTWAIT ? -11 : wait_bounded(full, deadline))) return error;
+        if (full) { if ((error = flags & DONTWAIT ? -11 : wait_bounded(full, deadline))) return error; continue; }
+        if (!iov_access(vectors, (unsigned)count, 0, total, false)) return -14;
+        if (task_yields() == yields) break;   /* see receive_vectors */
     }
     struct packet* packet;   /* nothing sleeps from here on: the target stays */
-    if (!iov_access(vectors, (unsigned)count, 0, total, false)) return -14;
     if ((error = packet_build(socket, vectors, count, 0, total, rights, &packet))) return error;
     packet->source_length = socket->local_address.length; memcpy(packet->source, socket->local_address.name, socket->local_address.length);
     target->queued++; packet_queue(target, packet); return (int64_t)total;
@@ -476,17 +482,17 @@ static int64_t dgram_receive(struct unix_socket* socket, const struct iovec64* v
                              struct reply* out, uint64_t flags) {
     if (flags & 0x1ULL) return -95;   /* Linux unix_dgram_recvmsg rejects only MSG_OOB */
     out->message.flags = 0; out->message.name_size = 0;
-    uint64_t deadline = deadline_after(socket->receive_timeout);
-    for (;;) {
-        if (!socket->head && socket->error) { int error = socket->error; socket->error = 0; return -error; }
-        if (socket->head) break;
-        if (socket->read_closed) return reply_empty(out, socket);
-        if (flags & DONTWAIT) return -11;
-        int error = wait_bounded(socket, deadline); if (error) return error;
-    }
-    struct packet* packet = socket->head;   /* nothing sleeps from here until the packet has left the queue */
-    uint64_t size = packet->size, wanted = capacity < size ? capacity : size;
-    if (!iov_access(vectors, (unsigned)count, 0, wanted, true) || !reply_writable(out, socket, packet)) return -14;
+    uint64_t deadline = deadline_after(socket->receive_timeout), yields, size, wanted; struct packet* packet;
+    do {   /* see receive_vectors */
+        while (!(packet = socket->head)) {
+            if (socket->error) { int error = socket->error; socket->error = 0; return -error; }
+            if (socket->read_closed) return reply_empty(out, socket);
+            if (flags & DONTWAIT) return -11;
+            int error = wait_bounded(socket, deadline); if (error) return error;
+        }
+        yields = task_yields(); size = packet->size; wanted = capacity < size ? capacity : size;
+        if (!iov_access(vectors, (unsigned)count, 0, wanted, true) || !reply_writable(out, socket, packet)) return -14;
+    } while (task_yields() != yields);
     vectors_fill(vectors, count, 0, packet, 0, wanted);
     if (wanted < size) out->message.flags |= TRUNC;
     controls_write(socket, packet, &out->message, flags); reply_write(out, packet);
