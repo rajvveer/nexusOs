@@ -119,9 +119,7 @@ void tcp_shutdown_read(tcp_conn_t* connection) { (void)connection;assert(0); }
 void tcp_close(tcp_conn_t* connection) { (void)connection;assert(0); }
 void tcp_release(tcp_conn_t* connection) { (void)connection;assert(0); }
 void tcp_collect(void) { assert(0); }
-unsigned ip_loop_count;
 int ip_loopback_pending(void) { return ip_loop_count != 0; }   /* no loopback packets here: nothing to deliver */
-bool task_loopback_deliver(void) { assert(0); return false; }
 void tcp_retain(tcp_conn_t* c) { (void)c;assert(0); }
 void tcp_set_nodelay(tcp_conn_t* c,bool enabled) { (void)c;(void)enabled;assert(0); }
 uint32_t tcp_buffer_size(uint64_t requested,uint32_t fallback) { (void)requested;(void)fallback;assert(0);return 0; }

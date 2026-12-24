@@ -283,7 +283,7 @@ static void connections_without_socket(void) {
     /* What the peer sends does not keep a connection whose socket was closed; one that still has its socket may wait. */
     unsigned base=allocations;tcp_conn_t* half=established(0x0A000202,16600,50040,65536,0x75000000);
     tcp_close(half);segment(half,half->rcv_nxt,half->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);assert(half->state==TCP_FIN_WAIT_2);
-    tcp_conn_t* c=closed_socket(16601,50041,65536,0x76000000);tcp_timer();
+    tcp_conn_t* c=closed_socket(16601,50041,65536,0x76000000);system_ticks++;tcp_timer();   /* (the reaper runs once a tick) */
     for(unsigned i=0;i<3;i++){system_ticks+=TCP_HALF_CLOSED_TICKS/3;segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);tcp_timer();assert(c->active);}
     unsigned before=sent;system_ticks++;segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);tcp_timer();
     assert(!c->active&&c->error==110&&sent==before);tcp_collect();
@@ -294,12 +294,12 @@ static void connections_without_socket(void) {
     assert(!c->active&&c->error==104&&reset_sent(before)&&last_seq()==next);tcp_collect();
     /* a closed window that is confirmed again and again does not keep it either: reset after 30 s */
     c=established(0x0A000202,16603,50043,65536,0x78000000);segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,0,NULL,0,NULL,0);
-    assert(tcp_send_nb(c,"queued",6)==6);tcp_shutdown_read(c);tcp_close(c);tcp_release(c);tcp_timer();
+    assert(tcp_send_nb(c,"queued",6)==6);tcp_shutdown_read(c);tcp_close(c);tcp_release(c);system_ticks++;tcp_timer();
     for(unsigned i=0;i<=30&&c->active;i++){system_ticks+=18;segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,0,NULL,0,NULL,0);before=sent;tcp_timer();}
     assert(!c->active&&c->error==110&&reset_sent(before));tcp_collect();assert(allocations==base+1);
     /* beyond the limit the oldest go */
     for(unsigned i=0;i<TCP_UNOWNED_MAX+3;i++){closed_socket((uint16_t)(20000+i),(uint16_t)(40000+i),4096,0x10000*i);tcp_timer();}
-    tcp_collect();assert(closing_from(20000)==TCP_UNOWNED_MAX&&closing_from(20003)==TCP_UNOWNED_MAX&&allocations==base+1+TCP_UNOWNED_MAX);
+    system_ticks++;tcp_timer();tcp_collect();assert(closing_from(20000)==TCP_UNOWNED_MAX&&closing_from(20003)==TCP_UNOWNED_MAX&&allocations==base+1+TCP_UNOWNED_MAX);
     system_ticks+=TCP_HALF_CLOSED_TICKS+1;tcp_timer();tcp_collect();assert(allocations==base+1&&half->active);
     tcp_reset(half);tcp_release(half);tcp_collect();assert(allocations==base);
 }
