@@ -16,6 +16,7 @@ from pathlib import Path
 import argparse, importlib.util, json, shutil, socket, struct, subprocess, sys, time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sha512_crypt import sha512_crypt  # noqa: E402
+import nexus_paths  # noqa: E402
 import overlay_stage  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +24,7 @@ OUT = ROOT / 'arch/x86_64/out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 QEMU_IMG = r'C:\Program Files\qemu\qemu-img.exe'
 ap = argparse.ArgumentParser(); ap.add_argument('work', type=Path); ap.add_argument('--smp', default='2'); ap.add_argument('--roots', default='fat,ext4')
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\wave3b\ws_desk3b_disk\desktop64.img'))
+ap.add_argument('--disk', type=Path, default=nexus_paths.desk_source())
 ap.add_argument('--accel', default='whpx', choices=('whpx', 'tcg')); ap.add_argument('--qmp-port', type=int, default=4930)
 args = ap.parse_args(); args.work.mkdir(parents=True, exist_ok=True)
 

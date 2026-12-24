@@ -9,8 +9,8 @@ a 48x48 PNG in /usr/share/icons/hicolor) plus entries that must stay out: NoDisp
 a TryExec that does not exist, and one named like a built-in app ("Calculator"); and ~/.local/share/applications/
 nexus-mine.desktop ("My Notes Tool", Exec=/bin/aurora-app notes). Ctrl+Space lists them (AURORA DESKTOP ENTRIES), typing
 "hello" + Enter starts it (AURORA LAUNCH app=desktop:Hello Calculator, the Calculator window), its icon is drawn; an
-entry's program gets the rootless X display (DISPLAY, when Aurora offers one) besides WAYLAND_DISPLAY; no kernel or
-user fault.
+entry's program gets the rootless X display (DISPLAY, when Aurora offers one) besides WAYLAND_DISPLAY: the output of such a
+program goes nowhere, so the probe opens Notes on a file named after the two; no kernel or user fault.
 """
 from pathlib import Path
 import io
@@ -28,8 +28,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3b\ws_desk3b_runs\desktop_entries')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3b\ws_desk3b_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('desktop_entries')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -63,7 +63,8 @@ ENTRIES = {
     'usr/share/applications/nexus-dup.desktop': entry('Calculator', '/bin/aurora-app calculator'),
     'home/nexus/.local/share/applications/nexus-mine.desktop': entry('My Notes Tool', '/bin/aurora-app notes'),
     'usr/share/icons/hicolor/48x48/apps/nexus-hello.png': png(48, (0x20, 0xA0, 0x60)),
-    'usr/share/applications/nexus-xenv.desktop': entry('Xenv Probe', '/bin/sh -c "echo XENVTEST display=$DISPLAY wayland=$WAYLAND_DISPLAY"'),
+    'usr/share/applications/nexus-xenv.desktop': entry('Xenv Probe', '/bin/sh /home/nexus/xenv.sh'),
+    'home/nexus/xenv.sh': b'f="/tmp/xenv ${DISPLAY#:} $WAYLAND_DISPLAY .txt"\necho probe > "$f"\nexec /bin/aurora-app notes "$f"\n',   # FAT names have no colon
 }
 WORK.mkdir(parents=True, exist_ok=True)
 stage_dir = WORK / 'stage'; stage_dir.mkdir(exist_ok=True); overlay = stage_dir / 'overlay.qcow2'; overlay.unlink(missing_ok=True)
@@ -86,10 +87,10 @@ try:
     time.sleep(2); vm.shot('calculator')
     # an X11-only program started from an entry finds Aurora's rootless X display when it is offered (app3b's gap)
     mark = len(vm.text()); vm.key('ctrl', True); vm.tap('spc'); vm.key('ctrl', False); time.sleep(1.5); vm.type('xenv'); time.sleep(1.2); vm.tap('ret')
-    probe = seen(vm, r'XENVTEST display=(\S*) wayland=(\S*)', mark, 30)
+    probe = seen(vm, r'AURORA WINDOW app=nexus\.notes title=xenv (\S*) (\S*) \.txt', mark, 60)
     offered = re.search(r'DISPLAY=(:\d+) waits for X clients', vm.text())
     check('an entry\'s program gets DISPLAY of the rootless X server when offered (and WAYLAND_DISPLAY)',
-          probe and probe.group(2) == 'wayland-0' and (probe.group(1) == offered.group(1) if offered else probe.group(1) == ''), (probe and probe.group(0), offered and offered.group(0)))
+          probe and probe.group(2) == 'wayland-0' and probe.group(1) == (offered.group(1)[1:] if offered else ''), (probe and probe.group(0), offered and offered.group(0)))
     log = vm.text()
     check('no kernel or user fault', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])
 except Exception as error:   # noqa: BLE001

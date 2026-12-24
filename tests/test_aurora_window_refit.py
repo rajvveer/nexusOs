@@ -1,12 +1,12 @@
-"""A new window that grows after its first map stays inside the work area (arch/x86_64/desktop.c fit_until, desk3b; app3b's
-firefox-esr case: its CSD buffer, wider than the screen, came after the first configure and ran off the right edge).
+"""A new window that grows after its first map stays inside the work area (arch/x86_64/desktop.c keep_inside; the
+firefox-esr case: its buffer, wider than the screen, came after the first configure and ran off the right edge).
 
 python -I tests/test_aurora_window_refit.py [WORK] [--disk DESKTOP64.img] [--tcg] [--smp N]
 
 The desktop disk (read only; a qcow2 overlay holds this tree's desktop.elf, aurora-app and /bin/growtest = grow_user.c)
 boots; the desktop runs growtest: a 480x320 window, 1.5 s later 2100x700 (wider than the 1920-pixel work area). Checks:
-Aurora places it, then refits it (AURORA WINDOW REFIT: x >= 0 and x + width <= the work area, or a configure to the work
-area that the client follows); no kernel or user fault.
+Aurora places it, moves the grown window to the left edge (AURORA KEPT INSIDE) and asks once for a size that fits, which
+the client follows; no kernel or user fault.
 """
 from pathlib import Path
 import re
@@ -21,8 +21,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3b\ws_desk3b_runs\window_refit')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3b\ws_desk3b_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('window_refit')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -46,17 +46,12 @@ try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
     placed = seen(vm, r'AURORA WINDOW app=nexus.growtest title=[^\n]* x=(-?\d+) y=(-?\d+)', 0, 60)
     grown = seen(vm, r'GROWTEST grown (\d+)x(\d+)', 0, 30)
-    refit = seen(vm, r'AURORA WINDOW REFIT app=nexus.growtest x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+) area=(\d+)x(\d+)', 0, 20)
+    kept = seen(vm, r'AURORA KEPT INSIDE app=nexus.growtest x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)', 0, 20)
     check('the window is placed, then grows to 2100x700', placed and grown, (placed and placed.group(0), grown and grown.group(0)))
-    fits = False
-    if refit:
-        x, w, aw = int(refit.group(1)), int(refit.group(3)), int(refit.group(5))
-        fits = x >= 0 and (x + w <= aw or w > aw)
-    configure = seen(vm, r'GROWTEST configure (\d+)x(\d+)', 0, 10)
-    check('Aurora refits it into the work area (moved left; wider than the area: configured to the area and followed)',
-          refit and fits and (int(refit.group(3)) <= int(refit.group(5)) or (configure and int(configure.group(1)) <= int(refit.group(5)))),
-          (refit and refit.group(0), configure and configure.group(0)))
-    time.sleep(2); vm.shot('refit')
+    check('Aurora moves it to the left edge of the work area', kept and int(kept.group(1)) == 0 and int(kept.group(2)) >= 0, kept and kept.group(0))
+    asked = seen(vm, r'GROWTEST configure (\d+)x(\d+)', 0, 10); time.sleep(2); vm.shot('refit')
+    sizes = re.findall(r'GROWTEST configure (\d+)x(\d+)', vm.text())
+    check('and asks once for a size that fits, which the window follows', asked and len(sizes) == 1 and 0 < int(sizes[0][0]) <= 1920 and int(sizes[0][1]) <= 1080, sizes)
     log = vm.text()
     check('no kernel or user fault', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])
 except Exception as error:   # noqa: BLE001

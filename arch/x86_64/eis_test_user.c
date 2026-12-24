@@ -2,12 +2,12 @@
  * Aurora's backend. Output lines start with "ET ".
  *   eis-test notify   devices keyboard|pointer|touchscreen + ScreenCast.SelectSources (windows): the picker's first
  *                     window (touch-test). On that window stream: NotifyPointerMotionAbsolute + a click at (120,90),
- *                     NotifyTouchDown/Up at (200,150); then TextEdit on /home/nexus/rd2.txt typed with keysyms through
+ *                     NotifyTouchDown/Up at (200,150); then Notes on /home/nexus/rd2.txt typed with keysyms through
  *                     the active (German) layout - "zy@" + EuroSign + udiaeresis - and saved with Ctrl+S.
  *   eis-test eis      an input-only session (no screen: Aurora's remote indicator shows it), ConnectToEIS, libei
  *                     (libei.so.1, dlopen'ed) binds pointer, absolute pointer, keyboard and touch: the dock's Calculator
  *                     clicked by absolute position, its title bar dragged by relative motion (+300,+150), a scroll step,
- *                     TextEdit on /home/nexus/eis.txt typed "eis" by key codes + Ctrl+S, a touch on the touch-test window;
+ *                     Notes on /home/nexus/eis.txt typed "eis" by key codes + Ctrl+S, a touch on the touch-test window;
  *                     then it waits (the test stops the session from the menu bar) and reports the disconnect. */
 #define _GNU_SOURCE
 #include <dbus/dbus.h>
@@ -114,7 +114,11 @@ static bool rd(const char* session_path, const char* member, const char* types, 
 static void close_session(const char* path) { char error[600]; DBusMessage* r = call(dbus_message_new_method_call(DEST, path, "org.freedesktop.portal.Session", "Close"), error, sizeof(error)); if (r) dbus_message_unref(r); }
 static void sym(const char* s, int keysym) { rd(s, "NotifyKeyboardKeysym", "iu", keysym, 1u); usleep(40000); rd(s, "NotifyKeyboardKeysym", "iu", keysym, 0u); usleep(40000); }
 static void key(const char* s, int code) { rd(s, "NotifyKeyboardKeycode", "iu", code, 1u); usleep(40000); rd(s, "NotifyKeyboardKeycode", "iu", code, 0u); usleep(40000); }
-static pid_t textedit(const char* file) { pid_t pid = fork(); if (!pid) { execl("/bin/aurora-app", "aurora-app", "textedit", file, (char*)NULL); _exit(127); } sleep(7); return pid; }
+static pid_t notes(const char* file) {   /* Notes on an empty file */
+    int fd = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (fd >= 0) close(fd);
+    pid_t pid = fork(); if (!pid) { execl("/bin/aurora-app", "aurora-app", "notes", file, (char*)NULL); _exit(127); }
+    sleep(7); return pid;
+}
 static bool window_rect(const char* app, int* x, int* y) {   /* Aurora's control socket: capture-windows */
     const char* run = getenv("XDG_RUNTIME_DIR"); if (!run) run = "/run/user/1000";
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return false;
@@ -144,7 +148,7 @@ static int notify(void) {
     out("NOTIFY TOUCH ok=%d up=%d", touched, up);
     bool refused = !rd(s, "NotifyTouchUp", "u", 0u) && !rd(s, "NotifyTouchDown", "uudd", node, 12u, 1.0, 1.0);   /* not down / slot out of range */
     out("NOTIFY TOUCH HOSTILE %s", refused ? "PASS refused" : "FAIL accepted");
-    pid_t editor = textedit("/home/nexus/rd2.txt");
+    pid_t editor = notes("/home/nexus/rd2.txt");
     sym(s, 'z'); sym(s, 'y'); sym(s, '@'); sym(s, 0x20ac); sym(s, 0xfc);   /* German: z/y swapped, @ = AltGr+Q, euro = AltGr+E, u-umlaut on its own key */
     usleep(300000); rd(s, "NotifyKeyboardKeycode", "iu", KEY_LEFTCTRL_, 1u); key(s, KEY_S_); rd(s, "NotifyKeyboardKeycode", "iu", KEY_LEFTCTRL_, 0u);
     out("NOTIFY TYPED"); sleep(2);
@@ -223,14 +227,14 @@ static int eis(void) {
     int cx = 60, cy = 84; for (int i = 0; i < 20 && !window_rect("nexus.calculator", &cx, &cy); i++) usleep(250000);   /* where Aurora placed it */
     out("EIS CALCULATOR at=%d,%d", cx, cy);
     for (int t = 0; t < 1; t++) {
-        f_ei_device_pointer_motion_absolute(d_abs, cx + 140, cy + 14); frame(d_abs); usleep(300000);   /* its title bar */
+        f_ei_device_pointer_motion_absolute(d_abs, cx + 140, cy + 8); frame(d_abs); usleep(300000);   /* its header, above the controls */
         f_ei_device_button_button(d_abs, BTN_LEFT_, true); frame(d_abs); usleep(200000);
         for (int i = 0; i < 10; i++) { f_ei_device_pointer_motion(d_rel, 30, 15); frame(d_rel); usleep(60000); }
         usleep(300000); f_ei_device_button_button(d_abs, BTN_LEFT_, false); frame(d_abs); usleep(800000);
     }
     out("EIS DRAGGED");
     f_ei_device_scroll_discrete(d_rel, 0, 120); frame(d_rel); out("EIS SCROLLED");
-    textedit("/home/nexus/eis.txt");
+    notes("/home/nexus/eis.txt");
     static const int keys[] = {KEY_E_, KEY_I_, KEY_S_};
     for (unsigned i = 0; i < 3; i++) { f_ei_device_keyboard_key(d_kbd, (uint32_t)keys[i], true); frame(d_kbd); usleep(40000); f_ei_device_keyboard_key(d_kbd, (uint32_t)keys[i], false); frame(d_kbd); usleep(40000); }
     usleep(300000);

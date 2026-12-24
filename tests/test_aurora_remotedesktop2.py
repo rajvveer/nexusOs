@@ -10,12 +10,12 @@ device; the script switches Aurora to the German layout first.
   notify: devices 7 (keyboard|pointer|touchscreen) + a window stream (the picker's first window: touch-test).
     - NotifyPointerMotionAbsolute on the window stream + a click: touch-test gets the button at (120,90) of its surface;
     - NotifyTouchDown/Up on the window stream: touch-test gets wl_touch down at (200,150) and up; bad slots are refused;
-    - keysyms "z" "y" "@" EuroSign udiaeresis typed into TextEdit with the German keymap (z on KEY_Y, @ and the euro
+    - keysyms "z" "y" "@" EuroSign udiaeresis typed into Notes with the German keymap (z on KEY_Y, @ and the euro
       sign with AltGr) and saved: the file holds "zy@" + euro sign + u-umlaut;
   eis: an input-only session (no screen): Aurora's orange remote-control indicator appears (the purple screen-sharing
     one does not); ConnectToEIS gives libei pointer, absolute pointer (region = the display), keyboard (Aurora's XKB
     keymap) and touch devices; Notify* calls are refused meanwhile; the absolute pointer clicks the dock's Calculator,
-    the relative pointer drags its window by (+300,+150), the keyboard types "eis" into TextEdit (+ Ctrl+S), a touch
+    the relative pointer drags its window by (+300,+150), the keyboard types "eis" into Notes (+ Ctrl+S), a touch
     lands on touch-test; a click on the indicator ends the session (libei sees the disconnect, the indicator goes);
 no kernel or user fault.
 """
@@ -33,8 +33,8 @@ OUT = ROOT / 'arch/x86_64/out'
 PORTAL = ROOT / 'arch/x86_64/portal'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3b\ws_desk3b_runs\remotedesktop2')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3b\ws_desk3b_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('remotedesktop2')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -126,11 +126,11 @@ try:
     moved, mark5 = after(vm, r'AURORA MOVED app=nexus\.calculator x=(-?\d+) y=(-?\d+)', mark4, 40)
     dx = int(moved.group(1)) - int(win.group(1)) if moved and win else None; dy = int(moved.group(2)) - int(win.group(2)) if moved and win else None
     check('EIS absolute pointer + button open the dock\'s Calculator; the relative pointer drags it by (+300,+150)', win and moved and abs(dx - 300) <= 2 and abs(dy - 150) <= 2, (win and win.group(0), moved and moved.group(0), dx, dy))
-    saved, mark6 = after(vm, r'AURORA TEXTEDIT SAVED path=/home/nexus/eis\.txt', mark5, 60)
+    saved, mark6 = after(vm, r'AURORA NOTES SAVED bytes=3 path=/home/nexus/eis\.txt', mark5, 60)
     touched, mark7 = after(vm, r'ET EIS TOUCHED at=(\d+),(\d+) window=(-?\d+),(-?\d+)', mark3, 60)   # first, while touch-test is the only window
     tdown = re.search(r'TOUCHTEST down id=\d+ x=(-?\d+) y=(-?\d+)', vm.text()[mark3:mark4] if touched else '')
     ex, ey = (int(touched.group(1)) - ox, int(touched.group(2)) - oy) if touched else (0, 0)
-    check('EIS keyboard types into TextEdit (saved); an EIS touch lands on touch-test at its point',
+    check('EIS keyboard types into Notes (saved); an EIS touch lands on touch-test at its point',
           saved and touched and tdown and abs(int(tdown.group(1)) - ex) <= 3 and abs(int(tdown.group(2)) - ey) <= 3, (bool(saved), touched and touched.group(0), tdown and tdown.group(0), ex, ey))
     wait_stop, mark8 = after(vm, r'ET EIS WAITING STOP', mark5, 60)
     position = None
@@ -148,7 +148,7 @@ try:
     gone = seen(vm, r'ET EIS END disconnected=1', mark8, 60); off = seen(vm, r'AURORA REMOTE CONTROL off', mark8, 30)
     eisfile = seen(vm, r'RD2 EIS FILE ([^\r\n]*)', mark8, 60)
     vm.shot('stopped')
-    check('a click on the indicator stops the session: libei sees the disconnect, the indicator goes; TextEdit saved "eis"',
+    check('a click on the indicator stops the session: libei sees the disconnect, the indicator goes; Notes saved "eis"',
           position and stopped and closed and gone and off and eisfile and eisfile.group(1).strip() == 'eis',
           (position and position.group(0), stopped and stopped.group(0), bool(closed), bool(gone), bool(off), eisfile and eisfile.group(1)))
     seen(vm, r'RD2 DONE', 0, 30)

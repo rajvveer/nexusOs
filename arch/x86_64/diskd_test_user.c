@@ -17,8 +17,8 @@
  *   - hostile requests (oversized, NUL, stalled, bad names, bad labels, extra lines, unknown verbs, too many clients)
  *   - /media/<user> is root's: a link planted there is not followed, a folder of the user's is taken back (0750, his group)
  *   - volume names with spaces and other letters; an ext4 stick is nosuid,nodev from the moment it appears
- *   - formatting a partition closes the encrypted volume that is open on it; another user cannot lock it; the volume of a
- *     stick that was pulled out is closed
+ *   - formatting a partition closes the encrypted volume that is open on it; another user cannot lock it, nor open what root
+ *     unlocked; the volume of a stick that was pulled out is closed
  * Output "[64] DISKD TEST PASS ..." per group, "[64] DISKD TEST ALL PASSED" at the end. Tool-dependent groups (mkfs,
  * sfdisk, cryptsetup: media_install.py disktools) say SKIP when the tools are absent (the ext4 test image). */
 #define _GNU_SOURCE
@@ -222,6 +222,12 @@ static void not_my_volume(void) {   /* uid 1001: the volume the console user unl
     char req[160]; snprintf(req, sizeof(req), "LOCK /dev/mapper/luks-%s1", stick); CHECK(starts(ask(req, NULL, NULL), "DENIED not-an-administrator"));
     snprintf(req, sizeof(req), "/dev/mapper/luks-%s1", stick); CHECK(exists(req));
 }
+static void roots_volume(void) {   /* uid 1000: root unlocked it, so its content is not the console user's to open */
+    char req[160]; snprintf(req, sizeof(req), "MOUNT /dev/mapper/luks-%s1", stick); CHECK(starts(ask(req, NULL, NULL), "AUTH-REQUIRED org.freedesktop.udisks2.filesystem-mount-system"));
+    snprintf(req, sizeof(req), "LOCK /dev/mapper/luks-%s1", stick); CHECK(starts(ask(req, NULL, NULL), "AUTH-REQUIRED org.freedesktop.udisks2.encrypted-lock-others"));
+    snprintf(req, sizeof(req), "UNLOCK /dev/%s1", stick); CHECK(starts(ask(req, NULL, "any passphrase"), "ERROR") && !exists("/media/nexus/SECRET"));
+}
+static void unlock_again(void) { char req[160]; snprintf(req, sizeof(req), "UNLOCK /dev/%s1", stick); CHECK(starts(ask(req, NULL, "correct horse battery"), "OK /dev/mapper/luks-")); }
 static void modify_open_volume(void) {   /* uid 1000 */
     if (!tools) return;
     char req[160], mapper[96]; snprintf(mapper, sizeof(mapper), "/dev/mapper/luks-%s1", stick);
@@ -349,6 +355,11 @@ int main(void) {
     CHECK(as_user(1001, other_user) == 0);
     CHECK(as_user(1000, modify) == 0);
     CHECK(as_user(1001, not_my_volume) == 0);
+    if (tools) {   /* the same volume, unlocked by root */
+        char lock[96], unlock[96]; snprintf(lock, sizeof(lock), "LOCK /dev/mapper/luks-%s1", stick); snprintf(unlock, sizeof(unlock), "UNLOCK /dev/%s1", stick);
+        CHECK(starts(ask(lock, NULL, NULL), "OK")); CHECK(starts(ask(unlock, NULL, "correct horse battery"), "OK")); CHECK(as_user(1000, roots_volume) == 0);
+        CHECK(starts(ask(lock, NULL, NULL), "OK")); CHECK(as_user(1000, unlock_again) == 0);
+    }
     CHECK(as_user(1000, modify_open_volume) == 0);
     CHECK(as_user(1000, internal_disks) == 0);
     CHECK(as_user(1000, udisksctl) == 0);

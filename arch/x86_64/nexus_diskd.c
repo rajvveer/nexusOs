@@ -8,7 +8,7 @@
  * Every request is authorized for the peer's SO_PEERCRED uid through nexus-polkitd with udisks2's action names:
  *   filesystem-mount(-system), filesystem-unmount-others, eject-media(-system), power-off-drive(-system),
  *   modify-device(-system), encrypted-unlock(-system), encrypted-lock-others, org.nexus.disks.health.
- * "-system" = a drive that is neither USB-attached nor removable. The active local session's user (the seat's console
+ * "-system" = a drive that is neither USB-attached nor removable, or the one the system runs from. The active local session's user (the seat's console
  * user) mounts, ejects and unlocks removable media without a password; format/partition/check and everything on internal
  * disks need an administrator (polkit agent: AUTH-REQUIRED -> the client's dialog -> AUTH <password>). A disk that holds
  * the running system (a mount outside the media folders or swap, also through encryption, a volume group or a RAID; every
@@ -312,7 +312,8 @@ static int gate(const char* action) {
     if (a == 0) reply("AUTH-REQUIRED %s", action); else reply("DENIED %s", why);
     return 0;
 }
-static const char* scoped(const char* base, const struct dev* d) { static char text[128]; snprintf(text, sizeof(text), A "%s%s", base, d->removable ? "" : "-system"); return text; }
+/* The system's own disk counts as internal even on USB: its other partitions may hold the boot files */
+static const char* scoped(const char* base, const struct dev* d) { static char text[128]; snprintf(text, sizeof(text), A "%s%s", base, d->removable && !d->system ? "" : "-system"); return text; }
 static bool own_point(const char* point) {   /* below /media/<peer>/ (or root) */
     if (peer_uid == 0) return true;
     char base[128]; int n = snprintf(base, sizeof(base), "/media/%s/", peer_name);
@@ -335,8 +336,8 @@ static void volume_name(const struct dev* d, char* out, size_t size) {
 }
 static bool point_used(const char* point) { struct find f = {NULL, point, "", "", ""}; return each_mount(find_visit, &f); }
 /* A FUSE driver (fuse2fs for ext2/3/4 - the kernel mounts ext4 only as its root - , ntfs-3g) run as root on the mount
- * point, then nosuid,nodev forced on the mount (fuse2fs asks for suid,dev when it runs as root): a stick's set-user-ID
- * root shell must stay harmless. The mount is verified in /proc/self/mounts. */
+ * point with nosuid,nodev, set once more on the mount whatever the driver made of that: a stick's set-user-ID root shell
+ * must stay harmless. The mount is verified in /proc/self/mounts. */
 static int fuse_mount(const char* name, const char* node, const char* point, const char* options, char* msg, size_t msize) {
     char helper[64], tail[256];
     if (!tool(name, helper, sizeof(helper))) { snprintf(msg, msize, "this file system needs %s (not installed)", name); return -1; }
@@ -564,7 +565,7 @@ static void op_health(const struct dev* d) {
           (unsigned long long)cycles, (unsigned long long)hours, (unsigned long long)unsafe, (unsigned long long)media);
 }
 static void list_devices(void) {
-    DIR* dir = opendir("/sys/class/block"); struct dirent* e; char line[1024];
+    DIR* dir = opendir("/sys/class/block"); struct dirent* e; char line[2048];
     while (dir && (e = readdir(dir))) {
         if (e->d_name[0] == '.' || !name_safe(e->d_name) || !strncmp(e->d_name, "ram", 3) || !strncmp(e->d_name, "zram", 4)) continue;
         struct dev d; char why[64], node[128]; snprintf(node, sizeof(node), "/dev/%s", e->d_name);
@@ -577,7 +578,7 @@ static void list_devices(void) {
         int n = snprintf(line, sizeof(line), "name=%s node=%s drive=%s part=%d dm=%d size=%llu bus=%s removable=%d system=%d fstype=%s label=%s uuid=%s mount=%s model=%s\n",
                          d.name, d.node, d.disk, d.partition, d.dm, d.bytes, d.bus, d.removable, d.system, d.fstype[0] ? d.fstype : "-", label[0] ? label : "-",
                          d.uuid[0] ? d.uuid : "-", pt[0] ? pt : "-", model[0] ? model : "-");
-        if (n > 0 && write(client, line, (size_t)n) < 0) break;
+        if (n > 0 && (size_t)n < sizeof(line) && write(client, line, (size_t)n) < 0) break;
     }
     if (dir) closedir(dir);
     if (write(client, "END\n", 4) < 0) {}
@@ -678,7 +679,8 @@ static void serve(int c) {
         if (mounted(d.node, point, sizeof(point))) { if (own_point(point)) reply("OK %s", point); else reply("ERROR already mounted at %s", point); goto unlock; }
         if (d.luks) { reply("ERROR %s is encrypted: unlock it first", d.node); goto unlock; }
         if (!d.fstype[0] || (d.usage[0] && strcmp(d.usage, "filesystem"))) { reply("ERROR %s has no file system", d.node); goto unlock; }
-        if (!gate(scoped("filesystem-mount", &d))) goto unlock;
+        bool foreign = d.dm && peer_uid && unlocked_by(d.mapper) != (long)peer_uid;   /* another user's passphrase opened it */
+        if (!gate(foreign ? A "filesystem-mount-system" : scoped("filesystem-mount", &d))) goto unlock;
         if (mount_volume(&d, point, sizeof(point), msg, sizeof(msg))) reply("ERROR %s", msg); else reply("OK %s", point);
     } else if (!strcmp(op, "UNMOUNT")) {
         char point[PATH_MAX]; const char* where = point_arg ? point_arg : point;
@@ -790,11 +792,12 @@ static void detach_all(const char* node) {
 static void removed(const char* name) {
     char node[160], mapper[96], open_name[64]; snprintf(node, sizeof(node), "/dev/%s", name); detach_all(node);
     snprintf(mapper, sizeof(mapper), "luks-%s", name); if (!name_safe(mapper) || !dm_by_name(mapper, open_name, sizeof(open_name))) return;
-    snprintf(node, sizeof(node), "/dev/mapper/%s", mapper); detach_all(node);   /* the unlocked volume inside: nothing can read it any more */
+    snprintf(node, sizeof(node), "/dev/mapper/%s", mapper);   /* the unlocked volume inside */
     unsigned slot = CHILDREN_MAX; while (slot < sizeof(children) / sizeof(*children) && children[slot].pid) slot++;
     if (slot == sizeof(children) / sizeof(*children)) return;   /* UNLOCK closes a leftover of this name */
     pid_t pid = fork(); if (pid > 0) { children[slot].pid = pid; children[slot].uid = 0; } if (pid) return;
-    char path[64], tail[256] = "", msg[400], record[200]; int r = close_mapping(mapper, msg, sizeof(msg));
+    if (readable(node)) _exit(0);   /* opened again meanwhile: a new partition table also reports the old partitions as removed */
+    detach_all(node); char path[64], tail[256] = "", msg[400], record[200]; int r = close_mapping(mapper, msg, sizeof(msg));
     if (r && tool("cryptsetup", path, sizeof(path))) { char* a[] = {path, "close", "--deferred", mapper, NULL}; r = run_tool(a, NULL, tail, sizeof(tail)); snprintf(record, sizeof(record), STATE_DIR "/unlocked/%s", mapper); if (!r) unlink(record); }   /* a program still has a file open: at its last close */
     printf("[64] DISKD UNSAFE REMOVAL closed=%s result=%d %s\n", mapper, r, r ? msg : ""); fflush(stdout); _exit(0);
 }

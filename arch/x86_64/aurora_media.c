@@ -131,15 +131,25 @@ static void refresh_known(void) { memset(known, 0, sizeof(known)); each_mount(re
 struct pending { int fd; struct wl_event_source* source; char kind; char device[64], title[80], point[256], type[24]; char reply[512]; size_t used; unsigned tries; struct wl_event_source* timer; };
 static struct pending pending[PENDING];
 static bool service_installed(void) { return !access("/usr/libexec/nexus-diskd", X_OK); }
+static int retry_timer(void* data);
+static bool again(struct pending* p) {   /* in a second, 30 times at most */
+    if (++p->tries >= 30) return false;
+    if (!p->timer) p->timer = wl_event_loop_add_timer(event_loop, retry_timer, p);
+    if (p->timer) wl_event_source_timer_update(p->timer, 1000);
+    return p->timer != NULL;
+}
 static void finish(struct pending* p) {
     if (p->source) wl_event_source_remove(p->source);
     if (p->fd >= 0) close(p->fd);
-    char* nl = strchr(p->reply, '\n'); if (nl) *nl = 0;
+    p->source = NULL; p->fd = -1; char* nl = strchr(p->reply, '\n'); if (nl) *nl = 0;
+    if (p->kind == 'M' && !strncmp(p->reply, "BUSY", 4) && again(p)) return;   /* the drive is being erased or checked */
     if (p->kind == 'M') {
+        char path[96]; snprintf(path, sizeof(path), "/sys/class/block/%s", p->device + 5);
         if (!strncmp(p->reply, "OK ", 3)) {
             printf("[64] AURORA MEDIA MOUNTED source=%s point=%s type=%s via=nexus-diskd\n", p->device, p->reply + 3, p->type); fflush(stdout);
             say("\"%s\" is ready. Open it from the sidebar in Files.%s", p->title, "");
             refresh_known();
+        } else if (access(path, F_OK)) { printf("[64] AURORA MEDIA GONE %s before it was mounted\n", p->device); fflush(stdout);
         } else {
             printf("[64] AURORA MEDIA MOUNT FAILED %s reply=%s\n", p->device, p->reply[0] ? p->reply : "(none)"); fflush(stdout);
             const char* why = !strncmp(p->reply, "ERROR ", 6) ? p->reply + 6 : !strncmp(p->reply, "DENIED ", 7) ? p->reply + 7 : p->reply[0] ? p->reply : "no answer from the disk service";
@@ -162,13 +172,12 @@ static int readable_reply(int fd, uint32_t mask, void* data) {
     }
     finish(p); return 0;
 }
-static int retry_timer(void* data);
 static bool send_request(struct pending* p) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); if (fd < 0) return false;
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", DISKD_SOCKET);
     if (connect(fd, (struct sockaddr*)&a, sizeof(a))) { close(fd); return false; }   /* a local socket connects at once or not at all */
     char line[400]; int n = p->kind == 'M' ? snprintf(line, sizeof(line), "MOUNT %s\n", p->device) : snprintf(line, sizeof(line), "DETACH %s\n", p->point);
-    if (n <= 0 || write(fd, line, (size_t)n) != n) { close(fd); return false; }   /* fits the socket buffer */
+    if (n <= 0 || n >= (int)sizeof(line) || send(fd, line, (size_t)n, MSG_NOSIGNAL) != n) { close(fd); return false; }   /* fits the socket buffer; no SIGPIPE (it would end Aurora) when the service is gone */
     shutdown(fd, SHUT_WR);
     p->fd = fd; p->used = 0; p->reply[0] = 0;
     p->source = wl_event_loop_add_fd(event_loop, fd, WL_EVENT_READABLE, readable_reply, p);
@@ -177,10 +186,7 @@ static bool send_request(struct pending* p) {
 }
 static void start(struct pending* p) {
     if (send_request(p)) return;
-    if (p->kind == 'M' && service_installed() && ++p->tries < 30) {   /* the service is starting: again in a second */
-        if (!p->timer) p->timer = wl_event_loop_add_timer(event_loop, retry_timer, p);
-        if (p->timer) { wl_event_source_timer_update(p->timer, 1000); return; }
-    }
+    if (p->kind == 'M' && service_installed() && again(p)) return;   /* the service is starting */
     snprintf(p->reply, sizeof(p->reply), "ERROR the disk service (nexus-diskd) is not running");
     finish(p);
 }

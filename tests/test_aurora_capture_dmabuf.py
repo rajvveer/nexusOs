@@ -24,6 +24,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 import aurora_vm  # noqa: E402
+import nexus_paths  # noqa: E402
 import overlay_stage  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
@@ -31,10 +32,10 @@ argv = sys.argv[1:]
 def option(name, default):
     return argv[argv.index(name) + 1] if name in argv else default
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or not argv[i - 1].startswith('--'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3b\ws_desk3b_runs\capture_dmabuf')
-DISK = Path(option('--disk', r'D:\nexustest\wave3b\ws_desk3b_disk\desktop64.img'))
+WORK = Path(positional[0]) if positional else nexus_paths.runs('capture_dmabuf')
+DISK = Path(option('--disk', str(nexus_paths.desk_source())))
 SMP = int(option('--smp', '2')); QMP = int(option('--qmp-port', '4934'))
-GPU_CACHE = Path(option('--gpu-cache', r'D:\nexustest\wave3b\ws_desk3b_pkgs\gpu'))
+GPU_CACHE = Path(option('--gpu-cache', str(nexus_paths.cache('gpu'))))
 assert 'new folder' not in str(DISK).lower(), 'never boot the real desktop disk'
 checks = []
 

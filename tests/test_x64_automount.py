@@ -150,7 +150,7 @@ def boot_hotplug(disk, sticks):
         vm.wait(r'AURORA WINDOW app=nexus.terminal', mark2, 60); time.sleep(2); vm.type('cd /media/nexus/NEXUSUSB\n'); time.sleep(1)
         mark2 = len(vm.text()); click(vm, x + 14, y + 8); click(vm, x + eject[0], y + eject[1])   # Files comes in front of the Terminal
         u = vm.wait(r'AURORA FILES EJECT source=(\S+) disk=(\S+) result=(-?\d+)', mark2, 30); time.sleep(1); vm.shot('eject-busy')
-        check('Eject of a drive in use is refused', u.group(1) == again + '1' and u.group(3) == '-16', u.group(0))
+        check('Eject of a drive in use is refused and says so', u.group(1) == again + '1' and u.group(3) != '0' and re.search(r' is in use', vm.text()[mark2:]), u.group(0))
         vm.tap('alt', 'tab'); time.sleep(1); vm.type('cd\n'); time.sleep(1)
         mark2 = len(vm.text()); click(vm, x + 14, y + 8); click(vm, x + eject[0], y + eject[1])   # Files comes in front of the Terminal
         u = vm.wait(r'AURORA FILES EJECT source=(\S+) disk=(\S+) result=(-?\d+)', mark2, 30)

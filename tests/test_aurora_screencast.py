@@ -52,7 +52,7 @@ ap.add_argument('--browser', default='chrome', choices=('chrome', 'firefox'))
 ap.add_argument('--source', default='screen', choices=('screen', 'window'))
 ap.add_argument('--smp', type=int, default=2)
 ap.add_argument('--gpu', action='store_true'); ap.add_argument('--memfd', action='store_true')
-ap.add_argument('--gpu-cache', type=Path, default=Path(r'D:\nexustest\wave3b\ws_desk3b_pkgs\gpu'))
+ap.add_argument('--gpu-cache', type=Path, default=nexus_paths.cache('gpu'))
 args = ap.parse_args()
 WORK = (args.work / (args.browser + '_' + args.source + ('_gpu' if args.gpu else '') + ('_memfd' if args.memfd else ''))).resolve(); WORK.mkdir(parents=True, exist_ok=True)
 for old in WORK.iterdir():

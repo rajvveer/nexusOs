@@ -25,8 +25,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3b\ws_desk3b_runs\screenshot_displays')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3b\ws_desk3b_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('screenshot_displays')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -102,7 +102,7 @@ try:
     moved = None
     if win:
         x, y = int(win.group(1)), int(win.group(2))
-        mark = len(vm.text()); vm.drag(x + 140, y + 14, 400, 200)
+        mark = len(vm.text()); vm.drag(x + 140, y + desk_vm.GRAB, 400, 200)
         moved = seen(vm, r'AURORA MOVED app=nexus.calculator x=(-?\d+) y=(-?\d+) screen=Virtual-2', mark, 30)
     saved = None
     if moved:

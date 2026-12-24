@@ -21,9 +21,9 @@ bool diskd_exchange(const char* request, char* reply, size_t size) {
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", DISKD_SOCKET);
     if (connect(s, (struct sockaddr*)&a, sizeof(a))) { snprintf(reply, size, "ERROR the disk service (nexus-diskd) is not running: %s", strerror(errno)); close(s); return false; }
     size_t n = strlen(request), done = 0;
-    while (done < n) { ssize_t w = write(s, request + done, n - done); if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; } done += (size_t)w; }
+    while (done < n) { ssize_t w = send(s, request + done, n - done, MSG_NOSIGNAL); if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; } done += (size_t)w; }
     shutdown(s, SHUT_WR);
-    size_t used = 0; bool ok = done == n;
+    size_t used = 0; bool ok = true;   /* a service that is full answers BUSY without reading the request */
     /* format/check/luks can take minutes on a slow stick: no overall limit, but a dead peer ends with EOF */
     while (ok && used + 1 < size) {
         struct pollfd p = {s, POLLIN, 0}; int r = poll(&p, 1, 600000);
@@ -67,7 +67,7 @@ bool diskd_request(const char* request, const char* key, char* reply, size_t siz
     int n = snprintf(text, sizeof(text), "%s\n%s%s%s", request, key ? "KEY " : "", key ? key : "", key ? "\n" : "");
     if (n < 0 || (size_t)n >= sizeof(text) || strchr(request, '\n') || (key && strchr(key, '\n'))) { snprintf(reply, size, "INVALID request too large or malformed"); wipe(text, sizeof(text)); return true; }
     bool ok = diskd_exchange(text, reply, size);
-    if (ok && interactive && !strncmp(reply, "AUTH-REQUIRED ", 14)) {
+    for (int round = 0; ok && interactive && round < 3 && !strncmp(reply, "AUTH-REQUIRED ", 14); round++) {   /* e.g. to erase, then to unmount another user's volume */
         char action[128]; snprintf(action, sizeof(action), "%s", reply + 14); action[strcspn(action, " \n")] = 0;
         char password[256]; int a = agent(action, app, password, sizeof(password));
         if (a) snprintf(reply, size, "DENIED %s", a == 1 ? "cancelled" : a == 3 ? "not-authorized" : a == 4 ? "throttled" : "no-authentication-agent");
