@@ -582,6 +582,17 @@ static bool area_split(uint64_t at) {
 static uint64_t page_flags(unsigned prot) {
     return PRESENT | (prot ? USER : 0) | (prot & 2 ? WRITE : 0) | (prot & 4 ? 0 : NX);
 }
+/* What an unmap takes out of the page tables is freed only after the shootdown (Linux mmu_gather): until then another CPU
+ * reaches a frame through its TLB and a page table through its paging-structure caches, while faults, mmap and other calls
+ * without the big lock already hand out free frames. One user at a time: big lock held, no sleep in page_change. */
+#define ZAP_BATCH 512
+static struct { struct address_space* space; unsigned count; bool leaves, tables; uint64_t frames[ZAP_BATCH]; } zap;
+static void zap_flush(void) {
+    if (zap.space && zap.tables) space_flush(zap.space); else if (zap.space && zap.leaves) space_flush_lazy(zap.space);
+    for (unsigned i = 0; i < zap.count; i++) page_free(zap.frames[i]);
+    zap.count = 0; zap.leaves = zap.tables = false;
+}
+static void zap_frame(uint64_t frame) { if (zap.count == ZAP_BATCH) zap_flush(); zap.frames[zap.count++] = frame; }
 /* Visit allocated page-table branches, so a sparse terabyte reservation stays cheap. */
 static void page_change(uint64_t physical, unsigned level, uint64_t base,
                         uint64_t start, uint64_t end, int prot) {
@@ -591,7 +602,7 @@ static void page_change(uint64_t physical, unsigned level, uint64_t base,
     for (unsigned i = first; i <= last; i++) {
         if (!(table[i] & PRESENT)) { if (!level && prot < 0 && swap_entry_is(table[i])) { swap_free(table[i]); table[i] = 0; } continue; }
         if (!level) {
-            if (prot < 0) { if (!(table[i] & MMIO)) page_free(table[i] & ADDRESS); table[i] = 0; }
+            if (prot < 0) { uint64_t entry = table[i]; table[i] = 0; zap.leaves = true; if (!(entry & MMIO)) zap_frame(entry & ADDRESS); }
             else {
                 uint64_t frame = table[i] & ADDRESS, flags = page_flags((unsigned)prot);
                 flags |= table[i] & (MMIO | WRITE_COMBINED);
@@ -607,10 +618,15 @@ static void page_change(uint64_t physical, unsigned level, uint64_t base,
             if (prot < 0) {
                 uint64_t* entries = phys_to_virt(child); bool empty = true;
                 for (unsigned j = 0; j < 512; j++) if (entries[j]) { empty = false; break; }
-                if (empty) { table[i] = 0; page_free(child); }
+                if (empty) { table[i] = 0; zap_frame(child); zap.tables = true; }
             }
         }
     }
+}
+/* Unmap [start, end) of a space; its CPUs no longer use the translations when this returns. A dying space (`live` false) was
+ * already dropped by every CPU. */
+static void space_zap(struct address_space* space, uint64_t start, uint64_t end, bool live) {
+    zap.space = live ? space : NULL; page_change(space->root, 3, 0, start, end, -1); zap_flush(); zap.space = NULL;
 }
 static int area_unmap(uint64_t start, uint64_t end);
 static uint64_t* vm_next_slot(uint64_t root, uint64_t* va, uint64_t end);   /* vm_reclaim.inc */
@@ -635,8 +651,7 @@ void space_exit_mappings(void) {
 static int area_unmap(uint64_t start, uint64_t end) {
     int error = sync_mappings(start, end); if (error) return error;
     if (!area_split(start) || !area_split(end)) return -12;
-    page_change(process_root, 3, 0, start, end, -1);
-    space_flush(active_space); /* before the freed frames can be reused */
+    space_zap(active_space, start, end, true);
     struct vm_area** link = &areas;
     while (*link && (*link)->start < end) {   /* (sorted by address) */
         struct vm_area* a = *link;
@@ -1032,7 +1047,7 @@ void space_release(struct address_space* space) {
     while (*link && *link != space) link = &(*link)->next;
     if (!*link) panic("unregistered address space");
     *link = space->next;
-    page_change(space->root, 3, 0, USER_START, USER_END, -1);
+    space_zap(space, USER_START, USER_END, false);
     while (space->maps) { struct vm_area* area = space->maps; space->maps = area->next; area_release(area); }
     areas_reap(space);
     page_free(space->root); page_free((uint64_t)space);
@@ -2103,15 +2118,13 @@ void memory_file_invalidate_range(struct memory_file* file, uint64_t first, uint
     if (!file->maps || first >= last) return;
     uint64_t lo = first * PAGE, hi = last * PAGE;
     for (struct address_space* space = spaces; space; space = space->next) {
-        bool locked = space_lock_other(space), changed = false;
+        bool locked = space_lock_other(space);
         for (struct vm_area* a = space->maps; a; a = a->next) {
             if (a->memory != file) continue;
             uint64_t map_lo = a->offset, map_hi = a->offset + (a->end - a->start);
             uint64_t from = lo > map_lo ? lo : map_lo, to = hi < map_hi ? hi : map_hi;
-            if (from >= to) continue;
-            page_change(space->root, 3, 0, a->start + from - a->offset, a->start + to - a->offset, -1); changed = true;
+            if (from < to) space_zap(space, a->start + from - a->offset, a->start + to - a->offset, true);
         }
-        if (changed) space_flush(space);
         if (locked) spin_release(&space->vm_lock);
     }
 }
@@ -2123,7 +2136,7 @@ void memory_file_invalidate(struct memory_file* file, uint64_t size) {
         for (struct vm_area* a = space->maps; a; a = a->next) {
             if (a->memory != file) continue;
             uint64_t begin = aligned <= a->offset ? a->start : a->start + aligned - a->offset;
-            if (begin < a->end) { page_change(space->root, 3, 0, begin, a->end, -1); space_flush(space); }
+            if (begin < a->end) space_zap(space, begin, a->end, true);
             if ((size & (PAGE - 1)) && size >= a->offset && size - a->offset < a->end - a->start) {
                 uint64_t va = a->start + size - a->offset; uint64_t* entry = pte(space->root, va, false);
                 if (entry && (*entry & PRESENT)) memset((uint8_t*)phys_to_virt(*entry & ADDRESS) + (va & (PAGE - 1)), 0, PAGE - (va & (PAGE - 1)));
@@ -2308,7 +2321,7 @@ static int memory_advise(uint64_t address, uint64_t length, uint64_t advice) {
     }
     if (advice == 4 || advice == 8) {
         int error = sync_mappings(address, end); if (error) return error;
-        page_change(process_root, 3, 0, address, end, -1); space_flush(active_space);
+        space_zap(active_space, address, end, true);
     } else if (advice == 16 || advice == 17) {
         if (!area_split(address) || !area_split(end)) return -12;
         for (struct vm_area* a = areas; a && a->start < end; a = a->next)
