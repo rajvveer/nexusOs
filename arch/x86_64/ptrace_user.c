@@ -27,6 +27,10 @@
  *   vfork          the child of a vfork is resumed, ends and is collected while its parent is still in the event stop;
  *                  VFORK_DONE names it all the same
  *   kill-entry     a thread killed at a system call entry stop or a seccomp stop (SIGKILL, EXITKILL) does not make the call
+ *   asleep         INTERRUPT of a thread asleep in a system call (nanosleep, poll, read, futex, wait4, sigsuspend): it stops
+ *                  at once, and the call goes on as if nothing had happened - no EINTR, a timed one with its old deadline;
+ *                  with PTRACE_SYSCALL the next stop is the entry of the same call (strace -p); attach + detach and
+ *                  SIGSTOP + SIGCONT leave timed sleeps alone too
  *   thread-parent  TRACEME of a child forked by a second thread: that thread is the tracer (Go's debugger)
  *   storm          attach, wait, PEEKUSER, detach and at once the same again, while signals arrive (Wine's server does
  *                  it for every GetThreadContext): no attach is lost, the target is never left stopped
@@ -59,6 +63,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/user.h>
 #include <sys/auxv.h>
@@ -888,6 +893,109 @@ static int case_auxv(void) {
     return 0;
 }
 
+/* asleep: what the child sleeps in; each returns 0 when the call ended as it should and at the right time */
+enum { SL_NANOSLEEP, SL_CLOCK, SL_FUTEX_TIMED, SL_POLL_TIMED, SL_WAIT4, SL_READ, SL_POLL, SL_FUTEX, SL_SIGSUSPEND, SL_COUNT };
+static const char* const sleep_names[SL_COUNT] = {"nanosleep", "clock_nanosleep", "timed futex", "timed poll", "wait4", "read", "poll", "futex", "sigsuspend"};
+static volatile int* sleep_word;
+static int sleep_in(int kind, int fd) {
+    struct timespec t = {0, 900000000}; double begin = seconds(); char x = 0; int word = 7, st = 0, ok = 0;
+    switch (kind) {
+    case SL_NANOSLEEP: ok = nanosleep(&t, NULL) == 0; break;
+    case SL_CLOCK: ok = clock_nanosleep(CLOCK_MONOTONIC, 0, &t, NULL) == 0; break;
+    case SL_FUTEX_TIMED: ok = syscall(SYS_futex, &word, 128, 7, &t, NULL, 0) == -1 && errno == ETIMEDOUT; break;
+    case SL_POLL_TIMED: { struct pollfd p = {fd, POLLIN, 0}; ok = poll(&p, 1, 900) == 0; break; }
+    case SL_WAIT4: { pid_t g = fork(); if (!g) { usleep(900000); _exit(3); } ok = waitpid(g, &st, 0) == g && WIFEXITED(st) && WEXITSTATUS(st) == 3; break; }
+    case SL_READ: return read(fd, &x, 1) == 1 && x == 'x' ? 0 : 1;
+    case SL_POLL: { struct pollfd p = {fd, POLLIN, 0}; return poll(&p, 1, 60000) == 1 && (p.revents & POLLIN) ? 0 : 1; }
+    case SL_FUTEX: return syscall(SYS_futex, sleep_word, 0, 7, NULL, NULL, 0) == 0 ? 0 : 1;
+    case SL_SIGSUSPEND: { sigset_t none; sigemptyset(&none); uint64_t before = beat->handled; int r = sigsuspend(&none); return r == -1 && errno == EINTR && beat->handled == before + 1 ? 0 : 1; }
+    }
+    double took = seconds() - begin;   /* a sleep that starts anew after each stop lasts until the last one (1.8 s) + 0.9 s */
+    if (!ok || took < 0.88 || took > 2.4) { printf("[64] PTRACE   detail: %s ended after %.2f s, result %s, errno %d\n", sleep_names[kind], took, ok ? "right" : "wrong", errno); return 1; }
+    return 0;
+}
+static pid_t wait_for(pid_t pid, int* st, int flags, double limit) {   /* like wait_one, but gives up */
+    double begin = seconds(); pid_t r;
+    while ((r = waitpid(pid, st, __WALL | WNOHANG | flags)) == 0 && seconds() - begin < limit) usleep(500);
+    return r;
+}
+/* Stops the sleeping child once and lets it go on. 0: done, 1: it has ended meanwhile (its status in *st), -1: wrong. */
+static int disturb(pid_t c, int kind, int how, const int* fd, bool last, int* st, double* longest) {
+    static const char* const names[] = {"INTERRUPT", "ATTACH", "SIGSTOP"}; struct user_regs_struct r; double t0 = seconds(); *st = 0;
+    long error = how == 0 ? PT(P_INTERRUPT, c, 0, 0) : how == 1 ? PT(P_ATTACH, c, 0, 0) : kill(c, SIGSTOP); int number = errno;
+    pid_t w = wait_for(c, st, how == 2 ? WUNTRACED : 0, 3); double took = seconds() - t0;
+    if (w == c && !WIFSTOPPED(*st)) return 1;
+    if (error || w != c || (how == 0 ? event(*st) != E_STOP : WSTOPSIG(*st) != SIGSTOP) || task_state(c) != (how == 2 ? 'T' : 't')) {
+        printf("[64] PTRACE   detail: %s in %s: errno %d, status %x, state %c after %.2f s\n", names[how], sleep_names[kind], error ? number : 0, *st, task_state(c), took); return -1;
+    }
+    if (took > *longest) *longest = took;
+    if (how == 2) { kill(c, SIGCONT); return 0; }
+    if (PT(P_GETREGS, c, 0, &r) || !r.rip) { printf("[64] PTRACE   detail: GETREGS errno %d\n", errno); return -1; }
+    if (how == 0 && kind == SL_READ && last) {   /* strace -p on an idle program shows the call it is in */
+        int in = 0, out = 0; long call = -1, result = -1;
+        PT(P_SYSCALL, c, 0, 0); if (wait_for(c, &in, 0, 3) == c && !PT(P_GETREGS, c, 0, &r)) call = (long)r.orig_rax;
+        PT(P_SYSCALL, c, 0, 0); usleep(20000); if (write(fd[1], "x", 1) == 1 && wait_for(c, &out, 0, 3) == c && !PT(P_GETREGS, c, 0, &r)) result = (long)r.rax;
+        if (stopsig(in) != (SIGTRAP | 0x80) || call != SYS_read || stopsig(out) != (SIGTRAP | 0x80) || result != 1) { printf("[64] PTRACE   detail: entry %x of call %ld, exit %x with %ld\n", in, call, out, result); return -1; }
+    }
+    if (PT(how == 0 ? P_CONT : P_DETACH, c, 0, 0)) { printf("[64] PTRACE   detail: resume errno %d\n", errno); return -1; }
+    return 0;
+}
+static int finish(pid_t c, int* st) {   /* a traced child reports the signals it gets */
+    for (int stops = 0; stops < 6; stops++) {
+        if (wait_for(c, st, 0, 5) != c) return -1;
+        if (!WIFSTOPPED(*st)) return 0;
+        PT(P_CONT, c, 0, event(*st) ? 0 : stopsig(*st));
+    }
+    return -1;
+}
+static int case_asleep(void) {
+    beat = shared_page(); FAILIF(!beat, "mmap"); sleep_word = (volatile int*)shared_page(); FAILIF(!sleep_word, "mmap"); *sleep_word = 7;
+    double longest = 0; int st, rounds = 0;
+    for (int kind = 0; kind < SL_COUNT; kind++) for (int how = 0; how < 3; how++) {   /* how 0: SEIZE + INTERRUPT, 1: ATTACH + DETACH, 2: SIGSTOP + SIGCONT */
+        int fd[2], over = 0; bool timed = kind <= SL_WAIT4; FAILIF(pipe(fd), "pipe"); double started = seconds();
+        pid_t c = fork();
+        if (!c) {
+            struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_usr1; sigaction(SIGUSR1, &sa, NULL);
+            sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR1); if (kind == SL_SIGSUSPEND) sigprocmask(SIG_BLOCK, &set, NULL);
+            close(fd[1]); _exit(sleep_in(kind, fd[0]));
+        }
+        usleep(150000);
+        if (how == 0) FAILIF(PT(P_SEIZE, c, 0, O_SYSGOOD) && !timed, "SEIZE errno %d", errno);
+        for (int i = 0; !over && (timed ? seconds() - started < 1.8 : i < 4); i++) {   /* to the end of the sleep, and beyond it if that moved */
+            over = disturb(c, kind, how, fd, i == 3, &st, &longest); FAILIF(over < 0, "%s, round %d", sleep_names[kind], i);
+            rounds++; if (!over) usleep(50000);
+        }
+        FAILIF(over && !timed, "%s ended by itself: %x", sleep_names[kind], st);
+        if (kind == SL_POLL || (kind == SL_READ && how)) FAILIF(write(fd[1], "x", 1) != 1, "write");
+        if (kind == SL_FUTEX) syscall(SYS_futex, sleep_word, 1, 1, NULL, NULL, 0);
+        if (kind == SL_SIGSUSPEND) kill(c, SIGUSR1);
+        FAILIF(!over && finish(c, &st), "%s (%d): it did not end (state %c)", sleep_names[kind], how, task_state(c));
+        FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "%s (%d): status %x", sleep_names[kind], how, st);
+        close(fd[0]); close(fd[1]);
+    }
+    /* a signal that arrives during the stop and has a handler ends the call as it does without a stop: EINTR, only the
+     * read under SA_RESTART goes on */
+    for (int what = 0; what < 4; what++) for (int how = 0; how < 2; how++) {
+        int fd[2]; FAILIF(pipe(fd), "pipe"); uint64_t before = beat->handled;
+        pid_t c = fork();
+        if (!c) {
+            struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_usr1; sa.sa_flags = what == 2 ? 0 : SA_RESTART; sigaction(SIGUSR1, &sa, NULL);
+            struct timespec t = {20, 0}, left = {0, 0}; struct pollfd p = {fd[0], POLLIN, 0}; char x = 0; close(fd[1]); errno = 0;
+            if (what == 0) _exit(nanosleep(&t, &left) == -1 && errno == EINTR && left.tv_sec > 10 ? 0 : 1);
+            if (what == 1) _exit(poll(&p, 1, -1) == -1 && errno == EINTR ? 0 : 2);
+            long n = read(fd[0], &x, 1); _exit(what == 2 ? (n == -1 && errno == EINTR ? 0 : 3) : n == 1 && x == 'x' ? 0 : 4);
+        }
+        usleep(100000);
+        if (!how) { FAILIF(PT(P_SEIZE, c, 0, 0) || PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || event(st) != E_STOP, "INTERRUPT: %x errno %d", st, errno); kill(c, SIGUSR1); PT(P_CONT, c, 0, 0); }
+        else { kill(c, SIGSTOP); FAILIF(wait_for(c, &st, WUNTRACED, 3) != c || !WIFSTOPPED(st), "SIGSTOP: %x", st); kill(c, SIGUSR1); kill(c, SIGCONT); }
+        if (what == 3) { for (double t0 = seconds(); beat->handled == before && seconds() - t0 < 3; ) { if (!how && waitpid(c, &st, WNOHANG) == c && WIFSTOPPED(st)) PT(P_CONT, c, 0, stopsig(st)); usleep(1000); } usleep(20000); FAILIF(write(fd[1], "x", 1) != 1, "write"); }
+        FAILIF(finish(c, &st) || !WIFEXITED(st) || WEXITSTATUS(st) || beat->handled != before + 1, "signal during the stop (%d, %d): status %x, state %c, %d handled", what, how, st, task_state(c), (int)(beat->handled - before));
+        close(fd[0]); close(fd[1]);
+    }
+    printf("[64] PTRACE   %d kinds of sleep, %d stops, the slowest after %.1f ms\n", SL_COUNT, rounds, longest * 1000);
+    return 0;
+}
+
 struct test_case { const char* name; int (*run)(void); };
 static const struct test_case cases[] = {
     {"traceme-exec", case_traceme_exec}, {"legacy-exec", case_legacy_exec}, {"syscall", case_syscall}, {"breakpoint", case_breakpoint},
@@ -897,7 +1005,7 @@ static const struct test_case cases[] = {
     {"sec-yama", case_sec_yama}, {"sec-setuid-exec", case_sec_setuid_exec},
     {"sigsuspend", case_sigsuspend}, {"attach-exec", case_attach_exec}, {"step-syscall", case_step_syscall},
     {"seccomp-trace", case_seccomp_trace}, {"exec-traced", case_exec_traced}, {"vfork", case_vfork}, {"kill-entry", case_kill_entry},
-    {"thread-parent", case_thread_parent},
+    {"asleep", case_asleep}, {"thread-parent", case_thread_parent},
     {"storm", case_storm}, {"early-end", case_early_end}, {"races", case_races}, {"auxv", case_auxv},
 };
 

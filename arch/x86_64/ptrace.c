@@ -21,9 +21,9 @@
  * Access: the attach checks of before (credentials_inspect_allowed: same uid/gid and dumpable, or CAP_SYS_PTRACE in
  * the tracee's user namespace; Yama ptrace_scope; Landlock); set-ID exec under ptrace runs without the privilege
  * (credentials_exec_traced with the link's recorded credentials).
- * Limits: PTRACE_INTERRUPT of a thread sleeping in a system call takes effect when that call returns (no transparent
- * restart); SYSEMU and SECCOMP_GET_FILTER answer EIO; watchpoint hits by the kernel's own
- * user copies are not reported. */
+ * PTRACE_INTERRUPT wakes a thread that sleeps in a system call as a signal would (signals_interrupt_pending): it stops on
+ * the way to user mode and the call runs again, timed sleeps with their old deadline (task_restart_note).
+ * Limits: SYSEMU and SECCOMP_GET_FILTER answer EIO; watchpoint hits by the kernel's own user copies are not reported. */
 
 #define PT_TRACEME 0
 #define PT_EVENT_FORK 1
@@ -266,6 +266,7 @@ bool task_ptrace_jobctl(struct registers* r) {   /* true: it stopped (the caller
 }
 /* process.c task_stop_point: a traced thread waits in a group stop only while LISTENing (the tracer runs it otherwise). */
 static bool ptrace_trap_wanted(struct task* t) { return t->tracer && t->pt && t->pt->trap_pending; }   /* trap64's wake-IPI path */
+bool task_trap_pending(void) { return current && ptrace_trap_wanted(current); }   /* signal.c: a sleeping call ends for it */
 static bool ptrace_skips_group_stop(struct task* t) { return t->tracer && t->pt && (!t->pt->listening || t->pt->trap_pending); }
 
 /* kernel.c, a user-mode #DB (1) or #BP (3) of a traced thread: SIGTRAP with Linux's si_code (int3 SI_KERNEL, single
@@ -602,8 +603,8 @@ int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t da
     if (request == 0x4207) {   /* PTRACE_INTERRUPT (SEIZE only): EVENT_STOP at its next return to user mode */
         if (!pt->seized) return -5;
         if (!stopped) {
-            pt->trap_pending = true;
-            sched_lock(); if (t->state == WAITING && t->channel == &t->process->stopped) task_ready(t); else if (t->on_cpu && t != current) kick(t); sched_unlock();
+            pt->trap_pending = true;   /* a disk wait goes on: the trap is taken at its end */
+            sched_lock(); if (t->state == WAITING && !t->uninterruptible) task_ready(t); else if (t->on_cpu && t != current) kick(t); sched_unlock();
         }
         return 0;
     }

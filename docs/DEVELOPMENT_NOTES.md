@@ -6380,3 +6380,63 @@ ConnectToEIS, touch, keysyms of other layouts, the media session and the Screens
   partitioning; no SMART for SATA. ext4, NTFS and the checkers read a stick's contents in Debian's programs as root. No
   pens, no USB multitouch screens (virtio only), no pinch gestures for programs; wlr-screencopy captures displays, not
   windows.
+## Application compatibility: ptrace(2), /proc files, the application sweep (2026-12-24)
+
+**ptrace(2)** (`arch/x86_64/ptrace.c`, #included by process.c because it works on struct task and the scheduler) is complete
+enough for gdb, strace, valgrind, Wine's server and LTP:
+- Requests: TRACEME (the tracer is the thread that forked, as Go's debugger needs), ATTACH, SEIZE, INTERRUPT, LISTEN, PEEK/POKE
+  (a breakpoint in read-only text gets a private copy of the page; the file, the page cache and a fresh exec keep the
+  original), PEEK/POKEUSER with the debug registers, GET/SETREGS, GET/SETFPREGS, GET/SETREGSET (PRSTATUS, PRFPREG,
+  X86_XSTATE with XCR0 at byte 464), CONT, SYSCALL, SINGLESTEP, KILL, DETACH, SETOPTIONS (all PTRACE_O_* but
+  SUSPEND_SECCOMP), GETEVENTMSG, GET/SETSIGINFO, PEEKSIGINFO, GET/SETSIGMASK, GET_SYSCALL_INFO, ARCH_PRCTL.
+- Stops (wait status = code << 8 | 0x7f): signal delivery (ignored signals too: signal.c queues them for a traced thread),
+  group stops, EVENT_STOP (INTERRUPT, new children under SEIZE, an attach to a stopped process), FORK/VFORK/CLONE (the child
+  is attached before it can run), VFORK_DONE, EXEC (its message is the thread's former id; else the old SIGTRAP), EXIT,
+  SECCOMP, and system call entry/exit (before seccomp; orig_rax may be changed, or -1 to skip the call). Every stop wakes the
+  tracer's threads and sends SIGCHLD. A thread killed in an entry or seccomp stop does not make its call.
+- Single step is TF (SIGTRAP, TRAP_TRACE; over `syscall` at the call's exit), int3 is SI_KERNEL, hardware breakpoints are DR0-7
+  loaded while the thread runs (user addresses only). **#DB has its own IST stack** (`entry.asm` debug_entry, IDT vector 1,
+  TSS ist[1]): a #DB delayed by MOV SS arrives on the first instruction of a kernel entry, still on the user's stack.
+- Rules worth knowing when changing it: a tracee that was resumed but has not run yet is not stopped (`pt_stopped`); Wine's
+  server attaches to the same thread again 50 us after a detach; an attach's SIGSTOP that was not taken goes with the detach;
+  DETACH of a running tracee is ESRCH except while that SIGSTOP is pending. Every copy to or from the tracer's memory may sleep,
+  and another thread of the tracer can free the tracee meanwhile: look it up again (`pt_tracee`) before touching it. FPU states
+  with reserved MXCSR or XSAVE header bits are refused, because the restore would fault inside the scheduler.
+- Who may trace: same uid/gid and dumpable, or CAP_SYS_PTRACE in the tracee's user namespace; Yama ptrace_scope; Landlock. A
+  set-ID exec under ptrace gains nothing; a process that dropped root is not dumpable.
+- `/proc/PID/auxv` (owner only; gdb finds AT_ENTRY of position-independent programs there), `TracerPid` and State
+  `t (tracing stop)` in /proc/PID/status, State `t` in stat.
+- Tests: `tests/test_x64_ptrace.py WORK [--only smp1,smp2,whpx1,whpx2,ext4] [--kernel debug]` runs `/bin/ptrace64`
+  (`ptrace_user.c`, 32 cases, listed in its header) in the campaign `/nexus/test-ptrace`; LTP: `tests/test_x64_ltp.py WORK LTP
+  --groups ptrace --minimal`; `tests/bench_ipc.py --ptrace --storm N` for the attach storm with timings.
+- **Sleeping threads**: INTERRUPT ends a sleep as a signal does (`signals_interrupt_pending` is also true for a pending trap;
+  disk waits go on): the call unwinds, the thread stops on its way to user mode and the call runs again. So `strace -p` and
+  Android's crash_dump get an idle program at once. After INTERRUPT, an attach or SIGSTOP/SIGCONT nanosleep, clock_nanosleep,
+  poll and a futex wait with a timeout go on with their old deadline (`task_restart_note` / `_arm` / `_deadline` in process.c,
+  Linux's restart_block); epoll_wait, semop and sigtimedwait give EINTR, as on Linux. A signal that arrives during the stop and
+  has a handler still ends the call with EINTR (`signal_dispatch_restart`): programs that wait for SIGCONT need that.
+- Limits: interrupted calls show EINTR at the exit stop (no ERESTARTSYS); a seccomp SIGSYS (RET_TRAP) gives no signal stop;
+  SYSEMU and SECCOMP_GET_FILTER are EIO; no 32-bit tracees; watchpoints hit by the kernel's own user copies are not reported;
+  select, pselect and ppoll go on with the time they wrote back, not with the deadline.
+
+**Application sweep** (`tests/test_x64_appsweep.py`, guest half `tests/appsweep_guest.sh`, pinned versions
+`tests/appsweep-lock.json`): installs real applications with apt on an installed Debian ext4 system (never written: qcow2
+layers) and tries each one in the Aurora session: start, window, screenshot, one real task (convert, export, render, build,
+play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the caveat is named) / FAIL (with the cause seen).
+- `python -I tests/test_x64_appsweep.py WORK --base INSTALLED.qcow2 --batches desktop,graphics,media,dev,formats,steam|all`, or
+  `--quick` (12 applications, about 15 minutes), `--apps a,b` for some of them, `--offline` with the kept package caches;
+  `--batches diag --diag SCRIPT --pkgs "..."` runs a script as root in the session instead. Results: `WORK/<batch>/result.json`,
+  `WORK/matrix.md`, screenshots `WORK/<batch>/shots`.
+- Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has;
+  artifacts are checked by size and SHA-256; a rerun names every version that differs from the lock.
+- Matrix (Debian 13 packages, 2026-11-15; quick set again where noted in the results below):
+  - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
+    SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over
+    HTTPS, gdb, strace, valgrind, VS Code.
+  - CAVEAT: Blender (renders on the command line; the window stays grey), Thunderbird, Transmission, FileZilla (a dialog in
+    front took the one Alt+F4 of that run; the test now presses up to three).
+  - FAIL: Krita and darktable (end without a message or window), VLC (no window with the Qt interface; no PulseAudio server),
+    Audacity (stays at "Searching for plugins"), OBS (no window). Causes not found.
+  - FAIL by the test itself, corrected but not run again: File Roller (extract folder), KeePassXC (needed qtwayland5).
+  - Not run: Flathub programs, AppImages, Steam's Linux client (its launcher is a 32-bit program; the kernel runs no 32-bit
+    Linux programs).

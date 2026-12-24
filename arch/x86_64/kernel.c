@@ -386,6 +386,7 @@ static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_
     }
     if (!duration) return 0;
     uint64_t deadline = duration > ~0ULL - now ? ~0ULL : now + duration;
+    task_restart_deadline(&deadline);
     int channel = 0;
     while (native_clock_ns() < deadline) {
         int error = task_wait_until(&channel, deadline);
@@ -396,6 +397,7 @@ static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_
             if (!accessible(remaining, 16, true)) return -14;
             uput64(remaining, left / 1000000000); uput64(remaining + 8, left % 1000000000);
         }
+        if (error == -4) task_restart_note(deadline);
         return error;
     }
     return 0;
@@ -4566,13 +4568,15 @@ struct registers* native_syscall_finish(struct registers* r, uint64_t call) {
     if (__builtin_expect(ptrace_active, 0) && task_ptraced()) task_ptrace_syscall_exit(r, call);   /* app3b: syscall-exit stop */
     if (!user_range(r->rip, 1) || !user_range(r->rsp, 1)) { user_termination_signal = 11; user_result = 139; return NULL; }
     r->flags &= ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18));
+    unsigned again = 0;   /* the call runs again: 1 also after a handler with SA_RESTART, 2 only after a stop */
     if ((int64_t)r->rax == -4 && (call == 0 || call == 1 || call == 16 || call == 19 || call == 20 || (call >= 42 && call <= 47) || call == 61 || call == 247 || call == 288 || call == 307 ||
         (call == 202 && !r->r10) || call == 73 || (call == 72 && (r->rsi == 7 || r->rsi == 38))) && signals_should_restart()) {
-        r->rax = call; r->rip -= 2;
-    } else if ((int64_t)r->rax == -4 && (call == 7 || call == 23 || call == 34 || call == 130 || call == 270 || call == 271) && signals_stop_pending()) {
-        r->rax = call; r->rip -= 2;
+        r->rax = call; r->rip -= 2; again = 1;
+    } else if ((int64_t)r->rax == -4 && (call == 7 || call == 23 || call == 34 || call == 130 || call == 270 || call == 271 ||
+                                         call == 35 || call == 230 || (call == 202 && r->r10)) && signals_stop_pending()) {
+        r->rax = call; r->rip -= 2; again = 2; task_restart_arm(call);   /* the timed ones keep their deadline */
     }
-    return signal_dispatch(r);
+    return signal_dispatch_restart(r, again);
 }
 
 struct elf_header {

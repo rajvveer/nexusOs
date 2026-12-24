@@ -538,7 +538,7 @@ extern unsigned ptrace_active;
 bool task_ptraced(void); bool task_ptrace_syscall_enter(struct registers* r); void task_ptrace_syscall_exit(struct registers* r, uint64_t call);
 struct registers* task_ptrace_trap(struct registers* r); void ptrace_kernel_debug_trap(void); uint64_t ptrace_debug_stack_top(unsigned cpu);
 int task_ptrace_signal_stop(struct registers* r, void* info); bool task_ptrace_jobctl(struct registers* r); int task_ptrace_seccomp(struct registers* r, uint32_t data);
-void task_ptrace_exit_event(struct registers* r);
+void task_ptrace_exit_event(struct registers* r); bool task_trap_pending(void);
 struct address_space* task_space(uint32_t tid);
 int task_set_name_tid(uint32_t tid, const char* name);
 int64_t space_access(struct address_space* space, uint64_t address, void* buffer, uint64_t count, bool write);
@@ -695,6 +695,7 @@ bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
 bool task_uid_alive(uint32_t uid);
 void keyring_process_exit(uint32_t pid, uint32_t session);   /* kabi3: keyring.c, process.c terminate */
 void task_syscall_mark(struct registers* frame, int64_t number);   /* kabi3: /proc/PID/syscall */
+void task_restart_note(uint64_t deadline); void task_restart_arm(uint64_t call); bool task_restart_deadline(uint64_t* deadline);   /* timed sleeps ended by a stop only keep their deadline (process.c) */
 int task_syscall_text(uint32_t tid, char* out, unsigned capacity);   /* kabi3: EPOLLEXCLUSIVE (event.c) */
 /* Internal IDs serve the scheduler and the initial procfs mount. */
 uint32_t task_pid(void);
@@ -927,7 +928,7 @@ int signal_mask_change(uint64_t how, uint64_t set, uint64_t old, uint64_t size);
 int signal_pending_mask(uint64_t address, uint64_t size);
 int signal_altstack(uint64_t address, uint64_t old, uint64_t rsp);
 int signal_send(int64_t pid, uint64_t number, int code);
-struct registers* signal_dispatch(struct registers* r);
+struct registers* signal_dispatch(struct registers* r); struct registers* signal_dispatch_restart(struct registers* r, unsigned again);
 struct registers* signal_fault(struct registers* r, unsigned number, int code, uint64_t address);
 struct registers* signal_return(struct registers* r);
 

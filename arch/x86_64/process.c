@@ -78,6 +78,7 @@ struct task {
     int8_t nice; uint8_t policy, rt_priority; /* setpriority / sched_setscheduler */
     bool reset_on_fork;                         /* kabi3: SCHED_RESET_ON_FORK */
     struct registers* syscall_frame; int64_t syscall_nr;   /* kabi3: the system call in progress (/proc/PID/syscall) */
+    uint64_t restart_deadline, restart_rip, restart_rsp; int64_t restart_call; bool restart_armed;   /* task_restart_note */
     uint32_t cpu_mask;                          /* kabi3: sched_setaffinity (CPU indexes; 0 = every CPU) */
     uint64_t runnable_since;                    /* when it last became ready to run */
     uint64_t vruntime;                          /* weighted CPU time (fair scheduling) */
@@ -616,6 +617,21 @@ int task_wait_until(void* channel, uint64_t deadline) {
     int result = task_wait_channel(channel);
     sched_lock(); timed_unlink(current); current->deadline = 0; sched_unlock();
     return current->timed_out ? -110 : result;
+}
+/* A sleep with a timeout that only a stop or a tracer's interrupt ended runs again (native_syscall_finish) and keeps its
+ * deadline (Linux restart_block): nanosleep, clock_nanosleep, FUTEX_WAIT, poll. The second run is known by its number,
+ * return address and stack. */
+void task_restart_note(uint64_t deadline) {   /* it ends with EINTR */
+    struct task* t = current; struct registers* f = t ? t->syscall_frame : NULL; if (!f) return;
+    t->restart_deadline = deadline; t->restart_rip = f->rip; t->restart_rsp = f->rsp; t->restart_call = t->syscall_nr; t->restart_armed = false;
+}
+void task_restart_arm(uint64_t call) { if (current) current->restart_armed = current->restart_deadline && current->restart_call == (int64_t)call; }   /* it will run again (~0: it will not) */
+bool task_restart_deadline(uint64_t* deadline) {   /* it starts: the deadline of its interrupted run, once */
+    struct task* t = current; if (!t || !t->restart_deadline) return false;
+    struct registers* f = t->syscall_frame;
+    bool again = t->restart_armed && f && f->rip == t->restart_rip && f->rsp == t->restart_rsp && t->syscall_nr == t->restart_call;
+    if (again) *deadline = t->restart_deadline;
+    t->restart_deadline = 0; t->restart_armed = false; return again;
 }
 /* kabi3: /proc/PID/syscall (Linux proc_pid_syscall): the call a sleeping task is in - number, six arguments, stack and
  * instruction pointers; "running" for a task on a CPU or runnable, "-1 sp pc" outside a system call. */
@@ -1583,6 +1599,7 @@ int64_t task_futex(struct registers* r) {
             value = value > clock ? value - clock : 0;
         }
         deadline = value > ~0ULL - now ? ~0ULL : now + value;
+        task_restart_deadline(&deadline);
     }
     return futex_wait_until(r, key, mask, deadline, now);
 }
@@ -1590,7 +1607,7 @@ int64_t task_futex(struct registers* r) {
  * after a wake-up that was neither FUTEX_WAKE nor the timeout (the deadline is kept; big lock held). */
 static int64_t futex_wait_until(struct registers* r, struct futex_key key, uint32_t mask, uint64_t deadline, uint64_t now) {
   for (;;) {   /* kabi3: spurious wake-ups wait again (Linux futex_wait retry), the deadline kept */
-    if (task_exiting() || signals_interrupt_pending()) return -4;
+    if (task_exiting() || signals_interrupt_pending()) { if (r->r10) task_restart_note(deadline); return -4; }
     /* The word check and the queueing are one step under sched_lock: lockless wakers cannot slip in.
      * (memory_futex_key made the page present, and the big lock keeps it mapped.) */
     sched_lock();
@@ -1607,7 +1624,7 @@ static int64_t futex_wait_until(struct registers* r, struct futex_key key, uint3
     futex_unlink(current); timed_unlink(current);
     current->futex_waiting = false; current->deadline = 0;
     sched_unlock();
-    if (result == 1 && (task_exiting() || signals_interrupt_pending())) result = -4;
+    if (result == 1 && (task_exiting() || signals_interrupt_pending())) { result = -4; if (r->r10) task_restart_note(deadline); }
     if (result != 1) return result;
     now = native_clock_ns();
   }

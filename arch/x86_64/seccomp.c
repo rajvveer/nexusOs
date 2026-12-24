@@ -632,7 +632,7 @@ recheck:;
         bool replied = n->state == NOTIF_REPLIED;
         page_free((uint64_t)n); event_source_changed(match, 0);
         if (interrupted && !replied) {
-            if (!task_exiting() && signals_should_restart()) { r->rax = call; r->rip -= 2; *out = signal_dispatch(r); return true; }   /* ERESTARTSYS */
+            if (!task_exiting() && signals_should_restart()) { r->rax = call; r->rip -= 2; *out = signal_dispatch_restart(r, 1); return true; }   /* ERESTARTSYS */
             r->rax = (uint64_t)(int64_t)-4; *out = native_syscall_finish(r, call); return true;
         }
         if (!replied) { r->rax = (uint64_t)(int64_t)-38; *out = native_syscall_finish(r, call); return true; }   /* listener gone */
