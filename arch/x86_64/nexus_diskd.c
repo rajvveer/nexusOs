@@ -61,6 +61,7 @@
 #define AUTH_DIALOG "/bin/aurora-app"
 #define ANSWER_SECONDS 120   /* how long a password dialog may wait for the user */
 #define CHILDREN_MAX DISKD_CLIENTS_MAX
+#define PR_NEXUS_SEAT 0x4E585301   /* the user who has the screen (seat.c) */
 #define A "org.freedesktop.udisks2."
 static void wipe(void* p, size_t n) { volatile char* c = p; while (n--) *c++ = 0; }
 
@@ -302,8 +303,7 @@ static int authorize(unsigned uid, const char* action, const char* password, cha
 }
 
 /* ---------------------------------------------------------------- the request being served */
-#define PR_NEXUS_SEAT 0x4E585301   /* the user who has the screen (seat.c) */
-static int client = -1; static pid_t peer_pid; static unsigned peer_uid; static gid_t peer_gid; static char peer_name[64];
+static int client = -1; static unsigned peer_uid; static pid_t peer_pid; static gid_t peer_gid; static char peer_name[64];
 static const char* password; static const char* passphrase;
 static char op[16], arg1[128];
 static bool interactive; static char app_name[64];         /* the client waits while the user answers a dialog; its name */
@@ -694,7 +694,7 @@ static void serve(int c) {
     client = c;
     struct ucred peer; socklen_t len = sizeof(peer);
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len)) return;
-    peer_pid = peer.pid; peer_uid = peer.uid; struct passwd* pw = getpwuid(peer.uid);
+    peer_uid = peer.uid; peer_pid = peer.pid; struct passwd* pw = getpwuid(peer.uid);
     peer_gid = pw ? pw->pw_gid : peer.gid; snprintf(peer_name, sizeof(peer_name), "%s", pw ? pw->pw_name : peer.uid == 1000 ? "nexus" : "");
     snprintf(op, sizeof(op), "request"); arg1[0] = 0;
     int got = read_request(c, request, sizeof(request));
