@@ -616,7 +616,8 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   back); a child's answer is `child_status()` (no status, e.g. SIGCHLD ignored, is never "right password"); an answer from a
   socket counts, and a password goes into it, only when `root_peer()` says that root is at the other end. nexus-auth takes
   root for all its user IDs, so the caller cannot signal it, and writes a try down before it looks at the password. New
-  shadow files are root's alone (0600, O_EXCL) until they have their group.
+  shadow files are root's alone (0600, O_EXCL) until they have their group. nexus-polkitd and nexus-netd read their clients
+  side by side (`service_clients.h`): a silent connection keeps nobody waiting.
   Built in desktop.py. Test: `tests/test_x64_polkit.py` (ext4 + DeskVm, 1+2 CPUs; includes the lockout on both
   paths and recovery after it expires). Client API +
   "move the Network panel behind the broker / drop the session's implicit CAP_NET_ADMIN" steps are in

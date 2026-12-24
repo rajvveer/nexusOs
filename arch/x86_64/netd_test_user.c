@@ -205,11 +205,11 @@ static void hostile_netd(void) {   /* uid 1000 */
     CHECK(netd("WIFI-CONNECT wlan9 zz WPA2 3132333435363738\n", reply, sizeof(reply)) && starts(reply, "INVALID"));
     CHECK(netd("WIFI-CONNECT eth0 41 Open\n", reply, sizeof(reply)) && starts(reply, "INVALID"));
     CHECK(netd("WIFI-START ../x\n", reply, sizeof(reply)) && starts(reply, "INVALID"));
-    /* a stalled client: netd gives up on it after 5 s and serves the next one */
+    /* a stalled client: netd gives up on it after 5 s, and the next one does not wait for that */
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_un a = {.sun_family = AF_UNIX}; strcpy(a.sun_path, "/run/nexus-netd.sock");
     CHECK(s >= 0 && !connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, "SE", 2) == 2);
     time_t t0 = time(NULL); CHECK(netd("PING\n", reply, sizeof(reply)) && starts(reply, "OK"));
-    CHECK(time(NULL) - t0 <= 12);
+    CHECK(time(NULL) - t0 <= 3);
     char r2[64] = ""; ssize_t n = read(s, r2, sizeof(r2) - 1); CHECK(n > 0 && starts(r2, "INVALID timeout")); close(s);
     for (int i = 0; i < 100; i++) { s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (!connect(s, (struct sockaddr*)&a, sizeof(a))) (void)!write(s, "PING\n", 5); close(s); }
     CHECK(netd("PING\n", reply, sizeof(reply)) && starts(reply, "OK"));
@@ -229,7 +229,7 @@ static void hostile_broker(void) {   /* uid 1000 */
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_un a = {.sun_family = AF_UNIX}; strcpy(a.sun_path, "/run/nexus-polkit.sock");
     CHECK(s >= 0 && !connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, "QUERY 10", 8) == 8);
     time_t t0 = time(NULL); CHECK(broker("QUERY 1000 org.nexus.policy.query\n", reply, sizeof(reply)) && !strcmp(reply, "AUTHORIZED"));
-    CHECK(time(NULL) - t0 <= 12); close(s);
+    CHECK(time(NULL) - t0 <= 3); close(s);
     printf("[64] NETD TEST PASS hostile broker requests: malformed, another subject, unknown action, stalled client, garbage\n");
 }
 static void non_admin(void) {   /* uid 1001 */

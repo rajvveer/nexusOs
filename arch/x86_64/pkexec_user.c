@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "aurora_auth.h"
@@ -106,6 +107,7 @@ int main(int argc, char** argv) {
     snprintf(shell, sizeof(shell), "SHELL=%s", tgt.shell[0] ? tgt.shell : "/bin/sh");
     int e = 0; env[e++] = path; env[e++] = home; env[e++] = user; env[e++] = logname; env[e++] = shell; env[e++] = uidbuf;
     environ = env; umask(022);
+    if (syscall(SYS_close_range, 3U, ~0U, 4U /* CLOSE_RANGE_CLOEXEC */)) for (int fd = 3; fd < 1024; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);   /* the program gets 0, 1 and 2 of the caller, as from polkit's pkexec */
     execvp(command[0], command);
     fprintf(stderr, "pkexec: cannot run %s: %s\n", command[0], strerror(errno));
     return 126;

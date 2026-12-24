@@ -23,8 +23,8 @@
  * accounts) authenticates without one, as pam_unix "nullok" (Debian's default) does: QUERY answers AUTHORIZED.
  *
  * Hostile clients: the subject is bound to the connecting peer (SO_PEERCRED: a non-root client may only ask about its
- * own uid); a request must arrive within 5 s and fit 1 KiB; fields are parsed strictly (decimal uid, action
- * [A-Za-z0-9._-], no control characters); anything else is "DENIED malformed".
+ * own uid); a request must arrive within 5 s and fit 1 KiB, and no other client waits for it; fields are parsed strictly
+ * (decimal uid, action [A-Za-z0-9._-], no control characters); anything else is "DENIED malformed".
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -41,6 +41,8 @@
 #include <time.h>
 #include <unistd.h>
 #include "aurora_auth.h"
+#define REQUEST_SIZE 1024
+#include "service_clients.h"
 
 #define SOCK "/run/nexus-polkit.sock"
 #define KEEP_SECONDS 300
@@ -68,7 +70,6 @@ static int rule_for(const char* action) {
     for (unsigned i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++) if (!strcmp(POLICY[i].action, action)) return POLICY[i].rule;
     return -1;
 }
-static void wipe(void* s, size_t n) { if (s) { volatile char* p = s; while (n--) *p++ = 0; } }
 static time_t monotonic(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec; }
 
 /* temporary authorizations (auth_*_keep) */
@@ -131,33 +132,23 @@ static bool action_ok(const char* s) {
     for (const char* p = s; *p; p++) if (!(isalnum((unsigned char)*p) || *p == '.' || *p == '-' || *p == '_')) return false;
     return true;
 }
-/* One request line within 5 s; false on a timeout, a too-long line or embedded control characters / NUL. */
-static bool read_line(int c, char* line, size_t size) {
-    size_t used = 0; time_t until = monotonic() + 5;
-    while (used + 1 < size) {
-        int left = (int)(until - monotonic()); if (left <= 0) return false;
-        struct pollfd p = {c, POLLIN, 0}; if (poll(&p, 1, left * 1000) <= 0) return false;
-        ssize_t n = read(c, line + used, size - 1 - used); if (n <= 0) return false;
-        for (ssize_t i = 0; i < n; i++) {
-            char ch = line[used + i];
-            if (ch == '\n') { line[used + i] = 0; return true; }
-            if ((unsigned char)ch < 0x20 && ch != '\t') return false;
-        }
-        used += (size_t)n;
-    }
-    return false;   /* no newline within the limit */
+static int request_end(struct client* k, size_t from, bool last) {   /* a request is one line; no control characters */
+    (void)last;
+    for (char* p = k->text + from; p < k->text + k->used; p++) { if (*p == '\n') { *p = 0; return 1; } if ((unsigned char)*p < 0x20 && *p != '\t') return -EINVAL; }
+    return 0;
 }
-static void serve(int c) {
-    char line[1024];
+static int served;
+static void serve(struct client* k, int state) {
+    int c = k->fd; char* line = k->text; served++;
     const char* reply = "DENIED malformed\n";
     char out[160];
-    if (read_line(c, line, sizeof(line))) {
+    if (state == 1) {
         if (!strcmp(line, "ACTIONS")) {
             for (unsigned i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++) {
                 char l[200]; int m = snprintf(l, sizeof(l), "%s %s\n", POLICY[i].action, RULE_NAMES[POLICY[i].rule]);
                 if (m > 0) (void)!write(c, l, (size_t)m);
             }
-            (void)!write(c, "END\n", 4); wipe(line, sizeof(line)); return;
+            (void)!write(c, "END\n", 4); return;
         }
         /* VERB UID ACTION [PASSWORD (the rest of the line, may contain spaces)] */
         char* verb = line; char* uid_text = strchr(verb, ' ');
@@ -181,7 +172,6 @@ static void serve(int c) {
         }
     }
     (void)!write(c, reply, strlen(reply));
-    wipe(line, sizeof(line));
 }
 
 int main(int argc, char** argv) {
@@ -202,16 +192,7 @@ int main(int argc, char** argv) {
     const char* life = getenv("NEXUS_LIFELINE_FD"); int lifeline = -1;
     if (life && *life) { char* end; long n = strtol(life, &end, 10); if (!*end && n > 2 && n < 1024 && !fcntl((int)n, F_SETFD, FD_CLOEXEC)) lifeline = (int)n; }
     unsetenv("NEXUS_LIFELINE_FD");
-    for (int served = 0; !once || served < 64; served++) {
-        if (lifeline >= 0) {
-            struct pollfd p[2] = {{s, POLLIN, 0}, {lifeline, POLLIN, 0}};
-            if (poll(p, 2, -1) < 0) continue;
-            char b; ssize_t n = p[1].revents ? read(lifeline, &b, 1) : 1;
-            if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) { puts("[64] POLKIT STOP (the session is shutting down)"); fflush(stdout); break; }
-            if (!(p[0].revents & POLLIN)) { served--; continue; }
-        }
-        int c = accept4(s, NULL, NULL, SOCK_CLOEXEC); if (c < 0) { if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE) continue; break; }
-        serve(c); close(c);
-    }
+    clients_start();
+    while (!once || served < 64) if (!clients_round(s, lifeline, -1, serve)) { puts("[64] POLKIT STOP (the session is shutting down)"); fflush(stdout); break; }
     return 0;
 }

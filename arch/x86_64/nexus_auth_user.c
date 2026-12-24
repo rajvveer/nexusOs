@@ -183,10 +183,11 @@ static bool set_member(const char* group, gid_t gid_if_new, const char* user, bo
 }
 static bool remove_from_all_groups(const char* user, const char* own_group) {
     char* old = slurp("/etc/group"); if (!old) return false;
-    char names[64][64]; int n = 0;
-    for (char* save = NULL, *line = strtok_r(old, "\n", &save); line && n < 64; line = strtok_r(NULL, "\n", &save)) { size_t k = strcspn(line, ":"); if (k < 64) { memcpy(names[n], line, k); names[n++][k] = 0; } }
-    free(old); bool ok = true;
-    for (int i = 0; i < n; i++) if (strcmp(names[i], own_group)) ok &= set_member(names[i], 0, user, false);
+    bool ok = true;
+    for (char* save = NULL, *line = strtok_r(old, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        bool named = strstr(line, user) != NULL; line[strcspn(line, ":")] = 0; if (named && strcmp(line, own_group)) ok &= set_member(line, 0, user, false);
+    }
+    free(old);
     char* text = slurp("/etc/group"); char* next = text ? without(text, own_group, NULL) : NULL;
     ok = ok && next && replace("/etc/group", next, 0644, 0); free(text); free(next); return ok;
 }
