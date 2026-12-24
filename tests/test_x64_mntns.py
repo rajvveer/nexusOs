@@ -29,7 +29,8 @@ for smp in smps:
     tag = f'smp{smp}'
     disk = WORK / (tag + '-disk.img'); shutil.copyfile(OUT / 'apps64.img', disk)
     marker = WORK / 'marker'; marker.write_bytes(b'1')
-    fatput.main(['fatput', str(disk), 'put', str(marker), 'nexus/test-mntns'])
+    fatput.main(['fatput', str(disk), 'put', str(marker), 'nexus/test-mntns', 'mkdir', 'var', 'mkdir', 'var/lib', 'mkdir', 'var/lib/nexus',
+                 'put', str(marker), 'var/lib/nexus/secret'])   # root's private folder: what unprivileged binds and overlays must not open
     serial = WORK / (tag + '.log'); serial.unlink(missing_ok=True)
     command = [QEMU, '-cpu', 'max', '-m', '512', '-smp', str(smp),
                '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',

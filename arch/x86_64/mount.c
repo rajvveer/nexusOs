@@ -85,6 +85,7 @@ struct mnt_namespace {
     bool host_copy;                        /* its root is still as copied from the initial one: says shared:1, only receives */
     struct mount* pivoted;                 /* the entry that shows the last pivot_root's old root, at put_old... */
     char pivoted_from[FAT32_PATH_MAX];     /* ...and that root's path (an open "/" from before still names it) */
+    struct mount* rooted;                  /* the mount a pivot_root made the namespace's root; NULL: "/" */
     struct mnt_namespace* next_ns;
     struct mount root;                     /* the root filesystem: what everything else is mounted on (id 1) */
 };
@@ -564,12 +565,13 @@ static int name_directory(const char* path, struct mount** fs, bool* read_only, 
     if (error) { unpin(sb); return error == -20 || error == -107 ? error : -2; }
     *fs = sb; return 0;
 }
-/* kernel.c: a socket below a root-directory bind (Aurora's /run/user/1000 bound into Android's container on a FAT
- * root) is checked at its source path, where the desktop user's private folders are recognised. */
-bool mount_root_bind_source(const char* path, char* full) {
-    struct mount* m = name_entry(path); char inner[FAT32_PATH_MAX];
-    if (!m || m->ops || !entry_path(m, path, inner) || strlen(inner) + 2 > FAT32_PATH_MAX) return false;
-    strcpy(full, "/"); strcat(full, inner); return true;
+/* kernel.c: the FAT32 root's access rules go by path (root services' private folders, the desktop user's own ones). What
+ * is reached through a bind of a root directory is judged by its place on the root filesystem: a user namespace's bind
+ * of /var/lib or /etc opens nothing, Aurora's /run/user/1000 bound into Android's container stays the user's. */
+const char* mount_source_path(const char* path, char* full) {
+    struct mount* m = mounts ? mount_find(path, NULL) : NULL; char inner[FAT32_PATH_MAX];
+    if (!m || m->ops || !entry_path(m, path, inner) || strlen(inner) + 2 > FAT32_PATH_MAX) return path;
+    strcpy(full, "/"); strcat(full, inner); return full;
 }
 /* vfs.c, kernel.c: a new name (link, mknod, O_TMPFILE) below a bind of a root directory is made at its source */
 int mount_root_name(char* path) {
@@ -816,6 +818,7 @@ static void unlink_entry(struct mount* m) {
     ns->total--; all_entries--; if (m->virtual_mount) ns->virtual_count--;
     if (m->detached) leaving--;
     if (ns->pivoted == m) ns->pivoted = NULL;
+    if (ns->rooted == m) ns->rooted = NULL;
     m->next = m->prev = NULL; m->home = NULL;
 }
 static void leave(struct mount* m) { if (!m->detached) { m->detached = true; leaving++; } }   /* reap_detached takes it out */
@@ -1337,6 +1340,7 @@ static int pivot_root(const char* new_root, const char* put_old) {
         set_path(view, put_old); view->above = onto; link_before(ns, view, NULL);
     }
     struct mount* outside = whole ? &ns->root : old->above; bool locked = !whole && old->locked;
+    bool rooted = whole || old == ns->rooted || (!ns->rooted && old->path_length == 1);   /* not a chroot's mount: the namespace's own root changes */
     if (!whole) old->locked = false;                                    /* (Linux: the lock goes over to the new root) */
     for (struct mount *c = first, *next; c; c = next) {                 /* behind the new root's tree, in their order */
         next = c->twin; if (join(path, put_old, c == old ? "" : c->path + cut)) set_path(c, path);
@@ -1345,7 +1349,7 @@ static int pivot_root(const char* new_root, const char* put_old) {
         unlink_entry(c); link_before(ns, c, NULL);
     }
     top->above = outside; if (locked) top->locked = true;
-    strcpy(ns->pivoted_from, old_root); ns->pivoted = whole ? view : old;
+    strcpy(ns->pivoted_from, old_root); ns->pivoted = whole ? view : old; if (rooted) ns->rooted = top;
     /* every task of this namespace whose root or working directory was the old root */
     for (uint32_t pid = task_next_id(0, 0); pid; pid = task_next_id(0, pid))
         for (uint32_t tid = task_next_id(pid, 0); tid; tid = task_next_id(pid, tid)) {
@@ -1559,10 +1563,13 @@ bool mount_syscall_targets_mount(struct registers* r) {
     }
     return false;
 }
+static bool through_readonly(const struct resolved* t) {   /* Linux mnt_want_write: also a read-only bind of a writable filesystem */
+    return mount_path_readonly(t->bound ? fd_internal_path(t->bound) : t->path);
+}
 static int chmod_file(struct resolved* t, uint64_t mode) {
     if (!t->disk) return -2;
     struct mount* m = mount_by_id(t->file.mount); if (!m) return -5;
-    if (readonly(m)) return -30;
+    if (readonly(m) || through_readonly(t)) return -30;
     if (mount_current_uid() != t->file.uid && !capable_on(&t->file, CAP_FOWNER)) return -1;
     if ((t->file.mode & S_IFMT) == S_IFLNK) return -95;
     mode &= 07777;
@@ -1580,6 +1587,7 @@ int mnt_vfs_fchmod(void* description, uint64_t mode) {
 static int chown_file(struct resolved* t, uint32_t user_uid, uint32_t user_gid) {
     if (!t->disk) return -2;
     struct mount* m = mount_by_id(t->file.mount); if (!m) return -5;
+    if (through_readonly(t)) return -30;
     uint32_t uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu;
     if (user_uid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_uid, false, &uid)) return -22;
     if (user_gid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_gid, true, &gid)) return -22;
@@ -1610,7 +1618,7 @@ static int utimes_file(struct resolved* t, int64_t atime, int64_t mtime) {
     if (!t->disk) return -2;
     if (atime == TIME_OMIT && mtime == TIME_OMIT) return 0;
     struct mount* m = mount_by_id(t->file.mount); if (!m) return -5;
-    if (readonly(m)) return -30;
+    if (readonly(m) || through_readonly(t)) return -30;
     fat32_file_t* f = &t->file;
     bool explicit = (atime != TIME_NOW && atime != TIME_OMIT) || (mtime != TIME_NOW && mtime != TIME_OMIT);
     if (mount_current_uid() != f->uid && !capable_on(f, CAP_FOWNER)) {
@@ -1995,8 +2003,12 @@ struct mnt_namespace* mntns_copy(struct mnt_namespace* from, struct user_namespa
         m->twin = c; link_before(ns, c, NULL);
     }
     if (from->pivoted) { strcpy(ns->pivoted_from, from->pivoted_from); ns->pivoted = from->pivoted->twin; }
+    if (from->rooted) ns->rooted = from->rooted->twin;
     *error = 0; return ns;
 }
+static const char* mntns_root(const struct mnt_namespace* ns) { return ns->rooted ? ns->rooted->path : "/"; }
+/* process.c, CLONE_NEWUSER (Linux current_chrooted): a changed root forbids it, the namespace's own root after a pivot_root does not */
+bool mntns_chrooted(void) { return strcmp(filesystem_path(filesystem_current(), true), mntns_root(mntns_now())) != 0; }
 /* setns(CLONE_NEWNS) (Linux mntns_install): CAP_SYS_ADMIN over the target's owner, CAP_SYS_CHROOT and CAP_SYS_ADMIN in
  * the caller's own namespace, an unshared fs_struct; root and working directory become the namespace's root. */
 bool filesystem_pivot(struct filesystem_state* state, const char* old_root, struct open_file* new_root);
@@ -2007,14 +2019,8 @@ int mntns_setns(struct mnt_namespace* target) {
         !credentials_capable(c, credentials_namespace(c), CAP_SYS_ADMIN)) return -1;
     struct filesystem_state* fs = filesystem_current();
     if (filesystem_users(fs) != 1) return -22;
-    if (target == mntns_now()) return 0;
-    /* the namespace's root: what its tasks see as "/" (its first task's root), else "/" */
-    char root[FAT32_PATH_MAX] = "/";
-    for (uint32_t pid = task_next_id(0, 0); pid; pid = task_next_id(0, pid)) {
-        uint32_t tid = task_next_id(pid, 0); struct filesystem_state* other = tid ? task_filesystem(tid) : NULL;
-        if (other && filesystem_mntns(other) == (target == &init_mntns ? NULL : target)) { strcpy(root, filesystem_path(other, true)); break; }
-    }
-    filesystem_set_mntns(fs, target == &init_mntns ? NULL : mntns_get(target));
+    char root[FAT32_PATH_MAX]; strcpy(root, mntns_root(target));
+    if (target != mntns_now()) filesystem_set_mntns(fs, target == &init_mntns ? NULL : mntns_get(target));
     int error; struct open_file* directory = kernel_directory_open(root, &error);
     if (!directory) { directory = kernel_directory_open("/", &error); if (!directory) return 0; }
     filesystem_set_root(fs, strcmp(root, "/") ? directory : NULL, true); filesystem_set_root(fs, directory, false);

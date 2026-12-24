@@ -461,7 +461,7 @@ static int do_chmod(struct path_target* t, uint64_t mode) {
         if (!kernel_private_path(t->path) || fat32_is_readonly()) return -30;
         return (mode & 07777) == (st.mode & 07777) ? 0 : -1;
     }
-    if (ext4_is_readonly()) return -30;
+    if (ext4_is_readonly() || mount_path_readonly(t->path)) return -30;
     if (!owner_or_capable(&t->file)) return -1;
     if ((t->file.mode & S_IFMT) == S_IFLNK) return -95;
     mode &= 07777;
@@ -503,7 +503,7 @@ static int do_chown(struct path_target* t, uint32_t user_uid, uint32_t user_gid)
         if (!kernel_private_path(t->path) || fat32_is_readonly()) return -30;
         return (uid == 0xFFFFFFFFu || uid == cur_uid) && (gid == 0xFFFFFFFFu || gid == cur_gid) ? 0 : -1;
     }
-    if (ext4_is_readonly()) return -30;
+    if (ext4_is_readonly() || mount_path_readonly(t->path)) return -30;
     fat32_file_t* f = &t->file;
     if (uid != 0xFFFFFFFFu && uid != f->uid && !capable_on(f, CAP_CHOWN)) return -1;   /* cont3 */
     if (gid != 0xFFFFFFFFu && gid != f->gid && !capable_on(f, CAP_CHOWN) &&
@@ -558,13 +558,14 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     if (type == S_IFBLK && !strncmp(path, "/dev/", 5) && device_lookup(path) < 0) { int storage_mknod(const char* path, uint32_t rdev); return storage_mknod(path, (uint32_t)dev); }   /* /dev is devtmpfs */
     if (bound || proc_path(path) || device_lookup(path) >= 0) return -17;
     fat32_file_t file;
-    if ((error = mount_root_name(path))) return error;
-    if (disk_lookup(path, &file)) return -17;
+    if (mnt_lookup(path, &file)) return -17;
     if (!posix) {
         if (type == S_IFCHR || type == S_IFBLK || type == S_IFIFO) return -1;
         char parent[FAT32_PATH_MAX]; parent_of(path, parent);
         if (fat32_is_readonly() || !kernel_private_path(parent)) return -30;
-    } else if ((error = disk_parent_access(path))) return error;
+    }
+    if ((error = mount_root_name(path))) return error;   /* from here on its place on the root filesystem */
+    if (posix && (error = disk_parent_access(path))) return error;
     error = disk_create_node(path, type | ((uint32_t)mode & 07777), (uint32_t)dev, NULL, &file);
     if (!error && !posix && disk_file_touch(&file)) error = -5;
     return error;
@@ -600,7 +601,7 @@ static int do_utimes(struct path_target* t, int64_t atime, int64_t mtime) {
         return refresh_everywhere(f);
     }
     if (atime == UTIME_OMIT_NS && mtime == UTIME_OMIT_NS) return 0;
-    if (ext4_is_readonly()) return -30;
+    if (ext4_is_readonly() || mount_path_readonly(t->path)) return -30;
     fat32_file_t* f = &t->file;
     bool explicit = (atime != UTIME_NOW_NS && atime != UTIME_OMIT_NS) || (mtime != UTIME_NOW_NS && mtime != UTIME_OMIT_NS);
     if (!owner_or_capable(f)) {
