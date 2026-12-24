@@ -1623,10 +1623,10 @@ static void cgroup_setup(void) {
     if (!user_mode) return;
     char line[512] = ""; FILE* f = fopen("/proc/self/cgroup", "re");
     if (!f) return;
-    if (!fgets(line, sizeof(line), f)) line[0] = 0;
+    while (strncmp(line, "0::", 3)) if (!fgets(line, sizeof(line), f)) { line[0] = 0; break; }   /* (after "1:devices:/...", the v1 hierarchy) */
     fclose(f);
-    char* path = strstr(line, "::"); if (!path) return;
-    path += 2; path[strcspn(path, "\n")] = 0;
+    if (!line[0]) return;
+    char* path = line + 3; path[strcspn(path, "\n")] = 0;
     if (!strcmp(path, "/")) return;   /* not delegated */
     char base[PATH_MAX], p[PATH_MAX]; snprintf(base, sizeof(base), "/sys/fs/cgroup%s", path);
     snprintf(p, sizeof(p), "%s/cgroup.procs", base); if (access(p, W_OK)) return;

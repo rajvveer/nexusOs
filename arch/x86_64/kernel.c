@@ -2746,14 +2746,24 @@ static bool root_private_path(const char* path) {   /* + the password tally, nex
     return path_below(path, "/var/lib/nexus") || path_below(path, "/var/lib/nexus-auth") || path_below(path, "/run/nexus-wpa");
 }
 static bool root_state_path(const char* path) { return path_below(path, "/etc/nexus") || path_below(path, "/run") || root_private_path(path) || path_below(path, "/media"); }   /* /run: root services' sockets; /media: nexus-diskd's mount points (desk3b) */
+/* A path below a bind of a root directory counts as the place it was bound from (mount.c mount_source_path). */
 static bool user_readable(const char* path) {
-    if (!disk_posix() && root_private_path(path)) return credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
-    return disk_posix() || !private_path(path) || credentials_kernel_id(credentials_current(), false, 3) == 1000 ||
+    if (disk_posix()) return true;
+    char full[FAT32_PATH_MAX]; path = mount_source_path(path, full);
+    return (!root_private_path(path) && (!private_path(path) || credentials_kernel_id(credentials_current(), false, 3) == 1000)) ||
            credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
 }
-bool kernel_private_path(const char* path) { return private_path(path); }
+bool kernel_private_path(const char* path) { char full[FAT32_PATH_MAX]; return private_path(mount_source_path(path, full)); }
+void kernel_fat_owner(const char* path, fat32_file_t* f) {   /* `path`: on the root filesystem. Overlay layers check these */
+    bool user = private_path(path);
+    f->uid = f->gid = user ? 1000 : 0;
+    f->mode = f->is_dir ? 0040000 : f->native_kind == FAT32_NATIVE_SOCKET ? 0140000 : f->native_kind == FAT32_NATIVE_SYMLINK ? 0120000 : 0100000;
+    f->mode |= f->native_kind == FAT32_NATIVE_SYMLINK ? 0777 : user || root_private_path(path) ? 0700 : 0755;   /* (Linux vfat: 0755) */
+}
 static bool user_writable(const char* path) {
-    return disk_posix() || mount_path(path) || (private_path(path) && (credentials_kernel_id(credentials_current(), false, 3) == 1000 || credentials_capable(credentials_current(), NULL, 1))) ||
+    if (disk_posix() || mount_path(path)) return true;
+    char full[FAT32_PATH_MAX]; path = mount_source_path(path, full);
+    return (private_path(path) && (credentials_kernel_id(credentials_current(), false, 3) == 1000 || credentials_capable(credentials_current(), NULL, 1))) ||
            (root_state_path(path) && credentials_capable(credentials_current(), NULL, 1));
 }
 static void parent_path(const char* path, char* parent) {
@@ -2766,8 +2776,8 @@ static void parent_path(const char* path, char* parent) {
 static int writable_parent(const char* path) { /* 0 or -errno */
     if (mount_path_readonly(path)) return -30;
     if (disk_posix() || mount_path(path)) return disk_parent_access(path);
-    char parent[FAT32_PATH_MAX]; parent_path(path, parent);
-    return !fat32_is_readonly() && (user_writable(parent) || (root_state_path(path) && credentials_capable(credentials_current(), NULL, 1))) ? 0 : -30;
+    char parent[FAT32_PATH_MAX], full[FAT32_PATH_MAX]; parent_path(path, parent);
+    return !fat32_is_readonly() && (user_writable(parent) || (root_state_path(mount_source_path(path, full)) && credentials_capable(credentials_current(), NULL, 1))) ? 0 : -30;
 }
 static bool same_file(const fat32_file_t* a, const fat32_file_t* b) {
     return disk_same_inode(a, b);
@@ -3092,10 +3102,9 @@ int unix_path_inode(const char* source, bool create, uint64_t* inode) {
     } else {
         if (!exists) return -2;
         if (file.native_kind != FAT32_NATIVE_SOCKET) return -111;
-        bool mount_root_bind_source(const char* path, char* full); char full[FAT32_PATH_MAX];
+        char full[FAT32_PATH_MAX]; const char* place = mount_source_path(path, full);
         if (disk_posix() || file.mount ? disk_permission(&file, DISK_MAY_WRITE) != 0
-                                       : !user_writable(mount_root_bind_source(path, full) ? full : path) &&
-                                         !(path_below(path, "/run") && !root_private_path(path))) return -13;   /* FAT32: /run sockets are 0666 (root services) */
+                                       : !user_writable(path) && !(path_below(place, "/run") && !root_private_path(place))) return -13;   /* FAT32: /run sockets are 0666 (root services) */
     }
     *inode = file_identity(&file); return 0;
 }
@@ -3644,6 +3653,7 @@ static void stat_fill(const fat32_file_t* file, const char* path, struct linux_s
     struct linux_stat st = {0};
     st.dev = 1; st.nlink = 1; st.uid = 1000; st.gid = 1000; st.block_size = PAGE;
     if (file) {
+        char full[FAT32_PATH_MAX]; if (path) path = mount_source_path(path, full);
         bool private = path && private_path(path);
         st.uid = credentials_visible_id(private ? 1000 : 0, false); st.gid = credentials_visible_id(private ? 1000 : 0, true);
         st.ino = disk_inode_id(file); st.nlink = file->detached ? 0 : 1;
@@ -3861,8 +3871,8 @@ int fd_resize(struct open_file* f, uint64_t size) { return file_truncate(f, size
 uint64_t native_scratch_map(uint64_t bytes) { return (uint64_t)memory_map(0, bytes, 3, 0x22, (uint64_t)-1, 0); }
 void native_scratch_unmap(uint64_t address, uint64_t bytes) { memory_unmap(address, bytes); }
 int native_path_stat(const char* path, struct open_file* bound, bool follow, struct linux_stat* stat) { return resolved_stat(path, bound, follow, stat); }
-bool native_path_private(const char* path) { return private_path(path); }
-bool native_path_root_private(const char* path) { return root_private_path(path); }   /* sec3: fsext.c fat_chmod */
+bool native_path_private(const char* path) { return kernel_private_path(path); }
+bool native_path_root_private(const char* path) { char full[FAT32_PATH_MAX]; return root_private_path(mount_source_path(path, full)); }   /* sec3: fsext.c fat_chmod */
 bool fd_positional(struct open_file* f) {   /* kabi3: Linux FMODE_PREAD/FMODE_PWRITE - without it the pread/pwrite family is ESPIPE */
     return f->kind == FD_FILE || f->kind == FD_MEMORY || f->kind == FD_PROC ||
            (f->kind == FD_DEVICE && (f->device >= DEVICE_STORAGE || device_seekable(f->device)));

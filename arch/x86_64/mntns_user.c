@@ -245,6 +245,17 @@ static void bwrap_sequence(void) {
         CHILD(access("/usr/mntns64", X_OK) == 0 && access("/newroot", F_OK) == -1, 16);
         char b[64]; int fd = open("/dev/zero", O_RDONLY); CHILD(fd >= 0 && read(fd, b, 4) == 4 && !b[0], 17);
         CHILD(rd("/proc/self/stat", b, sizeof b) > 0, 18);
+        /* the new root is the namespace's own: setns leads to it, and only a chroot forbids another user namespace (bwrap makes one here) */
+        int ns = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC); CHILD(ns >= 0, 19);
+        pid_t jail = fork(); CHILD(jail >= 0, 20);
+        if (!jail) {
+            CHILD(chroot("/usr") == 0 && chdir("/") == 0 && access("/mntns64", X_OK) == 0 && unshare(CLONE_NEWUSER) == -1 && errno == EPERM, 1);
+            CHILD(setns(ns, CLONE_NEWNS) == 0 && access("/usr/mntns64", X_OK) == 0 && access("dev/zero", F_OK) == 0, 2);
+            CHILD(unshare(CLONE_NEWUSER) == 0, 3); _exit(0);
+        }
+        int jailed = wait_child(jail); if (jailed) printf("[64] MNTNS chroot child exit %d\n", jailed);
+        CHILD(jailed == 0, 21);
+        CHILD(unshare(CLONE_NEWUSER) == 0, 22);
         _exit(0);
     }
     int code = wait_child(child); if (code) printf("[64] MNTNS bwrap child exit %d\n", code);
@@ -254,6 +265,8 @@ static void bwrap_sequence(void) {
 }
 
 /* 5. unprivileged: user namespace + mount namespace (rootless containers) */
+#define REFUSED(path, flags) (open(path, flags, 0600) == -1 && (errno == EACCES || errno == EROFS || errno == EPERM))
+static bool fat_root(void) { struct statfs s; return statfs("/", &s) == 0 && s.f_type == 0x4D44; }
 static void write_map(const char* file, const char* text) { int fd = open(file, O_WRONLY); if (fd >= 0) { if (write(fd, text, strlen(text)) < 0) {} close(fd); } }
 static void unprivileged(void) {
     REQUIRE(mkdir("/tmp/up", 0777) == 0 || errno == EEXIST);
@@ -276,6 +289,19 @@ static void unprivileged(void) {
         CHILD(mount("/tmp/up", "/tmp/userns-t", NULL, MS_MOVE, NULL) == -1 && errno == EINVAL, 13);
         CHILD(mount("proc", "/tmp/userns-t", "proc", 0, NULL) == -1 && errno == EPERM, 14);   /* the pid namespace is not ours */
         CHILD(mount("fuse", "/tmp/userns-t", "fuse", 0, "fd=0,rootmode=40000,user_id=0,group_id=0") == -1 && errno == EPERM, 15);   /* not FS_USERNS_MOUNT here */
+        if (fat_root()) {   /* no modes on disk: the root filesystem's access rules go by path. Neither a bind nor an overlay layer changes them */
+            CHILD(mkdir("/tmp/userns-t/b", 0755) == 0 && mkdir("/tmp/userns-t/o", 0755) == 0 && REFUSED("/var/lib/nexus/secret", O_RDONLY), 30);
+            CHILD(mount("/var/lib", "/tmp/userns-t/b", NULL, MS_BIND | MS_REC, NULL) == 0, 31);
+            CHILD(REFUSED("/tmp/userns-t/b/nexus/secret", O_RDONLY) && REFUSED("/tmp/userns-t/b/nexus/new", O_CREAT | O_WRONLY), 32);
+            CHILD(umount("/tmp/userns-t/b") == 0 && mount("/etc", "/tmp/userns-t/b", NULL, MS_BIND, NULL) == 0, 33);
+            int fd = open("/tmp/userns-t/b/hosts", O_RDONLY); CHILD(fd >= 0 && close(fd) == 0, 34);
+            CHILD(REFUSED("/tmp/userns-t/b/hosts", O_RDWR) && REFUSED("/tmp/userns-t/b/new", O_CREAT | O_WRONLY), 35);
+            CHILD(umount("/tmp/userns-t/b") == 0 && mount("overlay", "/tmp/userns-t/o", "overlay", 0, "lowerdir=/var/lib:/bin,userxattr") == 0, 36);
+            CHILD(access("/tmp/userns-t/o/mntns64", R_OK) == 0 && REFUSED("/tmp/userns-t/o/nexus/secret", O_RDONLY), 37);
+            CHILD(umount("/tmp/userns-t/o") == 0, 38);
+            if (mount("overlay", "/tmp/userns-t/o", "overlay", 0, "lowerdir=/var/lib/nexus:/bin,userxattr") == 0)
+                CHILD(REFUSED("/tmp/userns-t/o/secret", O_RDONLY) && umount("/tmp/userns-t/o") == 0, 39);
+        }
         CHILD(umount("/tmp/userns-t") == 0, 16);
         CHILD(unshare(CLONE_NEWPID) == 0, 17);
         pid_t inner = fork(); CHILD(inner >= 0, 18);
@@ -291,7 +317,7 @@ static void unprivileged(void) {
     int code = wait_child(child); if (code) printf("[64] MNTNS unprivileged child exit %d\n", code);
     CHECK(code == 0);
     CHECK(umount("/tmp/up") == 0); rmdir("/tmp/userns-t"); rmdir("/tmp/up");
-    puts("[64] MNTNS PASS: unprivileged (EPERM without a user namespace; tmpfs in its own, nodev forced, MNT_LOCKED umount/remount/move refused, proc only with its own pid namespace)"); fflush(stdout);
+    puts("[64] MNTNS PASS: unprivileged (EPERM without a user namespace; tmpfs in its own, nodev forced, MNT_LOCKED umount/remount/move refused, proc only with its own pid namespace; the FAT32 root's private files stay private through binds and overlays)"); fflush(stdout);
 }
 
 /* 6. propagation flags, binds, hostile arguments */

@@ -1073,7 +1073,7 @@ int64_t task_clone(struct registers* r) {
     }
     if (((flags & 0x800) && !(flags & 0x100)) || (thread && (!(flags & 0x800) || (flags & 0x4000)))) return -22;
     if ((flags & 0x10000000) && (flags & (0x10000 | 0x200))) return -22;
-    if ((flags & 0x10000000) && filesystem_chrooted()) return -1;
+    if ((flags & 0x10000000) && mntns_chrooted()) return -1;
     if (thread && ((flags & 0x20000000) || current->children_namespace != task_pid_namespace())) return -22;
     if ((flags & 0x08040000) == 0x08040000) return -22;   /* CLONE_NEWIPC | CLONE_SYSVSEM */
     if ((flags & 0x8000) && current->process->identity->space->init == current->process->pid) return -22;   /* kabi3: no CLONE_PARENT from an init (Linux SIGNAL_UNKILLABLE) */
@@ -1214,7 +1214,7 @@ int task_unshare(uint64_t flags) {
     }
     /* CAP_SYS_ADMIN in the user namespace the new net/IPC namespace is created in (the new one with CLONE_NEWUSER) */
     if ((flags & 0x48000000) && !(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
-    if ((flags & 0x10000000) && filesystem_chrooted()) return -1;
+    if ((flags & 0x10000000) && mntns_chrooted()) return -1;
     if ((flags & 0x20000000) && current->children_namespace != task_pid_namespace()) return -22;
     int error; struct credentials* next = credentials_clone(current->credentials, (flags & 0x10000000) != 0, &error);
     if (!next) return error;

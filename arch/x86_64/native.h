@@ -1142,10 +1142,13 @@ void filesystem_set_mntns(struct filesystem_state* state, struct mnt_namespace* 
 struct mnt_namespace* mntns_copy(struct mnt_namespace* from, struct user_namespace* owner, int* error);
 struct mnt_namespace* mntns_get(struct mnt_namespace* ns);
 void mntns_put(struct mnt_namespace* ns);
+bool mntns_chrooted(void);   /* the caller's root is not its mount namespace's root */
 struct uts_ns* uts_ns_new(struct uts_ns* from, int* error);
 struct uts_ns* uts_ns_get(struct uts_ns* ns);
 void uts_ns_put(struct uts_ns* ns);
 const char* mount_virtual_path(const char* path, char* buffer);   /* mount.c: a path inside proc/sys/dev views -> the kernel path */
+const char* mount_source_path(const char* path, char* full);   /* mount.c: the place on the root filesystem of a path below a bind of a root directory, else path */
+void kernel_fat_owner(const char* path, fat32_file_t* file);   /* kernel.c: owner and mode the FAT32 root's access rules give a file (overlay.c) */
 int mount_root_name(char* path);   /* mount.c: a new name below a bind of a root directory -> its place on the root filesystem */
 bool mount_virtual_nodev(const char* path);                       /* mount.c: the view covering path is nodev */
 bool mount_path_nodev(const char* path);                          /* mount.c: the mount covering path is nodev */

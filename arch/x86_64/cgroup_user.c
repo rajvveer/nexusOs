@@ -4,6 +4,7 @@
  * outsider survives), page cache under memory.max, memory.high, io.stat/io.max, cgroup namespaces, CLONE_INTO_CGROUP,
  * delegation to uid 1000 (ownership of cgroup.procs/subtree_control, common-ancestor rule, nsdelegate). */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -62,13 +63,24 @@ static pid_t spin_child(const char* cgroup) {   /* a busy child placed in cgroup
 }
 static void reap(pid_t pid) { kill(pid, SIGKILL); int status; waitpid(pid, &status, 0); }
 
+/* /proc/PID/cgroup: "1:devices:/..." (the v1 devices hierarchy) and then this hierarchy's line, "0::PATH" */
+static bool in_group(const char* path, const char* line) {
+    char b[4096]; if (rd(path, b, sizeof b) <= 0) return false;
+    const char* own = strncmp(b, "0::", 3) ? strstr(b, "\n0::") : b; if (!own) return false;
+    return !strcmp(own + (*own == '\n'), line);
+}
+
 /* 1. the hierarchy, root files, statfs magic, /proc views */
 static void basics(void) {
     struct statfs s; REQUIRE(statfs(CG, &s) == 0); CHECK((unsigned long)s.f_type == 0x63677270UL);
     char b[4096];
     CHECK(rd(CG "/cgroup.controllers", b, sizeof b) > 0 && !strcmp(b, "cpuset cpu io memory pids\n"));
-    CHECK(rd("/proc/self/cgroup", b, sizeof b) > 0 && !strcmp(b, "0::/\n"));
-    CHECK(contains("/proc/cgroups", "memory\t0\t"));
+    CHECK(in_group("/proc/self/cgroup", "0::/\n"));
+    CHECK(contains("/proc/cgroups", "memory\t0\t") && contains("/proc/cgroups", "devices\t1\t"));
+    struct stat v1; DIR* root = opendir(CG); bool listed = false; REQUIRE(root);   /* the v1 devices hierarchy keeps its directory */
+    for (struct dirent* e; (e = readdir(root));) if (!strcmp(e->d_name, "devices")) listed = e->d_type == DT_DIR;
+    closedir(root); CHECK(listed && stat(CG "/devices/devices.list", &v1) == 0 && S_ISREG(v1.st_mode) && mkdir(CG "/devices", 0755) == -1 && errno == EEXIST);
+    CHECK(mkdir(CG "/devices/t", 0755) == 0 && access(CG "/devices/t/devices.allow", F_OK) == 0 && access(CG "/t", F_OK) == -1 && rmdir(CG "/devices/t") == 0);
     CHECK(contains("/proc/self/mountinfo", " /sys/fs/cgroup ") && contains("/proc/self/mountinfo", " - cgroup2 cgroup2 "));
     CHECK(contains("/proc/filesystems", "cgroup2"));
     CHECK(access(CG "/cgroup.procs", R_OK | W_OK) == 0 && access(CG "/cgroup.type", F_OK) == -1 && errno == ENOENT);
@@ -119,7 +131,7 @@ static void control_and_migration(void) {
     pid_t c = spin_child(CG "/a/b");
     CHECK(contains(CG "/a/b/cgroup.procs", "") && field(CG "/a/b/cgroup.events", "populated") == 1 && field(CG "/a/cgroup.events", "populated") == 1);
     char path[64]; snprintf(path, sizeof path, "/proc/%d/cgroup", c);
-    CHECK(rd(path, b, sizeof b) > 0 && !strcmp(b, "0::/a/b\n"));
+    CHECK(in_group(path, "0::/a/b\n"));
     CHECK(wr(CG "/a/cgroup.subtree_control", "+memory +pids +cpu") == 0);    /* a has no processes itself */
     CHECK(access(CG "/a/b/memory.max", W_OK) == 0);
     CHECK(wr(CG "/a/b/cgroup.subtree_control", "+pids") == -EBUSY);        /* b has a process: no internal processes */
@@ -130,7 +142,7 @@ static void control_and_migration(void) {
     CHECK(move_pid(CG "/a", c) == -EBUSY);                                  /* a has controllers in subtree_control */
     CHECK(move_pid(CG "/a/b/c", c) == 0 && field(CG "/a/b/cgroup.events", "populated") == 1);
     CHECK(wr(CG "/a/b/cgroup.subtree_control", "+pids") == 0);              /* b is empty itself now */
-    CHECK(rd(path, b, sizeof b) > 0 && !strcmp(b, "0::/a/b/c\n"));
+    CHECK(in_group(path, "0::/a/b/c\n"));
     reap(c);
     CHECK(field(CG "/a/cgroup.events", "populated") == 0);
     CHECK(wr(CG "/a/cgroup.max.depth", "1") == 0 && mkdir(CG "/a/b/c/d", 0755) == -1 && errno == EAGAIN);
@@ -400,22 +412,22 @@ static void namespaces_and_clone(void) {
     pid_t child = fork(); REQUIRE(child >= 0);
     if (!child) {
         enter(CG "/ns/inner");
-        char b[256], before[64], after[64];
+        char before[64], after[64];
         if (readlink("/proc/self/ns/cgroup", before, sizeof before) < 0) _exit(2);
         if (syscall(SYS_unshare, CLONE_NEWCGROUP) != 0) _exit(3);
         ssize_t n = readlink("/proc/self/ns/cgroup", after, sizeof after); if (n < 0) _exit(4);
         after[n] = 0;
         if (!strcmp(before, after) || strncmp(after, "cgroup:[", 8)) _exit(5);
-        if (rd("/proc/self/cgroup", b, sizeof b) <= 0 || strcmp(b, "0::/\n")) _exit(6);
+        if (!in_group("/proc/self/cgroup", "0::/\n")) _exit(6);
         if (wr(CG "/ns/inner/cgroup.procs", "0") != 0) _exit(7);   /* inside the namespace */
         if (wr(CG "/other/cgroup.procs", "0") != -ENOENT) _exit(8);  /* nsdelegate: outside the namespace */
         if (wr(CG "/ns/inner/cgroup.max.depth", "5") != -EPERM) _exit(9);   /* the namespace root's non-delegatable file */
         if (mkdir(CG "/ns/inner/leaf", 0755) != 0 || wr(CG "/ns/inner/leaf/cgroup.procs", "0") != 0) _exit(10);
-        if (rd("/proc/self/cgroup", b, sizeof b) <= 0 || strcmp(b, "0::/leaf\n")) _exit(11);
+        if (!in_group("/proc/self/cgroup", "0::/leaf\n")) _exit(11);
         if (wr(CG "/ns/inner/cgroup.procs", "0") != 0 || rmdir(CG "/ns/inner/leaf") != 0) _exit(12);
         int fd = open("/proc/1/ns/cgroup", O_RDONLY); if (fd < 0) _exit(13);
         if (syscall(SYS_setns, fd, CLONE_NEWCGROUP) != 0) _exit(14);
-        if (rd("/proc/self/cgroup", b, sizeof b) <= 0 || strcmp(b, "0::/ns/inner\n")) _exit(15);
+        if (!in_group("/proc/self/cgroup", "0::/ns/inner\n")) _exit(15);
         _exit(0);
     }
     int status; waitpid(child, &status, 0);
@@ -426,7 +438,7 @@ static void namespaces_and_clone(void) {
     int dir = open(CG "/other", O_RDONLY | O_DIRECTORY); REQUIRE(dir >= 0);
     struct clone_args64 args = {.flags = 0x200000000ULL, .exit_signal = SIGCHLD, .cgroup = (uint64_t)dir};
     pid_t c = (pid_t)syscall(SYS_clone3, &args, sizeof args);
-    if (c == 0) { char b[128]; _exit(rd("/proc/self/cgroup", b, sizeof b) > 0 && !strcmp(b, "0::/other\n") ? 0 : 1); }
+    if (c == 0) { _exit(in_group("/proc/self/cgroup", "0::/other\n") ? 0 : 1); }
     CHECK(c > 0 && waitpid(c, &status, 0) == c && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     int notcg = open("/etc", O_RDONLY | O_DIRECTORY); args.cgroup = (uint64_t)notcg;
     CHECK(syscall(SYS_clone3, &args, sizeof args) == -1 && errno == EBADF);

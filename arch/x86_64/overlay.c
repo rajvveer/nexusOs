@@ -114,10 +114,6 @@ static int rpath(const struct layer* l, const char* rel, char* out) {
     if (!l->fs && !out[0]) strcpy(out, "/");
     return 0;
 }
-static void normalize(fat32_file_t* f) {   /* FAT32 root: no POSIX inode (Linux vfat shows 0755 dirs, 0755 files) */
-    if (f->mode) return;
-    f->mode = f->is_dir ? S_IFDIR | 0755 : f->native_kind == 2 ? S_IFLNK | 0777 : S_IFREG | 0755;
-}
 static struct mount* fs_of(const fat32_file_t* real) { return real->mount ? mount_superblock(mount_by_id(real->mount)) : NULL; }
 static int r_lookup(const struct layer* l, const char* rel, fat32_file_t* out) {
     char p[FAT32_PATH_MAX]; int e = rpath(l, rel, p); if (e) return e;
@@ -128,7 +124,7 @@ static int r_lookup(const struct layer* l, const char* rel, fat32_file_t* out) {
         mount_stamp(l->fs, out); return 0;
     }
     if (disk_posix()) { e = ext4_lookup(p, out); if (!e) out->mount = 0; return e; }
-    e = disk_lookup_status(p, out); if (!e) { out->mount = 0; normalize(out); }
+    e = disk_lookup_status(p, out); if (!e) { out->mount = 0; kernel_fat_owner(p, out); }
     return e;
 }
 static int r_refresh(fat32_file_t* real) {
@@ -140,8 +136,7 @@ static int r_refresh(fat32_file_t* real) {
     }
     if (real->detached) return 0;
     if (disk_posix()) return ext4_refresh(real);
-    if (disk_refresh_file(real)) return -5;
-    normalize(real); return 0;
+    return disk_refresh_file(real) ? -5 : 0;   /* (a FAT32 entry has no owner or mode: they stay as r_lookup set them) */
 }
 static int64_t r_read(fat32_file_t* real, uint64_t offset, uint64_t length, void* buffer) {
     struct memory_file* cache = memory_file_disk_find(real);   /* written through the page cache: on disk first */
@@ -177,7 +172,7 @@ static int r_readdir(fat32_file_t* dir, uint64_t* cookie, fat32_file_t* out) {
         return r;
     }
     if (disk_posix()) { int r = ext4_read_dir(dir, cookie, out); if (r > 0) out->mount = 0; return r; }
-    int r = disk_read_dir_at(dir, cookie, out); if (r > 0) { out->mount = 0; normalize(out); }
+    int r = disk_read_dir_at(dir, cookie, out); if (r > 0) { out->mount = 0; kernel_fat_owner("/", out); }   /* (only the type is used) */
     return r;
 }
 static int r_setattr(fat32_file_t* real, const struct mount_attr* a) {
