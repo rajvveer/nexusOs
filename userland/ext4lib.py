@@ -394,6 +394,8 @@ class Ext4:
         size = self.f.tell()
         if base is None:
             base, length = find_partition(self.f, size)
+        elif length is None:
+            length = size - base   # a volume given by its start only: to the end of the image
         self.base, self.length = base, length
         self.overlay = overlay if overlay is not None else {}
         # a replayed journal may carry block 0: the superblock must come from the same view as the rest
