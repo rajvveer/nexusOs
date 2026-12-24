@@ -6129,7 +6129,9 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   sandboxed/other users' programs); /bin/aurora-app, which every program can start, only when the user asked: the Print
   key, or a key or button pressed in a window of the same process. A program is known by its installed file (path and
   inode) when it connects, without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, debugger or foreign namespaces, in the active
-  session. A capture session older than 1 s, or a series of socket pictures, shows a purple menu-bar indicator; clicking
+  session, and only while the kernel says that this very program still runs there and nobody got into it
+  (`aurora_same_program`, asked for every picture; so the process that connected must be the one that captures, not a
+  child of it). A capture session older than 1 s, or a series of socket pictures, shows a purple menu-bar indicator; clicking
   it stops every capture (`UI_ACT_CAPTURE_STOP`). Control `capture-windows` (ids + rectangles).
   desktop.c hooks: present() loop end, apply_cached content, role_destroy, shell_action, two host functions.
 - **ScreenCast portal** (Chrome `getDisplayMedia()` works): `nexus_screencast.c` in xdg-desktop-portal-aurora

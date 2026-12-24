@@ -24,7 +24,7 @@ bool aurora_control_add_listener(int fd, uid_t owner);
 void aurora_control_remove_listener(int fd);
 uid_t aurora_control_peer_uid(void);   /* inside a handler: who sent the command (0 = root) */
 pid_t aurora_control_peer_pid(void);   /* ... and its process (SO_PEERCRED at connect) */
-int aurora_control_peer_program(void); /* ... and what that ran when it connected: enum aurora_program (aurora_screencopy.h) */
+int aurora_control_peer_program(void); /* ... and what that ran when it connected and still runs: enum aurora_program (aurora_screencopy.h) */
 int aurora_control_peer_fd(void);      /* inside a handler: the descriptor sent with the request (SCM_RIGHTS), now the
                                           handler's to close; -1 if none */
 #endif
