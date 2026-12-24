@@ -49,6 +49,7 @@ struct terminal {
     struct terminal* next;
     unsigned index, slave_opens, master_opens;
     bool locked, other_closed, hung_up, exclusive, stopped, lnext, erasing, packet;
+    bool shadow;                        /* one of Android's (find_terminal) */
     uint8_t packet_status;
     struct ktermios termios; struct window_size size;
     uint32_t session, group, uid;       /* internal session/foreground group ids; slave node owner */
@@ -303,8 +304,10 @@ static void terminal_release(void* object) {
     notify(t);
     if (!t->master_opens && !t->slave_opens) terminal_free(t);
 }
+/* By number, which is how /dev/pts names them. Android (task_net_shadow) and the host do not find each other's, as LXC gives a
+ * container a devpts of its own: its system user has the desktop user's number, and its root may do more than that user. */
 static struct terminal* find_terminal(unsigned index) {
-    for (struct terminal* t = terminals; t; t = t->next) if (t->index == index && !t->hung_up) return t;
+    for (struct terminal* t = terminals; t; t = t->next) if (t->index == index && !t->hung_up && t->shadow == task_net_shadow()) return t;
     return NULL;
 }
 int pty_lookup(const char* name) {
@@ -373,7 +376,7 @@ int pty_open_device(unsigned device, uint64_t flags) {
     t->input = (void*)arena_alloc(INPUT_SIZE + OUTPUT_SIZE);
     if (!t->input) { page_free((uint64_t)t); return -12; }
     t->output = t->input + INPUT_SIZE;
-    t->index = index; t->locked = true; t->uid = credentials_kernel_id(credentials_current(), false, 1);
+    t->index = index; t->locked = true; t->shadow = task_net_shadow(); t->uid = credentials_kernel_id(credentials_current(), false, 1);
     t->master = (struct terminal_end){t, true}; t->slave = (struct terminal_end){t, false};
     t->termios = (struct ktermios){.iflag = ICRNL | IXON, .oflag = OPOST | ONLCR, .cflag = 017 | 060 | 0200,
         .lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN, .ispeed = 38400, .ospeed = 38400};

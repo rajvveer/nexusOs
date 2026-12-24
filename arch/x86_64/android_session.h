@@ -131,7 +131,7 @@ static void container_start(void) {
         pid_t init = container_setup(user_xdg, user_display, false, test_console);   /* tests: probe the socket as uid 1000 */
         if (init < 0) _exit(3);
         keeper_init = init;
-        if (test_console && fork() == 0) {   /* test disks: Android's own log (logcat) on the console too, as the test launcher shows it */
+        if (test_console && fork_inside() == 0) {   /* test disks: Android's own log (logcat) on the console too, as the test launcher shows it */
             signal(SIGTERM, SIG_DFL);
             for (int i = 0; i < 600 && logcat_fd < 0; i++) { logcat_start(); if (logcat_fd < 0) sleep(1); }
             while (logcat_fd >= 0) { struct pollfd p = {logcat_fd, POLLIN, 0}; poll(&p, 1, 1000); logcat_forward(); }
@@ -416,8 +416,8 @@ static void install_apk(int client, int apk) {
     const char* why = ""; int result = stage_install(apk, &why);
     if (result) reply(client, "error %s (%d)\n", why, result); else reply(client, "ok installing\n");
 }
-/* The control socket is in the desktop user's runtime folder, which the container has at its /run/user/1000 (the
- * Wayland socket's folder) and uid 1000 is Android's system user too: requests come from this PID namespace only. */
+/* The control socket goes by the desktop user's number, which Android's system user has too. The container does not see the
+ * runtime folder it is in (container_setup hands over the Wayland socket alone); requests come from this PID namespace only. */
 static bool host_process(pid_t pid) {
     char path[64], mine[64], theirs[64]; if (pid <= 0) return false;
     snprintf(path, sizeof(path), "/proc/%d/ns/pid", (int)pid);

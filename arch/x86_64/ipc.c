@@ -91,7 +91,7 @@ static uint64_t pair_limit(const struct unix_socket* sender) { return sender->op
 static bool pair_full(const struct unix_socket* sender, const struct unix_socket* receiver, uint64_t size) {
     return sender->type != 1 && receiver->head && pair_charge(receiver) + size + UNIX_PACKET_CHARGE > pair_limit(sender);
 }
-struct binding { struct binding* next; struct unix_socket* socket; struct unix_address address; uint64_t inode; };
+struct binding { struct binding* next; struct unix_socket* socket; struct unix_address address; uint64_t inode; bool shadow; };
 static struct binding* bindings;
 static uint32_t autobind_sequence;
 static unsigned live_pairs;
@@ -544,9 +544,12 @@ static int address_output(uint64_t pointer, uint64_t size_pointer, const struct 
     }
     return 0;
 }
+/* Abstract names belong to a network namespace. Android runs in the desktop's (task_net_shadow), so its names and the
+ * desktop's are kept apart here: its system user has the desktop user's number, all that many a listener asks for (X11). */
 static struct binding* abstract_binding(const struct unix_address* address) {
     for (struct binding* b = bindings; b; b = b->next)
-        if (!b->address.name[0] && b->address.length == address->length && !memcmp(b->address.name, address->name, address->length)) return b;
+        if (!b->address.name[0] && b->shadow == task_net_shadow() && b->address.length == address->length &&
+            !memcmp(b->address.name, address->name, address->length)) return b;
     return NULL;
 }
 static int bind_address(struct unix_socket* socket, struct unix_address* address) {
@@ -566,7 +569,7 @@ static int bind_address(struct unix_socket* socket, struct unix_address* address
         int error = unix_path_inode((const char*)address->name, true, &binding->inode);
         if (error) { page_free((uint64_t)binding); return error; }
     }
-    binding->socket = socket; binding->address = *address; binding->next = bindings; bindings = binding;
+    binding->socket = socket; binding->address = *address; binding->shadow = task_net_shadow(); binding->next = bindings; bindings = binding;
     socket->binding = binding; socket->local_address = *address; return 0;
 }
 static int socket_bind(struct unix_socket* socket, uint64_t pointer, uint64_t size) {

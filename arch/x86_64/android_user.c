@@ -163,6 +163,16 @@ static bool device_rules(void) {
     return true;
 }
 static bool device_group(bool enter) { return put(enter ? DEVICES "/android/cgroup.procs" : DEVICES "/cgroup.procs", "0"); }   /* this process; children inherit it */
+/* A child under Android's device rules. Only processes of the host's PID namespace may change their group, and once Android's
+ * exists (container_setup) this launcher's children live in that one: so the launcher joins for the fork and leaves again. */
+static pid_t fork_inside(void) {
+    static bool inside;   /* true in such a child: its own children have the rules already */
+    if (!inside && !device_group(true)) return -1;
+    pid_t pid = fork(); int error = errno;
+    if (pid == 0) inside = true;
+    else if (!inside && !device_group(false)) say("the launcher keeps Android's device rules: %s", strerror(errno));
+    errno = error; return pid;
+}
 #define BPF_LOAD(field) (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
 #define BPF_WHEN(test, value, yes, no) (struct sock_filter)BPF_JUMP(BPF_JMP | (test) | BPF_K, value, yes, no)
 #define BPF_ANSWER(value) (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, value)
@@ -218,11 +228,11 @@ static char** inside_env(void) {
 /* uid 0: as root; otherwise as that Android uid (2000 = shell, as `adb shell`: its commands act for com.android.shell) */
 static void run_inside_as(const char* label, char* const argv[], const char* filter, unsigned limit, double timeout, uid_t uid) {
     int out[2]; if (pipe2(out, O_CLOEXEC)) return;
-    pid_t pid = fork();
+    pid_t pid = fork_inside();
     if (pid == 0) {
         dup2(out[1], 1); dup2(out[1], 2);
         int null = open("/dev/null", O_RDONLY); if (null >= 0) dup2(null, 0);
-        if (!device_group(true) || chroot(root) || chdir("/") || !confine()) _exit(126);
+        if (chroot(root) || chdir("/") || !confine()) _exit(126);
         char** env = inside_env();   /* as root: /data/system/environ is system's */
         if (uid) {
             gid_t groups[] = {1004, 1007, 1011, 1015, 1028, 3001, 3002, 3003, 3006};   /* input log adb sdcard_rw sdcard_r net_bt* inet net_bw_stats */
@@ -230,6 +240,7 @@ static void run_inside_as(const char* label, char* const argv[], const char* fil
         }
         execve(argv[0], argv, env); _exit(127);
     }
+    if (pid < 0) say("%s not started: %s", label, strerror(errno));
     close(out[1]);
     if (pid < 0) { close(out[0]); return; }
     say("RUN %s", label);
@@ -257,10 +268,10 @@ static void logcat_start(void) {
     at(socket_path, sizeof(socket_path), "dev/socket/logdr"); at(libc_path, sizeof(libc_path), "apex/com.android.runtime/lib64/bionic/libc.so");
     if (stat(socket_path, &st) || stat(libc_path, &st)) return;
     int out[2]; if (pipe2(out, O_CLOEXEC)) return;
-    pid_t pid = fork();
+    pid_t pid = fork_inside();
     if (pid == 0) {
         dup2(out[1], 1); dup2(out[1], 2);
-        if (!device_group(true) || chroot(root) || chdir("/") || !confine()) _exit(126);
+        if (chroot(root) || chdir("/") || !confine()) _exit(126);
         char* const argv[] = {"/system/bin/logcat", "-v", "brief", "-b", "main,system,crash,events", NULL};
         execve(argv[0], argv, android_env); _exit(127);
     }
@@ -337,6 +348,35 @@ static void run_actions(double elapsed) {
     }
 }
 
+/* The compositor's Wayland socket at the container's /run/user/1000, where Waydroid's hwcomposer looks for it
+ * (waydroid.xdg_runtime_dir). That socket alone: the session bus, the service manager and android-session listen in the
+ * same runtime folder and go by the user's number, which Android's system user has too (Waydroid's host user, uid 1000).
+ * On a kernel that binds folders only it is a folder with a second name of the socket, below one that nobody but the host's
+ * root can enter: what Android leaves in there (a set-user-ID program, a device node) is out of reach outside. */
+static bool socket_inside(const char* host_socket, const char* display) {
+    static const char* const folders[] = {"/run/android", "/run/android/private", "/run/android/private/wayland"};
+    char inside[512], name[600], second[600]; struct stat own, seen;
+    at(inside, sizeof(inside), "run/user"); mkdir(inside, 0755);
+    at(inside, sizeof(inside), "run/user/1000"); mkdir(inside, 0755);
+    snprintf(name, sizeof(name), "%s/%s", inside, display);
+    int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600); if (fd < 0) return false;
+    close(fd);
+    if (mount(host_socket, name, NULL, MS_BIND, NULL)) {
+        if (errno != EINVAL) return false;
+        for (unsigned i = 0; i < 3; i++) {
+            if (mkdir(folders[i], i == 1 ? 0700 : 0755) && errno != EEXIST) return false;
+            if (lstat(folders[i], &own)) return false;
+            if (!S_ISDIR(own.st_mode) || (i < 2 && (own.st_uid || (own.st_mode & (i ? 077 : 022))))) { errno = EPERM; return false; }
+        }
+        nftw(folders[2], remove_entry, 32, FTW_DEPTH | FTW_PHYS | FTW_MOUNT);   /* an earlier start's */
+        snprintf(second, sizeof(second), "%s/%s", folders[2], display);
+        if (link(host_socket, second) || mount(folders[2], inside, NULL, MS_BIND, NULL)) return false;
+    }
+    if (lstat(host_socket, &own) || !S_ISSOCK(own.st_mode) || stat(name, &seen) || seen.st_ino != own.st_ino) {   /* the runtime folder is the user's: no link to another file */
+        umount2(name, MNT_DETACH); umount2(inside, MNT_DETACH); errno = ENOTSOCK; return false;
+    }
+    return !chown(inside, 1000, 1000);
+}
 /* ---- the container: LXC's part (steps 1-3), then Android's /init as PID 1 of a new PID namespace (step 4) ----
  * xdg/display: the compositor's Wayland socket, handed to Waydroid's hwcomposer; open_socket: make it reachable for
  * any user (tests: Aurora runs as root there); probe: check the hand-over as Android's system user (diagnostics).
@@ -371,6 +411,7 @@ static pid_t container_setup(const char* xdg, const char* display, bool open_soc
     /* The container's own mount namespace (as LXC): Android's bind mounts (apexd's /apex/<name>, init's) die with the
      * container. */
     if (unshare(CLONE_NEWNS)) say("unshare(CLONE_NEWNS): %s (mounts land in the host namespace)", strerror(errno));
+    if (unshare(CLONE_NEWUTS)) say("unshare(CLONE_NEWUTS): %s (init names the host \"localhost\")", strerror(errno));
     /* and its own System V IPC and message queues: Android's system user has the desktop user's number (uid 1000) */
     if (unshare(CLONE_NEWIPC)) say("unshare(CLONE_NEWIPC): %s (shared memory segments are the host's)", strerror(errno));
     /* 3. LXC's lxc.mount.auto = proc sys:ro, and devpts (proc below, by init: its PID namespace's process numbers). Here
@@ -378,15 +419,12 @@ static pid_t container_setup(const char* xdg, const char* display, bool open_soc
      * mounts them again (proc then shows its new PID namespace), and emptying dev/ must not follow dev/pts. */
     pseudo("sysfs", "sys", MS_RDONLY); pseudo("devpts", "dev/pts", 0);
     /* 4. /init as PID 1 of a new PID namespace (below) */
-    /* Under a Wayland compositor (Aurora): its $XDG_RUNTIME_DIR at the container's /run/user/1000, where Waydroid's
-     * hwcomposer looks (waydroid.xdg_runtime_dir). The hwcomposer runs as Android's system user (uid 1000), the
-     * desktop user's uid (Waydroid's host user is that uid too). */
+    /* Under a Wayland compositor (Aurora): its socket. The hwcomposer runs as Android's system user (uid 1000), the
+     * desktop user's uid. */
     if (xdg && display && *xdg == '/') {
-        char host_socket[512], inside[512]; snprintf(host_socket, sizeof(host_socket), "%s/%s", xdg, display);
-        at(inside, sizeof(inside), "run/user"); mkdir(inside, 0755);
-        at(inside, sizeof(inside), "run/user/1000"); mkdir(inside, 0755); if (chown(inside, 1000, 1000)) {}   /* path walks check the covered directory too */
+        char host_socket[512]; snprintf(host_socket, sizeof(host_socket), "%s/%s", xdg, display);
         if (stat(host_socket, &st)) say("no Wayland socket at %s: %s", host_socket, strerror(errno));
-        else if ((open_socket && (chmod(host_socket, 0777) || chmod(xdg, 0755))) || mount(xdg, inside, NULL, MS_BIND, NULL))
+        else if ((open_socket && chmod(host_socket, 0777)) || !socket_inside(host_socket, display))
             say("Wayland socket hand-over failed: %s", strerror(errno));
         else {
             say("Wayland socket %s at the container's /run/user/1000/%s", host_socket, display);
@@ -406,12 +444,10 @@ static pid_t container_setup(const char* xdg, const char* display, bool open_soc
             if (check > 0) waitpid(check, NULL, 0);
         }
     }
-    /* init inherits the launcher's device group: it joins Android's for the fork and leaves it again */
-    if (!device_rules() || !device_group(true)) { say("FAIL device rules: %s", strerror(errno)); return -1; }
+    if (!device_rules()) { say("FAIL device rules: %s", strerror(errno)); return -1; }
     /* the first fork after this is the namespace's PID 1: init (the probe above must come before) */
     if (unshare(CLONE_NEWPID)) say("unshare(CLONE_NEWPID): %s (init will not be PID 1)", strerror(errno));
-    pid_t init = fork(); int fork_error = errno;
-    if (init && !device_group(false)) say("the launcher keeps Android's device rules: %s", strerror(errno));
+    pid_t init = fork_inside(); int fork_error = errno;
     if (init == 0) {
         pseudo("proc", "proc", 0);   /* as lxc-start mounts it: in the container's PID namespace, so /proc/1 is init */
         if (chroot(root) || chdir("/")) { printf("[and] FAIL chroot %s: %s\n", root, strerror(errno)); _exit(126); }

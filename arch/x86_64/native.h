@@ -616,7 +616,8 @@ int native_yama_scope(void);          /* /proc/sys/kernel/yama/ptrace_scope */
 uint64_t task_net_namespace(void);    /* 0 = root network namespace; non-zero = isolated (CLONE_NEWNET) */
 /* PR_NEXUS_NET_SHADOW (prctl 0x4E585302, 1 = set, 0 = get): the process and its descendants change no network
  * configuration - their netlink/ioctl/sysctl changes succeed without effect (netlink.c). The Android container's
- * init gets it (android_user.c): Android configures "its" interface like a phone in the desktop's own stack. */
+ * init gets it (android_user.c): Android configures "its" interface like a phone in the desktop's own stack. Its terminals
+ * and abstract socket names are its own (pty.c, ipc.c). */
 #define PR_NEXUS_NET_SHADOW 0x4E585302
 bool task_net_shadow(void);
 void task_set_net_shadow(void);
