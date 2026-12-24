@@ -88,7 +88,8 @@ static int skip_delay(void) {
     return killed == EPERM && stopped == EPERM && WIFEXITED(status) && WEXITSTATUS(status) == 1 && now() - start >= 1.9 ? 0 : 4;
 }
 
-/* Run pkexec as uid/gid with `password` on a pipe (PKEXEC_PASSFD), executing /bin/pkexec-probe which writes its
+static const char* probe = "/bin/pkexec-probe";
+/* Run pkexec as uid/gid with `password` on a pipe (PKEXEC_PASSFD), executing the probe which writes its
  * euid to stdout. Returns the probe's euid, or -1 if pkexec refused; pkexec's message goes to msg (if given). */
 static int run_pkexec(unsigned uid, unsigned gid, const char* password, char* msg, size_t msgsize) {
     int pw[2], rp[2]; if (pipe(pw) || pipe(rp)) return -1;
@@ -98,7 +99,7 @@ static int run_pkexec(unsigned uid, unsigned gid, const char* password, char* ms
         char fd[8]; snprintf(fd, sizeof(fd), "%d", pw[0]); setenv("PKEXEC_PASSFD", fd, 1); close(pw[1]);
         if (gid) { setgroups(0, NULL); setgid(gid); } if (uid) setuid(uid);
         traps();
-        char* argv[] = {"pkexec", "/bin/pkexec-probe", NULL};
+        char* argv[] = {"pkexec", (char*)probe, NULL};
         execv("/usr/bin/pkexec", argv); _exit(126);
     }
     close(pw[0]); close(rp[1]);
@@ -144,7 +145,8 @@ int main(int argc, char** argv) {
     (void)argc;
     /* Installed as /sbin/init (the test) AND /bin/pkexec-probe (what pkexec runs): the probe just prints its euid so
      * the parent sees it really became root. Distinguish by the program name pkexec invoked us with. */
-    if (argv[0] && strstr(argv[0], "probe")) { if (fcntl(20, F_GETFD) >= 0) puts("20 is still open"); else printf("%u\n", (unsigned)geteuid()); return 0; }
+    char folder[256];
+    if (argv[0] && strstr(argv[0], "probe")) { if (fcntl(20, F_GETFD) >= 0) puts("20 is still open"); else if (!getcwd(folder, sizeof(folder)) || strstr(folder, "bin")) puts("21: in the caller's folder"); else printf("%u\n", (unsigned)geteuid()); return 0; }
     if (argv[0] && strstr(argv[0], "chkpwd")) return 7;   /* as /usr/sbin/unix_chkpwd: "wrong password" */
     if (getuid() != 0) return fail(99);   /* the test half must be launched as root (init-as-root) */
 
@@ -189,6 +191,9 @@ int main(int argc, char** argv) {
 
     if (run_pkexec(1000, 1000, NEXUS_PW, NULL, 0) != 0) return fail(10);   /* nexus is admin: via the broker */
     printf("[64] POLKIT PASS pkexec(admin, right password) ran as root (euid=0)\n"); fflush(stdout);
+    probe = "./pkexec-probe"; if (chdir("/bin") || run_pkexec(1000, 1000, NEXUS_PW, out, sizeof(out)) != 0) { printf("[64] POLKIT ./PROGRAM: %s\n", out); return fail(55); }
+    probe = "/bin/pkexec-probe"; if (chdir("/")) return fail(56);
+    printf("[64] POLKIT PASS pkexec ./PROGRAM is the caller's file and runs in root's folder\n"); fflush(stdout);
     if (run_pkexec(1000, 1000, "wrongpw", NULL, 0) == 0) return fail(11);
     printf("[64] POLKIT PASS pkexec(admin, wrong password) refused\n"); fflush(stdout);
     if (run_pkexec(1001, 1001, ALICE_PW, NULL, 0) == 0) return fail(12);
