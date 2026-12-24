@@ -23,7 +23,16 @@ volatile uint32_t system_ticks;
 static bool ready,stack;   /* ready: a NIC drives the wire; stack: IP/TCP/UDP are up (loopback works without a NIC) */
 bool native_network_available(void) { return ready; }
 uint64_t nl80211_background_pages(void);   /* nl80211.c */
-uint64_t native_network_background_pages(void) { tcp_collect(); return tcp_background_pages() + inet_background_pages() + net_background_pages() + nl80211_background_pages(); }
+/* net3b: TCP connections and sockets live in each namespace's lists (netns.h) */
+uint64_t native_network_background_pages(void) {
+    struct net* previous = net_enter(&init_net);
+    if (!netns_walk_depth && netns_reap_pending()) netns_reap();   /* (namespaces whose teardown waits for the poll) */
+    netns_walk_depth++;
+    uint64_t pages = 0;
+    netns_foreach(n) { net_enter(n); tcp_collect(); pages += tcp_background_pages() + inet_background_pages(); }
+    netns_walk_depth--; net_leave(previous);
+    return pages + net_background_pages() + nl80211_background_pages();
+}
 void igmp_poll(uint64_t now);
 void ip4_hold_poll(uint64_t now);   /* net4.c: one-shot packets waiting for ARP */
 void native_network_init(void) {
@@ -41,17 +50,30 @@ void native_network_init(void) {
 }
 #define TIMER_PERIOD_NS 1000000ULL
 static uint64_t next_timers;
+/* net3b: the NIC, the loopback ring, Wi-Fi and DHCP belong to the initial namespace; the netns backlog delivers into
+ * each frame's namespace; timers, TCP batches and socket polls run in every namespace (netns_foreach). */
+void tcp_batch_flush(void); void native_nic_tx_release(void);
+static void batch_end_all(void) { netns_foreach(n) { net_enter(n); tcp_batch_flush(); } net_enter(&init_net); native_nic_tx_release(); }   /* (one tcp_batch_begin: one hold) */
 void native_network_poll(void) {
     if(!stack||net_is_busy())return;
     bool frames=ready&&native_nic_rx_pending(),loop=ip_loopback_pending(),air=wifi_rx_pending();   /* air: the virtual Wi-Fi medium */
     uint64_t now=native_clock_ns();
     if(!frames&&!loop&&!air&&!wireguard_rx_pending()&&now<next_timers)return;
+    struct net* previous=net_enter(&init_net);
+    if(netns_reap_pending())netns_reap();   /* namespaces whose last reference went */
+    netns_walk_depth++;
     system_ticks=(uint32_t)(now/(1000000000ULL*65536/1193182));
-    if(frames||loop){tcp_batch_begin();if(frames)native_nic_poll();if(loop)ip_loopback_poll();tcp_batch_end();}
-    if(air){tcp_batch_begin();wifi_rx_flush();tcp_batch_end();} /* NIC frames, loopback (ip.c) */
-    if(wireguard_rx_pending()){tcp_batch_begin();wireguard_rx_flush();tcp_batch_end();} /* what came out of a tunnel */
-    if(now>=next_timers){next_timers=now+TIMER_PERIOD_NS;tcp_timer();tcp_collect();if(ready)native_dhcp_poll();netdev_poll(now);igmp_poll(now);ip4_hold_poll(now);}
-    inet_poll();
+    if(frames||loop){tcp_batch_begin();if(frames)native_nic_poll();if(loop){ip_loopback_poll();netns_backlog_poll();}batch_end_all();}
+    if(air){tcp_batch_begin();wifi_rx_flush();batch_end_all();} /* NIC frames, loopback (ip.c), veth and namespace loopback (netns.c) */
+    if(wireguard_rx_pending()){tcp_batch_begin();wireguard_rx_flush();batch_end_all();} /* what came out of a tunnel (each packet in its device's namespace) */
+    if(now>=next_timers){
+        now=native_clock_ns();   /* the frames above left later stamps: `now - stamp` in the timers must not wrap */
+        next_timers=now+TIMER_PERIOD_NS;
+        netns_foreach(n){net_enter(n);tcp_timer();tcp_collect();if(n==&init_net&&ready)native_dhcp_poll();netdev_poll(now);igmp_poll(now);if(n==&init_net)ip4_hold_poll(now);}
+    }
+    netns_foreach(n){net_enter(n);inet_poll();}
+    netns_walk_depth--;
+    net_leave(previous);
 }
 /* Tickless idle (tick.c): when this poll needs the boot CPU next while the system idles: received frames and loopback
  * packets at once, the 1 ms protocol timer while a TCP connection has a timer running, else the slow timers (DHCP,
@@ -71,18 +93,28 @@ uint64_t native_dhcp_next_event(void);      /* dhcp64.c */
 static uint64_t traffic_seen, traffic_at, quiet_pass;
 static uint64_t traffic(void) {
     uint64_t n = 0;
-    for (struct netdev* d = netdevs; d; d = d->next) n += d->stats.rx_packets + d->stats.tx_packets + d->carrier_changes + (d->carrier ? 1 : 0);
+    netns_foreach(net) for (struct netdev* d = net->devices; d; d = d->next) n += d->stats.rx_packets + d->stats.tx_packets + d->carrier_changes + (d->carrier ? 1 : 0);
     for (int i = 0; i < net_device_count(); i++) { net_device_t* hw = net_get_device(i); if (hw) n += hw->stats.rx_packets + hw->stats.tx_packets + (hw->link_up ? 1 : 0); }
     return n;
 }
-static bool wireguard_up(void) { for (struct netdev* d = netdevs; d; d = d->next) if (!strcmp(d->kind, "wireguard")) return true; return false; }
+static bool wireguard_up(void) { netns_foreach(net) for (struct netdev* d = net->devices; d; d = d->next) if (!strcmp(d->kind, "wireguard")) return true; return false; }
+static bool tcp_timers_idle_all(void) {   /* net3b: every namespace's connections */
+    bool idle = true; struct net* previous = net_enter(&init_net);
+    netns_foreach(n) { net_enter(n); if (!tcp_timers_idle()) { idle = false; break; } }
+    net_leave(previous); return idle;
+}
+static uint64_t tcp_slow_next_all(uint64_t now) {
+    uint64_t due = ~0ULL; struct net* previous = net_enter(&init_net);
+    netns_foreach(n) { net_enter(n); uint64_t at = tcp_slow_next(now); if (at < due) due = at; }
+    net_leave(previous); return due;
+}
 uint64_t native_network_next_event(uint64_t now) {
     if(!stack) return ~0ULL;
     if(net_is_busy()||(ready&&native_nic_rx_pending())||ip_loopback_pending()||wireguard_rx_pending()) return now;
-    if(rz_pci_active()||!tcp_timers_idle()) return next_timers;
+    if(rz_pci_active()||!tcp_timers_idle_all()) return next_timers;
     uint64_t seen = traffic();
     if (seen != traffic_seen || !traffic_at) { traffic_seen = seen; traffic_at = now; }
-    uint64_t slow = tcp_slow_next(now);
+    uint64_t slow = tcp_slow_next_all(now);
     if (now - traffic_at < NET_QUIET_NS || slow <= now || wireguard_up()) { quiet_pass = 0; return next_timers + NET_IDLE_NS; }
     if (!quiet_pass || quiet_pass <= next_timers) quiet_pass = next_timers + NET_QUIET_PASS_NS;   /* after the last slow pass */
     uint64_t due = quiet_pass, dhcp = native_dhcp_next_event();
@@ -95,18 +127,22 @@ uint64_t native_network_next_event(uint64_t now) {
 static bool delivering;   /* native_loopback_poll runs (big lock) */
 void native_network_kick(void) { if(cpu_count>1&&cpu_self()->index!=0&&cpus[0].idle)smp_send_ipi(0,VEC_WAKE); }
 void native_loopback_kick(void) { if(!delivering&&!cpu_self()->task)native_network_kick(); }
-/* Deliver what the loopback device holds, and the few answers that causes (ACKs, window updates, the sender's next
- * segments). Context as in native_network_poll: big lock, no current task. */
+/* Deliver what the loopback device and the netns backlog (veth, the loopback of the other namespaces) hold, and the few
+ * answers that causes (ACKs, window updates, the sender's next segments). Context as in native_network_poll: big lock,
+ * no current task. */
 #define LOOPBACK_ROUNDS 8
 bool native_loopback_poll(void) {
     if(!stack||net_is_busy())return false;
     system_ticks=(uint32_t)(native_clock_ns()/(1000000000ULL*65536/1193182));
-    delivering=true;
-    for(unsigned round=0;round<LOOPBACK_ROUNDS&&(ip_loopback_pending()||wireguard_rx_pending());round++){tcp_batch_begin();ip_loopback_poll();wireguard_rx_flush();tcp_batch_end();}
-    delivering=false;inet_poll();return true;
+    struct net* previous=net_enter(&init_net);
+    delivering=true;netns_walk_depth++;
+    for(unsigned round=0;round<LOOPBACK_ROUNDS&&((ip_loop_count|netns_backlog_count)||wireguard_rx_pending());round++){tcp_batch_begin();ip_loopback_poll();netns_backlog_poll();wireguard_rx_flush();batch_end_all();}
+    delivering=false;
+    netns_foreach(n){net_enter(n);inet_poll();}
+    netns_walk_depth--;net_leave(previous);return true;
 }
 bool native_network_selftest(uint16_t port) {
-    if(!ready||!port)return false;
+    if(!ready||!port||net_cur!=&init_net)return false;
     native_network_poll();
     uint64_t before=memory_used_pages();
     tcp_conn_t* connection=tcp_connect(0x0A000202,port,tcp_ephemeral_port());

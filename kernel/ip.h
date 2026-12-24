@@ -87,6 +87,7 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback);
 bool ip4_local_deliver_hook(const void* data, unsigned length, int loopback);   /* loopback 2: multicast loop copy */
 void ip_mc_loop_deliver(const void* data, uint16_t len);   /* IP_MULTICAST_LOOP copy of an outgoing datagram (net4.c) */
 bool ip4_ingress(const void* data, unsigned length, bool local);   /* forwarding and NAT before local delivery (forward.c) */
+bool ip4_route_localnet(void);   /* net3b: route_localnet of the receiving interface (or conf/all): 127/8 may arrive on it (netproc.c) */
 void ipv6_loopback_input(const void* packet, unsigned length);
 #endif
 

@@ -5609,6 +5609,15 @@ void kernel64_main(void) {
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "cgroup campaign pages reclaimed");
             say("[64] CGROUP CAMPAIGN PASSED\n"); finish(0x10);
         }
+        if (fat32_lookup("/nexus/test-netns", &writeback_test)) { /* network namespaces, veth, bridge (tests/test_x64_netns.py) */
+            uint64_t before = memory_used_pages() - native_network_background_pages() - disk_inode_pages() - memory_file_disk_pages();
+            credentials_boot_root(true);
+            check(run_file("/bin/netns64", 'r') == 0, "network namespaces: own stacks, veth, bridge, forwarding, permissions, teardown");
+            credentials_boot_root(false);
+            check(memory_used_pages() - native_network_background_pages() - disk_inode_pages() - memory_file_disk_pages() == before,
+                  "netns campaign: every namespace, interface, socket and connection reclaimed");
+            say("[64] NETNS CAMPAIGN PASSED\n"); finish(0x10);
+        }
         if (fat32_lookup("/nexus/test-kabi", &writeback_test)) { /* Linux ABI: timers, signalfd, pidfd, clone3 (tests/test_x64_kabi.py) */
             check(run_file("/bin/kabi64", '0') == 0, "kabi: POSIX timers, timerfd, itimers, signalfd, sigtimedwait, pidfd, clone3, quotactl");
             check(run_file("/bin/kabi2", '0') == 0, "kabi2: System V IPC, Landlock, RLIMIT_SIGPENDING, fdinfo, mount API errors");

@@ -535,6 +535,8 @@ def build(debug=False):
         HERE / 'umip_user.c', '-o', OUT / 'umip_user.elf')  # UMIP emulation (tests/test_x64_umip.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'nsfs_user.c', '-o', OUT / 'nsfs_user.elf')  # nsfs magic links + setns (tests/test_x64_nsfs.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        HERE / 'netns_user.c', '-o', OUT / 'netns_user.elf')  # network namespaces, veth, bridge (tests/test_x64_netns.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'kabi_user.c', '-o', OUT / 'kabi_user.elf')  # Linux ABI conformance: timers, signalfd, pidfd, clone3 (tests/test_x64_kabi.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
@@ -690,7 +692,7 @@ def build(debug=False):
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'netlink.c', '-o', OUT / 'netlink.o')  # AF_NETLINK, SIOCGIF* ioctls, /proc/net (Wine nsiproxy)
     drivers.append(OUT / 'netlink.o')
-    for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211'):  # native network core (netdev.h)
+    for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211', 'netns', 'veth'):  # native network core (netdev.h); network namespaces, veth pairs and bridges
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr', 'random', 'watchdog', 'crashlog', 'lockdep', 'memdebug'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR; random numbers (random.h); lockup watchdog; persistent crash log; debug-kernel checks (kdebug.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
@@ -796,6 +798,7 @@ def build(debug=False):
         'put', OUT / 'binder_user.elf', 'bin/binder64',  # Android binder IPC campaign (tests/test_x64_binder.py)
         'put', OUT / 'umip_user.elf', 'bin/umip64',  # UMIP emulation (tests/test_x64_umip.py)
         'put', OUT / 'nsfs_user.elf', 'bin/nsfs64',  # nsfs magic links + setns (tests/test_x64_nsfs.py)
+        'put', OUT / 'netns_user.elf', 'bin/netns64',  # network namespaces campaign (tests/test_x64_netns.py)
         'put', OUT / 'kabi_user.elf', 'bin/kabi64',  # Linux ABI conformance (tests/test_x64_kabi.py)
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
         'put', OUT / 'kabi3_user.elf', 'bin/kabi3',  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)

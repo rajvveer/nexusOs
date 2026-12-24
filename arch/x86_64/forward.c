@@ -17,7 +17,7 @@
 #include "../../kernel/ip.h"
 #include "../../kernel/string.h"
 
-extern int32_t sysctl_ip_forward, sysctl_icmp_ratelimit;
+
 uint64_t ip4_forwarded, ip6_forwarded;
 int ip4_transmit(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length);   /* net4.c */
 int ip6_transmit(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length);   /* ipv6.c */
@@ -116,7 +116,7 @@ bool ip4_ingress(const void* data, unsigned length, bool local) {
     if (!packet) return true;
     memcpy(packet, data, length);
     struct nf_packet pre; memset(&pre, 0, sizeof(pre)); nf_packet4(&pre, NF_INET_PRE_ROUTING, packet, length, in, NULL);
-    bool dhcp = p[9] == IPPROTO_UDP && length >= (p[0] & 15) * 4u + 8 && be16(p + (p[0] & 15) * 4u) == 67;
+    bool dhcp = net_cur == &init_net && p[9] == IPPROTO_UDP && length >= (p[0] & 15) * 4u + 8 && be16(p + (p[0] & 15) * 4u) == 67;
     bool handled = true;
     if (nf_active() && !dhcp && nf_hook(&pre) != NF_ACCEPT) goto done;   /* dropped (rejects were answered) */
     uint32_t dst = be32(packet + 16);

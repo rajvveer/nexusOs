@@ -11,6 +11,7 @@ static void irq_restore(uintptr_t flags) { (void)flags; }
 static bool irqs_enabled(void) { return false; }
 #define NEXUS_NATIVE64 1
 #include "../kernel/tcp.c"
+static struct net test_net; struct net* net_cur = &test_net;   /* net3b: tcp.c keeps its connections in the current network namespace */
 static unsigned allocations,sent,random_calls;
 static bool allocation_failure,entropy_failure;static uint64_t allocation_limit;
 static uint8_t last_packet[1600];static unsigned last_size;
@@ -25,11 +26,8 @@ void vga_print(const char* text) { (void)text; }
 void vga_print_color(const char* text,uint8_t color) { (void)text;(void)color; }
 void net_poll(void) { tcp_timer(); }
 /* A burst is held back until its last frame (e1000.c); here every segment is recorded at once, the calls must be paired. */
-static int tx_holds;
-void native_nic_tx_hold(void) { tx_holds++; }
-void native_nic_tx_release(void) { assert(tx_holds>0);tx_holds--; }
+static int nic_holds;
 bool net_is_busy(void) { return false; }
-static int nic_holds;   /* frames of one burst are handed to the NIC together: every hold is released */
 void native_nic_tx_hold(void) { nic_holds++; }
 void native_nic_tx_release(void) { assert(nic_holds>0);nic_holds--; }
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
@@ -443,6 +441,9 @@ int main(void) {
     listener_children();orphans_never_listen();full_ring_resume();closing_sends_queued();loopback_fairness();reuseport_and_tuples();
     connections_without_socket();half_open_limits();blind_segments();
     assert(!allocations&&!nic_holds);
+    /* a batch over several network namespaces (network.c batch_end_all): one flush each, the card released once */
+    { static struct net other;tcp_batch_begin();assert(nic_holds==1);tcp_batch_flush();net_cur=&other;tcp_batch_flush();net_cur=&test_net;
+      assert(nic_holds==1);native_nic_tx_release();assert(!nic_holds); }
     puts("PASS native TCP: 64 live connections, per-open entropy, retained reset buffers, release/collection, OOM and reset sequence validation");
     puts("PASS native TCP: window scaling both ways, wrapped send/receive rings, out-of-order reassembly, batch/delayed ACKs, window updates, keepalive");
     puts("PASS native TCP: socket listener backlog/grow/fallback/reap/reset, orphans never listen, full-ring resume/retransmit/probe, CLOSING output, fair loopback, SO_REUSEPORT, address pairs");

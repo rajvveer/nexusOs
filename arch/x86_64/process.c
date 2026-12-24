@@ -1,6 +1,7 @@
 /* Preemption and blocking kernel continuations on every CPU, under the big kernel lock (smp.c). */
 #include "native.h"
 #include "rust_core.h"
+#include "netns.h"
 #include "gpu.h"
 #include "swap.h"
 #include "kdebug.h"   /* watchdog, crash log, debug-kernel checks (stab3) */
@@ -56,6 +57,8 @@ struct task {
     struct task *vfork_parent, *vfork_child;
     struct address_space* space;
     struct address_space* exec_space;   /* cont3: the image execve is building (prepare_image); kept active across sleeps */
+    uint32_t net_slot;                  /* net3b: this thread's network namespace (namespaces.c slot; per thread, as Linux) */
+    void* net_ctx;                      /* net3b: the namespace its network code entered (netns.c net_enter), NULL: net_slot's */
     struct descriptor_table* descriptors;
     struct filesystem_state* filesystem;
     struct signal_state* signals;
@@ -153,12 +156,15 @@ int native_yama_scope(void) { return yama_ptrace_scope; }
 #define scheduler_rsp (cpu_self()->scheduler_rsp)
 #define loaded_fs (cpu_self()->loaded_fs)
 #define loaded_gs (cpu_self()->loaded_gs)
-uint64_t task_net_namespace(void) { return current ? current->process->ns_slot[NSOBJ_NET] : 0; }
-bool task_net_shadow(void) { return current && current->process->net_shadow; }
+uint64_t task_net_namespace(void) { return current ? current->net_slot : 0; }   /* net3b: per thread */
+/* The shadow protects the host's stack, the initial namespace: in a namespace of its own a shadow process changes the real thing. */
+bool task_net_shadowed(void) { return current && current->process->net_shadow; }
+bool task_net_shadow(void) { return task_net_shadowed() && net_cur == &init_net; }
 void netlink_shadow_reset(void);
 /* A new shadow (the Android container starting) begins from the host's addresses. */
 void task_set_net_shadow(void) { if (current && !current->process->net_shadow) { current->process->net_shadow = true; netlink_shadow_reset(); } }
-uint32_t* task_nsobj_slot(unsigned kind) { return current ? &current->process->ns_slot[kind] : NULL; }
+uint32_t* task_nsobj_slot(unsigned kind) { return current ? (kind == NSOBJ_NET ? &current->net_slot : &current->process->ns_slot[kind]) : NULL; }
+void** task_net_context(void) { return current ? &current->net_ctx : NULL; }   /* net3b (netns.c) */
 int task_set_children_namespace(struct pid_namespace* space) {   /* setns(CLONE_NEWPID) */
     if (!current || !space) return -22;
     pid_namespace_retain(space); pid_namespace_release(current->children_namespace); current->children_namespace = space; return 0;
@@ -327,7 +333,7 @@ static struct task* find(uint32_t pid) {
 #include "devices_cgroup.h"
 /* pm.c: whether a task sleeps at the disk I/O barrier (blockio.c) - waiting for another task's disk request */
 bool task_at_channel(uint32_t pid, const void* channel) { struct task* t = find(pid); return t && t->state == WAITING && t->channel == channel; }
-int task_nsobj_of(uint32_t tid, unsigned kind) { struct task* t = find(tid); return t ? (int)t->process->ns_slot[kind] : -2; }
+int task_nsobj_of(uint32_t tid, unsigned kind) { struct task* t = find(tid); return t ? (int)(kind == NSOBJ_NET ? t->net_slot : t->process->ns_slot[kind]) : -2; }
 int task_resource_limit(uint32_t pid, uint32_t resource, uint64_t next, uint64_t previous) {
     if (!current) return -3;
     if (resource >= 16) return -22;
@@ -355,6 +361,7 @@ struct pid_namespace* task_children_namespace(uint32_t tid) {
 struct credentials* task_credentials(uint32_t tid) {
     struct task* t = find(tid); return t && t->state != ZOMBIE ? t->credentials : NULL;
 }
+struct signal_state* task_signal_state(uint32_t tid) { struct task* t = find(tid); return t && t->state != ZOMBIE ? t->signals : NULL; }   /* net3b: /proc status */
 uint32_t task_process_id(uint32_t tid) {
     struct task* t = find(tid); return t && t->state != ZOMBIE ? t->process->pid : 0;
 }
@@ -559,6 +566,7 @@ static void release_exit_resources(struct task* t) {
     if (t->signals) { signals_destroy(t->signals); t->signals = NULL; }
     if (t->seccomp_filters) { seccomp_filter_release(t->seccomp_filters); t->seccomp_filters = NULL; }
     t->seccomp_mode = 0;
+    if (t->net_slot) { uint32_t slot = t->net_slot; t->net_slot = 0; nsobj_release(NSOBJ_NET, slot); }   /* net3b (Linux exit_task_namespaces) */
     if (t->space) { space_release(t->space); t->space = NULL; }
     if (t->allocation) { stack_give(t->allocation); t->allocation = 0; }
 }
@@ -579,11 +587,11 @@ static void unlink_task(struct task* t) {
     if (!*link || t->allocation || t == current || t->on_cpu) panic("invalid process reaping");
     *link = t->next; population--; page_free((uint64_t)t);
 }
-extern unsigned ip_loop_count;   /* kernel/ip.c: loopback packets waiting */
+#define LOOPBACK_WAITING (ip_loop_count | netns_backlog_count)   /* loopback, veth packets to deliver (netns.h) */
 void task_yield(void) {
     if (!current) return;
     /* a task that exits or sleeps outside inet.c leaves its loopback packets to the boot CPU */
-    if (ip_loop_count && cpu_self()->index && cpus[0].idle) smp_send_ipi(0, VEC_WAKE);
+    if (LOOPBACK_WAITING && cpu_self()->index && cpus[0].idle) smp_send_ipi(0, VEC_WAKE);
     struct task* t = current;
     LOCKDEP_MIGHT_SLEEP("task_yield");   /* debug kernel: no spinlock (but the own space lock) across a switch */
     uint64_t now = native_clock_ns(), elapsed = now > t->run_started ? now - t->run_started : 0;
@@ -884,7 +892,7 @@ bool task_loopback_deliver(void) {
     struct task* running = current; if (!running || !kernel_lock_held()) return false;
     current = NULL; task_context_reload();
     bool delivered = native_loopback_poll();
-    if (ip_loop_count) native_network_kick();
+    if (LOOPBACK_WAITING) native_network_kick();
     current = running; task_context_reload();
     return delivered;
 }
@@ -1050,7 +1058,7 @@ struct registers* trap64(struct registers* r) {
         r = signal_dispatch(r);
     } else {
         r = native_dispatch(r);
-        if (ip_loop_count && USER_MODE(entry)) task_loopback_deliver();
+        if (LOOPBACK_WAITING && USER_MODE(entry)) task_loopback_deliver();
         if (!USER_MODE(entry)) { if (took) kernel_lock_release(); return r; } /* kernel-mode exception */
     }
 leave:
@@ -1157,10 +1165,12 @@ int64_t task_clone(struct registers* r) {
         child->process->parent = current->process->parent; child->process->forker = current->process->forker; child->process->exit_signal = current->process->exit_signal;
         child->process->parent_exec_id = current->process->parent_exec_id;
     }
+    child->net_slot = current->net_slot; nsobj_retain(NSOBJ_NET, child->net_slot);   /* net3b: the creating thread's */
     if (!thread) for (unsigned kind = 0; kind < 2; kind++) if (flags & (kind == NSOBJ_NET ? 0x40000000ULL : 0x08000000ULL)) {
         /* owned by the child's user namespace: the new one when CLONE_NEWUSER is combined */
         int slot = nsobj_create(kind, credentials_namespace(child->credentials)); if (slot < 0) goto failed;
-        nsobj_release(kind, child->process->ns_slot[kind]); child->process->ns_slot[kind] = (uint32_t)slot;
+        uint32_t* held = kind == NSOBJ_NET ? &child->net_slot : &child->process->ns_slot[kind];
+        nsobj_release(kind, *held); *held = (uint32_t)slot;
     }
     if (flags & 0x100) { child->space = current->space; space_retain(child->space); }
     else { child->space = space_clone(current->space); if (!child->space) goto failed; }
@@ -1244,7 +1254,8 @@ failed:
 int task_unshare(uint64_t flags) {
     if (!flags) return 0;
     if (flags & ~0x7E020200ULL) return -38;   /* +CLONE_NEWNET/NEWIPC, CLONE_NEWCGROUP, CLONE_NEWUTS, CLONE_NEWNS */
-    if (!current || ((flags & 0x78000000) && current->process->threads - current->process->io_workers != 1)) return -22;
+    /* net3b: CLONE_NEWNET moves only the calling thread (Linux; Go runtimes do it from a locked OS thread) */
+    if (!current || ((flags & 0x38000000) && current->process->threads - current->process->io_workers != 1)) return -22;
     if ((flags & 0x06020000) && !(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
     if (flags == 0x02000000ULL) {   /* CLONE_NEWCGROUP: rooted at the caller's cgroup (CAP_SYS_ADMIN in its user namespace, or a new one) */
         int e; struct cgroup_ns* ns = cgroup_ns_new(current->cgroup, &e); if (!ns) return e;
@@ -1291,7 +1302,9 @@ int task_unshare(uint64_t flags) {
     struct credentials* previous = current->credentials; current->credentials = next;
     if (space) { pid_namespace_release(current->children_namespace); current->children_namespace = space; }
     for (unsigned kind = 0; kind < 2; kind++) if (slots[kind] >= 0) {
-        nsobj_release(kind, current->process->ns_slot[kind]); current->process->ns_slot[kind] = (uint32_t)slots[kind];
+        uint32_t* held = kind == NSOBJ_NET ? &current->net_slot : &current->process->ns_slot[kind];   /* net3b: per thread */
+        nsobj_release(kind, *held); *held = (uint32_t)slots[kind];
+        if (kind == NSOBJ_NET) netns_activate(NULL);
     }
     if (filesystem) {
         struct filesystem_state* previous_fs = current->filesystem; current->filesystem = filesystem;
@@ -2049,6 +2062,7 @@ int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     child->children_namespace = current->children_namespace; pid_namespace_retain(child->children_namespace);
     child->identity = pid_allocate(child->children_namespace); if (!child->identity) { error = -11; goto failed; }
     child->pid = child->identity->numbers[0]; child->process = current->process;
+    child->net_slot = current->net_slot; nsobj_retain(NSOBJ_NET, child->net_slot);   /* its sockets are the submitter's namespace's */
     child->space = current->space; space_retain(child->space);
     error = -12;
     child->descriptors = fd_table_clone(current->descriptors, true); if (!child->descriptors) goto failed;
@@ -2458,11 +2472,11 @@ void task_context_reload(void) {
     struct task* t = current;
     if (t) {
         space_activate(t->exec_space ? t->exec_space : t->space); fd_table_activate(t->descriptors); signals_activate(t->signals);
-        credentials_activate(t->credentials); filesystem_activate(t->filesystem);
+        credentials_activate(t->credentials); filesystem_activate(t->filesystem); netns_activate(t->net_ctx);   /* net3b */
         if (activated != t) native_set_executable(t->executable);
     } else {
         space_activate_lazy(); fd_table_activate(NULL); signals_activate(NULL);
-        credentials_activate(NULL); filesystem_activate(NULL);
+        credentials_activate(NULL); filesystem_activate(NULL); netns_activate(NULL);   /* net3b: the initial namespace */
     }
     activated = t;
 }
