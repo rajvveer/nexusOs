@@ -228,9 +228,10 @@ static void futex_unlink(struct task* t) {
 }
 static void timed_link(struct task* t) {
     if (!sched_lock_held()) panic("timer queue change without the scheduler lock");
-    if (t->tw_linked || !t->deadline) return;
-    t->tw_prev = NULL; t->tw_next = timed_waiters; if (timed_waiters) timed_waiters->tw_prev = t; timed_waiters = t; t->tw_linked = true;
+    if (!t->deadline) return;
     if (t->deadline < next_deadline) next_deadline = t->deadline;
+    if (t->tw_linked) return;   /* (a sleep inside a timed one, task_sleep_uninterruptible: the deadline still counts) */
+    t->tw_prev = NULL; t->tw_next = timed_waiters; if (timed_waiters) timed_waiters->tw_prev = t; timed_waiters = t; t->tw_linked = true;
 }
 static void timed_unlink(struct task* t) {
     if (!t->tw_linked) return;
@@ -1969,15 +1970,18 @@ static void kernel_thread_start(void) {
     ((void (*)(void))current->initial.rip)();
     panic("kernel thread returned");
 }
-/* Sleep that signals do not end (Linux TASK_UNINTERRUPTIBLE): disk waits, the block I/O barrier. */
+/* Sleep that signals do not end (Linux TASK_UNINTERRUPTIBLE): disk waits, the block I/O barrier. It also comes inside a timed wait
+ * that is just ending (resumed()): that one gets its own deadline and outcome back, or a poll that was woken would report a timeout. */
 void task_sleep_uninterruptible(void* channel, uint64_t deadline) {
     if (!current) return;
     sched_lock();
+    uint64_t outer = current->deadline; bool expired = current->timed_out;
     current->deadline = deadline; current->timed_out = false; timed_link(current);
     current->channel = channel; current->state = WAITING; rq_remove(current); wait_link(current); current->uninterruptible = true;
     sched_unlock();
     task_yield();
-    sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->deadline = 0; current->uninterruptible = false; sched_unlock();
+    sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->uninterruptible = false;
+    current->deadline = outer; current->timed_out = expired; timed_link(current); sched_unlock();
 }
 /* pending (or NULL) is checked under sched_lock, which task_wake_channel takes after the waker set it: a wake-up between
  * the thread's own check and this sleep is never lost (perf3: kswapd and flush-0 sleep without a timeout). */
