@@ -39,22 +39,27 @@
 struct ifreq_ifru { char name[IFNAMSIZ]; union { int16_t flags; uint8_t pad[24]; } u; };
 
 struct tun_frame { struct tun_frame* next; unsigned length; uint16_t protocol; uint8_t data[]; };
+struct tun_file;
 struct tun_device {
     struct netdev* dev;
     bool tap, no_pi, persist, vnet_hdr;
     uint32_t owner, group;              /* ~0: unset */
     unsigned attached;                  /* open file descriptors bound to it */
     struct tun_frame* head, *tail; unsigned queued; uint64_t dropped;
-    void* reader;                       /* wait channel (the bound file) */
+    struct tun_file* files;             /* the descriptors attached to it (IFF_MULTI_QUEUE: several, one queue); readers wait on the device */
     unsigned sndbuf;
 };
-struct tun_file { struct tun_device* tun; };
+struct tun_file { struct tun_device* tun; struct tun_file* next; };   /* its address is the descriptor's event source, attached or not */
 static struct tun_device* devices[16];
 
 static struct tun_device* tun_of(struct netdev* dev) { return dev ? dev->priv : NULL; }
 static void tun_free_queue(struct tun_device* t) {
     while (t->head) { struct tun_frame* f = t->head; t->head = f->next; net_free(f, sizeof(*f) + f->length); }
     t->tail = NULL; t->queued = 0;
+}
+static void tell(struct tun_device* t, uint32_t events) {   /* readers and the pollers of every attached descriptor */
+    task_wake_channel(t);
+    for (struct tun_file* tf = t->files; tf; tf = tf->next) event_source_changed(tf, events);
 }
 static void forget(struct tun_device* t) {
     for (unsigned i = 0; i < 16; i++) if (devices[i] == t) devices[i] = NULL;
@@ -72,12 +77,12 @@ static int tun_xmit(struct netdev* dev, const void* data, unsigned length) {
     memcpy(f->data, data, length);
     if (t->tail) t->tail->next = f; else t->head = f;
     t->tail = f; t->queued++;
-    if (t->reader) { task_wake_channel(t->reader); event_source_changed(t->reader, 1); }
+    tell(t, 1);
     return 0;
 }
 static void tun_destroy(struct netdev* dev) {
     struct tun_device* t = tun_of(dev); dev->priv = NULL;
-    if (t) { t->dev = NULL; if (t->reader) { task_wake_channel(t->reader); event_source_changed(t->reader, 1 | 8); } if (!t->attached) forget(t); }   /* readers see EBADFD */
+    if (t) { t->dev = NULL; tell(t, 1 | 8); if (!t->attached) forget(t); }   /* readers see EBADFD */
 }
 static const struct netdev_ops tun_ops = {tun_xmit, NULL, tun_destroy, NULL};
 static int dummy_xmit(struct netdev* dev, const void* data, unsigned length) { (void)data; dev->stats.tx_packets++; dev->stats.tx_bytes += length; return 0; }
@@ -135,7 +140,7 @@ static const struct object_operations tun_file_ops = {tun_io, tun_ioctl, tun_rea
 bool tun_descriptor(struct open_file* description) { return fd_object(description, &tun_file_ops) != NULL; }
 int tun_open(uint64_t flags) {
     struct tun_file* tf = net_alloc(sizeof(*tf)); if (!tf) return -12;
-    tf->tun = NULL;
+    tf->tun = NULL; tf->next = NULL;
     int fd = fd_create_object(&tun_file_ops, tf, (flags & 0x800) | (flags & 0x80000) | 2, "/dev/net/tun");
     if (fd < 0) net_free(tf, sizeof(*tf));
     return fd;
@@ -166,7 +171,7 @@ static int set_iff(struct tun_file* tf, uint64_t argument) {
         if (!t) return -12;
     }
     t->no_pi = (want & IFF_NO_PI) != 0; t->vnet_hdr = (want & IFF_VNET_HDR) != 0;
-    t->attached++; tf->tun = t; t->reader = tf;
+    t->attached++; tf->tun = t; tf->next = t->files; t->files = tf; event_source_changed(tf, 4);
     /* report the resulting flags and name back */
     memset(&req, 0, sizeof(req)); strncpy(req.name, t->dev->name, IFNAMSIZ);
     req.u.flags = (int16_t)((tap ? IFF_TAP : IFF_TUN) | (t->no_pi ? IFF_NO_PI : 0) | (t->persist ? IFF_PERSIST : 0));
@@ -205,7 +210,7 @@ static int64_t tun_read(struct tun_device* t, const struct iovec64* vectors, uns
     while (!t->head) {
         if (!t->dev) return -77;                                /* the interface was deleted under us */
         if ((flags & 0x40) || (dflags & 0x800)) return -11;
-        int error = task_wait_channel(t->reader); if (error) return error;
+        int error = task_wait_channel(t); if (error) return error;
     }
     struct tun_frame* f = t->head;
     unsigned header = t->no_pi ? 0 : 4; uint8_t pi[4] = {0, 0, (uint8_t)(f->protocol >> 8), (uint8_t)f->protocol};
@@ -244,13 +249,15 @@ static uint32_t tun_ready(void* object) {
     if (!tf->tun->dev) return 1u | 8u;                         /* gone: readable (EBADFD) and error */
     return (tf->tun->head ? 1u : 0) | 4u;                      /* always writable */
 }
-static void* tun_source(void* object) { struct tun_file* tf = object; return tf->tun ? tf->tun->reader : object; }
+static void* tun_source(void* object) { return object; }
 static void tun_release(void* object) {
     struct tun_file* tf = object; struct tun_device* t = tf->tun;
     if (t) {
+        struct tun_file** link = &t->files; while (*link != tf) link = &(*link)->next;
+        *link = tf->next;
         if (t->attached) t->attached--;
         if (!t->attached) {
-            t->reader = NULL; tun_free_queue(t);
+            tun_free_queue(t);
             struct netdev* dev = t->dev;
             if (!dev) forget(t);                                   /* the interface is already gone (even a persistent one) */
             else if (!t->persist) netdev_unregister(dev);           /* (tun_destroy frees t) */

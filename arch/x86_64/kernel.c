@@ -1270,6 +1270,7 @@ static struct open_file* file_get(uint64_t fd) {
     struct open_file* f = descriptor_get(fd); return f && f->description ? f->description : f;
 }
 struct open_file* fd_lookup(uint64_t fd) { return file_get(fd); }
+struct open_file* fd_peek(uint64_t fd) { return file_get(fd); }
 struct open_file* fd_lookup_table(struct descriptor_table* table, uint64_t fd) {
     if (!table) return NULL;
     struct open_file* f = descriptor_in(table, fd); return f && f->description ? f->description : f;

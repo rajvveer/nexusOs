@@ -857,6 +857,7 @@ void fd_table_release(struct descriptor_table* table);
 void fd_close_exec(void);
 struct unix_socket;
 struct open_file* fd_lookup(uint64_t fd);
+struct open_file* fd_peek(uint64_t fd);   /* the same without keeping it: loops over many descriptors that do not hold the pointer over a sleep */
 void fd_reference(struct open_file* description);
 void fd_release(struct open_file* description);
 void fd_pin(struct open_file* description);
@@ -1150,6 +1151,11 @@ void kabi_pdeath_forget(uint32_t tid);
 struct poll_hook { struct poll_hook *s_next, *s_prev; void* source; void* channel; unsigned s_bucket; bool linked; uint32_t fired; void (*notify)(struct poll_hook* hook); };
 void event_hook_add(struct poll_hook* hook, void* source, void* channel);   /* event.c: wake `channel` (and count) on changes */
 void event_hook_remove(struct poll_hook* hook);
+/* event.c: what a (kernel, real) uid holds of kernel objects no resource limit covers: epoll watches (count), io_uring memory (bytes) */
+enum { USER_WATCHES, USER_RINGS, USER_KINDS };
+bool object_charge(uint32_t uid, unsigned kind, uint64_t amount, uint64_t limit);   /* false: over the limit, nothing charged */
+void object_uncharge(uint32_t uid, unsigned kind, uint64_t amount);
+bool signalfd_descriptor(struct open_file* description);                    /* signalfd.c */
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
