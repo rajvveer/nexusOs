@@ -19,6 +19,7 @@ HOST = {   # name: (seconds allowed, command)
     'ahci': (300, ['test_ahci_sim.py']), 'nvme': (300, ['test_nvme_sim.py']), 'ethernet': (300, ['test_nic_sim.py']),
     'sound': (300, ['test_hda_codec.py']), 'ide-fat': (300, ['test_ata_wait.py']), 'cache': (300, ['test_cache_writeback.py']),
     'cpufreq': (300, ['test_cpufreq_host.py']), 'acpi-ec': (300, ['test_acpi_ec_host.py']), 'wifi-firmware': (300, ['test_mt7922fw.py']),
+    'downloads': (300, ['test_downloads_host.py']),
 }
 BOOT = {
     'kernel': (900, ['test_x64.py', '{work}']),
