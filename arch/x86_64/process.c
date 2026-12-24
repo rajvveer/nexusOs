@@ -124,6 +124,7 @@ struct task {
     struct cgroup_ns* cgns;                     /* cgroup namespace (NULL: the initial one) */
     struct uts_ns* uts;                         /* UTS namespace (uts.c; NULL: the initial one) */
     bool cg_parked;                             /* parked by the freezer at the return to user mode */
+    struct open_file* fixed_files[2];           /* iouring.c: the files of the request it runs (IOURING_FIXED_FD) */
 };
 static void ptrace_resume(struct task* t, int signal);
 static bool init_ignores(struct process* p, struct signal_state* state, uint64_t number);
@@ -1497,6 +1498,7 @@ static bool init_ignores(struct process* p, struct signal_state* state, uint64_t
     if (number != 9 && number != 19 && signals_masked(state, (unsigned)number)) return false;   /* blocked: never ignored (sig_ignored) */
     return space == pid_namespace_root() || !((number == 9 || number == 19) && space != task_pid_namespace());
 }
+bool task_init_ignores(uint64_t number) { return current && init_ignores(current->process, current->signals, number); }
 static int custom_enqueue(struct signal_state* state, bool group) {
     int result = signals_enqueue_info(state, custom_info, group, NULL); return result == 1 ? 0 : result;
 }
@@ -1899,6 +1901,7 @@ bool task_in_user_access(void) { return current && current->user_access; }
 bool task_set_user_access(bool on) { bool was = task_in_user_access(); if (current) current->user_access = on; return was; }
 uint64_t task_starved(void) { return current ? current->starved : 0; }
 struct call_files* task_call_files(void) { return current ? &current->call_files : NULL; }
+struct open_file** task_fixed_files(void) { return current ? current->fixed_files : NULL; }
 void task_set_starved(uint64_t page) { if (current) current->starved = page; }
 uint64_t task_yields(void) { return current ? current->voluntary + current->involuntary : 0; } /* changes when the task slept */
 /* Kernel threads (reclaim.c kswapd): scheduled like tasks but never in `tasks` (no PID, signals, reaping or /proc).

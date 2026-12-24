@@ -918,6 +918,7 @@ bool signals_share_pending(struct signal_state* state, struct signal_state* sour
 void signals_disable_altstack(struct signal_state* state);
 bool signals_masked(struct signal_state* state, unsigned number);
 bool signals_has_handler(struct signal_state* state, unsigned number);
+bool task_init_ignores(uint64_t number);                                     /* process.c: the calling thread is an init without a handler for it */
 void signals_activate(struct signal_state* state);
 void signals_destroy(struct signal_state* state);
 void signals_selftest(void);
@@ -1230,6 +1231,8 @@ uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* ke
 int kernel_open_path(char* path, uint64_t flags, uint64_t mode, uint64_t yields);   /* kernel.c: open(2) of a resolved absolute path; `yields`: task_yields() before it was resolved */
 int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
 int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
+struct open_file** task_fixed_files(void);                                  /* process.c: of the calling thread */
+int64_t inner_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);   /* a system call for a request (iouring.c, aio.c) */
 struct open_file* iouring_fixed_file(uint64_t fd);
 struct memory_file* iouring_mapping(struct open_file* description, uint64_t* offset, uint64_t length);
 bool iouring_descriptor(struct open_file* description);
