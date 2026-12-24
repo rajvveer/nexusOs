@@ -368,7 +368,12 @@ static int64_t select_call(struct registers* r) {
 }
 int64_t event_call(struct registers* r) {
     if (r->rax == 23 || r->rax == 270) return select_call(r);
-    if (r->rax == 7) return poll_files(r->rdi, r->rsi, deadline_ms((int32_t)r->rdx), (int32_t)r->rdx == 0);
+    if (r->rax == 7) {
+        uint64_t deadline = deadline_ms((int32_t)r->rdx); task_restart_deadline(&deadline);
+        int result = poll_files(r->rdi, r->rsi, deadline, (int32_t)r->rdx == 0);
+        if (result == -4 && deadline) task_restart_note(deadline);
+        return result;
+    }
     if (r->rax == 271) {
         uint64_t deadline = 0; bool immediate = false;
         if (r->rdx) {

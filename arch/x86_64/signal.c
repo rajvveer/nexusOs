@@ -311,7 +311,10 @@ static struct queued_signal** next_signal(bool actionable) {
     }
     return chosen;
 }
-bool signals_interrupt_pending(void) { return next_signal(true) != NULL; }
+/* PTRACE_INTERRUPT ends a sleep like a signal does: the call unwinds, the thread stops on its way to user mode and the
+ * call runs again, as after a stop signal without a handler. */
+static bool trap_pending(void) { return __builtin_expect(ptrace_active, 0) && task_trap_pending(); }
+bool signals_interrupt_pending(void) { return next_signal(true) != NULL || trap_pending(); }
 /* Linux fatal_signal_pending (after complete_signal's SIGKILL promotion): SIGKILL, or an unblocked signal whose
  * default action ends the process. Ends only killable waits (seccomp WAIT_KILLABLE_RECV). */
 bool signals_fatal_pending(void) {
@@ -334,7 +337,7 @@ bool signals_maybe_pending(struct signal_state* state) {
 /* ERESTARTNOHAND: the next signal only stops the process, so pause/sigsuspend resume afterwards. */
 bool signals_stop_pending(void) {
     struct queued_signal** chosen = next_signal(true);
-    if (!chosen) return false;
+    if (!chosen) return trap_pending();
     unsigned number = (*chosen)->info.number; return number >= 19 && number <= 22 && !actions[number].handler;
 }
 /* Job control: drop queued signals in `mask` (thread and process queues). */
@@ -367,7 +370,7 @@ bool signals_reap_children(struct signal_state* state) {
 }
 bool signals_should_restart(void) {
     struct queued_signal** chosen = next_signal(true);
-    if (!chosen) return false;
+    if (!chosen) return trap_pending();
     unsigned number = (*chosen)->info.number; struct action action = actions[number];
     /* A default-action stop runs no handler: the call resumes after SIGCONT (Linux ERESTARTSYS). */
     return action.handler > 1 ? (action.flags & 0x10000000) != 0 : number >= 19 && number <= 22;
@@ -437,7 +440,12 @@ static struct registers* deliver(struct registers* r, const struct info64* info)
     r->rax = 0; r->flags &= ~((1ULL << 8) | (1ULL << 10) | (1ULL << 18));
     return r;
 }
-struct registers* signal_dispatch(struct registers* r) {
+struct registers* signal_dispatch(struct registers* r) { return signal_dispatch_restart(r, 0); }
+/* `again` (native_syscall_finish): r runs an interrupted call again, because a stop or a handler with SA_RESTART was the
+ * only thing pending. When another handler runs first - its signal came during the stop, or from the tracer - it ends
+ * the call with EINTR after all, as Linux decides at this point: 2 (poll, nanosleep, pause) always, 1 without SA_RESTART. */
+struct registers* signal_dispatch_restart(struct registers* r, unsigned again) {
+    uint64_t call = r->rax, rip = r->rip;
     for (;;) {
         task_stop_point();
         if (__builtin_expect(ptrace_active, 0) && task_ptrace_jobctl(r)) continue;   /* app3b: ptrace traps and group-stop reports */
@@ -463,6 +471,7 @@ struct registers* signal_dispatch(struct registers* r) {
         }
         if (actions[number].handler == 1 || (!actions[number].handler && default_ignore(number))) continue;
         if (number >= 19 && number <= 22 && !actions[number].handler) { task_stop(number); continue; }
+        if (again && r->rax == call && r->rip == rip && (again == 2 || !(actions[number].flags & 0x10000000))) { r->rax = (uint64_t)-4; r->rip += 2; task_restart_arm(~0ULL); }
         return deliver(r, &info);
     }
 }

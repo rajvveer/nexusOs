@@ -1,4 +1,4 @@
-"""Application compatibility sweep on an installed Debian 13 ext4 root (app3b, wave 3b).
+"""Application compatibility sweep on an installed Debian 13 ext4 root (app3b).
 
     python -I tests/test_x64_appsweep.py WORK --base INSTALLED.qcow2 [--batches desktop,graphics,media,dev,formats,steam|all]
            [--quick] [--apps a,b] [--apt-cache DIR] [--artifacts DIR] [--offline] [--update-lock]
@@ -18,11 +18,11 @@ Results: WORK/<batch>/result.json, WORK/matrix.json + WORK/matrix.md (every batc
 
 Reproducible: the apt proxy keeps every index and package it served in --apt-cache (default
 D:\\nexustest\\wave3b\\ws_app3b_apt) and never refreshes a cached index, so a rerun resolves the same versions offline
-(--offline: no network at all; a missing package is 404). The pinned versions of the last --update-lock run are in
+(--offline: no network at all, a missing package is 404, and the caches are only read). The pinned versions of the last --update-lock run are in
 tests/appsweep-lock.json ("packages"); a rerun reports every version that differs. Python wheels and npm tarballs are
 served by this script as a PEP 503 index (/pypi/simple) and an npm registry (/npm); git clones over HTTPS from this
-script's TLS server (a throwaway CA is added in the guest).
-pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py (one batch per lock is fair to the other agents)."""
+script's TLS server (a throwaway CA is added in the guest). It needs the Python packages cryptography and Pillow, a
+finished `build.py build` + `aurora.py build`, and about 4 GB free in WORK while a batch runs."""
 from pathlib import Path
 import argparse, array, base64, datetime, hashlib, http.server, json, math, re, shutil, ssl, struct, subprocess, sys
 import threading, time, urllib.error, urllib.parse, urllib.request, wave, zlib
@@ -34,7 +34,7 @@ import pkg_vm  # noqa: E402
 LOCK = ROOT / 'tests' / 'appsweep-lock.json'
 GUEST = ROOT / 'tests' / 'appsweep_guest.sh'
 COMMON = ['xwayland', 'unzip', 'fonts-dejavu-core', 'libgl1-mesa-dri', 'qtwayland5', 'qt6-wayland']   # every batch: Aurora's X display, zip checks, a font, Mesa, Qt's Wayland plugins (Recommends of the Qt apps)
-SHARED_APT = [Path(r'D:\nexustest\pkgs\pkg-cache\apt-proxy')]   # read only: other agents' proxy caches (never written)
+SHARED_APT = [Path(r'D:\nexustest\pkgs\pkg-cache\apt-proxy')]   # the package tests' proxy cache, only read
 
 
 def app(batch, cat, label, pkgs, settle=4, keys=None, outputs=None, artifacts=(), audio=False, source='Debian 13'):
@@ -364,6 +364,7 @@ class Server(http.server.ThreadingHTTPServer):
                             if e.code != 404: return self.reply(502)
                         except OSError: return self.reply(502)
                 if body is None: server.apt['missing'].append(path); return self.reply(404)
+                if args.offline: return self.reply(200, body)
                 mine.parent.mkdir(parents=True, exist_ok=True)
                 part = mine.with_name('%s.part.%d' % (mine.name, threading.get_ident())); part.write_bytes(body)
                 try: part.replace(mine)
@@ -452,18 +453,6 @@ def faults_by_image(log):
     return out
 
 
-def wait_quiet():
-    """No new VM while the host is held quiet (D:\\nexustest\\wave3\\QUIET_HOST.txt, unless its owner line names app3b):
-    the lead's perf measurements and the user's games."""
-    flag = Path(r'D:\nexustest\wave3\QUIET_HOST.txt'); said = False
-    while flag.exists():
-        try: owner = flag.read_text(errors='replace').splitlines()[0].strip()
-        except (OSError, IndexError): owner = ''
-        if owner == 'owner=app3b': return
-        if not said: print('waiting: %s exists (%s)' % (flag, owner), flush=True); said = True
-        time.sleep(30)
-
-
 # ---------- one batch ----------------------------------------------------------------------------------------------------
 def run_batch(batch):
     names = [a for a in BATCHES[batch] if not only or a in only]
@@ -517,7 +506,7 @@ def run_batch(batch):
     try:
         print('[%s] stage overlay: %d blocks' % (batch, pkg_vm.edit_overlay(args.base.resolve(), bdir / 'stage.qcow2', pkg_vm.refresh_services, nbd_port=args.hook_port + 1)), flush=True)
         # ---- boot 1: install
-        wait_quiet(); server.hook = hook('install'); t0 = time.time()
+        server.hook = hook('install'); t0 = time.time()
         vm = pkg_vm.Vm(bdir, bdir / 'stage.qcow2', args.qmp_port, tag='install', accel=args.accel, smp=args.smp, memory=args.memory, hook_port=args.hook_port)
         vm.wait(r'SWEEP-INSTALL DONE', 0, 6600, fail=r'KERNEL_FAULT')
         vm.exited(300); install_log = vm.text(); vm.close(keep_overlay=True); vm = None
@@ -531,7 +520,7 @@ def run_batch(batch):
             if len(p) >= 2: versions[p[0]] = p[1]
         (bdir / 'dpkg.txt').write_bytes(server.uploads.get('dpkg.txt', b''))
         # ---- boot 2: the applications in the Aurora session
-        wait_quiet(); server.hook = hook('run'); t0 = time.time(); audio.unlink(missing_ok=True)
+        server.hook = hook('run'); t0 = time.time(); audio.unlink(missing_ok=True)
         vm = pkg_vm.Vm(bdir, bdir / 'stage.qcow2', args.qmp_port, tag='run', accel=args.accel, smp=args.smp, memory=args.memory, hook_port=args.hook_port,
                        fresh_overlay=False, extra=['-audiodev', 'wav,id=snd0,path=' + str(audio), '-device', 'intel-hda', '-device', 'hda-duplex,audiodev=snd0'])
         seen = 0; done = False; audio_marks = {}; shots_taken = {}
