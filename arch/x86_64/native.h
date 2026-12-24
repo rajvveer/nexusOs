@@ -1172,6 +1172,11 @@ void kabi_pdeath_forget(uint32_t tid);
 struct poll_hook { struct poll_hook *s_next, *s_prev; void* source; void* channel; unsigned s_bucket; bool linked; uint32_t fired; void (*notify)(struct poll_hook* hook); };
 void event_hook_add(struct poll_hook* hook, void* source, void* channel);   /* event.c: wake `channel` (and count) on changes */
 void event_hook_remove(struct poll_hook* hook);
+/* event.c: what a (kernel, real) uid holds of kernel objects no resource limit covers: epoll watches (count), io_uring memory (bytes) */
+enum { USER_WATCHES, USER_RINGS, USER_KINDS };
+bool object_charge(uint32_t uid, unsigned kind, uint64_t amount, uint64_t limit);   /* false: over the limit, nothing charged */
+void object_uncharge(uint32_t uid, unsigned kind, uint64_t amount);
+bool signalfd_descriptor(struct open_file* description);                    /* signalfd.c */
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
