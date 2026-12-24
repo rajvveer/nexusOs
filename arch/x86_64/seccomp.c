@@ -559,6 +559,17 @@ int seccomp_actions_logged_write(const char* text) {   /* space-separated names;
     }
     actions_logged = value; return 0;
 }
+/* lock3b (nobkl.c): the running task's filter verdict without the big lock - true only for SECCOMP_RET_ALLOW; every other
+ * action (and strict mode) takes the locked path, where seccomp_enforce evaluates the same filters again (they are pure).
+ * The chain cannot be freed meanwhile: only the task itself replaces its own head, and a sibling's TSYNC keeps the old head
+ * reachable from the new filter's prev (task_seccomp_tsync); the instructions of an installed filter never change. */
+bool seccomp_allows_unlocked(const struct registers* r) {
+    uint8_t mode = task_seccomp_mode();
+    if (mode != SECCOMP_MODE_FILTER) return mode == SECCOMP_MODE_DISABLED;
+    struct seccomp_data data; fill_data(&data, r, AUDIT_ARCH_X86_64);
+    struct seccomp_filter* match = NULL;
+    return (run_filters(task_seccomp_head(), &data, &match) & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ALLOW;
+}
 /* Returns true when the syscall must NOT be dispatched; *out is the frame to return (NULL kills the thread).
  * Returns false to let native_dispatch run the syscall (SECCOMP_RET_ALLOW/LOG, or USER_NOTIF CONTINUE). */
 bool seccomp_enforce(struct registers* r, struct registers** out) {
@@ -571,6 +582,8 @@ bool seccomp_enforce(struct registers* r, struct registers** out) {
         *out = NULL; return true;
     }
     if (mode != SECCOMP_MODE_FILTER) return false;
+    bool rechecked = false;   /* app3b: after a PTRACE_EVENT_SECCOMP the (maybe changed) call is filtered again (Linux) */
+recheck:;
     struct seccomp_data data; fill_data(&data, r, arch);
     struct seccomp_filter* head = task_seccomp_head();
     struct seccomp_filter* match = NULL;
@@ -584,10 +597,15 @@ bool seccomp_enforce(struct registers* r, struct registers** out) {
         uint32_t e = info > 4095 ? 4095 : info;   /* clamped, like Linux */
         r->rax = (uint64_t)(int64_t)(-(int32_t)e); *out = native_syscall_finish(r, call); return true;
     }
-    case SECCOMP_RET_TRACE:
-        /* PTRACE_EVENT_SECCOMP needs a tracer that set PTRACE_O_TRACESECCOMP; the ptrace subset here has no
-         * syscall/event stops, so this is the Linux no-tracer path exactly: the syscall fails with ENOSYS. */
+    case SECCOMP_RET_TRACE: {
+        /* app3b: PTRACE_EVENT_SECCOMP for a tracer with PTRACE_O_TRACESECCOMP (ptrace.c): the call then runs as the tracer
+         * left it (orig_rax -1 skips it, rax is the result); without such a tracer it fails with ENOSYS (Linux). */
+        if (rechecked) return false;   /* Linux recheck_after_trace: TRACE again means allow */
+        int traced = task_ptrace_seccomp(r, info);
+        if (traced == 1) { rechecked = true; goto recheck; }
+        if (traced == 2) { *out = native_syscall_finish(r, call); return true; }
         r->rax = (uint64_t)(int64_t)-38; *out = native_syscall_finish(r, call); return true;
+    }
     case SECCOMP_RET_USER_NOTIF: {
         if (!match || !match->has_listener || match->listener_closed) { r->rax = (uint64_t)(int64_t)-38; *out = native_syscall_finish(r, call); return true; }
         struct notification* n = (void*)page_alloc();
@@ -614,7 +632,7 @@ bool seccomp_enforce(struct registers* r, struct registers** out) {
         bool replied = n->state == NOTIF_REPLIED;
         page_free((uint64_t)n); event_source_changed(match, 0);
         if (interrupted && !replied) {
-            if (!task_exiting() && signals_should_restart()) { r->rax = call; r->rip -= 2; *out = signal_dispatch(r); return true; }   /* ERESTARTSYS */
+            if (!task_exiting() && signals_should_restart()) { r->rax = call; r->rip -= 2; *out = signal_dispatch_restart(r, 1); return true; }   /* ERESTARTSYS */
             r->rax = (uint64_t)(int64_t)-4; *out = native_syscall_finish(r, call); return true;
         }
         if (!replied) { r->rax = (uint64_t)(int64_t)-38; *out = native_syscall_finish(r, call); return true; }   /* listener gone */

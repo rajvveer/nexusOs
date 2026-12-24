@@ -692,7 +692,7 @@ static bool rl_allow(const char* unit, const char* ident, long pid) {
     if (!rl_burst || !rl_interval || rl_interval == INFINITE_MS) return true;
     if (unit && !strcmp(unit, "nexusd")) return true;
     char key[96];
-    if (unit && *unit && strcmp(unit, "-")) copy_str(key, sizeof(key), unit);
+    if (unit && *unit && strcmp(unit, "-")) snprintf(key, sizeof(key), "%s", unit);   /* unit names can be longer */
     else snprintf(key, sizeof(key), "%s[%ld]", ident && *ident ? ident : "-", pid);
     unsigned h = 5381; for (const char* p = key; *p; p++) h = h * 33 + (unsigned char)*p;
     unsigned slot = RL_SOURCES, oldest = 0; uint64_t t = now_ms();

@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "aurora_auth.h"
+#include "privileged.h"
 
 /* ---- SHA-512 ---- */
 struct sha512 { uint64_t h[8], bytes; uint8_t block[128]; unsigned used; };
@@ -230,9 +231,8 @@ static int helper_verify(const char* user, const char* password) {   /* AURORA_A
     }
     close(in[0]);
     size_t length = strlen(password); ssize_t wrote = write(in[1], password, length); (void)!write(in[1], "\n", 1); close(in[1]);
-    int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (wrote != (ssize_t)length || !WIFEXITED(status)) return AURORA_AUTH_UNAVAILABLE;
-    return WEXITSTATUS(status);
+    int code = child_status(pid);   /* 0 is "right password": only what the helper itself answered counts */
+    return wrote != (ssize_t)length || code < 0 || code > AURORA_AUTH_THROTTLED ? AURORA_AUTH_UNAVAILABLE : code;
 }
 /* Always through the helper, even when this process could read /etc/shadow itself: for privileged callers (pkexec,
  * nexus-polkitd) so they get the helper's five-tries lockout and 2 s delay. UNAVAILABLE (= refuse) without it. */
@@ -255,9 +255,8 @@ static int chkpwd_verify(const char* user, const char* password) {
     }
     close(in[0]);
     size_t length = strlen(password) + 1; ssize_t wrote = write(in[1], password, length); close(in[1]);   /* with its NUL */
-    int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (wrote != (ssize_t)length || !WIFEXITED(status)) return AURORA_AUTH_UNAVAILABLE;
-    return WEXITSTATUS(status) == 0 ? AURORA_AUTH_OK : WEXITSTATUS(status) == 7 ? AURORA_AUTH_WRONG : AURORA_AUTH_UNAVAILABLE;
+    int code = child_status(pid);
+    return wrote != (ssize_t)length ? AURORA_AUTH_UNAVAILABLE : code == 0 ? AURORA_AUTH_OK : code == 7 ? AURORA_AUTH_WRONG : AURORA_AUTH_UNAVAILABLE;
 }
 /* In this process when /etc/shadow is readable (FAT roots, the set-user-ID helper itself); else the helper nexus-auth
  * (set-user-ID root: any account, failure tally); else, or when neither can compute the stored hash, unix_chkpwd. */
@@ -266,7 +265,7 @@ int aurora_auth_verify(const char* user, const char* password) {
     struct aurora_user u; if (!aurora_user_find(user, &u) && strcmp(user, "nexus")) return AURORA_AUTH_UNKNOWN_USER;
     if (aurora_shadow_hash(user, hash, sizeof(hash))) { result = aurora_check_hash(password, hash); memset(hash, 0, sizeof(hash)); }
     else result = helper_verify(user, password);   /* /etc/shadow is not ours to read */
-    if (result == AURORA_AUTH_UNAVAILABLE) result = chkpwd_verify(user, password);
+    if (result == AURORA_AUTH_UNAVAILABLE && !aurora_auth_in_helper) result = chkpwd_verify(user, password);   /* (it asks for the caller's own password: nexus-auth has no caller's ID any more) */
     return result;
 }
 const char* aurora_auth_message(int code) {

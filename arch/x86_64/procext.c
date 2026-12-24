@@ -41,6 +41,7 @@ static const char* const globals[] = {
     "pressure/", "pressure/memory", "pressure/cpu", "pressure/io",   /* PSI: no stall accounting (all zero); triggers are accepted and never fire (Android lmkd) */
     "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/kernel/tainted", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
     "sys/fs/pipe-max-size", "sys/fs/pipe-user-pages-soft", "sys/fs/pipe-user-pages-hard", "sys/fs/lease-break-time", "sys/fs/leases-enable",
+    "sys/fs/protected_hardlinks", "sys/fs/protected_symlinks",
     "sys/kernel/version", "sys/kernel/printk", "sys/kernel/core_pattern", "sys/kernel/core_uses_pid", "sys/kernel/keys/",
     "sys/kernel/keys/root_maxkeys", "sys/kernel/keys/root_maxbytes", "sys/kernel/keys/maxkeys", "sys/kernel/keys/maxbytes",
     "sys/kernel/keys/gc_delay", "sys/kernel/msg_next_id", "sys/kernel/sem_next_id", "sys/kernel/shm_next_id",   /* kabi3.c, sysvipc.c */
@@ -63,9 +64,9 @@ unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
 #define GLOBALS (sizeof(globals) / sizeof(globals[0]))
 static const char* const process_files[] = {"status", "stat", "statm", "cmdline", "comm", "environ", "maps", "mounts", "mountinfo", "oom_score_adj", "mem",
-                                            "smaps", "smaps_rollup", "oom_score", "kstack", "cgroup", "syscall"};
+                                            "smaps", "smaps_rollup", "oom_score", "kstack", "cgroup", "syscall", "auxv"};
 #define TASK_FILES (sizeof(process_files) / sizeof(process_files[0]))
-enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, KSTACK, CGROUP, SYSCALL };
+enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, KSTACK, CGROUP, SYSCALL, AUXV };
 
 static unsigned entry_length(const char* entry) { unsigned n = strlen(entry); return n && entry[n - 1] == '/' ? n - 1 : n; }
 int procext_global(const char* path) {
@@ -127,13 +128,13 @@ uint32_t procext_mode(bool task, unsigned index) {
         if (!strncmp(n, "sys/kernel/random/", 18) && n[18]) return random_sysctl_mode(n + 18);
         if (!strcmp(n, "sysrq-trigger")) return 0100200;
     }
-    return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : 0100444;
+    return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : task && index == AUXV ? 0100400 : 0100444;
 }
 /* /proc/sys/vm writes (proc.c checked the mode for the opener): the value from the start of the buffer. */
 int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
     if (index < GLOBALS && !strncmp(globals[index], "sys/kernel/random/", 18) && globals[index][18])   /* random.c (accepted, ignored) */
         return random_sysctl_write(globals[index] + 18, address, count);
-    if (index < GLOBALS && sysvipc_proc_mode(globals[index]) == 0100644) {   /* sysvipc.c sysctls */
+    if (index < GLOBALS && (sysvipc_proc_mode(globals[index]) & 0200)) {   /* sysvipc.c sysctls */
         char text[96]; if (!count) return 0; if (count >= sizeof(text)) return -22;
         if (!accessible(address, count, false)) return -14;
         copy_from_user(text, (const void*)address, count); text[count] = 0;
@@ -380,9 +381,9 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
     switch (index) {
     case STATUS:
         text(out, "Name:\t"); text(out, info.name); text(out, "\nState:\t"); emit(out, &info.state, 1);
-        text(out, info.state == 'R' ? " (running)" : info.state == 'T' ? " (stopped)" : info.state == 'D' ? " (disk sleep)" : info.state == 'Z' ? " (zombie)" : " (sleeping)");
+        text(out, info.state == 'R' ? " (running)" : info.state == 'T' ? " (stopped)" : info.state == 't' ? " (tracing stop)" : info.state == 'D' ? " (disk sleep)" : info.state == 'Z' ? " (zombie)" : " (sleeping)");
         text(out, "\nTgid:\t"); decimal(out, pid); text(out, "\nNgid:\t0\nPid:\t"); decimal(out, thread ? id : pid);
-        text(out, "\nPPid:\t"); decimal(out, ppid); text(out, "\nTracerPid:\t0\nUid:");
+        text(out, "\nPPid:\t"); decimal(out, ppid); text(out, "\nTracerPid:\t"); decimal(out, info.tracer ? task_visible_pid(info.tracer) : 0); text(out, "\nUid:");   /* app3b */
         for (unsigned k = 0; k < 4; k++) { text(out, "\t"); decimal(out, info.uid[k]); }
         text(out, "\nGid:"); for (unsigned k = 0; k < 4; k++) { text(out, "\t"); decimal(out, info.gid[k]); }
         text(out, "\nFDSize:\t64\nGroups:\t\nNStgid:\t"); decimal(out, pid); text(out, "\nNSpid:\t"); decimal(out, thread ? id : pid);
@@ -471,7 +472,7 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
 }
 /* mem, environ and maps read the address space bound at open (proc.c image files: ptrace access was checked for the
  * opener then, and the file ends with that image, as Linux binds the mm in __mem_open/proc_maps_open). */
-bool procext_image_file(unsigned index) { return index == MEM || index == ENVIRON || index == MAPS; }
+bool procext_image_file(unsigned index) { return index == MEM || index == ENVIRON || index == MAPS || index == AUXV; }   /* app3b: auxv */
 int64_t procext_image(unsigned index, struct address_space* space, uint64_t address, uint64_t count, uint64_t offset, bool write) {
     if (index == MEM) return procext_mem(space, address, count, offset, write);
     if (write) return -22;
@@ -479,6 +480,7 @@ int64_t procext_image(unsigned index, struct address_space* space, uint64_t addr
     if (!user_range(address, count)) return -14;
     struct output out = {offset, address, count, 0, 0};
     if (index == ENVIRON) { uint64_t range[4]; space_arguments(space, range); memory_range(&out, space, range[2], range[3]); }
+    else if (index == AUXV) { uint64_t range[2]; space_auxv(space, range); memory_range(&out, space, range[0], range[1]); }   /* app3b: gdb's PIE displacement */
     else {
         char line[FAT32_PATH_MAX + 128];
         for (uint64_t i = 0; out.copied < out.capacity && !out.error; i++) {

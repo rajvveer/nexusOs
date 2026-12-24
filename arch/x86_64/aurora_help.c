@@ -15,22 +15,23 @@
 #include "aurora_monitor.h"
 #include "aurora_ui.h"
 #include "../../kernel/macui.h"
+#include "aurora_update.h"
 #include "../../kernel/version.h"
 #include "../../kernel/window.h"
 
 enum { TOPIC = 1, SEARCH, SEARCH_CLEAR, SETTINGS, HELP, COPY, BAR };
-static int win_w, win_h; static char facts[6][2][160]; static int fact_count; static uint64_t read_at;
+static int win_w, win_h; static char facts[6][2][160], version[120]; static int fact_count; static uint64_t read_at;
 
 /* ---- about ---- */
 static void fact(const char* name, const char* value) { if (fact_count < 6) { snprintf(facts[fact_count][0], sizeof(facts[0][0]), "%s", name); snprintf(facts[fact_count++][1], sizeof(facts[0][1]), "%s", value); } }
 static void read_facts(void) {
-    char data[8192], text[160]; fact_count = 0; read_at = app_ms(); struct utsname u; long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    char data[8192], text[160], release[72]; aurora_release(release, sizeof(release)); snprintf(version, sizeof(version), "%s%s%s", release, release[0] ? ", " : "", "Aurora " NEXUS_VERSION); fact_count = 0; read_at = app_ms(); struct utsname u; long cores = sysconf(_SC_NPROCESSORS_ONLN);
     if (mon_read("/proc/cpuinfo", data, sizeof(data))) { char* p = strstr(data, "model name"); p = p ? strchr(p, ':') : NULL; if (p) { p++; while (*p == ' ') p++; p[strcspn(p, "\n")] = 0; size_t n = strlen(p); while (n && p[n - 1] == ' ') p[--n] = 0; char* tail = strstr(p, "-Core Processor"); if (tail) { while (tail > p && tail[-1] != ' ') tail--; while (tail > p && tail[-1] == ' ') tail--; *tail = 0; } snprintf(text, sizeof(text), "%.120s, %ld core%s", p, cores, cores == 1 ? "" : "s"); fact("Processor", text); } } uint64_t used, total; if (mon_read("/proc/meminfo", data, sizeof(data)) && mon_parse_memory(data, &used, &total)) { snprintf(text, sizeof(text), "%.1f GB, %.1f GB in use", (double)total / 1048576, (double)used / 1048576); fact("Memory", text); }
     fact("Graphics", !access("/dev/dri/renderD128", F_OK) ? "Accelerated by the graphics card" : "Drawn by the processor"); struct statvfs fs; if (!statvfs("/", &fs) && fs.f_blocks) { char a[32], b[32]; file_size_text(a, sizeof(a), (int64_t)fs.f_bavail * (int64_t)fs.f_frsize); file_size_text(b, sizeof(b), (int64_t)fs.f_blocks * (int64_t)fs.f_frsize); snprintf(text, sizeof(text), "%s free of %s", a, b); fact("Storage", text); }
     if (!uname(&u)) { snprintf(text, sizeof(text), "NexusOS kernel, %.40s", u.machine); fact("Kernel", text); } if (mon_read("/proc/uptime", data, sizeof(data))) { int s = atoi(data); snprintf(text, sizeof(text), s >= 3600 ? "%d h %d min" : "%.0d%d min", s / 3600, s / 60 % 60); fact("On for", text); }
 }
 static void draw_about(int id, int a, int b, int c, int d) {
-    (void)a; (void)b; (void)c; (void)d; window_content_px(id, NULL, NULL, &win_w, &win_h); int w = win_w, h = win_h, y = 60; ui_grad(0, 0, w, 220, 0, 0x2A2C52, UI_BG); ui_logo(w / 2 - 34, y, 84, 0xFFFFFF); ui_txt_c(w / 2, y + 114, "NexusOS", 28, 1, UI_TEXT); ui_txt_c(w / 2, y + 142, "Aurora " NEXUS_VERSION, 14, 0, UI_SUB); y += 172; int cw = w - 48;
+    (void)a; (void)b; (void)c; (void)d; window_content_px(id, NULL, NULL, &win_w, &win_h); int w = win_w, h = win_h, y = 60; ui_grad(0, 0, w, 220, 0, 0x2A2C52, UI_BG); ui_logo(w / 2 - 34, y, 84, 0xFFFFFF); ui_txt_c(w / 2, y + 114, "NexusOS", 28, 1, UI_TEXT); ui_txt_c(w / 2, y + 142, version, 14, 0, UI_SUB); y += 172; int cw = w - 48;
     ui_card(24, y, cw, fact_count * 38 + 8); for (int i = 0; i < fact_count; i++) { int cy = y + 23 + i * 38; if (i) ui_hair(40, cy - 19, cw - 32); ui_txt(40, cy, facts[i][0], 13, 0, UI_SUB); int room = cw - 130; if (ui_txt_w(facts[i][1], 13, 0) > room) ui_txt_fit(24 + 114, cy, room, facts[i][1], 13, 0, UI_TEXT); else ui_txt_r(24 + cw - 16, cy, facts[i][1], 13, 0, UI_TEXT); }
     int by = h - 54, bw = (w - 48 - 12) / 2; ui_button(UI_ID(HELP, 0), 24, by, bw, 34, "Shortcuts and help", G_HELP, 0); ui_button(UI_ID(SETTINGS, 0), 36 + bw, by, bw, 34, "System Settings", G_GEAR, 0);
 }

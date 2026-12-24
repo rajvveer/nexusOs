@@ -9,15 +9,16 @@
 #include "gpu.h"
 #include "power.h"
 #include "hwnode.h"
+#include "boot_info.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
 /* Worst case: 11 base nodes, 7 per CPU (cpuN, topology and 5 attributes), 49 for the GPU, plus room for more classes. */
-#define NODES (14U + 7U * MAX_CPUS + 49U + 32U + 512U + 48U)   /* + power/ACPI/cpufreq nodes (power.c, sysfs_add), /sys/class/net (lo, eth0: 23 nodes each) */
+#define NODES (14U + 3U /* /sys/firmware */ + 7U * MAX_CPUS + 49U + 32U + 512U + 48U)   /* + power/ACPI/cpufreq nodes (power.c, sysfs_add), /sys/class/net (lo, eth0: 23 nodes each) */
 _Static_assert(NODES <= 0xFFFFU, "sysfs parent indexes are 16-bit");
 enum { DIRECTORY, ATTRIBUTE, LINK };
 enum { NONE, VENDOR, DEVICE, SUBSYSTEM_VENDOR, SUBSYSTEM_DEVICE, REVISION, CLASS, PCI_UEVENT, CONFIG, IRQ, ENABLE, BOOT_VGA,
-       VIRTIO_UEVENT, VIRTIO_DEVICE, VIRTIO_VENDOR, CARD_DEV, CARD_UEVENT, RENDER_DEV, RENDER_UEVENT, DRM_VERSION, MODALIAS,
+       VIRTIO_UEVENT, VIRTIO_DEVICE, VIRTIO_VENDOR, CARD_DEV, CARD_UEVENT, RENDER_DEV, RENDER_UEVENT, DRM_VERSION, MODALIAS, FW_PLATFORM_SIZE,
        CPU_LIST, CPU_PACKAGE, CPU_CORE, CPU_SIBLINGS, CPU_SIBLINGS_LIST, EXTERNAL, EXTERNAL_RW, NET_ATTRIBUTE = 64 /* + netdrv_sysfs_names index */,
        WIFI_ATTR = 128 /* + wifi_sysfs subid; node.cpu = phy index (wifi.c) */ };
 unsigned wifi_sysfs_text(unsigned sub, unsigned phy, char* out);
@@ -71,6 +72,7 @@ static unsigned content_text(unsigned content, unsigned cpu, char* text) {
         else { uint_to_str(cpu, number); strcat(text, number); }   /* core_id, thread_siblings_list, core_cpus_list */
         strcat(text, "\n"); return strlen(text);
     }
+    if (content == FW_PLATFORM_SIZE) { strcat(text, "64\n"); return 3; }   /* the loader is a 64-bit UEFI application (uefi/bootx64.c) */
     uint16_t ids[5]; virtio_gpu_pci_ids(ids);
     uint8_t config[256]; uint32_t class_code = 0;
     if (content == CLASS || content == PCI_UEVENT || content == MODALIAS || content == CONFIG || content == BOOT_VGA || content == IRQ) {
@@ -121,6 +123,11 @@ void sysfs_init(void) {
     node_add(CG_ROOT, DIRECTORY, NONE, NULL);
     static const char* const block_roots[] = {"/sys/block", "/sys/class/block", "/sys/dev/block", "/sys/devices/virtual", "/sys/devices/virtual/block"};
     for (unsigned i = 0; i < 5; i++) node_add(block_roots[i], DIRECTORY, NONE, NULL);   /* listed here, served by blkdev_node.c */
+    /* /sys/firmware/efi: there exactly when UEFI started the kernel, which is how programs tell (nexus-update, Debian tools) */
+    node_add("/sys/firmware", DIRECTORY, NONE, NULL);
+    if (boot_info.source == NEXUS_BOOT_UEFI) {
+        node_add("/sys/firmware/efi", DIRECTORY, NONE, NULL); node_add("/sys/firmware/efi/fw_platform_size", ATTRIBUTE, FW_PLATFORM_SIZE, NULL);
+    }
     /* /sys/devices/system/cpu: online/present/possible lists and per-CPU topology (Wine's GetLogicalProcessorInformation) */
     node_add("/sys/devices/system", DIRECTORY, NONE, NULL); node_add("/sys/devices/system/cpu", DIRECTORY, NONE, NULL);
     static const char* const lists[] = {"online", "present", "possible"};

@@ -627,7 +627,7 @@ static bool interactive_auth(DBusMessage* m, const struct caller* c, int op, con
     for (char* q = app; *q; q++) if ((unsigned char)*q < 32) *q = ' ';
     char what[160]; snprintf(what, sizeof(what), "%s the computer%s", op == 3 ? "shut down" : op == 4 ? "restart" : op == 2 ? "hibernate" : "put to sleep",
         strstr(action, "multiple-sessions") ? " while other users are logged in" : strstr(action, "ignore-inhibit") ? " although an application is blocking it" : "");
-    int pipefd[2]; if (pipe2(pipefd, O_CLOEXEC)) return false;
+    int pipefd[2]; if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pipefd)) return false;   /* (no pipe: the dialog hands the password only to a socket that root made, SO_PEERCRED) */
     pid_t pid = fork();
     if (pid == 0) {   /* the dialog: as the caller, in the caller's session, with nothing of logind's environment */
         if (pipefd[1] == 3 ? fcntl(3, F_SETFD, 0) != 0 : dup2(pipefd[1], 3) != 3) _exit(127);

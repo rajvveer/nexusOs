@@ -6,6 +6,7 @@
 #include "../../kernel/fat32.h"
 #include "../../kernel/rtc.h"
 #include "native.h"
+#include "nobkl.h"   /* lock3b: system calls without the big kernel lock */
 #include "fw_session.h"
 #include "boot_info.h"
 #include "gpu.h"
@@ -363,6 +364,13 @@ static bool clock_ns(uint32_t id, uint64_t* value) {
     if (id == 5 || id == 6) *value = *value / COARSE_CLOCK_NS * COARSE_CLOCK_NS;
     return true;
 }
+/* lock3b (nobkl.c): clock_gettime/clock_getres of the clocks that read no task or process state (TSC + timekeeping.c's
+ * seqlock): not the CPU-time clocks (2, 3, negative ids), which walk task records under the big lock. */
+bool native_clock_unlocked(uint32_t id, uint64_t* value, bool resolution) {
+    if (id == 2 || id == 3 || (int32_t)id < 0 || !clock_ns(id, value)) return false;
+    if (resolution) *value = id == 5 || id == 6 ? COARSE_CLOCK_NS : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
+    return true;
+}
 static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_t remaining) {
     if (clock >= 2 && clock <= 6) return -95;   /* CPU-time, MONOTONIC_RAW and coarse clocks have no nsleep (Linux EOPNOTSUPP; LTP clock_nanosleep01) */
     if ((clock != 0 && clock != 1 && clock != 7) || (flags & ~1u)) return -22;
@@ -378,6 +386,7 @@ static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_
     }
     if (!duration) return 0;
     uint64_t deadline = duration > ~0ULL - now ? ~0ULL : now + duration;
+    task_restart_deadline(&deadline);
     int channel = 0;
     while (native_clock_ns() < deadline) {
         int error = task_wait_until(&channel, deadline);
@@ -388,6 +397,7 @@ static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_
             if (!accessible(remaining, 16, true)) return -14;
             uput64(remaining, left / 1000000000); uput64(remaining + 8, left % 1000000000);
         }
+        if (error == -4) task_restart_note(deadline);
         return error;
     }
     return 0;
@@ -398,14 +408,18 @@ struct address_space {
     struct address_space* next; struct vm_area* maps;
     uint64_t root, map_hint, brk, brk_floor; unsigned references; bool dumpable;
     struct vm_area* lookup_hint; /* last VMA found (cleared when that VMA is released) */
+    struct vm_area* retired; unsigned retired_count; /* lock3b: VMAs an unlocked mprotect merged away (vm_nobkl.inc), freed by areas_reap */
     volatile int vm_lock; /* maps, lookup_hint and the user page tables (see space_lock_task) */
     uint64_t arg_start, arg_end, env_start, env_end; /* argv/envp strings on the initial stack (/proc/pid/cmdline) */
+    uint64_t auxv_start, auxv_end;                   /* app3b: the auxiliary vector on the initial stack (/proc/pid/auxv) */
     bool lock_future, lock_onfault; /* mlockall MCL_FUTURE [MCL_ONFAULT]: new mappings are locked (Linux def_flags) */
 };
 static struct address_space kernel_space, *spaces, *active_space = &kernel_space;
 #define process_root (active_space->root)
 static void space_flush(struct address_space* space);
 static void space_flush_page(struct address_space* space, uint64_t va);
+static void space_flush_lazy(struct address_space* space);   /* lock3b */
+static void space_flush_page_lazy(struct address_space* space, uint64_t va);
 #define areas (active_space->maps)
 #define mmap_base (active_space->map_hint)
 #define program_break (active_space->brk)
@@ -472,8 +486,20 @@ struct vm_area {
     uint64_t physical; uint32_t physical_token; uint64_t physical_cache;   /* framebuffer set + physical: device pages of a host GPU blob (drm.c) */
     bool locked;               /* mlock/mlockall/MAP_LOCKED (Linux VM_LOCKED): counts against RLIMIT_MEMLOCK */
     const uint8_t* image_memory; uint64_t image_begin, image_end;
+    struct vm_area* retired_next; /* lock3b: on address_space.retired */
     char path[FAT32_PATH_MAX]; /* mapped file name for /proc/pid/maps */
 };
+/* lock3b: free the areas that an mprotect without the big lock merged into their neighbours. Another space's list is walked
+ * with the big lock alone, and a task asleep in a disk wait may hold area pointers, so they go only where munmap frees
+ * areas: in a call that holds the big lock and came through the I/O barrier, or with the space. */
+static void areas_reap(struct address_space* space) {
+    while (space->retired) {
+        struct vm_area* area = space->retired; space->retired = area->retired_next;
+        if (space->lookup_hint == area) space->lookup_hint = NULL;
+        page_free((uint64_t)area);
+    }
+    space->retired_count = 0;
+}
 static void area_release(struct vm_area* area) {
     if (active_space->lookup_hint == area) active_space->lookup_hint = NULL;
     if (area->framebuffer) { if (area->physical) device_physical_release(area->physical_token); else framebuffer_release(); }
@@ -560,6 +586,17 @@ static bool area_split(uint64_t at) {
 static uint64_t page_flags(unsigned prot) {
     return PRESENT | (prot ? USER : 0) | (prot & 2 ? WRITE : 0) | (prot & 4 ? 0 : NX);
 }
+/* What an unmap takes out of the page tables is freed only after the shootdown (Linux mmu_gather): until then another CPU
+ * reaches a frame through its TLB and a page table through its paging-structure caches, while faults, mmap and other calls
+ * without the big lock already hand out free frames. One user at a time: big lock held, no sleep in page_change. */
+#define ZAP_BATCH 512
+static struct { struct address_space* space; unsigned count; bool leaves, tables; uint64_t frames[ZAP_BATCH]; } zap;
+static void zap_flush(void) {
+    if (zap.space && zap.tables) space_flush(zap.space); else if (zap.space && zap.leaves) space_flush_lazy(zap.space);
+    for (unsigned i = 0; i < zap.count; i++) page_free(zap.frames[i]);
+    zap.count = 0; zap.leaves = zap.tables = false;
+}
+static void zap_frame(uint64_t frame) { if (zap.count == ZAP_BATCH) zap_flush(); zap.frames[zap.count++] = frame; }
 /* Visit allocated page-table branches, so a sparse terabyte reservation stays cheap. */
 static void page_change(uint64_t physical, unsigned level, uint64_t base,
                         uint64_t start, uint64_t end, int prot) {
@@ -569,7 +606,7 @@ static void page_change(uint64_t physical, unsigned level, uint64_t base,
     for (unsigned i = first; i <= last; i++) {
         if (!(table[i] & PRESENT)) { if (!level && prot < 0 && swap_entry_is(table[i])) { swap_free(table[i]); table[i] = 0; } continue; }
         if (!level) {
-            if (prot < 0) { if (!(table[i] & MMIO)) page_free(table[i] & ADDRESS); table[i] = 0; }
+            if (prot < 0) { uint64_t entry = table[i]; table[i] = 0; zap.leaves = true; if (!(entry & MMIO)) zap_frame(entry & ADDRESS); }
             else {
                 uint64_t frame = table[i] & ADDRESS, flags = page_flags((unsigned)prot);
                 flags |= table[i] & (MMIO | WRITE_COMBINED);
@@ -585,22 +622,42 @@ static void page_change(uint64_t physical, unsigned level, uint64_t base,
             if (prot < 0) {
                 uint64_t* entries = phys_to_virt(child); bool empty = true;
                 for (unsigned j = 0; j < 512; j++) if (entries[j]) { empty = false; break; }
-                if (empty) { table[i] = 0; page_free(child); }
+                if (empty) { table[i] = 0; zap_frame(child); zap.tables = true; }
             }
         }
     }
 }
+/* Unmap [start, end) of a space; its CPUs no longer use the translations when this returns. A dying space (`live` false) was
+ * already dropped by every CPU. */
+static void space_zap(struct address_space* space, uint64_t start, uint64_t end, bool live) {
+    zap.space = live ? space : NULL; page_change(space->root, 3, 0, start, end, -1); zap_flush(); zap.space = NULL;
+}
 static int area_unmap(uint64_t start, uint64_t end);
+static uint64_t* vm_next_slot(uint64_t root, uint64_t* va, uint64_t end);   /* vm_reclaim.inc */
 /* process.c terminate (Linux exit_mm): the last user of an address space drops its mappings before the parent hears of
  * the exit (System V shm_nattch, mapped files); the page-table root goes when the zombie is released. */
-void space_exit_mappings(void) { if (active_space != &kernel_space && active_space->references == 1) area_unmap(USER_START, USER_END); }
+void space_exit_mappings(void) {
+    if (active_space == &kernel_space || active_space->references != 1) return;
+    /* lock3b: 16 existing page tables (at most 32 MiB of resident pages) at a time, CPUs waiting for the big lock let in
+     * between (exit_group of a large renderer held it 30-300 ms, perf3). Missing tables cost nothing, so a sparse terabyte
+     * reservation is one step. A failed step (write-back error) ends it as before; one that finds no memory to split an
+     * area (the out-of-memory killer's victim) is done at once, which needs no split. */
+    while (areas) {
+        uint64_t start = areas->start, end = start;
+        for (unsigned tables = 16; tables && end < USER_END && vm_next_slot(process_root, &end, USER_END); tables--) end = (end | 0x1FFFFFULL) + 1;
+        if (end <= start || end > USER_END) end = USER_END;
+        int error = area_unmap(start, end);
+        if (error == -12) error = area_unmap(USER_START, USER_END);
+        if (error) return;
+        kernel_lock_break();
+    }
+}
 static int area_unmap(uint64_t start, uint64_t end) {
     int error = sync_mappings(start, end); if (error) return error;
     if (!area_split(start) || !area_split(end)) return -12;
-    page_change(process_root, 3, 0, start, end, -1);
-    space_flush(active_space); /* before the freed frames can be reused */
+    space_zap(active_space, start, end, true);
     struct vm_area** link = &areas;
-    while (*link) {
+    while (*link && (*link)->start < end) {   /* (sorted by address) */
         struct vm_area* a = *link;
         if (a->start >= start && a->end <= end) { *link = a->next; area_release(a); }
         else link = &a->next;
@@ -648,7 +705,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         }
         *slot = frame | page_flags(a->prot);
         /* Other threads must stop reading the old frame before our reference to it goes. */
-        if (old) { space_flush_page(active_space, va); page_free(old); }
+        if (old) { space_flush_page_lazy(active_space, va); page_free(old); }   /* lock3b: lazy (no table freed) */
         else __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
         return true;
     }
@@ -765,7 +822,7 @@ bool space_fault_fast(struct address_space* space, uint64_t address, uint64_t er
                 if (copy) {
                     memcpy(phys_to_virt(copy), phys_to_virt(frame), PAGE);
                     *slot = copy | page_flags(a->prot);
-                    space_flush_page(space, va); page_free(frame); handled = true;
+                    space_flush_page_lazy(space, va); page_free(frame); handled = true;   /* lock3b: lazy */
                 }
             }
         }
@@ -922,6 +979,7 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
         if (!slot || (*slot & need) != need) break;
         if (*slot & MMIO) break;   /* possibly outside the direct map (a framebuffer above 4 GiB) */
         if (force && page_references(*slot & ADDRESS) != 1) {   /* page cache or fork sharing: break it like a COW fault */
+            if (!(a = space_area(space, va))) break;   /* again: the fault above may have slept (own space), and mprotect runs without the big lock */
             uint64_t old = *slot & ADDRESS, copy = frame_alloc(); if (!copy) break;
             memcpy(phys_to_virt(copy), phys_to_virt(old), PAGE);
             *slot = copy | page_flags(a->prot); space_flush_page(space, page); page_free(old);
@@ -952,6 +1010,26 @@ uint64_t space_read(struct address_space* space, uint64_t address, void* output,
     if (held) space_release(space);
     return done;
 }
+/* Core files: the first page from `at` on with memory or swap behind it, `end` when there is none (missing tables are
+ * stepped over whole). A page that was never touched is not read: a sparse mapping must not be filled by its own dump. */
+uint64_t space_next_page(struct address_space* space, uint64_t at, uint64_t end) {
+    while (at < end) {
+        uint64_t* table = phys_to_virt(space->root); unsigned shift = 39;
+        for (; shift > 12; shift -= 9) {
+            uint64_t entry = table[(at >> shift) & 511];
+            if (!(entry & PRESENT) || !(entry & USER) || (entry & LARGE)) break;   /* as pte() */
+            table = phys_to_virt(entry & ADDRESS);
+        }
+        uint64_t entry = shift == 12 ? table[(at >> 12) & 511] : 0;
+        if ((entry & PRESENT) || swap_entry_is(entry)) return at;
+        at = (at | ((1ULL << shift) - 1)) + 1;
+    }
+    return end;
+}
+bool space_dump_skips(struct address_space* space, uint64_t address) {   /* MADV_DONTDUMP, device memory */
+    struct vm_area* a = space_area(space, address); return a && (a->dontdump || a->framebuffer);
+}
+void space_auxv(struct address_space* space, uint64_t range[2]) { range[0] = space->auxv_start; range[1] = space->auxv_end; }   /* app3b: /proc/PID/auxv (gdb) */
 void space_arguments(struct address_space* space, uint64_t range[4]) {
     range[0] = space->arg_start; range[1] = space->arg_end; range[2] = space->env_start; range[3] = space->env_end;
 }
@@ -1033,6 +1111,16 @@ static void space_flush(struct address_space* space) {
     if (cpu_self()->loaded_root == space->root) __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
     smp_tlb_shootdown(space->root, false);
 }
+/* lock3b: the same after changes that freed no page-table page (PTE narrowing, COW breaks, leaf zaps): halted CPUs are not
+ * woken, they flush when they leave the halt (smp.c lazy TLB). */
+static void space_flush_lazy(struct address_space* space) {
+    if (cpu_self()->loaded_root == space->root) __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
+    smp_tlb_shootdown_lazy(space->root);
+}
+static void space_flush_page_lazy(struct address_space* space, uint64_t va) {
+    if (cpu_self()->loaded_root == space->root) __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+    smp_tlb_shootdown_lazy(space->root);
+}
 static void space_flush_page(struct address_space* space, uint64_t va) {
     if (cpu_self()->loaded_root == space->root) __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
     smp_tlb_shootdown(space->root, false);
@@ -1063,8 +1151,9 @@ void space_release(struct address_space* space) {
     while (*link && *link != space) link = &(*link)->next;
     if (!*link) panic("unregistered address space");
     *link = space->next;
-    page_change(space->root, 3, 0, USER_START, USER_END, -1);
+    space_zap(space, USER_START, USER_END, false);
     while (space->maps) { struct vm_area* area = space->maps; space->maps = area->next; area_release(area); }
+    areas_reap(space);
     page_free(space->root); page_free((uint64_t)space);
 }
 static bool clone_pages(struct address_space* source, struct address_space* child, uint64_t physical, unsigned level, uint64_t base) {
@@ -1095,6 +1184,7 @@ struct address_space* space_clone(struct address_space* source) {
     struct address_space* child = space_create(); if (!child) return NULL;
     child->map_hint = source->map_hint; child->brk = source->brk; child->brk_floor = source->brk_floor;
     child->arg_start = source->arg_start; child->arg_end = source->arg_end; child->env_start = source->env_start; child->env_end = source->env_end;
+    child->auxv_start = source->auxv_start; child->auxv_end = source->auxv_end;   /* app3b */
     child->dumpable = source->dumpable;
     if (!segments_space_clone(source, child)) { space_release(child); return NULL; } /* fork copies the LDT */
     struct vm_area** tail = &child->maps;
@@ -1109,7 +1199,7 @@ struct address_space* space_clone(struct address_space* source) {
         if (copy->framebuffer) { if (copy->physical) device_physical_retain(copy->physical_token); else framebuffer_retain(); }
     }
     bool ok = clone_pages(source, child, source->root, 3, 0);
-    space_flush(source); /* the parent's writable pages just became copy-on-write */
+    space_flush_lazy(source); /* the parent's writable pages just became copy-on-write (lock3b: lazy, no table freed) */
     if (!ok) { space_release(child); return NULL; }
     return child;
 }
@@ -1139,6 +1229,7 @@ void cpu_task_stack(uint64_t top) { unsigned i = cpu_self()->index; tss[i].rsp[0
 void cpu_local_init(unsigned index, uint64_t kernel_top, uint64_t ist_top) {
     struct tss64* t = &tss[index];
     t->rsp[0] = kernel_top; t->ist[0] = ist_top; t->io_base = sizeof(*t);
+    t->ist[1] = ptrace_debug_stack_top(index);   /* app3b: #DB on IST 2 (entry.asm debug_entry, CVE-2018-8897) */
     segments_cpu_init(index, (uint64_t)t, sizeof(*t) - 1); /* this CPU's GDT copy + TSS (ltr), LDT, CSTAR, SYSENTER */
     cpus[index].index = index; cpus[index].fallback_top = kernel_top; cpu_kstack_top[index] = kernel_top;
     struct descriptor d = {sizeof(idt) - 1, (uint64_t)idt};
@@ -1165,7 +1256,7 @@ static void cpu_tables(void) {
     for (unsigned i = 0; i < 256; i++) {
         uint64_t a = isr_table[i];
         /* Ring 3 may raise int3, into (#OF from compatibility mode) and int $0x80, as on Linux. */
-        idt[i] = (struct idt_entry){a, KERNEL_CS, i == 8 ? 1 : 0, i == 3 || i == 4 || i == 0x80 ? 0xEE : 0x8E, a >> 16, a >> 32, 0};
+        idt[i] = (struct idt_entry){a, KERNEL_CS, i == 8 ? 1 : i == 1 ? 2 : 0, i == 3 || i == 4 || i == 0x80 ? 0xEE : 0x8E, a >> 16, a >> 32, 0};   /* app3b: #DB IST 2 */
     }
     cpu_local_init(0, (uint64_t)syscall_stack_top, (uint64_t)ist_stack_top);
     /* Remap IRQs and enable only IRQ0; preserve the BIOS PIT channel 0 divisor. */
@@ -1213,7 +1304,6 @@ static struct descriptor_table* active_descriptors;
 static uint64_t descriptor_id;
 struct filesystem_state { unsigned references, mount_space; struct open_file *root, *cwd; unsigned umask; };
 static struct filesystem_state initial_filesystem = {.umask = 022};
-static uint32_t open_mode; /* mode argument of the open/openat/creat call in progress (shmfs creations) */
 static struct filesystem_state* active_filesystem = &initial_filesystem;
 struct filesystem_state* filesystem_current(void) { return active_filesystem; }
 void filesystem_activate(struct filesystem_state* state) { active_filesystem = state ? state : &initial_filesystem; }
@@ -1955,6 +2045,7 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
         if (prot & 2) return -1;
         may_write = false;
     }
+    if (binder_area) may_write = false;   /* its owner only ever reads it (Linux binder_mmap clears VM_MAYWRITE) */
     if (file && ((file->kind == FD_FILE && file->file.is_dir) || (int64_t)offset < 0 || offset > ~0ULL - length)) return -22;
     uint64_t removed = 0, removed_data = 0;
     if (fixed) for (struct vm_area* old = areas; old; old = old->next) {
@@ -2041,6 +2132,7 @@ static void areas_merge(uint64_t start, uint64_t end) {
     }
 }
 static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
+    if (active_space->retired && !block_io_busy()) areas_reap(active_space);
     if ((address & (PAGE - 1)) || (prot & ~7ULL) || length > USER_END - USER_START) return -22;
     if (!length) return 0;
     length = (length + PAGE - 1) & ~(PAGE - 1);
@@ -2048,7 +2140,7 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
     uint64_t end = address + length, cursor = address, removed_data = 0, added_data = 0;
     while (cursor < end) {
         struct vm_area* a = area_find(cursor); if (!a) return -12;
-        if (a->shared && (prot & 2) && !a->may_write) return -13;
+        if ((a->shared || a->device_memory) && (prot & 2) && !a->may_write) return -13;   /* a private one: a binder receive area */
         if (a->framebuffer && (prot & 4)) return -13;
         uint64_t next = a->end < end ? a->end : end;
         if (data_mapping(a->prot, a->shared, a->stack)) removed_data += next - cursor;
@@ -2063,9 +2155,10 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
         if (a->start >= address) a->prot = prot;
     page_change(process_root, 3, 0, address, end, (int)prot);
     areas_merge(address, end);
-    space_flush(active_space); return 0;
+    space_flush_lazy(active_space); return 0;   /* lazy: narrowing frees no page table */
 }
 static int memory_unmap(uint64_t address, uint64_t length) {
+    if (active_space->retired && !block_io_busy()) areas_reap(active_space);
     if (!length || length > USER_END - USER_START || (address & (PAGE - 1))) return -22;
     length = (length + PAGE - 1) & ~(PAGE - 1);
     return user_range(address, length) ? area_unmap(address, address + length) : -22;
@@ -2165,15 +2258,13 @@ void memory_file_invalidate_range(struct memory_file* file, uint64_t first, uint
     if (!file->maps || first >= last) return;
     uint64_t lo = first * PAGE, hi = last * PAGE;
     for (struct address_space* space = spaces; space; space = space->next) {
-        bool locked = space_lock_other(space), changed = false;
+        bool locked = space_lock_other(space);
         for (struct vm_area* a = space->maps; a; a = a->next) {
             if (a->memory != file) continue;
             uint64_t map_lo = a->offset, map_hi = a->offset + (a->end - a->start);
             uint64_t from = lo > map_lo ? lo : map_lo, to = hi < map_hi ? hi : map_hi;
-            if (from >= to) continue;
-            page_change(space->root, 3, 0, a->start + from - a->offset, a->start + to - a->offset, -1); changed = true;
+            if (from < to) space_zap(space, a->start + from - a->offset, a->start + to - a->offset, true);
         }
-        if (changed) space_flush(space);
         if (locked) spin_release(&space->vm_lock);
     }
 }
@@ -2185,7 +2276,7 @@ void memory_file_invalidate(struct memory_file* file, uint64_t size) {
         for (struct vm_area* a = space->maps; a; a = a->next) {
             if (a->memory != file) continue;
             uint64_t begin = aligned <= a->offset ? a->start : a->start + aligned - a->offset;
-            if (begin < a->end) { page_change(space->root, 3, 0, begin, a->end, -1); space_flush(space); }
+            if (begin < a->end) space_zap(space, begin, a->end, true);
             if ((size & (PAGE - 1)) && size >= a->offset && size - a->offset < a->end - a->start) {
                 uint64_t va = a->start + size - a->offset; uint64_t* entry = pte(space->root, va, false);
                 if (entry && (*entry & PRESENT)) memset((uint8_t*)phys_to_virt(*entry & ADDRESS) + (va & (PAGE - 1)), 0, PAGE - (va & (PAGE - 1)));
@@ -2389,7 +2480,7 @@ static int memory_advise(uint64_t address, uint64_t length, uint64_t advice) {
     }
     if (advice == 4 || advice == 8) {
         int error = sync_mappings(address, end); if (error) return error;
-        page_change(process_root, 3, 0, address, end, -1); space_flush(active_space);
+        space_zap(active_space, address, end, true);
     } else if (advice == 16 || advice == 17) {
         if (!area_split(address) || !area_split(end)) return -12;
         for (struct vm_area* a = areas; a && a->start < end; a = a->next)
@@ -2397,6 +2488,7 @@ static int memory_advise(uint64_t address, uint64_t length, uint64_t advice) {
     }
     return 0;
 }
+#include "vm_nobkl.inc"   /* lock3b: anonymous mmap/mprotect/madvise without the big lock (nobkl.c) */
 static uint64_t memory_break(uint64_t value) {
     if (!value || value < break_floor || !user_range(value, PAGE)) return program_break;
     uint64_t old_end = (program_break + PAGE - 1) & ~(PAGE - 1), new_end = (value + PAGE - 1) & ~(PAGE - 1);
@@ -2535,6 +2627,20 @@ static const char* path_alias_back(const char* path) {   /* the covered director
         if (!strcmp(path_aliases[i].to, path) && (size == 1 || (!strncmp(path_aliases[i].from, root, size) && path_aliases[i].from[size] == '/'))) return path_aliases[i].from;
     return NULL;
 }
+/* fs.protected_symlinks (Linux may_follow_link): in a sticky directory that everybody may write to (/tmp) the last symbolic
+ * link of a path is followed only when it belongs to the caller or to the directory's owner. `parent`: length of that
+ * directory in `path`. A FAT root knows no owners. */
+static bool may_follow_link(const char* path, unsigned parent, const fat32_file_t* link) {
+    if ((!disk_posix() && !link->mount) || link->uid == credentials_kernel_id(credentials_current(), false, 3)) return true;
+    char directory[FAT32_PATH_MAX]; memcpy(directory, path, parent); directory[parent] = 0;
+    fat32_file_t dir; if (!fat32_lookup(directory, &dir)) return false;
+    return (dir.mode & 01002) != 01002 || dir.uid == link->uid || !kabi3_knob("sys/fs/protected_symlinks");
+}
+bool kernel_may_follow(const char* path) {   /* the same for a walk of its own (kabi3.c openat2): `path` names a link */
+    fat32_file_t file; unsigned parent = strlen(path); while (parent > 1 && path[parent - 1] != '/') parent--;
+    if (parent > 1) parent--;
+    return proc_path(path) || device_lookup(path) >= 0 || !fat32_lookup(path, &file) || may_follow_link(path, parent, &file);
+}
 static int resolve_path(char* path, bool follow_final, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
     if (bound) *bound = NULL;
@@ -2592,6 +2698,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
         }
         if (error && (error != -2 || more || trailing)) return error;
         if (link && (more || trailing || follow_final)) {
+            if (!more && !virtual && device < 0 && !may_follow_link(out, parent, &file)) return -13;
             if (++links > 40) return -40;
             char target[FAT32_PATH_MAX], expanded[FAT32_PATH_MAX];
             if (virtual) {
@@ -2653,7 +2760,7 @@ static bool private_path(const char* path) {
 static bool root_private_path(const char* path) {   /* + the password tally, nexus-netd's wpa_supplicant control sockets */
     return path_below(path, "/var/lib/nexus") || path_below(path, "/var/lib/nexus-auth") || path_below(path, "/run/nexus-wpa");
 }
-static bool root_state_path(const char* path) { return path_below(path, "/etc/nexus") || path_below(path, "/run") || root_private_path(path); }   /* /run: root services' sockets */
+static bool root_state_path(const char* path) { return path_below(path, "/etc/nexus") || path_below(path, "/run") || root_private_path(path) || path_below(path, "/media"); }   /* /run: root services' sockets; /media: nexus-diskd's mount points (desk3b) */
 static bool user_readable(const char* path) {
     if (!disk_posix() && root_private_path(path)) return credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
     return disk_posix() || !private_path(path) || credentials_kernel_id(credentials_current(), false, 3) == 1000 ||
@@ -2984,17 +3091,8 @@ int unix_path_inode(const char* source, bool create, uint64_t* inode) {
     }
     *inode = file_identity(&file); return 0;
 }
-static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
-    if (flags & ~0x200ULL) return -22;
-    if (flags & 0x200) return directory_change(directory, address, false, 0);
-    char path[FAT32_PATH_MAX]; int error = user_path(address, path); if (error) return error;
-    if ((error = path_at(directory, path, false))) return error;
-    if (shm_path(path)) return shm_unlink_path(path);
-    if (mqueue_path(path)) return mqueue_unlink_path(path);
-    { bool storage_kernel_link(const char* path); if (storage_kernel_link(path)) return 0; }   /* /dev/<vg>/<lv>: kept (lvm2 re-links) */
-    { bool storage_unlink_node(const char* path); if (storage_unlink_node(path)) return 0; }   /* a node mknod made in /dev */
-    if (device_lookup(path) >= 0) return -1;   /* /dev nodes are the kernel's: EPERM, as devfs (libdevmapper expects it) */
-    if ((error = writable_parent(path))) return error;
+static int unlink_name(const char* path) {   /* a resolved path on a disk */
+    int error = writable_parent(path); if (error) return error;
     fat32_file_t file; if (!fat32_lookup(path, &file)) return -2;
     if (file.is_dir) return -21;
     if ((error = disk_delete_access(path, &file))) return error;
@@ -3005,6 +3103,18 @@ static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
         inotify_event(path, &gone, IN_DELETE | (gone.nlink > 1 ? 0 : IN_DELETE_SELF), 0);
     }
     return error;
+}
+static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
+    if (flags & ~0x200ULL) return -22;
+    if (flags & 0x200) return directory_change(directory, address, false, 0);
+    char path[FAT32_PATH_MAX]; int error = user_path(address, path); if (error) return error;
+    if ((error = path_at(directory, path, false))) return error;
+    if (shm_path(path)) return shm_unlink_path(path);
+    if (mqueue_path(path)) return mqueue_unlink_path(path);
+    { bool storage_kernel_link(const char* path); if (storage_kernel_link(path)) return 0; }   /* /dev/<vg>/<lv>: kept (lvm2 re-links) */
+    { bool storage_unlink_node(const char* path); if (storage_unlink_node(path)) return 0; }   /* a node mknod made in /dev */
+    if (device_lookup(path) >= 0) return -1;   /* /dev nodes are the kernel's: EPERM, as devfs (libdevmapper expects it) */
+    return unlink_name(path);
 }
 static int file_symlink(uint64_t target_address, uint64_t directory, uint64_t name_address) {
     char target[FAT32_PATH_MAX], path[FAT32_PATH_MAX];
@@ -3095,13 +3205,13 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
         if (flags & 0x200) { int error = memory_file_truncate(bound->memory, 0); if (error) return error; }
         return memory_file_descriptor(bound->memory, bound->path, flags);
     }
-    if (shm_path(path)) return shm_open_path(path, flags, open_mode, active_filesystem->umask);
+    if (shm_path(path)) return shm_open_path(path, flags, (uint32_t)mode, active_filesystem->umask);
     unsigned requested = (flags & 3) == 0 ? 1 : (flags & 3) == 1 ? 2 : 3;
     if (kmsg_path(path) && !cg_device(0020000, 0x10b, requested)) return -1;
     if (!strcmp(path, "/dev/net/tun") && !cg_device(0020000, 0xac8, requested)) return -1;
     int binder_minor = binder_lookup(path);
     if (binder_minor >= 0 && !cg_device(0020000, (10U << 8) | (unsigned)binder_minor, requested)) return -1;
-    if (mqueue_path(path)) return mqueue_open_path(path, flags, open_mode, active_filesystem->umask);   /* /dev/mqueue (mqueue.c) */
+    if (mqueue_path(path)) return mqueue_open_path(path, flags, (uint32_t)mode, active_filesystem->umask);   /* /dev/mqueue (mqueue.c) */
     if (kmsg_path(path)) return kmsg_open(flags); /* /dev/kmsg (kmsg.c) */
     if (!node_granted && !user_readable(path)) return -13;
     if (!strcmp(path, "/dev/net/tun")) return tun_open(flags);   /* TUN/TAP (tun.c): an FD_OBJECT, not a numbered device */
@@ -3244,9 +3354,26 @@ int kernel_readlink(const char* path, char* target, unsigned capacity) {   /* op
 int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (kabi3.c): an absolute path it resolved */
     if (!path[0]) return -2;
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
-    struct open_file* bound; open_mode = (uint32_t)mode;
+    struct open_file* bound;
     int error = path_at_bound((uint64_t)-100, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
     return error ? error : file_open_resolved(path, flags, bound, false, mode);
+}
+/* crashlog.c: the file a core dump goes into, by the rules of Linux do_coredump. Nothing that exists is ever written: what
+ * has the name goes away first, with the rights of the dying program, and the file is created exclusively. It has to be
+ * what was asked for - a regular file of the program's user with this one name, which nobody else can open - or there is
+ * no dump. The description comes pinned (fd_unpin). */
+struct open_file* kernel_core_create(const char* name) {
+    char path[FAT32_PATH_MAX]; struct open_file* bound; struct linux_stat st; strcpy(path, name);
+    if (path_at_bound((uint64_t)-100, path, false, &bound) || bound || proc_path(path) || device_lookup(path) >= 0 || mqueue_path(path)) return NULL;
+    if (landlock_users && landlock_core_check(path, !resolved_stat(path, NULL, false, &st))) return NULL;
+    int error = shm_path(path) ? shm_unlink_path(path) : unlink_name(path); if (error && error != -2) return NULL;
+    int fd = file_open_resolved(path, 1 | 0x40 | 0x80 | 0x20000 | 0x80000, NULL, true, 0600); if (fd < 0) return NULL;   /* O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC */
+    struct open_file* f = file_get((uint64_t)fd); fd_pin(f); fd_close((uint64_t)fd);
+    uint32_t me = credentials_kernel_id(credentials_current(), false, 3);
+    bool owned = f->kind == FD_FILE && (disk_posix() || f->file.mount);   /* stored owners; a FAT root invents them (stat_fill) */
+    if (f->memory && !fd_description_stat(f, &st) && (st.mode & 0170000) == 0100000 && st.nlink <= 1 && (st.mode & 0677) == 0600 &&
+        (owned ? f->file.uid == me : st.uid == credentials_visible_id(me, false))) return f;
+    fd_unpin(f); return NULL;
 }
 struct open_file* kernel_file(uint64_t fd) { return file_get(fd); }
 int kernel_proc_process(struct open_file* f, uint32_t* tid) {   /* kabi3: pidfd.c - /proc/<pid> directory descriptors */
@@ -3318,11 +3445,32 @@ static int64_t filesystem_getcwd(uint64_t address, uint64_t capacity) {
     if (!accessible(address, length, true)) return -14;
     if (copy_to_user((void*)address, text, length)) return -14; return length;
 }
+/* lock3b: read(2) of a page-cache file in 256 KiB steps with kernel_lock_break between them (perf3 measured 28 ms holds
+ * of a big read beside the compositor). Each step re-checks the size and the buffer (memory_file_io); a step that
+ * ends short ends the read. Writes stay one step (a concurrent appender must not land in the middle of one). */
+static bool read_step_break;   /* set by native_dispatch for a user's read/pread (not an io_uring/AIO/splice inner request,
+                                * whose caller may hold state across it); description_read takes it at once (no sleep between) */
+static int64_t memory_file_read_breaking(struct memory_file* m, uint64_t buffer, uint64_t count, uint64_t offset, bool may_break) {
+    const uint64_t step = 256 * 1024;
+    if (!may_break || count <= step) return memory_file_io(m, buffer, count, offset, false);
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t part = count - done < step ? count - done : step;
+        int64_t result = memory_file_io(m, buffer + done, part, offset + done, false);
+        if (result < 0) return done ? (int64_t)done : result;
+        done += (uint64_t)result;
+        if ((uint64_t)result < part || task_exiting()) break;
+        if (done < count) kernel_lock_break();
+    }
+    return (int64_t)done;
+}
 static int64_t description_read(struct open_file* f, uint64_t buffer, uint64_t count, uint64_t offset, bool positional) {
+    /* lock3b: not where another descriptor or thread shares the file position (it would read the same bytes in a break) */
+    bool may_break = read_step_break && (positional || (f->references - f->kernel_references <= 1 && active_descriptors->references <= 1)); read_step_break = false;
     if ((f->flags & 3) == 1 || (f->flags & 0x200000)) return -9;   /* write-only, or O_PATH */
     if (f->kind == FD_MEMORY) {
         if (!positional) offset = f->position;
-        int64_t result = memory_file_io(f->memory, buffer, count, offset, false);
+        int64_t result = memory_file_read_breaking(f->memory, buffer, count, offset, may_break);
         if (result > 0 && !positional) f->position += result; return result;
     }
     if (f->kind != FD_FILE && f->kind != FD_PROC && positional && !(f->kind == FD_DEVICE && (f->device >= DEVICE_STORAGE || device_seekable(f->device)))) return -29;
@@ -3349,7 +3497,7 @@ static int64_t description_read(struct open_file* f, uint64_t buffer, uint64_t c
     if (f->file.is_dir) return -21;
     if (!positional) offset = f->position;
     if ((int64_t)offset < 0) return -22;
-    int64_t result = memory_file_io(f->memory, buffer, count, offset, false);
+    int64_t result = memory_file_read_breaking(f->memory, buffer, count, offset, may_break);
     if (result < 0) return result;
     if (!positional) f->position += (uint32_t)result;
     if (result > 0 && inotify_watches) inotify_event(f->path, &f->file, IN_ACCESS, 0);
@@ -3758,6 +3906,24 @@ void kernel_io_spin(const volatile uint64_t* counter, uint64_t until, bool (*pro
     space_activate(space); fd_table_activate(files); signals_activate(signals); credentials_activate(credentials); filesystem_activate(fs);
     strcpy(executable_path, path);
 }
+/* lock3b: a long big-lock section in task context lets the CPUs that spin for the lock in (Linux cond_resched_lock) and
+ * takes it back, with the kernel globals it had (as kernel_io_spin). Only where nothing BKL-protected is held across the
+ * call: the caller re-reads what it uses (file size, areas). Releasing the lock ends an I/O-owner sequence like any
+ * release (blockio.c), so the filesystem is entered again behind block_io_barrier(). False: nobody waited. */
+bool kernel_lock_break(void) {
+    if (!kernel_lock_contended() || !cpu_self()->task || !kernel_lock_held() || spin_held_count() != (cpu_self()->vm_held ? 1u : 0u) || !lock3b_on(LOCK3B_BREAK)) return false;
+    struct address_space* space = active_space; struct descriptor_table* files = active_descriptors;
+    struct signal_state* signals = signals_current(); struct credentials* credentials = credentials_current();
+    struct filesystem_state* fs = active_filesystem; char path[FAT32_PATH_MAX];
+    strcpy(path, executable_path);
+    kernel_lock_release();
+    __asm__ volatile("sti; pause; cli" ::: "memory");
+    kernel_lock_acquire();
+    space_activate(space); fd_table_activate(files); signals_activate(signals); credentials_activate(credentials); filesystem_activate(fs);
+    strcpy(executable_path, path);
+    block_io_barrier();
+    return true;
+}
 unsigned user_termination_signal;
 static int native_exec(struct registers* r, bool at);
 struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; const char* name; struct memory_file* orphan; };
@@ -3863,6 +4029,8 @@ void native_exit_trace(struct registers* r, unsigned status) {
 struct registers* native_dispatch(struct registers* r) {
     bool inner = r->vector == IOURING_SYSCALL_VECTOR;   /* iouring.c: a request issued as its system call */
     if (inner) r->vector = 128;
+    if (__builtin_expect(ptrace_active, 0) && !inner && r->vector == 128 && USER_MODE(r) && task_ptraced() && task_ptrace_syscall_enter(r))
+        return native_syscall_finish(r, (uint64_t)-1);   /* app3b: syscall-entry stop (before seccomp, as Linux); the tracer skipped the call */
     /* seccomp runs once at the top of the single syscall chokepoint (64-bit and int 0x80), a predicted branch
      * on the per-task mode for unfiltered tasks, so any new syscall is filtered automatically. */
     if (!inner && USER_MODE(r) && (r->vector == 128 || r->vector == IA32_SYSCALL_VECTOR) && task_seccomp_mode()) {
@@ -3881,6 +4049,8 @@ struct registers* native_dispatch(struct registers* r) {
             if (resolved) return r;
         }
         if ((r->vector == 14 || r->vector == 13) && uaccess_fixup(r)) return r;   /* a user copy faulted: it returns short (uaccess.h) */
+        if (r->vector == 1 && !USER_MODE(r)) { ptrace_kernel_debug_trap(); return r; }   /* app3b: a watchpoint hit by a kernel copy */
+        if (USER_MODE(r) && (r->vector == 1 || r->vector == 3) && ptrace_active && task_ptraced()) return task_ptrace_trap(r);   /* app3b */
         if (USER_MODE(r) && r->vector == 13 && umip_emulate(r)) return r;   /* ring-3 SGDT/SIDT/SLDT/SMSW/STR (UMIP) */
         say(USER_MODE(r) ? "[64] USER_FAULT vector=" : "[64] KERNEL_FAULT vector=");
         hex(r->vector); say(" error="); hex(r->error); say(" rip="); hex(r->rip); say(" cr2="); hex(cr2);
@@ -3977,10 +4147,10 @@ struct registers* native_dispatch(struct registers* r) {
     int64_t landlocked = landlock_users ? landlock_check(r) : 0;   /* landlock.c: the caller's domain allows it */
     if (landlocked) r->rax = (uint64_t)landlocked;
     else switch (r->rax) {
-    case 0: r->rax = file_read(r->rdi, r->rsi, r->rdx, 0, false); break;
+    case 0: read_step_break = !inner; r->rax = file_read(r->rdi, r->rsi, r->rdx, 0, false); read_step_break = false; break;   /* lock3b: steps */
     case 1: r->rax = file_write(r->rdi, r->rsi, r->rdx, 0, false); break;
-    case 2: open_mode = (uint32_t)r->rdx; r->rax = file_open((uint64_t)-100, r->rdi, r->rsi, r->rdx); break;
-    case 85: open_mode = (uint32_t)r->rsi; r->rax = file_open((uint64_t)-100, r->rdi, 0x241, r->rsi); break;
+    case 2: r->rax = file_open((uint64_t)-100, r->rdi, r->rsi, r->rdx); break;
+    case 85: r->rax = file_open((uint64_t)-100, r->rdi, 0x241, r->rsi); break;
     case 3: r->rax = fd_close(r->rdi); break;
     case 7: case 23: case 213: case 232: case 233: case 270: case 271: case 281: case 284: case 290: case 291: r->rax = event_call(r); break;
     case 32: { struct open_file* f = file_get(r->rdi); r->rax = f ? fd_install(f, 0, false) : -9; break; }
@@ -4075,7 +4245,7 @@ struct registers* native_dispatch(struct registers* r) {
         else { uput32(r->rdx, (uint32_t)(f->kind == FD_INET ? inet_available(f->inet) : pipe_available(f->pipe))); r->rax = 0; }
         break;
     }
-    case 17: r->rax = file_read(r->rdi, r->rsi, r->rdx, r->r10, true); break;
+    case 17: read_step_break = !inner; r->rax = file_read(r->rdi, r->rsi, r->rdx, r->r10, true); read_step_break = false; break;   /* lock3b */
     case 18: r->rax = file_write(r->rdi, r->rsi, r->rdx, r->r10, true); break;
     case 162: file_sync_all(); r->rax = 0; break;
     case 169: r->rax = platform_reboot_call(r); break;
@@ -4264,7 +4434,7 @@ struct registers* native_dispatch(struct registers* r) {
             uput32(r->rdx, credentials_id(credentials_current(), call == 120, 2)); r->rax = 0;
         }
         break;
-    case 257: open_mode = (uint32_t)r->r10; r->rax = file_open(r->rdi, r->rsi, r->rdx, r->r10); break;
+    case 257: r->rax = file_open(r->rdi, r->rsi, r->rdx, r->r10); break;
     case 95: case 132: case 133: case 235: case 259: case 261: case 280:
         r->rax = vfs_call(r); break;
     case 155: case 165: case 166: r->rax = mount_call(r); break;   /* pivot_root, mount, umount2 (mount.c) */
@@ -4299,7 +4469,7 @@ struct registers* native_dispatch(struct registers* r) {
     case 100: r->rax = task_times(r->rdi); break;
     case 253: case 254: case 255: case 294: r->rax = inotify_call(r); break;
     case 27: r->rax = memory_core(r->rdi, r->rsi, r->rdx); break;
-    case 101: r->rax = task_ptrace(r->rdi, (int64_t)(int32_t)r->rsi, r->rdx, r->r10); break; /* ptrace subset (process.c) */
+    case 101: r->rax = task_ptrace(r->rdi, (int64_t)(int32_t)r->rsi, r->rdx, r->r10); break; /* ptrace (ptrace.c) */
     case 310: case 311: { int64_t task_process_vm(struct registers* r, bool write); r->rax = task_process_vm(r, r->rax == 311); break; }   /* process_vm_readv/writev (process.c) */
     case 317: r->rax = seccomp_syscall(r); break; /* seccomp(2): strict/filter/notify (seccomp.c) */
     case 0x6B01: { extern int64_t kguard_probe_smap(uint64_t); r->rax = (uint64_t)kguard_probe_smap(r->rdi); break; } /* kguard.c: stray SMAP read (test only) */
@@ -4395,15 +4565,18 @@ struct registers* native_dispatch(struct registers* r) {
 /* The common syscall exit: restart after a SA_RESTART handler, then deliver signals (BKL held). */
 struct registers* native_syscall_finish(struct registers* r, uint64_t call) {
     task_syscall_mark(NULL, -1);   /* kabi3 */
+    if (__builtin_expect(ptrace_active, 0) && task_ptraced()) task_ptrace_syscall_exit(r, call);   /* app3b: syscall-exit stop */
     if (!user_range(r->rip, 1) || !user_range(r->rsp, 1)) { user_termination_signal = 11; user_result = 139; return NULL; }
     r->flags &= ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18));
+    unsigned again = 0;   /* the call runs again: 1 also after a handler with SA_RESTART, 2 only after a stop */
     if ((int64_t)r->rax == -4 && (call == 0 || call == 1 || call == 16 || call == 19 || call == 20 || (call >= 42 && call <= 47) || call == 61 || call == 247 || call == 288 || call == 307 ||
         (call == 202 && !r->r10) || call == 73 || (call == 72 && (r->rsi == 7 || r->rsi == 38))) && signals_should_restart()) {
-        r->rax = call; r->rip -= 2;
-    } else if ((int64_t)r->rax == -4 && (call == 7 || call == 23 || call == 34 || call == 130 || call == 270 || call == 271) && signals_stop_pending()) {
-        r->rax = call; r->rip -= 2;
+        r->rax = call; r->rip -= 2; again = 1;
+    } else if ((int64_t)r->rax == -4 && (call == 7 || call == 23 || call == 34 || call == 130 || call == 270 || call == 271 ||
+                                         call == 35 || call == 230 || (call == 202 && r->r10)) && signals_stop_pending()) {
+        r->rax = call; r->rip -= 2; again = 2; task_restart_arm(call);   /* the timed ones keep their deadline */
     }
-    return signal_dispatch(r);
+    return signal_dispatch_restart(r, again);
 }
 
 struct elf_header {
@@ -4610,6 +4783,7 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
     words[wi++] = 0; memcpy(words + wi, aux, sizeof(aux));
     uint64_t sp = (cursor - words_size) & ~15ULL;
     if (!copy_into(root, sp, words, words_size)) goto bad;
+    space->auxv_start = sp + ((uint64_t)argc + envc + 3) * 8; space->auxv_end = space->auxv_start + sizeof(aux);   /* app3b: /proc/PID/auxv */
     *loaded = (struct loaded_image){space, entry, sp}; result = 0; space = NULL;
 bad:
     space_activate(saved_space);
@@ -4962,6 +5136,7 @@ struct kernel_counters kstat;
 void native_io_poll(void) {
     static uint64_t last; static struct block_stats previous; static struct kernel_counters kprev;
     usb_poll(); /* USB events, hot-plug worker, key repeat (BSP only, like the other device polls) */
+    { void virtio_input_poll(void); virtio_input_poll(); }   /* desk3b: virtio-input event queues (virtio_input.c) */
     kmsg_poll(); /* wake /dev/kmsg readers (put() itself never wakes) */
     hwnode_poll(native_clock_ns()); /* cameras, force-feedback durations (hwnode.c) */
     timekeeping_poll(); /* end a finished adjtime slew */
@@ -5065,6 +5240,7 @@ void kernel64_main(void) {
     if (!have_disk) have_disk = disk_root_present();
     kernel_pages=memory_used_pages();
     hwnode_init(); /* /dev/uinput; the virtual camera when booted with vcam (hwnode.c) */
+    { void virtio_input_init(void); virtio_input_init(); kernel_pages = memory_used_pages(); }   /* desk3b: virtio-multitouch/tablet/keyboard (virtio_input.c) */
     usb_init(); kernel_pages = memory_used_pages(); /* xHCI + boot-time USB devices (PCI was scanned above) */
     { bool md_boot(void); bool cryptroot_boot(void); bool lvm_boot(void); bool verity_boot(void);   /* md (md.c), LUKS (cryptroot.c), LVM (lvm_boot.c), dm-verity (dm_verity.inc), stacked, then a hibernation image */
       if (!have_disk) { bool md = md_boot(), unlocked = cryptroot_boot(), lvm = lvm_boot(), verity = verity_boot();
@@ -5234,6 +5410,13 @@ void kernel64_main(void) {
             check(run_file("/bin/audit64", 'p') == 0, "audit: syscall cost");
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "audit campaign pages reclaimed");
             say("[64] AUDIT CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-ptrace", &writeback_test)) { /* app3b: ptrace(2) campaign (tests/test_x64_ptrace.py) */
+            credentials_boot_root(true);
+            check(run_file("/bin/ptrace64", '0') == 0, "ptrace: stops, events, registers, breakpoints, SEIZE, threads, refusals");
+            credentials_boot_root(false);
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "ptrace campaign pages reclaimed");
+            say("[64] PTRACE CAMPAIGN DONE\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-kabi3", &writeback_test)) { /* io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py) */
             check(run_file("/bin/kabi3", '0') == 0, "kabi3: io_uring, rseq, POSIX mqueue, openat2, splice, statmount/listmount, threaded exec");

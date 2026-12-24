@@ -9,9 +9,8 @@
 #define WINEAPPS_ICON_BASE 1000    /* ui_icon ids 1000.. draw their icons */
 #define WINEAPPS_MAX 96
 
-/* Rebuild the shell registry: the fixed apps followed by the visible .desktop entries under .local/share/applications in
- * the active session's home (Wine's winemenubuilder output), of that session's user only. Returns the number of Windows
- * programs. */
+/* Rebuild the shell registry: the fixed apps followed by the visible .desktop entries under
+ * $HOME/.local/share/applications (Wine's winemenubuilder output). Returns the number of Windows programs. */
 int wineapps_refresh(const ui_app_t* fixed, int fixed_count, int dock_count);
 /* Start the program behind a WINEAPPS_ACTION_BASE action as the active session's user; returns its pid (0: not a program
  * action, <0: failed). */
@@ -25,4 +24,5 @@ bool wineapps_is_android(int action);   /* an Android app (android-session's ent
 /* The listed Android app PACKAGE's icon as size x size ARGB (cached; NULL: not listed or no icon). Windows of Android
  * apps have the app_id "waydroid.<package>" (Waydroid's hwcomposer). */
 const uint32_t* wineapps_package_icon(const char* package, int size);
+bool wineapps_system(int action);       /* an installed application's .desktop entry (neither Windows nor Android) */
 #endif

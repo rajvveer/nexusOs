@@ -6221,3 +6221,222 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   `tests/ci.py boot` (kernel self-tests, Linux ABI, block I/O, ext4 in QEMU without hardware virtualisation) run; logs and
   images are kept for 14 days. The actions are pinned by commit, the job has read access only and no secrets: releases are
   signed on the owner's PC. `tests/ci.py` works the same on any PC; its lists are written by hand (see its header).
+
+## System calls without the big kernel lock, lazy TLB, lock breaks (lock3b, 2026-12-24)
+
+What takes the big kernel lock (BKL) most often no longer does, and what holds it long lets others in between. There is no
+new lock and the lock order is unchanged (see "Finer kernel locking").
+
+- **Calls that run before trap64 takes the BKL** (`nobkl.c`): getpid, gettid, getcpu, sched_getaffinity(0), sched_yield,
+  time, gettimeofday, clock_gettime/clock_getres (not the CPU-time clocks), getrandom (up to 64 KiB); private futexes also
+  with a timeout (`process.c` `task_futex_fast`; a wake-up that is neither FUTEX_WAKE nor the timeout goes on under the BKL
+  with the same deadline: `futex_wait_until`); anonymous private mmap (not MAP_FIXED/MAP_LOCKED), mprotect and madvise
+  (hints, DONTNEED, FREE) on anonymous private areas (`vm_nobkl.inc`, under the caller's own `vm_lock`). The rseq update at
+  the return to user mode runs without it too (`rseq_user_return_unlocked`).
+  - Anything unusual (errors, file or shared mappings, mlockall, an uninitialised CRNG) returns `NOBKL_SLOW` and takes the
+    locked path, which decides and reports. **A change to one of these calls belongs in both places.**
+  - Seccomp: only when every filter of the chain returns ALLOW (`seccomp_allows_unlocked`); any other action takes the
+    locked path, which evaluates the chain again. Traced tasks always take the locked path (ptrace stops).
+  - A user copy that faults inside such a call goes to `space_fault_fast`, else to the locked fault path (EFAULT through
+    the uaccess fixup as everywhere).
+- **Areas**: the unlocked mprotect splits and merges areas like the locked one, but frees none: other CPUs walk a space's
+  list with the BKL alone (/proc/PID/maps, renames of mapped files). A merged-away area waits on `address_space.retired`
+  until a locked mprotect/munmap behind the I/O barrier (`areas_reap`; 16 of them send the next mprotect there).
+- **Unmapping** (`space_zap`): frames and page tables go back to the allocator only after the TLB shootdown, 512 at a time.
+- **Lazy TLB** (`smp.c`): a shootdown that freed no page table (mprotect, copy-on-write, unmapped leaves) marks a CPU that
+  idles as stale instead of waking it with an interrupt; it flushes in `smp_tlb_idle_exit` before it runs a task (Dekker
+  order on `cpus[].idle` and `tlb_stale`). Freed page tables and dying spaces interrupt every CPU as before: an idle CPU's
+  paging-structure caches may still point into them.
+- **Lock breaks** (`kernel_lock_break`: only when another CPU spins for the BKL): read/pread of cached files every 256 KiB
+  (not when a dup, a thread or a child shares the file position), the exit of a process every 16 page tables
+  (`space_exit_mappings`). As on Linux a parent can now see its child between exit and zombie, so wait4 may return EINTR
+  for a handler without SA_RESTART there.
+- **Wake-up interrupts** for idle CPUs are sent when the waker leaves its lock section (`wake_ipi_flush`), except to a CPU
+  that polls in its idle loop.
+
+| Path | Lock now | Rule |
+|---|---|---|
+| ids, clocks, getcpu, own affinity | none | no kernel globals (`active_space` ...), no other task |
+| getrandom | the CRNG's own locks | up to 64 KiB, CRNG ready |
+| sched_yield, private futex | `sched_lock` | a possible signal: the BKL decides |
+| mmap/mprotect/madvise, anonymous private | own `vm_lock` | no user memory and no BKL while it is held; no area is freed |
+| user copy that faults in such a call | own `vm_lock`, or the BKL | no spinlock held at the copy |
+| lazy shootdown | `tlb_lock` | only when no page-table page was freed |
+
+Switches (kernel command line): `nobkl=off` turns everything off (every call takes the BKL again; for A/B runs and as an
+escape hatch), `lock3b.nolazytlb`, `lock3b.nowakedefer`, `lock3b.nobreak`, `lock3b.nofutexto` one part each.
+
+Tests: `python -I tests/test_x64_lockbench.py WORK [--smp 1,2,4] [--quick] [--perfprof] [--debug] [--tree BASE]` boots
+`lockbench_user.c` as init: throughput per call and thread count with checked results, contention with exact totals (eventfd,
+pipe, futex, epoll), the unlocked calls against /proc/self/maps readers and forks, timed futexes with blocked signals, a big
+read beside busy threads, hackbench and a parallel build. `--debug` fails on any lockdep, leak or watchdog report.
+`tests/lock_ab.py` compares two trees with interleaved runs (also `tests/perf_desktop.py --perfprof`, which reports the BKL's
+wait and hold time per second); `tests/ltp_compare.py` compares two LTP summaries.
+
+Limits: munmap, brk, fork, execve, pipes, sockets, epoll/poll, eventfd and every filesystem call still take the BKL;
+hackbench on 4 CPUs is bound by it and by `sched_lock`.
+## Automatic NexusOS updates (2026-12-24)
+
+The system looks for new versions of itself, fetches them and installs them when the user agrees. The A/B slots, the trial
+boot and the rollback are the ones described above ("Core updates"); new is everything before `nexus-update apply`.
+
+- **Version**: `arch/x86_64/RELEASE` (one line, dpkg ordering, e.g. `2026.12.24`; later on the same day `2026.12.24.2`).
+  `sysinstall.py` installs it as `/usr/lib/nexus/release`: the version of the factory slot, i.e. of the kernel on the ESP and
+  /sbin/init. A slot that was updated has its own VERSION. `nexus-update status`, About NexusOS and Settings > System Upgrade
+  show the running one. Raise RELEASE with every version that is published or installed.
+- **Channel index** (`update_bundle.py`, header): `nexusos-stable.txt` (channel, version, date, bundle name + bytes + SHA-256,
+  notes) with a detached signature of the release key, next to the bundle at `SOURCE`. Default `SOURCE` is the newest GitHub
+  release of the project; `/etc/nexus/update.conf` changes SOURCE, CHANNEL and AUTO (`download`, `check`, `off`).
+- **Publishing** (owner's PC, the release key stays there):
+  1. raise `arch/x86_64/RELEASE`, build (`build.py build`, `aurora.py build`), test;
+  2. `python -I arch/x86_64/update_bundle.py publish-folder D:/release --note "What is new"` makes bundle, index, signatures
+     and SHA256SUMS, checks them like a system would and prints the files;
+  3. upload these files together as one GitHub release that is marked as the latest. A later release without them would take
+     the updates away (`releases/latest`), so every "latest" release needs them. `verify DIR` checks a folder again.
+  To withdraw a version, publish an older one with `--bundle OLD.nxu`: systems that only downloaded the bad one drop it.
+- **On the system** (`services/nexus-update`): `check`, `download`, `upgrade [--restart]`, `auto`; exit status 3 nothing newer,
+  4 not possible here, 5 no usable connection, 6 refused, 7 no space, 8 another run. `nexus-update-fetch.timer` runs `auto`
+  10 minutes after the start and every 5 hours (plus up to an hour at random); one answer in 20 hours is enough, offline it is
+  silent. Nothing is ever installed without the user: an update needs a restart.
+- **What is checked, in this order** (the network and the server are the attacker, the signing key is not):
+  1. the index signature, before any of its values is used; its first line keeps a signed bundle MANIFEST from being passed off
+     as an index, and the other way round; the channel must be the configured one;
+  2. the date: an index older than the newest one seen is refused (`seen-CHANNEL`), so a server cannot offer an old version with
+     a known hole again; the version must be newer than the running one;
+  3. the bundle: never more than the signed size is written, then size and SHA-256 of the index, then the bundle's own
+     signature and version; `apply` checks every member against the signed manifest again before a slot is touched;
+  4. addresses: https only, also for every redirect (followed by the script, not by wget); http only if SOURCE itself is http.
+  wget runs as `_apt` without capabilities and new privileges, and gets no file but its log: root's `head` stores what comes
+  through the pipe. One run at a time (`flock`, a lock only root can open). What an attacker can still do: answer nothing, or
+  keep answering with the newest index the system knows (a system that never had one: with any genuine one that is newer than
+  what it runs). `status` and Software show when the server last answered.
+- **Broken connections** are resumed (byte ranges), by the next run too; a resumed file with a wrong SHA-256 is fetched once more
+  from the start (a power cut leaves zeros). A version that was rolled back is not fetched again by the timer.
+- **Not possible** without the UEFI loader's slots: BIOS starts, FAT32 roots, encrypted (LUKS) or LVM roots, a separate /boot.
+  The commands and Software say so. `/sys/firmware/efi` (with `fw_platform_size`) exists on UEFI starts now.
+- **Desktop**: `/var/lib/nexus/update/state` (world-readable, replaced atomically) is all the user interface reads
+  (`aurora_update.c`). Software > Updates starts with a NexusOS card (`draw_core`); its buttons run `nexus-pkg-helper
+  system-download` and `system-upgrade` through sudo with apt's progress lines. `aurora_update_notice.c` (in Aurora) tells once:
+  an update is ready, NexusOS was updated, an update did not start.
+- **Limits**: a bundle holds the kernel, Aurora and the loader, not `aurora-app`, nexusd, the scripts or Debian packages (those
+  come with apt, or with a new installation). There is no information about metered connections in NexusOS: AUTO=check or off.
+- **Tests**: `tests/test_update_script.py` (the real script in dash on the host, a server that lies: `tests/update_server.py`;
+  no VM), `tests/test_x64_update.py` (the same server with the real wget over http and https, install, trial boot, rollback),
+  `tests/test_x64_update_ui.py` (Software from "Check for updates" to the restart and the new version). All make their own keys.
+## Desktop: disk service, touch, remote desktop input, capture by dma-buf, camera permission (merged 2026-12-24)
+
+This replaces what earlier sections say about users mounting USB media themselves, the USB drive's owner and BLKRRPART,
+Disk Utility on FAT32 desktops, denied camera users being stopped, and the open points dma-buf capture, wlr-screencopy,
+ConnectToEIS, touch, keysyms of other layouts, the media session and the Screenshot tool with several displays.
+
+- **Disk service** `nexus-diskd` (`nexus_diskd.c/.h`, /usr/libexec/nexus-diskd): a root process that does for the desktop
+  what udisksd does on Linux. FAT32 roots: a child of Aurora's root phase (`aurora_netstatus.c`); ext4 roots:
+  `services/nexus-diskd.service`. One request per connection on /run/nexus-diskd.sock: MOUNT, UNMOUNT, DETACH, EJECT,
+  POWEROFF, FORMAT, PARTITION, CHECK, LUKSFORMAT, UNLOCK, LOCK, HEALTH (NVMe log), LIST, PING; the format is in
+  `nexus_diskd.h`.
+- **Block devices belong to root** (`blkdev_node.c`): the desktop user has no access to raw USB drives, BLKRRPART and
+  BLKFLSBUF need CAP_SYS_ADMIN, mount(2) of a block device by a user is EPERM. The boot option
+  `mount.allow_user_block=1` brings the old mount rule back.
+- **Who may do what**: the caller is the socket peer's uid; every request is checked by `nexus-polkitd` under udisks2's
+  action names. The user at the screen (`ACTIVE[]`, prctl PR_NEXUS_SEAT) mounts, ejects, unlocks and powers off
+  removable drives without a password. Formatting, partitioning, checking, internal disks, another user's mounts and
+  unlocked volumes, and other partitions of the USB drive the system runs from need an administrator's password: the
+  service answers `AUTH-REQUIRED action`, `nexus_diskd_client.c` shows the authentication dialog and repeats the request.
+- **What the service checks itself**, whatever the client says: the node is a block device listed in /sys; the disk does
+  not hold the running system (also through dm and md; if that cannot be found out, nothing is written); the state is
+  read again after the drive's lock is held; labels follow the file system's rules; tools are started without a shell
+  and with fixed paths; mounts are always nosuid,nodev at /media/USER/LABEL. /media/USER belongs to root (0750, the
+  user's group), so nobody can swap a mount point. At most 16 requests at a time, 12 per user, 5 s to send one.
+- **Clients**: the automounter (`aurora_media.c`, never blocks, repeats while a drive is busy), Unmount and Eject in
+  Files, Disk Utility (`aurora_diskutil.c`; internal disks and LUKS now work on FAT32 desktops too) and `udisksctl`
+  (`udisksctl_user.c`: mount, unmount, unlock, lock, power-off, info, status; only where Debian's is not installed).
+  Pulling out a mounted drive unmounts it and closes its LUKS volume.
+- **Touch**: `virtio_input.c` (virtio 1.x keyboards, mice, tablets, touchscreens), multitouch slots in `evdev.c`,
+  touchscreens through uinput. Aurora (`aurora_touch.c`): wl_touch for programs that have it, else tap = click and drag;
+  two fingers scroll, three fingers sideways change the workspace.
+- **Remote desktop** (`nexus_screencast.c`): ConnectToEIS (libeis loaded at run time; media group `remotedesktop`) with
+  keyboard, pointer and touch; keysyms through the active keymap, whatever the layout; absolute motion on window
+  streams; NotifyTouch*. A session with input only shows an orange dot in the menu bar, a click ends it
+  (`aurora_remote.c`).
+- **Screen capture**: on the GPU path (`--gpu`) ext-image-copy-capture and the ScreenCast streams also take dma-bufs
+  (linear, XRGB/ARGB8888); `NEXUS_SCREENCAST_DMABUF=0` forces memfd. wlr-screencopy v3 for the same trusted programs.
+  Aurora draws with the CPU, so dma-bufs do not make sharing cheaper yet.
+- **Camera permission**: a program denied in Privacy keeps running; its open of /dev/video* fails with EACCES and a
+  stream it has ends with ENODEV (`v4l2.c`, prctl PR_NEXUS_CAMERA 0x4E585303, set by pid 1). On an older kernel it is
+  stopped as before. The rule names the program's file: a renamed copy counts as another program.
+- **Also**: PipeWire and WirePlumber for every user who signs in (`nexus_session_user.c`, ext4 installs); Screenshot on
+  every display (one file per display); installed applications (*.desktop) in Launchpad and Spotlight
+  (`aurora_wineapps.c`); programs started from there, by Open With and as login items get the X display.
+- **Updating an installed system**: the new kernel needs /usr/libexec/{nexus-diskd,nexus-polkitd} and the unit, else USB
+  drives are not mounted any more. ext4: `sysinstall.py services DISK --aurora`; FAT32: `aurora.py publish` puts them on
+  the disk. A signed update (`update_bundle.py`) carries the kernel and the desktop only: install the service first, or
+  boot with `mount.allow_user_block=1` until then.
+- **Tests**: test_x64_diskd.py (service, both roots, hostile requests, unplugging), test_x64_automount.py,
+  test_x64_usbstorage.py, test_x64_mount.py, test_aurora_diskutil.py, test_aurora_touch.py,
+  test_aurora_remotedesktop2.py (EIS), test_aurora_capture_dmabuf.py (needs a QEMU with virtio-vga-gl),
+  test_aurora_screencast.py `--gpu [--memfd]`, test_aurora_screenshot_displays.py, test_aurora_desktop_entries.py,
+  test_aurora_window_refit.py, test_aurora_privacy.py (camera, kernel option `vcam`), test_aurora_sessions.py.
+- **Limits**: no udisks2 D-Bus API, so GNOME's and KDE's disk tools find no service; one partition per drive when
+  partitioning; no SMART for SATA. ext4, NTFS and the checkers read a stick's contents in Debian's programs as root. No
+  pens, no USB multitouch screens (virtio only), no pinch gestures for programs; wlr-screencopy captures displays, not
+  windows.
+## Application compatibility: ptrace(2), /proc files, the application sweep (2026-12-24)
+
+**ptrace(2)** (`arch/x86_64/ptrace.c`, #included by process.c because it works on struct task and the scheduler) is complete
+enough for gdb, strace, valgrind, Wine's server and LTP:
+- Requests: TRACEME (the tracer is the thread that forked, as Go's debugger needs), ATTACH, SEIZE, INTERRUPT, LISTEN, PEEK/POKE
+  (a breakpoint in read-only text gets a private copy of the page; the file, the page cache and a fresh exec keep the
+  original), PEEK/POKEUSER with the debug registers, GET/SETREGS, GET/SETFPREGS, GET/SETREGSET (PRSTATUS, PRFPREG,
+  X86_XSTATE with XCR0 at byte 464), CONT, SYSCALL, SINGLESTEP, KILL, DETACH, SETOPTIONS (all PTRACE_O_* but
+  SUSPEND_SECCOMP), GETEVENTMSG, GET/SETSIGINFO, PEEKSIGINFO, GET/SETSIGMASK, GET_SYSCALL_INFO, ARCH_PRCTL.
+- Stops (wait status = code << 8 | 0x7f): signal delivery (ignored signals too: signal.c queues them for a traced thread),
+  group stops, EVENT_STOP (INTERRUPT, new children under SEIZE, an attach to a stopped process), FORK/VFORK/CLONE (the child
+  is attached before it can run), VFORK_DONE, EXEC (its message is the thread's former id; else the old SIGTRAP), EXIT,
+  SECCOMP, and system call entry/exit (before seccomp; orig_rax may be changed, or -1 to skip the call). Every stop wakes the
+  tracer's threads and sends SIGCHLD. A thread killed in an entry or seccomp stop does not make its call.
+- Single step is TF (SIGTRAP, TRAP_TRACE; over `syscall` at the call's exit), int3 is SI_KERNEL, hardware breakpoints are DR0-7
+  loaded while the thread runs (user addresses only). **#DB has its own IST stack** (`entry.asm` debug_entry, IDT vector 1,
+  TSS ist[1]): a #DB delayed by MOV SS arrives on the first instruction of a kernel entry, still on the user's stack.
+- Rules worth knowing when changing it: a tracee that was resumed but has not run yet is not stopped (`pt_stopped`); Wine's
+  server attaches to the same thread again 50 us after a detach; an attach's SIGSTOP that was not taken goes with the detach;
+  DETACH of a running tracee is ESRCH except while that SIGSTOP is pending. Every copy to or from the tracer's memory may sleep,
+  and another thread of the tracer can free the tracee meanwhile: look it up again (`pt_tracee`) before touching it. FPU states
+  with reserved MXCSR or XSAVE header bits are refused, because the restore would fault inside the scheduler.
+- Who may trace: same uid/gid and dumpable, or CAP_SYS_PTRACE in the tracee's user namespace; Yama ptrace_scope; Landlock. A
+  set-ID exec under ptrace gains nothing; a process that dropped root is not dumpable.
+- `/proc/PID/auxv` (owner only; gdb finds AT_ENTRY of position-independent programs there), `TracerPid` and State
+  `t (tracing stop)` in /proc/PID/status, State `t` in stat.
+- Tests: `tests/test_x64_ptrace.py WORK [--only smp1,smp2,whpx1,whpx2,ext4] [--kernel debug]` runs `/bin/ptrace64`
+  (`ptrace_user.c`, 32 cases, listed in its header) in the campaign `/nexus/test-ptrace`; LTP: `tests/test_x64_ltp.py WORK LTP
+  --groups ptrace --minimal`; `tests/bench_ipc.py --ptrace --storm N` for the attach storm with timings.
+- **Sleeping threads**: INTERRUPT ends a sleep as a signal does (`signals_interrupt_pending` is also true for a pending trap;
+  disk waits go on): the call unwinds, the thread stops on its way to user mode and the call runs again. So `strace -p` and
+  Android's crash_dump get an idle program at once. After INTERRUPT, an attach or SIGSTOP/SIGCONT nanosleep, clock_nanosleep,
+  poll and a futex wait with a timeout go on with their old deadline (`task_restart_note` / `_arm` / `_deadline` in process.c,
+  Linux's restart_block); epoll_wait, semop and sigtimedwait give EINTR, as on Linux. A signal that arrives during the stop and
+  has a handler still ends the call with EINTR (`signal_dispatch_restart`): programs that wait for SIGCONT need that.
+- Limits: interrupted calls show EINTR at the exit stop (no ERESTARTSYS); a seccomp SIGSYS (RET_TRAP) gives no signal stop;
+  SYSEMU and SECCOMP_GET_FILTER are EIO; no 32-bit tracees; watchpoints hit by the kernel's own user copies are not reported;
+  select, pselect and ppoll go on with the time they wrote back, not with the deadline.
+
+**Application sweep** (`tests/test_x64_appsweep.py`, guest half `tests/appsweep_guest.sh`, pinned versions
+`tests/appsweep-lock.json`): installs real applications with apt on an installed Debian ext4 system (never written: qcow2
+layers) and tries each one in the Aurora session: start, window, screenshot, one real task (convert, export, render, build,
+play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the caveat is named) / FAIL (with the cause seen).
+- `python -I tests/test_x64_appsweep.py WORK --base INSTALLED.qcow2 --batches desktop,graphics,media,dev,formats,steam|all`, or
+  `--quick` (12 applications, about 15 minutes), `--apps a,b` for some of them, `--offline` with the kept package caches;
+  `--batches diag --diag SCRIPT --pkgs "..."` runs a script as root in the session instead. Results: `WORK/<batch>/result.json`,
+  `WORK/matrix.md`, screenshots `WORK/<batch>/shots`.
+- Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has;
+  artifacts are checked by size and SHA-256; a rerun names every version that differs from the lock.
+- Matrix (Debian 13 packages, 2026-11-15; quick set again where noted in the results below):
+  - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
+    SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over
+    HTTPS, gdb, strace, valgrind, VS Code.
+  - CAVEAT: Blender (renders on the command line; the window stays grey), Thunderbird, Transmission, FileZilla (a dialog in
+    front took the one Alt+F4 of that run; the test now presses up to three).
+  - FAIL: Krita and darktable (end without a message or window), VLC (no window with the Qt interface; no PulseAudio server),
+    Audacity (stays at "Searching for plugins"), OBS (no window). Causes not found.
+  - FAIL by the test itself, corrected but not run again: File Roller (extract folder), KeePassXC (needed qtwayland5).
+  - Not run: Flathub programs, AppImages, Steam's Linux client (its launcher is a 32-bit program; the kernel runs no 32-bit
+    Linux programs).

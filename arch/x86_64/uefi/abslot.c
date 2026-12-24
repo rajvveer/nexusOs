@@ -41,11 +41,13 @@ typedef EFI_STATUS (*ab_start_image_fn)(EFI_HANDLE image, UINTN* exit_size, CHAR
 #define AB_FILE_MODE_RW 3ULL
 #define AB_BOOTCOUNT_BYTES 64
 
+struct ab_logged { uint64_t home, copy; bool escaped; };   /* a block of the volume and its copy in the journal (0: revoked) */
 struct ab_volume {
     int kind;                         /* 1: FAT through the firmware, 2: ext4 here */
     EFI_FILE* fat;
     AB_DISK_IO* disk; AB_BLOCK_IO* block; uint32_t media;
     uint64_t block_bytes, inodes_per_group, inode_bytes, desc_bytes, groups, first_data_block;
+    struct ab_logged* log; uint32_t logged;   /* ab_journal: newest last */
 };
 
 static void ab_wide(const char* path, CHAR16* out, unsigned max) {
@@ -55,11 +57,21 @@ static void ab_wide(const char* path, CHAR16* out, unsigned max) {
 }
 static uint32_t ab_u32(const uint8_t* p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t ab_u16(const uint8_t* p) { return (uint16_t)(p[0] | p[1] << 8); }
-static bool ab_disk(struct ab_volume* v, uint64_t offset, void* buffer, UINTN size) {
+static uint32_t ab_be32(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static bool ab_disk(struct ab_volume* v, uint64_t offset, void* buffer, UINTN size) {   /* within one block, once the volume is open */
+    for (uint32_t i = v->logged; i-- > 0; ) {
+        const struct ab_logged* l = &v->log[i];
+        if (l->home != offset / v->block_bytes) continue;
+        if (!l->copy) break;
+        uint64_t inside = offset % v->block_bytes;
+        if (EFI_ERROR(v->disk->read_disk(v->disk, v->media, l->copy * v->block_bytes + inside, size, buffer))) return false;
+        if (l->escaped && !inside && size >= 4) memcpy(buffer, "\xC0\x3B\x39\x98", 4);
+        return true;
+    }
     return !EFI_ERROR(v->disk->read_disk(v->disk, v->media, offset, size, buffer));
 }
 
-/* ---- ext4, read only (4 KiB-class blocks, extents, 32/64-bit descriptors; htree folders are read linearly) */
+/* ---- ext4, read only (4 KiB-class blocks, extents, 32/64-bit descriptors, the journal; htree folders are read linearly) */
 static bool ab_ext4_inode(struct ab_volume* v, uint32_t ino, uint8_t* inode /* 256 bytes */) {
     if (!ino) return false;
     uint64_t group = (ino - 1) / v->inodes_per_group, index = (ino - 1) % v->inodes_per_group;
@@ -122,6 +134,52 @@ static uint32_t ab_ext4_lookup(struct ab_volume* v, const char* path, uint8_t* i
     }
     return ino;
 }
+/* After a power cut the newest metadata is only in the journal, and part of it in place: the kernel writes it home late
+ * (ext4_journal.c) and replays the log when it mounts. The slots must be read as they are after that, or an old or
+ * half-written /boot/nexus is found: this collects the copies of all complete transactions for ab_disk. A commit block is
+ * written after a flush, so one with the right sequence number means that its transaction is there; blocks left from an
+ * older lap of the log have older numbers. */
+static void ab_journal(struct ab_volume* v, uint32_t number) {
+    uint8_t inode[256], block[4096]; uint64_t at;
+    if (v->block_bytes > sizeof(block) || !ab_ext4_inode(v, number, inode) || !(at = ab_ext4_map(v, inode, 0)) ||
+        !ab_disk(v, at * v->block_bytes, block, v->block_bytes)) return;
+    uint32_t type = ab_be32(block + 4), length = ab_be32(block + 16), first = ab_be32(block + 20), sequence = ab_be32(block + 24),
+             j = ab_be32(block + 28), features = type == 4 ? ab_be32(block + 40) : 0;
+    if (ab_be32(block) != 0xC03B3998U || (type != 3 && type != 4) || ab_be32(block + 12) != v->block_bytes || length > 1U << 20 ||
+        !j || j >= length || !first || first >= length || (features & ~0x1FU)) return;   /* j 0: an empty log */
+    bool wide = features & 2, sums = features & 0x18, third = features & 0x10;   /* 64-bit numbers, checksums, their version 3 */
+    uint32_t tag = third ? 16 : (wide ? 12 : 8) + (features & 8 ? 2 : 0), limit = (uint32_t)v->block_bytes - (sums ? 4 : 0);
+    uint32_t room = length + 8192, count = 0, complete = 0, transactions = 0;
+    struct ab_logged* log = (struct ab_logged*)allocate_outside((uint64_t)room * sizeof(*log));
+    if (!log) return;
+    for (uint32_t steps = 0; steps < length; steps++) {
+        if (!(at = ab_ext4_map(v, inode, j)) || !ab_disk(v, at * v->block_bytes, block, v->block_bytes) ||
+            ab_be32(block) != 0xC03B3998U || ab_be32(block + 8) != sequence) break;
+        type = ab_be32(block + 4);
+        if (type == 2) { complete = count; transactions++; sequence++; }
+        else if (type == 1) {   /* a descriptor: one tag for each copy that follows it */
+            for (uint32_t off = 12, flags = 0; !(flags & 8) && off + tag <= limit; off += tag + (flags & 2 ? 0 : 16)) {
+                const uint8_t* t = block + off; flags = third ? ab_be32(t + 4) : (uint32_t)t[6] << 8 | t[7];
+                j = j + 1 >= length ? first : j + 1; steps++;
+                if (count == room || !(at = ab_ext4_map(v, inode, j))) { count = room + 1; break; }
+                log[count++] = (struct ab_logged){ab_be32(t) | (third || wide ? (uint64_t)ab_be32(t + 8) << 32 : 0), at, flags & 1};
+            }
+        } else if (type == 5) {   /* revoked: freed, maybe used for file data since; older copies do not count */
+            uint32_t end = ab_be32(block + 12), width = wide ? 8 : 4;
+            for (uint32_t off = 16; off + width <= end && end <= limit && count <= room; off += width) {
+                if (count == room) { count = room + 1; break; }
+                log[count++] = (struct ab_logged){wide ? (uint64_t)ab_be32(block + off) << 32 | ab_be32(block + off + 4) : ab_be32(block + off), 0, false};
+            }
+        } else break;
+        if (count > room) { complete = 0; serial_print("[uefi] A/B the ext4 journal cannot be read\n"); break; }
+        j = j + 1 >= length ? first : j + 1;
+    }
+    v->log = log; v->logged = complete;
+    if (complete) {
+        char n[24]; serial_print("[uefi] A/B ext4 journal: "); decimal_text(complete, n); serial_print(n); serial_print(" blocks of ");
+        decimal_text(transactions, n); serial_print(n); serial_print(" transactions are not in place yet, read from the log\n");
+    } else bs->free_pages((uint64_t)log, ((uint64_t)room * sizeof(*log) + 4095) / 4096), v->log = NULL;
+}
 static bool ab_ext4_open(struct ab_volume* v) {
     uint8_t sb[1024];
     if (!ab_disk(v, 1024, sb, sizeof(sb)) || ab_u16(sb + 0x38) != 0xEF53) return false;
@@ -134,6 +192,7 @@ static bool ab_ext4_open(struct ab_volume* v) {
     uint64_t blocks = ab_u32(sb + 4) | ((incompat & 0x80) ? (uint64_t)ab_u32(sb + 0x150) << 32 : 0), per_group = ab_u32(sb + 0x20);
     if (!v->inodes_per_group || !per_group || !v->inode_bytes) return false;
     v->groups = (blocks - v->first_data_block + per_group - 1) / per_group;
+    if ((ab_u32(sb + 0x5C) & 4) && (incompat & 4) && ab_u32(sb + 0xE0)) ab_journal(v, ab_u32(sb + 0xE0));   /* mounted when the power went */
     return true;
 }
 

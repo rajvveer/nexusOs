@@ -2,7 +2,9 @@
  * The mode comes from argv[1] or /nexus/stab-mode (several, comma separated). Kernel triggers are the stab.probe
  * syscalls 0x6B10..0x6B19 (crashlog.c stab_probe; ENOSYS without the boot option). Output: "STAB PASS name" /
  * "STAB FAIL name: why" lines on the console, "STAB DONE" at the end.
- *   user        user crash report for a SIGSEGV (no core: RLIMIT_CORE 0) and an ELF core file + WCOREDUMP for SIGABRT
+ *   user        user crash report for a SIGSEGV (no core: RLIMIT_CORE 0) and an ELF core file + WCOREDUMP for SIGABRT;
+ *               a core file is a new file, whatever had its name (a hard link, a symbolic link, a file of root), it has
+ *               holes for pages nobody touched, and RLIMIT_CORE cuts it short
  *   oops        a kernel oops in a child (kguard kills it) -> oops-*.txt written by watchdogd
  *   softlockup  8 s in the kernel without a scheduler pass (boot option watchdog_thresh=3) -> softlockup-*.txt
  *   hung        25 s in uninterruptible sleep (hung_task_timeout_secs=5) -> hungtask-*.txt
@@ -22,9 +24,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -62,6 +67,74 @@ static int wait_file(const char* dir, const char* prefix, const char* needle, in
 static int child_status(pid_t pid) { int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {} return status; }
 
 static volatile uint64_t core_marker;
+/* The dying child: files in /tmp have to be its own (a FAT root gives them all to one user), or there is no core file. */
+static void core_child(rlim_t limit) {
+    struct rlimit l = {limit, RLIM_INFINITY}; struct stat st;
+    if (setrlimit(RLIMIT_CORE, &l) || chdir("/tmp") || stat("/tmp", &st)) _exit(3);
+    if (st.st_uid && (setresgid(st.st_gid, st.st_gid, st.st_gid) || setresuid(st.st_uid, st.st_uid, st.st_uid) || prctl(PR_SET_DUMPABLE, 1))) _exit(4);
+}
+static int core_result(pid_t pid, const char* name, int* dumped, struct stat* st) {   /* reap; what core.<pid> is now */
+    char core[64]; snprintf(core, sizeof(core), "/tmp/core.%d", pid); int status = child_status(pid);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGABRT) { char why[64]; snprintf(why, sizeof(why), "wait status %x", status); fail(name, why); return 0; }
+    *dumped = WCOREDUMP(status) != 0; if (lstat(core, st)) memset(st, 0, sizeof(*st));
+    return 1;
+}
+static void core_files(void) {
+    static const char text[] = "keep these bytes\n"; struct stat st, victim; struct statfs fs; char core[64], back[64]; int dumped = 0;
+    int ext4 = !statfs("/tmp", &fs) && fs.f_type == 0xEF53;
+    for (int kind = 0; kind < 2; kind++) {   /* 0: another name of a file of ours (FAT: that file itself); 1: a symbolic link to it */
+        const char* name = kind ? "core-symlink" : "core-existing";
+        unlink("/tmp/keep"); int fd = open("/tmp/keep", O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0 || write(fd, text, sizeof(text)) != (ssize_t)sizeof(text) || (!stat("/tmp", &st) && st.st_uid != geteuid() && fchown(fd, st.st_uid, st.st_gid))) { fail(name, strerror(errno)); close(fd); continue; }
+        pid_t pid = fork();
+        if (!pid) {
+            core_child(RLIM_INFINITY); snprintf(core, sizeof(core), "core.%d", (int)getpid());
+            if (kind ? symlink("/tmp/keep", core) : link("/tmp/keep", core) && rename("/tmp/keep", core)) _exit(5);
+            abort();
+        }
+        if (core_result(pid, name, &dumped, &st)) {
+            memset(back, 0, sizeof(back));
+            if (fstat(fd, &victim) || victim.st_size != (off_t)sizeof(text) || pread(fd, back, sizeof(back), 0) != (ssize_t)sizeof(text) || memcmp(back, text, sizeof(text)))
+                fail(name, "the file that had the name was written");
+            else if (!dumped || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size < 4096 || st.st_ino == victim.st_ino) fail(name, "no new core file");
+            else pass(name);
+        }
+        snprintf(core, sizeof(core), "/tmp/core.%d", pid); unlink(core); unlink("/tmp/keep"); close(fd);
+    }
+    if (ext4) {   /* somebody else's file in a sticky directory has the name: it stays, and there is no core file */
+        int p[2]; pid_t pid = pipe(p) ? -1 : fork();
+        if (!pid) {
+            struct rlimit all = {RLIM_INFINITY, RLIM_INFINITY}; char c;
+            if (setrlimit(RLIMIT_CORE, &all) || chdir("/tmp") || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000) || prctl(PR_SET_DUMPABLE, 1) || read(p[0], &c, 1) != 1) _exit(3);
+            abort();
+        }
+        snprintf(core, sizeof(core), "/tmp/core.%d", pid);
+        int fd = open(core, O_RDWR | O_CREAT | O_EXCL, 0666); if (fd < 0 || fchmod(fd, 0666) || write(fd, text, sizeof(text)) < 0 || write(p[1], "x", 1) != 1) fail("core-foreign", strerror(errno));
+        if (core_result(pid, "core-foreign", &dumped, &st)) {
+            if (dumped || st.st_uid || st.st_size != (off_t)sizeof(text)) fail("core-foreign", "written into a file of another user"); else pass("core-foreign");
+        }
+        unlink(core); close(fd); close(p[0]); close(p[1]);
+        /* 64 GiB of address space with two pages in it: quickly done, and next to nothing on the disk */
+        struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); pid = fork();
+        if (!pid) {
+            core_child(RLIM_INFINITY); size_t size = 64ULL << 30;
+            char* m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (m == MAP_FAILED) _exit(5);
+            m[4096] = 1; m[size / 2] = 1; abort();
+        }
+        if (core_result(pid, "core-sparse", &dumped, &st)) {
+            clock_gettime(CLOCK_MONOTONIC, &b);
+            printf("STAB core-sparse: %lld bytes, %lld on disk, %lld ms\n", (long long)st.st_size, (long long)st.st_blocks * 512, (long long)(b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+            if (!dumped || st.st_size < (64LL << 30) || st.st_blocks > (32 << 20) / 512) fail("core-sparse", "not sparse"); else pass("core-sparse");
+        }
+        snprintf(core, sizeof(core), "/tmp/core.%d", pid); unlink(core);
+    }
+    pid_t pid = fork();
+    if (!pid) { core_child(65536); abort(); }
+    if (core_result(pid, "core-limit", &dumped, &st)) {
+        if (!dumped || !st.st_size || st.st_blocks * 512 > 65536 + 16384) fail("core-limit", "RLIMIT_CORE was not kept"); else pass("core-limit");
+    }
+    snprintf(core, sizeof(core), "/tmp/core.%d", pid); unlink(core);
+}
 static void mode_user(void) {
     char dir[256], path[512]; snprintf(dir, sizeof(dir), "%s/user", archive_dir());
     pid_t pid = fork();
@@ -82,8 +155,7 @@ static void mode_user(void) {
     mkdir("/tmp", 0777);
     pid = fork();
     if (!pid) {
-        struct rlimit all = {RLIM_INFINITY, RLIM_INFINITY}; setrlimit(RLIMIT_CORE, &all);
-        if (chdir("/tmp")) _exit(3);
+        core_child(RLIM_INFINITY);
         core_marker = 0x5354414243524153ULL;   /* "SARCBATS" */
         abort();
     }
@@ -115,7 +187,7 @@ static void mode_user(void) {
         else if (!marker) fail("user-core", "the child's memory is not in the core");
         else pass("user-core");
     }
-    free(elf); unlink(core);
+    free(elf); unlink(core); core_files();
 }
 static void mode_oops(void) {
     pid_t pid = fork();

@@ -10,7 +10,8 @@ int32_t sysctl_ip_forward = 0, sysctl_ip_default_ttl = 64, sysctl_local_port_low
 int32_t sysctl_icmp_echo_ignore_all = 0, sysctl_icmp_ratelimit = 1000, sysctl_icmpv6_ratelimit = 1000, sysctl_ip_nonlocal_bind = 0;
 int32_t sysctl_ipv6_nonlocal_bind = 0, sysctl_bindv6only = 0, sysctl_somaxconn = 4096, sysctl_icmpv6_echo_ignore_all = 0;
 int32_t sysctl_ip6frag_time = 60, sysctl_ip6frag_high_thresh = 262144, sysctl_ip6frag_low_thresh = 196608;
-int32_t sysctl_rmem_max = 212992, sysctl_wmem_max = 212992, sysctl_rmem_default = 212992, sysctl_wmem_default = 212992;
+/* [rw]mem_max: 4 MiB as Linux since 6.18; a datagram here is charged whole pages, so the older 208 KiB would hold few */
+int32_t sysctl_rmem_max = 4194304, sysctl_wmem_max = 4194304, sysctl_rmem_default = 212992, sysctl_wmem_default = 212992;
 int32_t sysctl_tcp_syncookies = 1, sysctl_udp_rmem_min = 4096, sysctl_neigh_gc_thresh3 = 1024, sysctl_flowlabel_consistency = 1;
 int32_t sysctl_auto_flowlabels = 1;
 static int32_t ip_dynaddr, tcp_fin_timeout = 60, tcp_keepalive_time = 7200, tcp_keepalive_intvl = 75, tcp_keepalive_probes = 9,

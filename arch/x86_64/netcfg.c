@@ -2,6 +2,7 @@
  * nexus-netd client. Compiled into nexus-netd (root) and, through aurora_network.c, into aurora-app. */
 #define _GNU_SOURCE
 #include "netcfg.h"
+#include "privileged.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -314,8 +315,7 @@ static int run_nft_file(void) {
     if (access("/usr/sbin/nft", X_OK)) return -ENOENT;
     pid_t child = fork(); if (child < 0) return -errno;
     if (!child) { int null = open("/dev/null", O_RDWR); if (null >= 0) { dup2(null, 1); dup2(null, 2); } execl("/usr/sbin/nft", "nft", "-f", NFT_CONF, (char*)NULL); _exit(127); }
-    int status = 0; while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -EIO;
+    return child_status(child) ? -EIO : 0;
 }
 int netcfg_apply(const struct netcfg* s, bool boot, const struct netcfg* old, char* message, size_t size) {
     int errors = 0, e;
@@ -357,7 +357,7 @@ bool netd_request(const char* request, char* reply, size_t size, bool interactiv
         _exit(2);
     }
     if (pid < 0) return true;
-    int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { snprintf(reply, size, "DENIED %s", WIFEXITED(status) && WEXITSTATUS(status) == 1 ? "cancelled" : "not-authorized"); return true; }
+    int status = child_status(pid);
+    if (status) { snprintf(reply, size, "DENIED %s", status == 1 ? "cancelled" : "not-authorized"); return true; }
     return netd_exchange(request, reply, size);
 }

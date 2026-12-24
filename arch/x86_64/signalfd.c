@@ -14,7 +14,7 @@
 
 #define NSEC 1000000000ULL
 #define UNBLOCKABLE ((1ULL << 8) | (1ULL << 18))
-struct signalfd { struct signalfd *next, *prev; uint64_t mask; };
+struct signalfd { struct signalfd *next, *prev; uint64_t mask, id; };   /* id: st_ino */
 static struct kslab signalfd_slab = {.size = sizeof(struct signalfd)};
 static struct signalfd* signalfds;
 static struct signal_state* evaluation;   /* signalfd_queued: whose pending signals readiness is evaluated against */
@@ -87,7 +87,7 @@ static void signalfd_release(void* object) {
     kslab_free(&signalfd_slab, s);
 }
 static void signalfd_stat(void* object, struct linux_stat* stat) {
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
+    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = ((struct signalfd*)object)->id; stat->nlink = 1; stat->mode = 0600;
     stat->uid = credentials_visible_id(credentials_kernel_id(credentials_current(), false, 1), false);
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }
@@ -96,6 +96,7 @@ static unsigned signalfd_fdinfo(void* object, char* out, unsigned capacity) {
     return kfmt(out, capacity, 0, "sigmask:\t%016llx\n", ((struct signalfd*)object)->mask);
 }
 static const struct object_operations signalfd_operations = {signalfd_io, signalfd_ioctl, signalfd_ready, signalfd_source, signalfd_release, signalfd_stat};
+bool signalfd_descriptor(struct open_file* description) { return fd_object(description, &signalfd_operations) != NULL; }
 unsigned signalfd_fdinfo_text(struct open_file* description, char* out, unsigned capacity) {   /* kernel.c fd_information_text */
     void* object = fd_object(description, &signalfd_operations); return object ? signalfd_fdinfo(object, out, capacity) : 0;
 }
@@ -110,7 +111,7 @@ static int64_t signalfd_call(int32_t fd, uint64_t mask_address, uint64_t size, u
         s->mask = mask; changed(s); return fd;
     }
     struct signalfd* s = kslab_alloc(&signalfd_slab); if (!s) return -12;
-    s->mask = mask;
+    static uint64_t last_id; s->mask = mask; s->id = ++last_id;
     int result = fd_create_object(&signalfd_operations, s, 2 | (flags & (0x800 | 0x80000)), "anon_inode:[signalfd]");
     if (result < 0) { kslab_free(&signalfd_slab, s); return result; }
     s->next = signalfds; if (signalfds) signalfds->prev = s; signalfds = s;
