@@ -252,7 +252,7 @@ int mnt_lookup_status(const char* path, fat32_file_t* out) {
     if (!translate(path, &t)) { int r = disk_lookup_status(path, out); if (!r) out->mount = 0; return r; }
     if (!t.fs) { int r = disk_lookup_status(t.full, out); if (!r) { out->mount = 0; if (!t.rest[0]) strcpy(out->name, t.m->root_name); } return r; }
     int error = fs_lookup(t.m, t.fs, t.rest, out);
-    return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : error == -107 ? -107 : -5;
+    return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : t.fs->ops && (t.fs->ops->flags & MOUNT_FUSE) ? error : -5;   /* a daemon's own words (ENOTCONN: it is gone) */
 }
 int mnt_refresh_file(fat32_file_t* file) {
     if (!file->mount) return disk_refresh_file(file);

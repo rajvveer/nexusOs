@@ -139,7 +139,7 @@ static void enqueue(struct conn* c, struct request* r) {
  * Work on everybody's behalf (task_daemon_patience: the flusher, sync(2), the end of a detached mount) gives up after a
  * while. Its request stays with the daemon, whose next answer shows that it is back; until then such work leaves it alone. */
 static int await(struct conn* c, void* channel, uint64_t until) {
-    int e = task_wait_channel_killable_until(channel, until); if (e == -110) c->silent = true; return e;
+    int e = kernel_io_wait(channel, until, true); if (e == -110) c->silent = true; return e;
 }
 /* Is a write of that file, whose caller did not wait for the answer, still on its way? A newer one must not overtake it. */
 static bool write_late(const struct conn* c, const struct request* r) {

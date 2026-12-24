@@ -262,6 +262,9 @@ static uint8_t* map_file(const char* path, size_t size, int prot, int flags) {
 }
 
 static int peek(const void* p) { return *(const volatile uint8_t*)p; }
+static void store(struct fs* f, int how) {   /* stays until it is killed: munmap and exit would wait until its data is written */
+    (void)how; map_file(at(f, "two"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED)[1000] = 99; f->ready = f->ready + 1; for (;;) pause();
+}
 
 /* ---------------- plain use: read, write, mmap, msync, names; also as another user in a mount namespace ---------------- */
 static uint8_t data[200000];
@@ -353,6 +356,8 @@ static void case_errors(void) {
     f->error[FUSE_READ] = 0; CHECK(read(fd, data, 4096) == 4096 && patterned(data, 8, 0, 4096)); close(fd);
     f->error[FUSE_OPEN] = f->error[FUSE_ACCESS] = EACCES; CHECK(open(at(f, "slow-bad"), O_RDONLY) == -1 && errno == EACCES);   /* it decides about every open, not only about the first */
     CHECK(access(at(f, "slow-bad"), R_OK) == -1 && errno == EACCES); f->error[FUSE_OPEN] = f->error[FUSE_ACCESS] = 0; CHECK(!access(at(f, "slow-bad"), R_OK));   /* (ENOSYS now: no opinion) */
+    struct stat st; f->error[FUSE_LOOKUP] = EIO; CHECK(stat(at(f, "slow-none"), &st) == -1 && errno == EIO); f->error[FUSE_LOOKUP] = EACCES; CHECK(open(at(f, "slow-none"), O_CREAT | O_RDWR, 0600) == -1 && errno == EACCES);
+    f->error[FUSE_LOOKUP] = 0; CHECK(stat(at(f, "slow-none"), &st) == -1 && errno == ENOENT);   /* only that is "no such file" */
     for (int error = EIO; error; error = error == EIO ? ENOSPC : 0) {   /* write, fsync and close report it; the data is kept and written once that works */
         fd = open(at(f, "slow-full"), O_RDWR); CHECK(fd >= 0); f->error[FUSE_WRITE] = error; memset(data, error, 100);
         CHECK(pwrite(fd, data, 100, 50) == -1 && errno == error); CHECK(fsync(fd) == -1 && errno == error); CHECK(close(fd) == -1 && errno == error); CHECK(close(fd) == -1 && errno == EBADF);
@@ -443,8 +448,8 @@ static void case_detach(void) {
     detach(f, MNT_DETACH); CHECK(!mounted(f->point)); let_go(f); CHECK(ends(a, 0, 20000)); CHECK(ends(b, 0, 20000));
     CHECK(umount2(f->point, 0) == -1 && errno == EINVAL);   /* (the kernel ends a detached mount at the next call of that kind) */
     ended(f); drop(f);
-    struct fs* g = make("b"); put(g, 1, "one", S_IFREG | 0600, 4096, 16); start(g, "");   /* dirty data, and no answer any more */
-    uint8_t* m = map_file(at(g, "one"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); m[0] = 1; hang_all(g, true); munmap(m, 4096);
+    struct fs* g = make("b"); put(g, 1, "two", S_IFREG | 0600, 4096, 16); g->everything = g->hang[FUSE_WRITE] = 1; start(g, "");   /* dirty data, and no answer any more */
+    a = user(g, store, 0); CHECK(WAIT(g->ready, 20000)); hang_all(g, true); kill(a, SIGKILL); CHECK(ends(a, -SIGKILL, 10000));
     CHECK(ends(user(g, detach, MNT_DETACH), 0, 40000)); CHECK(!mounted(g->point)); for (unsigned i = 0; i < DAEMONS; i++) pthread_join(g->threads[i], NULL); close(g->dev); drop(g);
 }
 
@@ -497,9 +502,9 @@ static void case_hanging(void) {
     let_go(a); a->everything = 0; CHECK(ends(user(a, quick, 2), 0, 20000));   /* it works again */
 
     a->everything = 1; a->hang[FUSE_WRITE] = 1;   /* only its WRITE hangs: neither the other daemon's data nor sync(2) wait for that */
-    uint8_t *m = map_file(at(a, "two"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED), *k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); m[1000] = 99; CHECK(WAIT(a->held == 1, 30000));
+    pid_t w = user(a, store, 0); uint8_t* k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); CHECK(WAIT(a->held == 1, 30000));
     k[1000] = 98; CHECK(WAIT(bytes(b, other)[1000] == 98, 30000)); CHECK(ends(user(b, sync_all, 0), 0, 30000)); munmap(k, 4096);
-    struct fs* c = make("c"); start(c, ""); quick(c, 0); stop(c); drop(c); munmap(m, 4096);
+    struct fs* c = make("c"); start(c, ""); quick(c, 0); stop(c); drop(c); kill(w, SIGKILL); CHECK(ends(w, -SIGKILL, 10000));
     pid_t u = user(a, detach, 0); pause_ms(300); CHECK(!waitpid(u, NULL, WNOHANG)); kill(u, SIGKILL); CHECK(ends(u, -SIGKILL, 10000));   /* a killed umount leaves the mount and what is not written yet */
     CHECK(mounted(a->point)); let_go(a); int fd = open(at(a, "two"), O_RDWR); CHECK(fd >= 0 && !fsync(fd) && bytes(a, two)[1000] == 99); close(fd);
 
@@ -581,7 +586,8 @@ static void case_unlinked(void) {
 /* ---------------- other users and namespaces; a program that is served by the daemon ---------------- */
 static void become(uint32_t who) { NEED(!setresgid(who, who, who) && !setresuid(who, who, who)); prctl(PR_SET_DUMPABLE, 1); }
 static void in_own_namespace(struct fs* f, int how) {   /* an unprivileged user in namespaces of his own: refused (Linux allows it since 4.18), and nothing is left behind */
-    (void)how; become(1000); NEED(!unshare(CLONE_NEWUSER | CLONE_NEWNS)); int fd = open("/dev/fuse", O_RDWR); CHECK(fd >= 0); char options[80]; snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    (void)how; become(1000); if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) { CHECK(errno == EPERM); NEED(!unshare(CLONE_NEWUSER)); }   /* (nor has he mounts of his own) */
+    int fd = open("/dev/fuse", O_RDWR); CHECK(fd >= 0); char options[80]; snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
     CHECK(mount("test", f->point, "fuse", MS_NOSUID | MS_NODEV, options) == -1 && errno == EPERM);
 }
 static void in_namespace(struct fs* f, int stay) {   /* a mount that only this mount namespace has, for a user without privileges */
@@ -602,7 +608,8 @@ static void case_exec(void) {
     struct fs* f = make("a"); int fd = open("/proc/self/exe", O_RDONLY); struct stat st; NEED(fd >= 0 && !fstat(fd, &st)); struct node* n = put(f, 1, "program", S_IFREG | 0755, (uint64_t)st.st_size, 0);
     for (uint64_t done = 0; done < n->size;) { ssize_t r = read(fd, bytes(f, n) + done, n->size - done); NEED(r > 0); done += (uint64_t)r; }
     close(fd); put(f, 1, "plain", S_IFREG | 0644, 100, 1); start(f, ""); for (int i = 0; i < 2; i++) CHECK(ends(user(f, run_program, 0), 42, 30000));
-    char* none[] = {"plain", NULL}; CHECK(execv(at(f, "plain"), none) == -1 && errno == EACCES); stop(f); drop(f);
+    char* none[] = {"plain", NULL}; CHECK(execv(at(f, "plain"), none) == -1 && errno == EACCES); chmod(at(f, "plain"), 0755); long heap = syscall(SYS_brk, 0);   /* (it reads the file while it builds another address space) */
+    CHECK(execv(at(f, "plain"), none) == -1 && errno == ENOEXEC && syscall(SYS_brk, 0) == heap); stop(f); drop(f);
 }
 
 /* ---------------- all cases, side by side after the first ones ---------------- */
