@@ -177,7 +177,7 @@ static void parse_configuration(struct usb_device* device, const uint8_t* data, 
                 if (d[6 + 3 * k] == 0x22) { current->report_length = (uint16_t)(d[7 + 3 * k] | d[8 + 3 * k] << 8); break; }
         } else if (type == 5 && size >= 7 && current) {
             last_was_input = false;
-            if ((d[3] & 3) == 3 && (d[2] & 0x80) && !current->in_address) {
+            if ((d[3] & 3) == 3 && (d[2] & 0x80) && (d[2] & 15) && !current->in_address) {   /* number 0: the control pipe */
                 current->in_address = d[2]; current->in_max_packet = (uint16_t)(d[4] | d[5] << 8); current->in_interval = d[6];
                 last_was_input = true;
             }
@@ -284,13 +284,19 @@ failed:
     memset(device, 0, sizeof(*device));
     return NULL;
 }
+/* The class drivers let go of a device. They free buffers its transfers point at: the controller has stopped working
+ * for it before (xhci_device_stop, or xhci_device_forget after a power loss). */
+static void release_classes(struct usb_device* device) {
+    if (device->is_hub) { usbhub_detach(device); return; }
+    if (device->bulk_count) usbstorage_detach(device);
+    else for (unsigned i = 0; i < USB_MAX_INTERFACES; i++) if (device->class_state[i]) usbhid_detach(device, i);
+    usbclass_detach(device);
+}
 void usb_detach(struct usb_device* device) {
     device->gone = true;
     for (unsigned i = 0; i < USB_MAX_DEVICES; i++) if (devices[i].used && devices[i].parent == device) usb_detach(&devices[i]);
-    if (device->is_hub) usbhub_detach(device);
-    else if (device->bulk_count) usbstorage_detach(device);
-    else for (unsigned i = 0; i < USB_MAX_INTERFACES; i++) if (device->class_state[i]) usbhid_detach(device, i);
-    if (!device->is_hub) usbclass_detach(device);
+    xhci_device_stop(device);
+    release_classes(device);
     usb_log_device(device, "detached");
     xhci_device_close(device);
     usb_log_number("[64] USB pool pages in use=", xhci_pool_used(device->hc), false);
@@ -335,6 +341,7 @@ void usb_poll(void) {
     usbstorage_tick(native_clock_ns());
     usbclass_poll(native_clock_ns());
     in_poll = false;
+    if (!block_reap()) usb_worker_kick();   /* a disk that left; not while a request is under way: soon again */
 }
 /* tick.c: when usb_poll needs the boot CPU next while the system idles: a running or kicked worker (enumeration,
  * hot-plug, endpoint recovery: its waits are polled) and controllers without an interrupt at the 1 ms poll, else the
@@ -369,12 +376,10 @@ static int usb_pm_suspend(void* context, unsigned state) {
 static void usb_pm_resume(void* context, unsigned state) {
     (void)context;
     if (state == PM_STATE_FREEZE || !devices) return;
+    for (unsigned i = 0; i < USB_MAX_DEVICES; i++) if (devices[i].used) xhci_device_forget(&devices[i]);
     for (unsigned i = 0; i < USB_MAX_DEVICES; i++) if (devices[i].used) {
         struct usb_device* device = &devices[i];
-        if (device->is_hub) usbhub_detach(device);
-        else for (unsigned j = 0; j < USB_MAX_INTERFACES; j++) if (device->class_state[j]) usbhid_detach(device, j);
-        if (!device->is_hub) { device->gone = true; usbclass_detach(device); }
-        xhci_device_forget(device);
+        release_classes(device); xhci_device_close(device);
         memset(device, 0, sizeof(*device));
     }
     for (unsigned i = 0; i < xhci_count(); i++) if (!xhci_restart(xhci_get(i))) vga_print("[64] USB: an xHCI controller did not come back after resume\n");

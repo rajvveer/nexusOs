@@ -136,4 +136,58 @@ run umount /mnt/iso
 [ -z "$(losetup -a)" ] || fail "loop devices left: $(losetup -a)"
 rm -rf /tmp/isoroot /tmp/big.src /tmp/blob.sum
 pass "ISO 9660 (xorriso -R -J): Rock Ridge names/modes/symlinks/deep dirs, Joliet, plain names, read-only, autoclear"
+
+# ---- small FAT16 and ext4 images: fstools_user.c damages and mounts them after this script (ext4 without checksums,
+# or nothing but the superblock would ever be read) ----
+run truncate -s 8M /tmp/fat.img
+run mkfs.vfat -F 16 -s 1 /tmp/fat.img
+run truncate -s 16M /tmp/e4.img
+run mkfs.ext4 -q -F -b 4096 -O ^metadata_csum,^metadata_csum_seed,^uninit_bg,^orphan_file /tmp/e4.img
+for t in vfat:fat ext4:e4; do
+    run mount -t ${t%:*} -o loop /tmp/${t#*:}.img /mnt/fat
+    run mkdir -p "/mnt/fat/a folder/deeper"
+    i=1; while [ $i -le 300 ]; do echo "file $i" > "/mnt/fat/a folder/long name of file $i.txt" || fail "$t: file $i"; i=$((i + 1)); done
+    run cp /usr/bin/dash "/mnt/fat/a folder/deeper/program"
+    run umount /mnt/fat
+done
+fsck.vfat -n /tmp/fat.img || fail "fsck.vfat of the small image"
+e2fsck -fn /tmp/e4.img || fail "e2fsck of the small image"
+pass "FAT16 (512-byte clusters) and ext4 without checksums: 300 long names in a directory, fsck clean"
+
+# ---- a directory whose clusters run in a circle: mounting, listing and creating end ----
+for t in vfat exfat; do
+    I=/tmp/circle.img; rm -f $I; run truncate -s 36M $I
+    case $t in vfat) run mkfs.vfat -F 32 -s 1 $I ;; exfat) run mkfs.exfat -c 512 $I ;; esac
+    run mount -t $t -o loop $I /mnt/fat
+    i=1; while [ $i -le 20 ]; do echo $i > "/mnt/fat/a long name $i.txt" || fail "$t: file $i"; i=$((i + 1)); done
+    run umount /mnt/fat
+    run /bin/fstools-root circle $I
+    if mount -t $t -o loop $I /mnt/fat 2>/dev/null; then
+        n=$(ls -f /mnt/fat 2>/dev/null | wc -l); [ $n -lt 100 ] || fail "$t: $n names in a directory of 20 files"
+        touch /mnt/fat/new.txt 2>/dev/null && fail "$t: a file was created behind the circle"
+        run umount /mnt/fat
+        echo "[64] FSTEST INFO $t with a circle: mounted, $n names listed"
+    else echo "[64] FSTEST INFO $t with a circle: not mounted"; fi
+    rm -f $I
+done
+pass "a directory whose clusters run in a circle (vfat, exFAT): mount, listing and create end"
+
+# ---- device nodes of a mounted volume follow nodev, of the mount and of a bind; the running root is in use ----
+run mount -t ext4 -o loop /tmp/e4.img /mnt/fat
+run mknod /mnt/fat/null c 1 3
+cat /mnt/fat/null || fail "a device node on a volume that root mounted with dev"
+run mount --bind /mnt/fat /mnt/iso
+run mount -o remount,bind,nodev /mnt/iso
+cat /mnt/iso/null 2>/dev/null && fail "a device node opened through a nodev bind"
+run umount /mnt/iso
+run umount /mnt/fat
+run mount -t ext4 -o loop,nodev /tmp/e4.img /mnt/fat
+cat /mnt/fat/null 2>/dev/null && fail "a device node opened on a nodev mount"
+run rm /mnt/fat/null
+run umount /mnt/fat
+R=$(grep " / ext4 " /proc/mounts | head -n 1 | cut -d ' ' -f 1)
+if [ -b "$R" ]; then
+    mount -t ext4 "$R" /mnt/fat 2>/dev/null && { umount /mnt/fat; fail "the running root $R was mounted a second time"; }
+else echo "[64] FSTEST INFO no node for the root: $R"; fi
+pass "device nodes: nodev mount, nodev bind; the running root cannot be mounted again"
 echo "[64] FSTEST ALL PASSED"

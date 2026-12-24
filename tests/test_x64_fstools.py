@@ -5,9 +5,9 @@
 The root is an ext4 disk built by arch/x86_64/storage_tools.py image (apps64 + the packages pinned in
 arch/x86_64/storage-lock.json: util-linux, mount, fdisk, exfatprogs, dosfstools, xorriso, ...), cached in
 WORK/tools-base.img for the lock's hash. /sbin/init is arch/x86_64/fstools_user.c (root through a set-user-ID
-copy), which runs tests/storage_scripts/fs_basic.sh with dash and then fuzzes the exFAT and ISO images the script
-made (damaged copies through LOOP_CONFIGURE, mounted, walked, written, unmounted).
-  basic  2 CPUs: fs_basic.sh ("[64] FSTEST ALL PASSED") + exFAT fuzz (80 rounds) + ISO fuzz (60 rounds)
+copy), which runs tests/storage_scripts/fs_basic.sh with dash and then fuzzes the exFAT, ISO, FAT16 and ext4 images the
+script made (damaged copies through LOOP_CONFIGURE, mounted, walked, written, unmounted).
+  basic  2 CPUs: fs_basic.sh ("[64] FSTEST ALL PASSED") + fuzz: exFAT 80 rounds, ISO 60, vfat 80, ext4 80
   fuse   2 CPUs: fs_fuse.sh (sshfs, fuse2fs, ntfs-3g fuse/fuseblk, fusermount3 user mount, daemon death)
   crypt  2 CPUs: fs_crypt.sh (dmsetup linear/zero/error, dm-crypt IEEE 1619 answers, keyctl, cryptsetup LUKS2/LUKS1/plain)
   cryptsw the same with the boot option noaesni: dm-crypt on the constant-time software AES
@@ -46,7 +46,7 @@ def module(name, path):
 tools = module('fstools_storage_tools', ROOT / 'arch/x86_64/storage_tools.py')
 build = module('fstools_build', ROOT / 'arch/x86_64/build.py')
 ext4lib = module('fstools_ext4lib', ROOT / 'userland/ext4lib.py')
-MODES = {'basic': b'script /nexus/fs-basic.sh\nfuzz exfat /tmp/ex.img 80\nfuzz iso9660 /tmp/test.iso 60\n',
+MODES = {'basic': b'script /nexus/fs-basic.sh\nfuzz exfat /tmp/ex.img 80\nfuzz iso9660 /tmp/test.iso 60\nfuzz vfat /tmp/fat.img 80\nfuzz ext4 /tmp/e4.img 80\n',
          'fuse': b'script /nexus/fs-fuse.sh\n',
          'crypt': b'script /nexus/fs-crypt.sh\n',
          'cryptsw': b'script /nexus/fs-crypt.sh\n',

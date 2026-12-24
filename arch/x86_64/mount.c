@@ -1161,10 +1161,11 @@ static int mount_new(const char* source, const char* target, const char* type, u
         if (part->dev->removed) return -6;
         if (part->holders) return -16;               /* mounted elsewhere or opened exclusively */
         if (part->dev->read_only) flags |= MS_RDONLY;
+        part->opens++; block_get(part->dev);     /* as an open node: the lookups below may wait for a FUSE daemon */
     }
-    struct block_device* dev = part ? part->dev : NULL; block_get(dev);   /* an unplugged disk's records stay while the lookups wait */
     int error = mount_filesystem(ops, part, source, target, type, flags, data, kernel);
-    block_put(dev); return error;
+    if (part) { part->opens--; block_put(part->dev); }   /* (an unplugged disk's records stay while the lookups wait) */
+    return error;
 }
 static int mount_filesystem(const struct mount_ops* ops, struct block_partition* part, const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel) {
     char parent[FAT32_PATH_MAX]; bool created = false, is_virtual = ops->flags & MOUNT_VIRTUAL;

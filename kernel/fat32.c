@@ -526,7 +526,7 @@ static void string_to_fat_name(const char* str, char* fat_name) {
 static int32_t fat32_vfs_read(fs_node_t* node, uint32_t offset, uint32_t size, uint8_t* buffer) {
     if (!node || !buffer) return -1;
     if (offset >= node->size) return 0;
-    if (offset + size > node->size) size = node->size - offset;
+    if (size > node->size - offset) size = node->size - offset;
 
     uint32_t cluster = node->inode;
     uint32_t bytes_read = 0;
@@ -756,7 +756,7 @@ bool fat32_init(void) {
     volume_cache_reset();
     if (data_start_lba >= volume_sectors) return false;
     cluster_limit = (volume_sectors - data_start_lba) / sectors_per_cluster + 2;
-    if ((cluster_limit + 127) / 128 > bpb.fat_size_32 || root_cluster < 2 || root_cluster >= cluster_limit) return false;
+    if (cluster_limit > 0x0FFFFFF7 || (cluster_limit + 127) / 128 > bpb.fat_size_32 || root_cluster < 2 || root_cluster >= cluster_limit) return false;
     next_free = 2;
 
     /* Initialize FAT cache */
@@ -1515,6 +1515,11 @@ static bool f57_short(uint32_t dir, const char* name, bool temporary, char out[1
     const char* ext = NULL;
     for (const char* p = name; *p; p++) if (*p == '.') ext = p + 1;
     for (uint32_t trial = 0; trial < 65536; trial++) {
+#ifdef NEXUS_NATIVE64
+        /* Every try reads the whole directory: after a number that is taken (the count starts again at every boot) comes
+         * a random one, not its neighbour. */
+        uint32_t get_random_u32(void); if (trial) sequence = get_random_u32() % 9999999;
+#endif
         if (++sequence > 9999999) sequence = 1;
         memset(out, ' ', 11); out[0] = temporary ? 'T' : 'N';
         uint32_t n = sequence;
@@ -1880,12 +1885,14 @@ int fat32_rename_path(const char* source, const char* destination, bool no_repla
     int error = exists ? f57_empty_directory(&to) : 0; if (error) return error;
     if (from.is_dir) {
         uint32_t ancestor = parent.first;
-        for (uint32_t hops = cluster_limit; ; ) {
+        for (uint32_t hops = 4096; ; ) {   /* no path has more levels; ".." is always a directory's second entry */
             if (ancestor == from.first) return -22;
             if (ancestor == root_cluster) break;
-            fat32_file_t up;
-            if (!hops-- || !f57_find_in(ancestor, "..", 2, &up) || !up.is_dir || !f57_valid_cluster(up.first)) return -5;
-            ancestor = up.first;
+            const fat32_dirent_t* up = (const fat32_dirent_t*)(f57_sec + 32);
+            if (!hops-- || !f57_valid_cluster(ancestor) || volume_read(cluster_to_lba(ancestor), 1, f57_sec) < 0 ||
+                memcmp(up->name, "..         ", 11) || !(up->attr & ATTR_DIRECTORY)) return -5;
+            ancestor = ((uint32_t)up->first_cluster_hi << 16) | up->first_cluster_lo;
+            if (!ancestor) ancestor = root_cluster;
         }
     }
     rename_count = 0;

@@ -71,7 +71,7 @@ static bool device_limits(struct integrity* x) {
     uint64_t padding = x->flags & IF_FIXED_PADDING ? INTEGRITY_PADDING * 512 : 512u << INTEGRITY_PADDING;
     uint64_t bytes = (uint64_t)x->tag_size << (x->log2_interleave - x->log2_spb);
     x->metadata_run = (bytes + padding - 1) / padding * padding / 512;
-    if (!x->provided) return false;
+    if (!x->provided || x->provided > x->device_sectors) return false;   /* (larger ones wrap the products below) */
     uint64_t offset, area = area_of(x, x->provided - 1, &offset), last = data_sector(x, area, offset);
     return last >= x->start && last < x->device_sectors;
 }

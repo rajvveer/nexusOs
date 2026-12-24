@@ -16,19 +16,20 @@ static uint64_t dev_sectors;
 uint64_t ext4_dev_sectors(void) { return dev_sectors; }
 static bool range_ok(uint64_t block, uint32_t count, uint64_t* sector, uint64_t* n) {
     *sector = block * EXT4_SECTORS_PER_BLOCK; *n = (uint64_t)count * EXT4_SECTORS_PER_BLOCK;
-    return *sector < dev_sectors && *n <= dev_sectors - *sector && *n <= 0xFFFFFFFFULL;
+    return block < dev_sectors / EXT4_SECTORS_PER_BLOCK && *n <= dev_sectors - *sector && *n <= 0xFFFFFFFFULL;
 }
 
 #if __has_include("blockdev.h")
 #include "blockdev.h"
 static const struct block_partition* volume;
+static bool use(const struct block_partition* part) { volume = part; dev_sectors = block_part_sectors(part); block_get(part->dev); return true; }   /* never given back */
 int block_root_wanted(struct block_partition* p);
 static bool has_ext4(const struct block_partition* part) {
     return block_part_sectors(part) > 2048 && block_part_read(part, 2, 2, probe_buffer) == 0 && le16(probe_buffer + SB_MAGIC) == 0xEF53;
 }
 bool ext4_dev_find(void) {
     static const uint8_t nexus_root[16] = BLOCK_GUID_NEXUS_ROOT, linux_data[16] = BLOCK_GUID_LINUX_DATA;
-    if (block_unlocked_root && has_ext4(block_unlocked_root)) { volume = block_unlocked_root; dev_sectors = block_part_sectors(volume); return true; }   /* LUKS root */
+    if (block_unlocked_root && has_ext4(block_unlocked_root)) return use(block_unlocked_root);   /* LUKS root */
     for (int pass = 0; pass < 4; pass++)
         for (unsigned i = 0; i < block_partition_count(); i++) {
             const struct block_partition* part = block_partition_get(i);
@@ -40,7 +41,7 @@ bool ext4_dev_find(void) {
                        : pass == 1 ? gpt && !memcmp(part->type_guid, linux_data, 16)
                        : pass == 2 ? part->scheme == BLOCK_SCHEME_MBR && part->mbr_type == 0x83
                        : part->scheme == BLOCK_SCHEME_WHOLE;
-            if (match && has_ext4(part)) { volume = part; dev_sectors = block_part_sectors(part); return true; }
+            if (match && has_ext4(part)) return use(part);
         }
     return false;
 }

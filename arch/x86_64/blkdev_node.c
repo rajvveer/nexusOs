@@ -190,6 +190,7 @@ void mount_device_removed(struct block_device* dev);
 static void block_event(struct block_device* dev, struct block_partition* part, const char* action) {
     if (!nodes) return;
     bool removing = !strcmp(action, "remove");
+    if (dev->removed && !removing) return;
     struct block_partition* view = part ? part : block_whole(dev);
     fsprobe_invalidate(view);
     if (removing && !part && dev->removed) mount_device_removed(dev);
@@ -219,6 +220,7 @@ static void block_event(struct block_device* dev, struct block_partition* part, 
     static char identity[6][96];
     /* not on a suspended dm device: the read would wait for the resume its caller (lvm2 renaming it) has yet to do */
     if (!removing && !dm_device_suspended(dev)) { unsigned k = fsprobe_uevent_pairs(view, identity); for (unsigned i = 0; i < k; i++) pairs[count++] = identity[i]; }
+    if (dev->removed && !removing) return;   /* it left during the probe: "remove" was sent */
     if (dev->kind && (!strcmp(dev->kind, "USB") || !strcmp(dev->kind, "UAS"))) pairs[count++] = "ID_BUS=usb";
     storage_uevent(action, devpath, pairs, count);
 }
@@ -282,9 +284,9 @@ int storage_mknod(const char* path, uint32_t rdev) {
     for (unsigned i = 0; i < 32; i++) if (!user_nodes[i].name[0]) { strcpy(user_nodes[i].name, name); user_nodes[i].rdev = rdev; return 0; }
     return -28;
 }
-bool storage_unlink_node(const char* path) {
+bool storage_unlink_node(const char* path) {   /* /dev is root's: CAP_DAC_OVERRIDE, else the caller answers EPERM */
     const char* name = below_dev(path);
-    if (name) for (unsigned i = 0; i < 32; i++) if (user_nodes[i].name[0] && !strcmp(user_nodes[i].name, name)) { user_nodes[i].name[0] = 0; return true; }
+    if (name && credentials_capable(credentials_current(), NULL, 1)) for (unsigned i = 0; i < 32; i++) if (user_nodes[i].name[0] && !strcmp(user_nodes[i].name, name)) { user_nodes[i].name[0] = 0; return true; }
     return false;
 }
 int storage_readlink(unsigned device, char* target, unsigned capacity) {

@@ -8,8 +8,8 @@
  * lists the USB3 ports first, qemu-xhci last). Contexts are 32 or 64 bytes (HCCPARAMS1.CSZ).
  * Ring/context memory comes from a per-controller page pool reserved at boot, so hot-plug never
  * changes the kernel's page accounting. Commands are issued from the USB worker only (usb.c), one
- * at a time; event processing runs from usb_poll()/usb_irq() and only records completions, feeds
- * periodic endpoints and notes port changes. */
+ * at a time (but command_now); event processing runs from usb_poll()/usb_irq() and only records
+ * completions, feeds periodic endpoints and notes port changes. */
 #include "usb.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
@@ -33,7 +33,7 @@ enum { TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_LINK = 6
 #define TRB_IDT (1U << 6)
 #define TRB_TYPE(type) ((uint32_t)(type) << 10)
 #define TRB_IN (1U << 16)
-enum { CC_SUCCESS = 1, CC_SHORT = 13, CC_STOPPED = 26, CC_STOPPED_LENGTH = 27 };
+enum { CC_SUCCESS = 1, CC_SHORT = 13, CC_CONTEXT_STATE = 19, CC_STOPPED = 26, CC_STOPPED_LENGTH = 27 };
 #define TRB_ISOCH 5
 /* Operational registers */
 #define USBCMD 0x00
@@ -80,6 +80,8 @@ struct xhci {
     volatile bool command_done;
     uint8_t command_code, command_slot;
     uint64_t command_trb;
+    volatile uint8_t direct_code;   /* command_now */
+    uint64_t direct_trb;
     volatile uint64_t port_pending;
     uint8_t protocol[MAX_PORTS + 1];
     struct usb_device* slots[MAX_SLOTS + 1];
@@ -91,6 +93,7 @@ struct xhci {
 static struct xhci* controllers[MAX_CONTROLLERS];
 static unsigned controller_count;
 static volatile bool halted_endpoints;
+static bool process_events(struct xhci* hc);
 
 unsigned xhci_count(void) { return controller_count; }
 struct xhci* xhci_get(unsigned index) { return index < controller_count ? controllers[index] : NULL; }
@@ -151,22 +154,46 @@ static void doorbell(struct xhci* hc, unsigned slot, unsigned target) {
     hc->doorbells[slot] = target;
 }
 
+/* The controller leaves the bus: no DMA and no interrupt of it any more, whatever its rings still hold. */
+static void bus_off(struct xhci* hc) { uint16_t word = pci_enable_dma(hc->pci); pci_restore_command(hc->pci, (uint16_t)((word & ~4U) | 0x400U)); }
+/* A controller that does not answer may still own buffers, so it must not reach the memory from here on. Its ports read
+ * as empty then (xhci_port_service): the worker detaches the devices. */
+static void shut_off(struct xhci* hc) {
+    if (hc->dead) return;
+    hc->dead = true; usb_log_number("[64] USB xHCI controller stopped responding, USBSTS=", op_read(hc, USBSTS), true);
+    op_write(hc, USBCMD, op_read(hc, USBCMD) & ~(CMD_RUN | CMD_INTE)); bus_off(hc);
+    for (unsigned port = 1; port <= hc->ports; port++) hc->port_pending |= 1ULL << (port - 1);
+    usb_worker_kick();
+}
+
 /* ---- Commands (worker context) ---- */
-static bool command(struct xhci* hc, uint64_t parameter, uint32_t control, uint8_t* slot) {
-    if (hc->dead) return false;
+/* A command without an answer (Address Device: a device may put it off for ever) blocks the ring for every other device.
+ * It is aborted (xHCI 4.6.1.2) and the ring begins again at its first entry. False: the ring does not stop. */
+static bool command_abort(struct xhci* hc) {
+    mmio_write64(hc->op, CRCR, dma(hc->command_ring) | 1U | 4U);   /* CA; the address counts only when the ring stands still */
+    uint64_t deadline = native_clock_ns() + 5000000000ULL;
+    while (op_read(hc, CRCR) & 8U) { if (hc->dead || native_clock_ns() >= deadline) return false; usb_sleep(1000000ULL); }   /* CRR */
+    usb_sleep(2000000ULL);   /* its last events are taken, and ignored, before an entry is used again */
+    memset((void*)hc->command_ring, 0, PAGE); ring_init(hc->command_ring, COMMAND_TRBS); hc->command_enqueue = 0; hc->command_cycle = true;
+    mmio_write64(hc->op, CRCR, dma(hc->command_ring) | 1U);
+    return true;
+}
+/* False without an answer (command_done stays false) and for every completion code but success. `status`: the TRB's
+ * status field (the stream of a Set TR Dequeue Pointer). */
+static bool command_status(struct xhci* hc, uint64_t parameter, uint32_t status, uint32_t control, uint8_t* slot) {
     hc->command_done = false;
-    struct trb* trb = ring_put(hc->command_ring, COMMAND_TRBS, &hc->command_enqueue, &hc->command_cycle, parameter, 0, control);
+    if (hc->dead) return false;
+    struct trb* trb = ring_put(hc->command_ring, COMMAND_TRBS, &hc->command_enqueue, &hc->command_cycle, parameter, status, control);
     hc->command_trb = dma((uint64_t)trb);
     doorbell(hc, 0, 0);
     uint64_t deadline = native_clock_ns() + 5000000000ULL;
     while (!hc->command_done) {
-        if (native_clock_ns() >= deadline) {
+        if (hc->dead || native_clock_ns() >= deadline) {
+            hc->command_trb = 0; if (hc->dead) return false;
             usb_log_number("[64] USB xHCI command timed out type=", (control >> 10) & 63, false);
-            uint32_t status = op_read(hc, USBSTS);
-            if (status == 0xFFFFFFFFU || (status & ((1U << 2) | (1U << 12) | STS_HALTED))) {
-                hc->dead = true; usb_log_number("[64] USB xHCI controller stopped responding, USBSTS=", status, true);
-            }
-            hc->command_trb = 0; return false;
+            uint32_t state = op_read(hc, USBSTS);
+            if (state == 0xFFFFFFFFU || (state & ((1U << 2) | (1U << 12) | STS_HALTED)) || !command_abort(hc)) shut_off(hc);
+            return false;
         }
         usb_sleep(0);
     }
@@ -176,6 +203,18 @@ static bool command(struct xhci* hc, uint64_t parameter, uint32_t control, uint8
         usb_log_number("[64] USB xHCI completion code=", hc->command_code, false);
     }
     return hc->command_code == CC_SUCCESS;
+}
+static bool command(struct xhci* hc, uint64_t parameter, uint32_t control, uint8_t* slot) { return command_status(hc, parameter, 0, control, slot); }
+/* A command that cannot wait for the worker: a block request has to end its transfer before it returns. It goes behind
+ * the command the worker may have in flight and has an answer of its own: the completion code, 0 without one. */
+static unsigned command_now(struct xhci* hc, uint32_t control) {
+    hc->direct_code = 0;
+    hc->direct_trb = dma((uint64_t)ring_put(hc->command_ring, COMMAND_TRBS, &hc->command_enqueue, &hc->command_cycle, 0, 0, control));
+    doorbell(hc, 0, 0);
+    uint64_t deadline = native_clock_ns() + 5000000000ULL;
+    while (!hc->direct_code && native_clock_ns() < deadline && op_read(hc, USBSTS) != 0xFFFFFFFFU) if (!process_events(hc)) cpu_pause();
+    hc->direct_trb = 0;
+    return hc->direct_code;
 }
 
 /* ---- Root ports ---- */
@@ -189,7 +228,7 @@ bool xhci_take_port_change(struct xhci* hc, unsigned* port) {
 }
 bool xhci_port_service(struct xhci* hc, unsigned port, unsigned* speed, bool* connected, bool* changed) {
     uint32_t status = op_read(hc, PORTSC(port));
-    if (status == 0xFFFFFFFFU) { *connected = false; *changed = true; return false; }
+    if (hc->dead || status == 0xFFFFFFFFU) { *connected = false; *changed = true; return false; }
     if (status & PORT_CHANGES) op_write(hc, PORTSC(port), (status & PORT_PRESERVE) | (status & PORT_CHANGES));
     *speed = (status >> 10) & 15; *connected = (status & PORT_CCS) != 0; *changed = (status & PORT_CSC) != 0;
     return (status & PORT_PED) != 0;
@@ -292,20 +331,37 @@ bool xhci_configure(struct usb_device* device, bool hub, unsigned ports, unsigne
     for (unsigned i = 0; i < device->endpoint_count; i++) if (device->endpoints[i].page) device->endpoints[i].configured = true;
     return true;
 }
+/* The endpoint works on nothing any more: whoever waits for what was queued sees it cancelled. */
+static void bulk_cancel(struct usb_bulk* bulk) {
+    for (unsigned s = 0; s < USB_BULK_STREAMS; s++) {
+        struct usb_bulk_transfer* t = bulk->rings[s].active;
+        bulk->rings[s].active = NULL;
+        if (t && !t->done) { t->code = CC_STOPPED; __asm__ volatile("" ::: "memory"); t->done = true; }
+    }
+    block_io_completed();
+}
+static void device_stopped(struct usb_device* device) {
+    struct xhci* hc = device->hc;
+    if (device->slot && device->slot <= MAX_SLOTS) { ((volatile uint64_t*)hc->dcbaa)[device->slot] = 0; hc->slots[device->slot] = NULL; }
+    for (unsigned i = 0; i < device->bulk_count && i < USB_MAX_BULK; i++) bulk_cancel(&device->bulk[i]);
+    device->gone = device->stopped = true;
+}
+/* Disable Slot ends every endpoint of the device at once. The class drivers free their buffers after it, never before: a
+ * device that "left" its hub may go on answering the transfers that are still queued. */
+void xhci_device_stop(struct usb_device* device) {
+    struct xhci* hc = device->hc;
+    if (device->stopped) return;
+    device->gone = true;   /* nothing is queued while the command waits */
+    if (device->slot && !command(hc, 0, TRB_TYPE(TRB_DISABLE_SLOT) | ((uint32_t)device->slot << 24), NULL) && !hc->command_done) shut_off(hc);
+    device_stopped(device);
+}
 void xhci_device_close(struct usb_device* device) {
     struct xhci* hc = device->hc;
-    if (device->slot) {
-        command(hc, 0, TRB_TYPE(TRB_DISABLE_SLOT) | ((uint32_t)device->slot << 24), NULL);
-        ((volatile uint64_t*)hc->dcbaa)[device->slot] = 0;
-        hc->slots[device->slot] = NULL;
-    }
+    xhci_device_stop(device);
     for (unsigned i = 0; i < device->endpoint_count; i++) { xhci_page_free(hc, device->endpoints[i].page); device->endpoints[i].page = 0; }
-    for (unsigned i = 0; i < device->bulk_count && i < USB_MAX_BULK; i++) { /* mass storage rings, after Disable Slot */
+    for (unsigned i = 0; i < device->bulk_count && i < USB_MAX_BULK; i++) { /* mass storage rings */
         struct usb_bulk* bulk = &device->bulk[i];
-        for (unsigned s = 0; s < USB_BULK_STREAMS; s++) {
-            if (bulk->rings[s].active) { bulk->rings[s].active->code = CC_STOPPED; bulk->rings[s].active->done = true; }
-            xhci_page_free(hc, bulk->rings[s].page); bulk->rings[s].page = 0; bulk->rings[s].active = NULL;
-        }
+        for (unsigned s = 0; s < USB_BULK_STREAMS; s++) { xhci_page_free(hc, bulk->rings[s].page); bulk->rings[s].page = 0; }
         xhci_page_free(hc, bulk->stream_array); bulk->stream_array = 0; bulk->configured = false;
     }
     while (device->pipe_count) usb_pipe_close(device->pipes[device->pipe_count - 1]);   /* a class driver left them */
@@ -314,15 +370,21 @@ void xhci_device_close(struct usb_device* device) {
 }
 
 /* ---- Transfers ---- */
+/* The endpoint neither runs nor is halted afterwards. Its state changes on its own (a stall comes in before Stop Endpoint
+ * is executed: Context State Error), so a refused command only means to look again. */
+static bool endpoint_quiet(struct usb_device* device, unsigned dci) {
+    uint32_t target = ((uint32_t)dci << 16) | ((uint32_t)device->slot << 24);
+    for (unsigned attempt = 0; attempt < 6; attempt++) {
+        unsigned state = *output_dword(device, dci, 0) & 7;
+        if (state != 1 && state != 2) return true;
+        if (!command(device->hc, 0, TRB_TYPE(state == 2 ? TRB_RESET_ENDPOINT : TRB_STOP_ENDPOINT) | target, NULL) && !device->hc->command_done) return false;
+    }
+    return false;
+}
 static bool recover_ring(struct usb_device* device, unsigned dci, uint64_t ring, unsigned enqueue, bool cycle) {
     struct xhci* hc = device->hc;
-    if (!device->slot || device->gone) return false;
-    uint32_t target = ((uint32_t)dci << 16) | ((uint32_t)device->slot << 24);
-    unsigned state = *output_dword(device, dci, 0) & 7;
-    if (state == 2 && !command(hc, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | target, NULL)) return false; /* halted */
-    state = *output_dword(device, dci, 0) & 7;
-    if (state == 1 && !command(hc, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | target, NULL)) return false;  /* running */
-    return command(hc, (dma(ring) + (uint64_t)enqueue * 16) | (cycle ? 1 : 0), TRB_TYPE(TRB_SET_DEQUEUE) | target, NULL);
+    if (!device->slot || device->gone || !endpoint_quiet(device, dci)) return false;
+    return command(hc, (dma(ring) + (uint64_t)enqueue * 16) | (cycle ? 1 : 0), TRB_TYPE(TRB_SET_DEQUEUE) | ((uint32_t)dci << 16) | ((uint32_t)device->slot << 24), NULL);
 }
 int xhci_control_transfer(struct usb_device* device, const uint8_t setup[8], uint64_t buffer, uint16_t length, bool in) {
     if (!device->slot || device->gone || device->hc->dead) return -19;
@@ -340,7 +402,8 @@ int xhci_control_transfer(struct usb_device* device, const uint8_t setup[8], uin
     uint64_t deadline = native_clock_ns() + 2000000000ULL;
     while (!device->control_done) {
         if (native_clock_ns() >= deadline || device->gone) {
-            recover_ring(device, 1, device->ep0_ring, device->ep0_enqueue, device->ep0_cycle);
+            /* All devices share the data page (xhci_scratch): this one must not write into it later. */
+            if (!recover_ring(device, 1, device->ep0_ring, device->ep0_enqueue, device->ep0_cycle)) xhci_device_stop(device);
             return device->gone ? -19 : -110;
         }
         usb_sleep(0);
@@ -402,25 +465,6 @@ bool xhci_port_connected(struct xhci* hc, unsigned port) {
     if (!port || port > hc->ports || hc->dead) return false;
     uint32_t status = op_read(hc, PORTSC(port));
     return status != 0xFFFFFFFFU && (status & PORT_CCS);
-}
-/* Commands with a status dword (Set TR Dequeue Pointer for a stream); worker only, like command(). */
-static bool command_with_status(struct xhci* hc, uint64_t parameter, uint32_t status, uint32_t control) {
-    if (hc->dead) return false;
-    hc->command_done = false;
-    struct trb* trb = ring_put(hc->command_ring, COMMAND_TRBS, &hc->command_enqueue, &hc->command_cycle, parameter, status, control);
-    hc->command_trb = dma((uint64_t)trb);
-    doorbell(hc, 0, 0);
-    uint64_t deadline = native_clock_ns() + 5000000000ULL;
-    while (!hc->command_done) {
-        if (native_clock_ns() >= deadline) {
-            usb_log_number("[64] USB xHCI command timed out type=", (control >> 10) & 63, false);
-            uint32_t s = op_read(hc, USBSTS);
-            if (s == 0xFFFFFFFFU || (s & ((1U << 2) | (1U << 12) | STS_HALTED))) hc->dead = true;
-            hc->command_trb = 0; return false;
-        }
-        usb_sleep(0);
-    }
-    return hc->command_code == CC_SUCCESS;
 }
 static void bulk_ring_reset(struct usb_bulk_ring* ring) {
     memset((void*)ring->page, 0, PAGE); ring_init(ring->page, BULK_TRBS); ring->enqueue = 0; ring->cycle = true; ring->active = NULL;
@@ -520,19 +564,40 @@ bool xhci_bulk_reset(struct usb_bulk* bulk) {
     if (!device || !device->slot || device->gone || device->hc->dead || !bulk->configured) return false;
     struct xhci* hc = device->hc;
     uint32_t target = ((uint32_t)bulk->dci << 16) | ((uint32_t)device->slot << 24);
-    unsigned state = *output_dword(device, bulk->dci, 0) & 7;
-    if (state == 2 && !command(hc, 0, TRB_TYPE(TRB_RESET_ENDPOINT) | target, NULL)) return false;
-    state = *output_dword(device, bulk->dci, 0) & 7;
-    if (state == 1 && !command(hc, 0, TRB_TYPE(TRB_STOP_ENDPOINT) | target, NULL)) return false;
-    for (unsigned s = bulk->streams ? 1 : 0; s < (bulk->streams ? USB_BULK_STREAMS : 1u); s++) {
-        struct usb_bulk_ring* ring = &bulk->rings[s];
-        if (ring->active && !ring->active->done) { ring->active->code = CC_STOPPED; ring->active->done = true; }
-        ring->active = NULL;
-        uint64_t dequeue = (dma(ring->page) + (uint64_t)ring->enqueue * 16) | (ring->cycle ? 1U : 0) | (bulk->streams ? 1U << 1 : 0);
-        if (!command_with_status(hc, dequeue, (uint32_t)s << 16, TRB_TYPE(TRB_SET_DEQUEUE) | target)) return false;
+    bulk->halted = true;   /* nothing is queued, and no doorbell starts the old transfers again, until every ring has moved on */
+    bool moved = false;
+    for (unsigned attempt = 0; attempt < 3 && !moved; attempt++) {   /* refused: it ran after all (its state is written late) */
+        if (!endpoint_quiet(device, bulk->dci)) return false;
+        moved = true;
+        for (unsigned s = bulk->streams ? 1 : 0; moved && s < (bulk->streams ? USB_BULK_STREAMS : 1u); s++) {
+            struct usb_bulk_ring* ring = &bulk->rings[s];
+            uint64_t dequeue = (dma(ring->page) + (uint64_t)ring->enqueue * 16) | (ring->cycle ? 1U : 0) | (bulk->streams ? 1U << 1 : 0);
+            moved = command_status(hc, dequeue, (uint32_t)s << 16, TRB_TYPE(TRB_SET_DEQUEUE) | target, NULL);
+        }
+        if (!moved && !hc->command_done) return false;
     }
-    bulk->halted = false;
+    if (!moved) return false;
+    bulk_cancel(bulk); bulk->halted = false;
     return true;
+}
+/* Any context that holds the kernel lock; returns at once when nothing is queued. The caller's buffer is its own again
+ * afterwards. The pipe takes no transfer before xhci_bulk_reset has moved its rings on. */
+void xhci_bulk_stop(struct usb_bulk* bulk) {
+    struct usb_device* device = bulk->device; bool queued = false;
+    for (unsigned s = 0; s < USB_BULK_STREAMS; s++) queued |= bulk->rings[s].active && !bulk->rings[s].active->done;
+    if (!device || !queued) return;
+    struct xhci* hc = device->hc; bulk->halted = true;
+    uint64_t begin = native_clock_ns();
+    while (!hc->dead && !device->stopped) {
+        unsigned code = command_now(hc, TRB_TYPE(TRB_STOP_ENDPOINT) | ((uint32_t)bulk->dci << 16) | ((uint32_t)device->slot << 24));
+        if (!code) shut_off(hc);
+        if (code != CC_CONTEXT_STATE) break;                 /* stopped, or neither slot nor endpoint is enabled any more */
+        unsigned state = *output_dword(device, bulk->dci, 0) & 7;
+        if (state != 1 && (state != 3 || native_clock_ns() - begin > 10000000ULL)) break;   /* halted; stopped, and no doorbell on its way */
+        if (native_clock_ns() - begin > 200000000ULL) { shut_off(hc); break; }                /* it runs and cannot be stopped */
+        for (unsigned i = 0; i < 1000; i++) cpu_pause();
+    }
+    bulk_cancel(bulk);
 }
 static bool bulk_event(struct usb_device* device, unsigned dci, uint64_t pointer, unsigned code, uint32_t residual) {
     for (unsigned b = 0; b < device->bulk_count && b < USB_MAX_BULK; b++) {
@@ -555,7 +620,7 @@ static bool bulk_event(struct usb_device* device, unsigned dci, uint64_t pointer
             t->actual = before + moved; t->code = (uint8_t)code;
             ring->active = NULL;
             __asm__ volatile("" ::: "memory");
-            t->done = true;
+            t->done = true; block_io_completed();
             return true;
         }
         return true;
@@ -604,6 +669,8 @@ void usb_pipe_close(struct usb_pipe* pipe) {
         for (unsigned j = i + 1; j < device->pipe_count; j++) device->pipes[j - 1] = device->pipes[j];
         device->pipe_count--; break;
     }
+    /* The owner frees its buffers next. A pipe that could not be dropped (usb_pipes_configure failed) takes the device along. */
+    if (pipe->configured && device->hc && !device->stopped) { if (usb_in_worker()) xhci_device_stop(device); else shut_off(device->hc); }
     pipe->queued = 0;   /* no callbacks: the owner is tearing down */
     if (device->hc && pipe->ring) xhci_page_free(device->hc, pipe->ring);
     pipe->ring = 0; pipe->configured = false; pipe->device = NULL;
@@ -761,7 +828,7 @@ static void handle_event(struct xhci* hc, struct trb* event) {
         if (hc->command_trb && event->parameter == hc->command_trb) {
             hc->command_code = (uint8_t)(event->status >> 24); hc->command_slot = (uint8_t)(event->control >> 24);
             hc->command_trb = 0; hc->command_done = true;
-        }
+        } else if (hc->direct_trb && event->parameter == hc->direct_trb) { hc->direct_code = (uint8_t)(event->status >> 24); hc->direct_trb = 0; }
     } else if (type == TRB_PORT_EVENT) {
         unsigned port = (unsigned)(event->parameter >> 24) & 255;
         if (port >= 1 && port <= hc->ports) { hc->port_pending |= 1ULL << (port - 1); usb_worker_kick(); }
@@ -934,20 +1001,12 @@ void xhci_init_all(void) {
  * the same memory; every slot is gone, so usb.c forgets the devices (xhci_device_forget: no command) and the worker
  * enumerates every root port afresh. */
 void xhci_halt(struct xhci* hc) {
-    if (!hc->pool) return;
+    if (!hc->pool || hc->dead) return;
     op_write(hc, USBCMD, op_read(hc, USBCMD) & ~(CMD_RUN | CMD_INTE));
-    wait_status(hc, USBSTS, STS_HALTED, STS_HALTED, 100000000ULL);
+    if (!wait_status(hc, USBSTS, STS_HALTED, STS_HALTED, 100000000ULL)) bus_off(hc);
 }
-void xhci_device_forget(struct usb_device* device) {
-    struct xhci* hc = device->hc;
-    if (device->slot && device->slot <= MAX_SLOTS) { ((volatile uint64_t*)hc->dcbaa)[device->slot] = 0; hc->slots[device->slot] = NULL; }
-    for (unsigned i = 0; i < device->endpoint_count; i++) { xhci_page_free(hc, device->endpoints[i].page); device->endpoints[i].page = 0; }
-    while (device->pipe_count) usb_pipe_close(device->pipes[device->pipe_count - 1]);   /* a class driver left them */
-    xhci_page_free(hc, device->context); xhci_page_free(hc, device->ep0_ring);
-    device->context = device->ep0_ring = 0; device->slot = 0;
-}
-bool xhci_restart(struct xhci* hc) {
-    if (!hc->pool) return false;
+void xhci_device_forget(struct usb_device* device) { device_stopped(device); }
+static bool restart(struct xhci* hc) {
     uint32_t hcc1 = mmio_read32(hc->base, 0x10);
     extended_capabilities(hc, hcc1);   /* the firmware may own the controller again */
     if (!wait_status(hc, USBSTS, STS_NOT_READY, 0, 1000000000ULL)) return false;
@@ -982,6 +1041,11 @@ bool xhci_restart(struct xhci* hc) {
         uint64_t deadline = native_clock_ns() + 20000000ULL; while (native_clock_ns() < deadline) boot_wait();
     }
     for (unsigned port = 1; port <= hc->ports; port++) hc->port_pending |= 1ULL << (port - 1);
-    hc->dead = false;
     return true;
+}
+bool xhci_restart(struct xhci* hc) {
+    if (!hc->pool) return false;
+    pci_enable_dma(hc->pci); hc->dead = false;   /* taken off the bus by shut_off or xhci_halt */
+    if (restart(hc)) return true;
+    shut_off(hc); return false;
 }

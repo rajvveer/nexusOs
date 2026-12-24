@@ -48,7 +48,9 @@ bool disk_root_present(void) { return ext4_probe(); }
 bool disk_mount_root(void) {
     if (ext4_probe()) {
         int error = ext4_mount();
-        if (!error) { posix = true; return true; }
+        if (!error) {   /* the partition is in use: no second mount (another driver on the same journal), no exclusive open */
+            posix = true; ((struct block_partition*)ext4_dev_partition())->holders++; return true;
+        }
         char n[24]; number64((uint64_t)-error, n);
         vga_print("[VFS] ext4 root found but not mountable, errno="); vga_print(n); vga_print("\n");
         return false;
