@@ -25,12 +25,37 @@
  * request with "AUTH <password>". */
 #ifndef NEXUS_DISKD_H
 #define NEXUS_DISKD_H
+#include <ctype.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 
 #define DISKD_SOCKET "/run/nexus-diskd.sock"
 #define DISKD_REQUEST_MAX 4096
 #define DISKD_REPLY_MAX 16384
+#define DISKD_CLIENTS_MAX 16        /* requests served at the same time ... */
+#define DISKD_CLIENTS_PER_USER 12   /* ... and those of one user: the next one is answered BUSY */
+#define DISKD_LABEL_MAX 48
+
+/* LABEL as TYPE stores it: FAT32 11 ASCII characters in capitals, exFAT 11 UTF-16 units, ext4 16 bytes; no control characters
+ * and none that a file name cannot have on other systems */
+static inline bool diskd_label(const char* label, const char* type, char* clean, size_t size) {
+    bool fat = !strcmp(type, "fat32"), exfat = !strcmp(type, "exfat"); size_t n = 0, units = 0;
+    for (const unsigned char* p = (const unsigned char*)label; *p;) {
+        unsigned char c = *p; unsigned more = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 9;
+        if (c < 32 || c == 127 || more == 9 || (fat && more) || (!more && strchr("\"*/:<>?\\|", c))) return false;
+        unsigned code = more == 1 ? c & 31 : more == 2 ? c & 15 : more == 3 ? c & 7 : c;
+        for (unsigned i = 1; i <= more; i++) { if ((p[i] & 0xC0) != 0x80) return false; code = code << 6 | (p[i] & 63); }
+        if ((more == 1 && code < 0xA0) || (more == 2 && (code < 0x800 || (code >= 0xD800 && code < 0xE000))) || (more == 3 && (code < 0x10000 || code > 0x10FFFF))) return false;
+        units += more == 3 ? 2 : 1; if (n + more + 1 >= size) return false;
+        for (unsigned i = 0; i <= more; i++) clean[n++] = fat ? (char)toupper(p[i]) : (char)p[i];
+        p += more + 1;
+    }
+    if (fat ? n > 11 : exfat ? units > 11 : n > 16) return false;
+    clean[n] = 0; if (!n) snprintf(clean, size, "%s", fat ? "UNTITLED" : "Untitled");
+    return true;
+}
 
 /* One exchange (no agent step): the reply's text (all lines, trailing newline removed) in reply. false: the service
  * cannot be reached (reply says why). */

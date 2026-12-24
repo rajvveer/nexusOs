@@ -102,15 +102,6 @@ static int result(bool ok, const char* op, const char* dev, const char* detail) 
 static bool read_secret(char* out, size_t size) {   /* one line from stdin (no echo involved: a pipe) */
     size_t n = 0; char c; while (n + 1 < size && read(0, &c, 1) == 1 && c != '\n') out[n++] = c; out[n] = 0; return n > 0;
 }
-static bool label_ok(const char* label, const char* type, char* clean, size_t size) {   /* the service checks it again */
-    bool fat = !strcmp(type, "fat32"); size_t max = fat ? 11 : !strcmp(type, "exfat") ? 15 : 16, n = 0;
-    for (const char* p = label; *p && n + 1 < size && n < max; p++) {
-        unsigned char c = (unsigned char)*p; if (c < 32 || c == 127 || (fat && c > 127) || strchr("\"*/:<>?\\|", c)) return false;
-        clean[n++] = fat ? (char)toupper(c) : (char)c;
-    }
-    clean[n] = 0; if (!n) snprintf(clean, size, "%s", fat ? "UNTITLED" : "Untitled");
-    return strlen(label) <= max;
-}
 int diskutil_helper(int argc, char** argv) {
     if (argc < 3) { fprintf(stderr, "usage: aurora-app diskutil-helper format DEV fat32|exfat|ext4 LABEL | check DEV | mount DEV | unmount DEV | eject DISK |"
                                     " poweroff DISK | partition DISK gpt|dos | health DISK | luksformat DEV fat32|exfat|ext4 LABEL | unlock DEV | lock NAME"
@@ -123,10 +114,10 @@ int diskutil_helper(int argc, char** argv) {
     if (which < 0) return result(false, op, dev, "unknown operation");
     if (!strcmp(op, "lock") ? !(safe_name(dev) || device_ok(dev)) : !device_ok(dev)) return result(false, op, dev, !strcmp(op, "lock") ? "bad name" : "not a device name");
     if (argc != OPS[which].args) return result(false, op, dev, "wrong number of arguments");
-    char request[256], clean[32] = "", secret[256] = ""; static char reply[2048];
+    char request[256], clean[DISKD_LABEL_MAX] = "", secret[256] = ""; static char reply[2048];
     if (OPS[which].args == 5) {
         if (strcmp(argv[3], "fat32") && strcmp(argv[3], "exfat") && strcmp(argv[3], "ext4")) return result(false, op, dev, "usage: DEV fat32|exfat|ext4 LABEL");
-        if (!label_ok(argv[4], argv[3], clean, sizeof(clean))) return result(false, op, dev, "the name has characters or a length this format does not allow");
+        if (!diskd_label(argv[4], argv[3], clean, sizeof(clean))) return result(false, op, dev, "the name has characters or a length this format does not allow");
         snprintf(request, sizeof(request), "%s %s %s %s", OPS[which].verb, dev, argv[3], clean);
     } else if (OPS[which].args == 4) {
         if (strcmp(argv[3], "gpt") && strcmp(argv[3], "dos")) return result(false, op, dev, "usage: DISK gpt|dos");
@@ -242,8 +233,8 @@ static const char* const FORMAT_TEXT[] = {"Works everywhere. Files up to 4 GB.",
 static void wipe_sheet(void) { explicit_bzero(&sheet_one, sizeof(sheet_one)); explicit_bzero(&sheet_two, sizeof(sheet_two)); sheet = false; }
 static void open_sheet(void) { const struct vol* v = &vols[sel]; sheet = true; sheet_encrypt = false; sheet_format = v->usb || v->removable ? 1 : 2; sheet_focus = S_NAME; sheet_note[0] = 0; ui_edit_set(&sheet_name, v->label[0] ? v->label : "Untitled"); ui_edit_all(&sheet_name); ui_edit_set(&sheet_one, ""); ui_edit_set(&sheet_two, ""); sheet_one.secret = sheet_two.secret = true; }
 static void confirm_sheet(void) {
-    struct vol* v = &vols[sel]; char what[200], clean[32]; sheet_note[0] = 0;
-    if (!label_ok(sheet_name.text, FORMAT_ARG[sheet_format], clean, sizeof(clean))) { snprintf(sheet_note, sizeof(sheet_note), "The name is too long for %s or holds a character it does not allow.", FORMATS[sheet_format]); return; }
+    struct vol* v = &vols[sel]; char what[200], clean[DISKD_LABEL_MAX]; sheet_note[0] = 0;
+    if (!diskd_label(sheet_name.text, FORMAT_ARG[sheet_format], clean, sizeof(clean))) { snprintf(sheet_note, sizeof(sheet_note), "The name is too long for %s or holds a character it does not allow.", FORMATS[sheet_format]); return; }
     if (sheet_encrypt && strlen(sheet_one.text) < 8) { snprintf(sheet_note, sizeof(sheet_note), "The password needs at least 8 characters."); return; } if (sheet_encrypt && strcmp(sheet_one.text, sheet_two.text)) { snprintf(sheet_note, sizeof(sheet_note), "The two passwords are not the same."); return; }
     if (!have(FORMAT_TOOL[sheet_format], FORMAT_PACKAGE[sheet_format]) || (v->disk && !have("sfdisk", "fdisk")) || (sheet_encrypt && !have("cryptsetup", "cryptsetup-bin"))) return;
     char dev[80], name[64]; snprintf(dev, sizeof(dev), "%s", v->dev); snprintf(name, sizeof(name), "%.60s", sheet_name.text); char* a[] = {dev, (char*)FORMAT_ARG[sheet_format], name}; snprintf(what, sizeof(what), "Erasing %.60s (%s) as %s%s", title_of(v), v->name, sheet_encrypt ? "encrypted " : "", FORMATS[sheet_format]);

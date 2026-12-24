@@ -15,6 +15,10 @@
  *   - HEALTH on the NVMe disk (SMART log) and UNSUPPORTED on USB; udisksctl mount/unmount/info/status
  *   - a stick pulled out while mounted is lazily unmounted by the service; power-off stops the other one
  *   - hostile requests (oversized, NUL, stalled, bad names, bad labels, extra lines, unknown verbs, too many clients)
+ *   - /media/<user> is root's: a link planted there is not followed, a folder of the user's is taken back (0750, his group)
+ *   - volume names with spaces and other letters; an ext4 stick is nosuid,nodev from the moment it appears
+ *   - formatting a partition closes the encrypted volume that is open on it; another user cannot lock it; the volume of a
+ *     stick that was pulled out is closed
  * Output "[64] DISKD TEST PASS ..." per group, "[64] DISKD TEST ALL PASSED" at the end. Tool-dependent groups (mkfs,
  * sfdisk, cryptsetup: media_install.py disktools) say SKIP when the tools are absent (the ext4 test image). */
 #define _GNU_SOURCE
@@ -108,7 +112,35 @@ static bool mount_line(const char* point, char* line, size_t size) {   /* the /p
 }
 static bool exists(const char* path) { struct stat st; return !stat(path, &st); }
 
+/* A child that reads the mount table again and again: 0 when POINT was nosuid,nodev in every reading since it appeared */
+static pid_t watch_flags(const char* point) {
+    fflush(stdout); pid_t pid = fork(); if (pid) return pid;
+    char line[512]; struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a); unsigned seen = 0;
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &b); if (b.tv_sec - a.tv_sec > 30) break;
+        if (!mount_line(point, line, sizeof(line))) { if (seen) break; continue; }
+        if (!strstr(line, "nosuid") || !strstr(line, "nodev")) { printf("[64] DISKD TEST UNSAFE FLAGS reading=%u %s", seen, line); fflush(stdout); _exit(1); }
+        seen++;
+    }
+    printf("[64] DISKD TEST flags of %s right in %u readings\n", point, seen); fflush(stdout); _exit(seen ? 0 : 2);
+}
+static bool watched(pid_t pid) { int status = 0; return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status); }
+
 /* ---- groups (run as the uid noted) ---- */
+static bool posix_root;
+static void planted_link(void) {   /* uid 1000; main() made /media/nexus the user's, with the stick's name a link to /etc */
+    char req[128], line[512]; snprintf(req, sizeof(req), "MOUNT /dev/%s1", stick);
+    CHECK(starts(ask(req, NULL, NULL), "OK /media/nexus/TESTSTICK1"));
+    CHECK(!mount_line("/etc", line, sizeof(line)) && exists("/etc/passwd"));
+    struct stat st; CHECK(stat("/media/nexus", &st) == 0 && st.st_uid == 0 && st.st_gid == 1000 && (st.st_mode & 07777) == 0750);
+    errno = 0; CHECK(symlink("/etc", "/media/nexus/EVIL") < 0 && errno == EACCES);
+    CHECK(starts(ask("UNMOUNT /media/nexus/TESTSTICK1", NULL, NULL), "OK"));
+    printf("[64] DISKD TEST PASS a link in /media/nexus is not followed, the folder is root's again\n");
+}
+static void not_my_media(void) {   /* uid 1001, while the console user's stick is mounted */
+    struct stat st; errno = 0; CHECK(stat("/media/nexus/TESTSTICK", &st) < 0 && errno == EACCES);
+    printf("[64] DISKD TEST PASS another user cannot reach the console user's stick\n");
+}
 static void no_owner_rule(void) {   /* uid 1000 */
     char dev[64], part[64]; snprintf(dev, sizeof(dev), "/dev/%s", stick); snprintf(part, sizeof(part), "/dev/%s1", stick);
     struct stat st; CHECK(stat(dev, &st) == 0 && S_ISBLK(st.st_mode) && st.st_uid == 0 && st.st_gid == 6 && (st.st_mode & 0777) == 0660);
@@ -156,13 +188,22 @@ static void modify(void) {   /* uid 1000 */
     snprintf(req, sizeof(req), "MOUNT %s", part); r = ask(req, NULL, NULL); CHECK(starts(r, "OK /media/nexus/NEWVOL"));
     CHECK(mount_line("/media/nexus/NEWVOL", text, sizeof(text)) && strstr(text, "exfat"));
     snprintf(req, sizeof(req), "UNMOUNT /media/nexus/NEWVOL"); CHECK(starts(ask(req, NULL, NULL), "OK"));
+    /* names: 11 characters fit exFAT (a longer one is refused before anything is written), spaces and other letters */
+    snprintf(req, sizeof(req), "FORMAT %s exfat TwelveLetter", part); CHECK(starts(ask(req, NEXUS_PW, NULL), "INVALID the name"));
+    snprintf(req, sizeof(req), "MOUNT %s", part); CHECK(starts(ask(req, NULL, NULL), "OK /media/nexus/NEWVOL"));
+    snprintf(req, sizeof(req), "FORMAT %s exfat Fotos \xc3\xbc 24", part); CHECK(starts(ask(req, NULL, NULL), "OK"));
+    snprintf(req, sizeof(req), "MOUNT %s", part); CHECK(!strcmp(ask(req, NULL, NULL), "OK /media/nexus/Fotos \xc3\xbc 24"));
+    CHECK(exists("/media/nexus/Fotos \xc3\xbc 24"));
+    CHECK(starts(ask("DETACH /media/nexus/Fotos \xc3\xbc 24", NULL, NULL), "INVALID the device is still present"));
+    CHECK(starts(ask("UNMOUNT /media/nexus/Fotos \xc3\xbc 24", NULL, NULL), "OK") && !exists("/media/nexus/Fotos \xc3\xbc 24"));
     /* kept (auth_admin_keep): the next change needs no password */
     snprintf(req, sizeof(req), "PARTITION /dev/%s dos", stick); r = ask(req, NULL, NULL); CHECK(starts(r, "OK /dev/"));
     snprintf(req, sizeof(req), "FORMAT %s ext4 LinuxVol", part); CHECK(starts(ask(req, NULL, NULL), "OK"));
+    pid_t watcher = watch_flags("/media/nexus/LinuxVol");
     snprintf(req, sizeof(req), "MOUNT %s", part); r = ask(req, NULL, NULL); CHECK(starts(r, "OK /media/nexus/LinuxVol"));
     struct stat st; CHECK(stat("/media/nexus/LinuxVol", &st) == 0 && st.st_uid == 1000);   /* take-ownership */
     int fd = open("/media/nexus/LinuxVol/mine.txt", O_WRONLY | O_CREAT, 0644); CHECK(fd >= 0); if (fd >= 0) close(fd);
-    CHECK(starts(ask("UNMOUNT /media/nexus/LinuxVol", NULL, NULL), "OK"));
+    usleep(200000); CHECK(starts(ask("UNMOUNT /media/nexus/LinuxVol", NULL, NULL), "OK")); CHECK(watched(watcher));
     snprintf(req, sizeof(req), "CHECK %s", part); CHECK(starts(ask(req, NULL, NULL), "OK"));
     snprintf(req, sizeof(req), "FORMAT %s fat32 bad/name", part); CHECK(starts(ask(req, NULL, NULL), "INVALID the name"));
     /* LUKS */
@@ -174,7 +215,19 @@ static void modify(void) {   /* uid 1000 */
     CHECK(!exists(mapper) && !exists("/media/nexus/SECRET"));
     snprintf(req, sizeof(req), "UNLOCK %s", part); CHECK(starts(ask(req, NULL, "wrong key"), "ERROR wrong passphrase"));
     r = ask(req, NULL, "correct horse battery"); CHECK(starts(r, "OK /dev/mapper/luks-"));   /* encrypted-unlock: yes for the active session */
-    snprintf(req, sizeof(req), "LOCK %s", mapper); CHECK(starts(ask(req, NULL, NULL), "OK"));
+    r = ask(req, NULL, "correct horse battery"); CHECK(starts(r, "OK /dev/mapper/luks-"));   /* again: it is open already */
+}
+static void not_my_volume(void) {   /* uid 1001: the volume the console user unlocked */
+    if (!tools) return;
+    char req[160]; snprintf(req, sizeof(req), "LOCK /dev/mapper/luks-%s1", stick); CHECK(starts(ask(req, NULL, NULL), "DENIED not-an-administrator"));
+    snprintf(req, sizeof(req), "/dev/mapper/luks-%s1", stick); CHECK(exists(req));
+}
+static void modify_open_volume(void) {   /* uid 1000 */
+    if (!tools) return;
+    char req[160], mapper[96]; snprintf(mapper, sizeof(mapper), "/dev/mapper/luks-%s1", stick);
+    snprintf(req, sizeof(req), "MOUNT %s", mapper); CHECK(starts(ask(req, NULL, NULL), "OK /media/nexus/SECRET"));
+    snprintf(req, sizeof(req), "FORMAT /dev/%s1 fat32 PLAIN", stick); CHECK(starts(ask(req, NEXUS_PW, NULL), "OK"));   /* the partition below the open volume */
+    CHECK(!exists(mapper) && !exists("/media/nexus/SECRET"));
     /* back to a plain FAT32 stick for the rest */
     snprintf(req, sizeof(req), "FORMAT /dev/%s fat32 TESTSTICK", stick); CHECK(starts(ask(req, NULL, NULL), "OK"));
     printf("[64] DISKD TEST PASS format/partition/check/LUKS need an administrator once (kept 5 minutes): exFAT, dos table, ext4 owned by the caller, LUKS2\n");
@@ -191,6 +244,9 @@ static void internal_disks(void) {   /* uid 1000 */
     if (starts(root, "/dev/")) {
         snprintf(req, sizeof(req), "FORMAT %s fat32 X", root); CHECK(starts(ask(req, NEXUS_PW, NULL), "DENIED this disk holds the running system"));
         snprintf(req, sizeof(req), "EJECT %s", root); CHECK(starts(ask(req, NEXUS_PW, NULL), "DENIED this disk holds the running system"));
+        snprintf(req, sizeof(req), "CHECK %s", root); CHECK(starts(ask(req, NEXUS_PW, NULL), "DENIED this disk holds the running system"));
+        char disk[64]; snprintf(disk, sizeof(disk), "%s", root); size_t n = strlen(disk); while (n && disk[n - 1] >= '0' && disk[n - 1] <= '9') n--;   /* /dev/nvme0n1p1 -> /dev/nvme0n1 */
+        if (strstr(disk, "nvme") && n && disk[n - 1] == 'p') { disk[n - 1] = 0; snprintf(req, sizeof(req), "PARTITION %s gpt", disk); CHECK(starts(ask(req, NEXUS_PW, NULL), "DENIED this disk holds the running system")); }
     } else CHECK(!"root device found");
     snprintf(req, sizeof(req), "HEALTH /dev/%s", internal); r = ask(req, NULL, NULL);
     CHECK(starts(r, "OK model=") && strstr(r, "assessment=PASSED") && strstr(r, "temperature_c="));
@@ -228,18 +284,24 @@ static void hostile(void) {   /* uid 1000 */
     CHECK(raw("PING\nGARBAGE\n", 13, reply, sizeof(reply), true, 30) && starts(reply, "INVALID unexpected line"));
     CHECK(raw("MOUNT /dev/sda1\x01\n", 17, reply, sizeof(reply), true, 30) && starts(reply, "INVALID control characters"));
     CHECK(starts(ask("DETACH /media/nexus/NOTHING", NULL, NULL), "OK not mounted"));
-    CHECK(starts(ask("UNMOUNT /", NULL, NULL), "INVALID"));
-    /* nine clients that say nothing: the ninth is turned away, the service survives */
-    int held[9]; for (int k = 0; k < 9; k++) { held[k] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", DISKD_SOCKET); if (connect(held[k], (struct sockaddr*)&a, sizeof(a))) {} usleep(50000); }
-    struct pollfd p = {held[8], POLLIN, 0}; CHECK(poll(&p, 1, 3000) == 1);
-    ssize_t n = read(held[8], reply, sizeof(reply) - 1); if (n > 0) reply[n] = 0; else reply[0] = 0; CHECK(starts(reply, "BUSY"));
-    for (int k = 0; k < 9; k++) close(held[k]);
+    CHECK(starts(ask("MOUNT /dev/-x", NULL, NULL), "INVALID not a device name"));
+    CHECK(starts(ask("UNMOUNT /", NULL, NULL), "DENIED not-a-removable-media-mount"));
+    CHECK(starts(ask("UNMOUNT /proc", NULL, NULL), "DENIED not-a-removable-media-mount"));
+    CHECK(starts(ask("DETACH /proc", NEXUS_PW, NULL), "DENIED not-a-removable-media-mount"));
+    CHECK(starts(ask("UNMOUNT /media/../etc", NULL, NULL), "ERROR /media/../etc is not mounted"));
+    /* clients that say nothing: the one over the user's share is turned away, the service survives */
+    enum { LAST = DISKD_CLIENTS_PER_USER }; int held[LAST + 1]; for (int k = 0; k <= LAST; k++) { held[k] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", DISKD_SOCKET); if (connect(held[k], (struct sockaddr*)&a, sizeof(a))) {} usleep(50000); }
+    struct pollfd p = {held[LAST], POLLIN, 0}; CHECK(poll(&p, 1, 3000) == 1);
+    ssize_t n = read(held[LAST], reply, sizeof(reply) - 1); if (n > 0) reply[n] = 0; else reply[0] = 0; CHECK(starts(reply, "BUSY"));
+    for (int k = 0; k <= LAST; k++) close(held[k]);
     sleep(6);
     CHECK(starts(ask("PING", NULL, NULL), "OK nexus-diskd 1"));
     printf("[64] DISKD TEST PASS hostile requests refused, the service survives\n");
 }
 static void surprise_removal(void) {   /* uid 1000 */
-    char req[128]; snprintf(req, sizeof(req), "MOUNT /dev/%s1", spare);
+    char req[160], mapper[96]; snprintf(mapper, sizeof(mapper), "/dev/mapper/luks-%s1", spare);
+    if (tools) { snprintf(req, sizeof(req), "LUKSFORMAT /dev/%s1 exfat SPARE", spare); CHECK(starts(ask(req, NEXUS_PW, "correct horse battery"), "OK /dev/mapper/luks-")); }   /* 32 MiB hold a LUKS2 header and a volume */
+    snprintf(req, sizeof(req), "MOUNT %s%s", tools ? mapper : "/dev/", tools ? "" : spare); if (!tools) snprintf(req + strlen(req), sizeof(req) - strlen(req), "1");
     const char* r = ask(req, NULL, NULL); CHECK(starts(r, "OK /media/nexus/SPARE"));
     printf("[64] DISKD TEST REMOVE SPARE NOW\n"); fflush(stdout);
     char sys[64]; snprintf(sys, sizeof(sys), "/sys/block/%s", spare);
@@ -247,7 +309,9 @@ static void surprise_removal(void) {   /* uid 1000 */
     CHECK(!exists(sys));
     char line[512]; bool gone = false; for (int i = 0; i < 50 && !gone; i++) { gone = !mount_line("/media/nexus/SPARE", line, sizeof(line)); if (!gone) usleep(100000); }
     CHECK(gone && !exists("/media/nexus/SPARE"));
-    printf("[64] DISKD TEST PASS a stick pulled out while mounted is lazily unmounted by the service\n");
+    for (int i = 0; tools && i < 100 && exists(mapper); i++) usleep(100000);
+    CHECK(!tools || !exists(mapper));
+    printf("[64] DISKD TEST PASS a stick pulled out while mounted is lazily unmounted by the service%s\n", tools ? ", its encrypted volume closed" : "");
 }
 static void power_off(void) {   /* uid 1000 */
     char dev[64], out[1024]; snprintf(dev, sizeof(dev), "/dev/%s", stick);
@@ -265,6 +329,11 @@ int main(void) {
     tools = !access("/usr/sbin/mkfs.fat", X_OK) || !access("/sbin/mkfs.fat", X_OK);
     printf("[64] DISKD TEST start root=%s uid=%d tools=%d\n", fat ? "FAT32" : "ext4", (int)getuid(), tools);
     find_disks(); CHECK(stick[0] && spare[0] && internal[0]);
+    posix_root = !fat;
+    if (posix_root) {   /* what an attacker could have left on the disk */
+        mkdir("/media", 0755); mkdir("/media/nexus", 0777); chmod("/media/nexus", 0777); if (chown("/media/nexus", 1000, 1000)) {}
+        if (symlink("/etc", "/media/nexus/TESTSTICK") && errno != EEXIST) printf("[64] DISKD TEST link: %s\n", strerror(errno));
+    }
     pid_t polkitd = start("/usr/libexec/nexus-polkitd", "nexus-polkitd", "/run/nexus-polkit.sock"); CHECK(polkitd > 0);
     pid_t diskd = start("/usr/libexec/nexus-diskd", "nexus-diskd", DISKD_SOCKET); CHECK(diskd > 0);
     char reply[4096];
@@ -274,9 +343,13 @@ int main(void) {
       CHECK(strstr(reply, "org.freedesktop.udisks2.filesystem-mount auth_admin active=yes") && strstr(reply, "org.freedesktop.udisks2.modify-device auth_admin active=auth_admin_keep"));
       printf("[64] DISKD TEST PASS broker lists the udisks2 actions with their active-session rules\n"); }
     CHECK(as_user(1000, no_owner_rule) == 0);
+    if (posix_root) { CHECK(as_user(1000, planted_link) == 0); CHECK(unlink("/media/nexus/TESTSTICK") == 0); }
     CHECK(as_user(1000, session_mount) == 0);
+    if (posix_root) CHECK(as_user(1001, not_my_media) == 0);
     CHECK(as_user(1001, other_user) == 0);
     CHECK(as_user(1000, modify) == 0);
+    CHECK(as_user(1001, not_my_volume) == 0);
+    CHECK(as_user(1000, modify_open_volume) == 0);
     CHECK(as_user(1000, internal_disks) == 0);
     CHECK(as_user(1000, udisksctl) == 0);
     CHECK(as_user(1000, hostile) == 0);

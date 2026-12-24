@@ -11,13 +11,16 @@
  * "-system" = a drive that is neither USB-attached nor removable. The active local session's user (the seat's console
  * user) mounts, ejects and unlocks removable media without a password; format/partition/check and everything on internal
  * disks need an administrator (polkit agent: AUTH-REQUIRED -> the client's dialog -> AUTH <password>). A disk that holds
- * the running system (a mount outside /media) is never written. A mount belongs to the user below whose /media/<user>
- * it is; an unlocked LUKS volume to the user that unlocked it (/run/nexus-diskd/unlocked/<name>).
- * Volumes whose device disappears while mounted are lazily unmounted (kernel uevents), as udisks' cleanup does.
+ * the running system (a mount outside the media folders or swap, also through encryption, a volume group or a RAID; every
+ * disk when the system's own is not known) is never written, checked or ejected; the state is looked up again once the
+ * drive's lock is held. A mount belongs to the user below whose /media/<user> it is (root's folder, readable by that
+ * user's group only); an unlocked LUKS volume to the user that unlocked it (/run/nexus-diskd/unlocked/<name>).
+ * Volumes whose device disappears while mounted are lazily unmounted and their LUKS mapping closed (kernel uevents), as
+ * udisks' cleanup does.
  * Tools: Debian's dosfstools, exfatprogs, e2fsprogs, fdisk (sfdisk), cryptsetup, ntfs-3g (media_install.py disktools);
  * mounting vfat/exFAT/ISO 9660/ext4 needs none (the kernel's drivers).
  * Hostile clients: 4 KiB / 5 s per request, NUL refused, device names /dev/[A-Za-z0-9_-]+ or /dev/mapper/..., labels as
- * mkfs allows, one child per connection (at most 8), one operation per drive at a time (flock). Log lines
+ * mkfs allows, one child per connection (at most 16, 12 for one user), one operation per drive at a time (flock). Log lines
  * "[64] DISKD ..." (never a password or passphrase). Wire format: nexus_diskd.h. */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -41,6 +44,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -49,7 +53,7 @@
 
 #define BROKER "/run/nexus-polkit.sock"
 #define STATE_DIR "/run/nexus-diskd"
-#define CHILDREN_MAX 8
+#define CHILDREN_MAX DISKD_CLIENTS_MAX
 #define A "org.freedesktop.udisks2."
 static void wipe(void* p, size_t n) { volatile char* c = p; while (n--) *c++ = 0; }
 
@@ -78,15 +82,32 @@ static void unescape(char* t) {
     }
     *o = 0;
 }
+static bool name_safe(const char* s) {
+    size_t n = strlen(s); if (!n || n > 60 || *s == '-' || *s == '.') return false;
+    for (; *s; s++) if (!isalnum((unsigned char)*s) && *s != '-' && *s != '_' && *s != '.') return false;
+    return true;
+}
+static bool media_point(const char* point) { return !strncmp(point, "/media/", 7) || !strncmp(point, "/run/media/", 11); }
+static bool dm_name_of(const char* name, char* out, size_t size) { char p[160]; snprintf(p, sizeof(p), "/sys/class/block/%s/dm/name", name); read_attr(p, out, size); return out[0] != 0; }
+/* A mount's source as this program names devices: /dev/mapper/NAME for a dm device, else /dev/NAME (a by-uuid link, /dev/dm-0
+ * and the like are followed). A FUSE mount another user made can claim any source: it is no mount of that device. */
+static void canonical(char* source, size_t size, const char* type, const char* options) {
+    if (strncmp(source, "/dev/", 5)) return;
+    const char* id = !strncmp(type, "fuse", 4) ? strstr(options, "user_id=") : NULL; if (id && strncmp(id, "user_id=0", 9)) { snprintf(source, size, "fuse"); return; }
+    char real[PATH_MAX], name[96]; if (!realpath(source, real) || strncmp(real, "/dev/", 5) || !name_safe(real + 5)) return;
+    if (dm_name_of(real + 5, name, sizeof(name))) snprintf(source, size, "/dev/mapper/%s", name); else snprintf(source, size, "%s", real);
+}
 /* calls visit(source, point, type) for each mount until it returns true */
+static bool mounts_read;   /* the last each_mount could read the table */
 static bool each_mount(bool (*visit)(const char*, const char*, const char*, void*), void* context) {
-    FILE* f = fopen("/proc/self/mounts", "re"); if (!f) return false;
-    char line[2048]; bool stopped = false;
+    FILE* f = fopen("/proc/self/mounts", "re"); mounts_read = f != NULL; if (!f) return false;
+    char line[8192], source[PATH_MAX]; bool stopped = false;
     while (!stopped && fgets(line, sizeof(line), f)) {
-        char* s = NULL; char* d = strtok_r(line, " ", &s); char* p = strtok_r(NULL, " ", &s); char* t = strtok_r(NULL, " ", &s);
+        char* s = NULL; char* d = strtok_r(line, " ", &s); char* p = strtok_r(NULL, " ", &s); char* t = strtok_r(NULL, " ", &s); char* o = strtok_r(NULL, " ", &s);
         if (!d || !p || !t) continue;
-        unescape(d); unescape(p); stopped = visit(d, p, t, context);
+        unescape(d); unescape(p); snprintf(source, sizeof(source), "%s", d); canonical(source, sizeof(source), t, o ? o : ""); stopped = visit(source, p, t, context);
     }
+    if (ferror(f)) mounts_read = false;
     fclose(f); return stopped;
 }
 static void disk_of(const char* name, char* disk, size_t size) {   /* sdb1 -> sdb (the sysfs link names the parent) */
@@ -98,12 +119,33 @@ static void disk_of(const char* name, char* disk, size_t size) {   /* sdb1 -> sd
     }
     snprintf(disk, size, "%s", name);
 }
-static bool name_safe(const char* s) {
-    size_t n = strlen(s); if (!n || n > 60) return false;
-    for (; *s; s++) if (!isalnum((unsigned char)*s) && *s != '-' && *s != '_' && *s != '.') return false;
-    return true;
+/* The disks below a block device: its own and, through encryption, a volume group or a RAID (a dm device's slaves/, an md
+ * array's md/dev-NAME), every disk under that. drive: nothing lies below that one. partial: there may be more (the kernel
+ * names at most 8 slaves). */
+struct disks { char name[24][64]; bool drive[24]; unsigned count; bool partial; };
+static void disks_below(const char* name, struct disks* b, unsigned depth) {
+    char disk[64]; disk_of(name, disk, sizeof(disk));
+    for (unsigned i = 0; i < b->count; i++) if (!strcmp(b->name[i], disk)) return;
+    if (b->count == sizeof(b->name) / sizeof(*b->name) || depth > 8) { b->partial = true; return; }
+    unsigned at = b->count++, slaves = 0; snprintf(b->name[at], sizeof(b->name[at]), "%s", disk); b->drive[at] = true;
+    for (int raid = 0; raid < 2; raid++) {
+        char path[160]; snprintf(path, sizeof(path), "/sys/class/block/%s/%s", disk, raid ? "md" : "slaves"); DIR* d = opendir(path); struct dirent* e;
+        while (d && (e = readdir(d))) {
+            if (e->d_name[0] == '.' || (raid && strncmp(e->d_name, "dev-", 4))) continue;
+            const char* member = e->d_name + (raid ? 4 : 0); b->drive[at] = false; if (!raid && ++slaves >= 8) b->partial = true;
+            if (name_safe(member)) disks_below(member, b, depth + 1); else b->partial = true;
+        }
+        if (d) closedir(d);
+    }
 }
-static bool dm_name_of(const char* name, char* out, size_t size) { char p[160]; snprintf(p, sizeof(p), "/sys/class/block/%s/dm/name", name); read_attr(p, out, size); return out[0] != 0; }
+static bool has_disk(const struct disks* b, const char* disk) { for (unsigned i = 0; i < b->count; i++) if (!strcmp(b->name[i], disk)) return true; return false; }
+static bool share_disk(const struct disks* a, const struct disks* b) { for (unsigned i = 0; i < a->count; i++) if (has_disk(b, a->name[i])) return true; return false; }
+static bool dm_by_name(const char* want, char* name, size_t size) {   /* the dm-N of /dev/mapper/WANT */
+    DIR* dir = opendir("/sys/class/block"); struct dirent* e; bool found = false;
+    while (dir && !found && (e = readdir(dir))) { char n[96]; if (e->d_name[0] != '.' && dm_name_of(e->d_name, n, sizeof(n)) && !strcmp(n, want)) { snprintf(name, size, "%s", e->d_name); found = true; } }
+    if (dir) closedir(dir);
+    return found;
+}
 /* the drive under a block device: a dm device's first slave's disk */
 static void drive_of(const char* name, char* out, size_t size, unsigned depth) {
     char dmname[96];
@@ -114,20 +156,35 @@ static void drive_of(const char* name, char* out, size_t size, unsigned depth) {
     }
     disk_of(name, out, size);
 }
-struct sysmount { const char* disk; bool found; };
-static bool system_visit(const char* source, const char* point, const char* type, void* context) {
-    (void)type; struct sysmount* s = context;
-    if (strncmp(source, "/dev/", 5) || !strncmp(point, "/media/", 7) || !strncmp(point, "/run/media/", 11) || !strncmp(point, STATE_DIR "/", sizeof(STATE_DIR))) return false;
-    char real[PATH_MAX], leaf[64] = "", drive[64];
-    if (!strncmp(source, "/dev/mapper/", 12)) {   /* the dm-N behind it */
-        if (!realpath(source, real) || strncmp(real, "/dev/", 5)) return false;
-        snprintf(leaf, sizeof(leaf), "%s", real + 5);
-    } else snprintf(leaf, sizeof(leaf), "%s", source + 5);
-    drive_of(leaf, drive, sizeof(drive), 0);
-    if (!strcmp(drive, s->disk)) { s->found = true; return true; }
-    return false;
+struct sysmount { const struct disks* disks; bool root, found; };
+static bool in_use_by_system(const char* source, const struct disks* disks, bool unknown) {   /* SOURCE (a /dev path) lies on one of the disks */
+    char name[64], path[160]; struct disks own = {0};
+    if (!strncmp(source, "/dev/mapper/", 12)) { if (!dm_by_name(source + 12, name, sizeof(name))) return unknown; } else snprintf(name, sizeof(name), "%s", source + 5);
+    snprintf(path, sizeof(path), "/sys/class/block/%s", name); if (!name_safe(name) || access(path, F_OK)) return unknown;
+    disks_below(name, &own, 0); return own.partial || share_disk(&own, disks);
 }
-static bool holds_system(const char* drive) { struct sysmount s = {drive, false}; each_mount(system_visit, &s); return s.found; }
+static bool system_visit(const char* source, const char* point, const char* type, void* context) {
+    (void)type; struct sysmount* s = context; bool root = !strcmp(point, "/"); s->root |= root;
+    if (strncmp(source, "/dev/", 5) || media_point(point) || !strncmp(point, STATE_DIR "/", sizeof(STATE_DIR))) return false;
+    return s->found = in_use_by_system(source, s->disks, root);   /* a root device that cannot be told: every disk may be it */
+}
+static bool swap_on(const struct disks* disks) {
+    FILE* f = fopen("/proc/swaps", "re"); if (!f) return errno != ENOENT; char line[1024]; bool found = false;
+    while (!found && fgets(line, sizeof(line), f)) { char path[512]; if (strncmp(line, "/dev/", 5) || sscanf(line, "%511s", path) != 1) continue; unescape(path); canonical(path, sizeof(path), "swap", ""); found = in_use_by_system(path, disks, false); }
+    fclose(f); return found;
+}
+static bool holds_system(const struct disks* disks) {
+    struct sysmount s = {disks, false, false}; each_mount(system_visit, &s);
+    return s.found || !s.root || !mounts_read || disks->partial || swap_on(disks);
+}
+/* every drive below is on USB or removable: a volume that also lies on an internal disk is an internal one */
+static bool all_removable(const struct disks* b) {
+    for (unsigned i = 0; i < b->count; i++) if (b->drive[i]) {
+        char bus[16], path[160], text[16]; uevent_value(b->name[i], "ID_BUS", bus, sizeof(bus)); snprintf(path, sizeof(path), "/sys/block/%s/removable", b->name[i]); read_attr(path, text, sizeof(text));
+        if (strcmp(bus, "usb") && text[0] != '1') return false;
+    }
+    return b->count && !b->partial;
+}
 static const char* probe_type(const char* node) {   /* blkid's common cases, when the kernel's properties are empty */
     static unsigned char block[4096]; int fd = open(node, O_RDONLY | O_CLOEXEC); if (fd < 0) return NULL;
     const char* type = NULL;
@@ -146,10 +203,7 @@ static bool lookup(const char* arg, struct dev* d, char* why, size_t size) {
     memset(d, 0, sizeof(*d));
     if (!strncmp(arg, "/dev/mapper/", 12)) {
         const char* want = arg + 12; if (!name_safe(want) || !strcmp(want, "control")) { snprintf(why, size, "not a device name"); return false; }
-        DIR* dir = opendir("/sys/class/block"); struct dirent* e; bool found = false;
-        while (dir && (e = readdir(dir)) && !found) { char n[96]; if (e->d_name[0] != '.' && dm_name_of(e->d_name, n, sizeof(n)) && !strcmp(n, want)) { snprintf(d->name, sizeof(d->name), "%s", e->d_name); found = true; } }
-        if (dir) closedir(dir);
-        if (!found) { snprintf(why, size, "no such device"); return false; }
+        if (!dm_by_name(want, d->name, sizeof(d->name))) { snprintf(why, size, "no such device"); return false; }
     } else {
         if (strncmp(arg, "/dev/", 5) || !name_safe(arg + 5) || strchr(arg + 5, '.')) { snprintf(why, size, "not a device name"); return false; }
         snprintf(d->name, sizeof(d->name), "%s", arg + 5);
@@ -164,14 +218,13 @@ static bool lookup(const char* arg, struct dev* d, char* why, size_t size) {
     else snprintf(d->node, sizeof(d->node), "/dev/%s", d->name);
     drive_of(d->name, d->disk, sizeof(d->disk), 0);
     uevent_value(d->disk, "ID_BUS", d->bus, sizeof(d->bus));
-    snprintf(path, sizeof(path), "/sys/block/%s/removable", d->disk); read_attr(path, text, sizeof(text));
-    d->removable = !strcmp(d->bus, "usb") || text[0] == '1';
+    struct disks below = {0}; disks_below(d->name, &below, 0); d->removable = all_removable(&below);
     if (!d->bus[0]) snprintf(d->bus, sizeof(d->bus), "%s", !strncmp(d->disk, "nvme", 4) ? "nvme" : !strncmp(d->disk, "loop", 4) ? "loop" : !strncmp(d->disk, "vd", 2) ? "virtio" : "ata");
     uevent_value(d->name, "ID_FS_TYPE", d->fstype, sizeof(d->fstype)); uevent_value(d->name, "ID_FS_LABEL", d->label, sizeof(d->label));
     uevent_value(d->name, "ID_FS_UUID", d->uuid, sizeof(d->uuid)); uevent_value(d->name, "ID_FS_USAGE", d->usage, sizeof(d->usage));
     if (!d->fstype[0] && d->bytes) { const char* t = probe_type(d->node); if (t) snprintf(d->fstype, sizeof(d->fstype), "%s", t); }
     d->luks = !strcmp(d->fstype, "crypto_LUKS");
-    d->system = holds_system(d->disk);
+    d->system = holds_system(&below);
     d->exists = true;
     return true;
 }
@@ -199,7 +252,7 @@ static int run_tool(char* const argv[], const char* input, char* tail, size_t ta
     if (pid < 0) { close(in[0]); close(in[1]); close(out[0]); close(out[1]); return -1; }
     if (!pid) {
         dup2(in[0], 0); dup2(out[1], 1); dup2(out[1], 2);
-        char* env[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", NULL};
+        char* env[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C.UTF-8", NULL};   /* names may have any letters */
         execve(argv[0], argv, env); _exit(127);
     }
     close(in[0]); close(out[1]);
@@ -265,10 +318,10 @@ static bool own_point(const char* point) {   /* below /media/<peer>/ (or root) *
     char base[128]; int n = snprintf(base, sizeof(base), "/media/%s/", peer_name);
     return n > 0 && !strncmp(point, base, (size_t)n) && point[n] && !strchr(point + n, '/');
 }
-/* serialize operations on one drive: flock on /run/nexus-diskd/lock-<drive> (waits up to seconds) */
+/* serialize operations on one drive: flock on /run/nexus-diskd/lock-<drive> (waits up to seconds). -1: still taken, -2: no lock */
 static int lock_drive(const char* drive, unsigned seconds) {
     char path[160]; snprintf(path, sizeof(path), STATE_DIR "/lock-%s", drive);
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); if (fd < 0) return -2;   /* no lock file: go on unserialized */
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); if (fd < 0) return -2;
     for (unsigned i = 0; i < seconds * 10; i++) { if (!flock(fd, LOCK_EX | LOCK_NB)) return fd; if (errno != EWOULDBLOCK && errno != EINTR) { close(fd); return -2; } usleep(100000); }
     close(fd); return -1;
 }
@@ -301,17 +354,25 @@ static int fuse_mount(const char* name, const char* node, const char* point, con
     if (!safe) { umount2(point, MNT_DETACH); snprintf(msg, msize, "the mount is not nosuid,nodev"); return -1; }
     return 0;
 }
-static int mount_volume(const struct dev* d, char* point, size_t size, char* msg, size_t msize) {
-    char base[128], name[80]; snprintf(base, sizeof(base), "/media/%s", peer_name); volume_name(d, name, sizeof(name));
-    mkdir("/media", 0755); if (mkdir(base, 0755) && errno != EEXIST) { snprintf(msg, msize, "cannot create %s: %s", base, strerror(errno)); return -1; }
-    bool chosen = false;
-    for (int i = 0; i < 10 && !chosen; i++) {
+/* A folder that only root changes: made when missing, a link refused, an older one of the user's taken back. FAT32 keeps no
+ * owners (the kernel lets only root write below /media there). */
+static bool root_folder(const char* path, gid_t gid, mode_t mode, char* msg, size_t msize) {
+    if (mkdir(path, mode) && errno != EEXIST) { snprintf(msg, msize, "cannot create %s: %s", path, strerror(errno)); return false; }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); struct stat st; struct statfs fs;
+    bool ok = fd >= 0 && !fstat(fd, &st) && !fstatfs(fd, &fs);
+    if (ok && fs.f_type != 0x4d44 && (st.st_uid || st.st_gid != gid || (st.st_mode & 07777) != mode)) ok = !fchown(fd, 0, gid) && !fchmod(fd, mode);
+    if (!ok) snprintf(msg, msize, "%s is not a folder of the system: %s", path, strerror(errno));
+    if (fd >= 0) close(fd);
+    return ok;
+}
+static int mount_at(const struct dev* d, const char* base, char* point, size_t size, char* msg, size_t msize) {
+    char name[80]; volume_name(d, name, sizeof(name)); bool chosen = false;
+    for (int i = 0; i < 20 && !chosen; i++) {
         if (i) snprintf(point, size, "%s/%s%d", base, name, i); else snprintf(point, size, "%s/%s", base, name);
-        struct stat st; if (point_used(point)) continue;
-        if (stat(point, &st)) chosen = true; else if (S_ISDIR(st.st_mode) && !rmdir(point)) chosen = true;   /* a stale empty directory */
+        struct stat st; if (!lstat(point, &st) && (!S_ISDIR(st.st_mode) || point_used(point) || rmdir(point))) continue;   /* a stale empty folder goes */
+        chosen = !mkdir(point, 0700);
     }
     if (!chosen) { snprintf(msg, msize, "no free mount point in %s", base); return -1; }
-    if (mkdir(point, 0700) && errno != EEXIST) { snprintf(msg, msize, "cannot create %s: %s", point, strerror(errno)); return -1; }
     unsigned long flags = MS_NOSUID | MS_NODEV; char options[200] = ""; const char* type = d->fstype;
     if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,shortname=mixed,utf8,showexec,flush,errors=remount-ro", peer_uid, (unsigned)peer_gid);
     else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,iocharset=utf8,errors=remount-ro", peer_uid, (unsigned)peer_gid);
@@ -326,6 +387,12 @@ static int mount_volume(const struct dev* d, char* point, size_t size, char* msg
     } else { rmdir(point); snprintf(msg, msize, "cannot mount a %s file system", type[0] ? type : "unknown"); return -1; }
     if (mount(d->node, point, type, flags, options[0] ? options : NULL)) { int e = errno; rmdir(point); snprintf(msg, msize, "%s", strerror(e)); return -1; }
     return 0;
+}
+static int mount_volume(const struct dev* d, char* point, size_t size, char* msg, size_t msize) {
+    char base[128]; snprintf(base, sizeof(base), "/media/%s", peer_name);
+    if (!root_folder("/media", 0, 0755, msg, msize) || !root_folder(base, peer_gid, 0750, msg, msize)) return -1;
+    int points = lock_drive("mount-points", 20); if (points < 0) { snprintf(msg, msize, "another volume is being mounted"); return -1; }   /* two sticks with one name */
+    int result = mount_at(d, base, point, size, msg, msize); close(points); return result;
 }
 /* After a FUSE volume is unmounted its daemon still writes (fuse2fs marks the file system clean on DESTROY) and then
  * exits: wait for that (at most 10 s), so a power-off or the next mount of the partition sees a clean file system. */
@@ -350,60 +417,73 @@ static void fuse_settle(const char* point) {
 /* every mount of one node: unmounted (own ones, or all when others_ok); 0 / -1 (msg) */
 static int unmount_node(const char* node, bool others_ok, char* msg, size_t msize) {
     for (int guard = 0; guard < 16; guard++) {
-        char point[PATH_MAX]; if (!mounted(node, point, sizeof(point))) return 0;
+        char point[PATH_MAX]; if (!mounted(node, point, sizeof(point))) { if (mounts_read) return 0; snprintf(msg, msize, "the mounts cannot be read"); return -1; }
+        if (!media_point(point)) { snprintf(msg, msize, "%s is in use by the system (%s)", node, point); return -1; }
         if (!others_ok && !own_point(point)) { snprintf(msg, msize, "%s is mounted by another user", point); return -1; }
         sync();
         if (umount2(point, 0)) { snprintf(msg, msize, "%s is in use (%s)", point, strerror(errno)); return -1; }
-        fuse_settle(point);
-        if (!strncmp(point, "/media/", 7)) rmdir(point);
+        fuse_settle(point); rmdir(point);
         printf("[64] DISKD unmounted %s from %s\n", node, point); fflush(stdout);
     }
     snprintf(msg, msize, "%s: too many mounts", node); return -1;
 }
-/* the block devices on a drive: its partitions, and dm devices on top of any of them */
-static int volumes_of(const char* drive, char names[][64], int max) {
-    int n = 0; DIR* dir = opendir("/sys/class/block"); struct dirent* e;
-    while (dir && (e = readdir(dir)) && n < max) {
+/* The block devices on DRIVE (a disk, or an unlocked volume): itself, its partitions, and what encryption, a volume group or
+ * a RAID puts on top of any of them. -1: more than fit. */
+#define VOLUMES_MAX 160
+static int volumes_of(const char* drive, char names[VOLUMES_MAX][64]) {
+    int n = 0; DIR* dir = opendir("/sys/class/block"); struct dirent* e; if (!dir) return -1;
+    while (n >= 0 && (e = readdir(dir))) {
         if (e->d_name[0] == '.' || !name_safe(e->d_name)) continue;
-        char other[64]; drive_of(e->d_name, other, sizeof(other), 0);
-        if (!strcmp(other, drive)) snprintf(names[n++], 64, "%s", e->d_name);
+        struct disks below = {0}; disks_below(e->d_name, &below, 0);
+        if (!has_disk(&below, drive)) continue;
+        if (n == VOLUMES_MAX) n = -1; else snprintf(names[n++], 64, "%s", e->d_name);
     }
-    if (dir) closedir(dir);
-    return n;
+    closedir(dir); return n;
 }
-static bool foreign_mounts(const char* drive) {
-    char names[32][64]; int n = volumes_of(drive, names, 32);
-    for (int i = 0; i < n; i++) { struct dev v; char why[64]; char node[128]; snprintf(node, sizeof(node), "/dev/%s", names[i]);
-        if (!lookup(node, &v, why, sizeof(why))) continue; char point[PATH_MAX]; if (mounted(v.node, point, sizeof(point)) && !own_point(point)) return true; }
-    return false;
+static long unlocked_by(const char* mapper);
+static bool foreign_visit(const char* source, const char* point, const char* type, void* context) { (void)type; return !strcmp(source, (const char*)context) && !own_point(point); }
+/* The caller may take the drive's volumes away: another user's mount or unlocked volume on it needs its own authorization */
+static bool gate_others(const char* drive) {
+    static char names[VOLUMES_MAX][64]; int n = volumes_of(drive, names); bool mounts = n < 0, unlocks = n < 0;
+    for (int i = 0; i < n; i++) {
+        char node[160], mapper[96]; bool dm = dm_name_of(names[i], mapper, sizeof(mapper)); snprintf(node, sizeof(node), dm ? "/dev/mapper/%s" : "/dev/%s", dm ? mapper : names[i]);
+        if (each_mount(foreign_visit, node)) mounts = true;
+        if (dm && peer_uid && unlocked_by(mapper) != (long)peer_uid) unlocks = true;
+    }
+    return (!mounts || gate(A "filesystem-unmount-others")) && (!unlocks || gate(A "encrypted-lock-others"));
 }
-/* unmount everything on the drive and close LUKS mappings on it (dm devices first) */
-static int release_drive(const char* drive, bool others_ok, char* msg, size_t msize) {
-    char names[32][64]; int n = volumes_of(drive, names, 32);
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < n; i++) {
-            struct dev v; char why[64], node[128]; snprintf(node, sizeof(node), "/dev/%s", names[i]);
-            if (!lookup(node, &v, why, sizeof(why)) || v.dm != (pass == 0)) continue;
-            if (unmount_node(v.node, others_ok, msg, msize)) return -1;
-            if (v.dm) {
-                char path[64], tail[256]; if (!tool("cryptsetup", path, sizeof(path))) { snprintf(msg, msize, "%s is open and cryptsetup is not installed", v.node); return -1; }
-                char* a[] = {path, "close", v.mapper, NULL};
-                if (run_tool(a, NULL, tail, sizeof(tail))) { snprintf(msg, msize, "cannot close %s: %s", v.node, tail); return -1; }
-                char rec[200]; snprintf(rec, sizeof(rec), STATE_DIR "/unlocked/%s", v.mapper); unlink(rec);
-            }
+static int close_mapping(const char* mapper, char* msg, size_t msize) {
+    char path[64], tail[256], record[200]; if (!tool("cryptsetup", path, sizeof(path))) { snprintf(msg, msize, "/dev/mapper/%s is open and cryptsetup is not installed", mapper); return -1; }
+    char* a[] = {path, "close", (char*)mapper, NULL}; if (run_tool(a, NULL, tail, sizeof(tail))) { snprintf(msg, msize, "cannot close /dev/mapper/%s: %s", mapper, tail); return -1; }
+    snprintf(record, sizeof(record), STATE_DIR "/unlocked/%s", mapper); unlink(record); return 0;
+}
+/* Unmounts everything on DRIVE and closes the encrypted volumes on it, the uppermost first (one that another still uses is
+ * tried again in the next round), then DRIVE itself when it is one. */
+static int release_drive(const char* drive, char* msg, size_t msize) {
+    static char names[VOLUMES_MAX][64]; char mapper[96], node[160], disk[64]; bool open = true; int n = 0;
+    for (int round = 0; round < 6 && open; round++) {
+        if ((n = volumes_of(drive, names)) < 0) { snprintf(msg, msize, "the volumes on %s cannot be listed", drive); return -1; }
+        open = false;
+        for (int i = 0; i < n; i++) if (dm_name_of(names[i], mapper, sizeof(mapper))) {
+            snprintf(node, sizeof(node), "/dev/mapper/%s", mapper); if (unmount_node(node, true, msg, msize)) return -1;
+            if (close_mapping(mapper, msg, msize)) open = true;
         }
-    char node[96]; snprintf(node, sizeof(node), "/dev/%s", drive);
-    return unmount_node(node, others_ok, msg, msize);   /* a whole-disk file system */
-}
-static bool label_ok(const char* label, const char* type, char* clean, size_t size) {
-    size_t max = !strcmp(type, "fat32") ? 11 : !strcmp(type, "exfat") ? 15 : 16, n = 0;
-    if (strlen(label) > max) return false;
-    for (const char* p = label; *p && n + 1 < size; p++) {
-        unsigned char c = (unsigned char)*p; if (c < 32 || c >= 127 || strchr("\"*/:<>?\\|", c)) return false;
-        clean[n++] = !strcmp(type, "fat32") ? (char)toupper(c) : (char)c;
     }
-    clean[n] = 0; if (!n) snprintf(clean, size, "%s", !strcmp(type, "fat32") ? "UNTITLED" : "Untitled");
-    return true;
+    if (open) return -1;
+    for (int i = 0; i < n; i++) if (!dm_name_of(names[i], mapper, sizeof(mapper))) {
+        disk_of(names[i], disk, sizeof(disk)); if (strcmp(disk, drive) && !strncmp(names[i], "md", 2)) { snprintf(msg, msize, "the RAID %s uses this drive: stop it first", names[i]); return -1; }
+        snprintf(node, sizeof(node), "/dev/%s", names[i]); if (unmount_node(node, true, msg, msize)) return -1;
+    }
+    return 0;
+}
+/* Nothing holds the device any more: the kernel refuses an exclusive open while a mount, a mapping, a RAID or swap uses it */
+static bool device_free(const char* node, char* msg, size_t msize) {
+    for (int i = 0; i < 30; i++) {
+        int fd = open(node, O_RDONLY | O_EXCL | O_CLOEXEC); if (fd >= 0) { close(fd); return true; }
+        if (errno != EBUSY) { snprintf(msg, msize, "%s: %s", node, strerror(errno)); return false; }
+        usleep(100000);
+    }
+    snprintf(msg, msize, "%s is in use (a volume group, a RAID or another encrypted volume is open on it)", node); return false;
 }
 static bool partition_node(const char* drive, unsigned number, char* out, size_t size) {   /* waits for the kernel's rescan */
     size_t n = strlen(drive); bool digit = n && isdigit((unsigned char)drive[n - 1]);
@@ -520,6 +600,21 @@ static int read_request(int c, char* buffer, size_t size) {   /* until EOF / the
     if (used + 1 >= size) return -E2BIG;
     buffer[used] = 0; return (int)used;
 }
+/* the device a request names: DEV, the one mounted at POINT, or LOCK's NAME. 1 found, 0 answered already, 2 a mount without one */
+static int target_of(const char* point, struct dev* d) {
+    char why[96], node[160]; struct find f = {NULL, point, "", "", ""};
+    if (point) {
+        if (!each_mount(find_visit, &f)) { reply("ERROR %s is not mounted", point); return 0; }
+        return lookup(f.source, d, why, sizeof(why)) ? 1 : 2;   /* 2: a FUSE program's, or its device is gone */
+    }
+    if (!strcmp(op, "LOCK") && strncmp(arg1, "/dev/", 5) && name_safe(arg1)) snprintf(node, sizeof(node), "/dev/mapper/%s", arg1); else snprintf(node, sizeof(node), "%s", arg1);
+    if (lookup(node, d, why, sizeof(why))) return 1;
+    reply("INVALID %s", why); return 0;
+}
+static bool readable(const char* node) {   /* an unlocked volume whose drive was pulled out cannot be read any more */
+    static unsigned char block[4096] __attribute__((aligned(4096))); int fd = open(node, O_RDONLY | O_DIRECT | O_CLOEXEC); if (fd < 0) return false;
+    bool ok = pread(fd, block, sizeof(block), 0) == (ssize_t)sizeof(block); close(fd); return ok;
+}
 static void serve(int c) {
     static char request[DISKD_REQUEST_MAX];
     client = c;
@@ -552,31 +647,31 @@ static void serve(int c) {
     /* LABEL may contain spaces: the rest of the line after the type */
     const char* label_text = a3;
     if (fields >= 4) { const char* p = first; for (int f = 0; f < 3; f++) { while (*p && *p != ' ') p++; while (*p == ' ') p++; } label_text = p; }
-    if (!strcmp(op, "DETACH")) {   /* a mount whose device left: lazily unmounted (the owner, or root) */
-        struct find f = {NULL, arg1, "", "", ""};
+    /* a mount POINT is the rest of the line: volume names have spaces */
+    const char* point_arg = NULL; bool detach = !strcmp(op, "DETACH");
+    if (detach || !strcmp(op, "UNMOUNT")) { const char* p = first; while (*p && *p != ' ') p++; while (*p == ' ') p++; if (detach || strncmp(p, "/dev/", 5)) point_arg = p; }
+    if (point_arg && !media_point(point_arg)) { reply(point_arg[0] == '/' ? "DENIED not-a-removable-media-mount" : "INVALID not a mount point"); goto done; }
+    if (detach) {   /* a mount whose device left: lazily unmounted (the owner, or root) */
+        struct find f = {NULL, point_arg, "", "", ""};
         if (!each_mount(find_visit, &f)) { reply("OK not mounted"); goto done; }
-        if (!own_point(arg1)) { if (!gate(A "filesystem-unmount-others")) goto done; }
+        if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) goto done;
         struct stat st; if (!strncmp(f.source, "/dev/", 5) && !stat(f.source, &st)) { reply("INVALID the device is still present: use UNMOUNT"); goto done; }
-        if (umount2(arg1, MNT_DETACH)) { reply("ERROR %s", strerror(errno)); goto done; }
-        if (!strncmp(arg1, "/media/", 7)) rmdir(arg1);
-        reply("OK detached"); goto done;
+        if (umount2(point_arg, MNT_DETACH)) { reply("ERROR %s", strerror(errno)); goto done; }
+        rmdir(point_arg); reply("OK detached"); goto done;
     }
-    char why[96]; struct dev d;
-    bool point_arg = !strcmp(op, "UNMOUNT") && !strncmp(arg1, "/media/", 7);
-    if (point_arg) {   /* UNMOUNT POINT: the device mounted there */
-        struct find f = {NULL, arg1, "", "", ""};
-        if (!each_mount(find_visit, &f)) { reply("ERROR %s is not mounted", arg1); goto done; }
-        if (!lookup(f.source, &d, why, sizeof(why))) {   /* a FUSE or gone device: only its own point */
-            if (!own_point(arg1) && !gate(A "filesystem-unmount-others")) goto done;
-            if (umount2(arg1, 0)) { reply("ERROR %s is in use (%s)", arg1, strerror(errno)); goto done; }
-            fuse_settle(arg1); rmdir(arg1); reply("OK"); goto done;
-        }
-    } else if (!strcmp(op, "LOCK") && strncmp(arg1, "/dev/", 5) && name_safe(arg1)) {   /* LOCK NAME (Disk Utility's form) */
-        char node[128]; snprintf(node, sizeof(node), "/dev/mapper/%s", arg1);
-        if (!lookup(node, &d, why, sizeof(why))) { reply("INVALID %s", why); goto done; }
-    } else if (!lookup(arg1, &d, why, sizeof(why))) { reply("INVALID %s", why); goto done; }
-    int lock = lock_drive(d.disk, !strcmp(op, "FORMAT") || !strcmp(op, "LUKSFORMAT") || !strcmp(op, "PARTITION") || !strcmp(op, "CHECK") ? 2 : 15);
-    if (lock == -1) { reply("BUSY another operation is running on %s", d.disk); goto done; }
+    struct dev d; int kind = target_of(point_arg, &d); if (!kind) goto done;
+    if (kind == 2) {   /* a mount that is no block device's: only the point itself */
+        if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) goto done;
+        if (umount2(point_arg, 0)) { reply("ERROR %s is in use (%s)", point_arg, strerror(errno)); goto done; }
+        fuse_settle(point_arg); rmdir(point_arg); reply("OK"); goto done;
+    }
+    char locked[64]; snprintf(locked, sizeof(locked), "%s", d.disk);
+    int lock = lock_drive(locked, !strcmp(op, "FORMAT") || !strcmp(op, "LUKSFORMAT") || !strcmp(op, "PARTITION") || !strcmp(op, "CHECK") ? 2 : 15);
+    if (lock == -1) { reply("BUSY another operation is running on %s", locked); goto done; }
+    if (lock < 0) { reply("ERROR %s cannot be locked: %s", locked, strerror(errno)); goto done; }
+    /* While it waited the disk may have been changed, mounted by the system or replaced: only what is true now counts. */
+    kind = target_of(point_arg, &d); if (!kind) goto unlock;
+    if (kind == 2 || strcmp(d.disk, locked)) { reply("BUSY %s has changed", arg1); goto unlock; }
     char msg[512] = "";
     if (!strcmp(op, "MOUNT")) {
         char point[PATH_MAX];
@@ -586,23 +681,20 @@ static void serve(int c) {
         if (!gate(scoped("filesystem-mount", &d))) goto unlock;
         if (mount_volume(&d, point, sizeof(point), msg, sizeof(msg))) reply("ERROR %s", msg); else reply("OK %s", point);
     } else if (!strcmp(op, "UNMOUNT")) {
-        char point[PATH_MAX]; const char* where = point_arg ? arg1 : point;
+        char point[PATH_MAX]; const char* where = point_arg ? point_arg : point;
         if (!point_arg && !mounted(d.node, point, sizeof(point))) { reply("ERROR %s is not mounted", d.node); goto unlock; }
-        if (strncmp(where, "/media/", 7) && strncmp(where, "/run/media/", 11)) { reply("DENIED not-a-removable-media-mount"); goto unlock; }
+        if (!media_point(where)) { reply("DENIED not-a-removable-media-mount"); goto unlock; }
         bool own = own_point(where);
         if (!own && !gate(A "filesystem-unmount-others")) goto unlock;
         sync();
         if (umount2(where, 0)) { reply("ERROR %s is in use (%s)", where, strerror(errno)); goto unlock; }
-        fuse_settle(where);
-        if (!strncmp(where, "/media/", 7)) rmdir(where);
+        fuse_settle(where); rmdir(where);
         reply("OK");
     } else if (!strcmp(op, "EJECT") || !strcmp(op, "POWEROFF")) {
         bool poweroff = op[0] == 'P';
         if (d.system) { reply("DENIED this disk holds the running system"); goto unlock; }
-        if (!gate(scoped(poweroff ? "power-off-drive" : "eject-media", &d))) goto unlock;
-        bool others = foreign_mounts(d.disk);
-        if (others && !gate(A "filesystem-unmount-others")) goto unlock;
-        if (release_drive(d.disk, true, msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
+        if (!gate(scoped(poweroff ? "power-off-drive" : "eject-media", &d)) || !gate_others(d.disk)) goto unlock;
+        if (release_drive(d.disk, msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
         sync();
         char node[96]; snprintf(node, sizeof(node), "/dev/%s", d.disk);
         int fd = open(node, O_RDONLY | O_NONBLOCK | O_CLOEXEC); int error = fd < 0 || ioctl(fd, CDROMEJECT, 0) ? errno : 0; if (fd >= 0) close(fd);
@@ -614,16 +706,18 @@ static void serve(int c) {
         bool luks = op[0] == 'L', partition_only = op[0] == 'P';
         if (partition_only ? (fields < 3 || (strcmp(a2, "gpt") && strcmp(a2, "dos"))) : (fields < 3 || (strcmp(a2, "fat32") && strcmp(a2, "exfat") && strcmp(a2, "ext4")))) {
             reply(partition_only ? "INVALID usage: PARTITION DEV gpt|dos" : "INVALID usage: %s DEV fat32|exfat|ext4 LABEL", op); goto unlock; }
-        char clean[32] = ""; if (!partition_only && !label_ok(fields >= 4 ? label_text : "", a2, clean, sizeof(clean))) { reply("INVALID the name has characters or a length this format does not allow"); goto unlock; }
+        char clean[DISKD_LABEL_MAX] = ""; if (!partition_only && !diskd_label(fields >= 4 ? label_text : "", a2, clean, sizeof(clean))) { reply("INVALID the name has characters or a length this format does not allow"); goto unlock; }
         if (luks && (!passphrase || strlen(passphrase) < 8 || strlen(passphrase) > 255)) { reply("INVALID the passphrase must have 8 to 255 characters"); goto unlock; }
         if (partition_only && d.partition) { reply("INVALID PARTITION needs a whole disk"); goto unlock; }
         if (d.system) { reply("DENIED this disk holds the running system"); goto unlock; }
         if (d.dm && !luks && !partition_only) {}   /* a file system inside an unlocked volume */
         else if (d.dm) { reply("INVALID not on a mapped device"); goto unlock; }
         if (!gate(scoped("modify-device", &d))) goto unlock;
-        bool whole = !d.partition && !d.dm;
-        if (whole ? foreign_mounts(d.disk) : (mounted(d.node, msg, sizeof(msg)) && !own_point(msg))) { if (!gate(A "filesystem-unmount-others")) goto unlock; }
-        if (whole ? release_drive(d.disk, true, msg, sizeof(msg)) : unmount_node(d.node, true, msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
+        /* what is open goes first: everything on a whole disk, or the unlocked volume inside this partition */
+        bool whole = !d.partition && !d.dm; char inner[96], opened[64] = ""; snprintf(inner, sizeof(inner), "luks-%s", d.name);
+        if (whole) snprintf(opened, sizeof(opened), "%s", d.disk); else if (!dm_by_name(inner, opened, sizeof(opened))) opened[0] = 0;
+        if ((opened[0] && !gate_others(opened)) || (each_mount(foreign_visit, d.node) && !gate(A "filesystem-unmount-others"))) goto unlock;
+        if ((opened[0] && release_drive(opened, msg, sizeof(msg))) || unmount_node(d.node, true, msg, sizeof(msg)) || !device_free(d.node, msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
         char target[128]; snprintf(target, sizeof(target), "%s", d.node);
         if (whole) {
             if (new_table(d.disk, partition_only ? a2 : "gpt", partition_only ? "data" : (luks || !strcmp(a2, "ext4")) ? "linux" : "data", target, sizeof(target), msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
@@ -638,12 +732,14 @@ static void serve(int c) {
             printf("[64] DISKD ENCRYPTED dev=%s mapper=/dev/mapper/%s\n", target, name); fflush(stdout);
             snprintf(target, sizeof(target), "/dev/mapper/%s", name);
         }
-        if (mkfs(target, a2, clean, msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
+        if (mkfs(target, a2, clean, msg, sizeof(msg))) { char more[256]; if (luks) close_mapping(strrchr(target, '/') + 1, more, sizeof(more)); reply("ERROR %s", msg); goto unlock; }
         if (!strcmp(a2, "ext4")) take_ownership(target);
         reply("OK %s", target);
     } else if (!strcmp(op, "CHECK")) {
+        if (d.system) { reply("DENIED this disk holds the running system"); goto unlock; }
         if (!gate(scoped("modify-device", &d))) goto unlock;
         if (mounted(d.node, NULL, 0)) { reply("ERROR unmount it first"); goto unlock; }
+        if (!device_free(d.node, msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
         char path[64], tail[512]; int s;
         if (!strcmp(d.fstype, "vfat")) { if (!tool("fsck.fat", path, sizeof(path))) { reply("ERROR fsck.fat is not installed"); goto unlock; } char* a[] = {path, "-a", "-w", d.node, NULL}; s = run_tool(a, NULL, tail, sizeof(tail)); }
         else if (!strcmp(d.fstype, "exfat")) { if (!tool("fsck.exfat", path, sizeof(path))) { reply("ERROR fsck.exfat is not installed"); goto unlock; } char* a[] = {path, "-y", d.node, NULL}; s = run_tool(a, NULL, tail, sizeof(tail)); }
@@ -656,20 +752,20 @@ static void serve(int c) {
         if (!passphrase || !passphrase[0] || strlen(passphrase) > 255) { reply("INVALID no passphrase"); goto unlock; }
         if (!gate(scoped("encrypted-unlock", &d))) goto unlock;
         char name[96]; snprintf(name, sizeof(name), "luks-%s", d.name);
-        char existing[160]; snprintf(existing, sizeof(existing), "/dev/mapper/%s", name);
-        struct stat st; if (!stat(existing, &st)) { reply("OK %s", existing); goto unlock; }
+        char existing[160], open_name[64]; snprintf(existing, sizeof(existing), "/dev/mapper/%s", name);
+        if (dm_by_name(name, open_name, sizeof(open_name))) {
+            if (readable(existing)) {   /* open already: the caller's own only (its passphrase was not asked for) */
+                if (peer_uid && unlocked_by(name) != (long)peer_uid) reply("ERROR %s was unlocked by another user", d.node); else reply("OK %s", existing);
+                goto unlock;
+            }
+            if (release_drive(open_name, msg, sizeof(msg))) { reply("ERROR an old volume of this name is still in use: %s", msg); goto unlock; }   /* its drive is gone */
+        }
         if (luks_open(d.node, name, msg, sizeof(msg))) reply("ERROR %s", msg); else reply("OK /dev/mapper/%s", name);
     } else if (!strcmp(op, "LOCK")) {
         if (!d.dm) { reply("INVALID %s is not an unlocked volume", d.node); goto unlock; }
-        long owner = unlocked_by(d.mapper); bool mine = owner >= 0 && (unsigned long)owner == peer_uid;
-        if (!mine && !gate(A "encrypted-lock-others")) goto unlock;
-        char point[PATH_MAX]; if (mounted(d.node, point, sizeof(point)) && !own_point(point) && !gate(A "filesystem-unmount-others")) goto unlock;
-        if (unmount_node(d.node, true, msg, sizeof(msg))) { reply("ERROR %s", msg); goto unlock; }
-        char path[64], tail[256]; if (!tool("cryptsetup", path, sizeof(path))) { reply("ERROR cryptsetup is not installed"); goto unlock; }
-        char* a[] = {path, "close", d.mapper, NULL};
-        if (run_tool(a, NULL, tail, sizeof(tail))) { reply("ERROR %s", tail); goto unlock; }
-        char rec[200]; snprintf(rec, sizeof(rec), STATE_DIR "/unlocked/%s", d.mapper); unlink(rec);
-        reply("OK");
+        if (d.system && strncmp(d.mapper, "luks-", 5)) { reply("DENIED this disk holds the running system"); goto unlock; }
+        if (!gate_others(d.name)) goto unlock;
+        if (release_drive(d.name, msg, sizeof(msg))) reply("ERROR %s", msg); else reply("OK");
     } else if (!strcmp(op, "HEALTH")) {
         if (!gate("org.nexus.disks.health")) goto unlock;
         op_health(&d);
@@ -681,15 +777,26 @@ done:
 }
 
 /* ---------------------------------------------------------------- removal cleanup (kernel uevents) */
-static void removed(const char* name) {
-    char node[96]; snprintf(node, sizeof(node), "/dev/%s", name);
+struct child { pid_t pid; unsigned uid; };
+static struct child children[CHILDREN_MAX + 8];   /* connections; the last 8 places are for removals */
+static void detach_all(const char* node) {
     for (int guard = 0; guard < 8; guard++) {
-        char point[PATH_MAX]; if (!mounted(node, point, sizeof(point))) break;
-        if (strncmp(point, "/media/", 7) && strncmp(point, "/run/media/", 11)) break;
-        int r = umount2(point, MNT_DETACH); if (!r) rmdir(point);
-        printf("[64] DISKD UNSAFE REMOVAL source=%s point=%s detach=%d\n", node, point, r ? -errno : 0); fflush(stdout);
+        char point[PATH_MAX]; if (!mounted(node, point, sizeof(point)) || !media_point(point)) break;
+        int r = umount2(point, MNT_DETACH) ? -errno : 0; if (!r) rmdir(point);
+        printf("[64] DISKD UNSAFE REMOVAL source=%s point=%s detach=%d\n", node, point, r); fflush(stdout);
         if (r) break;
     }
+}
+static void removed(const char* name) {
+    char node[160], mapper[96], open_name[64]; snprintf(node, sizeof(node), "/dev/%s", name); detach_all(node);
+    snprintf(mapper, sizeof(mapper), "luks-%s", name); if (!name_safe(mapper) || !dm_by_name(mapper, open_name, sizeof(open_name))) return;
+    snprintf(node, sizeof(node), "/dev/mapper/%s", mapper); detach_all(node);   /* the unlocked volume inside: nothing can read it any more */
+    unsigned slot = CHILDREN_MAX; while (slot < sizeof(children) / sizeof(*children) && children[slot].pid) slot++;
+    if (slot == sizeof(children) / sizeof(*children)) return;   /* UNLOCK closes a leftover of this name */
+    pid_t pid = fork(); if (pid > 0) { children[slot].pid = pid; children[slot].uid = 0; } if (pid) return;
+    char path[64], tail[256] = "", msg[400], record[200]; int r = close_mapping(mapper, msg, sizeof(msg));
+    if (r && tool("cryptsetup", path, sizeof(path))) { char* a[] = {path, "close", "--deferred", mapper, NULL}; r = run_tool(a, NULL, tail, sizeof(tail)); snprintf(record, sizeof(record), STATE_DIR "/unlocked/%s", mapper); if (!r) unlink(record); }   /* a program still has a file open: at its last close */
+    printf("[64] DISKD UNSAFE REMOVAL closed=%s result=%d %s\n", mapper, r, r ? msg : ""); fflush(stdout); _exit(0);
 }
 static void uevents_read(int fd) {
     for (int i = 0; i < 32; i++) {
@@ -730,10 +837,12 @@ int main(int argc, char** argv) {
     if (uevents >= 0 && bind(uevents, (struct sockaddr*)&nl, sizeof(nl))) { close(uevents); uevents = -1; }
     const char* readyfd = getenv("DISKD_READYFD");   /* test synchronisation, as nexus-polkitd's */
     if (readyfd) { int fd = atoi(readyfd); if (fd > 2) { if (write(fd, "R", 1) != 1) {} close(fd); } unsetenv("DISKD_READYFD"); }
+    DIR* records = opendir(STATE_DIR "/unlocked"); struct dirent* e;   /* who unlocked what: of volumes that are still open */
+    while (records && (e = readdir(records))) { char open_name[64], path[400]; if (e->d_name[0] == '.' || dm_by_name(e->d_name, open_name, sizeof(open_name))) continue; snprintf(path, sizeof(path), STATE_DIR "/unlocked/%s", e->d_name); unlink(path); }
+    if (records) closedir(records);
     printf("[64] DISKD READY pid=%d\n", (int)getpid()); fflush(stdout);
-    unsigned children = 0;
     for (;;) {
-        pid_t done; while ((done = waitpid(-1, NULL, WNOHANG)) > 0) if (children) children--;
+        pid_t done; while ((done = waitpid(-1, NULL, WNOHANG)) > 0) for (unsigned i = 0; i < sizeof(children) / sizeof(*children); i++) if (children[i].pid == done) children[i].pid = 0;
         struct pollfd p[3] = {{s, POLLIN, 0}, {uevents, POLLIN, 0}, {lifeline, POLLIN, 0}};
         int r = poll(p, 3, 1000); if (r <= 0) continue;
         if (p[2].revents) {
@@ -743,10 +852,12 @@ int main(int argc, char** argv) {
         if (p[1].revents & POLLIN) uevents_read(uevents);
         if (!(p[0].revents & POLLIN)) continue;
         int c = accept4(s, NULL, NULL, SOCK_CLOEXEC); if (c < 0) continue;
-        if (children >= CHILDREN_MAX) { const char* busy = "BUSY too many requests\n"; if (write(c, busy, strlen(busy)) < 0) {} close(c); continue; }
-        pid_t child = fork();
-        if (child == 0) { close(s); if (uevents >= 0) close(uevents); if (lifeline >= 0) close(lifeline); serve(c); close(c); _exit(0); }
-        if (child > 0) children++; else serve(c);
-        close(c);
+        struct ucred peer = {0, (uid_t)-1, (gid_t)-1}; socklen_t length = sizeof(peer); unsigned free_slot = CHILDREN_MAX, same = 0;   /* one user cannot take every place */
+        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &length)) { close(c); continue; }
+        for (unsigned i = CHILDREN_MAX; i--;) if (!children[i].pid) free_slot = i; else if (children[i].uid == peer.uid) same++;
+        pid_t child = -1; if (free_slot < CHILDREN_MAX && (!peer.uid || same < DISKD_CLIENTS_PER_USER)) child = fork();
+        if (child < 0) { const char* busy = "BUSY too many requests\n"; if (write(c, busy, strlen(busy)) < 0) {} close(c); continue; }
+        if (!child) { close(s); if (uevents >= 0) close(uevents); if (lifeline >= 0) close(lifeline); serve(c); close(c); _exit(0); }
+        children[free_slot].pid = child; children[free_slot].uid = peer.uid; close(c);
     }
 }
