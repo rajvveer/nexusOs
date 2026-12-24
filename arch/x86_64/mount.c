@@ -1,25 +1,37 @@
 /* Mounted filesystems beside the root: see mount.h.
  *
  * Routing: vfs.h redirects the kernel's fat32_ and disk_ calls (outside vfs.c and this file) to the mnt_* functions
- * below. A path is matched against the attached mount points (longest prefix, the latest mount on a point wins);
- * a handle carries its mount id. The root filesystem keeps its own code (vfs.c: FAT32 or ext4) untouched.
+ * below. A path is resolved through the mounts it crosses, as Linux walks it (find_in): a mount over a directory hides
+ * the older mounts below that directory. A handle carries its mount id. The root filesystem keeps its own code (vfs.c:
+ * FAT32 or ext4) untouched.
  *
- * Policy: mount(2) needs CAP_SYS_ADMIN, except FUSE mounts with nosuid,nodev, user_id = the caller, on a directory
- * the caller may write (what fusermount allows). Removable media go through the root disk service nexus-diskd
- * (desk3b); the old desktop-user rule (a hot-plugged USB block device nosuid,nodev at /media/<user>/<name>, the
- * directory made and removed by the kernel) only with the boot option mount.allow_user_block=1. Such mounts record their owner,
- * who may unmount them. umount2 honours MNT_DETACH (lazy: unreachable at once, released when no file, cwd or
- * mapping uses it), MNT_FORCE (FUSE: the connection is aborted) and EBUSY otherwise. MS_REMOUNT switches
- * ro/rw and the per-mount flags, MS_BIND makes a directory visible elsewhere, MS_MOVE moves a mount,
- * private mount views isolate directory binds. Shared propagation between views is unsupported. */
+ * Policy: mount(2) needs CAP_SYS_ADMIN over the owner of the caller's mount namespace (a user namespace's root gets the
+ * types Linux gives it), except FUSE mounts with nosuid,nodev, user_id = the caller, on a directory the caller may write
+ * (what fusermount allows). Removable media go through the root disk service nexus-diskd (desk3b); the old desktop-user
+ * rule (a hot-plugged USB block device nosuid,nodev at /media/<user>/<name>, the directory made and removed by the kernel)
+ * only with the boot option mount.allow_user_block=1. Such mounts record their owner, who may unmount them. umount2
+ * honours MNT_DETACH (lazy: unreachable at once, the filesystem released when no file, cwd or mapping uses it), MNT_FORCE
+ * (FUSE: the connection is aborted) and EBUSY otherwise. MS_REMOUNT switches ro/rw and the per-mount flags, MS_BIND makes
+ * a directory (or a file) visible elsewhere, MS_MOVE moves a mount with everything below it.
+ *
+ * Propagation follows Linux (Documentation/filesystems/sharedsubtree.rst): every entry, and every namespace's root, has a
+ * peer group and a master group; what is mounted on or unmounted from a shared entry happens on its peers and on the
+ * slaves of its group too (graft, mark_copies). Android's container needs it (vold's mounts reach every app's /storage),
+ * container engines switch it off or make it one-way. One difference: a copy of the initial namespace starts as a slave of
+ * its root although it says shared:1 as on a systemd host, so nothing a container mounts ever comes back to the desktop
+ * unless "/" was made shared explicitly.
+ *
+ * Locking: the big kernel lock. Driver calls and write-back sleep and drop it, so whatever a function keeps over such a
+ * call is pinned (mount.h pins/syncers) or looked up again. A FUSE daemon answers when it likes and may unmount its own
+ * filesystem meanwhile: the superblock stays until the last operation has left its driver. */
 #define MOUNT_IMPLEMENTATION
 #include "mount.h"
 #include "../../kernel/vga.h"
 #include "storage_util.h"
+#include "cgroup.h"
 
 int kernel_user_path(uint64_t address, char* path);
 int kernel_path_at(uint64_t directory, char* path, bool follow, struct open_file** bound);
-static unsigned caller_root(char* root);
 struct open_file* kernel_file(uint64_t fd);
 fat32_file_t* kernel_file_disk(struct open_file* file);
 struct memory_file* kernel_file_memory(struct open_file* file);
@@ -56,77 +68,44 @@ int fsprobe_type(struct block_partition* part, char* type, unsigned capacity);
 #define S_ISVTX 01000
 #define DESKTOP_UID 1000
 #define DESKTOP_USER "nexus"
-/* Every mount namespace holds its own copies: Android's zygote gives each app process one, a copy of its ~50 mounts,
- * and 2048 ran out at ~40 apps (unshare ENOMEM aborts the app in zygote, which then retries it in a loop). */
-#define MAX_MOUNTS 8192
+#define MAX_MOUNTS 16384          /* all namespaces together: Android gives every app process its own copy of ~40 mounts */
+#define MAX_NAMESPACE_MOUNTS 4096
+static void root_source(char* out);
+const char* mount_virtual_path(const char* path, char* buffer);
 
-static struct mount* mounts;
-static unsigned mount_total, next_id = 2, anonymous_minor = 40;
-/* Namespace 0 owns the boot mounts. Private views share the boot filesystem
- * and built-in pseudo filesystems, with independent directory binds. Reject
- * unshare if cloning a live driver or bind would silently lose a mount. */
-#define MOUNT_SPACES 256
-static unsigned space_users[MOUNT_SPACES];
-/* Propagation, as Android needs it: a view whose "/" was made MS_SHARED (Android's init) hands its later mounts to the
- * views unshared from it, directly or not (vold's FUSE and pass_through mounts reach zygote's and the apps' views),
- * except views made MS_PRIVATE. Mode per view: 1 shared, 2 slave, 3 private; unshare copies it. Not the boot view. */
-static unsigned space_master[MOUNT_SPACES]; static uint8_t space_mode[MOUNT_SPACES];
-static bool in_view(const struct mount* m) { return m->namespace_id == filesystem_mount_space(); }
-/* Each namespace's mounts in list order (view_next), so path lookups walk only the caller's view, not every app's. */
-static struct mount *view_first[MOUNT_SPACES], *view_last[MOUNT_SPACES];
-static void view_add(struct mount* m) {
-    unsigned v = m->namespace_id; m->view_next = NULL;
-    if (v >= MOUNT_SPACES) return;
-    if (view_last[v]) view_last[v]->view_next = m; else view_first[v] = m;
-    view_last[v] = m;
-}
-/* unshare(CLONE_NEWNS): the new view starts as a copy of the caller's mounts. A copy of a driver mount is a bind of
- * it (the driver instance stays with the original); a copy of a bind binds the same source. Copies are appended in
- * list order, so parents come first and keep their children's parent ids through the id map. */
-int mount_space_create(void) {
-    unsigned slot = 0, count = 0, from = filesystem_mount_space();
-    for (unsigned i = 1; i < MOUNT_SPACES && !slot; i++) if (!space_users[i]) slot = i;
-    if (!slot) return -28;
-    for (struct mount* m = view_first[from]; m; m = m->view_next) if (!m->detached) count++;
-    if (mount_total + count > MAX_MOUNTS) return -12;
-    static unsigned old_ids[MAX_MOUNTS], new_ids[MAX_MOUNTS];
-    unsigned mapped = 0;
-    struct mount* tail = mounts; while (tail && tail->next) tail = tail->next;
-    struct mount* last = tail;   /* copies go after the originals (an undo drops what follows it) */
-    for (struct mount* m = view_first[from]; m; m = m->view_next) {   /* the copies go to the new view's own chain */
-        if (m->detached) continue;
-        struct mount* c = (void*)arena_alloc(sizeof(*c));
-        if (!c) {   /* undo: drop the copies made so far (all after `last`) */
-            for (struct mount* x = last->next; x;) { struct mount* n = x->next; arena_free((uint64_t)x, sizeof(*x)); mount_total--; x = n; }
-            last->next = NULL; view_first[slot] = view_last[slot] = NULL;
-            return -12;
-        }
-        *c = *m;
-        c->namespace_id = slot; c->next = NULL; c->part = NULL; c->created_dir = false;
-        if (m->ops && !m->bound) { c->bound = m; c->subdir[0] = 0; c->sb = NULL; }   /* a driver mount: bind its root */
-        c->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
-        c->parent = m->parent;
-        for (unsigned i = 0; i < mapped; i++) if (old_ids[i] == m->parent) c->parent = new_ids[i];
-        old_ids[mapped] = m->id; new_ids[mapped] = c->id; mapped++;
-        if (tail) tail->next = c; else mounts = c;
-        tail = c; mount_total++; view_add(c);
-    }
-    space_users[slot] = 1; space_master[slot] = from; space_mode[slot] = space_mode[from];
-    return (int)slot;
-}
-void mount_space_retain(unsigned slot) { if (slot) space_users[slot]++; }
-void mount_space_release(unsigned slot) {
-    if (!slot || --space_users[slot]) return;
-    for (unsigned i = 1; i < MOUNT_SPACES; i++) if (space_master[i] == slot) space_master[i] = space_master[slot];
-    /* Open files keep their identities until normal detached mount reaping. */
-    for (struct mount* m = mounts; m; m = m->next) if (m->namespace_id == slot) {
-        m->detached = true; m->namespace_id = ~0U;
-    }
-    view_first[slot] = view_last[slot] = NULL;
-}
+/* Mount namespaces (CLONE_NEWNS): each holds its own list of mount entries; `mounts` below is always the list of the
+ * running task's namespace (filesystem_state.mntns, kernel.c). A filesystem instance (superblock) is the entry that
+ * mounted it (ops != NULL, bound == NULL); copies in other namespaces and bind mounts refer to it through `bound` and
+ * keep it alive (sb_users): it is torn down when its last entry goes, wherever that is. Superblocks whose own entry
+ * was unmounted while others or open files still use them stay on `orphans`. */
+struct mnt_namespace {
+    unsigned references, total, virtual_count;   /* entries; those that are kernel views (proc, sysfs, cgroup2, devpts, /dev nodes) */
+    uint64_t inode;
+    struct user_namespace* owner;          /* CAP_SYS_ADMIN over the namespace is checked against it */
+    struct mount* tail;                    /* the last entry of the list that starts at `root` */
+    bool host_copy;                        /* its root is still as copied from the initial one: says shared:1, only receives */
+    struct mount* pivoted;                 /* the entry that shows the last pivot_root's old root, at put_old... */
+    char pivoted_from[FAT32_PATH_MAX];     /* ...and that root's path (an open "/" from before still names it) */
+    struct mnt_namespace* next_ns;
+    struct mount root;                     /* the root filesystem: what everything else is mounted on (id 1) */
+};
+#define HOST_GROUP 1u                      /* the initial root's peer group; numbers below 10 are the kernel's own mounts */
+static struct mnt_namespace init_mntns = {.references = 1, .inode = 0xF0000000U - 8U, .tail = &init_mntns.root,
+    .root = {.id = 1, .path_length = 1, .path = "/", .home = &init_mntns, .group = HOST_GROUP, .dev_number = 1, .owner = ~0U}};
+static struct mnt_namespace* all_namespaces = &init_mntns;
+static bool host_shared;                   /* "/" of the initial namespace was made shared by a program: a real peer group */
+static struct mount* orphans;              /* superblocks without an entry of their own, still bound elsewhere or in use */
+static unsigned all_entries, leaving;      /* entries of all namespaces; those marked detached (reap_detached) */
+static uint64_t next_mntns_inode = 0xF0200000ULL;
+struct mnt_namespace* filesystem_mntns(struct filesystem_state* state);   /* kernel.c */
+static struct mnt_namespace* mntns_now(void) { struct mnt_namespace* ns = filesystem_mntns(NULL); return ns ? ns : &init_mntns; }
+#define mounts (mntns_now()->root.next)
+#define FOR_ALL_NODES(m) for (struct mnt_namespace* ns_ = all_namespaces; ns_; ns_ = ns_->next_ns) for (struct mount* m = &ns_->root; m; m = m->next)   /* roots too */
+#define FOR_ALL_MOUNTS(m) for (struct mnt_namespace* ns_ = all_namespaces; ns_; ns_ = ns_->next_ns) for (struct mount* m = ns_->root.next; m; m = m->next)
+static unsigned next_id = 2, next_group = 10, anonymous_minor = 40;
 unsigned mount_count(void) {
     unsigned total = 0;
-    for (struct mount* m = mounts; m; m = m->next) if (in_view(m) && !m->detached) total++;
+    for (struct mount* m = mounts; m; m = m->next) if (!m->detached) total++;
     return total;
 }
 uint32_t mount_current_uid(void) { return credentials_kernel_id(credentials_current(), false, 3); }
@@ -134,27 +113,65 @@ uint32_t mount_current_gid(void) { return credentials_kernel_id(credentials_curr
 /* A driver's inode number: ino, with generation as its upper 32 bits (FUSE node ids, large FAT slots). */
 uint64_t mount_identity(const fat32_file_t* f) { uint64_t id = (uint64_t)f->generation << 32 | f->ino; return id ? id : 1; }
 static bool capable(unsigned capability) { return credentials_capable(credentials_current(), NULL, capability); }
+/* credentials.c: a capability over a file counts in the caller's user namespace when the
+ * file's owner and group are mapped there (Linux capable_wrt_inode_uidgid) */
+bool credentials_capable_wrt(uint32_t uid, uint32_t gid, unsigned capability);
+bool credentials_access_capable_wrt(struct credentials* c, uint32_t uid, uint32_t gid, unsigned capability);
+#define capable_on(f, cap) credentials_capable_wrt((f)->uid, (f)->gid, (cap))
 
 /* ---- table ---- */
-static bool prefix_of(const struct mount* m, const char* path) {
-    if (m->path_length == 1) return path[0] == '/';
-    return !strncmp(path, m->path, m->path_length) && (!path[m->path_length] || path[m->path_length] == '/');
+static uint64_t load64(const char* p) { uint64_t value; __builtin_memcpy(&value, p, sizeof(value)); return value; }
+static void set_path(struct mount* m, const char* path) {
+    if (path != m->path) strcpy(m->path, path);
+    m->path_length = strlen(m->path); m->path_tail = m->path_length >= 8 ? load64(m->path + m->path_length - 8) : 0;
+    const char* base = m->path + m->path_length; while (base > m->path && base[-1] != '/') base--;
+    strncpy(m->root_name, *base ? base : "/", sizeof(m->root_name) - 1); m->root_name[sizeof(m->root_name) - 1] = 0;
+}
+static bool prefix_of(const struct mount* m, const char* path, unsigned length) {   /* path is the mount point or below it */
+    unsigned n = m->path_length;
+    if (n == 1) return true;
+    if (n > length || (path[n] && path[n] != '/') || (n >= 8 && load64(path + n - 8) != m->path_tail)) return false;
+    return !strncmp(path, m->path, n);
+}
+/* The entry whose filesystem a path is in: from the namespace's root, the mount standing earliest on the rest of the
+ * path, again from there, and so on (Linux's path walk). Entries follow the ones they are mounted on in the list. */
+static struct mount* find_in(struct mnt_namespace* ns, const char* path) {
+    struct mount* at = &ns->root; unsigned length = strlen(path);
+    for (;;) {
+        struct mount* next = NULL;
+        for (struct mount* m = at->next; m; m = m->next)
+            if (m->above == at && !m->detached && (!next || m->path_length < next->path_length) && prefix_of(m, path, length)) next = m;
+        if (!next) return at;
+        at = next;
+    }
 }
 struct mount* mount_find(const char* path, const char** rest) {
-    if (!mounts || !path || path[0] != '/') return NULL;
-    struct mount* best = NULL; unsigned v = filesystem_mount_space();
-    for (struct mount* m = v < MOUNT_SPACES ? view_first[v] : NULL; m; m = m->view_next)
-        if (!m->detached && prefix_of(m, path) && (!best || m->path_length >= best->path_length)) best = m;
-    if (best && rest) { const char* r = path + best->path_length; while (*r == '/') r++; *rest = r; }
-    return best;
+    struct mnt_namespace* ns = mntns_now();
+    if (!ns->root.next || !path || path[0] != '/') return NULL;
+    struct mount* m = find_in(ns, path);
+    if (m == &ns->root) return NULL;
+    if (rest) { const char* r = path + m->path_length; while (*r == '/') r++; *rest = r; }
+    return m;
 }
-static struct mount* id_cache[256];   /* every file operation looks its mount up: by id, through this (free_mount clears) */
-struct mount* mount_by_id(unsigned id) {
+static struct mount* entry_at(const char* path) {   /* the topmost entry mounted exactly at path */
+    struct mount* m = mount_find(path, NULL); return m && m->path_length == strlen(path) ? m : NULL;
+}
+static struct mount* id_cache[256];   /* every file operation looks its mount up by id (entry_free clears) */
+struct mount* mount_by_id(unsigned id) {   /* handles carry superblock ids, which may live in any namespace */
     struct mount* m = id_cache[id & 255];
     if (m && m->id == id) return m;
-    for (m = mounts; m; m = m->next) if (m->id == id) return id_cache[id & 255] = m;
+    FOR_ALL_MOUNTS(c) if (c->id == id) return id_cache[id & 255] = c;
+    for (m = orphans; m; m = m->next) if (m->id == id) return id_cache[id & 255] = m;
     return NULL;
 }
+static unsigned new_id(void) {
+    static bool wrapped; unsigned id;
+    do { id = next_id++; if (next_id >= (1U << 19)) { next_id = 2; wrapped = true; } } while (wrapped && mount_by_id(id));   /* MOUNT_INO: 19 bits */
+    return id;
+}
+/* A superblock is pinned over the driver calls of path operations: a lazy unmount meanwhile must not free it. */
+static void unpin(struct mount* sb) { sb->pins--; }
+struct mount* mount_superblock(struct mount* m) { return m && m->bound ? m->bound : m; }
 /* A mount whose device is a suspended dm device (dmsetup suspend, cryptsetup luksSuspend) is frozen: new operations
  * wait here, before any driver state is touched, until the device resumes -- the freeze Linux does before a dm
  * suspend. Operations cannot be half done at the suspend: the suspend ioctl runs under the big lock past the I/O
@@ -164,18 +181,19 @@ static bool filesystem_of_frozen(const struct mount* m) { return m->frozen || (m
 void kernel_io_sleep(void* channel, uint64_t deadline);
 unsigned spin_held_count(void);
 static bool may_wait(void) { return cpu_self()->task && kernel_lock_held() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u); }
-static struct mount* thawed_by_id(unsigned id) {   /* mount_by_id after any freeze; looked up again after sleeping */
+static struct mount* enter(unsigned id) {   /* a handle's filesystem after any freeze, pinned (unpin); NULL: gone or dead */
     struct mount* m = mount_by_id(id);
     while (m && filesystem_of_frozen(m) && may_wait()) { kernel_io_sleep(&thaw_channel, native_clock_ns() + 20000000ULL); m = mount_by_id(id); }
-    return m;
+    if (!m || m->dead) return NULL;
+    m->pins++; return m;
 }
 void mount_freeze_device(struct block_device* dev, bool freeze) {
-    for (struct mount* m = mounts; m; m = m->next) if (m->part && m->part->dev == dev) m->frozen = freeze;
+    FOR_ALL_MOUNTS(m) if (m->part && m->part->dev == dev) m->frozen = freeze;
+    for (struct mount* m = orphans; m; m = m->next) if (m->part && m->part->dev == dev) m->frozen = freeze;
     if (!freeze) task_wake_channel(&thaw_channel);
 }
-static struct mount* filesystem_of(struct mount* m) { return m && m->bound ? m->bound : m; }   /* bind mounts share the source's driver */
-bool mount_path(const char* path) { struct mount* m = mount_find(path, NULL); return m && (m->ops || m->bound); }
-static bool readonly(const struct mount* m) {
+bool mount_path(const char* path) { struct mount* m = mount_find(path, NULL); return m && !m->virtual_mount && (m->ops || m->bound); }
+static bool readonly(const struct mount* m) {   /* an entry (or what it shows) is read-only */
     return (m->flags & MS_RDONLY) || m->dead || (m->part && m->part->dev->read_only) || (m->bound && readonly(m->bound));
 }
 bool disk_file_readonly(const fat32_file_t* file) {
@@ -185,115 +203,114 @@ bool disk_file_readonly(const fat32_file_t* file) {
 }
 uint64_t disk_file_max_size(const fat32_file_t* file) {
     if (!file->mount) return disk_max_file_size();
-    struct mount* m = filesystem_of(mount_by_id(file->mount));
+    struct mount* m = mount_by_id(file->mount);
     return m && m->ops && m->ops->max_file_size ? m->ops->max_file_size : 0xFFFFFFFFULL;
 }
 
 /* ---- path translation for bind mounts ----
  * A mount resolves a path to (filesystem mount or NULL for the root fs, path below that filesystem's root). */
-struct target { struct mount* m; struct mount* fs; char rest[FAT32_PATH_MAX]; char full[FAT32_PATH_MAX]; };
+struct target { struct mount *m, *fs; bool virtual_path, root; char rest[FAT32_PATH_MAX], full[FAT32_PATH_MAX], name[256]; };   /* root: the mount point itself, called name */
 static bool translate(const char* path, struct target* t) {
-    const char* rest = NULL; t->m = mount_find(path, &rest); t->fs = NULL; t->rest[0] = 0;
+    const char* rest = NULL; t->m = mount_find(path, &rest); t->fs = NULL; t->rest[0] = t->name[0] = 0; t->virtual_path = t->root = false;
     while (t->m && filesystem_of_frozen(t->m) && may_wait()) {   /* a suspended dm device below: wait, then resolve again */
         kernel_io_sleep(&thaw_channel, native_clock_ns() + 20000000ULL); t->m = mount_find(path, &rest);
     }
     if (!t->m) return false;
-    char tail[FAT32_PATH_MAX]; strcpy(tail, rest);
     struct mount* m = t->m;
+    t->root = !rest[0]; if (t->root) strcpy(t->name, m->root_name);
+    if (m->virtual_mount) { t->virtual_path = true; strcpy(t->full, "/"); return true; }   /* proc/sys/dev views: no driver here */
     if (m->bound || !m->ops) {   /* bind: prefix the source directory */
-        if (strlen(m->subdir) + 1 + strlen(tail) >= FAT32_PATH_MAX) return false;
+        if (strlen(m->subdir) + 1 + strlen(rest) >= FAT32_PATH_MAX) return false;
         strcpy(t->rest, m->subdir);
-        if (tail[0]) { if (t->rest[0]) strcat(t->rest, "/"); strcat(t->rest, tail); }
+        if (rest[0]) { if (t->rest[0]) strcat(t->rest, "/"); strcat(t->rest, rest); }
         t->fs = m->bound;
         if (!t->fs) { strcpy(t->full, "/"); strcat(t->full, t->rest); }   /* a root-filesystem directory */
         return true;
     }
-    t->fs = m; strcpy(t->rest, tail);
+    t->fs = m; strcpy(t->rest, rest);
     return true;
 }
 /* After a driver produced a handle: identity, mount id, root naming. */
 static uint8_t kind_of(uint32_t mode) {   /* the kernel's native kinds (ext4 mode_kind): symlinks, sockets, fifos, devices */
     switch (mode & 0170000) { case 0140000: return 1; case 0120000: return 2; case 0010000: return 3; case 0020000: return 4; case 0060000: return 5; default: return 0; }
 }
-static void stamp(struct mount* view, struct mount* fs, fat32_file_t* f, bool root) {
+static void stamp(struct mount* fs, fat32_file_t* f, const char* name) {   /* name: of the mount point, for a root */
     f->mount = fs->id; f->native_kind = kind_of(f->mode);
     if (!f->dir_lba) f->dir_lba = MOUNT_ROOT_LBA;
     f->native_ino = MOUNT_INO(fs, mount_identity(f));
-    if (root && view) { strncpy(f->name, view->root_name, FAT32_LFN_MAX); f->name[FAT32_LFN_MAX] = 0; }
+    if (name) { strncpy(f->name, name, FAT32_LFN_MAX); f->name[FAT32_LFN_MAX] = 0; }
 }
-static int fs_lookup(struct mount* view, struct mount* fs, const char* rest, fat32_file_t* out) {
+static int fs_lookup(struct mount* fs, const char* rest, const char* name, fat32_file_t* out) {
     if (fs->dead) return fs->ops && (fs->ops->flags & MOUNT_FUSE) ? -107 : -5;   /* a dead FUSE daemon: ENOTCONN */
-    memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out)); fs->pins++;
     int error = fs->ops->lookup(fs, rest, out);
-    if (error) return error;
-    stamp(view, fs, out, !rest[0] || (view && view->bound && !strcmp(rest, view->subdir)));
-    return 0;
+    if (!error) stamp(fs, out, name);
+    unpin(fs); return error;
 }
 
 /* ---- fat32_* / disk_* routing ---- */
 bool mnt_lookup(const char* path, fat32_file_t* out) {
     struct target t;
     if (!translate(path, &t)) { bool found = disk_lookup(path, out); if (found) out->mount = 0; return found; }
+    if (t.virtual_path) return false;   /* proc.c / device.c serve it */
     if (!t.fs) {
         bool found = disk_lookup(t.full, out); if (!found) return false;
         out->mount = 0;
-        if (!t.rest[0] || !strcmp(t.rest, t.m->subdir)) { strncpy(out->name, t.m->root_name, FAT32_LFN_MAX); out->name[FAT32_LFN_MAX] = 0; }
+        if (t.root) { strncpy(out->name, t.name, FAT32_LFN_MAX); out->name[FAT32_LFN_MAX] = 0; }
         return true;
     }
-    return fs_lookup(t.m, t.fs, t.rest, out) == 0;
+    return fs_lookup(t.fs, t.rest, t.root ? t.name : NULL, out) == 0;
 }
 int mnt_lookup_status(const char* path, fat32_file_t* out) {
     struct target t;
     if (!translate(path, &t)) { int r = disk_lookup_status(path, out); if (!r) out->mount = 0; return r; }
-    if (!t.fs) { int r = disk_lookup_status(t.full, out); if (!r) { out->mount = 0; if (!t.rest[0]) strcpy(out->name, t.m->root_name); } return r; }
-    int error = fs_lookup(t.m, t.fs, t.rest, out);
+    if (t.virtual_path) return -2;
+    if (!t.fs) { int r = disk_lookup_status(t.full, out); if (!r) { out->mount = 0; if (t.root) strcpy(out->name, t.name); } return r; }
+    int error = fs_lookup(t.fs, t.rest, t.root ? t.name : NULL, out);
     return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : error == -107 ? -107 : -5;
 }
 int mnt_refresh_file(fat32_file_t* file) {
     if (!file->mount) return disk_refresh_file(file);
-    struct mount* m = thawed_by_id(file->mount);
-    if (!m || m->dead) return -1;
-    if (file->detached || !m->ops->refresh) return 0;
-    char name[FAT32_LFN_MAX + 1]; strcpy(name, file->name);
-    int error = m->ops->refresh(m, file);
-    if (!error) { file->mount = m->id; file->native_kind = kind_of(file->mode); file->native_ino = MOUNT_INO(m, mount_identity(file)); if (file->dir_lba == MOUNT_ROOT_LBA) strcpy(file->name, name); }
-    return error ? -1 : 0;
+    struct mount* m = enter(file->mount); if (!m) return -1;
+    int error = 0;
+    if (!file->detached && m->ops->refresh) {
+        char name[FAT32_LFN_MAX + 1]; strcpy(name, file->name);
+        error = m->ops->refresh(m, file);
+        if (!error) stamp(m, file, file->dir_lba == MOUNT_ROOT_LBA ? name : NULL);
+    }
+    unpin(m); return error ? -1 : 0;
 }
 /* Extended attributes of a file on a mount whose driver keeps them (vfs.c do_xattr has checked the caller):
- * op 0 get, 1 set, 2 list (flags: trusted.* too), 3 remove. mnt_file_xattrs: the driver keeps them, with POSIX owners. */
+ * op 0 get, 1 set, 2 list (flags: trusted.* too), 3 remove. */
 bool mnt_file_xattrs(const fat32_file_t* file) {
     struct mount* m = file->mount ? mount_by_id(file->mount) : NULL;
-    return m && !m->dead && m->ops && m->ops->xattr && (m->ops->flags & MOUNT_POSIX);
+    return m && m->ops && m->ops->xattr;
 }
 int64_t mnt_file_xattr(fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags) {
-    struct mount* m = file->mount ? thawed_by_id(file->mount) : NULL;
-    if (!m || m->dead || !m->ops) return -5;
-    if (!m->ops->xattr) return -95;
-    if ((op == 1 || op == 3) && readonly(m)) return -30;
-    int64_t r = m->ops->xattr(m, file, op, name, value, size, flags);
-    file->mount = m->id;
+    struct mount* m = file->mount ? enter(file->mount) : NULL;
+    if (!m) { m = mount_by_id(file->mount); return m && m->ops && (m->ops->flags & MOUNT_FUSE) ? -107 : -5; }
+    int64_t r = !m->ops->xattr ? -95 : (op == 1 || op == 3) && readonly(m) ? -30 : m->ops->xattr(m, file, op, name, value, size, flags);
+    file->mount = m->id; unpin(m);
     if (r >= 0 && (op == 1 || op == 3)) mnt_refresh_file(file);   /* an ACL change also changes the mode */
     return r;
 }
 int32_t mnt_read_file(fat32_file_t* file, uint64_t offset, uint64_t length, void* buffer) {
     if (!file->mount) return disk_read_file(file, offset, length, buffer);
-    struct mount* m = thawed_by_id(file->mount);
-    if (!m || m->dead) return -1;
+    struct mount* m = enter(file->mount); if (!m) return -1;
     if (length > 0x7FFFFFFFULL) length = 0x7FFFFFFFULL;
     int64_t r = m->ops->read(m, file, offset, length, buffer);
-    file->mount = m->id;
+    file->mount = m->id; unpin(m);
     return r < 0 ? -1 : (int32_t)r;
 }
 static struct { unsigned mount; uint64_t ino, next_index, cookie, used; } dir_cursors[16];
 static uint64_t dir_clock;
 int mnt_read_dir_at(const fat32_file_t* dir, uint64_t* cookie, fat32_file_t* out) {
     if (!dir->mount) { int r = disk_read_dir_at(dir, cookie, out); if (r > 0) out->mount = 0; return r; }
-    struct mount* m = thawed_by_id(dir->mount);
-    if (!m || m->dead) return -1;
+    struct mount* m = enter(dir->mount); if (!m) return -1;
     memset(out, 0, sizeof(*out));
     int r = m->ops->readdir(m, dir, cookie, out);
-    if (r > 0) stamp(NULL, m, out, false);
-    return r < 0 ? -1 : r;
+    if (r > 0) stamp(m, out, NULL);
+    unpin(m); return r < 0 ? -1 : r;
 }
 int mnt_read_dir_entry(const fat32_file_t* dir, uint32_t index, fat32_file_t* out) {
     if (!dir->mount) { int r = disk_read_dir_entry(dir, index, out); if (r > 0) out->mount = 0; return r; }
@@ -319,25 +336,26 @@ int mnt_read_dir_entry(const fat32_file_t* dir, uint32_t index, fat32_file_t* ou
 static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char* link_target, fat32_file_t* out, bool posix_ids) {
     struct target t;
     if (!translate(path, &t)) return 1;   /* not mine */
+    if (t.virtual_path) return -2;        /* nothing is created in proc/sys/dev views */
     if (!t.fs) return 2;                  /* bind of a root directory: the caller uses the root with t.full */
     if (readonly(t.fs) || readonly(t.m)) return -30;
-    if (!t.rest[0]) return -17;
+    if (t.root || !t.rest[0]) return -17;
     uint32_t uid = mount_current_uid(), gid = mount_current_gid();
     if (posix_ids && (mode & S_IFMT) != S_IFLNK) mode = (mode & S_IFMT) | (mode & 07777 & ~filesystem_umask());
     /* setgid directories pass their group on (POSIX filesystems) */
+    t.fs->pins++;
     if (t.fs->ops->flags & MOUNT_POSIX) {
         char parent[FAT32_PATH_MAX]; strcpy(parent, t.rest); char* slash = s_strrchr(parent, '/');
         if (slash) *slash = 0; else parent[0] = 0;
         fat32_file_t dir;
-        if (!fs_lookup(NULL, t.fs, parent, &dir) && (dir.mode & S_ISGID)) { gid = dir.gid; if ((mode & S_IFMT) == S_IFDIR) mode |= S_ISGID; }
+        if (!fs_lookup(t.fs, parent, NULL, &dir) && (dir.mode & S_ISGID)) { gid = dir.gid; if ((mode & S_IFMT) == S_IFDIR) mode |= S_ISGID; }
     }
-    if (t.fs->dead) return -5;
     memset(out, 0, sizeof(*out));
-    int error = t.fs->ops->create(t.fs, t.rest, mode, uid, gid, rdev, link_target, out);
-    if (!error) stamp(t.m, t.fs, out, false);
-    return error;
+    int error = t.fs->dead ? -5 : t.fs->ops->create(t.fs, t.rest, mode, uid, gid, rdev, link_target, out);
+    if (!error) stamp(t.fs, out, NULL);
+    unpin(t.fs); return error;
 }
-static void root_target(const char* path, char* full) { struct target t; if (translate(path, &t) && !t.fs) strcpy(full, t.full); else strcpy(full, path); }
+static void root_target(const char* path, char* full) { struct target t; if (translate(path, &t) && !t.fs && !t.virtual_path) strcpy(full, t.full); else strcpy(full, path); }
 static int fat_create_code(int error) { return !error ? 0 : error == -17 ? -2 : error == -2 || error == -20 ? -3 : error == -28 ? -4 : -1; }
 int mnt_create_path(const char* path, bool is_dir, fat32_file_t* out) {
     int r = create_in(path, is_dir ? S_IFDIR | 0777 : S_IFREG | 0666, 0, NULL, out, true);
@@ -350,50 +368,51 @@ int mnt_create_socket_path(const char* path, fat32_file_t* out) {
     return fat_create_code(r);
 }
 int mnt_create_node(const char* path, uint32_t mode, uint32_t rdev, const char* target, fat32_file_t* out) {
-    struct target t;
-    if (translate(path, &t) && t.fs && (t.m->flags & MS_NODEV) && ((mode & S_IFMT) == S_IFCHR || (mode & S_IFMT) == S_IFBLK)) {
-        /* nodev: nodes may be created (Linux allows mknod), they just cannot be opened as devices */
-    }
-    int r = create_in(path, mode, rdev, target, out, true);
+    int r = create_in(path, mode, rdev, target, out, true);   /* (nodev: nodes may be created, they just cannot be opened as devices) */
     if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); int e = disk_create_node(full, mode, rdev, target, out); if (!e) out->mount = 0; return e; }
     return r;
 }
 int mnt_write_file(fat32_file_t* file, uint64_t offset, uint64_t length, const void* buffer) {
     if (!file->mount) return disk_write_file(file, offset, length, buffer);
-    struct mount* m = thawed_by_id(file->mount);
-    if (!m || m->dead) return -1;
-    if (readonly(m)) return -1;
     if (length > 0x7FFFFFFFULL) return -1;
-    int64_t r = m->ops->write(m, file, offset, length, buffer);
-    file->mount = m->id;
+    struct mount* m = enter(file->mount); if (!m) return -1;
+    int64_t r = readonly(m) ? -30 : m->ops->write(m, file, offset, length, buffer);
+    file->mount = m->id; unpin(m);
     return r == -28 ? -2 : r < 0 ? -1 : (int)r;
 }
 int mnt_truncate_file(fat32_file_t* file, uint64_t size) {
     if (!file->mount) return disk_truncate_file(file, size);
-    struct mount* m = thawed_by_id(file->mount);
-    if (!m || m->dead || readonly(m)) return -1;
-    int r = m->ops->truncate(m, file, size);
-    file->mount = m->id;
+    struct mount* m = enter(file->mount); if (!m) return -1;
+    int r = readonly(m) ? -30 : m->ops->truncate(m, file, size);
+    file->mount = m->id; unpin(m);
     return r == -28 ? -2 : r ? -1 : 0;
 }
 static int unlink_in(const char* path, int directory, fat32_file_t* victim) {
     struct target t;
     if (!translate(path, &t)) return 1;
+    if (t.root) return -16;               /* a mount point */
+    if (t.virtual_path) return -1;
     if (!t.fs) return 2;
-    if (!t.rest[0] || (t.m->bound && !strcmp(t.rest, t.m->subdir))) return -16;   /* the mount root itself */
+    if (!t.rest[0]) return -16;
     if (readonly(t.fs) || readonly(t.m)) return -30;
     if (t.fs->dead) return -5;
-    memset(victim, 0, sizeof(*victim));
+    memset(victim, 0, sizeof(*victim)); t.fs->pins++;
     int error = t.fs->ops->unlink(t.fs, t.rest, directory, victim);
-    if (!error) stamp(NULL, t.fs, victim, false);
-    return error;
+    if (!error) stamp(t.fs, victim, NULL);
+    unpin(t.fs); return error;
+}
+int mnt_dispose_file(fat32_file_t* file) {
+    if (!file->mount) return disk_dispose_file(file);
+    struct mount* m = enter(file->mount); if (!m) return 0;   /* the filesystem is gone: nothing left to free */
+    int error = m->ops->release ? m->ops->release(m, file) : 0;
+    unpin(m); return error < 0 ? -1 : 0;
 }
 int mnt_remove_path(const char* path) {
     fat32_file_t victim;
     int r = unlink_in(path, -1, &victim);
     if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); return disk_remove_path(full); }
     if (r) return r == -2 ? -1 : r == -39 ? -3 : r == -16 ? -2 : -1;
-    if (victim.detached) { struct mount* m = mount_by_id(victim.mount); if (m && m->ops->release) m->ops->release(m, &victim); }
+    if (victim.detached) mnt_dispose_file(&victim);
     return 0;
 }
 int mnt_detach_path(const char* path, fat32_file_t* detached) {
@@ -401,16 +420,11 @@ int mnt_detach_path(const char* path, fat32_file_t* detached) {
     if (r == 1 || r == 2) { char full[FAT32_PATH_MAX]; root_target(path, full); int e = disk_detach_path(full, detached); if (!e) detached->mount = 0; return e; }
     return r;
 }
-int mnt_dispose_file(fat32_file_t* file) {
-    if (!file->mount) return disk_dispose_file(file);
-    struct mount* m = thawed_by_id(file->mount);
-    if (!m) return 0;                 /* the filesystem is gone: nothing left to free */
-    if (m->dead || !m->ops->release) return 0;
-    return m->ops->release(m, file) < 0 ? -1 : 0;
-}
 int mnt_rename_path(const char* from, const char* to, bool no_replace, fat32_file_t* moved, fat32_file_t* replaced) {
     struct target a, b; bool am = translate(from, &a), bm = translate(to, &b);
     if (!am && !bm) { int e = disk_rename_path(from, to, no_replace, moved, replaced); if (!e) { moved->mount = 0; replaced->mount = 0; } return e; }
+    if ((am && a.root) || (bm && b.root)) return -16;   /* mount points */
+    if ((am && a.virtual_path) || (bm && b.virtual_path)) return -18;
     struct mount* fa = am ? a.fs : NULL; struct mount* fb = bm ? b.fs : NULL;
     if (fa != fb || (am && !bm) || (!am && bm)) {
         if (am && bm && !fa && !fb) {   /* both inside root-directory binds */
@@ -428,10 +442,10 @@ int mnt_rename_path(const char* from, const char* to, bool no_replace, fat32_fil
     if (!a.rest[0] || !b.rest[0]) return -16;
     if (readonly(fa) || readonly(a.m) || readonly(b.m)) return -30;
     if (fa->dead) return -5;
-    memset(moved, 0, sizeof(*moved)); memset(replaced, 0, sizeof(*replaced));
+    memset(moved, 0, sizeof(*moved)); memset(replaced, 0, sizeof(*replaced)); fa->pins++;
     int e = fa->ops->rename(fa, a.rest, b.rest, no_replace ? 1u : 0u, moved, replaced);
-    if (!e) { stamp(NULL, fa, moved, false); if (replaced->ino || replaced->detached) stamp(NULL, fa, replaced, false); else replaced->native_ino = 0; }
-    return e;
+    if (!e) { stamp(fa, moved, NULL); if (replaced->ino || replaced->detached) stamp(fa, replaced, NULL); else replaced->native_ino = 0; }
+    unpin(fa); return e;
 }
 int mnt_begin_download(const char* path, fat32_file_t* out) {
     if (mount_path(path)) return -1;    /* staged downloads target the root filesystem */
@@ -441,14 +455,11 @@ int mnt_finish_download(fat32_file_t* file) { return file->mount ? -1 : disk_fin
 int mnt_finish_symlink(fat32_file_t* file) { return file->mount ? -1 : disk_finish_symlink(file); }
 int mnt_abort_download(fat32_file_t* file) { return file->mount ? -1 : disk_abort_download(file); }
 static int setattr_file(fat32_file_t* file, const struct mount_attr* attr) {
-    struct mount* m = thawed_by_id(file->mount);
-    if (!m || m->dead) return -5;
-    if (readonly(m)) return -30;
-    if (!m->ops->setattr) return -1;
-    int e = m->ops->setattr(m, file, attr);
+    struct mount* m = enter(file->mount); if (!m) return -5;
+    int e = readonly(m) ? -30 : !m->ops->setattr ? -1 : m->ops->setattr(m, file, attr);
     file->mount = m->id;   /* drivers rebuild handles (refresh): the mount id is the mount layer's */
     if (!e) file->native_ino = MOUNT_INO(m, mount_identity(file));
-    return e;
+    unpin(m); return e;
 }
 static int64_t fat_time_ns(uint16_t date, uint16_t time) { return (int64_t)fat32_time_to_unix(date, time) * 1000000000LL; }
 int mnt_set_times(fat32_file_t* file, uint16_t date, uint16_t time) {
@@ -467,7 +478,7 @@ int mnt_file_stamp(fat32_file_t* file, uint64_t changed_ns) {
 void mnt_write_privs(fat32_file_t* file) {
     if (!file->mount) { disk_write_privs(file); return; }
     struct mount* m = mount_by_id(file->mount);
-    if (!m || !(m->ops->flags & MOUNT_POSIX) || !(file->mode & (S_ISUID | S_ISGID)) || (file->mode & S_IFMT) != S_IFREG || capable(CAP_FSETID)) return;
+    if (!m || !(m->ops->flags & MOUNT_POSIX) || !(file->mode & (S_ISUID | S_ISGID)) || (file->mode & S_IFMT) != S_IFREG || capable_on(file, CAP_FSETID)) return;
     unsigned mode = file->mode & ~S_ISUID;
     if ((file->mode & S_ISGID) && (file->mode & 010)) mode &= ~S_ISGID;
     if (mode == file->mode) return;
@@ -487,8 +498,8 @@ static int mode_check(const struct mount* m, const fat32_file_t* f, unsigned mas
     else perm = mode & 7;
     if ((perm & mask) == mask) return 0;
     bool dir = (mode & S_IFMT) == S_IFDIR;
-    bool override = real_ids ? credentials_access_capable(c, CAP_DAC_OVERRIDE) : capable(CAP_DAC_OVERRIDE);
-    bool search = real_ids ? credentials_access_capable(c, CAP_DAC_READ_SEARCH) : capable(CAP_DAC_READ_SEARCH);
+    bool override = real_ids ? credentials_access_capable_wrt(c, f->uid, f->gid, CAP_DAC_OVERRIDE) : capable_on(f, CAP_DAC_OVERRIDE);
+    bool search = real_ids ? credentials_access_capable_wrt(c, f->uid, f->gid, CAP_DAC_READ_SEARCH) : capable_on(f, CAP_DAC_READ_SEARCH);
     if (override && (!(mask & DISK_MAY_EXEC) || dir || (mode & 0111))) return 0;
     if (search && !(mask & DISK_MAY_WRITE) && (!(mask & DISK_MAY_EXEC) || dir)) return 0;
     return -13;
@@ -511,21 +522,8 @@ int mnt_access(const fat32_file_t* file, unsigned mask, bool effective_ids) {
     if ((mask & DISK_MAY_EXEC) && (m->flags & MS_NOEXEC) && (file->mode & S_IFMT) == S_IFREG) return -13;
     return mask ? mode_check(m, file, mask, !effective_ids) : 0;
 }
-/* A bind of a root-filesystem directory has no driver, so mount_path() is false for paths below it, yet they live
- * under the bind's source: permission checks must look there (an Android init binds /linkerconfig/bootstrap onto
- * /linkerconfig, then writes /linkerconfig/<apex>/ld.config.txt). The mount point itself stays a name in the
- * covering filesystem unless `mount_point_too` (searching it searches the mounted directory). */
-static bool root_bind_full(const char* path, char* full, bool mount_point_too) {
-    const char* rest = NULL; struct mount* m = mount_find(path, &rest);
-    if (!m || m->ops || m->bound || (!mount_point_too && (!rest || !*rest))) return false;
-    struct target t; if (!translate(path, &t) || t.fs) return false;
-    strcpy(full, t.full); return true;
-}
-/* kernel.c: a socket below a root-directory bind (Aurora's /run/user/1000 bound into Android's container on a FAT
- * root) is checked at its source path, where the desktop user's private folders are recognised. */
-bool mount_root_bind_source(const char* path, char* full) { return root_bind_full(path, full, false); }
 int mnt_may_search(const char* directory) {
-    if (!mount_path(directory)) { char full[FAT32_PATH_MAX]; return disk_may_search(root_bind_full(directory, full, true) ? full : directory); }
+    if (!mount_path(directory)) { char full[FAT32_PATH_MAX]; root_target(directory, full); return disk_may_search(full); }   /* binds of root directories: their real path */
     fat32_file_t dir;
     if (!mnt_lookup(directory, &dir) || !dir.is_dir) return 0;
     if (!dir.mount) return disk_may_search(directory);
@@ -539,29 +537,62 @@ static void parent_of(const char* path, char* parent) {
     if (end > 1) end--;
     parent[end] = 0;
 }
-int mnt_parent_access(const char* path) {
-    if (!mount_path(path)) { char full[FAT32_PATH_MAX]; return disk_parent_access(root_bind_full(path, full, false) ? full : path); }
-    struct target t; translate(path, &t);
-    if (!t.fs) return disk_parent_access(t.full);
-    if (!t.rest[0]) return -16;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
-    fat32_file_t dir;
-    if (!mnt_lookup(parent, &dir)) return -2;
-    if (!dir.is_dir) return -20;
-    if (readonly(t.fs) || readonly(t.m)) return -30;
-    return mode_check(t.fs, &dir, DISK_MAY_WRITE | DISK_MAY_EXEC, false);
+/* A name belongs to the filesystem its directory is in, also when something is mounted on it (Android's init binds
+ * /linkerconfig/bootstrap onto /linkerconfig, then writes /linkerconfig/<apex>/ld.config.txt). Returns that directory in
+ * `dir` with its filesystem pinned in *fs, or *fs = NULL and the name's path on the root filesystem in `full`. */
+static bool entry_path(const struct mount* m, const char* path, char* out) {   /* path, which m covers, below m's filesystem's root */
+    const char* rest = path + m->path_length; while (*rest == '/') rest++;
+    unsigned n = strlen(m->subdir);
+    if (n + 1 + strlen(rest) >= FAT32_PATH_MAX) return false;
+    strcpy(out, m->subdir);
+    if (*rest) { if (n && out[n - 1] != '/') strcat(out, "/"); strcat(out, rest); }
+    return true;
 }
-int mnt_delete_access(const char* path, const fat32_file_t* victim) {
-    if (!mount_path(path)) { char full[FAT32_PATH_MAX]; return disk_delete_access(root_bind_full(path, full, false) ? full : path, victim); }
-    int error = mnt_parent_access(path); if (error) return error;
-    struct target t; translate(path, &t);
-    if (!t.fs) return disk_delete_access(t.full, victim);
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
-    fat32_file_t dir; if (!mnt_lookup(parent, &dir)) return -2;
-    uint32_t uid = mount_current_uid();
-    if ((t.fs->ops->flags & MOUNT_POSIX) && (dir.mode & S_ISVTX) && victim && uid != victim->uid && uid != dir.uid && !capable(CAP_FOWNER)) return -1;
-    return 0;
+static struct mount* name_entry(const char* path) {   /* the entry that covers a name's directory; NULL: the root filesystem */
+    struct mount* m = mount_find(path, NULL); unsigned length = strlen(path);
+    while (m && m->path_length == length) m = m->above == &m->home->root ? NULL : m->above;
+    return m;
 }
+static int name_directory(const char* path, struct mount** fs, bool* read_only, fat32_file_t* dir, char* full) {
+    struct mount* m = name_entry(path); *fs = NULL; *read_only = false; strcpy(full, path);
+    if (!m || m->virtual_mount) return 0;
+    if (!m->ops) { *read_only = readonly(m); char inner[FAT32_PATH_MAX]; if (!entry_path(m, path, inner) || strlen(inner) + 2 > FAT32_PATH_MAX) return -36; strcpy(full, "/"); strcat(full, inner); return 0; }
+    struct mount* sb = mount_superblock(m); char parent[FAT32_PATH_MAX], inner[FAT32_PATH_MAX]; parent_of(path, parent);
+    if (!entry_path(m, parent, inner)) return -36;
+    *read_only = readonly(m); sb->pins++;
+    int error = fs_lookup(sb, inner, NULL, dir);
+    if (!error && !dir->is_dir) error = -20;
+    if (error) { unpin(sb); return error == -20 || error == -107 ? error : -2; }
+    *fs = sb; return 0;
+}
+/* kernel.c: a socket below a root-directory bind (Aurora's /run/user/1000 bound into Android's container on a FAT
+ * root) is checked at its source path, where the desktop user's private folders are recognised. */
+bool mount_root_bind_source(const char* path, char* full) {
+    struct mount* m = name_entry(path); char inner[FAT32_PATH_MAX];
+    if (!m || m->ops || !entry_path(m, path, inner) || strlen(inner) + 2 > FAT32_PATH_MAX) return false;
+    strcpy(full, "/"); strcat(full, inner); return true;
+}
+/* vfs.c, kernel.c: a new name (link, mknod, O_TMPFILE) below a bind of a root directory is made at its source */
+int mount_root_name(char* path) {
+    struct mount* m = name_entry(path); char inner[FAT32_PATH_MAX];
+    if (!m || m->ops) return 0;
+    if (readonly(m)) return -30;
+    if (!entry_path(m, path, inner) || strlen(inner) + 2 > FAT32_PATH_MAX) return -36;
+    strcpy(path, "/"); strcat(path, inner); return 0;
+}
+static int name_access(const char* path, const fat32_file_t* victim, bool deleting) {
+    struct mount* fs; bool read_only; fat32_file_t dir; char full[FAT32_PATH_MAX];
+    int error = name_directory(path, &fs, &read_only, &dir, full); if (error) return error;
+    if (!fs) return read_only ? -30 : deleting ? disk_delete_access(full, victim) : disk_parent_access(full);
+    error = read_only || readonly(fs) ? -30 : mode_check(fs, &dir, DISK_MAY_WRITE | DISK_MAY_EXEC, false);
+    if (!error && deleting && victim && (fs->ops->flags & MOUNT_POSIX) && (dir.mode & S_ISVTX)) {
+        uint32_t uid = mount_current_uid();
+        if (uid != victim->uid && uid != dir.uid && !capable_on(victim, CAP_FOWNER)) error = -1;
+    }
+    unpin(fs); return error;
+}
+int mnt_parent_access(const char* path) { return name_access(path, NULL, false); }
+int mnt_delete_access(const char* path, const fat32_file_t* victim) { return name_access(path, victim, true); }
 int mnt_open_access(const fat32_file_t* file, uint64_t flags) {
     if (!file->mount) return disk_open_access(file, flags);
     unsigned mask = 0, access = flags & 3;
@@ -595,11 +626,11 @@ void mnt_exec_finished(void) {
 /* ---- stat, sync ---- */
 bool mnt_stat(const fat32_file_t* file, struct memory_file* cache, struct linux_stat* st) {
     if (!file || !file->mount) return disk_stat(file, cache, st);
-    struct mount* m = mount_by_id(file->mount);
+    struct mount* m = mount_by_id(file->mount); uint64_t dev = m ? m->dev_number : 0;
     fat32_file_t now = *file;
     if (m && !m->dead && !now.detached) mnt_refresh_file(&now);
     memset(st, 0, sizeof(*st));
-    st->dev = m ? m->dev_number : 0; st->ino = mount_identity(&now); st->nlink = now.detached ? 0 : now.nlink ? now.nlink : 1;
+    st->dev = dev; st->ino = mount_identity(&now); st->nlink = now.detached ? 0 : now.nlink ? now.nlink : 1;
     st->mode = now.mode; st->uid = credentials_visible_id(now.uid, false); st->gid = credentials_visible_id(now.gid, true);
     st->rdev = now.rdev; st->size = (int64_t)now.size; st->block_size = 4096; st->blocks = (int64_t)now.blocks;
     int64_t mtime = now.mtime, ctime = now.ctime;
@@ -624,22 +655,31 @@ static int sync_mount(struct mount* m) {
     if (m->dead || m->bound || !m->ops || !m->ops->sync || readonly(m)) return 0;
     return m->ops->sync(m);
 }
-int mnt_sync(void) {
-    int result = disk_sync();
-    for (struct mount* m = mounts; m; m = m->next) if (sync_mount(m) < 0) result = -5;
-    return result;
+static int sync_all(void) {   /* a sync sleeps: the next filesystem is looked for by its id, and an unmount waits (syncers) */
+    int result = 0;
+    for (unsigned last = 0;;) {
+        struct mount* next = NULL;
+        FOR_ALL_MOUNTS(m) if (m->id > last && m->ops && !m->bound && m->ops->sync && (!next || m->id < next->id)) next = m;
+        for (struct mount* m = orphans; m; m = m->next) if (m->id > last && m->ops->sync && (!next || m->id < next->id)) next = m;
+        if (!next) return result;
+        last = next->id; next->syncers++;
+        if (sync_mount(next) < 0) result = -5;
+        next->syncers--;
+    }
 }
+int mnt_sync(void) { int result = disk_sync(); return sync_all() ? -5 : result; }
 void mnt_writeback_complete(bool all, bool wrote) {
     disk_writeback_complete(all, wrote);
-    if (all) for (struct mount* m = mounts; m; m = m->next) sync_mount(m);
+    if (all) sync_all();
 }
 __attribute__((weak)) const struct mount_ops ext4_mount_ops = {0};   /* ext4_mount.c (games round): the real one */
 __attribute__((weak)) void ext4_mount_poll(void) {}
 __attribute__((weak)) uint64_t ext4_mount_next_event(uint64_t now) { (void)now; return ~0ULL; }
-static void free_retired(void);
-void mnt_commit_poll(void) { disk_commit_poll(); ext4_mount_poll(); free_retired(); }
+void mnt_commit_poll(void) { disk_commit_poll(); ext4_mount_poll(); }
 uint64_t mnt_commit_next_event(uint64_t now) { uint64_t root = disk_commit_next_event(now), other = ext4_mount_next_event(now); return root < other ? root : other; }
-static int unmount_one(struct mount* m, bool force);
+static void unmount_from(struct mnt_namespace* ns, struct mount* m, bool force);
+static void sb_teardown(struct mount* sb, bool force);
+static bool stopping;
 bool mount_write_through(const fat32_file_t* file) {
     struct mount* m = file->mount ? mount_by_id(file->mount) : NULL;
     return m && !m->dead && m->ops && ((m->ops->flags & MOUNT_FUSE) || (m->flags & MS_SYNCHRONOUS));
@@ -650,14 +690,14 @@ bool mount_waits_for_daemon(const fat32_file_t* file) {
 }
 void mnt_shutdown(void) {
     /* FUSE daemons cannot be waited for while the machine stops: their mounts go dead first (no requests) */
-    for (struct mount* m = mounts; m; m = m->next) if (m->ops && (m->ops->flags & MOUNT_FUSE)) m->dead = true;
+    FOR_ALL_MOUNTS(m) if (m->ops && (m->ops->flags & MOUNT_FUSE)) m->dead = true;
+    for (struct mount* m = orphans; m; m = m->next) if (m->ops->flags & MOUNT_FUSE) m->dead = true;
     memory_file_writeback(true, 0, ~0ULL);
-    for (;;) {   /* newest first: children before their parents */
-        struct mount* last = NULL;
-        for (struct mount* m = mounts; m; m = m->next) last = m;
-        if (!last) break;
-        unmount_one(last, true);
-    }
+    stopping = true;
+    for (struct mnt_namespace* ns = all_namespaces; ns; ns = ns->next_ns)   /* other namespaces' copies first, the initial one last */
+        while (ns->tail != &ns->root) unmount_from(ns, ns->tail, true);     /* newest first: children before their parents */
+    for (struct mount* m = orphans; m;) if (m->sb_users) m = m->next; else { sb_teardown(m, true); m = orphans; }   /* (an overlay lets go of its layers) */
+    sync_all();
     disk_shutdown();
 }
 int mnt_vfs_fchmod(void* description, uint64_t mode);
@@ -679,6 +719,17 @@ bool mount_option(char** cursor, char* key, unsigned key_size, char* value, unsi
 }
 
 /* ---- mount(2) ---- */
+/* A bind of /proc/PID/exe (crun and runc try one, read-only, to re-execute themselves from it instead of a memfd copy):
+ * refused (EINVAL) here. An exec through such a mount could not keep its read-only identity for /proc/self/exe
+ * afterwards (no mount references from the exe), so the runtime would copy itself forever; on EINVAL they fall back
+ * to a sealed memfd, which execveat runs (kernel.c native_exec) and /proc/self/exe reopens. */
+bool mount_proc_exe_source(const char* source) {
+    if (!source || strncmp(source, "/proc/", 6)) return false;
+    const char* p = source + 6;
+    if (!strncmp(p, "self/", 5)) p += 5; else if (!strncmp(p, "thread-self/", 12)) p += 12;
+    else { if (*p < '0' || *p > '9') return false; while (*p >= '0' && *p <= '9') p++; if (*p++ != '/') return false; }
+    return !strcmp(p, "exe") || !strcmp(p, "exe/");
+}
 static int copy_user_string(uint64_t address, char* out, unsigned capacity) {
     for (unsigned i = 0; i < capacity; i++) {
         if (!accessible(address + i, 1, false)) return -14;
@@ -687,7 +738,9 @@ static int copy_user_string(uint64_t address, char* out, unsigned capacity) {
     }
     return -36;
 }
-static const struct mount_ops* const types[] = {&vfat_mount_ops, &exfat_mount_ops, &iso9660_mount_ops, &fuse_mount_ops, &fuseblk_mount_ops};
+extern const struct mount_ops tmpfs_mount_ops, overlay_mount_ops;
+void fuse_abort(struct mount* m);   /* fuse.c */
+static const struct mount_ops* const types[] = {&vfat_mount_ops, &exfat_mount_ops, &iso9660_mount_ops, &fuse_mount_ops, &fuseblk_mount_ops, &tmpfs_mount_ops, &overlay_mount_ops};
 static const struct mount_ops* type_named(const char* name) {
     if (!strcmp(name, "msdos") || !strcmp(name, "fat")) name = "vfat";
     if (!strncmp(name, "fuse.", 5)) name = "fuse";
@@ -701,11 +754,8 @@ __attribute__((weak)) const struct mount_ops exfat_mount_ops = {0};
 __attribute__((weak)) const struct mount_ops iso9660_mount_ops = {0};
 __attribute__((weak)) const struct mount_ops fuse_mount_ops = {0};
 __attribute__((weak)) const struct mount_ops fuseblk_mount_ops = {0};
-static void basename_of(const char* path, char* out) {
-    const char* base = path + strlen(path);
-    while (base > path && base[-1] != '/') base--;
-    strncpy(out, *base ? base : "/", 255); out[255] = 0;
-}
+__attribute__((weak)) const struct mount_ops tmpfs_mount_ops = {0};
+__attribute__((weak)) const struct mount_ops overlay_mount_ops = {0};
 static bool user_media_target(const char* path, char* parent_out) {
     static const char* const roots[2] = {"/media/" DESKTOP_USER "/", "/run/media/" DESKTOP_USER "/"};
     for (unsigned i = 0; i < 2; i++) {
@@ -724,7 +774,7 @@ static int ensure_directory(const char* path) {   /* kernel-created mount points
     return e;
 }
 static uint64_t new_anonymous_dev(void) { return storage_linux_dev(0, anonymous_minor++); }
-static void options_text(struct mount* m, char* out, unsigned capacity, bool super) {
+static void options_text(const struct mount* m, char* out, unsigned capacity, bool super) {
     out[0] = 0;
     strcat(out, readonly(m) ? "ro" : "rw");
     if (!super) {
@@ -738,97 +788,246 @@ static void options_text(struct mount* m, char* out, unsigned capacity, bool sup
     }
     if (m->options[0] && strlen(out) + 1 + strlen(m->options) < capacity) { strcat(out, ","); strcat(out, m->options); }
 }
-static void link_mount(struct mount* m) {   /* at the tail of the list and of its view */
-    m->next = NULL;
-    struct mount** link = &mounts; while (*link) link = &(*link)->next;
-    *link = m; mount_total++; view_add(m);
+/* ---- entries ---- */
+#define LOCKABLE (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC)
+#define COPIED_FLAGS (LOCKABLE | MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME)
+static struct mount* new_entry(void) {
+    struct mount* m = (void*)arena_alloc(sizeof(*m)); if (!m) return NULL;
+    memset(m, 0, sizeof(*m)); m->id = new_id(); m->owner = ~0U; return m;
 }
-/* A copy of m in view w at path, as unshare makes them (a driver mount's: a bind of it). */
-static void copy_into(const struct mount* m, unsigned w, const char* path, unsigned parent) {
-    struct mount* k = mount_total < MAX_MOUNTS && strlen(path) < FAT32_PATH_MAX ? (void*)arena_alloc(sizeof(*k)) : NULL;
-    if (!k) return;
-    *k = *m; k->namespace_id = w; k->part = NULL; k->created_dir = false; k->next = NULL; k->parent = parent;
-    if (m->ops && !m->bound) { k->bound = (struct mount*)m; k->subdir[0] = 0; k->sb = NULL; }
-    strcpy(k->path, path); k->path_length = strlen(path); basename_of(path, k->root_name);
-    k->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
-    link_mount(k);
-}
-/* m, just attached (the list's tail), reaches the views below its own (not past a private one), and in its own view and
- * those, every bind whose source holds it shows it too: Linux's peer and slave copies. vold's bind of /data/media at
- * /mnt/pass_through/0/emulated is MediaProvider's /storage/emulated (zygote bound /mnt/pass_through/0 at /storage
- * before), its FUSE mount at /mnt/user/0/emulated is /storage/emulated for the apps and init's /storage. */
-static void propagate(struct mount* m) {
-    unsigned from = m->namespace_id;
-    for (unsigned i = 0; from && space_mode[from] == 1 && i < MOUNT_SPACES; i++) {
-        unsigned w = i ? i : from, v = w, hops = 0;
-        bool reach = !i || (space_users[w] && w != from);
-        while (reach && v != from) { if (!v || space_mode[v] == 3 || ++hops > MOUNT_SPACES) reach = false; else v = space_master[v]; }
-        if (!reach) continue;
-        if (i) copy_into(m, w, m->path, m->parent);
-        for (struct mount* b = mounts; b && b != m; b = b->next) {   /* binds made before m (copies come after it) */
-            size_t n = strlen(b->source); char path[FAT32_PATH_MAX];
-            if (b->namespace_id != w || !b->bind || b->detached || n < 2 || strncmp(m->path, b->source, n) || (m->path[n] && m->path[n] != '/') ||
-                b->path_length + strlen(m->path + n) >= sizeof(path)) continue;
-            strcpy(path, b->path); strcat(path, m->path + n);
-            copy_into(m, w, path, b->id);
-        }
-    }
-}
-static int attach(struct mount* m, const char* target) {
-    if (mount_total >= MAX_MOUNTS) return -12;
-    m->namespace_id = filesystem_mount_space();
-    strcpy(m->path, target); m->path_length = strlen(target);
-    basename_of(target, m->root_name);
-    m->id = next_id++; if (next_id >= (1U << 19)) next_id = 2;
-    struct mount* parent = mount_find(target, NULL); m->parent = parent ? parent->id : 1;
-    link_mount(m);
-    propagate(m);
-    return 0;
-}
-static void unlink_mount(struct mount* m) {
-    for (struct mount** link = &mounts; *link; link = &(*link)->next) if (*link == m) { *link = m->next; mount_total--; break; }
-    unsigned v = m->namespace_id; struct mount* before = NULL;
-    if (v < MOUNT_SPACES) for (struct mount** link = &view_first[v]; *link; before = *link, link = &(*link)->view_next)
-        if (*link == m) { *link = m->view_next; if (view_last[v] == m) view_last[v] = before; break; }
-}
-/* An operation that waits for a FUSE daemon looks at its mount once more when the answer is there, and the mount may have
- * been unmounted meanwhile: the records go when no such operation is left. */
-unsigned fuse_operations(void);
-static struct mount* retired;
-static void free_retired(void) { while (retired && !fuse_operations()) { struct mount* m = retired; retired = m->next; arena_free((uint64_t)m, sizeof(*m)); } }
-static void free_mount(struct mount* m) {
+static void entry_free(struct mount* m) {
     if (id_cache[m->id & 255] == m) id_cache[m->id & 255] = NULL;
-    if (m->part) { if (m->part->holders) m->part->holders--; block_put(m->part->dev); m->part = NULL; }
-    m->dead = true; m->sb = NULL; m->next = retired; retired = m; free_retired();
+    if (m->pid_view) pid_namespace_release(m->pid_view);   /* Linux: the procfs instance's pid namespace */
+    if (m->part) { if (m->part->holders) m->part->holders--; block_put(m->part->dev); }
+    arena_free((uint64_t)m, sizeof(*m));
 }
-/* Release a detached or forced mount: write back, driver unmount, holders. */
-static int unmount_one(struct mount* m, bool force) {
-    m->going = true;
-    for (struct mount* c = mounts; c; c = c->next) if (c->bound == m && c != m) { c->bound = NULL; c->dead = true; }   /* binds of it go dead */
-    if (!m->dead && !m->bound && m->ops && (m->ops->flags & MOUNT_FUSE)) memory_file_sync_daemons(m->id, 0, true);
-    if (!m->dead) memory_file_writeback(true, 0, ~0ULL);
-    memory_file_forget_mount(m->id);
-    if (m->ops && !m->bound && m->ops->unmount) m->ops->unmount(m, force || m->dead);
-    if (m->created_dir) {   /* udisks-style mount point under /media/<user> */
-        fat32_file_t gone; char path[FAT32_PATH_MAX]; strcpy(path, m->path);
-        unlink_mount(m);
-        if (!mount_find(path, NULL) || !mount_path(path)) { if (!mnt_detach_path(path, &gone) && gone.detached) mnt_dispose_file(&gone); }
-    } else unlink_mount(m);
-    vga_print("[64] MOUNT unmounted "); vga_print(m->path); vga_print("\n");
-    free_mount(m);
+/* A new entry showing the same thing as `from`: a bind of its root, a propagated copy, a copy for another namespace. */
+static struct mount* clone_entry(const struct mount* from) {
+    struct mount* c = (void*)arena_alloc(sizeof(*c)); if (!c) return NULL;
+    *c = *from; c->id = new_id(); c->next = c->prev = c->above = c->work = c->twin = NULL; c->home = NULL; c->part = NULL;
+    c->moving = c->marked = c->detached = c->created_dir = false; c->sb_users = c->pins = c->syncers = 0;
+    if (from->ops && !from->bound && !from->virtual_mount) { c->bound = (struct mount*)from; c->subdir[0] = 0; c->sb = NULL; }
+    if (c->bound) c->bound->sb_users++;
+    if (c->pid_view) pid_namespace_retain(c->pid_view);
+    return c;
+}
+static void link_before(struct mnt_namespace* ns, struct mount* m, struct mount* next) {   /* next: NULL = at the end */
+    m->home = ns; m->next = next; m->prev = next ? next->prev : ns->tail; m->prev->next = m;
+    if (next) next->prev = m; else ns->tail = m;
+    ns->total++; all_entries++; if (m->virtual_mount) ns->virtual_count++;
+}
+static void unlink_entry(struct mount* m) {
+    struct mnt_namespace* ns = m->home;
+    m->prev->next = m->next; if (m->next) m->next->prev = m->prev; else ns->tail = m->prev;
+    ns->total--; all_entries--; if (m->virtual_mount) ns->virtual_count--;
+    if (m->detached) leaving--;
+    if (ns->pivoted == m) ns->pivoted = NULL;
+    m->next = m->prev = NULL; m->home = NULL;
+}
+static void leave(struct mount* m) { if (!m->detached) { m->detached = true; leaving++; } }   /* reap_detached takes it out */
+/* The last member of a peer group is gone: what received from the group now receives from its master. */
+static void leave_group(struct mount* m) {
+    unsigned group = m->group; bool slaves = false; m->group = 0;
+    if (!group) return;
+    FOR_ALL_NODES(x) if (x != m) { if (x->group == group) return; if (x->master == group) slaves = true; }
+    if (slaves) FOR_ALL_NODES(x) if (x->master == group) x->master = m->master;
+}
+
+/* ---- superblocks ---- */
+static bool has_backing(const struct mount* sb) { return sb->part || (sb->ops->flags & MOUNT_FUSE); }   /* else (tmpfs, overlay) write-back has nothing to do */
+static bool sb_busy(const struct mount* sb) { return sb->pins || kernel_mount_busy(sb->id); }
+/* Everything written to a filesystem goes out: the files of a FUSE mount are written outside the page cache's own pass, as
+ * their daemon answers when it likes (shmem.c daemon_sync). The caller keeps sb (pins, dying). */
+static void write_out(struct mount* sb) {
+    if (sb->ops->flags & MOUNT_FUSE) memory_file_sync_daemons(sb->id, 0, true);
+    memory_file_writeback(true, 0, ~0ULL);
+}
+/* An orphan with no entry left and no open file, mapping or working directory on it: the driver instance goes. It stays
+ * on the list meanwhile, so that the write-back of its files finds it by id. */
+static void sb_teardown(struct mount* sb, bool force) {
+    sb->dying = true;
+    if (!sb->dead && has_backing(sb)) write_out(sb);
+    while (sb->syncers && may_wait()) kernel_io_sleep(&thaw_channel, native_clock_ns() + 1000000ULL);
+    memory_file_forget_mount(sb->id);
+    if (sb->ops->unmount) sb->ops->unmount(sb, force || sb->dead);
+    for (struct mount** link = &orphans; *link; link = &(*link)->next) if (*link == sb) { *link = sb->next; break; }
+    entry_free(sb);
+}
+static void sb_put(struct mount* sb, bool force) {   /* an entry using sb went away */
+    if (!sb->sb_users) { if (stopping) return; panic("mount superblock reference underflow"); }
+    if (--sb->sb_users || !sb->orphan || sb->dying) return;   /* (not an orphan: its own entry is still attached) */
+    if (sb_busy(sb) && !force) return;                        /* reap_detached looks again */
+    sb_teardown(sb, force);
+}
+static void entry_drop(struct mount* m) {   /* a copy that was never attached */
+    struct mount* sb = m->bound; entry_free(m); if (sb) sb_put(sb, false);
+}
+/* Remove an entry from its namespace: a bind or copy drops its superblock reference; a superblock's own entry stays
+ * alive as an orphan while copies elsewhere or open files use it. */
+static void unmount_from(struct mnt_namespace* ns, struct mount* m, bool force) {
+    struct mount* sb = m->virtual_mount || !m->ops ? NULL : mount_superblock(m); char path[FAT32_PATH_MAX];
+    bool created = m->created_dir && ns == &init_mntns && mntns_now() == ns; if (created) strcpy(path, m->path);
+    if (sb == m || (ns == &init_mntns && !m->virtual_mount)) { vga_print("[64] MOUNT unmounted "); vga_print(m->path); vga_print("\n"); }
+    unlink_entry(m); leave_group(m); m->master = 0;
+    if (sb == m) { m->orphan = true; m->next = orphans; orphans = m; } else entry_free(m);
+    if (sb) sb_put(sb, force);
+    fat32_file_t gone;
+    if (created && !mount_path(path) && !mnt_detach_path(path, &gone) && gone.detached) mnt_dispose_file(&gone);   /* udisks-style mount point under /media/<user> */
+}
+static void reap_detached(void) {   /* entries that left (umount, propagated umounts), superblocks whose last user was busy */
+    for (bool again = true; again;) {   /* releasing one sleeps: the lists are read again after each */
+        again = false;
+        for (struct mnt_namespace* ns = leaving ? all_namespaces : NULL; ns && !again; ns = ns->next_ns)
+            for (struct mount* m = ns->tail; m != &ns->root; m = m->prev)   /* children first */
+                if (m->detached && (!m->created_dir || ns == mntns_now())) { unmount_from(ns, m, false); again = true; break; }
+        for (struct mount* sb = again ? NULL : orphans; sb; sb = sb->next)
+            if (!sb->sb_users && !sb->dying && !sb_busy(sb)) { sb_teardown(sb, false); again = true; break; }
+    }
+}
+void mount_reap(void) { reap_detached(); }
+struct pid_namespace* mount_proc_view(const char* path) {   /* the pid namespace a mounted proc shows; NULL: the initial one (the kernel's own numbering) */
+    if (!mntns_now()->virtual_count || !path || path[0] != '/') return NULL;
+    struct mount* m = mount_find(path, NULL);
+    return m && m->virtual_mount ? m->pid_view : NULL;
+}
+
+/* ---- trees and propagation ---- */
+static bool join(char* out, const char* base, const char* tail) {   /* tail: "" or "a/b", with or without a leading slash */
+    while (*tail == '/') tail++;
+    if (strlen(base) + 1 + strlen(tail) >= FAT32_PATH_MAX) return false;
+    if (out != base) strcpy(out, base);
+    if (*tail) { if (strcmp(base, "/")) strcat(out, "/"); strcat(out, tail); }
+    return true;
+}
+/* top and everything mounted below it, in list order, linked through work (and twin backwards) and marked `moving`. */
+static unsigned tree_of(struct mount* top) {
+    struct mount* last = top; unsigned count = 1; top->moving = true; top->work = top->twin = NULL; top->order = 0;
+    for (struct mount* c = top->next; c; c = c->next) if (!c->detached && c->above->moving) { c->moving = true; c->work = NULL; c->twin = last; c->order = count++; last->work = c; last = c; }
+    return count;
+}
+static void tree_done(struct mount* top) { for (struct mount* m = top; m; m = m->work) m->moving = false; }
+static bool below(const struct mount* m, const struct mount* top) { for (; m; m = m->above) if (m == top) return true; return false; }   /* top itself too */
+static const struct mount* shown_fs(const struct mount* m) { return m->virtual_mount || !m->ops ? NULL : m->bound ? m->bound : m; }
+static bool same_view(const struct mount* a, const struct mount* b) {
+    return a->virtual_mount == b->virtual_mount && shown_fs(a) == shown_fs(b) && a->pid_view == b->pid_view;
+}
+/* Where entry m shows the place `inner` of the filesystem it has in common with another entry; false: outside its part. */
+static bool place_in(const struct mount* m, const char* inner, char* path) {
+    unsigned n = strlen(m->subdir);
+    return !strncmp(inner, m->subdir, n) && (!n || !inner[n] || inner[n] == '/') && join(path, m->path, inner + n);
+}
+/* The initial root's group is one-way (slaves receive, nothing joins it) until a program makes "/" shared itself. */
+static bool peers(const struct mount* m) { return m->group && (m->group != HOST_GROUP || host_shared); }
+/* The peer groups a mount or unmount on `parent` reaches: its own, then (through `from`) the groups that are slaves of
+ * those. `base`: numbers for the new entries' groups, one per entry of the tree. */
+struct reach { unsigned group, from, base; };
+static struct reach* reach_from(const struct mount* parent, unsigned entries, unsigned* count, unsigned* capacity) {
+    *capacity = 1; FOR_ALL_NODES(x) if (x->group && x->master) ++*capacity;
+    struct reach* r = kalloc(*capacity * sizeof(*r)); if (!r) return NULL;
+    r[0] = (struct reach){parent->group, 0, next_group}; next_group += entries; *count = 1;
+    for (unsigned at = 0; at < *count; at++) FOR_ALL_NODES(x) {
+        if (!x->group || x->master != r[at].group || x->detached) continue;
+        bool known = false; for (unsigned i = 0; i < *count; i++) if (r[i].group == x->group) known = true;
+        if (!known) { r[*count] = (struct reach){x->group, at, next_group}; next_group += entries; ++*count; }
+    }
+    return r;
+}
+static int reached(const struct reach* r, unsigned count, const struct mount* m) {   /* by which group m receives; -1: not */
+    unsigned group = m->group ? m->group : m->master;
+    if (group) for (unsigned i = 0; i < count; i++) if (r[i].group == group) return (int)i;
+    return -1;
+}
+/* A copy of the tree at `path` on the receiver m. `tail_at`: where the paths below the tree's top start. Returns NULL
+ * without memory; *skipped when m cannot take it. */
+static struct mount* tree_copy(struct mount* top, unsigned tail_at, struct mount* m, const char* path, const struct reach* r, unsigned at, bool lock) {
+    struct mount *first = NULL, *last = NULL;
+    for (struct mount* t = top; t; t = t->work) {
+        t->twin = NULL;
+        if (t->unbindable || (t != top && !t->above->twin)) continue;   /* (and what is below an unbindable one) */
+        char place[FAT32_PATH_MAX]; if (!join(place, path, t == top ? "" : t->path + tail_at)) continue;
+        struct mount* c = clone_entry(t);
+        if (!c) { while (first) { struct mount* next = first->work; entry_drop(first); first = next; } return NULL; }
+        set_path(c, place); c->home = m->home; c->above = t == top ? m : t->above->twin;
+        unsigned own = t->group ? t->group : r[0].group == HOST_GROUP && !host_shared ? 0 : r[0].base + t->order;
+#define GROUP_AT(k) ((k) ? r[k].base + t->order : own)   /* the group t's copies on the members of the k-th group form */
+        if (!m->group) { c->group = 0; c->master = GROUP_AT(at); }
+        else { c->group = GROUP_AT(at); if (at) c->master = GROUP_AT(r[at].from); }
+#undef GROUP_AT
+        c->locked = lock && t != top; if (lock) c->lock_flags |= t->flags & LOCKABLE;
+        t->twin = c; if (last) last->work = c; else first = c;
+        last = c;
+    }
+    return first;
+}
+/* Mount a tree (work chain, parents first; its paths start with top's path) at target in the caller's namespace, and
+ * its copies wherever that place propagates to. Nothing changes when it fails. */
+static int graft(struct mount* top, const char* target) {
+    struct mnt_namespace* ns = mntns_now(); struct mount *parent = find_in(ns, target), *copies = NULL;
+    unsigned count = 0, groups = 0, capacity = 0, tail_at = top->path_length == 1 ? 0 : top->path_length; char inner[2 * FAT32_PATH_MAX], path[FAT32_PATH_MAX];
+    bool attached = top->home != NULL; int error = 0; struct reach* r = NULL;
+    for (struct mount* t = top; t; t = t->work) { t->order = count++; if (!join(path, target, t == top ? "" : t->path + tail_at)) return -36; }
+    if (!attached && (all_entries + count > MAX_MOUNTS || ns->total + count > MAX_NAMESPACE_MOUNTS)) return -28;
+    if (parent->group && !top->unbindable && entry_path(parent, target, inner)) {
+        unsigned made = attached ? 0 : count;
+        if (!(r = reach_from(parent, count, &groups, &capacity))) return -12;
+        FOR_ALL_NODES(m) {
+            int at = m == parent || m->moving || m->detached || error ? -1 : reached(r, groups, m);
+            if (at < 0 || !same_view(m, parent) || !place_in(m, inner, path) || m->home->total + count > MAX_NAMESPACE_MOUNTS) continue;
+            if (all_entries + made + count > MAX_MOUNTS) { error = -28; continue; }
+            struct mount* c = tree_copy(top, tail_at, m, path, r, (unsigned)at, m->home->owner != ns->owner);
+            if (!c) { error = -12; continue; }
+            c->next = copies; copies = c; made += count;
+        }
+        if (error) {
+            while (copies) { struct mount* next = copies->next; for (struct mount *c = copies, *w; c; c = w) { w = c->work; entry_drop(c); } copies = next; }
+            kfree(r, capacity * sizeof(*r)); return error;
+        }
+    }
+    for (struct mount* t = top; t; t = t->work) {   /* from here nothing fails */
+        if (attached) unlink_entry(t);
+        if (join(path, target, t == top ? "" : t->path + tail_at)) set_path(t, path);
+        if (r && !t->group && peers(parent)) t->group = r[0].base + t->order;
+        link_before(ns, t, NULL); t->moving = false;
+    }
+    top->above = parent;
+    while (copies) {
+        struct mount *c = copies, *covered = NULL, *top_copy = c; copies = c->next;
+        for (struct mount* m = c->above->next; m && !covered; m = m->next) if (m->above == c->above && !m->detached && m->path_length == c->path_length && !strcmp(m->path, c->path)) covered = m;
+        for (struct mount *t = c, *next; t; t = next) {   /* what stands there already stays on top (Linux: beneath) */
+            next = t->work; if (t != c && t->above == top_copy && !strcmp(t->path, c->path)) top_copy = t;
+            link_before(t->home, t, covered);
+        }
+        if (covered) covered->above = top_copy;
+    }
+    if (r) kfree(r, capacity * sizeof(*r));
     return 0;
 }
-static void reap_detached(void) {
-    free_retired();
-    for (struct mount* m = mounts; m;) {
-        struct mount* next = m->next;
-        if (m->detached && !m->going && !kernel_mount_busy(m->id)) {
-            bool children = false;
-            for (struct mount* c = mounts; c; c = c->next) if (c != m && c->parent == m->id && !c->detached) children = true;
-            if (!children) { unmount_one(m, false); next = mounts; }   /* it may have waited: the list may be another one */
+/* The copies on the peers and slaves of its parents that leave with a tree being unmounted (umount(2) propagates as
+ * mount(2) does): the same filesystem at the same place, with nothing else mounted below it. They are marked; a locked one
+ * only goes along with its parent. Returns their number. */
+static int mark_copies(struct mount* top) {
+    struct mount* last = top; int marked = 0; while (last->work) last = last->work;
+    for (struct mount* t = last; t; t = t->twin) {   /* children first */
+        struct mount* parent = t->above; char inner[2 * FAT32_PATH_MAX], path[FAT32_PATH_MAX]; unsigned groups, capacity;
+        if (!parent || !parent->group || !entry_path(parent, t->path, inner)) continue;
+        struct reach* r = reach_from(parent, 0, &groups, &capacity); if (!r) return -12;
+        FOR_ALL_NODES(m) {
+            if (m == parent || m->moving || m->detached || reached(r, groups, m) < 0 || !same_view(m, parent) || !place_in(m, inner, path)) continue;
+            struct mount* c = m->next; unsigned length = strlen(path);
+            while (c && (c->above != m || c->detached || c->marked || c->path_length != length || strcmp(c->path, path))) c = c->next;
+            if (!c || c->moving || !same_view(c, t) || strcmp(c->subdir, t->subdir)) continue;
+            bool kept = false;
+            for (struct mount* k = c->next; k; k = k->next) if (k->above == c && !k->detached && !k->marked && !k->moving && k->path_length != length) kept = true;
+            if (!kept) { c->marked = true; marked++; }
         }
-        m = next;
+        kfree(r, capacity * sizeof(*r));
     }
+    if (marked) FOR_ALL_MOUNTS(m) if (m->marked && m->locked && !m->above->marked) { m->marked = false; marked--; }
+    return marked;
+}
+static void copies_leave(bool leaving_too) {   /* the marked copies leave (or stay, when the unmount is refused) */
+    if (leaving_too) FOR_ALL_MOUNTS(m) if (!m->marked && !m->detached) while (m->above->marked) m->above = m->above->above;   /* what stood on top of one */
+    FOR_ALL_MOUNTS(m) if (m->marked) { m->marked = false; if (leaving_too) leave(m); }
 }
 static bool user_may_mount_block(struct block_partition* part, const char* target, uint64_t flags, char* parent) {
     /* desk3b: no more - the desktop user mounts removable media through the root disk service nexus-diskd (polkit
@@ -843,13 +1042,58 @@ static bool user_may_mount_block(struct block_partition* part, const char* targe
     if ((flags & (MS_NOSUID | MS_NODEV)) != (MS_NOSUID | MS_NODEV)) return false;
     return user_media_target(target, parent);
 }
+/* ---- privileges (Linux: CAP_SYS_ADMIN in the user namespace that owns the mount namespace; FS_USERNS_MOUNT types
+ * only for a non-initial owner, nodev forced on their new superblocks) ---- */
+static bool ns_admin(void) { return credentials_capable(credentials_current(), mntns_now()->owner, CAP_SYS_ADMIN); }
+static bool in_user_namespace_mount(void) { return mntns_now()->owner != NULL && !capable(CAP_SYS_ADMIN); }
+static bool stat_path(const char* path, struct linux_stat* st) { return kernel_resolved_stat(path, NULL, true, st) == 0; }
+/* The kernel views a virtual mount shows, by type */
+static const char* virtual_root(const char* type) {
+    if (!strcmp(type, "proc")) return "/proc";
+    if (!strcmp(type, "sysfs")) return "/sys";
+    if (!strcmp(type, "devpts")) return "/dev/pts";
+    if (!strcmp(type, "devtmpfs")) return "/dev";
+    return NULL;
+}
+static const struct mount_ops virtual_ops = {.name = "virtual", .flags = MOUNT_VIRTUAL | MOUNT_USERNS};
+int cgroup_ns_root_path(char* out, unsigned capacity);   /* cgroup.c: the caller's cgroup namespace root below /sys/fs/cgroup */
+static int virtual_options(const char* type, char* data) {   /* accepted options of the virtual types (Linux names) */
+    char* cursor = data; char key[32], value[64];
+    while (mount_option(&cursor, key, sizeof(key), value, sizeof(value))) {
+        if (!strcmp(type, "proc") && (!strcmp(key, "hidepid") || !strcmp(key, "gid") || !strcmp(key, "subset"))) continue;
+        if (!strcmp(type, "devpts") && (!strcmp(key, "newinstance") || !strcmp(key, "ptmxmode") || !strcmp(key, "mode") || !strcmp(key, "gid") || !strcmp(key, "uid") || !strcmp(key, "max"))) continue;
+        if (!strcmp(type, "cgroup2") && (!strcmp(key, "nsdelegate") || !strcmp(key, "memory_recursiveprot") || !strcmp(key, "favordynmods") || !strcmp(key, "memory_localevents") || !strcmp(key, "pids_localevents"))) continue;
+        if (!strcmp(type, "devtmpfs") && (!strcmp(key, "mode") || !strcmp(key, "size") || !strcmp(key, "nr_inodes"))) continue;
+        return -22;
+    }
+    return 0;
+}
+static int mount_virtual(const char* source, const char* target, const char* type, uint64_t flags, char* data) {
+    const char* root = virtual_root(type); char view[FAT32_PATH_MAX];
+    if (!strcmp(type, "cgroup2")) {
+        strcpy(view, "/sys/fs/cgroup"); char tail[1024]; int n = cgroup_ns_root_path(tail, sizeof(tail));
+        if (n < 0) return n;
+        if (strcmp(tail, "/")) { if (strlen(view) + strlen(tail) >= sizeof(view)) return -36; strcat(view, tail); }
+    } else strcpy(view, root);
+    int e = virtual_options(type, data); if (e) return e;
+    struct mount* m = new_entry(); if (!m) return -12;
+    m->ops = &virtual_ops; m->virtual_mount = true; strcpy(m->subdir, view);
+    m->flags = flags & ~(MS_REMOUNT | MS_BIND | MS_MOVE | MS_REC | MS_SILENT | MS_PROPAGATION | MS_KERNMOUNT);
+    if (in_user_namespace_mount() && strcmp(type, "devpts")) m->flags |= MS_NODEV;
+    strncpy(m->type, type, sizeof(m->type) - 1); strncpy(m->source, source && source[0] ? source : type, sizeof(m->source) - 1);
+    strncpy(m->options, data, sizeof(m->options) - 1);
+    m->dev_number = !strcmp(type, "proc") ? 7 : !strcmp(type, "sysfs") ? 12 : !strcmp(type, "devpts") ? 11 : !strcmp(type, "cgroup2") ? CGROUP_DEV : 9;
+    struct pid_namespace* space = task_pid_namespace();   /* proc shows the mounter's pid namespace */
+    if (!strcmp(type, "proc") && space && space != pid_namespace_root()) { m->pid_view = space; pid_namespace_retain(space); }
+    set_path(m, target);
+    if ((e = graft(m, target))) entry_free(m);
+    return e;
+}
 static int mount_new(const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel) {
-    const struct mount_ops* ops = type_named(type);
-    if (!ops || !ops->mount) return -19;              /* ENODEV: unknown filesystem type */
-    /* Private views take directory binds, and FUSE mounts: Android's vold mounts /mnt/user/N/emulated in the
-     * container's view (MediaProvider serves it). The mount belongs to that view; copies made by unshare bind it (and
-     * go dead with it), and it is reaped with the view (mount_space_release, reap_detached). Other drivers: EOPNOTSUPP. */
-    if (filesystem_mount_space() && !(ops->flags & MOUNT_FUSE)) return -95;
+    char empty[1] = ""; if (!data) data = empty;
+    bool is_virtual = virtual_root(type) || !strcmp(type, "cgroup2");
+    const struct mount_ops* ops = is_virtual ? &virtual_ops : !strcmp(type, "mqueue") ? &tmpfs_mount_ops : type_named(type);
+    if (!ops || (!is_virtual && !ops->mount)) return -19;   /* ENODEV: unknown filesystem type */
     struct block_partition* part = NULL;
     if (ops->flags & MOUNT_NEEDS_BLOCK) {
         if (!source || !source[0]) return -15;        /* ENOTBLK */
@@ -881,105 +1125,149 @@ static int mount_new(const char* source, const char* target, const char* type, u
                 int e = ensure_directory(target); if (e) return e;
                 created = true;
             }
+        } else if (ns_admin() && (ops->flags & MOUNT_USERNS)) {
+            /* root of the user namespace that owns this mount namespace: proc, sysfs, cgroup2, devpts, tmpfs, mqueue,
+             * overlay; their new superblocks are nodev (Linux SB_I_NODEV for user-namespace mounts). proc needs
+             * CAP_SYS_ADMIN over the owner of the caller's pid namespace, sysfs over its network namespace's. */
+            struct user_namespace* nsobj_owner(unsigned type, unsigned slot);
+            if (!strcmp(type, "proc") && !credentials_capable(credentials_current(), task_pid_namespace()->owner, CAP_SYS_ADMIN)) return -1;
+            if (!strcmp(type, "sysfs")) { uint32_t* slot = task_nsobj_slot(NSOBJ_NET); if (!credentials_capable(credentials_current(), slot ? nsobj_owner(NSOBJ_NET, *slot) : NULL, CAP_SYS_ADMIN)) return -1; }
+            if (!is_virtual) flags |= MS_NODEV;
         } else if (!(ops->flags & MOUNT_FUSE)) return -1;   /* EPERM */
     }
-    fat32_file_t point;
-    if (!mnt_lookup(target, &point)) return -2;
-    if (!point.is_dir) return -20;
-    if (part && (part->holders || part->dev->removed)) return part->holders ? -16 : -6;   /* the lookups above may have waited */
-    struct mount* m = (void*)arena_alloc(sizeof(*m));
-    if (!m) return -12;
-    memset(m, 0, sizeof(*m));
-    m->ops = ops; m->part = part; m->flags = flags & ~(MS_REMOUNT | MS_BIND | MS_MOVE | MS_REC | MS_SILENT | MS_PROPAGATION | MS_KERNMOUNT);
-    m->owner = kernel || capable(CAP_SYS_ADMIN) ? ~0U : mount_current_uid();
-    m->created_dir = created;
-    strncpy(m->type, type, sizeof(m->type) - 1); strncpy(m->source, source ? source : "none", sizeof(m->source) - 1);
-    m->dev_number = part ? storage_linux_dev(part->major, part->minor) : new_anonymous_dev();
-    strcpy(m->path, target);   /* drivers may log it */
-    m->id = next_id;           /* MOUNT_INO during the driver's mount (attach assigns the same) */
-    if (part) { part->holders++; block_get(part->dev); }
-    char options[256]; strncpy(options, data ? data : "", sizeof(options) - 1); options[sizeof(options) - 1] = 0;
-    int error = ops->mount(m, options);
+    struct linux_stat st;
+    if (!stat_path(target, &st)) return -2;
+    if ((st.mode & S_IFMT) != S_IFDIR) return -20;
+    if (is_virtual) return mount_virtual(source, target, type, flags, data);
+    struct mount* m = new_entry(); char* options = kalloc(4096);   /* overlay layer lists run long (Linux: a page) */
+    int error = !m || !options ? -12 : part && part->dev->removed ? -6 : part && part->holders ? -16 : 0;   /* (creating the directory slept) */
+    if (!error) {
+        m->ops = ops; m->flags = flags & ~(MS_REMOUNT | MS_BIND | MS_MOVE | MS_REC | MS_SILENT | MS_PROPAGATION | MS_KERNMOUNT);
+        if (!kernel && !capable(CAP_SYS_ADMIN) && !ns_admin()) m->owner = mount_current_uid();
+        m->sb_users = 1;
+        strncpy(m->type, type, sizeof(m->type) - 1); strncpy(m->source, source && source[0] ? source : "none", sizeof(m->source) - 1);
+        m->dev_number = part ? storage_linux_dev(part->major, part->minor) : new_anonymous_dev();
+        set_path(m, target);   /* drivers may log it */
+        if (part) { part->holders++; block_get(part->dev); m->part = part; }
+        strncpy(options, data, 4095); options[4095] = 0;
+        error = ops->mount(m, options);
+        if (!error && (error = graft(m, target))) ops->unmount(m, true);
+        if (!error) m->created_dir = created;
+    }
+    if (options) kfree(options, 4096);
     if (error) {
-        if (part) { part->holders--; block_put(part->dev); }
-        arena_free((uint64_t)m, sizeof(*m));
+        if (m) entry_free(m);   /* (and lets go of the device) */
         if (created) { fat32_file_t gone; if (!mnt_detach_path(target, &gone) && gone.detached) mnt_dispose_file(&gone); }
         return error;
     }
-    if ((error = attach(m, target))) { ops->unmount(m, true); free_mount(m); return error; }
     vga_print("[64] MOUNT "); vga_print(m->source); vga_print(" on "); vga_print(m->path); vga_print(" type "); vga_print(m->type);
     vga_print(readonly(m) ? " (ro)\n" : " (rw)\n");
     return 0;
 }
-static int mount_bind(const char* source, const char* target, uint64_t flags) {
-    if (!capable(CAP_SYS_ADMIN)) return -1;
-    fat32_file_t s, t;
-    if (!mnt_lookup(source, &s)) return -2;
-    if (!mnt_lookup(target, &t)) return -2;
-    if (s.is_dir != t.is_dir) return -20;
-    if (!s.is_dir) return -22;   /* file bind mounts are not supported: directories only */
-    struct target st; bool inside = translate(source, &st);
-    struct mount* m = (void*)arena_alloc(sizeof(*m)); if (!m) return -12;
-    memset(m, 0, sizeof(*m));
-    m->flags = flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC);
-    m->owner = ~0U;
-    if (inside) { m->bound = st.fs; strcpy(m->subdir, st.rest); m->ops = st.fs ? st.fs->ops : NULL; m->dev_number = st.fs ? st.fs->dev_number : 1; }
-    else { m->bound = NULL; m->ops = NULL; strcpy(m->subdir, source[0] == '/' ? source + 1 : source); m->dev_number = 1; }
-    strcpy(m->type, inside && st.fs ? st.fs->type : disk_posix() ? "ext4" : "vfat");
-    strncpy(m->source, source, sizeof(m->source) - 1); m->bind = true;
-    int error = attach(m, target);
-    if (error) { arena_free((uint64_t)m, sizeof(*m)); return error; }
-    /* MS_REC: the mounts below the source come along, copied as unshare copies them (zygote binds /mnt/pass_through/N
-     * onto MediaProvider's /storage recursively: vold's bind of /data/media is below it, else FUSE lookups ENOENT) */
-    size_t n = strlen(source);
-    for (struct mount* c = mounts; (flags & MS_REC) && c != m; c = c->next) {
-        char path[FAT32_PATH_MAX];
-        if (!in_view(c) || c->detached || strncmp(c->path, source, n) || c->path[n] != '/' || strlen(target) + strlen(c->path + n) >= sizeof(path)) continue;
-        strcpy(path, target); strcat(path, c->path + n);
-        struct mount* k = (void*)arena_alloc(sizeof(*k)); if (!k) break;
-        *k = *c; k->part = NULL; k->created_dir = false;
-        if (c->ops && !c->bound) { k->bound = c; k->subdir[0] = 0; k->sb = NULL; }
-        if (attach(k, path)) { arena_free((uint64_t)k, sizeof(*k)); break; }
+static bool kernel_view(const char* path) {   /* a path the kernel serves itself (proc, sys, cgroupfs, device nodes) */
+    return proc_path(path) || device_lookup(path) >= 0 || cgroupfs_path(path) || !strcmp(path, "/dev");
+}
+static bool locked_below(const struct mount* from, const char* path) {   /* a locked entry hides something below path (Linux has_locked_children) */
+    unsigned n = strlen(path);
+    for (const struct mount* c = from->next; c; c = c->next)
+        if (c->above == from && c->locked && !c->detached && c->path_length > n && !strncmp(c->path, path, n) && (n == 1 || c->path[n] == '/')) return true;
+    return false;
+}
+/* The entry of a bind of `source`, which `from` covers: the same view when it is from's mount point, else the directory
+ * or file below it. It stays in from's peer group, so later mounts below the source appear in the bind too. */
+static struct mount* bind_entry(const char* source, struct mount* from, uint64_t flags, bool directory, int* error) {
+    struct mount* m; bool host = from == &from->home->root;
+    if (!host && from->path_length == strlen(source)) m = clone_entry(from);
+    else {
+        char inner[FAT32_PATH_MAX]; if (!entry_path(from, source, inner)) { *error = -36; return NULL; }
+        if ((m = new_entry())) {
+            bool view = from->virtual_mount || (host && kernel_view(source));
+            if (view) {
+                if (host) strcpy(inner, source);
+                m->ops = &virtual_ops; m->virtual_mount = true;
+                strcpy(m->type, !strncmp(inner, "/proc", 5) ? "proc" : cgroupfs_path(inner) ? "cgroup2" : !strncmp(inner, "/sys", 4) ? "sysfs" : "devtmpfs");
+                m->dev_number = !strncmp(inner, "/proc", 5) ? 7 : cgroupfs_path(inner) ? CGROUP_DEV : !strncmp(inner, "/sys", 4) ? 12 : 9;
+                m->flags = from->flags;
+                if ((m->pid_view = from->pid_view)) pid_namespace_retain(m->pid_view);
+            } else {
+                struct mount* fs = from->ops ? mount_superblock(from) : NULL;
+                if (fs) { m->bound = fs; m->ops = fs->ops; m->dev_number = fs->dev_number; fs->sb_users++; strcpy(m->type, fs->type); strcpy(m->options, fs->options); }
+                else { m->dev_number = 1; strcpy(m->type, disk_posix() ? "ext4" : "vfat"); }
+                m->flags = from->flags & COPIED_FLAGS;
+            }
+            strcpy(m->subdir, inner); m->lock_flags = from->lock_flags;
+            strncpy(m->source, host ? source : from->source, sizeof(m->source) - 1);
+            if (!view || !host) { m->group = peers(from) ? from->group : 0; m->master = from->master; }
+        }
     }
-    return 0;
+    if (!m) { *error = -12; return NULL; }
+    m->locked = false; m->flags |= flags & LOCKABLE; m->file_bind = !directory; m->owner = ~0U;
+    set_path(m, source); return m;
+}
+static int mount_bind(const char* source, const char* target, uint64_t flags) {
+    if (!ns_admin()) return -1;
+    struct linux_stat ss, ts;
+    if (!stat_path(source, &ss) || !stat_path(target, &ts)) return -2;
+    bool directory = (ss.mode & S_IFMT) == S_IFDIR;
+    if (directory != ((ts.mode & S_IFMT) == S_IFDIR)) return -20;
+    if (!directory && task_net_shadow()) return -22;   /* Android's container: its init would switch on the PC mode with pc.xml */
+    struct mount* from = find_in(mntns_now(), source);
+    if (from->unbindable) return -22;
+    if (!(flags & MS_REC) && locked_below(from, source)) return -22;           /* would reveal what locked mounts cover */
+    int error = 0; struct mount *top = bind_entry(source, from, flags, directory, &error), *last = top; if (!top) return error;
+    unsigned n = strlen(source);
+    if ((flags & MS_REC) && directory) {   /* the mounts below the source come along */
+        for (struct mount* c = from->next; c && !error; c = c->next) {
+            struct mount* onto = c->above == from ? top : c->above->moving ? c->above->twin : NULL;
+            if (!onto || c->detached || c->unbindable || (c->above == from && (c->path_length <= n || strncmp(c->path, source, n) || (n > 1 && c->path[n] != '/')))) continue;
+            struct mount* copy = clone_entry(c); if (!copy) { error = -12; break; }
+            copy->above = onto; c->twin = copy; c->moving = true; last->work = copy; last = copy;
+        }
+        for (struct mount* c = from->next; c; c = c->next) c->moving = false;
+    }
+    if (!error) error = graft(top, target);
+    if (error) while (top) { struct mount* next = top->work; entry_drop(top); top = next; }
+    return error;
 }
 static int mount_move(const char* source, const char* target) {
-    if (!capable(CAP_SYS_ADMIN)) return -1;
-    struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, source)) m = c;
+    if (!ns_admin()) return -1;
+    struct linux_stat st; if (!stat_path(target, &st)) return -2;
+    struct mount* m = entry_at(source);
     if (!m) return -22;
-    fat32_file_t t; if (!mnt_lookup(target, &t)) return -2;
-    if (!t.is_dir) return -20;
-    if (prefix_of(m, target)) return -40;          /* into itself */
-    unsigned old_length = m->path_length;
-    for (struct mount* c = mounts; c; c = c->next)  /* children move along */
-        if (in_view(c) && c != m && !c->detached && !strncmp(c->path, m->path, old_length) && c->path[old_length] == '/') {
-            char tail[FAT32_PATH_MAX]; strcpy(tail, c->path + old_length);
-            if (strlen(target) + strlen(tail) >= FAT32_PATH_MAX) return -36;
-            strcpy(c->path, target); strcat(c->path, tail); c->path_length = strlen(c->path);
-        }
-    strcpy(m->path, target); m->path_length = strlen(target); basename_of(target, m->root_name);
-    return 0;
+    if (m->locked || peers(m->above)) return -22;      /* Linux: not out of a shared mount either */
+    if (((st.mode & S_IFMT) == S_IFDIR) == m->file_bind) return -20;
+    struct mount* onto = find_in(mntns_now(), target);
+    if (below(onto, m)) return -40;                    /* into itself */
+    tree_of(m); int error = 0;
+    if (peers(onto)) for (struct mount* t = m; t; t = t->work) if (t->unbindable) error = -22;
+    if (!error) error = graft(m, target);
+    tree_done(m); return error;
 }
 static int remount(const char* target, uint64_t flags, char* data) {
-    if (!capable(CAP_SYS_ADMIN)) return -1;
-    if (filesystem_mount_space() && !strcmp(target, "/")) return -95;
-    if (!strcmp(target, "/") && !mount_find("/", NULL)) {    /* the root filesystem: read-only switch only through the driver */
+    if (!ns_admin()) return -1;
+    struct mount* m = entry_at(target);
+    if (!m && !strcmp(target, "/")) {    /* the root filesystem: read-only switch only through the driver */
+        if (!capable(CAP_SYS_ADMIN)) return -1;
         if ((flags & MS_RDONLY) == (disk_is_readonly() ? MS_RDONLY : 0)) return 0;
         return flags & MS_RDONLY ? (mnt_sync() ? -5 : 0) : -30;
     }
-    struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, target)) m = c;
     if (!m) return -22;
     uint64_t keep = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_DIRSYNC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME | MS_LAZYTIME;
-    bool to_ro = (flags & MS_RDONLY) && !(m->flags & MS_RDONLY), to_rw = !(flags & MS_RDONLY) && (m->flags & MS_RDONLY);
-    if (to_rw && m->part && m->part->dev->read_only) return -13;
-    if (m->going) return -16;
-    if (to_ro && m->ops && (m->ops->flags & MOUNT_FUSE)) {
-        m->going = true; memory_file_sync_daemons(m->bound ? m->bound->id : m->id, 0, true); m->going = false;
+    if (m->lock_flags & ~flags & LOCKABLE) return -1;   /* a locked mount keeps ro/nosuid/nodev/noexec (Linux MNT_LOCK_*) */
+    if (in_user_namespace_mount() && (m->flags & MS_NODEV) && !(flags & MS_NODEV) && !m->virtual_mount) return -1;
+    if (flags & MS_BIND) { m->flags = (m->flags & ~keep) | (flags & keep); return 0; }   /* per-mount flags only */
+    struct mount* sb = m->virtual_mount || !m->ops ? NULL : mount_superblock(m); int error = 0;
+    bool was_ro = (sb ? sb : m)->flags & MS_RDONLY, to_ro = (flags & MS_RDONLY) && !was_ro, to_rw = !(flags & MS_RDONLY) && was_ro;
+    if (sb && sb != m && in_user_namespace_mount()) return -1;   /* mounted by someone else: not its filesystem to change */
+    if (sb) {
+        if (to_rw && sb->part && sb->part->dev->read_only) return -13;
+        sb->pins++;   /* writing back and the driver sleep */
+        if (to_ro) { write_out(sb); if (sync_mount(sb) < 0) error = -5; }
+        if (!error && sb->ops->remount && (to_ro || to_rw || (data && data[0]))) error = sb->ops->remount(sb, flags, data);
+        if (!error && sb != m) sb->flags = (sb->flags & ~MS_RDONLY) | (flags & MS_RDONLY);   /* ro/rw is the filesystem's */
+        unpin(sb); if (error) return error;
+        if (!(m = entry_at(target))) return 0;
     }
-    if (to_ro) { memory_file_writeback(true, 0, ~0ULL); if (sync_mount(m) < 0) return -5; }
-    if ((to_ro || to_rw) && m->ops && !m->bound && m->ops->remount) { int e = m->ops->remount(m, flags, data); if (e) return e; }
     m->flags = (m->flags & ~keep) | (flags & keep);
     return 0;
 }
@@ -990,33 +1278,139 @@ static int resolve_target(uint64_t address, char* path, bool follow) {
     return kernel_path_at((uint64_t)-100, path, follow, &bound);
 }
 static int do_umount(const char* path, unsigned flags) {
-    reap_detached();
     if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -22;
     if ((flags & MNT_EXPIRE) && (flags & (MNT_FORCE | MNT_DETACH))) return -22;
-    struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) m = c;
-    if (!m) return -22;                                    /* not a mount point */
-    if (!capable(CAP_SYS_ADMIN) && (m->owner == ~0U || m->owner != mount_current_uid())) return -1;
-    if (m->going) return -16;
-    if (flags & MNT_EXPIRE) return -11;
-    bool children = false;
-    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && c != m && !c->detached && prefix_of(m, c->path) && c->path_length > m->path_length) children = true;
-    if (flags & MNT_DETACH) {
-        for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && c != m && prefix_of(m, c->path) && c->path_length > m->path_length) c->detached = true;
-        m->detached = true;
-        if ((flags & MNT_FORCE) && m->ops && (m->ops->flags & MOUNT_FUSE) && m->ops->unmount) m->dead = true;
+    bool lazy = flags & MNT_DETACH, force = flags & MNT_FORCE;
+    for (bool written = false;;) {   /* again after anything that slept */
+        reap_detached();
+        struct mnt_namespace* ns = mntns_now(); struct mount* m = entry_at(path);
+        if (!m && ns->pivoted && !strcmp(path, ns->pivoted_from)) m = ns->pivoted;   /* runc/crun: fchdir(old root fd), umount2(".") */
+        if (!m || m->detached) return -22;                     /* not a mount point */
+        if (!ns_admin() && (m->owner == ~0U || m->owner != mount_current_uid())) return -1;
+        if (m->locked) return -22;                             /* MNT_LOCKED: only with the mount above it */
+        if (flags & MNT_EXPIRE) return -11;
+        struct mount* sb = m->virtual_mount || !m->ops ? NULL : mount_superblock(m);
+        if (force && !capable(CAP_SYS_ADMIN) && (!sb || sb->owner != mount_current_uid())) return -1;
+        if (!lazy && tree_of(m) > 1) { tree_done(m); return -16; }
+        tree_done(m);
+        if (force && sb && (sb->ops->flags & MOUNT_FUSE)) { sb->dead = true; fuse_abort(sb); }   /* whoever waits for the daemon gets ENOTCONN */
+        if (!lazy && sb && sb->syncers && may_wait()) { kernel_io_sleep(&thaw_channel, native_clock_ns() + 1000000ULL); continue; }
+        /* The data goes out first. A filesystem of the initial namespace (a USB drive about to be pulled) is written even
+         * when copies of it live on in containers; elsewhere only the last user of a filesystem writes. */
+        if (!lazy && !written && sb && has_backing(sb) && !sb->dead && (sb->sb_users <= 1 || ns == &init_mntns)) {
+            sb->pins++; write_out(sb);
+            int error = sync_mount(sb); unpin(sb);
+            if (error < 0 && !force) return -5;
+            written = true; continue;
+        }
+        tree_of(m); int copies = mark_copies(m);
+        if (copies < 0) { tree_done(m); return copies; }
+        if (!lazy && sb && !(force && sb->dead) && sb_busy(sb)) {   /* EBUSY: open files on what only this entry and its copies keep */
+            unsigned users = 1; if (copies) FOR_ALL_MOUNTS(c) if (c->marked && c->ops && !c->virtual_mount && mount_superblock(c) == sb) users++;
+            if (users >= sb->sb_users) { tree_done(m); copies_leave(false); return -16; }
+        }
+        for (struct mount *t = m, *next; t; t = next) { next = t->work; t->moving = false; leave(t); }
+        if (copies) copies_leave(true);
         reap_detached();
         return 0;
     }
-    if (children) return -16;
-    if ((flags & MNT_FORCE) && m->ops && (m->ops->flags & MOUNT_FUSE)) m->dead = true;   /* abort the connection */
-    m->going = true;                                       /* nobody else unmounts it while this waits */
-    if (!m->dead && !m->bound && m->ops && (m->ops->flags & MOUNT_FUSE)) memory_file_sync_daemons(m->id, 0, true);
-    memory_file_writeback(true, 0, ~0ULL);
-    if (kernel_mount_busy(m->id)) { m->going = false; if (m->dead && (flags & MNT_FORCE)) { m->detached = true; return 0; } return -16; }
-    if (!m->dead && sync_mount(m) < 0 && !(flags & MNT_FORCE)) { m->going = false; return -5; }
-    if (kernel_mount_busy(m->id) && !(flags & MNT_FORCE)) { m->going = false; return -16; }   /* opened while it waited */
-    return unmount_one(m, (flags & MNT_FORCE) != 0);
+}
+/* pivot_root(new_root, put_old) in the caller's mount namespace (Linux rules): new_root a mount point other than the
+ * current root, put_old at or below it; everything else of the current root's tree (and the root filesystem itself) moves
+ * below put_old, the roots and working directories of the namespace's tasks that were the old root become new_root.
+ * put_old == new_root stacks the old root on top of new_root ("pivot_root . ." then umount2(".", MNT_DETACH)). Paths
+ * keep their names in the namespace: new_root stays where it is, and what is not below it is out of reach. */
+bool filesystem_pivot(struct filesystem_state* state, const char* old_root, struct open_file* new_root);
+struct open_file* kernel_directory_open(const char* path, int* error);
+void kernel_directory_close(struct open_file* f);
+static bool shared(const struct mount* m) { return peers(m) || (m == &m->home->root && (m->group || m->home->host_copy)); }   /* as mountinfo says */
+static int pivot_root(const char* new_root, const char* put_old) {
+    if (!ns_admin()) return -1;
+    struct mnt_namespace* ns = mntns_now(); char old_root[FAT32_PATH_MAX]; strcpy(old_root, filesystem_path(filesystem_current(), true));
+    struct linux_stat a, b;
+    if (!stat_path(new_root, &a) || !stat_path(put_old, &b)) return -2;
+    if ((a.mode & S_IFMT) != S_IFDIR || (b.mode & S_IFMT) != S_IFDIR) return -20;
+    int error; struct open_file* directory = kernel_directory_open(new_root, &error); if (!directory) return error;
+    /* (from here nothing sleeps) */
+    bool whole = !strcmp(old_root, "/") && !entry_at("/");
+    struct mount *top = entry_at(new_root), *old = whole ? &ns->root : entry_at(old_root), *onto = find_in(ns, put_old), *view = NULL;
+    error = -22;
+    if (!top || !old || top == old || top->locked) goto out;            /* both must be mount points, and different ones */
+    if (!below(onto, top) || !below(top, old)) goto out;                /* put_old at or below new_root, new_root below the root */
+    if (shared(onto) || shared(top->above) || (old->above && shared(old->above))) goto out;
+    unsigned cut = whole ? 0 : old->path_length == 1 ? 0 : old->path_length; char path[FAT32_PATH_MAX];
+    tree_of(top); struct mount *first = NULL, *last = NULL;             /* the entries that move: the old tree without the new root's */
+    for (struct mount* c = whole ? ns->root.next : old; c; c = c->next) {
+        if (c->detached || c->moving || !below(c, old)) continue;
+        if (!join(path, put_old, c == old ? "" : c->path + cut)) { tree_done(top); error = -36; goto out; }
+        c->twin = NULL; if (last) last->twin = c; else first = c;
+        last = c;
+    }
+    tree_done(top);
+    if (whole) {   /* the root filesystem itself becomes visible at put_old */
+        if (!(view = new_entry())) { error = -12; goto out; }
+        view->dev_number = 1; strcpy(view->type, disk_posix() ? "ext4" : "vfat"); root_source(view->source);
+        view->group = ns->root.group; view->master = ns->root.master; view->unbindable = ns->root.unbindable;
+        ns->root.group = ns->root.master = 0; ns->root.unbindable = false; ns->host_copy = false;
+        set_path(view, put_old); view->above = onto; link_before(ns, view, NULL);
+    }
+    struct mount* outside = whole ? &ns->root : old->above; bool locked = !whole && old->locked;
+    if (!whole) old->locked = false;                                    /* (Linux: the lock goes over to the new root) */
+    for (struct mount *c = first, *next; c; c = next) {                 /* behind the new root's tree, in their order */
+        next = c->twin; if (join(path, put_old, c == old ? "" : c->path + cut)) set_path(c, path);
+        if (whole && c->above == &ns->root) c->above = view;
+        if (c == old) c->above = onto;
+        unlink_entry(c); link_before(ns, c, NULL);
+    }
+    top->above = outside; if (locked) top->locked = true;
+    strcpy(ns->pivoted_from, old_root); ns->pivoted = whole ? view : old;
+    /* every task of this namespace whose root or working directory was the old root */
+    for (uint32_t pid = task_next_id(0, 0); pid; pid = task_next_id(0, pid))
+        for (uint32_t tid = task_next_id(pid, 0); tid; tid = task_next_id(pid, tid)) {
+            struct filesystem_state* fs = task_filesystem(tid);
+            if (fs && filesystem_mntns(fs) == (ns == &init_mntns ? NULL : ns)) filesystem_pivot(fs, old_root, directory);
+        }
+    filesystem_pivot(filesystem_current(), old_root, directory);
+    error = 0;
+out:
+    kernel_directory_close(directory);
+    return error;
+}
+static void set_propagation(struct mount* m, uint64_t kind) {   /* fs/pnode.c change_mnt_propagation */
+    struct mnt_namespace* ns = m->home; if (m == &ns->root) ns->host_copy = false;
+    if (kind == MS_SHARED) {
+        m->unbindable = false;
+        if (m->group == HOST_GROUP) host_shared = true; else if (!m->group) m->group = next_group++;
+        return;
+    }
+    unsigned group = m->group; bool others = false;
+    if (group) { FOR_ALL_NODES(x) if (x != m && x->group == group) others = true; leave_group(m); }
+    if (others) m->master = group;                        /* a slave of its former peers */
+    if (kind != MS_SLAVE) { m->master = 0; m->unbindable = kind == MS_UNBINDABLE; }
+}
+static int propagation(const char* target, uint64_t flags) {
+    if (!ns_admin()) return -1;
+    uint64_t kind = flags & MS_PROPAGATION;
+    if (kind & (kind - 1)) return -22;                    /* exactly one type */
+    if (flags & ~(MS_PROPAGATION | MS_REC | MS_SILENT)) return -22;
+    struct mnt_namespace* ns = mntns_now(); struct mount* m = entry_at(target); unsigned n = 0;
+    if (!m && !strcmp(target, "/")) m = &ns->root;
+    if (!m && !strcmp(target, filesystem_path(filesystem_current(), true))) {
+        /* "/" of a chrooted task whose root is no mount point: the mount its root is in answers for it, with the mounts
+         * below that root (Android's init makes its "/" shared, zygote a slave: their mounts are set up by it) */
+        m = find_in(ns, target); n = strlen(target);
+    }
+    if (!m) {
+        int mount_api_fd_propagation(const char* path, uint64_t kind, bool recursive);   /* mountapi.c: /proc/self/fd/N of a mount object */
+        return mount_api_fd_propagation(target, kind, (flags & MS_REC) != 0);
+    }
+    if (!(flags & MS_REC)) { set_propagation(m, kind); return 0; }
+    tree_of(m);
+    for (struct mount* c = m; c; c = c->work) {
+        c->moving = false;
+        if (c == m || !n || (c->path_length > n && !strncmp(c->path, target, n) && c->path[n] == '/')) set_propagation(c, kind);
+    }
+    return 0;
 }
 int64_t mount_call(struct registers* r) {
     char target[FAT32_PATH_MAX]; int error;
@@ -1024,11 +1418,16 @@ int64_t mount_call(struct registers* r) {
         if ((error = resolve_target(r->rdi, target, !(r->rsi & UMOUNT_NOFOLLOW)))) return error;
         return do_umount(target, (unsigned)r->rsi);
     }
-    if (r->rax == 155) return -22;                          /* pivot_root: the boot hand-over replaces the root (mount_switch_root) */
+    if (r->rax == 155) {                                    /* pivot_root(new_root, put_old) */
+        char put_old[FAT32_PATH_MAX];
+        if ((error = resolve_target(r->rdi, target, true)) || (error = resolve_target(r->rsi, put_old, true))) return error;
+        reap_detached();
+        return pivot_root(target, put_old);
+    }
     /* mount(source, target, fstype, flags, data) */
     uint64_t flags = r->r10;
     if ((flags & 0xFFFF0000ULL) == 0xC0ED0000ULL) flags &= 0xFFFF;   /* MS_MGC_VAL */
-    char source[FAT32_PATH_MAX] = "", type[64] = "", data[512] = "";
+    char source[FAT32_PATH_MAX] = "", type[64] = "", data[4096] = "";
     if (r->rdi && (error = copy_user_string(r->rdi, source, sizeof(source)))) return error;
     if ((error = resolve_target(r->rsi, target, true))) {
         /* udisks-style user mounts: /media/<user>/<name> may not exist yet, mount_new creates it */
@@ -1040,6 +1439,7 @@ int64_t mount_call(struct registers* r) {
     reap_detached();
     if (flags & MS_REMOUNT) return remount(target, flags, data);
     if (flags & MS_BIND) {
+        if (mount_proc_exe_source(source)) return -22;
         char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound = NULL;
         if ((error = kernel_path_at((uint64_t)-100, path, true, &bound))) return error;
         return mount_bind(path, target, flags);
@@ -1049,59 +1449,21 @@ int64_t mount_call(struct registers* r) {
         if ((error = kernel_path_at((uint64_t)-100, path, true, &bound))) return error;
         return mount_move(path, target);
     }
-    if (flags & MS_PROPAGATION) {                           /* --make-rshared/rslave/rprivate: the view's mode (propagate) */
-        if (!capable(CAP_SYS_ADMIN)) return -1;
-        /* the view's mode comes from its root ("/" of the caller): Android's init also makes /storage alone a slave */
-        char root[FAT32_PATH_MAX]; caller_root(root);
-        if ((flags & MS_REC) && !strcmp(root, target))
-            space_mode[filesystem_mount_space()] = flags & MS_SHARED ? 1 : flags & MS_SLAVE ? 2 : 3;
-        fat32_file_t f; return mnt_lookup(target, &f) || !strcmp(target, "/") ? 0 : -2;
-    }
+    if (flags & MS_PROPAGATION) return propagation(target, flags);
     if (!type[0]) return -22;
-    {   /* pseudo filesystems at a container's /proc, /sys, /dev/pts: aliases of the kernel's (kernel.c path_alias_add) */
-        const char* to = !strcmp(type, "proc") ? "/proc" : !strcmp(type, "sysfs") ? "/sys" : !strcmp(type, "devpts") ? "/dev/pts" : NULL;
-        if (to) {
-            if (!capable(CAP_SYS_ADMIN)) return -1;
-            /* A container started again: its earlier mount here is still an alias, which the target's lookup followed
-             * to the kernel's own directory. That alias is mounted again (the directory as named: its parent resolved,
-             * the last name kept), so a proc one shows the new PID namespace -- else the restarted Android saw the
-             * ended one's view (none: the root's numbers) and no /proc/PID of its own processes. */
-            char named[FAT32_PATH_MAX];
-            if (!strcmp(target, to) && !kernel_user_path(r->rsi, named)) {
-                bool path_alias_is(const char* from, const char* to);
-                unsigned cut = strlen(named); while (cut && named[cut - 1] != '/') cut--;
-                char leaf[256] = "";
-                if (strlen(named + cut) < sizeof(leaf)) {
-                    strcpy(leaf, named + cut);
-                    if (!cut) strcpy(named, "."); else named[cut > 1 ? cut - 1 : 1] = 0;
-                }
-                struct open_file* bound = NULL;
-                if (leaf[0] && leaf[0] != '.' && !kernel_path_at((uint64_t)-100, named, true, &bound) && strlen(named) + strlen(leaf) + 2 < sizeof(named)) {
-                    if (strcmp(named, "/")) strcat(named, "/");
-                    strcat(named, leaf);
-                    if (path_alias_is(named, to)) strcpy(target, named);
-                }
-            }
-            fat32_file_t point; if (strcmp(target, to) && (!mnt_lookup(target, &point) || !point.is_dir)) return -20;
-            int path_alias_add(const char* from, const char* to); return path_alias_add(target, to);
-        }
-        /* tmpfs inside a container root: the (launcher-emptied) directory itself stands in for the memory filesystem */
-        bool filesystem_chrooted(void);
-        if (!strcmp(type, "tmpfs") && filesystem_chrooted()) {
-            if (!capable(CAP_SYS_ADMIN)) return -1;
-            fat32_file_t point; return mnt_lookup(target, &point) ? point.is_dir ? 0 : -20 : -2;
-        }
-    }
     return mount_new(source, target, type, flags, data, false);
 }
 /* statfs on a file of a mount: values = type, bsize, blocks, bfree, bavail, files, ffree, fsid0, fsid1, namemax, frsize, flags */
 bool mount_statfs_dev(uint64_t dev, uint64_t values[12]) {
     struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (c->dev_number == dev && !c->bound && c->ops) m = c;
+    FOR_ALL_MOUNTS(c) if (c->dev_number == dev && !c->bound && c->ops && !c->virtual_mount) m = c;
+    for (struct mount* c = orphans; c; c = c->next) if (c->dev_number == dev) m = c;
     if (!m) return false;
-    if (!readonly(m)) memory_file_writeback(false, 0, ~0ULL);   /* allocations happen at write-back (as the FAT root's statfs) */
+    m->pins++;
+    if (!readonly(m) && has_backing(m)) memory_file_writeback(false, 0, ~0ULL);   /* allocations happen at write-back (as the FAT root's statfs) */
     struct mount_statfs s; memset(&s, 0, sizeof(s)); s.block_size = 4096; s.name_max = 255;
     if (!m->dead && m->ops->statfs) m->ops->statfs(m, &s);
+    unpin(m);
     values[0] = s.type; values[1] = s.block_size; values[2] = s.blocks; values[3] = s.free; values[4] = s.available;
     values[5] = s.files; values[6] = s.free_files; values[7] = s.fsid[0] ? s.fsid[0] : (uint32_t)dev; values[8] = s.fsid[1]; values[9] = s.name_max;
     values[10] = s.block_size;
@@ -1113,7 +1475,8 @@ bool mount_statfs_dev(uint64_t dev, uint64_t values[12]) {
 }
 /* Block device left (blockdev.c hot-remove path via mount_device_removed): its mounts return EIO from now on. */
 void mount_device_removed(struct block_device* dev) {
-    for (struct mount* m = mounts; m; m = m->next) if (m->part && m->part->dev == dev) m->dead = true;
+    FOR_ALL_MOUNTS(m) if (m->part && m->part->dev == dev) m->dead = true;
+    for (struct mount* m = orphans; m; m = m->next) if (m->part && m->part->dev == dev) m->dead = true;
 }
 
 /* ---- attribute syscalls on mounted files ----
@@ -1154,12 +1517,54 @@ static bool path_argument_on_mount(uint64_t directory, uint64_t address, bool fo
     if (t.disk) return t.mounted;
     return mount_path(t.path);    /* not existing yet: the parent's filesystem decides (mknod) */
 }
+/* chown/chmod family on cgroupfs files and directories (cgroup.c: delegation by ownership). */
+static bool cgroupfs_target(struct registers* r, char* path) {
+    struct resolved t; uint64_t dirfd = AT_FDCWD, address = 0, flags = 0; bool fd_only = false;
+    switch (r->rax) {
+    case 90: case 92: address = r->rdi; break;
+    case 94: address = r->rdi; flags = AT_NOFOLLOW; break;
+    case 268: dirfd = r->rdi; address = r->rsi; break;
+    case 452: dirfd = r->rdi; address = r->rsi; flags = r->r10; break;
+    case 260: dirfd = r->rdi; address = r->rsi; flags = r->r8; break;
+    case 93: fd_only = true; break;
+    default: return false;
+    }
+    struct open_file* bound = NULL;
+    if (fd_only) bound = kernel_file(r->rdi);
+    else {
+        if (resolve_at(dirfd, address, !(flags & AT_NOFOLLOW), (flags & AT_EMPTY) != 0, &t)) return false;
+        bound = t.bound;
+        if (!bound) { char view[FAT32_PATH_MAX]; strcpy(path, mount_virtual_path(t.path, view)); return cgroupfs_path(path); }
+    }
+    if (!bound || !kernel_file_proc(bound)) return false;
+    char view[FAT32_PATH_MAX]; const char* v = mount_virtual_path(fd_internal_path(bound), view);
+    strncpy(path, v, FAT32_PATH_MAX - 1); path[FAT32_PATH_MAX - 1] = 0;
+    return cgroupfs_path(path);
+}
+static bool cgroupfs_attribute(struct registers* r, int64_t* result) {
+    char path[FAT32_PATH_MAX];
+    if (!cgroupfs_target(r, path)) return false;
+    if (r->rax == 90 || r->rax == 268 || r->rax == 452) {
+        uint64_t mode = r->rax == 90 ? r->rsi : r->rdx;
+        if (r->rax == 452 && (r->r10 & ~(AT_NOFOLLOW | AT_EMPTY))) { *result = -22; return true; }
+        *result = cgroupfs_chmod(path, (uint32_t)mode); return true;
+    }
+    uint64_t uid = r->rax == 260 ? r->rdx : r->rsi, gid = r->rax == 260 ? r->r10 : r->rdx;
+    if (r->rax == 260 && (r->r8 & ~(AT_NOFOLLOW | AT_EMPTY))) { *result = -22; return true; }
+    uint32_t kuid = ~0U, kgid = ~0U;
+    if ((uint32_t)uid != ~0U && !credentials_kernel_from_visible((uint32_t)uid, false, &kuid)) { *result = -22; return true; }
+    if ((uint32_t)gid != ~0U && !credentials_kernel_from_visible((uint32_t)gid, true, &kgid)) { *result = -22; return true; }
+    *result = cgroupfs_chown(path, kuid, kgid); return true;
+}
 bool mount_syscall_targets_mount(struct registers* r) {
+    { char path[FAT32_PATH_MAX]; if (cgroupfs_target(r, path)) return true; }
     if (!mounts) return false;
     switch (r->rax) {
     case 90: case 92: case 132: case 235: case 133: case 76: return path_argument_on_mount(AT_FDCWD, r->rdi, true, false);
     case 94: return path_argument_on_mount(AT_FDCWD, r->rdi, false, false);
-    case 93: case 91: case 285: { struct open_file* f = kernel_file(r->rdi); fat32_file_t* d = f ? kernel_file_disk(f) : NULL; return d && d->mount; }
+    case 93: case 91: case 285: case 190: case 193: case 196: case 199: { struct open_file* f = kernel_file(r->rdi); fat32_file_t* d = f ? kernel_file_disk(f) : NULL; return d && d->mount; }
+    case 188: case 191: case 194: case 197: return path_argument_on_mount(AT_FDCWD, r->rdi, true, false);
+    case 189: case 192: case 195: case 198: return path_argument_on_mount(AT_FDCWD, r->rdi, false, false);
     case 260: return path_argument_on_mount(r->rdi, r->rsi, !(r->r8 & AT_NOFOLLOW), (r->r8 & AT_EMPTY) != 0);
     case 268: case 269: return path_argument_on_mount(r->rdi, r->rsi, true, false);
     case 439: case 452: return path_argument_on_mount(r->rdi, r->rsi, !(r->r10 & AT_NOFOLLOW), (r->r10 & AT_EMPTY) != 0);
@@ -1168,9 +1573,6 @@ bool mount_syscall_targets_mount(struct registers* r) {
     case 265: return path_argument_on_mount(r->rdi, r->rsi, (r->r8 & AT_FOLLOW) != 0, (r->r8 & AT_EMPTY) != 0) || path_argument_on_mount(r->rdx, r->r10, false, false);
     case 259: return path_argument_on_mount(r->rdi, r->rsi, false, false);
     case 261: return path_argument_on_mount(r->rdi, r->rsi, true, !r->rsi);
-    case 188: case 191: case 194: case 197: return path_argument_on_mount(AT_FDCWD, r->rdi, true, false);    /* {set,get,list,remove}xattr */
-    case 189: case 192: case 195: case 198: return path_argument_on_mount(AT_FDCWD, r->rdi, false, false);   /* l*xattr */
-    case 190: case 193: case 196: case 199: { struct open_file* f = kernel_file(r->rdi); fat32_file_t* d = f ? kernel_file_disk(f) : NULL; return d && d->mount; }
     case 280: return path_argument_on_mount(r->rdi, r->rsi, !(r->r10 & AT_NOFOLLOW), !r->rsi || (r->r10 & AT_EMPTY));
     }
     return false;
@@ -1179,10 +1581,10 @@ static int chmod_file(struct resolved* t, uint64_t mode) {
     if (!t->disk) return -2;
     struct mount* m = mount_by_id(t->file.mount); if (!m) return -5;
     if (readonly(m)) return -30;
-    if (mount_current_uid() != t->file.uid && !capable(CAP_FOWNER)) return -1;
+    if (mount_current_uid() != t->file.uid && !capable_on(&t->file, CAP_FOWNER)) return -1;
     if ((t->file.mode & S_IFMT) == S_IFLNK) return -95;
     mode &= 07777;
-    if ((mode & S_ISGID) && (t->file.mode & S_IFMT) != S_IFDIR && !credentials_in_group(credentials_current(), t->file.gid, false) && !capable(CAP_FSETID)) mode &= ~S_ISGID;
+    if ((mode & S_ISGID) && (t->file.mode & S_IFMT) != S_IFDIR && !credentials_in_group(credentials_current(), t->file.gid, false) && !capable_on(&t->file, CAP_FSETID)) mode &= ~S_ISGID;
     struct mount_attr attr = {.valid = EXT4_ATTR_MODE, .mode = (uint32_t)mode};
     int error = setattr_file(&t->file, &attr); if (error) return error;
     file_refresh_views(&t->file); return 0;
@@ -1201,8 +1603,8 @@ static int chown_file(struct resolved* t, uint32_t user_uid, uint32_t user_gid) 
     if (user_gid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_gid, true, &gid)) return -22;
     if (readonly(m)) return -30;
     fat32_file_t* f = &t->file;
-    if (uid != 0xFFFFFFFFu && uid != f->uid && !capable(CAP_CHOWN)) return -1;
-    if (gid != 0xFFFFFFFFu && gid != f->gid && !capable(CAP_CHOWN) && (mount_current_uid() != f->uid || !credentials_in_group(credentials_current(), gid, false))) return -1;
+    if (uid != 0xFFFFFFFFu && uid != f->uid && !capable_on(f, CAP_CHOWN)) return -1;
+    if (gid != 0xFFFFFFFFu && gid != f->gid && !capable_on(f, CAP_CHOWN) && (mount_current_uid() != f->uid || !credentials_in_group(credentials_current(), gid, false))) return -1;
     struct mount_attr attr = {0};
     if (uid != 0xFFFFFFFFu) { attr.valid |= EXT4_ATTR_UID; attr.uid = uid; }
     if (gid != 0xFFFFFFFFu) { attr.valid |= EXT4_ATTR_GID; attr.gid = gid; }
@@ -1229,7 +1631,7 @@ static int utimes_file(struct resolved* t, int64_t atime, int64_t mtime) {
     if (readonly(m)) return -30;
     fat32_file_t* f = &t->file;
     bool explicit = (atime != TIME_NOW && atime != TIME_OMIT) || (mtime != TIME_NOW && mtime != TIME_OMIT);
-    if (mount_current_uid() != f->uid && !capable(CAP_FOWNER)) {
+    if (mount_current_uid() != f->uid && !capable_on(f, CAP_FOWNER)) {
         if (explicit) return -1;
         if (mode_check(m, f, DISK_MAY_WRITE, false)) return -13;
     }
@@ -1284,7 +1686,7 @@ static int link_paths(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64
     if ((error = disk_may_link(&source.file)) || (error = mnt_parent_access(path))) return error;
     struct mount* m = b.fs;
     if (!m->ops->link) return -1;                         /* vfat, exfat: no hard links (EPERM) */
-    if ((error = m->ops->link(m, &source.file, b.rest))) return error;
+    m->pins++; error = m->ops->link(m, &source.file, b.rest); unpin(m); if (error) return error;
     mnt_refresh_file(&source.file); file_refresh_views(&source.file);
     return 0;
 }
@@ -1292,7 +1694,7 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
     uint32_t type = (uint32_t)mode & S_IFMT;
     if (!type) type = S_IFREG;
     if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO && type != S_IFSOCK) return -22;
-    if ((type == S_IFCHR || type == S_IFBLK) && !capable(CAP_MKNOD)) return -1;
+    if ((type == S_IFCHR || type == S_IFBLK) && !(type == S_IFCHR && dev == 0) && (!capable(CAP_MKNOD) || kernel_device_denied(type, (uint32_t)dev, 4))) return -1;   /* whiteouts (0:0) need no capability (Linux 5.8) */
     char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
@@ -1304,6 +1706,7 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
 }
 int64_t fsext_call(struct registers* registers);
 int64_t mnt_vfs_call(struct registers* r) {
+    { int64_t result; if (cgroupfs_attribute(r, &result)) return result; }
     if (!mount_syscall_targets_mount(r)) return vfs_call(r);
     struct resolved t; int error; int64_t times[2];
     switch (r->rax) {
@@ -1357,14 +1760,13 @@ int64_t mnt_vfs_call(struct registers* r) {
         fat32_file_t* disk = kernel_file_disk(f); if (!disk) return -19;
         if ((int64_t)r->rdx < 0 || (int64_t)r->r10 <= 0) return -22;
         if (disk->is_dir) return -21;
-        struct mount* m = mount_by_id(disk->mount); if (!m) return -5;
-        if (readonly(m)) return -30;
-        if (!m->ops->fallocate) return -95;
-        struct memory_file* cache = kernel_file_memory(f);
-        if (cache) { int e = memory_file_sync(cache, 0, ~0ULL); if (e) return e; *disk = cache->disk; }
-        int e = m->ops->fallocate(m, disk, (unsigned)r->rsi, r->rdx, r->r10); disk->mount = m->id;
-        if (e) return e;
-        if (cache) { cache->disk = *disk; if (disk->size > cache->size) { cache->size = disk->size; cache->valid_size = disk->size; } }
+        struct mount* m = enter(disk->mount); if (!m) return -5;
+        struct memory_file* cache = kernel_file_memory(f); int e = readonly(m) ? -30 : !m->ops->fallocate ? -95 : 0;
+        bool own = cache && cache->disk.mount == disk->mount;   /* an overlay file: the cache is its real file's */
+        if (!e && cache && !(e = memory_file_sync(cache, 0, ~0ULL)) && own) *disk = cache->disk;
+        if (!e) { e = m->ops->fallocate(m, disk, (unsigned)r->rsi, r->rdx, r->r10); disk->mount = m->id; }
+        unpin(m); if (e) return e;
+        if (cache) { if (own) cache->disk = *disk; if (disk->size > cache->size) { cache->size = disk->size; cache->valid_size = disk->size; } }
         file_refresh_views(disk); return 0;
     }
     }
@@ -1398,67 +1800,75 @@ static void root_source(char* out) {
     }
     strcpy(out, "/dev/root");
 }
-/* The caller's root ("/" resolved: /android in Android's container); its length, or 0 when it is the real root. */
-static unsigned caller_root(char* root) {
-    struct open_file* bound = NULL; strcpy(root, "/");
-    if (kernel_path_at((uint64_t)-100, root, true, &bound)) strcpy(root, "/");
-    return strcmp(root, "/") ? strlen(root) : 0;
+/* The caller's view (Linux show_mountinfo with seq_path_root): its mount namespace's entries, mount points relative to
+ * its root directory, entries outside that root left out (vold and fs_mgr in Android's chroot match /proc/mounts against
+ * /mnt/user/..., /storage/...). A root that is no mount point is shown as the mount it is in. The kernel's own proc, sys
+ * and dev mounts are entries only in copies of the initial namespace; its own tables list them as text. */
+static unsigned entry_id(const struct mount* m) {   /* initial-namespace superblocks: 20 + st_dev (statx/name_to_handle_at) */
+    if (!m->above) return 21;
+    return m->home == &init_mntns && !m->bound && !m->virtual_mount && m->ops ? (unsigned)(20 + m->dev_number) : 1000 + m->id;
 }
-/* Mount points as the reader sees them (Linux): below its root, relative to it; mounts outside it are not listed
- * (vold and fs_mgr in Android's chroot match /proc/mounts against /mnt/user/..., /storage/...). */
-unsigned mount_proc_text(char* out, unsigned capacity, bool info) {
-    unsigned used = 0; out[0] = 0;
-    char top[FAT32_PATH_MAX]; unsigned skip = caller_root(top);
-    char line[1024], root[64], number[24];
-    root_source(root);
-    const char* root_type = disk_posix() ? "ext4" : "vfat";
-    const char* root_rw = disk_is_readonly() ? "ro" : "rw";
-    if (!info) {
-        strcpy(line, root); strcat(line, " / "); strcat(line, root_type); strcat(line, " "); strcat(line, root_rw);
-        strcat(line, disk_posix() ? ",relatime 0 0\n" : ",relatime,fmask=0077,dmask=0077,codepage=437,iocharset=utf8 0 0\n");
-        used = add(out, used, capacity, line);
-        used = add(out, used, capacity, "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
-                                        "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
-                                        "cgroup /sys/fs/cgroup/devices cgroup rw,nosuid,nodev,noexec,relatime,devices 0 0\n"
-                                        "devtmpfs /dev devtmpfs rw,nosuid 0 0\n"
-                                        "devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=666 0 0\n"
-                                        "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n");
-    } else {
-        strcpy(line, "21 1 0:1 / / "); strcat(line, root_rw); strcat(line, ",relatime shared:1 - "); strcat(line, root_type); strcat(line, " ");
-        strcat(line, root); strcat(line, " "); strcat(line, root_rw); strcat(line, disk_posix() ? "\n" : ",fmask=0077,dmask=0077\n");
-        used = add(out, used, capacity, line);
-        used = add(out, used, capacity, "27 21 0:7 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw\n"
-                                        "32 21 0:12 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw\n"
-                                        "33 32 0:13 / /sys/fs/cgroup/devices rw,nosuid,nodev,noexec,relatime - cgroup cgroup rw,devices\n"
-                                        "29 21 0:9 / /dev rw,nosuid shared:3 - devtmpfs devtmpfs rw\n"
-                                        "31 29 0:11 / /dev/pts rw,nosuid,noexec,relatime shared:4 - devpts devpts rw,gid=5,mode=620,ptmxmode=666\n"
-                                        "30 29 0:10 / /dev/shm rw,nosuid,nodev shared:5 - tmpfs tmpfs rw\n");
+static const char* view_root(const struct mount* m, char* out) {   /* mountinfo field 4: the mount's root inside its filesystem */
+    if (!m->virtual_mount) { strcpy(out, "/"); strcat(out, m->subdir); return out; }
+    const char* base = !strncmp(m->subdir, "/sys/fs/cgroup", 14) ? "/sys/fs/cgroup" : !strncmp(m->subdir, "/proc", 5) ? "/proc" :
+                       !strncmp(m->subdir, "/dev/pts", 8) ? "/dev/pts" : !strncmp(m->subdir, "/sys", 4) ? "/sys" : "/dev";
+    const char* rest = m->subdir + strlen(base);
+    strcpy(out, *rest ? rest : "/"); return out;
+}
+static void append_number(char* line, const char* before, uint64_t value) { char number[24]; number64(value, number); strcat(line, before); strcat(line, number); }
+static unsigned mount_line(char* out, unsigned used, unsigned capacity, const struct mount* m, const char* shown, bool info) {
+    char point[600], source[400], per[160], super[300], rootpath[FAT32_PATH_MAX + 2], sub[600], line[2400];
+    bool root_fs = !m->above;
+    if (root_fs) { char device[80]; root_source(device); escape(device, source, sizeof(source)); } else escape(m->source, source, sizeof(source));
+    const char* type = !root_fs ? m->type : disk_posix() ? "ext4" : "vfat", *rw = disk_is_readonly() ? "ro" : "rw";
+    escape(shown, point, sizeof(point)); per[0] = super[0] = 0;
+    if (root_fs) { strcat(per, rw); strcat(per, ",relatime"); strcat(super, rw); if (!disk_posix()) strcat(super, ",fmask=0077,dmask=0077"); }
+    else { options_text(m, per, sizeof(per), false); options_text(mount_superblock((struct mount*)m), super, sizeof(super), true); }
+    if (!info) {   /* /proc/mounts: per-mount and superblock options in one list */
+        strcpy(line, source); strcat(line, " "); strcat(line, point); strcat(line, " "); strcat(line, type); strcat(line, " "); strcat(line, per);
+        if (root_fs && !disk_posix()) strcat(line, ",fmask=0077,dmask=0077,codepage=437,iocharset=utf8");
+        if (!root_fs) strcat(line, super + 2);
+        strcat(line, " 0 0\n");
+        return add(out, used, capacity, line);
     }
-    for (struct mount* m = mounts; m; m = m->next) {
-        if (!in_view(m) || m->detached || (skip && (strncmp(m->path, top, skip) || (m->path[skip] && m->path[skip] != '/')))) continue;
-        char point[600], source[400], per[160], super[300];
-        escape(m->path[skip] ? m->path + skip : "/", point, sizeof(point)); escape(m->source, source, sizeof(source));
-        options_text(m, per, sizeof(per), false); options_text(m, super, sizeof(super), true);
-        line[0] = 0;
-        if (!info) {
-            strcat(line, source); strcat(line, " "); strcat(line, point); strcat(line, " "); strcat(line, m->type); strcat(line, " ");
-            /* /proc/mounts: per-mount and superblock options in one list */
-            strcat(line, per); if (m->options[0]) { strcat(line, ","); strcat(line, m->options); } strcat(line, " 0 0\n");
-        } else {
-            struct mount* parent = mount_by_id(m->parent);
-            number64(20 + m->dev_number, number); strcat(line, number); strcat(line, " ");
-            number64(parent ? 20 + parent->dev_number : 21, number); strcat(line, number); strcat(line, " ");
-            uint64_t dev = m->dev_number; uint32_t major = (uint32_t)(((dev >> 8) & 0xFFF) | ((dev >> 32) & ~0xFFFULL)), minor = (uint32_t)((dev & 0xFF) | ((dev >> 12) & ~0xFFULL));
-            number64(major, number); strcat(line, number); strcat(line, ":"); number64(minor, number); strcat(line, number);
-            strcat(line, " /"); if (m->subdir[0]) { char sub[600]; escape(m->subdir, sub, sizeof(sub)); strcat(line, sub); }
-            strcat(line, " "); strcat(line, point); strcat(line, " "); strcat(line, per); strcat(line, " - "); strcat(line, m->type);
-            strcat(line, " "); strcat(line, source); strcat(line, " "); strcat(line, super); strcat(line, "\n");
-        }
-        used = add(out, used, capacity, line);
+    uint64_t dev = m->dev_number; line[0] = 0;
+    append_number(line, "", entry_id(m)); append_number(line, " ", root_fs ? 1 : entry_id(m->above));
+    append_number(line, " ", ((dev >> 8) & 0xFFF) | ((dev >> 32) & ~0xFFFULL)); append_number(line, ":", (dev & 0xFF) | ((dev >> 12) & 0xFFFFFF00ULL));
+    escape(view_root(m, rootpath), sub, sizeof(sub)); strcat(line, " "); strcat(line, sub);
+    strcat(line, " "); strcat(line, point); strcat(line, " "); strcat(line, per);
+    if (m->group) append_number(line, " shared:", m->group); else if (root_fs && m->home->host_copy) strcat(line, " shared:1");
+    if (m->master && !(root_fs && m->home->host_copy)) append_number(line, " master:", m->master);
+    if (m->unbindable) strcat(line, " unbindable");
+    strcat(line, " - "); strcat(line, type); strcat(line, " "); strcat(line, source); strcat(line, " "); strcat(line, super); strcat(line, "\n");
+    return add(out, used, capacity, line);
+}
+unsigned mount_proc_text(char* out, unsigned capacity, bool info) {
+    struct mnt_namespace* ns = mntns_now(); unsigned used = 0; out[0] = 0;
+    const char* root = filesystem_path(filesystem_current(), true); unsigned length = strlen(root);
+    const struct mount* base = find_in(ns, root);
+    if (!base->above || base->path_length != length) used = mount_line(out, used, capacity, base, "/", info);
+    if (ns == &init_mntns && length == 1)
+        used = add(out, used, capacity, info ?
+            "27 21 0:7 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw\n"
+            "32 21 0:12 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw\n"
+            "29 21 0:9 / /dev rw,nosuid shared:3 - devtmpfs devtmpfs rw\n"
+            "31 29 0:11 / /dev/pts rw,nosuid,noexec,relatime shared:4 - devpts devpts rw,gid=5,mode=620,ptmxmode=666\n"
+            "30 29 0:10 / /dev/shm rw,nosuid,nodev shared:5 - tmpfs tmpfs rw\n"
+            "33 32 0:13 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:7 - cgroup2 cgroup2 rw,nsdelegate\n"
+            "34 33 0:15 / /sys/fs/cgroup/devices rw,nosuid,nodev,noexec,relatime shared:8 - cgroup cgroup rw,devices\n" :
+            "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+            "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
+            "devtmpfs /dev devtmpfs rw,nosuid 0 0\n"
+            "devpts /dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=666 0 0\n"
+            "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+            "cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate 0 0\n"
+            "cgroup /sys/fs/cgroup/devices cgroup rw,nosuid,nodev,noexec,relatime,devices 0 0\n");
+    for (const struct mount* m = ns->root.next; m; m = m->next) {
+        if (m->detached || (length > 1 && (strncmp(m->path, root, length) || (m->path[length] && m->path[length] != '/')))) continue;
+        used = mount_line(out, used, capacity, m, length == 1 ? m->path : m->path[length] ? m->path + length : "/", info);
     }
     return used;
 }
-
 /* ---- /etc/fstab at boot ----
  * fs_spec (device path, UUID=, LABEL=, PARTUUID=, PARTLABEL=) fs_file fs_vfstype fs_mntops; "noauto", swap and the
  * root ("/") are skipped; options defaults/rw/ro/nosuid/nodev/noexec/sync/noatime/relatime/user/users/nofail, the
@@ -1518,21 +1928,180 @@ void mount_fstab(void) {
 __attribute__((weak)) int fsprobe_resolve(const char* spec, char* device, unsigned capacity) { (void)spec; (void)device; (void)capacity; return -2; }
 /* ---- mountapi.c: fsopen/fsconfig/fsmount/move_mount/open_tree/fspick/mount_setattr do the same operations ---- */
 bool mount_path_readonly(const char* path) { struct mount* m = mount_find(path, NULL); return m && readonly(m); }   /* kernel.c */
-bool mount_type_known(const char* type) { const struct mount_ops* ops = type_named(type); return ops && ops->mount; }
-/* Reap mounts detached by a dead mount namespace now (a session's end), not at the next mount call. */
-void mount_reap(void) { reap_detached(); }
+bool mount_type_known(const char* type) {
+    if (virtual_root(type) || !strcmp(type, "cgroup2") || !strcmp(type, "mqueue")) return true;
+    const struct mount_ops* ops = type_named(type); return ops && ops->mount;
+}
 int mount_api_new(const char* source, const char* target, const char* type, uint64_t flags, char* data) { reap_detached(); return mount_new(source, target, type, flags, data, false); }
 int mount_api_bind(const char* source, const char* target, uint64_t flags) { reap_detached(); return mount_bind(source, target, flags); }
 int mount_api_move(const char* source, const char* target) { reap_detached(); return mount_move(source, target); }
 int mount_api_remount(const char* target, uint64_t flags, char* data) { reap_detached(); return remount(target, flags, data); }
 /* the mount whose root `path` is: 1 (*flags, *type), 0 the root filesystem ("/"), -EINVAL not a mount root */
 int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capacity) {
-    struct mount* m = NULL;
-    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) m = c;
-    if (m) { *flags = m->flags | (m->propagation_shared ? MS_SHARED : 0); strncpy(type, m->type, capacity - 1); type[capacity - 1] = 0; return 1; }
-    if (strcmp(path, "/")) return -22;
-    *flags = disk_is_readonly() ? MS_RDONLY : 0; strncpy(type, disk_posix() ? "ext4" : "vfat", capacity - 1); type[capacity - 1] = 0; return 0;
+    struct mount* m = entry_at(path); if (!m && strcmp(path, "/")) return -22;
+    const struct mount* at = m ? m : &mntns_now()->root;
+    *flags = (m ? m->flags : disk_is_readonly() ? MS_RDONLY : 0) | (shared(at) ? MS_SHARED : 0);
+    strncpy(type, m ? m->type : disk_posix() ? "ext4" : "vfat", capacity - 1); type[capacity - 1] = 0; return m != NULL;
 }
-void mount_api_propagation(const char* path, bool shared) {
-    for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) c->propagation_shared = shared;
+/* mount_setattr's propagation (MS_SHARED/SLAVE/PRIVATE/UNBINDABLE, AT_RECURSIVE: the whole subtree), as mount(2) */
+int mount_api_propagation(const char* path, uint64_t kind, bool recursive) { return propagation(path, kind | (recursive ? MS_REC : 0)); }
+/* mount_setattr's per-mount flags for the mount at path, recursive: and for all below it, or for none (Linux) */
+int mount_api_flags(const char* path, uint64_t set, uint64_t clear, bool recursive) {
+    if (!ns_admin()) return -1;
+    reap_detached();
+    struct mount* m = entry_at(path); if (!m) return -22;
+    tree_of(m); if (!recursive) { tree_done(m); m->work = NULL; }
+    int error = 0;
+    for (struct mount* c = m; c; c = c->work) {
+        uint64_t next = (c->flags & ~clear) | set;
+        if ((c->lock_flags & ~next & LOCKABLE) || (in_user_namespace_mount() && !c->virtual_mount && (c->flags & MS_NODEV) && !(next & MS_NODEV))) error = -1;
+    }
+    for (struct mount* c = m; c; c = c->work) { c->moving = false; if (!error) c->flags = (c->flags & ~clear) | set; }
+    return error;
+}
+/* Linux may_mount(): CAP_SYS_ADMIN over the user namespace that owns the caller's mount namespace (the new mount API) */
+bool mount_may_mount(void) { return ns_admin(); }
+/* ---- mount namespaces: lifetime, copies (CLONE_NEWNS), setns, /proc/PID/ns/mnt ---- */
+struct mnt_namespace* mntns_get(struct mnt_namespace* ns) { if (!ns) ns = &init_mntns; ns->references++; return ns; }
+void mntns_put(struct mnt_namespace* ns) {
+    if (!ns) return;
+    if (!ns->references) panic("mount namespace reference underflow");
+    if (--ns->references || ns == &init_mntns) return;
+    for (struct mnt_namespace** link = &all_namespaces; *link; link = &(*link)->next_ns) if (*link == ns) { *link = ns->next_ns; break; }   /* it receives nothing any more */
+    leave_group(&ns->root);
+    while (ns->tail != &ns->root) unmount_from(ns, ns->tail, false);   /* newest first: children before their parents */
+    if (ns->owner) namespace_release(ns->owner);
+    arena_free((uint64_t)ns, sizeof(*ns));
+}
+uint64_t mntns_inode(struct mnt_namespace* ns) { return (ns ? ns : &init_mntns)->inode; }
+static struct mount* find_view(struct mnt_namespace* ns, const char* path) {   /* the copied kernel view that covers a place of the initial tree */
+    struct mount* best = &ns->root; unsigned length = strlen(path);
+    for (struct mount* v = ns->root.next; v; v = v->next) if (v->virtual_mount && !v->twin && prefix_of(v, path, length) && v->path_length >= best->path_length) best = v;
+    return best;
+}
+/* A copy of `from`: every entry in order (superblocks shared, peer groups joined; a less privileged owner's copies are
+ * slaves). Linux lock_mnt_tree: when the new
+ * namespace belongs to another user namespace than the old one, every copied mount is locked (MNT_LOCKED) with its
+ * ro/nosuid/nodev/noexec flags (MNT_LOCK_*), so a less privileged owner cannot unmount, move or loosen what covers
+ * something the old owner's mounts hide. */
+struct mnt_namespace* mntns_copy(struct mnt_namespace* from, struct user_namespace* owner, int* error) {
+    static const struct { const char *path, *type, *options; uint64_t flags; unsigned dev; } views[] = {   /* the kernel's own mounts of the initial namespace */
+        {"/proc", "proc", "", MS_NOSUID | MS_NODEV | MS_NOEXEC, 7}, {"/sys", "sysfs", "", MS_NOSUID | MS_NODEV | MS_NOEXEC, 12},
+        {"/sys/fs/cgroup", "cgroup2", "nsdelegate", MS_NOSUID | MS_NODEV | MS_NOEXEC, CGROUP_DEV}, {"/dev", "devtmpfs", "", MS_NOSUID, 9},
+        {"/dev/pts", "devpts", "gid=5,mode=620,ptmxmode=666", MS_NOSUID | MS_NOEXEC, 11}, {"/dev/shm", "tmpfs", "", MS_NOSUID | MS_NODEV, 10}};
+    if (!from) from = &init_mntns;
+    if (owner && namespace_id(owner) == 0) owner = NULL;   /* the initial user namespace */
+    unsigned extra = from == &init_mntns ? sizeof(views) / sizeof(views[0]) : 0; bool lock = owner != from->owner;
+    if (from->total + extra > MAX_NAMESPACE_MOUNTS || all_entries + from->total + extra > MAX_MOUNTS) { *error = -28; return NULL; }
+    struct mnt_namespace* ns = (void*)arena_alloc(sizeof(*ns)); if (!ns) { *error = -12; return NULL; }
+    memset(ns, 0, sizeof(*ns)); ns->references = 1; ns->inode = next_mntns_inode++; ns->tail = &ns->root;
+    ns->owner = owner; if (owner) namespace_retain(owner);
+    ns->root = from->root; ns->root.home = ns; ns->root.next = NULL; ns->host_copy = from->host_copy;
+    if (ns->root.group && (lock || !peers(&from->root))) { ns->host_copy = from == &init_mntns && !host_shared; ns->root.master = ns->root.group; ns->root.group = 0; }
+    ns->next_ns = all_namespaces; all_namespaces = ns;
+    for (unsigned i = 0; i < extra; i++) {   /* they become ordinary (movable, lockable) entries */
+        struct mount* v = new_entry(); if (!v) { *error = -12; mntns_put(ns); return NULL; }
+        v->ops = &virtual_ops; v->virtual_mount = true; strcpy(v->subdir, views[i].path); strcpy(v->type, views[i].type); strcpy(v->source, views[i].type);
+        strcpy(v->options, views[i].options); v->flags = views[i].flags; v->dev_number = views[i].dev;
+        if (lock) { v->locked = true; v->lock_flags = v->flags & LOCKABLE; }
+        set_path(v, views[i].path); v->above = find_in(ns, v->path); link_before(ns, v, NULL);
+    }
+    for (struct mount* m = from->root.next; m; m = m->next) {
+        m->twin = NULL; if (m->detached) continue;
+        struct mount* c = clone_entry(m); if (!c) { *error = -12; mntns_put(ns); return NULL; }
+        if (lock) { c->locked = true; c->lock_flags |= m->flags & LOCKABLE; if (c->group) { c->master = c->group; c->group = 0; } }
+        c->above = m->above != &from->root ? m->above->twin : extra ? find_view(ns, m->path) : &ns->root;
+        m->twin = c; link_before(ns, c, NULL);
+    }
+    if (from->pivoted) { strcpy(ns->pivoted_from, from->pivoted_from); ns->pivoted = from->pivoted->twin; }
+    *error = 0; return ns;
+}
+/* setns(CLONE_NEWNS) (Linux mntns_install): CAP_SYS_ADMIN over the target's owner, CAP_SYS_CHROOT and CAP_SYS_ADMIN in
+ * the caller's own namespace, an unshared fs_struct; root and working directory become the namespace's root. */
+bool filesystem_pivot(struct filesystem_state* state, const char* old_root, struct open_file* new_root);
+int filesystem_set_root(struct filesystem_state* state, struct open_file* directory, bool root);
+int mntns_setns(struct mnt_namespace* target) {
+    struct credentials* c = credentials_current();
+    if (!credentials_capable(c, target->owner, CAP_SYS_ADMIN) || !credentials_capable(c, credentials_namespace(c), 18) ||
+        !credentials_capable(c, credentials_namespace(c), CAP_SYS_ADMIN)) return -1;
+    struct filesystem_state* fs = filesystem_current();
+    if (filesystem_users(fs) != 1) return -22;
+    if (target == mntns_now()) return 0;
+    /* the namespace's root: what its tasks see as "/" (its first task's root), else "/" */
+    char root[FAT32_PATH_MAX] = "/";
+    for (uint32_t pid = task_next_id(0, 0); pid; pid = task_next_id(0, pid)) {
+        uint32_t tid = task_next_id(pid, 0); struct filesystem_state* other = tid ? task_filesystem(tid) : NULL;
+        if (other && filesystem_mntns(other) == (target == &init_mntns ? NULL : target)) { strcpy(root, filesystem_path(other, true)); break; }
+    }
+    filesystem_set_mntns(fs, target == &init_mntns ? NULL : mntns_get(target));
+    int error; struct open_file* directory = kernel_directory_open(root, &error);
+    if (!directory) { directory = kernel_directory_open("/", &error); if (!directory) return 0; }
+    filesystem_set_root(fs, strcmp(root, "/") ? directory : NULL, true); filesystem_set_root(fs, directory, false);
+    kernel_directory_close(directory);
+    return 0;
+}
+/* ---- the proc/sys/dev views: a path inside a virtual mount, as the kernel path it shows (proc.c, device.c, kernel.c
+ * ask before their own tables) ---- */
+static bool kernel_place(const char* path) {   /* where the kernel's own files are without any view: a filesystem or file mounted there hides them ("" below) */
+    return !strncmp(path, "/proc", 5) || !strncmp(path, "/sys", 4) || !strncmp(path, "/dev", 4) || !strcmp(path, "/etc/resolv.conf");
+}
+const char* mount_virtual_path(const char* path, char* buffer) {
+    if (!path || path[0] != '/') return path;
+    bool kernel = kernel_place(path);
+    if (!mounts || (!kernel && !mntns_now()->virtual_count)) return path;
+    const char* rest = NULL; struct mount* m = mount_find(path, &rest);
+    if (!m || !m->virtual_mount) return m && kernel && m->path_length > 1 ? "" : path;   /* (a mount on "/" stays unseen from below, as in Linux) */
+    unsigned a = strlen(m->subdir), b = strlen(rest);
+    if (a + 1 + b >= FAT32_PATH_MAX) return path;
+    strcpy(buffer, m->subdir);
+    if (b) { if (strcmp(buffer, "/")) strcat(buffer, "/"); strcat(buffer, rest); }
+    return buffer;
+}
+bool mount_path_nodev(const char* path) { struct mount* m = mount_find(path, NULL); return m && (m->flags & MS_NODEV); }
+bool mount_virtual_nodev(const char* path) {   /* device nodes shown by a nodev view are not opened (EACCES) */
+    struct mount* m = mntns_now()->virtual_count ? mount_find(path, NULL) : NULL;
+    return m && m->virtual_mount && (m->flags & MS_NODEV);
+}
+/* tmpfs: its files' data is their page cache (shmem.c memory_file_disk_get/find) */
+struct memory_file* mount_file_cache(const fat32_file_t* disk, bool create) {
+    struct mount* m = mount_by_id(disk->mount);
+    m = mount_superblock(m);
+    return m && m->ops && m->ops->cache && !m->dead ? m->ops->cache(m, disk, create) : NULL;
+}
+/* renameat2 RENAME_EXCHANGE / RENAME_WHITEOUT on one mounted filesystem (kernel.c file_rename checked the rest) */
+int mount_rename2(const char* from, const char* to, unsigned flags, fat32_file_t* moved, fat32_file_t* replaced) {
+    struct target a, b;
+    if (!translate(from, &a) || !translate(to, &b) || a.virtual_path || b.virtual_path || !a.fs || a.fs != b.fs) return -18;
+    if (a.root || b.root || !a.rest[0] || !b.rest[0]) return -16;
+    if (readonly(a.fs) || readonly(a.m) || readonly(b.m)) return -30;
+    if (a.fs->dead) return -5;
+    memset(moved, 0, sizeof(*moved)); memset(replaced, 0, sizeof(*replaced)); a.fs->pins++;
+    int e = a.fs->ops->rename(a.fs, a.rest, b.rest, flags, moved, replaced);
+    if (!e) { stamp(a.fs, moved, NULL); if (replaced->ino || replaced->detached) stamp(a.fs, replaced, NULL); }
+    unpin(a.fs); return e;
+}
+/* ---- overlay.c: its layers are directories of other filesystems ---- */
+void mount_stamp(struct mount* fs, fat32_file_t* f) { stamp(fs, f, NULL); }
+/* path (internal, canonical) as (the filesystem instance or NULL for the root filesystem, the path inside it) */
+int mount_resolve_layer(const char* path, struct mount** fs, char* rest) {
+    struct target t;
+    if (!translate(path, &t)) { *fs = NULL; strcpy(rest, path); return 0; }
+    if (t.virtual_path) return -22;   /* proc, sys, dev views are not layers */
+    if (!t.fs) { *fs = NULL; strcpy(rest, t.full); return 0; }
+    if (t.fs->dead) return -5;
+    *fs = t.fs; strcpy(rest, t.rest); return 0;
+}
+void mount_layer_get(struct mount* fs) { fs->sb_users++; }      /* a layer keeps its filesystem (unmounting its entry orphans it) */
+void mount_layer_put(struct mount* fs) { sb_put(fs, false); }
+/* kernel.c: an existing file of a mount is opened for writing (or O_TRUNC): the driver may move it first (copy-up) */
+int mount_open_write(const char* path, fat32_file_t* entry, uint64_t flags) {
+    if (!entry->mount) return 0;
+    struct mount* m = mount_superblock(mount_by_id(entry->mount));
+    if (!m || !m->ops || !m->ops->open || m->dead) return 0;
+    struct target t;
+    if (!translate(path, &t) || t.virtual_path || t.fs != m) return 0;
+    if (readonly(m) || readonly(t.m)) return -30;
+    m->pins++; int e = m->ops->open(m, t.rest, entry, flags);
+    if (!e) stamp(m, entry, t.root ? t.name : NULL);
+    unpin(m); return e;
 }

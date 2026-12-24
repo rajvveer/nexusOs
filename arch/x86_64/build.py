@@ -543,6 +543,11 @@ def build(debug=False):
         HERE / 'kabi3_user.c', '-o', OUT / 'kabi3_user.elf')  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kguard_user.c', '-o', OUT / 'kguard_user.elf')  # kguard oops containment (tests/test_x64_kguard.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'cgroup_user.c', '-o', OUT / 'cgroup_user.elf')  # cgroup v2 campaign (tests/test_x64_cgroup.py)
+    for program in ('mntns_user', 'overlay_user'):  # mount/UTS namespaces, tmpfs, pivot_root (tests/test_x64_mntns.py); overlayfs (tests/test_x64_overlay.py)
+        make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+            HERE / (program + '.c'), '-o', OUT / (program + '.elf'))
     for program in ('stab_user', 'nexus_bugreport', 'fuzz_user'):  # watchdog/crash-log/debug-kernel campaign (tests/test_x64_stab.py); bug report collector; fuzzing (tests/test_x64_fuzz.py)
         make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             HERE / (program + '.c'), '-o', OUT / (program + '.elf'))
@@ -687,6 +692,8 @@ def build(debug=False):
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr', 'random', 'watchdog', 'crashlog', 'lockdep', 'memdebug'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR; random numbers (random.h); lockup watchdog; persistent crash log; debug-kernel checks (kdebug.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
+    for source in ('cgroup', 'tmpfs', 'overlay', 'bpf'):  # containers: cgroup v2 + controllers + cgroup namespaces, tmpfs, overlayfs, bpf(2) device programs; -Os: kernel size
+        make(zig, *flags, '-Os', '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi', 'iouring', 'kabi3', 'mqueue', 'kabi3x', 'aio'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl; io_uring, rseq, statmount, mqueue, AIO
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'seat.c', '-o', OUT / 'seat.o'); drivers.append(OUT / 'seat.o')  # the seat's console user (device access)
@@ -795,7 +802,8 @@ def build(debug=False):
         'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
         'put', OUT / 'random_user.elf', 'bin/random64', 'put', OUT / 'audit_user.elf', 'bin/audit64',  # random numbers, privilege audit
         'put', OUT / 'ptrace_user.elf', 'bin/ptrace64',  # ptrace(2) campaign (tests/test_x64_ptrace.py)
-        'put', OUT / 'stab_user.elf', 'bin/stab64', 'put', OUT / 'nexus_bugreport.elf', 'bin/nexus-bugreport']  # crash log and debug kernel (tests/test_x64_stab.py)
+        'put', OUT / 'stab_user.elf', 'bin/stab64', 'put', OUT / 'nexus_bugreport.elf', 'bin/nexus-bugreport',  # crash log and debug kernel (tests/test_x64_stab.py)
+        'put', OUT / 'cgroup_user.elf', 'bin/cgroup64', 'put', OUT / 'mntns_user.elf', 'bin/mntns64', 'put', OUT / 'overlay_user.elf', 'bin/overlay64']  # containers (tests/test_x64_{cgroup,mntns,overlay}.py)
     # The same applications on an ext4 root volume (MBR type 0x83 at LBA 32768); posix64-root is set-user-ID root.
     spec = importlib.util.spec_from_file_location('nexus_fat2ext4', ROOT / 'userland/fat2ext4.py')
     fat2ext4 = importlib.util.module_from_spec(spec); spec.loader.exec_module(fat2ext4)

@@ -100,7 +100,7 @@ int cg_stat(unsigned node, struct linux_stat* st) {
     if (cg_index(node) < 0) return -2;
     unsigned file = node & 7;
     memset(st, 0, sizeof(*st));
-    st->dev = 13; st->ino = node; st->block_size = 4096; st->nlink = file ? 1 : 2;
+    st->dev = 15; st->ino = node; st->block_size = 4096; st->nlink = file ? 1 : 2;
     st->mode = !file ? 0040755 : file == CG_LIST ? 0100444 : file >= CG_ALLOW ? 0100200 : 0100644;
     st->uid = credentials_visible_id(0, false); st->gid = credentials_visible_id(0, true);
     return 0;

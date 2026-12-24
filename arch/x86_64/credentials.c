@@ -205,6 +205,21 @@ bool credentials_access_capable(struct credentials* c, unsigned capability) {
     return capability <= 40 && c->space == &initial_namespace && !c->uid[0] && ((c->permitted >> capability) & 1);
 }
 bool credentials_kernel_from_visible(uint32_t id, bool group, uint32_t* result) { return map_id(active->space, group, id, true, result); }
+bool credentials_id_mapped(uint32_t id, bool group) { uint32_t value; return map_id(active->space, group, id, false, &value); }   /* cgroup.c: capable_wrt_inode_uidgid */
+/* ---- cont3 userns inode caps BEGIN: Linux capable_wrt_inode_uidgid for the file systems (vfs.c, mount.c). A capability
+ * held in the caller's own user namespace counts for an inode whose owner and group are both mapped there (the root of a
+ * rootless container may override DAC, chown, chmod... its own subordinate ids; never the host's files). In the initial
+ * namespace every id is mapped: the same as capable(). access(2) checks the real IDs: a real root of its namespace. */
+bool credentials_capable_wrt(uint32_t uid, uint32_t gid, unsigned capability) {
+    return credentials_capable(active, active->space, capability) && credentials_id_mapped(uid, false) && credentials_id_mapped(gid, true);
+}
+bool credentials_access_capable_wrt(struct credentials* c, uint32_t uid, uint32_t gid, unsigned capability) {
+    if (c->space == &initial_namespace) return credentials_access_capable(c, capability);
+    uint32_t root, value;
+    return capability <= 40 && map_id(c->space, false, 0, true, &root) && c->uid[0] == root && ((c->permitted >> capability) & 1) &&
+           map_id(c->space, false, uid, false, &value) && map_id(c->space, true, gid, false, &value);
+}
+/* ---- cont3 userns inode caps END ---- */
 static struct { bool uid_set, gid_set; uint32_t uid, gid; } exec_ids; /* set-ID file of the execve being committed */
 void credentials_exec_setid(bool set_uid, uint32_t uid, bool set_gid, uint32_t gid) {
     exec_ids.uid_set = set_uid; exec_ids.uid = uid; exec_ids.gid_set = set_gid; exec_ids.gid = gid;

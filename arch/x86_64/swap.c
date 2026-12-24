@@ -4,6 +4,7 @@
  * through the generic block layer (block_part_read/write) and /proc/swaps. See swap.h for entries and locking. */
 #include "native.h"
 #include "swap.h"
+#include "cgroup.h"
 #include "blockdev.h"
 #include "vfs.h"
 #include "ext4.h"
@@ -41,6 +42,7 @@ struct swap_area {
     uint64_t pages, good, free, cached, errors;  /* slots in the header's range, usable, allocatable, cached; I/O errors */
     uint64_t next;                               /* allocation cursor */
     struct swap_slot** chunks; uint16_t* chunk_free; uint16_t* chunk_cached; uint64_t chunk_count;
+    uint16_t* tags;                              /* cgroup.c: memcg charged for each slot (memory.swap.current/max) */
     struct swap_extent* extents; uint64_t extent_count, extent_bytes;
     const struct block_partition* part;
     struct memory_file* cache;                   /* swap file: its page cache (keeps the inode live, blocks writes) */
@@ -180,18 +182,26 @@ uint64_t swap_out_page(uint64_t frame, bool dirty) {
             s->count++; if (dirty) s->flags |= SLOT_DIRTY; entry = swap_entry_make(type, offset);
         }
     } else if (aux) {
+        uint16_t tag = memcg_on ? memory_frame_memcg(frame) : 0;
+        if (tag && !memcg_swap_charge(tag)) { spin_release(&swap_lock); return 0; }   /* memory.swap.max: the page stays in RAM */
         for (unsigned tries = 0; tries < SWAP_MAX_AREAS && !entry; tries++) {
             struct swap_area* a = pick_area(); if (!a) break;
             uint64_t offset = slot_alloc(a);
             if (!offset) panic("swap free-slot accounting");
             struct swap_slot* s = slot_of(a, offset); bool was = slot_free(s);
+            if (a->tags) a->tags[offset] = tag; else if (tag) { memcg_swap_uncharge(tag); tag = 0; }
+            tag = 0;
             s->count = 1; s->flags = SLOT_DIRTY; page_retain(frame); cache_add(a, offset, frame); sum_set((unsigned)(a - areas), offset, frame);
             slot_changed(a, offset, was);
             entry = swap_entry_make((unsigned)(a - areas), offset);
         }
+        if (tag) memcg_swap_uncharge(tag);   /* no slot was found */
     }
     spin_release(&swap_lock);
     return entry;
+}
+static void slot_uncharge(struct swap_area* a, uint64_t offset) {   /* the slot's last reference went */
+    if (a->tags && a->tags[offset]) { memcg_swap_uncharge(a->tags[offset]); a->tags[offset] = 0; }
 }
 bool swap_dup(uint64_t entry) {
     bool ok = false; uint64_t offset;
@@ -208,6 +218,7 @@ void swap_free(uint64_t entry) {
     if (!a || !slot_of(a, offset)->count) panic("swap entry freed twice or malformed");
     struct swap_slot* s = slot_of(a, offset); bool was = slot_free(s);
     if (!--s->count && s->frame) cache_remove(a, offset);   /* nobody refers to the slot: its RAM copy goes too */
+    if (!s->count) slot_uncharge(a, offset);
     slot_changed(a, offset, was);
     spin_release(&swap_lock);
 }
@@ -229,7 +240,7 @@ bool swap_take_exclusive(uint64_t entry, uint64_t frame) {
     struct swap_slot* s = a ? slot_of(a, offset) : NULL;
     if (s && s->count == 1 && s->frame && frame_of(s) == frame && page_references(frame) == 2) {
         bool was = slot_free(s);
-        s->count = 0; cache_remove(a, offset); slot_changed(a, offset, was); taken = true;
+        s->count = 0; cache_remove(a, offset); slot_changed(a, offset, was); slot_uncharge(a, offset); taken = true;
     }
     spin_release(&swap_lock);
     return taken;
@@ -423,6 +434,7 @@ static void area_teardown(struct swap_area* a) {
         arena_free((uint64_t)a->chunks, a->chunk_count * sizeof(void*));
     }
     if (a->chunk_free) arena_free((uint64_t)a->chunk_free, a->chunk_count * 2 * sizeof(uint16_t));
+    if (a->tags) arena_free((uint64_t)a->tags, a->pages * sizeof(uint16_t));
     if (a->extents) arena_free((uint64_t)a->extents, a->extent_bytes);
     if (a->cache) memory_file_release(a->cache);
     memset(a, 0, sizeof(*a));
@@ -438,6 +450,7 @@ uint64_t swap_kernel_pages(void) {
         const struct swap_area* a = &areas[i];
         if (!a->used) continue;
         total += a->chunk_count + pages_of(a->chunk_count * sizeof(void*)) + pages_of(a->chunk_count * 2 * sizeof(uint16_t)) + pages_of(a->extent_bytes);
+        if (a->tags) total += pages_of(a->pages * sizeof(uint16_t));
         if (slot_sum[i]) total += pages_of(slot_sum_pages[i] * 4);
     }
     return total;
@@ -517,6 +530,7 @@ static int swap_on(struct swap_target* t, uint64_t flags) {
     a->chunks = (void*)arena_alloc(a->chunk_count * sizeof(void*));
     a->chunk_free = (void*)arena_alloc(a->chunk_count * 2 * sizeof(uint16_t));
     if (!a->chunks || !a->chunk_free) { error = -12; goto fail; }
+    a->tags = (void*)arena_alloc(pages * sizeof(uint16_t)); if (!a->tags) { error = -12; goto fail; }   /* cgroup swap charges */
     a->chunk_cached = a->chunk_free + a->chunk_count;
     for (uint64_t i = 0; i < a->chunk_count; i++) if (!(a->chunks[i] = (void*)page_alloc())) { error = -12; goto fail; }
     slot_of(a, 0)->flags = SLOT_BAD;   /* the header */

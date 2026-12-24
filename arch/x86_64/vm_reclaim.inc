@@ -102,7 +102,8 @@ unsigned vm_reclaim_scan(unsigned budget, unsigned max_anon, bool file, unsigned
     for (unsigned seen = 0; *scanned < budget && seen <= total;) {
         if (!scan_cursor) { scan_cursor = spaces; scan_va = 0; if (!scan_cursor) break; }
         struct address_space* space = scan_cursor; bool taken, finished = true;
-        if (space != &kernel_space && vm_trylock(space, &taken)) {
+        bool skip = memcg_on && (!memcg_space_in_scope(space) || memcg_space_protected(space, priority));   /* cgroup.c: memcg scope, memory.min/low */
+        if (space != &kernel_space && !skip && vm_trylock(space, &taken)) {
             unmapped += scan_space(space, budget, &max_anon, file, priority, scanned, &finished);
             if (taken) spin_release(&space->vm_lock);
         }

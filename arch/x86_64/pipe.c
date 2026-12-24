@@ -14,7 +14,7 @@ struct pipe {
     struct pipe_end ends[2];
     uint8_t* pages[PIPE_MAX_PAGES];   /* the ring, page by page; NULL until first written */
     unsigned capacity, head, used;
-    uint32_t uid, gid;
+    uint32_t uid, gid, mode;   /* mode: its own inode's, 0600 until an fchmod */
     uint64_t id;
     unsigned writers_seen;   /* named pipes (fifo.c): write ends opened so far (Linux pipe->w_counter) */
 };
@@ -46,13 +46,19 @@ static void ring_copy(struct pipe* pipe, unsigned position, const struct iovec64
 void pipe_owner(struct pipe_end* end, struct linux_stat* st) {
     st->uid = credentials_visible_id(end->pipe->uid, false);
     st->gid = credentials_visible_id(end->pipe->gid, true);
+    st->mode = 0010000 | end->pipe->mode;
+}
+int pipe_chmod(struct pipe_end* end, uint32_t mode) {
+    struct pipe* p = end->pipe;
+    if (p->uid != credentials_kernel_id(credentials_current(), false, 3) && !credentials_capable_wrt(p->uid, p->gid, 3)) return -1;   /* CAP_FOWNER */
+    p->mode = mode & 07777; return 0;
 }
 int pipe_chown(struct pipe_end* end, uint32_t uid, uint32_t gid) {
     struct pipe* p = end->pipe;
     struct credentials* who = credentials_current();
     if (uid != ~0U && !credentials_kernel_from_visible(uid, false, &uid)) return -22;
     if (gid != ~0U && !credentials_kernel_from_visible(gid, true, &gid)) return -22;
-    if (!credentials_capable(who, NULL, 0)) {
+    if (!credentials_capable_wrt(p->uid, p->gid, 0)) {   /* CAP_CHOWN over the pipe */
         if (p->uid != credentials_kernel_id(who, false, 3) || (uid != ~0U && uid != p->uid)) return -1;
         if (gid != ~0U && gid != p->gid && !credentials_in_group(who, gid, false)) return -1;
     }
@@ -113,7 +119,7 @@ int pipe_create(uint64_t address, uint64_t flags) {
     pipe->capacity = pipe_default_capacity();   /* kabi3: fs.pipe-max-size bounds unprivileged pipes */
     pipe->id = ++next_id;
     pipe->uid = credentials_kernel_id(credentials_current(), false, 3);
-    pipe->gid = credentials_kernel_id(credentials_current(), true, 3);
+    pipe->gid = credentials_kernel_id(credentials_current(), true, 3); pipe->mode = 0600;
     for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, false, 1};
     int read = fd_create_pipe(&pipe->ends[0], false, flags);
     if (read < 0) { page_free((uint64_t)pipe); return read; }

@@ -182,7 +182,11 @@ int disk_stat_volume(fat32_space_t* space) {
 static bool capable(unsigned cap) { return credentials_capable(credentials_current(), NULL, cap); }
 static uint32_t fsuid(void) { return credentials_kernel_id(credentials_current(), false, 3); }
 static uint32_t fsgid(void) { return credentials_kernel_id(credentials_current(), true, 3); }
-static bool owner_or_capable(const fat32_file_t* f) { return fsuid() == f->uid || capable(CAP_FOWNER); }
+/* cont3 userns inode caps: capabilities over an inode count in the caller's user namespace when its ids are mapped there */
+bool credentials_capable_wrt(uint32_t uid, uint32_t gid, unsigned capability);
+bool credentials_access_capable_wrt(struct credentials* c, uint32_t uid, uint32_t gid, unsigned capability);
+#define capable_on(f, cap) credentials_capable_wrt((f)->uid, (f)->gid, (cap))
+static bool owner_or_capable(const fat32_file_t* f) { return fsuid() == f->uid || capable_on(f, CAP_FOWNER); }
 /* generic_permission + capability overrides (initial user namespace). */
 static int check_mode(const fat32_file_t* f, unsigned mask, bool real_ids) {
     struct credentials* c = credentials_current();
@@ -193,8 +197,8 @@ static int check_mode(const fat32_file_t* f, unsigned mask, bool real_ids) {
     else perm = mode & 7;
     if ((perm & mask) == mask) return 0;
     bool dir = (mode & S_IFMT) == S_IFDIR;
-    bool override = real_ids ? credentials_access_capable(c, CAP_DAC_OVERRIDE) : capable(CAP_DAC_OVERRIDE);
-    bool search = real_ids ? credentials_access_capable(c, CAP_DAC_READ_SEARCH) : capable(CAP_DAC_READ_SEARCH);
+    bool override = real_ids ? credentials_access_capable_wrt(c, f->uid, f->gid, CAP_DAC_OVERRIDE) : capable_on(f, CAP_DAC_OVERRIDE);   /* cont3 */
+    bool search = real_ids ? credentials_access_capable_wrt(c, f->uid, f->gid, CAP_DAC_READ_SEARCH) : capable_on(f, CAP_DAC_READ_SEARCH);
     if (override && (!(mask & DISK_MAY_EXEC) || dir || (mode & 0111))) return 0;
     if (search && !(mask & DISK_MAY_WRITE) && (!(mask & DISK_MAY_EXEC) || dir)) return 0;
     return -13;
@@ -242,7 +246,7 @@ int disk_delete_access(const char* path, const fat32_file_t* victim) {
     int error = disk_parent_access(path); if (error) return error;
     char parent[FAT32_PATH_MAX]; parent_of(path, parent);
     fat32_file_t dir; if (ext4_lookup(parent, &dir)) return -2;
-    if ((dir.mode & S_ISVTX) && victim && fsuid() != victim->uid && fsuid() != dir.uid && !capable(CAP_FOWNER)) return -1;
+    if ((dir.mode & S_ISVTX) && victim && fsuid() != victim->uid && fsuid() != dir.uid && !capable_on(victim, CAP_FOWNER)) return -1;   /* cont3 */
     return 0;
 }
 int disk_open_access(const fat32_file_t* file, uint64_t flags) {
@@ -284,7 +288,7 @@ int disk_file_stamp(fat32_file_t* file, uint64_t changed_ns) {
     return ext4_setattr(file, &attr) ? -5 : 0;
 }
 void disk_write_privs(fat32_file_t* file) {
-    if (!posix || !(file->mode & (S_ISUID | S_ISGID)) || (file->mode & S_IFMT) != S_IFREG || capable(CAP_FSETID)) return;
+    if (!posix || !(file->mode & (S_ISUID | S_ISGID)) || (file->mode & S_IFMT) != S_IFREG || capable_on(file, CAP_FSETID)) return;   /* cont3 */
     if (ext4_refresh(file)) return;
     unsigned mode = file->mode & ~S_ISUID;
     if ((file->mode & S_ISGID) && (file->mode & 010)) mode &= ~S_ISGID;
@@ -412,6 +416,7 @@ void disk_statfs(uint64_t* type, uint64_t* files, uint64_t* free_files) {
 
 /* ------------------------------------------------------------------ syscalls */
 bool mnt_lookup(const char*, fat32_file_t*);
+int mnt_refresh_file(fat32_file_t* file);
 struct path_target { char path[FAT32_PATH_MAX]; struct open_file* bound; fat32_file_t file; bool disk; };
 /* Resolve (dirfd, path) to a disk inode. AT_EMPTY_PATH (flags 0x1000) uses dirfd itself. */
 static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_ok, struct path_target* t) {
@@ -424,14 +429,14 @@ static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_o
         struct open_file* f = kernel_file(dirfd); if (!f) return -9;
         fat32_file_t* disk = kernel_file_disk(f);
         t->bound = f;
-        if (disk) { t->file = *disk; t->disk = true; if (posix) ext4_refresh(&t->file); }
+        if (disk) { t->file = *disk; t->disk = true; if (t->file.mount) mnt_refresh_file(&t->file); else if (posix) ext4_refresh(&t->file); }
         strcpy(t->path, fd_internal_path(f));
         return 0;
     }
     if ((error = kernel_path_at(dirfd, t->path, follow, &t->bound))) return error;
     if (t->bound) {
         fat32_file_t* disk = kernel_file_disk(t->bound);
-        if (disk) { t->file = *disk; t->disk = true; if (posix) ext4_refresh(&t->file); }
+        if (disk) { t->file = *disk; t->disk = true; if (t->file.mount) mnt_refresh_file(&t->file); else if (posix) ext4_refresh(&t->file); }
         return 0;
     }
     if (proc_path(t->path) || device_lookup(t->path) >= 0) return 0;
@@ -460,7 +465,7 @@ static int do_chmod(struct path_target* t, uint64_t mode) {
     if (!owner_or_capable(&t->file)) return -1;
     if ((t->file.mode & S_IFMT) == S_IFLNK) return -95;
     mode &= 07777;
-    if ((mode & S_ISGID) && !credentials_in_group(credentials_current(), t->file.gid, false) && !capable(CAP_FSETID)) mode &= ~S_ISGID;   /* (directories too: LTP chmod05) */
+    if ((mode & S_ISGID) && !credentials_in_group(credentials_current(), t->file.gid, false) && !capable_on(&t->file, CAP_FSETID)) mode &= ~S_ISGID;   /* (directories too: LTP chmod05) */
     struct ext4_attr attr = {.valid = EXT4_ATTR_MODE, .mode = (uint32_t)mode};
     int error = ext4_setattr(&t->file, &attr); if (error) return error;
     return refresh_everywhere(&t->file);
@@ -500,8 +505,8 @@ static int do_chown(struct path_target* t, uint32_t user_uid, uint32_t user_gid)
     }
     if (ext4_is_readonly()) return -30;
     fat32_file_t* f = &t->file;
-    if (uid != 0xFFFFFFFFu && uid != f->uid && !capable(CAP_CHOWN)) return -1;
-    if (gid != 0xFFFFFFFFu && gid != f->gid && !capable(CAP_CHOWN) &&
+    if (uid != 0xFFFFFFFFu && uid != f->uid && !capable_on(f, CAP_CHOWN)) return -1;   /* cont3 */
+    if (gid != 0xFFFFFFFFu && gid != f->gid && !capable_on(f, CAP_CHOWN) &&
         (fsuid() != f->uid || !credentials_in_group(credentials_current(), gid, false))) return -1;
     if (uid == 0xFFFFFFFFu && gid == 0xFFFFFFFFu) {
         struct ext4_attr touch = {.valid = 0}; int error = ext4_setattr(f, &touch); if (error) return error;
@@ -543,6 +548,7 @@ static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t 
     if (!posix) return -1; /* vfat has no hard links */
     if (source.file.is_dir) return -1;
     fat32_file_t existing;
+    if ((error = mount_root_name(path))) return error;
     if (!ext4_lookup(path, &existing)) return -17;
     if (ext4_is_readonly()) return -30;
     if ((error = disk_may_link(&source.file)) || (error = disk_parent_access(path))) return error;
@@ -554,7 +560,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     uint32_t type = (uint32_t)mode & S_IFMT;
     if (!type) type = S_IFREG;
     if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO && type != S_IFSOCK) return -22;
-    if ((type == S_IFCHR || type == S_IFBLK) && (!capable(CAP_MKNOD) || !cg_device(type, (uint32_t)dev, 4))) return -1;
+    if ((type == S_IFCHR || type == S_IFBLK) && !(type == S_IFCHR && dev == 0) && (!capable(CAP_MKNOD) || kernel_device_denied(type, (uint32_t)dev, 4))) return -1;   /* whiteouts (0:0) need no capability (Linux 5.8) */
     char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
@@ -562,6 +568,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     if (type == S_IFBLK && !strncmp(path, "/dev/", 5) && device_lookup(path) < 0) { int storage_mknod(const char* path, uint32_t rdev); return storage_mknod(path, (uint32_t)dev); }   /* /dev is devtmpfs */
     if (bound || proc_path(path) || device_lookup(path) >= 0) return -17;
     fat32_file_t file;
+    if ((error = mount_root_name(path))) return error;
     if (disk_lookup(path, &file)) return -17;
     if (!posix) {
         if (type == S_IFCHR || type == S_IFBLK || type == S_IFIFO) return -1;
@@ -762,12 +769,20 @@ static int do_fallocate(uint64_t fd, uint64_t mode, int64_t offset, int64_t leng
  * Checks as Linux's xattr_permission: trusted.* needs CAP_SYS_ADMIN (hidden from list without it), user.* exists only
  * on regular files and directories and follows the file's mode (sticky directories: owner only), security.* changes
  * need CAP_SYS_ADMIN (commoncap); system.posix_acl_access/default change by the owner or CAP_FOWNER, default ACLs on
- * directories only (ext4.c keeps the ACL format and the mode in step). ext4 volumes beside the root (ext4_mount.c) the same
- * way, through the mount's driver. Elsewhere (proc, devices, pipes, sockets, other mounts) get/set/remove are
- * EOPNOTSUPP and the list is empty, as before. */
+ * directories only (ext4.c keeps the ACL format and the mode in step); security.capability changes with CAP_SETFCAP over
+ * the file. Mounted filesystems whose driver keeps attributes (ext4_mount.c, tmpfs.c, overlay.c, fuse.c) the same way.
+ * Elsewhere (proc, devices, pipes, sockets, other mounts) get/set/remove are EOPNOTSUPP and the list is empty. */
 bool mnt_file_xattrs(const fat32_file_t* file);
 int64_t mnt_file_xattr(fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags);
-int mnt_refresh_file(fat32_file_t* file);
+static int64_t xattr_hide_trusted(char* list, int64_t size) {   /* a list without the trusted.* names */
+    int64_t kept = 0;
+    for (int64_t at = 0; at < size;) {
+        int64_t length = (int64_t)strlen(list + at) + 1;
+        if (strncmp(list + at, "trusted.", 8)) { for (int64_t i = 0; i < length; i++) list[kept + i] = list[at + i]; kept += length; }
+        at += length;
+    }
+    return kept;
+}
 static int xattr_target(struct registers* r, bool by_fd, bool follow, struct path_target* t) {
     if (!by_fd) {
         int error = target_at((uint64_t)-100, r->rdi, follow, false, t);
@@ -799,7 +814,7 @@ static int64_t do_xattr(struct registers* r) {
     uint64_t flags = set ? r->r8 : 0, size = set ? r->r10 : list ? r->rdx : get ? r->r10 : 0;
     if (set && (flags & ~3ULL)) return -22;
     if (set && size > 65536) return -7;
-    bool mounted = t.disk && t.file.mount && mnt_file_xattrs(&t.file);   /* an ext4 volume beside the root (the Android disk) */
+    bool mounted = t.disk && t.file.mount && mnt_file_xattrs(&t.file);
     bool ext4_file = (posix && t.disk && !t.file.mount) || mounted;
     if (!ext4_file) return list ? 0 : -95;
     bool trusted = !list && !strncmp(name, "trusted.", 8), user = !list && !strncmp(name, "user.", 5), security = !list && !strncmp(name, "security.", 9);
@@ -816,12 +831,14 @@ static int64_t do_xattr(struct registers* r) {
         if ((set || remove) && type == S_IFDIR && (t.file.mode & S_ISVTX) && !owner_or_capable(&t.file)) return -1;
         if ((error = check_mode(&t.file, set || remove ? DISK_MAY_WRITE : DISK_MAY_READ, false))) return error;
     }
-    if (security && (set || remove) && !capable(21)) return -1;
-    if ((set || remove) && !mounted && ext4_is_readonly()) return -30;
-    uint64_t page = page_alloc(); if (!page) return -12;
-    void* buffer = (void*)page; int64_t result;
+    if (security && (set || remove) && !(strcmp(name, "security.capability") ? capable(21) : capable_on(&t.file, 31))) return -1;   /* 31 CAP_SETFCAP */
+    if ((set || remove) && ((!mounted && ext4_is_readonly()) || mount_path_readonly(t.path))) return -30;
+    /* ext4 keeps a file's attributes in one block; other drivers take values and lists up to 64 KiB */
+    uint64_t room = mounted && size > 4096 ? 65536 : 4096;
+    void* buffer = (void*)arena_alloc(room); if (!buffer) return -12;
+    int64_t result;
     if (set) {
-        if (size > 4096) result = -28;
+        if (size > room) result = -28;
         else if (size && !accessible(r->rdx, size, false)) result = -14;
         else {
             if (size) copy_from_user(buffer, (const void*)r->rdx, size);
@@ -832,22 +849,28 @@ static int64_t do_xattr(struct registers* r) {
         result = mounted ? mnt_file_xattr(&t.file, 3, name, NULL, 0, 0) : ext4_xattr_set(&t.file, name, NULL, 0, 0);
         if (!result) refresh_everywhere(&t.file);
     } else if (get) {
-        uint32_t room = size > 4096 ? 4096 : (uint32_t)size;
-        result = mounted ? mnt_file_xattr(&t.file, 0, name, buffer, room, 0) : ext4_xattr_get(&t.file, name, buffer, room);
+        uint32_t wanted = (uint32_t)(size > room ? room : size);
+        result = mounted ? mnt_file_xattr(&t.file, 0, name, buffer, wanted, 0) : ext4_xattr_get(&t.file, name, buffer, wanted);
         if (result >= 0 && size) {
             if (!accessible(r->rdx, (uint64_t)result, true)) result = -14;
             else copy_to_user((void*)r->rdx, buffer, (uint64_t)result);
         }
     } else {
-        result = mounted ? mnt_file_xattr(&t.file, 2, NULL, buffer, 4096, capable(21)) : ext4_xattr_list(&t.file, buffer, 4096, capable(21));
-        if (result > 4096) result = -7;
+        result = mounted ? mnt_file_xattr(&t.file, 2, NULL, buffer, room, capable(21)) : ext4_xattr_list(&t.file, buffer, (uint32_t)room, capable(21));
+        if (result == -34 && mounted && room == 4096) {   /* a long list, whatever room the caller gave */
+            arena_free((uint64_t)buffer, room); room = 65536;
+            if (!(buffer = (void*)arena_alloc(room))) return -12;
+            result = mnt_file_xattr(&t.file, 2, NULL, buffer, room, capable(21));
+        }
+        if (result > 0 && result <= (int64_t)room && mounted && !capable(21)) result = xattr_hide_trusted(buffer, result);
+        if (result == -34 || result > (int64_t)room) result = -7;
         else if (result >= 0 && size) {
             if ((uint64_t)result > size) result = -34;
             else if (!accessible(r->rsi, (uint64_t)result, true)) result = -14;
             else copy_to_user((void*)r->rsi, buffer, (uint64_t)result);
         }
     }
-    page_free(page); return result;
+    arena_free((uint64_t)buffer, room); return result;
 }
 int64_t vfs_call(struct registers* r) {
     struct path_target t; int error; int64_t times[2];

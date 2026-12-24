@@ -76,19 +76,31 @@ struct mount_ops {
     int (*fallocate)(struct mount* m, fat32_file_t* file, unsigned mode, uint64_t offset, uint64_t length);
     int64_t (*xattr)(struct mount* m, fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags);
     uint64_t max_file_size;
+    struct memory_file* (*cache)(struct mount* m, const fat32_file_t* file, bool create);   /* tmpfs: a file's data is its page cache */
+    int (*open)(struct mount* m, const char* path, fat32_file_t* file, uint64_t flags);   /* overlay: copy-up on open for writing */
 };
 #define MOUNT_NEEDS_BLOCK 1u
 #define MOUNT_POSIX 2u
 #define MOUNT_USER_OK 4u      /* the desktop user may mount it from removable media */
 #define MOUNT_FUSE 8u
+#define MOUNT_USERNS 16u     /* may be mounted by root of a user namespace that owns the mount namespace (FS_USERNS_MOUNT) */
+#define MOUNT_VIRTUAL 32u    /* proc, sysfs, cgroup2, devpts, devtmpfs: a view of the kernel's tree at `subdir` */
 #define MOUNT_F_DEFAULT_PERMISSIONS 1u   /* FUSE: the kernel checks modes */
 #define MOUNT_F_ALLOW_OTHER 2u           /* FUSE: users other than the mounter may enter */
-struct mount {
-    unsigned id, parent, namespace_id;
-    unsigned path_length;
-    struct mount* next;                /* every mount (list order: parents first, later mounts on a point win) */
-    struct mount* view_next;           /* the next mount of the same namespace (mount.c view_first/view_last) */
-    bool detached, dead, created_dir, propagation_shared;   /* (the lookup's fields share the first cache line) */
+struct mnt_namespace;
+struct mount {                         /* (what lookups and propagation read of every entry shares its first cache line) */
+    unsigned id, path_length;
+    unsigned group, master;            /* peer group (0: not shared), the group it is a slave of (0: none) */
+    bool detached, dead;               /* leaving its namespace (no lookup finds it), driver gone (EIO, ENOTCONN) */
+    bool virtual_mount;                /* subdir is a kernel path (/proc, /sys, /sys/fs/cgroup/..., /dev/null, ...) */
+    bool moving;                       /* one of the entries the running mount call works on (tree_of) */
+    unsigned order;                    /* its place among them */
+    struct mount* next;                /* list of its namespace: every entry comes after the one it is mounted on */
+    struct mount* above;               /* the entry it is mounted on (the namespace's root entry for most) */
+    uint64_t path_tail;                /* the last 8 characters of path (0: shorter) */
+    struct mnt_namespace* home;        /* the namespace it is in */
+    struct mount* work;                /* the next entry of the tree the running mount call works on */
+    struct mount *prev, *twin;         /* twin: the copy just made of it; in tree_of's trees the entry before it */
     char path[FAT32_PATH_MAX];         /* canonical absolute mount point */
     char root_name[256];               /* last component of the mount point: the root entry's name */
     char type[32], source[160], options[256];
@@ -101,10 +113,20 @@ struct mount {
     uint64_t dev_number;               /* st_dev, Linux encoding */
     uint32_t owner;                    /* user mounts: the mounting uid (may unmount); ~0: none */
     unsigned fsflags;                  /* MOUNT_F_*: FUSE access policy */
-    bool bind;                         /* made by mount(MS_BIND) (or copied from one): source is its directory */
     bool frozen;                       /* its device is a suspended dm device: operations wait at entry (dm.c) */
-    bool going;                        /* somebody is unmounting it, and may wait for its daemon meanwhile */
+    bool created_dir;                  /* the mount point was made for it (/media/<user>) and goes with it */
+    /* mount namespaces and propagation (mount.c): */
+    bool file_bind;                    /* a bind mount of a non-directory onto a non-directory */
+    bool locked;                       /* MNT_LOCKED: copied into a less privileged namespace (no umount/move, lock_flags kept) */
+    bool unbindable;                   /* MS_UNBINDABLE */
+    bool marked;                       /* a propagated copy that leaves with the mount being unmounted */
+    bool orphan, dying;                /* a superblock whose own entry was unmounted (on the orphans list), being torn down */
+    unsigned sb_users;                 /* superblocks: entries using it (its own included while attached) */
+    unsigned pins, syncers;            /* superblocks: path operations and syncs inside the driver right now */
+    uint64_t lock_flags;               /* MS_RDONLY/NOSUID/NODEV/NOEXEC that a locked mount may not drop */
+    struct pid_namespace* pid_view;    /* cont3: proc mounted in a non-initial pid namespace shows that one (retained; proc.c) */
 };
+struct mount* mount_superblock(struct mount* m);   /* the filesystem instance an entry shows (itself for a superblock) */
 void mount_freeze_device(struct block_device* dev, bool freeze);   /* dm suspend/resume: mounts on dev wait / go on */
 /* Lookup helpers for the kernel's policy code (kernel.c hunks). */
 struct mount* mount_find(const char* path, const char** rest);   /* NULL: the root filesystem */
@@ -123,8 +145,8 @@ extern const struct mount_ops ext4_mount_ops;       /* ext4_mount.c: type "ext4"
 uint64_t ext4_mount_next_event(uint64_t now);       /* when that has work next (~0: none) */
 void ext4_mount_poll(void);                         /* its periodic journal commit (mnt_commit_poll) */
 void mount_device_removed(struct block_device* dev); /* block layer: the device left (mounts go dead) */
-unsigned mount_count(void);
-void mount_reap(void);   /* reap mounts of dead mount namespaces now */
+unsigned mount_count(void);                          /* attached mounts of the caller's namespace */
+void mount_reap(void);                              /* release what lazily unmounted entries still hold, now */
 extern const struct mount_ops vfat_mount_ops, exfat_mount_ops, iso9660_mount_ops, fuse_mount_ops, fuseblk_mount_ops;
 /* Shared helpers for the drivers. */
 void mount_fill_times(fat32_file_t* file, int64_t atime, int64_t mtime, int64_t ctime);
