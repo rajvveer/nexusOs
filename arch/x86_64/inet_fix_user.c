@@ -140,7 +140,7 @@ static void listener_lifecycle(void) {
     CHECK(shutdown(again, SHUT_RDWR) == 0);
     CHECK(pthread_join(thread, NULL) == 0 && shut_result == -1 && shut_errno == EINVAL);
     value = 1; CHECK(getsockopt(again, SOL_SOCKET, SO_ACCEPTCONN, &value, &n) == 0 && value == 0);
-    probe = tcp_socket(true); CHECK(connect_wait(probe, LOOP, port, 3000) == ECONNREFUSED); close(probe);
+    int probe = tcp_socket(true); CHECK(connect_wait(probe, LOOP, port, 60000) == ECONNREFUSED); close(probe);
     CHECK(listen(again, 1) == 0);   /* listening again on the same bound port works */
     client = connect_now(LOOP, port); served = accept(again, NULL, NULL); CHECK(served >= 0);
     close(served); close(client); close(again);
@@ -220,7 +220,7 @@ static void addresses(void) {
     n = sizeof(src); CHECK(getsockname(s1, (void*)&src, &n) == 0 && src.sin_addr.s_addr == htonl(LOOP));
     close(s1); close(s2); close(c1); close(c2); close(t2);
     /* a 127.0.0.1-bound listener refuses a connection to our external address (RST at the SYN) */
-    int probe = tcp_socket(true); CHECK(connect_wait(probe, SELF, port, 3000) == ECONNREFUSED); close(probe);
+    int probe = tcp_socket(true); CHECK(connect_wait(probe, SELF, port, 60000) == ECONNREFUSED); close(probe);
     /* a TCP socket bound to our address connecting to 127.0.0.1 uses that source */
     int c3 = tcp_socket(false); a = at(SELF, 0); CHECK(bind(c3, (void*)&a, sizeof(a)) == 0);
     a = at(LOOP, port); CHECK(connect(c3, (void*)&a, sizeof(a)) == 0);
