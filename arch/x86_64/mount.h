@@ -103,6 +103,7 @@ struct mount {
     unsigned fsflags;                  /* MOUNT_F_*: FUSE access policy */
     bool bind;                         /* made by mount(MS_BIND) (or copied from one): source is its directory */
     bool frozen;                       /* its device is a suspended dm device: operations wait at entry (dm.c) */
+    bool going;                        /* somebody is unmounting it, and may wait for its daemon meanwhile */
 };
 void mount_freeze_device(struct block_device* dev, bool freeze);   /* dm suspend/resume: mounts on dev wait / go on */
 /* Lookup helpers for the kernel's policy code (kernel.c hunks). */
@@ -111,6 +112,7 @@ struct mount* mount_by_id(unsigned id);
 bool mount_path(const char* path);                  /* path is inside a mounted filesystem (not the root's) */
 bool disk_file_readonly(const fat32_file_t* file);  /* EROFS for writes to this handle (root or mount) */
 uint64_t disk_file_max_size(const fat32_file_t* file);
+bool mount_waits_for_daemon(const fat32_file_t* file);
 bool mount_write_through(const fat32_file_t* file);   /* FUSE and MS_SYNCHRONOUS mounts: write(2) writes the data out */
 bool mount_statfs_dev(uint64_t dev, uint64_t values[12]); /* statfs for files whose st_dev belongs to a mount */
 bool mount_syscall_targets_mount(struct registers* r);    /* attribute syscalls: route to vfs_call (mnt_vfs_call) */

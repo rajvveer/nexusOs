@@ -19,6 +19,16 @@ bool uaccess_fixup(struct registers* r) {
     return false;
 }
 
+#ifdef NEXUS_DEBUG_KERNEL
+/* A user copy to or from an address outside the program's half: a system call that does not check its arguments first, or
+ * kernel code that uses these functions on a buffer of its own. */
+__attribute__((noinline)) bool uaccess_refused(uint64_t user) {
+    static unsigned told; char text[] = "0000000000000000\n"; uint64_t caller = (uint64_t)__builtin_return_address(0) - kaslr_info.slide;
+    for (unsigned i = 16; i--; caller >>= 4) text[i] = "0123456789ABCDEF"[caller & 15];
+    if (told++ < 64) { vga_print("[64] KDEBUG user copy refused, not a user address; caller "); vga_print(text); }
+    (void)user; return false;
+}
+#endif
 /* Linux fault.c: with SMAP on, a ring-0 access to a user address while RFLAGS.AC is clear is a kernel bug, whatever
  * the page state - it must not be "resolved" (the access would fault again forever on a present page). */
 bool uaccess_smap_violation(const struct registers* r, uint64_t address) {

@@ -106,8 +106,7 @@ static void release_conn(struct conn* c) {
     if (c->chunks) arena_free((uint64_t)c->chunks, 4096);
     arena_free((uint64_t)c, sizeof(*c));
 }
-static struct conn* hold(struct mount* m) { struct conn* c = m->sb; if (c) c->active++; return c; }
-static void put(struct conn* c) { if (!--c->active) release_conn(c); }
+static void waited(struct conn* c) { if (!--c->active) release_conn(c); }   /* a device read's wait is over (it is no mount operation: hold, put) */
 static struct request* new_request(struct conn* c, uint32_t opcode, uint64_t nodeid, uint32_t args, uint32_t out) {
     struct request* r = (void*)arena_alloc(sizeof(*r)); if (!r) return NULL;
     memset(r, 0, sizeof(*r));
@@ -137,15 +136,18 @@ static void enqueue(struct conn* c, struct request* r) {
 }
 /* Queue r and sleep until it is answered; 0 or -errno. r stays the caller's (done_with): r->done unless a signal
  * interrupted the wait after the daemon had read r, which then stays pending and is freed by its reply or the abort.
- * A signal (or SIGKILL) ends the wait with EINTR; a request the daemon has not read yet is withdrawn (Linux does the
- * same; it would also send FUSE_INTERRUPT for one already read). */
+ * Only a fatal signal ends the wait (EINTR); a request the daemon has not read yet is withdrawn. Others wait for the
+ * answer, as on Linux: programs do not expect EINTR from stat() or a page fault that a timer or SIGCHLD hits. */
 static int call(struct conn* c, struct request* r) {
+    /* A page of a mapped file that a system call's handler reaches for: the handler keeps what only the big lock protects,
+     * so nobody waits for the daemon here. The access fails and native_dispatch brings the page in after the handler. */
+    if (task_in_user_access()) { task_set_starved(2); r->done = true; return -11; }
     while (!c->initialized && !c->aborted && r->opcode != INIT)
-        if (task_wait_channel(c) && !c->initialized && !c->aborted) { r->done = true; return -4; }
+        if (task_wait_channel_killable(c) && !c->initialized && !c->aborted) { r->done = true; return -4; }
     if (c->aborted) { r->done = true; return -107; }
     enqueue(c, r);
     while (!r->done) {
-        if (!task_wait_channel(r) || r->done) continue;
+        if (!task_wait_channel_killable(r) || r->done) continue;
         for (struct request** link = &c->queue; *link; link = &(*link)->next)
             if (*link == r) { *link = r->next; if (!c->queue) tell(c, 0); r->done = true; break; }
         return -4;
@@ -193,7 +195,7 @@ static int64_t dev_io(struct input_reader* reader, uint64_t buffer, uint64_t cou
             if (c->queue) break;
             if (!c->mounted && c->initialized) return -19;   /* unmounted: the daemon's loop ends */
             if (flags & 0x800) return -11;
-            c->active++; int e = task_wait_channel(c); put(c); if (e) return e;
+            c->active++; int e = task_wait_channel(c); waited(c); if (e) return e;
         }
         struct request* r = c->queue;
         if (r->in_length > count) return -22;
@@ -356,6 +358,10 @@ static int lookup_child(struct conn* c, uint32_t parent, const char* name, uint3
     done_with(r, e);
     return e;
 }
+static unsigned operations;   /* mount operations in progress, all connections: mount.c keeps the records of unmounted ones meanwhile */
+unsigned fuse_operations(void) { return operations; }
+static struct conn* hold(struct mount* m) { struct conn* c = m->sb; if (c) { c->active++; operations++; } return c; }
+static void put(struct conn* c) { operations--; if (!--c->active) release_conn(c); }
 static int walk(struct conn* c, const char* path, uint32_t* parent_out, const char** leaf, bool want_parent) {
     uint32_t at = 0; char part[256];
     for (const char* p = path;;) {
@@ -753,8 +759,7 @@ static int fu_mount_common(struct mount* m, char* options, bool block) {
 static int fu_mount(struct mount* m, char* options) { return fu_mount_common(m, options, false); }
 static int fub_mount(struct mount* m, char* options) { return fu_mount_common(m, options, true); }
 static int fu_unmount(struct mount* m, bool force) {
-    struct conn* c = m->sb; if (!c) return 0;
-    c->active++;
+    struct conn* c = hold(m); if (!c) return 0;
     if (!c->aborted && !force) {
         for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i);
         if (c->block && c->initialized) { struct request* r = new_request(c, DESTROY, 0, 0, 0); if (r) { int e = call(c, r); done_with(r, e); } }

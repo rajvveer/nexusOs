@@ -94,7 +94,8 @@ for tag, smp, root in CASES:
     problems = []
     if process.returncode != 33: problems.append(f'exit code {process.returncode}')
     problems += [f'forbidden: {bad}' for bad in FORBIDDEN if bad in log]
-    problems += [f'missing: {text}' for text in EXPECT if text not in log]
+    wanted = [f'[64] KABI3 ALL PASSED ({who})' for who in ('user', 'root')] + ['[64] KABI3 CAMPAIGN PASSED'] if area else EXPECT
+    problems += [f'missing: {text}' for text in wanted if text not in log]
     if root == 'ext4' and '[64] PASS native ATA/ext4 root mount' not in log: problems.append('no ext4 root')
     if problems:
         print(f'FAIL {tag}: ' + '; '.join(problems)); print(log[-3000:]); failed.append(tag); continue
