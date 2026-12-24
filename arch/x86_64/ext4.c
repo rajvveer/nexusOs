@@ -123,18 +123,27 @@ static struct pending_free* quarantine;
 static unsigned quarantine_count, quarantine_committed; /* [0, committed) belong to committed transactions */
 #define QUARANTINE_CAP (2 * PFREE_CAP)
 bool ext4_quarantine_full(void) { return quarantine_count + PFREE_CAP > QUARANTINE_CAP; }
+/* kabi3 (LTP): freed blocks are counted free (statfs) but cannot be allocated before the commit (pending) and the
+ * checkpoint (quarantine), and nothing else forced those: once large files were deleted most free space could stay
+ * unusable (ENOSPC with 700 MB free; a failed fallocate deleted afterwards made every later allocation fail). Commit and
+ * checkpoint once a quarter of the free space is held so (Linux: ext4_should_retry_alloc forces a journal commit). */
+static uint64_t quarantine_blocks;
+bool ext4_quarantine_pressure(void) {   /* frees not yet committed (pending) are not allocatable either */
+    uint64_t held = quarantine_blocks + ext4.pending_free; return held > 256 && held * 4 > ext4.free_blocks + ext4.pending_free;
+}
 /* Only frees of transactions that are now checkpointed leave quarantine; a checkpoint taken while a
  * transaction is being committed keeps that transaction's frees (they are not in the emptied log). */
 void ext4_after_checkpoint(void) {
     unsigned keep = quarantine_count - quarantine_committed;
     ext4_move(quarantine, quarantine + quarantine_committed, (uint64_t)keep * sizeof(*quarantine));
     quarantine_count = keep; quarantine_committed = 0;
+    quarantine_blocks = 0; for (unsigned i = 0; i < quarantine_count; i++) quarantine_blocks += quarantine[i].count;
 }
 static void quarantine_add(uint64_t start, uint32_t count) {
     struct pending_free* last = quarantine_count ? &quarantine[quarantine_count - 1] : NULL;
-    if (last && last->start + last->count == start && last->count + (uint64_t)count < 0xFFFFFFFFu) { last->count += count; return; }
+    if (last && last->start + last->count == start && last->count + (uint64_t)count < 0xFFFFFFFFu) { last->count += count; quarantine_blocks += count; return; }
     if (quarantine_count == QUARANTINE_CAP) { ext4_fail("free-block quarantine overflow"); return; }
-    quarantine[quarantine_count++] = (struct pending_free){start, count};
+    quarantine[quarantine_count++] = (struct pending_free){start, count}; quarantine_blocks += count;
 }
 /* Allowed length of [start, start+len) before a quarantined block; 0 if start itself is quarantined
  * (then *resume is the first block after that range). */

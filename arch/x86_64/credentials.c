@@ -477,7 +477,7 @@ int64_t credentials_call(struct registers* r) {
     case 38:
         if (r->rsi != 1 || r->rdx || r->r10 || r->r8) return -22;
         active->no_new_privs = true; return 0;
-    case 39: return r->rsi || r->rdx || r->r10 || r->r8 ? -22 : active->no_new_privs;
+    case 39: return r->rsi || r->rdx || r->r10 || r->r8 ? -22 : (int)active->no_new_privs;   /* kabi3: (int) - kernel `bool` is an enum (unsigned int), and `? -22 : bool` made -22 the positive 0xFFFFFFEA (LTP prctl02 #9) */
     case 22: return seccomp_set_mode_prctl(r->rsi, r->rdx); /* PR_SET_SECCOMP (Linux ignores arg4/arg5 here) */
     case 21: return r->rsi || r->rdx || r->r10 || r->r8 ? -22 : seccomp_get_mode(); /* PR_GET_SECCOMP */
     case 15: {
@@ -493,11 +493,7 @@ int64_t credentials_call(struct registers* r) {
     case 1: return kabi_pdeath_set(r->rsi);   /* PR_SET_PDEATHSIG (kabi.c) */
     case 2: return kabi_pdeath_get(r->rsi);   /* PR_GET_PDEATHSIG */
     case 0x59616d61: task_set_ptracer((int64_t)r->rsi); return 0; /* PR_SET_PTRACER (Yama): declare an allowed tracer */
-    default: {
-        static unsigned unsupported_logged; if (unsupported_logged >= 3) return -38; unsupported_logged++;
-        char operation[24]; number64(r->rdi, operation);
-        vga_print("[64] Unsupported prctl operation="); vga_print(operation); vga_print("\n"); return -38;
-    }
+    default: { int64_t kabi3_prctl(struct registers* r); return kabi3_prctl(r); }   /* the rest of prctl, EINVAL for unknown options (kabi3x.c) */
     }
     return -38;
 }

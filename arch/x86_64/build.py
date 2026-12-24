@@ -527,6 +527,8 @@ def build(debug=False):
         HERE / 'kabi_user.c', '-o', OUT / 'kabi_user.elf')  # Linux ABI conformance: timers, signalfd, pidfd, clone3 (tests/test_x64_kabi.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kabi2_user.c', '-o', OUT / 'kabi2_user.elf')  # SysV IPC, Landlock, mount API, fdinfo, RLIMIT_SIGPENDING (tests/test_x64_kabi.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'kabi3_user.c', '-o', OUT / 'kabi3_user.elf')  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kguard_user.c', '-o', OUT / 'kguard_user.elf')  # kguard oops containment (tests/test_x64_kguard.py)
     for program in ('stab_user', 'nexus_bugreport', 'fuzz_user'):  # watchdog/crash-log/debug-kernel campaign (tests/test_x64_stab.py); bug report collector; fuzzing (tests/test_x64_fuzz.py)
@@ -669,7 +671,7 @@ def build(debug=False):
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr', 'random', 'watchdog', 'crashlog', 'lockdep', 'memdebug'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR; random numbers (random.h); lockup watchdog; persistent crash log; debug-kernel checks (kdebug.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
+    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi', 'iouring', 'kabi3', 'mqueue', 'kabi3x', 'aio'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl; io_uring, rseq, statmount, mqueue, AIO
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'seat.c', '-o', OUT / 'seat.o'); drivers.append(OUT / 'seat.o')  # the seat's console user (device access)
     for source in ('ata', 'fat32', 'string', 'rtc', 'pci', 'net', 'arp', 'ip', 'icmp', 'udp', 'tcp', 'firewall'):
@@ -756,7 +758,8 @@ def build(debug=False):
         'put', OUT / 'events_user.elf', 'bin/events64',
         'put', OUT / 'namespaces_user.elf', 'bin/namespaces64',
         'put', OUT / 'unix_user.elf', 'bin/unix64',
-        'put', OUT / 'runtime/COPYRIGHT.glibc', 'share/licenses/glibc.txt']
+        'put', OUT / 'runtime/COPYRIGHT.glibc', 'share/licenses/glibc.txt',
+        'put', OUT / 'runtime/COPYRIGHT.libgcc', 'share/licenses/libgcc.txt']   # kabi3 r3: libgcc_s.so.1 (runtime.py)
     for library in runtime.LIBRARIES:
         install += ['put', OUT / 'runtime' / library, 'lib/x86_64-linux-gnu/' + library]
     install += ['put', OUT / 'runtime/ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2']
@@ -770,6 +773,7 @@ def build(debug=False):
         'put', OUT / 'nsfs_user.elf', 'bin/nsfs64',  # nsfs magic links + setns (tests/test_x64_nsfs.py)
         'put', OUT / 'kabi_user.elf', 'bin/kabi64',  # Linux ABI conformance (tests/test_x64_kabi.py)
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
+        'put', OUT / 'kabi3_user.elf', 'bin/kabi3',  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
         'put', OUT / 'kguard_user.elf', 'bin/kguard64',  # kguard oops containment (tests/test_x64_kguard.py)
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
         'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)

@@ -37,6 +37,7 @@ ap.add_argument('--accel', default='tcg', choices=['tcg', 'whpx'])
 ap.add_argument('--linux', action='store_true')
 ap.add_argument('--linux-every', type=int, default=1)
 ap.add_argument('--seed', type=int, default=None)
+ap.add_argument('--smp', type=int, default=1)   # CPUs of the guest (kabi3)
 args = ap.parse_args()
 WORK = args.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)
 seed = args.seed if args.seed is not None else int(time.time())
@@ -65,7 +66,7 @@ def prepare(name, marker):
 
 def start(disk, tag):
     serial = WORK / (tag + '.log'); serial.unlink(missing_ok=True)
-    cmd = [QEMU, *ACCEL[args.accel], '-m', '128', '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
+    cmd = [QEMU, *ACCEL[args.accel], '-smp', str(args.smp), '-m', '128', '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
            '-drive', f'file={disk},format=raw,if=ide', '-boot', 'a', '-display', 'none', '-vga', 'none', '-device', 'virtio-vga',
            '-serial', f'file:{serial}', '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4']
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)

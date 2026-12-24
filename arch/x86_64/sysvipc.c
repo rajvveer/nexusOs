@@ -99,6 +99,7 @@ struct shm_segment {
 struct ipc_limits {   /* per IPC namespace (Linux ipc_namespace sc_* / msg_ctl* / shm_ctl*) */
     bool set; int32_t sem[4]; int32_t msgmax, msgmnb, msgmni, shmmni, shm_rmid_forced; uint64_t shmmax, shmall;
     uint64_t shm_pages; uint32_t used_sems; uint16_t next_seq[KINDS];
+    int32_t next_id[KINDS];   /* kabi3: kernel.{sem,msg,shm}_next_id (-1: none) */
 };
 #define NS_SLOTS 256
 static struct ipc_limits limits[NS_SLOTS];
@@ -113,6 +114,7 @@ static struct ipc_limits* ns_limits(uint32_t ns) {
         memset(l, 0, sizeof(*l)); l->set = true;
         l->sem[0] = SEMMSL_DEFAULT; l->sem[1] = SEMMNS_DEFAULT; l->sem[2] = SEMOPM_DEFAULT; l->sem[3] = SEMMNI_DEFAULT;
         l->msgmax = 8192; l->msgmnb = 16384; l->msgmni = 32000; l->shmmni = 4096;
+        for (unsigned k = 0; k < KINDS; k++) l->next_id[k] = -1;
         l->shmmax = l->shmall = ~0ULL - (1ULL << 24);
     }
     return l;
@@ -154,9 +156,14 @@ static bool publish(unsigned kind, struct ipc_object* o, int32_t key, unsigned m
     uint32_t ns = current_ns(); struct ipc_limits* l = ns_limits(ns);
     unsigned index = 0;
     for (struct ipc_object* c = objects[kind]; c; c = c->next) if (c->ns == ns && c->index == index) index++;   /* sorted by index */
+    int32_t wanted = l->next_id[kind]; l->next_id[kind] = -1;
+    if (wanted >= 0) {   /* kabi3: the lowest free index at or above that identifier's */
+        index = (unsigned)wanted & 0x7FFF;
+        for (bool taken = true; taken;) { taken = false; for (struct ipc_object* c = objects[kind]; c; c = c->next) if (c->ns == ns && c->index == index) { taken = true; index++; break; } }
+    }
     if (index >= IPCMNI) return false;
-    o->ns = ns; o->index = index; o->key = key; o->mode = mode & 0777; o->seq = l->next_seq[kind];
-    l->next_seq[kind] = l->next_seq[kind] >= SEQ_MAX ? 0 : l->next_seq[kind] + 1;
+    o->ns = ns; o->index = index; o->key = key; o->mode = mode & 0777; o->seq = wanted >= 0 ? (uint16_t)((uint32_t)wanted >> 15) : l->next_seq[kind];
+    if (wanted < 0) l->next_seq[kind] = l->next_seq[kind] >= SEQ_MAX ? 0 : l->next_seq[kind] + 1;
     o->id = (int32_t)((uint32_t)o->seq << 15 | index);
     o->uid = o->cuid = euid(); o->gid = o->cgid = egid(); o->ctime = now_seconds(); o->references = 1;
     struct ipc_object** link = &objects[kind];
@@ -568,7 +575,7 @@ static int64_t shmget_call(int32_t key, uint64_t size, uint32_t flags) {
     uint32_t ns = current_ns(); struct ipc_limits* l = ns_limits(ns);
     struct ipc_object* found; int error = lookup_key(SHM, key, flags, &found); if (error) return error;
     if (found) return size > ((struct shm_segment*)found)->size ? -22 : found->id;
-    if (flags & SHM_HUGETLB) return -12;   /* no huge pages here */
+    if (flags & SHM_HUGETLB) return -22;   /* no huge pages here (kabi3: Linux without hugetlbfs: no hstate, EINVAL) */
     uint64_t pages = (size + PAGE - 1) / PAGE;
     if (size < 1 || size > l->shmmax) return -22;
     if (l->shm_pages + pages < l->shm_pages || l->shm_pages + pages > l->shmall) return -28;
@@ -658,6 +665,15 @@ static int64_t shmctl_call(int64_t id, int64_t command, uint64_t argument) {
     }
     return -22;
 }
+/* kabi3: kcmp(KCMP_SYSVSEM) - does the process have a SEM_UNDO list (Linux sysvsem.undo_list, NULL until SEM_UNDO)? */
+bool sysvipc_has_undo(uint32_t pid) {
+    if (!in_use[SEM]) return false;
+    for (struct ipc_object* o = objects[SEM]; o; o = o->next)
+        for (struct sem_undo* u = ((struct sem_set*)o)->undos; u; u = u->next) if (u->pid == pid) return true;
+    return false;
+}
+/* kabi3: unshare(CLONE_SYSVSEM) and unshare(CLONE_NEWIPC) apply and drop the caller's SEM_UNDO adjustments (Linux exit_sem) */
+void sysvipc_unshare_sem(uint32_t pid) { if (in_use[SEM]) sem_exit(pid); }
 /* process.c terminate: SEM_UNDO; kernel.shm_rmid_forced removes the exiting process's unattached segments */
 void sysvipc_exit(uint32_t pid) {
     if (!in_use[SEM] && !in_use[SHM]) return;
@@ -672,14 +688,17 @@ void sysvipc_exit(uint32_t pid) {
 
 /* ---- /proc/sysvipc and /proc/sys/kernel (procext.c) ---- */
 uint32_t sysvipc_proc_mode(const char* name) {   /* 0: not a System V IPC entry */
+    { uint32_t mode = kabi3_proc_mode(name); if (mode) return mode; }   /* kernel.io_uring_*, fs.mqueue.* (kabi3.c) */
     static const char* const tables[] = {"sysvipc/shm", "sysvipc/sem", "sysvipc/msg"};
     static const char* const sysctls[] = {"sys/kernel/sem", "sys/kernel/msgmax", "sys/kernel/msgmnb", "sys/kernel/msgmni",
-                                          "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced"};
+                                          "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced",
+                                          "sys/kernel/sem_next_id", "sys/kernel/msg_next_id", "sys/kernel/shm_next_id"};
     for (unsigned i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) if (!strcmp(name, tables[i])) return 0100444;
     for (unsigned i = 0; i < sizeof(sysctls) / sizeof(sysctls[0]); i++) if (!strcmp(name, sysctls[i])) return 0100644;
     return 0;
 }
 int sysvipc_proc_text(const char* name, char* out, unsigned capacity) {
+    if (kabi3_proc_mode(name)) return kabi3_proc_text(name, out, capacity);
     uint32_t ns = current_ns(); struct ipc_limits* l = ns_limits(ns); unsigned used = 0;
     shm_reap();
     if (!strcmp(name, "sysvipc/shm")) {
@@ -717,6 +736,9 @@ int sysvipc_proc_text(const char* name, char* out, unsigned capacity) {
     else if (!strcmp(name, "sys/kernel/shmall")) used = kfmt(out, capacity, 0, "%lu\n", l->shmall);
     else if (!strcmp(name, "sys/kernel/shmmni")) used = kfmt(out, capacity, 0, "%d\n", l->shmmni);
     else if (!strcmp(name, "sys/kernel/shm_rmid_forced")) used = kfmt(out, capacity, 0, "%d\n", l->shm_rmid_forced);
+    else if (!strcmp(name, "sys/kernel/sem_next_id")) used = kfmt(out, capacity, 0, "%d\n", l->next_id[SEM]);
+    else if (!strcmp(name, "sys/kernel/msg_next_id")) used = kfmt(out, capacity, 0, "%d\n", l->next_id[MSG]);
+    else if (!strcmp(name, "sys/kernel/shm_next_id")) used = kfmt(out, capacity, 0, "%d\n", l->next_id[SHM]);
     else return -2;
     return (int)used;
 }
@@ -733,7 +755,14 @@ static bool parse_numbers(const char* text, uint64_t* values, unsigned count) {
 }
 /* A sysctl write (proc.c checked root and the mode): Linux's ranges (proc_dointvec_minmax / proc_doulongvec_minmax). */
 int64_t sysvipc_sysctl_write(const char* name, const char* value) {
+    if (kabi3_proc_mode(name)) return kabi3_sysctl_write(name, value);
     struct ipc_limits* l = ns_limits(current_ns()); uint64_t v[4];
+    if (!strcmp(name, "sys/kernel/sem_next_id") || !strcmp(name, "sys/kernel/msg_next_id") || !strcmp(name, "sys/kernel/shm_next_id")) {
+        const char* t = value; while (*t == ' ') t++;
+        bool negative = *t == '-'; if (negative) t++;
+        if (!parse_numbers(t, v, 1) || v[0] > 0x7FFFFFFF) return -22;
+        l->next_id[name[11] == 's' ? (name[12] == 'e' ? SEM : SHM) : MSG] = negative ? -1 : (int32_t)v[0]; return 0;
+    }
     if (!strcmp(name, "sys/kernel/sem")) {
         if (!parse_numbers(value, v, 4)) return -22;
         for (unsigned i = 0; i < 4; i++) if (v[i] > 0x7FFFFFFF) return -22;
@@ -743,7 +772,7 @@ int64_t sysvipc_sysctl_write(const char* name, const char* value) {
     }
     if (!strcmp(name, "sys/kernel/shmmax") || !strcmp(name, "sys/kernel/shmall")) {
         if (!parse_numbers(value, v, 1)) return -22;
-        if (name[11] == 'm') l->shmmax = v[0]; else l->shmall = v[0];
+        if (!strcmp(name, "sys/kernel/shmmax")) l->shmmax = v[0]; else l->shmall = v[0];   /* kabi3: name[11] was 's' for both (LTP shmget02) */
         return 0;
     }
     if (!parse_numbers(value, v, 1) || v[0] > 0x7FFFFFFF) return -22;

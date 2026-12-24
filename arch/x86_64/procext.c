@@ -12,7 +12,7 @@ static const char* const globals[] = {
     "stat", "uptime", "loadavg", "version", "filesystems", "mounts", "sys/",
     "sys/fs/", "sys/fs/inotify/", "sys/fs/inotify/max_user_watches", "sys/fs/inotify/max_user_instances",
     "sys/fs/inotify/max_queued_events", "sys/fs/file-max", "sys/fs/nr_open",
-    "sys/kernel/", "sys/kernel/osrelease", "sys/kernel/ostype", "sys/kernel/hostname", "sys/kernel/pid_max",
+    "sys/kernel/", "sys/kernel/osrelease", "sys/kernel/ostype", "sys/kernel/hostname", "sys/kernel/domainname", "sys/kernel/pid_max",
     "sys/kernel/threads-max", "sys/kernel/ngroups_max", "sys/kernel/cap_last_cap", "sys/kernel/unprivileged_userns_clone",
     "sys/kernel/random/", "sys/kernel/random/boot_id", "sys/kernel/random/entropy_avail", "sys/kernel/random/poolsize",   /* random.c */
     "sys/kernel/random/urandom_min_reseed_secs", "sys/kernel/random/uuid", "sys/kernel/random/write_wakeup_threshold",
@@ -39,14 +39,20 @@ static const char* const globals[] = {
     "sys/kernel/msgmni", "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced",
     "interrupts", "timer_list", "cgroups",                                                     /* tick.c: interrupt counts, tickless idle state */
     "pressure/", "pressure/memory", "pressure/cpu", "pressure/io",   /* PSI: no stall accounting (all zero); triggers are accepted and never fire (Android lmkd) */
+    "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/kernel/tainted", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
+    "sys/fs/pipe-max-size", "sys/fs/pipe-user-pages-soft", "sys/fs/pipe-user-pages-hard", "sys/fs/lease-break-time", "sys/fs/leases-enable",
+    "sys/kernel/version", "sys/kernel/printk", "sys/kernel/core_pattern", "sys/kernel/core_uses_pid", "sys/kernel/keys/",
+    "sys/kernel/keys/root_maxkeys", "sys/kernel/keys/root_maxbytes", "sys/kernel/keys/maxkeys", "sys/kernel/keys/maxbytes",
+    "sys/kernel/keys/gc_delay", "sys/kernel/msg_next_id", "sys/kernel/sem_next_id", "sys/kernel/shm_next_id",   /* kabi3.c, sysvipc.c */
+    "sys/fs/mqueue/msg_max", "sys/fs/mqueue/msgsize_max", "sys/fs/mqueue/msg_default", "sys/fs/mqueue/msgsize_default",
 };
 unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
 #define GLOBALS (sizeof(globals) / sizeof(globals[0]))
 static const char* const process_files[] = {"status", "stat", "statm", "cmdline", "comm", "environ", "maps", "mounts", "mountinfo", "oom_score_adj", "mem",
-                                            "smaps", "smaps_rollup", "oom_score", "kstack", "cgroup"};
+                                            "smaps", "smaps_rollup", "oom_score", "kstack", "cgroup", "syscall"};
 #define TASK_FILES (sizeof(process_files) / sizeof(process_files[0]))
-enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, KSTACK, CGROUP };
+enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, KSTACK, CGROUP, SYSCALL };
 
 static unsigned entry_length(const char* entry) { unsigned n = strlen(entry); return n && entry[n - 1] == '/' ? n - 1 : n; }
 int procext_global(const char* path) {
@@ -93,6 +99,7 @@ int procext_task(const char* name) {
     return -1;
 }
 const char* procext_task_name(unsigned index) { return index < TASK_FILES ? process_files[index] : NULL; }
+bool procext_task_zombie(unsigned index) { return index == STATUS || index == STAT || index == STATM || index == CMDLINE || index == COMM; }   /* kabi3 */
 static bool vm_sysctl(unsigned index) { return index < GLOBALS && !strncmp(globals[index], "sys/vm/", 7) && globals[index][7] && strcmp(globals[index], "sys/vm/overcommit_memory") && strcmp(globals[index], "sys/vm/max_map_count"); }
 uint32_t procext_mode(bool task, unsigned index) {
     if (!task && index >= NETPROC_BASE) return netproc_mode(index - NETPROC_BASE);
@@ -348,7 +355,7 @@ static void memory_range(struct output* out, struct address_space* space, uint64
     }
 }
 static void task_file(struct output* out, unsigned index, uint32_t tid, bool thread) {
-    struct task_info info; if (!task_info(tid, thread, &info)) { out->error = -3; return; }
+    struct task_info info; if (!task_info(tid, thread, &info) && (thread || !task_zombie_info(tid, &info))) { out->error = -3; return; }   /* kabi3: zombies */
     uint64_t stack = 0, data = 0, size = info.space ? space_virtual_bytes(info.space, &stack, &data) : 0;
     uint64_t resident = info.space ? space_resident_pages(info.space) : 0, swapped = 0;
     if (index == STATUS && info.space) { struct vm_usage usage; vm_space_usage(info.space, &usage); swapped = usage.swap; }
@@ -357,7 +364,7 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
     switch (index) {
     case STATUS:
         text(out, "Name:\t"); text(out, info.name); text(out, "\nState:\t"); emit(out, &info.state, 1);
-        text(out, info.state == 'R' ? " (running)" : info.state == 'T' ? " (stopped)" : info.state == 'D' ? " (disk sleep)" : " (sleeping)");
+        text(out, info.state == 'R' ? " (running)" : info.state == 'T' ? " (stopped)" : info.state == 'D' ? " (disk sleep)" : info.state == 'Z' ? " (zombie)" : " (sleeping)");
         text(out, "\nTgid:\t"); decimal(out, pid); text(out, "\nNgid:\t0\nPid:\t"); decimal(out, thread ? id : pid);
         text(out, "\nPPid:\t"); decimal(out, ppid); text(out, "\nTracerPid:\t0\nUid:");
         for (unsigned k = 0; k < 4; k++) { text(out, "\t"); decimal(out, info.uid[k]); }
@@ -429,6 +436,12 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
     case MOUNTINFO: mountinfo(out); break;
     case OOM_SCORE_ADJ: signed_decimal(out, info.oom_score_adj); text(out, "\n"); break;
     case OOM_SCORE: { uint64_t score = 0; if (info.space) reclaim_oom_badness(info.space, info.oom_score_adj, &score); decimal(out, score); text(out, "\n"); break; }
+    case SYSCALL: {   /* kabi3: Linux proc_pid_syscall (ptrace access) */
+        if (!task_inspect_allowed(tid)) { out->error = -13; break; }
+        char line[200]; int n = task_syscall_text(thread ? info.tid : info.pid, line, sizeof(line));
+        if (n < 0) out->error = n; else emit(out, line, (uint64_t)n);
+        break;
+    }
     case SMAPS: case SMAPS_ROLLUP: {   /* reads the live space (Linux binds it at open; proc.c does that for maps) */
         if (!task_inspect_allowed(tid)) { out->error = -13; break; }   /* addresses: ptrace read access, like maps */
         char* buffer = (void*)page_alloc(); if (!buffer) { out->error = -12; break; }

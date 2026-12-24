@@ -46,7 +46,7 @@ void nsobj_retain(unsigned type, unsigned slot) {
 void nsobj_release(unsigned type, unsigned slot) {
     struct nsobj* ns = slot_of(type, slot);
     if (!slot || --ns->references) return;
-    if (type == NSOBJ_IPC) sysvipc_namespace_gone(slot);
+    if (type == NSOBJ_IPC) { sysvipc_namespace_gone(slot); mqueue_namespace_gone(slot); }
     if (ns->owner) namespace_release(ns->owner);
     ns->owner = NULL;
 }

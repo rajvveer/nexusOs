@@ -307,6 +307,29 @@ void disk_shutdown(void) { random_seed_save(); boot_keymap_sync(); if (posix) ex
 void disk_test_poweroff_after(unsigned commits) { if (posix) ext4_test_poweroff_after_commits = commits; }
 
 /* ------------------------------------------------------------------ node creation */
+/* ---- kabi3: O_TMPFILE (kernel.c file_open_tmpfile / kernel_link_tmpfile) ----
+ * The inode is born on ext4's orphan list without a name (as staged downloads are), owned as a created file would be
+ * (umask, a set-group-ID directory's group, S_ISGID dropped for a non-member); linking gives it the leaf of path. */
+int disk_create_tmpfile(const char* directory, const char* name_path, uint32_t mode, fat32_file_t* out) {
+    if (!posix) return -95;
+    mode = S_IFREG | (mode & 07777 & ~filesystem_umask());
+    uint32_t uid = fsuid(), gid = fsgid();
+    fat32_file_t dir;
+    if (!ext4_lookup(directory, &dir) && (dir.mode & S_ISGID)) gid = dir.gid;
+    if ((mode & S_ISGID) && !credentials_in_group(credentials_current(), gid, false) && !capable(CAP_FSETID)) mode &= ~S_ISGID;
+    return ext4_create_unlinked(name_path, mode, uid, gid, out);
+}
+int disk_link_tmpfile(fat32_file_t* file, const char* path) {
+    if (!posix) return -95;
+    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    fat32_file_t dir; int error = ext4_lookup(parent, &dir); if (error) return error;
+    if (!dir.is_dir) return -20;
+    const char* leaf = path + strlen(path); while (leaf > path && leaf[-1] != '/') leaf--;
+    if (!*leaf) return -17;
+    if (strlen(leaf) > FAT32_LFN_MAX) return -36;
+    strcpy(file->name, leaf); file->parent = dir.ino;
+    return ext4_link_unlinked(file, false);
+}
 int disk_create_node(const char* path, uint32_t mode, uint32_t rdev, const char* target, fat32_file_t* out) {
     uint32_t type = mode & S_IFMT;
     if (!posix) {
@@ -420,7 +443,12 @@ static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_o
 static int refresh_everywhere(fat32_file_t* file) { file_refresh_views(file); return 0; }
 static int do_chmod(struct path_target* t, uint64_t mode) {
     if (!t->disk && !t->bound && proc_path(t->path) && capable(CAP_FOWNER)) return 0;   /* root's chmod of a proc file (Android init: /proc/cmdline 0440): accepted, the synthesized modes stay */
-    if (!t->disk) return t->bound || proc_path(t->path) || device_lookup(t->path) >= 0 ? -1 : -2;
+    if (!t->disk) {   /* kabi3: /dev/shm (shmfs) names and memory files take chmod on an ext4 root too (LTP's lib chmods its /dev/shm area) */
+        struct regular_view view;
+        if (t->bound && fd_regular(t->bound, &view) == 2) return memory_file_chmod(view.memory, mode & 07777);
+        if (!t->bound && shm_path(t->path)) return shm_chmod_path(t->path, (uint32_t)mode);
+        return t->bound || proc_path(t->path) || device_lookup(t->path) >= 0 ? -1 : -2;
+    }
     if (!posix) {
         /* vfat: the synthesized permission bits cannot change */
         struct linux_stat st; int error = kernel_resolved_stat(t->path, NULL, false, &st);
@@ -432,17 +460,22 @@ static int do_chmod(struct path_target* t, uint64_t mode) {
     if (!owner_or_capable(&t->file)) return -1;
     if ((t->file.mode & S_IFMT) == S_IFLNK) return -95;
     mode &= 07777;
-    if ((mode & S_ISGID) && (t->file.mode & S_IFMT) != S_IFDIR && !credentials_in_group(credentials_current(), t->file.gid, false) && !capable(CAP_FSETID)) mode &= ~S_ISGID;
+    if ((mode & S_ISGID) && !credentials_in_group(credentials_current(), t->file.gid, false) && !capable(CAP_FSETID)) mode &= ~S_ISGID;   /* (directories too: LTP chmod05) */
     struct ext4_attr attr = {.valid = EXT4_ATTR_MODE, .mode = (uint32_t)mode};
     int error = ext4_setattr(&t->file, &attr); if (error) return error;
     return refresh_everywhere(&t->file);
+}
+/* kabi3: chmod/chown/utimes on the ext4 root report IN_ATTRIB as the FAT path (fsext.c) does (LTP inotify, Aurora Files). */
+static int attrib_event(int error, struct path_target* t) {
+    if (!error && t->disk && inotify_watches) inotify_event(t->path, &t->file, IN_ATTRIB, 0);
+    return error;
 }
 int vfs_fchmod(void* description, uint64_t mode) {
     struct open_file* f = description; fat32_file_t* disk = kernel_file_disk(f);
     if (!disk) return -1;
     struct path_target t; t.bound = f; t.disk = true; t.file = *disk; strcpy(t.path, fd_internal_path(f));
     if (posix) ext4_refresh(&t.file);
-    return do_chmod(&t, mode);
+    return attrib_event(do_chmod(&t, mode), &t);
 }
 static int do_chown(struct path_target* t, uint32_t user_uid, uint32_t user_gid) {
     struct pipe_end* pipe = fd_anonymous_pipe(t->bound);
@@ -503,6 +536,7 @@ static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t 
     fat32_file_t existing;
     if (!ext4_lookup(path, &existing)) return -17;
     if ((error = disk_parent_access(path))) return error;
+    if (source.file.detached) return kernel_link_tmpfile(&source.file, path);   /* kabi3: an O_TMPFILE inode (else ENOENT) */
     if ((error = ext4_link(&source.file, path))) return error;
     return refresh_everywhere(&source.file);
 }
@@ -633,7 +667,8 @@ static int do_statx(uint64_t dirfd, uint64_t address, uint64_t flags, uint64_t m
     x.rdev_minor = (uint32_t)((st.rdev & 0xFF) | ((st.rdev >> 12) & ~0xFFULL));
     x.dev_major = (uint32_t)(((st.dev >> 8) & 0xFFF) | ((st.dev >> 32) & ~0xFFFULL));
     x.dev_minor = (uint32_t)((st.dev & 0xFF) | ((st.dev >> 12) & ~0xFFULL));
-    x.mnt_id = st.dev; x.mask |= 0x1000;
+    x.mnt_id = 20 + st.dev; x.mask |= 0x1000;   /* the mountinfo id (mount.c), as fsext.c statx */
+    if (mask & 0x4000) { x.mask = (x.mask & ~0x1000U) | 0x4000; x.mnt_id += 0x80000000ULL; }   /* STATX_MNT_ID_UNIQUE (statmount, kabi3.c) */
     if (t.disk && posix) {
         if (t.file.btime) { ts_set(&x.btime, t.file.btime / 1000000000LL, (uint64_t)(t.file.btime % 1000000000LL)); x.mask |= 0x800; }
         x.attributes_mask = 0x10 | 0x20 | 0x40 | 0x4 | 0x800;
@@ -669,10 +704,23 @@ static int do_access(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t f
 static int do_fallocate(uint64_t fd, uint64_t mode, int64_t offset, int64_t length) {
     struct open_file* f = kernel_file(fd); if (!f) return -9;
     fat32_file_t* disk = kernel_file_disk(f);
-    if (!disk) return kernel_file_memory(f) ? -95 : -19;
+    if (!disk) {   /* kabi3: memfd/shmem files (Linux shmem_fallocate; LTP memfd_create01) */
+        struct memory_file* memory = kernel_file_memory(f); if (!memory) return -19;
+        if (offset < 0 || length <= 0) return -22;
+        if (!(fd_status_flags(f) & 3)) return -9;
+        if ((mode & ~3ULL) || ((mode & 2) && !(mode & 1))) return -95;   /* KEEP_SIZE, PUNCH_HOLE|KEEP_SIZE only */
+        if ((uint64_t)offset + (uint64_t)length < (uint64_t)offset) return -27;
+        if (mode & 2) return memory_file_punch(memory, (uint64_t)offset, (uint64_t)length);   /* (F_SEAL_WRITE: EPERM there) */
+        uint64_t end = (uint64_t)offset + (uint64_t)length;
+        /* the range reads as zeros and the size grows unless KEEP_SIZE (F_SEAL_GROW: EPERM in truncate); pages are not
+         * reserved ahead - they fault in on use */
+        return !(mode & 1) && end > memory->size ? memory_file_truncate(memory, end) : 0;
+    }
     if (offset < 0 || length <= 0) return -22;
+    if (!(fd_status_flags(f) & 3)) return -9;   /* kabi3: Linux vfs_fallocate: a descriptor open for writing (LTP fallocate02) */
     if (disk->is_dir) return -21;
     if (!posix) return -95;
+    if (!(mode & 1) && (uint64_t)offset + (uint64_t)length > task_file_size_limit()) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }   /* RLIMIT_FSIZE */
     struct memory_file* cache = kernel_file_memory(f);
     if (cache) { int error = memory_file_sync(cache, 0, ~0ULL); if (error) return error; *disk = cache->disk; }
     /* An orphan is never written back, so a cut made in its cache alone (O_TRUNC, ftruncate after unlink) still
@@ -802,7 +850,7 @@ int64_t vfs_call(struct registers* r) {
         if (flags & ~(0x100ULL | 0x1000ULL)) return -22;
         if ((error = target_at(dirfd, path, !(flags & 0x100), (flags & 0x1000) != 0, &t))) return error;
         if ((flags & 0x100) && t.disk && t.file.native_kind == 2) return -95;
-        return do_chmod(&t, mode);
+        return attrib_event(do_chmod(&t, mode), &t);
     }
     case 92: case 94: case 260: {
         uint64_t dirfd = r->rax == 260 ? r->rdi : (uint64_t)-100, path = r->rax == 260 ? r->rsi : r->rdi;
@@ -810,10 +858,11 @@ int64_t vfs_call(struct registers* r) {
         uint64_t flags = r->rax == 260 ? r->r8 : r->rax == 94 ? 0x100 : 0;
         if (flags & ~(0x100ULL | 0x1000ULL)) return -22;
         if ((error = target_at(dirfd, path, !(flags & 0x100), (flags & 0x1000) != 0, &t))) return error;
-        return do_chown(&t, (uint32_t)uid, (uint32_t)gid);
+        return attrib_event(do_chown(&t, (uint32_t)uid, (uint32_t)gid), &t);
     }
     case 93: {
         struct open_file* f = kernel_file(r->rdi); if (!f) return -9;
+        if (fd_status_flags(f) & 0x200000) return -9;   /* kabi3: no fchown through O_PATH */
         fat32_file_t* disk = kernel_file_disk(f);
         if (!disk && (fifo_description(f) || fd_anonymous_pipe(f))) {
             t.bound = f; t.disk = false;
@@ -823,7 +872,7 @@ int64_t vfs_call(struct registers* r) {
         if (!disk) return kernel_file_memory(f) ? 0 : -1;
         t.bound = f; t.disk = true; t.file = *disk; strcpy(t.path, fd_internal_path(f));
         if (posix) ext4_refresh(&t.file);
-        return do_chown(&t, (uint32_t)r->rsi, (uint32_t)r->rdx);
+        return attrib_event(do_chown(&t, (uint32_t)r->rsi, (uint32_t)r->rdx), &t);
     }
     case 86: return do_link((uint64_t)-100, r->rdi, (uint64_t)-100, r->rsi, 0);
     case 265: return do_link(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
@@ -837,7 +886,7 @@ int64_t vfs_call(struct registers* r) {
             times[0] = sec_to_ns((int64_t)uget64(value), 0); times[1] = sec_to_ns((int64_t)uget64(value + 8), 0);
         } else if ((error = read_timeval(value, times))) return error;
         if ((error = target_at(dirfd, path, true, false, &t))) return error;
-        return do_utimes(&t, times[0], times[1]);
+        return attrib_event(do_utimes(&t, times[0], times[1]), &t);
     }
     case 280: {
         uint64_t flags = r->r10;
@@ -845,7 +894,7 @@ int64_t vfs_call(struct registers* r) {
         if (r->rdx) { if ((error = read_timespec(r->rdx, times))) return error; }
         else times[0] = times[1] = UTIME_NOW_NS;
         if ((error = target_at(r->rdi, r->rsi, !(flags & 0x100), !r->rsi || (flags & 0x1000), &t))) return error;
-        return do_utimes(&t, times[0], times[1]);
+        return attrib_event(do_utimes(&t, times[0], times[1]), &t);
     }
     case 332: return do_statx(r->rdi, r->rsi, r->rdx, r->r10, r->r8);
     case 269: return do_access(r->rdi, r->rsi, r->rdx, 0);

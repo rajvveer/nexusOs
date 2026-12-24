@@ -232,10 +232,11 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   timer_create exist now), X11 PRIMARY selection (zwp_primary_selection_v1), an Aurora Wi-Fi tab screenshot test;
   Wine 10.0's winewayland has no wl_data_device (no clipboard/drag and drop for Wayland Wine windows) and HTAs cannot
   create unsafe ActiveX objects (FSO);
-  **kernel/ABI**: POSIX message queues, statmount/listmount, io_uring, rseq (deliberate); idle wake-ups are down to ~0.4/s
-  (wave 3, perf3: event-driven quiet-network timers with a 10 s NIC-watchdog pass, kswapd without a timer, 60 s cap);
-  the big kernel lock still bounds Chrome's cold start and loaded-page cursor spikes (perf3 section; the quiet-host
-  re-take on the merged tree is open: tests/perf_quiet_retake.py); USB autosuspend, battery charge thresholds
+  **kernel/ABI**: io_uring DEFER_TASKRUN deferral, io_uring futex-wait ordering, SO_ZEROCOPY/SO_TIMESTAMPING, the remaining
+  liburing and LTP failures (LTP 93.8% applicable after kabi3 round 3), path names over 512 bytes (FAT32_PATH_MAX) and the
+  ENOSYS calls listed in the kabi3 section; idle wake-ups are down to ~0.4/s (perf3: event-driven quiet-network timers with
+  a 10 s NIC-watchdog pass, kswapd without a timer, 60 s cap); the big kernel lock still bounds Chrome's cold start and
+  loaded-page cursor spikes (perf3 section); USB autosuspend, battery charge thresholds
   (no EC/WMI), wake-on-LAN (QEMU NICs);
   **hardware**: MT7922 Wi-Fi (`struct wifi_driver_ops`, `arch/x86_64/wifi.h`) and btmtk firmware, Bluetooth SCO/ISO
   audio, HID host/uhid, rfkill, LE privacy, SDL2/ffmpeg application checks; every driver still unverified on real hardware;
@@ -1757,13 +1758,11 @@ Measured first, then changed where the profile pointed. Everything is on the lau
 virtio-vga, NVMe, e1000e, xHCI tablet, AC'97) through `tests/perf_vm.py`, which builds that command line from build.py
 itself; numbers are medians of interleaved runs against a base build (base sources + boot3's M1) on this host, with the
 host's own load noted (other agents' VMs ran meanwhile).
-- **WHPX in-hypervisor local APIC, launcher only** (build.py `whpx_irqchip(launcher)`, `desktop_cpu_options(launcher=True)`):
-  `build.py desktop`/`chrome` pass `-accel whpx,kernel-irqchip=on`, so IPIs, EOIs, the TSC-deadline tick and wake-ups of
-  halted vCPUs no longer exit to QEMU's main loop - most of the Chrome cold-start gain below. The launcher also
-  unthrottles QEMU (`unthrottle`), and that matters: under Windows power throttling (a hidden QEMU that nobody
-  unthrottled) the in-hypervisor APIC timer fires late - test_x64_audio's phase A played at half rate and test_x64_hda
-  underran in 6/6 such runs, 0/1 unthrottled. So tests keep `kernel-irqchip=off` unless they ask
-  (`NEXUS_WHPX_IRQCHIP=on|off` overrides both; **`NEXUS_WHPX_IRQCHIP=off` is the escape hatch** for the launcher);
+- **WHPX in-hypervisor local APIC** (build.py `whpx_irqchip()`, `NEXUS_WHPX_APIC=0` = the escape hatch): IPIs, EOIs, the
+  TSC-deadline tick and wake-ups of halted vCPUs no longer exit to QEMU's main loop - most of the Chrome cold-start gain
+  below. The launcher also unthrottles QEMU (`unthrottle`), and that matters: under Windows power throttling (a hidden
+  QEMU that nobody unthrottled) the in-hypervisor APIC timer fires late - test_x64_audio's phase A played at half rate and
+  test_x64_hda underran in 6/6 such runs, 0/1 unthrottled. So tests with their own command line keep `kernel-irqchip=off`;
   `tests/perf_vm.py` (unthrottled) runs the launcher's setting. QEMU prints one harmless
   `whpx: injection failed, MSI (0, 0) ... vector: 0` at boot with it on. `tests/test_x64_launcher_config.py` covers the
   exact launcher configuration (below).
@@ -1785,18 +1784,16 @@ host's own load noted (other agents' VMs ran meanwhile).
   block_io_barrier()` before space_exit_mappings) matters more with this set (a parent killed in wait4). Tried and
   rejected (both crashed under Chrome): /proc paths and close/mmap of memfd/pipes - `fd_release` collects orphaned disk
   files (`disk_orphan_collect`), which is filesystem code.
-- **Write-back thread** (new `flusher.c`, `flush-0`): the boot CPU's pass still decides when dirty pages are due but a
-  kernel thread writes them, so its disk waits sleep without the big lock (task-less waits polled with the lock held,
-  30-450 ms holds); `writeback.inline` = the old way. Created before reclaim_init (its stack must not come from the task
-  stack pool: the selftest's ownership audit counts the refill). Kernel threads sleeping without a timeout use
-  `task_kernel_sleep_unless` (process.c: the pending flag is checked under the scheduler lock, no lost wake-up).
+- **Write-back thread** (`flush`, kernel.c, from the kernel I/O round): the boot CPU's pass decides when dirty pages are due
+  and a kernel thread writes them in short pieces, so its disk waits sleep without the big lock (task-less waits polled
+  with the lock held, 30-450 ms holds). Kernel threads sleeping without a timeout use `task_kernel_sleep_unless`
+  (process.c: the pending flag is checked under the scheduler lock, no lost wake-up).
 - **Scheduler pass** (process.c `scheduler`): the boot CPU's device/housekeeping pass (BKL) runs when a poll is due, a
   device flagged work (NIC, loopback, GPU, a running sound DMA engine - sound.c `sound_active`: AC'97 is polled), a zombie
   waits, once per millisecond, and always before the boot CPU halts - no longer at every context switch (~12k/s under
   Chrome); zombie reaping stops after 2 ms per pass (the rest follows at once in the next pass, the lock released
   between). The run queue / pick loop and zone_alloc/page_free are unchanged (cont3's cgroup hooks fit as before).
-- **Read-around** (shmem.c): a page-cache miss of a disk file reads the missing pages of the aligned 32-page (128 KiB)
-  window in one request (was 16 pages forward only): fewer, larger NVMe commands for Chrome's mapped binary.
+- **Read-ahead** (shmem.c) is the kernel I/O round's: it grows with a file's cached history, one request per run.
 - **Idle** (power2's open items): network housekeeping is event-driven once the network has been quiet for 30 s
   (network.c: no frame in or out, no carrier change, no TCP timer armed) - it then wakes for the DHCP lease (dhcp64.c
   `native_dhcp_next_event`, exact), TCP keepalives (kernel/tcp.c `tcp_slow_next`, exact) and a 10 s pass for what has no
@@ -1851,6 +1848,339 @@ step and perfprof shows where. Chrome's first window <= 4 s / page <= 6 s held o
 but not with other agents' VMs on the host (5.5 / 6.4 s); results swing with host load (lock-holder preemption of a vCPU),
 much more for base than for this tree. Drag max 30-60 ms under load (display refresh not guaranteed). VS Code /
 LibreOffice cold start was not measured (not installed on the shared desk disk); virgl was not re-evaluated.
+
+## Linux ABI wave 3: io_uring, rseq, POSIX message queues, statmount/listmount, the ENOSYS audit, LTP (wave 3, kabi3, 2026-11-14)
+
+New kernel files (arch/x86_64): `iouring.c` (io_uring), `kabi3.c` (rseq, openat2, splice/tee/vmsplice, statmount/
+listmount, kernel.io_uring_* sysctls), `mqueue.c` (POSIX message queues + /dev/mqueue + fs.mqueue sysctls), `kabi3x.c`
+(the ENOSYS audit's calls, the rest of prctl), `aio.c` (Linux native AIO). Test programs: `kabi3_user.c` (`/bin/kabi3`,
+also the in-guest runner for liburing's and LTP's suites); tests `test_x64_kabi3.py`, `test_x64_liburing.py`,
+`test_x64_ltp.py`, `test_x64_rseqst.py` (kernel.org rseq selftests; with `--area uringex` liburing's example programs);
+`kabi3-lock.json` pins the liburing and LTP release tarballs and the rseq selftest files (URL, size, SHA-256; userland
+GPL/LGPL/MIT test programs only, nothing of them in the kernel). `test_x64_ext4.py`/`test_x64_ext4_crash.py` gained `--smp N`.
+Shared hunks (small, anchored): kernel.c (dispatch cases; native_dispatch's inner-call flag `IOURING_SYSCALL_VECTOR`;
+file_get's `IOURING_FIXED_FD`; the mmap hook; accessors fd_counter/fd_pipe/fd_flags_exchange/fd_nowait_capable/
+kernel_open_path/kernel_readlink/space_root; /dev/mqueue open/unlink; auxv AT_RSEQ_FEATURE_SIZE/ALIGN; fcntl owner/
+F_SETSIG/F_DUPFD_QUERY/RW hints; O_DIRECT on files; the descriptor index for fds >= 510; /nexus/test-kabi3), process.c
+(struct task rseq/zapped/io_worker/cpu_mask, io_uring workers, exec de_thread, init_ignores, futex_waitv, child subreaper,
+CPU affinity in the scheduler, exit/exec hooks, the exit I/O barrier, trap64 rseq hook), credentials.c (prctl default ->
+kabi3x.c), ipc.c (AF_UNIX SOL_SOCKET options), inet.c (accept on UDP), signal.c, event.c (struct poll_hook in native.h
+with `fired` and a `notify` callback), device.c, procext.c, sysvipc.c, namespaces.c, netlink.c, pipe.c, fsext.c, vfs.c (/dev/shm chmod and IN_ATTRIB events on ext4 roots),
+inotify.c (wave 3 has no apps agent: the one-shot fault, self-event IN_ISDIR), segments.c, pidfd.c, kabi.c,
+procext.c (kernel.tainted), ext4.c + ext4_internal.h + ext4_journal.c (the quarantine-pressure checkpoint), build.py,
+native.h.
+- **io_uring** (Linux 6.12 ABI): setup (SQPOLL, CQSIZE, CLAMP, SUBMIT_ALL, COOP_TASKRUN, TASKRUN_FLAG, SINGLE_ISSUER,
+  DEFER_TASKRUN, R_DISABLED, SQE128, CQE32, NO_SQARRAY, ATTACH_WQ accepted; IOPOLL rings answer EOPNOTSUPP for I/O as
+  without O_DIRECT block devices; NO_MMAP/REGISTERED_FD_ONLY/HYBRID_IOPOLL EINVAL), features SINGLE_MMAP .. REG_REG_RING,
+  enter (GETEVENTS, SQ_WAKEUP, SQ_WAIT, EXT_ARG with sigmask + timeout, REGISTERED_RING, ABS_TIMER; a short submission
+  returns without waiting, as Linux), register (buffers, files, files/buffers 2 + updates with tags, eventfd + async,
+  probe, personality, restrictions, enable rings, IOWQ_AFF/MAX_WORKERS, ring fds, PBUF_RING (user memory or
+  IOU_PBUF_RING_MMAP) + status, SYNC_CANCEL, FILE_ALLOC_RANGE, CLOCK, CLONE_BUFFERS, SEND_MSG_RING). Opcodes 0..57
+  (FUTEX_WAIT/WAKE/WAITV included; URING_CMD for sockets: SIOCINQ/SIOCOUTQ/GETSOCKOPT/SETSOCKOPT, other files
+  EOPNOTSUPP); SQE flags FIXED_FILE, IO_DRAIN, IO_LINK, IO_HARDLINK, ASYNC, BUFFER_SELECT, CQE_SKIP_SUCCESS (with
+  Linux's SKIP_LINK_CQES rule); multishot POLL_ADD/ACCEPT/RECV/READ/TIMEOUT (a full CQ ends a multishot request with a
+  last CQE without MORE, as Linux's downgrade; a multishot poll woken by its own ring's CQ notification turns one-shot,
+  EPOLL_URING_WAKE); direct descriptors (file_index, FILE_INDEX_ALLOC); CQ overflow kept in order (NODROP, bounded per
+  ring). How it works: an SQE becomes the system call doing the same work, issued through native_dispatch (no seccomp,
+  no signal delivery - as Linux's io_uring bypasses seccomp; Landlock still applies), so each opcode has its call's
+  exact semantics; the request's file is pinned at issue (LINKED_FILE) and reaches the call as descriptor
+  IOURING_FIXED_FD. Pollable files are issued nonblocking and a -EAGAIN arms an event hook whose `notify` puts the
+  request on the ring's kick list (O(1) per wake-up; a poll request records the wake-up's mask, a multishot poll posts
+  at once); -EAGAIN is final only with RWF_NOWAIT, MSG_DONTWAIT or O_NONBLOCK on a file without FMODE_NOWAIT (pipes and
+  sockets have it). Blocking calls (fsync, open, statx, path ops, splice, waitid, futex waits...) and IOSQE_ASYNC run on
+  io-wq workers = kernel-only threads of the submitting process ("iou-wrk-PID", all signals blocked, not counted by
+  exec/unshare/seccomp TSYNC single-thread rules, as PF_IO_WORKER); regular-file reads/writes run inline. Exit cancels
+  the process's requests except armed polls and timeouts that hold no io_uring file (they stay with the ring, Linux
+  io_match_task_safe), exec cancels all, closing the ring cancels all; a running request is cancelled by interrupting
+  its worker (-EALREADY; sync cancel waits for it). kernel.io_uring_disabled (0/1/2) + kernel.io_uring_group as Linux.
+- **rseq**: per-thread registration (EINVAL/EPERM/EBUSY rules), fork inherits, CLONE_VM children and exec clear;
+  every switch away (preemption, sleep, migration) and every signal delivery mark the thread, and before ring 3 the
+  critical-section abort (rseq_cs validation, signature check, SIGSEGV on a bad one) runs and cpu_id_start/cpu_id/
+  node_id/mm_cid are written (mm_cid = CPU index). AT_RSEQ_FEATURE_SIZE 28 / AT_RSEQ_ALIGN 32 are in auxv: glibc 2.41
+  registers every thread now and sched_getcpu() reads rseq cpu_id. membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ)
+  restarts the process's critical sections.
+- **POSIX message queues**: mq_open/unlink/timedsend/timedreceive/notify/getsetattr with Linux's limits (msg_max,
+  msgsize_max, queues_max, RLIMIT_MSGQUEUE accounting), priorities, CLOCK_REALTIME timeouts, SIGEV_SIGNAL (SI_MESGQ) and
+  SIGEV_THREAD (glibc's netlink cookie: netlink.c netlink_send_raw), per IPC namespace; /dev/mqueue lists/stats/opens/
+  unlinks them, read() gives the QSIZE line; /proc/sys/fs/mqueue/* per namespace.
+- **statmount/listmount** (from the caller's mountinfo; unique ids 0x80000000 + mountinfo id; statx
+  STATX_MNT_ID_UNIQUE in fsext.c and vfs.c, vfs.c statx mnt_id now = the mountinfo id as fsext.c's), **openat2**
+  (the RESOLVE_* rules applied component by component during the walk: IN_ROOT keeps `..` and absolute symlinks inside
+  dirfd, BENEATH refuses escapes with EXDEV, NO_SYMLINKS on every component, magic links ELOOP with NO_MAGICLINKS and
+  EXDEV under BENEATH/IN_ROOT as Linux nd_jump_link, NO_XDEV against dirfd's mount including root jumps; RESOLVE_CACHED
+  EAGAIN for O_CREAT/O_TRUNC/O_TMPFILE; open_how E2BIG/EINVAL/mode rules; tested with crun's container-rootfs pattern;
+  cont3 wrote another openat2 for crun - this one replaces it at the merge),
+  **splice/tee/vmsplice** (pipe.c moves bytes between rings; file<->pipe through a bounce buffer, never losing pipe
+  data), **Linux AIO** (aio_ring at the context address with AIO_RING_MAGIC; PREAD/PWRITE/PREADV/PWRITEV/FSYNC/FDSYNC
+  complete at submission as on Linux without O_DIRECT, POLL completes on readiness, io_cancel EINPROGRESS, RESFD),
+  **futex_waitv** (449: up to 128 32-bit futexes, index of the woken one; process.c futex_vwaits beside the futex hash).
+- **ioctl/fcntl/prctl/sockopt surface** (audit): prctl options credentials.c does not handle now go to kabi3x.c
+  (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting - cont3 has its own, keep one at the merge,
+  TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE (kept, not enforced), MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
+  affected), PERF_EVENTS_*; unknown options EINVAL instead of ENOSYS); fcntl F_SETOWN/F_GETOWN(_EX) and F_SETSIG/
+  F_GETSIG with O_ASYNC signal-driven I/O and leases (F_SETLEASE/F_GETLEASE) since round 2, F_DUPFD_QUERY,
+  F_GET/SET_RW_HINT; F_NOTIFY stays EINVAL; AF_UNIX takes the generic SOL_SOCKET options (SO_SNDBUF/RCVBUF(FORCE) doubled, RCVLOWAT, KEEPALIVE,
+  REUSEADDR, PRIORITY, PASSSEC, BROADCAST, RCVTIMEO/SNDTIMEO kept but not applied); ioctl coverage is per device class
+  (unchanged; terminals, block, sockets, input, DRM, sound, USB as their sections describe). O_DIRECT on regular files
+  opens (page-cache I/O, no alignment rules) instead of EINVAL.
+- **Fixed on the way**: execve of a multithreaded process was ENOSYS (-38): now Linux de_thread (the other threads are
+  told to exit, exec waits; a non-leader takes the leader's pid); robust futex lists are honoured at thread exit
+  (FUTEX_OWNER_DIED + wake: glibc robust mutexes report EOWNERDEAD); a nonblocking TCP connect reported POLLOUT before
+  the handshake ended (inet.c, Linux tcp_poll); **init is unkillable** (process.c init_ignores, Linux
+  SIGNAL_UNKILLABLE/sig_ignored): a pid namespace's init (the global one included) gets from kill/tkill/tgkill/
+  rt_sig(tg)queueinfo/pidfd_send_signal only signals it handles or blocks; SIGKILL/SIGSTOP from an ancestor namespace
+  still reach a namespace's init, never the global init (tests that relied on killing pid 1 now fork: threads_user.c
+  'f'); **descriptors >= 510** had no index (every lookup and every allocation walked all descriptions in the system:
+  O(n^2) per allocation, a process with 10,000 pipes spent minutes in fd_create_pipe) - descriptor tables now carry a
+  growable `big[]` index and descriptor_new no longer walks for a dead description to reuse (descriptors_prune frees
+  them); **the exit I/O barrier** (from w2fix's report): terminate() now runs `block_io_barrier()` before the exit
+  hooks and exit_mm (a task killed inside an I/O-free call skipped it and could run ext4 inode release inside another
+  task's disk wait), and an io_uring inner call that was I/O-free takes the barrier before its caller goes on;
+  **CPU affinity** was fake (sched_getaffinity always answered CPU 0, sched_setaffinity was ignored: `nproc` said 1 on
+  SMP and the rseq selftests' per-CPU buffers broke): tasks now carry a CPU mask (inherited by fork/clone), the scheduler
+  only runs a task on its CPUs and wakes them for it; **chmod of /dev/shm names on an ext4 root** was EPERM (vfs.c
+  had no shmfs case: every LTP new-library test broke in setup); accept() on a UDP socket answers EOPNOTSUPP and socket
+  calls on an O_PATH descriptor EBADF; /proc/sys/kernel/tainted exists (0); **inotify**: a one-shot (or
+  DELETE_SELF) watch that was the last watch, hit through its directory, freed the bucket page and the self delivery
+  that follows read through NULL (LTP inotify12: kernel fault at inotify_event+0x179, cr2 0x700; deliver() now returns
+  when no watch is left), chmod/chown/utimes on an ext4 root sent no IN_ATTRIB (vfs.c had none; the FAT path did),
+  and DELETE_SELF/MOVE_SELF no longer carry IN_ISDIR (Linux); mq_open over queues_max answers ENOSPC, io_cancel reads
+  the iocb before the context (EFAULT first), listmount/statmount of an unknown unique id answer ENOENT; clock_nanosleep on the CPU-time,
+  MONOTONIC_RAW and coarse clocks answers EOPNOTSUPP (glibc still maps CLOCK_THREAD_CPUTIME_ID to EINVAL); **ext4 ENOSPC with free space** (LTP
+  cachestat04): freed blocks count as free at once but become allocatable only after the commit (pending frees) and the
+  checkpoint (quarantine), and nothing forced those, so after large deletes a big allocation failed with
+  ENOSPC while statfs showed 687 MB free - and once that failed fallocate's file was deleted every later allocation
+  failed for the rest of the boot. ext4_txn_begin (outermost) now commits and checkpoints when more than a quarter of
+  the free blocks (and over 1 MB) are pending or quarantined (ext4.c `ext4_quarantine_pressure`, a running quarantine total; Linux
+  forces a journal commit in ext4_should_retry_alloc); each time it runs the count is logged at 1, 2, 4, 8...
+  (`[EXT4] quarantine pressure checkpoints N`). Regression test: /bin/kabi3 root part "ext4 quarantine" (ext4 case).
+
+### Linux x86-64 system call table (0..462): what is not implemented, and why
+Every other number 0..462 has a handler (static audit: `C:\nexustest\wave3\ws_kabi3_tools\enosys_audit.py`; 346
+numbers dispatched, the runtime calls are exercised by /bin/kabi3 and LTP). The rest answer ENOSYS on purpose:
+| nr | call | why ENOSYS (what Linux does) |
+|---|---|---|
+| 134, 156, 174, 177, 178, 180-185, 212, 214, 215, 236 | uselib, _sysctl, create/get_kernel_syms/query_module, nfsservctl, getpmsg/putpmsg, afs/tuxcall/security, lookup_dcookie, epoll_*_old, vserver | removed or never implemented in Linux x86-64 (sys_ni_syscall) or compiled out by distributions (CONFIG_USELIB) |
+| 172, 173 | iopl, ioperm | user port I/O: as Linux with CONFIG_X86_IOPL_IOPERM=n (and lockdown forbids it) |
+| 163 | acct | BSD process accounting: as Linux with CONFIG_BSD_PROCESS_ACCT=n |
+| 246, 320 | kexec_load, kexec_file_load | no kexec (CONFIG_KEXEC=n) |
+| 300, 301 | fanotify_init/mark | no fanotify (CONFIG_FANOTIFY=n); inotify is implemented |
+| 321 | bpf | no eBPF here (seccomp classic BPF is implemented); cont3's merge adds cgroup-device programs only - update this row then |
+| 323 | userfaultfd | no userfaultfd (CONFIG_USERFAULTFD=n) |
+| 335 | uretprobe | no uprobes |
+| 447 | memfd_secret | secretmem disabled (Linux's answer without it) |
+| 216 | remap_file_pages | not implemented (deprecated in Linux, emulated there) |
+| 451 | cachestat | not implemented (page-cache residency stats) |
+| 462 | mseal | not implemented (VMA sealing) |
+Deliberate errnos inside implemented calls: init/finit_module EPERM (no CAP_SYS_MODULE) else ENOEXEC, delete_module
+ENOENT (no loadable modules); perf_event_open EACCES unprivileged (Debian perf_event_paranoid 3) else ENOENT (no PMU);
+map_shadow_stack EOPNOTSUPP (no CET); sched_setattr SCHED_DEADLINE EBUSY (no bandwidth to admit) and UTIL_CLAMP
+EOPNOTSUPP (!CONFIG_UCLAMP_TASK); lsm_set_self_attr EOPNOTSUPP (no LSM with process attributes); process_mrelease
+EINVAL for a live process; set_mempolicy_home_node 0 (no per-area policies, one node); io_uring IOPOLL I/O
+EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers EINVAL.
+
+### Using it / tests
+- `python -I tests\test_x64_kabi3.py WORK [--only smp1,smp2,smp4,ext4] [--accel tcg|whpx] [--area NAME]`: /bin/kabi3 as
+  the user and as root on 1/2/4 CPUs (FAT) and 2 CPUs (ext4); then rings, queues and pages must be reclaimed.
+- `python -I tests\test_x64_liburing.py WORK SUITE_BIN [--smp 2] [--tests a,b] [--monitor PORT]`: liburing 2.15's own suite (254 tests, ext4 root, 2 vCPUs, WHPX): 184-186 pass, 47 skip,
+  18-20 fail, 3 timeout in the round-3 runs (round 2: 184/47/20/3, round 1: 185/47/19/3; conn-unreach.t and
+  sqpoll-sleep.t's "SQPOLL wakeup timing off" ms check flip between runs under host load), the guest up throughout (the first run of round 1: 136 pass, 56 fail, 6
+  timeouts, one contained kernel stack overflow); a failing test's last 12 output lines are logged (`[64] SUITELOG`); liburing's example programs io_uring-cp, link-cp and io_uring-test copy and read a
+  24 MiB file correctly (`test_x64_rseqst.py WORK D:\nexustest\wave3\ws_kabi3_runs\uringex\bin --cpus 2 --area
+  uringex --dest opt/uringex`).
+- `python -I tests\test_x64_ltp.py WORK LTP_OUT [--groups ...] [--busybox PATH] [--libgcc PATH]`: LTP 20260930 (1664
+  programs cross-built for glibc 2.41), ext4 root, 2 vCPUs, WHPX, with Debian busybox-static as /bin/sh + coreutils
+  and Debian libgcc-s1's libgcc_s.so.1 (both pinned in kabi3-lock.json, default paths under D:\nexustest\wave3\
+  ws_kabi3_dl); per-test kill after 660 s (300 s before round 3); verdicts from the LTP exit codes (`[64] LTP <group> <tag> PASS|FAIL|BROK|
+  CONF|WARN|TIMEOUT|NOTBUILT|SHELL`; NOTBUILT = no binary or runtest script). Applicable = PASS+FAIL+BROK+WARN+TIMEOUT.
+  Round 3 final build (groups syscalls,syscalls-ipc,fs_perms_simple,pty and `sched2` = sched without hackbench01/02,
+  whose 2000 forked processes at ~8 MB anonymous RSS each drive the 2 GiB guest into an OOM grind that starves the
+  runner):
+  syscalls         pass=1014 fail=31 brok=40 warn=0 timeout=0 conf=437 notbuilt=30 shell=0  applicable pass 93.5% (1014/1085)
+  syscalls-ipc     pass=43 fail=0 brok=0 warn=0 timeout=0 conf=5 notbuilt=9 shell=0  applicable pass 100.0% (43/43)
+  fs_perms_simple  pass=18 fail=0 brok=0 warn=0 timeout=0 conf=0 notbuilt=0 shell=0  applicable pass 100.0% (18/18)
+  pty              pass=11 fail=0 brok=0 warn=0 timeout=0 conf=5 notbuilt=0 shell=0  applicable pass 100.0% (11/11)
+  sched2           pass=5 fail=0 brok=1 warn=0 timeout=0 conf=3 notbuilt=3 shell=0  applicable pass 83.3% (5/6)
+  ALL              pass=1091 fail=31 brok=41 warn=0 timeout=0 conf=450 notbuilt=42 shell=0  applicable pass 93.8%
+  (93.6% counting hackbench01/02 as broken). Round 2: 1086/31/46, 93.4%; round 1: 897 pass, 136 fail, 122 broken,
+  12 timeout, 76.7% of 1169. Round 3 fixed nice05, semop05, pth_str01, pth_str03 and trace_sched01 (libgcc_s) and
+  kept clock_adjtime01 and sched_setscheduler04 passing (both had started failing in loaded runs); no test
+  regressed. The timer tests (nanosleep01, poll02, select02, epoll_wait02, epoll_pwait03, clock_nanosleep02,
+  futex_wait05, prctl09, pselect01/_64) pass because LTP knows it runs in a VM (LTP_VIRT_OVERRIDE, see round 2) and
+  skips its oversleep bound there; without that the rate would be about 93%. Kernel faults in the run: none.
+- `python -I tests\test_x64_rseqst.py WORK RSEQ_BIN [--cpus 1,2,4]`: the kernel.org rseq selftests: the basic tests, run_param_test.sh's default parameters (8 tests x 4 builds), its loop
+  injection (points 1-9) and yield/kill/sleep injection: 251 of 251 runs pass on 1, 2 and 4 CPUs.
+- Building the suites (host, zig cc against the guest's glibc): `C:\nexustest\wave3\ws_kabi3_tools\build_liburing.py`,
+  `build_ltp.py` and `build_rseq.py` (sources pinned in kabi3-lock.json: the liburing and LTP tarballs, the rseq
+  selftest files of Linux v6.12.1 by SHA-256; LTP runs with KCONFIG_PATH pointing at a list of the options NexusOS
+  implements, written by test_x64_ltp.py). Profiling a stuck guest:
+  `ws_kabi3_tools\sample.py PORT out\kernel.elf` samples RIPs through the HMP monitor (`--monitor PORT`).
+
+### Round 2 (2026-11-14 evening): LTP toward 90 %, ABI gaps
+- **LTP environment**: Debian `busybox-static` 1.37.0-6+b9 (pinned in `kabi3-lock.json`, deb + member SHA-256,
+  extracted with `ws_kabi3_tools\deb_extract.py`) is staged as `/bin/busybox` by `tests/test_x64_ltp.py --busybox`
+  (default path on D:); `/bin/kabi3`'s runner links `sh` and ~95 coreutils applets to it and runs the shell lines of the
+  runtest files through `/bin/sh -c`. Debian libgcc-s1 14.2.0-19's libgcc_s.so.1 (also pinned) is staged in
+  /lib/x86_64-linux-gnu (`--libgcc`): glibc's pthread_exit/pthread_cancel abort without it, and the apps64 runtime
+  (arch/x86_64/runtime.py LIBRARIES) does not ship it. A test still running after 25 s gets its threads' state and
+  `/proc/PID/task/TID/syscall` printed (`[64] LTPSTATE ...`); the runner's timeouts use real time and its hard cap is
+  300 s (fork13 forks a million children in ~185 s); a failing test's log shows the TINFO line before each TFAIL and,
+  when a signal killed it, its last lines. The runner sets LTP's own `LTP_VIRT_OVERRIDE` from CPUID (hypervisor bit +
+  vendor leaf, what systemd-detect-virt prints; the image has no systemd-detect-virt), so LTP applies its VM
+  allowances: tst_timer_test skips the oversleep upper bound (the "slept for too long" family), clock_gettime03/04
+  deltas x10, fsync02 limit x2, getrusage04 TCONF. /proc/cpuinfo now lists the `hypervisor` flag as Linux does.
+- **Hang family fixed (futex)**: futex waits returned 0 on spurious wake-ups (`wake_process` wakes every sleeping thread
+  of a process for any signal, blocked or ignored ones included, e.g. SIGCHLD), so LTP checkpoints "succeeded" without a
+  FUTEX_WAKE (pause01 flaky, sighold02, setpgid03, rt_sigqueueinfo01, pidfd_send_signal01). `task_futex` now retries
+  as Linux `futex_wait` does (deadline kept); the lock-free fast path falls back to the locked path to retry.
+- **PIDs wrap at kernel.pid_max** (pid.c `pid_allocate`): IDs were only ever incremented, so after fork13 lowered
+  pid_max to 32768 (and was killed before restoring it) getpid01/getppid01 saw pids above pid_max. Now cyclic below
+  pid_max, wrapping to 300 and skipping IDs still held (Linux alloc_pid); untouched with the default 4194304.
+- **Zombies in /proc** (process.c `task_zombie_process`, proc.c, procext.c): an exited, unreaped process keeps
+  /proc/PID/{stat,status,statm,cmdline,comm} with state Z (name and ids saved at exit), as Linux; other entries ENOENT.
+- **New ABI**: O_TMPFILE on ext4 (an inode on ext4's orphan list, `vfs.c disk_create_tmpfile`; linkable once unless
+  O_EXCL via `linkat(fd, "", AT_EMPTY_PATH)` or `/proc/self/fd/N` + AT_SYMLINK_FOLLOW: `kernel_link_tmpfile`, inode.c
+  linkable orphans, shmem.c turns the pinned pages dirty; FAT/mounts EOPNOTSUPP); file leases (F_SETLEASE/F_GETLEASE,
+  break on conflicting open/truncate, `fs.lease-break-time`, per volume); O_ASYNC with F_SETOWN/F_SETSIG (queued
+  siginfo POLL_IN/POLL_OUT, si_fd, si_band; ENOMEM when the 128-entry table is full; ioctl FIOASYNC is the same
+  switch - Alpine nginx's master uses it on its worker channels - and FIOCLEX/FIONCLEX set FD_CLOEXEC); keyrings reworked to Linux
+  semantics (lookup_user_key states, possession + permission bytes without capability bypass, quotas from
+  kernel.keys.*, displacement, cycles, negative keys from request_key without an upcall, KEYCTL_MOVE, RESTRICT_KEYRING
+  reject-all, GET_SECURITY, SET_REQKEY_KEYRING, SESSION_TO_PARENT, CAPABILITIES; keyrings freed with their process,
+  session or UID); unshare(CLONE_FILES) / close_range(CLOSE_RANGE_UNSHARE), CLONE_THREAD/SIGHAND/VM/SYSVSEM rules;
+  clone CLONE_PARENT/DETACHED/IO; EPOLLEXCLUSIVE; SCHED_RESET_ON_FORK; F_CREATED_QUERY; `/proc/PID/syscall`;
+  POSIX locks on any descriptor; memfd fallocate; char device nodes made by mknod open the kernel's device;
+  O_PATH on symlinks/special files + readlinkat(fd, ""); UDP MSG_MORE corking; connect/sendto to 0.0.0.0;
+  SO_OOBINLINE, SO_SNDBUFFORCE/RCVBUFFORCE; IPv4 multicast join on TCP; AF_UNIX datagram/seqpacket pair backpressure
+  (sndbuf charge, EAGAIN/POLLOUT); CLOCK_*_ALARM reads; pidfd_send_signal on /proc/PID; kill/rt_sigqueueinfo by TID
+  with the named task offered the signal first; `/dev/full`; select/pselect keep the timeout under the
+  STICKY_TIMEOUTS personality.
+- **Two old bugs found by LTP**: (1) inet.c `transmit_one` pointed `o.source` at a variable declared inside an inner
+  block, so an IPv6 datagram/ping/raw socket bound to a specific address sent with a stale stack value as its source:
+  wrong checksum, the datagram silently dropped by the receiver (LTP recvmsg02 hung on [::1]; any UDP client bound to
+  an IPv6 address was affected). (2) The kernel's `bool` is an enum (unsigned int), so `cond ? -22 : some_bool`
+  converts -22 to 0xFFFFFFEA and the call returns a positive number: prctl(PR_GET_NO_NEW_PRIVS, 1) "succeeded"
+  (credentials.c; a -Wsign-conversion scan of every arch/x86_64 file found no other int-to-32-bit-unsigned
+  conditional carrying an errno).
+- **Errno/semantics** (LTP-driven): ENOTDIR for O_DIRECTORY on FIFOs/devices (the 11 old timeouts), EISDIR for O_CREAT on
+  a directory, chdir/fchdir/chroot search permission before CAP_SYS_CHROOT, fallocate EBADF on read-only fds, fsync
+  EINVAL for pipes/sockets/devices, pread/pwrite family ESPIPE before access checks, mmap fd before length and
+  MAP_SHARED_VALIDATE, msync EBUSY, mlock with a sub-page RLIMIT_MEMLOCK (ENOMEM), RLIMIT_NOFILE <= fs.nr_open,
+  truncate/ftruncate past RLIMIT_FSIZE (SIGXFSZ + EFBIG), madvise DONTNEED/FREE/REMOVE on mlocked areas EINVAL,
+  splice into an O_APPEND file EINVAL (was checked on the wrong side), sync_file_range ESPIPE for non-files, syslog
+  NULL buffer / console level EINVAL, sched_* (NULL param EINVAL, unprivileged RT/other user EPERM, SCHED_DEADLINE
+  parameter checks, priority 0), get/setpriority, setrlimit, socket address lengths, recv MSG_OOB/MSG_ERRQUEUE,
+  msghdr EMSGSIZE, getsockopt EOPNOTSUPP levels, socketpair errno order, recvmmsg timeout validation + write-back,
+  clock_adjtime invalid ids, waitpid(INT_MIN), maxrss of children, timer slack inheritance, inotify (no IN_MODIFY for
+  a creating O_TRUNC open, IN_ATTRIB on unlink, IN_DELETE_SELF with the last link), kernel.shmmax (was written to
+  shmall), SHM_HUGETLB EINVAL, kcmp SYSVSEM, fdinfo mnt_id, pipe POLLOUT by page slots, O_NOATIME, O_PATH EBADF paths,
+  path names (kernel.c `user_path`): a component over NAME_MAX is ENAMETOOLONG, a path up to PATH_MAX is accepted
+  when dropping repeated '/' and '.' components brings it under the internal 512 bytes (chdir02), a symlink's target
+  is copied as plain data (no component rule),
+  sysctls (pipe-max-size, lease-break-time, keys/*, *_next_id, core_pattern, printk, version, pid_max, inotify limits,
+  domainname).
+- **Regression test**: `/bin/kabi3` area "round2" (`test_round2`): SIGIO, leases, O_TMPFILE, keyrings, unshare, unix
+  backpressure, 0.0.0.0, UDP MSG_MORE, socket options, alarm clocks, /proc pidfd, mknod devices, zombie /proc/PID/stat,
+  /dev/full, STICKY_TIMEOUTS, prctl argument checks.
+
+### Round 3 (2026-11-14 night): runtime libgcc_s, io_uring multishot race, exit ordering
+- **libgcc_s.so.1 on apps64** (arch/x86_64/runtime.py): glibc's pthread_exit/pthread_cancel dlopen() libgcc_s.so.1 to
+  unwind and abort without it ("libgcc_s.so.1 must be installed for pthread_exit to work"). runtime.py now also
+  extracts it from Debian 13's libgcc-s1 14.2.0-19 and its license from gcc-14-base 14.2.0-19 (libgcc-s1's doc
+  directory is a link to gcc-14-base's), both by pinned SHA-256; the .debs come from tools/ when present, else they are
+  downloaded once into out/deb-cache. `LIBRARIES` now lists it, so build.py installs it in /lib/x86_64-linux-gnu, and
+  share/licenses/libgcc.txt carries the GPL-3.0 + GCC Runtime Library Exception text. Probe: /bin/kabi3
+  `test_pthread_unwind` (pthread_exit value, pthread_cancel of a thread in pause()).
+- **io_uring multishot poll duplicate CQE** (iouring.c `hook_notify`): the "late POLL_REMOVE CQE" on 4 CPUs was an
+  extra CQE. A wake-up whose readiness did not match the poll (the read that drained the pipe) still kicked the
+  request; the io-wq poller on another CPU ran pump() later, after the next write had already posted its CQE from
+  hook_notify, and pump() posted a second one for the same data. The test's reap(2) then took that extra CQE and the
+  -ECANCELED, and the POLL_REMOVE's own CQE looked late. Now a wake-up with no matching readiness is ignored (Linux
+  io_poll_wake) and a direct multishot post drops a pending kick. Found with a temporary per-event trace; /bin/kabi3
+  area `pollxN` repeats test_uring_poll N times (smp4: 640 runs over the round-3 builds, none failed; before the fix
+  2 of 8 smp4 campaign runs failed and a 40-round loop failed at once).
+- **Exit ordering** (process.c `terminate`, kernel.c `fd_table_exit_close`): the last user of a descriptor table closes
+  every descriptor in terminate() itself, after the exit barrier and the io_uring/AIO exit hooks and before the tracer,
+  the parent (wait*, waitid, SIGCHLD) or a pidfd can see the exit (Linux exit_files in do_exit); before, the reaper
+  pass closed them, sometimes after the parent's waitpid had returned. It walks the table's own slots; the empty table
+  page and the system-wide descriptors_collect/prune stay in the reaper (doing the whole fd_table_release on the exit
+  path made each exit walk every description in the system). Probe: /bin/kabi3 "exit releases files before wait" (30 rounds: the child holds a pipe's write
+  end, a flock and a lease and _exit()s; right after waitpid the pipe reads EOF, the flock is free and a conflicting
+  open does not wait for a lease). The round-2 lease test no longer needs its workaround.
+- **TCP MSG_MORE corking: tried, not shipped** (kernel/tcp.c and inet.c are as in round 2). The attempt: a send with
+  MSG_MORE holds partial segments (TCP_NAGLE_CORK), the next send without it pushes at once - ignoring Nagle for that
+  output, because the ACK Nagle waits for costs extra network polls on this loopback, which Linux delivers
+  synchronously - and so do a FIN, TCP_NODELAY and a 200 ms limit. /bin/kabi3 `test_tcp_more` (area `tcpmoreN`)
+  passed, and LTP send02 then passed in most runs, but in 2 of about 16 send02 runs its TCP loop stalled for 30 s
+  with the client stuck in connect() (seen once in round 2 too). Area `tcpspinN` (send02's loop with busy
+  recv(MSG_DONTWAIT), 3000 rounds) never stalled with or without the cork, so the cause is still open - possibly a
+  connect/accept race that send02 only reaches when it runs all 1000 rounds. send02 stays FAIL (its recv check races
+  the ACK without corking).
+- The LTP runner's hard cap is now 660 s (fork13's declared runtime of 600 s + LTP's 30 s timeout).
+- **A zombie's pid stays valid until the wait** (process.c `task_sched_call`, `task_thread_signal`, `task_ioprio`;
+  kabi.c ioprio): Linux keeps the task_struct until the parent reaps it, so LTP sched_setscheduler04, which asks about
+  a child that may already have exited, got ESRCH here. The last thread's exit now keeps policy, RT priority, nice,
+  SCHED_RESET_ON_FORK, ioprio and CPU mask in the process record, and for an unreaped zombie: sched_getparam,
+  sched_getscheduler, sched_getaffinity, sched_rr_get_interval, sched_getattr, getpriority and ioprio_get answer from
+  them; sched_setparam/setscheduler/setattr, setpriority and sched_setaffinity validate their arguments and succeed
+  with no effect (Linux has no exit check there); ioprio_set stays ESRCH (Linux set_task_ioprio refuses PF_EXITING);
+  kill, tkill/tgkill, rt_(tg)sigqueueinfo and pidfd_send_signal return 0 and drop the signal; getpgid/getsid, pidfd_open
+  and /proc/PID already worked. Probe: /bin/kabi3 round2 "zombie ... pid valid until the wait" (and ESRCH after the
+  wait); LTP runtest `r3zomb` (sched_setscheduler04 x5 and the related tests) on 1 and 4 CPUs.
+- **Found by the round-3 LTP runs**: adjtimex/clock_adjtime report the PLL offset
+  as it was at the last whole second of the slew (Linux moves it once a second in second_overflow) - read right after
+  ADJ_OFFSET it could already be slewed when the calls ran apart, and LTP clock_adjtime01 failed in the loaded full
+  runs (it passed when run alone; now 9 of 9 and in the full run).
+- The exit-time close skips the per-descriptor POSIX lock scan (file_locks_exit drops the process's record locks right
+  after); a fork/_exit/waitpid loop costs the same with and without the exit-time close (/bin/kabi3 area `forkbench`:
+  228-237 us vs 220-238 us per round on 2 CPUs).
+
+### Limits
+- **io_uring**: IORING_SETUP_DEFER_TASKRUN is accepted but completions are posted at once, not deferred to the next
+  io_uring_enter (liburing defer-taskrun.t); futex waits run on io-wq workers, so a FUTEX_WAKE submitted right after a
+  FUTEX_WAIT can run before the wait is queued (futex.t test_order); zero-copy sends copy and then post the
+  notification, with no SO_ZEROCOPY, SO_TIMESTAMPING or MSG_ERRQUEUE timestamps (send-zerocopy, sendzc-bug,
+  timestamp*); SIOCINQ/SIOCOUTQ on loopback TCP read 0 while segments are still queued (socket-io-cmd); recvmsg
+  with provided buffers answers EINVAL; IOPOLL rings answer EOPNOTSUPP for reads and writes; ring-leak, send_recv and
+  timeout still time out (the guest stays up; not diagnosed). (The intermittent smp4 "late POLL_REMOVE CQE" of round 2
+  was a duplicate multishot CQE: fixed in round 3.)
+  Still failing in liburing 2.15: conn-unreach (a connect to an unreachable address times out: no ICMP/RST path),
+  defer-taskrun, futex, io_uring_register (a hugepage buffer case), mshot-shutdown-race, multicqes_drain, poll
+  (lazy polling of a disabled ring), recv-bundle-short-ooo, recv-msgall(-stream), recv-multishot, send_recvmsg,
+  send-zerocopy, sendzc-bug, socket-getsetsock-cmd (SO_PEERNAME), socket-io-cmd, timestamp(-bug), waitid; timeouts:
+  ring-leak, send_recv, timeout.
+- **rseq**: mm_cid is the CPU index (unique among a process's running threads, but not compacted to the number of
+  threads as Linux's). The kernel.org selftests pass completely.
+- **LTP**: applicable pass rate 93.8% after round 3 (1091 of 1163; round 2: 93.4%, round 1: 76.7%). What still fails,
+  by cause:
+  - Owned by cont3 (namespaces/containers; expected to pass after the merge): unshare/clone of CLONE_NEWNS/NEWCGROUP/
+    NEWUTS (unshare01/02/04, clone11, clone304, pivot_root01, statmount03, mount_setattr02, ioctl_ns02/03), tmpfs
+    mounts (madvise01, move_mount03), tests that create a network namespace for raw/packet sockets or interface
+    ioctls (bind06, clone09, sendmsg03, sendto03, setsockopt05/06/07/09), mount API pollability (epoll_ctl06 fspick,
+    epoll_wait10 /proc/mounts POLLPRI): 21 tests, 95.6% with them.
+  - Test environment: no core dumps (abort01, kill11, waitpid01, waitid10, madvise08 coredump_filter); hackbench01/02
+    OOM (~8 MB anon RSS per forked hackbench process); starvation (timeout under WHPX). (libgcc_s.so.1, whose absence
+    aborted nice05, semop05, pth_str01/03 and trace_sched01 in round 2, is on apps64 since round 3.)
+  - Missing features: ptrace01/05/08/09/10 (PTRACE_* corner cases), ioperm/iopl (deliberately ENOSYS), SCHED_DEADLINE
+    admission (sched_setattr01, sched_getattr01: EBUSY), PR_SET_TSC SIGSEGV mode (prctl10), RLIMIT_CPU signals
+    (setrlimit06), separate system time (times03), path names over 512 bytes (openat03: FAT32_PATH_MAX - an
+    architectural change, asked of the lead), pipe2(O_DIRECT) packet pipes (pipe2_01), MAP_GROWSDOWN (mmap18),
+    /proc/PID/pagemap (mmap12), PROCMAP_QUERY (ioctl10), FS_IOC_* on block devices (ioctl03/07), RENAME_EXCHANGE/
+    WHITEOUT on ext4 (renameat201/202), IPV6_ADDRFORM/IPV6_RTHDR (connect02, setsockopt11), file handles
+    (name_to_handle_at01, open_by_handle_at02), open_tree fds (accept03), listmount03/statmount08 details,
+    remap_file_pages01, process_vm_readv01/writev01 partial transfers, ioprio_set02, O_PATH|O_NOFOLLOW on /proc magic
+    links (mount08), TCP MSG_MORE corking (send02).
+  - Timeouts (LTP's own, not diagnosed): fork14, io_submit04, munmap04, splice07, vmsplice01; crashes: sigaction02
+    (SIGSEGV); fallocate06 (loop image ENOSPC).
+  The per-test list with the first failure message of each is in the run's ltp-summary.txt (WORK dir).
+- **Surface**: AF_UNIX SO_RCVTIMEO/SO_SNDTIMEO are stored but not applied; PR_SET_MDWE is recorded but not enforced;
+  PR_SET_TSC accepts only PR_TSC_ENABLE; F_NOTIFY answers EINVAL; pipe2(O_DIRECT) packet pipes are EINVAL; TCP
+  MSG_MORE is accepted but does not cork (round 3 tried and took it out again, see there); PIDs below pid_max are reused
+  only after a wrap (Linux idr_alloc_cyclic).
+- **Not done in this round**: the application compatibility sweep on a Debian ext4 install (GIMP ... Go). It needs the
+  pkg-style base VM, which takes hours under the one-VM rule; the time went into the liburing, LTP and rseq findings.
+  The fio io_uring engine was not cross-built either; liburing's own example programs (io_uring-cp, link-cp,
+  io_uring-test) stand in as real io_uring programs.
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 
