@@ -34,7 +34,6 @@ void block_io_barrier(void);              /* blockio.c */
 void task_set_io_free(bool io_free);      /* process.c */
 int disk_create_node(const char* path, uint32_t mode, uint32_t rdev, const char* target, fat32_file_t* out);
 int disk_file_extents(fat32_file_t* file, const struct block_partition** part, int (*emit)(void* context, uint64_t offset, uint64_t sector, uint64_t sectors), void* context);
-int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity);
 struct address_space* space_current(void);
 int space_map_line_at(struct address_space* space, uint64_t address, char* line, unsigned capacity);   /* kernel.c */
 bool space_executable(struct address_space* space, uint64_t address);
@@ -400,8 +399,8 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
         put_text(&t, "  "); put_hex(&t, word); locate(&t, word); put_text(&t, "\n"); shown++;
     }
     put_text(&t, "memory map:\n");
-    char line[320];
-    for (uint64_t i = 0; i < 512; i++) { int n = space_map_line(space_current(), i, line, sizeof(line) - 1); if (n <= 0) break; line[n - 1] = 0; put_text(&t, "  "); put_name(&t, line); put_text(&t, "\n"); }
+    char line[320]; struct map_cursor at = {0};
+    for (unsigned i = 0; i < 512; i++) { int n = space_map_line(space_current(), &at, line, sizeof(line) - 1); if (n <= 0) break; line[n - 1] = 0; put_text(&t, "  "); put_name(&t, line); put_text(&t, "\n"); }
     char path[200], pid_text[24]; number64(task_pid(), pid_text);   /* (root's directory, made at boot) */
     strcpy(path, archive_dir); strcat(path, "/user/"); strcat(path, comm); strcat(path, "-"); strcat(path, pid_text); strcat(path, "-"); strcat(path, when); strcat(path, ".txt");
     struct credentials* c = credentials_current(); bool own = task_is_dumpable(task_tid());
@@ -443,9 +442,9 @@ static unsigned write_core(struct registers* r, unsigned number, const char* com
     if (limit < 4096) return 0;   /* Linux min_coredump */
     struct core_work { struct mapping maps[256]; char map_text[256][200]; uint8_t notes[16384], file_note[8192], page[4096]; struct elf64_phdr ph[257]; };
     struct core_work* w = (struct core_work*)arena_alloc(sizeof(struct core_work)); if (!w) return 0;
-    struct mapping* maps = w->maps; char (*map_text)[200] = w->map_text; unsigned count = 0;
-    for (uint64_t i = 0; i < 256; i++) {
-        int n = space_map_line(space_current(), i, map_text[count], sizeof(map_text[0]) - 1); if (n <= 0) break; map_text[count][n] = 0;
+    struct mapping* maps = w->maps; char (*map_text)[200] = w->map_text; unsigned count = 0; struct map_cursor cursor = {0};
+    for (unsigned i = 0; i < 256; i++) {
+        int n = space_map_line(space_current(), &cursor, map_text[count], sizeof(map_text[0]) - 1); if (n <= 0) break; map_text[count][n] = 0;
         if (parse_map(map_text[count], &maps[count])) count++;
     }
     /* notes: PRSTATUS (336), PRPSINFO (136), FILE */

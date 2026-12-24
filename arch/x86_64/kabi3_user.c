@@ -1889,8 +1889,26 @@ static void watchers_all(void) {   /* root: one user takes all of his */
     CHECK(fd < 0 && errno == EMFILE && count >= 64 && count < 1000); CHECK(!setresuid(0, 0, 0) && own_child(watchers_other));
     CHECK(!setresuid(3500, 3500, 0)); ERR(inotify_init1(0), EMFILE); CHECK(!close(3 + count / 2) && inotify_init1(0) >= 0);
 }
+static void maps_many(void) {   /* /proc/self/maps and smaps of a long list: each mapping once, in order */
+    enum { PAIRS = 3000, BUFFER = 8 << 20 }; char* base = mmap(NULL, (PAIRS + 2) * 8192L, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(base != MAP_FAILED);
+    int split = 0; while (split < PAIRS + 2 && !mprotect(base + split * 8192L, 4096, PROT_READ)) split++;   /* (the first and the last pair may join a neighbour) */
+    unsigned long from = (unsigned long)base + 8192, to = from + PAIRS * 8192UL; char* text = malloc(BUFFER); CHECK(split == PAIRS + 2 && text != NULL); if (!text) return;
+    for (int smaps = 0; smaps < 2; smaps++) {
+        int fd = open(smaps ? "/proc/self/smaps" : "/proc/self/maps", O_RDONLY); long used = 0, n; int lines = 0, wrong = 0; unsigned long last = 0;
+        while (used < BUFFER - 1 && (n = read(fd, text + used, smaps ? BUFFER - 1 - used : 65536 < BUFFER - 1 - used ? 65536 : BUFFER - 1 - used)) > 0) used += n;
+        text[used] = 0; close(fd);
+        for (char* line = text; line && *line; line = (line = strchr(line, '\n')) ? line + 1 : NULL) {
+            char* rest; unsigned long begin = strtoul(line, &rest, 16); if (*rest != '-') continue;
+            unsigned long end = strtoul(rest + 1, &rest, 16); if (*rest != ' ') continue;
+            if (begin < last || end <= begin) wrong++;
+            last = end; if (begin >= from && end <= to) { lines++; if (end - begin != 4096) wrong++; }
+        }
+        CHECK(fd >= 0 && lines == 2 * PAIRS && !wrong);
+    }
+    free(text);
+}
 static void test_own_state(bool root) {
-    CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) { CHECK(own_child(keys_many)); CHECK(own_child(watchers_all)); }
+    CHECK(own_child(maps_many)); CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) { CHECK(own_child(keys_many)); CHECK(own_child(watchers_all)); }
     /* 70 processes at once (for root: 70 users), each with a timer slack, a request-key default and a message queue */
     enum { CROWD = 70 }; int ready[2], gate[2], good = 0, status; pid_t kids[CROWD]; char c; CHECK(pipe(ready) == 0 && pipe(gate) == 0); fflush(stdout);
     for (int i = 0; i < CROWD; i++) {

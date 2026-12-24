@@ -1053,7 +1053,8 @@ void space_arguments(struct address_space* space, uint64_t range[4]);
 void space_auxv(struct address_space* space, uint64_t range[2]);   /* app3b: /proc/PID/auxv */
 uint64_t space_virtual_bytes(struct address_space* space, uint64_t* stack, uint64_t* data);
 uint64_t space_locked_bytes(struct address_space* space);   /* mlocked bytes (VmLck) */
-int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity);
+struct map_cursor { struct vm_area* area; uint64_t end, yields; };   /* all zero: before the first mapping */
+int space_map_line(struct address_space* space, struct map_cursor* at, char* line, unsigned capacity);   /* the next one as a line of /proc/PID/maps; 0: no more */
 struct task_info {
     uint32_t pid, tid, ppid, group, session, threads, uid[4], gid[4];
     char state, name[16]; int nice, oom_score_adj; unsigned processor;

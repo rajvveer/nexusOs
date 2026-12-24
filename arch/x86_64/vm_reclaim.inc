@@ -338,13 +338,13 @@ static unsigned smaps_field(char* text, unsigned n, unsigned capacity, const cha
     memcpy(text + n, number, number_length); n += number_length;
     memcpy(text + n, " kB\n", 4); return n + 4;
 }
-int space_smaps_entry(struct address_space* space, uint64_t index, char* text, unsigned capacity, bool rollup) {
+int space_smaps_entry(struct address_space* space, struct map_cursor* at, char* text, unsigned capacity, bool rollup) {
     if (!space || space == &kernel_space || capacity < 1024) return 0;
     struct vm_area_usage total = {0}; uint64_t size = 0, locked_bytes = 0; struct vm_area* a = NULL; int n = 0;
     bool locked = space_lock_other(space);
     if (rollup) {
-        if (index) { if (locked) spin_release(&space->vm_lock); return 0; }
-        uint64_t lo = 0, hi = 0;
+        if (at->end) { if (locked) spin_release(&space->vm_lock); return 0; }
+        at->end = ~0ULL; uint64_t lo = 0, hi = 0;
         for (struct vm_area* v = space->maps; v; v = v->next) {
             if (!lo) lo = v->start; hi = v->end;
             if (v->framebuffer || v->device_memory) continue;
@@ -364,11 +364,9 @@ int space_smaps_entry(struct address_space* space, uint64_t index, char* text, u
         memcpy(line + k, rest, strlen(rest)); k += strlen(rest);
         memcpy(text, line, k); n = (int)k;
     } else {
-        a = space->maps; for (uint64_t i = index; a && i; i--) a = a->next;
-        if (!a) { if (locked) spin_release(&space->vm_lock); return 0; }
-        n = space_map_line(space, index, text, capacity / 2);
+        n = space_map_line(space, at, text, capacity / 2);
         if (n <= 0) { if (locked) spin_release(&space->vm_lock); return n; }
-        size = a->end - a->start;
+        a = at->area; size = a->end - a->start;
         if (!a->framebuffer && !a->device_memory) vm_area_count(space, a, &total);
         if (a->locked) locked_bytes = total.pss;
     }

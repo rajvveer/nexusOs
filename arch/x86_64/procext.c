@@ -482,8 +482,9 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
     case SMAPS: case SMAPS_ROLLUP: {   /* reads the live space (Linux binds it at open; proc.c does that for maps) */
         if (!task_inspect_allowed(tid)) { out->error = -13; break; }   /* addresses: ptrace read access, like maps */
         char* buffer = (void*)page_alloc(); if (!buffer) { out->error = -12; break; }
-        for (uint64_t i = 0; info.space && !out->error && out->copied < out->capacity; i++) {
-            int n = space_smaps_entry(info.space, i, buffer, 4096, index == SMAPS_ROLLUP); if (n <= 0) break;
+        struct map_cursor at = {0};
+        while (info.space && !out->error && out->copied < out->capacity) {
+            int n = space_smaps_entry(info.space, &at, buffer, 4096, index == SMAPS_ROLLUP); if (n <= 0) break;
             emit(out, buffer, (uint64_t)n);
         }
         page_free((uint64_t)buffer); break;
@@ -503,9 +504,9 @@ int64_t procext_image(unsigned index, struct address_space* space, uint64_t addr
     if (index == ENVIRON) { uint64_t range[4]; space_arguments(space, range); memory_range(&out, space, range[2], range[3]); }
     else if (index == AUXV) { uint64_t range[2]; space_auxv(space, range); memory_range(&out, space, range[0], range[1]); }   /* app3b: gdb's PIE displacement */
     else {
-        char line[FAT32_PATH_MAX + 128];
-        for (uint64_t i = 0; out.copied < out.capacity && !out.error; i++) {
-            int n = space_map_line(space, i, line, sizeof(line)); if (n <= 0) break;
+        char line[FAT32_PATH_MAX + 128]; struct map_cursor at = {0};
+        while (out.copied < out.capacity && !out.error) {
+            int n = space_map_line(space, &at, line, sizeof(line)); if (n <= 0) break;
             emit(&out, line, (uint64_t)n);
         }
     }
