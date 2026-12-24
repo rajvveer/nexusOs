@@ -554,6 +554,8 @@ def build(debug=False):
         HERE / 'random_user.c', '-o', OUT / 'random_user.elf')  # random numbers (tests/test_x64_random.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'audit_user.c', '-o', OUT / 'audit_user.elf')  # privilege-audit regressions (tests/test_x64_audit.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'ptrace_user.c', '-o', OUT / 'ptrace_user.elf')  # ptrace(2) campaign (tests/test_x64_ptrace.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kms_user.c', '-o', OUT / 'kms_user.elf')  # KMS campaign (tests/test_x64_kms.py)
     for source in ('pty', 'inotify', 'sysext', 'apps_postinst'):  # apps campaign (/nexus/test-apps); apps_postinst.py helper
@@ -792,6 +794,7 @@ def build(debug=False):
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
         'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
         'put', OUT / 'random_user.elf', 'bin/random64', 'put', OUT / 'audit_user.elf', 'bin/audit64',  # random numbers, privilege audit
+        'put', OUT / 'ptrace_user.elf', 'bin/ptrace64',  # ptrace(2) campaign (tests/test_x64_ptrace.py)
         'put', OUT / 'stab_user.elf', 'bin/stab64', 'put', OUT / 'nexus_bugreport.elf', 'bin/nexus-bugreport']  # crash log and debug kernel (tests/test_x64_stab.py)
     # The same applications on an ext4 root volume (MBR type 0x83 at LBA 32768); posix64-root is set-user-ID root.
     spec = importlib.util.spec_from_file_location('nexus_fat2ext4', ROOT / 'userland/fat2ext4.py')
