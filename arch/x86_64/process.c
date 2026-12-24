@@ -228,9 +228,10 @@ static void futex_unlink(struct task* t) {
 }
 static void timed_link(struct task* t) {
     if (!sched_lock_held()) panic("timer queue change without the scheduler lock");
-    if (t->tw_linked || !t->deadline) return;
-    t->tw_prev = NULL; t->tw_next = timed_waiters; if (timed_waiters) timed_waiters->tw_prev = t; timed_waiters = t; t->tw_linked = true;
+    if (!t->deadline) return;
     if (t->deadline < next_deadline) next_deadline = t->deadline;
+    if (t->tw_linked) return;   /* (a sleep inside a timed one, task_sleep_uninterruptible: the deadline still counts) */
+    t->tw_prev = NULL; t->tw_next = timed_waiters; if (timed_waiters) timed_waiters->tw_prev = t; timed_waiters = t; t->tw_linked = true;
 }
 static void timed_unlink(struct task* t) {
     if (!t->tw_linked) return;
@@ -819,6 +820,7 @@ static void terminate(void) {
         struct pid_namespace* space = p->identity->space;
         if (space != pid_namespace_root() && space->init == p->pid) {
             space->dead = true;
+            if (space->reboot) p->status = space->reboot;   /* reboot(2) inside (Linux zap_pid_ns_processes) */
             for (struct process* member = processes; member; member = member->next)
                 if (member != p && member->threads && pid_namespace_contains(space, member->identity->space)) {
                     member->exiting = true; member->status = 9; wake_process(member);
@@ -1074,9 +1076,19 @@ struct registers* trap64(struct registers* r) {
     }
 leave:
     current->in_call = false;
-    if (cgroup_return_work && r && current && current->cgroup && !task_exiting()) {   /* freezer, memory.high (cgroup.c) */
-        if (!big) { kernel_lock_acquire(); big = true; }
-        if (cgroup_user_return() && !task_exiting()) r = signal_dispatch(r);
+    for (;;) {
+        if (cgroup_return_work && r && current && current->cgroup && !task_exiting()) {   /* freezer, memory.high (cgroup.c) */
+            if (!big) { kernel_lock_acquire(); big = true; }
+            if (cgroup_user_return() && !task_exiting()) r = signal_dispatch(r);
+        }
+        if (!r || task_exiting() || !cpu_self()->resched) break;
+        /* a wake IPI taken in here, spinning for the big lock: another task is due, or a signal for this one (which may also have come while
+         * it was off the CPU). Looked for again, as after an IPI from user mode: the next tick would be late and an idle one's never. */
+        cpu_self()->resched = false; if (preempt_due()) task_yield();
+        if (signals_maybe_pending(current->signals) || (current->pt && ptrace_trap_wanted(current))) {
+            if (!big) { kernel_lock_acquire(); big = true; }
+            if (!task_exiting()) r = signal_dispatch(r);
+        }
     }
     if (!r || task_exiting()) {
         if (!big) { kernel_lock_acquire(); big = true; }
@@ -1084,7 +1096,6 @@ leave:
         if (current->pt) task_ptrace_exit_event(entry);   /* app3b: PTRACE_EVENT_EXIT */
         terminate();
     }
-    if (cpu_self()->resched) { cpu_self()->resched = false; if (preempt_due()) task_yield(); }
     WATCHDOG_TOUCH(cpu_self()->index);   /* back to user mode: this CPU made progress (watchdog.c) */
     if (__builtin_expect(memory_pressure(), 0)) reclaim_wake();   /* an allocation fell below a low watermark: kswapd (no timer) */
     if (__builtin_expect(perfprof_on, 0) && current->process->pid == 1 && current->prof_entry) {   /* the compositor's slow kernel entries */
@@ -1100,6 +1111,7 @@ leave:
             terminate();
         }
     }
+    if (__builtin_expect(cpu_self()->resched, 0)) goto leave;   /* (the wait for the lock just above) */
     r->flags = (r->flags & ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18))) | 0x202;
     if (big) kernel_lock_release(); /* back to user mode (possibly on another CPU than the one that trapped) */
     serial_drain(); /* console output this syscall queued (its lock spin may acknowledge an LDT shootdown) */
@@ -1394,6 +1406,7 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     struct credentials* previous_credentials = current->credentials;
     struct filesystem_state* previous_filesystem = current->filesystem;
     if (current->tracer) space_touch(space);
+    signals_take(signals, previous_signals);
     current->space = space; current->descriptors = descriptors; current->signals = signals;
     current->credentials = credentials;
     /* Another program: signals that were chosen for the one before it do not reach it (Linux begin_new_exec) */
@@ -1552,6 +1565,7 @@ static bool init_ignores(struct process* p, struct signal_state* state, uint64_t
     return space == pid_namespace_root() || !((number == 9 || number == 19) && space != task_pid_namespace());
 }
 bool task_init_ignores(uint64_t number) { return current && init_ignores(current->process, current->signals, number); }
+bool task_is_init(void) { struct process* p = current ? current->process : NULL; return p && p->identity && p->identity->space->init == p->pid; }   /* (a kernel thread has no identity) */
 static int custom_enqueue(struct signal_state* state, bool group) {
     int result = signals_enqueue_info(state, custom_info, group, NULL); return result == 1 ? 0 : result;
 }
@@ -1984,15 +1998,18 @@ static void kernel_thread_start(void) {
     ((void (*)(void))current->initial.rip)();
     panic("kernel thread returned");
 }
-/* Sleep that signals do not end (Linux TASK_UNINTERRUPTIBLE): disk waits, the block I/O barrier. */
+/* Sleep that signals do not end (Linux TASK_UNINTERRUPTIBLE): disk waits, the block I/O barrier. It also comes inside a timed wait
+ * that is just ending (resumed()): that one gets its own deadline and outcome back, or a poll that was woken would report a timeout. */
 void task_sleep_uninterruptible(void* channel, uint64_t deadline) {
     if (!current) return;
     sched_lock();
+    uint64_t outer = current->deadline; bool expired = current->timed_out;
     current->deadline = deadline; current->timed_out = false; timed_link(current);
     current->channel = channel; current->state = WAITING; rq_remove(current); wait_link(current); current->uninterruptible = true;
     sched_unlock();
     task_yield();
-    sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->deadline = 0; current->uninterruptible = false; sched_unlock();
+    sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->uninterruptible = false;
+    current->deadline = outer; current->timed_out = expired; timed_link(current); sched_unlock();
 }
 /* pending (or NULL) is checked under sched_lock, which task_wake_channel takes after the waker set it: a wake-up between
  * the thread's own check and this sleep is never lost (perf3: kswapd and flush-0 sleep without a timeout). */
@@ -2259,6 +2276,10 @@ void task_send_sigio(struct pid_identity* owner, unsigned type, const uint32_t b
 bool task_owner_exists(struct pid_identity* owner, unsigned type) {   /* F_GETOWN; a zombie nobody has waited for is still there */
     for (struct process* p = processes; p; p = p->next) if (type == 3 ? p->group_id == owner : p->identity == owner) return true;
     for (struct task* t = tasks; t && type != 3; t = t->next) if (t->identity == owner && t->state != ZOMBIE) return true;
+    return false;
+}
+bool task_handles_signal(uint32_t pid, unsigned number) {   /* power.c: does the process have a handler for it */
+    for (struct task* t = tasks; t; t = t->next) if (t->process->pid == pid && t->state != ZOMBIE) return signals_has_handler(t->signals, number);
     return false;
 }
 int task_signal_process(uint32_t pid, unsigned number) {
@@ -2663,8 +2684,10 @@ static int scheduler(bool bsp) {
             c->idle = true; c->wake_pending = false;
             sched_unlock();
             bool adapt = !bsp && hypervisor_present(); uint64_t idle_since = adapt ? native_clock_ns() : 0;
-            if (!adapt || !idle_poll(c))
+            if (!adapt || !idle_poll(c)) {
                 do cpu_idle_enter(); while (!bsp && !__atomic_load_n(&c->wake_pending, __ATOMIC_ACQUIRE));   /* HLT/MWAIT/C-states (cpufreq.c) */
+                void tick_idle_leave(void); tick_idle_leave();   /* tick.c */
+            }
             if (adapt) idle_poll_adapt(c, native_clock_ns() - idle_since);
             sched_lock(); __atomic_store_n(&c->idle, false, __ATOMIC_SEQ_CST); c->wake_pending = false; sched_unlock();
             smp_tlb_idle_exit();   /* shootdowns skipped while this CPU was idle (smp.c lazy TLB) */

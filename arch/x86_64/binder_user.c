@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -385,8 +386,13 @@ static void info(struct tctx* c, uint32_t* strong, uint32_t* weak) {
     *strong = r.cmd == BR_REPLY ? tr_u32(&r.tr, 0) : 0; *weak = r.cmd == BR_REPLY ? tr_u32(&r.tr, 4) : 0;
     free_reply(c, &r);
 }
+static void time_up(int number) {   /* the test may be init, which no signal ends that it does not handle */
+    (void)number; static const char text[] = "[64] BINDER FAIL: the time limit ended the test\n";
+    if (write(1, text, sizeof(text) - 1) < 0) {}
+    _exit(142);
+}
 int main(int argc, char** argv) {
-    alarm(100);
+    signal(SIGALRM, time_up); alarm(100);
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && argv[1][0] == 'u') {   /* the desktop user, outside of Android's container: never everybody's service manager */
         int fd = open("/dev/binder", O_RDWR | O_CLOEXEC); struct flat_binder_object mgr; memset(&mgr, 0, sizeof(mgr)); role = "user";
