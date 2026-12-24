@@ -2062,7 +2062,9 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   most half the limit, so one recv returns at most one piece; a datagram or record above SO_SNDBUF - 32 is EMSGSIZE.
   When all queues together hold more than an eighth of the memory, every socket is down to 4608 bytes. Descriptors in
   flight are counted per user (ETOOMANYREFS), an io_uring descriptor is refused. A message leaves its queue only when
-  the reader's addresses are good, and nothing sleeps between choosing it and taking it. A program that must never wait
+  the reader's addresses are good, and nothing sleeps between choosing it and taking it. The collector of descriptors in
+  flight (kernel.c `descriptors_collect`) sleeps between two discards, so a new socket starts as reachable: before, one
+  created meanwhile lost its queue (`test_x64_fdrace.py`, worker litter). A program that must never wait
   for a client uses MSG_DONTWAIT (nexusd cuts such a client off; Wayland clients have 1 MiB in the compositor).
   *Binder*: the receive area is read-only for its owner for good (mprotect EACCES), and what a buffer refers to is kept
   in kernel memory. After the first context manager only its user can become the next one while the device is open
