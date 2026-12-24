@@ -8,6 +8,9 @@
  *   churn    (a forked process) eventfd, epoll, socketpair + SCM_RIGHTS round trips and closes: descriptions created
  *            and pruned by I/O-free system calls (they run beside a sleeping disk wait), then anonymous pages filled
  *            with 0xA5 and released, so freed kernel pages come back holding user data
+ *   litter   (a forked process) socket pairs whose queue holds their own descriptor and the last reference of a file,
+ *            closed at once: only the collector of descriptors in flight frees them, and it sleeps in the file's close.
+ *            A socket that churn creates meanwhile must keep its message
  * An inotify watch on the directory makes every close look its parent up (inotify_event). Afterwards every file is
  * checked (size, content) and the inotify descriptor read. The kernel option test.fd-release-sleep makes each file
  * close sleep in that window, which turns the race into a deterministic one.
@@ -38,7 +41,7 @@
 #define FILE_BYTES 16384
 static char dir[256] = "/fdrace";
 static atomic_int failures;
-static atomic_long ops_close, ops_rename, ops_churn, ops_map;
+static atomic_long ops_close, ops_rename, ops_churn, ops_map, ops_litter;
 static volatile bool stop;
 static uint64_t deadline_ns;
 
@@ -102,7 +105,7 @@ static void churn(void) {
         if (sendmsg(sv[0], &m, 0) != 1) fail("sendmsg SCM_RIGHTS: %s", strerror(errno));
         close(e);   /* the description lives on only in the message */
         memset(control, 0, sizeof(control)); m.msg_controllen = sizeof(control);
-        if (recvmsg(sv[1], &m, 0) != 1) fail("recvmsg SCM_RIGHTS: %s", strerror(errno));
+        if (recvmsg(sv[1], &m, MSG_DONTWAIT) != 1) fail("recvmsg SCM_RIGHTS: %s (the message was queued)", strerror(errno));
         else { int got = -1; c = CMSG_FIRSTHDR(&m); if (c && c->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(c), sizeof(int)); if (got >= 0) close(got); else fail("no descriptor received"); }
         close(ep); close(sv[0]); close(sv[1]);
         unsigned char* p = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -110,11 +113,24 @@ static void churn(void) {
         ops_churn++;
     }
 }
+static void litter(unsigned seed) {
+    while (!done()) {
+        int fd = open_either((int)(((seed = seed * 1103515245u + 12345u) >> 4) % FILES), O_RDONLY), sv[2];
+        if (fd < 0) continue;   /* it is being renamed */
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) { fail("litter socketpair: %s", strerror(errno)); close(fd); return; }
+        int passed[2] = {sv[1], fd}; char data = 'x', control[CMSG_SPACE(sizeof(passed))]; memset(control, 0, sizeof(control));
+        struct iovec io = {&data, 1}; struct msghdr m = {0}; m.msg_iov = &io; m.msg_iovlen = 1; m.msg_control = control; m.msg_controllen = sizeof(control);
+        struct cmsghdr* c = CMSG_FIRSTHDR(&m); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(passed));
+        memcpy(CMSG_DATA(c), passed, sizeof(passed));
+        if (sendmsg(sv[0], &m, 0) != 1) fail("litter sendmsg: %s", strerror(errno));
+        close(fd); close(sv[0]); close(sv[1]); ops_litter++;
+    }
+}
 static pid_t spawn(void (*body)(unsigned), unsigned seed) {
     fflush(stdout); pid_t pid = fork();
     if (pid == 0) {
         body(seed);
-        say("worker %d closes=%ld maps=%ld churn=%ld failures=%d", (int)getpid(), (long)ops_close, (long)ops_map, (long)ops_churn, (int)failures);
+        say("worker %d closes=%ld maps=%ld churn=%ld litter=%ld failures=%d", (int)getpid(), (long)ops_close, (long)ops_map, (long)ops_churn, (long)ops_litter, (int)failures);
         _exit(failures ? 1 : 0);
     }
     if (pid < 0) fail("fork: %s", strerror(errno));
@@ -142,6 +158,7 @@ int main(int argc, char** argv) {
     if (in < 0 || inotify_add_watch(in, dir, IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_MOVED_FROM | IN_MOVED_TO) < 0) fail("inotify on %s: %s", dir, strerror(errno));
     deadline_ns = now_ns() + (uint64_t)seconds * 1000000000ULL;
     pid_t children[32]; unsigned nchildren = 0; pthread_t threads[32]; unsigned nthreads = 0;
+    children[nchildren++] = spawn(litter, 17);
     for (long c = 0; c < cpus; c++) {
         children[nchildren++] = spawn(churn_body, 0);
         children[nchildren++] = spawn(closer, 7919u * (unsigned)c + 3);

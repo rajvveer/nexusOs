@@ -1755,6 +1755,7 @@ int fd_create_socket(struct unix_socket* socket, uint64_t flags) {
     int number = unused_descriptor(0); if (number < 0) return number;
     struct open_file* f = descriptor_new(number); if (!f) return -12;
     f->kind = FD_SOCKET; f->socket = socket; f->flags = 2 | (flags & 0x800);
+    f->reachable = true;   /* descriptors_collect may be asleep between two discards: a socket it has not seen is not garbage */
     f->sk_prev = NULL; f->sk_next = socket_descs; if (socket_descs) socket_descs->sk_prev = f; socket_descs = f;
     f->close_exec = (flags & 0x80000) != 0; return number;
 }

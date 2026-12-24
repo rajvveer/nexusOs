@@ -6,7 +6,8 @@ Usage: python -I tests/test_x64_fdrace.py [WORK] [--smp 1,2,4] [--roots fat,ext4
 The kernel's power campaign runs arch/x86_64/fdrace_user.c as /bin/power64 (/nexus/test-power "f <seconds> <dir>"):
 threads and forked processes open / mmap / write / close and rename files in an inotify-watched directory on the root
 file system while others create, pass (SCM_RIGHTS) and close descriptions with I/O-free system calls and recycle
-anonymous pages (see the program's header). Modes:
+anonymous pages, and one leaves unreachable socket cycles to the collector of descriptors in flight, which must not take
+a socket that is created while it sleeps for garbage (see the program's header). Modes:
   inject   boot option test.fd-release-sleep: every file close sleeps 1 ms, big lock released, where fd_release can
            sleep in a disk wait (inotify_event's parent lookup) before it unlinks the page-cache views - the window in
            which the description used to be reused (descriptor_new) or freed (descriptors_prune). Deterministic.
