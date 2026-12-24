@@ -6246,10 +6246,10 @@ all of them:
   volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. **ext4 xattrs** live in the inode body (ENOSPC beyond it).
 - **Control groups** (`cgroup.c`): v2 at `/sys/fs/cgroup` with cpu, cpuset, memory, io, pids, freezer, cgroup.kill,
   namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices` hierarchy Android and older engines use is at
-  `/sys/fs/cgroup/devices`, so `/proc/PID/cgroup` has the lines `1:devices:` and `0::`. Device access is one question
-  for both (`kernel_device_denied`): v1 rules, then the device programs of the group and its ancestors (`bpf.c`: bpf(2)
-  for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is counted while no group has limits or children (`cgroup_tracking`,
-  `cgroup_sched_on`, `memcg_on`).
+  `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:` only for tasks in one of its groups). Device
+  access is one question for both (`kernel_device_denied`): v1 rules, then the device programs of the group and its
+  ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is counted while no group has limits or
+  children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
 - **nexusd** puts each unit in `system.slice/UNIT` (cpu, memory, pids and io enabled), delegates `user@UID.service`, and
   removes empty groups when units stop and at power-off.
 - **Android's container** (network-shadow tasks, `task_net_shadow`): real tmpfs, shared `/`, slave copies for apps and

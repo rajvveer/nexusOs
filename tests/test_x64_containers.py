@@ -3,6 +3,7 @@ on the ext4 root, cgroup v2 limits, Docker Official Images pinned by digest (tes
 
 python -I tests/test_x64_containers.py WORK --base INSTALLED.qcow2 [--port 9231] [--qmp-port 4831] [--smp 2]
        [--memory 3072] [--proxy-cache DIR] [--write-cache DIR] [--phase all|core|nginx|rootless|docker (comma list; docker is opt-in)]
+       [--offline]
 INSTALLED.qcow2: an installed Debian base (tests/test_x64_services.py --keep-installed; shared read-only copy
 D:\\nexustest\\pkgs\\pkgbase\\installed.qcow2). Boots it on a fresh overlay (the base is never written) with this tree's
 kernel and services, apt-installs podman, crun, uidmap and catatonit through a deb.debian.org-only caching proxy (reads
@@ -15,6 +16,8 @@ kernel and services, apt-installs podman, crun, uidmap and catatonit through a d
   * nginx on the host network, reached from the host through QEMU hostfwd;
   * python -c inside python:3.13-alpine;
 then as uid 1000 (rootless): newuidmap/newgidmap from /etc/subuid, a user-namespace overlay (userxattr), run alpine.
+--offline: no downloads. Packages come from the two caches only, and one image made of Debian's static busybox takes the
+place of the pulled ones (the debian and python steps are left out, busybox httpd serves the page).
 Each step prints "PROBE name ..." on the serial console; logs come back through POST /upload/NAME. Container networking
 is the host network (netns=host): the kernel has no veth/bridge/NAT yet, so -p/--publish is not used.
 pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py (one pkg VM at a time on the host)."""
@@ -28,7 +31,7 @@ parser.add_argument('--web-port', type=int, default=9232)
 parser.add_argument('--proxy-cache', default=r'D:\nexustest\pkgs\pkg-cache\apt-proxy')
 parser.add_argument('--write-cache', default=r'D:\nexustest\wave3\ws_cont3_cache\apt-proxy')
 parser.add_argument('--smp', type=int, default=2); parser.add_argument('--memory', default='3072')
-parser.add_argument('--phase', default='all')
+parser.add_argument('--phase', default='all'); parser.add_argument('--offline', action='store_true')
 options = parser.parse_args()
 ROOT = Path(__file__).resolve().parents[1]
 work, base = Path(options.work).resolve(), Path(options.base).resolve()
@@ -40,13 +43,14 @@ import pkg_vm  # noqa: E402
 LOCK = json.loads((ROOT / 'tests' / 'containers.lock').read_text())
 IMG = {name: 'docker.io/library/%s@%s' % (entry['repository'], entry['index_digest']) for name, entry in LOCK['images'].items()}
 work.mkdir(parents=True, exist_ok=True); uploads.mkdir(parents=True, exist_ok=True)
-PACKAGES = 'podman crun uidmap catatonit'
+PACKAGES = 'podman crun uidmap catatonit' + (' busybox-static' if options.offline else '')
+WEB_TEXT = 'Page of the offline image' if options.offline else 'Welcome to nginx'
 GUEST = r'''PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH DEBIAN_FRONTEND=noninteractive HOME=/root
 up() { wget -q -O /dev/null --post-file="$2" "@HOST@/upload/$1" 2>/dev/null; }
 podman() { timeout -k 5 180 /usr/bin/podman "$@"; }   # a stuck container must not stall the whole run
 echo 'Acquire::http::Proxy "@HOST@/";' > /etc/apt/apt.conf.d/99probe-proxy
 for f in /etc/apt/sources.list.d/google-chrome*; do [ -e "$f" ] && mv "$f" "/tmp/$(basename "$f").aside"; done
-apt-get update >/tmp/u.out 2>&1; echo "PROBE apt-update rc=$?"
+apt-get @APT@ update >/tmp/u.out 2>&1; echo "PROBE apt-update rc=$?"
 apt-get install -y --no-install-recommends @PACKAGES@ >/tmp/i.out 2>&1; rc=$?
 echo "PROBE install rc=$rc $(tail -c 300 /tmp/i.out | tr '\n' ' ')"; up install.log /tmp/i.out
 for f in /tmp/google-chrome*.aside; do [ -e "$f" ] && mv "$f" "/etc/apt/sources.list.d/$(basename "$f" .aside)"; done
@@ -69,12 +73,21 @@ printf '[storage]\ndriver = "overlay"\nrunroot = "/run/containers/storage"\ngrap
 podman info > /tmp/info.out 2>&1; rc=$?; up info.log /tmp/info.out
 echo "PROBE info rc=$rc cgroup=$(grep -m1 cgroupVersion /tmp/info.out | tr -d ' ') manager=$(grep -m1 cgroupManager /tmp/info.out | tr -d ' ') driver=$(grep -m1 graphDriverName /tmp/info.out | tr -d ' ') runtime=$(grep -A1 -m1 'ociRuntime:' /tmp/info.out | tail -1 | tr -d ' ')"
 # ---- images by digest
-for i in @IMAGES@; do
+offline=@OFFLINE@
+[ $offline = 1 ] || for i in @IMAGES@; do
   name=${i%%=*}; ref=${i#*=}
   podman pull -q "$ref" > /tmp/pull-$name.out 2>&1; rc=$?; up pull-$name.log /tmp/pull-$name.out
   echo "PROBE pull-$name rc=$rc $(tail -c 200 /tmp/pull-$name.out | tr '\n' ' ')"
 done
-A=@ALPINE@; D=@DEBIAN@; N=@NGINX@; P=@PYTHON@
+A=@ALPINE@; D=@DEBIAN@; N=@NGINX@; P=@PYTHON@; WEB_LOG='GET / '
+if [ $offline = 1 ]; then   # one image from Debian's static busybox
+  r=/tmp/offroot; b=$(command -v busybox); mkdir -p $r/bin $r/etc $r/tmp $r/root $r/www $r/var/cache/apk; chmod 1777 $r/tmp
+  cp "$b" $r/bin/busybox; for a in $("$b" --list); do [ $a = busybox ] || ln -s busybox $r/bin/$a; done
+  echo 3.22-offline > $r/etc/alpine-release; echo 'root:x:0:0:root:/root:/bin/sh' > $r/etc/passwd; echo 'root:x:0:' > $r/etc/group; echo '@WEB_TEXT@' > $r/www/index.html
+  tar -C $r -cf /tmp/offline.tar . && podman import -q /tmp/offline.tar localhost/offline:1 > /tmp/pull-alpine.out 2>&1
+  echo "PROBE pull-alpine rc=$? $(tail -c 200 /tmp/pull-alpine.out | tr '\n' ' ')"
+  A=localhost/offline:1; N="$A httpd -f -v -p 80 -h /www"; WEB_LOG='response:200'
+fi
 podman images --format '{{.Repository}} {{.Size}}' > /tmp/images.out 2>&1; echo "PROBE images $(cat /tmp/images.out | tr '\n' ',')"
 want_phase() { case " @PHASE@ " in *" all "*|*" $1 "*) return 0;; esac; return 1; }
 if want_phase core; then
@@ -86,8 +99,8 @@ crun --version > /tmp/crunv.out 2>&1; echo "PROBE crun-version rc=$? $(head -1 /
 podman run --rm $A sh -c 'exit 7'; echo "PROBE exit-code rc=$?"
 echo stdin-data | podman run --rm -i $A cat > /tmp/stdin.out 2>&1; echo "PROBE stdin rc=$? $(cat /tmp/stdin.out)"
 podman run --rm -e GREETING=hi -w /tmp -u 1234:5678 $A sh -c 'echo $GREETING $(pwd) $(id -u):$(id -g)' > /tmp/env.out 2>&1; echo "PROBE env rc=$? $(cat /tmp/env.out)"
-podman run --rm $D sh -c '. /etc/os-release; echo $VERSION_CODENAME; ls /proc/1/ns | tr "\n" " "; hostname' > /tmp/deb.out 2>&1; echo "PROBE run-debian rc=$? $(cat /tmp/deb.out | tr '\n' ' ' | head -c 300)"
-podman run --rm $P python3 -c 'import sys, sqlite3, json; print("py", sys.version.split()[0], json.dumps({"ok": sqlite3.sqlite_version is not None}))' > /tmp/py.out 2>&1; echo "PROBE python rc=$? $(tail -c 200 /tmp/py.out | tr '\n' ' ')"
+[ $offline = 1 ] || podman run --rm $D sh -c '. /etc/os-release; echo $VERSION_CODENAME; ls /proc/1/ns | tr "\n" " "; hostname' > /tmp/deb.out 2>&1; echo "PROBE run-debian rc=$? $(cat /tmp/deb.out | tr '\n' ' ' | head -c 300)"
+[ $offline = 1 ] || podman run --rm $P python3 -c 'import sys, sqlite3, json; print("py", sys.version.split()[0], json.dumps({"ok": sqlite3.sqlite_version is not None}))' > /tmp/py.out 2>&1; echo "PROBE python rc=$? $(tail -c 200 /tmp/py.out | tr '\n' ' ')"
 # ---- detached, exec, logs, stats, restart
 podman run -d --name svc $A sh -c 'i=0; while true; do echo tick $i; i=$((i+1)); sleep 1; done' > /tmp/d.out 2>&1; echo "PROBE detach rc=$? $(cut -c1-12 /tmp/d.out)"
 sleep 3
@@ -116,16 +129,18 @@ echo "PROBE chown $(tr '\n' ' ' < /tmp/chown.out | head -c 600)"; up chown.log /
 podman run --rm $A sh -c 'echo pid=$$ self=$(readlink /proc/self) one=$(tr "\0" " " < /proc/1/cmdline) ns=$(readlink /proc/self/ns/pid) n=$(ls -d /proc/[0-9]* | wc -l) user=$(readlink /proc/self/ns/user) map=$(head -1 /proc/self/uid_map | tr -s " " :)' > /tmp/pidns.out 2>&1; echo "PROBE pidns rc=$? $(head -c 400 /tmp/pidns.out | tr '\n' ' ') host=$(readlink /proc/self/ns/pid) hostuser=$(readlink /proc/self/ns/user)"
 # ---- nginx on the host network (the host reaches it through hostfwd)
 # a plain listener first: python's http.server in a container on the host network
+if [ $offline = 0 ]; then
 podman run -d --name pyhttp $P python3 -m http.server 8000 > /tmp/py.out 2>&1
 i=0; while ! wget -q -t 1 -T 5 -O /tmp/pyindex.html http://127.0.0.1:8000/ 2>/tmp/pywget.err && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 wget -q -t 1 -T 5 -O /tmp/pyindex.html http://127.0.0.1:8000/ 2>/tmp/pywget.err; echo "PROBE pyhttp rc=$? $(head -c 80 /tmp/pyindex.html | tr '\n' ' ') $(head -c 200 /tmp/pywget.err)"
 { cat /tmp/py.out; podman ps -a; podman logs pyhttp; cat /proc/net/tcp; } > /tmp/pydiag.out 2>&1; up pydiag.log /tmp/pydiag.out; podman rm -f pyhttp > /dev/null 2>&1
+fi
 podman run -d --name web $N > /tmp/web.out 2>&1; echo "PROBE nginx-start rc=$? $(tail -c 100 /tmp/web.out)"
 i=0; while ! wget -q -t 1 -T 5 -O /tmp/index.html http://127.0.0.1:80/ 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-echo "PROBE nginx-local $(grep -c 'Welcome to nginx' /tmp/index.html 2>/dev/null)"
+echo "PROBE nginx-local $(grep -c '@WEB_TEXT@' /tmp/index.html 2>/dev/null)"
 echo "PROBE web-ready"
 i=0; while [ ! -e /run/web.done ] && [ $i -lt 120 ]; do wget -q -O /tmp/gate "@HOST@/gate/web-checked" 2>/dev/null && touch /run/web.done; sleep 1; i=$((i+1)); done
-podman logs web > /tmp/weblog.out 2>&1; echo "PROBE nginx-log $(grep -c 'GET / ' /tmp/weblog.out)"
+podman logs web > /tmp/weblog.out 2>&1; echo "PROBE nginx-log $(grep -c "$WEB_LOG" /tmp/weblog.out)"
 { echo '== podman ps'; podman ps -a; echo '== wget'; wget -S -t 1 -T 5 -O /dev/null http://127.0.0.1:80/ 2>&1; echo '== /proc/net/tcp'; cat /proc/net/tcp /proc/net/tcp6 2>&1;
   echo '== inside'; podman exec web sh -c 'ps; for p in /proc/[0-9]*; do echo $p $(cat $p/cmdline | tr "\0" " "); ls -l $p/fd 2>&1 | tail -n +2; done; cat /var/log/nginx/error.log' 2>&1;
   echo '== logs'; cat /tmp/weblog.out; } > /tmp/webdiag.out 2>&1; up webdiag.log /tmp/webdiag.out; podman rm -f web > /dev/null 2>&1
@@ -165,13 +180,13 @@ dk() { timeout -k 5 300 docker "$@"; }
 dockerd > /tmp/dockerd.log 2>&1 &
 i=0; while ! docker version > /dev/null 2>&1 && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done
 docker info > /tmp/dk-info.out 2>&1; echo "PROBE docker-info rc=$? $(grep -E 'Server Version|Storage Driver|Cgroup Driver|Cgroup Version|Default Runtime' /tmp/dk-info.out | tr -s ' \n' ' ' | head -c 300)"
-dk pull -q $A > /tmp/dk-pull.out 2>&1; echo "PROBE docker-pull rc=$? $(tail -c 120 /tmp/dk-pull.out | tr '\n' ' ')"
+if [ $offline = 1 ]; then dk import /tmp/offline.tar $A; else dk pull -q $A; fi > /tmp/dk-pull.out 2>&1; echo "PROBE docker-pull rc=$? $(tail -c 120 /tmp/dk-pull.out | tr '\n' ' ')"
 dk run --rm --network host $A sh -c 'echo docker-ok $(cat /etc/alpine-release) pid=$$ self=$(readlink /proc/self); cat /proc/self/cgroup' > /tmp/dk-run.out 2>&1; echo "PROBE docker-run rc=$? $(tr '\n' ' ' < /tmp/dk-run.out | head -c 300)"
 dk run --rm --network host --security-opt seccomp=unconfined $A sh -c 'echo docker-unconfined-ok' > /tmp/dk-unc.out 2>&1; echo "PROBE docker-unconfined rc=$? $(tr '\n' ' ' < /tmp/dk-unc.out | head -c 200)"
 dk run --rm --network host --memory 64m --pids-limit 30 $A sh -c 'cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max' > /tmp/dk-lim.out 2>&1; echo "PROBE docker-limits rc=$? $(tr '\n' ' ' < /tmp/dk-lim.out | head -c 200)"
-dk pull -q $N > /dev/null 2>&1; dk run -d --name dkweb --network host $N > /tmp/dk-web.out 2>&1; echo "PROBE docker-nginx-start rc=$? $(tail -c 80 /tmp/dk-web.out)"
+[ $offline = 1 ] || dk pull -q $N > /dev/null 2>&1; dk run -d --name dkweb --network host $N > /tmp/dk-web.out 2>&1; echo "PROBE docker-nginx-start rc=$? $(tail -c 80 /tmp/dk-web.out)"
 i=0; while ! wget -q -t 1 -T 5 -O /tmp/dk-index.html http://127.0.0.1:80/ 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-echo "PROBE docker-nginx $(grep -c 'Welcome to nginx' /tmp/dk-index.html 2>/dev/null)"
+echo "PROBE docker-nginx $(grep -c '@WEB_TEXT@' /tmp/dk-index.html 2>/dev/null)"
 { timeout -k 2 30 docker ps -a; timeout -k 2 30 docker logs dkweb; } > /tmp/dk-diag.out 2>&1; up docker-diag.log /tmp/dk-diag.out; timeout -k 2 30 docker rm -f dkweb > /dev/null 2>&1
 up dockerd.log /tmp/dockerd.log
 ;; esac
@@ -180,9 +195,10 @@ echo "CONTAINERS DONE"
 '''
 images = ' '.join('%s=%s' % (k, v) for k, v in IMG.items())
 GUEST = (GUEST.replace('@PHASE@', ' '.join(options.phase.split(','))).replace('@PACKAGES@', PACKAGES).replace('@IMAGES@', images).replace('@ALPINE@', IMG['alpine'])
+         .replace('@OFFLINE@', '01'[options.offline]).replace('@APT@', '-o Acquire::Check-Valid-Until=false' if options.offline else '').replace('@WEB_TEXT@', WEB_TEXT)
          .replace('@DEBIAN@', IMG['debian']).replace('@NGINX@', IMG['nginx']).replace('@PYTHON@', IMG['python']))
 HOOK = 'set -e\nwget -q -O /run/probe.sh @HOST@/files/probe.sh\nsh /run/probe.sh\n'
-refused, gates = [], set()
+refused, missing, gates = [], [], set()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -213,7 +229,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         volatile = '/dists/' in url.path
         for root in (write_cache, read_cache):   # own downloads first, then the shared cache (never written)
             cache = root.joinpath(host, *parts)
-            if cache.is_file() and (not volatile or time.time() - cache.stat().st_mtime < 6 * 3600): return self.reply(200, cache.read_bytes())
+            if cache.is_file() and (options.offline or not volatile or time.time() - cache.stat().st_mtime < 6 * 3600): return self.reply(200, cache.read_bytes())
+        if options.offline: missing.append(url.path); return self.reply(404)
         try:
             with urllib.request.urlopen(urllib.request.Request('https://%s%s' % (host, url.path), headers={'User-Agent': 'NexusOS-test-proxy'}), timeout=300) as r:
                 body = r.read()
@@ -237,7 +254,7 @@ try:
         phases = set(options.phase.split(','))
         has = lambda ph: 'all' in phases or ph in phases
         if has('nginx'): vm.wait(r'PROBE web-ready', seconds=5400, fail=r'KERNEL_FAULT|\[64\] FAIL')
-        body = b'Welcome to nginx' if not has('nginx') else b''
+        page = WEB_TEXT.encode(); body = page if not has('nginx') else b''
         for attempt in range(20 if has('nginx') else 0):
             try:
                 with socket.create_connection(('127.0.0.1', options.web_port), timeout=10) as s:
@@ -247,11 +264,11 @@ try:
                         if not c: break
                         chunks.append(c)
                     body = b''.join(chunks)
-                if b'Welcome to nginx' in body: break
+                if page in body: break
             except OSError: pass
             time.sleep(1)
-        print('PROBE host-nginx %s' % ('ok' if b'Welcome to nginx' in body else repr(body[:200])), flush=True)
-        if b'Welcome to nginx' not in body: failures.append('host-nginx: the host could not fetch nginx\'s page through hostfwd')
+        print('PROBE host-nginx %s' % ('ok' if page in body else repr(body[:200])), flush=True)
+        if page not in body: failures.append('host-nginx: the host could not fetch nginx\'s page through hostfwd')
         gates.add('web-checked')
         vm.wait(r'CONTAINERS DONE', seconds=3600, fail=r'KERNEL_FAULT|\[64\] FAIL')
         vm.exited(240); log = vm.text()
@@ -261,6 +278,7 @@ try:
     for name, line in probes.items(): print('PROBE', name, line[:900], flush=True)
     NGINX = ('nginx', 'host-nginx', 'pyhttp', 'pidns'); ROOTLESS = ('rootless',); COMMON = ('install', 'nexusd', 'testhook', 'info', 'pull')
     def in_phase(name):
+        if options.offline and name in ('run-debian', 'python', 'pyhttp', 'pull-debian', 'pull-nginx', 'pull-python'): return False
         if name.startswith('docker'): return 'docker' in phases   # opt-in, not part of 'all'
         if 'all' in phases or name.startswith(COMMON): return True
         if name.startswith(NGINX): return 'nginx' in phases
@@ -312,7 +330,7 @@ try:
     faults = re.findall(r'.*USER_FAULT.*\n(?:.*(?:FAULT_IMAGE|CALLER_IMAGE).*\n)*', log)
     for f in faults[:8]: print('FAULT:', f.strip()[:800], flush=True)
     if 'KERNEL_FAULT' in log: failures.append('KERNEL_FAULT')
-    print('refused:', refused[:5], flush=True)
+    print('refused:', refused[:5], 'not in the caches:' if missing else '', *missing[:20], flush=True)
 finally:
     server.shutdown()
     for name in ('overlay.qcow2', 'stage.qcow2'): (work / name).unlink(missing_ok=True)

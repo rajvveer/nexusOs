@@ -6,8 +6,9 @@ runtime mounts the embedded squashfs with fusermount3, as root and as uid 1000),
 FUSE) and with --appimage-extract.
 
 python -I tests/test_x64_appimage.py WORK --base INSTALLED.qcow2 [--port 9233] [--qmp-port 4833] [--smp 2]
-       [--artifacts D:\\nexustest\\wave3\\ws_cont3_cache\\appimage] [--proxy-cache DIR] [--write-cache DIR]
-apt-installs fuse3 through a deb.debian.org-only caching proxy (the shared cache is read, never written).
+       [--artifacts D:\\nexustest\\wave3\\ws_cont3_cache\\appimage] [--proxy-cache DIR] [--write-cache DIR] [--offline]
+apt-installs fuse3 through a deb.debian.org-only caching proxy (the shared cache is read, never written). --offline: from
+the caches only, no downloads.
 pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py."""
 from pathlib import Path
 import argparse, hashlib, http.server, json, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
@@ -18,7 +19,7 @@ parser.add_argument('--port', type=int, default=9233); parser.add_argument('--qm
 parser.add_argument('--artifacts', default=r'D:\nexustest\wave3\ws_cont3_cache\appimage')
 parser.add_argument('--proxy-cache', default=r'D:\nexustest\pkgs\pkg-cache\apt-proxy')
 parser.add_argument('--write-cache', default=r'D:\nexustest\wave3\ws_cont3_cache\apt-proxy')
-parser.add_argument('--smp', type=int, default=2); parser.add_argument('--memory', default='2048')
+parser.add_argument('--smp', type=int, default=2); parser.add_argument('--memory', default='2048'); parser.add_argument('--offline', action='store_true')
 options = parser.parse_args()
 ROOT = Path(__file__).resolve().parents[1]
 work, base = Path(options.work).resolve(), Path(options.base).resolve()
@@ -28,7 +29,7 @@ import pkg_vm  # noqa: E402
 
 pin = json.loads((ROOT / 'tests' / 'containers.lock').read_text())['artifacts']['appimagetool']
 artifact = Path(options.artifacts) / 'appimagetool-1.9.1-x86_64.AppImage'
-if not artifact.is_file():
+if not artifact.is_file() and not options.offline:
     artifact.parent.mkdir(parents=True, exist_ok=True)
     data = urllib.request.urlopen(urllib.request.Request(pin['url'], headers={'User-Agent': 'NexusOS-test'}), timeout=300).read()
     part = artifact.with_suffix('.part'); part.write_bytes(data); part.replace(artifact)
@@ -39,7 +40,7 @@ GUEST = r'''PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH DEBIAN_FRONTEND=noni
 up() { wget -q -O /dev/null --post-file="$2" "@HOST@/upload/$1" 2>/dev/null; }
 echo 'Acquire::http::Proxy "@HOST@/";' > /etc/apt/apt.conf.d/99probe-proxy
 for f in /etc/apt/sources.list.d/google-chrome*; do [ -e "$f" ] && mv "$f" "/tmp/$(basename "$f").aside"; done
-apt-get update >/tmp/u.out 2>&1; apt-get install -y --no-install-recommends fuse3 >/tmp/i.out 2>&1; echo "PROBE install rc=$? $(tail -c 200 /tmp/i.out | tr '\n' ' ')"
+apt-get @APT@ update >/tmp/u.out 2>&1; apt-get install -y --no-install-recommends fuse3 >/tmp/i.out 2>&1; echo "PROBE install rc=$? $(tail -c 200 /tmp/i.out | tr '\n' ' ')"
 apt-get install -y --no-install-recommends flatpak busybox-static >/tmp/fpi.out 2>&1; echo "PROBE fp-install rc=$? $(dpkg-query -W -f '${Version} ' flatpak bubblewrap busybox-static 2>/dev/null)"; up fp-install.log /tmp/fpi.out
 for f in /tmp/google-chrome*.aside; do [ -e "$f" ] && mv "$f" "/etc/apt/sources.list.d/$(basename "$f" .aside)"; done
 rm -f /etc/apt/apt.conf.d/99probe-proxy
@@ -105,7 +106,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if host is None or host.startswith('10.0.2.2'):
             here = 'http://10.0.2.2:%d' % options.port
             if url.path == '/hook.sh': return self.reply(200, HOOK.replace('@HOST@', here).encode(), 'text/plain')
-            if url.path == '/files/probe.sh': return self.reply(200, GUEST.replace('@HOST@', here).encode(), 'text/plain')
+            if url.path == '/files/probe.sh': return self.reply(200, GUEST.replace('@HOST@', here).replace('@APT@', '-o Acquire::Check-Valid-Until=false' if options.offline else '').encode(), 'text/plain')
             if url.path == '/files/appimagetool.AppImage': return self.reply(200, APPIMAGE)
             return self.reply(404)
         if host != 'deb.debian.org': refused.append(self.path); return self.reply(403)
@@ -114,7 +115,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         volatile = '/dists/' in url.path
         for root in (write_cache, read_cache):   # own downloads first, then the shared cache (never written)
             cache = root.joinpath(host, *parts)
-            if cache.is_file() and (not volatile or time.time() - cache.stat().st_mtime < 6 * 3600): return self.reply(200, cache.read_bytes())
+            if cache.is_file() and (options.offline or not volatile or time.time() - cache.stat().st_mtime < 6 * 3600): return self.reply(200, cache.read_bytes())
+        if options.offline: refused.append('not in the caches: ' + url.path); return self.reply(404)
         try:
             with urllib.request.urlopen(urllib.request.Request('https://%s%s' % (host, url.path), headers={'User-Agent': 'NexusOS-test-proxy'}), timeout=300) as r:
                 body = r.read()
