@@ -16,11 +16,14 @@
  *             StartLimitIntervalSec TimeoutStartSec TimeoutStopSec PIDFile RemainAfterExit RuntimeDirectory
  *             RuntimeDirectoryMode StateDirectory LogsDirectory CacheDirectory KillSignal KillMode SyslogIdentifier
  *             StandardOutput=journal|null|console LimitNOFILE Nice ReadyPath (NexusOS: active once the path exists)
- *             AllowUserInstance (NexusOS: user <uid> may start/stop the instance named <uid>)
+ *             AllowUserInstance (NexusOS: user <uid> may start/stop the instance named <uid>) NoNewPrivileges
+ *             NotifyAccess=main|exec|all (PrivateTmp ProtectSystem ProtectHome are read but not applied)
  *   [Install] WantedBy (multi-user: boot; session: per-user session) DefaultEnabled=yes (NexusOS: enabled unless the
  *             admin disabled it)
  * Readiness: notify units get NOTIFY_SOCKET (a datagram socket of their own; READY=1, STATUS=, MAINPID=, STOPPING=1);
- * forking units are ready when the starter exits 0 (main PID from PIDFile); ReadyPath units when the path appears.
+ * the kernel says who sent a message, and it counts only from root or the processes NotifyAccess= names (default: the
+ * main process). Forking units are ready when the starter exits 0 (main PID from PIDFile); ReadyPath units when the
+ * path appears. A main PID from a message or a PID file must be a live process of that very unit (adopt_main).
  * Restart: Restart= policy with exponential backoff (RestartSec doubling up to RestartMaxDelaySec) and a start limit
  * (StartLimitBurst starts within StartLimitIntervalSec -> failed, result start-limit-hit).
  * Journal: service stdout/stderr (pipes), syslog datagrams on /run/nexus/log (/dev/log), kernel records from /dev/kmsg
@@ -64,13 +67,17 @@
 #include <unistd.h>
 #include <utmpx.h>
 #include "nexusd_proto.h"
+#include "nexus_text.h"
 
 #define MAX_UNITS 512
-#define MAX_CLIENTS 32
+#define MAX_CLIENTS 64
+#define USER_CLIENTS 16      /* open control connections of one unprivileged user */
+#define ALL_USER_CLIENTS 48  /* ... and of all of them together: the other places are root's and the desktop's */
 #define LINE_MAX_BYTES 4096
 #define WORD_BYTES 2048
 #define UPATH 256
 #define INFINITE_MS UINT64_MAX
+#define ROUND_ITEMS 64      /* messages, records or connections of one source per turn of the main loop: nobody keeps it busy */
 
 /* ------------------------------------------------------------------------------------------------ small helpers */
 static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
@@ -115,7 +122,7 @@ static unsigned unit_dir_count = 4, nexus_unit_dirs = 2;
 /* ------------------------------------------------------------------------------------------------ journal */
 static struct {
     int fd; uint64_t size, max_size; unsigned max_files; bool console; int console_level;
-    uint64_t last_sync_ms; bool dirty; char boot_id[17]; bool ok;
+    uint64_t last_sync_ms; bool dirty, urgent; char boot_id[17]; bool ok;
     uint64_t rl_interval; unsigned rl_burst;   /* rate limit per source (nexusd_units.c) */
 } journal = {.fd = -1, .max_size = 4 << 20, .max_files = 8, .console_level = 3, .rl_interval = 30000, .rl_burst = 10000};
 static bool rl_allow(const char* unit, const char* ident, long pid);
@@ -182,6 +189,7 @@ static void token(char* out, size_t size, const char* in) {
     for (const char* p = in && *in ? in : "-"; *p && k < size - 1; p++) out[k++] = (*p > ' ' && *p != 127) ? *p : '_';
     out[k] = 0;
 }
+static void journal_sync(bool force);
 static void journal_write_raw(int priority, const char* unit, const char* ident, long pid, const char* message, size_t length) {
     if (priority < 0 || priority > 7) priority = 6;
     while (length && (message[length - 1] == '\n' || message[length - 1] == '\r')) length--;
@@ -206,20 +214,23 @@ static void journal_write_raw(int priority, const char* unit, const char* ident,
     ssize_t w = write(journal.fd, line, n);
     if (w > 0) journal.size += (uint64_t)w;
     journal.dirty = true;
-    if (priority <= 3) { fdatasync(journal.fd); journal.dirty = false; journal.last_sync_ms = now_ms(); }
+    /* urgent records reach the disk at once, but at most once a second: any program can write them (syslog) */
+    if (priority <= 3) { if (now_ms() - journal.last_sync_ms >= 1000) journal_sync(true); else journal.urgent = true; }
 }
 /* a record of a source that is within its rate limit */
 static void journal_write(int priority, const char* unit, const char* ident, long pid, const char* message, size_t length) {
     if (rl_allow(unit, ident, pid)) journal_write_raw(priority, unit, ident, pid, message, length);
 }
 static void journal_sync(bool force) {
-    if (journal.fd >= 0 && journal.dirty && (force || now_ms() - journal.last_sync_ms >= 5000)) {
-        fdatasync(journal.fd); journal.dirty = false; journal.last_sync_ms = now_ms();
+    if (journal.fd >= 0 && journal.dirty && (force || now_ms() - journal.last_sync_ms >= (journal.urgent ? 1000 : 5000))) {
+        fdatasync(journal.fd); journal.dirty = journal.urgent = false; journal.last_sync_ms = now_ms();
     }
 }
+static bool quiet;   /* a unit is loaded for an unprivileged client's question: the mistakes in its file were logged when the folder was read */
 /* nexusd's own events: journal (identifier nexusd) and the console (the boot log). */
 static void mlog(int priority, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 static void mlog(int priority, const char* fmt, ...) {
+    if (quiet) return;
     char buf[1024]; va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     if (n < 0) return; if ((size_t)n >= sizeof(buf)) n = sizeof(buf) - 1;
     journal_write(priority, "nexusd", "nexusd", getpid(), buf, (size_t)n);
@@ -248,9 +259,11 @@ struct unit {
     struct strlist runtime_dirs, state_dirs, logs_dirs, cache_dirs; mode_t runtime_mode;
     char ready_path[UPATH], ident[64]; int kill_signal; bool kill_group; int output; /* 0 journal 1 null 2 console */
     long long nofile; int nice; bool nice_set, allow_user, default_enabled, default_deps, loaded, is_template, systemd;
+    bool no_new_privs; int notify_access;   /* NotifyAccess=: whose messages count besides root's: 0 the main process, 1 also the control process, 2 all of the unit */
     /* runtime */
     enum ustate state; enum phase phase; unsigned exec_index; bool wanted, stop_wanted, condition_failed, restart_requested;
     pid_t main_pid, control_pid; bool main_is_child; int out_fd, out_wr; int notify_fd; char notify_path[UPATH];
+    pid_t first_pid; uint64_t refused_ms;                             /* the first process of this run; when a refused message was logged last */
     uint64_t deadline_ms, restart_at_ms, active_since_ms, next_liveness_ms, ready_poll_ms; unsigned restarts;
     uint64_t starts[32]; unsigned nstarts; char result[64]; int exit_code, exit_signal; char status_text[256];
     char linebuf[LINE_MAX_BYTES]; size_t linelen;
@@ -409,10 +422,10 @@ static void set_key(struct unit* u, const char* section, const char* key, const 
         if (!strcmp(key, "LimitNOFILE")) { u->nofile = !strcmp(value, "infinity") ? (long long)RLIM_INFINITY : atoll(value); return; }
         if (!strcmp(key, "Nice")) { u->nice = atoi(value); u->nice_set = true; return; }
         if (!strcmp(key, "AllowUserInstance")) { u->allow_user = truthy(value); return; }
-        if (!strcmp(key, "PrivateTmp") || !strcmp(key, "ProtectSystem") || !strcmp(key, "ProtectHome") || !strcmp(key, "NoNewPrivileges") ||
-            !strcmp(key, "BusName") || !strcmp(key, "NotifyAccess") || !strcmp(key, "OOMScoreAdjust") || !strcmp(key, "SuccessExitStatus")) {
-            if (!strcmp(key, "NoNewPrivileges") && truthy(value)) { /* honoured at exec time below */ }
-            return; }
+        if (!strcmp(key, "NotifyAccess")) { u->notify_access = !strcmp(value, "all") ? 2 : !strcmp(value, "exec") ? 1 : 0; return; }   /* "none" is main for Type=notify, as in systemd */
+        if (!strcmp(key, "NoNewPrivileges")) { u->no_new_privs = truthy(value); return; }
+        if (!strcmp(key, "PrivateTmp") || !strcmp(key, "ProtectSystem") || !strcmp(key, "ProtectHome") ||   /* accepted, not applied */
+            !strcmp(key, "BusName") || !strcmp(key, "OOMScoreAdjust") || !strcmp(key, "SuccessExitStatus")) return;
     } else if (!strcmp(section, "Socket") || !strcmp(section, "Timer") || !strcmp(section, "Path")) {
         if (u->kind == K_SERVICE) { if (!u->systemd) mlog(4, "%s:%u: [%s] section in a service ignored", file, lineno, section); return; }
     } else if (!strcmp(section, "Install")) {
@@ -713,6 +726,23 @@ static bool find_program(const char* name, char* out, size_t size) {
     for (unsigned i = 0; i < 4; i++) { snprintf(out, size, "%s/%s", dirs[i], name); if (!access(out, X_OK)) return true; }
     return false;
 }
+/* base/rel as a folder of the service's user, made where parts are missing. An upper part can already belong to that user
+ * (StateDirectory=a a/b): a link is followed only where root alone could have put it, so nexusd never changes the owner
+ * or mode of something the user points it to. */
+static bool make_service_dir(const char* base, const char* rel, const struct identity* id, mode_t mode) {
+    char buf[PATH_MAX]; if (!mkdir_p(base, 0755) || !copy_str(buf, sizeof(buf), rel)) return false;
+    int at = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC); char* save = NULL;
+    for (char *part = strtok_r(buf, "/", &save), *next; part && at >= 0; part = next) {
+        next = strtok_r(NULL, "/", &save); struct stat st; int fd = -1;
+        bool roots = !fstat(at, &st) && !st.st_uid && !(st.st_mode & 022);
+        if (!strcmp(part, ".")) errno = EINVAL;   /* never the base folder itself */
+        else if (!mkdirat(at, part, next ? 0755 : mode) || errno == EEXIST) fd = openat(at, part, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (roots ? 0 : O_NOFOLLOW));
+        int error = errno; close(at); errno = error; at = fd;
+    }
+    if (at < 0) return false;
+    bool ok = !root_mode || (!fchown(at, id->uid, id->gid) && !fchmod(at, mode));
+    int error = errno; close(at); errno = error; return ok;
+}
 static void make_dirs(struct unit* u, const struct identity* id) {
     if (id->uid && root_mode) {   /* the user's runtime directory (logind's job on other systems) */
         char run[64]; snprintf(run, sizeof(run), "/run/user/%u", (unsigned)id->uid); struct stat st;
@@ -723,8 +753,7 @@ static void make_dirs(struct unit* u, const struct identity* id) {
     for (unsigned s = 0; s < 4; s++)
         for (unsigned i = 0; i < sets[s].l->n; i++) {
             const char* rel = sets[s].l->v[i]; if (rel[0] == '/' || strstr(rel, "..")) continue;
-            char p[PATH_MAX]; snprintf(p, sizeof(p), "%s/%s", sets[s].base, rel);
-            if (mkdir_p(p, sets[s].mode) && root_mode) { if (lchown(p, id->uid, id->gid)) {} chmod(p, sets[s].mode); }
+            if (!make_service_dir(sets[s].base, rel, id, sets[s].mode) && root_mode) mlog(4, "%s: %s/%s: %s", u->name, sets[s].base, rel, strerror(errno));
         }
 }
 static unsigned service_fds(struct unit* s, int* fds, char* names, size_t nsize, unsigned max);
@@ -760,6 +789,7 @@ static pid_t spawn(struct unit* u, const char* line, bool main_command) {
         snprintf(b, sizeof(b), "LISTEN_FDNAMES=%s", names); env_set(&env, b); }
     pid_t pid = fork();
     if (pid < 0) { env_free(&env); copy_str(u->result, sizeof(u->result), "resources"); return -1; }
+    if (pid && !u->first_pid) u->first_pid = pid;
     if (!pid) {
         sigset_t all; sigemptyset(&all); sigprocmask(SIG_SETMASK, &all, NULL);
         for (int s = 1; s < 65; s++) signal(s, SIG_DFL);
@@ -782,6 +812,7 @@ static pid_t spawn(struct unit* u, const char* line, bool main_command) {
             if (setgroups((size_t)id.ngroups, id.groups) || setresgid(id.gid, id.gid, id.gid) || setresuid(id.uid, id.uid, id.uid)) {
                 fprintf(stderr, "nexusd: cannot switch to %s: %s\n", id.name, strerror(errno)); _exit(216); }
         }
+        if (u->no_new_privs && !privileged && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) { fprintf(stderr, "nexusd: NoNewPrivileges: %s\n", strerror(errno)); _exit(227); }
         const char* wd = u->workdir[0] ? u->workdir : "/"; bool wd_optional = wd[0] == '-'; if (wd_optional) wd++;
         if (!strcmp(wd, "~")) wd = id.home;
         if (chdir(wd) && (!wd_optional || chdir("/"))) { fprintf(stderr, "nexusd: cannot enter %s: %s\n", wd, strerror(errno)); _exit(200); }
@@ -799,9 +830,76 @@ static void act_stop(struct unit* u);
 static bool recheck_paths;   /* a unit went inactive: path units re-check their conditions */
 static void unit_enter(struct unit* u, enum ustate s, const char* result);
 static void start_phase(struct unit* u, enum phase p);
+static struct unit* unit_by_pid(pid_t pid, bool* main);
+/* one process of a unit, with KillMode=control-group also the group it leads; never "everybody" (kill(-1)), init or nexusd */
+static void kill_process(pid_t pid, int sig, bool group) {
+    if (pid <= 1 || pid == getpid()) return;
+    if (group) kill(-pid, sig);
+    kill(pid, sig);
+}
 static void kill_unit(struct unit* u, int sig) {
-    if (u->main_pid > 0) { if (u->kill_group) kill(-u->main_pid, sig); kill(u->main_pid, sig); }
-    if (u->control_pid > 0) { if (u->kill_group) kill(-u->control_pid, sig); kill(u->control_pid, sig); }
+    kill_process(u->main_pid, sig, u->kill_group);
+    kill_process(u->control_pid, sig, u->kill_group);
+}
+/* ---- whose process is it? A unit's processes are its main and control process, what descends from them and the
+ * sessions they lead (spawn() gives every command its own). A daemon that detached itself hangs directly below nexusd,
+ * the subreaper: that shows only that some unit started it. Pid numbers only grow in NexusOS (pid.c), so a number
+ * that was checked names the same process for good. */
+enum owner { OWNER_OTHER, OWNER_DETACHED, OWNER_UNIT };
+struct procinfo { pid_t parent, session; char state; };
+static bool proc_read(pid_t pid, const char* name, char* buf, size_t size) {
+    char path[64]; snprintf(path, sizeof(path), "/proc/%ld/%s", (long)pid, name);
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    ssize_t n = read(fd, buf, size - 1); close(fd); if (n <= 0) return false;
+    buf[n] = 0; return true;
+}
+static bool proc_info(pid_t pid, struct procinfo* p) {
+    char buf[2048]; if (!proc_read(pid, "stat", buf, sizeof(buf))) return false;
+    char* rest = strrchr(buf, ')'); long parent, group, session;   /* the last one: the name before it may hold anything */
+    if (!rest || sscanf(rest + 1, " %c %ld %ld %ld", &p->state, &parent, &group, &session) != 4) return false;
+    p->parent = (pid_t)parent; p->session = (pid_t)session; return true;
+}
+static bool proc_uid(pid_t pid, uid_t* uid) {   /* the real user id */
+    char buf[4096], *at = NULL; unsigned long v; if (!proc_read(pid, "status", buf, sizeof(buf))) return false;
+    for (char* p = buf; (p = strstr(p, "\nUid:")); p += 5) at = p + 5;   /* the last one: the name comes first */
+    if (!at || sscanf(at, "%lu", &v) != 1) return false;
+    *uid = (uid_t)v; return true;
+}
+static enum owner process_owner(const struct unit* u, pid_t pid) {
+    for (int depth = 0; pid > 1 && depth < 64; depth++) {
+        if (pid == getpid()) return depth ? OWNER_DETACHED : OWNER_OTHER;
+        bool main; struct procinfo p; const struct unit* o = unit_by_pid(pid, &main);
+        if (!o) { if (!proc_info(pid, &p)) return OWNER_OTHER; o = unit_by_pid(p.session, &main); }
+        if (o) return o == u ? OWNER_UNIT : OWNER_OTHER;
+        pid = p.parent;
+    }
+    return OWNER_OTHER;
+}
+/* pid belongs to u, or detached itself from some unit since u was started and no unit claims it */
+static bool process_of_unit(const struct unit* u, pid_t pid) {
+    enum owner o = process_owner(u, pid);
+    return o == OWNER_UNIT || (o == OWNER_DETACHED && u->first_pid > 0 && pid > u->first_pid);
+}
+static pid_t parse_pid(const char* text) {   /* a whole number that can be a service's process, else 0 */
+    char* end; errno = 0; long v = strtol(text, &end, 10);
+    return errno || end == text || *end || v < 2 || v > INT_MAX ? 0 : (pid_t)v;
+}
+static bool refusal_due(struct unit* u) {   /* log a refusal: at most one in 5 s, a service can repeat it without end */
+    uint64_t t = now_ms(); if (u->refused_ms && t - u->refused_ms < 5000) return false;
+    u->refused_ms = t; return true;
+}
+/* u's main process is pid from now on, says a notify message or PID file of user `source`: nexusd will signal it as
+ * root, so it must be a live process of this unit, and one that `source` could signal itself */
+static bool adopt_main(struct unit* u, pid_t pid, uid_t source, const char* where) {
+    if (pid > 1 && pid == u->main_pid) return true;
+    struct procinfo p; uid_t uid; const char* why = NULL;
+    if (pid <= 1 || pid == getpid() || pid == u->control_pid) why = "it cannot be a main process";
+    else if (!proc_info(pid, &p) || p.state == 'Z' || !proc_uid(pid, &uid)) why = "there is no such process";
+    else if (!process_of_unit(u, pid)) why = "it is not a process of this unit";
+    else if (source && uid != source) why = "it runs as another user";
+    if (!why) { u->main_pid = pid; u->main_is_child = false; return true; }
+    if (refusal_due(u)) mlog(4, "%s: main process %ld from its %s refused: %s", u->name, (long)pid, where, why);
+    return false;
 }
 static void close_notify(struct unit* u) {
     if (u->notify_fd >= 0) { close(u->notify_fd); u->notify_fd = -1; }
@@ -810,15 +908,12 @@ static void close_notify(struct unit* u) {
 static void flush_output(struct unit* u) {
     if (u->linelen) { journal_write(6, u->name, unit_ident(u), u->main_pid > 0 ? u->main_pid : u->control_pid, u->linebuf, u->linelen); u->linelen = 0; }
 }
-static void drain_output(struct unit* u, bool final) {
-    if (u->out_fd < 0) return;
-    for (;;) {
+static void drain_output(struct unit* u, bool final) {   /* final: the unit ended; what a process left behind goes on writing is not waited for */
+    for (unsigned round = 0; u->out_fd >= 0 && round < (final ? 16 * ROUND_ITEMS : ROUND_ITEMS); round++) {
         char buf[4096]; ssize_t n = read(u->out_fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            if (n == 0 || final) { flush_output(u); close(u->out_fd); u->out_fd = -1; if (u->out_wr >= 0) { close(u->out_wr); u->out_wr = -1; } }
-            return;
-        }
+        if (n < 0 && !final) return;
+        if (n <= 0) { final = true; break; }
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] == '\n' || u->linelen == sizeof(u->linebuf) - 1) {
                 int pri = 6; const char* text = u->linebuf; size_t len = u->linelen;
@@ -829,28 +924,47 @@ static void drain_output(struct unit* u, bool final) {
             u->linebuf[u->linelen++] = buf[i];
         }
     }
+    if (!final || u->out_fd < 0) return;
+    flush_output(u); close(u->out_fd); u->out_fd = -1; if (u->out_wr >= 0) { close(u->out_wr); u->out_wr = -1; }
 }
 static bool setup_notify(struct unit* u) {
     close_notify(u);
     if (u->type != T_NOTIFY) return true;
-    if (!mkdir_p(notify_dir, user_mode ? 0700 : 0755)) return false;
-    snprintf(u->notify_path, sizeof(u->notify_path), "%s/%s", notify_dir, u->name);
-    unlink(u->notify_path);
+    if (!mkdir_p(notify_dir, user_mode ? 0700 : 0711)) return false;
+    /* A User= unit's socket is that user's alone. A root service may give up root before it reports (named -u bind), to
+     * a user nobody told nexusd: its socket takes messages from everybody who knows the name, and only the service
+     * does - the name is random and the folder cannot be listed. handle_notify() checks each sender in any case. */
+    struct identity id; char why[160]; uint64_t name[2]; int on = 1;
+    bool own = !resolve_identity(u, &id, why, sizeof(why)) && (user_mode || id.uid != geteuid());   /* an unknown user: spawn() reports it */
+    if (getrandom(name, sizeof(name), 0) != sizeof(name)) return false;
+    snprintf(u->notify_path, sizeof(u->notify_path), "%s/%016llx%016llx", notify_dir, (unsigned long long)name[0], (unsigned long long)name[1]);
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); if (fd < 0) { u->notify_path[0] = 0; return false; }
     struct sockaddr_un a = {.sun_family = AF_UNIX};
-    if (!copy_str(a.sun_path, sizeof(a.sun_path), u->notify_path) || bind(fd, (struct sockaddr*)&a, sizeof(a))) { close(fd); u->notify_path[0] = 0; return false; }
-    chmod(u->notify_path, 0666);
-    u->notify_fd = fd; return true;
+    if (setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &on, sizeof(on)) || !copy_str(a.sun_path, sizeof(a.sun_path), u->notify_path) ||
+        bind(fd, (struct sockaddr*)&a, sizeof(a))) { close(fd); u->notify_path[0] = 0; return false; }
+    u->notify_fd = fd;
+    if (((own && lchown(u->notify_path, id.uid, (gid_t)-1)) || chmod(u->notify_path, own ? 0600 : 0622)) && root_mode) {   /* (FAT32 has no owners) */
+        int error = errno; close_notify(u); errno = error; return false; }
+    return true;
 }
 static void unit_active(struct unit* u) {
     if (u->state == S_ACTIVE) return;
     u->active_since_ms = now_ms(); unit_enter(u, S_ACTIVE, NULL);
     if (u->post.n) start_phase(u, P_POST);
 }
+/* The service's user may own the folder of its PID file: only a regular file counts (a FIFO would block, a link could
+ * lead anywhere), and it speaks for its owner - for nobody when others may write it. */
 static void read_pidfile(struct unit* u) {
     for (int tries = 0; tries < 20; tries++) {
-        FILE* f = fopen(u->pidfile, "re");
-        if (f) { long pid = 0; if (fscanf(f, "%ld", &pid) == 1 && pid > 1) { u->main_pid = (pid_t)pid; u->main_is_child = false; } fclose(f); if (u->main_pid > 0) return; }
+        int fd = open(u->pidfile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            char text[32]; struct stat st; bool file = !fstat(fd, &st) && S_ISREG(st.st_mode); ssize_t n = file ? read(fd, text, sizeof(text) - 1) : 0;
+            close(fd);
+            if (!file || (st.st_mode & 002) || (!st.st_uid && st.st_gid && (st.st_mode & 020))) {
+                mlog(4, "%s: PID file %s ignored: %s", u->name, u->pidfile, file ? "others may write it" : "not a regular file"); return; }
+            text[n > 0 ? n : 0] = 0; char* word = trim(text); word[strcspn(word, " \t\r\n")] = 0;   /* some hold more than the number */
+            pid_t pid = parse_pid(word); if (pid) { adopt_main(u, pid, st.st_uid, "PID file"); return; }   /* else: not written yet */
+        }
         struct timespec t = {0, 50000000}; nanosleep(&t, NULL);
     }
 }
@@ -910,7 +1024,7 @@ static void begin_start(struct unit* u) {
     if (u->limit_burst && recent >= u->limit_burst) { u->wanted = false; unit_enter(u, S_FAILED, "start-limit-hit"); return; }
     if (u->nstarts == 32) { memmove(u->starts, u->starts + 1, 31 * sizeof(uint64_t)); u->nstarts = 31; }
     u->starts[u->nstarts++] = t;
-    u->result[0] = 0; u->exit_code = -1; u->exit_signal = 0; u->status_text[0] = 0; u->condition_failed = false;
+    u->result[0] = 0; u->exit_code = -1; u->exit_signal = 0; u->status_text[0] = 0; u->condition_failed = false; u->first_pid = 0;
     if (!conditions_met(u)) { u->condition_failed = true; u->wanted = false; mlog(6, "%s: condition not met, skipped", u->name); unit_enter(u, S_INACTIVE, "condition"); return; }
     if (u->kind != K_SERVICE) { act_start(u); return; }
     if (!setup_notify(u)) { mlog(3, "%s: cannot create its notification socket: %s", u->name, strerror(errno)); unit_enter(u, S_FAILED, "resources"); return; }
@@ -971,14 +1085,19 @@ static void unit_enter(struct unit* u, enum ustate s, const char* result) {
     } else if (s == S_ACTIVE) mlog(6, "Started %s.", u->name);
 }
 static struct unit* unit_by_pid(pid_t pid, bool* main) {
+    if (pid <= 1) return NULL;
     for (unsigned i = 0; i < nunits; i++) {
         if (units[i]->main_pid == pid) { *main = true; return units[i]; }
         if (units[i]->control_pid == pid) { *main = false; return units[i]; }
     }
     return NULL;
 }
+static void handle_notify(struct unit* u);
 static void child_exited(pid_t pid, int status) {
     bool main; struct unit* u = unit_by_pid(pid, &main); if (!u) return;
+    if (u->notify_fd >= 0) {   /* what it reported before it ended still counts, e.g. MAINPID= of the process that goes on */
+        handle_notify(u); u = unit_by_pid(pid, &main); if (!u) return;
+    }
     bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
     if (WIFEXITED(status)) u->exit_code = WEXITSTATUS(status); else if (WIFSIGNALED(status)) u->exit_signal = WTERMSIG(status);
     const char* failure = WIFSIGNALED(status) ? (WCOREDUMP(status) ? "core-dump" : "signal") : "exit-code";
@@ -1014,16 +1133,34 @@ static void child_exited(pid_t pid, int status) {
     if (u->state == S_STARTING && u->type == T_NOTIFY) { copy_str(u->result, sizeof(u->result), ok ? "protocol" : failure); unit_enter(u, S_FAILED, NULL); return; }
     unit_enter(u, ok ? S_INACTIVE : S_FAILED, ok ? "success" : failure);
 }
+/* The kernel names the sender of a datagram (SO_PASSCRED): the text alone can come from any program */
+static bool notify_allowed(const struct unit* u, const struct ucred* sender) {
+    if (sender->pid <= 1) return false;
+    if (!sender->uid || sender->pid == u->main_pid || (u->notify_access && sender->pid == u->control_pid)) return true;
+    return u->notify_access == 2 && process_of_unit(u, sender->pid);
+}
 static void handle_notify(struct unit* u) {
-    char buf[4096];
-    for (;;) {
-        ssize_t n = recv(u->notify_fd, buf, sizeof(buf) - 1, 0); if (n <= 0) return;
+    for (unsigned round = 0; round < ROUND_ITEMS && u->notify_fd >= 0; round++) {
+        char buf[4096], control[CMSG_SPACE(sizeof(struct ucred))]; struct iovec v = {buf, sizeof(buf) - 1};   /* no room for passed files: the kernel closes them */
+        struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+        ssize_t n = recvmsg(u->notify_fd, &m, MSG_CMSG_CLOEXEC); if (n < 0) return;
+        struct ucred sender = {0, (uid_t)-1, (gid_t)-1};
+        for (struct cmsghdr* h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+            if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS) memcpy(&sender, CMSG_DATA(h), sizeof(sender));
+        if (!notify_allowed(u, &sender)) {
+            if (refusal_due(u)) mlog(4, "%s: notify message of process %ld (uid %u) ignored: not the service's %s", u->name, (long)sender.pid,
+                                     (unsigned)sender.uid, u->notify_access ? "process" : "main process");
+            continue;
+        }
         buf[n] = 0;
         for (char* save = NULL, *line = strtok_r(buf, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
             if (!strcmp(line, "READY=1") && u->state == S_STARTING) { if (!u->ready_path[0]) unit_active(u); }
-            else if (!strncmp(line, "STATUS=", 7)) copy_str(u->status_text, sizeof(u->status_text), line + 7);
-            else if (!strncmp(line, "MAINPID=", 8)) { long p = atol(line + 8); if (p > 1 && p != u->main_pid) { u->main_pid = (pid_t)p; u->main_is_child = false; } }
-            else if (!strcmp(line, "STOPPING=1") && u->state == S_ACTIVE) u->state = S_STOPPING;
+            else if (!strncmp(line, "STATUS=", 7)) { snprintf(u->status_text, sizeof(u->status_text), "%s", line + 7); utf8_line(u->status_text); }
+            else if (!strncmp(line, "MAINPID=", 8)) adopt_main(u, parse_pid(line + 8), sender.uid, "notify message");
+            else if (!strcmp(line, "STOPPING=1") && u->state == S_ACTIVE) {   /* it stops by itself, but within its stop timeout from now */
+                u->state = S_STOPPING; u->phase = P_NONE;
+                u->deadline_ms = u->timeout_stop_ms == INFINITE_MS ? INFINITE_MS : now_ms() + u->timeout_stop_ms;
+            }
         }
     }
 }
@@ -1083,17 +1220,39 @@ static void stop_with_dependents(struct unit* u, int depth) {
 }
 
 /* ------------------------------------------------------------------------------------------------ control socket */
-struct client { int fd; uid_t uid; pid_t pid; char in[1024]; size_t len; uint64_t since; };
+/* One control connection: its request runs once the line is complete; the answer collects in `out` and leaves as fast as
+ * the client reads it, so a client that does not read holds up nobody. The first failed send ends the connection. */
+struct client { int fd; uid_t uid; pid_t pid; bool privileged; char in[1024]; size_t len; uint64_t since; char* out; size_t out_len, out_size, out_sent; };
 static volatile sig_atomic_t got_term, got_hup;   /* set by signals and by the shutdown verb */
 static struct client clients[MAX_CLIENTS];
 static int control_fd = -1, syslog_fd = -1, kmsg_fd = -1, wake_pipe[2] = {-1, -1};
+static void client_close(struct client* c) { if (c->fd >= 0) close(c->fd); free(c->out); memset(c, 0, sizeof(*c)); c->fd = -1; }
+static void client_flush(struct client* c) {   /* sends what the client takes now; closes when that was all of it */
+    while (c->out_sent < c->out_len) {
+        ssize_t w = send(c->fd, c->out + c->out_sent, c->out_len - c->out_sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;   /* the main loop goes on when it reads, for 10 s */
+        if (w <= 0) break;
+        c->out_sent += (size_t)w;
+    }
+    client_close(c);
+}
+static void reply_bytes(int fd, const char* data, size_t n) {
+    struct client* c = NULL; for (unsigned i = 0; fd >= 0 && i < MAX_CLIENTS && !c; i++) if (clients[i].fd == fd) c = &clients[i];
+    if (!c) return;
+    if (n > c->out_size - c->out_len) {
+        size_t size = c->out_size ? c->out_size * 2 : 4096; while (size - c->out_len < n) size *= 2;
+        char* p = realloc(c->out, size); if (!p) return;   /* a reply without its end: the client reports that */
+        c->out = p; c->out_size = size;
+    }
+    memcpy(c->out + c->out_len, data, n); c->out_len += n;
+}
 static void reply(int fd, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 static void reply(int fd, const char* fmt, ...) {
     char buf[2048]; va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
-    if (n < 0) return; if ((size_t)n >= sizeof(buf)) n = sizeof(buf) - 1;
-    for (int off = 0; off < n;) { ssize_t w = send(fd, buf + off, (size_t)(n - off), MSG_NOSIGNAL); if (w <= 0) return; off += (int)w; }
+    if (n > 0) reply_bytes(fd, buf, (size_t)n >= sizeof(buf) ? sizeof(buf) - 1 : (size_t)n);
 }
-static void finish_reply(int fd, int status) { char b[16]; int n = snprintf(b, sizeof(b), "%c%d\n", NEXUSD_REPLY_END, status); send(fd, b, (size_t)n, MSG_NOSIGNAL); }
+static void finish_reply(int fd, int status) { char b[16]; int n = snprintf(b, sizeof(b), "%c%d\n", NEXUSD_REPLY_END, status); reply_bytes(fd, b, (size_t)n); }
 static const char* state_text(const struct unit* u) {
     if (u->state == S_INACTIVE && !strcmp(u->result, "condition")) return "inactive";
     return state_names[u->state];
@@ -1185,6 +1344,14 @@ static void gc_units(void) {
     }
     nunits = k;
 }
+/* a unit a request loaded only to answer it: anybody can invent instance names of a template, so it goes again unless
+ * the request started it (it is the newest unit, and in no list of the main loop yet) */
+static void unit_drop(struct unit* u) {
+    if (!u || u->state != S_INACTIVE || u->wanted || u->main_pid > 0 || u->control_pid > 0) return;
+    unsigned i = nunits; while (i > 0 && units[i - 1] != u) i--;
+    if (!i) return;
+    memmove(units + i - 1, units + i, (nunits - i) * sizeof(*units)); nunits--; unit_free(u);
+}
 static void execute(struct client* c, char* line) {
     char* argv[16]; int argc = 0;
     for (char* save = NULL, *w = strtok_r(line, " ", &save); w && argc < 16; w = strtok_r(NULL, " ", &save)) argv[argc++] = w;
@@ -1244,14 +1411,16 @@ static void execute(struct client* c, char* line) {
         char* end; unsigned long v = strtoul(argv[1], &end, 10); uid_t uid = (uid_t)v;
         if (*end || end == argv[1] || v > 0x7fffffffUL) { finish_reply(fd, 2); return; }
         if (c->uid && c->uid != uid && c->pid != 1) { reply(fd, "Access denied\n"); finish_reply(fd, 4); return; }
-        unsigned n = end_session(uid); mlog(5, "session of uid %u ended (requested by uid %u): %u units stopping", (unsigned)uid, (unsigned)c->uid, n);
+        unsigned n = end_session(uid); if (n) mlog(5, "session of uid %u ended (requested by uid %u): %u units stopping", (unsigned)uid, (unsigned)c->uid, n);
         schedule(); finish_reply(fd, 0); return;
     }
     if (argc < 2) { reply(fd, "%s needs a unit name\n", verb); finish_reply(fd, 2); return; }
-    int status = 0;
+    int status = 0; struct unit* fresh = NULL;   /* loaded for this name only */
     for (int i = 1; i < argc; i++) {
+        unit_drop(fresh); fresh = NULL;
         char name[160]; snprintf(name, sizeof(name), "%s%s", argv[i], unit_suffix_len(argv[i]) ? "" : ".service");
-        struct unit* u = valid_unit_name(name) ? load_unit(name) : NULL;
+        struct unit* u = valid_unit_name(name) ? find_unit(name) : NULL;
+        if (!u && valid_unit_name(name)) { quiet = !client_privileged(c); u = fresh = load_unit(name); quiet = false; }
         if (!strcmp(verb, "is-active")) { reply(fd, "%s\n", u ? state_text(u) : "inactive"); if (!u || u->state != S_ACTIVE) status = 3; continue; }
         if (!strcmp(verb, "is-enabled")) { reply(fd, "%s\n", u ? (unit_enabled(u) ? "enabled" : "disabled") : "not-found"); if (!u || !unit_enabled(u)) status = 1; continue; }
         if (!strcmp(verb, "is-failed")) { reply(fd, "%s\n", u ? state_text(u) : "inactive"); if (!u || u->state != S_FAILED) status = 1; continue; }
@@ -1292,18 +1461,37 @@ static void execute(struct client* c, char* line) {
         }
         reply(fd, "unknown verb %s\n", verb); status = 2; break;
     }
-    schedule(); finish_reply(fd, status);
+    unit_drop(fresh); schedule(); finish_reply(fd, status);
 }
 static void client_input(struct client* c) {
-    ssize_t n = recv(c->fd, c->in + c->len, sizeof(c->in) - 1 - c->len, 0);
-    if (n <= 0) { close(c->fd); c->fd = -1; return; }
+    ssize_t n = recv(c->fd, c->in + c->len, sizeof(c->in) - 1 - c->len, MSG_DONTWAIT);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+    if (n <= 0) { client_close(c); return; }
     c->len += (size_t)n; c->in[c->len] = 0;
     char* nl = strchr(c->in, '\n');
-    if (!nl) { if (c->len >= sizeof(c->in) - 1) { close(c->fd); c->fd = -1; } return; }
-    *nl = 0;
-    for (char* p = c->in; *p; p++) if ((unsigned char)*p < 0x20 || *p == 0x7f) { finish_reply(c->fd, 2); close(c->fd); c->fd = -1; return; }
-    execute(c, c->in);
-    close(c->fd); c->fd = -1;
+    if (!nl) { if (c->len >= sizeof(c->in) - 1) client_close(c); return; }
+    *nl = 0; bool text = true;
+    for (char* p = c->in; *p; p++) if ((unsigned char)*p < 0x20 || *p == 0x7f) text = false;
+    if (text) execute(c, c->in); else finish_reply(c->fd, 2);
+    c->since = now_ms(); client_flush(c);
+}
+static void client_accept(void) {
+    for (unsigned round = 0; round < ROUND_ITEMS; round++) {
+        int fd = accept4(control_fd, NULL, NULL, SOCK_CLOEXEC); if (fd < 0) return;
+        struct ucred cred; socklen_t len = sizeof(cred);
+        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len)) { close(fd); continue; }
+        if (user_mode && cred.uid != getuid() && cred.uid != 0) { close(fd); continue; }   /* a user manager serves its user (and root) */
+        struct client* c = NULL; unsigned same = 0, users = 0; bool privileged = !cred.uid || cred.pid == 1 || user_mode;
+        for (unsigned k = 0; k < MAX_CLIENTS; k++) {
+            if (clients[k].fd < 0) { if (!c) c = &clients[k]; } else if (!clients[k].privileged) { users++; same += clients[k].uid == cred.uid; }
+        }
+        if (!c || (!privileged && (same >= USER_CLIENTS || users >= ALL_USER_CLIENTS))) {
+            static const char full[] = "Too many open requests, try again\n\x01" "1\n";
+            if (send(fd, full, sizeof(full) - 1, MSG_NOSIGNAL | MSG_DONTWAIT) < 0) {}
+            close(fd); continue;
+        }
+        c->fd = fd; c->uid = cred.uid; c->pid = cred.pid; c->privileged = privileged; c->len = 0; c->since = now_ms();
+    }
 }
 static int listen_unix(const char* path, int type, mode_t mode) {
     unlink(path);
@@ -1314,11 +1502,11 @@ static int listen_unix(const char* path, int type, mode_t mode) {
 }
 /* RFC 3164 as glibc's syslog() writes it: "<PRI>Mmm dd hh:mm:ss TAG[PID]: message" */
 static void syslog_input(void) {
-    for (;;) {
+    for (unsigned round = 0; round < ROUND_ITEMS; round++) {
         /* the sender's real pid comes from SCM_CREDENTIALS (SO_PASSCRED), not from the text, which anyone can write */
         char buf[8192], control[CMSG_SPACE(sizeof(struct ucred))]; struct iovec v = {buf, sizeof(buf) - 1};
         struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
-        ssize_t n = recvmsg(syslog_fd, &m, 0); if (n <= 0) return;
+        ssize_t n = recvmsg(syslog_fd, &m, 0); if (n < 0) return;
         long sender = 0;
         for (struct cmsghdr* h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
             if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_CREDENTIALS) { struct ucred cr; memcpy(&cr, CMSG_DATA(h), sizeof(cr)); sender = cr.pid; }
@@ -1337,7 +1525,7 @@ static void syslog_input(void) {
 }
 /* /dev/kmsg records: "pri,seq,usec,flags;message\n" */
 static void kmsg_input(void) {
-    for (;;) {
+    for (unsigned round = 0; round < ROUND_ITEMS; round++) {
         char buf[2048]; ssize_t n = read(kmsg_fd, buf, sizeof(buf) - 1);
         if (n < 0 && errno == EPIPE) continue;     /* overwritten records */
         if (n <= 0) return;
@@ -1434,7 +1622,9 @@ int main(int argc, char** argv) {
         uid_t uid = getuid(); gid_t gid = getgid();
         if (setresgid(gid, gid, gid) || setresuid(uid, uid, uid) || geteuid() != uid || getegid() != gid) { perror("nexusd --user: cannot drop privileges"); return 1; }
         const char* ns = getenv("NOTIFY_SOCKET"); if (ns && ns[0] == '/') copy_str(notify_socket, sizeof(notify_socket), ns);
-    } else if (getuid() != 0 && getppid() != 1) {   /* set-user-ID root: only the desktop (pid 1) or root may start the system's service manager */
+    } else if (getuid() != 0 && (getppid() != 1 || getsid(0) != getsid(1))) {
+        /* set-user-ID root: only the desktop (pid 1) or root may start the system's service manager. Orphans are children
+         * of pid 1 too, but those of a terminal, a service or a launched program are in another session. */
         fprintf(stderr, "nexusd: only the desktop (pid 1) or root starts the service manager\n"); return 1;
     }
     if (clearenv()) return 1;
@@ -1453,7 +1643,7 @@ int main(int argc, char** argv) {
     setsid();
     if (root_mode) clean_run("/run", 0);
     if (!user_mode) { mkdir_p("/run/lock", 01777); chmod("/run/lock", 01777); mkdir_p("/run/user", 0755); }
-    mkdir_p(notify_dir, user_mode ? 0700 : 0755);
+    mkdir_p(notify_dir, user_mode ? 0700 : 0711); chmod(notify_dir, user_mode ? 0700 : 0711); clean_run(notify_dir, 1);   /* sockets of an earlier run */
     { char pid[32]; int n = snprintf(pid, sizeof(pid), "%ld\n", (long)getpid()); if (ftruncate(lock, 0) == 0 && write(lock, pid, (size_t)n) < 0) {} }
     uint8_t rnd[8]; if (getrandom(rnd, sizeof(rnd), 0) != sizeof(rnd)) memset(rnd, 0x42, sizeof(rnd));
     for (int i = 0; i < 8; i++) snprintf(journal.boot_id + 2 * i, 3, "%02x", rnd[i]);
@@ -1554,8 +1744,8 @@ int main(int argc, char** argv) {
                 if (u->next_liveness_ms < next) next = u->next_liveness_ms;
             }
         }
-        for (unsigned i = 0; i < MAX_CLIENTS; i++)   /* a client that never finishes its request line */
-            if (clients[i].fd >= 0 && t - clients[i].since > 10000) { close(clients[i].fd); clients[i].fd = -1; }
+        for (unsigned i = 0; i < MAX_CLIENTS; i++)   /* a client that never finishes its request line, or never reads the answer */
+            if (clients[i].fd >= 0 && t - clients[i].since > 10000) client_close(&clients[i]);
         if (!shutting_down) {
             timers_run(&next);
             static uint64_t last_level_check;   /* path units: conditions after their unit ended; without inotify every 5 s */
@@ -1581,7 +1771,7 @@ int main(int argc, char** argv) {
         WATCH(wake_pipe[0], 'w', NULL); WATCH(control_fd, 'c', NULL);
         if (syslog_fd >= 0) WATCH(syslog_fd, 's', NULL);
         if (kmsg_fd >= 0) WATCH(kmsg_fd, 'k', NULL);
-        for (unsigned i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd >= 0) WATCH(clients[i].fd, 'C', &clients[i]);
+        for (unsigned i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd >= 0) { WATCH(clients[i].fd, 'C', &clients[i]); if (clients[i].out_len) fds[nf - 1].events = POLLOUT; }
         for (unsigned i = 0; i < nunits; i++) { if (units[i]->out_fd >= 0) WATCH(units[i]->out_fd, 'o', units[i]); if (units[i]->notify_fd >= 0) WATCH(units[i]->notify_fd, 'n', units[i]); }
         for (unsigned i = 0; i < nunits && !shutting_down; i++) {   /* listening sockets (not while their Accept=no service runs), path watches */
             struct unit* u = units[i]; if (!u->act || u->state != S_ACTIVE) continue;
@@ -1589,24 +1779,15 @@ int main(int argc, char** argv) {
             if (u->kind == K_PATH && u->act->ino_fd >= 0) WATCH(u->act->ino_fd, 'P', u);
         }
 #undef WATCH
-        uint64_t now2 = now_ms(); int timeout = next > now2 ? (int)(next - now2) : 0; if (journal.dirty && timeout > 5000) timeout = 5000;
+        uint64_t now2 = now_ms(); int timeout = next > now2 ? (int)(next - now2) : 0; if (journal.dirty && timeout > (journal.urgent ? 1000 : 5000)) timeout = journal.urgent ? 1000 : 5000;
         int r = poll(fds, nf, timeout);
         if (r < 0 && errno != EINTR) { mlog(2, "poll: %s", strerror(errno)); struct timespec ts = {0, 100000000}; nanosleep(&ts, NULL); continue; }
         for (unsigned i = 0; r > 0 && i < nf; i++) {
             if (!fds[i].revents) continue;
             switch (kind[i]) {
             case 'w': { char b[64]; while (read(wake_pipe[0], b, sizeof(b)) > 0) {} break; }
-            case 'c': for (;;) {
-                    int fd = accept4(control_fd, NULL, NULL, SOCK_CLOEXEC); if (fd < 0) break;
-                    struct ucred cred; socklen_t len = sizeof(cred);
-                    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len)) { close(fd); continue; }
-                    if (user_mode && cred.uid != getuid() && cred.uid != 0) { close(fd); continue; }   /* a user manager serves its user (and root) */
-                    struct timeval tv = {5, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                    struct client* c = NULL; for (unsigned k = 0; k < MAX_CLIENTS; k++) if (clients[k].fd < 0) { c = &clients[k]; break; }
-                    if (!c) { close(fd); continue; }
-                    c->fd = fd; c->uid = cred.uid; c->pid = cred.pid; c->len = 0; c->since = now_ms();
-                } break;
-            case 'C': client_input((struct client*)owner[i]); break;
+            case 'c': client_accept(); break;
+            case 'C': { struct client* c = (struct client*)owner[i]; if (c->out_len) client_flush(c); else client_input(c); break; }
             case 's': syslog_input(); break;
             case 'k': kmsg_input(); break;
             case 'o': drain_output((struct unit*)owner[i], false); break;
