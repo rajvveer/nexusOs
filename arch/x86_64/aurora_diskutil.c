@@ -10,10 +10,11 @@
  *
  * Who runs an operation: the helper runs as the user when the user may do it (USB drives belong to the desktop user,
  * blkdev_node.c; user mounts of them are allowed, mount.c); otherwise - an internal disk, device-mapper (LUKS) - through
- * the authorization broker: aurora-app authenticate org.nexus.disks.manage (the Aurora password dialog, nexus-polkitd,
- * auth_admin) runs it with pkexec as root. Without the broker (FAT32 desktop disks) those operations are refused with a
- * reason. The helper refuses disks that hold a system mount (anything mounted outside /media), mounted targets, and
- * device names that are not plain /dev nodes; passphrases arrive on its standard input, never as arguments.
+ * the authorization broker: aurora-app authenticate ... -- /bin/aurora-app diskutil-helper ... (the Aurora password
+ * dialog, nexus-polkitd; the dialog shows this command) runs it with pkexec as root. Without the broker (FAT32 desktop
+ * disks) those operations are refused with a reason. The helper refuses disks that hold a system mount (anything mounted
+ * outside /media), mounted targets, and device names that are not plain /dev nodes; passphrases arrive on its standard
+ * input, never as arguments.
  * Lines "[64] AURORA DISKUTIL ..." for tests. */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -46,7 +47,6 @@
 #include "../../kernel/window.h"
 extern void aurora_child_disconnect(void);
 
-#define ACTION_DISKS "org.nexus.disks.manage"
 static const char* const SBIN[] = {"/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/"};
 static bool tool(const char* name, char* path, size_t size) {
     for (unsigned i = 0; i < sizeof(SBIN) / sizeof(*SBIN); i++) { snprintf(path, size, "%s%s", SBIN[i], name); if (!access(path, X_OK)) return true; }
@@ -306,7 +306,7 @@ static void start_job(const char* op, char* const args[], int nargs, const char*
     if (as_root && !aurora_authz_available()) { ui_ask("An administrator is needed", "This system has no authorization service (nexus-polkitd), so internal disks and encryption cannot be changed here.", "OK", 0, NULL); printf("[64] AURORA DISKUTIL REFUSED op=%s why=no-broker\n", op); fflush(stdout); return; }
     int out[2], in[2]; if (pipe2(out, O_CLOEXEC)) return; if (pipe2(in, O_CLOEXEC)) { close(out[0]); close(out[1]); return; }
     char* argv[24]; int n = 0;
-    if (as_root) { argv[n++] = "/bin/aurora-app"; argv[n++] = "authenticate"; argv[n++] = aurora_authz_known(ACTION_DISKS) ? ACTION_DISKS : AURORA_ACTION_EXEC; argv[n++] = "--app"; argv[n++] = "Disk Utility"; argv[n++] = "--description"; argv[n++] = (char*)what; argv[n++] = "--"; }
+    if (as_root) { argv[n++] = "/bin/aurora-app"; argv[n++] = "authenticate"; argv[n++] = AURORA_ACTION_EXEC; argv[n++] = "--app"; argv[n++] = "Disk Utility"; argv[n++] = "--description"; argv[n++] = (char*)what; argv[n++] = "--"; }
     argv[n++] = "/bin/aurora-app"; argv[n++] = "diskutil-helper"; argv[n++] = (char*)op; for (int i = 0; i < nargs && n < 23; i++) argv[n++] = args[i]; argv[n] = NULL;
     fflush(NULL); pid_t pid = fork(); if (pid < 0) { close(out[0]); close(out[1]); close(in[0]); close(in[1]); return; }
     if (!pid) { aurora_child_disconnect(); dup2(in[0], 0); dup2(out[1], 1); execv(argv[0], argv); _exit(127); }
