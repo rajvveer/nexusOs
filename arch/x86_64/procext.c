@@ -28,7 +28,7 @@ static const char* const globals[] = {
     "net/unix", "net/protocols", "net/wireless", "net/mcfilter", "net/mcfilter6",
     "kallsyms",                                                                     /* kernel symbols (addresses gated by kptr_restrict + CAP_SYSLOG) */
     "kmemleak",                                                                     /* memdebug.c: suspected kernel leaks (debug kernel; scans at offset 0) */
-    "sys/kernel/tainted",                                                           /* crashlog.c: Linux taint flags (D oops, W warning, L soft lockup) */
+    "sys/kernel/tainted",                                                           /* crashlog.c: Linux taint flags (D oops, W warning, L soft lockup), read and set in kabi3.c */
     "sys/kernel/nexus_crash_dir",                                                   /* crashlog.c: this boot's crash report directory (Aurora) */
     "sysrq-trigger",                                                                /* crashlog.c: root writes c (crash), t (tasks), w (blocked), l (backtrace), s (sync) */
     "cmdline",                                                                    /* the kernel command line (bootslot.c) */
@@ -39,7 +39,7 @@ static const char* const globals[] = {
     "sys/kernel/msgmni", "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced",
     "interrupts", "timer_list", "cgroups",                                                     /* tick.c: interrupt counts, tickless idle state */
     "pressure/", "pressure/memory", "pressure/cpu", "pressure/io",   /* PSI: no stall accounting (all zero); triggers are accepted and never fire (Android lmkd) */
-    "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/kernel/tainted", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
+    "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
     "sys/fs/pipe-max-size", "sys/fs/pipe-user-pages-soft", "sys/fs/pipe-user-pages-hard", "sys/fs/lease-break-time", "sys/fs/leases-enable",
     "sys/kernel/version", "sys/kernel/printk", "sys/kernel/core_pattern", "sys/kernel/core_uses_pid", "sys/kernel/keys/",
     "sys/kernel/keys/root_maxkeys", "sys/kernel/keys/root_maxbytes", "sys/kernel/keys/maxkeys", "sys/kernel/keys/maxbytes",
@@ -332,8 +332,6 @@ static void global_file(struct output* out, unsigned index) {
         decimal(out, (uint64_t)(unsigned)native_get_dmesg_restrict()); text(out, "\n");
     } else if (!strcmp(name, "kallsyms")) {
         kallsyms_emit(out);
-    } else if (!strcmp(name, "sys/kernel/tainted")) {
-        extern volatile uint32_t kernel_taint; decimal(out, kernel_taint); text(out, "\n");
     } else if (!strcmp(name, "sys/kernel/nexus_crash_dir")) {
         const char* crashlog_archive_dir(void); const char* dir = crashlog_archive_dir(); if (*dir) { text(out, dir); text(out, "\n"); }
     } else if (!strcmp(name, "kmemleak")) {

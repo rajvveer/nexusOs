@@ -894,7 +894,7 @@ void signals_selftest(void);
 int signals_enqueue(struct signal_state* state, uint64_t number, int code, uint32_t sender, uint32_t uid, int status, bool group);
 bool signals_interrupt_pending(void);
 bool signals_reap_children(struct signal_state* state);
-bool signals_should_restart(void);
+bool signals_should_restart(bool trapped);
 int signals_wait_mask(uint64_t address, uint64_t size);
 int signal_action(uint64_t number, uint64_t action, uint64_t old, uint64_t size);
 int signal_mask_change(uint64_t how, uint64_t set, uint64_t old, uint64_t size);
@@ -980,7 +980,7 @@ void signals_discard(struct signal_state* state, uint64_t mask);
 void signals_discard_thread(struct signal_state* state, uint64_t mask);   /* the thread's own queue only */
 bool signals_ignored(struct signal_state* state, unsigned number);
 bool signals_nocldstop(struct signal_state* state);
-bool signals_stop_pending(void);
+bool signals_stop_pending(bool trapped);
 uint64_t space_resident_pages(struct address_space* space);
 uint64_t space_read(struct address_space* space, uint64_t address, void* output, uint64_t count);
 void space_arguments(struct address_space* space, uint64_t range[4]);

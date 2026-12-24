@@ -157,7 +157,7 @@ int task_seccomp_tsync(struct seccomp_filter* added);   /* 0, or positive tid of
 bool credentials_no_new_privs(void);
 void task_seccomp_kill(int signal, bool group);         /* fatal signal: whole group, or this thread only */
 int task_wait_channel_killable(void* channel);          /* process.c: only a fatal signal ends the sleep */
-bool signals_should_restart(void);
+bool signals_should_restart(bool trapped);
 struct registers* signal_seccomp_sigsys(struct registers* r, int nr, uint32_t arch, uint64_t call_addr, int errno_data);
 uint32_t task_internal_pid(uint32_t visible);
 uint32_t task_visible_pid(uint32_t internal);
@@ -621,7 +621,7 @@ recheck:;
         bool replied = n->state == NOTIF_REPLIED;
         page_free((uint64_t)n); event_source_changed(match, 0);
         if (interrupted && !replied) {
-            if (!task_exiting() && signals_should_restart()) { r->rax = call; r->rip -= 2; *out = signal_dispatch_restart(r, 1); return true; }   /* ERESTARTSYS */
+            if (!task_exiting() && signals_should_restart(task_trap_pending())) { r->rax = call; r->rip -= 2; *out = signal_dispatch_restart(r, 1); return true; }   /* ERESTARTSYS */
             r->rax = (uint64_t)(int64_t)-4; *out = native_syscall_finish(r, call); return true;
         }
         if (!replied) { r->rax = (uint64_t)(int64_t)-38; *out = native_syscall_finish(r, call); return true; }   /* listener gone */

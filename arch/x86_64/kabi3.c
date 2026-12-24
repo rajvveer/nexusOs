@@ -518,7 +518,7 @@ done:
 }
 
 /* ---- sysctls: kernel.io_uring_disabled, kernel.io_uring_group (iouring.c), kernel.tainted ---- */
-static uint64_t kernel_tainted;
+extern volatile uint32_t kernel_taint;   /* crashlog.c: an oops, a warning, a soft lockup */
 /* kabi3 round 2: integer sysctls LTP and programs read or set (Linux defaults and proc_dointvec_minmax ranges). */
 static struct { const char* name; int64_t value, min, max; } knobs[] = {
     {"sys/fs/pipe-max-size", 1048576, 4096, 1048576}, {"sys/fs/pipe-user-pages-soft", 16384, 0, 0x7FFFFFFF},
@@ -544,7 +544,7 @@ int kabi3_proc_text(const char* name, char* out, unsigned capacity) {
     char number[24];
     if (!strcmp(name, "sys/kernel/io_uring_disabled")) { number64((uint64_t)iouring_disabled, number); }
     else if (!strcmp(name, "sys/kernel/io_uring_group")) { if (iouring_group < 0) strcpy(number, "-1"); else number64((uint64_t)iouring_group, number); }
-    else if (!strcmp(name, "sys/kernel/tainted")) number64(kernel_tainted, number);   /* taint flags (none set by the kernel itself) */
+    else if (!strcmp(name, "sys/kernel/tainted")) number64(kernel_taint, number);
     else if (kabi3_knob(name) >= 0) number64((uint64_t)kabi3_knob(name), number);
     else if (!strcmp(name, "sys/kernel/printk") || !strcmp(name, "sys/kernel/core_pattern") || !strcmp(name, "sys/kernel/version")) {
         char line[160]; line[0] = 0;
@@ -587,7 +587,7 @@ int64_t kabi3_sysctl_write(const char* name, const char* text) {
     int64_t v; int e = parse_int(text, &v); if (e) return e;
     if (!strcmp(name, "sys/kernel/io_uring_disabled")) { if (v < 0 || v > 2) return -22; iouring_disabled = (int)v; return 0; }
     if (!strcmp(name, "sys/kernel/io_uring_group")) { if (v < -1 || v > 0x7FFFFFFF) return -22; iouring_group = v; return 0; }
-    if (!strcmp(name, "sys/kernel/tainted")) { if (v < 0) return -22; kernel_tainted |= (uint64_t)v; return 0; }   /* bits only add (Linux) */
+    if (!strcmp(name, "sys/kernel/tainted")) { if (v < 0) return -22; __atomic_fetch_or(&kernel_taint, (uint32_t)v, __ATOMIC_RELAXED); return 0; }   /* bits only add (Linux) */
     for (unsigned i = 0; i < sizeof(knobs) / sizeof(knobs[0]); i++)
         if (!strcmp(knobs[i].name, name)) { if (v < knobs[i].min || v > knobs[i].max) return -22; knobs[i].value = v; return 0; }
     return -2;

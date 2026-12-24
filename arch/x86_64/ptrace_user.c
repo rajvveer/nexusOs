@@ -924,6 +924,7 @@ static int disturb(pid_t c, int kind, int how, const int* fd, bool last, int* st
     static const char* const names[] = {"INTERRUPT", "ATTACH", "SIGSTOP"}; struct user_regs_struct r; double t0 = seconds(); *st = 0;
     long error = how == 0 ? PT(P_INTERRUPT, c, 0, 0) : how == 1 ? PT(P_ATTACH, c, 0, 0) : kill(c, SIGSTOP); int number = errno;
     pid_t w = wait_for(c, st, how == 2 ? WUNTRACED : 0, 3); double took = seconds() - t0;
+    if (w == c && how < 2 && stopsig(*st) == SIGCHLD && !event(*st)) { PT(P_CONT, c, 0, SIGCHLD); w = wait_for(c, st, 0, 3); }   /* wait4: its child ended just now, that stop came first */
     if (w == c && !WIFSTOPPED(*st)) return 1;
     if (error || w != c || (how == 0 ? event(*st) != E_STOP : WSTOPSIG(*st) != SIGSTOP) || task_state(c) != (how == 2 ? 'T' : 't')) {
         printf("[64] PTRACE   detail: %s in %s: errno %d, status %x, state %c after %.2f s\n", names[how], sleep_names[kind], error ? number : 0, *st, task_state(c), took); return -1;
@@ -990,6 +991,28 @@ static int case_asleep(void) {
         else { kill(c, SIGSTOP); FAILIF(wait_for(c, &st, WUNTRACED, 3) != c || !WIFSTOPPED(st), "SIGSTOP: %x", st); kill(c, SIGUSR1); kill(c, SIGCONT); }
         if (what == 3) { for (double t0 = seconds(); beat->handled == before && seconds() - t0 < 3; ) { if (!how && waitpid(c, &st, WNOHANG) == c && WIFSTOPPED(st)) PT(P_CONT, c, 0, stopsig(st)); usleep(1000); } usleep(20000); FAILIF(write(fd[1], "x", 1) != 1, "write"); }
         FAILIF(finish(c, &st) || !WIFEXITED(st) || WEXITSTATUS(st) || beat->handled != before + 1, "signal during the stop (%d, %d): status %x, state %c, %d handled", what, how, st, task_state(c), (int)(beat->handled - before));
+        close(fd[0]); close(fd[1]);
+    }
+    /* INTERRUPT while the thread is in another stop: one more stop after that one, before the handler's first instruction */
+    beat->handled = 0; pid_t c = fork();
+    if (!c) { signal(SIGUSR1, on_usr1); while (!beat->handled) pause(); _exit(6); }
+    usleep(50000); siginfo_t si; struct user_regs_struct r; memset(&si, 0, sizeof(si));
+    FAILIF(PT(P_SEIZE, c, 0, 0) || kill(c, SIGUSR1) || waitid(P_PID, (id_t)c, &si, WSTOPPED | WNOWAIT | __WALL) || si.si_status != SIGUSR1, "no signal stop: %d errno %d", si.si_status, errno);
+    FAILIF(PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || st != (SIGUSR1 << 8 | 0x7F), "INTERRUPT in a signal stop: %x errno %d", st, errno);
+    FAILIF(PT(P_CONT, c, 0, SIGUSR1) || wait_for(c, &st, 0, 3) != c || event(st) != E_STOP || PT(P_GETREGS, c, 0, &r) || r.rip != (unsigned long)on_usr1, "INTERRUPT in a signal stop: next stop %x, rip %lx", st, (unsigned long)r.rip);
+    FAILIF(PT(P_CONT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || st != 6 << 8, "INTERRUPT in a signal stop: end %x", st);
+    /* INTERRUPT of a call under PTRACE_SYSCALL: the stop at its exit is the answer, and the call goes on, also when the
+     * tracer detaches there (strace -p ended with Ctrl-C while the program waits for input) */
+    for (int how = 0; how < 2; how++) {
+        int fd[2]; FAILIF(pipe(fd), "pipe");
+        if (!(c = fork())) { char x = 0; close(fd[1]); errno = 0; long n = read(fd[0], &x, 1); _exit(n == 1 && x == 'x' ? 0 : errno); }
+        usleep(50000); int in = 0, out = 0;
+        FAILIF(PT(P_SEIZE, c, 0, O_SYSGOOD) || PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &st, 0, 3) != c || event(st) != E_STOP, "INTERRUPT: %x", st);
+        FAILIF(PT(P_SYSCALL, c, 0, 0) || wait_for(c, &in, 0, 3) != c || stopsig(in) != (SIGTRAP | 0x80) || PT(P_SYSCALL, c, 0, 0), "entry stop %x errno %d", in, errno);
+        usleep(50000); FAILIF(PT(P_INTERRUPT, c, 0, 0) || wait_for(c, &out, 0, 3) != c || stopsig(out) != (SIGTRAP | 0x80), "INTERRUPT in a traced call: %x errno %d", out, errno);
+        FAILIF(PT(how ? P_DETACH : P_CONT, c, 0, 0), "resume errno %d", errno);
+        usleep(50000); pid_t w = waitpid(c, &st, WNOHANG | __WALL); FAILIF(w, "after the exit stop (%d): %x", how, st);
+        FAILIF(write(fd[1], "x", 1) != 1 || wait_for(c, &st, 0, 3) != c || st, "the interrupted read (%d): %x", how, st);
         close(fd[0]); close(fd[1]);
     }
     printf("[64] PTRACE   %d kinds of sleep, %d stops, the slowest after %.1f ms\n", SL_COUNT, rounds, longest * 1000);
