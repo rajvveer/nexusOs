@@ -42,7 +42,9 @@ void bt_pkt_free(struct bt_pkt* p);
 struct bt_queue { struct bt_pkt *head, *tail; unsigned count, bytes; };
 void bt_queue_put(struct bt_queue* q, struct bt_pkt* p);
 struct bt_pkt* bt_queue_take(struct bt_queue* q);
+void bt_queue_unget(struct bt_queue* q, struct bt_pkt* p);   /* back to the head: it could not be sent yet */
 void bt_queue_purge(struct bt_queue* q);
+bool bt_queue_append(struct bt_queue* q, const uint8_t* data, unsigned n);   /* byte stream: fills the last packet first, so small pieces do not cost a page each */
 
 /* ---------- controllers ---------- */
 enum { HCI_UP = 1U << 0, HCI_INIT = 1U << 1, HCI_RUNNING = 1U << 2, HCI_RAW = 1U << 8, HCI_USER = 1U << 13 };
@@ -132,6 +134,9 @@ struct bt_conn {
     bool encrypted, authenticated, auth_pending, enc_pending, ssp_initiator, pairing, mgmt_connected, link_key_known, bonding, remote_auth_known;
     uint8_t page_scan_mode;
     uint8_t ltk[16];
+    uint8_t ltk_level;                /* LE: what the stored key in use for the encryption is worth */
+    uint32_t enc_seq;                 /* ACL: counts encryption changes, so that an old Read Encryption Key Size answer does not count */
+    uint8_t drop_reason;              /* HCI Disconnect not queued yet (the command queue was full): sent by the poll */
     /* ACL */
     uint8_t* rx; uint32_t rx_len, rx_want, rx_alloc; struct bt_queue txq; unsigned sent;
     /* L2CAP */
@@ -156,7 +161,11 @@ int bt_acl_send(struct bt_conn* c, uint16_t cid, const uint8_t* data, unsigned l
 int bt_acl_send2(struct bt_conn* c, uint16_t cid, const uint8_t* head, unsigned hlen, const uint8_t* data, unsigned length);
 /* security: start authentication/encryption so the link reaches level; true if already there */
 bool bt_conn_security(struct bt_conn* c, uint8_t level, bool initiator);
+void bt_conn_key_changed(struct bt_conn* c);   /* ACL: a new link key (c->key_type): the level is not above it */
 void bt_conn_security_changed(struct bt_conn* c, int status);   /* -> L2CAP/RFCOMM waiters, mgmt pair */
+/* The level the link has now (an authenticated link that is not encrypted has none), and whether that is enough. */
+static inline uint8_t bt_conn_level(const struct bt_conn* c) { return c && c->encrypted && c->sec_level > SEC_LOW ? c->sec_level : SEC_LOW; }
+static inline bool bt_conn_secure(const struct bt_conn* c, uint8_t level) { return level <= SEC_LOW || (c && c->encrypted && c->sec_level >= level); }
 const char* bt_conn_text(const struct bt_conn* c);
 
 /* ---------- mgmt (bt_mgmt.c) ---------- */
@@ -173,7 +182,9 @@ void mgmt_pair_done(struct bt_conn* c, int mgmt_status);
 void mgmt_new_ltk(struct bt_conn* c, const uint8_t* ltk, uint8_t key_size, bool authenticated, bool central_role, uint16_t ediv, const uint8_t* rand, bool sc);
 void mgmt_new_irk(struct bt_conn* c, const uint8_t* irk, const uint8_t* identity, uint8_t identity_type);
 void mgmt_new_csrk(struct bt_conn* c, const uint8_t* csrk, uint8_t type);   /* type: 0/2 local, 1/3 remote (2/3 authenticated) */
-void mgmt_new_link_key_le(struct bt_conn* c, const uint8_t* addr, const uint8_t* key, uint8_t type);   /* SC cross-transport */
+void mgmt_new_link_key_le(struct bt_conn* c, const uint8_t* addr, const uint8_t* key, uint8_t type);   /* SC cross-transport; an unprotected key never replaces one */
+bool mgmt_identity_taken(struct bt_dev* d, const uint8_t* addr, const uint8_t* irk);   /* another bonded LE device has this identity address */
+bool mgmt_has_link_key(struct bt_dev* d, const uint8_t* addr);
 void mgmt_confirm_request(struct bt_conn* c, uint32_t value, bool hint);
 void mgmt_passkey_request(struct bt_conn* c);
 void mgmt_passkey_notify(struct bt_conn* c, uint32_t passkey);
@@ -225,6 +236,10 @@ int smp_user_reply(struct bt_conn* c, unsigned opcode, uint32_t passkey);   /* m
 void smp_poll(uint64_t now);
 uint64_t smp_next_event(uint64_t now);
 bool bt_le_encrypt(struct bt_conn* c, const uint8_t* ltk, uint16_t ediv, const uint8_t* rand, uint8_t key_size);
+bool bt_le_encrypt_stored(struct bt_conn* c, const struct bt_key* k);   /* with a bonded peer's key; the link then has that key's level */
+static inline bool bt_le_params_valid(unsigned min, unsigned max, unsigned latency, unsigned timeout) {   /* LE connection parameters a peer asks for */
+    return min >= 6 && max <= 3200 && min <= max && timeout >= 10 && timeout <= 3200 && latency <= 499 && timeout * 4U > max * (1U + latency);
+}
 
 /* ---------- RFCOMM (bt_rfcomm.c) ---------- */
 void rfcomm_init(void);
@@ -257,6 +272,7 @@ bool bt_in_worker(void);
 int bt_wait(void* channel, uint64_t deadline);   /* 0, E_TIMEDOUT, E_INTR (tasks only) */
 void bt_worker_wake(void);                        /* a wait of the worker may be over: resume it at the next safe point */
 bool bt_privileged(unsigned capability);
+#define BT_USER_SOCKETS 16U          /* the socket tables are shared by everybody: what a user without CAP_NET_ADMIN may hold of one */
 
 /* ---------- crypto (bt_crypto.c) ---------- */
 struct bt_aes { uint8_t round[240]; unsigned rounds; };
