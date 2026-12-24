@@ -2887,7 +2887,7 @@ static void shell_action(int action){
             execv(command[0],command);perror("Aurora application exec");_exit(127);}
         free_arguments(loaded);
         if(child<0){shell_message("Could not start application: process or memory limit.");return;}
-        app_commands[i].pid=child;desktop_focus=false;
+        app_commands[i].pid=action==AURORA_ACTION_SCREENSHOT?0:child;desktop_focus=false;   /* (its process goes on as the recorder, or to serve the copied picture) */
         printf("[64] AURORA LAUNCH app=%s pid=%ld\n",app_commands[i].name,(long)child);fflush(stdout);
         shell_message(action==32?"Opening Chrome...":"Opening application...");return;
     }
