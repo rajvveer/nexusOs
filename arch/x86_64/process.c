@@ -2633,8 +2633,10 @@ static int scheduler(bool bsp) {
             c->idle = true; c->wake_pending = false;
             sched_unlock();
             bool adapt = !bsp && hypervisor_present(); uint64_t idle_since = adapt ? native_clock_ns() : 0;
-            if (!adapt || !idle_poll(c))
+            if (!adapt || !idle_poll(c)) {
                 do cpu_idle_enter(); while (!bsp && !__atomic_load_n(&c->wake_pending, __ATOMIC_ACQUIRE));   /* HLT/MWAIT/C-states (cpufreq.c) */
+                void tick_idle_leave(void); tick_idle_leave();   /* tick.c */
+            }
             if (adapt) idle_poll_adapt(c, native_clock_ns() - idle_since);
             sched_lock(); __atomic_store_n(&c->idle, false, __ATOMIC_SEQ_CST); c->wake_pending = false; sched_unlock();
             smp_tlb_idle_exit();   /* shootdowns skipped while this CPU was idle (smp.c lazy TLB) */

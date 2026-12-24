@@ -107,6 +107,7 @@ void tick_init(void);                                 /* power_init: event devic
 void tick_resume(void);                               /* platform_resume: timers lost their state */
 uint64_t tick_idle_enter(uint64_t predicted_ns);      /* cpu_idle_enter: maybe stop the tick; ns to the next event */
 bool tick_idle_exit(void);                            /* true: an early own event, re-armed: halt again */
+void tick_idle_leave(void);                           /* process.c: an AP leaves its idle loop: tick on, the boot CPU told */
 bool tick_deep_idle_allowed(void);                    /* no ARAT: the boot CPU's local APIC tick needs C1 */
 void tick_bsp_pass(bool work_pending);                /* process.c: end of the boot CPU's scheduler pass */
 void tick_cpu_park(bool parked);                      /* pm.c: an AP parks for a system sleep */
