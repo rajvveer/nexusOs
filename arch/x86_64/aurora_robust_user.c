@@ -52,10 +52,10 @@ static int answer(struct wl_display* display, int patience) {
     wl_callback_add_listener(callback, &answer_listener, &done);
     while (!done) {
         if (wl_display_prepare_read(display)) { if (wl_display_dispatch_pending(display) < 0) return -1; continue; }
-        wl_display_flush(display);   /* an error shows when the reason is read below */
-        struct pollfd p = {wl_display_get_fd(display), POLLIN, 0}; int left = patience - elapsed(&start);
+        bool full = wl_display_flush(display) < 0 && errno == EAGAIN;   /* another error shows when the reason is read below */
+        struct pollfd p = {wl_display_get_fd(display), full ? POLLIN | POLLOUT : POLLIN, 0}; int left = patience - elapsed(&start);
         if (left <= 0 || poll(&p, 1, left) <= 0) { wl_display_cancel_read(display); return -1; }
-        if (wl_display_read_events(display) < 0) return -1;
+        if (wl_display_read_events(display) < 0 || wl_display_dispatch_pending(display) < 0) return -1;
     }
     wl_callback_destroy(callback); return elapsed(&start);
 }

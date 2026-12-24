@@ -64,7 +64,8 @@ def lock(vm, label):
 
 stage = WORK / 'stage'; stage.mkdir(parents=True, exist_ok=True); overlay = stage / 'overlay.qcow2'; overlay.unlink(missing_ok=True)
 overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'bin/robust-client': OUT / 'aurora_robust_user.elf',
-                                    'nexus/desktop.args': b'--aurora\n/bin/sh\n/home/nexus/robust.sh\n', 'home/nexus/robust.sh': SCRIPT.encode()})
+                                    'nexus/desktop.args': b'--aurora\n/bin/sh\n/home/nexus/robust.sh\n', 'home/nexus/robust.sh': SCRIPT.encode(),
+                                    'home/nexus/.aurora/screen-capture.conf': b'allow=/bin/robust-client\n'})   # it may see the screen, and yet not write it anywhere
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay)
 try:
     check('the desktop starts', seen(vm, r'\[64\] AURORA READY', seconds=300))
