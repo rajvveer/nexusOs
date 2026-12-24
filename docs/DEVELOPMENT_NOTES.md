@@ -6083,3 +6083,124 @@ or complete mmap/munmap (unsupported munmap fails explicitly). FAT storage is gr
 RAM snapshots can omit files when their 1.5 MiB slot fills, with a status warning.
 SQLite/MicroPython and richer browser/application compatibility remain follow-up
 work. Do not label the whole OS production-ready. No commit is authorized yet.
+
+## Desktop: screen capture and sharing, per-program volume, more applications and settings (merged 2026-12-24)
+
+- **Screen capture protocols** (`aurora_screencopy.c/.h`): ext-foreign-toplevel-list-v1 (title, app id, identifier
+  `aurora-window-N` per window), ext-image-capture-source-v1 (output + toplevel sources), ext-image-copy-capture-v1
+  (shm XRGB8888/ARGB8888 frames, damage accumulated from each present, first frame immediate, later frames wait for
+  damage, presentation time, `paint_cursors` through `aurora_host_cursor_paint`, pointer cursor sessions report
+  enter/leave/position, buffer_constraints on resize, `stopped` when a display/window goes or the user stops it).
+  Output frames are the composed canvas after `present()` (active session only; locked = the lock screen); window
+  frames render the surface tree at 1:1 (`aurora_host_thumbnail`), also covered/minimized windows, not while locked.
+  **Only trusted clients see the globals** (`aurora_ime.c` global filter): /bin/aurora-app, the portal backend
+  /usr/libexec/xdg-desktop-portal-aurora, or a program listed as `allow=/path` in `~/.aurora/screen-capture.conf`,
+  without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, of the active session (a same-user program can edit that file: the
+  boundary is against sandboxed/other users' programs). A capture session older than 1 s shows a purple menu-bar
+  indicator; clicking it stops every capture (`UI_ACT_CAPTURE_STOP`). Control `capture-windows` (ids + rectangles).
+  desktop.c hooks: present() loop end, apply_cached content, role_destroy, shell_action, two host functions.
+- **ScreenCast portal** (Chrome `getDisplayMedia()` works): `nexus_screencast.c` in xdg-desktop-portal-aurora
+  (`org.freedesktop.impl.portal.ScreenCast` v5: CreateSession/SelectSources/Start, monitor + window sources, cursor
+  hidden/embedded, session Close/Closed; libpipewire loaded at run time) shows the consent dialog `aurora-app
+  screenshare` (aurora_sharepicker.c: displays then windows, Enter/click shares, Esc cancels) and publishes each source
+  as a PipeWire `Video/Source` stream whose memfd buffers are the capture's wl_shm buffers (no copy), damage-driven up
+  to the negotiated rate (<= 60 fps). The portal backend is now built by desktop.py (build.py's loop no longer builds
+  nexus_portal). **The stack on a desktop disk**: `python -I arch/x86_64/media_install.py install DISK --groups
+  screencast` (media-lock.json: PipeWire 1.4.2, WirePlumber 0.5.8 video-only, xdg-desktop-portal 1.20.3, dbus 1.16.2;
+  36 .debs, 13.9 MiB, `--in-place` for scratch copies; `sdk` = PipeWire headers) + the portal backend files
+  (sysinstall.py's list: /usr/libexec/xdg-desktop-portal-aurora, portal/aurora.portal, nexusos-portals.conf, the D-Bus
+  service file). Aurora (`aurora_mediasession.c`) then starts, for the boot user, the session bus (when no nexusd
+  provides one: FAT32) + pipewire + wireplumber as its children (restarted <= 3 times, stopped at shutdown) and exports
+  DBUS_SESSION_BUS_ADDRESS. ext4 installs: `apt install pipewire wireplumber xdg-desktop-portal` (+ the same files).
+- **Per-application volume** (same on FAT32 and ext4: every ALSA program goes through the kernel mixer): sound.c gives
+  each playback substream a stereo gain (control element `PCM Playback Volume`, index = substream, 0..100 %, INACTIVE
+  while closed; a change re-mixes the frames the DMA has not reached), `/proc/asound/cardN/pcm0p/subM/status`
+  (owner_pid, state, volume) for cards 0-1 (procext.c), and ALSA control events (read() after SUBSCRIBE_EVENTS: INFO on
+  open/close, VALUE on change; native.h `input_reader.events_seen`). Aurora (`aurora_appvolume.c`) lists them
+  (`app-volumes`), sets them (`set-app-volume card=N sub=M percent=P`), remembers per program in
+  `~/.aurora/app-volumes.conf` and applies it when the program opens a substream again (event-driven, no polling);
+  System Settings > Sound lists the programs playing now with sliders. Two programs already played at once (kernel mixer, 8
+  substreams per card); PipeWire is NOT the audio server (no pipewire-pulse/alsa: audio tests stay on one path).
+- **Primary selection / middle-click paste** (`aurora_primary.c/.h`): zwp_primary_selection_device_manager_v1; only the
+  focused client sets/reads it; cleared on session switch. aurora_xwm.c's bridge now handles CLIPBOARD and PRIMARY
+  (per-selection state `sels[2]`, tagged replies, per-selection transfer cancel): X PRIMARY <-> Wayland primary both
+  ways (TARGETS, INCR as for CLIPBOARD).
+- **logind interactive authorization**: PowerOff/Reboot/Suspend/Hibernate(interactive=true, or the message's
+  ALLOW_INTERACTIVE_AUTHORIZATION flag) that would be "challenge" (another user logged in, someone else's block
+  inhibitor, inactive session) go to nexus-polkitd as `org.freedesktop.login1.<op>[-multiple-sessions|-ignore-inhibit]`
+  (added to POLICY[], auth_admin); CHALLENGE runs Aurora's authentication dialog as the caller in the caller's session
+  (`aurora-app authenticate ... --passfd 3`), logind re-CHECKs the password with the broker before it acts; cancel/fail
+  = AccessDenied; no broker or no graphical session = InteractiveAuthorizationRequired as before.
+- **Screenshot** (`aurora_screenshot.c`, `aurora-app screenshot`): Print Screen whole screen, Shift+Print drag a
+  portion of the frozen screen (Space: click a window = its own pixels), Ctrl+ any = to the clipboard (image/png,
+  served until replaced), Shift+Super+5 / Launchpad "Screenshot" = the panel incl. **Record
+  Entire Screen** (animated PNG, 10 fps, stopped by the indicator); files in ~/Pictures.
+  Not macOS's Shift+Super+3/4: Aurora's Shift+Super+1..4 already move the focused window to workspace N (aurora_wm.c).
+- **Tests**: `test_aurora_capture.py` (27 checks per CPU count: visibility, frames, damage, ARGB, 56 fps at 1080p,
+  cursors, window frames incl. minimized, hostile requests, indicator), `test_aurora_screencast.py --browser chrome
+  --source screen|window` (Chrome getDisplayMedia through the real portal stack: 185 frames in 8 s, every frame shows the
+  page's live colour, cancel = no frames), `test_aurora_appvolume.py` (20: elements, events, /proc/asound, EPERM/EINVAL/
+  EBADFD, Aurora remember, WAV: both tones -> A at 25 % -> B muted), `test_aurora_screenshot.py` (9),
+  `test_aurora_logind_auth.py` (pkg base, 16: Esc = AccessDenied, wrong password keeps the dialog, right one powers
+  off), `test_aurora_xwm.py` gained a PRIMARY round (83/83), `test_aurora_wifi.py` (6: hostapd WPA2 AP on the virtual radio, wrong passphrase refused,
+  the Network app connects, its Wi-Fi tab shows it - the screenshot test of the known open items; own ports).
+- **Applications** (all in /bin/aurora-app, drawn with aurora_ui.h; Launchpad and Spotlight have them; desktop actions 150-154):
+  **Media Player** (`aurora_player.c`): FFmpeg 7.1's libraries loaded at run time, a decoding thread, the sound card's
+  position as the clock, pictures scaled by swscale straight to the size of the window; list, seek, volume, full screen
+  (`app_set_fullscreen`, `app_chrome` hides the window buttons and the pointer, `app_keep_awake` = idle-inhibit);
+  `player --probe FILE`. **Preview** (`aurora_preview.c`): PDF documents, all pages below each other plus small pages;
+  poppler's pdfinfo and pdftoppm run as separate programs with time and output limits, one page at a time, what is on
+  screen first; copy the page's text, print through CUPS. Pictures stay in Photos. **Disk Utility** (`aurora_diskutil.c`): disks
+  and partitions from sysfs and the kernel's blkid properties; Erase (a whole disk: sfdisk GPT with one partition) as
+  FAT32, exFAT or ext4, optionally in a LUKS2 volume, First Aid, Mount/Unmount, Eject, Unlock/Lock. The helper
+  `aurora-app diskutil-helper` runs as the user for USB drives, else through `aurora-app authenticate
+  org.nexus.disks.manage` (nexus-polkitd's POLICY + pkexec); disks with a system mount and mounted targets are refused
+  by the helper itself, passwords go through its standard input. A missing program (ffmpeg, poppler-utils, dosfstools,
+  exfatprogs, fdisk, cryptsetup-bin) is offered in Software.
+- **What opens a file** (`aurora_mime.c`, `aurora_launch.c`): types by extension, else content; the user's choice in
+  ~/.config/mimeapps.list (System Settings > Default Apps) wins in Files, Nexus Home, `aurora-app open` and xdg-open;
+  without a choice PDFs go to Preview and films and music to Media Player when Poppler/FFmpeg are installed, else to
+  the browser.
+- **System Settings**: Date & Time (`aurora_settings_datetime.c`: zones from tzdata, NTP, by hand; ext4 installs =
+  timedatectl through the broker; FAT32 = the desktop's `aurora_datetime.c`: per-user TZ, SNTP child, clock_settime -
+  timekeeping.c `may_set` lets the desktop owner set the clock on FAT32 roots only), Default Apps, Login Items (XDG
+  autostart, run by `aurora_autostart.c`), Storage (drives, the home folder by kind), Privacy (microphone/camera per
+  program: sound.c's volume elements also scale capture, `aurora_appvolume.c` mutes denied recorders, stops denied
+  camera users and shows orange/green menu-bar dots; "privacy"/"set-privacy"; the screen-recording allow list).
+  media_install.py groups `player`, `documents`, `disktools`, `datetime` (+ SDK headers). blkdev_node.c: BLKRRPART for
+  the USB drive's owner.
+- **Firefox getDisplayMedia() works**: it is [SecureContext]; the test page on http://10.0.2.2 was not secure for
+  Firefox (Chrome got --unsafely-treat-insecure-origin-as-secure); the test now sets dom.securecontext.allowlist and
+  Firefox shares through the same portal/PipeWire path (224 frames, all matching). **ScreenCast restore tokens**: the
+  backend returns restore_data (aurora, 1, sources) with persist_mode; xdg-desktop-portal keeps the single-use tokens.
+- **RemoteDesktop portal** (nexus_screencast.c remote_call, version 2 without EIS; aurora.portal lists it; nexus_portal.c
+  routes it): CreateSession, SelectDevices (keyboard, pointer, persist_mode), ScreenCast.SelectSources on the same
+  session, Start (the share picker asks "Allow Remote Control"), NotifyPointerMotion/MotionAbsolute (screen streams;
+  another display = absolute corner + relative)/Button/Axis/AxisDiscrete, NotifyKeyboardKeycode/Keysym (US layout,
+  Shift added) through one /dev/uinput device per session (the kernel feeds it to the console nodes Aurora reads, so no
+  compositor change); Notify* only from the frontend connection that created the session; keys still down are
+  released when the session ends; restore tokens ("devices N" + sources).
+- **Wine clipboard and file drops** (winewayland_clipboard.c, compiled into winewayland.so by winewayland_build.py with
+  hooks in wayland.c/wayland_keyboard.c/waylanddrv_main.c/waylanddrv.h): unix side only - Wine 10.0's win32u already
+  offers drivers the Win32 clipboard and WINE_DRAG_DROP_POST, so the PE side stays Debian's (no mingw build needed):
+  text and file lists both ways with Wayland/X11 programs, file drops = WM_DROPFILES.
+- **Tests (round 2)**: test_aurora_preview.py, test_aurora_player.py (WAV checked), test_aurora_diskutil.py (USB stick),
+  test_aurora_settings2.py (SNTP server on the host, second boot for autostart), test_aurora_privacy.py (kernel
+  test tone: allowed/denied/switched back), test_aurora_screencast.py --browser firefox (11),
+  test_aurora_screencast_restore.py (4), test_aurora_wine_clipboard.py (7: Notepad <-> X11 <-> Chrome, file drop),
+  test_aurora_remotedesktop.py (8: absolute click + relative drag, keycodes/keysyms into Notes, hostile, restore).
+- **Limits / open**: dmabuf capture and wlr-screencopy are not offered; RemoteDesktop has no ConnectToEIS/touchscreen,
+  keysyms only of the US layout, absolute motion only on screen streams and no menu-bar indicator for an input-only
+  session (a screen stream shows the purple one); the media session runs for
+  the boot user only; the Screenshot overlay assumes the primary display at 0,0; camera denial stops the program (no
+  per-open refusal: no kernel hook for /dev/video*); Preview prints only where CUPS exists; Disk
+  Utility on FAT32 desktops cannot touch internal disks or LUKS (no root process: needs the broker of ext4 installs);
+  ALSA control read() never blocks; per-app volume covers cards 0-1 in /proc/asound.
+- **Finding controls in tests**: programs started with `AURORA_UI_TRACE=1` print their controls whenever they change,
+  `[64] UI app=NAME<tab>kind:state:x,y:name...` (kinds button, field, switch, row, segment; x,y is the middle, relative to
+  the window; password fields never give their text). `ui_say("name")` before an icon button sets the name, which is also
+  what the screen reader says. `tests/desk_vm.py`: `press(app, name)`, `control(...)`, `controls(app)`, `shut(app)`: write
+  new desktop tests with names, not with pixel positions.
+- **Ctrl+W** closes every built-in window (Terminal keeps it for the shell; Ctrl+Shift+W closes its tab).
+- **Time server**: a server changed while a query runs replaces that query; a failed query is repeated after 30 s, then
+  after doubled pauses up to an hour.

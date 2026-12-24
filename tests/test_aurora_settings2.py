@@ -9,8 +9,8 @@ one after another; this test runs a small SNTP server on the host (QEMU user net
   Date & Time: typing "Kolkata" filters the zones, Enter uses Asia/Kolkata (the desktop's TZ); the server field takes
   10.0.2.2:PORT, the switch turns automatic time on and the clock jumps to 2031 (SNTP, clock_settime by the desktop
   user - allowed on FAT32 roots only);
-  Default Apps: clicking "Pictures" and "Web browser" writes ~/.config/mimeapps.list;
-  Login Items: "Add: Notes" writes ~/.config/autostart/nexus-notes.desktop;
+  Default Apps: choosing the program for pictures writes ~/.config/mimeapps.list;
+  Login Items: "Add a program", then Notes, writes ~/.config/autostart/nexus-notes.desktop;
   Storage: the volumes and the home folder's categories (Pictures holds the staged 2 MB file);
 then a second boot (same overlay) starts Notes by itself (XDG autostart) and keeps the time zone; no fault.
 """
@@ -31,8 +31,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp', '--ntp-port'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3\ws_desk3_runs\settings2')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('settings2')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 NTP_PORT = int(argv[argv.index('--ntp-port') + 1]) if '--ntp-port' in argv else 9243
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
@@ -62,7 +62,7 @@ def sntp_server(stop):
 
 
 SCRIPT = r'''#!/bin/sh
-A=/bin/aurora-app
+A=/bin/aurora-app; export AURORA_UI_TRACE=1
 if [ -e /home/nexus/.settings2-done ]; then echo "[64] S2TEST SECOND BOOT zone=$(cat /home/nexus/.aurora/timezone)"; exec sleep 3600; fi
 $A settings datetime
 echo "[64] S2TEST YEAR $(date -u +%Y)"
@@ -82,46 +82,41 @@ overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/auror
 stop = threading.Event(); server = threading.Thread(target=sntp_server, args=(stop,), daemon=True); server.start()
 
 
+APP = 'nexus.settings'
+
+
 def window(vm, mark):
-    w = vm.wait(r'AURORA WINDOW app=nexus.settings title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, 60, fail=None); time.sleep(2)
-    return (int(w.group(1)), int(w.group(2))) if w else (512, 204)
-
-
-def close(vm, wx, wy): vm.goto(wx + 15, wy + 14); time.sleep(.3); vm.click(); time.sleep(1)
+    vm.wait(r'AURORA WINDOW app=nexus.settings title=', mark, 60, fail=None); time.sleep(1.5); return len(vm.text())
 
 
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay, keep_overlay=True)
 try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
-    wx, wy = window(vm, 0); px, py = wx + 1 + 201, wy + 29
+    window(vm, 0)
     en = seen(vm, r'AURORA SETTINGS DATETIME zones=(\d+) mode=(\S+) zone=(\S+) ntp=(\d)', 0, 20)
-    mark = len(vm.text()); vm.goto(px + 220, py + 260); time.sleep(.3); vm.click(); vm.type('Kolkata'); time.sleep(.5); vm.shot('zones'); vm.tap('ret')
+    mark = len(vm.text()); vm.press(APP, 'Change...', nth=-1); vm.type('Kolkata'); time.sleep(.5); vm.shot('zones'); vm.tap('ret')
     z = seen(vm, r'AURORA DATETIME ZONE Asia/Kolkata', mark, 20)
     check('Date & Time: tzdata zones listed, "Kolkata" + Enter makes Asia/Kolkata the zone (desktop TZ)', en and int(en.group(1)) > 300 and en.group(2) == 'desktop' and z, (en and en.group(0), bool(z)))
-    mark = len(vm.text()); vm.goto(px + 260, py + 160); time.sleep(.3); vm.click()
-    for _ in range(24): vm.tap('backspace')
-    vm.type('10.0.2.2:%d' % NTP_PORT); vm.tap('ret'); time.sleep(1)
-    vm.goto(px + 580, py + 130); time.sleep(.3); vm.click()
+    mark = len(vm.text()); vm.press(APP, 'Set the time from the internet', 'switch'); time.sleep(.5)
+    vm.press(APP, re.compile('.*'), 'field', nth=-1); vm.key('ctrl', True); vm.tap('a'); vm.key('ctrl', False)
+    vm.type('10.0.2.2:%d' % NTP_PORT); vm.press(APP, 'Save')
     on = seen(vm, r'AURORA DATETIME NTP on server=10.0.2.2:%d' % NTP_PORT, mark, 20)
     sy = seen(vm, r'AURORA DATETIME NTP synced server=10.0.2.2:%d offset=([-\d.]+)' % NTP_PORT, mark, 40); time.sleep(2); vm.shot('datetime')
     check('automatic time from 10.0.2.2: SNTP steps the clock by years (the desktop owner may, FAT32)', on and sy and float(sy.group(1)) > 1e8, (bool(on), sy and sy.group(0)))
-    mark = len(vm.text()); close(vm, wx, wy)
+    mark = len(vm.text()); vm.shut(APP)
     yr = seen(vm, r'S2TEST YEAR (\d+)', mark, 30)
     check('the system clock now says 2031', yr and yr.group(1) == '2031', yr and yr.group(0))
-    wx, wy = window(vm, mark); px, py = wx + 1 + 201, wy + 29
-    mark = len(vm.text()); vm.goto(px + 200, py + 137); time.sleep(.3); vm.click(); time.sleep(.5); vm.goto(px + 200, py + 97); time.sleep(.3); vm.click(); time.sleep(.5)
-    d1 = seen(vm, r'AURORA SETTINGS DEFAULT kind=Pictures app=(\S+) ok=1', mark, 10); d2 = seen(vm, r'AURORA SETTINGS DEFAULT kind=Web browser app=(\S+) ok=(\d)', mark, 5)
-    vm.shot('defaults'); close(vm, wx, wy)
+    mark = window(vm, mark); vm.press(APP, 'Photos', 'button'); vm.shot('defaults'); vm.press(APP, 'Photos', 'button', nth=-1)
+    d1 = seen(vm, r'AURORA SETTINGS DEFAULT kind=image/png app=(\S+) ok=1', mark, 10); vm.shut(APP)
     mm = seen(vm, r'S2TEST MIME (\d+) ([^\n]*)', mark, 30)
-    check('Default Apps: Pictures (and the web browser when one is installed) written to mimeapps.list', d1 and mm and 'image/png=' in mm.group(2) and int(mm.group(1)) >= 5, (d1 and d1.group(0), d2 and d2.group(0), mm and mm.group(0)))
-    wx, wy = window(vm, mark); px, py = wx + 1 + 201, wy + 29
-    mark = len(vm.text()); vm.goto(px + 462, py + 148); time.sleep(.3); vm.click()
-    ad = seen(vm, r'AURORA SETTINGS LOGIN added nexus-notes.desktop exec=/bin/aurora-app notes ok=1', mark, 10); vm.shot('login'); close(vm, wx, wy)
+    check('Default Apps: the program for pictures is written to mimeapps.list', d1 and mm and 'image/png=nexus-photos.desktop' in mm.group(2) and int(mm.group(1)) >= 5, (d1 and d1.group(0), mm and mm.group(0)))
+    mark = window(vm, mark); vm.press(APP, 'Add a program'); time.sleep(.3); vm.shot('login'); vm.press(APP, 'Add Notes')
+    ad = seen(vm, r'AURORA SETTINGS LOGIN added nexus-notes.desktop exec=/bin/aurora-app notes ok=1', mark, 10); vm.shut(APP)
     au = seen(vm, r'S2TEST AUTOSTART ([^\n]*)', mark, 30)
-    check('Login Items: "Add: Notes" writes ~/.config/autostart/nexus-notes.desktop', ad and au and 'Exec=/bin/aurora-app notes' in au.group(1) and 'Hidden=false' in au.group(1), (bool(ad), au and au.group(0)))
-    wx, wy = window(vm, mark)
+    check('Login Items: adding Notes writes ~/.config/autostart/nexus-notes.desktop', ad and au and 'Exec=/bin/aurora-app notes' in au.group(1) and 'Hidden=false' in au.group(1), (bool(ad), au and au.group(0)))
+    window(vm, mark)
     st = seen(vm, r'AURORA SETTINGS STORAGE volumes=(\d+)', mark, 20); hm = seen(vm, r'AURORA SETTINGS STORAGE home Documents=(\d+) Downloads=\d+ Pictures=(\d+)', mark, 60)
-    time.sleep(1); vm.shot('storage'); close(vm, wx, wy)
+    time.sleep(1); vm.shot('storage'); vm.shut(APP)
     check('Storage: the volumes and the home folder by kind (Pictures >= 2 MB)', st and int(st.group(1)) >= 1 and hm and int(hm.group(2)) >= 2 << 20, (st and st.group(0), hm and hm.group(0)))
     seen(vm, r'S2TEST DONE', mark, 30)
     log1 = vm.text()

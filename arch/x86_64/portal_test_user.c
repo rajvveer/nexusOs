@@ -134,7 +134,7 @@ static int screencast_restore(void) {
 }
 /* portal-test remotedesktop: RemoteDesktop (keyboard + pointer) sharing the screen too (ScreenCast.SelectSources on the
  * same session), persist_mode 2. Run 1 (the picker asks): the dock's Calculator clicked by absolute position (1120,1040),
- * its window (60,84) dragged by relative motion (+300,+150), a wheel step, TextEdit started on /home/nexus/rdtest.txt
+ * its window (60,84) dragged by relative motion (+300,+150), a wheel step, Notes started on /home/nexus/rdtest.txt
  * and typed into (keycodes "remote", keysyms "OK!") and saved with Ctrl+S, hostile calls. Run 2 with the restore
  * token: no picker; Shift pressed and left down when the session closes (the backend releases it) - desk3. */
 static bool rd_session(const char* restore, int picker_seconds, char* session, size_t size) {
@@ -189,7 +189,7 @@ static int remotedesktop(void) {
     out("RD CLICKED ok=%d", before); sleep(5);
     /* its title bar: Aurora cascades new windows (60,84), (88,108), ... and the picker may have been the first: a drag at
      * the second place, then at the first (after a move the other point is on the desktop or in the window's content) */
-    static const double title[2][2] = {{88 + 140, 108 + 14}, {60 + 140, 84 + 14}};
+    static const double title[2][2] = {{88 + 140, 108 + 8}, {60 + 140, 84 + 8}};
     for (int t = 0; t < 2; t++) {
         rd_call(DEST, session, "NotifyPointerMotionAbsolute", "udd", node, title[t][0], title[t][1]); usleep(300000);
         rd_call(DEST, session, "NotifyPointerButton", "iu", BTN_LEFT_, 1u); usleep(200000);
@@ -199,8 +199,8 @@ static int remotedesktop(void) {
     out("RD DRAGGED"); sleep(1);
     out("RD SCROLL ok=%d", rd_call(DEST, session, "NotifyPointerAxisDiscrete", "ui", 0u, 1));
     pid_t pid = fork();
-    if (!pid) { execl("/bin/aurora-app", "aurora-app", "textedit", "/home/nexus/rdtest.txt", (char*)NULL); _exit(127); }
-    sleep(7);   /* TextEdit opens with the focus */
+    if (!pid) { execl("/bin/aurora-app", "aurora-app", "notes", "/home/nexus/rdtest.txt", (char*)NULL); _exit(127); }
+    sleep(7);   /* Notes opens with the focus */
     static const int remote_keys[] = {19, 18, 50, 24, 20, 18};   /* r e m o t e */
     for (unsigned i = 0; i < sizeof(remote_keys) / sizeof(*remote_keys); i++) rd_tap(session, remote_keys[i]);
     rd_tap_sym(session, 'O'); rd_tap_sym(session, 'K'); rd_tap_sym(session, '!');

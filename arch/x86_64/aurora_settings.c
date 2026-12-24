@@ -179,6 +179,6 @@ static int open_window(const char* title, const char* page, int w, int h) {
 }
 int aurora_settings_open(const char* page) {
     everything = true; bool known = false; for (int i = 0; page && i < page_count; i++) if (pages[i] && !strcmp(pages[i]->id, page)) known = true;
-    return open_window("System Settings", known ? page : "displays", 900, 660);
+    return open_window("System Settings", known ? page : "displays", 900, 728);
 }
 int aurora_network_open(void) { pages = network_pages; page_count = COUNT(network_pages); return open_window("Network", settings_wifi_present() ? "wifi" : "network", 860, 620); }

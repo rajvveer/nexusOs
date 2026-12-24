@@ -19,6 +19,7 @@
 #include "aurora_sharepicker.h"
 #include <xkbcommon/xkbcommon.h>
 #include "aurora_host.h"
+#include "aurora_mime.h"
 #include "aurora_ui.h"
 #include "../../kernel/window.h"
 
@@ -27,7 +28,7 @@ struct item { char key[80], label[160]; bool window, marked, input; };
 enum { ITEM = 1, SHARE, CANCEL, BAR };
 static struct item items[MAX_ITEMS]; static int count, selected, screens; static struct ui_scroll scroll;
 static bool multiple; static int result_fd = -1;
-static char app[128], heading[256], remote[96];
+static char app[128], heading[256], remote[96], title[96];
 
 static void finish(bool share) {
     char out[MAX_ITEMS * 82] = ""; size_t used = 0; int n = 0;
@@ -40,7 +41,7 @@ static void finish(bool share) {
     exit(ok ? 0 : 1);
 }
 static bool chosen(void) { if (!multiple) return true; for (int i = 0; i < count; i++) if (items[i].marked) return true; return false; }
-enum { ROW = 52, HEAD = 30, LIST_TOP = 116, FOOT = 72 };
+enum { ROW = 52, HEAD = 30, LIST_TOP = UI_HEADER + 92, FOOT = 72 };
 static int item_y(int index) { return (index >= screens && screens ? HEAD : 0) + HEAD + index * ROW; }   /* in the list */
 static void show(int index) { selected = index < 0 ? 0 : index >= count ? count - 1 : index; ui_scroll_show(&scroll, item_y(selected) - HEAD, item_y(selected) + ROW); }
 static bool picker_key(uint32_t sym, unsigned mods, const char* utf8) {
@@ -62,8 +63,9 @@ static void picker_click(int id, int x, int y) {
 static void picker_wheel(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; ui_scroll_by(&scroll, dy); }
 static void picker_draw(int id, int a, int b, int c, int d) {
     (void)a; (void)b; (void)c; (void)d; int w, h; window_content_px(id, NULL, NULL, &w, &h); bool input_only = items[0].input;
-    ui_grad(24, 26, 46, 46, 12, ui_shade(UI_PURPLE, 14), ui_shade(UI_PURPLE, -14)); ui_glyph(remote[0] ? G_MOUSE : G_DISPLAY, 35, 37, 24, 0xFFFFFF);
-    int y = ui_para(84, 24, w - 108, heading, 16, 22, UI_TEXT, 2);
+    const int head = UI_HEADER + 8; ui_txt_c(w / 2, 27, title, 15, 1, UI_TEXT);
+    ui_grad(24, head + 4, 46, 46, 12, ui_shade(UI_PURPLE, 14), ui_shade(UI_PURPLE, -14)); ui_glyph(remote[0] ? G_MOUSE : G_DISPLAY, 35, head + 15, 24, 0xFFFFFF);
+    int y = ui_para(84, head, w - 108, heading, 16, 22, UI_TEXT, 2);
     ui_para(84, y + 2, w - 108, input_only ? "It can type and click as you until it ends the session." : multiple ? "Choose what to share. You can take several." : "Choose a screen or a window.", 13, 18, UI_SUB, 1);
     int view = h - LIST_TOP - FOOT, total = item_y(count - 1) + ROW + 8; ui_scroll_range(&scroll, view, total); ui_hair(0, LIST_TOP - 1, w); ui_clip(0, LIST_TOP, w, view);
     int top = LIST_TOP - (int)scroll.pos;
@@ -109,11 +111,12 @@ int aurora_sharepicker_open(void) {
     copy_env(remote, sizeof(remote), "AURORA_DIALOG_REMOTE", "");
     if (items[0].input && count > 1) count = 1;   /* "input" never mixes with screens */
     if (!remote[0] && items[0].input) exit(2);
-    if (remote[0]) snprintf(heading, sizeof(heading), "%.100s wants to control %.80s%s", app, remote, items[0].input ? "." : " and see your screen.");
-    else snprintf(heading, sizeof(heading), "%.120s wants to share your screen.", app);
-    char title[96]; copy_env(title, sizeof(title), "AURORA_DIALOG_TITLE", "Share Your Screen");
+    static struct aurora_mime_app known; char id_file[140], who[128]; snprintf(id_file, sizeof(id_file), "%s.desktop", app); snprintf(who, sizeof(who), "%s", !strchr(app, '/') && aurora_mime_find(id_file, &known) && known.name[0] ? known.name : app);   /* "Google Chrome", not "google-chrome" */
+    if (remote[0]) snprintf(heading, sizeof(heading), "%.100s wants to control %.80s%s", who, remote, items[0].input ? "." : " and see your screen.");
+    else snprintf(heading, sizeof(heading), "%.120s wants to share your screen.", who);
+    copy_env(title, sizeof(title), "AURORA_DIALOG_TITLE", "Share Your Screen");
     printf("[64] AURORA SHARE PICKER items=%d screens=%d app=%s%s\n", count, screens, app, remote[0] ? " remote=1" : ""); fflush(stdout);
     static const struct app_hooks hooks = {.key = picker_key, .wheel = picker_wheel};
     int id = window_create(title, 0, 0, 70, 24, picker_draw, NULL); if (id < 0) return id;
-    app_size(560, LIST_TOP + FOOT + (count > 7 ? 7 * ROW + 2 * HEAD : item_y(count - 1) + ROW + 12), 440, 320); app_hooks(&hooks); window_set_on_click(id, picker_click); return id;
+    app_size(560, LIST_TOP + FOOT + (count > 7 ? 7 * ROW + 2 * HEAD : item_y(count - 1) + ROW + 12), 440, 360); app_unified(UI_HEADER); app_hooks(&hooks); window_set_on_click(id, picker_click); return id;
 }

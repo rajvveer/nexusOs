@@ -75,8 +75,8 @@ static int draw(int x, int y, int w) {
     y = set_head(x, y, w, "Opens when you log in", NULL); if (!item_count) { ui_card(x, y, w, SET_ROW); ui_txt(x + 16, y + SET_ROW / 2, "Nothing yet", 14, 0, UI_FAINT); y += SET_ROW; } else ui_card(x, y, w, item_count * SET_ROW);
     for (int i = 0; i < item_count; i++, y += SET_ROW) { const struct item* it = &items[i]; bool own = it->user && !it->system; if (i) set_line(x, y, w); set_row(x, y, w, SET_ROW, it->name[0] ? it->name : it->file, program_of(it->exec), own ? 100 : 60); if (own) ui_icon_button(UI_ID(REMOVE, i), x + w - 96, y + 10, 30, G_CLOSE, 0, "Take it off the list"); ui_switch(UI_ID(TOGGLE, i), x + w - 54, y + 14, it->enabled, 0); }
     y += 14; int bw = ui_button_w("Add a program", G_PLUS); ui_button(UI_ID(ADD_OPEN, 0), x, y, bw, 32, adding ? "Close" : "Add a program", adding ? G_CLOSE : G_PLUS, 0); y += 32; if (!adding) return y;
-    int rows = 0; for (int i = 0; i < offer_count; i++) rows += !listed(&offers[i]); y += 14; ui_card(x, y, w, rows * 44); int row = 0;
-    for (int i = 0; i < offer_count; i++) { if (listed(&offers[i])) continue; if (row++) set_line(x, y, w); ui_txt_fit(x + 16, y + 22, w - 110, offers[i].name, 14, 0, UI_TEXT); ui_button(UI_ID(ADD, i), x + w - 16 - 64, y + 8, 64, 28, "Add", G_NONE, UI_SMALL); y += 44; }
+    int rows = 0; for (int i = 0; i < offer_count; i++) rows += !listed(&offers[i]); y += 14; ui_card(x, y, w, rows * 44); int row = 0; char name[120];
+    for (int i = 0; i < offer_count; i++) { if (listed(&offers[i])) continue; if (row++) set_line(x, y, w); ui_txt_fit(x + 16, y + 22, w - 110, offers[i].name, 14, 0, UI_TEXT); snprintf(name, sizeof(name), "Add %.100s", offers[i].name); ui_say(name); ui_button(UI_ID(ADD, i), x + w - 16 - 64, y + 8, 64, 28, "Add", G_NONE, UI_SMALL); y += 44; }
     return y;
 }
 static void click(int id, int x, int y) {

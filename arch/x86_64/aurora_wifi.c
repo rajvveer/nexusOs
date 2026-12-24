@@ -296,6 +296,8 @@ static void enter(void) { password_focus = false; selected = -1; explicit_bzero(
 static void leave(void) { explicit_bzero(&password, sizeof(password)); password_focus = false; }
 static void bars(int x, int cy, int signal, uint32_t color) { int level = level_of(signal); for (int i = 0; i < 4; i++) { int h = 4 + i * 4; ui_box(x + i * 5, cy + 8 - h, 3, h, 1, i < level ? color : ui_mix_colors(UI_CARD, 0xFFFFFF, 40)); } }
 static int draw(int x, int y, int w) {
+    static char shown[200]; char now[200]; snprintf(now, sizeof(now), "iface=%s state=%s ssid=%s networks=%d", iface[0] ? iface : "-", state[0] ? state : "-", !strcmp(state, "COMPLETED") ? current_ssid : "-", net_count);
+    if (strcmp(now, shown)) { memcpy(shown, now, sizeof(shown)); printf("[64] AURORA WIFI PAGE %s\n", now); fflush(stdout); }   /* for the tests: what the page shows */
     if (!iface[0]) { ui_empty(x + w / 2, y + 150, G_WIFI, "No Wi-Fi adapter", "Connect a USB Wi-Fi adapter. A cable works too: see Network."); return y + 260; }
     bool online = !strcmp(state, "COMPLETED"), joining = !strcmp(state, "ASSOCIATING") || !strcmp(state, "AUTHENTICATING") || !strcmp(state, "4WAY_HANDSHAKE") || !strcmp(state, "GROUP_HANDSHAKE") || !strcmp(state, "ASSOCIATED"), searching = app_ms() - scanned_ms < 4000 && scanned_ms; char text[120];
     ui_card(x, y, w, 76); set_badge(x + 16, y + 18, 40, G_WIFI, online ? 0x34C759 : 0x0A84FF); ui_txt_fit(x + 70, y + 28, w - 190, online ? current_ssid : joining ? "Connecting..." : "Not connected", 15, 1, UI_TEXT);

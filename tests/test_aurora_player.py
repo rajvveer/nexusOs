@@ -27,8 +27,8 @@ import overlay_stage  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3\ws_desk3_runs\player')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('player')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -71,7 +71,7 @@ def tones(path):
 
 
 SCRIPT = r'''#!/bin/sh
-A=/bin/aurora-app; M=/home/nexus/media
+export AURORA_UI_TRACE=1; A=/bin/aurora-app; M=/home/nexus/media
 $A player --probe $M/clip.avi
 $A player --probe $M/bad.mp4
 $A player $M/clip.avi $M/tone.wav $M/bad.mp4
@@ -98,7 +98,7 @@ try:
     check('the clip opens: 12 s, 320x240 at 10 fps, mjpeg + pcm, sound card found', o and abs(float(o.group(1)) - 12) < 0.6 and o.group(2) == '320' and o.group(5) == 'mjpeg' and o.group(6).startswith('pcm') and o.group(7) == '1', o and o.group(0))
     w = vm.wait(r'AURORA WINDOW app=nexus.player title=[^\n]* x=(-?\d+) y=(-?\d+)', seconds=30, fail=None)
     wx, wy = (int(w.group(1)), int(w.group(2))) if w else (520, 220)
-    box = (wx, wy + 30, wx + 880, wy + 600)
+    box = (wx, wy + 60, wx + 880, wy + 480)   # above the controls
     time.sleep(1.2); shot = vm.shot('red')
     p1 = seen(vm, r'AURORA PLAYER POSITION t=([\d.]+) frames=([1-9]\d*)', 0, 10)
     check('playing: the picture is red and frames are shown', count_color(shot, box, RED) > 500 and p1 and int(p1.group(2)) > 0, (count_color(shot, box, RED), p1 and p1.group(0)))

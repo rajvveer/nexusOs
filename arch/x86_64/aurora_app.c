@@ -321,6 +321,7 @@ static void deliver_key(uint32_t code) {
     int typed = xkb_state_key_get_utf8(key_state, code + 8, utf8, sizeof(utf8)); if (typed < 0 || typed >= (int)sizeof(utf8)) utf8[0] = 0;
     if (ui_overlay_key(sym, mods, utf8)) return;
     if (hooks && hooks->key && hooks->key(sym, mods, utf8)) return;
+    if (mods == APP_CTRL && (sym == XKB_KEY_w || sym == XKB_KEY_W)) { window_destroy(0); return; }   /* every built-in window, unless it uses the key itself (Terminal) */
     if (sym == XKB_KEY_Up) key = (char)0x80; else if (sym == XKB_KEY_Down) key = (char)0x81; else if (sym == XKB_KEY_Left) key = (char)0x82; else if (sym == XKB_KEY_Right) key = (char)0x83;
     else if (sym == XKB_KEY_Home) key = (char)0x84; else if (sym == XKB_KEY_End) key = (char)0x85; else if (sym == XKB_KEY_Escape) key = 27; else if (sym == XKB_KEY_Delete) key = 127;
     else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) key = '\n'; else if (sym == XKB_KEY_BackSpace) key = '\b';

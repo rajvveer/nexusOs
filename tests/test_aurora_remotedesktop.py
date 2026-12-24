@@ -10,7 +10,7 @@ portal-test (arch/x86_64/portal_test_user.c "remotedesktop"):
      RemoteDesktop.Start: Aurora's picker asks "Allow Remote Control" (Enter allows): devices 3, one stream, a token;
   2. NotifyPointerMotionAbsolute on that stream + NotifyPointerButton click the dock's Calculator: it opens;
   3. a press on its title bar, NotifyPointerMotion x10, release: Aurora moves the window by exactly (+300,+150);
-  4. TextEdit on a new file, NotifyKeyboardKeycode "remote" + NotifyKeyboardKeysym "OK!" (Shift added for the keysyms)
+  4. Notes on an empty file, NotifyKeyboardKeycode "remote" + NotifyKeyboardKeysym "OK!" (Shift added for the keysyms)
      + Ctrl+S: the file holds "remoteOK!";
   5. hostile: a Notify call straight to the backend (not from the frontend's connection) is refused; a keycode out of
      range, a non-button, an unknown stream, a NaN/huge motion and a keysym not on the layout are refused, the portal lives;
@@ -32,8 +32,8 @@ OUT = ROOT / 'arch/x86_64/out'
 PORTAL = ROOT / 'arch/x86_64/portal'
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave3\ws_desk3_runs\remotedesktop')
-DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(r'D:\nexustest\wave3\ws_desk3_disk\desktop64.img')
+WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('remotedesktop')
+DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else Path(desk_vm.nexus_paths.desk_source())
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 checks = []
@@ -57,6 +57,7 @@ def after(vm, pattern, mark, seconds):
 SCRIPT = b'''#!/bin/sh
 sleep 25   # the session bus, PipeWire and the portal are started by Aurora
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+: > /home/nexus/rdtest.txt
 /usr/bin/portal-test remotedesktop
 echo "[64] RDTEST FILE $(cat /home/nexus/rdtest.txt)"
 echo "[64] RDTEST DONE"
@@ -85,10 +86,10 @@ try:
     dx = int(moved.group(1)) - int(win.group(1)) if moved and win else None; dy = int(moved.group(2)) - int(win.group(2)) if moved and win else None
     vm.shot('dragged')
     check('a press on the title bar + relative motion move the window by (+300,+150)', moved and dx is not None and abs(dx - 300) <= 2 and abs(dy - 150) <= 2, (moved and moved.group(0), dx, dy))
-    saved, mark4 = after(vm, r'AURORA TEXTEDIT SAVED path=/home/nexus/rdtest.txt [^\n]*bytes=(\d+)', mark3, 60)
+    saved, mark4 = after(vm, r'AURORA NOTES SAVED bytes=9 path=/home/nexus/rdtest.txt', mark3, 60)
     content = seen(vm, r'RDTEST FILE ([^\r\n]*)', mark4, 90)
     vm.shot('typed')
-    check('keycodes + keysyms (Shift added) type into TextEdit and Ctrl+S saves "remoteOK!"', saved and content and content.group(1).strip() == 'remoteOK!',
+    check('keycodes + keysyms (Shift added) type into Notes and Ctrl+S saves "remoteOK!"', saved and content and content.group(1).strip() == 'remoteOK!',
           (saved and saved.group(0), content and content.group(1)))
     log = vm.text()
     hostile = re.search(r'PT RD HOSTILE direct-to-backend (\S+)', log)
