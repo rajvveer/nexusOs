@@ -243,6 +243,14 @@ static void cpu(void) {
     }
     CHECK(share > 0.22 && share < 0.38);
     CHECK(field(CG "/c/cpu.stat", "nr_throttled") > 5 && field(CG "/c/cpu.stat", "throttled_usec") > 500000 && field(CG "/c/cpu.stat", "nr_periods") > 10);
+    /* cpu.max.burst keeps unused quota: a group that is always busy has none and gets its 30% as before */
+    CHECK(wr(CG "/c/cpu.max.burst", "40000") == -EINVAL && wr(CG "/c/cpu.max.burst", "30000") == 0 && wr(CG "/c/cpu.max", "20000 100000") == -EINVAL);
+    share = 1;
+    for (int attempt = 0; attempt < 3 && share > 0.42; attempt++) {
+        long long u0 = usage(CG "/c"); uint64_t t0 = now_ns(); sleep_ms(2000); share = (double)(usage(CG "/c") - u0) * 1000.0 / (double)(now_ns() - t0);
+        printf("[64] CGROUP cpu.max 30%% with cpu.max.burst 30%%: measured %.1f%%\n", share * 100);
+    }
+    CHECK(share < 0.42 && wr(CG "/c/cpu.max.burst", "0") == 0);
     CHECK(wr(CG "/c/cpu.max", "max") == 0 && rd(CG "/c/cpu.max", b, sizeof b) > 0 && !strcmp(b, "max 100000\n"));
     sleep_ms(500); long long u2 = usage(CG "/c"); sleep_ms(1000); long long u3 = usage(CG "/c");
     CHECK(u3 - u2 > 800000);   /* unthrottled: about a whole CPU */

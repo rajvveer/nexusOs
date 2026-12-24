@@ -1246,7 +1246,7 @@ int64_t task_clone(struct registers* r) {
     cgroup_fork_commit(child->cgroup, !thread);
     pid_publish(child->identity);
     child->next = tasks; tasks = child; population++;
-    sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
+    sched_lock(); rq_add(child); if (task_cpus(child)) kick(child); else smp_wake_idle(); sched_unlock();   /* (confined: on its own CPUs) */
     uint32_t pid = pid_number(child->identity, task_pid_namespace());
     if (traced_event) ptrace_clone_event(r, traced_event, child_tid);   /* app3b: PTRACE_EVENT_FORK/VFORK/CLONE */
     if (flags & 0x4000) {
@@ -2098,7 +2098,7 @@ int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     cgroup_fork_commit(child->cgroup, false);
     pid_publish(child->identity);
     child->next = tasks; tasks = child; population++;
-    sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
+    sched_lock(); rq_add(child); if (task_cpus(child)) kick(child); else smp_wake_idle(); sched_unlock();   /* (confined: on its own CPUs) */
     return (int)child->pid;
 failed:
     release_resources(child); page_free((uint64_t)child); return error;

@@ -72,7 +72,7 @@ struct cgroup {
     uint32_t weight; bool idle; uint64_t quota, period, burst;
     uint64_t vruntime, child_min;
     uint64_t period_start, nr_periods, nr_throttled, throttled_ns, throttle_since; bool throttled, period_active;
-    uint64_t period_used;                            /* of cpu.max: at quota + burst the group stops, and what it ran past that is paid back first */
+    int64_t runtime;                                 /* what is left of cpu.max: below 0 the group ran past it and pays that back first */
     /* memory (pages), hierarchical counters */
     uint64_t mem_usage, mem_peak, mem_kind[4], swap_usage, swap_peak;
     uint64_t mem_min, mem_low, mem_high, mem_max, swap_max, swap_high;
@@ -680,7 +680,7 @@ static int write_subtree(struct cgroup* cg, const char* text) {
     sched_lock();   /* the throttle and clock state is the scheduler's */
     uint64_t base = sched_group(cg)->child_min;
     for (struct cgroup* c = cg->children; c; c = c->sibling) {   /* children start with the controllers' defaults */
-        if (enable & (1u << CT_CPU)) { c->vruntime = c->child_min = base; c->period_start = native_clock_ns(); c->period_used = 0; c->throttled = false; }
+        if (enable & (1u << CT_CPU)) { c->vruntime = c->child_min = base; c->period_start = native_clock_ns(); c->runtime = c->quota == NOLIMIT ? 0 : (int64_t)c->quota; c->throttled = false; }
     }
     for (struct cgroup* c = cg->children; c; c = c->sibling) {
         if (enable & (1u << CT_CPU)) cpu_users++;
@@ -767,7 +767,7 @@ static int write_cpu_max(struct cgroup* cg, const char* text) {
     if (quota != NOLIMIT && (quota < 1000 || quota > (1ULL << 44) || quota * 1000 < cg->burst)) return -22;
     sched_lock();   /* cgroup_cpu_charge runs under it on every CPU: no throttle may land after the limit is lifted */
     cg->quota = quota == NOLIMIT ? NOLIMIT : quota * 1000; cg->period = period * 1000;
-    cg->period_start = native_clock_ns(); cg->period_used = 0;
+    cg->period_start = native_clock_ns(); cg->runtime = quota == NOLIMIT ? 0 : (int64_t)cg->quota;
     if (cg->throttled) { cg->throttled_ns += native_clock_ns() - cg->throttle_since; cg->throttled = false; task_kick_waiting(); }
     sched_unlock();
     return 0;
@@ -1068,14 +1068,13 @@ static uint64_t group_weight(const struct cgroup* cg) { return cg->idle ? 3 : (u
  * because the tick that should have stopped it came late, stays throttled until the new quotas have paid for that. */
 static void new_period(struct cgroup* cg, uint64_t now) {
     if (now < cg->period_start + cg->period) return;
-    uint64_t periods = (now - cg->period_start) / cg->period;
+    uint64_t periods = (now - cg->period_start) / cg->period; int64_t most = (int64_t)(cg->quota + cg->burst);
     cg->period_start += periods * cg->period;
     if (cg->period_active || cg->throttled) cg->nr_periods++;
     cg->period_active = false;
-    /* What a late tick let the group run past its quota is owed to the next periods (Linux: a negative runtime_remaining) */
-    cg->period_used = periods > cg->period_used / cg->quota ? 0 : cg->period_used - periods * cg->quota;
+    cg->runtime = cg->runtime >= most || periods > (uint64_t)(most - cg->runtime) / cg->quota ? most : cg->runtime + (int64_t)(periods * cg->quota);
     if (!cg->throttled) return;
-    if (cg->period_used < cg->quota + cg->burst) { cg->throttled = false; cg->throttled_ns += now - cg->throttle_since; } else cg->nr_throttled++;
+    if (cg->runtime > 0) { cg->throttled = false; cg->throttled_ns += now - cg->throttle_since; } else cg->nr_throttled++;
 }
 void cgroup_account(struct cgroup* cg, uint64_t ns) {
     for (struct cgroup* g = cg; g && g->parent; g = g->parent) {
@@ -1089,8 +1088,8 @@ uint64_t cgroup_cpu_charge(struct cgroup* cg, uint64_t ns) {
         if (g->quota == NOLIMIT || !controller_on(g, CT_CPU)) continue;
         if (!now) now = native_clock_ns();
         new_period(g, now);
-        if (ns) { g->period_active = true; g->period_used += ns; }
-        if (!g->throttled && g->period_used >= g->quota + g->burst) { g->throttled = true; g->nr_throttled++; g->throttle_since = now; }
+        if (ns) { g->period_active = true; g->runtime -= (int64_t)ns; }
+        if (!g->throttled && g->runtime <= 0) { g->throttled = true; g->nr_throttled++; g->throttle_since = now; }
         if (g->throttled && (!until || g->period_start + g->period < until)) until = g->period_start + g->period;
     }
     return until;

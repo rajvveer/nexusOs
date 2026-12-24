@@ -209,7 +209,9 @@ static void container_root(void) {
               mount("/lib64", "/tmp/c/lib64", NULL, MS_BIND | MS_REC, NULL) == 0, 16);
         CHILD(mount("/etc/fstab_none", "/tmp/c/etc", NULL, MS_BIND, NULL) == -1 && errno == ENOENT, 18);
         CHILD(chdir("/tmp/c") == 0, 19);
-        CHILD(pivot("/tmp/c", "/tmp") == -1 && errno == EINVAL, 20);                  /* put_old outside new_root */
+        CHILD(pivot("/tmp/c", "/tmp") == -1 && errno == EBUSY, 20);                   /* put_old on the root's own mount: asked first (Linux) */
+        CHILD(mkdir("/tmp/c2", 0755) == 0 && mount("tmpfs", "/tmp/c2", "tmpfs", 0, NULL) == 0 && pivot("/tmp/c", "/tmp/c2") == -1 && errno == EINVAL &&
+              umount("/tmp/c2") == 0 && rmdir("/tmp/c2") == 0, 20);                   /* put_old on another mount outside new_root */
         CHILD(pivot("/tmp/c/marker", "/tmp/c/marker") == -1 && errno == ENOTDIR, 21);
         CHILD(pivot("/tmp/c/etc", "/tmp/c/etc") == -1 && errno == EINVAL, 22);         /* not a mount point */
         CHILD(pivot(".", ".") == 0, 23);
