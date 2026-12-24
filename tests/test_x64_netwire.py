@@ -79,7 +79,7 @@ class Network:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
         self.sock.bind(('127.0.0.1', FIXTURE_PORT))
         self.cond = threading.Condition(); self.errors = []; self.stop = False
-        self.ip6log, self.icmp6log, self.udp6log, self.tcplog, self.frag6log = [], [], [], [], []
+        self.ip6log, self.icmp6log, self.udp6log, self.tcplog, self.frag6log, self.ip4log = [], [], [], [], [], []
         self.dhcplog, self.dhcp6log, self.dnslog, self.replies = [], [], [], {}
         self.frag6, self.frag4 = {}, {}
         self.neighbours = {R_LL: R_MAC, R2_LL: R2_MAC, R_GLOBAL: R_MAC, ONLINK_RPC: R_MAC}
@@ -125,6 +125,7 @@ class Network:
         if len(b) < 20: return
         ihl = (b[0] & 15) * 4; b = b[:struct.unpack('!H', b[2:4])[0]]
         ident, frag = struct.unpack('!HH', b[4:8]); proto, src, dst = b[9], b[12:16], b[16:20]; payload = b[ihl:]
+        self.log(self.ip4log, (time.monotonic(), dst, proto, ident, frag))
         if frag & 0x3FFF:
             parts = self.frag4.setdefault((src, dst, ident, proto), {}); parts[(frag & 0x1FFF) * 8] = (payload, bool(frag & 0x2000))
             whole = reassemble(parts)
@@ -533,12 +534,32 @@ def main():
         assert net.rpc(padded, wrap=frag4(in_order, 79)) == 'OK', 'IPv4 reassembly after pieces beyond the total'
         assert net.rpc(padded, wrap=fragments(in_order, 0x1005), source=hostile(9)) == 'OK', 'IPv6 reassembly after pieces beyond the total'
         assert 'KERNEL_FAULT' not in serial_text() and 'panic' not in serial_text().lower(), 'the kernel failed on pieces beyond the total'
+        # datagrams of 60 KB whose last fragment never comes, more of them than all incomplete ones together may keep
+        for i in range(6):
+            for at in range(0, 59200, 1480): net.send4(ip4(RPC4, net.guest4, 17, b'\xA5' * 1480, ident=0x6000 + i, frag=at // 8 | 0x2000))
+            for at in range(0, 59136, 1232): net.send6(ip6(hostile(16), GUEST_GLOBAL, 44, fragment_header(17, at, True, 0x6000 + i) + b'\xA5' * 1232))
+            time.sleep(0.05)
+        assert net.rpc(padded, wrap=frag4(in_order, 80)) == 'OK', 'IPv4 reassembly blocked by large incomplete datagrams'
+        assert net.rpc(padded, wrap=fragments(in_order, 0x1006), source=hostile(9)) == 'OK', 'IPv6 reassembly blocked by large incomplete datagrams'
         assert net.rpc('PING 2001:db8:1::1', retry=True) == 'RESULT 64 129'
         counters = snmp6(net)
         assert counters['Ip6ReasmOKs'] >= 3 and counters['Ip6ReasmFails'] >= 5 and counters['Ip6ReasmTimeout'] >= 1 and counters['Ip6InHdrErrors'] >= 8, counters
         note(f'hostile IPv6: 6 parameter problems with Linux codes/pointers, skippable option delivered, padding/chain/jumbo/truncated/'
              f'martian packets dropped, out-of-order/overlap/tiny/oversize fragments, reassembly timeout, 200-fragment flood; '
              f'IPv4 overlap, pieces beyond the total; Ip6ReasmOKs {counters["Ip6ReasmOKs"]} Fails {counters["Ip6ReasmFails"]} InHdrErrors {counters["Ip6InHdrErrors"]}')
+
+        # ---- IPv4 from this machine: identification, large datagrams over loopback, one socket connected by two processes ----
+        t = time.monotonic(); probe = a4('198.51.100.7')
+        for size in (100, 3000, 3000, 3000): assert net.rpc(f'UDP4 198.51.100.7 9 {size}').startswith('RESULT 0 '), 'UDP4'
+        sent = lambda: [e for e in net.since(net.ip4log, t) if e[1] == probe and e[2] == 17]
+        net.wait(lambda: len([e for e in sent() if e[4] & 0x3FFF]) >= 9, 5, 'three fragmented IPv4 datagrams')
+        ids = list(dict.fromkeys(e[3] for e in sent() if e[4] & 0x3FFF))
+        assert [e[3] for e in sent() if not e[4] & 0x3FFF] == [0] and len(ids) == 3 and ids != [ids[0], ids[0] + 1, ids[0] + 2], ('identification', sent())
+        assert net.rpc('LOOP4 9000') == 'RESULT 0 9000' and net.rpc('LOOP4 60000') == 'RESULT 0 60000', 'datagrams over 127.0.0.1'
+        race = net.rpc('CONNRACE 1000', timeout=30).split()
+        assert race[:3] == ['RESULT', '0', '0'] and int(race[3]) > 10, ('connect from two processes', race)
+        note(f'IPv4: identification 0 with DF and not a counter otherwise ({", ".join("%04x" % i for i in ids)}), 60 KB datagrams over loopback, '
+             f'large incomplete datagrams give way, two processes connecting one socket ({race[3]} refusals)')
 
         # ---- router advertisements: validation, a second prefix, default router lifetime 0 ----
         bad = lambda tag: ((a6(f'2001:db8:{tag}::'), 64, 0xC0, 600, 300),)
@@ -567,6 +588,34 @@ def main():
         assert net.rpc('ADDR 2001:db8:1::abce/64 eth0') == 'RESULT -17'
         assert net.rpc('DELADDR 2001:db8:1::abcd/64 eth0') == 'RESULT 0' and net.rpc('DELADDR 2001:db8:1::abce/64 eth0') == 'RESULT 0'
         note('DAD: defended address -> tentative+dadfailed, IFA_F_NODAD skips probing, duplicate add -> EEXIST')
+
+        # ---- how much the hosts of a link can make this one keep: routers, prefixes, neighbours, log lines ----
+        def routes6(): return [(l[0], int(l[1], 16)) for l in (x.split() for x in net.rpc('FILE /proc/net/ipv6_route', retry=True).splitlines()) if len(l) == 10 and l[9] == 'eth0']
+        def learned(): r = routes6(); return r.count(('0' * 32, 0)), len([d for d, n in r if d.startswith('20010db80f00') and n == 64])
+        assert net.rpc('ADDR 2001:db8:f01::5/64 eth0 0x02') == 'RESULT 0' and learned() == (1, 0), learned()
+        for valid in (600, 0): net.ra(prefixes=((a6('2001:db8:f01::'), 64, 0x80, valid, valid),))   # a prefix this machine has already: not theirs to remove
+        def routers(lifetime, valid):
+            for i in range(60):
+                net.ra(src=a6(f'fe80::6:{i + 1:x}'), lifetime=lifetime, prefixes=((a6(f'2001:db8:f00:{i + 1:x}::'), 64, 0x80, valid, valid),), mtu=0, dns=False, flags=0); time.sleep(0.01)
+        routers(1800, 0xFFFFFFFF); time.sleep(0.5); flooded = learned()
+        assert flooded == (16, 32), ('routers, prefixes', flooded)
+        assert net.rpc('TCP 2001:db8:5::80 80') == 'RESULT 0', 'the way out after 60 routers'
+        routers(0, 0); time.sleep(0.5)
+        assert learned() == (1, 0) and ('20010db80f010000' + '0' * 16, 64) in routes6(), (learned(), routes6())
+        assert net.rpc('DELADDR 2001:db8:f01::5/64 eth0') == 'RESULT 0' and net.rpc('TCP 2001:db8:5::80 80') == 'RESULT 0'
+        for i in range(700):   # solicitations from as many addresses
+            s = a6(f'fe80::7:{i + 1:x}'); body = bytes(4) + GUEST_LL + bytes([1, 1, 2, 0, 0, 7, i >> 8, i & 255])
+            net.send6(ip6(s, GUEST_LL, 58, icmp6(s, GUEST_LL, 135, 0, body), hlim=255))
+            if i % 50 == 49: time.sleep(0.02)
+        time.sleep(0.3); known = len(net.rpc('NEIGH', retry=True).strip().splitlines())
+        assert 200 <= known <= 512, ('neighbours', known)
+        assert net.rpc('TCP 2001:db8:5::80 80') == 'RESULT 0', 'the way out after 700 neighbours'
+        claims = lambda: serial_text().count('neighbour advertisement for our address'); before = claims()
+        for i in range(200): net.na(R2_LL, ALL_NODES, GUEST_GLOBAL, R2_MAC, 0x20000000)
+        time.sleep(1); lines = claims() - before
+        assert 1 <= lines <= 30 and canon('2001:db8:1::5054:ff:fe12:3456/64') in addrs(net), ('log lines', lines)
+        note(f'limits: 60 advertised routers and prefixes -> {flooded[0]} and {flooded[1]} kept, a local prefix route is not theirs to remove, '
+             f'700 solicitations -> {known} neighbours, 200 claims of our address -> {lines} log lines')
 
         # ---- carrier: QMP set_link off/on -> netlink events, DAD + RS again, DHCP INIT-REBOOT (NAKed) -> new lease ----
         net.rpc('EVENTS', retry=True)
