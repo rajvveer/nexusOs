@@ -813,6 +813,17 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   Testers: l2cap 51/62, smp 8/8, rfcomm 11/11. `tests/test_x64_bluetooth.py` (HCI layer); `tests/test_usbclass_sim.py`
   btusb (simulated dongle, fuzzed transfers). signalfd/timerfd come from kabi's tree [wave-2 merge: BlueZ now
   runs on the kernel's own signalfd/timerfd; `tests/bt_shim.c` was dropped after test_x64_bluez passed 6/6 without it].
+- **Bluetooth without a VM**: `python -I tests/test_bt_host.py` compiles the unchanged `bluetooth.c` and `bt_*.c` for the PC
+  (`tests/bt_host_test.c` is the kernel around them, 5 to 30 s, also in `tests/ci.py host`): the `hostile` cases of
+  `bluez_user.c`, two controllers in range of each other (pairing, stored keys, transfers), a device that lies, and lines
+  with damaged packets (`line FIRST COUNT` for more seeds). Objects end at an inaccessible page and are never placed at an
+  old address, so a wrong access names its line. Add a case for a hostile peer to `hostile()` in `bluez_user.c`: both use it.
+- **Bluetooth security rules** (security review 2026-12-24): a socket's BT_SECURITY level is compared with what the link has
+  (`bt_conn_secure`: encryption on, key size known and at least 7 bytes, worth of the key), also while it is connected; the
+  user is asked for every pairing without a comparison that he did not start; a key made without a comparison never replaces
+  a stored one by itself; what a peer can make the kernel keep has a limit (32 channels per link, 256 unread frames per
+  socket, one accepted RFCOMM session per link). After a wait (`bt_conn_security` false) ask again when the link is idle: the
+  attempt that ran may have been somebody else's.
 - **Bluetooth limits**: no SCO/eSCO or ISO (no Bluetooth audio: HFP/A2DP need SCO/ISO + PipeWire), no BNEP, no
   HIDP/uhid (Bluetooth keyboards/mice), no /dev/rfkill, no LE privacy (RPA generation/resolution), legacy advertising/
   scanning only, L2CAP ERTM/streaming answered with basic mode, no RFCOMM TTYs, BR/EDR SMP over CID 7 refused, no
