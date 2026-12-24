@@ -66,6 +66,7 @@ void native_network_poll(void) {
     if(frames||loop){tcp_batch_begin();if(frames)native_nic_poll();if(loop){ip_loopback_poll();netns_backlog_poll();}batch_end_all();}
     if(air){tcp_batch_begin();wifi_rx_flush();batch_end_all();} /* NIC frames, loopback (ip.c), veth and namespace loopback (netns.c) */
     if(now>=next_timers){
+        now=native_clock_ns();   /* the frames above left later stamps: `now - stamp` in the timers must not wrap */
         next_timers=now+TIMER_PERIOD_NS;
         netns_foreach(n){net_enter(n);tcp_timer();tcp_collect();if(n==&init_net&&ready)native_dhcp_poll();netdev_poll(now);igmp_poll(now);if(n==&init_net)ip4_hold_poll(now);}
     }

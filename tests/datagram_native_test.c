@@ -28,6 +28,9 @@ void net_leave(struct net* previous) { net_cur = previous; }
 void net_retain(struct net* net) { (void)net; }
 void net_release(struct net* net) { (void)net; }
 struct user_namespace* net_owner(struct net* net) { (void)net; return NULL; }
+/* the loopback fast path (kernel/ip.c, netns.c, process.c): nothing here is sent to a local address */
+unsigned ip_loop_count, netns_backlog_count;
+bool task_loopback_deliver(void) { assert(0); return false; }
 bool native_random(void* data,uint64_t size) { assert(size==4);*(uint32_t*)data=++random_value;return true; }
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
 uint16_t ip_checksum(const void* data,uint16_t length) { (void)data;assert(length==20);return invalid_checksum?1:0; }

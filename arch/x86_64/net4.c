@@ -72,7 +72,9 @@ void ip4_hold_poll(uint64_t now) {
             memcpy(hold[i].frame, mac.addr, 6);
             net_send_packet(netdev_eth0->hw, hold[i].frame, (uint16_t)hold[i].length);
             hold_drop(i);
-        } else if (now - hold[i].since > HOLD_NS) { hold_drop(i); if (netdev_eth0) netdev_eth0->stats.tx_dropped++; }
+        } else if (now > hold[i].since && now - hold[i].since > HOLD_NS) {   /* (a timer of this pass may have added it) */
+            hold_drop(i); if (netdev_eth0) netdev_eth0->stats.tx_dropped++;
+        }
     }
 }
 /* Hand one complete IPv4 packet to its interface. */

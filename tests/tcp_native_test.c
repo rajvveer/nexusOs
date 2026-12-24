@@ -26,6 +26,10 @@ void vga_print(const char* text) { (void)text; }
 void vga_print_color(const char* text,uint8_t color) { (void)text;(void)color; }
 void net_poll(void) { tcp_timer(); }
 bool net_is_busy(void) { return false; }
+/* e1000.c: frames of a batch are handed to the card at the last release; every hold needs exactly one */
+static unsigned nic_held;
+void native_nic_tx_hold(void) { nic_held++; }
+void native_nic_tx_release(void) { assert(nic_held);nic_held--; }
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
 /* IPv6 address handles never occur in these IPv4 segments; the route MSS is Ethernet's. */
 uint16_t ip_route_mss(uint32_t local,uint32_t remote) { (void)local;assert(!tcp_handle6(remote));return 1460; }
@@ -361,6 +365,9 @@ int main(void) {
     scaling_reassembly_acks();small_window_updates_keepalive();
     listener_children();orphans_never_listen();full_ring_resume();closing_sends_queued();loopback_fairness();reuseport_and_tuples();
     assert(!allocations);
+    /* a batch over several network namespaces (network.c batch_end_all): one flush each, the card released once */
+    { static struct net other;assert(!nic_held);tcp_batch_begin();assert(nic_held==1);tcp_batch_flush();net_cur=&other;tcp_batch_flush();net_cur=&test_net;
+      assert(nic_held==1);native_nic_tx_release();assert(!nic_held); }
     puts("PASS native TCP: 64 live connections, per-open entropy, retained reset buffers, release/collection, OOM and reset sequence validation");
     puts("PASS native TCP: window scaling both ways, wrapped send/receive rings, out-of-order reassembly, batch/delayed ACKs, window updates, keepalive");
     puts("PASS native TCP: socket listener backlog/grow/fallback/reap/reset, orphans never listen, full-ring resume/retransmit/probe, CLOSING output, fair loopback, SO_REUSEPORT, address pairs");
