@@ -408,6 +408,7 @@ struct user_namespace* credentials_namespace(struct credentials* credentials);
 bool credentials_kernel_from_visible(uint32_t id, bool group, uint32_t* result);
 bool credentials_in_group(struct credentials* credentials, uint32_t gid, bool real);
 bool credentials_capable(struct credentials* credentials, struct user_namespace* space, unsigned capability);
+bool credentials_capable_wrt(uint32_t uid, uint32_t gid, unsigned capability);   /* over an inode with this owner, in the caller's user namespace */
 bool credentials_signal_allowed(struct credentials* target);
 bool credentials_inspect_allowed(struct credentials* target, bool dumpable);
 bool credentials_limits_allowed(struct credentials* target);
@@ -813,6 +814,7 @@ int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument);
 struct pipe_end* fd_anonymous_pipe(struct open_file* file);
 void pipe_owner(struct pipe_end* end, struct linux_stat* st);
 int pipe_chown(struct pipe_end* end, uint32_t uid, uint32_t gid);
+int pipe_chmod(struct pipe_end* end, uint32_t mode);
 uint64_t pipe_identity(struct pipe_end* end);
 unsigned pipe_available(struct pipe_end* end);
 uint32_t pipe_ready(struct pipe_end* end);
@@ -1061,6 +1063,7 @@ struct kslab_page;
 struct kslab { unsigned size, pages; uint64_t objects; struct kslab_page* partial; };   /* kslab.c: size-byte slots in pages */
 void* kslab_alloc(struct kslab* slab);          /* zeroed object, NULL without memory */
 void kslab_free(struct kslab* slab, void* object);
+uint64_t cgroup_hierarchy_pages(void);          /* cgroup.c: pages of the cgroups themselves (they outlive their creator) */
 void* kalloc(uint64_t bytes);                    /* zeroed; size classes up to 2016 bytes, else the arena */
 void kfree(void* object, uint64_t bytes);       /* the size given to kalloc */
 /* signal.c additions */
@@ -1102,6 +1105,7 @@ struct uts_ns* uts_ns_new(struct uts_ns* from, int* error);
 struct uts_ns* uts_ns_get(struct uts_ns* ns);
 void uts_ns_put(struct uts_ns* ns);
 const char* mount_virtual_path(const char* path, char* buffer);   /* mount.c: a path inside proc/sys/dev views -> the kernel path */
+int mount_root_name(char* path);   /* mount.c: a new name below a bind of a root directory -> its place on the root filesystem */
 bool mount_virtual_nodev(const char* path);                       /* mount.c: the view covering path is nodev */
 bool mount_path_nodev(const char* path);                          /* mount.c: the mount covering path is nodev */
 bool mount_path_readonly(const char* path);                       /* mount.c: a read-only mount (or bind) covers path */

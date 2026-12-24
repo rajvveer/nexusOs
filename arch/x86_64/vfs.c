@@ -539,6 +539,7 @@ static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t 
     if (!posix) return -1; /* vfat has no hard links */
     if (source.file.is_dir) return -1;
     fat32_file_t existing;
+    if ((error = mount_root_name(path))) return error;
     if (!ext4_lookup(path, &existing)) return -17;
     if ((error = disk_parent_access(path))) return error;
     if (source.file.detached) return kernel_link_tmpfile(&source.file, path);   /* kabi3: an O_TMPFILE inode (else ENOENT) */
@@ -557,6 +558,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     if (type == S_IFBLK && !strncmp(path, "/dev/", 5) && device_lookup(path) < 0) { int storage_mknod(const char* path, uint32_t rdev); return storage_mknod(path, (uint32_t)dev); }   /* /dev is devtmpfs */
     if (bound || proc_path(path) || device_lookup(path) >= 0) return -17;
     fat32_file_t file;
+    if ((error = mount_root_name(path))) return error;
     if (disk_lookup(path, &file)) return -17;
     if (!posix) {
         if (type == S_IFCHR || type == S_IFBLK || type == S_IFIFO) return -1;

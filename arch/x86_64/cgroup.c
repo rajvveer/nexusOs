@@ -264,6 +264,11 @@ static struct cgroup* child_named(struct cgroup* cg, const char* name, unsigned 
     for (struct cgroup* c = cg->children; c; c = c->sibling) if (strlen(c->name) == length && !strncmp(c->name, name, length)) return c;
     return NULL;
 }
+/* struct cgroup has its own slab: its pages belong to the hierarchy (kernel.c run_image counts them with the background
+ * pages), not to the process that made the group - a slice or a busy group outlives its creator. */
+_Static_assert(sizeof(struct cgroup) <= 2016, "struct cgroup must fit a kslab slot");
+static struct kslab cgroup_slab = {.size = (sizeof(struct cgroup) + 7) & ~7U};
+uint64_t cgroup_hierarchy_pages(void) { return cgroup_slab.pages; }
 static void get_cgroup(struct cgroup* cg) { cg->references++; }
 static void put_cgroup(struct cgroup* cg) {
     if (!cg->references) panic("cgroup reference underflow");
@@ -271,7 +276,7 @@ static void put_cgroup(struct cgroup* cg) {
     if (!cg->removed) panic("live cgroup lost its references");
     struct cgroup* parent = cg->parent;
     table[cg->id] = NULL; generations[cg->id] = cg->generation + 1;
-    kfree(cg, sizeof(*cg));
+    kslab_free(&cgroup_slab, cg);
     if (parent) put_cgroup(parent);
 }
 /* the scheduling group of a task's cgroup: nearest ancestor-or-self with the cpu controller (else the root) */
@@ -410,7 +415,8 @@ static unsigned path_of(struct cgroup* cg, struct cgroup* base, char* out, unsig
     if (!n) n = kfmt(out, capacity, 0, "/");
     return n;
 }
-bool cgroupfs_path(const char* path) { return !strncmp(path, "/sys/fs/cgroup", 14) && (!path[14] || path[14] == '/'); }
+/* below /sys/fs/cgroup, except the v1 devices hierarchy at /sys/fs/cgroup/devices (devices_cgroup.h, through sysfs.c) */
+bool cgroupfs_path(const char* path) { return !strncmp(path, "/sys/fs/cgroup", 14) && (!path[14] || path[14] == '/') && !CG_PATH(path); }
 int cgroupfs_resolve(const char* path, uint32_t* node, uint32_t* generation) {
     if (!cgroupfs_path(path)) return -2;
     const char* p = path + 14; struct cgroup* cg = &root_cgroup;
@@ -480,7 +486,10 @@ int cgroupfs_entry(uint32_t node, uint32_t generation, uint64_t position, struct
     uint64_t after = position >= 2 + FL_COUNT ? position - 2 - FL_COUNT : 0;   /* children by id */
     struct cgroup* best = NULL;
     for (struct cgroup* c = cg->children; c; c = c->sibling) if (c->id >= after && (!best || c->id < best->id)) best = c;
-    if (!best) return 0;
+    if (!best) {   /* last in the root: the v1 devices hierarchy's directory */
+        if (cg != &root_cgroup || after > CG_MAX) return 0;
+        strcpy(item->name, "devices"); item->type = 4; item->inode = CG_BASE; item->next = 2 + FL_COUNT + CG_MAX + 1; return 1;
+    }
     strcpy(item->name, best->name); item->type = 4; item->inode = 0x100000ULL + (best->id << 8);
     item->next = 2 + FL_COUNT + best->id + 1; return 1;
 }
@@ -945,7 +954,7 @@ int cgroupfs_mkdir(const char* path, uint32_t mode) {
     }
     if (parent->type == DOMAIN_INVALID) return -95;
     uint32_t id = allocate_id(); if (!id) return -28;
-    struct cgroup* cg = kalloc(sizeof(*cg)); if (!cg) return -12;
+    struct cgroup* cg = kslab_alloc(&cgroup_slab); if (!cg) return -12;
     memset(cg, 0, sizeof(*cg));
     cg->parent = parent; cg->id = id; cg->generation = generations[id]; cg->depth = parent->depth + 1;
     memcpy(cg->name, leaf, length); cg->name[length] = 0;

@@ -1240,16 +1240,21 @@ int task_unshare_call(uint64_t flags) {
     if (flags & (0x40000 | 0x08000000)) sysvipc_unshare_sem(p->pid);
     return 0;
 }
+static int signal_kernel(struct process* p, unsigned number);
 int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct address_space* space, const char* executable, uint64_t inode, bool deleted) {
     if (!current) return -38;
-    if (current->process->threads != 1) { int error = task_kill_other_threads(); if (error) return error; }   /* Linux de_thread */
-    struct descriptor_table* descriptors = fd_table_clone(current->descriptors, false); if (!descriptors) return -12;
+    bool alone = current->process->threads == 1;
+    if (!alone) { int error = task_kill_other_threads(); if (error) return error; }   /* Linux de_thread */
+    /* past the point of no return: with the other threads gone a failure is fatal (Linux force_fatal_sig) */
+    #define EXEC_FAIL(e) do { if (!alone) signal_kernel(current->process, 9); return (e); } while (0)
+    struct descriptor_table* descriptors = fd_table_clone(current->descriptors, false); if (!descriptors) EXEC_FAIL(-12);
     struct credentials* credentials = credentials_exec_traced(current->credentials, current->tracer ? current->tracer_credentials : NULL, space);
-    if (!credentials) { fd_table_release(descriptors); return -12; }
+    if (!credentials) { fd_table_release(descriptors); EXEC_FAIL(-12); }
     struct signal_state* signals = signals_exec(current->signals);
-    if (!signals) { credentials_destroy(credentials); fd_table_release(descriptors); return -12; }
+    if (!signals) { credentials_destroy(credentials); fd_table_release(descriptors); EXEC_FAIL(-12); }
     struct filesystem_state* filesystem = filesystem_clone(current->filesystem, false);
-    if (!filesystem) { signals_destroy(signals); credentials_destroy(credentials); fd_table_release(descriptors); return -12; }
+    if (!filesystem) { signals_destroy(signals); credentials_destroy(credentials); fd_table_release(descriptors); EXEC_FAIL(-12); }
+    #undef EXEC_FAIL
     clear_child_tid();
     iouring_task_exec(current->pid, current->process->pid);   /* io_uring_task_cancel (iouring.c) */
     kabi3_task_exit(current->pid, true); aio_exit(current->process->pid);   /* robust list, membarrier, AIO contexts */

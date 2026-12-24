@@ -236,6 +236,44 @@ static void cpu(void) {
 }
 
 /* 6. memory */
+/* CPU-pinned tasks never run outside their affinity mask while cgroup group scheduling (cpu controller) picks */
+static long stat_processor(pid_t pid) {   /* /proc/PID/stat field 39 */
+    char path[64], b[1024]; snprintf(path, sizeof path, "/proc/%d/stat", (int)pid);
+    if (rd(path, b, sizeof b) <= 0) return -1;
+    char* q = strrchr(b, ')'); if (!q) return -1;
+    int n = 2; for (; *q; q++) if (*q == ' ' && ++n == 39) return strtol(q + 1, NULL, 10);
+    return -1;
+}
+static void affinity(void) {
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) { puts("[64] CGROUP affinity: one CPU, skipped"); fflush(stdout); return; }
+    REQUIRE(mkdir(CG "/aff", 0755) == 0);
+    CHECK(wr(CG "/aff/cpu.max", "80000 100000") == 0);
+    pid_t kids[2]; int go[2][2];
+    for (int i = 0; i < 2; i++) {
+        REQUIRE(pipe(go[i]) == 0);
+        pid_t pid = fork(); REQUIRE(pid >= 0);
+        if (!pid) {
+            close(go[i][1]); char ch; if (read(go[i][0], &ch, 1) != 1) _exit(3);
+            cpu_set_t set; CPU_ZERO(&set); CPU_SET(i, &set);
+            if (sched_setaffinity(0, sizeof(set), &set)) _exit(4);
+            unsigned bad = 0, samples = 0; uint64_t end = now_ns() + 1500000000ULL;
+            while (now_ns() < end) { for (volatile int k = 0; k < 20000; k++) {} samples++; if (sched_getcpu() != i) bad++; }
+            _exit(bad ? 5 : samples ? 0 : 6);
+        }
+        close(go[i][0]); kids[i] = pid;
+        REQUIRE(move_pid(CG "/aff", pid) == 0);
+    }
+    for (int i = 0; i < 2; i++) { REQUIRE(write(go[i][1], "g", 1) == 1); close(go[i][1]); }
+    sleep_ms(300);
+    unsigned seen = 0, outside = 0;
+    for (int round = 0; round < 10; round++, sleep_ms(100))
+        for (int i = 0; i < 2; i++) { long cpu = stat_processor(kids[i]); if (cpu >= 0) { seen++; if (cpu != i) outside++; } }
+    for (int i = 0; i < 2; i++) { int status = 0; REQUIRE(waitpid(kids[i], &status, 0) == kids[i]); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0); }
+    printf("[64] CGROUP affinity: %u /proc/PID/stat samples, %u outside the mask\n", seen, outside); fflush(stdout);
+    CHECK(seen >= 10 && outside == 0);
+    CHECK(rmdir(CG "/aff") == 0);
+    puts("[64] CGROUP PASS: CPU-pinned tasks stay on their CPUs under cgroup group scheduling (cpu.max)"); fflush(stdout);
+}
 static void memory(void) {
     REQUIRE(mkdir(CG "/m", 0755) == 0);
     CHECK(wr(CG "/m/memory.max", "-1") == -EINVAL && wr(CG "/m/memory.max", "1x") == -EINVAL);
@@ -612,6 +650,7 @@ int main(int argc, char** argv) {
     pids();
     freezer();
     cpu();
+    affinity();
     memory();
     io();
     namespaces_and_clone();

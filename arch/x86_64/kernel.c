@@ -1116,6 +1116,7 @@ struct open_file {
     struct open_file *view_next, *view_prev; /* descriptions sharing f->memory (disk caches) */
     struct open_file *sk_next, *sk_prev;     /* socket descriptions (garbage collector) */
     int32_t owner_pid; uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: F_SETOWN(_EX), F_SETSIG, F_SET_RW_HINT (kept) */
+    uint16_t socket_mode;   /* fchmod of a socket: 0100000 | mode, 0 as created (0777) */
     char path[FAT32_PATH_MAX];
 };
 static bool file_executing(const fat32_file_t* file);
@@ -2914,14 +2915,16 @@ static int file_open_tmpfile(const char* path, uint64_t flags, struct open_file*
     if (!dir.is_dir) return -20;
     if (!disk_posix() || dir.mount || mount_path(path)) return -95;
     if (strlen(path) + 24 >= FAT32_PATH_MAX) return -36;
-    char name[FAT32_PATH_MAX]; path_child(name, path, "#tmpfile");
+    char name[FAT32_PATH_MAX], directory[FAT32_PATH_MAX]; path_child(name, path, "#tmpfile");
     int error = writable_parent(name); if (error) return error;   /* write and search permission, read-only mounts */
+    if ((error = mount_root_name(name))) return error;   /* below a bind of a root directory: its source */
+    strcpy(directory, name); directory[strlen(name) - 9 > 1 ? strlen(name) - 9 : 1] = 0;
     if ((error = disk_inode_reserve(1))) return error;
     struct disk_orphan* owner = disk_orphan_prepare(); if (!owner) return -12;
     fat32_file_t entry;
     for (unsigned attempt = 0;; attempt++) {   /* (the scratch name only has to be free in the directory) */
-        char leaf[24] = "#"; uint_to_str(++tmpfile_sequence, leaf + 1); path_child(name, path, leaf);
-        error = disk_create_tmpfile(path, name, (uint32_t)mode, &entry);
+        char leaf[24] = "#"; uint_to_str(++tmpfile_sequence, leaf + 1); path_child(name, directory, leaf);
+        error = disk_create_tmpfile(directory, name, (uint32_t)mode, &entry);
         if (error != -17 || attempt == 8) break;
     }
     if (error) { disk_orphan_cancel(owner); return error; }
@@ -3392,13 +3395,21 @@ int fd_socket_chown(struct open_file* f, uint32_t user_uid, uint32_t user_gid) {
     uint32_t uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu;
     if (user_uid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_uid, false, &uid)) return -22;
     if (user_gid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_gid, true, &gid)) return -22;
-    bool may = credentials_capable(c, NULL, 0);   /* CAP_CHOWN */
+    bool may = credentials_capable_wrt(f->owner_uid, f->owner_gid, 0);   /* CAP_CHOWN over the socket */
     if (uid != 0xFFFFFFFFu && uid != f->owner_uid && !may) return -1;
     if (gid != 0xFFFFFFFFu && gid != f->owner_gid && !may &&
         (credentials_kernel_id(c, false, 3) != f->owner_uid || !credentials_in_group(c, gid, false))) return -1;
     if (uid != 0xFFFFFFFFu) f->owner_uid = uid;
     if (gid != 0xFFFFFFFFu) f->owner_gid = gid;
     return 0;
+}
+/* fchmod of a socket or an anonymous pipe (conmon sets its attach socket's mode): their own inode's, by the owner or
+ * CAP_FOWNER. 1: neither of them. */
+static int fd_own_chmod(struct open_file* f, uint64_t mode) {
+    if (f->kind == FD_PIPE) return pipe_chmod(f->pipe, (uint32_t)mode);
+    if (f->kind != FD_SOCKET && f->kind != FD_INET) return 1;
+    if (credentials_kernel_id(credentials_current(), false, 3) != f->owner_uid && !credentials_capable_wrt(f->owner_uid, f->owner_gid, 3)) return -1;
+    f->socket_mode = 0100000 | (mode & 07777); return 0;
 }
 int fd_description_stat(struct open_file* f, struct linux_stat* st) {
     if (f->kind == FD_MEMORY) { memory_file_stat(f->memory, st); return 0; }
@@ -3410,10 +3421,10 @@ int fd_description_stat(struct open_file* f, struct linux_stat* st) {
         st->uid = credentials_visible_id(f->owner_uid, false); st->gid = credentials_visible_id(f->owner_gid, true);
     }
     if (f->kind == FD_SOCKET || f->kind == FD_INET) {
-        st->mode = 0140777; st->ino = f->id; st->dev = 4; st->rdev = 0;
+        st->mode = 0140000 | (f->socket_mode ? f->socket_mode & 07777 : 0777); st->ino = f->id; st->dev = 4; st->rdev = 0;
     }
     if (f->kind == FD_PIPE) {
-        st->mode = 0010600; st->ino = pipe_identity(f->pipe); pipe_owner(f->pipe, st); st->dev = 5; st->rdev = 0;
+        st->ino = pipe_identity(f->pipe); pipe_owner(f->pipe, st); st->dev = 5; st->rdev = 0;
     }
     if (f->kind == FD_EPOLL || f->kind == FD_COUNTER) {
         st->mode = 0600; st->ino = f->id; st->dev = 6; st->rdev = 0;
@@ -3993,6 +4004,7 @@ struct registers* native_dispatch(struct registers* r) {
     case 91: {
         struct open_file* f = file_get(r->rdi);
         if (f && (f->flags & 0x200000)) { r->rax = (uint64_t)-9; break; }   /* kabi3: no fchmod through O_PATH (LTP open13) */
+        int own = f ? fd_own_chmod(f, r->rsi) : 1; if (own != 1) { r->rax = (uint64_t)(int64_t)own; break; }
         r->rax = !f ? -9 : f->kind == FD_MEMORY ? memory_file_chmod(f->memory, r->rsi) : disk_posix() || (f->kind == FD_FILE && f->file.mount) ? vfs_fchmod(f, r->rsi) : fsext_call(r); break;
     }
     case 77: { struct open_file* f = file_get(r->rdi); r->rax = f ? file_truncate(f, r->rsi) : -9; break; }
@@ -4517,7 +4529,7 @@ uint64_t storage_background_pages(void);   /* storage_alloc.c */
 void mount_reap(void); unsigned mount_count(void);   /* mount.c */
 uint64_t swap_kernel_pages(void);   /* swap.c: active areas' metadata (a session may swapoff/swapon fstab areas) */
 static int run_image(struct image_source* source, int argc, const char* const* argv) {
-    uint64_t network_pages = native_network_background_pages(), storage_pages = storage_background_pages() + swap_kernel_pages();
+    uint64_t network_pages = native_network_background_pages(), storage_pages = storage_background_pages() + swap_kernel_pages() + cgroup_hierarchy_pages();
     uint64_t checkpoint = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
 #ifdef NEXUS_DEBUG_KERNEL
     memdebug_mark();
@@ -4537,7 +4549,7 @@ static int run_image(struct image_source* source, int argc, const char* const* a
         }
     }
     mount_reap();   /* mounts of a mount namespace that died with the session's processes */
-    network_pages = native_network_background_pages(); storage_pages = storage_background_pages() + swap_kernel_pages();
+    network_pages = native_network_background_pages(); storage_pages = storage_background_pages() + swap_kernel_pages() + cgroup_hierarchy_pages();
     uint64_t after = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
     if (after != checkpoint) {
 #ifdef NEXUS_DEBUG_KERNEL

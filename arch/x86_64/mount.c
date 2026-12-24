@@ -571,6 +571,14 @@ bool mount_root_bind_source(const char* path, char* full) {
     if (!m || m->ops || !entry_path(m, path, inner) || strlen(inner) + 2 > FAT32_PATH_MAX) return false;
     strcpy(full, "/"); strcat(full, inner); return true;
 }
+/* vfs.c, kernel.c: a new name (link, mknod, O_TMPFILE) below a bind of a root directory is made at its source */
+int mount_root_name(char* path) {
+    struct mount* m = name_entry(path); char inner[FAT32_PATH_MAX];
+    if (!m || m->ops) return 0;
+    if (readonly(m)) return -30;
+    if (!entry_path(m, path, inner) || strlen(inner) + 2 > FAT32_PATH_MAX) return -36;
+    strcpy(path, "/"); strcat(path, inner); return 0;
+}
 static int name_access(const char* path, const fat32_file_t* victim, bool deleting) {
     struct mount* fs; bool read_only; fat32_file_t dir; char full[FAT32_PATH_MAX];
     int error = name_directory(path, &fs, &read_only, &dir, full); if (error) return error;
@@ -2001,10 +2009,15 @@ int mntns_setns(struct mnt_namespace* target) {
 }
 /* ---- the proc/sys/dev views: a path inside a virtual mount, as the kernel path it shows (proc.c, device.c, kernel.c
  * ask before their own tables) ---- */
+static bool kernel_place(const char* path) {   /* where the kernel's own files are without any view: a filesystem or file mounted there hides them ("" below) */
+    return !strncmp(path, "/proc", 5) || !strncmp(path, "/sys", 4) || !strncmp(path, "/dev", 4) || !strcmp(path, "/etc/resolv.conf");
+}
 const char* mount_virtual_path(const char* path, char* buffer) {
-    if (!mntns_now()->virtual_count || !path || path[0] != '/') return path;
+    if (!path || path[0] != '/') return path;
+    bool kernel = kernel_place(path);
+    if (!mounts || (!kernel && !mntns_now()->virtual_count)) return path;
     const char* rest = NULL; struct mount* m = mount_find(path, &rest);
-    if (!m || !m->virtual_mount) return path;
+    if (!m || !m->virtual_mount) return m && kernel && m->path_length > 1 ? "" : path;   /* (a mount on "/" stays unseen from below, as in Linux) */
     unsigned a = strlen(m->subdir), b = strlen(rest);
     if (a + 1 + b >= FAT32_PATH_MAX) return path;
     strcpy(buffer, m->subdir);

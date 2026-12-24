@@ -1598,6 +1598,19 @@ int main(int argc, char** argv) {
                     kill(-1, SIGTERM);
                     for (int i = 0; i < 30; i++) { while (waitpid(-1, NULL, WNOHANG) > 0) {} struct timespec ts = {0, 100000000}; nanosleep(&ts, NULL); }
                     kill(-1, SIGKILL); while (waitpid(-1, NULL, WNOHANG) > 0) {}
+                    /* Every empty cgroup goes before pid 1 exits (the slices of cgroup_setup, what a container engine left
+                     * behind). A group whose killed processes are still exiting frees up within moments: up to 2 s. */
+                    for (int i = 0; cg_units[0] && i < 20; i++) {
+                        DIR* d = opendir("/sys/fs/cgroup"); bool left = false; struct dirent* e; char names[64][256]; unsigned n = 0;
+                        while (d && n < 64 && (e = readdir(d))) if (e->d_type == DT_DIR && e->d_name[0] != '.' && strcmp(e->d_name, "devices")) copy_str(names[n++], sizeof(names[0]), e->d_name);
+                        if (d) closedir(d);
+                        for (unsigned g = 0; g < n; g++) {
+                            char p[PATH_MAX]; snprintf(p, sizeof(p), "/sys/fs/cgroup/%s", names[g]); cg_remove(p, 0); if (!access(p, F_OK)) left = true;
+                        }
+                        if (!left) break;
+                        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+                        struct timespec ts = {0, 100000000}; nanosleep(&ts, NULL);
+                    }
                 }
                 mlog(5, "service manager stopped"); journal_sync(true); return 0;
             }
