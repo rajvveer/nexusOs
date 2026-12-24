@@ -114,6 +114,8 @@ int      mnt_create_path(const char* path, bool is_dir, fat32_file_t* out);
 int      mnt_create_socket_path(const char* path, fat32_file_t* out);
 int      mnt_write_file(fat32_file_t* file, uint64_t offset, uint64_t length, const void* buffer);
 int      mnt_truncate_file(fat32_file_t* file, uint64_t size);
+int      mnt_fsync_file(fat32_file_t* file);
+int      mnt_open_file(const fat32_file_t* file, uint64_t flags);   /* open(2), exec: a FUSE daemon is asked, others need not be */
 int      mnt_remove_path(const char* path);
 int      mnt_rename_path(const char* from, const char* to, bool no_replace, fat32_file_t* moved, fat32_file_t* replaced);
 int      mnt_detach_path(const char* path, fat32_file_t* detached);

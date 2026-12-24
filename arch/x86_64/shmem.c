@@ -362,8 +362,8 @@ static uint64_t daemon_fill(struct memory_file* file, uint64_t index, uint64_t m
         for (struct daemon_read** link = &daemon_reads; *link; link = &(*link)->next) if (*link == r) { *link = r->next; break; }
         *again = r->stale; kfree(r, sizeof(*r));
         /* No answer because the task is being killed, or because nobody may wait here (fuse.c call), is not a read error. */
-        if (result < 0) { read_failed = !*again && !task_exiting() && !signals_fatal_pending() && !(task_in_user_access() && task_starved()); }
-        else got = (uint64_t)result;
+        read_failed = result < 0 && !*again && !task_exiting() && !signals_fatal_pending() && !(task_in_user_access() && task_starved());
+        if (result >= 0) got = (uint64_t)result;
         if (result < 0 || *again) { if (run) arena_free((uint64_t)run, count * PAGE); else page_free(frame); return 0; }
     }
     if (!run) return cache_publish(file, index, frame);   /* past the daemon's end of file: zeros */
@@ -517,7 +517,8 @@ static int daemon_pass(struct memory_file* file, uint64_t begin, uint64_t end, u
     cache_trim(file); return 0;
 }
 static int daemon_sync(struct memory_file* file, uint64_t begin, uint64_t end, bool* complete) {
-    while (file->syncing) if (task_wait_channel_killable(&file->syncing)) { *complete = false; return -4; }
+    uint64_t patience = task_daemon_patience(), until = patience ? native_clock_ns() + patience : 0;
+    while (file->syncing) { int e = task_wait_channel_killable_until(&file->syncing, until); if (e) { *complete = false; return e; } }
     if (!file->metadata_dirty && !file->dirty_pages) { file->io_error = 0; mark_clean_file(file); return 0; }
     kstat.syncs++; kstat.sync_pages += file->dirty_pages; file->syncing = true;
     uint8_t* run = file->dirty_pages > 1 ? (uint8_t*)arena_alloc(DAEMON_WRITE_PAGES * PAGE) : NULL;   /* none: page by page */
@@ -527,22 +528,25 @@ static int daemon_sync(struct memory_file* file, uint64_t begin, uint64_t end, b
     file->syncing = false; task_wake_channel(&file->syncing);
     if (!error) { *complete = !again; return 0; }
     *complete = false; if (task_exiting() || signals_fatal_pending()) return -4;   /* killed while it waited: the data stays dirty */
+    if (patience && mount_daemon_silent(file->disk.mount)) return -110;             /* no error either: written when the daemon answers again */
     file->io_error = error == -2 || error == -28 ? -28 : -5;
     vga_print("[64] FILE_WRITEBACK failed; dirty data retained: "); vga_print(file->disk.name); vga_print("\n");
     return file->io_error;
 }
 /* The dirty files of one FUSE mount, or of all of them (0). The list is gone through from its start after every file, as
- * it may have changed; `pass` tells which ones this call, or one that began later, has done. */
+ * it may have changed; `pass` tells which ones this call, or one that began later, has done. For all of them a daemon that
+ * does not answer is given up after a while: one of them must not keep the data of the others back. */
 int memory_file_sync_daemons(unsigned mount, uint64_t min_age_ns, bool retry) {
     static uint64_t passes; uint64_t pass = ++passes, now = native_clock_ns(); int result = 0;
-    for (;;) {
+    uint64_t patience = task_set_daemon_patience(mount ? task_daemon_patience() : DAEMON_PATIENCE);
+    while (result != -4) {
         struct memory_file* f = disk_files;
         while (f && (!f->daemon || f->pass >= pass || !(f->metadata_dirty || f->dirty_pages) || f->disk.detached || (mount && f->disk.mount != mount) ||
-                     (!retry && (f->io_error || now - f->dirty_since < min_age_ns)))) f = f->next;
-        if (!f) return result;
-        f->pass = pass; int error = memory_file_sync(f, 0, ~0ULL); if (error == -4) return error;
-        if (error) result = error;
+                     (!retry && (f->io_error || now - f->dirty_since < min_age_ns)) || (!mount && mount_daemon_silent(f->disk.mount)))) f = f->next;
+        if (!f) break;
+        f->pass = pass; int error = memory_file_sync(f, 0, ~0ULL); if (error) result = error;
     }
+    task_set_daemon_patience(patience); return result;
 }
 static int sync_file(struct memory_file* file, uint64_t begin, uint64_t end, uint64_t budget, uint64_t* spent_out, bool* complete) {
     *complete = true; if (spent_out) *spent_out = 0;
@@ -651,6 +655,10 @@ int64_t memory_file_io(struct memory_file* file, uint64_t address, uint64_t coun
         for (unsigned attempt = 0; !frame && (write || file->disk_backed) && !memory_file_read_failed() && !task_exiting() && !signals_fatal_pending() && attempt < 64; attempt++) {
             if (!reclaim_direct(1) && reclaim_oom_hopeless()) break;
             frame = memory_file_page(file, at / PAGE, true);
+        }
+        if (!write && file->daemon && offset + count > file->size) {   /* cut while the daemon was asked */
+            if (at >= file->size) return (int64_t)done;
+            count = file->size - offset; if (part > count - done) part = count - done;
         }
         if ((write || file->disk_backed) && !frame) return done ? (int64_t)done : file->disk_backed ? -5 : -12;
         if (frame) page_retain(frame);   /* the copy may fault on the user buffer: reclaim must not take the page */
