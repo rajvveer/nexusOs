@@ -3,6 +3,8 @@
     python -I tests/test_x64_soak.py WORK [--hours 8] [--cycle 15] [--smp 4] [--memory 2048] [--kernel release|debug]
            [--disk DESKTOP.img] [--suspend-every 30] [--net-every 20] [--qmp-port 4860] [--accel whpx|tcg]
            [--program soak|stressng] [--stress-seconds 20]
+    python -I tests/test_x64_soak.py WORK --judge     # no VM: the verdict on a run that was cut short (the PC went down, the
+                                                      # script was stopped), from WORK/serial.log and WORK/progress.json
 --program stressng runs tests/soak/stressng.sh instead: Debian's stress-ng 0.19.02 (+ the libraries the desktop disk lacks,
 pinned in arch/x86_64/fuzz-lock.json, cache nexus_paths fuzz) through every stressor of 13 classes (--seq 4 --verify), the
 same pass rules (no suspend / network cycles unless asked).
@@ -18,8 +20,10 @@ Aurora's sleep key (QMP, S3) and wakes it with system_wakeup, and takes the e100
 PASS: no KERNEL_FAULT in kernel mode, no "!KR:", no kguard oops, no panic ("[64] FAIL"), no WATCHDOG report, no crash of a
 system process (Aurora/init, nexusd, notify/logind/portal daemons), no heartbeat gap over 5 minutes outside a sleep,
 every copy verified, every sleep woke ("PM: woke from S3"), and no growth of kernel memory: Slab + PageTables +
-KernelStack of the last quiet sample within max(16 MiB, 10 %) of the first quiet sample after hour 1. Application crashes
-(Chrome renderers, Firefox, Wine) are counted and listed, not failed. WORK/soak.json has every number."""
+KernelStack of the last quiet sample within max(16 MiB, 10 %) of the first quiet sample after hour 1 (the growth per cycle is
+printed too: a slow leak stays under that limit for hours). With --kernel debug every KDEBUG BUG and KMEMLEAK report counts.
+Application crashes (Chrome renderers, Firefox, Wine) are counted and listed, not failed. WORK/soak.json has every number.
+A short form of about 5 minutes, one cycle: --hours 0.05 --cycle 1 --suspend-every 1.5 --net-every 1."""
 from pathlib import Path
 import argparse, json, re, socket, subprocess, sys, time
 
@@ -39,6 +43,7 @@ ap.add_argument('--suspend-every', type=float, default=30); ap.add_argument('--n
 ap.add_argument('--qmp-port', type=int, default=4860); ap.add_argument('--accel', default='whpx', choices=('whpx', 'tcg'))
 ap.add_argument('--program', default='soak', choices=('soak', 'stressng')); ap.add_argument('--stress-seconds', type=int, default=20)
 ap.add_argument('--stage-only', action='store_true', help='make the overlay and stop (no VM)')
+ap.add_argument('--judge', action='store_true', help='only the verdict on a run that was cut short (no VM)')
 ap.add_argument('--marker', type=Path, default=None, help='one-line file (start, expected end, QEMU PID) while the VM runs; '
                 'other measurements on the host check for it')
 args = ap.parse_args()
@@ -106,8 +111,60 @@ def stage():
     return overlay
 
 
+def verdict(log, elapsed, stats, cut_short=False):
+    lines = log.splitlines(); problems = []
+    for i, line in enumerate(lines):
+        if '[64] KERNEL_FAULT' in line or '!KR:' in line or 'kguard: killed' in line or '[64] FAIL:' in line or re.search(r'WATCHDOG: (BUG|INFO)|KDEBUG BUG|KMEMLEAK unreferenced', line):
+            problems.append(line.strip()[:240])
+    system_crashes, app_crashes = [], []
+    for i, line in enumerate(lines):
+        if '[64] USER_FAULT' not in line: continue
+        image = next((l.split()[2] for l in lines[i + 1:i + 4] if '[64] FAULT_IMAGE ' in l), '?')
+        (system_crashes if image in SYSTEM else app_crashes).append(image)
+    steps_failed = [l.strip() for l in lines if l.startswith('SOAK STEP') and ' FAIL' in l]
+    copy_failed = [l for l in steps_failed if 'STEP copy' in l]
+    quiet = []
+    for l in lines:
+        m = re.match(r'SOAK MEM quiet t=(\d+)(.*)', l)
+        if m: quiet.append((int(m.group(1)), {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', m.group(2))}))
+    def kernel_kb(sample): return sample.get('Slab', 0) + sample.get('PageTables', 0) + sample.get('KernelStack', 0)
+    after_hour = [q_ for q_ in quiet if q_[0] >= 3600]
+    growth = per_cycle = None
+    if len(after_hour) >= 2:
+        first, last = kernel_kb(after_hour[0][1]), kernel_kb(after_hour[-1][1]); growth = last - first; per_cycle = round(growth / (len(after_hour) - 1), 1)
+        if growth > max(16384, first // 10): problems.append(f'kernel memory grew {growth} KiB ({first} -> {last} KiB Slab+PageTables+KernelStack)')
+    if system_crashes: problems.append('system process crashed: ' + ', '.join(system_crashes))
+    if copy_failed: problems.append('copy verification failed: ' + '; '.join(copy_failed))
+    if stats['max_gap_s'] > 300: problems.append(f'heartbeat gap {stats["max_gap_s"]} s')
+    if stats['sleeps'] != stats['woke']: problems.append(f'{stats["sleeps"] - stats["woke"]} sleeps did not wake')
+    if stats['sleep_failed']: problems.append(f'{stats["sleep_failed"]} sleep requests never suspended the machine')   # stab3 r2
+    cycles = max([int(x) for x in re.findall(r'SOAK CYCLE (\d+)', log)] + [0])
+    if not cycles: problems.append('no soak cycle ran')   # stab3 r2: a session program that ends at once is not a pass
+    if not cut_short and elapsed < args.hours * 3600 * 0.95 and 'SOAK DONE' not in log: problems.append(f'stopped early after {elapsed / 3600:.2f} h')
+    result = {'hours': round(elapsed / 3600, 2), 'cycles': cycles, 'smp': args.smp, 'kernel': args.kernel, **stats,
+              'kernel_memory_kb_first_last_growth': [kernel_kb(after_hour[0][1]) if after_hour else None, kernel_kb(after_hour[-1][1]) if after_hour else None, growth],
+              'kernel_memory_kb_per_cycle': per_cycle,
+              'quiet_samples': quiet, 'app_crashes': app_crashes, 'steps_failed': steps_failed, 'problems': problems}
+    (WORK / 'soak.json').write_text(json.dumps(result, indent=1))
+    print(json.dumps({k: v for k, v in result.items() if k not in ('quiet_samples', 'events')}, indent=1))
+    print(('PASS' if not problems else 'FAIL') + f' soak {elapsed / 3600:.2f} h, {cycles} cycles, {stats["sleeps"]} sleeps, {stats["net_cycles"]} network cycles'
+          + ('' if per_cycle is None else f', kernel memory {per_cycle:+g} KiB per cycle') + (' (the run was cut short)' if cut_short else ''))
+    return 0 if not problems else 1
+
+
+def judge():
+    """A run that did not end by itself, or one still running: the serial log so far, the host's events up to the last one."""
+    log = (WORK / 'serial.log').read_bytes().decode('latin1'); beats = [int(t) for t in re.findall(r'SOAK ALIVE t=(\d+)', log)]
+    if not beats: raise SystemExit('no heartbeat in ' + str(WORK / 'serial.log'))
+    stats = {'sleeps': 0, 'woke': 0, 'sleep_failed': 0, 'net_cycles': 0, 'max_gap_s': 0, 'events': []}
+    if (WORK / 'progress.json').exists(): stats.update(json.loads((WORK / 'progress.json').read_text()))
+    stats['max_gap_s'] = max([stats['max_gap_s']] + [b - a for a, b in zip(beats, beats[1:])])   # by the guest's clock
+    return verdict(log, beats[-1], stats, cut_short='SOAK DONE' not in log)
+
+
 def main():
-    overlay = stage(); serial = WORK / 'serial.log'; serial.unlink(missing_ok=True)
+    if args.judge: return judge()
+    overlay = stage(); serial = WORK / 'serial.log'; serial.unlink(missing_ok=True); (WORK / 'progress.json').unlink(missing_ok=True)
     if args.stage_only: print('staged', overlay, overlay.stat().st_size); return 0
     accel = ['-accel', 'whpx,kernel-irqchip=off', '-cpu', CPU] if args.accel == 'whpx' else ['-accel', 'tcg', '-cpu', 'max']
     command = [QEMU, *accel, '-smp', str(args.smp), '-m', args.memory, '-machine', 'q35', '-global', 'ICH9-LPC.disable_s3=0',
@@ -135,7 +192,9 @@ def main():
     next_net = start + args.net_every * 60 if args.net_every else None
     last_beat = time.time(); asleep_since = None
     def text(): return serial.read_bytes().decode('latin1') if serial.exists() else ''
-    def note(event): stats['events'].append([round(time.time() - start), event]); print(f'[{(time.time() - start) / 60:7.1f} min] {event}', flush=True)
+    def note(event):
+        stats['events'].append([round(time.time() - start), event]); print(f'[{(time.time() - start) / 60:7.1f} min] {event}', flush=True)
+        (WORK / 'progress.json').write_text(json.dumps(stats))   # for --judge
     seen_beats = 0
     while time.time() < deadline and proc.poll() is None:
         time.sleep(15)
@@ -171,46 +230,9 @@ def main():
     except Exception: pass
     try: proc.wait(timeout=60)
     except subprocess.TimeoutExpired: proc.kill()
-    log = text(); elapsed = time.time() - start
-    # ---- verdict ----
-    lines = log.splitlines(); problems = []
-    for i, line in enumerate(lines):
-        if '[64] KERNEL_FAULT' in line or '!KR:' in line or 'kguard: killed' in line or '[64] FAIL:' in line or re.search(r'WATCHDOG: (BUG|INFO)', line):
-            problems.append(line.strip()[:240])
-    system_crashes, app_crashes = [], []
-    for i, line in enumerate(lines):
-        if '[64] USER_FAULT' not in line: continue
-        image = next((l.split()[2] for l in lines[i + 1:i + 4] if '[64] FAULT_IMAGE ' in l), '?')
-        (system_crashes if image in SYSTEM else app_crashes).append(image)
-    steps_failed = [l.strip() for l in lines if l.startswith('SOAK STEP') and ' FAIL' in l]
-    copy_failed = [l for l in steps_failed if 'STEP copy' in l]
-    quiet = []
-    for l in lines:
-        m = re.match(r'SOAK MEM quiet t=(\d+)(.*)', l)
-        if m: quiet.append((int(m.group(1)), {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', m.group(2))}))
-    def kernel_kb(sample): return sample.get('Slab', 0) + sample.get('PageTables', 0) + sample.get('KernelStack', 0)
-    after_hour = [q_ for q_ in quiet if q_[0] >= 3600]
-    growth = None
-    if len(after_hour) >= 2:
-        first, last = kernel_kb(after_hour[0][1]), kernel_kb(after_hour[-1][1]); growth = last - first
-        if growth > max(16384, first // 10): problems.append(f'kernel memory grew {growth} KiB ({first} -> {last} KiB Slab+PageTables+KernelStack)')
-    if system_crashes: problems.append('system process crashed: ' + ', '.join(system_crashes))
-    if copy_failed: problems.append('copy verification failed: ' + '; '.join(copy_failed))
-    if stats['max_gap_s'] > 300: problems.append(f'heartbeat gap {stats["max_gap_s"]} s')
-    if stats['sleeps'] != stats['woke']: problems.append(f'{stats["sleeps"] - stats["woke"]} sleeps did not wake')
-    if stats['sleep_failed']: problems.append(f'{stats["sleep_failed"]} sleep requests never suspended the machine')   # stab3 r2
-    cycles = max([int(x) for x in re.findall(r'SOAK CYCLE (\d+)', log)] + [0])
-    if not cycles: problems.append('no soak cycle ran')   # stab3 r2: a session program that ends at once is not a pass
-    if elapsed < args.hours * 3600 * 0.95 and 'SOAK DONE' not in log: problems.append(f'stopped early after {elapsed / 3600:.2f} h')
-    result = {'hours': round(elapsed / 3600, 2), 'cycles': cycles, 'smp': args.smp, 'kernel': args.kernel, **stats,
-              'kernel_memory_kb_first_last_growth': [kernel_kb(after_hour[0][1]) if after_hour else None, kernel_kb(after_hour[-1][1]) if after_hour else None, growth],
-              'quiet_samples': quiet, 'app_crashes': app_crashes, 'steps_failed': steps_failed, 'problems': problems}
-    (WORK / 'soak.json').write_text(json.dumps(result, indent=1))
-    print(json.dumps({k: v for k, v in result.items() if k not in ('quiet_samples', 'events')}, indent=1))
-    print(('PASS' if not problems else 'FAIL') + f' soak {elapsed / 3600:.2f} h, {cycles} cycles, {stats["sleeps"]} sleeps, {stats["net_cycles"]} network cycles')
-    overlay = WORK / 'overlay.qcow2'
-    if not problems: overlay.unlink(missing_ok=True)
-    return 0 if not problems else 1
+    code = verdict(text(), time.time() - start, stats)
+    if not code: (WORK / 'overlay.qcow2').unlink(missing_ok=True)
+    return code
 
 
 sys.exit(main())

@@ -6429,7 +6429,7 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
   `WORK/matrix.md`, screenshots `WORK/<batch>/shots`.
 - Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has;
   artifacts are checked by size and SHA-256; a rerun names every version that differs from the lock.
-- Matrix (Debian 13 packages, 2026-11-15; quick set again where noted in the results below):
+- Matrix (Debian 13 packages, 2026-11-15):
   - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
     SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over
     HTTPS, gdb, strace, valgrind, VS Code.
@@ -6440,3 +6440,22 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
   - FAIL by the test itself, corrected but not run again: File Roller (extract folder), KeePassXC (needed qtwayland5).
   - Not run: Flathub programs, AppImages, Steam's Linux client (its launcher is a 32-bit program; the kernel runs no 32-bit
     Linux programs).
+
+**Update slots after a power cut** (`uefi/abslot.c`). The kernel's `sync` ends when the ext4 journal has the transaction; the
+blocks go to their places later. So a power cut can leave `/boot/nexus` (a new slot, bootctl) in the log only, and the UEFI
+loader runs before anything has replayed it: it saw the old state, or a mixture, and could start the factory slot or a slot with
+files missing. The loader now scans the log when the volume needs recovery (`ab_journal`: descriptor, commit and revoke blocks,
+every tag format, wrap-around, only complete transactions) and reads the newest logged copy of a block (`ab_disk`). It does not
+replay anything itself; the kernel's mount still does. Serial line: `[uefi] A/B ext4 journal: N blocks of M transactions are not
+in place yet, read from the log`.
+- `python -I tests/test_uefi_abslot.py --disks 150 --damaged 150 [--seed N]` (no VM, also in `tests/ci.py host --only
+  update-slots`): compiles the loader's reader for the host, composes disks as a cut leaves them and compares every file it
+  reads with the replayed volume; damaged logs must end in an error, not in a crash or a loop.
+- `python -I tests/test_x64_update_powercut.py WORK --base INSTALLED.qcow2 --cuts 8`: kills QEMU at random moments of
+  `nexus-update apply` and of the first boot of the new slot. After each cut: the volume is consistent, the default and the
+  trial slot are complete, the loader starts the version before or the new one (the new one once apply has reported success).
+- Other power cut tests: `test_x64_ext4_crash.py` (journal, fsync promises; a fresh image every 20 kills, because the records fill
+  it), `test_x64_fatcheck.py --cases powerloss` (FAT32), `test_x64_integrity.py --cases powerloss` (dm-integrity).
+- Long desktop runs: `test_x64_soak.py WORK --hours 10 --disk DESKTOP.img`; the short form is `--hours 0.05 --cycle 1
+  --suspend-every 1.5 --net-every 1` (one cycle, about 5 minutes). `--judge` gives the verdict on a run that was cut short or is
+  still running; the last line names the growth of kernel memory per cycle.
