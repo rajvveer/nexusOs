@@ -13,8 +13,8 @@
     "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>",
     "Debian Stable Release Key (13/trixie) <debian-release@lists.debian.org>"
    ],
-   "inrelease_snapshot": "https://snapshot.debian.org/archive/debian/20260912T195541Z/dists/trixie/InRelease",
-   "packages_snapshot": "https://snapshot.debian.org/archive/debian/20260912T195541Z/dists/trixie/main/binary-amd64/Packages.xz"
+   "inrelease_snapshot": "https://snapshot.debian.org/archive/debian/20260912T095541Z/dists/trixie/InRelease",
+   "packages_snapshot": "https://snapshot.debian.org/archive/debian/20260912T095541Z/dists/trixie/main/binary-amd64/Packages.xz"
   },
   "trixie-updates": {
    "inrelease_sha256": "4933c2b3e21ffbf47feec884081709c0c6fe0677a32b3e9fe1bbde58ecbf5b17",
@@ -26,8 +26,8 @@
     "Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
     "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>"
    ],
-   "inrelease_snapshot": "https://snapshot.debian.org/archive/debian/20261019T021608Z/dists/trixie-updates/InRelease",
-   "packages_snapshot": "https://snapshot.debian.org/archive/debian/20261019T021608Z/dists/trixie-updates/main/binary-amd64/Packages.xz"
+   "inrelease_snapshot": "https://snapshot.debian.org/archive/debian/20261018T161608Z/dists/trixie-updates/InRelease",
+   "packages_snapshot": "https://snapshot.debian.org/archive/debian/20261018T161608Z/dists/trixie-updates/main/binary-amd64/Packages.xz"
   },
   "trixie-security": {
    "inrelease_sha256": "5510808993fdc57e97aca13dda7573e45cf39c201870faca02ed323874801713",
@@ -39,8 +39,8 @@
     "Debian Security Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
     "Debian Security Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>"
    ],
-   "inrelease_snapshot": "https://snapshot.debian.org/archive/debian-security/20261019T003126Z/dists/trixie-security/InRelease",
-   "packages_snapshot": "https://snapshot.debian.org/archive/debian-security/20261019T003126Z/dists/trixie-security/main/binary-amd64/Packages.xz"
+   "inrelease_snapshot": "https://snapshot.debian.org/archive/debian-security/20261018T143126Z/dists/trixie-security/InRelease",
+   "packages_snapshot": "https://snapshot.debian.org/archive/debian-security/20261018T143126Z/dists/trixie-security/main/binary-amd64/Packages.xz"
   }
  },
  "keyring": {
