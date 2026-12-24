@@ -1281,7 +1281,7 @@ static struct mount* bind_entry(const char* source, struct mount* from, uint64_t
                 m->flags = from->flags & COPIED_FLAGS;
             }
             strcpy(m->subdir, inner); m->lock_flags = from->lock_flags;
-            strncpy(m->source, host ? source : from->source, sizeof(m->source) - 1);
+            if (!host) strcpy(m->source, from->source); else if (view) strcpy(m->source, m->type); else root_source(m->source);   /* the filesystem's own name (Linux) */
             if (!view || !host) { m->group = peers(from) ? from->group : 0; m->master = from->master; }
         }
     }
@@ -1356,15 +1356,19 @@ static int remount(const char* target, uint64_t flags, char* data) {
     m->flags = (m->flags & ~keep) | (flags & keep);
     return 0;
 }
+/* What /proc/PID/fd and the like show comes and goes: no place for a mount (Linux d80b065bb172). */
+bool mount_passing_place(const char* path) {
+    char view[FAT32_PATH_MAX]; const char* p = mount_virtual_path(path, view);
+    if (!strncmp(p, "/proc/", 6) && ((p[6] >= '1' && p[6] <= '9') || !strncmp(p + 6, "self/", 5) || !strncmp(p + 6, "thread-self/", 12)))
+        for (p += 7; *p; p++) if (!strncmp(p, "/fd/", 4) || !strncmp(p, "/fdinfo/", 8) || !strncmp(p, "/map_files/", 11)) return true;
+    return false;
+}
 static int resolve_target(uint64_t address, char* path, bool follow) {
     int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound = NULL;
     if ((error = kernel_path_at((uint64_t)-100, path, follow, &bound))) return error;
-    char view[FAT32_PATH_MAX]; const char* p = mount_virtual_path(path, view);   /* what /proc/PID/fd and the like show comes and goes: no place for a mount (Linux d80b065bb172) */
-    if (!strncmp(p, "/proc/", 6) && ((p[6] >= '1' && p[6] <= '9') || !strncmp(p + 6, "self/", 5) || !strncmp(p + 6, "thread-self/", 12)))
-        for (p += 7; *p; p++) if (!strncmp(p, "/fd/", 4) || !strncmp(p, "/fdinfo/", 8) || !strncmp(p, "/map_files/", 11)) return -2;
-    return 0;
+    return mount_passing_place(path) ? -2 : 0;
 }
 static int do_umount(const char* path, unsigned flags) {
     if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW)) return -22;

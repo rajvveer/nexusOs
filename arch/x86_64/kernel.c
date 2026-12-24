@@ -2950,7 +2950,7 @@ static int executable_file(fat32_file_t* file) {
     if (!cache) return 0;
     if (memory_file_writable_maps(cache)) return -26;
     memory_file_retain(cache); int error = memory_file_sync(cache, 0, ~0ULL);
-    if (!error && cache->disk.mount == file->mount) *file = cache->disk;   /* (an overlay file keeps its handle) */
+    if (!error) { if (cache->disk.mount == file->mount) *file = cache->disk; else { file->size = cache->disk.size; file->mtime = cache->disk.mtime; } }   /* (an overlay file keeps its handle) */
     memory_file_release(cache); return error;
 }
 /* kabi3: growing a file past RLIMIT_FSIZE: SIGXFSZ and EFBIG (Linux inode_newsize_ok; LTP truncate03) */
@@ -3052,7 +3052,7 @@ static int sync_inode(fat32_file_t* file) {
     struct memory_file* cache = memory_file_disk_find(file);
     if (cache) {
         memory_file_retain(cache); int error = memory_file_sync(cache, 0, ~0ULL);
-        if (!error && cache->disk.mount == file->mount) *file = cache->disk;   /* (an overlay file keeps its handle) */
+        if (!error) { if (cache->disk.mount == file->mount) *file = cache->disk; else { file->size = cache->disk.size; file->mtime = cache->disk.mtime; } }   /* (an overlay file keeps its handle) */
         memory_file_release(cache); if (error) return error;
     }
     file->native_ino = disk_inode_id(file); return 0;
@@ -4536,7 +4536,8 @@ struct registers* native_dispatch(struct registers* r) {
         if (!error && !path[0] && call == 267) {   /* kabi3: readlinkat(fd, "") reads the symbolic link fd itself names (O_PATH|O_NOFOLLOW) */
             struct open_file* f = file_get(r->rdi); char target[FAT32_PATH_MAX]; int length;
             if (!f && (int32_t)r->rdi != -100) { r->rax = (uint64_t)-9; break; }
-            if (f && f->kind == FD_PROC && (f->flags & 0x200000) && (!strcmp(f->path, "/proc/self") || !strcmp(f->path, "/proc/thread-self"))) strcpy(path, f->path);
+            bool proc_handle_link(struct proc_handle* handle);
+            if (f && f->kind == FD_PROC && (f->flags & 0x200000) && proc_handle_link(f->proc)) strcpy(path, f->path);
             else {
                 if (!f || f->kind != FD_FILE || f->file.native_kind != FAT32_NATIVE_SYMLINK) { r->rax = (uint64_t)-2; break; }
                 if (!capacity) { r->rax = (uint64_t)-22; break; }

@@ -287,6 +287,7 @@ static int64_t move_mount_call(uint64_t from_dir, uint64_t from_address, uint64_
     if (!may_mount()) return -1;
     if (flags & 0x300) return -22;   /* MOVE_MOUNT_SET_GROUP, MOVE_MOUNT_BENEATH: peer groups and stacking are not kept */
     char target[FAT32_PATH_MAX]; int error = path_of(to_dir, to_address, flags & 0x40, (flags & 0x10) != 0, target); if (error) return error;
+    bool mount_passing_place(const char* path); if (mount_passing_place(target)) return -2;
     char first = 1; if (accessible(from_address, 1, false)) first = (char)uget8(from_address);
     struct mount_object* o = (flags & 4) && !first ? object_at(from_dir) : NULL;
     if (o && o->kind == CONTEXT) return -22;

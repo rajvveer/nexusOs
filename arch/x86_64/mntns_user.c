@@ -8,6 +8,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -186,7 +187,7 @@ static void container_root(void) {
     if (!child) {
         CHILD(unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWCGROUP) == 0, 2);
         CHILD(mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0, 3);
-        CHILD(pivot(".", ".") == -1 && errno == EINVAL, 4);                          /* cwd "/" is the current root */
+        CHILD(pivot(".", ".") == -1 && errno == EBUSY, 4);                           /* cwd "/" is on the current root */
         mkdir("/tmp/c", 0755);
         CHILD(mount("tmpfs", "/tmp/c", "tmpfs", 0, "mode=0755") == 0, 5);
         CHILD(mount("/tmp/c", "/tmp/c", NULL, MS_BIND | MS_REC, NULL) == 0, 6);      /* the rootfs bound onto itself */
@@ -360,7 +361,13 @@ static void binds_and_hostile(void) {
     int file = open("/tmp/hf", O_RDONLY | O_CLOEXEC); char magic[64]; snprintf(magic, sizeof magic, "/proc/self/fd/%d", file); CHECK(file >= 0);
     int link = open(magic, O_PATH | O_NOFOLLOW | O_CLOEXEC); snprintf(magic, sizeof magic, "/proc/self/fd/%d", link); CHECK(link >= 0);
     CHECK(mount("/tmp/hf", magic, NULL, MS_BIND, NULL) == -1 && errno == ENOENT);   /* the link itself, not what it leads to */
-    close(link); close(file);
+    char leads[64]; memset(leads, 0, sizeof leads); struct stat at;
+    CHECK(readlinkat(link, "", leads, sizeof leads - 1) == 7 && !strcmp(leads, "/tmp/hf") && fstat(link, &at) == 0 && S_ISLNK(at.st_mode));
+    snprintf(magic, sizeof magic, "/proc/self/fd/%d", file);
+    int tree = (int)syscall(428, AT_FDCWD, "/tmp/hf", 1 | O_CLOEXEC);   /* open_tree(OPEN_TREE_CLONE), move_mount: with T_SYMLINKS onto the file, without onto the link */
+    CHECK(tree >= 0 && syscall(429, tree, "", AT_FDCWD, magic, 4) == -1 && errno == ENOENT);
+    CHECK(syscall(429, tree, "", AT_FDCWD, magic, 4 | 0x10) == 0 && umount("/tmp/hf") == 0);
+    close(tree); close(link); close(file);
     pid_t child = fork(); REQUIRE(child >= 0);
     if (!child) {   /* pivot_root(2)'s errors */
         CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 && mkdir("/tmp/h1/old", 0755) == 0, 2);
@@ -462,7 +469,7 @@ static void unmount_tree(const char* path) {   /* zygote UnmountTree: every line
     while (n) umount2(found[--n], MNT_DETACH);
 }
 static void step(int fd) { if (write(fd, "s", 1) != 1) _exit(99); }
-static void await(int fd) { char c; if (read(fd, &c, 1) != 1) _exit(98); }
+static void await(int fd) { char c; struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, 120000) != 1 || read(fd, &c, 1) != 1) _exit(98); }
 static void android_app(const char* source, int ready, int go) {   /* an app process, forked by zygote */
     CHILD(unshare(CLONE_NEWNS) == 0 && mount(source, "/storage", NULL, MS_BIND | MS_REC, NULL) == 0, 60);
     CHILD(access("/storage/emulated", F_OK) == 0 && access("/storage/emulated/0/DCIM", F_OK) == -1, 61);
@@ -505,13 +512,13 @@ static void android_init(int ready, int go) {   /* pid 1 of the container, chroo
     CHILD(mount("/data/user", "/data_mirror/null", NULL, MS_BIND | MS_REC, NULL) == 0, 43);
     CHILD(mount("/data/data", "/data/user/0", NULL, MS_BIND, NULL) == 0 && access("/data_mirror/null/0/pkg", F_OK) == 0, 44);   /* reaches the mirror */
     CHILD(mount("/system/bin", "/data/file", NULL, MS_BIND, NULL) == -1 && errno == ENOTDIR, 45);
-    int up[2], down[2]; CHILD(pipe(up) == 0 && pipe(down) == 0, 46);
+    int up[2], down[2][2]; CHILD(pipe(up) == 0 && pipe(down[0]) == 0 && pipe(down[1]) == 0, 46);
     pid_t zygote = fork(); CHILD(zygote >= 0, 47);
     if (!zygote) {
         CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0, 50);
         unmount_tree("/storage"); CHILD(access("/storage/emulated", F_OK) == -1, 51);
         CHILD(access("/apex/com.android.art/lib", F_OK) == 0 && mount("tmpfs", "/data_mirror", "tmpfs", 0, NULL) == 0, 52);
-        pid_t apps[2]; for (int i = 0; i < 2; i++) { apps[i] = fork(); CHILD(apps[i] >= 0, 53); if (!apps[i]) android_app(i ? "/mnt/pass_through/0" : "/mnt/user/0", up[1], down[0]); }
+        pid_t apps[2]; for (int i = 0; i < 2; i++) { apps[i] = fork(); CHILD(apps[i] >= 0, 53); if (!apps[i]) android_app(i ? "/mnt/pass_through/0" : "/mnt/user/0", up[1], down[i][0]); }
         for (int i = 0; i < 2; i++) { int s = wait_child(apps[i]); CHILD(s == 0, 54); }
         _exit(0);
     }
@@ -519,10 +526,10 @@ static void android_init(int ready, int go) {   /* pid 1 of the container, chroo
     CHILD(access("/data/app/private", F_OK) == -1 && access("/data_mirror/null/0/pkg", F_OK) == 0 && access("/storage/emulated", F_OK) == 0, 70);   /* the apps' own mounts stay theirs */
     CHILD(mount("/data/media", "/mnt/user/0/emulated", NULL, MS_BIND, NULL) == 0 && mount("/data/media", "/mnt/pass_through/0/emulated", NULL, MS_BIND, NULL) == 0, 71);   /* vold */
     CHILD(access("/storage/emulated/0/DCIM", F_OK) == 0 && access("/mnt/installer/0/emulated/0/DCIM", F_OK) == 0, 72);
-    step(down[1]); step(down[1]); await(up[0]); await(up[0]);
+    step(down[0][1]); step(down[1][1]); await(up[0]); await(up[0]);
     CHILD(umount("/mnt/user/0/emulated") == 0 && umount2("/mnt/pass_through/0/emulated", MNT_DETACH) == 0, 73);
     CHILD(access("/storage/emulated/0/DCIM", F_OK) == -1 && access("/mnt/androidwritable/0/emulated/0/DCIM", F_OK) == -1, 74);
-    step(down[1]); step(down[1]);
+    step(down[0][1]); step(down[1][1]);
     int code = wait_child(zygote); CHILD(code == 0, 75);
     step(ready); await(go);
     _exit(0);
@@ -549,7 +556,12 @@ static void android_sequence(void) {
         close(r[1]); char c; if (read(r[0], &c, 1) != 1) { int s = wait_child(init); printf("[64] MNTNS Android init exit %d\n", s); _exit(9); }
         CHILD(contains(AT("/apex/com.android.art/lib"), "art") && access(AT("/run/user/1000/wayland-1"), F_OK) == 0, 10);   /* the launcher shares init's namespace */
         pid_t shell = fork(); CHILD(shell >= 0, 11);
-        if (!shell) { CHILD(chroot("/tmp/and") == 0 && chdir("/") == 0 && contains("/linkerconfig/ld.config.txt", "default") && contains("/proc/mounts", " /apex/com.android.art ") && !contains("/proc/mounts", "/tmp/and"), 12); _exit(0); }
+        if (!shell) {
+            CHILD(chroot("/tmp/and") == 0 && chdir("/") == 0 && contains("/linkerconfig/ld.config.txt", "default"), 12);
+            CHILD(contains("/proc/mounts", " /apex/com.android.art ") && contains("/proc/self/mountinfo", " /tmp/and/system/apex/com.android.art /apex/com.android.art "), 13);
+            CHILD(!contains("/proc/mounts", "/tmp/and"), 14);   /* binds show the filesystem's device, as Linux does, not the directory */
+            _exit(0);
+        }
         CHILD(wait_child(shell) == 0, 13);
         step(up[1]); await(down[0]);
         CHILD(access("/tmp/late/later", F_OK) == 0, 14);                 /* the host's later mounts arrive, one way */
