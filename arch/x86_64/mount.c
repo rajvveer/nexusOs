@@ -252,7 +252,7 @@ int mnt_lookup_status(const char* path, fat32_file_t* out) {
     if (!translate(path, &t)) { int r = disk_lookup_status(path, out); if (!r) out->mount = 0; return r; }
     if (!t.fs) { int r = disk_lookup_status(t.full, out); if (!r) { out->mount = 0; if (!t.rest[0]) strcpy(out->name, t.m->root_name); } return r; }
     int error = fs_lookup(t.m, t.fs, t.rest, out);
-    return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : error == -107 ? -107 : -5;
+    return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : t.fs->ops && (t.fs->ops->flags & MOUNT_FUSE) ? error : -5;   /* a daemon's own words (ENOTCONN: it is gone) */
 }
 int mnt_refresh_file(fat32_file_t* file) {
     if (!file->mount) return disk_refresh_file(file);
@@ -289,7 +289,7 @@ int32_t mnt_read_file(fat32_file_t* file, uint64_t offset, uint64_t length, void
     file->mount = m->id;
     return r < 0 ? -1 : (int32_t)r;
 }
-static struct dir_cursor { unsigned mount; uint64_t ino, next_index, cookie, used; } dir_cursors[16];
+static struct { unsigned mount; uint64_t ino, next_index, cookie, used; } dir_cursors[16];
 static uint64_t dir_clock;
 int mnt_read_dir_at(const fat32_file_t* dir, uint64_t* cookie, fat32_file_t* out) {
     if (!dir->mount) { int r = disk_read_dir_at(dir, cookie, out); if (r > 0) out->mount = 0; return r; }
@@ -306,13 +306,18 @@ int mnt_read_dir_entry(const fat32_file_t* dir, uint32_t index, fat32_file_t* ou
     for (unsigned i = 0; i < 16; i++)
         if (dir_cursors[i].mount == dir->mount && dir_cursors[i].ino == dir->ino && dir_cursors[i].next_index <= index &&
             (!found || dir_cursors[i].next_index > dir_cursors[pick].next_index)) { pick = i; found = true; }
-    if (!found) for (unsigned i = 1; i < 16; i++) if (dir_cursors[i].used < dir_cursors[pick].used) pick = i;
-    /* A copy: the driver may sleep, and another task use the same place in the table meanwhile. */
-    struct dir_cursor at = {.mount = dir->mount, .ino = dir->ino}; if (found) at = dir_cursors[pick];
-    int r;
-    do { r = mnt_read_dir_at(dir, &at.cookie, out); if (r > 0) at.next_index++; } while (r > 0 && at.next_index <= index);
-    if (r > 0) { at.used = ++dir_clock; dir_cursors[pick] = at; }
-    else if (dir_cursors[pick].mount == dir->mount && dir_cursors[pick].ino == dir->ino) dir_cursors[pick].mount = 0;
+    if (!found) {
+        for (unsigned i = 1; i < 16; i++) if (dir_cursors[i].used < dir_cursors[pick].used) pick = i;
+        dir_cursors[pick].mount = dir->mount; dir_cursors[pick].ino = dir->ino; dir_cursors[pick].next_index = 0; dir_cursors[pick].cookie = 0;
+    }
+    dir_cursors[pick].used = ++dir_clock;
+    uint64_t at = dir_cursors[pick].next_index, cookie = dir_cursors[pick].cookie;   /* copies: the reads wait, and somebody else may take the entry meanwhile */
+    fat32_file_t skip;
+    int r = 1;
+    for (; r == 1 && at < index; at++) r = mnt_read_dir_at(dir, &cookie, &skip);
+    if (r == 1) r = mnt_read_dir_at(dir, &cookie, out);
+    if (dir_cursors[pick].mount != dir->mount || dir_cursors[pick].ino != dir->ino) return r;
+    if (r == 1) { dir_cursors[pick].next_index = at + 1; dir_cursors[pick].cookie = cookie; } else dir_cursors[pick].mount = 0;
     return r;
 }
 static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char* link_target, fat32_file_t* out, bool posix_ids) {

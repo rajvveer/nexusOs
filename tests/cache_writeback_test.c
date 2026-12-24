@@ -115,6 +115,7 @@ uint64_t disk_file_max_size(const fat32_file_t* file) { (void)file; return sizeo
 void file_refresh_views(const fat32_file_t* file) { disk_orphan_refresh(file); assert(file->size == entry.size); }
 uint32_t fat32_time_to_unix(uint16_t date, uint16_t time) { (void)date; return time; }
 void vga_print(const char* text) { (void)text; }
+int kernel_io_wait(void* channel, uint64_t deadline, bool killable) { (void)channel; (void)deadline; (void)killable; abort(); }   /* files of a FUSE daemon only */
 int main(void) {
     entry.dir_lba = 100; strcpy(entry.name, "cache.dat");
     struct memory_file* file = memory_file_disk_get(&entry); assert(file);

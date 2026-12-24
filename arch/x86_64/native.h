@@ -699,6 +699,7 @@ void task_yield(void);
 int task_wait_channel(void* channel);
 int task_wait_channel_killable(void* channel);   /* only a fatal signal ends it */
 int task_wait_channel_killable_until(void* channel, uint64_t deadline);
+int kernel_io_wait(void* channel, uint64_t deadline, bool killable);   /* kernel.c: the kernel globals kept (killable: a FUSE daemon's answer) */
 bool signals_fatal_pending(void);
 int task_wait_until(void* channel, uint64_t deadline);
 void task_wake_channel(void* channel);
