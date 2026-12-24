@@ -1554,7 +1554,7 @@ int64_t task_futex(struct registers* r) {
      * (memory_futex_key made the page present, and the big lock keeps it mapped.) */
     sched_lock(); uint32_t word;
     if (user_read32(r->rdi, &word)) {   /* gone after all (the timeout was read, a wait ended): fetched again, never under that lock */
-        sched_unlock(); if ((error = memory_futex_key(r->rdi, private, &key))) return error;
+        sched_unlock(); int gone = memory_futex_key(r->rdi, (r->rsi & 128) != 0, &key); if (gone) return gone;
         continue;
     }
     if (word != (uint32_t)r->rdx) { sched_unlock(); return -11; }
