@@ -173,10 +173,11 @@ def main():
         s.conf(plain + 'nosig'); check('index without a signature: not used', s.run('check') == 5 and s.state().get('Status') == 'none', s.out)
         check('the download log stays small', (s.dir / 'state/download/log').stat().st_size <= 262144)
         s.conf(plain + 'swap'); check('a release that is just being replaced: asked again', s.run('check') == 0, s.out)
+        s = system(); s.conf(plain + 'lost'); check('a lost connection: asked again', s.run('download') == 0 and s.state().get('Status') == 'ready' and 'trying again' in s.out, s.out)
         # ---- a good one
-        s = system(); s.conf(plain + 'good'); code = s.run('check'); st = s.state()
+        s = system(); s.conf(plain + 'good/'); code = s.run('check'); st = s.state()
         check('check: exit 0 and the version', code == 0 and 'version %s is available' % new in s.out and st.get('Status') == 'available' and st.get('Version') == new and st.get('Running') == running and st.get('Notes') == 'Test release %s.' % new, (s.out, st))
-        check('check fetches no bundle', not server.asked('good', name)); check('notes are only text', not Path('/tmp/owned').exists() and '$(touch /tmp/owned)' in s.file('state/state'))
+        check('check fetches no bundle', not server.asked('good', name)); check('notes are only text', not (s.dir / 'owned').exists() and '$(touch owned)' in s.file('state/state'))
         check('wget runs as _apt without capabilities', re.match(r'--reuid _apt --regid 65534 --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all wget ', s.file('setpriv.log')), s.file('setpriv.log')[:300])
         s.conf(plain + 'replay'); check('an index older than the known one: refused', s.run('check') == 6 and 'old information' in s.out and s.file('state/seen-stable') == us.DAY2 and s.state().get('Version') == new, (s.out, s.state()))
         s.conf(plain + 'same'); check('the running version: exit 3', s.run('check') == 3 and 'up to date' in s.out and s.state().get('Status') == 'current', s.out)

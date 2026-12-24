@@ -122,13 +122,18 @@ def old_signature_once(wrong):
     return rule
 
 
+def lost_once(h, name, data, start, nth):   # the first request for a file gets no answer
+    if nth: return False
+    h.note(0); h.close_connection = True; return True
+
+
 def cases(key, other, running, new, bundle, foreign, manifest):
     """{case: (files, rule)}. key signs releases, other is a stranger's key; running: this system's version, new: the
     offered one, bundle: its file, foreign: the same signed by the stranger; manifest: (MANIFEST, MANIFEST.sig) of a bundle."""
     name = 'nexusos-%s.nxu' % new
 
     def release(version=new, date=DAY2, data=bundle, stated=None, signer=key, channel='stable', bundle_name=name):
-        text = TOOL.index_text(channel, version, date, bundle_name, bundle if stated is None else stated, ['Test release %s.' % version, 'Second line; $(touch /tmp/owned) `id` \\n.'])
+        text = TOOL.index_text(channel, version, date, bundle_name, bundle if stated is None else stated, ['Test release %s.' % version, 'Second line; $(touch owned) `id` \\n.'])
         return {INDEX: text, INDEX + '.sig': signer.detach_sign(text), bundle_name: data}
     good = release(); flipped = bundle[:len(bundle) // 2] + bytes([bundle[len(bundle) // 2] ^ 1]) + bundle[len(bundle) // 2 + 1:]
     stranger = release(signer=other); replayed = release(date=DAY1)
@@ -142,7 +147,7 @@ def cases(key, other, running, new, bundle, foreign, manifest):
         'channel': (release(channel='beta'), None),                                          # another channel's index
         'path': (release(bundle_name='../../etc/x.nxu'), None),
         'endless': (good, endless), 'headers': (good, headers_without_end),
-        'swap': (good, old_signature_once(stranger[INDEX + '.sig'])),
+        'swap': (good, old_signature_once(stranger[INDEX + '.sig'])), 'lost': (good, lost_once),
         # its age and version
         'replay': (replayed, None), 'same': (release(version=running), None), 'older': (release(version='2026.1.1', date=DAY3), None),
         # the bundle

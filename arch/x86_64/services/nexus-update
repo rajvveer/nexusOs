@@ -57,10 +57,11 @@ SOURCE=https://github.com/rajvveer/nexusOs/releases/latest/download
 CHANNEL=stable
 AUTO=download
 [ -r "$CONF" ] && . "$CONF"
+SOURCE=${SOURCE%/}
 NET=$STATE/download
 VERSION_RE='[0-9][0-9A-Za-z.+~-]{0,63}'
 MIB=1048576
-WORK="" WATCHER="" STATUS="" QUIET="" RECORD=""
+WORK="" WATCHER="" STATUS="" QUIET="" RECORD="" DETAIL=""
 
 say() { echo "nexus-update: $*"; }
 log() { logger -t nexus-update -- "$*" 2>/dev/null || true; }
@@ -73,7 +74,7 @@ cleanup() {
 fail() {   # exit status, reason: said, shown in Software (network actions), end
     code=$1; shift; cleanup
     if [ -n "$QUIET" ] && [ "$code" = 5 ]; then [ -z "$RECORD" ] || write_state "" ""; exit 5; fi   # the timer, offline
-    echo "nexus-update: $*" >&2
+    echo "nexus-update: $*" >&2; [ -z "$DETAIL" ] || echo "  $DETAIL" >&2
     tell "pmerror:nexusos:0:$*"
     [ -z "$RECORD" ] || write_state "" "$code $*"
     exit "$code"
@@ -198,7 +199,7 @@ request() {   # url file limit seconds -> HTTP (000: no answer), LOCATION, RESUL
 }
 # A request with its redirects: 0 good, else WHY = "EXIT-STATUS REASON"
 follow() {   # url file limit seconds
-    at=$1; hops=0
+    at=$1; hops=0; DETAIL=""
     while request "$at" "$2" "$3" "$4"; case "$HTTP" in 301|302|303|307|308) true ;; *) false ;; esac; do
         hops=$((hops + 1)); [ "$hops" -le 8 ] || { WHY="6 refused: the update server redirects in a circle"; return 1; }
         case "$LOCATION" in /*) LOCATION=$(printf '%s' "$at" | sed 's,^\([a-z]*://[^/]*\).*,\1,')$LOCATION ;; esac
@@ -210,7 +211,7 @@ follow() {   # url file limit seconds
         [45]*) WHY="5 the update server answers with an error (HTTP $HTTP)" ;;
         *:124|*:137) WHY="5 the update server is too slow" ;;
         *:5) WHY="5 the update server's certificate is not valid (is the clock of this computer right?)" ;;
-        000:[3478]) WHY="5 no connection to the update server" ;;
+        000:[3478]) WHY="5 no connection to the update server"; DETAIL=$(clean "$(grep . "$NET/log" | tail -n 1)") ;;   # wget's reason, for the terminal
         000:*) WHY="1 cannot start the download: $(clean "$(grep -m 1 . "$NET/log")")" ;;   # setpriv, wget's options
         *) WHY="5 the connection to the update server broke off" ;;
     esac
@@ -218,8 +219,12 @@ follow() {   # url file limit seconds
 }
 gave_up() { fail "${WHY%% *}" "${WHY#* }"; }
 small() {   # name file limit: a small file, whole
-    : > "$2"
-    follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; bad=$?
+    asked=$(uptime_seconds)
+    : > "$2"; follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; bad=$?
+    if [ "$bad" != 0 ] && [ "$HTTP" = 000 ] && [ $(($(uptime_seconds) - asked)) -lt 10 ]; then   # one lost connection is not "offline"
+        [ -n "$QUIET" ] || say "${WHY#* } ($DETAIL): trying again"
+        sleep 2; : > "$2"; follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; bad=$?
+    fi
     [ "$(size_of "$2")" -le "$3" ] || fail 6 "refused: $1 on the update server is larger than an index can be"
     [ "$bad" = 0 ] && return
     [ "$HTTP" != 404 ] || fail 5 "the update server has no update information for channel $CHANNEL"
@@ -258,13 +263,13 @@ get_index() {
     fetched || rm -f "$NET/bundle.nxu" "$NET/fetched"   # another version is offered now
     run=$(running_version); newer "$I_VERSION" "$run"
 }
-watch() {   # the progress of the download, once a second
-    shown=-1; saved=0
-    while kill -0 $$ 2>/dev/null; do
+watch() {   # the progress of the download, once a second, until TERM: a state it began to write is finished before that
+    shown=-1; saved=0; on=1; trap 'on=""' TERM
+    while [ -n "$on" ] && kill -0 $$ 2>/dev/null; do
         have=$(size_of "$NET/bundle.part"); percent=$((have * 100 / I_SIZE)); [ $percent -le 100 ] || percent=100
         if [ $percent != $shown ]; then shown=$percent; tell "dlstatus:1:$percent:Downloading NexusOS $I_VERSION ($(mib "$have") of $(mib "$I_SIZE"))"; fi
         if [ $((percent - saved)) -ge 5 ]; then saved=$percent; write_state "downloading $percent" ""; fi
-        sleep 1
+        sleep 1 8>&- & wait $!
     done
 }
 # $NET/bundle.part grows to I_SIZE bytes; broken connections are resumed, by the next run too
@@ -291,7 +296,7 @@ download() {   # the bundle the index names -> $NET/bundle.nxu, verified
     put "$NET/part-of" "$I_SHA" || die "cannot write $NET"
     old=$(size_of "$part"); need_space $((3 * I_SIZE - old))   # the file, its unpacked members, the slot
     say "downloading $I_NAME ($(mib "$I_SIZE"))$([ "$old" = 0 ] || echo ", continuing at $(mib "$old")")"
-    write_state "downloading 0" ""; watch 2>/dev/null & WATCHER=$!
+    write_state "downloading 0" ""; watch 2>/dev/null 9>&- & WATCHER=$!   # without the lock: its last sleep outlives it
     receive
     if [ "$(sha_of "$part")" != "$I_SHA" ] && [ "$old" != 0 ]; then   # the part from an earlier run was bad: once more, whole
         say "the resumed file is damaged: downloading it again"; rm -f "$part"; receive

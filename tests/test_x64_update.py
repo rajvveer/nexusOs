@@ -101,6 +101,7 @@ for c in badsig edited manifest channel endless file circle userinfo; do src $U/
 src $U/headers; code net-headers "1 5 6" nexus-update nexus-update check
 check net-nothing-believed sh -c '! [ -e /var/lib/nexus/update/index ] && ! [ -e /var/lib/nexus/update/seen-stable ] && grep -qx "Status: none" /var/lib/nexus/update/state'
 src $U/swap; code net-swap 0 "version $V.2 is available" nexus-update check
+src $U/lost; code net-lost 0 "version $V.2 is available" nexus-update check
 src $U/replay; code net-replay 6 "old information" nexus-update check
 src $U/same; code net-same 3 "up to date" nexus-update check
 for c in changed short long mixed foreign; do src $U/$c; code net-$c 6 refused nexus-update download; done
