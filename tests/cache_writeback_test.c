@@ -40,6 +40,10 @@ void swap_free(uint64_t value) { (void)value; abort(); }
 uint64_t swap_read(uint64_t value, bool may_oom, int* error) { (void)value; (void)may_oom; (void)error; abort(); }
 uint64_t swap_out_page(uint64_t frame, bool dirty) { (void)frame; (void)dirty; abort(); }
 void memory_file_audit_free(struct memory_file* file) { (void)file; abort(); }
+volatile bool memcg_on; struct cgroup* volatile memcg_scope;   /* cgroup.c: no control groups here */
+void memory_frame_memcg_kind(uint64_t frame, unsigned kind) { (void)frame; (void)kind; abort(); }
+bool memory_frame_in_memcg_scope(uint64_t frame) { (void)frame; abort(); }
+struct memory_file* mount_file_cache(const fat32_file_t* disk, bool create) { (void)disk; (void)create; return NULL; }   /* mount.c: no filesystem with its own cache */
 uint32_t audit_sum(const void* data, uint64_t count) { (void)data; (void)count; abort(); }
 void audit_report(const char* what, const char* name, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     (void)what; (void)name; (void)a; (void)b; (void)c; (void)d; abort();
