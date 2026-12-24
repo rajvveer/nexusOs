@@ -568,6 +568,8 @@ bool seccomp_enforce(struct registers* r, struct registers** out) {
         *out = NULL; return true;
     }
     if (mode != SECCOMP_MODE_FILTER) return false;
+    bool rechecked = false;   /* app3b: after a PTRACE_EVENT_SECCOMP the (maybe changed) call is filtered again (Linux) */
+recheck:;
     struct seccomp_data data; fill_data(&data, r, arch);
     struct seccomp_filter* head = task_seccomp_head();
     struct seccomp_filter* match = NULL;
@@ -581,10 +583,15 @@ bool seccomp_enforce(struct registers* r, struct registers** out) {
         uint32_t e = info > 4095 ? 4095 : info;   /* clamped, like Linux */
         r->rax = (uint64_t)(int64_t)(-(int32_t)e); *out = native_syscall_finish(r, call); return true;
     }
-    case SECCOMP_RET_TRACE:
-        /* PTRACE_EVENT_SECCOMP needs a tracer that set PTRACE_O_TRACESECCOMP; the ptrace subset here has no
-         * syscall/event stops, so this is the Linux no-tracer path exactly: the syscall fails with ENOSYS. */
+    case SECCOMP_RET_TRACE: {
+        /* app3b: PTRACE_EVENT_SECCOMP for a tracer with PTRACE_O_TRACESECCOMP (ptrace.c): the call then runs as the tracer
+         * left it (orig_rax -1 skips it, rax is the result); without such a tracer it fails with ENOSYS (Linux). */
+        if (rechecked) return false;   /* Linux recheck_after_trace: TRACE again means allow */
+        int traced = task_ptrace_seccomp(r, info);
+        if (traced == 1) { rechecked = true; goto recheck; }
+        if (traced == 2) { *out = native_syscall_finish(r, call); return true; }
         r->rax = (uint64_t)(int64_t)-38; *out = native_syscall_finish(r, call); return true;
+    }
     case SECCOMP_RET_USER_NOTIF: {
         if (!match || !match->has_listener || match->listener_closed) { r->rax = (uint64_t)(int64_t)-38; *out = native_syscall_finish(r, call); return true; }
         struct notification* n = (void*)page_alloc();

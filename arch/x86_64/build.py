@@ -405,6 +405,8 @@ def build(debug=False):
         HERE / 'random_user.c', '-o', OUT / 'random_user.elf')  # kernel CRNG ABI (tests/test_x64_random.py)
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'audit_user.c', '-o', OUT / 'audit_user.elf')  # privilege-audit regressions (tests/test_x64_audit.py)
+    run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'ptrace_user.c', '-o', OUT / 'ptrace_user.elf')  # app3b: ptrace(2) campaign (tests/test_x64_ptrace.py)
     run(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kms_user.c', '-o', OUT / 'kms_user.elf')  # KMS campaign (tests/test_x64_kms.py)
     for source in ('pty', 'inotify', 'sysext', 'apps_postinst'):  # apps campaign (/nexus/test-apps); apps_postinst.py helper
@@ -646,6 +648,7 @@ def build(debug=False):
         'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
         'put', OUT / 'random_user.elf', 'bin/random64',  # kernel CRNG ABI (tests/test_x64_random.py)
         'put', OUT / 'audit_user.elf', 'bin/audit64',  # privilege-audit regressions (tests/test_x64_audit.py)
+        'put', OUT / 'ptrace_user.elf', 'bin/ptrace64',  # app3b: ptrace(2) campaign (tests/test_x64_ptrace.py)
         'put', OUT / 'cgroup_user.elf', 'bin/cgroup64',  # cgroup v2 campaign (tests/test_x64_cgroup.py)
         'put', OUT / 'mntns_user.elf', 'bin/mntns64',  # mount namespaces campaign (tests/test_x64_mntns.py)
         'put', OUT / 'overlay_user.elf', 'bin/overlay64',  # overlayfs campaign (tests/test_x64_overlay.py)

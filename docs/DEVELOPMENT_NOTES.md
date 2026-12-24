@@ -57,6 +57,10 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   not applicable, 42 not built of 1655 = 92.9 % of pass+fail+broken) and the ENOSYS calls listed in the kabi3 section;
   network namespaces are a slot only: no per-namespace stack, veth or bridge (podman uses host networking, `flatpak
   run`'s bubblewrap cannot set up its namespace's lo, docker networking);
+  **applications** (app3b, wave 3b): Krita and darktable (CLI exit 1, no window) and Blender (window never drawn)
+  FAIL, cause open (diag queued); media/formats/steam batches were still running at hand-off - see the "Application
+  compatibility" section; Steam needs an IA-32 compat layer (no 32-bit Linux processes); ptrace INTERRUPT of a sleeper
+  waits for its system call;
   **stability**: no NMI watchdog (a CPU spinning with interrupts off is reported by its neighbours only); the crash log
   is opt-in per disk (`crashlog_tools.py enable`); stab3's soak/fuzz fixes are merged as a delta after the soak;
   **wave 3b** (assigned by the lead): net3b - per-netns networking + veth/bridge/netavark, docker's default bridge
@@ -2254,6 +2258,126 @@ tests/containers.lock; ext4 xattrs with Linux:
   log needs the disk opted in and a 512-byte-sector root device for the panic-time write; kmemleak is conservative
   (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
   function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
+
+## Application compatibility on a Debian ext4 install, and ptrace(2) (wave 3b, app3b, 2026-11-15)
+
+**Application sweep** (`tests/test_x64_appsweep.py` host half, `tests/appsweep_guest.sh` guest half, pins
+`tests/appsweep-lock.json`). Each batch boots the ext4 pkg base (`installed.qcow2`, never written) twice through its
+own qcow2 overlay: boot 1 apt-installs the batch (`--no-install-recommends`, plus Xwayland, unzip, DejaVu, Mesa and Qt's
+Wayland plugins) through the script's caching proxy and installs the pinned artifacts; boot 2 starts Aurora (the script
+signs in at the greeter; idle lock off) and runs every application as the desktop user in the session
+(WAYLAND_DISPLAY + Aurora's rootless X display from `$XDG_RUNTIME_DIR/aurora-x11.env`): start, window
+(`aurora-app ctl windows`), screenshot, one real task (convert/export/render/build/play/edit+save/clone), close with
+Alt+F4 (up to 3 presses: a dialog in front takes the first), the process must exit. Verdicts PASS / CAVEAT (works, the
+caveat named) / FAIL (+ cause); the host also checks every uploaded output (image size, zip/PDF/WAV structure) and the
+sound that reached the sound card (QEMU wav capture) for the players.
+- `python -I tests\test_x64_appsweep.py WORK --base installed.qcow2 --batches desktop,graphics,media,dev,formats,steam|all
+  [--quick] [--apps a,b] [--offline] [--update-lock] [--qmp-port 4920 --hook-port 9320]` (pkg-style: one batch per
+  `pkgvm_lock.py run`); `--quick` = 12 applications in one batch (~25 min). `--batches diag --diag SCRIPT --pkgs "..."`
+  sources an investigation script as root in the session (strace & co.; files in /tmp/sweep/diag are uploaded).
+  Results `WORK/<batch>/result.json`, `WORK/matrix.json|md`, screenshots `WORK/<batch>/shots`, task logs `.../logs`.
+- Reproducible: the proxy keeps every index and package it served in `--apt-cache` and never refreshes a cached index
+  (frozen InRelease: SHA-256 + Date in the lock; snapshot.debian.org at the lock's timestamp when a pinned .deb left
+  deb.debian.org); `--offline` = no network at all. Wheels and npm tarballs are served as a PEP 503 index and an npm
+  registry by the script, git clones over HTTPS from its TLS server (a throwaway CA added in the guest), Flathub objects
+  go through a caching proxy (`--flathub-cache`); artifacts (SQLite tarball, numpy/pandas wheels, npm tarballs, VS Code
+  .deb, Krita/Inkscape AppImages - Inkscape's OpenPGP signature checked -, the Steam launcher) by size + SHA-256.
+
+Compatibility matrix (state 2026-11-15 23:45, merged from the runs quick 07:19, desktop 07:34, dev 21:34, graphics
+23:30 and the re-runs strace 22:26 and gdb 23:45; the media, desktop (re-run), formats and steam batches and a graphics
+diag were still running in chain8 at hand-back - `D:\nexustest\wave3b\ws_app3b_tools\merge_matrix.py OUT.md
+WORK...` rebuilds this table from their result.json files):
+| Application | Version | Source | Verdict | Evidence / cause |
+|---|---|---|---|---|
+| LibreOffice Calc | 4:25.2.3-2+deb13u9 | Debian 13 | PASS | window: window app=libreoffice-startcenter title=LibreOffice 25.2 (1s); task: ok: CSV with =A1*A2+1 -> ods -> csv gives 361; spreadsheet window; close: yes;   |
+| Evince | 48.1-3+deb13u1 | Debian 13 | PASS | window: window app=org.gnome.Evince title=sample.pdf - NexusOS sweep sample (1s); task: ok: PDF rendered (thumbnailer 141x200, window); close: yes;   |
+| Thunderbird | 1:153.7.0esr-1~deb13u1 | Debian 13 | CAVEAT | close: no (running 40s after Alt+F4); window: window app=thunderbird title=Home - Mozilla Thunderbird (4s); task: ok: offline profile, the .eml message opened in its own window;   |
+| LibreOffice Writer | 4:25.2.3-2+deb13u9 | Debian 13 | PASS | window: window app=libreoffice-writer title=doc.odt - LibreOffice Writer (2s); task: ok: txt->odt (text inside) and odt->pdf converted headless; document window; close: yes;   |
+| Chromium | 156.0.8078.79-1~deb13u1 | Debian 13 | PASS | window: window app=chromium title=NexusOS browser check - Chromium (7s); task: ok: JS checks pass (sieve 301 ms), canvas 40.8 fps pixel ok; UA Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Sa; close: yes;   |
+| Firefox ESR | 153.7.0esr-1~deb13u1 | Debian 13 | PASS | window: window app=firefox-esr title=Mozilla Firefox (4s); task: ok: JS checks pass (sieve 76 ms), canvas 27.5 fps pixel ok; UA Mozilla/5.0 (X11; Linux x86_64; rv:153.0) Gecko/20100101 Firefox/153.0; close: yes;   |
+| File Roller | 44.5-1 | Debian 13 | FAIL | task: add rc=0 entries=2 extract rc=124 differs y .service files. If you are attempting to run GTK without a11y support, GTK_A11Y should be set to 'none'. Gtk-Message: 07:25:53.142: GtkDialog mapped without a transient parent. This is discouraged. ; window: window app=org.gnome.FileRoller title=arch |
+| FileZilla | 3.68.1-1 | Debian 13 | CAVEAT | close: no (running 25s after Alt+F4); window: window app=filezilla title=Welcome to FileZilla (1s); task: ok: main window (site manager UI);   |
+| foot | 1.21.0-2 | Debian 13 | PASS | window: window app=foot title=foot (1s); task: ok: shell in foot printed 'FOOT-OK 80x36'; close: yes;   |
+| htop | 3.4.1-5 | Debian 13 | PASS | window: window app=foot title=foot (1s); task: ok: process list in foot (screenshot); F10 quits it; close: yes;   |
+| KeePassXC | 2.7.10+dfsg1-1 | Debian 13 | FAIL | window: no window in 60s (windows: 2; log: qt.qpa.plugin: Could not find the Qt platform plugin "wayland" in "" ); task: ok: keepassxc-cli created a database, added and read back an entry; GUI shows the unlock view;   |
+| Mousepad | 0.6.3-1 | Debian 13 | PASS | window: window app=mousepad title=/tmp/sweep/out/note.txt - Mousepad (1s); task: ok: typed + Ctrl+S saved the file; close: yes; line one of the sweep note
+ edited by the app sweep  |
+| Thunar | 4.20.2-1+deb13u1 | Debian 13 | PASS | window: window app=thunar title=thunar - Thunar (1s); task: ok: folder opened (screenshot); close: yes;   |
+| Transmission | 4.1.0~beta2+dfsg-3+deb13u2 | Debian 13 | CAVEAT | close: no (running 25s after Alt+F4); window: window app=com.transmissionbt.transmission_1_434893 title=Transmission (2s); task: ok: started (no settings.json yet);   |
+| xterm | 398-1 | Debian 13 | PASS | window: window app=xterm title=sh (1s); task: ok: X11 terminal ran its shell: 'XTERM-OK 80x24'; close: yes;   |
+| Blender | 4.3.2+dfsg-2 | Debian 13 | CAVEAT | close: no (running after 3 Alt+F4); window: window app=blender title=* (Unsaved) - Blender 4.3.2 (9s); task: ok: Cycles CPU render of the default scene 160x120 (Time: 00:00.66); UI window; Blender 4.3.2  |
+| darktable | 5.0.1-2 | Debian 13 | FAIL | window: no window in 240s (windows: 2; log:      0.1046 [dt starting]  darktable --configdir /tmp/sweep/dtconf /tmp/sweep/sample.png ); task: cli rc=1 ;   / host: darktable.jpg: missing |
+| GIMP | 3.0.4-3+deb13u11 | Debian 13 | PASS | window: window app=gimp title=[sample] (imported)-1.0 (RGB color 8-bit non-linear integer, GIMP built-in sRGB, 1 layer) 320x240 - GIMP (5s); task: ok: python-fu batch loaded the PNG, scaled it, saved JPEG; image window; close: yes;   |
+| Inkscape | 1.4-6 | Debian 13 | PASS | window: window app=org.inkscape.Inkscape title=sample.svg - Inkscape (3s); task: ok: SVG exported to a 200x150 PNG; drawing window; close: yes;   |
+| Krita | 1:5.2.9+dfsg-1+deb13u1 | Debian 13 | FAIL | window: no window in 300s (windows: 1; log: ); task: export rc=1 ;   / host: krita.jpg: missing |
+| mpv | 0.40.0-3+deb13u1 | Debian 13 | PASS | window: window app=mpv title=test.webm - mpv (3s); task: ok: WebM (VP8+Opus) played in a window; close: yes; AO: [alsa] 48000Hz mono 1ch float VO: [wlshm] 640x360 yuv420p   / sound in the capture: 11.2 s |
+| gcc + make (SQLite from source) | 12.12 | Debian 13 | PASS | window: (command line) (0s); task: ok: SQLite 3.54.1 built from source with gcc+make in 40s, its shell computes 42; close: yes; gcc (Debian 14.2.0-19) 14.2.0  |
+| gdb | 16.3-1 | Debian 13 | PASS | window: (command line) (0s); task: ok: break/run/bt/print/finish/next/step (17 lines); threads (3 listed); attach + bt + detach; a non-permitting process refused (Yama); close: yes; GNU gdb (Debian 16.3-1) 16.3  |
+| git over HTTPS | 1:2.47.3-0+deb13u1 | Debian 13 | PASS | window: (command line) (0s); task: ok: git clone over HTTPS (TLS, CA added with update-ca-certificates), commits before/after a local commit: 2 3 ; close: yes; git version 2.47.3  |
+| Go | 2:1.24~2 | Debian 13 | PASS | window: (command line) (0s); task: ok: module with a package built, go test passes, goroutines run: GO-OK [6765 10946 17711 28657]; close: yes; go version go1.24.4 linux/amd64  |
+| OpenJDK (Swing) | 2:1.21-76 | Debian 13 | PASS | window: window app=sweep title=NexusOS Swing check (4s); task: ok: javac + a Swing window (JAVA-OK 21.0.13 XToolkit); close: yes; openjdk version "21.0.13" 2026-10-20  |
+| Node.js + npm | 20.19.2+dfsg-1+deb13u3 | Debian 13 | PASS | window: (command line) (0s); task: ok: npm install from a registry (chalk + deps), node runs it: NODE-OK v20.19.2 function 7; close: yes;   |
+| Python 3 venv + pip (numpy, pandas) | 3.13.5-1 | Debian 13 | PASS | window: (command line) (0s); task: ok: venv + pip install numpy pandas (13s); PY-OK 2.5.4 3.1.1 45 5.0; close: yes;   |
+| Rust (rustc + cargo) | 1.85.1+dfsg1-1+deb13u1 | Debian 13 | PASS | window: (command line) (0s); task: ok: cargo workspace (lib + bin crates) built --release, tests pass, threads run: RUST-OK [6765, 10946, 17711, 28657]; close: yes; rustc 1.85.1 (4eb161250 2025-03-15) (built from a source tarball)  |
+| strace | 6.13+ds-1 | Debian 13 | PASS | window: (command line) (0s); task: ok: -f follows 3 forked children (95 lines), -e trace=file filters, -p attaches to a sleeper, -c summary; close: yes; strace -- version 6.13  |
+| valgrind | 1:3.24.0-3 | Debian 13 | PASS | window: (command line) (0s); task: ok: memcheck reports the 64-byte leak (exit 3); close: yes; valgrind-3.24.0  |
+| VS Code | 1.146.0-1794340865 | Microsoft .deb | PASS | window: window app=com.microsoft.VSCode title=Visual Studio Code (18s); task: ok: code --version 1.146.0; project folder window; close: yes (3 Alt+F4: a dialog first);   |
+
+Notes on the matrix:
+- **gdb** PASS (break/run/bt/print/finish/next/step to "exited normally", 3 threads listed with a worker breakpoint,
+  attach + bt into main + `info registers` + detach, Yama refuses the non-permitting sleeper). Two NexusOS bugs were behind the earlier gdb/strace FAILs: the tracer was never woken
+  for SIGCHLD of a ptrace stop (gdb waits in poll/sigsuspend) - fixed in ptrace.c pt_notify_tracer; and the attach
+  tests traced the harness's root subshell instead of the uid-1000 sleeper (harness fixed: `sleeper()`).
+- **Krita, darktable** FAIL: both CLIs exit 1 silently and the GUIs show no window; **Blender**'s window maps but stays
+  blank grey and ignores WM_DELETE_WINDOW (the UI is never drawn; the Cycles CLI render passes). Cause not found yet:
+  `diag_graphics.sh` (glxinfo, all three under strace -f with per-thread state) is queued in chain8. The old gui_kill
+  killed only the root subshell, so a hung Blender may have starved darktable (fixed).
+- **KeePassXC** and **File Roller** rows are from the 07:34 run (before qtwayland5/qt6-wayland were added to the common
+  packages and before the extract-folder fix); **Thunderbird/FileZilla/Transmission** CAVEATs = a dialog in front took
+  the one Alt+F4 that run pressed (now up to 3). The desktop batch re-run is queued.
+- **Steam** (steam-installer, i386 multiarch): expected FAIL, diagnosed by code - the client `ubuntu12_32/steam` is
+  ELFCLASS32; the NexusOS kernel loads only x86-64 ELF (kernel.c exec: ident[4] != 2 -> ENOEXEC) and has no IA-32
+  syscall ABI (int 0x80 serves only the WoW64 TLS/LDT calls). Needs an IA-32 compat layer (forwarded gap; a separate
+  agent later).
+- Not run yet (queued): VLC, Audacity, OBS, SuperTuxKart, OpenTTD (media), the formats batch (Flathub Firefox +
+  GitHub Desktop, Krita/Inkscape AppImages, sample-file conversions), the Steam attempt.
+
+**ptrace(2)** (`arch/x86_64/ptrace.c`, #included by process.c in place of the old subset; the lead moved ptrace from
+abi3b to app3b). Requests: TRACEME, ATTACH, SEIZE (options), INTERRUPT, LISTEN, PEEK/POKE TEXT/DATA (a breakpoint in
+read-only text gets a private copy of the page: the file, the page cache and a fresh exec keep the original), PEEK/
+POKEUSER (registers incl. orig_rax/fs_base/gs_base, u_debugreg), GETREGS/SETREGS (EIO for a kernel RIP/CS/SS),
+GETFPREGS/SETFPREGS, GETREGSET/SETREGSET (NT_PRSTATUS, NT_PRFPREG, NT_X86_XSTATE with XCR0 at byte 464; a forged XSAVE
+header is EINVAL - LTP ptrace07), CONT, SYSCALL, SINGLESTEP, KILL, DETACH, SETOPTIONS (all PTRACE_O_*), GETEVENTMSG,
+GET/SETSIGINFO, PEEKSIGINFO, GET/SETSIGMASK, GET_SYSCALL_INFO, ARCH_PRCTL. Stops (wait status = code << 8 | 0x7f):
+signal-delivery stops (also for ignored signals: signal.c keeps them queued for a traced thread), group stops (EVENT_STOP
+under SEIZE; LISTEN), EVENT_STOP traps (INTERRUPT, new SEIZE'd children, ATTACH/SEIZE of a job-stopped thread - the
+request waits until it is in the trap), events FORK/VFORK/CLONE (children attached before they run), EXEC (else the
+legacy SIGTRAP), VFORK_DONE, EXIT, SECCOMP (SECCOMP_RET_TRACE; the changed call is filtered again), syscall-entry/exit
+stops (before seccomp, as Linux; orig_rax may be changed or -1 to skip; the futex fast path is off for traced tasks).
+Single step = TF -> SIGTRAP TRAP_TRACE (a step over `syscall` is reported at the call's exit); int3 -> SIGTRAP
+SI_KERNEL (what gdb checks); hardware breakpoints = u_debugreg[0..3] (user addresses only: CVE-2018-1000199), DR7
+validated, loaded on the CPU while the task runs, TRAP_HWBKPT + virtual DR6. **#DB has its own IST stack** (`entry.asm
+debug_entry`, IDT vector 1 -> IST 2, TSS ist[1]): a MOV SS/POP SS-delayed #DB on the first instruction of a kernel entry
+(SYSCALL still on the user stack - CVE-2018-8897) is acknowledged there; a user #DB is moved to the task's kernel stack.
+`/proc/PID/status` shows `t (tracing stop)` and TracerPid; **`/proc/PID/auxv` is new** (gdb needs AT_ENTRY to relocate
+PIE breakpoints). Security (rule unchanged, now exercised): attach = same uid/gid and dumpable, or CAP_SYS_PTRACE in the
+tracee's user namespace; Yama ptrace_scope 0-3; Landlock; a set-ID exec under ptrace runs without the privilege; a root
+-> uid change leaves the process non-dumpable (Aurora's privilege drop), so uid 1000 cannot trace root services or
+Aurora.
+- Tests: `tests/test_x64_ptrace.py WORK [--only smp1,smp2,whpx1,whpx2]` (campaign `/nexus/test-ptrace`,
+  `arch/x86_64/ptrace_user.c` = /bin/ptrace64, 21 cases incl. the exploit-style refusals, the MOV SS probe and the page-
+  cache check); LTP ptrace01..11 (`tests\test_x64_ltp.py WORK LTP --groups ptrace --minimal`: a runtest `ptrace` with
+  the eleven tests); gdb and strace scenarios in the sweep's dev batch.
+- Results: test_x64_ptrace 21/21 cases on TCG smp1/smp2 and WHPX 1/2 CPUs (2026-11-15 22:18; the two new cases:
+  a tracer asleep in sigsuspend wakes for the SIGCHLD of a ptrace stop, and uid 1000 may trace its own process that
+  setpriv-dropped from root and exec'd); LTP ptrace pass=10 fail=0 brok=0 conf=1 (ptrace04: no pt_regs at compile
+  time) - the m9 baseline was 4 pass, 5 broken (ptrace01/05/08/09/10), 2 conf (ptrace04/07); test_x64 passed on the
+  first ptrace build; w3_suite full 27/30 on this tree (memlayout big-tcg: the host could not allocate the guest RAM;
+  test_x64_hda and test_x64_ext4's audio sub-script: the known 880 Hz click under host load - environment); in the
+  sweep strace and gdb PASS (see the matrix notes). Debug kernel run (lockdep/KDEBUG) queued last in chain8.
+- Limits: PTRACE_INTERRUPT of a thread asleep in a system call takes effect when the call returns (no transparent
+  restart); SYSEMU and SECCOMP_GET_FILTER answer EIO; watchpoint hits by the kernel's own user copies are acknowledged,
+  not reported; no IA-32 tracees (NexusOS runs no IA-32 Linux processes: see Steam).
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

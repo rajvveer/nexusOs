@@ -326,6 +326,9 @@ resume_user:
 %assign vector 0
 %rep 256
 isr%+vector:
+%if vector == 1
+    jmp debug_entry                     ; app3b: #DB runs on IST 2 (debug_entry below)
+%else
 %if vector != 8 && vector != 10 && vector != 11 && vector != 12 && vector != 13 && vector != 14 && vector != 17 && vector != 21 && vector != 29 && vector != 30
     push qword 0
 %endif
@@ -335,6 +338,7 @@ isr%+vector:
     push qword vector
 %endif
     jmp common_trap
+%endif
 %assign vector vector + 1
 %endrep
 
@@ -377,6 +381,43 @@ restore_registers:
     pop rax
     add rsp, 16
 user_iretq:                             ; trap64 turns a fault here (stale user CS/SS) into a user fault
+    iretq
+
+; app3b: #DB (vector 1) arrives on its own IST stack (kernel.c IDT, TSS ist[1] = ptrace.c ptrace_debug_stack_top). A #DB
+; that a MOV SS / POP SS delayed onto the first instruction of a kernel entry (SYSCALL still on the user's RSP, or an
+; int3/interrupt gate) - CVE-2018-8897 - is taken in kernel mode: it is acknowledged here (DR6) and nothing else runs on
+; this stack. A #DB from user mode (single step, hardware breakpoint) continues as an ordinary trap on the task's kernel
+; stack: the hardware frame is copied to the top of it (as resume_user finds it) before anything can sleep.
+debug_entry:
+    test byte [rsp + 8], 3              ; CS of the interrupted context
+    jz .kernel
+    push rax
+    push rdx
+    str ax                              ; this CPU's index from its TSS selector
+    movzx eax, ax
+    sub eax, TSS_SELECTOR
+    shr eax, 4
+    lea rdx, [rel cpu_kstack_top]
+    mov rdx, [rdx + rax * 8]
+    sub rdx, 40                         ; RIP CS RFLAGS RSP SS at the top of the task's kernel stack
+%assign k 0
+%rep 5
+    mov rax, [rsp + 16 + k * 8]
+    mov [rdx + k * 8], rax
+%assign k k + 1
+%endrep
+    mov rax, rsp
+    mov rsp, rdx
+    mov rdx, [rax]
+    mov rax, [rax + 8]
+    push qword 0                        ; error code
+    push qword 1                        ; vector
+    jmp common_trap
+.kernel:
+    push rax
+    mov rax, 0xFFFF0FF0                 ; DR6 reset value: the breakpoint and single-step bits clear
+    mov dr6, rax
+    pop rax
     iretq
 
 ap_start64:

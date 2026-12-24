@@ -357,6 +357,7 @@ struct address_space {
     struct vm_area* lookup_hint; /* last VMA found (cleared when that VMA is released) */
     volatile int vm_lock; /* maps, lookup_hint and the user page tables (see space_lock_task) */
     uint64_t arg_start, arg_end, env_start, env_end; /* argv/envp strings on the initial stack (/proc/pid/cmdline) */
+    uint64_t auxv_start, auxv_end;                   /* app3b: the auxiliary vector on the initial stack (/proc/pid/auxv) */
     bool lock_future, lock_onfault; /* mlockall MCL_FUTURE [MCL_ONFAULT]: new mappings are locked (Linux def_flags) */
 };
 static struct address_space kernel_space, *spaces, *active_space = &kernel_space;
@@ -821,6 +822,7 @@ uint64_t space_read(struct address_space* space, uint64_t address, void* output,
     }
     return done;
 }
+void space_auxv(struct address_space* space, uint64_t range[2]) { range[0] = space->auxv_start; range[1] = space->auxv_end; }   /* app3b: /proc/PID/auxv (gdb) */
 void space_arguments(struct address_space* space, uint64_t range[4]) {
     range[0] = space->arg_start; range[1] = space->arg_end; range[2] = space->env_start; range[3] = space->env_end;
 }
@@ -964,6 +966,7 @@ struct address_space* space_clone(struct address_space* source) {
     struct address_space* child = space_create(); if (!child) return NULL;
     child->map_hint = source->map_hint; child->brk = source->brk; child->brk_floor = source->brk_floor;
     child->arg_start = source->arg_start; child->arg_end = source->arg_end; child->env_start = source->env_start; child->env_end = source->env_end;
+    child->auxv_start = source->auxv_start; child->auxv_end = source->auxv_end;   /* app3b */
     child->dumpable = source->dumpable;
     if (!segments_space_clone(source, child)) { space_release(child); return NULL; } /* fork copies the LDT */
     struct vm_area** tail = &child->maps;
@@ -1008,6 +1011,7 @@ void cpu_task_stack(uint64_t top) { unsigned i = cpu_self()->index; tss[i].rsp[0
 void cpu_local_init(unsigned index, uint64_t kernel_top, uint64_t ist_top) {
     struct tss64* t = &tss[index];
     t->rsp[0] = kernel_top; t->ist[0] = ist_top; t->io_base = sizeof(*t);
+    t->ist[1] = ptrace_debug_stack_top(index);   /* app3b: #DB on IST 2 (entry.asm debug_entry, CVE-2018-8897) */
     segments_cpu_init(index, (uint64_t)t, sizeof(*t) - 1); /* this CPU's GDT copy + TSS (ltr), LDT, CSTAR, SYSENTER */
     cpus[index].index = index; cpus[index].fallback_top = kernel_top; cpu_kstack_top[index] = kernel_top;
     struct descriptor d = {sizeof(idt) - 1, (uint64_t)idt};
@@ -1034,7 +1038,7 @@ static void cpu_tables(void) {
     for (unsigned i = 0; i < 256; i++) {
         uint64_t a = isr_table[i];
         /* Ring 3 may raise int3, into (#OF from compatibility mode) and int $0x80, as on Linux. */
-        idt[i] = (struct idt_entry){a, KERNEL_CS, i == 8 ? 1 : 0, i == 3 || i == 4 || i == 0x80 ? 0xEE : 0x8E, a >> 16, a >> 32, 0};
+        idt[i] = (struct idt_entry){a, KERNEL_CS, i == 8 ? 1 : i == 1 ? 2 : 0, i == 3 || i == 4 || i == 0x80 ? 0xEE : 0x8E, a >> 16, a >> 32, 0};   /* app3b: #DB IST 2 */
     }
     cpu_local_init(0, (uint64_t)syscall_stack_top, (uint64_t)ist_stack_top);
     /* Remap IRQs and enable only IRQ0; preserve the BIOS PIT channel 0 divisor. */
@@ -3584,6 +3588,8 @@ void native_exit_trace(struct registers* r, unsigned status) {
 struct registers* native_dispatch(struct registers* r) {
     bool inner = r->vector == IOURING_SYSCALL_VECTOR;   /* iouring.c: a request issued as its system call */
     if (inner) r->vector = 128;
+    if (__builtin_expect(ptrace_active, 0) && !inner && r->vector == 128 && USER_MODE(r) && task_ptraced() && task_ptrace_syscall_enter(r))
+        return native_syscall_finish(r, (uint64_t)-1);   /* app3b: syscall-entry stop (before seccomp, as Linux); the tracer skipped the call */
     /* seccomp runs once at the top of the single syscall chokepoint (64-bit and int 0x80), a predicted branch
      * on the per-task mode for unfiltered tasks, so any new syscall is filtered automatically. */
     if (!inner && USER_MODE(r) && (r->vector == 128 || r->vector == IA32_SYSCALL_VECTOR) && task_seccomp_mode()) {
@@ -3601,6 +3607,8 @@ struct registers* native_dispatch(struct registers* r) {
             if (resolved) return r;
         }
         if ((r->vector == 14 || r->vector == 13) && uaccess_fixup(r)) return r;   /* a user copy faulted: it returns short (uaccess.h) */
+        if (r->vector == 1 && !USER_MODE(r)) { ptrace_kernel_debug_trap(); return r; }   /* app3b: a watchpoint hit by a kernel copy */
+        if (USER_MODE(r) && (r->vector == 1 || r->vector == 3) && ptrace_active && task_ptraced()) return task_ptrace_trap(r);   /* app3b */
         if (USER_MODE(r) && r->vector == 13 && umip_emulate(r)) return r;   /* ring-3 SGDT/SIDT/SLDT/SMSW/STR (UMIP) */
         say(USER_MODE(r) ? "[64] USER_FAULT vector=" : "[64] KERNEL_FAULT vector=");
         hex(r->vector); say(" error="); hex(r->error); say(" rip="); hex(r->rip); say(" cr2="); hex(cr2);
@@ -4006,7 +4014,7 @@ struct registers* native_dispatch(struct registers* r) {
     case 100: r->rax = task_times(r->rdi); break;
     case 253: case 254: case 255: case 294: r->rax = inotify_call(r); break;
     case 27: r->rax = memory_core(r->rdi, r->rsi, r->rdx); break;
-    case 101: r->rax = task_ptrace(r->rdi, (int64_t)(int32_t)r->rsi, r->rdx, r->r10); break; /* ptrace subset (process.c) */
+    case 101: r->rax = task_ptrace(r->rdi, (int64_t)(int32_t)r->rsi, r->rdx, r->r10); break; /* ptrace (ptrace.c, app3b) */
     case 317: r->rax = seccomp_syscall(r); break; /* seccomp(2): strict/filter/notify (seccomp.c) */
     case 0x6B01: { extern int64_t kguard_probe_smap(uint64_t); r->rax = (uint64_t)kguard_probe_smap(r->rdi); break; } /* kguard.c: stray SMAP read (test only) */
     case 0x6B02: { extern int64_t kguard_probe_overflow(void); r->rax = (uint64_t)kguard_probe_overflow(); break; }   /* kguard.c: kernel-stack overflow (test only) */
@@ -4095,6 +4103,7 @@ struct registers* native_dispatch(struct registers* r) {
 /* The common syscall exit: restart after a SA_RESTART handler, then deliver signals (BKL held). */
 struct registers* native_syscall_finish(struct registers* r, uint64_t call) {
     task_syscall_mark(NULL, -1);   /* kabi3 */
+    if (__builtin_expect(ptrace_active, 0) && task_ptraced()) task_ptrace_syscall_exit(r, call);   /* app3b: syscall-exit stop */
     if (!user_range(r->rip, 1) || !user_range(r->rsp, 1)) { user_termination_signal = 11; user_result = 139; return NULL; }
     r->flags &= ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18));
     if ((int64_t)r->rax == -4 && (call == 0 || call == 1 || call == 16 || call == 19 || call == 20 || (call >= 42 && call <= 47) || call == 61 || call == 247 || call == 288 || call == 307 ||
@@ -4312,6 +4321,7 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
     words[wi++] = 0; memcpy(words + wi, aux, sizeof(aux));
     uint64_t sp = (cursor - words_size) & ~15ULL;
     if (!copy_into(root, sp, words, words_size)) goto bad;
+    space->auxv_start = sp + ((uint64_t)argc + envc + 3) * 8; space->auxv_end = space->auxv_start + sizeof(aux);   /* app3b: /proc/PID/auxv */
     *loaded = (struct loaded_image){space, entry, sp}; result = 0; space = NULL;
 bad:
     task_exec_space(NULL); space_activate(saved_space);   /* cont3 exec space */
@@ -4946,6 +4956,13 @@ void kernel64_main(void) {
             check(run_file("/bin/audit64", 'p') == 0, "audit: syscall cost");
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "audit campaign pages reclaimed");
             say("[64] AUDIT CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-ptrace", &writeback_test)) { /* app3b: ptrace(2) campaign (tests/test_x64_ptrace.py) */
+            credentials_boot_root(true);
+            check(run_file("/bin/ptrace64", '0') == 0, "ptrace: stops, events, registers, breakpoints, SEIZE, threads, refusals");
+            credentials_boot_root(false);
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "ptrace campaign pages reclaimed");
+            say("[64] PTRACE CAMPAIGN DONE\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-kabi3", &writeback_test)) { /* io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py) */
             check(run_file("/bin/kabi3", '0') == 0, "kabi3: io_uring, rseq, POSIX mqueue, openat2, splice, statmount/listmount, threaded exec");

@@ -503,6 +503,12 @@ int ip_loopback_pending(void);    /* kernel/ip.c: loopback packets waiting for t
 int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t data);
 int64_t task_itimer(uint64_t call, uint64_t which, uint64_t value, uint64_t old);   /* alarm, getitimer, setitimer */
 int task_ptrace_stop(struct registers* r, int number);
+/* app3b: ptrace.c hooks (kernel.c syscall entry/exit and #DB/#BP, signal.c, seccomp.c, trap64) */
+extern unsigned ptrace_active;
+bool task_ptraced(void); bool task_ptrace_syscall_enter(struct registers* r); void task_ptrace_syscall_exit(struct registers* r, uint64_t call);
+struct registers* task_ptrace_trap(struct registers* r); void ptrace_kernel_debug_trap(void); uint64_t ptrace_debug_stack_top(unsigned cpu);
+int task_ptrace_signal_stop(struct registers* r, void* info); bool task_ptrace_jobctl(struct registers* r); int task_ptrace_seccomp(struct registers* r, uint32_t data);
+void task_ptrace_exit_event(struct registers* r);
 struct address_space* task_space(uint32_t tid);
 int task_set_name_tid(uint32_t tid, const char* name);
 int64_t space_access(struct address_space* space, uint64_t address, void* buffer, uint64_t count, bool write);
@@ -926,6 +932,7 @@ bool signals_stop_pending(void);
 uint64_t space_resident_pages(struct address_space* space);
 uint64_t space_read(struct address_space* space, uint64_t address, void* output, uint64_t count);
 void space_arguments(struct address_space* space, uint64_t range[4]);
+void space_auxv(struct address_space* space, uint64_t range[2]);   /* app3b: /proc/PID/auxv */
 uint64_t space_virtual_bytes(struct address_space* space, uint64_t* stack, uint64_t* data);
 uint64_t space_locked_bytes(struct address_space* space);   /* mlocked bytes (VmLck) */
 int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity);
@@ -934,6 +941,7 @@ struct task_info {
     char state, name[16]; int nice, oom_score_adj; unsigned processor;
     uint64_t cpu_ns, start_ns, faults, child_faults, child_cpu_ns, voluntary, involuntary;
     struct address_space* space; struct terminal* terminal;
+    uint32_t tracer;   /* app3b: the tracer's process (kernel pid; 0 untraced) - /proc status TracerPid */
 };
 bool task_info(uint32_t tid, bool thread, struct task_info* info);
 bool task_zombie_process(uint32_t pid);                  /* kabi3: exited, not yet reaped (/proc/PID state Z) */
