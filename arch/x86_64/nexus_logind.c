@@ -1,7 +1,9 @@
 /* nexus-logind: the org.freedesktop.login1 subset NexusOS programs use, on the D-Bus system bus (ext4 installs; started
  * by nexusd as root: services/nexus-logind.service). The seat is Aurora's (pid 1): sessions, their users, which one
  * is active and whether it is locked come from Aurora's control socket ("sessions", aurora_session.c), re-read when
- * Aurora pokes /run/nexus/logind-notify and every 30 s; a leader whose real uid is not the session's is ignored.
+ * Aurora pokes /run/nexus/logind-notify and every 30 s; a leader whose real uid is not the session's is ignored. That
+ * socket lies in the desktop user's folder, so only an answer of pid 1 counts (aurora_request()), and what depends on
+ * who has the seat (devices, power, brightness) also asks the kernel, which Aurora tells first (on_seat(), seat.c).
  *
  * org.freedesktop.login1.Manager (/org/freedesktop/login1):
  *   GetSession GetSessionByPID GetUser GetUserByPID GetSeat ListSessions ListUsers ListSeats ListInhibitors
@@ -21,8 +23,9 @@
  *   .../seat/self, /auto); org.freedesktop.DBus.Properties (Get GetAll, PropertiesChanged), Introspectable, Peer.
  *
  * Authorization (polkit's defaults for logind, without an agent: "challenge" is refused with
- * InteractiveAuthorizationRequired): root may do everything; the active session's user may power off, reboot,
- * suspend and hibernate unless other users have sessions or another user's block inhibitor is held (then only root);
+ * InteractiveAuthorizationRequired): root may do everything; the active session's user may switch sessions and power
+ * off, reboot, suspend and hibernate unless other users have sessions, another user's block inhibitor is held or Aurora
+ * cannot be asked (then only root);
  * users with a session may hold inhibitors and lock/unlock/terminate their own sessions. With interactive=true a
  * "challenge" for a power operation goes to the broker nexus-polkitd and Aurora's authentication dialog (desk3, see
  * interactive_auth()).
@@ -32,9 +35,11 @@
  * Sleep: logind writes /sys/power/state from a child (the write returns after the resume) and emits
  * PrepareForSleep(false) afterwards; sleeps started elsewhere (Aurora's menu, the sleep key) are seen as the kernel's
  * PM_EVENT uevents and announced as well. PowerOff/Reboot ask Aurora (control socket "power-off"/"reboot") for its
- * orderly shutdown. TakeDevice gives the active session's controller input (13:*) and DRM (226:*) nodes opened with the
- * session user's file-system identity, so the kernel's seat revokes input readers when the session goes inactive
- * (PauseDevice "force"; ResumeDevice with a new descriptor when it is active again). */
+ * orderly shutdown. A session's controller is its display server, as on Linux: Aurora, which needs no bus for it, so
+ * TakeControl is refused (busy) to everybody but root - who controls a session reads what is typed in it. TakeDevice
+ * gives that controller input (13:*) and DRM (226:*) nodes opened with the session user's file-system identity while the
+ * session has the seat; the kernel's seat revokes input readers when it goes inactive (PauseDevice "force"; ResumeDevice
+ * with a new descriptor when it is active again). */
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dbus/dbus.h>
@@ -53,6 +58,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fsuid.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -62,7 +68,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "nexus_text.h"
 
+#define PR_NEXUS_SEAT 0x4E585301   /* prctl: the console user (seat.c) */
 #define BUS_NAME "org.freedesktop.login1"
 #define ROOT_PATH "/org/freedesktop/login1"
 #define MANAGER "org.freedesktop.login1.Manager"
@@ -107,7 +115,9 @@ static DBusConnection* bus;
 static struct session sessions[MAX_SESSIONS];
 static struct inhibitor inhibitors[MAX_INHIBITORS];
 static unsigned boot_uid = 1000;
-static bool preparing_sleep, preparing_shutdown, aurora_seen;
+static bool preparing_sleep, preparing_shutdown;
+static bool aurora_fresh;   /* Aurora answered the last refresh(): the table is the seat as it is */
+static uint64_t refreshed_at, next_refresh;
 static int pending_op;   /* what PrepareFor*(true) waits for: 0 none, 1 suspend, 2 hibernate, 3 power off, 4 reboot */
 static uint64_t pending_deadline;
 static pid_t sleep_child; static bool our_sleep; static uint64_t our_sleep_until;   /* the kernel's uevents of our own sleep come late */
@@ -122,14 +132,33 @@ static void logline(const char* format, ...) {
 }
 
 /* ---------------------------------------------------------------- Aurora */
-static bool aurora_request(const char* request, char* reply, size_t size) {
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (fd < 0) return false;
+/* The socket lies in a folder of the desktop user, whose programs could put one of their own there: the other end must
+ * be pid 1 (SO_PEERCRED of the connecting side names the process that listens). A full queue is waited for a moment
+ * only, an answer for 3 s: this daemon serves everybody. */
+static int aurora_connect(void) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0); if (fd < 0) return -1;
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", AURORA_CONTROL);
-    struct timeval tv = {3, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    bool ok = false; size_t used = 0; if (reply && size) reply[0] = 0;
-    if (!connect(fd, (struct sockaddr*)&a, sizeof(a)) && write(fd, request, strlen(request)) == (ssize_t)strlen(request)) {
-        char buffer[8192]; ssize_t n;
-        while (used < sizeof(buffer) - 1 && (n = read(fd, buffer + used, sizeof(buffer) - 1 - used)) > 0) {
+    int error, tries = 0; while ((error = connect(fd, (struct sockaddr*)&a, sizeof(a))) && errno == EAGAIN && tries++ < 25) usleep(10000);
+    struct ucred peer; socklen_t length = sizeof(peer); static bool said;
+    if (!error && !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &length)) {
+        if (peer.pid == 1) { said = false; return fd; }
+        if (!said) logline("%s is process %ld's, not the display server's: not asked", AURORA_CONTROL, (long)peer.pid);
+        said = true;
+    }
+    close(fd); return -1;
+}
+static bool aurora_request(const char* request, char* reply, size_t size) {
+    if (reply && size) reply[0] = 0;
+    int fd = aurora_connect(); if (fd < 0) return false;
+    bool ok = false; size_t used = 0;
+    if (write(fd, request, strlen(request)) == (ssize_t)strlen(request)) {
+        char buffer[8192]; uint64_t end = now_us(CLOCK_MONOTONIC) + 3000000;
+        while (used < sizeof(buffer) - 1) {
+            uint64_t now = now_us(CLOCK_MONOTONIC); if (now >= end) break;
+            struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, (int)((end - now) / 1000) + 1) < 0 && errno != EINTR) break;
+            ssize_t n = read(fd, buffer + used, sizeof(buffer) - 1 - used);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (n <= 0) break;
             used += (size_t)n; buffer[used] = 0;
             char* last = buffer + used - 1; if (*last != '\n') continue;
             char* start = last; while (start > buffer && start[-1] != '\n') start--;
@@ -142,9 +171,9 @@ static bool aurora_request(const char* request, char* reply, size_t size) {
 }
 static long proc_uid(long pid) {   /* real uid of a live process, -1 if gone */
     char path[64], line[256]; snprintf(path, sizeof(path), "/proc/%ld/status", pid); FILE* f = fopen(path, "re"); if (!f) return -1;
-    long uid = -1; char state = 0;
-    while (fgets(line, sizeof(line), f)) { unsigned u; if (sscanf(line, "State: %c", &state) == 1 && state == 'Z') break; if (sscanf(line, "Uid: %u", &u) == 1) { uid = u; break; } }
-    fclose(f); return uid;
+    long uid = -1; char state = 0;   /* the last ones count: the name comes first and may hold anything */
+    while (fgets(line, sizeof(line), f)) { unsigned u; char c; if (sscanf(line, "State: %c", &c) == 1) state = c; if (sscanf(line, "Uid: %u", &u) == 1) uid = u; }
+    fclose(f); return state == 'Z' ? -1 : uid;
 }
 static long proc_parent(long pid) {
     char path[64], text[512]; snprintf(path, sizeof(path), "/proc/%ld/stat", pid); FILE* f = fopen(path, "re"); if (!f) return -1;
@@ -191,20 +220,25 @@ static void properties_changed(const char* path, const char* iface, struct sessi
 static struct session* by_id(const char* id) { for (int i = 0; i < MAX_SESSIONS; i++) if (sessions[i].used && !strcmp(sessions[i].id, id)) return &sessions[i]; return NULL; }
 static struct session* active_session(void) { for (int i = 0; i < MAX_SESSIONS; i++) if (sessions[i].used && sessions[i].active) return &sessions[i]; return NULL; }
 static bool user_has_sessions(unsigned uid, const struct session* except) { for (int i = 0; i < MAX_SESSIONS; i++) if (sessions[i].used && &sessions[i] != except && sessions[i].uid == uid) return true; return false; }
+/* s has the seat now: says Aurora's table, and says the kernel, which Aurora tells first. The table alone is behind until
+ * the next message and, while Aurora cannot be asked, for good. */
+static bool on_seat(const struct session* s) { return s && s->active && prctl(PR_NEXUS_SEAT, 0, 0, 0, 0) == (int)s->uid; }
 static unsigned session_count(void) { unsigned n = 0; for (int i = 0; i < MAX_SESSIONS; i++) n += sessions[i].used; return n; }
 static void device_pause(struct session* s, bool resume);
 static void refresh(void) {
-    char reply[8192];
-    if (!aurora_request("sessions\n", reply, sizeof(reply))) {
-        if (aurora_seen) logline("Aurora does not answer on %s", AURORA_CONTROL);
-        return;
+    char reply[8192]; bool answered = aurora_request("sessions\n", reply, sizeof(reply));
+    refreshed_at = now_us(CLOCK_MONOTONIC); next_refresh = refreshed_at + 30000000;
+    if (!answered) {
+        if (aurora_fresh) logline("Aurora does not answer on %s", AURORA_CONTROL);
+        aurora_fresh = false; return;
     }
-    aurora_seen = true;
+    aurora_fresh = true;
     for (int i = 0; i < MAX_SESSIONS; i++) sessions[i].seen = false;
     for (char* save = NULL, *line = strtok_r(reply, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
         struct session n; memset(&n, 0, sizeof(n)); int active = 0, locked = 0; unsigned long long since = 0; char id[16] = "", user[33] = "", state[16] = "", home[129] = "";
         if (sscanf(line, "id=%15s uid=%u gid=%u user=%32s leader=%ld state=%15s active=%d locked=%d since=%llu home=%128s", id, &n.uid, &n.gid, user, &n.leader, state, &active, &locked, &since, home) != 10) {
             unsigned a; if (sscanf(line, "seat active_uid=%u", &a) == 1) {} continue; }
+        utf8_clean(user); utf8_clean(home); utf8_clean(state);   /* cut above, and libdbus takes only whole characters */
         bool digits = id[0] != 0; for (char* p = id; *p; p++) if (!isdigit((unsigned char)*p)) digits = false;
         if (!digits || n.leader <= 0 || proc_uid(n.leader) != (long)n.uid) { logline("ignored session %s: leader %ld is not uid %u", id, n.leader, n.uid); continue; }
         if (!strcmp(id, "1")) boot_uid = n.uid;
@@ -239,6 +273,8 @@ static void refresh(void) {
         logline("session %s of uid %u ended", id, uid);
     }
 }
+/* Something may have changed: ask Aurora soon, but at most ten times a second (once a second while it does not answer) */
+static void refresh_soon(void) { uint64_t at = refreshed_at + (aurora_fresh ? 100000 : 1000000); if (at < next_refresh) next_refresh = at; }
 /* The session a process belongs to: its ancestry up to a session leader (the agent; pid 1 = the desktop user's
  * session), else XDG_SESSION_ID in its environment; always only a session of the process's own user. */
 static struct session* session_of_pid(long pid) {
@@ -277,8 +313,9 @@ static bool identify(DBusMessage* m, struct caller* c) {
 /* polkit-like defaults (see the header); "challenge" means an administrator's authentication would be needed. */
 static int authorize(const char* action, const struct caller* c) {
     if (c->uid == 0) return AUTH_YES;
-    bool in_active = c->session && c->session->active;
-    if (!strcmp(action, "power") || !strcmp(action, "sleep")) return in_active ? AUTH_YES : AUTH_CHALLENGE;
+    bool in_active = on_seat(c->session);
+    /* who else is signed in only Aurora knows: without its answer it takes an administrator */
+    if (!strcmp(action, "power") || !strcmp(action, "sleep")) return in_active && aurora_fresh ? AUTH_YES : AUTH_CHALLENGE;
     if (!strcmp(action, "multiple-sessions") || !strcmp(action, "ignore-inhibit") || !strcmp(action, "manage")) return AUTH_CHALLENGE;
     if (!strcmp(action, "inhibit")) return c->session || user_has_sessions(c->uid, NULL) ? AUTH_YES : AUTH_CHALLENGE;
     if (!strcmp(action, "chvt")) return in_active ? AUTH_YES : AUTH_CHALLENGE;
@@ -497,6 +534,7 @@ static bool append_property(DBusMessageIter* it, const char* iface, const char* 
 /* ---------------------------------------------------------------- method helpers */
 static DBusHandlerResult reply_error(DBusMessage* m, const char* name, const char* format, ...) {
     char text[300]; va_list list; va_start(list, format); vsnprintf(text, sizeof(text), format, list); va_end(list);
+    utf8_clean(text);   /* a "%.40s" of the client's text, or the end of the buffer, cuts characters */
     DBusMessage* r = dbus_message_new_error(m, name, text); if (r) { dbus_connection_send(bus, r, NULL); dbus_message_unref(r); }
     return DBUS_HANDLER_RESULT_HANDLED;
 }
@@ -737,14 +775,17 @@ static void kill_session(struct session* s, bool leader_only, int number) {   /*
 static bool session_command(const char* verb, const struct session* s) { char line[64]; snprintf(line, sizeof(line), "%s %s\n", verb, s->id); return aurora_request(line, NULL, 0); }
 
 /* ---------------------------------------------------------------- devices (TakeDevice) */
-static int open_device(const struct session* s, unsigned major, unsigned minor) {
+static int open_device(const struct session* s, unsigned major, unsigned minor) {   /* EACCES: the seat is another session's, before or after the open */
+    if (!on_seat(s)) { errno = EACCES; return -1; }
     static const char* const nodes[] = {"/dev/input/event0", "/dev/input/event1", "/dev/input/event2", "/dev/input/event3", "/dev/dri/card0", "/dev/dri/card1", "/dev/dri/renderD128"};
     for (unsigned i = 0; i < sizeof(nodes) / sizeof(*nodes); i++) {
         struct stat st; if (stat(nodes[i], &st) || !S_ISCHR(st.st_mode) || major(st.st_rdev) != major || minor(st.st_rdev) != minor) continue;
         /* opened with the session user's file-system identity: the kernel's seat revokes input readers on a switch */
         setfsuid(s->uid); setfsgid(s->gid);
         int fd = open(nodes[i], (major == 13 ? O_RDONLY : O_RDWR) | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
-        int error = errno; setfsuid(0); setfsgid(0); errno = error; return fd;
+        int error = errno; setfsuid(0); setfsgid(0);
+        if (fd >= 0 && !on_seat(s)) { close(fd); fd = -1; error = EACCES; }
+        errno = error; return fd;
     }
     errno = ENODEV; return -1;
 }
@@ -912,7 +953,7 @@ static DBusHandlerResult manager_method(DBusMessage* m, struct caller* c, const 
             return reply_error(m, E_ARGS, "%s", member);
         if (strcmp(seat, "seat0") && strcmp(seat, "self") && strcmp(seat, "auto") && seat[0]) return reply_error(m, E_NO_SEAT, "No seat '%.40s' known", seat);
         struct session* s = session_arg(id, c); if (!s) return reply_error(m, E_NO_SESSION, "No session '%.40s' known", id);
-        int v = authorize("chvt", c); if (v != AUTH_YES && c->uid != s->uid) return auth_error(m, v, "switch sessions");
+        int v = authorize("chvt", c); if (v != AUTH_YES) return auth_error(m, v, "switch sessions");
         if (!s->active && !session_command("session-activate", s)) return reply_error(m, "org.freedesktop.DBus.Error.Failed", "the display server refused");
         refresh(); return reply_empty(m);
     }
@@ -973,7 +1014,7 @@ static DBusHandlerResult session_method(DBusMessage* m, struct caller* c, struct
     dbus_bool_t b; dbus_uint32_t major, minor, value; const char *who, *subsystem, *name; dbus_int32_t number;
     bool own = own_or_root(c, s);
     if (!strcmp(member, "Activate")) { if (!exact(m, "")) return reply_error(m, E_ARGS, "Activate()");
-        if (!own && authorize("chvt", c) != AUTH_YES) return auth_error(m, AUTH_CHALLENGE, "switch sessions");
+        if (authorize("chvt", c) != AUTH_YES) return auth_error(m, AUTH_CHALLENGE, "switch sessions");
         if (!s->active && !session_command("session-activate", s)) return reply_error(m, "org.freedesktop.DBus.Error.Failed", "the display server refused"); refresh(); return reply_empty(m); }
     if (!strcmp(member, "Lock") || !strcmp(member, "Unlock")) { if (!exact(m, "")) return reply_error(m, E_ARGS, "%s()", member);
         if (!own) return auth_error(m, authorize("lock-sessions", c), member);
@@ -998,7 +1039,7 @@ static DBusHandlerResult session_method(DBusMessage* m, struct caller* c, struct
         if (!exact(m, "ssu") || !args(m, DBUS_TYPE_STRING, &subsystem, DBUS_TYPE_STRING, &name, DBUS_TYPE_UINT32, &value, DBUS_TYPE_INVALID)) return reply_error(m, E_ARGS, "SetBrightness(ssu)");
         if (strcmp(subsystem, "backlight") && strcmp(subsystem, "leds")) return reply_error(m, E_ARGS, "Invalid subsystem %.40s", subsystem);
         if (!name[0] || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..") || strlen(name) > 64) return reply_error(m, E_ARGS, "Invalid device name");
-        if (!(c->uid == 0 || (c->uid == s->uid && s->active))) return reply_error(m, E_ACCESS, "Not the active session");
+        if (!(c->uid == 0 || (c->uid == s->uid && on_seat(s)))) return reply_error(m, E_ACCESS, "Not the active session");
         char path[160], text[24]; snprintf(path, sizeof(path), "/sys/class/%s/%s/brightness", subsystem, name);
         int fd = open(path, O_WRONLY | O_CLOEXEC); if (fd < 0) return reply_error(m, E_NO_DEVICE, "No such device %.64s", name);
         int n = snprintf(text, sizeof(text), "%u", (unsigned)value); bool ok = write(fd, text, (size_t)n) == n; int error = errno; close(fd);
@@ -1008,6 +1049,7 @@ static DBusHandlerResult session_method(DBusMessage* m, struct caller* c, struct
     if (!strcmp(member, "TakeControl")) {
         if (!exact(m, "b") || !args(m, DBUS_TYPE_BOOLEAN, &b, DBUS_TYPE_INVALID)) return reply_error(m, E_ARGS, "TakeControl(b)");
         if (c->uid != s->uid && c->uid != 0) return reply_error(m, E_ACCESS, "Only the session's user may control it");
+        if (c->uid) return reply_error(m, E_BUSY, "Device or resource busy: the display server controls the session");
         if (s->controller[0] && strcmp(s->controller, c->sender) && !(b && c->uid == 0)) return reply_error(m, E_BUSY, "Device or resource busy: the session has a controller");
         if (s->controller[0] && strcmp(s->controller, c->sender)) controller_gone(s->controller);
         snprintf(s->controller, sizeof(s->controller), "%s", c->sender); logline("session %s: controller %s", s->id, c->sender); return reply_empty(m);
@@ -1027,8 +1069,9 @@ static DBusHandlerResult session_method(DBusMessage* m, struct caller* c, struct
         if (found) return reply_error(m, E_DEVICE_TAKEN, "Device already taken");
         if (major != 13 && major != 226) return reply_error(m, E_ARGS, "Only input (13) and DRM (226) devices");
         if (!slot) return reply_error(m, "org.freedesktop.DBus.Error.LimitsExceeded", "too many devices");
-        if (!s->active) return reply_error(m, E_ACCESS, "The session is not active: devices belong to the active session");
-        int fd = open_device(s, major, minor); if (fd < 0) return reply_error(m, E_NO_DEVICE, "%u:%u: %s", (unsigned)major, (unsigned)minor, strerror(errno));
+        int fd = open_device(s, major, minor);
+        if (fd < 0 && errno == EACCES) return reply_error(m, E_ACCESS, "The session is not active: devices belong to the active session");
+        if (fd < 0) return reply_error(m, E_NO_DEVICE, "%u:%u: %s", (unsigned)major, (unsigned)minor, strerror(errno));
         DBusMessage* r = dbus_message_new_method_return(m); dbus_bool_t inactive = false;
         if (!r || !dbus_message_append_args(r, DBUS_TYPE_UNIX_FD, &fd, DBUS_TYPE_BOOLEAN, &inactive, DBUS_TYPE_INVALID)) { if (r) dbus_message_unref(r); close(fd); return DBUS_HANDLER_RESULT_NEED_MEMORY; }
         slot->used = true; slot->major = major; slot->minor = minor; slot->fd = fd; slot->paused = false;
@@ -1076,7 +1119,7 @@ static DBusHandlerResult handle(DBusConnection* connection, DBusMessage* m, void
     if (!strcmp(member, "ActivateSession")) {
         const char* id; if (!exact(m, "s") || !args(m, DBUS_TYPE_STRING, &id, DBUS_TYPE_INVALID)) return reply_error(m, E_ARGS, "ActivateSession(s)");
         struct session* target = session_arg(id, &c); if (!target) return reply_error(m, E_NO_SESSION, "No session '%.40s' known", id);
-        if (authorize("chvt", &c) != AUTH_YES && c.uid != target->uid) return auth_error(m, AUTH_CHALLENGE, "switch sessions");
+        if (authorize("chvt", &c) != AUTH_YES) return auth_error(m, AUTH_CHALLENGE, "switch sessions");
         if (!target->active && !session_command("session-activate", target)) return reply_error(m, "org.freedesktop.DBus.Error.Failed", "the display server refused");
         refresh(); return reply_empty(m);
     }
@@ -1086,7 +1129,7 @@ static DBusHandlerResult handle(DBusConnection* connection, DBusMessage* m, void
 }
 static DBusHandlerResult bus_filter(DBusConnection* connection, DBusMessage* m, void* data) {   /* a controller left the bus */
     (void)connection; (void)data;
-    if (dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged")) {
+    if (dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged") && dbus_message_has_sender(m, "org.freedesktop.DBus")) {   /* anybody can send us one */
         const char *name, *old, *new_owner;
         if (args(m, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old, DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID) && name[0] == ':' && !new_owner[0]) controller_gone(name);
     }
@@ -1123,7 +1166,6 @@ int main(void) {
     refresh();
     logline("ready on the system bus as %s (%u sessions)", BUS_NAME, session_count());
     int bus_fd = -1; dbus_connection_get_unix_fd(bus, &bus_fd);
-    uint64_t next_refresh = now_us(CLOCK_MONOTONIC) + 30000000;
     while (!stop) {
         dbus_connection_flush(bus);
         struct pollfd fds[4 + MAX_INHIBITORS]; struct inhibitor* owner[4 + MAX_INHIBITORS]; unsigned nf = 0;
@@ -1143,14 +1185,16 @@ int main(void) {
         while (dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS) {}
         if (ready > 0 && fds[1].revents) { char b[64]; while (read(child_pipe[0], b, sizeof(b)) > 0) {} int status; pid_t pid;
             while ((pid = waitpid(-1, &status, WNOHANG)) > 0) { if (pid == sleep_child) sleep_finished(status); else auth_reaped(pid, status); } }
-        if (ready > 0 && notify >= 0 && fds[2].revents) { char b[64]; while (recv(notify, b, sizeof(b), MSG_DONTWAIT) > 0) {} refresh(); }
+        if (ready > 0 && notify >= 0 && fds[2].revents) {   /* whoever it was: it only makes us ask Aurora */
+            char b[64]; for (int i = 0; i < 64 && recv(notify, b, sizeof(b), MSG_DONTWAIT) >= 0; i++) {}
+            refresh_soon(); }
         if (ready > 0 && uevent >= 0 && fds[3].revents) uevent_input(uevent);
         for (unsigned i = 4; ready > 0 && i < nf; i++) if (fds[i].revents && owner[i]->used) {   /* the holder closed its end (or wrote: ignored) */
             char b[64]; ssize_t n = read(owner[i]->fd, b, sizeof(b));
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) || (fds[i].revents & (POLLHUP | POLLERR))) release_inhibitor(owner[i]);
         }
         delay_check(); auth_timeouts();
-        if (now_us(CLOCK_MONOTONIC) >= next_refresh) { refresh(); next_refresh = now_us(CLOCK_MONOTONIC) + 30000000; }
+        if (now_us(CLOCK_MONOTONIC) >= next_refresh) refresh();
     }
     logline("stopping");
     for (int i = 0; i < MAX_INHIBITORS; i++) if (inhibitors[i].used) close(inhibitors[i].fd);

@@ -27,10 +27,18 @@ uint32_t hwnode_ready(unsigned device, const struct input_reader* reader) { abor
 void* hwnode_source(unsigned device, const struct input_reader* reader) { abort(); }
 void hwnode_stat(unsigned device, struct linux_stat* stat) { abort(); }
 volatile void* mmio_map(uint64_t physical, uint64_t size, unsigned cache) { abort(); }
+void mqueue_device_stat(unsigned device, struct linux_stat* stat) { abort(); }
+int mqueue_directory(uint64_t position, struct directory_item* item) { abort(); }
+int mqueue_lookup(const char* name) { abort(); }
 int64_t native_random_user(uint64_t address, uint64_t length) { abort(); }
 void pty_device_stat(unsigned device, struct linux_stat* stat) { abort(); }
 int pty_directory(uint64_t position, struct directory_item* item) { abort(); }
 int pty_lookup(const char* name) { abort(); }
+void* random_event_source(void) { abort(); }
+int random_ioctl(uint64_t command, uint64_t argument) { abort(); }
+uint32_t random_poll(void) { abort(); }
+int64_t random_read_user(uint64_t address, uint64_t length, bool random_device, bool nonblock) { abort(); }
+int64_t random_write_user(uint64_t address, uint64_t length) { abort(); }
 int rtc_device_ioctl(uint64_t command, uint64_t argument) { abort(); }
 void rtc_device_open(struct input_reader* reader) { abort(); }
 int rtc_device_open_check(uint64_t flags) { abort(); }

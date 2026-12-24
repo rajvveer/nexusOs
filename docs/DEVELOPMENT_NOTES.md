@@ -1259,7 +1259,10 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   One session is active: other sessions' windows are parked, the clipboard is cleared on every switch, the control
   socket answers root + the active user only, the console devices follow the active user (kernel `seat.c`:
   `prctl(PR_NEXUS_SEAT)` by pid 1; input/fb/sound opens of other users fail; open input/fb descriptors of the previous
-  user are revoked (ENODEV), like EVIOCREVOKE). Menu N > Switch User... / Log Out... (appended LAST: tests click rows by
+  user are revoked (ENODEV), like EVIOCREVOKE). `/dev/input/event0` and `event1` carry what everybody types, passwords
+  included: only pid 1, root and logind's TakeDevice open them, not the active user's programs (as on Linux). A root
+  program with a user's fsuid is judged as that user, and a uinput device takes events only while its user has the seat.
+  Menu N > Switch User... / Log Out... (appended LAST: tests click rows by
   position), Tab on the lock screen = Switch User. **FAT roots** (the user's desktop disk): only the boot account (no
   set-ID bits, private-path rule in the kernel), documented; file privacy between users needs an ext4 root.
 - **logind** (`nexus_logind.c` = `/usr/lib/nexus/nexus-logind`, unit `services/nexus-logind.service`, policy
@@ -1267,7 +1270,11 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   (ListSessions/Users/Seats, GetSession*/GetUser*, Can*/PowerOff/Reboot/Suspend/Hibernate/HybridSleep,
   Inhibit (block/delay, 128/uid), PrepareForSleep/PrepareForShutdown, Lock/Unlock/Activate/Terminate, TakeControl /
   TakeDevice (revocable descriptors) / PauseDevice / ResumeDevice, properties). Seat truth = Aurora's `sessions`
-  command; `authorize()` is the seam for sec2's polkit-like broker (now: active session's user or root).
+  command, believed only from pid 1 (SO_PEERCRED: the socket lies in the user's folder), and the kernel's console user
+  at the moment of a device open, a power or a brightness request; `authorize()` is the seam for sec2's polkit-like
+  broker (now: active session's user or root). TakeControl is root's: Aurora is the controller of every session.
+  Text of clients that goes back into D-Bus passes `utf8_clean()` (`nexus_text.h`) in every daemon: libdbus ends the
+  program when a cut leaves half a character.
 - **Screen reader** (`aurora_reader.c/.h`, `aurora_a11y_bridge.c` = `/usr/libexec/aurora-a11y-bridge`,
   `a11y/orca-wayland`): Super+Alt+S (also on the lock screen) or System Settings > Accessibility > Screen reader starts
   Debian's Orca (`apt install orca`) for the active session's user. The bridge (1) exports the Aurora shell (menu bar +
@@ -2523,6 +2530,9 @@ core updates (kernel + Aurora + UEFI loader) come as signed bundles into A/B slo
   units. Journal `/var/log/journal/system.journal` (rotation, `/etc/nexus/journald.conf`) from unit output, syslog
   (`/dev/log`, sender pid from SCM_CREDENTIALS) and `/dev/kmsg`. `policy-rc.d` hands `invoke-rc.d` to nexusd (no SysV
   script ever runs). CLI `nexusctl start|stop|restart|status|enable|disable|logs ...` (socket `/run/nexus/control`).
+  Notify messages count only from the processes `NotifyAccess=` names or root (the kernel's SCM_CREDENTIALS), `MAINPID=`
+  and `PIDFile=` only for a live process of that unit; a user has at most 16 control connections, answers are buffered
+  (a client that does not read is dropped after 10 s) and a unit that was only asked about leaves the table again.
 - **Kernel** (new files `kmsg.c`, `timekeeping.c`, `uts.c`, `bootslot.c`; small hunks in kernel.c/process.c/
   credentials.c/ipc.c/procext.c/fsext.c/vdso.c): /dev/kmsg + syslog(2) (`dmesg`), settable/slewed CLOCK_REALTIME
   (adjtimex, clock_adjtime, clock_settime, settimeofday, vDSO `NXVDSO03`), sethostname/setdomainname, AF_UNIX

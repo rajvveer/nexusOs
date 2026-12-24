@@ -8,7 +8,8 @@
  *   XDG_SESSION_ID, LANG from /etc/default/locale, overrides), first-login home (0700, /etc/skel, XDG folders),
  *   /run/user/UID 0700 with the three sockets handed to pid 1 (clients connect, peer uid = the user), another user's
  *   files and runtime folder and /etc/shadow unreadable, a passwordless account;
- *   seat (prctl PR_NEXUS_SEAT): console devices for the console user only, readers of others revoked on a switch;
+ *   seat (prctl PR_NEXUS_SEAT): console devices for the console user only, readers of others revoked on a switch, the
+ *   keyboard not even for the console user's own programs;
  *   hostile agent records (bad counts, relative path, bad env, unterminated, oversized, garbage, descriptors attached);
  *   logout (a daemonized process too): every process of the user gone, runtime folder emptied, "bye"; an agent whose
  *   display server closes the socket logs out by itself.
@@ -70,9 +71,10 @@ static int probe(char** argv) {
     const char* name = argv[2]; unsigned uid = (unsigned)atoi(argv[3]), gid = (unsigned)atoi(argv[4]), extra = (unsigned)atoi(argv[5]);
     const char* id = argv[6]; bool first = atoi(argv[7]) != 0; const char* mode = argv[8];
     char home[64], run[64], path[160]; snprintf(home, sizeof(home), "/home/%s", name); snprintf(run, sizeof(run), "/run/user/%u", uid);
-    if (!strcmp(mode, "input")) {   /* the console user may open the keyboard once pid 1 made it the console user */
-        int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) pfail("console user cannot open /dev/input/event0: %s", strerror(errno)); else close(fd);
+    if (!strcmp(mode, "input")) {   /* once pid 1 made it the console user: its devices, but not the keyboard everybody types on */
+        int fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) pfail("console user cannot open /dev/fb0: %s", strerror(errno)); else close(fd);
+        expect_denied_open("/dev/input/event0", O_RDONLY | O_NONBLOCK);
         return probe_failures ? 1 : 0;
     }
     if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid) pfail("ids %u/%u %u/%u", getuid(), geteuid(), getgid(), getegid());
@@ -245,30 +247,31 @@ int main(int argc, char** argv) {
     CHECK("seat: invalid uid refused", prctl(PR_NEXUS_SEAT, 1, 0xFFFFFFFFUL, 0, 0) == -1 && errno == EINVAL, "errno %d", errno);
     CHECK("seat: unknown operation refused", prctl(PR_NEXUS_SEAT, 7, 0, 0, 0) == -1 && errno == EINVAL, "errno %d", errno);
     int report[2]; if (pipe(report)) return 1;
-    pid_t keeper = fork();   /* a process of the desktop user (not pid 1) holding the keyboard open across a switch */
+    pid_t keeper = fork();   /* a process of the desktop user (not pid 1) holding the framebuffer open across a switch */
     if (!keeper) {
         close(report[0]); char result[8] = "xxxxx";
-        int fd = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC); result[0] = fd >= 0 ? 'o' : 'e';
+        int fd = open("/dev/fb0", O_RDONLY | O_CLOEXEC); result[0] = fd >= 0 ? 'o' : 'e';
         result[1] = prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == -1 && errno == EPERM ? 'p' : 'P';
-        if (write(report[1], result, 2) != 2) _exit(1);
+        int keys = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC); result[2] = keys < 0 && errno == EACCES ? 'k' : 'K';
+        if (write(report[1], result, 3) != 3) _exit(1);
         sleep_ms(1500);   /* pid 1 switches the console user meanwhile */
-        char buf[64]; ssize_t r = read(fd, buf, sizeof(buf)); result[2] = r < 0 && errno == ENODEV ? 'r' : 'R';
-        struct pollfd p = {fd, POLLIN, 0}; result[3] = poll(&p, 1, 0) == 1 ? 'q' : 'Q';
-        int again = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC); result[4] = again < 0 && errno == EACCES ? 'a' : 'A';
-        if (write(report[1], result + 2, 3) != 3) _exit(1);
+        char buf[64]; ssize_t r = read(fd, buf, sizeof(buf)); result[3] = r < 0 && errno == ENODEV ? 'r' : 'R';
+        int again = open("/dev/fb0", O_RDONLY | O_CLOEXEC); result[4] = again < 0 && errno == EACCES ? 'a' : 'A';
+        if (write(report[1], result + 3, 2) != 2) _exit(1);
         _exit(0);
     }
-    close(report[1]); char first[2] = {0}, later[3] = {0};
-    if (read(report[0], first, 2) != 2) fail("seat keeper", "no report");
+    close(report[1]); char first[3] = {0}, later[2] = {0};
+    if (read(report[0], first, 3) != 3) fail("seat keeper", "no report");
     sleep_ms(300);
     int pid1_reader = open("/dev/input/event0", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     CHECK("seat: pid 1 sets the console user", prctl(PR_NEXUS_SEAT, 1, 1001, 0, 0) == 0 && prctl(PR_NEXUS_SEAT, 0, 0, 0, 0) == 1001, "errno %d", errno);
-    if (read(report[0], later, 3) != 3) fail("seat keeper", "no second report");
+    if (read(report[0], later, 2) != 2) fail("seat keeper", "no second report");
     waitpid(keeper, NULL, 0); close(report[0]);
-    CHECK("seat: the desktop user's process could open the keyboard while console user", first[0] == 'o', "%c", first[0]);
+    CHECK("seat: the desktop user's process could open the framebuffer while console user", first[0] == 'o', "%c", first[0]);
+    CHECK("seat: but not the keyboard, which carries what everybody types", first[2] == 'k', "%c", first[2]);
     CHECK("seat: a process other than pid 1 cannot set the console user", first[1] == 'p', "%c", first[1]);
-    CHECK("seat: its keyboard reader is revoked after the switch (ENODEV, poll ready)", later[0] == 'r' && later[1] == 'q', "%.2s", later);
-    CHECK("seat: it cannot open the keyboard again", later[2] == 'a', "%c", later[2]);
+    CHECK("seat: its reader is revoked after the switch (ENODEV)", later[0] == 'r', "%c", later[0]);
+    CHECK("seat: it cannot open the framebuffer again", later[1] == 'a', "%c", later[1]);
     { char b[64]; ssize_t r = read(pid1_reader, b, sizeof(b)); CHECK("seat: pid 1's reader is never revoked", pid1_reader >= 0 && (r >= 0 || errno == EAGAIN), "fd %d r %zd errno %d", pid1_reader, r, errno); }
     struct stat st; CHECK("seat: device nodes owned by the console user", !stat("/dev/input/event0", &st) && st.st_uid == 1001, "uid %u", st.st_uid);
     prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0);
@@ -322,7 +325,7 @@ int main(int argc, char** argv) {
     prctl(PR_NEXUS_SEAT, 1, 1001, 0, 0);
     const char* input_args[] = {"/bin/sessprobe", "probe", "alice", "1001", "1001", "2001", "2", "1", "input"};
     status = run_in(&alice, "probe2", input_args, 9, NULL, 0, 30000);
-    CHECK("alice: as console user she may open the keyboard", status == 0, "status %d", status);
+    CHECK("alice: as console user she may open the framebuffer, not the keyboard", status == 0, "status %d", status);
     prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0);
     /* hostile records: the agent answers every one and stays usable */
     {   const char* a1[] = {"run", "t1"}; const char* a2[] = {"run", "t2", "1", "relative/path", "0"}; const char* a3[] = {"run", "t3", "0", "0"};

@@ -12,11 +12,12 @@ automatic login). WORK/stage.qcow2 over it gets the tree's services, desktop, au
   hook   alice's terminal runs as alice; HOME/XDG_RUNTIME_DIR/XDG_SESSION_ID; home 0700 from /etc/skel + XDG folders;
          /run/user/1201 0700; nexus's file refused; logind: sessions, seat, session 2 active (Type wayland, Leader the
          agent), GetSessionByPID(terminal) = session 2, CanPowerOff yes for alice; console devices alice's, nexus's
-         processes refused (input device, alice's runtime folder, the control socket); hostile logind requests;
+         processes refused (input device, alice's runtime folder, the control socket); alice's own programs get neither
+         the keyboard's node nor the control of her session (it carries every password); hostile logind requests;
          an idle inhibitor reaches Aurora                                                          -> event checked1
   GUI    Switch User (aurora-app ctl switch-user in alice's terminal); the greeter: nexus signs in   -> gate nexus
   hook   nexus active, alice online; alice's terminal is not among the windows; logind Active flags; console nexus's;
-         alice's TakeDevice reader is revoked                                                      -> event checked2
+         the reader root took for alice's session (TakeDevice) is revoked                           -> event checked2
   GUI    Super+L, Tab (Switch User), alice's password: her session and terminal come back           -> gate back
   hook   alice active, her terminal listed again; a delay inhibitor + Suspend through logind: PrepareForSleep(true),
          the delay honoured, the machine sleeps                                                    (host wakes it)
@@ -86,12 +87,13 @@ do_seat() { $LT seat | tee /tmp/lt-seat.txt; grep -q 'SEAT ActiveSession=(2,/org
 do_alice_can() { cat /tmp/lt-alice.txt; grep -q 'CAN CanPowerOff yes' /tmp/lt-alice.txt && grep -q 'CAN CanHybridSleep na' /tmp/lt-alice.txt; }
 do_console() { u=$(stat -c %u /dev/input/event0) && echo "event0 owner $u" && [ "$u" = 1201 ]; }
 do_nexus_input() { ! as_nexus head -c 1 /dev/input/event0; }
+do_alice_input() { ! as_alice head -c 1 /dev/input/event0 && as_alice $LT take-device 13 64 1 | tee /tmp/lt-ctl.txt && grep -q 'DEVICE ERROR TakeControl .*OperationInProgress' /tmp/lt-ctl.txt; }
 do_nexus_runtime() { ! as_nexus ls /run/user/1201; }
 do_nexus_control() { out=$(as_nexus /bin/aurora-app ctl lock 2>&1); echo "$out"; echo "$out" | grep -q 'permission denied'; }
 do_root_control() { /bin/aurora-app ctl sessions | tee /tmp/as-sessions.txt; grep -q 'id=2 uid=1201 gid=1201 user=alice' /tmp/as-sessions.txt && grep -q 'state=active active=1' /tmp/as-sessions.txt; }
 do_hostile() { as_alice $LT hostile | tee /tmp/lt-hostile.txt; grep -q 'HOSTILE DONE' /tmp/lt-hostile.txt && ! grep -q 'HOSTILE .* FAIL' /tmp/lt-hostile.txt; }
 do_idle() { as_alice $LT inhibit idle block 12 > /tmp/lt-idle.txt 2>&1 & sleep 3; a=$(/bin/aurora-app ctl sessions | grep -o 'idle_inhibited=[01]'); wait; sleep 2; b=$(/bin/aurora-app ctl sessions | grep -o 'idle_inhibited=[01]'); cat /tmp/lt-idle.txt; echo "during $a after $b"; [ "$a" = idle_inhibited=1 ] && [ "$b" = idle_inhibited=0 ]; }
-do_take_device() { as_alice $LT take-device 13 64 600 > /tmp/lt-dev.txt 2>&1 & echo $! > /tmp/lt-dev.pid; sleep 4; cat /tmp/lt-dev.txt; grep -q 'DEVICE TAKEN 13:64' /tmp/lt-dev.txt; }
+do_take_device() { $LT take-device 13 64 600 2 > /tmp/lt-dev.txt 2>&1 & echo $! > /tmp/lt-dev.pid; sleep 4; cat /tmp/lt-dev.txt; grep -q 'DEVICE TAKEN 13:64' /tmp/lt-dev.txt; }
 do_nexus_active() { /bin/aurora-app ctl sessions | tee /tmp/as-s2.txt; grep -q 'id=1 uid=1000 gid=1000 user=nexus leader=1 state=active active=1' /tmp/as-s2.txt && grep -q 'id=2 uid=1201 .* state=online active=0' /tmp/as-s2.txt; }
 do_parked() { /bin/aurora-app ctl windows | tee /tmp/as-w.txt; ! grep -q 'app=nexus.terminal' /tmp/as-w.txt && grep -q 'session_uid=1000' /tmp/as-w.txt; }
 do_logind_switched() { $LT session 2 | grep -q 'SESSION Active=false' && $LT seat | grep -q 'SEAT ActiveSession=(1,'; }
@@ -122,12 +124,13 @@ check logind-seat do_seat
 check logind-Can-from-alice-session do_alice_can
 check console-devices-alice do_console
 check nexus-cannot-read-input do_nexus_input
+check alice-cannot-read-input-or-take-control do_alice_input
 check nexus-cannot-reach-alice-runtime do_nexus_runtime
 check nexus-control-refused do_nexus_control
 check root-sees-sessions do_root_control
 check logind-hostile do_hostile
 check idle-inhibitor-to-aurora do_idle
-check alice-TakeDevice do_take_device
+check root-TakeDevice-for-alice do_take_device
 $LT --log /tmp/lt-sig.txt watch 1800 > /dev/null 2>&1 &
 event checked1
 gate nexus
