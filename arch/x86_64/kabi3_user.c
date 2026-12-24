@@ -581,6 +581,60 @@ static void test_uring_misc(void) {
     PASS("io_uring misc: CQ overflow (NODROP), SQPOLL + NEED_WAKEUP, MSG_RING, registered ring fds, personality, IOWQ_MAX_WORKERS, restrictions, exit with requests in flight");
 }
 
+/* ---------------- io_uring and a Landlock sandbox ---------------- */
+/* A request runs as its submitter (credentials with their Landlock domain), whichever thread runs it: io-wq workers from
+ * before the sandbox, the thread that completes the request before it in a chain, another thread's io_uring_enter. */
+#define SAND "/tmp/k3sand"
+static int uring_open(struct ring* r, const char* path, int flags, unsigned sqe_flags, bool chained) {
+    struct io_uring_cqe c[2]; struct io_uring_sqe* s; int n = chained ? 2 : 1;
+    if (chained) { s = get_sqe(r); prep(s, IORING_OP_NOP, -1, NULL, 0, 0, 1); s->flags = IOSQE_IO_LINK | IOSQE_ASYNC; }
+    s = get_sqe(r); prep(s, IORING_OP_OPENAT, AT_FDCWD, path, 0600, 0, 2); s->open_flags = (unsigned)flags; s->flags = (uint8_t)sqe_flags;
+    if (submit_wait(r, (unsigned)n) < 0 || reap(r, c, n, 3000) != n) return -9999;
+    struct io_uring_cqe* e = find(c, n, 2); int res = e ? e->res : -9999;
+    if (res >= 0) close(res);
+    return res;
+}
+static struct ring* sand_ring; static pthread_barrier_t sand_gate; static volatile int sand_free;
+static void* sand_thread(void* argument) {   /* started before the sandbox: not part of it */
+    (void)argument; pthread_barrier_wait(&sand_gate);
+    sand_free = uring_open(sand_ring, SAND "/out/f", O_RDONLY, 0, false);
+    if (sand_free >= 0) sand_free = uring_open(sand_ring, SAND "/out/f", O_RDONLY, IOSQE_ASYNC, true);
+    return NULL;
+}
+static void test_uring_sandbox(void) {
+    mkdir(SAND, 0755); mkdir(SAND "/in", 0755); mkdir(SAND "/out", 0755);
+    const char* files[] = {SAND "/in/f", SAND "/out/f"};
+    for (int i = 0; i < 2; i++) { int fd = open(files[i], O_WRONLY | O_CREAT | O_TRUNC, 0644); CHECK(fd >= 0 && write(fd, "x", 1) == 1); close(fd); }
+    pid_t kid = fork(); CHECK(kid >= 0);
+    if (!kid) {
+        failures = 0;
+        struct ring r; if (ring_init(&r, 16, NULL)) _exit(2);
+        CHECK(uring_open(&r, SAND "/out/f", O_RDONLY, IOSQE_ASYNC, false) >= 0);   /* leaves an idle worker with the free identity */
+        sand_ring = &r; pthread_t t; pthread_barrier_init(&sand_gate, NULL, 2); CHECK(!pthread_create(&t, NULL, sand_thread, NULL));
+        struct { uint64_t fs, net; } attr = {1 << 1 | 1 << 2 | 1 << 3 | 1 << 5 | 1 << 8, 0};   /* WRITE_FILE, READ_FILE, READ_DIR, REMOVE_FILE, MAKE_REG */
+        int rules = (int)syscall(444, &attr, sizeof(attr), 0); CHECK(rules >= 0);
+        struct __attribute__((packed)) { uint64_t access; int32_t fd; } in = {attr.fs, open(SAND "/in", O_PATH)};
+        CHECK(!syscall(445, rules, 1, &in, 0) && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) && !syscall(446, rules, 0));
+        ERR(open(SAND "/out/f", O_RDONLY), EACCES);
+        const struct { unsigned flags; bool chained; } ways[] = {{0, false}, {IOSQE_ASYNC, false}, {0, true}, {IOSQE_ASYNC, true}, {IOSQE_IO_DRAIN, true}};
+        for (unsigned round = 0; round < 3; round++) for (unsigned i = 0; i < 5; i++) {
+            CHECK(uring_open(&r, SAND "/in/f", O_RDWR, ways[i].flags, ways[i].chained) >= 0);
+            CHECK(uring_open(&r, SAND "/out/f", O_RDONLY, ways[i].flags, ways[i].chained) == -EACCES);
+            CHECK(uring_open(&r, SAND "/out/new", O_WRONLY | O_CREAT, ways[i].flags, ways[i].chained) == -EACCES);
+        }
+        struct io_uring_cqe c; struct io_uring_sqe* s = get_sqe(&r); prep(s, IORING_OP_UNLINKAT, AT_FDCWD, SAND "/out/f", 0, 0, 3);
+        CHECK(submit_wait(&r, 1) == 1 && reap(&r, &c, 1, 3000) == 1 && c.res == -EACCES);
+        pthread_barrier_wait(&sand_gate); pthread_join(t, NULL); CHECK(sand_free >= 0);   /* Landlock is per thread: that one is free */
+        struct ring fresh; if (ring_init(&fresh, 8, NULL)) _exit(3);   /* a ring and workers made inside */
+        CHECK(uring_open(&fresh, SAND "/out/f", O_RDONLY, IOSQE_ASYNC, true) == -EACCES);
+        ring_exit(&fresh); ring_exit(&r); _exit(failures ? 1 : 0);
+    }
+    int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!access(SAND "/out/f", F_OK) && access(SAND "/out/new", F_OK));
+    unlink(SAND "/in/f"); unlink(SAND "/out/f"); rmdir(SAND "/in"); rmdir(SAND "/out"); rmdir(SAND);
+    PASS("io_uring in a Landlock sandbox: workers, chains and drains run as the thread that submitted them");
+}
+
 /* ---------------- exec of a multithreaded process (Linux de_thread) ---------------- */
 static void* sleeper(void* arg) { (void)arg; for (;;) pause(); return NULL; }
 static void test_exec_threads(const char* self) {
@@ -1858,6 +1912,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "poll")) test_uring_poll();
         if (!strncmp(only, "pollx", 5)) { int times = atoi(only + 5) > 0 ? atoi(only + 5) : 20; for (int i = 0; i < times && !failures; i++) test_uring_poll(); printf("[64] KABI3 pollx %d rounds, %d failures\n", times, failures); }   /* kabi3 r3: SMP repeat (POLL_REMOVE race) */
         if (!strcmp(only, "misc")) test_uring_misc();
+        if (!strcmp(only, "sandbox")) test_uring_sandbox();
         if (!strcmp(only, "audit")) test_audit(root);
         if (!strcmp(only, "liburing") && root) run_suite("/opt/uring", 30);
         if (!strcmp(only, "ltp") && root) run_ltp();
@@ -1871,7 +1926,7 @@ int main(int argc, char** argv) {
         if (!strncmp(only, "tcpspin", 7)) test_tcp_spin(atoi(only + 7) > 0 ? atoi(only + 7) : 1000);   /* kabi3 r3 */
         printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user"); return failures ? 1 : 0;
     }
-    test_uring_setup(); test_uring_files(); test_uring_poll(); test_uring_net(); test_uring_misc();
+    test_uring_setup(); test_uring_files(); test_uring_poll(); test_uring_net(); test_uring_misc(); test_uring_sandbox();
     test_exec_threads(argv[0]);
     test_rseq_glibc(); test_rseq_preempt();
     pid_t kid = fork(); CHECK(kid >= 0);

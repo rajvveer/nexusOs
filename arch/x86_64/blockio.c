@@ -17,6 +17,13 @@
  * The owner's next system call usually comes before a waiter it woke has run (a package manager reading and writing in
  * a loop), so without an order one busy task could keep the disk for a long time. The task that owned the path last
  * therefore lets those who wait go first: once, for at most GIVE_WAY_NS.
+ * A handler that reaches for user memory must not let any other handler run, not even an I/O-free one: it keeps pointers
+ * (to a task, a descriptor, a socket, a ring) that only the big lock protects, and an object freed meanwhile was a hole
+ * (security review, December 2026). Its accesses (accessible(), a fault inside a user copy, space_access(): kernel.c
+ * page_resolve_held) therefore poll the disk with the lock held. When another task owns the I/O path the access closes a
+ * gate and waits: only the owner goes on, up to its next consistent point (block_io_barrier, where it gives the path
+ * up); everybody else stops at the entry of the next system call or where they come back from a sleep (block_io_gate).
+ * This is rare, because a system call brings its user pages in before its handler starts (kernel.c touch_arguments).
  * I/O-free calls (process/time/signal/futex/scheduling queries, pipes, sockets, eventfd, poll/epoll, terminals, input
  * devices, timer descriptors, presenting a frame through KMS, anonymous
  * page faults) run concurrently with the sleeping owner. Request and queue state of every controller is touched only
@@ -41,8 +48,9 @@ bool fd_read_io_free(uint64_t fd);                                    /* kernel.
 static void* volatile owner;          /* cpu_self()->task of the I/O sequence in progress, NULL: none */
 static volatile bool owner_sleeping;  /* the owner sleeps in a disk wait (its big-lock release keeps the role) */
 static int completion_channel, barrier_channel, turn_channel;
-static uint64_t sleeps, barrier_waits, skipped, spins;
+static uint64_t sleeps, barrier_waits, skipped, spins, gate_waits;
 #define GIVE_WAY_NS 500000ULL
+static volatile unsigned gate;        /* handlers that wait for the owner in the middle of a user access */
 static void* volatile previous;       /* the task that owned the path last, while it has not given way since */
 static volatile unsigned waiting;     /* tasks inside block_io_barrier's wait */
 /* Page faults (code page-in, mapped files, swap-in) wait the first millisecond of a request spinning on their CPU (no
@@ -72,22 +80,30 @@ static inline void* self(void) { return cpu_self()->task; }
  * is switched out); any other spinlock would make CPUs spin, interrupts off, through the whole disk wait. */
 static bool may_sleep(void) { return self() && kernel_lock_held() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u); }
 bool block_io_busy(void) { void* o = owner; return o && o != self(); }
-static bool gives_way(void) { return waiting && !owner && previous == self(); }
-bool block_io_blocked(void) { return block_io_busy() || gives_way(); }
+bool block_io_gate_shut(void) { return gate != 0; }   /* lockdep.c */
+bool block_io_closed(void) { return gate && !task_in_user_access(); }
+static bool gives_way(void) { return waiting && !owner && previous == self() && !task_in_user_access(); }
+bool block_io_blocked(void) { return block_io_busy() || block_io_closed() || gives_way(); }
 bool block_io_owner_self(void) { void* o = owner; return o && o == self(); }
 void block_io_barrier(void) {
     if (!may_sleep()) return;   /* callers holding other locks did their barrier before taking them (space_access) */
     if (gives_way()) { previous = NULL; kernel_io_sleep(&turn_channel, native_clock_ns() + GIVE_WAY_NS); }
-    block_io_wait_owner();
+    do { block_io_gate(); block_io_wait_owner(); } while (block_io_closed());
+}
+/* Wait while a handler is in the middle of a user access. The owner that comes here gives the I/O path up by sleeping. */
+void block_io_gate(void) {
+    while (block_io_closed() && may_sleep()) { barrier_waits++; kernel_io_sleep(&barrier_channel, native_clock_ns() + 1000000ULL); }
 }
 /* The wait alone, without giving way. The block layer's entry (blockdev.c) uses it: a filesystem or page-cache operation
  * is half done there and this task does not own the I/O path yet, so a turn given at that point let another task fill
  * the same page-cache slots (a leaked page, and two frames for one page of a shared file mapping). */
 void block_io_wait_owner(void) {
     if (!may_sleep() || !block_io_busy()) return;
+    bool access = task_in_user_access(); if (access) { gate++; gate_waits++; }
     waiting++;
     do { barrier_waits++; kernel_io_sleep(&barrier_channel, native_clock_ns() + 1000000ULL); } while (block_io_busy());
     if (!--waiting) task_wake_channel(&turn_channel);
+    if (access && !--gate) task_wake_channel(&barrier_channel);   /* they run once this handler lets the big lock go */
 }
 /* A long operation (sync, write-back) is at a point where the filesystem and the page cache are consistent and no
  * pointer into them is kept: end this task's I/O sequence and let those who wait for the lock or the disk go first. */
@@ -106,6 +122,7 @@ bool block_io_sleep(void) {
     if (mode < 0) { mode = !boot_option("blockio.spin"); if (!mode) vga_print("[64] BLOCKIO disk waits keep the big lock (blockio.spin)\n"); }
     if (!enabled || !mode || !may_sleep() || pm_freezing()) return false;   /* system sleep: no new sleeping owner (pm.c) */
     if (owner && owner != t) return false;   /* a missing barrier: keep the old serialized wait (never two sequences) */
+    if (task_in_user_access()) return false;   /* a handler's user access: nobody else may run */
     if (in_fault(t) && native_clock_ns() - request_start < SPIN_FIRST_NS) {   /* page-in: short waits spin */
         static int unlocked = -1;
         if (unlocked < 0) unlocked = !boot_option("blockio.faultlock");
@@ -130,7 +147,7 @@ void block_io_unlocking(void) {
     if (owner && owner == self() && !owner_sleeping) { previous = owner; owner = NULL; task_wake_channel(&barrier_channel); }
 }
 /* Contexts without a task (BSP loop polls) must not start filesystem or block work while an owner sleeps. */
-bool block_io_defer(void) { if (!block_io_busy()) return false; skipped++; return true; }
+bool block_io_defer(void) { if (!block_io_busy() && !gate) return false; skipped++; return true; }
 void block_io_stats(uint64_t out[3]) { out[0] = sleeps; out[1] = barrier_waits; out[2] = skipped; }
 const void* block_io_barrier_channel(void) { return &barrier_channel; }   /* pm.c: is pid 1 held at the barrier */
 void block_io_enable(bool on) { enabled = on; }

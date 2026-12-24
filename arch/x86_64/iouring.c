@@ -152,7 +152,7 @@ struct iou_req {
     uint64_t deadline, interval, target; uint32_t repeats, tflags;
     uint64_t done;                         /* MSG_WAITALL progress */
     uint32_t bid, blen; uint64_t baddr; struct buf_group* group;   /* the selected provided buffer */
-    struct credentials* creds;             /* registered personality */
+    struct credentials* creds;             /* a registered personality, or its submitter's (keep_creds) */
 };
 struct ovf { struct ovf* next; uint64_t user_data; int32_t res; uint32_t flags; uint64_t big[2]; };
 struct rbuf { uint64_t addr, len, tag; };
@@ -655,7 +655,7 @@ static void timeout_fire(struct iou_req* q) {
         struct iou_req* t = q->lt_target; q->lt_target = NULL;
         if (t) {
             t->lt = NULL;
-            if (t->state == RQ_RUNNING) { t->cancelled = true; if (t->worker) task_io_worker_zap(t->worker); }
+            if (t->state == RQ_RUNNING || t->state == RQ_ISSUING) { t->cancelled = true; if (t->worker) task_io_worker_zap(t->worker); }   /* a thread is running it: that one completes it (settle) */
             else { poll_disarm(t); req_unlink_wq(t); complete(t, -125, 0, true); }
         }
         complete(q, -62, 0, false); return;   /* (not a failure: CQE_SKIP_SUCCESS hides it, io_req_task_link_timeout) */
@@ -690,16 +690,21 @@ static void req_unlink_wq(struct iou_req* q) {
         if (*link == q) { *link = q->qnext; if (w->tail == q) { w->tail = NULL; for (struct iou_req* p = w->head; p; p = p->qnext) w->tail = p; } break; }
     q->qnext = NULL;
 }
+/* Whose identity a request runs with (Linux io_init_req, io_prep_async_work): a registered personality, else its
+ * submitter's. The submitter issues a request itself; before the request waits for its chain, a drain, its file or a
+ * worker it takes a copy of the submitter's credentials (user, capabilities, Landlock domain) along, because from then
+ * on any thread may run it. */
+static int keep_creds(struct iou_req* q) {
+    int error = 0; if (!q->creds) q->creds = credentials_clone(credentials_current(), false, &error);
+    return q->creds ? 0 : error;
+}
 /* The submitter's context: an io-wq worker of its process runs `q` (blocking class, IOSQE_ASYNC, or a request
  * that must run in another process's context). */
 static void queue_async(struct iou_req* q) {
     struct iou_wq* w = wq_get(q->ring, q->pid);
     if (!w) { complete(q, -12, 0, true); return; }
     if (task_pid() != q->pid && !w->blockers && !w->poller) { complete(q, -125, 0, true); return; }   /* its process has no worker */
-    if (!q->creds && task_pid() == q->pid && !q->deferred) {   /* io_prep_async_work: the submitter's credentials now */
-        int error; q->creds = credentials_clone(credentials_current(), false, &error);
-        if (!q->creds) { complete(q, error, 0, true); return; }
-    }
+    int e = keep_creds(q); if (e) { complete(q, e, 0, true); return; }
     q->state = RQ_QUEUED; q->qnext = NULL;
     if (w->tail) w->tail->qnext = q; else w->head = q;
     w->tail = q;
@@ -823,10 +828,10 @@ static int64_t run(struct iou_req* q, bool nowait) {
     bool toggle = nowait && stream(q->file); uint64_t saved = 0;
     if (toggle) saved = fd_flags_exchange(q->file, fd_status_flags(q->file) | 0x800);
     int slot = override_set(q->file, q->file2);
-    struct credentials* previous = NULL;
-    if (q->creds) { int error; struct credentials* c = credentials_clone(q->creds, false, &error); if (c) previous = task_credentials_exchange(c); }
+    struct credentials *own = q->creds, *caller = NULL;   /* lent to this thread for the call: no copy that could fail */
+    if (own) { q->creds = NULL; caller = task_credentials_exchange(own); }
     int64_t res = slot < 0 ? -23 : do_call(q, nowait, addr, len);
-    if (previous) credentials_destroy(task_credentials_exchange(previous));
+    if (own) q->creds = task_credentials_exchange(caller);
     override_clear(slot);
     if (toggle) fd_flags_exchange(q->file, (fd_status_flags(q->file) & ~0x800ULL) | (saved & 0x800));
     if (q->sel && res < 0) buf_recycle(q);
@@ -846,23 +851,26 @@ static bool waitall(struct iou_req* q) { return (q->op == OP_RECV || q->op == OP
 /* The outcome of one attempt: complete, post a multishot CQE and continue, or wait (poll). Returns true while the
  * request still exists. */
 static bool settle(struct iou_req* q, int64_t res, bool nowait) {
+    if (q->cancelled && (res == -11 || res == -4)) res = -125;   /* cancelled while it ran (cancel_one, timeout_fire): it does not wait again */
     uint32_t direction = op_info[q->op] & F_IN ? 1 : 4;
     bool nonblock_file = q->file && (fd_status_flags(q->file) & 0x800) && !fd_nowait_capable(q->file);
     bool msg_op = q->op == OP_RECV || q->op == OP_SEND || q->op == OP_RECVMSG || q->op == OP_SENDMSG || q->op == OP_SEND_ZC || q->op == OP_SENDMSG_ZC;
     bool final = ((op_info[q->op] & F_RW) && (nonblock_file || (q->sqe.op_flags & 8))) || (msg_op && (q->sqe.op_flags & 0x40));
     if (res == -11 && nowait && stream(q->file) && !final) {   /* O_NONBLOCK (no FMODE_NOWAIT) / RWF_NOWAIT / MSG_DONTWAIT: -EAGAIN */
         if (q->op == OP_ACCEPT && (q->sqe.ioprio & 2) && !q->multishot) { complete(q, -11, 0, true); return false; }   /* IORING_ACCEPT_DONTWAIT */
-        poll_arm(q, q->op == OP_CONNECT ? 4 : direction);
-        if (task_pid() == q->pid) need_poller(q->ring);
-        return true;
+        if (!(res = keep_creds(q))) {
+            poll_arm(q, q->op == OP_CONNECT ? 4 : direction);
+            if (task_pid() == q->pid) need_poller(q->ring);
+            return true;
+        }
     }
-    if (q->multishot && res >= 0 && !(res == 0 && (q->op == OP_RECV || q->op == OP_READ_MULTISHOT))) {
+    if (q->multishot && res >= 0 && !(res == 0 && (q->op == OP_RECV || q->op == OP_READ_MULTISHOT)) && !q->cancelled && !keep_creds(q)) {
         if (!mshot_post(q, (int32_t)res, 0)) return false;
         poll_hook_arm(q, direction); kick(q);   /* retry at once, until -EAGAIN */
         if (task_pid() == q->pid) need_poller(q->ring);
         return true;
     }
-    if (waitall(q) && res > 0 && q->done + (uint64_t)res < q->sqe.len && !q->multishot) {
+    if (waitall(q) && res > 0 && q->done + (uint64_t)res < q->sqe.len && !q->multishot && !q->cancelled && !keep_creds(q)) {
         q->done += (uint64_t)res; poll_arm(q, direction); if (task_pid() == q->pid) need_poller(q->ring); return true;
     }
     if (waitall(q) && res >= 0) res += (int64_t)q->done;
@@ -926,7 +934,10 @@ static void execute(struct iou_req* q) {
     bool poll_first = (op_info[q->op] & (F_IN | F_OUT)) && stream(q->file) &&
                       (q->op == OP_RECV || q->op == OP_SEND || q->op == OP_RECVMSG || q->op == OP_SENDMSG || q->op == OP_ACCEPT) &&
                       (q->sqe.ioprio & (q->op == OP_ACCEPT ? 4 : 1));   /* IORING_RECVSEND_POLL_FIRST / IORING_ACCEPT_POLL_FIRST */
-    if (poll_first) { poll_arm(q, op_info[q->op] & F_IN ? 1 : 4); need_poller(r); return; }
+    if (poll_first) {
+        int e = keep_creds(q); if (e) { complete(q, e, 0, true); return; }
+        poll_arm(q, op_info[q->op] & F_IN ? 1 : 4); need_poller(r); return;
+    }
     if ((r->setup & SETUP_IOPOLL) && (op_info[q->op] & F_RW)) { complete(q, -95, 0, true); return; }
     q->state = RQ_ISSUING;
     res = run(q, true);
@@ -1038,13 +1049,9 @@ static int prep_check(struct iou_req* q) {
     }
     return 0;
 }
-/* Issue-time resolution (IORING_FEAT_LINKED_FILE): the files and the personality's credentials. */
+/* Issue-time resolution (IORING_FEAT_LINKED_FILE): the files. */
 static int prep_files(struct iou_req* q) {
     struct iou_ring* r = q->ring; struct sqe* s = &q->sqe;
-    if (s->personality) {
-        if (s->personality > r->npers || !r->pers[s->personality - 1]) return -22;
-        int error; q->creds = credentials_clone(r->pers[s->personality - 1], false, &error); if (!q->creds) return error;
-    }
     if (op_info[q->op] & F_FILE) {
         struct open_file* f;
         if (q->sflags & SQE_FIXED_FILE) {
@@ -1071,6 +1078,7 @@ static void issue(struct iou_req* q) {
     }
     if (!q->issued) { q->issued = true; r->inflight++; }
     if (task_pid() != q->pid) { q->deferred = true; queue_async(q); return; }   /* another process's context: its own workers */
+    q->state = RQ_ISSUING;   /* a linked timeout that fires meanwhile leaves it to this thread */
     int e = prep_files(q); if (e) { complete(q, e, 0, true); return; }
     execute(q);
 }
@@ -1086,6 +1094,7 @@ static void drain_check(struct iou_ring* r) {
 static void queue_chain(struct iou_req* q) {
     struct iou_ring* r = q->ring;
     if (r->defer || ((q->sflags & SQE_IO_DRAIN) && r->inflight)) {
+        int e = keep_creds(q); if (e) { complete(q, e, 0, true); return; }
         q->state = RQ_DEFER; q->qnext = NULL;
         if (r->defer_tail) r->defer_tail->qnext = q; else r->defer = q;
         r->defer_tail = q; return;
@@ -1371,6 +1380,8 @@ static uint32_t submit(struct iou_ring* r, uint32_t want, int* error) {
         q->next = r->reqs; if (r->reqs) r->reqs->prev = q;
         r->reqs = q; r->live++; r->gen++; done++;
         int bad = prep_check(q);
+        if (!bad && q->sqe.personality) q->creds = credentials_clone(r->pers[q->sqe.personality - 1], false, &bad);
+        else if (!bad && head && q->op != OP_LINK_TIMEOUT) bad = keep_creds(q);   /* the rest of a chain: whoever completes the one before issues it */
         if (bad) {   /* fails at once, with the chain it belongs to; submission stops (IORING_SETUP_SUBMIT_ALL: goes on) */
             if (head) { post(r, q->sqe.user_data, bad, 0, false); req_free(q); struct iou_req* h = head; head = tail = NULL; cancel_chain(h); }
             else complete(q, bad, 0, true);

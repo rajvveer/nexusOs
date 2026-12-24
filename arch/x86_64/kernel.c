@@ -796,15 +796,87 @@ static bool copy_into(uint64_t root, uint64_t va, const void* data, uint64_t n) 
     }
     return true;
 }
+/* One user page for a system call's handler (accessible(), a fault inside a user copy). The handler keeps pointers that
+ * only the big lock protects, so the lock is not let go for the disk (blockio.c) nor for memory: when none is free the
+ * access fails, and native_dispatch waits for the page once the handler is done and runs the call again. */
+static bool page_resolve_held(uint64_t page, bool write) {
+    uint64_t before = task_starved(); bool io_free = task_io_free(), outer = task_set_user_access(true);
+    task_set_starved(0);
+    bool ok = page_resolve(page, write, false), starved = task_starved() != 0;   /* reclaim.c reclaim */
+    task_set_user_access(outer); task_set_io_free(io_free);
+    task_set_starved(starved ? (page & ~(PAGE - 1)) | 2 | (write ? 1 : 0) : before);
+    return ok && !starved;
+}
+/* Bring user pages in where nothing is held: a disk read or a wait for memory lets other tasks run, as a fault in user
+ * mode does. Ends at the first page that cannot be had; the access itself then decides what that means. */
+bool user_touch(uint64_t a, uint64_t n, bool write) {
+    if (!n || !user_range(a, n)) return false;
+    for (uint64_t page = a & ~(PAGE - 1), end = a + n; page < end; page += PAGE)
+        for (unsigned attempt = 0; ; attempt++) {
+            uint64_t need = PRESENT | USER | (write ? WRITE : 0), *slot = pte(process_root, page, false);
+            if (slot && (*slot & need) == need) break;
+            if (attempt == 4096 || task_exiting() || !page_resolve(page, write, false)) return false;
+        }
+    return true;
+}
+/* A system call's arguments before its handler starts: the pages it will use that are not in memory (a file's, swapped
+ * ones; any missing page while memory is short) come in now, with the big lock let go for the disk. Fresh anonymous
+ * memory needs no wait and is left to the handler. The arguments may be anything, so nothing here is an error. */
+#define TOUCH_BYTES (64ULL << 20)
+static void touch_range(uint64_t a, uint64_t n, bool write) {
+    if (!n || !user_range(a, 1)) return;
+    if (n > TOUCH_BYTES) n = TOUCH_BYTES;
+    if (n > USER_END - a) n = USER_END - a;
+    struct vm_area* area = NULL;
+    for (uint64_t page = a & ~(PAGE - 1), end = a + n; page < end; page += PAGE) {
+        uint64_t *slot = pte(process_root, page, false), entry = slot ? *slot : 0;
+        if (entry & PRESENT) continue;
+        if (!area || page < area->start || page >= area->end) { area = area_find(page); if (!area) return; }
+        if (!area->memory && !area->file_backed && !area->image_segment && !swap_entry_is(entry) && !memory_pressure()) continue;
+        if (!user_touch(page, 1, write)) return;
+        area = NULL;   /* it may have slept */
+    }
+}
+static void touch_vectors(uint64_t vectors, uint64_t count, bool write) {
+    uint64_t left = TOUCH_BYTES;
+    if (count > 1024) return;
+    touch_range(vectors, count * 16, false);
+    for (uint64_t i = 0; i < count && left; i++) {
+        uint64_t v[2]; if (!user_range(vectors + i * 16, 16) || copy_from_user(v, (const void*)(vectors + i * 16), 16)) return;
+        if (v[1] > left) v[1] = left;
+        touch_range(v[0], v[1], write); left -= v[1];
+    }
+}
+static void touch_message(uint64_t message, bool write) {   /* struct msghdr */
+    uint64_t m[6]; touch_range(message, 56, false);
+    if (!user_range(message, 56) || copy_from_user(m, (const void*)message, 48)) return;
+    touch_range(m[0], (uint32_t)m[1] > 128 ? 128 : (uint32_t)m[1], write); touch_range(m[4], m[5] > 65536 ? 65536 : m[5], write);
+    touch_vectors(m[2], m[3], write);
+}
+static void touch_arguments(const struct registers* r) {
+    switch (r->rax) {
+    case 0: case 17: case 45: touch_range(r->rsi, r->rdx, true); return;    /* read, pread64, recvfrom */
+    case 1: case 18: case 44: touch_range(r->rsi, r->rdx, false); return;   /* write, pwrite64, sendto */
+    case 19: case 295: case 327: touch_vectors(r->rsi, r->rdx, true); return;    /* readv, preadv(2) */
+    case 20: case 296: case 328: touch_vectors(r->rsi, r->rdx, false); return;   /* writev, pwritev(2) */
+    case 46: case 47: touch_message(r->rsi, r->rax == 47); return;               /* sendmsg, recvmsg */
+    case 299: case 307:   /* recvmmsg, sendmmsg */
+        for (uint64_t i = 0; i < (uint32_t)r->rdx && i < 32; i++) touch_message(r->rsi + i * 64, r->rax == 299);
+        return;
+    }
+    const uint64_t arguments[6] = {r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9};
+    for (unsigned i = 0; i < 6; i++)   /* what looks like an address: its page, and the next one for a structure at the end */
+        if (arguments[i] >= 1ULL << 32 && arguments[i] < USER_END) touch_range(arguments[i], 256, false);
+}
 bool accessible(uint64_t a, uint64_t n, bool writable) {
     if (!user_range(a, n)) return false;
-    uint64_t end = a + n;
+    uint64_t end = a + n; bool held = task_in_call();
     for (uint64_t page = a & ~(PAGE - 1); page < end; page += PAGE) {
         uint64_t need = PRESENT | USER | (writable ? WRITE : 0);
         for (unsigned attempt = 0; ; attempt++) {   /* swap-in, then COW; direct reclaim asks for a retry (each one slept) */
             uint64_t* slot = pte(process_root, page, false);
             if (slot && (*slot & need) == need) break;
-            if (attempt == 4096 || task_exiting() || !page_resolve(page, writable, false)) return false;
+            if (attempt == 4096 || task_exiting() || !(held ? page_resolve_held(page, writable) : page_resolve(page, writable, false))) return false;
         }
     }
     return true;
@@ -825,6 +897,8 @@ static uint64_t present_pages(uint64_t physical, unsigned level, uint64_t base) 
  * copy of the page, which stays read-only; shared read-only and PROT_NONE mappings refuse. Returns the bytes copied. */
 int64_t space_access(struct address_space* space, uint64_t address, void* buffer, uint64_t count, bool write) {
     if (!space || space == &kernel_space) return 0;
+    bool call = task_in_call(), io_free = task_io_free(), outer = task_set_user_access(call);   /* a handler's access, as page_resolve_held */
+    task_set_starved(0);
     block_io_barrier();   /* faults below may read files: no other task may be inside a disk wait (blockio.c) */
     space_retain(space);   /* a fault may sleep on the disk while the last task of that space exits */
     bool locked = space_lock_other(space); struct address_space* saved = active_space; uint64_t done = 0;
@@ -837,7 +911,7 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
         for (unsigned attempt = 0; (!slot || (*slot & need) != need) && attempt < 4096 && !task_exiting(); attempt++) {
             active_space = space; bool ok = page_resolve(page, write && !force, false); active_space = saved;   /* fault in there */
             slot = pte(space->root, page, false);
-            if (!ok) break;
+            if (!ok || task_starved()) break;
         }
         if (!slot || (*slot & need) != need) break;
         if (*slot & MMIO) break;   /* possibly outside the direct map (a framebuffer above 4 GiB) */
@@ -851,6 +925,7 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
         done += part;
     }
     if (locked) spin_release(&space->vm_lock);
+    task_set_user_access(outer); task_set_starved(0); if (call) task_set_io_free(io_free);
     space_release(space);
     return (int64_t)done;
 }
@@ -1774,7 +1849,7 @@ static int lock_populate(uint64_t start, uint64_t end, bool ignore_errors) {
             cursor = next->start; continue;
         }
         if (!a->prot || lock_special(a)) { cursor = a->end; continue; }
-        if (!accessible(cursor, 1, false) && !ignore_errors) return -12;
+        if (!user_touch(cursor, 1, false) && !ignore_errors) return -12;
         cursor += PAGE;
     }
     return 0;
@@ -3739,7 +3814,8 @@ struct registers* native_dispatch(struct registers* r) {
             block_io_fault(true);
             bool resolved = USER_MODE(r) ? page_resolve(cr2, (r->error & 2) != 0, (r->error & 16) != 0) :
                             !(r->error & 24) && cpu_self()->task && kernel_lock_held() && user_range(cr2, 1) && !uaccess_smap_violation(r, cr2) &&
-                            spin_held(&active_space->vm_lock) && page_resolve(cr2, (r->error & 2) != 0, false);
+                            spin_held(&active_space->vm_lock) &&
+                            (task_in_call() ? page_resolve_held(cr2, (r->error & 2) != 0) : page_resolve(cr2, (r->error & 2) != 0, false));
             block_io_fault(false);
             if (resolved) return r;
         }
@@ -3828,12 +3904,14 @@ struct registers* native_dispatch(struct registers* r) {
         }
     }
     uint64_t wide[6]; uint16_t narrowed = kabi_narrow(r, wide);   /* int arguments ignore their upper halves (kabi.c) */
+    touch_arguments(r);   /* the last point where nothing is held: from here on a user access keeps the big lock (page_resolve_held) */
     bool io_free = syscall_io_free(r); task_set_io_free(io_free);   /* blockio.c: such calls run beside a sleeping disk wait */
-    if (!io_free && block_io_blocked()) {
+    if (io_free ? block_io_closed() : block_io_blocked()) {
         uint64_t waited = perfprof_on && task_pid() == 1 ? native_clock_ns() : 0;
-        block_io_barrier();
+        if (io_free) block_io_gate(); else block_io_barrier();
         if (waited) perfprof_wait("pid1-barrier", (uint16_t)r->rax, native_clock_ns() - waited);   /* perfprof.c: pid 1 */
     }
+    bool outer = task_set_in_call(true); task_set_starved(0);
     int64_t landlocked = landlock_users ? landlock_check(r) : 0;   /* landlock.c: the caller's domain allows it */
     if (landlocked) r->rax = (uint64_t)landlocked;
     else switch (r->rax) {
@@ -4213,6 +4291,12 @@ struct registers* native_dispatch(struct registers* r) {
     }
     }
     if (narrowed) kabi_restore(r, narrowed, wide);   /* the caller's registers, as the syscall ABI preserves them */
+    task_set_in_call(outer);
+    uint64_t starved = task_starved();
+    if (starved && !outer) {   /* no memory for a page the handler reached for: wait for it here, then run the call again */
+        task_set_starved(0); user_touch(starved & ~(PAGE - 1), 1, starved & 1);
+        if ((int64_t)r->rax == -14) { r->rax = call; r->rip -= 2; return native_syscall_finish(r, call); }
+    }
     if (inner) { task_set_io_free(false); block_io_barrier(); return r; }   /* io_uring: no restart, no signal delivery (iouring.c); the
                                                                              caller may go on into filesystem code (file release) */
     if (sandbox_trace) {   /* sbxtrace: namespace probes and calls */
@@ -4541,6 +4625,11 @@ static int argument_sizes(uint64_t vector, int* count, uint64_t* bytes) {
 }
 /* Real, effective and filesystem user then group IDs. Linux begin_new_exec/commit_creds: an exec by a caller whose
  * effective IDs differ from its real ones, or one that changes effective/filesystem IDs (set-ID), is not dumpable. */
+void credentials_exec_setid(bool set_uid, uint32_t uid, bool set_gid, uint32_t gid);
+void native_exec_identity(const void* file, bool arm) {   /* process.c task_exec: no sleep between the two calls */
+    credentials_exec_setid(false, 0, false, 0);
+    if (arm) disk_exec_arm(file); else disk_exec_finished();
+}
 static void exec_ids(uint32_t ids[6]) {
     struct credentials* c = credentials_current();
     for (unsigned i = 0; i < 6; i++) ids[i] = credentials_kernel_id(c, i >= 3, i % 3 == 2 ? 3 : i % 3);
@@ -4623,9 +4712,7 @@ static int native_exec(struct registers* r, bool at) {
     if (!error) {
         if (unreadable) space_set_dumpable(loaded.space, false);
         uint32_t ids[6], now[6]; exec_ids(ids);
-        disk_exec_arm(&source.file);
-        error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached);
-        disk_exec_finished();
+        error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached, &source.file);
         if (error) space_release(loaded.space);
         else {
             exec_ids(now);

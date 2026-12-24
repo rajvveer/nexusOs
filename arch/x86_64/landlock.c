@@ -54,12 +54,9 @@
 struct fs_rule { struct fs_rule* next; uint64_t access; unsigned length; char path[]; };
 struct net_rule { struct net_rule* next; uint64_t access; uint16_t port; };
 struct ruleset { unsigned references; uint64_t handled_fs, handled_net, watermark; struct fs_rule* fs; struct net_rule* net; };
-struct domain { unsigned references, layers; struct ruleset* layer[MAX_LAYERS]; };
-struct binding { struct binding* next; uint32_t tid; struct domain* domain; };
-static struct kslab binding_slab = {.size = sizeof(struct binding)};
+struct landlock_domain { unsigned references, layers; struct ruleset* layer[MAX_LAYERS]; };
 static struct kslab net_slab = {.size = (sizeof(struct net_rule) + 7) & ~7U};
-static struct binding* bindings;
-unsigned landlock_users;   /* bound threads: kernel.c skips landlock_check while 0 */
+unsigned landlock_users;   /* credentials with a domain: kernel.c skips landlock_check while 0 */
 
 uint64_t fd_description_id(struct open_file* description);   /* kernel.c */
 uint64_t fd_next_description_id(void);
@@ -96,34 +93,19 @@ static struct ruleset* ruleset_copy(const struct ruleset* source) {   /* the imm
     for (struct net_rule* n = source->net; n; n = n->next) if (!rule_add_net(r, n->port, n->access)) { ruleset_put(r); return NULL; }
     r->watermark = fd_next_description_id(); return r;
 }
-static void domain_put(struct domain* d) {
-    if (!d || --d->references) return;
+/* A domain belongs to credentials (credentials.c), as in Linux: copies of them - a new thread or process, an io_uring
+ * worker, a request that runs with its submitter's credentials - carry it, so no other thread can act without it. */
+void landlock_retain(struct landlock_domain* d) { if (d) { d->references++; landlock_users++; } }
+void landlock_release(struct landlock_domain* d) {
+    if (!d) return;
+    landlock_users--; if (--d->references) return;
     for (unsigned i = 0; i < d->layers; i++) ruleset_put(d->layer[i]);
     kfree(d, sizeof(*d));
 }
-static struct domain* domain_of(uint32_t tid) {
-    for (struct binding* b = bindings; b; b = b->next) if (b->tid == tid) return b->domain;
-    return NULL;
-}
-static bool bind_thread(uint32_t tid, struct domain* d) {   /* takes a reference of d */
-    for (struct binding* b = bindings; b; b = b->next) if (b->tid == tid) { domain_put(b->domain); b->domain = d; return true; }
-    struct binding* b = kslab_alloc(&binding_slab); if (!b) return false;
-    b->tid = tid; b->domain = d; b->next = bindings; bindings = b; landlock_users++; return true;
-}
-void landlock_fork(uint32_t parent, uint32_t child) {   /* process.c task_clone */
-    if (!landlock_users) return;
-    struct domain* d = domain_of(parent); if (!d) return;
-    d->references++; if (!bind_thread(child, d)) domain_put(d);
-}
-void landlock_exit(uint32_t tid) {   /* process.c: the thread's resources go */
-    if (!landlock_users) return;
-    for (struct binding** link = &bindings; *link; link = &(*link)->next)
-        if ((*link)->tid == tid) { struct binding* b = *link; *link = b->next; domain_put(b->domain); kslab_free(&binding_slab, b); landlock_users--; return; }
-}
 /* process.c ptrace/inspection: into the same or a nested domain only (Linux hook_ptrace_access_check) */
-bool landlock_ptrace_allowed(uint32_t tracer, uint32_t tracee) {
+bool landlock_ptrace_allowed(const struct credentials* tracer, const struct credentials* tracee) {
     if (!landlock_users) return true;
-    struct domain *a = domain_of(tracer), *b = domain_of(tracee);
+    struct landlock_domain *a = credentials_landlock(tracer), *b = credentials_landlock(tracee);
     if (!a) return true;
     if (!b || b->layers < a->layers) return false;
     for (unsigned i = 0; i < a->layers; i++) if (a->layer[i] != b->layer[i]) return false;
@@ -198,14 +180,13 @@ static int64_t restrict_self_call(uint64_t ruleset_fd, uint64_t flags) {
     struct open_file* f = fd_lookup(ruleset_fd); if (!f) return -9;
     struct ruleset* r = fd_object(f, &ruleset_operations); if (!r) return -77;
     if ((fd_status_flags(f) & 3) == 1) return -1;   /* not readable: EPERM (FMODE_CAN_READ) */
-    struct domain* old = domain_of(task_tid());
+    struct landlock_domain* old = credentials_landlock(self);
     if (old && old->layers >= MAX_LAYERS) return -7;
-    struct domain* d = kalloc(sizeof(*d)); if (!d) return -12;
-    memset(d, 0, sizeof(*d)); d->references = 1;
+    struct landlock_domain* d = kalloc(sizeof(*d)); if (!d) return -12;
+    memset(d, 0, sizeof(*d)); landlock_retain(d);
     for (unsigned i = 0; old && i < old->layers; i++) { d->layer[i] = old->layer[i]; d->layer[i]->references++; d->layers++; }
-    if (!(d->layer[d->layers] = ruleset_copy(r))) { domain_put(d); return -12; }
-    d->layers++;
-    if (!bind_thread(task_tid(), d)) { domain_put(d); return -12; }
+    if (!(d->layer[d->layers] = ruleset_copy(r))) { landlock_release(d); return -12; }
+    d->layers++; credentials_set_landlock(self, d);
     return 0;
 }
 int64_t landlock_call(struct registers* r) {
@@ -228,7 +209,7 @@ static uint64_t granted(const struct ruleset* layer, const char* path) {
 }
 static uint64_t handled(const struct ruleset* layer) { return layer->handled_fs ? layer->handled_fs | FS_REFER : 0; }   /* REFER: always */
 /* every layer that existed when `id` was opened (id 0: all layers) allows `access` on path */
-static bool allowed(const struct domain* d, const char* path, uint64_t access, uint64_t id) {
+static bool allowed(const struct landlock_domain* d, const char* path, uint64_t access, uint64_t id) {
     for (unsigned i = 0; i < d->layers; i++) {
         const struct ruleset* l = d->layer[i];
         if (id && id < l->watermark) continue;
@@ -237,7 +218,7 @@ static bool allowed(const struct domain* d, const char* path, uint64_t access, u
     }
     return true;
 }
-static bool handles_fs(const struct domain* d) { for (unsigned i = 0; i < d->layers; i++) if (d->layer[i]->handled_fs) return true; return false; }
+static bool handles_fs(const struct landlock_domain* d) { for (unsigned i = 0; i < d->layers; i++) if (d->layer[i]->handled_fs) return true; return false; }
 static void parent_of(const char* path, char* out) {
     strcpy(out, path); char* slash = NULL;
     for (char* c = out; *c; c++) if (*c == '/') slash = c;
@@ -264,8 +245,8 @@ static int resolve(uint64_t directory, uint64_t address, bool follow, char* path
     struct linux_stat st; *exists = !kernel_resolved_stat(path, bound, follow, &st); *mode = *exists ? st.mode : 0;
     return 0;
 }
-static int64_t check(const struct domain* d, const char* path, uint64_t access) { return allowed(d, path, access, 0) ? 0 : -13; }
-static int64_t check_open(const struct domain* d, uint64_t directory, uint64_t address, uint64_t flags) {
+static int64_t check(const struct landlock_domain* d, const char* path, uint64_t access) { return allowed(d, path, access, 0) ? 0 : -13; }
+static int64_t check_open(const struct landlock_domain* d, uint64_t directory, uint64_t address, uint64_t flags) {
     if (flags & 0x200000) return 0;   /* O_PATH */
     char path[FAT32_PATH_MAX]; bool exists; uint32_t mode;
     if (resolve(directory, address, !(flags & 0x20000) && !((flags & 0xC0) == 0xC0), path, &exists, &mode)) return 0;
@@ -282,7 +263,7 @@ static int64_t check_open(const struct domain* d, uint64_t directory, uint64_t a
     return check(d, path, access);
 }
 /* rename/link (Linux current_check_refer_path); exchange: RENAME_EXCHANGE */
-static int64_t check_refer(const struct domain* d, uint64_t old_dir, uint64_t old_address, uint64_t new_dir, uint64_t new_address,
+static int64_t check_refer(const struct landlock_domain* d, uint64_t old_dir, uint64_t old_address, uint64_t new_dir, uint64_t new_address,
                            bool follow_old, bool removable, bool exchange) {
     char old_path[FAT32_PATH_MAX], new_path[FAT32_PATH_MAX], old_parent[FAT32_PATH_MAX], new_parent[FAT32_PATH_MAX];
     bool old_exists, new_exists; uint32_t old_mode, new_mode;
@@ -305,17 +286,17 @@ static int64_t check_refer(const struct domain* d, uint64_t old_dir, uint64_t ol
     }
     return denied ? -13 : exdev ? -18 : 0;
 }
-static int64_t check_parent(const struct domain* d, uint64_t directory, uint64_t address, uint64_t access) {
+static int64_t check_parent(const struct landlock_domain* d, uint64_t directory, uint64_t address, uint64_t access) {
     char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; bool exists; uint32_t mode;
     if (resolve(directory, address, false, path, &exists, &mode)) return 0;
     parent_of(path, parent); return check(d, parent, access);
 }
-static int64_t check_remove(const struct domain* d, uint64_t directory, uint64_t address, bool directory_only) {
+static int64_t check_remove(const struct landlock_domain* d, uint64_t directory, uint64_t address, bool directory_only) {
     char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; bool exists; uint32_t mode;
     if (resolve(directory, address, false, path, &exists, &mode) || !exists) return 0;
     parent_of(path, parent); return check(d, parent, directory_only ? FS_REMOVE_DIR : remove_right(mode));
 }
-static int64_t check_net(const struct domain* d, uint64_t fd, uint64_t address, uint64_t length, uint64_t access) {
+static int64_t check_net(const struct landlock_domain* d, uint64_t fd, uint64_t address, uint64_t length, uint64_t access) {
     bool net = false; for (unsigned i = 0; i < d->layers; i++) if (d->layer[i]->handled_net) net = true;
     struct open_file* f = fd_lookup(fd);
     if (!f) return 0;
@@ -352,7 +333,7 @@ static int64_t check_net(const struct domain* d, uint64_t fd, uint64_t address, 
 }
 /* native_dispatch, before the handler: 0, or the error the call fails with */
 int64_t landlock_check(struct registers* r) {
-    struct domain* d = domain_of(task_tid()); if (!d) return 0;
+    struct landlock_domain* d = credentials_landlock(credentials_current()); if (!d) return 0;
     switch (r->rax) {
     /* Linux hook_sb_mount/move_mount/sb_umount/sb_remount/sb_pivotroot: a Landlock-restricted thread may not change
      * the mount topology (a bind mount would sidestep its path rules) - sec3 audit; mount(2), umount2, pivot_root and

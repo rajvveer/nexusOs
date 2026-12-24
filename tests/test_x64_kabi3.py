@@ -47,7 +47,8 @@ fatput = module('fatput', ROOT / 'userland/fatput.py')
 ext4lib = module('ext4lib', ROOT / 'userland/ext4lib.py')
 EXPECT = [
     '[64] KABI3 PASS: io_uring setup', '[64] KABI3 PASS: io_uring files', '[64] KABI3 PASS: io_uring poll',
-    '[64] KABI3 PASS: io_uring net', '[64] KABI3 PASS: io_uring misc', '[64] KABI3 PASS: exec from a multithreaded process',
+    '[64] KABI3 PASS: io_uring net', '[64] KABI3 PASS: io_uring misc', '[64] KABI3 PASS: io_uring in a Landlock sandbox',
+    '[64] KABI3 PASS: exec from a multithreaded process',
     '[64] KABI3 PASS: rseq: glibc registration', '[64] KABI3 PASS: rseq: preemption', '[64] KABI3 PASS: rseq raw',
     '[64] KABI3 PASS: POSIX message queues', '[64] KABI3 PASS: openat2', '[64] KABI3 PASS: splice',
     '[64] KABI3 PASS: statmount/listmount', '[64] KABI3 PASS: kernel.io_uring_disabled',

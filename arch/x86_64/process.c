@@ -95,6 +95,8 @@ struct task {
     bool attach_stop;                           /* the SIGSTOP of PTRACE_ATTACH is queued and not yet taken */
     uint64_t traced_resumed;                    /* native_clock_ns() of the last ptrace resume (debug.kstack notes) */
     bool io_free;                               /* in a system call that never reaches a filesystem (blockio.c) */
+    bool in_call, user_access;                  /* inside a system call's handler; that handler waits for a user page (blockio.c) */
+    uint64_t starved;                           /* a handler's user access found no memory: page | write (kernel.c page_resolve_held) */
     bool uninterruptible;                       /* in task_sleep_uninterruptible (disk waits): /proc shows 'D' */
     uint64_t traced_sender;                     /* uid << 32 | pid of the tracer that resumed it (injected signals) */
     uint8_t seccomp_mode;                       /* seccomp.c: 0 disabled, 1 strict, 2 filter */
@@ -354,7 +356,7 @@ bool task_is_dumpable(uint32_t tid) {
 bool task_inspect_allowed(uint32_t tid) {
     struct task* t = find(tid);
     return t && t->state != ZOMBIE && ((current && current->process == t->process) ||
-           (credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) && (!current || landlock_ptrace_allowed(current->pid, tid))));
+           (credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) && (!current || landlock_ptrace_allowed(current->credentials, t->credentials))));
 }
 /* process_vm_readv (310) / process_vm_writev (311): rdi pid, rsi local iovecs, rdx their count, r10 remote iovecs,
  * r8 their count, r9 flags (0). The caller's own process always; another one under the ptrace attach rules
@@ -373,7 +375,7 @@ int64_t task_process_vm(struct registers* r, bool write) {
     if (!t || t->state == ZOMBIE || !t->space) return -3;
     if (t->process != current->process) {
         if (!credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) || !yama_attach_allowed(current, t) ||
-            !landlock_ptrace_allowed(current->pid, t->pid)) return -1;
+            !landlock_ptrace_allowed(current->credentials, t->credentials)) return -1;
     }
     uint8_t* bounce = (uint8_t*)page_alloc(); if (!bounce) return -12;   /* remote faults may sleep: no shared buffer */
     struct address_space* space = t->space; space_retain(space);         /* ... and the target may exit meanwhile */
@@ -514,7 +516,7 @@ static void release_exit_resources(struct task* t) {
     if (t->signals) { signals_destroy(t->signals); t->signals = NULL; }
     if (t->seccomp_filters) { seccomp_filter_release(t->seccomp_filters); t->seccomp_filters = NULL; }
     t->seccomp_mode = 0;
-    landlock_exit(t->pid); kabi_pdeath_forget(t->pid);
+    kabi_pdeath_forget(t->pid);
     if (t->space) { space_release(t->space); t->space = NULL; }
     if (t->allocation) { stack_give(t->allocation); t->allocation = 0; }
 }
@@ -555,6 +557,9 @@ void task_yield(void) {
 }
 /* Sleep on `channel` (big lock held by the caller). WAITING is published before the big lock is
  * released in task_yield, so a waker that needs only sched_lock cannot be missed. */
+/* Back in the middle of a system call after a sleep: what follows may be filesystem code (not inside another task's disk
+ * wait), and nothing may go on while another handler waits for a user page (blockio.c). */
+static void resumed(void) { if (current->io_free) block_io_gate(); else block_io_barrier(); }
 int task_wait_channel(void* channel) {
     if (!current || !channel) return -38;
     if (task_exiting() || signals_interrupt_pending()) return -4;
@@ -563,7 +568,7 @@ int task_wait_channel(void* channel) {
     sched_unlock();
     task_yield();
     sched_lock(); wait_unlink(current); current->channel = NULL; sched_unlock();
-    if (!current->io_free) block_io_barrier();   /* what follows may be filesystem code: not inside another task's disk wait */
+    resumed();
     return task_exiting() || signals_interrupt_pending() ? -4 : 0;
 }
 /* Before a sleep for something another running task is about to do (the other end of a pipe in mid-stream): wait a
@@ -578,7 +583,7 @@ void task_wait_briefly(const volatile unsigned* word, unsigned seen) {
     while (__atomic_load_n(word, __ATOMIC_RELAXED) == seen && native_clock_ns() < end)
         __asm__ volatile("sti; pause; cli" ::: "memory");   /* interrupts open, as in the lock's own spin */
     kernel_lock_acquire();
-    if (!current->io_free) block_io_barrier();
+    resumed();
 }
 /* A killable sleep (Linux TASK_KILLABLE): only exit or a fatal signal ends it, other signals leave it waiting. */
 bool signals_fatal_pending(void);
@@ -590,7 +595,7 @@ int task_wait_channel_killable(void* channel) {
     sched_unlock();
     task_yield();
     sched_lock(); wait_unlink(current); current->channel = NULL; sched_unlock();
-    if (!current->io_free) block_io_barrier();
+    resumed();
     return task_exiting() || signals_fatal_pending() ? -4 : 0;
 }
 int task_wait_until(void* channel, uint64_t deadline) {
@@ -660,7 +665,7 @@ static void terminate(void) {
     if (t->zapped && !t->process->exiting) { user_termination_signal = 0; user_result = 0; }   /* a thread exec or io-wq ended */
     /* What follows may run filesystem code (io_uring/AIO file release, exit_mm write-back, orphan inodes): never inside
      * another task's disk wait. A task killed in an I/O-free call (poll, futex, nanosleep) skipped the barrier. */
-    t->io_free = false; block_io_barrier();
+    t->io_free = t->in_call = false; block_io_barrier();
     clear_child_tid();
     {   /* kabi3: io_uring requests and workers of a process left without user threads end too (Linux io_uring_files_cancel) */
         struct process* q = t->process; bool last_user = !t->io_worker && q->threads - q->io_workers == 1;
@@ -949,6 +954,7 @@ struct registers* trap64(struct registers* r) {
         if (!USER_MODE(entry)) { if (took) kernel_lock_release(); return r; } /* kernel-mode exception */
     }
 leave:
+    current->in_call = false;
     if (!r || task_exiting()) {
         if (!big) { kernel_lock_acquire(); big = true; }
         if (!r) native_exit_trace(entry, user_termination_signal ? user_termination_signal : (user_result & 255) << 8);
@@ -1066,7 +1072,6 @@ int64_t task_clone(struct registers* r) {
     child->executable_inode = current->executable_inode; child->executable_deleted = current->executable_deleted;
     child->seccomp_mode = current->seccomp_mode; child->seccomp_filters = current->seccomp_filters; /* seccomp survives fork/clone */
     seccomp_filter_retain(child->seccomp_filters);
-    landlock_fork(current->pid, child->pid);   /* the Landlock domain too (landlock.c) */
     child->persona = current->persona;   /* personality(2) is inherited across fork/clone */
     child->mempolicy = current->mempolicy; child->ioprio = current->ioprio;   /* NUMA policy, I/O priority (kabi.c) */
     if (!(flags & 0x100) && current->rseq.area) { child->rseq = current->rseq; child->rseq.event = true; }   /* rseq_fork */
@@ -1178,11 +1183,16 @@ int task_unshare_call(uint64_t flags) {
     if (flags & (0x40000 | 0x08000000)) sysvipc_unshare_sem(p->pid);
     return 0;
 }
-int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct address_space* space, const char* executable, uint64_t inode, bool deleted) {
+int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct address_space* space, const char* executable, uint64_t inode, bool deleted, const void* file) {
     if (!current) return -38;
     if (current->process->threads != 1) { int error = task_kill_other_threads(); if (error) return error; }   /* Linux de_thread */
+    block_io_barrier();   /* what other tasks may be looking at (credentials, signals, the address space) goes below */
     struct descriptor_table* descriptors = fd_table_clone(current->descriptors, false); if (!descriptors) return -12;
+    /* The set-ID bits of `file` count for this exec alone: armed after the last sleep, taken back at once. (Armed before the
+     * wait for the other threads, they were given to whatever program another task started in between.) */
+    native_exec_identity(file, true);
     struct credentials* credentials = credentials_exec_traced(current->credentials, current->tracer ? current->tracer_credentials : NULL, space);
+    native_exec_identity(file, false);
     if (!credentials) { fd_table_release(descriptors); return -12; }
     struct signal_state* signals = signals_exec(current->signals);
     if (!signals) { credentials_destroy(credentials); fd_table_release(descriptors); return -12; }
@@ -1702,6 +1712,14 @@ bool task_space_held(struct address_space* space) {
     return false;
 }
 void task_set_io_free(bool io_free) { if (current) current->io_free = io_free; }
+bool task_io_free(void) { return current && current->io_free; }
+/* A system call's handler is running (native_dispatch), and it waits for a user page (page_resolve_held): blockio.c. */
+bool task_in_call(void) { return current && current->in_call; }
+bool task_set_in_call(bool on) { bool was = task_in_call(); if (current) current->in_call = on; return was; }
+bool task_in_user_access(void) { return current && current->user_access; }
+bool task_set_user_access(bool on) { bool was = task_in_user_access(); if (current) current->user_access = on; return was; }
+uint64_t task_starved(void) { return current ? current->starved : 0; }
+void task_set_starved(uint64_t page) { if (current) current->starved = page; }
 uint64_t task_yields(void) { return current ? current->voluntary + current->involuntary : 0; } /* changes when the task slept */
 /* Kernel threads (reclaim.c kswapd): scheduled like tasks but never in `tasks` (no PID, signals, reaping or /proc).
  * They start without the big lock and take it around their work (task_kernel_sleep waits without it). */
@@ -1842,6 +1860,7 @@ static int task_kill_other_threads(void) {
         sched_lock(); current->channel = &p->threads; current->state = WAITING; rq_remove(current); wait_link(current); sched_unlock();
         task_yield();
         sched_lock(); wait_unlink(current); current->channel = NULL; sched_unlock();
+        resumed();
     }
     return 0;
 }
@@ -2251,7 +2270,7 @@ int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t da
         if (t->process == current->process || t->tracer) return -1;
         if (!credentials_inspect_allowed(t->credentials, space_dumpable(t->space))) return -1;
         if (!yama_attach_allowed(current, t)) return -1;   /* Yama ptrace_scope: ancestor / CAP_SYS_PTRACE / PR_SET_PTRACER */
-        if (!landlock_ptrace_allowed(current->pid, t->pid)) return -1;   /* Landlock: the same or a nested domain */
+        if (!landlock_ptrace_allowed(current->credentials, t->credentials)) return -1;   /* Landlock: the same or a nested domain */
         int error = ptrace_link(t, current); if (error) return error;
         /* A tracee still inside its previous stop (resumed by that tracer's DETACH, not yet run) leaves it by itself
          * (traced_resume >= 0) and clears traced_stop: re-arming it here would park it there for good, unreported. */
@@ -2604,7 +2623,7 @@ bool task_attach_allowed(uint32_t tid) {
     struct task* t = find(tid);
     return t && current && t->state != ZOMBIE && (t->process == current->process ||
            (credentials_inspect_allowed(t->credentials, space_dumpable(t->space)) && yama_attach_allowed(current, t) &&
-            landlock_ptrace_allowed(current->pid, t->pid)));
+            landlock_ptrace_allowed(current->credentials, t->credentials)));
 }
 int64_t task_clone3(const struct clone3_request* request, struct registers* arguments) {   /* pidfd.c: clone3 */
     if (!current) return -38;

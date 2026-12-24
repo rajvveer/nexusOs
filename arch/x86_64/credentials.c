@@ -19,6 +19,7 @@ struct credentials {
     uint32_t uid[4], gid[4];
     uint64_t permitted, effective, inheritable, bounding, ambient;
     unsigned securebits; bool no_new_privs;
+    struct landlock_domain* landlock;   /* landlock.c: the sandbox goes where the credentials go (fork, io_uring workers) */
 };
 static struct user_namespace initial_namespace = {.groups_allowed = true};
 static struct credentials initial_credentials = {
@@ -35,6 +36,10 @@ static void groups_release(struct group_list* groups) {
 _Static_assert(sizeof(struct id_map) <= 4096 && sizeof(struct credentials) <= 4096, "credential allocation size");
 struct credentials* credentials_current(void) { return active; }
 bool credentials_no_new_privs(void) { return active->no_new_privs; }
+struct landlock_domain* credentials_landlock(const struct credentials* c) { return c ? c->landlock : NULL; }
+void credentials_set_landlock(struct credentials* c, struct landlock_domain* domain) {   /* takes over the caller's reference */
+    struct landlock_domain* old = c->landlock; c->landlock = domain; landlock_release(old);
+}
 void credentials_mark_no_new_privs(struct credentials* c) { if (c) c->no_new_privs = true; }
 /* /proc/PID/status (procext.c): CapInh, CapPrm, CapEff, CapBnd, CapAmb; returns NoNewPrivs */
 bool credentials_status_caps(const struct credentials* c, uint64_t caps[5]) {
@@ -151,7 +156,7 @@ struct credentials* credentials_clone(struct credentials* source, bool new_user_
     if (!source) source = &initial_credentials;
     *error = -12;
     struct credentials* copy = (void*)page_alloc(); if (!copy) return NULL;
-    *copy = *source; namespace_retain(copy->space);
+    *copy = *source; namespace_retain(copy->space); landlock_retain(copy->landlock);
     if (copy->groups) {
         if (copy->groups->references == 0xFFFFFFFFU) panic("supplementary group reference overflow");
         copy->groups->references++;
@@ -172,7 +177,7 @@ struct credentials* credentials_clone(struct credentials* source, bool new_user_
     }
     *error = 0; return copy;
 failed:
-    groups_release(copy->groups); namespace_release(copy->space); page_free((uint64_t)copy); return NULL;
+    landlock_release(copy->landlock); groups_release(copy->groups); namespace_release(copy->space); page_free((uint64_t)copy); return NULL;
 }
 /* setns(CLONE_NEWUSER) (Linux userns_install + set_cred_user_ns): new credentials in `target` with the full
  * capability set there. Re-entering the current namespace is EINVAL; CAP_SYS_ADMIN in the target is required. */
@@ -187,7 +192,7 @@ struct credentials* credentials_enter(struct credentials* source, struct user_na
 }
 void credentials_destroy(struct credentials* credentials) {
     if (!credentials || credentials == active || credentials == &initial_credentials) panic("invalid credential release");
-    groups_release(credentials->groups); namespace_release(credentials->space); page_free((uint64_t)credentials);
+    landlock_release(credentials->landlock); groups_release(credentials->groups); namespace_release(credentials->space); page_free((uint64_t)credentials);
 }
 /* POSIX file credentials (vfs.c) */
 bool credentials_in_group(struct credentials* c, uint32_t gid, bool real) {
