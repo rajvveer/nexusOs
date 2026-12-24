@@ -59,10 +59,17 @@ static long long read_number(const char* path) { char text[64]; return read_file
 /* ---- lateness statistics ---- */
 static uint64_t late_limit_ns = 20000000ULL;   /* one sleep may end at most this late (TCG on a loaded host) */
 struct stats { const char* name; unsigned n; uint64_t sum, max; uint64_t samples[64]; };
+/* How late the boot CPU's one-shot timer interrupts came at most since boot, in us (-1: not known): a late wake-up of that size was the
+ * machine's - a busy host lets a virtual CPU or its timer wait - and one with punctual interrupts is the kernel's. */
+static long long interrupt_late(void) {
+    static char text[8192]; char* at = read_file("/proc/timer_list", text, sizeof(text)) ? strstr(text, "event_late_max") : NULL;
+    if (at) at = strchr(at, ':');
+    return at ? strtoll(at + 1, NULL, 10) / 1000 : -1;
+}
 static void stats_add(struct stats* s, uint64_t wanted, uint64_t elapsed) {
     if (elapsed + 50000 < wanted) { fail("%s woke %llu us early (wanted %llu us)", s->name, (unsigned long long)((wanted - elapsed) / 1000), (unsigned long long)(wanted / 1000)); return; }
     uint64_t late = elapsed > wanted ? elapsed - wanted : 0;
-    if (late > late_limit_ns) fail("%s woke %llu us late (wanted %llu us)", s->name, (unsigned long long)(late / 1000), (unsigned long long)(wanted / 1000));
+    if (late > late_limit_ns) fail("%s woke %llu us late (wanted %llu us; the timer interrupt itself up to %lld us late)", s->name, (unsigned long long)(late / 1000), (unsigned long long)(wanted / 1000), interrupt_late());
     if (s->n < 64) s->samples[s->n] = late;
     s->n++; s->sum += late; if (late > s->max) s->max = late;
 }
@@ -72,7 +79,7 @@ static void stats_report(struct stats* s) {
     unsigned k = s->n < 64 ? s->n : 64; qsort(s->samples, k, sizeof(s->samples[0]), compare);
     say("LATENCY %s n=%u median_us=%llu mean_us=%llu max_us=%llu", s->name, s->n, (unsigned long long)(s->samples[k / 2] / 1000),
         (unsigned long long)(s->sum / s->n / 1000), (unsigned long long)(s->max / 1000));
-    if (s->samples[k / 2] > 5000000ULL) fail("%s median lateness %llu us", s->name, (unsigned long long)(s->samples[k / 2] / 1000));
+    if (s->samples[k / 2] > 5000000ULL) fail("%s median lateness %llu us (n=%u; timer interrupts up to %lld us late)", s->name, (unsigned long long)(s->samples[k / 2] / 1000), s->n, interrupt_late());
 }
 
 /* ---- idle measurement ---- */
@@ -327,20 +334,27 @@ static void accuracy(void) {
         start = mono();   /* before arming: the expiries count from the settime call */
         if (syscall(SYS_timerfd_settime, tfd, 0, &spec, NULL)) fail("timerfd_settime: %s", strerror(errno));
         uint64_t total = 0;
-        while (total < 10) { uint64_t n; if (read(tfd, &n, 8) != 8) { fail("timerfd read: %s", strerror(errno)); break; } total += n; }
-        stats_add(&tf, total * 10000000ULL, mono() - start); stats_report(&tf); close(tfd);
+        while (total < 10) {
+            uint64_t n; if (read(tfd, &n, 8) != 8) { fail("timerfd read: %s", strerror(errno)); break; }
+            total += n; stats_add(&tf, total * 10000000ULL, mono() - start);   /* every expiry: one sample is no median */
+        }
+        stats_report(&tf); close(tfd);
     }
     timer_t timer; struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1};
     signal(SIGUSR1, on_usr1);
     if (timer_create(CLOCK_MONOTONIC, &event, &timer)) {
         if (errno == ENOSYS) say("timer_create: ENOSYS (not in this kernel), skipped"); else fail("timer_create: %s", strerror(errno));
     } else {
-        struct itimerspec spec = {{0, 0}, {0, 30000000}}; usr1 = 0; start = mono();
-        if (timer_settime(timer, 0, &spec, NULL)) fail("timer_settime: %s", strerror(errno));
-        while (!usr1 && mono() - start < 2000000000ULL) pause();
-        struct stats pt = {.name = "posix_timer"}; stats_add(&pt, 30000000ULL, mono() - start); stats_report(&pt);
-        if (!usr1) fail("POSIX timer never fired");
-        timer_delete(timer);
+        sigset_t block, old; sigemptyset(&block); sigaddset(&block, SIGUSR1); sigprocmask(SIG_BLOCK, &block, &old);   /* it comes in ppoll only, not between the look and the sleep */
+        struct stats pt = {.name = "posix_timer"}; struct timespec rest = ts(2000000000ULL);
+        for (unsigned i = 0; i < 9; i++) {
+            struct itimerspec spec = {{0, 0}, {0, 30000000}}; usr1 = 0; start = mono();
+            if (timer_settime(timer, 0, &spec, NULL)) fail("timer_settime: %s", strerror(errno));
+            ppoll(NULL, 0, &rest, &old);
+            uint64_t took = mono() - start; if (!usr1) { fail("POSIX timer never fired"); break; }
+            stats_add(&pt, 30000000ULL, took);
+        }
+        stats_report(&pt); sigprocmask(SIG_SETMASK, &old, NULL); timer_delete(timer);
     }
 
     /* a wake-up after a long idle period (the tick was stopped meanwhile) */
