@@ -4,13 +4,18 @@ on wlan0, on the desktop disk.
 
 python -I tests/test_aurora_wifi.py [WORK] [--disk DESKTOP64.img] [--cache DIR] [--tcg] [--smp N]
 
-The desktop disk is used read only: a qcow2 overlay gets this tree's desktop.elf/aurora-app, the Wi-Fi programs and
-libraries of wifi-lock.json (extracted from the verified .debs of --cache, default D:\\nexustest\\pkgs\\wifi, into
-/usr/lib/nexus-wifitest with LD_LIBRARY_PATH: the disk's own libraries stay untouched; wpa_supplicant also as /usr/sbin/,
-where the Network app looks) and a script run as the desktop's application: two radios, hostapd on wlan1, then
-`aurora-app network --wifi connect NexusNet PASSPHRASE` (the Network app's own code) and the Network window. The window
-opens on its Wi-Fi page; the test checks what the page shows ("[64] AURORA WIFI PAGE ... state=COMPLETED
-ssid=NexusNet") and the screenshot (the green badge of the connected network); a wrong passphrase first must not connect.
+The desktop disk is used read only: a qcow2 overlay gets this tree's desktop.elf/aurora-app and its root services, the
+Wi-Fi programs and libraries of wifi-lock.json (extracted from the verified .debs of --cache, default
+D:\\nexustest\\pkgs\\wifi, into /usr/lib/nexus-wifitest with LD_LIBRARY_PATH: the disk's own libraries stay untouched;
+wpa_supplicant also as /usr/sbin/, where nexus-netd looks) and two scripts:
+  as root, where the desktop starts its network service (/usr/libexec/nexus-netd): two radios and hostapd on wlan1, which
+  the desktop user may not set up, then the real nexus-netd;
+  as the desktop's application (the desktop user, no capabilities): `aurora-app network --wifi scan`, then `connect
+  NexusNet PASSPHRASE` (the Network app's own code; nexus-netd runs wpa_supplicant and nexus-polkitd allows the change
+  without a question, the disk's accounts have no password) and the Network window.
+A wrong passphrase first must not connect; the right one must, and `connect` must name the security in use (WPA2). The
+window opens on its Wi-Fi page; the test checks what the page shows ("[64] AURORA WIFI PAGE ... state=COMPLETED
+ssid=NexusNet") and the screenshot (the green badge of the connected network).
 Own ports (desk_vm NEXUS_DESK_PORTS); no host network fixture.
 """
 from pathlib import Path, PurePosixPath
@@ -70,16 +75,23 @@ def soname_copies(files):
     return out
 
 
-SCRIPT = r'''#!/bin/sh
-L=/usr/lib/nexus-wifitest; export LD_LIBRARY_PATH=$L
+ROOT_SCRIPT = r'''#!/bin/sh
+L=/usr/lib/nexus-wifitest; PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH
 echo "add 2" > /proc/sys/net/nexus/wifi_sim; echo "WIFITEST sim $(tr '\n' ' ' < /proc/sys/net/nexus/wifi_sim | cut -c1-200)"
 printf 'interface=wlan1\ndriver=nl80211\nctrl_interface=/tmp/hostapd\nssid=NexusNet\nhw_mode=g\nchannel=1\nwpa=2\nwpa_passphrase=correct horse battery\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\n' > /tmp/hostapd.conf
-$L/hostapd -B -f /tmp/hostapd.log /tmp/hostapd.conf
-i=0; while ! grep -q AP-ENABLED /tmp/hostapd.log 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
+{
+LD_LIBRARY_PATH=$L $L/hostapd -B -f /tmp/hostapd.log /tmp/hostapd.conf
+i=0; while ! grep -q AP-ENABLED /tmp/hostapd.log 2>/dev/null && [ $i -lt 60 ]; do sleep 1; i=$((i + 1)); done
 grep -q AP-ENABLED /tmp/hostapd.log && echo "WIFITEST AP-ENABLED" || { echo "WIFITEST AP FAILED"; tail -5 /tmp/hostapd.log; }
-/bin/aurora-app network --wifi scan; sleep 6   # the Network app starts its own wpa_supplicant (/tmp/aurora-wpa)
+} &
+exec $L/nexus-netd
+'''
+SCRIPT = r'''#!/bin/sh
+i=0; seen=
+while [ -z "$seen" ] && [ $i -lt 40 ]; do seen=$(/bin/aurora-app network --wifi scan 2>&1 | grep '^NexusNet'); sleep 1; i=$((i + 1)); done
+echo "WIFITEST scan: $seen"
 echo "WIFITEST wrong: $(/bin/aurora-app network --wifi connect NexusNet 'not the passphrase' 2>&1 | tail -1)"
-sleep 12; echo "WIFITEST after-wrong: $(/bin/aurora-app network --wifi status 2>&1 | tr '\n' ' ')"
+sleep 2; echo "WIFITEST after-wrong: $(/bin/aurora-app network --wifi status 2>&1 | tr '\n' ' ')"
 /bin/aurora-app network --wifi forget NexusNet > /dev/null 2>&1
 echo "WIFITEST right: $(/bin/aurora-app network --wifi connect NexusNet 'correct horse battery' 2>&1 | tail -1)"
 i=0; while ! /bin/aurora-app network --wifi status 2>&1 | grep -q COMPLETED && [ $i -lt 40 ]; do sleep 1; i=$((i + 1)); done
@@ -100,6 +112,8 @@ for path in [p for p in files if p.startswith('usr/lib/nexus-wifitest/') and '.s
     base = path.rsplit('/', 1)[1]
     if base not in present: files['usr/lib/x86_64-linux-gnu/' + base] = files[path]
 files.update({'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'home/nexus/wifitest.sh': SCRIPT.encode(),
+              'usr/libexec/nexus-netd': ROOT_SCRIPT.encode(), 'usr/lib/nexus-wifitest/nexus-netd': OUT / 'nexus-netd.elf',
+              'usr/libexec/nexus-polkitd': OUT / 'nexus-polkitd.elf', 'usr/libexec/nexus-auth': OUT / 'nexus-auth.elf',
               'nexus/desktop.args': b'--aurora\n/bin/sh\n/home/nexus/wifitest.sh\n'})
 print('staging %d files' % len(files), flush=True)
 overlay_stage.stage(DISK, overlay, files)
@@ -108,9 +122,14 @@ try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
     ap = vm.wait(r'WIFITEST (AP-ENABLED|AP FAILED)', seconds=120, fail=None)
     check('hostapd runs a WPA2-PSK access point on the virtual radio wlan1', ap.group(1) == 'AP-ENABLED', vm.text()[-1500:])
-    ready = vm.wait(r'WIFITEST READY', seconds=180, fail=None); log = vm.text()
+    ready = vm.wait(r'WIFITEST READY', seconds=400, fail=None); log = vm.text()
+    scan = re.search(r'WIFITEST scan: ([^\n]*)', log)
+    check('the scan lists NexusNet as WPA2', scan and re.match(r'NexusNet\t-?\d+ dBm\tWPA2\t', scan.group(1)), scan and scan.group(0))
     wrong = re.search(r'WIFITEST after-wrong: ([^\n]*)', log)
-    check('a wrong passphrase does not connect', wrong and 'COMPLETED' not in wrong.group(1), wrong and wrong.group(0))
+    check('a wrong passphrase does not connect', wrong and 'iface=wlan0' in wrong.group(1) and 'COMPLETED' not in wrong.group(1), wrong and wrong.group(0))
+    right = re.search(r'WIFITEST right: ([^\n]*)', log)
+    check('the right one connects through nexus-netd, and connect names the security in use', right and 'security=WPA2 state=COMPLETED' in right.group(1) and '[64] NETD WIFI-CONNECT uid=1000 ssid=NexusNet -> OK' in log,
+          (right and right.group(0), re.findall(r'\[64\] NETD WIFI[^\n]*', log)[-3:]))
     status = re.search(r'WIFITEST status: ([^\n]*)', log)
     check('aurora-app network --wifi connect: wlan0 COMPLETED with NexusNet', status and 'COMPLETED' in status.group(1) and 'NexusNet' in status.group(1), status and status.group(0))
     w = vm.wait(r'AURORA WINDOW app=nexus.network title=[^\n]* x=(-?\d+) y=(-?\d+)', ready.end(), 60, fail=None)
