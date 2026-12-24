@@ -3,7 +3,10 @@
  * with an address (or the default destination of connect) queue one packet on the bound receiver (EPROTOTYPE for a
  * non-datagram receiver, ECONNREFUSED without one, at most UNIX_DGRAM_QLEN queued: EAGAIN or wait), recvfrom/recvmsg
  * return one datagram (MSG_TRUNC semantics) with the sender's address and SCM_CREDENTIALS when SO_PASSCRED is set.
- * socketpair(SOCK_DGRAM) ends are connected to each other and keep message boundaries like SOCK_SEQPACKET. */
+ * socketpair(SOCK_DGRAM) ends are connected to each other and keep message boundaries like SOCK_SEQPACKET.
+ * Every queue is bounded by its senders: a packet is charged to the socket that sent it (its bytes and PACKET_CHARGE) until
+ * a receiver has taken it. A socket sends on while less than its SO_SNDBUF is charged to it; then it waits (SO_SNDTIMEO)
+ * or gets EAGAIN, a stream write returns what it has sent so far, and POLLOUT follows the same test (send_room). */
 #include "native.h"
 #include "../../kernel/string.h"
 
@@ -16,17 +19,23 @@
 #define TRUNC 0x20U
 #define CTRUNC 8U
 struct control64 { uint64_t size; int32_t level, type; };
-struct chunk { struct chunk* next; uint32_t used, pad; uint8_t data[4080]; };
+struct chunk { struct chunk* next; uint32_t used, room; uint8_t data[]; };
 struct rights_owner { struct rights_owner* next; uint64_t count; uint32_t uid; };
 static struct rights_owner* rights_owners;
+struct unix_socket;
+/* One page: the header, the descriptors, and behind them the first chunk of the data; what is longer goes on in further pages. */
 struct packet {
     struct packet* next; struct chunk* data; uint64_t size, consumed;
+    struct unix_socket* from;                      /* the sender, charged for the packet until packet_free */
     struct pid_identity* sender;
     struct rights_owner* owner;
-    unsigned rights_count; struct open_file* rights[MAX_RIGHTS];
-    uint32_t credentials[3];
+    uint32_t credentials[3], pages;
     unsigned source_length; uint8_t source[109];   /* datagram sender's address */
+    unsigned rights_count; struct open_file* rights[];
 };
+/* The descriptors of a message on its way into a packet. Each holds a reference of its own from the lookup on: another
+ * thread can close its number at any time. */
+struct rights { unsigned count, pinned; struct open_file* files[MAX_RIGHTS]; };
 #define UNIX_DGRAM_QLEN 512   /* Linux net.unix.max_dgram_qlen */
 static int reserve_rights(unsigned count, struct rights_owner** owner) {
     if (!count) return 0;
@@ -36,25 +45,33 @@ static int reserve_rights(unsigned count, struct rights_owner** owner) {
     if (account && account->count > task_resource_soft(7) &&
         !credentials_capable(credentials_current(), NULL, 24) && !credentials_capable(credentials_current(), NULL, 21)) return -109;
     if (!account) {
-        account = (void*)page_alloc(); if (!account) return -12;
+        account = kalloc(sizeof(*account)); if (!account) return -12;
         account->uid = uid; account->next = rights_owners; rights_owners = account;
     }
     account->count += count; *owner = account; return 0;
 }
-static void release_rights(struct packet* packet) {
-    for (unsigned i = 0; i < packet->rights_count; i++) fd_release(packet->rights[i]);
-    if (packet->owner) {
-        struct rights_owner* account = packet->owner;
-        if (account->count < packet->rights_count) panic("SCM_RIGHTS accounting underflow");
-        account->count -= packet->rights_count;
-        if (!account->count) {
-            struct rights_owner** link = &rights_owners; while (*link && *link != account) link = &(*link)->next;
-            if (!*link) panic("unowned SCM_RIGHTS account");
-            *link = account->next; page_free((uint64_t)account);
-        }
-        packet->owner = NULL;
+/* The packet's descriptors are no longer in flight: the caller releases them (the count is returned). */
+static unsigned rights_landed(struct packet* packet) {
+    unsigned count = packet->rights_count; struct rights_owner* account = packet->owner;
+    packet->rights_count = 0; packet->owner = NULL; if (!account) return 0;
+    if (account->count < count) panic("SCM_RIGHTS accounting underflow");
+    account->count -= count;
+    if (!account->count) {
+        struct rights_owner** link = &rights_owners; while (*link && *link != account) link = &(*link)->next;
+        if (!*link) panic("unowned SCM_RIGHTS account");
+        *link = account->next; kfree(account, sizeof(*account));
     }
-    packet->rights_count = 0;
+    return count;
+}
+/* Before a sleep in the middle of a send: a socket that only this call still holds would look unreachable to the
+ * collector (kernel.c descriptors_collect), which empties the queues of such sockets. */
+static void rights_pin(struct rights* rights) {
+    if (rights) while (rights->pinned < rights->count) fd_pin(rights->files[rights->pinned++]);
+}
+static void rights_drop(struct rights* rights) {
+    for (unsigned i = 0; i < rights->count; i++) fd_release(rights->files[i]);   /* not taken over by a packet */
+    for (unsigned i = 0; i < rights->pinned; i++) fd_unpin(rights->files[i]);
+    rights->count = rights->pinned = 0;
 }
 struct socket_pair;
 struct binding;
@@ -74,22 +91,29 @@ struct unix_socket {
     struct packet *head, *tail;
     struct unix_socket* closing_next;
     unsigned queued; bool dgram_connected; struct unix_address dgram_peer;   /* unconnected SOCK_DGRAM */
-    uint32_t option_buffer[2], option_lowat, option_flags;   /* kabi3: generic SOL_SOCKET options (kept) */
+    uint64_t sent; bool choked;   /* charged for its packets that nobody has taken yet; it was found full: somebody waits for room */
+    bool binding_now;             /* a bind is creating the socket file (sleeps) */
+    uint32_t option_buffer[2], option_lowat, option_flags;   /* SO_SNDBUF, SO_RCVBUF; kabi3: generic SOL_SOCKET options (kept) */
 };
 struct socket_pair { struct unix_socket ends[2]; unsigned changing, closing_count; };
-/* ---- kabi3: connected SOCK_DGRAM / SOCK_SEQPACKET pairs are bounded as Linux bounds them by the sender's sk_sndbuf:
- * each queued message charges its bytes plus an skb's overhead (truesize), so a full receiver makes the sender wait or
- * get EAGAIN (and POLLOUT clears) instead of the kernel queueing without limit (LTP sendfile07). A message always fits an
- * empty queue (larger ones than the buffer are not refused). Stream sockets keep their unbounded queues. ---- */
-#define UNIX_PACKET_CHARGE 768
-static uint64_t pair_charge(const struct unix_socket* receiver) {
-    uint64_t charge = 0;
-    for (const struct packet* p = receiver->head; p; p = p->next) charge += p->size - p->consumed + UNIX_PACKET_CHARGE;
-    return charge;
+/* What a queued packet costs its sender besides its bytes: the buffers of a small message, as Linux counts them (truesize). */
+#define PACKET_CHARGE 768
+#define SEND_MINIMUM 4608   /* Linux SOCK_MIN_SNDBUF */
+#define MAX_PIECE 262144    /* of a stream write (SO_SNDBUFFORCE allows any limit) */
+extern int32_t sysctl_wmem_max, sysctl_rmem_max, sysctl_wmem_default, sysctl_rmem_default;   /* netproc.c */
+static uint64_t queued_pages;   /* of all packets; past an eighth of the memory every socket is down to a few packets */
+static uint64_t send_limit(const struct unix_socket* socket) {
+    return queued_pages > memory_total_pages() / 8 ? SEND_MINIMUM : socket->option_buffer[0];
 }
-static uint64_t pair_limit(const struct unix_socket* sender) { return sender->option_buffer[0] ? sender->option_buffer[0] : 212992; }
-static bool pair_full(const struct unix_socket* sender, const struct unix_socket* receiver, uint64_t size) {
-    return sender->type != 1 && receiver->head && pair_charge(receiver) + size + UNIX_PACKET_CHARGE > pair_limit(sender);
+/* May the socket send now? The next message may reach over the limit, so one of any allowed size always gets through. */
+static bool send_room(struct unix_socket* socket) {
+    if (socket->sent < send_limit(socket)) return true;
+    socket->choked = true; return false;
+}
+/* Whoever waits for room goes on when a quarter of the limit is left in the queues (Linux unix_write_space). */
+static void send_space(struct unix_socket* socket) {
+    if (!socket->choked || socket->closed || socket->sent * 4 > send_limit(socket)) return;
+    socket->choked = false; task_wake_channel(&socket->sent); event_source_changed(socket, 4);
 }
 struct binding { struct binding* next; struct unix_socket* socket; struct unix_address address; uint64_t inode; };
 static struct binding* bindings;
@@ -111,15 +135,15 @@ void ipc_path_unlinked(uint64_t inode) {
         b = next;
     }
 }
-_Static_assert(sizeof(struct message64) == 56 && sizeof(struct chunk) == PAGE && sizeof(struct packet) <= PAGE && sizeof(struct socket_pair) <= PAGE, "IPC ABI/allocations");
+_Static_assert(sizeof(struct message64) == 56 && sizeof(struct packet) + MAX_RIGHTS * sizeof(void*) + sizeof(struct chunk) < PAGE / 2 + 256 && sizeof(struct socket_pair) <= PAGE, "IPC ABI/allocations");
 unsigned ipc_live_pairs(void) { return live_pairs; }
 bool ipc_rights_inflight(void) { return rights_owners != NULL; }
 uint32_t ipc_ready(struct unix_socket* socket) {
     if (socket->state == LISTENING) return socket->pending_head ? 1 : 0;
-    if (socket->type == 2 && socket->state == UNCONNECTED) return 4 | (socket->head || socket->read_closed ? 1 : 0) | (socket->error ? 8 : 0);
+    if (socket->type == 2 && socket->state == UNCONNECTED) return (send_room(socket) ? 4 : 0) | (socket->head || socket->read_closed ? 1 : 0) | (socket->error ? 8 : 0);
     if (socket->state == UNCONNECTED) return 4 | 16;
     struct unix_socket* peer = socket->peer;
-    uint32_t ready = peer && pair_full(socket, peer, 0) ? 0 : 4;   /* kabi3: no POLLOUT while the pair's queue is full */
+    uint32_t ready = !peer || send_room(socket) ? 4 : 0;   /* kabi3: no POLLOUT while a send would wait */
     if (socket->head || socket->read_closed || !peer || peer->write_closed) ready |= 1;
     if (socket->read_closed || !peer || peer->write_closed) ready |= 0x2000;
     if (!peer || (socket->read_closed && socket->write_closed)) ready |= 16;
@@ -133,17 +157,22 @@ int64_t ipc_available(struct unix_socket* socket) {
     for (struct packet* p = socket->head; p; p = p->next) { total += p->size - p->consumed; if (socket->type == 2) break; }
     return total > 0x7FFFFFFF ? 0x7FFFFFFF : (int64_t)total;
 }
-static void packet_free(struct packet* packet) {
-    while (packet->data) { struct chunk* next = packet->data->next; page_free((uint64_t)packet->data); packet->data = next; }
-    release_rights(packet);
-    pid_release(packet->sender);
-    page_free((uint64_t)packet);
-}
 static void reap(struct socket_pair* pair) {
     if (!pair->changing && !pair->closing_count && pair->ends[0].closed && pair->ends[1].closed) {
         for (unsigned i = 0; i < 2; i++) { pid_release(pair->ends[i].peer_pid); pid_release(pair->ends[i].listen_pid); }
         live_pairs--; page_free((uint64_t)pair);
     }
+}
+/* The packet has left its queue (or never reached one). Releasing its descriptors can sleep. */
+static void packet_free(struct packet* packet) {
+    for (struct chunk *chunk = packet->data->next, *next; chunk; chunk = next) { next = chunk->next; page_free((uint64_t)chunk); }
+    queued_pages -= packet->pages;
+    struct unix_socket* from = packet->from; from->sent -= packet->size + PACKET_CHARGE; send_space(from);
+    from->pair->changing--; reap(from->pair);
+    unsigned rights = rights_landed(packet);
+    for (unsigned i = 0; i < rights; i++) fd_release(packet->rights[i]);
+    pid_release(packet->sender);
+    page_free((uint64_t)packet);
 }
 void ipc_discard(struct unix_socket* socket) {
     struct socket_pair* pair = socket->pair; pair->changing++;
@@ -161,7 +190,7 @@ void ipc_close(struct unix_socket* socket) {
     if (peer) {
         if (socket->head) peer->error = 104;
         peer->peer = NULL; socket->peer = NULL;
-        task_wake_channel(peer); event_source_changed(peer, 0);
+        task_wake_channel(peer); task_wake_channel(&peer->sent); event_source_changed(peer, 0);
     }
     socket->closed = socket->read_closed = socket->write_closed = true;
     task_wake_channel(socket); event_source_changed(socket, 0);
@@ -194,8 +223,8 @@ static int vectors_load(const struct message64* message, struct iovec64* vectors
     }
     return 0;
 }
-static int controls_load(const struct message64* message, struct open_file** rights, unsigned* count) {
-    *count = 0;
+/* the references taken here are the caller's, also after an error (rights_drop) */
+static int controls_load(const struct message64* message, struct rights* rights) {
     if (message->control_size > 65536) return -105;
     if (message->control_size && !accessible(message->control, message->control_size, false)) return -14;
     uint64_t offset = 0;
@@ -205,11 +234,11 @@ static int controls_load(const struct message64* message, struct open_file** rig
         uint64_t bytes = control.size - sizeof(control);
         const void* data = (void*)(message->control + offset + sizeof(control));
         if (control.type == 1) {
-            if ((bytes & 3) || bytes / 4 > MAX_RIGHTS - *count) return -22;
+            if ((bytes & 3) || bytes / 4 > MAX_RIGHTS - rights->count) return -22;
             for (uint64_t i = 0; i < bytes / 4; i++) {
                 int fd; copy_from_user(&fd, (const uint8_t*)data + i * 4, 4);
                 struct open_file* description = fd_lookup((uint64_t)(int64_t)fd); if (!description) return -9;
-                rights[(*count)++] = description;
+                fd_reference(description); rights->files[rights->count++] = description;
             }
         } else if (control.type == 2) {
             if (bytes != 12) return -22;
@@ -220,51 +249,79 @@ static int controls_load(const struct message64* message, struct open_file** rig
     }
     return 0;
 }
-static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count,
-                            uint64_t total, struct open_file** rights, unsigned rights_count, uint64_t flags) {
-    if (flags & 0x1ULL) return -95; /* Linux unix sockets reject only MSG_OOB; other send flags are ignored */
-    if (socket->state != CONNECTED) return -107;
-    struct unix_socket* peer = socket->peer;
-    if (socket->write_closed || !peer || peer->read_closed) {
-        if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
-        return -32;
-    }
-    for (uint64_t i = 0; i < count; i++) if (vectors[i].size && !accessible(vectors[i].address, vectors[i].size, false)) return -14;
-    if (!total && socket->type == 1) return 0;
-    while (pair_full(socket, peer, total)) {   /* kabi3: a datagram/seqpacket pair's queue is full */
-        if (flags & DONTWAIT) return -11;
-        int error = task_wait_channel(peer); if (error) return error;
-        if (socket->write_closed || peer->read_closed || peer->closed) {
-            if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
-            return -32;
-        }
-    }
+static uint64_t deadline_after(uint64_t timeout) {
+    if (!timeout) return 0;
+    uint64_t now = native_clock_ns(); return timeout > ~0ULL - now ? ~0ULL : now + timeout;
+}
+/* a blocking wait bounded by SO_RCVTIMEO/SO_SNDTIMEO: expiry is EAGAIN, as Linux */
+static int wait_bounded(void* channel, uint64_t deadline) {
+    if (!deadline) return task_wait_channel(channel);
+    int error = task_wait_until(channel, deadline); return error == -110 ? -11 : error;
+}
+static int send_wait(void* channel, struct rights* rights, uint64_t flags, uint64_t deadline) {
+    if (flags & DONTWAIT) return -11;
+    rights_pin(rights); return wait_bounded(channel, deadline);
+}
+static int broken_pipe(uint64_t flags) {
+    if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
+    return -32;
+}
+/* A packet with bytes [skip, skip + size) of the caller's buffers, which iov_access has found readable, and with the
+ * descriptors that are left in `rights`; charged to the sender. Does not sleep, so what the caller has looked up stays valid. */
+static int packet_build(struct unix_socket* from, const struct iovec64* vectors, uint64_t count, uint64_t skip, uint64_t size,
+                        struct rights* rights, struct packet** result) {
     struct packet* packet = (void*)page_alloc(); if (!packet) return -12;
-    int accounting = reserve_rights(rights_count, &packet->owner);
-    if (accounting) { packet_free(packet); return accounting; }
-    packet->size = total; packet->rights_count = rights_count;
+    unsigned files = rights ? rights->count : 0;
+    struct chunk* tail = packet->data = (void*)&packet->rights[files]; tail->room = (uint32_t)(PAGE - (uint64_t)(tail->data - (uint8_t*)packet));
+    packet->size = size; packet->pages = 1; queued_pages++;
+    packet->from = from; from->pair->changing++; from->sent += size + PACKET_CHARGE;
     packet->credentials[0] = task_pid(); packet->credentials[1] = task_kernel_uid();
     packet->sender = pid_lookup(task_pid(), pid_namespace_root()); pid_retain(packet->sender);
     packet->credentials[2] = credentials_kernel_id(credentials_current(), true, 0);
-    for (unsigned i = 0; i < rights_count; i++) { packet->rights[i] = rights[i]; fd_reference(rights[i]); }
-    struct chunk* tail = NULL;
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t done = 0;
-        while (done < vectors[i].size) {
-            if (!tail || tail->used == sizeof(tail->data)) {
-                struct chunk* next = (void*)page_alloc();
-                if (!next) { packet_free(packet); return -12; }
-                if (tail) tail->next = next; else packet->data = next;
-                tail = next;
+    int error = reserve_rights(files, &packet->owner); if (error) { packet_free(packet); return error; }
+    if (files) { memcpy(packet->rights, rights->files, files * sizeof(*packet->rights)); packet->rights_count = files; rights->count = 0; }
+    for (uint64_t i = 0; i < count && size; i++) {
+        if (skip >= vectors[i].size) { skip -= vectors[i].size; continue; }
+        uint64_t address = vectors[i].address + skip, part = vectors[i].size - skip; if (part > size) part = size;
+        size -= part; skip = 0;
+        while (part) {
+            if (tail->used == tail->room) {
+                struct chunk* next = (void*)page_alloc(); if (!next) { packet_free(packet); return -12; }
+                next->room = PAGE - sizeof(*next); tail->next = next; tail = next; packet->pages++; queued_pages++;
             }
-            uint64_t bytes = sizeof(tail->data) - tail->used;
-            if (bytes > vectors[i].size - done) bytes = vectors[i].size - done;
-            copy_from_user(tail->data + tail->used, (void*)(vectors[i].address + done), bytes);
-            tail->used += bytes; done += bytes;
+            uint64_t bytes = tail->room - tail->used; if (bytes > part) bytes = part;
+            if (copy_from_user(tail->data + tail->used, (void*)address, bytes)) { packet_free(packet); return -14; }
+            tail->used += (uint32_t)bytes; address += bytes; part -= bytes;
         }
     }
-    if (peer->tail) peer->tail->next = packet; else peer->head = packet;
-    peer->tail = packet; task_wake_channel(peer); event_source_changed(peer, 1); return total;
+    *result = packet; return 0;
+}
+static void packet_queue(struct unix_socket* target, struct packet* packet) {
+    if (target->tail) target->tail->next = packet; else target->head = packet;
+    target->tail = packet; task_wake_channel(target); event_source_changed(target, 1);
+}
+static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count,
+                            uint64_t total, struct rights* rights, uint64_t flags) {
+    if (flags & 0x1ULL) return -95; /* Linux unix sockets reject only MSG_OOB; other send flags are ignored */
+    if (socket->state != CONNECTED) return -107;
+    bool stream = socket->type == 1; uint64_t done = 0, deadline = deadline_after(socket->send_timeout);
+    for (;;) {   /* a stream write goes out in pieces of up to half the limit (Linux unix_stream_sendmsg), a record in one */
+        struct unix_socket* peer = socket->peer;   /* again after every wait: it may be gone */
+        if (socket->write_closed || !peer || peer->read_closed) return done ? (int64_t)done : broken_pipe(flags);
+        if (stream && !total) return 0;
+        if (!stream && total > socket->option_buffer[0] - 32) return -90;
+        if (!send_room(socket)) {
+            int error = send_wait(&socket->sent, rights, flags, deadline); if (error) return done ? (int64_t)done : error;
+            continue;
+        }
+        uint64_t piece = total - done, most = send_limit(socket) / 2 - 64; if (most > MAX_PIECE) most = MAX_PIECE;
+        if (stream && piece > most) piece = most;
+        struct packet* packet;
+        int error = iov_access(vectors, (unsigned)count, done, piece, false) ? packet_build(socket, vectors, count, done, piece, rights, &packet) : -14;
+        if (error) return done ? (int64_t)done : error;
+        packet_queue(peer, packet); done += piece;
+        if (done == total) return (int64_t)done;
+    }
 }
 static void packet_copy(const struct packet* p, uint64_t offset, void* output, uint64_t size) {
     struct chunk* chunk = p->data;
@@ -275,11 +332,35 @@ static void packet_copy(const struct packet* p, uint64_t offset, void* output, u
         copy_to_user(out, chunk->data + offset, part); out += part; size -= part; offset = 0; chunk = chunk->next;
     }
 }
-static int controls_write(struct unix_socket* socket, const struct packet* packet, struct message64* message, uint64_t flags) {
+/* Where a receive call leaves what it learns besides the data: the caller's msghdr (recvmsg) or address and length (recvfrom). */
+struct reply { struct message64 message; uint64_t header, name, name_length; uint32_t name_room; };
+/* May everything the reply writes be written? Asked before a packet is touched: a page that is missing (or has to come
+ * from the disk before the call runs again) then costs no data and no descriptors. */
+static bool reply_writable(const struct reply* out, const struct unix_socket* socket, const struct packet* packet) {
+    uint64_t controls = (packet && socket->pass_credentials ? 32 : 0) + (packet && packet->rights_count ? (16ULL + packet->rights_count * 4 + 7) & ~7ULL : 0);
+    if (controls > out->message.control_size) controls = out->message.control_size;
+    uint64_t name = packet && out->name ? packet->source_length + 2 : 0; if (name > out->name_room) name = out->name_room;
+    return (!controls || accessible(out->message.control, controls, true)) && (!name || accessible(out->name, name, true)) &&
+           (!out->name_length || accessible(out->name_length, 4, true)) && (!out->header || accessible(out->header, sizeof(out->message), true));
+}
+static void reply_write(struct reply* out, const struct packet* packet) {
+    if (packet && out->name) {
+        uint8_t address[2 + sizeof(packet->source)] = {1, 0}; uint32_t actual = packet->source_length + 2;
+        memcpy(address + 2, packet->source, packet->source_length);
+        copy_to_user((void*)out->name, address, actual < out->name_room ? actual : out->name_room); out->message.name_size = actual;
+    }
+    if (out->name_length) uput32(out->name_length, out->message.name_size);
+    if (out->header) copy_to_user((void*)out->header, &out->message, sizeof(out->message));
+}
+static int64_t reply_empty(struct reply* out, const struct unix_socket* socket) {   /* the end of the stream, or no room asked for */
+    out->message.control_size = 0; if (!reply_writable(out, socket, NULL)) return -14;
+    reply_write(out, NULL); return 0;
+}
+/* into a control buffer that reply_writable has looked at */
+static void controls_write(struct unix_socket* socket, const struct packet* packet, struct message64* message, uint64_t flags) {
     uint64_t capacity = message->control_size, written = 0;
     if (socket->pass_credentials) {
         if (capacity >= 32) {
-            if (!accessible(message->control, 32, true)) return -14;
             struct control64 c = {28, 1, 2};
             copy_to_user((void*)message->control, &c, sizeof(c));
             uint32_t credentials[3] = {pid_number(packet->sender, task_pid_namespace()), credentials_visible_id(packet->credentials[1], false), credentials_visible_id(packet->credentials[2], true)};
@@ -293,8 +374,6 @@ static int controls_write(struct unix_socket* socket, const struct packet* packe
         unsigned count = room < packet->rights_count ? (unsigned)room : packet->rights_count;
         if (count > packet->rights_count) count = packet->rights_count;
         while (count && ((16ULL + count * 4 + 7) & ~7ULL) > available) count--;
-        uint64_t bytes = (16ULL + count * 4 + 7) & ~7ULL;
-        if (count && !accessible(message->control + written, bytes, true)) return -14;
         unsigned installed = 0;
         for (; installed < count; installed++) {
             int fd = fd_install(packet->rights[installed], 0, (flags & 0x40000000ULL) != 0);
@@ -309,17 +388,7 @@ static int controls_write(struct unix_socket* socket, const struct packet* packe
         }
         if (installed < packet->rights_count) message->flags |= CTRUNC;
     }
-    message->control_size = written; return 0;
-}
-/* bytes [skip, skip + length) of the caller's buffers */
-static bool vectors_writable(const struct iovec64* vectors, uint64_t count, uint64_t skip, uint64_t length) {
-    for (uint64_t i = 0; i < count && length; i++) {
-        if (skip >= vectors[i].size) { skip -= vectors[i].size; continue; }
-        uint64_t size = vectors[i].size - skip < length ? vectors[i].size - skip : length;
-        if (size && !accessible(vectors[i].address + skip, size, true)) return false;
-        length -= size; skip = 0;
-    }
-    return true;
+    message->control_size = written;
 }
 static void vectors_fill(const struct iovec64* vectors, uint64_t count, uint64_t skip, struct packet* packet, uint64_t from, uint64_t length) {
     for (uint64_t i = 0; i < count && length; i++) {
@@ -329,22 +398,20 @@ static void vectors_fill(const struct iovec64* vectors, uint64_t count, uint64_t
         from += size; length -= size; skip = 0;
     }
 }
-static uint64_t deadline_after(uint64_t timeout) {
-    if (!timeout) return 0;
-    uint64_t now = native_clock_ns(); return timeout > ~0ULL - now ? ~0ULL : now + timeout;
-}
-/* a blocking wait bounded by SO_RCVTIMEO: expiry is EAGAIN, as Linux */
-static int wait_bounded(void* channel, uint64_t deadline) {
-    if (!deadline) return task_wait_channel(channel);
-    int error = task_wait_until(channel, deadline); return error == -110 ? -11 : error;
+/* A stream packet that stays queued after its first bytes are read: its descriptors go now. Releasing them can sleep, and
+ * another reader may take the rest of the packet meanwhile, so they come off it first. */
+static __attribute__((noinline)) void rights_detach(struct packet* packet) {
+    struct open_file* files[MAX_RIGHTS]; unsigned count = packet->rights_count;
+    memcpy(files, packet->rights, count * sizeof(*files)); rights_landed(packet);
+    for (unsigned i = 0; i < count; i++) fd_release(files[i]);
 }
 static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count,
-                               uint64_t capacity, struct message64* message, uint64_t flags) {
+                               uint64_t capacity, struct reply* out, uint64_t flags) {
     if (flags & 0x1ULL) return -95;   /* Linux unix_stream_recvmsg rejects only MSG_OOB; other flags are ignored */
     /* MSG_WAITALL on a stream (Android init's property protocol): packets until the buffers are full, the stream
      * ends, an error or a signal; a later packet that carries descriptors ends the call before it (its rights stay) */
     bool waitall = socket->type == 1 && (flags & 0x100) && !(flags & PEEK);
-    message->flags = 0; message->name_size = 0;
+    out->message.flags = 0; out->message.name_size = 0;
     if (socket->state != CONNECTED) return -107;
     uint64_t total = 0, deadline = deadline_after(socket->receive_timeout);
     for (;;) {
@@ -354,34 +421,31 @@ static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64*
                 if (total) return (int64_t)total;
                 int error = socket->error; socket->error = 0; event_source_changed(socket, 0); return -error;
             }
-            if (socket->read_closed || (!socket->head && (!peer || peer->write_closed))) { if (!total) message->control_size = 0; return (int64_t)total; }
-            if (!capacity && socket->type == 1) { message->control_size = 0; return 0; }
+            if (socket->read_closed || (!socket->head && (!peer || peer->write_closed))) return total ? (int64_t)total : reply_empty(out, socket);
+            if (!capacity && socket->type == 1) return reply_empty(out, socket);
             if (socket->head) break;
             if (flags & DONTWAIT) return total ? (int64_t)total : -11;
             int error = wait_bounded(socket, deadline); if (error) return total ? (int64_t)total : error;
         }
-        struct packet* packet = socket->head;
+        struct packet* packet = socket->head;   /* nothing sleeps from here until the packet has left the queue */
         if (total && packet->rights_count) return (int64_t)total;
         uint64_t remaining = packet->size - packet->consumed, room = capacity - total;
         uint64_t wanted = room < remaining ? room : remaining;
-        if (!vectors_writable(vectors, count, total, wanted)) return total ? (int64_t)total : -14;
-        if (!total) { int error = controls_write(socket, packet, message, flags); if (error) return error; }
+        if (!iov_access(vectors, (unsigned)count, total, wanted, true) || (!total && !reply_writable(out, socket, packet))) return total ? (int64_t)total : -14;
         vectors_fill(vectors, count, total, packet, packet->consumed, wanted);
-        uint64_t done = wanted;
-        if (socket->type != 1 && wanted < remaining) message->flags |= TRUNC;
+        if (socket->type != 1 && wanted < remaining) out->message.flags |= TRUNC;
+        if (!total) { controls_write(socket, packet, &out->message, flags); reply_write(out, packet); }
         if (!(flags & PEEK)) {
             if (socket->type != 1 || wanted == remaining) {
                 socket->head = packet->next; if (!socket->head) socket->tail = NULL;
-                if (socket->queued) socket->queued--;
-                packet_free(packet); task_wake_channel(socket);   /* a datagram sender may wait for queue room */
-                if (socket->type != 1 && socket->peer) event_source_changed(socket->peer, 4);   /* the sender is writable again */
+                packet_free(packet);
             } else {
                 packet->consumed += wanted;
-                release_rights(packet);
+                if (packet->rights_count) rights_detach(packet);
             }
         }
         event_source_changed(socket, 0);
-        total += done;
+        total += wanted;
         if (!waitall || total == capacity) return socket->type != 1 && (flags & TRUNC) ? (int64_t)remaining : (int64_t)total;
     }
 }
@@ -400,100 +464,69 @@ static struct unix_socket* dgram_target(const struct unix_address* address, int*
     return binding->socket;
 }
 static int64_t dgram_send(struct unix_socket* socket, const struct unix_address* to, const struct iovec64* vectors, uint64_t count,
-                          uint64_t total, struct open_file** rights, unsigned rights_count, uint64_t flags) {
+                          uint64_t total, struct rights* rights, uint64_t flags) {
     if (flags & 0x1ULL) return -95;
-    if (socket->write_closed) { if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false); return -32; }
     if (!to) { if (!socket->dgram_connected) return -107; to = &socket->dgram_peer; }
-    if (total > 212992) return -90;                                             /* EMSGSIZE: larger than the socket buffer */
-    for (uint64_t i = 0; i < count; i++) if (vectors[i].size && !accessible(vectors[i].address, vectors[i].size, false)) return -14;
     struct unix_address target_address = *to; int error;
-    struct unix_socket* target;
+    struct unix_socket* target; uint64_t deadline = deadline_after(socket->send_timeout);
+    if (target_address.length && target_address.name[0]) rights_pin(rights);   /* the path lookup can wait for the disk */
     for (;;) {   /* the target is looked up again after every wait: it may have closed meanwhile */
+        if (socket->write_closed) return broken_pipe(flags);
+        if (total > socket->option_buffer[0] - 32) return -90;                  /* EMSGSIZE: larger than the socket buffer */
         target = dgram_target(&target_address, &error); if (!target) return error;
-        if (target->queued < UNIX_DGRAM_QLEN) break;
-        if (flags & DONTWAIT) return -11;
-        if ((error = task_wait_channel(target))) return error;
+        void* full = !send_room(socket) ? (void*)&socket->sent : target->queued >= UNIX_DGRAM_QLEN ? (void*)target : NULL;
+        if (!full) break;
+        if ((error = send_wait(full, rights, flags, deadline))) return error;
     }
-    struct packet* packet = (void*)page_alloc(); if (!packet) return -12;
-    int accounting = reserve_rights(rights_count, &packet->owner);
-    if (accounting) { packet_free(packet); return accounting; }
-    packet->size = total; packet->rights_count = rights_count;
-    packet->credentials[0] = task_pid(); packet->credentials[1] = task_kernel_uid();
-    packet->sender = pid_lookup(task_pid(), pid_namespace_root()); pid_retain(packet->sender);
-    packet->credentials[2] = credentials_kernel_id(credentials_current(), true, 0);
+    struct packet* packet;   /* nothing sleeps from here on: the target stays */
+    if (!iov_access(vectors, (unsigned)count, 0, total, false)) return -14;
+    if ((error = packet_build(socket, vectors, count, 0, total, rights, &packet))) return error;
     packet->source_length = socket->local_address.length; memcpy(packet->source, socket->local_address.name, socket->local_address.length);
-    for (unsigned i = 0; i < rights_count; i++) { packet->rights[i] = rights[i]; fd_reference(rights[i]); }
-    struct chunk* tail = NULL;
-    for (uint64_t i = 0; i < count; i++) {
-        for (uint64_t done = 0; done < vectors[i].size;) {
-            if (!tail || tail->used == sizeof(tail->data)) {
-                struct chunk* next = (void*)page_alloc(); if (!next) { packet_free(packet); return -12; }
-                if (tail) tail->next = next; else packet->data = next;
-                tail = next;
-            }
-            uint64_t bytes = sizeof(tail->data) - tail->used; if (bytes > vectors[i].size - done) bytes = vectors[i].size - done;
-            copy_from_user(tail->data + tail->used, (void*)(vectors[i].address + done), bytes); tail->used += bytes; done += bytes;
-        }
-    }
-    if (target->tail) target->tail->next = packet; else target->head = packet;
-    target->tail = packet; target->queued++; task_wake_channel(target); event_source_changed(target, 1);
-    return (int64_t)total;
+    target->queued++; packet_queue(target, packet); return (int64_t)total;
 }
-/* one datagram from the socket's own queue; *from gets the sender's address */
+/* one datagram from the socket's own queue, with the sender's address */
 static int64_t dgram_receive(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count, uint64_t capacity,
-                             struct message64* message, uint64_t flags, struct unix_address* from) {
+                             struct reply* out, uint64_t flags) {
     if (flags & 0x1ULL) return -95;   /* Linux unix_dgram_recvmsg rejects only MSG_OOB */
-    message->flags = 0; message->name_size = 0; from->length = 0;
+    out->message.flags = 0; out->message.name_size = 0;
     uint64_t deadline = deadline_after(socket->receive_timeout);
     for (;;) {
         if (!socket->head && socket->error) { int error = socket->error; socket->error = 0; return -error; }
         if (socket->head) break;
-        if (socket->read_closed) { message->control_size = 0; return 0; }
+        if (socket->read_closed) return reply_empty(out, socket);
         if (flags & DONTWAIT) return -11;
         int error = wait_bounded(socket, deadline); if (error) return error;
     }
-    struct packet* packet = socket->head;
-    from->length = packet->source_length; memcpy(from->name, packet->source, packet->source_length);
-    uint64_t wanted = capacity < packet->size ? capacity : packet->size, check = wanted;
-    for (uint64_t i = 0; i < count && check; i++) {
-        uint64_t size = vectors[i].size < check ? vectors[i].size : check;
-        if (size && !accessible(vectors[i].address, size, true)) return -14;
-        check -= size;
-    }
-    int error = controls_write(socket, packet, message, flags); if (error) return error;
-    uint64_t done = 0;
-    for (uint64_t i = 0; i < count && done < wanted; i++) {
-        uint64_t bytes = vectors[i].size < wanted - done ? vectors[i].size : wanted - done;
-        packet_copy(packet, done, (void*)vectors[i].address, bytes); done += bytes;
-    }
-    uint64_t size = packet->size;
-    if (wanted < size) message->flags |= TRUNC;
+    struct packet* packet = socket->head;   /* nothing sleeps from here until the packet has left the queue */
+    uint64_t size = packet->size, wanted = capacity < size ? capacity : size;
+    if (!iov_access(vectors, (unsigned)count, 0, wanted, true) || !reply_writable(out, socket, packet)) return -14;
+    vectors_fill(vectors, count, 0, packet, 0, wanted);
+    if (wanted < size) out->message.flags |= TRUNC;
+    controls_write(socket, packet, &out->message, flags); reply_write(out, packet);
     if (!(flags & PEEK)) {
         socket->head = packet->next; if (!socket->head) socket->tail = NULL;
-        if (socket->queued) socket->queued--;
-        packet_free(packet); task_wake_channel(socket);
+        if (socket->queued-- == UNIX_DGRAM_QLEN) task_wake_channel(socket);   /* senders wait for a place in the queue */
+        packet_free(packet);
     }
     event_source_changed(socket, 0);
-    return (flags & TRUNC) ? (int64_t)size : (int64_t)done;
+    return (flags & TRUNC) ? (int64_t)size : (int64_t)wanted;
 }
 static bool dgram_unconnected(const struct unix_socket* socket) { return socket->type == 2 && socket->state == UNCONNECTED; }
 int64_t ipc_write(struct unix_socket* socket, uint64_t address, uint64_t count, uint64_t flags) {
     if (count > 0x7FFFFFFFFFFFFFFFULL) return -22;
     struct iovec64 vector = {address, count};
-    if (dgram_unconnected(socket)) return dgram_send(socket, NULL, &vector, 1, count, NULL, 0, flags);
-    return send_vectors(socket, &vector, 1, count, NULL, 0, flags);
+    return dgram_unconnected(socket) ? dgram_send(socket, NULL, &vector, 1, count, NULL, flags) : send_vectors(socket, &vector, 1, count, NULL, flags);
 }
 int64_t ipc_vectors(struct unix_socket* socket, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
-    struct message64 message = {0}; struct unix_address from;
-    if (dgram_unconnected(socket)) return write ? dgram_send(socket, NULL, vectors, count, total, NULL, 0, flags) :
-                                                  dgram_receive(socket, vectors, count, total, &message, flags, &from);
-    return write ? send_vectors(socket, vectors, count, total, NULL, 0, flags) :
-                   receive_vectors(socket, vectors, count, total, &message, flags);
+    struct reply out = {0};
+    if (dgram_unconnected(socket)) return write ? dgram_send(socket, NULL, vectors, count, total, NULL, flags) :
+                                                  dgram_receive(socket, vectors, count, total, &out, flags);
+    return write ? send_vectors(socket, vectors, count, total, NULL, flags) :
+                   receive_vectors(socket, vectors, count, total, &out, flags);
 }
 int64_t ipc_read(struct unix_socket* socket, uint64_t address, uint64_t count, uint64_t flags) {
-    struct iovec64 vector = {address, count}; struct message64 message = {0}; struct unix_address from;
-    if (dgram_unconnected(socket)) return dgram_receive(socket, &vector, 1, count, &message, flags, &from);
-    return receive_vectors(socket, &vector, 1, count, &message, flags);
+    struct iovec64 vector = {address, count};
+    return ipc_vectors(socket, &vector, 1, count, false, flags);
 }
 static int socket_type(uint64_t domain, uint64_t type, uint64_t protocol) {
     if (domain != 1) return -97;
@@ -509,7 +542,11 @@ static struct pid_identity* current_credentials(uint32_t credentials[3]) {
 static struct socket_pair* pair_create(unsigned type) {
     struct socket_pair* pair = (void*)page_alloc(); if (!pair) return NULL;
     live_pairs++;
-    for (unsigned i = 0; i < 2; i++) { pair->ends[i].pair = pair; pair->ends[i].type = type; pair->ends[i].closed = true; }
+    for (unsigned i = 0; i < 2; i++) {
+        struct unix_socket* end = &pair->ends[i]; end->pair = pair; end->type = type; end->closed = true;
+        end->option_buffer[0] = sysctl_wmem_default < SEND_MINIMUM ? SEND_MINIMUM : (uint32_t)sysctl_wmem_default;
+        end->option_buffer[1] = (uint32_t)sysctl_rmem_default;
+    }
     return pair;
 }
 static int socket_create(uint64_t domain, uint64_t type, uint64_t protocol) {
@@ -550,7 +587,7 @@ static struct binding* abstract_binding(const struct unix_address* address) {
     return NULL;
 }
 static int bind_address(struct unix_socket* socket, struct unix_address* address) {
-    if (socket->state != UNCONNECTED || socket->local_address.length) return -22;
+    if (socket->state != UNCONNECTED || socket->local_address.length || socket->binding_now) return -22;
     if (!address->length) {
         address->length = 6; address->name[0] = 0;
         unsigned attempts = 0;
@@ -563,7 +600,9 @@ static int bind_address(struct unix_socket* socket, struct unix_address* address
     if (!address->name[0] && abstract_binding(address)) return -98;
     struct binding* binding = (void*)page_alloc(); if (!binding) return -12;
     if (address->name[0]) {
+        socket->binding_now = true;    /* creating the file can sleep: a second bind meanwhile would leave the first name behind */
         int error = unix_path_inode((const char*)address->name, true, &binding->inode);
+        socket->binding_now = false;
         if (error) { page_free((uint64_t)binding); return error; }
     }
     binding->socket = socket; binding->address = *address; binding->next = bindings; bindings = binding;
@@ -598,6 +637,7 @@ static int socket_connect(struct unix_socket* socket, uint64_t pointer, uint64_t
     struct unix_socket* listener = binding->socket;
     if (listener->type != socket->type) return -91;
     struct socket_pair* held = listener->pair; held->changing++;
+    uint64_t deadline = deadline_after(socket->send_timeout);
     for (;;) {
         if (socket->state != UNCONNECTED) { error = -106; break; }
         if (listener->closed || listener->state != LISTENING || listener->read_closed) { error = -111; break; }
@@ -616,7 +656,7 @@ static int socket_connect(struct unix_socket* socket, uint64_t pointer, uint64_t
             task_wake_channel(listener); event_source_changed(listener, 1); event_source_changed(socket, 4); error = 0; break;
         }
         if (nonblock) { error = -11; break; }
-        error = task_wait_channel(listener); if (error) break;
+        error = wait_bounded(listener, deadline); if (error) break;
     }
     held->changing--; reap(held); return error;
 }
@@ -691,10 +731,13 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
         if (!accessible(r->r10, 4, false)) return -14;
         uint32_t v = uget32(r->r10);
         switch (r->rdx) {
-        case 7: case 8: case 32: case 33:   /* SO_SNDBUF/SO_RCVBUF(FORCE): stored doubled, at least 4608/2304 */
-            if ((r->rdx == 32 || r->rdx == 33) && !credentials_capable(credentials_current(), NULL, 12)) return -1;
-            { uint64_t doubled = (uint64_t)(v > 0x7FFFFFFF / 2 ? 0x7FFFFFFF / 2 : v) * 2, minimum = r->rdx == 7 || r->rdx == 32 ? 4608 : 2304;
-              socket->option_buffer[r->rdx == 8 || r->rdx == 33] = (uint32_t)(doubled < minimum ? minimum : doubled); }
+        case 7: case 8: case 32: case 33:   /* SO_SNDBUF/SO_RCVBUF: at most net.core.wmem_max/rmem_max (not FORCE), stored doubled, at least 4608/2304 */
+            if (r->rdx > 8 && !credentials_capable(credentials_current(), NULL, 12)) return -1;
+            { bool receive = r->rdx == 8 || r->rdx == 33; uint32_t most = 0x7FFFFFFF / 2, minimum = receive ? 2304 : SEND_MINIMUM;
+              if (r->rdx > 8 && v >> 31) v = 0;
+              if (r->rdx <= 8 && (uint32_t)(receive ? sysctl_rmem_max : sysctl_wmem_max) < most) most = (uint32_t)(receive ? sysctl_rmem_max : sysctl_wmem_max);
+              uint32_t doubled = (v > most ? most : v) * 2;
+              socket->option_buffer[receive] = doubled < minimum ? minimum : doubled; if (!receive) send_space(socket); }
             return 0;
         case 18: socket->option_lowat = v ? v : 1; return 0;                     /* SO_RCVLOWAT */
         case 2: case 9: case 12: case 34: case 6: case 5: case 15: case 47:   /* REUSEADDR KEEPALIVE PRIORITY PASSSEC BROADCAST DONTROUTE REUSEPORT BUSY_POLL */
@@ -725,7 +768,7 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
         value[2] = socket->have_peer_credentials ? credentials_visible_id(socket->peer_credentials[2], true) : 0xFFFFFFFFU;
         size = 12; break;
     case 30: value[0] = socket->state == LISTENING; break;
-    case 7: case 8: value[0] = socket->option_buffer[r->rdx == 8] ? socket->option_buffer[r->rdx == 8] : 212992; break; /* SO_SNDBUF/SO_RCVBUF: Linux default; queues here are not byte-limited */
+    case 7: case 8: value[0] = socket->option_buffer[r->rdx == 8]; break;   /* SO_SNDBUF bounds what the socket has queued (send_limit); SO_RCVBUF is only reported, as Linux */
     case 18: value[0] = socket->option_lowat ? socket->option_lowat : 1; break;
     case 9: value[0] = (socket->option_flags & 2) != 0; break;
     case 34: value[0] = (socket->option_flags & 4) != 0; break;
@@ -759,10 +802,13 @@ int64_t ipc_socket_call(struct unix_socket* socket, uint64_t status_flags, struc
     if (r->rax == 48) {
         if (r->rsi > 2) return -22;
         if (socket->state == UNCONNECTED) return -107;
-        if (r->rsi != 1) { socket->read_closed = true; ipc_discard(socket); }
+        if (r->rsi != 1) socket->read_closed = true;
         if (r->rsi != 0) socket->write_closed = true;
-        task_wake_channel(socket); event_source_changed(socket, 0);
-        if (socket->peer) { task_wake_channel(socket->peer); event_source_changed(socket->peer, 0); }
+        if (r->rsi != 1) ipc_discard(socket);   /* can sleep (the last reference of a queued descriptor) */
+        for (unsigned i = 0; i < 2; i++) {
+            struct unix_socket* end = i ? socket->peer : socket; if (!end) break;
+            task_wake_channel(end); task_wake_channel(&end->sent); event_source_changed(end, 0);
+        }
         return 0;
     }
     if (r->rax == 52 && dgram_unconnected(socket)) return socket->dgram_connected ? address_output(r->rsi, r->rdx, &socket->dgram_peer, true) : -107;
@@ -775,17 +821,20 @@ int64_t ipc_socket_call(struct unix_socket* socket, uint64_t status_flags, struc
             struct unix_address to; int error = address_load(r->r8, r->r9, &to); if (error) return error;
             if (r->rdx > 0x7FFFFFFFFFFFFFFFULL) return -22;
             struct iovec64 vector = {r->rsi, r->rdx};
-            return dgram_send(socket, &to, &vector, 1, r->rdx, NULL, 0, flags);
+            return dgram_send(socket, &to, &vector, 1, r->rdx, NULL, flags);
         }
         if (r->r8 || r->r9) return socket->type == 2 ? -106 : -106;
         return ipc_write(socket, r->rsi, r->rdx, flags);
     }
     if (r->rax == 45) {
         if (dgram_unconnected(socket)) {
-            struct iovec64 vector = {r->rsi, r->rdx}; struct message64 message = {0}; struct unix_address from;
-            int64_t result = dgram_receive(socket, &vector, 1, r->rdx, &message, flags, &from);
-            if (result >= 0 && r->r8) { int error = address_output(r->r8, r->r9, &from, true); if (error) return error; }
-            return result;
+            struct iovec64 vector = {r->rsi, r->rdx}; struct reply out = {0};
+            if (r->r8) {
+                if (!accessible(r->r9, 4, true)) return -14;
+                out.name = r->r8; out.name_length = r->r9; out.name_room = uget32(r->r9);
+                if ((int32_t)out.name_room < 0) return -22;   /* kabi3: Linux move_addr_to_user */
+            }
+            return dgram_receive(socket, &vector, 1, r->rdx, &out, flags);
         }
         if (r->r8) {
             if (!accessible(r->r9, 4, true)) return -14;
@@ -801,31 +850,16 @@ int64_t ipc_socket_call(struct unix_socket* socket, uint64_t status_flags, struc
         struct unix_address to; bool named = dgram_unconnected(socket) && message.name;
         if (named) { error = address_load(message.name, message.name_size, &to); if (error) return error; }
         else if (message.name || message.name_size) return -106;
-        struct open_file* rights[MAX_RIGHTS]; unsigned count;
-        error = controls_load(&message, rights, &count); if (error) return error;
-        if (dgram_unconnected(socket)) return dgram_send(socket, named ? &to : NULL, vectors, message.count, total, rights, count, flags);
-        return send_vectors(socket, vectors, message.count, total, rights, count, flags);
+        struct rights rights; rights.count = rights.pinned = 0;
+        int64_t result = controls_load(&message, &rights);
+        if (!result) result = dgram_unconnected(socket) ? dgram_send(socket, named ? &to : NULL, vectors, message.count, total, &rights, flags) :
+                                                          send_vectors(socket, vectors, message.count, total, &rights, flags);
+        rights_drop(&rights); return result;
     }
-    if (dgram_unconnected(socket)) {
-        uint64_t name = message.name; uint32_t name_capacity = message.name_size; struct unix_address from;
-        int64_t result = dgram_receive(socket, vectors, message.count, total, &message, flags, &from);
-        if (result < 0) return result;
-        if (name && name_capacity) {
-            uint32_t actual = from.length + 2, amount = name_capacity < actual ? name_capacity : actual;
-            if (!accessible(name, amount, true)) return -14;
-            uint8_t encoded[111] = {1, 0}; memcpy(encoded + 2, from.name, from.length); copy_to_user((void*)name, encoded, amount);
-            message.name_size = actual;
-        }
-        if (!accessible(r->rsi, sizeof(message), true)) return -14;
-        copy_to_user((void*)r->rsi, &message, sizeof(message));
-        return result;
-    }
-    int64_t result = receive_vectors(socket, vectors, message.count, total, &message, flags);
-    if (result >= 0) {
-        if (!accessible(r->rsi, sizeof(message), true)) return -14;
-        copy_to_user((void*)r->rsi, &message, sizeof(message));
-    }
-    return result;
+    struct reply out = {.message = message, .header = r->rsi};
+    if (!dgram_unconnected(socket)) return receive_vectors(socket, vectors, message.count, total, &out, flags);
+    out.name = message.name; out.name_room = message.name_size;
+    return dgram_receive(socket, vectors, message.count, total, &out, flags);
 }
 int64_t ipc_call(struct registers* r) {
     if (r->rax == 41) return socket_create(r->rdi, r->rsi, r->rdx);

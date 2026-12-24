@@ -3514,6 +3514,7 @@ static int setup(void) {
     if(!xkb_context)return -1;
     if(!keymap_build("us",""))return -1;
     display=wl_display_create();if(!display||wl_display_init_shm(display))return -1;
+    wl_display_set_default_max_buffer_size(display,1<<20);   /* a client's socket queue is bounded (ipc.c): events for a busy client wait here; with libwayland's 4 KiB it would be disconnected */
     aurora_dmabuf_init(display); /* GPU clients: zwp_linux_dmabuf_v1 when /dev/dri/renderD128 exists */
     if(!wl_global_create(display,&wl_compositor_interface,4,NULL,bind_compositor)||!wl_global_create(display,&xdg_wm_base_interface,5,NULL,bind_shell)||!wl_global_create(display,&wl_seat_interface,5,NULL,bind_seat))return -1;
     frame_timer_open();

@@ -1091,9 +1091,10 @@ static void reply(int fd, const char* fmt, ...) __attribute__((format(printf, 2,
 static void reply(int fd, const char* fmt, ...) {
     char buf[2048]; va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
     if (n < 0) return; if ((size_t)n >= sizeof(buf)) n = sizeof(buf) - 1;
-    for (int off = 0; off < n;) { ssize_t w = send(fd, buf + off, (size_t)(n - off), MSG_NOSIGNAL); if (w <= 0) return; off += (int)w; }
+    /* the manager waits for nobody: a client that leaves its queue full (SO_SNDBUF) gets no more */
+    for (int off = 0; off < n;) { ssize_t w = send(fd, buf + off, (size_t)(n - off), MSG_NOSIGNAL | MSG_DONTWAIT); if (w <= 0) { shutdown(fd, SHUT_RDWR); return; } off += (int)w; }
 }
-static void finish_reply(int fd, int status) { char b[16]; int n = snprintf(b, sizeof(b), "%c%d\n", NEXUSD_REPLY_END, status); send(fd, b, (size_t)n, MSG_NOSIGNAL); }
+static void finish_reply(int fd, int status) { char b[16]; int n = snprintf(b, sizeof(b), "%c%d\n", NEXUSD_REPLY_END, status); send(fd, b, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT); }
 static const char* state_text(const struct unit* u) {
     if (u->state == S_INACTIVE && !strcmp(u->result, "condition")) return "inactive";
     return state_names[u->state];
@@ -1601,7 +1602,8 @@ int main(int argc, char** argv) {
                     struct ucred cred; socklen_t len = sizeof(cred);
                     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len)) { close(fd); continue; }
                     if (user_mode && cred.uid != getuid() && cred.uid != 0) { close(fd); continue; }   /* a user manager serves its user (and root) */
-                    struct timeval tv = {5, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                    struct timeval tv = {5, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                    int room = 212992; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &room, sizeof(room));   /* some 500 lines (reply) */
                     struct client* c = NULL; for (unsigned k = 0; k < MAX_CLIENTS; k++) if (clients[k].fd < 0) { c = &clients[k]; break; }
                     if (!c) { close(fd); continue; }
                     c->fd = fd; c->uid = cred.uid; c->pid = cred.pid; c->len = 0; c->since = now_ms();
