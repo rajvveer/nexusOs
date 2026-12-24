@@ -40,7 +40,6 @@ uint64_t uaccess_copy(void* to, const void* from, uint64_t n) {
     memcpy(to, from, n); return 0;
 }
 uint64_t uaccess_clear(void* to, uint64_t n) { memset(to, 0, n); return 0; }
-bool usercopy_check(const void* kernel, uint64_t n, bool to_user) { (void)kernel; (void)n; (void)to_user; return true; }
 static uint32_t pid = 2;
 uint32_t task_pid(void) { return pid; }
 bool credentials_capable(struct credentials* c, struct user_namespace* ns, unsigned cap) {

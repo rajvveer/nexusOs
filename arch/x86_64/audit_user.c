@@ -210,6 +210,9 @@ static void input_node_checks(void) {   /* the seat is uid 1000's on entry and o
     int fds[] = {typed, pad, logind, all, player, given}; for (unsigned i = 0; i < sizeof(fds) / sizeof(*fds); i++) if (fds[i] >= 0) close(fds[i]);
     printf("[64] AUDIT PASS input devices: only controllers for the console user's programs, nothing for a session in the background\n");
 }
+/* What a root daemon opens for a user: in a process of its own, because this program is pid 1 in the campaign, and pid 1
+ * is the display server, which may open them all. */
+static void daemon_checks(void* arg) { (void)arg; CHECK(getpid() != 1); seat_owner_checks(); input_node_checks(); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static void perf(void) {
     char buffer[64]; int zero = open("/dev/zero", O_RDONLY);
@@ -243,8 +246,7 @@ int main(int argc, char** argv) {
     CHECK(prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == 0);
     CHECK(as_user(1000, seat_checks, &open_ok) == 0);
     printf("[64] AUDIT PASS seat devices follow the console user\n");
-    seat_owner_checks();
-    input_node_checks();
+    CHECK(as_user(0, daemon_checks, NULL) == 0);
     /* hardened usercopy */
     static uint8_t page[4096] __attribute__((aligned(4096))); memset(page, 0xEE, sizeof(page));
     long r0 = syscall(0x6B03, 0, page), r1 = syscall(0x6B03, 1, page), r2 = syscall(0x6B03, 2, page);

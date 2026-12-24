@@ -93,7 +93,7 @@ try:
           (saved and saved.group(0), content and content.group(1)))
     log = vm.text()
     hostile = re.search(r'PT RD HOSTILE direct-to-backend (\S+)', log)
-    refused = [w for w in ('keycode refused', 'keysym 0x20ac refused', 'not the session\'s portal') if not re.search(r'AURORA SCREENCAST RemoteDesktop \S+: [^\n]*' + re.escape(w), log)]   # desk3b: the keysym is logged
+    refused = [w for w in ('keycode refused', 'keysym 0x20ac refused', 'not the session\'s portal') if not re.search(r'AURORA SCREENCAST (?:RemoteDesktop|session) \S+: [^\n]*' + re.escape(w), log)]   # desk3b: the keysym is logged
     check('hostile: a call straight to the backend and out-of-range values are refused; the portal keeps running',
           hostile and hostile.group(1) == 'PASS' and not refused and 'PT RD HOSTILE DONE' in log, (hostile and hostile.group(0), refused))
     restored, mark5 = after(vm, r'PT RD RESTORED ok=(\d) devices=(\d+) streams=(\d+) ms=(\d+)', mark3, 60)
