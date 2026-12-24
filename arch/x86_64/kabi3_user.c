@@ -1444,7 +1444,7 @@ static void test_init_protection(void) {
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     usleep(100000); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
-    struct sigaction sa = {.sa_handler = on_usr2}; sigaction(SIGUSR2, &sa, NULL);
+    struct sigaction sa = {.sa_handler = on_usr2, .sa_flags = SA_RESTART}; sigaction(SIGUSR2, &sa, NULL);   /* (the signal may come while we wait for its sender) */
     kid = fork(); if (!kid) _exit(kill(1, SIGUSR2) != 0);
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     for (int i = 0; i < 100 && !usr2_seen; i++) usleep(10000);
