@@ -26,7 +26,9 @@ static struct user_notices* of(unsigned uid, bool create) {
     for (int i = 0; i < USERS; i++) if (users[i].used && users[i].uid == uid) return &users[i];
     if (!create) return NULL;
     for (int i = 0; i < USERS; i++) if (!users[i].used) { memset(&users[i], 0, sizeof(users[i])); users[i].used = true; users[i].uid = uid; return &users[i]; }
-    return &users[0];   /* full: the oldest slot is reused */
+    static int turn; if (users[turn].uid == aurora_notices_session_uid()) turn = (turn + 1) % USERS;   /* full: the others take turns, with an empty list */
+    struct user_notices* u = &users[turn]; turn = (turn + 1) % USERS;
+    memset(u, 0, sizeof(*u)); u->used = true; u->uid = uid; return u;
 }
 static void clean(char* out, size_t size, const char* text) {
     snprintf(out, size, "%s", text ? text : ""); for (char* p = out; *p; p++) if ((unsigned char)*p < 0x20) *p = ' ';

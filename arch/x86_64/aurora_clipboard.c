@@ -2,11 +2,11 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
@@ -93,16 +93,24 @@ void aurora_clipboard_source_gone(const void* source, bool current) {   /* its a
 }
 
 /* ---- serving Aurora's own selection (an entry put back) ---- */
+bool aurora_give_ok(int fd) {   /* no fstat(): a file on a FUSE mount answers it when its daemon likes */
+    int type = 0; socklen_t size = sizeof(type);
+    return fcntl(fd, F_GETPIPE_SZ) >= 0 || (!getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && type == SOCK_STREAM);
+}
+ssize_t aurora_give(int fd, const void* data, size_t size) {
+    static int hop[2] = {-1, -1};   /* splice() has a "do not wait" of its own; what the client's pipe did not take goes with this one */
+    if (fcntl(fd, F_GETPIPE_SZ) < 0) return send(fd, data, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (hop[0] < 0 && pipe2(hop, O_NONBLOCK | O_CLOEXEC)) { hop[0] = hop[1] = -1; return -1; }
+    ssize_t n = write(hop[1], data, size), moved = n > 0 ? splice(hop[0], NULL, fd, NULL, (size_t)n, SPLICE_F_NONBLOCK) : -1; int error = moved ? errno : EAGAIN;
+    if (moved != n || n <= 0) { close(hop[0]); close(hop[1]); hop[0] = hop[1] = -1; }
+    errno = error; return moved > 0 ? moved : -1;
+}
 static void serve_end(struct serve* s) { if (s->source) wl_event_source_remove(s->source); close(s->fd); free(s->data); memset(s, 0, sizeof(*s)); s->fd = -1; }
 static int serve_ready(int fd, uint32_t mask, void* data) {
     struct serve* s = data; (void)fd;
     if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) { serve_end(s); return 0; }
     while (s->done < s->size) {
-        /* the reader may have gone (a pipe): EPIPE, never SIGPIPE, whose default would end Aurora (pid 1) */
-        struct sigaction ignore = {.sa_handler = SIG_IGN}, old; sigemptyset(&ignore.sa_mask); bool swapped = !sigaction(SIGPIPE, &ignore, &old);
-        ssize_t n = write(s->fd, s->data + s->done, s->size - s->done); int error = errno;
-        if (swapped) sigaction(SIGPIPE, &old, NULL);
-        errno = error;
+        ssize_t n = aurora_give(s->fd, s->data + s->done, s->size - s->done);
         if (n > 0) { s->done += (size_t)n; continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
@@ -112,11 +120,12 @@ static int serve_ready(int fd, uint32_t mask, void* data) {
 }
 void aurora_clipboard_serve(int fd, const char* data, size_t size) {
     if (fd < 0) return;
+    if (!aurora_give_ok(fd)) { close(fd); return; }
     struct serve* s = NULL;
     for (int i = 0; i < SERVES && !s; i++) if (serves[i].fd < 0) s = &serves[i];
     if (!s) { s = &serves[0]; for (int i = 1; i < SERVES; i++) if (serves[i].started < s->started) s = &serves[i]; serve_end(s); }
     char* copy = malloc(size ? size : 1); if (!copy || !loop) { free(copy); close(fd); return; }
-    memcpy(copy, data, size); fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    memcpy(copy, data, size);
     *s = (struct serve){.fd = fd, .data = copy, .size = size, .started = ms()};
     s->source = wl_event_loop_add_fd(loop, fd, WL_EVENT_WRITABLE, serve_ready, s);
     if (!s->source) serve_end(s);

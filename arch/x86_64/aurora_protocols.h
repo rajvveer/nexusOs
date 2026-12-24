@@ -18,6 +18,9 @@ enum aurora_constraint_kind { AURORA_CONSTRAINT_NONE, AURORA_CONSTRAINT_LOCK, AU
 /* Pending viewport state of a wl_surface and its owning wp_viewport slot; NULL when the resource is no Aurora surface. */
 struct aurora_viewport_state* aurora_host_viewport(struct wl_resource* surface, struct wl_resource*** owner);
 const struct rectangle* aurora_host_region(struct wl_resource* region);     /* wl_region rectangles (add/subtract list) */
+/* Bytes a client's request makes Aurora keep; negative: given back. A client that passes its limit loses its connection. */
+void aurora_host_charge(struct wl_client* client, int64_t bytes);
+#define AURORA_RECTANGLE_BYTES 48                                           /* the heap block of one struct rectangle */
 bool aurora_host_toplevel_configured(struct wl_resource* toplevel);         /* initial configure already sent */
 bool aurora_host_toplevel_has_buffer(struct wl_resource* toplevel);
 void aurora_host_toplevel_configure(struct wl_resource* toplevel);          /* send a fresh xdg_surface.configure */

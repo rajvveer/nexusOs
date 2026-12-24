@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <sound/asound.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "aurora_appvolume.h"
 #include "aurora_control.h"
 #include "aurora_session.h"
@@ -76,7 +77,7 @@ static bool conf_path(char* out, size_t size) {
 static void conf_load(void) {
     char path[PATH_MAX], line[128]; remembered_count = 0; loaded = true;
     if (!conf_path(path, sizeof(path))) return;
-    FILE* f = fopen(path, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(path); if (!f) return;
     while (fgets(line, sizeof(line), f) && remembered_count < MAX_REMEMBERED) {
         char* eq = strchr(line, '='); if (!eq || eq == line || eq - line >= 64) continue;
         int percent = atoi(eq + 1); if (percent < 0 || percent > 100) continue;
@@ -88,7 +89,7 @@ static void conf_save(void) {
     char path[PATH_MAX], tmp[PATH_MAX + 8]; if (!conf_path(path, sizeof(path))) return;
     { char dir[PATH_MAX]; snprintf(dir, sizeof(dir), "%s", path); char* slash = strrchr(dir, '/'); if (slash) { *slash = 0; mkdir(dir, 0700); } }
     snprintf(tmp, sizeof(tmp), "%s.new", path);
-    FILE* f = fopen(tmp, "we"); if (!f) return;
+    FILE* f = aurora_conf_write(tmp); if (!f) return;
     fputs("# Settings > Sound: volume per application (0..100), applied when it starts playing\n", f);
     for (int i = 0; i < remembered_count; i++) fprintf(f, "%s=%d\n", remembered[i].app, remembered[i].percent);
     if (fclose(f) || rename(tmp, path)) unlink(tmp);
@@ -125,7 +126,7 @@ static long camera_refusals;      /* the kernel's refusal count last seen */
 static bool privacy_path(char* out, size_t size) { char path[PATH_MAX]; if (!conf_path(path, sizeof(path))) return false; char* slash = strrchr(path, '/'); if (!slash) return false; *slash = 0; return (size_t)snprintf(out, size, "%s/privacy.conf", path) < size; }
 static void privacy_load(void) {
     char path[PATH_MAX], line[160]; privacy_count = 0; privacy_loaded = true; if (!privacy_path(path, sizeof(path))) return;
-    FILE* f = fopen(path, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(path); if (!f) return;
     while (fgets(line, sizeof(line), f) && privacy_count < PRIVACY_MAX) {
         line[strcspn(line, "\r\n")] = 0; char* dot = strchr(line, '.'); char* eq = strchr(line, '='); if (!dot || !eq || dot > eq) continue;
         struct privacy* p = &privacy[privacy_count]; *dot = 0; *eq = 0;
@@ -138,7 +139,7 @@ static void privacy_load(void) {
 }
 static void privacy_save(void) {
     char path[PATH_MAX], tmp[PATH_MAX + 8]; if (!privacy_path(path, sizeof(path))) return; snprintf(tmp, sizeof(tmp), "%s.new", path);
-    FILE* f = fopen(tmp, "we"); if (!f) return;
+    FILE* f = aurora_conf_write(tmp); if (!f) return;
     fputs("# System Settings > Privacy & Security: programs that used the microphone or a camera, and the ones denied\n", f);
     for (int i = 0; i < privacy_count; i++) fprintf(f, "%s.%s=%s\n", privacy[i].kind, privacy[i].deny ? "deny" : "seen", privacy[i].app);
     if (fclose(f) || rename(tmp, path)) unlink(tmp);

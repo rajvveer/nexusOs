@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_autostart.h"
 #include "aurora_xwm.h"
 
@@ -24,7 +25,7 @@ static bool listed(const char* list, const char* a, const char* b) {
     return false;
 }
 static void launch(const char* file, const char* name) {
-    FILE* f = fopen(file, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(file); if (!f) return;
     char line[1024], exec[1024] = "", only[256] = "", not_in[256] = "", try_exec[512] = ""; bool entry = false, hidden = false;
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;

@@ -13,7 +13,8 @@
  *   LIST                              -> one "name=... node=... key=value ..." line per block device, then END
  *   MOUNT DEV                         -> OK <mount point>          (/media/<user>/<label>, nosuid,nodev, owned by the caller)
  *   UNMOUNT DEV|POINT                 -> OK
- *   DETACH POINT                      -> OK                         (lazy unmount of a mount whose device is gone)
+ *   DETACH POINT                      -> OK detached | OK not mounted   (lazy unmount of a mount whose device is gone; "detached" also
+ *                                        when the service did it on its own in the last minute)
  *   EJECT DEV  /  POWEROFF DEV        -> OK <message>               (every volume of the drive unmounted, LUKS closed, stopped)
  *   FORMAT DEV fat32|exfat|ext4 LABEL -> OK <formatted device>      (a whole disk first gets a GPT with one partition)
  *   PARTITION DEV gpt|dos             -> OK <new partition>         (a new table with one partition over the disk)

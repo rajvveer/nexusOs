@@ -6,13 +6,13 @@
 #define _GNU_SOURCE
 #include "aurora_services.h"
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -105,10 +105,12 @@ void aurora_services_stop(void) {
     stopping = true;
     if (services_pid <= 0) return;
     if (!kill(services_pid, SIGTERM)) return;
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    /* A manager that does not answer, or whose queue somebody filled, must not stop the shutdown: 2 s to reach it, 5 s for its answer. */
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0), refused = -1;
     struct sockaddr_un a = {.sun_family = AF_UNIX}; strcpy(a.sun_path, NEXUSD_CONTROL);
-    if (fd >= 0 && !connect(fd, (struct sockaddr*)&a, sizeof(a))) {
-        if (write(fd, "shutdown\n", 9) == 9) { char reply[64]; struct timeval tv = {5, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)); if (read(fd, reply, sizeof(reply)) < 0) {} }
+    for (int i = 0; fd >= 0 && i < 20 && (refused = connect(fd, (struct sockaddr*)&a, sizeof(a))) && errno == EAGAIN; i++) { struct timespec t = {0, 100000000}; nanosleep(&t, NULL); }
+    if (!refused) {
+        if (write(fd, "shutdown\n", 9) == 9) { char reply[64]; struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, 5000) > 0 && read(fd, reply, sizeof(reply)) < 0) {} }
         printf("[64] AURORA SERVICES shutdown requested\n"); fflush(stdout);
     } else { perror("aurora: cannot reach the service manager"); }
     if (fd >= 0) close(fd);

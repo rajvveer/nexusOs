@@ -719,6 +719,18 @@ static void serve(int c) {
 done:
     wipe(request, sizeof(request)); wipe(answer, sizeof(answer)); password = passphrase = NULL;
 }
+/* Mounts that left with their drive in the last minute: the desktop asks DETACH when it hears of the removal, maybe after
+ * this service did it, and warns only when the drive had not been ejected before. */
+static struct { char point[PATH_MAX]; time_t when; } pulled[8];
+static time_t seconds_now(void) { struct timespec t; clock_gettime(CLOCK_BOOTTIME, &t); return t.tv_sec; }
+static void pulled_note(const char* point) {
+    unsigned oldest = 0; for (unsigned i = 1; i < 8; i++) if (pulled[i].when < pulled[oldest].when) oldest = i;
+    snprintf(pulled[oldest].point, sizeof(pulled[oldest].point), "%s", point); pulled[oldest].when = seconds_now() + 1;
+}
+static bool was_pulled(const char* point) {
+    for (unsigned i = 0; i < 8; i++) if (pulled[i].when && seconds_now() - pulled[i].when < 60 && !strcmp(pulled[i].point, point)) return true;
+    return false;
+}
 static void handle(const char* first) {
     char a2[32] = "", a3[64] = ""; int fields = sscanf(first, "%15s %127s %31s %63s", op, arg1, a2, a3); snprintf(sentence, sizeof(sentence), "perform %s", op);
     if (fields < 1) { reply("INVALID empty"); return; }
@@ -736,7 +748,7 @@ static void handle(const char* first) {
     if (point_arg) snprintf(sentence, sizeof(sentence), "unmount %.100s", point_arg);
     if (detach) {   /* a mount whose device left: lazily unmounted (the owner, or root) */
         struct find f = {NULL, point_arg, "", "", ""};
-        if (!each_mount(find_visit, &f)) { reply("OK not mounted"); return; }
+        if (!each_mount(find_visit, &f)) { reply(own_point(point_arg) && was_pulled(point_arg) ? "OK detached" : "OK not mounted"); return; }
         if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) return;
         struct stat st; if (!strncmp(f.source, "/dev/", 5) && !stat(f.source, &st)) { reply("INVALID the device is still present: use UNMOUNT"); return; }
         if (umount2(point_arg, MNT_DETACH)) { reply("ERROR %s", strerror(errno)); return; }
@@ -865,7 +877,7 @@ static struct child children[CHILDREN_MAX + 8];   /* connections; the last 8 pla
 static void detach_all(const char* node) {
     for (int guard = 0; guard < 8; guard++) {
         char point[PATH_MAX]; if (!mounted(node, point, sizeof(point)) || !media_point(point)) break;
-        int r = umount2(point, MNT_DETACH) ? -errno : 0; if (!r) rmdir(point);
+        int r = umount2(point, MNT_DETACH) ? -errno : 0; if (!r) { rmdir(point); pulled_note(point); }
         printf("[64] DISKD UNSAFE REMOVAL source=%s point=%s detach=%d\n", node, point, r); fflush(stdout);
         if (r) break;
     }
