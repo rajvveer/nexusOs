@@ -1048,7 +1048,6 @@ uint64_t space_read(struct address_space* space, uint64_t address, void* output,
 uint64_t space_next_page(struct address_space* space, uint64_t at, uint64_t end);   /* core files: the next page with contents */
 bool space_dump_skips(struct address_space* space, uint64_t address);
 struct open_file* kernel_core_create(const char* name);   /* core files: a new file of the caller, pinned; or NULL */
-bool kernel_may_follow(const char* path);                 /* fs.protected_symlinks for the last link of a path */
 int disk_may_link(const fat32_file_t* file);              /* vfs.c: fs.protected_hardlinks: 0 or -EPERM */
 void space_arguments(struct address_space* space, uint64_t range[4]);
 void space_auxv(struct address_space* space, uint64_t range[2]);   /* app3b: /proc/PID/auxv */
@@ -1262,8 +1261,8 @@ bool signalfd_descriptor(struct open_file* description);                    /* s
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode);   /* kernel.c: open(2) of a resolved absolute path; -EAGAIN: a part of it has become a symbolic link */
-int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode);   /* kernel.c: open(2) of the kernel's own absolute path; -EAGAIN: a part of it has become a symbolic link */
+int kernel_openat2(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode, uint32_t resolve);   /* kernel.c: openat(2) under openat2's RESOLVE_* rules */
 int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
 struct open_file** task_fixed_files(void);                                  /* process.c: of the calling thread */
 int64_t inner_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);   /* a system call for a request (iouring.c, aio.c) */

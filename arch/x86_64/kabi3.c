@@ -103,89 +103,9 @@ static int64_t rseq_call(uint64_t area, uint32_t len, int32_t flags, uint32_t si
 }
 
 /* ---- openat2 ---- */
-int kernel_path_at(uint64_t directory, char* path, bool follow, struct open_file** bound);
-uint64_t task_yields(void);   /* process.c: changes when the task slept */
-#define RESOLVE_NO_XDEV 1u
-#define RESOLVE_NO_MAGICLINKS 2u
-#define RESOLVE_NO_SYMLINKS 4u
 #define RESOLVE_BENEATH 8u
 #define RESOLVE_IN_ROOT 16u
 #define RESOLVE_CACHED 32u
-static bool magic_link(const char* path) {   /* /proc/<pid|self|thread-self>/.../<link>: fd/N, cwd, root, exe, ns/... */
-    if (strncmp(path, "/proc/", 6)) return false;
-    unsigned slashes = 0; for (const char* p = path + 6; *p; p++) if (*p == '/') slashes++;
-    return slashes >= 1;
-}
-static void path_pop(char* path, unsigned floor) {
-    unsigned n = strlen(path); while (n > floor && path[n - 1] != '/') n--;
-    if (n > floor && n > 1) n--;
-    if (n < floor) n = floor;
-    path[n ? n : 1] = 0; if (!n) path[0] = '/';
-}
-static int path_join(char* path, const char* name, unsigned length) {
-    unsigned n = strlen(path);
-    if (n + 1 + length >= FAT32_PATH_MAX) return -36;
-    if (n != 1 || path[0] != '/') path[n++] = '/';
-    memcpy(path + n, name, length); path[n + length] = 0; return 0;
-}
-/* Walk `input` from `base` (absolute, canonical) under the RESOLVE_* rules into `out`. */
-static int resolve_walk(const char* base, const char* input, uint32_t resolve, bool follow_last, char* out) {
-    char* rest = kalloc(3 * FAT32_PATH_MAX); if (!rest) return -12;
-    char *link = rest + FAT32_PATH_MAX, *root = rest + 2 * FAT32_PATH_MAX;   /* a copy: the walk sleeps, and a thread that shares it can change the root */
-    strcpy(root, (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT)) ? base : filesystem_path(filesystem_current(), true));
-    if (!root[0]) strcpy(root, "/");
-    unsigned floor = strlen(root); if (floor > 1 && root[floor - 1] == '/') floor--;
-    int error = 0, links = 0; struct linux_stat st; uint64_t start_dev = 0;
-    if (strlen(input) >= FAT32_PATH_MAX) { kfree(rest, 3 * FAT32_PATH_MAX); return -36; }
-    strcpy(rest, input);
-    if (!native_path_stat(base, NULL, true, &st)) start_dev = st.dev;
-    if (rest[0] == '/') { if (resolve & RESOLVE_BENEATH) { error = -18; goto done; } strcpy(out, root); }
-    else strcpy(out, base);
-    if ((resolve & RESOLVE_NO_XDEV) && !native_path_stat(out, NULL, true, &st) && st.dev != start_dev) { error = -18; goto done; }
-    unsigned at = 0;
-    while (rest[at]) {
-        while (rest[at] == '/') at++;
-        if (!rest[at]) break;
-        unsigned end = at; while (rest[end] && rest[end] != '/') end++;
-        bool last = true; for (unsigned k = end; rest[k]; k++) if (rest[k] != '/') { last = false; break; }
-        unsigned length = end - at; const char* name = rest + at; at = end;
-        if (length == 1 && name[0] == '.') continue;
-        if (length == 2 && name[0] == '.' && name[1] == '.') {
-            if (strlen(out) <= floor || !strcmp(out, root)) { if (resolve & RESOLVE_BENEATH) { error = -18; goto done; } continue; }
-            path_pop(out, floor);
-            if ((resolve & RESOLVE_NO_XDEV) && !native_path_stat(out, NULL, false, &st) && st.dev != start_dev) { error = -18; goto done; }
-            continue;
-        }
-        char saved[FAT32_PATH_MAX]; strcpy(saved, out);
-        if ((error = path_join(out, name, length))) goto done;
-        int missing = native_path_stat(out, NULL, false, &st);
-        if (missing) { if (last) break; error = missing; goto done; }
-        if ((st.mode & 0170000) == 0120000 && (!last || follow_last)) {
-            bool magic = magic_link(out);
-            if ((resolve & RESOLVE_NO_SYMLINKS) || (magic && (resolve & RESOLVE_NO_MAGICLINKS))) { error = -40; goto done; }
-            if (magic && (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT))) { error = -18; goto done; }   /* nd_jump_link: scoped */
-            if (++links > 40) { error = -40; goto done; }
-            int n = kernel_readlink(out, link, FAT32_PATH_MAX); if (n < 0) { error = n; goto done; }
-            if (magic && link[0] != '/') { error = -40; goto done; }   /* pipe:[..], socket:[..]: nothing to walk */
-            if (last && !kernel_may_follow(out)) { error = -13; goto done; }   /* fs.protected_symlinks */
-            if (link[0] == '/') {
-                if (resolve & RESOLVE_BENEATH) { error = -18; goto done; }
-                strcpy(out, root);
-                if ((resolve & RESOLVE_NO_XDEV) && !native_path_stat(out, NULL, true, &st) && st.dev != start_dev) { error = -18; goto done; }
-            } else strcpy(out, saved);
-            unsigned tail = strlen(rest + at);
-            if ((unsigned)n + 1 + tail >= FAT32_PATH_MAX) { error = -36; goto done; }
-            char* rebuilt = kalloc(FAT32_PATH_MAX); if (!rebuilt) { error = -12; goto done; }
-            memcpy(rebuilt, link, (unsigned)n); rebuilt[n] = '/'; strcpy(rebuilt + n + 1, rest + at);
-            strcpy(rest, rebuilt); kfree(rebuilt, FAT32_PATH_MAX); at = 0;
-            continue;
-        }
-        if ((resolve & RESOLVE_NO_XDEV) && st.dev != start_dev) { error = -18; goto done; }
-    }
-done:
-    kfree(rest, 3 * FAT32_PATH_MAX);
-    return error;
-}
 static int64_t openat2_call(int64_t directory, uint64_t address, uint64_t how_address, uint64_t size) {
     struct { uint64_t flags, mode, resolve; } how;
     if (size < 24) return -22;
@@ -206,29 +126,7 @@ static int64_t openat2_call(int64_t directory, uint64_t address, uint64_t how_ad
     if (how.resolve & ~0x3FULL) return -22;
     if ((how.resolve & RESOLVE_BENEATH) && (how.resolve & RESOLVE_IN_ROOT)) return -22;
     if ((how.resolve & RESOLVE_CACHED) && (flags & (0x40 | 0x200 | 0x400000))) return -11;
-    if (!(how.resolve & ~RESOLVE_CACHED)) return sys(257, (uint64_t)directory, address, flags, how.mode, 0, 0);
-    char* paths = kalloc(3 * FAT32_PATH_MAX); if (!paths) return -12;
-    char *input = paths, *base = paths + FAT32_PATH_MAX, *out = paths + 2 * FAT32_PATH_MAX;
-    int64_t result = strncpy_from_user(input, address, FAT32_PATH_MAX);
-    if (result >= FAT32_PATH_MAX) result = -36;
-    else if (result == 0) result = -2;
-    if (result > 0) {
-        struct open_file* bound = NULL; strcpy(base, ".");
-        result = directory == -100 ? 0 : fd_lookup((uint64_t)directory) ? 0 : -9;
-        if (!result) result = kernel_path_at((uint64_t)directory, base, true, &bound);
-        if (!result && bound) {   /* the directory descriptor itself: its path */
-            struct linux_stat st; result = fd_description_stat(bound, &st);
-            if (!result && (st.mode & 0170000) != 0040000) result = -20;
-            if (!result) { const char* p = fd_internal_path(bound); if (strlen(p) >= FAT32_PATH_MAX) result = -36; else strcpy(base, p); }
-        }
-        for (unsigned attempt = 0; !result; attempt++) {   /* -EAGAIN: somebody changed the tree between the walk and the open */
-            result = resolve_walk(base, input, (uint32_t)how.resolve, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, out);
-            if (!result) result = kernel_open_path(out, flags, how.mode);
-            if (result != -11 || attempt == 2) break;
-            result = 0;
-        }
-    }
-    kfree(paths, 3 * FAT32_PATH_MAX); return result;
+    return kernel_openat2((uint64_t)directory, address, flags, how.mode, (uint32_t)how.resolve & ~RESOLVE_CACHED);
 }
 
 /* ---- splice / tee / vmsplice ---- */

@@ -2729,25 +2729,31 @@ static bool may_follow_link(const char* path, unsigned parent, const fat32_file_
     fat32_file_t dir; if (!fat32_lookup(directory, &dir)) return false;
     return (dir.mode & 01002) != 01002 || dir.uid == link->uid || !kabi3_knob("sys/fs/protected_symlinks");
 }
-bool kernel_may_follow(const char* path) {   /* the same for a walk of its own (kabi3.c openat2): `path` names a link */
-    fat32_file_t file; unsigned parent = strlen(path); while (parent > 1 && path[parent - 1] != '/') parent--;
-    if (parent > 1) parent--;
-    return proc_path(path) || device_lookup(path) >= 0 || !fat32_lookup(path, &file) || may_follow_link(path, parent, &file);
-}
-#define FOLLOW_LAST 1u    /* resolve_path: a symbolic link as the last component is followed (the others always are) */
-#define FOLLOW_NOTHING 2u /* the path was resolved before and names no link: one that appeared meanwhile is EAGAIN */
+/* resolve_path's `follow` */
+#define FOLLOW_LAST 1u    /* a symbolic link as the last component is followed (the others always are) */
+#define FOLLOW_NOTHING 2u /* the kernel's own path: from the top of the tree, not from the caller's root. It names no link: one that appeared meanwhile is EAGAIN */
+#define RULES(resolve) ((uint32_t)(resolve) << 8)   /* openat2's RESOLVE_* rules, checked at every step of this one walk */
+#define RULE_NO_XDEV RULES(1)
+#define RULE_NO_MAGICLINKS RULES(2)
+#define RULE_NO_SYMLINKS RULES(4)
+#define RULE_BENEATH RULES(8)
+#define RULE_IN_ROOT RULES(16)
 static int resolve_path(char* path, unsigned follow, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
-    bool follow_final = (follow & FOLLOW_LAST) != 0;
+    bool follow_final = (follow & FOLLOW_LAST) != 0, scoped = (follow & (RULE_BENEATH | RULE_IN_ROOT)) != 0;   /* scoped: the walk never leaves the directory it starts in */
     if (bound) *bound = NULL;
-    struct open_file* anchor = path[0] != '/' && base ? base : filesystem_directory(active_filesystem, path[0] == '/');
+    if ((follow & RULE_BENEATH) && path[0] == '/') return -18;
+    struct open_file* anchor = follow & FOLLOW_NOTHING ? NULL : (scoped || path[0] != '/') && base ? base : filesystem_directory(active_filesystem, !scoped && path[0] == '/');
+    struct open_file* scope = anchor;
     char pending[FAT32_PATH_MAX], out[FAT32_PATH_MAX]; strcpy(pending, path); strcpy(out, anchor ? anchor->path : "/");
     bool proc_tree = anchor && mount_detached_proc(anchor);
     if (proc_tree) {
         if (filesystem_chrooted()) return -18;
         strcpy(out, "/proc");
     }
-    unsigned count = strlen(out), links = 0; const char* p = pending;
+    unsigned count = strlen(out), floor = count, links = 0; const char* p = pending;
+    uint64_t filesystem = 0;   /* RESOLVE_NO_XDEV: the one the walk stays on */
+    if (follow & RULE_NO_XDEV) { struct linux_stat start; int error = resolved_stat(out, anchor, true, &start); if (error) return error; filesystem = start.dev; }
     while (*p) {
         while (*p == '/') p++;
         const char* part = p;
@@ -2758,13 +2764,16 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
         if (anchor && anchor->kind == FD_FILE && anchor->file.detached) return -2;
         if ((disk_posix() || mount_path(out)) && (!anchor || anchor->kind == FD_FILE)) { int denied = disk_may_search(out); if (denied) return denied; }
         if (size == 2 && part[0] == '.' && part[1] == '.') {
+            if (scoped && count <= floor) { if (follow & RULE_BENEATH) return -18; continue; }
             if (proc_tree && !strcmp(out, "/proc")) continue;
-            if (!strcmp(out, filesystem_path(active_filesystem, true))) continue;
+            if (!scoped && !strcmp(out, filesystem_path(active_filesystem, true))) continue;
             while (count > 1 && out[count - 1] != '/') count--;
             if (count > 1) count--;
             out[count] = 0; anchor = NULL;
-            if (!strcmp(out, filesystem_path(active_filesystem, true))) anchor = filesystem_directory(active_filesystem, true);
+            if (scoped) { if (count <= floor) anchor = scope; }
+            else if (!strcmp(out, filesystem_path(active_filesystem, true))) anchor = filesystem_directory(active_filesystem, true);
             struct linux_stat stat; int error = resolved_stat(out, anchor, true, &stat); if (error) return error;
+            if ((follow & RULE_NO_XDEV) && stat.dev != filesystem) return -18;
             if (!user_readable(out)) return -13;
             continue;
         }
@@ -2790,17 +2799,25 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
         }
         if ((follow & FOLLOW_NOTHING) && link && (more || trailing || follow_final)) return -11;
         if (error && (error != -2 || more || trailing)) return error;
+        if ((follow & RULE_NO_XDEV) && !error) {
+            if (!virtual && device < 0 && (error = disk_path_stat(out, &stat))) return error;
+            if (stat.dev != filesystem) return -18;
+        }
         if (link && (more || trailing || follow_final)) {
+            if (follow & RULE_NO_SYMLINKS) return -40;
             if (!more && !virtual && device < 0 && !may_follow_link(out, parent, &file)) return -13;
             if (++links > 40) return -40;
             char target[FAT32_PATH_MAX], expanded[FAT32_PATH_MAX];
             if (virtual) {
                 int magic = proc_magic_target(out, target, sizeof(target), &anchor); if (magic < 0) return magic;
                 if (magic) {
+                    if (follow & RULE_NO_MAGICLINKS) return -40;
+                    if (scoped) return -18;
                     if (!user_readable(target)) return -13;
-                    if (more || trailing) {
+                    if (more || trailing || (follow & RULE_NO_XDEV)) {
                         struct linux_stat stat; int error = resolved_stat(target, anchor, true, &stat); if (error) return error;
-                        if ((stat.mode & 0170000) != 0040000) return -20;
+                        if ((follow & RULE_NO_XDEV) && stat.dev != filesystem) return -18;
+                        if ((more || trailing) && (stat.mode & 0170000) != 0040000) return -20;
                     }
                     strcpy(out, target); count = strlen(out);
                     strcpy(expanded, p); strcpy(pending, expanded); p = pending; continue;
@@ -2810,13 +2827,18 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
             if (length < 0) return length;
             /* Non-path proc magic links remain bound objects for procfs to handle. */
             if (virtual && target[0] != '/' && (target[0] < '0' || target[0] > '9')) {
+                if (target[0] != '.' && (follow & RULE_NO_MAGICLINKS)) return -40;                  /* pipe:[N], net:[N]; "../..": sysfs */
+                if (target[0] != '.' && (scoped || (follow & RULE_NO_XDEV))) return -18;
                 if (more || trailing) return -20;
                 strcpy(path, out); return 0;
             }
             if ((unsigned)length + strlen(p) >= sizeof(expanded)) return -36;
             strcpy(expanded, target); strcat(expanded, p);
-            if (target[0] == '/') { anchor = filesystem_directory(active_filesystem, true); strcpy(out, filesystem_path(active_filesystem, true)); count = strlen(out); }
-            else { anchor = parent_anchor; count = parent; out[count] = 0; }
+            if (target[0] == '/') {
+                if (follow & RULE_BENEATH) return -18;
+                anchor = scoped ? scope : filesystem_directory(active_filesystem, true); strcpy(out, anchor ? anchor->path : "/"); count = floor = strlen(out);
+                if (follow & RULE_NO_XDEV) { if ((error = resolved_stat(out, anchor, true, &stat))) return error; if (stat.dev != filesystem) return -18; }
+            } else { anchor = parent_anchor; count = parent; out[count] = 0; }
             strcpy(pending, expanded); p = pending; continue;
         }
         if (!error && (more || trailing) && !directory) return -20;
@@ -2827,7 +2849,7 @@ static int canonical_path(char* path) { return resolve_path(path, true, NULL, NU
 static int path_at_bound(uint64_t directory, char* path, unsigned follow, struct open_file** bound) {
     if (!path[0]) return -2;
     struct open_file* base = NULL;
-    if (path[0] != '/' && (int32_t)directory != -100) {
+    if ((path[0] != '/' || (follow & RULE_IN_ROOT)) && (int32_t)directory != -100) {
         base = file_get(directory); if (!base) return -9;
         struct linux_stat stat; int error = fd_description_stat(base, &stat); if (error) return error;
         if ((stat.mode & 0170000) != 0040000) return -20;
@@ -3499,13 +3521,13 @@ again:
     }
     return free_slot->fd;
 }
-static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode) {
+static int file_open_rules(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode, uint32_t resolve) {
     flags = (uint32_t)flags;   /* an int in Linux: bit 40 is the kernel's own (file_open_resolved) */
     char path[FAT32_PATH_MAX]; int error = user_path(path_address, path); if (error) return error;
     if (!path[0]) return -2;
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound;
-    error = path_at_bound(directory, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
+    error = path_at_bound(directory, path, (!(flags & 0x20000) && (flags & 0xC0) != 0xC0 ? FOLLOW_LAST : 0) | RULES(resolve), &bound);
     if (!error) error = landlock_open(path, bound, flags);
     int result = error ? error : file_open_resolved(path, flags, bound, false, mode);
     static unsigned misses;
@@ -3514,17 +3536,11 @@ static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, 
     }
     return result;
 }
+static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode) { return file_open_rules(directory, path_address, flags, mode, 0); }
+int kernel_openat2(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode, uint32_t resolve) { return file_open_rules(directory, path_address, flags, mode, resolve); }   /* kabi3.c */
 int kernel_user_path(uint64_t address, char* path) { return user_path(address, path); }
 int kernel_path_at(uint64_t directory, char* path, bool follow, struct open_file** bound) { return path_at_bound(directory, path, follow, bound); }
-int kernel_readlink(const char* path, char* target, unsigned capacity) {   /* openat2 (kabi3.c): a symbolic link's text */
-    if (proc_path(path)) return proc_readlink(path, target, capacity);
-    fat32_file_t file; char text[FAT32_PATH_MAX]; int device = device_lookup(path);
-    int length = device >= 0 ? device_readlink((unsigned)device, text, sizeof(text)) : fat32_lookup(path, &file) ? link_contents(&file, text) : -2;
-    if (length < 0) return length;
-    if ((unsigned)length >= capacity) return -36;
-    memcpy(target, text, (unsigned)length); target[length] = 0; return length;
-}
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (kabi3.c): an absolute path it resolved (no link is followed any more: EAGAIN) */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* open_by_handle_at (kabi3x.c): the kernel's own path of the file */
     if (!path[0]) return -2;
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound;

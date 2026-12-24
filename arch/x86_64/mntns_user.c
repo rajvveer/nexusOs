@@ -8,6 +8,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -27,6 +28,9 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("[64] MNTNS FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); fflush(stdout); failures++; } } while (0)
@@ -226,6 +230,8 @@ static void container_root(void) {
 }
 
 /* 4. bubblewrap's sequence: tmpfs base, pivot into it, build newroot from /oldroot binds, pivot again */
+static int in_root(int root, const char* path, int flags) { struct open_how how = {.flags = (unsigned)flags | O_CLOEXEC, .resolve = RESOLVE_IN_ROOT}; return (int)syscall(SYS_openat2, root, path, &how, sizeof how); }
+static bool same_file(int fd, const char* path) { struct stat a, b; return fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino; }
 static void bwrap_sequence(void) {
     pid_t child = fork(); REQUIRE(child >= 0);
     if (!child) {
@@ -241,6 +247,16 @@ static void bwrap_sequence(void) {
         CHILD(mkdir("/newroot/proc", 0755) == 0 && mount("proc", "/newroot/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 10);
         CHILD(mkdir("/newroot/dev", 0755) == 0 && mount("tmpfs", "/newroot/dev", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") == 0, 11);
         CHILD(wr("/newroot/dev/zero", "") == 0 && mount("/oldroot/dev/zero", "/newroot/dev/zero", NULL, MS_BIND | MS_NOSUID, NULL) == 0, 12);
+        /* bubblewrap 0.12: source and target are descriptors that openat2 finds below the old and the new root */
+        int old = open("/oldroot", O_PATH | O_CLOEXEC), new = open("/newroot", O_PATH | O_CLOEXEC); char from[64], to[64];
+        int all = in_root(old, "/", O_PATH), etc = in_root(old, "/etc", O_PATH), up = in_root(old, "../../etc/../etc", O_PATH); CHILD(old >= 0 && new >= 0 && all >= 0 && etc >= 0 && up >= 0, 23);
+        CHILD(same_file(all, "/oldroot") && same_file(etc, "/oldroot/etc") && same_file(up, "/oldroot/etc"), 24);
+        CHILD(mkdirat(new, "etc", 0755) == 0 && mkdirat(new, "host", 0755) == 0, 25);
+        int target = in_root(new, "/etc", O_PATH), host = in_root(new, "host", O_PATH); CHILD(target >= 0 && host >= 0 && same_file(target, "/newroot/etc"), 26);
+        snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", etc); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", target); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 27);
+        snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", all); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", host); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 28);
+        CHILD(access("/newroot/etc/passwd", F_OK) == 0 && access("/newroot/host/bin/mntns64", X_OK) == 0, 29);
+        CHILD(umount2("/newroot/host", MNT_DETACH) == 0 && close(old) == 0 && close(new) == 0 && close(all) == 0 && close(etc) == 0 && close(up) == 0 && close(target) == 0 && close(host) == 0, 30);
         CHILD(umount2("/oldroot", MNT_DETACH) == 0, 13);
         CHILD(access("/oldroot/nexus", F_OK) == -1, 14);
         CHILD(chdir("/newroot") == 0 && pivot(".", ".") == 0 && umount2(".", MNT_DETACH) == 0 && chdir("/") == 0, 15);
