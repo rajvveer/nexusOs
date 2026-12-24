@@ -539,7 +539,8 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   (IOCTL_DEV, scopes, audit).
 - New mount API: a detached mount is only a description until move_mount attaches it (the filesystem is created there,
   so device/option errors appear at move_mount, not at CMD_CREATE);
-  MOVE_MOUNT_SET_GROUP/BENEATH and MOUNT_ATTR_IDMAP are EINVAL; filesystem types are mount.c's.
+  MOVE_MOUNT_SET_GROUP and MOUNT_ATTR_IDMAP are EINVAL, MOVE_MOUNT_BENEATH takes cloned trees (open_tree) only; filesystem
+  types are mount.c's.
 - RLIMIT_SIGPENDING counters are per kernel uid (not per user namespace); /proc/PID/status has no SigQ line.
 - PR_SET_PDEATHSIG fires when the parent process is gone (Linux: the parent thread). As in Linux it is cleared by an exec
   that changes the rights and by a change of the effective or file system IDs, and is sent with the parent's rights.
@@ -6818,3 +6819,56 @@ always answers EAGAIN; open directories below a mount that is moved (MS_MOVE) ke
 - **Limits**: no br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
   `/sys/class/net` are the same in every namespace, abstract UNIX socket names are shared by all of them; a WireGuard
   device's UDP side follows the device when it moves.
+bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no
+redirect_dir, metacopy, index or NFS export in overlayfs; no idmapped mounts or MOVE_MOUNT_SET_GROUP (EINVAL),
+MOVE_MOUNT_BENEATH for cloned trees only, and umount2 with MNT_EXPIRE always answers EAGAIN; open directories below a mount
+that is moved (MS_MOVE) keep their old names.
+
+## Linux ABI: 4096-byte paths, eBPF, renameat2, mounts, MSG_MORE and io_uring details (2026-12-24)
+
+Checks: `/bin/kabi3` area `abi3b` (`arch/x86_64/abi3b_user.inc`), eight PASS lines that `tests/test_x64_kabi3.py` expects.
+
+- **Paths up to 4096 bytes** (`FAT32_PATH_MAX` on the 64-bit kernel; AF_UNIX addresses keep 108). A 4 KiB buffer never sits
+  on the kernel stack: `KPATH(name, failure)` (`native.h`, `kpath.c`) declares a `char*` with a page from a 256-page pool that
+  is released at the end of the scope and returns `failure` (empty in a void function) when there is no memory. It stands
+  before anything is locked, pinned or allocated, because that return would leave it behind; `KPATH_TRY(name)` leaves the
+  check for NULL to the function, `CASE_PATH(name)` is the form for the system call switch (`kernel.c`), `KPATH_VIEW(name,
+  failure)` a buffer for `mount_virtual_path` (NULL while no namespace has such a view). `sizeof(name)` is a pointer's size,
+  and a `goto` must not jump over the macro (the compiler refuses that). Code that only asks what a path starts with needs no
+  page: `mount_virtual_head` and `mount_source_head` cut to a small buffer. Structures with a path are heap objects: `struct
+  open_file` is 2 pages, a mount 3 (a container with 45 mounts: 540 KiB). Mapping names and a task's executable are immutable
+  reference-counted strings (`kstr`): read them with `kstr_text`, take `kstr_get` for a copy, replace the pointer.
+- **eBPF**: bpf(2) is `bpf_call` in `bpf.c` (cgroup device programs; ENOSYS in Android's container); it hands the map commands
+  and `BPF_PROG_TYPE_SOCKET_FILTER` to `ebpf.c`: array and hash maps, a verifier (register types, value ranges, stack
+  initialisation, NULL checks) and an interpreter with run-time bounds; SO_ATTACH_BPF/SO_DETACH_BPF filter AF_UNIX datagram
+  and seqpacket receives. Needs CAP_BPF or CAP_SYS_ADMIN (`kernel.unprivileged_bpf_disabled` = 2).
+- **Files**: renameat2 RENAME_EXCHANGE and RENAME_WHITEOUT on ext4 (the root and mounted volumes, one journal transaction:
+  `ext4_rename2`) and tmpfs, RENAME_EXCHANGE on overlayfs, which itself renames with the whiteout in one step and puts a
+  whiteout back when the operation over it fails; inode flags immutable, append-only, nodump, noatime (`chattr`/`lsattr`,
+  FS_IOC_GETFLAGS/SETFLAGS, statx attributes) on ext4 and tmpfs, enforced for unlink, rename, open for writing, truncate,
+  chmod, chown, utimes and xattrs; SEEK_DATA/SEEK_HOLE on memfd, /dev/shm and tmpfs; FICLONE and FIDEDUPERANGE answer
+  EOPNOTSUPP; link and mknod through a bind mount of a root directory land in the bind.
+- **tmpfs size=** counts every page a file holds (`shmem.c` `page_counted`), so a sparse file and stores through a mapping
+  are inside the limit too: ENOSPC for a write or fallocate, SIGBUS for a store that finds no room (as Linux).
+- **Mounts**: per-mount flags in statfs and /proc/mounts (nodiratime, nosymfollow); MS_NOSYMFOLLOW in path walks and openat2;
+  MS_NODEV refuses block and character nodes; relatime/strictatime/noatime on mounted volumes (the root keeps noatime);
+  `move_mount(MOVE_MOUNT_BENEATH)`; /proc/mounts and mountinfo poll EPOLLPRI after a change of the namespace they were opened
+  in; opening a 7:N node creates loopN; `O_PATH|O_NOFOLLOW` opens a /proc magic link itself; nsfs ioctls.
+- **Memory**: MAP_GROWSDOWN with its guard gap, `ioctl(PROCMAP_QUERY)`, /proc/PID/pagemap, remap_file_pages, /dev/zero maps.
+- **Processes**: PR_SET_TSC (CR4.TSD per task); CPU time split into user and system by tick samples; RLIMIT_CPU
+  (SIGXCPU, SIGKILL); SCHED_DEADLINE admission control (95 % per CPU; the task runs at the real-time weight).
+- **Sockets and pipes**: TCP MSG_MORE corking (`tcp_set_cork`: a partial segment waits for a send without it, FIN,
+  TCP_NODELAY or 200 ms); SO_RCVTIMEO and SO_SNDTIMEO on AF_UNIX; packet pipes (`pipe2(O_DIRECT)`); splice with an anon-inode
+  file is EINVAL before any wait; a loopback packet queued as the boot CPU goes idle wakes it (fences in `network.c`, `tick.c`).
+- **io_uring**: DEFER_TASKRUN defers completions to the issuer's next wait; futex waits are queued at submission
+  (`task_futex_async_arm`); WAITID needs no worker; recvmsg takes provided buffers; MSG_WAITALL gathers on stream sockets only.
+
+**Use**: `python -I tests/test_x64_kabi3.py WORK [--only smp2,ext4] [--area abi3b]`; `python -I tests/test_games_disk.py WORK
+--cases kernel` checks the inode flags on a mounted ext4 volume; `python -I tests/test_x64_ltp.py WORK LTP_DIR --verbose` logs
+the whole output of every LTP test that does not pass.
+
+**Limits**: FAT32 and exFAT have no exchange or whiteout (a FUSE daemon answers for itself), overlayfs refuses a
+RENAME_WHITEOUT asked by a program (EINVAL); inode flags on ext4 and tmpfs only (FAT: ENOTTY; append-only directories and
+link() are not checked).
+SCHED_DEADLINE is admission only (no EDF, no throttling; the child of such a task starts as SCHED_NORMAL). Cgroup device
+programs and socket filters are the only eBPF program types. System time is sampled, not measured.

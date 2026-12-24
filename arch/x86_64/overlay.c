@@ -116,7 +116,7 @@ static int rpath(const struct layer* l, const char* rel, char* out) {
 }
 static struct mount* fs_of(const fat32_file_t* real) { return real->mount ? mount_superblock(mount_by_id(real->mount)) : NULL; }
 static int r_lookup(const struct layer* l, const char* rel, fat32_file_t* out) {
-    char p[FAT32_PATH_MAX]; int e = rpath(l, rel, p); if (e) return e;
+    KPATH(p, -12); int e = rpath(l, rel, p); if (e) return e;
     memset(out, 0, sizeof(*out));
     if (l->fs) {
         if (l->fs->dead) return -5;
@@ -209,22 +209,23 @@ static void r_release(fat32_file_t* real) {
     if (disk_posix()) ext4_release(real);
 }
 static int r_create(const struct layer* l, const char* rel, uint32_t mode, uint32_t uid, uint32_t gid, uint32_t rdev, const char* target, fat32_file_t* out) {
-    char p[FAT32_PATH_MAX]; int e = rpath(l, rel, p); if (e) return e;
+    KPATH(p, -12); int e = rpath(l, rel, p); if (e) return e;
     memset(out, 0, sizeof(*out));
     if (l->fs) { if ((e = l->fs->ops->create(l->fs, p, mode, uid, gid, rdev, target, out))) return e; mount_stamp(l->fs, out); return 0; }
     return ext4_create(p, mode, uid, gid, rdev, target, out);
 }
 static int r_unlink(const struct layer* l, const char* rel, int directory, fat32_file_t* victim) {
-    char p[FAT32_PATH_MAX]; int e = rpath(l, rel, p); if (e) return e;
+    KPATH(p, -12); int e = rpath(l, rel, p); if (e) return e;
     memset(victim, 0, sizeof(*victim));
     if (l->fs) { if ((e = l->fs->ops->unlink(l->fs, p, directory, victim))) return e; mount_stamp(l->fs, victim); return 0; }
     return ext4_unlink(p, directory, victim);
 }
-static void r_remove(const struct layer* l, const char* rel, int directory) {   /* an object nobody holds (whiteouts, temporaries) */
-    fat32_file_t gone; if (!r_unlink(l, rel, directory, &gone) && gone.detached) r_release(&gone);
+static int r_remove(const struct layer* l, const char* rel, int directory) {   /* an object nobody holds (whiteouts, temporaries) */
+    fat32_file_t gone; int e = r_unlink(l, rel, directory, &gone); if (!e && gone.detached) r_release(&gone);
+    return e == -2 ? 0 : e;
 }
 static int r_rename(const struct layer* la, const char* a, const struct layer* lb, const char* b, unsigned flags, fat32_file_t* moved, fat32_file_t* replaced) {
-    char pa[FAT32_PATH_MAX], pb[FAT32_PATH_MAX]; int e;
+    KPATH(pa, -12); KPATH(pb, -12); int e;
     if ((e = rpath(la, a, pa)) || (e = rpath(lb, b, pb))) return e;
     memset(moved, 0, sizeof(*moved)); memset(replaced, 0, sizeof(*replaced));
     if (la->fs) {
@@ -233,11 +234,21 @@ static int r_rename(const struct layer* la, const char* a, const struct layer* l
         if (replaced->ino || replaced->first) mount_stamp(la->fs, replaced);
         return 0;
     }
-    if (flags & ~1u) return -22;   /* ext4: RENAME_NOREPLACE only */
+    if (flags == 2) return ext4_rename2(pa, pb, 2, 0, 0, moved, replaced);   /* abi3b: the ext4 root exchanges in one step */
+    if (flags & ~1u) return -22;
     return ext4_rename(pa, pb, flags & 1, moved, replaced);
 }
+/* abi3b: a rename in the upper layer that leaves a whiteout at the old name in the same step (Linux ovl_rename with
+ * RENAME_WHITEOUT). -EINVAL or -EOPNOTSUPP from an upper without it: the caller renames, then creates the whiteout. */
+static int r_rename_whiteout(const struct layer* l, const char* a, const char* b, unsigned flags, uint32_t uid, uint32_t gid, fat32_file_t* moved, fat32_file_t* replaced) {
+    if (l->fs) return r_rename(l, a, l, b, (flags & 1) | 4, moved, replaced);
+    KPATH(pa, -12); KPATH(pb, -12); int e;
+    if ((e = rpath(l, a, pa)) || (e = rpath(l, b, pb))) return e;
+    memset(moved, 0, sizeof(*moved));
+    return ext4_rename2(pa, pb, (flags & 1) | 4, uid, gid, moved, replaced);
+}
 static int r_link(fat32_file_t* real, const struct layer* l, const char* rel) {
-    char p[FAT32_PATH_MAX]; int e = rpath(l, rel, p); if (e) return e;
+    KPATH(p, -12); int e = rpath(l, rel, p); if (e) return e;
     if (l->fs) { if (!l->fs->ops->link) return -1; e = l->fs->ops->link(l->fs, real, p); mount_stamp(l->fs, real); return e; }
     return ext4_link(real, p);
 }
@@ -300,9 +311,9 @@ static void rename_paths(struct ovl* o, const char* from, const char* to) {   /*
     unsigned n = strlen(from);
     for (unsigned h = 0; h < OHASH; h++) for (struct onode* x = o->by_ino[h]; x; x = x->ino_next) {
         if (!x->path || strncmp(x->path, from, n) || x->path[n] != '/') continue;
-        char path[FAT32_PATH_MAX];
-        if (strlen(to) + strlen(x->path + n) >= sizeof(path)) continue;
-        strcpy(path, to); strcat(path, x->path + n); set_path(x, path);
+        unsigned size = strlen(to) + strlen(x->path + n) + 1;
+        char* path = size <= FAT32_PATH_MAX ? kalloc(size) : NULL; if (!path) continue;   /* the old path stays, as in set_path */
+        strcpy(path, to); strcat(path, x->path + n); drop(x->path); x->path = path;
     }
 }
 static void ofill(const struct ovl* o, const fat32_file_t* real, const struct onode* n, const char* name, bool merged, fat32_file_t* f) {
@@ -329,11 +340,13 @@ static void stack_remember(struct ovl* o, const char* rel, uint64_t mask) {
     char* copy = dup(rel); if (!copy) return;
     drop(o->stacks[pick].path); o->stacks[pick].path = copy; o->stacks[pick].mask = mask; o->stacks[pick].clock = ++o->clock;
 }
-static bool opaque(struct ovl* o, unsigned i, const char* rel, fat32_file_t* dir) {
+static int opaque(struct ovl* o, unsigned i, const char* rel, fat32_file_t* dir) {   /* 1, 0, or -errno: what it hides must not show for want of memory */
     char v[4]; int64_t n = r_xattr(dir, 0, o->opaque_name, v, sizeof(v), 0);
     if (n >= 0) return n == 1 && v[0] == 'y';
-    char p[FAT32_PATH_MAX]; fat32_file_t marker;   /* no xattrs here: the marker entry */
-    return !join(rel, OPQ, p) && !r_lookup(&o->layer[i], p, &marker);
+    if (n == -12 || n == -5) return (int)n;
+    KPATH(p, -12); fat32_file_t marker;   /* no xattrs here: the marker entry */
+    if (join(rel, OPQ, p)) return 0;
+    int e = r_lookup(&o->layer[i], p, &marker); return !e ? 1 : e == -2 || e == -20 ? 0 : e;
 }
 /* `rel` below a directory whose stack is `parent`: topmost entry, stack (directories), what lies below. */
 static int child(struct ovl* o, uint64_t parent, const char* rel, struct res* r) {
@@ -348,12 +361,12 @@ static int child(struct ovl* o, uint64_t parent, const char* rel, struct res* r)
         if (whiteout(x)) { if (!r->found && UPPER(o, i)) r->upper_whiteout = true; break; }
         if (!r->found) {
             r->found = true; r->top = i; r->real = *x; r->lower_top = !UPPER(o, i);
-            if (x->is_dir) { r->stack = 1ULL << i; if (opaque(o, i, rel, x)) open = false; }
+            if (x->is_dir) { r->stack = 1ULL << i; int hides = opaque(o, i, rel, x); if (hides < 0) { error = hides; break; } if (hides) open = false; }
             else open = false;
             continue;
         }
         r->lower_below = true;
-        if (open && r->real.is_dir && x->is_dir) { r->stack |= 1ULL << i; if (opaque(o, i, rel, x)) open = false; }
+        if (open && r->real.is_dir && x->is_dir) { r->stack |= 1ULL << i; int hides = opaque(o, i, rel, x); if (hides < 0) { error = hides; break; } if (hides) open = false; }
         else open = false;
         if (!open) break;
     }
@@ -363,12 +376,12 @@ static int child(struct ovl* o, uint64_t parent, const char* rel, struct res* r)
 static int dir_stack(struct ovl* o, const char* rel, uint64_t* mask) {
     if (!rel[0]) { *mask = all_layers(o); return 0; }
     if (stack_cached(o, rel, mask)) return 0;
-    struct res* r = kalloc(sizeof(*r)); if (!r) return -12;
-    char prefix[FAT32_PATH_MAX]; uint64_t m = all_layers(o); unsigned at = 0; int e = 0;
+    KPATH(prefix, -12); struct res* r = kalloc(sizeof(*r)); if (!r) return -12;
+    uint64_t m = all_layers(o); unsigned at = 0; int e = 0;
     for (const char* p = rel; ; ) {
         const char* part = p; while (*p && *p != '/') p++;
         unsigned length = (unsigned)(p - part);
-        if (at + length + 2 >= sizeof(prefix)) { e = -36; break; }
+        if (at + length + 2 >= FAT32_PATH_MAX) { e = -36; break; }
         if (at) prefix[at++] = '/';
         memcpy(prefix + at, part, length); at += length; prefix[at] = 0;
         if ((e = child(o, m, prefix, r))) break;
@@ -388,7 +401,7 @@ static int resolve(struct ovl* o, const char* rel, struct res* r) {
         return r_lookup(&o->layer[0], "", &r->real);
     }
     if (!strcmp(leaf_of(rel), OPQ)) { memset(r, 0, sizeof(*r)); return 0; }   /* the marker is never visible */
-    char parent[FAT32_PATH_MAX]; parent_of(rel, parent);
+    KPATH(parent, -12); parent_of(rel, parent);
     uint64_t stack; int e = dir_stack(o, parent, &stack); if (e) return e;
     return child(o, stack, rel, r);
 }
@@ -460,8 +473,8 @@ static int clean_upper(struct ovl* o, const char* rel) {
             if (!r) break;
             if (!strcmp(x->name, ".") || !strcmp(x->name, "..")) continue;
             if (!whiteout(x) && strcmp(x->name, OPQ)) { e = -39; break; }
-            char p[FAT32_PATH_MAX]; if ((e = join(rel, x->name, p))) break;
-            r_remove(&o->layer[0], p, 0); removed = true;
+            KPATH_TRY(p); if ((e = p ? join(rel, x->name, p) : -12)) break;
+            removed = !(e = r_remove(&o->layer[0], p, 0));
             break;   /* listing again from the start: cookies of a changed directory may move */
         }
         if (!removed) break;
@@ -494,7 +507,7 @@ static void copy_xattrs(struct ovl* o, fat32_file_t* from, fat32_file_t* to) {
 static int set_opaque(struct ovl* o, const char* rel, fat32_file_t* dir) {
     int64_t e = r_xattr(dir, 1, o->opaque_name, "y", 1, 0);
     if (e != -95 && e != -28) return (int)e;   /* no room or no xattrs there: the marker entry */
-    char p[FAT32_PATH_MAX]; fat32_file_t marker; int j = join(rel, OPQ, p); if (j) return j;
+    KPATH(p, -12); fat32_file_t marker; int j = join(rel, OPQ, p); if (j) return j;
     e = r_create(&o->layer[0], p, S_IFREG, o->uid, o->gid, 0, NULL, &marker);
     return e == -17 ? 0 : (int)e;
 }
@@ -560,12 +573,12 @@ static int copy_object(struct ovl* o, const char* rel, fat32_file_t* source, boo
 /* rel (a visible object) gets an upper entry: its parents first, then itself (rekeyed: same st_ino). */
 static int copy_up(struct ovl* o, const char* rel, bool data) {
     if (!o->upper) return -30;
-    struct res* r = kalloc(sizeof(*r)); if (!r) return -12;
-    char prefix[FAT32_PATH_MAX]; unsigned at = 0; int e = 0;
+    KPATH(prefix, -12); struct res* r = kalloc(sizeof(*r)); if (!r) return -12;
+    unsigned at = 0; int e = 0;
     for (const char* p = rel; ; ) {   /* rel's components from the top: each one in the upper */
         const char* part = p; while (*p && *p != '/') p++;
         unsigned length = (unsigned)(p - part);
-        if (at + length + 2 >= sizeof(prefix)) { e = -36; break; }
+        if (at + length + 2 >= FAT32_PATH_MAX) { e = -36; break; }
         if (at) prefix[at++] = '/';
         memcpy(prefix + at, part, length); at += length; prefix[at] = 0;
         if ((e = resolve(o, prefix, r))) break;
@@ -589,7 +602,7 @@ static int copy_up(struct ovl* o, const char* rel, bool data) {
     return e;
 }
 static int make_parents(struct ovl* o, const char* rel) {
-    char parent[FAT32_PATH_MAX]; parent_of(rel, parent);
+    KPATH(parent, -12); parent_of(rel, parent);
     return parent[0] ? copy_up(o, parent, false) : 0;
 }
 static int ensure_upper(struct ovl* o, fat32_file_t* f, fat32_file_t* real, struct onode** out, bool data) {
@@ -603,13 +616,12 @@ static int ensure_upper(struct ovl* o, fat32_file_t* f, fat32_file_t* real, stru
 
 /* ---- mount ---- */
 static int layer_open(struct ovl* o, const char* given, struct layer* l, bool upper) {
-    char path[FAT32_PATH_MAX];
     if (!given[0]) return -22;
-    if (strlen(given) >= sizeof(path)) return -36;
-    strcpy(path, given); struct open_file* bound = NULL;
+    if (strlen(given) >= FAT32_PATH_MAX) return -36;
+    KPATH(path, -12); strcpy(path, given); struct open_file* bound = NULL;
     int e = kernel_path_at((uint64_t)-100, path, true, &bound); if (e) return e;
     if (bound) { const char* p = fd_internal_path(bound); if (!p || p[0] != '/') return -22; strcpy(path, p); }
-    struct mount* fs = NULL; char rest[FAT32_PATH_MAX];
+    struct mount* fs = NULL; KPATH(rest, -12);
     if ((e = mount_resolve_layer(path, &fs, rest))) return e;
     if (fs && fs->ops == &overlay_mount_ops) return -22;   /* no stacking */
     if (!fs) { unsigned n = strlen(rest); while (n && rest[n - 1] == '/') rest[--n] = 0; }
@@ -713,9 +725,9 @@ static int o_mount(struct mount* m, char* options) {
             else if (!found && !d.is_dir) found = -20;
             if (found) e = found;
             else {
-                char base[FAT32_PATH_MAX]; strcpy(base, o->work.base);
-                if (strlen(base) + 6 >= sizeof(base)) e = -36;
-                else { strcat(base, "/work"); char* copy = dup(base); if (!copy) e = -12; else { drop(o->work.base); o->work.base = copy; } }
+                unsigned size = strlen(o->work.base) + 6; char* base = size < FAT32_PATH_MAX ? kalloc(size) : NULL;
+                if (!base) e = size < FAT32_PATH_MAX ? -12 : -36;
+                else { strcpy(base, o->work.base); strcat(base, "/work"); drop(o->work.base); o->work.base = base; }
             }
         }
     }
@@ -840,7 +852,7 @@ struct record { uint32_t ino, mode, uid, gid; uint64_t size; int64_t mtime; uint
 struct build { struct snap* s; const char* rel; int error; };
 static int emit_record(struct ovl* o, void* context, unsigned layer, fat32_file_t* x) {
     struct build* b = context; struct snap* s = b->s;
-    char path[FAT32_PATH_MAX]; int e = join(b->rel, x->name, path); if (e) return e;
+    KPATH(path, -12); int e = join(b->rel, x->name, path); if (e) return e;
     struct onode* n = onode_for(o, layer, x, path); if (!n) return -12;
     unsigned length = strlen(x->name), size = (unsigned)((sizeof(struct record) + length + 1 + 7) & ~7ULL);
     if (s->bytes + size > s->capacity) {
@@ -856,13 +868,14 @@ static int emit_record(struct ovl* o, void* context, unsigned layer, fat32_file_
     return s->count >= 0xFFFFF ? -27 : 0;
 }
 static struct snap* snap_build(struct ovl* o, struct onode* dir, int* error) {
+    KPATH_TRY(rel); if (!rel) { *error = -12; return NULL; }
     unsigned pick = 0;
     for (unsigned i = 0; i < SNAPS; i++) { if (!o->snaps[i].gen) { pick = i; break; } if (o->snaps[i].clock < o->snaps[pick].clock) pick = i; }
     struct snap* s = &o->snaps[pick];
     s->bytes = s->count = s->cursor_index = s->cursor_offset = 0; s->dir = dir->ino;
     o->snap_gen = o->snap_gen % 4095 + 1; s->gen = o->snap_gen; s->clock = ++o->clock;
     uint64_t stack; int e = dir_stack(o, dir->path, &stack);
-    char rel[FAT32_PATH_MAX]; strcpy(rel, dir->path);
+    strcpy(rel, dir->path);
     struct build b = {s, rel, 0};
     if (!e) e = merged_names(o, rel, stack, emit_record, &b);
     if (e) { s->gen = 0; *error = e; return NULL; }
@@ -898,8 +911,8 @@ static int o_create(struct mount* m, const char* path, uint32_t mode, uint32_t u
     int e = resolve(o, path, r);
     if (!e && r->found) e = -17;
     if (!e) e = make_parents(o, path);
-    if (!e && r->upper_whiteout) { r_remove(&o->layer[0], path, 0); forget_stacks(o); }
-    if (!e) e = r_create(&o->layer[0], path, mode, uid, gid, rdev, target, made);
+    if (!e && r->upper_whiteout) { e = r_remove(&o->layer[0], path, 0); forget_stacks(o); }
+    if (!e && (e = r_create(&o->layer[0], path, mode, uid, gid, rdev, target, made)) && r->upper_whiteout) whiteout_at(o, path);   /* what it hid stays hidden */
     if (!e && (mode & S_IFMT) == S_IFDIR) {
         if (r->upper_whiteout) set_opaque(o, path, made);   /* it replaces a removed lower entry: nothing below shows through */
         forget_stacks(o);
@@ -984,27 +997,22 @@ static int o_rename(struct mount* m, const char* from, const char* to, unsigned 
     if (!e && exchange && !bdir) e = copy_up(o, to, true);
     bool target_lower = !e && (b->lower_top || b->lower_below || b->upper_whiteout);
     if (!e && !exchange && b->found && bdir && UPPER(o, b->top)) e = clean_upper(o, to);
-    if (!e && !exchange && !b->found && b->upper_whiteout) r_remove(&o->layer[0], to, 0);
+    bool uncovered = !e && !exchange && !b->found && b->upper_whiteout && !(e = r_remove(&o->layer[0], to, 0));
     if (!e && !exchange && b->found && UPPER(o, b->top)) { if (r_lookup(&o->layer[0], to, tb)) memset(tb, 0, sizeof(*tb)); }
     if (!e) e = r_lookup(&o->layer[0], from, before);
-    if (!e) e = r_rename(&o->layer[0], from, &o->layer[0], to, flags & 3, rm, rr);
-    if (e == -22 && exchange && !o->layer[0].fs) {   /* the ext4 root has no RENAME_EXCHANGE: three renames through workdir/work */
-        char temp[24]; temp_name(o, temp);
-        if (!(e = r_rename(&o->layer[0], from, &o->work, temp, 1, rm, tb))) {
-            if ((e = r_rename(&o->layer[0], to, &o->layer[0], from, 1, rr, tb))) r_rename(&o->work, temp, &o->layer[0], from, 1, rm, tb);
-            else if ((e = r_rename(&o->work, temp, &o->layer[0], to, 1, rm, tb))) { r_rename(&o->layer[0], from, &o->layer[0], to, 1, rr, tb); r_rename(&o->work, temp, &o->layer[0], from, 1, rm, tb); }
-        }
-        memset(tb, 0, sizeof(*tb));
-    }
+    bool covers = !exchange && (a->lower_top || a->lower_below), covered = false;   /* the lower entry of the old name stays hidden: */
+    if (!e && covers) {
+        e = r_rename_whiteout(&o->layer[0], from, to, flags, o->uid, o->gid, rm, rr); covered = !e;   /* abi3b: by the rename itself */
+        if (e == -22 || e == -95) e = r_rename(&o->layer[0], from, &o->layer[0], to, flags & 1, rm, rr);
+    } else if (!e) e = r_rename(&o->layer[0], from, &o->layer[0], to, flags & 3, rm, rr);
+    if (e && uncovered) whiteout_at(o, to);   /* what it hid stays hidden */
     if (!e) {
         memory_file_disk_moved(before, rm);
-        if (!exchange && (a->lower_top || a->lower_below)) whiteout_at(o, from);   /* the lower entry stays hidden */
+        if (covers && !covered) whiteout_at(o, from);
         if (adir && !exchange && target_lower) set_opaque(o, to, rm);
-        if (adir) rename_paths(o, from, to);
         if (exchange && bdir) {   /* swap the two subtrees' paths through a name nothing uses */
-            char swap[FAT32_PATH_MAX]; strcpy(swap, "\x01ovl-exchange");
-            rename_paths(o, to, swap); rename_paths(o, from, to); rename_paths(o, swap, from);
-        }
+            rename_paths(o, to, "\x01"); rename_paths(o, from, to); rename_paths(o, "\x01", from);
+        } else if (adir) rename_paths(o, from, to);
         set_path(na, to); key_link(o, na, 0, real_id(rm));
         ofill(o, rm, na, leaf_of(to), false, moved);
         if (exchange) {
@@ -1038,8 +1046,8 @@ static int o_link(struct mount* m, fat32_file_t* f, const char* path) {
     if (!e) e = resolve(o, path, r);
     if (!e && r->found) e = -17;
     if (!e) e = make_parents(o, path);
-    if (!e && r->upper_whiteout) r_remove(&o->layer[0], path, 0);
-    if (!e) e = r_link(real, &o->layer[0], path);
+    if (!e && r->upper_whiteout) e = r_remove(&o->layer[0], path, 0);
+    if (!e && (e = r_link(real, &o->layer[0], path)) && r->upper_whiteout) whiteout_at(o, path);   /* what it hid stays hidden */
     if (!e && !r_refresh(real)) { char name[FAT32_LFN_MAX + 1]; strcpy(name, f->name); ofill(o, real, n, name, false, f); }
     if (!e) forget_stacks(o);
     if (real) kfree(real, sizeof(*real));

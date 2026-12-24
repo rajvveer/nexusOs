@@ -1123,7 +1123,9 @@ static void test_audit(bool root) {
     memset(&sa, 0, sizeof(sa)); sa.size = 48; sa.policy = 0; sa.nice = 5;
     CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
     sa.policy = 6; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EINVAL);   /* (round 2: zero deadline fails __checkparam_dl first, as Linux) */
-    sa.rt = 10000000; sa.dl = sa.per = 30000000; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EBUSY);   /* valid: no bandwidth to admit */
+    sa.rt = 10000000; sa.dl = sa.per = 30000000;   /* valid (abi3b: admitted for CAP_SYS_NICE, EPERM without it - Linux; was EBUSY) */
+    if (geteuid()) ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EPERM);
+    else { CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0 && sched_getscheduler(0) == 6); sa.policy = 0; sa.rt = sa.dl = sa.per = 0; CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0); sa.policy = 6; }
     sa.rt = sa.dl = sa.per = 0;
     sa.policy = 0; sa.flags = 0x20; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EOPNOTSUPP);
     ERR(syscall(SYS_sched_getattr, 0, &sa, 8, 0), EINVAL);
@@ -1452,7 +1454,17 @@ static void ltp_dump_states(pid_t group, const char* tag) {
         }
         if (t) closedir(t);
     }
-    closedir(d); fflush(stdout);
+    closedir(d);
+    FILE* tcp = fopen("/proc/net/tcp", "r");   /* abi3b: the TCP connections then (a stall in connect/accept) */
+    if (tcp) { char row[256]; int rows = 0; while (rows++ < 24 && fgets(row, sizeof(row), tcp)) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s tcp %s\n", tag, row); } fclose(tcp); }
+    for (int pass = 0; pass < 2; pass++) {   /* abi3b: loopback traffic over one second (a storm or a standstill) and the tick state */
+        FILE* dev = fopen("/proc/net/dev", "r");
+        if (dev) { char row[256]; while (fgets(row, sizeof(row), dev)) if (strstr(row, "lo:")) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s netdev%d %s\n", tag, pass, row); } fclose(dev); }
+        if (!pass) sleep(1);
+    }
+    FILE* timers = fopen("/proc/timer_list", "r");
+    if (timers) { char row[256]; while (fgets(row, sizeof(row), timers)) if (strstr(row, "now at") || strstr(row, "next_poll") || strstr(row, "next_timer") || strstr(row, "tick_stopped") || strstr(row, "idle_calls") || strstr(row, "cpu:")) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s timer %s\n", tag, row); } fclose(timers); }
+    fflush(stdout);
 }
 /* kabi3: what systemd-detect-virt prints (CPUID hypervisor bit, then the vendor leaf 0x40000000), handed to LTP's
  * tst_is_virt() through its LTP_VIRT_OVERRIDE knob - the image has no systemd-detect-virt, so LTP missed that it runs in
@@ -1555,7 +1567,10 @@ static void run_ltp(void) {
                 char copy[2048]; snprintf(copy, sizeof(copy), "%s", tail);
                 for (char* l = strtok(copy, "\n"); l; l = strtok(NULL, "\n")) printf("[64] LTPLOG %s: %.240s\n", tag, l);
             }
-            if (strcmp(verdict, "PASS") && strcmp(verdict, "CONF")) {
+            if (strcmp(verdict, "PASS") && !access("/opt/ltp/verbose", F_OK)) {   /* abi3b: test_x64_ltp.py --verbose: the whole (kept) output */
+                int shown = 0;
+                for (char* l = strtok(captured, "\n"); l && shown < 160; l = strtok(NULL, "\n"), shown++) printf("[64] LTPLOG %s: %.240s\n", tag, l);
+            } else if (strcmp(verdict, "PASS") && strcmp(verdict, "CONF")) {
                 int shown = 0; const char* previous = NULL;
                 for (char* l = strtok(captured, "\n"); l && shown < 6; l = strtok(NULL, "\n")) {
                     if (strstr(l, "TFAIL") || strstr(l, "TBROK") || strstr(l, "TWARN") || strstr(l, "Test timeouted")) {
@@ -2447,6 +2462,7 @@ static void test_lifetimes(bool root) {
     }
     PASS("unlinked FIFO and O_PATH link keep their inode, inode numbers of anonymous descriptors, RLIMIT_NPROC counts threads, fs.file-max, opens whose number is closed meanwhile, pipe pages per user, long mount API names");
 }
+#include "abi3b_user.inc"   /* abi3b (wave 3b): area "abi3b" */
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-ok")) return 42;
@@ -2474,6 +2490,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "round2")) test_round2(root);
         if (!strcmp(only, "lifetimes")) test_lifetimes(root);
         if (!strcmp(only, "own")) test_own_state(root);
+        if (!strcmp(only, "abi3b")) test_abi3b(root);
         if (!strcmp(only, "forkbench")) { struct timespec f0, f1; clock_gettime(CLOCK_MONOTONIC, &f0); for (int i = 0; i < 20000; i++) { pid_t k = fork(); if (!k) _exit(i & 255); int st; if (k < 0 || waitpid(k, &st, 0) != k) { failures++; break; } } clock_gettime(CLOCK_MONOTONIC, &f1); printf("[64] KABI3 forkbench 20000 fork/exit/wait: %ld us each\n", ((f1.tv_sec - f0.tv_sec) * 1000000L + (f1.tv_nsec - f0.tv_nsec) / 1000) / 20000); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpmore", 7)) { if (atoi(only + 7) > 0) tcp_more_rounds = atoi(only + 7); test_tcp_more(); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpspin", 7)) test_tcp_spin(atoi(only + 7) > 0 ? atoi(only + 7) : 1000);   /* kabi3 r3 */
@@ -2492,6 +2509,7 @@ int main(int argc, char** argv) {
     test_mqueue(root); test_openat2(); test_splice(); test_statmount(); test_sysctl(root); test_audit(root);
     test_round2(root); test_lifetimes(root);
     test_own_state(root);
+    test_abi3b(root);
     if (root) { test_init_protection(0); test_ext4_quarantine(); }
     if (failures) { printf("[64] KABI3 FAIL: %d failures\n", failures); return 1; }
     printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user");

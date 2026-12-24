@@ -1238,6 +1238,7 @@ static int64_t hci_call(struct registers* r, struct hci_socket* s, uint64_t desc
 
 /* ---------- AF_BLUETOOTH entry ---------- */
 bool bluetooth_descriptor(struct open_file* f) { return fd_object(f, &hci_operations) || l2cap_descriptor(f) || rfcomm_descriptor(f) || alg_descriptor(f); }
+int bluetooth_socket_type(struct open_file* f) { return l2cap_descriptor(f) ? l2cap_socket_type(f) : rfcomm_descriptor(f) ? 1 : alg_descriptor(f) ? 5 : 0; }   /* as SO_TYPE; 0: none of them */
 int64_t bluetooth_call(struct registers* r) {
     if (r->rax == 41) {
         if (r->rdi == 38) { return alg_call(r, NULL); }                    /* AF_ALG */

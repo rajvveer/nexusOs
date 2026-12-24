@@ -11,6 +11,7 @@
  *   open_tree(path, CLONE)  a detached bind mount of path, AT_RECURSIVE with the mounts below it (all taken when it is
  *                           attached, not at the call);
  *   open_tree(path)         a reference to the mount at path (move_mount moves it, as MS_MOVE);
+ *   move_mount(BENEATH)     attaches such a clone just below the topmost mount at the target;
  *   fspick(path)            a context to reconfigure the mount at path (FSCONFIG_CMD_RECONFIGURE = remount with the
  *                           superblock flags and options, per-mount flags kept);
  *   mount_setattr(path)     per-mount flags (ro, nosuid, nodev, noexec, atime, nosymfollow) and propagation of an
@@ -35,6 +36,7 @@ int kernel_resolved_stat(const char* path, struct open_file* bound, bool follow,
 bool mount_type_known(const char* type);
 int mount_api_new(const char* source, const char* target, const char* type, uint64_t flags, char* data);
 int mount_api_bind(const char* source, const char* target, uint64_t flags);
+int mount_api_bind_beneath(const char* source, const char* target, uint64_t flags);
 int mount_api_move(const char* source, const char* target);
 int mount_api_remount(const char* target, uint64_t flags, char* data);
 int mount_api_root(const char* path, uint64_t* flags, char* type, unsigned capacity);
@@ -69,7 +71,7 @@ enum { CONTEXT, DETACHED_NEW, DETACHED_BIND, ATTACHED };
 struct mount_object {
     unsigned kind, phase;          /* CONTEXT: 0 parameters, 1 created, 2 mounted (fsmount done); reconfigure: fspick */
     bool reconfigure, recursive;   /* recursive: open_tree(CLONE | AT_RECURSIVE) */
-    char type[32], source[FAT32_PATH_MAX], path[FAT32_PATH_MAX], data[512], message[128];
+    char type[32], source[FAT32_PATH_MAX], path[FAT32_PATH_MAX], data[4096], message[128];   /* abi3b: data = Linux legacy's one page */
     uint64_t sb_set, sb_clear;     /* superblock flags from fsconfig */
     uint64_t attrs;                /* MS_* per-mount flags of a detached mount */
     uint64_t deep_set, deep_clear; /* those of the mounts below it (mount_setattr(AT_RECURSIVE) on a recursive clone) */
@@ -96,16 +98,15 @@ static int64_t object_io(void* object, const struct iovec64* vectors, unsigned c
     iov_copy(vectors, count, 0, (uint8_t*)o->message, n, false); o->message[0] = 0; return (int64_t)n;
 }
 static int object_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) { (void)object; (void)command; (void)argument; (void)flags; return -25; }
-static uint32_t object_ready(void* object) { struct mount_object* o = object; return o->message[0] ? 1U : 0; }
 static void* object_source(void* object) { return object; }
 static void release_hold(struct mount_object* o) { if (o->held) { if (o->held->opens) o->held->opens--; block_put(o->held->dev); o->held = NULL; } }
-static void hold_source(struct mount_object* o) {
-    if (!o->source[0] || o->held) return;
-    char path[FAT32_PATH_MAX]; strcpy(path, o->source); struct open_file* bound = NULL;
-    if (kernel_path_at(AT_FDCWD, path, true, &bound)) return;
-    int device = device_lookup(path); if (device < 0) return;
-    struct block_partition* part = storage_partition((unsigned)device); if (!part) return;
-    part->opens++; block_get(part->dev); o->held = part;   /* as an open node: BLKRRPART must not drop the partition */
+static int hold_source(struct mount_object* o) {   /* 0 also when the source is no device */
+    if (!o->source[0] || o->held) return 0;
+    KPATH(path, -12); strcpy(path, o->source); struct open_file* bound = NULL;
+    if (kernel_path_at(AT_FDCWD, path, true, &bound)) return 0;
+    int device = device_lookup(path); if (device < 0) return 0;
+    struct block_partition* part = storage_partition((unsigned)device); if (!part) return 0;
+    part->opens++; block_get(part->dev); o->held = part; return 0;   /* as an open node: BLKRRPART must not drop the partition */
 }
 static void object_release(void* object) { release_hold(object); kfree(object, sizeof(struct mount_object)); }
 static void object_stat(void* object, struct linux_stat* stat) {
@@ -114,7 +115,7 @@ static void object_stat(void* object, struct linux_stat* stat) {
     memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->nlink = 1; stat->mode = 0600;
     stat->block_size = 4096;
 }
-static const struct object_operations mount_operations = {object_io, object_ioctl, object_ready, object_source, object_release, object_stat};
+static const struct object_operations mount_operations = {object_io, object_ioctl, NULL, object_source, object_release, object_stat};   /* abi3b: no poll (Linux fscontext/O_PATH fds: epoll EPERM/EBADF) */
 /* Detached proc trees keep an anonymous descriptor name, but relative
  * lookups still start at the built-in proc root. */
 bool mount_detached_proc(struct open_file* file) {
@@ -168,7 +169,7 @@ static int64_t fsopen_call(uint64_t name_address, uint64_t flags) {
 static int64_t fspick_call(uint64_t directory, uint64_t address, uint64_t flags) {
     if (flags & ~0xFULL) return -22;
     if (!may_mount()) return -1;
-    char path[FAT32_PATH_MAX]; int error = path_of(directory, address, flags & 8, !(flags & 2), path); if (error) return error;
+    KPATH(path, -12); int error = path_of(directory, address, flags & 8, !(flags & 2), path); if (error) return error;
     uint64_t current; char type[32]; int root = mount_api_root(path, &current, type, sizeof(type)); if (root < 0) return root;
     struct mount_object* o = object_new(CONTEXT); if (!o) return -12;
     o->reconfigure = true; strcpy(o->path, path); strcpy(o->type, type);
@@ -176,7 +177,7 @@ static int64_t fspick_call(uint64_t directory, uint64_t address, uint64_t flags)
 }
 static int add_option(struct mount_object* o, const char* key, const char* value) {
     unsigned used = strlen(o->data), need = strlen(key) + (value ? strlen(value) + 1 : 0) + (used ? 1 : 0);
-    if (used + need >= sizeof(o->data)) return -12;
+    if (used + need + 2 > sizeof(o->data)) { note(o, "VFS: Legacy: Cumulative options too large"); return -22; }   /* abi3b: Linux legacy_parse_param */
     if (used) strcat(o->data, ",");
     strcat(o->data, key); if (value) { strcat(o->data, "="); strcat(o->data, value); }
     return 0;
@@ -200,7 +201,8 @@ static int64_t fsconfig_call(uint64_t fd, uint64_t command, uint64_t key_address
         if ((command == 6) == o->reconfigure) { note(o, "operation does not match the context"); return -16; }
         if (command == 6) {
             if (o->phase) return -16;
-            hold_source(o); o->phase = 1; return 0;
+            int error = hold_source(o); if (error) return error;
+            o->phase = 1; return 0;
         }
         uint64_t current; char type[32]; int root = mount_api_root(o->path, &current, type, sizeof(type)); if (root < 0) return root;
         uint64_t flags = ((current & ~o->sb_clear) | o->sb_set) & (SB_FLAGS | PER_MOUNT);
@@ -221,8 +223,7 @@ static int64_t fsconfig_call(uint64_t fd, uint64_t command, uint64_t key_address
     static const struct { const char* name; uint64_t flag; bool set; } sb[] = {
         {"ro", MS_RDONLY, true}, {"rw", MS_RDONLY, false}, {"sync", MS_SYNCHRONOUS, true}, {"async", MS_SYNCHRONOUS, false},
         {"dirsync", MS_DIRSYNC, true}, {"lazytime", MS_LAZYTIME, true}, {"nolazytime", MS_LAZYTIME, false}, {"mand", MS_MANDLOCK, true}, {"nomand", MS_MANDLOCK, false}};
-    for (unsigned i = 0; i < sizeof(sb) / sizeof(sb[0]); i++) if (!strcmp(key, sb[i].name)) {
-        if (command != 0) return -22;
+    for (unsigned i = 0; i < sizeof(sb) / sizeof(sb[0]); i++) if (!strcmp(key, sb[i].name)) {   /* abi3b: Linux vfs_parse_sb_flag looks at the key only (any value type) */
         if (sb[i].set) { o->sb_set |= sb[i].flag; o->sb_clear &= ~sb[i].flag; } else { o->sb_clear |= sb[i].flag; o->sb_set &= ~sb[i].flag; }
         return 0;
     }
@@ -249,7 +250,7 @@ static int64_t open_tree_call(uint64_t directory, uint64_t address, uint64_t fla
     if (flags & ~(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)) return -22;
     if ((flags & (AT_RECURSIVE | OPEN_TREE_CLONE)) == AT_RECURSIVE) return -22;
     if ((flags & OPEN_TREE_CLONE) && !may_mount()) return -1;
-    char path[FAT32_PATH_MAX]; int error;
+    KPATH(path, -12); int error;
     if (flags & OPEN_TREE_CLONE) {   /* a bind of /proc/PID/exe: EINVAL, as for mount(2) (mount.c mount_proc_exe_source) */
         bool mount_proc_exe_source(const char* source);
         if (!kernel_user_path(address, path) && mount_proc_exe_source(path)) return -22;
@@ -285,24 +286,31 @@ int mount_api_fd_propagation(const char* path, uint64_t kind, bool recursive) { 
 static int64_t move_mount_call(uint64_t from_dir, uint64_t from_address, uint64_t to_dir, uint64_t to_address, uint64_t flags) {
     if (flags & ~0x377ULL) return -22;   /* F_SYMLINKS F_AUTOMOUNTS F_EMPTY_PATH T_SYMLINKS T_AUTOMOUNTS T_EMPTY_PATH SET_GROUP BENEATH */
     if (!may_mount()) return -1;
-    if (flags & 0x300) return -22;   /* MOVE_MOUNT_SET_GROUP, MOVE_MOUNT_BENEATH: peer groups and stacking are not kept */
-    char target[FAT32_PATH_MAX]; int error = path_of(to_dir, to_address, flags & 0x40, (flags & 0x10) != 0, target); if (error) return error;
+    if (flags & 0x100) return -22;   /* MOVE_MOUNT_SET_GROUP: peer groups are not kept */
+    KPATH(target, -12); int error = path_of(to_dir, to_address, flags & 0x40, (flags & 0x10) != 0, target); if (error) return error;
     bool mount_passing_place(const char* path); if (mount_passing_place(target)) return -2;
     char first = 1; if (accessible(from_address, 1, false)) first = (char)uget8(from_address);
     struct mount_object* o = (flags & 4) && !first ? object_at(from_dir) : NULL;
     if (o && o->kind == CONTEXT) return -22;
+    if ((flags & 0x200) && !(o && o->kind == DETACHED_BIND)) return -22;   /* abi3b: BENEATH - a cloned tree (open_tree) only */
     if (o && o->kind == DETACHED_NEW) {
         error = mount_api_new(o->source[0] ? o->source : NULL, target, o->type, o->attrs | o->sb_set, o->data[0] ? o->data : NULL);
         if (!error) { o->kind = ATTACHED; strcpy(o->path, target); release_hold(o); attached(o, from_dir); }   /* the mount holds the device now */
         return error;
     }
     if (o && o->kind == DETACHED_BIND) {
-        error = mount_api_bind(o->source, target, o->attrs | (o->recursive ? MS_REC : 0));
+        uint64_t how = o->attrs | (o->recursive ? MS_REC : 0);
+        if (flags & 0x200) {   /* beneath: no path leads to it while the mount above it stands, so nothing is changed through this descriptor afterwards (EINVAL) */
+            if (o->propagation || o->deep_set | o->deep_clear) return -22;
+            if (!(error = mount_api_bind_beneath(o->source, target, how))) { o->kind = ATTACHED; o->path[0] = 0; }
+            return error;
+        }
+        error = mount_api_bind(o->source, target, how);
         if (!error && (o->deep_set | o->deep_clear)) error = mount_api_flags(target, o->deep_set, o->deep_clear, true);
         if (!error) { o->kind = ATTACHED; strcpy(o->path, target); attached(o, from_dir); }
         return error;
     }
-    char source[FAT32_PATH_MAX];
+    KPATH(source, -12);
     if (o) strcpy(source, o->path);
     else if ((error = path_of(from_dir, from_address, flags & 4, (flags & 1) != 0, source))) return error;
     if ((error = mount_api_move(source, target))) return error;
@@ -338,7 +346,7 @@ static int64_t mount_setattr_call(uint64_t directory, uint64_t address, uint64_t
         if ((flags & AT_RECURSIVE) && o->recursive) { o->deep_set = (o->deep_set & ~clear) | set; o->deep_clear = (o->deep_clear & ~set) | clear; }
         return 0;
     }
-    char path[FAT32_PATH_MAX]; int error;
+    KPATH(path, -12); int error;
     if (o) strcpy(path, o->path);
     else if ((error = path_of(directory, address, flags & AT_EMPTY_PATH, !(flags & AT_SYMLINK_NOFOLLOW), path))) return error;
     uint64_t current; char type[32]; int root = mount_api_root(path, &current, type, sizeof(type)); if (root < 0) return root;
