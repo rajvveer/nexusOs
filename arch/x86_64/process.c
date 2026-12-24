@@ -1248,6 +1248,7 @@ int task_unshare_call(uint64_t flags) {
     if (flags & (0x40000 | 0x08000000)) sysvipc_unshare_sem(p->pid);
     return 0;
 }
+static int signal_kernel(struct process* p, unsigned number);
 int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct address_space* space, const char* executable, uint64_t inode, bool deleted, const void* file) {
     if (!current) return -38;
     if (current->process->threads != 1) { int error = task_kill_other_threads(); if (error) return error; }   /* Linux de_thread */
@@ -1255,7 +1256,7 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     struct descriptor_table* descriptors = fd_table_clone(current->descriptors, false); if (!descriptors) return -12;
     /* The set-ID bits of `file` count for this exec alone: armed after the last sleep, taken back at once. (Armed before the
      * wait for the other threads, they were given to whatever program another task started in between.) */
-    native_exec_identity(file, true);
+    uint64_t task_yields(void); uint64_t yields = task_yields(); native_exec_identity(file, true);
     struct credentials* credentials = credentials_exec_traced(current->credentials, current->tracer ? current->tracer_credentials : NULL, space);
     native_exec_identity(file, false);
     if (!credentials) { fd_table_release(descriptors); return -12; }
@@ -1267,6 +1268,14 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     iouring_task_exec(current->pid, current->process->pid);   /* io_uring_task_cancel (iouring.c) */
     kabi3_task_exit(current->pid, true); aio_exit(current->process->pid);   /* robust list, membarrier, AIO contexts */
     current->rseq = (struct task_rseq){0};
+    /* The last use of a file may have waited for its FUSE daemon, as long as that one liked, and a tracer may have attached
+     * meanwhile: who the new program runs as is decided again. Nothing waits from here on. (The old program has lost its rings
+     * and contexts: without memory it ends.) */
+    if (task_yields() != yields) {
+        credentials_destroy(credentials); native_exec_identity(file, true);
+        credentials = credentials_exec_traced(current->credentials, current->tracer ? current->tracer_credentials : NULL, space); native_exec_identity(file, false);
+        if (!credentials) { filesystem_release(filesystem); signals_destroy(signals); fd_table_release(descriptors); signal_kernel(current->process, 9); return -12; }
+    }
     struct address_space* previous_space = current->space;
     struct descriptor_table* previous_descriptors = current->descriptors;
     struct signal_state* previous_signals = current->signals;
