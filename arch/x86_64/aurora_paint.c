@@ -1,6 +1,7 @@
 /* Paint: a pixel canvas with brush, eraser, shapes, fill, colour picker, text, undo and PNG files (gdk-pixbuf, loaded at run time). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,7 +89,9 @@ static bool open_file(const char* path) {
 static bool save_to(const char* path) {
     unsigned char* rgb = malloc((size_t)dw * dh * 3); if (!rgb || !pixbuf()) { free(rgb); ui_toast("The PNG library is missing: the drawing is not saved."); return false; }
     for (int i = 0; i < dw * dh; i++) { rgb[i * 3] = (unsigned char)(doc[i] >> 16); rgb[i * 3 + 1] = (unsigned char)(doc[i] >> 8); rgb[i * 3 + 2] = (unsigned char)doc[i]; }
-    void* image = px.wrap(rgb, 0, 0, 8, dw, dh, dw * 3, NULL, NULL); char part[1100]; snprintf(part, sizeof(part), "%s.part", path); bool ok = image && px.save(image, part, "png", NULL, NULL, NULL) && !rename(part, path); if (image) px.unref(image); free(rgb); if (!ok) { unlink(part); ui_toast("The drawing could not be saved there."); return false; }
+    void* image = px.wrap(rgb, 0, 0, 8, dw, dh, dw * 3, NULL, NULL); char part[1100]; snprintf(part, sizeof(part), "%s.XXXXXX", path); int fd = image ? mkostemp(part, O_CLOEXEC) : -1;   /* a new file: a fixed name could be a link that came with an unpacked archive */
+    if (fd >= 0) { if (fchmod(fd, 0644)) {} close(fd); }
+    bool ok = fd >= 0 && px.save(image, part, "png", NULL, NULL, NULL) && !rename(part, path); if (image) px.unref(image); free(rgb); if (!ok) { if (fd >= 0) unlink(part); ui_toast("The drawing could not be saved there."); return false; }
     snprintf(file, sizeof(file), "%s", path); changed = false; printf("[64] AURORA PAINT SAVED %dx%d %s\n", dw, dh, path); fflush(stdout); ui_toastf("Saved as %s", base_name()); return true;
 }
 static void pictures(char* out, size_t n) { const char* home = getenv("HOME"); snprintf(out, n, "%s/Pictures", home && home[0] == '/' ? home : "/home/nexus"); mkdir(out, 0755); }
