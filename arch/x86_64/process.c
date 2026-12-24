@@ -1346,6 +1346,7 @@ static bool init_ignores(struct process* p, struct signal_state* state, uint64_t
     if (number != 9 && number != 19 && signals_masked(state, (unsigned)number)) return false;   /* blocked: never ignored (sig_ignored) */
     return space == pid_namespace_root() || !((number == 9 || number == 19) && space != task_pid_namespace());
 }
+bool task_init_ignores(uint64_t number) { return current && init_ignores(current->process, current->signals, number); }
 static int custom_enqueue(struct signal_state* state, bool group) {
     int result = signals_enqueue_info(state, custom_info, group, NULL); return result == 1 ? 0 : result;
 }

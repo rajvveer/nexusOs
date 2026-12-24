@@ -193,6 +193,7 @@ int signal_altstack(uint64_t address, uint64_t old, uint64_t rsp) {
 int signals_enqueue(struct signal_state* state, uint64_t number, int code, uint32_t sender, uint32_t uid, int status, bool group) {
     if (number > 64) return -22;
     if (!number) return 0;
+    if (number == 13 && state == active_signals && task_init_ignores(13)) return 0;   /* the SIGPIPE of its own write does not end an init either (Linux sig_task_ignored) */
     struct action action = state->handlers->entries[number];
     if (!(state->mask & (1ULL << (number - 1))) && (action.handler == 1 ||
         (!action.handler && default_ignore(number)))) return 0;

@@ -904,6 +904,7 @@ bool signals_share_pending(struct signal_state* state, struct signal_state* sour
 void signals_disable_altstack(struct signal_state* state);
 bool signals_masked(struct signal_state* state, unsigned number);
 bool signals_has_handler(struct signal_state* state, unsigned number);
+bool task_init_ignores(uint64_t number);                                     /* process.c: the calling thread is an init without a handler for it */
 void signals_activate(struct signal_state* state);
 void signals_destroy(struct signal_state* state);
 void signals_selftest(void);
