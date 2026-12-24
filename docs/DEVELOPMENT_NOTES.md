@@ -6306,6 +6306,10 @@ boot and the rollback are the ones described above ("Core updates"); new is ever
   3. the bundle: never more than the signed size is written, then size and SHA-256 of the index, then the bundle's own
      signature and version; `apply` checks every member against the signed manifest again before a slot is touched;
   4. addresses: https only, also for every redirect (followed by the script, not by wget); http only if SOURCE itself is http.
+  A bundle given as a file (`apply FILE`) may lie where the user's programs can write: it is read once, into `$STATE/apply.*`
+  (0700, root), and only that copy is listed, checked, unpacked and installed. tar creates no file (members come through a
+  pipe into new plain files), so a link or folder in a bundle is refused and could not be followed. Cases in
+  `tests/test_update_script.py` (`--local` runs only those).
   wget runs as `_apt` without capabilities and new privileges, and gets no file but its log: root's `head` stores what comes
   through the pipe. One run at a time (`flock`, a lock only root can open). What an attacker can still do: answer nothing, or
   keep answering with the newest index the system knows (a system that never had one: with any genuine one that is newer than

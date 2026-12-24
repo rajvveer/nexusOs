@@ -2,9 +2,10 @@
 replacements for the programs that need NexusOS or root (wget, setpriv, flock, dpkg, sqv, ...), against a server that lies
 (update_server.py). What the replacements cannot show (the real wget and its user, the boot slots) is in test_x64_update.py.
 
-    python -I tests/test_update_script.py [WORK]
+    python -I tests/test_update_script.py [WORK] [--local]      --local: only the bundles given as a file
 """
 from pathlib import Path
+import io
 import json
 import os
 import re
@@ -98,7 +99,7 @@ class System:
                 'flock': 'exec perl -e \'use Fcntl ":flock"; open(F, ">&=", $ARGV[2]) or exit 70; my $end = time + $ARGV[1]; until (flock(F, LOCK_EX | LOCK_NB)) { exit 1 if time >= $end; select(undef, undef, undef, 0.2) }\' -- "$@"',
                 'setpriv': 'echo "$*" >> %s/setpriv.log; while [ "$1" != wget ]; do shift; done; exec "$@"' % base,
                 'logger': 'echo "$*" >> %s/log' % base, 'dbus-send': 'echo "$*" >> %s/dbus.log' % base, 'sync': 'exit 0',
-                'wget': 'exec %s wget "$@"' % python, 'dpkg': 'exec %s dpkg "$@"' % python, 'sqv': 'exec %s sqv "$@"' % python}.items():
+                'wget': 'exec %s wget "$@"' % python, 'dpkg': 'exec %s dpkg "$@"' % python, 'sqv': '[ ! -f %s/hook ] || . %s/hook\nexec %s sqv "$@"' % (base, base, python)}.items():
             f = self.dir / 'bin' / name; f.write_bytes(('#!/bin/sh\n' + body + '\n').encode()); f.chmod(0o755)
 
     def cmdline(self, text): (self.dir / 'cmdline').write_bytes((text + '\n').encode())
@@ -129,9 +130,47 @@ def check(name, ok, detail=''):
     print('%s %s%s' % ('PASS' if ok else 'FAIL', name, '' if ok else '  (%s)' % str(detail)[:900]), flush=True); return ok
 
 
+def local_bundles(work, system, build, key, running, new, payloads, manifest):
+    """`apply FILE`: the file and what is in it come from somebody who does not have the signing key."""
+    def packed(name, members):   # a bundle of exactly these members: (name, bytes), or a TarInfo without content
+        path = work / name
+        with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as tar:
+            for member in members:
+                if isinstance(member, tarfile.TarInfo): tar.addfile(member); continue
+                info = tarfile.TarInfo(member[0]); info.size = len(member[1]); info.mode = 0o644; tar.addfile(info, io.BytesIO(member[1]))
+        return path
+    def entry(name, kind, target=''): info = tarfile.TarInfo(name); info.type = kind; info.linkname = target; info.mode = 0o755; return info
+    def refused(name, members, why, *argv):
+        path = packed('refused.nxu', members); code = s.run('apply', sh_path(path), *argv)
+        check('local bundle, %s: refused, nothing installed' % name, code == 1 and why in s.out and not (s.dir / 'boot/nexus/bootctl').exists() and not (s.dir / 'boot/nexus/slot-b').exists() and not list((s.dir / 'state').glob('apply.*')), (code, s.out))
+    s = system(); s.conf('https://127.0.0.1:1')
+    signed = [('MANIFEST', manifest[0]), ('MANIFEST.sig', manifest[1])]; good = signed + payloads; target = (work / 'target'); target.write_bytes(payloads[1][1]); at = sh_path(target)
+    plain = 'something other than regular files'
+    refused('init is a symbolic link', signed + [payloads[0], entry('init', tarfile.SYMTYPE, at)], plain)
+    refused('a link, then a file of the same name', signed + [payloads[0], entry('init', tarfile.SYMTYPE, at), payloads[1]], plain)
+    refused('MANIFEST is a symbolic link', [entry('MANIFEST', tarfile.SYMTYPE, at)] + good[1:], plain)
+    refused('init is a hard link', good + [entry('init', tarfile.LNKTYPE, 'kernel.bin')], plain)
+    refused('init is a folder', signed + [payloads[0], entry('init', tarfile.DIRTYPE)], plain)
+    refused('init is a device', signed + [payloads[0], entry('init', tarfile.CHRTYPE)], plain)
+    refused('a second init', good + [('init', b'other')], 'duplicate member')
+    refused('a name with a path', good + [('../init', b'other')], 'unexpected member')
+    refused('no signature', good[:1] + payloads, 'no MANIFEST/MANIFEST.sig')
+    refused('an endless MANIFEST', [('MANIFEST', manifest[0] + b'#' * 70000)] + good[1:], 'too large')
+    old_payloads = [('kernel.bin', os.urandom(3000)), ('init', os.urandom(2000))]; older = '0.' + running; build(work / 'old.nxu', older, old_payloads, key.detach_sign)
+    with tarfile.open(work / 'old.nxu') as tar: old_signed = [(n, tar.extractfile(n).read()) for n in ('MANIFEST', 'MANIFEST.sig')]
+    refused('an older one with a good signature', old_signed + old_payloads, 'not newer')
+    refused('the old signed MANIFEST with other files', old_signed + payloads, 'does not match its signed manifest', '--allow-downgrade')
+    refused('both signed MANIFESTs', signed + old_signed + payloads, 'duplicate member')
+    # The file is exchanged while its signature is checked (the hook runs in place of sqv): what was checked is installed.
+    path = packed('exchanged.nxu', good); other = packed('other.nxu', signed + [(n, bytes(len(d))) for n, d in payloads])
+    (s.dir / 'hook').write_bytes(('cp %s %s\n' % (sh_path(other), sh_path(path))).encode()); code = s.run('apply', sh_path(path)); slot = s.dir / 'boot/nexus/slot-b'
+    check('a bundle exchanged after its check: the checked one is installed', code == 0 and path.read_bytes() == other.read_bytes() and all((slot / n).read_bytes() == d for n, d in payloads) and s.file('boot/nexus/slot-b/VERSION') == new, (code, s.out))
+
+
 def main():
     import update_server as us
-    work = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / 'arch/x86_64/out/test-update-script').resolve() / ('run-%d' % int(time.time())); work.mkdir(parents=True)
+    argv = [a for a in sys.argv[1:] if a != '--local']
+    work = Path(argv[0] if argv else ROOT / 'arch/x86_64/out/test-update-script').resolve() / ('run-%d' % int(time.time())); work.mkdir(parents=True)
     pgp = us.load('update_script_pgp', ROOT / 'tests/pgp_sign.py'); key, other = pgp.TestKey.generate('Test <a@test.invalid>'), pgp.TestKey.generate('Other <b@test.invalid>')
     (work / 'keys').mkdir(); (work / 'keys/nexusos-update.pgp').write_bytes(key.public_packets())
     running = us.TOOL.release_version(); new = running + '.2'; nxu = work / 'new.nxu'
@@ -148,6 +187,8 @@ def main():
     def system():
         nonlocal count; count += 1; s = System(work, 'system%d' % count, running); (s.dir / 'bin/ca.pem').write_text(ca); return s
     try:
+        local_bundles(work, system, us.TOOL.build, key, running, new, payloads, manifest)
+        if '--local' in sys.argv: return result(work)
         # ---- installations that cannot take updates
         s = system(); s.conf(plain + 'good'); (s.dir / 'firmware').rmdir()
         check('a computer without UEFI: exit 4 and the reason', s.run('check') == 4 and 'UEFI' in s.out and s.state().get('Status') == 'unsupported' and 'UEFI' in s.state().get('Reason', ''), s.out)
@@ -250,6 +291,10 @@ def main():
         held.set(); first.communicate(timeout=120); check('the first run finishes', first.returncode == 0 and s.state().get('Status') == 'ready', s.state())
     finally:
         server.close(); secure.close()
+    return result(work)
+
+
+def result(work):
     passed = all(r['ok'] for r in RESULTS); (work / 'result.json').write_text(json.dumps({'passed': passed, 'checks': RESULTS}, indent=1))
     if passed: shutil.rmtree(work, ignore_errors=True)
     print('RESULT', 'PASS' if passed else 'FAIL', '%d checks' % len(RESULTS), '' if passed else work)

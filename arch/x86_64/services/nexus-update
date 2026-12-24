@@ -30,6 +30,11 @@
 # kernel.sig is refused, otherwise it is installed with a warning. Slots need an ext4 root: on a FAT32 root (no file
 # permissions, no Debian tools) updates are refused; the loader ignores /boot/nexus there too.
 #
+# `apply` takes a file from anywhere, usually from a folder its owner's programs can write to. It is read exactly once,
+# into a folder only root can open ($STATE/apply.*); that copy is checked, listed, unpacked and installed, and nothing is
+# read from the given path again. tar only lists the bundle and writes members to a pipe: it creates no file, so nothing
+# in a bundle can become a link, a folder or a device here.
+#
 # Updates from the network: SOURCE/nexusos-CHANNEL.txt (the channel index, update_bundle.py publish-folder) with its
 # signature, made by the same key as a bundle's. The server and the network are not trusted: nothing in the index is used
 # before its signature is checked; an index older than the newest one seen is refused (an old release cannot be offered
@@ -295,7 +300,7 @@ download() {   # the bundle the index names -> $NET/bundle.nxu, verified
     if fetched; then say "version $I_VERSION is downloaded already"; return 0; fi
     part=$NET/bundle.part; [ "$(first "$NET/part-of")" = "$I_SHA" ] || rm -f "$part"
     put "$NET/part-of" "$I_SHA" || die "cannot write $NET"
-    old=$(size_of "$part"); need_space $((3 * I_SIZE - old))   # the file, its unpacked members, the slot
+    old=$(size_of "$part"); need_space $((4 * I_SIZE - old))   # the file, the copy that `apply` works with, its unpacked members, the slot
     say "downloading $I_NAME ($(mib "$I_SIZE"))$([ "$old" = 0 ] || echo ", continuing at $(mib "$old")")"
     write_state "downloading 0" ""; watch 2>/dev/null 9>&- & WATCHER=$!   # without the lock: its last sleep outlives it
     receive
@@ -371,19 +376,25 @@ kernel_signature() {
     return 1
 }
 
-open_bundle() {   # bundle -> $WORK/{members,MANIFEST,MANIFEST.sig} with a good signature, $version
-    tar -tf "$1" > "$WORK/members" 2>/dev/null || die "not a NexusOS update bundle (tar)"
-    # regular files only: no links, devices or folders that extraction would create
-    tar -tvf "$1" 2>/dev/null | cut -c1 | grep -v '^-' > /dev/null && die "the bundle holds something other than regular files"
+# A member of the bundle as a plain file in $WORK, cut after `limit` bytes. (The caller checks the content: how tar ended,
+# at the head of a pipe, is not known.)
+member() { tar -xOf "$1" "$2" 2>/dev/null | head -c "$3" > "$WORK/$2"; }   # bundle name limit
+open_bundle() {   # bundle (only root can write it) [its name for messages] -> $WORK/{members,MANIFEST,MANIFEST.sig} with a good signature, $version
+    ( ulimit -f 64; tar -tf "$1" > "$WORK/members" && tar -tvf "$1" > "$WORK/kinds" ) 2>/dev/null || die "not a NexusOS update bundle (tar)"
+    # regular files only: no links, devices or folders, whatever their names
+    if grep -v '^-' "$WORK/kinds" > /dev/null; then die "the bundle holds something other than regular files"; fi
     seen=""
     while read -r member; do
         case "$member" in MANIFEST|MANIFEST.sig|kernel.bin|kernel.sig|init|BOOTX64.EFI) ;; *) die "unexpected member in the bundle: $member" ;; esac
         case " $seen " in *" $member "*) die "duplicate member in the bundle: $member" ;; esac
         seen="$seen $member"
     done < "$WORK/members"
-    tar -xf "$1" -C "$WORK" --no-same-owner --no-same-permissions MANIFEST MANIFEST.sig 2>/dev/null || die "the bundle has no MANIFEST/MANIFEST.sig"
+    for name in MANIFEST MANIFEST.sig; do
+        case " $seen " in *" $name "*) ;; *) die "the bundle has no MANIFEST/MANIFEST.sig" ;; esac
+        member "$1" $name 65537 && [ "$(size_of "$WORK/$name")" -le 65536 ] || die "the bundle's $name is too large"
+    done
     # shellcheck disable=SC2086
-    $VERIFY_COMMAND "$WORK/MANIFEST.sig" "$WORK/MANIFEST" >"$WORK/verify.log" 2>&1 || { cat "$WORK/verify.log" >&2; log "rejected $1: bad signature"; die "the bundle's signature is not valid: not installed"; }
+    $VERIFY_COMMAND "$WORK/MANIFEST.sig" "$WORK/MANIFEST" >"$WORK/verify.log" 2>&1 || { cat "$WORK/verify.log" >&2; log "rejected ${2:-$1}: bad signature"; die "the bundle's signature is not valid: not installed"; }
     [ "$(head -1 "$WORK/MANIFEST")" = "NexusOS-Update: 1" ] || die "unknown bundle format"
     version=$(sed -n 's/^Version: //p' "$WORK/MANIFEST" | head -1)
     is_version "$version" || die "bad version in the manifest"
@@ -395,9 +406,12 @@ apply() {   # bundle, --allow-downgrade, the version it must have ("": any)
     bundle=$1; allow=${2:-}
     [ -f "$bundle" ] || die "no such bundle: $bundle"
     mkdir -p "$STATE" "$BOOT" || die "cannot create $BOOT"
-    need_space $((2 * $(size_of "$bundle")))
+    size=$(stat -L -c %s "$bundle" 2>/dev/null) && [ "$size" -gt 0 ] && [ "$size" -le $((1024 * MIB)) ] || die "not a NexusOS update bundle (size)"
+    need_space $((3 * size))   # the copy, its unpacked members, the slot
     WORK=$(mktemp -d "$STATE/apply.XXXXXX") || die "no work directory"
-    open_bundle "$bundle"
+    # the only time that the file itself is read: from here on it may change as it likes
+    head -c $((size + 1)) "$bundle" > "$WORK/bundle" && [ "$(size_of "$WORK/bundle")" = "$size" ] || die "cannot read $bundle, or it changed meanwhile: not installed"
+    open_bundle "$WORK/bundle" "$bundle"
     [ -z "${3:-}" ] || [ "$version" = "$3" ] || die "the bundle is version $version, not $3: not installed"
     default=$(ctl default); [ "$default" = a ] || [ "$default" = b ] || default=a
     target=$(other "$default"); current=$(version_of "$default")
@@ -409,7 +423,7 @@ apply() {   # bundle, --allow-downgrade, the version it must have ("": any)
     tell "pmstatus:nexusos:20:Checking NexusOS $version"
     echo "$files" | while read -r name size sum; do
         case "$name" in kernel.bin|kernel.sig|init|BOOTX64.EFI) ;; *) exit 3 ;; esac
-        tar -xf "$bundle" -C "$WORK" --no-same-owner --no-same-permissions "$name" 2>/dev/null || exit 4
+        matches "$size" '[1-9][0-9]{0,9}' && member "$WORK/bundle" "$name" $((size + 1)) || exit 4
         [ -f "$WORK/$name" ] && [ ! -L "$WORK/$name" ] && [ "$(wc -c < "$WORK/$name")" = "$size" ] || exit 5
         [ "$(sha256sum "$WORK/$name" | cut -d' ' -f1)" = "$sum" ] || exit 6
     done || die "a bundle file does not match its signed manifest (name, size or SHA-256): not installed"
