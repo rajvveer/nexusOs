@@ -8,5 +8,7 @@ int app_icon_named(const char* label);                                      /* t
 bool app_start(const char* folder, char* const argv[]);     /* folder NULL: the current one. false: errno tells why */
 bool app_start_aurora(const char* name, const char* argument);      /* another built-in application */
 bool app_start_browser(const char* path);                   /* a local file (PDF, web page, film, music) in the web browser; false: none installed */
+bool app_open_chosen(const char* path);                     /* with the program the user chose for its type (Default Apps); false: none */
+bool app_open_document(const char* path);                   /* a PDF, film, song or web page: Preview, Media Player or the browser */
 int app_open_file(const char* path);                         /* aurora-app open PATH: with the right application; the exit status */
 #endif

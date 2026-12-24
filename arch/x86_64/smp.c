@@ -5,6 +5,8 @@
 #include "acpi.h"
 #include "apic.h"
 #include "boot_info.h"
+#include "kdebug.h"   /* lockdep hooks (debug build), lock-spin watchdog (stab3) */
+#include "perfprof.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -49,25 +51,31 @@ static volatile int lock_urgent = -1;   /* a CPU resuming the block I/O owner (b
 bool kernel_lock_held(void) { return lock_owner == (int)cpu_self()->index; }
 void kernel_lock_acquire(void) {
     int me = (int)cpu_self()->index, free = -1;
+    uint64_t prof_started = __builtin_expect(perfprof_on, 0) ? native_clock_ns() : 0;   /* perfprof.c */
     bool urgent = block_io_owner_self();   /* its disk wait ended: syscall-heavy CPUs must not starve it */
     if (urgent) __atomic_store_n(&lock_urgent, me, __ATOMIC_RELAXED);
+    uint64_t since = 0; unsigned spins = 0;   /* watchdog.c: a holder that never lets go is reported */
     for (;;) {
         int first = __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED);
         if ((first < 0 || first == me) && __atomic_compare_exchange_n(&lock_owner, &free, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
         free = -1;
         /* Spin with interrupts open: the holder may be waiting for this CPU's TLB acknowledgement. */
-        do __asm__ volatile("sti; pause; cli" ::: "memory");
+        do { __asm__ volatile("sti; pause; cli" ::: "memory"); if (!(++spins & 4095)) { CRASH_PARK_CHECK(); watchdog_spin(&since, &lock_owner, lock_owner, "the big kernel lock"); } }
         while (__atomic_load_n(&lock_owner, __ATOMIC_RELAXED) != -1 ||
                ((first = __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED)) >= 0 && first != me));
     }
     if (urgent || __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED) == me) __atomic_store_n(&lock_urgent, -1, __ATOMIC_RELAXED);
+    LOCKDEP_ACQUIRE(&lock_owner, LD_BKL);
+    if (__builtin_expect(perfprof_on, 0)) perfprof_lock_acquired(prof_started, (uint64_t)__builtin_return_address(0));
     task_context_reload(); /* kernel globals now describe this CPU's task */
     space_lock_task();     /* and its address space may be changed by this CPU only */
 }
 void kernel_lock_release(void) {
     if (lock_owner != (int)cpu_self()->index) panic("kernel lock released by a non-owner");
+    if (__builtin_expect(perfprof_on, 0)) perfprof_lock_released();
     block_io_unlocking();   /* outside a disk wait: the task's block I/O sequence is over (blockio.c) */
     space_unlock_held();
+    LOCKDEP_RELEASE(&lock_owner, LD_BKL);
     __atomic_store_n(&lock_owner, -1, __ATOMIC_RELEASE);
 }
 
@@ -76,20 +84,26 @@ static unsigned spin_depth[MAX_CPUS];   /* spinlocks this CPU holds (blockio.c: 
 void spin_acquire(volatile int* lock) {
     int me = (int)cpu_self()->index + 1, free = 0;
     if (*lock == me) panic("spinlock recursion");
+    uint64_t since = 0; unsigned spins = 0;
     while (!__atomic_compare_exchange_n(lock, &free, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         free = 0;
         /* The holder may be waiting for this CPU to acknowledge a shootdown: answer it here. */
-        while (__atomic_load_n(lock, __ATOMIC_RELAXED)) { smp_tlb_poll(); pause(); }
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED)) {
+            smp_tlb_poll(); pause();
+            if (!(++spins & 4095)) { CRASH_PARK_CHECK(); watchdog_spin(&since, lock, *lock - 1, "a spinlock"); }
+        }
     }
     spin_depth[me - 1]++;
+    LOCKDEP_ACQUIRE(lock, LD_SPIN);
 }
 bool spin_try_acquire(volatile int* lock) {
     int me = (int)cpu_self()->index + 1, free = 0;
     if (!__atomic_compare_exchange_n(lock, &free, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
-    spin_depth[me - 1]++; return true;
+    spin_depth[me - 1]++; LOCKDEP_ACQUIRE(lock, LD_SPIN | LD_TRY); return true;
 }
 void spin_release(volatile int* lock) {
     if (*lock != (int)cpu_self()->index + 1) panic("spinlock released by a non-owner");
+    LOCKDEP_RELEASE(lock, LD_SPIN);
     spin_depth[cpu_self()->index]--;
     __atomic_store_n(lock, 0, __ATOMIC_RELEASE);
 }
@@ -102,12 +116,19 @@ bool sched_lock_held(void) { return sched_owner == (int)cpu_self()->index; }
 void sched_lock(void) {
     int me = (int)cpu_self()->index, free = -1;
     if (sched_owner == me) panic("scheduler lock recursion");
+    uint64_t since = 0; unsigned spins = 0;
     while (!__atomic_compare_exchange_n(&sched_owner, &free, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        free = -1; while (__atomic_load_n(&sched_owner, __ATOMIC_RELAXED) != -1) pause();
+        free = -1;
+        while (__atomic_load_n(&sched_owner, __ATOMIC_RELAXED) != -1) {
+            pause();
+            if (!(++spins & 4095)) { CRASH_PARK_CHECK(); watchdog_spin(&since, &sched_owner, sched_owner, "the scheduler lock"); }
+        }
     }
+    LOCKDEP_ACQUIRE(&sched_owner, LD_SCHED);
 }
 void sched_unlock(void) {
     if (sched_owner != (int)cpu_self()->index) panic("scheduler lock released by a non-owner");
+    LOCKDEP_RELEASE(&sched_owner, LD_SCHED);
     __atomic_store_n(&sched_owner, -1, __ATOMIC_RELEASE);
 }
 
@@ -170,6 +191,9 @@ void smp_tlb_ipi(void) {
 }
 
 /* ---- bring-up ---- */
+/* The longest wait for a processor that was told to start (Linux: 10 s). It normally takes microseconds; a virtual CPU of a
+ * busy host may not run for more than half a second, which used to leave the system on one CPU, or panic halfway. */
+#define AP_START_NS 10000000000ULL
 static void delay_us(uint64_t us) {
     uint64_t end = native_clock_ns() + us * 1000;
     while (native_clock_ns() < end) pause();
@@ -345,14 +369,14 @@ void smp_init(void) {
         delay_us(200);
         lapic_icr(0, 0x000C4600 | (uint32_t)(TRAMPOLINE >> 12));
     }
-    uint64_t deadline = native_clock_ns() + 500000000ULL;
+    uint64_t deadline = native_clock_ns() + AP_START_NS;
     for (unsigned i = 1; i < wanted; i++) while (!cpus[i].arrived && native_clock_ns() < deadline) pause();
     unsigned started = 1;
     for (unsigned i = 1; i < wanted; i++) {
         int verdict = cpus[i].arrived ? 1 : 2; /* a straggler that arrives later parks itself */
         __atomic_store_n(&cpus[i].go, verdict, __ATOMIC_RELEASE);
         if (verdict == 1) {
-            uint64_t ready = native_clock_ns() + 500000000ULL;
+            uint64_t ready = native_clock_ns() + AP_START_NS;
             while (!cpus[i].online && native_clock_ns() < ready) { tsc_serve(); pause(); }
             if (!cpus[i].online) panic("application processor failed to initialize");
             if (cpus[i].tsc_offset) smp_tsc_skewed = true;
@@ -430,13 +454,13 @@ void smp_restart(void) {
         lapic_icr(0, 0x000C4600 | (uint32_t)(TRAMPOLINE >> 12)); delay_us(200);
         lapic_icr(0, 0x000C4600 | (uint32_t)(TRAMPOLINE >> 12));
     }
-    uint64_t deadline = native_clock_ns() + 500000000ULL;
+    uint64_t deadline = native_clock_ns() + AP_START_NS;
     for (unsigned i = 1; i < wanted; i++) while (!cpus[i].arrived && native_clock_ns() < deadline) pause();
     for (unsigned i = 1; i < wanted; i++) {
         int verdict = cpus[i].arrived ? 1 : 2;
         __atomic_store_n(&cpus[i].go, verdict, __ATOMIC_RELEASE);
         if (verdict != 1) { vga_print("[64] SMP: an application processor did not come back after resume\n"); continue; }
-        uint64_t ready = native_clock_ns() + 500000000ULL;
+        uint64_t ready = native_clock_ns() + AP_START_NS;
         while (!cpus[i].online && native_clock_ns() < ready) { tsc_serve(); pause(); }
         if (!cpus[i].online) { vga_print("[64] SMP: application processor failed to initialize after resume\n"); continue; }
         if (cpus[i].tsc_offset) smp_tsc_skewed = true;

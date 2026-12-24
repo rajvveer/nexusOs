@@ -1,13 +1,13 @@
 /* nexus-polkitd: a small authorization broker, the NexusOS stand-in for polkitd (org.freedesktop.PolicyKit1).
- * Installed at /usr/libexec/nexus-polkitd and started as root (by the session or a unit). It decides whether a
- * subject (a uid) may perform an action, consulting the shared accounts (/etc/passwd, group, shadow via
- * aurora_auth.c) so a privileged GUI operation can be gated on an administrator's password instead of the whole
- * session holding the capability. pkexec and desktop apps (e.g. the Network panel) ask it; it never runs the
- * privileged work itself - the caller does, once AUTHORIZED.
+ * Installed at /usr/libexec/nexus-polkitd and started as root (by nexusd on an ext4 root, by Aurora's root phase on a
+ * FAT32 root). It decides whether a subject (a uid) may perform an action, consulting the shared accounts
+ * (/etc/passwd, group, shadow via aurora_auth.c) so a privileged GUI operation can be gated on an administrator's
+ * password instead of the whole session holding the capability. pkexec, nexus-netd (the network service) and desktop
+ * apps ask it; it never runs the privileged work itself - the mechanism does, once AUTHORIZED.
  *
  * Wire protocol on the SOCK_STREAM Unix socket /run/nexus-polkit.sock (one request line per connection):
  *   QUERY <uid> <action>                -> AUTHORIZED | CHALLENGE | DENIED <reason>
- *   CHECK <uid> <action> <password>     -> AUTHORIZED | DENIED <reason>
+ *   CHECK <uid> <action> [<password>]   -> AUTHORIZED | DENIED <reason>
  *   ACTIONS                             -> one "<action> <rule>" line per known action, then END
  * This is the CheckAuthorization subset of org.freedesktop.PolicyKit1: QUERY is a check without
  * AllowUserInteraction (CHALLENGE == is_challenge), CHECK carries the authentication an auth agent collected
@@ -15,11 +15,22 @@
  * the broker has it checked by the nexus-auth helper only (never in process), so the same per-account five-tries
  * lockout and 2 s delay as the lock screen and login apply; a locked-out account gets "DENIED throttled".
  *
- * Rules (freedesktop semantics): yes = always; auth_self = the subject's own password; auth_admin = the subject
- * must be an administrator (sudo/wheel) and give their own password; no = never.
+ * Rules (freedesktop semantics): yes = always; auth_self = the subject's own password; auth_admin = an administrator's
+ * password: the subject's own when it is an administrator (sudo/wheel), root's when the system has no administrator
+ * account at all (polkit then offers root), otherwise denied; no = never. The *_keep rules remember a successful
+ * authentication of (subject uid, action) for 5 minutes (polkit's temporary authorization), so the mechanism's later
+ * QUERY is AUTHORIZED without a second dialog. An identity without a password (empty hash, the FAT32 desktop's
+ * accounts) authenticates without one, as pam_unix "nullok" (Debian's default) does: QUERY answers AUTHORIZED.
+ *
+ * Hostile clients: the subject is bound to the connecting peer (SO_PEERCRED: a non-root client may only ask about its
+ * own uid); a request must arrive within 5 s and fit 1 KiB; fields are parsed strictly (decimal uid, action
+ * [A-Za-z0-9._-], no control characters); anything else is "DENIED malformed".
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,70 +38,150 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include "aurora_auth.h"
 
 #define SOCK "/run/nexus-polkit.sock"
-enum { RULE_NO, RULE_YES, RULE_AUTH_SELF, RULE_AUTH_ADMIN };
+#define KEEP_SECONDS 300
+enum { RULE_NO, RULE_YES, RULE_AUTH_SELF, RULE_AUTH_ADMIN, RULE_AUTH_SELF_KEEP, RULE_AUTH_ADMIN_KEEP };
+static const char* const RULE_NAMES[] = {"no", "yes", "auth_self", "auth_admin", "auth_self_keep", "auth_admin_keep"};
 static const struct { const char* action; int rule; } POLICY[] = {
-    {"org.freedesktop.policykit.exec", RULE_AUTH_ADMIN},   /* pkexec: run a program as root */
-    {"org.nexus.network.configure", RULE_AUTH_ADMIN},      /* change interfaces/routes/firewall (Network panel) */
-    {"org.nexus.network.vpn", RULE_AUTH_ADMIN},            /* bring a VPN up/down */
-    {"org.nexus.settings.datetime", RULE_AUTH_ADMIN},      /* set the clock/timezone */
-    {"org.nexus.settings.hostname", RULE_AUTH_ADMIN},
-    {"org.nexus.accounts.manage", RULE_AUTH_ADMIN},       /* add/delete/promote accounts (Settings > Users, desk2) */
-    {"org.nexus.policy.query", RULE_YES},                  /* a harmless probe, for testing a reachable broker */
+    {"org.freedesktop.policykit.exec", RULE_AUTH_ADMIN},     /* pkexec: run a program as root */
+    {"org.nexus.network.configure", RULE_AUTH_ADMIN_KEEP},   /* interfaces/routes/DNS/firewall/Wi-Fi (nexus-netd, Network panel) */
+    {"org.nexus.network.vpn", RULE_AUTH_ADMIN_KEEP},         /* bring a VPN up/down */
+    {"org.nexus.settings.datetime", RULE_AUTH_ADMIN_KEEP},   /* set the clock/timezone */
+    {"org.nexus.disks.manage", RULE_AUTH_ADMIN},             /* Disk Utility: erase, check, mount internal disks, LUKS */
+    {"org.nexus.settings.hostname", RULE_AUTH_ADMIN_KEEP},
+    {"org.nexus.accounts.manage", RULE_AUTH_ADMIN},          /* add/delete/promote accounts (Settings > Users, desk2) */
+    /* logind's power operations when the caller's own right does not suffice (polkit's auth_admin_keep defaults; nexus-logind
+     * asks with interactive=true: Aurora's dialog) */
+    {"org.freedesktop.login1.power-off", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.power-off-multiple-sessions", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.power-off-ignore-inhibit", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.reboot", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.reboot-multiple-sessions", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.reboot-ignore-inhibit", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.suspend", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.suspend-multiple-sessions", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.suspend-ignore-inhibit", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.hibernate", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.hibernate-multiple-sessions", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.hibernate-ignore-inhibit", RULE_AUTH_ADMIN},
+    {"org.nexus.policy.query", RULE_YES},                    /* a harmless probe, for testing a reachable broker */
 };
 static int rule_for(const char* action) {
     for (unsigned i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++) if (!strcmp(POLICY[i].action, action)) return POLICY[i].rule;
     return -1;
 }
-static void wipe(char* s, size_t n) { if (s) memset(s, 0, n); }
+static void wipe(void* s, size_t n) { if (s) { volatile char* p = s; while (n--) *p++ = 0; } }
+static time_t monotonic(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec; }
 
-/* Decide (uid, action, password?). Returns 1 authorized, 0 challenge (needs auth, none given), -1 denied, -2 locked out.
- * The password is checked only by the nexus-auth helper (aurora_auth_verify_helper), never in this process: the broker
- * gets the same per-account five-tries lockout and 2 s wrong-password delay as the lock screen and login. */
-static int decide(unsigned uid, const char* action, const char* password) {
-    int rule = rule_for(action);
-    if (rule < 0) return -1;                               /* unknown action: deny (implicit "no") */
-    if (rule == RULE_NO) return -1;
-    if (rule == RULE_YES) return 1;
-    struct aurora_user u;
-    if (!aurora_user_by_uid(uid, &u)) return -1;
-    if (rule == RULE_AUTH_ADMIN && !u.admin) return -1;    /* only administrators for admin actions */
-    if (!password || !password[0]) return 0;               /* QUERY / no interaction: challenge */
-    int r = aurora_auth_verify_helper(u.name, password);   /* the helper sleeps 2 s on a wrong password */
-    return r == AURORA_AUTH_OK ? 1 : r == AURORA_AUTH_THROTTLED ? -2 : -1;   /* helper missing (UNAVAILABLE): refuse */
+/* temporary authorizations (auth_*_keep) */
+static struct { unsigned uid; char action[128]; time_t until; } kept[32];
+static bool kept_valid(unsigned uid, const char* action) {
+    time_t now = monotonic();
+    for (unsigned i = 0; i < sizeof(kept) / sizeof(kept[0]); i++)
+        if (kept[i].until > now && kept[i].uid == uid && !strcmp(kept[i].action, action)) return true;
+    return false;
+}
+static void keep(unsigned uid, const char* action) {
+    unsigned slot = 0; time_t now = monotonic();
+    for (unsigned i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+        if (kept[i].uid == uid && !strcmp(kept[i].action, action)) { slot = i; break; }
+        if (kept[i].until < kept[slot].until) slot = i;   /* the oldest (or an expired) entry */
+    }
+    kept[slot].uid = uid; snprintf(kept[slot].action, sizeof(kept[slot].action), "%s", action); kept[slot].until = now + KEEP_SECONDS;
+}
+static bool administrators_exist(void) {   /* an account other than root in sudo/wheel */
+    struct aurora_user list[64]; int n = aurora_users(list, 64, false);
+    for (int i = 0; i < n; i++) if (list[i].uid && list[i].admin) return true;
+    return false;
 }
 
-static void serve(int c) {
-    char line[700]; ssize_t n = read(c, line, sizeof(line) - 1);
-    if (n <= 0) return;
-    line[n] = 0; char* nl = strchr(line, '\n'); if (nl) *nl = 0;
-    char verb[16], action[128], password[256] = ""; unsigned uid = 0;
-    int fields = sscanf(line, "%15s %u %127s %255[^\n]", verb, &uid, action, password);
-    const char* reply = "DENIED malformed\n";
-    if (fields >= 1 && !strcmp(verb, "ACTIONS")) {
-        for (unsigned i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++) {
-            static const char* const names[] = {"no", "yes", "auth_self", "auth_admin"};
-            char l[200]; int m = snprintf(l, sizeof(l), "%s %s\n", POLICY[i].action, names[POLICY[i].rule]);
-            if (m > 0) (void)!write(c, l, (size_t)m);
-        }
-        (void)!write(c, "END\n", 4); wipe(line, sizeof(line)); return;
+/* Decide (uid, action, password?). Returns 1 authorized, 0 challenge (needs auth, none given), -1 denied, -2 locked out.
+ * password NULL: QUERY. The password is checked only by the nexus-auth helper (aurora_auth_verify_helper), never in this
+ * process: the broker gets the same per-account five-tries lockout and 2 s wrong-password delay as the lock screen. */
+static int decide(unsigned uid, const char* action, const char* password, const char** why) {
+    int rule = rule_for(action);
+    *why = "not-authorized";
+    if (rule < 0) { *why = "unknown-action"; return -1; }   /* implicit "no" */
+    if (rule == RULE_NO) return -1;
+    if (rule == RULE_YES || uid == 0) return 1;   /* polkit: the root subject is always authorized */
+    bool admin_rule = rule == RULE_AUTH_ADMIN || rule == RULE_AUTH_ADMIN_KEEP, keep_rule = rule >= RULE_AUTH_SELF_KEEP;
+    struct aurora_user subject, identity;
+    if (!aurora_user_by_uid(uid, &subject)) { *why = "unknown-user"; return -1; }
+    identity = subject;
+    if (admin_rule && !subject.admin) {
+        if (administrators_exist() || !aurora_user_by_uid(0, &identity)) { *why = "not-an-administrator"; return -1; }   /* polkit offers root only without administrators */
     }
-    if (fields >= 3 && (!strcmp(verb, "QUERY") || !strcmp(verb, "CHECK"))) {
-        /* The subject is the connecting process (SO_PEERCRED), never just the uid it claims: a client may only ask
-         * about itself; root may ask on behalf of another uid (as polkit lets a privileged mechanism do). */
-        struct ucred peer; socklen_t len = sizeof(peer);
-        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len) || (peer.uid != 0 && peer.uid != uid))
-            reply = "DENIED subject-mismatch\n";
-        else {
-            int d = decide(uid, action, strcmp(verb, "CHECK") ? "" : (fields >= 4 ? password : ""));
-            reply = d == 1 ? "AUTHORIZED\n" : d == 0 ? "CHALLENGE\n" : d == -2 ? "DENIED throttled\n" : "DENIED not-authorized\n";
+    if (keep_rule && (!password || !password[0]) && kept_valid(uid, action)) return 1;   /* a CHECK with a password is always verified */
+    if (identity.password == AURORA_PW_LOCKED) { *why = "account-locked"; return -1; }
+    if (identity.password == AURORA_PW_NONE) { if (keep_rule) keep(uid, action); return 1; }   /* pam_unix nullok */
+    if (!password || !password[0]) return 0;                            /* QUERY, or CHECK without a password: challenge */
+    int r = aurora_auth_verify_helper(identity.name, password);        /* the helper sleeps 2 s on a wrong password */
+    if (r == AURORA_AUTH_OK) { if (keep_rule) keep(uid, action); return 1; }
+    if (r == AURORA_AUTH_THROTTLED) { *why = "throttled"; return -2; }
+    if (r == AURORA_AUTH_UNAVAILABLE) *why = "no-helper";
+    return -1;
+}
+
+static bool parse_uid(const char* s, unsigned* out) {
+    if (!*s || strlen(s) > 10) return false;
+    unsigned long v = 0; for (const char* p = s; *p; p++) { if (!isdigit((unsigned char)*p)) return false; v = v * 10 + (unsigned)(*p - '0'); }
+    if (v > 0x7FFFFFFFUL) return false;
+    *out = (unsigned)v; return true;
+}
+static bool action_ok(const char* s) {
+    size_t n = strlen(s); if (!n || n > 127) return false;
+    for (const char* p = s; *p; p++) if (!(isalnum((unsigned char)*p) || *p == '.' || *p == '-' || *p == '_')) return false;
+    return true;
+}
+/* One request line within 5 s; false on a timeout, a too-long line or embedded control characters / NUL. */
+static bool read_line(int c, char* line, size_t size) {
+    size_t used = 0; time_t until = monotonic() + 5;
+    while (used + 1 < size) {
+        int left = (int)(until - monotonic()); if (left <= 0) return false;
+        struct pollfd p = {c, POLLIN, 0}; if (poll(&p, 1, left * 1000) <= 0) return false;
+        ssize_t n = read(c, line + used, size - 1 - used); if (n <= 0) return false;
+        for (ssize_t i = 0; i < n; i++) {
+            char ch = line[used + i];
+            if (ch == '\n') { line[used + i] = 0; return true; }
+            if ((unsigned char)ch < 0x20 && ch != '\t') return false;
+        }
+        used += (size_t)n;
+    }
+    return false;   /* no newline within the limit */
+}
+static void serve(int c) {
+    char line[1024];
+    const char* reply = "DENIED malformed\n";
+    char out[160];
+    if (read_line(c, line, sizeof(line))) {
+        if (!strcmp(line, "ACTIONS")) {
+            for (unsigned i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++) {
+                char l[200]; int m = snprintf(l, sizeof(l), "%s %s\n", POLICY[i].action, RULE_NAMES[POLICY[i].rule]);
+                if (m > 0) (void)!write(c, l, (size_t)m);
+            }
+            (void)!write(c, "END\n", 4); wipe(line, sizeof(line)); return;
+        }
+        /* VERB UID ACTION [PASSWORD (the rest of the line, may contain spaces)] */
+        char* verb = line; char* uid_text = strchr(verb, ' ');
+        char* action = uid_text ? strchr(uid_text + 1, ' ') : NULL;
+        if (uid_text && action) {
+            *uid_text++ = 0; *action++ = 0;
+            char* password = strchr(action, ' '); if (password) *password++ = 0;
+            unsigned uid; bool query = !strcmp(verb, "QUERY"), check = !strcmp(verb, "CHECK");
+            if ((query || check) && parse_uid(uid_text, &uid) && action_ok(action) && (!password || strlen(password) <= 255) && !(query && password)) {
+                /* The subject is the connecting process (SO_PEERCRED), never just the uid it claims: a client may only ask
+                 * about itself; root may ask on behalf of another uid (as polkit lets a privileged mechanism do). */
+                struct ucred peer; socklen_t len = sizeof(peer);
+                if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len) || (peer.uid != 0 && peer.uid != uid)) reply = "DENIED subject-mismatch\n";
+                else {
+                    const char* why; int d = decide(uid, action, query ? NULL : password ? password : "", &why);
+                    if (d == 1) reply = "AUTHORIZED\n"; else if (d == 0) reply = "CHALLENGE\n";
+                    else { snprintf(out, sizeof(out), "DENIED %s\n", why); reply = out; }
+                    printf("[64] POLKIT %s uid=%u action=%s peer=%u -> %s", verb, uid, action, (unsigned)peer.uid, reply); fflush(stdout);
+                }
+            }
         }
     }
     (void)!write(c, reply, strlen(reply));
-    wipe(line, sizeof(line)); wipe(password, sizeof(password));
+    wipe(line, sizeof(line));
 }
 
 int main(int argc, char** argv) {
@@ -106,8 +197,20 @@ int main(int argc, char** argv) {
     if (listen(s, 16)) { perror("listen"); return 1; }
     const char* readyfd = getenv("POLKITD_READYFD");   /* tell a launcher the socket is up (test synchronisation) */
     if (readyfd) { int fd = atoi(readyfd); if (fd >= 0) { (void)!write(fd, "R", 1); close(fd); } }
+    /* Started by Aurora's root phase (FAT32 root): pid 1 (the desktop user) cannot signal a root process, so Shut Down
+     * closes the pipe whose read end this is (aurora_netstatus.c) and end-of-file stops the broker. */
+    const char* life = getenv("NEXUS_LIFELINE_FD"); int lifeline = -1;
+    if (life && *life) { char* end; long n = strtol(life, &end, 10); if (!*end && n > 2 && n < 1024 && !fcntl((int)n, F_SETFD, FD_CLOEXEC)) lifeline = (int)n; }
+    unsetenv("NEXUS_LIFELINE_FD");
     for (int served = 0; !once || served < 64; served++) {
-        int c = accept(s, NULL, NULL); if (c < 0) { if (errno == EINTR) continue; break; }
+        if (lifeline >= 0) {
+            struct pollfd p[2] = {{s, POLLIN, 0}, {lifeline, POLLIN, 0}};
+            if (poll(p, 2, -1) < 0) continue;
+            char b; ssize_t n = p[1].revents ? read(lifeline, &b, 1) : 1;
+            if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) { puts("[64] POLKIT STOP (the session is shutting down)"); fflush(stdout); break; }
+            if (!(p[0].revents & POLLIN)) { served--; continue; }
+        }
+        int c = accept4(s, NULL, NULL, SOCK_CLOEXEC); if (c < 0) { if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE) continue; break; }
         serve(c); close(c);
     }
     return 0;

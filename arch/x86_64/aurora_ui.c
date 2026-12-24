@@ -208,7 +208,10 @@ int ui_txt_wn(const char* s, int n, int px, int bold) {
     int width = (int)((advance * 120 + 64 * scale - 1) / (64 * scale)); memo[slot].key = key; memo[slot].width = width; return width;
 }
 int ui_txt_w(const char* s, int px, int bold) { return ui_txt_wn(s, s ? (int)strlen(s) : 0, px, bold); }
-static void note(int kind, int x, int y, int w, int h, const char* text, int state) { if (appui_a11y_note) appui_a11y_note(kind, x, y, w, h, text, state); }
+static char said[128]; void ui_say(const char* name) { snprintf(said, sizeof(said), "%s", name); }
+static void note(int kind, int x, int y, int w, int h, const char* text, int state) {
+    bool named = said[0] && kind == APPUI_A11Y_BUTTON; if (appui_a11y_note) appui_a11y_note(kind, x, y, w, h, named ? said : text, state); if (named) said[0] = 0;
+}
 static int draw_text(int x, int cy, const char* s, int n, int px, int bold, uint32_t color) {
     if (!s || n <= 0 || !s[0] || !canvas_get()) return x;
     if (!aurora_text_ready()) { int font = bitmap_font(px, bold); return ui_text_n(x, cy - ui_font_height(font) / 2, s, n, font, color); }

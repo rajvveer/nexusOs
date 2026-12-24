@@ -44,7 +44,7 @@
 #define STREAM_BYTES (2U << 20)                /* write/read staging */
 #define FINGERPRINT_BYTES (8U << 20)
 #define AREA_EXTENTS 512U
-#define HIB_VERSION 2U                         /* 2: area kinds, swap areas */
+#define HIB_VERSION 3U                         /* 2: area kinds, swap areas; 3: the image kernel's KASLR slide */
 #define HIB_VALID 0x56414C49U
 #define EXCLUDED_MAX 8U
 #define LZ_HASH_BITS 12U
@@ -54,7 +54,8 @@ static const uint8_t HIB_GUID[16] = {0xB7, 0xA0, 0xB1, 0xC0, 0x48, 0xA5, 0x4E, 0
 extern uint8_t __text_start[], __rodata_end[], __bss_end[];
 extern uint64_t boot_pml4[];
 extern void pm_wake_long(void);
-extern void hibernate_restore_jump(uint64_t list, uint64_t temp_cr3, uint64_t image_cr3, uint64_t entry) __attribute__((noreturn));
+extern void hibernate_restore_jump(uint64_t list, uint64_t temp_cr3, uint64_t image_cr3, uint64_t entry, uint64_t tail) __attribute__((noreturn));
+extern char hibernate_restore_tail[];   /* pm_asm.asm: the CR3 switch, run through the direct map (KASLR: see there) */
 void pm_quiesce_all(void);
 void pm_stop_other_cpus(void);
 
@@ -69,6 +70,7 @@ struct hib_header {
     uint32_t bitmap_crc, cpus;
     uint32_t kind, table_bytes, table_crc;     /* area kind (AREA_*); swap areas: the extent table after the header */
     uint64_t swap_header;                      /* swap areas: sector of the swap header page (its tail points here) */
+    uint64_t kaslr_slide;                      /* the image kernel's KASLR slide: the resuming kernel may run at another */
     uint32_t crc;                              /* CRC32 of this structure with crc = 0 */
 };
 struct hib_block { uint32_t magic, sequence; uint16_t pages, zero_mask; uint32_t bytes, crc, reserved; };
@@ -466,7 +468,12 @@ bool hibernate_available(void) {   /* /sys/power/state lists "disk"; rechecked a
 }
 
 /* ---- identities ---- */
-static void kernel_identity(uint8_t out[32]) { struct sha s; sha_init(&s); sha_update(&s, __text_start, (uint64_t)(__rodata_end - __text_start)); sha_final(&s, out); }
+/* The build's SHA-256 of the unrelocated text + rodata (zimage.py, kaslr.c): the same for every KASLR slide; a kernel
+ * without it (a flat image) hashes its own text + rodata, which only matches at the same slide. */
+static void kernel_identity(uint8_t out[32]) {
+    if (kaslr_build_identity(out)) return;
+    struct sha s; sha_init(&s); sha_update(&s, __text_start, (uint64_t)(__rodata_end - __text_start)); sha_final(&s, out);
+}
 static void cpuid(uint32_t leaf, uint32_t r[4]) { __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0)); }
 static void machine_identity(uint8_t out[32]) {
     struct sha s; sha_init(&s); uint32_t r[4], max; unsigned ranges = boot_info.memory_count < NEXUS_BOOT_MEMORY_MAX ? boot_info.memory_count : NEXUS_BOOT_MEMORY_MAX;
@@ -507,6 +514,7 @@ struct region { uint64_t address, bytes; };
 static struct {
     uint8_t* bitmap; uint64_t bitmap_bytes, pfn_limit;
     uint8_t* stream; uint8_t* block; uint32_t* table; struct hib_header* header;
+    uint32_t stream_bytes;   /* stab3: STREAM_BYTES, or less after the writer_alloc retry */
     struct region excluded[EXCLUDED_MAX]; unsigned excluded_count;
     uint8_t disk[32]; bool header_valid;
 } w;
@@ -544,7 +552,7 @@ static const void* mapped(uint64_t va) {
 }
 static const void* page_view(uint64_t physical) {
     const void* view = mapped(DIRECT_MAP_BASE + physical);
-    if (!view && physical < (1ULL << 30)) view = mapped(KERNEL_VMA + physical);
+    if (!view && physical < NEXUS_KERNEL_LIMIT) view = mapped(kaslr_image_va(physical));
     return view;
 }
 /* The page set: usable RAM below 16 MiB, the kernel image (the UEFI loader reports it as reserved) and the AP/wake
@@ -562,7 +570,7 @@ static uint64_t build_bitmap(void) {
     memset(w.bitmap, 0, w.bitmap_bytes); uint64_t pages = 0;
     for (unsigned i = 0; i < boot_info.memory_count && i < NEXUS_BOOT_MEMORY_MAX; i++)
         pages += mark_low(boot_info.memory[i].base, boot_info.memory[i].base + boot_info.memory[i].size);
-    pages += mark_low((uint64_t)__text_start - KERNEL_VMA, (uint64_t)__bss_end - KERNEL_VMA + PAGE - 1);
+    pages += mark_low(virt_to_phys(__text_start), virt_to_phys(__bss_end) + PAGE - 1);
     pages += mark_low(0x7000, 0x8000);
     uint64_t begin, end; const uint32_t* references;
     for (unsigned z = 0, n = 1; z < n; z++) {
@@ -588,9 +596,31 @@ int hibernate_prepare(void) {
         if (dm_crypt_in_use() && !encrypted_root) { say("[64] PM: hibernation refused: an encrypted volume is open and the hibernation area is not encrypted\n"); return -1; }
     }
     w.pfn_limit = pool_limit(); w.bitmap_bytes = ((w.pfn_limit + 7) / 8 + PAGE - 1) & ~(PAGE - 1);
+    w.stream_bytes = STREAM_BYTES;
     w.header = writer_alloc(HEADER_BYTES); w.bitmap = writer_alloc(w.bitmap_bytes); w.stream = writer_alloc(STREAM_BYTES);
     w.block = writer_alloc(BLOCK_PAGES * PAGE); w.table = writer_alloc((1U << LZ_HASH_BITS) * 4);
-    if (!w.header || !w.bitmap || !w.stream || !w.block || !w.table || w.excluded_count != 5) { hibernate_release(); return -12; }
+    /* stab3: writer_alloc retry - with RAM full (pages pushed to swap: test_x64_suspend hibernate-swap-squeeze) there may
+     * be no free contiguous run for the 2 MiB stream yet: free memory the way the image preparation below does and try
+     * again, then with a smaller stream (halved down to STREAM_MIN_BYTES: a block, its header and the extent table fit;
+     * the image format and the restore side do not depend on the writer's stream size). */
+    if (!w.header || !w.bitmap || !w.stream || !w.block || !w.table || w.excluded_count != 5) {
+#define STREAM_MIN_BYTES (256U << 10)
+        hibernate_release();
+        say("[64] PM: no memory for the hibernation writer buffers: freeing memory first\n");
+        reclaim_hibernate(memory_free_pages() + STREAM_BYTES / PAGE + BLOCK_PAGES + 64);
+        for (uint32_t bytes = STREAM_BYTES; ; bytes /= 2) {
+            w.stream_bytes = bytes;
+            w.header = writer_alloc(HEADER_BYTES); w.bitmap = writer_alloc(w.bitmap_bytes); w.stream = writer_alloc(bytes);
+            w.block = writer_alloc(BLOCK_PAGES * PAGE); w.table = writer_alloc((1U << LZ_HASH_BITS) * 4);
+            if (w.header && w.bitmap && w.stream && w.block && w.table && w.excluded_count == 5) break;
+            hibernate_release();
+            if (bytes / 2 < STREAM_MIN_BYTES) return -12;
+        }
+        say("[64] PM: hibernation writer stream "); say_number(w.stream_bytes >> 10); say(" KiB (after reclaim)\n");
+    }
+    _Static_assert(STREAM_MIN_BYTES >= sizeof(struct hib_block) + BLOCK_PAGES * PAGE + 64 + 4096 && STREAM_MIN_BYTES >= AREA_EXTENTS * sizeof(struct extent),
+                   "hibernation writer stream minimum");
+    /* stab3: end */
     uint64_t pages = build_bitmap(), managed = memory_total_pages(), boot = restore_point_pages ? restore_point_pages : 16384;
     uint64_t room = managed + LOW_LIMIT / PAGE, need = pages + boot + boot / 4 + 8192, target = pm_image_size() / PAGE;
     if (need > room || pages > target) {   /* free memory first (page cache, swap): what /sys/power/image_size asks, and */
@@ -614,7 +644,7 @@ int hibernate_prepare(void) {
         if (area.extents[0].count * 512 < HEADER_BYTES + table) { say("[64] PM: the swap area's free space is too fragmented for the image\n"); hibernate_release(); return -28; }
         if (got < want) { say("[64] PM: swap has room for "); say_number(got); say(" of "); say_number(want); say(" pages; the compressed image must fit\n"); }
     }
-    if (disk_identity(w.stream, STREAM_BYTES, w.disk)) { hibernate_release(); return -5; }
+    if (disk_identity(w.stream, w.stream_bytes, w.disk)) { hibernate_release(); return -5; }
     /* Restoring needs room for the image's pages, the restoring kernel's own and the spare frames it copies through. */
     if (pages + boot + boot / 4 + 8192 > managed + LOW_LIMIT / PAGE) {
         say("[64] PM: hibernation needs "); say_number(pages); say(" pages saved + "); say_number(boot); say(" for the restoring kernel; only ");
@@ -635,13 +665,13 @@ static int stream_flush(uint64_t* offset, uint32_t* used, bool all) {
 }
 /* The written image read back: the bitmap's CRC, then every block's magic, sequence, size and CRC, the page count. */
 static int verify_image(const struct hib_header* h) {
-    if (area_io(h->bitmap_offset, w.stream, w.bitmap_bytes < STREAM_BYTES ? w.bitmap_bytes : STREAM_BYTES, false)) return -5;
-    if (w.bitmap_bytes <= STREAM_BYTES && block_crc32(w.stream, w.bitmap_bytes) != h->bitmap_crc) return -5;
+    if (area_io(h->bitmap_offset, w.stream, w.bitmap_bytes < w.stream_bytes ? w.bitmap_bytes : w.stream_bytes, false)) return -5;
+    if (w.bitmap_bytes <= w.stream_bytes && block_crc32(w.stream, w.bitmap_bytes) != h->bitmap_crc) return -5;
     uint64_t offset = h->data_offset, end = h->data_offset + h->data_bytes, pages = 0, blocks = 0; uint32_t have = 0, at = 0;
     while (pages < h->pages) {
         if (have - at < sizeof(struct hib_block) + BLOCK_PAGES * PAGE && offset < end) {
             acpi_os_memmove(w.stream, w.stream + at, have - at); have -= at; at = 0;
-            uint64_t take = STREAM_BYTES - have; if (take > end - offset) take = end - offset; take &= ~511ULL;
+            uint64_t take = w.stream_bytes - have; if (take > end - offset) take = end - offset; take &= ~511ULL;
             if (take && area_io(offset, w.stream + have, take, false)) return -5;
             offset += take; have += (uint32_t)take;
         }
@@ -662,7 +692,7 @@ int hibernate_write(void) {
     uint64_t start = native_clock_ns();
     struct hib_header* h = w.header; memset(h, 0, HEADER_BYTES);
     memcpy(h->magic, HIB_MAGIC, 8); h->version = HIB_VERSION; h->pfn_limit = w.pfn_limit; h->cpus = cpu_count;
-    kernel_identity(h->kernel); machine_identity(h->machine); memcpy(h->disk, w.disk, 32);
+    kernel_identity(h->kernel); machine_identity(h->machine); memcpy(h->disk, w.disk, 32); h->kaslr_slide = kaslr_info.slide;
     h->facs = acpi_facs_hardware_signature(); h->created = native_realtime_ns() / 1000000000ULL; h->restore_pages = restore_point_pages;
     h->pages = build_bitmap();
     h->kind = area.kind; h->swap_header = area.kind == AREA_SWAP ? area.swap_header : 0;
@@ -688,7 +718,7 @@ int hibernate_write(void) {
             count++;
         }
         if (!count) return -5;
-        if (used + sizeof(struct hib_block) + BLOCK_PAGES * PAGE + 64 > STREAM_BYTES && (error = stream_flush(&offset, &used, false))) return error;
+        if (used + sizeof(struct hib_block) + BLOCK_PAGES * PAGE + 64 > w.stream_bytes && (error = stream_flush(&offset, &used, false))) return error;
         struct hib_block* b = (struct hib_block*)(w.stream + used);
         uint8_t* payload = (uint8_t*)(b + 1); uint32_t raw_bytes = stored * (uint32_t)PAGE, bytes = 0;
         if (raw_bytes) bytes = lz_compress(w.block, raw_bytes, payload, raw_bytes - 1, w.table);
@@ -793,20 +823,22 @@ static bool load(const struct hib_header* h) {
     }
     return done == h->pages && sequence == h->blocks;
 }
-/* Temporary tables for the final copy: the kernel image at KERNEL_VMA and the direct map, 2 MiB pages. */
+/* Temporary tables for the final copy: the kernel image at this kernel's KERNEL_VMA + KASLR slide and the direct map,
+ * 2 MiB pages; the direct map of the image's 8 MiB stays executable (hibernate_restore_tail runs there). */
 static uint64_t temporary_tables(void) {
     uint64_t pml4 = frame_alloc(), top = r.pfn_limit * PAGE; if (top < (4ULL << 30)) top = 4ULL << 30;
     uint64_t pdpt_k = frame_alloc(), pd_k = frame_alloc();
     if (!pml4 || !pdpt_k || !pd_k) return 0;
     uint64_t* root = phys_to_virt(pml4);
     root[511] = pdpt_k | 3; ((uint64_t*)phys_to_virt(pdpt_k))[510] = pd_k | 3;
-    for (unsigned i = 0; i < 512; i++) ((uint64_t*)phys_to_virt(pd_k))[i] = (uint64_t)i << 21 | 0x83;
+    for (unsigned i = 0, first = (unsigned)(kaslr_info.slide >> 21); i < 512; i++)
+        ((uint64_t*)phys_to_virt(pd_k))[i] = i >= first ? (uint64_t)(i - first) << 21 | 0x83 : 0;
     for (uint64_t p = 0; p < top; p += 1ULL << 21) {
         uint64_t va = DIRECT_MAP_BASE + p; unsigned i4 = (unsigned)(va >> 39) & 511, i3 = (unsigned)(va >> 30) & 511, i2 = (unsigned)(va >> 21) & 511;
         if (!(root[i4] & 1)) { uint64_t t = frame_alloc(); if (!t) return 0; root[i4] = t | 3; }
         uint64_t* pdpt = phys_to_virt(root[i4] & 0x000FFFFFFFFFF000ULL);
         if (!(pdpt[i3] & 1)) { uint64_t t = frame_alloc(); if (!t) return 0; pdpt[i3] = t | 3; }
-        ((uint64_t*)phys_to_virt(pdpt[i3] & 0x000FFFFFFFFFF000ULL))[i2] = p | 0x83 | 1ULL << 63;
+        ((uint64_t*)phys_to_virt(pdpt[i3] & 0x000FFFFFFFFFF000ULL))[i2] = p | 0x83 | (p < NEXUS_KERNEL_LIMIT ? 0 : 1ULL << 63);
     }
     return pml4;
 }
@@ -829,6 +861,9 @@ void hibernate_resume(void) {
     if (area.kind == AREA_SWAP) { say(" (swap, "); say_number(area.count); say(" extent(s))"); }
     say("\n");
     if (boot_option("noresume")) { discard(h, "noresume"); arena_free((uint64_t)h, HEADER_BYTES); return; }
+    /* Lockdown (Secure Boot): an image is CRC-checked, not authenticated - restoring one would run unverified kernel code,
+     * as Linux refuses resume under lockdown. The image is left alone (a boot without lockdown can still resume it). */
+    if (kernel_lockdown_denied("hibernation resume", false)) { say("[64] PM: hibernation image not restored: kernel lockdown\n"); arena_free((uint64_t)h, HEADER_BYTES); return; }
     if (h->state != HIB_VALID) { say("[64] PM: no valid hibernation image\n"); arena_free((uint64_t)h, HEADER_BYTES); return; }
     uint8_t value[32]; uint32_t crc = h->crc; h->crc = 0; const char* why = NULL;
     if (block_crc32(h, sizeof(*h)) != crc || h->version != HIB_VERSION) why = "header checksum or version";
@@ -839,13 +874,16 @@ void hibernate_resume(void) {
     else if (h->pfn_limit != pool_limit() || !h->pages || h->bitmap_offset != HEADER_BYTES + h->table_bytes || h->data_offset != h->bitmap_offset + h->bitmap_bytes ||
              h->bitmap_bytes != ((h->pfn_limit + 7) / 8 + PAGE - 1) / PAGE * PAGE || h->data_offset / 512 > area.sectors ||
              h->data_bytes / 512 > area.sectors - h->data_offset / 512) why = "inconsistent layout";   /* no wrap-around */
+    else if ((h->kaslr_slide & (NEXUS_KASLR_ALIGN - 1)) || h->kaslr_slide > NEXUS_KASLR_RANGE - NEXUS_KERNEL_LIMIT) why = "invalid KASLR slide";
     if (!why) {
         uint8_t* buffer = (uint8_t*)arena_alloc(1U << 20);
         if (!buffer) why = "no memory";
         else { if (disk_identity(buffer, 1U << 20, value) || memcmp(value, h->disk, 32)) why = "the disk changed after it was written"; arena_free((uint64_t)buffer, 1U << 20); }
     }
     if (why) { discard(h, why); arena_free((uint64_t)h, HEADER_BYTES); return; }
-    uint64_t start = native_clock_ns();
+    uint64_t start = native_clock_ns(), image_slide = h->kaslr_slide;
+    if (image_slide != kaslr_info.slide) { say("[64] PM: the image kernel ran at KASLR slide "); say_number(image_slide >> 20); say(" MiB, this one at ");
+                                           say_number(kaslr_info.slide >> 20); say(" MiB: resuming into the image's layout\n"); }
     r.pfn_limit = h->pfn_limit; r.bitmap_bytes = h->bitmap_bytes;
     r.bitmap = (uint8_t*)arena_alloc(r.bitmap_bytes); r.claimed = (uint8_t*)arena_alloc(r.bitmap_bytes);
     if (!r.bitmap || !r.claimed || area_io(h->bitmap_offset, r.bitmap, r.bitmap_bytes, false) || block_crc32(r.bitmap, r.bitmap_bytes) != h->bitmap_crc) {
@@ -871,5 +909,7 @@ void hibernate_resume(void) {
     pm_stop_other_cpus();
     serial_drain();
     __asm__ volatile("cli" ::: "memory");
-    hibernate_restore_jump(r.first ? virt_to_phys(r.first) : 0, tables, virt_to_phys(boot_pml4), (uint64_t)pm_wake_long);
+    /* the image kernel's pm_wake_long: its KASLR slide may differ from this kernel's (identical layout otherwise) */
+    hibernate_restore_jump(r.first ? virt_to_phys(r.first) : 0, tables, virt_to_phys(boot_pml4), (uint64_t)pm_wake_long - kaslr_info.slide + image_slide,
+                           DIRECT_MAP_BASE + virt_to_phys(hibernate_restore_tail));
 }

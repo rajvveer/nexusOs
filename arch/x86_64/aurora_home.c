@@ -35,7 +35,7 @@ static void sample(void) {
     uint64_t now = app_ms(); if (!looked || now - looked > 15000) { looked = now; recents = 0; int budget = 3000; static const char* const from[] = {"Documents", "Downloads", "Pictures", "Desktop", "Music", "Videos"}; for (unsigned i = 0; i < 6; i++) { char path[PATH_MAX]; snprintf(path, sizeof(path), "%s/%s", file_home(), from[i]); look(path, 2, &budget); } } next = now + 3000;
 }
 static void launch(int i) { uint64_t now = app_ms(); if (now < unlock || i < 0 || i > 7) return; unlock = now + 450; focus = i; if (!app_start_aurora(APPS[i], NULL)) ui_toastf("%s: %s", builtin_app(APPS[i])->label, strerror(errno)); }
-static void open_file(const char* path) { const char* leaf = strrchr(path, '/') + 1; enum file_kind k = file_kind(leaf, 0100644); bool ok = k == KIND_IMAGE ? app_start_aurora("photos", path) : k == KIND_TEXT || k == KIND_CODE ? app_start_aurora("notes", path) : k == KIND_PDF || k == KIND_WEB || k == KIND_AUDIO || k == KIND_VIDEO ? app_start_browser(path) : app_start_aurora("files", path); if (!ok) app_start_aurora("files", path); }
+static void open_file(const char* path) { const char* leaf = strrchr(path, '/') + 1; enum file_kind k = file_kind(leaf, 0100644); bool ok = app_open_chosen(path) ? true : k == KIND_IMAGE ? app_start_aurora("photos", path) : k == KIND_TEXT || k == KIND_CODE ? app_start_aurora("notes", path) : k == KIND_PDF || k == KIND_WEB || k == KIND_AUDIO || k == KIND_VIDEO ? app_open_document(path) : app_start_aurora("files", path); if (!ok) app_start_aurora("files", path); }
 
 /* Four ridge lines in normalized coordinates, rendered a column at a time. */
 static void landscape(int x, int y, int w, int h) {

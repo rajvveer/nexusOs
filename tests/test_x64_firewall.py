@@ -95,7 +95,7 @@ def main():
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     fatput = importlib.util.module_from_spec(importlib.util.spec_from_file_location('fp', ROOT / 'userland/fatput.py'))
     importlib.util.spec_from_file_location('fp', ROOT / 'userland/fatput.py').loader.exec_module(fatput)
-    fatput.main(['fatput', str(disk), 'put', str(agent), 'sbin/init'])
+    fatput.main(['fatput', str(disk), 'put', str(agent), 'sbin/init', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     assert nettools.install([str(disk), '--cache', str(PKG_CACHE), '--report', str(WORK / 'install.json')]) == 0
     serial = WORK / 'serial.log'; serial.unlink(missing_ok=True)
     net = nw.Network()

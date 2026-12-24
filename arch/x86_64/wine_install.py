@@ -226,10 +226,11 @@ def release_time(value):
     return email.utils.mktime_tz(parsed)
 
 
-def snapshot_url(suite, date, filename):
+def snapshot_url(suite, date, filename, hours=12):
     """Fallback while snapshot.debian.org has not imported a file yet: half a day after the InRelease Date, so the URL
-    names a snapshot run after the dinstall that published it (superseded files stay in the pool longer than that)."""
-    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(release_time(date) + 12 * 3600))
+    names a snapshot run after the dinstall that published it (superseded files stay in the pool longer than that; an
+    index is replaced by the next dinstall after a few hours: debian_base.py asks for it with a smaller distance)."""
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(release_time(date) + hours * 3600))
     archive = 'debian-security' if suite == 'trixie-security' else 'debian'
     return SNAPSHOT + 'archive/%s/%s/%s' % (archive, stamp, filename)
 
@@ -254,10 +255,10 @@ def fetch_package(entry, cache):
     snapshot run that first had the file (looked up by package and version; sid moves on quickly)."""
     parts = PurePosixPath(entry['filename']).parts
     if len(parts) != 2 or parts[0] != 'debs' or not DEB_NAME.fullmatch(parts[1]): raise InstallError('bad file name in the lock: %r' % entry['filename'])
-    debs = (cache / 'debs').resolve(); path = debs / parts[1]
+    # The folder has to exist before resolve(): on Windows a path that another thread creates meanwhile keeps its \\?\ prefix.
+    debs = cache / 'debs'; debs.mkdir(parents=True, exist_ok=True); debs = debs.resolve(); path = debs / parts[1]
     if path.resolve().parent != debs: raise InstallError('cache path escapes %s: %r' % (debs, entry['filename']))
     if path.exists() and path.stat().st_size == entry['bytes'] and ai.sha256_file(path) == entry['sha256']: return path
-    debs.mkdir(parents=True, exist_ok=True)
     def urls():
         yield entry['url']; yield entry.get('snapshot')
         yield snapshot_lookup(entry['name'], entry['version'], parts[1], entry['bytes'])

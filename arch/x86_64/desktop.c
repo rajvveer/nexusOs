@@ -49,6 +49,14 @@
 #include "aurora_media.h"
 #include "aurora_sound.h"
 #include "aurora_xwm.h"
+#include "aurora_screencopy.h"
+#include "aurora_mediasession.h"
+#include "aurora_primary.h"
+#include "aurora_appvolume.h"
+#include "aurora_apps.h"
+#include "aurora_screenshot.h"
+#include "aurora_datetime.h"
+#include "aurora_autostart.h"
 #include "viewporter-server-protocol.h"
 #include "../../kernel/macui.h"
 #include "../../kernel/dock.h"
@@ -200,6 +208,22 @@ static void frame_painted(uint64_t now) {
 }
 static bool stats_enabled;
 static struct { unsigned paints, cursor_only, commits; uint64_t paint_ns, paint_max_ns, present_bytes, copy_ns, copy_bytes, drawn_pixels, last_report, stage_ns[3], commit_wait_ns, client_ns, first_commit, frame_sent; unsigned waits, turns; } stats;
+/* --stats (perf3): pointer input to present latency - the evdev event's kernel time (CLOCK_MONOTONIC, EVIOCSCLOCKID)
+ * to the end of the present that shows the new pointer position; 0.25 ms buckets up to 64 ms, then one overflow. */
+static uint64_t motion_event_ns, motion_read_max_ns; static uint32_t motion_hist[257]; static uint64_t motion_max_ns;   /* read: event time to read() */
+static uint64_t nanoseconds(void);
+static void motion_presented(void) {
+    if (!motion_event_ns) return;
+    uint64_t now = nanoseconds(), d = now > motion_event_ns ? now - motion_event_ns : 0; unsigned b = (unsigned)(d / 250000ULL);
+    motion_hist[b < 256 ? b : 256]++; if (d > motion_max_ns) motion_max_ns = d; motion_event_ns = 0;
+}
+static void motion_report(char* out, size_t size) {   /* "n p50 p99 max" in microseconds */
+    unsigned n = 0, p50 = 0, p99 = 0, seen = 0; for (unsigned b = 0; b < 257; b++) n += motion_hist[b];
+    for (unsigned b = 0; b < 257 && n; b++) { seen += motion_hist[b]; if (!p50 && seen * 2 >= n) p50 = (b + 1) * 250; if (!p99 && seen * 100 >= n * 99) p99 = (b + 1) * 250; }
+    snprintf(out, size, "input_present n=%u p50_us=%u p99_us=%u max_us=%llu read_max_us=%llu", n, p50, p99, (unsigned long long)(motion_max_ns / 1000),
+             (unsigned long long)(motion_read_max_ns / 1000));
+    memset(motion_hist, 0, sizeof(motion_hist)); motion_max_ns = motion_read_max_ns = 0;
+}
 static uint8_t pressed[(KEY_MAX + 8) / 8];
 static bool aurora_mode, shutting_down, desktop_focus;
 static struct surface* moving;
@@ -218,6 +242,7 @@ static void shell_motion(void);
 static void shell_click(int x,int y);
 static bool shell_key(unsigned key,int value);
 static void shell_reaped(pid_t pid);
+bool aurora_crash_reaped(int pid,int status);   /* aurora_crash.c */
 static void shell_draw(unsigned mask);
 static bool shell_element(int element,struct popup_box* bounds);
 static char** load_arguments(const char* path,const char* program,int* count);
@@ -752,6 +777,7 @@ static void apply_cached(struct surface* surface) {
         omap_build(surface); rects_clear(&surface->content_damage); rects_push(&surface->content_damage, damage_limit, damage_limit);
     }
     cache->opaque_changed = false;
+    if (aurora_mode && surface->content_damage.n) aurora_screencopy_content((struct aurora_window*)root_surface(surface));   /* window capture (aurora_screencopy.h) */
     if(cache->geometry_changed){surface->geometry_x=cache->geometry.x;surface->geometry_y=cache->geometry.y;
         surface->geometry_w=cache->geometry.w;surface->geometry_h=cache->geometry.h;surface->geometry_clamp=true;
         surface->geometry_set=(struct popup_box){surface->geometry_x,surface->geometry_y,surface->geometry_w,surface->geometry_h};surface->geometry_new=true;}
@@ -1086,7 +1112,7 @@ static void role_reset(struct surface* s){
     s->requested_w=s->requested_h=s->min_w=s->min_h=s->max_w=s->max_h=0;s->title[0]=s->app_id[0]=0;
     s->kind=ROLE_NONE;
 }
-static void role_destroy(struct wl_resource* r) { struct surface* s=wl_resource_get_user_data(r),*o;cancel_move(s);list_reset(&s->window_link);s->role=NULL;refresh_scene();
+static void role_destroy(struct wl_resource* r) { struct surface* s=wl_resource_get_user_data(r),*o;if(aurora_mode)aurora_screencopy_window_gone((struct aurora_window*)s);cancel_move(s);list_reset(&s->window_link);s->role=NULL;refresh_scene();
     wl_list_for_each(o,&surfaces,link)if(o->transient_for==s)o->transient_for=s->transient_for;s->transient_for=NULL; /* its children follow its parent */
     role_reset(s);surface_release(s); }
 static void top_parent(struct wl_client* c,struct wl_resource* r,struct wl_resource* parent) {
@@ -1632,6 +1658,8 @@ static int input_event(int fd,uint32_t mask,void* data) {
             aurora_lock_activity();
             if(touch.pending)touch_dispatch((uint32_t)((uint64_t)event->time.tv_sec*1000+event->time.tv_usec/1000));
             if(!pointer_motion())pointer_update();
+            if(stats_enabled){uint64_t at=(uint64_t)event->time.tv_sec*1000000000ULL+(uint64_t)event->time.tv_usec*1000ULL,now=nanoseconds();
+                if(now>at&&now-at>motion_read_max_ns)motion_read_max_ns=now-at;if(cursor_dirty&&!motion_event_ns)motion_event_ns=at;}
         }
         else if(event->type==EV_KEY){if(touch.previous||touch.pending)touch.blocked=true;pointer_motion();pointer_button(event->code,event->value!=0);}
         else if(event->type==EV_ABS&&event->code>=NX_MT_SLOT)gesture_axis(&touch,event->code,event->value);
@@ -1989,9 +2017,11 @@ static void present(bool scene) {
         if (shape == 2 && shown) { for (int32_t y = 0; y < clip.h; y++) memcpy(canvas + (size_t)(clip.y + y) * stride + clip.x, cursor_save + (size_t)y * clip.w, (size_t)clip.w * 4); }
         else if (shape == 1 && shown) aurora_cursor_restore_scaled(lx, ly, aurora_mode, saved);
         output_cursor[slot] = shown ? clip : (struct popup_box){0, 0, 0, 0};
+        if (aurora_mode) aurora_screencopy_presented(o, (const int32_t (*)[4])rects, n, scene);   /* screen capture (aurora_screencopy.h) */
     }
     cursor_x = pointer_x; cursor_y = pointer_y; cursor_shown = true; cursor_dirty = false;
     if (scene) screen_damage_count = 0;
+    if (stats_enabled) motion_presented();
 }
 static void present_cursor(void) { present(false); stats.cursor_only++; }
 /* One output's share of a paint pass: the damage inside it, drawn into its canvas in output pixels (scale k). */
@@ -2125,7 +2155,7 @@ static void selection_offer(struct data_device* device) {
     for(struct mime_type* type=selection->types;type;type=type->next)wl_data_offer_send_offer(offer,type->name);
     wl_data_device_send_selection(device->resource,offer);
 }
-static void selection_focus(void) { struct data_device* device;wl_list_for_each(device,&data_devices,link)selection_offer(device);
+static void selection_focus(void) { struct data_device* device;wl_list_for_each(device,&data_devices,link)selection_offer(device);if(aurora_mode)aurora_primary_focus();
     if(aurora_mode)aurora_xwm_selection_changed(selection,selection&&selection->x11); }   /* the X CLIPBOARD follows */
 static void dnd_source_gone(struct source* source);
 static void source_destroy(struct wl_resource* resource) {
@@ -2359,7 +2389,9 @@ static const ui_app_t aurora_apps[]={
     {"Activity Monitor",49,ICON_MONITOR,"Activity Monitor"},
     {"Photos",60,ICON_PHOTOS,"Photos"},
     {"Nexus Home",61,ICON_NEXUS_HOME,"Nexus Home"},
-    {"System Settings",UI_ACT_SETTINGS,ICON_SETTINGS,"System Settings"}
+    {"System Settings",UI_ACT_SETTINGS,ICON_SETTINGS,"System Settings"},
+    {"Screenshot",AURORA_ACTION_SCREENSHOT,ICON_SCREENSHOT,"Screenshot"},{"Media Player",AURORA_ACTION_PLAYER,ICON_PLAYER,NULL},   /* appended: Launchpad positions stay */
+    {"Preview",AURORA_ACTION_PREVIEW,ICON_PREVIEW,NULL},{"Disk Utility",AURORA_ACTION_DISKUTIL,ICON_DISKUTIL,"Disk Utility"}
 };
 /* aurora-app's windows that are no program of their own in the Launchpad */
 static int small_window_icon(const char* app_id){
@@ -2381,7 +2413,9 @@ static struct {int action;const char* name;const char* app_id;pid_t pid;} app_co
     {60,"photos","nexus.photos",0},{61,"home","nexus.home",0},
     {UI_ACT_SETTINGS,"settings","nexus.settings",0},
     {UI_ACT_NOTIFS,"notifications","nexus.notifications",0},   /* the Notification Centre (menu-bar bell) */
-    {AURORA_ACTION_CLIPBOARD,"clipboard","nexus.clipboard",0}   /* Super+V: the clipboard history (aurora_clipboard.h) */
+    {AURORA_ACTION_CLIPBOARD,"clipboard","nexus.clipboard",0},   /* Super+V: the clipboard history (aurora_clipboard.h) */
+    {AURORA_ACTION_SCREENSHOT,"screenshot","nexus.screenshot",0},   /* aurora_screenshot.h */
+    {AURORA_ACTION_PREVIEW,"preview","nexus.preview",0},{AURORA_ACTION_PLAYER,"player","nexus.player",0},{AURORA_ACTION_DISKUTIL,"diskutil","nexus.diskutil",0}   /* aurora_apps.h */
 };
 /* Installed desktop applications start from a launch file: KEY=VALUE lines, then the program and its arguments. */
 static const struct {int action;const char* path;} app_configs[]={{32,"/nexus/chrome-desktop.args"},
@@ -2513,7 +2547,7 @@ static uint32_t shutdown_quiet;static int shutdown_stage;
 static int shutdown_forced;static uint32_t shutdown_began;
 /* With a name: whether a process whose command starts with it runs. Without: signal what Shut Down ends. */
 static bool processes(const char* name,int number){
-    if(!name&&getpid()==1){kill(-1,number);return true;}
+    if(!name&&getpid()==1){aurora_netstatus_shutdown();kill(-1,number);return true;}   /* root services: lifeline */
     DIR* proc=opendir("/proc");struct dirent* e;bool found=false;if(!proc)return false;
     while(!found&&(e=readdir(proc))){char* end;long pid=strtol(e->d_name,&end,10),parent=0;char file[64],text[512];if(*end||pid<=1||pid==(long)getpid())continue;
         snprintf(file,sizeof(file),"/proc/%ld/stat",pid);FILE* f=fopen(file,"re");if(!f)continue;
@@ -2604,7 +2638,7 @@ static void shutdown_step(uint32_t now){
     if(!text&&processes("nexus-install",0))text="Waiting for an application installation to finish. Choose Shut Down again to cancel.";
     if(text){shutdown_quiet=now;shutdown_stage=0;}
     else{uint32_t quiet=now-shutdown_quiet;
-        if(!shutdown_stage&&quiet>=3000){shutdown_stage=1;printf("[64] AURORA SHUTDOWN ENDING PROGRAMS\n");fflush(stdout);aurora_services_stop();
+        if(!shutdown_stage&&quiet>=3000){shutdown_stage=1;printf("[64] AURORA SHUTDOWN ENDING PROGRAMS\n");fflush(stdout);aurora_services_stop();aurora_mediasession_stop();
             if(!access("/usr/bin/wine",X_OK)&&processes("wineserver",0)){char* end[]={"wine","wineboot","--end-session","--shutdown","--force",NULL};shutdown_run("/usr/bin/wine",end);}}
         else if(shutdown_stage==1&&quiet>=8000){shutdown_stage=2;
             static const char* const servers[]={"/usr/bin/wineserver","/usr/lib/x86_64-linux-gnu/wine/wineserver","/usr/lib/wine/wineserver64","/usr/lib/wine/wineserver","/opt/wine-stable/bin/wineserver"};
@@ -2635,6 +2669,7 @@ static void shell_action(int action){
     if(action==UI_ACT_LOCK){aurora_lock_now("menu");return;}
     if(action==UI_ACT_LOGOUT){aurora_session_logout();return;}if(action==UI_ACT_SWITCHUSER){aurora_lock_switch_user();return;}   /* aurora_session.h */
     if(action==UI_ACT_INPUT_NEXT){aurora_keyboard_next();return;}
+    if(action==UI_ACT_CAPTURE_STOP){aurora_screencopy_stop_all();shell_message("Screen sharing stopped.");return;}   /* the menu-bar indicator (aurora_screencopy.h) */
     if(action==UI_ACT_SHUTDOWN){
         shutting_down=!shutting_down;shutdown_quiet=shutdown_began=milliseconds();shutdown_stage=shutdown_forced=0;aurora_power_restart(false);aurora_ime_restarts(!shutting_down);   /* no input-method restarts while ending programs */
         if(shutting_down){aurora_session_shutdown();android_session_stop();struct surface* s;wl_list_for_each(s,&windows,window_link)if(s->role)toplevel_close(s);
@@ -2748,6 +2783,11 @@ static bool shell_key(unsigned key,int value){
     if(value)super_alone=false;
     if(value&&super&&key==KEY_SPACE){shell_keys[key/8]|=mask;aurora_keyboard_next();return true;}   /* Super+Space: next input source */
     if(value&&super&&key==KEY_V&&!aurora_lock_active()){shell_keys[key/8]|=mask;shell_action(AURORA_ACTION_CLIPBOARD);return true;}   /* Super+V: clipboard history */
+    if(value&&!aurora_lock_active()&&(key==KEY_SYSRQ||(super&&shift&&key==KEY_5))){   /* Print (Shift: a portion, Ctrl: to the clipboard), Shift+Super+5: the panel; Shift+Super+1..4 stay aurora_wm's (window to workspace): aurora_screenshot.h */
+        shell_keys[key/8]|=mask;if(key==KEY_5){shell_action(AURORA_ACTION_SCREENSHOT);return true;}
+        char* argv[]={"/bin/aurora-app","screenshot",shift?"--region":"--screen",control?"--clipboard":NULL,NULL};
+        pid_t pid=aurora_session_foreign()?aurora_session_run(argv,"screenshot"):fork();if(!pid){execv(argv[0],argv);_exit(127);}
+        printf("[64] AURORA SCREENSHOT KEY %s%s pid=%ld\n",argv[2],control?" clipboard":"",(long)pid);fflush(stdout);return true;}
     if(value&&super&&(key==KEY_EQUAL||key==KEY_MINUS)){shell_keys[key/8]|=mask;aurora_a11y_zoom(key==KEY_EQUAL?1:-1);return true;}   /* magnifier */
     if(!value&&(shell_keys[key/8]&mask)){shell_keys[key/8]&=~mask;return true;}
     {int action=0;if(aurora_reader_key(key,value,mods,&action)){if(value)shell_keys[key/8]|=mask;if(action)shell_action(action);refresh_scene();shell_dirty=SHELL_ALL;dirty=true;return true;}}   /* aurora_reader.h */
@@ -3033,6 +3073,8 @@ void aurora_host_session_switched(void){
     wl_list_for_each_safe(s,t,parked,window_link)if(s->resource&&aurora_session_client_visible(wl_resource_get_client(s->resource))){wl_list_remove(&s->window_link);wl_list_insert(windows.prev,&s->window_link);s->parked=false;}
     wl_list_for_each(s,&x11_overrides,window_link)s->parked=!s->resource||!aurora_session_client_visible(wl_resource_get_client(s->resource));   /* X menus */
     if(selection){if(selection->resource)wl_data_source_send_cancelled(selection->resource);source_release(selection);selection=NULL;}
+    aurora_primary_clear();   /* the primary selection too */
+    aurora_appvolume_session_changed();   /* that user's per-application volumes */
     for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)app_commands[i].pid=0;   /* "starting" belongs to the session left */
     moving=NULL;focus_before_lock=NULL;focus_surface(NULL);refresh_scene();pointer_update();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
 }
@@ -3111,6 +3153,16 @@ static bool thumbnail_sampled(struct surface* root,uint32_t* pixels,int tw,int t
     return true;
 }
 
+/* Screen capture (aurora_screencopy.h): the pointer as present() shows it, drawn into a capture of output o. */
+void aurora_host_pointer(int* x,int* y){*x=pointer_x;*y=pointer_y;}
+void aurora_host_cursor_paint(struct aurora_output* o,uint32_t* pixels,int w,int h,int pitch){
+    struct popup_box box={0},clip;struct surface* image;int shape=cursor_current(&box,&image);
+    if(!shape||!o||!pixels||w!=o->mode_w||h!=o->mode_h||pitch<w||!output_rect(o,box,&clip))return;
+    uint32_t* saved_canvas=canvas;unsigned saved_stride=stride;canvas=pixels;stride=(unsigned)pitch;
+    if(shape==2){struct item it=item_on(o,(struct item){image,box.x,box.y,box.w,box.h,clip,image->view,1,120},image->width,image->height);it.box=clip;draw_item(&it,clip);}
+    else if(pitch==w){static uint32_t scratch[AURORA_CURSOR_SAVE];aurora_canvas_scaled(pixels,w,h,o->scale120);aurora_cursor_draw_scaled(pointer_x-o->x,pointer_y-o->y,aurora_mode,scratch);shell_canvas();}
+    canvas=saved_canvas;stride=saved_stride;
+}
 /* Dock extras (dock_set_extra): running apps without a dock icon, then minimized windows. */
 enum { EXTRA_APP, EXTRA_UNKNOWN, EXTRA_WINDOW };
 struct dock_extra { int kind, app; struct surface* s; };
@@ -3351,6 +3403,7 @@ static void stats_report(void){
         (unsigned long long)(stats.waits?stats.commit_wait_ns/stats.waits/1000:0),(unsigned long long)(stats.turns?stats.client_ns/stats.turns/1000:0),
         stats.paints,(unsigned long long)(stats.paints?stats.paint_ns/stats.paints/1000:0),(unsigned long long)(stats.paint_max_ns/1000),
         stats.drawn_pixels/1e6,stats.present_bytes/1e6,stats.cursor_only,stats.commits,(unsigned long long)(stats.commits?stats.copy_ns/stats.commits/1000:0),stats.copy_bytes/1e6);
+    {char line[96];motion_report(line,sizeof(line));printf("[64] AURORA LATENCY %s\n",line);}
     fflush(stdout);
     uint64_t first=stats.first_commit,sent=stats.frame_sent;memset(&stats,0,sizeof(stats));stats.last_report=now;cpu_mark=cpu;stats.first_commit=first;stats.frame_sent=sent;
 }
@@ -3476,10 +3529,12 @@ static int setup(void) {
     if(aurora_outputs_event_fd()>=0&&!wl_event_loop_add_fd(wl_display_get_event_loop(display),aurora_outputs_event_fd(),WL_EVENT_READABLE,outputs_event,NULL))return -1;
     if(!wl_global_create(display,&wl_data_device_manager_interface,3,NULL,bind_data_manager))return -1;   /* v3: drag-and-drop actions */
     if(!wl_global_create(display,&wl_subcompositor_interface,1,NULL,bind_subcompositor))return -1;
+    if(aurora_mode&&!aurora_primary_init(display))return -1;   /* middle-click paste: zwp_primary_selection_v1 (aurora_primary.h) */
     if(!aurora_protocols_init(display))return -1; /* viewporter, pointer constraints, relative pointer, xdg-output, xdg-decoration */
     if(aurora_mode)aurora_power_init(wl_display_get_event_loop(display)); /* battery, brightness, power keys, sleep notifications */
     if(aurora_mode&&!aurora_ime_init(display))return -1;   /* text-input-v3, input-method-v2, virtual-keyboard-v1 */
     if(aurora_mode)aurora_xwm_init(display);   /* rootless Xwayland: Aurora is the X11 window manager (aurora_xwm.h) */
+    if(aurora_mode&&!aurora_screencopy_init(display))return -1;   /* screen capture: ext-image-copy-capture-v1 (aurora_screencopy.h) */
     if(setenv("XDG_RUNTIME_DIR","/run/user/1000",1)||setenv("WAYLAND_DISPLAY","wayland-0",1)||
        setenv("XDG_SESSION_TYPE","wayland",1)||setenv("XDG_CURRENT_DESKTOP","NexusOS",1)||wl_display_add_socket(display,"wayland-0"))return -1;
     private_runtime_folders();
@@ -3522,6 +3577,7 @@ static void android_session_boot(void){
     if(pid>0){printf("[64] AURORA ANDROID SESSION pid=%d size=%s density=%s\n",(int)pid,size,density);fflush(stdout);android_present=getuid()==1000;}   /* Android: the first account's */
 }
 int main(int argc,char** argv) {
+    aurora_netstatus_privsep(); /* pid 1 started as root: root services (nexus-netd), then the desktop user for good (aurora_netstatus.c) */
     bool chrome_session=argc==2&&!strcmp(argv[1],"--chrome-session");
     if(argc==1||chrome_session){int count=0;char** command=load_arguments(chrome_session?chrome_arguments("/nexus/chrome-desktop.args"):"/nexus/desktop.args",argv[0],&count);
         if(command){argc=count;argv=command;}else if(chrome_session||errno!=ENOENT){perror("desktop arguments");return 1;}}
@@ -3543,7 +3599,9 @@ int main(int argc,char** argv) {
         }
     }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
-    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
+    if(aurora_mode){void aurora_crash_boot_notice(void);aurora_crash_boot_notice();}   /* "NexusOS restarted because of a problem" (aurora_crash.c) */
+    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);aurora_mediasession_start(wl_display_get_event_loop(display));aurora_appvolume_init(wl_display_get_event_loop(display));} /* USB drives: automount + notices */
+    if(aurora_mode){aurora_datetime_init(wl_display_get_event_loop(display));aurora_autostart_run();}   /* Date & Time without a root service, login items (aurora_datetime.h, aurora_autostart.h) */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
     /* Event driven: sleep until input, a client request, a child exit or the next due frame/clock/notice. */
@@ -3564,7 +3622,9 @@ int main(int argc,char** argv) {
                 if(aurora_mode&&aurora_session_reaped(done,result))continue;   /* a session launcher/agent (aurora_session.h) */
                 if(aurora_mode&&aurora_reader_reaped(done))continue;   /* the screen reader (aurora_reader.h) */
                 if(aurora_mode&&aurora_xwm_reaped(done,result))continue;   /* rootless Xwayland (aurora_xwm.h) */
-                if(aurora_mode){shell_reaped(done);printf("[64] AURORA CHILD EXIT pid=%ld status=%d\n",(long)done,result);fflush(stdout);if(!aurora_power_reaped(done,result)&&!wineapps_reaped(done)&&result&&!shutting_down)shell_message("An application exited. The desktop is still running.");}
+                if(aurora_mode&&aurora_mediasession_reaped(done,result))continue;   /* session bus, PipeWire, WirePlumber */
+                if(aurora_mode&&aurora_datetime_reaped(done,result))continue;   /* an SNTP query (aurora_datetime.h) */
+                if(aurora_mode){shell_reaped(done);printf("[64] AURORA CHILD EXIT pid=%ld status=%d\n",(long)done,result);fflush(stdout);if(!aurora_power_reaped(done,result)&&!wineapps_reaped(done)&&result&&!shutting_down&&!aurora_crash_reaped((int)done,result))shell_message("An application exited. The desktop is still running.");}   /* aurora_crash.c: crash notice + report */
                 else if(done==child&&!main_done){status=WIFEXITED(result)?WEXITSTATUS(result):1;main_done=true;}
             }
             /* Adopted installers/apps must finish even if their launching browser has closed. */

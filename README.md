@@ -1247,6 +1247,10 @@ explicitly. Native source builds use `build.bat x64 build` and
 `python -I arch/x86_64/aurora.py build`, followed by verified publication. Stop any
 VM using those artifacts before rebuilding. The Makefile targets below remain i386.
 
+A fresh clone needs only Python (`pip install pillow`), Rust and QEMU: the first build downloads the pinned compiler,
+assembler and Debian libraries and checks their SHA-256. The same steps run on GitHub for every pull request
+(`.github/workflows/build.yml`); `python -I tests/ci.py host` and `boot` repeat its checks on your PC.
+
 ```bash
 # Windows - Build the legacy i386 kernel/boot image
 build.bat

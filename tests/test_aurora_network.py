@@ -95,7 +95,10 @@ def main():
         load_module('aurora_net_pkg_vm', ROOT / 'tests/pkg_vm.py').sparse_copy(BASE_DISK, disk)
     conf = args.work / 'network.conf'; conf.write_text(CONFIG, newline='\n')
     fatput.main(['fatput', str(disk), 'put', str(OUT / 'desktop.elf'), 'sbin/init', 'put', str(OUT / 'aurora_app.elf'), 'bin/aurora-app',
-                 'put', str(conf), 'etc/nexus/network.conf'])
+                 'put', str(conf), 'etc/nexus/network.conf',
+                 # wave 3 (sec3): the root network service + broker that Aurora's root phase starts before it drops to uid 1000
+                 'mkdir', 'usr/libexec', 'put', str(OUT / 'nexus-netd.elf'), 'usr/libexec/nexus-netd',
+                 'put', str(OUT / 'nexus-polkitd.elf'), 'usr/libexec/nexus-polkitd', 'put', str(OUT / 'nexus-auth.elf'), 'usr/libexec/nexus-auth'])
     overlay = args.work / 'overlay.qcow2'; overlay.unlink(missing_ok=True)
     subprocess.run([QEMU_IMG, 'create', '-q', '-f', 'qcow2', '-b', str(disk.resolve()), '-F', 'raw', str(overlay)], check=True)
     serial = args.work / 'serial.log'; serial.unlink(missing_ok=True)
@@ -121,6 +124,11 @@ def main():
     q = None
     try:
         until(lambda: '[64] AURORA READY' in text(), 600, 'Aurora')
+        privsep = next((l for l in text().splitlines() if 'AURORA PRIVSEP' in l), '')
+        assert 'root services started' in privsep and 'desktop runs as uid=1000 gid=1000 CapEff=0000000000000000' in privsep, privsep or 'no privsep line'
+        assert '[64] INIT starts as root' in text(), 'the kernel did not start Aurora as root'
+        until(lambda: '[64] NETD READY' in text(), 120, 'nexus-netd')
+        note('Aurora started as root, started nexus-netd + nexus-polkitd, then runs as uid 1000 without capabilities')
         line = until(lambda: next((l for l in text().splitlines() if 'NETWORK SETTINGS APPLIED' in l), None), 120, 'network settings applied')
         assert 'errors=0' in line and 'dhcp=0' in line and 'firewall=1' in line and '192.168.50.77/24' in line, line
         note('boot: ' + line.split('] ', 1)[1])
@@ -168,7 +176,8 @@ def main():
         log = text()
         assert 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, 'fault in the log'
         assert not net.errors, net.errors
-        note('Aurora shut down cleanly; no kernel or user fault')
+        assert 'NETD STOP' in log and 'POLKIT STOP' in log, 'the root services did not stop at Shut Down (lifeline)'
+        note('Aurora shut down cleanly (root services stopped through the lifeline); no kernel or user fault')
     except BaseException:
         print(text()[-5000:]); raise
     finally:

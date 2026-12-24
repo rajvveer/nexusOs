@@ -9,8 +9,9 @@
  * saved networks exist, so they reconnect at boot.
  * Security: WPA2-PSK ("psk"), WPA3-SAE ("sae_password" via psk, ieee80211w=2), WPA2/WPA3 transition, open networks.
  * CLI (also what tests/test_x64_wifi.py drives): status | scan | saved | connect SSID [PASSPHRASE] | forget SSID.
- * The privileged part (starting wpa_supplicant, the nl80211 configuration it does) runs with the desktop owner's
- * network rights (netlink.c netlink_admin); sec2's privilege broker may take it over. */
+ * The privileged part (wpa_supplicant and the nl80211 configuration it does) is root's: with nexus-netd running (the
+ * desktop) its system supplicant is used through netd (via_netd below); the session-owned supplicant remains for a
+ * root test agent without netd (tests/test_x64_wifi.py). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -43,6 +44,20 @@ static char iface[IFNAMSIZ], state[32], current_ssid[33], current_bssid[18], wif
 static int current_signal; static bool password_focus;
 static unsigned serial;
 
+/* With the root network service (nexus-netd, netcfg.h; linked into aurora-app through aurora_network.c) the system
+ * wpa_supplicant is netd's: status/scan go through its read-only WPA proxy, connect/forget are authorized changes
+ * (org.nexus.network.configure: the Aurora authentication dialog on AUTH-REQUIRED). Weak: the headless test CLI
+ * (tests/wifi/aurora_wifi_cli.c) links without it and keeps the session-owned supplicant below. */
+bool netd_request(const char* request, char* reply, size_t size, bool interactive, const char* app) __attribute__((weak));
+static int netd_mode = -1;
+static bool via_netd(void) {
+    if (netd_mode < 0) { char r[64]; netd_mode = netd_request && netd_request("PING\n", r, sizeof(r), false, NULL) && !strncmp(r, "OK", 2); }
+    return netd_mode == 1;
+}
+static void hex_of(const char* text, char* out, size_t size) {
+    size_t n = 0; for (; *text && n + 3 < size; text++) n += (size_t)snprintf(out + n, size - n, "%02x", (unsigned char)*text);
+    out[n] = 0;
+}
 static bool find_iface(void) {
     struct if_nameindex* list = if_nameindex(); iface[0] = 0;
     for (struct if_nameindex* i = list; list && i->if_index; i++) if (!strncmp(i->if_name, "wl", 2)) { snprintf(iface, sizeof(iface), "%s", i->if_name); break; }
@@ -59,6 +74,10 @@ static bool ctrl_exists(const char* dir) { char p[108]; ctrl_path(p, sizeof(p), 
 /* One request on wpa_supplicant's control socket; false when it does not answer. Unsolicited "<N>" events are skipped. */
 static bool wpa(const char* command, char* reply, size_t size) {
     reply[0] = 0;
+    if (via_netd()) {   /* read-only commands and SCAN through nexus-netd */
+        char request[160]; snprintf(request, sizeof(request), "WPA %s %s\n", iface, command);
+        return netd_request(request, reply, size, false, NULL) && strncmp(reply, "FAIL not-allowed", 16) && strncmp(reply, "FAIL no-supplicant", 18);
+    }
     const char* dir = ctrl_exists(SYSTEM_DIR) ? SYSTEM_DIR : OWN_DIR;
     if (!dir_trusted(dir)) return false;
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0); if (fd < 0) return false;
@@ -88,6 +107,11 @@ static bool conf_has_networks(void) {
 static bool ensure_supplicant(void) {
     if (!iface[0] && !find_iface()) { snprintf(wifi_message, sizeof(wifi_message), "No Wi-Fi adapter"); return false; }
     char r[256]; if (wpa("PING", r, sizeof(r)) && !strncmp(r, "PONG", 4)) return true;
+    if (via_netd()) {   /* nexus-netd runs the system supplicant */
+        char request[64]; snprintf(request, sizeof(request), "WIFI-START %s\n", iface);
+        if (netd_request(request, r, sizeof(r), false, NULL) && !strncmp(r, "OK", 2)) return true;
+        r[strcspn(r, "\n")] = 0; snprintf(wifi_message, sizeof(wifi_message), "Wi-Fi service: %s", r[0] ? r : "no answer"); return false;
+    }
     if (access("/usr/sbin/wpa_supplicant", X_OK)) { snprintf(wifi_message, sizeof(wifi_message), "wpa_supplicant is not installed (wifi_install.py)"); return false; }
     char path[128]; conf_path(path, sizeof(path));
     mkdir("/home", 0755); mkdir("/home/nexus", 0755); mkdir("/home/nexus/.aurora", 0700); mkdir(OWN_DIR, 0700);   /* (exist on a desktop) */
@@ -181,6 +205,16 @@ static bool wifi_connect(const char* ssid, const char* secret, const char* secur
     if (!sl || sl > 32 || !quoted_ok(ssid) || (secret && !quoted_ok(secret))) { snprintf(wifi_message, sizeof(wifi_message), "Invalid network name or password"); return false; }
     bool open = security && !strcmp(security, "Open");
     if (!open && (pl < 8 || pl > 63)) { snprintf(wifi_message, sizeof(wifi_message), "The password must have 8 to 63 characters"); return false; }
+    if (via_netd()) {   /* an authorized change through nexus-netd */
+        char request[400], ssid_hex[80], secret_hex[140] = "", r[200];
+        hex_of(ssid, ssid_hex, sizeof(ssid_hex)); if (!open) hex_of(secret, secret_hex, sizeof(secret_hex));
+        snprintf(request, sizeof(request), "WIFI-CONNECT %s %s %s %s\n", iface, ssid_hex, open ? "Open" : security ? security : "WPA2/WPA3", secret_hex);
+        bool sent = netd_request(request, r, sizeof(r), true, "Network");
+        memset(request, 0, sizeof(request)); memset(secret_hex, 0, sizeof(secret_hex)); r[strcspn(r, "\n")] = 0;
+        bool ok = sent && !strncmp(r, "OK", 2);
+        snprintf(wifi_message, sizeof(wifi_message), ok ? "Connecting to %s..." : "Could not configure %s: %s", ssid, sent ? r : "no service");
+        return ok;
+    }
     int id = saved_id(ssid); char r[64], c[200];
     if (id < 0) { if (!wpa("ADD_NETWORK", r, sizeof(r)) || (id = atoi(r)) < 0 || r[0] < '0' || r[0] > '9') { snprintf(wifi_message, sizeof(wifi_message), "wpa_supplicant refused a new network"); return false; } }
     bool ok = true;
@@ -199,6 +233,14 @@ static bool wifi_connect(const char* ssid, const char* secret, const char* secur
 }
 static bool wifi_forget(const char* ssid) {
     if (!ensure_supplicant()) return false;
+    if (via_netd()) {
+        char request[160], ssid_hex[80], r[200]; hex_of(ssid, ssid_hex, sizeof(ssid_hex));
+        snprintf(request, sizeof(request), "WIFI-FORGET %s %s\n", iface, ssid_hex);
+        bool sent = netd_request(request, r, sizeof(r), true, "Network"); r[strcspn(r, "\n")] = 0;
+        bool ok = sent && !strncmp(r, "OK", 2);
+        snprintf(wifi_message, sizeof(wifi_message), ok ? "Forgot %s" : "Could not forget %s: %s", ssid, sent ? r : "no service");
+        return ok;
+    }
     int id = saved_id(ssid); if (id < 0) { snprintf(wifi_message, sizeof(wifi_message), "%s is not saved", ssid); return false; }
     char c[64]; snprintf(c, sizeof(c), "REMOVE_NETWORK %d", id);
     bool ok = wpa_ok(c) && wpa_ok("SAVE_CONFIG");
@@ -237,7 +279,7 @@ int aurora_wifi_cli(int argc, char** argv) {
         if (!wifi_connect(argv[1], argc >= 3 ? argv[2] : NULL, security)) { printf("wifi: %s\n", wifi_message); return 1; }
         for (int i = 0; i < 40; i++) { aurora_wifi_refresh(); if (!strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1])) break; usleep(500000); }
         printf("wifi connect %s security=%s state=%s bssid=%s signal=%d\n", argv[1], security, state, current_bssid, current_signal);
-        return !strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1]) ? 0 : 1;
+        return !strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1]) ? 0 : 1;   /* joined THIS network, not a saved fallback */
     }
     if (!strcmp(cmd, "forget") && argc >= 2) { bool ok = wifi_forget(argv[1]); printf("wifi: %s\n", wifi_message); return ok ? 0 : 1; }
     fputs("usage: aurora-app network --wifi status|scan|saved|connect SSID [PASSPHRASE]|forget SSID\n", stderr);
@@ -254,6 +296,8 @@ static void enter(void) { password_focus = false; selected = -1; explicit_bzero(
 static void leave(void) { explicit_bzero(&password, sizeof(password)); password_focus = false; }
 static void bars(int x, int cy, int signal, uint32_t color) { int level = level_of(signal); for (int i = 0; i < 4; i++) { int h = 4 + i * 4; ui_box(x + i * 5, cy + 8 - h, 3, h, 1, i < level ? color : ui_mix_colors(UI_CARD, 0xFFFFFF, 40)); } }
 static int draw(int x, int y, int w) {
+    static char shown[200]; char now[200]; snprintf(now, sizeof(now), "iface=%s state=%s ssid=%s networks=%d", iface[0] ? iface : "-", state[0] ? state : "-", !strcmp(state, "COMPLETED") ? current_ssid : "-", net_count);
+    if (strcmp(now, shown)) { memcpy(shown, now, sizeof(shown)); printf("[64] AURORA WIFI PAGE %s\n", now); fflush(stdout); }   /* for the tests: what the page shows */
     if (!iface[0]) { ui_empty(x + w / 2, y + 150, G_WIFI, "No Wi-Fi adapter", "Connect a USB Wi-Fi adapter. A cable works too: see Network."); return y + 260; }
     bool online = !strcmp(state, "COMPLETED"), joining = !strcmp(state, "ASSOCIATING") || !strcmp(state, "AUTHENTICATING") || !strcmp(state, "4WAY_HANDSHAKE") || !strcmp(state, "GROUP_HANDSHAKE") || !strcmp(state, "ASSOCIATED"), searching = app_ms() - scanned_ms < 4000 && scanned_ms; char text[120];
     ui_card(x, y, w, 76); set_badge(x + 16, y + 18, 40, G_WIFI, online ? 0x34C759 : 0x0A84FF); ui_txt_fit(x + 70, y + 28, w - 190, online ? current_ssid : joining ? "Connecting..." : "Not connected", 15, 1, UI_TEXT);

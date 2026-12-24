@@ -23,6 +23,8 @@ OUT = HERE / 'out'
 VERSION = '0.15.2'
 NAME = 'zig-x86_64-windows-' + VERSION
 SHA256 = '3a0ed1e8799a2f8ce2a6e6290a9ff22e6906f8227865911fb7ddedc3cc14cb0c'
+NASM_VERSION = '2.16.01'
+NASM_SHA256 = '029eed31faf0d2c5f95783294432cbea6c15bf633430f254bb3c1f195c67ca3a'
 QEMU = Path(r'C:\Program Files\qemu\qemu-system-x86_64.exe')
 
 
@@ -159,7 +161,8 @@ def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=Fa
     return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format={root_format}', '-device', 'nvme,serial=nexus-root,drive=root',
             *video, *net,
             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,display=video0',
-            '-device', 'usb-tablet,bus=xhci.0']   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
+            '-device', 'usb-tablet,bus=xhci.0',   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
+            '-device', 'virtio-rng-pci']   # host entropy for the kernel's random numbers (random.c), as libvirt guests get
 
 
 def unthrottle(pid):
@@ -288,34 +291,50 @@ def whpx_security_flags():
         return ''
 
 
+def whpx_irqchip():
+    """WHPX local APIC: 'on' = inside the hypervisor (timer interrupts within ~10 us instead of ~0.6 ms late, because QEMU
+    rounds its timers to host milliseconds; waking another CPU needs no round trip through QEMU: thread hand-over 18 -> 8 us,
+    loopback 45 -> 18 us; Unigine Heaven, Direct3D 11 on DXVK and Venus: 24-39 frames a second -> 64; Chrome cold start
+    5.6 -> 4.0 s). NEXUS_WHPX_APIC=0 goes back to QEMU's own. With 'on' the firmware offers no S3 (desktop_cpu_options): QEMU
+    exits at S3 entry ("WHPX: Unexpected VP exit code 4"), so Sleep is suspend-to-idle there (power.c pm_mem_is_deep)."""
+    return 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
+
+
 def desktop_cpu_options(force_tcg=False, vulkan=False):
     if not force_tcg and whpx_available():
-        # The hypervisor's local APIC instead of QEMU's: timer interrupts arrive within ~10 us instead of ~0.6 ms late
-        # (QEMU rounds its timers to host milliseconds), and waking another CPU is no round trip through QEMU (thread
-        # hand-over 18 -> 8 us, loopback 45 -> 18 us; Unigine Heaven, Direct3D 11 on DXVK and Venus: 24-39 frames a
-        # second -> 64). NEXUS_WHPX_APIC=0 goes back to QEMU's.
-        irqchip = 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
-        return ['-accel', 'whpx,kernel-irqchip=' + irqchip, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
+        irqchip = whpx_irqchip()
+        no_s3 = ['-global', 'ICH9-LPC.disable_s3=1', '-global', 'PIIX4_PM.disable_s3=1'] if irqchip == 'on' else []   # see whpx_irqchip
+        return ['-accel', 'whpx,kernel-irqchip=' + irqchip, *no_s3, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
     return ['-cpu', 'max']
 
 
-def compiler():
-    executable = ROOT / 'tools' / NAME / 'zig.exe'
+def pinned_tool(url, sha256, executable):
+    """tools/<executable>; a fresh clone downloads the pinned archive first and checks it."""
+    executable = ROOT / 'tools' / executable
     if not executable.exists():
-        archive = ROOT / 'tools' / (NAME + '.zip')
+        archive = ROOT / 'tools' / url.rsplit('/', 1)[1]
         if not archive.exists():
+            archive.parent.mkdir(exist_ok=True)
             temporary = archive.with_suffix('.part')
-            url = f'https://ziglang.org/download/{VERSION}/{NAME}.zip'
-            print('Downloading pinned compiler:', url, flush=True)
+            print('Downloading pinned tool:', url, flush=True)
             with urllib.request.urlopen(url, timeout=60) as response, temporary.open('wb') as output:
                 while block := response.read(1024 * 1024):
                     output.write(block)
             temporary.replace(archive)
-        if hashlib.sha256(archive.read_bytes()).hexdigest() != SHA256:
-            raise RuntimeError('Compiler archive checksum mismatch: ' + str(archive))
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != sha256:
+            raise RuntimeError('Tool archive checksum mismatch: ' + str(archive))
         with zipfile.ZipFile(archive) as package:
             package.extractall(ROOT / 'tools')
     return executable
+
+
+def compiler():
+    return pinned_tool(f'https://ziglang.org/download/{VERSION}/{NAME}.zip', SHA256, NAME + '/zig.exe')
+
+
+def assembler():
+    return pinned_tool(f'https://www.nasm.us/pub/nasm/releasebuilds/{NASM_VERSION}/win64/nasm-{NASM_VERSION}-win64.zip',
+                       NASM_SHA256, f'nasm-{NASM_VERSION}/nasm.exe')
 
 
 def host_tool(name):
@@ -371,7 +390,7 @@ def disk_stamp(commands, images, fat2ext4):
 
 
 FLOPPY_BYTES = 2949120          # x86-64 BIOS boot image: 2.88 MB floppy (80 x 2 x 36 sectors of 512 bytes)
-KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of kernel
+KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of (compressed, zimage.py) kernel.bin
 # Kernel sources compiled for size: device setup, management interfaces and rare paths. The space goes to the code that
 # every system call, page and packet runs through.
 SIZE_FIRST = frozenset(('bluetooth', 'bt_mgmt', 'bt_l2cap', 'bt_rfcomm', 'bt_smp', 'btusb', 'nl80211', 'wifi', 'exfat', 'iso9660',
@@ -398,12 +417,12 @@ def flat_kernel(elf):
             continue
         if filesz > memsz or offset > len(elf) or filesz > len(elf) - offset:
             raise ValueError('Truncated kernel segment')
-        if va != pa + KERNEL_VMA or pa < 0x100000 or pa + memsz > 0x600000:   # image + BSS within 6 MiB (linker.ld)
+        if va != pa + KERNEL_VMA or pa < 0x100000 or pa + memsz > 0x800000:   # image + BSS within 8 MiB (linker.ld, boot_info.h)
             raise ValueError('Kernel segment outside bootstrap mapping')
         if not filesz:
             continue
         begin, end = pa - 0x100000, pa - 0x100000 + filesz
-        if end > KERNEL_MAX or any(begin < b and end > a for a, b in ranges):
+        if end > 0x700000 or any(begin < b and end > a for a, b in ranges):
             raise ValueError('Overlapping/oversized kernel segments')
         ranges.append((begin, end))
         if end > len(image):
@@ -430,7 +449,7 @@ def desktop_audio_options():
     return ['-audiodev', 'dsound,id=snd0,timer-period=5000,out.buffer-length=40000,out.frequency=48000', '-device', 'AC97,audiodev=snd0']
 
 
-def build():
+def build(debug=False):
     OUT.mkdir(exist_ok=True)
     zig = compiler()
     run('cargo', 'build', '--quiet', '--release', '--locked', '--manifest-path', ROOT / 'userland/native/Cargo.toml')
@@ -443,7 +462,7 @@ def build():
     make('rustc', '--edition=2024', '--crate-type=lib', '--target=x86_64-unknown-none', '--emit=obj',
         '-Cpanic=abort', '-Ccode-model=kernel', '-Crelocation-model=static', '-Cno-redzone=yes',
         '-Copt-level=s', '-Cforce-unwind-tables=no', HERE / 'rust/lib.rs', '-o', OUT / 'kernel_rust.o')
-    nasm = ROOT / 'tools/nasm-2.16.01/nasm.exe'
+    nasm = assembler()
     flags = ['cc', '-target', 'x86_64-freestanding-none', '-std=c11', '-O2', '-DNEXUS_NATIVE64=1',
              '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-fno-pic',
              '-fno-delete-null-pointer-checks', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
@@ -520,12 +539,21 @@ def build():
         HERE / 'kabi_user.c', '-o', OUT / 'kabi_user.elf')  # Linux ABI conformance: timers, signalfd, pidfd, clone3 (tests/test_x64_kabi.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kabi2_user.c', '-o', OUT / 'kabi2_user.elf')  # SysV IPC, Landlock, mount API, fdinfo, RLIMIT_SIGPENDING (tests/test_x64_kabi.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'kabi3_user.c', '-o', OUT / 'kabi3_user.elf')  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kguard_user.c', '-o', OUT / 'kguard_user.elf')  # kguard oops containment (tests/test_x64_kguard.py)
+    for program in ('stab_user', 'nexus_bugreport', 'fuzz_user'):  # watchdog/crash-log/debug-kernel campaign (tests/test_x64_stab.py); bug report collector; fuzzing (tests/test_x64_fuzz.py)
+        make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+            HERE / (program + '.c'), '-o', OUT / (program + '.elf'))
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'secfs_user.c', '-o', OUT / 'secfs_user.elf')  # securityfs lockdown (tests/test_x64_lockdown.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kptr_user.c', '-o', OUT / 'kptr_user.elf')  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'random_user.c', '-o', OUT / 'random_user.elf')  # random numbers (tests/test_x64_random.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        HERE / 'audit_user.c', '-o', OUT / 'audit_user.elf')  # privilege-audit regressions (tests/test_x64_audit.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kms_user.c', '-o', OUT / 'kms_user.elf')  # KMS campaign (tests/test_x64_kms.py)
     for source in ('pty', 'inotify', 'sysext', 'apps_postinst'):  # apps campaign (/nexus/test-apps); apps_postinst.py helper
@@ -539,6 +567,8 @@ def build():
     for program in ('nexusd', 'nexusctl'):  # service manager + journal, its CLI (sysinstall.py installs them)
         make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             HERE / (program + '.c'), '-o', OUT / (program + '.elf'))
+    if not (OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3').exists():   # a fresh clone: the pinned Debian libraries
+        run(sys.executable, '-I', HERE / 'chrome.py', '--runtime')
     services_sdk = OUT / 'services-sdk'   # libdbus headers: debian_base.py sdk (pinned, signature-verified libdbus-1-dev)
     if not (services_sdk / 'usr/include/dbus-1.0/dbus/dbus.h').exists():
         run(sys.executable, '-I', HERE / 'debian_base.py', 'sdk', services_sdk)
@@ -556,7 +586,7 @@ def build():
         HERE / 'upower_test_user.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / 'upower_test_user.elf')
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'tickless_user.c', '-o', OUT / 'tickless_user.elf')  # tickless idle campaign (tests/test_x64_tickless.py)
-    for program in ('nexus_logind', 'logind_test_user', 'nexus_portal', 'portal_test_user', 'aurora_a11y_bridge'):  # login1, the desktop portal backend (sysinstall.py) + test clients
+    for program in ('nexus_logind', 'logind_test_user', 'portal_test_user', 'aurora_a11y_bridge'):  # login1 + test clients (the desktop portal backend nexus_portal: desktop.py, it needs the Wayland protocols)
         make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
             HERE / (program + '.c'), OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / (program + '.elf'))
@@ -582,6 +612,8 @@ def build():
     # kernel objects from here on: higher-half image (KERNEL_VMA), with a stack-protector canary (hardening.c holds
     # __stack_chk_guard/__stack_chk_fail; -mstack-protector-guard=global reads the symbol, not %fs which ring 0 lacks).
     flags = [*flags, '-mcmodel=kernel', '-fstack-protector-strong', '-mstack-protector-guard=global']
+    if debug:   # debug kernel (kdebug.h): lockdep, page/slab sanitizer, kmemleak; frame pointers for backtraces
+        flags = [*flags, '-DNEXUS_DEBUG_KERNEL=1', '-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer']
     make(zig, *flags, '-c', HERE / 'kernel.c', '-o', OUT / 'kernel.o')
     make(zig, *flags, '-c', HERE / 'signal.c', '-o', OUT / 'signal.o')
     make(zig, *flags, '-c', HERE / 'memory.c', '-o', OUT / 'memory.o')
@@ -645,15 +677,15 @@ def build():
     for source in ('storage_alloc', 'scsi', 'usbstorage', 'blkdev_node', 'mount', 'fatfs', 'fsprobe', 'console_prompt', 'osinstall', 'loop', 'iso9660', 'exfat', 'fuse', 'keyring', 'aes', 'sha256', 'argon2', 'luks', 'cryptroot', 'crypttab', 'keymaps', 'lvm_boot', 'md', 'dm'):  # storage: SCSI disks over USB Bulk-Only/UAS
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(nasm, '-f', 'elf64', HERE / 'aes_ni.asm', '-o', OUT / 'aes_ni.o'); drivers.append(OUT / 'aes_ni.o')  # dm-crypt AES-NI
-    for source in ('swap', 'reclaim', 'blockio'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL
+    for source in ('swap', 'reclaim', 'blockio', 'perfprof'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL; perf.prof profiler
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'netlink.c', '-o', OUT / 'netlink.o')  # AF_NETLINK, SIOCGIF* ioctls, /proc/net (Wine nsiproxy)
     drivers.append(OUT / 'netlink.o')
     for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211'):  # native network core (netdev.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init
+    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr', 'random', 'watchdog', 'crashlog', 'lockdep', 'memdebug'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR; random numbers (random.h); lockup watchdog; persistent crash log; debug-kernel checks (kdebug.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
+    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi', 'iouring', 'kabi3', 'mqueue', 'kabi3x', 'aio'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl; io_uring, rseq, statmount, mqueue, AIO
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'seat.c', '-o', OUT / 'seat.o'); drivers.append(OUT / 'seat.o')  # the seat's console user (device access)
     for source in ('ata', 'fat32', 'string', 'rtc', 'pci', 'net', 'arp', 'ip', 'icmp', 'udp', 'tcp', 'firewall'):
@@ -665,7 +697,7 @@ def build():
     # link resolves them to 0). gen-kallsyms then builds out/kallsyms.bin from this ELF's symbol table.
     make(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
         *link_objs, '-o', OUT / 'kernel-pass1.elf')
-    make('@tool:gen-kallsyms', OUT / 'kernel-pass1.elf', OUT / 'kallsyms.bin', outputs=[OUT / 'kallsyms.bin'])
+    make('@tool:gen-kallsyms', OUT / 'kernel-pass1.elf', OUT / 'kallsyms.bin', *(['--local-data'] if debug else []), outputs=[OUT / 'kallsyms.bin'])
     make(nasm, '-f', 'elf64', HERE / 'kallsyms_blob.asm', '-o', OUT / 'kallsyms_blob.o', cwd=OUT,
          needs=[OUT / 'kallsyms.bin'])   # incbin
     # Pass 2 (final): link with the table in its .kallsyms section (after .data, so no text/rodata/data symbol moves).
@@ -683,8 +715,13 @@ def build():
     make(zig, 'cc', '-target', 'x86_64-uefi-msvc', '-std=c11', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
         '-mno-stack-arg-probe', '-mno-red-zone', '-mno-sse', '-mno-mmx', '-msoft-float', '-nostdlib', '-g0',
         '-Wall', '-Wextra', '-Werror', HERE / 'uefi/bootx64.c', '-o', OUT / 'BOOTX64.EFI')
+    # kernel.bin = compressed image (zimage.py: BIOS stub + DEFLATE payload + the KASLR table from kernel-relocs.elf; every
+    # loader unpacks it); kernel-flat.bin stays (with the build identity zimage.py stores in kaslr_info)
+    zimage_spec = importlib.util.spec_from_file_location('nexus_zimage', HERE / 'zimage.py')
+    zimage = importlib.util.module_from_spec(zimage_spec); zimage_spec.loader.exec_module(zimage)
+    zimage.stub_commands(zig, nasm, HERE, OUT, make)
     jobs.run()
-    (OUT / 'kernel.bin').write_bytes(flat_kernel((OUT / 'kernel.elf').read_bytes()))
+    zimage.build(OUT, flat_kernel((OUT / 'kernel.elf').read_bytes()))
     boot = (OUT / 'boot.bin').read_bytes()
     stage2 = (OUT / 'boot2-unpatched.bin').read_bytes()
     kernel = (OUT / 'kernel.bin').read_bytes()
@@ -735,7 +772,8 @@ def build():
         'put', OUT / 'events_user.elf', 'bin/events64',
         'put', OUT / 'namespaces_user.elf', 'bin/namespaces64',
         'put', OUT / 'unix_user.elf', 'bin/unix64',
-        'put', OUT / 'runtime/COPYRIGHT.glibc', 'share/licenses/glibc.txt']
+        'put', OUT / 'runtime/COPYRIGHT.glibc', 'share/licenses/glibc.txt',
+        'put', OUT / 'runtime/COPYRIGHT.libgcc', 'share/licenses/libgcc.txt']   # kabi3 r3: libgcc_s.so.1 (runtime.py)
     for library in runtime.LIBRARIES:
         install += ['put', OUT / 'runtime' / library, 'lib/x86_64-linux-gnu/' + library]
     install += ['put', OUT / 'runtime/ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2']
@@ -749,9 +787,12 @@ def build():
         'put', OUT / 'nsfs_user.elf', 'bin/nsfs64',  # nsfs magic links + setns (tests/test_x64_nsfs.py)
         'put', OUT / 'kabi_user.elf', 'bin/kabi64',  # Linux ABI conformance (tests/test_x64_kabi.py)
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
+        'put', OUT / 'kabi3_user.elf', 'bin/kabi3',  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
         'put', OUT / 'kguard_user.elf', 'bin/kguard64',  # kguard oops containment (tests/test_x64_kguard.py)
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
-        'put', OUT / 'kptr_user.elf', 'bin/kptr64']  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+        'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+        'put', OUT / 'random_user.elf', 'bin/random64', 'put', OUT / 'audit_user.elf', 'bin/audit64',  # random numbers, privilege audit
+        'put', OUT / 'stab_user.elf', 'bin/stab64', 'put', OUT / 'nexus_bugreport.elf', 'bin/nexus-bugreport']  # crash log and debug kernel (tests/test_x64_stab.py)
     # The same applications on an ext4 root volume (MBR type 0x83 at LBA 32768); posix64-root is set-user-ID root.
     spec = importlib.util.spec_from_file_location('nexus_fat2ext4', ROOT / 'userland/fat2ext4.py')
     fat2ext4 = importlib.util.module_from_spec(spec); spec.loader.exec_module(fat2ext4)
@@ -772,6 +813,29 @@ def build():
         volume = fat2ext4.ext4lib.Writer(str(ext4_disk)); volume.setattr('bin/posix64-root', mode=0o4755); volume.close()
         stamp.write_text(state())
     print(f'BUILD64 PASS: {len(kernel)} bytes; {OUT / "nexus64.img"}', flush=True)
+
+
+DEBUG_OUTPUTS = {'kernel.elf': 'kernel-debug.elf', 'kernel-flat.bin': 'kernel-debug-flat.bin', 'kernel.bin': 'kernel-debug.bin', 'nexus64.img': 'nexus64-debug.img',
+                 'nexus64-uefi.img': 'nexus64-debug-uefi.img', 'efiboot.img': 'efiboot-debug.img', 'nexus64.iso': 'nexus64-debug.iso',
+                 'boot2.bin': 'boot2-debug.bin'}   # stage 2 carries the kernel's sector count (usb-image of a debug tree)
+
+
+def build_debug():
+    """build --debug: the same build with the debug-kernel checks (kdebug.h: lockdep, page/slab sanitizer, kmemleak, frame
+    pointers). Its kernel and boot images are written as out/*-debug.* (DEBUG_OUTPUTS); the release ones are kept as they
+    were. tests/debug_tree.py makes a test tree that boots them under the usual names."""
+    keep = ['kernel.elf', 'kernel-flat.bin', 'kernel.bin', 'kernel-relocs.elf', 'kernel-link.json', 'kallsyms.bin', 'boot2.bin', 'BOOTX64.EFI',
+            'nexus64.img', 'nexus64-uefi.img', 'efiboot.img', 'nexus64.iso']
+    saved = {name: (OUT / name).read_bytes() for name in keep if (OUT / name).is_file()}
+    saved.update({o.name: o.read_bytes() for o in OUT.glob('*.o')})   # kernel-link.json re-links these (test_x64_kaslr)
+    try:
+        build(debug=True)
+        for name, target in DEBUG_OUTPUTS.items():
+            (OUT / target).write_bytes((OUT / name).read_bytes())
+        print('BUILD64 DEBUG: ' + ', '.join('out/' + t for t in DEBUG_OUTPUTS.values()), flush=True)
+    finally:
+        for name, data in saved.items():
+            (OUT / name).write_bytes(data)
 
 
 if __name__ == '__main__':
@@ -823,6 +887,7 @@ if __name__ == '__main__':
     parser.add_argument('--memory', type=int, default=0, help='desktop/chrome: memory of the VM in MiB (default: 4096 on a PC with 16 GB or more and room for it, else 2048; NEXUS_MEMORY_MB sets it too)')
     parser.add_argument('--no-swap', action='store_true', help='desktop/chrome: boot without the /etc/fstab swap file (none is created)')
     parser.add_argument('--swap', action='store_true', help='desktop/chrome: create the default /swapfile on the disk once (opt-in)')
+    parser.add_argument('--debug', action='store_true', help='build: the debug kernel (lockdep, sanitizer, kmemleak) as out/*-debug.*')
     options = parser.parse_args()
     action = options.action
     if action == 'secureboot':
@@ -855,6 +920,8 @@ if __name__ == '__main__':
         metadata = json.loads((OUT / 'desktop64.json').read_text())
         if action in ('desktop', 'vmware') and not metadata.get('aurora', {}).get('verified'):
             raise SystemExit('Aurora desktop has not been verified and published yet.')
+    elif options.debug:
+        build_debug()
     else:
         build()
     vmware_spec = importlib.util.spec_from_file_location('nexus_vmware', HERE / 'vmware.py')

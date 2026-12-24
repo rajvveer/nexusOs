@@ -1,5 +1,6 @@
 """Build the guest voice client and stage a pinned, offline US English recognizer."""
 import hashlib
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -7,7 +8,8 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import urllib.request
+_debmirror_spec = importlib.util.spec_from_file_location('debmirror', Path(__file__).resolve().parent / 'debmirror.py')
+debmirror = importlib.util.module_from_spec(_debmirror_spec); _debmirror_spec.loader.exec_module(debmirror)   # Debian's mirror, then its archive
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -44,7 +46,7 @@ def package(cache, name, size, sha):
         raw = path.read_bytes()
     else:
         print('Fetching', name, flush=True)
-        with urllib.request.urlopen(BASE + name, timeout=120) as response:
+        with debmirror.open(BASE + name) as response:
             raw = response.read(size + 1)
     if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
         raise ValueError(f'SHA-256 check failed for {name}')
