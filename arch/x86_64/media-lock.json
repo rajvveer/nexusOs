@@ -1,6 +1,6 @@
 {
  "format": 1,
- "generated": "2026-11-12T17:06:13Z",
+ "generated": "2026-11-15T02:17:48Z",
  "suites": {
   "trixie": {
    "inrelease_sha256": "0584fba32e13e0ab8285fb16c27adea1ec03a73669c18702821094fd6ca86675",
@@ -13,18 +13,18 @@
    ]
   },
   "trixie-updates": {
-   "inrelease_sha256": "221e811c897f79431623831c9f3c605428b77873fac05c6a6920fe7beb4674c1",
+   "inrelease_sha256": "3a836f97448870be80ef0602e322f930d2ed80ac1d5c95be317df0d3c60ada2a",
    "packages_xz_sha256": "eea860c5dea11680e64299adb2736c2367c4235763a66f2b70ca61ce1b51978a",
-   "date": "Thu, 12 Nov 2026 14:08:14 UTC",
+   "date": "Sat, 14 Nov 2026 20:06:21 UTC",
    "signed_by": [
     "Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
     "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>"
    ]
   },
   "trixie-security": {
-   "inrelease_sha256": "2bc11d4df520005e2f2e47a16aa332f1754bf2b6bb56f184050dc466df5ad3db",
-   "packages_xz_sha256": "0d86861f332785a11bc9808ef32fa026559634ae37b376b41ce5a1e8aab9d1f3",
-   "date": "Thu, 12 Nov 2026 14:42:59 UTC",
+   "inrelease_sha256": "2cd3748b137484f546b252aff64d21b756cb7067460e3bb565766ad2a147cb17",
+   "packages_xz_sha256": "950d7229d4e730fdcbbbc8e4503a8108cb447e7d0b77d6ae1cc06c2d420e062e",
+   "date": "Sat, 14 Nov 2026 20:03:59 UTC",
    "signed_by": [
     "Debian Security Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
     "Debian Security Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>"
@@ -747,6 +747,36 @@
    ],
    "filename": "debs/libebur128-1_1.2.6-1+b2_amd64.deb",
    "snapshot": "https://snapshot.debian.org/archive/debian/20241016T143837Z/pool/main/libe/libebur128/libebur128-1_1.2.6-1+b2_amd64.deb"
+  },
+  {
+   "name": "libei1",
+   "version": "1.3.901-1",
+   "url": "https://deb.debian.org/debian/pool/main/libe/libei/libei1_1.3.901-1_amd64.deb",
+   "sha256": "de3e735f2ecf97cdcd51251ec5c1f84d5ff0ce9f8f822dd7b345dc293af446f0",
+   "bytes": 42516,
+   "kind": "deb",
+   "app": "remotedesktop",
+   "suite": "trixie",
+   "needed_by": [
+    "remotedesktop"
+   ],
+   "filename": "debs/libei1_1.3.901-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250204T211159Z/pool/main/libe/libei/libei1_1.3.901-1_amd64.deb"
+  },
+  {
+   "name": "libeis1",
+   "version": "1.3.901-1",
+   "url": "https://deb.debian.org/debian/pool/main/libe/libei/libeis1_1.3.901-1_amd64.deb",
+   "sha256": "c7452d2f16802bbb604a68b2c08798f4fe0b926eae7b94f61e11c307cf98371d",
+   "bytes": 42364,
+   "kind": "deb",
+   "app": "remotedesktop",
+   "suite": "trixie",
+   "needed_by": [
+    "remotedesktop"
+   ],
+   "filename": "debs/libeis1_1.3.901-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250204T211159Z/pool/main/libe/libei/libeis1_1.3.901-1_amd64.deb"
   },
   {
    "name": "libext2fs2t64",
@@ -2219,6 +2249,28 @@
    "suite": "trixie",
    "filename": "debs/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb",
    "snapshot": "https://snapshot.debian.org/archive/debian-security/20261107T075304Z/pool/updates/main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libei-dev",
+   "version": "1.3.901-1",
+   "url": "https://deb.debian.org/debian/pool/main/libe/libei/libei-dev_1.3.901-1_amd64.deb",
+   "sha256": "089a32fdd64d94d7b1e73af9470d1e78bd9d4907be120165e28887ab7e7f62f5",
+   "bytes": 17760,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libei-dev_1.3.901-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250204T211159Z/pool/main/libe/libei/libei-dev_1.3.901-1_amd64.deb"
+  },
+  {
+   "name": "libeis-dev",
+   "version": "1.3.901-1",
+   "url": "https://deb.debian.org/debian/pool/main/libe/libei/libeis-dev_1.3.901-1_amd64.deb",
+   "sha256": "93e16d58446e5b6669d5d401079e0a411d7769cf428e3c54f93d24c2b6d92d98",
+   "bytes": 14076,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libeis-dev_1.3.901-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250204T211159Z/pool/main/libe/libei/libeis-dev_1.3.901-1_amd64.deb"
   }
  ]
 }

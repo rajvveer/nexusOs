@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Desktop media stack from Debian onto a NexusOS desktop disk (FAT root): screen sharing (PipeWire + portal) and more.
 
-    python -I arch/x86_64/media_install.py lock [--allow-older]                 # re-resolve media-lock.json (signed indices)
+    python -I arch/x86_64/media_install.py lock [--allow-older] [--add-group G]  # re-resolve media-lock.json (signed indices)
     python -I arch/x86_64/media_install.py sdk                                  # PipeWire/SPA headers -> out/media-sdk
     python -I arch/x86_64/media_install.py install <disk.img> [--groups screencast] [--grow MIB] [--cache DIR] [--report PATH]
 
@@ -55,11 +55,14 @@ GROUPS = {
     'documents': {'trixie': ['poppler-utils']},
     'disktools': {'trixie': ['dosfstools', 'exfatprogs', 'e2fsprogs', 'cryptsetup-bin', 'fdisk', 'fuse2fs']},
     'datetime': {'trixie': ['tzdata']},
+    # desk3b: RemoteDesktop.ConnectToEIS - libeis (the server side, in the portal backend) and libei (what clients link)
+    'remotedesktop': {'trixie': ['libeis1', 'libei1']},
 }
 SDK_PACKAGES = ['libpipewire-0.3-dev', 'libspa-0.2-dev', 'libavcodec-dev', 'libavformat-dev', 'libavutil-dev', 'libswscale-dev',
-                'libswresample-dev', 'libstb-dev', 'liblzma-dev', 'libzstd-dev', 'zlib1g-dev']   # stb: Preview; lzma/zstd/zlib: Archive Utility
+                'libswresample-dev', 'libstb-dev', 'liblzma-dev', 'libzstd-dev', 'zlib1g-dev',   # stb: Preview; lzma/zstd/zlib: Archive Utility
+                'libei-dev', 'libeis-dev']   # desk3b: libei.h/libeis.h (the portal's EIS server, the EIS test client; the libraries are dlopen'ed)
 SDK_PATHS = ('usr/include/pipewire-0.3/', 'usr/include/spa-0.2/', 'usr/include/x86_64-linux-gnu/libav', 'usr/include/x86_64-linux-gnu/libsw',
-             'usr/include/stb/', 'usr/include/lzma', 'usr/include/zstd', 'usr/include/zlib.h', 'usr/include/zconf.h')
+             'usr/include/stb/', 'usr/include/lzma', 'usr/include/zstd', 'usr/include/zlib.h', 'usr/include/zconf.h', 'usr/include/libei-1.0/')
 SKIP = {
     'debconf': 'maintainer-script configuration only',
     'debconf-2.0': 'virtual package of debconf (maintainer-script configuration only)',
@@ -106,7 +109,8 @@ ENTRY_POINTS = {'screencast': ['/usr/bin/pipewire', '/usr/bin/wireplumber', '/us
                 'documents': ['/usr/bin/pdftoppm', '/usr/bin/pdfinfo'],
                 'disktools': ['/usr/sbin/mkfs.fat', '/usr/sbin/mkfs.exfat', '/usr/sbin/mkfs.ext4', '/usr/sbin/e2fsck', '/usr/sbin/fsck.fat',
                               '/usr/sbin/fsck.exfat', '/usr/sbin/cryptsetup', '/usr/sbin/sfdisk'],
-                'datetime': ['/usr/share/zoneinfo/UTC', '/usr/share/zoneinfo/Asia/Kolkata']}
+                'datetime': ['/usr/share/zoneinfo/UTC', '/usr/share/zoneinfo/Asia/Kolkata'],
+                'remotedesktop': ['/usr/lib/x86_64-linux-gnu/libeis.so.1', '/usr/lib/x86_64-linux-gnu/libei.so.1']}
 # WirePlumber 0.5: video only. Without this its ALSA monitor would open every sound card as a PipeWire sink/source.
 WIREPLUMBER_CONF = b'''# NexusOS (arch/x86_64/media_install.py): PipeWire carries screen-sharing video only; applications play and record
 # through ALSA directly (the kernel mixes them, arch/x86_64/sound.c), so WirePlumber must not take the sound cards.
@@ -157,6 +161,43 @@ def make_lock(allow_older=False):
     LOCK.write_bytes((json.dumps(lock, indent=1) + '\n').encode())
     log('wrote', LOCK, len(selected), 'packages,', len(sdk), 'sdk packages,', len(skipped), 'skipped')
     for p in lock['packages'] + sdk: log('  %-34s %-28s %8.1f KiB %s' % (p['name'], p['version'], p['bytes'] / 1024, ','.join(p.get('needed_by', ['sdk']))))
+
+
+def add_group(name, allow_older=False):
+    """desk3b: resolve one new group (and new SDK packages) against freshly verified indices and add them to media-lock.json
+    without touching the packages already pinned (a full `lock` would move every pin to the newest version)."""
+    previous = json.loads(LOCK.read_bytes())
+    if name not in GROUPS: raise SystemExit('unknown group ' + name)
+    pinned = any(name in p.get('needed_by', []) for p in previous['packages'])   # then only new SDK packages are added
+    wi.MIRRORS = {s: wi.MIRRORS[s] for s in wi.TRIXIE}
+    packages, meta, keyring = wi.verified_indices(previous['keyring'], previous.get('suites'), allow_older, False)
+    packages['sid'] = {}
+    present = present_packages(); present.update({p['name']: p['version'] for p in previous['packages']})
+    wi.GROUPS, wi.SKIP = {name: GROUPS[name]}, SKIP
+    selected, skipped, satisfied = wi.resolve(packages, present) if not pinned else ({}, {}, {})
+    added = []
+    for p in selected.values():
+        p['snapshot'] = wi.snapshot_lookup(p['name'], p['version'], PurePosixPath(p['filename']).name, p['bytes']) or \
+            wi.snapshot_url(p['suite'], meta[p['suite']]['date'], p['url'][len(wi.MIRRORS[p['suite']]):])
+        previous['packages'].append(p); added.append(p)
+    pinned_sdk = {e['name'] for e in previous['sdk']}
+    for sdk_name in SDK_PACKAGES:
+        if sdk_name in pinned_sdk: continue
+        candidates = [x for suite in wi.TRIXIE for x in packages[suite].get(sdk_name, [])]
+        if not candidates: raise InstallError('no %s in trixie' % sdk_name)
+        top = max(candidates, key=functools.cmp_to_key(lambda a, b: wi.version_compare(a['Version'], b['Version'])))
+        if not wi.POOL_PATH.fullmatch(top['Filename']): raise InstallError('bad Filename for ' + sdk_name)
+        entry = {'name': sdk_name, 'version': top['Version'], 'url': wi.MIRRORS['trixie'] + top['Filename'], 'sha256': top['SHA256'],
+                 'bytes': int(top['Size']), 'kind': 'deb', 'suite': 'trixie', 'filename': 'debs/' + PurePosixPath(top['Filename']).name}
+        entry['snapshot'] = wi.snapshot_lookup(sdk_name, entry['version'], PurePosixPath(entry['filename']).name, entry['bytes']) or \
+            wi.snapshot_url('trixie', meta['trixie']['date'], top['Filename'])
+        previous['sdk'].append(entry); added.append(entry)
+    previous['packages'].sort(key=lambda x: x['name'])
+    previous['skipped'] = dict(sorted({**previous.get('skipped', {}), **skipped}.items()))
+    previous['present_from_chrome_lock'] = dict(sorted({**previous.get('present_from_chrome_lock', {}), **{k: v for k, v in satisfied.items() if k not in {p['name'] for p in previous['packages']}}}.items()))
+    previous['suites'] = meta; previous['generated'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    LOCK.write_bytes((json.dumps(previous, indent=1) + '\n').encode())
+    log('added group', name, ':', ', '.join('%s %s' % (x['name'], x['version']) for x in added))
 
 
 def prepare_sdk(cache=DEFAULT_CACHE):
@@ -320,7 +361,10 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ['lock']:
         lp = argparse.ArgumentParser(prog='media_install.py lock'); lp.add_argument('--allow-older', action='store_true')
-        make_lock(lp.parse_args(argv[1:]).allow_older); return 0
+        lp.add_argument('--add-group', metavar='GROUP', help='pin only this new group (and new SDK packages), keep every other pin')
+        a = lp.parse_args(argv[1:])
+        if a.add_group: add_group(a.add_group, a.allow_older); return 0
+        make_lock(a.allow_older); return 0
     if argv[:1] == ['sdk']:
         sp = argparse.ArgumentParser(prog='media_install.py sdk'); sp.add_argument('--cache', default=str(DEFAULT_CACHE))
         prepare_sdk(Path(sp.parse_args(argv[1:]).cache)); return 0

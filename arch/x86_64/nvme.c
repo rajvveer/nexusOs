@@ -256,6 +256,47 @@ static int nvme_flush(struct block_device* dev) {
     return io_command(ns, 0x00, 0, 0, 0, 0, FLUSH_TIMEOUT_MS);
 }
 static const struct block_ops nvme_ops = {nvme_read, nvme_write, nvme_flush};
+#ifndef NVME_TEST_MMIO   /* the simulator (tests/nvme_sim_test.c) has no user memory */
+#include "uaccess.h"
+/* desk3b: NVME_IOCTL_ID and a read-only subset of NVME_IOCTL_ADMIN_CMD (struct nvme_admin_cmd, Linux uapi/linux/nvme_ioctl.h):
+ * Identify (0x06) and Get Log Page (0x02, e.g. the SMART / Health Information log) into the caller's buffer, at most one
+ * page, CAP_SYS_ADMIN only (nexus-diskd's HEALTH, smartctl/nvme-cli). Other opcodes: EINVAL (nothing that changes the
+ * device). The data goes through the controller's Identify page (admin commands are synchronous here). */
+struct nvme_admin_cmd { uint8_t opcode, flags; uint16_t rsvd1; uint32_t nsid, cdw2, cdw3; uint64_t metadata, addr; uint32_t metadata_len, data_len;
+                        uint32_t cdw10, cdw11, cdw12, cdw13, cdw14, cdw15, timeout_ms, result; };
+_Static_assert(sizeof(struct nvme_admin_cmd) == 72, "struct nvme_admin_cmd");
+static int nvme_ioctl(struct block_device* dev, uint64_t command, uint64_t argument) {
+    struct nvme_ns* ns = dev->driver;
+    if (command == 0x4E40) return (int)ns->nsid;                                         /* NVME_IOCTL_ID */
+    if (command != 0xC0484E41) return -25;                                               /* NVME_IOCTL_ADMIN_CMD */
+    if (!credentials_capable(credentials_current(), NULL, 21)) return -13;
+    struct nvme_admin_cmd cmd;
+    if (!accessible(argument, sizeof(cmd), true) || copy_from_user(&cmd, (const void*)argument, sizeof(cmd))) return -14;
+    if ((cmd.opcode != 0x02 && cmd.opcode != 0x06) || cmd.metadata_len || cmd.flags || !cmd.data_len || cmd.data_len > PAGE_BYTES || (cmd.data_len & 3)) return -22;
+    if (!accessible(cmd.addr, cmd.data_len, true)) return -14;
+    struct nvme_ctrl* c = ns->ctrl;
+    uint32_t words[16] = {0};
+    words[0] = cmd.opcode; words[1] = cmd.nsid; words[2] = cmd.cdw2; words[3] = cmd.cdw3;
+    words[6] = (uint32_t)virt_to_phys(c->identify); words[7] = (uint32_t)(virt_to_phys(c->identify) >> 32);
+    words[10] = cmd.cdw10; words[11] = cmd.cdw11; words[12] = cmd.cdw12; words[13] = cmd.cdw13; words[14] = cmd.cdw14; words[15] = cmd.cdw15;
+    if (cmd.opcode == 0x02) {   /* the dword count in NUMDL/NUMDU must not exceed the buffer */
+        uint32_t dwords = ((cmd.cdw10 >> 16) & 0xFFFF) + ((cmd.cdw11 & 0xFFFF) << 16) + 1;
+        if ((uint64_t)dwords * 4 > cmd.data_len) return -22;
+    }
+    memset(c->identify, 0, PAGE_BYTES);
+    int result = execute(c, &c->admin, words, ADMIN_TIMEOUT_MS);
+    if (result == -2) return -5;
+    uint32_t status = result ? (c->admin.status & 0x7FF) : 0;
+    if (!result && copy_to_user((void*)cmd.addr, c->identify, cmd.data_len)) return -14;
+    cmd.result = c->admin.result;
+    if (copy_to_user((void*)(argument + 68), &cmd.result, 4)) return -14;
+    return (int)status;   /* > 0: the NVMe status field, as Linux */
+}
+static const struct block_extra_ops nvme_extra = {.ioctl = nvme_ioctl};
+#define NVME_EXTRA (&nvme_extra)
+#else
+#define NVME_EXTRA NULL
+#endif
 
 static void copy_string(char* out, const uint8_t* in, unsigned length) {
     memcpy(out, in, length); out[length] = 0;
@@ -279,7 +320,7 @@ static void add_namespace(struct nvme_ctrl* c, uint32_t nsid, const char* model)
     strncpy(ns->dev.model, model, sizeof(ns->dev.model) - 1);
     strncpy(ns->dev.serial, controller_serial, sizeof(ns->dev.serial) - 1);
     ns->dev.kind = "NVMe"; ns->dev.block_size = block_size; ns->dev.blocks = blocks;
-    ns->dev.max_blocks = c->max_transfer / block_size; ns->dev.ops = &nvme_ops; ns->dev.driver = ns;
+    ns->dev.max_blocks = c->max_transfer / block_size; ns->dev.ops = &nvme_ops; ns->dev.driver = ns; ns->dev.extra = NVME_EXTRA;
     c->ns[c->namespaces++] = ns;
 }
 /* System sleep (power.h): flush, then a normal shutdown notification (CC.SHN, CSTS.SHST complete) so the device

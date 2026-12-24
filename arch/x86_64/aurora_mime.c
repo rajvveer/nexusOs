@@ -226,5 +226,5 @@ bool aurora_mime_launch(const struct aurora_mime_app* app, const char* path) {
     }
     if (!n) { errno = ENOEXEC; return false; }
     if (!placed && path) args[n++] = (char*)path;
-    args[n] = NULL; return app_start(NULL, args);
+    args[n] = NULL; return app_start_entry(args);
 }

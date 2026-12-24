@@ -32,6 +32,19 @@ static bool start(const char* folder, const char* program, char* const argv[], c
     return true;
 }
 bool app_start(const char* folder, char* const argv[]) { return start(folder, argv[0], argv, NULL, 0); }
+/* A program of a .desktop entry: one that only knows X11 finds Aurora's X display ($XDG_RUNTIME_DIR/aurora-x11.env, written by
+ * aurora_xwm.c; Xwayland starts on its first connection). A Wayland program keeps using WAYLAND_DISPLAY. */
+bool app_start_entry(char* const argv[]) {
+    static char display[64], authority[300]; char* environment[2]; int count = 0; char path[PATH_MAX], line[300]; const char* run = getenv("XDG_RUNTIME_DIR");
+    FILE* f = NULL; if (!getenv("DISPLAY") && run && run[0] == '/' && snprintf(path, sizeof(path), "%s/aurora-x11.env", run) < (int)sizeof(path)) f = fopen(path, "re");
+    while (f && count < 2 && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!strncmp(line, "DISPLAY=:", 9)) { snprintf(display, sizeof(display), "%.60s", line); environment[count++] = display; }
+        else if (!strncmp(line, "XAUTHORITY=/", 12)) { snprintf(authority, sizeof(authority), "%s", line); environment[count++] = authority; }
+    }
+    if (f) fclose(f);
+    return start(NULL, argv[0], argv, environment, count);
+}
 bool app_start_aurora(const char* name, const char* argument) {
     char self[512]; ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1); if (n > 0) self[n] = 0; else strcpy(self, "/bin/aurora-app");
     char* argv[] = {self, (char*)name, (char*)argument, NULL}; return start(NULL, self, argv, NULL, 0);

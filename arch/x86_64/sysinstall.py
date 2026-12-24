@@ -237,6 +237,9 @@ def install_services(disk, aurora=False, test_units=(), tests=False, fs=None):
         img.put('/usr/bin/pkexec', (OUT / 'pkexec.elf').read_bytes(), 0o4755)
         # the root network service (nexus_netd.c): started by Aurora's root phase before it becomes the desktop user
         if (OUT / 'nexus-netd.elf').exists(): img.put('/usr/libexec/nexus-netd', (OUT / 'nexus-netd.elf').read_bytes(), 0o755)
+        # the root disk service (nexus_diskd.c, unit services/nexus-diskd.service) and its udisksctl subset (desk3b)
+        if (OUT / 'nexus-diskd.elf').exists(): img.put('/usr/libexec/nexus-diskd', (OUT / 'nexus-diskd.elf').read_bytes(), 0o755)
+        if (OUT / 'udisksctl.elf').exists() and not img.exists('/usr/bin/udisksctl'): img.put('/usr/bin/udisksctl', (OUT / 'udisksctl.elf').read_bytes(), 0o755)
     for spec in test_units:
         name, _, source = spec.partition('=')
         img.put('/etc/nexus/services/' + name, Path(source).read_bytes().replace(b'\r\n', b'\n'), 0o644)
