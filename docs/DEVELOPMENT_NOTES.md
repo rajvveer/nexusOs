@@ -6224,9 +6224,10 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 
 - **What a namespace has** (`arch/x86_64/netns.h`, `netns.c`: `struct net`): interfaces with their own `lo` and index
   numbers, IPv4/IPv6 addresses, routing tables, rules, PMTU/redirect caches, neighbours, inet sockets and ports, TCP
-  connections (`kernel/tcp.c`), conntrack, the nf_tables ruleset and the `net.*` sysctls. eth0, Wi-Fi, DHCP, the paths
-  in `kernel/ip.c`/`arp.c` and the `nexus/*` sysctls belong to the initial namespace, which behaves as before. A new
-  namespace's `lo` is down without an address (connect: ENETUNREACH) and gets 127.0.0.1 and ::1 when it is brought up.
+  connections (`kernel/tcp.c`), conntrack, the nf_tables ruleset and the `net.*` sysctls. eth0, Wi-Fi, the kernel's DHCP
+  and DHCPv6 clients with resolv.conf, the paths in `kernel/ip.c`/`arp.c` and the `nexus/*` sysctls belong to the initial
+  namespace, which behaves as before. A new namespace's `lo` is down without an address (connect: ENETUNREACH) and gets
+  127.0.0.1 and ::1 when it is brought up; an address for its veth comes from ip/netlink or a DHCP client running in it.
 - **How the code works with it**: everything is written against `net_cur`; what used to be a global list (`netdevs`,
   `routes`, `neighbours`, `sysctl_*`, the lists in inet.c, tcp.c, conntrack.c, nft.c) is a macro over its fields.
   `net_cur` belongs to the big kernel lock like the active address space: a lock acquisition restores it from the task
@@ -6262,9 +6263,10 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   masks in `/proc/PID/status`; a WireGuard datagram waits for the neighbour entry of its peer instead of being dropped.
 - **Tests**: `tests/test_x64_netns.py WORK --phase core --smp 1,2` (kernel campaign `/nexus/test-netns`,
   `netns_user.c`: own lo, one port in three namespaces, bridge and veths, ping, 1 MiB TCP and UDP both ways, routing
-  only with ip_forward, sysctls, a socket that keeps its namespace, rights, hostile netlink input, 40 namespaces; the
-  kernel compares its page count), `--phase tools --net-cache DIR` (Debian's iproute2 and nftables: `ip netns`, NAT out,
-  DNAT in from the host), host side `tests/test_native_network.py`.
+  only with ip_forward, sysctls, a socket that keeps its namespace, rights, hostile netlink input, Android's shadow,
+  io_uring workers, 40 namespaces; the kernel compares its page count), `--phase tools --net-cache DIR` (Debian's iproute2
+  and nftables: `ip netns`, NAT out, DNAT in from the host), host side `tests/test_native_network.py`.
 - **Limits**: `ip netns add NAME` and the tools phase need bind mounts of files, which the kernel does not have yet; no
   br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
-  `/sys/class/net` are the same in every namespace; a WireGuard device's UDP side follows the device when it moves.
+  `/sys/class/net` are the same in every namespace, abstract UNIX socket names are shared by all of them; a WireGuard
+  device's UDP side follows the device when it moves.
