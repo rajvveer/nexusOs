@@ -246,9 +246,7 @@ static void wake_preempt(struct task* t);
 static void kick(struct task* t) {
     if (!t->on_cpu && t->cpu_mask) {   /* kabi3: pinned (sched_setaffinity): its own CPUs re-check */
         unsigned me = cpu_self()->index;
-        for (unsigned i = 0; i < cpu_count && i < 32; i++) if ((t->cpu_mask >> i & 1) && cpus[i].online) {
-            if (i == me) cpus[i].resched = true; else { cpus[i].wake_pending = true; smp_send_ipi(i, VEC_WAKE); }
-        }
+        for (unsigned i = 0; i < cpu_count && i < 32; i++) if ((t->cpu_mask >> i & 1) && i != me && cpus[i].online) { cpus[i].wake_pending = true; smp_send_ipi(i, VEC_WAKE); }
         return;
     }
     if (!t->on_cpu) { if (!smp_wake_idle()) wake_preempt(t); }
