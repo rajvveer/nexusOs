@@ -12,10 +12,11 @@
  * the daemon's read() returns ENODEV after the mount is gone. umount: open file handles are released, fuseblk
  * daemons get FUSE_DESTROY (ntfs-3g writes its volume back then), then the connection is aborted.
  * Mapping onto the path-based mount layer: a node table per connection (nodeid, parent, name, attributes with their
- * validity), LOOKUP per component when an entry has expired; open handles: one read and one write FUSE file handle
- * per node opened on first use and released at unlink-release or umount; directories: OPENDIR once per node and
- * READDIR with the daemon's offsets as cookies; symbolic links: READLINK through read. Permissions: mount.c applies
- * mode bits only with default_permissions and lets only the mounting user (user_id) in unless allow_other.
+ * validity), LOOKUP per component when an entry has expired; open handles: the daemon is asked at every open(2) with the
+ * caller's ids; one read and one write FUSE file handle and one of OPENDIR stay with each node until it is unlinked and
+ * unused or unmounted (page cache and write-back use them), further ones are released at once; READDIR with the daemon's offsets as cookies; symbolic links: READLINK through read. Permissions: mount.c applies
+ * mode bits only with default_permissions, else access(2) asks the daemon (ACCESS), and lets only the mounting user
+ * (user_id) in unless allow_other.
  * Unprivileged mount(2) of FUSE is EPERM, as on Linux: users mount through the set-user-ID fusermount3. */
 #include "mount.h"
 #include "../../kernel/vga.h"
@@ -56,6 +57,7 @@ struct node {
     uint32_t parent; char* name;               /* parent index (root: itself), name (root: "") */
     struct fuse_attr attr; uint64_t attr_expire, entry_expire;
     uint64_t rfh, wfh, dfh; bool rfh_open, wfh_open, dfh_open, gone;
+    uint32_t ident;                            /* what the kernel knows the file by: the first record of it (hard links have one for each name) */
 };
 struct conn {
     struct conn* next; unsigned id, descriptors; bool mounted, initialized, aborted, block;
@@ -66,6 +68,8 @@ struct conn {
     uint32_t minor, max_write, max_read, init_flags;
     uint32_t owner_uid, owner_gid, rootmode;
     struct node** chunks; unsigned chunk_count, node_count;
+    bool no_access;                             /* the daemon has no ACCESS */
+    bool silent;                                /* it let a request on everybody's behalf wait for too long, and has answered nothing since */
 };
 static struct conn* conns;
 static unsigned next_conn_id = 1;
@@ -78,9 +82,10 @@ static void free_request(struct request* r) {
     if (r->out) arena_free((uint64_t)r->out, (r->out_capacity + 4095) / 4096 * 4096);
     arena_free((uint64_t)r, sizeof(*r));
 }
+static void give_back(struct conn* c, const struct request* r);
 static void finish(struct conn* c, struct request* r, int error) {
     r->error = error; r->done = true;
-    if (r->abandoned) { free_request(r); return; }
+    if (r->abandoned) { if (!error) give_back(c, r); free_request(r); task_wake_channel(&c->pending); return; }
     task_wake_channel(r); (void)c;
 }
 static void abort_conn(struct conn* c) {
@@ -95,7 +100,7 @@ static void abort_conn(struct conn* c) {
 static void release_conn(struct conn* c) {
     if (c->descriptors || c->mounted || c->active) return;
     for (struct conn** link = &conns; *link; link = &(*link)->next) if (*link == c) { *link = c->next; break; }
-    for (unsigned i = 0; i < c->node_count; i++) { struct node* n = node_at(c, i); if (n->name) arena_free((uint64_t)n->name, 256); }
+    for (unsigned i = 0; i < c->node_count; i++) { struct node* n = node_at(c, i); if (n->name) kfree(n->name, 256); }
     for (unsigned i = 0; i < c->chunk_count; i++) arena_free((uint64_t)c->chunks[i], NODE_CHUNK * sizeof(struct node));
     if (c->chunks) arena_free((uint64_t)c->chunks, 4096);
     arena_free((uint64_t)c, sizeof(*c));
@@ -130,17 +135,33 @@ static void enqueue(struct conn* c, struct request* r) {
 /* Queue r and sleep until it is answered; 0 or -errno. r stays the caller's (done_with): r->done unless a signal
  * interrupted the wait after the daemon had read r, which then stays pending and is freed by its reply or the abort.
  * Only a fatal signal ends the wait (EINTR); a request the daemon has not read yet is withdrawn. Others wait for the
- * answer, as on Linux: programs do not expect EINTR from stat() or a page fault that a timer or SIGCHLD hits. */
+ * answer, as on Linux: programs do not expect EINTR from stat() or a page fault that a timer or SIGCHLD hits.
+ * Work on everybody's behalf (task_daemon_patience: the flusher, sync(2), the end of a detached mount) gives up after a
+ * while. Its request stays with the daemon, whose next answer shows that it is back; until then such work leaves it alone. */
+static int await(struct conn* c, void* channel, uint64_t until) {
+    int e = task_wait_channel_killable_until(channel, until); if (e == -110) c->silent = true; return e;
+}
+/* Is a write of that file, whose caller did not wait for the answer, still on its way? A newer one must not overtake it. */
+static bool write_late(const struct conn* c, const struct request* r) {
+    if (r->opcode != WRITE && r->opcode != SETATTR && r->opcode != FALLOCATE) return false;
+    for (unsigned sent = 0; sent < 2; sent++) for (const struct request* p = sent ? c->pending : c->queue; p; p = p->next)
+        if (p->abandoned && (p->opcode == WRITE || p->opcode == SETATTR || p->opcode == FALLOCATE) && get_le64(p->in + 16) == get_le64(r->in + 16)) return true;
+    return false;
+}
 static int call(struct conn* c, struct request* r) {
     /* A page of a mapped file that a system call's handler reaches for: the handler keeps what only the big lock protects,
      * so nobody waits for the daemon here. The access fails and native_dispatch brings the page in after the handler. */
     if (task_in_user_access()) { task_set_starved(2); r->done = true; return -11; }
+    uint64_t patience = task_daemon_patience(), until = patience ? native_clock_ns() + patience : 0;
+    if (patience && c->silent && !c->aborted) { r->done = true; return -110; }
     while (!c->initialized && !c->aborted && r->opcode != INIT)
-        if (task_wait_channel_killable(c) && !c->initialized && !c->aborted) { r->done = true; return -4; }
+        if (await(c, c, until) && !c->initialized && !c->aborted) { r->done = true; return -4; }
+    while (!c->aborted && write_late(c, r)) if (await(c, &c->pending, until)) { r->done = true; return -4; }
     if (c->aborted) { r->done = true; return -107; }
     enqueue(c, r);
     while (!r->done) {
-        if (!task_wait_channel_killable(r) || r->done) continue;
+        int e = await(c, r, until); if (!e || r->done) continue;
+        if (e == -110) return e;
         for (struct request** link = &c->queue; *link; link = &(*link)->next)
             if (*link == r) { *link = r->next; if (!c->queue) event_source_changed(c, 0); r->done = true; break; }
         return -4;
@@ -151,6 +172,18 @@ static void send_forget(struct conn* c, uint64_t nodeid, uint64_t nlookup) {
     if (c->aborted || !nlookup) return;
     struct request* r = new_request(c, FORGET, nodeid, 8, 0); if (!r) return;
     put_le64(r->in + IN_HEADER, nlookup); r->noreply = true; enqueue(c, r);
+}
+/* RELEASE of a handle that is not used any more, without waiting for the answer (as on Linux). */
+static void drop_handle(struct conn* c, uint64_t nodeid, uint64_t fh, bool directory, uint32_t flags) {
+    struct request* r = c->aborted ? NULL : new_request(c, directory ? RELEASEDIR : RELEASE, nodeid, 24, 0); if (!r) return;
+    put_le64(r->in + IN_HEADER, fh); put_le32(r->in + IN_HEADER + 8, flags); r->abandoned = true; enqueue(c, r);
+}
+/* An answer that nobody waited for (its caller was killed) may carry a handle or a node reference: the daemon gets it back. */
+static void give_back(struct conn* c, const struct request* r) {
+    const struct fuse_entry_out* o = (const void*)r->out; bool entry = r->out_length >= sizeof(*o) && o->nodeid;
+    if ((r->opcode == OPEN || r->opcode == OPENDIR) && r->out_length >= 16) drop_handle(c, get_le64(r->in + 16), get_le64(r->out), r->opcode == OPENDIR, get_le32(r->in + IN_HEADER));
+    if (r->opcode == CREATE && entry && r->out_length >= sizeof(*o) + 16) drop_handle(c, o->nodeid, get_le64(r->out + sizeof(*o)), false, 1);
+    if (entry && (r->opcode == LOOKUP || r->opcode == CREATE || r->opcode == MKNOD || r->opcode == MKDIR || r->opcode == SYMLINK || r->opcode == LINK)) send_forget(c, o->nodeid, 1);
 }
 
 /* ---- /dev/fuse ---- */
@@ -215,7 +248,7 @@ static int64_t dev_message(struct input_reader* reader, const uint8_t* data, uin
     struct request** link = &c->pending;
     while (*link && (*link)->unique != unique) link = &(*link)->next;
     if (!*link) return -2;
-    struct request* r = *link; *link = r->next;
+    struct request* r = *link; *link = r->next; c->silent = false;
     uint32_t payload = length - OUT_HEADER;
     if (!error) {
         if (payload > r->out_capacity) payload = r->out_capacity;
@@ -261,10 +294,13 @@ static const struct storage_char_ops dev_ops = {.open = dev_open, .close = dev_c
 void fuse_init(void) { storage_fuse_ops = &dev_ops; int n = storage_lookup("/dev/fuse"); fuse_device = n >= 0 ? (unsigned)n : 0; }
 
 /* ---- nodes ---- */
-static int new_node(struct conn* c, uint64_t nodeid, uint32_t parent, const char* name, uint32_t* out) {
-    for (unsigned i = 0; i < c->node_count; i++) {   /* a node the daemon already gave us under another entry (hard link) */
-        struct node* n = node_at(c, i);
-        if (n->nodeid == nodeid && !n->gone && n->parent == parent && n->name && !strcmp(n->name, name)) { *out = i; return 0; }
+static int new_node(struct conn* c, uint64_t nodeid, uint64_t generation, uint32_t mode, uint32_t parent, const char* name, uint32_t* out) {
+    uint32_t ident = c->node_count;
+    for (unsigned i = 0; i < c->node_count; i++) {   /* a node the daemon already gave us, perhaps under another entry (hard link) */
+        struct node* n = node_at(c, i); if (n->nodeid != nodeid || n->gone) continue;
+        if (n->generation != generation || ((n->attr.mode ^ mode) & S_IFMT)) { if (i) n->gone = true; continue; }   /* another file has its number now */
+        if (n->parent == parent && n->name && !strcmp(n->name, name)) { *out = i; return 0; }
+        if (ident == c->node_count) ident = n->ident;
     }
     if (c->node_count == c->chunk_count * NODE_CHUNK) {
         if (c->chunk_count == 4096 / sizeof(struct node*)) return -12;
@@ -274,8 +310,8 @@ static int new_node(struct conn* c, uint64_t nodeid, uint32_t parent, const char
         memset(c->chunks[c->chunk_count], 0, NODE_CHUNK * sizeof(struct node)); c->chunk_count++;
     }
     struct node* n = &c->chunks[c->node_count / NODE_CHUNK][c->node_count % NODE_CHUNK];   /* not yet counted: node_at() would refuse it */
-    memset(n, 0, sizeof(*n)); n->nodeid = nodeid; n->parent = parent;
-    n->name = (void*)arena_alloc(256); if (!n->name) return -12;
+    memset(n, 0, sizeof(*n)); n->nodeid = nodeid; n->generation = generation; n->attr.mode = mode; n->ident = ident; n->parent = parent;
+    n->name = kalloc(256); if (!n->name) return -12;
     strncpy(n->name, name, 255); n->name[255] = 0;
     *out = c->node_count++; return 0;
 }
@@ -286,7 +322,7 @@ static uint64_t expiry(uint64_t seconds, uint32_t nsec) {
 static void fill(struct conn* c, uint32_t index, fat32_file_t* f) {
     struct node* n = node_at(c, index); const struct fuse_attr* a = &n->attr;
     memset(f, 0, sizeof(*f));
-    f->first = index; f->dir_lba = index ? index + 1 : MOUNT_ROOT_LBA;
+    f->first = index; f->dir_lba = index ? n->ident + 1 : MOUNT_ROOT_LBA;   /* (dir_lba: mount.c kernel_inode) */
     f->is_dir = (a->mode & S_IFMT) == S_IFDIR; f->size = f->is_dir ? 0 : a->size;
     f->mode = a->mode; f->nlink = a->nlink; f->rdev = a->rdev; f->blocks = a->blocks;
     uint32_t k; f->uid = credentials_kernel_from_visible(a->uid, false, &k) ? k : a->uid; f->gid = credentials_kernel_from_visible(a->gid, true, &k) ? k : a->gid;
@@ -294,17 +330,25 @@ static void fill(struct conn* c, uint32_t index, fat32_file_t* f) {
     f->atime = (int64_t)a->atime * 1000000000LL + a->atimensec; f->mtime = (int64_t)a->mtime * 1000000000LL + a->mtimensec;
     f->ctime = (int64_t)a->ctime * 1000000000LL + a->ctimensec; f->btime = f->ctime;
     if (n->name) { strncpy(f->name, n->name, FAT32_LFN_MAX); f->name[FAT32_LFN_MAX] = 0; }
-    f->detached = n->gone;
+}   /* (n->gone is not f->detached: a daemon that finds another file, or none, under the name has not made this one an orphan of the kernel's) */
+/* A node that a request may name: not one the daemon was told to forget. */
+static struct node* known(struct conn* c, uint32_t index) { struct node* n = node_at(c, index); return n && (!index || n->nlookup) ? n : NULL; }
+static bool sane(const struct fuse_attr* a) { return (0x1556u >> (a->mode >> 12 & 15) & 1) && a->size <= 0x7FFFFFFFFFFFFFFFULL; }   /* one of the seven types, a possible size */
+/* New attributes from the daemon. A file keeps its type: its descriptions and mappings were made for that (Linux: EIO). */
+static int take_attr(struct node* n, const struct fuse_attr* a, uint64_t valid, uint32_t nsec) {
+    if (!sane(a)) return -5;
+    if ((a->mode ^ n->attr.mode) & S_IFMT) { if (n->nodeid != 1) n->gone = true; return -5; }
+    n->attr = *a; n->attr_expire = expiry(valid, nsec); return 0;
 }
 static void done_with(struct request* r, int e);
 static int getattr(struct conn* c, uint32_t index, bool force) {
-    struct node* n = node_at(c, index); if (!n) return -5;
+    struct node* n = known(c, index); if (!n) return -5;
     if (!force && n->attr_expire > native_clock_ns()) return 0;
     struct request* r = new_request(c, GETATTR, n->nodeid, 16, sizeof(struct fuse_attr_out)); if (!r) return -12;
     if (n->rfh_open) { put_le32(r->in + IN_HEADER, 1); put_le64(r->in + IN_HEADER + 8, n->rfh); }   /* FUSE_GETATTR_FH */
     int e = call(c, r);
     if (!e && r->out_length < sizeof(struct fuse_attr_out)) e = -5;
-    if (!e) { struct fuse_attr_out* o = (void*)r->out; n = node_at(c, index); n->attr = o->attr; n->attr_expire = expiry(o->attr_valid, o->attr_valid_nsec); }
+    if (!e) { struct fuse_attr_out* o = (void*)r->out; e = take_attr(node_at(c, index), &o->attr, o->attr_valid, o->attr_valid_nsec); }
     done_with(r, e);
     return e;
 }
@@ -313,12 +357,11 @@ static int entry_reply(struct conn* c, uint32_t parent, const char* name, struct
     struct fuse_entry_out* o = (void*)r->out;
     if (!o->nodeid) return -2;   /* a negative entry */
     if (o->nodeid == 1 && parent) return -5;
-    uint32_t index; int e = new_node(c, o->nodeid, parent, name, &index);
+    uint32_t index; int e = sane(&o->attr) ? new_node(c, o->nodeid, o->generation, o->attr.mode, parent, name, &index) : -5;
     if (e) { send_forget(c, o->nodeid, 1); return e; }
     struct node* n = node_at(c, index);
-    n->nlookup++; n->generation = o->generation; n->attr = o->attr;
-    n->attr_expire = expiry(o->attr_valid, o->attr_valid_nsec); n->entry_expire = expiry(o->entry_valid, o->entry_valid_nsec);
-    *out = index; return 0;
+    n->nlookup++; n->entry_expire = expiry(o->entry_valid, o->entry_valid_nsec);
+    *out = index; return take_attr(n, &o->attr, o->attr_valid, o->attr_valid_nsec);
 }
 static void done_with(struct request* r, int e) { (void)e; if (r->done) free_request(r); else r->abandoned = true; }
 static int lookup_child(struct conn* c, uint32_t parent, const char* name, uint32_t* out) {
@@ -327,8 +370,8 @@ static int lookup_child(struct conn* c, uint32_t parent, const char* name, uint3
         struct node* n = node_at(c, i);
         if (!n->gone && n->parent == parent && n->name && !strcmp(n->name, name) && n->entry_expire > now) { *out = i; return 0; }
     }
-    unsigned length = strlen(name) + 1;
-    struct request* r = new_request(c, LOOKUP, node_at(c, parent)->nodeid, length, sizeof(struct fuse_entry_out)); if (!r) return -12;
+    unsigned length = strlen(name) + 1; struct node* in = known(c, parent); if (!in) return -2;
+    struct request* r = new_request(c, LOOKUP, in->nodeid, length, sizeof(struct fuse_entry_out)); if (!r) return -12;
     memcpy(r->in + IN_HEADER, name, length);
     int e = call(c, r);
     if (!e) {
@@ -343,6 +386,8 @@ static int lookup_child(struct conn* c, uint32_t parent, const char* name, uint3
 }
 static unsigned operations;   /* mount operations in progress, all connections: mount.c keeps the records of unmounted ones meanwhile */
 unsigned fuse_operations(void) { return operations; }
+bool fuse_silent(const struct mount* m) { const struct conn* c = m->sb; return c && c->silent; }
+void fuse_abort(struct mount* m) { struct conn* c = m->sb; if (c) abort_conn(c); }   /* umount -f: every request fails now, also those that somebody waits for */
 static struct conn* hold(struct mount* m) { struct conn* c = m->sb; if (c) { c->active++; operations++; } return c; }
 static void put(struct conn* c) { operations--; if (!--c->active) release_conn(c); }
 static int walk(struct conn* c, const char* path, uint32_t* parent_out, const char** leaf, bool want_parent) {
@@ -372,28 +417,59 @@ static int do_lookup(struct conn* c, struct mount* m, const char* path, fat32_fi
 static int do_refresh(struct conn* c, struct mount* m, fat32_file_t* f) {
     (void)m; if (c->aborted) return -107;
     struct node* n = node_at(c, f->first); if (!n) return -5;
-    char name[FAT32_LFN_MAX + 1]; strcpy(name, f->name);
     int e = getattr(c, f->first, false); if (e) return e;
-    uint32_t cursor = f->cursor; fill(c, f->first, f); f->cursor = cursor; strcpy(f->name, name);
+    char name[FAT32_LFN_MAX + 1]; strcpy(name, f->name);   /* as it is now: it may have been renamed or unlinked while the daemon was asked */
+    uint32_t cursor = f->cursor; bool detached = f->detached; fill(c, f->first, f); f->cursor = cursor; strcpy(f->name, name); f->detached = detached;
     return 0;
 }
-static int open_handle(struct conn* c, uint32_t index, bool write, uint64_t* fh) {
-    struct node* n = node_at(c, index); if (!n) return -5;
-    if (write ? n->wfh_open : n->rfh_open) { *fh = write ? n->wfh : n->rfh; return 0; }
-    struct request* r = new_request(c, OPEN, n->nodeid, 8, 16); if (!r) return -12;
-    put_le32(r->in + IN_HEADER, write ? 2 : 0);   /* O_RDWR for writes: page-cache writes may need reads around them */
-    int e = call(c, r);
-    if (!e && r->out_length < 16) e = -5;
-    if (!e) { n = node_at(c, index); if (write) { n->wfh = get_le64(r->out); n->wfh_open = true; } else { n->rfh = get_le64(r->out); n->rfh_open = true; } *fh = get_le64(r->out); }
+/* A node needs one handle for reading (0), one for writing (1), one of OPENDIR (2): the first stays with it, a further one goes back. */
+static void keep_handle(struct conn* c, uint32_t index, unsigned which, uint64_t fh) {
+    struct node* n = node_at(c, index);
+    bool* open = which == 0 ? &n->rfh_open : which == 1 ? &n->wfh_open : &n->dfh_open; uint64_t* kept = which == 0 ? &n->rfh : which == 1 ? &n->wfh : &n->dfh;
+    if (*open) drop_handle(c, n->nodeid, fh, which == 2, which == 1 ? 2 : 0); else { *kept = fh; *open = true; }
+}
+static int ask_open(struct conn* c, uint32_t index, unsigned which) {
+    struct node* n = known(c, index); if (!n) return -5;
+    struct request* r = new_request(c, which == 2 ? OPENDIR : OPEN, n->nodeid, 8, 16); if (!r) return -12;
+    put_le32(r->in + IN_HEADER, which == 1 ? 2 : 0);   /* O_RDWR for writes: page-cache writes may need reads around them */
+    int e = call(c, r); if (!e && r->out_length < 16) e = -5;
+    if (!e) keep_handle(c, index, which, get_le64(r->out));
     done_with(r, e); return e;
 }
-static void release_handles(struct conn* c, uint32_t index) {
+static int open_handle(struct conn* c, uint32_t index, bool write, uint64_t* fh) {
+    struct node* n = known(c, index); if (!n) return -5;
+    if (!n->wfh_open && (write || !n->rfh_open)) { int e = ask_open(c, index, write); if (e) return e; n = node_at(c, index); }
+    *fh = write || !n->rfh_open ? n->wfh : n->rfh; return 0;   /* (the one for writing reads as well) */
+}
+/* open(2) and exec of what exists already: the daemon decides about each of them, not only about the first use of the file. */
+static int do_open(struct conn* c, const fat32_file_t* f, uint64_t flags) {
+    if (c->aborted) return -107;
+    struct node* n = known(c, f->first); if (!n) return -5;
+    uint32_t type = n->attr.mode & S_IFMT;
+    return type == S_IFDIR ? ask_open(c, f->first, 2) : type == S_IFREG ? ask_open(c, f->first, flags & 3 ? 1 : 0) : 0;
+}
+static int do_access(struct conn* c, const fat32_file_t* f, unsigned mask, bool real_ids) {
+    if (c->aborted) return -107;
+    struct node* n = known(c, f->first); if (!n) return -5;
+    struct request* r = c->no_access ? NULL : new_request(c, ACCESS, n->nodeid, 8, 0); if (!r) return c->no_access ? 0 : -12;
+    put_le32(r->in + IN_HEADER, mask);
+    if (real_ids) {
+        struct credentials* who = credentials_current();
+        put_le32(r->in + 24, credentials_visible_id(credentials_kernel_id(who, false, 0), false)); put_le32(r->in + 28, credentials_visible_id(credentials_kernel_id(who, true, 0), true));
+    }
+    int e = call(c, r); done_with(r, e);
+    if (e == -38) { c->no_access = true; e = 0; }   /* no opinion: allowed, as on Linux */
+    return e;
+}
+/* wait: at umount. The last user of an unlinked file does not wait, and any process may be that: disk_orphan_collect. */
+static void release_handles(struct conn* c, uint32_t index, bool wait) {
     struct node* n = node_at(c, index); if (!n || c->aborted) return;
     for (unsigned which = 0; which < 3; which++) {
         bool open = which == 0 ? n->rfh_open : which == 1 ? n->wfh_open : n->dfh_open;
         if (!open) continue;
         uint64_t fh = which == 0 ? n->rfh : which == 1 ? n->wfh : n->dfh;
         if (which == 0) n->rfh_open = false; else if (which == 1) n->wfh_open = false; else n->dfh_open = false;
+        if (!wait) { drop_handle(c, n->nodeid, fh, which == 2, which == 1 ? 2 : 0); continue; }
         struct request* r = new_request(c, which == 2 ? RELEASEDIR : RELEASE, n->nodeid, 24, 0); if (!r) continue;
         put_le64(r->in + IN_HEADER, fh); put_le32(r->in + IN_HEADER + 8, which == 1 ? 2 : 0);
         if (which == 1) {   /* a FLUSH first, as close(2) would */
@@ -406,7 +482,7 @@ static void release_handles(struct conn* c, uint32_t index) {
 }
 static int64_t do_read(struct conn* c, struct mount* m, fat32_file_t* f, uint64_t offset, uint64_t length, void* buffer) {
     (void)m; if (c->aborted) return -107;
-    struct node* n = node_at(c, f->first); if (!n) return -5;
+    struct node* n = known(c, f->first); if (!n) return -5;
     if ((n->attr.mode & S_IFMT) == S_IFLNK) {   /* the link target */
         struct request* r = new_request(c, READLINK, n->nodeid, 0, 4096); if (!r) return -12;
         int e = call(c, r); int64_t result = e;
@@ -455,7 +531,7 @@ static int64_t do_write(struct conn* c, struct mount* m, fat32_file_t* f, uint64
     return (int64_t)done;
 }
 static int setattr(struct conn* c, uint32_t index, uint32_t valid, const struct mount_attr* a, uint64_t size) {
-    struct node* n = node_at(c, index); if (!n) return -5;
+    struct node* n = known(c, index); if (!n) return -5;
     struct request* r = new_request(c, SETATTR, n->nodeid, 88, sizeof(struct fuse_attr_out)); if (!r) return -12;
     uint8_t* in = r->in + IN_HEADER;
     if (n->wfh_open && (valid & 8)) { valid |= 64; put_le64(in + 8, n->wfh); }
@@ -466,7 +542,7 @@ static int setattr(struct conn* c, uint32_t index, uint32_t valid, const struct 
         put_le32(in + 68, a->mode); put_le32(in + 76, credentials_visible_id(a->uid, false)); put_le32(in + 80, credentials_visible_id(a->gid, true));
     }
     int e = call(c, r);
-    if (!e && r->out_length >= sizeof(struct fuse_attr_out)) { struct fuse_attr_out* o = (void*)r->out; n = node_at(c, index); n->attr = o->attr; n->attr_expire = expiry(o->attr_valid, o->attr_valid_nsec); }
+    if (!e && r->out_length >= sizeof(struct fuse_attr_out)) { struct fuse_attr_out* o = (void*)r->out; e = take_attr(node_at(c, index), &o->attr, o->attr_valid, o->attr_valid_nsec); }
     done_with(r, e); return e;
 }
 static int do_truncate(struct conn* c, struct mount* m, fat32_file_t* f, uint64_t size) {
@@ -485,19 +561,14 @@ static int do_setattr(struct conn* c, struct mount* m, fat32_file_t* f, const st
     if (a->valid & EXT4_ATTR_CTIME) valid |= 1024;
     if (!valid) return 0;
     int e = setattr(c, f->first, valid, a, a->size);
-    if (!e) { char name[FAT32_LFN_MAX + 1]; strcpy(name, f->name); fill(c, f->first, f); strcpy(f->name, name); }
+    if (!e) { char name[FAT32_LFN_MAX + 1]; bool detached = f->detached; strcpy(name, f->name); fill(c, f->first, f); strcpy(f->name, name); f->detached = detached; }
     return e;
 }
 static int do_readdir(struct conn* c, struct mount* m, const fat32_file_t* dir, uint64_t* cookie, fat32_file_t* out) {
     (void)m; if (c->aborted) return -107;
-    struct node* n = node_at(c, dir->first); if (!n) return -5;
+    struct node* n = known(c, dir->first); if (!n) return -5;
     if ((n->attr.mode & S_IFMT) != S_IFDIR) return -20;
-    if (!n->dfh_open) {
-        struct request* r = new_request(c, OPENDIR, n->nodeid, 8, 16); if (!r) return -12;
-        int e = call(c, r); if (!e && r->out_length < 16) e = -5;
-        if (!e) { n = node_at(c, dir->first); n->dfh = get_le64(r->out); n->dfh_open = true; }
-        done_with(r, e); if (e) return e;
-    }
+    if (!n->dfh_open) { int e = ask_open(c, dir->first, 2); if (e) return e; }
     for (;;) {
         n = node_at(c, dir->first);
         struct request* r = new_request(c, READDIR, n->nodeid, 40, 4096); if (!r) return -12;
@@ -509,6 +580,8 @@ static int do_readdir(struct conn* c, struct mount* m, const fat32_file_t* dir, 
             uint64_t ino = get_le64(r->out + at), off = get_le64(r->out + at + 8); uint32_t length = get_le32(r->out + at + 16), type = get_le32(r->out + at + 20);
             if (!length || length > 255 || at + 24 + length > r->out_length) { result = -5; break; }
             char name[256]; memcpy(name, r->out + at + 24, length); name[length] = 0;
+            for (const char* p = name; *p; p++) if (*p == '/') result = -5;   /* a name, not a path (Linux: EIO) */
+            if (result) break;
             at += (24 + length + 7) & ~7u;
             *cookie = off;
             if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
@@ -536,13 +609,11 @@ static int make(struct conn* c, struct mount* m, const char* path, uint32_t opco
     if (opcode == MKNOD) { put_le32(in, mode); put_le32(in + 4, rdev); put_le32(in + 8, umask); memcpy(in + 16, name, nl); }
     else if (opcode == MKDIR) { put_le32(in, mode); put_le32(in + 4, umask); memcpy(in + 8, name, nl); }
     else if (opcode == SYMLINK) { memcpy(in, name, nl); memcpy(in + nl, target, tl); }
-    else { put_le32(in, 0x41 /* O_CREAT|O_WRONLY */ | 0x80); put_le32(in + 4, mode); put_le32(in + 8, umask); memcpy(in + 16, name, nl); }
+    else { put_le32(in, 0x42 /* O_CREAT|O_RDWR */ | 0x80); put_le32(in + 4, mode); put_le32(in + 8, umask); memcpy(in + 16, name, nl); }
     e = call(c, r);
     uint32_t index = 0;
     if (!e) e = entry_reply(c, parent, name, r, &index);
-    if (!e && opcode == CREATE && r->out_length >= sizeof(struct fuse_entry_out) + 16) {   /* keep the handle as this node's write handle */
-        struct node* n = node_at(c, index); n->wfh = get_le64(r->out + sizeof(struct fuse_entry_out)); n->wfh_open = true;
-    }
+    if (!e && opcode == CREATE && r->out_length >= sizeof(struct fuse_entry_out) + 16) keep_handle(c, index, 1, get_le64(r->out + sizeof(struct fuse_entry_out)));
     done_with(r, e);
     if (!e) fill(c, index, out);
     return e;
@@ -567,6 +638,7 @@ static int do_unlink(struct conn* c, struct mount* m, const char* path, int dire
     bool dir = (node_at(c, index)->attr.mode & S_IFMT) == S_IFDIR;
     if (directory == 1 && !dir) return -20;
     if (directory == 0 && dir) return -21;
+    if (!known(c, parent)) return -2;
     unsigned nl = strlen(name) + 1;
     struct request* r = new_request(c, dir ? RMDIR : UNLINK, node_at(c, parent)->nodeid, nl, 0); if (!r) return -12;
     memcpy(r->in + IN_HEADER, name, nl);
@@ -579,7 +651,7 @@ static int do_unlink(struct conn* c, struct mount* m, const char* path, int dire
 static int do_release(struct conn* c, struct mount* m, fat32_file_t* f) {
     (void)m;
     if (!f->detached || !node_at(c, f->first)) return 0;
-    release_handles(c, f->first);
+    release_handles(c, f->first, false);
     struct node* n = node_at(c, f->first);
     if (n->nlookup) { send_forget(c, n->nodeid, n->nlookup); n->nlookup = 0; }
     return 0;
@@ -597,6 +669,7 @@ static int do_rename(struct conn* c, struct mount* m, const char* from, const ch
      * RENAME; only RENAME_EXCHANGE and RENAME_WHITEOUT need the daemon's RENAME2. */
     if ((flags & 1) && exists) return -17;
     if (flags & 1) flags &= ~1u;
+    if (!known(c, sp) || !known(c, tp)) return -2;
     bool v2 = flags != 0;
     struct request* r = new_request(c, v2 ? RENAME2 : RENAME, node_at(c, sp)->nodeid, (v2 ? 16 : 8) + a + b, 0); if (!r) return -12;
     uint8_t* in = r->in + IN_HEADER; put_le64(in, node_at(c, tp)->nodeid);
@@ -615,7 +688,7 @@ static int do_rename(struct conn* c, struct mount* m, const char* from, const ch
 static int do_link(struct conn* c, struct mount* m, fat32_file_t* f, const char* path) {
     (void)m; if (c->aborted) return -107;
     uint32_t parent; const char* leaf; int e = walk(c, path, &parent, &leaf, true); if (e) return e;
-    char name[256]; leaf_copy(leaf, name); unsigned nl = strlen(name) + 1;
+    char name[256]; leaf_copy(leaf, name); unsigned nl = strlen(name) + 1; if (!known(c, f->first)) return -2;
     struct request* r = new_request(c, LINK, node_at(c, parent)->nodeid, 8 + nl, sizeof(struct fuse_entry_out)); if (!r) return -12;
     put_le64(r->in + IN_HEADER, node_at(c, f->first)->nodeid); memcpy(r->in + IN_HEADER + 8, name, nl);
     e = call(c, r); uint32_t index;
@@ -656,7 +729,7 @@ static int do_fallocate(struct conn* c, struct mount* m, fat32_file_t* f, unsign
 /* op: 0 get, 1 set, 2 list, 3 remove (mount.c convention) */
 static int64_t do_xattr(struct conn* c, struct mount* m, fat32_file_t* f, unsigned op, const char* name, void* value, uint64_t size, unsigned flags) {
     (void)m; if (c->aborted) return -107;
-    struct node* n = node_at(c, f->first); if (!n) return -5;
+    struct node* n = known(c, f->first); if (!n) return -5;
     unsigned nl = name ? strlen(name) + 1 : 0;
     if (size > 65536) size = 65536;
     struct request* r;
@@ -692,6 +765,8 @@ static int fu_statfs(struct mount* m, struct mount_statfs* s) { struct conn* c =
 static int fu_fsync(struct mount* m, fat32_file_t* f) { struct conn* c = hold(m); if (!c) return -107; int r = do_fsync(c, m, f); put(c); return r; }
 static int fu_fallocate(struct mount* m, fat32_file_t* f, unsigned mode, uint64_t offset, uint64_t length) { struct conn* c = hold(m); if (!c) return -107; int r = do_fallocate(c, m, f, mode, offset, length); put(c); return r; }
 static int64_t fu_xattr(struct mount* m, fat32_file_t* f, unsigned op, const char* name, void* value, uint64_t size, unsigned flags) { struct conn* c = hold(m); if (!c) return -107; int64_t r = do_xattr(c, m, f, op, name, value, size, flags); put(c); return r; }
+int fuse_open(struct mount* m, const fat32_file_t* f, uint64_t flags) { struct conn* c = hold(m); if (!c) return -107; int r = do_open(c, f, flags); put(c); return r; }
+int fuse_access(struct mount* m, const fat32_file_t* f, unsigned mask, bool real_ids) { struct conn* c = hold(m); if (!c) return -107; int r = do_access(c, f, mask, real_ids); put(c); return r; }
 static void show_options(struct conn* c, struct mount* m, const char* type) {
     m->options[0] = 0; char* o = m->options;
     strcat(o, "user_id="); append_u64(o, credentials_visible_id(c->owner_uid, false));
@@ -725,7 +800,7 @@ static int fu_mount_common(struct mount* m, char* options, bool block) {
     if (!f || kernel_file_device(f, &reader) != (int)fuse_device || !conn_of(reader)) return -22;
     struct conn* c = conn_of(reader);
     if (c->mounted || c->initialized || c->aborted) return -22;
-    if (!c->chunks) { uint32_t root; int e = new_node(c, 1, 0, "", &root); if (e) return e; }
+    if (!c->chunks) { uint32_t root; int e = new_node(c, 1, 0, S_IFDIR, 0, "", &root); if (e) return e; }
     struct node* root = node_at(c, 0); root->nlookup = 0; root->attr.mode = rootmode; root->attr.ino = 1; root->attr.nlink = 2;
     root->attr.uid = credentials_visible_id(uid, false); root->attr.gid = credentials_visible_id(gid, true); root->entry_expire = ~0ULL;
     c->mounted = true; c->m = m; c->owner_uid = uid; c->owner_gid = gid; c->rootmode = rootmode; c->max_read = max_read; c->block = block;
@@ -744,7 +819,7 @@ static int fub_mount(struct mount* m, char* options) { return fu_mount_common(m,
 static int fu_unmount(struct mount* m, bool force) {
     struct conn* c = hold(m); if (!c) return 0;
     if (!c->aborted && !force) {
-        for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i);
+        for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i, true);
         if (c->block && c->initialized) { struct request* r = new_request(c, DESTROY, 0, 0, 0); if (r) { int e = call(c, r); done_with(r, e); } }
     }
     c->mounted = false; c->m = NULL; m->sb = NULL;

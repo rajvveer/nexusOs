@@ -36,7 +36,7 @@ int disk_inode_reserve(unsigned count) {
     page->next = identities; identities = page; return 0;
 }
 void disk_inode_rekey(const fat32_file_t* old, fat32_file_t* moved) {
-    if (old->ino) { if (moved) moved->native_ino = old->native_ino; return; } /* ext4 inode numbers never move */
+    if (old->ino || old->mount) { if (moved) moved->native_ino = old->native_ino; return; } /* ext4 inode numbers never move; a mount's files have their driver's identity, and the slots below are the root's */
     uint64_t inode = disk_inode_id(old);
     if (moved && slot(old) == slot(moved)) { moved->native_ino = inode; return; }
     if (generation == ~0ULL) panic("inode generation overflow");
