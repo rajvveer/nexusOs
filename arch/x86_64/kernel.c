@@ -618,7 +618,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
     uint64_t va = address & ~(PAGE - 1);
     uint64_t* slot = pte(process_root, va, true);
     if (!slot) { if (task_exiting()) return false; reclaim_direct(1); return true; }   /* no page-table page: reclaim, retry */
-    if (block_io_busy() && (a->memory || a->file_backed || a->image_segment || swap_entry_is(*slot))) {
+    if (block_io_blocked() && (a->memory || a->file_backed || a->image_segment || swap_entry_is(*slot))) {
         block_io_barrier(); return true;   /* may read a file or swap: after the sleeping owner, with fresh state */
     }
     if (memory_pressure()) reclaim_wake();
