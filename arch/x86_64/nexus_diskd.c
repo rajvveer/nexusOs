@@ -61,6 +61,7 @@
 #define AUTH_DIALOG "/bin/aurora-app"
 #define ANSWER_SECONDS 120   /* how long a password dialog may wait for the user */
 #define CHILDREN_MAX DISKD_CLIENTS_MAX
+#define PR_NEXUS_SEAT 0x4E585301   /* the user who has the screen (seat.c) */
 #define A "org.freedesktop.udisks2."
 static void wipe(void* p, size_t n) { volatile char* c = p; while (n--) *c++ = 0; }
 
@@ -302,7 +303,6 @@ static int authorize(unsigned uid, pid_t pid, const char* action, const char* pa
 }
 
 /* ---------------------------------------------------------------- the request being served */
-#define PR_NEXUS_SEAT 0x4E585301   /* the user who has the screen (seat.c) */
 static int client = -1; static unsigned peer_uid; static pid_t peer_pid; static gid_t peer_gid; static char peer_name[64];
 static const char* password; static const char* passphrase;
 static char op[16], arg1[128];

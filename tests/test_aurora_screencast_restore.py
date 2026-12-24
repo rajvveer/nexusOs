@@ -5,7 +5,7 @@ python -I tests/test_aurora_screencast_restore.py [WORK] [--disk DESKTOP64.img] 
 
 The desktop disk (read only; media_install.py --groups screencast) boots with this tree's Aurora, portal backend and
 portal-test (arch/x86_64/portal_test_user.c "screencast-restore"):
-  1. ScreenCast with persist_mode 2: Aurora's picker asks, Enter shares the screen; the response carries a restore token;
+  1. ScreenCast with persist_mode 2: Aurora's picker asks, Tab and Enter share the screen; the response carries a restore token;
   2. the same with that token: no picker, the screen is shared at once;
   3. again: persist_mode 2 keeps the permission until revoked (xdg-desktop-portal's permission store), still no picker;
 no kernel or user fault.
