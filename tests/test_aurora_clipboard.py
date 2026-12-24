@@ -2,8 +2,8 @@
 
 python -I tests/test_aurora_clipboard.py [WORK] [--disk DESKTOP64.img] [--tcg] [--smp N]
 
-The desktop disk (a writable sparse copy) gets out/desktop.elf, aurora-app and /bin/cliptest; one boot with automatic
-login runs "cliptest script": it copies "first copied text", "second copied text", then "hunter2-secret" offered with
+A qcow2 overlay on the desktop disk (which is only read) gets out/desktop.elf, aurora-app and /bin/cliptest; one boot with
+automatic login runs "cliptest script": it copies "first copied text", "second copied text", then "hunter2-secret" offered with
 x-kde-passwordManagerHint (a password manager's copy) and prints Aurora's history:
   * the two plain copies are kept (newest first), the password manager's copy is not (and never in Aurora's log);
   * Super+V opens the picker with 2 entries; Down + Enter puts "first copied text" back on the clipboard, the picker
@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 import nexus_paths  # noqa: E402
 import desk_vm  # noqa: E402
-import aurora_vm  # noqa: E402
+import overlay_stage  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
@@ -30,9 +30,10 @@ DISK = Path(argv[argv.index('--disk') + 1]) if '--disk' in argv else nexus_paths
 SMP = int(argv[argv.index('--smp') + 1]) if '--smp' in argv else 2
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 WORK.mkdir(parents=True, exist_ok=True)
-aurora_vm.stage(DISK, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'bin/cliptest': OUT / 'clip_user.elf',
-                       'nexus/desktop.args': '--aurora\n/bin/cliptest\nscript\n400\n',
-                       'home/nexus/.aurora/login.conf': 'autologin=1\nlock_after=0\nlock_on_sleep=1\n'})
+stage_dir = WORK / 'stage'; stage_dir.mkdir(exist_ok=True); overlay = stage_dir / 'overlay.qcow2'; overlay.unlink(missing_ok=True)
+overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'bin/cliptest': OUT / 'clip_user.elf',
+                                    'nexus/desktop.args': b'--aurora\n/bin/cliptest\nscript\n400\n',
+                                    'home/nexus/.aurora/login.conf': b'autologin=1\nlock_after=0\nlock_on_sleep=1\n'})
 checks = []
 
 
@@ -45,7 +46,7 @@ def super_v(vm):
     vm.key('meta_l', True); time.sleep(.1); vm.tap('v'); time.sleep(.1); vm.key('meta_l', False); time.sleep(.3)
 
 
-vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[])
+vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay)
 try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
     vm.wait(r'\[64\] CLIPTEST script done', seconds=180, fail=None); time.sleep(1)
@@ -89,9 +90,7 @@ except Exception as error:   # noqa: BLE001
     try: vm.shot('failure')
     except Exception: pass
 finally:
-    vm.close()
-    # the desk disk is shared by the desk tests: leave no login options or test program behind
-    aurora_vm.module('clip_fatput', ROOT / 'userland/fatput.py').edit(['fatput', str(DISK), 'rm', 'home/nexus/.aurora/login.conf', 'rm', 'bin/cliptest'])
+    vm.close(); overlay.unlink(missing_ok=True)
 ok = checks and all(c[1] for c in checks)
 print('RESULT', 'PASS' if ok else 'FAIL', len(checks), 'checks', flush=True)
 sys.exit(0 if ok else 1)
