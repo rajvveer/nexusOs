@@ -113,7 +113,7 @@ int mount_space_create(void) {
             return -12;
         }
         *c = *m;
-        c->namespace_id = slot; c->next = NULL; c->part = NULL; c->created_dir = false;
+        c->namespace_id = slot; c->next = NULL; c->part = NULL; c->created_dir = c->going = c->frozen = false;   /* (an unmount or a device's suspend is the original's) */
         if (m->ops && !m->bound) { c->bound = m; c->subdir[0] = 0; c->sb = NULL; }   /* a driver mount: bind its root */
         c->id = new_id();
         c->parent = m->parent;
@@ -760,7 +760,7 @@ static void link_mount(struct mount* m) {   /* at the tail of the list and of it
 static void copy_into(const struct mount* m, unsigned w, const char* path, unsigned parent) {
     struct mount* k = mount_total < MAX_MOUNTS && strlen(path) < FAT32_PATH_MAX ? (void*)arena_alloc(sizeof(*k)) : NULL;
     if (!k) return;
-    *k = *m; k->namespace_id = w; k->part = NULL; k->created_dir = false; k->next = NULL; k->parent = parent;
+    *k = *m; k->namespace_id = w; k->part = NULL; k->created_dir = k->going = k->frozen = false; k->next = NULL; k->parent = parent;
     if (m->ops && !m->bound) { k->bound = (struct mount*)m; k->subdir[0] = 0; k->sb = NULL; }
     strcpy(k->path, path); k->path_length = strlen(path); basename_of(path, k->root_name);
     k->id = new_id();
@@ -950,7 +950,7 @@ static int mount_bind(const char* source, const char* target, uint64_t flags) {
         if (!in_view(c) || c->detached || strncmp(c->path, source, n) || c->path[n] != '/' || strlen(target) + strlen(c->path + n) >= sizeof(path)) continue;
         strcpy(path, target); strcat(path, c->path + n);
         struct mount* k = (void*)arena_alloc(sizeof(*k)); if (!k) break;
-        *k = *c; k->id = 0; k->part = NULL; k->created_dir = false;
+        *k = *c; k->part = NULL; k->created_dir = k->going = k->frozen = false; k->id = 0;
         if (c->ops && !c->bound) { k->bound = c; k->subdir[0] = 0; k->sb = NULL; }
         if (attach(k, path)) { arena_free((uint64_t)k, sizeof(*k)); break; }
     }
@@ -1321,6 +1321,14 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
     if ((error = mnt_parent_access(path))) return error;
     return mnt_create_node(path, type | ((uint32_t)mode & 07777), (uint32_t)dev, NULL, &file);
 }
+/* A punched or zeroed range reads as zeros through the page cache and every mapping too. */
+static void cache_zero(struct memory_file* cache, uint64_t offset, uint64_t end) {
+    for (uint64_t at = offset & ~4095ULL; at < end && at < cache->size; at += 4096) {
+        uint64_t frame = memory_file_page(cache, at / 4096, false); if (!frame) continue;
+        uint64_t from = at < offset ? offset - at : 0, to = end - at < 4096 ? end - at : 4096;
+        memset((uint8_t*)phys_to_virt(frame) + from, 0, to - from);
+    }
+}
 int64_t fsext_call(struct registers* registers);
 int64_t mnt_vfs_call(struct registers* r) {
     if (!mount_syscall_targets_mount(r)) return vfs_call(r);
@@ -1375,15 +1383,18 @@ int64_t mnt_vfs_call(struct registers* r) {
         struct open_file* f = kernel_file(r->rdi); if (!f) return -9;
         fat32_file_t* disk = kernel_file_disk(f); if (!disk) return -19;
         if ((int64_t)r->rdx < 0 || (int64_t)r->r10 <= 0) return -22;
+        if (!(fd_status_flags(f) & 3)) return -9;   /* only through a descriptor open for writing (O_PATH: no bits), as do_fallocate in vfs.c */
+        if (!(r->rsi & 1) && r->rdx + r->r10 > task_file_size_limit()) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }   /* RLIMIT_FSIZE */
         if (disk->is_dir) return -21;
-        struct mount* m = mount_by_id(disk->mount); if (!m) return -5;
-        if (readonly(m)) return -30;
-        if (!m->ops->fallocate) return -95;
         struct memory_file* cache = kernel_file_memory(f);
         if (cache) { int e = memory_file_sync(cache, 0, ~0ULL); if (e) return e; *disk = cache->disk; }
+        struct mount* m = mount_by_id(disk->mount); if (!m || m->dead) return -5;   /* after the write-back, which may wait */
+        if (readonly(m)) return -30;
+        if (!m->ops->fallocate) return -95;
         int e = m->ops->fallocate(m, disk, (unsigned)r->rsi, r->rdx, r->r10); disk->mount = m->id;
         if (e) return e;
         if (cache) { cache->disk = *disk; if (disk->size > cache->size) { cache->size = disk->size; cache->valid_size = disk->size; } }
+        if (cache && (r->rsi & 0x12)) cache_zero(cache, r->rdx, r->rdx + r->r10);
         file_refresh_views(disk); return 0;
     }
     }

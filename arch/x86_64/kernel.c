@@ -599,12 +599,16 @@ static int area_unmap(uint64_t start, uint64_t end) {
     if (!area_split(start) || !area_split(end)) return -12;
     page_change(process_root, 3, 0, start, end, -1);
     space_flush(active_space); /* before the freed frames can be reused */
-    struct vm_area** link = &areas;
-    while (*link) {
+    /* All of them leave the list before the first one is released: the last user of an unlinked file waits for the disk
+     * or for a FUSE daemon, and other threads of the program change the list meanwhile. */
+    struct vm_area* gone = NULL;
+    for (struct vm_area** link = &areas; *link;) {
         struct vm_area* a = *link;
-        if (a->start >= start && a->end <= end) { *link = a->next; area_release(a); }
-        else link = &a->next;
+        if (a->start < start || a->end > end) { link = &a->next; continue; }
+        *link = a->next; a->next = gone; gone = a;
+        if (active_space->lookup_hint == a) active_space->lookup_hint = NULL;
     }
+    while (gone) { struct vm_area* a = gone; gone = a->next; area_release(a); }
     return 0;
 }
 static bool page_file_read(fat32_file_t* file, uint32_t offset, uint32_t count, void* output) {
@@ -1999,10 +2003,6 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
         if (!a->memory) { area_release(a); return -12; }
         a->memory->size = length; memory_file_swappable(a->memory);
     }
-    if (fixed) {
-        int error = area_unmap(address, address + length);
-        if (error) { area_release(a); return error; }
-    }
     a->start = address; a->end = address + length; a->prot = (unsigned)prot;
     a->shared = shared; a->may_write = may_write;
     if (a->memory && shared && may_write) a->memory->writable_maps++;
@@ -2018,6 +2018,11 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
         a->physical_cache = blob_cache == 2 ? UNCACHED : 0;
         device_physical_retain(blob_token);
     }
+    if (fixed) do {   /* the new area holds and counts what its release gives back; the unmap may sleep (write-back, the
+                       * last user of a file): another thread may map here meanwhile, the file may be renamed (below) */
+        int error = area_unmap(address, address + length);
+        if (error) { area_release(a); return error; }
+    } while (!area_free(address, address + length));
     if (file && file->kind == FD_FILE) { a->file_backed = true; a->file = file->file; a->offset = offset; }
     if (file && (file->kind == FD_FILE || file->kind == FD_MEMORY)) strcpy(a->path, file->path);
     else if (device) strcpy(a->path, "/dev/fb0");
@@ -2062,7 +2067,10 @@ static bool area_mergeable(const struct vm_area* a, const struct vm_area* b) {
 static void areas_merge(uint64_t start, uint64_t end) {
     for (struct vm_area* a = areas; a && a->start <= end;) {
         struct vm_area* b = a->next;
-        if (b && a->end >= start && area_mergeable(a, b)) { a->end = b->end; a->next = b->next; area_release(b); continue; }
+        if (b && a->end >= start && area_mergeable(a, b)) {   /* nothing behind b: only its record goes (area_release may sleep) */
+            a->end = b->end; a->next = b->next; if (active_space->lookup_hint == b) active_space->lookup_hint = NULL;
+            page_free((uint64_t)b); continue;
+        }
         a = b;
     }
 }
@@ -2105,7 +2113,9 @@ static int64_t memory_remap(uint64_t old, uint64_t old_size, uint64_t new_size, 
     if (fixed && ((target & (PAGE - 1)) || !user_range(target, new_size) || (target < old + old_size && old < target + new_size))) return -22;
     if (keep && old_size != new_size) return -22;
     if (!user_range(old, old_size ? old_size : PAGE)) return -14;
-    struct vm_area* a = area_find(old);
+    struct vm_area* a;
+again:
+    a = area_find(old);
     if (!a || old + (old_size ? old_size : PAGE) > a->end) return -14;
     if (a->framebuffer) return -22;
     if (!old_size && (!a->shared || !a->memory || !may_move)) return -22;
@@ -2133,7 +2143,10 @@ static int64_t memory_remap(uint64_t old, uint64_t old_size, uint64_t new_size, 
             destination = v->end;
         }
         if (!user_range(destination, new_size)) return -12;
-    } else { int error = area_unmap(target, target + new_size); if (error) return error; }
+    } else {
+        uint64_t yields = task_yields(); int error = area_unmap(target, target + new_size); if (error) return error;
+        if (task_yields() != yields) goto again;   /* it slept (write-back, the last user of a file): the mappings may have changed */
+    }
     /* Page tables for every present source page first, so the move itself cannot fail. */
     for (uint64_t va = old; va < old + old_size;) {
         uint64_t* from = pte(process_root, va, false);
@@ -2408,9 +2421,12 @@ static int memory_advise(uint64_t address, uint64_t length, uint64_t advice) {
         if (a->framebuffer && (advice == 4 || advice == 8)) return -22;
         cursor = a->end < end ? a->end : end;
     }
-    if (advice == 9) for (cursor = address; cursor < end;) {
-        struct vm_area* a = area_find(cursor); uint64_t stop = a->end < end ? a->end : end;
-        int error = memory_file_punch(a->memory, a->offset + cursor - a->start, stop - cursor); if (error) return error;
+    if (advice == 9) for (cursor = address; cursor < end;) {   /* a punch may sleep (a swapped page): looked up and checked again */
+        struct vm_area* a = area_find(cursor);
+        if (!a || !a->memory || a->image_segment || !a->shared || !a->may_write || a->device_memory || a->memory->disk_backed) return -12;
+        uint64_t stop = a->end < end ? a->end : end; struct memory_file* file = a->memory; memory_file_retain(file);
+        int error = memory_file_punch(file, a->offset + cursor - a->start, stop - cursor); memory_file_release(file);
+        if (error) return error;
         cursor = stop;
     }
     if (advice == 4 || advice == 8) {

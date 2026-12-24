@@ -2835,11 +2835,15 @@ Hibernation is not part of this (power agent).
     while another task's prune freed the entry just closed. They go by descriptor number now;
   - a **new description is visible before its call has returned**: another thread may close the number while O_TRUNC waits
     for a FUSE daemon. The openers `call_keep()` it; chdir and truncate check what the number names afterwards;
-  - the socket garbage collector starts again when a discard slept: sockets made meanwhile carry no mark yet.
+  - the socket garbage collector starts again when a discard slept: sockets made meanwhile carry no mark yet;
+  - **unmapping releases files**, and the last user of an unlinked file waits for its disposal: `area_unmap()` takes all
+    areas off the list before it releases the first, mmap(MAP_FIXED) and mremap(MREMAP_FIXED) look at the list again;
+  - the **records of unlinked files** (inode.c `orphans_dispose()`): one task disposes of a record (`busy`); a second close
+    during a FUSE daemon's RELEASE freed it twice.
 - **`test.sleep-delay=N`** (microseconds, off by default): every such point takes a pseudo-random time up to N longer, the
   big lock released (`delay()`, blockio.c). `tests/test_x64_kabi.py` and `test_x64_kabi3.py` pass it with
   `--cmdline test.sleep-delay=2000 --only smp4`; any test does through fw_cfg `opt/nexus/cmdline`. A debug kernel shows
-  more: freed pages are poisoned.
+  more, as freed pages are poisoned: `build.py build --debug`, then `--image arch/x86_64/out/nexus64-debug.img`.
 - Limits that count everything a user holds: RLIMIT_NPROC counts threads, io_uring workers and exits nobody collected, its
   default (and RLIMIT_SIGPENDING's) is memory pages / 64 as in Linux, at most 63408; `fs.pipe-user-pages-soft/-hard` count
   pipe capacity; `fs.file-max` (a tenth of the memory, as every descriptor is a page here; one user gets half) gives ENFILE.

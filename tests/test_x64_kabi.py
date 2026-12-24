@@ -12,9 +12,10 @@ every queued signal, /proc/PID/fdinfo, System V semaphores/message queues/shared
 sysctls and IPC namespaces, Landlock ABI v4 (with seccomp, over fork and exec), the new mount API and an _ALARM timer
 waking suspend-to-idle; then checks that every timer, IPC object, Landlock domain and page was reclaimed.
 Runs on 1, 2 and 4 CPUs (FAT root) and on 2 CPUs with the ext4 root (quotactl ESRCH path).
-Usage: python -I tests/test_x64_kabi.py [WORKDIR] [--only smp1,smp2,smp4,ext4] [--cmdline TEXT]
+Usage: python -I tests/test_x64_kabi.py [WORKDIR] [--only smp1,smp2,smp4,ext4] [--cmdline TEXT] [--image FILE]
   --cmdline TEXT   kernel boot options (fw_cfg), for example test.sleep-delay=2000: every sleep inside a system call takes
                    up to 2 ms longer (blockio.c), which shows state used across a sleep
+  --image FILE     boot this kernel instead of out/nexus64.img: out/nexus64-debug.img after `build.py build --debug`
 """
 from pathlib import Path
 import importlib.util
@@ -32,6 +33,8 @@ only = None
 if '--only' in args: i = args.index('--only'); only = set(args[i + 1].split(',')); del args[i:i + 2]
 cmdline = None
 if '--cmdline' in args: i = args.index('--cmdline'); cmdline = args[i + 1]; del args[i:i + 2]
+image = OUT / 'nexus64.img'
+if '--image' in args: i = args.index('--image'); image = Path(args[i + 1]).resolve(); del args[i:i + 2]
 WORK = Path(args[0]) if args else nexus_paths.runs('native64-kabi')
 WORK.mkdir(parents=True, exist_ok=True)
 
@@ -70,7 +73,7 @@ for tag, smp, root in CASES:
         fs = ext4lib.Writer(str(disk)); fs.ensure_dir(['nexus'], 0o755, 0, 0); fs.put_bytes(b'1', 'nexus/test-kabi', 0o644, 0, 0); fs.close()
     serial = WORK / (tag + '.log'); serial.unlink(missing_ok=True)
     command = [QEMU, '-cpu', 'max', '-m', '512', '-smp', str(smp), '-global', 'PIIX4_PM.disable_s3=0',   # S3: the _ALARM wake case
-               '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
+               '-drive', f'file={image},format=raw,if=floppy,readonly=on',
                '-drive', f'file={disk},format=raw,if=ide',
                '-boot', 'a', '-display', 'none', '-vga', 'none', '-device', 'virtio-vga',
                '-serial', f'file:{serial}', '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4']
