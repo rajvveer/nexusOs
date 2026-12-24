@@ -146,8 +146,10 @@ static void work_init(struct work* w, int type) { blist_init(&w->entry); w->type
 static bool work_queued(const struct work* w) { return !blist_empty(&w->entry); }
 static void work_dequeue(struct work* w) { blist_del(&w->entry); }
 
-struct context { const char* path; unsigned minor; struct node* manager; };
-static struct context contexts[] = {{"/dev/binder", 60, NULL}, {"/dev/hwbinder", 61, NULL}, {"/dev/vndbinder", 62, NULL}};
+/* `manager_uid`: the effective user of the first context manager (`claimed`), as Linux binder_context_mgr_uid. When that
+ * one dies only a process of the same user takes its place, until nobody has the device open any more. */
+struct context { const char* path; unsigned minor; struct node* manager; bool claimed; uint32_t manager_uid; };
+static struct context contexts[] = {{.path = "/dev/binder", .minor = 60}, {.path = "/dev/hwbinder", .minor = 61}, {.path = "/dev/vndbinder", .minor = 62}};
 #define CONTEXTS (sizeof(contexts) / sizeof(contexts[0]))
 
 struct error_work { struct work work; uint32_t cmd; };
@@ -734,8 +736,11 @@ static void binder_release(void* object) {
         if (b->transaction) { b->transaction->buffer = NULL; b->transaction = NULL; }
         b->clear_on_free = false; buffer_free(p, b);
     }
-    if (p->memory) memory_file_release(p->memory);
+    struct context* context = p->context; struct memory_file* memory = p->memory;
     blist_del(&p->link); kfree(p, sizeof(*p));
+    bool open = false; for (struct blist* e = procs.next; e != &procs && !open; e = e->next) open = CONTAINER(e, struct proc, link)->context == context;
+    if (!open) context->claimed = false;
+    if (memory) memory_file_release(memory);
 }
 
 /* ---- BINDER_WRITE_READ ---- */
@@ -992,10 +997,12 @@ static int binder_ioctl(void* object, uint64_t command, uint64_t argument, uint6
         struct flat_binder_object o; memset(&o, 0, sizeof(o));
         if (command == BINDER_SET_CONTEXT_MGR_EXT && (!accessible(argument, sizeof(o), false) || copy_from_user(&o, (const void*)argument, sizeof(o)))) { result = -14; break; }
         if (p->context->manager) { result = -16; break; }
+        uint32_t euid = credentials_kernel_id(credentials_current(), false, 1);
+        if (p->context->claimed && p->context->manager_uid != euid) { result = -1; break; }
         struct node* n = node_get(p, o.binder);   /* one node per object, also when it was sent to somebody before */
         if (!n && !(n = node_new(p, o.binder, o.cookie, o.flags))) { result = -12; break; }
         n->local_weak++; n->local_strong++; n->has_strong = n->has_weak = true;
-        p->context->manager = n; break;
+        p->context->manager = n; p->context->claimed = true; p->context->manager_uid = euid; break;
     }
     case BINDER_THREAD_EXIT: thread_release(p, th, false); return 0;
     case BINDER_VERSION: {

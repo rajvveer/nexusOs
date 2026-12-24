@@ -24,6 +24,8 @@ static int64_t sys(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, 
 static bool capable(unsigned cap) { return credentials_capable(credentials_current(), NULL, cap); }
 uint64_t space_root(struct address_space* space);   /* kernel.c */
 void task_rseq_mark_process(void);                  /* process.c */
+uint64_t task_yields(void);                         /* process.c: changes when the task slept */
+void block_io_breathe(void);                        /* blockio.c */
 
 /* ---- getdents(2): linux_dirent {ino, off, reclen, name[], pad, type} from getdents64 ---- */
 static int64_t getdents_call(uint64_t fd, uint64_t address, uint64_t count) {
@@ -151,7 +153,7 @@ static int nodes_check(uint64_t mask, uint64_t maxnode, bool* only0) {
     }
     return 0;
 }
-static int target_space(int32_t pid, struct address_space** space, bool modify) {
+static int target_space(int32_t pid, struct address_space** space, bool modify) {   /* *space comes held (space_release): the target can end while the caller works */
     if (pid < 0) return -3;
     uint32_t tid = pid ? task_internal_pid((uint32_t)pid) : task_tid();
     struct task_info info; if (!tid || !task_info(tid, false, &info)) return -3;
@@ -159,27 +161,31 @@ static int target_space(int32_t pid, struct address_space** space, bool modify) 
         if (!task_attach_allowed(tid)) return -1;
         if (modify && !capable(23) && info.uid[0] != credentials_id(credentials_current(), false, 1)) return -1;   /* CAP_SYS_NICE */
     }
-    *space = info.space; return 0;
+    if (!info.space) return -3;
+    space_retain(info.space); *space = info.space; return 0;
 }
 static int64_t migrate_pages_call(int32_t pid, uint64_t maxnode, uint64_t old_nodes, uint64_t new_nodes) {
     bool only0; int e = nodes_check(old_nodes, maxnode, &only0); if (e) return e;
     e = nodes_check(new_nodes, maxnode, &only0); if (e) return e;
     if (!only0) return -22;   /* new nodes must be online (node 0) */
     struct address_space* space; e = target_space(pid, &space, true); if (e) return e;
-    return 0;   /* every page is on node 0: none left unmoved */
+    space_release(space); return 0;   /* every page is on node 0: none left unmoved */
 }
 static int64_t move_pages_call(int32_t pid, uint64_t count, uint64_t pages, uint64_t nodes, uint64_t status, uint32_t flags) {
     if (flags & ~6U) return -22;   /* MPOL_MF_MOVE | MPOL_MF_MOVE_ALL */
     if ((flags & 4) && !capable(23)) return -1;
-    struct address_space* space; int e = target_space(pid, &space, true); if (e) return e;
     if (count > 0x7FFFFFFF / 8) return -22;
-    for (uint64_t i = 0; i < count; i++) {
-        uint64_t page; if (copy_from_user(&page, (const void*)(pages + i * 8), 8)) return -14;
-        if (nodes) { int32_t node; if (copy_from_user(&node, (const void*)(nodes + i * 4), 4)) return -14; if (node != 0) return -19; }
-        uint8_t probe; int32_t state = space_access(space, page & ~4095ULL, &probe, 1, false) == 1 ? 0 : -14;
-        if (status && uput32(status + i * 4, (uint32_t)state)) return -14;
+    struct address_space* space; int e = target_space(pid, &space, true); if (e) return e;
+    int64_t result = 0;
+    for (uint64_t i = 0; i < count && !result; i++) {
+        if (i && !(i & 1023)) { if (task_exiting() || signals_fatal_pending()) { result = -4; break; } block_io_breathe(); }   /* a long list: others get their turn */
+        uint64_t page; int32_t node = 0; uint8_t probe;
+        if (copy_from_user(&page, (const void*)(pages + i * 8), 8) || (nodes && copy_from_user(&node, (const void*)(nodes + i * 4), 4))) { result = -14; break; }
+        if (node != 0) { result = -19; break; }
+        int32_t state = space_access(space, page & ~4095ULL, &probe, 1, false) == 1 ? 0 : -14;
+        if (status && uput32(status + i * 4, (uint32_t)state)) result = -14;
     }
-    return 0;
+    space_release(space); return result;
 }
 /* ---- robust futex lists (set_robust_list / get_robust_list, exit-time recovery) ---- */
 struct robust { struct robust* next; uint32_t tid; uint64_t head; };
@@ -459,9 +465,9 @@ static int64_t open_by_handle_call(int32_t mount_fd, uint64_t address, uint32_t 
     uint64_t inode; uint32_t dev; memcpy(&inode, payload, 8); memcpy(&dev, payload + 8, 4);
     for (unsigned i = 0; i < HANDLES; i++) {
         if (handles[i].inode != inode || handles[i].dev != dev || !handles[i].path[0]) continue;
-        struct linux_stat st; char path[FAT32_PATH_MAX]; strcpy(path, handles[i].path);
+        struct linux_stat st; char path[FAT32_PATH_MAX]; strcpy(path, handles[i].path); uint64_t yields = task_yields();
         if (native_path_stat(path, NULL, false, &st) || st.ino != inode || st.dev != dev) continue;   /* gone or replaced */
-        return kernel_open_path(path, flags | 0x20000, 0);   /* the object itself, never a symlink's target */
+        int fd = kernel_open_path(path, flags | 0x20000, 0, yields); return fd == -11 && !(flags & 0x800) ? -116 : fd;   /* the object itself, never a symlink's target */
     }
     return -116;
 }

@@ -363,6 +363,7 @@ static int64_t timer_create_call(int32_t clock, uint64_t event_address, uint64_t
         if (!receiver || !task_alive(receiver) || task_process_id(receiver) != task_pid()) return -22;
     } else if (event.notify != SIGEV_SIGNAL && event.notify != SIGEV_THREAD && event.notify != SIGEV_NONE) return -22;
     if (event.notify != SIGEV_NONE && (event.signo <= 0 || event.signo > 64)) return -22;
+    if (!accessible(id_address, 4, true)) return -14;   /* before the timer exists: another thread can guess its number */
     struct timer_process* record = process_record(task_pid(), true); if (!record) return -11;
     uint32_t charged = 0;   /* the timer's signal is preallocated against the caller's RLIMIT_SIGPENDING (Linux) */
     struct ktimer* t = timers_total < TIMERS_MAX && sigpending_charge_current(&charged) ? kslab_alloc(&timer_slab) : NULL;
@@ -375,7 +376,6 @@ static int64_t timer_create_call(int32_t clock, uint64_t event_address, uint64_t
     t->notify = (uint8_t)event.notify; t->measured = measured; t->cpu_thread = thread_clock; t->receiver = receiver;
     t->signo = event.signo; t->sigval = event_address ? event.value : (uint64_t)(uint32_t)id;
     hash_insert(t);
-    if (!accessible(id_address, 4, true)) { timer_destroy(t); return -14; }
     if (uput32(id_address, (uint32_t)id)) { timer_destroy(t); return -14; }
     return 0;
 }

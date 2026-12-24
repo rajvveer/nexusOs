@@ -2817,12 +2817,12 @@ int path_moved(char* path, const char* from, const char* to, bool apply) {
     if (apply) { char tail[FAT32_PATH_MAX]; strcpy(tail, path + old); strcpy(path, to); strcat(path, tail); }
     return 0;
 }
-static int file_paths_moved(const fat32_file_t* file, const char* from, const char* to, bool apply) {
+static int file_paths_moved(const fat32_file_t* file, const char* from, const char* to, bool apply) {   /* apply: always 0; a file opened since the check whose new path is too long keeps the old text */
     for (struct open_file* f = files; f; f = f->next) {
         if (f->description || !f->references || f->kind != FD_FILE) continue;
         if (!file->is_dir && !same_file(file, &f->file)) continue;
         if (f->file.detached && !strcmp(f->path, from)) continue;
-        int error = path_moved(f->path, from, to, apply); if (error) return error;
+        int error = path_moved(f->path, from, to, apply); if (error && !apply) return error;
     }
     return task_files_moved(from, to, disk_inode_id(file), file->is_dir, apply);
 }
@@ -2924,7 +2924,7 @@ static int file_rename(uint64_t old_dir, uint64_t old_address, uint64_t new_dir,
     if (exists) file_retired(owner, &target, &replaced, to);
     moved.native_ino = source.native_ino;
     file_views_moved(&source, &moved);
-    if (file_paths_moved(&source, from, to, true)) panic("rename path changed after validation");
+    file_paths_moved(&source, from, to, true);
     disk_inode_rekey(&source, &moved); disk_orphan_collect();
     if (inotify_watches) {
         uint32_t cookie = inotify_cookie();
@@ -3242,11 +3242,13 @@ int kernel_readlink(const char* path, char* target, unsigned capacity) {   /* op
     if ((unsigned)length >= capacity) return -36;
     memcpy(target, text, (unsigned)length); target[length] = 0; return length;
 }
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (kabi3.c): an absolute path it resolved */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode, uint64_t yields) {   /* openat2 (kabi3.c): an absolute path it resolved since task_yields() was `yields` */
+    char walked[FAT32_PATH_MAX]; strcpy(walked, path);
     if (!path[0]) return -2;
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound; open_mode = (uint32_t)mode;
     int error = path_at_bound((uint64_t)-100, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
+    if (!error && task_yields() != yields && strcmp(path, walked)) error = -11;   /* others ran, and a part of the path has become a symbolic link */
     return error ? error : file_open_resolved(path, flags, bound, false, mode);
 }
 struct open_file* kernel_file(uint64_t fd) { return file_get(fd); }

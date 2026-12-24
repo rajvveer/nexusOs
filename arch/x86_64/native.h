@@ -1169,11 +1169,12 @@ void event_hook_remove(struct poll_hook* hook);
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode);           /* kernel.c: open(2) of a resolved absolute path */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode, uint64_t yields);   /* kernel.c: open(2) of a resolved absolute path; `yields`: task_yields() before it was resolved */
 int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
 int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
 struct open_file* iouring_fixed_file(uint64_t fd);
 struct memory_file* iouring_mapping(struct open_file* description, uint64_t* offset, uint64_t length);
+bool iouring_descriptor(struct open_file* description);
 bool fd_nowait_capable(struct open_file* description);
 void iouring_task_exec(uint32_t tid, uint32_t pid);
 void iouring_task_exit(uint32_t tid, uint32_t pid, bool last_user);         /* process.c: thread exit; exit/exec of the process */
@@ -1207,6 +1208,7 @@ int mqueue_unlink_path(const char* path);
 void mqueue_device_stat(unsigned device, struct linux_stat* stat);
 int mqueue_directory(uint64_t position, struct directory_item* item);
 void mqueue_namespace_gone(uint32_t slot);
+void mqueue_process_gone(uint32_t pid);                                      /* process.c: the end of a process or its exec drops its mq_notify registrations; can sleep */
 unsigned mqueue_objects(void);
 uint32_t mqueue_proc_mode(const char* name);                                 /* /proc/sys/fs/mqueue */
 int mqueue_proc_text(const char* name, char* out, unsigned capacity);
