@@ -3328,16 +3328,14 @@ again:
     /* kabi3: O_DIRECTORY on a FIFO or device node is ENOTDIR before anything opens it (a FIFO open would wait for a writer:
      * LTP's tmpdir cleanup probes every entry with O_DIRECTORY and hung on FIFOs - 11 test timeouts) */
     if (exists && (flags & 0x10000) && !entry.is_dir && entry.native_kind && entry.native_kind != FAT32_NATIVE_SYMLINK) return -20;
-    if (exists && (entry.mode & 0170000) == 0020000 && !path_only) {   /* a character special file (a container's /dev): the kernel's node */
-        bool device_char_path(uint32_t rdev, char* out, unsigned capacity); char node[64];
-        if (mount_path_nodev(path)) return -13;
-        { unsigned need = ((flags & 3) != 1 ? DISK_MAY_READ : 0) | ((flags & 3) ? DISK_MAY_WRITE : 0); int denied = disk_access(&entry, need, true); if (denied) return denied; }
-        return device_char_path(entry.rdev, node, sizeof(node)) ? file_open_resolved(node, (flags & ~0x20000ULL) | 1ULL << 40, NULL, internal, mode) : -6;
-    }
-    if (exists && (entry.mode & 0170000) == 0060000 && !path_only) {   /* a block special file on disk (mdadm mknods a temporary one): the kernel's node */
-        bool storage_rdev_path(uint32_t rdev, char* out, unsigned capacity); char node[64];
-        if (mount_path_nodev(path)) return -13;
-        return storage_rdev_path(entry.rdev, node, sizeof(node)) ? file_open_resolved(node, flags, NULL, internal, mode) : -6;
+    bool block_node = exists && (entry.mode & 0170000) == 0060000;
+    if ((block_node || (exists && (entry.mode & 0170000) == 0020000)) && !path_only) {   /* a device node on disk (a container's /dev, mdadm's temporary one): the kernel's node of that number */
+        bool device_char_path(uint32_t rdev, char* out, unsigned capacity), storage_rdev_path(uint32_t rdev, char* out, unsigned capacity); char node[64]; bool trusted;
+        int mount_device_access(const char* path, const fat32_file_t* node, bool* trusted);
+        unsigned need = ((flags & 3) != 1 ? DISK_MAY_READ : 0) | ((flags & 3) ? DISK_MAY_WRITE : 0);
+        int denied = mount_device_access(path, &entry, &trusted); if (denied || (denied = disk_access(&entry, need, true))) return denied;   /* nodev, FUSE: EACCES */
+        if (!(block_node ? storage_rdev_path : device_char_path)(entry.rdev, node, sizeof(node))) return -6;
+        return file_open_resolved(node, (flags & ~0x20000ULL) | (trusted && !block_node ? 1ULL << 40 : 0), NULL, internal, mode);
     }
     /* O_DIRECT on a file: served through the page cache (no alignment rules), as filesystems without direct I/O did (kabi3: fio direct=1, liburing) */
     if (!exists && !(flags & 0x40)) return -2;
@@ -3923,6 +3921,8 @@ int64_t fd_transfer(struct open_file* f, uint64_t buffer, uint64_t count, uint64
     fd_unpin(f); return result;
 }
 uint64_t mount_identity(const fat32_file_t* f);   /* mount.c: st_ino of a mounted file */
+/* A directory entry's name as a program may use it: an empty one or one with a '/' (a damaged or prepared medium) would lead out of the folder. */
+static bool entry_name_valid(const char* name) { for (const char* c = name; *c; c++) if (*c == '/') return false; return name[0] != 0; }
 static int64_t directory_read(uint64_t fd, uint64_t address, uint64_t capacity) {
     struct open_file* f = file_get(fd); if (!f) return -9;
     if ((f->flags & 3) == 1 || (f->flags & 0x200000)) return -9;   /* O_PATH: no listing (Linux) */
@@ -3948,7 +3948,7 @@ static int64_t directory_read(uint64_t fd, uint64_t address, uint64_t capacity) 
             /* FAT32 positions count entries; ext4 positions are byte cookies (stable while entries are unlinked) */
             fat32_file_t entry; uint64_t base = f->file.dir_lba ? 2 : 4, cookie = f->position - base;
             result = disk_read_dir_at(&f->file, &cookie, &entry);
-            if (result < 0) result = -5;
+            if (result < 0 || (result > 0 && !entry_name_valid(entry.name))) result = -5;   /* (Linux verify_dirent_name) */
             if (result > 0) {
                 if (!f->file.dir_lba && (path_below(entry.name, "dev") || path_below(entry.name, "proc"))) { f->position = base + cookie; continue; }
                 static const uint8_t dirent_type[6] = {8, 12, 10, 1, 2, 6}; /* regular, socket, symlink, fifo, chr, blk */

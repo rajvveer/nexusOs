@@ -165,9 +165,9 @@ struct mount* mount_by_id(unsigned id) {   /* handles carry superblock ids, whic
     for (m = orphans; m; m = m->next) if (m->id == id) return id_cache[id & 255] = m;
     return NULL;
 }
-static unsigned new_id(void) {
+static unsigned new_id(void) {   /* from the first wrap on, ids of mounts that still exist or have open files are passed over */
     static bool wrapped; unsigned id;
-    do { id = next_id++; if (next_id >= (1U << 19)) { next_id = 2; wrapped = true; } } while (wrapped && mount_by_id(id));   /* MOUNT_INO: 19 bits */
+    do { id = next_id++; if (next_id >= MOUNT_IDS) { next_id = 2; wrapped = true; } } while (wrapped && (mount_by_id(id) || kernel_mount_busy(id)));
     return id;
 }
 /* A superblock is pinned over the driver calls of path operations: a lazy unmount meanwhile must not free it. */
@@ -809,7 +809,7 @@ static void entry_free(struct mount* m) {
 static struct mount* clone_entry(const struct mount* from) {
     struct mount* c = (void*)arena_alloc(sizeof(*c)); if (!c) return NULL;
     *c = *from; c->id = new_id(); c->next = c->prev = c->above = c->work = c->twin = NULL; c->home = NULL; c->part = NULL;
-    c->moving = c->marked = c->detached = c->created_dir = false; c->sb_users = c->pins = c->syncers = 0;
+    c->moving = c->marked = c->detached = c->created_dir = c->frozen = false; c->sb_users = c->pins = c->syncers = 0;
     if (from->ops && !from->bound && !from->virtual_mount) { c->bound = (struct mount*)from; c->subdir[0] = 0; c->sb = NULL; }
     if (c->bound) c->bound->sb_users++;
     if (c->pid_view) pid_namespace_retain(c->pid_view);
@@ -855,6 +855,7 @@ static void sb_teardown(struct mount* sb, bool force) {
     while (sb->syncers && may_wait()) kernel_io_sleep(&thaw_channel, native_clock_ns() + 1000000ULL);
     memory_file_forget_mount(sb->id);
     if (sb->ops->unmount) sb->ops->unmount(sb, force || sb->dead);
+    sb->dead = true;   /* the driver's state is gone: whoever still finds it by id gets EIO */
     for (struct mount** link = &orphans; *link; link = &(*link)->next) if (*link == sb) { *link = sb->next; break; }
     entry_free(sb);
 }
@@ -2078,7 +2079,16 @@ const char* mount_virtual_path(const char* path, char* buffer) {
     if (b) { if (strcmp(buffer, "/")) strcat(buffer, "/"); strcat(buffer, rest); }
     return buffer;
 }
-bool mount_path_nodev(const char* path) { struct mount* m = mount_find(path, NULL); return m && (m->flags & MS_NODEV); }
+/* Linux may_open_dev: a device node opens the kernel's device only when neither its filesystem nor the mount it is reached
+ * through is "nodev"; a node that a FUSE daemon answers with never does. Its own owner and mode stand for the kernel node's
+ * (a container's /dev: Android's sound nodes) only where an administrator vouches for it: on the root filesystem, or on a
+ * mount made by the kernel or with CAP_SYS_ADMIN. */
+int mount_device_access(const char* path, const fat32_file_t* node, bool* trusted) {
+    struct mount *view = mount_find(path, NULL), *sb = node->mount ? mount_by_id(node->mount) : NULL;
+    *trusted = !node->mount || (sb && sb->owner == ~0U);
+    if (view && (view->flags & MS_NODEV)) return -13;
+    return node->mount && (!sb || !sb->ops || (sb->ops->flags & MOUNT_FUSE) || (sb->flags & MS_NODEV)) ? -13 : 0;
+}
 bool mount_virtual_nodev(const char* path) {   /* device nodes shown by a nodev view are not opened (EACCES) */
     struct mount* m = mntns_now()->virtual_count ? mount_find(path, NULL) : NULL;
     return m && m->virtual_mount && (m->flags & MS_NODEV);
