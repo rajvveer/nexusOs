@@ -316,6 +316,21 @@ static void unprivileged(void) {
     }
     int code = wait_child(child); if (code) printf("[64] MNTNS unprivileged child exit %d\n", code);
     CHECK(code == 0);
+    for (int hidden = 0; hidden < 2; hidden++) {   /* what a container hides below /proc, a user namespace inside it must not get back with a new proc */
+        child = fork(); REQUIRE(child >= 0);
+        if (!child) {
+            CHILD(unshare(CLONE_NEWNS) == 0 && (!hidden || mount("tmpfs", "/proc/sys", "tmpfs", MS_RDONLY, NULL) == 0), 2);
+            CHILD(setgid(1000) == 0 && setuid(1000) == 0 && unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) == 0, 3);
+            pid_t inner = fork(); CHILD(inner >= 0, 4);
+            if (!inner) {
+                int r = mount("proc", "/tmp/up", "proc", 0, NULL); CHILD(hidden ? r == -1 && errno == EPERM : r == 0, 5);
+                CHILD(umount("/proc/sys") == -1 && errno == EINVAL, 6); _exit(0);
+            }
+            _exit(wait_child(inner));
+        }
+        code = wait_child(child); if (code) printf("[64] MNTNS hidden=%d child exit %d\n", hidden, code);
+        CHECK(code == 0);
+    }
     CHECK(umount("/tmp/up") == 0); rmdir("/tmp/userns-t"); rmdir("/tmp/up");
     puts("[64] MNTNS PASS: unprivileged (EPERM without a user namespace; tmpfs in its own, nodev forced, MNT_LOCKED umount/remount/move refused, proc only with its own pid namespace; the FAT32 root's private files stay private through binds and overlays)"); fflush(stdout);
 }

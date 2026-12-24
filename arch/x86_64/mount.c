@@ -1053,8 +1053,26 @@ static int virtual_options(const char* type, char* data) {   /* accepted options
     }
     return 0;
 }
+/* Linux mnt_already_visible: a new proc or sysfs in a user namespace must not show what a container hides. One that is
+ * there already has to be whole: nothing locked over it but at the places made for mounting, not locked read-only. */
+static bool fully_visible(const char* root, uint64_t flags) {
+    static const char* const places[] = {"/fs/cgroup", "/fs/pstore", "/fs/bpf", "/fs/fuse/connections", "/fs/selinux", "/kernel/debug", "/kernel/tracing",
+        "/kernel/security", "/kernel/config", "/firmware/efi/efivars", "/sys/fs/binfmt_misc", "/fs/nfsd"};
+    for (struct mount* m = mounts; m; m = m->next) {
+        if (m->detached || !m->virtual_mount || strcmp(m->subdir, root) || (m->lock_flags & ~flags & MS_RDONLY)) continue;
+        bool whole = true;
+        for (struct mount* c = m->next; c && whole; c = c->next) {
+            if (c->detached || c->above != m || !c->locked) continue;
+            whole = false;
+            for (unsigned i = 0; i < sizeof(places) / sizeof(places[0]); i++) if (!strcmp(c->path + m->path_length, places[i])) whole = true;
+        }
+        if (whole) return true;
+    }
+    return false;
+}
 static int mount_virtual(const char* source, const char* target, const char* type, uint64_t flags, char* data) {
     const char* root = virtual_root(type); char view[FAT32_PATH_MAX];
+    if (mntns_now()->owner && (!strcmp(type, "proc") || !strcmp(type, "sysfs")) && !fully_visible(root, flags)) return -1;
     if (!strcmp(type, "cgroup2")) {
         strcpy(view, "/sys/fs/cgroup"); char tail[1024]; int n = cgroup_ns_root_path(tail, sizeof(tail));
         if (n < 0) return n;
