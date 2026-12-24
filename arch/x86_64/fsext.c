@@ -84,6 +84,9 @@ static bool owner_or(const char* path, unsigned capability) {
 /* path names the file for the (path-based) vfat policy; file is the inode itself, which may be unlinked. */
 static int fat_chmod(const char* path, fat32_file_t* file, uint64_t mode) {
     if (!owner_or(path, 3)) return -1;                       /* CAP_FOWNER */
+    bool native_path_root_private(const char* path);         /* sec3: root services' private state (kernel.c FAT32 policy) is */
+    if (!fat32_is_readonly() && !native_path_private(path) && native_path_root_private(path) && credentials_capable(credentials_current(), NULL, 3))
+        return 0;                                            /* fixed root-only 0700: root's chmod is accepted, as vfat "quiet" */
     if (fat32_is_readonly() || !native_path_private(path)) return -30;
     if (mode & 07000) return -1;                             /* outside FAT_VALID_MODE */
     /* Read/execute bits must stay complete (mask 077); write bits are all or none, kept as ATTR_RO. */

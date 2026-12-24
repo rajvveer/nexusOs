@@ -37,6 +37,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import pkg_vm  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
@@ -44,8 +45,8 @@ ap.add_argument('work', type=Path); ap.add_argument('--base', type=Path, require
 ap.add_argument('--accel', default='auto', choices=('auto', 'whpx', 'tcg')); ap.add_argument('--smp', type=int, default=2)
 ap.add_argument('--qmp-port', type=int, default=4747); ap.add_argument('--hook-port', type=int, default=9147)
 ap.add_argument('--nbd-port', type=int, default=9148)
-ap.add_argument('--apt-cache', type=Path, default=Path(r'D:\nexustest\wave2\ws_desk2_aptcache'))
-ap.add_argument('--polkit-dir', type=Path, default=Path(r'D:\nexustest\wave2\ws_desk2_tools\polkit'),
+ap.add_argument('--apt-cache', type=Path, default=nexus_paths.cache('desk-apt'))
+ap.add_argument('--polkit-dir', type=Path, default=nexus_paths.cache('polkit-tools'),
                 help="sec2's nexus-polkitd (the authentication dialog's tree; skipped when absent)")
 args = ap.parse_args()
 WORK = args.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)

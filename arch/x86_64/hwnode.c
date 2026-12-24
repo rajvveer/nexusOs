@@ -66,13 +66,17 @@ int hwnode_lookup(const char* path) {
     for (unsigned i = 0; i < HWNODE_SLOTS; i++) if (nodes[i].used && !strcmp(nodes[i].path, path)) return (int)number_of(i);
     return -1;
 }
+/* Seat devices (input, uinput, sound, video: registered for "uid 1000") belong to the seat's console user (logind's ACL
+ * model): with another user at the console, a background session may not open them (sec3 audit: they were fixed to
+ * uid 1000 - its processes could read the active user's keyboard and inject input through /dev/uinput). */
+static uint32_t owner_of(const struct hwnode* n) { return n->uid == 1000 ? seat_console_uid() : n->uid; }
 int hwnode_open_check(unsigned device, uint64_t flags) {
     struct hwnode* n = node_of(device, true);
     if (!n) return -19;
     if ((flags & 3) == 3 || (flags & 0x10000)) return (flags & 0x10000) ? -20 : -22;   /* O_ACCMODE 3, O_DIRECTORY */
     uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
     bool granted = flags >> 40 & 1; flags &= ~(1ULL << 40);   /* kernel.c: a container's /dev node on disk allowed it */
-    if (uid && uid != n->uid && !granted) {                        /* mode bits: owner rw for the console user, others by mode */
+    if (uid && !granted && !(n->uid == 1000 ? seat_device_access() : uid == n->uid)) {   /* the console user / display server (pid 1), else by mode */
         bool write = (flags & 3) != 0, read = (flags & 3) != 1;
         if ((read && !(n->mode & 04)) || (write && !(n->mode & 02))) return -13;
     }
@@ -128,7 +132,7 @@ void hwnode_stat(unsigned device, struct linux_stat* stat) {
     memset(stat, 0, sizeof(*stat)); stat->dev = 9; stat->ino = 0x30000 + (device & 0xFF); stat->nlink = 1; stat->block_size = 4096;
     if (!n) { stat->mode = 0020000; return; }
     stat->mode = 0020000 | (n->mode & 0777); stat->rdev = storage_linux_dev(n->major, n->minor);
-    stat->uid = credentials_visible_id(n->uid, false); stat->gid = credentials_visible_id(0, true);
+    stat->uid = credentials_visible_id(owner_of(n), false); stat->gid = credentials_visible_id(0, true);
 }
 static bool directly_below(const char* path, const char* directory) {
     unsigned length = strlen(directory);

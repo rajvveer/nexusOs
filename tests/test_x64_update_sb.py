@@ -14,14 +14,18 @@ sb       (OVMF secure-code + SMM, the NexusOS PK/KEK/db enrolled, the db-signed 
   boot 1  Secure Boot is on (firmware + kernel verified; nexus.secureboot=1 for the system); nexus-update refuses a
           bundle whose kernel has no kernel.sig and one whose kernel.sig is another key's; the good bundle (kernel +
           kernel.sig + signed loader + Aurora) goes into slot b on trial
-  boot 2  slot b on trial: the firmware accepts slot b's signed loader (chained), the slot kernel verifies; the boot
-          check makes b the default; the hook then plants, as an attacker with root on the disk would, a slot-a kernel
-          with a broken kernel.sig and a trial for it
+  boot 2  slot b on trial: the firmware accepts slot b's signed loader (chained), the slot kernel verifies and its signed
+          built-in command line (zimage.py, carried by the bundle's kernel.bin) is in effect; the boot check makes b the
+          default; the hook then plants, as an attacker with root on the disk would, a slot-a kernel whose built-in
+          command line was changed after signing (slot b's valid kernel.sig next to it) and a trial for it
   boot 3  the loader refuses slot a's kernel before it runs (signature FAILED) and boots slot b with
           nexus.rollback=a; the hook plants an unsigned slot-a kernel on trial
   boot 4  the unsigned trial kernel is refused (Secure Boot active) and slot b boots; the hook replaces slot b's loader
           by an unsigned one
   boot 5  the firmware refuses slot b's unsigned loader; the first-stage loader boots slot b's verified kernel itself
+Every boot also has a hostile EFI/NEXUS/CMDLINE.TXT on the ESP (lockdown=none nosmap init=/bin/sh nexus.slot=a
+kguard.probe next to the harmless rootwait): under Secure Boot the loader refuses the unsigned hostile options (boot3 M3,
+uefi/cmdline_policy.h) - none reaches /proc/cmdline, the kernel logs them, lockdown stays integrity, SMAP stays on.
 Result: WORK/result.json.
 """
 from pathlib import Path
@@ -169,6 +173,7 @@ echo "UPD cmdline $(cat /proc/cmdline)"
 HOOKS = {
     1: COMMON + '''
 check secure-boot-flag sh -c 'grep -q "nexus.secureboot=1" /proc/cmdline && nexus-update status | grep -q "Secure Boot:   active"'
+check unsigned-cmdline-refused sh -c '! grep -Eq "lockdown=none|nosmap|init=|nexus.slot=a|kguard.probe" /proc/cmdline && grep -qw rootwait /proc/cmdline && grep -qF "[integrity]" /sys/kernel/security/lockdown'
 check root-is-ext4 sh -c '[ "$(stat -f -c %t /)" = ef53 ] && [ -s /usr/share/nexus/secureboot/kernel.crt ]'
 get nosig.nxu; refused refused-unsigned-kernel "no Secure Boot signature" nexus-update apply /tmp/nosig.nxu
 get othersig.nxu; refused refused-wrong-kernel-signature "does not verify" nexus-update apply /tmp/othersig.nxu
@@ -178,10 +183,11 @@ check pending-b sh -c 'grep -qx "trial=b" /boot/nexus/bootctl && [ -s /boot/nexu
 ''',
     2: COMMON + '''
 check booted-slot-b sh -c 'grep -q "nexus.slot=b" /proc/cmdline && grep -q "nexus.trial=" /proc/cmdline'
+check signed-builtin-cmdline sh -c 'set -- $(cat /proc/cmdline); [ "$1" = sbxtrace ]'
 check marked-good sh -c 'grep -qx "default=b" /boot/nexus/bootctl && grep -qx "trial=none" /boot/nexus/bootctl'
-mkdir -p /boot/nexus/slot-a && cp /boot/nexus/slot-b/kernel.bin /boot/nexus/slot-a/kernel.bin &&
-  { head -c 255 /boot/nexus/slot-b/kernel.sig; printf 'X'; } > /boot/nexus/slot-a/kernel.sig && trial_a 1111aaaa
-check planted-bad-signature sh -c '[ $(wc -c < /boot/nexus/slot-a/kernel.sig) = 256 ] && ! cmp -s /boot/nexus/slot-a/kernel.sig /boot/nexus/slot-b/kernel.sig && grep -qx "trial=a" /boot/nexus/bootctl'
+get tampered-kernel.bin; mkdir -p /boot/nexus/slot-a && cp /tmp/tampered-kernel.bin /boot/nexus/slot-a/kernel.bin &&
+  cp /boot/nexus/slot-b/kernel.sig /boot/nexus/slot-a/kernel.sig && trial_a 1111aaaa
+check planted-bad-signature sh -c '! cmp -s /boot/nexus/slot-a/kernel.bin /boot/nexus/slot-b/kernel.bin && cmp -s /boot/nexus/slot-a/kernel.sig /boot/nexus/slot-b/kernel.sig && grep -qx "trial=a" /boot/nexus/bootctl'
 ''',
     3: COMMON + '''
 check rolled-back sh -c 'grep -q "nexus.rollback=a" /proc/cmdline && grep -q "nexus.slot=b" /proc/cmdline'
@@ -201,6 +207,9 @@ mv -f /boot/nexus/slot-b/BOOTX64.signed /boot/nexus/slot-b/BOOTX64.EFI; nexus-up
 }
 
 
+HOSTILE_CMDLINE = 'lockdown=none nosmap init=/bin/sh nexus.slot=a kguard.probe rootwait'   # the last one is harmless
+
+
 def sb_case():
     base = args.base.resolve() if args.base else None
     if not base or not base.is_file(): raise SystemExit('--base: an installed system (tests/test_x64_services.py --keep-installed)')
@@ -210,17 +219,22 @@ def sb_case():
     sig = WORK / 'kernel.sig'; sbm.sign(OUT / 'kernel.bin', sig, sbm.DEFAULT_KEYDIR)
     loader = WORK / 'BOOTX64-signed.EFI'; efi.sign_pe(str(OUT / 'BOOTX64.EFI'), str(loader)); efi.verify_pe(loader, HERE / 'uefi/keys/db.der')
     esp = WORK / 'esp-signed.img'; esp.unlink(missing_ok=True)
-    subprocess.run([*MKUEFI, str(loader), str(OUT / 'kernel.bin'), str(esp), '--kernel-sig', str(sig)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([*MKUEFI, str(loader), str(OUT / 'kernel.bin'), str(esp), '--kernel-sig', str(sig), '--cmdline', HOSTILE_CMDLINE], check=True, stdout=subprocess.DEVNULL)
     code = WORK / 'secure-code.fd'; shutil.copyfile(SHARE / 'edk2-x86_64-secure-code.fd', code)
     varstore = WORK / 'vars.fd'; efi.enroll_varstore(str(SHARE / 'edk2-i386-vars.fd'), str(varstore))
     # bundles (a per-run release key; the good one exactly as `release` makes them)
     keys = WORK / 'keys'; shutil.rmtree(keys, ignore_errors=True); bundler('keygen', keys)
     b = WORK / 'bundles'; b.mkdir(exist_ok=True)
-    bundler('build', b / 'good.nxu', '--version', '2026.10.30.2', '--key', keys / 'update-key.json', '--kernel-sig', sig, '--loader', loader)
+    zimage = module('sb_zimage', HERE / 'zimage.py')   # bundles carry the signed built-in command line in kernel.bin (boot3 M3)
+    builtin = WORK / 'kernel-builtin.bin'; builtin.write_bytes(zimage.set_cmdline((OUT / 'kernel.bin').read_bytes(), 'sbxtrace'))
+    builtin_sig = WORK / 'kernel-builtin.sig'; sbm.sign(builtin, builtin_sig, sbm.DEFAULT_KEYDIR)
+    bundler('build', b / 'good.nxu', '--version', '2026.10.30.2', '--key', keys / 'update-key.json', '--kernel', builtin, '--kernel-sig', builtin_sig, '--loader', loader)
+    tampered = zimage.set_cmdline(builtin.read_bytes(), 'nosmap lockdown=none')   # changed after signing: kernel-builtin.sig no longer verifies
     bundler('build', b / 'nosig.nxu', '--version', '2026.10.30.2', '--key', keys / 'update-key.json', '--loader', loader)
     wrong = WORK / 'wrong.sig'; wrong.write_bytes(rsa_wrong_signature((OUT / 'kernel.bin').read_bytes()))
     bundler('build', b / 'othersig.nxu', '--version', '2026.10.30.2', '--key', keys / 'update-key.json', '--kernel-sig', wrong, '--loader', loader)
     files = {p.name: p.read_bytes() for p in b.glob('*.nxu')}
+    files['tampered-kernel.bin'] = tampered
     keyring = (keys / 'nexusos-update.pgp').read_bytes()
 
     def stage(fs):
@@ -248,12 +262,17 @@ def sb_case():
             check('sb%d: the guest checks ran' % n, 'TEST-HOOK finished' in log, log[-300:])
             check('sb%d: Secure Boot on, kernel verified' % n, '[64] SECUREBOOT firmware=on kernel_verified=yes' in log, re.findall(r'\[64\] SECUREBOOT[^\n]*', log)[:2])
             check('sb%d: no kernel fault' % n, 'KERNEL_FAULT' not in log, re.findall(r'.*KERNEL_FAULT.*', log)[:2])
+            refused = re.search(r'\[64\] SECUREBOOT refused unsigned kernel options: ([^\n]*)', log)
+            check('sb%d: hostile unsigned CMDLINE.TXT options refused and logged' % n, refused is not None and
+                  refused.group(1).split() == HOSTILE_CMDLINE.split()[:-1] and '[uefi] Secure Boot: refused unsigned kernel option lockdown=none' in log and
+                  'SMAP=on' in log, refused.group(0) if refused else re.findall(r'.*Secure Boot: refused.*', log)[:3])
     finally:
         server.close()
     L = logs
     check('sb1: the ESP kernel (no slots yet)', 1 in L and '[uefi] A/B kernel from slot' not in L[1])
     check('sb2: slot b on trial; the firmware accepts its signed loader (chained); its kernel verifies', 2 in L and '[uefi] A/B trial slot=b attempt=1' in L[2] and
           '[uefi] A/B chained loader slot=b' in L[2] and '[uefi] A/B kernel from slot=b' in L[2])
+    check('sb2: the slot kernel\'s signed built-in command line is used', 2 in L and 'Built-in command line: sbxtrace' in L[2])
     check('sb3: a broken slot signature is refused before the kernel runs; slot b boots', 3 in L and '[uefi] A/B trial slot=a attempt=1' in L[3] and
           '[uefi] A/B slot kernel signature FAILED' in L[3] and '[uefi] A/B unusable kernel in slot=a' in L[3] and '[uefi] A/B kernel from slot=b' in L[3])
     check('sb4: an unsigned trial kernel is refused while Secure Boot is active', 4 in L and '[uefi] A/B slot kernel unsigned while Secure Boot is active' in L[4] and

@@ -62,8 +62,9 @@ void pid_release(struct pid_identity* pid) {
     if (!*link) panic("missing PID identity");
     *link = pid->next;
     if (!pid->published) for (struct pid_namespace* ns = pid->space; ns; ns = ns->parent) {
-        if (ns->last != pid->numbers[ns->depth]) panic("unpublished PID allocation interleaved");
-        ns->last--;
+        /* A clone that slept in reclaim between pid_allocate and its failure may come back after another task took the next
+         * number: the number goes back only when it is still the last one (a gap is harmless). */
+        if (ns->last == pid->numbers[ns->depth]) ns->last--;
     }
     pid_namespace_release(pid->space); page_free((uint64_t)pid);
 }

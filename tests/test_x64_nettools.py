@@ -61,7 +61,7 @@ def main():
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     spec3 = importlib.util.spec_from_file_location('nettools_fatput', ROOT / 'userland/fatput.py')
     fatput = importlib.util.module_from_spec(spec3); spec3.loader.exec_module(fatput)
-    fatput.main(['fatput', str(disk), 'put', str(agent), 'sbin/init'])
+    fatput.main(['fatput', str(disk), 'put', str(agent), 'sbin/init', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     report = nettools.install([str(disk), '--cache', str(PKG_CACHE), '--report', str(WORK / 'install.json')])
     assert report == 0
     serial = WORK / 'serial.log'; serial.unlink(missing_ok=True)
@@ -98,8 +98,8 @@ def main():
                           struct.pack('!HH', 0x4242, i) + b'tcpdump-capture-probe')))
                 time.sleep(0.4)
         threading.Thread(target=ping_the_guest, daemon=True).start()
-        run(net, '/usr/bin/tcpdump -i eth0 -c 4 -n -w /tmp/cap.pcap icmp6', seconds=12, contains=('4 packets captured',))
-        run(net, '/usr/bin/tcpdump -n -r /tmp/cap.pcap', contains=('ICMP6, echo request', '2001:db8:1::1'))
+        run(net, '/usr/bin/tcpdump -Z root -i eth0 -c 4 -n -w /tmp/cap.pcap icmp6', seconds=12, contains=('4 packets captured',))
+        run(net, '/usr/bin/tcpdump -Z root -n -r /tmp/cap.pcap', contains=('ICMP6, echo request', '2001:db8:1::1'))
         note('tcpdump: AF_PACKET + libpcap captured an ICMPv6 echo exchange on eth0 (filter "icmp6") to a pcap file and re-read it')
 
         # nftables: load a ruleset and read it back (enforcement is tested in test_x64_firewall.py)

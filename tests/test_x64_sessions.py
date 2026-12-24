@@ -19,6 +19,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import desk_vm  # noqa: E402
 from sha512_crypt import sha512_crypt  # noqa: E402
 
@@ -27,7 +28,7 @@ argv = sys.argv[1:]
 SMPS = [int(v) for v in argv[argv.index('--smp') + 1].split(',')] if '--smp' in argv else [1, 2]
 ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] != '--smp')]
-WORK = Path(positional[0]) if positional else Path(r'D:\nexustest\wave2\ws_desk2_runs\sessions')
+WORK = Path(positional[0]) if positional else nexus_paths.runs('sessions')
 WORK.mkdir(parents=True, exist_ok=True)
 spec = importlib.util.spec_from_file_location('sessions_ext4lib', ROOT / 'userland/ext4lib.py')
 ext4lib = importlib.util.module_from_spec(spec); spec.loader.exec_module(ext4lib)

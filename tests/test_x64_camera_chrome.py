@@ -6,7 +6,7 @@ Firefox (from Spotlight, /nexus/apps/firefox.args) gets a fresh profile whose us
 prompt (media.navigator.permission.disabled) and allows getUserMedia on the http host page; it captures through
 libwebrtc's V4L2 backend (PipeWire camera portal off: no portal here).
 
---disk is a desktop disk with Chrome, used read only (default: the integrator's D:\\nexustest\\prod\\integ_desk_disk\\desktop64.img);
+--disk is a desktop disk with Chrome, used read only (default: nexus_paths NEXUS_DESK_SOURCE);
 through tests/overlay_stage.py this tree's desktop.elf (/sbin/init), aurora_app.elf
 (/bin/aurora-app) and a Chrome argument file (fresh profile in /tmp, --use-fake-ui-for-media-stream to grant the camera
 without the prompt, the host page treated as secure) are staged into it, then it boots through a qcow2 overlay with
@@ -28,17 +28,18 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import aurora_vm  # noqa: E402
 import overlay_stage  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('--work', type=Path, default=None)
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\prod\integ_desk_disk\desktop64.img'))   # read only
+ap.add_argument('--disk', type=Path, default=nexus_paths.desk_source())   # read only
 ap.add_argument('--port', type=int, default=9152); ap.add_argument('--qmp-port', type=int, default=4752)
 ap.add_argument('--browser', default='chrome', choices=('chrome', 'firefox'))
 args = ap.parse_args()
-WORK = (args.work or Path(r'D:\nexustest\wave2\ws_hw2_runs') / ('camera_' + args.browser)).resolve(); WORK.mkdir(parents=True, exist_ok=True)
+WORK = (args.work or nexus_paths.runs('camera_' + args.browser)).resolve(); WORK.mkdir(parents=True, exist_ok=True)
 for old in WORK.iterdir():
     if old.is_file() and old.suffix in ('.log', '.qcow2', '.png', '.ppm', '.json'): old.unlink()
 assert 'New folder' not in str(args.disk), 'never boot the real desktop disk'
