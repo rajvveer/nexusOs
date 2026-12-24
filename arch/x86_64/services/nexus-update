@@ -35,9 +35,10 @@
 # before its signature is checked; an index older than the newest one seen is refused (an old release cannot be offered
 # again), as is a version that is not newer than the running one. The bundle must have exactly the size and SHA-256 of
 # the index and then pass its own signature check. What an attacker on the network can still do is to answer with nothing
-# or with the newest index this system knows: `status` shows its date. wget runs as an unprivileged user without
-# capabilities or any writable file: the bytes go through a pipe, cut at the size that is expected. Redirects are
-# followed here, only to https (plain http only if SOURCE itself is http).
+# or with the newest index this system knows (a system that never had one: with any genuine one that is newer than what
+# it runs): `status` shows its date. wget runs as an unprivileged user without capabilities and gets no file but its
+# log: the bytes go through a pipe, cut at the size that is expected. Redirects are followed here, only to https (plain
+# http only if SOURCE itself is http).
 # $STATE (root writes, everyone reads): state (what Software and the desktop show), last (the last install or boot
 # result), index (the newest index), seen-CHANNEL (its date), failed (the version that was rolled back), checked (time of
 # the last answer). $STATE/download (root only): the fetched bundle, or the part of it that has arrived.
@@ -221,7 +222,7 @@ gave_up() { fail "${WHY%% *}" "${WHY#* }"; }
 small() {   # name file limit: a small file, whole
     asked=$(uptime_seconds)
     : > "$2"; follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; bad=$?
-    if [ "$bad" != 0 ] && [ "$HTTP" = 000 ] && [ $(($(uptime_seconds) - asked)) -lt 10 ]; then   # one lost connection is not "offline"
+    if [ "$bad" != 0 ] && [ "$HTTP:$RESULT" = 000:4 ] && [ $(($(uptime_seconds) - asked)) -lt 10 ]; then   # one lost connection is not "offline"
         [ -n "$QUIET" ] || say "${WHY#* } ($DETAIL): trying again"
         sleep 2; : > "$2"; follow "$SOURCE/$1" "$2" $(($3 + 1)) 60; bad=$?
     fi

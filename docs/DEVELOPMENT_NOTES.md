@@ -6253,9 +6253,10 @@ boot and the rollback are the ones described above ("Core updates"); new is ever
   3. the bundle: never more than the signed size is written, then size and SHA-256 of the index, then the bundle's own
      signature and version; `apply` checks every member against the signed manifest again before a slot is touched;
   4. addresses: https only, also for every redirect (followed by the script, not by wget); http only if SOURCE itself is http.
-  wget runs as `_apt` without capabilities, without new privileges and without a file it could write: root's `head` stores what
-  comes through the pipe. One run at a time (`flock`, a lock only root can open). What an attacker can still do: answer nothing,
-  or keep answering with the newest index the system knows. `status` and Software show when the server last answered.
+  wget runs as `_apt` without capabilities and new privileges, and gets no file but its log: root's `head` stores what comes
+  through the pipe. One run at a time (`flock`, a lock only root can open). What an attacker can still do: answer nothing, or
+  keep answering with the newest index the system knows (a system that never had one: with any genuine one that is newer than
+  what it runs). `status` and Software show when the server last answered.
 - **Broken connections** are resumed (byte ranges), by the next run too; a resumed file with a wrong SHA-256 is fetched once more
   from the start (a power cut leaves zeros). A version that was rolled back is not fetched again by the timer.
 - **Not possible** without the UEFI loader's slots: BIOS starts, FAT32 roots, encrypted (LUKS) or LVM roots, a separate /boot.

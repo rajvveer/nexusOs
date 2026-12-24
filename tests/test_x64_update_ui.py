@@ -9,8 +9,8 @@ arch/x86_64/RELEASE): this build's own kernel, Aurora and loader in a bundle.
           it); Download with the password; the desktop says that the update is ready; Install and restart: the computer
           restarts by itself.
   boot 2  slot b runs; the desktop says that NexusOS was updated; Software shows V.2 as the newest version. The guest hook
-          then writes other states, to see the cards for a version that did not start, a refused download, a computer
-          without update slots.
+          then writes other states, to see the card (and the notice) for a version that did not start, the cards for a
+          refused download and for a computer without update slots.
 Pictures WORK/*.png, result WORK/result.json.
 """
 from pathlib import Path
@@ -43,7 +43,7 @@ HOOK = '''PATH=/usr/sbin:/usr/bin:/sbin:/bin; H=@HOST@; S=/var/lib/nexus/update/
 gate() { i=0; while ! wget -q -O /dev/null "$H/gate/$1" 2>/dev/null; do i=$((i + 1)); [ $i -gt 1800 ] && return 1; sleep 1; done; }
 put() { printf "$1" > $S.new; mv -f $S.new $S; echo "UPUI state $2"; }
 grep -q nexus.slot=b /proc/cmdline || { gate restart; exit 0; }   # never opened: boot 1 ends with the restart of the computer
-gate rolled-back; put 'Status: rolled-back\\nRunning: @V@\\nVersion: @NEW@\\nSize: 6400000\\nNotes: The desktop starts faster.\\n' rolled-back
+gate rolled-back; put 'Status: rolled-back\\nRunning: @V@\\nVersion: @NEW@\\nLast: rolled-back @NEW@ slot=a nonce=0\\nSize: 6400000\\nNotes: The desktop starts faster.\\n' rolled-back
 gate refused; put 'Status: available\\nRunning: @V@\\nVersion: @NEW@\\nSize: 6400000\\nError: 6 refused: the update on the server is not the one that was signed (SHA-256)\\nNotes: The desktop starts faster.\\n' refused
 gate unsupported; put 'Status: unsupported\\nRunning: @V@\\nReason: this computer did not start through UEFI: only the UEFI loader has the two update slots, so this installation cannot take core updates this way\\n' unsupported
 gate end
@@ -112,6 +112,9 @@ try:
     d.software(); m = d.core(1, 30); time.sleep(1); vm.shot('card-current'); check('Software shows the new version as the newest', m and 'running=%s ' % NEW in m.group(0), m)
     for gate, status in (('rolled-back', 5), ('refused', 2), ('unsupported', 6)):
         d.here(); server.open_gate(gate); m = d.core(status, 60); time.sleep(1); vm.shot('card-' + gate); check('card: ' + gate, m, vm.text()[-400:])
+        if gate == 'rolled-back':
+            m = d.wait(r'\[64\] AURORA UPDATE NOTICE rolled-back %s [^\n]*' % re.escape(V + '.3'), 60); time.sleep(1); vm.shot('notice-rolled-back')
+            check('the desktop says that the update did not start', m and 'runs %s again' % NEW in m.group(0), re.findall(r'AURORA UPDATE NOTICE[^\n]*', vm.text()))
     d.here(); vm.key('alt', True); vm.tap('f4'); vm.key('alt', False); d.wait(r'\[64\] SOFTWARE CLOSED', 30)
     server.open_gate('end'); vm.exited(180); check('boot 2: no kernel fault', 'KERNEL_FAULT' not in vm.text(), re.findall(r'.*KERNEL_FAULT.*', vm.text())[:2])
 finally:
