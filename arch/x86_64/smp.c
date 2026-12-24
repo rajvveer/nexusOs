@@ -187,6 +187,9 @@ void smp_tlb_ipi(void) {
 }
 
 /* ---- bring-up ---- */
+/* The longest wait for a processor that was told to start (Linux: 10 s). It normally takes microseconds; a virtual CPU of a
+ * busy host may not run for more than half a second, which used to leave the system on one CPU, or panic halfway. */
+#define AP_START_NS 10000000000ULL
 static void delay_us(uint64_t us) {
     uint64_t end = native_clock_ns() + us * 1000;
     while (native_clock_ns() < end) pause();
@@ -362,14 +365,14 @@ void smp_init(void) {
         delay_us(200);
         lapic_icr(0, 0x000C4600 | (uint32_t)(TRAMPOLINE >> 12));
     }
-    uint64_t deadline = native_clock_ns() + 500000000ULL;
+    uint64_t deadline = native_clock_ns() + AP_START_NS;
     for (unsigned i = 1; i < wanted; i++) while (!cpus[i].arrived && native_clock_ns() < deadline) pause();
     unsigned started = 1;
     for (unsigned i = 1; i < wanted; i++) {
         int verdict = cpus[i].arrived ? 1 : 2; /* a straggler that arrives later parks itself */
         __atomic_store_n(&cpus[i].go, verdict, __ATOMIC_RELEASE);
         if (verdict == 1) {
-            uint64_t ready = native_clock_ns() + 500000000ULL;
+            uint64_t ready = native_clock_ns() + AP_START_NS;
             while (!cpus[i].online && native_clock_ns() < ready) { tsc_serve(); pause(); }
             if (!cpus[i].online) panic("application processor failed to initialize");
             if (cpus[i].tsc_offset) smp_tsc_skewed = true;
@@ -447,13 +450,13 @@ void smp_restart(void) {
         lapic_icr(0, 0x000C4600 | (uint32_t)(TRAMPOLINE >> 12)); delay_us(200);
         lapic_icr(0, 0x000C4600 | (uint32_t)(TRAMPOLINE >> 12));
     }
-    uint64_t deadline = native_clock_ns() + 500000000ULL;
+    uint64_t deadline = native_clock_ns() + AP_START_NS;
     for (unsigned i = 1; i < wanted; i++) while (!cpus[i].arrived && native_clock_ns() < deadline) pause();
     for (unsigned i = 1; i < wanted; i++) {
         int verdict = cpus[i].arrived ? 1 : 2;
         __atomic_store_n(&cpus[i].go, verdict, __ATOMIC_RELEASE);
         if (verdict != 1) { vga_print("[64] SMP: an application processor did not come back after resume\n"); continue; }
-        uint64_t ready = native_clock_ns() + 500000000ULL;
+        uint64_t ready = native_clock_ns() + AP_START_NS;
         while (!cpus[i].online && native_clock_ns() < ready) { tsc_serve(); pause(); }
         if (!cpus[i].online) { vga_print("[64] SMP: application processor failed to initialize after resume\n"); continue; }
         if (cpus[i].tsc_offset) smp_tsc_skewed = true;
