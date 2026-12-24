@@ -11,6 +11,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "aurora_control.h"
+#include "aurora_screencopy.h"
 
 #define COMMANDS 64
 #define PER_USER 12   /* connections of one user: nobody can take the places of the others */
@@ -19,7 +20,7 @@
 #define REQUEST_MAX 65536
 struct command { char name[32]; bool block; aurora_control_handler handler; };
 struct aurora_control_reply { char* text; size_t used, size; bool failed; };
-struct client { int fd; struct wl_event_source* source; char* buffer; size_t used; char* out; size_t out_used, out_sent; uid_t uid; int passed; pid_t pid; };
+struct client { int fd; struct wl_event_source* source; char* buffer; size_t used; char* out; size_t out_used, out_sent; uid_t uid; int passed; pid_t pid; int program; };
 static struct command commands[COMMANDS]; static int command_count;
 static struct client clients[CLIENTS];
 static int listener = -1; static struct wl_event_loop* event_loop; static uid_t session_uid = 1000;
@@ -30,6 +31,8 @@ static uid_t peer_uid;   /* the requester of the command being run */
 uid_t aurora_control_peer_uid(void) { return peer_uid; }
 static pid_t peer_pid;
 pid_t aurora_control_peer_pid(void) { return peer_pid; }
+static int peer_program;
+int aurora_control_peer_program(void) { return peer_program; }
 static int* peer_fd;   /* the descriptor that came with the request being run (or -1) */
 int aurora_control_peer_fd(void) { if (!peer_fd) return -1; int fd = *peer_fd; *peer_fd = -1; return fd; }
 
@@ -77,7 +80,7 @@ static void run(struct client* c, const char* line, const char* body) {
     for (int i = 0; i < command_count; i++) if (!strcmp(commands[i].name, name)) found = &commands[i];
     if (!found) snprintf(error, sizeof(error), "unknown command %.40s", name);
     else if (c->uid != 0 && c->uid != session_uid) snprintf(error, sizeof(error), "permission denied: not the active session");
-    else { peer_uid = c->uid; peer_pid = c->pid; peer_fd = &c->passed; ok = found->handler(args, body, &reply, error, sizeof(error)); peer_uid = (uid_t)-1; peer_pid = 0; peer_fd = NULL; }
+    else { peer_uid = c->uid; peer_pid = c->pid; peer_program = c->program; peer_fd = &c->passed; ok = found->handler(args, body, &reply, error, sizeof(error)); peer_uid = (uid_t)-1; peer_pid = 0; peer_program = 0; peer_fd = NULL; }
     if (c->passed >= 0) { close(c->passed); c->passed = -1; }   /* a descriptor the command did not take */
     if (reply.failed) { ok = false; snprintf(error, sizeof(error), "reply too large"); reply.used = 0; reply.failed = false; }
     if (ok) aurora_control_print(&reply, "OK\n"); else aurora_control_print(&reply, "ERROR %s\n", error[0] ? error : "failed");
@@ -157,7 +160,7 @@ static int accept_ready(int fd, uint32_t mask, void* data) {
         struct client* c = NULL; unsigned same = 0;
         for (int i = 0; i < (cred.uid ? CLIENTS - 8 : CLIENTS); i++) if (clients[i].fd < 0) { if (!c) c = &clients[i]; } else if (cred.uid && clients[i].uid == cred.uid) same++;
         if (!c || same >= PER_USER) { close(peer); continue; }
-        c->fd = peer; c->uid = cred.uid; c->pid = cred.pid; c->passed = -1; c->buffer = malloc(REQUEST_MAX);
+        c->fd = peer; c->uid = cred.uid; c->pid = cred.pid; c->program = aurora_screencopy_program(cred.pid, cred.uid); c->passed = -1; c->buffer = malloc(REQUEST_MAX);
         c->source = c->buffer ? wl_event_loop_add_fd(event_loop, peer, WL_EVENT_READABLE, client_ready, c) : NULL;
         if (!c->source) client_close(c);
     }

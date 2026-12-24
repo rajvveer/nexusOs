@@ -8,7 +8,8 @@ automatic login). WORK/stage.qcow2 over it gets the tree's services, desktop, au
 (04755), nexus-logind and the test client logind-test; a test hook on --hook-port runs as root after the boot units.
   hook   alice (uid 1201, no home yet, group audio) with a password; a private file of nexus      -> event ready
   GUI    the greeter lists both; alice signs in (first login); Spotlight > Terminal; in it alice runs id/env, tries
-         nexus's private file, and logind-test can                                               -> gate alice
+         nexus's private file, and logind-test can; she stops her session's agent: the desktop does not wait for it when
+         she asks for a program, which starts when the agent goes on                              -> gate alice
   hook   alice's terminal runs as alice; HOME/XDG_RUNTIME_DIR/XDG_SESSION_ID; home 0700 from /etc/skel + XDG folders;
          /run/user/1201 0700; nexus's file refused; logind: sessions, seat, session 2 active (Type wayland, Leader the
          agent), GetSessionByPID(terminal) = session 2, CanPowerOff yes for alice; console devices alice's, nexus's
@@ -244,6 +245,13 @@ try:
     terminal_command(vm, '/bin/sh -c "id > /tmp/alice-id.txt; env > /tmp/alice-env.txt; cat /home/nexus/private.txt > /tmp/alice-cat.txt 2>&1"')
     terminal_command(vm, '/usr/lib/nexus/tests/logind-test --log /tmp/lt-alice.txt can')
     vm.shot('alice-terminal'); time.sleep(2)
+    terminal_command(vm, 'pkill -STOP -x nexus-session'); mark = len(vm.text()); vm.tap('print')
+    asked = vm.wait(r'\[64\] AURORA SCREENSHOT KEY --screen pid=(-?\d+)', mark, 60); time.sleep(1)
+    early = re.search(r'AURORA SESSION PROGRAM user=alice', vm.text()[mark:]); terminal_command(vm, 'pkill -CONT -x nexus-session')
+    try: started = vm.wait(r'\[64\] AURORA SESSION PROGRAM user=alice number=(\d+) pid=\d+', mark, 60)
+    except TimeoutError: started = None
+    check('a stopped agent of alice does not hold up the desktop: the request is taken, the program starts when the agent goes on',
+          int(asked.group(1)) > 0 and not early and started and started.group(1) == asked.group(1), (asked.group(0), bool(early), started and started.group(0)))
     server.open_gate('alice'); check('hook: checks of alice\'s session (event checked1)', wait_event(server, vm, 'checked1', 600))
     mark = len(vm.text()); terminal_command(vm, '/bin/aurora-app ctl switch-user')
     vm.wait(r'\[64\] AURORA GREETER reason=switch-user user=alice', mark, 60); time.sleep(1); select_user(vm, 'nexus', 'left'); time.sleep(.5)

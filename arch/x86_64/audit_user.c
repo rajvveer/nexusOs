@@ -10,6 +10,9 @@
  *     and: a root daemon that opens them for a user (setfsuid, logind's TakeDevice) got them for one without the seat;
  *     the console user's programs could read the keyboard, so every password typed; a virtual keyboard made while its
  *     user had the seat went on typing into the next user's session     -> EACCES
+ *     and: they could read every plugged-in keyboard and mouse too, and type and click through /dev/uinput themselves
+ *     (the answer to any question on the screen); the controller of a session in the background told it what the next
+ *     user pressed                                                      -> EACCES, no events
  *   5 TUN/TAP creation needed only CAP_NET_RAW (the desktop owner had it) -> EPERM
  *   + hardened usercopy (kguard.probe trigger 0x6B03): kernel text / past the stack top refused, a stack object copied
  * Then "audit64 p" measures syscall cost (getrandom 16 B, read 64 B of /dev/zero, getppid) for the overhead report. */
@@ -161,6 +164,52 @@ static void seat_owner_checks(void) {   /* the seat is uid 1000's on entry and o
     close(all); if (fd >= 0) close(fd); if (other >= 0) close(other);
     printf("[64] AUDIT PASS console input only for its user (keyboard %d)\n", keyboard);
 }
+/* ---- the nodes of plugged-in and virtual input devices ---- */
+static int device(int u, const char* name, int code, int property) {   /* 0 or the error of UI_DEV_CREATE */
+    struct uinput_setup setup; memset(&setup, 0, sizeof(setup)); setup.id.bustype = BUS_VIRTUAL; setup.id.vendor = 1; snprintf(setup.name, sizeof(setup.name), "%s", name);
+    if (u < 0 || ioctl(u, UI_SET_EVBIT, EV_KEY) || ioctl(u, UI_SET_KEYBIT, code) || (property >= 0 && ioctl(u, UI_SET_PROPBIT, property)) || ioctl(u, UI_DEV_SETUP, &setup)) return -1;
+    return ioctl(u, UI_DEV_CREATE) ? errno : 0;
+}
+static int node(const char* name, unsigned uid) {   /* that device's /dev/input/eventN, opened for this user; -1: none that he may open */
+    for (int i = 2; i < 66; i++) {
+        char path[32], is[80] = ""; snprintf(path, sizeof(path), "/dev/input/event%d", i); int fd = uid ? open_for(uid, path, O_RDONLY) : open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        if (ioctl(fd, EVIOCGNAME(sizeof(is) - 1), is) > 0 && !strcmp(is, name)) return fd;
+        close(fd);
+    }
+    return -1;
+}
+static bool button(int u, int code, int value) {
+    struct input_event e[2]; memset(e, 0, sizeof(e)); e[0].type = EV_KEY; e[0].code = (uint16_t)code; e[0].value = value; e[1].type = EV_SYN;
+    errno = 0; return write(u, e, sizeof(e)) == (ssize_t)sizeof(e);
+}
+static int next_event(int fd) {   /* type << 16 | code of the next one, -errno */
+    struct input_event e; errno = 0; return read(fd, &e, sizeof(e)) == (ssize_t)sizeof(e) ? e.type << 16 | e.code : -errno;
+}
+static void own_devices(void* arg) {   /* a program of the console user: game controllers, nothing that types or points */
+    static const int refused[][2] = {{KEY_A, -1}, {BTN_LEFT, -1}, {BTN_TOUCH, INPUT_PROP_DIRECT}, {BTN_SOUTH, INPUT_PROP_DIRECT}}; (void)arg;
+    int u = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC); CHECK(device(u, "audit pad 1", BTN_SOUTH, -1) == 0);
+    int pad = node("audit pad 1", 0), keyboard = node("audit keyboard", 0); CHECK(pad >= 0 && keyboard < 0);
+    CHECK(button(u, BTN_SOUTH, 1) && next_event(pad) == (EV_KEY << 16 | BTN_SOUTH)); close(pad); close(u);
+    for (unsigned i = 0; i < sizeof(refused) / sizeof(*refused); i++) { u = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC); CHECK(device(u, "audit fake", refused[i][0], refused[i][1]) == EACCES); close(u); }
+}
+static void given_device(void* arg) { int u = *(int*)arg; CHECK(device(u, "audit given", KEY_LEFTSHIFT, -1) == 0 && key(u, 1) && key(u, 0)); }
+static void input_node_checks(void) {   /* the seat is uid 1000's on entry and on return */
+    int typed = virtual_keyboard(), pad = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC); CHECK(device(pad, "audit pad 2", BTN_SOUTH, -1) == 0);
+    CHECK(as_user(1000, own_devices, NULL) == 0);
+    int logind = node("audit keyboard", 1000), all = node("audit keyboard", 0), player = node("audit pad 2", 1000); CHECK(logind >= 0 && all >= 0 && player >= 0);
+    int given = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC); CHECK(given >= 0 && as_user(1000, given_device, &given) == 0);   /* the display server gives the remote desktop portal such a one */
+    CHECK(button(pad, BTN_SOUTH, 1) && next_event(player) == (EV_KEY << 16 | BTN_SOUTH) && next_event(player) == (EV_SYN << 16 | SYN_REPORT) && next_event(player) == -EAGAIN);
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1001, 0, 0) == 0);
+    CHECK(!key(given, 1) && (errno == EACCES || errno == ENODEV));   /* 1000's, whoever opened it */
+    CHECK(next_event(logind) == -ENODEV && next_event(all) != -ENODEV);
+    struct pollfd p = {player, POLLIN, 0}; CHECK(button(pad, BTN_SOUTH, 0) && button(pad, BTN_SOUTH, 1) && next_event(player) == -EAGAIN && poll(&p, 1, 0) == 0);
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == 0);
+    CHECK(poll(&p, 1, 0) == 1 && next_event(player) == (EV_SYN << 16 | SYN_DROPPED) && next_event(player) == -EAGAIN);   /* back: the state now, not what was pressed meanwhile */
+    CHECK(button(pad, BTN_SOUTH, 0) && next_event(player) == (EV_KEY << 16 | BTN_SOUTH));
+    int fds[] = {typed, pad, logind, all, player, given}; for (unsigned i = 0; i < sizeof(fds) / sizeof(*fds); i++) if (fds[i] >= 0) close(fds[i]);
+    printf("[64] AUDIT PASS input devices: only controllers for the console user's programs, nothing for a session in the background\n");
+}
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 static void perf(void) {
     char buffer[64]; int zero = open("/dev/zero", O_RDONLY);
@@ -195,6 +244,7 @@ int main(int argc, char** argv) {
     CHECK(as_user(1000, seat_checks, &open_ok) == 0);
     printf("[64] AUDIT PASS seat devices follow the console user\n");
     seat_owner_checks();
+    input_node_checks();
     /* hardened usercopy */
     static uint8_t page[4096] __attribute__((aligned(4096))); memset(page, 0xEE, sizeof(page));
     long r0 = syscall(0x6B03, 0, page), r1 = syscall(0x6B03, 1, page), r2 = syscall(0x6B03, 2, page);

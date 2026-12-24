@@ -168,6 +168,7 @@ int64_t input_read(unsigned index, struct input_reader* reader, uint64_t buffer,
     while (!input_ready(index, reader)) {
         if (nonblock) return -11;
         int error = task_wait_channel(&inputs[index]); if (error) return error;
+        if (seat_revoked(reader->seat)) return -19;                      /* the seat changed meanwhile: these are the next user's keys */
     }
     uint64_t amount = count / sizeof(struct input_event64); if (amount > QUEUE_SIZE) amount = QUEUE_SIZE;
     unsigned used = 0; struct input_queue* q = &inputs[index];

@@ -37,6 +37,7 @@ OUT = aurora_vm.OUT
 ZIG = ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'
 WINE = '/usr/bin/wine'
 WINEGFX = '/usr/bin/winegfx'   # the Direct3D renderer switch (arch/x86_64/gamegfx_install.py)
+ALLOW_SHOTS = {'home/nexus/.aurora/screen-capture.conf': '# System Settings > Privacy > Screen recording\nallow=/usr/bin/nexus-gfx-tool\n'}   # the guest tool takes its pictures without asking
 # name -> (sources, libraries, extra compiler arguments). Direct3D and Vulkan are loaded at run time (LoadLibrary), so a
 # missing DLL is a reported failure, not a program that does not start.
 PROGRAMS = {

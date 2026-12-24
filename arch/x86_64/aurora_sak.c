@@ -43,6 +43,7 @@ static bool same_world(pid_t pid) {
     }
     return true;
 }
+bool aurora_sak_untouched(pid_t pid) { return !injected(pid) && same_world(pid); }
 /* the genuine dialog: the process image is Aurora's aurora-app (same file as /bin/aurora-app), it runs "authenticate"
  * with a command line the dialog accepts, and the loader was not told to add code to it. asks: what it is about, in the
  * dialog's own words. */

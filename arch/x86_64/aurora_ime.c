@@ -13,6 +13,7 @@
 #include "aurora_clipboard.h"
 #include "aurora_xwm.h"
 #include "aurora_screencopy.h"
+#include "aurora_session.h"
 #include "text-input-unstable-v3-server-protocol.h"
 #include "input-method-unstable-v2-server-protocol.h"
 #include "virtual-keyboard-unstable-v1-server-protocol.h"
@@ -35,6 +36,8 @@ static struct text_input* active_input(void) {
     wl_list_for_each(t, &inputs, link) if (focused && t->entered == focused && t->current.enabled) return t;
     return NULL;
 }
+/* The input method runs as the desktop user: in another user's session it neither sees what is typed nor types. */
+static struct text_input* served_input(void) { return aurora_session_foreign() ? NULL : active_input(); }
 /* aurora_clipboard.h: a password / PIN field, or one marked sensitive, has the keyboard */
 bool aurora_ime_secret_focus(void) {
     struct text_input* t = active_input(); if (!t) return false;
@@ -49,7 +52,7 @@ static void im_deactivate(void) {
     im.active = false; zwp_input_method_v2_send_deactivate(im.resource); im_done(); printf("[64] AURORA IME DEACTIVATE\n"); fflush(stdout);
 }
 static void im_update(void) {
-    struct text_input* t = active_input();
+    struct text_input* t = served_input();
     if (t != serving) im_deactivate();       /* another field: deactivate, then activate for it */
     serving = t; aurora_host_ime_redraw();
     if (!im.resource || !t) return;
@@ -107,7 +110,7 @@ static void im_delete(struct wl_client* c, struct wl_resource* r, uint32_t befor
     (void)c; if (r != im.resource) return; im.before = before; im.after = after; im.has_delete = true; }
 static void im_commit(struct wl_client* c, struct wl_resource* r, uint32_t serial) {
     (void)c; (void)serial; if (r != im.resource) return;
-    struct text_input* t = active_input();
+    struct text_input* t = served_input();
     if (t) {   /* text-input-v3 order: (preedit replaced) delete, commit, new preedit, done */
         if (im.has_delete) zwp_text_input_v3_send_delete_surrounding_text(t->resource, im.before, im.after);
         if (im.has_commit) zwp_text_input_v3_send_commit_string(t->resource, im.commit);
@@ -134,7 +137,7 @@ static void im_popup(struct wl_client* c, struct wl_resource* r, uint32_t id, st
     if (!aurora_host_claim_ime_popup(surface)) { wl_resource_post_error(r, ZWP_INPUT_METHOD_V2_ERROR_ROLE, "wl_surface has another role"); return; }
     if (r != im.resource || im.popup) return;   /* an inactive input method, or a second popup: inert */
     im.popup = p; im.popup_surface = surface; im.popup_gone.notify = popup_surface_gone; wl_resource_add_destroy_listener(surface, &im.popup_gone);
-    struct text_input* t = active_input();
+    struct text_input* t = served_input();
     if (t && t->current.rect) zwp_input_popup_surface_v2_send_text_input_rectangle(p, t->current.x, t->current.y, t->current.w, t->current.h);
 }
 static void grab_destroy(struct wl_resource* r) { if (im.grab == r) { im.grab = NULL; memset(grabbed, 0, sizeof(grabbed)); printf("[64] AURORA IME GRAB released\n"); fflush(stdout); } }
@@ -183,12 +186,12 @@ static void vk_keymap(struct wl_client* c, struct wl_resource* r, uint32_t forma
 }
 static void vk_key(struct wl_client* c, struct wl_resource* r, uint32_t time, uint32_t key, uint32_t state) {
     if (!wl_resource_get_user_data(r)) { wl_resource_post_error(r, ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP, "no keymap"); return; }
-    if (key > 0x2ff || state > 1 || !im.resource || wl_resource_get_client(im.resource) != c) return;   /* the input method went away */
+    if (key > 0x2ff || state > 1 || !im.resource || wl_resource_get_client(im.resource) != c || aurora_session_foreign()) return;   /* the input method went away */
     aurora_host_inject_key(time, key, state);
 }
 static void vk_modifiers(struct wl_client* c, struct wl_resource* r, uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
     if (!wl_resource_get_user_data(r)) { wl_resource_post_error(r, ZWP_VIRTUAL_KEYBOARD_V1_ERROR_NO_KEYMAP, "no keymap"); return; }
-    if (!im.resource || wl_resource_get_client(im.resource) != c) return;
+    if (!im.resource || wl_resource_get_client(im.resource) != c || aurora_session_foreign()) return;
     aurora_host_inject_modifiers(depressed, latched, locked, group);
 }
 static const struct zwp_virtual_keyboard_v1_interface vk_interface = {vk_keymap, vk_key, vk_modifiers, destroy_request};
@@ -271,7 +274,7 @@ bool aurora_ime_key(uint32_t time, uint32_t key, uint32_t state) {
 }
 void aurora_ime_modifiers(uint32_t depressed, uint32_t latched, uint32_t locked, uint32_t group) {
     uint32_t now[4] = {depressed, latched, locked, group};
-    if (!im.grab || (mods_sent && !memcmp(now, sent_mods, sizeof(now)))) return;
+    if (!im.grab || aurora_session_foreign() || (mods_sent && !memcmp(now, sent_mods, sizeof(now)))) return;
     memcpy(sent_mods, now, sizeof(now)); mods_sent = true;
     zwp_input_method_keyboard_grab_v2_send_modifiers(im.grab, wl_display_next_serial(wl_client_get_display(wl_resource_get_client(im.grab))), depressed, latched, locked, group);
 }
@@ -280,7 +283,7 @@ void aurora_ime_keymap_changed(void) {
     if (im.grab && aurora_host_keymap_fd(&fd, &size)) zwp_input_method_keyboard_grab_v2_send_keymap(im.grab, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, size);
 }
 struct wl_resource* aurora_ime_popup(int* x, int* y) {
-    struct text_input* t = active_input(); int ox, oy;
+    struct text_input* t = served_input(); int ox, oy;
     if (!im.popup || !im.popup_surface || !t || !aurora_host_surface_origin(t->entered, &ox, &oy)) return NULL;
     int64_t px = (int64_t)ox + (t->current.rect ? t->current.x : 0), py = (int64_t)oy + (t->current.rect ? (int64_t)t->current.y + t->current.h : 0);
     const int64_t limit = 1 << 20;   /* client rectangles are arbitrary int32: no overflow, the desktop clamps further */

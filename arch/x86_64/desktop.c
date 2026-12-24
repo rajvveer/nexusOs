@@ -1696,7 +1696,7 @@ static void pointer_button(unsigned code, bool down) {
     if (down && !pointer_buttons) pointer_grab = pointer_focus;
     if (down && pointer_focus&&!popup_grab&&popup_family(pointer_focus)->kind!=ROLE_IME_POPUP) focus_surface(popup_family(pointer_focus));   /* a candidate click keeps the text focus */
     struct endpoint* e; uint32_t serial = wl_display_next_serial(display);
-    if(down&&pointer_focus){button_serial=serial;button_origin=pointer_focus;}
+    if(down&&pointer_focus){button_serial=serial;button_origin=pointer_focus;if(pointer_focus->resource)aurora_screencopy_input(wl_resource_get_client(pointer_focus->resource));}
     wl_list_for_each(e, &endpoints, link) if (!e->keyboard && endpoint_for(e, pointer_focus)) {
         wl_pointer_send_button(e->resource, serial, milliseconds(), code, down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
         if (wl_resource_get_version(e->resource) >= 5) wl_pointer_send_frame(e->resource);
@@ -1723,6 +1723,7 @@ static void keyboard_event(unsigned key,int value) {
     if(key==KEY_ESC&&value&&popup_grab){popup_dismiss(popup_grab);return;}
     struct surface* family=popup_family(focus);
     if(!game&&key==KEY_F4&&value&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8)))&&family&&family->role&&family->kind==ROLE_TOPLEVEL){if(aurora_mode)shell_keys[key/8]|=1U<<(key%8);toplevel_close(family);return;}
+    if(value&&focus&&focus->resource)aurora_screencopy_input(wl_resource_get_client(focus->resource));   /* a press of the user, whoever gets the key: aurora_screencopy.h */
     if(aurora_mode&&focus){bool took=aurora_ime_key(milliseconds(),key,value?1:0);   /* an input method's keyboard grab */
         aurora_ime_modifiers(xkb_state_serialize_mods(key_state,XKB_STATE_MODS_DEPRESSED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LATCHED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LOCKED),xkb_state_serialize_layout(key_state,XKB_STATE_LAYOUT_EFFECTIVE));
         if(took){input_boost(focus);return;}}
@@ -2966,6 +2967,7 @@ static bool shell_key(unsigned key,int value){
         shell_keys[key/8]|=mask;if(key==KEY_5){shell_action(AURORA_ACTION_SCREENSHOT);return true;}
         char* argv[]={"/bin/aurora-app","screenshot",shift?"--region":"--screen",control?"--clipboard":NULL,NULL};
         pid_t pid=aurora_session_foreign()?aurora_session_run(argv,"screenshot"):fork();if(!pid){execv(argv[0],argv);_exit(127);}
+        if(!aurora_session_foreign())aurora_screencopy_permit(pid);   /* the user asked for this picture */
         printf("[64] AURORA SCREENSHOT KEY %s%s pid=%ld\n",argv[2],control?" clipboard":"",(long)pid);fflush(stdout);return true;}
     if(value&&super&&(key==KEY_EQUAL||key==KEY_MINUS)){shell_keys[key/8]|=mask;aurora_a11y_zoom(key==KEY_EQUAL?1:-1);return true;}   /* magnifier */
     if(!value&&(shell_keys[key/8]&mask)){shell_keys[key/8]&=~mask;return true;}

@@ -6,7 +6,7 @@
  * the last presented frame: only the active session's windows are ever composed, aurora_session.h) into it. The
  * control socket only runs commands of the active session's user (and root), so one user cannot capture another's
  * screen; a locked screen is captured as the lock screen. OUTPUT is a display name (Settings > Displays), default the
- * primary display. */
+ * primary display. Who gets one: root, and the programs that may always capture (aurora_screencopy.h). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,6 +17,7 @@
 #include "aurora_capture.h"
 #include "aurora_control.h"
 #include "aurora_outputs.h"
+#include "aurora_screencopy.h"
 
 static bool write_all(int fd, const void* data, size_t size) {
     const char* p = data;
@@ -41,13 +42,19 @@ static bool capture(const char* args, struct aurora_control_reply* reply, char* 
     aurora_control_print(reply, "%s %s %dx%d\n", what, o->name, o->mode_w, o->mode_h);
     return true;
 }
+static bool allowed(char* error, size_t size) {   /* (another user's programs cannot be told apart from here) */
+    uid_t uid = aurora_control_peer_uid();
+    if (uid && uid == getuid() && aurora_control_peer_program() < AURORA_PROGRAM_ALLOWED) { snprintf(error, size, "this program may not see the screen (~/.aurora/screen-capture.conf)"); return false; }
+    if (!aurora_screencopy_socket()) { snprintf(error, size, "screen sharing was stopped"); return false; }
+    return true;
+}
 static bool control_screenshot(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
-    (void)body; bool ok = capture(args, reply, error, size, "screenshot");
+    (void)body; bool ok = allowed(error, size) && capture(args, reply, error, size, "screenshot");
     if (ok) { printf("[64] AURORA SCREENSHOT uid=%u\n", (unsigned)aurora_control_peer_uid()); fflush(stdout); }
     return ok;
 }
 static bool control_frame(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
-    (void)body; return capture(args, reply, error, size, "frame");
+    (void)body; return allowed(error, size) && capture(args, reply, error, size, "frame");
 }
 void aurora_capture_init(void) {
     aurora_control_register("screenshot", false, control_screenshot);

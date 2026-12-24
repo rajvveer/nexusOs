@@ -87,7 +87,7 @@ struct v4l2_device {
     struct v4l2_frame frame; bool frame_open;
     uint64_t frames, drops;
 };
-struct handle { bool used, revoked; struct v4l2_device* device; uint32_t priority; uint64_t generation; uint32_t uid; char program[64]; };
+struct handle { bool used, revoked, console; struct v4l2_device* device; uint32_t priority; uint64_t generation; uint32_t uid; char program[64]; };
 static struct v4l2_device devices[DEVICES];
 static struct handle handles[HANDLES];
 static uint64_t generations;
@@ -120,16 +120,18 @@ static bool camera_denied(uint32_t uid, const char* program) {
     for (unsigned i = 0; i < PRIVACY_RULES; i++) if (rule_matches(&rules[i], uid, program)) return true;
     return false;
 }
-static void revoke_denied(void) {
-    for (unsigned i = 0; i < HANDLES; i++) {
-        struct handle* h = &handles[i];
-        if (!h->used || h->revoked || !camera_denied(h->uid, h->program)) continue;
-        h->revoked = true; struct v4l2_device* d = h->device;
-        if (d->owner == (int)i) { stream_stop(d); d->owner = -1; buffers_free(d); }
-        task_wake_channel(d); event_source_changed(d, 8U | 16U);
-        vga_print("[64] V4L2 camera revoked: "); vga_print(h->program); vga_print(" (Privacy & Security)\n");
-    }
+static void revoke(struct handle* h, const char* why) {
+    h->revoked = true; struct v4l2_device* d = h->device;
+    if (d->owner == (int)(h - handles)) { stream_stop(d); d->owner = -1; buffers_free(d); }
+    task_wake_channel(d); event_source_changed(d, 8U | 16U);
+    vga_print("[64] V4L2 camera revoked: "); vga_print(h->program); vga_print(why);
 }
+static void revoke_denied(void) {
+    for (unsigned i = 0; i < HANDLES; i++) if (handles[i].used && !handles[i].revoked && camera_denied(handles[i].uid, handles[i].program)) revoke(&handles[i], " (Privacy & Security)\n");
+}
+/* The camera is for the user at the screen (seat.c): a program of a session in the background gets no frames, they go on
+ * when its user is back; a program of the next user takes the camera from it. */
+static bool away(const struct handle* h) { return h->console && h->uid != seat_console_uid(); }
 int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c) {
     if (operation == 0) return a || b || c ? E_INVAL : (int64_t)(refusals & 0x7FFFFFFFFFFFFFFFULL);   /* anyone: the refusal count */
     if (operation > 4) return E_INVAL;
@@ -228,7 +230,7 @@ static void stream_stop(struct v4l2_device* d) {
 /* ---------- producer ---------- */
 struct v4l2_frame* v4l2_frame_begin(struct v4l2_cam* cam, uint32_t* capacity) {
     struct v4l2_device* d = by_cam(cam);
-    if (!d || d->gone || !d->streaming || !d->queue_count) return NULL;
+    if (!d || d->gone || !d->streaming || !d->queue_count || (d->owner >= 0 && away(&handles[d->owner]))) return NULL;
     if (!d->frame_open) {
         unsigned index = d->queue[d->queue_head];
         d->frame = (struct v4l2_frame){&d->buffers[index], index}; d->frame_open = true;
@@ -596,7 +598,7 @@ static void node_open(unsigned cookie, uint64_t flags, struct input_reader* read
     if (!d) return;
     for (unsigned i = 0; i < HANDLES; i++) if (!handles[i].used) {
         handles[i] = (struct handle){.used = true, .device = d, .priority = 2, .generation = ++generations};
-        handles[i].uid = credentials_kernel_id(credentials_current(), false, 3); opener_program(handles[i].program, sizeof(handles[i].program));
+        handles[i].uid = credentials_kernel_id(credentials_current(), false, 3); handles[i].console = handles[i].uid == seat_console_uid() && task_pid() != 1; opener_program(handles[i].program, sizeof(handles[i].program));
         d->priority_count[2]++;
         reader->sequence = handles[i].generation << 8 | (i + 1); return;
     }
@@ -628,6 +630,7 @@ static int64_t node_ioctl(unsigned cookie, struct input_reader* reader, uint64_t
     (void)cookie; struct handle* h = handle_of(reader);
     if (!h || h->revoked) return E_NODEV;
     struct v4l2_device* d = h->device;
+    if (d->owner >= 0 && &handles[d->owner] != h && away(&handles[d->owner]) && !away(h)) revoke(&handles[d->owner], " (another user is at the screen)\n");
     if (d->gone || !d->cam) return E_NODEV;
     return ioctl_device(d, h, (uint32_t)command, argument, (flags & 0x800) != 0);
 }
