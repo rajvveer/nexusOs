@@ -6,8 +6,6 @@ python -I tests/test_aurora_remotedesktop.py [WORK] [--disk DESKTOP64.img] [--tc
 
 The desktop disk (read only; media_install.py --groups screencast) boots with this tree's Aurora, portal backend and
 portal-test (arch/x86_64/portal_test_user.c "remotedesktop"):
-  0. the consent dialog alone, for a request nobody wants: Enter pressed 12 times while it opens and once more later
-     (Cancel has the focus) allows nothing;
   1. RemoteDesktop.CreateSession + SelectDevices (keyboard|pointer, persist_mode 2) + ScreenCast.SelectSources (monitor) +
      RemoteDesktop.Start: Aurora's picker asks "Allow Remote Control" (Tab, Enter allows): devices 3, one stream, a token;
   2. NotifyPointerMotionAbsolute on that stream + NotifyPointerButton click the dock's Calculator: it opens;
@@ -18,6 +16,9 @@ portal-test (arch/x86_64/portal_test_user.c "remotedesktop"):
      range, a non-button, an unknown stream, a NaN/huge motion and a keysym not on the layout are refused, the portal lives;
   6. the restore token: the same devices and screen again without the picker;
   7. Shift left pressed when that session closes is released by the backend;
+  8. the consent dialog alone, for a request nobody wants, while Notes has the keyboard: Enter pressed 12 times while it
+     opens and once more later (Cancel has the focus) allows nothing. It comes last, because steps 2 and 3 count on the
+     places that Aurora gives to the first windows;
 no kernel or user fault.
 """
 from pathlib import Path
@@ -60,12 +61,12 @@ SCRIPT = b'''#!/bin/sh
 sleep 25   # the session bus, PipeWire and the portal are started by Aurora
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
 : > /home/nexus/rdtest.txt
-# the consent dialog alone, for a request the user does not want: the host presses Enter as somebody who types elsewhere does
+/usr/bin/portal-test remotedesktop
+echo "[64] RDTEST FILE $(cat /home/nexus/rdtest.txt)"
+# the consent dialog alone, for a request the user does not want: the host presses Enter as somebody who types in Notes does
 AURORA_DIALOG_FD=3 AURORA_DIALOG_ITEMS="$(printf 'input devices\tKeyboard and pointer')" AURORA_DIALOG_REMOTE='your keyboard and pointer' AURORA_DIALOG_APP=test.unwanted \
     /bin/aurora-app screenshare 3>/home/nexus/rdchoice.txt
 echo "[64] RDTEST UNWANTED status=$? choice=$(cat /home/nexus/rdchoice.txt)."
-/usr/bin/portal-test remotedesktop
-echo "[64] RDTEST FILE $(cat /home/nexus/rdtest.txt)"
 echo "[64] RDTEST DONE"
 '''
 WORK.mkdir(parents=True, exist_ok=True)
@@ -79,12 +80,7 @@ overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/auror
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay)
 try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
-    asked, mark = after(vm, r'AURORA SHARE PICKER items=1 screens=1 app=test\.unwanted remote=1', 0, 180)
-    for _ in range(12): vm.tap('ret'); time.sleep(.2)   # typing goes on while the dialog opens: none of these allows it
-    time.sleep(1.2); vm.shot('unwanted'); vm.tap('ret')
-    unwanted, mark = after(vm, r'RDTEST UNWANTED status=(\d+) choice=([^\n]*)\.', mark, 60); log = vm.text()
-    check('Enter in the untouched consent dialog, at once and later, allows nothing', asked and unwanted and unwanted.groups() == ('1', '') and 'AURORA SHARE PICKER SHARE' not in log, unwanted and unwanted.group(0))
-    p1, mark = after(vm, r'AURORA SHARE PICKER items=(\d+) screens=(\d+) app=[^\n]* remote=1', mark, 180); time.sleep(1.5)
+    p1, mark = after(vm, r'AURORA SHARE PICKER items=(\d+) screens=(\d+) app=[^\n]* remote=1', 0, 180); time.sleep(1.5)
     if p1: vm.shot('picker')
     vm.tap('tab'); time.sleep(.3); vm.tap('ret')   # from Cancel to Allow
     started, mark = after(vm, r'PT RD STARTED ok=(\d) devices=(\d+) streams=(\d+) node=(\d+) token=(\S+)', mark, 60)
@@ -113,6 +109,11 @@ try:
           (restored and restored.group(0), len(between)))
     released = seen(vm, r'RemoteDesktop \S+: input device removed \((\d+) keys released\)', mark5, 20)
     check('a key left down when the session closes is released by the backend', released and released.group(1) == '1', released and released.group(0))
+    asked, mark6 = after(vm, r'AURORA SHARE PICKER items=1 screens=1 app=test\.unwanted remote=1', mark5, 60)
+    for _ in range(12): vm.tap('ret'); time.sleep(.2)   # typing goes on while the dialog opens: none of these allows it
+    time.sleep(1.2); vm.shot('unwanted'); vm.tap('ret')
+    unwanted, end = after(vm, r'RDTEST UNWANTED status=(\d+) choice=([^\n]*)\.', mark6, 60)
+    check('Enter in the untouched consent dialog, at once and later, allows nothing', asked and unwanted and unwanted.groups() == ('1', '') and 'AURORA SHARE PICKER SHARE' not in vm.text()[mark6:end], unwanted and unwanted.group(0))
     seen(vm, r'RDTEST DONE', 0, 30)
     log = vm.text()
     check('no kernel or user fault', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])

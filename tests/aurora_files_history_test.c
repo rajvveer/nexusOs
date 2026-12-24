@@ -65,13 +65,14 @@ static bool holds(const char* path, const char* text) { char got[64] = ""; int f
 /* An archive is written to a new file: a link that came with an unpacked folder, under the name that the unfinished archive
  * once had, does not lead tar (this program stands in for it, main) into another file of the user. */
 static void compressing(void) {
-    if (symlink("/sbin/init", "../tar")) { assert(errno == EPERM || errno == EOPNOTSUPP); return; }        /* FAT32 has no links */
-    put("kept", "the user's own"); assert(!symlink("kept", ".nexus-archive.part") && !setenv("PATH", getenv("HOME"), 1));
-    h_key(XKB_KEY_F5, 0); h_press(ITEM_OF("alpha")); int n; char** list = marked_paths(&n); assert(n == 1); job_start(WORK_COMPRESS, list, n, folder); h_settle(!job.kind);
-    assert(!message_bad && named("alpha.tar.gz") >= 0 && holds("alpha.tar.gz", "archive of alpha\n") && holds("kept", "the user's own"));
-    struct stat st; assert(!lstat(".nexus-archive.part", &st) && S_ISLNK(st.st_mode) && !lstat("alpha.tar.gz", &st) && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644);
+    if (symlink("/sbin/init", "../tar")) { assert(errno == EPERM || errno == EOPNOTSUPP); return; }
+    put("kept", "the user's own"); put("letter", "hello"); assert(!symlink("kept", ".nexus-archive.part") && !setenv("PATH", getenv("HOME"), 1));
+    h_key(XKB_KEY_F5, 0); h_press(ITEM_OF("letter")); int n; char** list = marked_paths(&n); assert(n == 1); job_start(WORK_COMPRESS, list, n, folder); h_settle(!job.kind);
+    assert(!message_bad && named("letter.tar.gz") >= 0 && holds("letter.tar.gz", "archive of letter\n") && holds("kept", "the user's own"));
+    struct stat own, st; assert(!lstat(".nexus-archive.part", &st) && S_ISLNK(st.st_mode) && !lstat("kept", &own) && !lstat("letter.tar.gz", &st) && S_ISREG(st.st_mode));
+    assert((own.st_mode & 0777) != 0600 || (st.st_mode & 0777) == 0644);        /* a FAT32 root does not keep the permissions that put() gives */
     DIR* d = opendir("."); assert(d); for (struct dirent* e; (e = readdir(d));) assert(strncmp(e->d_name, ".nexus-archive-", 15)); closedir(d);        /* nothing unfinished is left */
-    assert(!unlink("kept") && !unlink(".nexus-archive.part") && !unlink("alpha.tar.gz") && !unlink("../tar")); h_key(XKB_KEY_F5, 0);
+    assert(!unlink("kept") && !unlink("letter") && !unlink(".nexus-archive.part") && !unlink("letter.tar.gz") && !unlink("../tar")); h_key(XKB_KEY_F5, 0);
 }
 int main(int argc, char** argv) {
     if (argc == 5 && !strcmp(argv[0], "tar")) {        /* tar -czf ARCHIVE -- NAME, for compressing() */
