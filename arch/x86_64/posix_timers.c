@@ -413,7 +413,7 @@ static void timerfd_release(void* object) {
     struct ktimer* t = object; disarm(t); list_remove(&rel_timers, t); t->deleted = true; timer_put(t);
 }
 static void anon_stat(void* object, struct linux_stat* stat) {
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
+    (void)object; memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->nlink = 1; stat->mode = 0600;
     stat->uid = credentials_visible_id(credentials_kernel_id(credentials_current(), false, 1), false);
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }

@@ -874,6 +874,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
         if (device < 0) { struct linux_stat st; return kernel_resolved_stat(path, bound, true, &st) ? -2 : -15; }
         part = storage_partition((unsigned)device);
         if (!part) return -15;
+        if (!kernel && !cg_device(S_IFBLK, (uint32_t)storage_linux_dev(part->major, part->minor), flags & MS_RDONLY ? 1 : 3)) return -1;   /* the devices controller, as for open */
         if (part->dev->removed) return -6;
         if (part->holders) return -16;               /* mounted elsewhere or opened exclusively */
         if (part->dev->read_only) flags |= MS_RDONLY;
@@ -1094,7 +1095,9 @@ int64_t mount_call(struct registers* r) {
                 }
             }
             fat32_file_t point; if (strcmp(target, to) && (!mnt_lookup(target, &point) || !point.is_dir)) return -20;
-            int path_alias_add(const char* from, const char* to); return path_alias_add(target, to);
+            /* a sysfs that a container mounts itself is never writable: its root is the host's, and /sys is the host's */
+            int path_alias_add(const char* from, const char* to, bool read_only);
+            return path_alias_add(target, to, (flags & MS_RDONLY) || (!strcmp(to, "/sys") && task_pid_namespace() != pid_namespace_root()));
         }
         /* tmpfs inside a container root: the (launcher-emptied) directory itself stands in for the memory filesystem */
         bool filesystem_chrooted(void);
@@ -1308,7 +1311,7 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
     uint32_t type = (uint32_t)mode & S_IFMT;
     if (!type) type = S_IFREG;
     if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO && type != S_IFSOCK) return -22;
-    if ((type == S_IFCHR || type == S_IFBLK) && !capable(CAP_MKNOD)) return -1;
+    if ((type == S_IFCHR || type == S_IFBLK) && (!capable(CAP_MKNOD) || !cg_device(type, (uint32_t)dev, 4))) return -1;
     char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;

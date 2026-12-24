@@ -1345,7 +1345,7 @@ static int64_t ring_io(void* object, const struct iovec64* v, unsigned count, ui
 }
 static int ring_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) { (void)object; (void)command; (void)argument; (void)flags; return -25; }
 static void ring_stat(void* object, struct linux_stat* stat) {
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
+    (void)object; memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->nlink = 1; stat->mode = 0600;
     stat->uid = credentials_visible_id(credentials_kernel_id(credentials_current(), false, 1), false);
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }

@@ -101,7 +101,7 @@ static void object_release(void* object) { release_hold(object); kfree(object, s
 static void object_stat(void* object, struct linux_stat* stat) {
     struct mount_object* o = object;
     if (o->kind != CONTEXT && !kernel_resolved_stat(o->kind == DETACHED_BIND ? o->source : o->path, NULL, true, stat)) return;
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
+    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->nlink = 1; stat->mode = 0600;
     stat->block_size = 4096;
 }
 static const struct object_operations mount_operations = {object_io, object_ioctl, object_ready, object_source, object_release, object_stat};

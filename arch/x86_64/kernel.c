@@ -2509,16 +2509,19 @@ static int resolved_stat(const char* path, struct open_file* bound, bool follow,
  * namespace of the task that mounted it (as a Linux proc instance does): a reader chrooted where that alias is its
  * /proc sees process numbers of that namespace (proc_pid_view); the namespace's end clears it (proc_view_forget). */
 #define PATH_ALIASES 32
-static struct { char from[FAT32_PATH_MAX]; const char* to; struct pid_namespace* space; } path_aliases[PATH_ALIASES];
+static struct { char from[FAT32_PATH_MAX]; const char* to; struct pid_namespace* space; bool read_only; } path_aliases[PATH_ALIASES];
 static unsigned path_alias_count;
 static const char* path_alias_of(const char* path);
 bool path_alias_is(const char* from, const char* to) { const char* alias = path_alias_of(from); return alias && !strcmp(alias, to); }
-int path_alias_add(const char* from, const char* to) {
+int path_alias_add(const char* from, const char* to, bool read_only) {
     if (!strcmp(from, to)) return 0;
     struct pid_namespace* space = !strcmp(to, "/proc") ? task_pid_namespace() : NULL;
-    for (unsigned i = 0; i < path_alias_count; i++) if (!strcmp(path_aliases[i].from, from)) { path_aliases[i].to = to; path_aliases[i].space = space; return 0; }
-    if (path_alias_count == PATH_ALIASES || strlen(from) >= FAT32_PATH_MAX) return -12;
-    strcpy(path_aliases[path_alias_count].from, from); path_aliases[path_alias_count].space = space; path_aliases[path_alias_count++].to = to; return 0;
+    unsigned i = 0; while (i < path_alias_count && strcmp(path_aliases[i].from, from)) i++;
+    if (i == path_alias_count) {
+        if (path_alias_count == PATH_ALIASES || strlen(from) >= FAT32_PATH_MAX) return -12;
+        strcpy(path_aliases[path_alias_count++].from, from);
+    }
+    path_aliases[i].to = to; path_aliases[i].space = space; path_aliases[i].read_only = read_only; return 0;
 }
 struct pid_namespace* proc_pid_view(void) {
     if (path_alias_count && filesystem_chrooted()) {
@@ -2652,6 +2655,20 @@ static bool path_below(const char* path, const char* prefix) {
         if (c != (unsigned char)prefix[i]) return false;
     }
     return !path[i] || path[i] == '/';
+}
+/* What a container's root may not write through its aliases (its credentials are the host root's): a tree mounted read-only (the
+ * launcher's sysfs, LXC's sys:ro), and in the /proc of a child PID namespace the host's global knobs, as LXC's proc:mixed has
+ * it: /proc/sys but net (the network shadow keeps those apart), and /proc/sysrq-trigger. */
+static bool path_alias_protects(const char* path) {
+    if (!path_alias_count || !filesystem_chrooted()) return false;
+    const char* root = filesystem_path(active_filesystem, true); unsigned size = strlen(root);
+    for (unsigned i = 0; i < path_alias_count; i++) {
+        if (strncmp(path_aliases[i].from, root, size) || path_aliases[i].from[size] != '/') continue;
+        if (path_aliases[i].read_only && path_below(path, path_aliases[i].to)) return true;
+        if (path_aliases[i].space && path_aliases[i].space != pid_namespace_root() && (!strcmp(path, "/proc/sysrq-trigger") ||
+            (path_below(path, "/proc/sys") && !path_below(path, "/proc/sys/net")))) return true;
+    }
+    return false;
 }
 static bool private_path(const char* path) {
     return path_below(path, "/home/nexus") || path_below(path, "/tmp") || path_below(path, "/run/user/1000");
@@ -3135,6 +3152,7 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     }
     if (proc_path(path)) {
         int error;
+        if ((flags & (3 | 0x200)) && !(flags & 0x200000ULL) && path_alias_protects(path)) return -30;
         struct open_file* object = bound ? NULL : proc_fd_object(path);
         if (object && object->kind == FD_PIPE) return pipe_reopen_descriptor(object, flags);
         struct proc_handle* proc = bound && bound->kind == FD_PROC ? proc_clone(bound->proc, flags, &error) : proc_open(path, flags, &error);
@@ -3526,7 +3544,9 @@ int fd_description_stat(struct open_file* f, struct linux_stat* st) {
     if (f->kind == FD_MEMORY) { memory_file_stat(f->memory, st); return 0; }
     if (f->kind == FD_DEVICE) { device_description_stat(f->device, &f->input, st); return 0; }
     if (f->kind == FD_PROC) return proc_stat(f->proc, st);
-    if (f->kind == FD_OBJECT) { f->ops->stat(f->object, st); return 0; }
+    if (f->kind == FD_OBJECT) {   /* an anonymous object without a number of its own shows the description's (never its address) */
+        f->ops->stat(f->object, st); if (st->dev == 6 && !st->ino) st->ino = f->id; return 0;
+    }
     stat_fill(f->kind == FD_FILE ? &f->file : NULL, f->path, st);
     if (f->kind != FD_FILE) {
         st->uid = credentials_visible_id(f->owner_uid, false); st->gid = credentials_visible_id(f->owner_gid, true);

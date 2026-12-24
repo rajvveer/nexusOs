@@ -87,7 +87,7 @@ static void signalfd_release(void* object) {
     kslab_free(&signalfd_slab, s);
 }
 static void signalfd_stat(void* object, struct linux_stat* stat) {
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
+    (void)object; memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->nlink = 1; stat->mode = 0600;
     stat->uid = credentials_visible_id(credentials_kernel_id(credentials_current(), false, 1), false);
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }
