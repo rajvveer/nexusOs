@@ -1,0 +1,67 @@
+"""The checks that run on every pull request (.github/workflows/build.yml); the same command works on any PC.
+
+    python -I tests/ci.py host [--work DIR] [--only NAME,...]     drivers against simulated hardware, no VM (about a minute)
+    python -I tests/ci.py boot [--work DIR] [--only NAME,...]     the built kernel in QEMU without hardware virtualisation
+
+The lists are written out by hand: a test belongs here only when it writes nothing outside its work directory, needs no
+installed desktop disk and gives the same answer on a slow machine. The full campaigns are in docs/DEVELOPMENT_NOTES.md.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+HOST = {   # name: (seconds allowed, command)
+    'ahci': (300, ['test_ahci_sim.py']), 'nvme': (300, ['test_nvme_sim.py']), 'ethernet': (300, ['test_nic_sim.py']),
+    'sound': (300, ['test_hda_codec.py']), 'ide-fat': (300, ['test_ata_wait.py']), 'cache': (300, ['test_cache_writeback.py']),
+    'cpufreq': (300, ['test_cpufreq_host.py']), 'acpi-ec': (300, ['test_acpi_ec_host.py']), 'wifi-firmware': (300, ['test_mt7922fw.py']),
+}
+BOOT = {
+    'kernel': (900, ['test_x64.py', '{work}']),
+    'linux-abi': (900, ['test_x64_kabi3.py', '{work}', '--only', 'smp2', '--accel', 'tcg']),
+    'block-io': (900, ['test_x64_blockio.py', '{work}']),
+    'ext4': (1200, ['test_x64_ext4.py', '{work}', '--accel', 'tcg', '--no-scripts']),
+}
+
+
+def run(name, limit, command, work):
+    folder = work / name; folder.mkdir(parents=True, exist_ok=True); log = work / (name + '.txt'); start = time.monotonic()
+    command = [sys.executable, '-I', '-X', 'utf8', '-u', ROOT / 'tests' / command[0], *(item.replace('{work}', str(folder)) for item in command[1:])]
+    environment = {**os.environ, 'NEXUS_RUNS': str(folder)}
+    with log.open('wb') as output:
+        process = subprocess.Popen([str(item) for item in command], cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, env=environment)
+        try: code = process.wait(limit)
+        except subprocess.TimeoutExpired:
+            if sys.platform == 'win32': subprocess.run(['taskkill', '/F', '/T', '/PID', str(process.pid)], capture_output=True)   # its VM as well
+            process.kill(); process.wait(); code = 'no end after %d s' % limit
+    seconds = time.monotonic() - start
+    print(f"{'PASS' if code == 0 else 'FAIL'} {name} ({seconds:.0f} s)" + ('' if code == 0 else f': {code}'), flush=True)
+    if code != 0: print(log.read_text('utf-8', 'replace')[-6000:], flush=True)
+    return name, code == 0, seconds
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('suite', choices=['host', 'boot']); parser.add_argument('--work', type=Path, default=ROOT / 'arch/x86_64/out/ci')
+    parser.add_argument('--only', default=''); options = parser.parse_args()
+    suite = HOST if options.suite == 'host' else BOOT; names = [n for n in options.only.split(',') if n] or list(suite)
+    unknown = [n for n in names if n not in suite]
+    if unknown: parser.error('no such check: ' + ', '.join(unknown))
+    work = options.work.resolve() / options.suite
+    # VMs one after another (a guest that shares its processors with another one runs into the time limits of the tests)
+    with ThreadPoolExecutor(max(2, (os.cpu_count() or 2) // 2) if options.suite == 'host' else 1) as pool:
+        results = list(pool.map(lambda name: run(name, *suite[name], work), names))
+    if os.environ.get('GITHUB_STEP_SUMMARY'):
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as page:
+            page.write(f'### Checks: {options.suite}\n\n| Check | Result | Seconds |\n|---|---|---|\n')
+            page.writelines(f"| {name} | {'passed' if good else '**failed**'} | {seconds:.0f} |\n" for name, good, seconds in results)
+    bad = [name for name, good, _ in results if not good]
+    print(f"{'FAIL' if bad else 'PASS'} {options.suite}: {len(results) - len(bad)} of {len(results)} checks passed" + (' - failed: ' + ', '.join(bad) if bad else ''))
+    return 1 if bad else 0
+
+
+if __name__ == '__main__': sys.exit(main())

@@ -12,7 +12,8 @@ import re
 import stat
 import subprocess
 import tarfile
-import urllib.request
+_debmirror_spec = importlib.util.spec_from_file_location('debmirror', Path(__file__).resolve().parent / 'debmirror.py')
+debmirror = importlib.util.module_from_spec(_debmirror_spec); _debmirror_spec.loader.exec_module(debmirror)   # Debian's mirror, then its archive
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = json.loads((HERE / 'hardware-packages.json').read_text())
@@ -24,7 +25,7 @@ def download(name, cache):
     if target.is_file():
         data = target.read_bytes()
     else:
-        with urllib.request.urlopen('https://deb.debian.org/debian/' + meta['file'], timeout=240) as response:
+        with debmirror.open('https://deb.debian.org/debian/' + meta['file'], timeout=240) as response:
             data = response.read(meta['size'] + 1)
     if len(data) != meta['size'] or hashlib.sha256(data).hexdigest() != meta['sha256']:
         raise ValueError(f'Bad package {name} in {cache}')

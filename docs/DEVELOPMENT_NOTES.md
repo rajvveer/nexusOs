@@ -6204,3 +6204,20 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - **Ctrl+W** closes every built-in window (Terminal keeps it for the shell; Ctrl+Shift+W closes its tab).
 - **Time server**: a server changed while a query runs replaces that query; a failed query is repeated after 30 s, then
   after doubled pauses up to an hour.
+
+## Building from a clean clone, checks on GitHub (2026-12-24)
+
+- `python -I arch/x86_64/build.py build` on a fresh clone needs only Python (with Pillow), Rust with
+  `x86_64-unknown-none`, and later QEMU: it downloads the pinned Zig and NASM, glibc/libgcc and the Debian libraries the
+  desktop is linked with (`chrome.py --runtime`: out/chrome-root without Chrome and without a disk image). Then
+  `python -I arch/x86_64/aurora.py build`: the first run generates the Wayland bindings with wayland-scanner on NexusOS in
+  QEMU. No other compiler is needed (`elfneeded.py` reads DT_NEEDED instead of an ELF toolchain's readelf).
+- **Pinned Debian packages that left the mirror** (`debmirror.py`): deb.debian.org keeps only current versions, so pins go
+  404 with every point release and security update (65 of 717 on 2026-12-24). `debmirror.open(url)` then asks
+  snapshot.debian.org: the same path on two known days, else the day that first had the file. The callers check size and
+  SHA-256 as before. New downloaders of Debian files use it (wine_install.py's `fetch_package` has its own).
+- **GitHub** (`.github/workflows/build.yml`): every pull request and every commit on main is built from a clean checkout
+  (release and debug kernel, desktop, applications), then `tests/ci.py host` (drivers against simulated hardware) and
+  `tests/ci.py boot` (kernel self-tests, Linux ABI, block I/O, ext4 in QEMU without hardware virtualisation) run; logs and
+  images are kept for 14 days. The actions are pinned by commit, the job has read access only and no secrets: releases are
+  signed on the owner's PC. `tests/ci.py` works the same on any PC; its lists are written by hand (see its header).
