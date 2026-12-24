@@ -159,7 +159,8 @@ def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=Fa
     return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format={root_format}', '-device', 'nvme,serial=nexus-root,drive=root',
             *video, *net,
             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,display=video0',
-            '-device', 'usb-tablet,bus=xhci.0']   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
+            '-device', 'usb-tablet,bus=xhci.0',   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
+            '-device', 'virtio-rng-pci']   # host entropy for the kernel's random numbers (random.c), as libvirt guests get
 
 
 def unthrottle(pid):
@@ -526,6 +527,10 @@ def build():
         HERE / 'secfs_user.c', '-o', OUT / 'secfs_user.elf')  # securityfs lockdown (tests/test_x64_lockdown.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kptr_user.c', '-o', OUT / 'kptr_user.elf')  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'random_user.c', '-o', OUT / 'random_user.elf')  # random numbers (tests/test_x64_random.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        HERE / 'audit_user.c', '-o', OUT / 'audit_user.elf')  # privilege-audit regressions (tests/test_x64_audit.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kms_user.c', '-o', OUT / 'kms_user.elf')  # KMS campaign (tests/test_x64_kms.py)
     for source in ('pty', 'inotify', 'sysext', 'apps_postinst'):  # apps campaign (/nexus/test-apps); apps_postinst.py helper
@@ -651,7 +656,7 @@ def build():
     drivers.append(OUT / 'netlink.o')
     for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211'):  # native network core (netdev.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR
+    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr', 'random'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR; random numbers (random.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
@@ -756,7 +761,8 @@ def build():
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
         'put', OUT / 'kguard_user.elf', 'bin/kguard64',  # kguard oops containment (tests/test_x64_kguard.py)
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
-        'put', OUT / 'kptr_user.elf', 'bin/kptr64']  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+        'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+        'put', OUT / 'random_user.elf', 'bin/random64', 'put', OUT / 'audit_user.elf', 'bin/audit64']  # random numbers, privilege audit
     # The same applications on an ext4 root volume (MBR type 0x83 at LBA 32768); posix64-root is set-user-ID root.
     spec = importlib.util.spec_from_file_location('nexus_fat2ext4', ROOT / 'userland/fat2ext4.py')
     fat2ext4 = importlib.util.module_from_spec(spec); spec.loader.exec_module(fat2ext4)

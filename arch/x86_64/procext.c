@@ -5,6 +5,7 @@
 #include "uaccess.h"
 #include "../../kernel/string.h"
 #include "swap.h"
+#include "random.h"
 
 /* Global entries; a trailing '/' marks a directory. */
 static const char* const globals[] = {
@@ -13,7 +14,9 @@ static const char* const globals[] = {
     "sys/fs/inotify/max_queued_events", "sys/fs/file-max", "sys/fs/nr_open",
     "sys/kernel/", "sys/kernel/osrelease", "sys/kernel/ostype", "sys/kernel/hostname", "sys/kernel/pid_max",
     "sys/kernel/threads-max", "sys/kernel/ngroups_max", "sys/kernel/cap_last_cap", "sys/kernel/unprivileged_userns_clone",
-    "sys/kernel/random/", "sys/kernel/random/boot_id", "sys/kernel/random/uuid", "sys/kernel/yama/", "sys/kernel/yama/ptrace_scope",
+    "sys/kernel/random/", "sys/kernel/random/boot_id", "sys/kernel/random/entropy_avail", "sys/kernel/random/poolsize",   /* random.c */
+    "sys/kernel/random/urandom_min_reseed_secs", "sys/kernel/random/uuid", "sys/kernel/random/write_wakeup_threshold",
+    "sys/kernel/yama/", "sys/kernel/yama/ptrace_scope",
     "sys/kernel/randomize_va_space", "sys/kernel/kptr_restrict", "sys/kernel/dmesg_restrict",
     "sys/kernel/seccomp/", "sys/kernel/seccomp/actions_avail", "sys/kernel/seccomp/actions_logged",
     "sys/user/", "sys/user/max_user_namespaces", "sys/vm/", "sys/vm/overcommit_memory", "sys/vm/max_map_count",
@@ -97,11 +100,14 @@ uint32_t procext_mode(bool task, unsigned index) {
             !strcmp(n, "sys/kernel/dmesg_restrict") || !strcmp(n, "sys/kernel/randomize_va_space")) return 0100644;
         if (!strcmp(n, "kallsyms")) return native_get_kptr_restrict() >= 2 ? 0100400 : 0100444;   /* kptr_restrict=2: root only */
         if (!strncmp(n, "pressure/", 9)) return 0100666;
+        if (!strncmp(n, "sys/kernel/random/", 18) && n[18]) return random_sysctl_mode(n + 18);
     }
     return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : 0100444;
 }
 /* /proc/sys/vm writes (proc.c checked the mode for the opener): the value from the start of the buffer. */
 int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
+    if (index < GLOBALS && !strncmp(globals[index], "sys/kernel/random/", 18) && globals[index][18])   /* random.c (accepted, ignored) */
+        return random_sysctl_write(globals[index] + 18, address, count);
     if (index < GLOBALS && sysvipc_proc_mode(globals[index]) == 0100644) {   /* sysvipc.c sysctls */
         char text[96]; if (!count) return 0; if (count >= sizeof(text)) return -22;
         if (!accessible(address, count, false)) return -14;
@@ -188,10 +194,6 @@ static void hundredths(struct output* out, uint64_t ns) {
     decimal(out, ns / 1000000000ULL); text(out, ".");
     uint64_t fraction = ns % 1000000000ULL / 10000000ULL; if (fraction < 10) text(out, "0"); decimal(out, fraction);
 }
-static void uuid(struct output* out, const uint8_t bytes[16]) {
-    for (unsigned i = 0; i < 16; i++) { if (i == 4 || i == 6 || i == 8 || i == 10) text(out, "-"); hexadecimal(out, bytes[i], 2); }
-    text(out, "\n");
-}
 /* /proc/kallsyms: "ADDRESS TYPE name" per line, like Linux. The address is shown only when kptr_restrict is 0 and the
  * reader has CAP_SYSLOG; otherwise it is all-zero (the kernel.map on the host symbolizes offline). The symbol table is
  * the compact blob linked into the .kallsyms section (gen_kallsyms.py, build.py); weak symbols so a kernel built
@@ -223,7 +225,6 @@ static void mount_table(struct output* out, bool info) {
 }
 static void mounts(struct output* out) { mount_table(out, false); }
 static void mountinfo(struct output* out) { mount_table(out, true); }
-static uint8_t boot_id[16]; static bool boot_id_ready;
 static void global_file(struct output* out, unsigned index) {
     const char* name = globals[index];
     if (!strncmp(name, "pressure/", 9)) {
@@ -286,17 +287,9 @@ static void global_file(struct output* out, unsigned index) {
         if (!buffer) out->error = -12;
         else { if (netif_proc_text(name + 4, buffer, 65536)) text(out, buffer); else out->error = -2; arena_free((uint64_t)buffer, 65536); }
     }
-    else if (!strcmp(name, "sys/kernel/random/boot_id") || !strcmp(name, "sys/kernel/random/uuid")) {
-        uint8_t fresh[16], *value = fresh;
-        if (!strcmp(name, "sys/kernel/random/boot_id")) {
-            if (!boot_id_ready && native_random(boot_id, 16)) { boot_id[6] = (boot_id[6] & 15) | 0x40; boot_id[8] = (boot_id[8] & 0x3F) | 0x80; boot_id_ready = true; }
-            if (!boot_id_ready) { out->error = -11; return; }
-            value = boot_id;
-        } else {
-            if (!native_random(fresh, 16)) { out->error = -11; return; }
-            fresh[6] = (fresh[6] & 15) | 0x40; fresh[8] = (fresh[8] & 0x3F) | 0x80;
-        }
-        uuid(out, value);
+    else if (!strncmp(name, "sys/kernel/random/", 18) && name[18]) {   /* boot_id, uuid, entropy_avail, ... (random.c) */
+        char value[48]; int n = random_sysctl_text(name + 18, value, sizeof(value));
+        if (n < 0) out->error = n; else emit(out, value, (uint64_t)n);
     } else if (!strcmp(name, "sys/kernel/randomize_va_space")) {
         decimal(out, (uint64_t)(unsigned)native_get_randomize()); text(out, "\n");   /* ASLR level 0/1/2, honoured by the ELF loader */
     } else if (!strcmp(name, "sys/kernel/kptr_restrict")) {
@@ -357,6 +350,11 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         text(out, " kB\nVmRSS:\t"); padded(out, resident * 4, 8); text(out, " kB\nVmData:\t"); padded(out, data / 1024, 8);
         text(out, " kB\nVmStk:\t"); padded(out, stack / 1024, 8); text(out, " kB\nVmSwap:\t"); padded(out, swapped * 4, 8);
         text(out, " kB\nThreads:\t"); decimal(out, info.threads);
+        { struct credentials* task_credentials(uint32_t tid); bool credentials_status_caps(const struct credentials* c, uint64_t caps[5]);   /* sec3 */
+          static const char* const cap_lines[5] = {"\nCapInh:\t", "\nCapPrm:\t", "\nCapEff:\t", "\nCapBnd:\t", "\nCapAmb:\t"};
+          uint64_t caps[5]; bool nnp = credentials_status_caps(task_credentials(tid), caps);
+          for (unsigned k = 0; k < 5; k++) { text(out, cap_lines[k]); hexadecimal(out, caps[k], 16); }
+          text(out, "\nNoNewPrivs:\t"); decimal(out, nnp); }
         { int sc_mode; unsigned sc_filters; task_seccomp_info(tid, &sc_mode, &sc_filters);
           text(out, "\nSeccomp:\t"); decimal(out, (uint64_t)sc_mode); text(out, "\nSeccomp_filters:\t"); decimal(out, sc_filters); }
         text(out, "\nCpus_allowed_list:\t0-"); decimal(out, cpu_count ? cpu_count - 1 : 0);

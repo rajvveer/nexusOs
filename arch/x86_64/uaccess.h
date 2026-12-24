@@ -25,7 +25,7 @@ uint64_t uaccess_copy(void* to, const void* from, uint64_t n);   /* uaccess.asm:
 uint64_t uaccess_clear(void* to, uint64_t n);                    /* uaccess.asm: bytes NOT zeroed */
 static inline uint64_t clear_user(uint64_t address, uint64_t n) { return n ? uaccess_clear((void*)address, n) : 0; }
 int64_t strncpy_from_user(char* out, uint64_t address, uint64_t capacity);   /* uaccess.c */
-int64_t native_random_user(uint64_t address, uint64_t length);   /* uaccess.c: RDRAND into validated user memory: length, -11, -14 */
+int64_t native_random_user(uint64_t address, uint64_t length);   /* uaccess.c: kernel CRNG bytes into validated user memory: length or -14 */
 struct registers;
 bool uaccess_fixup(struct registers* r);                    /* uaccess.c: kernel #PF/#GP inside a user copy */
 bool uaccess_smap_violation(const struct registers* r, uint64_t address);   /* uaccess.c: ring-0 user access, AC clear */
@@ -33,9 +33,10 @@ bool uaccess_smap_violation(const struct registers* r, uint64_t address);   /* u
 static inline void uaccess_begin(void) { if (smap_enabled) __asm__ volatile("stac" ::: "cc", "memory"); }
 static inline void uaccess_end(void)   { if (smap_enabled) __asm__ volatile("clac" ::: "cc", "memory"); }
 
-static inline uint64_t copy_to_user(void* user, const void* kernel, uint64_t n) { return n ? uaccess_copy(user, kernel, n) : 0; }
+bool usercopy_check(const void* kernel, uint64_t n, bool to_user);   /* uaccess.c: hardened usercopy (false: refused) */
+static inline uint64_t copy_to_user(void* user, const void* kernel, uint64_t n) { return !n ? 0 : usercopy_check(kernel, n, true) ? uaccess_copy(user, kernel, n) : n; }
 static inline uint64_t copy_from_user(void* kernel, const void* user, uint64_t n) {
-    uint64_t left = n ? uaccess_copy(kernel, user, n) : 0;
+    uint64_t left = !n ? 0 : usercopy_check(kernel, n, false) ? uaccess_copy(kernel, user, n) : n;
     if (left) __builtin_memset((uint8_t*)kernel + (n - left), 0, left);
     return left;
 }

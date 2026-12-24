@@ -283,6 +283,10 @@ def build():
                  HERE / 'pkexec_user.c', HERE / 'aurora_auth.c', '-o', OUT / 'pkexec.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # /usr/libexec/nexus-polkitd: authorization broker (PolicyKit1 subset)
                  HERE / 'nexus_polkitd.c', HERE / 'aurora_auth.c', '-o', OUT / 'nexus-polkitd.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # /usr/libexec/nexus-netd: the root network service (+ its test driver)
+                 HERE / 'nexus_netd.c', HERE / 'netcfg.c', '-o', OUT / 'nexus-netd.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # tests/test_x64_netd.py
+                 HERE / 'netd_test_user.c', '-o', OUT / 'netd_test_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # tests/test_x64_polkit.py
                  HERE / 'polkit_test_user.c', '-o', OUT / 'polkit_test_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIC', '-shared', '-Wall', '-Wextra', '-Werror',

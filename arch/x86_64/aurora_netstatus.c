@@ -6,7 +6,16 @@
  * thread: opening files waits its turn behind other programs' disk work, and the desktop must not miss frames for it.
  * A change asks the desktop to redraw the menu bar. Wired by one-line hooks in desktop.c and kernel/menubar.c. */
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
 #include <net/if.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <stdint.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -108,10 +117,67 @@ int aurora_netstatus_draw(int right, int cy) {
     }
     return x;
 }
-/* One boot-time run of the saved network settings (fire and forget; the desktop reaps it). */
+/* ---- Aurora's root phase (aurora_netstatus.h) ----
+ * The note tells the kernel (credentials.c credentials_init_privdrop) that this init drops privileges itself, so it may
+ * start as root; an init without it keeps the desktop user's identity. */
+__asm__(".pushsection .note.nexus.init,\"a\",@note\n.balign 4\n.long 8\n.long 14\n.long 0x4e580001\n"
+        ".asciz \"NexusOS\"\n.balign 4\n.asciz \"init-privdrop\"\n.balign 4\n.popsection\n");
+static bool root_phase_done;
+/* The root services' lifeline: pid 1 keeps the write end (close-on-exec, so no app inherits it); the services get the
+ * read end as NEXUS_LIFELINE_FD and stop on end-of-file. The desktop user cannot signal root processes, so Shut Down
+ * ends them by closing it (aurora_netstatus_shutdown). */
+static int lifeline[2] = {-1, -1};
+static pid_t spawn_service(const char* path, const char* name) {
+    pid_t pid = fork();
+    if (!pid) {
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); signal(SIGCHLD, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+        if (lifeline[0] >= 0 && !fcntl(lifeline[0], F_SETFD, 0)) { char fd[16]; snprintf(fd, sizeof(fd), "%d", lifeline[0]); setenv("NEXUS_LIFELINE_FD", fd, 1); }
+        execl(path, name, (char*)NULL); _exit(127);
+    }
+    return pid;
+}
+void aurora_netstatus_shutdown(void) {
+    if (lifeline[1] < 0) return;
+    close(lifeline[1]); lifeline[1] = -1;
+    puts("[64] AURORA PRIVSEP root services asked to stop"); fflush(stdout);
+}
+static bool socket_up(const char* path, int tenths) {
+    for (int i = 0; i < tenths; i++) { struct stat st; if (!stat(path, &st) && S_ISSOCK(st.st_mode)) return true; usleep(100000); }
+    return false;
+}
+void aurora_netstatus_privsep(void) {
+    if (getpid() != 1 || geteuid() != 0) return;
+    root_phase_done = true;
+    struct statfs fs; bool fat_root = !statfs("/", &fs) && fs.f_type == 0x4d44;   /* MSDOS_SUPER_MAGIC: no nexusd as root here */
+    pid_t polkitd = -1, netd = -1;
+    mkdir("/var", 0755); mkdir("/var/lib", 0755); mkdir("/var/lib/nexus", 0700);   /* system state (the kernel's random seed, netd) */
+    if (pipe2(lifeline, O_CLOEXEC)) lifeline[0] = lifeline[1] = -1;
+    if (fat_root && !access("/usr/libexec/nexus-polkitd", X_OK)) { polkitd = spawn_service("/usr/libexec/nexus-polkitd", "nexus-polkitd"); socket_up("/run/nexus-polkit.sock", 30); }
+    if (!access("/usr/libexec/nexus-netd", X_OK)) { netd = spawn_service("/usr/libexec/nexus-netd", "nexus-netd"); socket_up("/run/nexus-netd.sock", 50); }
+    else if (!access("/bin/aurora-app", X_OK)) {   /* a disk without the service: the boot step once, as root, before the drop */
+        pid_t apply = fork();
+        if (!apply) { execl("/bin/aurora-app", "aurora-app", "network", "--apply", (char*)NULL); _exit(127); }
+        if (apply > 0) { int st; while (waitpid(apply, &st, 0) < 0 && errno == EINTR) {} }
+    }
+    if (lifeline[0] >= 0) { close(lifeline[0]); lifeline[0] = -1; }
+    if (lifeline[1] >= 0 && polkitd <= 0 && netd <= 0) { close(lifeline[1]); lifeline[1] = -1; }
+    if (!access("/nexus/init-as-root", F_OK)) { puts("[64] AURORA PRIVSEP keeps root (test disk /nexus/init-as-root)"); fflush(stdout); return; }
+    if (setgroups(0, NULL) || setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000) || getuid() != 1000 || geteuid() != 1000 || getegid() != 1000 ||
+        !setresuid(0, 0, 0)) {
+        perror("[64] AURORA PRIVSEP cannot drop root"); fflush(stdout); exit(1);   /* never run the desktop as root */
+    }
+    struct { uint32_t version; int pid; } header = {0x20080522, 0}; struct { uint32_t effective, permitted, inheritable; } caps[2];   /* capget, v3 */
+    bool none = !syscall(SYS_capget, &header, caps) && !(caps[0].effective | caps[1].effective | caps[0].permitted | caps[1].permitted);
+    printf("[64] AURORA PRIVSEP root services started (nexus-netd pid=%ld, nexus-polkitd pid=%ld); desktop runs as uid=%d gid=%d CapEff=%s\n",
+           (long)netd, (long)polkitd, (int)getuid(), (int)getgid(), none ? "0000000000000000" : "NOT-EMPTY");
+    fflush(stdout);
+    if (!none) { puts("[64] AURORA PRIVSEP capabilities left: refusing to run"); fflush(stdout); exit(1); }
+}
+/* One boot-time run of the saved network settings (fire and forget; the desktop reaps it). nexus-netd (started in the
+ * root phase) applies them itself; only a desktop that never was root runs the old session step. */
 void aurora_netstatus_boot(struct wl_event_loop* loop) {
     sampler_start(loop);
-    if (getenv("NEXUS_EXTERNAL_NETWORK")) return; /* The Linux guest manages its own DHCP lease. */
+    if (root_phase_done || getenv("NEXUS_EXTERNAL_NETWORK")) return;   /* (a Linux guest manages its own DHCP lease) */
     if (access("/bin/aurora-app", X_OK)) return;
     pid_t child = fork();
     if (!child) { execl("/bin/aurora-app", "aurora-app", "network", "--apply", (char*)NULL); _exit(127); }

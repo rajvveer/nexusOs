@@ -231,6 +231,8 @@ def install_services(disk, aurora=False, test_units=(), tests=False, fs=None):
         # the authorization broker (nexus_polkitd.c, unit services/nexus-polkitd.service) and pkexec (pkexec_user.c)
         img.put('/usr/libexec/nexus-polkitd', (OUT / 'nexus-polkitd.elf').read_bytes(), 0o755)
         img.put('/usr/bin/pkexec', (OUT / 'pkexec.elf').read_bytes(), 0o4755)
+        # the root network service (nexus_netd.c): started by Aurora's root phase before it becomes the desktop user
+        if (OUT / 'nexus-netd.elf').exists(): img.put('/usr/libexec/nexus-netd', (OUT / 'nexus-netd.elf').read_bytes(), 0o755)
     for spec in test_units:
         name, _, source = spec.partition('=')
         img.put('/etc/nexus/services/' + name, Path(source).read_bytes().replace(b'\r\n', b'\n'), 0o644)

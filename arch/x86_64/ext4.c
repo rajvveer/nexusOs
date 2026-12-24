@@ -1255,7 +1255,7 @@ static int init_inode(uint32_t ino, uint32_t mode, uint32_t uid, uint32_t gid, s
     put16(in->raw + I_MODE, mode); put16(in->raw + I_UID, uid); put16(in->raw + I_UID_HI, uid >> 16);
     put16(in->raw + I_GID, gid); put16(in->raw + I_GID_HI, gid >> 16);
     if (ext4.inode_size > 128) put16(in->raw + I_EXTRA_ISIZE, 32);
-    next_generation = next_generation * 1103515245u + 12345u;
+    { uint32_t get_random_u32(void); next_generation = get_random_u32(); }   /* random.c (Linux: i_generation = get_random_u32()) */
     put32(in->raw + I_GENERATION, next_generation);
     int64_t now = (int64_t)ext4_now_ns();
     set_time(in, ATIME, now); set_time(in, CTIME, now); set_time(in, MTIME, now);

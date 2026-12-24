@@ -680,6 +680,11 @@ void task_kguard_kill(void) {
 }
 /* A fault address or faulting rsp inside the current task's kernel-stack guard page (process.c lays the guard at the
  * base of the STACK_BYTES allocation): a kernel-stack overflow, delivered as #PF or (when the push itself faults) #DF. */
+/* The running task's kernel stack [base + guard page, top) (uaccess.c hardened usercopy); false outside a task. */
+bool task_kernel_stack(uint64_t* base, uint64_t* top) {
+    struct task* t = current; if (!t || !t->allocation) return false;
+    *base = t->allocation; *top = t->allocation + STACK_BYTES; return true;
+}
 bool task_kernel_stack_overflow(uint64_t fault_address, uint64_t rsp) {
     struct task* t = current; if (!t || !t->allocation) return false;
     uint64_t base = t->allocation;
@@ -820,6 +825,7 @@ struct registers* trap64(struct registers* r) {
     big = took;
     if (r->vector == 128 || r->vector == IA32_SYSCALL_VECTOR) kstat.syscalls++; else if (r->vector == 14) { kstat.faults++; if (current && USER_MODE(r)) { current->faults++; current->process->faults++; } } else if (r->vector >= 32) kstat.irqs++;
     if (irq_device_vector((unsigned)r->vector)) {
+        { void random_irq(unsigned vector, uint64_t ip); random_irq((unsigned)r->vector, r->rip); }   /* interrupt timing entropy (random.c) */
         irq_dispatch((unsigned)r->vector); /* registered handlers: PS/2 input, NIC, MSI devices (irq.c) */
         uint64_t now = native_clock_ns();
         if (now >= next_deadline && !pm_snapshotting()) {   /* hibernation: no wake-ups while memory is saved */
@@ -1652,9 +1658,22 @@ int64_t task_sched_call(struct registers* r) {
     if (who < 0) return -22;
     struct task* target = (call == 140 || call == 141) && r->rdi ? current : find_task(who);
     if (!target) return -3;
+    /* Linux set_one_prio / check_same_owner (sec3 audit: were unchecked): changing another thread needs the caller's euid
+     * to be its real or effective uid, or CAP_SYS_NICE over it; raising priority (lower nice, or a real-time policy)
+     * needs RLIMIT_NICE / RLIMIT_RTPRIO room or CAP_SYS_NICE. */
+    bool owner = target == current || (target->credentials && current->credentials &&
+                 (credentials_kernel_id(current->credentials, false, 1) == credentials_kernel_id(target->credentials, false, 0) ||
+                  credentials_kernel_id(current->credentials, false, 1) == credentials_kernel_id(target->credentials, false, 1)));
+    bool nice_cap = current->credentials && credentials_capable(current->credentials, target->credentials ? credentials_namespace(target->credentials) : NULL, 23);
+    if ((call == 141 || call == 142 || call == 144 || call == 203) && !owner && !nice_cap) return -1;
     switch (call) {
     case 140: return 20 - target->nice;
-    case 141: { int64_t value = (int32_t)r->rdx; target->nice = value < -20 ? -20 : value > 19 ? 19 : (int8_t)value; return 0; }
+    case 141: {
+        int64_t value = (int32_t)r->rdx; value = value < -20 ? -20 : value > 19 ? 19 : value;
+        uint64_t rlim = task_rlimit_soft(13);   /* RLIMIT_NICE: lowest nice = 20 - limit */
+        if (value < target->nice && !nice_cap && !(rlim >= 40 || 20 - (int64_t)rlim <= value)) return -13;
+        target->nice = (int8_t)value; return 0;
+    }
     case 142: case 144: {
         int policy = call == 144 ? (int)(r->rsi & ~0x40000000ULL) : target->policy;
         uint64_t parameter = call == 144 ? r->rdx : r->rsi;
@@ -1663,6 +1682,10 @@ int64_t task_sched_call(struct registers* r) {
         if (policy == 1 || policy == 2) { if (priority < 1 || priority > 99) return -22; }
         else if (policy == 0 || policy == 3 || policy == 5) { if (priority) return -22; }
         else return -22;
+        if ((policy == 1 || policy == 2) && !nice_cap) {   /* RLIMIT_RTPRIO */
+            uint64_t rtprio = task_rlimit_soft(14);
+            if ((policy != target->policy && !rtprio) || ((uint64_t)priority > target->rt_priority && (uint64_t)priority > rtprio)) return -1;
+        }
         target->policy = (uint8_t)policy; target->rt_priority = (uint8_t)priority; return 0;
     }
     case 143: if (!accessible(r->rsi, 4, true)) return -14; return uput32(r->rsi, target->rt_priority);
@@ -1975,6 +1998,7 @@ int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
     if (!root->filesystem) { release_resources(root); page_free((uint64_t)root); return -1; }
     int credential_error; root->credentials = credentials_clone(NULL, false, &credential_error);
     if (!root->credentials) { release_resources(root); page_free((uint64_t)root); return -1; }
+    { void credentials_boot_task(struct credentials* c); credentials_boot_task(root->credentials); }   /* a privilege-separating init starts as root */
     root->children_namespace = pid_namespace_root();
     root->identity = pid_allocate(root->children_namespace);
     if (!root->identity) { release_resources(root); page_free((uint64_t)root); return -1; }

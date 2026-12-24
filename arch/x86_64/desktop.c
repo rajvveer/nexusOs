@@ -2513,7 +2513,7 @@ static uint32_t shutdown_quiet;static int shutdown_stage;
 static int shutdown_forced;static uint32_t shutdown_began;
 /* With a name: whether a process whose command starts with it runs. Without: signal what Shut Down ends. */
 static bool processes(const char* name,int number){
-    if(!name&&getpid()==1){kill(-1,number);return true;}
+    if(!name&&getpid()==1){aurora_netstatus_shutdown();kill(-1,number);return true;}   /* root services: lifeline */
     DIR* proc=opendir("/proc");struct dirent* e;bool found=false;if(!proc)return false;
     while(!found&&(e=readdir(proc))){char* end;long pid=strtol(e->d_name,&end,10),parent=0;char file[64],text[512];if(*end||pid<=1||pid==(long)getpid())continue;
         snprintf(file,sizeof(file),"/proc/%ld/stat",pid);FILE* f=fopen(file,"re");if(!f)continue;
@@ -3522,6 +3522,7 @@ static void android_session_boot(void){
     if(pid>0){printf("[64] AURORA ANDROID SESSION pid=%d size=%s density=%s\n",(int)pid,size,density);fflush(stdout);android_present=getuid()==1000;}   /* Android: the first account's */
 }
 int main(int argc,char** argv) {
+    aurora_netstatus_privsep(); /* pid 1 started as root: root services (nexus-netd), then the desktop user for good (aurora_netstatus.c) */
     bool chrome_session=argc==2&&!strcmp(argv[1],"--chrome-session");
     if(argc==1||chrome_session){int count=0;char** command=load_arguments(chrome_session?chrome_arguments("/nexus/chrome-desktop.args"):"/nexus/desktop.args",argv[0],&count);
         if(command){argc=count;argv=command;}else if(chrome_session||errno!=ENOENT){perror("desktop arguments");return 1;}}

@@ -141,7 +141,7 @@ def main():
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     spec = importlib.util.spec_from_file_location('mc_fatput', ROOT / 'userland/fatput.py')
     fatput = importlib.util.module_from_spec(spec); spec.loader.exec_module(fatput)
-    fatput.main(['fatput', str(disk), 'put', str(WORK / 'mcast-user.elf'), 'sbin/init'])
+    fatput.main(['fatput', str(disk), 'put', str(WORK / 'mcast-user.elf'), 'sbin/init', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     fx = netfix.Fixture(); lan = fx.link('lan', PORT, PORT + 1, guest_mac=bytes.fromhex('525400123456'))
     lan.router6(); lan.server4(dns=())
     fx.host(RPC_SRC, '2001:db8:5::7', '2001:db8:5::8', '2001:db8:5::9', '192.0.2.7', '192.0.2.8', '192.0.2.9')

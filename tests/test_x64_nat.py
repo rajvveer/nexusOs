@@ -255,7 +255,7 @@ def main():
                         str(ROOT / 'arch/x86_64' / source), '-o', str(WORK / target)], check=True)
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     fatput = load('nat_fatput', ROOT / 'userland/fatput.py')
-    fatput.main(['fatput', str(disk), 'put', str(WORK / 'agent.elf'), 'sbin/init', 'put', str(WORK / 'taprelay.elf'), 'bin/taprelay'])
+    fatput.main(['fatput', str(disk), 'put', str(WORK / 'agent.elf'), 'sbin/init', 'put', str(WORK / 'taprelay.elf'), 'bin/taprelay', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     nettools = load('nat_nettools', ROOT / 'arch/x86_64/nettools_install.py')
     assert nettools.install([str(disk), '--cache', str(PKG_CACHE), '--report', str(WORK / 'install.json')]) == 0
     fx = netfix.Fixture()

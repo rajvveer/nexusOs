@@ -222,13 +222,12 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   timerfd/signalfd, the journal flood, SMAP default-on, the FAT lost-cluster cause, fatput rmdir, workspace paths in the
   scripts pkg2 converted, Notepad++ x86 under Wine - see the wave-2 sections below):
   the `test_x64_hda` click is QEMU's timer-mode hda-codec overrun, attributed by the test (hw2 section; interleaved on the merged tree 2026-11-12: test_x64_hda 4/4 vs base 4/4, test_x64_audio 4/4 vs base 4/4);
-  **security**: the command line is covered under Secure Boot (signed built-in line + allowlist) and KASLR has a boot-time
-  slide: see "Boot chain" below; unsigned `root=`/`cryptroot=` still pick the root volume under Secure
-  Boot (no measured boot/TPM), the physical load address and the direct-map base are not randomized; the kernel has no
-  entropy source besides RDRAND (Bluetooth SC pairing, getrandom on CPUs without it; the loaders now hand a seed to
-  the kernel); the desktop owner (uid 1000) still administers the network implicitly
-  (netlink.c `desktop_owner`): moving the Network panel and the Wi-Fi supplicant behind nexus-polkitd needs a root
-  network service first (FAT32 roots have no set-ID and no root process);
+  **security**: the command line is covered under Secure Boot (signed built-in line + allowlist), KASLR has a boot-time
+  slide ("Boot chain" below), the kernel has its own random number generator and the network is administered only by the
+  root service nexus-netd behind nexus-polkitd ("Security completion" below); unsigned `root=`/`cryptroot=` still pick the
+  root volume under Secure Boot (no measured boot/TPM), the physical load address and the direct-map base are not
+  randomized, seat-device descriptors are not revoked at a session switch, there is no vDSO getrandom and the kernel
+  stack-protector guard is seeded before the random number generator exists;
   **desktop**: logind InteractiveAuthorization through the broker, the ScreenCast portal (PipeWire; timerfd/signalfd/
   timer_create exist now), X11 PRIMARY selection (zwp_primary_selection_v1), an Aurora Wi-Fi tab screenshot test;
   Wine 10.0's winewayland has no wl_data_device (no clipboard/drag and drop for Wayland Wine windows) and HTAs cannot
@@ -1495,6 +1494,126 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   boot, the bundle's signed built-in line in slot b, a slot-a kernel whose built-in line was changed after signing
   refused), `tests/test_x64_suspend.py` (hibernation across different slides on BIOS and UEFI; hibernate-kernel builds
   its other kernel with zimage), `tests/boot_phases.py` (measurement).
+
+## Security completion: kernel CRNG, root network service, privilege audit (wave 3, sec3, 2026-11-14)
+
+**Kernel random number generator** (new `arch/x86_64/random.c` + `random.h`; Linux 6.x drivers/char/random.c construction,
+written from its description). A BLAKE2s input pool (256-bit credit) feeds a ChaCha20 CRNG: base key reseeded from the
+pool when 128/256 bits are credited and then every 60 s (sooner early in boot), per-CPU keys by fast key erasure,
+per-CPU 96-byte batches for `get_random_u32/u64`, `get_random_u32_below` (Lemire). Sources: interrupt timing (per-CPU
+SipHash fast pool, hook in process.c trap64, credit count/64 bits per mix), a jitterentropy-style CPU-jitter source
+(memory-walk timing, stuck/repetition/adaptive-proportion health tests, 1 bit per 3 non-stuck samples with a 25 % margin;
+run at boot when not ready and by waiters), RDSEED/RDRAND (64 bytes at boot, credited only with `random.trust_cpu`, mixed
+into every extraction), the boot-loader seed (`random_add_bootloader()`; boot3's M2 adds the boot_info field,
+`random.trust_bootloader`), **virtio-rng** (modern PCI, polled, INTx off, credited 1000/1024 like Linux; harvested at boot,
+at every reseed and by waiters; `build.py` launcher adds `-device virtio-rng-pci`), and the **seed file**
+`/var/lib/nexus/random-seed` (kernel: loaded after the root mount, refreshed at once, saved in vfs.c `disk_shutdown`;
+credit rules like systemd-random-seed: the creditable flag is written only when the CRNG was ready and is cleared on disk
+before the old seed is credited; never with `random.seed_credit=0` or a read-only root; on ext4 only a root:root 0600
+regular file; on FAT32 `/var/lib/nexus` is root-private by kernel policy; created only where `/var/lib/nexus` exists -
+made by Aurora's root phase and the installer - so test and application disks stay byte-identical).
+Boot KATs: BLAKE2s (RFC 7693), ChaCha20 (RFC 8439 2.3.2) and the construction itself against a host model; a failure
+panics. Boot lines `[64] RANDOM cpu ... selftest=pass`, `[64] RANDOM crng init done source=... uptime_ms=...`.
+- User ABI: getrandom (GRND_NONBLOCK/RANDOM/INSECURE, blocking until ready, interruptible, MAX_RW clamp, short count at a
+  fault, upper flag bits ignored), `/dev/random` (blocks until ready) and `/dev/urandom` (never blocks), both 0666: writes
+  mix without credit, poll POLLIN once ready (wakes epoll/poll waiters), ioctls RNDGETENTCNT, RNDADDTOENTCNT,
+  RNDADDENTROPY (all bytes must reach the pool), RNDZAPENTCNT/RNDCLEARPOOL (no-ops), RNDRESEEDCRNG (ENODATA before init),
+  others EINVAL, all but the first CAP_SYS_ADMIN; `/proc/sys/kernel/random/{boot_id,entropy_avail,poolsize,
+  urandom_min_reseed_secs,uuid,write_wakeup_threshold}` (the two tunables root-writable, accepted and ignored as Linux);
+  AT_RANDOM per exec. vDSO getrandom is NOT provided: glibc 2.41 uses `__vdso_getrandom` only when the vDSO exports it and
+  otherwise calls the syscall (~230 ns for 16 bytes under WHPX).
+- Kernel consumers: `native_random()` is the CRNG (ASLR, AT_RANDOM, TCP ISN, ephemeral ports, LUKS/osinstall keys and
+  UUIDs, Bluetooth SMP, WireGuard, DHCP xids, TUN/rtl8169 MACs, dm-integrity salts); `net_random32` (IPv6 temporary
+  addresses, ND/DAD nonces, MLD/DHCPv6 timers, fragment ids) = `get_random_u32`; NAT `random` port selection (was the
+  TSC); ext4 inode generations (was an LCG). A CPU without RDRAND now runs dynamic ELF programs (exec used to refuse).
+- Not covered: the kernel stack-protector guard is still seeded in entry.asm before C (RDRAND, RDTSC fallback); boot3's
+  M2 seed should feed it too. A disk image cloned with its seed file credits the same seed on both machines (as systemd).
+
+**Root network service and the session's lost network rights.** `netlink.c netlink_admin()` is CAP_NET_ADMIN only now
+(the desktop owner keeps only `owner_raw` CAP_NET_RAW for ping/tcpdump); TUN/TAP creation needs CAP_NET_ADMIN (was
+CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
+- **Aurora's root phase**: the kernel starts an init that carries the ELF note `NexusOS`/0x4E580001/`init-privdrop` as root
+  (credentials.c `credentials_init_privdrop`, one-shot `credentials_boot_task` in process.c task_run; every other init and
+  the kernel keep uid 1000). `aurora_netstatus_privsep()` (first line of desktop.c main) starts `/usr/libexec/nexus-netd`
+  and, on a FAT32 root, `/usr/libexec/nexus-polkitd` (ext4: nexusd's unit), then drops to uid/gid 1000 with no groups and
+  no capabilities for good (it exits rather than run the desktop as root); `/nexus/init-as-root` test disks keep root.
+  Without nexus-netd on the disk the root phase runs `aurora-app network --apply` once before the drop.
+  Line: `[64] AURORA PRIVSEP root services started (...); desktop runs as uid=1000 gid=1000 CapEff=0000000000000000`.
+  Shut Down: the desktop user cannot signal root processes, so the services get the read end of a "lifeline" pipe
+  (`NEXUS_LIFELINE_FD`; pid 1 holds the close-on-exec write end) and stop on end-of-file; desktop.c `processes()` closes
+  it before its SIGTERM/SIGKILL (`aurora_netstatus_shutdown`); netd first stops the system wpa_supplicants it started
+  (TERMINATE, pid file fallback), which `-B` reparented to pid 1.
+- **nexus-netd** (`nexus_netd.c`, engine `netcfg.c/.h` shared with aurora_network.c by `#include`): applies
+  `/etc/nexus/network.conf` at start (imports the session's old `/home/nexus/.aurora/network.conf` once, strictly
+  validated), runs the system wpa_supplicant (`/run/nexus-wpa`, `/var/lib/nexus/wpa_supplicant-IFACE.conf`, imports the
+  session's saved networks keeping only whitelisted keys), and serves `/run/nexus-netd.sock`: PING, GET, APPLY, SET
+  (key=value ... END), WPA (read-only commands + SCAN), WIFI-START, WIFI-CONNECT, WIFI-FORGET. Changes are authorized
+  through nexus-polkitd for the peer's SO_PEERCRED uid (`org.nexus.network.configure`): CHALLENGE -> `AUTH-REQUIRED`, the
+  Network panel then runs the Aurora authentication dialog (`aurora-app authenticate`) and repeats the request
+  (netcfg.c `netd_request`); a request may also carry `AUTH <password>`. Hostile input: 5 s / 8 KiB per request, strict
+  validation, NUL refused, interface names `wl[a-z0-9]`, Wi-Fi strings without quotes/backslashes.
+- **nexus-polkitd** gained auth_*_keep (5-minute temporary authorization of uid+action after a successful CHECK; QUERY
+  answers AUTHORIZED meanwhile; a CHECK with a password is always verified), root subjects authorized, `auth_admin` falls
+  back to root's identity only when no account is an administrator (polkit's behaviour), passwordless identities
+  authorized as pam_unix `nullok` (the FAT32 desktop without accounts keeps working without prompts), strict parsing, a
+  5 s read timeout per client, `DENIED <reason>`. Network actions are `auth_admin_keep`.
+- **FAT32 root policy** (kernel.c): `/etc/nexus` and `/run` are root-writable (CAP_DAC_OVERRIDE), `/var/lib/nexus`,
+  `/var/lib/nexus-auth` (password tally) and `/run/nexus-wpa` root-private; sockets under `/run` are connectable by any
+  user (root services authenticate peers); root's chmod in the root-private ones succeeds without effect (fixed
+  root-only 0700, like vfat `quiet`; wpa_supplicant chmods its control socket) - fsext.c `fat_chmod`.
+- Installed by `sysinstall.py services --aurora` (ext4: `/usr/libexec/nexus-netd`); FAT32 desktop disks need
+  `usr/libexec/{nexus-netd,nexus-polkitd,nexus-auth}` staged with desktop.elf (publish step).
+
+**Privilege audit** (each with an exploit-style regression in `audit_user.c` / `netd_test_user.c`):
+1. nfnetlink (nftables) had no capability check: any user, even a sandbox in its own netns, could list/flush/replace the
+   host firewall -> netlink.c: CAP_NET_ADMIN for every NETLINK_NETFILTER message.
+2. setpriority/sched_setscheduler/sched_setparam/sched_setaffinity checked nothing (renice other users' processes, raise
+   priority, take SCHED_FIFO) -> process.c task_sched_call: owner or CAP_SYS_NICE, RLIMIT_NICE/RLIMIT_RTPRIO.
+3. `/proc/PID/oom_score_adj` (and comm) of another user's process was writable (get root daemons OOM-killed) -> proc.c:
+   owner (Linux task_dump_owner) or CAP_DAC_OVERRIDE at open.
+4. Seat devices (`/dev/uinput`, `/dev/input/event*`, ALSA hw nodes, video4linux) were fixed to uid 1000: with another user
+   at the console a background session could read its input or inject keystrokes -> hwnode.c follows the console user
+   (seat_device_access). Open descriptors are not revoked at a switch (limit).
+5. TUN/TAP creation needed only CAP_NET_RAW -> CAP_NET_ADMIN (owner attach as Linux tun_not_capable).
+6. Landlock: a restricted thread could change the mount topology -> mount, umount2, pivot_root and the new mount API are
+   EPERM for a domain that handles fs rights (Linux hook_sb_mount & co).
+Reviewed without findings: kill/pidfd signal permissions, ptrace/Yama and /proc/PID/{mem,maps,environ,fd,ns,cwd,root,exe},
+set-ID exec (mapped owners only, no_new_privs, tracer), SCM_CREDENTIALS (own ids only), SysV IPC (ipcperms), prlimit,
+ioprio, keyctl, loop/dm/md/blockdev, mount (CAP_SYS_ADMIN, user USB mounts under /media/USER), sysfs power writes (the
+session owner by policy), uts/time/swap syscalls. Requirements for cont3's mount/user/cgroup namespaces and overlayfs:
+`C:\nexustest\wave3\ws_sec3_notes.md`.
+
+**Self-protection added**: hardened usercopy (uaccess.c `usercopy_check` before every copy_to/from_user: size > INT_MAX
+or wrap, kernel text copied out, task-stack objects that run past the stack or into its guard page are refused and
+logged; `hardened_usercopy=off`); `__ro_after_init` for the IDT and the stack-protector guard page (kernel.c
+`kernel_ro_after_init` after the root mount); `/proc/PID/status` now shows CapInh/CapPrm/CapEff/CapBnd/CapAmb and
+NoNewPrivs as Linux (procext.c + credentials.c `credentials_status_caps`). Already present: stack protector,
+SMEP/SMAP/UMIP, W^X, kptr/dmesg restrict, lockdown, init_on_alloc/free (page_alloc and kslab zero), reference overflow
+panics. Cost of hardened usercopy (WHPX, on vs off, median of interleaved boots, two sessions): getrandom(16) 234/220 and
+223/230 ns, read(64) 107/107 and 105/105 ns, getppid 102/95 and 94/97 ns, fstat 144/147 and 136/145 ns - within noise.
+
+**Tests** (`w3sec3`): `test_x64_random.py WORK` (12 cases: cpu smp1/2, trust_cpu=off, no-RDRAND jitter, virtio-rng,
+unready + blocked readers woken by RNDADDENTROPY + EINTR, seed-file credit/no-credit on ext4 and FAT32, seed creation
+only with /var/lib/nexus); `test_x64_netd.py WORK` (FAT32 + ext4 x 1/2 CPUs: uid 1000 refused everywhere, broker
+AUTH-REQUIRED/CHECK/keep, hostile netd and broker requests); `test_x64_audit.py WORK` (smp1/2 + WHPX cost A/B).
+Changed: `test_x64_wifi.py`'s Aurora Wi-Fi section now goes through nexus-netd (import of the session's saved network
+without engine/cert keys, system supplicant, connect/scan/forget, restart reconnect; the session-owned supplicant path
+needs CAP_NET_ADMIN the session no longer has); `test_aurora_network.py` asserts the root phase, netd and the lifeline
+stop at Shut Down; `test_aurora_network6.py` stages netd/polkitd/nexus-auth (the setting lands in /etc/nexus);
+`test_x64.py` no_entropy boots `-cpu max,-rdrand,-rdseed` with every test passing; network tests run their agents as
+root (`/nexus/init-as-root`); tun/packet campaigns use root for the admin parts; `test_x64_netwire.py` ports from
+`NEXUS_NETWIRE_PORTS`.
+Found on the way: WireGuard's "first tunnel ping lost" (previous section's unexplained miss; 2 of 4 runs at 1 CPU here)
+was `wireguard_poll(now)` with a `now` read before the poll's frames were processed: a session the handshake response
+created in between was newer than it, `now - created_ns` wrapped and the fresh keypair was wiped (wireguard.c now
+re-reads the clock). `test_x64_ipv6_apps.py`'s page attached onload/onerror after the images, so an image that finished
+first was never counted and Chrome's page never reported (gate timeout under host load); the page now counts images
+that are already complete.
+Verified in QEMU (2026-11-14, final build): w3sec3 3/3, net 14/14, w2net 10/10 without mdns (needs a pkg base; not
+run), full 30/30, sec 9/9, w2sec 7/7, power_aurora 1/1 (the desk disk needs `/nexus/hiber.img`), swap api; on the
+build before the last fsext.c chmod change: desk 11/11, w2desk 8/8 without the pkg-base tests (sessions, portal, orca,
+polkit_agent: not run), test_x64_kabi, test_aurora_fcitx5, test_x64_swap_chrome. `test_x64_swap --only debian` cannot
+run on a copy of the integ desk disk (no Debian `swapon` on it).
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 
