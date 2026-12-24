@@ -137,9 +137,11 @@ def boot(smp, attempt):
     m = re.search(r'LOCKBENCH unlocked ok ([^\n]*)', text)
     if m: result['unlocked'] = m.group(1).strip()
     bad = sorted({b.group(0)[:200] for b in BAD.finditer(text)})
-    if options.debug:
-        stats = re.findall(r'\[64\] (?:LOCKDEP|lockdep)[^\n]*', text)
-        if stats: result['lockdep_stats'] = stats[-2:]
+    if options.debug:   # the validator's own totals: a boot where it was off, or that hides a report, does not pass
+        stats = re.findall(r'\[64\] KDEBUG lockdep: (classes=\d+ edges=\d+ cycles=\d+[^\r\n]*)', text)
+        result['lockdep'] = stats[-1] if stats else None
+        if '[64] KDEBUG lockdep on' not in text or not stats: bad.append('lockdep was not active')
+        elif not re.search(r'cycles=0 sleep_in_atomic=0 irq_inconsistent=0 io_owner=0', stats[-1]): bad.append('lockdep: ' + stats[-1])
     done = 'LOCKBENCH DONE' in text
     result['ok'] = code == 33 and done and not bad
     if options.strict_scale and smp >= 4:
@@ -158,7 +160,7 @@ for attempt in range(options.repeat):
         while hostload.quiet_window(): time.sleep(60)
         r = boot(smp, attempt); results['boots'].append(r)
         if not r['ok']: failures += 1
-        summary = {k: r.get(k) for k in ('tag', 'exit', 'ok', 'hackbench', 'build', 'race', 'unlocked', 'bad')}
+        summary = {k: r.get(k) for k in ('tag', 'exit', 'ok', 'hackbench', 'build', 'race', 'unlocked', 'lockdep', 'bad')}
         summary['host'] = r['host_load']
         if r['bkl']: summary['bkl_wait_ms_per_s'] = {p: v['wait_ms_per_s'] for p, v in r['bkl'].items()}
         print('BOOT', json.dumps(summary), flush=True)
