@@ -1900,6 +1900,99 @@ static void test_round2(bool root) {
     ERR(prctl(PR_GET_NO_NEW_PRIVS, 1, 0, 0, 0), EINVAL);   /* (LTP prctl02 #9) */
     PASS("zombie /proc/PID/stat state Z and its pid valid until the wait (sched_get*, getpriority, ioprio_get, getpgid/getsid, kill/tgkill/pidfd 0), /dev/full, select STICKY_TIMEOUTS");
 }
+/* What a descriptor names stays that file when the name is given to another one; the limits of a user count everything. */
+static bool plain_number(int fd) {   /* fstat's inode number of an anonymous object: a small number, no kernel address */
+    struct stat s; bool ok = fd >= 0 && fstat(fd, &s) == 0 && s.st_ino && s.st_ino >> 32 == 0; if (fd >= 0) close(fd); return ok;
+}
+static bool knob(const char* path, const char* value, char* before, size_t room) {   /* its old value to `before` */
+    int fd = open(path, O_RDONLY); ssize_t got = fd >= 0 ? read(fd, before, room - 1) : -1; if (fd >= 0) close(fd);
+    if (got < 0) return false;
+    before[got] = 0; fd = open(path, O_WRONLY); bool ok = fd >= 0 && write(fd, value, strlen(value)) == (ssize_t)strlen(value); if (fd >= 0) close(fd);
+    return ok;
+}
+static int task_limit_child(bool root) {
+    struct rlimit one = {1, 1}; pthread_t thread; if (setrlimit(RLIMIT_NPROC, &one)) return 1;
+    if (root) {
+        if (pthread_create(&thread, NULL, exiting_thread, NULL) || pthread_join(thread, NULL)) return 2;   /* root has no such limit */
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 3;
+    }
+    if (pthread_create(&thread, NULL, exiting_thread, NULL) != EAGAIN) return 4;
+    return fork() == -1 && errno == EAGAIN ? 0 : 5;
+}
+static int pipe_limit_child(bool hard) {   /* 64 pages soft or 20 pages hard, a user without any pipe */
+    int p[6][2]; if (setresuid(1234, 1234, 1234)) return 1;
+    if (hard) {
+        if (pipe(p[0]) || pipe(p[1]) != -1 || errno != ENFILE) return 2;
+        close(p[0][0]); close(p[0][1]); return pipe(p[1]) ? 3 : 0;
+    }
+    for (int i = 0; i < 4; i++) if (pipe(p[i]) || fcntl(p[i][0], F_GETPIPE_SZ) != 65536) return 4;
+    if (pipe(p[4]) || fcntl(p[4][0], F_GETPIPE_SZ) != 8192) return 5;
+    if (fcntl(p[4][0], F_SETPIPE_SZ, 65536) != -1 || errno != EPERM) return 6;
+    if (fcntl(p[0][0], F_SETPIPE_SZ, 4096) != 4096) return 7;   /* smaller is always allowed */
+    close(p[1][0]); close(p[1][1]);                             /* a closed pipe gives its pages back */
+    return pipe(p[5]) || fcntl(p[5][0], F_GETPIPE_SZ) != 65536 ? 8 : 0;
+}
+static int file_limit_child(bool root) {   /* a user's descriptors end at half of fs.file-max, long before the memory does */
+    struct rlimit many = {1048576, 1048576}; long long max = 0; FILE* f = fopen("/proc/sys/fs/file-max", "r");
+    if (!f || fscanf(f, "%lld", &max) != 1 || max < 1000 || max > 100000000) return 1;
+    fclose(f); if (setrlimit(RLIMIT_NOFILE, &many) || (root && setresuid(1234, 1234, 1234))) return 2;
+    int next = 3, got = 0; while (next <= max && (got = fcntl(0, F_DUPFD, next)) >= 0) next = got + 1;
+    if (got != -1 || errno != ENFILE) return 3;
+    close(next - 1); return fcntl(0, F_DUPFD, 3) >= 0 ? 0 : 4;   /* room again */
+}
+static volatile int closing;
+static void* number_closer(void* argument) { while (closing) for (int fd = *(int*)argument; fd < *(int*)argument + 4; fd++) close(fd); return NULL; }
+static void test_lifetimes(bool root) {
+    const char *fifo = "/tmp/kabi3-fifo", *link = "/tmp/kabi3-olink"; struct stat old, now; char text[64], name[64]; int status = -1;
+    unlink(fifo); CHECK(mkfifo(fifo, 0600) == 0);
+    int first = open(fifo, O_RDWR | O_NONBLOCK); CHECK(first >= 0 && write(first, "old", 3) == 3 && fstat(first, &old) == 0 && S_ISFIFO(old.st_mode));
+    CHECK(unlink(fifo) == 0 && mkfifo(fifo, 0600) == 0);
+    int second = open(fifo, O_RDWR | O_NONBLOCK); CHECK(second >= 0 && fstat(second, &now) == 0 && S_ISFIFO(now.st_mode) && now.st_ino != old.st_ino);
+    ERR(read(second, text, sizeof(text)), EAGAIN);   /* a pipe of its own */
+    CHECK(fstat(first, &now) == 0 && S_ISFIFO(now.st_mode) && now.st_ino == old.st_ino && now.st_nlink == 0);
+    CHECK(read(first, text, sizeof(text)) == 3 && !memcmp(text, "old", 3));
+    close(first); close(second); unlink(fifo);
+    unlink(link); CHECK(symlink("kabi3-target", link) == 0);
+    int named = open(link, O_PATH | O_NOFOLLOW); CHECK(named >= 0 && unlink(link) == 0);
+    for (int i = 0; i < 8; i++) {   /* new files must not get the inode that is still named */
+        snprintf(name, sizeof(name), "/tmp/kabi3-new%d", i); int fd = open(name, O_CREAT | O_RDWR | O_TRUNC, 0600); CHECK(fd >= 0 && write(fd, "not the link's text", 19) == 19); if (fd >= 0) close(fd);
+    }
+    CHECK(readlinkat(named, "", text, sizeof(text)) == 12 && !memcmp(text, "kabi3-target", 12));
+    close(named); for (int i = 0; i < 8; i++) { snprintf(name, sizeof(name), "/tmp/kabi3-new%d", i); unlink(name); }
+
+    sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR2); uint64_t rules[2] = {1 /* LANDLOCK_ACCESS_FS_EXECUTE */, 0}; struct io_uring_params params = {0};
+    CHECK(plain_number((int)syscall(SYS_timerfd_create, CLOCK_MONOTONIC, 0)) && plain_number((int)syscall(SYS_signalfd4, -1, &set, 8, 0)) &&
+          plain_number((int)syscall(444 /* landlock_create_ruleset */, rules, 8, 0)) && plain_number(uring_setup(4, &params)));
+
+    pid_t kid = fork(); if (!kid) _exit(task_limit_child(root));
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+    kid = fork(); if (!kid) _exit(file_limit_child(root));
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+    /* a thread closes the numbers that this one is about to get: opens, truncates and chdirs either work or fail, nothing else */
+    int here = open(".", O_RDONLY | O_DIRECTORY), watch = (int)syscall(SYS_inotify_init1, 0), base = dup(0); pthread_t closer; CHECK(watch >= 0 && base >= 0 && syscall(SYS_inotify_add_watch, watch, "/tmp", 0x20 /* IN_OPEN */) >= 0);
+    close(base); int spare = open("/tmp/kabi3-spare", O_CREAT | O_RDWR, 0600); CHECK(spare == base); close(spare); closing = 1;
+    CHECK(pthread_create(&closer, NULL, number_closer, &base) == 0);
+    for (int i = 0; i < 200; i++) { int fd = open("/tmp/kabi3-spare", O_RDWR | O_TRUNC); if (fd >= 0) close(fd); if (truncate("/tmp/kabi3-spare", i)) {} if (chdir("/tmp")) {} }
+    closing = 0; CHECK(pthread_join(closer, NULL) == 0 && fchdir(here) == 0); close(here); close(watch); unlink("/tmp/kabi3-spare");
+    if (root) {
+        char soft[32], hard[32], used[32];
+        CHECK(knob("/proc/sys/fs/pipe-user-pages-soft", "64", soft, sizeof(soft)));
+        kid = fork(); if (!kid) _exit(pipe_limit_child(false));
+        CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+        CHECK(knob("/proc/sys/fs/pipe-user-pages-soft", "0", used, sizeof(used)) && knob("/proc/sys/fs/pipe-user-pages-hard", "20", hard, sizeof(hard)));
+        kid = fork(); if (!kid) _exit(pipe_limit_child(true));
+        CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+        CHECK(knob("/proc/sys/fs/pipe-user-pages-hard", hard, used, sizeof(used)) && knob("/proc/sys/fs/pipe-user-pages-soft", soft, used, sizeof(used)));
+
+        char* longer = malloc(4096); CHECK(longer != NULL); memset(longer, 'n', 4095); longer[4095] = 0;
+        ERR(syscall(430 /* fsopen */, longer, 0), ENODEV);
+        int context = (int)syscall(430, "tmpfs", 0); CHECK(context >= 0);
+        ERR(syscall(431 /* fsconfig */, context, 1 /* SET_STRING */, longer, "value", 0), EINVAL);
+        ERR(syscall(431, context, 1, "source", longer, 0), EINVAL);
+        free(longer); CHECK(plain_number(context));
+    }
+    PASS("unlinked FIFO and O_PATH link keep their inode, inode numbers of anonymous descriptors, RLIMIT_NPROC counts threads, fs.file-max, opens whose number is closed meanwhile, pipe pages per user, long mount API names");
+}
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-ok")) return 42;
@@ -1921,6 +2014,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "init") && root) test_init_protection();
         if (!strcmp(only, "quarantine") && root) test_ext4_quarantine();
         if (!strcmp(only, "round2")) test_round2(root);
+        if (!strcmp(only, "lifetimes")) test_lifetimes(root);
         if (!strcmp(only, "forkbench")) { struct timespec f0, f1; clock_gettime(CLOCK_MONOTONIC, &f0); for (int i = 0; i < 20000; i++) { pid_t k = fork(); if (!k) _exit(i & 255); int st; if (k < 0 || waitpid(k, &st, 0) != k) { failures++; break; } } clock_gettime(CLOCK_MONOTONIC, &f1); printf("[64] KABI3 forkbench 20000 fork/exit/wait: %ld us each\n", ((f1.tv_sec - f0.tv_sec) * 1000000L + (f1.tv_nsec - f0.tv_nsec) / 1000) / 20000); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpmore", 7)) { if (atoi(only + 7) > 0) tcp_more_rounds = atoi(only + 7); test_tcp_more(); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpspin", 7)) test_tcp_spin(atoi(only + 7) > 0 ? atoi(only + 7) : 1000);   /* kabi3 r3 */
@@ -1936,7 +2030,7 @@ int main(int argc, char** argv) {
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     test_mqueue(root); test_openat2(); test_splice(); test_statmount(); test_sysctl(root); test_audit(root);
-    test_round2(root);
+    test_round2(root); test_lifetimes(root);
     if (root) { test_init_protection(); test_ext4_quarantine(); }
     if (failures) { printf("[64] KABI3 FAIL: %d failures\n", failures); return 1; }
     printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user");

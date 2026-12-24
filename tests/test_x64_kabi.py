@@ -12,7 +12,9 @@ every queued signal, /proc/PID/fdinfo, System V semaphores/message queues/shared
 sysctls and IPC namespaces, Landlock ABI v4 (with seccomp, over fork and exec), the new mount API and an _ALARM timer
 waking suspend-to-idle; then checks that every timer, IPC object, Landlock domain and page was reclaimed.
 Runs on 1, 2 and 4 CPUs (FAT root) and on 2 CPUs with the ext4 root (quotactl ESRCH path).
-Usage: python -I tests/test_x64_kabi.py [WORKDIR] [--only smp1,smp2,smp4,ext4]
+Usage: python -I tests/test_x64_kabi.py [WORKDIR] [--only smp1,smp2,smp4,ext4] [--cmdline TEXT]
+  --cmdline TEXT   kernel boot options (fw_cfg), for example test.sleep-delay=2000: every sleep inside a system call takes
+                   up to 2 ms longer (blockio.c), which shows state used across a sleep
 """
 from pathlib import Path
 import importlib.util
@@ -28,6 +30,8 @@ QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 args = sys.argv[1:]
 only = None
 if '--only' in args: i = args.index('--only'); only = set(args[i + 1].split(',')); del args[i:i + 2]
+cmdline = None
+if '--cmdline' in args: i = args.index('--cmdline'); cmdline = args[i + 1]; del args[i:i + 2]
 WORK = Path(args[0]) if args else nexus_paths.runs('native64-kabi')
 WORK.mkdir(parents=True, exist_ok=True)
 
@@ -70,10 +74,11 @@ for tag, smp, root in CASES:
                '-drive', f'file={disk},format=raw,if=ide',
                '-boot', 'a', '-display', 'none', '-vga', 'none', '-device', 'virtio-vga',
                '-serial', f'file:{serial}', '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4']
+    if cmdline: command += ['-fw_cfg', 'name=opt/nexus/cmdline,string=' + cmdline.replace(',', ',,')]
     started = time.monotonic()
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        output = process.communicate(timeout=600)[0]
+        output = process.communicate(timeout=3000 if cmdline else 600)[0]
     except subprocess.TimeoutExpired:
         process.kill(); output = process.communicate()[0]
         raise AssertionError(f'{tag}: timed out\n' + serial.read_text(errors='replace')[-4000:])
@@ -88,5 +93,6 @@ for tag, smp, root in CASES:
     for text in EXPECT:
         assert text in log, (tag, 'missing: ' + text, log[-4000:])
     if root == 'ext4': assert '[64] PASS native ATA/ext4 root mount' in log, (tag, log[-3000:])
+    if cmdline and 'test.sleep-delay' in cmdline: assert '[64] TEST sleep-delay active' in log, (tag, 'the delay never ran', log[:3000])
     print(f'PASS {tag} (smp={smp}, {root} root) in {time.monotonic() - started:.1f} s', flush=True)
 print('PASS kabi campaign: POSIX timers, timerfd, itimers, signalfd, pidfd, clone3, quotactl - Linux-exact')

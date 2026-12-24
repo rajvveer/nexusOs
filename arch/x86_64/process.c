@@ -566,7 +566,7 @@ void task_yield(void) {
  * released in task_yield, so a waker that needs only sched_lock cannot be missed. */
 /* Back in the middle of a system call after a sleep: what follows may be filesystem code (not inside another task's disk
  * wait), and nothing may go on while another handler waits for a user page (blockio.c). */
-static void resumed(void) { if (current->io_free) block_io_gate(); else block_io_barrier(); }
+static void resumed(void) { if (current->io_free) { block_io_test_delay(); block_io_gate(); } else block_io_barrier(); }
 int task_wait_channel(void* channel) {
     if (!current || !channel) return -38;
     if (task_exiting() || signals_interrupt_pending()) return -4;

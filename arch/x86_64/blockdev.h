@@ -210,6 +210,7 @@ bool block_io_sleep(void);          /* block_wait/ATA wait step in task context:
 void block_io_completed(void);      /* storage interrupt: wake the sleeper */
 void block_io_barrier(void);        /* task with the big lock: wait until no other task owns the I/O path */
 void block_io_gate(void);           /* the same for work that never reaches the I/O path: wait while a handler is in the middle of a user access */
+void block_io_test_delay(void);     /* boot option test.sleep-delay=N: a system call that comes back from a sleep sleeps a little longer */
 bool block_io_closed(void);         /* ... block_io_gate() would wait */
 bool block_io_gate_shut(void);      /* a handler waits for the I/O path in the middle of a user access */
 void block_io_wait_owner(void);   /* the same wait inside a filesystem operation (blockdev.c): never gives its turn away */
