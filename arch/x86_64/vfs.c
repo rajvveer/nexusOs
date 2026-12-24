@@ -334,9 +334,9 @@ int disk_create_tmpfile(const char* directory, const char* name_path, uint32_t m
     if (!posix) return -95;
     mode = S_IFREG | (mode & 07777 & ~filesystem_umask());
     uint32_t uid = fsuid(), gid = fsgid();
-    fat32_file_t dir;
-    if (!ext4_lookup(directory, &dir) && (dir.mode & S_ISGID)) gid = dir.gid;
-    if ((mode & S_ISGID) && !credentials_in_group(credentials_current(), gid, false) && !capable(CAP_FSETID)) mode &= ~S_ISGID;
+    fat32_file_t dir; bool known = !ext4_lookup(directory, &dir);
+    if (known && (dir.mode & S_ISGID)) gid = dir.gid;
+    if ((mode & S_ISGID) && !credentials_in_group(credentials_current(), gid, false) && !(known && capable_on(&dir, CAP_FSETID))) mode &= ~S_ISGID;
     return ext4_create_unlinked(name_path, mode, uid, gid, out);
 }
 int disk_link_tmpfile(fat32_file_t* file, const char* path) {
@@ -374,12 +374,12 @@ int disk_create_node(const char* path, uint32_t mode, uint32_t rdev, const char*
     if (type != S_IFLNK) mode = (mode & S_IFMT) | (mode & 07777 & ~filesystem_umask());
     uint32_t uid = fsuid(), gid = fsgid();
     KPATH(parent, -12); parent_of(path, parent);
-    fat32_file_t dir;
-    if (!ext4_lookup(parent, &dir) && (dir.mode & S_ISGID)) {
+    fat32_file_t dir; bool known = !ext4_lookup(parent, &dir);
+    if (known && (dir.mode & S_ISGID)) {
         gid = dir.gid;
         if (type == S_IFDIR) mode |= S_ISGID;
     }
-    if (type != S_IFDIR && (mode & S_ISGID) && !credentials_in_group(credentials_current(), gid, false) && !capable(CAP_FSETID)) mode &= ~S_ISGID;
+    if (type != S_IFDIR && (mode & S_ISGID) && !credentials_in_group(credentials_current(), gid, false) && !(known && capable_on(&dir, CAP_FSETID))) mode &= ~S_ISGID;   /* (Linux mode_strip_sgid) */
     return ext4_create(path, mode, uid, gid, rdev, target, out);
 }
 

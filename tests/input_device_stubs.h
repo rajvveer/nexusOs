@@ -73,6 +73,6 @@ int64_t storage_seek(unsigned device, uint64_t* position, int64_t offset, uint64
 void storage_stat(unsigned device, struct linux_stat* stat) { abort(); }
 #pragma clang diagnostic pop
 /* mount.c: no mount covers a device's path here. */
-const char* mount_virtual_path(const char* path, char* buffer) { (void)buffer; return path; }
+const char* mount_virtual_head(const char* path, char* buffer, unsigned size) { (void)buffer; (void)size; return path; }
 /* The test's buffers are the program's own memory, not kernel objects with bounds of their own (uaccess.c). */
 bool usercopy_check(const void* kernel, uint64_t n, bool to_user) { (void)to_user; return kernel || !n; }

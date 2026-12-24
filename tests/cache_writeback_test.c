@@ -67,7 +67,17 @@ void arena_free(uint64_t address, uint64_t count) { (void)count; assert(address 
 static unsigned completed;
 void disk_writeback_complete(bool all, bool wrote) { assert(all && wrote); completed++; }
 bool disk_inode_live(const fat32_file_t* file) { return memory_file_disk_find(file) != NULL; }
-int fat32_dispose_file(fat32_file_t* file) { assert(file->detached); disposed++; file->first = file->size = 0; return 0; }
+int task_wait_channel_killable_until(void* channel, uint64_t deadline) { (void)channel; (void)deadline; abort(); }   /* daemon_*, as above */
+uint64_t task_daemon_patience(void) { abort(); }
+uint64_t task_set_daemon_patience(uint64_t ns) { (void)ns; abort(); }
+bool mount_daemon_silent(unsigned mount) { (void)mount; abort(); }
+static unsigned closes, fail_dispose;   /* closes of other tasks that come in while a disposal waits; disposals that fail */
+int fat32_dispose_file(fat32_file_t* file) {
+    assert(file->detached); disposed++;
+    if (closes) { closes--; disk_orphan_collect(); }
+    if (fail_dispose) { fail_dispose--; return -1; }
+    file->first = file->size = 0; return 0;
+}
 uint64_t page_alloc(void) {
     for (unsigned i = 0; i < 256; i++) if (!allocations[i].refs) {
         void* p = _aligned_malloc(4096, 4096); assert(p); memset(p, 0, 4096);
@@ -204,4 +214,17 @@ int main(void) {
     assert(!memory_file_pinned_pages());
     memory_file_release(replacement); assert(allocated == disk_inode_pages() && memory_file_disk_pages() == 0);
     puts("PASS stable inode identities across 700 moves/unlinks, slot reuse, orphan data survives reclaim and last-reference reclamation");
+    /* The disposal of an unlinked file waits (a FUSE daemon's RELEASE), and other tasks close files meanwhile. */
+    unsigned pages = allocated; disposed = 0;
+    for (unsigned i = 0; i < 3; i++) {
+        fat32_file_t gone = {.dir_lba = 3000000 + i, .native_ino = 0x7000000000000000ULL + i, .detached = true};
+        orphan = disk_orphan_prepare(); assert(orphan); disk_orphan_adopt(orphan, &gone);
+    }
+    closes = 2; disk_orphan_collect();
+    assert(disposed == 3 && allocated == pages && !orphans);
+    fat32_file_t gone = {.dir_lba = 3000003, .native_ino = 0x7000000000000003ULL, .detached = true};
+    orphan = disk_orphan_prepare(); assert(orphan); disk_orphan_adopt(orphan, &gone);
+    fail_dispose = 1; disk_orphan_collect(); assert(disposed == 4 && orphans == orphan);
+    disk_orphan_collect(); assert(disposed == 5 && allocated == pages && !orphans);
+    puts("PASS unlinked files are given back once while other closes come in, and again after a failure");
 }
