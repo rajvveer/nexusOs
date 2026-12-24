@@ -133,6 +133,9 @@ struct bt_conn {
     bool encrypted, authenticated, auth_pending, enc_pending, ssp_initiator, pairing, mgmt_connected, link_key_known, bonding, remote_auth_known;
     uint8_t page_scan_mode;
     uint8_t ltk[16];
+    uint8_t ltk_level;                /* LE: what the stored key in use for the encryption is worth */
+    uint32_t enc_seq;                 /* ACL: counts encryption changes, so that an old Read Encryption Key Size answer does not count */
+    uint8_t drop_reason;              /* HCI Disconnect not queued yet (the command queue was full): sent by the poll */
     /* ACL */
     uint8_t* rx; uint32_t rx_len, rx_want, rx_alloc; struct bt_queue txq; unsigned sent;
     /* L2CAP */
@@ -157,6 +160,7 @@ int bt_acl_send(struct bt_conn* c, uint16_t cid, const uint8_t* data, unsigned l
 int bt_acl_send2(struct bt_conn* c, uint16_t cid, const uint8_t* head, unsigned hlen, const uint8_t* data, unsigned length);
 /* security: start authentication/encryption so the link reaches level; true if already there */
 bool bt_conn_security(struct bt_conn* c, uint8_t level, bool initiator);
+void bt_conn_key_changed(struct bt_conn* c);   /* ACL: a new link key (c->key_type): the level is not above it */
 void bt_conn_security_changed(struct bt_conn* c, int status);   /* -> L2CAP/RFCOMM waiters, mgmt pair */
 /* The level the link has now (an authenticated link that is not encrypted has none), and whether that is enough. */
 static inline uint8_t bt_conn_level(const struct bt_conn* c) { return c && c->encrypted && c->sec_level > SEC_LOW ? c->sec_level : SEC_LOW; }
@@ -229,6 +233,10 @@ int smp_user_reply(struct bt_conn* c, unsigned opcode, uint32_t passkey);   /* m
 void smp_poll(uint64_t now);
 uint64_t smp_next_event(uint64_t now);
 bool bt_le_encrypt(struct bt_conn* c, const uint8_t* ltk, uint16_t ediv, const uint8_t* rand, uint8_t key_size);
+bool bt_le_encrypt_stored(struct bt_conn* c, const struct bt_key* k);   /* with a bonded peer's key; the link then has that key's level */
+static inline bool bt_le_params_valid(unsigned min, unsigned max, unsigned latency, unsigned timeout) {   /* LE connection parameters a peer asks for */
+    return min >= 6 && max <= 3200 && min <= max && timeout >= 10 && timeout <= 3200 && latency <= 499 && timeout * 4U > max * (1U + latency);
+}
 
 /* ---------- RFCOMM (bt_rfcomm.c) ---------- */
 void rfcomm_init(void);

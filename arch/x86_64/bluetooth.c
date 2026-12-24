@@ -318,6 +318,7 @@ struct bt_conn* bt_connect(struct bt_dev* d, const uint8_t* addr, uint8_t peer_t
     uint8_t link = peer_type ? LINK_LE : LINK_ACL; *error = 0;
     struct bt_conn* c = bt_conn_lookup(d, addr, link); if (c) return c;
     if (!(d->flags & HCI_UP)) { *error = E_HOSTDOWN; return NULL; }
+    if (link == LINK_ACL && !memcmp(addr, d->bdaddr, 6)) { *error = E_CONNREFUSED; return NULL; }   /* a device with our own address (CVE-2020-26555) */
     if (link == LINK_LE) for (struct bt_conn* o = d->conns; o; o = o->next) if (o->link == LINK_LE && o->state == CONN_CONNECTING && o->outgoing) { *error = E_BUSY; return NULL; }
     c = bt_conn_new(d, addr, peer_type, link, true); if (!c) { *error = E_NOMEM; return NULL; }
     bool sent;
@@ -336,6 +337,8 @@ struct bt_conn* bt_connect(struct bt_dev* d, const uint8_t* addr, uint8_t peer_t
     conn_log(c, "connecting");
     return c;
 }
+/* HCI Disconnect. A link that has to go does not stay because the command queue is full: the poll tries again. */
+static void send_drop(struct bt_conn* c) { uint8_t p[3]; bt_put16(p, c->handle); p[2] = c->drop_reason; if (bt_cmd_async(c->dev, 0x0406, p, 3, NULL, NULL, 0)) c->drop_reason = 0; }
 void bt_disconnect(struct bt_conn* c, uint8_t reason) {
     struct bt_dev* d = c->dev;
     if (c->state == CONN_CLOSING) return;
@@ -343,8 +346,8 @@ void bt_disconnect(struct bt_conn* c, uint8_t reason) {
         if (c->outgoing) { if (c->link == LINK_LE) bt_cmd_async(d, 0x200E, NULL, 0, NULL, NULL, 0); else bt_cmd_async(d, 0x0408, c->peer, 6, NULL, NULL, 0); }
         return;
     }
-    uint8_t p[3]; bt_put16(p, c->handle); p[2] = reason; c->state = CONN_CLOSING; c->disc_reason = 0x16;   /* local host */
-    bt_cmd_async(d, 0x0406, p, 3, NULL, NULL, 0);
+    c->state = CONN_CLOSING; c->disc_reason = 0x16;                        /* local host */
+    c->drop_reason = reason; send_drop(c);
 }
 static bool conn_in_use(struct bt_conn* c) { return c->pair_op || c->smp || c->auth_pending || c->enc_pending || c->waiters || l2cap_conn_in_use(c); }
 void bt_conn_idle(struct bt_conn* c) {
@@ -429,7 +432,7 @@ bool bt_conn_security(struct bt_conn* c, uint8_t level, bool initiator) {
         if (c->smp || c->enc_pending) return false;
         if (c->role == 0) {
             struct bt_key* k = mgmt_find_ltk(c->dev, c->peer, c->peer_type, true);
-            if (k && (k->authenticated ? SEC_HIGH : SEC_MEDIUM) >= level && bt_le_encrypt(c, k->val, k->ediv, k->rand, k->enc_size)) return false;
+            if (k && (k->authenticated ? SEC_HIGH : SEC_MEDIUM) >= level && bt_le_encrypt_stored(c, k)) return false;
         }
         smp_start(c, level); return false;                                 /* could not start (no memory): the caller's deadline ends the wait; its list is not touched from in here */
     }
@@ -438,7 +441,8 @@ bool bt_conn_security(struct bt_conn* c, uint8_t level, bool initiator) {
         uint8_t p[3]; bt_put16(p, c->handle); p[2] = 1; c->enc_pending = bt_cmd_async(c->dev, 0x0413, p, 3, NULL, NULL, 0); return false;
     }
     (void)initiator;
-    if (c->auth_type == 0xFF) c->auth_type = level >= SEC_HIGH ? 0x05 : 0x04;   /* general bonding (MITM for HIGH) */
+    if (c->auth_type == 0xFF) c->auth_type = 0x04;                         /* general bonding */
+    if (level >= SEC_HIGH) c->auth_type |= 0x01;                           /* MITM for HIGH, also when an attempt for MEDIUM came first */
     uint8_t p[2]; bt_put16(p, c->handle); c->auth_pending = bt_cmd_async(c->dev, 0x0411, p, 2, NULL, NULL, 0);
     return false;
 }
@@ -448,20 +452,51 @@ void bt_conn_security_changed(struct bt_conn* c, int status) {
     if ((c = bt_conn_get(id)) && c->pair_op && c->link == LINK_ACL && c->authenticated) mgmt_pair_done(c, status ? 0x05 : 0);
     if ((c = bt_conn_get(id)) && !conn_in_use(c)) bt_conn_idle(c);
 }
-static void security_event(struct bt_conn* c, int status, bool encryption, bool enabled) {
+/* What the link key in use is worth; FIPS also needs a full size encryption key. */
+static uint8_t acl_level(const struct bt_conn* c) { uint8_t level = key_level(c->key_type, 0); return level == SEC_FIPS && c->enc_key_size < 16 ? SEC_HIGH : level; }
+void bt_conn_key_changed(struct bt_conn* c) { uint8_t level = acl_level(c); if (c->sec_level > level) { c->sec_level = level; bt_conn_security_changed(c, 0); } }
+/* ACL: the encryption is on with a key of `size` bytes. Below 7 the link is not used: the size is negotiated in clear and somebody
+ * in the middle can make it 1 (KNOB, CVE-2019-9506). Its users get EACCES and it is disconnected, as Linux does. */
+static void encryption_on(struct bt_conn* c, unsigned size) {
+    uint32_t id = c->id; c->enc_pending = false; c->enc_key_size = (uint8_t)size;
+    if (size < 7) {
+        conn_log(c, "encryption key too short"); c->encrypted = c->authenticated = false; c->sec_level = c->pending_sec = SEC_LOW;
+        bt_conn_security_changed(c, E_ACCES); if ((c = bt_conn_get(id))) bt_disconnect(c, 0x05);
+        return;
+    }
+    uint8_t level = acl_level(c); c->encrypted = true;
+    if (c->authenticated && c->pending_sec > c->sec_level) c->sec_level = c->pending_sec;
+    if (c->sec_level > level || (c->authenticated && c->sec_level < SEC_MEDIUM)) c->sec_level = level;
+    bt_conn_security_changed(c, 0);
+}
+static void key_size_done(struct bt_dev* d, struct bt_cmd* cmd, int status, const uint8_t* rp, unsigned rlen) {   /* {status, handle, size}; no answer counts as 0 (Linux) */
+    (void)d; struct bt_conn* c = bt_conn_get((uint32_t)cmd->arg);
+    if (c && c->state == CONN_CONNECTED && c->enc_seq == (uint32_t)(cmd->arg >> 32)) encryption_on(c, !status && rlen >= 4 ? rp[3] : 0);
+}
+/* size: of the encryption key where the event says it (Encryption Change v2), else 0 */
+static void security_event(struct bt_conn* c, int status, bool encryption, bool enabled, unsigned size) {
+    uint32_t id = c->id;
     if (encryption) {
-        c->enc_pending = false; c->encrypted = !status && enabled;
-        if (c->link == LINK_LE) { smp_encrypt_changed(c, status); return; }
-        if (c->encrypted && c->authenticated) c->sec_level = c->pending_sec > c->sec_level ? (c->pending_sec <= key_level(c->key_type, 0) ? c->pending_sec : key_level(c->key_type, 0)) : c->sec_level;
-        if (c->encrypted && c->sec_level < SEC_MEDIUM && c->authenticated) c->sec_level = key_level(c->key_type, 0);
-        if (c->encrypted) { uint8_t p[2]; bt_put16(p, c->handle); bt_cmd_async(c->dev, 0x1408, p, 2, NULL, NULL, 0); }   /* Read Encryption Key Size */
-        bt_conn_security_changed(c, status ? bt_hci_errno(status) : 0); return;
+        c->enc_seq++; c->enc_pending = false; c->encrypted = !status && enabled;
+        if (c->link == LINK_LE) { if (size) c->enc_key_size = (uint8_t)size; smp_encrypt_changed(c, status); }
+        else if (status) bt_conn_security_changed(c, bt_hci_errno(status));
+        if (status) { if ((c = bt_conn_get(id))) bt_disconnect(c, 0x05); return; }   /* no key or another one: not the peer we know; the link goes, as in Linux */
+        if (c->link == LINK_LE) return;
+        if (!enabled) { bt_conn_security_changed(c, 0); return; }          /* what needs the encryption is held or closed */
+        if (size || !(c->dev->commands[20] & 0x10)) { encryption_on(c, size ? size : 16); return; }   /* a controller that cannot tell: 16 is assumed (Linux) */
+        c->encrypted = false; c->enc_pending = true;                       /* it counts once the key size is known */
+        uint8_t p[2]; bt_put16(p, c->handle); if (!bt_cmd_async(c->dev, 0x1408, p, 2, key_size_done, NULL, c->id | (uint64_t)c->enc_seq << 32)) encryption_on(c, 0);
+        return;
     }
     c->auth_pending = false;
     if (status) { c->pending_sec = c->sec_level; bt_conn_security_changed(c, bt_hci_errno(status)); return; }
     c->authenticated = true;
-    if (!c->encrypted) { uint8_t p[3]; bt_put16(p, c->handle); p[2] = 1; c->enc_pending = bt_cmd_async(c->dev, 0x0413, p, 3, NULL, NULL, 0); if (c->enc_pending) return; }
-    c->sec_level = key_level(c->key_type, 0); bt_conn_security_changed(c, 0);
+    if (!c->encrypted) {
+        if (!c->enc_pending) { uint8_t p[3]; bt_put16(p, c->handle); p[2] = 1; c->enc_pending = bt_cmd_async(c->dev, 0x0413, p, 3, NULL, NULL, 0); }
+        if (!c->enc_pending) bt_conn_security_changed(c, E_NOMEM);         /* not encrypted: nobody gets the level */
+        return;
+    }
+    c->sec_level = acl_level(c); bt_conn_security_changed(c, 0);
 }
 
 /* ---------- events ---------- */
@@ -508,11 +543,12 @@ static void event(struct bt_dev* d, const uint8_t* e, unsigned length) {
         }
         if (!c) { if (p[0]) break; c = bt_conn_new(d, p + 3, 0, LINK_ACL, false); if (!c) { uint8_t q[3]; bt_put16(q, bt_get16(p + 1)); q[2] = 0x14; bt_cmd_async(d, 0x0406, q, 3, NULL, NULL, 0); return; } }
         if (p[0]) { conn_log(c, "connection failed"); conn_closed(c, bt_hci_errno(p[0]), p[0]); return; }
-        c->handle = (uint16_t)(bt_get16(p + 1) & 0x0FFF); c->handle_valid = true; c->state = CONN_CONNECTED; c->encrypted = p[10] != 0;
+        c->handle = (uint16_t)(bt_get16(p + 1) & 0x0FFF); c->handle_valid = true; c->state = CONN_CONNECTED;
         conn_log(c, "connected");
         { uint8_t q[2]; bt_put16(q, c->handle); bt_cmd_async(d, 0x041B, q, 2, NULL, NULL, 0); }   /* Read Remote Supported Features */
         uint32_t id = c->id; mgmt_conn_complete(c, 0);
-        if ((c = bt_conn_get(id))) l2cap_conn_ready(c);
+        if ((c = bt_conn_get(id)) && p[10]) security_event(c, 0, true, true, 0);   /* encrypted from the start (old security mode 3) */
+        if ((c = bt_conn_get(id)) && c->state == CONN_CONNECTED) l2cap_conn_ready(c);
         if ((c = bt_conn_get(id)) && !conn_in_use(c)) bt_conn_idle(c);
         return;
     }
@@ -521,7 +557,7 @@ static void event(struct bt_dev* d, const uint8_t* e, unsigned length) {
         bool acl = p[9] == 1, allowed = false;
         for (unsigned i = 0; i < d->accept_count; i++) if (!memcmp(d->accept_list[i], p, 6) && !d->accept_list[i][6]) allowed = true;
         for (unsigned i = 0; i < d->blocked_count; i++) if (!memcmp(d->blocked[i], p, 6) && !d->blocked[i][6]) { acl = false; allowed = false; }
-        if (acl && ((d->settings & ST_CONNECTABLE) || allowed) && !bt_conn_lookup(d, p, LINK_ACL)) {
+        if (acl && ((d->settings & ST_CONNECTABLE) || allowed) && !bt_conn_lookup(d, p, LINK_ACL) && memcmp(p, d->bdaddr, 6)) {   /* our own address: CVE-2020-26555 */
             struct bt_conn* c = bt_conn_new(d, p, 0, LINK_ACL, false);
             if (c) { memcpy(c->dev_class, p + 6, 3); uint8_t q[7]; memcpy(q, p, 6); q[6] = 0x01; bt_cmd_async(d, 0x0409, q, 7, NULL, NULL, 0); return; }
         }
@@ -539,19 +575,18 @@ static void event(struct bt_dev* d, const uint8_t* e, unsigned length) {
         if (n < 3) break;
         struct bt_conn* c = bt_conn_by_handle(d, bt_get16(p + 1) & 0x0FFF); if (!c) break;
         uint32_t id = c->id; mgmt_hci_event(d, e, length);
-        if ((c = bt_conn_get(id))) security_event(c, p[0], false, false);
+        if ((c = bt_conn_get(id))) security_event(c, p[0], false, false, 0);
         return;
     }
     case 0x08: case 0x59: {                                                /* Encryption Change v1/v2 */
         if (n < 4) break;
         struct bt_conn* c = bt_conn_by_handle(d, bt_get16(p + 1) & 0x0FFF); if (!c) break;
-        if (e[0] == 0x59 && n >= 5) c->enc_key_size = p[4];
-        security_event(c, p[0], true, p[3] != 0); return;
+        security_event(c, p[0], true, p[3] != 0, e[0] == 0x59 && n >= 5 ? p[4] : 0); return;
     }
     case 0x30: {                                                           /* Encryption Key Refresh Complete */
         if (n < 3) break;
         struct bt_conn* c = bt_conn_by_handle(d, bt_get16(p + 1) & 0x0FFF); if (!c) break;
-        if (c->link == LINK_LE) security_event(c, p[0], true, !p[0] || c->encrypted);
+        if (c->link == LINK_LE) security_event(c, p[0], true, true, 0);
         return;
     }
     case 0x0B: {                                                           /* Read Remote Supported Features Complete */
@@ -567,7 +602,10 @@ static void event(struct bt_dev* d, const uint8_t* e, unsigned length) {
             struct bt_conn* c = NULL;
             for (struct bt_conn* o = d->conns; o; o = o->next) if (o->link == LINK_LE && o->state == CONN_CONNECTING && o->outgoing && (status || !memcmp(o->peer, peer, 6))) c = o;
             if (status) { if (c) { conn_log(c, "LE connection failed"); conn_closed(c, status == 0x02 ? E_TIMEDOUT : bt_hci_errno((int)status), (uint8_t)status); } return; }
-            if (!c) { c = bt_conn_new(d, peer, (uint8_t)(peer_type + 1), LINK_LE, false); if (!c) return; }
+            bool blocked = false; for (unsigned i = 0; i < d->blocked_count; i++) if (d->blocked[i][6] == peer_type + 1 && !memcmp(d->blocked[i], peer, 6)) blocked = true;
+            if (!c && (blocked || !(c = bt_conn_new(d, peer, (uint8_t)(peer_type + 1), LINK_LE, false)))) {   /* a blocked peer that connected to us, or no memory: the controller drops the link */
+                uint8_t r[3]; bt_put16(r, bt_get16(q + 1) & 0x0FFF); r[2] = blocked ? 0x13 : 0x14; bt_cmd_async(d, 0x0406, r, 3, NULL, NULL, 0); return;
+            }
             memcpy(c->peer, peer, 6); c->peer_type = (uint8_t)(peer_type + 1);
             c->handle = (uint16_t)(bt_get16(q + 1) & 0x0FFF); c->handle_valid = true; c->state = CONN_CONNECTED; c->role = (uint8_t)role; c->idle_deadline = 0;
             if (role == 1) d->le_adv_on = false;                           /* legacy advertising stops on a connection */
@@ -583,8 +621,11 @@ static void event(struct bt_dev* d, const uint8_t* e, unsigned length) {
             else { uint8_t q[2]; bt_put16(q, bt_get16(p + 1)); bt_cmd_async(d, 0x201B, q, 2, NULL, NULL, 0); }
             return;
         }
-        if (sub == 0x06 && n >= 11) {                                      /* LE Remote Connection Parameter Request: accept */
-            uint8_t q[14]; memcpy(q, p + 1, 10); bt_put16(q + 10, 0); bt_put16(q + 12, 0); bt_cmd_async(d, 0x2020, q, 14, NULL, NULL, 0); return;
+        if (sub == 0x06 && n >= 11) {                                      /* LE Remote Connection Parameter Request: accepted when it makes sense */
+            uint8_t q[14]; memcpy(q, p + 1, 10); bt_put16(q + 10, 0); bt_put16(q + 12, 0);
+            if (bt_le_params_valid(bt_get16(p + 3), bt_get16(p + 5), bt_get16(p + 7), bt_get16(p + 9))) bt_cmd_async(d, 0x2020, q, 14, NULL, NULL, 0);
+            else { q[2] = 0x3B; bt_cmd_async(d, 0x2021, q, 3, NULL, NULL, 0); }   /* unacceptable connection parameters */
+            return;
         }
         break;
     }
@@ -1035,13 +1076,13 @@ static int hci_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t
         uint8_t request[4]; if (bt_from_user(request, argument, 4)) return E_FAULT;
         struct bt_dev* d = bt_dev_by_index((int)bt_get16(request)); if (!d) return E_NODEV;
         unsigned max = bt_get16(request + 2), n = 0; if (!max || max > 64) return E_INVAL;
+        uint8_t list[64][16]; memset(list, 0, sizeof(list));               /* copied out when the walk is over */
         for (struct bt_conn* c = d->conns; c && n < max; c = c->next) {
             if (c->state != CONN_CONNECTED) continue;
-            uint8_t ci[16] = {0}; bt_put16(ci, c->handle); memcpy(ci + 2, c->peer, 6); ci[8] = c->link == LINK_LE ? 0x80 : 1; ci[9] = c->outgoing; bt_put16(ci + 10, 1);
+            uint8_t* ci = list[n++]; bt_put16(ci, c->handle); memcpy(ci + 2, c->peer, 6); ci[8] = c->link == LINK_LE ? 0x80 : 1; ci[9] = c->outgoing; bt_put16(ci + 10, 1);
             uint32_t mode = (c->role ? 0 : 1) | (c->authenticated ? 2 : 0) | (c->encrypted ? 4 : 0); memcpy(ci + 12, &mode, 4);
-            if (bt_to_user(argument + 4 + 16ULL * n, ci, 16)) return E_FAULT; n++;
         }
-        uint16_t count = (uint16_t)n; return bt_to_user(argument + 2, &count, 2);
+        uint16_t count = (uint16_t)n; return bt_to_user(argument + 4, list, 16ULL * n) ? E_FAULT : bt_to_user(argument + 2, &count, 2);
     }
     case 0x800448D5: {                                                     /* HCIGETCONNINFO: {bdaddr, type, conn_info} */
         uint8_t request[7]; if (bt_from_user(request, argument, 7)) return E_FAULT;
@@ -1145,7 +1186,9 @@ static int hci_set_option(struct hci_socket* s, uint64_t level, uint64_t name, u
         uint8_t f[16] = {0}; unsigned n = size < 16 ? (unsigned)size : 16;
         if (n < 14) return E_INVAL;
         if (bt_from_user(f, value, n)) return E_FAULT;
-        memcpy(&s->type_mask, f, 4); memcpy(s->event_mask, f + 4, 8); s->opcode = (uint16_t)bt_get16(f + 12); return 0;
+        memcpy(&s->type_mask, f, 4); memcpy(s->event_mask, f + 4, 8); s->opcode = (uint16_t)bt_get16(f + 12);
+        if (!bt_privileged(13)) { s->type_mask &= 0x10; s->event_mask[0] &= 0x1000D9FE; s->event_mask[1] &= 0x0000B00C; }   /* Linux hci_sec_filter: events without data or keys only */
+        return 0;
     }
     if (name == 1 || name == 3) { if (bt_set_int_option(value, size, &v)) return E_FAULT; if (name == 1) s->data_dir = v != 0; else s->hci_stamp = v != 0; return 0; }
     return E_NOPROTOOPT;
@@ -1221,6 +1264,7 @@ void bluetooth_poll(uint64_t now) {
         cmd_timeouts(d, now);
         for (struct bt_conn *c = d->conns, *next; c; c = next) {
             next = c->next;
+            if (c->drop_reason) send_drop(c);
             if (!c->idle_deadline || now < c->idle_deadline) continue;
             c->idle_deadline = 0;
             if (c->state == CONN_CONNECTING && c->outgoing && c->link == LINK_LE) { bt_disconnect(c, 0x13); continue; }   /* LE Create Connection Cancel */
@@ -1236,7 +1280,7 @@ uint64_t bluetooth_next_event(uint64_t now) {
     for (unsigned i = 0; i < BT_MAX_DEVICES; i++) {
         struct bt_dev* d = bt_dev_by_index((int)i); if (!d) continue;
         if (d->cmd_sent && d->cmd_deadline < next) next = d->cmd_deadline;
-        for (struct bt_conn* c = d->conns; c; c = c->next) if (c->idle_deadline && c->idle_deadline < next) next = c->idle_deadline;
+        for (struct bt_conn* c = d->conns; c; c = c->next) { if (c->idle_deadline && c->idle_deadline < next) next = c->idle_deadline; if (c->drop_reason && now + 20000000ULL < next) next = now + 20000000ULL; }
         uint64_t m = mgmt_next_event(d, now); if (m < next) next = m;
     }
     if (worker_stack && (mreq_head || (worker_waiting && worker_ready))) next = now;

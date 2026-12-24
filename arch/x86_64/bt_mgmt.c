@@ -431,8 +431,8 @@ void mgmt_hci_event(struct bt_dev* d, const uint8_t* e, unsigned length) {
     (void)length; const uint8_t* p = e + 2; unsigned n = e[1]; struct bt_conn* c;
     switch (e[0]) {
     case 0x01: d->inquiry_active = false; discovery_phase_done(d); return;   /* Inquiry Complete */
-    case 0x02: for (unsigned i = 0; i < p[0] && n >= 1 + 14U * (i + 1); i++) { const uint8_t* r = p + 1 + 14 * i; inquiry_result(d, r, r[6], r + 9, (uint16_t)bt_get16(r + 12), 127, NULL, 0); } return;
-    case 0x22: for (unsigned i = 0; i < p[0] && n >= 1 + 14U * (i + 1); i++) { const uint8_t* r = p + 1 + 14 * i; inquiry_result(d, r, r[6], r + 8, (uint16_t)bt_get16(r + 11), (int8_t)r[13], NULL, 0); } return;
+    case 0x02: for (unsigned i = 0; n >= 1 + 14U * (i + 1) && i < p[0]; i++) { const uint8_t* r = p + 1 + 14 * i; inquiry_result(d, r, r[6], r + 9, (uint16_t)bt_get16(r + 12), 127, NULL, 0); } return;
+    case 0x22: for (unsigned i = 0; n >= 1 + 14U * (i + 1) && i < p[0]; i++) { const uint8_t* r = p + 1 + 14 * i; inquiry_result(d, r, r[6], r + 8, (uint16_t)bt_get16(r + 11), (int8_t)r[13], NULL, 0); } return;
     case 0x2F: if (n >= 255) inquiry_result(d, p + 1, p[7], p + 9, (uint16_t)bt_get16(p + 12), (int8_t)p[14], p + 15, 240); return;
     case 0x07: {                                                           /* Remote Name Request Complete */
         if (n < 7) return;
@@ -448,7 +448,8 @@ void mgmt_hci_event(struct bt_dev* d, const uint8_t* e, unsigned length) {
         return;
     }
     case 0x16: {                                                           /* PIN Code Request */
-        if (n < 6 || !(c = bt_conn_lookup(d, p, LINK_ACL))) { bt_cmd_async(d, 0x040E, p, 6, NULL, NULL, 0); return; }
+        if (n < 6) return;
+        if (!(c = bt_conn_lookup(d, p, LINK_ACL))) { bt_cmd_async(d, 0x040E, p, 6, NULL, NULL, 0); return; }
         if (!mgmt_bondable(d) && !c->pair_op) { bt_cmd_async(d, 0x040E, p, 6, NULL, NULL, 0); return; }
         uint8_t m[8]; addr_info(m, c); m[7] = c->pending_sec >= SEC_HIGH; mgmt_event(0x000E, d->index, m, 8, NULL); return;
     }
@@ -462,14 +463,20 @@ void mgmt_hci_event(struct bt_dev* d, const uint8_t* e, unsigned length) {
     }
     case 0x18: {                                                           /* Link Key Notification */
         if (n < 23) return;
-        c = bt_conn_lookup(d, p, LINK_ACL);
-        bool bonding = !c || ((c->auth_type & ~1) != 0x00 && ((c->remote_auth == 0xFF) || (c->remote_auth & ~1) != 0x00));
-        if (c && c->pair_op) bonding = true;
-        struct bt_key* k = key_find(d, p, 0, 0); if (!k) k = key_slot(d);
-        if (bonding || (c && c->link_key_known)) { memset(k, 0, sizeof(*k)); k->used = true; memcpy(k->addr, p, 6); k->type = 0; k->key_type = p[22]; memcpy(k->val, p + 6, 16); }
-        if (c) { c->key_type = p[22]; c->link_key_known = true; }
-        uint8_t m[26]; m[0] = bonding ? 1 : 0; memcpy(m + 1, p, 6); m[7] = 0; m[8] = p[22]; memcpy(m + 9, p + 6, 16); m[25] = 0;
-        mgmt_event(0x0009, d->index, m, 26, NULL); return;
+        static const uint8_t zero[16] = {0};
+        if (!(c = bt_conn_lookup(d, p, LINK_ACL))) return;                 /* a link we know only (Linux) */
+        if (!memcmp(p + 6, zero, 16)) { bt_disconnect(c, 0x05); return; }  /* a key anybody can guess: the peer reflected our own values (CVE-2020-26555) */
+        struct bt_key* k = key_find(d, p, 0, 0); uint8_t type = p[22] == 0x06 && k ? k->key_type : p[22];   /* "changed combination key": worth what the replaced one was */
+        bool debug = type == 0x03 && !(d->settings & ST_DEBUG_KEYS);       /* made with the public debug key pair: for this link only */
+        bool bonding = !debug && ((c->auth_type & ~1) != 0x00 && ((c->remote_auth == 0xFF) || (c->remote_auth & ~1) != 0x00));
+        if (c->pair_op && !debug) bonding = true;
+        if (bonding || (c->link_key_known && !debug)) {
+            if (!k) k = key_slot(d);
+            memset(k, 0, sizeof(*k)); k->used = true; memcpy(k->addr, p, 6); k->type = 0; k->key_type = type; memcpy(k->val, p + 6, 16);
+        }
+        c->key_type = type; c->link_key_known = true;
+        uint8_t m[26]; m[0] = bonding ? 1 : 0; memcpy(m + 1, p, 6); m[7] = 0; m[8] = type; memcpy(m + 9, p + 6, 16); m[25] = 0;
+        mgmt_event(0x0009, d->index, m, 26, NULL); bt_conn_key_changed(c); return;
     }
     case 0x31: {                                                           /* IO Capability Request */
         if (n < 6) return;

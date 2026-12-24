@@ -230,11 +230,7 @@ static void keys_maybe_done(struct bt_conn* c, struct smp_ctx* x) {
 void smp_encrypt_changed(struct bt_conn* c, int status) {
     struct smp_ctx* x = ctx_of(c);
     if (!x) {                                                               /* re-encryption with a stored key */
-        if (!status && c->encrypted) {
-            struct bt_key* k = mgmt_find_ltk(c->dev, c->peer, c->peer_type, c->role == 0);
-            if (!k) for (unsigned i = 0; i < 32 && !k; i++) if (c->dev->keys[i].used && c->dev->keys[i].type && !memcmp(c->dev->keys[i].addr, c->peer, 6)) k = &c->dev->keys[i];
-            c->sec_level = k && k->authenticated ? SEC_HIGH : SEC_MEDIUM;
-        }
+        if (!status && c->encrypted) c->sec_level = c->ltk_level > SEC_MEDIUM ? c->ltk_level : SEC_MEDIUM;   /* of the key that was given to the controller */
         bt_conn_security_changed(c, status ? bt_hci_errno(status) : 0); return;
     }
     if (x->state != W_ENCRYPT) return;
@@ -246,8 +242,10 @@ void smp_encrypt_changed(struct bt_conn* c, int status) {
 }
 bool bt_le_encrypt(struct bt_conn* c, const uint8_t* ltk, uint16_t ediv, const uint8_t* rand, uint8_t key_size) {
     uint8_t p[28]; bt_put16(p, c->handle); memcpy(p + 2, rand, 8); bt_put16(p + 10, ediv); memcpy(p + 12, ltk, 16);
-    (void)key_size; c->enc_pending = bt_cmd_async(c->dev, 0x2019, p, 28, NULL, NULL, 0); wipe(p, sizeof(p)); return c->enc_pending;
+    c->enc_key_size = key_size; c->enc_pending = bt_cmd_async(c->dev, 0x2019, p, 28, NULL, NULL, 0); wipe(p, sizeof(p)); return c->enc_pending;
 }
+static uint8_t ltk_level(const struct bt_key* k) { return k->authenticated ? SEC_HIGH : SEC_MEDIUM; }
+bool bt_le_encrypt_stored(struct bt_conn* c, const struct bt_key* k) { c->ltk_level = ltk_level(k); return bt_le_encrypt(c, k->val, k->ediv, k->rand, k->enc_size); }
 void smp_ltk_request(struct bt_conn* c, uint16_t ediv, const uint8_t* rand) {
     struct smp_ctx* x = ctx_of(c); uint8_t p[18]; bt_put16(p, c->handle); static const uint8_t zero[8] = {0};
     if (x && x->state == W_ENCRYPT && !ediv && !memcmp(rand, zero, 8)) {
@@ -257,7 +255,7 @@ void smp_ltk_request(struct bt_conn* c, uint16_t ediv, const uint8_t* rand) {
     struct bt_key* k = (!ediv && !memcmp(rand, zero, 8)) ? NULL : mgmt_find_ltk_rand(c->dev, ediv, rand);
     if (!k && !ediv && !memcmp(rand, zero, 8))                              /* SC keys: by address */
         for (unsigned i = 0; i < 32 && !k; i++) { struct bt_key* q = &c->dev->keys[i]; if (q->used && q->type == c->peer_type && q->key_type >= 2 && !memcmp(q->addr, c->peer, 6)) k = q; }
-    if (k && !memcmp(k->addr, c->peer, 6)) { memcpy(p + 2, k->val, 16); c->enc_key_size = k->enc_size; bt_cmd_async(c->dev, 0x201A, p, 18, NULL, NULL, 0); wipe(p, sizeof(p)); return; }
+    if (k && !memcmp(k->addr, c->peer, 6)) { memcpy(p + 2, k->val, 16); c->enc_key_size = k->enc_size; c->ltk_level = ltk_level(k); bt_cmd_async(c->dev, 0x201A, p, 18, NULL, NULL, 0); wipe(p, sizeof(p)); return; }
     bt_cmd_async(c->dev, 0x201B, p, 2, NULL, NULL, 0);
 }
 /* ---- entry points ---- */

@@ -446,8 +446,7 @@ static void signalling(struct bt_conn* c, const uint8_t* data, unsigned length) 
         case 0x12: {                                                       /* LE Connection Parameter Update Request */
             uint16_t min = (uint16_t)bt_get16(q), max = (uint16_t)bt_get16(q + 2), latency = (uint16_t)bt_get16(q + 4), timeout = (uint16_t)bt_get16(q + 6);
             if (c->role != 0) { reject(c, ident, 0x0000, NULL, 0); break; }
-            bool ok = min >= 6 && max <= 3200 && min <= max && timeout >= 10 && timeout <= 3200 && latency <= 499 && (uint32_t)timeout * 4 > (uint32_t)max * (1U + latency)
-                      && c->dev->cmd_queued < 16;                          /* a flood of updates does not fill the controller's command queue */
+            bool ok = bt_le_params_valid(min, max, latency, timeout) && c->dev->cmd_queued < 16;   /* a flood of updates does not fill the controller's command queue */
             uint8_t r[2]; bt_put16(r, ok ? 0 : 1); signal(c, 0x13, ident, r, 2);
             if (ok) { uint8_t p[14]; bt_put16(p, c->handle); bt_put16(p + 2, min); bt_put16(p + 4, max); bt_put16(p + 6, latency); bt_put16(p + 8, timeout); bt_put16(p + 10, 0); bt_put16(p + 12, 0); bt_cmd_async(c->dev, 0x2013, p, 14, NULL, NULL, 0); }
             break;
