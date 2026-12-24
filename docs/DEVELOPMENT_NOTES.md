@@ -6220,14 +6220,14 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
   A plain umount waits without limit; killed, it leaves the mount and the data. `umount -f` ends the connection at once:
   every waiting call returns an error, also in a mount that is still in use.
-  umount(2) and mount(2) find the mount point through the directory above it (`mount.c daemon_mount_point`), so that a mount
-  whose daemon is dead or never answered can be taken away; `fusermount -u` names it relative to that directory.
 - The kernel knows a daemon's file by its node (nodeid + generation, `fuse.c new_node`), never by the inode number the daemon
   reports. A node keeps its type; attributes with an impossible type or size are EIO. RELEASE is only waited for at umount.
 - `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 14 cases with a time limit each;
   its daemon has knobs per opcode (hang, delay, error). `--case NAME` runs one of them. Also in `tests/ci.py boot`.
 - The daemon is asked at every open(2), opendir, exec and access(2), with the caller's ids (`mnt_open_file`, `mnt_access`):
   what one user has open or in the page cache says nothing about the next one.
+- umount(2) and mount(2) find the mount point through the directory above it (`mount.c daemon_mount_point`), so that a mount
+  whose daemon is dead or never answered can be taken away; `fusermount -u` names it relative to that directory.
 - Open: the first read, write and directory handle of a file stay with it until umount or unlink (a further one is released
   at once); FLUSH only at umount; no FUSE_INTERRUPT; nodes are kept until umount; unprivileged mounts in a user namespace
   are EPERM (Linux allows them since 4.18).
