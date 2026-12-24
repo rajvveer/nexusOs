@@ -64,7 +64,7 @@ static struct session* by_uid(unsigned uid) {
 unsigned aurora_session_active_uid(void) { return sessions[active].uid; }
 const char* aurora_session_active_name(void) { return sessions[active].name[0] ? sessions[active].name : "nexus"; }
 const char* aurora_session_home(void) { return sessions[active].home[0] == '/' ? sessions[active].home : "/home/nexus"; }
-bool aurora_session_foreign(void) { return !sessions[active].boot; }
+bool aurora_session_foreign(void) { return active != 0; }   /* 0 is the desktop user's own, also before aurora_session_init (the first list of installed programs) */
 bool aurora_session_running(unsigned uid) {
     struct session* s = by_uid(uid); if (!s) return false;
     return s->boot ? s->logged_in : s->state == READY;
