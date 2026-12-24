@@ -461,7 +461,8 @@ static void case_dead(void) {
     struct fs* f = make("a"); put(f, 1, "slow-a", S_IFREG | 0600, 4096, 17); put(f, 1, "slow-b", S_IFREG | 0600, 4096, 18); struct stat st; pid_t daemon = start_apart(f);
     f->hang[FUSE_READ] = 1; pid_t a = user(f, read_dead, 0), b = user(f, map_dead, 0); CHECK(WAIT(f->held == 2, 20000)); f->hang[FUSE_LOOKUP] = 1; pid_t c = user(f, stat_dead, 0); CHECK(WAIT(f->held == 3, 20000));
     kill(daemon, SIGKILL); CHECK(ends(daemon, -SIGKILL, 10000)); CHECK(ends(a, 0, 10000)); CHECK(ends(b, -SIGBUS, 10000)); CHECK(ends(c, 0, 10000));
-    CHECK(stat(at(f, "x"), &st) == -1 && errno == ENOTCONN); CHECK(mounted(f->point)); CHECK(!umount2(f->point, 0)); CHECK(!mounted(f->point)); drop(f);
+    CHECK(stat(at(f, "x"), &st) == -1 && errno == ENOTCONN); CHECK(stat(f->point, &st) == -1 && errno == ENOTCONN); CHECK(mounted(f->point));
+    CHECK(!chdir("/tmp") && !umount2(f->point + 5, UMOUNT_NOFOLLOW)); CHECK(!mounted(f->point)); drop(f);   /* as fusermount -u does it */
 }
 
 /* ---------------- the daemon never answers; another one does ---------------- */

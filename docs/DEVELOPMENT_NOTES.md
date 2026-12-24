@@ -6220,6 +6220,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
   A plain umount waits without limit; killed, it leaves the mount and the data. `umount -f` ends the connection at once:
   every waiting call returns an error, also in a mount that is still in use.
+  umount(2) and mount(2) find the mount point through the directory above it (`mount.c daemon_mount_point`), so that a mount
+  whose daemon is dead or never answered can be taken away; `fusermount -u` names it relative to that directory.
 - The kernel knows a daemon's file by its node (nodeid + generation, `fuse.c new_node`), never by the inode number the daemon
   reports. A node keeps its type; attributes with an impossible type or size are EIO. RELEASE is only waited for at umount.
 - `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 14 cases with a time limit each;

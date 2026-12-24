@@ -736,6 +736,20 @@ static bool user_media_target(const char* path, char* parent_out) {
     }
     return false;
 }
+/* The mount point of a FUSE mount is found through the directory above it. To look at it would ask its daemon, and that one
+ * may be dead or silent: umount(2) is what remains to be done then (Linux: LOOKUP_MOUNTPOINT). */
+static bool daemon_mount_point(char* path) {
+    char at[FAT32_PATH_MAX]; struct open_file* bound = NULL; const char* rest = NULL;
+    unsigned end = strlen(path); while (end > 1 && path[end - 1] == '/') end--;
+    unsigned start = end; while (start && path[start - 1] != '/') start--;
+    memcpy(at, path, start); at[start] = 0; if (!start) strcpy(at, ".");
+    if (kernel_path_at((uint64_t)-100, at, true, &bound) || strlen(at) + 1 + end - start >= sizeof(at)) return false;
+    if (at[1]) strcat(at, "/");
+    unsigned n = strlen(at); memcpy(at + n, path + start, end - start); at[n + end - start] = 0;
+    struct mount* m = mount_find(at, &rest); if (m && m->bound) m = m->bound;
+    if (!m || rest[0] || !m->ops || !(m->ops->flags & MOUNT_FUSE)) return false;
+    strcpy(path, at); return true;
+}
 static int ensure_directory(const char* path) {   /* kernel-created mount points (udisks style) */
     fat32_file_t f;
     if (mnt_lookup(path, &f)) return f.is_dir ? 0 : -20;
@@ -1005,6 +1019,7 @@ static int remount(const char* target, uint64_t flags, char* data) {
 static int resolve_target(uint64_t address, char* path, bool follow) {
     int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
+    if (daemon_mount_point(path)) return 0;
     struct open_file* bound = NULL;
     return kernel_path_at((uint64_t)-100, path, follow, &bound);
 }
