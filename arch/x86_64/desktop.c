@@ -454,6 +454,12 @@ static bool surface_visible(struct surface* surface) {
     }
     return false;
 }
+/* The genuine password dialog (aurora_sak.h) has the keyboard: its client, else NULL. Nothing that another program draws -
+ * a window, an unmanaged X window, a pointer picture - lies over it then: what it says has to be read. */
+static struct wl_client* dialog_client(void) {
+    struct surface* s = popup_family(focus); struct wl_client* c = s && s->resource ? wl_resource_get_client(s->resource) : NULL;
+    return aurora_sak_dialog(c) ? c : NULL;
+}
 static void refresh_scene(void) {
     popup_scene();
     struct surface* surface, *prefer = NULL;
@@ -470,6 +476,9 @@ static void refresh_scene(void) {
     if(!focus&&!shell_overlay()&&!desktop_focus){
         if(aurora_mode){wl_list_for_each_reverse(surface,&windows,window_link)if(surface->mapped){focus_surface(surface);break;}}
         else wl_list_for_each_reverse(surface,&surfaces,link)if(surface->mapped&&surface->kind==ROLE_TOPLEVEL){focus_surface(surface);break;}
+    }
+    if (dialog_client() && (surface = popup_family(focus))->kind == ROLE_TOPLEVEL && surface->window_link.next != &windows) {   /* a window that came without the focus (a menu is open) goes below it */
+        wl_list_remove(&surface->window_link); wl_list_insert(windows.prev, &surface->window_link);
     }
     if (pointer_grab && !pointer_grab->mapped) pointer_grab = NULL;
     pointer_update(); dirty = true;
@@ -1382,7 +1391,10 @@ static struct surface* hit_tree(struct surface* root){
     }
     return NULL;
 }
+/* Unmanaged X windows lie above every window, wherever they like: not over the password dialog. */
+static bool held_back(struct surface* root){struct surface* s;if(root->x11&&dialog_client())wl_list_for_each(s,&x11_overrides,window_link)if(s==root)return true;return false;}
 static struct surface* hit_family(struct surface* root){
+    if(held_back(root))return NULL;   /* what is not seen is not hit */
     struct surface *popup,*hit;wl_list_for_each_reverse(popup,&popups,popup_link)
         if(popup_family(popup)==root&&(hit=hit_tree(popup)))return hit;
     return hit_tree(root);
@@ -1716,7 +1728,7 @@ static void items_build(void) {
     struct surface* root; item_count = 0; backdrop_count = 0;
     if (aurora_mode && (aurora_wm_overview() || aurora_lock_active())) return;   /* overview: thumbnails; locked: nothing */
     if (aurora_mode) { wl_list_for_each(root, &windows, window_link) if (root->mapped) items_family(root);
-        wl_list_for_each(root, &x11_overrides, window_link) if (root->mapped) items_family(root);   /* X menus and tooltips */
+        wl_list_for_each(root, &x11_overrides, window_link) if (root->mapped && !held_back(root)) items_family(root);   /* X menus and tooltips */
         int px, py; struct wl_resource* ime = aurora_ime_popup(&px, &py); struct surface* p = ime ? wl_resource_get_user_data(ime) : NULL;
         if (p && p->mapped) items_family(p);   /* the input method's candidates above every window */
         return; }
@@ -1874,9 +1886,9 @@ static void collect_damage(void) {
 }
 /* Cursor in effect: 0 hidden, 1 Aurora's arrow, 2 the pointer-focus client's cursor surface; box is its screen rectangle. */
 static int cursor_current(struct popup_box* box, struct surface** image) {
-    struct endpoint* e = cursor_owner; *image = NULL;
-    if (dnd_cursor(box, image)) return 2;   /* the drag icon follows the pointer */
-    if (e && e->cursor_set && endpoint_for(e, pointer_focus) && !moving && !shell_hit(pointer_x, pointer_y)) {
+    struct endpoint* e = cursor_owner; struct wl_client* dialog = dialog_client(); *image = NULL;   /* (over the password dialog: its own or Aurora's) */
+    if (!dialog && dnd_cursor(box, image)) return 2;   /* the drag icon follows the pointer */
+    if (e && e->cursor_set && endpoint_for(e, pointer_focus) && (!dialog || wl_resource_get_client(e->resource) == dialog) && !moving && !shell_hit(pointer_x, pointer_y)) {
         struct surface* s = e->cursor;
         if (!s || !s->resource || !s->pixels || s->view.w <= 0 || s->view.h <= 0) return 0;
         int64_t x = (int64_t)pointer_x - e->hot_x, y = (int64_t)pointer_y - e->hot_y;
