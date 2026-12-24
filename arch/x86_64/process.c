@@ -808,6 +808,7 @@ static void terminate(void) {
         struct pid_namespace* space = p->identity->space;
         if (space != pid_namespace_root() && space->init == p->pid) {
             space->dead = true;
+            if (space->reboot) p->status = space->reboot;   /* reboot(2) inside (Linux zap_pid_ns_processes) */
             for (struct process* member = processes; member; member = member->next)
                 if (member != p && member->threads && pid_namespace_contains(space, member->identity->space)) {
                     member->exiting = true; member->status = 9; wake_process(member);
@@ -1538,6 +1539,7 @@ static bool init_ignores(struct process* p, struct signal_state* state, uint64_t
     return space == pid_namespace_root() || !((number == 9 || number == 19) && space != task_pid_namespace());
 }
 bool task_init_ignores(uint64_t number) { return current && init_ignores(current->process, current->signals, number); }
+bool task_is_init(void) { struct process* p = current ? current->process : NULL; return p && p->identity && p->identity->space->init == p->pid; }   /* (a kernel thread has no identity) */
 static int custom_enqueue(struct signal_state* state, bool group) {
     int result = signals_enqueue_info(state, custom_info, group, NULL); return result == 1 ? 0 : result;
 }
@@ -2235,6 +2237,10 @@ void task_send_sigio(struct pid_identity* owner, unsigned type, const uint32_t b
 bool task_owner_exists(struct pid_identity* owner, unsigned type) {   /* F_GETOWN; a zombie nobody has waited for is still there */
     for (struct process* p = processes; p; p = p->next) if (type == 3 ? p->group_id == owner : p->identity == owner) return true;
     for (struct task* t = tasks; t && type != 3; t = t->next) if (t->identity == owner && t->state != ZOMBIE) return true;
+    return false;
+}
+bool task_handles_signal(uint32_t pid, unsigned number) {   /* power.c: does the process have a handler for it */
+    for (struct task* t = tasks; t; t = t->next) if (t->process->pid == pid && t->state != ZOMBIE) return signals_has_handler(t->signals, number);
     return false;
 }
 int task_signal_process(uint32_t pid, unsigned number) {

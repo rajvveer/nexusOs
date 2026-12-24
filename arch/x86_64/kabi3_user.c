@@ -38,6 +38,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/reboot.h>
 #include <sys/wait.h>
 #include <sys/sysmacros.h>
 #include <time.h>
@@ -1680,7 +1681,8 @@ static void on_usr2(int sig) { (void)sig; usr2_seen++; }
  * per step; when one takes two minutes, every task with what it waits for (SysRq t). In the repeat mode ("init N" in
  * /nexus/kabi3-only) only the round. */
 static const char* const init_steps[] = {"-", "signals to init", "a pause after them", "SIGPIPE of its own writes", "a handled signal while it waits", "kill(-1): the killer", "kill(-1): the killed one", "a pid namespace",
-                                         "unshare", "its init starts", "its init answers", "SIGTERM from outside", "SIGKILL from outside", "wait for its init", "its process sends SIGKILL", "tells the parent", "waits to be killed"};
+                                         "unshare", "its init starts", "its init answers", "SIGTERM from outside", "SIGKILL from outside", "wait for its init", "its process sends SIGKILL", "tells the parent", "waits to be killed",
+                                         "signals while init blocks them", "reboot(2) in a pid namespace"};
 static volatile unsigned char* init_at;   /* shared memory */
 static int init_round, init_rounds;
 static unsigned init_pause = 100000;
@@ -1719,6 +1721,15 @@ static void init_protection_round(void) {
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     for (int i = 0; i < 6000 && !usr2_seen; i++) usleep(10000);
     CHECK(usr2_seen == 1);   /* a handled signal is delivered */
+    /* Blocked when they come (glibc blocks every signal around fork, and the new child may be the sender): they wait, end no wait and do nothing
+     * once they are let through */
+    init_step(0, 17);
+    sigset_t some, before, waiting; sigemptyset(&some); sigaddset(&some, SIGTERM); sigaddset(&some, SIGHUP); sigaddset(&some, SIGTSTP); sigprocmask(SIG_BLOCK, &some, &before);
+    kid = fork(); if (!kid) _exit(kill(1, SIGTERM) || kill(1, SIGHUP) || syscall(SYS_tgkill, 1, 1, SIGTSTP));
+    CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!sigpending(&waiting) && sigismember(&waiting, SIGTERM) == 1 && sigismember(&waiting, SIGHUP) == 1 && sigismember(&waiting, SIGTSTP) == 1);
+    struct timespec moment = {0, 1000000}; CHECK(ppoll(NULL, 0, &moment, &before) == 0);
+    sigprocmask(SIG_SETMASK, &before, NULL); CHECK(!sigpending(&waiting) && !sigismember(&waiting, SIGTERM) && !sigismember(&waiting, SIGHUP) && !sigismember(&waiting, SIGTSTP));
     /* kill(-1, SIGKILL) reaches everything but init and the caller */
     init_step(0, 5);
     pid_t sleeper = fork(); if (!sleeper) { for (;;) pause(); }
@@ -1739,6 +1750,10 @@ static void init_protection_round(void) {
             init_step(2, 14);
             pid_t j = fork(); if (!j) _exit(kill(1, SIGKILL) || kill(1, SIGTERM) || syscall(SYS_tgkill, 1, 1, SIGKILL) ? 1 : 0);
             int st; if (waitpid(j, &st, 0) != j || !WIFEXITED(st) || WEXITSTATUS(st)) _exit(13);
+            sigset_t term, before; sigemptyset(&term); sigaddset(&term, SIGTERM); sigprocmask(SIG_BLOCK, &term, &before);
+            j = fork(); if (!j) _exit(kill(1, SIGTERM) != 0);
+            if (waitpid(j, &st, 0) != j || !WIFEXITED(st) || WEXITSTATUS(st)) _exit(13);
+            sigprocmask(SIG_SETMASK, &before, NULL);
             init_step(2, 15);
             if (write(p[1], "k", 1) != 1) _exit(14);
             init_at[2] = 16; for (;;) pause();
@@ -1757,6 +1772,22 @@ static void init_protection_round(void) {
     }
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     if (WIFEXITED(status) && WEXITSTATUS(status)) printf("[64] KABI3 init namespace step %d\n", WEXITSTATUS(status));
+    /* reboot(2) inside ends that init, whose parent sees SIGHUP for a restart, SIGINT for a power-off */
+    init_step(0, 18);
+    for (int way = 0; way < 2; way++) {
+        kid = fork();
+        if (!kid) {
+            if (unshare(CLONE_NEWPID)) _exit(10);
+            pid_t init = fork(); if (init < 0) _exit(11);
+            if (!init) {
+                if (getpid() != 1) _exit(12);
+                pid_t j = fork(); if (!j) { reboot(way ? RB_POWER_OFF : RB_AUTOBOOT); _exit(1); }
+                for (;;) pause();
+            }
+            int st; _exit(waitpid(init, &st, 0) == init && WIFSIGNALED(st) && WTERMSIG(st) == (way ? SIGINT : SIGHUP) ? 0 : 13);
+        }
+        CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
 }
 static void test_init_protection(int rounds) {   /* rounds 0: once, with a line per step; else that many times, the pauses 100 ms, 5 ms, 200 us and none in turn */
     if (getpid() != 1) { puts("[64] KABI3 PASS: init protection (skipped: not pid 1)"); return; }
@@ -1768,7 +1799,7 @@ static void test_init_protection(int rounds) {   /* rounds 0: once, with a line 
         if (rounds && init_round % 20 == 19) printf("[64] KABI3 init protection: %d rounds\n", init_round + 1);
     }
     alarm(0); signal(SIGALRM, before); munmap((void*)init_at, 4096);
-    PASS("init protection: SIGKILL/SIGTERM/SIGSTOP by kill, tkill, tgkill, sigqueue, pidfd ignored by init; handled signals delivered; kill(-1) spares init; pid-ns init killed only by the parent's SIGKILL");
+    PASS("init protection: SIGKILL/SIGTERM/SIGSTOP by kill, tkill, tgkill, sigqueue, pidfd ignored by init, also when they were blocked; handled signals delivered; kill(-1) spares init; pid-ns init killed only by the parent's SIGKILL and by reboot(2)");
 }
 
 /* ---------------- round 2 (kabi3): SIGIO, leases, O_TMPFILE, keyrings, unshare(CLONE_FILES), datagram pair

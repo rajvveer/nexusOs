@@ -741,12 +741,18 @@ static void mounts_check(void) {
     CHECK(!strcmp(m_point, "/") && !strcmp(m_type, root_type) && !strcmp(m_source, root_source)); fclose(mounts);
     printf("[64] KABI MOUNTS PASS: root %s %s, mountinfo st_dev agreement (%u mounts), statfs magics\n", root_source, root_type, lines);
 }
+static void time_up(int number) {   /* the test may be init, which no signal ends that it does not handle */
+    (void)number; static const char text[] = "[64] KABI FAIL: the time limit ended the test\n";
+    if (write(1, text, sizeof(text) - 1) < 0) {}
+    _exit(142);
+}
 int main(int argc, char** argv) {
     self_path = argv[0]; setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 3 && argv[1][0] == 'e') {   /* exec'd image: the parent's timers are gone */
         struct itimerspec v; return sys_timer_gettime(atoi(argv[2]), &v) == -1 && errno == EINVAL ? 0 : 1;
     }
     if (argc == 2 && argv[1][0] == 's') return 42;   /* posix_spawn child */
+    signal(SIGALRM, time_up);
     if (argc == 2 && argv[1][0] == 'r') { alarm(120); root_checks(); return 0; }
     alarm(600);
     posix_timers(); itimers(); timerfds(); signalfds(); pidfds(); misc(); mounts_check();

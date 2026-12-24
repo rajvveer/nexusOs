@@ -63,6 +63,11 @@ static uint32_t mxcsr_mask;
 uint32_t signals_mxcsr_mask(void) { return mxcsr_mask; }   /* ptrace.c: MXCSR bits this CPU knows (XRSTOR and FXRSTOR fault on others) */
 
 static bool default_ignore(unsigned number) { return number == 17 || number == 18 || number == 23 || number == 28; }
+/* A signal without a handler that does nothing when it is delivered: ignored by default, or this process is the init of a pid namespace, which
+ * takes only what it handles (Linux get_signal, SIGNAL_UNKILLABLE). Most of those are refused when they are sent (process.c init_ignores), but not one
+ * that is blocked then - glibc blocks every signal around fork(), and the new child may be the sender - nor one from the kernel (a terminal,
+ * alarm()). SIGKILL and SIGSTOP are only queued for an init when they may reach it; its own faults do not come from the queue (signal_fault). */
+static bool default_nothing(unsigned number) { return default_ignore(number) || (number != 9 && number != 19 && task_is_init()); }
 static bool on_altstack(uint64_t rsp) {
     return !(alternate.flags & 2) && rsp >= alternate.sp && rsp - alternate.sp < alternate.size;
 }
@@ -329,7 +334,7 @@ static struct queued_signal** next_signal(bool actionable) {
             unsigned n = (*link)->info.number;
             if (group && for_another_thread(*link, n)) continue;   /* cont3 signal target */
             if (!(blocked & (1ULL << (n - 1))) && n < number &&
-                (!actionable || (actions[n].handler != 1 && (actions[n].handler || !default_ignore(n))))) {
+                (!actionable || (actions[n].handler != 1 && (actions[n].handler || !default_nothing(n))))) {
                 number = n; chosen = link;
             }
         }
@@ -347,7 +352,7 @@ bool signals_fatal_pending(void) {
         for (struct queued_signal* p = group ? active_signals->group->queue : pending; p; p = p->next) {
             unsigned n = (unsigned)p->info.number;
             if (n == 9) return true;
-            if (n && n <= 64 && !(blocked & (1ULL << (n - 1))) && !actions[n].handler && !default_ignore(n) && !(n >= 19 && n <= 22)) return true;
+            if (n && n <= 64 && !(blocked & (1ULL << (n - 1))) && !actions[n].handler && !default_nothing(n) && !(n >= 19 && n <= 22)) return true;
         }
     return false;
 }
@@ -495,7 +500,7 @@ struct registers* signal_dispatch_restart(struct registers* r, unsigned again) {
                 }
             }
         }
-        if (actions[number].handler == 1 || (!actions[number].handler && default_ignore(number))) continue;
+        if (actions[number].handler == 1 || (!actions[number].handler && default_nothing(number))) continue;
         if (number >= 19 && number <= 22 && !actions[number].handler) { task_stop(number); continue; }
         if (again && r->rax == call && r->rip == rip && (again == 2 || !(actions[number].flags & 0x10000000))) { r->rax = (uint64_t)-4; r->rip += 2; task_restart_arm(~0ULL); }
         r = deliver(r, &info); if (!r || !trap_pending()) return r;
@@ -516,7 +521,7 @@ struct registers* signal_fault(struct registers* r, unsigned number, int code, u
             if (blocked & (1ULL << (number - 1))) {   /* blocked by the tracee: requeued, delivered once unblocked */
                 signals_enqueue(active_signals, number, 0, (uint32_t)sender, (uint32_t)(sender >> 32), 0, false); return signal_dispatch(r);
             }
-            if (actions[number].handler == 1 || (!actions[number].handler && default_ignore(number))) return signal_dispatch(r);
+            if (actions[number].handler == 1 || (!actions[number].handler && default_nothing(number))) return signal_dispatch(r);
             if (number >= 19 && number <= 22 && !actions[number].handler) { task_stop(number); return signal_dispatch(r); }
         }
     }

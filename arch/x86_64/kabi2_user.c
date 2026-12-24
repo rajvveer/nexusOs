@@ -653,6 +653,11 @@ static void rights(bool root) {
     printf("[64] KABI2 PASS: O_ASYNC signals need the owner's rights, PR_SET_PDEATHSIG, set-user-ID exec (%s), protected symlinks\n", st.st_mode & S_ISVTX ? "done" : "no such bits here");
 }
 
+static void time_up(int number) {   /* the test may be init, which no signal ends that it does not handle */
+    (void)number; static const char text[] = "[64] KABI2 FAIL: the time limit ended the test\n";
+    if (write(1, text, sizeof(text) - 1) < 0) {}
+    _exit(142);
+}
 int main(int argc, char** argv) {
     self_path = argv[0]; setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 2 && argv[1][0] == 'S') return set_id_started(argv[1][1] == '1');
@@ -663,7 +668,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     bool root = argc == 2 && argv[1][0] == 'r';
-    alarm(300);
+    signal(SIGALRM, time_up); alarm(300);
     sigpending_limit(); rights(root); vectored(); fdinfo(); semaphores(root); queues(); shared_memory(); mount_api(root);
     if (root) { sysvipc_root(); alarm_wake(); }
     else landlock_tests();

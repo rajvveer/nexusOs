@@ -450,6 +450,7 @@ struct pid_namespace {
     unsigned references, depth;
     uint32_t last, init;
     bool dead;
+    uint8_t reboot;           /* reboot(2) inside: the signal its init's parent sees as the reason of the end (acpi.c) */
 };
 struct pid_identity {
     struct pid_identity* next;
@@ -943,6 +944,7 @@ void signals_disable_altstack(struct signal_state* state);
 bool signals_masked(struct signal_state* state, unsigned number);
 bool signals_has_handler(struct signal_state* state, unsigned number);
 bool task_init_ignores(uint64_t number);                                     /* process.c: the calling thread is an init without a handler for it */
+bool task_is_init(void);                                                     /* process.c: the calling process is the init of its pid namespace */
 void signals_activate(struct signal_state* state);
 void signals_destroy(struct signal_state* state);
 void signals_selftest(void);
@@ -1027,6 +1029,7 @@ bool task_group_exists(uint32_t group, uint32_t session);
 bool task_group_orphaned(uint32_t group);
 int task_signal_group(uint32_t group, unsigned number);
 int task_signal_process(uint32_t pid, unsigned number);
+bool task_handles_signal(uint32_t pid, unsigned number);
 void task_stop(unsigned number);
 void task_stop_point(void);
 int64_t task_rusage(int64_t who, uint64_t address);

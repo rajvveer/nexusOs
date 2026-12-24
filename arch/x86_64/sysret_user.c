@@ -99,9 +99,14 @@ static void* hammer(void* argument) {
     return NULL;
 }
 
+static void time_up(int number) {   /* the test may be init, which no signal ends that it does not handle */
+    (void)number; static const char text[] = "[sysret] FAIL: the time limit ended the test\n";
+    if (write(1, text, sizeof(text) - 1) < 0) {}
+    _exit(142);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    alarm(120);
+    signal(SIGALRM, time_up); alarm(120);
     parent_pid = (uint64_t)getppid();
 
     /* 1. plain calls, every flag pattern */
