@@ -34,6 +34,7 @@ struct request { bool used, done, begun; unsigned kind; uint32_t id; int32_t ret
 struct handle {
     bool used; unsigned state; uint64_t generation; struct evdev_desc desc; struct evdev* device; bool keyboard, pointer, absolute;
     uint32_t user;                                                       /* the console user who opened it; 0: root or the display server */
+    uint8_t held[0x118 / 8];                                             /* the console's keys and buttons that it holds down */
     struct input_event64 queue[OWNER_QUEUE]; unsigned head, count; struct request requests[REQUESTS]; uint32_t next_request;
 };
 static struct handle* handles;                                          /* HANDLES entries (64 KiB), allocated at boot */
@@ -124,8 +125,26 @@ static int create(struct handle* h) {
     if (h->pointer) { uint8_t buttons[96] = {0}; for (unsigned k = 0x110; k < 0x118; k++) if (evdev_test_bit(d->key, k)) evdev_set_bit(buttons, k); input_source_attach(1, buttons, h->absolute); }
     return 0;
 }
+/* The console's keyboard and pointer (what the desktop reads). A key that the device holds down there goes up when the
+ * device goes away, as on Linux, and when its user loses the seat: it may not stay pressed in the next user's session. */
+static void console_key(struct handle* h, unsigned code, int value) {
+    if (value) h->held[code / 8] |= (uint8_t)(1U << (code % 8)); else h->held[code / 8] &= (uint8_t)~(1U << (code % 8));
+    input_source_key(code >= 0x100, code, value);
+}
+static void lift(struct handle* h) {
+    bool any[2] = {false, false};
+    for (unsigned code = 0; code < sizeof(h->held) * 8; code++) if (h->held[code / 8] >> (code % 8) & 1) {
+        evdev_emit(h->device, EV_KEY, code, 0); console_key(h, code, 0); any[code >= 0x100] = true;
+    }
+    if (any[0] || any[1]) evdev_sync(h->device);
+    for (unsigned i = 0; i < 2; i++) if (any[i]) input_source_report(i);
+}
+void uinput_seat_changed(uint32_t uid) {
+    for (unsigned i = 0; handles && i < HANDLES; i++) if (handles[i].used && handles[i].state == CREATED && handles[i].user && handles[i].user != uid) lift(&handles[i]);
+}
 static void destroy(struct handle* h) {
     if (h->state != CREATED) return;
+    lift(h);
     for (unsigned i = 0; i < REQUESTS; i++) if (h->requests[i].used) { h->requests[i].done = true; h->requests[i].retval = E_NODEV; task_wake_channel(&h->requests[i]); }
     evdev_destroy(h->device); h->device = NULL; h->state = NEW;
 }
@@ -219,8 +238,8 @@ static int64_t node_io(unsigned cookie, struct input_reader* reader, uint64_t bu
                 continue;
             }
             evdev_emit(h->device, e.type, e.code, e.value);
-            if (e.type == EV_KEY && h->keyboard && e.code < 0x100) input_source_key(0, e.code, e.value);
-            else if (e.type == EV_KEY && h->pointer && e.code >= 0x110 && e.code < 0x118) input_source_key(1, e.code, e.value);
+            if (e.type == EV_KEY && h->keyboard && e.code < 0x100) console_key(h, e.code, e.value);
+            else if (e.type == EV_KEY && h->pointer && e.code >= 0x110 && e.code < 0x118) console_key(h, e.code, e.value);
             else if (e.type == EV_REL && h->pointer && (e.code <= 1 || e.code == 6 || e.code == 8)) input_source_motion(EV_REL, e.code, e.value);
             else if (e.type == EV_ABS && h->absolute && e.code <= 1) {      /* to the console pointer's 0..32767 range */
                 const struct evdev_absinfo* a = &h->desc.absinfo[e.code]; int64_t range = (int64_t)a->maximum - a->minimum;

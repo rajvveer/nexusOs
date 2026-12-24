@@ -5,7 +5,7 @@
  *   - opening a console device: root, pid 1, or the console user (device.c, hwnode.c). The file-system identity decides,
  *     as for an ACL: a root daemon that opens for a user (setfsuid) is that user here, and its CAP_SYS_ADMIN counts only
  *     while it acts as itself. A virtual keyboard types into whatever session is on the screen, so uinput.c takes events
- *     only while the user who opened it has the seat;
+ *     only while the user who opened it has the seat, and lets go of its keys when he loses it;
  *   - the console's own keyboard and pointer (/dev/input/event0, event1) carry what everybody types, passwords at the
  *     greeter and the lock screen too. The console user's programs cannot open them (Linux: root:input 0660, and the
  *     display server is the one that gets them from logind): only root, pid 1, and a daemon with CAP_SYS_ADMIN that opens
@@ -47,6 +47,7 @@ int64_t seat_prctl(uint64_t operation, uint64_t value) {
     if ((uint32_t)value != seat_console_uid()) {   /* generation first: a reader opened after the change keeps working */
         __atomic_store_n(&generation, (__atomic_load_n(&generation, __ATOMIC_RELAXED) + 1) & ~TRUSTED, __ATOMIC_RELEASE);
         __atomic_store_n(&console_uid, (uint32_t)value, __ATOMIC_RELEASE);
+        uinput_seat_changed((uint32_t)value);
     }
     return 0;
 }
