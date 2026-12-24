@@ -50,6 +50,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 LOCK = HERE / 'base-lock.json'
 DEFAULT_CACHE = nexus_paths.file('NEXUS_BASE_CACHE', HERE / 'out' / 'debian-cache')   # verified .debs + signed indices
+INDEX_HOURS = (2, 1, 4, 0.5)   # snapshot.debian.org has the index files of a release this long after its Date
 VERSION = 1
 
 
@@ -125,8 +126,8 @@ def verified_indices(keyring_entry, pinned, allow_older, update_keyring, cache):
             (store / (sha256(raw) + '.InRelease')).write_bytes(raw); (store / (sha256(index) + '.Packages.xz')).write_bytes(index)
             meta[suite] = {'inrelease_sha256': sha256(raw), 'inrelease_bytes': len(raw), 'packages_xz_sha256': sha256(index),
                            'packages_xz_bytes': len(index), 'date': fields['Date'], 'signed_by': signers,
-                           'inrelease_snapshot': wi.snapshot_url(suite, fields['Date'], f'dists/{suite}/InRelease'),
-                           'packages_snapshot': wi.snapshot_url(suite, fields['Date'], f'dists/{suite}/main/binary-amd64/Packages.xz')}
+                           'inrelease_snapshot': wi.snapshot_url(suite, fields['Date'], f'dists/{suite}/InRelease', INDEX_HOURS[0]),
+                           'packages_snapshot': wi.snapshot_url(suite, fields['Date'], f'dists/{suite}/main/binary-amd64/Packages.xz', INDEX_HOURS[0])}
             table = {}
             for stanza in wi.parse_packages(wi.unxz(index).decode('utf-8')):
                 if stanza.get('Architecture') in ('amd64', 'all'): table.setdefault(stanza['Package'], []).append(stanza)
@@ -305,17 +306,23 @@ def fetch_index(lock, suite, kind, cache):
     name = digest + ('.InRelease' if kind == 'inrelease' else '.Packages.xz')
     path = cache / 'indices' / name
     if path.exists() and path.stat().st_size == size and ai.sha256_file(path) == digest: return path
-    data = wi.fetch_url(meta[('inrelease' if kind == 'inrelease' else 'packages') + '_snapshot'], 1 << 27, (wi.SNAPSHOT,))
-    if len(data) != size or sha256(data) != digest: raise InstallError('%s %s from snapshot.debian.org does not match the lock' % (suite, kind))
-    path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data); return path
+    file = 'dists/%s/%s' % (suite, 'InRelease' if kind == 'inrelease' else 'main/binary-amd64/Packages.xz'); problem = ''
+    for url in dict.fromkeys([meta[('inrelease' if kind == 'inrelease' else 'packages') + '_snapshot'],
+                              *(wi.snapshot_url(suite, meta['date'], file, hours) for hours in INDEX_HOURS)]):
+        try: data = wi.fetch_url(url, 1 << 27, (wi.SNAPSHOT,))
+        except (OSError, InstallError) as error: problem = '%s: %s' % (url, error); continue
+        if len(data) == size and sha256(data) == digest:
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(data); return path
+        problem = url + ' is another version'
+    raise InstallError('%s %s of the lock is not on snapshot.debian.org: %s' % (suite, kind, problem))
 
 
-def fetch_all(lock, groups, cache):
+def fetch_all(lock, groups, cache, indices=True):
     from concurrent.futures import ThreadPoolExecutor
     entries = selected(lock, groups)
     with ThreadPoolExecutor(8) as pool:
         paths = list(pool.map(lambda e: fetch_one(e, cache), entries))
-    for suite in SUITES:
+    for suite in SUITES if indices else ():   # apt's lists in the installed system
         fetch_index(lock, suite, 'inrelease', cache); fetch_index(lock, suite, 'packages_xz', cache)
     log('fetched and verified %d packages (%.1f MiB)' % (len(paths), sum(e['bytes'] for e in entries) / 1048576))
     return dict(zip((e['name'] for e in entries), paths))
@@ -654,7 +661,7 @@ def stage(image, groups, cache, report_path=None, config=None):
 
 def extract_sdk(out, cache):
     """C headers of the 'sdk' group (build-time only) into out/usr/... (no scripts, no links outside out)."""
-    lock = load_lock(); paths = fetch_all(lock, ['sdk'], cache); count = 0
+    lock = load_lock(); paths = fetch_all(lock, ['sdk'], cache, indices=False); count = 0
     for e in selected(lock, ['sdk']):
         with tar_of(deb_members(paths[e['name']]), 'data.tar', paths[e['name']]) as archive:
             for m in archive:

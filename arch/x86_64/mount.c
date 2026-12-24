@@ -636,12 +636,17 @@ void mnt_writeback_complete(bool all, bool wrote) {
 __attribute__((weak)) const struct mount_ops ext4_mount_ops = {0};   /* ext4_mount.c (games round): the real one */
 __attribute__((weak)) void ext4_mount_poll(void) {}
 __attribute__((weak)) uint64_t ext4_mount_next_event(uint64_t now) { (void)now; return ~0ULL; }
-void mnt_commit_poll(void) { disk_commit_poll(); ext4_mount_poll(); }
+static void free_retired(void);
+void mnt_commit_poll(void) { disk_commit_poll(); ext4_mount_poll(); free_retired(); }
 uint64_t mnt_commit_next_event(uint64_t now) { uint64_t root = disk_commit_next_event(now), other = ext4_mount_next_event(now); return root < other ? root : other; }
 static int unmount_one(struct mount* m, bool force);
 bool mount_write_through(const fat32_file_t* file) {
     struct mount* m = file->mount ? mount_by_id(file->mount) : NULL;
     return m && !m->dead && m->ops && ((m->ops->flags & MOUNT_FUSE) || (m->flags & MS_SYNCHRONOUS));
+}
+/* Its reads and writes wait for a FUSE daemon, and every other task runs meanwhile (a disk wait keeps files as they are: blockio.c). */
+bool mount_waits_for_daemon(const fat32_file_t* file) {
+    struct mount* m = file->mount ? mount_by_id(file->mount) : NULL; return m && m->ops && (m->ops->flags & MOUNT_FUSE);
 }
 void mnt_shutdown(void) {
     /* FUSE daemons cannot be waited for while the machine stops: their mounts go dead first (no requests) */
@@ -786,14 +791,21 @@ static void unlink_mount(struct mount* m) {
     if (v < MOUNT_SPACES) for (struct mount** link = &view_first[v]; *link; before = *link, link = &(*link)->view_next)
         if (*link == m) { *link = m->view_next; if (view_last[v] == m) view_last[v] = before; break; }
 }
+/* An operation that waits for a FUSE daemon looks at its mount once more when the answer is there, and the mount may have
+ * been unmounted meanwhile: the records go when no such operation is left. */
+unsigned fuse_operations(void);
+static struct mount* retired;
+static void free_retired(void) { while (retired && !fuse_operations()) { struct mount* m = retired; retired = m->next; arena_free((uint64_t)m, sizeof(*m)); } }
 static void free_mount(struct mount* m) {
     if (id_cache[m->id & 255] == m) id_cache[m->id & 255] = NULL;
     if (m->part) { if (m->part->holders) m->part->holders--; block_put(m->part->dev); m->part = NULL; }
-    arena_free((uint64_t)m, sizeof(*m));
+    m->dead = true; m->sb = NULL; m->next = retired; retired = m; free_retired();
 }
 /* Release a detached or forced mount: write back, driver unmount, holders. */
 static int unmount_one(struct mount* m, bool force) {
+    m->going = true;
     for (struct mount* c = mounts; c; c = c->next) if (c->bound == m && c != m) { c->bound = NULL; c->dead = true; }   /* binds of it go dead */
+    if (!m->dead && !m->bound && m->ops && (m->ops->flags & MOUNT_FUSE)) memory_file_sync_daemons(m->id, 0, true);
     if (!m->dead) memory_file_writeback(true, 0, ~0ULL);
     memory_file_forget_mount(m->id);
     if (m->ops && !m->bound && m->ops->unmount) m->ops->unmount(m, force || m->dead);
@@ -807,12 +819,13 @@ static int unmount_one(struct mount* m, bool force) {
     return 0;
 }
 static void reap_detached(void) {
+    free_retired();
     for (struct mount* m = mounts; m;) {
         struct mount* next = m->next;
-        if (m->detached && !kernel_mount_busy(m->id)) {
+        if (m->detached && !m->going && !kernel_mount_busy(m->id)) {
             bool children = false;
             for (struct mount* c = mounts; c; c = c->next) if (c != m && c->parent == m->id && !c->detached) children = true;
-            if (!children) unmount_one(m, false);
+            if (!children) { unmount_one(m, false); next = mounts; }   /* it may have waited: the list may be another one */
         }
         m = next;
     }
@@ -867,6 +880,7 @@ static int mount_new(const char* source, const char* target, const char* type, u
     fat32_file_t point;
     if (!mnt_lookup(target, &point)) return -2;
     if (!point.is_dir) return -20;
+    if (part && (part->holders || part->dev->removed)) return part->holders ? -16 : -6;   /* the lookups above may have waited */
     struct mount* m = (void*)arena_alloc(sizeof(*m));
     if (!m) return -12;
     memset(m, 0, sizeof(*m));
@@ -954,6 +968,10 @@ static int remount(const char* target, uint64_t flags, char* data) {
     uint64_t keep = MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_SYNCHRONOUS | MS_DIRSYNC | MS_NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME | MS_LAZYTIME;
     bool to_ro = (flags & MS_RDONLY) && !(m->flags & MS_RDONLY), to_rw = !(flags & MS_RDONLY) && (m->flags & MS_RDONLY);
     if (to_rw && m->part && m->part->dev->read_only) return -13;
+    if (m->going) return -16;
+    if (to_ro && m->ops && (m->ops->flags & MOUNT_FUSE)) {
+        m->going = true; memory_file_sync_daemons(m->bound ? m->bound->id : m->id, 0, true); m->going = false;
+    }
     if (to_ro) { memory_file_writeback(true, 0, ~0ULL); if (sync_mount(m) < 0) return -5; }
     if ((to_ro || to_rw) && m->ops && !m->bound && m->ops->remount) { int e = m->ops->remount(m, flags, data); if (e) return e; }
     m->flags = (m->flags & ~keep) | (flags & keep);
@@ -973,6 +991,7 @@ static int do_umount(const char* path, unsigned flags) {
     for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, path)) m = c;
     if (!m) return -22;                                    /* not a mount point */
     if (!capable(CAP_SYS_ADMIN) && (m->owner == ~0U || m->owner != mount_current_uid())) return -1;
+    if (m->going) return -16;
     if (flags & MNT_EXPIRE) return -11;
     bool children = false;
     for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && c != m && !c->detached && prefix_of(m, c->path) && c->path_length > m->path_length) children = true;
@@ -985,9 +1004,12 @@ static int do_umount(const char* path, unsigned flags) {
     }
     if (children) return -16;
     if ((flags & MNT_FORCE) && m->ops && (m->ops->flags & MOUNT_FUSE)) m->dead = true;   /* abort the connection */
+    m->going = true;                                       /* nobody else unmounts it while this waits */
+    if (!m->dead && !m->bound && m->ops && (m->ops->flags & MOUNT_FUSE)) memory_file_sync_daemons(m->id, 0, true);
     memory_file_writeback(true, 0, ~0ULL);
-    if (kernel_mount_busy(m->id)) { if (m->dead && (flags & MNT_FORCE)) { m->detached = true; return 0; } return -16; }
-    if (!m->dead && sync_mount(m) < 0 && !(flags & MNT_FORCE)) return -5;
+    if (kernel_mount_busy(m->id)) { m->going = false; if (m->dead && (flags & MNT_FORCE)) { m->detached = true; return 0; } return -16; }
+    if (!m->dead && sync_mount(m) < 0 && !(flags & MNT_FORCE)) { m->going = false; return -5; }
+    if (kernel_mount_busy(m->id) && !(flags & MNT_FORCE)) { m->going = false; return -16; }   /* opened while it waited */
     return unmount_one(m, (flags & MNT_FORCE) != 0);
 }
 int64_t mount_call(struct registers* r) {

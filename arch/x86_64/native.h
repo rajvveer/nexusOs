@@ -88,6 +88,7 @@ void smp_init(void);
 bool kernel_lock_held(void);
 bool task_kernel_thread(void (*entry)(void), const char* name);   /* process.c: starts without the big lock */
 void task_kernel_sleep(void* channel, uint64_t deadline);           /* such a thread, not holding it, waits */
+void task_kernel_sleep_unless(void* channel, uint64_t deadline, volatile int* pending);   /* not when *pending is set; 0: no deadline */
 void kernel_lock_acquire(void);
 void kernel_lock_release(void);
 void smp_send_ipi(unsigned cpu, unsigned vector);
@@ -306,6 +307,9 @@ struct memory_file {
     unsigned maps;                     /* live VMAs using this cache */
     struct open_file* views;           /* descriptions using this cache */
     struct memory_file* shmem_prev; bool swappable; /* shared memory whose pages may go to swap (shmem.c list via next) */
+    bool daemon, syncing;              /* a FUSE file: its reads and writes wait for a process; a write-back pass runs */
+    bool cut;                          /* made shorter, and the daemon has not been told yet */
+    uint64_t cuts, pass;               /* times it was made shorter; the last memory_file_sync_daemons pass that saw it */
 };
 struct memory_file* memory_file_create(unsigned flags);
 void memory_file_retain(struct memory_file* file);
@@ -330,7 +334,11 @@ void memory_file_writeprotect(struct memory_file* file, uint64_t index);
 void memory_file_writeprotect_range(struct memory_file* file, uint64_t first, uint64_t count);
 uint64_t memory_file_dirty_total(void);
 uint64_t memory_file_dirty_files(void);
-int memory_file_writeback(bool all, uint64_t min_age_ns, uint64_t budget_bytes);
+int memory_file_writeback(bool all, uint64_t min_age_ns, uint64_t budget_bytes);   /* (files of a FUSE daemon: below) */
+int memory_file_sync_daemons(unsigned mount, uint64_t min_age_ns, bool retry);     /* mount 0: every FUSE mount's files */
+uint64_t memory_file_daemons_dirty(void);
+void native_daemon_flush(bool now);                                                /* kernel.c: wake their flusher */
+bool mount_waits_for_daemon(const fat32_file_t* file);                             /* mount.c */
 int memory_file_writeback_slice(bool all, uint64_t min_age_ns, uint64_t budget_bytes, uint64_t slice_ns);
 void native_writeback_poll(bool idle);
 bool native_writeback_active(void);   /* the flush thread has work: tasks may not be all gone for shutdown yet */
@@ -668,6 +676,8 @@ int64_t task_wait4(int64_t pid, uint64_t status, uint64_t options, uint64_t usag
 int task_waitid(uint64_t kind, uint64_t id, uint64_t info, uint64_t options, uint64_t usage);
 void task_yield(void);
 int task_wait_channel(void* channel);
+int task_wait_channel_killable(void* channel);   /* only a fatal signal ends it */
+bool signals_fatal_pending(void);
 int task_wait_until(void* channel, uint64_t deadline);
 void task_wake_channel(void* channel);
 bool task_channel_waiting(void* channel);
@@ -856,7 +866,13 @@ void fd_table_activate(struct descriptor_table* table);
 void fd_table_release(struct descriptor_table* table);
 void fd_close_exec(void);
 struct unix_socket;
+/* The caller's descriptor. Inside a system call the description stays until the call has returned, also when another thread
+ * closes the descriptor meanwhile (Linux fdget); what outlives the call needs its own fd_pin/fd_reference. */
 struct open_file* fd_lookup(uint64_t fd);
+struct open_file* fd_peek(uint64_t fd);   /* the lookup alone: good until the caller sleeps (loops over many descriptors) */
+struct call_files { struct open_file *few[6], **more; uint32_t count, room; };   /* what the running call looked up (kernel.c) */
+struct call_files* task_call_files(void);
+void fd_call_end(unsigned mark);          /* let go of what was looked up since `mark` (0: everything) */
 void fd_reference(struct open_file* description);
 void fd_release(struct open_file* description);
 void fd_pin(struct open_file* description);
