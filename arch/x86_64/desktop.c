@@ -2972,7 +2972,7 @@ static bool shell_element(int element,struct popup_box* bounds){
         if(element==SHELL_LOCK){if(!aurora_lock_active())return false;r=(struct popup_box){0,0,(int32_t)width,(int32_t)height};}
         else if(element==SHELL_ZOOM){if(!aurora_a11y_lens(pointer_x,pointer_y,&r.x,&r.y,&r.w,&r.h))return false;}
         else if(element==SHELL_SNAP){if(!moving||!wm_snap_kind)return false;r=wm_snap_rect();}
-        else if(!aurora_wm_overlay_bounds(&r.x,&r.y,&r.w,&r.h))return false;
+        else if(aurora_lock_active()||!aurora_wm_overlay_bounds(&r.x,&r.y,&r.w,&r.h))return false;   /* pictures of the windows: never on the lock screen */
         if(r.w<=0||r.h<=0)return false;
         *bounds=(struct popup_box){r.x-p->x,r.y-p->y,r.w,r.h};return true;}
     default:return false;
@@ -3186,7 +3186,8 @@ static struct surface* focus_before_lock;
 void aurora_host_lock_changed(bool locked){
     if(locked){if(dnd.active)dnd_cancel("locked");
         aurora_banner_dismiss(-1);shell_notice[0]=0;   /* no message of a program over the lock screen; the Notification Centre keeps them */
-        focus_before_lock=popup_family(focus);menubar_close();spotlight_close();launchpad_close();moving=NULL;focus_surface(NULL);}
+        struct surface* back=(struct surface*)aurora_wm_close();focus_before_lock=back?back:popup_family(focus);
+        menubar_close();spotlight_close();launchpad_close();moving=NULL;focus_surface(NULL);}
     else{struct surface* s;bool alive=false;wl_list_for_each(s,&windows,window_link)if(s==focus_before_lock&&s->mapped)alive=true;
         if(alive)focus_surface(focus_before_lock);focus_before_lock=NULL;aurora_media_unlocked();}
     refresh_scene();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
