@@ -162,6 +162,14 @@ static void pictures_many(struct connection* c) {   /* 64 MB each */
     for (int i = 0; i < 100; i++) { show(wl_compositor_create_surface(c->compositor), buffer, 4096, 4096); if (!more(c)) return; }
 }
 
+static void connections_many(struct connection* c) {   /* of one program, each with little */
+    for (int i = 1; i < 900; i++) {
+        struct connection next; memset(&next, 0, sizeof(next)); if (!(next.display = wl_display_connect(NULL))) return;
+        wl_registry_add_listener(wl_display_get_registry(next.display), &registry_listener, &next);
+        if (answer(next.display, PATIENCE_MS) < 0 || (!(i % 32) && !more(c))) return;
+    }
+}
+
 /* "frame": a picture of the screen, into a descriptor of the asker. Aurora must not write into one that can make it wait. */
 static void control(int fd, const char* command, char* reply, size_t size) {
     const char* runtime = getenv("XDG_RUNTIME_DIR"); struct sockaddr_un address = {.sun_family = AF_UNIX};
@@ -193,6 +201,7 @@ static const struct { const char* name; void (*run)(struct connection* c); enum 
     {"region-long", region_long, ALIVE}, {"regions-many", regions_many, REFUSED}, {"subsurfaces-deep", subsurfaces_deep, REFUSED},
     {"objects-many", objects_many, REFUSED}, {"surfaces-many", surfaces_many, REFUSED}, {"pool-short", pool_short, REFUSED},
     {"types-many", types_many, ALIVE}, {"pictures-many", pictures_many, REFUSED}, {"screenshots", screenshots, ALIVE},
+    {"connections-many", connections_many, REFUSED},
 };
 static int run(unsigned which) {   /* in the child: 0 as wanted */
     struct connection c; open_connection(&c); cases[which].run(&c); struct timespec start; clock_gettime(CLOCK_MONOTONIC, &start);

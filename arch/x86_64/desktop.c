@@ -278,15 +278,19 @@ static void destroy_request(struct wl_client* client, struct wl_resource* resour
 /* ---- what one client can make Aurora keep ----
  * Aurora is pid 1: the OOM killer never takes it, and it holds a copy of every picture, region and object of its clients.
  * A client that passes one of these limits, which are far above what programs use, loses its connection (Xwayland, one
- * client for all X programs, has four times as much). */
+ * client for all X programs, has four times as much). One program can have many connections, so there is a limit for all
+ * of them together as well: past it the program that makes Aurora keep the most loses all of its connections. */
 #define CLIENT_OBJECTS 8192
 #define CLIENT_SURFACES 2048
 #define CLIENT_BYTES (16 << 20)        /* regions and MIME types */
 #define CLIENT_BUFFER_SIDE 16384       /* pixels: four 4K displays side by side */
 #define TREE_DEPTH 32                  /* subsurfaces in subsurfaces, popups of popups */
+#define CLIENTS_KEEP (256LL << 20)     /* all together, beside their pictures, with a connection and an object counted as: */
+#define KEEPS_CONNECTION (512 << 10)   /* its buffers, and up to 1024 descriptors on their way */
+#define KEEPS_OBJECT 1024
 struct client_watch {
     struct wl_listener gone, made; struct wl_client* client; struct wl_event_source* end;
-    unsigned created; int64_t bytes; uint64_t pictures; bool refused;
+    unsigned created; int64_t bytes, keeps; uint64_t pictures; pid_t pid; bool refused;
 };
 static void client_gone(struct wl_listener* listener, void* data) {   /* after the client's last object */
     (void)data; struct client_watch* w = wl_container_of(listener, w, gone);
@@ -300,22 +304,47 @@ static struct client_watch* client_watch(struct wl_client* client) {
 static unsigned client_share(const struct client_watch* w) { return aurora_xwm_client(w->client) ? 4 : 1; }
 static void client_end(void* data) { struct client_watch* w = data; w->end = NULL; wl_client_destroy(w->client); }
 /* The connection ends from the event loop: the caller may be in the middle of a request of this or of another client. */
-static void client_refuse(struct client_watch* w, const char* why) {
+static void client_refuse(struct client_watch* w, const char* why) {   /* why NULL: another connection of the same program */
     if (!w || w->refused) return;
-    w->refused = true; pid_t pid = 0; uid_t uid = 0; wl_client_get_credentials(w->client, &pid, &uid, NULL);
-    printf("[64] AURORA CLIENT REFUSED pid=%d uid=%u %s\n", (int)pid, (unsigned)uid, why); fflush(stdout);
+    w->refused = true; uid_t uid = 0; wl_client_get_credentials(w->client, NULL, &uid, NULL);
+    if (why) { printf("[64] AURORA CLIENT REFUSED pid=%d uid=%u %s\n", (int)w->pid, (unsigned)uid, why); fflush(stdout); }
     wl_client_post_no_memory(w->client);
     w->end = wl_event_loop_add_idle(wl_display_get_event_loop(display), client_end, w);
 }
+static enum wl_iterator_result client_object(struct wl_resource* resource, void* data) { (void)resource; ++*(unsigned*)data; return WL_ITERATOR_CONTINUE; }
+static void clients_check(int64_t made) {   /* counts everything anew each time a sixteenth of the limit was made */
+    static int64_t unseen; struct wl_list* list = wl_display_get_client_list(display); struct wl_client *a, *b;
+    struct client_watch *w, *o; struct surface* s; int64_t all = 0;
+    if ((unseen += made) < CLIENTS_KEEP / 16) return;
+    unseen = 0;
+    wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL) {
+        unsigned live = 0; wl_client_for_each_resource(a, client_object, &live);
+        w->keeps = KEEPS_CONNECTION + w->bytes + (int64_t)live * KEEPS_OBJECT;
+    }
+    wl_list_for_each(s, &surfaces, link) if (s->watch) s->watch->keeps += (int64_t)sizeof(*s);
+    wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL && !w->refused) all += w->keeps;
+    while (all > CLIENTS_KEEP) {
+        const char* why = "the most connections and objects, and all programs together have too many"; int64_t high = 0; pid_t most = 0;
+        wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL && !w->refused) {
+            int64_t program = 0;
+            wl_client_for_each(b, list) if ((o = client_watch(b)) != NULL && !o->refused && o->pid == w->pid) program += o->keeps;
+            if (program > high) { high = program; most = w->pid; }
+        }
+        if (!high) return;
+        wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL && !w->refused && w->pid == most) { client_refuse(w, why); why = NULL; }
+        all -= high;
+    }
+}
 static void client_charge(struct client_watch* w, int64_t bytes) {   /* negative: given back */
     if (!w) return;
-    w->bytes += bytes;
-    if (bytes > 0 && w->bytes > (int64_t)CLIENT_BYTES * client_share(w)) client_refuse(w, "too many regions or MIME types");
+    w->bytes += bytes; if (bytes <= 0) return;
+    if (w->bytes > (int64_t)CLIENT_BYTES * client_share(w)) client_refuse(w, "too many regions or MIME types");
+    clients_check(bytes);
 }
 void aurora_host_charge(struct wl_client* client, int64_t bytes) { client_charge(client_watch(client), bytes); }
-static enum wl_iterator_result client_object(struct wl_resource* resource, void* data) { (void)resource; ++*(unsigned*)data; return WL_ITERATOR_CONTINUE; }
 static void client_made(struct wl_listener* listener, void* data) {
     (void)data; struct client_watch* w = wl_container_of(listener, w, made); unsigned live = 0;
+    clients_check(KEEPS_OBJECT);
     if (++w->created % 1024) return;
     wl_client_for_each_resource(w->client, client_object, &live);
     if (live > CLIENT_OBJECTS * client_share(w)) client_refuse(w, "too many objects");
@@ -323,8 +352,9 @@ static void client_made(struct wl_listener* listener, void* data) {
 static void client_created(struct wl_listener* listener, void* data) {
     (void)listener; struct wl_client* client = data; struct client_watch* w = calloc(1, sizeof(*w));
     if (!w) { wl_client_post_no_memory(client); return; }
-    w->client = client; w->gone.notify = client_gone; w->made.notify = client_made;
+    w->client = client; w->gone.notify = client_gone; w->made.notify = client_made; wl_client_get_credentials(client, &w->pid, NULL, NULL);
     wl_client_add_destroy_late_listener(client, &w->gone); wl_client_add_resource_created_listener(client, &w->made);
+    clients_check(KEEPS_CONNECTION);
 }
 /* Room for another copy of a picture. One client may have a third of the computer's memory in pictures; all together
  * half of it, then the client that has the most goes. */
