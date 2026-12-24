@@ -22,6 +22,7 @@ struct process {
     struct process* next;
     struct pid_identity *identity, *group_id, *session_id;
     uint32_t pid, parent, group, session, threads, uid;
+    uint32_t forker;                            /* the parent's thread that made it (PTRACE_TRACEME's tracer) */
     uint64_t cpu_ns;
     struct resource_limit limits[4];
     struct resource_limit other_limits[16];   /* every other RLIMIT_* by number (default_limits) */
@@ -113,7 +114,7 @@ static void ptrace_note(const char* what, uint32_t tid, unsigned number);
 static void ptrace_state_free(struct task* t); static uint32_t ptrace_wait_code(struct task* t); static bool ptrace_skips_group_stop(struct task* t);   /* app3b: ptrace.c */
 static bool ptrace_trap_wanted(struct task* t);
 static void ptrace_exec_event(struct registers* r, uint32_t former); static uint32_t ptrace_visible_tid(struct task* t); static unsigned ptrace_clone_attach(struct task* child, uint64_t flags);
-static void ptrace_clone_event(struct registers* r, unsigned event, uint32_t child_tid); static void ptrace_vfork_done(struct registers* r, uint32_t child_tid);
+bool signals_kill_pending(void); static void ptrace_clone_event(struct registers* r, unsigned event, uint32_t child_tid); static void ptrace_vfork_done(struct registers* r, uint32_t child_tid, uint32_t number);
 static void ptrace_untrace(struct task* t);
 static int task_kill_other_threads(void);
 void signals_block_all(struct signal_state* state);
@@ -440,7 +441,7 @@ static struct process* process_new(struct pid_identity* identity, struct process
     p->session_id = parent && !init ? parent->session_id : identity; pid_retain(p->session_id);
     p->subreaper = false; /* preserved on exec, never inherited on fork */
     p->pid = pid; p->threads = 1; p->uid = task_kernel_uid();
-    p->parent = parent ? parent->pid : 0; p->group = p->group_id->numbers[0]; p->session = p->session_id->numbers[0];
+    p->parent = parent ? parent->pid : 0; p->forker = parent && current ? current->pid : 0; p->group = p->group_id->numbers[0]; p->session = p->session_id->numbers[0];
     p->terminal = parent && !init ? parent->terminal : NULL;
     for (unsigned kind = 0; kind < 2; kind++) { p->ns_slot[kind] = parent ? parent->ns_slot[kind] : 0; nsobj_retain(kind, p->ns_slot[kind]); }
     p->exit_signal = 17; p->net_shadow = parent && parent->net_shadow;   /* inherited, never cleared */
@@ -1034,7 +1035,7 @@ int64_t task_clone(struct registers* r) {
     child->process = thread ? current->process : process_new(child->identity, current->process); if (!child->process) goto failed;
     if (!thread) child->process->exit_signal = (uint8_t)(flags & 255);
     if (!thread && (flags & 0x8000)) {   /* kabi3: CLONE_PARENT - a sibling: the caller's parent, and the caller's exit signal (Linux copy_process) */
-        child->process->parent = current->process->parent; child->process->exit_signal = current->process->exit_signal;
+        child->process->parent = current->process->parent; child->process->forker = current->process->forker; child->process->exit_signal = current->process->exit_signal;
     }
     if (!thread) for (unsigned kind = 0; kind < 2; kind++) if (flags & (kind == NSOBJ_NET ? 0x40000000ULL : 0x08000000ULL)) {
         /* owned by the child's user namespace: the new one when CLONE_NEWUSER is combined */
@@ -1093,20 +1094,21 @@ int64_t task_clone(struct registers* r) {
     if (thread) child->process->threads++;
     kabi3_task_clone(current->pid, child->pid);   /* kabi3: timer slack (kabi3x.c) */
     unsigned traced_event = current->pt ? ptrace_clone_attach(child, flags) : 0;   /* app3b: before the child can run */
+    if (flags & 0x4000) { child->vfork_parent = current; current->vfork_child = child; }   /* the child may be through, and gone, before the parent leaves its event stop */
+    uint32_t child_tid = child->pid;
     pid_publish(child->identity);
     child->next = tasks; tasks = child;
     sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
     uint32_t pid = pid_number(child->identity, task_pid_namespace());
-    if (traced_event) ptrace_clone_event(r, traced_event, child->pid);   /* app3b: PTRACE_EVENT_FORK/VFORK/CLONE */
+    if (traced_event) ptrace_clone_event(r, traced_event, child_tid);   /* app3b: PTRACE_EVENT_FORK/VFORK/CLONE */
     if (flags & 0x4000) {
-        child->vfork_parent = current; current->vfork_child = child;
         while (current->vfork_child) {
-            if (task_exiting()) { current->vfork_child->vfork_parent = NULL; current->vfork_child = NULL; break; }
+            if (task_exiting() || signals_kill_pending()) { current->vfork_child->vfork_parent = NULL; current->vfork_child = NULL; break; }
             sched_lock(); current->channel = child; current->state = WAITING; rq_remove(current); wait_link(current); sched_unlock();
             task_yield();
             sched_lock(); wait_unlink(current); current->channel = NULL; sched_unlock();
         }
-        if (current->pt) ptrace_vfork_done(r, child->pid);   /* app3b (the child may be reaped: looked up by tid) */
+        if (current->pt) ptrace_vfork_done(r, child_tid, pid);   /* app3b (the child may be reaped: looked up by tid) */
     }
     return pid;
 failed:

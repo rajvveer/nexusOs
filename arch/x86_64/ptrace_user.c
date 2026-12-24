@@ -18,6 +18,22 @@
  *   exitkill       PTRACE_O_EXITKILL: the tracee dies with its tracer
  *   threads        ATTACH to every thread of a running process (/proc/PID/task), stops via __WALL, GETREGS, DETACH
  *   sigmask        GETSIGMASK/SETSIGMASK (SIGKILL never blockable), PEEKSIGINFO of the shared queue
+ *   step-syscall   SINGLESTEP over system calls: one TRAP_TRACE stop per instruction, the call's result in place; a
+ *                  child forked while its parent is stepped is not stepped itself
+ *   seccomp-trace  SECCOMP_RET_TRACE: PTRACE_EVENT_SECCOMP with the filter's data, the call let through, changed (and
+ *                  filtered again), skipped; ENOSYS without a tracer that asked for the event
+ *   exec-traced    after an exec the thread is still traced as before (a default-ignored signal stops it); an exec from
+ *                  a second thread: EVENT_EXEC under the leader's id, its message the thread's former id
+ *   vfork          the child of a vfork is resumed, ends and is collected while its parent is still in the event stop;
+ *                  VFORK_DONE names it all the same
+ *   kill-entry     a thread killed at a system call entry stop or a seccomp stop (SIGKILL, EXITKILL) does not make the call
+ *   thread-parent  TRACEME of a child forked by a second thread: that thread is the tracer (Go's debugger)
+ *   storm          attach, wait, PEEKUSER, detach and at once the same again, while signals arrive (Wine's server does
+ *                  it for every GetThreadContext): no attach is lost, the target is never left stopped
+ *   early-end      detach before the attach's stop, and a tracer that exits right after its attach: the target runs on
+ *   races          system calls of the tracer whose user pages come from the disk while another thread of the tracer
+ *                  kills and collects the tracee
+ *   auxv           /proc/PID/auxv is the vector the program got; not readable for another user
  *   regs           GETREGS/SETREGS (a register the child then sees), SETREGS validation (EIO), GETFPREGS/SETFPREGS,
  *                  GETREGSET NT_PRSTATUS/NT_PRFPREG/NT_X86_XSTATE (XCR0 at byte 464)
  *   sec-*          uid 1000: no attach/SEIZE/proc mem write to a root process, to a non-dumpable own child
@@ -42,14 +58,20 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
+#include <sched.h>
 #include <sys/user.h>
+#include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <time.h>
 #include <unistd.h>
 
 enum { P_TRACEME = 0, P_PEEKTEXT = 1, P_PEEKUSER = 3, P_POKETEXT = 4, P_POKEUSER = 6, P_CONT = 7, P_KILL = 8, P_SINGLESTEP = 9,
        P_GETREGS = 12, P_SETREGS = 13, P_GETFPREGS = 14, P_SETFPREGS = 15, P_ATTACH = 16, P_DETACH = 17, P_SYSCALL = 24,
-       P_SETOPTIONS = 0x4200, P_GETEVENTMSG = 0x4201, P_GETSIGINFO = 0x4202, P_GETREGSET = 0x4204, P_SEIZE = 0x4206,
+       P_SETOPTIONS = 0x4200, P_GETEVENTMSG = 0x4201, P_GETSIGINFO = 0x4202, P_GETREGSET = 0x4204, P_SETREGSET = 0x4205, P_SEIZE = 0x4206,
        P_INTERRUPT = 0x4207, P_LISTEN = 0x4208, P_GET_SYSCALL_INFO = 0x420E };
 enum { O_SYSGOOD = 1, O_FORK = 2, O_CLONE = 8, O_EXEC = 0x10, O_EXIT = 0x40, O_EXITKILL = 0x100000 };
 enum { E_FORK = 1, E_CLONE = 3, E_EXEC = 4, E_EXIT = 6, E_STOP = 128 };
@@ -375,6 +397,8 @@ static int case_regs(void) {
     r.r12 = 0x1234; FAILIF(PT(P_SETREGS, c, 0, &r), "SETREGS");
     long word = 0; FAILIF(PT(P_PEEKUSER, c, offsetof(struct user_regs_struct, r12), &word) || word != 0x1234, "PEEKUSER r12 %lx", word);
     struct user_fpregs_struct fp; FAILIF(PT(P_GETFPREGS, c, 0, &fp) || PT(P_SETFPREGS, c, 0, &fp), "GET/SETFPREGS errno %d", errno);
+    struct user_fpregs_struct odd = fp; odd.mxcsr = 0xFFFFFFFFU; odd.mxcr_mask = 0xFFFFFFFFU;   /* reserved MXCSR bits fault in the kernel's restore */
+    FAILIF(PT(P_SETFPREGS, c, 0, &odd) != -1 || errno != EINVAL, "reserved MXCSR bits accepted");
     struct user_regs_struct rs; struct iovec io = {&rs, sizeof(rs)};
     FAILIF(PT(P_GETREGSET, c, 1, &io) || io.iov_len != sizeof(rs) || rs.r12 != 0x1234, "NT_PRSTATUS len %zu", io.iov_len);
     unsigned char fx[512]; io.iov_base = fx; io.iov_len = sizeof(fx);
@@ -384,6 +408,12 @@ static int case_regs(void) {
         uint64_t xcr0 = *(uint64_t*)(xs + 464);
         FAILIF(io.iov_len < 576 || !(xcr0 & 3), "NT_X86_XSTATE len %zu xcr0 %llx", io.iov_len, (unsigned long long)xcr0);
         printf("[64] PTRACE   NT_X86_XSTATE %zu bytes, XCR0 %llx\n", io.iov_len, (unsigned long long)xcr0);
+        size_t whole = io.iov_len; uint32_t mxcsr = *(uint32_t*)(xs + 24);
+        *(uint32_t*)(xs + 24) = 0xFFFFFFFFU; FAILIF(PT(P_SETREGSET, c, 0x202, &io) != -1 || errno != EINVAL, "XSTATE with reserved MXCSR bits accepted");
+        *(uint32_t*)(xs + 24) = mxcsr; xs[540] = 1; FAILIF(PT(P_SETREGSET, c, 0x202, &io) != -1 || errno != EINVAL, "XSTATE with a bad header accepted");
+        xs[540] = 0; io.iov_len = 300; FAILIF(PT(P_SETREGSET, c, 0x202, &io) != -1, "a part of XSTATE accepted");
+        io.iov_len = whole; xs[512] |= 3; memset(xs + 160 + 16 * 7, 0x5A, 16); FAILIF(PT(P_SETREGSET, c, 0x202, &io), "SETREGSET XSTATE errno %d", errno);   /* XMM7 */
+        FAILIF(PT(P_GETFPREGS, c, 0, &fp) || ((unsigned char*)fp.xmm_space)[16 * 7 + 3] != 0x5A, "XMM7 not set");
     } else FAILIF(errno != EINVAL, "NT_X86_XSTATE errno %d", errno);
     PT(P_CONT, c, 0, 0);
     FAILIF(wait_one(c, &st) != c || !WIFEXITED(st) || WEXITSTATUS(st), "the child did not see r12 (%x)", st);
@@ -522,12 +552,13 @@ static int case_attach_exec(void) {   /* root -> uid 1000 (setpriv) then exec: t
 }
 static int case_sec_setuid_exec(void) {
     mkdir("/tmp", 0777); mkdir("/tmp/ptsuid", 0755);
-    if (mount("tmpfs", "/tmp/ptsuid", "tmpfs", 0, "mode=0755")) { printf("[64] PTRACE   (no tmpfs for a set-user-ID file: errno %d)\n", errno); return 0; }
+    bool mounted = !mount("tmpfs", "/tmp/ptsuid", "tmpfs", 0, "mode=0755"); struct statfs fs;
+    if (!mounted && (statfs("/tmp/ptsuid", &fs) || fs.f_type != 0xEF53)) { printf("[64] PTRACE   (neither tmpfs nor ext4 for a set-user-ID file: not checked)\n"); return 0; }
     int ok = 1;
     { int in = open(self, O_RDONLY), out = open("/tmp/ptsuid/ptrace64", O_WRONLY | O_CREAT | O_TRUNC, 0755); char buf[65536]; ssize_t n;
       if (in < 0 || out < 0) ok = 0; else while ((n = read(in, buf, sizeof(buf))) > 0) if (write(out, buf, (size_t)n) != n) ok = 0;
       if (in >= 0) close(in); if (out >= 0) close(out); }
-    if (!ok || chown("/tmp/ptsuid/ptrace64", 0, 0) || chmod("/tmp/ptsuid/ptrace64", 04755)) { umount("/tmp/ptsuid"); FAILIF(1, "set-user-ID copy"); }
+    if (!ok || chown("/tmp/ptsuid/ptrace64", 0, 0) || chmod("/tmp/ptsuid/ptrace64", 04755)) { unlink("/tmp/ptsuid/ptrace64"); if (mounted) umount("/tmp/ptsuid"); FAILIF(1, "set-user-ID copy"); }
     int control = -1, traced = -1;
     pid_t u = fork();
     if (!u) {   /* uid 1000: untraced the set-user-ID exec gains euid 0, traced it does not */
@@ -539,9 +570,321 @@ static int case_sec_setuid_exec(void) {
         PT(P_CONT, g, 0, 0); waitpid(g, &s, 0); int c2 = WIFEXITED(s) ? WEXITSTATUS(s) : 98;
         _exit(c1 * 16 + (c2 & 15));
     }
-    int st; waitpid(u, &st, 0); umount("/tmp/ptsuid");
+    int st; waitpid(u, &st, 0); unlink("/tmp/ptsuid/ptrace64"); if (mounted) umount("/tmp/ptsuid"); rmdir("/tmp/ptsuid");
+    printf("[64] PTRACE   set-user-ID file on %s\n", mounted ? "tmpfs" : "the ext4 root");
     if (WIFEXITED(st)) { control = WEXITSTATUS(st) / 16; traced = WEXITSTATUS(st) % 16; }
     FAILIF(control != 10 || traced != 11, "set-user-ID exec: untraced euid0=%d (want 10), traced %d (want 11: no privilege)", control, traced);
+    return 0;
+}
+
+/* The instructions a stepped child runs: getpid with SYSCALL, then the result stored; one nop after each. */
+extern char step_start[], step_end[];
+static __attribute__((noinline)) long step_target(void) {
+    long rv; __asm__ volatile(".globl step_start\nstep_start:\n\tnop\n\tsyscall\n\tnop\n\tnop\n.globl step_end\nstep_end:\n\tnop" : "=a"(rv) : "a"((long)SYS_getpid) : "rcx", "r11", "memory");
+    return rv;
+}
+static int step_to_exit(pid_t c, int* steps) {   /* SINGLESTEP until the child has ended or 200000 steps */
+    int st; siginfo_t si;
+    for (*steps = 0; *steps < 200000; ++*steps) {
+        if (PT(P_SINGLESTEP, c, 0, 0) || wait_one(c, &st) != c) return -1;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) return st;
+        if (stopsig(st) == SIGCHLD) { PT(P_CONT, c, 0, SIGCHLD); if (wait_one(c, &st) != c) return -1; return st; }
+        if (stopsig(st) != SIGTRAP || getsi(c, &si) || si.si_code != 2) { printf("[64] PTRACE   detail: step %d: status %x si_code %x\n", *steps, st, si.si_code); return -1; }
+    }
+    return -1;
+}
+static int case_step_syscall(void) {
+    pid_t c = fork();
+    if (!c) { PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP); _exit(step_target() == getpid() ? 0 : 5); }
+    int st; siginfo_t si; struct user_regs_struct r;
+    FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGSTOP, "first stop");
+    long word = 0; uintptr_t a = (uintptr_t)step_start; PT(P_PEEKTEXT, c, a, &word); PT(P_POKETEXT, c, a, (word & ~0xFFL) | 0xCC);
+    PT(P_CONT, c, 0, 0); FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGTRAP, "no breakpoint %x", st);
+    PT(P_POKETEXT, c, a, word); PT(P_GETREGS, c, 0, &r); r.rip = a; FAILIF(PT(P_SETREGS, c, 0, &r), "SETREGS");
+    static const int lengths[] = {1, 2, 1, 1}; uintptr_t at = a;   /* nop, syscall, nop, nop */
+    for (int i = 0; i < 4; i++) {
+        PT(P_SINGLESTEP, c, 0, 0); FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGTRAP || event(st), "step %d status %x", i, st);
+        FAILIF(getsi(c, &si) || si.si_code != 2, "step %d si_code %x", i, si.si_code);
+        PT(P_GETREGS, c, 0, &r); at += (uintptr_t)lengths[i];
+        FAILIF(r.rip != at || (r.eflags & 0x100), "step %d rip %llx want %lx flags %llx", i, (unsigned long long)r.rip, (unsigned long)at, (unsigned long long)r.eflags);
+        FAILIF(i == 1 && r.rax != (unsigned long)c, "getpid under a step returned %lld", (long long)r.rax);
+    }
+    PT(P_CONT, c, 0, 0); FAILIF(wait_one(c, &st) != c || !WIFEXITED(st) || WEXITSTATUS(st), "child %x", st);
+    c = fork();
+    if (!c) {
+        PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP);
+        long g = syscall(SYS_fork); if (!g) { for (volatile int i = 0; i < 100; i++) { } _exit(6); }
+        int gs; waitpid((pid_t)g, &gs, 0); _exit(WIFEXITED(gs) && WEXITSTATUS(gs) == 6 ? 0 : 7);
+    }
+    FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGSTOP, "first stop of the forking child");
+    int steps = 0; st = step_to_exit(c, &steps);
+    FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "a stepped fork: status %x after %d steps (7: the grandchild inherited the step)", st, steps);
+    printf("[64] PTRACE   %d steps through fork and waitpid\n", steps);
+    return 0;
+}
+static int install_trace_filter(unsigned first, unsigned second) {   /* RET_TRACE with data 77 / 78 for two system calls */
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, first, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | 77),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, second, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | 78),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getgid, 0, 1), BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 99),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    struct sock_fprog p = {sizeof(f) / sizeof(*f), f};
+    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &p, 0, 0);
+}
+static int case_seccomp_trace(void) {
+    pid_t c = fork();
+    if (!c) {   /* no tracer: ENOSYS */
+        if (install_trace_filter(SYS_getppid, SYS_getuid)) _exit(20);
+        errno = 0; _exit(syscall(SYS_getppid) == -1 && errno == ENOSYS ? 0 : 21);
+    }
+    int st; FAILIF(wait_one(c, &st) != c || !WIFEXITED(st) || WEXITSTATUS(st), "RET_TRACE without a tracer (%x)", st);
+    c = fork();
+    if (!c) {
+        PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP);
+        if (install_trace_filter(SYS_getppid, SYS_getuid)) _exit(20);
+        long parent = syscall(SYS_getppid);          /* let through */
+        long changed = syscall(SYS_getppid);         /* changed to getpid */
+        long skipped = syscall(SYS_getuid);          /* skipped with a result */
+        errno = 0; long again = syscall(SYS_getuid); int e = errno;   /* changed to getgid, which the filter answers with errno 99 */
+        _exit(changed != getpid() ? 23 : skipped != 4321 ? 24 : again != -1 || e != 99 ? 25 : parent <= 0 ? 26 : 0);
+    }
+    FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGSTOP, "first stop");
+    FAILIF(PT(P_SETOPTIONS, c, 0, 0x80), "TRACESECCOMP errno %d", errno);
+    for (int n = 0;; n++) {
+        PT(P_CONT, c, 0, 0); FAILIF(wait_one(c, &st) != c, "wait");
+        if (WIFEXITED(st)) { FAILIF(WEXITSTATUS(st) || n < 4, "child %x after %d events", st, n); break; }
+        FAILIF(st >> 8 != (SIGTRAP | 7 << 8), "event %d status %x", n, st);
+        unsigned long data = 0; struct user_regs_struct r; unsigned char info[88]; memset(info, 0, sizeof(info));
+        FAILIF(PT(P_GETEVENTMSG, c, 0, &data) || PT(P_GETREGS, c, 0, &r), "GETEVENTMSG/GETREGS errno %d", errno);
+        long size = PT(P_GET_SYSCALL_INFO, c, sizeof(info), info);
+        FAILIF(size != 84 || info[0] != 3 || *(uint32_t*)(info + 80) != data, "GET_SYSCALL_INFO size %ld op %d data %u", size, info[0], *(uint32_t*)(info + 80));
+        FAILIF(data != (r.orig_rax == SYS_getppid ? 77UL : 78UL), "event %d call %llu data %lu", n, (unsigned long long)r.orig_rax, data);
+        if (n == 1) { r.orig_rax = SYS_getpid; PT(P_SETREGS, c, 0, &r); }
+        if (n == 2) { r.orig_rax = (unsigned long)-1; r.rax = 4321; PT(P_SETREGS, c, 0, &r); }
+        if (n == 3) { r.orig_rax = SYS_getgid; PT(P_SETREGS, c, 0, &r); }
+    }
+    return 0;
+}
+static void* thread_exec(void* arg) { *(volatile pid_t*)arg = (pid_t)syscall(SYS_gettid); execl(self, "ptrace64", "7", (char*)NULL); _exit(98); }
+static int case_exec_traced(void) {
+    pid_t c = fork();
+    if (!c) { PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP); execl(self, "ptrace64", "i", (char*)NULL); _exit(99); }
+    int st; FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGSTOP, "first stop");
+    PT(P_SETOPTIONS, c, 0, O_EXEC); PT(P_CONT, c, 0, 0);
+    FAILIF(wait_one(c, &st) != c || st >> 8 != (SIGTRAP | E_EXEC << 8), "exec event %x", st);
+    PT(P_CONT, c, 0, 0);
+    FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGCHLD, "a default-ignored signal after the exec did not stop it (%x)", st);
+    PT(P_CONT, c, 0, 0); FAILIF(wait_one(c, &st) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 9, "status %x", st);
+    volatile pid_t* former = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); FAILIF(former == MAP_FAILED, "mmap");
+    c = fork();
+    if (!c) { PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP); pthread_t t; pthread_create(&t, NULL, thread_exec, (void*)former); pthread_join(t, NULL); _exit(97); }
+    FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGSTOP, "first stop of the threaded child");
+    PT(P_SETOPTIONS, c, 0, O_EXEC | O_CLONE); PT(P_CONT, c, 0, 0);
+    unsigned long msg = 0; int seen = 0;
+    for (int n = 0; n < 50; n++) {
+        pid_t who = wait_one(-1, &st); if (who < 0) break;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) { if (who == c) break; continue; }
+        if (event(st) == E_EXEC) { seen = who; PT(P_GETEVENTMSG, who, 0, &msg); }
+        PT(P_CONT, who, 0, 0);
+    }
+    FAILIF(seen != c || msg != (unsigned long)*former || !msg, "exec of a thread: event of %d (want %d), former id %lu (want %d)", seen, (int)c, msg, (int)*former);
+    FAILIF(!WIFEXITED(st) || WEXITSTATUS(st) != 7, "status after the threaded exec %x", st);
+    munmap((void*)former, 4096); return 0;
+}
+static double seconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+static int case_vfork(void) {
+    pid_t c = fork();
+    if (!c) {
+        PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP);
+        pid_t v = vfork(); if (!v) _exit(6);
+        int vs; _exit(waitpid(v, &vs, 0) == v && WIFEXITED(vs) && WEXITSTATUS(vs) == 6 ? 0 : 9);
+    }
+    int st; FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGSTOP, "first stop");
+    PT(P_SETOPTIONS, c, 0, 0x04 | 0x20); PT(P_CONT, c, 0, 0);   /* TRACEVFORK, TRACEVFORKDONE */
+    unsigned long v = 0, done = 0; pid_t child = 0;
+    for (int n = 0; n < 2; n++) {   /* the event and the child's first stop, in any order */
+        pid_t who = wait_one(-1, &st);
+        if (who == c) { FAILIF(event(st) != 2 || PT(P_GETEVENTMSG, c, 0, &v), "vfork event %x", st); }
+        else { FAILIF(stopsig(st) != SIGSTOP, "child's first stop %x", st); child = who; }
+    }
+    FAILIF(!v || (pid_t)v != child, "event of %lu, stop of %d", v, (int)child);
+    PT(P_CONT, child, 0, 0); FAILIF(wait_one(child, &st) != child || !WIFEXITED(st) || WEXITSTATUS(st) != 6, "vfork child %x", st);
+    usleep(100000); PT(P_CONT, c, 0, 0);
+    double begin = seconds(); pid_t r;
+    while ((r = waitpid(c, &st, __WALL | WNOHANG)) == 0 && seconds() - begin < 10) usleep(1000);
+    FAILIF(r != c || event(st) != 5, "no VFORK_DONE: the parent waits for a child that is gone (%d %x)", (int)r, st);
+    PT(P_GETEVENTMSG, c, 0, &done); FAILIF(done != v, "VFORK_DONE of %lu, want %lu", done, v);
+    PT(P_CONT, c, 0, 0); FAILIF(wait_one(c, &st) != c, "wait");
+    if (stopsig(st) == SIGCHLD) { PT(P_CONT, c, 0, SIGCHLD); FAILIF(wait_one(c, &st) != c, "wait"); }
+    FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "status %x", st);
+    return 0;
+}
+static int entry_of_mkdir(pid_t c, const char* path, int how) {   /* run c up to its mkdir (how 0: SYSCALL stops, 1: seccomp event) */
+    int st; struct user_regs_struct r;
+    if (how) { if (PT(P_SETOPTIONS, c, 0, 0x80 | O_EXITKILL) || PT(P_CONT, c, 0, 0) || wait_one(c, &st) != c || event(st) != 7) return -1; return 0; }
+    PT(P_SETOPTIONS, c, 0, O_SYSGOOD | O_EXITKILL);
+    for (int n = 0; n < 200; n++) {
+        if (PT(P_SYSCALL, c, 0, 0) || wait_one(c, &st) != c || !WIFSTOPPED(st)) return -1;
+        if (stopsig(st) == (SIGTRAP | 0x80) && !PT(P_GETREGS, c, 0, &r) && r.orig_rax == SYS_mkdir && r.rax == (unsigned long)-ENOSYS) return 0;
+    }
+    (void)path; return -1;
+}
+static int case_kill_entry(void) {
+    static const char* path = "/tmp/ptkilled"; struct stat sb; rmdir(path);
+    for (int how = 0; how < 4; how++) {   /* 0, 1: SIGKILL at the entry / seccomp stop; 2, 3: the tracer dies there (EXITKILL) */
+        int fd[2]; FAILIF(pipe(fd), "pipe");
+        pid_t c = fork();
+        if (!c) {   /* the target of 2 and 3 waits for its tracer, a sibling */
+            prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+            if (how < 2) { PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP); } else { char x; close(fd[1]); while (read(fd[0], &x, 1) < 0) { } }
+            if (how & 1) install_trace_filter(SYS_mkdir, SYS_getuid);
+            syscall(SYS_mkdir, path, 0755); _exit(0);
+        }
+        int st;
+        if (how < 2) {
+            FAILIF(wait_one(c, &st) != c || stopsig(st) != SIGSTOP || entry_of_mkdir(c, path, how & 1), "%d: not at the call", how);
+            kill(c, SIGKILL);
+        } else {
+            pid_t t = fork();
+            if (!t) {
+                if (PT(P_SEIZE, c, 0, 0) || PT(P_INTERRUPT, c, 0, 0)) _exit(1);
+                close(fd[0]); if (write(fd[1], "x", 1) != 1) _exit(2);
+                if (wait_one(c, &st) != c || event(st) != E_STOP) _exit(3);
+                _exit(entry_of_mkdir(c, path, how & 1) ? 4 : 0);
+            }
+            waitpid(t, &st, 0); FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "%d: tracer %x", how, st);
+        }
+        close(fd[0]); close(fd[1]);
+        FAILIF(wait_one(c, &st) != c || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL, "%d: status %x", how, st);
+        FAILIF(!stat(path, &sb), "%d: the killed thread made its system call", how);
+    }
+    return 0;
+}
+static void* thread_tracer(void* arg) {
+    pid_t c = fork();
+    if (!c) { if (PT(P_TRACEME, 0, 0, 0)) _exit(1); raise(SIGSTOP); _exit(3); }
+    int st = 0; long rip = 0; intptr_t bad = 0;
+    if (wait_one(c, &st) != c || stopsig(st) != SIGSTOP) bad = 1;
+    else if (PT(P_PEEKUSER, c, offsetof(struct user_regs_struct, rip), &rip) || !rip) bad = 2;
+    else if (PT(P_CONT, c, 0, 0) || wait_one(c, &st) != c || !WIFEXITED(st) || WEXITSTATUS(st) != 3) bad = 3;
+    if (bad) { kill(c, SIGKILL); waitpid(c, NULL, __WALL); }
+    (void)arg; return (void*)bad;
+}
+static int case_thread_parent(void) {
+    pthread_t t; void* bad = NULL; pthread_create(&t, NULL, thread_tracer, NULL); pthread_join(t, &bad);
+    FAILIF(bad, "step %ld (2: the leader became the tracer, not the thread that forked)", (long)(intptr_t)bad);
+    return 0;
+}
+static char task_state(pid_t pid) {
+    char path[64], text[512]; snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+    int fd = open(path, O_RDONLY); ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1; if (fd >= 0) close(fd);
+    text[n > 0 ? n : 0] = 0; char* p = strrchr(text, ')'); return p && p[1] ? p[2] : '?';
+}
+struct shared { volatile uint64_t beats, handled; };
+static struct shared* shared_page(void) { void* p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : p; }
+static struct shared* beat;
+static void on_usr1(int sig) { (void)sig; beat->handled++; }
+static void beating(void) {   /* a process that shows it runs, in user mode and through short sleeps */
+    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_usr1; sa.sa_flags = SA_RESTART; sigaction(SIGUSR1, &sa, NULL);
+    for (;;) { for (int i = 0; i < 20000; i++) beat->beats++; struct timespec t = {0, 100000}; nanosleep(&t, NULL); }
+}
+static int runs_on(pid_t pid) {   /* it makes progress and is not stopped */
+    for (int i = 0; i < 100; i++) {
+        uint64_t before = beat->beats; usleep(20000); char state = task_state(pid);
+        if (beat->beats != before && state != 'T' && state != 't') return 1;
+    }
+    return 0;
+}
+static int case_storm(void) {
+    beat = shared_page(); FAILIF(!beat, "mmap");
+    pid_t c = fork(); if (!c) beating();
+    usleep(50000); double begin = seconds(), worst = 0; int cycles = 0;
+    for (; cycles < 1500 && seconds() - begin < 20; cycles++) {
+        int st; if (cycles % 3 == 0) kill(c, SIGUSR1);
+        double t0 = seconds();
+        FAILIF(PT(P_ATTACH, c, 0, 0), "attach %d errno %d", cycles, errno);
+        for (;;) {   /* poll: a lost stop must not hang the case */
+            pid_t r = waitpid(c, &st, __WALL | WNOHANG);
+            if (r == c && WIFSTOPPED(st)) { if (stopsig(st) == SIGSTOP) break; PT(P_CONT, c, 0, stopsig(st)); continue; }
+            FAILIF(r == c || seconds() - t0 > 5, "cycle %d: %s (status %x, state %c)", cycles, r == c ? "the target ended" : "no stop within 5 s", st, task_state(c));
+            sched_yield();
+        }
+        for (unsigned n = 0; n < 4; n++) { long v; FAILIF(PT(P_PEEKUSER, c, DR(n), &v), "PEEKUSER dr%u errno %d", n, errno); }
+        FAILIF(PT(P_DETACH, c, 1, 0), "detach %d errno %d", cycles, errno);
+        double took = seconds() - t0; if (took > worst) worst = took;
+    }
+    int alive = runs_on(c); char state = task_state(c);
+    uint64_t handled = beat->handled; kill(c, SIGKILL); waitpid(c, NULL, 0);
+    FAILIF(!alive, "the target does not run after the storm (state %c)", state);
+    printf("[64] PTRACE   %d attach cycles, slowest %.1f ms, %llu signals handled\n", cycles, worst * 1000, (unsigned long long)handled);
+    return 0;
+}
+static int case_early_end(void) {
+    beat = shared_page(); FAILIF(!beat, "mmap");
+    pid_t c = fork(); if (!c) beating();
+    usleep(50000);
+    for (int i = 0; i < 60; i++) {
+        if (i & 1) {   /* a tracer that is gone before the target took its SIGSTOP */
+            pid_t t = fork(); if (!t) _exit(PT(P_ATTACH, c, 0, 0) ? 1 : 0);
+            int st; waitpid(t, &st, 0); FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "short tracer %x", st);
+        } else {
+            FAILIF(PT(P_ATTACH, c, 0, 0), "attach errno %d", errno);
+            FAILIF(PT(P_DETACH, c, 0, 0), "detach before the stop: errno %d", errno);
+        }
+        FAILIF(!runs_on(c), "round %d: the target stands still (state %c)", i, task_state(c));
+    }
+    kill(c, SIGKILL); waitpid(c, NULL, 0); return 0;
+}
+/* races: the tracer's buffers lie in a private file mapping that is dropped before every call (its pages are read again),
+ * and another thread kills and collects the tracee meanwhile. Nothing to see but a kernel that stays alive. */
+static volatile pid_t race_target; static volatile int race_stop;
+static void* race_killer(void* arg) {
+    unsigned n = 0;
+    while (!race_stop) {
+        pid_t c = race_target; if (!c) { sched_yield(); continue; }
+        for (volatile unsigned i = 0; i < (n * 977) % 60000; i++) { }
+        n++; kill(c, SIGKILL); int st; while (waitpid(c, &st, __WALL) == c && !WIFEXITED(st) && !WIFSIGNALED(st)) { }
+        race_target = 0;
+    }
+    (void)arg; return NULL;
+}
+static int case_races(void) {
+    int fd = open(self, O_RDONLY); FAILIF(fd < 0, "open"); size_t span = 32 * 4096;
+    unsigned char* file = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0); FAILIF(file == MAP_FAILED, "file mapping");
+    pthread_t k; pthread_create(&k, NULL, race_killer, NULL);
+    static const long requests[] = {P_SETREGS, P_GETREGS, P_SETFPREGS, P_GETFPREGS, 0x4205, P_GETREGSET, 0x4203, P_GETSIGINFO, 0x420B, 0x420A, P_PEEKUSER, 0x4209};
+    double begin = seconds(); unsigned rounds = 0, calls = 0;
+    while (seconds() - begin < 4) {
+        pid_t c = fork(); if (!c) { PT(P_TRACEME, 0, 0, 0); raise(SIGSTOP); _exit(0); }
+        int st; if (wait_one(c, &st) != c) continue;
+        race_target = c;
+        for (unsigned i = 0; race_target == c && i < 1000; i++) {
+            long request = requests[i % (sizeof(requests) / sizeof(*requests))]; unsigned char* page = file + 4096 * (i % 32);
+            long address = 0, data = (long)(page + 64);
+            if (request == 0x4205 || request == P_GETREGSET) { struct iovec* io = (struct iovec*)(page + 32); address = i & 1 ? 1 : 2; io->iov_base = file + 4096 * ((i + 7) % 32); io->iov_len = 216; data = (long)io; madvise(file + 4096 * ((i + 7) % 32), 4096, MADV_DONTNEED); }
+            else { madvise(page, 4096, MADV_DONTNEED); if (request == 0x420A || request == 0x420B) address = 8; if (request == 0x4209) { static struct { uint64_t off; uint32_t flags; int32_t nr; } args = {0, 1, 4}; address = (long)&args; } }
+            PT(request, c, address, data); calls++;
+        }
+        while (race_target == c) sched_yield();
+        rounds++;
+    }
+    race_stop = 1; pthread_join(k, NULL); munmap(file, span); close(fd);
+    printf("[64] PTRACE   %u tracees killed under %u requests\n", rounds, calls);
+    return rounds < 5;
+}
+static int case_auxv(void) {
+    unsigned long v[64]; memset(v, 0, sizeof(v)); int fd = open("/proc/self/auxv", O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, v, sizeof(v)) : -1; if (fd >= 0) close(fd);
+    FAILIF(n < 64 || n % 16, "/proc/self/auxv: %zd bytes errno %d", n, errno);
+    unsigned long* p = (unsigned long*)environ; while (*p) p++;   /* the vector follows the environment (getauxval gives glibc's own idea of AT_HWCAP) */
+    p++;
+    int same = 0; for (ssize_t i = 0; i + 1 < n / 8 && v[i]; i += 2) { FAILIF(p[i] != v[i] || p[i + 1] != v[i + 1], "entry %zd: type %lu %lx, the program got %lu %lx", i / 2, v[i], v[i + 1], p[i], p[i + 1]); same++; }
+    FAILIF(same < 10 || v[n / 8 - 2] || getauxval(AT_PAGESZ) != 4096, "%d entries, last type %lu", same, v[n / 8 - 2]);
+    struct stat sb; FAILIF(stat("/proc/self/auxv", &sb) || (sb.st_mode & 07777) != 0400, "mode %o", sb.st_mode);
+    pid_t u = fork();
+    if (!u) { char path[64]; snprintf(path, sizeof(path), "/proc/%d/auxv", (int)getppid()); as_user(1000); fd = open(path, O_RDONLY); _exit(fd < 0 && errno == EACCES ? 0 : 1); }
+    int st; waitpid(u, &st, 0); FAILIF(!WIFEXITED(st) || WEXITSTATUS(st), "uid 1000 read the vector of a root process");
     return 0;
 }
 
@@ -552,7 +895,10 @@ static const struct test_case cases[] = {
     {"ignored", case_ignored}, {"exitkill", case_exitkill}, {"threads", case_threads}, {"regs", case_regs}, {"sigmask", case_sigmask},
     {"sec-root-target", case_sec_root_target}, {"sec-nondumpable", case_sec_nondumpable}, {"sec-privdrop", case_sec_privdrop},
     {"sec-yama", case_sec_yama}, {"sec-setuid-exec", case_sec_setuid_exec},
-    {"sigsuspend", case_sigsuspend}, {"attach-exec", case_attach_exec},
+    {"sigsuspend", case_sigsuspend}, {"attach-exec", case_attach_exec}, {"step-syscall", case_step_syscall},
+    {"seccomp-trace", case_seccomp_trace}, {"exec-traced", case_exec_traced}, {"vfork", case_vfork}, {"kill-entry", case_kill_entry},
+    {"thread-parent", case_thread_parent},
+    {"storm", case_storm}, {"early-end", case_early_end}, {"races", case_races}, {"auxv", case_auxv},
 };
 
 int main(int argc, char** argv) {
@@ -560,8 +906,9 @@ int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "0";
     if (!strcmp(mode, "7")) return 7;                                                 /* exec target */
     if (!strcmp(mode, "b")) return *(volatile unsigned char*)bp_target == 0xCC ? 5 : 0;   /* a fresh exec's text */
-    if (!strcmp(mode, "e")) return geteuid() == 0 ? 10 : 11;
-    if (!strcmp(mode, "s")) { prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); sleeper_loop(); }   /* attach target */                          /* set-user-ID probe */
+    if (!strcmp(mode, "e")) return geteuid() == 0 ? 10 : 11;                              /* set-user-ID probe */
+    if (!strcmp(mode, "i")) { kill(getpid(), SIGCHLD); return 9; }                       /* a default-ignored signal */
+    if (!strcmp(mode, "s")) { prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0); sleeper_loop(); }   /* attach target */
     const char* only = argc > 2 ? argv[2] : NULL;
     int passed = 0;
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {

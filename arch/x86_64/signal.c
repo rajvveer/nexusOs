@@ -58,6 +58,7 @@ static uint8_t fpu[FPU_AREA_BYTES + 64] __attribute__((aligned(64)));
 #define FP_XSTATE_MAGIC2 0x46505845U
 static uint64_t fp_frame_bytes(void) { return xsave_mask ? xsave_size + 4 : 512; }
 static uint32_t mxcsr_mask;
+uint32_t signals_mxcsr_mask(void) { return mxcsr_mask; }   /* ptrace.c: MXCSR bits this CPU knows (XRSTOR and FXRSTOR fault on others) */
 
 static bool default_ignore(unsigned number) { return number == 17 || number == 18 || number == 23 || number == 28; }
 static bool on_altstack(uint64_t rsp) {
@@ -322,6 +323,11 @@ bool signals_fatal_pending(void) {
         }
     return false;
 }
+bool signals_kill_pending(void) {   /* Linux __fatal_signal_pending for a traced thread, whose other signals its tracer sees first */
+    for (unsigned group = 0; group < 2; group++)
+        for (struct queued_signal* p = group ? active_signals->group->queue : pending; p; p = p->next) if (p->info.number == 9) return true;
+    return false;
+}
 bool signals_maybe_pending(struct signal_state* state) {
     return state && (__atomic_load_n(&state->queue, __ATOMIC_RELAXED) || __atomic_load_n(&state->group->queue, __ATOMIC_RELAXED));
 }
@@ -510,7 +516,6 @@ struct registers* signal_return(struct registers* r) {
     if (s->fpstate) {
         if (!accessible(s->fpstate, 512, false)) return bad_frame();
         memset(fpu, 0, sizeof(fpu)); if (copy_from_user(fpu, (void*)s->fpstate, 512)) return bad_frame();
-        if (*(uint32_t*)(fpu + 24) & ~mxcsr_mask) return bad_frame();
         bool extended = xsave_mask && *(uint32_t*)(fpu + 464) == FP_XSTATE_MAGIC1 &&
                         *(uint32_t*)(fpu + 480) == xsave_size && *(uint32_t*)(fpu + 468) == xsave_size + 4;
         if (extended) {
@@ -518,6 +523,7 @@ struct registers* signal_return(struct registers* r) {
             if (copy_from_user(fpu, (void*)s->fpstate, xsave_size + 4)) return bad_frame();
             if (*(uint32_t*)(fpu + xsave_size) != FP_XSTATE_MAGIC2) extended = false;
         }
+        if (*(uint32_t*)(fpu + 24) & ~mxcsr_mask) return bad_frame();   /* after the last copy: another thread may change the frame between the two */
         if (xsave_mask) {
             /* XRSTOR #GPs on bad headers: accept only standard-form state for enabled features. */
             if (!extended) { memset(fpu + 512, 0, sizeof(fpu) - 512); *(uint64_t*)(fpu + 512) = 3; }

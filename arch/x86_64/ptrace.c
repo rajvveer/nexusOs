@@ -192,10 +192,11 @@ static void pt_notify_tracer(struct task* t, unsigned signal) {
 }
 /* Stop the current thread for its tracer: code = the wait code (signal | event << 8, SIGTRAP | 0x80, ...). Returns the
  * signal the tracer resumed it with (0 none; -1 detached or killed meanwhile). The tracee's TF follows the resume. */
-static int ptrace_stop(struct registers* r, uint32_t code, uint8_t kind, const struct pt_siginfo* info, bool killable_only) {
+static bool pt_dying(void) { return task_exiting() || signals_kill_pending(); }
+static int ptrace_stop(struct registers* r, uint32_t code, uint8_t kind, const struct pt_siginfo* info, bool exit_event) {
     struct task* t = current;
     if (!t || !t->tracer || !t->pt) return -1;
-    if (killable_only ? signals_fatal_pending() : task_exiting()) return -1;
+    if (exit_event ? signals_kill_pending() : pt_dying()) return -1;   /* no stop on the way out: a SIGKILL has already woken what it found stopped */
     struct ptrace_state* pt = t->pt;
     pt->code = code; pt->kind = kind; pt->info_set = true;
     if (info) pt->info = *info;
@@ -208,7 +209,7 @@ static int ptrace_stop(struct registers* r, uint32_t code, uint8_t kind, const s
     t->traced_stop = true; t->traced_signal = (uint8_t)(code & 0x7F); t->traced_reported = false; t->traced_resume = -1; t->traced_regs = r;
     pt_notify_tracer(t, code & 0x7F);
     task_wake_channel(pt);   /* an ATTACH waiting for this trap (JOBCTL_TRAPPING) */
-    while (t->traced_resume < 0 && t->tracer && !(killable_only ? signals_fatal_pending() : task_exiting())) {
+    while (t->traced_resume < 0 && t->tracer && !(exit_event ? signals_kill_pending() : pt_dying())) {
         sched_lock(); t->channel = &t->traced_resume; t->state = WAITING; rq_remove(t); wait_link(t); sched_unlock();
         task_yield();
         sched_lock(); wait_unlink(t); t->channel = NULL; sched_unlock();
@@ -229,7 +230,7 @@ int task_ptrace_signal_stop(struct registers* r, void* info_raw) {
     if (!t || !t->tracer || number == 9) return number;
     if (!t->pt) return number;
     int resume = ptrace_stop(r, (uint32_t)number, PTS_SIGNAL, info, false);
-    if (resume < 0) return number == 19 ? 0 : number;   /* detached/killed: as untraced */
+    if (resume < 0) return number == 19 || signals_kill_pending() ? 0 : number;   /* detached: as untraced; killed: by the SIGKILL */
     if (resume == number && t->tracer && t->pt && t->pt->info.signo == number) *info = t->pt->info;   /* SETSIGINFO */
     return resume;
 }
@@ -298,7 +299,7 @@ bool task_ptrace_syscall_enter(struct registers* r) {
     pt = t->pt;
     if (resume > 0 && t->signals) signals_enqueue(t->signals, (uint64_t)resume, 0, 0, 0, 0, false);   /* Linux: a signal at a syscall stop is sent */
     if (!pt) { r->rax = (uint64_t)nr; return false; }
-    if (pt->orig_rax < 0) return true;   /* (after a detach at the entry stop too: the call runs as that tracer left it, Linux) */
+    if (pt->orig_rax < 0 || pt_dying()) return true;   /* a killed thread does not make the call. (After a detach at the entry stop it runs as that tracer left it, Linux) */
     r->rax = (uint64_t)pt->orig_rax; return false;
 }
 void task_ptrace_syscall_exit(struct registers* r, uint64_t call) {
@@ -325,7 +326,7 @@ int task_ptrace_seccomp(struct registers* r, uint32_t data) {
     if (!pt || !t->tracer || !(pt->options & PT_O_TRACESECCOMP)) return 0;
     pt->orig_rax = (int64_t)r->rax; pt->seccomp_data = data; pt->message = data; r->rax = (uint64_t)-38;
     ptrace_stop(r, 5 | PT_EVENT_SECCOMP << 8, PTS_SECCOMP, NULL, false);
-    pt = t->pt; if (!pt || pt->orig_rax < 0) return 2;   /* (a tracer that detached or died here leaves the call to the filters, Linux) */
+    pt = t->pt; if (!pt || pt->orig_rax < 0 || pt_dying()) return 2;   /* skipped by the tracer, or killed (EXITKILL). (A tracer that detached or died here leaves the call to the filters, Linux) */
     r->rax = (uint64_t)pt->orig_rax; return 1;
 }
 
@@ -371,16 +372,16 @@ static void ptrace_clone_event(struct registers* r, unsigned event, uint32_t chi
     ptrace_event(r, event, number);
     r->rax = saved; if (t->pt) t->pt->orig_rax = -1;
 }
-static void ptrace_vfork_done(struct registers* r, uint32_t child_tid) {
+static void ptrace_vfork_done(struct registers* r, uint32_t child_tid, uint32_t number) {   /* number: the child as its parent sees it */
     struct task* t = current;
     if (!t->pt || !t->tracer || !(t->pt->options & PT_O_TRACEVFORKDONE)) return;
     struct task* child = find(child_tid);
-    ptrace_event(r, PT_EVENT_VFORK_DONE, child ? pid_number(child->identity, t->tracer->identity->space) : 0);
+    ptrace_event(r, PT_EVENT_VFORK_DONE, child ? pid_number(child->identity, t->tracer->identity->space) : number);
 }
 /* trap64, before terminate(): PTRACE_EVENT_EXIT with the exit status (a SIGKILL skips it, as Linux). */
 void task_ptrace_exit_event(struct registers* r) {
     struct task* t = current;
-    if (!t || !t->pt || !t->tracer || !(t->pt->options & PT_O_TRACEEXIT) || signals_fatal_pending() || user_termination_signal == 9) return;
+    if (!t || !t->pt || !t->tracer || !(t->pt->options & PT_O_TRACEEXIT) || signals_kill_pending() || user_termination_signal == 9) return;
     uint64_t status = t->process->exiting ? (uint64_t)t->process->status : user_termination_signal ? user_termination_signal : (uint64_t)(user_result & 255) << 8;
     if (status == 9) return;
     ptrace_event(r, PT_EVENT_EXIT, status);
@@ -466,9 +467,9 @@ static uint64_t pt_peek_user(struct task* t, uint64_t offset) {
     return 0;
 }
 /* FPU state: saved in task->fpu (XSAVE standard format, or FXSAVE) whenever the tracee is switched out. */
-static uint32_t pt_mxcsr_mask(const uint8_t* fx) { uint32_t m = *(const uint32_t*)(fx + 28); return m ? m : 0xFFBF; }
+uint32_t signals_mxcsr_mask(void);   /* signal.c */
+static bool pt_fpu_bad(const uint8_t* fx) { return (*(const uint32_t*)(fx + 24) & ~signals_mxcsr_mask()) != 0; }   /* the restore would fault in the scheduler: EINVAL (Linux) */
 static void pt_fpu_fixup(struct task* t) {
-    uint32_t* mxcsr = (uint32_t*)(t->fpu + 24); *mxcsr &= pt_mxcsr_mask(t->fpu);
     memset(t->fpu + 464, 0, 48);   /* software-reserved bytes */
     if (xsave_mask) *(uint64_t*)(t->fpu + 512) |= 3;   /* XSTATE_BV: x87 and SSE come from the legacy area */
 }
@@ -494,15 +495,18 @@ static int pt_regset(int64_t pid, unsigned type, uint64_t iov, bool set) {
             pt_get_regs(t, &u); memcpy(&u, &in, n);
             int e = pt_set_regs(t, &u); if (e) return e;
         } else {
+            if (n != size) return type == 2 ? -22 : -14;   /* whole areas only (Linux) */
             uint8_t* area = (void*)page_alloc(); if (!area) return -12;
-            if (n && pt_in(area, base, n)) { page_free((uint64_t)area); return -14; }
-            if (!(t = pt_tracee(pid))) { page_free((uint64_t)area); return -3; }
-            memcpy(area + n, t->fpu + n, size - n);
+            if (pt_in(area, base, n)) { page_free((uint64_t)area); return -14; }
+            if (pt_fpu_bad(area)) { page_free((uint64_t)area); return -22; }
             if (type == 0x202) {   /* the XSAVE header must describe the standard format of this CPU's features */
                 uint64_t bv = *(uint64_t*)(area + 512), comp = *(uint64_t*)(area + 520);
                 bool reserved = false; for (unsigned i = 528; i < 576; i++) if (area[i]) reserved = true;
                 if ((bv & ~xsave_mask) || comp || reserved) { page_free((uint64_t)area); return -22; }
+                if (!(bv & 1)) { memset(area, 0, 24); area[0] = 0x7F; area[1] = 3; memset(area + 32, 0, 128); }   /* a clear bit: that part in its initial state */
+                if (!(bv & 2)) memset(area + 160, 0, 256);
             }
+            if (!(t = pt_tracee(pid))) { page_free((uint64_t)area); return -3; }
             memcpy(t->fpu, area, size); page_free((uint64_t)area); pt_fpu_fixup(t);
         }
     } else {
@@ -545,11 +549,20 @@ static void pt_wait_trapped(uint32_t tid) {
         if (task_wait_until(t->pt, native_clock_ns() + 10000000ULL) == -4) task_yield();   /* a pending signal of ours must not spin it */
 }
 
+/* TRACEME's tracer: the thread that forked this process while it lives (Linux real_parent; Go's debugger forks from a
+ * locked thread and traces from it), else the leader, else another thread of that process. */
+static struct task* pt_parent_thread(struct process* p) {
+    struct process* up = find_process(p->parent); if (!up) return NULL;
+    struct task* t = p->forker ? find(p->forker) : NULL; if (t && t->process == up && t->state != ZOMBIE) return t;
+    if ((t = find(p->parent)) && t->state != ZOMBIE) return t;
+    for (t = tasks; t; t = t->next) if (t->process == up && t->state != ZOMBIE && !t->io_worker) return t;
+    return NULL;
+}
 int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t data) {
     if (!current) return -3;
     if (request == PT_TRACEME) {   /* the parent traces this thread */
-        struct task* parent = find(current->process->parent);
-        if (!parent || parent->state == ZOMBIE || current->tracer) return -1;
+        struct task* parent = pt_parent_thread(current->process);
+        if (!parent || current->tracer) return -1;
         if (!credentials_traceme_allowed(parent->credentials, current->credentials)) return -1;
         if (!pt_get(current)) return -12;
         int error = ptrace_link(current, parent); if (error) return error;
@@ -628,6 +641,7 @@ int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t da
     }
     case 15: {   /* SETFPREGS */
         uint8_t fx[512]; if (pt_in(fx, data, 512)) return -14;
+        if (pt_fpu_bad(fx)) return -22;
         if (!(t = pt_tracee(pid))) return -3;
         memcpy(t->fpu, fx, 512); pt_fpu_fixup(t); return 0;
     }
