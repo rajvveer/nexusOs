@@ -44,7 +44,7 @@ def menubar_height(p):
 def red_at(win, k, label):
     """The window's red close button where scale k puts it (physical pixels)."""
     win.update(0)
-    return win.vm.frame(label, lambda p: p.getpixel((int((win.x + 15) * k), int((win.y + 14) * k))) == RED)
+    return win.vm.frame(label, lambda p: p.getpixel((int((win.x + desk_vm.CLOSE[0]) * k), int((win.y + desk_vm.CLOSE[1]) * k))) == RED)
 
 
 def controls(vm, after, name='Virtual-1'):
@@ -63,7 +63,7 @@ class Window:
 
 def set_scale(vm, win, index, percent, keep=True):
     """Click segment `index` of the Scale control, keep the change; returns the new logical size."""
-    win.update(0); vm.goto(win.x + 860, win.y + 10); vm.click(); time.sleep(.5)   # raise Settings (its title bar's right end)
+    win.update(0); vm.goto(win.x + 14, win.y + desk_vm.GRAB); vm.click(); time.sleep(.5)   # raise Settings (its corner, left of Notes)
     mark = len(vm.text()); c = controls(vm, 0); assert c and c['scale'][2] > 0, c
     x, y, w, h = c['scale']; vm.goto(win.x + x + w * index // 6 + w // 12, win.y + y + h // 2); vm.click()
     m = vm.wait(LAYOUT.replace(r'scale=(\d+)', 'scale=%d' % percent), mark, seconds=30)

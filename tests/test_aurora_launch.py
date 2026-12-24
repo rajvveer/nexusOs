@@ -55,17 +55,21 @@ class Throttling:
             self.calls.append(('open',access,inherit,pid));return self.handle
         self.OpenProcess=open_process
     def SetProcessInformation(self,handle,kind,state,size):
-        value=tuple(getattr(state._obj,field) for field in ('Version','ControlMask','StateMask'))
+        value=tuple(getattr(state._obj,field) for field in ('Version','ControlMask','StateMask')) if kind==4 else state._obj.value
         self.calls.append(('set',handle.value,kind,value,size));return self.result
+    def SetPriorityClass(self,handle,value):
+        self.calls.append(('class',handle.value,value));return 1
+    def NtSetInformationProcess(self,handle,kind,value,size):
+        self.calls.append(('nt',handle.value,kind,value._obj.value,size));return 0
     def CloseHandle(self,handle):
         self.calls.append(('close',handle.value));return 1
 for handle,result,expected in [(77,1,True),(77,0,False),(0,1,False)]:
     kernel32=Throttling(handle,result)
     with patch.object(launcher.sys,'platform','win32'),patch('ctypes.WinDLL',return_value=kernel32,create=True) as load:
         assert launcher.unthrottle(4321) is expected
-        load.assert_called_once_with('kernel32',use_last_error=True)
+        assert [c.args for c in load.call_args_list]==[('kernel32',)]+([('ntdll',)] if handle else [])
     assert kernel32.calls[0]==('open',0x200,False,4321)
-    if handle:assert kernel32.calls[1:]==[('set',77,4,(1,5,0),12),('close',77)],'VM keeps 1 ms timers and full-speed cores'
+    if handle:assert kernel32.calls[1:]==[('set',77,4,(1,5,0),12),('class',77,0x20),('set',77,0,5,4),('nt',77,33,2,4),('close',77)],'VM keeps 1 ms timers, full-speed cores and normal CPU, memory and disk priority'
     else:assert len(kernel32.calls)==1
 with patch.object(launcher.sys,'platform','win32'),patch('ctypes.WinDLL',side_effect=OSError('absent'),create=True):
     assert launcher.unthrottle(4321) is False

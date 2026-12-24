@@ -217,7 +217,7 @@ def motion_part():
     finally:
         if before is None: os.environ.pop('NEXUS_REFRESH', None)
         else: os.environ['NEXUS_REFRESH'] = before
-    check(P, 'NEXUS_REFRESH decides the rate, nonsense is no rate; else Windows says it (%d Hz here)' % options[None][0], options['144'][0] == 144 and options['144'][1].endswith(' nexus.refresh=144')
+    check(P, 'NEXUS_REFRESH decides the rate, nonsense is no rate; else Windows says it (%d Hz here)' % options[None][0], options['144'][0] == 144 and ' nexus.refresh=144' in options['144'][1]
           and options['9999'][0] == 0 and 'nexus.refresh' not in options['9999'][1] and (options[None][0] == 0 or 24 <= options[None][0] <= 500) and all(o[1].startswith(li.KERNEL_OPTION + ' nexus.cursor=host') for o in options.values()), options)
     if args.no_qemu: return
     channel = li.MotionChannel(); more = channel.arguments(); name = li.pipe_name(); log = Log(work / 'serial.log')

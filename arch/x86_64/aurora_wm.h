@@ -5,7 +5,7 @@
  * Shortcuts (Super = the Windows/Command key): Super alone opens Launchpad; Super+Left/Right tile the window to the
  * left/right half of its display; Super+Up maximizes, Super+Down restores (or minimizes a normal window);
  * Super+Shift+Left/Right moves it to the neighbouring display; Super+D shows the desktop (and back); Super+L locks;
- * Super+W (or F3) opens the overview; Super+1..4 switch workspace, Super+Shift+1..4 move the window there;
+ * Super+W opens the overview; Super+1..4 switch workspace, Super+Shift+1..4 move the window there;
  * Ctrl+Super+Left/Right switch to the previous/next workspace; Alt+Tab / Alt+Shift+Tab switch windows. */
 #ifndef AURORA_WM_H
 #define AURORA_WM_H
@@ -42,6 +42,7 @@ void aurora_host_redraw(void);                                         /* the ov
 bool aurora_host_thumbnail(struct aurora_window* w, uint32_t* pixels, int width, int height);
 void aurora_host_screen_rect(int screen, int* x, int* y, int* w, int* h);   /* -1: the primary display */
 int aurora_host_screen_count(void);
+int aurora_host_screen_scale(int screen);                               /* in 1/120: 120 = 100 % */
 
 /* ---- aurora_wm.c ---- */
 bool aurora_wm_key(unsigned key, int value, unsigned modifiers);       /* evdev key; true: consumed by the window manager */

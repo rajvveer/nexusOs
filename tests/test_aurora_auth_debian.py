@@ -158,7 +158,8 @@ try:
     # Settings > Users (Spotlight starts System Settings: its log lines reach the serial console), PW1 -> PW2
     time.sleep(2); mark = len(vm.text()); spotlight(vm, 'system settings')
     win = vm.wait(r'AURORA WINDOW app=nexus.settings title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, 120); sx, sy = int(win.group(1)), int(win.group(2))
-    time.sleep(2); mark = len(vm.text()); vm.click(sx + 100, sy + 29 + 63)   # sidebar row 2: Users (title bar 29 px)
+    side = vm.wait(r'\[64\] SETTINGS SIDEBAR[^\n]* users=(\d+),(\d+)', mark, 60)
+    time.sleep(2); mark = len(vm.text()); vm.click(sx + int(side.group(1)), sy + int(side.group(2)))
     page = vm.wait(r'\[64\] SETTINGS USERS count=(\d+) writable=(\d) helper=(\d)', mark, 60)
     check('Settings > Users: accounts writable through the helper', page.group(2) == '1' and page.group(3) == '1', page.group(0))
     c = vm.wait(r'\[64\] SETTINGS USERS CONTROLS password=(\d+),(\d+)', mark, 30); time.sleep(1)

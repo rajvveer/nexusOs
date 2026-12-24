@@ -1,7 +1,10 @@
 /* Exercise the exact /proc layouts emitted by procext.c and reclaim.c. */
 #undef NDEBUG
 #include <assert.h>
-#define AURORA_MONITOR_MODEL_ONLY
+#include <fcntl.h>
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0      /* the build machine */
+#endif
 #include "../arch/x86_64/aurora_monitor.h"
 int main(void){
     struct mon_cpu cpu;

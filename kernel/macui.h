@@ -92,7 +92,9 @@ enum {
     ICON_TRASH, ICON_CLOCK, ICON_TASKS, ICON_HELP, ICON_INFO, ICON_REMINDERS,
     ICON_CONTACTS, ICON_HEX, ICON_LOG, ICON_CLIP, ICON_FOLDER, ICON_PAINT,
     ICON_APPEARANCE, ICON_GENERIC, ICON_CHROME,
-    ICON_VSCODE, ICON_FIREFOX, ICON_WRITER, ICON_SHEET, ICON_PHOTOS, ICON_NEXUS_HOME
+    ICON_VSCODE, ICON_FIREFOX, ICON_WRITER, ICON_SHEET, ICON_PHOTOS, ICON_NEXUS_HOME,
+    /* the x86_64 desktop only (NEXUS_AURORA) */
+    ICON_SOFTWARE, ICON_MINES, ICON_NETWORK, ICON_X11, ICON_LOCK, ICON_PACKAGE, ICON_WINDOWS, ICON_BELL, ICON_WINE
 };
 void ui_icon(int icon, int x, int y, int size);
 
@@ -116,6 +118,7 @@ void ui_wallpaper_release(void);
 void ui_image(int x, int y, int w, int h, const uint32_t* pixels, int pw, int ph, int stride, bool has_alpha);
 /* Larger text (accessibility): every UI font at percent (100..200) of its size. */
 void ui_set_text_scale(int percent);
+int ui_text_scale(void);
 #endif
 
 /* Misc artwork */

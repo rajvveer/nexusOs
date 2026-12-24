@@ -29,10 +29,9 @@ def build():
         OUT/'chrome-root/usr/lib/x86_64-linux-gnu/liblzma.so.5.8.1','-o',OUT/'nexus-install.elf')
 
 def build_ui():
-    desktop=module('installer_desktop',HERE/'desktop.py');desktop.prepare()
-    compiler=module('installer_ui_compiler',HERE/'build.py');sdk=OUT/'desktop-sdk'
-    compiler.run(compiler.compiler(),'cc','-target','x86_64-linux-gnu.2.41','-O2','-fPIE','-pie','-DNEXUS_HOSTED=1',
-        '-Wall','-Wextra','-Werror','-I',sdk/'usr/include','-I',sdk,HERE/'installer_ui.c',sdk/'xdg-shell-protocol.c',ROOT/'kernel/crypto.c',
-        OUT/'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1','-o',OUT/'nexus-installer-ui.elf')
+    # /bin/xdg-open; the package window itself is aurora-app package (aurora_package.c)
+    compiler=module('installer_ui_compiler',HERE/'build.py')
+    compiler.run(compiler.compiler(),'cc','-target','x86_64-linux-gnu.2.41','-O2','-fPIE','-pie','-Wall','-Wextra','-Werror',
+        HERE/'nexus_open.c','-o',OUT/'nexus-installer-ui.elf')
 
 if __name__=='__main__':build();build_ui()

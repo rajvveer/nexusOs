@@ -148,6 +148,7 @@ static void blit_glyph(const uifont_t* f, const uifont_glyph_t* g, int gx, int g
 static const int ROLE_PX[UF_COUNT] = { 14, 14, 12, 22, 96 }, ROLE_BOLD64[UF_COUNT] = { 0, 32, 0, 64, 288 };
 static int TP = 100;   /* larger text: percent of every role's size */
 void ui_set_text_scale(int percent) { TP = percent >= 100 && percent <= 200 ? percent : 100; }
+int ui_text_scale(void) { return TP; }
 static bool engine_text(const char* s, int n) { return (US != 120 || TP != 100 || aurora_text_needs_shaping(s, n)) && aurora_text_ready(); }
 static int64_t engine_run(int px, int baseline, const char* s, int n, int font, uint32_t color, bool draw) {
     int size64 = (int)((int64_t)ROLE_PX[font] * 64 * US / 120 * TP / 100), bold64 = ROLE_BOLD64[font] * US / 120 * TP / 100;
@@ -849,6 +850,79 @@ static void draw_glyph_text(int cx, int y, const char* t, int font, uint32_t c) 
 static bool (*icon_hook)(int icon, int x, int y, int size);
 void ui_set_icon_hook(bool (*hook)(int icon, int x, int y, int size)) { icon_hook = hook; }
 #endif
+#ifdef NEXUS_AURORA
+/* The icons only the x86_64 desktop has, and its own look for three older ones (Photos, Paint, no icon). */
+static bool aurora_icon(int icon, int x, int y, int s) {
+    static const uint32_t petal[8] = {0xFFB02E, 0xFF7A3D, 0xFF4F6D, 0xD45BE0, 0x7A6BF5, 0x2F9BFF, 0x2CC7A0, 0x9AD13A};
+    int c = s / 2;
+    switch (icon) {
+    case ICON_PHOTOS:      /* a flower of eight colours */
+        squircle(x, y, s, 0xFFFFFF, 0xECECF1);
+        for (int k = 0; k < 8; k++) ui_circle(x + c + icos(k * 128) * P(19) / 4096, y + c + isin(k * 128) * P(19) / 4096, P(15), petal[k], 190);
+        return true;
+    case ICON_PAINT:       /* a palette */
+        squircle(x, y, s, 0xFFF4DE, 0xF6DFB6);
+        ui_circle(x + c, y + c, P(32), 0xB9773C, 255); ui_circle(x + c, y + c - P(2), P(32), 0xD99A5B, 255);
+        ui_circle(x + P(61), y + P(64), P(9), 0xF9E8C8, 255);
+        ui_circle(x + P(33), y + P(50), P(7), 0xFF4F5E, 255); ui_circle(x + P(41), y + P(33), P(7), 0xFFC22E, 255);
+        ui_circle(x + P(60), y + P(33), P(7), 0x35B56A, 255); ui_circle(x + P(40), y + P(66), P(7), 0x2F8BFF, 255);
+        return true;
+    case ICON_SOFTWARE:    /* a shopping bag */
+        squircle(x, y, s, 0x4FA3FF, 0x2257E6);
+        ui_ring(x + c, y + P(37), P(15), P(5) + 1, 0xFFFFFF, 255);
+        ui_rrect(x + P(25), y + P(37), P(50), P(43), P(8), 0xFFFFFF, 255);
+        ui_ring(x + c, y + P(48), P(11), P(4) + 1, 0x2F6BEE, 255); ui_blend_rect(x + P(37), y + P(37), P(27), P(11), 0xFFFFFF, 255);
+        return true;
+    case ICON_MINES:       /* a mine on a field */
+        squircle(x, y, s, 0x5B6474, 0x2B303A);
+        for (int k = 0; k < 8; k++) ui_line(x + c, y + c, x + c + icos(k * 128) * P(33) / 4096, y + c + isin(k * 128) * P(33) / 4096, P(5) + 1, 0x101216, 255);
+        ui_circle(x + c, y + c, P(23), 0x101216, 255); ui_circle(x + P(42), y + P(42), P(6), 0xFFFFFF, 235); ui_circle(x + P(60), y + P(60), P(4) + 1, 0xFF453A, 255);
+        return true;
+    case ICON_NETWORK:     /* three computers and a hub */
+        squircle(x, y, s, 0x37C7D9, 0x1476B8);
+        ui_line(x + c, y + P(30), x + c, y + P(52), P(5) + 1, 0xFFFFFF, 235); ui_line(x + P(28), y + P(52), x + P(72), y + P(52), P(5) + 1, 0xFFFFFF, 235);
+        ui_line(x + P(28), y + P(52), x + P(28), y + P(68), P(5) + 1, 0xFFFFFF, 235); ui_line(x + P(72), y + P(52), x + P(72), y + P(68), P(5) + 1, 0xFFFFFF, 235);
+        ui_rrect(x + P(38), y + P(17), P(24), P(20), P(5), 0xFFFFFF, 255); ui_rrect(x + P(16), y + P(62), P(24), P(20), P(5), 0xFFFFFF, 255); ui_rrect(x + P(60), y + P(62), P(24), P(20), P(5), 0xFFFFFF, 255);
+        return true;
+    case ICON_X11:
+        squircle(x, y, s, 0x4A4A52, 0x1D1D22);
+        ui_line(x + P(68), y + P(26), x + P(31), y + P(75), P(5) + 1, 0xFFFFFF, 255); ui_line(x + P(31), y + P(26), x + P(69), y + P(75), P(12) + 1, 0xFFFFFF, 255);
+        return true;
+    case ICON_LOCK:        /* a padlock */
+        squircle(x, y, s, 0x5A8CFF, 0x3553D8);
+        ui_ring(x + c, y + P(40), P(17), P(6) + 1, 0xFFFFFF, 255); ui_rrect(x + P(27), y + P(43), P(46), P(36), P(8), 0xFFFFFF, 255);
+        ui_circle(x + c, y + P(58), P(6), 0x3E63E3, 255); ui_line(x + c, y + P(59), x + c, y + P(69), P(4) + 1, 0x3E63E3, 255);
+        return true;
+    case ICON_PACKAGE:     /* a cardboard box */
+        squircle(x, y, s, 0xF7B24A, 0xC97716);
+        ui_tri(x + c, y + P(20), x + P(80), y + P(35), x + c, y + P(50), 0xFFF3DC, 255); ui_tri(x + c, y + P(20), x + P(20), y + P(35), x + c, y + P(50), 0xFFF3DC, 255);
+        ui_tri(x + P(20), y + P(38), x + P(48), y + P(53), x + P(48), y + P(82), 0xFFE2B0, 255); ui_tri(x + P(20), y + P(38), x + P(20), y + P(67), x + P(48), y + P(82), 0xFFE2B0, 255);
+        ui_tri(x + P(80), y + P(38), x + P(52), y + P(53), x + P(52), y + P(82), 0xFFD089, 255); ui_tri(x + P(80), y + P(38), x + P(80), y + P(67), x + P(52), y + P(82), 0xFFD089, 255);
+        return true;
+    case ICON_WINDOWS:     /* four panes */
+        squircle(x, y, s, 0x3FB2F5, 0x0B6FD0);
+        for (int k = 0; k < 4; k++) ui_rrect(x + P(25) + (k & 1) * P(26), y + P(25) + (k >> 1) * P(26), P(24), P(24), P(3), 0xFFFFFF, 255);
+        return true;
+    case ICON_BELL:
+        squircle(x, y, s, 0xFF6B6B, 0xD92F4B);
+        ui_circle(x + c, y + P(41), P(19), 0xFFFFFF, 255); ui_rrect(x + P(31), y + P(41), P(38), P(25), P(3), 0xFFFFFF, 255); ui_rrect(x + P(23), y + P(60), P(54), P(8), P(4), 0xFFFFFF, 255);
+        ui_circle(x + c, y + P(75), P(7), 0xFFFFFF, 255);
+        return true;
+    case ICON_WINE:        /* a glass of wine */
+        squircle(x, y, s, 0xA8324E, 0x5E1429);
+        ui_rrect(x + P(32), y + P(17), P(36), P(42), P(17), 0xFFFFFF, 255); ui_blend_rect(x + P(32), y + P(17), P(36), P(16), 0xFFFFFF, 255);
+        ui_rrect(x + P(36), y + P(31), P(28), P(24), P(13), 0xD0405F, 255); ui_blend_rect(x + P(36), y + P(31), P(28), P(9), 0xD0405F, 255);
+        ui_line(x + c, y + P(58), x + c, y + P(78), P(5) + 1, 0xFFFFFF, 255); ui_rrect(x + P(34), y + P(77), P(32), P(6), P(3), 0xFFFFFF, 255);
+        return true;
+    default:               /* a program without an icon: an empty window */
+        if (icon >= ICON_FINDER && icon < ICON_SOFTWARE && icon != ICON_GENERIC) return false;
+        squircle(x, y, s, 0x8C95A8, 0x565E70);
+        ui_rrect(x + P(20), y + P(25), P(60), P(50), P(8), 0xFFFFFF, 245); ui_blend_rect(x + P(20), y + P(38), P(60), P(3) + 1, 0x7A8398, 255);
+        ui_circle(x + P(29), y + P(32), P(3), 0x7A8398, 255); ui_circle(x + P(38), y + P(32), P(3), 0x7A8398, 255);
+        return true;
+    }
+}
+#endif
 void ui_icon(int icon, int x, int y, int s) {
     if (s < 8 || !bb()) return;
 #ifdef NEXUS_AURORA
@@ -858,6 +932,9 @@ void ui_icon(int icon, int x, int y, int s) {
     if (icon >= 1000) { if (icon_hook && icon_hook(icon, x, y, s)) return; icon = ICON_GENERIC; }
 #endif
     int c = s / 2;
+#ifdef NEXUS_AURORA
+    if (aurora_icon(icon, x, y, s)) return;
+#endif
     switch (icon) {
     case ICON_FINDER:
         squircle_shaded(x, y, s, shade_finder);
@@ -1141,10 +1218,24 @@ static const ui_app_t APPS[] = {
 
 #ifdef NEXUS_AURORA
 /* ARGB/XRGB image (alpha used when has_alpha) drawn into the logical rectangle x,y,w,h: box-filtered when it shrinks,
- * bilinear when it grows, at the canvas's physical resolution. */
+ * nearest when it grows, at the canvas's physical resolution. */
 void ui_image(int x, int y, int w, int h, const uint32_t* pixels, int pw, int ph, int stride, bool has_alpha) {
     if (!pixels || pw <= 0 || ph <= 0 || w <= 0 || h <= 0 || !bb()) return;
     if (US != 120 && !UD) CONV_RECT(x, y, w, h);
+    if (pw == w && ph == h) {   /* already at that size: one pixel each */
+        int i0 = x < 0 ? -x : 0, i1 = x + w > SW ? SW - x : w;
+        for (int j = y < 0 ? -y : 0; j < h && y + j < SH; j++) {
+            const uint32_t* from = pixels + (size_t)j * stride; uint32_t* to = &BB[(y + j) * SW + x];
+            for (int i = i0; i < i1; i++) {
+                uint32_t p = from[i], a = has_alpha ? p >> 24 : 255;
+                if (a == 255) { to[i] = p & 0xFFFFFF; continue; }
+                if (!a) continue;
+                uint32_t d = to[i], rb = ((p & 0xFF00FF) * a + (d & 0xFF00FF) * (255 - a)) , g = ((p >> 8 & 255) * a + (d >> 8 & 255) * (255 - a)) / 255;
+                to[i] = (rb >> 8 & 0xFF00FF) | g << 8;
+            }
+        }
+        return;
+    }
     for (int j = 0; j < h; j++) {
         int yy = y + j; if (yy < 0 || yy >= SH) continue;
         int64_t sy0 = (int64_t)j * ph / h, sy1 = (int64_t)(j + 1) * ph / h; if (sy1 <= sy0) sy1 = sy0 + 1;

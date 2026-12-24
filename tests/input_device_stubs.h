@@ -40,11 +40,12 @@ void* rtc_device_source(void) { abort(); }
 void shm_device_stat(unsigned device, struct linux_stat* stat) { abort(); }
 int shm_directory(uint64_t position, struct directory_item* item) { abort(); }
 int shm_lookup(const char* name) { abort(); }
+const char* gpu_framebuffer_id(void) { abort(); }
 void sound_close(unsigned node, struct input_reader* reader) { abort(); }
 int64_t sound_io(unsigned node, uint64_t buffer, uint64_t count, bool write, uint64_t flags, struct input_reader* reader) { abort(); }
 int64_t sound_ioctl(unsigned node, uint64_t command, uint64_t argument, uint64_t flags, struct input_reader* reader) { abort(); }
 struct memory_file* sound_mapping(unsigned node, uint64_t offset, uint64_t length, const struct input_reader* reader) { abort(); }
-void sound_open(unsigned node, struct input_reader* reader) { abort(); }
+void sound_open(unsigned node, struct input_reader* reader, bool container) { abort(); }
 int sound_open_check(unsigned node, uint64_t flags) { abort(); }
 uint32_t sound_ready(unsigned node, const struct input_reader* reader) { abort(); }
 void* sound_source(unsigned node) { abort(); }

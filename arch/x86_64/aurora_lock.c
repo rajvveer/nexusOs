@@ -1,5 +1,6 @@
 /* Aurora lock screen and greeter (aurora_lock.h). */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <linux/input-event-codes.h>
 #include <signal.h>
 #include <stdio.h>
@@ -86,9 +87,12 @@ static void finish_unlock(unsigned uid) {
     else aurora_session_activate_uid(uid);
     unlock();
 }
+/* The first start of a new system installs its packages; the accounts are ready only near its end. */
+static bool first_start(void) { return !access("/var/lib/nexus/bootstrap/debs.list", F_OK) && access("/var/lib/nexus/bootstrap/done", F_OK) && errno == ENOENT; }
 static void refused(int code) {
     printf("[64] AURORA LOCK FAILED code=%d (%s)\n", code, aurora_auth_message(code)); fflush(stdout);
-    if (code == AURORA_AUTH_WRONG && ++failures >= 5) { blocked_until = now_ms() + 30000; failures = 0; say("Incorrect password. Too many attempts: wait 30 s."); }
+    if (code == AURORA_AUTH_WRONG && first_start()) say("NexusOS is still setting itself up. Please try again in a few minutes.");
+    else if (code == AURORA_AUTH_WRONG && ++failures >= 5) { blocked_until = now_ms() + 30000; failures = 0; say("Incorrect password. Too many attempts: wait 30 s."); }
     else if (code == AURORA_AUTH_THROTTLED) { blocked_until = now_ms() + 60000; say(aurora_auth_message(code)); }
     else if (code == AURORA_AUTH_UNAVAILABLE && checking_uid != getuid()) say("Other accounts can sign in once the disk has an ext4 (POSIX) root.");
     else if (code == AURORA_AUTH_DENIED) say("This account cannot sign in here.");

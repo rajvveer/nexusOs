@@ -37,7 +37,7 @@ bool aurora_notice_post(unsigned uid, const char* app, const char* text) {
     u->list[0].when = time(NULL); clean(u->list[0].app, sizeof(u->list[0].app), app); clean(u->list[0].text, sizeof(u->list[0].text), text);
     if (u->count < NOTICES) u->count++;
     if (u->unread < NOTICES) u->unread++;
-    printf("[64] AURORA NOTICE uid=%u dnd=%d app=%s text=%s\n", uid, u->dnd, u->list[0].app, u->list[0].text); fflush(stdout);
+    printf("[64] AURORA NOTICE uid=%u dnd=%d app=%s text=%s\n", uid, u->dnd, u->list[0].app, u->list[0].text); fflush(stdout); aurora_notices_changed();   /* the bell counts it */
     return !u->dnd;
 }
 bool aurora_notice_dnd(unsigned uid) { struct user_notices* u = of(uid, false); return u && u->dnd; }
@@ -72,7 +72,7 @@ static int bell_width(void) { int n = aurora_notice_unread(aurora_notices_sessio
 static void bell_draw(int x, int cy) {
     unsigned uid = aurora_notices_session_uid(); int n = aurora_notice_unread(uid); bool dnd = aurora_notice_dnd(uid);
     static int reported_x = -1; if (x != reported_x) { reported_x = x; printf("[64] AURORA BELL x=%d cy=%d\n", x, cy); fflush(stdout); }   /* for tests */
-    ui_circle(x + 9, cy - 1, 6, 0xFFFFFF, dnd ? 110 : 230); ui_blend_rect(x + 3, cy + 1, 12, 4, 0xFFFFFF, dnd ? 110 : 230); ui_circle(x + 9, cy + 6, 2, 0xFFFFFF, dnd ? 110 : 230);
+    int on = dnd ? 110 : 235; ui_circle(x + 9, cy - 2, 5, 0xFFFFFF, on); ui_blend_rect(x + 4, cy - 1, 11, 4, 0xFFFFFF, on); ui_rrect(x + 2, cy + 3, 15, 2, 1, 0xFFFFFF, on); ui_circle(x + 9, cy + 7, 2, 0xFFFFFF, on);
     if (dnd) ui_blend_rect(x + 2, cy - 1, 15, 2, 0xFF8A80, 255);   /* Do Not Disturb: struck through */
     if (n) { char text[8]; snprintf(text, sizeof(text), "%d", n > 99 ? 99 : n); ui_circle(x + 20, cy - 4, 7, 0xE5484D, 255); ui_text_center(x + 20, cy - 4 - ui_font_height(UF_SMALL) / 2, text, UF_SMALL, 0xFFFFFF); }
 }

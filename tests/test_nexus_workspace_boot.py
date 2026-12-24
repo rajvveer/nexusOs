@@ -72,7 +72,7 @@ def boot_once(work, store, name, expected=None, save=None, screenshot=None, tool
                     enter('grep -x ' + expected * 2 + ' notes.txt')
                     enter('exit')
                     wait('AURORA PTY CLOSED status=0')
-                    close()
+                    wait('AURORA APP CLOSED app=shell status=0')   # the window goes with its last shell
                 else:
                     for shortcut, program in [('5', 'monitor'), ('1', 'files'), ('3', 'photos'),
                                               ('6', 'network'), ('7', 'settings'), ('8', 'help')]:
@@ -102,7 +102,7 @@ def boot_once(work, store, name, expected=None, save=None, screenshot=None, tool
                         enter(check)
                         enter('exit')
                         wait('AURORA PTY CLOSED status=0')
-                        close()
+                        wait('AURORA APP CLOSED app=shell status=0')   # the window goes with its last shell
                         key('ctrl-spc')
                         time.sleep(.5)
                         enter('ram kitni hai')
@@ -118,9 +118,9 @@ def boot_once(work, store, name, expected=None, save=None, screenshot=None, tool
                     for code in ['ctrl-a', 'ctrl-c', 'end', 'ctrl-v', 'ctrl-z', 'ctrl-y', 'ret', 'ctrl-s']:
                         key(code)
                     wait(f'AURORA NOTES SAVED bytes={2 * len(save) + 1} path=')
-                    key('x')
-                    key('ctrl-d')
-                    key('ret')
+                    key('x')   # Notes saves by itself: undone, the note ends as it was saved
+                    key('ctrl-z')
+                    key('alt-f4')
                     wait('AURORA APP CLOSED app=notes status=0')
                 qmp.command('system_powerdown')
                 wait('AURORA POWER dialog open')

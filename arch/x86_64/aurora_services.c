@@ -23,7 +23,7 @@
 #define NEXUSD_PROGRAM "/usr/lib/nexus/nexusd"
 /* Desktop notifications: nexus-notifyd (org.freedesktop.Notifications on the session bus) sends one datagram
  * "<app>\x1f<summary>\x1f<body>" per Notify to $XDG_RUNTIME_DIR/aurora-notify (mode 0600, the user's runtime directory). */
-static void (*notify_show)(const char* text);
+static void (*notify_show)(const char* app, const char* summary, const char* body);
 static int notify_ready(int fd, uint32_t mask, void* data) {
     (void)mask; (void)data;
     for (;;) {
@@ -33,10 +33,8 @@ static int notify_ready(int fd, uint32_t mask, void* data) {
         char* fields[3] = {buf, "", ""}; unsigned count = 1;
         for (char* p = buf; *p && count < 3; p++) if (*p == '\x1f') { *p = 0; fields[count++] = p + 1; }
         for (unsigned i = 0; i < 3; i++) for (char* p = fields[i]; *p; p++) if ((unsigned char)*p < 0x20) *p = ' ';
-        char text[512];
-        snprintf(text, sizeof(text), "%s%s%s%s%s", fields[0], fields[0][0] ? ": " : "", fields[1], fields[2][0] ? " - " : "", fields[2]);
         printf("[64] AURORA NOTIFY app=%s summary=%s\n", fields[0], fields[1]); fflush(stdout);
-        if (notify_show) notify_show(text);
+        if (notify_show) notify_show(fields[0], fields[1], fields[2]);
     }
 }
 static void notify_listen(struct wl_event_loop* loop) {
@@ -80,7 +78,7 @@ static void spawn_session(void) {
     }
     _exit(1);
 }
-void aurora_services_start(struct wl_event_loop* loop, void (*notify)(const char* text)) {
+void aurora_services_start(struct wl_event_loop* loop, void (*notify)(const char* app, const char* summary, const char* body)) {
     notify_show = notify; notify_listen(loop);
     if (access(NEXUSD_PROGRAM, X_OK)) return;
     if (!access("/usr/bin/dbus-daemon", X_OK)) {

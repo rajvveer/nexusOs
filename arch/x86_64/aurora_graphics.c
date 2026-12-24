@@ -194,7 +194,8 @@ void aurora_cursor_restore(int x, int y, bool arrow, const uint32_t* saved) {
 static int length(int v) { return (int)(((int64_t)v * scale + 60) / 120); }
 void aurora_cursor_box(int x, int y, bool arrow, int* left, int* top, int* w, int* h) {
     int offset = length(arrow ? 2 : 6); if (offset < 1) offset = 1;
-    *left = PX(x) - offset; *top = PY(y) - offset; *w = length(arrow ? UI_CURSOR_W : 13) + 1; *h = length(arrow ? UI_CURSOR_H : 13) + 1;
+    if (scale != 120) offset++;   /* the sprite's corner is rounded on its own: at 150 % it can start one pixel earlier */
+    *left = PX(x) - offset; *top = PY(y) - offset; *w = length(arrow ? UI_CURSOR_W : 13) + 2; *h = length(arrow ? UI_CURSOR_H : 13) + 2;
     if ((int64_t)*w * *h > AURORA_CURSOR_SAVE) *w = *h = 0;
 }
 static void copy_rect(int x, int y, int w, int h, uint32_t* to, const uint32_t* from) {   /* physical, clipped; to/from: w*h buffer */
@@ -235,9 +236,11 @@ uint32_t vga_attr_fg(uint8_t attr) { return vga_to_rgb(attr & 15); }
 uint32_t vga_attr_bg(uint8_t attr) { return vga_to_rgb(attr >> 4); }
 
 void rtc_read(rtc_time_t* result) {
-    struct timespec now; struct tm utc;
-    if (clock_gettime(CLOCK_REALTIME, &now) || !gmtime_r(&now.tv_sec, &utc) || utc.tm_year < -1900 || utc.tm_year > 65535 - 1900) abort();
-    *result = (rtc_time_t){utc.tm_sec, utc.tm_min, utc.tm_hour, utc.tm_mday, utc.tm_mon + 1, utc.tm_year + 1900};
+    struct timespec now; struct tm t; static time_t read_zone;
+    if (clock_gettime(CLOCK_REALTIME, &now)) abort();
+    if (now.tv_sec / 15 != read_zone) { read_zone = now.tv_sec / 15; tzset(); }   /* the zone may be set while the desktop runs */
+    if (!localtime_r(&now.tv_sec, &t) || t.tm_year < -1900 || t.tm_year > 65535 - 1900) abort();
+    *result = (rtc_time_t){t.tm_sec, t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon + 1, t.tm_year + 1900};
 }
 void rtc_format_time(rtc_time_t* t, char* text) { snprintf(text, 9, "%02u:%02u:%02u", (unsigned)t->hour, (unsigned)t->minute, (unsigned)t->second); }
 void rtc_format_date(rtc_time_t* t, char* text) { snprintf(text, 11, "%02u/%02u/%04u", (unsigned)t->day, (unsigned)t->month, (unsigned)t->year); }

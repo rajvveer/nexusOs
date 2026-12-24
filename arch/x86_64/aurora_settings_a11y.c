@@ -6,54 +6,55 @@
 #include <stdlib.h>
 #include <string.h>
 #include "aurora_settings.h"
-#include "../../kernel/macui.h"
-#include "../../kernel/appui.h"
+#include "aurora_ui.h"
 
-static const char* const KEYS[6] = {"larger_text", "contrast", "invert", "magnifier", "reduce_motion", "sticky_keys"};
-static const char* const LABELS[6] = {"Larger text (Aurora, after an app restart)", "Increase contrast", "Invert colours", "Magnifier (Super+= / Super+-)", "Reduce motion", "Sticky keys"};
-static int values[6], zoom = 200, rows_y, page_y, reader;
+enum { TOGGLE = 1, ZOOM, READER };
+enum { LARGER, CONTRAST, INVERT, MAGNIFIER, MOTION, STICKY, OPTIONS };
+static const struct { const char *key, *label, *detail; int glyph; uint32_t tint; } OPTION[OPTIONS] = {
+    {"larger_text", "Larger text", "Applications show it when they are opened again", G_TYPE, 0x5E5CE6},
+    {"contrast", "More contrast", "Stronger borders and text", G_SUN, 0xFF9F0A},
+    {"invert", "Invert colours", "Dark becomes light", G_MOON, 0x64697A},
+    {"magnifier", "Magnifier", "Super and + or \xE2\x88\x92 change it at any time", G_ZOOM_IN, 0x0A84FF},
+    {"reduce_motion", "Reduce motion", "Windows and menus appear at once", G_LAYERS, 0x30B0C7},
+    {"sticky_keys", "Sticky keys", "Press Shift, Ctrl, Alt and Super one after the other", G_KEYBOARD, 0x34C759},
+};
+static const int ORDER[3][3] = {{LARGER, CONTRAST, INVERT}, {MAGNIFIER, -1, -1}, {STICKY, MOTION, -1}};
+static int values[OPTIONS], zoom = 200, reader;
 static const int ZOOMS[4] = {150, 200, 300, 400};
 
 static void load(void) {
     char reply[512];
     if (!settings_request("a11y\n", reply, sizeof(reply))) { settings_message(reply); return; }
-    for (int i = 0; i < 6; i++) { char key[40]; snprintf(key, sizeof(key), "%s=", KEYS[i]); char* p = strstr(reply, key); values[i] = p ? atoi(p + strlen(key)) : 0; }
+    for (int i = 0; i < OPTIONS; i++) { char key[40]; snprintf(key, sizeof(key), "%s=", OPTION[i].key); char* p = strstr(reply, key); values[i] = p ? atoi(p + strlen(key)) : 0; }
     char* z = strstr(reply, "zoom="); if (z) zoom = atoi(z + 5);
     printf("[64] SETTINGS A11Y %s", reply); fflush(stdout);
     char state[128]; if (settings_request("screen-reader\n", state, sizeof(state))) { char* r = strstr(state, "screen_reader="); reader = r ? atoi(r + 14) : 0; }
     settings_redraw();
 }
-static void set(const char* key, int value) {
-    char request[96], reply[256]; snprintf(request, sizeof(request), "set-a11y %s=%d\n", key, value);
-    if (!settings_request(request, reply, sizeof(reply))) { char text[300]; snprintf(text, sizeof(text), "Could not change it: %s", reply); settings_message(text); }
+static void change(const char* request) {
+    char reply[256], text[320]; if (!settings_request(request, reply, sizeof(reply))) { snprintf(text, sizeof(text), "This could not be changed: %s", reply); settings_message(text); }
     load();
 }
-static void enter(void) { load(); }
-static void draw(int x, int y, int w, int h) {
-    (void)w; (void)h; page_y = y;
-    appui_px_text(x + 20, y + 14, "Accessibility", APPUI_F_TITLE, APPUI_TEXT);
-    rows_y = y + 56;
-    for (int i = 0; i < 6; i++) {
-        int ry = rows_y + i * 40;
-        appui_px_text(x + 20, ry + 6, LABELS[i], APPUI_F_BODY, APPUI_TEXT); appui_px_toggle(x + 420, ry, values[i] != 0);
-    }
-    int zy = rows_y + 6 * 40;
-    appui_px_text(x + 20, zy + 6, "Magnifier zoom", APPUI_F_BODY, APPUI_TEXT);
-    static const char* const zooms[4] = {"150%", "200%", "300%", "400%"}; int current = 1; for (int i = 0; i < 4; i++) if (ZOOMS[i] == zoom) current = i;
-    appui_px_segment(x + 420, zy, 280, 28, zooms, 4, current);
-    appui_px_text(x + 20, zy + 50, "Screen reader (Orca, Super+Alt+S)", APPUI_F_BODY, APPUI_TEXT); appui_px_toggle(x + 420, zy + 44, reader != 0);
-    appui_px_text(x + 20, zy + 84, "Ctrl+F2: menu bar, Ctrl+F3: Dock, Ctrl+Space: Spotlight. Orca needs the orca package (Software).", APPUI_F_SMALL, APPUI_SUBTLE);
-    static int reported = -1;
-    if (reported != rows_y - y) { reported = rows_y - y; printf("[64] SETTINGS A11Y GRID toggle_x=%d first_y=%d step=40 zoom_y=%d reader_y=%d\n", 420 + 26, rows_y - y + 14, zy - y + 14, zy - y + 58); fflush(stdout); }
+static void set(const char* key, int value) { char request[96]; snprintf(request, sizeof(request), "set-a11y %s=%d\n", key, value); change(request); }
+static void option(int x, int y, int w, int glyph, uint32_t tint, const char* label, const char* detail, int id, bool on) {
+    set_badge(x + 16, y + 11, 28, glyph, tint); set_row(x + 40, y, w - 40, SET_ROW, label, detail, 44); ui_switch(id, x + w - 54, y + 14, on, 0);
 }
-static void click(int x, int y) {
-    int ry = y - (rows_y - page_y);
-    if (x >= 420 && x < 420 + 52 && ry >= 0 && ry < 6 * 40) { int i = ry / 40; set(KEYS[i], !values[i]); return; }
-    if (x >= 420 && x < 700 && ry >= 6 * 40 && ry < 6 * 40 + 28) { int i = (x - 420) * 4 / 280; set("zoom", ZOOMS[i < 0 ? 0 : i > 3 ? 3 : i]); }
-    if (x >= 420 && x < 420 + 52 && ry >= 6 * 40 + 44 && ry < 6 * 40 + 72) {   /* the screen reader */
-        char request[48], reply[256]; snprintf(request, sizeof(request), "set-screen-reader %d\n", !reader);
-        if (!settings_request(request, reply, sizeof(reply))) { char text[300]; snprintf(text, sizeof(text), "Could not change it: %s", reply); settings_message(text); }
-        printf("[64] SETTINGS A11Y READER set=%d\n", !reader); fflush(stdout); load();
+static int draw(int x, int y, int w) {
+    static const char* const heads[3] = {"Seeing", NULL, "Typing and moving"};
+    for (int g = 0; g < 3; g++) {
+        int rows = 0; while (rows < 3 && ORDER[g][rows] >= 0) rows++;
+        int extra = g == 1 && values[MAGNIFIER]; if (heads[g]) y = set_head(x, y, w, heads[g], NULL); ui_card(x, y, w, (rows + extra) * SET_ROW);
+        for (int i = 0; i < rows; i++) { int o = ORDER[g][i]; if (i) set_line(x + 40, y, w - 40); option(x, y, w, OPTION[o].glyph, OPTION[o].tint, OPTION[o].label, OPTION[o].detail, UI_ID(TOGGLE, o), values[o] != 0); y += SET_ROW; }
+        if (extra) { static const char* const labels[4] = {"150%", "200%", "300%", "400%"}; int now = 1; for (int i = 0; i < 4; i++) if (ZOOMS[i] == zoom) now = i; set_line(x + 40, y, w - 40); set_row(x + 40, y, w - 40, SET_ROW, "Size", NULL, 270); ui_segments(UI_ID(ZOOM, 0), x + w - 276, y + 10, 260, 30, labels, 4, now); y += SET_ROW; }
+        y += g ? SET_GAP : 14;
     }
+    y = set_head(x, y, w, "Listening", NULL); ui_card(x, y, w, SET_ROW); option(x, y, w, G_VOLUME, 0xFF375F, "Screen reader", "Orca reads the screen aloud. Super, Alt and S switch it.", UI_ID(READER, 0), reader != 0); y += SET_ROW;
+    return set_note(x, y + 12, w, G_INFO, UI_FAINT, "Everything works without a mouse: Ctrl+F2 goes to the menu bar, Ctrl+F3 to the Dock and Ctrl+Space opens Spotlight. The screen reader needs the package \"orca\" from Software.");
 }
-const struct settings_page settings_a11y = {"accessibility", "Accessibility", ICON_APPEARANCE, enter, draw, click, NULL, NULL, NULL};
+static void click(int id, int x, int y) {
+    (void)x; (void)y; int i = UI_INDEX(id);
+    if (UI_KIND(id) == TOGGLE && i < OPTIONS) set(OPTION[i].key, !values[i]);
+    if (UI_KIND(id) == ZOOM && i < 4) set("zoom", ZOOMS[i]);
+    if (UI_KIND(id) == READER) { char request[48]; int on = !reader; snprintf(request, sizeof(request), "set-screen-reader %d\n", on); printf("[64] SETTINGS A11Y READER set=%d\n", on); fflush(stdout); change(request); }
+}
+const struct settings_page settings_a11y = {"accessibility", "Accessibility", G_ACCESS, 0x4FC3F7, "larger text contrast invert colours magnifier zoom motion sticky keys screen reader orca", load, NULL, draw, NULL, click, NULL, NULL, NULL};

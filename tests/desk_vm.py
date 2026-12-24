@@ -14,6 +14,7 @@ import re
 import socket
 import struct
 import subprocess
+import tempfile
 import time
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
@@ -37,11 +38,24 @@ def module(name, path):
 
 
 def free_port(ports):
-    for port in ports:
-        with socket.socket() as s:
-            try: s.bind(('127.0.0.1', port)); return port
-            except OSError: continue
+    # Tests started together must not pick the same one before their QEMU has it: ports given out in the last 20 s (an
+    # empty file names each) are the last choice.
+    folder = Path(tempfile.gettempdir()) / 'nexus-test-ports'; folder.mkdir(exist_ok=True)
+    for claimed in (False, True):
+        for port in ports:
+            claim = folder / str(port)
+            try:
+                if claimed or time.time() - claim.stat().st_mtime > 20: claim.unlink(missing_ok=True)
+            except OSError: pass
+            with socket.socket() as s:
+                try: s.bind(('127.0.0.1', port)); claim.open('x').close(); return port
+                except OSError: continue
     raise RuntimeError('no free port in ' + str(ports))
+
+
+# Aurora's window frame (aurora_app.c), from the window's corner: the red, yellow and green button, and the height
+# of a line of the header above its controls (to drag or raise a window).
+CLOSE, MINIMIZE, ZOOM, GRAB = (20, 26), (40, 26), (60, 26), 8
 
 
 class Vnc:

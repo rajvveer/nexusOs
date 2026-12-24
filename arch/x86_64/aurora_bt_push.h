@@ -21,7 +21,7 @@ struct push_state {
     int stage, stream, source, directory;
     uint8_t local[6], remote[6];
     struct push_file files[PUSH_MAX_FILES];
-    int count, first, chosen;
+    int count, chosen;
     uint8_t tx[PUSH_MTU], rx[PUSH_MTU], attrs[4096], connection_id[5];
     unsigned tx_size, tx_sent, rx_size, mtu, connection_size;
     unsigned query, attrs_size, sent, offered;

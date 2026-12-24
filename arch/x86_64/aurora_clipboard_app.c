@@ -1,73 +1,74 @@
-/* aurora-app clipboard: the clipboard history (aurora_clipboard.h) over the control socket. Up/Down choose, Enter puts
- * the chosen text back on the clipboard and closes (paste it with Ctrl+V), Delete removes it, C or "Clear History"
- * forgets everything, Esc closes. */
+/* aurora-app clipboard: the clipboard history (aurora_clipboard.h) over the control socket. Up/Down choose, Enter or a
+ * click puts the text back on the clipboard and closes (paste it with Ctrl+V), Delete removes it, C or "Clear" forgets
+ * everything, Esc closes. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <xkbcommon/xkbcommon.h>
 #include "aurora_clipboard_app.h"
+#include "aurora_filekit.h"
+#include "aurora_host.h"
 #include "aurora_settings.h"
+#include "aurora_ui.h"
 #include "../../kernel/window.h"
-#include "../../kernel/appui.h"
-#include "../../kernel/macui.h"
 
 #define ROWS 25
+enum { ROW = 1, REMOVE, CLEAR, BAR };
+enum { ROW_H = 58, FOOT = 34 };
 static char previews[ROWS][128]; static long sizes[ROWS], ages[ROWS];
-static int count, selected, window_id = -1; static char status[200]; static unsigned long long last_load;
-static unsigned long long now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (unsigned long long)t.tv_sec * 1000 + (unsigned long long)t.tv_nsec / 1000000; }
+static int count, selected, win_h; static char fault[200]; static uint64_t last_load; static struct ui_scroll scroll;
 static void load(void) {
-    static char reply[65536]; count = 0;
-    if (!settings_request("clipboard-history\n", reply, sizeof(reply))) { snprintf(status, sizeof(status), "%s", reply); return; }
+    static char reply[65536]; count = 0; fault[0] = 0; last_load = app_ms();
+    if (!settings_request("clipboard-history\n", reply, sizeof(reply))) { snprintf(fault, sizeof(fault), "%.190s", reply); return; }
     for (char* save = NULL, *line = strtok_r(reply, "\n", &save); line && count < ROWS; line = strtok_r(NULL, "\n", &save)) {
         int index; long bytes, age; int used = 0;
         if (sscanf(line, "entry\t%d\t%ld\t%ld\t%n", &index, &bytes, &age, &used) < 3 || !used) continue;
         sizes[count] = bytes; ages[count] = age; snprintf(previews[count], sizeof(previews[count]), "%s", line + used); count++;
     }
     if (selected >= count) selected = count ? count - 1 : 0;
-    snprintf(status, sizeof(status), count ? "%d item%s - Enter copies, Delete removes, C clears all" : "Nothing copied yet", count, count == 1 ? "" : "s");
-    last_load = now_ms();
 }
 static void request(const char* line, const char* what) {
-    char reply[256]; if (!settings_request(line, reply, sizeof(reply))) snprintf(status, sizeof(status), "%s", reply);
+    char reply[256]; if (!settings_request(line, reply, sizeof(reply))) ui_toast(reply);
     printf("[64] AURORA CLIPBOARD APP %s\n", what); fflush(stdout);
 }
 static void use(int i) {
     if (i < 0 || i >= count) return;
-    char line[32]; snprintf(line, sizeof(line), "clipboard-use %d\n", i); request(line, "use"); window_destroy(window_id);
+    char line[32]; snprintf(line, sizeof(line), "clipboard-use %d\n", i); request(line, "use"); app_quit();
 }
 static void remove_entry(int i) { if (i < 0 || i >= count) return; char line[40]; snprintf(line, sizeof(line), "clipboard-remove %d\n", i); request(line, "remove"); load(); }
 static void clear_all(void) { request("clipboard-clear\n", "clear"); load(); }
+static void choose(int i) { if (i < 0 || i >= count) return; selected = i; ui_scroll_show(&scroll, i * ROW_H, (i + 1) * ROW_H + 12); }
+static bool is_link(const char* s) { return !strncmp(s, "http://", 7) || !strncmp(s, "https://", 8); }
 static void draw(int id, int a, int b, int c, int d) {
-    (void)a; (void)b; (void)c; (void)d; int x, y, w, h; window_content_px(id, &x, &y, &w, &h); appui_px_fill(x, y, w, h, APPUI_BG);
-    appui_px_text(x + 16, y + 14, "Clipboard History", APPUI_F_TITLE, APPUI_TEXT);
-    appui_px_button(x + w - 140, y + 12, 124, 30, "Clear History", false);
-    appui_px_sep(x, y + 54, w);
-    int rows = (h - 90) / 40, first = selected >= rows ? selected - rows + 1 : 0;
-    for (int r = 0; r < rows && first + r < count; r++) {
-        int i = first + r, ry = y + 60 + r * 40; char meta[48];
-        appui_px_row(x + 8, ry, w - 16, 36, i == selected);
-        appui_px_text(x + 20, ry + 9, previews[i], APPUI_F_BODY, i == selected ? 0xFFFFFF : APPUI_TEXT);
-        if (ages[i] < 60) snprintf(meta, sizeof(meta), "%ld B, %ld s ago", sizes[i], ages[i]); else snprintf(meta, sizeof(meta), "%ld B, %ld min ago", sizes[i], ages[i] / 60);
-        appui_px_text_r(x + w - 20, ry + 11, meta, APPUI_F_SMALL, i == selected ? 0xFFFFFF : APPUI_SUBTLE);
+    (void)a; (void)b; (void)c; (void)d; int w, h; window_content_px(id, NULL, NULL, &w, &h); win_h = h; int view = h - UI_HEADER - FOOT, bw = ui_button_w("Clear", 0); char meta[96], size[32];
+    ui_txt_fit(UI_LIGHTS + 6, 26, w - UI_LIGHTS - 110, "Clipboard", 16, 1, UI_TEXT); if (count) ui_button(UI_ID(CLEAR, 0), w - 14 - bw, 11, bw, 30, "Clear", 0, 0); ui_hair(0, UI_HEADER - 1, w);
+    ui_scroll_range(&scroll, view, count * ROW_H + 12); ui_clip(0, UI_HEADER, w, view);
+    for (int i = 0; i < count; i++) {
+        int y = UI_HEADER + 6 + i * ROW_H - (int)scroll.pos; if (y + ROW_H < UI_HEADER || y > h) continue;
+        bool on = i == selected; int row = UI_ID(ROW, i), del = UI_ID(REMOVE, i); ui_row(row, 8, y, w - 16, ROW_H - 2, on); ui_hand(UI_CURSOR_HAND); bool over = ui_over(row) || ui_over(del); uint32_t ink = on ? 0xFFFFFF : UI_TEXT, sub = on ? 0xDCE6FF : UI_SUB;
+        ui_glyph(is_link(previews[i]) ? G_LINK : G_TEXT, 22, y + 19, 18, on ? 0xFFFFFF : UI_SUB); ui_txt_fit(52, y + 19, w - 72 - (over ? 34 : 0), previews[i], 14, 0, ink);
+        file_size_text(size, sizeof(size), sizes[i]); if (ages[i] < 60) snprintf(meta, sizeof(meta), "Just now, %s", size); else if (ages[i] < 3600) snprintf(meta, sizeof(meta), "%ld min ago, %s", ages[i] / 60, size); else snprintf(meta, sizeof(meta), "%ld h ago, %s", ages[i] / 3600, size);
+        ui_txt_fit(52, y + 38, w - 110, meta, 12, 0, sub); if (over) ui_icon_button(del, w - 48, y + 13, 30, G_TRASH, 0, "Remove");
     }
-    if (!count) appui_px_text_c(x + w / 2, y + h / 2 - 10, "Copied text appears here (not from password fields)", APPUI_F_BODY, APPUI_SUBTLE);
-    appui_px_sep(x, y + h - 28, w); appui_px_text(x + 12, y + h - 22, status, APPUI_F_SMALL, APPUI_SUBTLE);
+    ui_unclip(); ui_scrollbar(UI_ID(BAR, 0), w - 11, UI_HEADER, view, &scroll);
+    if (!count) ui_empty(w / 2, UI_HEADER + view / 2, G_PASTE, fault[0] ? "The desktop did not answer" : "Nothing copied yet", fault[0] ? fault : "Copied text appears here, except from password fields.");
+    ui_hair(0, h - FOOT, w); ui_txt_fit_c(w / 2, h - FOOT / 2, w - 24, count ? "Choose a text, then paste it with Ctrl+V" : "Super+V opens this window", 12, 0, UI_FAINT);
 }
-static void key(int id, char k) {
-    (void)id; unsigned char c = (unsigned char)k;
-    if (c == 0x80 && selected > 0) selected--; else if (c == 0x81 && selected + 1 < count) selected++;
-    else if (k == '\n') use(selected); else if (c == 127 || k == '\b') remove_entry(selected);
-    else if (k == 'c' || k == 'C') clear_all(); else if (k == 27) window_destroy(window_id);
+static bool key(uint32_t sym, unsigned mods, const char* utf8) {
+    (void)utf8; if (mods & (APP_CTRL | APP_ALT)) return false;
+    if (sym == XKB_KEY_Up) choose(selected - 1); else if (sym == XKB_KEY_Down) choose(selected + 1); else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) use(selected);
+    else if (sym == XKB_KEY_Delete || sym == XKB_KEY_BackSpace) remove_entry(selected); else if (sym == XKB_KEY_c || sym == XKB_KEY_C) clear_all(); else if (sym == XKB_KEY_Escape) app_quit(); else return false;
+    return true;
 }
-static void click(int id, int px, int py) {
-    int x, y, w, h; window_content_px(id, &x, &y, &w, &h); (void)x; (void)y;
-    if (py >= 12 && py < 42 && px >= w - 140 && px < w - 16) { clear_all(); return; }
-    int rows = (h - 90) / 40, first = selected >= rows ? selected - rows + 1 : 0, r = (py - 60) / 40;
-    if (py >= 60 && r < rows && first + r < count) { if (first + r == selected) use(selected); else selected = first + r; }
-}
+static void click(int id, int x, int y) { (void)id; int hit = ui_at(x, y), i = UI_INDEX(hit); if (UI_KIND(hit) == ROW) use(i); else if (UI_KIND(hit) == REMOVE) remove_entry(i); else if (UI_KIND(hit) == CLEAR) clear_all(); }
+static void wheel(int x, int y, int dx, int dy) { (void)x; (void)y; (void)dx; ui_scroll_by(&scroll, dy); }
+static void drag(int x, int y, int phase) { static bool held; if (!phase) held = UI_KIND(ui_at(x, y)) == BAR; if (held) ui_scroll_drag(&scroll, y, UI_HEADER, win_h - UI_HEADER - FOOT, phase); }
+static bool tick(void) { load(); return true; }
 int aurora_clipboard_open(void) {
+    static const struct app_hooks hooks = {.key = key, .wheel = wheel, .drag = drag, .tick = tick, .tick_ms = 2000};
     load(); printf("[64] AURORA CLIPBOARD APP open entries=%d\n", count); fflush(stdout);
-    window_id = window_create("Clipboard History", 0, 0, 64, 26, draw, key); window_set_on_click(window_id, click); return window_id;
+    int id = window_create("Clipboard History", 0, 0, 52, 32, draw, NULL); if (id < 0) return id;
+    app_size(440, 520, 340, 280); app_unified(UI_HEADER); app_hooks(&hooks); window_set_on_click(id, click); return id;
 }
-bool aurora_clipboard_tick(void) { if (now_ms() - last_load < 2000) return false; load(); return true; }

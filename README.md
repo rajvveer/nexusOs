@@ -49,10 +49,10 @@
   </tr>
   <tr>
     <td width="50%" align="center"><img src="screenshots/os-desktop.png" alt="Aurora desktop"/><br><sub><b>Aurora desktop</b> — menu bar, dock and wallpaper</sub></td>
-    <td width="50%" align="center"><img src="screenshots/os-launchpad.png" alt="Launchpad"/><br><sub><b>Launchpad</b> (<code>F4</code>) — built-in apps plus Chrome, Firefox, VS Code, LibreOffice and Wine</sub></td>
+    <td width="50%" align="center"><img src="screenshots/os-launchpad.png" alt="Launchpad"/><br><sub><b>Launchpad</b> (<code>Super</code>) — built-in apps plus Chrome, Firefox, VS Code, LibreOffice and Wine</sub></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><img src="screenshots/os-files.png" alt="Files"/><br><sub><b>Files</b> — browsing Documents</sub></td>
+    <td width="50%" align="center"><img src="screenshots/os-files.png" alt="Files"/><br><sub><b>Files</b> — browsing Pictures</sub></td>
     <td width="50%" align="center"><img src="screenshots/os-desktop-apps.png" alt="Desktop apps"/><br><sub><b>Built-in apps</b> — Notes, Calculator, Calendar and Files</sub></td>
   </tr>
   <tr>

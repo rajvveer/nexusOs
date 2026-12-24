@@ -1,14 +1,22 @@
-"""Exercise the native Notes editor without opening a user file or a display."""
+"""Aurora Notes, the real application without a display, on two disposable offline images (tests/aurora_notes_test.c)."""
 from pathlib import Path
-import subprocess
+import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aurora_guest
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix='nexus-notes-') as tmp:
+        work = Path(tmp)
+        binary = work / 'notes.elf'
+        aurora_guest.build(aurora_guest.ROOT / 'tests/aurora_notes_test.c', binary)
+        for kind in ('fat', 'ext4'):
+            aurora_guest.boot(work, kind, [(binary, 'sbin/init'), *aurora_guest.runtime('libxkbcommon.so.0')],
+                              'AURORA NOTES TEST PASSED')
+            print(f'{kind} Aurora Notes passed')
+
+
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory(prefix='nexus-notes-') as directory:
-        executable = Path(directory) / 'notes.exe'
-        subprocess.run([str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'), 'cc',
-                        '-target', 'x86_64-windows-gnu', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-                        '-fsanitize=undefined', '-fno-sanitize-recover=all',
-                        str(ROOT / 'tests/aurora_notes_test.c'), '-o', str(executable)], check=True)
-        subprocess.run([str(executable)], check=True, timeout=15)
+    main()

@@ -40,18 +40,18 @@ void appui_input(int x, int y, int w, const char* text, int len, bool cursor);
 /* --- Pixel API (x,y,w,h in pixels) --- */
 
 /* macOS dark system colours */
-#define APPUI_BG       0x1E1E20   /* window content background */
-#define APPUI_PANEL    0x2A2A2E   /* raised panel / card */
-#define APPUI_SIDEBAR  0x252528   /* sidebar fill */
-#define APPUI_TEXT     0xF5F5F7   /* primary label */
-#define APPUI_SUBTLE   0x9A9AA0   /* secondary label */
-#define APPUI_FAINT    0x6E6E76   /* tertiary / disabled */
-#define APPUI_SEP      0x3A3A3E   /* hairline separator */
+#define APPUI_BG       0x1B1C1F   /* window content background */
+#define APPUI_PANEL    0x26272C   /* raised panel / card */
+#define APPUI_SIDEBAR  0x222327   /* sidebar fill */
+#define APPUI_TEXT     0xEEEFF2   /* primary label */
+#define APPUI_SUBTLE   0xA3A6AE   /* secondary label */
+#define APPUI_FAINT    0x70737C   /* tertiary / disabled */
+#define APPUI_SEP      0x303137   /* hairline separator */
 #define APPUI_ACCENT   0x0A84FF   /* system blue */
-#define APPUI_GREEN    0x32D74B
+#define APPUI_GREEN    0x30D158
 #define APPUI_RED      0xFF453A
 #define APPUI_ORANGE   0xFF9F0A
-#define APPUI_FIELD    0x3A3A40   /* text field fill */
+#define APPUI_FIELD    0x2A2B30   /* text field fill */
 
 /* Fonts (mirror macui UF_*) */
 #define APPUI_F_BODY   0    /* UF_UI   */
@@ -84,6 +84,10 @@ void appui_px_button(int x, int y, int w, int h, const char* label, bool primary
  * segment: selected). */
 enum { APPUI_A11Y_TEXT, APPUI_A11Y_BUTTON, APPUI_A11Y_FIELD, APPUI_A11Y_TOGGLE, APPUI_A11Y_ROW, APPUI_A11Y_SEGMENT };
 extern void (*appui_a11y_note)(int kind, int x, int y, int w, int h, const char* text, int state);
+/* Set by the application toolkit (aurora_ui.c): registers a widget's rectangle and tells how the pointer is on it
+ * (0 not, 1 over, 2 pressed); and the user's accent colour. NULL / blue elsewhere. */
+extern int (*appui_hover)(int x, int y, int w, int h);
+extern uint32_t appui_accent;
 #endif
 /* iOS-style toggle */
 void appui_px_toggle(int x, int y, bool on);

@@ -100,19 +100,19 @@ try:
     # -- a window dragged onto head 1, maximized there
     mark = len(vm.text()); vm.home(1120, 1040); vm.click()
     x, y = map(int, vm.wait(r'AURORA WINDOW app=nexus.calculator title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, seconds=120).groups())
-    vm.frame('calc-head0', lambda p: p.getpixel((x + 15, y + 14)) == RED)
-    mark = len(vm.text()); vm.drag(x + 140, y + 14, 1920 + 300, 200)
+    vm.frame('calc-head0', lambda p: p.getpixel((x + desk_vm.CLOSE[0], y + desk_vm.CLOSE[1])) == RED)
+    mark = len(vm.text()); vm.drag(x + 140, y + desk_vm.GRAB, 1920 + 300, 200)
     nx, ny = map(int, vm.wait(r'AURORA MOVED app=nexus.calculator x=(-?\d+) y=(-?\d+) screen=Virtual-2', mark, seconds=30).groups())
-    vm.frame('calc-head1', lambda p: p.getpixel((nx - 1920 + 15, ny + 14)) == RED, head=1)
-    mark = len(vm.text()); vm.move_to(nx + 57, ny + 14); vm.click()
+    vm.frame('calc-head1', lambda p: p.getpixel((nx - 1920 + desk_vm.CLOSE[0], ny + desk_vm.CLOSE[1])) == RED, head=1)
+    mark = len(vm.text()); vm.move_to(nx + desk_vm.ZOOM[0], ny + desk_vm.ZOOM[1]); vm.click()
     vm.wait(r'DESKTOP CONFIGURE surface=\d+ 1280x720', mark, seconds=30)
-    vm.frame('calc-max-head1', lambda p: p.getpixel((15, 14)) == RED, head=1)
+    vm.frame('calc-max-head1', lambda p: p.getpixel(desk_vm.CLOSE) == RED, head=1)
     results['window_across'] = 'Calculator dragged onto head 1 and maximized there (1280x720)'
     # -- unplug: the window comes back to head 0 and is maximized in its work area
     mark = len(vm.text()); vm.head_size(1, 0, 0)
     vm.wait(r'AURORA WINDOW MOVED app=nexus.calculator screen=Virtual-1', mark, seconds=60)
     vm.wait(r'DESKTOP CONFIGURE surface=\d+ 1920x960', mark, seconds=30)
-    vm.frame('calc-back-head0', lambda p: p.getpixel((15, 32 + 14)) == RED)
+    vm.frame('calc-back-head0', lambda p: p.getpixel((desk_vm.CLOSE[0], 32 + desk_vm.CLOSE[1])) == RED)
     results['unplug'] = 'the maximized window moved to head 0 and fills its work area (1920x960)'
     mark = len(vm.text()); vm.tap('alt', 'f4'); vm.wait(r'AURORA APP CLOSED app=calculator status=0', mark, seconds=30)
     # -- replug at 1024x768, then Settings > Displays
@@ -131,7 +131,7 @@ try:
     lay = layout(vm, mark); assert lay['Virtual-2']['pos'] == (0, 0) and lay['Virtual-1']['pos'] == (1024, 0), lay
     track(vm, lay); win.update(mark); vm.pos = [vm.pos[0] + 1024, vm.pos[1]]
     assert win.x >= 1024, ('the Settings window must stay on Virtual-1', win.x)
-    vm.frame('settings-after-arrange', lambda p: p.getpixel((win.x - 1024 + 15, win.y + 14)) == RED)
+    vm.frame('settings-after-arrange', lambda p: p.getpixel((win.x - 1024 + desk_vm.CLOSE[0], win.y + desk_vm.CLOSE[1])) == RED)
     results['arrange'] = 'Virtual-2 dragged left of Virtual-1, snapped; windows stayed on their display'
     # make head 1 the main display: the menu bar and dock move there
     vm.wait(r'SETTINGS LAYOUT Virtual-2 x=', mark, seconds=30); time.sleep(.5)
@@ -155,7 +155,7 @@ try:
     vm.wait(r'AURORA WINDOW MOVED app=nexus.settings screen=Virtual-2', mark, seconds=30); win.update(mark); track(vm, lay)
     time.sleep(1.5)
     m0, m1 = vm.shot('mirror-head0'), vm.shot('mirror-head1', head=1)
-    samples = [(100, 100), (512, 384), (900, 700), (300, 600), (win.x + 15, win.y + 14)]
+    samples = [(100, 100), (512, 384), (900, 700), (300, 600), (win.x + desk_vm.CLOSE[0], win.y + desk_vm.CLOSE[1])]
     same = sum(m0.getpixel((x * 1920 // 1024, y * 1080 // 768)) == m1.getpixel((x, y)) for x, y in samples)
     assert same >= 4, ('head 0 must mirror head 1', same)
     results['mirror'] = 'Virtual-1 mirrors Virtual-2 (scaled 1024x768 -> 1920x1080); its windows moved to Virtual-2'

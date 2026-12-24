@@ -108,7 +108,7 @@ class Ui:
                 'tab2': (int(g[12]), int(g[13])), 'check': (int(g[14]), int(g[15])), 'auth': (int(g[16]), int(g[17]))}
 
     def click(self, local, window):
-        # nexus-software asks for no server-side decoration: its surface starts at the window position Aurora reports
+        # local: from the window's corner, whose place on the desktop Aurora reports
         self.vm.click(window[0] + local[0], window[1] + local[1]); time.sleep(0.8)
 
 
@@ -147,10 +147,8 @@ try:
     first = u.ui(30)
     if not first: raise SystemExit('no UI line')
     time.sleep(2); picture = vm.shot('software-start')
-    px, py = win[0] + first['primary'][0], win[1] + first['primary'][1]
-    colour = picture.getpixel((px - 60, py))
-    check('the window is drawn where Aurora put it (primary button colour at its place)', all(abs(a - b) < 40 for a, b in zip(colour, (0xa4, 0xb4, 0xcb))) or
-          all(abs(a - b) < 40 for a, b in zip(colour, (0x2f, 0x9d, 0x6a))), colour)
+    red = picture.getpixel((win[0] + 20, win[1] + 26))
+    check('the window is drawn where Aurora put it (its red close button)', red == (255, 95, 87), red)
     # ---- Explore: search, select, install with a wrong password, then the right one
     u.here(); u.click(first['search'], win); vm.type('cowsay'); vm.tap('ret')
     found = u.wait(r'\[64\] SOFTWARE SEARCH query=cowsay results=(\d+)', 120)
@@ -207,8 +205,8 @@ try:
     listed = u.wait(r'\[64\] SOFTWARE UPDATES count=(\d+)', 180)
     check('afterwards no update is listed', listed and listed.group(1) == '0', listed and listed.group(0))
     time.sleep(2); vm.shot('software-updated')
-    u.here(); vm.tap('esc')
-    check('Esc closes the app', u.wait(r'\[64\] SOFTWARE CLOSED', 30))
+    u.here(); vm.key('alt', True); vm.tap('f4'); vm.key('alt', False)
+    check('Alt+F4 closes the app', u.wait(r'\[64\] SOFTWARE CLOSED', 30))
     # ---- the guest's own checks
     server.open_gate('verify')
     end = time.time() + 600

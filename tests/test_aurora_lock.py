@@ -65,13 +65,13 @@ try:
         # Super+L hides the windows behind the lock screen; the password brings them back
         mark = len(vm.text()); spotlight(vm, 'calculator')
         cx, cy = map(int, vm.wait(r'AURORA WINDOW app=nexus.calculator title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, seconds=120).groups())
-        red_at(vm, cx + 15, cy + 14, label='calc')
+        red_at(vm, cx + desk_vm.CLOSE[0], cy + desk_vm.CLOSE[1], label='calc')
         mark = len(vm.text()); vm.key('meta_l', True); vm.tap('l'); vm.key('meta_l', False)
         vm.wait(r'AURORA LOCKED reason=shortcut user=nexus', mark, seconds=20)
-        red_at(vm, cx + 15, cy + 14, want=False, label='locked')
+        red_at(vm, cx + desk_vm.CLOSE[0], cy + desk_vm.CLOSE[1], want=False, label='locked')
         mark = len(vm.text()); type_password(vm, PASSWORD)
         vm.wait(r'AURORA UNLOCKED user=nexus mode=lock', mark, seconds=30)
-        red_at(vm, cx + 15, cy + 14, label='unlocked')
+        red_at(vm, cx + desk_vm.CLOSE[0], cy + desk_vm.CLOSE[1], label='unlocked')
         results['lock'] = 'Super+L locks (windows hidden); the password unlocks (windows back)'
         # the power-management hook through the control socket, from the Terminal
         mark = len(vm.text()); spotlight(vm, 'terminal')
@@ -84,7 +84,8 @@ try:
         # Settings > Users: the account, read-only here; lock after 1 min of idle; automatic login on
         mark = len(vm.text()); spotlight(vm, 'system settings')
         sx, sy = map(int, vm.wait(r'AURORA WINDOW app=nexus.settings title=[^\n]* x=(-?\d+) y=(-?\d+)', mark, seconds=120).groups()); time.sleep(1)
-        mark = len(vm.text()); vm.home(sx + 100, sy + 29 + 63); vm.click()   # sidebar row 2: Users
+        side = vm.wait(r'SETTINGS SIDEBAR[^\n]* users=(\d+),(\d+)', mark, seconds=30)
+        mark = len(vm.text()); vm.home(sx + int(side.group(1)), sy + int(side.group(2))); vm.click()
         vm.wait(r'SETTINGS USERS count=1 writable=0 helper=1', mark, seconds=30)
         c = vm.wait(r'SETTINGS USERS CONTROLS password=(\d+),(\d+) add=(\d+),(\d+) autologin=(\d+),(\d+) lock_after=(\d+),(\d+),(\d+) sleep=(\d+),(\d+)', mark, seconds=30)
         ax, ay, lx, ly, lw = int(c.group(5)), int(c.group(6)), int(c.group(7)), int(c.group(8)), int(c.group(9))

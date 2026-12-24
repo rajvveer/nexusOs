@@ -141,6 +141,7 @@ static void journal_config(void) {
     fclose(f);
 }
 /* readable by root and group adm (Debian's log readers); the group may appear only after the first-boot install */
+static void set_time_zone(void);
 static void journal_owner(void) {
     if (!root_mode) return;
     struct group* adm = getgrnam("adm"); gid_t gid = adm ? adm->gr_gid : 0;
@@ -950,7 +951,7 @@ static void unit_enter(struct unit* u, enum ustate s, const char* result) {
         bool want_restart = u->kind == K_SERVICE && !u->transient && !requested && u->wanted && !u->stop_wanted && !shutting_down && old != S_WAITING &&
             strcmp(u->result, "start-limit-hit") && strcmp(u->result, "dependency") && strcmp(u->result, "condition") &&
             (u->restart == R_ALWAYS || (u->restart == R_ON_FAILURE && !success) || (u->restart == R_ON_SUCCESS && success) || (u->restart == R_ON_ABNORMAL && abnormal));
-        if (!strcmp(u->name, "nexus-firstboot.service") && s == S_INACTIVE) journal_owner();   /* group adm exists now */
+        if (!strcmp(u->name, "nexus-firstboot.service") && s == S_INACTIVE) { journal_owner(); set_time_zone(); }   /* group adm and the time zones exist now */
         if (s == S_FAILED) mlog(3, "%s failed (result: %s%s)", u->name, u->result[0] ? u->result : "unknown", want_restart ? ", will restart" : "");
         else if (old == S_STOPPING) mlog(6, "Stopped %s.", u->name);
         else if (old != S_INACTIVE && strcmp(u->result, "condition")) mlog(6, "%s finished (result: %s)", u->name, u->result[0] ? u->result : "success");
@@ -1380,6 +1381,22 @@ static void set_hostname(void) {
     for (size_t i = 0; i < n; i++) if (!(isalnum((unsigned char)s[i]) || s[i] == '-' || s[i] == '.')) { mlog(4, "/etc/hostname: invalid host name ignored"); return; }
     if (sethostname(s, n)) mlog(4, "sethostname: %s", strerror(errno)); else mlog(6, "host name %s", s);
 }
+/* The PC's time zone (kernel option nexus.timezone=NAME from the launcher) while the system still has the installer's
+ * default, UTC; a zone the user chose stays. Programs see the change with their next look at /etc/localtime. */
+static void set_time_zone(void) {
+    char line[1024] = "", zone[128] = "", path[256], link[256] = "";
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC); if (fd < 0) return;
+    ssize_t n = read(fd, line, sizeof(line) - 1); close(fd); if (n <= 0) return;
+    char* save = NULL; for (char* w = strtok_r(line, " \n", &save); w; w = strtok_r(NULL, " \n", &save)) if (!strncmp(w, "nexus.timezone=", 15)) snprintf(zone, sizeof(zone), "%s", w + 15);
+    if (!zone[0] || zone[0] == '/' || strstr(zone, "..")) return;
+    for (const char* p = zone; *p; p++) if (!(isalnum((unsigned char)*p) || strchr("/_+-", *p))) return;
+    ssize_t k = readlink("/etc/localtime", link, sizeof(link) - 1); if (k < 0) { if (errno != ENOENT) return; k = 0; }   /* a copied zone file is the user's */
+    link[k] = 0; if (k && strcmp(link, "/usr/share/zoneinfo/Etc/UTC") && strcmp(link, "/usr/share/zoneinfo/UTC")) return;
+    snprintf(path, sizeof(path), "/usr/share/zoneinfo/%s", zone); struct stat st; if (stat(path, &st) || !S_ISREG(st.st_mode)) return;
+    unlink("/etc/.localtime.new"); if (symlink(path, "/etc/.localtime.new") || rename("/etc/.localtime.new", "/etc/localtime")) { mlog(4, "time zone %s: %s", zone, strerror(errno)); return; }
+    FILE* f = fopen("/etc/timezone", "we"); if (f) { fprintf(f, "%s\n", zone); fclose(f); }
+    mlog(6, "time zone %s", zone);
+}
 static void on_signal(int s) { int saved = errno; if (s == SIGTERM || s == SIGINT) got_term = 1; if (s == SIGHUP) got_hup = 1; if (wake_pipe[1] >= 0) { ssize_t w = write(wake_pipe[1], "", 1); (void)w; } errno = saved; }
 static void become_root(void) {
     if (geteuid() == 0) {
@@ -1447,7 +1464,7 @@ int main(int argc, char** argv) {
     journal_write(6, "nexusd", "nexusd", getpid(), "-- boot --", 10);
     mlog(5, "NexusOS service manager starting (%s mode, boot %s)", user_mode ? "user-manager" : root_mode ? "system" : "user", journal.boot_id);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1) && errno != EINVAL) {}
-    if (root_mode) boot_records(), set_hostname();
+    if (root_mode) boot_records(), set_hostname(), set_time_zone();
     if (!user_mode) {
         syslog_fd = listen_unix(NEXUSD_SYSLOG, SOCK_DGRAM, 0666);
         if (syslog_fd < 0) mlog(3, "cannot receive syslog messages on %s: %s", NEXUSD_SYSLOG, strerror(errno));

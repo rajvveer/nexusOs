@@ -49,6 +49,7 @@ void aurora_xwm_close(struct aurora_xwin* w);                          /* WM_DEL
 int aurora_xwm_frame_hit(struct aurora_xwin* w, int x, int y);         /* surface-local point on the frame */
 bool aurora_xwm_takes_focus(struct aurora_xwin* w);                    /* false: override-redirect or "no input" */
 void aurora_xwm_selection_changed(const void* selection, bool from_x11);   /* the Wayland selection (maybe the same) */
+bool aurora_xwm_selection_pending(void);   /* an X program has just copied: its types are not known yet */
 void aurora_xwm_selection_send(const char* mime, int fd);              /* the X CLIPBOARD to fd (fd is ours to close) */
 
 /* ---- desktop.c services ---- */
@@ -69,7 +70,7 @@ void aurora_host_x11_place(struct aurora_window* parent, int width, int height, 
 void aurora_host_x11_work_area(int x, int y, int* ax, int* ay, int* aw, int* ah);   /* of the display at (or nearest) x,y */
 bool aurora_host_x11_focused(void);                                   /* the keyboard focus is an X window */
 int aurora_host_x11_stack(struct aurora_xwin** list, int capacity);   /* managed X windows, bottom to top */
-void aurora_host_x11_selection(const char* const* mimes, int count);  /* the X CLIPBOARD owner's types; 0: it went away */
+void aurora_host_x11_selection(const char* const* mimes, int count);  /* the X CLIPBOARD owner's types; 0: it went away; -1: taken by a program that is not shared */
 bool aurora_host_selection_send(const char* mime, int fd);             /* the Wayland selection to fd (always closed) */
 int aurora_host_selection_types(const char** types, int capacity);     /* MIME types of the current Wayland selection */
 void aurora_host_canvas_restore(void);                                 /* after drawing into a private canvas */

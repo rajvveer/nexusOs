@@ -1,49 +1,40 @@
-/* Photo decoding, navigation and clipped physical rendering in native userspace. */
-#define _GNU_SOURCE
-#undef NDEBUG
-#include <assert.h>
-#include "../arch/x86_64/aurora_photos.h"
+/* Aurora Photos: the real application on a window host in memory (aurora_app_host.h): decoding (PNG with transparency,
+ * JPEG turned by its EXIF data, BMP), damaged files, viewing, zoom, turning, the library, deleting.
+ * Run by tests/test_aurora_photos.py, which makes the pictures. */
+#define HOST_RECORDS_STARTS
+#include "aurora_app_host.h"
+#include "../arch/x86_64/aurora_photos.c"
 
-void window_destroy(int id) { (void)id; }
-
-int main(void) {
-    char full[]="/pictures/01.png";
-    struct stat st;
-    assert(!lstat(full,&st) && file_type_of(full,&st)==FILE_IMAGE);
-    photos_scan(full);
-    if (photo.error) fprintf(stderr,"PNG failed: %s (%s)\n",photo.error,dlerror());
-    assert(photo.count==3 && photo.index==0 && photo.pixels);
-    assert(photo.width==800 && photo.height==400 && photos_pixel(0,0)==0xffff0000);
-    assert(photos_pixel(799,0)==0xff00ff00 && photos_pixel(799,399)==0xff0000ff);
-    assert((photos_pixel(0,399)>>24)==0);
-    static uint32_t buffer[900*600];
-    aurora_canvas_scaled(buffer,900,600,180);
-    photo.view_w=424; photo.view_h=224;
-    photos_render(10,20);
-    assert(photo.zoom==500 && buffer[100*900+80]==0xff0000 && buffer[100*900+500]==0xff00);
-    assert(buffer[100*900+10]==0 && buffer[400*900+90]==0);
-    uint32_t checker=buffer[300*900+100];
-    assert(checker==0x34383f || checker==0x41454c);
-    photos_key(0,'r'); assert((photos_pixel(0,0)>>24)==0 && photos_pixel(399,0)==0xffff0000);
-    photos_key(0,'R'); assert(!photo.rotation);
-    photos_click(0,photo.view_w-148,18); photos_scroll(-3); assert(photo.zoom==1250);
-    photos_drag(120,100,0); photos_drag(-1500,1200,1); photos_drag(-1500,1200,2);
-    photos_render(10,20);
-    assert(photo.pan_x==-288 && photo.pan_y==138);
-    photos_key(0,'0'); assert(photo.fit && !photo.pan_x && !photo.pan_y);
-    photos_click(0,60,18);
-    if (photo.error) fprintf(stderr,"JPEG failed: %s\n",photo.error);
-    assert(photo.index==1 && photo.pixels && photo.width==32 && photo.height==48);
-    assert((photos_pixel(12,4)&0xff0000)>0xe00000);
-    photos_key(0,' '); assert(photo.index==2 && photo.pixels && photos_pixel(1,1)==0xff103050);
-    photos_key(0,' '); assert(photo.index==0);
-    photos_key(0,(char)0x82); assert(photo.index==2);
-    photos_key(0,(char)0x84); assert(photo.index==0);
-    photos_scan("/bad/truncated.png"); assert(!photo.pixels && photo.error);
-    photos_scan("/bad/oversize.bmp"); assert(!photo.pixels && photo.error);
-    photos_scan("/bad/oversize.png"); assert(!photo.pixels && photo.error);
-    photos_scan("/empty"); assert(!photo.count && !photo.pixels && photo.error);
-    photos_cleanup();
-    puts("[64] AURORA PHOTOS TEST PASSED");
-    return 0;
+static uint32_t shown(int x, int y) { return host.pixels[y * host.w + x] & 0xFFFFFF; }      /* as painted, at 100 % scale */
+static uint32_t pixel(const struct picture* p, int x, int y) { return p->pixels[y * p->w + x]; }
+static struct slot* loaded(void) { struct slot* s = NULL; h_settle((s = get(current, 0)) && s->state >= 3); h_frame(); return s; }
+static void open_child(void (*test)(void)) {     /* one application per process, as in real life */
+    fflush(stdout); pid_t pid = fork(); assert(pid >= 0); if (!pid) { test(); fflush(stdout); _exit(0); }
+    int status; assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
 }
+static void viewing_test(void) {
+    assert(photos_app_open("/pictures/01.png") >= 0); struct slot* s = loaded(); if (s->state != 3) fprintf(stderr, "PNG failed: %s\n", s->error); assert(s->state == 3 && count == 3 && current == 0 && viewing);
+    const struct picture* p = &s->level[0]; assert(p->w == 800 && p->h == 400 && pixel(p, 0, 0) == 0xFFFF0000 && pixel(p, 799, 0) == 0xFF00FF00 && pixel(p, 799, 399) == 0xFF0000FF && !(pixel(p, 0, 399) >> 24));
+    int cx = stage_x + stage_w / 2, cy = stage_y + stage_h / 2; assert(fitted && zoom <= 1 && zoom > .5); h_step(); int dx = (int)(200 * zoom), dy = (int)(100 * zoom);
+    host.px = cx; host.py = 5; h_frame(); assert(shown(cx - dx, cy - dy) == 0xFF0000 && shown(cx + dx, cy - dy) == 0x00FF00 && shown(cx + dx, cy + dy) == 0x0000FF); uint32_t board = shown(cx - dx, cy + dy); assert(board == 0x2A2C31 || board == 0x232529);
+    h_key(XKB_KEY_r, 0); p = &get(current, 0)->level[0]; assert(p->w == 400 && p->h == 800 && pixel(p, 399, 0) == 0xFFFF0000 && !(pixel(p, 0, 0) >> 24)); h_key(XKB_KEY_R, APP_SHIFT); p = &get(current, 0)->level[0]; assert(p->w == 800 && pixel(p, 0, 0) == 0xFFFF0000);
+    host.hooks->wheel(cx, cy, 0, -700); h_frame(); assert(!fitted && zoom > 3); h_drag_to(cx, cy, cx + 100, cy + 60); assert(pan_x > 50 && pan_y > 30); for (int i = 0; i < 8; i++) h_drag_to(cx, cy, cx + 400, cy + 200);
+    assert(pan_x <= (800 * zoom - stage_w) / 2 + 1 && pan_y <= (400 * zoom - stage_h) / 2 + 1); h_key(XKB_KEY_Escape, 0); assert(fitted && viewing && !pan_x && !pan_y);      /* never dragged out of sight */
+    h_key(XKB_KEY_Right, 0); s = loaded(); p = &s->level[0]; if (s->state != 3) fprintf(stderr, "JPEG failed: %s\n", s->error); assert(s->state == 3 && current == 1 && p->w == 32 && p->h == 48 && (pixel(p, 12, 4) & 0xFF0000) > 0xE00000);
+    h_key(XKB_KEY_Right, 0); s = loaded(); assert(s->state == 3 && current == 2 && pixel(&s->level[0], 1, 1) == 0xFF103050); h_key(XKB_KEY_Right, 0); assert(!current); h_key(XKB_KEY_Left, 0); assert(current == 2); h_press(UI_ID(FILM, 0)); assert(!current);
+    h_key(XKB_KEY_i, 0); assert(info); h_frame(); h_key(XKB_KEY_i, 0); h_key(XKB_KEY_space, 0); assert(slides); h_settle(current == 1); h_press(STAGE << 16); h_key(XKB_KEY_space, 0); h_key(XKB_KEY_Escape, 0); assert(!viewing && library); host_close();
+}
+static void damaged(void) {
+    assert(photos_app_open("/bad/truncated.png") >= 0); assert(count == 3);
+    for (int i = 0; i < 3; i++) { struct slot* s = loaded(); assert(s->state == 4 && s->error[0] && !s->levels); h_key(XKB_KEY_Right, 0); } host_close();
+}
+static void nothing(void) { assert(photos_app_open("/empty") >= 0); h_step(); assert(!count && !viewing); h_key(XKB_KEY_Right, 0); h_key(XKB_KEY_Delete, 0); h_key(XKB_KEY_Return, 0); h_step(); host_close(); }
+static void library_test(void) {
+    char home[] = "/tmp/photos-XXXXXX", to[PATH_MAX]; assert(mkdtemp(home) && !setenv("HOME", home, 1)); unsetenv("XDG_DATA_HOME"); snprintf(to, sizeof(to), "%s/Pictures", home); assert(!mkdir(to, 0700)); snprintf(to, sizeof(to), "%s/Pictures/deep", home); assert(!mkdir(to, 0700));
+    static const char* const from[3] = {"/pictures/01.png", "/pictures/02.jpg", "/pictures/03.bmp"}; char last[PATH_MAX] = "";
+    for (int i = 0; i < 3; i++) { snprintf(last, sizeof(last), "%s/Pictures/%s%s", home, i == 2 ? "deep" : "", from[i] + 9); FILE *a = fopen(from[i], "re"), *b = fopen(last, "we"); assert(a && b); int c; while ((c = getc(a)) != EOF) putc(c, b); fclose(a); assert(!fclose(b)); }
+    assert(photos_app_open(NULL) >= 0); assert(count == 3 && !viewing); h_settle(!thumbs_busy()); h_frame(); int gone = -1; for (int i = 0; i < count; i++) if (!strcmp(shots[i].path, last)) gone = i; assert(gone >= 0);
+    h_press(UI_ID(TILE, gone)); assert(current == gone && viewing); h_key(XKB_KEY_Escape, 0); assert(current == gone && !viewing); h_key(XKB_KEY_Delete, 0); assert(ui_asking()); h_key(XKB_KEY_Escape, 0); assert(count == 3); h_key(XKB_KEY_Delete, 0); h_type("\n"); assert(count == 2 && access(last, F_OK));
+    h_press(UI_ID(TILE, 0)); assert(viewing && !current); assert(loaded()->state == 3); h_press(BACK << 16); assert(!viewing); host_close();
+}
+int main(void) { open_child(viewing_test); open_child(damaged); open_child(nothing); open_child(library_test); puts("AURORA PHOTOS TEST PASSED"); return 0; }

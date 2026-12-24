@@ -23,5 +23,4 @@ bool aurora_authz_request(const char* line, char* reply, size_t size);
 bool aurora_authz_available(void);                      /* the broker answers */
 bool aurora_authz_known(const char* action);             /* ACTIONS lists it */
 int aurora_authdialog_main(int argc, char** argv);       /* aurora-app authenticate ...: the window id, or exits */
-bool aurora_authdialog_tick(void);                       /* the main loop: a CHECK finished, the lockout ticks */
 #endif

@@ -17,9 +17,9 @@
 #define ALL_ENTRIES 64   /* every user's together */
 #define CAPTURES 4
 #define SERVES 8
-struct entry { unsigned uid; char* data; size_t size; time_t when; };
+struct entry { unsigned uid; char* data; size_t size; time_t when; const void* source; };   /* source: the live copy it came from */
 static struct entry entries[ALL_ENTRIES]; static int count;   /* newest first */
-struct capture { int fd; unsigned uid; char* data; size_t size, capacity; struct wl_event_source* source; uint64_t started; };
+struct capture { int fd; unsigned uid; const void* source; bool orphan; char* data; size_t size, capacity; struct wl_event_source* event; uint64_t started; };
 static struct capture captures[CAPTURES];
 struct serve { int fd; char* data; size_t size, done; struct wl_event_source* source; uint64_t started; };
 static struct serve serves[SERVES];
@@ -33,23 +33,26 @@ static void note(const char* format, unsigned uid, size_t bytes) {
 static void drop_entry(int i) {
     free(entries[i].data); memmove(&entries[i], &entries[i + 1], (size_t)(count - i - 1) * sizeof(*entries)); count--;
 }
-static void keep(unsigned uid, char* data, size_t size) {   /* takes data */
+static void keep(unsigned uid, char* data, size_t size, const void* source) {   /* takes data */
     for (int i = 0; i < count; i++) if (entries[i].uid == uid && entries[i].size == size && !memcmp(entries[i].data, data, size)) { drop_entry(i); break; }
     int mine = 0, oldest = -1; for (int i = 0; i < count; i++) if (entries[i].uid == uid) { mine++; oldest = i; }
     if (mine >= AURORA_CLIPBOARD_ENTRIES && oldest >= 0) drop_entry(oldest);
     if (count == ALL_ENTRIES) drop_entry(count - 1);
     memmove(&entries[1], &entries[0], (size_t)count * sizeof(*entries)); count++;
-    entries[0] = (struct entry){uid, data, size, time(NULL)};
+    entries[0] = (struct entry){uid, data, size, time(NULL), source};
     note("kept", uid, size);
 }
 /* text only: no NUL bytes */
 static bool text_like(const char* data, size_t size) { return size && !memchr(data, 0, size); }
 
 /* ---- reading a new selection ---- */
+static void inherit(const struct entry* e) {   /* the program that had copied it is gone */
+    if (aurora_host_selection_empty() && e->uid == aurora_session_active_uid() && aurora_host_set_text_selection(e->data, e->size)) note("outlives its program", e->uid, e->size);
+}
 static void capture_end(struct capture* c, bool complete) {
-    if (c->source) wl_event_source_remove(c->source);
+    if (c->event) wl_event_source_remove(c->event);
     close(c->fd);
-    if (complete && c->size <= AURORA_CLIPBOARD_MAX && text_like(c->data, c->size)) { keep(c->uid, c->data, c->size); c->data = NULL; }
+    if (complete && c->size <= AURORA_CLIPBOARD_MAX && text_like(c->data, c->size)) { keep(c->uid, c->data, c->size, c->source); c->data = NULL; if (c->orphan) inherit(&entries[0]); }
     else if (complete && c->size) note(c->size > AURORA_CLIPBOARD_MAX ? "too large: not kept" : "not text: not kept", c->uid, c->size);
     free(c->data); memset(c, 0, sizeof(*c)); c->fd = -1;
 }
@@ -70,7 +73,7 @@ static int capture_ready(int fd, uint32_t mask, void* data) {
         capture_end(c, false); return 0;
     }
 }
-void aurora_clipboard_capture(int fd, unsigned uid) {
+void aurora_clipboard_capture(int fd, unsigned uid, const void* source) {
     if (fd < 0) return;
     if (!loop) { close(fd); return; }
     struct capture* c = NULL;
@@ -80,9 +83,13 @@ void aurora_clipboard_capture(int fd, unsigned uid) {
         capture_end(c, false);
     }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    *c = (struct capture){.fd = fd, .uid = uid, .started = ms()};
-    c->source = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, capture_ready, c);
-    if (!c->source) capture_end(c, false);
+    *c = (struct capture){.fd = fd, .uid = uid, .source = source, .started = ms()};
+    c->event = wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, capture_ready, c);
+    if (!c->event) capture_end(c, false);
+}
+void aurora_clipboard_source_gone(const void* source, bool current) {   /* its address may name another copy later */
+    for (int i = 0; i < CAPTURES; i++) if (captures[i].fd >= 0 && captures[i].source == source) { captures[i].source = NULL; captures[i].orphan = current; }   /* still being read */
+    for (int i = 0; i < count; i++) if (entries[i].source == source) { entries[i].source = NULL; if (current) inherit(&entries[i]); }
 }
 
 /* ---- serving Aurora's own selection (an entry put back) ---- */
@@ -118,6 +125,7 @@ void aurora_clipboard_serve(int fd, const char* data, size_t size) {
 void aurora_clipboard_forget(unsigned uid) {
     int dropped = 0; for (int i = count - 1; i >= 0; i--) if (entries[i].uid == uid) { drop_entry(i); dropped++; }
     for (int i = 0; i < CAPTURES; i++) if (captures[i].fd >= 0 && captures[i].uid == uid) capture_end(&captures[i], false);
+    if (uid == aurora_session_active_uid()) aurora_host_drop_text_selection();
     if (dropped) { printf("[64] AURORA CLIPBOARD forgotten uid=%u entries=%d (session ended)\n", uid, dropped); fflush(stdout); }
 }
 

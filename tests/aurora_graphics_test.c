@@ -159,7 +159,7 @@ static void toolkit(void) {
 static void clock_and_numbers(void) {
     struct timespec before, after; struct tm utc_before, utc_after; rtc_time_t actual;
     assert(!clock_gettime(CLOCK_REALTIME, &before)); rtc_read(&actual); assert(!clock_gettime(CLOCK_REALTIME, &after));
-    assert(gmtime_r(&before.tv_sec, &utc_before) && gmtime_r(&after.tv_sec, &utc_after));
+    assert(localtime_r(&before.tv_sec, &utc_before) && localtime_r(&after.tv_sec, &utc_after));
     bool matched = false;
     for (unsigned i = 0; i < 2; i++) {
         struct tm* utc = i ? &utc_after : &utc_before;
@@ -347,7 +347,18 @@ static void damage_presentation(void) {
         }
     }
     aurora_canvas(NULL,0,0);
-    puts("PASS damage presenter: clipped rectangles copy exactly the reported bytes with padded-stride canaries; cursor draw/restore leaves the canvas unchanged and matches the reference sprite");
+    {   /* at every display scale and position the pointer stays inside its box and leaves nothing behind */
+        enum { SIDE = 240 }; static uint32_t scene[SIDE*SIDE],before[SIDE*SIDE],kept[AURORA_CURSOR_SAVE]; const int scales[]={120,150,180,210,240,360};
+        for(int i=0;i<SIDE*SIDE;i++)scene[i]=before[i]=(uint32_t)i*2654435761U>>8;
+        for(unsigned k=0;k<sizeof(scales)/sizeof(*scales);k++)for(int at=0;at*scales[k]/120<SIDE+8;at++)for(int arrow=0;arrow<2;arrow++){
+            int left,top,w,h;aurora_canvas_scaled(scene,SIDE,SIDE,scales[k]);aurora_cursor_box(at,at,arrow!=0,&left,&top,&w,&h);assert(w>0&&h>0);
+            aurora_cursor_draw_scaled(at,at,arrow!=0,kept);
+            for(int y=0;y<SIDE;y++)for(int x=0;x<SIDE;x++)if(x<left||x>=left+w||y<top||y>=top+h)assert(scene[y*SIDE+x]==before[y*SIDE+x]);
+            aurora_cursor_restore_scaled(at,at,arrow!=0,kept);assert(!memcmp(scene,before,sizeof(scene)));
+        }
+        aurora_canvas(NULL,0,0);
+    }
+    puts("PASS damage presenter: clipped rectangles copy exactly the reported bytes with padded-stride canaries; cursor draw/restore leaves the canvas unchanged and matches the reference sprite, at every display scale");
 }
 
 int main(int argc, char** argv) {

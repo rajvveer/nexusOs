@@ -32,21 +32,21 @@ Graphics options are `cpu` (default), `virgl` and `venus`. Venus requires a conf
 
 | Task | How |
 | --- | --- |
-| Navigate | Ctrl+L opens a folder by path. Use ~ for home. Left and Right move through the last 32 folders. Backspace goes up. Alt+Home opens home. |
-| Edit Notes | Shift+arrows select text. Ctrl+arrows move by word. Ctrl+A selects all. Ctrl+C, Ctrl+X and Ctrl+V work within one Notes window. Click a line number to select the line. |
-| Find in Notes | Ctrl+F starts a search. Enter and Up move between matches. Esc closes search. Direct UTF-8 keyboard input is supported. Case folding applies to ASCII. |
-| Undo and save | Ctrl+Z undoes. Ctrl+Y or Ctrl+Shift+Z redoes. History holds up to 256 edits or 8 MiB. Ctrl+S saves. To discard unsaved edits, press Ctrl+D then Enter. Esc cancels. |
+| Navigate | Ctrl+L opens a folder by path, with Tab to complete it. Use ~ for home. Alt+Left and Alt+Right move through the visited folders. Backspace or Alt+Up goes up. Alt+Home opens home. |
+| Write notes | Notes keeps a notebook in Documents/Notes and saves by itself. Ctrl+N starts a note. Ctrl+Shift+F searches all notes. A text file opened from Files is edited in place and saved with Ctrl+S. |
+| Find in Notes | Ctrl+F finds, Ctrl+H replaces. Enter goes to the next match. Esc closes the search. |
+| Undo | Ctrl+Z undoes in Notes, Paint and Files. Ctrl+Y or Ctrl+Shift+Z redoes in Notes and Paint. |
 | View images | Open a PNG, JPEG or BMP in [Photos](PHOTOS.md). Use R to rotate, the wheel to zoom and F to fit. |
-| Open Terminal | Ctrl+Alt+T, then **Open Shell** or type `shell`. Use `exit` to return. |
+| Open Terminal | Ctrl+Alt+T. Ctrl+Shift+T opens a tab, Ctrl+Shift+F searches the output. |
 | Inspect processes | Ctrl+Space, search for Activity Monitor and press Enter. Filter by name or PID, sort from the headings, pause or refresh. CPU usage covers all cores. |
-| Move between workspaces | Hold Super while scrolling, or use Super+1 through Super+4. F3 opens the overview. |
-| Manage files | Ctrl+N creates a folder. F2 renames. Ctrl+C, Ctrl+X and Ctrl+V work in the same Files window. Move stays on one filesystem. Copies omit Trash and reject links and special files. |
-| Recover a file | Delete and confirm, then Ctrl+B in the original folder. Enter restores the selected item. Backspace returns. Existing names are preserved. |
-| Search | Ctrl+F searches names. Ctrl+G searches text in the current directory, up to 256 KiB per file and 16 MiB total. Both searches examine up to 8,192 entries. Esc clears. |
+| Move between workspaces | Hold Super while scrolling, or use Super+1 through Super+4. Super+W opens the overview. |
+| Manage files | Ctrl+N creates a folder. F2 renames. Ctrl+C, Ctrl+X and Ctrl+V copy and move, dragging onto a folder moves (with Ctrl: copies). Space shows the details. Ctrl+Z undoes the last change. |
+| Recover a file | Delete moves to the Trash. Ctrl+B opens it, a right click on an item puts it back. Existing names are preserved. |
+| Search | Ctrl+F searches names. Ctrl+G searches text in the files of the folder. Esc clears. |
 | Extract | Ctrl+E or open a ZIP or RAR archive. Stored and DEFLATE ZIP are supported with zlib. RAR requires libarchive.so.13. Extraction requires a new destination, with limits of 4,096 entries and 512 MiB. |
 | Inspect or launch | Info shows type, size and mode. Opening a detected executable x86-64 ELF with execute permission prepares its path in Terminal. Review and press Enter to run, or Esc to cancel. For detected x86-64 type 2 AppImages, Files proposes [extract-and-run](https://docs.appimage.org/user-guide/troubleshooting/fuse.html) in Terminal. This depends on the bundled runtime and enough guest temporary space. Mach-O detection reports an unsupported macOS program. Header detection cannot establish binary compatibility. |
 
-The interactive terminal supports ASCII and a subset of VT controls. It uses Bash or sh if installed. In the native runner, `isolate PROGRAM [ARGS]` creates user, network and System V IPC namespaces for a non-root command, maps the caller's IDs and drops capabilities. In Bash use `/bin/aurora-app isolate PROGRAM [ARGS]`. The network namespace is loopback-only. Filesystems, process IDs, local sockets, environment and inherited descriptors are shared. This is for trusted development tools. Use the paired Docker VM for container images.
+The terminal uses Bash or sh if installed. In the native runner, `isolate PROGRAM [ARGS]` creates user, network and System V IPC namespaces for a non-root command, maps the caller's IDs and drops capabilities. In Bash use `/bin/aurora-app isolate PROGRAM [ARGS]`. The network namespace is loopback-only. Filesystems, process IDs, local sockets, environment and inherited descriptors are shared. This is for trusted development tools. Use the paired Docker VM for container images.
 
 ## Recovery and hardware
 
@@ -56,9 +56,13 @@ GPU diagnostics identify the GeForce RTX 5070 (10de:2f04) and AMD Radeon integra
 
 ## Regression tests
 
+`test_aurora_apps.py` opens every built-in application, takes a screenshot of it, gives it random input and closes it.
+
 ```bat
 python -I tests/test_nexus_preview.py
 python -I tests/test_nexus_preview.py --disk PATH_TO_DISPOSABLE_DESKTOP_COPY.img
+python -I tests/test_aurora_apps.py --disk PATH_TO_DISPOSABLE_DESKTOP_COPY.img
+python -I tests/test_aurora_models.py
 python -I tests/test_aurora_archive.py
 python -I tests/test_aurora_notes.py
 python -I tests/test_aurora_files_history.py

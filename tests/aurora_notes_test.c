@@ -1,98 +1,66 @@
-/* Hosted editor tests. The disk backend has separate fault-injection coverage
- * in aurora_extra_test.c. This fixture never opens a file or connection. */
-#undef NDEBUG
-#include <assert.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <stdio.h>
-#include <string.h>
+/* Aurora Notes: the real application on a window host in memory (aurora_app_host.h): editing, undo, search and replace,
+ * one text file, and the notebook. Faults while saving: aurora_backend_test.c. Run by tests/test_aurora_notes.py. */
+#define HOST_RECORDS_STARTS
+#include "aurora_app_host.h"
+#include "../arch/x86_64/aurora_notes.c"
 
-static char *text,message[256],path[128]="/tmp/notes.txt";
-static size_t cursor,length,capacity;
-static int scroll,view_rows,view_cols;
-static bool load_failed,dirty,discard,closed,fail_save,fail_reserve;
-static size_t line_start(size_t at){while(at&&text[at-1]!='\n')at--;return at;}
-static size_t line_end(size_t at){while(at<length&&text[at]!='\n')at++;return at;}
-static bool reserve(size_t n){
-    if(fail_reserve)return false;
-    if(n>capacity){text=realloc(text,n);assert(text);capacity=n;}
-    return true;
-}
-static bool notes_save(void){if(fail_save)return false;dirty=false;return true;}
-static void window_destroy(int id){assert(!id);closed=true;}
-static bool window_content_px(int id,int *x,int *y,int *w,int *h){
-    assert(!id);if(x)*x=1;if(y)*y=29;*w=702;*h=546;return true;
-}
-enum { UF_UI,APPUI_TEXT,APPUI_ACCENT,APPUI_SUBTLE,APPUI_BG,APPUI_ORANGE,APPUI_F_BODY,APPUI_F_SMALL,APPUI_F_BOLD };
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wunused-parameter"
-static int ui_text_width(const char *s,int f){return (int)strlen(s)*8;}
-static int appui_px_text_w(const char *s,int f){return (int)strlen(s)*8;}
-static void appui_px_field(int x,int y,int w,int h,const char *s,int c){}
-static void appui_px_button(int x,int y,int w,int h,const char *s,bool b){}
-static void appui_px_text(int x,int y,const char *s,int f,int c){}
-static void appui_px_text_r(int x,int y,const char *s,int f,int c){}
-static void appui_px_sep(int x,int y,int w){}
-static void appui_px_vsep(int x,int y,int h){}
-static void appui_px_fill(int x,int y,int w,int h,int c){assert(w>=0&&h>=0);}
-static void ui_text_n(int x,int y,const char *s,int n,int f,int c){assert(n>=0&&(size_t)n<=strlen(s));}
-static void ui_cell_glyph(int x,int y,char ch,int fg,int bg){assert(ch);}
-#pragma GCC diagnostic pop
-#include "../arch/x86_64/aurora_notes.h"
+static void expect(const char* text) { if (area.len != strlen(text) || memcmp(area.text, text, area.len)) { fprintf(stderr, "text is \"%.*s\", expected \"%s\"\n", (int)area.len, area.text, text); abort(); } assert(area.cursor <= area.len && area.anchor <= area.len); }
+static void on_disk(const char* path, const char* text) { struct text_file f; size_t n; char* s = text_file_load(&f, path, &n); assert(s && f.existed && n == strlen(text) && !strcmp(s, text)); free(s); }
+static void write_file(const char* path, const char* text) { FILE* f = fopen(path, "we"); assert(f && fputs(text, f) >= 0 && !fclose(f)); }
+static void at_line(int line, size_t anchor, size_t cursor) { if (area.anchor != anchor || area.cursor != cursor) { fprintf(stderr, "line %d: selection %zu..%zu, expected %zu..%zu\n", line, area.anchor, area.cursor, anchor, cursor); abort(); } }
+#define at(anchor, cursor) at_line(__LINE__, anchor, cursor)
 
-static void key(int k){notes_key(0,(char)k);assert(strlen(text)==length&&cursor<=length);}
-static void type(const char *s){while(*s)key(*s++);}
-static void reset(const char *s){
-    notes_cleanup();
-    fail_save=fail_reserve=dirty=load_failed=closed=discard=false;
-    cursor=scroll=0;length=strlen(s);assert(reserve(length+1));strcpy(text,s);
+static void apart(void) { h_key(XKB_KEY_Left, 0); h_key(XKB_KEY_Right, 0); }      /* what is typed next is a change of its own to undo */
+
+static void typing(void) {
+    expect("test"); h_key(XKB_KEY_a, APP_CTRL); h_type("\xe0\xa4\xa8"); h_type("\xf0\x9f\x98\x80"); assert(area.len == 7); h_key(XKB_KEY_Left, 0); at(3, 3);       /* whole characters */
+    h_key(XKB_KEY_BackSpace, 0); assert(area.len == 4 && area.cursor == 0); h_key(XKB_KEY_Delete, 0); expect("");
+    while (area.undo_at) h_key(XKB_KEY_z, APP_CTRL); expect("test"); assert(!dirty() || area.version);
+    h_key(XKB_KEY_Home, APP_CTRL); h_type("one\ntwo "); expect("one\ntwo test"); h_key(XKB_KEY_s, APP_CTRL); assert(!dirty()); on_disk(file.path, "one\ntwo test");
+    apart(); h_type("x"); assert(dirty()); h_key(XKB_KEY_z, APP_CTRL); expect("one\ntwo test"); h_key(XKB_KEY_y, APP_CTRL); expect("one\ntwo xtest");
+    h_key(XKB_KEY_z, APP_CTRL); h_type("!"); h_key(XKB_KEY_y, APP_CTRL); expect("one\ntwo !test");             /* a new change ends the redo branch */
+    h_press(UNDO << 16); expect("one\ntwo test"); h_press(UI_ID(UNDO, 1)); expect("one\ntwo !test"); h_press(SAVE << 16); on_disk(file.path, "one\ntwo !test");
 }
-static void draw(void){notes_draw(0,0,0,0,0);}
-int main(void){
-    reset("test");
-    key(1);aurora_notes_input("\xe0\xa4\xa8");aurora_notes_input("\xf0\x9f\x98\x80");
-    assert(cursor==7&&length==7);key(0x82);assert(cursor==3);
-    key(6);aurora_notes_input("\xe0\xa4\xa8");assert(note.matched&&note.match==0);
-    key('\b');assert(!note.query[0]);key(27);key(26);assert(length==3);
-    key(26);assert(!strcmp(text,"test"));
-    reset("original");
-    type("aurora native notes\n");key(19);
-    type("saved twice\n");key(19);
-    assert(!strcmp(text,"aurora native notes\nsaved twice\noriginal")&&!dirty);
-    key(26);assert(dirty);key(25);assert(!dirty);
-    key(26);key('!');key(25);assert(dirty&&!strcmp(text,"aurora native notes\nsaved twice!original"));
-    fail_save=true;key(19);assert(dirty);key(26);assert(dirty);
-    fail_save=false;key(19);assert(!dirty);
-    type("word");key(26);assert(!dirty);key(25);assert(dirty);
-    reset("old");type("new");fail_save=true;key(19);key(26);assert(dirty&&!strcmp(text,"old"));
-    reset("abc def\nxy\n12345678");
-    key(0xa3);assert(cursor==4);key(0x85);key(0x81);assert(cursor==10);
-    key(0x81);assert(cursor==18);key(0xa4);assert(!cursor);
-    key(0x93);key(0x93);key(3);key(0xa5);key(22);
-    assert(!strcmp(text,"abc def\nxy\n12345678ab"));key(26);assert(!dirty);
-    key(1);key(24);assert(!length);key(22);assert(!strcmp(text,"abc def\nxy\n12345678"));
-    key(1);fail_reserve=true;key('!');assert(!strcmp(text,"abc def\nxy\n12345678"));
-    fail_reserve=false;key('!');assert(!strcmp(text,"!"));key(26);assert(length==19);
-    reset("Hello\nthere\nhELLo");
-    key(6);type("hell");assert(note.matched&&cursor==0);key('\n');assert(cursor==12);
-    key('\n');assert(!cursor);key(0x80);assert(cursor==12);key('x');assert(!note.matched);
-    key('\b');assert(note.matched);draw();key(27);assert(!note.search&&!dirty);
-    reset("a\xc3\xa9\xf0\x9f\x8c\x8d\r\nz");
-    key(0x83);key(0x83);assert(cursor==3);key(127);assert(cursor==3&&length==6);
-    key(26);draw();assert(length==10);key(0x85);assert(cursor==7);
-    key(0x83);assert(cursor==9);key('\b');assert(length==8);key(26);assert(length==10);
-    reset("one\ntwo\n");draw();notes_click(0,NOTE_LEFT+8,NOTE_TOP+NOTE_STEP);assert(cursor==5);
-    notes_click(0,12,NOTE_TOP);assert(note_lo()==0&&note_hi()==4);
-    notes_click(0,550,20);assert(note.search);notes_click(0,640,20);assert(!note.search);
-    reset("");for(int i=0;i<300;i++)key('\n');
-    draw();assert(scroll>0);notes_scroll(-12);int at=scroll;draw();assert(scroll==at);
-    for(int i=0;i<300;i++)key(26);
-    assert(length==300-NOTE_EDITS&&dirty);
-    key(4);assert(!closed&&note.confirm);key(27);assert(!closed&&!note.confirm);
-    key(4);key('\n');assert(discard&&closed);
-    reset("locked");load_failed=true;key(1);key('x');key(127);assert(!dirty&&!strcmp(text,"locked"));
-    notes_cleanup();free(text);
-    puts("PASS Aurora Notes: history, branches, save point, selection, search, navigation, UTF-8, scrolling, discard prompt");
-    return 0;
+static void selecting(void) {
+    h_key(XKB_KEY_a, APP_CTRL); h_type("abc def\nxy\n12345678"); h_key(XKB_KEY_Home, APP_CTRL);
+    h_key(XKB_KEY_Right, APP_CTRL); assert(area.cursor == 4 || area.cursor == 3); h_key(XKB_KEY_End, 0); at(7, 7); h_key(XKB_KEY_Down, 0); at(10, 10);
+    h_key(XKB_KEY_Down, 0); assert(area.cursor > 14 && area.cursor < 19); h_key(XKB_KEY_Home, APP_CTRL); at(0, 0);      /* the wished column stays */
+    h_key(XKB_KEY_Right, APP_SHIFT); h_key(XKB_KEY_Right, APP_SHIFT); at(0, 2); h_key(XKB_KEY_c, APP_CTRL); assert(host.clipboard_size == 2 && !memcmp(host.clipboard, "ab", 2));
+    h_key(XKB_KEY_End, APP_CTRL); h_key(XKB_KEY_v, APP_CTRL); expect("abc def\nxy\n12345678ab"); h_key(XKB_KEY_a, APP_CTRL); h_key(XKB_KEY_x, APP_CTRL); expect(""); h_key(XKB_KEY_v, APP_CTRL); expect("abc def\nxy\n12345678ab");
+    h_drag_to(area.x + 3, area.y + 12, area.x + area.w - 20, area.y + 12); at(0, 7);                           /* with the mouse, one row */
+    host.clicks = 2; h_press_at(area.x + 4, area.y + 12); host.clicks = 1; at(0, 3);                           /* a double click takes the word */
+    h_key(XKB_KEY_Escape, 0); assert(area.anchor == area.cursor);
+}
+static void searching(void) {
+    h_key(XKB_KEY_a, APP_CTRL); h_type("Hello\nthere\nhELLo"); h_key(XKB_KEY_Home, APP_CTRL); h_key(XKB_KEY_f, APP_CTRL); assert(finding && focus == FINDING);
+    h_type("hell"); assert(match_count == 2 && match_at == 1); h_type("\n"); assert(match_at == 2); h_press(UI_ID(FIND_STEP, 1)); assert(match_at == 1); h_press(UI_ID(FIND_STEP, 0)); assert(match_at == 2);
+    h_type("x"); assert(!match_count); h_key(XKB_KEY_BackSpace, 0); assert(match_count == 2);
+    h_key(XKB_KEY_h, APP_CTRL); assert(swapping); h_press(SWAP_TEXT << 16); h_type("J"); h_press(UI_ID(SWAP, 1)); expect("Jo\nthere\nJo"); h_key(XKB_KEY_z, APP_CTRL); expect("Hello\nthere\nhELLo");
+    h_key(XKB_KEY_Escape, 0); assert(!finding && !swapping && focus == EDITOR);
+}
+static void one_file(const char* home) {
+    char path[PATH_MAX]; snprintf(path, sizeof(path), "%s/one.txt", home); write_file(path, "test"); assert(notes_app_open(path) >= 0); h_frame();
+    typing(); selecting(); searching();
+    h_key(XKB_KEY_s, APP_CTRL); write_file(path, "external"); h_type("mine"); h_key(XKB_KEY_s, APP_CTRL); assert(dirty()); on_disk(path, "external");      /* never over somebody else's change */
+    window_destroy(0); h_frame(); assert(!host.closed && ui_asking()); h_key(XKB_KEY_Escape, 0); assert(!host.closed && !ui_asking()); window_destroy(0); h_frame(); h_type("\n"); assert(host.closed); on_disk(path, "external");
+    host_close();
+}
+static void notebook_test(const char* home) {
+    char path[PATH_MAX], old[PATH_MAX]; snprintf(path, sizeof(path), "%s/notes.txt", home); write_file(path, "The old single note\n");
+    assert(notes_app_open(NULL) >= 0); h_frame(); assert(notebook && note_count == 1); expect("The old single note\n");
+    h_key(XKB_KEY_n, APP_CTRL); expect(""); h_type("Shopping: milk/eggs\nbread"); h_settle(!dirty()); assert(note_count == 2);                          /* saved by itself, named after its title */
+    snprintf(old, sizeof(old), "%s/Documents/Notes/Shopping milk eggs.txt", home); on_disk(old, "Shopping: milk/eggs\nbread");
+    h_key(XKB_KEY_Home, APP_CTRL); h_key(XKB_KEY_End, APP_SHIFT); h_type("Party"); h_settle(!dirty()); snprintf(path, sizeof(path), "%s/Documents/Notes/Party.txt", home); on_disk(path, "Party\nbread"); assert(access(old, F_OK));    /* a new title renames the file */
+    h_press(NEW << 16); h_settle(!dirty()); assert(note_count == 2); h_press(UI_ID(NOTE, 0)); expect("Party\nbread");                                     /* an empty note leaves nothing behind */
+    h_press(SEARCH << 16); h_type("single"); int shown = 0; for (int i = 0; i < note_count; i++) shown += notes[i].shown; assert(shown == 1); h_type("\n"); expect("The old single note\n"); h_press(SEARCH_CLEAR << 16);
+    for (int i = 0; i < note_count; i++) if (!strcmp(notes[i].path, path)) { h_press(UI_ID(NOTE, i)); break; } expect("Party\nbread");
+    menu_pick(M_DELETE); h_frame(); assert(ui_asking()); h_type("\n"); assert(access(path, F_OK) && note_count == 1); expect("The old single note\n");
+    h_key(XKB_KEY_plus, APP_CTRL); assert(area.px == 16); h_key(XKB_KEY_0, APP_CTRL); assert(area.px == 15);
+    window_destroy(0); assert(host.closed); host_close();
+}
+int main(void) {
+    char home[] = "/tmp/notes-XXXXXX"; assert(mkdtemp(home) && !setenv("HOME", home, 1)); unsetenv("XDG_DATA_HOME");
+    pid_t pid = fork(); assert(pid >= 0); if (!pid) { one_file(home); fflush(stdout); _exit(0); }        /* the application is made to be opened once per process */
+    int status; assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    notebook_test(home); puts("AURORA NOTES TEST PASSED"); fflush(stdout); return 0;
 }

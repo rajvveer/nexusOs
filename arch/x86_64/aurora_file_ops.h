@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -40,6 +41,9 @@ static inline int af_trash(const char *dir,const char *leaf,bool restore) {
     if (!S_ISDIR(st.st_mode)) return af_fail(ENOTDIR);
     return restore ? af_move(stored,live) : af_move(live,stored);
 }
+/* A caller that shows progress shares these counters with the process that copies. */
+struct af_progress { volatile uint64_t done,total; volatile int cancel; };
+static struct af_progress *af_watch;
 static inline int af_write(int fd,const void *buf,size_t size) {
     const char *p=buf;
     while (size) {
@@ -85,6 +89,10 @@ static int af_copy_node(int parent,const char *src,int target,const char *name,u
                 if (n<0 && errno==EINTR) continue;
                 if (!n) break;
                 if (n<0 || af_write(out,buf,(size_t)n)) rc=-1;
+                else if (af_watch) {
+                    af_watch->done+=(uint64_t)n;
+                    if (af_watch->cancel) rc=af_fail(ECANCELED);
+                }
             }
             free(buf);
             if (!rc) rc=fsync(out);

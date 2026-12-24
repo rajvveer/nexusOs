@@ -1,4 +1,4 @@
-/* Execute inside the scratch directory created by aurora_extra_test.c. */
+/* Execute inside the scratch directory created by aurora_backend_test.c. */
 static void file_tests(const char *folder) {
     char src[PATH_MAX],sub[PATH_MAX],dst[PATH_MAX],copy[PATH_MAX],bin[PATH_MAX],renamed[PATH_MAX];
     assert(!af_name("../x") && !af_name("..") && !af_name(".") && !af_name("") && !af_name("x\\y"));
@@ -14,13 +14,10 @@ static void file_tests(const char *folder) {
     elf[18]=3;assert(file_header(elf,sizeof(elf))==FILE_ELF);
     assert(file_header((const unsigned char *)"PK\003\004",4)==FILE_ZIP);
     assert(file_header((const unsigned char *)"MZ",2)==FILE_WIN);
-    char line[256],*av[3],literal[]="/path with spaces/\"test\" \\ $x";
-    assert(!file_command(line,sizeof(line),literal));
-    assert(arguments(line,av,3)==1 && !strcmp(av[0],literal));
-    assert(file_command(line,sizeof(line),"/path\nfile")<0);
-    assert(file_command(line,5,literal)<0);
-    assert(!launch_command(line,sizeof(line),literal,FILE_APPIMAGE));
-    assert(arguments(line,av,3)==2 && !strcmp(av[0],literal) && !strcmp(av[1],"--appimage-extract-and-run"));
+    char line[256],literal[]="/with spaces/$(id) `id` \"x\" it's";
+    assert(!file_command(line,sizeof(line),literal) && !strcmp(line,"'/with spaces/$(id) `id` \"x\" it'\\''s'"));
+    assert(file_command(line,sizeof(line),"/path\nfile")<0 && file_command(line,5,literal)<0);
+    assert(!launch_command(line,sizeof(line),"/a",FILE_APPIMAGE) && !strcmp(line,"'/a' --appimage-extract-and-run"));
     assert(launch_command(line,20,literal,FILE_APPIMAGE)<0);
     int fd=open(src,O_CREAT|O_EXCL|O_WRONLY,0600);
     char buf[8192]; memset(buf,'a',sizeof(buf));buf[8191]='B';
