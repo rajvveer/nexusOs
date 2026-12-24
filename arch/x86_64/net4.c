@@ -316,7 +316,10 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
     f->next = *link; *link = f; q->received += part; reasm_bytes += sizeof(*f) + part;
     if (!offset) { memcpy(q->header, p, ihl); q->header_length = ihl; }
     if (!q->last_seen || !q->header_length || q->received != q->total) return;
-    unsigned whole = q->header_length + q->total;
+    /* the lengths add up; the pieces must also lie end to end: one that came before the last fragment may reach beyond the total */
+    unsigned whole = q->header_length + q->total, at = 0;
+    for (struct fragment* g = q->fragments; g; g = g->next) { if (g->offset != at) break; at += g->length; }
+    if (at != q->total || whole > 65535) { reasm_free(q); return; }
     uint8_t* packet = (void*)arena_alloc(whole); if (!packet) { reasm_free(q); return; }
     memcpy(packet, q->header, q->header_length);
     for (struct fragment* g = q->fragments; g; g = g->next) memcpy(packet + q->header_length + g->offset, g->data, g->length);
