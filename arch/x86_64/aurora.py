@@ -257,6 +257,8 @@ def publish(disk,legacy,evidence,result_file,artifacts=None):
         (evidence/'chrome-desktop.args').write_bytes(chrome_arguments)
         (evidence/'desktop.args').write_bytes(b'--aurora\n')
         additions={**artifacts,'nexus/desktop.args':evidence/'desktop.args'}
+        # The desktop user cannot mount USB drives: Aurora starts these root services on a FAT32 disk (aurora_netstatus.c)
+        additions.update({'usr/libexec/'+name:OUT/(name+'.elf') for name in ('nexus-diskd','nexus-polkitd','nexus-auth') if (OUT/(name+'.elf')).is_file()})
         if 'nexus/chrome-desktop.args' not in before:additions['nexus/chrome-desktop.args']=evidence/'chrome-desktop.args'
         elif before['nexus/chrome-desktop.args']['sha256']!=hashlib.sha256(chrome_arguments).hexdigest():raise ValueError('Chrome argument backup mismatch')
         if fat.edit(['fatput',str(staging),*[value for guest,path in additions.items() for value in ('put',str(path),guest)]])!=0:raise ValueError('Runtime staging failed')
