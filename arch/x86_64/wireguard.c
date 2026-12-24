@@ -250,10 +250,29 @@ static bool consume_response(struct wg_device* w, const uint8_t* msg, unsigned l
 }
 
 /* ---- handshake: responder ---- */
+/* A token bucket kept as one time stamp: at most one event per `interval` on average, `burst` at once. */
+static bool paced(uint64_t* next, uint64_t now, uint64_t interval, unsigned burst) {
+    uint64_t at = *next > now ? *next : now;
+    if (at - now > interval * (burst - 1)) return false;
+    *next = at + interval; return true;
+}
+/* Every initiation with a good mac1 costs a curve operation under the kernel lock, and there are no cookie replies: 20 a
+ * second from one address (IPv6: one /64), 5 at once, as Linux's ratelimiter.c, and 500 a second in all. */
+static bool initiation_allowed(const struct ip6a* source) {
+    static struct { struct ip6a net; uint64_t next; } from[64]; static uint64_t all;
+    struct ip6a net = *source; if (!ip6a_is4(source)) memset(net.b + 8, 0, 8);
+    unsigned slot = 0; uint64_t now = native_clock_ns();
+    for (unsigned i = 0; i < 64; i++) {
+        if (from[i].next && ip6a_eq(&from[i].net, &net)) { slot = i; break; }
+        if (from[i].next < from[slot].next) slot = i;   /* else the entry that is free first */
+    }
+    if (!from[slot].next || !ip6a_eq(&from[slot].net, &net)) { from[slot].net = net; from[slot].next = 0; }
+    return paced(&from[slot].next, now, 50000000ULL, 5) && paced(&all, now, 2000000ULL, 50);
+}
 static bool consume_initiation(struct wg_device* w, const uint8_t* msg, unsigned length, const struct inet_rx_info* info) {
     if (length != 148 || !w->has_private) return false;
     uint8_t mac[16]; blake2s(mac, 16, w->mac1_key, 32, msg, 116);
-    if (!wg_equal(mac, msg + 116, 16)) return false;
+    if (!wg_equal(mac, msg + 116, 16) || !initiation_allowed(&info->src)) return false;
     uint8_t chain[32], hash[32]; initial_chain(chain, hash, w->public_key);
     const uint8_t* e_i = msg + 8;
     kdf(chain, NULL, NULL, chain, e_i, 32); mix_hash(hash, e_i, 32);
@@ -327,6 +346,32 @@ static bool replay_ok(struct wg_keypair* k, uint64_t counter) {
     if (k->recv_window & bit) return false;                                       /* replayed */
     k->recv_window |= bit; return true;
 }
+/* Decrypted packets wait here for the network poll (network.c). Delivered inside the call that decrypted them, a message
+ * within a message within a message ... would nest one level of the kernel stack each. */
+#define WG_RX_SLOTS 256
+#define WG_RX_BYTES (4U << 20)
+struct wg_received { struct netdev* dev; uint8_t* data; unsigned bytes, length; uint16_t protocol; };
+static struct wg_received received[WG_RX_SLOTS];
+static unsigned received_head, received_count, received_bytes;
+void native_network_kick(void);
+bool wireguard_rx_pending(void) { return received_count != 0; }
+/* True: the queue took `plain` (an arena block of `bytes`); false: it is full. */
+static bool queue_received(struct netdev* dev, uint8_t* plain, unsigned bytes, unsigned length, uint16_t protocol) {
+    if (received_count == WG_RX_SLOTS || received_bytes + bytes > WG_RX_BYTES) return false;
+    received[(received_head + received_count) % WG_RX_SLOTS] = (struct wg_received){dev, plain, bytes, length, protocol};
+    netdev_retain(dev); received_bytes += bytes;
+    if (!received_count++) native_network_kick();
+    return true;
+}
+void wireguard_rx_flush(void) {
+    for (unsigned n = received_count; n; n--) {   /* packets queued while these are delivered wait for the next pass */
+        struct wg_received r = received[received_head];
+        received_head = (received_head + 1) % WG_RX_SLOTS; received_count--; received_bytes -= r.bytes;
+        if (r.dev->present && (r.dev->flags & IFF_UP)) netdev_input_l3(r.dev, r.data, r.length, r.protocol, 0);
+        else r.dev->stats.rx_dropped++;
+        netdev_release(r.dev); arena_free((uint64_t)r.data, r.bytes);
+    }
+}
 static bool consume_data(struct wg_device* w, const uint8_t* msg, unsigned length, const struct inet_rx_info* info) {
     if (length < 32) return false;
     uint32_t receiver = le32(msg + 4); uint64_t counter = le64(msg + 8);
@@ -354,8 +399,8 @@ static bool consume_data(struct wg_device* w, const uint8_t* msg, unsigned lengt
         else if ((plain[0] >> 4) == 6 && plain_length >= 40) { real = 40u + be16(plain + 4); memcpy(&source, plain + 8, 16); }
         bool allowed = false;
         if (real && real <= plain_length) for (unsigned i = 0; i < p->allowed_count; i++) if (prefix_match(&p->allowed[i], &source, v4)) allowed = true;
-        if (allowed && (w->dev->flags & IFF_UP)) netdev_input_l3(w->dev, plain, real, v4 ? ETH_TYPE_IPV4 : ETH_TYPE_IPV6, 0);
-        else w->dev->stats.rx_dropped++;   /* cryptokey routing: not one of the peer's addresses */
+        if (allowed && (w->dev->flags & IFF_UP) && queue_received(w->dev, plain, plain_length, real, v4 ? ETH_TYPE_IPV4 : ETH_TYPE_IPV6)) return true;
+        w->dev->stats.rx_dropped++;   /* cryptokey routing: not one of the peer's addresses (or the queue is full) */
     }
     arena_free((uint64_t)plain, plain_length ? plain_length : 1);
     return true;

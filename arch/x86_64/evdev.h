@@ -64,4 +64,12 @@ int evdev_input_number(const struct evdev* device);                             
 void uinput_init(void);
 void evdev_poll(uint64_t now);                                                    /* effect durations */
 bool evdev_is_joystick(const struct evdev_desc* desc);
+/* desk3b: a direct-touch multitouch device (INPUT_PROP_DIRECT + ABS_MT_POSITION_X/Y): Aurora reads it itself
+ * (aurora_touch.c), so it never feeds the console pointer. */
+enum { ABS_MT_SLOT = 0x2F, ABS_MT_TOUCH_MAJOR = 0x30, ABS_MT_POSITION_X = 0x35, ABS_MT_POSITION_Y = 0x36, ABS_MT_TRACKING_ID = 0x39, ABS_MT_TOOL_Y = 0x3D,
+       BTN_TOUCH = 0x14A, INPUT_PROP_DIRECT = 1 };
+#define EVDEV_MT_SLOTS 16
+static inline bool evdev_is_touchscreen(const struct evdev_desc* d) {
+    return evdev_test_bit(d->prop, INPUT_PROP_DIRECT) && evdev_test_bit(d->abs, ABS_MT_POSITION_X) && evdev_test_bit(d->abs, ABS_MT_POSITION_Y);
+}
 #endif

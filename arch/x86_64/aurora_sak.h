@@ -3,9 +3,10 @@
  * it: keys an input method injects (zwp_virtual_keyboard_v1) go straight to the focused application.
  *   - the focused window is the genuine authentication dialog (its process runs Aurora's own /bin/aurora-app
  *     authenticate, checked through /proc when its Wayland connection was made - not anything the client says -, with
- *     no LD_PRELOAD / LD_LIBRARY_PATH / LD_AUDIT, and the dialog makes itself non-dumpable once connected, so another
- *     process of the user cannot ptrace it or read its memory): a banner confirms it and names the requesting
- *     application and the action;
+ *     no LD_PRELOAD / LD_LIBRARY_PATH / LD_AUDIT, no debugger and in Aurora's own namespaces, and the dialog makes itself
+ *     non-dumpable once connected, so another process of the user cannot ptrace it or read its memory): a banner
+ *     confirms it and says, in the dialog's own words (aurora_authtext.h), which application wants to do what: the
+ *     account operation or the program that would run as root, not the description its starter gave;
  *   - anything else (another window, a full-screen look-alike, nothing): the real lock screen comes up at once, saying
  *     that the window was not a NexusOS dialog;
  *   - on the lock screen or the greeter: it confirms that this is the NexusOS lock screen.

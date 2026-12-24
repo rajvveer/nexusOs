@@ -3,6 +3,10 @@
 #define HOST_RECORDS_STARTS
 #include "aurora_app_host.h"
 #include "../arch/x86_64/aurora_files.c"
+#include "../arch/x86_64/nexus_diskd.h"
+bool diskd_request(const char* request, const char* key, char* reply, size_t size, bool interactive, const char* app) {   /* no disk service here */
+    (void)request; (void)key; (void)interactive; (void)app; snprintf(reply, size, "ERROR no service"); return false;
+}
 
 static int named(const char* name) { for (int i = 0; i < item_count; i++) if (!strcmp(items[i].name, name)) return i; return -1; }
 static bool exists(const char* path) { struct stat st; return !lstat(path, &st); }

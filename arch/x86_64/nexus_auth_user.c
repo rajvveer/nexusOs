@@ -6,15 +6,20 @@
  *   nexus-auth useradd USER FULLNAME ADMIN  stdin: CALLER NEW        an administrator: new account, private group, /home/USER
  *   nexus-auth userdel USER                 stdin: CALLER            an administrator, not the caller's account (home kept)
  *   nexus-auth admin USER 0|1               stdin: CALLER            an administrator: sudo group membership
- * (stdin: one value per line). The caller is the real user ID. A wrong password costs two seconds; five wrong ones for
- * an account within 15 minutes stop its checks for 60 s (AURORA_AUTH_THROTTLED; tally in /var/lib/nexus-auth, checks of
- * one account serialised), so neither the verify oracle nor parallel helpers allow fast guessing. /etc/passwd, group
- * and shadow are rewritten whole under /etc/.pwd.lock (write, fsync, rename). Nothing is read from the environment
- * (and the kernel runs set-ID programs in secure mode: AT_SECURE, so ld.so ignores LD_PRELOAD / LD_LIBRARY_PATH). */
+ * (stdin: one value per line). The caller is the real user ID the program was started with; main() remembers it and then
+ * takes root for all three, because the owner of any of them could signal the helper: skip the delay, or stop it while it
+ * holds an account's lock. A wrong password costs two seconds; five wrong ones for an account within 15 minutes stop its
+ * checks for 60 s (AURORA_AUTH_THROTTLED; tally in /var/lib/nexus-auth, checks of one account serialised), so neither
+ * the verify oracle nor parallel helpers allow fast guessing. A try is counted before its password is looked at.
+ * /etc/passwd, group and shadow are rewritten whole under /etc/.pwd.lock (write, fsync, rename). Nothing is read from
+ * the environment (and the kernel runs set-ID programs in secure mode: AT_SECURE, so ld.so ignores LD_PRELOAD /
+ * LD_LIBRARY_PATH), and what else the caller could leave behind is put back first (privileged.h). */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,11 +27,14 @@
 #include <time.h>
 #include <unistd.h>
 #include "aurora_auth.h"
+#include "privileged.h"
 
-static char input[3][512];
+static uid_t caller_uid; static char message[160], input[3][512];
 static int read_lines(int count) {   /* stdin lines (bounded), newline removed */
     static char buffer[1600]; size_t used = 0; ssize_t n;
+    alarm(60);   /* the caller cannot end a helper that nobody feeds */
     while (used < sizeof(buffer) - 1 && (n = read(0, buffer + used, sizeof(buffer) - 1 - used)) > 0) used += (size_t)n;
+    alarm(0); sigset_t all; sigfillset(&all); sigprocmask(SIG_SETMASK, &all, NULL);   /* from here on nothing ends a check, its delay or a change of /etc half-way (terminal keys, alarms) */
     buffer[used] = 0; char* p = buffer;
     for (int i = 0; i < count; i++) {
         char* end = strchr(p, '\n'); if (!end) end = p + strlen(p);
@@ -36,21 +44,30 @@ static int read_lines(int count) {   /* stdin lines (bounded), newline removed *
     memset(buffer, 0, sizeof(buffer)); return 0;
 }
 static void wipe(void) { memset(input, 0, sizeof(input)); }
-static int fail(int code) { wipe(); if (code == AURORA_AUTH_WRONG) sleep(2); return code; }
+static int fail(int code) { wipe(); if (code == AURORA_AUTH_WRONG) for (unsigned left = 2; left;) left = sleep(left); return code; }
 static bool valid_name(const char* name) {
     if (!name[0] || strlen(name) > 31 || !(islower((unsigned char)name[0]) || name[0] == '_')) return false;
     for (const char* p = name; *p; p++) if (!(islower((unsigned char)*p) || isdigit((unsigned char)*p) || *p == '_' || *p == '-')) return false;
     return true;
 }
 static bool valid_text(const char* text) { for (const char* p = text; *p; p++) if (*p == ':' || *p == '\n' || *p == ',' || (unsigned char)*p < 32) return false; return strlen(text) <= 64; }
-static bool caller(struct aurora_user* u) { return aurora_user_by_uid(getuid(), u) || (getuid() == 0 && aurora_user_find("root", u)); }
-/* Failed-password tally of one account (like pam_faillock), held locked until the helper exits (after the delay). */
+static bool caller(struct aurora_user* u) { return aurora_user_by_uid(caller_uid, u) || (caller_uid == 0 && aurora_user_find("root", u)); }
+/* Failed-password tally of one account (like pam_faillock), held locked until the helper exits (after the delay). The
+ * try is written down as a wrong one first and taken back when the password was right: whatever ends the helper or makes
+ * a later write fail, no guess is free. One record of a fixed size, one write: it is there or it is not. */
 #define TALLY_DIR "/var/lib/nexus-auth"
-static int tally_fd = -1; static unsigned tally_count; static long tally_last;
+#define TALLY_RECORD 32
+static int tally_fd = -1; static bool tally_counted; static unsigned tally_count; static long tally_last;
+static bool tally_write(unsigned count, long last) {
+    char text[TALLY_RECORD + 1]; snprintf(text, sizeof(text), "%-10u %-20ld\n", count, last);
+    return pwrite(tally_fd, text, TALLY_RECORD, 0) == TALLY_RECORD;
+}
+static void folder(const char* path, mode_t mode) { if (!mkdir(path, mode)) chmod(path, mode); }   /* (the umask is 077) */
 static int tally_begin(const char* user) {
     if (geteuid() != 0) return AURORA_AUTH_OK;   /* not privileged (FAT root): /etc/shadow is readable anyway */
     if (!valid_name(user)) return AURORA_AUTH_INVALID;
-    mkdir("/var", 0755); mkdir("/var/lib", 0755); mkdir(TALLY_DIR, 0700);
+    struct aurora_user known; if (!aurora_user_find(user, &known) && strcmp(user, "nexus")) return AURORA_AUTH_UNKNOWN_USER;   /* no files for names nobody has */
+    folder("/var", 0755); folder("/var/lib", 0755); folder(TALLY_DIR, 0700);
     char path[96]; snprintf(path, sizeof(path), TALLY_DIR "/%s", user);
     tally_fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600); if (tally_fd < 0) return AURORA_AUTH_UNAVAILABLE;
     struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET}; bool held = false;
@@ -59,14 +76,14 @@ static int tally_begin(const char* user) {
     char text[64] = ""; ssize_t n = pread(tally_fd, text, sizeof(text) - 1, 0); text[n > 0 ? n : 0] = 0;
     if (sscanf(text, "%u %ld", &tally_count, &tally_last) != 2) tally_count = 0, tally_last = 0;
     long now = (long)time(NULL); if (now - tally_last > 900 || now < tally_last) tally_count = 0;
-    return tally_count >= 5 && now - tally_last < 60 ? AURORA_AUTH_THROTTLED : AURORA_AUTH_OK;
+    if (tally_count >= 5 && now - tally_last < 60) return AURORA_AUTH_THROTTLED;
+    if (!tally_write(tally_count < 1000000 ? tally_count + 1 : tally_count, now)) return AURORA_AUTH_UNAVAILABLE;   /* cannot be counted: not checked */
+    tally_counted = true; return AURORA_AUTH_OK;
 }
 static int tally_end(int result) {
-    if (tally_fd < 0 || (result != AURORA_AUTH_WRONG && result != AURORA_AUTH_OK)) return result;
-    if (result == AURORA_AUTH_WRONG) { tally_count++; tally_last = (long)time(NULL); } else tally_count = 0;
-    char text[64]; int n = snprintf(text, sizeof(text), "%u %ld\n", tally_count, tally_last);
-    if (ftruncate(tally_fd, 0) || pwrite(tally_fd, text, (size_t)n, 0) != n) return AURORA_AUTH_UNAVAILABLE;
-    return result;
+    if (!tally_counted || result == AURORA_AUTH_WRONG) return result;
+    bool right = result == AURORA_AUTH_OK;   /* (else no password was compared: the record is as before) */
+    return tally_write(right ? 0 : tally_count, tally_last) ? result : AURORA_AUTH_UNAVAILABLE;
 }
 static int checked_verify(const char* user, const char* password) {
     int r = tally_begin(user); return r != AURORA_AUTH_OK ? r : tally_end(aurora_auth_verify(user, password));
@@ -96,12 +113,32 @@ static char* slurp(const char* path) {   /* whole file ("" when missing), NULL o
 }
 static bool replace(const char* path, const char* text, mode_t mode, gid_t gid) {
     char temp[64]; snprintf(temp, sizeof(temp), "%s+", path);
-    int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, mode); if (fd < 0) return false;
-    size_t length = strlen(text); bool ok = write(fd, text, length) == (ssize_t)length;
-    ok = ok && !fchmod(fd, mode) && (!fchown(fd, 0, gid) || getuid() == geteuid()) && !fsync(fd);
-    close(fd);
+    if (unlink(temp) && errno != ENOENT) return false;   /* one that was left over keeps its group and its open readers */
+    int fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600); if (fd < 0) return false;
+    size_t length = strlen(text), done = 0; bool ok = true;
+    while (ok && done < length) { ssize_t n = write(fd, text + done, length - done); if (n > 0) done += (size_t)n; else ok = n < 0 && errno == EINTR; }
+    ok = ok && !fchown(fd, 0, gid) && !fchmod(fd, mode) && !fsync(fd);   /* the group first: until then only root can open it */
+    if (close(fd)) ok = false;
     if (!ok || rename(temp, path)) { unlink(temp); return false; }
     return true;
+}
+/* Whether a line of text (an /etc file) starts with "name:" */
+static bool has_line(const char* text, const char* name) {
+    size_t n = strlen(name);
+    for (const char* line = text; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) if (!strncmp(line, name, n) && line[n] == ':') return true;
+    return false;
+}
+/* The user ID of a new account: above every login account and every owner of a folder in /home (a deleted account's
+ * folder is kept and must not go to the next account); 0: none left. */
+static unsigned next_uid(const char* passwd) {
+    unsigned next = 1001;
+    for (const char* line = passwd; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) {
+        unsigned uid; if (sscanf(line, "%*[^:\n]:%*[^:\n]:%u:", &uid) == 1 && uid >= next && uid < 60000) next = uid + 1;
+    }
+    DIR* d = opendir("/home"); struct dirent* e;
+    while (d && (e = readdir(d))) { struct stat st; if (e->d_name[0] != '.' && !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && st.st_uid >= next && st.st_uid < 60000) next = st.st_uid + 1; }
+    if (d) closedir(d);
+    return next < 60000 ? next : 0;
 }
 /* The lines of text whose first field is not name, plus extra (when given). */
 static char* without(const char* text, const char* name, const char* extra) {
@@ -169,31 +206,34 @@ static int cmd_passwd(const char* name) {
     if (!writable()) return fail(AURORA_AUTH_READONLY);
     char hash[512]; if (!aurora_make_hash(input[1], hash, sizeof(hash))) return fail(AURORA_AUTH_UNAVAILABLE);
     if (!lock_accounts() || !set_shadow(target.name, hash)) { memset(hash, 0, sizeof(hash)); return fail(AURORA_AUTH_UNAVAILABLE); }
-    memset(hash, 0, sizeof(hash)); wipe(); printf("password changed for %s\n", target.name); return AURORA_AUTH_OK;
+    memset(hash, 0, sizeof(hash)); wipe(); snprintf(message, sizeof(message), "password changed for %s\n", target.name); return AURORA_AUTH_OK;
 }
+static bool yes_no(const char* value) { return (value[0] == '0' || value[0] == '1') && !value[1]; }
 static int cmd_useradd(const char* name, const char* full, const char* admin) {
-    struct aurora_user me, existing; if (read_lines(2) || !caller(&me) || !valid_name(name) || !valid_text(full) || !input[1][0]) return fail(AURORA_AUTH_INVALID);
+    struct aurora_user me; if (read_lines(2) || !caller(&me) || !valid_name(name) || !valid_text(full) || !yes_no(admin) || !input[1][0]) return fail(AURORA_AUTH_INVALID);
     if (!me.admin) return fail(AURORA_AUTH_DENIED);
     int r = check_caller_password(&me, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
     if (!writable()) return fail(AURORA_AUTH_READONLY);
-    if (!lock_accounts() || aurora_user_find(name, &existing)) return fail(AURORA_AUTH_INVALID);
-    struct aurora_user list[64]; int n = aurora_users(list, 64, true); unsigned uid = 1001;
-    for (int i = 0; i < n; i++) if (list[i].uid >= uid && list[i].uid < 60000) uid = list[i].uid + 1;
-    char hash[512]; if (!aurora_make_hash(input[1], hash, sizeof(hash))) return fail(AURORA_AUTH_UNAVAILABLE);
+    if (!lock_accounts()) return fail(AURORA_AUTH_UNAVAILABLE);
+    /* no name that a user, a system account or a group has: the account's own group of that name would be the group (sudo, wheel, docker) */
+    char* passwd = slurp("/etc/passwd"); char* groups = slurp("/etc/group"); unsigned uid = passwd ? next_uid(passwd) : 0;
+    bool taken = !passwd || !groups || has_line(passwd, name) || has_line(groups, name) || !strcmp(name, "sudo") || !strcmp(name, "wheel"); free(groups);
+    if (taken || !uid) { free(passwd); return fail(AURORA_AUTH_INVALID); }
+    char hash[512]; if (!aurora_make_hash(input[1], hash, sizeof(hash))) { free(passwd); return fail(AURORA_AUTH_UNAVAILABLE); }
     char line[512]; snprintf(line, sizeof(line), "%s:x:%u:%u:%s:/home/%s:/bin/bash\n", name, uid, uid, full, name);
-    char* passwd = slurp("/etc/passwd"); char* next = passwd ? without(passwd, name, line) : NULL;
+    char* next = without(passwd, name, line);
     bool ok = next && replace("/etc/passwd", next, 0644, 0) && set_member(name, uid, name, false) && set_shadow(name, hash);
     if (ok) {   /* the private group needs a line even with no members */
         char* group = slurp("/etc/group"); char add[128]; snprintf(add, sizeof(add), "%s:x:%u:\n", name, uid);
         char* g2 = group ? without(group, name, add) : NULL; ok = g2 && replace("/etc/group", g2, 0644, 0); free(group); free(g2);
     }
-    if (ok && atoi(admin)) ok = set_member("sudo", 27, name, true);
+    if (ok && admin[0] == '1') ok = set_member("sudo", 27, name, true);
     char home[160]; snprintf(home, sizeof(home), "/home/%s", name);
     if (ok && (mkdir(home, 0700) && errno != EEXIST)) ok = false;
     if (ok && chown(home, uid, uid) && geteuid() == 0) ok = false;
     free(passwd); free(next); memset(hash, 0, sizeof(hash)); wipe();
     if (!ok) return AURORA_AUTH_UNAVAILABLE;
-    printf("created %s uid=%u\n", name, uid); return AURORA_AUTH_OK;
+    snprintf(message, sizeof(message), "created %s uid=%u\n", name, uid); return AURORA_AUTH_OK;
 }
 static int cmd_userdel(const char* name) {
     struct aurora_user me, target; if (read_lines(1) || !caller(&me) || !aurora_user_find(name, &target)) return fail(AURORA_AUTH_INVALID);
@@ -205,18 +245,17 @@ static int cmd_userdel(const char* name) {
     bool ok = next && replace("/etc/passwd", next, 0644, 0) && set_shadow(name, NULL) && remove_from_all_groups(name, name);
     free(passwd); free(next); wipe();
     if (!ok) return AURORA_AUTH_UNAVAILABLE;
-    printf("deleted %s (home kept)\n", name); return AURORA_AUTH_OK;
+    snprintf(message, sizeof(message), "deleted %s (home kept)\n", name); return AURORA_AUTH_OK;
 }
 static int cmd_admin(const char* name, const char* value) {
-    struct aurora_user me, target; if (read_lines(1) || !caller(&me) || !aurora_user_find(name, &target)) return fail(AURORA_AUTH_INVALID);
-    if (!me.admin || (me.uid == target.uid && !atoi(value))) return fail(AURORA_AUTH_DENIED);   /* no removing one's own rights */
+    struct aurora_user me, target; if (read_lines(1) || !caller(&me) || !yes_no(value) || !aurora_user_find(name, &target)) return fail(AURORA_AUTH_INVALID);
+    bool on = value[0] == '1'; if (!me.admin || (me.uid == target.uid && !on)) return fail(AURORA_AUTH_DENIED);   /* no removing one's own rights */
     int r = check_caller_password(&me, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
     if (!writable()) return fail(AURORA_AUTH_READONLY);
-    if (!lock_accounts() || !set_member("sudo", 27, name, atoi(value) != 0)) return fail(AURORA_AUTH_UNAVAILABLE);
-    wipe(); printf("%s %s an administrator\n", name, atoi(value) ? "is now" : "is no longer"); return AURORA_AUTH_OK;
+    if (!lock_accounts() || !set_member("sudo", 27, name, on)) return fail(AURORA_AUTH_UNAVAILABLE);
+    wipe(); snprintf(message, sizeof(message), "%s %s an administrator\n", name, on ? "is now" : "is no longer"); return AURORA_AUTH_OK;
 }
-int main(int argc, char** argv) {
-    umask(022); aurora_auth_in_helper = true;
+static int run(int argc, char** argv) {
     if (argc == 2 && !strcmp(argv[1], "status")) {
         struct stat st; bool posix = !stat("/etc", &st) && st.st_uid == 0;   /* FAT roots report every file as the session user's */
         printf("posix=%d writable=%d euid=%u\n", posix, writable(), (unsigned)geteuid()); return 0;
@@ -228,4 +267,16 @@ int main(int argc, char** argv) {
     if (argc == 4 && !strcmp(argv[1], "admin")) return cmd_admin(argv[2], argv[3]);
     fprintf(stderr, "usage: nexus-auth status | verify USER | passwd USER | useradd USER FULLNAME 0|1 | userdel USER | admin USER 0|1\n");
     return AURORA_AUTH_INVALID;
+}
+int main(int argc, char** argv) {
+    caller_uid = getuid(); privileged_start(); aurora_auth_in_helper = true;
+    if (caller_uid != 0 && geteuid() == 0 && (setgroups(0, NULL) || setresgid(0, 0, 0) || setresuid(0, 0, 0))) return AURORA_AUTH_UNAVAILABLE;
+    int code = run(argc, argv);
+    if (tally_fd >= 0) close(tally_fd);
+    if (lock_fd >= 0) close(lock_fd);
+    if (message[0]) {   /* with no lock held: the caller decides when (and whether) its pipe takes the line; five seconds are enough */
+        sigset_t rest; sigfillset(&rest); sigdelset(&rest, SIGALRM); sigprocmask(SIG_SETMASK, &rest, NULL); alarm(5);
+        if (write(1, message, strlen(message)) < 0) {}   /* (the exit status is the answer) */
+    }
+    return code;
 }

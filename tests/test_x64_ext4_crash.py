@@ -133,7 +133,9 @@ for i in range(args.iterations):
         i, delay, r['records'], r['generation'], expected_records, r['replayed'], r['orphans'], note)
     print(line, flush=True); summary['random'].append(line)
     expected_records = r['last_fsynced']
-assert any('orphans=True' in line for line in summary['random']), 'no crash left an unlinked-but-open inode to recover'
+orphans = sum('orphans=True' in line for line in summary['random'])   # by chance: a short run may have none
+assert orphans or args.iterations < 20, 'no crash left an unlinked-but-open inode to recover'
+print('%d of %d kills left an unlinked-but-open inode, freed by the next boot' % (orphans, len(summary['random'])), flush=True)
 final = run(disk, 'random-final')
 assert final['rc'] == 33 and final['records'] >= expected_records and '[64] CRASH CAMPAIGN PASSED' in final['log'], final['log'][-3000:]
 c = ext4lib.Checker(str(disk)); errors = c.run()

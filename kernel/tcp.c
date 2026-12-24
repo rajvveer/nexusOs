@@ -286,6 +286,14 @@ static tcp_conn_t* alloc_connection(void) {
 #define TCP_HALF_CLOSED_TICKS (30 * 18)
 /* Phase 57: SYN retransmissions before an active open gives up */
 #define TCP_SYN_RETRIES     4
+#ifdef NEXUS_NATIVE64
+/* Half-open lifetime in all: SYNs and SYN-ACKs sent again do not prolong it (~20 s) */
+#define TCP_SYN_RCVD_MAX    (20 * 18)
+/* Closing connections that no socket owns any more: at most ten minutes, this many and this large together */
+#define TCP_UNOWNED_TICKS   (600 * 18)
+#define TCP_UNOWNED_MAX     256
+#define TCP_UNOWNED_BYTES   (128ULL << 20)
+#endif
 
 /* ---- Phase 55: server ports between listeners ----
  * The polled servers (httpd/vnc/rshell/sync) re-arm their listener on the
@@ -481,6 +489,9 @@ static int tcp_xmit(tcp_conn_t* conn, uint32_t seq, uint8_t flags,
         if (flags == TCP_FLAG_ACK && !data_len && seq == conn->snd_nxt) conn->ack_now = true;
         return result;
     }
+    if (result == -90) {   /* another connection learned a smaller path MTU: smaller segments from now on, this one goes again on the timer */
+        uint16_t mss = ip_route_mss(conn->local_ip, conn->remote_ip); if (mss < conn->snd_mss) conn->snd_mss = mss;
+    }
     uint64_t now = native_clock_ns();
     conn->segs_out++;
     if (data_len) { conn->data_segs_out++; conn->bytes_sent += data_len; conn->last_data_tx_ns = now; }
@@ -506,6 +517,39 @@ static inline void tcp_send_ack(tcp_conn_t* conn) {
 }
 
 #ifdef NEXUS_NATIVE64
+/* RFC 5961: a segment that does not fit its connection changes nothing and is answered with an ACK; a genuine peer that
+ * lost its state answers that with an exact RST. At most two a second for each connection (Linux tcp_invalid_ratelimit):
+ * two ends that disagree do not keep each other busy, and a limit per connection tells an outsider nothing about the
+ * other ones (a global one does). */
+static void tcp_challenge_ack(tcp_conn_t* c) {
+    uint64_t now = native_clock_ns();
+    if (c->challenge_ns && now - c->challenge_ns < 500000000ULL) return;
+    c->challenge_ns = now;
+    tcp_send_ack(c);
+}
+
+/* May this segment (up to sequence number `end`, no RST) change a synchronized connection? It carries an ACK and no SYN,
+ * it is not all old, it starts inside our window, and it acknowledges nothing we never sent and nothing older than one
+ * window (RFC 5961 5.2, Linux tcp_ack): whoever only guesses addresses, ports and a sequence number in the window cannot
+ * put bytes into the stream. */
+static bool tcp_acceptable(tcp_conn_t* c, uint32_t seq, uint32_t end, uint32_t ack, uint8_t flags) {
+    if (flags & TCP_FLAG_SYN) { tcp_challenge_ack(c); return false; }
+    if (!(flags & TCP_FLAG_ACK)) return false;
+    uint32_t room = c->rx_cap - c->rx_len;   /* our window; a scaled one can be a little larger (tcp_window_field) */
+    if (SEQ_DIFF(c->rcv_adv, c->rcv_nxt) > (int32_t)room) room = c->rcv_adv - c->rcv_nxt;
+    if (SEQ_DIFF(end, c->rcv_nxt) < 0) {     /* data sent again (its ACK was lost), or a keepalive or window probe */
+        if (end != seq) tcp_send_ack(c); else tcp_challenge_ack(c);
+        return false;
+    }
+    if (c->snd_wnd > c->max_window) c->max_window = c->snd_wnd;
+    uint32_t behind = c->bytes_acked + 2 < c->max_window ? (uint32_t)c->bytes_acked + 2 : c->max_window;   /* + SYN, FIN */
+    if (SEQ_DIFF(seq, c->rcv_nxt) > (int32_t)room || ack - (c->snd_una - behind) > c->snd_nxt - c->snd_una + behind) {
+        tcp_challenge_ack(c);
+        return false;
+    }
+    return true;
+}
+
 /* Send `length` queued bytes starting `offset` bytes past snd_una's data. */
 static int tcp_xmit_queued(tcp_conn_t* c, uint32_t seq, uint8_t flags, uint32_t offset, uint16_t length) {
     uint8_t data[TCP_MSS];
@@ -628,7 +672,7 @@ static void tcp_output(tcp_conn_t* c) {
         if (usable == 0) {
             /* Zero (or exhausted) window: arm the persist timer when nothing
              * is in flight to carry the window update back to us. */
-            if (c->tx_unacked == 0 && c->probe_timer == 0) c->probe_timer = NOW();
+            if (c->tx_unacked == 0 && c->probe_timer == 0) c->rtx_first = c->probe_timer = NOW();
             break;
         }
         tcp_size_t n = unsent;
@@ -648,6 +692,9 @@ static void tcp_output(tcp_conn_t* c) {
 #endif
         c->snd_nxt    += n;
         c->tx_unacked += n;
+#ifdef NEXUS_NATIVE64
+        if (c->probe_timer) c->rto = TCP_RTO_INIT;   /* the window opened: the backoff of its probes ends */
+#endif
         c->probe_timer = 0;
         tcp_arm_rtx(c);
     }
@@ -754,17 +801,67 @@ static void tcp_abort(tcp_conn_t* c) {
     tcp_free_tcb(c, true);
 }
 
+#ifdef NEXUS_NATIVE64
+/* A closed socket leaves its connection behind until the peer has everything and closed too (FIN_WAIT_1/2, CLOSING,
+ * LAST_ACK). How long is not the peer's choice: what it sends does not prolong the wait, only data or a FIN of ours that
+ * it acknowledges does, and ten minutes are the limit (last_activity used to count: one ACK now and then kept the rings
+ * for ever). Beyond a total number or size the oldest is reset (Linux tcp_max_orphans). A connection that still has a
+ * socket is not limited here: the retransmission timer gives up on a silent peer, and a half-closed connection may wait
+ * for its answer as long as the program wants to (Linux). */
+static bool tcp_unowned(tcp_conn_t* c) {
+    return c->active && !slot_of(c)->references && !c->parent && c->state >= TCP_FIN_WAIT_1 && c->state != TCP_CLOSE_WAIT;
+}
+static void tcp_reap_unowned(void) {
+    for (;;) {
+        tcp_conn_t* oldest = NULL; unsigned count = 0; uint64_t bytes = 0; uint32_t now = NOW();
+        for (tcp_conn_t* c = next_connection(NULL); c; c = next_connection(c)) {
+            if (!tcp_unowned(c)) continue;
+            if (!c->unowned_since) c->unowned_since = c->unowned_progress = now;
+            if (now - c->unowned_progress > TCP_HALF_CLOSED_TICKS || now - c->unowned_since > TCP_UNOWNED_TICKS) {
+                if (c->state != TCP_FIN_WAIT_2) { tcp_abort(c); continue; }
+                c->closed = true; c->error = 110; tcp_free_tcb(c, true);   /* the peer has everything: no reset (Linux) */
+                continue;
+            }
+            count++; bytes += slot_of(c)->bytes;
+            if (!oldest || SEQ_DIFF(c->unowned_since, oldest->unowned_since) <= 0) oldest = c;
+        }
+        if (count <= TCP_UNOWNED_MAX && bytes <= TCP_UNOWNED_BYTES) return;
+        tcp_abort(oldest);
+    }
+}
+/* The queue of a listener is full: the oldest request that did not answer our SYN-ACK within its first timeout makes
+ * room (Linux drops such "mature" requests first), so clients that never answer do not keep the others out. */
+static bool tcp_drop_request(const tcp_conn_t* listener) {
+    tcp_conn_t* oldest = NULL;
+    for (tcp_conn_t* c = next_connection(NULL); c; c = next_connection(c)) {
+        if (!c->active || c->parent != listener || c->state != TCP_SYN_RECEIVED || system_ticks - c->rtx_first <= TCP_RTO_INIT) continue;
+        if (!oldest || SEQ_DIFF(c->rtx_first, oldest->rtx_first) <= 0) oldest = c;
+    }
+    if (oldest) tcp_free_tcb(oldest, false);
+    return oldest != NULL;
+}
+#endif
+
 /* --------------------------------------------------------------------------
  * tcp_reap: expire stale half-open / half-closed / orphan TCBs
  * -------------------------------------------------------------------------- */
 static void tcp_reap(void) {
+#ifdef NEXUS_NATIVE64
+    tcp_reap_unowned();
+#endif
     for (tcp_conn_t* c = next_connection(NULL); c; c = next_connection(c)) {
         if (!c->active) continue;
+#ifdef NEXUS_NATIVE64
+        if (c->state == TCP_SYN_RECEIVED && (system_ticks - c->last_activity > TCP_SYN_RCVD_TICKS ||
+                                             system_ticks - c->rtx_first > TCP_SYN_RCVD_MAX)) {
+#else
         if (c->state == TCP_SYN_RECEIVED &&
             system_ticks - c->last_activity > TCP_SYN_RCVD_TICKS) {
+#endif
             if (tcp_request(c)) tcp_free_tcb(c, false);   /* the request is dropped (Linux) */
             else tcp_back_to_listen(c);
         }
+#ifndef NEXUS_NATIVE64
         /* Phase 55: a peer that vanishes mid-close (FIN_WAIT_1/2, LAST_ACK,
          * TIME_WAIT) would pin one of the 8 TCBs forever; reap after ~30 s. */
         if (c->active && (c->state == TCP_FIN_WAIT_1 || c->state == TCP_FIN_WAIT_2 ||
@@ -774,6 +871,7 @@ static void tcp_reap(void) {
             c->closed = true; c->error = 110;
             tcp_free_tcb(c, true);
         }
+#endif
         /* Phase 55: an orphan nobody adopted (server stopped / busy) is reset
          * so the client does not hang on a half-served connection; one left in
          * LISTEN (its SYN could not be answered) is simply freed. */
@@ -810,23 +908,31 @@ void tcp_timer(void) {
             continue;
         }
 
-        /* Zero-window probe: one byte of new data after RTO of silence */
+        /* Zero-window probe after RTO of silence (legacy: one byte of new data) */
         if (c->probe_timer && c->tx_unacked == 0 && c->tx_len > 0 &&
             (now - c->probe_timer) >= c->rto &&
             (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT || c->state == TCP_FIN_WAIT_1 ||
              c->state == TCP_CLOSING || c->state == TCP_LAST_ACK)) {
 #ifdef NEXUS_NATIVE64
-            /* a full ring took nothing: the probe is due again on the next tick */
-            if (tcp_xmit_queued(c, c->snd_nxt, TCP_FLAG_ACK | TCP_FLAG_PSH, 0, 1) == -11) continue;
+            /* As Linux (tcp_xmit_probe_skb): the sequence number before the first unacknowledged one and no data. The
+             * peer answers it with an ACK that carries its window, however long it stays closed (RFC 1122 4.2.2.17);
+             * nothing goes beyond the window, so our ACKs stay acceptable to the peer meanwhile. No answer at all for
+             * TCP_GIVEUP_TICKS: the peer is gone. */
+            if (now - c->rtx_first > TCP_GIVEUP_TICKS) { tcp_abort(c); continue; }
+            if (tcp_xmit(c, c->snd_una - 1, TCP_FLAG_ACK, NULL, 0) == -11) continue;   /* a full ring: due again on the next tick */
+            tcp_stats.zero_wnd_probes++;
+            c->probe_timer = now;
+            c->rto = 2 * c->rto > TCP_RTO_MAX ? TCP_RTO_MAX : 2 * c->rto;
+            continue;
 #else
             tcp_xmit(c, c->snd_nxt, TCP_FLAG_ACK | TCP_FLAG_PSH, c->tx_buf, 1);
-#endif
             c->snd_nxt++;
             c->tx_unacked = 1;
             c->probe_timer = 0;
             tcp_stats.zero_wnd_probes++;
             tcp_arm_rtx(c);
             continue;
+#endif
         }
 
 #ifdef NEXUS_NATIVE64
@@ -1044,21 +1150,24 @@ void tcp_handle_packet_to(uint32_t src_ip, uint32_t dst_ip, const void* data, ui
     uint16_t payload_len = len - data_off;
     tcp_stats.segs_rcvd++;
 
-    tcp_reap();
+#ifndef NEXUS_NATIVE64
+    tcp_reap();   /* (native: tcp_timer does it every millisecond, not every segment) */
+#endif
 
     /* Find matching TCB */
     tcp_conn_t* conn = find_connection(src_ip, src_port, dst_ip, dst_port);
 
 #ifdef NEXUS_NATIVE64
     if (conn && conn->listener) {
-        /* A socket listener: a bare SYN gets a child TCB while the backlog has room; with the queue full the SYN is
-         * dropped and the client retries (Linux). An ACK is answered with a RST, anything else dropped (RFC 9293). */
+        /* A socket listener: a bare SYN gets a child TCB while the backlog has room; with the queue full it takes the
+         * place of a request nobody answers, else it is dropped and the client retries (Linux). An ACK is answered with
+         * a RST, anything else dropped (RFC 9293). */
         if ((flags & (TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_RST)) != TCP_FLAG_SYN) {
             if ((flags & (TCP_FLAG_ACK | TCP_FLAG_RST)) == TCP_FLAG_ACK)
                 tcp_send_rst(dst_ip, src_ip, src_port, dst_port, ack, seq + payload_len + ((flags & TCP_FLAG_FIN) ? 1 : 0));
             return;
         }
-        if (conn->children >= conn->backlog) return;
+        if (conn->children >= conn->backlog && !tcp_drop_request(conn)) return;
         tcp_conn_t* child = alloc_connection_buffers(TCP_BUF_MIN, TCP_BUF_MIN);   /* tcp_grow on completion */
         if (!child) return;
         child->rcv_wscale = tcp_scale_for(TCP_RX_BUF_SIZE);   /* the SYN-ACK offers the scale of the grown ring */
@@ -1097,7 +1206,7 @@ void tcp_handle_packet_to(uint32_t src_ip, uint32_t dst_ip, const void* data, ui
 #ifdef NEXUS_NATIVE64
     if ((flags & TCP_FLAG_RST) && conn->state != TCP_LISTEN && conn->state != TCP_SYN_SENT && seq != conn->rcv_nxt) {
         uint32_t window_left = SEQ_DIFF(conn->rcv_adv, conn->rcv_nxt) > 0 ? conn->rcv_adv - conn->rcv_nxt : 0;
-        if (SEQ_DIFF(seq, conn->rcv_nxt) > 0 && (uint32_t)(seq - conn->rcv_nxt) < window_left) tcp_send_ack(conn);
+        if (SEQ_DIFF(seq, conn->rcv_nxt) > 0 && (uint32_t)(seq - conn->rcv_nxt) < window_left) tcp_challenge_ack(conn);
         return;
     }
     conn->segs_in++;
@@ -1160,6 +1269,11 @@ void tcp_handle_packet_to(uint32_t src_ip, uint32_t dst_ip, const void* data, ui
                 }
                 return;
             }
+#ifdef NEXUS_NATIVE64
+            /* The peer still has an older connection of these ports and challenges our SYN: the RST ends that one, and
+             * the next SYN finds the port free (RFC 9293 3.10.7.3). */
+            if ((flags & TCP_FLAG_ACK) && ack != conn->snd_nxt) { tcp_send_rst(dst_ip, src_ip, src_port, dst_port, ack, 0); return; }
+#endif
             if ((flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)) {
                 if (ack != conn->snd_nxt) {
                     tcp_send_rst(dst_ip, src_ip, src_port, dst_port, ack, 0);
@@ -1223,10 +1337,14 @@ void tcp_handle_packet_to(uint32_t src_ip, uint32_t dst_ip, const void* data, ui
         tcp_free_tcb(conn, true);
         return;
     }
+#ifdef NEXUS_NATIVE64
+    if (!tcp_acceptable(conn, seq, seq + payload_len + ((flags & TCP_FLAG_FIN) ? 1 : 0), ack, flags)) return;
+#else
     /* A SYN in a synchronized state is ignored */
     if (flags & TCP_FLAG_SYN) return;
     /* Every segment in a synchronized state carries ACK */
     if (!(flags & TCP_FLAG_ACK)) return;
+#endif
 
     bool need_ack = false;
 
@@ -1260,6 +1378,9 @@ void tcp_handle_packet_to(uint32_t src_ip, uint32_t dst_ip, const void* data, ui
         }
 #endif
         bool fin_acked = conn->fin_sent && ack == conn->snd_nxt;
+#ifdef NEXUS_NATIVE64
+        conn->unowned_progress = NOW();
+#endif
         conn->snd_una  = ack;
         conn->snd_wnd  = tcp_peer_window(conn, window);
         conn->dupacks  = 0;
@@ -1283,12 +1404,24 @@ void tcp_handle_packet_to(uint32_t src_ip, uint32_t dst_ip, const void* data, ui
             if (++conn->dupacks == 3) tcp_retransmit(conn, false);
         }
         conn->snd_wnd = tcp_peer_window(conn, window);
+#ifdef NEXUS_NATIVE64
+        if (!conn->snd_wnd) conn->rtx_first = NOW();   /* a closed window the peer confirms is no failure: do not give up */
+#endif
     }
     /* acked < 0: old ACK, ignore the ACK part */
 
     /* Data processing */
     uint32_t fin_seq = seq + payload_len;           /* sequence number of a FIN */
 #ifdef NEXUS_NATIVE64
+    if (payload_len && conn->discard_rx && (conn->state == TCP_FIN_WAIT_1 || conn->state == TCP_FIN_WAIT_2) &&
+        SEQ_DIFF(fin_seq, conn->rcv_nxt) > 0) {
+        /* New data for a socket closed in both directions: nobody will read it, so the sender is told with a RST and
+         * the connection ends (RFC 1122 4.2.2.13, Linux TCPABORTONDATA) instead of taking its data in for ever. */
+        tcp_send_rst(conn->local_ip, conn->remote_ip, conn->remote_port, conn->local_port, ack, fin_seq);
+        conn->closed = true; conn->error = 104;
+        tcp_free_tcb(conn, true);
+        return;
+    }
     bool segment_held = true;                       /* every byte before the FIN is stored */
     if (payload_len > 0) {
         if (conn->state == TCP_ESTABLISHED || conn->state == TCP_FIN_WAIT_1 ||
@@ -1770,15 +1903,18 @@ static tcp_conn_t* tcp_exact(uint32_t local, uint16_t lport, uint32_t remote, ui
         if (c->active && c->state != TCP_LISTEN && c->local_port == lport && c->remote_port == rport && c->local_ip == local && c->remote_ip == remote) return c;
     return NULL;
 }
-/* RFC 1191 / 8201: a smaller path MTU shrinks the segment size and resends what is in flight at once. */
-void tcp_pmtu_update(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, unsigned mtu) {
-    tcp_conn_t* c = tcp_exact(local, lport, remote, rport); if (!c) return;
+/* RFC 1191 / 8201: a smaller path MTU shrinks the segment size and resends what is in flight at once. The message quotes
+ * the segment `seq`: one that is not in flight now is not ours (false; Linux tcp_v4_err). */
+bool tcp_pmtu_update(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, uint32_t seq, unsigned mtu) {
+    tcp_conn_t* c = tcp_exact(local, lport, remote, rport);
+    if (!c || seq - c->snd_una > c->snd_nxt - c->snd_una) return false;
     unsigned headers = tcp_handle6(remote) ? 60 : 40, floor = tcp_handle6(remote) ? 1220 : 536;
     unsigned mss = mtu > headers ? mtu - headers : floor;
     if (mss < floor) mss = floor;
-    if (mss >= c->snd_mss) return;
+    if (mss >= c->snd_mss) return true;
     c->snd_mss = (uint16_t)mss;
     if (c->tx_unacked) tcp_retransmit(c, false);
+    return true;
 }
 /* RFC 1122 4.2.3.9 / Linux tcp_v4_err: only a connection still in SYN_SENT is aborted by a hard ICMP error. */
 void tcp_icmp_error(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, uint32_t seq, int error) {
@@ -1804,6 +1940,7 @@ uint64_t tcp_slow_next(uint64_t now) {
     uint64_t due = ~0ULL;
     for (tcp_conn_t* c = next_connection(NULL); c; c = next_connection(c)) {
         if (!c->active || (c->state == TCP_LISTEN && !c->orphan)) continue;
+        if (c->state == TCP_FIN_WAIT_2 && slot_of(c)->references) continue;   /* half-closed by its socket: no limit */
         if (c->orphan || c->state == TCP_SYN_RECEIVED || c->state == TCP_SYN_SENT || c->state == TCP_FIN_WAIT_1 || c->state == TCP_FIN_WAIT_2 ||
             c->state == TCP_LAST_ACK || c->state == TCP_TIME_WAIT || c->state == TCP_CLOSING) return now;
         if (c->keepalive && (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT)) {

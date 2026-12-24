@@ -19,7 +19,7 @@
 #define MAX_BUFFERS 32U
 #define MAX_BUFFER_BYTES (16U << 20)
 #define OFFSET_SHIFT 24
-enum { E_PERM = -1, E_NOENT = -2, E_INTR = -4, E_IO = -5, E_AGAIN = -11, E_NOMEM = -12, E_FAULT = -14, E_BUSY = -16, E_NODEV = -19,
+enum { E_PERM = -1, E_NOENT = -2, E_INTR = -4, E_IO = -5, E_AGAIN = -11, E_NOMEM = -12, E_ACCES = -13, E_FAULT = -14, E_BUSY = -16, E_NODEV = -19,
        E_INVAL = -22, E_NOTTY = -25, E_NOSPC = -28, E_PIPE = -32, E_NODATA = -61 };
 enum { TYPE_CAPTURE = 1, MEMORY_MMAP = 1, FIELD_NONE = 1, COLORSPACE_SRGB = 8, COLORSPACE_JPEG = 7 };
 enum { CAP_VIDEO_CAPTURE = 0x1, CAP_STREAMING = 0x04000000, CAP_EXT_PIX_FORMAT = 0x00200000, CAP_DEVICE_CAPS = 0x80000000 };
@@ -87,10 +87,82 @@ struct v4l2_device {
     struct v4l2_frame frame; bool frame_open;
     uint64_t frames, drops;
 };
-struct handle { bool used; struct v4l2_device* device; uint32_t priority; uint64_t generation; };
+struct handle { bool used, revoked; struct v4l2_device* device; uint32_t priority; uint64_t generation; uint32_t uid; char program[64]; };
 static struct v4l2_device devices[DEVICES];
 static struct handle handles[HANDLES];
 static uint64_t generations;
+static void stream_stop(struct v4l2_device* d);
+static void buffers_free(struct v4l2_device* d);
+
+/* ---------- camera privacy (desk3b): per-open refusal ----------
+ * The display server (pid 1) or an administrator (CAP_SYS_ADMIN) lists, per user, programs that may not use a camera
+ * (prctl PR_NEXUS_CAMERA, v4l2.h). Opening /dev/video* is then refused with EACCES when the opener's fsuid and its
+ * executable's file name (Aurora's "application" name; or its first 15 characters, a comm) match a rule, and the
+ * handles such a program already holds are revoked when the rule is added (ioctl/mmap ENODEV, poll POLLERR|POLLHUP,
+ * its stream stops and its buffers go as on close): the program keeps running without the camera. Refusals are
+ * counted and the last refused program can be read back (Aurora's notice). Kernel lock held (syscall/open paths). */
+#define PRIVACY_RULES 32U
+struct privacy_rule { bool used; uint32_t uid; char program[64]; };
+static struct privacy_rule rules[PRIVACY_RULES];
+static uint64_t refusals; static uint32_t refused_uid; static char refused_program[64];
+static void opener_program(char* out, unsigned size) {
+    const char* exe = task_executable(task_tid()); const char* base = exe ? exe : "";
+    for (const char* p = base; *p; p++) if (*p == '/') base = p + 1;
+    unsigned n = 0; for (; base[n] && n + 1 < size; n++) out[n] = (unsigned char)base[n] <= ' ' || base[n] == '=' ? '_' : base[n];
+    out[n] = 0;
+}
+static bool rule_matches(const struct privacy_rule* r, uint32_t uid, const char* program) {
+    if (!r->used || r->uid != uid || !program[0]) return false;
+    if (!strcmp(r->program, program)) return true;
+    return strlen(r->program) == 15 && !strncmp(r->program, program, 15);   /* a comm: Aurora's name for another user's process */
+}
+static bool camera_denied(uint32_t uid, const char* program) {
+    for (unsigned i = 0; i < PRIVACY_RULES; i++) if (rule_matches(&rules[i], uid, program)) return true;
+    return false;
+}
+static void revoke_denied(void) {
+    for (unsigned i = 0; i < HANDLES; i++) {
+        struct handle* h = &handles[i];
+        if (!h->used || h->revoked || !camera_denied(h->uid, h->program)) continue;
+        h->revoked = true; struct v4l2_device* d = h->device;
+        if (d->owner == (int)i) { stream_stop(d); d->owner = -1; buffers_free(d); }
+        task_wake_channel(d); event_source_changed(d, 8U | 16U);
+        vga_print("[64] V4L2 camera revoked: "); vga_print(h->program); vga_print(" (Privacy & Security)\n");
+    }
+}
+int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c) {
+    if (operation == 0) return a || b || c ? E_INVAL : (int64_t)(refusals & 0x7FFFFFFFFFFFFFFFULL);   /* anyone: the refusal count */
+    if (operation > 4) return E_INVAL;
+    if (task_pid() != 1 && !credentials_capable(credentials_current(), NULL, 21)) return E_PERM;
+    if (operation == 1 || operation == 2) {   /* deny / allow (uid, program file name) */
+        if (a >= 0xFFFFFFFFULL || c) return E_INVAL;
+        char program[64]; memset(program, 0, sizeof(program));
+        int64_t n = strncpy_from_user(program, b, sizeof(program));
+        if (n < 0) return n;
+        if (!n) return E_INVAL;
+        for (const char* p = program; *p; p++) if (*p == '/' || (unsigned char)*p <= ' ' || *p == '=') return E_INVAL;
+        int found = -1, unused = -1;
+        for (unsigned i = 0; i < PRIVACY_RULES; i++) {
+            if (rules[i].used && rules[i].uid == (uint32_t)a && !strcmp(rules[i].program, program)) found = (int)i;
+            else if (!rules[i].used && unused < 0) unused = (int)i;
+        }
+        if (operation == 2) { if (found >= 0) rules[found].used = false; return 0; }
+        if (found < 0) {
+            if (unused < 0) return E_NOSPC;
+            rules[unused].used = true; rules[unused].uid = (uint32_t)a; memcpy(rules[unused].program, program, sizeof(program));
+        }
+        revoke_denied(); return 0;
+    }
+    if (operation == 3) {   /* forget every rule of a user (uid 0xFFFFFFFF: all) */
+        if (b || c || a > 0xFFFFFFFFULL) return E_INVAL;
+        for (unsigned i = 0; i < PRIVACY_RULES; i++) if (rules[i].used && (a == 0xFFFFFFFFULL || rules[i].uid == (uint32_t)a)) rules[i].used = false;
+        return 0;
+    }
+    struct { uint32_t uid; char program[64]; } last;   /* 4: the last refused program into (a, b >= 68 bytes) */
+    if (!a || b < sizeof(last) || c) return E_INVAL;
+    last.uid = refused_uid; memcpy(last.program, refused_program, sizeof(last.program));
+    return copy_to_user((void*)a, &last, sizeof(last)) ? E_FAULT : 0;
+}
 
 static struct v4l2_device* by_cam(const struct v4l2_cam* cam) { return cam && cam->core && cam->core->cam == cam ? cam->core : NULL; }
 static struct handle* handle_of(const struct input_reader* reader) {
@@ -523,13 +595,22 @@ static void node_open(unsigned cookie, uint64_t flags, struct input_reader* read
     (void)flags; struct v4l2_device* d = device_of(cookie);
     if (!d) return;
     for (unsigned i = 0; i < HANDLES; i++) if (!handles[i].used) {
-        handles[i] = (struct handle){true, d, 2, ++generations}; d->priority_count[2]++;
+        handles[i] = (struct handle){.used = true, .device = d, .priority = 2, .generation = ++generations};
+        handles[i].uid = credentials_kernel_id(credentials_current(), false, 3); opener_program(handles[i].program, sizeof(handles[i].program));
+        d->priority_count[2]++;
         reader->sequence = handles[i].generation << 8 | (i + 1); return;
     }
 }
 static int node_open_check(unsigned cookie, uint64_t flags) {
     (void)flags; struct v4l2_device* d = device_of(cookie);
     if (!d || d->gone) return E_NODEV;
+    char program[64]; opener_program(program, sizeof(program)); uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
+    if (camera_denied(uid, program)) {   /* Privacy & Security: this program may not use a camera */
+        bool repeat = refused_uid == uid && !strcmp(refused_program, program);
+        refusals++; refused_uid = uid; memcpy(refused_program, program, sizeof(program));
+        if (!repeat || !(refusals & 63)) { vga_print("[64] V4L2 camera refused: "); vga_print(program); vga_print(" (Privacy & Security)\n"); }
+        return E_ACCES;
+    }
     for (unsigned i = 0; i < HANDLES; i++) if (!handles[i].used) return 0;
     return E_BUSY;
 }
@@ -545,7 +626,7 @@ static void node_close(unsigned cookie, uint64_t flags, struct input_reader* rea
 }
 static int64_t node_ioctl(unsigned cookie, struct input_reader* reader, uint64_t command, uint64_t argument, uint64_t flags) {
     (void)cookie; struct handle* h = handle_of(reader);
-    if (!h) return E_NODEV;
+    if (!h || h->revoked) return E_NODEV;
     struct v4l2_device* d = h->device;
     if (d->gone || !d->cam) return E_NODEV;
     return ioctl_device(d, h, (uint32_t)command, argument, (flags & 0x800) != 0);
@@ -556,7 +637,7 @@ static int64_t node_io(unsigned cookie, struct input_reader* reader, uint64_t bu
 }
 static uint32_t node_ready(unsigned cookie, const struct input_reader* reader) {
     (void)cookie; struct handle* h = handle_of(reader);
-    if (!h || h->device->gone) return 8U | 16U;                          /* POLLERR | POLLHUP */
+    if (!h || h->device->gone || h->revoked) return 8U | 16U;            /* POLLERR | POLLHUP */
     struct v4l2_device* d = h->device;
     if (d->owner != (int)(h - handles)) return 0;
     if (d->done_count) return 1U | 64U;                                  /* POLLIN | POLLRDNORM */
@@ -565,7 +646,7 @@ static uint32_t node_ready(unsigned cookie, const struct input_reader* reader) {
 static void* node_source(unsigned cookie, const struct input_reader* reader) { (void)cookie; struct handle* h = handle_of(reader); return h ? (void*)h->device : NULL; }
 static struct memory_file* node_mapping(unsigned cookie, uint64_t* offset, uint64_t length, struct input_reader* reader) {
     (void)cookie; struct handle* h = handle_of(reader);
-    if (!h || h->device->gone) return NULL;
+    if (!h || h->device->gone || h->revoked) return NULL;
     struct v4l2_device* d = h->device;
     uint64_t index = *offset >> OFFSET_SHIFT;
     if ((*offset & ((1ULL << OFFSET_SHIFT) - 1)) || index >= d->buffer_count) return NULL;

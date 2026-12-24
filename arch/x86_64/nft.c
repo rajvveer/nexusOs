@@ -1257,7 +1257,7 @@ static bool exthdr_eval(struct eval* e, const struct nl_attr_view* d) {
         }
     } else { e->verdict = NFT_BREAK; return false; }
     if (d[7].present) {   /* write: TCP maxseg, only ever lowered (nft_exthdr_tcp_set_eval) */
-        if (!found || offset + len > found_len || !p->writable) return true;
+        if (!found || (uint64_t)offset + 2 > found_len || !p->writable) return true;
         uint8_t* src = reg_ptr(e, nl_be32(&d[7]), &avail); uint16_t want = be16(src);   /* network order (nft's byteorder hton) */
         uint8_t* at = p->writable + found + offset; uint16_t old = be16(at);
         if (old <= want) return true;
@@ -1267,7 +1267,7 @@ static bool exthdr_eval(struct eval* e, const struct nl_attr_view* d) {
     }
     uint8_t* r = reg_ptr(e, nl_be32(&d[1]), &avail);
     if (flags & 1) { uint32_t present = found != 0; store32(r, avail, present); return true; }   /* NFT_EXTHDR_F_PRESENT */
-    if (!found || offset + len > found_len || len > avail) { e->verdict = NFT_BREAK; return false; }
+    if (!found || (uint64_t)offset + len > found_len || (uint64_t)found + offset + len > p->length || len > avail) { e->verdict = NFT_BREAK; return false; }
     memset(r, 0, avail < 4 ? avail : 4); memcpy(r, data + found + offset, len); return true;
 }
 
@@ -1577,16 +1577,26 @@ void nf_poll(uint64_t now) {
     for (unsigned i = 0; i < ELEM_MAX; i++) if (live->elems[i].used && live->elems[i].expires_ns && live->elems[i].expires_ns <= now) live->elems[i].used = false;
 }
 
-/* IPv4 reject helper (ICMP destination/port unreachable back to the source) */
+/* IPv4 reject helper (ICMP destination/port unreachable back to the source), by the rules of Linux's icmp_send: never
+ * about a multicast or broadcast packet, a later fragment, a source nobody can answer, or another ICMP error (a reject
+ * rule of the output hook would answer its own answers without end). Quotes the IP header with its options (up to 60
+ * bytes) and 8 bytes of the transport header. */
 int ip4_output(uint32_t src, uint32_t dst, uint8_t protocol, const void* payload, unsigned length, const struct ip6_send_options* options);
 extern int ip4_hold_unresolved;   /* net4.c: wait for ARP instead of losing the packet */
 void icmp4_reject(const uint8_t* packet, unsigned length, uint8_t code, struct netdev* in) {
     (void)in;
     if (length < 20) return;
     uint32_t src = be32(packet + 12), dst = be32(packet + 16);
-    if ((be32(packet + 16) >> 28) == 14 || dst == 0xFFFFFFFFU) return;   /* no reject to multicast/broadcast */
     unsigned ihl = (packet[0] & 15) * 4u, quote = length < ihl + 8 ? length : ihl + 8;
-    uint8_t body[8 + 28]; memset(body, 0, 8); body[0] = 3; body[1] = code; memcpy(body + 8, packet, quote);
+    if (ihl < 20 || ihl > length || (be16(packet + 6) & 0x1FFF)) return;
+    if ((dst >> 28) >= 14 || !src || (src >> 28) >= 14 || (ip4_accept_destination(dst) && !netdev_v4_local(dst))) return;
+    if (packet[9] == IPPROTO_ICMP) {
+        uint8_t type = ihl < length ? packet[ihl] : 255;
+        if (type > 18 || type == 3 || type == 4 || type == 5 || type == 11 || type == 12) return;
+    }
+    if (!netdev_v4_local(src) && !icmp4_rate_allow(src)) return;
+    uint8_t body[8 + 60 + 8]; memset(body, 0, 8); body[0] = 3; body[1] = code; memcpy(body + 8, packet, quote);
+    uint16_t sum = ip_checksum(body, (uint16_t)(8 + quote)); memcpy(body + 2, &sum, 2);
     ip4_hold_unresolved++; ip4_output(dst, src, IPPROTO_ICMP, body, 8 + quote, NULL); ip4_hold_unresolved--;
 }
 /* `reject with tcp reset`: answer the offending segment with an RST (never an RST to an RST), Linux nf_send_reset. */

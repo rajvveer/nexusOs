@@ -57,11 +57,16 @@ struct node {
     struct fuse_attr attr; uint64_t attr_expire, entry_expire;
     uint64_t rfh, wfh, dfh; bool rfh_open, wfh_open, dfh_open, gone;
 };
+struct conn;
+/* One open /dev/fuse (reader->sequence). Its address is the descriptor's event source for as long as it is open, also after
+ * FUSE_DEV_IOC_CLONE moved it to another connection. */
+struct dev { struct dev* next; struct conn* c; };
 struct conn {
     struct conn* next; unsigned id, descriptors; bool mounted, initialized, aborted, block;
+    struct dev* devs;                           /* its descriptors */
     struct mount* m;
     struct request *queue, *pending;            /* to send, sent */
-    unsigned active;                            /* mount operations in progress: they may sleep in a request */
+    unsigned active;                            /* mount operations and device reads in progress: they may sleep */
     uint64_t unique;
     uint32_t minor, max_write, max_read, init_flags;
     uint32_t owner_uid, owner_gid, rootmode;
@@ -84,13 +89,14 @@ static void finish(struct conn* c, struct request* r, int error) {
     if (r->abandoned) { free_request(r); return; }
     task_wake_channel(r); (void)c;
 }
+static void tell(struct conn* c, uint32_t events) { for (struct dev* d = c->devs; d; d = d->next) event_source_changed(d, events); }   /* pollers of its descriptors */
 static void abort_conn(struct conn* c) {
     if (c->aborted) return;
     c->aborted = true;
     while (c->queue) { struct request* r = c->queue; c->queue = r->next; if (r->noreply) free_request(r); else finish(c, r, -107); }
     while (c->pending) { struct request* r = c->pending; c->pending = r->next; finish(c, r, -107); }
     if (c->m) c->m->dead = true;
-    task_wake_channel(c); event_source_changed(c, 1 | 0x10);   /* readers see ENODEV, pollers POLLERR */
+    task_wake_channel(c); tell(c, 1 | 0x10);   /* readers see ENODEV, pollers POLLERR */
     vga_print("[64] FUSE connection aborted\n");
 }
 static void release_conn(struct conn* c) {
@@ -101,6 +107,7 @@ static void release_conn(struct conn* c) {
     if (c->chunks) arena_free((uint64_t)c->chunks, 4096);
     arena_free((uint64_t)c, sizeof(*c));
 }
+static void waited(struct conn* c) { if (!--c->active) release_conn(c); }   /* a device read's wait is over (it is no mount operation: hold, put) */
 static struct request* new_request(struct conn* c, uint32_t opcode, uint64_t nodeid, uint32_t args, uint32_t out) {
     struct request* r = (void*)arena_alloc(sizeof(*r)); if (!r) return NULL;
     memset(r, 0, sizeof(*r));
@@ -126,7 +133,7 @@ static void trace_line(const char* what, uint64_t a, uint64_t b, int64_t c) {
 static void enqueue(struct conn* c, struct request* r) {
     if (trace()) trace_line("request op/unique/node", r->opcode, r->unique, (int64_t)get_le64(r->in + 16));
     r->next = NULL; struct request** link = &c->queue; while (*link) link = &(*link)->next; *link = r;
-    task_wake_channel(c); event_source_changed(c, 1);
+    task_wake_channel(c); tell(c, 1);
 }
 /* pid 1 is the desktop: one thread for every program, and no signal ends it. A daemon that never answers would stop the whole
  * system through any file of its mount that a program hands to Aurora (a picture's pool, a descriptor that is only closed
@@ -155,7 +162,7 @@ static int ask(struct conn* c, struct request* r, uint64_t until) {
     while (!r->done) {
         if (!wait_for(r, until) || r->done) continue;
         for (struct request** link = &c->queue; *link; link = &(*link)->next)
-            if (*link == r) { *link = r->next; if (!c->queue) event_source_changed(c, 0); r->done = true; break; }
+            if (*link == r) { *link = r->next; if (!c->queue) tell(c, 0); r->done = true; break; }
         return -4;
     }
     return r->error;
@@ -174,19 +181,26 @@ static void send_forget(struct conn* c, uint64_t nodeid, uint64_t nlookup) {
 }
 
 /* ---- /dev/fuse ---- */
-static struct conn* conn_of(const struct input_reader* reader) { return reader ? (struct conn*)(uintptr_t)reader->sequence : NULL; }
+static struct dev* dev_of(const struct input_reader* reader) { return reader ? (struct dev*)(uintptr_t)reader->sequence : NULL; }
+static struct conn* conn_of(const struct input_reader* reader) { struct dev* d = dev_of(reader); return d ? d->c : NULL; }
+static void join(struct dev* d, struct conn* c) { d->c = c; d->next = c->devs; c->devs = d; c->descriptors++; }
+static void leave(struct dev* d) {
+    struct dev** link = &d->c->devs; while (*link != d) link = &(*link)->next;
+    *link = d->next; d->c->descriptors--;
+}
 static int dev_open(uint64_t flags, struct input_reader* reader) {
     (void)flags;
-    struct conn* c = (void*)arena_alloc(sizeof(*c)); if (!c) return -12;
-    memset(c, 0, sizeof(*c)); c->id = next_conn_id++; c->descriptors = 1; c->unique = 0; c->max_write = 4096;
+    struct dev* d = kalloc(sizeof(*d)); if (!d) return -12;
+    struct conn* c = (void*)arena_alloc(sizeof(*c)); if (!c) { kfree(d, sizeof(*d)); return -12; }
+    memset(c, 0, sizeof(*c)); c->id = next_conn_id++; c->unique = 0; c->max_write = 4096;
     c->next = conns; conns = c;
-    reader->sequence = (uint64_t)(uintptr_t)c;
+    join(d, c); reader->sequence = (uint64_t)(uintptr_t)d;
     return 0;
 }
 static void dev_close(struct input_reader* reader) {
-    struct conn* c = conn_of(reader); if (!c) return;
-    reader->sequence = 0;
-    if (c->descriptors) c->descriptors--;
+    struct dev* d = dev_of(reader); if (!d) return;
+    struct conn* c = d->c; reader->sequence = 0;
+    leave(d); kfree(d, sizeof(*d));
     if (!c->descriptors) abort_conn(c);   /* the daemon is gone */
     release_conn(c);
 }
@@ -195,19 +209,20 @@ static int64_t dev_io(struct input_reader* reader, uint64_t buffer, uint64_t cou
     struct conn* c = conn_of(reader); if (!c) return -9;
     if (!write) {
         if (count < MIN_READ_BUFFER) return -22;
-        for (;;) {
+        for (;; c = conn_of(reader)) {   /* again after a wait: FUSE_DEV_IOC_CLONE may have moved this descriptor to another connection */
+            if (!c) return -9;
             if (c->aborted) return -19;
             if (c->queue) break;
             if (!c->mounted && c->initialized) return -19;   /* unmounted: the daemon's loop ends */
             if (flags & 0x800) return -11;
-            int e = task_wait_channel(c); if (e) return e;
+            c->active++; int e = task_wait_channel(c); waited(c); if (e) return e;
         }
         struct request* r = c->queue;
         if (r->in_length > count) return -22;
         if (!accessible(buffer, r->in_length, true)) return -14;
         if (copy_to_user((void*)buffer, r->in, r->in_length)) return -14;
         c->queue = r->next;
-        if (!c->queue) event_source_changed(c, 0);
+        if (!c->queue) tell(c, 0);
         uint32_t length = r->in_length;
         if (r->noreply) free_request(r);
         else { r->sent = true; r->next = c->pending; c->pending = r; }
@@ -263,11 +278,13 @@ static int dev_ioctl(struct input_reader* reader, uint64_t command, uint64_t arg
     uint32_t old_fd = uget32(argument);
     struct open_file* f = kernel_file(old_fd); struct input_reader* other = NULL;
     if (!f || kernel_file_device(f, &other) != (int)fuse_device || !conn_of(other)) return -22;
-    struct conn* mine = conn_of(reader), *target = conn_of(other);
+    struct dev* d = dev_of(reader); if (!d) return -22;
+    struct conn *mine = d->c, *target = conn_of(other);
     if (mine == target) return 0;
-    if (mine && (mine->mounted || mine->queue || mine->pending)) return -22;
-    if (mine) { mine->descriptors--; release_conn(mine); }
-    target->descriptors++; reader->sequence = (uint64_t)(uintptr_t)target;
+    if (mine->mounted || mine->queue || mine->pending) return -22;
+    leave(d); join(d, target);
+    task_wake_channel(mine); release_conn(mine);   /* a read that waits there holds it (dev_io) and goes on with the new one */
+    event_source_changed(d, 1);
     return 0;
 }
 static uint32_t dev_ready(const struct input_reader* reader) {
@@ -275,7 +292,7 @@ static uint32_t dev_ready(const struct input_reader* reader) {
     if (c->aborted || (!c->mounted && c->initialized)) return 0x10 | 1;
     return (c->queue ? 1 : 0) | 4;
 }
-static void* dev_source(const struct input_reader* reader) { return conn_of(reader); }
+static void* dev_source(const struct input_reader* reader) { return dev_of(reader); }
 static const struct storage_char_ops dev_ops = {.open = dev_open, .close = dev_close, .io = dev_io, .ioctl = dev_ioctl, .ready = dev_ready, .source = dev_source,
                                                   .write_message = dev_message};
 void fuse_init(void) { storage_fuse_ops = &dev_ops; int n = storage_lookup("/dev/fuse"); fuse_device = n >= 0 ? (unsigned)n : 0; }

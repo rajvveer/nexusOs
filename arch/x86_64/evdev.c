@@ -40,6 +40,7 @@ struct evdev {
     struct effect effects[EVDEV_FF_MAX]; unsigned gain; unsigned last_strong, last_weak;
     uint16_t js_buttons[JS_BUTTONS]; uint8_t js_axes[ABS_MAX + 1]; unsigned js_button_count, js_axis_count;
     int16_t js_button_of[KEY_MAX + 1];                                  /* key code -> joydev button number, -1 */
+    int32_t mt[EVDEV_MT_SLOTS][ABS_MT_TOOL_Y - ABS_MT_TOUCH_MAJOR + 1];  /* desk3b: per-slot multitouch values (Linux input_mt) */
     int8_t js_axis_of[ABS_MAX + 1];
     struct js_corr { int32_t coef[8]; int16_t prec; uint16_t type; } js_corr[ABS_MAX + 1];   /* per joydev axis */
 };
@@ -77,6 +78,14 @@ void evdev_emit(struct evdev* d, unsigned type, unsigned code, int value) {
     } else if (type == EV_ABS) {
         if (code > ABS_MAX || !evdev_test_bit(d->desc.abs, code)) return;
         struct evdev_absinfo* a = &d->desc.absinfo[code];
+        if (code >= ABS_MT_TOUCH_MAJOR && code <= ABS_MT_TOOL_Y) {   /* desk3b: multitouch axes are filtered per slot */
+            int slot = evdev_test_bit(d->desc.abs, ABS_MT_SLOT) ? d->desc.absinfo[ABS_MT_SLOT].value : 0;
+            if (slot < 0 || slot >= EVDEV_MT_SLOTS) return;
+            int32_t* last = &d->mt[slot][code - ABS_MT_TOUCH_MAJOR];
+            int64_t change = (int64_t)value - *last; if (change < 0) change = -change;
+            if (value == *last || (code != ABS_MT_TRACKING_ID && a->fuzz && change < a->fuzz / 2)) return;
+            *last = value; a->value = value; push(d, type, code, value); return;
+        }
         int64_t delta = (int64_t)value - a->value; if (delta < 0) delta = -delta;
         if (value == a->value || (a->fuzz && delta < a->fuzz / 2)) return;
         a->value = value;
@@ -302,6 +311,7 @@ struct evdev* evdev_create(const struct evdev_desc* desc, const struct evdev_ops
         if (x->value < x->minimum) x->value = x->minimum;
         if (x->value > x->maximum) x->value = x->maximum;
     }
+    for (unsigned s = 0; s < EVDEV_MT_SLOTS; s++) d->mt[s][ABS_MT_TRACKING_ID - ABS_MT_TOUCH_MAJOR] = -1;   /* desk3b: no contact in any slot */
     d->ops = ops; d->context = context; d->gain = 0xFFFF; d->event_index = d->js_index = -1; d->used = true;
     d->event_index = lowest_free(false); d->js_index = evdev_is_joystick(&d->desc) ? lowest_free(true) : -1;
     d->event_slot = d->js_slot = d->sys_input = d->sys_event = d->sys_js = -1;
@@ -453,6 +463,15 @@ static int64_t event_ioctl(unsigned cookie, struct input_reader* reader, uint64_
         case 0x1A: return put_bits(argument, size, d->snd_state, sizeof(d->snd_state));
         case 0x1B: return put_bits(argument, size, d->sw_state, sizeof(d->sw_state));
         case 0x84: { int32_t v = (int32_t)x->ff_max; return put_bits(argument, size, &v, 4) < 0 ? E_FAULT : 0; }
+    }
+    if (dir == 2 && nr == 0x0A) {                                       /* EVIOCGMTSLOTS(len): {code, values[]} (desk3b) */
+        if (size < 4 || !accessible(argument, size, true)) return E_FAULT;
+        uint32_t code; copy_from_user(&code, (const void*)argument, 4);
+        if (code < ABS_MT_TOUCH_MAJOR || code > ABS_MT_TOOL_Y || !evdev_test_bit(x->abs, code)) return E_INVAL;
+        unsigned slots = evdev_test_bit(x->abs, ABS_MT_SLOT) ? (unsigned)(x->absinfo[ABS_MT_SLOT].maximum + 1) : 1, n = (size - 4) / 4;
+        if (slots > EVDEV_MT_SLOTS) slots = EVDEV_MT_SLOTS;
+        for (unsigned i = 0; i < n && i < slots; i++) copy_to_user((void*)(argument + 4 + 4 * i), &d->mt[i][code - ABS_MT_TOUCH_MAJOR], 4);
+        return 0;
     }
     if (dir == 2 && nr >= 0x20 && nr < 0x40) {                          /* EVIOCGBIT(type, len) */
         unsigned t = nr - 0x20; uint8_t zero[96] = {0};

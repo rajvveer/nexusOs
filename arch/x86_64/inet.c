@@ -572,11 +572,12 @@ static int connect_address(struct inet_socket* s, uint64_t pointer, uint64_t siz
     s->connecting = true; changed(s);
     if (nonblock) return -115;
     uint64_t deadline = deadline_after(s->send_timeout);
-    while (s->connection->active && !s->connection->connected) {
-        error = inet_wait(s, deadline); if (error) return error == -110 ? -115 : error;
-    }
-    if (s->connection->connected && s->connection->active) { s->connecting = false; return 0; }
-    error = take_error(s); return error ? -error : -103;
+    tcp_conn_t* c = s->connection; tcp_retain(c);   /* while this waits, another thread's connect() may take a failed connection off the socket */
+    while (c->active && !c->connected && !(error = inet_wait(s, deadline))) {}
+    if (error) error = error == -110 ? -115 : error;
+    else if (c->connected && c->active) { if (s->connection == c) s->connecting = false; }
+    else { error = s->connection == c ? take_error(s) : 0; error = error ? -error : -103; }
+    tcp_release(c); tcp_collect(); return error;
 }
 unsigned inet_available(struct inet_socket* s) { return s->datagram ? (s->received ? s->received->length : 0) : s->connection ? s->connection->rx_len : 0; }
 static int pipe_error(uint64_t flags) {
@@ -602,20 +603,24 @@ static void datagram_error(struct inet_socket* s, const struct ip6a* destination
 }
 
 /* ---- ICMP errors ---- */
-static void deliver_error(uint8_t family, const struct ip6a* local, uint16_t lport, const struct ip6a* remote, uint16_t rport,
+/* (true: a socket of this machine has the quoted flow, whether or not it asked for errors) */
+static bool deliver_error(uint8_t family, const struct ip6a* local, uint16_t lport, const struct ip6a* remote, uint16_t rport,
                           uint8_t kind, const struct ip6a* reporter, const uint8_t* payload, unsigned payload_length, struct extended_error report) {
+    bool known = false;
     for (struct inet_socket* s = sockets; s; s = s->next) {   /* by address too: sockets may share a port (Linux) */
         if (s->kind != kind || s->orphan || !s->local_port || s->local_port != lport) continue;
         if (family == AF_INET6 ? (s->family != AF_INET6 || is4(&s->local)) : (s->family == AF_INET6 && s->v6only)) continue;
         if (!wildcard(&s->local) && !ip6a_eq(&s->local, local)) continue;
-        if (!s->receive_errors && !s->remote_port && kind != KIND_PING) continue;
         if (s->remote_port && (!ip6a_eq(&s->remote, remote) || s->remote_port != rport)) continue;
+        known = true;
+        if (!s->receive_errors && !s->remote_port && kind != KIND_PING) continue;
         if (kind == KIND_PING && !s->receive_errors && !s->remote_port && !(s->kind == KIND_PING && !wildcard(&s->remote))) {
             /* ping sockets: errors only to those asking for them */
             if (!s->receive_errors) continue;
         }
-        datagram_error(s, remote, rport, reporter, payload, payload_length, report); return;
+        datagram_error(s, remote, rport, reporter, payload, payload_length, report); return true;
     }
+    return known;
 }
 static int icmp4_errno(unsigned type, unsigned code) {
     if (type == 3 && code <= 15) return code == 3 ? 111 : code == 4 ? 90 : code == 2 ? 92 : code == 0 || code == 6 ? 101 : code == 9 || code == 10 || code == 13 ? 13 : 113;
@@ -632,45 +637,50 @@ void inet_icmp_error(uint32_t reporter, const void* data, uint16_t length) {
         (ntohs(ip->flags_frag) & 0x1FFFU) || ip_checksum(ip, (uint16_t)header)) return;
     uint32_t destination = ntohl(ip->dst_ip), source = ntohl(ip->src_ip);
     const uint8_t* l4 = bytes + 8 + header;
-    if (type == 3 && code == 4) { struct ip6a d = ip6a_from4(destination); unsigned mtu = ((unsigned)bytes[6] << 8) | bytes[7]; if (mtu >= 68) pmtu_update(AF_INET, &d, mtu); }
+    /* Anybody can send "fragmentation needed" for any destination: the path MTU changes only for a flow this machine
+     * really has (TCP: a segment in flight), as Linux's transport error handlers do it. */
+    struct ip6a local = ip6a_from4(source), remote = ip6a_from4(destination), from = ip6a_from4(reporter);
+    unsigned mtu = type == 3 && code == 4 ? be16(bytes + 6) : 0; bool ours = false;
     if (ip->protocol == IP_PROTO_TCP) {
         uint16_t lport = be16(l4), rport = be16(l4 + 2); uint32_t seq = be32(l4 + 4);
-        if (type == 3 && code == 4) tcp_pmtu_update(source, lport, destination, rport, ((unsigned)bytes[6] << 8) | bytes[7]);
+        if (type == 3 && code == 4) { if (tcp_pmtu_update(source, lport, destination, rport, seq, mtu) && mtu >= 68) pmtu_update(AF_INET, &remote, mtu); }
         else if (type == 3) tcp_icmp_error(source, lport, destination, rport, seq, error);
         return;
     }
-    struct extended_error report = {.number = (uint32_t)error, .origin = 2, .type = (uint8_t)type, .code = (uint8_t)code};
-    if (type == 3 && code == 4) report.info = ((unsigned)bytes[6] << 8) | bytes[7];
+    struct extended_error report = {.number = (uint32_t)error, .origin = 2, .type = (uint8_t)type, .code = (uint8_t)code, .info = mtu};
     if (type == 12) report.info = bytes[4];
-    struct ip6a local = ip6a_from4(source), remote = ip6a_from4(destination), from = ip6a_from4(reporter);
     if (ip->protocol == IP_PROTO_UDP) {
         unsigned udp_length = be16(l4 + 4);
         if (udp_length < 8 || ntohs(ip->total_len) < header + udp_length) return;
         unsigned payload = length - 8 - header - 8; if (payload > udp_length - 8) payload = udp_length - 8;
-        deliver_error(AF_INET, &local, be16(l4), &remote, be16(l4 + 2), KIND_DGRAM, &from, l4 + 8, payload, report);
+        ours = deliver_error(AF_INET, &local, be16(l4), &remote, be16(l4 + 2), KIND_DGRAM, &from, l4 + 8, payload, report) || inet_wireguard_port(be16(l4), AF_INET);
     } else if (ip->protocol == IP_PROTO_ICMP && l4[0] == 8) {
-        deliver_error(AF_INET, &local, be16(l4 + 4), &remote, 0, KIND_PING, &from, l4, length - 8 - header, report);
+        ours = deliver_error(AF_INET, &local, be16(l4 + 4), &remote, 0, KIND_PING, &from, l4, length - 8 - header, report);
     }
+    if (mtu >= 68 && (ours || inet_raw_protocol(AF_INET, ip->protocol))) pmtu_update(AF_INET, &remote, mtu);
 }
-void inet_icmp6_error(const struct ip6a* reporter, uint8_t type, uint8_t code, uint32_t info, const uint8_t* inner, unsigned length) {
-    if (length < 48) return;
+/* (true: a socket of this machine has the quoted flow) */
+bool inet_icmp6_error(const struct ip6a* reporter, uint8_t type, uint8_t code, uint32_t info, const uint8_t* inner, unsigned length) {
+    if (length < 48) return false;
     const struct ip6a* src = (const void*)(inner + 8); const struct ip6a* dst = (const void*)(inner + 24);
     uint8_t next = inner[6]; unsigned at = 40, depth = 0;
     while ((next == IPPROTO_HOPOPTS || next == IPPROTO_DSTOPTS || next == IPPROTO_ROUTING || next == IPPROTO_FRAGMENT) && depth++ < 16) {
-        if (length < at + 8) return;
-        if (next == IPPROTO_FRAGMENT) { if (be16(inner + at + 2) & 0xFFF8) return; next = inner[at]; at += 8; continue; }
+        if (length < at + 8) return false;
+        if (next == IPPROTO_FRAGMENT) { if (be16(inner + at + 2) & 0xFFF8) return false; next = inner[at]; at += 8; continue; }
         next = inner[at]; at += (inner[at + 1] + 1u) * 8u;
     }
-    if (length < at + 8) return;
+    if (length < at + 8) return false;
     int error = type == 1 ? (code == 0 ? 101 : code == 1 || code == 5 || code == 6 ? 13 : code == 4 ? 111 : 113) : type == 2 ? 90 : type == 3 ? 113 : 71;
     struct extended_error report = {.number = (uint32_t)error, .origin = 3, .type = type, .code = code, .info = type == 2 || type == 4 ? info : 0};
     if (next == IPPROTO_UDP) {
-        unsigned udp_length = be16(inner + at + 4); if (udp_length < 8) return;
+        unsigned udp_length = be16(inner + at + 4); if (udp_length < 8) return false;
         unsigned payload = length - at - 8; if (payload > udp_length - 8) payload = udp_length - 8;
-        deliver_error(AF_INET6, src, be16(inner + at), dst, be16(inner + at + 2), KIND_DGRAM, reporter, inner + at + 8, payload, report);
-    } else if (next == IPPROTO_ICMPV6 && inner[at] == 128) {
-        deliver_error(AF_INET6, src, be16(inner + at + 4), dst, 0, KIND_PING, reporter, inner + at, length - at, report);
+        return deliver_error(AF_INET6, src, be16(inner + at), dst, be16(inner + at + 2), KIND_DGRAM, reporter, inner + at + 8, payload, report) ||
+               inet_wireguard_port(be16(inner + at), AF_INET6);
     }
+    if (next == IPPROTO_ICMPV6 && inner[at] == 128)
+        return deliver_error(AF_INET6, src, be16(inner + at + 4), dst, 0, KIND_PING, reporter, inner + at, length - at, report);
+    return false;
 }
 
 /* ---- receive ---- */
@@ -1023,24 +1033,24 @@ int64_t inet_vectors(struct inet_socket* s, const struct iovec64* vectors, unsig
             if (write) {
                 while (moved < bytes) {
                     uint8_t* span; unsigned part = tcp_tx_span(c, moved, &span);
-                    if (!part) panic("INET send readiness mismatch");
+                    if (!part) break;
                     if (part > bytes - moved) part = bytes - moved;
                     iov_copy(vectors, count, done + moved, span, part, true); moved += part;
                 }
-                tcp_tx_commit(c, bytes);
+                tcp_tx_commit(c, moved);
             } else {
                 unsigned base = (flags & PEEK) ? (unsigned)done : 0;
                 while (moved < bytes) {
                     const uint8_t* span; unsigned part = tcp_rx_span(c, base + moved, &span);
-                    if (!part) panic("INET receive readiness mismatch");
+                    if (!part) break;
                     if (part > bytes - moved) part = bytes - moved;
                     iov_copy(vectors, count, done + moved, (uint8_t*)span, part, false); moved += part;
                 }
-                if (!(flags & PEEK)) tcp_rx_consume(c, bytes);
+                if (!(flags & PEEK)) tcp_rx_consume(c, moved);
             }
-            done += bytes; changed(s);
+            done += moved; changed(s);
             if (done == total) return (int64_t)done;
-            continue;
+            if (moved) continue;   /* (nothing: the rings have less than they counted, wait as for an empty one) */
         }
         if (done && !write && !(flags & WAITALL)) return (int64_t)done;
         if (!c || !c->active || (!write && (c->closed || s->read_closed))) {
@@ -1272,11 +1282,12 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
         if (number < 0 || (number && !netdev_by_index((unsigned)number))) return -19;
         s->bound_dev = (unsigned)number; return 0;
     }
+    int32_t most = level == 1 && name == 7 ? sysctl_wmem_max : sysctl_rmem_max;   /* net.core.[rw]mem_max bound SO_SNDBUF / SO_RCVBUF of datagram sockets (Linux) */
     if (level == 1 && (name == 32 || name == 33)) {   /* kabi3: SO_SNDBUFFORCE / SO_RCVBUFFORCE: CAP_NET_ADMIN, negative = 0 */
         if (get) return -92;
         if (!netlink_admin()) return -1;
         if (number < 0) number = 0;
-        name -= 25;   /* then as SO_SNDBUF / SO_RCVBUF */
+        name -= 25; most = 0x3FFFFFFF;   /* then as SO_SNDBUF / SO_RCVBUF, without that bound */
     }
     if (level == 0 && name == 11 && s->datagram) {   /* IP_RECVERR */
         if (get) number = s->receive_errors;
@@ -1483,7 +1494,7 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
             if (get) number = (int32_t)*target;
             else {
                 if (number < 0) return -22;
-                *target = number > 0x3FFFFFFF ? 0x7FFFFFFF : (unsigned)number * 2;
+                *target = (unsigned)(number > most ? most : number) * 2;
                 if (*target < 4096) *target = 4096;
                 changed(s);
             }

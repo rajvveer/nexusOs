@@ -66,11 +66,15 @@ int mc_sock_get_filter(struct mc_membership* l,unsigned i,const struct ip6a* g,u
 void mc_sock_drop_all(struct mc_membership** l,unsigned* c) { assert(!*l);(void)c; }
 void mc_sock_dev_gone(struct mc_membership** l,unsigned* c,unsigned i) { (void)l;(void)c;(void)i; }
 bool mc_sock_allows(struct mc_membership* l,bool all,const struct ip6a* g,unsigned i,const struct ip6a* s) { (void)l;(void)g;(void)i;(void)s;return all; }
-void pmtu_update(uint8_t family,const struct ip6a* dst,unsigned mtu) { assert(family==AF_INET&&ip6a_v4(dst)==0x0A000202&&mtu==1300); }
+static unsigned path_updates;
+void pmtu_update(uint8_t family,const struct ip6a* dst,unsigned mtu) { assert(family==AF_INET&&ip6a_v4(dst)==0x0A000202&&mtu==1300);path_updates++; }
+unsigned ip_loop_count;   /* kernel/ip.c: the loopback ring is empty */
+bool task_loopback_deliver(void) { assert(0);return false; }
+int32_t sysctl_rmem_max=212992,sysctl_wmem_max=212992;
 bool inet_wireguard_port(uint16_t port,uint8_t family) { (void)port;(void)family;return false; }
 bool wireguard_receive(const struct inet_rx_info* info,const void* data,unsigned length) { (void)info;(void)data;(void)length;return false; }
 void icmp4_port_unreachable(uint32_t s,uint32_t d,uint16_t sp,uint16_t dp,const void* data,unsigned length) { (void)s;(void)d;(void)sp;(void)dp;(void)data;(void)length;local_errors++; }
-void tcp_pmtu_update(uint32_t l,uint16_t lp,uint32_t r,uint16_t rp,unsigned mtu) { (void)l;(void)lp;(void)r;(void)rp;(void)mtu;assert(0); }
+bool tcp_pmtu_update(uint32_t l,uint16_t lp,uint32_t r,uint16_t rp,uint32_t seq,unsigned mtu) { (void)l;(void)lp;(void)r;(void)rp;(void)seq;(void)mtu;assert(0);return false; }
 void tcp_icmp_error(uint32_t l,uint16_t lp,uint32_t r,uint16_t rp,uint32_t seq,int e) { (void)l;(void)lp;(void)r;(void)rp;(void)seq;(void)e;assert(0); }
 void tcp_set_listen_family(tcp_conn_t* c,uint8_t f) { (void)c;(void)f;assert(0); }
 int netif_ioctl_family(int family,uint64_t command,uint64_t argument) { (void)family;(void)command;(void)argument;assert(0);return 0; }
@@ -202,7 +206,9 @@ int main(void) {
     struct extended_error* report=(void*)(ancillary+16);assert(report->number==111&&report->origin==2&&report->type==3&&report->code==3);
     struct inet_address* offender=(void*)(ancillary+32);assert(offender->family==2&&offender->ip==htonl(0x0A000202)&&source.port==htons(9999));
     assert(!(inet_ready(s)&8)&&datagram_read(s,&vector,1,10,ERROR_QUEUE,&message)==-11);
-    quote[1]=4;quote[6]=5;quote[7]=0x14;inet_icmp_error(0x0A000202,quote,sizeof(quote));assert(s->error==90&&s->errors->error.info==1300);
+    /* "fragmentation needed": the path MTU changes only for a flow a socket has */
+    quote[1]=4;quote[6]=5;quote[7]=0x14;udp->dst_port=htons(9998);inet_icmp_error(0x0A000202,quote,sizeof(quote));assert(!s->error&&!path_updates);
+    udp->dst_port=htons(9999);inet_icmp_error(0x0A000202,quote,sizeof(quote));assert(s->error==90&&s->errors->error.info==1300&&path_updates==1);
     message=(struct message64){0};assert(datagram_read(s,&vector,1,1,ERROR_QUEUE|PEEK|TRUNCATE,&message)==1&&(message.flags&(ERROR_QUEUE|TRUNCATE|8))==(ERROR_QUEUE|TRUNCATE|8));
     assert(!s->errors&&!s->error);
     /* sockets sharing a port on different addresses: the error goes to the one bound to the quoted source address */

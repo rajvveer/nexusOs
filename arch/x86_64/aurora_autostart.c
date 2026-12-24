@@ -1,8 +1,9 @@
 /* Login items (desk3): the XDG autostart specification for the desktop user's session.
  * At start Aurora runs every .desktop file of ~/.config/autostart and /etc/xdg/autostart (a user file hides the system
  * one of the same name) unless Hidden=true, X-GNOME-Autostart-enabled=false, an OnlyShowIn= without Aurora/NexusOS or a
- * NotShowIn= with it, or a TryExec= that is not installed. Exec= field codes are dropped. System Settings > Login Items
- * (aurora_settings_startup.c) edits the user's files. "[64] AURORA AUTOSTART ..." lines for tests. */
+ * NotShowIn= with it, or a TryExec= that is not installed. Exec= field codes are dropped; a program that only knows X11
+ * finds Aurora's X display (aurora_xwm.c). System Settings > Login Items (aurora_settings_startup.c) edits the user's
+ * files. "[64] AURORA AUTOSTART ..." lines for tests. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <limits.h>
@@ -14,6 +15,7 @@
 #include <strings.h>
 #include <unistd.h>
 #include "aurora_autostart.h"
+#include "aurora_xwm.h"
 
 static const char* home(void) { const char* h = getenv("HOME"); if (h && h[0] == '/') return h; struct passwd* p = getpwuid(getuid()); return p && p->pw_dir ? p->pw_dir : "/home/nexus"; }
 static bool listed(const char* list, const char* a, const char* b) {
@@ -52,7 +54,7 @@ static void launch(const char* file, const char* name) {
     }
     if (!n) return; args[n] = NULL;
     pid_t pid = fork();
-    if (!pid) { setsid(); if (args[0][0] == '/') execv(args[0], args); else execvp(args[0], args); _exit(127); }
+    if (!pid) { setsid(); if (!getenv("DISPLAY")) aurora_xwm_child_env(); if (args[0][0] == '/') execv(args[0], args); else execvp(args[0], args); _exit(127); }
     printf("[64] AURORA AUTOSTART name=%s pid=%ld exec=%s\n", name, (long)pid, args[0]); fflush(stdout);
 }
 void aurora_autostart_run(void) {

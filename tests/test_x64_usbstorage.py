@@ -160,6 +160,7 @@ def check(log, rc, tag, hotplug):
     assert '[64] USBSTOR ALL PASSED' in log and '[64] USBSTOR BASIC PASSED' in log, (tag, log[-4000:])
     assert 'KERNEL_FAULT' not in log and '[64] USBSTOR FAIL' not in log and 'panic' not in log.lower(), (tag, log[-4000:])
     assert '[64] USBSTOR ROOT PASSED' in log, (tag, log[-4000:])
+    assert '[64] USBSTOR USER PASSED' in log, (tag, 'desk3b: the desktop user must not own the USB nodes', log[-4000:])
     if hotplug: assert '[64] USBSTOR HOTPLUG REMOVE PASSED' in log and '[64] BLOCK sdb removed' in log, (tag, log[-4000:])
 
 

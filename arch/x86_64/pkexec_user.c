@@ -10,14 +10,17 @@
  * nexus-auth helper (aurora_auth_verify_helper), never in this process, so pkexec gets the same per-account
  * five-tries lockout and 2 s delay as the lock screen and login. When the broker nexus-polkitd is reachable on
  * /run/nexus-polkit.sock the decision is delegated to it (so a desktop policy and its agent apply; it asks the same
- * helper); otherwise pkexec applies the same rule itself through the helper. Without the helper it refuses. On
- * success it sets the target's groups, gid and uid, sanitises the environment and exec()s the program.
+ * helper); otherwise pkexec applies the same rule itself through the helper. Without the helper it refuses. Only a
+ * broker that runs as root (the socket's SO_PEERCRED) gets the password and is believed. On success pkexec sets the
+ * target's groups, gid and uid, sanitises the environment and exec()s the program. What the caller could leave behind
+ * for a set-user-ID program (signals, limits, umask, closed descriptors) is put back first: privileged.h.
  *
  * Exit status: 127 not authorized / usage / target errors; 126 the program could not be run; otherwise the program's.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <grp.h>
+#include <poll.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +29,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include "aurora_auth.h"
+#include "privileged.h"
 
 #define POLKIT_SOCK "/run/nexus-polkit.sock"
 #define ACTION_EXEC "org.freedesktop.policykit.exec"
@@ -39,25 +43,28 @@ static int read_password(char* out, size_t size) {
     size_t used = 0; ssize_t n;
     while (used < size - 1 && (n = read(fd, out + used, 1)) == 1) { if (out[used] == '\n') break; used++; }
     if (n < 0) return -1;
+    if (fd > 2) close(fd);   /* the program has no use for it */
     out[used] = 0; return 0;
 }
 
-/* Ask the broker to authorize (uid, action) with this password. Returns 1 authorized, 0 denied, -1 unreachable. */
+/* Ask the broker to authorize (uid, action) with this password. Returns 1 authorized, 0 denied, 2 too many wrong
+ * passwords, -1 unreachable (none that runs as root, or no answer in 20 s: a wrong password takes the helper 2 s). */
 static int broker_check(unsigned uid, const char* action, const char* password) {
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return -1;
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     strncpy(addr.sun_path, POLKIT_SOCK, sizeof(addr.sun_path) - 1);
-    if (connect(s, (struct sockaddr*)&addr, sizeof(addr))) { close(s); return -1; }
+    if (connect(s, (struct sockaddr*)&addr, sizeof(addr)) || !root_peer(s)) { close(s); return -1; }
     char line[600]; int n = snprintf(line, sizeof(line), "CHECK %u %s %s\n", uid, action, password);
-    if (n <= 0 || write(s, line, (size_t)n) != n) { wipe(line); close(s); return -1; }
+    if (n <= 0 || send(s, line, (size_t)n, MSG_NOSIGNAL) != n) { wipe(line); close(s); return -1; }
     wipe(line);
-    char reply[64]; ssize_t r = read(s, reply, sizeof(reply) - 1); close(s);
+    struct pollfd p = {s, POLLIN, 0}; char reply[64]; ssize_t r = poll(&p, 1, 20000) > 0 ? read(s, reply, sizeof(reply) - 1) : -1; close(s);
     if (r <= 0) return -1;
     reply[r] = 0;
     return strncmp(reply, "AUTHORIZED", 10) == 0 ? 1 : strncmp(reply, "DENIED throttled", 16) == 0 ? 2 : 0;
 }
 
 int main(int argc, char** argv) {
+    privileged_start();
     const char* target = "root";
     int i = 1;
     if (i < argc && !strcmp(argv[i], "--user")) { if (i + 1 >= argc) { fprintf(stderr, "pkexec: --user needs a name\n"); return 127; } target = argv[i + 1]; i += 2; }
@@ -90,16 +97,15 @@ int main(int argc, char** argv) {
     if (setuid(0) == 0 && tgt.uid != 0) { fprintf(stderr, "pkexec: privilege drop failed\n"); return 127; }  /* uid change must be irreversible */
 
     /* Minimal, sanitised environment (polkit resets it): nothing inherited that ld.so or the shell would trust. */
-    char uidbuf[16]; snprintf(uidbuf, sizeof(uidbuf), "%u", caller_uid);
-    char* env[] = {NULL, NULL, NULL, NULL, NULL, NULL};
+    char uidbuf[32]; snprintf(uidbuf, sizeof(uidbuf), "PKEXEC_UID=%u", caller_uid);   /* polkit sets this for the target */
+    char* env[7] = {NULL};
     char home[160], user[64], shell[96], path[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin", logname[64];
     snprintf(home, sizeof(home), "HOME=%s", tgt.home[0] ? tgt.home : "/root");
     snprintf(user, sizeof(user), "USER=%s", tgt.name);
     snprintf(logname, sizeof(logname), "LOGNAME=%s", tgt.name);
     snprintf(shell, sizeof(shell), "SHELL=%s", tgt.shell[0] ? tgt.shell : "/bin/sh");
-    int e = 0; env[e++] = path; env[e++] = home; env[e++] = user; env[e++] = logname; env[e++] = shell;
-    setenv("PKEXEC_UID", uidbuf, 1);   /* polkit sets this for the target */
-    environ = env;
+    int e = 0; env[e++] = path; env[e++] = home; env[e++] = user; env[e++] = logname; env[e++] = shell; env[e++] = uidbuf;
+    environ = env; umask(022);
     execvp(command[0], command);
     fprintf(stderr, "pkexec: cannot run %s: %s\n", command[0], strerror(errno));
     return 126;

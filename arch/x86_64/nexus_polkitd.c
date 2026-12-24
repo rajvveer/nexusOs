@@ -8,7 +8,7 @@
  * Wire protocol on the SOCK_STREAM Unix socket /run/nexus-polkit.sock (one request line per connection):
  *   QUERY <uid> <action>                -> AUTHORIZED | CHALLENGE | DENIED <reason>
  *   CHECK <uid> <action> [<password>]   -> AUTHORIZED | DENIED <reason>
- *   ACTIONS                             -> one "<action> <rule>" line per known action, then END
+ *   ACTIONS                             -> one "<action> <rule>[ active=<rule>]" line per known action, then END
  * This is the CheckAuthorization subset of org.freedesktop.PolicyKit1: QUERY is a check without
  * AllowUserInteraction (CHALLENGE == is_challenge), CHECK carries the authentication an auth agent collected
  * (AllowUserInteraction set). The caller passes the password it obtained from its own agent (the Aurora dialog);
@@ -21,6 +21,8 @@
  * authentication of (subject uid, action) for 5 minutes (polkit's temporary authorization), so the mechanism's later
  * QUERY is AUTHORIZED without a second dialog. An identity without a password (empty hash, the FAT32 desktop's
  * accounts) authenticates without one, as pam_unix "nullok" (Debian's default) does: QUERY answers AUTHORIZED.
+ * An action may carry a different rule for a subject in the active local session (polkit's allow_active, ACTIVE[]):
+ * that is the seat's console user (prctl PR_NEXUS_SEAT), e.g. mounting removable media is "yes" there (desk3b).
  *
  * Hostile clients: the subject is bound to the connecting peer (SO_PEERCRED: a non-root client may only ask about its
  * own uid); a request must arrive within 5 s and fit 1 KiB; fields are parsed strictly (decimal uid, action
@@ -35,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -63,7 +66,35 @@ static const struct { const char* action; int rule; } POLICY[] = {
     {"org.freedesktop.login1.suspend-ignore-inhibit", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.hibernate", RULE_AUTH_ADMIN},
     {"org.freedesktop.login1.hibernate-multiple-sessions", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.hibernate-ignore-inhibit", RULE_AUTH_ADMIN},
     {"org.nexus.policy.query", RULE_YES},                    /* a harmless probe, for testing a reachable broker */
+    /* desk3b: the root disk service nexus-diskd (udisks2's action names and defaults; allow_any/allow_inactive here, the
+     * active local session's rule in ACTIVE[] below) */
+    {"org.freedesktop.udisks2.filesystem-mount", RULE_AUTH_ADMIN},           /* removable media */
+    {"org.freedesktop.udisks2.filesystem-mount-system", RULE_AUTH_ADMIN_KEEP}, /* internal disks */
+    {"org.freedesktop.udisks2.filesystem-unmount-others", RULE_AUTH_ADMIN_KEEP},
+    {"org.freedesktop.udisks2.eject-media", RULE_AUTH_ADMIN}, {"org.freedesktop.udisks2.eject-media-system", RULE_AUTH_ADMIN_KEEP},
+    {"org.freedesktop.udisks2.power-off-drive", RULE_AUTH_ADMIN}, {"org.freedesktop.udisks2.power-off-drive-system", RULE_AUTH_ADMIN_KEEP},
+    {"org.freedesktop.udisks2.modify-device", RULE_AUTH_ADMIN}, {"org.freedesktop.udisks2.modify-device-system", RULE_AUTH_ADMIN_KEEP},
+    {"org.freedesktop.udisks2.encrypted-unlock", RULE_AUTH_ADMIN}, {"org.freedesktop.udisks2.encrypted-unlock-system", RULE_AUTH_ADMIN_KEEP},
+    {"org.freedesktop.udisks2.encrypted-lock-others", RULE_AUTH_ADMIN_KEEP},
+    {"org.nexus.disks.health", RULE_AUTH_ADMIN_KEEP},                        /* SMART / NVMe health log */
 };
+/* The rule for a subject in the active local session (polkit's <allow_active>): the seat's console user (prctl
+ * PR_NEXUS_SEAT, set by Aurora at every session switch - logind's active session on this one-seat system). Actions not
+ * listed use the same rule for every subject. */
+static const struct { const char* action; int rule; } ACTIVE[] = {
+    {"org.freedesktop.udisks2.filesystem-mount", RULE_YES}, {"org.freedesktop.udisks2.eject-media", RULE_YES},
+    {"org.freedesktop.udisks2.power-off-drive", RULE_YES}, {"org.freedesktop.udisks2.encrypted-unlock", RULE_YES},
+    {"org.freedesktop.udisks2.modify-device", RULE_AUTH_ADMIN_KEEP}, {"org.nexus.disks.health", RULE_YES},
+};
+#define PR_NEXUS_SEAT 0x4E585301
+static bool active_subject(unsigned uid) {
+    long console = prctl(PR_NEXUS_SEAT, 0, 0, 0, 0);
+    return console >= 0 && (unsigned long)console == uid;
+}
+static int active_rule(const char* action) {
+    for (unsigned i = 0; i < sizeof(ACTIVE) / sizeof(ACTIVE[0]); i++) if (!strcmp(ACTIVE[i].action, action)) return ACTIVE[i].rule;
+    return -1;
+}
 static int rule_for(const char* action) {
     for (unsigned i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++) if (!strcmp(POLICY[i].action, action)) return POLICY[i].rule;
     return -1;
@@ -100,6 +131,7 @@ static int decide(unsigned uid, const char* action, const char* password, const 
     int rule = rule_for(action);
     *why = "not-authorized";
     if (rule < 0) { *why = "unknown-action"; return -1; }   /* implicit "no" */
+    if (uid != 0 && active_rule(action) >= 0 && active_subject(uid)) rule = active_rule(action);   /* <allow_active> (desk3b) */
     if (rule == RULE_NO) return -1;
     if (rule == RULE_YES || uid == 0) return 1;   /* polkit: the root subject is always authorized */
     bool admin_rule = rule == RULE_AUTH_ADMIN || rule == RULE_AUTH_ADMIN_KEEP, keep_rule = rule >= RULE_AUTH_SELF_KEEP;
@@ -154,7 +186,8 @@ static void serve(int c) {
     if (read_line(c, line, sizeof(line))) {
         if (!strcmp(line, "ACTIONS")) {
             for (unsigned i = 0; i < sizeof(POLICY) / sizeof(POLICY[0]); i++) {
-                char l[200]; int m = snprintf(l, sizeof(l), "%s %s\n", POLICY[i].action, RULE_NAMES[POLICY[i].rule]);
+                char l[200]; int a = active_rule(POLICY[i].action);
+                int m = snprintf(l, sizeof(l), a >= 0 ? "%s %s active=%s\n" : "%s %s\n", POLICY[i].action, RULE_NAMES[POLICY[i].rule], a >= 0 ? RULE_NAMES[a] : "");
                 if (m > 0) (void)!write(c, l, (size_t)m);
             }
             (void)!write(c, "END\n", 4); wipe(line, sizeof(line)); return;
