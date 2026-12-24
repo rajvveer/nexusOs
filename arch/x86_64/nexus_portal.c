@@ -40,6 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "nexus_screencast.h"
+#include "nexus_text.h"
 
 #define BUS_NAME "org.freedesktop.impl.portal.desktop.aurora"
 #define PATH "/org/freedesktop/portal/desktop"
@@ -73,6 +74,37 @@ static DBusHandlerResult error(DBusMessage* m, const char* name, const char* tex
     return DBUS_HANDLER_RESULT_HANDLED;
 }
 static const char* runtime_dir(void) { const char* r = getenv("XDG_RUNTIME_DIR"); return r && r[0] == '/' ? r : NULL; }
+
+/* ---------------------------------------------------------------- the portal frontend
+ * It has asked the user and keeps the answer, so "permission_store_checked" and restore data count from it alone; for
+ * any other program of the session the user is asked. The bus name does not tell, every program of the session may own
+ * it: the caller must also run the installed frontend, and the loader must not have been told to add code to it (the
+ * rule of aurora_screencopy.c for the programs that may capture). */
+static DBusMessage* ask_bus(const char* member, const char* name) {   /* a question about a name to the bus itself */
+    DBusMessage *q = dbus_message_new_method_call(DBUS_SERVICE_DBUS, DBUS_PATH_DBUS, DBUS_INTERFACE_DBUS, member), *r = NULL;
+    if (q && dbus_message_append_args(q, DBUS_TYPE_STRING, &name, DBUS_TYPE_INVALID)) r = dbus_connection_send_with_reply_and_block(bus, q, 2000, NULL);
+    if (q) dbus_message_unref(q);
+    return r;
+}
+static bool installed_frontend(dbus_uint32_t pid) {
+    static char env[65536]; char path[40], exe[128]; snprintf(path, sizeof(path), "/proc/%u/exe", (unsigned)pid);
+    ssize_t n = readlink(path, exe, sizeof(exe) - 1); if (n <= 0) return false;
+    exe[n] = 0; if (strcmp(exe, "/usr/libexec/xdg-desktop-portal")) return false;
+    snprintf(path, sizeof(path), "/proc/%u/environ", (unsigned)pid); int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    size_t used = 0; while (used < sizeof(env) - 1 && (n = read(fd, env + used, sizeof(env) - 1 - used)) > 0) used += (size_t)n;
+    close(fd); env[used] = 0; if (n < 0 || used >= sizeof(env) - 1) return false;
+    for (size_t i = 0; i < used; i += strlen(env + i) + 1) if (!strncmp(env + i, "LD_PRELOAD=", 11) || !strncmp(env + i, "LD_LIBRARY_PATH=", 16) || !strncmp(env + i, "LD_AUDIT=", 9)) return false;
+    return true;
+}
+bool portal_frontend(DBusMessage* m) {
+    const char *sender = dbus_message_get_sender(m), *owner = NULL; dbus_uint32_t pid = 0; bool ok = false;
+    DBusMessage* r = sender ? ask_bus("GetNameOwner", "org.freedesktop.portal.Desktop") : NULL;
+    if (r) { ok = dbus_message_get_args(r, NULL, DBUS_TYPE_STRING, &owner, DBUS_TYPE_INVALID) && !strcmp(owner, sender); dbus_message_unref(r); }
+    if (ok && (r = ask_bus("GetConnectionUnixProcessID", sender))) { if (!dbus_message_get_args(r, NULL, DBUS_TYPE_UINT32, &pid, DBUS_TYPE_INVALID)) pid = 0; dbus_message_unref(r); }
+    ok = pid && installed_frontend(pid);
+    if (!ok) note("%s is not the portal frontend: the user is asked", sender ? sender : "the caller");
+    return ok;
+}
 
 /* ---------------------------------------------------------------- Aurora's control socket (the session's own) */
 static bool aurora(const char* request, int fd, char* reply, size_t size) {
@@ -220,7 +252,7 @@ static void release(struct request* r) {
     free(r->out); memset(r, 0, sizeof(*r)); r->pipe = -1; r->inhibit_fds[0] = r->inhibit_fds[1] = -1;
 }
 static struct request* new_request(DBusMessage* m, const char* handle, int kind) {
-    if (!dbus_validate_path(handle, NULL)) return NULL;
+    if (!dbus_validate_path(handle, NULL) || strlen(handle) >= sizeof(((struct request*)0)->handle)) return NULL;
     struct request* r = NULL; for (int i = 0; i < MAX_REQUESTS && !r; i++) if (!requests[i].used) r = &requests[i];
     if (!r) return NULL;
     memset(r, 0, sizeof(*r)); r->used = true; r->kind = kind; r->pipe = -1; r->inhibit_fds[0] = r->inhibit_fds[1] = -1;
@@ -457,7 +489,7 @@ static DBusHandlerResult screenshot(DBusMessage* m) {
     if (strcmp(dbus_message_get_signature(m), "ossa{sv}") || !dbus_message_iter_init(m, &it)) return error(m, E_ARGS, "Screenshot(ossa{sv})");
     dbus_message_iter_get_basic(&it, &handle); dbus_message_iter_next(&it); dbus_message_iter_get_basic(&it, &app); dbus_message_iter_next(&it);
     dbus_message_iter_get_basic(&it, &parent); dbus_message_iter_next(&it); options = it; (void)parent;
-    bool interactive = option_bool(&options, "interactive"), checked = option_bool(&options, "permission_store_checked");
+    bool interactive = option_bool(&options, "interactive"), checked = option_bool(&options, "permission_store_checked") && portal_frontend(m);
     struct request* r = new_request(m, handle, R_SHOT_PROMPT); if (!r) return error(m, "org.freedesktop.DBus.Error.LimitsExceeded", "too many requests or a bad handle");
     snprintf(r->app, sizeof(r->app), "%s", app);
     if (!interactive && checked) { bool ok = take_screenshot(shot_path, sizeof(shot_path)); response(r, ok ? 0 : 2, ok ? shot_results : NULL); release(r); return DBUS_HANDLER_RESULT_HANDLED; }
@@ -489,8 +521,7 @@ static DBusHandlerResult inhibit(DBusMessage* m) {
     if (flags & ~15U) return error(m, E_ARGS, "unknown inhibit flags");
     struct request* r = new_request(NULL, handle, R_INHIBIT); if (!r) return error(m, "org.freedesktop.DBus.Error.LimitsExceeded", "too many requests or a bad handle");
     const char* reason = option_string(&options, "reason"); char why[256]; snprintf(why, sizeof(why), "%s", reason && reason[0] ? reason : "requested through the desktop portal");
-    for (char* p = why; *p; p++) if ((unsigned char)*p < 32) *p = ' ';
-    char who[256]; snprintf(who, sizeof(who), "%s", app[0] ? app : "portal client"); for (char* p = who; *p; p++) if ((unsigned char)*p < 32) *p = ' ';
+    char who[256]; snprintf(who, sizeof(who), "%s", app[0] ? app : "portal client"); utf8_line(why); utf8_line(who);   /* they go on to logind */
     if (flags & 8) r->inhibit_fds[0] = logind_inhibit("idle", who, why);
     if (flags & 4) r->inhibit_fds[1] = logind_inhibit("sleep", who, why);
     note("Inhibit app=%s flags=%u idle=%d sleep=%d", app, flags, r->inhibit_fds[0] >= 0, r->inhibit_fds[1] >= 0);

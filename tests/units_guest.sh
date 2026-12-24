@@ -40,6 +40,15 @@ if [ "$boot" = 1 ]; then
     nexusctl show t-quit.socket | grep -E '^(ActiveState|Result)='; nexusctl is-failed --quiet t-quit.socket && nexusctl show t-quit.socket | grep -Eq '^Result=(trigger-limit-hit|service-start-limit-hit)'"
   check sock-template-required sh -c '! nexusctl start t-notpl.socket; nexusctl is-failed --quiet t-notpl.socket && [ ! -e /run/t-notpl.sock ] && nexusctl logs -u nexusd -g "t-notpl.socket: its service" -n 1 | grep template'
   check list-sockets sh -c 'nexusctl list-sockets | grep "/run/t-sock.sock" | grep t-sock.service'
+  # ------------------------------------------------------------------ who may speak for a service, load on the control socket
+  # its child reports first and does not count (NotifyAccess=main); MAINPID= of strangers and numbers that are no pid do not either
+  check notify-main-only sh -c 'nexusctl start t-nown.service && sleep 1 && p=$(cat /run/t-nown/pid) && nexusctl show t-nown.service | grep -E "^(ActiveState|MainPID|StatusText)=" | tr "\n" " " && nexusctl show t-nown.service | grep -qx "MainPID=$p" && nexusctl show t-nown.service | grep -q "=main$" && nexusctl is-active t-nown.service'
+  # another program of the same user, and one of the desktop user (who cannot even reach the socket)
+  check notify-strangers-ignored sh -c 's=$(cat /run/t-nown/socket); p=$(cat /run/t-nown/pid); [ "$(stat -c %U:%a $s)" = nobody:600 ] || exit 1;
+    su nobody -s /bin/sh -c "'"$T"' dgram $s STOPPING=1; '"$T"' dgram $s MAINPID=\$\$" | grep -c sent | grep -qx 2 && ! asuser "'"$T"' dgram $s STOPPING=1" && sleep 1 &&
+    nexusctl is-active t-nown.service && nexusctl show t-nown.service | grep -qx "MainPID=$p" && nexusctl logs -u nexusd -g "t-nown.service: notify message of process" -n 1 | grep ignored'
+  check notify-stop-kills-main sh -c 'p=$(cat /run/t-nown/pid) && nexusctl stop t-nown.service && ! kill -0 $p 2>/dev/null && ! nexusctl is-active --quiet t-nown.service'
+  check control-load sh -c 'asuser "'"$T"' control-load 4" > /tmp/cl.txt 2>&1 & sleep 2; timeout 5 nexusctl ping; r=$?; wait; cat /tmp/cl.txt; n=$(sed -n "s/^LOAD held \([0-9]*\) of 40/\1/p" /tmp/cl.txt); [ $r = 0 ] && grep -qx "LOAD ok" /tmp/cl.txt && [ $n -ge 8 ] && [ $n -le 16 ]'
   # ------------------------------------------------------------------ timers
   check timer-boot sh -c '[ -s /run/t-boot.ran ] && nexusctl status t-boot.timer | grep "Triggers: t-boot.service"'
   rm -f /run/t-rep.ran /run/t-cal.ran /run/t-slow.ran

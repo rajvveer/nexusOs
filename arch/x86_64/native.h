@@ -495,6 +495,7 @@ struct input_reader { uint64_t sequence; int clock; bool report; uint32_t seat; 
 /* seat.c: the console user (logind-style device access for the one seat; pid 1 sets it on session switches) */
 uint32_t seat_console_uid(void);
 bool seat_device_access(void);                 /* root, pid 1 or the console user may open console devices */
+bool seat_input_access(void);                  /* ... and the console's keyboard and pointer: not the console user's own programs */
 uint32_t seat_open_token(void);                /* stored in an input reader at open */
 bool seat_revoked(uint32_t token);             /* the console user changed since (not for root/pid 1 readers) */
 int64_t seat_prctl(uint64_t operation, uint64_t value);   /* prctl(PR_NEXUS_SEAT, 0 get | 1 set, uid) */

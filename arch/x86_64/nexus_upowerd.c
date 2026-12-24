@@ -42,6 +42,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include "nexus_text.h"
 
 #define UP_PATH "/org/freedesktop/UPower"
 #define UP_IFACE "org.freedesktop.UPower"
@@ -87,7 +88,8 @@ static int write_text(const char* path, const char* text) {
 /* ---- property values ---- */
 enum { V_S = 's', V_O = 'o', V_B = 'b', V_U = 'u', V_I = 'i', V_X = 'x', V_T = 't', V_D = 'd' };
 struct value { char type; bool b; uint32_t u; int32_t i; int64_t x; uint64_t t; double d; char s[128]; };
-static struct value vs(char type, const char* s) { struct value v = {.type = type}; snprintf(v.s, sizeof(v.s), "%s", s); return v; }
+/* names come from the battery's firmware, reasons from clients: cut to size, and whole characters only (nexus_text.h) */
+static struct value vs(char type, const char* s) { struct value v = {.type = type}; snprintf(v.s, sizeof(v.s), "%s", s); utf8_clean(v.s); return v; }
 static struct value vb(bool b) { struct value v = {.type = V_B}; v.b = b; return v; }
 static struct value vu(uint32_t u) { struct value v = {.type = V_U}; v.u = u; return v; }
 static struct value vi(int32_t i) { struct value v = {.type = V_I}; v.i = i; return v; }
@@ -714,7 +716,7 @@ static DBusHandlerResult handle(DBusConnection* connection, DBusMessage* m, void
 /* A hold ends when its holder leaves the bus. */
 static DBusHandlerResult bus_filter(DBusConnection* connection, DBusMessage* m, void* data) {
     (void)connection; (void)data;
-    if (dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged")) {
+    if (dbus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged") && dbus_message_has_sender(m, "org.freedesktop.DBus")) {   /* anybody can send us one */
         DBusError e; dbus_error_init(&e); const char *name = NULL, *old_owner = NULL, *new_owner = NULL;
         if (dbus_message_get_args(m, &e, DBUS_TYPE_STRING, &name, DBUS_TYPE_STRING, &old_owner, DBUS_TYPE_STRING, &new_owner, DBUS_TYPE_INVALID) && !new_owner[0] && name[0] == ':') {
             bool any = false;

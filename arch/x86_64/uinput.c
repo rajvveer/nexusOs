@@ -18,7 +18,7 @@
 #define HANDLES 16U
 #define OWNER_QUEUE 64U
 #define REQUESTS 4U
-enum { E_PERM = -1, E_INTR = -4, E_AGAIN = -11, E_NOMEM = -12, E_FAULT = -14, E_BUSY = -16, E_NODEV = -19, E_INVAL = -22, E_NOTTY = -25, E_NOSPC = -28,
+enum { E_PERM = -1, E_INTR = -4, E_AGAIN = -11, E_NOMEM = -12, E_ACCES = -13, E_FAULT = -14, E_BUSY = -16, E_NODEV = -19, E_INVAL = -22, E_NOTTY = -25, E_NOSPC = -28,
        E_TIMEDOUT = -110 };
 enum { NEW = 0, SETUP, CREATED };
 enum { UI_FF_UPLOAD = 1, UI_FF_ERASE = 2 };
@@ -33,6 +33,7 @@ _Static_assert(sizeof(struct uinput_ff_upload) == 104 && sizeof(struct uinput_ff
 struct request { bool used, done, begun; unsigned kind; uint32_t id; int32_t retval; struct evdev_ff_effect effect, old; bool has_old; int effect_id; };
 struct handle {
     bool used; unsigned state; uint64_t generation; struct evdev_desc desc; struct evdev* device; bool keyboard, pointer, absolute;
+    uint32_t user;                                                       /* the console user who opened it; 0: root or the display server */
     struct input_event64 queue[OWNER_QUEUE]; unsigned head, count; struct request requests[REQUESTS]; uint32_t next_request;
 };
 static struct handle* handles;                                          /* HANDLES entries (64 KiB), allocated at boot */
@@ -206,6 +207,7 @@ static int64_t node_io(unsigned cookie, struct input_reader* reader, uint64_t bu
             h->state = SETUP; return (int64_t)count;
         }
         if (count < sizeof(struct input_event64)) return E_INVAL;
+        if (h->user && h->user != seat_console_uid()) return E_ACCES;       /* opened while its user had the seat (seat.c): now another user would get the keys */
         uint64_t n = count / sizeof(struct input_event64);
         if (!accessible(buffer, n * sizeof(struct input_event64), false)) return E_FAULT;
         for (uint64_t i = 0; i < n; i++) {
@@ -251,6 +253,8 @@ static void node_open(unsigned cookie, uint64_t flags, struct input_reader* read
     (void)cookie; (void)flags;
     for (unsigned i = 0; handles && i < HANDLES; i++) if (!handles[i].used) {
         memset(&handles[i], 0, sizeof(handles[i])); handles[i].used = true; handles[i].generation = ++generations;
+        uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
+        handles[i].user = uid == seat_console_uid() && task_pid() != 1 ? uid : 0;
         reader->sequence = handles[i].generation << 8 | (i + 1); return;
     }
 }
