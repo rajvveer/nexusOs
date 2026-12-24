@@ -25,6 +25,9 @@ void vga_print(const char* text) { (void)text; }
 void vga_print_color(const char* text,uint8_t color) { (void)text;(void)color; }
 void net_poll(void) { tcp_timer(); }
 bool net_is_busy(void) { return false; }
+static int nic_holds;   /* frames of one burst are handed to the NIC together: every hold is released */
+void native_nic_tx_hold(void) { nic_holds++; }
+void native_nic_tx_release(void) { assert(nic_holds>0);nic_holds--; }
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
 /* IPv6 address handles never occur in these IPv4 segments; the route MSS is Ethernet's. */
 uint16_t ip_route_mss(uint32_t local,uint32_t remote) { (void)local;assert(!tcp_handle6(remote));return 1460; }
@@ -253,8 +256,83 @@ static void full_ring_resume(void) {
     segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,0,NULL,0,NULL,0);assert(!c->snd_wnd);
     assert(tcp_send_nb(c,"z",1)==1&&!c->tx_unacked&&c->probe_timer);start=c->snd_nxt;
     ring_full=true;system_ticks+=c->rto;tcp_timer();assert(c->snd_nxt==start&&!c->tx_unacked&&c->probe_timer);
-    ring_full=false;before=sent;tcp_timer();assert(sent==before+1&&c->snd_nxt==start+1&&c->tx_unacked==1);
+    /* it carries no data and an old sequence number; the open window sends the byte and ends the backoff */
+    ring_full=false;before=sent;tcp_timer();
+    assert(sent==before+1&&last_size==20&&last_seq()==start-1&&c->snd_nxt==start&&!c->tx_unacked&&c->probe_timer&&c->rto==2*TCP_RTO_INIT);
+    segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);assert(c->tx_unacked==1&&c->snd_nxt==start+1&&!c->probe_timer&&c->rto==TCP_RTO_INIT);
+    segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,0,NULL,0,NULL,0);
+    /* a peer that confirms its closed window is waited for; one that stopped answering is given up after 30 s */
+    assert(tcp_send_nb(c,"y",1)==1&&c->probe_timer);
+    for(unsigned i=0;i<100;i++){
+        system_ticks+=4*18;before=sent;tcp_timer();assert(c->active);
+        if(sent!=before)segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,0,NULL,0,NULL,0);
+    }
+    for(unsigned i=0;i<12;i++){system_ticks+=4*18;tcp_timer();}
+    assert(!c->active&&c->error==110);
+    tcp_release(c);tcp_collect();
+}
+static bool reset_sent(unsigned before) { return sent==before+1&&(((tcp_header_t*)last_packet)->flags&TCP_FLAG_RST)!=0; }
+static unsigned closing_from(uint16_t first) { unsigned n=0;for(tcp_conn_t* c=next_connection(NULL);c;c=next_connection(c))if(c->active&&c->remote_port>=first)n++;return n; }
+static tcp_conn_t* closed_socket(uint16_t remote,uint16_t local,uint32_t ring,uint32_t isn) {
+    tcp_conn_t* c=established(0x0A000202,remote,local,ring,isn);tcp_shutdown_read(c);tcp_close(c);tcp_release(c);
+    segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);assert(c->state==TCP_FIN_WAIT_2);return c;
+}
+static void connections_without_socket(void) {
+    /* What the peer sends does not keep a connection whose socket was closed; one that still has its socket may wait. */
+    unsigned base=allocations;tcp_conn_t* half=established(0x0A000202,16600,50040,65536,0x75000000);
+    tcp_close(half);segment(half,half->rcv_nxt,half->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);assert(half->state==TCP_FIN_WAIT_2);
+    tcp_conn_t* c=closed_socket(16601,50041,65536,0x76000000);tcp_timer();
+    for(unsigned i=0;i<3;i++){system_ticks+=TCP_HALF_CLOSED_TICKS/3;segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);tcp_timer();assert(c->active);}
+    unsigned before=sent;system_ticks++;segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);tcp_timer();
+    assert(!c->active&&c->error==110&&sent==before);tcp_collect();
+    system_ticks+=2*TCP_UNOWNED_TICKS;tcp_timer();assert(half->active);
+    data_at(half,half->rcv_nxt,0,100,TCP_FLAG_PSH);drain_check(half,0,100);
+    /* closed in both directions: new data is refused with a RST at the acknowledged sequence number */
+    c=closed_socket(16602,50042,65536,0x77000000);uint32_t next=c->snd_nxt;before=sent;data_at(c,c->rcv_nxt,0,1000,TCP_FLAG_PSH);
+    assert(!c->active&&c->error==104&&reset_sent(before)&&last_seq()==next);tcp_collect();
+    /* a closed window that is confirmed again and again does not keep it either: reset after 30 s */
+    c=established(0x0A000202,16603,50043,65536,0x78000000);segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,0,NULL,0,NULL,0);
+    assert(tcp_send_nb(c,"queued",6)==6);tcp_shutdown_read(c);tcp_close(c);tcp_release(c);tcp_timer();
+    for(unsigned i=0;i<=30&&c->active;i++){system_ticks+=18;segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,0,NULL,0,NULL,0);before=sent;tcp_timer();}
+    assert(!c->active&&c->error==110&&reset_sent(before));tcp_collect();assert(allocations==base+1);
+    /* beyond the limit the oldest go */
+    for(unsigned i=0;i<TCP_UNOWNED_MAX+3;i++){closed_socket((uint16_t)(20000+i),(uint16_t)(40000+i),4096,0x10000*i);tcp_timer();}
+    tcp_collect();assert(closing_from(20000)==TCP_UNOWNED_MAX&&closing_from(20003)==TCP_UNOWNED_MAX&&allocations==base+1+TCP_UNOWNED_MAX);
+    system_ticks+=TCP_HALF_CLOSED_TICKS+1;tcp_timer();tcp_collect();assert(allocations==base+1&&half->active);
+    tcp_reset(half);tcp_release(half);tcp_collect();assert(allocations==base);
+}
+static void half_open_limits(void) {
+    /* A full queue: a request that did not answer within its first timeout makes room; SYNs sent again do not keep one. */
+    unsigned base=allocations;tcp_conn_t* l=tcp_listen_socket(0,16610,2);tcp_retain(l);
+    tcp_conn_t peer={0};peer.remote_ip=0x0A000202;peer.local_ip=0x0A00020F;peer.local_port=16610;
+    for(unsigned i=0;i<3;i++){peer.remote_port=(uint16_t)(36000+i);packet(&peer,100*i,0,TCP_FLAG_SYN,NULL,0);}
+    assert(l->children==2&&child_from(l,36000)&&child_from(l,36001));
+    system_ticks+=TCP_RTO_INIT+1;peer.remote_port=36002;packet(&peer,200,0,TCP_FLAG_SYN,NULL,0);
+    assert(l->children==2&&!child_from(l,36000)&&child_from(l,36001)&&child_from(l,36002));
+    for(unsigned i=0;i<6;i++){assert(child_from(l,36002));system_ticks+=4*18;packet(&peer,200,0,TCP_FLAG_SYN,NULL,0);tcp_timer();}
+    assert(!l->children);tcp_reset(l);tcp_release(l);tcp_collect();assert(allocations==base);
+}
+static void blind_segments(void) {
+    /* RFC 5961: segments that do not fit the connection deliver nothing; one challenge ACK in 500 ms answers them all. */
+    tcp_conn_t* c=established(0x0A000202,16620,50050,65536,0x79000000);const uint8_t* evil=(const uint8_t*)"evil";
+    uint8_t data[1000]={0};assert(tcp_send_nb(c,data,sizeof(data))==1000);segment(c,c->rcv_nxt,c->snd_nxt,TCP_FLAG_ACK,65535,NULL,0,NULL,0);
+    uint32_t una=c->snd_una,next=c->rcv_nxt;const uint8_t push=TCP_FLAG_ACK|TCP_FLAG_PSH;clock_ns+=1000000000ULL;unsigned before=sent;
+    segment(c,next,una-1003,push,65535,NULL,0,evil,4);assert(sent==before+1&&last_ack()==next&&last_seq()==una&&last_size==20);
+    segment(c,next,una-0x40000000,push,65535,NULL,0,evil,4);segment(c,next,una+0x80000000,push,65535,NULL,0,evil,4);
+    segment(c,next,una+1,push,65535,NULL,0,evil,4);segment(c,next+65537,una,push,65535,NULL,0,evil,4);
+    segment(c,next,una,push|TCP_FLAG_SYN,65535,NULL,0,evil,4);segment(c,next,0,TCP_FLAG_SYN,65535,NULL,0,NULL,0);
+    segment(c,next+1,una,TCP_FLAG_RST,0,NULL,0,NULL,0);segment(c,next,0,TCP_FLAG_PSH,65535,NULL,0,evil,4);
+    assert(c->active&&c->state==TCP_ESTABLISHED&&!c->rx_len&&!c->ooo_count&&c->rcv_nxt==next&&c->snd_una==una&&sent==before+1);
+    clock_ns+=500000000ULL;segment(c,next+77,0,TCP_FLAG_SYN,65535,NULL,0,NULL,0);
+    assert(sent==before+2&&last_ack()==next&&((tcp_header_t*)last_packet)->flags==TCP_FLAG_ACK);
+    /* an acknowledgement that was overtaken is fine, and so is a keepalive or window probe of the peer: it gets its answer */
+    segment(c,next,una-1000,push,65535,NULL,0,(const uint8_t*)"good",4);assert(c->rx_len==4&&c->snd_una==una);
+    clock_ns+=1000000000ULL;before=sent;segment(c,c->rcv_nxt-1,una,TCP_FLAG_ACK,65535,NULL,0,NULL,0);assert(sent==before+1&&last_ack()==next+4);
+    segment(c,next,una,push,65535,NULL,0,evil,4);segment(c,next,una,push,65535,NULL,0,evil,4);assert(sent==before+3&&c->rx_len==4);   /* data sent again */
     tcp_reset(c);tcp_release(c);tcp_collect();
+    /* our SYN met an old connection of the peer: its challenge ACK is answered with the RST that ends it */
+    c=tcp_connect(0x0A000202,16621,50051);assert(c);tcp_retain(c);before=sent;packet(c,555,c->snd_nxt+9,TCP_FLAG_ACK,NULL,0);
+    assert(reset_sent(before)&&last_seq()==c->snd_nxt+9&&c->state==TCP_SYN_SENT&&c->active);tcp_reset(c);tcp_release(c);tcp_collect();
 }
 static void closing_sends_queued(void) {
     /* The peer's FIN arrives while our data and FIN still wait for the ring: FIN_WAIT_1 -> CLOSING keeps sending. */
@@ -359,8 +437,10 @@ int main(void) {
     packet(c,c->rcv_nxt,0,TCP_FLAG_RST,NULL,0);tcp_collect();assert(!allocations&&!tcp_background_pages()&&!tcp_port_in_use(50000,0));
     scaling_reassembly_acks();small_window_updates_keepalive();
     listener_children();orphans_never_listen();full_ring_resume();closing_sends_queued();loopback_fairness();reuseport_and_tuples();
-    assert(!allocations);
+    connections_without_socket();half_open_limits();blind_segments();
+    assert(!allocations&&!nic_holds);
     puts("PASS native TCP: 64 live connections, per-open entropy, retained reset buffers, release/collection, OOM and reset sequence validation");
     puts("PASS native TCP: window scaling both ways, wrapped send/receive rings, out-of-order reassembly, batch/delayed ACKs, window updates, keepalive");
     puts("PASS native TCP: socket listener backlog/grow/fallback/reap/reset, orphans never listen, full-ring resume/retransmit/probe, CLOSING output, fair loopback, SO_REUSEPORT, address pairs");
+    puts("PASS native TCP: closed sockets' connections limited in time and number, RST for data after close, half-open limits, zero windows, RFC 5961 checks and challenge ACKs");
 }

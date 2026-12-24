@@ -524,6 +524,7 @@ uint64_t mc_next_event(uint64_t now);                                           
 uint64_t wifi_next_event(uint64_t now);                                         /* wifi.c: scan dwell, auth/assoc retry, beacons, beacon loss */
 void wireguard_poll(uint64_t now);                                               /* timers (netdev_poll) */
 void icmp4_port_unreachable(uint32_t source, uint32_t destination, uint16_t source_port, uint16_t destination_port, const void* data, unsigned length);
+bool icmp4_rate_allow(uint32_t source);                                          /* net4.c: net.ipv4.icmp_ratelimit for errors sent to `source` */
 
 /* ---- AF_PACKET (packet.c) ---- */
 void packet_tap(struct netdev* dev, const uint8_t* frame, unsigned length, uint8_t pkttype, uint16_t protocol, bool outgoing);
