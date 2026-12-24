@@ -535,7 +535,7 @@ def build(debug=False):
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('cgroup', 'tmpfs', 'overlay', 'bpf'):  # cont3 (wave 3): cgroup v2 + controllers + cgroup namespaces, tmpfs, overlayfs, bpf(2) device programs; -Os: kernel size
         run(zig, *flags, '-Os', '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi', 'iouring', 'kabi3', 'mqueue', 'kabi3x', 'aio'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
+    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi', 'iouring', 'kabi3', 'mqueue', 'kabi3x', 'aio', 'kpath', 'ebpf'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     run(zig, *flags, '-c', HERE / 'seat.c', '-o', OUT / 'seat.o'); drivers.append(OUT / 'seat.o')  # the seat's console user (device access)
     for source in ('ata', 'fat32', 'string', 'rtc', 'pci', 'net', 'arp', 'ip', 'icmp', 'udp', 'tcp', 'firewall'):

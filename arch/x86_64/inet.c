@@ -49,6 +49,8 @@ struct datagram {
 struct inet_socket {
     struct inet_socket* next;
     tcp_conn_t* connection;
+    bool connect_reset;                    /* abi3b: shutdown() reset a connect in progress: that connect reports ECONNRESET */
+    uint32_t user_timeout, syncnt;         /* abi3b: TCP_USER_TIMEOUT (ms), TCP_SYNCNT - kept and read back (not acted on) */
     uint64_t receive_timeout, send_timeout;
     struct ip6a local, remote, bound;      /* bound: bind() address; local: the source in use */
     uint32_t local_scope, remote_scope, bound_scope;
@@ -546,6 +548,8 @@ static int connect_address(struct inet_socket* s, uint64_t pointer, uint64_t siz
         if (s->connection->connected && s->connection->active) { s->connecting = false; return 0; }
         if (s->connection->active) return -114;
         error = take_error(s); tcp_release(s->connection); s->connection = NULL; tcp_collect(); s->connecting = false;
+        if (!error && s->connect_reset) error = 104;   /* abi3b: SO_ERROR may have taken it first (liburing conn-unreach) */
+        s->connect_reset = false;
         changed(s); return error ? -error : -103;
     }
     if (s->family == AF_INET6 && is4(&e.address) && s->v6only) return -101;
@@ -1029,6 +1033,7 @@ int64_t inet_vectors(struct inet_socket* s, const struct iovec64* vectors, unsig
             /* Copy straight between the user vectors and the connection's rings. */
             unsigned moved = 0;
             if (write) {
+                tcp_set_cork(c, (flags & MORE) != 0);   /* abi3b: MSG_MORE holds a partial segment (kernel/tcp.c) */
                 while (moved < bytes) {
                     uint8_t* span; unsigned part = tcp_tx_span(c, moved, &span);
                     if (!part) panic("INET send readiness mismatch");
@@ -1238,6 +1243,10 @@ static int device_by_name(const uint8_t* value, unsigned size, unsigned* index) 
 }
 static int option(struct inet_socket* s, struct registers* r, bool get) {
     uint64_t level = r->rsi, name = r->rdx;
+    if (get && level == 1 && name == 28) {   /* abi3b: SO_PEERNAME - the peer address (Linux sock_getsockopt: ENOTCONN unconnected) */
+        if (!accessible(r->r8, 4, true)) return -14;
+        int error = address_output(s, r->r10, r->r8, true); return error == -107 ? -107 : error;
+    }
     if (get && level == 6 && name == 11 && !s->datagram) return tcp_info_option(s, r);
     if ((level == 0 && (name == 41 || name == 48)) || (level == IPPROTO_IPV6 && name == 48)) {   /* IP_MSFILTER, MCAST_MSFILTER */
         if (!s->datagram) return -92;
@@ -1446,6 +1455,10 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
     } else if (level == 6 && name == 1 && !s->datagram) {
         if (get) number = s->nodelay;
         else { s->nodelay = number != 0; if (s->connection) tcp_set_nodelay(s->connection, s->nodelay); changed(s); }
+    } else if (level == 6 && (name == 18 || name == 7) && !s->datagram) {   /* abi3b: TCP_USER_TIMEOUT, TCP_SYNCNT (Linux ranges) */
+        uint32_t* target = name == 18 ? &s->user_timeout : &s->syncnt;
+        if (get) number = (int32_t)(name == 7 && !*target ? 6 : *target);
+        else { if (number < 0 || (name == 7 && (number < 1 || number > 127))) return -22; *target = (uint32_t)number; }
     } else if (level == 6 && name >= 4 && name <= 6 && !s->datagram) {
         /* TCP_KEEPIDLE / TCP_KEEPINTVL (1..32767 s) and TCP_KEEPCNT (1..127), as Linux. */
         uint32_t* target = name == 4 ? &s->keep_idle : name == 5 ? &s->keep_interval : &s->keep_count;
@@ -1624,7 +1637,7 @@ int64_t inet_socket_call(struct inet_socket* s, uint64_t status, struct register
         }
         if (s->connection && !s->connection->connected && s->connection->active && !s->connection->closed) {
             /* kabi3: a connect in progress (SYN_SENT): Linux inet_shutdown disconnects - the connect fails with ECONNRESET */
-            tcp_reset(s->connection); task_wake_channel(s); changed(s); return 0;
+            tcp_reset(s->connection); s->connect_reset = true; task_wake_channel(s); changed(s); return 0;
         }
         if (!s->connection || !s->connection->connected) return -107;
         if (r->rsi != 1) { s->read_closed = true; tcp_shutdown_read(s->connection); }
@@ -1693,9 +1706,15 @@ int64_t inet_socket_call(struct inet_socket* s, uint64_t status, struct register
     return result;
 }
 int netif_ioctl_family(int family, uint64_t command, uint64_t argument);
+/* abi3b: SIOCINQ/SIOCOUTQ of a TCP socket first deliver what waits on the loopback device (and the ACKs that answers),
+ * as Linux's synchronous loopback has by the time write() returns: written bytes then show on exactly one side
+ * (liburing socket-io-cmd: in + out == written; network.c native_loopback_settle). */
+void native_loopback_settle(void);
+void inet_queue_settle(struct inet_socket* s) { if ((s->datagram || s->connection) && ip_loopback_pending()) native_loopback_settle(); }   /* (datagrams too) */
 int64_t inet_ioctl(struct inet_socket* s, uint64_t command, uint64_t argument) {
     if (command == 0x5411) {   /* SIOCOUTQ: bytes not yet acknowledged (TCP) or queued (datagrams) */
         if (!accessible(argument, 4, true)) return -14;
+        inet_queue_settle(s);
         int value = s->datagram ? (int)(s->transmit ? s->transmit->length : 0) : s->connection ? (int)s->connection->tx_len : 0;
         return uput32(argument, (uint32_t)value);
     }
@@ -1737,7 +1756,13 @@ unsigned inet_proc_lines(int family, int kind, char* out, unsigned capacity) {
         hex_put(out, &n, capacity, state, 2); text_put(out, &n, capacity, " ");
         uint32_t tx = s->datagram ? s->send_used : s->connection ? s->connection->tx_len : 0, rx = s->datagram ? s->receive_used : s->connection ? s->connection->rx_len : 0;
         hex_put(out, &n, capacity, tx, 8); text_put(out, &n, capacity, ":"); hex_put(out, &n, capacity, rx, 8);
-        text_put(out, &n, capacity, " 00:00000000 00000000 ");
+        {   /* abi3b: Linux's timer columns - tr 1 retransmit (data in flight), 4 zero-window probe; retrnsmt = retransmissions
+             * (a stalled loopback connection shows whether its bytes left: LTPSTATE dumps this for a timed-out test) */
+            tcp_conn_t* c = s->datagram ? NULL : s->connection;
+            unsigned timer = c && c->active ? (c->rtx_timer ? 1 : c->probe_timer ? 4 : 0) : 0;
+            text_put(out, &n, capacity, " "); hex_put(out, &n, capacity, timer, 2); text_put(out, &n, capacity, ":00000000 ");
+            hex_put(out, &n, capacity, c && c->active ? c->rtx_count : 0, 8); text_put(out, &n, capacity, " ");
+        }
         char uid[12]; uint_to_str(credentials_visible_id(s->owner, false), uid); pad = strlen(uid); while (pad++ < 5) text_put(out, &n, capacity, " ");
         text_put(out, &n, capacity, uid); text_put(out, &n, capacity, "        0 0 2 0000000000000000\n");
     }

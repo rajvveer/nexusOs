@@ -950,7 +950,9 @@ static void test_audit(bool root) {
     memset(&sa, 0, sizeof(sa)); sa.size = 48; sa.policy = 0; sa.nice = 5;
     CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
     sa.policy = 6; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EINVAL);   /* (round 2: zero deadline fails __checkparam_dl first, as Linux) */
-    sa.rt = 10000000; sa.dl = sa.per = 30000000; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EBUSY);   /* valid: no bandwidth to admit */
+    sa.rt = 10000000; sa.dl = sa.per = 30000000;   /* valid (abi3b: admitted for CAP_SYS_NICE, EPERM without it - Linux; was EBUSY) */
+    if (geteuid()) ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EPERM);
+    else { CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0 && sched_getscheduler(0) == 6); sa.policy = 0; sa.rt = sa.dl = sa.per = 0; CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0); sa.policy = 6; }
     sa.rt = sa.dl = sa.per = 0;
     sa.policy = 0; sa.flags = 0x20; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EOPNOTSUPP);
     ERR(syscall(SYS_sched_getattr, 0, &sa, 8, 0), EINVAL);
@@ -1279,7 +1281,17 @@ static void ltp_dump_states(pid_t group, const char* tag) {
         }
         if (t) closedir(t);
     }
-    closedir(d); fflush(stdout);
+    closedir(d);
+    FILE* tcp = fopen("/proc/net/tcp", "r");   /* abi3b: the TCP connections then (a stall in connect/accept) */
+    if (tcp) { char row[256]; int rows = 0; while (rows++ < 24 && fgets(row, sizeof(row), tcp)) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s tcp %s\n", tag, row); } fclose(tcp); }
+    for (int pass = 0; pass < 2; pass++) {   /* abi3b: loopback traffic over one second (a storm or a standstill) and the tick state */
+        FILE* dev = fopen("/proc/net/dev", "r");
+        if (dev) { char row[256]; while (fgets(row, sizeof(row), dev)) if (strstr(row, "lo:")) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s netdev%d %s\n", tag, pass, row); } fclose(dev); }
+        if (!pass) sleep(1);
+    }
+    FILE* timers = fopen("/proc/timer_list", "r");
+    if (timers) { char row[256]; while (fgets(row, sizeof(row), timers)) if (strstr(row, "now at") || strstr(row, "next_poll") || strstr(row, "next_timer") || strstr(row, "tick_stopped") || strstr(row, "idle_calls") || strstr(row, "cpu:")) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s timer %s\n", tag, row); } fclose(timers); }
+    fflush(stdout);
 }
 /* kabi3: what systemd-detect-virt prints (CPUID hypervisor bit, then the vendor leaf 0x40000000), handed to LTP's
  * tst_is_virt() through its LTP_VIRT_OVERRIDE knob - the image has no systemd-detect-virt, so LTP missed that it runs in
@@ -1382,7 +1394,10 @@ static void run_ltp(void) {
                 char copy[2048]; snprintf(copy, sizeof(copy), "%s", tail);
                 for (char* l = strtok(copy, "\n"); l; l = strtok(NULL, "\n")) printf("[64] LTPLOG %s: %.240s\n", tag, l);
             }
-            if (strcmp(verdict, "PASS") && strcmp(verdict, "CONF")) {
+            if (strcmp(verdict, "PASS") && !access("/opt/ltp/verbose", F_OK)) {   /* abi3b: test_x64_ltp.py --verbose: the whole (kept) output */
+                int shown = 0;
+                for (char* l = strtok(captured, "\n"); l && shown < 160; l = strtok(NULL, "\n"), shown++) printf("[64] LTPLOG %s: %.240s\n", tag, l);
+            } else if (strcmp(verdict, "PASS") && strcmp(verdict, "CONF")) {
                 int shown = 0; const char* previous = NULL;
                 for (char* l = strtok(captured, "\n"); l && shown < 6; l = strtok(NULL, "\n")) {
                     if (strstr(l, "TFAIL") || strstr(l, "TBROK") || strstr(l, "TWARN") || strstr(l, "Test timeouted")) {
@@ -1431,8 +1446,18 @@ static void test_ext4_quarantine(void) {
 /* ---------------- init is unkillable (Linux SIGNAL_UNKILLABLE) ---------------- */
 static volatile int usr2_seen;
 static void on_usr2(int sig) { (void)sig; usr2_seen++; }
+/* abi3b: a stall here (once in a 2-CPU campaign) reports its step and every task's state (/proc/sysrq-trigger 't') */
+static volatile int init_step;
+static void on_init_stall(int sig) {
+    (void)sig; char line[64] = "[64] KABI3 init protection stalled at step "; size_t n = strlen(line);
+    line[n++] = (char)('0' + init_step / 10 % 10); line[n++] = (char)('0' + init_step % 10); line[n++] = '\n';
+    if (write(1, line, n) < 0) {}
+    int fd = open("/proc/sysrq-trigger", O_WRONLY); if (fd >= 0) { if (write(fd, "t", 1) < 0) {} close(fd); }
+}
 static void test_init_protection(void) {
     if (getpid() != 1) { puts("[64] KABI3 PASS: init protection (skipped: not pid 1)"); return; }
+    struct sigaction stall = {.sa_handler = on_init_stall, .sa_flags = SA_RESTART}; sigaction(SIGALRM, &stall, NULL);
+    init_step = 1; alarm(60);
     pid_t kid = fork(); CHECK(kid >= 0);
     if (!kid) {   /* every way of sending: init has no handler for any of these */
         int bad = 0;
@@ -1443,19 +1468,19 @@ static void test_init_protection(void) {
         _exit(bad);
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
-    usleep(100000); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
+    init_step = 2; usleep(100000); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
     struct sigaction sa = {.sa_handler = on_usr2}; sigaction(SIGUSR2, &sa, NULL);
-    kid = fork(); if (!kid) _exit(kill(1, SIGUSR2) != 0);
+    init_step = 3; kid = fork(); if (!kid) _exit(kill(1, SIGUSR2) != 0);
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     for (int i = 0; i < 100 && !usr2_seen; i++) usleep(10000);
     CHECK(usr2_seen == 1);   /* a handled signal is delivered */
     /* kill(-1, SIGKILL) reaches everything but init and the caller */
-    pid_t sleeper = fork(); if (!sleeper) { for (;;) pause(); }
+    init_step = 4; pid_t sleeper = fork(); if (!sleeper) { for (;;) pause(); }
     kid = fork(); if (!kid) { usleep(50000); _exit(kill(-1, SIGKILL) != 0); }
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
-    CHECK(waitpid(sleeper, &status, 0) == sleeper && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    init_step = 5; CHECK(waitpid(sleeper, &status, 0) == sleeper && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     /* a pid namespace's init: its own namespace cannot kill it, the parent's SIGKILL does (SIGTERM without a handler: no) */
-    kid = fork();
+    init_step = 6; kid = fork();
     if (!kid) {
         int p[2]; if (pipe(p) || unshare(CLONE_NEWPID)) _exit(10);
         pid_t init = fork(); if (init < 0) _exit(11);
@@ -1475,6 +1500,7 @@ static void test_init_protection(void) {
         _exit(0);
     }
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    alarm(0); signal(SIGALRM, SIG_DFL);
     if (WIFEXITED(status) && WEXITSTATUS(status)) printf("[64] KABI3 init namespace step %d\n", WEXITSTATUS(status));
     PASS("init protection: SIGKILL/SIGTERM/SIGSTOP by kill, tkill, tgkill, sigqueue, pidfd ignored by init; handled signals delivered; kill(-1) spares init; pid-ns init killed only by the parent's SIGKILL");
 }
@@ -1846,6 +1872,7 @@ static void test_round2(bool root) {
     ERR(prctl(PR_GET_NO_NEW_PRIVS, 1, 0, 0, 0), EINVAL);   /* (LTP prctl02 #9) */
     PASS("zombie /proc/PID/stat state Z and its pid valid until the wait (sched_get*, getpriority, ioprio_get, getpgid/getsid, kill/tgkill/pidfd 0), /dev/full, select STICKY_TIMEOUTS");
 }
+#include "abi3b_user.inc"   /* abi3b (wave 3b): area "abi3b" */
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-ok")) return 42;
@@ -1866,6 +1893,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "init") && root) test_init_protection();
         if (!strcmp(only, "quarantine") && root) test_ext4_quarantine();
         if (!strcmp(only, "round2")) test_round2(root);
+        if (!strcmp(only, "abi3b")) test_abi3b(root);
         if (!strcmp(only, "forkbench")) { struct timespec f0, f1; clock_gettime(CLOCK_MONOTONIC, &f0); for (int i = 0; i < 20000; i++) { pid_t k = fork(); if (!k) _exit(i & 255); int st; if (k < 0 || waitpid(k, &st, 0) != k) { failures++; break; } } clock_gettime(CLOCK_MONOTONIC, &f1); printf("[64] KABI3 forkbench 20000 fork/exit/wait: %ld us each\n", ((f1.tv_sec - f0.tv_sec) * 1000000L + (f1.tv_nsec - f0.tv_nsec) / 1000) / 20000); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpmore", 7)) { if (atoi(only + 7) > 0) tcp_more_rounds = atoi(only + 7); test_tcp_more(); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpspin", 7)) test_tcp_spin(atoi(only + 7) > 0 ? atoi(only + 7) : 1000);   /* kabi3 r3 */
@@ -1882,6 +1910,7 @@ int main(int argc, char** argv) {
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     test_mqueue(root); test_openat2(); test_splice(); test_statmount(); test_sysctl(root); test_audit(root);
     test_round2(root);
+    test_abi3b(root);
     if (root) { test_init_protection(); test_ext4_quarantine(); }
     if (failures) { printf("[64] KABI3 FAIL: %d failures\n", failures); return 1; }
     printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user");

@@ -1983,6 +1983,7 @@ int ext4_setattr(fat32_file_t* file, const struct ext4_attr* attr) {
     if (attr->valid & EXT4_ATTR_GID) { put16(in.raw + I_GID, attr->gid); put16(in.raw + I_GID_HI, attr->gid >> 16); }
     if (attr->valid & EXT4_ATTR_ATIME) set_time(&in, ATIME, attr->atime);
     if (attr->valid & EXT4_ATTR_MTIME) set_time(&in, MTIME, attr->mtime);
+    if (attr->valid & EXT4_ATTR_FLAGS) put32(in.raw + I_FLAGS, (i_flags(&in) & ~0xF0U) | (attr->iflags & 0xF0U));   /* abi3b */
     set_time(&in, CTIME, (attr->valid & EXT4_ATTR_CTIME) ? attr->ctime : (int64_t)ext4_now_ns());
     idirty(&in);
     fill(file, &in, file->name, (unsigned)strlen(file->name), file->parent);
@@ -2326,4 +2327,129 @@ int64_t ext4_xattr(fat32_file_t* file, unsigned op, const char* name, void* valu
     if (block) ext4_brelse(block);
     iput(&in); if (write) ext4_txn_end();
     return result;
+}
+/* ---- abi3b (wave 3b): renameat2 RENAME_EXCHANGE and RENAME_WHITEOUT (Linux ext4_cross_rename, ext4_whiteout_for_rename),
+ * each one transaction. EXCHANGE: both names exist and swap their inodes; a directory that changes parents gets its ".."
+ * rewritten and the parents' link counts follow (a directory exchanged with a non-directory moves one link); neither may
+ * end up below itself (EINVAL). WHITEOUT: a plain rename whose old name then holds a whiteout (a character device 0:0,
+ * owned by uid/gid), as overlayfs marks a deleted lower file. ---- */
+static int below_inode(uint32_t start, uint32_t ancestor) {   /* 1: `start` is `ancestor` or inside it */
+    uint32_t cur = start; unsigned guard = 0;
+    while (guard++ < 4096) {
+        if (cur == ancestor) return 1;
+        if (cur == ROOT_INO) return 0;
+        struct inode c; int error = iget(cur, &c); if (error) return error;
+        uint32_t up; uint8_t ft; error = walk_component(&c, "..", 2, &up, &ft); iput(&c);
+        if (error) return error;
+        cur = up;
+    }
+    return -E_FSCORRUPT;
+}
+int ext4_rename2(const char* from, const char* to, unsigned flags, uint32_t uid, uint32_t gid, fat32_file_t* moved, fat32_file_t* replaced) {
+    if (!ext4.mounted) return -E_IO;
+    if (ext4.readonly) return -E_ROFS;
+    if (flags != 2 && flags != 4 && flags != 5) return -E_INVAL;   /* EXCHANGE, WHITEOUT, WHITEOUT|NOREPLACE */
+    memset(replaced, 0, sizeof(*replaced));
+    uint32_t sdir, tdir; const char *sname, *tname; unsigned slen, tlen;
+    int error = resolve_parent(from, &sdir, &sname, &slen); if (error) return error;
+    if ((error = resolve_parent(to, &tdir, &tname, &tlen))) return error;
+    if (!sname || !tname) return -E_BUSY;
+    if (!valid_name(sname, slen) || !valid_name(tname, tlen)) return tlen > 255 || slen > 255 ? -E_NAMETOOLONG : -E_INVAL;
+    if ((error = ext4_txn_begin(192))) return error;
+    struct inode sp, tp, src, dst, wo; bool have_tp = false, have_src = false, have_dst = false, have_wo = false;
+    if ((error = iget(sdir, &sp))) goto end;
+    if (tdir != sdir) { if ((error = iget(tdir, &tp))) goto out; have_tp = true; }
+    struct inode* target_parent = have_tp ? &tp : &sp;
+    if (!is_dir_mode(i_mode(target_parent)) || !i_links(target_parent) || !i_links(&sp)) { error = -E_NOENT; goto out; }
+    struct dloc sloc, tloc;
+    if ((error = dir_find(&sp, sname, slen, &sloc))) goto out;
+    if (!sloc.found) { error = -E_NOENT; goto out; }
+    if ((error = dir_find(target_parent, tname, tlen, &tloc))) goto out;
+    if ((error = iget(sloc.ino, &src))) goto out;
+    have_src = true;
+    bool sdirect = is_dir_mode(i_mode(&src));
+    uint8_t sft = mode_ftype(i_mode(&src));
+    if (flags == 2) {   /* ---- EXCHANGE ---- */
+        if (!tloc.found) { error = -E_NOENT; goto out; }
+        if (tloc.ino == sloc.ino) { error = 0; fill(moved, &src, tname, tlen, tdir); fill(replaced, &src, sname, slen, sdir); goto out; }
+        if ((error = iget(tloc.ino, &dst))) goto out;
+        have_dst = true;
+        bool ddir = is_dir_mode(i_mode(&dst)); uint8_t dft = mode_ftype(i_mode(&dst));
+        if (tdir != sdir) {   /* neither directory may land inside itself */
+            int below = sdirect ? below_inode(tdir, src.ino) : 0; if (below < 0) { error = below; goto out; }
+            if (below) { error = -E_INVAL; goto out; }
+            below = ddir ? below_inode(sdir, dst.ino) : 0; if (below < 0) { error = below; goto out; }
+            if (below) { error = -E_INVAL; goto out; }
+        }
+        if ((error = dir_set(target_parent, &tloc, src.ino, sft))) goto out;
+        if ((error = dir_set(&sp, &sloc, dst.ino, dft))) goto out;
+        if (tdir != sdir) {
+            if (sdirect && (error = set_dotdot(&src, tdir))) goto out;
+            if (ddir && (error = set_dotdot(&dst, sdir))) goto out;
+            if (sdirect != ddir) {   /* one directory changed parents: its link moves */
+                struct inode* gains = sdirect ? target_parent : &sp; struct inode* loses = sdirect ? &sp : target_parent;
+                uint32_t l = i_links(loses); if (l > 2) put16(loses->raw + I_LINKS, l - 1);
+                l = i_links(gains); put16(gains->raw + I_LINKS, l >= 64999 ? 1 : l + 1);
+            }
+        }
+        touch(&src, false); idirty(&src); touch(&dst, false); idirty(&dst);
+        touch(&sp, true); idirty(&sp);
+        if (have_tp) { touch(&tp, true); idirty(&tp); }
+        if (sdirect) dc_purge_dir(src.ino);
+        if (ddir) dc_purge_dir(dst.ino);
+        dc_put(sdir, sname, slen, dst.ino, dft); dc_put(tdir, tname, tlen, src.ino, sft);
+        fill(moved, &src, tname, tlen, tdir); fill(replaced, &dst, sname, slen, sdir);
+        goto out;
+    }
+    /* ---- WHITEOUT ---- */
+    if (tloc.found) {
+        if (flags & 1) { error = -E_EXIST; goto out; }
+        if (tloc.ino == sloc.ino) { error = 0; fill(moved, &src, sname, slen, sdir); goto out; }
+        if ((error = iget(tloc.ino, &dst))) goto out;
+        have_dst = true;
+        bool ddir = is_dir_mode(i_mode(&dst));
+        if (sdirect && !ddir) { error = -E_NOTDIR; goto out; }
+        if (!sdirect && ddir) { error = -E_ISDIR; goto out; }
+        if (ddir) { int empty = dir_is_empty(&dst); if (empty < 0) { error = empty; goto out; } if (!empty) { error = -E_NOTEMPTY; goto out; } }
+    }
+    if (sdirect && tdir != sdir) { int below = below_inode(tdir, src.ino); if (below < 0) { error = below; goto out; } if (below) { error = -E_INVAL; goto out; } }
+    uint32_t wino; if ((error = alloc_inode(sdir, false, &wino))) goto out;
+    if ((error = init_inode(wino, S_IFCHR_, uid, gid, &wo))) { free_inode(wino, false); goto out; }   /* WHITEOUT_MODE 0, WHITEOUT_DEV 0 */
+    have_wo = true; put16(wo.raw + I_LINKS, 1);
+    if (tloc.found) error = dir_set(target_parent, &tloc, src.ino, sft);
+    else error = dir_add(target_parent, tname, tlen, src.ino, sft);
+    if (error) { put16(wo.raw + I_MODE, 0); put16(wo.raw + I_LINKS, 0); idirty(&wo); free_inode(wino, false); goto out; }   /* nothing linked yet */
+    if (!tloc.found && tdir == sdir) {   /* the add may have reorganised the directory */
+        if ((error = dir_find(&sp, sname, slen, &sloc))) goto out;
+        if (!sloc.found) { error = -E_FSCORRUPT; goto out; }
+    }
+    if ((error = dir_set(&sp, &sloc, wino, mode_ftype(S_IFCHR_)))) goto out;   /* the old name now holds the whiteout */
+    idirty(&wo);
+    if (sdirect && tdir != sdir) {
+        if ((error = set_dotdot(&src, tdir))) goto out;
+        uint32_t l = i_links(&sp); if (l > 2) put16(sp.raw + I_LINKS, l - 1);
+        if (!(have_dst && is_dir_mode(i_mode(&dst)))) { l = i_links(target_parent); put16(target_parent->raw + I_LINKS, l >= 64999 ? 1 : l + 1); }
+    } else if (sdirect && have_dst && is_dir_mode(i_mode(&dst))) {
+        uint32_t l = i_links(target_parent); if (l > 2) put16(target_parent->raw + I_LINKS, l - 1);
+    }
+    touch(&src, false); idirty(&src);
+    touch(&sp, true); idirty(&sp);
+    if (have_tp) { touch(&tp, true); idirty(&tp); }
+    if (have_dst) {
+        bool ddir = is_dir_mode(i_mode(&dst));
+        if ((error = drop_link(&dst, ddir))) goto out;
+        if (ddir) dc_purge_dir(dst.ino);
+        fill(replaced, &dst, tname, tlen, tdir);
+    }
+    if (sdirect) dc_purge_dir(src.ino);
+    dc_put(sdir, sname, slen, wino, mode_ftype(S_IFCHR_)); dc_put(tdir, tname, tlen, src.ino, sft);
+    fill(moved, &src, tname, tlen, tdir);
+out:
+    if (have_wo) iput(&wo);
+    if (have_dst) iput(&dst);
+    if (have_src) iput(&src);
+    if (have_tp) iput(&tp);
+    iput(&sp);
+end:
+    ext4_txn_end(); return error;
 }

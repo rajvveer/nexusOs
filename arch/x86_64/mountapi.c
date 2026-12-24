@@ -65,7 +65,7 @@ enum { CONTEXT, DETACHED_NEW, DETACHED_BIND, ATTACHED };
 struct mount_object {
     unsigned kind, phase;          /* CONTEXT: 0 parameters, 1 created, 2 mounted (fsmount done); reconfigure: fspick */
     bool reconfigure;
-    char type[32], source[FAT32_PATH_MAX], path[FAT32_PATH_MAX], data[512], message[128];
+    char type[32], source[FAT32_PATH_MAX], path[FAT32_PATH_MAX], data[4096], message[128];   /* abi3b: data = Linux legacy's one page */
     uint64_t sb_set, sb_clear;     /* superblock flags from fsconfig */
     uint64_t attrs;                /* MS_* per-mount flags of a detached mount */
     uint64_t propagation;          /* MS_SHARED/SLAVE/PRIVATE/UNBINDABLE asked for a detached mount: applied when attached (cont3) */
@@ -91,12 +91,11 @@ static int64_t object_io(void* object, const struct iovec64* vectors, unsigned c
     iov_copy(vectors, count, 0, (uint8_t*)o->message, n, false); o->message[0] = 0; return (int64_t)n;
 }
 static int object_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) { (void)object; (void)command; (void)argument; (void)flags; return -25; }
-static uint32_t object_ready(void* object) { struct mount_object* o = object; return o->message[0] ? 1U : 0; }
 static void* object_source(void* object) { return object; }
 static void release_hold(struct mount_object* o) { if (o->held) { block_put(o->held->dev); o->held = NULL; } }
 static void hold_source(struct mount_object* o) {
     if (!o->source[0] || o->held) return;
-    char path[FAT32_PATH_MAX]; strcpy(path, o->source); struct open_file* bound = NULL;
+    KPATH(path); strcpy(path, o->source); struct open_file* bound = NULL;
     if (kernel_path_at(AT_FDCWD, path, true, &bound)) return;
     int device = device_lookup(path); if (device < 0) return;
     struct block_partition* part = storage_partition((unsigned)device); if (!part) return;
@@ -109,7 +108,7 @@ static void object_stat(void* object, struct linux_stat* stat) {
     memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
     stat->block_size = 4096;
 }
-static const struct object_operations mount_operations = {object_io, object_ioctl, object_ready, object_source, object_release, object_stat};
+static const struct object_operations mount_operations = {object_io, object_ioctl, NULL, object_source, object_release, object_stat};   /* abi3b: no poll (Linux fscontext/O_PATH fds: epoll EPERM/EBADF) */
 static int install(struct mount_object* o, bool cloexec, const char* name) {
     int fd = fd_create_object(&mount_operations, o, (o->kind == CONTEXT ? 2 : 0x200000) | (cloexec ? 0x80000 : 0), name);
     if (fd < 0) object_release(o);
@@ -147,8 +146,8 @@ static uint64_t attrs_to_flags(uint64_t attrs) {
 static int64_t fsopen_call(uint64_t name_address, uint64_t flags) {
     if (!may_mount()) return -1;
     if (flags & ~1ULL) return -22;
-    char name[64]; int error = kernel_user_path(name_address, name);
-    if (error) return error == -36 ? -19 : error;
+    char name[64]; int64_t copied = strncpy_from_user(name, name_address, sizeof(name));   /* abi3b: bounded by the buffer (kernel_user_path copies up to PATH_MAX) */
+    if (copied < 0) return copied == -36 ? -19 : (int)copied;
     if (!name[0] || !mount_type_known(name)) return -19;   /* ENODEV */
     struct mount_object* o = object_new(CONTEXT); if (!o) return -12;
     strncpy(o->type, name, sizeof(o->type) - 1);
@@ -157,7 +156,7 @@ static int64_t fsopen_call(uint64_t name_address, uint64_t flags) {
 static int64_t fspick_call(uint64_t directory, uint64_t address, uint64_t flags) {
     if (flags & ~0xFULL) return -22;
     if (!may_mount()) return -1;
-    char path[FAT32_PATH_MAX]; int error = path_of(directory, address, flags & 8, !(flags & 2), path); if (error) return error;
+    KPATH(path); int error = path_of(directory, address, flags & 8, !(flags & 2), path); if (error) return error;
     uint64_t current; char type[32]; int root = mount_api_root(path, &current, type, sizeof(type)); if (root < 0) return root;
     struct mount_object* o = object_new(CONTEXT); if (!o) return -12;
     o->reconfigure = true; strcpy(o->path, path); strcpy(o->type, type);
@@ -165,7 +164,7 @@ static int64_t fspick_call(uint64_t directory, uint64_t address, uint64_t flags)
 }
 static int add_option(struct mount_object* o, const char* key, const char* value) {
     unsigned used = strlen(o->data), need = strlen(key) + (value ? strlen(value) + 1 : 0) + (used ? 1 : 0);
-    if (used + need >= sizeof(o->data)) return -12;
+    if (used + need + 2 > sizeof(o->data)) { note(o, "VFS: Legacy: Cumulative options too large"); return -22; }   /* abi3b: Linux legacy_parse_param */
     if (used) strcat(o->data, ",");
     strcat(o->data, key); if (value) { strcat(o->data, "="); strcat(o->data, value); }
     return 0;
@@ -198,9 +197,9 @@ static int64_t fsconfig_call(uint64_t fd, uint64_t command, uint64_t key_address
         return error;
     }
     if (o->phase) return -16;   /* parameters after CMD_CREATE */
-    char key[64], value[256] = "";
-    int error = kernel_user_path(key_address, key); if (error) return error == -36 ? -22 : error;
-    if (command == 1 && (error = kernel_user_path(value_address, value))) return error == -36 ? -22 : error;
+    char key[256], value[256] = "";   /* abi3b: Linux strndup_user(key/value, 256); bounded copies (kernel_user_path copies up to PATH_MAX) */
+    int64_t copied = strncpy_from_user(key, key_address, sizeof(key)); if (copied < 0) return copied == -36 ? -22 : (int)copied;
+    if (command == 1 && (copied = strncpy_from_user(value, value_address, sizeof(value))) < 0) return copied == -36 ? -22 : (int)copied;
     if (!strcmp(key, "source")) {
         if (command != 1) return -22;
         if (o->source[0]) { note(o, "VFS: Multiple sources"); return -22; }
@@ -210,8 +209,7 @@ static int64_t fsconfig_call(uint64_t fd, uint64_t command, uint64_t key_address
     static const struct { const char* name; uint64_t flag; bool set; } sb[] = {
         {"ro", MS_RDONLY, true}, {"rw", MS_RDONLY, false}, {"sync", MS_SYNCHRONOUS, true}, {"async", MS_SYNCHRONOUS, false},
         {"dirsync", MS_DIRSYNC, true}, {"lazytime", MS_LAZYTIME, true}, {"nolazytime", MS_LAZYTIME, false}, {"mand", MS_MANDLOCK, true}, {"nomand", MS_MANDLOCK, false}};
-    for (unsigned i = 0; i < sizeof(sb) / sizeof(sb[0]); i++) if (!strcmp(key, sb[i].name)) {
-        if (command != 0) return -22;
+    for (unsigned i = 0; i < sizeof(sb) / sizeof(sb[0]); i++) if (!strcmp(key, sb[i].name)) {   /* abi3b: Linux vfs_parse_sb_flag looks at the key only (any value type) */
         if (sb[i].set) { o->sb_set |= sb[i].flag; o->sb_clear &= ~sb[i].flag; } else { o->sb_clear |= sb[i].flag; o->sb_set &= ~sb[i].flag; }
         return 0;
     }
@@ -238,7 +236,7 @@ static int64_t open_tree_call(uint64_t directory, uint64_t address, uint64_t fla
     if (flags & ~(AT_EMPTY_PATH | AT_NO_AUTOMOUNT | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)) return -22;
     if ((flags & (AT_RECURSIVE | OPEN_TREE_CLONE)) == AT_RECURSIVE) return -22;
     if ((flags & OPEN_TREE_CLONE) && !may_mount()) return -1;
-    char path[FAT32_PATH_MAX]; int error;
+    KPATH(path); int error;
     if (flags & OPEN_TREE_CLONE) {   /* a bind of /proc/PID/exe: EINVAL, as for mount(2) (mount.c mount_proc_exe_source) */
         bool mount_proc_exe_source(const char* source);
         if (!kernel_user_path(address, path) && mount_proc_exe_source(path)) return -22;
@@ -273,22 +271,24 @@ int mount_api_fd_propagation(const char* path, uint64_t kind, bool recursive) { 
 static int64_t move_mount_call(uint64_t from_dir, uint64_t from_address, uint64_t to_dir, uint64_t to_address, uint64_t flags) {
     if (flags & ~0x377ULL) return -22;   /* F_SYMLINKS F_AUTOMOUNTS F_EMPTY_PATH T_SYMLINKS T_AUTOMOUNTS T_EMPTY_PATH SET_GROUP BENEATH */
     if (!may_mount()) return -1;
-    if (flags & 0x300) return -22;   /* MOVE_MOUNT_SET_GROUP, MOVE_MOUNT_BENEATH: peer groups and stacking are not kept */
-    char target[FAT32_PATH_MAX]; int error = path_of(to_dir, to_address, flags & 0x40, (flags & 0x10) != 0, target); if (error) return error;
+    if (flags & 0x100) return -22;   /* MOVE_MOUNT_SET_GROUP: peer groups are not kept */
+    KPATH(target); int error = path_of(to_dir, to_address, flags & 0x40, (flags & 0x10) != 0, target); if (error) return error;
     char first = 1; if (accessible(from_address, 1, false)) first = (char)uget8(from_address);
     struct mount_object* o = (flags & 4) && !first ? object_at(from_dir) : NULL;
     if (o && o->kind == CONTEXT) return -22;
+    if ((flags & 0x200) && !(o && o->kind == DETACHED_BIND)) return -22;   /* abi3b: BENEATH - a cloned tree (open_tree) only */
     if (o && o->kind == DETACHED_NEW) {
         error = mount_api_new(o->source[0] ? o->source : NULL, target, o->type, o->attrs | o->sb_set, o->data[0] ? o->data : NULL);
         if (!error) { o->kind = ATTACHED; strcpy(o->path, target); release_hold(o); attached(o, from_dir); }   /* the mount holds the device now */
         return error;
     }
     if (o && o->kind == DETACHED_BIND) {
-        error = mount_api_bind(o->source, target, o->attrs);
+        int mount_api_bind_beneath(const char* source, const char* target, uint64_t flags);
+        error = flags & 0x200 ? mount_api_bind_beneath(o->source, target, o->attrs) : mount_api_bind(o->source, target, o->attrs);
         if (!error) { o->kind = ATTACHED; strcpy(o->path, target); attached(o, from_dir); }
         return error;
     }
-    char source[FAT32_PATH_MAX];
+    KPATH(source);
     if (o) strcpy(source, o->path);
     else if ((error = path_of(from_dir, from_address, flags & 4, (flags & 1) != 0, source))) return error;
     if ((error = mount_api_move(source, target))) return error;
@@ -320,7 +320,7 @@ static int64_t mount_setattr_call(uint64_t directory, uint64_t address, uint64_t
     struct mount_object* o = (flags & AT_EMPTY_PATH) && !first ? object_at(directory) : NULL;
     if (o && o->kind == CONTEXT) return -22;
     if (o && o->kind != ATTACHED) { o->attrs = (o->attrs & ~clear) | set; if (attr[2]) o->propagation = attr[2]; return 0; }   /* a detached mount */
-    char path[FAT32_PATH_MAX]; int error;
+    KPATH(path); int error;
     if (o) strcpy(path, o->path);
     else if ((error = path_of(directory, address, flags & AT_EMPTY_PATH, !(flags & AT_SYMLINK_NOFOLLOW), path))) return error;
     uint64_t current; char type[32]; int root = mount_api_root(path, &current, type, sizeof(type)); if (root < 0) return root;

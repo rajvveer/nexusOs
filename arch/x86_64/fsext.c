@@ -23,7 +23,7 @@ static int resolve(uint64_t directory, uint64_t address, uint64_t flags, bool fo
     int error = read_path(address, path); if (error) return error;
     if (!path[0]) {
         if (!(flags & AT_EMPTY_PATH)) return -2;
-        if (directory == AT_FDCWD) { strcpy(path, "."); return native_path_resolve(AT_FDCWD, (uint64_t)".", true, path, bound); }
+        if (directory == AT_FDCWD) { strcpy(path, "."); return native_path_canonical(AT_FDCWD, path, true, bound); }   /* abi3b: was "." as a user address: EFAULT (LTP name_to_handle_at01) */
         *description = fd_lookup(directory); return *description ? 0 : -9;
     }
     return native_path_resolve(directory, address, follow, path, bound);
@@ -42,7 +42,7 @@ _Static_assert(sizeof(struct statx64) == 256 && __builtin_offsetof(struct statx6
 static int statx_call(uint64_t directory, uint64_t address, uint64_t flags, uint64_t mask, uint64_t buffer) {
     if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH | AT_STATX_SYNC_TYPE)) || (flags & AT_STATX_SYNC_TYPE) == AT_STATX_SYNC_TYPE) return -22;
     if (mask & 0x80000000U) return -22;
-    char path[FAT32_PATH_MAX]; struct open_file *bound, *description; struct linux_stat st;
+    KPATH(path); struct open_file *bound, *description; struct linux_stat st;
     int error = resolve(directory, address, flags, !(flags & AT_SYMLINK_NOFOLLOW), path, &bound, &description);
     if (!error) error = description ? fd_description_stat(description, &st) : native_path_stat(path, bound, !(flags & AT_SYMLINK_NOFOLLOW), &st);
     if (error) return error;
@@ -55,14 +55,21 @@ static int statx_call(uint64_t directory, uint64_t address, uint64_t flags, uint
     x.mtime = (struct statx_time){st.mtime, (uint32_t)st.mtime_ns, 0};
     x.ctime = (struct statx_time){st.ctime, (uint32_t)st.ctime_ns, 0};
     x.rdev_major = dev_major(st.rdev); x.rdev_minor = dev_minor(st.rdev);
-    x.dev_major = dev_major(st.dev); x.dev_minor = dev_minor(st.dev); x.mnt_id = mount_id(st.dev);
+    { uint64_t mount_statx_id(const char* path, uint64_t dev);   /* abi3b: the mount the path is on (mount.c) */
+      x.dev_major = dev_major(st.dev); x.dev_minor = dev_minor(st.dev); x.mnt_id = description ? mount_statx_id(fd_internal_path(description), st.dev) : bound ? mount_statx_id(fd_internal_path(bound), st.dev) : mount_statx_id(path, st.dev); }
     if (mask & 0x4000) { x.mask = (x.mask & ~0x1000U) | 0x4000; x.mnt_id += 0x80000000ULL; }   /* STATX_MNT_ID_UNIQUE (statmount, kabi3.c) */
+    {   /* abi3b: a tmpfs file's FS_IOC_SETFLAGS bits as statx attributes (Linux shmem_getattr; LTP statx04) */
+        int mnt_inode_flags(fat32_file_t* file, bool set, uint32_t* flags); bool mnt_lookup(const char* path, fat32_file_t* out);
+        fat32_file_t file; fat32_file_t* d = description ? kernel_file_disk(description) : (!bound && mnt_lookup(path, &file) ? &file : NULL);
+        uint32_t flags;
+        if (d && d->mount) { fat32_file_t copy = *d; if (!mnt_inode_flags(&copy, false, &flags)) { x.attributes_mask = 0x10 | 0x20 | 0x40; x.attributes = flags & 0x70U; } }
+    }
     return copy_to_user((void*)buffer, &x, sizeof(x)) ? -14 : 0;
 }
 /* ---- link(2): the FAT root has no hard links (Linux vfat has no ->link: EPERM) ---- */
 static int link_call(uint64_t old_directory, uint64_t old_address, uint64_t new_directory, uint64_t new_address, uint64_t flags) {
     if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH)) return -22;
-    char from[FAT32_PATH_MAX], to[FAT32_PATH_MAX]; struct open_file *bound, *description; struct linux_stat source, target;
+    KPATH(from); KPATH(to); struct open_file *bound, *description; struct linux_stat source, target;
     if ((flags & AT_EMPTY_PATH) && !credentials_capable(credentials_current(), NULL, 2)) flags &= ~AT_EMPTY_PATH;
     int error = resolve(old_directory, old_address, flags, (flags & AT_SYMLINK_FOLLOW) != 0, from, &bound, &description);
     if (!error) error = description ? fd_description_stat(description, &source) : native_path_stat(from, bound, (flags & AT_SYMLINK_FOLLOW) != 0, &source);
@@ -121,7 +128,7 @@ static int chmod_target(const char* path, struct open_file* bound, struct open_f
 }
 static int chmod_call(uint64_t directory, uint64_t address, uint64_t mode, uint64_t flags, bool extended) {
     if (flags & ~(extended ? AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH : 0)) return -22;
-    char path[FAT32_PATH_MAX]; struct open_file *bound, *description;
+    KPATH(path); struct open_file *bound, *description;
     int error = resolve(directory, address, flags, !(flags & AT_SYMLINK_NOFOLLOW), path, &bound, &description);
     if (error) return error;
     if ((flags & AT_SYMLINK_NOFOLLOW) && !description) {
@@ -150,7 +157,7 @@ static int chown_target(const char* path, struct open_file* target, bool follow,
 }
 static int chown_call(uint64_t directory, uint64_t address, uint64_t user, uint64_t group, uint64_t flags) {
     if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) return -22;
-    char path[FAT32_PATH_MAX]; struct open_file *bound, *description;
+    KPATH(path); struct open_file *bound, *description;
     int error = resolve(directory, address, flags, !(flags & AT_SYMLINK_NOFOLLOW), path, &bound, &description);
     if (error) return error;
     return chown_target(path, description ? description : bound, !(flags & AT_SYMLINK_NOFOLLOW), user, group);
@@ -194,7 +201,7 @@ static int fallocate_call(uint64_t fd, uint64_t mode, int64_t offset, int64_t le
 /* ---- faccessat(2)/faccessat2(2): the rules of access(2) relative to a directory descriptor ---- */
 static int access_call(uint64_t directory, uint64_t address, uint64_t mode, uint64_t flags) {
     if ((mode & ~7ULL) || (flags & ~(0x200ULL | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))) return -22;
-    char path[FAT32_PATH_MAX]; struct open_file *bound, *description; struct linux_stat st;
+    KPATH(path); struct open_file *bound, *description; struct linux_stat st;
     int error = resolve(directory, address, flags, !(flags & AT_SYMLINK_NOFOLLOW), path, &bound, &description);
     if (!error) error = description ? fd_description_stat(description, &st) : native_path_stat(path, bound, !(flags & AT_SYMLINK_NOFOLLOW), &st);
     if (error || !mode) return error;
@@ -237,7 +244,7 @@ static int readahead_call(uint64_t fd, int64_t offset, uint64_t count) {
 /* ---- truncate(2) on a path ---- */
 static int truncate_call(uint64_t address, int64_t length) {
     if (length < 0) return -22;
-    char path[FAT32_PATH_MAX]; struct open_file* bound; struct regular_view view;
+    KPATH(path); struct open_file* bound; struct regular_view view;
     int error = native_path_resolve(AT_FDCWD, address, true, path, &bound); if (error) return error;
     fat32_file_t file; struct memory_file* cache = NULL;
     if (bound) {
@@ -327,7 +334,7 @@ static int64_t copy_range_call(uint64_t in_fd, uint64_t in_offset, uint64_t out_
 /* ---- name_to_handle_at(2) ---- */
 static int handle_call(uint64_t directory, uint64_t address, uint64_t handle, uint64_t mount, uint64_t flags) {
     if (flags & ~(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH | 0x200ULL | 0x1ULL)) return -22;
-    char path[FAT32_PATH_MAX]; struct open_file *bound, *description; struct linux_stat st;
+    KPATH(path); struct open_file *bound, *description; struct linux_stat st;
     int error = resolve(directory, address, flags, (flags & AT_SYMLINK_FOLLOW) != 0, path, &bound, &description);
     if (!error) error = description ? fd_description_stat(description, &st) : native_path_stat(path, bound, (flags & AT_SYMLINK_FOLLOW) != 0, &st);
     if (error) return error;
@@ -351,7 +358,7 @@ static int64_t xattr_call(uint64_t call, struct registers* r) {
     bool by_fd = call == 190 || call == 193 || call == 196 || call == 199;
     if (by_fd) { if (!fd_lookup(r->rdi)) return -9; }
     else {
-        char path[FAT32_PATH_MAX]; struct open_file* bound; struct linux_stat st;
+        KPATH(path); struct open_file* bound; struct linux_stat st;
         bool follow = !(call == 189 || call == 192 || call == 195 || call == 198);   /* l*xattr do not follow */
         int error = native_path_resolve(AT_FDCWD, r->rdi, follow, path, &bound);
         if (!error) error = native_path_stat(path, bound, follow, &st);

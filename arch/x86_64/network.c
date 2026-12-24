@@ -39,8 +39,10 @@ void native_network_init(void) {
 }
 #define TIMER_PERIOD_NS 1000000ULL
 static uint64_t next_timers;
+volatile uint64_t native_network_last_poll;   /* abi3b: when the poll last ran (process.c stall watchdog) */
 void native_network_poll(void) {
     if(!stack||net_is_busy())return;
+    native_network_last_poll=native_clock_ns();
     bool frames=ready&&native_nic_rx_pending(),loop=ip_loopback_pending(),air=wifi_rx_pending();   /* air: the virtual Wi-Fi medium */
     uint64_t now=native_clock_ns();
     if(!frames&&!loop&&!air&&now<next_timers)return;
@@ -87,8 +89,17 @@ uint64_t native_network_next_event(uint64_t now) {
     if (slow < due) due = slow;
     return due > next_timers ? due : next_timers;
 }
+/* abi3b: deliver the loopback device's queue now (inet.c SIOCINQ/SIOCOUTQ), a few rounds so the ACKs it causes are
+ * delivered too; outside any task's context, as the boot CPU's polls run (process.c task_detached_call). */
+void task_detached_call(void (*work)(void));
+static void loopback_rounds(void) {
+    for (int round = 0; round < 4 && ip_loopback_pending() && !net_is_busy(); round++) { tcp_batch_begin(); ip_loopback_poll(); tcp_batch_end(); }
+}
+void native_loopback_settle(void) { if (stack && !net_is_busy() && ip_loopback_pending()) task_detached_call(loopback_rounds); }
 /* A loopback packet was queued: the BSP's scheduler loop delivers it (wake it when it halts on another CPU's behalf). */
-void native_network_kick(void) { if(cpu_count>1&&cpu_self()->index!=0&&cpus[0].idle)smp_send_ipi(0,VEC_WAKE); }
+void native_network_kick(void) {   /* abi3b: the fence orders the queueing before the idle check (tick.c tick_idle_enter) */
+    if(cpu_count>1&&cpu_self()->index!=0){ __atomic_thread_fence(__ATOMIC_SEQ_CST); if(__atomic_load_n(&cpus[0].idle,__ATOMIC_SEQ_CST))smp_send_ipi(0,VEC_WAKE); }
+}
 bool native_network_selftest(uint16_t port) {
     if(!ready||!port)return false;
     native_network_poll();

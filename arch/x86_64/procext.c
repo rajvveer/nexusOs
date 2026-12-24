@@ -64,9 +64,9 @@ unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
 #define GLOBALS (sizeof(globals) / sizeof(globals[0]))
 static const char* const process_files[] = {"status", "stat", "statm", "cmdline", "comm", "environ", "maps", "mounts", "mountinfo", "oom_score_adj", "mem",
-                                            "smaps", "smaps_rollup", "oom_score", "syscall", "cgroup"};   /* kabi3: syscall; cont3: cgroup */
+                                            "smaps", "smaps_rollup", "oom_score", "syscall", "cgroup", "pagemap"};   /* kabi3: syscall; cont3: cgroup; abi3b: pagemap */
 #define TASK_FILES (sizeof(process_files) / sizeof(process_files[0]))
-enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, SYSCALL, CGROUP };
+enum { STATUS, STAT, STATM, CMDLINE, COMM, ENVIRON, MAPS, MOUNTS, MOUNTINFO, OOM_SCORE_ADJ, MEM, SMAPS, SMAPS_ROLLUP, OOM_SCORE, SYSCALL, CGROUP, PAGEMAP };
 
 static unsigned entry_length(const char* entry) { unsigned n = strlen(entry); return n && entry[n - 1] == '/' ? n - 1 : n; }
 int procext_global(const char* path) {
@@ -127,7 +127,7 @@ uint32_t procext_mode(bool task, unsigned index) {
         if (!strncmp(n, "sys/kernel/random/", 18) && n[18]) return random_sysctl_mode(n + 18);
         if (!strcmp(n, "sysrq-trigger")) return 0100200;
     }
-    return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : 0100444;
+    return task && (index == OOM_SCORE_ADJ || index == COMM) ? 0100644 : task && index == MEM ? 0100600 : task && index == PAGEMAP ? 0100400 : 0100444;
 }
 /* /proc/sys/vm writes (proc.c checked the mode for the opener): the value from the start of the buffer. */
 int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
@@ -443,20 +443,38 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
 }
 /* mem, environ and maps read the address space bound at open (proc.c image files: ptrace access was checked for the
  * opener then, and the file ends with that image, as Linux binds the mm in __mem_open/proc_maps_open). */
-bool procext_image_file(unsigned index) { return index == MEM || index == ENVIRON || index == MAPS; }
+bool procext_image_file(unsigned index) { return index == MEM || index == ENVIRON || index == MAPS || index == PAGEMAP; }
+/* abi3b: /proc/PID/pagemap - one little-endian u64 per virtual page, at offset (address / 4096) * 8 (Linux pagemap_read:
+ * EINVAL for an offset or count not a multiple of 8) */
+uint64_t space_pagemap_entry(struct address_space* space, uint64_t va, bool show_frame);
+static int64_t pagemap_read(struct address_space* space, uint64_t address, uint64_t count, uint64_t offset) {
+    if ((offset & 7) || (count & 7)) return -22;
+    bool frames = credentials_capable(credentials_current(), NULL, 21);
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t index = offset / 8 + done / 8;
+        if (index >= (1ULL << 52) / 8) break;   /* past the user address space: end of file */
+        uint64_t entry = space_pagemap_entry(space, index * 4096, frames);
+        if (copy_to_user((void*)(address + done), &entry, 8)) return done ? (int64_t)done : -14;
+        done += 8;
+    }
+    return (int64_t)done;
+}
 int64_t procext_image(unsigned index, struct address_space* space, uint64_t address, uint64_t count, uint64_t offset, bool write) {
     if (index == MEM) return procext_mem(space, address, count, offset, write);
     if (write) return -22;
+    if (index == PAGEMAP) return user_range(address, count) || !count ? pagemap_read(space, address, count, offset) : -14;
     if (!count) return 0;
     if (!user_range(address, count)) return -14;
     struct output out = {offset, address, count, 0, 0};
     if (index == ENVIRON) { uint64_t range[4]; space_arguments(space, range); memory_range(&out, space, range[2], range[3]); }
     else {
-        char line[FAT32_PATH_MAX + 128];
+        char* line = kalloc(FAT32_PATH_MAX + 128); if (!line) return -12;   /* abi3b: PATH_MAX names, off the stack */
         for (uint64_t i = 0; out.copied < out.capacity && !out.error; i++) {
-            int n = space_map_line(space, i, line, sizeof(line)); if (n <= 0) break;
+            int n = space_map_line(space, i, line, FAT32_PATH_MAX + 128); if (n <= 0) break;
             emit(&out, line, (uint64_t)n);
         }
+        kfree(line, FAT32_PATH_MAX + 128);
     }
     return out.error && !out.copied ? out.error : (int64_t)out.copied;
 }

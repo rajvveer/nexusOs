@@ -284,6 +284,8 @@ static void loop_release(struct block_device* dev) {
 }
 static const struct block_extra_ops loop_extra = {.release = loop_release, .ioctl = loop_ioctl, .idle = loop_idle};
 
+/* abi3b: opening a block node 7:N creates loopN (Linux loop_probe with CONFIG_BLOCK_LEGACY_AUTOLOAD, as Debian) */
+bool loop_probe(unsigned minor) { return minor < LOOP_MAX && (loops[minor] || create(minor)); }
 /* ---- /dev/loop-control ---- */
 static int control_open(uint64_t flags, struct input_reader* reader) { (void)flags; (void)reader; return 0; }
 static int control_ioctl(struct input_reader* reader, uint64_t command, uint64_t argument, uint64_t flags) {
@@ -299,7 +301,7 @@ static int control_ioctl(struct input_reader* reader, uint64_t command, uint64_t
         struct loop* lo = loops[argument]; if (!lo) return -6;
         if (lo->backing || lo->block.references > 1 || lo->block.holders) return -16;
         loops[argument] = NULL; block_hot_remove(&lo->block);   /* freed with its last reference (loop_release) */
-        return (int)argument;
+        return 0;   /* abi3b: Linux 5.15+ loop_control_remove returns 0 (the index before) */
     }
     case 0x4C82:   /* LOOP_CTL_GET_FREE */
         for (unsigned i = 0; i < LOOP_MAX; i++) if (loops[i] && !loops[i]->backing && loops[i]->block.references == 1) return (int)i;

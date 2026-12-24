@@ -51,7 +51,7 @@ EXPECT = [
     '[64] KABI3 PASS: rseq: glibc registration', '[64] KABI3 PASS: rseq: preemption', '[64] KABI3 PASS: rseq raw',
     '[64] KABI3 PASS: POSIX message queues', '[64] KABI3 PASS: openat2', '[64] KABI3 PASS: splice',
     '[64] KABI3 PASS: statmount/listmount', '[64] KABI3 PASS: kernel.io_uring_disabled',
-    '[64] KABI3 PASS: ENOSYS audit calls', '[64] KABI3 PASS: init protection', '[64] KABI3 PASS: ext4 quarantine', '[64] KABI3 PASS: O_ASYNC', '[64] KABI3 PASS: zombie', '[64] KABI3 PASS: exit releases files', '[64] KABI3 PASS: pthread_exit', '[64] KABI3 ALL PASSED (user)', '[64] KABI3 ALL PASSED (root)',
+    '[64] KABI3 PASS: ENOSYS audit calls', '[64] KABI3 PASS: init protection', '[64] KABI3 PASS: ext4 quarantine', '[64] KABI3 PASS: O_ASYNC', '[64] KABI3 PASS: zombie', '[64] KABI3 PASS: exit releases files', '[64] KABI3 PASS: pthread_exit', '[64] KABI3 PASS: abi3b PATH_MAX', '[64] KABI3 PASS: abi3b bpf', '[64] KABI3 PASS: abi3b mounts', '[64] KABI3 PASS: abi3b memory', '[64] KABI3 PASS: abi3b io', '[64] KABI3 PASS: abi3b uring', '[64] KABI3 PASS: abi3b sched', '[64] KABI3 PASS: abi3b fs', '[64] KABI3 ALL PASSED (user)', '[64] KABI3 ALL PASSED (root)',
     '[64] PASS kabi3: io_uring, rseq, POSIX mqueue', '[64] PASS kabi3 as root',
     '[64] PASS kabi3 campaign rings and message queues released', '[64] PASS kabi3 campaign pages reclaimed',
     '[64] KABI3 CAMPAIGN PASSED',

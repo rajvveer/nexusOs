@@ -43,6 +43,9 @@ struct process {
     char exit_comm[16]; uint32_t exit_gid;      /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
     uint8_t exit_policy, exit_rt_priority; int8_t exit_nice; bool exit_reset_on_fork;   /* kabi3 r3: sched_get* of the zombie */
     uint16_t exit_ioprio; uint32_t exit_cpu_mask;                                          /* kabi3 r3: ioprio_get, sched_getaffinity */
+    uint64_t user_ticks, system_ticks;          /* abi3b: timer ticks that found it in user / kernel mode (cpu_ns split: system_part) */
+    uint64_t child_stime_ns;                    /* abi3b: the system share of child_cpu_ns */
+    uint64_t xcpu_sent_s;                       /* abi3b: RLIMIT_CPU - the CPU second of the last SIGXCPU (0: none yet) */
 };
 struct task {
     struct task* next;
@@ -68,12 +71,15 @@ struct task {
     int status;
     struct registers initial;
     uint8_t fpu[FPU_AREA_BYTES] __attribute__((aligned(64)));
-    char executable[FAT32_PATH_MAX];
+    struct kstr* executable;            /* abi3b: kpath.c kstr (PATH_MAX names; fork/clone share it) */
     uint64_t executable_inode;
     bool executable_deleted;
     struct memory_file* exe_memory;     /* exec'd from a memfd (fexecve): /proc/PID/exe reopens it (crun, runc) */
     int8_t nice; uint8_t policy, rt_priority; /* setpriority / sched_setscheduler */
     bool reset_on_fork;                         /* kabi3: SCHED_RESET_ON_FORK */
+    bool notsc;                                 /* abi3b: prctl(PR_SET_TSC, PR_TSC_SIGSEGV) - CR4.TSD while it runs (Linux TIF_NOTSC) */
+    uint64_t dl_runtime, dl_deadline, dl_period; /* abi3b: SCHED_DEADLINE parameters (policy 6; task_sched_deadline) */
+    uint64_t kret_rip;                          /* abi3b: where the last system call or exception returned to user mode (system-time ticks) */
     struct registers* syscall_frame; int64_t syscall_nr;   /* kabi3: the system call in progress (/proc/PID/syscall) */
     uint32_t cpu_mask;                          /* kabi3: sched_setaffinity (CPU indexes; 0 = every CPU) */
     uint64_t runnable_since;                    /* when it last became ready to run */
@@ -244,6 +250,50 @@ uint64_t task_cpu_time(bool thread) {
     if (!current) return 0;
     return (thread ? current->cpu_ns : current->process->cpu_ns) + native_clock_ns() - current->run_started;
 }
+/* abi3b: network-poll watchdog (diagnosis of the LTP send02 stall: TCP timers and the loopback ring stood still for
+ * 30 s): a tick on any CPU that finds loopback packets waiting while the boot CPU's network poll has not run for
+ * 500 ms reports where this CPU is and wakes the boot CPU (an application processor's IPI). */
+static void network_poll_watch(struct registers* r) {
+    extern volatile uint64_t native_network_last_poll;
+    if (!ip_loopback_pending()) return;
+    uint64_t now = native_clock_ns(), last = native_network_last_poll;
+    if (!last || now - last < 500000000ULL) return;
+    static uint64_t said; static unsigned reports;
+    if (now - said > 2000000000ULL && reports < 16) {
+        said = now; reports++; char number[24];
+        vga_print("[64] NETPOLL stalled ms="); uint_to_str((uint32_t)((now - last) / 1000000ULL), number); vga_print(number);
+        vga_print(" cpu="); uint_to_str(cpu_self()->index, number); vga_print(number);
+        vga_print(USER_MODE(r) ? " user" : " kernel"); vga_print(" bsp_idle="); vga_print(cpus[0].idle ? "1" : "0");
+        { bool net_is_busy(void); vga_print(" net_busy="); vga_print(net_is_busy() ? "1" : "0"); vga_print(" big="); vga_print(kernel_lock_held() ? "1" : "0"); }
+        vga_print(" task="); vga_print(current ? current->comm : "-"); vga_print("\n");
+    }
+    if (cpu_self()->index != 0 && cpu_count > 1) smp_send_ipi(0, VEC_WAKE);
+}
+/* abi3b: user and system time (Linux tick-based cputime accounting): each periodic tick (BSP 1 kHz, AP 250 Hz) charges
+ * the running process's user or system count by the mode it interrupted; the measured CPU time is split by that ratio
+ * (times(), getrusage, wait4; was all user time - LTP times03). */
+static uint64_t system_part(uint64_t cpu_ns, uint64_t user, uint64_t system) {
+    uint64_t all = user + system; if (!all || !system) return 0;
+    uint64_t share = system >= all ? 65536 : all >> 40 ? (system >> 16) * 65536 / (all >> 16) : system * 65536 / all;
+    return (cpu_ns >> 16) * share + (((cpu_ns & 0xFFFF) * share) >> 16);
+}
+bool tick_timer_vector(unsigned vector);   /* tick.c */
+static uint64_t process_system_ns(struct process* p, uint64_t cpu_ns) { return system_part(cpu_ns, p->user_ticks, p->system_ticks); }
+/* abi3b: RLIMIT_CPU (Linux check_process_timers): past the soft limit SIGXCPU, again every further CPU second, SIGKILL at
+ * the hard limit. From a tick in user mode, the big lock held (process.c trap paths; LTP setrlimit06). */
+static int signal_kernel(struct process* p, unsigned number);
+static void cpu_limit_enforce(void) {
+    struct process* p = current->process; const struct resource_limit* l = &p->other_limits[0];
+    uint64_t seconds = task_cpu_time(false) / 1000000000ULL;
+    if (seconds >= l->hard) { signal_kernel(p, 9); return; }
+    if (seconds >= l->soft && seconds > p->xcpu_sent_s) { p->xcpu_sent_s = seconds; signal_kernel(p, 24); }
+}
+static bool cpu_limit_due(void) {
+    const struct resource_limit* l = &current->process->other_limits[0];
+    if (l->soft == ~0ULL && l->hard == ~0ULL) return false;
+    uint64_t seconds = task_cpu_time(false) / 1000000000ULL;
+    return seconds >= l->hard || (seconds >= l->soft && seconds > current->process->xcpu_sent_s);
+}
 uint32_t task_pid(void) { return current ? current->process->pid : 1; }
 uint32_t task_tid(void) { return current ? current->pid : 1; }
 uint32_t task_parent_pid(void) { return current ? current->process->parent : 0; }
@@ -263,6 +313,17 @@ uint64_t task_resource_soft(unsigned resource) {
     if (index < 0 && resource < 16) return current ? current->process->other_limits[resource].soft : default_limits[resource].soft;   /* RLIMIT_CORE ... (crashlog.c) */
     if (index < 0) panic("unsupported resource quota");
     return current ? current->process->limits[index].soft : initial_limits[index].soft;
+}
+/* abi3b: PR_SET_TSC / PR_GET_TSC (kabi3x.c) - mode 1 PR_TSC_ENABLE, 2 PR_TSC_SIGSEGV; set < 0: read only. Takes effect
+ * on this CPU at once (CR4.TSD), elsewhere at the next switch-in. */
+int task_tsc_mode(int set) {
+    if (!current) return 1;
+    if (set > 0) {
+        current->notsc = set == 2;
+        uint64_t cr4; __asm__ volatile("mov %%cr4,%0" : "=r"(cr4));
+        if (!!(cr4 & 4) != current->notsc) __asm__ volatile("mov %0,%%cr4" :: "r"(cr4 ^ 4) : "memory");
+    }
+    return current->notsc ? 2 : 1;
 }
 /* kabi3 prctl state (kabi3x.c kabi3_prctl): PR_*_CHILD_SUBREAPER, PR_GET_TID_ADDRESS, process flags. */
 int64_t task_prctl_state(unsigned what, uint64_t value) {
@@ -322,7 +383,7 @@ struct filesystem_state* task_filesystem(uint32_t tid) {
     struct task* t = find(tid); return t && t->state != ZOMBIE ? t->filesystem : NULL;
 }
 const char* task_executable(uint32_t tid) {
-    struct task* t = find(tid); return t && t->state != ZOMBIE ? t->executable : NULL;
+    struct task* t = find(tid); return t && t->state != ZOMBIE ? kstr_text(t->executable) : NULL;
 }
 bool task_executable_deleted(uint32_t tid) { struct task* t = find(tid); return t && t->executable_deleted; }
 static uint64_t executable_inode(const char* path) {
@@ -333,7 +394,9 @@ int task_files_moved(const char* from, const char* to, uint64_t inode, bool dire
         if (!t->executable_inode || t->state == ZOMBIE) continue;
         if (!to) { if (apply && t->executable_inode == inode) t->executable_deleted = true; continue; }
         if (!directory && t->executable_inode != inode) continue;
-        int error = path_moved(t->executable, from, to, apply); if (error) return error;
+        KPATH(moved); strcpy(moved, kstr_text(t->executable));   /* abi3b: kstr names are immutable */
+        int error = path_moved(moved, from, to, apply); if (error) return error;
+        if (apply && strcmp(moved, kstr_text(t->executable))) { struct kstr* name = kstr_new(moved); if (name) { kstr_put(t->executable); t->executable = name; } }
     }
     return 0;
 }
@@ -478,6 +541,7 @@ static void release_resources(struct task* t) {
     if (t->cgns) { cgroup_ns_put(t->cgns); t->cgns = NULL; }
     if (t->uts) { uts_ns_put(t->uts); t->uts = NULL; }
     if (t->exe_memory) { memory_file_release(t->exe_memory); t->exe_memory = NULL; }
+    kstr_put(t->executable); t->executable = NULL;   /* abi3b */
 }
 static void unlink_task(struct task* t) {
     struct task** link = &tasks; while (*link && *link != t) link = &(*link)->next;
@@ -641,7 +705,7 @@ static void terminate(void) {
     task_wake_channel(&p->threads);   /* an exec waiting for the other threads (task_kill_other_threads) */
     if (!--p->threads) {
         {   /* kabi3: the zombie's name and group for /proc/PID/stat|status until it is reaped (Linux keeps the task_struct) */
-            const char* base = t->executable; for (const char* c = t->executable; *c; c++) if (*c == '/') base = c + 1;
+            const char* base = kstr_text(t->executable); for (const char* c = base; *c; c++) if (*c == '/') base = c + 1;
             if (t->comm[0]) memcpy(p->exit_comm, t->comm, 15); else strncpy(p->exit_comm, base, 15);
             p->exit_comm[15] = 0; p->exit_gid = credentials_kernel_id(t->credentials, true, 0);
             p->exit_policy = t->policy; p->exit_rt_priority = t->rt_priority; p->exit_nice = t->nice; p->exit_reset_on_fork = t->reset_on_fork;   /* kabi3 r3 */
@@ -718,6 +782,13 @@ static void bsp_device_polls(void) {
     last = now;
     struct task* running = current; current = NULL; task_context_reload();
     native_network_poll(); sound_poll(); virtio_gpu_poll(); native_io_poll(); native_gc_poll();
+    current = running; task_context_reload();
+}
+/* abi3b (network.c native_loopback_settle): run device work outside the current task's context, as bsp_device_polls
+ * does (allocations are not the task's; the big lock held by the caller). */
+void task_detached_call(void (*work)(void)) {
+    struct task* running = current; current = NULL; task_context_reload();
+    work();
     current = running; task_context_reload();
 }
 /* ITIMER_REAL: expired timers send SIGALRM to their process and re-arm with their interval, in phase with the
@@ -809,6 +880,14 @@ struct registers* trap64(struct registers* r) {
         perfprof_trap(r, current ? current->comm : NULL, current ? current->pid : 0);
     }
     if (r->vector >= 32 && r->vector < 256 && r->vector != 128) watchdog_tick(r);   /* soft-lockup checks, rate-limited (watchdog.c) */
+    if (r->vector >= 32 && r->vector < 256 && r->vector != 128 && tick_timer_vector((unsigned)r->vector)) network_poll_watch(r);   /* abi3b */
+    if (current && r->vector >= 32 && r->vector < 256 && r->vector != 128 && tick_timer_vector((unsigned)r->vector)) {   /* abi3b: user/system split */
+        /* System calls run with interrupts off: a tick that came during one is taken on the way out, at the instruction it
+         * returns to - that one counts as system time too (once). */
+        bool system = !USER_MODE(r) || (current->kret_rip && r->rip == current->kret_rip);
+        if (USER_MODE(r) && system) current->kret_rip = 0;
+        __atomic_fetch_add(system ? &current->process->system_ticks : &current->process->user_ticks, 1, __ATOMIC_RELAXED);
+    }
     if (r->vector == VEC_TLB) { smp_tlb_ipi(); if (USER_MODE(r) && current) segments_user_return(current->space); return r; }
     if (r->vector == VEC_SPURIOUS) return r;
     bool big = false; /* this task holds the big lock while in here */
@@ -822,7 +901,8 @@ struct registers* trap64(struct registers* r) {
         cpu_self()->resched = false;
         kstat.irqs++;
         if (preempt_due()) task_yield();
-        if (signals_maybe_pending(current->signals) || task_exiting()) { kernel_lock_acquire(); big = true; r = signal_dispatch(r); }
+        if (cpu_limit_due()) { kernel_lock_acquire(); big = true; cpu_limit_enforce(); }   /* abi3b: RLIMIT_CPU */
+        if (big || signals_maybe_pending(current->signals) || task_exiting()) { if (!big) kernel_lock_acquire(); big = true; r = signal_dispatch(r); }
         goto leave;
     }
     if (r->vector == 128 && r->rax == 202 && USER_MODE(r) && !current->seccomp_mode) {   /* seccomp tasks take the slow path so futex is filtered */
@@ -869,6 +949,7 @@ struct registers* trap64(struct registers* r) {
         if (!USER_MODE(r)) { if (took) kernel_lock_release(); return r; }
         if (cpu_count > 1) bsp_device_polls();
         if (preempt_due()) task_yield();
+        if (cpu_limit_due()) cpu_limit_enforce();   /* abi3b: RLIMIT_CPU */
         r = signal_dispatch(r);
     } else {
         r = native_dispatch(r);
@@ -895,6 +976,7 @@ leave:
         if (!r || task_exiting()) { if (!r) native_exit_trace(entry, user_termination_signal ? user_termination_signal : (user_result & 255) << 8); terminate(); }
     }
     WATCHDOG_TOUCH(cpu_self()->index);   /* back to user mode: this CPU made progress (watchdog.c) */
+    if (entry->vector == 128 || entry->vector == IA32_SYSCALL_VECTOR || entry->vector < 32) current->kret_rip = r->rip;   /* abi3b: system-time ticks */
     r->flags = (r->flags & ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18))) | 0x202;
     if (big) kernel_lock_release(); /* back to user mode (possibly on another CPU than the one that trapped) */
     serial_drain(); /* console output this syscall queued (its lock spin may acknowledge an LDT shootdown) */
@@ -995,10 +1077,12 @@ int64_t task_clone(struct registers* r) {
     segments_clone(&child->seg, &current->seg, (flags & 0x80000) != 0); /* selectors + TLS slots (CLONE_SETTLS: FS 0) */
     fpu_save(child->fpu);
     if (flags & 0x00200000) child->clear_tid = r->r10;
-    strcpy(child->executable, current->executable);
+    child->executable = kstr_get(current->executable);
     /* the policy is inherited (SCHED_RESET_ON_FORK is not stored by sched_setscheduler; clone bit 0x40000000 is
      * CLONE_NEWNET, which must not reset it) */
     child->nice = current->nice; child->policy = current->policy; child->rt_priority = current->rt_priority; child->cpu_mask = current->cpu_mask;
+    child->notsc = current->notsc;   /* abi3b: the TSC mode is inherited (Linux copies TIF_NOTSC) */
+    if (child->policy == 6) child->policy = 0;   /* abi3b: no deadline bandwidth is inherited (Linux refuses the fork, EAGAIN, unless reset-on-fork) */
     if (current->reset_on_fork) {   /* kabi3: SCHED_RESET_ON_FORK - the child starts as SCHED_NORMAL, nice >= 0, without the flag */
         if (child->policy == 1 || child->policy == 2) { child->policy = 0; child->rt_priority = 0; }
         if (child->nice < 0) child->nice = 0;
@@ -1171,7 +1255,7 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     posix_timers_exec(current->process->pid);   /* POSIX timers end at exec, itimers stay (posix_timers.c) */
     pid_retain(current->process->identity); pid_release(current->identity); current->identity = current->process->identity;
     current->pid = current->process->pid;
-    strcpy(current->executable, executable); native_set_executable(executable);
+    kstr_put(current->executable); current->executable = kstr_new(executable); native_set_executable(executable);
     current->executable_inode = inode; current->executable_deleted = deleted;
     space_activate(space); fd_table_activate(descriptors); signals_activate(signals);
     credentials_activate(credentials); credentials_destroy(previous_credentials);
@@ -1212,21 +1296,25 @@ static int wait_child(int64_t pid, uint64_t group, uint64_t options, struct proc
 }
 struct rusage64 { int64_t utime[2], stime[2], maxrss, ixrss, idrss, isrss, minflt, majflt, nswap, inblock, oublock, msgsnd, msgrcv, nsignals, nvcsw, nivcsw; };
 _Static_assert(sizeof(struct rusage64) == 144, "struct rusage ABI");
-/* CPU time is not split by privilege level: all of it is reported as user time. */
-static void rusage_copy(uint64_t address, uint64_t cpu_ns, uint64_t maxrss_kb, uint64_t faults, uint64_t voluntary, uint64_t involuntary) {
+/* abi3b: CPU time split into user and system time by the tick samples (system_part). */
+static void rusage_copy(uint64_t address, uint64_t cpu_ns, uint64_t system_ns, uint64_t maxrss_kb, uint64_t faults, uint64_t voluntary, uint64_t involuntary) {
     struct rusage64 usage = {0};
-    usage.utime[0] = (int64_t)(cpu_ns / 1000000000); usage.utime[1] = (int64_t)(cpu_ns % 1000000000 / 1000);
+    if (system_ns > cpu_ns) system_ns = cpu_ns;
+    uint64_t user_ns = cpu_ns - system_ns;
+    usage.utime[0] = (int64_t)(user_ns / 1000000000); usage.utime[1] = (int64_t)(user_ns % 1000000000 / 1000);
+    usage.stime[0] = (int64_t)(system_ns / 1000000000); usage.stime[1] = (int64_t)(system_ns % 1000000000 / 1000);
     usage.maxrss = (int64_t)maxrss_kb; usage.minflt = (int64_t)faults; usage.nvcsw = (int64_t)voluntary; usage.nivcsw = (int64_t)involuntary;
     copy_to_user((void*)address, &usage, sizeof(usage));
 }
 static void child_rusage(uint64_t address, struct process* child) {
-    rusage_copy(address, child->cpu_ns + child->child_cpu_ns, child->maxrss_kb > child->child_maxrss_kb ? child->maxrss_kb : child->child_maxrss_kb,
+    rusage_copy(address, child->cpu_ns + child->child_cpu_ns, process_system_ns(child, child->cpu_ns) + child->child_stime_ns, child->maxrss_kb > child->child_maxrss_kb ? child->maxrss_kb : child->child_maxrss_kb,
                 child->faults + child->child_faults, child->voluntary + child->child_voluntary, child->involuntary + child->child_involuntary);
 }
 /* A waited-for child's usage (and that of its waited-for descendants) moves to RUSAGE_CHILDREN. */
 static void reap_child(struct process* child) {
     struct process* p = current->process;
     p->child_cpu_ns += child->cpu_ns + child->child_cpu_ns; p->child_faults += child->faults + child->child_faults;
+    p->child_stime_ns += process_system_ns(child, child->cpu_ns) + child->child_stime_ns;   /* abi3b */
     p->child_voluntary += child->voluntary + child->child_voluntary; p->child_involuntary += child->involuntary + child->child_involuntary;
     uint64_t rss = child->maxrss_kb > child->child_maxrss_kb ? child->maxrss_kb : child->child_maxrss_kb;
     if (rss > p->child_maxrss_kb) p->child_maxrss_kb = rss;
@@ -1244,7 +1332,7 @@ int64_t task_wait4(int64_t pid, uint64_t status, uint64_t options, uint64_t usag
     if (traced) {
         bool exited = traced->state == ZOMBIE;
         if (status) uput32(status, (uint32_t)(exited ? traced->status : traced->traced_signal << 8 | 0x7F));
-        if (usage) { if (exited) rusage_copy(usage, traced->cpu_ns, 0, traced->faults, traced->voluntary, traced->involuntary); else clear_user(usage, sizeof(struct rusage64)); }
+        if (usage) { if (exited) rusage_copy(usage, traced->cpu_ns, process_system_ns(traced->process, traced->cpu_ns), 0, traced->faults, traced->voluntary, traced->involuntary); else clear_user(usage, sizeof(struct rusage64)); }
         if (exited) ptrace_collect(traced); else traced->traced_reported = true;
         return result;
     }
@@ -1256,6 +1344,7 @@ int64_t task_wait4(int64_t pid, uint64_t status, uint64_t options, uint64_t usag
 static int waitid_found;
 int task_waitid_found(void) { return waitid_found; }
 int task_waitid(uint64_t kind, uint64_t id, uint64_t address, uint64_t options, uint64_t usage) {
+    if (!kind) id = 0;   /* abi3b: P_ALL ignores the id (io_uring passes -1: liburing waitid.t test_cancel_race) */
     if (kind > 2 || id > 0x7FFFFFFF || (kind == 1 && !id) ||
         (options & ~(0x100000FULL | 0xE0000000ULL)) || !(options & 14)) return -22;
     if ((address && !accessible(address, 128, true)) || (usage && !accessible(usage, sizeof(struct rusage64), true))) return -14;
@@ -1268,11 +1357,11 @@ int task_waitid(uint64_t kind, uint64_t id, uint64_t address, uint64_t options, 
     if (traced) {   /* CLD_TRAPPED, or a tracee's exit (CLD_EXITED/CLD_KILLED; its process may be gone) */
         bool exited = traced->state == ZOMBIE; int s = traced->status;
         if (address) {
-            uint32_t info[32] = {0}; info[0] = 17; info[2] = exited ? ((s & 127) ? 2 : 1) : 4; info[4] = result;
+            uint32_t info[32] = {0}; info[0] = 17; info[2] = exited ? ((s & 127) ? ((s & 0x80) ? 3 : 2) : 1) : 4; info[4] = result;   /* abi3b: CLD_DUMPED */
             info[5] = credentials_visible_id(exited ? credentials_kernel_id(traced->credentials, false, 0) : traced->process->uid, false);
             info[6] = exited ? ((s & 127) ? s & 127 : s >> 8) : traced->traced_signal; copy_to_user((void*)address, info, sizeof(info));
         }
-        if (usage) { if (exited) rusage_copy(usage, traced->cpu_ns, 0, traced->faults, traced->voluntary, traced->involuntary); else clear_user(usage, sizeof(struct rusage64)); }
+        if (usage) { if (exited) rusage_copy(usage, traced->cpu_ns, process_system_ns(traced->process, traced->cpu_ns), 0, traced->faults, traced->voluntary, traced->involuntary); else clear_user(usage, sizeof(struct rusage64)); }
         if (!(options & 0x1000000)) { if (exited) ptrace_collect(traced); else traced->traced_reported = true; }
         return 0;
     }
@@ -1281,7 +1370,7 @@ int task_waitid(uint64_t kind, uint64_t id, uint64_t address, uint64_t options, 
         if (child) {
             info[0] = 17; info[4] = result; info[5] = credentials_visible_id(child->uid, false);
             if (event) { info[2] = event == 1 ? 5 : 6; info[6] = event == 1 ? child->stop_signal : 18; }
-            else { info[2] = (child->status & 127) ? 2 : 1; info[6] = (child->status & 127) ? child->status & 127 : child->status >> 8; }
+            else { info[2] = (child->status & 127) ? ((child->status & 0x80) ? 3 : 2) : 1; info[6] = (child->status & 127) ? child->status & 127 : child->status >> 8; }   /* abi3b: CLD_DUMPED with a core (LTP waitid10) */
         }
         copy_to_user((void*)address, info, sizeof(info));
     }
@@ -1371,11 +1460,53 @@ int task_thread_signal(int32_t group, int32_t tid, uint64_t number) {
     sched_unlock();
     return result;
 }
+/* abi3b: io_uring futex waits (iouring.c futex_arm), queued at submission as Linux io_futex_wait: one node per word, a
+ * shared `fired` (-1, then the index of the word woken), the ring as channel; FIFO, sched_lock. FUTEX_WAKE fires them
+ * before task waiters (no sleeping task to run: the ring's pump completes the request). */
+struct futex_async { struct futex_async* next; struct futex_key key; uint32_t mask, index; volatile int32_t* fired; void* channel; volatile unsigned* counter; };
+static struct futex_async *futex_async_head, *futex_async_tail;
+static void wake_channel_locked(void* channel) {   /* task_wake_channel with sched_lock held */
+    for (struct task *t = wait_buckets[wait_hash((uint64_t)(uintptr_t)channel)], *next; t; t = next) {
+        next = t->w_next;
+        if (t->state == WAITING && t->channel == channel) task_ready(t);
+    }
+}
+int task_futex_async_arm(unsigned count, const uint64_t* address, const uint32_t* value, const bool* private_word, uint32_t mask,
+                         void* channel, volatile unsigned* counter, volatile int32_t* fired, void** handle) {
+    if (!count || count > 128 || !mask) return -22;
+    struct futex_async* nodes = kalloc(count * sizeof(*nodes)); if (!nodes) return -12;
+    for (unsigned i = 0; i < count; i++) {   /* (memory_futex_key faults the words in; the big lock keeps them mapped) */
+        int error = memory_futex_key(address[i], private_word[i], &nodes[i].key);
+        if (error) { kfree(nodes, count * sizeof(*nodes)); return error; }
+        nodes[i].next = NULL; nodes[i].mask = mask; nodes[i].index = i; nodes[i].fired = fired; nodes[i].channel = channel; nodes[i].counter = counter;
+    }
+    sched_lock();
+    for (unsigned i = 0; i < count; i++) if (uget32(address[i]) != value[i]) { sched_unlock(); kfree(nodes, count * sizeof(*nodes)); return -11; }
+    *fired = -1;
+    for (unsigned i = 0; i < count; i++) { if (futex_async_tail) futex_async_tail->next = &nodes[i]; else futex_async_head = &nodes[i]; futex_async_tail = &nodes[i]; }
+    sched_unlock();
+    *handle = nodes; return 0;
+}
+void task_futex_async_disarm(void* handle, unsigned count) {
+    struct futex_async* nodes = handle;
+    sched_lock();
+    struct futex_async** link = &futex_async_head; futex_async_tail = NULL;
+    while (*link) {
+        if (*link >= nodes && *link < nodes + count) *link = (*link)->next;
+        else { futex_async_tail = *link; link = &(*link)->next; }
+    }
+    sched_unlock();
+    kfree(nodes, count * sizeof(*nodes));
+}
 /* futex_waitv waiters (kabi3): one node per watched word, all for one task; sched_lock. */
 struct futex_vwait { struct futex_vwait* next; struct futex_key key; struct task* task; uint32_t index; uint32_t value; uint64_t address; int32_t* woken; };
 static struct futex_vwait* futex_vwaits;
 static int futex_wake_key(const struct futex_key* key, int count, uint32_t mask) { /* sched_lock held */
     int woke = 0;
+    for (struct futex_async* a = futex_async_head; a && woke < count; a = a->next)   /* abi3b: io_uring waits */
+        if (*a->fired < 0 && (a->mask & mask) && a->key.kind == key->kind && a->key.domain == key->domain && a->key.word == key->word) {
+            *a->fired = (int32_t)a->index; __atomic_fetch_add(a->counter, 1, __ATOMIC_RELEASE); wake_channel_locked(a->channel); woke++;
+        }
     for (struct futex_vwait* v = futex_vwaits; v && woke < count; v = v->next)   /* (FUTEX_BITSET_MATCH_ANY) */
         if (*v->woken < 0 && v->key.kind == key->kind && v->key.domain == key->domain && v->key.word == key->word) {
             *v->woken = (int32_t)v->index; if (v->task->state == WAITING) task_ready(v->task); woke++;
@@ -1589,7 +1720,7 @@ bool task_info(uint32_t tid, bool thread, struct task_info* info) {
     info->threads = p->threads; info->space = t->space; info->terminal = p->terminal; info->oom_score_adj = p->oom_score_adj;
     info->state = p->stopped ? 'T' : subject->state == RUNNABLE ? 'R' : subject->uninterruptible ? 'D' : 'S';
     if (subject->comm[0]) memcpy(info->name, subject->comm, 15);
-    else { const char* base = subject->executable; for (const char* c = subject->executable; *c; c++) if (*c == '/') base = c + 1; strncpy(info->name, base, 15); }
+    else { const char* base = kstr_text(subject->executable); for (const char* c = base; *c; c++) if (*c == '/') base = c + 1; strncpy(info->name, base, 15); }
     for (unsigned k = 0; k < 4; k++) {
         info->uid[k] = credentials_visible_id(credentials_kernel_id(t->credentials, false, k), false);
         info->gid[k] = credentials_visible_id(credentials_kernel_id(t->credentials, true, k), true);
@@ -1696,7 +1827,7 @@ int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     child->initial = (struct registers){.rip = (uint64_t)entry, .rdi = (uint64_t)argument, .cs = USER_CS, .ss = USER_DS, .flags = 0x202};
     child->fs = read_msr(0xC0000100); child->gs = read_msr(0xC0000101);
     segments_clone(&child->seg, &current->seg, false); fpu_save(child->fpu);
-    strcpy(child->executable, current->executable); child->executable_inode = current->executable_inode;
+    child->executable = kstr_get(current->executable); child->executable_inode = current->executable_inode;
     strncpy(child->comm, name, 15);
     child->nice = current->nice; child->runnable_since = native_clock_ns(); child->vruntime = current->vruntime > min_vruntime ? current->vruntime : min_vruntime;
     child->io_worker = true; child->process->threads++; child->process->io_workers++;
@@ -1892,17 +2023,20 @@ int64_t task_rusage(int64_t who, uint64_t address) {
     if (!current || (who != 0 && who != -1 && who != 1)) return -22;
     if (!accessible(address, sizeof(struct rusage64), true)) return -14;
     struct process* p = current->process;
-    if (who == -1) { rusage_copy(address, p->child_cpu_ns, p->child_maxrss_kb, p->child_faults, p->child_voluntary, p->child_involuntary); return 0; }
+    if (who == -1) { rusage_copy(address, p->child_cpu_ns, p->child_stime_ns, p->child_maxrss_kb, p->child_faults, p->child_voluntary, p->child_involuntary); return 0; }
     uint64_t resident = space_resident_pages(current->space) * 4; if (resident > p->maxrss_kb) p->maxrss_kb = resident;
-    if (who == 1) rusage_copy(address, task_cpu_time(true), p->maxrss_kb, current->faults, current->voluntary, current->involuntary);
-    else rusage_copy(address, task_cpu_time(false), p->maxrss_kb, p->faults, p->voluntary, p->involuntary);
+    if (who == 1) rusage_copy(address, task_cpu_time(true), process_system_ns(p, task_cpu_time(true)), p->maxrss_kb, current->faults, current->voluntary, current->involuntary);
+    else rusage_copy(address, task_cpu_time(false), process_system_ns(p, task_cpu_time(false)), p->maxrss_kb, p->faults, p->voluntary, p->involuntary);
     return 0;
 }
 /* times(): clock ticks at USER_HZ = 100. */
 int64_t task_times(uint64_t address) {
     if (address) {
         if (!accessible(address, 32, true)) return -14;
-        uint64_t values[4] = {current ? task_cpu_time(false) / 10000000 : 0, 0, current ? current->process->child_cpu_ns / 10000000 : 0, 0};
+        uint64_t cpu = current ? task_cpu_time(false) : 0, sys = current ? process_system_ns(current->process, cpu) : 0;   /* abi3b: utime/stime split */
+        uint64_t child = current ? current->process->child_cpu_ns : 0, child_sys = current ? current->process->child_stime_ns : 0;
+        if (child_sys > child) child_sys = child;
+        uint64_t values[4] = {(cpu - sys) / 10000000, sys / 10000000, (child - child_sys) / 10000000, child_sys / 10000000};
         copy_to_user((void*)address, values, sizeof(values));
     }
     return (int64_t)(native_clock_ns() / 10000000);
@@ -1917,7 +2051,7 @@ static const uint32_t nice_weight[40] = {
 static uint64_t task_weight(const struct task* t) {
     int nice = t->nice;
     if (t->process->pid == 1 && nice > -10) nice = -10;
-    if ((t->policy == 1 || t->policy == 2) && nice > -15) nice = -15;
+    if ((t->policy == 1 || t->policy == 2 || t->policy == 6) && nice > -15) nice = -15;   /* abi3b: + SCHED_DEADLINE */
     return nice_weight[nice + 20];
 }
 #define PREEMPT_GRANULARITY_NS 1000000ULL
@@ -1964,6 +2098,25 @@ static struct task* find_task(int64_t visible) {
     uint32_t internal = task_internal_pid((uint32_t)visible);
     for (struct task* t = tasks; t; t = t->next) if (t->pid == internal && t->state != ZOMBIE) return t;
     return NULL;
+}
+/* abi3b: SCHED_DEADLINE (kabi3x.c sched_setattr / sched_getattr; v = runtime, deadline, period in ns, checked there).
+ * set: Linux __sched_setscheduler's deadline rules - CAP_SYS_NICE (EPERM), an affinity that spans every online CPU
+ * (EPERM), then admission control (sched_dl_overflow): the runtime/period shares of all deadline tasks stay within 95 %
+ * of each CPU (EBUSY). The task then runs at the real-time weight (task_weight); this scheduler has no EDF class. */
+int64_t task_sched_deadline(int32_t pid, bool set, uint64_t v[3], bool reset_on_fork) {
+    struct task* target = find_task(pid); if (!target) return -3;
+    if (!set) { if (target->policy != 6) return -22; v[0] = target->dl_runtime; v[1] = target->dl_deadline; v[2] = target->dl_period; return 0; }
+    if (!current->credentials || !credentials_capable(current->credentials, target->credentials ? credentials_namespace(target->credentials) : NULL, 23)) return -1;
+    uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1;
+    if (target->cpu_mask && (target->cpu_mask & online) != online) return -1;
+    if (!v[2] || v[0] > v[2]) return -22;
+    uint64_t total = 0, limit = (uint64_t)cpu_count * ((950000ULL << 20) / 1000000ULL);   /* BW_SHIFT 20, sched_rt_runtime/period */
+    for (struct task* t = tasks; t; t = t->next)
+        if (t != target && t->state != ZOMBIE && t->policy == 6 && t->dl_period) total += (t->dl_runtime << 20) / t->dl_period;
+    if (total + (v[0] << 20) / v[2] > limit) return -16;
+    target->policy = 6; target->rt_priority = 0; target->reset_on_fork = reset_on_fork;
+    target->dl_runtime = v[0]; target->dl_deadline = v[1]; target->dl_period = v[2];
+    return 0;
 }
 /* kabi3 (keyring.c): does a live user process still belong to the session / run as the (effective) UID? */
 bool task_session_alive(uint32_t session) {
@@ -2208,8 +2361,8 @@ void task_get_name(char* name) {
     memset(name, 0, 16);
     if (!current) return;
     if (current->comm[0]) { memcpy(name, current->comm, 15); return; }
-    const char* base = current->executable;
-    for (const char* p = current->executable; *p; p++) if (*p == '/') base = p + 1;
+    const char* base = kstr_text(current->executable);
+    for (const char* p = base; *p; p++) if (*p == '/') base = p + 1;
     strncpy(name, base, 15);
 }
 /* Kernel globals (address space, descriptors, signals, credentials, filesystem) describe the task
@@ -2227,7 +2380,7 @@ void task_context_reload(void) {
     if (t) {
         space_activate(t->exec_space ? t->exec_space : t->space); fd_table_activate(t->descriptors); signals_activate(t->signals);
         credentials_activate(t->credentials); filesystem_activate(t->filesystem);
-        if (activated != t) native_set_executable(t->executable);
+        if (activated != t) native_set_executable(kstr_text(t->executable));
     } else {
         space_activate_lazy(); fd_table_activate(NULL); signals_activate(NULL);
         credentials_activate(NULL); filesystem_activate(NULL);
@@ -2364,6 +2517,10 @@ static int scheduler(bool bsp) {
         cpu_task_stack(chosen->allocation + STACK_BYTES);
         segments_switch_in(&chosen->seg, chosen->space, chosen->fs, chosen->gs); /* TLS slots, LDT, selectors, bases */
         fpu_restore(chosen->fpu);
+        {   /* abi3b: CR4.TSD (bit 2) - user RDTSC/RDTSCP raise #GP (SIGSEGV) for a PR_TSC_SIGSEGV task (Linux switch_to_bitmap/cr4_toggle_bits) */
+            uint64_t cr4; __asm__ volatile("mov %%cr4,%0" : "=r"(cr4));
+            if (!!(cr4 & 4) != chosen->notsc) __asm__ volatile("mov %0,%%cr4" :: "r"(cr4 ^ 4) : "memory");
+        }
         chosen->run_started = native_clock_ns();
         if (__builtin_expect(perfprof_on, 0) && chosen->process->pid == 1 && chosen->runnable_since)   /* perfprof.c: run-queue delay */
             perfprof_late(chosen->run_started - chosen->runnable_since, chosen->pid);
@@ -2399,7 +2556,7 @@ int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
     root->pid = root->identity->numbers[0];
     root->process = process_new(root->identity, NULL);
     if (!root->process) { release_resources(root); page_free((uint64_t)root); return -1; }
-    strcpy(root->executable, executable);
+    kstr_put(root->executable); root->executable = kstr_new(executable);
     root->executable_inode = executable_inode(executable);
     root->initial = (struct registers){.rip = entry, .rsp = stack, .cs = USER_CS, .ss = USER_DS, .flags = 0x202};
     reset_user_fpu(); fpu_save(root->fpu);

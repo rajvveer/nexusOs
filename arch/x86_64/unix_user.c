@@ -39,7 +39,7 @@ static void abstract_tests(void) {
     char buffer[32]; struct sockaddr_un address; socklen_t size = sizeof(address);
     CHECK(getsockname(server, (struct sockaddr*)&address, &size) == 0 && size == 2 && address.sun_family == AF_UNIX);
     CHECK(getpeername(server, (struct sockaddr*)&address, &size) == -1 && errno == ENOTCONN);
-    CHECK(read(server, buffer, 1) == -1 && errno == ENOTCONN && listen(server, 1) == -1 && errno == EINVAL);
+    CHECK(read(server, buffer, 1) == -1 && errno == EINVAL && listen(server, 1) == -1 && errno == EINVAL);   /* abi3b: Linux unix_stream_read_generic: EINVAL */
     CHECK(bind(server, (struct sockaddr*)&endpoint, endpoint_size) == 0);
     CHECK(bind(client, (struct sockaddr*)&endpoint, endpoint_size) == -1 && errno == EADDRINUSE);
     int prefix = new_socket(0); CHECK(bind(prefix, (struct sockaddr*)&endpoint, 2 + 11) == 0 && close(prefix) == 0);

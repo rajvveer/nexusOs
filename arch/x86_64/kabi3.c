@@ -144,7 +144,7 @@ static int resolve_walk(const char* base, const char* input, uint32_t resolve, b
             if ((resolve & RESOLVE_NO_XDEV) && !native_path_stat(out, NULL, false, &st) && st.dev != start_dev) { error = -18; goto done; }
             continue;
         }
-        char saved[FAT32_PATH_MAX]; strcpy(saved, out);
+        KPATH(saved); strcpy(saved, out);
         if ((error = path_join(out, name, length))) goto done;
         int missing = native_path_stat(out, NULL, false, &st);
         if (missing) { if (last) break; error = missing; goto done; }
@@ -153,6 +153,7 @@ static int resolve_walk(const char* base, const char* input, uint32_t resolve, b
             if ((resolve & RESOLVE_NO_SYMLINKS) || (magic && (resolve & RESOLVE_NO_MAGICLINKS))) { error = -40; goto done; }
             if (magic && (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT))) { error = -18; goto done; }   /* nd_jump_link: scoped */
             if (++links > 40) { error = -40; goto done; }
+            { bool mount_path_nosymfollow(const char* path); if (!magic && mount_path_nosymfollow(out)) { error = -40; goto done; } }   /* abi3b: MS_NOSYMFOLLOW */
             int n = kernel_readlink(out, link, FAT32_PATH_MAX); if (n < 0) { error = n; goto done; }
             if (magic && link[0] != '/') { error = -40; goto done; }   /* pipe:[..], socket:[..]: nothing to walk */
             if (link[0] == '/') {
@@ -231,6 +232,14 @@ static int pipe_wait_room(struct pipe_end* end, bool nonblock) {
     }
     return 0;
 }
+/* abi3b: Linux f_op->splice_read / splice_write - regular files, sockets, FIFOs and device nodes have them; anon-inode
+ * files (epoll, eventfd, signalfd, timerfd, pidfd, inotify, io_uring, the mount API...) and directories do not: EINVAL
+ * before any wait for pipe data or room (LTP splice07 hung on an empty pipe -> eventfd). */
+static bool splice_capable(struct open_file* f) {
+    struct linux_stat st; if (fd_description_stat(f, &st)) return false;
+    unsigned type = st.mode & 0170000;
+    return type == 0100000 || type == 0140000 || type == 0010000 || type == 0020000 || type == 0060000;
+}
 int64_t kabi3_splice(uint64_t in, int64_t off_in, uint64_t out, int64_t off_out, uint64_t length, uint32_t flags) {
     struct open_file *fi = fd_lookup(in), *fo = fd_lookup(out);
     if (!fi || !fo) return -9;
@@ -241,6 +250,7 @@ int64_t kabi3_splice(uint64_t in, int64_t off_in, uint64_t out, int64_t off_out,
     if ((pi && off_in != -1) || (po && off_out != -1)) return -29;
     if ((off_in != -1 && off_in < 0) || (off_out != -1 && off_out < 0)) return -22;
     if (!po && (so & 0x400)) return -22;   /* O_APPEND output file (Linux do_splice; kabi3 r2: was tested on the input side - LTP splice03) */
+    if ((pi && !po && !splice_capable(fo)) || (po && !pi && !splice_capable(fi))) return -22;   /* abi3b */
     if (!length) return 0;
     if (pi && po) return pipe_splice(pi, po, length, (flags & 2) || ((si | so) & 0x800), false);
     bool nonblock = (flags & 2) || ((pi ? si : so) & 0x800);
@@ -294,8 +304,18 @@ static int64_t vmsplice_call(uint64_t fd, uint64_t vectors, uint64_t count, uint
     struct pipe_end* end = fd_pipe(f); if (!end) return -9;
     if (count > 1024) return -22;
     uint64_t status = fd_status_flags(f); bool writing = (status & 3) != 0;
+    if (writing) {   /* abi3b: Linux vmsplice_to_pipe - wait for some room, fill what fits, return that (a 128 KiB vmsplice into a
+                      * 64 KiB pipe returns 64 KiB; it blocked until a reader that only runs afterwards: LTP vmsplice01) */
+        bool nonblock = (flags & 2) || (status & 0x800);
+        int e = pipe_wait_room(end, nonblock); if (e) return e;
+        uint64_t saved = fd_flags_exchange(f, status | 0x800);
+        int64_t result = sys(20, fd, vectors, count, 0, 0, 0);
+        fd_flags_exchange(f, (fd_status_flags(f) & ~0x800ULL) | (saved & 0x800));
+        if (result == -11 && !nonblock) result = sys(20, fd, vectors, count, 0, 0, 0);   /* an atomic (<= PIPE_BUF) write the room cannot take yet */
+        return result;
+    }
     uint64_t saved = (flags & 2) ? fd_flags_exchange(f, status | 0x800) : 0;
-    int64_t result = sys(writing ? 20 : 19, fd, vectors, count, 0, 0, 0);
+    int64_t result = sys(19, fd, vectors, count, 0, 0, 0);
     if (flags & 2) fd_flags_exchange(f, (fd_status_flags(f) & ~0x800ULL) | (saved & 0x800));
     return result;
 }
@@ -409,7 +429,10 @@ static int64_t statmount_call(uint64_t request, uint64_t buffer, uint64_t size, 
     int count = mount_table(text, lines, 512);
     struct mnt_line* m = NULL;
     for (int i = 0; i < count; i++) if (lines[i].id == id - UNIQUE) m = &lines[i];
-    if (!m) { result = -2; goto done; }
+    if (!m) {   /* abi3b: a mount of the namespace outside the caller's root: EPERM without CAP_SYS_ADMIN (Linux) */
+        bool mount_id_in_namespace(uint32_t id);
+        result = mount_id_in_namespace((uint32_t)(id - UNIQUE)) && !credentials_capable(credentials_current(), NULL, 21) ? -1 : -2; goto done;
+    }
     struct sm_buffer b = {out, size < capacity ? size : capacity, 512, false};
     uint32_t* w32 = (uint32_t*)out; uint64_t* w64 = (uint64_t*)out;   /* struct statmount, 512 bytes */
     uint64_t done_mask = 0;
@@ -432,7 +455,10 @@ static int64_t statmount_call(uint64_t request, uint64_t buffer, uint64_t size, 
         w64[10] = shared; w64[11] = master;
         done_mask |= 2;
     }
-    if (mask & 4) { w64[12] = optional_value(m->optional, "propagate_from:"); done_mask |= 4; }
+    if (mask & 4) {   /* abi3b: a slave's dominating peer group - mountinfo omits propagate_from when it is the master (LTP statmount04) */
+        uint64_t from = optional_value(m->optional, "propagate_from:");
+        w64[12] = from ? from : optional_value(m->optional, "master:"); done_mask |= 4;
+    }
     if (mask & 8) { w32[26] = sm_string(&b, m->root); done_mask |= 8; }
     if (mask & 0x10) { w32[27] = sm_string(&b, m->point); done_mask |= 0x10; }
     char type[64]; strncpy(type, m->type, 63); type[63] = 0; char* dot = type; while (*dot && *dot != '.') dot++;
@@ -474,7 +500,11 @@ static int64_t listmount_call(uint64_t request, uint64_t ids, uint64_t count, ui
     int n = mount_table(text, lines, 512);
     uint32_t top = 0;
     if (id == ~0ULL) { for (int i = 0; i < n; i++) { bool has_parent = false; for (int k = 0; k < n; k++) if (k != i && lines[k].id == lines[i].parent) has_parent = true; if (!has_parent) { top = lines[i].id; break; } } }
-    else { top = (uint32_t)(id - UNIQUE); bool found = false; for (int i = 0; i < n; i++) if (lines[i].id == top) found = true; if (!found) { result = -2; goto done; } }
+    else {
+        top = (uint32_t)(id - UNIQUE); bool found = false; for (int i = 0; i < n; i++) if (lines[i].id == top) found = true;
+        bool mount_id_in_namespace(uint32_t id);   /* abi3b: outside the caller's root: EPERM without CAP_SYS_ADMIN */
+        if (!found) { result = mount_id_in_namespace(top) && !credentials_capable(credentials_current(), NULL, 21) ? -1 : -2; goto done; }
+    }
     bool reverse = flags & 1; uint64_t written = 0, cursor = last ? last - UNIQUE : (reverse ? 0x100000000ULL : 0);
     while (written < count) {
         int best = -1;
@@ -513,6 +543,7 @@ static struct { const char* name; int64_t value, min, max; } knobs[] = {
     {"sys/kernel/keys/maxbytes", 20000, 1, 0x7FFFFFFF}, {"sys/kernel/keys/gc_delay", 300, 0, 0x7FFFFFFF},
     {"sys/kernel/pid_max", 4194304, 301, 4194304}, {"sys/fs/inotify/max_user_instances", 128, 0, 0x7FFFFFFF},
     {"sys/fs/inotify/max_user_watches", 65536, 0, 0x7FFFFFFF}, {"sys/fs/inotify/max_queued_events", 16384, 0, 0x7FFFFFFF},
+    {"sys/kernel/unprivileged_bpf_disabled", 2, 1, 2},   /* abi3b: bpf(2) needs CAP_BPF/CAP_SYS_ADMIN (0 is not offered: no unprivileged eBPF) */
 };
 static char core_pattern[128] = "core"; static int32_t printk_levels[4] = {4, 4, 1, 7};
 int64_t kabi3_knob(const char* name) {   /* the current value (pipe.c, inotify.c): -1 if unknown */

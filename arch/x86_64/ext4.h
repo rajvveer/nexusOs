@@ -31,6 +31,7 @@ int  ext4_unlink(const char* path, int directory /* 1 dir, 0 non-dir, -1 either 
 int  ext4_create_unlinked(const char* path, uint32_t mode, uint32_t uid, uint32_t gid, fat32_file_t* out);
 int  ext4_link_unlinked(fat32_file_t* file, bool as_symlink);
 int  ext4_rename(const char* from, const char* to, bool no_replace, fat32_file_t* moved, fat32_file_t* replaced);
+int  ext4_rename2(const char* from, const char* to, unsigned flags, uint32_t uid, uint32_t gid, fat32_file_t* moved, fat32_file_t* replaced);   /* abi3b: RENAME_EXCHANGE/WHITEOUT */
 int  ext4_release(fat32_file_t* file);   /* last reference to an unlinked inode is gone: free it */
 
 int64_t ext4_read(fat32_file_t* file, uint64_t offset, uint64_t length, void* buffer);
@@ -48,7 +49,8 @@ const struct block_partition* ext4_dev_partition(void); /* the mounted volume (s
 #define EXT4_ATTR_ATIME 8
 #define EXT4_ATTR_MTIME 16
 #define EXT4_ATTR_CTIME 32
-struct ext4_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; };
+#define EXT4_ATTR_FLAGS 128  /* abi3b: (64 is MOUNT_ATTR_SIZE, mount.h) FS_IOC_SETFLAGS - i_flags bits 0xF0 (IMMUTABLE APPEND NODUMP NOATIME) from iflags */
+struct ext4_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; uint32_t iflags; };
 int  ext4_setattr(fat32_file_t* file, const struct ext4_attr* attr);
 /* extended attributes (op 0 get, 1 set, 2 list, 3 remove; flags XATTR_CREATE 1 / XATTR_REPLACE 2): user., trusted.,
  * security. in the inode body (read/write) and a Linux xattr block (read); the caller checks permissions */

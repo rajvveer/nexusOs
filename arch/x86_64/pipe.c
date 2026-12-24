@@ -9,14 +9,44 @@
 #define PIPE_PAGE 4096U
 #define PIPE_MAX_PAGES 256U   /* Linux /proc/sys/fs/pipe-max-size: 1 MiB */
 struct pipe;
-struct pipe_end { struct pipe* pipe; bool write, closed; unsigned users; };   /* users: open file descriptions */
+struct pipe_end { struct pipe* pipe; bool write, closed, packet; unsigned users; };   /* users: open file descriptions; packet: abi3b O_DIRECT */
+/* abi3b: pipe2(O_DIRECT) packet mode (Linux PIPE_BUF_FLAG_PACKET): each write through a packet end stores packets of at
+ * most PIPE_BUF bytes; a read returns at most one packet and drops what it leaves of it. Boundaries are tracked only
+ * once a packet was written: the first `plain` bytes, then `segs` entries (length | SEG_PACKET); used = plain + sum. */
+#define PIPE_SEGMENTS 256U
+#define SEG_PACKET 0x80000000U
 struct pipe {
     struct pipe_end ends[2];
     uint8_t* pages[PIPE_MAX_PAGES];   /* the ring, page by page; NULL until first written */
     unsigned capacity, head, used;
     uint64_t id;
     unsigned writers_seen;   /* named pipes (fifo.c): write ends opened so far (Linux pipe->w_counter) */
+    unsigned plain, seg_head, segs;   /* abi3b: packet boundaries (above) */
+    uint32_t seg[PIPE_SEGMENTS];
 };
+static void seg_added(struct pipe* p, unsigned bytes, bool packet) {   /* bytes appended at the tail */
+    if (!packet && !p->segs) { p->plain += bytes; return; }
+    unsigned last = (p->seg_head + p->segs - 1) % PIPE_SEGMENTS;
+    if (!packet && !(p->seg[last] & SEG_PACKET)) { p->seg[last] += bytes; return; }
+    if (p->segs == PIPE_SEGMENTS) panic("pipe packet table full");
+    p->seg[(p->seg_head + p->segs++) % PIPE_SEGMENTS] = bytes | (packet ? SEG_PACKET : 0);
+}
+static void seg_removed(struct pipe* p, unsigned bytes) {   /* bytes gone from the head */
+    unsigned take = bytes < p->plain ? bytes : p->plain; p->plain -= take; bytes -= take;
+    while (bytes && p->segs) {
+        uint32_t* s = &p->seg[p->seg_head]; unsigned length = *s & ~SEG_PACKET;
+        if (bytes < length) { *s -= bytes; return; }
+        bytes -= length; p->seg_head = (p->seg_head + 1) % PIPE_SEGMENTS; p->segs--;
+    }
+}
+static unsigned seg_head_packet(const struct pipe* p) {   /* the packet at the head (0: plain bytes come first) */
+    return !p->plain && p->segs && (p->seg[p->seg_head] & SEG_PACKET) ? p->seg[p->seg_head] & ~SEG_PACKET : 0;
+}
+static unsigned seg_plain_run(const struct pipe* p) {   /* plain bytes before the first packet */
+    unsigned run = p->plain;
+    for (unsigned i = 0; i < p->segs; i++) { uint32_t s = p->seg[(p->seg_head + i) % PIPE_SEGMENTS]; if (s & SEG_PACKET) break; run += s; }
+    return run;
+}
 _Static_assert(sizeof(struct pipe) <= 4096, "pipe record size");
 static uint64_t next_id;
 static void pages_free(uint8_t** pages, unsigned count) {
@@ -82,19 +112,19 @@ static unsigned pipe_default_capacity(void) {   /* kabi3: Linux alloc_pipe_info:
 struct pipe_end* pipe_create_named(void) {
     struct pipe* pipe = (void*)page_alloc(); if (!pipe) return NULL;
     pipe->capacity = pipe_default_capacity(); pipe->id = ++next_id;   /* kabi3: fs.pipe-max-size bounds unprivileged pipes */
-    for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, true, 0};
+    for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, true, false, 0};
     return &pipe->ends[0];
 }
 bool pipe_end_open(struct pipe_end* any, bool write) { return !any->pipe->ends[write ? 1 : 0].closed; }
 unsigned pipe_writers_seen(struct pipe_end* any) { return any->pipe->writers_seen; }
 int pipe_wait(struct pipe_end* any) { return task_wait_channel(any->pipe); }
 int pipe_create(uint64_t address, uint64_t flags) {
-    if (flags & ~(0x80000ULL | 0x800ULL)) return -22;
+    if (flags & ~(0x80000ULL | 0x800ULL | 0x4000ULL)) return -22;   /* abi3b: + O_DIRECT (packets) */
     if (!accessible(address, 8, true)) return -14;
     struct pipe* pipe = (void*)page_alloc(); if (!pipe) return -12;   /* zeroed: no ring pages yet */
     pipe->capacity = pipe_default_capacity();   /* kabi3: fs.pipe-max-size bounds unprivileged pipes */
     pipe->id = ++next_id;
-    for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, false, 1};
+    for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, false, (flags & 0x4000) != 0, 1};
     int read = fd_create_pipe(&pipe->ends[0], false, flags);
     if (read < 0) { page_free((uint64_t)pipe); return read; }
     int write = fd_create_pipe(&pipe->ends[1], true, flags);
@@ -112,6 +142,9 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
             return done ? (int64_t)done : -32;
         }
         unsigned room = write ? pipe->capacity - pipe->used : pipe->used;
+        bool packet_write = write && end->packet;   /* abi3b: O_DIRECT - one packet of at most PIPE_BUF per pass, a slot each */
+        unsigned slots = pipe->capacity / PIPE_PAGE; if (slots > PIPE_SEGMENTS - 1) slots = PIPE_SEGMENTS - 1;
+        if (packet_write && (pipe->segs >= slots || room < (total - done < PIPE_BUF ? total - done : PIPE_BUF))) room = 0;
         if (!write && !room && pipe->ends[1].closed) return 0;
         if (!room || (write && total <= PIPE_BUF && room < total)) {
             if (nonblock) return done ? (int64_t)done : -11;
@@ -119,12 +152,19 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
             continue;
         }
         unsigned bytes = total - done < room ? (unsigned)(total - done) : room;
+        unsigned packet = write ? 0 : seg_head_packet(pipe), discard = 0;
+        if (packet_write && bytes > PIPE_BUF) bytes = PIPE_BUF;
+        if (!write && pipe->segs) {   /* abi3b: up to the next packet, or the packet at the head (the rest of it dropped) */
+            unsigned run = packet ? packet : seg_plain_run(pipe);
+            if (bytes > run) bytes = run;
+            if (packet) discard = packet - bytes;
+        }
         if (!iov_access(vectors, count, done, bytes, !write)) return done ? (int64_t)done : -14;
         unsigned position = write ? (pipe->head + pipe->used) % pipe->capacity : pipe->head;
         if (write && !ring_reserve(pipe, position, bytes)) return done ? (int64_t)done : -12;
         ring_copy(pipe, position, vectors, count, done, bytes, write);
-        if (write) pipe->used += bytes;
-        else { pipe->head = (pipe->head + bytes) % pipe->capacity; pipe->used -= bytes; }
+        if (write) { pipe->used += bytes; seg_added(pipe, bytes, packet_write); }
+        else { pipe->head = (pipe->head + bytes + discard) % pipe->capacity; pipe->used -= bytes + discard; seg_removed(pipe, bytes + discard); }
         done += bytes; task_wake_channel(pipe);
         event_source_changed(&pipe->ends[0], write ? 1 : 0);
         event_source_changed(&pipe->ends[1], write ? 0 : 4);
@@ -171,7 +211,7 @@ int64_t pipe_peek_user(struct pipe_end* end, uint64_t address, uint64_t count) {
 }
 void pipe_consume(struct pipe_end* end, uint64_t count) {
     struct pipe* pipe = end->pipe; if (count > pipe->used) count = pipe->used;
-    pipe->head = (pipe->head + (unsigned)count) % pipe->capacity; pipe->used -= (unsigned)count; pipe_changed(pipe);
+    pipe->head = (pipe->head + (unsigned)count) % pipe->capacity; pipe->used -= (unsigned)count; seg_removed(pipe, (unsigned)count); pipe_changed(pipe);
 }
 /* Bytes from pipe `in` to pipe `out` (tee: `in` keeps them), waiting for data and room unless nonblock. */
 int64_t pipe_splice(struct pipe_end* in, struct pipe_end* out, uint64_t length, bool nonblock, bool tee) {
@@ -205,7 +245,7 @@ int64_t pipe_splice(struct pipe_end* in, struct pipe_end* out, uint64_t length, 
         memcpy(b->pages[at / PIPE_PAGE] + at % PIPE_PAGE, a->pages[from / PIPE_PAGE] + from % PIPE_PAGE, part);
         done += part;
     }
-    b->used += n; pipe_changed(b);
-    if (!tee) { a->head = (a->head + n) % a->capacity; a->used -= n; pipe_changed(a); }
+    b->used += n; seg_added(b, n, false); pipe_changed(b);   /* (abi3b: spliced data arrives as plain bytes) */
+    if (!tee) { a->head = (a->head + n) % a->capacity; a->used -= n; seg_removed(a, n); pipe_changed(a); }
     return n;
 }

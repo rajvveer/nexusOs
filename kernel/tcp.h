@@ -192,6 +192,7 @@ typedef struct tcp_conn {
     bool        ack_now, ack_push, ack_flush, ack_dup;
     uint32_t    ack_bytes;      /* in-order bytes received since our last ACK */
     uint64_t    delack_ns;      /* delayed-ACK deadline (0 = none) */
+    uint64_t    cork_ns;        /* MSG_MORE holds partial segments until then (0: not corked, 1: push once; abi3b) */
 
     /* RTT estimation (RFC 6298, Karn): one timed segment at a time. */
     bool        rtt_timing;
@@ -304,6 +305,9 @@ bool tcp_accept_ready(const tcp_conn_t* listener);
 void tcp_reset(tcp_conn_t* connection);
 void tcp_shutdown_read(tcp_conn_t* connection);
 void tcp_set_nodelay(tcp_conn_t* connection, bool enabled);
+#ifdef NEXUS_NATIVE64
+void tcp_set_cork(tcp_conn_t* connection, bool more);   /* abi3b: a send's MSG_MORE (inet.c) */
+#endif
 /* Active open with explicit receive/send ring sizes (clamped to TCP_BUF_MIN..TCP_BUF_MAX). */
 tcp_conn_t* tcp_connect_buffers(uint32_t remote_ip, uint16_t remote_port, uint16_t local_port,
                                 uint32_t receive_bytes, uint32_t send_bytes);

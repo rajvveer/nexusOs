@@ -203,6 +203,12 @@ static void object_remove(unsigned kind, struct ipc_object* o) {
     o->removed = true; unlink_object(kind, o); task_wake_channel(o); object_put(kind, o);
 }
 static uint64_t segment_attaches(const struct shm_segment* g) { return g->memory ? g->memory->maps : 0; }
+/* abi3b (kernel.c remap_file_pages): is `memory` a segment removed while attached (SHM_DEST)? */
+bool sysvipc_memory_removed(const struct memory_file* memory) {
+    for (struct ipc_object* o = objects[SHM]; o; o = o->next)
+        if (((struct shm_segment*)o)->memory == memory) return (o->mode & SHM_DEST) != 0;
+    return false;
+}
 /* Removed segments whose last mapping went. */
 static void shm_reap(void) {
     for (struct ipc_object *o = objects[SHM], *next; o; o = next) {

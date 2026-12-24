@@ -222,6 +222,8 @@ static int by_id(const uint8_t* attr) {
     for (struct bpf_prog* p = programs; p; p = p->next) if (p->id == id) return prog_fd(p);
     return -2;
 }
+int ebpf_map_call(uint64_t command, const uint8_t* attr);   /* ebpf.c (abi3b): maps */
+int ebpf_prog_load(const uint8_t* attr);                     /* ebpf.c (abi3b): socket filter programs */
 int64_t bpf_call(struct registers* r) {
     uint64_t command = r->rdi, address = r->rsi, size = r->rdx;
     uint8_t attr[128]; memset(attr, 0, sizeof(attr));
@@ -233,8 +235,10 @@ int64_t bpf_call(struct registers* r) {
         size = sizeof(attr);
     }
     if (!accessible(address, size, false) || copy_from_user(attr, (const void*)address, size)) return -14;
+    if (!privileged()) return -1;   /* abi3b: kernel.unprivileged_bpf_disabled = 2 (Debian): every command needs CAP_BPF or CAP_SYS_ADMIN */
     switch (command) {
-    case 5: return load(attr);                         /* BPF_PROG_LOAD */
+    case 0: case 1: case 2: case 3: case 4: case 21: return ebpf_map_call(command, attr);   /* abi3b: BPF_MAP_* (ebpf.c) */
+    case 5: { uint32_t type; memcpy(&type, attr, 4); return type == 1 ? ebpf_prog_load(attr) : load(attr); }   /* BPF_PROG_LOAD (abi3b: socket filters in ebpf.c) */
     case 8: return attach(attr, false);                /* BPF_PROG_ATTACH */
     case 9: return attach(attr, true);                 /* BPF_PROG_DETACH */
     case 13: return by_id(attr);                       /* BPF_PROG_GET_FD_BY_ID */

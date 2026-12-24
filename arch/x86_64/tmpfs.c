@@ -28,6 +28,7 @@ struct tdirent;
 struct tnode {
     struct tnode* hash_next;
     uint32_t ino, mode, uid, gid, nlink, rdev, generation;
+    uint32_t iflags;                      /* abi3b: FS_IOC_SETFLAGS bits (IMMUTABLE APPEND NODUMP NOATIME), as Linux shmem keeps */
     int64_t atime, mtime, ctime, btime;
     struct tnode* parent;                 /* directories */
     struct tdirent *entries, *last;       /* directories: children in creation order */
@@ -79,7 +80,7 @@ static void fill(struct tsb* sb, struct tnode* n, const char* name, fat32_file_t
     f->first = n->ino; f->dir_lba = n == sb->root ? MOUNT_ROOT_LBA : n->ino + 1;
     f->is_dir = (n->mode & S_IFMT) == S_IFDIR; f->size = f->is_dir ? 0 : data_size(n);
     f->mode = n->mode; f->nlink = n->nlink; f->rdev = n->rdev; f->uid = n->uid; f->gid = n->gid;
-    f->ino = n->ino; f->generation = n->generation;
+    f->ino = n->ino; f->generation = n->generation; f->iflags = n->iflags;
     f->blocks = n->data ? (n->data->pages * 8) : 0;
     f->atime = n->atime; f->mtime = n->mtime; f->ctime = n->ctime; f->btime = n->btime;
     if (name) { strncpy(f->name, name, FAT32_LFN_MAX); f->name[FAT32_LFN_MAX] = 0; }
@@ -265,8 +266,9 @@ static int64_t t_write(struct mount* m, fat32_file_t* f, uint64_t offset, uint64
     uint64_t done = 0;
     while (done < length) {
         uint64_t at = offset + done, part = PAGE - (at & (PAGE - 1)); if (part > length - done) part = length - done;
-        if (at + part > d->size && !memory_quota_grow(d, at + part)) return done ? (int64_t)done : -28;
+        if (!memory_quota_page(d, at / PAGE)) return done ? (int64_t)done : -28;   /* abi3b: the pages held count, not the size */
         uint64_t frame = memory_file_page(d, at / PAGE, true); if (!frame) return done ? (int64_t)done : -12;
+        memory_quota_charged(d);
         memcpy((uint8_t*)phys_to_virt(frame) + (at & (PAGE - 1)), (const uint8_t*)buffer + done, part);
         if (at + part > d->size) d->size = at + part;
         done += part;
@@ -404,6 +406,7 @@ static int t_setattr(struct mount* m, fat32_file_t* f, const struct mount_attr* 
     if (a->valid & EXT4_ATTR_GID) n->gid = a->gid;
     if (a->valid & EXT4_ATTR_ATIME) n->atime = a->atime;
     if (a->valid & EXT4_ATTR_MTIME) n->mtime = a->mtime;
+    if (a->valid & EXT4_ATTR_FLAGS) n->iflags = a->iflags & 0xF0U;   /* abi3b */
     n->ctime = a->valid & EXT4_ATTR_CTIME ? a->ctime : (int64_t)now_ns();
     fill(sb, n, f->name, f); return 0;
 }
@@ -415,8 +418,11 @@ static int t_fallocate(struct mount* m, fat32_file_t* f, unsigned mode, uint64_t
     if (mode & ~1u) return -95;
     if (length > ~0ULL - offset) return -27;
     uint64_t end = offset + length;
-    if (!(mode & 1) && end > d->size && !memory_quota_grow(d, end)) return -28;
-    for (uint64_t page = offset / PAGE; page * PAGE < end; page++) if (!memory_file_page(d, page, true)) return -28;
+    for (uint64_t page = offset / PAGE; page * PAGE < end; page++) {   /* abi3b: each new page needs a page of the size= quota */
+        if (!memory_quota_page(d, page)) { memory_quota_charged(d); return -28; }
+        if (!memory_file_page(d, page, true)) { memory_quota_charged(d); return -28; }
+    }
+    memory_quota_charged(d);
     if (!(mode & 1) && end > d->size) d->size = end;
     n->ctime = (int64_t)now_ns(); fill(sb, n, f->name, f); return 0;
 }

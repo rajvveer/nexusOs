@@ -381,7 +381,7 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
 struct elf64_header { uint8_t ident[16]; uint16_t type, machine; uint32_t version; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
 struct elf64_phdr { uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align; };
 static unsigned write_core(struct registers* r, unsigned number, const char* comm) {
-    char path[FAT32_PATH_MAX], pid_text[24]; number64(task_pid(), pid_text);
+    KPATH(path); char pid_text[24]; number64(task_pid(), pid_text);
     strcpy(path, "core."); strcat(path, pid_text);
     if (native_path_canonical((uint64_t)-100, path, false, NULL) != 0 && path[0] != '/') return 0;
     if (!native_parent_writable(path)) { vga_print("[64] CRASHLOG core: working directory not writable\n"); return 0; }

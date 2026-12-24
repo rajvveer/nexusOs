@@ -610,11 +610,11 @@ static int swap_off(struct swap_target* t) {
 }
 int64_t swap_call(struct registers* r) {
     if (!credentials_capable(credentials_current(), NULL, CAP_SYS_ADMIN)) return -1;
-    struct swap_target* t = (void*)page_alloc(); if (!t) return -12;
+    struct swap_target* t = (void*)arena_alloc(sizeof(struct swap_target)); if (!t) return -12;
     memset(t, 0, sizeof(*t));
     int error = kernel_user_path(r->rdi, t->path);
     if (!error) error = r->rax == 167 ? swap_on(t, r->rsi) : swap_off(t);
-    page_free((uint64_t)t);
+    arena_free((uint64_t)t, sizeof(struct swap_target));
     return error;
 }
 void swap_init(void) {}
@@ -663,7 +663,7 @@ int swap_boot(void) {
     if (boot_option("noswap") || fw_cfg_off()) { vga_print("[64] SWAP boot activation disabled\n"); return 0; }
     fat32_file_t fstab; if (!disk_lookup("/etc/fstab", &fstab) || fstab.is_dir || !fstab.size) return 0;
     uint64_t size = fstab.size < 16384 ? fstab.size : 16384;
-    char* text = (void*)arena_alloc(size + 1); struct swap_target* t = (void*)page_alloc();
+    char* text = (void*)arena_alloc(size + 1); struct swap_target* t = (void*)arena_alloc(sizeof(struct swap_target));
     int activated = 0;
     if (text && t && disk_read_file(&fstab, 0, size, text) == (int32_t)size) {
         text[size] = 0;
@@ -711,7 +711,7 @@ int swap_boot(void) {
         }
     }
     if (text) arena_free((uint64_t)text, size + 1);
-    if (t) page_free((uint64_t)t);
+    if (t) arena_free((uint64_t)t, sizeof(struct swap_target));
     return activated;
 }
 

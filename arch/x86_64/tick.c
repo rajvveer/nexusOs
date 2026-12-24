@@ -312,6 +312,12 @@ uint64_t tick_idle_enter(uint64_t predicted_ns) {
     if (!enabled || device == DEV_NONE || predicted_ns < TICK_PREDICT_MIN_NS || due < now + TICK_STOP_MIN_NS) return until_tick;
     __atomic_store_n(&bsp_nohz, 1, __ATOMIC_SEQ_CST);
     if (!others_idle()) { __atomic_store_n(&bsp_nohz, 0, __ATOMIC_SEQ_CST); return until_tick; }
+    /* abi3b: work another CPU queued after this CPU's last scheduler pass (bsp_poll_due is older): a loopback packet or a
+     * received frame. Its kick (network.c native_network_kick) saw cpus[0].idle still false, so no IPI came - the
+     * idle store, this full fence (the bsp_nohz store) and the kick's fence after queueing make one side see the other.
+     * Without it the boot CPU slept up to TICK_MAX_SLEEP_NS on a SYN in the loopback ring: LTP send02's 30 s
+     * connect() stall (kabi3 round 3, abi3b: both CPUs idle, the SYN never delivered, no retransmission). */
+    if (ip_loopback_pending() || native_nic_rx_pending()) { __atomic_store_n(&bsp_nohz, 0, __ATOMIC_SEQ_CST); return until_tick; }
     uint64_t delta = due - now; if (delta > TICK_MAX_SLEEP_NS) delta = TICK_MAX_SLEEP_NS;
     unsigned why = delta == TICK_MAX_SLEEP_NS ? 9 : due == task_next_deadline() ? 0 : bsp_poll_source;
     tick_wake_sources[why]++;

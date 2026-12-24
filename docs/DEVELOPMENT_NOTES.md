@@ -51,9 +51,9 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   **performance**: big-kernel-lock holds of 30-300 ms (exit_group/clone of large processes, fdatasync, big reads) make
   the cursor p99 miss its 20 ms target while Chrome starts or under load (perf3 section; follow-up: a BKL split guided
   by `perf.prof`); perf3's quiet re-take of the Chrome cold start on the final tree is pending;
-  **kernel/ABI**: io_uring DEFER_TASKRUN deferral and futex-wait ordering, SO_ZEROCOPY/SO_TIMESTAMPING, TCP MSG_MORE
-  corking (kabi3's attempt hit an intermittent send02 connect() stall and was taken out), path names over 512 bytes
-  (FAT32_PATH_MAX), the remaining liburing and LTP failures (after kabi3's round 3: 1188 pass / 41 fail / 50 broken, 334
+  **kernel/ABI**: SO_ZEROCOPY/SO_TIMESTAMPING (wave 3b abi3b added DEFER_TASKRUN deferral, io_uring futex ordering,
+  MSG_MORE corking and 4096-byte path names; the intermittent send02 loopback stall remains, see the abi3b item
+  below), the remaining liburing and LTP failures (after kabi3's round 3: 1188 pass / 41 fail / 50 broken, 334
   not applicable, 42 not built of 1655 = 92.9 % of pass+fail+broken) and the ENOSYS calls listed in the kabi3 section;
   network namespaces are a slot only: no per-namespace stack, veth or bridge (podman uses host networking, `flatpak
   run`'s bubblewrap cannot set up its namespace's lo, docker networking);
@@ -65,12 +65,13 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   netns-dependent LTP BROKs (bind06, clone09, sendmsg03, sendto03, setsockopt05/06/07/09), and the
   `test_x64_wireguard_1/_2` flake (on the cont3 merge both cases failed twice in a row at high host load - wg0 received
   6 packets but ping got no reply, 4 TX errors; they passed 6 of 6 runs on the kabi3-round-3 merge at 12-43 % host load
-  and on the stab3 merge at ~50 %): load-sensitive, the timing dependency is not found yet; abi3b - the 31 LTP tests
-  that became applicable with cont3's features (CONF before) and fail: bpf_map01, bpf_prog01-07 (eBPF beyond
-  cgroup-device programs), creat09, fallocate04/05, fgetxattr02, fsconfig03, fsmount01, fspick01, getdents02,
-  ioctl_ficlone02, mkdir03, mount03/07, mount_setattr01, open14, openat02, preadv203(_64), setxattr03,
-  statmount04/05/09, unlink09, utimes01; the mount-API tests that failed before cont3 too (mount_setattr02, statmount03,
-  move_mount03, pivot_root01); the BKL split (perf3); the root disk helper (above); desk3's dmabuf capture, EIS and
+  and on the stab3 merge at ~50 %): load-sensitive, the timing dependency is not found yet; abi3b (wave 3b: done, see "Linux ABI wave 3b") left of
+  those only preadv203(_64) (LTP's 32 MB tmpfs is too small for the test's 124 MB: ENOSPC on Linux too); still open
+  from the ABI list: an intermittent loopback TCP stall (LTP send02 waits 30 s in connect() or for 16 sent bytes: an
+  ACK/SYN ping-pong among orphan TCBs at ~420 packets/s, the new SYN never retransmitted - not root-caused),
+  madvise08 (no core dumps), fallocate06 (a 1 GiB loop device: test_x64_ltp.py --size 1500), fork14/munmap04 (the
+  linear VMA list; vm.max_map_count not enforced), IPV6_ADDRFORM/IPV6_RTHDR (connect02, setsockopt11), io_uring
+  zero-copy notifications/timestamps, recv bundles and multishot, multicqes_drain; the BKL split (perf3); the root disk helper (above); desk3's dmabuf capture, EIS and
   touch;
   **tests**: some wave-3 tests default to the agents' workspaces (the merge runs passed every path explicitly): kabi3's
   conformance-suite build scripts (`C:\nexustest\wave3\ws_kabi3_tools`: build_ltp/build_liburing/build_rseq/
@@ -2254,6 +2255,100 @@ tests/containers.lock; ext4 xattrs with Linux:
   log needs the disk opted in and a 512-byte-sector root device for the panic-time write; kmemleak is conservative
   (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
   function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
+
+## Linux ABI wave 3b: 4096-byte paths, eBPF, mount API, renameat2, inode flags, MSG_MORE, io_uring ordering, LTP (wave 3b, abi3b, 2026-11-15)
+
+Worktree `C:\nexustest\wave3b\ws_abi3b\NexusOS` (from the wave-3 merge m9); notes `C:\nexustest\wave3b\ws_abi3b_notes.md`;
+data `D:\nexustest\wave3b\ws_abi3b_*`. Every fix has a check in `/bin/kabi3` area `abi3b` (`arch/x86_64/abi3b_user.inc`,
+included by kabi3_user.c; `test_x64_kabi3.py` expects its eight PASS lines: PATH_MAX, bpf, memory, io, uring, sched,
+mounts, fs).
+
+- **Paths up to 4096 bytes** (FAT32_PATH_MAX 4096 on 64-bit, kernel/fat32.h; AF_UNIX keeps 108). 4 KiB buffers never
+  sit on the stack: `KPATH(name)` (arch/x86_64/kpath.c) takes a page from a 256-page pool and frees it at scope end,
+  `KPATH_VIEW` only when the namespace has virtual mounts; mapping names and the task's executable are reference-counted
+  `kstr`s; `struct open_file` is 2 pages; mount targets, mountinfo and /proc/PID/maps lines are heap buffers. Callers of
+  `kernel_user_path` with small buffers copy bounded now (fsopen/fsconfig overflowed into a kguard fault).
+- **eBPF** (arch/x86_64/ebpf.c; bpf.c dispatches): array and hash maps (create, lookup, update, delete, get_next_key),
+  BPF_PROG_TYPE_SOCKET_FILTER with a verifier (register types, constants and unsigned ranges, stack initialisation, NULL
+  checks by id, helpers map_lookup/update/delete, ktime, prandom, smp_processor_id..., LD_ABS/LD_IND, atomics) and an
+  interpreter with run-time bounds; SO_ATTACH_BPF/SO_DETACH_BPF filter AF_UNIX datagram and seqpacket receives (ipc.c).
+  `kernel.unprivileged_bpf_disabled` = 2 (Debian's default: bpf() needs CAP_BPF or CAP_SYS_ADMIN).
+- **Mounts** (mount.c, mountapi.c, kabi3.c, proc.c): per-mount statfs flags; nodiratime/nosymfollow in /proc/mounts;
+  MS_NOSYMFOLLOW in path walks and openat2; propagation state (peer groups, master ids; statmount `propagate_from`);
+  statx mnt_id per mount; fsconfig superblock keys of any type and the 4 KiB legacy page; fscontext fds not pollable;
+  open_tree O_PATH fds; MS_NODEV on block nodes; opening a 7:N node creates loopN; atime on read/readdir with
+  relatime/strictatime/noatime; statmount/listmount EPERM outside the chroot; pivot_root's EBUSY order; O_PATH|O_NOFOLLOW
+  opens a /proc magic link itself; nsfs ioctls (NS_GET_NSTYPE, OWNER_UID, MNTNS_ID, GET_PARENT, GET_USERNS);
+  `move_mount(MOVE_MOUNT_BENEATH)` of a cloned tree (`mount_api_bind_beneath`); /proc/mounts, /proc/PID/mounts and
+  mountinfo poll EPOLLPRI|EPOLLERR after a change of the namespace's table until read again (`touch_namespace`,
+  `proc_handle_ready`; epoll_ctl takes them through `fd_epollable`); LOOP_CTL_REMOVE returns 0.
+- **Files**: renameat2 RENAME_EXCHANGE and RENAME_WHITEOUT on the ext4 root (`ext4_rename2`, one journal transaction;
+  vfs.c `disk_rename2_path`) and tmpfs, used by overlayfs for atomic whiteouts; **inode flags** FS_IOC_GETFLAGS/SETFLAGS
+  (IMMUTABLE, APPEND, NODUMP, NOATIME) on the ext4 root (i_flags, `EXT4_ATTR_FLAGS`) and tmpfs (`mnt_inode_flags`),
+  enforced for unlink/rmdir/rename, open for writing or O_TRUNC, truncate, chmod/chown/utimes and set/removexattr, and
+  shown as statx attributes; tmpfs `size=` counts the pages a file holds (holes and punched pages are free); tmpfs
+  SEEK_DATA/SEEK_HOLE (mount.c `mnt_seek_data`, which vfs.h maps kernel.c's disk_seek_data to); creat in a setgid
+  directory strips S_ISGID for non-members; FICLONE/FICLONERANGE/FIDEDUPERANGE EOPNOTSUPP; /dev/zero maps anonymous
+  memory; mkdir of a /dev node EEXIST; name_to_handle_at(AT_FDCWD, "", AT_EMPTY_PATH); open_by_handle_at with another
+  filesystem's descriptor ESTALE.
+- **Memory** (kernel.c): MAP_GROWSDOWN (private anonymous; a fault below grows it down to the page, never into the
+  256-page stack guard gap above the accessible area below, within RLIMIT_STACK/RLIMIT_AS; mmap placement keeps the
+  gap free), `ioctl(PROCMAP_QUERY)` on /proc/PID/maps (`space_map_query`), /proc/PID/pagemap (`space_pagemap_entry`),
+  remap_file_pages (emulated as Linux 4.0+: the shared file mapping's range re-pointed).
+- **Processes** (process.c, kabi3x.c): PR_SET_TSC with PR_TSC_SIGSEGV (CR4.TSD per task at switch-in); user and
+  system time for times(), getrusage and wait4 from tick samples (system calls run with interrupts off, so a tick that
+  waited for one counts as system time at the instruction it returns to: `kret_rip`); RLIMIT_CPU (SIGXCPU each CPU
+  second past the soft limit, SIGKILL at the hard one); SCHED_DEADLINE admission control (CAP_SYS_NICE, an affinity
+  over every online CPU, the runtime/period shares within 95 % per CPU; the task then runs at the real-time weight - no
+  EDF class); waitid CLD_DUMPED; process_vm_readv/writev EINVAL for a negative iov_len; ioprio_get of IOPRIO_CLASS_NONE.
+- **I/O**: TCP MSG_MORE corking (kernel/tcp.c `tcp_set_cork`: partial segments wait for the send without MSG_MORE, a
+  FIN, TCP_NODELAY or 200 ms; inet.c sets it per send); pipe2(O_DIRECT) packet pipes; splice EINVAL for anon-inode
+  files and directories before any wait; vmsplice returns what fits; aio RWF_NOWAIT on pipes and sockets; SIOCINQ and
+  SIOCOUTQ of a TCP socket deliver the loopback queue first (network.c `native_loopback_settle`, run outside the task
+  context like the boot CPU's polls); SO_PEERNAME; a connect that shutdown() reset reports ECONNRESET even after
+  SO_ERROR; recv on an unconnected AF_UNIX stream socket EINVAL (Linux; /bin/unix64 expects it now); AF_UNIX SO_RCVTIMEO/SO_SNDTIMEO are
+  applied (EAGAIN at the deadline; they were only stored); a lost wake-up of the boot CPU fixed: a loopback packet
+  queued after its last scheduler pass, while its kick saw it not yet idle, left it asleep up to 60 s (tick.c
+  re-checks the loopback ring and NIC after its `bsp_nohz` fence, network.c's kick fences before reading idle).
+- **io_uring** (iouring.c): IORING_SETUP_DEFER_TASKRUN defers every completion that happens outside the issuer's
+  io_uring_enter (SQ_TASKRUN flag, eventfd and poll wake-ups) to its next wait; FUTEX_WAIT/WAITV are queued at
+  submission (process.c `task_futex_async_arm`, fired by FUTEX_WAKE, completed by the ring's pump); WAITID is armed
+  (WNOHANG at issue and from each pump, no io-wq worker); cancels and link timeouts report 1 for waitid/futex targets;
+  recvmsg reads its msghdr at submission and takes provided buffers; MSG_WAITALL gathers on stream sockets only, recvmsg
+  too; wake-ups of the caller's requests on its other rings run before io_uring_enter returns (`task_work_rings`).
+
+**Use / tests**: `python -I tests\test_x64_kabi3.py WORK [--only smp2,ext4] [--area abi3b]`;
+`python -I tests\test_x64_ltp.py WORK LTP_DIR [--groups ...] [--verbose]` (`--verbose`: the whole output of every
+non-passing test as `[64] LTPLOG` lines, and `LTPSTATE` task states and /proc/net/tcp for a timed-out test).
+
+**Evidence**: LTP subsets against m9 (`test_x64_ltp.py --groups a3c|a3d`, runtest files in `D:\nexustest\wave3b\ws_abi3b_ltp`):
+`a3c` (159 tests, mount API/bpf/files) 0 PASS->FAIL, 40 x->PASS; `a3d` (267 tests, the rest of my areas and their
+neighbours, the final kernel but the last tmpfs-flag fix) 0 PASS->FAIL, 44 x->PASS, 97.5 % of the subset. Fixed:
+accept03, bpf_map01, bpf_prog01-04, creat09, epoll_ctl06, epoll_wait10, fallocate04/05, fgetxattr02, fsconfig03,
+fsmount01, fspick01, getdents02, io_submit04, ioctl03, ioctl10, ioctl_ficlone02, ioprio_set02, listmount03, mkdir03,
+mmap12, mmap18, mount03/07/08, mount_setattr01/02, move_mount03, mprotect01, name_to_handle_at01, open14,
+open_by_handle_at02, openat02/03, pipe2_01, pivot_root01, prctl10, process_vm_readv01/writev01, remap_file_pages01,
+renameat201/202, sched_getattr01, sched_setattr01, setrlimit06, splice07, statmount03/04/05/08/09, times03, utimes01,
+vmsplice01, waitid10; CONF->PASS ioctl_ns01-04/06, statx04, statx08, remap_file_pages02; bpf_prog05-07 BROK->CONF
+(unprivileged bpf off, as Debian). Full five groups: FULL_LTP_PLACEHOLDER. /bin/kabi3 campaign (smp2, ext4) PASS with the eight abi3b lines;
+the debug kernel (lockdep, page/slab sanitizer, kmemleak) over the kabi3 ext4 campaign and the `a3d` subset:
+no KDEBUG/KMEMLEAK/WATCHDOG report (lockdep: 18 classes, 30 edges, 0 cycles, 0 sleep-in-atomic, 0 irq-inconsistent, 0 I/O-owner), the subset 0 PASS->FAIL. Regression groups: SUITE_PLACEHOLDER.
+
+**Not covered / risks**: LTP send02 still breaks intermittently (often, under host load: 25 of 30 runs on one boot): a loopback connect() or a
+16-byte send waits 30 s - the new SYN or segment is never retransmitted while ~420 packets/s ping-pong among TCBs that
+/proc/net/tcp does not show (orphans), with the listener's backlog of 1 apparently taken; the boot CPU lost wake-up
+above was one cause, not this one. Diagnostics stay in: /proc/net/tcp `tr`/`retrnsmt`, LTPSTATE netdev and timer
+lines, the `[64] NETPOLL stalled` watchdog and the `[64] TCP stalled-send kick` report (kernel/tcp.c). Not done: core
+dumps (madvise08), IPV6_ADDRFORM/IPV6_RTHDR (connect02, setsockopt11), vm.max_map_count and a non-linear VMA lookup
+(fork14, munmap04 time out), FS_IOC_* on block devices, F_NOTIFY, io_uring zero-copy notifications and timestamps,
+recv bundles/multishot, multicqes_drain; preadv203 needs more than LTP's 32 MB tmpfs (Linux fails it too), fallocate06
+a 1 GiB loop device (`test_x64_ltp.py --size 1500`), sigaction02 an LTP built with GLIBC_SIGACTION_BUG (glibc itself
+faults on the bad pointer). SCHED_DEADLINE is admission only (no EDF, no runtime throttling; a deadline task's fork
+child starts SCHED_NORMAL where Linux refuses the fork). Inode flags: tmpfs and the ext4 root only (FAT: ENOTTY), no
+append-only directory semantics, link() not checked. System time is tick-sampled. Behaviour changes others may notice:
+recv on an unconnected AF_UNIX stream socket is EINVAL (was ENOTCONN), LOOP_CTL_REMOVE returns 0 (was the index),
+setting FS_IOC_SETFLAGS on ext4/tmpfs now enforces immutable/append-only, splice with an anon-inode file is EINVAL
+before any wait, unprivileged bpf() is EPERM.
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

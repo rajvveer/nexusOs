@@ -52,7 +52,7 @@ bool device_rdev_path(uint32_t rdev, char* out, unsigned capacity) {
     strcpy(out, text); return true;
 }
 int device_lookup(const char* path) {
-    char view[FAT32_PATH_MAX]; path = mount_virtual_path(path, view);   /* a container's /dev view (mount.c) */
+    KPATH_VIEW(view); path = mount_virtual_path(path, view);   /* a container's /dev view (mount.c); abi3b: no buffer without views */
     if (!strcmp(path, "/dev/ptmx")) return DEVICE_PTMX;
     if (!strcmp(path, "/dev/tty")) return DEVICE_TTY;
     if (!strncmp(path, "/dev/pts/", 9)) return pty_lookup(path + 9);

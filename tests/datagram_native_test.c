@@ -110,6 +110,8 @@ void tcp_shutdown_read(tcp_conn_t* connection) { (void)connection;assert(0); }
 void tcp_close(tcp_conn_t* connection) { (void)connection;assert(0); }
 void tcp_release(tcp_conn_t* connection) { (void)connection;assert(0); }
 void tcp_collect(void) { assert(0); }
+int ip_loopback_pending(void) { return 0; }   /* abi3b: inet_queue_settle (SIOCINQ/SIOCOUTQ) */
+void native_loopback_settle(void) { assert(0); }
 void tcp_retain(tcp_conn_t* c) { (void)c;assert(0); }
 void tcp_set_nodelay(tcp_conn_t* c,bool enabled) { (void)c;(void)enabled;assert(0); }
 uint32_t tcp_buffer_size(uint64_t requested,uint32_t fallback) { (void)requested;(void)fallback;assert(0);return 0; }

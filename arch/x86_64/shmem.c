@@ -50,19 +50,33 @@ static void slot_release(uint64_t* slot) {
     *slot = 0;
 }
 static void fsum_forget(const struct memory_file* file, uint64_t from);
-/* tmpfs size= (tmpfs.c): written pages are charged to the filesystem's quota; sparse growth by truncate is not */
-bool memory_quota_grow(struct memory_file* file, uint64_t new_size) {
+/* tmpfs size= (tmpfs.c): the pages a file holds (resident or swapped) are charged to its filesystem, as Linux shmem counts
+ * blocks - a hole costs nothing, a punched page is given back (abi3b: was the file size in pages, so a sparse file or a
+ * punched hole counted as used: LTP openat02 wrote at 4.1 GiB, fallocate05). quota_pages = the charge of this file. */
+static void quota_sync(struct memory_file* file) {
+    if (!file->quota) return;
+    uint64_t now = file->pages;
+    if (now >= file->quota_pages) file->quota->used += now - file->quota_pages;
+    else file->quota->used -= file->quota_pages - now < file->quota->used ? file->quota_pages - now : file->quota->used;
+    file->quota_pages = now;
+}
+static uint64_t* cache_slot(struct memory_file* file, uint64_t index);
+/* room for the page at `index`: it exists, or the filesystem has a page to spare */
+bool memory_quota_page(struct memory_file* file, uint64_t index) {
     if (!file->quota) return true;
-    uint64_t want = (new_size + PAGE - 1) / PAGE;
-    if (want <= file->quota_pages) return true;
-    uint64_t more = want - file->quota_pages;
-    if (file->quota->limit && file->quota->used + more > file->quota->limit) return false;
-    file->quota->used += more; file->quota_pages = want; return true;
+    quota_sync(file);
+    if (!file->quota->limit) return true;
+    spin_acquire(&cache_lock); uint64_t* slot = cache_slot(file, index); bool present = slot && *slot; spin_release(&cache_lock);
+    return present || file->quota->used + 1 <= file->quota->limit;
+}
+void memory_quota_charged(struct memory_file* file) { quota_sync(file); }   /* after pages were added or freed */
+bool memory_quota_grow(struct memory_file* file, uint64_t new_size) {   /* growth itself is free now (holes) */
+    (void)new_size; quota_sync(file); return true;
 }
 static void quota_shrink(struct memory_file* file, uint64_t size) {
-    uint64_t keep = (size + PAGE - 1) / PAGE;
-    if (!file->quota || keep >= file->quota_pages) return;
-    file->quota->used -= file->quota_pages - keep; file->quota_pages = keep;
+    if (!file->quota) return;
+    if (!size) { file->quota->used -= file->quota_pages < file->quota->used ? file->quota_pages : file->quota->used; file->quota_pages = 0; return; }
+    quota_sync(file);
 }
 void memory_quota_detach(struct memory_file* file) { quota_shrink(file, 0); file->quota = NULL; }   /* tmpfs: the inode goes */
 static void cache_free(struct memory_file* file) {
@@ -487,7 +501,7 @@ int64_t memory_file_io(struct memory_file* file, uint64_t address, uint64_t coun
         /* Dirty throttling (Linux balance_dirty_pages): past 10% of RAM in dirty cache the writer writes back first. */
         if (write && file->disk_backed && dirty_total > memory_total_pages() / 10) memory_file_writeback(false, 0, 1 << 20);
         if (memory_pressure()) reclaim_wake();
-        if (write && file->quota && !memory_quota_grow(file, at + part)) return done ? (int64_t)done : -28;   /* tmpfs size= */
+        if (write && file->quota && !memory_quota_page(file, at / PAGE)) return done ? (int64_t)done : -28;   /* tmpfs size= (abi3b: per page held) */
         uint64_t frame = memory_file_page(file, at / PAGE, write || file->disk_backed);
         /* No page for want of memory: reclaim (or the OOM killer) and retry, like the fault path -- no ENOMEM on a valid
          * buffer while something can still be freed; a read error ends the copy at once. */
@@ -496,6 +510,7 @@ int64_t memory_file_io(struct memory_file* file, uint64_t address, uint64_t coun
             frame = memory_file_page(file, at / PAGE, true);
         }
         if ((write || file->disk_backed) && !frame) return done ? (int64_t)done : file->disk_backed ? -5 : -12;
+        if (write && file->quota) quota_sync(file);   /* abi3b: a new page is charged */
         if (frame) page_retain(frame);   /* the copy may fault on the user buffer: reclaim must not take the page */
         if (write) {   /* SMAP copies: a user buffer unmapped meanwhile (the disk wait dropped the BKL) ends the copy short */
             uint64_t left = uaccess_copy((uint8_t*)phys_to_virt(frame) + (at & (PAGE - 1)), (void*)(address + done), part); part -= left;
@@ -543,9 +558,27 @@ int memory_file_truncate(struct memory_file* file, uint64_t size) {
         if (frame) memset((uint8_t*)phys_to_virt(frame) + (file->size & (PAGE - 1)), 0, PAGE - (file->size & (PAGE - 1)));
     }
     if (file->disk_backed && !file->disk.detached) { file->metadata_dirty = true; mark_dirty_file(file); }
-    file->size = size; file->changed = native_realtime_ns(); return 0;
+    file->size = size; file->changed = native_realtime_ns(); quota_sync(file); return 0;   /* abi3b: freed pages leave the quota */
 }
 /* fallocate(PUNCH_HOLE) / madvise(MADV_REMOVE): free whole pages in the range, zero partial ones. */
+/* abi3b: lseek SEEK_DATA/SEEK_HOLE on a file whose data is its cache (tmpfs, memfd): a page that holds a frame or a swap
+ * entry is data, a page never written or punched is a hole (Linux shmem_file_llseek, page granular). */
+int memory_file_seek_data(struct memory_file* file, uint64_t offset, bool hole, uint64_t* result) {
+    uint64_t size = file->size;
+    if (offset >= size) return -6;   /* ENXIO */
+    uint64_t pages = (size + PAGE - 1) / PAGE, index = offset / PAGE, found = pages;
+    spin_acquire(&cache_lock);
+    for (; index < pages; index++) {
+        bool present = false;
+        for (struct memory_block* b = file->blocks; b; b = b->next)
+            if (index >= b->first && index < b->first + 510) { present = b->frames[index - b->first] != 0; break; }
+        if (present != hole) { found = index; break; }
+    }
+    spin_release(&cache_lock);
+    if (found >= pages) { if (!hole) return -6; *result = size; return 0; }   /* no more data: ENXIO; the end is a hole */
+    uint64_t at = found * PAGE; *result = at < offset ? offset : at > size ? size : at;
+    return 0;
+}
 int memory_file_punch(struct memory_file* file, uint64_t offset, uint64_t length) {
     if (file->disk_backed) return -95;
     if (file->seals & 24) return -1;
@@ -582,7 +615,7 @@ int memory_file_punch(struct memory_file* file, uint64_t offset, uint64_t length
     }
     spin_release(&cache_lock);
     memory_file_invalidate_range(file, first, last);
-    file->changed = native_realtime_ns(); return 0;
+    file->changed = native_realtime_ns(); quota_sync(file); return 0;   /* abi3b: punched pages leave the quota */
 }
 int memory_file_seal(struct memory_file* file, uint64_t seals) {
     if (seals & ~63ULL) return -22;

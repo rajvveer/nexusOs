@@ -614,6 +614,12 @@ static void tcp_output(tcp_conn_t* c) {
         c->state != TCP_CLOSING && c->state != TCP_LAST_ACK) return;
 #ifdef NEXUS_NATIVE64
     if (c->tx_blocked) return;   /* waiting for its turn in tcp_resume: no overtaking the other blocked TCBs */
+    /* abi3b (kabi3's design): cork_ns 1 = the send that ended a MSG_MORE run - what was held goes out now, without waiting
+     * under Nagle for the ACK of an earlier small segment (Linux tcp_push with the cork cleared) */
+    bool push_once = c->cork_ns == 1;
+    if (push_once) c->cork_ns = 0;
+#else
+    bool push_once = false;
 #endif
 
     for (;;) {
@@ -629,7 +635,10 @@ static void tcp_output(tcp_conn_t* c) {
         tcp_size_t n = unsent;
         if (n > usable)    n = (tcp_size_t)usable;
         if (n > c->snd_mss) n = c->snd_mss;
-        if (c->nagle && c->tx_unacked && n < c->snd_mss && !c->fin_queued) break;
+        if (c->nagle && !push_once && c->tx_unacked && n < c->snd_mss && !c->fin_queued) break;   /* abi3b: push_once */
+#ifdef NEXUS_NATIVE64
+        if (c->cork_ns > 1 && n < c->snd_mss && !c->fin_queued) break;   /* abi3b: MSG_MORE - full segments only (Linux TCP_NAGLE_CORK) */
+#endif
         uint8_t flags = TCP_FLAG_ACK;
         if (n == unsent) flags |= TCP_FLAG_PSH;
 #ifdef NEXUS_NATIVE64
@@ -778,6 +787,26 @@ static void tcp_reap(void) {
     }
 }
 
+#ifdef NEXUS_NATIVE64
+/* abi3b: a decimal number on the console (no uint_to_str: tests/tcp_native_test.c builds this file on its own) */
+static void tcp_print_u32(uint32_t value) {
+    char text[11]; int n = 10; text[10] = 0;
+    do { text[--n] = (char)('0' + value % 10); value /= 10; } while (value && n);
+    vga_print(text + n);
+}
+/* abi3b: the reaper's lifetimes count 18.2 Hz ticks, so one walk per tick is enough. It ran for every received
+ * segment and every 1 ms timer pass - a walk over every TCB each time, and the TIME_WAIT orphans of a connection
+ * loop pile up by the thousand (30 s each): LTP send02 run back to back (1000 connections a run) went 3x slower on
+ * the boot CPU and timed out from the second run on. */
+static void tcp_reap_due(void) {
+    static uint32_t last; uint32_t now = NOW();
+    if (now == last) return;
+    last = now; tcp_reap();
+}
+#else
+#define tcp_reap_due tcp_reap
+#endif
+
 /* --------------------------------------------------------------------------
  * tcp_timer: retransmission / persist / window-update timers (every tick)
  * -------------------------------------------------------------------------- */
@@ -787,9 +816,26 @@ void tcp_timer(void) {
     uint64_t now_ns = native_clock_ns();
     tcp_resume();   /* a NIC transmit ring drains without a receive batch */
 #endif
-    tcp_reap();
+    tcp_reap_due();
     for (tcp_conn_t* c = next_connection(NULL); c; c = next_connection(c)) {
         if (!c->active || c->state == TCP_LISTEN) continue;
+#ifdef NEXUS_NATIVE64
+        if (c->cork_ns > 1 && now_ns >= c->cork_ns) { c->cork_ns = 1; tcp_output(c); }   /* abi3b: a MSG_MORE cork lasts 200 ms at most */
+        /* abi3b: unsent bytes and nothing that will send them - no cork, no ring wait, nothing in flight whose ACK or
+         * timer would, room in the window: a lost tcp_output. Pushed, and reported (the first few) to find the cause
+         * of the intermittent LTP send02 stall (16 bytes left in tx_queue, the receiver polling). */
+        if (c->state == TCP_ESTABLISHED && c->tx_len > c->tx_unacked && !c->tx_blocked && c->cork_ns <= 1 &&
+            !c->rtx_timer && !c->probe_timer && !c->tx_unacked && c->snd_wnd > 0) {
+            static unsigned reported;
+            if (reported < 8) {
+                reported++;
+                vga_print("[64] TCP stalled-send kick: unsent="); tcp_print_u32(c->tx_len - c->tx_unacked);
+                vga_print(" cork="); tcp_print_u32((uint32_t)c->cork_ns);
+                vga_print(" nagle="); vga_print(c->nagle ? "1" : "0"); vga_print(" wnd="); tcp_print_u32(c->snd_wnd); vga_print("\n");
+            }
+            tcp_output(c);
+        }
+#endif
 
         /* Retransmission timeout */
         if (c->rtx_timer && (now - c->rtx_timer) >= c->rto) {
@@ -1036,7 +1082,7 @@ void tcp_handle_packet_to(uint32_t src_ip, uint32_t dst_ip, const void* data, ui
     uint16_t payload_len = len - data_off;
     tcp_stats.segs_rcvd++;
 
-    tcp_reap();
+    tcp_reap_due();
 
     /* Find matching TCB */
     tcp_conn_t* conn = find_connection(src_ip, src_port, dst_ip, dst_port);
@@ -1741,9 +1787,23 @@ void tcp_shutdown_read(tcp_conn_t* conn) {
 }
 void tcp_set_nodelay(tcp_conn_t* conn, bool enabled) {
     uintptr_t ef = irq_save(); conn->nagle = !enabled;
+#ifdef NEXUS_NATIVE64
+    if (enabled) conn->cork_ns = 0;   /* abi3b: TCP_NODELAY pushes what MSG_MORE held (Linux tcp_push_pending_frames) */
+#endif
     if (enabled) tcp_output(conn);
     irq_restore(ef);
 }
+#ifdef NEXUS_NATIVE64
+/* abi3b (kabi3 round-3 design): send(MSG_MORE) (inet.c, before tcp_tx_commit) - partial segments wait for a send without
+ * it, which clears the cork so its commit pushes header and body together (LTP send02), for a FIN, TCP_NODELAY, or
+ * 200 ms (Linux's cork timer). */
+void tcp_set_cork(tcp_conn_t* conn, bool more) {
+    uintptr_t ef = irq_save();
+    if (more) { if (conn->cork_ns <= 1) conn->cork_ns = native_clock_ns() + 200000000ULL; }
+    else if (conn->cork_ns) conn->cork_ns = 1;   /* uncorked: the commit that follows pushes (tcp_output push_once) */
+    irq_restore(ef);
+}
+#endif
 void tcp_set_keepalive(tcp_conn_t* conn, bool enabled, uint32_t idle, uint32_t interval, uint32_t count) {
     uintptr_t ef = irq_save();
     conn->keepalive = enabled;
@@ -1785,7 +1845,7 @@ bool tcp_timers_idle(void) {
     if (tcp_tx_waiting) return false;
     for (tcp_conn_t* c = next_connection(NULL); c; c = next_connection(c)) {
         if (!c->active || c->state == TCP_LISTEN) continue;
-        if (c->rtx_timer || c->probe_timer || c->delack_ns || c->tx_blocked || c->ack_now || c->ack_flush) return false;
+        if (c->rtx_timer || c->probe_timer || c->delack_ns || c->tx_blocked || c->ack_now || c->ack_flush || c->cork_ns > 1) return false;   /* abi3b: cork_ns */
         if ((c->state == TCP_ESTABLISHED || c->state == TCP_FIN_WAIT_1 || c->state == TCP_FIN_WAIT_2) && tcp_window_update_due(c)) return false;
     }
     return true;

@@ -10,8 +10,8 @@
 #include "../../kernel/string.h"
 
 struct fifo_node { uint64_t identity; struct pipe_end* any; unsigned opens; struct fifo_node* next; };
-struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; char path[1024]; };
-_Static_assert(sizeof(struct fifo_file) <= 4096, "fifo description record");
+struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; char path[FAT32_PATH_MAX]; };   /* abi3b: PATH_MAX (2 pages) */
+_Static_assert(sizeof(struct fifo_file) <= 2 * 4096, "fifo description record");
 static struct fifo_node* nodes;
 static const struct object_operations fifo_operations;
 
@@ -24,7 +24,7 @@ static void file_release(void* object) {
     struct fifo_file* f = object;
     if (f->reader) pipe_close(f->reader);
     if (f->writer) pipe_close(f->writer);
-    node_put(f->node); page_free((uint64_t)f);
+    node_put(f->node); arena_free((uint64_t)f, sizeof(struct fifo_file));
 }
 static int64_t file_io(void* object, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
     struct fifo_file* f = object; struct pipe_end* end = write ? f->writer : f->reader;
@@ -65,10 +65,10 @@ int fifo_open(uint64_t identity, uint64_t flags, const char* path) {
     while (node && node->identity != identity) node = node->next;
     if (!node && access == 1 && nonblock) return -6;   /* O_WRONLY|O_NONBLOCK and nobody reads: ENXIO */
     if (node && access == 1 && nonblock && !pipe_end_open(node->any, false)) return -6;
-    struct fifo_file* f = (void*)page_alloc(); if (!f) return -12;
+    struct fifo_file* f = (void*)arena_alloc(sizeof(struct fifo_file)); if (!f) return -12;
     if (!node) {
-        node = (void*)page_alloc(); if (!node) { page_free((uint64_t)f); return -12; }
-        node->any = pipe_create_named(); if (!node->any) { page_free((uint64_t)node); page_free((uint64_t)f); return -12; }
+        node = (void*)page_alloc(); if (!node) { arena_free((uint64_t)f, sizeof(struct fifo_file)); return -12; }
+        node->any = pipe_create_named(); if (!node->any) { page_free((uint64_t)node); arena_free((uint64_t)f, sizeof(struct fifo_file)); return -12; }
         node->identity = identity; node->opens = 0; node->next = nodes; nodes = node;
     }
     node->opens++; f->node = node; f->reader = f->writer = NULL;

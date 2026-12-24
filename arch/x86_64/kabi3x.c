@@ -65,7 +65,7 @@ static int64_t ustat_call(uint32_t dev, uint64_t address) {
     unsigned major = (dev >> 8) & 0xFFF, minor = (dev & 0xFF) | ((dev >> 12) & 0xFFF00);
     char* text = kalloc(65536); if (!text) return -12;
     unsigned used = mount_proc_text(text, 65535, true); text[used] = 0;
-    char point[FAT32_PATH_MAX]; bool found = false;
+    KPATH(point); bool found = false;
     for (char* line = text; *line && !found;) {
         char* end = line; while (*end && *end != '\n') end++;
         char* p = line; for (int field = 0; field < 2 && p < end; field++) { while (p < end && *p != ' ') p++; while (p < end && *p == ' ') p++; }
@@ -73,7 +73,7 @@ static int64_t ustat_call(uint32_t dev, uint64_t address) {
         if (p < end && *p == ':') { p++; while (p < end && *p >= '0' && *p <= '9') mi = mi * 10 + (unsigned)(*p++ - '0'); }
         if (ma == major && mi == minor) {
             while (p < end && *p == ' ') p++; while (p < end && *p != ' ') p++; while (p < end && *p == ' ') p++;   /* skip root */
-            unsigned n = 0; while (p < end && *p != ' ' && n + 1 < sizeof(point)) point[n++] = *p++;
+            unsigned n = 0; while (p < end && *p != ' ' && n + 1 < FAT32_PATH_MAX) point[n++] = *p++;
             point[n] = 0; found = n > 0;
         }
         line = *end ? end + 1 : end;
@@ -269,6 +269,10 @@ static int64_t process_vm_call(int32_t pid, uint64_t local, uint64_t local_count
     if (flags) return -22;
     if (local_count > 1024 || remote_count > 1024) return -22;
     if ((local_count && !accessible(local, local_count * 16, false)) || (remote_count && !accessible(remote, remote_count * 16, false))) return -14;
+    for (uint64_t i = 0; i < local_count + remote_count; i++) {   /* abi3b: Linux import_iovec - a negative length is EINVAL before anything moves */
+        uint64_t length; if (copy_from_user(&length, (const void*)((i < local_count ? local + i * 16 : remote + (i - local_count) * 16) + 8), 8)) return -14;
+        if ((int64_t)length < 0) return -22;
+    }
     uint32_t tid = pid > 0 ? task_internal_pid((uint32_t)pid) : 0;
     struct task_info info; if (!tid || !task_info(tid, false, &info)) return -3;
     if (!task_attach_allowed(tid)) return -1;
@@ -351,6 +355,11 @@ static int64_t sched_getattr_call(int32_t pid, uint64_t address, uint32_t size, 
     a.size = size < sizeof(a) ? size : sizeof(a); a.policy = (uint32_t)policy & ~0x40000000U; a.flags = policy & 0x40000000 ? 1 : 0;
     int64_t prio = sys(140, 0, (uint64_t)(int64_t)pid, 0, 0, 0, 0);   /* getpriority: 20 - nice */
     a.nice = prio >= 0 ? (int32_t)(20 - prio) : 0; a.util_max = 1024;
+    if (a.policy == 6) {   /* abi3b: the deadline parameters (LTP sched_getattr01) */
+        int64_t task_sched_deadline(int32_t pid, bool set, uint64_t v[3], bool reset_on_fork);
+        uint64_t v[3]; if (!task_sched_deadline(pid, false, v, false)) { a.runtime = v[0]; a.deadline = v[1]; a.period = v[2]; }
+        a.nice = 0;
+    }
     if (clear_user(address, size)) return -14;
     if (copy_to_user((void*)address, &a, a.size)) return -14;
     int64_t e = sys(143, (uint64_t)(int64_t)pid, address + 20, 0, 0, 0, 0);   /* sched_getparam into sched_priority */
@@ -373,7 +382,12 @@ static int64_t sched_setattr_call(int32_t pid, uint64_t address, uint32_t flags)
         if (!a.deadline || a.runtime < 1024 || ((a.deadline | a.period) >> 63) || period < a.deadline || a.deadline < a.runtime ||
             period < 100000ULL || period > 4194304000ULL) return -22;
     }
-    if (a.policy == 6 || (a.flags & 2)) return -16;  /* SCHED_DEADLINE: no bandwidth to admit */
+    if (a.policy == 6) {   /* abi3b: SCHED_DEADLINE - admission control and the parameters (process.c task_sched_deadline; LTP sched_setattr01) */
+        int64_t task_sched_deadline(int32_t pid, bool set, uint64_t v[3], bool reset_on_fork);
+        uint64_t v[3] = {a.runtime, a.deadline, a.period ? a.period : a.deadline};
+        return task_sched_deadline(pid, true, v, (a.flags & 1) != 0);
+    }
+    if (a.flags & 2) return -16;   /* SCHED_FLAG_RECLAIM without SCHED_DEADLINE */
     if (a.policy > 5 || a.policy == 4) return -22;
     if (a.nice < -20 || a.nice > 19) { if (a.policy == 0 || a.policy == 3) return -22; }
     if (!(a.flags & 8)) {   /* !SCHED_FLAG_KEEP_POLICY */
@@ -475,11 +489,11 @@ static int64_t lsm_get(uint32_t attr, uint64_t context, uint64_t size_address, u
 }
 /* ---- open_by_handle_at: handles name_to_handle_at gave out (fsext.c: {inode, device}) back to their path ---- */
 #define HANDLES 32
-static struct { uint64_t inode, dev; char path[FAT32_PATH_MAX]; } handles[HANDLES]; static unsigned handle_next;
+static struct { uint64_t inode, dev; char path[FAT32_PATH_MAX]; } handles[HANDLES]; static unsigned handle_next;   /* (static: the boot self-tests' page baselines) */
 void kabi3_handle_note(uint64_t inode, uint64_t dev, const char* path) {
     for (unsigned i = 0; i < HANDLES; i++) if (handles[i].inode == inode && handles[i].dev == dev && !strcmp(handles[i].path, path)) return;
-    unsigned i = handle_next++ % HANDLES;
     if (strlen(path) >= FAT32_PATH_MAX) return;
+    unsigned i = handle_next++ % HANDLES;
     handles[i].inode = inode; handles[i].dev = dev; strcpy(handles[i].path, path);
 }
 static int64_t open_by_handle_call(int32_t mount_fd, uint64_t address, uint32_t flags) {
@@ -490,9 +504,13 @@ static int64_t open_by_handle_call(int32_t mount_fd, uint64_t address, uint32_t 
     uint8_t payload[128]; if (copy_from_user(payload, (const void*)(address + 8), header[0])) return -14;
     if (header[0] != 12) return -116;   /* ESTALE: not one of ours */
     uint64_t inode; uint32_t dev; memcpy(&inode, payload, 8); memcpy(&dev, payload + 8, 4);
+    if (mount_fd != -100) {   /* abi3b: decoded on mount_fd's filesystem - a handle of another one is stale (Linux exportfs; LTP open_by_handle_at02) */
+        struct linux_stat on; struct open_file* m = fd_lookup((uint64_t)(int64_t)mount_fd);
+        if (fd_description_stat(m, &on) || (uint32_t)on.dev != dev) return -116;
+    }
     for (unsigned i = 0; i < HANDLES; i++) {
         if (handles[i].inode != inode || handles[i].dev != dev || !handles[i].path[0]) continue;
-        struct linux_stat st; char path[FAT32_PATH_MAX]; strcpy(path, handles[i].path);
+        struct linux_stat st; KPATH(path); strcpy(path, handles[i].path);
         if (native_path_stat(path, NULL, false, &st) || st.ino != inode || st.dev != dev) continue;   /* gone or replaced */
         return kernel_open_path(path, flags | 0x20000, 0);   /* the object itself, never a symlink's target */
     }
@@ -564,8 +582,8 @@ int64_t kabi3_prctl(struct registers* r) {
     switch (option) {
     case 13: return 0;                                                     /* PR_GET_TIMING: PR_TIMING_STATISTICAL */
     case 14: return a2 ? -22 : 0;                                          /* PR_SET_TIMING: only statistical */
-    case 25: { uint32_t mode = 1; return copy_to_user((void*)a2, &mode, 4) ? -14 : 0; }   /* PR_GET_TSC: PR_TSC_ENABLE */
-    case 26: return a2 == 1 ? 0 : -22;                                     /* PR_SET_TSC: no CR4.TSD trapping */
+    case 25: { int task_tsc_mode(int set); uint32_t mode = (uint32_t)task_tsc_mode(-1); return copy_to_user((void*)a2, &mode, 4) ? -14 : 0; }   /* PR_GET_TSC */
+    case 26: { int task_tsc_mode(int set); if (a2 != 1 && a2 != 2) return -22; task_tsc_mode((int)a2); return 0; }   /* abi3b: PR_SET_TSC - PR_TSC_SIGSEGV sets CR4.TSD while the task runs (process.c) */
     case 29: {                                                             /* PR_SET_TIMERSLACK (per thread; 0: back to the thread's default) */
         int slot = slack_slot(task_tid(), a2 != 0);
         if (slot < 0) return a2 ? -12 : 0;

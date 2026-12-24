@@ -183,7 +183,8 @@ static int control(struct event_poll* poll, int operation, int fd, uint64_t addr
     /* Linux EPOLL_MAX_NESTS: at most 4 epoll sets below the outermost one, and no cycles (ELOOP). */
     if (operation == 1 && fd_epoll(target) &&
         (reaches(fd_epoll(target), poll, 8) || depth_above(poll, 6) + 1 + depth_below(fd_epoll(target), 6) > 4)) return -40;
-    if (!fd_pollable(target)) return -1;
+    bool fd_epollable(struct open_file* f);   /* kernel.c (abi3b: + /proc mounts files) */
+    if (!fd_epollable(target)) return -1;
     if (operation < 1 || operation > 3) return -22;
     struct event event = {0};
     if (operation != 2) {

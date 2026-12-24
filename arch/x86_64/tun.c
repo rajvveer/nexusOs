@@ -192,7 +192,7 @@ static int tun_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t
     case TUNSETQUEUE: return 0;
     case TUNGETFEATURES:
         if (!accessible(argument, 4, true)) return -14;
-        return uput32(argument, IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_ONE_QUEUE | IFF_MULTI_QUEUE | IFF_PERSIST);
+        return uput32(argument, IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_ONE_QUEUE | IFF_MULTI_QUEUE);   /* abi3b: Linux TUN_FEATURES (IFF_PERSIST is a TUNSETPERSIST state, not a feature; LTP ioctl03) */
     case TUNGETSNDBUF: if (!t || !accessible(argument, 4, true)) return t ? -14 : -22; return uput32(argument, (uint32_t)t->sndbuf);
     case TUNSETSNDBUF: if (!t || !accessible(argument, 4, false)) return t ? -14 : -22; t->sndbuf = uget32(argument); return 0;
     case 0x541B: if (!accessible(argument, 4, true)) return -14; return uput32(argument, (uint32_t)(t && t->head ? (int)(t->head->length + (t->no_pi ? 0 : 4)) : 0));

@@ -50,7 +50,7 @@
 
 struct mount;
 struct mount_statfs { uint64_t type, block_size, blocks, free, available, files, free_files, name_max; uint32_t fsid[2]; };
-struct mount_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; uint64_t size; };   /* EXT4_ATTR_* + SIZE */
+struct mount_attr { unsigned valid; uint32_t mode, uid, gid; int64_t atime, mtime, ctime; uint64_t size; uint32_t iflags; };   /* EXT4_ATTR_* + SIZE (abi3b: + FLAGS) */
 #define MOUNT_ATTR_SIZE 64u
 struct mount_ops {
     const char* name;
@@ -113,6 +113,7 @@ struct mount {
     uint8_t propagation;               /* 0 private, 1 shared, 2 slave, 3 unbindable (shown in mountinfo; nothing propagates) */
     unsigned sb_users;                 /* superblocks: entries using it (its own included while attached) */
     unsigned group;                    /* peer group shown as shared:N */
+    unsigned master;                   /* abi3b: a slave's master peer group (master:N; with propagation 1: shared and slave) */
     uint64_t lock_flags;               /* MS_RDONLY/NOSUID/NODEV/NOEXEC that a locked mount may not drop */
     struct pid_namespace* pid_view;    /* cont3: proc mounted in a non-initial pid namespace shows that one (retained; proc.c) */
 };

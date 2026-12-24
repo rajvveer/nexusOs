@@ -74,7 +74,13 @@ struct unix_socket {
     struct unix_socket* closing_next;
     unsigned queued; bool dgram_connected; struct unix_address dgram_peer;   /* unconnected SOCK_DGRAM */
     uint32_t option_buffer[2], option_lowat, option_flags; uint64_t option_timeout[2][2];   /* kabi3: generic SOL_SOCKET options (kept) */
+    void* bpf_filter;   /* abi3b: SO_ATTACH_BPF socket filter (ebpf.c), run on each message this socket receives */
 };
+void* ebpf_socket_prog(uint32_t fd, int* error);   /* ebpf.c (abi3b) */
+void ebpf_socket_prog_put(void* prog);
+uint64_t ebpf_socket_filter(void* prog, uint64_t length, int (*read)(void* cookie, uint64_t offset, void* out, unsigned size), void* cookie);
+struct packet;
+static int packet_read_bytes(void* cookie, uint64_t offset, void* out, unsigned size);
 struct socket_pair { struct unix_socket ends[2]; unsigned changing, closing_count; };
 /* ---- kabi3: connected SOCK_DGRAM / SOCK_SEQPACKET pairs are bounded as Linux bounds them by the sender's sk_sndbuf:
  * each queued message charges its bytes plus an skb's overhead (truesize), so a full receiver makes the sender wait or
@@ -163,6 +169,7 @@ void ipc_close(struct unix_socket* socket) {
         task_wake_channel(peer); event_source_changed(peer, 0);
     }
     socket->closed = socket->read_closed = socket->write_closed = true;
+    if (socket->bpf_filter) { ebpf_socket_prog_put(socket->bpf_filter); socket->bpf_filter = NULL; }   /* abi3b */
     task_wake_channel(socket); event_source_changed(socket, 0);
     socket->pair->closing_count++; socket->closing_next = closing; closing = socket;
     if (draining) return;
@@ -219,6 +226,15 @@ static int controls_load(const struct message64* message, struct open_file** rig
     }
     return 0;
 }
+/* abi3b: SO_RCVTIMEO / SO_SNDTIMEO are applied (Linux sock_rcvtimeo/sock_sndtimeo): a blocking wait ends with EAGAIN at
+ * the deadline (0: none). They were stored only. */
+static uint64_t option_deadline(const struct unix_socket* s, bool send) {
+    const uint64_t* t = s->option_timeout[send ? 1 : 0];
+    if (!t[0] && !t[1]) return 0;
+    uint64_t ns = t[0] > 0x7FFFFFFFULL ? ~0ULL / 2 : t[0] * 1000000000ULL + t[1] * 1000ULL;
+    return native_clock_ns() + ns;
+}
+static int timed_wait(void* channel, uint64_t deadline) { int e = task_wait_until(channel, deadline); return e == -110 ? -11 : e; }
 static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count,
                             uint64_t total, struct open_file** rights, unsigned rights_count, uint64_t flags) {
     if (flags & 0x1ULL) return -95; /* Linux unix sockets reject only MSG_OOB; other send flags are ignored */
@@ -230,9 +246,10 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
     }
     for (uint64_t i = 0; i < count; i++) if (vectors[i].size && !accessible(vectors[i].address, vectors[i].size, false)) return -14;
     if (!total && socket->type == 1) return 0;
+    uint64_t deadline = option_deadline(socket, true);
     while (pair_full(socket, peer, total)) {   /* kabi3: a datagram/seqpacket pair's queue is full */
         if (flags & DONTWAIT) return -11;
-        int error = task_wait_channel(peer); if (error) return error;
+        int error = timed_wait(peer, deadline); if (error) return error;   /* abi3b: SO_SNDTIMEO */
         if (socket->write_closed || peer->read_closed || peer->closed) {
             if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
             return -32;
@@ -262,8 +279,23 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
             tail->used += bytes; done += bytes;
         }
     }
+    if (peer->bpf_filter && socket->type != 1) {   /* abi3b: sk_filter on the receiving socket (not for streams, as Linux) */
+        uint64_t keep = ebpf_socket_filter(peer->bpf_filter, packet->size, packet_read_bytes, packet);
+        if (!keep) { packet_free(packet); return total; }
+        packet->size = keep;
+    }
     if (peer->tail) peer->tail->next = packet; else peer->head = packet;
     peer->tail = packet; task_wake_channel(peer); event_source_changed(peer, 1); return total;
+}
+static int packet_read_bytes(void* cookie, uint64_t offset, void* out, unsigned size) {   /* abi3b: LD_ABS/LD_IND of a socket filter */
+    const struct packet* p = cookie; struct chunk* chunk = p->data; uint8_t* o = out;
+    if (offset + size > p->size) return -1;
+    while (chunk && offset >= chunk->used) { offset -= chunk->used; chunk = chunk->next; }
+    while (size && chunk) {
+        uint64_t part = chunk->used - offset; if (part > size) part = size;
+        memcpy(o, chunk->data + offset, part); o += part; size -= (unsigned)part; offset = 0; chunk = chunk->next;
+    }
+    return size ? -1 : 0;
 }
 static void packet_copy(const struct packet* p, uint64_t offset, void* output, uint64_t size) {
     struct chunk* chunk = p->data;
@@ -312,10 +344,11 @@ static int controls_write(struct unix_socket* socket, const struct packet* packe
 }
 static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count,
                                uint64_t capacity, struct message64* message, uint64_t flags) {
+    uint64_t deadline = 0;   /* abi3b: SO_RCVTIMEO (set at the first wait) */
     if (flags & ~(DONTWAIT | PEEK | (uint64_t)TRUNC | 0x100ULL | 0x40000000ULL)) return -95;
     if (socket->type == 1 && (flags & 0x100)) return -95;
     message->flags = 0; message->name_size = 0;
-    if (socket->state != CONNECTED) return -107;
+    if (socket->state != CONNECTED) return socket->type == 1 ? -22 : -107;   /* abi3b: SOCK_STREAM EINVAL (Linux unix_stream_read_generic; LTP splice07), SEQPACKET ENOTCONN */
     for (;;) {
         struct unix_socket* peer = socket->peer;
         if (!socket->head && socket->error) {
@@ -325,7 +358,8 @@ static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64*
         if (!capacity && socket->type == 1) { message->control_size = 0; return 0; }
         if (socket->head) break;
         if (flags & DONTWAIT) return -11;
-        int error = task_wait_channel(socket); if (error) return error;
+        if (!deadline) deadline = option_deadline(socket, false);
+        int error = timed_wait(socket, deadline); if (error) return error;   /* abi3b: SO_RCVTIMEO */
     }
     struct packet* packet = socket->head;
     uint64_t remaining = packet->size - packet->consumed;
@@ -372,6 +406,7 @@ static struct unix_socket* dgram_target(const struct unix_address* address, int*
 }
 static int64_t dgram_send(struct unix_socket* socket, const struct unix_address* to, const struct iovec64* vectors, uint64_t count,
                           uint64_t total, struct open_file** rights, unsigned rights_count, uint64_t flags) {
+    uint64_t deadline = 0;   /* abi3b: SO_SNDTIMEO */
     if (flags & 0x1ULL) return -95;
     if (socket->write_closed) { if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false); return -32; }
     if (!to) { if (!socket->dgram_connected) return -107; to = &socket->dgram_peer; }
@@ -383,7 +418,8 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
         target = dgram_target(&target_address, &error); if (!target) return error;
         if (target->queued < UNIX_DGRAM_QLEN) break;
         if (flags & DONTWAIT) return -11;
-        if ((error = task_wait_channel(target))) return error;
+        if (!deadline) deadline = option_deadline(socket, true);
+        if ((error = timed_wait(target, deadline))) return error;   /* abi3b: SO_SNDTIMEO */
     }
     struct packet* packet = (void*)page_alloc(); if (!packet) return -12;
     int accounting = reserve_rights(rights_count, &packet->owner);
@@ -406,6 +442,11 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
             copy_from_user(tail->data + tail->used, (void*)(vectors[i].address + done), bytes); tail->used += bytes; done += bytes;
         }
     }
+    if (target->bpf_filter) {   /* abi3b: sk_filter on the receiving socket (Linux unix_dgram_sendmsg) */
+        uint64_t keep = ebpf_socket_filter(target->bpf_filter, packet->size, packet_read_bytes, packet);
+        if (!keep) { packet_free(packet); return (int64_t)total; }
+        packet->size = keep;
+    }
     if (target->tail) target->tail->next = packet; else target->head = packet;
     target->tail = packet; target->queued++; task_wake_channel(target); event_source_changed(target, 1);
     return (int64_t)total;
@@ -413,6 +454,7 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
 /* one datagram from the socket's own queue; *from gets the sender's address */
 static int64_t dgram_receive(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count, uint64_t capacity,
                              struct message64* message, uint64_t flags, struct unix_address* from) {
+    uint64_t deadline = 0;   /* abi3b: SO_RCVTIMEO */
     if (flags & ~(DONTWAIT | PEEK | (uint64_t)TRUNC | 0x100ULL | 0x40000000ULL)) return -95;
     message->flags = 0; message->name_size = 0; from->length = 0;
     for (;;) {
@@ -420,7 +462,8 @@ static int64_t dgram_receive(struct unix_socket* socket, const struct iovec64* v
         if (socket->head) break;
         if (socket->read_closed) { message->control_size = 0; return 0; }
         if (flags & DONTWAIT) return -11;
-        int error = task_wait_channel(socket); if (error) return error;
+        if (!deadline) deadline = option_deadline(socket, false);
+        int error = timed_wait(socket, deadline); if (error) return error;   /* abi3b: SO_RCVTIMEO */
     }
     struct packet* packet = socket->head;
     from->length = packet->source_length; memcpy(from->name, packet->source, packet->source_length);
@@ -653,6 +696,14 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
               socket->option_buffer[r->rdx == 8 || r->rdx == 33] = (uint32_t)(doubled < minimum ? minimum : doubled); }
             return 0;
         case 18: socket->option_lowat = v ? v : 1; return 0;                     /* SO_RCVLOWAT */
+        case 50: {   /* abi3b: SO_ATTACH_BPF (an eBPF socket filter program fd, ebpf.c) */
+            int error; void* prog = ebpf_socket_prog(v, &error); if (!prog) return error;
+            if (socket->bpf_filter) ebpf_socket_prog_put(socket->bpf_filter);
+            socket->bpf_filter = prog; return 0;
+        }
+        case 27:     /* SO_DETACH_FILTER / SO_DETACH_BPF */
+            if (!socket->bpf_filter) return -2;
+            ebpf_socket_prog_put(socket->bpf_filter); socket->bpf_filter = NULL; return 0;
         case 2: case 9: case 12: case 34: case 6: case 5: case 15: case 47:   /* REUSEADDR KEEPALIVE PRIORITY PASSSEC BROADCAST DONTROUTE REUSEPORT BUSY_POLL */
             { unsigned bit = r->rdx == 2 ? 1 : r->rdx == 9 ? 2 : r->rdx == 34 ? 4 : r->rdx == 6 ? 8 : r->rdx == 5 ? 16 : r->rdx == 15 ? 32 : 0;
               if (r->rdx == 12 && v > 6 && !credentials_capable(credentials_current(), NULL, 12)) return -1;
