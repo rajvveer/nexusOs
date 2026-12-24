@@ -1356,6 +1356,8 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     /* Another program: signals that were chosen for the one before it do not reach it (Linux begin_new_exec) */
     current->process->exec_id = ++exec_id_last; current->process->exit_signal = 17;
     if (credentials_exec_raised(previous_credentials, credentials)) current->pdeath = 0;
+    memset(current->comm, 0, sizeof(current->comm));   /* named after the program again */
+    keyring_process_exec(current->process->pid);
     current->filesystem = filesystem; filesystem_activate(filesystem); filesystem_release(previous_filesystem);
     current->clear_tid = current->fs = current->gs = 0; current->process->executed = true;
     uint32_t former_tid = ptrace_visible_tid(current);   /* PTRACE_EVENT_EXEC's message */
@@ -1366,6 +1368,7 @@ int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct addres
     current->executable_inode = inode; current->executable_deleted = deleted;
     space_activate(space); fd_table_activate(descriptors); signals_activate(signals);
     credentials_activate(credentials); credentials_destroy(previous_credentials);
+    if (credentials_exec_secure(false) && current->process->other_limits[3].soft > NATIVE_STACK_SIZE) current->process->other_limits[3].soft = NATIVE_STACK_SIZE;   /* RLIMIT_STACK, as Linux */
     fd_close_exec(); fd_table_release(previous_descriptors); signals_destroy(previous_signals); space_release(previous_space);
     proc_release_dead_images();   /* /proc/PID/mem etc. bound to the old image stop pinning it */
     segments_exec(&current->seg); reset_user_fpu(); /* null selectors, FS/GS bases 0, TLS slots cleared */
@@ -1601,10 +1604,14 @@ static int futex_requeue(struct registers* r, unsigned operation, bool private) 
     int32_t wake = (int32_t)r->rdx, requeue = (int32_t)r->r10;
     if (wake < 0 || requeue < 0) return -22;
     struct futex_key from, to;
-    int error = memory_futex_key(r->rdi, private, &from); if (error) return error;
-    error = memory_futex_key(r->r8, private, &to); if (error) return error;
-    sched_lock();
-    if (operation == 4 && uget32(r->rdi) != (uint32_t)r->r9) { sched_unlock(); return -11; }
+    for (;;) {
+        int error = memory_futex_key(r->r8, private, &to); if (error) return error;
+        error = memory_futex_key(r->rdi, private, &from); if (error) return error;
+        uint32_t value;
+        sched_lock(); if (operation != 4) break;
+        if (!user_read32(r->rdi, &value)) { if (value == (uint32_t)r->r9) break; sched_unlock(); return -11; }
+        sched_unlock();   /* its page is gone again: bring it in, which must not happen under the scheduler lock */
+    }
     int woke = 0, moved = 0;
     for (struct task *t = futex_buckets[futex_hash(&from)], *next; t && (woke < wake || moved < requeue); t = next) {
         next = t->fx_next;
@@ -1707,8 +1714,12 @@ static int64_t futex_wait_until(struct registers* r, struct futex_key key, uint3
     if (task_exiting() || signals_interrupt_pending()) { if (r->r10) task_restart_note(deadline); return -4; }
     /* The word check and the queueing are one step under sched_lock: lockless wakers cannot slip in.
      * (memory_futex_key made the page present, and the big lock keeps it mapped.) */
-    sched_lock();
-    if (uget32(r->rdi) != (uint32_t)r->rdx) { sched_unlock(); return -11; }
+    sched_lock(); uint32_t word;
+    if (user_read32(r->rdi, &word)) {   /* gone after all (the timeout was read, a wait ended): fetched again, never under that lock */
+        sched_unlock(); int gone = memory_futex_key(r->rdi, (r->rsi & 128) != 0, &key); if (gone) return gone;
+        continue;
+    }
+    if (word != (uint32_t)r->rdx) { sched_unlock(); return -11; }
     if (r->r10 && deadline <= now) { sched_unlock(); return -110; }   /* Linux: EAGAIN before ETIMEDOUT */
     current->futex = key; current->futex_mask = mask; current->futex_waiting = true; futex_link(current);
     current->deadline = deadline; current->timed_out = false; timed_link(current);
@@ -1753,9 +1764,11 @@ int64_t task_futex_waitv(struct registers* r) {
     while (!result) {
         if (task_exiting() || signals_interrupt_pending()) { result = -4; break; }
         int32_t woken = -1;
+        uint32_t i, word;
         sched_lock();
-        for (uint32_t i = 0; i < count; i++) if (uget32(nodes[i].address) != nodes[i].value) { result = -11; break; }
+        for (i = 0; i < count && !user_read32(nodes[i].address, &word); i++) if (word != nodes[i].value) { result = -11; break; }
         if (result) { sched_unlock(); break; }
+        if (i < count) { sched_unlock(); result = memory_futex_key(nodes[i].address, !nodes[i].key.kind, &nodes[i].key); continue; }   /* not present: as in task_futex */
         if (deadline && native_clock_ns() >= deadline) { sched_unlock(); result = -110; break; }
         for (uint32_t i = 0; i < count; i++) { nodes[i].woken = &woken; nodes[i].next = futex_vwaits; futex_vwaits = &nodes[i]; }
         current->deadline = deadline; current->timed_out = false; timed_link(current);

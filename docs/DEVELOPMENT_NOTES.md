@@ -457,9 +457,10 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
 - **Landlock ABI v4** (`landlock.c`): landlock_create_ruleset (version query, size/E2BIG/ENOMSG rules),
   landlock_add_rule (PATH_BENEATH, NET_PORT; EBADFD/EINVAL as Linux), landlock_restrict_self (no_new_privs or
   CAP_SYS_ADMIN, 16 layers, E2BIG). Domains are per thread, inherited by every thread/process created afterwards, kept
-  over exec; ptrace and the PTRACE_MODE_READ /proc files reach only the same or a nested domain. native_dispatch asks
-  landlock_check (only while some thread has a domain) before open/openat/openat2/creat (READ_FILE, WRITE_FILE,
-  READ_DIR, TRUNCATE for O_TRUNC, MAKE_REG to create), execve(at) (EXECUTE), mkdir, mknod, symlink, unlink, rmdir,
+  over exec; ptrace and the PTRACE_MODE_READ /proc files reach only the same or a nested domain. Every operation asks
+  `landlock_open/_make/_remove/_refer/_truncate/_execute/_net` itself, with the canonical path it has resolved and goes on
+  to use (a new path operation must do that too): open/openat/openat2/creat (READ_FILE, WRITE_FILE,
+  READ_DIR, TRUNCATE for O_TRUNC, MAKE_REG to create), execve(at) (EXECUTE, also on the #! and ELF interpreters), mkdir, mknod, symlink, unlink, rmdir,
   link, rename (REFER: reparenting needs it on both sides and must not gain rights, EXDEV after EACCES), truncate,
   ftruncate (the layers that existed when the file was opened), bind of a path AF_UNIX socket (MAKE_SOCK) and TCP
   bind/connect by port. Works under seccomp filters; Chrome's sandbox (which probes Landlock) still passes.
@@ -534,15 +535,14 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   still be swapped); SHM_HUGETLB is ENOMEM; the IPC sysctls are written by the initial root only (Linux: the
   namespace's root too).
 - Landlock: rules hold the path their fd had (Linux: the inode), so renaming a rule directory or another bind mount of
-  it does not carry the rule; the ELF interpreter and #! interpreters are not checked for EXECUTE; the check and the
-  operation are two steps (a concurrent rename of a parent in between is not excluded); open_by_handle_at is refused
-  while a layer handles filesystem rights; no ABI v5+ (IOCTL_DEV, scopes, audit).
+  it does not carry the rule; open_by_handle_at is refused while a layer handles filesystem rights; no ABI v5+
+  (IOCTL_DEV, scopes, audit).
 - New mount API: a detached mount is only a description until move_mount attaches it (the filesystem is created there,
   so device/option errors appear at move_mount, not at CMD_CREATE);
   MOVE_MOUNT_SET_GROUP/BENEATH and MOUNT_ATTR_IDMAP are EINVAL; filesystem types are mount.c's.
 - RLIMIT_SIGPENDING counters are per kernel uid (not per user namespace); /proc/PID/status has no SigQ line.
-- PR_SET_PDEATHSIG fires when the parent process is gone (Linux: the parent thread) and is not cleared by a set-user-ID
-  exec or a credential change.
+- PR_SET_PDEATHSIG fires when the parent process is gone (Linux: the parent thread). As in Linux it is cleared by an exec
+  that changes the rights and by a change of the effective or file system IDs, and is sent with the parent's rights.
 - [wave-2 merge: open(O_PATH) of /proc and /sys entries works now (hw2). Allowing it had made util-linux lsblk lose
   FSTYPE/LABEL (its libudev path found the device but no udev database); block devices' sysfs uevent files now carry
   the udev blkid properties (merge section), and test_x64_fstools basic passes with O_PATH on.]
@@ -1712,10 +1712,12 @@ run on a copy of the integ desk disk (no Debian `swapon` on it).
   gets `<dir>/user/<name>-<pid>-<time>.txt` (0600 on ext4, owned by its user, or by root when the program is not
   dumpable; control characters in names become `_`): signal, code, fault address, registers,
   the faulting mapping + file offset, return addresses on its stack mapped to files, its memory map; at most 10 a
-  minute, 200 per boot. With `RLIMIT_CORE` > 0 (`ulimit -c unlimited`) an ELF core `core.<pid>` in its working
+  minute, 200 per boot. With `RLIMIT_CORE` >= 4096 (`ulimit -c unlimited`) an ELF core `core.<pid>` in its working
   directory (NT_PRSTATUS/NT_PRPSINFO/NT_FILE, PT_LOAD per readable mapping, file-backed read-only mappings only their
-  ELF header page = Linux's default coredump_filter, never-touched pages written as zeros without populating them,
-  RLIMIT_CORE bytes at most) and WCOREDUMP in the wait status. signal.c deliver() hook.
+  ELF header page = Linux's default coredump_filter, never-touched pages are holes,
+  RLIMIT_CORE written bytes at most) and WCOREDUMP in the wait status. signal.c deliver() hook. As Linux's do_coredump it
+  never writes into a file that exists (`kernel_core_create`: an old name is removed, the new file is created exclusively,
+  with the rights of the program that died) and ends on SIGKILL.
 - **Aurora** (`aurora_crash.c`, 3 hooks in desktop.c): at startup "NexusOS restarted because of a problem (<kind>:
   <reason>). The report is in <dir>/<file>." once per LATEST (~/.aurora/crash-seen); an app Aurora started that crashes:
   "<name> quit unexpectedly (Segmentation fault). A crash report was saved: <path>" instead of the generic notice.
@@ -2434,6 +2436,13 @@ clones, SBX_* env at exec, each seccomp filter install with its executable).
 - **Yama** ptrace_scope=1 (ancestor / CAP_SYS_PTRACE / PR_SET_PTRACER), `/proc/sys/kernel/yama/ptrace_scope`.
 - **ASLR (complete).** PIE/ld.so (20 bits, 2 MiB), mmap (28 bits), stack gap, brk gap (level 2), AT_RANDOM;
   `personality(ADDR_NO_RANDOMIZE)`, `/proc/sys/kernel/randomize_va_space`. Test: `tests/test_x64_aslr.py`.
+- **Between users, as Linux** (tests: `/bin/kabi2` rights(), `/bin/stab64` core_files). A set-user-ID program starts without
+  its caller's personality bits (PER_CLEAR_ON_SETID), parent death signal, ambient capabilities and a stack limit above 8 MiB;
+  every exec clears the thread name and the thread and process keyrings. F_SETOWN/F_SETLEASE hold a reference to the target
+  and the setter's IDs: O_ASYNC signals and lease breaks reach only whom he may signal (`task_send_sigio`).
+  `fs.protected_hardlinks` and `fs.protected_symlinks` (both 1, 0600). RLIMIT_NPROC counts threads and io_uring workers;
+  it and RLIMIT_SIGPENDING default to RAM / 256 KiB (2 GB: 8192), at most 63408. An ELF file has 64 KiB of program headers
+  at most.
 - **Kernel hardening.** SMEP per CPU; stack protector with a boot-seeded canary (entry.asm); W^X audit at boot; UMIP ON with
   Linux-compatible emulation (`tests/test_x64_umip.py`); kptr/dmesg_restrict. SMAP: mechanism + `smap` boot option, OFF by
   default (151 direct user-access sites, incl. memory.c self-tests, still need uaccess windows - list in the sec notes;

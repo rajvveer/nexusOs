@@ -635,12 +635,15 @@ static int64_t keyctl(struct registers* r) {
 /* process.c terminate (the last thread): the process's thread and process keyrings go with it (Linux exit_creds), its
  * request-key default too; a session keyring goes once no live process of its session is left, the user and
  * user-session keyrings once no live task runs as their UID (Linux frees them with the user_struct). */
-void keyring_process_exit(uint32_t pid, uint32_t session) {
+void keyring_process_exec(uint32_t pid) {   /* process.c task_exec: a new program starts without them (Linux prepare_exec_creds) */
     for (unsigned i = 0; i < MAX_KEYS; i++) {
         struct key* k = keys[i];
         if (!k || (k->owner_kind != OWNER_PROCESS && k->owner_kind != OWNER_THREAD) || k->owner_id != pid) continue;
         k->owner_kind = 0; k->referenced++; drop(k);
     }
+}
+void keyring_process_exit(uint32_t pid, uint32_t session) {
+    keyring_process_exec(pid);
     for (unsigned i = 0; i < REQKEY_SLOTS; i++) if (reqkey_choices[i].value && reqkey_choices[i].pid == pid) reqkey_choices[i].value = 0;
     bool sessions = false, users = false;
     for (unsigned i = 0; i < MAX_KEYS; i++) if (keys[i]) {

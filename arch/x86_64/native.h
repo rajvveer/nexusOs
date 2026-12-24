@@ -416,6 +416,7 @@ struct credentials* credentials_clone(struct credentials* source, bool new_user_
 struct credentials* credentials_exec(struct credentials* source);
 bool credentials_exec_raised(struct credentials* old, struct credentials* next);   /* the new program has other rights than the one that started it */
 bool credentials_exec_secure(bool file_setid);   /* AT_SECURE for the execve being prepared */
+bool credentials_exec_gains(void);               /* an execve gives root the capabilities back that it has given up */
 void credentials_destroy(struct credentials* credentials);
 uint32_t credentials_id(struct credentials* credentials, bool group, unsigned which);
 uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which);
@@ -695,6 +696,7 @@ bool task_channel_waiting(void* channel);
 bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
 bool task_uid_alive(uint32_t uid);
 void keyring_process_exit(uint32_t pid, uint32_t session);   /* kabi3: keyring.c, process.c terminate */
+void keyring_process_exec(uint32_t pid);
 void task_syscall_mark(struct registers* frame, int64_t number);   /* kabi3: /proc/PID/syscall */
 void task_restart_note(uint64_t deadline); void task_restart_arm(uint64_t call); bool task_restart_deadline(uint64_t* deadline);   /* timed sleeps ended by a stop only keep their deadline (process.c) */
 int task_syscall_text(uint32_t tid, char* out, unsigned capacity);   /* kabi3: EPOLLEXCLUSIVE (event.c) */

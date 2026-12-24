@@ -55,7 +55,7 @@ static struct signal_state* active_signals = &boot_signals;
 #define alternate (active_signals->stack)
 #define blocked (active_signals->mask)
 #define pending (active_signals->queue)
-static uint8_t fpu[FPU_AREA_BYTES + 64] __attribute__((aligned(64)));
+#define FPU_BUFFER(name) uint8_t name[FPU_AREA_BYTES + 64] __attribute__((aligned(64)))   /* on the stack: a user copy may sleep, and other tasks take signals meanwhile */
 #define FP_XSTATE_MAGIC1 0x46505853U
 #define FP_XSTATE_MAGIC2 0x46505845U
 static uint64_t fp_frame_bytes(void) { return xsave_mask ? xsave_size + 4 : 512; }
@@ -70,7 +70,7 @@ struct signal_state* signals_current(void) { return active_signals; }
 void signals_activate(struct signal_state* state) { active_signals = state ? state : &boot_signals; }
 struct signal_state* signals_create(struct signal_state* source, bool share_handlers) {
     if (!mxcsr_mask) {
-        memset(fpu, 0, sizeof(fpu)); __asm__ volatile("fxsave64 (%0)" :: "r"(fpu) : "memory");
+        FPU_BUFFER(fpu); memset(fpu, 0, sizeof(fpu)); __asm__ volatile("fxsave64 (%0)" :: "r"(fpu) : "memory");
         mxcsr_mask = *(uint32_t*)(fpu + 28); if (!mxcsr_mask) mxcsr_mask = 0xFFBF;
     }
     struct signal_state* state = (void*)page_alloc(); if (!state) return NULL;
@@ -433,7 +433,7 @@ static struct registers* deliver(struct registers* r, const struct info64* info)
     s->error = r->error; s->trap = r->vector == 128 || r->vector == IA32_SYSCALL_VECTOR ? 0 : r->vector; s->oldmask = frame.context.mask;
     s->cr2 = active_signals->fault_address;   /* CR2 itself may have changed: the task can sleep and move CPUs first */
     s->fpstate = fp_address;
-    memset(fpu, 0, sizeof(fpu)); fpu_save(fpu);
+    FPU_BUFFER(fpu); memset(fpu, 0, sizeof(fpu)); fpu_save(fpu);
     if (xsave_mask) {
         /* Linux fx_sw_bytes: magic1, extended size, xfeatures, xstate size; magic2 after the area. */
         *(uint32_t*)(fpu + 464) = FP_XSTATE_MAGIC1; *(uint32_t*)(fpu + 468) = (uint32_t)fp_bytes;
@@ -537,6 +537,7 @@ struct registers* signal_return(struct registers* r) {
     if (cs == USER_CS ? !user_range(s->rip, 1) || !user_range(s->rsp, 1) : s->rip > 0xFFFFFFFFULL) return bad_frame();
     frame.context.stack.flags &= ~1U;
     if (!valid_altstack(&frame.context.stack)) return bad_frame();
+    FPU_BUFFER(fpu);
     if (s->fpstate) {
         if (!accessible(s->fpstate, 512, false)) return bad_frame();
         memset(fpu, 0, sizeof(fpu)); if (copy_from_user(fpu, (void*)s->fpstate, 512)) return bad_frame();
