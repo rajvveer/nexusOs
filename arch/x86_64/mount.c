@@ -35,6 +35,7 @@ struct block_partition* storage_partition(unsigned device);
 bool boot_option(const char* word);
 int fsprobe_resolve(const char* spec, char* device, unsigned capacity);   /* fsprobe.c: UUID=/LABEL=/PARTUUID= */
 int fsprobe_type(struct block_partition* part, char* type, unsigned capacity);
+_Static_assert((uint64_t)MOUNT_IDS << 44 <= 1ULL << 62, "a mount id must not reach the bit that marks mounted files (MOUNT_INO)");
 
 #define CAP_CHOWN 0
 #define CAP_DAC_OVERRIDE 1
@@ -63,14 +64,19 @@ int fsprobe_type(struct block_partition* part, char* type, unsigned capacity);
 static struct mount* mounts;
 static struct mount* retired;   /* unmounted, waiting to be freed (free_retired) */
 static unsigned mount_total, next_id = 2, anonymous_minor = 40;
-/* An id that no mount has. Ids are 19 bits (MOUNT_INO) and every unshare(CLONE_NEWNS) uses some: after the counter's
- * wrap a second mount with the same id would let one filesystem's files be looked up on another. */
+/* An id that no mount has. Every unshare(CLONE_NEWNS) uses some, and they are part of the files' identities (MOUNT_IDS):
+ * after the counter's wrap a second mount with the same id would let one filesystem's files be looked up on another. So
+ * from then on an id is passed over while a mount or an open file has it, and what an earlier mount with it left in the
+ * page cache goes. */
 static unsigned new_id(void) {
     static bool wrapped;
     for (;;) {
-        unsigned id = next_id++; bool used = false; if (next_id >= (1U << 19)) { next_id = 2; wrapped = true; }
-        if (wrapped) { for (struct mount* m = mounts; m && !used; m = m->next) used = m->id == id; for (struct mount* m = retired; m && !used; m = m->next) used = m->id == id; }
-        if (!used) return id;
+        unsigned id = next_id++; bool used = false; if (next_id >= MOUNT_IDS) { next_id = 2; wrapped = true; }
+        if (!wrapped) return id;
+        for (struct mount* m = mounts; m && !used; m = m->next) used = m->id == id;
+        for (struct mount* m = retired; m && !used; m = m->next) used = m->id == id;
+        if (used || kernel_mount_busy(id)) continue;
+        memory_file_forget_mount(id); return id;
     }
 }
 /* Namespace 0 owns the boot mounts. Private views share the boot filesystem
@@ -896,12 +902,11 @@ static int mount_filesystem(const struct mount_ops* ops, struct block_partition*
             }
         } else if (!(ops->flags & MOUNT_FUSE)) return -1;   /* EPERM */
     }
-    fat32_file_t point;
-    if (!mnt_lookup(target, &point)) return -2;
-    if (!point.is_dir) return -20;
-    if (part && (part->holders || part->dev->removed)) return part->holders ? -16 : -6;   /* the lookups above may have waited */
-    struct mount* m = (void*)arena_alloc(sizeof(*m));
-    if (!m) return -12;
+    fat32_file_t point; struct mount* m = NULL;
+    int error = !mnt_lookup(target, &point) ? -2 : !point.is_dir ? -20 :
+                part && part->holders ? -16 : part && part->dev->removed ? -6 :   /* the lookups above may have waited */
+                !(m = (void*)arena_alloc(sizeof(*m))) ? -12 : 0;
+    if (error) goto failed;
     memset(m, 0, sizeof(*m));
     m->ops = ops; m->part = part; m->flags = flags & ~(MS_REMOUNT | MS_BIND | MS_MOVE | MS_REC | MS_SILENT | MS_PROPAGATION | MS_KERNMOUNT);
     m->owner = kernel || capable(CAP_SYS_ADMIN) ? ~0U : mount_current_uid();
@@ -912,17 +917,17 @@ static int mount_filesystem(const struct mount_ops* ops, struct block_partition*
     m->id = new_id();          /* MOUNT_INO during the driver's mount (attach keeps it) */
     if (part) { part->holders++; block_get(part->dev); }
     char options[256]; strncpy(options, data ? data : "", sizeof(options) - 1); options[sizeof(options) - 1] = 0;
-    int error = ops->mount(m, options);
-    if (error) {
+    if ((error = ops->mount(m, options))) {
         if (part) { part->holders--; block_put(part->dev); }
-        arena_free((uint64_t)m, sizeof(*m));
-        if (created) { fat32_file_t gone; if (!mnt_detach_path(target, &gone) && gone.detached) mnt_dispose_file(&gone); }
-        return error;
+        arena_free((uint64_t)m, sizeof(*m)); goto failed;
     }
-    if ((error = attach(m, target))) { ops->unmount(m, true); free_mount(m); return error; }
+    if ((error = attach(m, target))) { ops->unmount(m, true); free_mount(m); goto failed; }
     vga_print("[64] MOUNT "); vga_print(m->source); vga_print(" on "); vga_print(m->path); vga_print(" type "); vga_print(m->type);
     vga_print(readonly(m) ? " (ro)\n" : " (rw)\n");
     return 0;
+failed:
+    if (created) { fat32_file_t gone; if (!mnt_detach_path(target, &gone) && gone.detached) mnt_dispose_file(&gone); }
+    return error;
 }
 static int mount_bind(const char* source, const char* target, uint64_t flags) {
     if (!capable(CAP_SYS_ADMIN)) return -1;
@@ -1391,6 +1396,8 @@ int64_t mnt_vfs_call(struct registers* r) {
         struct mount* m = mount_by_id(disk->mount); if (!m || m->dead) return -5;   /* after the write-back, which may wait */
         if (readonly(m)) return -30;
         if (!m->ops->fallocate) return -95;
+        mnt_write_privs(disk);   /* set-ID bits go, as for write(2); this may wait as well */
+        if (!(m = mount_by_id(disk->mount)) || m->dead) return -5;
         int e = m->ops->fallocate(m, disk, (unsigned)r->rsi, r->rdx, r->r10); disk->mount = m->id;
         if (e) return e;
         if (cache) { cache->disk = *disk; if (disk->size > cache->size) { cache->size = disk->size; cache->valid_size = disk->size; } }

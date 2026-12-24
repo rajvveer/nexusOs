@@ -713,9 +713,13 @@ static void queue_async(struct iou_req* q) {
     }
     task_wake_channel(q->ring);
 }
-static void need_poller(struct iou_ring* r) {
-    struct iou_wq* w = wq_get(r, task_pid());
-    if (w && !w->poller) spawn(w, true);
+/* Before `q` waits for its file or a deadline: the thread of its process that finishes what waits. Without one only
+ * io_uring_enter() would, and a program that waits on the ring's descriptor or an eventfd would wait for ever, so the
+ * request ends with the error instead. (Another process's request: its own workers see to it.) */
+static int need_poller(struct iou_req* q) {
+    if (task_pid() != q->pid) return 0;
+    struct iou_wq* w = wq_get(q->ring, q->pid); if (!w) return -12;
+    return w->poller ? 0 : spawn(w, true);
 }
 /* Waiting requests of `pid`: the earliest timeout deadline (0: none), *any: polls or timeouts exist. */
 static uint64_t next_deadline(struct iou_ring* r, uint32_t pid, bool* any) {
@@ -858,20 +862,15 @@ static bool settle(struct iou_req* q, int64_t res, bool nowait) {
     bool final = ((op_info[q->op] & F_RW) && (nonblock_file || (q->sqe.op_flags & 8))) || (msg_op && (q->sqe.op_flags & 0x40));
     if (res == -11 && nowait && stream(q->file) && !final) {   /* O_NONBLOCK (no FMODE_NOWAIT) / RWF_NOWAIT / MSG_DONTWAIT: -EAGAIN */
         if (q->op == OP_ACCEPT && (q->sqe.ioprio & 2) && !q->multishot) { complete(q, -11, 0, true); return false; }   /* IORING_ACCEPT_DONTWAIT */
-        if (!(res = keep_creds(q))) {
-            poll_arm(q, q->op == OP_CONNECT ? 4 : direction);
-            if (task_pid() == q->pid) need_poller(q->ring);
-            return true;
-        }
+        if (!(res = keep_creds(q)) && !(res = need_poller(q))) { poll_arm(q, q->op == OP_CONNECT ? 4 : direction); return true; }
     }
-    if (q->multishot && res >= 0 && !(res == 0 && (q->op == OP_RECV || q->op == OP_READ_MULTISHOT)) && !q->cancelled && !keep_creds(q)) {
+    if (q->multishot && res >= 0 && !(res == 0 && (q->op == OP_RECV || q->op == OP_READ_MULTISHOT)) && !q->cancelled && !keep_creds(q) && !need_poller(q)) {
         if (!mshot_post(q, (int32_t)res, 0)) return false;
         poll_hook_arm(q, direction); kick(q);   /* retry at once, until -EAGAIN */
-        if (task_pid() == q->pid) need_poller(q->ring);
         return true;
     }
-    if (waitall(q) && res > 0 && q->done + (uint64_t)res < q->sqe.len && !q->multishot && !q->cancelled && !keep_creds(q)) {
-        q->done += (uint64_t)res; poll_arm(q, direction); if (task_pid() == q->pid) need_poller(q->ring); return true;
+    if (waitall(q) && res > 0 && q->done + (uint64_t)res < q->sqe.len && !q->multishot && !q->cancelled && !keep_creds(q) && !need_poller(q)) {
+        q->done += (uint64_t)res; poll_arm(q, direction); return true;
     }
     if (waitall(q) && res >= 0) res += (int64_t)q->done;
     else if (waitall(q) && q->done) res = (int64_t)q->done;
@@ -918,16 +917,17 @@ static void execute(struct iou_req* q) {
     if (q->op == OP_POLL_ADD) {
         uint32_t ready = fd_ready(q->file) & poll_mask(q);
         if (ready && !q->multishot) { complete(q, (int32_t)ready, 0, false); return; }
+        if ((res = need_poller(q))) { complete(q, (int32_t)res, 0, true); return; }
         if (ready && !mshot_post(q, (int32_t)ready, 0)) return;
         poll_hook_arm(q, q->events); if (!ready && (fd_ready(q->file) & poll_mask(q))) kick(q);
-        need_poller(r); return;
+        return;
     }
     if (q->op == OP_TIMEOUT) {
+        if ((res = need_poller(q))) { complete(q, (int32_t)res, 0, true); return; }
         q->deadline = deadline_for(q->interval, q->tflags);
         if (q->sqe.off && !q->multishot) q->target = r->cq_events + (uint32_t)q->sqe.off;
         q->state = RQ_TIMEOUT; if (q->target) r->timeouts_by_count++;
-        timeout_armed(r, q->deadline);
-        need_poller(r); return;
+        timeout_armed(r, q->deadline); return;
     }
     if (q->op == OP_LINK_TIMEOUT) { complete(q, -22, 0, true); return; }   /* (not after a linked request) */
     if ((q->sflags & SQE_ASYNC) || (op_info[q->op] & F_BLOCK)) { queue_async(q); return; }
@@ -935,8 +935,8 @@ static void execute(struct iou_req* q) {
                       (q->op == OP_RECV || q->op == OP_SEND || q->op == OP_RECVMSG || q->op == OP_SENDMSG || q->op == OP_ACCEPT) &&
                       (q->sqe.ioprio & (q->op == OP_ACCEPT ? 4 : 1));   /* IORING_RECVSEND_POLL_FIRST / IORING_ACCEPT_POLL_FIRST */
     if (poll_first) {
-        int e = keep_creds(q); if (e) { complete(q, e, 0, true); return; }
-        poll_arm(q, op_info[q->op] & F_IN ? 1 : 4); need_poller(r); return;
+        int e = keep_creds(q); if (e || (e = need_poller(q))) { complete(q, e, 0, true); return; }
+        poll_arm(q, op_info[q->op] & F_IN ? 1 : 4); return;
     }
     if ((r->setup & SETUP_IOPOLL) && (op_info[q->op] & F_RW)) { complete(q, -95, 0, true); return; }
     q->state = RQ_ISSUING;
@@ -1074,7 +1074,7 @@ static void issue(struct iou_req* q) {
         struct iou_req* lt = q->link; q->link = lt->link; lt->link = NULL;
         lt->deadline = deadline_for(lt->interval, lt->tflags);
         lt->state = RQ_TIMEOUT; lt->lt_target = q; q->lt = lt; lt->issued = true; r->inflight++; timeout_armed(r, lt->deadline);
-        if (task_pid() == lt->pid) need_poller(r);
+        int e = need_poller(lt); if (e) { complete(q, e, 0, true); return; }   /* nobody would look at its timeout (that one is cancelled with it) */
     }
     if (!q->issued) { q->issued = true; r->inflight++; }
     if (task_pid() != q->pid) { q->deferred = true; queue_async(q); return; }   /* another process's context: its own workers */

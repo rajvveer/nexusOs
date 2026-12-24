@@ -729,6 +729,7 @@ static int do_fallocate(uint64_t fd, uint64_t mode, int64_t offset, int64_t leng
         int error = ext4_truncate(disk, cache->valid_size); if (error) return error;
         cache->disk = *disk;
     }
+    disk_write_privs(disk);   /* set-ID bits go, as for write(2) */
     int error = ext4_fallocate(disk, (unsigned)mode, (uint64_t)offset, (uint64_t)length);
     if (error) return error;
     if (cache) {

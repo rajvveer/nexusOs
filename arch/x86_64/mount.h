@@ -45,6 +45,9 @@
 #define MNT_EXPIRE 4u
 #define UMOUNT_NOFOLLOW 8u
 
+/* The identity of a mounted file's page cache: the mount id is in it, so ids stay below MOUNT_IDS (bit 62 marks mounted
+ * files) and one still in use is never given out again (mount.c new_id). */
+#define MOUNT_IDS (1u << 18)
 #define MOUNT_INO(m, ino) (0x4000000000000000ULL | ((uint64_t)(m)->id << 44) | ((uint64_t)(ino) & ((1ULL << 44) - 1)))
 #define MOUNT_ROOT_LBA 0xFFFFFFFFU
 

@@ -1826,7 +1826,7 @@ static void io_worker_start(void) {
 }
 int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     if (!current || task_exiting()) return -4;
-    if (nproc_exceeded()) return -11;
+    if (current->process->io_workers && nproc_exceeded()) return -11;   /* the first one may be above the limit: polls and timeouts need it here and no thread on Linux (so twice the limit at most) */
     struct task* child = allocate(); if (!child) return -12;
     ((uint64_t*)child->kernel_rsp)[6] = (uint64_t)io_worker_start;
     int error = -12;

@@ -1206,7 +1206,7 @@ struct open_file {
     struct open_file *view_next, *view_prev; /* descriptions sharing f->memory (disk caches) */
     struct open_file *sk_next, *sk_prev;     /* socket descriptions (garbage collector) */
     int32_t owner_pid; uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: F_SETOWN(_EX), F_SETSIG, F_SET_RW_HINT (kept) */
-    uint8_t user;            /* user_records[] */
+    struct record_user* user;   /* descriptor_room: whose record this is */
     char path[FAT32_PATH_MAX];
 };
 static bool file_executing(const fat32_file_t* file);
@@ -1348,14 +1348,30 @@ int fd_description_path(struct open_file* f, char* result, unsigned capacity) {
 /* Each record of `files` (a description, or a descriptor that shares one) is a page, so their number is limited: without
  * CAP_SYS_ADMIN to fs.file-max, a tenth of the memory (Linux files_init), and one user to half of that, so that nobody can
  * leave the others without descriptors. ENFILE above it. */
-static uint32_t file_records, user_records[256];   /* the second by the low byte of the real user id */
+struct record_user { struct record_user* next; uint32_t uid, records; };   /* by the real user id; gone with its last record */
+static struct record_user* record_users; static uint32_t file_records;
 static bool prune_pending; static void descriptors_prune(void);
 uint64_t fd_records_max(void) { return memory_total_pages() / 10; }
+static struct record_user* record_user_find(uint32_t uid) {   /* the one found comes to the front: the next call is mostly the same user's */
+    for (struct record_user** link = &record_users; *link; link = &(*link)->next) if ((*link)->uid == uid) {
+        struct record_user* user = *link; *link = user->next; user->next = record_users; return record_users = user;
+    }
+    return NULL;
+}
+static void record_user_put(struct record_user* user) {
+    if (--user->records) return;
+    struct record_user** link = &record_users; while (*link != user) link = &(*link)->next;
+    *link = user->next; kfree(user, sizeof(*user));
+}
+static bool descriptors_full(uint64_t limit) {
+    if (file_records < limit / 2) return false;
+    struct record_user* user = record_user_find(credentials_kernel_id(credentials_current(), false, 0));
+    return file_records >= limit || (user && user->records >= limit / 2);
+}
 static bool descriptor_room(void) {
-    uint64_t limit = fd_records_max(); if (file_records < limit / 2) return true;
-    if (prune_pending) descriptors_prune();   /* closed ones still count */
-    return (file_records < limit && user_records[(uint8_t)credentials_kernel_id(credentials_current(), false, 0)] < limit / 2) ||
-           credentials_capable(credentials_current(), NULL, 21);
+    uint64_t limit = fd_records_max(); if (!descriptors_full(limit)) return true;
+    if (prune_pending) { descriptors_prune(); if (!descriptors_full(limit)) return true; }   /* closed ones counted too (a walk over all records: only at a limit) */
+    return credentials_capable(credentials_current(), NULL, 21);
 }
 static struct open_file* descriptor_new(int number) {
     if (!active_descriptors) panic("descriptor allocation without table");
@@ -1368,8 +1384,13 @@ static struct open_file* descriptor_new(int number) {
     }
     /* (dead descriptions are freed by descriptors_prune: a walk over all of them for one to reuse cost O(n) per call) */
     struct open_file* f = (void*)page_alloc(); if (!f) return NULL;
+    uint32_t uid = credentials_kernel_id(credentials_current(), false, 0); struct record_user* user = record_user_find(uid);
+    if (!user) {
+        if (!(user = kalloc(sizeof(*user)))) { page_free((uint64_t)f); return NULL; }
+        *user = (struct record_user){record_users, uid, 0}; record_users = user;
+    }
     memset(f, 0, sizeof(*f)); f->next = files; files = f;
-    f->user = (uint8_t)credentials_kernel_id(credentials_current(), false, 0); file_records++; user_records[f->user]++;
+    f->user = user; user->records++; file_records++;
     f->fd = number; f->open = true; f->references = 1; f->id = ++descriptor_id; f->table = table;
     if ((unsigned)number < FD_INDEX_SLOTS) table->slots[number] = f; else table->big[number - FD_INDEX_SLOTS] = f;
     f->owner_uid = credentials_kernel_id(credentials_current(), false, 1); f->owner_gid = credentials_kernel_id(credentials_current(), true, 1);
@@ -1554,7 +1575,7 @@ static void descriptors_prune(void) {
     struct open_file** link = &files;
     while (*link) {
         struct open_file* f = *link;
-        if (!f->open && !f->references && !f->releasing) { *link = f->next; file_records--; user_records[f->user]--; page_free((uint64_t)f); }
+        if (!f->open && !f->references && !f->releasing) { *link = f->next; file_records--; record_user_put(f->user); page_free((uint64_t)f); }
         else link = &f->next;
     }
 }
@@ -1574,12 +1595,14 @@ void fd_unpin(struct open_file* f) {
 static int descriptor_close(struct open_file* entry) {
     if (!entry || !entry->open) return -9;
     struct open_file* d = entry->description ? entry->description : entry;
-    int error = d->kind == FD_FILE && d->memory && d->memory->io_error ? file_sync(d) : 0;
-    if (task_active() && entry->table == active_descriptors) file_locks_close(d, task_pid());
+    bool mine = task_active() && entry->table == active_descriptors;
     if (entry->table && (unsigned)entry->fd < FD_INDEX_SLOTS && entry->table->slots[entry->fd] == entry) entry->table->slots[entry->fd] = NULL;
     else if (entry->table && (unsigned)entry->fd >= FD_INDEX_SLOTS && (unsigned)entry->fd - FD_INDEX_SLOTS < entry->table->big_size &&
              entry->table->big[entry->fd - FD_INDEX_SLOTS] == entry) entry->table->big[entry->fd - FD_INDEX_SLOTS] = NULL;
-    entry->open = false; prune_pending = true; fd_release(d); return error;
+    entry->open = false; prune_pending = true;   /* the number is free before anything waits: another thread may close it as well, or get it for a new file */
+    int error = d->kind == FD_FILE && d->memory && d->memory->io_error ? file_sync(d) : 0;
+    if (mine) file_locks_close(d, task_pid());
+    fd_release(d); return error;
 }
 static bool collect_after(struct open_file* entry) {
     /* Unreachable sockets only exist while SCM_RIGHTS descriptors are queued in messages. */
@@ -1829,7 +1852,7 @@ struct descriptor_table* fd_table_clone(struct descriptor_table* source, bool sh
     }
     struct descriptor_table* table = fd_table_new(false); if (!table) return NULL;
     struct descriptor_table* saved = active_descriptors; active_descriptors = table;
-    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == source) {
+    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == source && descriptor_in(source, f->fd) == f) {   /* (one entry per number, or a copy would be out of the index) */
         struct open_file* copy = descriptor_room() ? descriptor_new(f->fd) : NULL;
         if (!copy) { active_descriptors = saved; fd_table_release(table); return NULL; }
         copy->description = f->description ? f->description : f; copy->references = 0;
