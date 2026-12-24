@@ -124,6 +124,8 @@ try:
     fm = seen(vm, r'AURORA DISKUTIL FORMATTED dev=/dev/(\S+) type=exfat label=TESTVOL', mark, 90)
     rs = seen(vm, r'AURORA DISKUTIL DONE op=format status=(\d+)', mark, 90)
     am = seen(vm, r'AURORA DISKUTIL RESULT op=mount dev=/dev/(\S+) ok=1 detail=/media/nexus/TESTVOL', mark, 30)
+    asks = seen(vm, r'AURORA AUTH ASKS Disk Utility wants to erase /dev/%s \([^\n]*MB\) and format it as exFAT' % stick_name, mark, 5); passed = re.search(r'DISKD ASKS uid=1000 action=org\.freedesktop\.udisks2\.modify-device: Disk Utility wants to erase /dev/%s' % stick_name, vm.text()[mark:])
+    check('the disk service itself opens the dialog, which names the operation, the drive and its size', asks and passed, (bool(asks), bool(passed), re.findall(r'AURORA AUTH ASKS[^\n]*', vm.text()[mark:])))
     check('with the password: a GPT with one partition, exFAT by nexus-diskd, then mounted (no second dialog)',
           dialog and auth and part and fm and rs and rs.group(1) == '0' and am and 'org.freedesktop.udisks2.filesystem-mount' not in re.findall(r'AURORA AUTH DIALOG action=(\S+)', vm.text()[mark:]),
           (bool(dialog), bool(auth), part and part.group(0), fm and fm.group(0), rs and rs.group(0), am and am.group(0)))

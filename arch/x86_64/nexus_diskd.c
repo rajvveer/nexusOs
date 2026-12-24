@@ -10,7 +10,9 @@
  *   modify-device(-system), encrypted-unlock(-system), encrypted-lock-others, org.nexus.disks.health.
  * "-system" = a drive that is neither USB-attached nor removable, or the one the system runs from. The active local session's user (the seat's console
  * user) mounts, ejects and unlocks removable media without a password; format/partition/check and everything on internal
- * disks need an administrator (polkit agent: AUTH-REQUIRED -> the client's dialog -> AUTH <password>). A disk that holds
+ * disks need an administrator: for an INTERACTIVE request this service starts Aurora's password dialog in the caller's
+ * session itself (ask_user, as nexus-logind does), with a sentence that names the operation and the drive; the password
+ * goes from the dialog to this service only, and what is done is exactly what the dialog said. A disk that holds
  * the running system (a mount outside the media folders or swap, also through encryption, a volume group or a RAID; every
  * disk when the system's own is not known) is never written, checked or ejected; the state is looked up again once the
  * drive's lock is held. A mount belongs to the user below whose /media/<user> it is (root's folder, readable by that
@@ -53,6 +55,8 @@
 
 #define BROKER "/run/nexus-polkit.sock"
 #define STATE_DIR "/run/nexus-diskd"
+#define AUTH_DIALOG "/bin/aurora-app"
+#define ANSWER_SECONDS 120   /* how long a password dialog may wait for the user */
 #define CHILDREN_MAX DISKD_CLIENTS_MAX
 #define A "org.freedesktop.udisks2."
 static void wipe(void* p, size_t n) { volatile char* c = p; while (n--) *c++ = 0; }
@@ -298,6 +302,8 @@ static int authorize(unsigned uid, const char* action, const char* password, cha
 static int client = -1; static unsigned peer_uid; static gid_t peer_gid; static char peer_name[64];
 static const char* password; static const char* passphrase;
 static char op[16], arg1[128];
+static bool interactive; static char app_name[64];         /* the client waits while the user answers a dialog; its name */
+static char sentence[200], agreed[200], wanted[128];       /* what this request does, what the user allowed, the action to ask for */
 static void reply(const char* format, ...) __attribute__((format(printf, 1, 2)));
 static void reply(const char* format, ...) {
     char text[1024]; va_list list; va_start(list, format); vsnprintf(text, sizeof(text), format, list); va_end(list);
@@ -307,10 +313,72 @@ static void reply(const char* format, ...) {
 }
 /* 1 go on; 0 replied (AUTH-REQUIRED / DENIED) */
 static int gate(const char* action) {
+    if (agreed[0] && strcmp(agreed, sentence)) { reply("BUSY the drive has changed while the password dialog was open"); return 0; }
     char why[96]; int a = authorize(peer_uid, action, password, why, sizeof(why));
     if (a == 1) return 1;
+    if (a == 0 && interactive) { snprintf(wanted, sizeof(wanted), "%s", action); return 0; }   /* serve() asks once the drive's lock is free, then starts over */
     if (a == 0) reply("AUTH-REQUIRED %s", action); else reply("DENIED %s", why);
     return 0;
+}
+/* The request in words, for the dialog: "erase /dev/sdb1 (STICK, 16 GB) and format it as exFAT" */
+static void describe(const struct dev* d, const char* type) {
+    static const struct { const char* op; const char* what; } WORDS[] = {{"MOUNT", "mount"}, {"UNMOUNT", "unmount"}, {"EJECT", "eject"}, {"POWEROFF", "switch off"},
+        {"FORMAT", "erase"}, {"LUKSFORMAT", "erase"}, {"PARTITION", "erase"}, {"CHECK", "check and repair"}, {"UNLOCK", "unlock"}, {"LOCK", "lock"}, {"HEALTH", "read the health data of"}};
+    const char* what = op; for (unsigned i = 0; i < sizeof(WORDS) / sizeof(*WORDS); i++) if (!strcmp(WORDS[i].op, op)) what = WORDS[i].what;
+    char model[64], name[80] = ""; uevent_value(d->disk, "ID_MODEL", model, sizeof(model));
+    if (d->label[0] || model[0]) snprintf(name, sizeof(name), "%.30s, ", d->label[0] ? d->label : model);
+    for (char* p = name; *p; p++) if ((unsigned char)*p < 32 || *p == 127 || *p == '"') *p = '_';
+    unsigned long long mb = d->bytes / 1000000; char size[32]; snprintf(size, sizeof(size), mb < 10000 ? "%llu MB" : "%llu GB", mb < 10000 ? mb : (mb + 500) / 1000);
+    const char* kind = !strcmp(type, "fat32") ? "FAT32" : !strcmp(type, "exfat") ? "exFAT" : "ext4";
+    const char* after = !strcmp(op, "FORMAT") ? " and format it as " : !strcmp(op, "LUKSFORMAT") ? " and encrypt it, inside: " : !strcmp(op, "PARTITION") ? " and make a new partition table" : "";
+    snprintf(sentence, sizeof(sentence), "%s %s (%s%s)%s%s", what, d->node, name, size, after, strstr(op, "FORMAT") ? kind : "");
+}
+/* Aurora's password dialog in the caller's session, as the caller, started by this service with a socket of its own: the
+ * dialog hands the password to root only (aurora_authdialog.c). true: out holds it (or nothing, when none is needed);
+ * false: the client has its answer. One dialog per user at a time; it ends with the client, or after two minutes. */
+static bool ask_user(char* out, size_t size) {
+    struct passwd* pw = getpwuid(peer_uid); char runtime[64], path[128], home[300], user[96], logname[96], xdg[96], trace[64], program[80]; struct stat st;
+    snprintf(runtime, sizeof(runtime), "/run/user/%u", peer_uid); snprintf(path, sizeof(path), "%s/wayland-0", runtime);
+    if (lstat(path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != peer_uid || access(AUTH_DIALOG, X_OK)) { reply("AUTH-REQUIRED %s", wanted); return false; }   /* no desktop session to ask in */
+    snprintf(path, sizeof(path), STATE_DIR "/ask-%u", peer_uid); int one = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600), pair[2];
+    if (one < 0 || flock(one, LOCK_EX | LOCK_NB)) { if (one >= 0) close(one); reply("BUSY another password dialog is open"); return false; }
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair)) { close(one); reply("ERROR socketpair: %s", strerror(errno)); return false; }
+    snprintf(program, sizeof(program), "%s", app_name[0] ? app_name : "A program"); const char* test = getenv("AURORA_UI_TRACE");
+    snprintf(home, sizeof(home), "HOME=%s", pw ? pw->pw_dir : "/home/nexus"); snprintf(user, sizeof(user), "USER=%s", peer_name); snprintf(logname, sizeof(logname), "LOGNAME=%s", peer_name);
+    snprintf(xdg, sizeof(xdg), "XDG_RUNTIME_DIR=%s", runtime); snprintf(trace, sizeof(trace), "AURORA_UI_TRACE=%s", test ? test : "0");
+    char* env[] = {"PATH=/usr/bin:/bin", "LC_ALL=C.UTF-8", home, user, logname, xdg, "WAYLAND_DISPLAY=wayland-0", test ? trace : NULL, NULL};
+    char* argv[] = {"aurora-app", "authenticate", wanted, "--app", program, "--description", sentence, "--passfd", "3", NULL};
+    fflush(NULL); pid_t pid = fork();
+    if (!pid) {
+        int null = open("/dev/null", O_RDONLY); if (null >= 0) dup2(null, 0);
+        if (pair[1] == 3 ? fcntl(3, F_SETFD, 0) != 0 : dup2(pair[1], 3) != 3) _exit(127);
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); signal(SIGPIPE, SIG_DFL); setsid();
+        if ((pw ? initgroups(pw->pw_name, pw->pw_gid) : setgroups(0, NULL)) || setresgid(peer_gid, peer_gid, peer_gid) || setresuid(peer_uid, peer_uid, peer_uid)) _exit(126);
+        execve(AUTH_DIALOG, argv, env); _exit(127);
+    }
+    close(pair[1]); if (pid < 0) { close(pair[0]); close(one); reply("ERROR fork: %s", strerror(errno)); return false; }
+    printf("[64] DISKD ASKS uid=%u action=%s: %s wants to %s\n", peer_uid, wanted, program, sentence); fflush(stdout);
+    size_t used = 0; const char* why = NULL; struct timespec start, now; clock_gettime(CLOCK_MONOTONIC, &start);
+    while (used + 1 < size) {
+        clock_gettime(CLOCK_MONOTONIC, &now); long left = ANSWER_SECONDS * 1000 - ((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000);
+        struct pollfd p[2] = {{pair[0], POLLIN, 0}, {client, 0, 0}}; if (left <= 0) { why = "DENIED no answer to the password dialog"; break; }
+        int r = poll(p, 2, (int)left); if (r < 0 && errno != EINTR) { why = "ERROR poll"; break; }
+        if (r <= 0) continue;
+        if (p[1].revents & (POLLHUP | POLLERR | POLLNVAL)) { why = "DENIED cancelled"; break; }   /* the client has gone: nobody wants it any more */
+        if (!p[0].revents) continue;
+        ssize_t n = read(pair[0], out + used, size - 1 - used); if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    close(pair[0]); out[used] = 0; out[strcspn(out, "\n")] = 0;
+    /* It is the user's process: it may be stopped, so the wait has an end. */
+    int status = 0; pid_t got = 0; if (why) kill(pid, SIGKILL);
+    for (int i = 0; i < 300 && !(got = waitpid(pid, &status, WNOHANG)); i++) usleep(10000);
+    if (!got) { kill(pid, SIGKILL); while ((got = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {} }
+    close(one); int code = got == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 2;
+    if (!why && code) why = code == 1 ? "DENIED cancelled" : code == 3 ? "DENIED not-authorized" : code == 4 ? "DENIED throttled" : "DENIED no-authentication-agent";
+    if (why) { wipe(out, size); reply("%s", why); return false; }
+    snprintf(agreed, sizeof(agreed), "%s", sentence); return true;
 }
 /* The system's own disk counts as internal even on USB: its other partitions may hold the boot files */
 static const char* scoped(const char* base, const struct dev* d) { static char text[128]; snprintf(text, sizeof(text), A "%s%s", base, d->removable && !d->system ? "" : "-system"); return text; }
@@ -616,8 +684,9 @@ static bool readable(const char* node) {   /* an unlocked volume whose drive was
     static unsigned char block[4096] __attribute__((aligned(4096))); int fd = open(node, O_RDONLY | O_DIRECT | O_CLOEXEC); if (fd < 0) return false;
     bool ok = pread(fd, block, sizeof(block), 0) == (ssize_t)sizeof(block); close(fd); return ok;
 }
+static void handle(const char* first);
 static void serve(int c) {
-    static char request[DISKD_REQUEST_MAX];
+    static char request[DISKD_REQUEST_MAX], answer[256];
     client = c;
     struct ucred peer; socklen_t len = sizeof(peer);
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len)) return;
@@ -626,53 +695,67 @@ static void serve(int c) {
     snprintf(op, sizeof(op), "request"); arg1[0] = 0;
     int got = read_request(c, request, sizeof(request));
     if (got < 0) { reply("INVALID %s", got == -E2BIG ? "request too large" : got == -ETIMEDOUT ? "timeout" : "malformed"); return; }
-    /* lines: the request, then AUTH / KEY */
+    /* lines: the request, then INTERACTIVE / AUTH / KEY */
     char* save = NULL; char* first = strtok_r(request, "\n", &save);
-    password = passphrase = NULL;
+    password = passphrase = NULL; interactive = false; app_name[0] = agreed[0] = 0;
     for (char* l = strtok_r(NULL, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
         size_t n = strlen(l); if (n && l[n - 1] == '\r') l[--n] = 0;
         if (!strncmp(l, "AUTH ", 5) && !password) password = l + 5;
         else if (!strncmp(l, "KEY ", 4) && !passphrase) passphrase = l + 4;
+        else if (!strncmp(l, "INTERACTIVE", 11) && (!l[11] || l[11] == ' ')) { interactive = true; snprintf(app_name, sizeof(app_name), "%s", l[11] ? l + 12 : ""); }
         else if (n) { reply("INVALID unexpected line"); goto done; }
     }
-    if (password && !password[0]) password = NULL;   /* an agent that authorized without a password (nullok, kept) */
+    if (password && !password[0]) password = NULL;
+    for (char* p = app_name; *p; p++) if ((unsigned char)*p < 32 || *p == 127) *p = ' ';
     if (!first) { reply("INVALID empty"); goto done; }
     { size_t n = strlen(first); if (n && first[n - 1] == '\r') first[n - 1] = 0; }
     for (const char* p = first; *p; p++) if ((unsigned char)*p < 32) { reply("INVALID control characters"); goto done; }
-    char a2[32] = "", a3[64] = ""; int fields = sscanf(first, "%15s %127s %31s %63s", op, arg1, a2, a3);
-    if (fields < 1) { reply("INVALID empty"); goto done; }
-    if (!peer_name[0]) { reply("DENIED unknown-user"); goto done; }
-    if (!strcmp(op, "PING")) { reply("OK nexus-diskd 1"); goto done; }
-    if (!strcmp(op, "LIST")) { list_devices(); goto done; }
-    if (fields < 2) { reply("INVALID missing device"); goto done; }
+    for (int round = 0;; round++) {   /* a request the user has to allow first ends without an answer: ask, then start over, for the state may be another one now */
+        wanted[0] = 0; handle(first); if (!wanted[0]) break;
+        if (round) { reply("DENIED not-authorized"); break; }
+        if (!ask_user(answer, sizeof(answer))) break;
+        password = answer[0] ? answer : NULL;   /* (none: the broker needed no password) */
+    }
+done:
+    wipe(request, sizeof(request)); wipe(answer, sizeof(answer)); password = passphrase = NULL;
+}
+static void handle(const char* first) {
+    char a2[32] = "", a3[64] = ""; int fields = sscanf(first, "%15s %127s %31s %63s", op, arg1, a2, a3); snprintf(sentence, sizeof(sentence), "perform %s", op);
+    if (fields < 1) { reply("INVALID empty"); return; }
+    if (!peer_name[0]) { reply("DENIED unknown-user"); return; }
+    if (!strcmp(op, "PING")) { reply("OK nexus-diskd 1"); return; }
+    if (!strcmp(op, "LIST")) { list_devices(); return; }
+    if (fields < 2) { reply("INVALID missing device"); return; }
     /* LABEL may contain spaces: the rest of the line after the type */
     const char* label_text = a3;
     if (fields >= 4) { const char* p = first; for (int f = 0; f < 3; f++) { while (*p && *p != ' ') p++; while (*p == ' ') p++; } label_text = p; }
     /* a mount POINT is the rest of the line: volume names have spaces */
     const char* point_arg = NULL; bool detach = !strcmp(op, "DETACH");
     if (detach || !strcmp(op, "UNMOUNT")) { const char* p = first; while (*p && *p != ' ') p++; while (*p == ' ') p++; if (detach || strncmp(p, "/dev/", 5)) point_arg = p; }
-    if (point_arg && !media_point(point_arg)) { reply(point_arg[0] == '/' ? "DENIED not-a-removable-media-mount" : "INVALID not a mount point"); goto done; }
+    if (point_arg && !media_point(point_arg)) { reply(point_arg[0] == '/' ? "DENIED not-a-removable-media-mount" : "INVALID not a mount point"); return; }
+    if (point_arg) snprintf(sentence, sizeof(sentence), "unmount %.100s", point_arg);
     if (detach) {   /* a mount whose device left: lazily unmounted (the owner, or root) */
         struct find f = {NULL, point_arg, "", "", ""};
-        if (!each_mount(find_visit, &f)) { reply("OK not mounted"); goto done; }
-        if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) goto done;
-        struct stat st; if (!strncmp(f.source, "/dev/", 5) && !stat(f.source, &st)) { reply("INVALID the device is still present: use UNMOUNT"); goto done; }
-        if (umount2(point_arg, MNT_DETACH)) { reply("ERROR %s", strerror(errno)); goto done; }
-        rmdir(point_arg); reply("OK detached"); goto done;
+        if (!each_mount(find_visit, &f)) { reply("OK not mounted"); return; }
+        if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) return;
+        struct stat st; if (!strncmp(f.source, "/dev/", 5) && !stat(f.source, &st)) { reply("INVALID the device is still present: use UNMOUNT"); return; }
+        if (umount2(point_arg, MNT_DETACH)) { reply("ERROR %s", strerror(errno)); return; }
+        rmdir(point_arg); reply("OK detached"); return;
     }
-    struct dev d; int kind = target_of(point_arg, &d); if (!kind) goto done;
+    struct dev d; int kind = target_of(point_arg, &d); if (!kind) return;
     if (kind == 2) {   /* a mount that is no block device's: only the point itself */
-        if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) goto done;
-        if (umount2(point_arg, 0)) { reply("ERROR %s is in use (%s)", point_arg, strerror(errno)); goto done; }
-        fuse_settle(point_arg); rmdir(point_arg); reply("OK"); goto done;
+        if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) return;
+        if (umount2(point_arg, 0)) { reply("ERROR %s is in use (%s)", point_arg, strerror(errno)); return; }
+        fuse_settle(point_arg); rmdir(point_arg); reply("OK"); return;
     }
     char locked[64]; snprintf(locked, sizeof(locked), "%s", d.disk);
     int lock = lock_drive(locked, !strcmp(op, "FORMAT") || !strcmp(op, "LUKSFORMAT") || !strcmp(op, "PARTITION") || !strcmp(op, "CHECK") ? 2 : 15);
-    if (lock == -1) { reply("BUSY another operation is running on %s", locked); goto done; }
-    if (lock < 0) { reply("ERROR %s cannot be locked: %s", locked, strerror(errno)); goto done; }
+    if (lock == -1) { reply("BUSY another operation is running on %s", locked); return; }
+    if (lock < 0) { reply("ERROR %s cannot be locked: %s", locked, strerror(errno)); return; }
     /* While it waited the disk may have been changed, mounted by the system or replaced: only what is true now counts. */
     kind = target_of(point_arg, &d); if (!kind) goto unlock;
     if (kind == 2 || strcmp(d.disk, locked)) { reply("BUSY %s has changed", arg1); goto unlock; }
+    if (!point_arg) describe(&d, a2);
     char msg[512] = "";
     if (!strcmp(op, "MOUNT")) {
         char point[PATH_MAX];
@@ -773,9 +856,7 @@ static void serve(int c) {
         op_health(&d);
     } else reply("INVALID unknown request");
 unlock:
-    if (lock >= 0) close(lock);
-done:
-    wipe(request, sizeof(request)); password = passphrase = NULL;
+    close(lock);
 }
 
 /* ---------------------------------------------------------------- removal cleanup (kernel uevents) */
