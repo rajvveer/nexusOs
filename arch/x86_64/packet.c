@@ -616,8 +616,15 @@ static int set_option(struct packet_socket* s, uint64_t level, uint64_t option, 
             if (!s->filter) return -2;
             net_free(s->filter, s->filter_length * sizeof(struct sock_filter)); s->filter = NULL; s->filter_length = 0; return 0;
         case 44: if (size < 4) return -22; if (!value && s->filter_locked) return -1; s->filter_locked = value != 0; return 0;   /* SO_LOCK_FILTER */
-        case 8: case 33: if (size < 4) return -22; s->receive_buffer = value > 0x3FFFFFFF ? 0x7FFFFFFE : (value * 2 < 2304 ? 2304 : value * 2); return 0;
-        case 7: case 32: if (size < 4) return -22; s->send_buffer = value > 0x3FFFFFFF ? 0x7FFFFFFE : (value * 2 < 4608 ? 4608 : value * 2); return 0;
+        case 7: case 8: case 32: case 33: {                          /* SO_SNDBUF, SO_RCVBUF (at most net.core.[rw]mem_max), ...FORCE */
+            if (size < 4) return -22;
+            bool send = option == 7 || option == 32, force = option >= 32; if (force && !netlink_admin()) return -1;
+            uint32_t most = force ? 0x3FFFFFFF : (uint32_t)(send ? sysctl_wmem_max : sysctl_rmem_max), least = send ? 4608 : 2304;
+            if (most > 0x3FFFFFFF) most = 0x3FFFFFFF;
+            uint32_t bytes = ((uint32_t)value > most ? most : (uint32_t)value) * 2; if (bytes < least) bytes = least;
+            if (send) s->send_buffer = bytes; else s->receive_buffer = bytes;
+            return 0;
+        }
         case 29: if (size < 4) return -22; s->timestamp = value != 0; if (value) s->timestamp_ns = false; return 0;   /* SO_TIMESTAMP */
         case 35: if (size < 4) return -22; s->timestamp_ns = value != 0; if (value) s->timestamp = false; return 0;  /* SO_TIMESTAMPNS */
         case 36: if (size < 4) return -22; if (!net_raw_capable() && !netlink_admin()) return -1; s->mark = value; return 0;   /* SO_MARK */

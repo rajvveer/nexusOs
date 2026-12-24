@@ -342,7 +342,7 @@ void tcp_set_listen_family(tcp_conn_t* listener, uint8_t family);
 void tcp_foreach(void (*visit)(const tcp_conn_t* connection, void* context), void* context);
 /* ICMP feedback for the connection local:lport -> remote:rport: a smaller path MTU, or a hard error (errno) that
  * aborts a connection still in SYN_SENT whose initial sequence number `seq` the error quotes. */
-void tcp_pmtu_update(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, unsigned mtu);
+bool tcp_pmtu_update(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, uint32_t seq, unsigned mtu);   /* true: a segment of ours in flight */
 void tcp_icmp_error(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, uint32_t seq, int error);
 #else
 const tcp_conn_t* tcp_get_connections(int* count);

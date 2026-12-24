@@ -489,6 +489,9 @@ static int tcp_xmit(tcp_conn_t* conn, uint32_t seq, uint8_t flags,
         if (flags == TCP_FLAG_ACK && !data_len && seq == conn->snd_nxt) conn->ack_now = true;
         return result;
     }
+    if (result == -90) {   /* another connection learned a smaller path MTU: smaller segments from now on, this one goes again on the timer */
+        uint16_t mss = ip_route_mss(conn->local_ip, conn->remote_ip); if (mss < conn->snd_mss) conn->snd_mss = mss;
+    }
     uint64_t now = native_clock_ns();
     conn->segs_out++;
     if (data_len) { conn->data_segs_out++; conn->bytes_sent += data_len; conn->last_data_tx_ns = now; }
@@ -1900,15 +1903,18 @@ static tcp_conn_t* tcp_exact(uint32_t local, uint16_t lport, uint32_t remote, ui
         if (c->active && c->state != TCP_LISTEN && c->local_port == lport && c->remote_port == rport && c->local_ip == local && c->remote_ip == remote) return c;
     return NULL;
 }
-/* RFC 1191 / 8201: a smaller path MTU shrinks the segment size and resends what is in flight at once. */
-void tcp_pmtu_update(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, unsigned mtu) {
-    tcp_conn_t* c = tcp_exact(local, lport, remote, rport); if (!c) return;
+/* RFC 1191 / 8201: a smaller path MTU shrinks the segment size and resends what is in flight at once. The message quotes
+ * the segment `seq`: one that is not in flight now is not ours (false; Linux tcp_v4_err). */
+bool tcp_pmtu_update(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, uint32_t seq, unsigned mtu) {
+    tcp_conn_t* c = tcp_exact(local, lport, remote, rport);
+    if (!c || seq - c->snd_una > c->snd_nxt - c->snd_una) return false;
     unsigned headers = tcp_handle6(remote) ? 60 : 40, floor = tcp_handle6(remote) ? 1220 : 536;
     unsigned mss = mtu > headers ? mtu - headers : floor;
     if (mss < floor) mss = floor;
-    if (mss >= c->snd_mss) return;
+    if (mss >= c->snd_mss) return true;
     c->snd_mss = (uint16_t)mss;
     if (c->tx_unacked) tcp_retransmit(c, false);
+    return true;
 }
 /* RFC 1122 4.2.3.9 / Linux tcp_v4_err: only a connection still in SYN_SENT is aborted by a hard ICMP error. */
 void tcp_icmp_error(uint32_t local, uint16_t lport, uint32_t remote, uint16_t rport, uint32_t seq, int error) {

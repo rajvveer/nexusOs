@@ -503,7 +503,7 @@ struct inet_rx_info {
     bool multicast;
 };
 bool inet_udp_receive(const struct inet_rx_info* info, const void* data, unsigned length); /* false: no socket (port unreachable) */
-void inet_icmp6_error(const struct ip6a* reporter, uint8_t type, uint8_t code, uint32_t info, const uint8_t* inner, unsigned length);
+bool inet_icmp6_error(const struct ip6a* reporter, uint8_t type, uint8_t code, uint32_t info, const uint8_t* inner, unsigned length);   /* true: a socket has the quoted flow */
 void inet_raw_receive(uint8_t family, const struct inet_rx_info* info, uint8_t protocol, const uint8_t* packet, unsigned length,
                       const uint8_t* payload, unsigned payload_length);
 bool inet_ping_receive(uint8_t family, const struct inet_rx_info* info, const uint8_t* message, unsigned length);
