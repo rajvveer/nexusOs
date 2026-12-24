@@ -158,7 +158,8 @@ static uint32_t quarantine_clip(uint64_t start, uint32_t len, uint64_t* resume) 
 }
 static void free_blocks(uint64_t start, uint32_t count) {
     if (!count) return;
-    if (start < ext4.first_data_block || start >= ext4.blocks || count > ext4.blocks - start) { ext4_fail("freeing an invalid block range"); return; }
+    if (start <= ext4.first_data_block || start >= ext4.blocks || count > ext4.blocks - start) { ext4_fail("freeing an invalid block range"); return; }
+    if (ext4.pending_free + count > ext4.blocks) { ext4_fail("more blocks freed than the volume has"); return; }   /* a map that names blocks again and again */
     ext4.pending_free += count;
     if (pfree_count && pfrees[pfree_count - 1].start + pfrees[pfree_count - 1].count == start &&
         pfrees[pfree_count - 1].count + (uint64_t)count < 0xFFFFFFFFu) { pfrees[pfree_count - 1].count += count; return; }
@@ -168,22 +169,24 @@ static void free_blocks(uint64_t start, uint32_t count) {
 static bool pfree_room(void) { return pfree_count + PFREE_RESERVE < PFREE_CAP; }
 
 /* ------------------------------------------------------------------ bitmaps */
+static void mark_bits(uint8_t* bm, uint32_t from, uint32_t to) {
+    for (; from < to && (from & 7); from++) bm[from >> 3] |= (uint8_t)(1 << (from & 7));
+    if (from < to) { memset(bm + (from >> 3), 0xFF, (to - from) >> 3); from += (to - from) & ~7u; }
+    for (; from < to; from++) bm[from >> 3] |= (uint8_t)(1 << (from & 7));
+}
 static void synthesize_block_bitmap(uint32_t g, uint8_t* bm) {
     memset(bm, 0, EXT4_BLOCK);
     uint64_t first = group_first(g); uint32_t n = group_blocks(g);
-    if (group_has_super(g)) for (uint32_t i = 0; i < 1 + ext4.gdt_blocks && i < n; i++) bm[i >> 3] |= (uint8_t)(1 << (i & 7));
+    if (group_has_super(g)) mark_bits(bm, 0, ext4.gdt_blocks < n ? 1 + ext4.gdt_blocks : n);
     uint32_t itb = (ext4.inodes_per_group * ext4.inode_size + EXT4_BLOCK - 1) / EXT4_BLOCK;
     for (uint32_t k = 0; k < ext4.groups; k++) {
         uint64_t marks[3] = {groups[k].block_bitmap, groups[k].inode_bitmap, groups[k].inode_table};
-        for (int m = 0; m < 3; m++) {
-            uint32_t len = m == 2 ? itb : 1;
-            for (uint32_t i = 0; i < len; i++) {
-                uint64_t blk = marks[m] + i;
-                if (blk >= first && blk - first < n) { uint32_t bit = (uint32_t)(blk - first); bm[bit >> 3] |= (uint8_t)(1 << (bit & 7)); }
-            }
+        for (int m = 0; m < 3; m++) {   /* the part inside this group (load_groups: all of it is inside the volume) */
+            uint64_t from = marks[m] > first ? marks[m] - first : 0, end = marks[m] + (m == 2 ? itb : 1);
+            if (end > first && from < n) mark_bits(bm, (uint32_t)from, end - first < n ? (uint32_t)(end - first) : n);
         }
     }
-    for (uint32_t i = n; i < EXT4_BLOCK * 8; i++) bm[i >> 3] |= (uint8_t)(1 << (i & 7));
+    mark_bits(bm, n, EXT4_BLOCK * 8);
 }
 static struct ext4_buf* block_bitmap(uint32_t g) {
     struct group* gr = &groups[g];
@@ -241,7 +244,8 @@ static int alloc_blocks(uint64_t goal, uint32_t want, uint64_t* start, uint32_t*
                 for (uint32_t x = i; x < i + len; x++) bit_set(b->data, x);
                 if (gr->flags & BG_BLOCK_UNINIT) gr->flags &= ~BG_BLOCK_UNINIT;
                 ext4_bdirty(b); ext4_brelse(b);
-                gr->free_blocks -= len; ext4.free_blocks -= len; gr->dirty = true;
+                gr->free_blocks -= len < gr->free_blocks ? len : gr->free_blocks;   /* the counters are the volume's: they may say less than the bitmap */
+                ext4.free_blocks -= len < ext4.free_blocks ? len : ext4.free_blocks; gr->dirty = true;
                 *start = group_first(g) + i; *got = len;
                 return 0;
             }
@@ -307,6 +311,10 @@ static int iget(uint32_t ino, struct inode* in) {
         uint32_t want = inode_csum(ino, in->raw), have = le16(in->raw + I_CSUM_LO);
         if (has_extra(in->raw, I_CSUM_HI + 2)) have |= (uint32_t)le16(in->raw + I_CSUM_HI) << 16; else want &= 0xFFFF;
         if (want != have) { ext4_brelse(b); in->buf = NULL; ext4_log("[EXT4] inode checksum mismatch, inode ", "", ino); return -E_FSCORRUPT; }
+    }
+    /* sizes are used as they are from here on: block numbers of a file have 32 bits */
+    if ((le32(in->raw + I_SIZE_LO) | (uint64_t)le32(in->raw + I_SIZE_HI) << 32) > EXT4_MAX_FILE_SIZE) {
+        ext4_brelse(b); in->buf = NULL; ext4_log("[EXT4] impossible file size, inode ", "", ino); return -E_FSCORRUPT;
     }
     return 0;
 }
@@ -381,7 +389,11 @@ static void fill(fat32_file_t* f, const struct inode* in, const char* name, unsi
     f->parent = parent;
 }
 
-/* ------------------------------------------------------------------ extent trees */
+/* ------------------------------------------------------------------ extent trees
+ * A damaged volume may use one block twice (a block of a tree that is also a bitmap or a piece of an inode table), so
+ * an allocation can change a node that was checked when the tree was walked: whoever uses a node's counters after an
+ * allocation checks them again (node_insert, node_delete, x_dirty). */
+#define X_NODE_MAX ((EXT4_BLOCK - 12) / 12)
 struct xlevel { struct ext4_buf* buf; uint8_t* node; int pos; };
 struct xtree { struct inode* in; int depth; struct xlevel lv[EXT_MAX_DEPTH + 2]; };
 static uint16_t x_entries(const uint8_t* node) { return le16(node + 2); }
@@ -404,12 +416,18 @@ static uint32_t x_block_csum(const struct inode* in, const uint8_t* node) {
 static void x_dirty(struct xtree* t, int level) {
     if (!level) { idirty(t->in); return; }
     uint8_t* node = t->lv[level].node;
+    if (x_max(node) > X_NODE_MAX) { ext4_fail("an extent block changed under its tree"); return; }
     if (ext4.csum) put32(node + 12 + 12 * x_max(node), x_block_csum(t->in, node));
     ext4_bdirty(t->lv[level].buf);
 }
 static bool x_header_ok(const uint8_t* node, unsigned max_limit, int expect_depth) {
     return le16(node) == EXT_MAGIC && x_entries(node) <= x_max(node) && x_max(node) && x_max(node) <= max_limit &&
            (expect_depth < 0 || x_depth(node) == expect_depth) && x_depth(node) <= EXT_MAX_DEPTH;
+}
+/* A block of a tree as it was read: header, depth and (unless the running transaction changed it) checksum. */
+static bool x_node_ok(const struct inode* in, const struct ext4_buf* b, int depth) {
+    return x_header_ok(b->data, X_NODE_MAX, depth) &&
+           (!ext4.csum || b->txn || le32(b->data + 12 + 12 * x_max(b->data)) == x_block_csum(in, b->data));
 }
 /* Position of the last entry whose key <= lblk, or -1. */
 static int x_search(uint8_t* node, uint32_t lblk) {
@@ -432,7 +450,7 @@ static int x_find(struct inode* in, uint32_t lblk, struct xtree* t) {
         struct ext4_buf* b = ext4_bread(child);
         if (!b) { t->depth = l; x_release(t); return -E_IO; }
         t->lv[l + 1].buf = b; t->lv[l + 1].node = b->data;
-        if (!x_header_ok(b->data, (EXT4_BLOCK - 12) / 12, t->depth - l - 1)) {
+        if (!x_header_ok(b->data, X_NODE_MAX, t->depth - l - 1)) {
             t->depth = l + 1; x_release(t); ext4_log("[EXT4] bad extent node, inode ", "", in->ino); return -E_FSCORRUPT;
         }
         if (ext4.csum && !b->txn && le32(b->data + 12 + 12 * x_max(b->data)) != x_block_csum(in, b->data)) {
@@ -442,7 +460,8 @@ static int x_find(struct inode* in, uint32_t lblk, struct xtree* t) {
     t->lv[t->depth].pos = x_search(t->lv[t->depth].node, lblk);
     return 0;
 }
-/* Mapping of lblk: 1 = mapped (pblk, run length from lblk, uninit), 0 = hole (run = blocks to the next extent). */
+/* Mapping of lblk: 1 = mapped (pblk, run length from lblk, uninit), 0 = hole (run = blocks to the next extent). The run
+ * is never 0, and mapped blocks are inside the volume (and never its first one, the superblock's). */
 static int x_map(struct inode* in, uint32_t lblk, uint64_t* pblk, uint32_t* run, bool* uninit) {
     struct xtree t; int error = x_find(in, lblk, &t); if (error) return error;
     uint8_t* leaf = t.lv[t.depth].node; int pos = t.lv[t.depth].pos;
@@ -450,16 +469,21 @@ static int x_map(struct inode* in, uint32_t lblk, uint64_t* pblk, uint32_t* run,
     if (pos >= 0) {
         uint8_t* e = x_entry(leaf, pos); uint32_t start = le32(e), len = x_leaf_len(e);
         if (lblk - start < len) {
-            *pblk = x_leaf_pblk(e) + (lblk - start); *run = len - (lblk - start); *uninit = x_leaf_uninit(e);
-            x_release(&t); return 1;
+            uint64_t p = x_leaf_pblk(e); bool inside = p > ext4.first_data_block && p < ext4.blocks && len <= ext4.blocks - p;
+            *pblk = p + (lblk - start); *run = len - (lblk - start); *uninit = x_leaf_uninit(e);
+            x_release(&t);
+            if (!inside) { ext4_log("[EXT4] extent outside the volume, inode ", "", in->ino); return -E_FSCORRUPT; }
+            return 1;
         }
     }
     uint64_t next = 0x100000000ULL;
     if (pos + 1 < (int)x_entries(leaf)) next = x_key(leaf, pos + 1);
     else for (int l = t.depth - 1; l >= 0; l--) if (t.lv[l].pos + 1 < (int)x_entries(t.lv[l].node)) { next = x_key(t.lv[l].node, t.lv[l].pos + 1); break; }
+    x_release(&t);
+    if (next <= lblk) { ext4_log("[EXT4] extent keys out of order, inode ", "", in->ino); return -E_FSCORRUPT; }
     *run = next - lblk > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)(next - lblk);
     *pblk = 0; *uninit = false;
-    x_release(&t); return result;
+    return result;
 }
 /* Legacy block-mapped files (read only): direct, indirect, double, triple. */
 static int bmap_legacy(struct inode* in, uint32_t lblk, uint64_t* pblk) {
@@ -475,6 +499,7 @@ static int bmap_legacy(struct inode* in, uint32_t lblk, uint64_t* pblk) {
         struct ext4_buf* b = ext4_bread(block); if (!b) return -E_IO;
         block = le32(b->data + 4 * ((lblk / span) % per)); ext4_brelse(b);
     }
+    if (block >= ext4.blocks) return -E_FSCORRUPT;
     *pblk = block; return 0;
 }
 static int map_block(struct inode* in, uint32_t lblk, uint64_t* pblk, uint32_t* run, bool* uninit) {
@@ -497,6 +522,7 @@ static void fix_keys(struct xtree* t, int level, uint32_t key) {
 }
 static int node_insert(struct xtree* t, int level, const uint8_t entry[12]) {
     uint8_t* node = t->lv[level].node; unsigned entries = x_entries(node), max = x_max(node);
+    if (!max || entries > max || max > (level ? X_NODE_MAX : 4)) { ext4_fail("an extent block changed under its tree"); return -E_FSCORRUPT; }
     uint32_t key = le32(entry);
     unsigned pos = (unsigned)(x_search(node, key) + 1);
     if (entries < max) {
@@ -568,6 +594,7 @@ static int x_insert(struct inode* in, uint32_t lblk, uint64_t pblk, uint32_t len
 /* Delete entry `pos` of node `level`; empty non-root nodes are freed and unlinked from the parent. */
 static void node_delete(struct xtree* t, int level, unsigned pos) {
     uint8_t* node = t->lv[level].node; unsigned entries = x_entries(node);
+    if (pos >= entries || entries > (level ? X_NODE_MAX : 4)) { ext4_fail("an extent block changed under its tree"); return; }
     ext4_move(x_entry(node, pos), x_entry(node, pos + 1), 12 * (entries - pos - 1));
     put16(node + 2, entries - 1);
     if (entries - 1 == 0 && level > 0) {
@@ -586,8 +613,8 @@ static void x_collapse(struct inode* in) {
         uint64_t child = x_index_child(x_entry(root, 0));
         struct ext4_buf* b = ext4_bread(child); if (!b) return;
         unsigned n = x_entries(b->data);
-        if (n > 4 || le16(b->data) != EXT_MAGIC) { ext4_brelse(b); return; }
-        uint16_t depth = x_depth(b->data);
+        uint16_t depth = x_depth(b->data);   /* one less than the root's: this ends */
+        if (n > 4 || (!n && depth) || !x_node_ok(in, b, x_depth(root) - 1)) { ext4_brelse(b); return; }
         ext4_move(x_entry(root, 0), x_entry(b->data, 0), 12 * n);
         put16(root + 2, n); put16(root + 6, depth);
         ext4_brelse(b); free_blocks(child, 1); add_blocks512(in, -8);
@@ -732,7 +759,7 @@ static void init_tail(uint8_t* blk) {
 static void dx_csum(const struct inode* dir, uint8_t* blk, unsigned count_offset) {
     if (!ext4.csum) return;
     unsigned limit = le16(blk + count_offset), count = le16(blk + count_offset + 2), tail = count_offset + limit * 8;
-    if (tail + 8 > EXT4_BLOCK) return;
+    if (tail + 8 > EXT4_BLOCK || count > limit) return;
     uint8_t zero[4] = {0, 0, 0, 0}; /* the tail is hashed with dt_checksum = 0 (e2fsprogs ext2fs_dx_csum) */
     uint32_t c = ext4_crc32c(inode_seed(dir->ino, le32(dir->raw + I_GENERATION)), blk, count_offset + count * 8);
     c = ext4_crc32c(ext4_crc32c(c, blk + tail, 4), zero, 4);
@@ -768,6 +795,22 @@ static int dir_block(struct inode* dir, uint32_t lblk, struct ext4_buf** out) {
     if (r == 0 || uninit) return -E_FSCORRUPT;
     struct ext4_buf* b = ext4_bread(pblk); if (!b) return -E_IO;
     *out = b; return 0;
+}
+
+/* Linear walks: the next block of the directory at or after *lblk; 1 found (pinned), 0 behind the last one, -errno.
+ * Holes are passed over whole and `seen` counts the steps: a directory has no more blocks than the volume, so an inode
+ * that claims terabytes, or maps the same blocks again and again, does not keep the kernel busy. */
+static int dir_next(struct inode* dir, uint32_t* lblk, uint64_t* seen, struct ext4_buf** out) {
+    uint32_t blocks = (uint32_t)(i_size(dir) / EXT4_BLOCK);
+    while (*lblk < blocks) {
+        uint64_t pblk; uint32_t run; bool uninit;
+        int r = map_block(dir, *lblk, &pblk, &run, &uninit); if (r < 0) return r;
+        if (++*seen > 2 * ext4.blocks + 2) return -E_FSCORRUPT;
+        if (r == 0 || uninit) { if (run >= blocks - *lblk) return 0; *lblk += run; continue; }
+        struct ext4_buf* b = ext4_bread(pblk); if (!b) return -E_IO;
+        *out = b; return 1;
+    }
+    return 0;
 }
 
 /* dentry cache: (directory, name) -> inode (0 = known absent) */
@@ -815,6 +858,15 @@ static unsigned dir_hash_version(const uint8_t* root) {
 static void dx_release(struct dxframe* f, int n) { for (int i = 0; i < n; i++) ext4_brelse(f[i].buf); }
 static uint32_t dx_hash_at(const uint8_t* node, unsigned count_offset, unsigned i) { return i ? le32(node + count_offset + 8 * i) : 0; }
 static uint32_t dx_block_at(const uint8_t* node, unsigned count_offset, unsigned i) { return le32(node + count_offset + 8 * i + 4); }
+/* The counters of an index node lie inside its block. Checked when a node is read, and again after an allocation (a
+ * damaged volume may use the block twice, see the extent trees). */
+static bool dx_counts_ok(const uint8_t* node, unsigned co) {
+    unsigned limit = le16(node + co), count = le16(node + co + 2);
+    return count && count <= limit && co + 8u * limit <= EXT4_BLOCK;
+}
+static bool dx_node_ok(const struct inode* dir, const struct ext4_buf* b, unsigned co) {
+    return dx_counts_ok(b->data, co) && (!ext4.csum || b->txn || dx_csum_ok(dir, b->data, co));
+}
 /* Walk the index for `hash`; frames[0..levels] filled (last one names the leaf). Returns levels+1 or <0;
  * -E_NODATA means the index is unusable and the caller should scan linearly. */
 static int dx_probe(struct inode* dir, uint32_t hash, struct dxframe* f) {
@@ -827,10 +879,8 @@ static int dx_probe(struct inode* dir, uint32_t hash, struct dxframe* f) {
     f[0].buf = b; f[0].count_offset = 32; f[0].lblk = 0;
     for (int l = 0; l <= levels; l++) {
         uint8_t* node = f[l].buf->data; unsigned co = f[l].count_offset;
-        unsigned limit = le16(node + co), count = le16(node + co + 2);
-        if (!count || count > limit || co + 8u * limit > EXT4_BLOCK || (ext4.csum && !f[l].buf->txn && !dx_csum_ok(dir, node, co))) {
-            dx_release(f, l + 1); return -E_NODATA;
-        }
+        unsigned count = le16(node + co + 2);
+        if (!dx_node_ok(dir, f[l].buf, co)) { dx_release(f, l + 1); return -E_NODATA; }
         unsigned lo = 1, hi = count - 1, pos = 0;
         while (lo <= hi && hi < count) { unsigned mid = (lo + hi) / 2; if (dx_hash_at(node, co, mid) <= hash) { pos = mid; lo = mid + 1; } else { if (!mid) break; hi = mid - 1; } }
         f[l].pos = pos;
@@ -856,6 +906,7 @@ static int dx_next(struct inode* dir, uint32_t hash, struct dxframe* f, int n) {
     for (int k = l + 1; k < n; k++) {
         struct ext4_buf* b; uint32_t child = dx_block_at(f[k - 1].buf->data, f[k - 1].count_offset, f[k - 1].pos);
         if (dir_block(dir, child, &b)) return 0;
+        if (le32(b->data) || le16(b->data + 4) != EXT4_BLOCK || !dx_node_ok(dir, b, f[k].count_offset)) { ext4_brelse(b); return 0; }
         ext4_brelse(f[k].buf); f[k].buf = b; f[k].lblk = child; f[k].pos = 0;
     }
     return (bhash & 1) && (bhash & ~1u) == hash;
@@ -881,16 +932,13 @@ static int dir_find(struct inode* dir, const char* name, unsigned len, struct dl
         }
         if (n != -E_NODATA) return n;
     }
-    uint32_t blocks = (uint32_t)(i_size(dir) / EXT4_BLOCK);
-    for (uint32_t lblk = 0; lblk < blocks; lblk++) {
-        struct ext4_buf* b; int error = dir_block(dir, lblk, &b);
-        if (error == -E_FSCORRUPT) continue; /* hole in a directory */
-        if (error) return error;
+    struct ext4_buf* b; uint64_t seen = 0; int more;
+    for (uint32_t lblk = 0; (more = dir_next(dir, &lblk, &seen, &b)) > 0; lblk++) {
         int r = scan_leaf(dir, b, name, len, loc); ext4_brelse(b);
         if (r < 0) return r;
         if (r) { loc->lblk = lblk; return 0; }
     }
-    return 0;
+    return more;
 }
 /* Put an entry into a block if it fits. */
 static bool leaf_insert(uint8_t* blk, const char* name, unsigned len, uint32_t ino, uint8_t ftype) {
@@ -915,6 +963,7 @@ static void leaf_init(uint8_t* blk) {
 }
 /* Append a new (logical) block to a directory. */
 static int dir_append_block(struct inode* dir, struct ext4_buf** out, uint32_t* lblk_out) {
+    if (i_size(dir) / EXT4_BLOCK >= ext4.blocks) return -E_FSCORRUPT;   /* larger than the volume */
     uint32_t lblk = (uint32_t)(i_size(dir) / EXT4_BLOCK);
     uint64_t goal = 0, pblk; uint32_t run, got; bool uninit;
     if (lblk && map_block(dir, lblk - 1, &goal, &run, &uninit) == 1) goal++;
@@ -934,13 +983,14 @@ static void sort_map(struct dmap* m, unsigned n) {
         m[j] = x;
     }
 }
-/* Collect live entries of a leaf (copied to SPLIT_COPY) sorted by hash into SPLIT_MAP. */
+/* Collect live entries of a leaf (copied to SPLIT_COPY) sorted by hash into SPLIT_MAP; 0 when the copy is not a valid
+ * leaf: leaf_fill relies on names that end inside their records. */
 static unsigned leaf_map(const uint8_t* blk, unsigned version, unsigned skip_dots) {
     memcpy(SPLIT_COPY, blk, EXT4_BLOCK);
     struct dmap* m = (struct dmap*)SPLIT_MAP; unsigned n = 0; uint32_t off = 0;
     while (off < EXT4_BLOCK) {
         uint32_t ino = le32(SPLIT_COPY + off), rec = le16(SPLIT_COPY + off + 4), nl = SPLIT_COPY[off + 6];
-        if (rec < 8) break;
+        if (rec < 8 || rec % 4 || off + rec > EXT4_BLOCK || (ino && 8 + nl > rec)) return 0;
         bool dot = skip_dots && ((nl == 1 && SPLIT_COPY[off + 8] == '.') || (nl == 2 && SPLIT_COPY[off + 8] == '.' && SPLIT_COPY[off + 9] == '.'));
         if (ino && !dot && !(nl == 0 && SPLIT_COPY[off + 7] == 0xDE)) {
             m[n].hash = dirhash(SPLIT_COPY + off + 8, (int)nl, version, &m[n].minor);
@@ -961,7 +1011,7 @@ static void leaf_fill(uint8_t* blk, const struct dmap* m, unsigned from, unsigne
     }
     if (from == to) put16(blk + 4, end);
 }
-/* Choose the split point (by bytes) and its index hash (bit 0 = continuation of an equal-hash run). */
+/* Choose the split point (by bytes) and its index hash (bit 0 = continuation of an equal-hash run). At least two entries. */
 static unsigned split_point(const struct dmap* m, unsigned n, uint32_t* hash2) {
     unsigned total = 0, half, size = 0, i;
     for (i = 0; i < n; i++) total += m[i].size;
@@ -974,11 +1024,13 @@ static unsigned split_point(const struct dmap* m, unsigned n, uint32_t* hash2) {
     return i;
 }
 /* Insert an index entry (hash, lblk) after position `pos` of an index node. */
-static void dx_insert_entry(uint8_t* node, unsigned co, unsigned pos, uint32_t hash, uint32_t lblk) {
+static int dx_insert_entry(uint8_t* node, unsigned co, unsigned pos, uint32_t hash, uint32_t lblk) {
     unsigned count = le16(node + co + 2);
+    if (!dx_counts_ok(node, co) || pos >= count || count >= le16(node + co)) return -E_FSCORRUPT;
     uint8_t* at = node + co + 8 * (pos + 1);
     ext4_move(at + 8, at, 8 * (count - pos - 1));
     put32(at, hash); put32(at + 4, lblk); put16(node + co + 2, count + 1);
+    return 0;
 }
 /* Convert a full single-block linear directory into an indexed one (Linux make_indexed_dir). */
 static int make_indexed(struct inode* dir, struct ext4_buf* b0) {
@@ -1024,12 +1076,17 @@ static int dx_add(struct inode* dir, const char* name, unsigned len, uint32_t in
         leaf_csum(dir, leaf->data); ext4_bdirty(leaf); ext4_brelse(leaf); dx_release(f, n); return 0;
     }
     uint8_t* node = bottom->buf->data; unsigned co = bottom->count_offset;
+    /* A leaf without room has at least two names to share out: one that has not is damaged (a record that ends
+     * behind the checksum's place). Before anything is allocated. */
+    unsigned names = leaf_map(leaf->data, version, 0);
+    if (names < 2) { error = -E_FSCORRUPT; goto out; }
     if (le16(node + co + 2) >= le16(node + co)) {
         struct ext4_buf* nb; uint32_t nl;
         unsigned limit = (EXT4_BLOCK - 8) / 8 - (ext4.csum ? 1 : 0);
         if (n == 1) { /* root full: move its entries into a new index node (second level) */
             if ((error = dir_append_block(dir, &nb, &nl))) goto out;
             uint8_t* x = nb->data; unsigned count = le16(node + co + 2);
+            if (!dx_counts_ok(node, co) || count > limit) { ext4_brelse(nb); error = -E_FSCORRUPT; goto out; }
             memset(x, 0, EXT4_BLOCK); put16(x + 4, EXT4_BLOCK);
             put16(x + 8, limit); put16(x + 10, count);
             memcpy(x + 12, node + co + 4, 4 + 8 * (count - 1));
@@ -1043,6 +1100,7 @@ static int dx_add(struct inode* dir, const char* name, unsigned len, uint32_t in
             if (le16(root + 34) >= le16(root + 32)) { error = -E_NOSPC; goto out; }
             if ((error = dir_append_block(dir, &nb, &nl))) goto out;
             unsigned count = le16(node + co + 2), keep = count / 2, move = count - keep;
+            if (!dx_counts_ok(node, co) || !keep || move > limit) { ext4_brelse(nb); error = -E_FSCORRUPT; goto out; }
             uint8_t* x = nb->data;
             memset(x, 0, EXT4_BLOCK); put16(x + 4, EXT4_BLOCK);
             put16(x + 8, limit); put16(x + 10, move);
@@ -1051,7 +1109,8 @@ static int dx_add(struct inode* dir, const char* name, unsigned len, uint32_t in
             memcpy(x + 16, node + co + 8 * (keep + 1), 8 * (move - 1));
             put16(node + co + 2, keep);
             dx_csum(dir, x, 8); ext4_bdirty(nb); dx_csum(dir, node, co); ext4_bdirty(bottom->buf);
-            dx_insert_entry(root, 32, f[0].pos, split_hash, nl); dx_csum(dir, root, 32); ext4_bdirty(f[0].buf);
+            if ((error = dx_insert_entry(root, 32, f[0].pos, split_hash, nl))) { ext4_brelse(nb); goto out; }
+            dx_csum(dir, root, 32); ext4_bdirty(f[0].buf);
             if (bottom->pos >= keep) {
                 ext4_brelse(bottom->buf); bottom->buf = nb; bottom->pos -= keep; bottom->lblk = nl; f[0].pos++; node = x;
             } else ext4_brelse(nb);
@@ -1060,14 +1119,14 @@ static int dx_add(struct inode* dir, const char* name, unsigned len, uint32_t in
     {
         struct ext4_buf* nb; uint32_t nl;
         if ((error = dir_append_block(dir, &nb, &nl))) goto out;
-        unsigned count = leaf_map(leaf->data, version, 0);
         struct dmap* m = (struct dmap*)SPLIT_MAP;
-        uint32_t hash2; unsigned split = split_point(m, count, &hash2);
-        leaf_fill(leaf->data, m, 0, split); leaf_fill(nb->data, m, split, count);
+        uint32_t hash2; unsigned split = split_point(m, names, &hash2);
+        if ((error = dx_insert_entry(node, co, bottom->pos, hash2, nl))) { ext4_brelse(nb); goto out; }
+        dx_csum(dir, node, co); ext4_bdirty(bottom->buf);
+        leaf_fill(leaf->data, m, 0, split); leaf_fill(nb->data, m, split, names);
         uint8_t* target = hash >= (hash2 & ~1u) ? nb->data : leaf->data;
         if (!leaf_insert(target, name, len, ino, ftype)) error = -E_NOSPC;
         leaf_csum(dir, leaf->data); leaf_csum(dir, nb->data); ext4_bdirty(leaf); ext4_bdirty(nb); ext4_brelse(nb);
-        dx_insert_entry(node, co, bottom->pos, hash2, nl); dx_csum(dir, node, co); ext4_bdirty(bottom->buf);
     }
 out:
     ext4_brelse(leaf); dx_release(f, n);
@@ -1076,11 +1135,8 @@ out:
 static int dir_add(struct inode* dir, const char* name, unsigned len, uint32_t ino, uint8_t ftype) {
     if ((i_flags(dir) & IFL_INDEX) && (ext4.compat & COMPAT_DIR_INDEX)) return dx_add(dir, name, len, ino, ftype);
     if (i_flags(dir) & IFL_INDEX) return -E_FSCORRUPT;
-    uint32_t blocks = (uint32_t)(i_size(dir) / EXT4_BLOCK);
-    for (uint32_t lblk = 0; lblk < blocks; lblk++) {
-        struct ext4_buf* b; int error = dir_block(dir, lblk, &b);
-        if (error == -E_FSCORRUPT) continue;
-        if (error) return error;
+    uint32_t blocks = (uint32_t)(i_size(dir) / EXT4_BLOCK), lblk; uint64_t seen = 0; struct ext4_buf* b; int error;
+    for (lblk = 0; (error = dir_next(dir, &lblk, &seen, &b)) > 0; lblk++) {
         if ((error = leaf_check(dir, b))) { ext4_brelse(b); return error; }
         if (leaf_insert(b->data, name, len, ino, ftype)) { leaf_csum(dir, b->data); ext4_bdirty(b); ext4_brelse(b); return 0; }
         if (blocks == 1 && (ext4.compat & COMPAT_DIR_INDEX) && (i_flags(dir) & IFL_EXTENTS)) {
@@ -1090,8 +1146,8 @@ static int dir_add(struct inode* dir, const char* name, unsigned len, uint32_t i
         }
         ext4_brelse(b);
     }
-    struct ext4_buf* b; uint32_t lblk;
-    int error = dir_append_block(dir, &b, &lblk); if (error) return error;
+    if (error) return error;
+    if ((error = dir_append_block(dir, &b, &lblk))) return error;
     leaf_init(b->data);
     if (!leaf_insert(b->data, name, len, ino, ftype)) error = -E_NAMETOOLONG;
     leaf_csum(dir, b->data); ext4_bdirty(b); ext4_brelse(b);
@@ -1112,22 +1168,19 @@ static int dir_set(struct inode* dir, const struct dloc* loc, uint32_t ino, uint
     return 0;
 }
 static int dir_is_empty(struct inode* dir) {
-    uint32_t blocks = (uint32_t)(i_size(dir) / EXT4_BLOCK);
-    for (uint32_t lblk = 0; lblk < blocks; lblk++) {
-        struct ext4_buf* b; int error = dir_block(dir, lblk, &b);
-        if (error == -E_FSCORRUPT) continue;
-        if (error) return error;
+    struct ext4_buf* b; uint64_t seen = 0; int error;
+    for (uint32_t lblk = 0; (error = dir_next(dir, &lblk, &seen, &b)) > 0; lblk++) {
+        if ((error = leaf_check(dir, b))) { ext4_brelse(b); return error; }
         uint8_t* blk = b->data; uint32_t off = 0;
-        while (off + 8 <= EXT4_BLOCK) {
+        while (off < EXT4_BLOCK) {
             uint32_t ino = le32(blk + off), rec = le16(blk + off + 4), nl = blk[off + 6];
-            if (rec < 8) break;
             bool dots = (nl == 1 && blk[off + 8] == '.') || (nl == 2 && blk[off + 8] == '.' && blk[off + 9] == '.');
             if (ino && !dots) { ext4_brelse(b); return 0; }
             off += rec;
         }
         ext4_brelse(b);
     }
-    return 1;
+    return error ? error : 1;
 }
 static int set_dotdot(struct inode* dir, uint32_t parent) {
     struct ext4_buf* b; int error = dir_block(dir, 0, &b); if (error) return error;
@@ -1195,9 +1248,17 @@ static int sb_set_orphan_head(uint32_t ino) {
     put32(b->data + 1024 + SB_LAST_ORPHAN, ino); ext4_bdirty(b); ext4_brelse(b);
     orphan_head_cache = ino; return 0;
 }
+/* Walks along the list end when it comes back to an inode they passed: `mark` stays behind and moves up at every power
+ * of two (Brent). */
+struct orphan_walk { uint32_t mark; uint64_t steps, move; };
+static bool orphan_step(struct orphan_walk* w, uint32_t ino) {
+    if (ino == w->mark) return false;
+    if (++w->steps > w->move) { w->mark = ino; w->move = 2 * w->move + 1; }
+    return true;
+}
 static bool on_orphan_list(uint32_t ino) {
-    uint32_t cur = sb_orphan_head(); unsigned guard = 0;
-    while (cur && guard++ < 1000000) {
+    uint32_t cur = sb_orphan_head(); struct orphan_walk w = {0, 0, 0};
+    while (cur && orphan_step(&w, cur)) {
         if (cur == ino) return true;
         struct inode in; if (iget(cur, &in)) return false;
         cur = le32(in.raw + I_DTIME); iput(&in);
@@ -1209,9 +1270,9 @@ static int orphan_add(struct inode* in) {
     return sb_set_orphan_head(in->ino);
 }
 static int orphan_del(struct inode* in) {
-    uint32_t next = le32(in->raw + I_DTIME), cur = sb_orphan_head(); unsigned guard = 0;
+    uint32_t next = le32(in->raw + I_DTIME), cur = sb_orphan_head(); struct orphan_walk w = {0, 0, 0};
     if (cur == in->ino) { put32(in->raw + I_DTIME, 0); idirty(in); return sb_set_orphan_head(next); }
-    while (cur && guard++ < 1000000) {
+    while (cur && orphan_step(&w, cur)) {
         struct inode prev; int error = iget(cur, &prev); if (error) return error;
         uint32_t after = le32(prev.raw + I_DTIME);
         if (after == in->ino) { put32(prev.raw + I_DTIME, next); idirty(&prev); iput(&prev); put32(in->raw + I_DTIME, 0); idirty(in); return 0; }
@@ -1319,7 +1380,7 @@ static int zero_partial(struct inode* in, uint64_t from, uint64_t to) {
 }
 /* Free every block of a legacy block-mapped inode (truncate to zero / release). */
 static void free_legacy_tree(uint64_t block, unsigned level) {
-    if (!block || block >= ext4.blocks) return;
+    if (!block || block >= ext4.blocks || ext4.readonly) return;   /* read-only: free_blocks found the map damaged */
     if (level) {
         struct ext4_buf* b = ext4_bread(block);
         if (b) { for (unsigned i = 0; i < EXT4_BLOCK / 4; i++) free_legacy_tree(le32(b->data + 4 * i), level - 1); ext4_brelse(b); }
@@ -1413,12 +1474,13 @@ int ext4_read_dir(const fat32_file_t* dir, uint64_t* cookie, fat32_file_t* out) 
     if (!ext4.mounted) return -E_IO;
     struct inode in; int error = iget(dir->ino, &in); if (error) return error;
     if (!is_dir_mode(i_mode(&in))) { iput(&in); return -E_NOTDIR; }
-    uint64_t size = i_size(&in), pos = *cookie;
+    uint64_t size = i_size(&in), pos = *cookie, seen = 0;
     while (pos < size) {
         uint32_t lblk = (uint32_t)(pos / EXT4_BLOCK), off = (uint32_t)(pos % EXT4_BLOCK);
-        struct ext4_buf* b; error = dir_block(&in, lblk, &b);
-        if (error == -E_FSCORRUPT) { pos = (uint64_t)(lblk + 1) * EXT4_BLOCK; continue; }
-        if (error) { iput(&in); return error; }
+        struct ext4_buf* b; error = dir_next(&in, &lblk, &seen, &b);
+        if (error < 0) { iput(&in); return error; }
+        if (!error) break;
+        if (lblk != pos / EXT4_BLOCK) off = 0;   /* it passed a hole */
         if ((error = leaf_check(&in, b))) { ext4_brelse(b); iput(&in); return error; }
         uint8_t* blk = b->data; uint32_t o = 0;
         while (o < off) { uint32_t rec = le16(blk + o + 4); if (rec < 8) break; o += rec; }
@@ -1427,6 +1489,9 @@ int ext4_read_dir(const fat32_file_t* dir, uint64_t* cookie, fat32_file_t* out) 
             if (rec < 8) break;
             bool dots = (nl == 1 && blk[o + 8] == '.') || (nl == 2 && blk[o + 8] == '.' && blk[o + 9] == '.');
             if (ino && nl && !dots) {
+                if (!valid_name((const char*)blk + o + 8, nl)) {   /* a '/' or NUL: it would name something else */
+                    ext4_brelse(b); iput(&in); ext4_log("[EXT4] impossible file name, directory ", "", dir->ino); return -E_FSCORRUPT;
+                }
                 memset(out, 0, sizeof(*out));
                 memcpy(out->name, blk + o + 8, nl); out->name[nl] = 0;
                 unsigned s = nl < 12 ? nl : 12; memcpy(out->short_name, blk + o + 8, s); out->short_name[s] = 0;
@@ -1748,7 +1813,10 @@ int64_t ext4_read(fat32_file_t* file, uint64_t offset, uint64_t length, void* bu
     if (length > size - offset) length = size - offset;
     if (length > 0x7FFFFFFFu) length = 0x7FFFFFFFu;
     uint8_t* dst = buffer;
-    if (fast_symlink(&in)) { memcpy(dst, in.raw + I_BLOCK + offset, length); iput(&in); return (int64_t)length; }
+    if (fast_symlink(&in)) {   /* the target is in the inode: 60 bytes with its end */
+        if (size < 60) memcpy(dst, in.raw + I_BLOCK + offset, length);
+        iput(&in); return size < 60 ? (int64_t)length : -E_FSCORRUPT;
+    }
     if (i_flags(&in) & IFL_INLINE_DATA) { iput(&in); return -E_OPNOTSUPP; }
     uint64_t done = 0;
     while (done < length) {
@@ -1777,7 +1845,7 @@ int ext4_file_extents(fat32_file_t* file, int (*emit)(void* context, uint64_t of
     struct inode in; int error = iget(file->ino, &in); if (error) return error;
     if ((i_mode(&in) & S_IFMT_) != S_IFREG_ || (i_flags(&in) & IFL_INLINE_DATA)) { iput(&in); return -E_INVAL; }
     uint64_t blocks = (i_size(&in) + EXT4_BLOCK - 1) / EXT4_BLOCK;
-    if (blocks > 0xFFFFFFFFULL) { iput(&in); return -E_INVAL; }
+    if (blocks > 0xFFFFFFFFULL || blocks > ext4.blocks) { iput(&in); return -E_INVAL; }   /* no holes: not more than the volume */
     for (uint64_t lblk = 0; lblk < blocks;) {
         uint64_t pblk; uint32_t run; bool uninit;
         int r = map_block(&in, (uint32_t)lblk, &pblk, &run, &uninit);
@@ -1951,10 +2019,11 @@ int ext4_seek_data(fat32_file_t* file, uint64_t offset, bool hole, uint64_t* res
     struct inode in; int error = iget(file->ino, &in); if (error) return error;
     uint64_t size = i_size(&in);
     if (offset >= size) { iput(&in); return -6; }
-    uint64_t lblk = offset / EXT4_BLOCK;
+    uint64_t lblk = offset / EXT4_BLOCK, seen = 0;
     while (lblk * EXT4_BLOCK < size) {
         uint64_t pblk; uint32_t run; bool uninit;
         int r = map_block(&in, (uint32_t)lblk, &pblk, &run, &uninit);
+        if (r >= 0 && ++seen > 2 * ext4.blocks + 2 && (i_flags(&in) & IFL_EXTENTS)) r = -E_FSCORRUPT;   /* more extents than blocks */
         if (r < 0) { iput(&in); return r; }
         bool data = r == 1 && !uninit;
         if (data != hole) { uint64_t at = lblk * EXT4_BLOCK; *result = at > offset ? at : offset; iput(&in); return 0; }
@@ -2019,6 +2088,7 @@ static unsigned xa_area(const struct inode* in) {         /* offset of the in-in
 /* Append the entries at first..end (values at base + offset, inside base_size) to xa_items. */
 static bool xa_parse(const uint8_t* first, const uint8_t* end, const uint8_t* base, unsigned base_size) {
     for (const uint8_t* e = first; e + 4 <= end && le32(e); e += xa_pad(16u + e[0])) {
+        if (e + 16 > end) return false;
         unsigned length = e[0], offset = le16(e + 2); uint32_t size = le32(e + 8);
         if (e + 16 + length > end || le32(e + 4) || size > EXT4_BLOCK || (size && offset + size > base_size)) return false;
         if (xa_count == XA_MAX || xa_used + length + size > sizeof(xa_data)) return false;
@@ -2315,17 +2385,17 @@ int ext4_unmount_clean(void) {
 
 /* ------------------------------------------------------------------ mount */
 bool ext4_probe(void) { return ext4_dev_find(); }
-static int collect_extents(struct inode* in, uint8_t* node, unsigned depth_left, struct ext4_jextent* out, unsigned* count) {
-    if (le16(node) != EXT_MAGIC) return -E_FSCORRUPT;
+/* Every block below the root holds an entry at least: with 32 extents at most, this ends whatever the tree looks like. */
+static int collect_extents(struct inode* in, uint8_t* node, int depth, struct ext4_jextent* out, unsigned* count) {
+    if (!x_header_ok(node, depth < 0 ? 4 : X_NODE_MAX, depth) || !x_entries(node)) return -E_FSCORRUPT;
     for (unsigned i = 0; i < x_entries(node); i++) {
         uint8_t* e = x_entry(node, i);
         if (!x_depth(node)) {
             if (*count >= 32) return -E_FSCORRUPT;
             out[(*count)++] = (struct ext4_jextent){le32(e), x_leaf_len(e), x_leaf_pblk(e)};
         } else {
-            if (!depth_left) return -E_FSCORRUPT;
             struct ext4_buf* b = ext4_bread(x_index_child(e)); if (!b) return -E_IO;
-            int error = collect_extents(in, b->data, depth_left - 1, out, count); ext4_brelse(b);
+            int error = collect_extents(in, b->data, x_depth(node) - 1, out, count); ext4_brelse(b);
             if (error) return error;
         }
     }
@@ -2354,9 +2424,10 @@ static int load_super(void) {
     if (ext4.first_data_block || ext4.blocks_per_group != EXT4_BLOCK * 8 || !ext4.inodes_per_group ||
         ext4.inodes_per_group > EXT4_BLOCK * 8 || ext4.inode_size < 128 || ext4.inode_size > EXT4_BLOCK ||
         (ext4.inode_size & (ext4.inode_size - 1)) || ext4.desc_size < 32 || ext4.desc_size > 1024 || (ext4.desc_size & (ext4.desc_size - 1)) ||
-        ext4.first_ino < 11 || ext4.blocks * EXT4_SECTORS_PER_BLOCK > ext4_dev_sectors()) { error = -E_INVAL; goto done; }
-    ext4.groups = (uint32_t)((ext4.blocks - ext4.first_data_block + ext4.blocks_per_group - 1) / ext4.blocks_per_group);
-    if ((uint64_t)ext4.groups * ext4.inodes_per_group != ext4.inodes) { error = -E_INVAL; goto done; }
+        ext4.first_ino < 11 || !ext4.blocks || ext4.blocks > ext4_dev_sectors() / EXT4_SECTORS_PER_BLOCK) { error = -E_INVAL; goto done; }
+    uint64_t group_count = (ext4.blocks - 1) / ext4.blocks_per_group + 1;   /* first_data_block is 0 */
+    if (group_count > 0xFFFFFFFFULL || group_count * ext4.inodes_per_group != ext4.inodes) { error = -E_INVAL; goto done; }
+    ext4.groups = (uint32_t)group_count;
     ext4.gdt_blocks = (uint32_t)(((uint64_t)ext4.groups * ext4.desc_size + EXT4_BLOCK - 1) / EXT4_BLOCK);
     ext4.inodes_per_block = EXT4_BLOCK / ext4.inode_size;
     if (le16(sb + SB_STATE) & STATE_ERROR) { vga_print("[EXT4] volume has errors: mounted read-only until it is checked\n"); ext4.readonly = true; }
@@ -2377,7 +2448,7 @@ static int load_groups(bool verify) {
         }
         decode_group(g, d); ext4_brelse(b);
         uint64_t itb = ((uint64_t)ext4.inodes_per_group * ext4.inode_size + EXT4_BLOCK - 1) / EXT4_BLOCK;
-        if (groups[g].block_bitmap >= ext4.blocks || groups[g].inode_bitmap >= ext4.blocks || groups[g].inode_table + itb > ext4.blocks) return -E_FSCORRUPT;
+        if (groups[g].block_bitmap >= ext4.blocks || groups[g].inode_bitmap >= ext4.blocks || groups[g].inode_table >= ext4.blocks || itb > ext4.blocks - groups[g].inode_table) return -E_FSCORRUPT;
     }
     return 0;
 }
@@ -2425,7 +2496,7 @@ int ext4_mount(void) {
         struct inode j; if ((error = iget(ext4.journal_ino, &j))) return error;
         struct ext4_jextent extents[32]; unsigned count = 0;
         uint64_t jblocks = i_size(&j) / EXT4_BLOCK;
-        error = (i_flags(&j) & IFL_EXTENTS) ? collect_extents(&j, j.raw + I_BLOCK, EXT_MAX_DEPTH, extents, &count) : -E_FSCORRUPT;
+        error = (i_flags(&j) & IFL_EXTENTS) ? collect_extents(&j, j.raw + I_BLOCK, -1, extents, &count) : -E_FSCORRUPT;
         iput(&j);
         if (error) { ext4_log("[EXT4] cannot map the journal", "", 0); return error; }
         bool needs = false;

@@ -16,7 +16,7 @@ static uint64_t dev_sectors;
 uint64_t ext4_dev_sectors(void) { return dev_sectors; }
 static bool range_ok(uint64_t block, uint32_t count, uint64_t* sector, uint64_t* n) {
     *sector = block * EXT4_SECTORS_PER_BLOCK; *n = (uint64_t)count * EXT4_SECTORS_PER_BLOCK;
-    return *sector < dev_sectors && *n <= dev_sectors - *sector && *n <= 0xFFFFFFFFULL;
+    return block < dev_sectors / EXT4_SECTORS_PER_BLOCK && *n <= dev_sectors - *sector && *n <= 0xFFFFFFFFULL;
 }
 
 #if __has_include("blockdev.h")
