@@ -174,7 +174,7 @@ static void aurora_wifi_refresh(void) {
             if (sscanf(l, "%17s %d %d %199s %63[^\n]", bssid, &freq, &signal, flags, ssid) < 4 || !strcmp(bssid, "bssid")) continue;
             if (!ssid[0]) continue;                                                         /* hidden */
             int k = -1; for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, ssid)) k = i;
-            if (k >= 0 && nets[k].signal >= signal) continue;                               /* the strongest BSS per SSID */
+            if (k >= 0 && (!strcmp(nets[k].bssid, current_bssid) || (nets[k].signal >= signal && strcmp(bssid, current_bssid)))) continue;   /* one row per SSID: the BSS in use (its security is what counts), else the strongest one */
             if (k < 0) { if (net_count >= MAX_NETS) continue; k = net_count++; }
             struct wifi_net* n = &nets[k]; memset(n, 0, sizeof(*n));
             snprintf(n->ssid, sizeof(n->ssid), "%s", ssid); snprintf(n->bssid, sizeof(n->bssid), "%s", bssid);
@@ -274,8 +274,9 @@ int aurora_wifi_cli(int argc, char** argv) {
     if (!strcmp(cmd, "connect") && argc >= 2) {
         if (!ensure_supplicant()) { printf("wifi: %s\n", wifi_message); return 1; }
         wpa_ok("SCAN"); sleep(2); aurora_wifi_refresh();
-        const char* security = argc >= 3 ? "WPA2/WPA3" : "Open";
-        for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, argv[1])) security = nets[i].security;
+        /* A copy: every refresh sorts the list again. With a password never an open network: anybody nearby can use its name. */
+        char security[sizeof(nets[0].security)]; snprintf(security, sizeof(security), "%s", argc >= 3 ? "WPA2/WPA3" : "Open");
+        for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, argv[1]) && (argc < 3 || strcmp(nets[i].security, "Open"))) memcpy(security, nets[i].security, sizeof(security));
         if (!wifi_connect(argv[1], argc >= 3 ? argv[2] : NULL, security)) { printf("wifi: %s\n", wifi_message); return 1; }
         for (int i = 0; i < 40; i++) { aurora_wifi_refresh(); if (!strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1])) break; usleep(500000); }
         printf("wifi connect %s security=%s state=%s bssid=%s signal=%d\n", argv[1], security, state, current_bssid, current_signal);
