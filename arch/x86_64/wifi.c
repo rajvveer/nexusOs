@@ -917,9 +917,16 @@ void wifi_tx_status(struct wifi_radio* r, uint64_t cookie, bool acked) {
     for (struct tx_wait** link = &tx_waits; *link; link = &(*link)->next) {
         struct tx_wait* w = *link; if (w->cookie != cookie) continue;
         *link = w->next; tx_wait_count--;
-        if (w->vif) nl80211_event_tx_status(w->vif, cookie, w->frame, w->length, acked);
+        nl80211_event_tx_status(w->vif, cookie, w->frame, w->length, acked);
         net_free(w, (unsigned)sizeof(*w) + w->length);
         return;
+    }
+}
+/* The interface goes: nobody is told any more how its frames ended (the radio may go before they are sent). */
+static void tx_waits_drop(struct wifi_vif* v) {
+    for (struct tx_wait** link = &tx_waits; *link;) {
+        struct tx_wait* w = *link; if (w->vif != v) { link = &w->next; continue; }
+        *link = w->next; tx_wait_count--; net_free(w, (unsigned)sizeof(*w) + w->length);
     }
 }
 int wifi_tx_mgmt(struct wifi_vif* v, const uint8_t* frame, unsigned length, unsigned freq, bool no_ack, uint64_t* cookie) {
@@ -1151,7 +1158,7 @@ int wifi_del_vif(struct wifi_vif* v) {
     struct wifi_radio* r = v->radio; if (v != r->vif2) return -22;                   /* the primary vif cannot be removed */
     vif_reset(v);
     nl80211_event_iface(v, NL80211_CMD_DEL_INTERFACE);
-    for (struct tx_wait* w = tx_waits; w; w = w->next) if (w->vif == v) w->vif = NULL;
+    tx_waits_drop(v);
     struct netdev* dev = v->dev; dev->priv = NULL;
     r->vif2 = NULL;
     netdev_unregister(dev);
@@ -1164,7 +1171,7 @@ void wifi_radio_unregister(struct wifi_radio* r) {
     if (v) {
         vif_reset(v);
         nl80211_event_iface(v, NL80211_CMD_DEL_INTERFACE);
-        for (struct tx_wait* w = tx_waits; w; w = w->next) if (w->vif == v) w->vif = NULL;
+        tx_waits_drop(v);
         struct netdev* dev = v->dev; dev->priv = NULL;
         netdev_unregister(dev);                                                    /* (drops the creation reference) */
         arena_free((uint64_t)v, sizeof(*v));
@@ -1208,6 +1215,7 @@ static struct sim_frame *sim_head, *sim_tail; static unsigned sim_queued;
 static uint64_t sim_frames, sim_dropped, sim_protected, sim_plain;   /* data frames with / without the Protected bit */
 static int sim_tx(struct wifi_radio* r, const uint8_t* frame, unsigned length, uint64_t cookie) {
     if (sim_queued >= 512) { sim_dropped++; return -11; }
+    if (length < 10) { sim_dropped++; return 0; }                                    /* (inject) no room for an address: nobody receives it */
     struct sim_frame* s = net_alloc((unsigned)sizeof(*s) + length); if (!s) { sim_dropped++; return -12; }
     s->next = NULL; s->from = r; s->freq = r->freq; s->length = length; s->signal = r->sim_signal; s->cookie = cookie;
     memcpy(s->data, frame, length);
