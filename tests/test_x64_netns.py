@@ -7,8 +7,8 @@ core  - the kernel campaign /nexus/test-netns runs arch/x86_64/netns_user.c (/bi
         lo, the same port in three namespaces, a bridge + veth pairs over raw rtnetlink (peer created in a namespace,
         a link moved and renamed), ping and verified 1 MiB TCP / UDP both ways, routing between namespaces through the
         host only with ip_forward, per-namespace sysctls, a socket keeping its namespace,
-        permissions (a user namespace's root manages only its own namespace) and hostile netlink input, 40
-        namespaces created and destroyed; the kernel then checks that every page came back. On 1 and 2 CPUs.
+        permissions (a user namespace's root manages only its own namespace) and hostile netlink input, Android's
+        network shadow, io_uring workers, 40 namespaces created and destroyed; the kernel then checks that every page came back. On 1 and 2 CPUs.
 tools - Debian's iproute2/nftables on the disk (nettools_install.py) driven through the netwire agent over QEMU's user
         network: `ip netns add/exec`, `ip link add ... type veth peer ... netns`, `ip link add br0 type bridge`,
         `ip link set X master br0`, addresses and routes inside namespaces, NAT out through the host (nft masquerade,
@@ -52,7 +52,7 @@ fatput = load('netns_fatput', ROOT / 'userland/fatput.py')
 CORE_EXPECT = ['a new namespace has only lo', 'port 7200 bound in three namespaces', 'bridge nbr0 + veth pairs',
                'ping A->B over the bridge', 'TCP 1 MiB streams verified', 'A->C routed by the host only with ip_forward=1',
                'deleting vc0 deleted', 'a socket passed out of a namespace',
-               'a user namespace\'s root manages', '40 namespaces', 'NETNS ALL PASSED', 'NETNS CAMPAIGN PASSED']
+               'a user namespace\'s root manages', 'network shadow changes nothing', 'an io_uring worker thread works', '40 namespaces', 'NETNS ALL PASSED', 'NETNS CAMPAIGN PASSED']
 # faults, and the debug kernel's reports (lockdep, KDEBUG_IO_OWNED, memdebug, watchdog: stab3)
 BAD = ('[64] FAIL', 'KERNEL_FAULT', 'USER_FAULT', '!KR:', 'KDEBUG BUG', '[64] KMEMLEAK', '[64] WATCHDOG:', 'soft lockup', 'hung task')
 

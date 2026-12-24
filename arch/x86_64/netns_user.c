@@ -6,13 +6,15 @@
  * both ways (1 MiB streams verified), routing between namespaces through the host only with ip_forward=1, per-namespace
  * sysctls and /proc/net, a socket keeping its namespace alive after every process left it,
  * deleting a veth end deleting its peer, a namespace's death deleting its veth peers, the
- * permission rules (CAP_NET_ADMIN over the namespace's owner) and hostile netlink input. The kernel compares its page
+ * permission rules (CAP_NET_ADMIN over the namespace's owner) and hostile netlink input, Android's network shadow
+ * (PR_NEXUS_NET_SHADOW: the initial namespace only), the namespace of io_uring's worker threads. The kernel compares its page
  * count before and after (every namespace, interface, socket and connection reclaimed). */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/if_link.h>
+#include <linux/io_uring.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/veth.h>
@@ -29,10 +31,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
-#include <sys/mount.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -390,6 +393,41 @@ static int part_unprivileged(void* unused) {   /* a user namespace's root: its o
     return 0;
 }
 
+static bool can_bind(const char* ip) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in a = {AF_INET, 0, {0}, {0}}; inet_pton(AF_INET, ip, &a.sin_addr);
+    bool ok = bind(s, (struct sockaddr*)&a, sizeof(a)) == 0; close(s); return ok;
+}
+#define PR_NEXUS_NET_SHADOW 0x4E585302   /* credentials.c: Android's container shares the host's network and cannot change it */
+static int part_shadow(void* unused) {
+    (void)unused; char text[16]; const char* forward = "/proc/sys/net/ipv4/ip_forward";
+    int initial = open("/proc/self/ns/net", O_RDONLY); if (initial < 0) return 130;
+    if (prctl(PR_NEXUS_NET_SHADOW, 1, 0, 0, 0) != 1) return 131;
+    if (addr_add("nbr0", "10.79.0.1", 24) || can_bind("10.79.0.1")) return 132;                /* accepted, not applied */
+    if (veth_add("sh0", "sh1", -1) || if_nametoindex("sh0")) return 133;
+    if (write_file(forward, "1") || read_file(forward, text, sizeof(text)) < 1 || text[0] != '0') return 134;
+    if (unshare(CLONE_NEWNET)) return 135;                                                     /* a namespace of its own is real */
+    if (veth_add("sh0", "sh1", -1) || !if_nametoindex("sh0")) return 136;
+    if (addr_add("sh0", "10.79.0.1", 24) || link_set("sh0", 1, -1, -1, NULL) || !can_bind("10.79.0.1")) return 137;
+    if (write_file(forward, "1") || read_file(forward, text, sizeof(text)) < 1 || text[0] != '1') return 138;
+    if (link_set("sh1", -1, -1, initial, NULL) != -EPERM || veth_add("sh2", "sh3", initial) != -EPERM) return 139;   /* nothing into the host's */
+    return 0;
+}
+static int part_uring(void* unused) {   /* a socket made by a worker thread belongs to the namespace of the ring's owner */
+    (void)unused; struct io_uring_params p; memset(&p, 0, sizeof(p));
+    int ring = (int)syscall(SYS_io_uring_setup, 4, &p); if (ring < 0 || !(p.features & IORING_FEAT_SINGLE_MMAP)) return 140;
+    size_t size = p.sq_off.array + p.sq_entries * 4, cq = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe); if (cq > size) size = cq;
+    uint8_t* r = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, ring, IORING_OFF_SQ_RING);
+    struct io_uring_sqe* e = mmap(NULL, p.sq_entries * sizeof(*e), PROT_READ | PROT_WRITE, MAP_SHARED, ring, IORING_OFF_SQES);
+    if (r == MAP_FAILED || (void*)e == MAP_FAILED) return 141;
+    memset(e, 0, sizeof(*e)); e->opcode = IORING_OP_SOCKET; e->flags = IOSQE_ASYNC; e->fd = AF_INET; e->off = SOCK_DGRAM;
+    *(uint32_t*)(r + p.sq_off.array) = 0; __atomic_store_n((uint32_t*)(r + p.sq_off.tail), 1, __ATOMIC_RELEASE);
+    if (syscall(SYS_io_uring_enter, ring, 1, 1, IORING_ENTER_GETEVENTS, NULL, 0) != 1) return 142;
+    int fd = ((struct io_uring_cqe*)(r + p.cq_off.cqes))->res; if (fd < 0) return 143;
+    struct ifreq ifr; memset(&ifr, 0, sizeof(ifr)); strcpy(ifr.ifr_name, "nbr0");               /* (only the initial namespace has nbr0) */
+    if (ioctl(fd, SIOCGIFFLAGS, &ifr) != -1 || errno != ENODEV) return 144;
+    strcpy(ifr.ifr_name, "eth0"); return ioctl(fd, SIOCGIFFLAGS, &ifr) || !(ifr.ifr_flags & IFF_UP) ? 145 : 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     /* helper modes for the tools phase (tests/netns_tools.py): `netns64 serve IP PORT COUNT TAG`, `netns64 connect IP PORT BYTES` */
@@ -496,7 +534,14 @@ int main(int argc, char** argv) {
       struct rtattr* data = nest_begin(&r.h, IFLA_INFO_DATA); attr(&r.h, VETH_INFO_PEER, "abc", 3); nest_end(&r.h, data); nest_end(&r.h, info);
       CHECK(nl_talk(&r.h) == -EINVAL && !if_nametoindex("trunc0"), "a truncated VETH_INFO_PEER is EINVAL, nothing created"); }
     PASS("a user namespace's root manages its own namespace but cannot reach the initial one; lo/bad fd/no pid/non-bridge master/truncated peer refused");
-    /* 9. many namespaces come and go */
+    /* 9. Android's network shadow; io_uring workers */
+    CHECK(in_ns(-1, part_shadow, NULL) == 0, "network shadow");
+    CHECK(read_file("/proc/sys/net/ipv4/ip_forward", text, sizeof(text)) > 0 && text[0] == '0' && !if_nametoindex("sh0") && !if_nametoindex("sh3") &&
+          can_bind("10.77.0.1") && !can_bind("10.79.0.1"), "the network shadow left the initial namespace alone");
+    PASS("Android's network shadow changes nothing in the initial namespace; in its own one it configures real interfaces and reaches no other");
+    CHECK(in_ns(a.fd, part_uring, NULL) == 0, "io_uring worker in A");
+    PASS("an io_uring worker thread works in the namespace of the ring's owner");
+    /* 10. many namespaces come and go */
     for (int i = 0; i < 40; i++) {
         struct ns t = ns_new(); char name[16]; snprintf(name, sizeof(name), "vt%d", i);
         CHECK(veth_add(name, "eth0", t.fd) == 0, "veth %s", name);
