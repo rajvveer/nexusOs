@@ -226,10 +226,11 @@ def release_time(value):
     return email.utils.mktime_tz(parsed)
 
 
-def snapshot_url(suite, date, filename):
+def snapshot_url(suite, date, filename, hours=12):
     """Fallback while snapshot.debian.org has not imported a file yet: half a day after the InRelease Date, so the URL
-    names a snapshot run after the dinstall that published it (superseded files stay in the pool longer than that)."""
-    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(release_time(date) + 12 * 3600))
+    names a snapshot run after the dinstall that published it (superseded files stay in the pool longer than that; an
+    index is replaced by the next dinstall after a few hours: debian_base.py asks for it with a smaller distance)."""
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(release_time(date) + hours * 3600))
     archive = 'debian-security' if suite == 'trixie-security' else 'debian'
     return SNAPSHOT + 'archive/%s/%s/%s' % (archive, stamp, filename)
 
