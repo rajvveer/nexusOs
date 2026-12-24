@@ -1298,7 +1298,7 @@ static struct open_file* descriptor_new(int number) {
     }
     /* (dead descriptions are freed by descriptors_prune: a walk over all of them for one to reuse cost O(n) per call) */
     struct open_file* f = (void*)arena_alloc(sizeof(struct open_file)); if (!f) return NULL;
-    memset(f, 0, sizeof(*f)); f->next = files; files = f;
+    f->next = files; files = f;   /* (arena_alloc's pages are zeroed) */
     f->fd = number; f->open = true; f->references = 1; f->id = ++descriptor_id; f->table = table;
     if ((unsigned)number < FD_INDEX_SLOTS) table->slots[number] = f; else table->big[number - FD_INDEX_SLOTS] = f;
     f->owner_uid = credentials_kernel_id(credentials_current(), false, 1); f->owner_gid = credentials_kernel_id(credentials_current(), true, 1);
