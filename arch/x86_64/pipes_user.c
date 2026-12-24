@@ -29,7 +29,11 @@ int main(int argc, char** argv) {
     CHECK(argc == 2);
     int pair[2];
     if (argv[1][0] == 'p') {
-        CHECK(pipe(pair) == 0 && close(pair[0]) == 0); write(pair[1], "x", 1); CHECK(0);
+        CHECK(pipe(pair) == 0 && close(pair[0]) == 0);
+        if (getpid() == 1) CHECK(write(pair[1], "x", 1) == -1 && errno == EPIPE);   /* no SIGPIPE ends an init (Linux SIGNAL_UNKILLABLE) */
+        pid_t child = fork(); CHECK(child >= 0);
+        if (!child) { write(pair[1], "x", 1); _exit(1); }
+        int status; CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status)); return 128 + WTERMSIG(status);
     }
     for (unsigned i = 0; i < sizeof(source); i++) source[i] = (unsigned char)(i * 31 + 5);
     pair[0] = 123; pair[1] = 456;
