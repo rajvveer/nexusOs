@@ -200,6 +200,22 @@ static void frame_painted(uint64_t now) {
 }
 static bool stats_enabled;
 static struct { unsigned paints, cursor_only, commits; uint64_t paint_ns, paint_max_ns, present_bytes, copy_ns, copy_bytes, drawn_pixels, last_report, stage_ns[3], commit_wait_ns, client_ns, first_commit, frame_sent; unsigned waits, turns; } stats;
+/* --stats (perf3): pointer input to present latency - the evdev event's kernel time (CLOCK_MONOTONIC, EVIOCSCLOCKID)
+ * to the end of the present that shows the new pointer position; 0.25 ms buckets up to 64 ms, then one overflow. */
+static uint64_t motion_event_ns, motion_read_max_ns; static uint32_t motion_hist[257]; static uint64_t motion_max_ns;   /* read: event time to read() */
+static uint64_t nanoseconds(void);
+static void motion_presented(void) {
+    if (!motion_event_ns) return;
+    uint64_t now = nanoseconds(), d = now > motion_event_ns ? now - motion_event_ns : 0; unsigned b = (unsigned)(d / 250000ULL);
+    motion_hist[b < 256 ? b : 256]++; if (d > motion_max_ns) motion_max_ns = d; motion_event_ns = 0;
+}
+static void motion_report(char* out, size_t size) {   /* "n p50 p99 max" in microseconds */
+    unsigned n = 0, p50 = 0, p99 = 0, seen = 0; for (unsigned b = 0; b < 257; b++) n += motion_hist[b];
+    for (unsigned b = 0; b < 257 && n; b++) { seen += motion_hist[b]; if (!p50 && seen * 2 >= n) p50 = (b + 1) * 250; if (!p99 && seen * 100 >= n * 99) p99 = (b + 1) * 250; }
+    snprintf(out, size, "input_present n=%u p50_us=%u p99_us=%u max_us=%llu read_max_us=%llu", n, p50, p99, (unsigned long long)(motion_max_ns / 1000),
+             (unsigned long long)(motion_read_max_ns / 1000));
+    memset(motion_hist, 0, sizeof(motion_hist)); motion_max_ns = motion_read_max_ns = 0;
+}
 static uint8_t pressed[(KEY_MAX + 8) / 8];
 static bool aurora_mode, shutting_down, desktop_focus;
 static struct surface* moving;
@@ -218,6 +234,7 @@ static void shell_motion(void);
 static void shell_click(int x,int y);
 static bool shell_key(unsigned key,int value);
 static void shell_reaped(pid_t pid);
+bool aurora_crash_reaped(int pid,int status);   /* aurora_crash.c */
 static void shell_draw(unsigned mask);
 static bool shell_element(int element,struct popup_box* bounds);
 static char** load_arguments(const char* path,const char* program,int* count);
@@ -1632,6 +1649,8 @@ static int input_event(int fd,uint32_t mask,void* data) {
             aurora_lock_activity();
             if(touch.pending)touch_dispatch((uint32_t)((uint64_t)event->time.tv_sec*1000+event->time.tv_usec/1000));
             if(!pointer_motion())pointer_update();
+            if(stats_enabled){uint64_t at=(uint64_t)event->time.tv_sec*1000000000ULL+(uint64_t)event->time.tv_usec*1000ULL,now=nanoseconds();
+                if(now>at&&now-at>motion_read_max_ns)motion_read_max_ns=now-at;if(cursor_dirty&&!motion_event_ns)motion_event_ns=at;}
         }
         else if(event->type==EV_KEY){if(touch.previous||touch.pending)touch.blocked=true;pointer_motion();pointer_button(event->code,event->value!=0);}
         else if(event->type==EV_ABS&&event->code>=NX_MT_SLOT)gesture_axis(&touch,event->code,event->value);
@@ -1992,6 +2011,7 @@ static void present(bool scene) {
     }
     cursor_x = pointer_x; cursor_y = pointer_y; cursor_shown = true; cursor_dirty = false;
     if (scene) screen_damage_count = 0;
+    if (stats_enabled) motion_presented();
 }
 static void present_cursor(void) { present(false); stats.cursor_only++; }
 /* One output's share of a paint pass: the damage inside it, drawn into its canvas in output pixels (scale k). */
@@ -2513,7 +2533,7 @@ static uint32_t shutdown_quiet;static int shutdown_stage;
 static int shutdown_forced;static uint32_t shutdown_began;
 /* With a name: whether a process whose command starts with it runs. Without: signal what Shut Down ends. */
 static bool processes(const char* name,int number){
-    if(!name&&getpid()==1){kill(-1,number);return true;}
+    if(!name&&getpid()==1){aurora_netstatus_shutdown();kill(-1,number);return true;}   /* root services: lifeline */
     DIR* proc=opendir("/proc");struct dirent* e;bool found=false;if(!proc)return false;
     while(!found&&(e=readdir(proc))){char* end;long pid=strtol(e->d_name,&end,10),parent=0;char file[64],text[512];if(*end||pid<=1||pid==(long)getpid())continue;
         snprintf(file,sizeof(file),"/proc/%ld/stat",pid);FILE* f=fopen(file,"re");if(!f)continue;
@@ -3351,6 +3371,7 @@ static void stats_report(void){
         (unsigned long long)(stats.waits?stats.commit_wait_ns/stats.waits/1000:0),(unsigned long long)(stats.turns?stats.client_ns/stats.turns/1000:0),
         stats.paints,(unsigned long long)(stats.paints?stats.paint_ns/stats.paints/1000:0),(unsigned long long)(stats.paint_max_ns/1000),
         stats.drawn_pixels/1e6,stats.present_bytes/1e6,stats.cursor_only,stats.commits,(unsigned long long)(stats.commits?stats.copy_ns/stats.commits/1000:0),stats.copy_bytes/1e6);
+    {char line[96];motion_report(line,sizeof(line));printf("[64] AURORA LATENCY %s\n",line);}
     fflush(stdout);
     uint64_t first=stats.first_commit,sent=stats.frame_sent;memset(&stats,0,sizeof(stats));stats.last_report=now;cpu_mark=cpu;stats.first_commit=first;stats.frame_sent=sent;
 }
@@ -3522,6 +3543,7 @@ static void android_session_boot(void){
     if(pid>0){printf("[64] AURORA ANDROID SESSION pid=%d size=%s density=%s\n",(int)pid,size,density);fflush(stdout);android_present=getuid()==1000;}   /* Android: the first account's */
 }
 int main(int argc,char** argv) {
+    aurora_netstatus_privsep(); /* pid 1 started as root: root services (nexus-netd), then the desktop user for good (aurora_netstatus.c) */
     bool chrome_session=argc==2&&!strcmp(argv[1],"--chrome-session");
     if(argc==1||chrome_session){int count=0;char** command=load_arguments(chrome_session?chrome_arguments("/nexus/chrome-desktop.args"):"/nexus/desktop.args",argv[0],&count);
         if(command){argc=count;argv=command;}else if(chrome_session||errno!=ENOENT){perror("desktop arguments");return 1;}}
@@ -3543,6 +3565,7 @@ int main(int argc,char** argv) {
         }
     }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
+    if(aurora_mode){void aurora_crash_boot_notice(void);aurora_crash_boot_notice();}   /* "NexusOS restarted because of a problem" (aurora_crash.c) */
     if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
@@ -3564,7 +3587,7 @@ int main(int argc,char** argv) {
                 if(aurora_mode&&aurora_session_reaped(done,result))continue;   /* a session launcher/agent (aurora_session.h) */
                 if(aurora_mode&&aurora_reader_reaped(done))continue;   /* the screen reader (aurora_reader.h) */
                 if(aurora_mode&&aurora_xwm_reaped(done,result))continue;   /* rootless Xwayland (aurora_xwm.h) */
-                if(aurora_mode){shell_reaped(done);printf("[64] AURORA CHILD EXIT pid=%ld status=%d\n",(long)done,result);fflush(stdout);if(!aurora_power_reaped(done,result)&&!wineapps_reaped(done)&&result&&!shutting_down)shell_message("An application exited. The desktop is still running.");}
+                if(aurora_mode){shell_reaped(done);printf("[64] AURORA CHILD EXIT pid=%ld status=%d\n",(long)done,result);fflush(stdout);if(!aurora_power_reaped(done,result)&&!wineapps_reaped(done)&&result&&!shutting_down&&!aurora_crash_reaped((int)done,result))shell_message("An application exited. The desktop is still running.");}   /* aurora_crash.c: crash notice + report */
                 else if(done==child&&!main_done){status=WIFEXITED(result)?WEXITSTATUS(result):1;main_done=true;}
             }
             /* Adopted installers/apps must finish even if their launching browser has closed. */

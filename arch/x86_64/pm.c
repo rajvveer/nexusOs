@@ -566,6 +566,9 @@ static int s4(void) {
     bool restored = entered == 1;
     if (restored) {   /* booted again: every driver, storage included, reprograms its device */
         say("[64] PM: restored from the hibernation image\n");
+#ifdef NEXUS_DEBUG_KERNEL
+        { void memory_debug_hibernation_restored(void); memory_debug_hibernation_restored(); }   /* stab3: free pages' poison is unknown now */
+#endif
         for (unsigned i = 0; i < device_count; i++) if (device_storage[i]) device_suspended[i] = true;
     } else { say("[64] PM: hibernation failed (error "); say_number((uint64_t)-entered); say(")\n"); hibernate_invalidate(); }
     platform_resume(restored);

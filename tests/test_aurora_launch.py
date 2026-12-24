@@ -43,9 +43,13 @@ for features,expected in [((),''),((38,),',+ssse3,+sse4.1,+sse4.2,+popcnt'),((38
         assert launcher.host_cpu_flags()==expected
 FLAGS=launcher.host_cpu_flags()
 for available in (False,True):
-    with patch.object(launcher,'whpx_available',return_value=available) as capability:
-        assert launcher.desktop_cpu_options()==(['-accel','whpx,kernel-irqchip=on','-cpu','qemu64,+rdrand'+FLAGS+launcher.whpx_security_flags()] if available else ['-cpu','max'])
+    on=['-accel','whpx,kernel-irqchip=on','-global','ICH9-LPC.disable_s3=1','-global','PIIX4_PM.disable_s3=1','-cpu','qemu64,+rdrand'+FLAGS+launcher.whpx_security_flags()]
+    with patch.object(launcher,'whpx_available',return_value=available) as capability,patch.dict(launcher.os.environ,{},clear=False) as environment:
+        environment.pop('NEXUS_WHPX_APIC',None)
+        assert launcher.desktop_cpu_options()==(on if available else ['-cpu','max']),'the local APIC in the hypervisor, without S3 (QEMU exits at S3 entry there)'
         capability.assert_called_once()
+    with patch.object(launcher,'whpx_available',return_value=available),patch.dict(launcher.os.environ,{'NEXUS_WHPX_APIC':'0'}):
+        assert launcher.desktop_cpu_options()==(['-accel','whpx,kernel-irqchip=off','-cpu','qemu64,+rdrand'+FLAGS+launcher.whpx_security_flags()] if available else ['-cpu','max']),'NEXUS_WHPX_APIC=0: QEMU userspace APIC'
 with patch.object(launcher,'whpx_available') as capability:
     assert launcher.desktop_cpu_options(True)==['-cpu','max'];capability.assert_not_called()
 class Throttling:
@@ -102,7 +106,7 @@ for action,published,available in [(a,p,c) for a,p in [('desktop',False),('deskt
         assert ('name=opt/nexus/session,string=chrome' in args)==(action=='chrome' and published)
         assert args[args.index('-cpu')+1]==('qemu64,+rdrand'+FLAGS if available else 'max')
         assert ('-accel' in args)==available
-        if available:assert args[args.index('-accel')+1]=='whpx,kernel-irqchip=on'
+        if available:assert args[args.index('-accel')+1]=='whpx,kernel-irqchip='+launcher.whpx_irqchip()
         assert args[args.index('-smp')+1]==str(launcher.desktop_cpu_count()) and 1<=launcher.desktop_cpu_count()<=4,'desktop runs on several CPUs'
         assert args[args.index('-device',args.index('-audiodev'))+1]=='AC97,audiodev=snd0' and args.count('AC97,audiodev=snd0')==1
         backend=args[args.index('-audiodev')+1].split(',')

@@ -1,7 +1,9 @@
 /* Kernel-pointer hygiene check (tests/test_x64_kptr.py), run as root in the campaign:
  *   - /proc/kallsyms lists symbols; with kptr_restrict=1 (default) every address is zero even for a CAP_SYSLOG
  *     reader, and a known kernel symbol name is present;
- *   - after writing kptr_restrict=0 the addresses become non-zero (the reader has CAP_SYSLOG);
+ *   - after writing kptr_restrict=0 the addresses become non-zero (the reader has CAP_SYSLOG); the revealed address of
+ *     native_dispatch is printed ("[64] KPTR native_dispatch=") so tests/test_x64_kaslr_boot.py can check it against
+ *     kernel.elf + the boot's KASLR slide;
  *   - /proc/sys/kernel/{kptr_restrict,dmesg_restrict} round-trip their written values. */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -46,6 +48,15 @@ int main(void) {
     if (slurp("/proc/sys/kernel/kptr_restrict", buf, sizeof(buf)) <= 0 || buf[0] != '0') return 6;
     if (slurp("/proc/kallsyms", buf, sizeof(buf)) <= 0) return 7;
     if (!any_address_nonzero(buf)) return 8;                     /* now addresses are shown */
+    for (const char* line = buf; (line = strstr(line, " native_dispatch\n")); line++) {
+        const char* start = line; while (start > buf && start[-1] != '\n') start--;
+        if (line - start == 18) {                                /* "ADDRESS16 T native_dispatch" */
+            char text[64] = "[64] KPTR native_dispatch=";
+            memcpy(text + 26, start, 16); text[42] = '\n';
+            write(1, text, 43);
+        }
+        break;
+    }
     if (writ("/proc/sys/kernel/kptr_restrict", "1\n")) return 9;
     if (writ("/proc/sys/kernel/dmesg_restrict", "0\n")) return 10;
     if (slurp("/proc/sys/kernel/dmesg_restrict", buf, sizeof(buf)) <= 0 || buf[0] != '0') return 11;

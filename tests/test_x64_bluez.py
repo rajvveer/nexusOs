@@ -12,6 +12,7 @@ from pathlib import Path
 import argparse, importlib.util, json, os, re, shutil, socket, subprocess, sys, time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 HERE = ROOT / 'arch/x86_64'
 OUT = HERE / 'out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
@@ -158,11 +159,11 @@ CASES = {'bredr': BREDR, 'le': LE, 'hostile': HOSTILE, 'bredr_smp': BREDR, 'le_s
 DEFAULT_CASES = ['bredr', 'le', 'hostile', 'bredr_smp', 'le_smp', 'hostile_smp']   # testers: run with --only testers (BlueZ's conformance suites)
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('work', nargs='?', type=Path, default=Path(r'D:\nexustest\wave2\ws_hw2_runs\bluez'))
+parser.add_argument('work', nargs='?', type=Path, default=nexus_paths.runs('bluez'))
 parser.add_argument('--tcg', action='store_true'); parser.add_argument('--qmp-port', type=int, default=4757)
 parser.add_argument('--smp', type=int, default=0, help='CPUs (default: each case its own)')
 parser.add_argument('--only', nargs='+', default=None); parser.add_argument('--script', type=Path)
-parser.add_argument('--cache', default=os.environ.get('NEXUS_BLUEZ_PKGS', r'D:\nexustest\wave2\ws_hw2_pkgs'))
+parser.add_argument('--cache', default=str(nexus_paths.cache('bluez', 'NEXUS_BLUEZ_PKGS')))
 parser.add_argument('--timeout', type=int, default=600)
 options = parser.parse_args()
 WORK = options.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)

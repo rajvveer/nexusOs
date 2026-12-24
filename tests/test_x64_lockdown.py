@@ -11,9 +11,10 @@ from pathlib import Path
 import importlib.util, shutil, subprocess, sys, time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
-WORK = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(r'C:\nexustest\native64-lockdown')
+WORK = Path(sys.argv[1]) if len(sys.argv) > 1 else nexus_paths.runs('native64-lockdown')
 WORK.mkdir(parents=True, exist_ok=True)
 fatput = importlib.util.module_from_spec(importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py'))
 importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py').loader.exec_module(fatput)

@@ -9,6 +9,7 @@ void blake2s(uint8_t* out, unsigned out_length, const void* key, unsigned key_le
 void hmac_blake2s(uint8_t out[32], const void* key, unsigned key_length, const void* data, unsigned length);
 void chacha20_xor(uint8_t* out, const uint8_t* in, unsigned length, const uint8_t key[32], uint32_t counter, const uint8_t nonce[12]);
 void hchacha20(uint8_t out[32], const uint8_t key[32], const uint8_t nonce[16]);
+void chacha20_block(uint32_t state[16], uint8_t out[64]);   /* random.c: one keystream block, state[12] += 1 */
 void poly1305(uint8_t tag[16], const uint8_t* message, unsigned length, const uint8_t key[32]);
 /* WireGuard AEAD: 96-bit nonce = 32 zero bits + little-endian counter; out = ciphertext || 16-byte tag. */
 void chacha20poly1305_encrypt(uint8_t* out, const uint8_t* in, unsigned length, const uint8_t* ad, unsigned ad_length, uint64_t counter, const uint8_t key[32]);

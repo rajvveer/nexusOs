@@ -1,0 +1,85 @@
+{
+  "comment": "kabi3 (wave 3): external conformance suites cross-built for the NexusOS guest (userland test programs, not part of the kernel). Build: C:/nexustest/wave3/ws_kabi3_tools/build_liburing.py and build_ltp.py (zig cc, x86_64-linux-gnu.2.36); run: tests/test_x64_liburing.py, tests/test_x64_ltp.py; build_rseq.py + tests/test_x64_rseqst.py for the kernel.org rseq selftests.",
+  "artifacts": [
+    {
+      "name": "liburing",
+      "version": "2.15",
+      "url": "https://github.com/axboe/liburing/archive/refs/tags/liburing-2.15.tar.gz",
+      "size": 550191,
+      "sha256": "8d052f2622dcb3678cbaee5ff582a87572672a6c0a56533cdda5b65cb636120a",
+      "license": "MIT OR LGPL-2.1 (library), GPL-2.0 (some tests); userland test programs only"
+    },
+    {
+      "name": "ltp",
+      "version": "20260930",
+      "url": "https://github.com/linux-test-project/ltp/releases/download/20260930/ltp-full-20260930.tar.xz",
+      "size": 3456624,
+      "sha256": "b9837481134fa6eabce91c2fba57d96695f81360468f83e11e6982584ad4d29d",
+      "sha256_source": "https://github.com/linux-test-project/ltp/releases/download/20260930/ltp-full-20260930.tar.xz.sha256 (matched)",
+      "license": "GPL-2.0-or-later; userland test programs only"
+    },
+    {
+      "name": "linux-rseq-selftests",
+      "version": "v6.12.1",
+      "url": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/plain/<path>?h=v6.12.1",
+      "files_sha256": {
+        "tools/testing/selftests/rseq/Makefile": "9f0ef25e5c23964652957d0a2476c274652e5c635d38367024e5d7e9f8b72e03",
+        "tools/testing/selftests/rseq/basic_percpu_ops_test.c": "f11b383112bca03998d0beb46056b502772cf245ea2156366b5ecddd056f4eca",
+        "tools/testing/selftests/rseq/basic_test.c": "15527a7e0dacbb30d569e615a0af69990739789b696df01fe9243c59580fa54e",
+        "tools/testing/selftests/rseq/compiler.h": "9aa9753d1c6536d1f1f049bacea87e875adedb4eea963e6e7c3a831bf5245c3b",
+        "tools/testing/selftests/rseq/param_test.c": "a610b221a3a9fa6bcf7bea734ba467d6d9a786d77262faa6f08493d82ae99573",
+        "tools/testing/selftests/rseq/rseq-abi.h": "a432661ac1a9f07bc5aa5c7f45eaf8e15881e1b97aa772fce57db533652c903b",
+        "tools/testing/selftests/rseq/rseq-bits-reset.h": "01261a509965d37dc68d64cfb448430dc40e372aca0c91e2baa94e7af1d5b674",
+        "tools/testing/selftests/rseq/rseq-bits-template.h": "878127eba03de897a8ac47f0a903a0bc1fc6b2c982fc27575a916470d485ace6",
+        "tools/testing/selftests/rseq/rseq-generic-thread-pointer.h": "e4975d9e89fefb89d5ada97e0063e283ccd039a9ad0fa506ab49ea3407f4da65",
+        "tools/testing/selftests/rseq/rseq-thread-pointer.h": "1943fa0b5bb70ae4a736527305d2aa6ca0d697ee3b93b5f89656f108b5503309",
+        "tools/testing/selftests/rseq/rseq-x86-bits.h": "5ba7dd43739422d069caa9418bbf3685ab68f401f5e9d0d5d986f76c6afd08f7",
+        "tools/testing/selftests/rseq/rseq-x86-thread-pointer.h": "ff16aae4c486b00b1114162caf4a35e4101b79b8570b105d817d12254bbde1fc",
+        "tools/testing/selftests/rseq/rseq-x86.h": "58d6b8e681cc0932780bbc91ec1de2241138681d740fa6b73027bdd844fcb2c8",
+        "tools/testing/selftests/rseq/rseq.c": "5d74106229d1aebb101f0f6e9865f2b70dc2e467dbb9b23dcf1ccdfcaa0cdd75",
+        "tools/testing/selftests/rseq/rseq.h": "117d18a743e7a65e19c21563ad3607808931c63209fade34643d15dbd5a70b81",
+        "tools/testing/selftests/rseq/run_param_test.sh": "a209f3f597105f0c95202fc197b9512f01a0ec97b86879143b67965282c4fb56",
+        "tools/testing/selftests/kselftest.h": "5d5720da5593490c7260d867904531b48230a4868798dcb4b34df8039a7be609"
+      },
+      "license": "GPL-2.0 / LGPL-2.1 / MIT (per file SPDX); userland test programs only",
+      "build": "C:/nexustest/wave3/ws_kabi3_tools/build_rseq.py (zig cc x86_64-linux-gnu.2.41; rseq.c linked in; ws_kabi3_tools/rseq_inc/linux/compiler.h stands in for tools/include)"
+    },
+    {
+      "name": "busybox-static",
+      "version": "1:1.37.0-6+b9 (Debian amd64)",
+      "url": "https://deb.debian.org/debian/pool/main/b/busybox/busybox-static_1.37.0-6%2Bb9_amd64.deb",
+      "size": 955316,
+      "sha256": "598a3fd92bdafc34cd81196b2952ad36e910e47a4ecf162f8ce5e8e262598e53",
+      "sha256_source": "Debian 13 (trixie) main/binary-amd64 Packages.xz from deb.debian.org (via its InRelease), SHA256 matched",
+      "member": "./usr/bin/busybox",
+      "member_sha256": "7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd",
+      "license": "GPL-2.0; userland test tool only (staged as /bin/busybox on the LTP test disk, never linked into the kernel)",
+      "use": "tests/test_x64_ltp.py --busybox <path>: /bin/kabi3 ltp links sh and the coreutils applets to it so LTP's shell tests and helpers run",
+      "extract": "C:/nexustest/wave3/ws_kabi3_tools/deb_extract.py"
+    },
+    {
+      "name": "libgcc-s1",
+      "version": "14.2.0-19 (Debian amd64, source gcc-14)",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libgcc-s1_14.2.0-19_amd64.deb",
+      "size": 72772,
+      "sha256": "3c71917b490d1a17aed43196a2787a256ecf060526cdb20216a74bedc061b150",
+      "sha256_source": "Debian 13 (trixie) main/binary-amd64 Packages.xz from deb.debian.org (via its InRelease), SHA256 matched",
+      "member": "./usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+      "member_sha256": "30c61ab012a4241bed033725a09b61f5fdd3bb7df95ee852d0b096520524c7af",
+      "license": "GPL-3.0-or-later with the GCC Runtime Library Exception; unmodified userland runtime library, never linked into the kernel",
+      "use": "arch/x86_64/runtime.py (kabi3 r3) ships it on apps64 as /lib/x86_64-linux-gnu/libgcc_s.so.1; tests/test_x64_ltp.py --libgcc <path> still stages it on the LTP disk. glibc's pthread_exit/pthread_cancel load it for unwinding and abort without it (LTP semop05, pth_str01/03, trace_sched01)",
+      "extract": "C:/nexustest/wave3/ws_kabi3_tools/deb_extract.py"
+    },
+    {
+      "name": "gcc-14-base",
+      "version": "14.2.0-19 (Debian amd64, source gcc-14)",
+      "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/gcc-14-base_14.2.0-19_amd64.deb",
+      "size": 49432,
+      "sha256": "5b6825de4263824b78c4c51f6476414f3b4e89c2ab63e81dc8b9b5501e867cf6",
+      "sha256_source": "Debian 13 (trixie) main/binary-amd64 Packages.xz from deb.debian.org (via its InRelease), SHA256 matched",
+      "member": "./usr/share/doc/gcc-14-base/copyright",
+      "license": "documentation (the libgcc license text)",
+      "use": "arch/x86_64/runtime.py: share/licenses/libgcc.txt on apps64 (libgcc-s1's /usr/share/doc/libgcc-s1 is a link to gcc-14-base's)"
+    }
+  ]
+}

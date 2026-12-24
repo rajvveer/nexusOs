@@ -101,6 +101,21 @@ void memory_file_disk_moved(const fat32_file_t* old, const fat32_file_t* moved) 
     }
     if (moved->detached && file->references == 1) { memory_file_retain(file); memory_file_release(file); }
 }
+/* ---- kabi3: an orphan got a name (O_TMPFILE + linkat, kernel.c kernel_link_tmpfile): the pages only this cache held
+ * (pinned) are dirty again, and the size and times follow, so write-back puts the file on the disk. ---- */
+void memory_file_disk_relinked(const fat32_file_t* linked) {
+    struct memory_file* file = memory_file_disk_find(linked); if (!file) return;
+    file->disk = *linked;
+    spin_acquire(&cache_lock);
+    for (struct memory_block* b = file->blocks; b; b = b->next) for (unsigned i = 0; i < 510; i++) {
+        uint64_t* frame = &b->frames[i];
+        if (!*frame || swap_entry_is(*frame) || !(*frame & PINNED)) continue;
+        *frame &= ~PINNED; __atomic_sub_fetch(&pinned_total, 1, __ATOMIC_RELAXED);
+        if (!(*frame & DIRTY)) { *frame |= DIRTY; file->dirty_pages++; dirty_total++; }
+    }
+    spin_release(&cache_lock);
+    file->metadata_dirty = true; mark_dirty_file(file);
+}
 struct memory_file* memory_file_create(unsigned flags) {
     struct memory_file* file = (void*)page_alloc(); if (!file) return NULL;
     file->references = 1; file->inode = ++next_inode; file->mode = flags & 8 ? 0666 : 0777;
@@ -261,6 +276,9 @@ static uint64_t fill_run(struct memory_file* file, struct memory_block* block, c
                 uint64_t have = bytes > i * PAGE ? bytes - i * PAGE : 0; if (have > PAGE) have = PAGE;
                 memcpy(phys_to_virt(page), writeback_buffer + i * PAGE, have);
                 fsum_check(file, index + i, page, "FILE_READAHEAD_MISMATCH");
+#ifdef NEXUS_DEBUG_KERNEL
+                if (block->frames[at + i]) { vga_print("[64] KDEBUG BUG: page cache slot filled twice: "); vga_print(file->disk.name); vga_print("\n"); }
+#endif
                 __atomic_store_n(&block->frames[at + i], page, __ATOMIC_RELEASE); file->pages++;
                 if (i) readahead_pages++;
             }

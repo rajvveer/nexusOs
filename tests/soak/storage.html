@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>soak storage</title></head>
+<body style="font:13px sans-serif"><div id="s">starting</div>
+<script>
+// Storage churn in the profile directory: IndexedDB records of 64 KiB written, read back, verified and deleted;
+// localStorage rewritten; Cache API entries from blob URLs. Exercises the browser's file I/O (SQLite/LevelDB, fsync).
+const s = document.getElementById('s'); let rounds = 0, errors = 0;
+function open() { return new Promise((ok, bad) => { const r = indexedDB.open('soak', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('blobs'); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); }); }
+async function round(db) {
+  const data = new Uint8Array(65536); for (let i = 0; i < data.length; i++) data[i] = (i + rounds) & 255;
+  await new Promise((ok, bad) => { const t = db.transaction('blobs', 'readwrite'); for (let k = 0; k < 16; k++) t.objectStore('blobs').put(data, k);
+                                  t.oncomplete = ok; t.onerror = () => bad(t.error); });
+  const back = await new Promise((ok, bad) => { const r = db.transaction('blobs').objectStore('blobs').get(7); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); });
+  if (!back || back[100] !== ((100 + rounds) & 255)) errors++;
+  await new Promise(ok => { const t = db.transaction('blobs', 'readwrite'); t.objectStore('blobs').clear(); t.oncomplete = ok; });
+  try { localStorage.setItem('soak', 'x'.repeat(100000) + rounds); } catch (e) {}
+  rounds++; s.textContent = `rounds ${rounds} errors ${errors}`;
+}
+open().then(db => setInterval(() => round(db).catch(e => { errors++; s.textContent = 'error ' + e; }), 2000)).catch(e => s.textContent = 'no indexedDB ' + e);
+</script></body></html>

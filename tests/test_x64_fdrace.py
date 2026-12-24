@@ -17,11 +17,12 @@ from pathlib import Path
 import argparse, importlib.util, re, shutil, subprocess, time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 HERE = ROOT / 'arch/x86_64'
 OUT = HERE / 'out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('work', nargs='?', type=Path, default=Path(r'D:\nexustest\wave2\ws_power2_runs\fdrace'))
+parser.add_argument('work', nargs='?', type=Path, default=nexus_paths.runs('fdrace'))
 parser.add_argument('--smp', default='1,2,4')
 parser.add_argument('--roots', default='fat,ext4')
 parser.add_argument('--modes', default='inject,natural')
