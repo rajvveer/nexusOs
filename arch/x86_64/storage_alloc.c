@@ -14,4 +14,5 @@ void storage_free(uint64_t address, uint64_t bytes) {
     if (n > pages) panic("storage page accounting underflow");
     pages -= n;
 }
-uint64_t storage_background_pages(void) { return pages; }
+uint64_t ext4b_mount_pages(void);   /* ext4_mount.c: the cache of the ext4 volume beside the root, kept from its first mount on */
+uint64_t storage_background_pages(void) { return pages + ext4b_mount_pages(); }

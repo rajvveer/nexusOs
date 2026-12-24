@@ -2479,7 +2479,7 @@ int ext4_mount(void) {
     if (!scratch) {
         uint64_t pool = memory_total_pages() * 4096;
         uint64_t cache = pool >= (1536ULL << 20) ? (32ULL << 20) : pool >= (512ULL << 20) ? (8ULL << 20) : (4ULL << 20);
-        int error = ext4_cache_init(cache); if (error) return error;
+        int error = ext4_cache_free_buffers() ? 0 : ext4_cache_init(cache); if (error) return error;   /* there already: an earlier mount got no memory below */
         uint64_t extra = SCRATCH_BLOCKS * EXT4_BLOCK + (uint64_t)(PFREE_CAP + QUARANTINE_CAP) * sizeof(struct pending_free) + (uint64_t)DCACHE_SLOTS * sizeof(struct dentry);
         uint64_t base = arena_alloc(extra); if (!base) return -E_NOMEM;
         ext4.mount_pages += (extra + 4095) / 4096;
