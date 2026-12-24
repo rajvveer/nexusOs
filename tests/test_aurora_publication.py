@@ -40,6 +40,8 @@ with tempfile.TemporaryDirectory(prefix='fixture-',dir=WORK) as directory:
     work=Path(directory).resolve();assert work.is_relative_to(WORK.resolve())
     aurora.OUT=work/'out';aurora.OUT.mkdir()
     boot=aurora.OUT/'nexus64.img';boot.write_bytes(b'fake boot used only by host fixture')
+    services={'usr/libexec/'+name:aurora.OUT/(name+'.elf') for name in ('nexus-diskd','nexus-polkitd','nexus-auth')}
+    for path in services.values():path.write_bytes(b'service '+path.name.encode())
     old_chrome=b'original Chrome executable';old_hello=b'original Hello executable'
     chrome_path='/home/nexus/Applications/chrome/opt/google/chrome/chrome'
     hello_path='/home/nexus/Applications/hello/usr/bin/hello'
@@ -112,6 +114,7 @@ with tempfile.TemporaryDirectory(prefix='fixture-',dir=WORK) as directory:
             after=aurora.manifest(disk)
             assert all(after.get(path)==entry for path,entry in before.items() if path not in ('sbin/init','nexus/desktop.args'))
             assert aurora.reserved(disk)==protected
+            assert all(after[path]['sha256']==aurora.digest(source) for path,source in services.items()),'A root service is missing'
             fs=fat.Fat32(disk)
             try:
                 prefix=publication['legacy']['guest_prefix'].lstrip('/')

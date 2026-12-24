@@ -6,6 +6,7 @@ struct builtin_app { const char *name, *label, *detail; int icon; };        /* n
 const struct builtin_app* builtin_app(const char* name);                    /* NULL: there is none */
 int app_icon_named(const char* label);                                      /* the icon of the program a notification names, -1: unknown */
 bool app_start(const char* folder, char* const argv[]);     /* folder NULL: the current one. false: errno tells why */
+bool app_start_entry(char* const argv[]);                    /* a .desktop entry's program: with Aurora's X display for X11-only ones */
 bool app_start_aurora(const char* name, const char* argument);      /* another built-in application */
 bool app_start_browser(const char* path);                   /* a local file (PDF, web page, film, music) in the web browser; false: none installed */
 bool app_open_chosen(const char* path);                     /* with the program the user chose for its type (Default Apps); false: none */

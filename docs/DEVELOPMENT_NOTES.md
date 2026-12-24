@@ -6323,3 +6323,60 @@ boot and the rollback are the ones described above ("Core updates"); new is ever
 - **Tests**: `tests/test_update_script.py` (the real script in dash on the host, a server that lies: `tests/update_server.py`;
   no VM), `tests/test_x64_update.py` (the same server with the real wget over http and https, install, trial boot, rollback),
   `tests/test_x64_update_ui.py` (Software from "Check for updates" to the restart and the new version). All make their own keys.
+## Desktop: disk service, touch, remote desktop input, capture by dma-buf, camera permission (merged 2026-12-24)
+
+This replaces what earlier sections say about users mounting USB media themselves, the USB drive's owner and BLKRRPART,
+Disk Utility on FAT32 desktops, denied camera users being stopped, and the open points dma-buf capture, wlr-screencopy,
+ConnectToEIS, touch, keysyms of other layouts, the media session and the Screenshot tool with several displays.
+
+- **Disk service** `nexus-diskd` (`nexus_diskd.c/.h`, /usr/libexec/nexus-diskd): a root process that does for the desktop
+  what udisksd does on Linux. FAT32 roots: a child of Aurora's root phase (`aurora_netstatus.c`); ext4 roots:
+  `services/nexus-diskd.service`. One request per connection on /run/nexus-diskd.sock: MOUNT, UNMOUNT, DETACH, EJECT,
+  POWEROFF, FORMAT, PARTITION, CHECK, LUKSFORMAT, UNLOCK, LOCK, HEALTH (NVMe log), LIST, PING; the format is in
+  `nexus_diskd.h`.
+- **Block devices belong to root** (`blkdev_node.c`): the desktop user has no access to raw USB drives, BLKRRPART and
+  BLKFLSBUF need CAP_SYS_ADMIN, mount(2) of a block device by a user is EPERM. The boot option
+  `mount.allow_user_block=1` brings the old mount rule back.
+- **Who may do what**: the caller is the socket peer's uid; every request is checked by `nexus-polkitd` under udisks2's
+  action names. The user at the screen (`ACTIVE[]`, prctl PR_NEXUS_SEAT) mounts, ejects, unlocks and powers off
+  removable drives without a password. Formatting, partitioning, checking, internal disks, another user's mounts and
+  unlocked volumes, and other partitions of the USB drive the system runs from need an administrator's password: the
+  service answers `AUTH-REQUIRED action`, `nexus_diskd_client.c` shows the authentication dialog and repeats the request.
+- **What the service checks itself**, whatever the client says: the node is a block device listed in /sys; the disk does
+  not hold the running system (also through dm and md; if that cannot be found out, nothing is written); the state is
+  read again after the drive's lock is held; labels follow the file system's rules; tools are started without a shell
+  and with fixed paths; mounts are always nosuid,nodev at /media/USER/LABEL. /media/USER belongs to root (0750, the
+  user's group), so nobody can swap a mount point. At most 16 requests at a time, 12 per user, 5 s to send one.
+- **Clients**: the automounter (`aurora_media.c`, never blocks, repeats while a drive is busy), Unmount and Eject in
+  Files, Disk Utility (`aurora_diskutil.c`; internal disks and LUKS now work on FAT32 desktops too) and `udisksctl`
+  (`udisksctl_user.c`: mount, unmount, unlock, lock, power-off, info, status; only where Debian's is not installed).
+  Pulling out a mounted drive unmounts it and closes its LUKS volume.
+- **Touch**: `virtio_input.c` (virtio 1.x keyboards, mice, tablets, touchscreens), multitouch slots in `evdev.c`,
+  touchscreens through uinput. Aurora (`aurora_touch.c`): wl_touch for programs that have it, else tap = click and drag;
+  two fingers scroll, three fingers sideways change the workspace.
+- **Remote desktop** (`nexus_screencast.c`): ConnectToEIS (libeis loaded at run time; media group `remotedesktop`) with
+  keyboard, pointer and touch; keysyms through the active keymap, whatever the layout; absolute motion on window
+  streams; NotifyTouch*. A session with input only shows an orange dot in the menu bar, a click ends it
+  (`aurora_remote.c`).
+- **Screen capture**: on the GPU path (`--gpu`) ext-image-copy-capture and the ScreenCast streams also take dma-bufs
+  (linear, XRGB/ARGB8888); `NEXUS_SCREENCAST_DMABUF=0` forces memfd. wlr-screencopy v3 for the same trusted programs.
+  Aurora draws with the CPU, so dma-bufs do not make sharing cheaper yet.
+- **Camera permission**: a program denied in Privacy keeps running; its open of /dev/video* fails with EACCES and a
+  stream it has ends with ENODEV (`v4l2.c`, prctl PR_NEXUS_CAMERA 0x4E585303, set by pid 1). On an older kernel it is
+  stopped as before. The rule names the program's file: a renamed copy counts as another program.
+- **Also**: PipeWire and WirePlumber for every user who signs in (`nexus_session_user.c`, ext4 installs); Screenshot on
+  every display (one file per display); installed applications (*.desktop) in Launchpad and Spotlight
+  (`aurora_wineapps.c`); programs started from there, by Open With and as login items get the X display.
+- **Updating an installed system**: the new kernel needs /usr/libexec/{nexus-diskd,nexus-polkitd} and the unit, else USB
+  drives are not mounted any more. ext4: `sysinstall.py services DISK --aurora`; FAT32: `aurora.py publish` puts them on
+  the disk. A signed update (`update_bundle.py`) carries the kernel and the desktop only: install the service first, or
+  boot with `mount.allow_user_block=1` until then.
+- **Tests**: test_x64_diskd.py (service, both roots, hostile requests, unplugging), test_x64_automount.py,
+  test_x64_usbstorage.py, test_x64_mount.py, test_aurora_diskutil.py, test_aurora_touch.py,
+  test_aurora_remotedesktop2.py (EIS), test_aurora_capture_dmabuf.py (needs a QEMU with virtio-vga-gl),
+  test_aurora_screencast.py `--gpu [--memfd]`, test_aurora_screenshot_displays.py, test_aurora_desktop_entries.py,
+  test_aurora_window_refit.py, test_aurora_privacy.py (camera, kernel option `vcam`), test_aurora_sessions.py.
+- **Limits**: no udisks2 D-Bus API, so GNOME's and KDE's disk tools find no service; one partition per drive when
+  partitioning; no SMART for SATA. ext4, NTFS and the checkers read a stick's contents in Debian's programs as root. No
+  pens, no USB multitouch screens (virtio only), no pinch gestures for programs; wlr-screencopy captures displays, not
+  windows.

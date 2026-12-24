@@ -641,7 +641,7 @@ def build(debug=False):
     make(zig, *flags, '-c', HERE / 'device.c', '-o', OUT / 'device.o')
     make(zig, *flags, '-c', HERE / 'input.c', '-o', OUT / 'input.o')
     make(zig, *flags, *[f'-Dnative_nic_{name}=rtl8139_nic_{name}' for name in ('init', 'poll', 'irq', 'rx_pending', 'rx_mode')], '-c', HERE / 'rtl8139.c', '-o', OUT / 'rtl8139-native.o')
-    usbnet = [OUT / (name + '.o') for name in ('pcidev', 'nic', 'e1000', 'xhci', 'usb', 'usbhub', 'usbhid', 'netdrv', 'rtl8169', 'hwinfo', 'pcifix', 'diag', 'diagfat', 'hwnode', 'usbclass', 'uaudio', 'uvc', 'xpad', 'v4l2', 'vcam', 'hwsysfs', 'evdev', 'uinput', 'gamepad', 'vpad', 'apic', 'bluetooth', 'bt_crypto', 'bt_alg', 'bt_mgmt', 'bt_l2cap', 'bt_smp', 'bt_rfcomm', 'mt7922fw', 'mt7922dma', 'mt7922mac', 'mt7922station', 'mt7922pci', 'btusb')]  # PCI helpers, NIC selection, Intel/Realtek NICs, USB
+    usbnet = [OUT / (name + '.o') for name in ('pcidev', 'nic', 'e1000', 'xhci', 'usb', 'usbhub', 'usbhid', 'netdrv', 'rtl8169', 'hwinfo', 'pcifix', 'diag', 'diagfat', 'hwnode', 'usbclass', 'uaudio', 'uvc', 'xpad', 'v4l2', 'vcam', 'hwsysfs', 'evdev', 'uinput', 'gamepad', 'vpad', 'apic', 'bluetooth', 'bt_crypto', 'bt_alg', 'bt_mgmt', 'bt_l2cap', 'bt_smp', 'bt_rfcomm', 'mt7922fw', 'mt7922dma', 'mt7922mac', 'mt7922station', 'mt7922pci', 'btusb', 'virtio_input')]  # PCI helpers, NIC selection, Intel/Realtek NICs, USB
     for obj in usbnet: make(zig, *flags, '-c', HERE / (obj.stem + '.c'), '-o', obj)
     make(zig, *flags, '-c', HERE / 'sound.c', '-o', OUT / 'sound.o')
     for source in ('virtio_gpu', 'drm', 'sysfs', 'kms', 'gpu_memory', 'gpu_queue', 'gpu_gsp', 'gpu_psp', 'gpu_discovery', 'gpu_firmware', 'gpu_pci'): make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o'))

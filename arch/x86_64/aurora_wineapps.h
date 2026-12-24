@@ -23,6 +23,7 @@ bool wineapps_is_android(int action);   /* an Android app (android-session's ent
 /* The listed Android app PACKAGE's icon as size x size ARGB (cached; NULL: not listed or no icon). Windows of Android
  * apps have the app_id "waydroid.<package>" (Waydroid's hwcomposer). */
 const uint32_t* wineapps_package_icon(const char* package, int size);
+bool wineapps_system(int action);       /* an installed application's .desktop entry (neither Windows nor Android) */
 /* Run a Windows file with Wine (Files: .exe/.msi/.bat/.cmd/.com/.lnk); returns the pid or -errno. */
 int wineapps_open_file(const char* path);
 bool wineapps_is_windows_file(const char* path);   /* by suffix; .exe/.com also need the MZ header */

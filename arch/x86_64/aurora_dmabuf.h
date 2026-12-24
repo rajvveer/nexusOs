@@ -19,4 +19,10 @@ bool aurora_view_get(struct wl_resource* buffer, struct aurora_view* view);
 /* Make the pixels of the area x,y,w,h (buffer coordinates) current in view->data; false if the GPU readback failed. */
 bool aurora_view_begin(struct aurora_view* view, int32_t x, int32_t y, int32_t w, int32_t h);
 void aurora_view_end(struct aurora_view* view);
+/* desk3b: dma-buf buffers as screen-capture targets. The render node's device number (dmabuf_device events); a dma-buf
+ * wl_buffer's mapping (NULL if the buffer is not one); after writing x,y,w,h, flush pushes it to the GPU resource. */
+#include <sys/types.h>
+bool aurora_dmabuf_device(dev_t* device);
+uint8_t* aurora_dmabuf_target(struct wl_resource* buffer, int* width, int* height, int* stride, uint32_t* format);
+bool aurora_dmabuf_flush(struct wl_resource* buffer, int32_t x, int32_t y, int32_t w, int32_t h);
 #endif
