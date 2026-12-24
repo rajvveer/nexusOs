@@ -77,7 +77,7 @@ try:
     done = re.search(r'DMACAP DONE passed=(\d+) failed=(\d+)', log)
     check('the client ran every check (>= 11)', done and int(done.group(1)) + int(done.group(2)) >= 11, done and done.group(0))
     check('Aurora: the virgl GPU path is up (zwp_linux_dmabuf_v1 on the render node), no upload failed',
-          '[64] AURORA DMABUF zwp_linux_dmabuf_v1 on /dev/dri/renderD128' in log and 'AURORA DMABUF upload failed' not in log, re.findall(r'[^\n]*(?:DMABUF|VIRTIO-GPU)[^\n]*', log)[:4])
+          re.search(r'\[64\] AURORA DMABUF zwp_linux_dmabuf_v1( \+ wl_drm)? on /dev/dri/renderD128', log) and 'AURORA DMABUF upload failed' not in log, re.findall(r'[^\n]*(?:DMABUF|VIRTIO-GPU)[^\n]*', log)[:4])
     check('Aurora copied into dma-buf targets on both protocols', re.search(r'AURORA CAPTURE FRAME output \S+ \d+x\d+ frames=\d+ buffer=dmabuf', log) and
           re.search(r'AURORA WLR SCREENCOPY FRAME \S+ \d+x\d+ buffer=dmabuf', log), re.findall(r'[^\n]*(?:CAPTURE FRAME|WLR SCREENCOPY FRAME)[^\n]*', log)[:6])
     check('no kernel or user fault, no virtio-gpu error', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log and 'VIRTIO-GPU error' not in log,

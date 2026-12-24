@@ -122,6 +122,8 @@ bool app_start(const char* folder, char* const argv[]) {
 bool app_start_aurora(const char* name, const char* argument) { char* argv[] = {"aurora", (char*)name, (char*)argument, NULL}; return app_start(NULL, argv); }
 bool app_start_browser(const char* path) { char* argv[] = {"browser", (char*)path, NULL}; return app_start(NULL, argv); }
 int app_open_file(const char* path) { char* argv[] = {"open", (char*)path, NULL}; return app_start(NULL, argv) ? 0 : 1; }
+bool app_open_chosen(const char* path) { (void)path; return false; }       /* no Default Apps choice */
+bool app_open_document(const char* path) { char* argv[] = {"document", (char*)path, NULL}; return app_start(NULL, argv); }
 const struct builtin_app* builtin_app(const char* name) { (void)name; return NULL; }
 #endif
 #endif

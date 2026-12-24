@@ -101,14 +101,14 @@ static void canonical(char* source, size_t size, const char* type, const char* o
 static bool mounts_read;   /* the last each_mount could read the table */
 static bool each_mount(bool (*visit)(const char*, const char*, const char*, void*), void* context) {
     FILE* f = fopen("/proc/self/mounts", "re"); mounts_read = f != NULL; if (!f) return false;
-    char line[8192], source[PATH_MAX]; bool stopped = false;
-    while (!stopped && fgets(line, sizeof(line), f)) {
+    char* line = NULL; size_t room = 0; char source[PATH_MAX]; bool stopped = false;   /* whole lines: a part of one could pass for another mount */
+    while (!stopped && getline(&line, &room, f) > 0) {
         char* s = NULL; char* d = strtok_r(line, " ", &s); char* p = strtok_r(NULL, " ", &s); char* t = strtok_r(NULL, " ", &s); char* o = strtok_r(NULL, " ", &s);
         if (!d || !p || !t) continue;
         unescape(d); unescape(p); snprintf(source, sizeof(source), "%s", d); canonical(source, sizeof(source), t, o ? o : ""); stopped = visit(source, p, t, context);
     }
-    if (ferror(f)) mounts_read = false;
-    fclose(f); return stopped;
+    if (!stopped && !feof(f)) mounts_read = false;   /* an error, not the end of the table */
+    free(line); fclose(f); return stopped;
 }
 static void disk_of(const char* name, char* disk, size_t size) {   /* sdb1 -> sdb (the sysfs link names the parent) */
     char link[160], target[512]; snprintf(link, sizeof(link), "/sys/class/block/%s", name);
