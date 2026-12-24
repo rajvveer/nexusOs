@@ -371,7 +371,7 @@ int main(int argc, char** argv) {
     if (!code && user.password == AURORA_PW_LOCKED) code = AURORA_AUTH_LOCKED;
     if (!code) {
         code = helper_verify(name, password);
-        if (code == AURORA_AUTH_UNAVAILABLE) { code = aurora_auth_verify(name, password); if (code == AURORA_AUTH_WRONG) sleep(2); }
+        if (code == AURORA_AUTH_UNAVAILABLE && stat(AURORA_HELPER, &st) && errno == ENOENT) { code = aurora_auth_verify(name, password); if (code == AURORA_AUTH_WRONG) sleep(2); }   /* (one that is there and cannot count this try, on a full disk, must not be a way around the five tries) */
         if (code == AURORA_AUTH_NO_PASSWORD) code = AURORA_AUTH_OK;   /* no password: the seat's user pressed Enter (pid 1 only) */
     }
     memset(password, 0, sizeof(password));

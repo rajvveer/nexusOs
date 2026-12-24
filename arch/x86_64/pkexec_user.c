@@ -12,7 +12,8 @@
  * /run/nexus-polkit.sock the decision is delegated to it (so a desktop policy and its agent apply; it asks the same
  * helper); otherwise pkexec applies the same rule itself through the helper. Without the helper it refuses. Only a
  * broker that runs as root (the socket's SO_PEERCRED) gets the password and is believed. On success pkexec sets the
- * target's groups, gid and uid, sanitises the environment and exec()s the program. What the caller could leave behind
+ * target's groups, gid and uid, goes to its home folder, sanitises the environment and exec()s the program (./NAME is the
+ * caller's, relative arguments mean the home folder's files). What the caller could leave behind
  * for a set-user-ID program (signals, limits, umask, closed descriptors) is put back first: privileged.h.
  *
  * Exit status: 127 not authorized / usage / target errors; 126 the program could not be run; otherwise the program's.
@@ -20,6 +21,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <grp.h>
+#include <limits.h>
 #include <poll.h>
 #include <pwd.h>
 #include <stdio.h>
@@ -107,6 +109,8 @@ int main(int argc, char** argv) {
     snprintf(shell, sizeof(shell), "SHELL=%s", tgt.shell[0] ? tgt.shell : "/bin/sh");
     int e = 0; env[e++] = path; env[e++] = home; env[e++] = user; env[e++] = logname; env[e++] = shell; env[e++] = uidbuf;
     environ = env; umask(022);
+    char full[PATH_MAX]; if (command[0][0] != '/' && strchr(command[0], '/')) { if (!realpath(command[0], full)) { fprintf(stderr, "pkexec: cannot run %s: %s\n", command[0], strerror(errno)); return 126; } command[0] = full; }
+    if (chdir(tgt.home[0] ? tgt.home : "/root") && chdir("/")) { fprintf(stderr, "pkexec: cannot leave the caller's folder: %s\n", strerror(errno)); return 126; }   /* as polkit's; the dialog shows no folder that a relative name could belong to */
     if (syscall(SYS_close_range, 3U, ~0U, 4U /* CLOSE_RANGE_CLOEXEC */)) for (int fd = 3; fd < 1024; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);   /* the program gets 0, 1 and 2 of the caller, as from polkit's pkexec */
     execvp(command[0], command);
     fprintf(stderr, "pkexec: cannot run %s: %s\n", command[0], strerror(errno));

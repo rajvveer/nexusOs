@@ -152,6 +152,21 @@ static char* without(const char* text, const char* name, const char* extra) {
     if (extra) strcat(out, extra);
     return out;
 }
+/* The numbers up to 59999 are used up: the lowest one, as useradd takes it, that no account, no group and no owner of a
+ * folder in /home has; 0: none, or that cannot be told. */
+static unsigned spare_uid(const char* passwd) {
+    static bool used[60000]; char* groups = slurp("/etc/group"); if (!groups) return 0;
+    const char* const files[] = {passwd, groups};
+    for (int i = 0; i < 2; i++) for (const char* line = files[i]; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) {
+        const char* p = line; for (int field = 0; field < 2 && p; field++) { p += strcspn(p, ":\n"); p = *p == ':' ? p + 1 : NULL; }
+        unsigned long id = p ? strtoul(p, NULL, 10) : 0; if (id < sizeof(used) / sizeof(*used)) used[id] = true;
+    }
+    free(groups); DIR* d = opendir("/home"); if (!d && errno != ENOENT) return 0;
+    for (struct dirent* e; d && (e = readdir(d));) { struct stat st; if (e->d_name[0] != '.' && !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && st.st_uid < sizeof(used) / sizeof(*used)) used[st.st_uid] = true; }
+    if (d) closedir(d);
+    for (unsigned uid = 1001; uid < sizeof(used) / sizeof(*used); uid++) if (!used[uid]) return uid;
+    return 0;
+}
 static gid_t shadow_gid(void) { struct stat st; return stat("/etc/shadow", &st) ? 0 : st.st_gid; }
 static bool set_shadow(const char* name, const char* hash) {
     char* old = slurp("/etc/shadow"); if (!old) return false;
@@ -218,6 +233,7 @@ static int cmd_useradd(const char* name, const char* full, const char* admin) {
     /* no name that a user, a system account or a group has: the account's own group of that name would be the group (sudo, wheel, docker) */
     char* passwd = slurp("/etc/passwd"); char* groups = slurp("/etc/group"); unsigned uid = passwd ? next_uid(passwd) : 0;
     bool taken = !passwd || !groups || has_line(passwd, name) || has_line(groups, name) || !strcmp(name, "sudo") || !strcmp(name, "wheel"); free(groups);
+    if (!taken && !uid) uid = spare_uid(passwd);
     if (taken || !uid) { free(passwd); return fail(AURORA_AUTH_INVALID); }
     char hash[512]; if (!aurora_make_hash(input[1], hash, sizeof(hash))) { free(passwd); return fail(AURORA_AUTH_UNAVAILABLE); }
     char line[512]; snprintf(line, sizeof(line), "%s:x:%u:%u:%s:/home/%s:/bin/bash\n", name, uid, uid, full, name);
