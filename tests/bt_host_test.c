@@ -24,12 +24,7 @@ __declspec(dllimport) int VirtualFree(void* address, size_t bytes, uint32_t type
 __declspec(dllimport) void* ConvertThreadToFiber(void* argument);
 __declspec(dllimport) void* CreateFiber(size_t stack, void (*start)(void*), void* argument);
 __declspec(dllimport) void SwitchToFiber(void* fiber);
-__declspec(dllimport) void* AddVectoredExceptionHandler(uint32_t first, int32_t (*handler)(void* pointers));
-__declspec(dllimport) uint16_t RtlCaptureStackBackTrace(uint32_t skip, uint32_t count, void** trace, uint32_t* hash);
-__declspec(dllimport) uint32_t SymSetOptions(uint32_t options);
-__declspec(dllimport) int SymInitialize(void* process, const char* path, int invade);
-__declspec(dllimport) int SymFromAddr(void* process, uint64_t address, uint64_t* offset, void* symbol);
-__declspec(dllimport) int SymGetLineFromAddr64(void* process, uint64_t address, uint32_t* offset, void* line);
+#include "host_places.h"
 
 void bluetooth_init(void); void bluetooth_poll(uint64_t now); unsigned bluetooth_live_objects(void);
 
@@ -37,16 +32,6 @@ static uint64_t now_ns = 1000000000ULL, step_ns = 1000000ULL;              /* 1 
 static uint32_t caller_uid, caller = 100; static uint64_t caller_namespace;
 static bool verbose;
 static void give_up(const char* text) { printf("BT HOST: %s\n", text); fflush(stdout); _Exit(3); }
-
-static char folder[400];                                                    /* of this program: its symbols are there */
-static void print_places(void* const* trace, unsigned n) {                  /* return addresses as functions and lines */
-    static bool ready; void* self = (void*)(int64_t)-1; if (!ready) { SymSetOptions(0x12); SymInitialize(self, folder, 1); ready = true; }
-    for (unsigned i = 0; i < n; i++) {
-        struct { uint32_t size, type; uint64_t reserved[2]; uint32_t index, bytes; uint64_t base; uint32_t flags; uint64_t value, address; uint32_t reg, scope, tag, length, capacity; char name[200]; } symbol = {.size = 88, .capacity = 199};
-        struct { uint32_t size; void* key; uint32_t number; const char* file; uint64_t address; } line = {.size = 40}; uint64_t offset; uint32_t column;
-        if (SymFromAddr(self, (uint64_t)trace[i] - 1, &offset, &symbol) && SymGetLineFromAddr64(self, (uint64_t)trace[i] - 1, &column, &line)) printf("  %s  %s:%u\n", symbol.name, line.file, line.number);
-    }
-}
 
 /* ---------- memory ---------- */
 #define PAGE 4096ULL
@@ -548,7 +533,7 @@ static int32_t crashed(void* pointers) {                                    /* s
 }
 int main(int argc, char** argv) {
     verbose = argc > 1 && !strcmp(argv[1], "-v"); AddVectoredExceptionHandler(1, crashed);
-    snprintf(folder, sizeof(folder), "%s", argv[0]); for (size_t n = strlen(folder); n && folder[n] != '/' && folder[n] != '\\'; n--) folder[n] = 0;
+    places_folder(argv[0]);
     bluetooth_init(); uint32_t first = 1, count = 200; int result = 0;
     if (argc > 3 && !strcmp(argv[1], "line")) { first = (uint32_t)atoi(argv[2]); count = (uint32_t)atoi(argv[3]); } else { result = hostile(); result |= legitimate(); }
     reached[2] = 0; for (uint32_t i = 0; i < count; i++) result |= !bad_line(first + i);

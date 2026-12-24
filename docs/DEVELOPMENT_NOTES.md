@@ -721,6 +721,12 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   channel (one radio; a cross-channel AP is refused in set_channel and wifi_start_ap). Tests: tests/test_x64_wifi2.py
   (sysfs, monitor via the netwire agent's MONCAP, GCMP connect+ARP, STA+AP concurrency + channel constraint), 1+2 CPU.
   Still a gap: an automated screenshot test of the Aurora Wi-Fi tab (its logic has headless coverage; the drawing does not).
+- **Wi-Fi without a VM**: `python -I tests/test_wifi_host.py` compiles the unchanged `wifi.c` and the data path of the RZ616
+  for the PC (`tests/wifi_host_test.c`, about 20 s, also in `tests/ci.py host`): a station, an access point and a third radio
+  that hears and sends everything, then lines of random frames (`FIRST COUNT` for other seeds). It holds the rules of the
+  security review of 2026-12-24: a frame with More Fragments or a fragment number is dropped (nothing here puts fragments
+  together, CVE-2020-26142); a key that is installed twice keeps its packet numbers (CVE-2017-13077); a peer that has had a
+  key gets no data in clear and none is taken from it, the control port (EAPOL) excepted; a pairwise key names its peer.
 - **Not done / limits**: no real Wi-Fi driver (MT7922: implement wifi_driver_ops + firmware), no CONNECT (fullmac),
   monitor/mesh/P2P, TKIP/GCMP, hardware scan offload; one interface per radio; `/sys/class/ieee80211` absent (`iw phy
   NAME` needs `phy#N`); the Network app's Wi-Fi tab drawing was not exercised by an automated GUI test (its logic is);
