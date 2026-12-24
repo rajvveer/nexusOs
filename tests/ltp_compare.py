@@ -1,4 +1,4 @@
-"""Compare two LTP result summaries of tests/test_x64_ltp.py (lock3b, wave 3b): every test that PASSed in BASE and does not
+"""Compare two LTP result summaries of tests/test_x64_ltp.py (lock3b): every test that PASSed in BASE and does not
 pass in NEW (and the reverse), per group.
 
     python -I tests/ltp_compare.py BASE_SUMMARY NEW_SUMMARY_OR_SERIAL_LOG

@@ -1,4 +1,4 @@
-/* Big-kernel-lock scalability and correctness bench (lock3b, wave 3b). tests/test_x64_lockbench.py boots this as
+/* Big-kernel-lock scalability and correctness bench (lock3b). tests/test_x64_lockbench.py boots this as
  * /sbin/init on -smp 1/2/4 (WHPX or TCG) and reads "[64] LOCKBENCH ..." lines.
  *
  * Phases (each announced by "[64] LOCKBENCH PHASE <name> begin|end"; the init sleeps 300 ms around each so the host can

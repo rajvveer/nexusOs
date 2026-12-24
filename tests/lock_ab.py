@@ -1,4 +1,4 @@
-"""Interleaved before/after runs for the big-kernel-lock split (lock3b, wave 3b).
+"""Interleaved before/after runs for the big-kernel-lock split (lock3b).
 
     python -I tests/lock_ab.py WORK --base BASE_TREE [--new NEW_TREE] --disk DESKTOP_IMG [--rounds 2] [--smp 1,2,4]
         [--parts desktop,lockbench] [--boots idle,desktop,chrome,firefox] [--qmp-port 4900] [--http-port 9300]
@@ -6,10 +6,9 @@
 Each round runs every part for base and new (the order alternates: base,new then new,base), so host-load drift hits both
 alike: tests/perf_desktop.py (--perfprof: big-lock wait/hold per second per boot, Chrome start/loaded-page cursor
 latency, Firefox start) and tests/test_x64_lockbench.py (--perfprof: per-call scalability, hackbench, make -j4 wall
-times on every -smp value, BKL wait per phase). Host load is recorded with every run (tests/hostload.py) and runs never
-start while D:\\nexustest\\wave3\\QUIET_HOST.txt exists (the lead's measurement window). WORK/ab.json holds every value
-and the medians; a summary table is printed. --base/--new select the kernel images (out/ of that tree); the harness
-programs come from this tree."""
+times on every -smp value, BKL wait per phase). Host load is recorded with every run and no run starts while the host is
+to be left alone (tests/hostload.py quiet_window). WORK/ab.json holds every value and the medians; a summary table is
+printed. --base/--new select the kernel images (out/ of that tree); the harness programs come from this tree."""
 from pathlib import Path
 import argparse
 import json

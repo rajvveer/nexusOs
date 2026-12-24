@@ -1,4 +1,4 @@
-"""Big-kernel-lock scalability and correctness (lock3b, wave 3b): arch/x86_64/lockbench_user.c booted as /sbin/init.
+"""Big-kernel-lock scalability and correctness (lock3b): arch/x86_64/lockbench_user.c booted as /sbin/init.
 
     python -I tests/test_x64_lockbench.py WORK [--tree TREE] [--smp 1,2,4] [--accel whpx|tcg] [--phases micro,race,unlocked,hackbench,build]
         [--perfprof] [--debug] [--repeat N] [--qmp-port 4900] [--label NAME] [--quick] [--strict-scale X]

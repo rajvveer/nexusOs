@@ -1,17 +1,19 @@
-"""Host load recorder for performance runs (lock3b, wave 3b): a background thread samples the host's CPU busy % every
-`interval` seconds (GetSystemTimes) and lists the other QEMU processes (other agents' VMs, the user's emulator: their
--smp counts; never touched), so every measurement carries the load it was taken under.
+"""Host load recorder for performance runs (lock3b): a background thread samples the host's CPU busy % every `interval`
+seconds (GetSystemTimes) and lists the other QEMU processes (their -smp counts; never touched), so every measurement
+carries the load it was taken under. quiet_window(): NEXUS_QUIET_HOST names a file and that file exists (somebody needs
+the host: no VM is started, no numbers are taken), unless its first line is "owner=<NEXUS_QUIET_OWNER>".
 
     load = HostLoad(); load.start(); ...; mark = load.mark(); ...; load.summary(mark)  -> {'mean_pct', 'max_pct', 'samples', ...}
 """
 import ctypes
-import os
 import re
 import subprocess
 import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
+
+import nexus_paths
 
 
 def _times():
@@ -34,22 +36,13 @@ def other_vms(exclude=''):
     return ','.join(vms) if vms else 'none'
 
 
-QUIET_FILE = Path(r'D:\nexustest\wave3\QUIET_HOST.txt')
-
-
-def quiet_owner():
-    """The owner named on the quiet file's first line ("owner=NAME": that agent alone may run VMs), '' for none."""
-    try: first = QUIET_FILE.read_text(errors='replace').splitlines()[0].strip()
-    except (OSError, IndexError): return ''
-    return first[6:].strip() if first.startswith('owner=') else ''
-
-
 def quiet_window():
-    """True while the lead's quiet-host window is on (no new VM may start, no numbers may be taken) - unless the window
-    is granted to this agent (first line "owner=NAME" and env NEXUS_QUIET_OWNER=NAME)."""
-    if not QUIET_FILE.exists(): return False
-    me = os.environ.get('NEXUS_QUIET_OWNER', '')
-    return not (me and quiet_owner() == me)
+    """True while the host is to be left alone (see above)."""
+    name = nexus_paths.setting('NEXUS_QUIET_HOST'); owner = nexus_paths.setting('NEXUS_QUIET_OWNER', '')
+    if not name or not Path(name).exists(): return False
+    try: first = Path(name).read_text(errors='replace').splitlines()[0].strip()
+    except (OSError, IndexError): first = ''
+    return not (owner and first == 'owner=' + owner)
 
 
 class HostLoad:
@@ -70,7 +63,7 @@ class HostLoad:
     def summary(self, since=0.0, until=None, exclude=''):
         rows = [v for t, v in self.samples if t >= since and (until is None or t <= until)]
         out = {'samples': len(rows), 'mean_pct': round(sum(rows) / len(rows), 1) if rows else None,
-               'max_pct': round(max(rows), 1) if rows else None, 'quiet_window': quiet_window(), 'quiet_owner': quiet_owner()}
+               'max_pct': round(max(rows), 1) if rows else None, 'quiet_window': quiet_window()}
         if exclude is not None: out['other_vms_smp'] = other_vms(exclude)
         return out
 
