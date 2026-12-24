@@ -12,6 +12,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -433,6 +434,21 @@ static void case_buffers(void) {
     stop(f); CHECK(!memcmp(bytes(f, first) + 100, "0123456789", 10) && patterned(bytes(f, first), first->seed, 0, 100) && patterned(bytes(f, first), first->seed, 110, 4096)); drop(f);
 }
 
+/* ---------------- pid 1 ---------------- */
+/* It is the desktop on a real system, one thread for every program, and no signal ends it: it waits two seconds for an answer,
+ * and not at all while the daemon has not answered anything since. (main() runs this in its own process, which is pid 1.) */
+static sigjmp_buf after_bus;
+static void on_bus(int number) { (void)number; siglongjmp(after_bus, 1); }
+static void first_process(void) {
+    struct fs* f = make("a"); put(f, 1, "slow", S_IFREG | 0600, 12288, 9); start(f, ""); struct sigaction bus = {.sa_handler = on_bus}, was; sigaction(SIGBUS, &bus, &was);
+    uint8_t *m = map_file(at(f, "slow"), 12288, PROT_READ, MAP_SHARED), b[16]; int fd = open(at(f, "slow"), O_RDONLY); CHECK(fd >= 0); f->hang[FUSE_READ] = 1;
+    int64_t begun = now(); if (!sigsetjmp(after_bus, 1)) { peek(m); CHECK(!"a page came without an answer"); }
+    int64_t took = now() - begun; if (took < 1900 || took > 10000) { dprintf(1, "[64] FUSE FAIL first: the page fault took %lld ms\n", (long long)took); failures++; }
+    begun = now(); CHECK(pread(fd, b, 16, 8192) == -1 && errno != EINTR); CHECK(now() - begun < 1000);
+    let_go(f); CHECK(WAIT(pread(fd, b, 16, 8192) == 16, 5000) && b[0] == pattern(9, 8192) && b[15] == pattern(9, 8207));   /* it answers again */
+    close(fd); munmap(m, 12288); sigaction(SIGBUS, &was, NULL); stop(f); drop(f);
+}
+
 /* ---------------- umount -l under a waiting read and lookup; the end of such a mount when the daemon is silent ---------------- */
 static void read_late(struct fs* f, int how) { (void)how; int fd = open(at(f, "slow-a"), O_RDONLY); CHECK(fd >= 0 && read(fd, data, 5000) == 4096 && patterned(data, 14, 0, 4096)); close(fd); }
 static void stat_late(struct fs* f, int how) { (void)how; struct stat st; int r = stat(at(f, "slow-b"), &st); CHECK(!r || errno == ENOENT || errno == ENOTCONN || errno == EIO); }
@@ -628,6 +644,12 @@ static void clean(const char* name) {   /* after a case that failed: nothing of 
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "exit42")) return 42;
     char only[64] = ""; int fd = open("/nexus/fuse-only", O_RDONLY); if (fd >= 0) { ssize_t n = read(fd, only, sizeof(only) - 1); only[n > 0 ? n : 0] = 0; only[strcspn(only, "\r\n")] = 0; close(fd); }
+    if (!only[0] || !strcmp(only, "first")) {
+        testing = "first"; dprintf(1, "[64] FUSE RUN: first\n"); CHECK(getpid() == 1); first_process();
+        if (failures) return 1;
+        dprintf(1, "[64] FUSE PASS: first\n");
+        testing = "main";
+    }
     umask(022); static char before[32768], after[32768]; mount_list(before, sizeof(before)); int processes = count_processes(), bad = 0; prctl(PR_SET_CHILD_SUBREAPER, 1); signal(SIGPIPE, SIG_IGN);
     for (int group = 0; group < 2; group++) {
         pid_t running[CASES] = {0}; int64_t begun[CASES], left = 0;

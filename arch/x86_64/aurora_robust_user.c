@@ -1,6 +1,5 @@
 /* A Wayland client that does what no program should (tests/test_aurora_robust.py): requests on objects whose surface is
- * gone, sizes, counts and depths without measure, a picture that shrinks or whose file never answers, a screenshot into a
- * pipe. Aurora is pid 1, so it may end such a connection but must live on and keep answering the others.
+ * gone, sizes, counts and depths without measure, a picture that shrinks, a screenshot into a pipe. Aurora is pid 1, so it may end such a connection but must live on and keep answering the others.
  *
  * Every case runs in a child process with a connection of its own. It prints what that connection came to
  *     [64] ROBUST CASE <name> pid=<pid> alive | refused errno=<errno> [<interface> <code>]
@@ -18,15 +17,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include <linux/fuse.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 
@@ -166,45 +162,6 @@ static void pictures_many(struct connection* c) {   /* 64 MB each */
     for (int i = 0; i < 100; i++) { show(wl_compositor_create_surface(c->compositor), buffer, 4096, 4096); if (!more(c)) return; }
 }
 
-/* A file system with one file whose content never comes. From the first read on its daemon answers pid 1 nothing at all (this
- * process still gets its answers: it closes its own descriptors of that file). */
-static void fuse_reply(int fd, uint64_t unique, int error, void* data, size_t size) {
-    struct fuse_out_header head = {.len = (uint32_t)(sizeof(head) + size), .error = error, .unique = unique};
-    struct iovec parts[2] = {{&head, sizeof(head)}, {data, size}}; if (writev(fd, parts, size ? 2 : 1) < 0) perror("robust: /dev/fuse");
-}
-static void fuse_attributes(struct fuse_attr* a, uint64_t node) {
-    a->ino = node; a->mode = node == 1 ? S_IFDIR | 0700 : S_IFREG | 0600; a->nlink = node == 1 ? 2 : 1; a->size = node == 1 ? 0 : 1 << 20; a->blocks = a->size / 512; a->blksize = 4096;
-    a->uid = getuid(); a->gid = getgid();
-}
-static void fuse_daemon(int fd) {
-    static _Alignas(8) char in[1 << 20]; bool silent = false;
-    for (;;) {
-        ssize_t n = read(fd, in, sizeof(in));
-        if (n < 0 && (errno == EINTR || errno == ENOENT)) continue;
-        if (n < (ssize_t)sizeof(struct fuse_in_header)) _exit(0);
-        struct fuse_in_header* h = (void*)in; const char* name = in + sizeof(*h);
-        if (h->opcode == FUSE_READ && !silent) { silent = true; printf("[64] ROBUST FUSE read by pid=%u: no answer\n", h->pid); fflush(stdout); }
-        if (h->opcode == FUSE_READ || (silent && h->pid == 1) || h->opcode == FUSE_FORGET || h->opcode == FUSE_BATCH_FORGET || h->opcode == FUSE_INTERRUPT) continue;
-        if (h->opcode == FUSE_INIT) { struct fuse_init_out out = {.major = 7, .minor = 31, .max_write = 65536}; fuse_reply(fd, h->unique, 0, &out, sizeof(out)); }
-        else if (h->opcode == FUSE_LOOKUP && !strcmp(name, "pool")) { struct fuse_entry_out out = {.nodeid = 2, .entry_valid = 3600, .attr_valid = 3600}; fuse_attributes(&out.attr, 2); fuse_reply(fd, h->unique, 0, &out, sizeof(out)); }
-        else if (h->opcode == FUSE_LOOKUP) fuse_reply(fd, h->unique, -ENOENT, NULL, 0);
-        else if (h->opcode == FUSE_GETATTR) { struct fuse_attr_out out = {.attr_valid = 3600}; fuse_attributes(&out.attr, h->nodeid); fuse_reply(fd, h->unique, 0, &out, sizeof(out)); }
-        else if (h->opcode == FUSE_OPEN) { struct fuse_open_out out = {.fh = 1}; fuse_reply(fd, h->unique, 0, &out, sizeof(out)); }
-        else fuse_reply(fd, h->unique, h->opcode == FUSE_FLUSH || h->opcode == FUSE_RELEASE || h->opcode == FUSE_ACCESS ? 0 : -ENOSYS, NULL, 0);
-    }
-}
-static pid_t daemon_pid; static char fuse_point[] = "/tmp/robust-fuse-XXXXXX";
-static void fuse_pool(struct connection* c) {
-    struct window top; open_top(c, &top, 256, 256);
-    int device = open("/dev/fuse", O_RDWR | O_CLOEXEC); char options[128]; CHECK(device >= 0 && mkdtemp(fuse_point));
-    snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=%u,group_id=%u", device, getuid(), getgid());
-    CHECK(!mount("robust", fuse_point, "fuse", MS_NOSUID | MS_NODEV, options));
-    daemon_pid = fork(); CHECK(daemon_pid >= 0); if (!daemon_pid) fuse_daemon(device);
-    close(device); char path[64]; snprintf(path, sizeof(path), "%s/pool", fuse_point);
-    int fd = open(path, O_RDWR | O_CLOEXEC); CHECK(fd >= 0); show(top.surface, picture(c, fd, 256, 256), 256, 256);
-    wl_display_flush(c->display);   /* fd stays open: closing it asks the daemon, too */
-}
-
 /* "frame": a picture of the screen, into a descriptor of the asker. Aurora must not write into one that can make it wait. */
 static void control(int fd, const char* command, char* reply, size_t size) {
     const char* runtime = getenv("XDG_RUNTIME_DIR"); struct sockaddr_un address = {.sun_family = AF_UNIX};
@@ -235,7 +192,7 @@ static const struct { const char* name; void (*run)(struct connection* c); enum 
     {"popup-gone", popup_gone, EITHER}, {"popup-parent-gone", popup_parent_gone, EITHER}, {"buffer-side", buffer_side, REFUSED},
     {"region-long", region_long, ALIVE}, {"regions-many", regions_many, REFUSED}, {"subsurfaces-deep", subsurfaces_deep, REFUSED},
     {"objects-many", objects_many, REFUSED}, {"surfaces-many", surfaces_many, REFUSED}, {"pool-short", pool_short, REFUSED},
-    {"types-many", types_many, ALIVE}, {"pictures-many", pictures_many, REFUSED}, {"screenshots", screenshots, ALIVE}, {"fuse-pool", fuse_pool, REFUSED},
+    {"types-many", types_many, ALIVE}, {"pictures-many", pictures_many, REFUSED}, {"screenshots", screenshots, ALIVE},
 };
 static int run(unsigned which) {   /* in the child: 0 as wanted */
     struct connection c; open_connection(&c); cases[which].run(&c); struct timespec start; clock_gettime(CLOCK_MONOTONIC, &start);
@@ -247,7 +204,6 @@ static int run(unsigned which) {   /* in the child: 0 as wanted */
         printf("[64] ROBUST CASE %s pid=%d refused errno=%d %s %u after=%d\n", cases[which].name, getpid(), error, interface ? interface->name : "-", code, elapsed(&start));
     }
     fflush(stdout);
-    if (daemon_pid) { kill(daemon_pid, SIGKILL); waitpid(daemon_pid, NULL, 0); if (umount2(fuse_point, MNT_DETACH)) perror("robust: umount"); rmdir(fuse_point); }
     return silent || (cases[which].wanted == ALIVE && !alive) || (cases[which].wanted == REFUSED && alive);
 }
 int main(void) {

@@ -1820,7 +1820,11 @@ bool task_set_user_access(bool on) { bool was = task_in_user_access(); if (curre
 uint64_t task_starved(void) { return current ? current->starved : 0; }
 struct call_files* task_call_files(void) { return current ? &current->call_files : NULL; }
 void task_set_starved(uint64_t page) { if (current) current->starved = page; }
-uint64_t task_daemon_patience(void) { return current ? current->daemon_patience : 0; }
+/* pid 1 is the desktop: one thread for every program, and no signal ends it. A daemon that never answers would stop the whole
+ * system through any file of its mount that a program hands to Aurora (the memory of a picture, a descriptor that is only
+ * closed again): pid 1 always has a limit. */
+#define INIT_PATIENCE 2000000000ULL
+uint64_t task_daemon_patience(void) { return !current ? 0 : current->daemon_patience ? current->daemon_patience : current->process->pid == 1 ? INIT_PATIENCE : 0; }
 uint64_t task_set_daemon_patience(uint64_t ns) { uint64_t was = task_daemon_patience(); if (current) current->daemon_patience = ns; return was; }
 uint64_t task_yields(void) { return current ? current->voluntary + current->involuntary : 0; } /* changes when the task slept */
 /* Kernel threads (reclaim.c kswapd): scheduled like tasks but never in `tasks` (no PID, signals, reaping or /proc).
