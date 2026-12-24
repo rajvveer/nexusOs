@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_session.h"
 
 static bool read_line(const char* path, char* out, size_t size);
@@ -26,7 +27,7 @@ static const char* archive_dir(void) {   /* the kernel's choice (crashlog.c); th
     return stat("/var/log/nexus-crash", &st) == 0 ? "/var/log/nexus-crash" : "/nexus/crash";
 }
 static bool read_line(const char* path, char* out, size_t size) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY); if (fd < 0) return false;
     ssize_t n = read(fd, out, size - 1); close(fd);
     if (n <= 0) return false;
     out[n] = 0; char* nl = strchr(out, '\n'); if (nl) *nl = 0;
@@ -34,11 +35,12 @@ static bool read_line(const char* path, char* out, size_t size) {
 }
 static void seen_path(char* out, size_t size) { const char* home = getenv("HOME"); snprintf(out, size, "%s/.aurora/crash-seen", home && *home ? home : "/home/nexus"); }
 void aurora_crash_boot_notice(void) {
-    char latest[512], path[600], seen[512] = "", marker[600];
+    char latest[512 + 1], path[600], seen[512] = "", marker[600];
     snprintf(path, sizeof(path), "%s/LATEST", archive_dir());
-    if (!read_line(path, latest, sizeof(latest))) return;
+    if (!read_line(path, latest, sizeof(latest) - 1)) return;
     seen_path(marker, sizeof(marker));
-    if (read_line(marker, seen, sizeof(seen)) && !strcmp(seen, latest)) return;
+    FILE* f = aurora_conf_read(marker); if (f) { if (fgets(seen, sizeof(seen), f)) seen[strcspn(seen, "\n")] = 0; fclose(f); }
+    if (!strcmp(seen, latest)) return;
     char file[256] = "", kind[32] = "problem"; const char* reason = "";
     sscanf(latest, "%255s %31s", file, kind);
     const char* p = strchr(latest, ' '); if (p) p = strchr(p + 1, ' '); if (p) reason = p + 1;
@@ -46,9 +48,7 @@ void aurora_crash_boot_notice(void) {
     snprintf(text, sizeof(text), "NexusOS restarted because of a problem (%s: %.200s). The report is in %s/%s.", kind, reason, archive_dir(), file);
     printf("[64] AURORA CRASH NOTICE boot kind=%s file=%s\n", kind, file); fflush(stdout);
     aurora_session_notify("NexusOS", "Problem report", text);
-    char dir[600]; snprintf(dir, sizeof(dir), "%s", marker); char* slash = strrchr(dir, '/'); if (slash) { *slash = 0; mkdir(dir, 0700); }
-    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd >= 0) { if (write(fd, latest, strlen(latest)) < 0) {} if (write(fd, "\n", 1) < 0) {} close(fd); }
+    strcat(latest, "\n"); if (!aurora_conf_save(marker, latest, strlen(latest), true)) perror("aurora: crash-seen");
 }
 static const char* signal_text(int n) {
     switch (n) { case SIGSEGV: return "Segmentation fault"; case SIGBUS: return "Bus error"; case SIGILL: return "Illegal instruction";

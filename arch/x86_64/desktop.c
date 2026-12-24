@@ -3120,6 +3120,7 @@ void aurora_host_session_switched(void){
     if(selection){if(selection->resource)wl_data_source_send_cancelled(selection->resource);source_release(selection);selection=NULL;}
     aurora_primary_clear();   /* the primary selection too */
     aurora_appvolume_session_changed();   /* that user's per-application volumes */
+    aurora_keyboard_session_changed();aurora_a11y_session_changed();aurora_sound_session_changed();   /* the desktop user's own settings come back */
     for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)app_commands[i].pid=0;   /* "starting" belongs to the session left */
     moving=NULL;focus_before_lock=NULL;focus_surface(NULL);refresh_scene();pointer_update();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
 }
@@ -3554,7 +3555,8 @@ static int setup(void) {
         apps_refresh();
         ui_wallpaper_init();dock_init();dock_set_running_query(app_running);dock_set_extra(dock_extra_count,dock_extra_draw,dock_extra_name,dock_extra_running);
     }
-    wl_list_init(&surfaces);wl_list_init(&endpoints);wl_list_init(&data_devices);wl_list_init(&outputs);wl_list_init(&popups);wl_list_init(&windows);xkb_context=xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    wl_list_init(&surfaces);wl_list_init(&endpoints);wl_list_init(&data_devices);wl_list_init(&outputs);wl_list_init(&popups);wl_list_init(&windows);xkb_context=xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES);   /* the system's layouts only: ~/.config/xkb could have a FIFO, and reading it would hold up pid 1 */
+    if(xkb_context){xkb_context_include_path_append(xkb_context,"/etc/xkb");xkb_context_include_path_append(xkb_context,"/usr/share/X11/xkb");}
     wl_list_init(&x11_overrides);
     if(!xkb_context)return -1;
     if(!keymap_build("us",""))return -1;

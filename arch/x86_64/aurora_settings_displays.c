@@ -83,7 +83,7 @@ static bool apply(bool ask) {
     if (!settings_request(request, reply, sizeof(reply))) { char text[600]; snprintf(text, sizeof(text), "Could not change the displays: %s", reply); settings_message(text); load(); return false; }
     printf("[64] SETTINGS DISPLAYS APPLIED%s\n", ask ? " (confirm)" : ""); fflush(stdout);
     if (ask) confirm_until = now_ms() + 15000; else confirm_until = 0;
-    if (!ask) settings_message("Display settings saved");
+    if (!ask && !strstr(reply, "not-saved")) settings_message("Display settings saved");
     load(); return true;
 }
 static void snapshot(void) { memcpy(previous, displays, sizeof(previous)); previous_count = count; }

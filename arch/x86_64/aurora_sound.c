@@ -11,6 +11,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_sound.h"
 
 #define HEADER "# NexusOS default sound devices, written by Aurora (Settings > Sound); regenerated on every change.\n"
@@ -63,7 +64,7 @@ static void choose(const struct aurora_sound_state* state, const char* want, boo
     snprintf(out, 16, "%s", best ? best->id : "");
 }
 static char* read_file(const char* path) {
-    FILE* f = fopen(path, "re"); if (!f) return NULL;
+    FILE* f = aurora_conf_open(path, 0); if (!f) return NULL;   /* (an ALSA configuration may be a link) */
     char* text = calloc(1, 16385); size_t n = text ? fread(text, 1, 16384, f) : 0; fclose(f);
     if (text) text[n] = 0;
     return text;
@@ -97,12 +98,8 @@ static bool replace_file(const char* path, const char* text, int* error) {
     char* old = read_file(path);
     bool same = old && !strcmp(old, text); free(old);
     if (same) return true;
-    char temporary[256]; snprintf(temporary, sizeof(temporary), "%s.aurora-new", path);
-    FILE* f = fopen(temporary, "we");
-    if (!f || fputs(text, f) < 0 || fflush(f) || fsync(fileno(f))) { *error = errno; if (f) fclose(f); unlink(temporary); return false; }
-    fclose(f); chmod(temporary, 0644);
-    if (rename(temporary, path)) { *error = errno; unlink(temporary); return false; }   /* a new inode: alsa-lib sees the change */
-    return true;
+    if (aurora_conf_save(path, text, strlen(text), true)) return true;   /* a new inode: alsa-lib sees the change */
+    *error = errno; return false;
 }
 bool aurora_sound_apply(struct aurora_sound_state* state, const char* config, const char* preferences) {
     if (!state->want_output[0]) snprintf(state->want_output, sizeof(state->want_output), "auto");
@@ -134,6 +131,7 @@ bool aurora_sound_apply(struct aurora_sound_state* state, const char* config, co
 #include <linux/netlink.h>
 #include <wayland-server.h>
 #include "aurora_control.h"
+#include "aurora_session.h"
 static struct aurora_sound_state state;
 static void (*notify)(const char* text);
 static int uevents = -1;
@@ -147,7 +145,14 @@ static void announce(const char* what) {
     printf("[64] AURORA SOUND %s (output=%s input=%s)\n", text, state.output, state.input); fflush(stdout);
     if (notify) notify(text);
 }
-static void apply(void) { aurora_sound_load(&state, NULL, USER_CONFIGS); aurora_sound_apply(&state, AURORA_SOUND_CONFIG, AURORA_SOUND_PREFERENCES); }
+static const char* preferences(void) { return aurora_session_foreign() ? NULL : AURORA_SOUND_PREFERENCES; }   /* another user's choice is not saved */
+static void apply(void) { aurora_sound_load(&state, NULL, USER_CONFIGS); aurora_sound_apply(&state, AURORA_SOUND_CONFIG, preferences()); }
+void aurora_sound_session_changed(void) {
+    static char output[16], input[16]; static bool away; bool foreign = aurora_session_foreign();
+    if (foreign && !away) { snprintf(output, sizeof(output), "%s", state.want_output); snprintf(input, sizeof(input), "%s", state.want_input); }
+    if (!foreign && away) { snprintf(state.want_output, sizeof(state.want_output), "%s", output); snprintf(state.want_input, sizeof(state.want_input), "%s", input); apply(); }
+    away = foreign;
+}
 static int readable(int fd, uint32_t mask, void* data) {
     (void)mask; (void)data; char buffer[4096]; bool sound = false; char what[16] = "";
     for (;;) {
@@ -201,9 +206,9 @@ static bool control_set(const char* args, const char* body, struct aurora_contro
     }
     snprintf(state.want_output, sizeof(state.want_output), "%s", output); snprintf(state.want_input, sizeof(state.want_input), "%s", input);
     aurora_sound_load(&state, NULL, USER_CONFIGS);
-    if (!aurora_sound_apply(&state, AURORA_SOUND_CONFIG, AURORA_SOUND_PREFERENCES) && state.error) { snprintf(error, size, "cannot write %s: %s", AURORA_SOUND_CONFIG, strerror(state.error)); return false; }
-    announce(NULL);
-    return control_get("", NULL, reply, error, size);
+    if (!aurora_sound_apply(&state, AURORA_SOUND_CONFIG, preferences()) && state.error) { snprintf(error, size, "cannot write %s: %s", AURORA_SOUND_CONFIG, strerror(state.error)); return false; }
+    announce(NULL); control_get("", NULL, reply, error, size); if (!preferences()) aurora_control_print(reply, "not-saved\n");
+    return true;
 }
 void aurora_sound_init(struct wl_event_loop* loop, void (*notice)(const char* text)) {
     notify = notice;

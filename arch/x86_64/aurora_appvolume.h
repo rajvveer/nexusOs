@@ -9,5 +9,5 @@
 struct wl_event_loop;
 #define AURORA_APP_VOLUMES ".aurora/app-volumes.conf"
 void aurora_appvolume_init(struct wl_event_loop* loop);
-void aurora_appvolume_session_changed(void);   /* another user's choices from now on */
+void aurora_appvolume_session_changed(void);   /* another user's choices from now on (in memory only; the desktop user's are files) */
 #endif

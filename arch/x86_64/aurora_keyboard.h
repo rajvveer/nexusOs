@@ -18,6 +18,7 @@ void aurora_host_keyboard_group(unsigned group);                      /* make la
 
 /* ---- aurora_keyboard.c ---- */
 void aurora_keyboard_init(void);
+void aurora_keyboard_session_changed(void);   /* the desktop user is back: the saved layouts instead of another user's choice */
 void aurora_keyboard_next(void);
 const char* aurora_keyboard_label(void);   /* short name of the active layout ("US", "DE", "HI"...) */
 int aurora_keyboard_count(void);
