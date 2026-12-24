@@ -1446,7 +1446,10 @@ static void test_init_protection(void) {
     usleep(100000); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
     struct sigaction sa = {.sa_handler = on_usr2}; sigaction(SIGUSR2, &sa, NULL);
     kid = fork(); if (!kid) _exit(kill(1, SIGUSR2) != 0);
-    CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    /* lock3b: the handler (no SA_RESTART) may run while the child is still exiting - Linux's do_wait then returns EINTR
+     * too (exit_mm is preemptible); the kernel lets other CPUs in during a large exit now (kernel_lock_break) */
+    pid_t waited; while ((waited = waitpid(kid, &status, 0)) < 0 && errno == EINTR) {}
+    CHECK(waited == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     for (int i = 0; i < 100 && !usr2_seen; i++) usleep(10000);
     CHECK(usr2_seen == 1);   /* a handled signal is delivered */
     /* kill(-1, SIGKILL) reaches everything but init and the caller */

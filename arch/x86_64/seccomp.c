@@ -556,6 +556,17 @@ int seccomp_actions_logged_write(const char* text) {   /* space-separated names;
     }
     actions_logged = value; return 0;
 }
+/* lock3b (nobkl.c): the running task's filter verdict without the big lock - true only for SECCOMP_RET_ALLOW; every other
+ * action (and strict mode) takes the locked path, where seccomp_enforce evaluates the same filters again (they are pure).
+ * The chain cannot be freed meanwhile: only the task itself replaces its own head, and a sibling's TSYNC keeps the old head
+ * reachable from the new filter's prev (task_seccomp_tsync); the instructions of an installed filter never change. */
+bool seccomp_allows_unlocked(const struct registers* r) {
+    uint8_t mode = task_seccomp_mode();
+    if (mode != SECCOMP_MODE_FILTER) return mode == SECCOMP_MODE_DISABLED;
+    struct seccomp_data data; fill_data(&data, r, AUDIT_ARCH_X86_64);
+    struct seccomp_filter* match = NULL;
+    return (run_filters(task_seccomp_head(), &data, &match) & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ALLOW;
+}
 /* Returns true when the syscall must NOT be dispatched; *out is the frame to return (NULL kills the thread).
  * Returns false to let native_dispatch run the syscall (SECCOMP_RET_ALLOW/LOG, or USER_NOTIF CONTINUE). */
 bool seccomp_enforce(struct registers* r, struct registers** out) {

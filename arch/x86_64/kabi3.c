@@ -21,6 +21,7 @@
  * are 0x80000000 + the mountinfo id (statx STATX_MNT_ID_UNIQUE agrees). */
 #include "native.h"
 #include "uaccess.h"
+#include "nobkl.h"   /* lock3b */
 #include "mount.h"
 #include "../../kernel/string.h"
 
@@ -58,6 +59,14 @@ static int rseq_update(struct task_rseq* t, struct registers* r) {
     uint32_t cpu = cpu_self()->index, ids[2] = {cpu, cpu}, tail[2] = {0, cpu};   /* cpu_id_start, cpu_id; node_id, mm_cid */
     if (copy_to_user((void*)t->area, ids, 8) || copy_to_user((void*)(t->area + 20), tail, 8)) return -14;
     return 0;
+}
+/* lock3b: the same update at trap64's return without the big lock (the area belongs to the running task; user copies fault
+ * in like any BKL-free call's). False: run rseq_user_return under the lock (it raises the SIGSEGV); the update is idempotent. */
+bool rseq_user_return_unlocked(struct registers* r) {
+    struct task_rseq* t = task_rseq_state();
+    if (!t || !t->area) { if (t) t->event = false; return true; }
+    if (rseq_update(t, r)) { t->event = true; return false; }
+    return true;
 }
 struct registers* rseq_user_return(struct registers* r) {
     struct task_rseq* t = task_rseq_state();

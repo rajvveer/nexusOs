@@ -6,6 +6,7 @@
 #include "../../kernel/fat32.h"
 #include "../../kernel/rtc.h"
 #include "native.h"
+#include "nobkl.h"   /* lock3b: system calls without the big kernel lock */
 #include "fw_session.h"
 #include "boot_info.h"
 #include "gpu.h"
@@ -320,6 +321,13 @@ static bool clock_ns(uint32_t id, uint64_t* value) {
     if (id == 5 || id == 6) *value = *value / 1000000 * 1000000;
     return true;
 }
+/* lock3b (nobkl.c): clock_gettime/clock_getres of the clocks that read no task or process state (TSC + timekeeping.c's
+ * seqlock): not the CPU-time clocks (2, 3, negative ids), which walk task records under the big lock. */
+bool native_clock_unlocked(uint32_t id, uint64_t* value, bool resolution) {
+    if (id == 2 || id == 3 || (int32_t)id < 0 || !clock_ns(id, value)) return false;
+    if (resolution) *value = id == 5 || id == 6 ? 1000000 : (1000000000ULL + tsc_frequency - 1) / tsc_frequency;
+    return true;
+}
 static int clock_sleep(uint32_t clock, uint32_t flags, uint64_t request, uint64_t remaining) {
     if (clock >= 2 && clock <= 6) return -95;   /* CPU-time, MONOTONIC_RAW and coarse clocks have no nsleep (Linux EOPNOTSUPP; LTP clock_nanosleep01) */
     if ((clock != 0 && clock != 1 && clock != 7) || (flags & ~1u)) return -22;
@@ -363,6 +371,8 @@ static struct address_space kernel_space, *spaces, *active_space = &kernel_space
 #define process_root (active_space->root)
 static void space_flush(struct address_space* space);
 static void space_flush_page(struct address_space* space, uint64_t va);
+static void space_flush_lazy(struct address_space* space);   /* lock3b */
+static void space_flush_page_lazy(struct address_space* space, uint64_t va);
 #define areas (active_space->maps)
 #define mmap_base (active_space->map_hint)
 #define program_break (active_space->brk)
@@ -548,7 +558,16 @@ static void page_change(uint64_t physical, unsigned level, uint64_t base,
 static int area_unmap(uint64_t start, uint64_t end);
 /* process.c terminate (Linux exit_mm): the last user of an address space drops its mappings before the parent hears of
  * the exit (System V shm_nattch, mapped files); the page-table root goes when the zombie is released. */
-void space_exit_mappings(void) { if (active_space != &kernel_space && active_space->references == 1) area_unmap(USER_START, USER_END); }
+void space_exit_mappings(void) {
+    if (active_space == &kernel_space || active_space->references != 1) return;
+    /* lock3b: 32 MiB of address space at a time (only resident pages cost), CPUs waiting for the big lock let in between
+     * (exit_group of a large renderer held it 30-300 ms, perf3); a failed step (write-back error) ends it as before */
+    while (areas) {
+        uint64_t start = areas->start, end = areas->end - start > (32ULL << 20) ? start + (32ULL << 20) : areas->end;
+        if (area_unmap(start, end)) return;
+        kernel_lock_break();
+    }
+}
 static int area_unmap(uint64_t start, uint64_t end) {
     int error = sync_mappings(start, end); if (error) return error;
     if (!area_split(start) || !area_split(end)) return -12;
@@ -603,7 +622,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         }
         *slot = frame | page_flags(a->prot);
         /* Other threads must stop reading the old frame before our reference to it goes. */
-        if (old) { space_flush_page(active_space, va); page_free(old); }
+        if (old) { space_flush_page_lazy(active_space, va); page_free(old); }   /* lock3b: lazy (no table freed) */
         else __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
         return true;
     }
@@ -712,7 +731,7 @@ bool space_fault_fast(struct address_space* space, uint64_t address, uint64_t er
                 if (copy) {
                     memcpy(phys_to_virt(copy), phys_to_virt(frame), PAGE);
                     *slot = copy | page_flags(a->prot);
-                    space_flush_page(space, va); page_free(frame); handled = true;
+                    space_flush_page_lazy(space, va); page_free(frame); handled = true;   /* lock3b: lazy */
                 }
             }
         }
@@ -902,6 +921,16 @@ static void space_flush(struct address_space* space) {
     if (cpu_self()->loaded_root == space->root) __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
     smp_tlb_shootdown(space->root, false);
 }
+/* lock3b: the same after changes that freed no page-table page (PTE narrowing, COW breaks, leaf zaps): halted CPUs are not
+ * woken, they flush when they leave the halt (smp.c lazy TLB). */
+static void space_flush_lazy(struct address_space* space) {
+    if (cpu_self()->loaded_root == space->root) __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
+    smp_tlb_shootdown_lazy(space->root);
+}
+static void space_flush_page_lazy(struct address_space* space, uint64_t va) {
+    if (cpu_self()->loaded_root == space->root) __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
+    smp_tlb_shootdown_lazy(space->root);
+}
 static void space_flush_page(struct address_space* space, uint64_t va) {
     if (cpu_self()->loaded_root == space->root) __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory");
     smp_tlb_shootdown(space->root, false);
@@ -978,7 +1007,7 @@ struct address_space* space_clone(struct address_space* source) {
         if (copy->framebuffer) framebuffer_retain();
     }
     bool ok = clone_pages(source, child, source->root, 3, 0);
-    space_flush(source); /* the parent's writable pages just became copy-on-write */
+    space_flush_lazy(source); /* the parent's writable pages just became copy-on-write (lock3b: lazy, no table freed) */
     if (!ok) { space_release(child); return NULL; }
     return child;
 }
@@ -1864,7 +1893,7 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
     for (struct vm_area* a = areas; a && a->start < end; a = a->next)
         if (a->start >= address) a->prot = prot;
     page_change(process_root, 3, 0, address, end, (int)prot);
-    space_flush(active_space); return 0;
+    space_flush_lazy(active_space); return 0;   /* lock3b: lazy (narrowing frees no table) */
 }
 static int memory_unmap(uint64_t address, uint64_t length) {
     if (!length || length > USER_END - USER_START || (address & (PAGE - 1))) return -22;
@@ -2138,6 +2167,7 @@ static int memory_advise(uint64_t address, uint64_t length, uint64_t advice) {
     }
     return 0;
 }
+#include "vm_nobkl.inc"   /* lock3b: anonymous mmap/mprotect/madvise without the big lock (nobkl.c) */
 static uint64_t memory_break(uint64_t value) {
     if (!value || value < break_floor || !user_range(value, PAGE)) return program_break;
     uint64_t old_end = (program_break + PAGE - 1) & ~(PAGE - 1), new_end = (value + PAGE - 1) & ~(PAGE - 1);
@@ -3052,11 +3082,31 @@ static int64_t filesystem_getcwd(uint64_t address, uint64_t capacity) {
     if (!accessible(address, length, true)) return -14;
     if (copy_to_user((void*)address, text, length)) return -14; return length;
 }
+/* lock3b: read(2) of a page-cache file in 256 KiB steps with kernel_lock_break between them (perf3 measured 28 ms holds
+ * of a big read beside the compositor). Each step re-checks the size and the buffer (memory_file_io); a step that
+ * ends short ends the read. Writes stay one step (a concurrent appender must not land in the middle of one). */
+static bool read_step_break;   /* set by native_dispatch for a user's read/pread (not an io_uring/AIO/splice inner request,
+                                * whose caller may hold state across it); description_read takes it at once (no sleep between) */
+static int64_t memory_file_read_breaking(struct memory_file* m, uint64_t buffer, uint64_t count, uint64_t offset, bool may_break) {
+    const uint64_t step = 256 * 1024;
+    if (!may_break || count <= step) return memory_file_io(m, buffer, count, offset, false);
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t part = count - done < step ? count - done : step;
+        int64_t result = memory_file_io(m, buffer + done, part, offset + done, false);
+        if (result < 0) return done ? (int64_t)done : result;
+        done += (uint64_t)result;
+        if ((uint64_t)result < part || task_exiting()) break;
+        if (done < count) kernel_lock_break();
+    }
+    return (int64_t)done;
+}
 static int64_t description_read(struct open_file* f, uint64_t buffer, uint64_t count, uint64_t offset, bool positional) {
+    bool may_break = read_step_break; read_step_break = false;   /* lock3b */
     if ((f->flags & 3) == 1 || (f->flags & 0x200000)) return -9;   /* write-only, or O_PATH */
     if (f->kind == FD_MEMORY) {
         if (!positional) offset = f->position;
-        int64_t result = memory_file_io(f->memory, buffer, count, offset, false);
+        int64_t result = memory_file_read_breaking(f->memory, buffer, count, offset, may_break);
         if (result > 0 && !positional) f->position += result; return result;
     }
     if (f->kind != FD_FILE && f->kind != FD_PROC && positional && !(f->kind == FD_DEVICE && (f->device >= DEVICE_STORAGE || device_seekable(f->device)))) return -29;
@@ -3083,7 +3133,7 @@ static int64_t description_read(struct open_file* f, uint64_t buffer, uint64_t c
     if (f->file.is_dir) return -21;
     if (!positional) offset = f->position;
     if ((int64_t)offset < 0) return -22;
-    int64_t result = memory_file_io(f->memory, buffer, count, offset, false);
+    int64_t result = memory_file_read_breaking(f->memory, buffer, count, offset, may_break);
     if (result < 0) return result;
     if (!positional) f->position += (uint32_t)result;
     if (result > 0 && inotify_watches) inotify_event(f->path, &f->file, IN_ACCESS, 0);
@@ -3475,6 +3525,24 @@ void kernel_io_spin(const volatile uint64_t* counter, uint64_t until, bool (*pro
     space_activate(space); fd_table_activate(files); signals_activate(signals); credentials_activate(credentials); filesystem_activate(fs);
     strcpy(executable_path, path);
 }
+/* lock3b: a long big-lock section in task context lets the CPUs that spin for the lock in (Linux cond_resched_lock) and
+ * takes it back, with the kernel globals it had (as kernel_io_spin). Only where nothing BKL-protected is held across the
+ * call: the caller re-reads what it uses (file size, areas). Releasing the lock ends an I/O-owner sequence like any
+ * release (blockio.c), so the filesystem is entered again behind block_io_barrier(). False: nobody waited. */
+bool kernel_lock_break(void) {
+    if (!kernel_lock_contended() || !cpu_self()->task || !kernel_lock_held() || spin_held_count() != (cpu_self()->vm_held ? 1u : 0u) || !lock3b_on(LOCK3B_BREAK)) return false;
+    struct address_space* space = active_space; struct descriptor_table* files = active_descriptors;
+    struct signal_state* signals = signals_current(); struct credentials* credentials = credentials_current();
+    struct filesystem_state* fs = active_filesystem; char path[FAT32_PATH_MAX];
+    strcpy(path, executable_path);
+    kernel_lock_release();
+    __asm__ volatile("sti; pause; cli" ::: "memory");
+    kernel_lock_acquire();
+    space_activate(space); fd_table_activate(files); signals_activate(signals); credentials_activate(credentials); filesystem_activate(fs);
+    strcpy(executable_path, path);
+    block_io_barrier();
+    return true;
+}
 unsigned user_termination_signal;
 static int native_exec(struct registers* r, bool at);
 struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; const char* name; struct memory_file* orphan; bool anon; struct memory_file* memfd; };
@@ -3694,7 +3762,7 @@ struct registers* native_dispatch(struct registers* r) {
     int64_t landlocked = landlock_users ? landlock_check(r) : 0;   /* landlock.c: the caller's domain allows it */
     if (landlocked) r->rax = (uint64_t)landlocked;
     else switch (r->rax) {
-    case 0: r->rax = file_read(r->rdi, r->rsi, r->rdx, 0, false); break;
+    case 0: read_step_break = !inner; r->rax = file_read(r->rdi, r->rsi, r->rdx, 0, false); read_step_break = false; break;   /* lock3b: steps */
     case 1: r->rax = file_write(r->rdi, r->rsi, r->rdx, 0, false); break;
     case 2: open_mode = (uint32_t)r->rdx; r->rax = file_open((uint64_t)-100, r->rdi, r->rsi, r->rdx); break;
     case 85: open_mode = (uint32_t)r->rsi; r->rax = file_open((uint64_t)-100, r->rdi, 0x241, r->rsi); break;
@@ -3782,7 +3850,7 @@ struct registers* native_dispatch(struct registers* r) {
         else { uput32(r->rdx, (uint32_t)(f->kind == FD_INET ? inet_available(f->inet) : pipe_available(f->pipe))); r->rax = 0; }
         break;
     }
-    case 17: r->rax = file_read(r->rdi, r->rsi, r->rdx, r->r10, true); break;
+    case 17: read_step_break = !inner; r->rax = file_read(r->rdi, r->rsi, r->rdx, r->r10, true); read_step_break = false; break;   /* lock3b */
     case 18: r->rax = file_write(r->rdi, r->rsi, r->rdx, r->r10, true); break;
     case 162: memory_file_writeback(true, 0, ~0ULL); block_flush_all(); r->rax = 0; break;
     case 169: r->rax = platform_reboot_call(r); break;

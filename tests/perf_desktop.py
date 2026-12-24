@@ -40,6 +40,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import perf_vm  # noqa: E402
+import hostload  # noqa: E402  (lock3b: host CPU load during every boot)
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -257,12 +258,23 @@ def close_focused(vm, child_seconds=60):
     except TimeoutError: return False
 
 
+def bkl_rates(report, seconds):
+    """lock3b: big-kernel-lock wait/hold per second of a perfprof_report (the top entries by wait+hold)."""
+    if not report or not seconds: return None
+    t = report['bkl_total_ms']
+    return {'seconds': round(seconds, 2), 'wait_ms_per_s': round(t['wait'] / seconds, 2), 'hold_ms_per_s': round(t['hold'] / seconds, 2),
+            'acquires_per_s': round(t['acquires'] / seconds, 1),
+            'top': [dict(e, wait_ms_per_s=round(e['wait_ms'] / seconds, 2), hold_ms_per_s=round(e['hold_ms'] / seconds, 2)) for e in report['bkl'][:12]]}
+
+
 def idle_measure(vm, seconds):
     w0 = vm.wake_sources()
+    p0 = vm.perfprof() if options.perfprof else None   # lock3b: the BKL profile of the idle window too
     c0 = vm.tick_counters(); h0 = vm.host_cpu(); s0 = len(vm.text()); t0 = time.perf_counter()
     time.sleep(seconds)
     c1 = vm.tick_counters(); h1 = vm.host_cpu(); dt = time.perf_counter() - t0
     w1 = vm.wake_sources()
+    p1 = vm.perfprof() if options.perfprof else None
     wake = None
     if w0 and w1:
         wake = {k: round((w1['counts'][k] - w0['counts'][k]) / dt, 3) for k in w1['counts'] if w1['counts'][k] != w0['counts'][k]}
@@ -277,7 +289,8 @@ def idle_measure(vm, seconds):
             'irqs_per_s': round(sum(d['irqs'] for d in per_cpu.values()), 2), 'per_cpu': per_cpu, 'bsp_wake_sources_per_s': wake,
             'host_cpu_pct': round(100 * (h1 - h0) / dt, 3), 'serial_lines': trace.count('\n'),
             'serial_line_kinds': sorted({m for m in re.findall(r'\[64\] ([A-Z]+)', trace)}),
-            'mem_free_kb': free[-1] if free else None}
+            'mem_free_kb': free[-1] if free else None,
+            'bkl': bkl_rates(vm.perfprof_report(p0, p1), dt) if p0 and p1 else None}
 
 
 def desktop_boot(index, idle_only=False):
@@ -416,6 +429,7 @@ def chrome_boot(index, server):
         if options.perfprof:
             snap_page = vm.perfprof()
             r['perfprof'] = {'to_window': vm.perfprof_report(snap_enter, snap_window), 'window_to_page': vm.perfprof_report(snap_window, snap_page)}
+            r['bkl_start'] = bkl_rates(vm.perfprof_report(snap_enter, snap_page), time.perf_counter() - t_enter_host)   # lock3b
         if options.sample:
             samples = vm.stop_sampler(); te = t_enter
             r['startup_profile'] = {'to_window': vm.profile(samples, te, te + (window or 0)),
@@ -442,8 +456,11 @@ def chrome_boot(index, server):
         cx, cy = (area[0] + area[2]) // 2, (area[1] + area[3]) // 2
         r['page_cursor_pixels'] = cursor.calibrate((area[0] + 40, cy - 60), (area[2] - 40, cy + 60), (cx, area[1] + 20))
         snap_loaded = vm.perfprof() if options.perfprof else None
+        t_loaded = time.perf_counter()
         r['cursor_loaded'] = summarize_probes(cursor.series(options.probes, area, seed=3))
-        if options.perfprof: r['perfprof']['loaded'] = vm.perfprof_report(snap_loaded, vm.perfprof())
+        if options.perfprof:
+            r['perfprof']['loaded'] = vm.perfprof_report(snap_loaded, vm.perfprof())
+            r['bkl_loaded'] = bkl_rates(r['perfprof']['loaded'], time.perf_counter() - t_loaded)   # lock3b
         # scroll: page measures rAF intervals for 5 s while the host sends one wheel notch every 40 ms
         vm.home((area[0] + area[2]) // 2, (area[1] + area[3]) // 2); time.sleep(.3)
         t = time.perf_counter(); server.set_command('scroll')
@@ -486,8 +503,10 @@ def firefox_boot(index):
     try:
         r['boot'] = boot_markers(vm)
         time.sleep(options.settle)
+        p0 = vm.perfprof() if options.perfprof else None; t0 = time.perf_counter()
         took, _ = spotlight_launch(vm, 'firefox', r'AURORA LAUNCH app=firefox ', r'AURORA WINDOW app=firefox', seconds=180)
         r['firefox_start'] = {'enter_to_window_s': took}
+        if p0: r['perfprof'] = {'to_window': vm.perfprof_report(p0, vm.perfprof())}; r['bkl_start'] = bkl_rates(r['perfprof']['to_window'], time.perf_counter() - t0)
         time.sleep(3); vm.shot('firefox')
         r['firefox_closed'] = close_focused(vm)
     finally:
@@ -499,19 +518,22 @@ def main():
     results = {'label': options.label, 'tree': str(options.tree), 'disk': str(options.disk), 'started': time.strftime('%Y-%m-%d %H:%M:%S'), 'boots': []}
     server = Server(options.http_port, options.www) if 'chrome' in options.boots else None
     failures = 0
+    load = hostload.HostLoad().start()
     try:
         for i in range(options.repeat):
             for kind in options.boots.split(','):
                 print('BOOT', kind, i, flush=True)
+                mark = load.mark()
                 try:
                     r = (desktop_boot(i) if kind == 'desktop' else desktop_boot(i, idle_only=True) if kind == 'idle' else
                          chrome_boot(i, server) if kind == 'chrome' else firefox_boot(i))
                 except Exception as error:   # noqa: BLE001 - keep the other boots' numbers
                     failures += 1; r = {'kind': kind, 'error': f'{type(error).__name__}: {error}'[:2000]}
-                r['repeat'] = i; results['boots'].append(r)
+                r['repeat'] = i; r['host_load'] = load.summary(mark, exclude=str(WORK)); results['boots'].append(r)
                 print(json.dumps({k: v for k, v in r.items() if k not in ('cursor_idle', 'cursor_startup', 'drag')}, default=str)[:3000], flush=True)
                 (WORK / 'result.json').write_text(json.dumps(results, indent=1, default=str))
     finally:
+        load.stop()
         if server: server.close()
     print('PERF DONE failures=%d result=%s' % (failures, WORK / 'result.json'), flush=True)
     return 1 if failures else 0

@@ -7,6 +7,7 @@
 #include "boot_info.h"
 #include "perfprof.h"
 #include "kdebug.h"   /* lockdep hooks (debug build), lock-spin watchdog (stab3) */
+#include "nobkl.h"    /* lock3b: lock3b_on (A/B switches) */
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -48,28 +49,34 @@ static uint32_t timer_period; /* LAPIC timer ticks per AP_HZ period (divide by 1
 /* ---- the big kernel lock ---- */
 static volatile int lock_owner = -1;
 static volatile int lock_urgent = -1;   /* a CPU resuming the block I/O owner (blockio.c): the others let it in first */
+static volatile int lock_waiters;       /* lock3b: CPUs spinning for it (kernel_lock_break lets them in) */
 bool kernel_lock_held(void) { return lock_owner == (int)cpu_self()->index; }
+bool kernel_lock_contended(void) { return __atomic_load_n(&lock_waiters, __ATOMIC_RELAXED) > 0; }
 void kernel_lock_acquire(void) {
     int me = (int)cpu_self()->index, free = -1;
     uint64_t prof_started = __builtin_expect(perfprof_on, 0) ? native_clock_ns() : 0;   /* perfprof.c */
     bool urgent = block_io_owner_self();   /* its disk wait ended: syscall-heavy CPUs must not starve it */
     if (urgent) __atomic_store_n(&lock_urgent, me, __ATOMIC_RELAXED);
     uint64_t since = 0; unsigned spins = 0;   /* watchdog.c: a holder that never lets go is reported */
+    bool waiting = false;
     for (;;) {
         int first = __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED);
         if ((first < 0 || first == me) && __atomic_compare_exchange_n(&lock_owner, &free, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) break;
         free = -1;
+        if (!waiting) { waiting = true; __atomic_fetch_add(&lock_waiters, 1, __ATOMIC_RELAXED); }
         /* Spin with interrupts open: the holder may be waiting for this CPU's TLB acknowledgement. */
         do { __asm__ volatile("sti; pause; cli" ::: "memory"); if (!(++spins & 4095)) { CRASH_PARK_CHECK(); watchdog_spin(&since, &lock_owner, lock_owner, "the big kernel lock"); } }
         while (__atomic_load_n(&lock_owner, __ATOMIC_RELAXED) != -1 ||
                ((first = __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED)) >= 0 && first != me));
     }
+    if (waiting) __atomic_fetch_sub(&lock_waiters, 1, __ATOMIC_RELAXED);
     if (urgent || __atomic_load_n(&lock_urgent, __ATOMIC_RELAXED) == me) __atomic_store_n(&lock_urgent, -1, __ATOMIC_RELAXED);
     if (__builtin_expect(perfprof_on, 0)) perfprof_lock_acquired(prof_started, (uint64_t)__builtin_return_address(0));
     LOCKDEP_ACQUIRE(&lock_owner, LD_BKL);
     task_context_reload(); /* kernel globals now describe this CPU's task */
     space_lock_task();     /* and its address space may be changed by this CPU only */
 }
+static void wake_ipi_flush(void);
 void kernel_lock_release(void) {
     if (lock_owner != (int)cpu_self()->index) panic("kernel lock released by a non-owner");
     if (__builtin_expect(perfprof_on, 0)) perfprof_lock_released();
@@ -77,6 +84,7 @@ void kernel_lock_release(void) {
     space_unlock_held();
     LOCKDEP_RELEASE(&lock_owner, LD_BKL);
     __atomic_store_n(&lock_owner, -1, __ATOMIC_RELEASE);
+    wake_ipi_flush();   /* lock3b: wake-ups made inside the section */
 }
 
 /* ---- small spinlocks ---- */
@@ -130,12 +138,24 @@ void sched_unlock(void) {
     if (sched_owner != (int)cpu_self()->index) panic("scheduler lock released by a non-owner");
     LOCKDEP_RELEASE(&sched_owner, LD_SCHED);
     __atomic_store_n(&sched_owner, -1, __ATOMIC_RELEASE);
+    wake_ipi_flush();   /* lock3b */
 }
 
 /* ---- inter-processor interrupts ---- */
 static void lapic_icr(uint32_t destination, uint32_t command) { apic_icr(destination, command); }
 void smp_send_ipi(unsigned cpu, unsigned vector) {
     lapic_icr(cpus[cpu].apic_id, (1U << 14) | vector); /* fixed delivery, physical destination */
+}
+/* lock3b: the wake-up IPI of a halted CPU is sent when this CPU leaves its big-lock and scheduler-lock sections, not
+ * inside them: under a hypervisor an IPI is a VM exit, and a task woken inside a big-lock section (a pipe or socket
+ * reader that slept with the lock) needs that lock to go on anyway. wake_pending is set at once (no second IPI, the
+ * halted CPU's loop sees it). Shootdown and preemption IPIs stay immediate. */
+static volatile uint32_t wake_ipis[MAX_CPUS];   /* per CPU: targets to wake (only its own CPU touches its slot, IF=0) */
+static void wake_ipi_flush(void) {
+    unsigned me = cpu_self()->index; uint32_t targets = wake_ipis[me];
+    if (!targets || lock_owner == (int)me || sched_owner == (int)me) return;
+    wake_ipis[me] = 0;
+    for (unsigned i = 0; i < MAX_CPUS; i++) if (targets & (1U << i)) smp_send_ipi(i, VEC_WAKE);
 }
 /* A task became runnable: wake one halted CPU (application processors first; the BSP also polls). */
 bool smp_wake_idle(void) {
@@ -145,7 +165,10 @@ bool smp_wake_idle(void) {
         struct cpu* c = &cpus[k % MAX_CPUS];
         if (!c->online || !c->idle || c->wake_pending) continue;
         c->wake_pending = true;
-        if (c != me) smp_send_ipi(c->index, VEC_WAKE);
+        if (c != me) {
+            if ((lock_owner == (int)me->index || sched_owner == (int)me->index) && lock3b_on(LOCK3B_WAKEDEFER)) wake_ipis[me->index] |= 1U << c->index;   /* lock3b: deferred */
+            else smp_send_ipi(c->index, VEC_WAKE);
+        }
         return true;
     }
     return false;
@@ -165,9 +188,29 @@ void smp_tlb_poll(void) {
     __atomic_and_fetch(&tlb_pending, ~bit, __ATOMIC_RELEASE);
 }
 static void tlb_request(uint64_t root, bool drop);
+static bool tlb_lazy_request;   /* tlb_lock held: the request in progress may skip halted CPUs (smp_tlb_shootdown_lazy) */
 void smp_tlb_shootdown(uint64_t root, bool drop) {
     if (cpu_count < 2) return;
-    spin_acquire(&tlb_lock); tlb_request(root, drop); spin_release(&tlb_lock);
+    spin_acquire(&tlb_lock); tlb_lazy_request = false; tlb_request(root, drop); spin_release(&tlb_lock);
+}
+void smp_tlb_shootdown_lazy(uint64_t root) {   /* lock3b: no page-table page was freed (see below) */
+    if (cpu_count < 2) return;
+    spin_acquire(&tlb_lock); tlb_lazy_request = true; tlb_request(root, false); tlb_lazy_request = false; spin_release(&tlb_lock);
+}
+/* lock3b: lazy TLB for halted CPUs (as Linux's lazy-TLB mode). A CPU in its scheduler's idle halt (cpus[].idle) runs no
+ * task, so no user translation of the root it still has loaded is used until it leaves the halt: instead of an IPI that
+ * wakes it (expensive under a hypervisor: every mprotect/COW shootdown of a process that last ran there), the initiator
+ * marks it stale and the CPU flushes its TLB in smp_tlb_idle_exit before it picks a task. Dekker order: the initiator
+ * stores stale then reads idle; the CPU stores idle = false then reads stale (both SEQ_CST): either the initiator sees
+ * it awake and sends the IPI, or the CPU sees the mark. Only requests that free no page-table page may skip a halted CPU
+ * (smp_tlb_shootdown_lazy: PTE narrowing, COW breaks, zaps of leaf entries): a halted CPU's paging-structure caches may
+ * still point into a freed table that is reused, and a speculative walk there could set Accessed bits in what is now
+ * data (Linux IPIs lazy CPUs when tables are freed, for the same reason). Plain and drop requests IPI every CPU. */
+static volatile bool tlb_stale[MAX_CPUS];
+void smp_tlb_idle_exit(void) {   /* process.c scheduler: idle = false was just stored */
+    unsigned me = cpu_self()->index;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_exchange_n(&tlb_stale[me], false, __ATOMIC_SEQ_CST)) __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
 }
 static void tlb_request(uint64_t root, bool drop) {
     /* Our PTE stores must be visible before we read which CPUs have the root loaded: schedulers
@@ -176,7 +219,13 @@ static void tlb_request(uint64_t root, bool drop) {
     struct cpu* me = cpu_self(); uint32_t targets = 0;
     for (unsigned i = 0; i < MAX_CPUS; i++) {
         struct cpu* c = &cpus[i];
-        if (c != me && c->online && (!root || c->loaded_root == root)) targets |= 1U << i;
+        if (c != me && c->online && (!root || c->loaded_root == root)) {
+            if (tlb_lazy_request && !drop && root && __atomic_load_n(&c->idle, __ATOMIC_SEQ_CST) && lock3b_on(LOCK3B_LAZYTLB)) {   /* lock3b: lazy TLB (above) */
+                __atomic_store_n(&tlb_stale[i], true, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&c->idle, __ATOMIC_SEQ_CST)) continue;
+            }
+            targets |= 1U << i;
+        }
     }
     if (!targets) return;
     tlb_root = root; tlb_drop = drop;

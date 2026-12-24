@@ -5,6 +5,9 @@
 #include "perfprof.h"
 #include "cgroup.h"
 #include "kdebug.h"   /* watchdog, crash log, debug-kernel checks (stab3) */
+#include "nobkl.h"    /* lock3b: system calls without the big kernel lock */
+void smp_tlb_idle_exit(void);   /* lock3b: smp.c lazy TLB of halted CPUs */
+#include "uaccess.h"  /* lock3b: uaccess_smap_violation (unlocked user-copy faults) */
 #include "../../kernel/string.h"
 #include "../../kernel/fat32.h"
 #include "../../kernel/vga.h"
@@ -825,14 +828,22 @@ struct registers* trap64(struct registers* r) {
         if (signals_maybe_pending(current->signals) || task_exiting()) { kernel_lock_acquire(); big = true; r = signal_dispatch(r); }
         goto leave;
     }
-    if (r->vector == 128 && r->rax == 202 && USER_MODE(r) && !current->seccomp_mode) {   /* seccomp tasks take the slow path so futex is filtered */
-        int64_t result = task_futex_fast(r);
+    if (r->vector == 128 && USER_MODE(r) && !current->tracer && nobkl_wanted(r, current->seccomp_mode)) {   /* lock3b: futex + BKL-free calls (nobkl.c); seccomp: ALLOW only; traced tasks: the locked path (ptrace stops) */
+        uint64_t call = r->rax;
+        int64_t result = call == 202 ? task_futex_fast(r) : syscall_nobkl(r);
         if (result != FUTEX_SLOW) {
-            kstat.syscalls++; r->rax = (uint64_t)result;
+            __atomic_fetch_add(&kstat.syscalls, 1, __ATOMIC_RELAXED); r->rax = (uint64_t)result;
+            if (__builtin_expect(perfprof_on, 0)) perfprof_nobkl((uint16_t)call);
             if (result == -4 || signals_maybe_pending(current->signals) || task_exiting()) {
-                kernel_lock_acquire(); big = true; r = native_syscall_finish(r, 202);
+                kernel_lock_acquire(); big = true; r = native_syscall_finish(r, call);
             }
             goto leave;
+        }
+    }
+    if (r->vector == 14 && !USER_MODE(r) && !(r->error & 16) && current && !kernel_lock_held() && !spin_held_count()) {   /* lock3b: a user copy of a BKL-free call */
+        uint64_t cr2; __asm__ volatile("mov %%cr2,%0" : "=r"(cr2));
+        if (user_range(cr2, 1) && !uaccess_smap_violation(r, cr2) && space_fault_fast(current->space, cr2, r->error)) {
+            __atomic_fetch_add(&kstat.faults, 1, __ATOMIC_RELAXED); return r;   /* else: resolved under the big lock (page_resolve / uaccess fixup) */
         }
     }
     if (r->vector == 14 && USER_MODE(r)) {
@@ -889,7 +900,7 @@ leave:
     if (__builtin_expect(perfprof_on, 0) && current->process->pid == 1 && current->prof_entry) {   /* the compositor's slow kernel entries */
         perfprof_slow(current->prof_bucket, native_clock_ns() - current->prof_entry, current->pid); current->prof_entry = 0;
     }
-    if (current->rseq.event) {   /* rseq (kabi3.c): after a switch, migration or signal */
+    if (current->rseq.event && (big || !nobkl_enabled() || !rseq_user_return_unlocked(r))) {   /* rseq (kabi3.c): after a switch, migration or signal; lock3b: unlocked first */
         if (!big) { kernel_lock_acquire(); big = true; }
         r = rseq_user_return(r);
         if (!r || task_exiting()) { if (!r) native_exit_trace(entry, user_termination_signal ? user_termination_signal : (user_result & 255) << 8); terminate(); }
@@ -1397,10 +1408,12 @@ static int futex_wake(uint64_t address, bool private, int count, uint32_t mask) 
 }
 /* Private FUTEX_WAIT/WAKE(_BITSET) without the big lock. Returns FUTEX_SLOW for the locked path:
  * shared futexes, timeouts, a word not mapped yet, a possibly pending signal, odd arguments. */
+static int64_t futex_wait_until(struct registers* r, struct futex_key key, uint32_t mask, uint64_t deadline, uint64_t now);
 static int64_t task_futex_fast(struct registers* r) {
     unsigned operation = (unsigned)r->rsi & 127;
     struct task* t = current;
-    if (!t || !(r->rsi & 128) || (r->rsi & ~255ULL) || (r->rdi & 3) || !user_range(r->rdi, 4)) return FUTEX_SLOW;
+    if (!t || !(r->rsi & 128) || (r->rsi & ~511ULL) || (r->rdi & 3) || !user_range(r->rdi, 4)) return FUTEX_SLOW;
+    if ((r->rsi & 256) && operation != 9) return FUTEX_SLOW;   /* FUTEX_CLOCK_REALTIME: WAIT_BITSET only (the locked path: ENOSYS) */
     uint32_t mask = operation == 9 || operation == 10 ? (uint32_t)r->r9 : 0xFFFFFFFFU;
     if (!mask) return FUTEX_SLOW;
     struct futex_key key = {(uint64_t)t->space, r->rdi, 0}; /* = memory_futex_key() for a private futex */
@@ -1409,31 +1422,45 @@ static int64_t task_futex_fast(struct registers* r) {
         sched_lock(); int woke = futex_wake_key(&key, (int32_t)r->rdx, mask); sched_unlock();
         return woke;
     }
-    if ((operation != 0 && operation != 9) || r->r10 || task_exiting() || signals_maybe_pending(t->signals)) return FUTEX_SLOW;
+    if ((operation != 0 && operation != 9) || task_exiting() || signals_maybe_pending(t->signals) || (r->r10 && !lock3b_on(LOCK3B_FUTEXTO))) return FUTEX_SLOW;
+    uint64_t deadline = 0, now = native_clock_ns();
+    if (r->r10) {   /* lock3b: timed waits too (as task_futex: WAIT relative, WAIT_BITSET absolute on MONOTONIC or REALTIME) */
+        int64_t timeout[2];
+        if (!user_range(r->r10, 16) || copy_from_user(timeout, (const void*)r->r10, 16)) return FUTEX_SLOW;   /* EFAULT: locked path */
+        if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000) return FUTEX_SLOW;                 /* EINVAL: locked path */
+        uint64_t seconds = (uint64_t)timeout[0], ns = (uint64_t)timeout[1];
+        uint64_t value = seconds > (~0ULL - ns) / 1000000000 ? ~0ULL : seconds * 1000000000 + ns;
+        if (operation == 9) { uint64_t clock = r->rsi & 256 ? native_realtime_ns() : now; value = value > clock ? value - clock : 0; }
+        deadline = value > ~0ULL - now ? ~0ULL : now + value;
+    }
     uint32_t value;
     sched_lock();
     if (user_read32(r->rdi, &value)) { sched_unlock(); return FUTEX_SLOW; } /* fault it in under the big lock */
     if (value != (uint32_t)r->rdx) { sched_unlock(); return -11; }
+    if (r->r10 && deadline <= now) { sched_unlock(); return -110; }   /* Linux: EAGAIN before ETIMEDOUT */
     t->futex = key; t->futex_mask = mask; t->futex_waiting = true; futex_link(t);
-    t->deadline = 0; t->timed_out = false;
+    t->deadline = deadline; t->timed_out = false; timed_link(t);
     t->channel = &t->futex; t->state = WAITING; rq_remove(t); wait_link(t);
     if (task_exiting() || signals_maybe_pending(t->signals)) { /* raced with a signal or exit */
-        wait_unlink(t); futex_unlink(t); t->channel = NULL; t->futex_waiting = false;
+        wait_unlink(t); futex_unlink(t); timed_unlink(t); t->channel = NULL; t->futex_waiting = false; t->deadline = 0;
         t->state = RUNNABLE; rq_add(t); sched_unlock(); return FUTEX_SLOW;
     }
     sched_unlock();
     task_yield();
     sched_lock();
-    wait_unlink(t); futex_unlink(t); t->channel = NULL;
-    bool woken = !t->futex_waiting; t->futex_waiting = false;
+    wait_unlink(t); futex_unlink(t); timed_unlink(t); t->channel = NULL;
+    bool woken = !t->futex_waiting, expired = t->futex_waiting && t->timed_out; t->futex_waiting = false; t->deadline = 0;
     sched_unlock();
     if (woken) return 0;
+    if (expired) return -110;
     kernel_lock_acquire(); /* woken by a signal or exit: decide exactly as the locked path does */
     bool interrupted = task_exiting() || signals_interrupt_pending();
+    /* lock3b: a timed wait goes on under the lock with its deadline (re-running the call would restart a relative timeout) */
+    int64_t timed = interrupted || !r->r10 ? 0 : !accessible(r->rdi, 4, false) ? -14 : futex_wait_until(r, key, mask, deadline, native_clock_ns());   /* (page present, as memory_futex_key) */
     kernel_lock_release();
     /* kabi3: a wake-up that was neither FUTEX_WAKE nor an interrupting signal (wake_process also wakes for blocked and
      * ignored signals) waits again, as Linux futex_wait retries: the locked path re-checks the word (LTP checkpoints) */
-    return interrupted ? -4 : FUTEX_SLOW;
+    return interrupted ? -4 : r->r10 ? timed : FUTEX_SLOW;
 }
 int64_t task_futex(struct registers* r) {
     unsigned operation = (unsigned)r->rsi & 127;
@@ -1459,6 +1486,11 @@ int64_t task_futex(struct registers* r) {
         }
         deadline = value > ~0ULL - now ? ~0ULL : now + value;
     }
+    return futex_wait_until(r, key, mask, deadline, now);
+}
+/* lock3b: the locked wait of task_futex (key, mask and deadline decided), also the continuation of a timed fast-path wait
+ * after a wake-up that was neither FUTEX_WAKE nor the timeout (the deadline is kept; big lock held). */
+static int64_t futex_wait_until(struct registers* r, struct futex_key key, uint32_t mask, uint64_t deadline, uint64_t now) {
   for (;;) {   /* kabi3: spurious wake-ups wait again (Linux futex_wait retry), the deadline kept */
     if (task_exiting() || signals_interrupt_pending()) return -4;
     /* The word check and the queueing are one step under sched_lock: lockless wakers cannot slip in.
@@ -1729,6 +1761,11 @@ struct credentials* task_credentials_exchange(struct credentials* credentials) {
     struct credentials* old = current->credentials; current->credentials = credentials; credentials_activate(credentials); return old;
 }
 struct task_rseq* task_rseq_state(void) { return current ? &current->rseq : NULL; }
+/* lock3b (nobkl.c): getpid/gettid as the caller's pid namespace numbers them (= task_visible_pid of task_pid/task_tid, without
+ * pid_lookup's walk of every identity: a task's identities and namespaces do not change while it runs) and its affinity. */
+uint32_t task_nobkl_pid(bool thread) { struct task* t = current; return pid_number(thread ? t->identity : t->process->identity, t->identity->space); }
+struct address_space* task_nobkl_space(void) { return current ? current->space : NULL; }   /* lock3b: vm_nobkl.inc (not exec_space: no user call runs during the own exec) */
+uint64_t task_nobkl_affinity(void) { uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1; uint32_t m = current->cpu_mask; return m ? (m & online) : online; }
 void task_rseq_mark_process(void) {   /* membarrier RSEQ: every thread of the caller's process restarts its critical section */
     for (struct task* t = tasks; t; t = t->next) if (t->process == current->process && t->rseq.area) t->rseq.event = true;
 }
@@ -2354,7 +2391,8 @@ static int scheduler(bool bsp) {
             c->idle = true; c->wake_pending = false;
             sched_unlock();
             do cpu_idle_enter(); while (!bsp && !__atomic_load_n(&c->wake_pending, __ATOMIC_ACQUIRE));   /* HLT/MWAIT/C-states (cpufreq.c) */
-            sched_lock(); c->idle = false; c->wake_pending = false; sched_unlock();
+            sched_lock(); __atomic_store_n(&c->idle, false, __ATOMIC_SEQ_CST); c->wake_pending = false; sched_unlock();
+            smp_tlb_idle_exit();   /* lock3b: shootdowns skipped while halted (smp.c lazy TLB) */
             continue;
         }
         if (chosen->vruntime > min_vruntime) min_vruntime = chosen->vruntime;

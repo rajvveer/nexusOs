@@ -522,7 +522,7 @@ def build(debug=False):
     for source in ('storage_alloc', 'scsi', 'usbstorage', 'blkdev_node', 'mount', 'fatfs', 'fsprobe', 'console_prompt', 'osinstall', 'loop', 'iso9660', 'exfat', 'fuse', 'keyring', 'aes', 'sha256', 'argon2', 'luks', 'cryptroot', 'crypttab', 'keymaps', 'lvm_boot', 'md', 'dm'):  # storage: SCSI disks over USB Bulk-Only/UAS
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     run(nasm, '-f', 'elf64', HERE / 'aes_ni.asm', '-o', OUT / 'aes_ni.o'); drivers.append(OUT / 'aes_ni.o')  # dm-crypt AES-NI
-    for source in ('swap', 'reclaim', 'blockio', 'perfprof', 'flusher'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL; perf.prof profiler; write-back thread
+    for source in ('swap', 'reclaim', 'blockio', 'perfprof', 'flusher', 'nobkl'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL; perf.prof profiler; write-back thread; system calls without the BKL (lock3b)
         run(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     run(zig, *flags, '-c', HERE / 'netlink.c', '-o', OUT / 'netlink.o')  # AF_NETLINK, SIOCGIF* ioctls, /proc/net (Wine nsiproxy)
     drivers.append(OUT / 'netlink.o')

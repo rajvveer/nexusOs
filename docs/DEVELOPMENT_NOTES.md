@@ -2255,6 +2255,84 @@ tests/containers.lock; ext4 xattrs with Linux:
   (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
   function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
 
+## Big-kernel-lock split: system calls without the BKL, lazy TLB, lock breaks (wave 3b, lock3b, 2026-11-15)
+
+Measured first with perf3's profiler (boot option `perf.prof`; its KASLR symbolization is fixed now) on the desktop
+boots and on a new SMP bench, then moved the paths the data named off the big kernel lock (BKL). No new lock: the moved
+paths use the locks that already protect their data, and the lock order is unchanged.
+- **System calls without the BKL** (new `nobkl.c`/`nobkl.h`; trap64 runs them before it takes the lock, like the private
+  futex fast path): getpid, gettid, getrandom (sec3's CRNG locks; up to 64 KiB, a not-yet-ready CRNG waits under the
+  lock), clock_gettime/clock_getres (not the CPU-time clocks), gettimeofday, time, sched_yield, sched_getaffinity(0),
+  getcpu; private futexes now also with timeouts (FUTEX_WAIT relative, WAIT_BITSET absolute MONOTONIC/REALTIME; a
+  wake-up that is neither FUTEX_WAKE nor the timeout goes on under the lock with the same deadline: process.c
+  `futex_wait_until`); anonymous private mmap (not MAP_FIXED/LOCKED), mprotect and madvise (hints, DONTNEED/FREE) of
+  anonymous private areas (`vm_nobkl.inc`, included by kernel.c: under the caller's own `vm_lock` only; the VMA list only
+  grows there - splits and inserts with release stores, never a free - so code that walks another space's list with the
+  BKL alone (rename/mount file-mapping updates, /proc/PID/maps) never sees freed memory; munmap, file/shared/locked
+  mappings, mlockall and every error take the locked path, which decides and reports as before). The rseq update at the
+  return to user mode (glibc 2.41 registers rseq: it took the BKL after every preemption, the compositor's "entry 514"
+  stalls) runs without the lock too (kabi3.c `rseq_user_return_unlocked`; a failure redoes it under the lock).
+  Seccomp-filtered tasks (Chrome's renderers, GPU and utility processes) use all of these when their filters return
+  SECCOMP_RET_ALLOW (seccomp.c `seccomp_allows_unlocked` evaluates the chain without the lock; any other action takes
+  the locked path, which evaluates it again). Landlock checks none of these calls. A user copy that faults in such a
+  call is resolved by `space_fault_fast` (trap64: kernel-mode #PF, no BKL, no spinlock held) or else under the BKL like
+  any kernel-mode user fault (EFAULT through the uaccess fixup). Calls served so are counted in perfprof's new `nobkl`
+  table. Traced tasks (ptrace) always take the locked path. **Boot option `nobkl=off`** restores every old path (A/B
+  switch and escape hatch); `lock3b.nolazytlb`, `lock3b.nowakedefer`, `lock3b.nobreak`, `lock3b.nofutexto` turn off one
+  of the changes below each (nobkl.c `lock3b_on`).
+- **Lazy TLB for halted CPUs** (smp.c `smp_tlb_shootdown_lazy`, process.c scheduler idle exit `smp_tlb_idle_exit`): a CPU
+  halted in its scheduler's idle loop runs no task, so a shootdown for the root it still has loaded marks it stale
+  instead of waking it with an IPI (a VM exit and a halt wake-up under a hypervisor); it flushes before it picks a task
+  (Dekker order on `cpus[].idle` / `tlb_stale`, both SEQ_CST). Only shootdowns that freed no page-table page may do
+  this (kernel.c `space_flush_lazy`/`space_flush_page_lazy`: COW breaks, fork's COW marking, mprotect, the unlocked
+  zap): a halted CPU's paging-structure caches may point into a freed table that is reused, and a speculative walk
+  could set an Accessed bit in what is now data (Linux IPIs lazy CPUs when tables are freed). `smp_tlb_shootdown` -
+  munmap, exit, DONTNEED on the locked path, drops, root 0 - IPIs every CPU as before. mprotect of one thread went
+  from 16.6 K to 1.0-1.1 M calls/s (4 vCPUs, WHPX).
+- **Lock breaks** (smp.c `lock_waiters`/`kernel_lock_contended`, kernel.c `kernel_lock_break`, Linux cond_resched_lock):
+  read(2)/pread(2) of a page-cache file goes in 256 KiB steps and lets CPUs that spin for the BKL in between (only a
+  user's read/pread: `read_step_break` from native_dispatch, never an io_uring/AIO/splice inner request; writes stay one
+  step); the exit of the last thread drops its mappings 32 MiB of address space at a time with a break between
+  (`space_exit_mappings`). A break keeps the kernel globals (as kernel_io_spin) and re-enters behind `block_io_barrier()`.
+  Consequence (as on Linux, whose exit_mm is preemptible): a parent woken by a handled signal while its child is still
+  exiting can see wait4 return EINTR (no SA_RESTART) - test_x64_kabi3's init-protection check relied on the old
+  atomic exit and now retries that waitpid on EINTR (kabi3_user.c).
+- **Wake-up IPIs after the lock section** (smp.c `smp_wake_idle`, `wake_ipi_flush`): the IPI that wakes a halted CPU for a
+  newly runnable task is sent when the waker leaves its BKL / sched_lock section (wake_pending is set at once).
+- perfprof: text samples, idle detection and the task-less acquisition sites were wrong under KASLR (the table recorded
+  the unslid text base); it records the slid base now and `tests/perf_vm.py` unslides (older kernels: slide 0).
+
+Locks (the order is unchanged: **BKL -> own vm_lock -> another space's vm_lock -> cache_lock -> pmm_lock**, as in "Finer kernel
+locking"; sched_lock, tlb_lock, serial_lock and the CRNG locks are leaves):
+| Path | Lock(s) now | Rule |
+|---|---|---|
+| getpid/gettid, sched_getaffinity(0), getcpu, time/clock_*/gettimeofday | none (task fields, TSC + timekeeping seqlock) | no kernel globals (active_space ...), no other task |
+| getrandom | base_crng/pool/vrng (irq-off spinlocks), per-CPU CRNG | <= 64 KiB, CRNG ready |
+| sched_yield, futex (private, timed) | sched_lock | signals: `signals_maybe_pending` -> the BKL decides |
+| mmap/mprotect/madvise (anonymous private) | own `vm_lock` (class lock@nb_lock) -> pmm/swap/tlb | VMA list grows only; no user memory, no BKL while holding it |
+| rseq update at return | none (own user memory) | failure -> locked rseq_user_return |
+| seccomp verdict | none (chain kept alive by the task / TSYNC prev) | ALLOW only |
+| user-copy fault in these calls | own `vm_lock` (space_fault_fast) or the BKL | no spinlock held at the copy |
+| lazy TLB | tlb_lock (initiator) | only `smp_tlb_shootdown_lazy` (no page table freed); flush at idle exit before a task runs |
+New rules: the own space's `vm_lock` may be held without the BKL (fault fast path, vm_nobkl.inc) - then never touch user
+memory and never take the BKL; `kernel_lock_break()` only where nothing BKL-protected is held across it.
+
+Tests: `python -I tests/test_x64_lockbench.py WORK [--smp 1,2,4] [--perfprof] [--debug] [--tree BASE]` boots
+`arch/x86_64/lockbench_user.c` as /sbin/init (phases micro: per-call throughput 1..N threads with checked results; race:
+eventfd/pipe/futex/epoll contention with exact totals; unlocked: timed futex semantics incl. a blocked signal, 4-thread
+mprotect/madvise/mmap/munmap with /proc/self/maps reads and forks, an 8 MiB stepped read beside syscall-heavy threads;
+hackbench pipes/sockets; a "make -j4" of 160 fork+exec jobs), `--debug` fails on any KDEBUG/KMEMLEAK/WATCHDOG report.
+`tests/perf_desktop.py --perfprof` now reports BKL wait/hold per second for every boot (idle, desktop, Chrome start,
+Chrome loaded page, Firefox start) and the host load of each boot (`tests/hostload.py`). `tests/lock_ab.py WORK --base
+BASE_TREE --disk IMG` = interleaved base/new runs of both (refuses to start in a QUIET_HOST window). `tests/ltp_compare.py
+BASE NEW` = LTP PASS->other diff.
+Results: RESULTS_PLACEHOLDER
+Limits / next: pipes, eventfd, epoll/poll, AF_UNIX and TCP/UDP socket I/O, fcntl/fstat/close and every filesystem call
+still take the BKL (they need fd lookups without it - atomic description references and a grace period for freeing -
+plus a lock for the event index and the objects, with user copies outside spinlocks); fork's page-table copy (31-35 ms
+holds at Chrome's zygote forks) and execve still hold it; hackbench on 4 CPUs is bound by the BKL and the global
+sched_lock (it runs faster on 1 CPU); munmap stays locked (it frees VMAs).
+
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 
 The native x86-64 kernel now runs the firmware's AML through **uACPI 6.1.1** (MIT, vendored unmodified in
