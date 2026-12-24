@@ -251,7 +251,7 @@ def case_dosfstools(cpus):
     fs = ext4lib.Writer(str(root)); data = elf.read_bytes()
     try:
         fs.put_bytes(data, 'sbin/init', 0o755, 0, 0); fs.put_bytes(data, 'bin/fstools-root', 0o4755, 0, 0)
-        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_fatcheck.sh').read_bytes(), 'nexus/fs-fatcheck.sh', 0o644, 0, 0)
+        fs.put_bytes((ROOT / 'tests/storage_scripts/fs_fatcheck.sh').read_bytes().replace(b'\r\n', b'\n'), 'nexus/fs-fatcheck.sh', 0o644, 0, 0)
         fs.put_bytes(b'script /nexus/fs-fatcheck.sh\n', 'nexus/fstools-mode', 0o644, 0, 0)
     finally: fs.close()
     serial = WORK / f'dosfs-smp{cpus}.log'; serial.unlink(missing_ok=True)
