@@ -29,14 +29,15 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 args = [a for a in sys.argv[1:] if not a.startswith('--')]
 SERVE = '--serve' in sys.argv
-WORK = Path(args[0]) if args else Path(r'D:\nexustest\wave2\ws_net2_runs\wifi')
+WORK = Path(args[0]) if args else nexus_paths.runs('wifi')
 SMP = args[1] if len(args) > 1 else '2'
 WORK.mkdir(parents=True, exist_ok=True)
-NET_CACHE = Path(os.environ.get('NEXUS_NET_PKGS', r'D:\nexustest\pkgs\nettools'))
-WIFI_CACHE = Path(os.environ.get('NEXUS_WIFI_PKGS', r'D:\nexustest\wave2\ws_net2_pkgs'))
+NET_CACHE = nexus_paths.cache('net')
+WIFI_CACHE = nexus_paths.cache('wifi', 'NEXUS_WIFI_PKGS')
 
 spec = importlib.util.spec_from_file_location('netwire', ROOT / 'tests/test_x64_netwire.py')
 nw = importlib.util.module_from_spec(spec); spec.loader.exec_module(nw)
@@ -121,7 +122,7 @@ def main():
     fatput.main(['fatput', str(disk), 'put', str(agent), 'sbin/init', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     cli = WORK / 'aurora-wifi.elf'   # the Network app's Wi-Fi code, headless (tests/wifi/aurora_wifi_cli.c), with the nexus-netd client (netcfg.c)
     subprocess.run([str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie',
-                    '-DNEXUS_HOSTED=1', '-DNEXUS_AURORA=1', '-Wall', '-Wextra', '-Werror', str(ROOT / 'arch/x86_64/aurora_wifi.c'),
+                    '-DNEXUS_HOSTED=1', '-DNEXUS_AURORA=1', '-Wall', '-Wextra', '-Werror', '-I', str(OUT / 'desktop-sdk/usr/include'), str(ROOT / 'arch/x86_64/aurora_wifi.c'),
                     str(ROOT / 'tests/wifi/aurora_wifi_cli.c'), str(ROOT / 'arch/x86_64/netcfg.c'), '-o', str(cli)], check=True)
     assert (OUT / 'nexus-netd.elf').exists(), 'build nexus-netd first (build_desktop.py)'
     legacy = WORK / 'legacy-wpa.conf'   # the session's saved network from before nexus-netd: imported once, whitelisted keys only
