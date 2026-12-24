@@ -946,6 +946,25 @@ uint64_t space_read(struct address_space* space, uint64_t address, void* output,
     if (held) space_release(space);
     return done;
 }
+/* Core files: the first page from `at` on with memory or swap behind it, `end` when there is none (missing tables are
+ * stepped over whole). A page that was never touched is not read: a sparse mapping must not be filled by its own dump. */
+uint64_t space_next_page(struct address_space* space, uint64_t at, uint64_t end) {
+    while (at < end) {
+        uint64_t* table = phys_to_virt(space->root); unsigned shift = 39;
+        for (; shift > 12; shift -= 9) {
+            uint64_t entry = table[(at >> shift) & 511];
+            if (!(entry & PRESENT) || !(entry & USER) || (entry & LARGE)) break;   /* as pte() */
+            table = phys_to_virt(entry & ADDRESS);
+        }
+        uint64_t entry = shift == 12 ? table[(at >> 12) & 511] : 0;
+        if ((entry & PRESENT) || swap_entry_is(entry)) return at;
+        at = (at | ((1ULL << shift) - 1)) + 1;
+    }
+    return end;
+}
+bool space_dump_skips(struct address_space* space, uint64_t address) {   /* MADV_DONTDUMP, device memory */
+    struct vm_area* a = space_area(space, address); return a && (a->dontdump || a->framebuffer);
+}
 void space_arguments(struct address_space* space, uint64_t range[4]) {
     range[0] = space->arg_start; range[1] = space->arg_end; range[2] = space->env_start; range[3] = space->env_end;
 }
@@ -1207,7 +1226,6 @@ static struct descriptor_table* active_descriptors;
 static uint64_t descriptor_id;
 struct filesystem_state { unsigned references, mount_space; struct open_file *root, *cwd; unsigned umask; };
 static struct filesystem_state initial_filesystem = {.umask = 022};
-static uint32_t open_mode; /* mode argument of the open/openat/creat call in progress (shmfs creations) */
 static struct filesystem_state* active_filesystem = &initial_filesystem;
 struct filesystem_state* filesystem_current(void) { return active_filesystem; }
 void filesystem_activate(struct filesystem_state* state) { active_filesystem = state ? state : &initial_filesystem; }
@@ -2476,6 +2494,20 @@ static const char* path_alias_back(const char* path) {   /* the covered director
         if (!strcmp(path_aliases[i].to, path) && (size == 1 || (!strncmp(path_aliases[i].from, root, size) && path_aliases[i].from[size] == '/'))) return path_aliases[i].from;
     return NULL;
 }
+/* fs.protected_symlinks (Linux may_follow_link): in a sticky directory that everybody may write to (/tmp) the last symbolic
+ * link of a path is followed only when it belongs to the caller or to the directory's owner. `parent`: length of that
+ * directory in `path`. A FAT root knows no owners. */
+static bool may_follow_link(const char* path, unsigned parent, const fat32_file_t* link) {
+    if ((!disk_posix() && !link->mount) || link->uid == credentials_kernel_id(credentials_current(), false, 3)) return true;
+    char directory[FAT32_PATH_MAX]; memcpy(directory, path, parent); directory[parent] = 0;
+    fat32_file_t dir; if (!fat32_lookup(directory, &dir)) return false;
+    return (dir.mode & 01002) != 01002 || dir.uid == link->uid || !kabi3_knob("sys/fs/protected_symlinks");
+}
+bool kernel_may_follow(const char* path) {   /* the same for a walk of its own (kabi3.c openat2): `path` names a link */
+    fat32_file_t file; unsigned parent = strlen(path); while (parent > 1 && path[parent - 1] != '/') parent--;
+    if (parent > 1) parent--;
+    return proc_path(path) || device_lookup(path) >= 0 || !fat32_lookup(path, &file) || may_follow_link(path, parent, &file);
+}
 static int resolve_path(char* path, bool follow_final, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
     if (bound) *bound = NULL;
@@ -2533,6 +2565,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
         }
         if (error && (error != -2 || more || trailing)) return error;
         if (link && (more || trailing || follow_final)) {
+            if (!more && !virtual && device < 0 && !may_follow_link(out, parent, &file)) return -13;
             if (++links > 40) return -40;
             char target[FAT32_PATH_MAX], expanded[FAT32_PATH_MAX];
             if (virtual) {
@@ -2924,17 +2957,8 @@ int unix_path_inode(const char* source, bool create, uint64_t* inode) {
     }
     *inode = file_identity(&file); return 0;
 }
-static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
-    if (flags & ~0x200ULL) return -22;
-    if (flags & 0x200) return directory_change(directory, address, false, 0);
-    char path[FAT32_PATH_MAX]; int error = user_path(address, path); if (error) return error;
-    if ((error = path_at(directory, path, false))) return error;
-    if (shm_path(path)) return shm_unlink_path(path);
-    if (mqueue_path(path)) return mqueue_unlink_path(path);
-    { bool storage_kernel_link(const char* path); if (storage_kernel_link(path)) return 0; }   /* /dev/<vg>/<lv>: kept (lvm2 re-links) */
-    { bool storage_unlink_node(const char* path); if (storage_unlink_node(path)) return 0; }   /* a node mknod made in /dev */
-    if (device_lookup(path) >= 0) return -1;   /* /dev nodes are the kernel's: EPERM, as devfs (libdevmapper expects it) */
-    if ((error = writable_parent(path))) return error;
+static int unlink_name(const char* path) {   /* a resolved path on a disk */
+    int error = writable_parent(path); if (error) return error;
     fat32_file_t file; if (!fat32_lookup(path, &file)) return -2;
     if (file.is_dir) return -21;
     if ((error = disk_delete_access(path, &file))) return error;
@@ -2945,6 +2969,18 @@ static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
         inotify_event(path, &gone, IN_DELETE | (gone.nlink > 1 ? 0 : IN_DELETE_SELF), 0);
     }
     return error;
+}
+static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
+    if (flags & ~0x200ULL) return -22;
+    if (flags & 0x200) return directory_change(directory, address, false, 0);
+    char path[FAT32_PATH_MAX]; int error = user_path(address, path); if (error) return error;
+    if ((error = path_at(directory, path, false))) return error;
+    if (shm_path(path)) return shm_unlink_path(path);
+    if (mqueue_path(path)) return mqueue_unlink_path(path);
+    { bool storage_kernel_link(const char* path); if (storage_kernel_link(path)) return 0; }   /* /dev/<vg>/<lv>: kept (lvm2 re-links) */
+    { bool storage_unlink_node(const char* path); if (storage_unlink_node(path)) return 0; }   /* a node mknod made in /dev */
+    if (device_lookup(path) >= 0) return -1;   /* /dev nodes are the kernel's: EPERM, as devfs (libdevmapper expects it) */
+    return unlink_name(path);
 }
 static int file_symlink(uint64_t target_address, uint64_t directory, uint64_t name_address) {
     char target[FAT32_PATH_MAX], path[FAT32_PATH_MAX];
@@ -3035,13 +3071,13 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
         if (flags & 0x200) { int error = memory_file_truncate(bound->memory, 0); if (error) return error; }
         return memory_file_descriptor(bound->memory, bound->path, flags);
     }
-    if (shm_path(path)) return shm_open_path(path, flags, open_mode, active_filesystem->umask);
+    if (shm_path(path)) return shm_open_path(path, flags, (uint32_t)mode, active_filesystem->umask);
     unsigned requested = (flags & 3) == 0 ? 1 : (flags & 3) == 1 ? 2 : 3;
     if (kmsg_path(path) && !cg_device(0020000, 0x10b, requested)) return -1;
     if (!strcmp(path, "/dev/net/tun") && !cg_device(0020000, 0xac8, requested)) return -1;
     int binder_minor = binder_lookup(path);
     if (binder_minor >= 0 && !cg_device(0020000, (10U << 8) | (unsigned)binder_minor, requested)) return -1;
-    if (mqueue_path(path)) return mqueue_open_path(path, flags, open_mode, active_filesystem->umask);   /* /dev/mqueue (mqueue.c) */
+    if (mqueue_path(path)) return mqueue_open_path(path, flags, (uint32_t)mode, active_filesystem->umask);   /* /dev/mqueue (mqueue.c) */
     if (kmsg_path(path)) return kmsg_open(flags); /* /dev/kmsg (kmsg.c) */
     if (!node_granted && !user_readable(path)) return -13;
     if (!strcmp(path, "/dev/net/tun")) return tun_open(flags);   /* TUN/TAP (tun.c): an FD_OBJECT, not a numbered device */
@@ -3184,9 +3220,26 @@ int kernel_readlink(const char* path, char* target, unsigned capacity) {   /* op
 int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (kabi3.c): an absolute path it resolved */
     if (!path[0]) return -2;
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
-    struct open_file* bound; open_mode = (uint32_t)mode;
+    struct open_file* bound;
     int error = path_at_bound((uint64_t)-100, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
     return error ? error : file_open_resolved(path, flags, bound, false, mode);
+}
+/* crashlog.c: the file a core dump goes into, by the rules of Linux do_coredump. Nothing that exists is ever written: what
+ * has the name goes away first, with the rights of the dying program, and the file is created exclusively. It has to be
+ * what was asked for - a regular file of the program's user with this one name, which nobody else can open - or there is
+ * no dump. The description comes pinned (fd_unpin). */
+struct open_file* kernel_core_create(const char* name) {
+    char path[FAT32_PATH_MAX]; struct open_file* bound; struct linux_stat st; strcpy(path, name);
+    if (path_at_bound((uint64_t)-100, path, false, &bound) || bound || proc_path(path) || device_lookup(path) >= 0 || mqueue_path(path)) return NULL;
+    if (landlock_users && landlock_core_check(path, !resolved_stat(path, NULL, false, &st))) return NULL;
+    int error = shm_path(path) ? shm_unlink_path(path) : unlink_name(path); if (error && error != -2) return NULL;
+    int fd = file_open_resolved(path, 1 | 0x40 | 0x80 | 0x20000 | 0x80000, NULL, true, 0600); if (fd < 0) return NULL;   /* O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC */
+    struct open_file* f = file_get((uint64_t)fd); fd_pin(f); fd_close((uint64_t)fd);
+    uint32_t me = credentials_kernel_id(credentials_current(), false, 3);
+    bool owned = f->kind == FD_FILE && (disk_posix() || f->file.mount);   /* stored owners; a FAT root invents them (stat_fill) */
+    if (f->memory && !fd_description_stat(f, &st) && (st.mode & 0170000) == 0100000 && st.nlink <= 1 && (st.mode & 0677) == 0600 &&
+        (owned ? f->file.uid == me : st.uid == credentials_visible_id(me, false))) return f;
+    fd_unpin(f); return NULL;
 }
 struct open_file* kernel_file(uint64_t fd) { return file_get(fd); }
 int kernel_proc_process(struct open_file* f, uint32_t* tid) {   /* kabi3: pidfd.c - /proc/<pid> directory descriptors */
@@ -3917,8 +3970,8 @@ struct registers* native_dispatch(struct registers* r) {
     else switch (r->rax) {
     case 0: r->rax = file_read(r->rdi, r->rsi, r->rdx, 0, false); break;
     case 1: r->rax = file_write(r->rdi, r->rsi, r->rdx, 0, false); break;
-    case 2: open_mode = (uint32_t)r->rdx; r->rax = file_open((uint64_t)-100, r->rdi, r->rsi, r->rdx); break;
-    case 85: open_mode = (uint32_t)r->rsi; r->rax = file_open((uint64_t)-100, r->rdi, 0x241, r->rsi); break;
+    case 2: r->rax = file_open((uint64_t)-100, r->rdi, r->rsi, r->rdx); break;
+    case 85: r->rax = file_open((uint64_t)-100, r->rdi, 0x241, r->rsi); break;
     case 3: r->rax = fd_close(r->rdi); break;
     case 7: case 23: case 213: case 232: case 233: case 270: case 271: case 281: case 284: case 290: case 291: r->rax = event_call(r); break;
     case 32: { struct open_file* f = file_get(r->rdi); r->rax = f ? fd_install(f, 0, false) : -9; break; }
@@ -4202,7 +4255,7 @@ struct registers* native_dispatch(struct registers* r) {
             uput32(r->rdx, credentials_id(credentials_current(), call == 120, 2)); r->rax = 0;
         }
         break;
-    case 257: open_mode = (uint32_t)r->r10; r->rax = file_open(r->rdi, r->rsi, r->rdx, r->r10); break;
+    case 257: r->rax = file_open(r->rdi, r->rsi, r->rdx, r->r10); break;
     case 95: case 132: case 133: case 235: case 259: case 261: case 280:
         r->rax = vfs_call(r); break;
     case 155: case 165: case 166: r->rax = mount_call(r); break;   /* pivot_root, mount, umount2 (mount.c) */

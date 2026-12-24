@@ -41,6 +41,7 @@ static const char* const globals[] = {
     "pressure/", "pressure/memory", "pressure/cpu", "pressure/io",   /* PSI: no stall accounting (all zero); triggers are accepted and never fire (Android lmkd) */
     "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/kernel/tainted", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
     "sys/fs/pipe-max-size", "sys/fs/pipe-user-pages-soft", "sys/fs/pipe-user-pages-hard", "sys/fs/lease-break-time", "sys/fs/leases-enable",
+    "sys/fs/protected_hardlinks", "sys/fs/protected_symlinks",
     "sys/kernel/version", "sys/kernel/printk", "sys/kernel/core_pattern", "sys/kernel/core_uses_pid", "sys/kernel/keys/",
     "sys/kernel/keys/root_maxkeys", "sys/kernel/keys/root_maxbytes", "sys/kernel/keys/maxkeys", "sys/kernel/keys/maxbytes",
     "sys/kernel/keys/gc_delay", "sys/kernel/msg_next_id", "sys/kernel/sem_next_id", "sys/kernel/shm_next_id",   /* kabi3.c, sysvipc.c */
@@ -133,7 +134,7 @@ uint32_t procext_mode(bool task, unsigned index) {
 int64_t procext_write_global(unsigned index, uint64_t address, uint64_t count) {
     if (index < GLOBALS && !strncmp(globals[index], "sys/kernel/random/", 18) && globals[index][18])   /* random.c (accepted, ignored) */
         return random_sysctl_write(globals[index] + 18, address, count);
-    if (index < GLOBALS && sysvipc_proc_mode(globals[index]) == 0100644) {   /* sysvipc.c sysctls */
+    if (index < GLOBALS && (sysvipc_proc_mode(globals[index]) & 0200)) {   /* sysvipc.c sysctls */
         char text[96]; if (!count) return 0; if (count >= sizeof(text)) return -22;
         if (!accessible(address, count, false)) return -14;
         copy_from_user(text, (const void*)address, count); text[count] = 0;

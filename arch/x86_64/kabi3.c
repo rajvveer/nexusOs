@@ -156,6 +156,7 @@ static int resolve_walk(const char* base, const char* input, uint32_t resolve, b
             if (++links > 40) { error = -40; goto done; }
             int n = kernel_readlink(out, link, FAT32_PATH_MAX); if (n < 0) { error = n; goto done; }
             if (magic && link[0] != '/') { error = -40; goto done; }   /* pipe:[..], socket:[..]: nothing to walk */
+            if (last && !kernel_may_follow(out)) { error = -13; goto done; }   /* fs.protected_symlinks */
             if (link[0] == '/') {
                 if (resolve & RESOLVE_BENEATH) { error = -18; goto done; }
                 strcpy(out, root);
@@ -528,6 +529,7 @@ static struct { const char* name; int64_t value, min, max; } knobs[] = {
     {"sys/kernel/keys/maxbytes", 20000, 1, 0x7FFFFFFF}, {"sys/kernel/keys/gc_delay", 300, 0, 0x7FFFFFFF},
     {"sys/kernel/pid_max", 4194304, 301, 4194304}, {"sys/fs/inotify/max_user_instances", 128, 0, 0x7FFFFFFF},
     {"sys/fs/inotify/max_user_watches", 65536, 0, 0x7FFFFFFF}, {"sys/fs/inotify/max_queued_events", 16384, 0, 0x7FFFFFFF},
+    {"sys/fs/protected_hardlinks", 1, 0, 1}, {"sys/fs/protected_symlinks", 1, 0, 1},   /* vfs.c disk_may_link, kernel.c may_follow_link */
 };
 static char core_pattern[128] = "core"; static int32_t printk_levels[4] = {4, 4, 1, 7};
 int64_t kabi3_knob(const char* name) {   /* the current value (pipe.c, inotify.c): -1 if unknown */
@@ -536,6 +538,7 @@ int64_t kabi3_knob(const char* name) {   /* the current value (pipe.c, inotify.c
 }
 uint32_t kabi3_proc_mode(const char* name) {
     if (!strcmp(name, "sys/kernel/io_uring_disabled") || !strcmp(name, "sys/kernel/io_uring_group") || !strcmp(name, "sys/kernel/tainted")) return 0100644;
+    if (!strncmp(name, "sys/fs/protected_", 17)) return 0100600;
     if (kabi3_knob(name) >= 0 || !strcmp(name, "sys/kernel/printk") || !strcmp(name, "sys/kernel/core_pattern")) return 0100644;
     if (!strcmp(name, "sys/kernel/version")) return 0100444;
     return mqueue_proc_mode(name);

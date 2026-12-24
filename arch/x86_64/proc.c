@@ -210,7 +210,7 @@ static int open_check(struct node node, uint64_t flags) {
     if (node.kind == EXT_FILE && node.fd < NETPROC_BASE && (procext_mode(false, node.fd) & 0600) != 0400) {   /* /proc/sys/vm: root-owned modes */
         uint32_t mode = procext_mode(false, node.fd);
         bool root = credentials_kernel_id(credentials_current(), false, 3) == 0 || credentials_capable(credentials_current(), NULL, 1);
-        if (((flags & 3) != 1 && !(mode & 0400)) || (write && (!(mode & 0200) || !root))) return -13;
+        if (((flags & 3) != 1 && (!(mode & 0400) || (!root && !(mode & 0004)))) || (write && (!(mode & 0200) || !root))) return -13;
         return 0;
     }
     if (write && node.kind != UID_MAP && node.kind != GID_MAP && node.kind != SETGROUPS && !(node.kind == SYSFS && sysfs_writable(node.fd)) &&
