@@ -2204,9 +2204,9 @@ static int file_limit_child(bool root) {   /* a user's descriptors end at half o
 }
 static volatile int closing;
 static void* number_closer(void* argument) { while (closing) for (int fd = *(int*)argument; fd < *(int*)argument + 4; fd++) close(fd); return NULL; }
-static void test_lifetimes(bool root) {
-    const char *fifo = "/tmp/kabi3-fifo", *link = "/tmp/kabi3-olink"; struct stat old, now; char text[64], name[64]; int status = -1;
-    unlink(fifo); CHECK(mkfifo(fifo, 0600) == 0);
+static void unlinked_fifo(void) {   /* it keeps its inode while it is open, and a new one at its name is another pipe */
+    const char* fifo = "/tmp/kabi3-fifo"; struct stat old, now; char text[64]; struct statfs fs; unlink(fifo);
+    if (mkfifo(fifo, 0600)) { CHECK(errno == EPERM && statfs("/tmp", &fs) == 0 && fs.f_type != 0xEF53); return; }   /* a FAT root has no FIFOs */
     int first = open(fifo, O_RDWR | O_NONBLOCK); CHECK(first >= 0 && write(first, "old", 3) == 3 && fstat(first, &old) == 0 && S_ISFIFO(old.st_mode));
     CHECK(unlink(fifo) == 0 && mkfifo(fifo, 0600) == 0);
     int second = open(fifo, O_RDWR | O_NONBLOCK); CHECK(second >= 0 && fstat(second, &now) == 0 && S_ISFIFO(now.st_mode) && now.st_ino != old.st_ino);
@@ -2214,6 +2214,10 @@ static void test_lifetimes(bool root) {
     CHECK(fstat(first, &now) == 0 && S_ISFIFO(now.st_mode) && now.st_ino == old.st_ino && now.st_nlink == 0);
     CHECK(read(first, text, sizeof(text)) == 3 && !memcmp(text, "old", 3));
     close(first); close(second); unlink(fifo);
+}
+static void test_lifetimes(bool root) {
+    const char* link = "/tmp/kabi3-olink"; char text[64], name[64]; int status = -1;
+    unlinked_fifo();
     unlink(link); CHECK(symlink("kabi3-target", link) == 0);
     int named = open(link, O_PATH | O_NOFOLLOW); CHECK(named >= 0 && unlink(link) == 0);
     for (int i = 0; i < 8; i++) {   /* new files must not get the inode that is still named */
