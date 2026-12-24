@@ -32,6 +32,10 @@ int app_clicks(void);                                  /* 1, 2, 3: this press is
 unsigned app_mods(void);
 bool app_focused(void);
 bool app_maximized(void);
+bool app_fullscreen(void);
+void app_set_fullscreen(bool on);
+void app_chrome(bool visible);                         /* the window buttons (and in full screen the pointer) can hide while a film plays */
+void app_keep_awake(bool on);                          /* no screen lock and no sleep while it is on */
 void app_quit(void);                                   /* close without asking */
 void app_copy(const char* text, size_t size);          /* to the clipboard */
 void app_paste(void (*done)(const char* text, size_t size));

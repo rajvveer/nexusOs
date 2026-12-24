@@ -476,7 +476,7 @@ int diagfat_write(const uint8_t* data, uint64_t bytes, char* where, unsigned siz
 const pci_device_t* hda_pci(void);   /* hda.c: the controller driving the PCM, NULL if none */
 void framebuffer_retain(void);
 void framebuffer_release(void);
-struct input_reader { uint64_t sequence; int clock; bool report; uint32_t seat; };
+struct input_reader { uint64_t sequence; int clock; bool report; uint32_t seat; uint32_t events_seen; };   /* events_seen: ALSA control events read (sound.c) */
 /* seat.c: the console user (logind-style device access for the one seat; pid 1 sets it on session switches) */
 uint32_t seat_console_uid(void);
 bool seat_device_access(void);                 /* root, pid 1 or the console user may open console devices */

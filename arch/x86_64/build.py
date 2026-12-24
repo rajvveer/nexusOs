@@ -572,7 +572,7 @@ def build(debug=False):
         HERE / 'upower_test_user.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / 'upower_test_user.elf')
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
         HERE / 'tickless_user.c', '-o', OUT / 'tickless_user.elf')  # tickless idle campaign (tests/test_x64_tickless.py)
-    for program in ('nexus_logind', 'logind_test_user', 'nexus_portal', 'portal_test_user', 'aurora_a11y_bridge'):  # login1, the desktop portal backend (sysinstall.py) + test clients
+    for program in ('nexus_logind', 'logind_test_user', 'portal_test_user', 'aurora_a11y_bridge'):  # login1 + test clients (the desktop portal backend nexus_portal: desktop.py, it needs the Wayland protocols)
         make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
             '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
             HERE / (program + '.c'), OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', '-o', OUT / (program + '.elf'))

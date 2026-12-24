@@ -51,8 +51,17 @@ static const struct { const char* action; int rule; } POLICY[] = {
     {"org.nexus.network.configure", RULE_AUTH_ADMIN_KEEP},   /* interfaces/routes/DNS/firewall/Wi-Fi (nexus-netd, Network panel) */
     {"org.nexus.network.vpn", RULE_AUTH_ADMIN_KEEP},         /* bring a VPN up/down */
     {"org.nexus.settings.datetime", RULE_AUTH_ADMIN_KEEP},   /* set the clock/timezone */
+    {"org.nexus.disks.manage", RULE_AUTH_ADMIN},             /* Disk Utility: erase, check, mount internal disks, LUKS */
     {"org.nexus.settings.hostname", RULE_AUTH_ADMIN_KEEP},
     {"org.nexus.accounts.manage", RULE_AUTH_ADMIN},          /* add/delete/promote accounts (Settings > Users, desk2) */
+    /* logind's power operations when the caller's own right does not suffice (polkit's auth_admin_keep defaults; nexus-logind
+     * asks with interactive=true: Aurora's dialog) */
+    {"org.freedesktop.login1.power-off", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.power-off-multiple-sessions", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.power-off-ignore-inhibit", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.reboot", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.reboot-multiple-sessions", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.reboot-ignore-inhibit", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.suspend", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.suspend-multiple-sessions", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.suspend-ignore-inhibit", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.hibernate", RULE_AUTH_ADMIN},
+    {"org.freedesktop.login1.hibernate-multiple-sessions", RULE_AUTH_ADMIN}, {"org.freedesktop.login1.hibernate-ignore-inhibit", RULE_AUTH_ADMIN},
     {"org.nexus.policy.query", RULE_YES},                    /* a harmless probe, for testing a reachable broker */
 };
 static int rule_for(const char* action) {

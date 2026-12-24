@@ -134,7 +134,7 @@ def run(smp, staged, tag=None):
                 if me and re.search(r'AURORA CHILD EXIT pid=%s status=' % me.group(1), log): raise AssertionError('xwmtest exited early: ' + log[-1500:])
                 time.sleep(.2); continue
             pos = st.end(); name, p = st.group(1), params(st.group(2)); print('STEP', name, p, flush=True)
-            if name in ('focus', 'transient', 'clipboard_x', 'clipboard_x2', 'close', 'zoom', 'unzoom', 'minimize'):
+            if name in ('focus', 'transient', 'clipboard_x', 'clipboard_x2', 'primary_x', 'close', 'zoom', 'unzoom', 'minimize'):
                 if name == 'transient': vm.shot(f'{tag}_dialog')
                 vm.goto(int(p['x']), int(p['y'])); time.sleep(.4); vm.click()
             elif name in ('move', 'resize'):
@@ -169,6 +169,10 @@ def run(smp, staged, tag=None):
                 except TimeoutError: got = None
                 want = 'x11 to wayland \u2713'.encode().decode('latin1')
                 check(f'{tag}: a Wayland window pastes the X copy', got == want, repr(got))
+            elif name == 'primary_wayland':   # middle-click paste: the X PRIMARY selection read by a new Wayland window
+                try: got = vm.wait(r'\[64\] XWMTEST WL primary: ([^\n]*)', pos, 60, fail=None).group(1)
+                except TimeoutError: got = None
+                check(f'{tag}: a Wayland window pastes the X PRIMARY selection (zwp_primary_selection_v1)', got == 'x11 primary \u2713'.encode().decode('latin1'), repr(got))
             elif name == 'clipboard_big':   # the new Wayland window reads 400 kB the X window copied (INCR into Aurora)
                 want = sum(ord('\n') if i % 64 == 63 else ord('a') + i % 26 for i in range(400000)) & 0xFFFFFFFF
                 try: got = vm.wait(r'\[64\] XWMTEST WL selection bytes=(\d+) sum=(\d+)', pos, 90, fail=None).groups()

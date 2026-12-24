@@ -21,7 +21,8 @@
 static const struct settings_page* const all_pages[] = {
     &settings_wifi, &settings_network, &settings_bluetooth, NULL,
     &settings_displays, &settings_sound, &settings_appearance, NULL,
-    &settings_a11y, &settings_keyboard, NULL,
+    &settings_a11y, &settings_keyboard, &settings_datetime, NULL,
+    &settings_defaults, &settings_startup, &settings_privacy, &settings_storage, NULL,
     &settings_users, &settings_upgrade,          /* System Upgrade: FAT32 disk -> the full system (migrate_disk.py) */
 };
 static const struct settings_page* const network_pages[] = {&settings_wifi, &settings_network, &settings_bluetooth};
@@ -110,7 +111,7 @@ static void select_page(int index) {
     printf("[64] SETTINGS PAGE %s\n", pages[current]->id); fflush(stdout); app_redraw();
 }
 static void sidebar(void) {
-    static char reported[600]; char places[600]; size_t used = (size_t)snprintf(places, sizeof(places), "[64] SETTINGS SIDEBAR"); int y = UI_HEADER + 2; bool gap = false, any = false;
+    static char reported[900]; char places[900]; size_t used = (size_t)snprintf(places, sizeof(places), "[64] SETTINGS SIDEBAR"); int y = UI_HEADER + 2; bool gap = false, any = false;
     ui_fill(0, 0, SIDE, win_h, UI_SIDE); ui_vhair(SIDE - 1, 0, win_h);
     if (everything) {
         ui_entry(UI_ID(SEARCH, 0), 12, y, SIDE - 24, 30, &search, searching, "Search", G_SEARCH, 0); if (search.text[0]) ui_icon_button(UI_ID(SEARCH_CLEAR, 0), SIDE - 40, y + 2, 26, G_CLOSE, 0, "Clear"); y += 42;

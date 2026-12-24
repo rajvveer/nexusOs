@@ -914,6 +914,28 @@ static bool aurora_icon(int icon, int x, int y, int s) {
         ui_rrect(x + P(36), y + P(31), P(28), P(24), P(13), 0xD0405F, 255); ui_blend_rect(x + P(36), y + P(31), P(28), P(9), 0xD0405F, 255);
         ui_line(x + c, y + P(58), x + c, y + P(78), P(5) + 1, 0xFFFFFF, 255); ui_rrect(x + P(34), y + P(77), P(32), P(6), P(3), 0xFFFFFF, 255);
         return true;
+    case ICON_SCREENSHOT:  /* the corners of a frame around a lens */
+        squircle(x, y, s, 0x4B5060, 0x20232C);
+        for (int k = 0; k < 4; k++) { int l = k & 1 ? P(78) : P(22), t = k & 2 ? P(76) : P(24), dx = k & 1 ? -P(16) : P(16), dy = k & 2 ? -P(16) : P(16);
+            ui_line(x + l, y + t, x + l + dx, y + t, P(5) + 1, 0xFFFFFF, 255); ui_line(x + l, y + t, x + l, y + t + dy, P(5) + 1, 0xFFFFFF, 255); }
+        ui_circle(x + c, y + c, P(17), 0xFFFFFF, 255); ui_circle(x + c, y + c, P(12), 0x2F8BFF, 255); ui_circle(x + P(46), y + P(45), P(4), 0xFFFFFF, 220);
+        return true;
+    case ICON_PREVIEW:     /* a page under a magnifying glass */
+        squircle(x, y, s, 0xF4F6FA, 0xD5DAE4);
+        ui_rrect(x + P(22), y + P(15), P(46), P(62), P(5), 0xFFFFFF, 255); ui_rrect(x + P(22), y + P(15), P(46), P(16), P(5), 0xFF5A52, 255); ui_blend_rect(x + P(22), y + P(24), P(46), P(7), 0xFF5A52, 255);
+        for (int k = 0; k < 4; k++) ui_line(x + P(30), y + P(40 + k * 9), x + P(k == 3 ? 46 : 60), y + P(40 + k * 9), P(3) + 1, 0xB9C0CC, 255);
+        ui_line(x + P(70), y + P(70), x + P(82), y + P(82), P(8) + 1, 0x4A5160, 255); ui_circle(x + P(60), y + P(60), P(17), 0x4A5160, 255); ui_circle(x + P(60), y + P(60), P(12), 0xBFE3FF, 255);
+        return true;
+    case ICON_DISKUTIL:    /* a drive with a stethoscope's cross */
+        squircle(x, y, s, 0xE6E9EF, 0xB4BBC8);
+        ui_rrect(x + P(18), y + P(26), P(64), P(48), P(9), 0x5A6375, 255); ui_rrect(x + P(18), y + P(26), P(64), P(34), P(9), 0x7D889C, 255);
+        ui_circle(x + P(70), y + P(67), P(3) + 1, 0x4CE07A, 255); ui_line(x + P(26), y + P(67), x + P(48), y + P(67), P(3) + 1, 0x9AA5B8, 255);
+        ui_line(x + c, y + P(33), x + c, y + P(53), P(8) + 1, 0xFFFFFF, 255); ui_line(x + P(40), y + P(43), x + P(60), y + P(43), P(8) + 1, 0xFFFFFF, 255);
+        return true;
+    case ICON_PLAYER:      /* play */
+        squircle(x, y, s, 0x8A5BFF, 0x4B23C9);
+        ui_circle(x + c, y + c, P(32), 0xFFFFFF, 40); ui_tri(x + P(40), y + P(31), x + P(40), y + P(69), x + P(71), y + c, 0xFFFFFF, 255);
+        return true;
     default:               /* a program without an icon: an empty window */
         if (icon >= ICON_FINDER && icon < ICON_SOFTWARE && icon != ICON_GENERIC) return false;
         squircle(x, y, s, 0x8C95A8, 0x565E70);

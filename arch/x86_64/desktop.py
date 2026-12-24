@@ -111,6 +111,10 @@ EXTRA_PROTOCOLS = {
     'text-input-unstable-v3': 'unstable/text-input/text-input-unstable-v3.xml',  # input methods (desk)
     'xdg-activation-v1': 'staging/xdg-activation/xdg-activation-v1.xml',         # app-requested activation, Wine restore (desk)
     'idle-inhibit-unstable-v1': 'unstable/idle-inhibit/idle-inhibit-unstable-v1.xml',   # video/presentation idle inhibitors (desk2)
+    'ext-foreign-toplevel-list-v1': 'staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml',      # screen capture (desk3)
+    'ext-image-capture-source-v1': 'staging/ext-image-capture-source/ext-image-capture-source-v1.xml',         # screen capture (desk3)
+    'ext-image-copy-capture-v1': 'staging/ext-image-copy-capture/ext-image-copy-capture-v1.xml',               # screen capture (desk3)
+    'primary-selection-unstable-v1': 'unstable/primary-selection/primary-selection-unstable-v1.xml',          # middle-click paste (desk3)
 }
 # Protocols that are not in wayland-protocols (input methods: wlroots' official repository), kept in the tree and pinned
 # by size + SHA-256 in protocols/protocols-lock.json.
@@ -234,6 +238,7 @@ def build():
         HERE / 'aurora_games.c',   # games round (play): Wine prefix on the games disk, frames per client
         HERE / 'aurora_xwm.c', PROTOCOL_SDK / 'xwayland-shell-v1-protocol.c',   # rootless Xwayland window manager (xwm)
         HERE / 'aurora_crash.c',   # crash notices: restarted after a crash, an application crashed (stab3)
+        HERE / 'aurora_screencopy.c', HERE / 'aurora_mediasession.c', HERE / 'aurora_primary.c', HERE / 'aurora_appvolume.c', HERE / 'aurora_datetime.c', HERE / 'aurora_autostart.c',   # screen capture, session bus + PipeWire, primary selection, per-app volume (desk3)
         *[ROOT / 'kernel' / (name + '.c') for name in ('macui', 'dock', 'menubar', 'spotlight')], SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-server.so.0.23.1',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libxkbcommon.so.0.0.0', '-o', OUT / 'desktop.elf')
@@ -270,8 +275,16 @@ def build():
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # clipboard history client (tests/test_aurora_clipboard.py)
         '-I', SDK / 'usr/include', '-I', SDK, HERE / 'clip_user.c', SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'clip_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # per-application volume (tests/test_aurora_appvolume.py)
+        HERE / 'appvol_user.c', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libasound.so.2.0.0', '-lm', '-o', OUT / 'appvol_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # screen capture client (tests/test_aurora_capture.py)
+        '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, HERE / 'capture_user.c', SDK / 'xdg-shell-protocol.c', *protocols,
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'capture_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # clipboard + drag and drop client (tests/test_aurora_wine_clipboard.py)
+        '-I', SDK / 'usr/include', '-I', SDK, HERE / 'wdnd_user.c', SDK / 'xdg-shell-protocol.c',
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'wdnd_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # X11 window manager test client (tests/test_aurora_xwm.py)
-        '-I', SDK / 'usr/include', '-I', SDK, HERE / 'xwm_test_user.c', SDK / 'xdg-shell-protocol.c',
+        '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, HERE / 'xwm_test_user.c', SDK / 'xdg-shell-protocol.c', PROTOCOL_SDK / 'primary-selection-unstable-v1-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'xwm_test_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # /usr/libexec/nexus-auth (sysinstall.py services --aurora: 04755 root)
                  HERE / 'nexus_auth_user.c', HERE / 'aurora_auth.c', '-o', OUT / 'nexus-auth.elf')
@@ -292,6 +305,16 @@ def build():
                  HERE / 'polkit_test_user.c', '-o', OUT / 'polkit_test_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIC', '-shared', '-Wall', '-Wextra', '-Werror',
                  HERE / 'auth_preload.c', '-o', OUT / 'auth_preload.so')
+    # /usr/libexec/xdg-desktop-portal-aurora (sysinstall.py, media_install.py --aurora): D-Bus + Wayland (screen capture) +
+    # PipeWire headers (media_install.py sdk; libpipewire itself is loaded at run time) - desk3
+    services_sdk = OUT / 'services-sdk'
+    media = module('desktop_media_install', HERE / 'media_install.py').prepare_sdk()
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        '-I', services_sdk / 'usr/include/dbus-1.0', '-I', services_sdk / 'usr/lib/x86_64-linux-gnu/dbus-1.0/include',
+        '-I', SDK / 'usr/include', '-I', PROTOCOL_SDK, '-I', media / 'pipewire-0.3', '-I', media / 'spa-0.2',
+        HERE / 'nexus_portal.c', HERE / 'nexus_screencast.c', *[PROTOCOL_SDK / (key + '-protocol.c') for key in ('ext-foreign-toplevel-list-v1', 'ext-image-capture-source-v1', 'ext-image-copy-capture-v1')],
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libdbus-1.so.3.38.3', OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1',
+        '-o', OUT / 'nexus_portal.elf')
     for name in ('x11_session_user', 'x11_test_user', 'wine_fs_user', 'wine_runner_user'):   # Xwayland session launcher, X test client, Wine prefix FS check, Wine campaign runner
         compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
                      HERE / (name + '.c'), '-o', OUT / (name + '.elf'))
