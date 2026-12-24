@@ -35,6 +35,7 @@ struct handle {
     bool used; unsigned state; uint64_t generation; struct evdev_desc desc; struct evdev* device; bool keyboard, pointer, absolute;
     uint32_t user;                                                       /* the console user who opened it; 0: root or the display server */
     struct input_event64 queue[OWNER_QUEUE]; unsigned head, count; struct request requests[REQUESTS]; uint32_t next_request;
+    bool console;                                                        /* opened with the right to the console's keyboard and pointer (seat.c) */
 };
 static struct handle* handles;                                          /* HANDLES entries (64 KiB), allocated at boot */
 static uint64_t generations;
@@ -114,9 +115,18 @@ static int create(struct handle* h) {
     struct evdev_desc* d = &h->desc;
     for (unsigned a = 0; a <= ABS_MAX; a++) if (evdev_test_bit(d->abs, a) && d->absinfo[a].maximum < d->absinfo[a].minimum) return E_INVAL;
     if (evdev_test_bit(d->ev, EV_FF) && !d->ff_max) return E_INVAL;
+    /* A keyboard, a pointer or a touchscreen types and clicks into whatever is on the screen: an administrator's terminal,
+     * the question whether a program may do something. The console user's programs make game controllers only (Steam,
+     * emulators); the rest takes a descriptor from someone who may open the console's own keyboard: the display server
+     * opens it for the remote desktop portal. That one, too, works only while its new owner's user has the seat. */
+    if (!h->console && (!evdev_is_joystick(d) || evdev_test_bit(d->prop, INPUT_PROP_DIRECT))) return E_ACCES;
+    uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
+    if (!h->user && uid && task_pid() != 1 && !credentials_capable(credentials_current(), NULL, 21)) h->user = uid;
+    if (h->user && h->user != seat_console_uid()) return E_ACCES;
     h->device = evdev_create(d, &ops, h);
     if (!h->device) return E_NOSPC;
     h->state = CREATED;
+    if (!h->console) return 0;                                           /* its keys and axes are its own node's, not the console's */
     for (unsigned k = 1; k < 0x100 && !h->keyboard; k++) h->keyboard = evdev_test_bit(d->key, k);
     h->absolute = evdev_test_bit(d->abs, ABS_X) && evdev_test_bit(d->abs, ABS_Y) && (evdev_test_bit(d->key, 0x110) || evdev_test_bit(d->key, 0x14A)) && !evdev_is_joystick(d)
                   && !evdev_is_touchscreen(d);   /* desk3b: a touchscreen goes to Aurora's touch path, not the console pointer */
@@ -254,7 +264,7 @@ static void node_open(unsigned cookie, uint64_t flags, struct input_reader* read
     for (unsigned i = 0; handles && i < HANDLES; i++) if (!handles[i].used) {
         memset(&handles[i], 0, sizeof(handles[i])); handles[i].used = true; handles[i].generation = ++generations;
         uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
-        handles[i].user = uid == seat_console_uid() && task_pid() != 1 ? uid : 0;
+        handles[i].user = uid == seat_console_uid() && task_pid() != 1 ? uid : 0; handles[i].console = seat_input_access();
         reader->sequence = handles[i].generation << 8 | (i + 1); return;
     }
 }
