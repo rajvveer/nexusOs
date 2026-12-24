@@ -2394,7 +2394,11 @@ clones, SBX_* env at exec, each seccomp filter install with its executable).
   and the setter's IDs: O_ASYNC signals and lease breaks reach only whom he may signal (`task_send_sigio`).
   `fs.protected_hardlinks` and `fs.protected_symlinks` (both 1, 0600). RLIMIT_NPROC counts threads and io_uring workers;
   it and RLIMIT_SIGPENDING default to RAM / 256 KiB (2 GB: 8192), at most 63408. An ELF file has 64 KiB of program headers
-  at most.
+  at most. A ring's poller is counted but not refused (Linux needs no thread for polls and timeouts); without one
+  (no memory) the request ends with EAGAIN. Set-ID bits go with every change of the contents: write, truncate, fallocate
+  (`disk_write_privs`). Exec (`task_exec`) ends what the old program arranged first, because that can sleep; between the look
+  at the tracer and the new credentials nothing sleeps, and a failure there ends the process. A core dump works in
+  descriptors and directories of its own (`kernel_core_create`), so the other threads cannot touch its file.
 - **Kernel hardening.** SMEP per CPU; stack protector with a boot-seeded canary (entry.asm); W^X audit at boot; UMIP ON with
   Linux-compatible emulation (`tests/test_x64_umip.py`); kptr/dmesg_restrict. SMAP: mechanism + `smap` boot option, OFF by
   default (151 direct user-access sites, incl. memory.c self-tests, still need uaccess windows - list in the sec notes;

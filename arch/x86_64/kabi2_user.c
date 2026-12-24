@@ -8,6 +8,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -593,6 +594,49 @@ static int set_id_started(bool raised) {   /* "S1": as a set-user-ID program; "S
     CHECK(getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur == (raised ? 8UL << 20 : 64UL << 20));
     return 0;
 }
+static void start_set_id(const char* how) {   /* /tmp/setid by uid 1000, with everything that a program with other rights does not keep */
+    pid_t c = fork(); CHECK(c >= 0);
+    if (!c) {
+        struct rlimit big = {64UL << 20, RLIM_INFINITY}; CHECK(setrlimit(RLIMIT_STACK, &big) == 0 && setresuid(1000, 1000, 1000) == 0);
+        CHECK(personality(ADDR_NO_RANDOMIZE) >= 0 && prctl(PR_SET_NAME, "disguise") == 0 && prctl(PR_SET_PDEATHSIG, SIGUSR1) == 0);
+        execl("/tmp/setid", "setid", how, (char*)NULL); _exit(97);
+    }
+    CHILD_OK(c);
+}
+#define THREAD (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM)
+static void ring_timeout(void) {   /* a timeout of a ring whose program never comes back to io_uring_enter: it polls the descriptor */
+    uint32_t p[30] = {0}; int ring = (int)syscall(425, 4, p); CHECK(ring >= 0);   /* struct io_uring_params: sq_off at [10], cq_off at [20] */
+    uint8_t* sq = mmap(NULL, p[16] + p[0] * 4UL, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0);
+    uint8_t* cq = mmap(NULL, p[25] + p[1] * 16UL, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x8000000);
+    uint64_t* sqe = mmap(NULL, p[0] * 64UL, PROT_READ | PROT_WRITE, MAP_SHARED, ring, 0x10000000); CHECK(sq != MAP_FAILED && cq != MAP_FAILED && sqe != MAP_FAILED);
+    int64_t after[2] = {0, 20000000}; uint64_t timeout[8] = {11 | 0xFFFFFFFFULL << 32, 0, (uintptr_t)after, 1, 7};   /* IORING_OP_TIMEOUT, one timespec, user_data 7 */
+    memcpy(sqe, timeout, sizeof(timeout)); *(uint32_t*)(sq + p[16]) = 0; __atomic_store_n((uint32_t*)(sq + p[11]), 1, __ATOMIC_RELEASE);
+    struct pollfd w = {ring, POLLIN, 0}; CHECK(syscall(426, ring, 1, 0, 0, NULL, 0) == 1 && poll(&w, 1, 5000) == 1);
+    struct { uint64_t user_data; int32_t res; uint32_t flags; } done; memcpy(&done, cq + p[25], sizeof(done)); CHECK(done.user_data == 7 && done.res == -ETIME);
+    munmap(sq, p[16] + p[0] * 4UL); munmap(cq, p[25] + p[1] * 16UL); munmap(sqe, p[0] * 64UL); close(ring);
+}
+static int other_file;
+static int busy_thread(void* unused) {   /* takes every descriptor number and changes the directory while the other thread dies */
+    (void)unused;
+    for (;;) for (int n = 3; n < 20; n++) if (n != other_file) { dup2(other_file, n); close(n); if (chdir("..") || chdir("cores")) _exit(96); }
+    return 0;
+}
+static void core_beside_thread(void) {
+    char name[64], text[16]; struct stat st; int s;
+    mkdir("/tmp/cores", 0700); mkfile("/tmp/cores/other", "untouched");
+    for (int round = 0; round < 4; round++) {
+        pid_t c = fork(); CHECK(c >= 0);
+        if (!c) {
+            static char stack[16384] __attribute__((aligned(16))); struct rlimit core; CHECK(getrlimit(RLIMIT_CORE, &core) == 0); core.rlim_cur = core.rlim_max;
+            CHECK(setrlimit(RLIMIT_CORE, &core) == 0 && chdir("/tmp/cores") == 0 && (other_file = open("other", O_RDWR)) >= 0);
+            CHECK(clone(busy_thread, stack + sizeof(stack), THREAD, NULL) > 0); sleep_ms(20); abort();
+        }
+        CHECK(waitpid(c, &s, 0) == c && WIFSIGNALED(s) && WTERMSIG(s) == SIGABRT && WCOREDUMP(s));
+        snprintf(name, sizeof(name), "/tmp/cores/core.%d", c); if (stat(name, &st)) { snprintf(name, sizeof(name), "/tmp/core.%d", c); CHECK(stat(name, &st) == 0); }
+        CHECK(S_ISREG(st.st_mode) && st.st_size > 4096 && unlink(name) == 0 && slurp("/tmp/cores/other", text, sizeof(text)) == 9 && !strcmp(text, "untouched"));
+    }
+    unlink("/tmp/cores/other"); rmdir("/tmp/cores");
+}
 static void rights(bool root) {
     int p[2], s; CHECK(pipe(p) == 0);
     ERR(fcntl(p[0], F_SETOWN, 4194000), ESRCH); ERR(fcntl(p[0], F_SETOWN, INT32_MIN), EINVAL);
@@ -603,12 +647,14 @@ static void rights(bool root) {
     headers(1170, 0); headers(1171, ENOEXEC);   /* 64 KiB of them at most */
     if (!root) {
         struct rlimit old, one; CHECK(getrlimit(RLIMIT_NPROC, &old) == 0 && old.rlim_cur >= 1024); one = old; one.rlim_cur = 1;
-        static char stack[16384] __attribute__((aligned(16))); int thread = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
-        CHECK(setrlimit(RLIMIT_NPROC, &one) == 0); ERR(clone(nothing, stack + sizeof(stack), thread, NULL), EAGAIN);   /* a thread counts */
-        CHECK(setrlimit(RLIMIT_NPROC, &old) == 0 && clone(nothing, stack + sizeof(stack), thread, NULL) > 0); sleep_ms(50);
+        static char stack[16384] __attribute__((aligned(16)));
+        CHECK(setrlimit(RLIMIT_NPROC, &one) == 0); ERR(clone(nothing, stack + sizeof(stack), THREAD, NULL), EAGAIN);   /* a thread counts */
+        ring_timeout();   /* (Linux needs no thread for this) */
+        CHECK(setrlimit(RLIMIT_NPROC, &old) == 0 && clone(nothing, stack + sizeof(stack), THREAD, NULL) > 0); sleep_ms(50);
+        core_beside_thread();
         ERR(link("/etc/passwd", "/tmp/hard"), access("/etc/passwd", F_OK) ? ENOENT : EPERM);
         ERR(open("/proc/sys/fs/protected_hardlinks", O_RDONLY), EACCES);
-        puts("[64] KABI2 PASS: file owners (ESRCH, gone targets), RLIMIT_NPROC counts threads, 64 KiB of program headers, protected hard links");
+        puts("[64] KABI2 PASS: file owners (ESRCH, gone targets), RLIMIT_NPROC counts threads, 64 KiB of program headers, protected hard links, a core dump beside a busy thread");
         return;
     }
     t = sleeper(); pid_t c = fork(); CHECK(c >= 0);
@@ -621,13 +667,23 @@ static void rights(bool root) {
     int in = open(self_path, O_RDONLY), out = open("/tmp/setid", O_WRONLY | O_CREAT | O_TRUNC, 0755); CHECK(in >= 0 && out >= 0);
     while ((n = read(in, buffer, sizeof(buffer))) > 0) CHECK(write(out, buffer, (size_t)n) == n);
     fchmod(out, 04755); CHECK(n == 0 && fstat(out, &st) == 0); close(in); close(out);
-    c = fork(); CHECK(c >= 0);
-    if (!c) {
-        struct rlimit big = {64UL << 20, RLIM_INFINITY}; CHECK(setrlimit(RLIMIT_STACK, &big) == 0 && setresuid(1000, 1000, 1000) == 0);
-        CHECK(personality(ADDR_NO_RANDOMIZE) >= 0 && prctl(PR_SET_NAME, "disguise") == 0 && prctl(PR_SET_PDEATHSIG, SIGUSR1) == 0);
-        execl("/tmp/setid", "setid", st.st_mode & S_ISUID ? "S1" : "S0", (char*)NULL); _exit(97);
+    if (!(st.st_mode & S_ISUID)) start_set_id("S0");
+    else {
+        start_set_id("S1");
+        in = open("/tmp/setid", O_RDONLY); CHECK(in >= 0 && chmod("/tmp/setid", 0755) == 0); start_set_id("S0"); close(in);   /* taken away while somebody has the file open */
+        out = open("/tmp/setid", O_RDWR); CHECK(out >= 0);
+        for (int way = 0; way < 4; way++) {   /* new contents take the bits away: written, allocated, punched, cut */
+            CHECK(fchmod(out, 06777) == 0 && fstat(out, &st) == 0 && (st.st_mode & 07777) == 06777); c = fork(); CHECK(c >= 0);
+            if (!c) {
+                CHECK(setresuid(1000, 1000, 1000) == 0);
+                CHECK(way == 0 ? pwrite(out, "x", 1, 64) == 1 : way == 1 ? !fallocate(out, 0, 0, 4096) : way == 2 ? !fallocate(out, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, 0, 4096) : !ftruncate(out, 100));
+                _exit(0);
+            }
+            CHILD_OK(c); CHECK(fstat(out, &st) == 0 && (st.st_mode & 07777) == 0777 && stat("/tmp/setid", &st) == 0 && (st.st_mode & 07777) == 0777);
+        }
+        close(out);
     }
-    CHILD_OK(c); unlink("/tmp/setid");
+    unlink("/tmp/setid");
     char knob[8]; CHECK(slurp("/proc/sys/fs/protected_symlinks", knob, sizeof(knob)) == 2 && knob[0] == '1');
     mkdir("/tmp/sticky", 0777); chmod("/tmp/sticky", 01777); CHECK(stat("/tmp/sticky", &st) == 0); mkfile("/tmp/plain", "p");
     if (st.st_mode & S_ISVTX) {   /* a link that somebody else left there is not followed */
