@@ -1690,11 +1690,16 @@ run on a copy of the integ desk disk (no Debian `swapon` on it).
   own write op and polled completion (`block_poll_only`; IDE, AHCI, NVMe tested), header last + flush. The next boot
   archives it as `crash-YYYYMMDD-HHMMSS.txt` in `/var/log/nexus-crash` (a root with /var/log) or `/nexus/crash`, names it
   in `LATEST` ("file kind reason") and clears the record. kguard oopses and watchdog reports are archived by watchdogd
-  within 10 s (`oops-*.txt`, `softlockup-*`, `lockwait-*`, `hungtask-*`). On ext4: directories 0755, reports 0600 (kernel
-  addresses, like dmesg_restrict), LATEST 0644. Host side: `crashlog_tools.py status|read DISK` (read = the pending
+  within 10 s (`oops-*.txt`, `softlockup-*`, `lockwait-*`, `hungtask-*`). On ext4 all of it is root's: directories 0755,
+  reports 0600 (kernel addresses, like dmesg_restrict; `sudo nexus-bugreport` collects them), LATEST 0644. At boot, before
+  init, directories that somebody else owns or may write into are made root's again, and a LATEST or pstore.bin that is not
+  a plain file of root's with one name is replaced, never written through; reports are always new files. The kernel uses
+  the root volume directly: what a program has mounted over these paths does not count, and with /var/log on a volume of
+  its own the directory is `/nexus/crash`. Host side: `crashlog_tools.py status|read DISK` (read = the pending
   panic report of a machine that no longer boots). Boot option `crashlog=off`.
 - **User crash reports + core files**: a process killed by a core signal (SEGV BUS ILL FPE ABRT TRAP SYS QUIT XCPU XFSZ)
-  gets `<dir>/user/<name>-<pid>-<time>.txt` (owned by its user, 0600 on ext4): signal, code, fault address, registers,
+  gets `<dir>/user/<name>-<pid>-<time>.txt` (0600 on ext4, owned by its user, or by root when the program is not
+  dumpable; control characters in names become `_`): signal, code, fault address, registers,
   the faulting mapping + file offset, return addresses on its stack mapped to files, its memory map; at most 10 a
   minute, 200 per boot. With `RLIMIT_CORE` > 0 (`ulimit -c unlimited`) an ELF core `core.<pid>` in its working
   directory (NT_PRSTATUS/NT_PRPSINFO/NT_FILE, PT_LOAD per readable mapping, file-backed read-only mappings only their
