@@ -1328,6 +1328,8 @@ int64_t mnt_vfs_call(struct registers* r) {
         struct open_file* f = kernel_file(r->rdi); if (!f) return -9;
         fat32_file_t* disk = kernel_file_disk(f); if (!disk) return -19;
         if ((int64_t)r->rdx < 0 || (int64_t)r->r10 <= 0) return -22;
+        if (!(fd_status_flags(f) & 3)) return -9;   /* as on the root (vfs.c do_fallocate): opened for writing, which O_PATH never is */
+        if (!(r->rsi & 1) && r->rdx + r->r10 > task_file_size_limit()) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }   /* RLIMIT_FSIZE */
         if (disk->is_dir) return -21;
         struct mount* m = mount_by_id(disk->mount); if (!m) return -5;
         if (readonly(m)) return -30;
