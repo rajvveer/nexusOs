@@ -38,7 +38,7 @@ struct session {
     pid_t agent; int ctl, listen_fd, control_fd, notify_fd;
     struct wl_event_source *ctl_source, *listen_source, *notify_source;
 };
-static struct session sessions[SESSIONS];
+static struct session sessions[SESSIONS] = {{.boot = true}};   /* 0 = the desktop user's own, also before aurora_session_init (the first list of installed programs) */
 static int active;   /* index of the active session (0 = the desktop user's own) */
 static int next_id = 2, inhibitors;
 static pid_t ended_agents[SESSIONS * 2];   /* agents released before they were reaped: their exit is ours, not an app's */
@@ -56,7 +56,7 @@ static struct session* by_uid(unsigned uid) {
     return NULL;
 }
 unsigned aurora_session_active_uid(void) { return sessions[active].uid; }
-bool aurora_session_foreign(void) { return active != 0; }   /* 0 is the desktop user's own, also before aurora_session_init (the first list of installed programs) */
+bool aurora_session_foreign(void) { return !sessions[active].boot; }
 bool aurora_session_running(unsigned uid) {
     struct session* s = by_uid(uid); if (!s) return false;
     return s->boot ? s->logged_in : s->state == READY;
