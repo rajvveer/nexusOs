@@ -675,7 +675,7 @@ def build(debug=False):
     # link resolves them to 0). gen-kallsyms then builds out/kallsyms.bin from this ELF's symbol table.
     make(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
         *link_objs, '-o', OUT / 'kernel-pass1.elf')
-    make('@tool:gen-kallsyms', OUT / 'kernel-pass1.elf', OUT / 'kallsyms.bin', outputs=[OUT / 'kallsyms.bin'])
+    make('@tool:gen-kallsyms', OUT / 'kernel-pass1.elf', OUT / 'kallsyms.bin', *(['--local-data'] if debug else []), outputs=[OUT / 'kallsyms.bin'])
     make(nasm, '-f', 'elf64', HERE / 'kallsyms_blob.asm', '-o', OUT / 'kallsyms_blob.o', cwd=OUT,
          needs=[OUT / 'kallsyms.bin'])   # incbin
     # Pass 2 (final): link with the table in its .kallsyms section (after .data, so no text/rodata/data symbol moves).

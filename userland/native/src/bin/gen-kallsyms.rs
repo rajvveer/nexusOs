@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::{env, fs, path::Path};
 
 const PAGE: usize = 4096;
-const USAGE: &str = "usage: gen-kallsyms <kernel.elf> <kallsyms.bin>";
+const USAGE: &str = "usage: gen-kallsyms <kernel.elf> <kallsyms.bin> [--local-data]";
 
 // ELF64 little-endian fields. Callers validate the minimum header or record
 // length before accessing fields at fixed offsets.
@@ -20,7 +20,7 @@ fn section_data<'a>(elf: &'a [u8], section: &[u8]) -> Result<&'a [u8]> {
         .context("ELF section outside input")
 }
 
-fn generate(elf: &[u8]) -> Result<(Vec<u8>, u64)> {
+fn generate(elf: &[u8], local_data: bool) -> Result<(Vec<u8>, u64)> {
     ensure!(
         elf.len() >= 64 && elf.starts_with(b"\x7fELF\x02\x01"),
         "expected a little-endian ELF64 file"
@@ -77,9 +77,11 @@ fn generate(elf: &[u8]) -> Result<(Vec<u8>, u64)> {
         if name.is_empty() || name.len() > 255 || u16::from_le_bytes(field(symbol, 6)) == 0 {
             continue;
         }
-        // Omit local data objects to keep the kernel within the floppy limit.
+        // Local data objects are left out to keep the kernel small; the debug kernel
+        // names its static locks (lockdep) and takes them (--local-data).
         let kind = match (symbol[4] & 15, symbol[4] >> 4) {
             (1, 1..) => b'D', // global or weak STT_OBJECT
+            (1, 0) if local_data => b'd',
             (2, 0) => b't',   // local STT_FUNC
             (2, _) => b'T',
             _ => continue,
@@ -120,10 +122,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let output = args.next().context(USAGE)?;
-    ensure!(args.next().is_none(), USAGE);
+    let local_data = match args.next() {
+        None => false,
+        Some(flag) => {
+            ensure!(flag == "--local-data" && args.next().is_none(), USAGE);
+            true
+        }
+    };
     let elf =
         fs::read(&input).with_context(|| format!("reading {}", Path::new(&input).display()))?;
-    let (blob, bss) = generate(&elf)?;
+    let (blob, bss) = generate(&elf, local_data)?;
     fs::write(&output, &blob)
         .with_context(|| format!("writing {}", Path::new(&output).display()))?;
     let count = u32::from_le_bytes(field(&blob, 0));
@@ -181,7 +189,7 @@ mod tests {
             (b"", 0x12, 1, 0x100),
             (&[b'x'; 256], 0x12, 1, 0x200),
         ]);
-        let (blob, bss) = generate(&elf).unwrap();
+        let (blob, bss) = generate(&elf, false).unwrap();
         assert_eq!(bss, 0x8000);
         let mut expected = 3u32.to_le_bytes().to_vec();
         expected.extend(0x400u64.to_le_bytes());
@@ -192,12 +200,17 @@ mod tests {
         expected.extend(b"D\x04data");
         expected.resize(4096, 0);
         assert_eq!(blob, expected);
+        // The debug kernel's table has the static variables too.
+        let (blob, _) = generate(&elf, true).unwrap();
+        assert_eq!(blob[..4], 4u32.to_le_bytes());
+        assert_eq!(blob[4..12], 0x100u64.to_le_bytes());
+        assert_eq!(blob[12..21], *b"d\x07private");
     }
 
     #[test]
     fn keeps_raw_names_and_addresses_without_bss() {
         let elf = fixture(&[(&[0xff; 255][..], 0x12, 1, 0x100); 16]);
-        let (blob, bss) = generate(&elf).unwrap();
+        let (blob, bss) = generate(&elf, false).unwrap();
         assert_eq!((bss, blob.len()), (0, 8192));
         assert_eq!(&blob[4..12], &0x100u64.to_le_bytes());
         assert_eq!(&blob[12..14], &[b'T', 255]);
@@ -210,20 +223,20 @@ mod tests {
             (b"__bss_start", 0x10, 1, 1),
             (b"overflow", 0x11, 1, u64::MAX),
         ]);
-        assert!(generate(&elf).unwrap_err().to_string().contains("overflow"));
+        assert!(generate(&elf, false).unwrap_err().to_string().contains("overflow"));
         let mut elf = fixture(&[(b"test", 0x12, 1, 0x100)]);
-        assert!(generate(&elf).is_ok());
+        assert!(generate(&elf, false).is_ok());
         for i in 0..elf.len() {
-            assert!(generate(&elf[..i]).is_err());
+            assert!(generate(&elf[..i], false).is_err());
         }
         elf[168] = 3; // out-of-range string table index
-        assert!(generate(&elf).is_err());
+        assert!(generate(&elf, false).is_err());
         elf[168] = 2;
         elf[184] = 0; // zero symbol stride
-        assert!(generate(&elf).is_err());
+        assert!(generate(&elf, false).is_err());
         elf[132] = 0; // no SHT_SYMTAB
         assert!(
-            generate(&elf)
+            generate(&elf, false)
                 .unwrap_err()
                 .to_string()
                 .contains("no symbol table")
