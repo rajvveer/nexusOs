@@ -1046,9 +1046,7 @@ uint64_t space_virtual_bytes(struct address_space* space, uint64_t* stack, uint6
     return total;
 }
 /* One /proc/pid/maps line for the VMA at `index`; 0 past the last VMA. */
-int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity) {
-    struct vm_area* a = space->maps; while (a && index--) a = a->next;
-    if (!a) return 0;
+static int map_line(struct address_space* space, struct vm_area* a, char* line, unsigned capacity) {   /* (capacity: at least 128) */
     static const char digits[] = "0123456789abcdef";
     char text[FAT32_PATH_MAX + 128]; unsigned n = 0;
     uint64_t values[3] = {a->start, a->end, a->offset};
@@ -1068,11 +1066,19 @@ int space_map_line(struct address_space* space, uint64_t index, char* line, unsi
     const char* name = a->path[0] ? filesystem_visible_path(a->path) : a->stack ? "[stack]" : a->start == VDSO_ADDRESS ? "[vdso]" :
                        a->start >= space->brk_floor && a->end <= ((space->brk + PAGE - 1) & ~(PAGE - 1)) && a->end > space->brk_floor ? "[heap]" : "";
     if (name[0]) { while (n < 73) text[n++] = ' '; }
-    unsigned size = strlen(name); if (n + size + 2 > sizeof(text)) size = sizeof(text) - n - 2;
-    memcpy(text + n, name, size); n += size; text[n++] = '\n';
-    if (n > capacity) return -36;
-    memcpy(line, text, n); return (int)n;
+    for (unsigned most = (capacity < sizeof(text) ? capacity : sizeof(text)) - 1; *name && n < most; name++) {   /* cut to fit; a line break in a name as Linux writes it */
+        if (*name != '\n') text[n++] = *name; else if (n + 4 <= most) { memcpy(text + n, "\\012", 4); n += 4; }
+    }
+    text[n++] = '\n'; memcpy(line, text, n); return (int)n;
 }
+int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity) {
+    struct vm_area* a = space->maps; while (a && index--) a = a->next;
+    return a ? map_line(space, a, line, capacity) : 0;
+}
+int space_map_line_at(struct address_space* space, uint64_t address, char* line, unsigned capacity) {   /* crashlog.c: the mapping that holds address */
+    struct vm_area* a = space_area(space, address); return a ? map_line(space, a, line, capacity) : 0;
+}
+bool space_executable(struct address_space* space, uint64_t address) { struct vm_area* a = space_area(space, address); return a && (a->prot & 4); }
 uint64_t space_root(struct address_space* space) { return space ? space->root : 0; }   /* membarrier (kabi3x.c) */
 uint64_t space_resident_pages(struct address_space* space) { return space && space != &kernel_space ? present_pages(space->root, 3, 0) : 0; }
 struct address_space* space_current(void) { return active_space; }

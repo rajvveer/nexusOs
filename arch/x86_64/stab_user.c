@@ -10,6 +10,10 @@
  *   hung        25 s in uninterruptible sleep (hung_task_timeout_secs=5) -> hungtask-*.txt
  *   panic       a kernel panic (the next boot runs check-panic)
  *   check-panic the archived panic report and LATEST
+ *   cycle       panic at the first boot, check-panic, crash-files and user at the next. crash-files (ext4): the directories,
+ *               pstore.bin, LATEST and the reports are root's although the first boot left a directory of uid 1000 and a
+ *               link in LATEST's place (what it names is not written), a report is its user's but root's for a program that
+ *               is not dumpable, and a line break in a program's name does not get into the report
  *   bugreport   /bin/nexus-bugreport writes its archive
  *   lockdep slab uaf leak atomic doublefree   debug-kernel probes (the test reads the console reports)
  *   pstore-changed  rewrites pstore.bin's header, then panics: the panic path must refuse to write (moved/deleted file)
@@ -241,6 +245,45 @@ static void mode_check_panic(void) {
     else pass("panic-archive");
     free(text);
 }
+#define PLANTED "/nexus/planted"
+static int on_ext4(const char* path) { struct statfs fs; return !statfs(path, &fs) && fs.f_type == 0xEF53; }
+static void plant_names(void) {   /* before the panic: a directory of the desktop user's, and a link where LATEST will be */
+    char latest[300]; snprintf(latest, sizeof(latest), "%s/LATEST", archive_dir()); unlink(latest);
+    int fd = open(PLANTED, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0 || write(fd, "keep\n", 5) != 5 || symlink(PLANTED, latest) || chown(archive_dir(), 1000, 1000) || chmod(archive_dir(), 0777) || chown("/nexus/crash", 1000, 1000))
+        fail("plant", strerror(errno));
+    if (fd >= 0) close(fd);
+    sync();
+}
+static int root_owned(const char* path, mode_t mode) {   /* mode with its type */
+    struct stat st; int ok = !lstat(path, &st) && !st.st_uid && !st.st_gid && st.st_mode == mode && (!S_ISREG(mode) || st.st_nlink == 1);
+    if (!ok) { printf("STAB %s: uid %u gid %u mode %o\n", path, st.st_uid, st.st_gid, st.st_mode); fflush(stdout); }
+    return ok;
+}
+static void mode_crash_files(void) {
+    char dir[256], path[512], report[512], prefix[64]; const char* top = archive_dir(); int ok = 1; struct stat st;
+    snprintf(dir, sizeof(dir), "%s/user", top); snprintf(path, sizeof(path), "%s/LATEST", top);
+    if (!find_file(top, "crash-", NULL, report, sizeof(report))) { fail("crash-files", "no report"); return; }
+    ok &= root_owned(top, S_IFDIR | 0755) & root_owned(dir, S_IFDIR | 0755) & root_owned("/nexus/crash", S_IFDIR | 0755) & root_owned(path, S_IFREG | 0644) &
+          root_owned("/nexus/crash/pstore.bin", S_IFREG | 0600) & root_owned(report, S_IFREG | 0600);
+    char* kept = slurp(PLANTED, NULL); if (!kept || strcmp(kept, "keep\n")) { ok = 0; printf("STAB %s was written\n", PLANTED); }
+    free(kept);
+    if (ok) pass("crash-files"); else fail("crash-files", "not root's own files");
+    for (int dumpable = 0; dumpable < 2; dumpable++) {
+        pid_t pid = fork();
+        if (!pid) { if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000) || prctl(PR_SET_DUMPABLE, dumpable)) _exit(3); *(volatile int*)8 = 1; _exit(0); }
+        child_status(pid); snprintf(prefix, sizeof(prefix), "init-%d-", pid);
+        if (!wait_file(dir, prefix, NULL, 5, path, sizeof(path)) || lstat(path, &st) || st.st_uid != (dumpable ? 1000U : 0U) || (st.st_mode & 07777) != 0600) { fail("report-owner", dumpable ? "not its user's" : "not root's"); return; }
+    }
+    pass("report-owner");
+    const char* odd = "/tmp/new\nline: x"; mkdir("/tmp", 0777); unlink(odd);
+    if (link("/sbin/init", odd)) { fail("report-name", strerror(errno)); return; }
+    pid_t pid = fork(); if (!pid) { execl(odd, "x", "segv", (char*)NULL); _exit(127); }
+    child_status(pid); unlink(odd); snprintf(prefix, sizeof(prefix), "new_line__x-%d-", pid);
+    char* text = wait_file(dir, prefix, "SIGSEGV", 5, path, sizeof(path)) ? slurp(path, NULL) : NULL;
+    if (!text || !strstr(text, "\nexecutable: /tmp/new_line: x\n") || strstr(text, "\nline: x")) fail("report-name", "the name is not one line"); else pass("report-name");
+    free(text);
+}
 static void mode_bugreport(void) {
     pid_t pid = fork();
     if (!pid) { execl("/bin/nexus-bugreport", "nexus-bugreport", "-o", "/tmp/bugreport.tar", (char*)NULL); _exit(127); }
@@ -280,8 +323,9 @@ int main(int argc, char** argv) {
         else if (!strcmp(mode, "cycle")) {   /* first boot: panic; the next one: check its archive + a user report */
             char latest[256]; snprintf(latest, sizeof(latest), "%s/LATEST", archive_dir()); char* line = slurp(latest, NULL);
             int done = line && strstr(line, "stab.probe: test panic"); free(line);
-            if (!done) { printf("STAB PANIC NOW\n"); fflush(stdout); probe(0x6B12, 0, 0); fail("panic", "returned"); }
-            else { mode_check_panic(); mode_user(); }
+            int ext4 = on_ext4(archive_dir());
+            if (!done) { if (ext4) plant_names(); printf("STAB PANIC NOW\n"); fflush(stdout); probe(0x6B12, 0, 0); fail("panic", "returned"); }
+            else { mode_check_panic(); if (ext4) mode_crash_files(); mode_user(); }
         }
         else if (!strcmp(mode, "bugreport")) mode_bugreport();
         else if (!strcmp(mode, "leak")) mode_leak();

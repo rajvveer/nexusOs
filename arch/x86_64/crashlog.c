@@ -10,13 +10,16 @@
  *   - the next boot archives a pending pstore record as <dir>/crash-YYYYMMDD-HHMMSS.txt and names it in <dir>/LATEST
  *     ("file kind reason"), where Aurora finds it ("NexusOS restarted because of a problem"); <dir> is
  *     /var/log/nexus-crash on a root with /var/log (ext4 installs), else /nexus/crash.
+ *   - all of it is on the root volume and root's (see "files" below): no program chooses what the kernel writes, or where.
  * User crashes: a process killed by a core-dumping signal (SEGV, BUS, ILL, FPE, ABRT, TRAP, SYS, QUIT, XCPU, XFSZ) gets
  * a text report <dir>/user/<name>-<pid>-<time>.txt (signal, fault address, registers, the faulting mapping and the
- * return addresses found on its stack mapped to file offsets, its memory map), at most 10 a minute and 200 per boot;
+ * return addresses found on its stack mapped to file offsets, its memory map), at most 10 a minute and 200 per boot; it
+ * is its user's, or root's when the program is not dumpable (what it had in its registers is nobody else's business);
  * with RLIMIT_CORE > 0 also an ELF core file "core.<pid>" in its working directory (NT_PRSTATUS, NT_PRPSINFO, NT_FILE,
  * a PT_LOAD per readable mapping, file-backed read-only mappings beyond their ELF header left out; Linux's default
  * coredump_filter), and the wait status gets WCOREDUMP. The core file is always a new file of the program's user (kernel.c
  * kernel_core_create). Boot option crashlog=off disables all of it. */
+#define MOUNT_IMPLEMENTATION   /* vfs.h: fat32_* and disk_* here are the root volume's own, without the mount table */
 #include "native.h"
 #include "kdebug.h"
 #include "swap.h"
@@ -33,6 +36,8 @@ int disk_create_node(const char* path, uint32_t mode, uint32_t rdev, const char*
 int disk_file_extents(fat32_file_t* file, const struct block_partition** part, int (*emit)(void* context, uint64_t offset, uint64_t sector, uint64_t sectors), void* context);
 int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity);
 struct address_space* space_current(void);
+int space_map_line_at(struct address_space* space, uint64_t address, char* line, unsigned capacity);   /* kernel.c */
+bool space_executable(struct address_space* space, uint64_t address);
 void block_io_breathe(void);              /* blockio.c */
 int disk_write_room(const fat32_file_t* file, struct memory_file* cache, uint64_t offset, uint64_t* count);   /* write_room.c */
 bool disk_file_holes(const fat32_file_t* file);
@@ -71,6 +76,8 @@ static struct pstore_header armed;
 struct text { char* data; unsigned length, capacity; };
 static void put_text(struct text* t, const char* s) { unsigned n = strlen(s); if (n > t->capacity - 1 - t->length) n = t->capacity - 1 - t->length; memcpy(t->data + t->length, s, n); t->length += n; t->data[t->length] = 0; }
 static void put_number(struct text* t, uint64_t v) { char n[24]; number64(v, n); put_text(t, n); }
+static void one_line(char* s) { for (; *s; s++) if ((uint8_t)*s < 32 || *s == 127) *s = '_'; }   /* names out of a program: no lines and no terminal codes of its own */
+static void put_name(struct text* t, const char* s) { unsigned at = t->length; put_text(t, s); one_line(t->data + at); }
 static void put_hex(struct text* t, uint64_t v) { char h[20]; h[0] = '0'; h[1] = 'x'; for (int i = 0; i < 16; i++) h[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 15]; h[18] = 0; put_text(t, h); }
 static void two(char* out, unsigned v) { out[0] = (char)('0' + v / 10 % 10); out[1] = (char)('0' + v % 10); }
 /* "YYYYMMDD-HHMMSS" (UTC) from Unix seconds. */
@@ -161,35 +168,51 @@ void crashlog_oops(const char* what, const struct registers* r) {
 }
 
 /* ---- files ---- */
-/* ext4: reports are root's (0600: kernel addresses, like dmesg_restrict), LATEST is readable (Aurora's notice), user
- * reports belong to the crashed process's user (created in its context: fsuid) with 0600; directories 0755. */
-static int create(const char* path, bool dir, uint32_t mode, fat32_file_t* out) {
-    return disk_create_node(path, (dir ? 0040000U : 0100000U) | mode, 0, NULL, out) < 0 ? -1 : 0;
+/* ext4: everything here is root's, not the user's the kernel's own tasks run as. Directories are 0755, reports 0600 (kernel
+ * addresses, like dmesg_restrict), LATEST is readable (Aurora's notice). What is there already may be somebody else's
+ * (earlier kernels made all of it the desktop user's): a directory becomes root's before anybody runs, LATEST and pstore.bin
+ * are replaced unless they are plain files of root's under this one name, and a report is always a new file. */
+static bool root_file(const char* path, fat32_file_t* file) {
+    return fat32_lookup(path, file) && !file->is_dir && !file->native_kind && (!disk_posix() || (!file->uid && file->nlink == 1 && !(file->mode & 022)));
 }
-static bool write_file(const char* path, const char* data, uint64_t length, uint32_t mode) {
+static int write_new(const char* path, const char* data, uint64_t length, uint32_t mode, uint32_t uid, uint32_t gid) {   /* -17: the name is taken */
+    fat32_file_t file; int error = disk_posix() ? ext4_create(path, 0100000U | mode, uid, gid, 0, NULL, &file) : disk_create_node(path, 0100000U | mode, 0, NULL, &file);
+    return error ? error : !length || fat32_write_file(&file, 0, length, data) >= 0 ? 0 : -5;
+}
+static bool write_own(const char* path, const char* data, uint64_t length, uint32_t mode) {   /* LATEST, pstore.bin: at boot, nobody has them open */
     fat32_file_t file;
-    if (!fat32_lookup(path, &file) && create(path, false, mode, &file) < 0) return false;
-    if (fat32_truncate_file(&file, 0) < 0) return false;
-    return !length || fat32_write_file(&file, 0, length, data) >= 0;
+    if (root_file(path, &file)) return fat32_truncate_file(&file, 0) >= 0 && (!length || fat32_write_file(&file, 0, length, data) >= 0);
+    if (fat32_lookup(path, &file) && fat32_remove_path(path) < 0) return false;
+    return !write_new(path, data, length, mode, 0, 0);
 }
-static bool write_new(const char* path, const char* data, uint64_t length, uint32_t mode) {   /* never into a file that exists */
-    fat32_file_t file; return create(path, false, mode, &file) >= 0 && (!length || fat32_write_file(&file, 0, length, data) >= 0);
+static bool root_dir(const char* path) {
+    fat32_file_t d;
+    if (fat32_lookup(path, &d)) {
+        if (d.is_dir && (!disk_posix() || (!d.uid && !(d.mode & 022)))) return true;
+        vga_print("[64] CRASHLOG "); vga_print(path); vga_print(" was not root's directory\n");
+        struct ext4_attr attr = {.valid = EXT4_ATTR_MODE | EXT4_ATTR_UID | EXT4_ATTR_GID, .mode = 0755};
+        if (d.is_dir) return !ext4_setattr(&d, &attr);
+        if (fat32_remove_path(path) < 0) return false;
+    }
+    return !(disk_posix() ? ext4_create(path, 0040755, 0, 0, 0, NULL, &d) : disk_create_node(path, 0040755, 0, NULL, &d));
 }
-static void ensure_dir(const char* path) { fat32_file_t d; if (!fat32_lookup(path, &d)) create(path, true, 0755, &d); }
 static bool archive(const char* prefix, const char* kind, const char* reason, const char* text, uint64_t length, uint64_t when, bool latest) {
     char name[96], path[160], stampbuf[20]; stamp(when, stampbuf);
-    strcpy(name, prefix); strcat(name, "-"); strcat(name, stampbuf);
-    strcpy(path, archive_dir); strcat(path, "/"); strcat(path, name); strcat(path, ".txt");
-    fat32_file_t existing; if (fat32_lookup(path, &existing)) { char n[24]; number64(++sequence, n); path[strlen(path) - 4] = 0; strcat(path, "-"); strcat(path, n); strcat(path, ".txt"); }
-    if (!write_file(path, text, length, 0600)) { vga_print("[64] CRASHLOG could not write "); vga_print(path); vga_print("\n"); return false; }
+    strcpy(name, archive_dir); strcat(name, "/"); strcat(name, prefix); strcat(name, "-"); strcat(name, stampbuf);
+    int error = -17;
+    for (unsigned n = 0; error == -17 && n < 100; n++) {
+        strcpy(path, name); if (n) { char number[24]; number64(n, number); strcat(path, "-"); strcat(path, number); }
+        strcat(path, ".txt"); error = write_new(path, text, length, 0600, 0, 0);
+    }
+    if (error) { vga_print("[64] CRASHLOG could not write "); vga_print(path); vga_print("\n"); return false; }
     vga_print("[64] CRASHLOG saved "); vga_print(path); vga_print(" ("); vga_print(kind); vga_print(")\n");
     if (latest) {
         char line[320]; const char* leaf = path + strlen(archive_dir) + 1;
         strcpy(line, leaf); strcat(line, " "); strcat(line, kind); strcat(line, " ");
         unsigned n = strlen(line); unsigned r = strlen(reason); if (r > sizeof(line) - n - 2) r = sizeof(line) - n - 2;
-        memcpy(line + n, reason, r); line[n + r] = '\n'; line[n + r + 1] = 0;
+        memcpy(line + n, reason, r); line[n + r] = 0; one_line(line); strcat(line, "\n");
         char latest_path[96]; strcpy(latest_path, archive_dir); strcat(latest_path, "/LATEST");
-        write_file(latest_path, line, strlen(line), 0644);
+        if (!write_own(latest_path, line, strlen(line), 0644)) { vga_print("[64] CRASHLOG could not write "); vga_print(latest_path); vga_print("\n"); }
     }
     return true;
 }
@@ -238,20 +261,21 @@ void crashlog_boot(void) {
     /* opt in: only a disk with /nexus/crash keeps a crash log (installers / crashlog_tools.py enable); test and data
      * disks without it are never written */
     if (!fat32_lookup("/nexus/crash", &crashdir) || !crashdir.is_dir) { vga_print("[64] CRASHLOG off: no /nexus/crash on this disk\n"); return; }
-    posix_dir = disk_posix() && fat32_lookup("/var/log", &log) && log.is_dir;
+    posix_dir = disk_posix() && !mount_path("/var/log/nexus-crash") && fat32_lookup("/var/log", &log) && log.is_dir;   /* (/var on a volume of its own: here) */
     if (posix_dir) { strcpy(archive_dir, "/var/log/nexus-crash"); }
-    ensure_dir(archive_dir);
-    { char users[80]; strcpy(users, archive_dir); strcat(users, "/user"); ensure_dir(users); }   /* root's, before any user crashes */
+    char users[80]; strcpy(users, archive_dir); strcat(users, "/user");
+    if (!root_dir("/nexus/crash") || !root_dir(archive_dir) || !root_dir(users)) { vga_print("[64] CRASHLOG off: its directories cannot be made root's\n"); return; }
     archive_ready = true;
     fat32_file_t file; bool fresh = false;
     if (!record) record = (uint8_t*)arena_alloc(PSTORE_BYTES);   /* zeroed; kept for the panic path */
     if (!record) { vga_print("[64] CRASHLOG no memory for the panic record\n"); return; }
-    if (!fat32_lookup("/nexus/crash/pstore.bin", &file) || file.size < PSTORE_BYTES) {
-        if (!write_file("/nexus/crash/pstore.bin", (const char*)record, PSTORE_BYTES, 0600) || !fat32_lookup("/nexus/crash/pstore.bin", &file)) {
+    if (!root_file("/nexus/crash/pstore.bin", &file) || file.size < PSTORE_BYTES) {
+        if (!write_own("/nexus/crash/pstore.bin", (const char*)record, PSTORE_BYTES, 0600) || !root_file("/nexus/crash/pstore.bin", &file)) {
             vga_print("[64] CRASHLOG could not create /nexus/crash/pstore.bin\n"); return;
         }
         memory_file_writeback(true, 0, ~0ULL); fresh = true;
     }
+    if (disk_posix() && (file.mode & 077)) { struct ext4_attr attr = {.valid = EXT4_ATTR_MODE, .mode = 0600}; ext4_setattr(&file, &attr); }   /* kernel addresses */
     extent_count = 0; pstore_part = NULL;
     uint64_t mapped = 0;
     if (disk_file_extents(&file, &pstore_part, extent_emit, NULL) < 0 || !pstore_part) { vga_print("[64] CRASHLOG pstore.bin: no sector map\n"); return; }
@@ -333,21 +357,10 @@ static bool parse_map(char* line, struct mapping* m) {   /* "start-end perms off
     m->path = p; return true;
 }
 static void locate(struct text* t, uint64_t address) {
-    char line[320]; struct mapping m;
-    for (uint64_t i = 0; i < 4096; i++) {
-        int n = space_map_line(space_current(), i, line, sizeof(line) - 1); if (n <= 0) break; line[n] = 0;
-        if (!parse_map(line, &m) || address < m.start || address >= m.end) continue;
-        put_text(t, " ("); put_text(t, m.path[0] ? m.path : "anonymous"); put_text(t, "+"); put_hex(t, address - m.start + m.offset); put_text(t, ")");
-        return;
-    }
-}
-static bool executable_address(uint64_t address) {
-    char line[320]; struct mapping m;
-    for (uint64_t i = 0; i < 4096; i++) {
-        int n = space_map_line(space_current(), i, line, sizeof(line) - 1); if (n <= 0) break; line[n] = 0;
-        if (parse_map(line, &m) && address >= m.start && address < m.end) return m.perms[2] == 'x';
-    }
-    return false;
+    char line[320]; struct mapping m; int n = space_map_line_at(space_current(), address, line, sizeof(line) - 1);
+    if (n <= 0) return;
+    line[n] = 0; if (!parse_map(line, &m)) return;
+    put_text(t, " ("); put_name(t, m.path[0] ? m.path : "anonymous"); put_text(t, "+"); put_hex(t, address - m.start + m.offset); put_text(t, ")");
 }
 static unsigned write_core(struct registers* r, unsigned number, const char* comm);
 unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, uint64_t address) {
@@ -358,8 +371,10 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
     if (now - window_start > 60000000000ULL) { window_start = now; window_count = 0; }
     const char* exe = task_executable(task_tid()); if (!exe) exe = "?";
     const char* leaf = exe; for (const char* p = exe; *p; p++) if (*p == '/' && p[1]) leaf = p + 1;
-    char comm[40]; strncpy(comm, leaf, sizeof(comm) - 1); comm[sizeof(comm) - 1] = 0;
-    for (char* p = comm; *p; p++) if (*p == ' ' || *p == '/') *p = '_';
+    char comm[40]; unsigned cut = strlen(leaf);
+    if (cut > sizeof(comm) - 1) for (cut = sizeof(comm) - 1; cut && ((uint8_t)leaf[cut] & 0xC0) == 0x80;) cut--;   /* whole characters */
+    memcpy(comm, leaf, cut); comm[cut] = 0; one_line(comm);
+    for (char* p = comm; *p; p++) for (const char* bad = " \"*/:<>?\\|"; *bad; bad++) if (*p == *bad || (p == comm && (*p == '.' || *p == '-'))) *p = '_';
     vga_print("[64] CRASHLOG user crash pid="); char number_text[24]; number64(task_pid(), number_text); vga_print(number_text);
     vga_print(" "); vga_print(comm); vga_print(" "); vga_print(signal_name(number)); vga_print("\n");
     task_set_io_free(false); block_io_barrier();   /* the fatal signal may end an I/O-free call (kill, futex): files follow */
@@ -369,7 +384,7 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
     const unsigned capacity = 16384; char* buffer = (char*)arena_alloc(capacity); if (!buffer) return result;   /* (several programs may crash at once) */
     struct text t = {buffer, 0, capacity}; buffer[0] = 0;
     char when[20]; stamp(now_seconds(), when);
-    put_text(&t, "NexusOS application crash report\nprocess: "); put_text(&t, comm); put_text(&t, "\nexecutable: "); put_text(&t, exe);
+    put_text(&t, "NexusOS application crash report\nprocess: "); put_text(&t, comm); put_text(&t, "\nexecutable: "); put_name(&t, exe);
     put_text(&t, "\npid: "); put_number(&t, task_pid()); put_text(&t, " tid: "); put_number(&t, task_tid()); put_text(&t, " uid: "); put_number(&t, task_uid());
     put_text(&t, "\ntime: "); put_text(&t, when); put_text(&t, " UTC\nsignal: "); put_number(&t, number); put_text(&t, " ("); put_text(&t, signal_name(number));
     put_text(&t, ") code="); put_number(&t, (uint64_t)(int64_t)code); put_text(&t, " address="); put_hex(&t, address);
@@ -379,16 +394,18 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
     put_text(&t, "stack (return addresses into executable mappings):\n");
     unsigned shown = 0;
     for (unsigned i = 0; i < 512 && shown < 24; i++) {
+        if (!((i + 1) & 31)) { task_yield(); block_io_breathe(); }   /* a long list of mappings: the others' turn */
         uint64_t word; if (copy_from_user(&word, (const void*)(r->rsp + i * 8), 8)) break;
-        if (word < 0x10000 || !executable_address(word)) continue;
+        if (word < 0x10000 || !space_executable(space_current(), word)) continue;
         put_text(&t, "  "); put_hex(&t, word); locate(&t, word); put_text(&t, "\n"); shown++;
     }
     put_text(&t, "memory map:\n");
     char line[320];
-    for (uint64_t i = 0; i < 512; i++) { int n = space_map_line(space_current(), i, line, sizeof(line) - 1); if (n <= 0) break; line[n] = 0; put_text(&t, "  "); put_text(&t, line); }
+    for (uint64_t i = 0; i < 512; i++) { int n = space_map_line(space_current(), i, line, sizeof(line) - 1); if (n <= 0) break; line[n - 1] = 0; put_text(&t, "  "); put_name(&t, line); put_text(&t, "\n"); }
     char path[200], pid_text[24]; number64(task_pid(), pid_text);   /* (root's directory, made at boot) */
     strcpy(path, archive_dir); strcat(path, "/user/"); strcat(path, comm); strcat(path, "-"); strcat(path, pid_text); strcat(path, "-"); strcat(path, when); strcat(path, ".txt");
-    if (write_new(path, buffer, t.length, 0600)) { vga_print("[64] CRASHLOG saved "); vga_print(path); vga_print("\n"); }
+    struct credentials* c = credentials_current(); bool own = task_is_dumpable(task_tid());
+    if (!write_new(path, buffer, t.length, 0600, own ? credentials_kernel_id(c, false, 3) : 0, own ? credentials_kernel_id(c, true, 3) : 0)) { vga_print("[64] CRASHLOG saved "); vga_print(path); vga_print("\n"); }
     arena_free((uint64_t)buffer, capacity);
     return result;
 }
