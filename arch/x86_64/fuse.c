@@ -66,6 +66,7 @@ struct conn {
     uint32_t minor, max_write, max_read, init_flags;
     uint32_t owner_uid, owner_gid, rootmode;
     struct node** chunks; unsigned chunk_count, node_count;
+    bool late;                                  /* pid 1 gave up on the daemon (call) and has not heard of it since */
 };
 static struct conn* conns;
 static unsigned next_conn_id = 1;
@@ -127,25 +128,44 @@ static void enqueue(struct conn* c, struct request* r) {
     r->next = NULL; struct request** link = &c->queue; while (*link) link = &(*link)->next; *link = r;
     task_wake_channel(c); event_source_changed(c, 1);
 }
+/* pid 1 is the desktop: one thread for every program, and no signal ends it. A daemon that never answers would stop the whole
+ * system through any file of its mount that a program hands to Aurora (a picture's pool, a descriptor that is only closed
+ * again). pid 1 therefore waits for a limited time, then its call fails with EIO (a mapped page: SIGBUS), and the next ones
+ * fail at once until the daemon answers something. */
+#define INIT_PATIENCE_NS 2000000000ULL
+void kernel_io_sleep(void* channel, uint64_t deadline);   /* kernel.c: signals do not end it, the kernel globals kept */
+static int wait_for(void* channel, uint64_t until) {      /* until 0: only a fatal signal ends the wait */
+    if (!until) return task_wait_channel_killable(channel);
+    if (native_clock_ns() >= until) return -4;
+    kernel_io_sleep(channel, until); if (task_io_free()) block_io_gate(); else block_io_barrier();
+    return 0;   /* the caller looks again */
+}
 /* Queue r and sleep until it is answered; 0 or -errno. r stays the caller's (done_with): r->done unless a signal
  * interrupted the wait after the daemon had read r, which then stays pending and is freed by its reply or the abort.
  * Only a fatal signal ends the wait (EINTR); a request the daemon has not read yet is withdrawn. Others wait for the
  * answer, as on Linux: programs do not expect EINTR from stat() or a page fault that a timer or SIGCHLD hits. */
-static int call(struct conn* c, struct request* r) {
+static int ask(struct conn* c, struct request* r, uint64_t until) {
     /* A page of a mapped file that a system call's handler reaches for: the handler keeps what only the big lock protects,
      * so nobody waits for the daemon here. The access fails and native_dispatch brings the page in after the handler. */
     if (task_in_user_access()) { task_set_starved(2); r->done = true; return -11; }
     while (!c->initialized && !c->aborted && r->opcode != INIT)
-        if (task_wait_channel_killable(c) && !c->initialized && !c->aborted) { r->done = true; return -4; }
+        if (wait_for(c, until) && !c->initialized && !c->aborted) { r->done = true; return -4; }
     if (c->aborted) { r->done = true; return -107; }
     enqueue(c, r);
     while (!r->done) {
-        if (!task_wait_channel_killable(r) || r->done) continue;
+        if (!wait_for(r, until) || r->done) continue;
         for (struct request** link = &c->queue; *link; link = &(*link)->next)
             if (*link == r) { *link = r->next; if (!c->queue) event_source_changed(c, 0); r->done = true; break; }
         return -4;
     }
     return r->error;
+}
+static int call(struct conn* c, struct request* r) {
+    if (task_pid() != 1) return ask(c, r, 0);
+    if (c->late) { r->done = true; return -5; }
+    uint64_t until = native_clock_ns() + INIT_PATIENCE_NS; int e = ask(c, r, until);
+    if (e != -4 || native_clock_ns() < until) return e;
+    c->late = true; vga_print("[64] FUSE daemon does not answer pid 1\n"); return -5;   /* not EINTR: pid 1 would try again */
 }
 static void send_forget(struct conn* c, uint64_t nodeid, uint64_t nlookup) {
     if (c->aborted || !nlookup) return;
@@ -215,7 +235,7 @@ static int64_t dev_message(struct input_reader* reader, const uint8_t* data, uin
     struct request** link = &c->pending;
     while (*link && (*link)->unique != unique) link = &(*link)->next;
     if (!*link) return -2;
-    struct request* r = *link; *link = r->next;
+    struct request* r = *link; *link = r->next; c->late = false;
     uint32_t payload = length - OUT_HEADER;
     if (!error) {
         if (payload > r->out_capacity) payload = r->out_capacity;
