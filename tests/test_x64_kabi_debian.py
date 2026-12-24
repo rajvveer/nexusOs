@@ -5,7 +5,7 @@ python -I tests/test_x64_kabi_debian.py WORK --base INSTALLED.qcow2 [--port 9107
        [--proxy-cache DIR] [--write-cache DIR] [--smp 2] [--no-postgres]
 INSTALLED.qcow2: the installed Debian base that tests/test_x64_services.py --keep-installed leaves (pkg group).
 Boots it on a fresh overlay (the base is never written), apt-installs dmsetup, dosfstools and postgresql through a
-deb.debian.org-only caching proxy (reads --proxy-cache, the shared D:\\nexustest\\pkgs\\pkg-cache\\apt-proxy, read only;
+deb.debian.org-only caching proxy (reads --proxy-cache, default nexus_paths NEXUS_APT_PROXY_CACHE, read only;
 new downloads go to --write-cache), then:
   * util-linux ipcmk / ipcs (-s/-q/-m/-l/-i, /proc/sysvipc) / ipcrm;
   * libdevmapper's udev synchronisation (dmsetup udevcreatecookie / udevcookies / udevcomplete / udevreleasecookie: a
@@ -15,15 +15,17 @@ new downloads go to --write-cache), then:
   * mount(8) through libmount (LIBMOUNT_DEBUG shows open_tree/move_mount/fsopen/fsmount/mount_setattr): a bind mount,
     remount,bind,ro (writes fail), umount; a vfat image on a loop device (fsopen("vfat") ... move_mount).
 Fails on KERNEL_FAULT and on any expectation; lists every `ENOSYS syscall=`.
-pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py (the base's test hook uses the fixed host port 8979)."""
+pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py; the refreshed test hook fetches this run's --port
+(nexus.testhook=PORT, pkg_vm.Vm(hook_port=...))."""
 from pathlib import Path
 import argparse, http.server, re, sys, threading, time, urllib.error, urllib.parse, urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
 parser = argparse.ArgumentParser()
 parser.add_argument('work'); parser.add_argument('--base', required=True)
 parser.add_argument('--port', type=int, default=9107); parser.add_argument('--qmp-port', type=int, default=4707)
-parser.add_argument('--proxy-cache', default=r'D:\nexustest\pkgs\pkg-cache\apt-proxy')
-parser.add_argument('--write-cache', default=r'D:\nexustest\wave2\ws_kabi_cache\apt-proxy')
+parser.add_argument('--proxy-cache', default=str(nexus_paths.cache('apt-proxy')))
+parser.add_argument('--write-cache', default=str(nexus_paths.runs('apt-proxy-new')))
 parser.add_argument('--smp', type=int, default=2); parser.add_argument('--memory', default='2048')
 parser.add_argument('--no-postgres', action='store_true')
 options = parser.parse_args()
@@ -127,12 +129,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.reply(200, body)
 
 
-servers = [http.server.ThreadingHTTPServer(('127.0.0.1', p), Handler) for p in (options.port, 8979)]
+servers = [http.server.ThreadingHTTPServer(('127.0.0.1', p), Handler) for p in (options.port,)]   # the hook's port: Vm(hook_port=)
 for s in servers: s.daemon_threads = True; threading.Thread(target=s.serve_forever, daemon=True).start()
 failures = []
 try:
     print('stage overlay: %d blocks' % pkg_vm.edit_overlay(base, work / 'stage.qcow2', pkg_vm.refresh_services), flush=True)
-    vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='kabideb', accel='auto', smp=options.smp, memory=options.memory)
+    vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='kabideb', accel='auto', smp=options.smp, memory=options.memory,
+                    hook_port=options.port)
     try:
         vm.wait(r'APT DONE', seconds=3600, fail=r'KERNEL_FAULT|\[64\] FAIL')
         vm.exited(240); log = vm.text()

@@ -61,6 +61,19 @@ cmp /tmp/e2.src /mnt/e2/big || fail "fuse2fs content after remount"
 run umount /mnt/e2
 pass "fuse2fs: 5 MiB file, deep dirs, hard link, symlink, chmod, chown, truncate, e2fsck clean, remount verified"
 
+# ---- exec straight from a FUSE mount (an AppImage's runtime runs its binaries from its squashfuse mount) - cont3 ----
+wait_daemon fuse2fs   # the read-only daemon above still finishes the image
+run fuse2fs /tmp/e.img /mnt/e2
+grep -q " /mnt/e2 fuse" /proc/mounts || fail "fuse2fs mount for exec"
+CP=$(command -v cp)
+run cp "$CP" /mnt/e2/cp2
+run cp "$(readlink -f "$(command -v sh)")" /mnt/e2/dash
+/mnt/e2/cp2 --version >/dev/null || fail "exec of a dynamic binary on FUSE (status $?)"
+[ "$(/mnt/e2/dash -c 'echo fuse-exec')" = fuse-exec ] || fail "a shell run from FUSE"
+run umount /mnt/e2
+wait_daemon fuse2fs
+pass "exec from a FUSE mount (dynamic ELF and a shell, mapped from the daemon's file)"
+
 # ---- ntfs-3g: on a file (fuse) and on a loop device (fuseblk) ----
 run truncate -s 48M /tmp/n.img
 run mkntfs -q -F -Q -L NEXUSNTFS /tmp/n.img

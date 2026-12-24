@@ -2,13 +2,14 @@
 (nss-mdns), DNS-SD browsing and publishing, a network printer found and printed to by CUPS through DNS-SD, the
 guest's own IPP Everywhere printer (ippeveprinter) announced on the wire. Checked from both ends.
 
-    python -I C:\\nexustest\\wave2\\pkgvm_lock.py run net2 -- python -I tests/test_x64_mdns.py WORK
+    python -I tests/test_x64_mdns.py WORK
            [--base INSTALLED.qcow2] [--smp 2] [--qmp-port 4724] [--port 9126]
 
 BASE (default: the production round's installed test base, read only) gets the worktree's services through
 WORK/stage.qcow2 (pkg_vm.edit_overlay; qemu-nbd on --port+3). The network is tests/netfix.py (QEMU -netdev dgram):
 DHCPv4 10.0.2.15 with the gateway 10.0.2.2 as QEMU's user network would give, an IPv6 prefix, and on 10.0.2.2 a relay
-of TCP 8979 to the test hook server (pkg_vm.HookServer, fixed port: run under pkgvm_lock.py) and of TCP 631 to
+of TCP PORT to the test hook server (pkg_vm.HookServer on a free port; the guest's test hook gets it as
+nexus.testhook=PORT through pkg_vm.Vm(hook_port=)) and of TCP 631 to
 tests/ipp_printer.py (--port+2). Its mDNS responder answers fixture.local (A, AAAA, reverse PTR) and advertises
 "Fixture Printer" (_ipp._tcp: PTR/SRV/TXT). tests/mdns_guest.sh runs as root (test hook) and checks: avahi-daemon
 running by default, avahi-publish + ippeveprinter publishing, avahi-resolve (A/AAAA/reverse), getent through
@@ -26,13 +27,14 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 import pkg_vm  # noqa: E402
 import ipp_printer  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path)
-ap.add_argument('--base', type=Path, default=Path(r'D:\nexustest\prod\ws_desk_runs\pkgbase\installed.qcow2'))
+ap.add_argument('--base', type=Path, default=nexus_paths.file('NEXUS_PKG_BASE', nexus_paths.runs('pkgbase') / 'installed.qcow2'))
 ap.add_argument('--smp', type=int, default=2); ap.add_argument('--qmp-port', type=int, default=4724)
 ap.add_argument('--port', type=int, default=9126, help='fixture UDP; +1 QEMU dgram; +2 IPP printer; +3 qemu-nbd')
 ap.add_argument('--accel', default='auto', choices=('auto', 'whpx', 'tcg'))
@@ -60,7 +62,7 @@ def make_pdf(text):
     return out + b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objects) + 1, xref)
 
 
-HOOK = 'wget -q -O /tmp/mdns_guest.sh http://10.0.2.2:8979/files/mdns_guest.sh && sh /tmp/mdns_guest.sh\n'
+HOOK = 'wget -q -O /tmp/mdns_guest.sh @HOST@/files/mdns_guest.sh && sh /tmp/mdns_guest.sh\n'   # @HOST@: HookServer.text()
 
 
 def main():
@@ -80,7 +82,7 @@ def main():
     lan.router6(prefixes=(('fd00:2::', 64, 0xC0, 86400, 14400),))
     lan.onlink6.add(netfix.a6('fd00:2::2'))
     fx.host('10.0.2.2', 'fd00:2::2'); fx.dns_server('10.0.2.3'); lan.onlink4.add(netfix.a4('10.0.2.3'))
-    fx.relay(8979, 8979); fx.relay(631, args.port + 2)
+    fx.relay(server.port, server.port); fx.relay(631, args.port + 2)
     mdns = netfix.Mdns(fx, lan)
     mdns.host('fixture.local', ['10.0.2.2', 'fd00:2::2'])
     mdns.service('Fixture Printer', '_ipp._tcp.local', 'fixture.local', 631,
@@ -92,7 +94,8 @@ def main():
     try:
         net = (f'dgram,id=network,local.type=inet,local.host=127.0.0.1,local.port={args.port + 1},'
                f'remote.type=inet,remote.host=127.0.0.1,remote.port={args.port}')
-        vm = pkg_vm.Vm(WORK, stage, args.qmp_port, tag='mdns', accel=args.accel, smp=args.smp, memory='2048', net=net)
+        vm = pkg_vm.Vm(WORK, stage, args.qmp_port, tag='mdns', accel=args.accel, smp=args.smp, memory='2048', net=net,
+                        hook_port=server.port)
         deadline = time.time() + args.timeout; handled = set(); hostname = None
         while time.time() < deadline and vm.proc.poll() is None:
             log = vm.text()

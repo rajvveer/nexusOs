@@ -39,7 +39,9 @@ static void fsfix_regress(void) {
     attr[511] = 0; FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == ERANGE);
     attr[300] = 0; FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == ERANGE && removexattr(name, attr) == -1 && errno == ERANGE);
     attr[256] = 0; FCHECK(lsetxattr(name, attr, "v", 1, 0) == -1 && errno == ERANGE);
-    attr[255] = 0; FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == EOPNOTSUPP);
+    /* a 255-byte name: FAT32 roots have no xattrs (EOPNOTSUPP); the ext4 root keeps them in the inode body, where an
+     * entry this long does not fit (ENOSPC: no xattr blocks yet, cont3 wave 3) */
+    attr[255] = 0; FCHECK(setxattr(name, attr, "v", 1, 0) == -1 && errno == (ext4_root() ? ENOSPC : EOPNOTSUPP));
     FCHECK(setxattr(name, "", "v", 1, 0) == -1 && errno == ERANGE);
     int f = open(name, O_RDONLY); memset(attr + 5, 'n', sizeof(attr) - 5); attr[400] = 0;
     FCHECK(f >= 0 && fsetxattr(f, attr, "v", 1, 0) == -1 && errno == ERANGE && fremovexattr(f, attr) == -1 && errno == ERANGE && close(f) == 0);

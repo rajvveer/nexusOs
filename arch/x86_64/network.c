@@ -54,11 +54,38 @@ void native_network_poll(void) {
  * packets at once, the 1 ms protocol timer while a TCP connection has a timer running, else the slow timers (DHCP,
  * neighbour discovery, IGMP, WireGuard, NIC link watchdog, TIME_WAIT / orphan reaping, keepalives) every NET_IDLE_NS. */
 #define NET_IDLE_NS 250000000ULL
+/* A quiet network (perf3, wave 3): no frame in or out on any interface and no carrier change for NET_QUIET_NS. The slow
+ * timers above only have short work after traffic (ARP/ND resolution and retries, DAD, router solicitations, held
+ * packets, TCP closing states), so a quiet machine does not wake 4 times a second for them: it wakes for the DHCP
+ * lease (renew/rebind/expiry, exact), a TCP keepalive (exact), and otherwise every NET_QUIET_PASS_NS for what has no
+ * deadline of its own (NIC watchdog: dead device / link without an interrupt line; route, address, conntrack and
+ * set-element expiry) - Linux's e1000e watchdog is a 2 s timer. WireGuard peers keep the 250 ms cadence. */
+#define NET_QUIET_NS 30000000000ULL
+#define NET_QUIET_PASS_NS 10000000000ULL
 bool tcp_timers_idle(void);
+uint64_t tcp_slow_next(uint64_t now);       /* kernel/tcp.c: closing states -> now, keepalive deadline, else ~0 */
+uint64_t native_dhcp_next_event(void);      /* dhcp64.c */
+static uint64_t traffic_seen, traffic_at, quiet_pass;
+static uint64_t traffic(void) {
+    uint64_t n = 0;
+    for (struct netdev* d = netdevs; d; d = d->next) n += d->stats.rx_packets + d->stats.tx_packets + d->carrier_changes + (d->carrier ? 1 : 0);
+    for (int i = 0; i < net_device_count(); i++) { net_device_t* hw = net_get_device(i); if (hw) n += hw->stats.rx_packets + hw->stats.tx_packets + (hw->link_up ? 1 : 0); }
+    return n;
+}
+static bool wireguard_up(void) { for (struct netdev* d = netdevs; d; d = d->next) if (!strcmp(d->kind, "wireguard")) return true; return false; }
 uint64_t native_network_next_event(uint64_t now) {
     if(!stack) return ~0ULL;
     if(net_is_busy()||(ready&&native_nic_rx_pending())||ip_loopback_pending()) return now;
-    return tcp_timers_idle()?next_timers+NET_IDLE_NS:next_timers;
+    if(!tcp_timers_idle()) return next_timers;
+    uint64_t seen = traffic();
+    if (seen != traffic_seen || !traffic_at) { traffic_seen = seen; traffic_at = now; }
+    uint64_t slow = tcp_slow_next(now);
+    if (now - traffic_at < NET_QUIET_NS || slow <= now || wireguard_up()) { quiet_pass = 0; return next_timers + NET_IDLE_NS; }
+    if (!quiet_pass || quiet_pass <= next_timers) quiet_pass = next_timers + NET_QUIET_PASS_NS;   /* after the last slow pass */
+    uint64_t due = quiet_pass, dhcp = native_dhcp_next_event();
+    if (dhcp < due) due = dhcp;
+    if (slow < due) due = slow;
+    return due > next_timers ? due : next_timers;
 }
 /* A loopback packet was queued: the BSP's scheduler loop delivers it (wake it when it halts on another CPU's behalf). */
 void native_network_kick(void) { if(cpu_count>1&&cpu_self()->index!=0&&cpus[0].idle)smp_send_ipi(0,VEC_WAKE); }

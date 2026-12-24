@@ -2,6 +2,9 @@
 #include "native.h"
 #include "gpu.h"
 #include "swap.h"
+#include "perfprof.h"
+#include "cgroup.h"
+#include "kdebug.h"   /* watchdog, crash log, debug-kernel checks (stab3) */
 #include "../../kernel/string.h"
 #include "../../kernel/fat32.h"
 #include "../../kernel/vga.h"
@@ -34,12 +37,19 @@ struct process {
     uint32_t ptracer; bool ptracer_any;        /* Yama PR_SET_PTRACER: the pid (or any) allowed to ptrace this process */
     uint32_t ns_slot[2];                        /* network / IPC namespace (namespaces.c slots; 0 = initial) */
     uint8_t exit_signal;                        /* clone/clone3 exit_signal to the parent (SIGCHLD after reparenting) */
+    unsigned io_workers;                        /* kabi3: io_uring worker threads among `threads` (task_io_worker) */
+    bool child_subreaper;                       /* kabi3: PR_SET_CHILD_SUBREAPER */
+    uint8_t prctl_flags;                        /* kabi3: 1 THP_DISABLE, 2 IO_FLUSHER, 4 MDWE refuse-exec-gain, 8 MDWE no-inherit, 16 MEMORY_MERGE */
+    char exit_comm[16]; uint32_t exit_gid;      /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
+    uint8_t exit_policy, exit_rt_priority; int8_t exit_nice; bool exit_reset_on_fork;   /* kabi3 r3: sched_get* of the zombie */
+    uint16_t exit_ioprio; uint32_t exit_cpu_mask;                                          /* kabi3 r3: ioprio_get, sched_getaffinity */
 };
 struct task {
     struct task* next;
     struct process* process;
     struct task *vfork_parent, *vfork_child;
     struct address_space* space;
+    struct address_space* exec_space;   /* cont3: the image execve is building (prepare_image); kept active across sleeps */
     struct descriptor_table* descriptors;
     struct filesystem_state* filesystem;
     struct signal_state* signals;
@@ -61,7 +71,11 @@ struct task {
     char executable[FAT32_PATH_MAX];
     uint64_t executable_inode;
     bool executable_deleted;
+    struct memory_file* exe_memory;     /* exec'd from a memfd (fexecve): /proc/PID/exe reopens it (crun, runc) */
     int8_t nice; uint8_t policy, rt_priority; /* setpriority / sched_setscheduler */
+    bool reset_on_fork;                         /* kabi3: SCHED_RESET_ON_FORK */
+    struct registers* syscall_frame; int64_t syscall_nr;   /* kabi3: the system call in progress (/proc/PID/syscall) */
+    uint32_t cpu_mask;                          /* kabi3: sched_setaffinity (CPU indexes; 0 = every CPU) */
     uint64_t runnable_since;                    /* when it last became ready to run */
     uint64_t vruntime;                          /* weighted CPU time (fair scheduling) */
     struct task *rq_next, *rq_prev;             /* run queue (state == RUNNABLE) */
@@ -87,9 +101,19 @@ struct task {
     uint32_t persona;                           /* personality(2): ADDR_NO_RANDOMIZE etc.; survives fork and execve */
     const struct clone3_request* clone3;        /* clone3 in progress (pidfd.c): the caller's frame, pidfd, extra flags */
     uint16_t mempolicy, ioprio;                 /* set_mempolicy mode|flags, ioprio_set value (kabi.c); inherited */
+    uint16_t prof_bucket;                       /* perfprof.c (boot option perf.prof): why it last entered the kernel */
+    uint64_t prof_entry;                        /* perfprof.c: when that system call entered (pid 1's slow calls are logged) */
+    struct task_rseq rseq;                      /* kabi3: rseq(2) registration (kabi3.c) */
+    bool zapped, io_worker;                     /* kabi3: must exit (exec de_thread, io-wq cancel); an io_uring worker */
+    struct cgroup* cgroup;                      /* cgroup v2 membership (cgroup.c; NULL: kernel thread = root) */
+    struct cgroup_ns* cgns;                     /* cgroup namespace (NULL: the initial one) */
+    struct uts_ns* uts;                         /* UTS namespace (uts.c; NULL: the initial one) */
+    bool cg_parked;                             /* parked by the freezer at the return to user mode */
 };
 static void ptrace_resume(struct task* t, int signal);
 static void ptrace_untrace(struct task* t);
+static int task_kill_other_threads(void);
+void signals_block_all(struct signal_state* state);
 static void ptrace_collect(struct task* t);
 /* credentials.c (Linux cap_ptrace_traceme, LSM_UNSAFE_PTRACE) */
 bool credentials_traceme_allowed(struct credentials* tracer, struct credentials* target);
@@ -112,7 +136,7 @@ int task_set_children_namespace(struct pid_namespace* space) {   /* setns(CLONE_
 }
 int task_enter_user_namespace(struct user_namespace* space) {   /* setns(CLONE_NEWUSER): Linux userns_install */
     if (!current || !space) return -22;
-    if (current->process->threads != 1) return -22;   /* tasks of one thread group share a user namespace */
+    if (current->process->threads - current->process->io_workers != 1) return -22;   /* tasks of one thread group share a user namespace */
     if (filesystem_users(current->filesystem) != 1) return -22;   /* nor may a root/cwd shared via CLONE_FS move */
     int error; struct credentials* next = credentials_enter(current->credentials, space, &error); if (!next) return error;
     struct credentials* previous = current->credentials; current->credentials = next;
@@ -137,6 +161,7 @@ static void rq_add(struct task* t) {
 static void rq_remove(struct task* t) {
     if (!sched_lock_held()) panic("runqueue change without the scheduler lock");
     if (!t->on_rq) return;
+    KDEBUG_LIST_CHECK("runqueue", t, rq_next, rq_prev);
     if (t->rq_prev) t->rq_prev->rq_next = t->rq_next; else runqueue = t->rq_next;
     if (t->rq_next) t->rq_next->rq_prev = t->rq_prev;
     t->on_rq = false; t->rq_next = t->rq_prev = NULL;
@@ -149,6 +174,7 @@ static void wait_link(struct task* t) {
 }
 static void wait_unlink(struct task* t) {
     if (!t->w_linked) return;
+    KDEBUG_LIST_CHECK("wait queue", t, w_next, w_prev);
     if (t->w_prev) t->w_prev->w_next = t->w_next; else wait_buckets[t->w_bucket] = t->w_next;
     if (t->w_next) t->w_next->w_prev = t->w_prev;
     t->w_linked = false; t->w_next = t->w_prev = NULL;
@@ -173,6 +199,7 @@ static void timed_link(struct task* t) {
 }
 static void timed_unlink(struct task* t) {
     if (!t->tw_linked) return;
+    KDEBUG_LIST_CHECK("timer queue", t, tw_next, tw_prev);
     if (t->tw_prev) t->tw_prev->tw_next = t->tw_next; else timed_waiters = t->tw_next;
     if (t->tw_next) t->tw_next->tw_prev = t->tw_prev;
     t->tw_linked = false; t->tw_next = t->tw_prev = NULL;
@@ -181,13 +208,19 @@ static void timed_unlink(struct task* t) {
 /* kick, task_ready, task_ready_all: the caller holds sched_lock. */
 static void wake_preempt(struct task* t);
 static void kick(struct task* t) {
+    if (!t->on_cpu && t->cpu_mask) {   /* kabi3: pinned (sched_setaffinity): its own CPUs re-check */
+        unsigned me = cpu_self()->index;
+        for (unsigned i = 0; i < cpu_count && i < 32; i++) if ((t->cpu_mask >> i & 1) && i != me && cpus[i].online) { cpus[i].wake_pending = true; smp_send_ipi(i, VEC_WAKE); }
+        return;
+    }
     if (!t->on_cpu) { if (!smp_wake_idle()) wake_preempt(t); }
     else if (t != current) smp_send_ipi(t->cpu, VEC_WAKE); /* signal or exit must be noticed now */
 }
 static void task_ready(struct task* t) {
     t->state = RUNNABLE; t->runnable_since = native_clock_ns(); rq_add(t); kick(t);
-    /* Sleepers rejoin near the front, but never with an unbounded backlog of credit. */
-    uint64_t floor = min_vruntime > WAKE_CREDIT_NS ? min_vruntime - WAKE_CREDIT_NS : 0;
+    /* Sleepers rejoin near the front, but never with an unbounded backlog of credit (cgroups: their level's clock). */
+    uint64_t base = cgroup_sched_on && t->cgroup ? cgroup_sched_floor(t->cgroup) : min_vruntime;
+    uint64_t floor = base > WAKE_CREDIT_NS ? base - WAKE_CREDIT_NS : 0;
     if (t->vruntime < floor) t->vruntime = floor;
 }
 static uint64_t task_weight(const struct task* t);
@@ -226,8 +259,23 @@ uint32_t task_gid(void) { return credentials_id(credentials_current(), true, 0);
 uint32_t task_kernel_uid(void) { return credentials_kernel_id(credentials_current(), false, 0); }
 static int limit_index(unsigned resource) { return resource == 2 ? 0 : resource == 7 ? 1 : resource == 9 ? 2 : resource == 8 ? 3 : -1; }
 uint64_t task_resource_soft(unsigned resource) {
-    int index = limit_index(resource); if (index < 0) panic("unsupported resource quota");
+    int index = limit_index(resource);
+    if (index < 0 && resource < 16) return current ? current->process->other_limits[resource].soft : default_limits[resource].soft;   /* RLIMIT_CORE ... (crashlog.c) */
+    if (index < 0) panic("unsupported resource quota");
     return current ? current->process->limits[index].soft : initial_limits[index].soft;
+}
+/* kabi3 prctl state (kabi3x.c kabi3_prctl): PR_*_CHILD_SUBREAPER, PR_GET_TID_ADDRESS, process flags. */
+int64_t task_prctl_state(unsigned what, uint64_t value) {
+    if (!current) return -3;
+    struct process* p = current->process;
+    switch (what) {
+    case 0: p->child_subreaper = value != 0; return 0;
+    case 1: return p->child_subreaper;
+    case 2: return (int64_t)current->clear_tid;
+    case 3: return p->prctl_flags;
+    case 4: p->prctl_flags = (uint8_t)value; return 0;
+    }
+    return -22;
 }
 void task_set_clear_tid(uint64_t address) { if (!current) panic("no task for clear_tid"); current->clear_tid = address; }
 static struct task* find(uint32_t pid) {
@@ -246,7 +294,7 @@ int task_resource_limit(uint32_t pid, uint32_t resource, uint64_t next, uint64_t
         if (!accessible(next, sizeof(value), false)) return -14;
         copy_from_user(&value, (void*)next, sizeof(value));
         if (value.soft > value.hard) return -22;
-        if (resource == 7 && value.hard > 0x80000000ULL) return -1;
+        if (resource == 7 && value.hard > 1048576) return -1;   /* kabi3: above fs.nr_open (1048576, procext.c): EPERM (LTP setrlimit03) */
     }
     struct task* target = pid ? find(task_internal_pid(pid)) : current;
     if (!target || target->state == ZOMBIE) return -3;
@@ -332,13 +380,16 @@ static struct process* process_new(struct pid_identity* identity, struct process
     uint32_t pid = identity->numbers[0];
     p->identity = identity; pid_retain(identity);
     bool init = identity->numbers[identity->space->depth] == 1;
-    p->group_id = parent && !init ? parent->group_id : identity; pid_retain(p->group_id);
-    p->session_id = parent && !init ? parent->session_id : identity; pid_retain(p->session_id);
+    /* the init of a new pid namespace keeps its parent's process group and session, as on Linux (getpgrp() and getsid()
+     * read 0 inside, setsid() works: crun's container init calls it) - cont3 */
+    p->group_id = parent ? parent->group_id : identity; pid_retain(p->group_id);
+    p->session_id = parent ? parent->session_id : identity; pid_retain(p->session_id);
     p->pid = pid; p->threads = 1; p->uid = task_kernel_uid();
     p->parent = parent ? parent->pid : 0; p->group = p->group_id->numbers[0]; p->session = p->session_id->numbers[0];
     p->terminal = parent && !init ? parent->terminal : NULL;
     for (unsigned kind = 0; kind < 2; kind++) { p->ns_slot[kind] = parent ? parent->ns_slot[kind] : 0; nsobj_retain(kind, p->ns_slot[kind]); }
     p->exit_signal = 17;
+    if (parent) p->prctl_flags = parent->prctl_flags & 8 ? parent->prctl_flags & ~12 : parent->prctl_flags;   /* kabi3: fork keeps THP_DISABLE, IO_FLUSHER, MERGE, MDWE (unless NO_INHERIT) */
     p->next = processes; processes = p; return p;
 }
 static void process_reap(struct process* p) {
@@ -357,7 +408,7 @@ static void wake_process(struct process* p) {
     }
     sched_unlock();
 }
-bool task_exiting(void) { return current && current->process->exiting; }
+bool task_exiting(void) { return current && (current->process->exiting || current->zapped); }
 void task_exit_group(int status) {
     if (!task_exiting()) { current->process->exiting = true; current->process->status = (status & 255) << 8; }
     wake_process(current->process);
@@ -366,6 +417,7 @@ static void task_start(void) {
     kernel_lock_acquire(); /* a scheduler loop switched here without the big lock */
     if (task_exiting()) terminate();
     struct registers* r = signal_dispatch(&current->initial);
+    if (r && current->rseq.event) r = rseq_user_return(r);   /* a forked child's inherited rseq area (kabi3.c) */
     if (!r) terminate();
     segments_user_return(current->space);
     kernel_lock_release();
@@ -422,6 +474,10 @@ static void release_resources(struct task* t) {
     if (t->tracer_credentials) { credentials_destroy(t->tracer_credentials); t->tracer_credentials = NULL; }
     if (t->children_namespace) { pid_namespace_release(t->children_namespace); t->children_namespace = NULL; }
     if (t->identity) { pid_release(t->identity); t->identity = NULL; }
+    if (t->cgroup) { cgroup_task_release(t->cgroup); t->cgroup = NULL; }   /* pids uncharge (cgroup.c) */
+    if (t->cgns) { cgroup_ns_put(t->cgns); t->cgns = NULL; }
+    if (t->uts) { uts_ns_put(t->uts); t->uts = NULL; }
+    if (t->exe_memory) { memory_file_release(t->exe_memory); t->exe_memory = NULL; }
 }
 static void unlink_task(struct task* t) {
     struct task** link = &tasks; while (*link && *link != t) link = &(*link)->next;
@@ -431,14 +487,20 @@ static void unlink_task(struct task* t) {
 void task_yield(void) {
     if (!current) return;
     struct task* t = current;
+    LOCKDEP_MIGHT_SLEEP("task_yield");   /* debug kernel: no spinlock (but the own space lock) across a switch */
     uint64_t elapsed = native_clock_ns() - t->run_started;
     t->cpu_ns += elapsed; t->process->cpu_ns += elapsed;
     t->vruntime += elapsed * 1024 / task_weight(t);
+    if (cgroup_tracking && t->cgroup) {   /* cpu.stat, group vruntime, cpu.max (cgroup.c) */
+        sched_lock(); uint64_t due = cgroup_account(t->cgroup, elapsed, task_weight(t)); sched_unlock();
+        if (due) task_timer_deadline(due);
+    }
     if (t->state == WAITING) { t->voluntary++; t->process->voluntary++; } else if (t->state == RUNNABLE) { t->involuntary++; t->process->involuntary++; }
     cpu_busy_ns[cpu_self()->index % MAX_CPUS] += elapsed;
     fpu_save(t->fpu);
     segments_switch_out(&t->seg, &t->fs, &t->gs); /* selectors, FS/GS bases (this CPU's loaded_fs/gs) */
     if (t->state == RUNNABLE) t->runnable_since = native_clock_ns();
+    if (t->rseq.area) t->rseq.event = true;   /* rseq: cpu_id update / critical-section abort before ring 3 (kabi3.c) */
     /* The big lock belongs to the task: release it while switched out, take it back on return
      * (this CPU's scheduler loop runs without it; we may resume on another CPU). */
     bool big = kernel_lock_held();
@@ -480,6 +542,23 @@ int task_wait_until(void* channel, uint64_t deadline) {
     sched_lock(); timed_unlink(current); current->deadline = 0; sched_unlock();
     return current->timed_out ? -110 : result;
 }
+/* kabi3: /proc/PID/syscall (Linux proc_pid_syscall): the call a sleeping task is in - number, six arguments, stack and
+ * instruction pointers; "running" for a task on a CPU or runnable, "-1 sp pc" outside a system call. */
+void task_syscall_mark(struct registers* frame, int64_t number) { if (current) { current->syscall_frame = frame; current->syscall_nr = number; } }
+int task_syscall_text(uint32_t tid, char* out, unsigned capacity) {
+    struct task* t = find(tid); if (!t || t->state == ZOMBIE) return -3;
+    if (t == current || t->state == RUNNABLE) return (int)kfmt(out, capacity, 0, "running\n");
+    struct registers* f = t->syscall_frame;
+    if (!f) return (int)kfmt(out, capacity, 0, "-1 0x0 0x0\n");
+    return (int)kfmt(out, capacity, 0, "%ld 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx 0x%lx\n", t->syscall_nr,
+                     f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9, f->rsp, f->rip);
+}
+bool task_channel_waiting(void* channel) {   /* kabi3: event.c EPOLLEXCLUSIVE - does a task sleep on the channel? */
+    bool found = false; sched_lock();
+    for (struct task* t = wait_buckets[wait_hash((uint64_t)(uintptr_t)channel)]; t && !found; t = t->w_next)
+        if (t->state == WAITING && t->channel == channel) found = true;
+    sched_unlock(); return found;
+}
 void task_wake_channel(void* channel) {
     sched_lock();
     for (struct task *t = wait_buckets[wait_hash((uint64_t)(uintptr_t)channel)], *next; t; t = next) {
@@ -519,12 +598,27 @@ static void notify_parent(struct process* p) {
 static void terminate(void) {
     struct task* t = current;
     if (!t) panic("task exit outside user execution");
+    if (t->zapped && !t->process->exiting) { user_termination_signal = 0; user_result = 0; }   /* a thread exec or io-wq ended */
+    /* What follows may run filesystem code (io_uring/AIO file release, exit_mm write-back, orphan inodes): never inside
+     * another task's disk wait. A task killed in an I/O-free call (poll, futex, nanosleep) skipped the barrier. */
+    t->io_free = false; block_io_barrier();
     clear_child_tid();
+    {   /* kabi3: io_uring requests and workers of a process left without user threads end too (Linux io_uring_files_cancel) */
+        struct process* q = t->process; bool last_user = !t->io_worker && q->threads - q->io_workers == 1;
+        iouring_task_exit(t->pid, q->pid, last_user); kabi3_task_exit(t->pid, last_user); if (last_user) aio_exit(q->pid);   /* robust futexes, membarrier, AIO (kabi3x.c, aio.c) */
+        if (last_user && q->io_workers) for (struct task* w = tasks; w; w = w->next) if (w->process == q && w->io_worker) task_io_worker_zap(w->pid);
+        if (t->io_worker) q->io_workers--;
+    }
     t->status = user_termination_signal ? (int)user_termination_signal : (user_result & 255) << 8;
     struct process* p = t->process;
     if (t->pid == p->pid) p->uid = task_kernel_uid();
     if (user_termination_signal && !p->exiting) { p->status = t->status; p->exiting = true; wake_process(p); }
     if (!p->exiting && t->pid == p->pid) p->status = t->status;
+    /* kabi3 r3: Linux exit_files in do_exit - the last user of the descriptor table closes its descriptors now, under the
+     * barrier taken above, not in the reaper pass: when a wait*, waitid, pidfd, SIGCHLD or a tracer's report shows the
+     * exit, its pipes, flocks and leases are already released (the reaper could run after the parent's waitpid had
+     * returned). The empty table and the system-wide prune stay with the reaper (release_exit_resources), off this path. */
+    fd_table_exit_close(t->descriptors);
     for (struct task* other = tasks; other; other = other->next) if (other->tracer == t) ptrace_untrace(other); /* tracer gone: detach */
     if (t->tracer) {   /* the tracer collects this exit (a leader traced by its parent's group: the process report does) */
         struct task* tracer = t->tracer; unsigned signal;
@@ -537,16 +631,27 @@ static void terminate(void) {
     }
     /* Linux exit_mm: the last thread drops the mappings (shm_nattch, mapped files) while it can still sleep, before any
      * waitpid can see the exit; the page tables go when the zombie is released */
+    if (t->space) { uint64_t peak = space_resident_pages(t->space) * 4; if (peak > p->maxrss_kb) p->maxrss_kb = peak; }   /* kabi3: before the mappings go (LTP getrusage03) */
     if (p->threads == 1 && t->space == space_current()) space_exit_mappings();
+    cgroup_task_exit(t->cgroup, p->threads == 1);   /* no longer populates its cgroup (pids stay charged until reaped) */
     sched_lock(); t->state = ZOMBIE; rq_remove(t); timed_unlink(t); futex_unlink(t); wait_unlink(t); sched_unlock();
     zombies_pending = true;
     release_vfork(t);
     if (!p->threads) panic("thread group lifetime underflow");
+    task_wake_channel(&p->threads);   /* an exec waiting for the other threads (task_kill_other_threads) */
     if (!--p->threads) {
+        {   /* kabi3: the zombie's name and group for /proc/PID/stat|status until it is reaped (Linux keeps the task_struct) */
+            const char* base = t->executable; for (const char* c = t->executable; *c; c++) if (*c == '/') base = c + 1;
+            if (t->comm[0]) memcpy(p->exit_comm, t->comm, 15); else strncpy(p->exit_comm, base, 15);
+            p->exit_comm[15] = 0; p->exit_gid = credentials_kernel_id(t->credentials, true, 0);
+            p->exit_policy = t->policy; p->exit_rt_priority = t->rt_priority; p->exit_nice = t->nice; p->exit_reset_on_fork = t->reset_on_fork;   /* kabi3 r3 */
+            p->exit_ioprio = t->ioprio; p->exit_cpu_mask = t->cpu_mask;
+        }
         native_exit_trace(NULL, p->status);
         file_locks_exit(p->pid);
         posix_timers_exit(p->pid);   /* POSIX timers and itimers end with the process (posix_timers.c) */
         sysvipc_exit(p->pid);        /* SEM_UNDO, shm_rmid_forced (sysvipc.c) */
+        keyring_process_exit(p->pid, p->session);   /* kabi3: its keyrings (keyring.c) */
         struct pid_namespace* space = p->identity->space;
         if (space != pid_namespace_root() && space->init == p->pid) {
             space->dead = true;
@@ -556,6 +661,8 @@ static void terminate(void) {
                 }
         }
         struct process* reaper = NULL;
+        for (struct process* up = find_process(p->parent); up && !reaper; up = up->pid == space->init ? NULL : find_process(up->parent))   /* Linux find_new_reaper: */
+            if (up->child_subreaper && up != p && up->threads && !up->exiting && up->identity->space == space) reaper = up;   /* the nearest subreaper */
         for (struct pid_namespace* ns = space; ns && !reaper; ns = ns->parent) {
             struct process* candidate = find_process(ns->init);
             if (candidate && candidate != p && candidate->threads && !candidate->exiting) reaper = candidate;
@@ -593,6 +700,11 @@ void task_kguard_kill(void) {
 }
 /* A fault address or faulting rsp inside the current task's kernel-stack guard page (process.c lays the guard at the
  * base of the STACK_BYTES allocation): a kernel-stack overflow, delivered as #PF or (when the push itself faults) #DF. */
+/* The running task's kernel stack [base + guard page, top) (uaccess.c hardened usercopy); false outside a task. */
+bool task_kernel_stack(uint64_t* base, uint64_t* top) {
+    struct task* t = current; if (!t || !t->allocation) return false;
+    *base = t->allocation; *top = t->allocation + STACK_BYTES; return true;
+}
 bool task_kernel_stack_overflow(uint64_t fault_address, uint64_t rsp) {
     struct task* t = current; if (!t || !t->allocation) return false;
     uint64_t base = t->allocation;
@@ -670,9 +782,19 @@ static bool preempt_due(void) { sched_lock(); bool due = should_preempt(); sched
 #define FUTEX_SLOW ((int64_t)1 << 62)
 static int64_t task_futex_fast(struct registers* r);
 uint64_t task_next_deadline(void) { return __atomic_load_n(&next_deadline, __ATOMIC_RELAXED); }   /* tick.c: the boot CPU's next timer event */
+uint16_t task_prof_bucket(void) { struct task* t = current; return t ? t->prof_bucket : 515; }   /* perfprof.c: 515 = no task */
+uint64_t tick_bsp_due(void);   /* tick.c: when the boot CPU's polls need their next pass */
+void task_timer_owner(char out[16]) {   /* tick.c (wake-up attribution): the thread whose timer is due first */
+    struct task* best = NULL; sched_lock();
+    for (struct task* t = timed_waiters; t; t = t->tw_next) if (t->deadline && (!best || t->deadline < best->deadline)) best = t;
+    for (unsigned i = 0; i < 16; i++) out[i] = best && i < 15 ? best->comm[i] : 0;
+    if (best && !best->comm[0] && best->process) out[0] = '?';
+    sched_unlock();
+}
 struct registers* trap64(struct registers* r) {
     struct registers* entry = r;
     if (smap_enabled) __asm__ volatile("clac" ::: "cc", "memory");   /* SMAP: a ring-3 AC or an interrupted copy window ends here (iretq restores it) */
+    CRASH_PARK_CHECK();   /* another CPU is writing a panic record (crashlog.c) */
     extern uint8_t user_read32_fault[], user_read32_fixup[];
     if (r->vector == 14 && !USER_MODE(r) && r->rip == (uint64_t)user_read32_fault) { r->rip = (uint64_t)user_read32_fixup; return r; }
     extern uint8_t hw_rdmsr_fault[], hw_rdmsr_fixup[];   /* hwinfo.c: an MSR the CPU does not have */
@@ -682,6 +804,11 @@ struct registers* trap64(struct registers* r) {
     /* Stale user selector: a kernel segment load retries with null; a faulting iretq becomes a user fault. */
     if ((r->vector == 11 || r->vector == 12 || r->vector == 13) && !USER_MODE(r) && segments_fixup(r)) return r;
     if (r->vector >= 32 && r->vector < 256 && r->vector != 128) { void tick_trap_count(unsigned vector); tick_trap_count((unsigned)r->vector); }   /* /proc/interrupts (tick.c) */
+    if (__builtin_expect(perfprof_on, 0)) {   /* perfprof.c (boot option perf.prof): timer samples, big-lock accounting */
+        if (current && USER_MODE(r)) { current->prof_bucket = perfprof_bucket(r); current->prof_entry = native_clock_ns(); }
+        perfprof_trap(r, current ? current->comm : NULL, current ? current->pid : 0);
+    }
+    if (r->vector >= 32 && r->vector < 256 && r->vector != 128) watchdog_tick(r);   /* soft-lockup checks, rate-limited (watchdog.c) */
     if (r->vector == VEC_TLB) { smp_tlb_ipi(); if (USER_MODE(r) && current) segments_user_return(current->space); return r; }
     if (r->vector == VEC_SPURIOUS) return r;
     bool big = false; /* this task holds the big lock while in here */
@@ -716,11 +843,14 @@ struct registers* trap64(struct registers* r) {
         }
     }
     bool took = !kernel_lock_held();
+    uint64_t prof_wait = __builtin_expect(perfprof_on, 0) && took && current && current->process->pid == 1 ? native_clock_ns() : 0;
     if (took) kernel_lock_acquire();
+    if (prof_wait) perfprof_wait("pid1-bkl", (uint16_t)perfprof_bucket(r), native_clock_ns() - prof_wait);   /* pid 1: the big lock's wait */
     big = took;
     if (r->vector == 128 || r->vector == IA32_SYSCALL_VECTOR) kstat.syscalls++; else if (r->vector == 14) { kstat.faults++; if (current && USER_MODE(r)) { current->faults++; current->process->faults++; } } else if (r->vector >= 32) kstat.irqs++;
     if (irq_device_vector((unsigned)r->vector)) {
-        irq_dispatch((unsigned)r->vector); /* registered handlers: PS/2 input, NIC, MSI devices (irq.c) */
+        { void random_irq(unsigned vector, uint64_t ip); random_irq((unsigned)r->vector, r->rip); }   /* interrupt timing entropy (random.c) */
+        LOCKDEP_IRQ_ENTER(); irq_dispatch((unsigned)r->vector); LOCKDEP_IRQ_EXIT(); /* registered handlers: PS/2 input, NIC, MSI devices (irq.c) */
         uint64_t now = native_clock_ns();
         if (now >= next_deadline && !pm_snapshotting()) {   /* hibernation: no wake-ups while memory is saved */
             sched_lock();
@@ -733,6 +863,7 @@ struct registers* trap64(struct registers* r) {
             sched_unlock();
             alarms_expire(now);
             posix_timers_expire(now);   /* POSIX timers, timerfd, CPU-time itimers (posix_timers.c) */
+            cgroup_cpu_expire(now);     /* cpu.max periods of throttled cgroups (cgroup.c) */
         }
         irq_eoi((unsigned)r->vector); /* 8259 or local APIC, by interrupt mode */
         if (!USER_MODE(r)) { if (took) kernel_lock_release(); return r; }
@@ -744,12 +875,26 @@ struct registers* trap64(struct registers* r) {
         if (!USER_MODE(entry)) { if (took) kernel_lock_release(); return r; } /* kernel-mode exception */
     }
 leave:
+    if (cgroup_return_work && r && current && current->cgroup && !task_exiting()) {   /* freezer, memory.high (cgroup.c) */
+        if (!big) { kernel_lock_acquire(); big = true; }
+        if (cgroup_user_return() && !task_exiting()) r = signal_dispatch(r);
+    }
     if (!r || task_exiting()) {
         if (!big) { kernel_lock_acquire(); big = true; }
         if (!r) native_exit_trace(entry, user_termination_signal ? user_termination_signal : (user_result & 255) << 8);
         terminate();
     }
     if (cpu_self()->resched) { cpu_self()->resched = false; if (preempt_due()) task_yield(); }
+    if (__builtin_expect(memory_pressure(), 0)) reclaim_wake();   /* an allocation fell below a low watermark: kswapd (no timer) */
+    if (__builtin_expect(perfprof_on, 0) && current->process->pid == 1 && current->prof_entry) {   /* the compositor's slow kernel entries */
+        perfprof_slow(current->prof_bucket, native_clock_ns() - current->prof_entry, current->pid); current->prof_entry = 0;
+    }
+    if (current->rseq.event) {   /* rseq (kabi3.c): after a switch, migration or signal */
+        if (!big) { kernel_lock_acquire(); big = true; }
+        r = rseq_user_return(r);
+        if (!r || task_exiting()) { if (!r) native_exit_trace(entry, user_termination_signal ? user_termination_signal : (user_result & 255) << 8); terminate(); }
+    }
+    WATCHDOG_TOUCH(cpu_self()->index);   /* back to user mode: this CPU made progress (watchdog.c) */
     r->flags = (r->flags & ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18))) | 0x202;
     if (big) kernel_lock_release(); /* back to user mode (possibly on another CPU than the one that trapped) */
     serial_drain(); /* console output this syscall queued (its lock spin may acknowledge an LDT shootdown) */
@@ -758,7 +903,8 @@ leave:
 }
 int64_t task_clone(struct registers* r) {
     kstat.forks++;
-    const uint64_t supported = 0x78000000ULL | 0x01000000ULL | 0x003D0000ULL | 0x4000 | 0x1000 | 0xF00 | 0xFF;  /* +CLONE_NEWNET/NEWIPC, CLONE_PIDFD */
+    const uint64_t supported = 0x78000000ULL | 0x01000000ULL | 0x003D0000ULL | 0x4000 | 0x1000 | 0xF00 | 0xFF | 0x06020000ULL |  /* +CLONE_NEWNET/NEWIPC, CLONE_PIDFD, CLONE_NEWCGROUP/NEWUTS/NEWNS (cont3) */
+                               0x8000 | 0x400000ULL | 0x80000000ULL;   /* kabi3: CLONE_PARENT, CLONE_DETACHED (ignored, Linux), CLONE_IO (hint) */
     uint64_t flags = r->rax == 57 ? 17 : r->rax == 58 ? 0x4111 : (uint32_t)r->rdi;   /* Linux: the upper half is ignored */
     uint64_t stack = r->rax == 57 || r->rax == 58 ? 0 : r->rsi;
     bool thread = (flags & 0x10000) != 0;
@@ -774,6 +920,7 @@ int64_t task_clone(struct registers* r) {
     if ((flags & 0x10000000) && filesystem_chrooted()) return -1;
     if (thread && ((flags & 0x20000000) || current->children_namespace != task_pid_namespace())) return -22;
     if ((flags & 0x08040000) == 0x08040000) return -22;   /* CLONE_NEWIPC | CLONE_SYSVSEM */
+    if ((flags & 0x8000) && current->process->identity->space->init == current->process->pid) return -22;   /* kabi3: no CLONE_PARENT from an init (Linux SIGNAL_UNKILLABLE) */
     if (flags & 0x48000000) {   /* CLONE_NEWNET / CLONE_NEWIPC: per-process network / IPC namespaces (namespaces.c) */
         if (thread) return -22;
         /* CAP_SYS_ADMIN is required in the user namespace the netns is created in; when CLONE_NEWUSER is combined
@@ -785,8 +932,22 @@ int64_t task_clone(struct registers* r) {
     if ((flags & 0x00100000) && !accessible(r->rdx, 4, true)) return -14;
     if ((flags & 0x01000000) && !user_range(r->r10, 4)) return -14;
     if (!thread && nproc_exceeded()) return -11;   /* RLIMIT_NPROC */
+    /* CLONE_NEWCGROUP/NEWUTS/NEWNS: CAP_SYS_ADMIN in the child's user namespace (a new one grants it) */
+    if ((flags & 0x06020000) && !(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
+    if ((flags & 0x00020200) == 0x00020200) return -22;   /* CLONE_NEWNS with CLONE_FS */
+    struct cgroup* child_cgroup = NULL;   /* pids.max is checked here (cgroup.c); CLONE_INTO_CGROUP names the cgroup */
+    { int e = cgroup_fork_prepare(current->cgroup, current->clone3 ? current->clone3->cgroup : NULL, thread, &child_cgroup); if (e) return e; }
     reclaim_kernel_room((flags & 0x100) ? 8 : vm_fork_pages());   /* under memory pressure the copy must not fail (swap.h) */
-    struct task* child = allocate(); if (!child) return -12;
+    struct task* child = allocate(); if (!child) { cgroup_fork_cancel(child_cgroup); return -12; }
+    child->cgroup = child_cgroup;
+    if (flags & 0x02000000) {   /* a new cgroup namespace rooted at the child's cgroup */
+        int e; child->cgns = cgroup_ns_new(child_cgroup, &e);
+        if (!child->cgns) { release_resources(child); page_free((uint64_t)child); return e; }
+    } else child->cgns = current->cgns ? cgroup_ns_get(current->cgns) : NULL;
+    if (flags & 0x04000000) {   /* CLONE_NEWUTS: a copy of the names (uts.c) */
+        int e; child->uts = uts_ns_new(current->uts, &e);
+        if (!child->uts) { release_resources(child); page_free((uint64_t)child); return e; }
+    } else child->uts = current->uts ? uts_ns_get(current->uts) : NULL;
     int credential_error;
     child->credentials = credentials_clone(current->credentials, (flags & 0x10000000) != 0, &credential_error);
     if (!child->credentials) { release_resources(child); page_free((uint64_t)child); return credential_error; }
@@ -798,6 +959,9 @@ int64_t task_clone(struct registers* r) {
     child->pid = child->identity->numbers[0];
     child->process = thread ? current->process : process_new(child->identity, current->process); if (!child->process) goto failed;
     if (!thread) child->process->exit_signal = (uint8_t)(flags & 255);
+    if (!thread && (flags & 0x8000)) {   /* kabi3: CLONE_PARENT - a sibling: the caller's parent, and the caller's exit signal (Linux copy_process) */
+        child->process->parent = current->process->parent; child->process->exit_signal = current->process->exit_signal;
+    }
     if (!thread) for (unsigned kind = 0; kind < 2; kind++) if (flags & (kind == NSOBJ_NET ? 0x40000000ULL : 0x08000000ULL)) {
         /* owned by the child's user namespace: the new one when CLONE_NEWUSER is combined */
         int slot = nsobj_create(kind, credentials_namespace(child->credentials)); if (slot < 0) goto failed;
@@ -807,6 +971,11 @@ int64_t task_clone(struct registers* r) {
     else { child->space = space_clone(current->space); if (!child->space) goto failed; }
     child->descriptors = fd_table_clone(current->descriptors, (flags & 0x400) != 0); if (!child->descriptors) goto failed;
     child->filesystem = filesystem_clone(current->filesystem, (flags & 0x200) != 0); if (!child->filesystem) goto failed;
+    if (flags & 0x20000) {   /* CLONE_NEWNS: a copy of the mount namespace, owned by the child's user namespace (mount.c) */
+        int e; struct mnt_namespace* ns = mntns_copy(filesystem_mntns(child->filesystem), credentials_namespace(child->credentials), &e);
+        if (!ns) goto failed;
+        filesystem_set_mntns(child->filesystem, ns);
+    }
     child->signals = signals_create(current->signals, (flags & 0x800) != 0); if (!child->signals) goto failed;
     if (thread && !signals_share_pending(child->signals, current->signals)) goto failed;
     if ((flags & 0x100) && !(flags & 0x4000)) signals_disable_altstack(child->signals);
@@ -829,14 +998,21 @@ int64_t task_clone(struct registers* r) {
     strcpy(child->executable, current->executable);
     /* the policy is inherited (SCHED_RESET_ON_FORK is not stored by sched_setscheduler; clone bit 0x40000000 is
      * CLONE_NEWNET, which must not reset it) */
-    child->nice = current->nice; child->policy = current->policy; child->rt_priority = current->rt_priority;
+    child->nice = current->nice; child->policy = current->policy; child->rt_priority = current->rt_priority; child->cpu_mask = current->cpu_mask;
+    if (current->reset_on_fork) {   /* kabi3: SCHED_RESET_ON_FORK - the child starts as SCHED_NORMAL, nice >= 0, without the flag */
+        if (child->policy == 1 || child->policy == 2) { child->policy = 0; child->rt_priority = 0; }
+        if (child->nice < 0) child->nice = 0;
+        child->reset_on_fork = false;
+    }
     child->runnable_since = native_clock_ns(); child->vruntime = current->vruntime > min_vruntime ? current->vruntime : min_vruntime;
     child->executable_inode = current->executable_inode; child->executable_deleted = current->executable_deleted;
+    child->exe_memory = current->exe_memory; if (child->exe_memory) memory_file_retain(child->exe_memory);
     child->seccomp_mode = current->seccomp_mode; child->seccomp_filters = current->seccomp_filters; /* seccomp survives fork/clone */
     seccomp_filter_retain(child->seccomp_filters);
     landlock_fork(current->pid, child->pid);   /* the Landlock domain too (landlock.c) */
     child->persona = current->persona;   /* personality(2) is inherited across fork/clone */
     child->mempolicy = current->mempolicy; child->ioprio = current->ioprio;   /* NUMA policy, I/O priority (kabi.c) */
+    if (!(flags & 0x100) && current->rseq.area) { child->rseq = current->rseq; child->rseq.event = true; }   /* rseq_fork */
     if (flags & 0x00100000) {
         if (!accessible(r->rdx, 4, true)) { release_resources(child); if (!thread) process_reap(child->process); page_free((uint64_t)child); return -14; }
         uput32(r->rdx, pid_number(child->identity, task_pid_namespace()));
@@ -846,6 +1022,8 @@ int64_t task_clone(struct registers* r) {
         if (error) { release_resources(child); if (!thread) process_reap(child->process); page_free((uint64_t)child); return error; }
     }
     if (thread) child->process->threads++;
+    kabi3_task_clone(current->pid, child->pid);   /* kabi3: timer slack (kabi3x.c) */
+    cgroup_fork_commit(child->cgroup, !thread);
     pid_publish(child->identity);
     child->next = tasks; tasks = child;
     sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
@@ -865,8 +1043,17 @@ failed:
 }
 int task_unshare(uint64_t flags) {
     if (!flags) return 0;
-    if (flags & ~0x78000200ULL) return -38;   /* +CLONE_NEWNET/NEWIPC */
-    if (!current || ((flags & 0x78000000) && current->process->threads != 1)) return -22;
+    if (flags & ~0x7E020200ULL) return -38;   /* +CLONE_NEWNET/NEWIPC, CLONE_NEWCGROUP, CLONE_NEWUTS, CLONE_NEWNS */
+    if ((flags & 0x04020000) && !(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
+    if (flags & 0x02000000ULL) {   /* CLONE_NEWCGROUP: rooted at the caller's cgroup (CAP_SYS_ADMIN in its user namespace, or a new one) */
+        if (!(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
+        if (!(flags & ~0x02000000ULL)) {
+            int e; struct cgroup_ns* ns = cgroup_ns_new(current->cgroup, &e); if (!ns) return e;
+            if (current->cgns) cgroup_ns_put(current->cgns);
+            current->cgns = ns; return 0;
+        }
+    }
+    if (!current || ((flags & 0x78000000) && current->process->threads - current->process->io_workers != 1)) return -22;
     /* CAP_SYS_ADMIN in the user namespace the new net/IPC namespace is created in (the new one with CLONE_NEWUSER) */
     if ((flags & 0x48000000) && !(flags & 0x10000000) && !credentials_capable(current->credentials, credentials_namespace(current->credentials), 21)) return -1;
     if ((flags & 0x10000000) && filesystem_chrooted()) return -1;
@@ -879,9 +1066,20 @@ int task_unshare(uint64_t flags) {
         if (!space) { credentials_destroy(next); return error; }
     }
     struct filesystem_state* filesystem = NULL;
-    if (flags & 0x10000200) {
+    if (flags & 0x10020200) {   /* CLONE_FS, CLONE_NEWUSER, CLONE_NEWNS: an own filesystem state */
         filesystem = filesystem_clone(current->filesystem, false);
         if (!filesystem) { if (space) pid_namespace_release(space); credentials_destroy(next); return -12; }
+    }
+    if (flags & 0x20000) {   /* CLONE_NEWNS: owned by the new user namespace when one is made too */
+        struct mnt_namespace* ns = mntns_copy(filesystem_mntns(filesystem), credentials_namespace(next), &error);
+        if (!ns) { filesystem_release(filesystem); if (space) pid_namespace_release(space); credentials_destroy(next); return error; }
+        filesystem_set_mntns(filesystem, ns);
+    }
+    struct uts_ns* uts = NULL;
+    if (flags & 0x04000000) {
+        struct credentials* saved = credentials_current(); credentials_activate(next);   /* the copy is owned by the new user namespace */
+        uts = uts_ns_new(current->uts, &error); credentials_activate(saved);
+        if (!uts) { if (filesystem) filesystem_release(filesystem); if (space) pid_namespace_release(space); credentials_destroy(next); return error; }
     }
     int slots[2] = {-1, -1};
     for (unsigned kind = 0; kind < 2; kind++) if (flags & (kind == NSOBJ_NET ? 0x40000000ULL : 0x08000000ULL)) {
@@ -902,20 +1100,65 @@ int task_unshare(uint64_t flags) {
         struct filesystem_state* previous_fs = current->filesystem; current->filesystem = filesystem;
         filesystem_activate(filesystem); filesystem_release(previous_fs);
     }
-    credentials_activate(next); credentials_destroy(previous); return 0;
+    credentials_activate(next); credentials_destroy(previous);
+    if (uts) { if (current->uts) uts_ns_put(current->uts); current->uts = uts; }
+    if (flags & 0x02000000ULL) {   /* with CLONE_NEWUSER: owned by the new user namespace */
+        int e; struct cgroup_ns* ns = cgroup_ns_new(current->cgroup, &e); if (!ns) return e;
+        if (current->cgns) cgroup_ns_put(current->cgns);
+        current->cgns = ns;
+    }
+    return 0;
 }
+/* ---- kabi3: unshare(2) as Linux ksys_unshare, around task_unshare (namespaces, CLONE_FS) ----
+ * Flags unshare(2) does not know are EINVAL. CLONE_FILES gives the caller a private copy of a shared descriptor table
+ * (allocated before anything is committed, so a failure changes nothing); CLONE_THREAD, CLONE_SIGHAND and CLONE_VM
+ * succeed only with nothing to unshare - one thread, handlers and memory not shared with another process (Linux
+ * check_unshare_flags; CLONE_VM implies CLONE_SIGHAND implies CLONE_THREAD, CLONE_NEWUSER implies CLONE_THREAD);
+ * CLONE_SYSVSEM and CLONE_NEWIPC apply and drop the SEM_UNDO adjustments (Linux exit_sem). */
+int task_unshare_call(uint64_t flags) {
+    if (!current) return -38;
+    const uint64_t known = 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x20000 | 0x40000 | 0x02000000 | 0x04000000 |
+                           0x08000000 | 0x10000000 | 0x20000000 | 0x40000000;
+    if (flags & ~known) return -22;
+    const uint64_t own = 0x100 | 0x400 | 0x800 | 0x10000 | 0x40000;   /* VM, FILES, SIGHAND, THREAD, SYSVSEM */
+    uint64_t checks = flags;
+    if (checks & 0x10000000) checks |= 0x10000;
+    if (checks & 0x100) checks |= 0x800;
+    if (checks & 0x800) checks |= 0x10000;
+    struct process* p = current->process;
+    if ((checks & 0x10000) && p->threads - p->io_workers != 1) return -22;
+    if ((checks & 0x800) && signals_handler_references(current->signals) > p->threads) return -22;
+    if ((checks & 0x100) && space_reference_count(current->space) > p->threads) return -22;   /* (a vfork child shares it) */
+    struct descriptor_table* table = NULL;
+    if ((flags & 0x400) && fd_table_shared(current->descriptors) && !(table = fd_table_clone(current->descriptors, false))) return -12;
+    int error = task_unshare(flags & ~own);
+    if (error) { if (table) fd_table_release(table); return error; }
+    if (table) {
+        struct descriptor_table* previous = current->descriptors;
+        current->descriptors = table; fd_table_activate(table); fd_table_release(previous);   /* (still shared: nothing closes) */
+    }
+    if (flags & (0x40000 | 0x08000000)) sysvipc_unshare_sem(p->pid);
+    return 0;
+}
+static int signal_kernel(struct process* p, unsigned number);
 int task_exec(struct registers* r, uint64_t entry, uint64_t stack, struct address_space* space, const char* executable, uint64_t inode, bool deleted) {
     if (!current) return -38;
-    /* shortcut: sibling teardown during multithreaded exec still needs an atomic commit path. */
-    if (current->process->threads != 1) return -38;
-    struct descriptor_table* descriptors = fd_table_clone(current->descriptors, false); if (!descriptors) return -12;
+    bool dethreaded = current->process->threads != 1;
+    if (dethreaded) { int error = task_kill_other_threads(); if (error) return error; }   /* Linux de_thread */
+    /* integ3: past the point of no return - with the other threads gone a failure is fatal (Linux force_fatal_sig) */
+    #define EXEC_FAIL(e) do { if (dethreaded) signal_kernel(current->process, 9); return (e); } while (0)
+    struct descriptor_table* descriptors = fd_table_clone(current->descriptors, false); if (!descriptors) EXEC_FAIL(-12);
     struct credentials* credentials = credentials_exec_traced(current->credentials, current->tracer ? current->tracer_credentials : NULL, space);
-    if (!credentials) { fd_table_release(descriptors); return -12; }
+    if (!credentials) { fd_table_release(descriptors); EXEC_FAIL(-12); }
     struct signal_state* signals = signals_exec(current->signals);
-    if (!signals) { credentials_destroy(credentials); fd_table_release(descriptors); return -12; }
+    if (!signals) { credentials_destroy(credentials); fd_table_release(descriptors); EXEC_FAIL(-12); }
     struct filesystem_state* filesystem = filesystem_clone(current->filesystem, false);
-    if (!filesystem) { signals_destroy(signals); credentials_destroy(credentials); fd_table_release(descriptors); return -12; }
+    if (!filesystem) { signals_destroy(signals); credentials_destroy(credentials); fd_table_release(descriptors); EXEC_FAIL(-12); }
+    #undef EXEC_FAIL
     clear_child_tid();
+    iouring_task_exec(current->pid, current->process->pid);   /* io_uring_task_cancel (iouring.c) */
+    kabi3_task_exit(current->pid, true); aio_exit(current->process->pid);   /* robust list, membarrier, AIO contexts */
+    current->rseq = (struct task_rseq){0};
     struct address_space* previous_space = current->space;
     struct descriptor_table* previous_descriptors = current->descriptors;
     struct signal_state* previous_signals = current->signals;
@@ -991,6 +1234,7 @@ static void reap_child(struct process* child) {
 }
 int64_t task_wait4(int64_t pid, uint64_t status, uint64_t options, uint64_t usage) {
     if (options & ~(11ULL | 0xE0000000ULL)) return -22;   /* __WNOTHREAD, __WALL, __WCLONE accepted */
+    if (pid == -2147483648LL) return -3;   /* kabi3: INT_MIN has no process group to negate (Linux ESRCH; LTP waitpid04) */
     options &= 11ULL | 0xC0000000ULL;   /* __WALL/__WCLONE select clone children (wait_child) */
     if ((status && !accessible(status, 4, true)) || (usage && !accessible(usage, sizeof(struct rusage64), true))) return -14;
     uint64_t group = pid == 0 && current ? task_visible_pid(current->process->group) : pid < -1 ? 0ULL - (uint64_t)pid : 0;
@@ -1047,13 +1291,36 @@ int task_waitid(uint64_t kind, uint64_t id, uint64_t address, uint64_t options, 
 }
 /* task_signal_info (rt_sigqueueinfo, pidfd_send_signal): a caller-built siginfo replaces the SI_USER/SI_TKILL record */
 static const void* custom_info;
+/* Linux SIGNAL_UNKILLABLE (sig_task_ignored): the init of a pid namespace (the global one included) gets from kill(2),
+ * tkill/tgkill, rt_sig(tg)queueinfo and pidfd_send_signal only the signals it handles; SIGKILL/SIGSTOP from an ancestor
+ * namespace still reach a namespace's init, never the global init (kill(-1) skips init already). */
+static bool init_ignores(struct process* p, struct signal_state* state, uint64_t number) {
+    struct pid_namespace* space = p->identity->space;
+    if (!number || space->init != p->pid || signals_has_handler(state, (unsigned)number)) return false;
+    if (number != 9 && number != 19 && signals_masked(state, (unsigned)number)) return false;   /* blocked: never ignored (sig_ignored) */
+    return space == pid_namespace_root() || !((number == 9 || number == 19) && space != task_pid_namespace());
+}
 static int custom_enqueue(struct signal_state* state, bool group) {
     int result = signals_enqueue_info(state, custom_info, group, NULL); return result == 1 ? 0 : result;
 }
+/* ---- cont3 signal target: Linux complete_signal offers a process signal to the named task - the leader - first ---- */
+static struct task* signal_recipient(struct process* p, unsigned number) {
+    struct task* leader = find(p->pid), *recipient = NULL;
+    if (leader && leader->process == p && leader->state != ZOMBIE && !signals_masked(leader->signals, number)) return leader;
+    for (struct task* t = tasks; t; t = t->next) if (t->process == p && t->state != ZOMBIE) { recipient = t; if (!signals_masked(t->signals, number)) break; }
+    return recipient;
+}
+/* ---- cont3 signal target END ---- */
 int task_signal(int64_t pid, uint64_t number, int code) {
     if (number > 64) return -22;
     if (!current) return -3;
     int result = -3;
+    /* kabi3: Linux kill_pid_info: the ID names a task - a thread's ID signals its process (kill/rt_sigqueueinfo with a
+     * TID), and complete_signal offers the signal to the named task (a process's leader) first if it does not block it. */
+    uint32_t named_id = pid > 0 && pid <= 0x7FFFFFFF ? task_internal_pid((uint32_t)pid) : 0;
+    struct task* named = named_id ? find(named_id) : NULL;
+    if (named && (named->state == ZOMBIE || !named->process)) named = NULL;
+    if (named && named->process->pid != named->pid) { uint32_t group = task_visible_pid(named->process->pid); if (group) pid = group; }
     for (struct process* p = processes; p; p = p->next) {
         uint32_t visible = task_visible_pid(p->pid);
         bool matches = visible && (pid > 0 ? (uint64_t)pid == visible : pid == 0 ? p->group == current->process->group :
@@ -1061,18 +1328,19 @@ int task_signal(int64_t pid, uint64_t number, int code) {
         if (!matches) continue;
         if (!p->threads) { result = 0; continue; }
         struct task* recipient = NULL;
-        for (struct task* t = tasks; t; t = t->next) if (t->process == p && t->state != ZOMBIE) {
+        struct task* leader = find(p->pid);
+        struct task* first = named && named->process == p ? named : leader;   /* kabi3: the named task, else the leader, first */
+        if (first && first->process == p && first->state != ZOMBIE && !signals_masked(first->signals, number)) recipient = first;
+        if (!recipient) for (struct task* t = tasks; t; t = t->next) if (t->process == p && t->state != ZOMBIE) {
             recipient = t; if (!signals_masked(t->signals, number)) break;
         }
         if (!recipient) panic("process without a live thread");
-        struct task* leader = find(p->pid);
         if (!credentials_signal_allowed(leader && leader->state != ZOMBIE ? leader->credentials : recipient->credentials) &&
             !(number == 18 && p->session == current->process->session)) { /* SIGCONT may reach any process of the session */
             if (result) result = -1; continue;
         }
         struct pid_namespace* space = p->identity->space;
-        if (space != pid_namespace_root() && space->init == p->pid && number && !signals_has_handler(recipient->signals, number) &&
-            !((number == 9 || number == 19) && space != task_pid_namespace())) { result = 0; continue; }
+        if (init_ignores(p, recipient->signals, number)) { result = 0; continue; }   /* SIGNAL_UNKILLABLE */
         job_signal(p, (unsigned)number);
         int error = custom_info && number ? custom_enqueue(recipient->signals, true) :
                     signals_enqueue(recipient->signals, number, code, pid_number(current->process->identity, space), task_kernel_uid(), 0, true);
@@ -1086,11 +1354,14 @@ int task_signal(int64_t pid, uint64_t number, int code) {
 int task_thread_signal(int32_t group, int32_t tid, uint64_t number) {
     if (tid <= 0 || number > 64) return -22;
     struct task* target = find(task_internal_pid((uint32_t)tid));
-    if (!target || target->state == ZOMBIE || (group && task_visible_pid(target->process->pid) != (uint32_t)group)) return -3;
+    if (!target || target->state == ZOMBIE) {   /* kabi3 r3: an unreaped zombie leader takes the signal and drops it (Linux) */
+        uint32_t internal = task_internal_pid((uint32_t)tid);
+        return internal && task_zombie_process(internal) && (!group || task_visible_pid(internal) == (uint32_t)group) ? 0 : -3;
+    }
+    if (group && task_visible_pid(target->process->pid) != (uint32_t)group) return -3;
     if (!credentials_signal_allowed(target->credentials)) return -1;
     struct pid_namespace* space = target->identity->space;
-    if (space != pid_namespace_root() && space->init == target->process->pid && number && !signals_has_handler(target->signals, number) &&
-        !((number == 9 || number == 19) && space != task_pid_namespace())) return 0;
+    if (init_ignores(target->process, target->signals, number)) return 0;   /* SIGNAL_UNKILLABLE */
     job_signal(target->process, (unsigned)number);
     int result = custom_info && number ? custom_enqueue(target->signals, false) :
                  signals_enqueue(target->signals, number, -6, pid_number(current->process->identity, space), task_kernel_uid(), 0, false);
@@ -1100,8 +1371,15 @@ int task_thread_signal(int32_t group, int32_t tid, uint64_t number) {
     sched_unlock();
     return result;
 }
+/* futex_waitv waiters (kabi3): one node per watched word, all for one task; sched_lock. */
+struct futex_vwait { struct futex_vwait* next; struct futex_key key; struct task* task; uint32_t index; uint32_t value; uint64_t address; int32_t* woken; };
+static struct futex_vwait* futex_vwaits;
 static int futex_wake_key(const struct futex_key* key, int count, uint32_t mask) { /* sched_lock held */
     int woke = 0;
+    for (struct futex_vwait* v = futex_vwaits; v && woke < count; v = v->next)   /* (FUTEX_BITSET_MATCH_ANY) */
+        if (*v->woken < 0 && v->key.kind == key->kind && v->key.domain == key->domain && v->key.word == key->word) {
+            *v->woken = (int32_t)v->index; if (v->task->state == WAITING) task_ready(v->task); woke++;
+        }
     for (struct task *t = futex_buckets[futex_hash(key)], *next; t && woke < count; t = next) {
         next = t->fx_next;
         if (t->state == WAITING && t->futex_waiting && (t->futex_mask & mask) && t->futex.kind == key->kind &&
@@ -1153,7 +1431,9 @@ static int64_t task_futex_fast(struct registers* r) {
     kernel_lock_acquire(); /* woken by a signal or exit: decide exactly as the locked path does */
     bool interrupted = task_exiting() || signals_interrupt_pending();
     kernel_lock_release();
-    return interrupted ? -4 : 0;
+    /* kabi3: a wake-up that was neither FUTEX_WAKE nor an interrupting signal (wake_process also wakes for blocked and
+     * ignored signals) waits again, as Linux futex_wait retries: the locked path re-checks the word (LTP checkpoints) */
+    return interrupted ? -4 : FUTEX_SLOW;
 }
 int64_t task_futex(struct registers* r) {
     unsigned operation = (unsigned)r->rsi & 127;
@@ -1179,6 +1459,7 @@ int64_t task_futex(struct registers* r) {
         }
         deadline = value > ~0ULL - now ? ~0ULL : now + value;
     }
+  for (;;) {   /* kabi3: spurious wake-ups wait again (Linux futex_wait retry), the deadline kept */
     if (task_exiting() || signals_interrupt_pending()) return -4;
     /* The word check and the queueing are one step under sched_lock: lockless wakers cannot slip in.
      * (memory_futex_key made the page present, and the big lock keeps it mapped.) */
@@ -1196,7 +1477,57 @@ int64_t task_futex(struct registers* r) {
     futex_unlink(current); timed_unlink(current);
     current->futex_waiting = false; current->deadline = 0;
     sched_unlock();
-    if (result == 1) result = task_exiting() || signals_interrupt_pending() ? -4 : 0;
+    if (result == 1 && (task_exiting() || signals_interrupt_pending())) result = -4;
+    if (result != 1) return result;
+    now = native_clock_ns();
+  }
+}
+/* futex_waitv(waiters, nr, flags, timeout, clockid) (449): sleep until one of up to 128 32-bit futexes is woken;
+ * returns its index. Values are checked and the waiter queued under one sched_lock, as FUTEX_WAIT does. */
+int64_t task_futex_waitv(struct registers* r) {
+    uint64_t address = r->rdi; uint32_t count = (uint32_t)r->rsi, flags = (uint32_t)r->rdx; int32_t clockid = (int32_t)r->r8;
+    if (flags || !count || count > 128 || !address) return -22;
+    if (!current) return -38;
+    uint64_t deadline = 0;
+    if (r->r10) {   /* absolute, on CLOCK_MONOTONIC or CLOCK_REALTIME */
+        if (clockid != 0 && clockid != 1) return -22;
+        int64_t ts[2]; if (!accessible(r->r10, 16, false) || copy_from_user(ts, (const void*)r->r10, 16)) return -14;
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) return -22;
+        uint64_t value = (uint64_t)ts[0] > ~0ULL / 1000000000 - 1 ? ~0ULL : (uint64_t)ts[0] * 1000000000 + (uint64_t)ts[1];
+        uint64_t now = native_clock_ns(), clock = clockid == 0 ? native_realtime_ns() : now;
+        uint64_t left = value > clock ? value - clock : 0; deadline = left > ~0ULL - now ? ~0ULL : now + left;
+    }
+    struct futex_vwait* nodes = kalloc((uint64_t)count * sizeof(*nodes)); if (!nodes) return -12;
+    int64_t result = 0;
+    for (uint32_t i = 0; i < count && !result; i++) {
+        struct { uint64_t val, uaddr; uint32_t flags, reserved; } w;
+        if (!accessible(address + i * 24ULL, 24, false) || copy_from_user(&w, (const void*)(address + i * 24ULL), 24)) { result = -14; break; }
+        if ((w.flags & ~(3u | 128u)) || (w.flags & 3) != 2 || w.reserved || (w.val >> 32) || (w.uaddr & 3)) { result = -22; break; }   /* FUTEX2_SIZE_U32 [| FUTEX2_PRIVATE] */
+        int error = memory_futex_key(w.uaddr, (w.flags & 128) != 0, &nodes[i].key); if (error) { result = error; break; }
+        nodes[i].task = current; nodes[i].index = i; nodes[i].value = (uint32_t)w.val; nodes[i].address = w.uaddr;
+    }
+    while (!result) {
+        if (task_exiting() || signals_interrupt_pending()) { result = -4; break; }
+        int32_t woken = -1;
+        sched_lock();
+        for (uint32_t i = 0; i < count; i++) if (uget32(nodes[i].address) != nodes[i].value) { result = -11; break; }
+        if (result) { sched_unlock(); break; }
+        if (deadline && native_clock_ns() >= deadline) { sched_unlock(); result = -110; break; }
+        for (uint32_t i = 0; i < count; i++) { nodes[i].woken = &woken; nodes[i].next = futex_vwaits; futex_vwaits = &nodes[i]; }
+        current->deadline = deadline; current->timed_out = false; timed_link(current);
+        current->channel = &current->futex; current->state = WAITING; rq_remove(current); wait_link(current);
+        sched_unlock();
+        task_yield();
+        sched_lock();
+        wait_unlink(current); current->channel = NULL;
+        for (struct futex_vwait** link = &futex_vwaits; *link;) { if ((*link)->task == current && (*link)->woken == &woken) *link = (*link)->next; else link = &(*link)->next; }
+        bool timed_out = current->timed_out; timed_unlink(current); current->deadline = 0;
+        sched_unlock();
+        if (woken >= 0) { result = woken; break; }
+        if (timed_out) { result = -110; break; }
+        if (task_exiting() || signals_interrupt_pending()) { result = -4; break; }
+    }   /* (a wake-up for something else: check the words again) */
+    kfree(nodes, (uint64_t)count * sizeof(*nodes));
     return result;
 }
 int64_t task_session(uint64_t call, int64_t pid, int64_t group) {
@@ -1232,6 +1563,22 @@ int64_t task_session(uint64_t call, int64_t pid, int64_t group) {
     target->group = group; return 0;
 }
 /* /proc/<pid>[/task/<tid>] process information (procext.c); `thread` selects per-thread values. */
+/* kabi3: an exited, not yet reaped process (its threads are gone, the parent has not waited): /proc/PID keeps
+ * stat/status/statm/cmdline/comm with state Z (Linux; LTP TST_PROCESS_STATE_WAIT(pid, 'Z'): getrusage03, semctl01). */
+bool task_zombie_process(uint32_t pid) {
+    struct process* p = find_process(pid); if (!p || p->threads || !p->parent) return false;
+    struct task* t = find(pid); return !t || t->state == ZOMBIE;
+}
+bool task_zombie_info(uint32_t pid, struct task_info* info) {   /* (procext.c only: everything else sees ESRCH for a zombie) */
+    if (!task_zombie_process(pid)) return false;
+    struct process* p = find_process(pid);
+    memset(info, 0, sizeof(*info));
+    info->pid = info->tid = p->pid; info->ppid = p->parent; info->group = p->group; info->session = p->session;
+    info->state = 'Z'; memcpy(info->name, p->exit_comm, 16); info->oom_score_adj = p->oom_score_adj;
+    for (unsigned k = 0; k < 4; k++) { info->uid[k] = credentials_visible_id(p->uid, false); info->gid[k] = credentials_visible_id(p->exit_gid, true); }
+    info->cpu_ns = p->cpu_ns; info->faults = p->faults; info->child_faults = p->child_faults; info->child_cpu_ns = p->child_cpu_ns;
+    info->voluntary = p->voluntary; info->involuntary = p->involuntary; return true;
+}
 bool task_info(uint32_t tid, bool thread, struct task_info* info) {
     struct task* t = find(tid);
     if (!t || t->state == ZOMBIE) return false;
@@ -1300,22 +1647,137 @@ void task_sleep_uninterruptible(void* channel, uint64_t deadline) {
     task_yield();
     sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->deadline = 0; current->uninterruptible = false; sched_unlock();
 }
-void task_kernel_sleep(void* channel, uint64_t deadline) {
+/* pending (or NULL) is checked under sched_lock, which task_wake_channel takes after the waker set it: a wake-up between
+ * the thread's own check and this sleep is never lost (perf3: kswapd and flush-0 sleep without a timeout). */
+void task_kernel_sleep_unless(void* channel, uint64_t deadline, volatile int* pending) {
     if (!current || current->process != &kernel_threads || kernel_lock_held()) panic("kernel thread sleep");
     sched_lock();
+    if (pending && __atomic_load_n(pending, __ATOMIC_SEQ_CST)) { sched_unlock(); return; }
     current->deadline = deadline; current->timed_out = false; timed_link(current);
     current->channel = channel; current->state = WAITING; rq_remove(current); wait_link(current);
     sched_unlock();
     task_yield();
     sched_lock(); wait_unlink(current); timed_unlink(current); current->channel = NULL; current->deadline = 0; sched_unlock();
 }
+void task_kernel_sleep(void* channel, uint64_t deadline) { task_kernel_sleep_unless(channel, deadline, NULL); }
 bool task_kernel_thread(void (*entry)(void), const char* name) {
     struct task* t = allocate(); if (!t) return false;
     ((uint64_t*)t->kernel_rsp)[6] = (uint64_t)kernel_thread_start;
-    t->process = &kernel_threads; t->initial.rip = (uint64_t)entry; strncpy(t->comm, name, 15);
+    t->process = &kernel_threads; t->initial.rip = (uint64_t)entry; strncpy(t->comm, name, 15); t->prof_bucket = 515;   /* perfprof: kernel thread */
     reset_user_fpu(); fpu_save(t->fpu);
     sched_lock(); t->state = RUNNABLE; t->runnable_since = native_clock_ns(); rq_add(t); smp_wake_idle(); sched_unlock();
     return true;
+}
+/* ---- kabi3: io_uring workers, exec's de_thread, rseq state ---- */
+/* An io-wq / SQPOLL worker (iouring.c): a thread of the caller's process (its memory, files, filesystem, handlers;
+ * a copy of its credentials) that runs entry(argument) in the kernel and never enters ring 3; it ends when entry
+ * returns. All signals are blocked; exec and unshare's single-thread rules do not count it (Linux PF_IO_WORKER). */
+static void io_worker_start(void) {
+    kernel_lock_acquire();
+    ((void (*)(void*))current->initial.rip)((void*)current->initial.rdi);
+    user_termination_signal = 0; user_result = 0; terminate();
+}
+int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
+    if (!current || task_exiting()) return -4;
+    struct task* child = allocate(); if (!child) return -12;
+    ((uint64_t*)child->kernel_rsp)[6] = (uint64_t)io_worker_start;
+    int error = -12;
+    child->credentials = credentials_clone(current->credentials, false, &error); if (!child->credentials) goto failed;
+    child->children_namespace = current->children_namespace; pid_namespace_retain(child->children_namespace);
+    child->identity = pid_allocate(child->children_namespace); if (!child->identity) { error = -11; goto failed; }
+    child->pid = child->identity->numbers[0]; child->process = current->process;
+    child->space = current->space; space_retain(child->space);
+    error = -12;
+    child->descriptors = fd_table_clone(current->descriptors, true); if (!child->descriptors) goto failed;
+    child->filesystem = filesystem_clone(current->filesystem, true); if (!child->filesystem) goto failed;
+    child->signals = signals_create(current->signals, true); if (!child->signals) goto failed;
+    if (!signals_share_pending(child->signals, current->signals)) goto failed;
+    signals_block_all(child->signals);
+    child->initial = (struct registers){.rip = (uint64_t)entry, .rdi = (uint64_t)argument, .cs = USER_CS, .ss = USER_DS, .flags = 0x202};
+    child->fs = read_msr(0xC0000100); child->gs = read_msr(0xC0000101);
+    segments_clone(&child->seg, &current->seg, false); fpu_save(child->fpu);
+    strcpy(child->executable, current->executable); child->executable_inode = current->executable_inode;
+    strncpy(child->comm, name, 15);
+    child->nice = current->nice; child->runnable_since = native_clock_ns(); child->vruntime = current->vruntime > min_vruntime ? current->vruntime : min_vruntime;
+    child->io_worker = true; child->process->threads++; child->process->io_workers++;
+    pid_publish(child->identity);
+    child->next = tasks; tasks = child;
+    sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
+    return (int)child->pid;
+failed:
+    release_resources(child); page_free((uint64_t)child); return error;
+}
+void task_io_worker_zap(uint32_t tid) {
+    struct task* t = find(tid); if (!t || t->state == ZOMBIE || !t->io_worker) return;
+    t->zapped = true;
+    sched_lock(); if (t->state == WAITING && !t->uninterruptible) task_ready(t); sched_unlock();
+}
+/* exec of a multithreaded process (Linux de_thread): every other thread is told to exit, the caller waits for them. */
+static int task_kill_other_threads(void) {
+    struct process* p = current->process;
+    for (struct task* t = tasks; t; t = t->next) if (t->process == p && t != current && t->state != ZOMBIE) t->zapped = true;
+    wake_process(p);
+    while (p->threads > 1) {
+        if (current->zapped || p->exiting) return -4;
+        sched_lock(); current->channel = &p->threads; current->state = WAITING; rq_remove(current); wait_link(current); sched_unlock();
+        task_yield();
+        sched_lock(); wait_unlink(current); current->channel = NULL; sched_unlock();
+    }
+    return 0;
+}
+struct credentials* task_credentials_exchange(struct credentials* credentials) {   /* io_uring personality (iouring.c) */
+    struct credentials* old = current->credentials; current->credentials = credentials; credentials_activate(credentials); return old;
+}
+struct task_rseq* task_rseq_state(void) { return current ? &current->rseq : NULL; }
+void task_rseq_mark_process(void) {   /* membarrier RSEQ: every thread of the caller's process restarts its critical section */
+    for (struct task* t = tasks; t; t = t->next) if (t->process == current->process && t->rseq.area) t->rseq.event = true;
+}
+/* watchdog.c (stab3): tasks in uninterruptible sleep for the hung-task detector, and a task's pid/name. Big lock held. */
+unsigned task_hung_view(struct hung_view* out, unsigned capacity) {
+    unsigned n = 0;
+    sched_lock();
+    for (struct task* t = tasks; t && n < capacity; t = t->next) {
+        if (t->state != WAITING || !t->uninterruptible || !t->allocation) continue;
+        out[n] = (struct hung_view){t, t->voluntary + t->involuntary, t->kernel_rsp, t->allocation + STACK_BYTES, t->pid, {0}};
+        memcpy(out[n].comm, t->comm, 15); n++;
+    }
+    sched_unlock();
+    return n;
+}
+void task_describe(const struct task* t, uint32_t* pid, char* comm) { *pid = t ? t->pid : 0; memcpy(comm, t ? t->comm : "-", t ? 15 : 2); comm[15] = 0; }
+/* SysRq-t for hangs (watchdog.c): every task and process record. Big lock held; the text is built under sched_lock
+ * and printed after it (the console locks are leaves too). True when the root namespace's init is gone but tasks or
+ * process records remain (the boot CPU waits for them forever). */
+bool task_dump_all(char* out, unsigned capacity) {
+    unsigned n = 0; bool init = false;
+    if (!out) {   /* only the question: is init gone while tasks remain (cheap, no text) */
+        for (struct process* p = processes; p; p = p->next) if (p->pid == 1) return false;
+        return tasks || processes;
+    }
+    #define DUMP(s) do { const char* s_ = (s); while (*s_ && n + 1 < capacity) out[n++] = *s_++; } while (0)
+    #define DUMPN(v) do { char b_[24]; number64((uint64_t)(v), b_); DUMP(b_); } while (0)
+    sched_lock();
+    for (struct task* t = tasks; t; t = t->next) {
+        char state = t->state == ZOMBIE ? 'Z' : t->state == RUNNABLE ? 'R' : t->traced_stop ? 't' : t->process->stopped ? 'T' : t->uninterruptible ? 'D' : 'S';
+        DUMP("[64] TASK pid="); DUMPN(t->pid); DUMP(" tgid="); DUMPN(t->process->pid); DUMP(" ppid="); DUMPN(t->process->parent);
+        DUMP(" comm="); char comm[16]; memcpy(comm, t->comm, 15); comm[15] = 0; DUMP(comm[0] ? comm : "-");
+        char st[2] = {state, 0}; DUMP(" state="); DUMP(st); DUMP(t->on_cpu ? " on_cpu" : ""); DUMP(t->process->exiting ? " exiting" : "");
+        if (t->tracer) { DUMP(" tracer="); DUMPN(t->tracer->pid); }
+        if (t->traced_exit) DUMP(" traced_exit");
+        if (t->state == WAITING && t->channel) { char sym[64]; ksym_format((uint64_t)t->channel, sym, sizeof(sym)); DUMP(" wchan="); DUMP(sym); }
+        DUMP("\n");
+    }
+    for (struct process* p = processes; p; p = p->next) {
+        if (p->pid == 1) init = true;
+        DUMP("[64] PROCESS pid="); DUMPN(p->pid); DUMP(" ppid="); DUMPN(p->parent); DUMP(" threads="); DUMPN(p->threads);
+        DUMP(p->exiting ? " exiting" : ""); DUMP(p->stopped ? " stopped" : ""); DUMP(" status="); DUMPN((uint32_t)p->status); DUMP("\n");
+    }
+    bool orphaned = !init && (tasks || processes);
+    sched_unlock();
+    out[n] = 0;
+    #undef DUMP
+    #undef DUMPN
+    return orphaned;
 }
 /* ---- Job control: stopped thread groups, orphaned process groups, controlling terminals (pty.c) ---- */
 static bool group_orphaned(uint32_t group) {
@@ -1384,10 +1846,7 @@ bool task_group_exists(uint32_t group, uint32_t session) {
 bool task_group_orphaned(uint32_t group) { return group_orphaned(group); }
 /* Kernel-generated (SI_KERNEL) signals from the terminal driver. */
 static int signal_kernel(struct process* p, unsigned number) {
-    struct task* recipient = NULL;
-    for (struct task* t = tasks; t; t = t->next) if (t->process == p && t->state != ZOMBIE) {
-        recipient = t; if (!signals_masked(t->signals, number)) break;
-    }
+    struct task* recipient = signal_recipient(p, number);   /* cont3 signal target */
     if (!recipient) return -3;
     job_signal(p, number);
     int error = signals_enqueue(recipient->signals, number, 0x80, 0, 0, 0, true);
@@ -1398,6 +1857,26 @@ int task_signal_group(uint32_t group, unsigned number) {
     int result = -3;
     for (struct process* p = processes; p; p = p->next) if (p->threads && p->group == group) {
         int error = signal_kernel(p, number); if (!error || result == -3) result = error;
+    }
+    return result;
+}
+/* kabi3: O_ASYNC with F_SETSIG (kernel.c fd_async_event): the owner process (or process group) gets a queued siginfo
+ * with si_code (POLL_IN 1 / POLL_OUT 2), si_band and si_fd, as Linux send_sigio_to_task. */
+int task_signal_poll(uint32_t pid, bool group, unsigned number, int code, int64_t band, int fd) {
+    int32_t info[32] = {0}; info[0] = (int32_t)number; info[2] = code; memcpy(&info[4], &band, 8); info[6] = fd;
+    int result = -3;
+    for (struct process* p = processes; p; p = p->next) {
+        if (!p->threads || (group ? p->group != pid : p->pid != pid)) continue;
+        struct task* recipient = NULL;
+        for (struct task* t = tasks; t; t = t->next) if (t->process == p && t->state != ZOMBIE) {
+            recipient = t; if (!signals_masked(t->signals, number)) break;
+        }
+        if (!recipient) continue;
+        job_signal(p, number);
+        int error = signals_enqueue_info(recipient->signals, info, true, NULL);
+        if (error == 1) error = 0;
+        if (!error) wake_process(p);
+        if (!error || result == -3) result = error;
     }
     return result;
 }
@@ -1445,8 +1924,10 @@ static uint64_t task_weight(const struct task* t) {
 #define SLICE_MAX_NS 6000000ULL
 static bool should_preempt(void) {
     if (!current || pm_freezing()) return true;   /* system sleep: every task leaves its CPU (pm.c) */
+    if (current->cpu_mask && !(current->cpu_mask >> cpu_self()->index & 1)) return true;   /* integ3: outside its affinity mask */
     uint64_t now = native_clock_ns(), ran = now - current->run_started;
     bool other = false;
+    if (cgroup_sched_on && current->cgroup && cgroup_sched_throttled(current->cgroup, ran)) return true;   /* cpu.max used up */
     uint64_t mine = current->vruntime + ran * 1024 / task_weight(current);
     for (struct task* t = runqueue; t; t = t->rq_next) {
         if (t == current || t->state != RUNNABLE || t->on_cpu) continue;
@@ -1484,20 +1965,77 @@ static struct task* find_task(int64_t visible) {
     for (struct task* t = tasks; t; t = t->next) if (t->pid == internal && t->state != ZOMBIE) return t;
     return NULL;
 }
+/* kabi3 (keyring.c): does a live user process still belong to the session / run as the (effective) UID? */
+bool task_session_alive(uint32_t session) {
+    for (struct process* p = processes; p; p = p->next) if (p != &kernel_threads && p->threads && p->session == session) return true;
+    return false;
+}
+bool task_uid_alive(uint32_t uid) {
+    for (struct task* t = tasks; t; t = t->next)
+        if (t->state != ZOMBIE && t->process != &kernel_threads && t->process->threads && t->credentials && credentials_kernel_id(t->credentials, false, 1) == uid) return true;
+    return false;
+}
 int64_t task_sched_call(struct registers* r) {
     uint64_t call = r->rax;
     if (call == 146 || call == 147) {
         int policy = (int)r->rdi;
         if (policy == 1 || policy == 2) return call == 146 ? 99 : 1;
-        return policy == 0 || policy == 3 || policy == 5 ? 0 : -22;
+        return policy == 0 || policy == 3 || policy == 5 || policy == 6 ? 0 : -22;   /* kabi3: SCHED_DEADLINE has priority 0 */
     }
     int64_t who = (int32_t)(call == 140 || call == 141 ? r->rsi : r->rdi);
-    if (who < 0) return -22;
+    if ((call == 142 || call == 143) && !r->rsi) return -22;   /* kabi3: sched_[gs]etparam(pid, NULL): EINVAL (LTP sched_getparam03) */
+    if (call == 144 && !r->rdx) return -22;
+    if (who < 0) return call == 140 || call == 141 ? -3 : -22;   /* kabi3: get/setpriority: no such process (ESRCH) */
+    if ((call == 140 || call == 141) && (uint32_t)r->rdi > 2) return -22;   /* kabi3: which = PRIO_PROCESS/PGRP/USER (LTP getpriority02) */
     struct task* target = (call == 140 || call == 141) && r->rdi ? current : find_task(who);
+    if (!target && who > 0) {   /* kabi3 r3: an unreaped zombie's pid stays valid (Linux find_process_by_pid finds its
+        task_struct until the wait; LTP sched_setscheduler04 asks right after fork, when the child may be gone): the getters
+        answer from what the exit kept, and the setters Linux lets through (no PF_EXITING check there) succeed with no effect */
+        uint32_t internal = task_internal_pid((uint32_t)who);
+        struct process* z = task_zombie_process(internal) ? find_process(internal) : NULL;
+        if (z) switch (call) {
+        case 140: return 20 - z->exit_nice;                                                     /* getpriority */
+        case 141: return 0;                                                                     /* setpriority */
+        case 143: if (!accessible(r->rsi, 4, true)) return -14; return uput32(r->rsi, z->exit_rt_priority);   /* sched_getparam */
+        case 145: return z->exit_policy | (z->exit_reset_on_fork ? 0x40000000 : 0);            /* sched_getscheduler */
+        case 142: case 144: {                                                                   /* sched_setparam/setscheduler */
+            int policy = call == 144 ? (int)(r->rsi & ~0x40000000ULL) : z->exit_policy;
+            uint64_t parameter = call == 144 ? r->rdx : r->rsi;
+            if (!accessible(parameter, 4, false)) return -14;
+            int32_t priority = (int32_t)uget32(parameter);
+            if (policy == 1 || policy == 2) return priority < 1 || priority > 99 ? -22 : 0;
+            return (policy == 0 || policy == 3 || policy == 5) && !priority ? 0 : -22;
+        }
+        case 203: {                                                                             /* sched_setaffinity */
+            uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1, mask = 0, length = r->rsi > 8 ? 8 : r->rsi;
+            if (length && (!accessible(r->rdx, length, false) || copy_from_user(&mask, (const void*)r->rdx, length))) return -14;
+            return mask & online ? 0 : -22;
+        }
+        case 204: {                                                                             /* sched_getaffinity */
+            if (r->rsi < 8 || (r->rsi & 7)) return -22;
+            if (!accessible(r->rdx, 8, true)) return -14;
+            uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1, mask = z->exit_cpu_mask ? z->exit_cpu_mask & online : online;
+            uput64(r->rdx, mask); return 8;
+        }
+        }
+    }
     if (!target) return -3;
+    /* Linux set_one_prio / check_same_owner (sec3 audit: were unchecked): changing another thread needs the caller's euid
+     * to be its real or effective uid, or CAP_SYS_NICE over it; raising priority (lower nice, or a real-time policy)
+     * needs RLIMIT_NICE / RLIMIT_RTPRIO room or CAP_SYS_NICE. */
+    bool owner = target == current || (target->credentials && current->credentials &&
+                 (credentials_kernel_id(current->credentials, false, 1) == credentials_kernel_id(target->credentials, false, 0) ||
+                  credentials_kernel_id(current->credentials, false, 1) == credentials_kernel_id(target->credentials, false, 1)));
+    bool nice_cap = current->credentials && credentials_capable(current->credentials, target->credentials ? credentials_namespace(target->credentials) : NULL, 23);
+    if ((call == 141 || call == 142 || call == 144 || call == 203) && !owner && !nice_cap) return -1;
     switch (call) {
     case 140: return 20 - target->nice;
-    case 141: { int64_t value = (int32_t)r->rdx; target->nice = value < -20 ? -20 : value > 19 ? 19 : (int8_t)value; return 0; }
+    case 141: {
+        int64_t value = (int32_t)r->rdx; value = value < -20 ? -20 : value > 19 ? 19 : value;
+        uint64_t rlim = task_rlimit_soft(13);   /* RLIMIT_NICE: lowest nice = 20 - limit */
+        if (value < target->nice && !nice_cap && !(rlim >= 40 || 20 - (int64_t)rlim <= value)) return -13;
+        target->nice = (int8_t)value; return 0;
+    }
     case 142: case 144: {
         int policy = call == 144 ? (int)(r->rsi & ~0x40000000ULL) : target->policy;
         uint64_t parameter = call == 144 ? r->rdx : r->rsi;
@@ -1506,15 +2044,44 @@ int64_t task_sched_call(struct registers* r) {
         if (policy == 1 || policy == 2) { if (priority < 1 || priority > 99) return -22; }
         else if (policy == 0 || policy == 3 || policy == 5) { if (priority) return -22; }
         else return -22;
+        /* kabi3: Linux __sched_setscheduler without CAP_SYS_NICE - only the caller's own tasks, real-time policies only
+         * within RLIMIT_RTPRIO, no leaving SCHED_IDLE, no dropping SCHED_RESET_ON_FORK (LTP sched_setparam05,
+         * sched_setscheduler02) */
+        if (!nice_cap   /* sec3: CAP_SYS_NICE over the target's user namespace */) {
+            uint32_t euid = credentials_kernel_id(credentials_current(), false, 1);
+            if (target->process != current->process && euid != credentials_kernel_id(target->credentials, false, 0) &&
+                euid != credentials_kernel_id(target->credentials, false, 1)) return -1;
+            uint64_t rtprio = target->process->other_limits[14].soft, nice_limit = target->process->other_limits[13].soft;
+            if ((policy == 1 || policy == 2) && policy != target->policy && !rtprio) return -1;
+            if ((policy == 1 || policy == 2) && (uint64_t)priority > target->rt_priority && (uint64_t)priority > rtprio) return -1;
+            if (target->policy == 5 && policy != 5 && (uint64_t)(20 - target->nice) > nice_limit) return -1;
+            if (call == 144 && target->reset_on_fork && !(r->rsi & 0x40000000ULL)) return -1;
+        }
+        if (call == 144) target->reset_on_fork = (r->rsi & 0x40000000ULL) != 0;
         target->policy = (uint8_t)policy; target->rt_priority = (uint8_t)priority; return 0;
     }
     case 143: if (!accessible(r->rsi, 4, true)) return -14; return uput32(r->rsi, target->rt_priority);
-    case 145: return target->policy;
-    case 203: return 0;
-    case 204:
+    case 145: return target->policy | (target->reset_on_fork ? 0x40000000 : 0);   /* kabi3: SCHED_RESET_ON_FORK reads back */
+    case 203: {   /* sched_setaffinity: CPUs by index; a mask with no online CPU is EINVAL (kabi3: was ignored) */
+        uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1, mask = 0;
+        uint64_t length = r->rsi > 8 ? 8 : r->rsi;
+        if (length && (!accessible(r->rdx, length, false) || copy_from_user(&mask, (const void*)r->rdx, length))) return -14;
+        mask &= online; if (!mask) return -22;
+        if (target != current && !credentials_capable(credentials_current(), NULL, 23) &&   /* CAP_SYS_NICE or the same user */
+            credentials_kernel_id(credentials_current(), false, 1) != credentials_kernel_id(target->credentials, false, 0) &&
+            credentials_kernel_id(credentials_current(), false, 1) != credentials_kernel_id(target->credentials, false, 1)) return -1;
+        target->cpu_mask = mask == online ? 0 : (uint32_t)mask;
+        if (target != current && target->on_cpu && target->cpu_mask && !(target->cpu_mask >> target->cpu & 1))
+            smp_send_ipi(target->cpu, VEC_WAKE);   /* integ3: running on an excluded CPU: reschedule it there now */
+        if (target == current && current->cpu_mask && !(current->cpu_mask >> cpu_self()->index & 1)) task_yield();   /* move now */
+        return 0;
+    }
+    case 204: {   /* sched_getaffinity: the online CPUs it may use (kabi3: was CPU 0 only) */
         if (r->rsi < 8 || (r->rsi & 7)) return -22;
         if (!accessible(r->rdx, 8, true)) return -14;
-        uput64(r->rdx, 1); return 8;
+        uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1;
+        uput64(r->rdx, target->cpu_mask ? (target->cpu_mask & online) : online); return 8;
+    }
     }
     return -38;
 }
@@ -1649,10 +2216,16 @@ void task_get_name(char* name) {
  * that the lock-holding CPU runs, or no task in a scheduler loop. Called whenever a CPU takes the lock
  * and whenever a scheduler switches. */
 static struct task* activated = (void*)1;
+/* ---- cont3 exec space BEGIN: execve builds the new image in its own address space and reads the file meanwhile; a read
+ * that sleeps (a FUSE request waits for its daemon) gives up the kernel lock, and taking it back reloads the task's
+ * context - so the space under construction is part of that context until exec commits or fails (Linux keeps it in
+ * bprm->mm, apart from the running mm) ---- */
+void task_exec_space(struct address_space* space) { if (current) current->exec_space = space; }
+/* ---- cont3 exec space END ---- */
 void task_context_reload(void) {
     struct task* t = current;
     if (t) {
-        space_activate(t->space); fd_table_activate(t->descriptors); signals_activate(t->signals);
+        space_activate(t->exec_space ? t->exec_space : t->space); fd_table_activate(t->descriptors); signals_activate(t->signals);
         credentials_activate(t->credentials); filesystem_activate(t->filesystem);
         if (activated != t) native_set_executable(t->executable);
     } else {
@@ -1661,15 +2234,61 @@ void task_context_reload(void) {
     }
     activated = t;
 }
+/* cgroup group scheduling (sched_lock held): descend from the root cgroup, at each level taking the entity with the
+ * least virtual time among the runnable tasks of that level's scheduling domain and its child groups (cpu.weight,
+ * throttled groups and CPUs outside a cpuset excluded); a group whose tasks all run elsewhere is passed over. */
+static struct task* group_pick(uint32_t cursor) {
+    struct cgroup* level = cgroup_root(); struct cgroup* exhausted[8]; unsigned excluded = 0;
+    unsigned me = cpu_self()->index;   /* integ3: affinity in the group pick */
+    for (unsigned steps = 0; steps < 64; steps++) {
+        struct task* best_task = NULL; struct cgroup* best_group = NULL; uint64_t best = ~0ULL;
+        for (struct task* t = runqueue; t; t = t->rq_next) {
+            if (t->state != RUNNABLE || t->on_cpu) continue;
+            if (t->cpu_mask && !(t->cpu_mask >> me & 1)) continue;   /* pinned to other CPUs (sched_setaffinity, kabi3) */
+            struct cgroup* e = cgroup_sched_child(t->cgroup, level);
+            if (e == CGROUP_SKIP) continue;
+            if (!e) {
+                bool first = !best_task && !best_group;
+                bool earlier = t->vruntime < best || (t->vruntime == best && best_task && t->pid > cursor && t->pid < best_task->pid);
+                if (first || earlier) { best = t->vruntime; best_task = t; best_group = NULL; }
+                continue;
+            }
+            bool skip = false; for (unsigned i = 0; i < excluded; i++) if (exhausted[i] == e) skip = true;
+            if (skip) continue;
+            uint64_t v = cgroup_sched_vruntime(e);
+            if ((!best_task && !best_group) || v < best) { best = v; best_group = e; best_task = NULL; }
+        }
+        if (best_task) { cgroup_sched_picked(NULL, level, best_task->vruntime); return best_task; }
+        if (!best_group) {   /* nothing at this level: back to the root with the level excluded */
+            if (level == cgroup_root() || excluded == 8) return NULL;
+            exhausted[excluded++] = level; level = cgroup_root(); continue;
+        }
+        cgroup_sched_picked(best_group, level, 0);
+        level = best_group;
+    }
+    return NULL;
+}
 /* This CPU's scheduler. Runs without the big lock; picks under sched_lock. The BSP's loop also takes
  * the big lock for device polls, write-back and reaping, and returns once no task is left;
  * application processors never return. */
+bool sound_active(void);   /* sound.c */
 static int scheduler(bool bsp) {
     uint32_t cursor = 0; int result = -1;
     struct cpu* c = cpu_self();
+    uint64_t last_pass = 0; bool idle_pass = false;
     for (;;) {
         bool any_runnable = false, no_tasks = false;
-        if (bsp) {
+        WATCHDOG_TOUCH(c->index);   /* a scheduler pass (watchdog.c) */
+        /* The device/housekeeping pass takes the big lock: while tasks keep switching on this CPU it runs when one of
+         * its polls is due (tick_bsp_pass), a device flagged work, a zombie waits, or at least once a millisecond (the
+         * busy 1 kHz tick's cadence) - not at every context switch (thousands per second under Chrome) - and always
+         * before the boot CPU halts (the halt's timer comes from that pass's poll deadlines: tick_bsp_pass). */
+        uint64_t passing = bsp ? native_clock_ns() : 0;
+        bool device_pass = bsp && (idle_pass || !(passing - last_pass < 1000000ULL && passing < tick_bsp_due() && !zombies_pending &&
+                                   !native_nic_rx_pending() && !ip_loopback_pending() && !virtio_gpu_busy() && !sound_active() && tasks));
+        idle_pass = false;
+        if (device_pass) {
+            last_pass = passing;
             kernel_lock_acquire();
             if (!tasks && !processes) { kernel_lock_release(); break; }
             uint64_t pass = native_clock_ns();
@@ -1678,23 +2297,30 @@ static int scheduler(bool bsp) {
             native_io_poll();
             power_poll(); /* ACPI worker, power events, pending system sleep (power.c) */
             native_gc_poll();
+            if (memory_pressure()) reclaim_wake();   /* kernel allocations of interrupt and poll work (kswapd has no timer) */
             static uint64_t last_process_scan;
             bool reap = (zombies_pending || pass - last_process_scan >= 10000000ULL) && !block_io_defer();   /* releases may write */
             if (reap) { zombies_pending = false; last_process_scan = pass; }
             bool released = false;
+            bool reap_more = false;   /* a release budget per pass: the big lock is let go between passes (perf3) */
             if (reap) for (struct task* t = tasks; t;) {
                 struct task* next = t->next;
                 sched_lock(); bool idle_zombie = t->state == ZOMBIE && !t->on_cpu; sched_unlock();
                 if (idle_zombie && (!t->traced_exit || t->allocation)) {
+                    /* Tearing down a large address space (a Chrome renderer) takes milliseconds under the big lock; after
+                     * 2 ms the rest waits for the next pass (zombies_pending makes it come at once) */
+                    if (released && native_clock_ns() - pass > 2000000ULL) { zombies_pending = reap_more = true; break; }
                     space_activate(NULL); /* its space may still be the loaded one */
+                    uint64_t released_at = __builtin_expect(perfprof_on, 0) ? native_clock_ns() : 0;
                     if (!t->traced_exit) { release_resources(t); unlink_task(t); }
                     else release_exit_resources(t); /* only the zombie waits for its tracer to collect it */
+                    if (released_at) perfprof_wait("reap", 515, native_clock_ns() - released_at);   /* (logged over 4 ms) */
                     released = true;
                 }
                 t = next;
             }
             if (released) proc_release_dead_images();
-            if (reap) for (struct process* p = processes; p;) {
+            if (reap && !reap_more) for (struct process* p = processes; p;) {   /* (after every idle zombie task is gone) */
                 struct process* next = p->next;
                 if (!p->threads && !p->parent) {
                     if (p->pid == 1) result = (p->status & 127) ? 128 + (p->status & 127) : p->status >> 8;
@@ -1713,13 +2339,15 @@ static int scheduler(bool bsp) {
         }
         sched_lock();
         struct task *chosen = NULL;
-        for (struct task* t = runqueue; t; t = t->rq_next) if (t->state == RUNNABLE && !t->on_cpu) {
+        if (cgroup_sched_on) chosen = group_pick(cursor);   /* cpu/cpuset controllers: hierarchical pick (cgroup.c) */
+        else for (struct task* t = runqueue; t; t = t->rq_next) if (t->state == RUNNABLE && !t->on_cpu && (!t->cpu_mask || (t->cpu_mask >> c->index & 1))) {
             if (!chosen || t->vruntime < chosen->vruntime || (t->vruntime == chosen->vruntime && t->pid > cursor && t->pid < chosen->pid)) chosen = t;
         }
         if (pm_freezing()) chosen = NULL;   /* system sleep: tasks stay frozen (pm.c) */
         if (!chosen && bsp && no_tasks) { sched_unlock(); break; }
         if (!chosen && bsp && ip_loopback_pending()) { sched_unlock(); continue; } /* deliver queued loopback packets first */
         if (!chosen && !bsp && pm_freezing()) { sched_unlock(); pm_cpu_park(); continue; }
+        if (!chosen && bsp && !device_pass) { sched_unlock(); idle_pass = true; continue; }   /* (perf3) the pass first */
         if (!chosen) {
             /* Halt until there may be work: any interrupt for the BSP (its loop polls devices), a
              * wake-up for application processors. Wakers set wake_pending under sched_lock. */
@@ -1737,10 +2365,14 @@ static int scheduler(bool bsp) {
         segments_switch_in(&chosen->seg, chosen->space, chosen->fs, chosen->gs); /* TLS slots, LDT, selectors, bases */
         fpu_restore(chosen->fpu);
         chosen->run_started = native_clock_ns();
+        if (__builtin_expect(perfprof_on, 0) && chosen->process->pid == 1 && chosen->runnable_since)   /* perfprof.c: run-queue delay */
+            perfprof_late(chosen->run_started - chosen->runnable_since, chosen->pid);
         kstat.switches++; c->switches++;
         switch_context(&scheduler_rsp, chosen->kernel_rsp);
         /* The task that ran here yielded back; its kernel stack is free to run elsewhere. */
-        sched_lock(); current->on_cpu = false; current = NULL; sched_unlock();
+        sched_lock(); current->on_cpu = false;
+        if (current->state == RUNNABLE && current->cpu_mask && !(current->cpu_mask >> c->index & 1)) kick(current);   /* kabi3: pinned elsewhere */
+        current = NULL; sched_unlock();
         cpu_task_stack(c->fallback_top);
     }
     return result;
@@ -1760,6 +2392,7 @@ int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
     if (!root->filesystem) { release_resources(root); page_free((uint64_t)root); return -1; }
     int credential_error; root->credentials = credentials_clone(NULL, false, &credential_error);
     if (!root->credentials) { release_resources(root); page_free((uint64_t)root); return -1; }
+    { void credentials_boot_task(struct credentials* c); credentials_boot_task(root->credentials); }   /* a privilege-separating init starts as root */
     root->children_namespace = pid_namespace_root();
     root->identity = pid_allocate(root->children_namespace);
     if (!root->identity) { release_resources(root); page_free((uint64_t)root); return -1; }
@@ -1770,6 +2403,7 @@ int task_run(uint64_t entry, uint64_t stack, struct address_space* space,
     root->executable_inode = executable_inode(executable);
     root->initial = (struct registers){.rip = entry, .rsp = stack, .cs = USER_CS, .ss = USER_DS, .flags = 0x202};
     reset_user_fpu(); fpu_save(root->fpu);
+    { struct cgroup* cg; if (!cgroup_fork_prepare(NULL, NULL, false, &cg)) { root->cgroup = cg; cgroup_fork_commit(cg, true); } }   /* init: the root cgroup */
     pid_publish(root->identity); tasks = root;
     sched_lock(); rq_add(root); smp_wake_idle(); sched_unlock();
     kernel_lock_release(); /* the scheduler loops run without the big lock */
@@ -1815,7 +2449,7 @@ int task_seccomp_tsync(struct seccomp_filter* added) {
     struct process* p = current->process;
     struct seccomp_filter* base = current->seccomp_filters;
     for (struct task* t = tasks; t; t = t->next) {
-        if (t->process != p || t->state == ZOMBIE || t == current) continue;
+        if (t->process != p || t->state == ZOMBIE || t == current || t->io_worker) continue;
         if (t->seccomp_mode == 1 /* strict */ || !seccomp_filter_is_ancestor(t->seccomp_filters, base)) {   /* Linux is_ancestor */
             uint32_t v = task_visible_pid(t->pid); return v ? (int)v : -1;
         }
@@ -1823,7 +2457,7 @@ int task_seccomp_tsync(struct seccomp_filter* added) {
     seccomp_filter_chain(added, base);   /* the caller's head ref becomes added->prev's ref (no retain/release) */
     current->seccomp_filters = added; current->seccomp_mode = 2 /* filter */;
     for (struct task* t = tasks; t; t = t->next) {
-        if (t->process != p || t->state == ZOMBIE || t == current) continue;
+        if (t->process != p || t->state == ZOMBIE || t == current || t->io_worker) continue;
         struct seccomp_filter* old = t->seccomp_filters;   /* an ancestor of the caller's chain (or none) */
         seccomp_filter_retain(added);
         t->seccomp_filters = added; t->seccomp_mode = 2;
@@ -1906,7 +2540,14 @@ int task_signal_info(int64_t pid, int32_t tid, const void* siginfo) {
 /* kabi.c: set_mempolicy/get_mempolicy (the calling thread), ioprio_set/ioprio_get (any thread, by internal tid) */
 uint16_t* task_mempolicy(void) { return current ? &current->mempolicy : NULL; }
 int task_ioprio(uint32_t tid, int set, uint16_t* value, int* nice, uint32_t* uid) {   /* 0, -3 no such live thread */
-    struct task* t = tid ? find(tid) : current; if (!t || t->state == ZOMBIE) return -3;
+    struct task* t = tid ? find(tid) : current;
+    if ((!t || t->state == ZOMBIE) && !set && tid && task_zombie_process(tid)) {   /* kabi3 r3: ioprio_get of an unreaped zombie */
+        struct process* z = find_process(tid); *value = z->exit_ioprio;
+        if (nice) *nice = z->exit_nice;
+        if (uid) *uid = z->uid;
+        return 0;
+    }
+    if (!t || t->state == ZOMBIE) return -3;
     if (set) t->ioprio = *value; else *value = t->ioprio;
     if (nice) *nice = t->nice;
     if (uid) *uid = t->credentials ? credentials_kernel_id(t->credentials, false, 0) : 0;
@@ -1925,4 +2566,47 @@ bool task_signal_owner(struct signal_state* state, uint32_t* uid, uint64_t* limi
     if (!t) return false;
     *uid = t->credentials ? credentials_kernel_id(t->credentials, false, 0) : 0; *limit = t->process->other_limits[11].soft;
     return true;
+}
+/* ---- cgroup v2 (cgroup.c): membership, namespaces, freezer (big lock held) ---- */
+struct cgroup* task_cgroup(uint32_t tid) { struct task* t = find(tid); return t && t->state != ZOMBIE ? t->cgroup : NULL; }
+void task_cgroup_assign(uint32_t tid, struct cgroup* cg) { struct task* t = find(tid); if (t) t->cgroup = cg; }   /* cgroup.c moved the counts */
+struct cgroup* task_cgroup_running(void) { struct task* t = cpu_self()->task; return t ? t->cgroup : NULL; }   /* lockless: the running task's own */
+struct cgroup_ns* task_cgroup_ns(uint32_t tid) { struct task* t = find(tid); return t ? t->cgns : NULL; }
+void task_cgroup_ns_assign(struct cgroup_ns* ns) {   /* setns(CLONE_NEWCGROUP) */
+    if (!current) return;
+    struct cgroup_ns* old = current->cgns; current->cgns = ns == cgroup_ns_root() ? NULL : cgroup_ns_get(ns);
+    if (old) cgroup_ns_put(old);
+}
+void task_cgroup_set_parked(bool parked) { if (current) current->cg_parked = parked; }
+bool task_cgroup_parked(uint32_t tid) { struct task* t = find(tid); return t && t->cg_parked; }
+void task_cgroup_kick(struct cgroup* cg) {   /* running tasks of cg come back through the kernel (freezer, cpuset) */
+    sched_lock();
+    for (struct task* t = tasks; t; t = t->next) if (t->cgroup == cg && t->state == RUNNABLE && t->on_cpu && t != current) kick(t);
+    sched_unlock();
+}
+uint64_t task_min_vruntime(void) { sched_lock(); uint64_t v = min_vruntime; sched_unlock(); return v; }   /* cgroup.c: the root level clock */
+/* ---- UTS and mount namespaces (uts.c, mount.c) ---- */
+struct uts_ns* task_uts_ns(uint32_t tid) { struct task* t = find(tid); return t ? t->uts : NULL; }
+struct uts_ns* task_uts_current(void) { struct task* t = cpu_self()->task; return t ? t->uts : NULL; }
+void task_uts_ns_assign(struct uts_ns* ns) {   /* setns(CLONE_NEWUTS) */
+    if (!current) return;
+    struct uts_ns* old = current->uts; current->uts = ns ? uts_ns_get(ns) : NULL;
+    if (old) uts_ns_put(old);
+}
+struct mnt_namespace* task_mnt_ns(uint32_t tid) { struct task* t = find(tid); return t && t->filesystem ? filesystem_mntns(t->filesystem) : NULL; }
+/* kernel.c native_exec: the image of the current task came from a memfd (a retained reference), or not (NULL) */
+void task_exe_memory_set(struct memory_file* memory) {
+    struct memory_file* old = current->exe_memory; current->exe_memory = memory;
+    if (old) memory_file_release(old);
+}
+struct memory_file* task_exe_memory(uint32_t tid) { struct task* t = find(tid); return t && t->state != ZOMBIE ? t->exe_memory : NULL; }
+/* cgroup.c cpu.stat: run time of tasks of `cg` (or below it) running right now, not yet accounted (they account when
+ * they leave the CPU: a lone spinner on a tickless CPU would otherwise show no usage until then) */
+uint64_t task_cgroup_unaccounted(bool (*inside)(const struct cgroup* task_cg, const struct cgroup* cg), struct cgroup* cg) {
+    uint64_t total = 0, now = native_clock_ns();
+    for (unsigned c = 0; c < MAX_CPUS; c++) {
+        struct task* t = cpus[c].online ? cpus[c].task : NULL;
+        if (t && t->state == RUNNABLE && t->on_cpu && t->cgroup && t->run_started && t->run_started <= now && inside(t->cgroup, cg)) total += now - t->run_started;
+    }
+    return total;
 }

@@ -16,6 +16,10 @@
 #include <unistd.h>
 #include "aurora_extra.h"
 #include "aurora_places.h"
+#include "aurora_trash.h"
+#include "aurora_files_more.h"
+#include "aurora_mime.h"
+#include "aurora_archive.h"
 #include "../../kernel/window.h"
 #include "../../kernel/appui.h"
 #include "../../kernel/macui.h"
@@ -84,9 +88,31 @@ static bool notes_save(void){
 }
 static size_t line_start(size_t at){while(at&&text[at-1]!='\n')at--;return at;}
 static size_t line_end(size_t at){while(at<length&&text[at]!='\n')at++;return at;}
+/* Find (Ctrl+F, Enter: next match, wrapping; Ctrl+G again) and Replace All (Ctrl+R: what, Enter, with what, Enter); Esc ends it. */
+static int find_mode;static char find_text[128],replace_text[128];
+static bool find_next(size_t from){size_t n=strlen(find_text);if(!n||n>length)return false;
+    for(size_t pass=0;pass<2;pass++)for(size_t i=pass?0:from;i+n<=length&&(pass==0||i<from);i++)if(!memcmp(text+i,find_text,n)){cursor=i;{size_t line=1;for(size_t k=0;k<i;k++)line+=text[k]=='\n';snprintf(message,sizeof(message),"Found %.60s at line %zu.",find_text,line);}return true;}
+    snprintf(message,sizeof(message),"%.100s not found.",find_text);return false;}
+static void replace_all(void){size_t n=strlen(find_text),m=strlen(replace_text),count=0;if(!n)return;
+    for(size_t i=0;i+n<=length;){if(memcmp(text+i,find_text,n)){i++;continue;}
+        if(m>n&&!reserve(length+(m-n)+1)){error("Replace");return;}memmove(text+i+m,text+i+n,length-i-n+1);memcpy(text+i,replace_text,m);length=length-n+m;i+=m;count++;}
+    if(cursor>length)cursor=length;if(count)dirty=true;snprintf(message,sizeof(message),"Replaced %zu occurrences.",count);printf("[64] AURORA NOTES REPLACED count=%zu\n",count);fflush(stdout);}
+static bool find_key(char key){
+    if(key==6){find_mode=1;find_text[0]=0;strcpy(message,"Find: ");return true;}
+    if(key==18){find_mode=2;find_text[0]=0;replace_text[0]=0;strcpy(message,"Replace: ");return true;}
+    if(key==7&&find_text[0]){find_next(cursor+1);return true;}
+    if(!find_mode)return false;
+    char* buffer=find_mode==3?replace_text:find_text;size_t n=strlen(buffer);
+    if(key==27){find_mode=0;strcpy(message,"Ctrl+S saves.");return true;}
+    if(key=='\n'){if(find_mode==1){if(find_next(cursor))printf("[64] AURORA NOTES FOUND at=%zu\n",cursor),fflush(stdout);find_mode=0;}
+        else if(find_mode==2){find_mode=3;snprintf(message,sizeof(message),"Replace %.60s with: ",find_text);}else{replace_all();find_mode=0;}return true;}
+    if(key=='\b'){if(n)buffer[n-1]=0;}else if((unsigned char)key>=32&&(unsigned char)key<127&&n+1<sizeof(find_text)){buffer[n]=key;buffer[n+1]=0;}
+    snprintf(message,sizeof(message),find_mode==3?"Replace %.60s with: %.60s":"%s%.100s",find_mode==3?find_text:find_mode==1?"Find: ":"Replace: ",find_mode==3?replace_text:find_text);return true;}
 static void notes_key(int id,char key){
     (void)id;if(key==19){notes_save();return;}
+    if(!load_failed&&find_key(key))return;
     if(key==4){discard=true;window_destroy(0);return;}
+    if(key==23){window_destroy(0);return;}   /* Ctrl+W: close (unsaved changes still ask, aurora_extra_close) */
     if(load_failed)return;unsigned char k=(unsigned char)key;
     if(k==0x82){if(cursor)cursor--;return;}if(k==0x83){if(cursor<length)cursor++;return;}
     if(k==0x84){cursor=line_start(cursor);return;}if(k==0x85){cursor=line_end(cursor);return;}
@@ -119,7 +145,7 @@ static void notes_draw(int id,int a,int b,int c,int d){
     }
     if(!load_failed)ui_blend_rect(x+16+(int)(cursor_col-column_offset)*8,y+70+((int)cursor_line-scroll)*18,2,16,APPUI_ACCENT,255);
     appui_px_sep(x,y+h-40,w);appui_px_text(x+12,y+h-36,message,APPUI_F_SMALL,load_failed?APPUI_ORANGE:APPUI_SUBTLE);
-    appui_px_text(x+12,y+h-18,"Ctrl+S Save    Ctrl+D Discard and close    Home/End Move",APPUI_F_SMALL,APPUI_FAINT);
+    appui_px_text(x+12,y+h-18,"Ctrl+S Save    Ctrl+D Discard and close    Ctrl+F Find, Ctrl+G Next    Ctrl+R Replace All",APPUI_F_SMALL,APPUI_FAINT);
 }
 static void free_entries(void){for(size_t i=0;i<entry_count;i++)free(entries[i]);free(entries);entries=NULL;entry_count=0;}
 static int compare_entries(const void *a,const void *b){return strcmp(*(char *const *)a,*(char *const *)b);}
@@ -153,21 +179,96 @@ static void wine_open(const char *full){
     if(!pid){aurora_child_disconnect();if(chdir(path)){}setsid();execl("/usr/bin/wine","wine","start","/unix",full,(char *)NULL);perror("Start Windows program");_exit(127);}
     printf("[64] AURORA FILES WINE pid=%ld path=%s\n",(long)pid,full);fflush(stdout);strcpy(message,"Starting the Windows program with Wine...");
 }
+static void files_put_back(void);
 static void files_open(void){
+    if(aurora_trash_contains(path)){files_put_back();return;}
     if(selected>=entry_count)return;char full[PATH_MAX];if(snprintf(full,sizeof(full),"%s/%s",path,entries[selected])>=(int)sizeof(full)){errno=ENAMETOOLONG;error("Open file");return;}
     struct stat st;if(stat(full,&st)){error("Open file");return;}
     if(S_ISDIR(st.st_mode)){char real[PATH_MAX];if(!realpath(full,real)){error("Open folder");return;}strcpy(path,real);files_refresh();return;}
     if(!S_ISREG(st.st_mode)){strcpy(message,"This item is not a regular file or folder.");return;}
     if(windows_program(full)){wine_open(full);return;}
     size_t n=strlen(full);if(n>=4&&!strcasecmp(full+n-4,".deb")){if(child_open("/bin/xdg-open",full,NULL))strcpy(message,"Opened application installer.");}
-    else if(child_open("/bin/aurora-app","notes",full))strcpy(message,"Opened file in Notes.");
+    else{const char *type=aurora_mime_type(full);struct aurora_mime_app app;   /* the default application of its type (aurora_mime.h) */
+        if(aurora_mime_default(type,&app)){long pid=aurora_mime_launch(&app,full);if(pid>0){snprintf(message,sizeof(message),"Opened with %.100s.",app.name);printf("[64] AURORA FILES OPEN app=%s type=%s path=%s\n",app.id,type,full);fflush(stdout);}else error("Open file");}
+        else if(child_open("/bin/aurora-app","notes",full))strcpy(message,"Opened file in Notes.");}
+}
+/* The Trash (aurora_trash.h): Delete moves the selection there; in the Trash, Open/Enter puts it back, Delete twice deletes it for good. */
+static bool delete_armed;
+static void files_trash(void){char folder[PATH_MAX];if(!aurora_trash_folder(folder,sizeof(folder))){error("Open the Trash");return;}strcpy(path,folder);files_refresh();printf("[64] AURORA FILES TRASH OPEN items=%zu\n",entry_count);fflush(stdout);}
+static void files_delete(void){
+    if(selected>=entry_count)return;char full[PATH_MAX];if(snprintf(full,sizeof(full),"%s/%s",path,entries[selected])>=(int)sizeof(full))return;
+    if(aurora_trash_contains(path)){if(!delete_armed){delete_armed=true;snprintf(message,sizeof(message),"Press Delete again to delete %.150s for good.",entries[selected]);return;}
+        delete_armed=false;char name[NAME_MAX+1];snprintf(name,sizeof(name),"%s",entries[selected]);if(aurora_trash_delete(name)){error("Delete");return;}
+        printf("[64] AURORA FILES TRASH DELETED name=%s\n",name);fflush(stdout);files_refresh();snprintf(message,sizeof(message),"Deleted %.150s for good.",name);return;}
+    char name[NAME_MAX+1];if(aurora_trash_move(full,name,sizeof(name))){if(errno==EXDEV)strcpy(message,"Items on another drive cannot go to the Trash.");else error("Move to Trash");return;}
+    printf("[64] AURORA FILES TRASH MOVED from=%s name=%s\n",full,name);fflush(stdout);files_refresh();snprintf(message,sizeof(message),"Moved to the Trash: %.150s",name);
+}
+static void files_put_back(void){
+    if(selected>=entry_count)return;char restored[PATH_MAX];
+    if(aurora_trash_restore(entries[selected],restored,sizeof(restored))){error(errno==EEXIST?"Put Back (something has that name now)":"Put Back");return;}
+    printf("[64] AURORA FILES TRASH RESTORED to=%s\n",restored);fflush(stdout);files_refresh();snprintf(message,sizeof(message),"Put back: %.200s",restored);
 }
 static void files_parent(void){char *slash=strrchr(path,'/');if(slash&&slash!=path)*slash=0;else strcpy(path,"/");files_refresh();}
-static void files_key(int id,char key){(void)id;unsigned char k=(unsigned char)key;if(k==0x80&&selected)selected--;if(k==0x81&&selected+1<entry_count)selected++;if(key=='\n')files_open();if(key=='\b')files_parent();if(key==18)files_refresh();}
+/* desk3 round 2: search (Ctrl+F / Search), thumbnails and the icon view (View), Open With (and its default), Compress /
+ * Extract (aurora_archive.h). Search results are paths below the folder, so Open/Trash work on them unchanged. */
+static bool view_icons,searching,search_shown,openwith_open,openwith_default;static char search_text[128];
+static struct aurora_mime_app openwith_apps[12];static int openwith_count,openwith_sel,icon_cols=1,icon_rows=1;
+static void files_set_entries(char **list,size_t count){free_entries();entries=list;entry_count=count;selected=0;scroll=0;last_clicked=SIZE_MAX;}
+static void files_search_run(void){
+    bool partial;size_t content;char **list;size_t n=files_search(path,search_text,&list,&partial,&content);files_set_entries(list,n);search_shown=true;
+    snprintf(message,sizeof(message),"%zu results for \"%.60s\" (%zu by content)%s. Up or Refresh leaves the search.",n,search_text,content,partial?", search stopped early":"");
+    printf("[64] AURORA FILES SEARCH query=%s results=%zu content=%zu partial=%d\n",search_text,n,content,partial);fflush(stdout);
+}
+static bool selected_full(char *full,size_t size){return selected<entry_count&&snprintf(full,size,"%s/%s",path,entries[selected])<(int)size;}
+static void files_openwith(void){
+    char full[PATH_MAX];if(!selected_full(full,sizeof(full)))return;const char *type=aurora_mime_type(full);
+    openwith_count=aurora_mime_candidates(type,openwith_apps,12);openwith_sel=0;openwith_default=false;openwith_open=true;
+    if(!openwith_count){openwith_open=false;snprintf(message,sizeof(message),"No application opens %.60s.",type);}
+    printf("[64] AURORA FILES OPENWITH type=%s apps=%d\n",type,openwith_count);fflush(stdout);
+}
+static void files_openwith_choose(int i){
+    char full[PATH_MAX];if(i<0||i>=openwith_count||!selected_full(full,sizeof(full)))return;const char *type=aurora_mime_type(full);openwith_open=false;
+    if(openwith_default){if(aurora_mime_set_default(type,openwith_apps[i].id)){printf("[64] AURORA FILES DEFAULT type=%s app=%s\n",type,openwith_apps[i].id);fflush(stdout);}else error("Set the default application");}
+    long pid=aurora_mime_launch(&openwith_apps[i],full);if(pid<0){error("Open file");return;}
+    snprintf(message,sizeof(message),"Opened with %.100s%s.",openwith_apps[i].name,openwith_default?" (now the default)":"");printf("[64] AURORA FILES OPEN app=%s type=%s path=%s\n",openwith_apps[i].id,type,full);fflush(stdout);
+}
+static bool selected_archive(void){char full[PATH_MAX];return selected_full(full,sizeof(full))&&aurora_archive_kind(full)!=AURORA_AR_NONE;}
+static void files_compress_extract(void){
+    char full[PATH_MAX];if(!selected_full(full,sizeof(full)))return;struct aurora_archive_result r;
+    if(aurora_archive_kind(full)!=AURORA_AR_NONE){char target[PATH_MAX];if(!aurora_archive_target(full,target,sizeof(target))){error("Extract");return;}
+        bool ok=aurora_archive_extract(full,target,&r);printf("[64] AURORA FILES EXTRACTED ok=%d to=%s files=%lu refused=%lu note=%s\n",ok,target,r.files,r.refused,r.note[0]?r.note:"-");fflush(stdout);
+        if(ok)snprintf(message,sizeof(message),"Extracted %lu files into %.120s%s",r.files,target,r.refused?" (some entries refused)":"");else snprintf(message,sizeof(message),"Could not extract: %.150s",r.note);
+        if(!search_shown)files_refresh();return;}
+    char out[PATH_MAX];const char *leaf=strrchr(full,'/');leaf=leaf?leaf+1:full;
+    for(int n=1;n<100;n++){if(n==1)snprintf(out,sizeof(out),"%s.zip",full);else snprintf(out,sizeof(out),"%s %d.zip",full,n);if(access(out,F_OK))break;}
+    const char *one[1]={full};bool ok=aurora_archive_create(out,one,1,&r);printf("[64] AURORA FILES COMPRESSED ok=%d path=%s files=%lu bytes=%llu\n",ok,out,r.files,r.bytes);fflush(stdout);
+    snprintf(message,sizeof(message),ok?"Compressed %.60s into %.120s":"Could not compress %.60s: %.150s",leaf,ok?strrchr(out,'/')+1:r.note);if(!search_shown)files_refresh();
+}
+static void files_view_toggle(void){view_icons=!view_icons;printf("[64] AURORA FILES VIEW %s\n",view_icons?"icons":"list");fflush(stdout);}
+static bool files_more_key(char key){unsigned char k=(unsigned char)key;
+    if(openwith_open){if(key==27)openwith_open=false;else if(k==0x80&&openwith_sel)openwith_sel--;else if(k==0x81&&openwith_sel+1<openwith_count)openwith_sel++;else if(key=='\n')files_openwith_choose(openwith_sel);else if(key=='d')openwith_default=!openwith_default;return true;}
+    if(searching){size_t n=strlen(search_text);if(key==27){searching=false;strcpy(message,"Search cancelled.");}else if(key=='\n'){searching=false;files_search_run();}
+        else if(key=='\b'){if(n)search_text[n-1]=0;}else if(k>=32&&k<127&&n+1<sizeof(search_text)){search_text[n]=key;search_text[n+1]=0;}
+        if(searching)snprintf(message,sizeof(message),"Search below this folder for: %s_",search_text);return true;}
+    if(key==6){searching=true;search_text[0]=0;strcpy(message,"Search below this folder for: _");return true;}
+    if(key==23){window_destroy(0);return true;}   /* Ctrl+W */
+    if(key==15){files_openwith();return true;}   /* Ctrl+O */
+    if(view_icons&&(k==0x82||k==0x83)){if(k==0x82&&selected)selected--;if(k==0x83&&selected+1<entry_count)selected++;return true;}
+    if(view_icons&&(k==0x80||k==0x81)){size_t c=(size_t)icon_cols;if(k==0x80&&selected>=c)selected-=c;if(k==0x81&&selected+c<entry_count)selected+=c;return true;}
+    if(key=='\b'&&search_shown){search_shown=false;files_refresh();return true;}
+    return false;
+}
+static void files_key(int id,char key){(void)id;if(files_more_key(key))return;unsigned char k=(unsigned char)key;if(k==0x80&&selected)selected--;if(k==0x81&&selected+1<entry_count)selected++;if(key=='\n')files_open();if(key=='\b')files_parent();if(key==18)files_refresh();if(k==127)files_delete();else delete_armed=false;}
 static void files_click(int id,int x,int y){(void)id;
     if(x<PLACES_WIDTH){char next[PATH_MAX],note[256];strcpy(next,path);int hit=places_click(x,y,next,sizeof(next),note,sizeof(note));if(hit&1){strcpy(path,next);files_refresh();printf("[64] AURORA FILES FOLDER path=%s items=%zu\n",path,entry_count);fflush(stdout);}if(hit&2)snprintf(message,sizeof(message),"%s",note);return;}
     x-=PLACES_WIDTH; /* the drives sidebar (aurora_places.c) is on the left */
-    if(y>=8&&y<38){if(x>=12&&x<92)files_parent();else if(x>=102&&x<192)files_refresh();else if(x>=202&&x<282)files_open();return;}
+    if(openwith_open){int mx=402,my=40;if(x>=mx&&x<mx+300&&y>=my){int row=(y-my-8)/28;if(row>=0&&row<openwith_count){files_openwith_choose(row);return;}if(row==openwith_count){openwith_default=!openwith_default;return;}}openwith_open=false;return;}
+    if(y>=8&&y<38){if(x>=402&&x<502){files_openwith();return;}if(x>=512&&x<612){files_compress_extract();return;}if(x>=622&&x<712){searching=true;search_text[0]=0;strcpy(message,"Search below this folder for: _");return;}if(x>=722&&x<792){files_view_toggle();return;}}
+    if(y>=8&&y<38&&x>=12&&x<192&&search_shown)search_shown=false;   /* Up/Refresh leave a search */
+    if(view_icons&&y>=82){int col=(x-8)/132,row=(y-82)/132;if(col>=0&&col<icon_cols){size_t i=(size_t)(scroll+row*icon_cols+col);if(i<entry_count){struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);uint64_t time=(uint64_t)now.tv_sec*1000+now.tv_nsec/1000000;
+        selected=i;bool double_click=i==last_clicked&&time-last_click_time<400;last_clicked=i;last_click_time=time;if(double_click){last_clicked=SIZE_MAX;files_open();}}}return;}
+    if(y>=8&&y<38){if(x>=12&&x<92)files_parent();else if(x>=102&&x<192)files_refresh();else if(x>=202&&x<282)files_open();
+        else if(x>=292&&x<392){if(aurora_trash_contains(path)){int n=aurora_trash_empty();if(n<0)error("Empty Trash");else{printf("[64] AURORA FILES TRASH EMPTIED items=%d\n",n);fflush(stdout);files_refresh();strcpy(message,"The Trash is empty.");}}else files_trash();}return;}
     if(y>=82&&y<82+view_rows*28){size_t row=(size_t)((y-82)/28+scroll);if(row<entry_count){struct timespec now;clock_gettime(CLOCK_MONOTONIC,&now);uint64_t time=(uint64_t)now.tv_sec*1000+now.tv_nsec/1000000;
         selected=row;bool double_click=row==last_clicked&&time-last_click_time<400;last_clicked=row;last_click_time=time;if(double_click){last_clicked=SIZE_MAX;files_open();}
     }}
@@ -175,14 +276,31 @@ static void files_click(int id,int x,int y){(void)id;
 static void files_draw(int id,int a,int b,int c,int d){
     (void)a;(void)b;(void)c;(void)d;int x,y,w,h;window_content_px(id,&x,&y,&w,&h);appui_px_fill(x,y,w,h,APPUI_BG);
     places_draw(x,y,h-28,path);x+=PLACES_WIDTH;w-=PLACES_WIDTH;
-    appui_px_button(x+12,y+8,80,30,"Up",false);appui_px_button(x+102,y+8,90,30,"Refresh",false);appui_px_button(x+202,y+8,80,30,"Open",true);
+    bool in_trash=aurora_trash_contains(path);appui_px_button(x+12,y+8,80,30,"Up",false);appui_px_button(x+102,y+8,90,30,"Refresh",false);appui_px_button(x+202,y+8,80,30,in_trash?"Put Back":"Open",true);
+    appui_px_button(x+292,y+8,100,30,in_trash?"Empty Trash":"Trash",false);
+    appui_px_button(x+402,y+8,100,30,"Open With",false);appui_px_button(x+512,y+8,100,30,selected_archive()?"Extract":"Compress",false);
+    appui_px_button(x+622,y+8,90,30,"Search",searching||search_shown);appui_px_button(x+722,y+8,70,30,view_icons?"List":"Icons",false);files_thumb_frame();
     appui_px_text(x+14,y+48,path,APPUI_F_BODY,APPUI_TEXT);appui_px_sep(x,y+76,w);
+    if(view_icons){   /* the icon view: 96-pixel thumbnails of pictures */
+        icon_cols=(w-16)/132;if(icon_cols<1)icon_cols=1;icon_rows=(h-118)/132;if(icon_rows<1)icon_rows=1;
+        int sel_row=(int)selected/icon_cols;if(sel_row<scroll/icon_cols)scroll=sel_row*icon_cols;if(sel_row>=scroll/icon_cols+icon_rows)scroll=(sel_row-icon_rows+1)*icon_cols;
+        for(int i=0;i<icon_rows*icon_cols&&(size_t)(scroll+i)<entry_count;i++){size_t n=(size_t)(scroll+i);int cx=x+8+(i%icon_cols)*132,cy=y+82+(i/icon_cols)*132;char full[PATH_MAX];struct stat st;
+            bool directory=snprintf(full,sizeof(full),"%s/%s",path,entries[n])<(int)sizeof(full)&&!stat(full,&st)&&S_ISDIR(st.st_mode);
+            if(n==selected)appui_px_card(cx+2,cy+2,128,128,10,APPUI_PANEL);
+            if(directory||!files_thumb(full,cx+18,cy+6,96))ui_icon(directory?ICON_FOLDER:ICON_NOTES,cx+34,cy+20,64);
+            char label[40];const char *leaf=strrchr(entries[n],'/');snprintf(label,sizeof(label),"%s",leaf?leaf+1:entries[n]);while(label[0]&&appui_px_text_w(label,APPUI_F_SMALL)>124)label[strlen(label)-1]=0;
+            appui_px_text_c(cx+66,cy+108,label,APPUI_F_SMALL,APPUI_TEXT);}
+    }else{
     view_rows=(h-118)/28;if(view_rows<1)view_rows=1;if(selected<(size_t)scroll)scroll=(int)selected;if(selected>=(size_t)(scroll+view_rows))scroll=(int)selected-view_rows+1;
     for(int r=0;r<view_rows&&(size_t)(scroll+r)<entry_count;r++){
         size_t n=(size_t)(scroll+r);char full[PATH_MAX];struct stat st;bool directory=snprintf(full,sizeof(full),"%s/%s",path,entries[n])<(int)sizeof(full)&&!stat(full,&st)&&S_ISDIR(st.st_mode);
-        appui_px_row(x+8,y+82+r*28,w-16,26,n==selected);ui_icon(directory?ICON_FOLDER:windows_file(entries[n])?ICON_GENERIC:ICON_NOTES,x+14,y+84+r*28,20);
+        appui_px_row(x+8,y+82+r*28,w-16,26,n==selected);if(directory||!files_thumb(full,x+12,y+83+r*28,24))ui_icon(directory?ICON_FOLDER:windows_file(entries[n])?ICON_GENERIC:ICON_NOTES,x+14,y+84+r*28,20);
         appui_px_text(x+44,y+84+r*28,entries[n],APPUI_F_BODY,APPUI_TEXT);
     }
+    }
+    if(openwith_open){int mx=x+402,my=y+40,mh=16+28*(openwith_count+1);ui_shadow(mx,my,300,mh,10,12,110,4);appui_px_card(mx,my,300,mh,10,APPUI_PANEL);
+        for(int i=0;i<openwith_count;i++){appui_px_row(mx+6,my+8+i*28,288,26,i==openwith_sel);appui_px_text(mx+16,my+12+i*28,openwith_apps[i].name,APPUI_F_BODY,APPUI_TEXT);}
+        appui_px_text(mx+16,my+12+openwith_count*28,"Always open this type with it",APPUI_F_SMALL,APPUI_SUBTLE);appui_px_toggle(mx+240,my+8+openwith_count*28,openwith_default);}
     appui_px_sep(x,y+h-28,w);appui_px_text(x+12,y+h-22,message,APPUI_F_SMALL,APPUI_SUBTLE);
 }
 static void append_output(const char *data,size_t n){
@@ -259,7 +377,7 @@ int aurora_extra_open(const char *name,const char *requested){
         static char notes_file[256];snprintf(notes_file,sizeof(notes_file),"%s/notes.txt",home_dir());const char *file=requested?requested:notes_file;if(strlen(file)>=sizeof(path)){errno=ENAMETOOLONG;error("Open notes");load_failed=true;}else{strcpy(path,file);notes_load();}
         return window_create("Notes",0,0,88,36,notes_draw,notes_key);
     }
-    if(!strcmp(name,"files")){tool=FILES;const char *folder=requested?requested:home_dir();if(!realpath(folder,path)){snprintf(path,sizeof(path),"%s",home_dir());error("Open folder");}files_refresh();int id=window_create("Files",0,0,94,38,files_draw,files_key);window_set_on_click(id,files_click);return id;}
+    if(!strcmp(name,"files")){tool=FILES;const char *folder=requested?requested:home_dir();if(!realpath(folder,path)){snprintf(path,sizeof(path),"%s",home_dir());error("Open folder");}files_refresh();int id=window_create("Files",0,0,130,40,files_draw,files_key);window_set_on_click(id,files_click);return id;}
     if(!strcmp(name,"terminal")){tool=TERMINAL;if(chdir(requested?requested:home_dir()))error("Open working folder");else strcpy(message,"Ready. Commands run as native processes.");signal(SIGPIPE,SIG_IGN);return window_create("Terminal",0,0,110,36,terminal_draw,terminal_key);}
     if(!strcmp(name,"help")||!strcmp(name,"about")){tool=HELP;return window_create("About NexusOS",0,0,110,29,help_draw,NULL);}return -1;
 }
@@ -267,7 +385,7 @@ bool aurora_extra_tick(void){
     bool changed=false;
     if(worker_output>=0){char data[4096];for(int i=0;i<16;i++){ssize_t n=read(worker_output,data,sizeof(data));if(n>0){append_output(data,(size_t)n);changed=true;continue;}if(n<0&&errno==EINTR)continue;if(!n||(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK)){close(worker_output);worker_output=-1;}break;}}
     if(worker>0){int status;pid_t done=waitpid(worker,&status,WNOHANG);if(done==worker){int code=WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status);snprintf(message,sizeof(message),"Process exited with status %d.",code);printf("[64] AURORA COMMAND DONE status=%d\n",code);fflush(stdout);worker=-1;if(worker_input>=0)close(worker_input);worker_input=-1;changed=true;}}
-    else if(tool==FILES){if(places_tick())changed=true;int status;while(waitpid(-1,&status,WNOHANG)>0){if(!WIFEXITED(status)||WEXITSTATUS(status)){snprintf(message,sizeof(message),"Application closed with status %d.",WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status));}changed=true;}}
+    else if(tool==FILES){if(places_tick()||files_thumb_pending())changed=true;int status;while(waitpid(-1,&status,WNOHANG)>0){if(!WIFEXITED(status)||WEXITSTATUS(status)){snprintf(message,sizeof(message),"Application closed with status %d.",WIFEXITED(status)?WEXITSTATUS(status):128+WTERMSIG(status));}changed=true;}}
     return changed;
 }
 bool aurora_extra_close(void){

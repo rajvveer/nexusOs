@@ -46,7 +46,9 @@ uint64_t pipe_identity(struct pipe_end* end) { return end->pipe->id; }
 unsigned pipe_available(struct pipe_end* end) { return end->pipe->used; }
 uint32_t pipe_ready(struct pipe_end* end) {
     struct pipe* pipe = end->pipe;
-    return end->write ? (pipe->used < pipe->capacity ? 4U : 0) | (pipe->ends[0].closed ? 8U : 0) :
+    /* kabi3: writable while a page-sized slot is free, as Linux's page-buffer pipes (pipe_full; LTP epoll_wait06) */
+    uint32_t slot = pipe->capacity < 4096 ? pipe->capacity : 4096;
+    return end->write ? (pipe->capacity - pipe->used >= slot ? 4U : 0) | (pipe->ends[0].closed ? 8U : 0) :
                         (pipe->used ? 1U : 0) | (pipe->ends[1].closed ? 16U : 0);
 }
 void pipe_close(struct pipe_end* end) {
@@ -71,10 +73,15 @@ struct pipe_end* pipe_reopen(struct pipe_end* any, bool write) {
     task_wake_channel(end->pipe); event_source_changed(&end->pipe->ends[0], 0); event_source_changed(&end->pipe->ends[1], 0);
     return end;
 }
+static unsigned pipe_default_capacity(void) {   /* kabi3: Linux alloc_pipe_info: 16 pages, or pipe-max-size for an unprivileged task */
+    int64_t max = kabi3_knob("sys/fs/pipe-max-size");
+    if (max > 0 && max < 65536 && !credentials_capable(credentials_current(), NULL, 24)) { unsigned c = PIPE_BUF; while (c * 2 <= (uint64_t)max) c *= 2; return c; }
+    return 65536;
+}
 /* A named pipe (fifo.c): both ends closed until open(2) of the FIFO reopens one; freed when both close again. */
 struct pipe_end* pipe_create_named(void) {
     struct pipe* pipe = (void*)page_alloc(); if (!pipe) return NULL;
-    pipe->capacity = 65536; pipe->id = ++next_id;
+    pipe->capacity = pipe_default_capacity(); pipe->id = ++next_id;   /* kabi3: fs.pipe-max-size bounds unprivileged pipes */
     for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, true, 0};
     return &pipe->ends[0];
 }
@@ -85,7 +92,7 @@ int pipe_create(uint64_t address, uint64_t flags) {
     if (flags & ~(0x80000ULL | 0x800ULL)) return -22;
     if (!accessible(address, 8, true)) return -14;
     struct pipe* pipe = (void*)page_alloc(); if (!pipe) return -12;   /* zeroed: no ring pages yet */
-    pipe->capacity = 65536;
+    pipe->capacity = pipe_default_capacity();   /* kabi3: fs.pipe-max-size bounds unprivileged pipes */
     pipe->id = ++next_id;
     for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, false, 1};
     int read = fd_create_pipe(&pipe->ends[0], false, flags);
@@ -131,6 +138,7 @@ int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument) 
     unsigned capacity = PIPE_BUF;
     while (capacity < argument) capacity *= 2;
     if (capacity > PIPE_MAX_PAGES * PIPE_PAGE) return -1;   /* EPERM past pipe-max-size (an unprivileged Linux task) */
+    if (argument > (uint64_t)kabi3_knob("sys/fs/pipe-max-size") && !credentials_capable(credentials_current(), NULL, 24)) return -1;   /* kabi3: the sysctl */
     if (capacity < pipe->used) return -16;
     if (capacity == pipe->capacity) return capacity;
     /* the bytes in order into a fresh ring of the new size, page by page */
@@ -148,4 +156,56 @@ int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument) 
     pages_free(pipe->pages, PIPE_MAX_PAGES);
     memcpy(pipe->pages, fresh, sizeof(fresh)); pipe->capacity = capacity; pipe->head = 0;
     task_wake_channel(pipe); event_source_changed(&pipe->ends[1], 4); return capacity;
+}
+/* ---- splice/tee/vmsplice (kabi3.c) ---- */
+unsigned pipe_room(struct pipe_end* end) { return end->pipe->capacity - end->pipe->used; }
+static void pipe_changed(struct pipe* pipe) {
+    task_wake_channel(pipe); event_source_changed(&pipe->ends[0], 1); event_source_changed(&pipe->ends[1], 4);
+}
+/* The first `count` buffered bytes into user memory, left in the pipe. */
+int64_t pipe_peek_user(struct pipe_end* end, uint64_t address, uint64_t count) {
+    struct pipe* pipe = end->pipe; if (count > pipe->used) count = pipe->used;
+    struct iovec64 v = {address, count};
+    if (!iov_access(&v, 1, 0, count, true)) return -14;
+    ring_copy(pipe, pipe->head, &v, 1, 0, (unsigned)count, false); return (int64_t)count;
+}
+void pipe_consume(struct pipe_end* end, uint64_t count) {
+    struct pipe* pipe = end->pipe; if (count > pipe->used) count = pipe->used;
+    pipe->head = (pipe->head + (unsigned)count) % pipe->capacity; pipe->used -= (unsigned)count; pipe_changed(pipe);
+}
+/* Bytes from pipe `in` to pipe `out` (tee: `in` keeps them), waiting for data and room unless nonblock. */
+int64_t pipe_splice(struct pipe_end* in, struct pipe_end* out, uint64_t length, bool nonblock, bool tee) {
+    struct pipe *a = in->pipe, *b = out->pipe;
+    if (a == b || in->write || !out->write) return -22;
+    for (;;) {
+        if (!a->used) {
+            if (a->ends[1].closed) return 0;
+            if (nonblock) return -11;
+            int e = task_wait_channel(a); if (e) return e;
+            continue;
+        }
+        if (b->ends[0].closed) { signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false); return -32; }
+        if (b->used == b->capacity) {
+            if (nonblock) return -11;
+            int e = task_wait_channel(b); if (e) return e;
+            continue;
+        }
+        break;
+    }
+    unsigned n = a->used, room = b->capacity - b->used;
+    if (n > room) n = room;
+    if (n > length) n = (unsigned)length;
+    unsigned to = (b->head + b->used) % b->capacity;
+    if (!ring_reserve(b, to, n)) return -12;
+    for (unsigned done = 0; done < n;) {
+        unsigned from = (a->head + done) % a->capacity, at = (to + done) % b->capacity;
+        unsigned part = PIPE_PAGE - from % PIPE_PAGE, space = PIPE_PAGE - at % PIPE_PAGE;
+        if (part > space) part = space;
+        if (part > n - done) part = n - done;
+        memcpy(b->pages[at / PIPE_PAGE] + at % PIPE_PAGE, a->pages[from / PIPE_PAGE] + from % PIPE_PAGE, part);
+        done += part;
+    }
+    b->used += n; pipe_changed(b);
+    if (!tee) { a->head = (a->head + n) % a->capacity; a->used -= n; pipe_changed(a); }
+    return n;
 }

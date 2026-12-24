@@ -1790,6 +1790,22 @@ bool tcp_timers_idle(void) {
     }
     return true;
 }
+/* The slow TCP work of an otherwise quiet network (network.c): `now` while a connection is half-open, closing, in
+ * TIME_WAIT or an orphan (tcp_reap works in seconds), else the earliest keepalive probe, else ~0. */
+uint64_t tcp_slow_next(uint64_t now) {
+    uint64_t due = ~0ULL;
+    for (tcp_conn_t* c = next_connection(NULL); c; c = next_connection(c)) {
+        if (!c->active || (c->state == TCP_LISTEN && !c->orphan)) continue;
+        if (c->orphan || c->state == TCP_SYN_RECEIVED || c->state == TCP_SYN_SENT || c->state == TCP_FIN_WAIT_1 || c->state == TCP_FIN_WAIT_2 ||
+            c->state == TCP_LAST_ACK || c->state == TCP_TIME_WAIT || c->state == TCP_CLOSING) return now;
+        if (c->keepalive && (c->state == TCP_ESTABLISHED || c->state == TCP_CLOSE_WAIT)) {
+            uint64_t at = c->last_rx_ns + (uint64_t)c->keep_idle_s * 1000000000ULL;
+            if (c->keep_next_ns > at) at = c->keep_next_ns;
+            if (at < due) due = at;
+        }
+    }
+    return due;
+}
 #endif
 
 /* --------------------------------------------------------------------------

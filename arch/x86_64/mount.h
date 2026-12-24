@@ -76,11 +76,15 @@ struct mount_ops {
     int (*fallocate)(struct mount* m, fat32_file_t* file, unsigned mode, uint64_t offset, uint64_t length);
     int64_t (*xattr)(struct mount* m, fat32_file_t* file, unsigned op, const char* name, void* value, uint64_t size, unsigned flags);
     uint64_t max_file_size;
+    struct memory_file* (*cache)(struct mount* m, const fat32_file_t* file, bool create);   /* tmpfs: a file's data is its page cache */
+    int (*open)(struct mount* m, const char* path, fat32_file_t* file, uint64_t flags);   /* overlay: copy-up on open for writing */
 };
 #define MOUNT_NEEDS_BLOCK 1u
 #define MOUNT_POSIX 2u
 #define MOUNT_USER_OK 4u      /* the desktop user may mount it from removable media */
 #define MOUNT_FUSE 8u
+#define MOUNT_USERNS 16u     /* may be mounted by root of a user namespace that owns the mount namespace (FS_USERNS_MOUNT) */
+#define MOUNT_VIRTUAL 32u    /* proc, sysfs, cgroup2, devpts, devtmpfs: a view of the kernel's tree at `subdir` */
 #define MOUNT_F_DEFAULT_PERMISSIONS 1u   /* FUSE: the kernel checks modes */
 #define MOUNT_F_ALLOW_OTHER 2u           /* FUSE: users other than the mounter may enter */
 struct mount {
@@ -101,7 +105,18 @@ struct mount {
     bool detached, dead, created_dir, propagation_shared;
     bool frozen;                       /* its device is a suspended dm device: operations wait at entry (dm.c) */
     struct mount* next;
+    /* mount namespaces (mount.c): */
+    bool virtual_mount;                /* subdir is a kernel path (/proc, /sys, /sys/fs/cgroup/..., /dev/null, ...) */
+    bool file_bind;                    /* a bind mount of a non-directory onto a non-directory */
+    bool locked;                       /* MNT_LOCKED: copied into a less privileged namespace (no umount/move, lock_flags kept) */
+    bool orphan;                       /* a superblock whose own entry was unmounted (on the orphans list) */
+    uint8_t propagation;               /* 0 private, 1 shared, 2 slave, 3 unbindable (shown in mountinfo; nothing propagates) */
+    unsigned sb_users;                 /* superblocks: entries using it (its own included while attached) */
+    unsigned group;                    /* peer group shown as shared:N */
+    uint64_t lock_flags;               /* MS_RDONLY/NOSUID/NODEV/NOEXEC that a locked mount may not drop */
+    struct pid_namespace* pid_view;    /* cont3: proc mounted in a non-initial pid namespace shows that one (retained; proc.c) */
 };
+struct mount* mount_superblock(struct mount* m);   /* the filesystem instance an entry shows (itself for a superblock) */
 void mount_freeze_device(struct block_device* dev, bool freeze);   /* dm suspend/resume: mounts on dev wait / go on */
 /* Lookup helpers for the kernel's policy code (kernel.c hunks). */
 struct mount* mount_find(const char* path, const char** rest);   /* NULL: the root filesystem */

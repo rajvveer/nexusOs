@@ -123,6 +123,7 @@ unsigned block_pci_irq_msix(pci_device_t* pci, void (*handler)(void* context), v
 void block_irq_detach(pci_device_t* pci, unsigned irq, void* context);
 volatile void* block_pci_bar(pci_device_t* pci, unsigned index, uint64_t bytes);
 void block_wait(unsigned line);
+void block_io_probe(bool (*probe)(void*), void* argument);   /* blockio.c: the awaited completion, checked in memory */
 bool block_irq_attach(unsigned line, void (*handler)(void* context), void* context); /* ISA/INTx line (irq.c) */
 volatile void* block_mmio(uint64_t physical, uint64_t bytes); /* uncached mapping (identity, or the MMIO window above 4 GiB) */
 bool block_dma_direct(const void* buffer, uint64_t bytes, uint64_t limit); /* kernel RAM ending below limit: DMA-able as is */

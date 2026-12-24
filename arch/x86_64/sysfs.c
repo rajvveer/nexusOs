@@ -117,6 +117,7 @@ void sysfs_init(void) {
     nodes = (void*)arena_alloc((uint64_t)NODES * sizeof(struct sysfs_node)); if (!nodes) return;
     static const char* const roots[] = {"/sys", "/sys/dev", "/sys/dev/char", "/sys/devices", "/sys/bus", "/sys/class"};
     for (unsigned i = 0; i < 6; i++) node_add(roots[i], DIRECTORY, NONE, NULL);
+    node_add("/sys/fs", DIRECTORY, NONE, NULL); node_add("/sys/fs/cgroup", DIRECTORY, NONE, NULL);   /* listed here, served by cgroup.c */
     static const char* const block_roots[] = {"/sys/block", "/sys/class/block", "/sys/dev/block", "/sys/devices/virtual", "/sys/devices/virtual/block"};
     for (unsigned i = 0; i < 5; i++) node_add(block_roots[i], DIRECTORY, NONE, NULL);   /* listed here, served by blkdev_node.c */
     /* /sys/devices/system/cpu: online/present/possible lists and per-CPU topology (Wine's GetLogicalProcessorInformation) */

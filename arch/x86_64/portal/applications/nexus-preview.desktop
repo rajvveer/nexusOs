@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Preview
+Comment=Aurora pictures and PDF viewer
+Exec=/bin/aurora-app preview %F
+Icon=image-viewer
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/webp;image/x-tga;image/x-portable-pixmap;application/pdf;
+Categories=Graphics;Viewer;
+Terminal=false

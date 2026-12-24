@@ -119,6 +119,25 @@ def wait_status(qmp, status, timeout):
     raise AssertionError('guest never reached ' + status)
 
 
+def other_kernel_media(path):
+    """Boot media of 'another kernel': kernel.bin is a compressed image (arch/x86_64/zimage.py), so the flat image is
+    unpacked, one byte of a .rodata string changed (its build identity - the hibernation kernel identity - changes with it)
+    and packed again (without a KASLR table: it boots at the linked addresses), then put on a floppy or a UEFI ESP."""
+    zimage = module('suspend_zimage', HERE / 'zimage.py')
+    flat = bytearray(zimage.unpack((OUT / 'kernel.bin').read_bytes()))
+    at = flat.index(b'custom kernel development target'); flat[at] ^= 0x20
+    kernel = zimage.pack((OUT / 'zboot.bin').read_bytes(), bytes(flat))
+    if isinstance(kernel, tuple): kernel = kernel[0]   # zimage.pack returns (kernel.bin, flat image) since boot3's M2
+    if options.uefi:
+        staged = path.with_suffix('.bin'); staged.write_bytes(kernel)
+        subprocess.run([sys.executable, '-I', str(ROOT / 'mkuefi.py'), str(OUT / 'BOOTX64.EFI'), str(staged), str(path)], check=True, stdout=subprocess.DEVNULL)
+        staged.unlink()
+    else:
+        stage2 = bytearray((OUT / 'boot2.bin').read_bytes()); struct.pack_into('<H', stage2, 0x7F4, (len(kernel) + 511) // 512)
+        path.write_bytes(((OUT / 'boot.bin').read_bytes() + bytes(stage2) + kernel).ljust(2949120, b'\0'))
+    return path
+
+
 def boot(tag, config, devices=False, root='nvme', extra=(), again=False, floppy=None, files=(), gpu=False):
     """again: boot the same disk once more (hibernation restore), logging to <tag>-again.log; floppy: other boot image."""
     disk = WORK / (tag + '.img'); capture = WORK / (tag + '.wav')
@@ -327,8 +346,7 @@ def hibernate(tag, variant, config='s disk 1'):
             at = AREA_LBA * 512 + header['data_offset'] + header['data_bytes'] // 2
             f.seek(at); data = bytearray(f.read(16)); f.seek(at); f.write(bytes(b ^ 0x5A for b in data))
     elif variant == 'kernel':
-        floppy = WORK / (tag + '-other.img'); image = bytearray((OUT / ('nexus64-uefi.img' if options.uefi else 'nexus64.img')).read_bytes())
-        at = image.index(b'custom kernel development target'); image[at] ^= 0x20; floppy.write_bytes(bytes(image))
+        floppy = other_kernel_media(WORK / (tag + '-other.img'))
     elif variant == 'disk':
         changed = WORK / (tag + '.changed'); changed.write_bytes(b'changed while hibernated\n')
         fatput.main(['fatput', str(disk), 'put', str(changed), 'home/nexus/changed-while-hibernated'])
@@ -436,9 +454,14 @@ def hibernate_swap(tag, variant):
             assert swap_signature(area) == b'SWAPSPACE2', 'the swap signature was not restored'
             for bad in ('KERNEL_FAULT', '[64] FAIL', 'POWER FAIL', 'USER_FAULT', 'NVS test marker LOST'): assert bad not in text, (bad, text[-4000:])
             check_disk(disk, 1)
-            if variant == 'squeeze': assert re.search(r'PM: freeing \d+ pages for the image', saved) and re.search(r'PM: \d+ pages freed', saved), saved[-3000:]
+            how = ''
+            if variant == 'squeeze':   # memory freed into swap for the image, or (timing) the pressure was in swap already
+                freed = re.search(r'PM: freeing \d+ pages for the image', saved) and re.search(r'PM: \d+ pages freed', saved)
+                used_kib = [int(u) for u in re.findall(r'/dev/nvme1n1p1\s+partition\s+\d+\s+(\d+)', saved)]   # /proc/swaps Used
+                assert freed or (used_kib and max(used_kib) >= 256 * 1024), (used_kib, saved[-3000:])
+                how = ' (memory freed into swap first)' if freed else f' (the pressure was in swap already: {max(used_kib) >> 10} MiB used)'
             print(f'PASS {tag}: restored from the swap partition, swapped-out and in-memory pages intact, ACPI NVS restored, SWAPSPACE2 back'
-                  + (' (memory freed into swap first)' if variant == 'squeeze' else ''), flush=True)
+                  + how, flush=True)
         else:
             text = wait_for(vm, serial, r'\[64\] PM: hibernation image discarded', 300)
             text = wait_for(vm, serial, r'\[64\] POWER WAIT sleep-1\b', 300)

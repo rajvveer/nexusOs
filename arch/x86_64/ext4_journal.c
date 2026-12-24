@@ -9,6 +9,7 @@
  * checkpointed (ext4.c quarantine), so replay never overwrites reused blocks and no revoke records
  * are needed. */
 #include "ext4_internal.h"
+#include "kdebug.h"
 #include "../../kernel/string.h"
 
 /* ------------------------------------------------------------------ crc32c */
@@ -117,6 +118,7 @@ static int write_home(struct ext4_buf* b) {
     return 0;
 }
 static struct ext4_buf* get(uint64_t block, bool read) {
+    KDEBUG_IO_OWNED("ext4 metadata");   /* stab3 debug kernel: after block_io_barrier only */
     if (block >= ext4.blocks) { ext4_log("[EXT4] metadata block out of range ", "", block); ext4_fail("block number out of range"); return NULL; }
     struct ext4_buf* b = find(block);
     if (b) {
@@ -356,6 +358,13 @@ int ext4_txn_begin(unsigned credits) {
     if (txn_count + credits > txn_limit || ext4_cache_free_buffers() < credits + 64) {
         int error = ext4_txn_commit();
         if (!error && ext4_cache_free_buffers() < credits + 64 + buffer_count / 4) error = ext4_checkpoint();
+        if (error) { txn_depth--; return error; }
+    } else if (ext4_quarantine_pressure()) {   /* kabi3: make quarantined frees allocatable again */
+        static unsigned pressure_checkpoints;   /* logged at 1, 2, 4, 8, ...: how often this path runs */
+        pressure_checkpoints++;
+        if (!(pressure_checkpoints & (pressure_checkpoints - 1))) ext4_log("[EXT4] quarantine pressure checkpoints ", "", pressure_checkpoints);
+        int error = ext4_txn_commit();
+        if (!error) error = ext4_checkpoint();
         if (error) { txn_depth--; return error; }
     }
     return 0;

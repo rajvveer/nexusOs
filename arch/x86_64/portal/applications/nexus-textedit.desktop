@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Text Editor
+Comment=Aurora text editor with tabs and encodings
+Exec=/bin/aurora-app textedit %F
+Icon=accessories-text-editor
+MimeType=text/plain;text/markdown;text/x-csrc;text/x-chdr;text/x-python;application/json;application/xml;application/x-shellscript;
+Categories=Utility;TextEditor;
+Terminal=false

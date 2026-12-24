@@ -46,9 +46,9 @@ static struct netlink_socket* sockets;   /* open sockets (RLIMIT_NOFILE bounds t
 /* CAP_NET_ADMIN, or the desktop owner: uid 1000 in the initial user and PID namespaces (the local session user, as
  * logind/polkit let the active seat's user configure the network through a network manager - Aurora's Settings
  * configures it through these same interfaces). Sandboxed processes (other namespaces) never qualify. */
-/* NexusOS has no root login: the desktop owner (uid 1000 in the initial user and PID namespaces) administers the
- * network, as acpi.c lets it reboot. It holds CAP_NET_ADMIN for configuration and, unless
- * /proc/sys/net/nexus/owner_raw is 0, CAP_NET_RAW for raw and packet sockets (ping, tcpdump, DHCP clients).
+/* The desktop owner (uid 1000 in the initial user and PID namespaces) holds, unless /proc/sys/net/nexus/owner_raw is
+ * 0, CAP_NET_RAW for raw and packet sockets (ping, tcpdump, DHCP clients). Configuration (CAP_NET_ADMIN) is no longer
+ * implied: the session asks the root service nexus-netd, which authorizes through nexus-polkitd (wave 3).
  * Processes in any other user or PID namespace (sandboxes, containers) and other users need the real capability in
  * the initial user namespace. */
 static bool desktop_owner(struct credentials* who) {
@@ -56,10 +56,12 @@ static bool desktop_owner(struct credentials* who) {
 }
 /* CLONE_NEWNET (namespaces.c): an isolated network namespace has only loopback; every interface, route, firewall,
  * tunnel, sysctl, raw and packet socket belongs to the single initial stack, so nothing there qualifies. */
+/* Network administration is CAP_NET_ADMIN only (wave 3, sec3): the desktop session changes the network through the
+ * root service nexus-netd after authorization by nexus-polkitd (nexus_netd.c), never implicitly. */
 bool netlink_admin(void) {
     if (task_net_namespace()) return false;
     struct credentials* who = credentials_current();
-    return credentials_capable(who, pid_namespace_root()->owner, 12) || desktop_owner(who);
+    return credentials_capable(who, pid_namespace_root()->owner, 12);
 }
 bool net_raw_capable(void) {
     if (task_net_namespace()) return false;
@@ -150,6 +152,13 @@ static bool queue_bytes(struct netlink_socket* nl, const uint8_t* data, unsigned
     if (nl->tail) nl->tail->next = d; else nl->head = d;
     nl->tail = d; nl->count++; nl->queued += size;
     return true;
+}
+/* mqueue.c mq_notify(SIGEV_THREAD): glibc's 32-byte cookie as one datagram to its netlink socket (size 0: is it one). */
+int netlink_send_raw(struct open_file* description, const void* data, unsigned size) {
+    struct netlink_socket* nl = fd_object(description, &netlink_operations); if (!nl) return -9;
+    if (!size) return 0;
+    if (!queue_bytes(nl, data, size, true, false)) return -105;
+    wake(nl); return 0;
 }
 void nl_send(struct netlink_socket* nl, struct nl_builder* b) {
     if (b->overflow) return;
@@ -743,8 +752,8 @@ static int64_t netlink_send(struct netlink_socket* nl, const struct iovec64* vec
         else if (nl->protocol == NETLINK_GENERIC) {
             int error = genl_request(nl, &header, payload, length);
             if (error < 0) nl_send_error(nl, &header, error); else if (!error && (header.flags & NLM_F_ACK)) nl_send_error(nl, &header, 0);
-        } else if (nl->protocol == NETLINK_NETFILTER) {
-            int error = nfnl_request(nl, &header, payload, length, &nl->batch_active, &nl->batch_seq);
+        } else if (nl->protocol == NETLINK_NETFILTER) {   /* Linux nfnetlink_rcv: CAP_NET_ADMIN for every message (was: none) */
+            int error = netlink_admin() ? nfnl_request(nl, &header, payload, length, &nl->batch_active, &nl->batch_seq) : -1;
             if (error < 0) nl_send_error(nl, &header, error); else if (!error && (header.flags & NLM_F_ACK)) nl_send_error(nl, &header, 0);
         } else if (nl->protocol == NETLINK_SOCK_DIAG) nl_send_error(nl, &header, -95);
         offset += ((uint64_t)header.len + 3) & ~3ULL;
@@ -798,6 +807,7 @@ static void netlink_release(void* object) {
     struct netlink_socket* nl = object;
     for (struct netlink_socket** link = &sockets; *link; link = &(*link)->next) if (*link == nl) { *link = nl->next; break; }
     if (nl->protocol == NETLINK_GENERIC) nl80211_socket_closed(nl);          /* Wi-Fi frame registrations, socket owners */
+    { void nf_socket_closed(const void* nl); nf_socket_closed(nl); }          /* stab3: its unfinished nf_tables batch */
     while (nl->head) { struct nl_datagram* d = nl->head; nl->head = d->next; arena_free((uint64_t)d, d->charge); }
     page_free((uint64_t)nl);
 }

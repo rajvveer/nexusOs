@@ -325,9 +325,14 @@ static bool url_scheme(const char* text){
 }
 static int open_url(const char* url){
     if(strncasecmp(url,"http://",7)&&strncasecmp(url,"https://",8)){fprintf(stderr,"xdg-open: no application handles %s\n",url);return 3;}
-    static const char* const files[]={"/nexus/chrome-desktop-gpu.args","/nexus/chrome-desktop.args","/nexus/apps/firefox.args"};
+    static const char* files[]={"/nexus/chrome-desktop-gpu.args","/nexus/chrome-desktop.args","/nexus/apps/firefox.args"};
+    {   /* System Settings > Default Apps: a user who chose Firefox (~/.config/mimeapps.list) gets it first (desk3) */
+        const char* home=getenv("HOME");char list[512],line[256];bool firefox=false;snprintf(list,sizeof(list),"%s/.config/mimeapps.list",home&&home[0]=='/'?home:"/home/nexus");
+        FILE* m=fopen(list,"re");if(m){while(fgets(line,sizeof(line),m))if(!strncmp(line,"x-scheme-handler/https=",23)&&strstr(line,"firefox"))firefox=true;fclose(m);}
+        if(firefox){files[0]="/nexus/apps/firefox.args";files[2]="/nexus/chrome-desktop-gpu.args";}
+    }
     for(unsigned i=0;i<sizeof(files)/sizeof(*files);i++){
-        if(!i&&access("/dev/dri/renderD128",R_OK|W_OK))continue;
+        if(strstr(files[i],"-gpu.")&&access("/dev/dri/renderD128",R_OK|W_OK))continue;
         FILE* file=fopen(files[i],"re");if(!file)continue;
         static char lines[64][4096];char* args[66];int count=0,program=-1;
         for(int n=0;n<64&&fgets(lines[n],sizeof(lines[n]),file);n++){char* line=lines[n];line[strcspn(line,"\r\n")]=0;
@@ -350,6 +355,8 @@ int main(int argc,char** argv){
     if(url_scheme(argv[1]))return open_url(argv[1]);
     char cwd[PATH_MAX];bool valid=getcwd(cwd,sizeof(cwd))&&local_file(argv[1],cwd,package,sizeof(package));
     if(!valid){strcpy(package,"Local file");fail("Only local package paths or local file:// URLs are accepted.");}
+    {size_t n=strlen(package);if(valid&&(n<4||strcasecmp(package+n-4,".deb"))&&!windows_file(package)&&!access("/bin/aurora-app",X_OK)){   /* any other local file: its default application (aurora_mime.h, desk3) */
+        execl("/bin/aurora-app","aurora-app","open",package,(char*)NULL);perror("aurora-app open");return 4;}}
     if(valid&&!access("/usr/bin/wine",X_OK)&&windows_file(package)){printf("[64] NEXUS OPEN WINDOWS path=%s\n",package);fflush(stdout);
         execl("/usr/bin/wine","wine","start","/unix",package,(char*)NULL);perror("Start Windows program with Wine");return 127;}
     display=wl_display_connect(NULL);if(!display){perror("Connect to Nexus desktop");return 3;}

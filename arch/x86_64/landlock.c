@@ -354,6 +354,10 @@ static int64_t check_net(const struct domain* d, uint64_t fd, uint64_t address, 
 int64_t landlock_check(struct registers* r) {
     struct domain* d = domain_of(task_tid()); if (!d) return 0;
     switch (r->rax) {
+    /* Linux hook_sb_mount/move_mount/sb_umount/sb_remount/sb_pivotroot: a Landlock-restricted thread may not change
+     * the mount topology (a bind mount would sidestep its path rules) - sec3 audit; mount(2), umount2, pivot_root and
+     * the new mount API (open_tree, move_mount, fsopen, fsconfig, fsmount, fspick, mount_setattr) */
+    case 165: case 166: case 155: case 428: case 429: case 430: case 431: case 432: case 433: case 442: return handles_fs(d) ? -1 : 0;
     case 2: return check_open(d, (uint64_t)-100, r->rdi, r->rsi);
     case 85: return check_open(d, (uint64_t)-100, r->rdi, 0x241);
     case 257: return check_open(d, r->rdi, r->rsi, r->rdx);

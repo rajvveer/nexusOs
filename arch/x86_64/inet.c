@@ -55,6 +55,7 @@ struct inet_socket {
     uint32_t observed_ready, observed_sequence;
     unsigned observed_space;
     struct datagram *received, *received_tail, *transmit, *transmit_tail, *errors, *errors_tail;
+    struct datagram* corked;   /* kabi3: a UDP datagram MSG_MORE is still filling (Linux up->pending) */
     uint64_t transmit_retry;
     unsigned receive_limit, send_limit, receive_used, send_used, datagram_sequence;
     int error;
@@ -63,8 +64,9 @@ struct inet_socket {
     bool datagram;                         /* kind != KIND_STREAM */
     bool read_closed, write_closed, nodelay, reset_close, connecting, orphan, broadcast, bound_set, receive_errors;
     uint32_t stream_receive, stream_send, keep_idle, keep_interval, keep_count;
-    bool keepalive, listening, reuse_address, reuse_port;
+    bool keepalive, listening, reuse_address, reuse_port, oob_inline;   /* kabi3: oob_inline (SO_OOBINLINE) */
     bool isolated;                         /* created in an isolated network namespace (CLONE_NEWNET): loopback only */
+    uint16_t netns;                        /* cont3: its network namespace slot (loopback isolation, loopback_netns_check) */
     tcp_conn_t* listener;
     uint32_t owner;
     /* options */
@@ -104,6 +106,7 @@ uint32_t inet_ready(struct inet_socket* s) {
     if (c->rx_len) result |= 1;
     if (!c->active || (s->write_closed && (s->read_closed || c->closed))) result |= 16;
     if (s->write_closed || !c->active || tcp_send_space(c)) result |= 4;
+    if (c->active && !c->connected) result &= ~4U;   /* kabi3: no POLLOUT before the handshake ends (Linux tcp_poll, SYN_SENT) */
     return result;
 }
 static void changed(struct inet_socket* s) {
@@ -139,6 +142,9 @@ static int checksum_place(struct inet_socket* s, uint8_t* data, unsigned length,
 static int transmit_one(struct inet_socket* s, struct datagram* packet) {
     bool v6 = !is4(&packet->peer);
     struct ip6_send_options o; ip6_options_default(&o);
+    struct ip6a source;   /* kabi3: o.source points here until ip6_send - it was declared in the block below and went out of
+                           * scope while still in use (the bound source of an IPv6 socket became stack garbage: wrong
+                           * source/checksum, the datagram dropped - LTP recvmsg02 hung on [::1]) */
     o.oif = packet->ifindex ? packet->ifindex : s->bound_dev;
     o.mark = s->mark; o.socket = s;
     bool multicast = v6 ? ip6a_multicast(&packet->peer) : (v4(&packet->peer) >> 28) == 14;
@@ -149,7 +155,7 @@ static int transmit_one(struct inet_socket* s, struct datagram* packet) {
         o.mc_loop = s->mc_loop6;
         if (multicast && !o.oif) o.oif = s->mcast_if6;
         if (!o.oif && (ip6a_linklocal(&packet->peer) || (multicast && ip6a_mc_scope(&packet->peer) <= 2))) o.oif = packet->peer_scope;
-        struct ip6a source = !ip6a_any(&packet->local) ? packet->local : s->bound;
+        source = !ip6a_any(&packet->local) ? packet->local : s->bound;
         if (!ip6a_any(&source) && !is4(&source)) o.source = &source;
         o.flowlabel = s->flowinfo & 0xFFFFF;
     } else {
@@ -245,6 +251,7 @@ static void stop_listening(struct inet_socket* s) {
     s->listener = NULL; s->listening = false;
 }
 void inet_close(struct inet_socket* s) {
+    if (s->corked) { arena_free((uint64_t)s->corked, s->corked->charge); s->corked = NULL; }   /* kabi3: udp_flush_pending_frames */
     while (s->received) { struct datagram* packet = s->received; s->received = packet->next; arena_free((uint64_t)packet, packet->charge); }
     while (s->errors) { struct datagram* packet = s->errors; s->errors = packet->next; arena_free((uint64_t)packet, packet->charge); }
     s->errors_tail = NULL;
@@ -287,7 +294,7 @@ static int create(uint64_t family, uint64_t type, uint64_t protocol) {
     s->family = (uint8_t)family; s->kind = kind; s->protocol = (uint8_t)(kind == KIND_STREAM ? 6 : kind == KIND_DGRAM ? 17 : protocol);
     s->datagram = kind != KIND_STREAM; s->receive_limit = s->send_limit = 262144;
     s->keep_idle = 7200; s->keep_interval = 75; s->keep_count = 9;   /* Linux defaults */
-    s->owner = task_kernel_uid(); s->isolated = task_net_namespace() != 0;
+    s->owner = task_kernel_uid(); s->isolated = task_net_namespace() != 0; s->netns = (uint16_t)task_net_namespace();
     s->ttl = -1; s->unicast_hops = -1; s->mcast_hops = 1; s->mcast_ttl = 1; s->mc_loop4 = s->mc_loop6 = true; s->mc_all = s->mc_all6 = true;
     s->pmtudisc4 = 1; s->pmtudisc6 = 1; s->checksum_offset = kind == KIND_RAW && family == AF_INET6 && protocol == IPPROTO_ICMPV6 ? 2 : -1;
     s->v6only = family == AF_INET6 && sysctl_bindv6only; s->hdrincl = kind == KIND_RAW && protocol == IPPROTO_RAW;
@@ -349,6 +356,8 @@ static uint16_t unused_port(struct inet_socket* s) {
 /* ---- socket addresses ---- */
 struct endpoint { struct ip6a address; uint32_t scope, flowinfo; uint16_t port, family; };
 static int address_load(struct inet_socket* s, uint64_t pointer, uint64_t size, struct endpoint* out, bool sending) {
+    if ((int32_t)size < 0 || (uint32_t)size > 128) return -22;   /* kabi3: Linux move_addr_to_kernel (int length, sockaddr_storage) */
+    size = (uint32_t)size;
     if (size < 2) return -22;
     if (!accessible(pointer, size < 28 ? size : 28, false)) return -14;
     uint16_t family; copy_from_user(&family, (void*)pointer, 2);
@@ -386,6 +395,7 @@ static int address_copy(struct inet_socket* s, uint64_t pointer, uint32_t capaci
 static int address_output(struct inet_socket* s, uint64_t pointer, uint64_t size_pointer, bool peer) {
     if (peer && (s->datagram ? !s->remote_port && !(s->kind == KIND_RAW && !wildcard(&s->remote)) : !s->connection || !s->connection->connected || !s->connection->active)) return -107;
     if (!accessible(size_pointer, 4, true)) return -14;
+    if ((int32_t)uget32(size_pointer) < 0) return -22;   /* kabi3: Linux move_addr_to_user */
     uint32_t written;
     int error = address_copy(s, pointer, uget32(size_pointer), peer ? &s->remote : &s->local, peer ? s->remote_scope : s->local_scope,
                              s->kind == KIND_RAW ? 0 : peer ? s->remote_port : s->local_port, &written);
@@ -432,10 +442,31 @@ static uint64_t deadline_after(uint64_t timeout) {
     if (!timeout) return 0;
     uint64_t now = native_clock_ns(); return timeout > ~0ULL - now ? ~0ULL : now + timeout;
 }
+/* ---- cont3 loopback isolation BEGIN ----
+ * Network namespaces share the one loopback device here (no per-namespace stack yet): a socket may only reach loopback
+ * ports whose listening (stream) or bound (datagram) sockets belong to its own namespace - otherwise ECONNREFUSED, so
+ * the services of two namespaces never see each other's 127.0.0.1. The port space stays shared: a port bound in one
+ * namespace is EADDRINUSE in another. */
+static int loopback_netns_check(const struct inet_socket* s, const struct endpoint* e) {
+    bool loopback = is4(&e->address) ? (v4(&e->address) >> 24) == 0x7F : ip6a_loopback(&e->address);
+    if (!loopback || !e->port || s->kind == KIND_RAW) return 0;
+    bool other = false;
+    for (struct inet_socket* o = sockets; o; o = o->next) {
+        if (o == s || o->orphan || o->local_port != e->port || o->kind != s->kind) continue;
+        if (s->kind == KIND_STREAM && !o->listening) continue;
+        if (o->netns == s->netns) return 0;
+        other = true;
+    }
+    return other ? -111 : 0;
+}
+/* ---- cont3 loopback isolation END ---- */
 /* May `s` send to `e`? 0 or -errno (Linux ip_route_connect / ip6_dst_lookup errors). */
 static int route_check(struct inet_socket* s, struct endpoint* e) {
+    { int refused = loopback_netns_check(s, e); if (refused) return refused; }   /* cont3 loopback isolation */
     /* CLONE_NEWNET (process.c, namespaces.c): an isolated network namespace has only loopback - no route anywhere else.
      * Every outbound path (connect, sendto/sendmsg with or without a destination, ping and raw sockets) is routed here. */
+    if (is4(&e->address) && !v4(&e->address))   /* kabi3: 0.0.0.0 is this host (Linux ip_route_connect: the bound source, else loopback) */
+        e->address = ip6a_from4(is4(&s->bound) && v4(&s->bound) ? v4(&s->bound) : 0x7F000001U);
     if (net_isolated(s) && !(is4(&e->address) ? (v4(&e->address) >> 24) == 0x7F : ip6a_loopback(&e->address) || ip6a_any(&e->address)))
         return -101;   /* ENETUNREACH */
     if (is4(&e->address)) {
@@ -823,6 +854,44 @@ static int64_t datagram_send(struct inet_socket* s, const struct iovec64* vector
         if (total + headers > mtu) return -90;
     }
     if (s->kind != KIND_RAW && !s->local_port && !(s->local_port = unused_port(s))) return -11;
+    /* kabi3: MSG_MORE corks a UDP datagram (Linux udp_sendmsg up->pending): later sends append to it (their destination
+     * is the first one's) and the first send without MSG_MORE transmits the whole datagram (LTP send02). */
+    struct datagram* corked = s->kind == KIND_DGRAM ? s->corked : NULL;
+    if (corked || (s->kind == KIND_DGRAM && (flags & MORE))) {
+        uint64_t before = corked ? corked->length : 0;
+        if (before + total > limit) return -90;
+        if (!iov_access(vectors, count, 0, total, false)) return -14;
+        unsigned size = datagram_charge((unsigned)(before + total));
+        struct datagram* packet = (void*)arena_alloc(size); if (!packet) return -12;
+        if (corked) memcpy(packet, corked, sizeof(*packet) + before);
+        else {
+            memset(packet, 0, sizeof(*packet));
+            packet->peer = e.address; packet->peer_scope = e.scope; packet->port = e.port; packet->send_hops = -1; packet->send_tclass = -1;
+            if (control) {
+                if (control->has_source) packet->local = control->source;
+                packet->ifindex = control->ifindex; packet->send_hops = (int16_t)control->hops; packet->send_tclass = (int16_t)control->tclass;
+                packet->send_dontfrag = control->dontfrag;
+            }
+        }
+        packet->next = NULL; packet->length = (uint32_t)(before + total); packet->charge = size;
+        iov_copy(vectors, count, 0, packet->data + before, (unsigned)total, true);
+        if (corked) arena_free((uint64_t)corked, corked->charge);
+        s->corked = packet;
+        if (flags & MORE) return (int64_t)total;
+        uint64_t until = deadline_after(s->send_timeout);
+        while (s->send_used > s->send_limit || size > s->send_limit - s->send_used) {   /* (the datagram stays corked meanwhile) */
+            if (flags & DONTWAIT) return -11;
+            error = task_wait_until(s, until); if (error) return error == -110 ? -11 : error;
+            if (s->error) return -take_error(s);
+            if (s->write_closed) return -32;
+        }
+        packet = s->corked; s->corked = NULL;
+        if (!packet) return -32;
+        packet->deadline = deadline_after(5000000000ULL);
+        if (s->transmit_tail) s->transmit_tail->next = packet; else s->transmit = packet;
+        s->transmit_tail = packet; s->send_used += packet->charge;
+        flush_datagrams(s); changed(s); return (int64_t)total;
+    }
     unsigned charge = datagram_charge((unsigned)total); uint64_t deadline = deadline_after(s->send_timeout);
     while (s->send_used > s->send_limit || charge > s->send_limit - s->send_used) {
         if (flags & DONTWAIT) return -11;
@@ -940,6 +1009,8 @@ static int64_t datagram_read(struct inet_socket* s, const struct iovec64* vector
 }
 int64_t inet_vectors(struct inet_socket* s, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
     if (s->datagram) return write ? datagram_send(s, vectors, count, total, flags, NULL, NULL) : total ? datagram_read(s, vectors, count, total, flags, NULL) : 0;
+    if (!write && (flags & ERROR_QUEUE)) return -11;   /* kabi3: tcp_recvmsg -> inet_recv_error: nothing queued */
+    if (!write && (flags & 1)) return -22;              /* kabi3: MSG_OOB with no urgent byte pending (tcp_recv_urg) */
     if (flags & ~(DONTWAIT | NOSIGNAL | (write ? MORE | CONFIRM : PEEK | WAITALL | 0x40000000U))) return -95;
     if (total > 0x7FFFF000) total = 0x7FFFF000;
     if (!total) return 0;
@@ -1068,7 +1139,7 @@ static struct netdev* multicast_device(const struct ip6a* group, unsigned ifinde
     return netdev_eth0 ? netdev_eth0 : netdev_lo;
 }
 static int membership_device(struct inet_socket* s, const struct ip6a* group, unsigned ifindex, uint32_t interface_address, struct netdev** out) {
-    if (!s->datagram) return -92;   /* ENOPROTOOPT on stream sockets (Linux: EINVAL for some; glibc users test datagram) */
+    if (!s->datagram && !is4(group)) return -92;   /* ENOPROTOOPT on IPv6 stream sockets; kabi3: IPv4 TCP may join (Linux ip_mc_join_group; LTP accept02) */
     if (is4(group) ? (v4(group) >> 28) != 14 : !ip6a_multicast(group)) return -22;
     struct netdev* dev = multicast_device(group, ifindex, interface_address);
     if (!dev || !dev->present) return -19;
@@ -1208,6 +1279,12 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
         if (!net_raw_capable()) return -1;
         if (number < 0 || (number && !netdev_by_index((unsigned)number))) return -19;
         s->bound_dev = (unsigned)number; return 0;
+    }
+    if (level == 1 && (name == 32 || name == 33)) {   /* kabi3: SO_SNDBUFFORCE / SO_RCVBUFFORCE: CAP_NET_ADMIN, negative = 0 */
+        if (get) return -92;
+        if (!netlink_admin()) return -1;
+        if (number < 0) number = 0;
+        name -= 25;   /* then as SO_SNDBUF / SO_RCVBUF */
     }
     if (level == 0 && name == 11 && s->datagram) {   /* IP_RECVERR */
         if (get) number = s->receive_errors;
@@ -1425,6 +1502,8 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
         } else if (name == 2 || name == 15) {   /* SO_REUSEADDR / SO_REUSEPORT: honoured by bind() (port_used) */
             bool* target = name == 2 ? &s->reuse_address : &s->reuse_port;
             if (get) number = *target; else *target = number != 0;
+        } else if (name == 10) {   /* kabi3: SO_OOBINLINE (urgent bytes are delivered in the stream here either way) */
+            if (get) number = s->oob_inline; else s->oob_inline = number != 0;
         } else if (name == 36) {   /* SO_MARK */
             if (get) number = (int32_t)s->mark;
             else { if (!netlink_admin()) return -1; s->mark = (uint32_t)number; }
@@ -1445,7 +1524,10 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
             default: return -92;
             }
         } else return -92;
-    } else return -92;
+    } else {   /* kabi3: Linux ip_getsockopt answers another level with EOPNOTSUPP (IPv6: ENOPROTOOPT) */
+        bool own = s->datagram ? (level == 17 && s->kind == KIND_DGRAM) || (level == 255 && s->kind == KIND_RAW) : level == 6;
+        return get && s->family == AF_INET && !own ? -95 : -92;
+    }
 out:
     if (!get) return 0;
     if (size == 4) memcpy(value, &number, 4);
@@ -1480,8 +1562,9 @@ static int listen_socket(struct inet_socket* s, int64_t backlog) {
     changed(s); return 0;
 }
 static int64_t accept_socket(struct inet_socket* s, uint64_t address, uint64_t size_address, uint64_t flags, uint64_t status) {
-    if (!s->listening) return -22;
     if (flags & ~(0x800ULL | 0x80000ULL)) return -22;
+    if (s->datagram) return -95;   /* kabi3: sock_no_accept (LTP accept01) */
+    if (!s->listening) return -22;
     if (address && !accessible(size_address, 4, true)) return -14;
     uint64_t deadline = deadline_after(s->receive_timeout);
     tcp_conn_t* c;
@@ -1513,7 +1596,7 @@ static int64_t accept_socket(struct inet_socket* s, uint64_t address, uint64_t s
     n->connection = c; n->local = n->bound = local; n->local_scope = n->bound_scope = local_scope; n->local_port = s->local_port;
     n->remote = remote; n->remote_scope = remote_scope; n->remote_port = c->remote_port;
     n->bound_set = true; n->nodelay = s->nodelay; n->keepalive = s->keepalive; n->bound_dev = s->bound_dev; n->mark = s->mark;
-    n->reuse_address = s->reuse_address; n->reuse_port = s->reuse_port; n->owner = s->owner; n->isolated = s->isolated;
+    n->reuse_address = s->reuse_address; n->reuse_port = s->reuse_port; n->owner = s->owner; n->isolated = s->isolated; n->netns = s->netns;
     n->ttl = s->ttl; n->unicast_hops = s->unicast_hops; n->mcast_hops = s->mcast_hops; n->mcast_ttl = s->mcast_ttl; n->tos = s->tos; n->tclass = s->tclass;
     n->pmtudisc4 = s->pmtudisc4; n->pmtudisc6 = s->pmtudisc6; n->checksum_offset = -1; n->mc_loop4 = n->mc_loop6 = true;
     tcp_set_nodelay(c, n->nodelay); tcp_set_keepalive(c, n->keepalive, n->keep_idle, n->keep_interval, n->keep_count);
@@ -1538,6 +1621,10 @@ int64_t inet_socket_call(struct inet_socket* s, uint64_t status, struct register
         if (s->listening) {   /* Linux: SHUT_RD / SHUT_RDWR stop a listener and blocked accept() calls fail (EINVAL) */
             if (r->rsi != 1) { stop_listening(s); task_wake_channel(s); changed(s); }
             return 0;
+        }
+        if (s->connection && !s->connection->connected && s->connection->active && !s->connection->closed) {
+            /* kabi3: a connect in progress (SYN_SENT): Linux inet_shutdown disconnects - the connect fails with ECONNRESET */
+            tcp_reset(s->connection); task_wake_channel(s); changed(s); return 0;
         }
         if (!s->connection || !s->connection->connected) return -107;
         if (r->rsi != 1) { s->read_closed = true; tcp_shutdown_read(s->connection); }
@@ -1567,20 +1654,23 @@ int64_t inet_socket_call(struct inet_socket* s, uint64_t status, struct register
             }
             return result;
         }
-        if (write && r->r8) {
-            struct endpoint address; int error = address_load(s, r->r8, r->r9, &address, true); if (error) return error;
+        if (write && r->r8) {   /* kabi3: TCP ignores the destination (Linux __sys_sendto copies it, tcp_sendmsg does not use it) */
+            if ((int32_t)r->r9 < 0 || (uint32_t)r->r9 > 128) return -22;
+            if ((uint32_t)r->r9 && !accessible(r->r8, (uint32_t)r->r9, false)) return -14;
         }
         struct iovec64 vector = {r->rsi, r->rdx};
         int64_t result = inet_vectors(s, &vector, 1, r->rdx, write, flags);
         if (!write && result >= 0 && r->r8) {
             if (!accessible(r->r9, 4, true)) return -14;
+            if ((int32_t)uget32(r->r9) < 0) return -22;   /* kabi3: move_addr_to_user */
             uput32(r->r9, 0);
         }
         return result;
     }
     if (!accessible(r->rsi, sizeof(struct message64), !write)) return -14;
     struct message64 message; copy_from_user(&message, (void*)r->rsi, sizeof(message));
-    if (message.count > 1024) return -22;
+    if (message.name && (int32_t)message.name_size < 0) return -22;   /* kabi3: Linux __copy_msghdr */
+    if (message.count > 1024) return -90;                              /* kabi3: UIO_MAXIOV: EMSGSIZE */
     struct endpoint address; struct send_control control;
     if (write) {
         int error = parse_control(s, message.control, message.control_size, &control); if (error) return error;
@@ -1608,6 +1698,11 @@ int64_t inet_ioctl(struct inet_socket* s, uint64_t command, uint64_t argument) {
         if (!accessible(argument, 4, true)) return -14;
         int value = s->datagram ? (int)(s->transmit ? s->transmit->length : 0) : s->connection ? (int)s->connection->tx_len : 0;
         return uput32(argument, (uint32_t)value);
+    }
+    if (command == 0x8905) {   /* kabi3: SIOCATMARK - TCP only (no urgent data here: never at the mark); others ENOTTY (LTP sockioctl01) */
+        if (s->datagram) return -25;
+        if (!accessible(argument, 4, true)) return -14;
+        return uput32(argument, 0);
     }
     return netif_ioctl_family(s->family, command, argument);
 }

@@ -33,4 +33,9 @@ extern const struct settings_page settings_a11y;
 extern const struct settings_page settings_sound;
 extern const struct settings_page settings_upgrade;
 extern const struct settings_page settings_appearance;
+extern const struct settings_page settings_privacy;
+extern const struct settings_page settings_datetime;
+extern const struct settings_page settings_defaults;
+extern const struct settings_page settings_startup;
+extern const struct settings_page settings_storage;
 #endif

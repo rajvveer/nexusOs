@@ -9,7 +9,8 @@
  *   portal-test openuri URI                  OpenURI.OpenURI
  *   portal-test openfile PATH                OpenURI.OpenFile (a descriptor of PATH: its content type picks the handler)
  *   portal-test notify TITLE BODY            Notification.AddNotification
- *   portal-test hostile                      malformed calls to the frontend and straight to the Aurora backend */
+ *   portal-test hostile                      malformed calls to the frontend and straight to the Aurora backend
+ *   portal-test screencast-restore | remotedesktop   ScreenCast restore tokens / RemoteDesktop (tests/test_aurora_remotedesktop.py) */
 #define _GNU_SOURCE
 #include <dbus/dbus.h>
 #include <errno.h>
@@ -52,11 +53,20 @@ static DBusMessage* call(DBusMessage* m, char* error, size_t size) {
     if (!r) { snprintf(error, size, "%s: %s", e.name ? e.name : "?", e.message ? e.message : ""); dbus_error_free(&e); }
     return r;
 }
-static char request_path[256]; static bool responded; static dbus_uint32_t response_code;
+static char request_path[256]; static bool responded; static dbus_uint32_t response_code; static char response_token[96]; static int response_streams;
+static dbus_uint32_t response_devices, response_node;   /* RemoteDesktop.Start: devices, the first stream's node */
 static DBusHandlerResult filter(DBusConnection* c, DBusMessage* m, void* data) {
     (void)c; (void)data;
     if (dbus_message_is_signal(m, "org.freedesktop.portal.Request", "Response") && !strcmp(dbus_message_get_path(m), request_path)) {
         DBusMessageIter it; dbus_message_iter_init(m, &it); dbus_message_iter_get_basic(&it, &response_code); responded = true; dump("RESPONSE", m);
+        response_token[0] = 0; response_streams = 0; response_devices = 0; response_node = 0; DBusMessageIter dict, entry, v;   /* ScreenCast.Start: restore_token, streams */
+        if (dbus_message_iter_next(&it) && dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_ARRAY) for (dbus_message_iter_recurse(&it, &dict); dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY; dbus_message_iter_next(&dict)) {
+            const char* key; dbus_message_iter_recurse(&dict, &entry); dbus_message_iter_get_basic(&entry, &key); dbus_message_iter_next(&entry); dbus_message_iter_recurse(&entry, &v);
+            if (!strcmp(key, "restore_token") && dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_STRING) { const char* s; dbus_message_iter_get_basic(&v, &s); snprintf(response_token, sizeof(response_token), "%s", s); }
+            if (!strcmp(key, "streams") && dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_ARRAY) { DBusMessageIter a, st; for (dbus_message_iter_recurse(&v, &a); dbus_message_iter_get_arg_type(&a) == DBUS_TYPE_STRUCT; dbus_message_iter_next(&a)) {
+                if (!response_streams++) { dbus_message_iter_recurse(&a, &st); if (dbus_message_iter_get_arg_type(&st) == DBUS_TYPE_UINT32) dbus_message_iter_get_basic(&st, &response_node); } } }
+            if (!strcmp(key, "devices") && dbus_message_iter_get_arg_type(&v) == DBUS_TYPE_UINT32) dbus_message_iter_get_basic(&v, &response_devices);
+        }
     } else if (dbus_message_is_signal(m, "org.freedesktop.portal.Settings", "SettingChanged")) dump("SETTING-CHANGED", m);
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
 }
@@ -85,6 +95,130 @@ static void dict_entry_ay(DBusMessageIter* dict, const char* key, const char* pa
     dbus_message_iter_open_container(&e, DBUS_TYPE_VARIANT, "ay", &v); dbus_message_iter_open_container(&v, DBUS_TYPE_ARRAY, "y", &a);
     const char* bytes = path; dbus_message_iter_append_fixed_array(&a, DBUS_TYPE_BYTE, &bytes, (int)strlen(path) + 1);
     dbus_message_iter_close_container(&v, &a); dbus_message_iter_close_container(&e, &v); dbus_message_iter_close_container(dict, &e);
+}
+static void dict_entry_u(DBusMessageIter* dict, const char* key, dbus_uint32_t value) {
+    DBusMessageIter e, v; dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &e); dbus_message_iter_append_basic(&e, DBUS_TYPE_STRING, &key);
+    dbus_message_iter_open_container(&e, DBUS_TYPE_VARIANT, "u", &v); dbus_message_iter_append_basic(&v, DBUS_TYPE_UINT32, &value); dbus_message_iter_close_container(&e, &v); dbus_message_iter_close_container(dict, &e);
+}
+/* portal-test screencast-restore: ScreenCast with persist_mode 2 (the picker asks), then again with the restore token it
+ * returned (no picker: the same source at once), then the used token again (refused: the picker asks again) - desk3. */
+static bool screencast_once(const char* restore, int picker_seconds, char* token_out, size_t size, int* streams) {
+    char error[600], session[300], sender[128], stok[40]; static int n; snprintf(stok, sizeof(stok), "s%ld_%d", (long)getpid(), ++n);
+    snprintf(sender, sizeof(sender), "%s", dbus_bus_get_unique_name(bus) + 1); for (char* p = sender; *p; p++) if (*p == '.') *p = '_';
+    snprintf(session, sizeof(session), "/org/freedesktop/portal/desktop/session/%s/%s", sender, stok);
+    for (int step = 0; step < 3; step++) {
+        const char* tok = token(); expect_request(tok); DBusMessage* m; DBusMessageIter it, dict; const char* sp = session; const char* parent = "";
+        static const char* const methods[] = {"CreateSession", "SelectSources", "Start"};
+        m = dbus_message_new_method_call(DEST, OBJ, "org.freedesktop.portal.ScreenCast", methods[step]); dbus_message_iter_init_append(m, &it);
+        if (step) dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sp);
+        if (step == 2) dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
+        dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict); dict_entry_s(&dict, "handle_token", tok);
+        if (step == 0) dict_entry_s(&dict, "session_handle_token", stok);
+        if (step == 1) { dict_entry_u(&dict, "types", 1); dict_entry_u(&dict, "persist_mode", 2); if (restore && *restore) dict_entry_s(&dict, "restore_token", restore); }
+        dbus_message_iter_close_container(&it, &dict);
+        DBusMessage* r = call(m, error, sizeof(error)); if (!r) { out("SCREENCAST %s ERROR %s", methods[step], error); return false; } dbus_message_unref(r);
+        wait_response(step == 2 ? picker_seconds : 20);
+        if (!responded || response_code) { out("SCREENCAST %s response=%u", methods[step], responded ? response_code : 99); return false; }
+    }
+    snprintf(token_out, size, "%s", response_token); *streams = response_streams;
+    DBusMessage* close = dbus_message_new_method_call(DEST, session, "org.freedesktop.portal.Session", "Close"); DBusMessage* r = call(close, error, sizeof(error)); if (r) dbus_message_unref(r);
+    return true;
+}
+static int screencast_restore(void) {
+    char first[96] = "", second[96] = "", third[96] = ""; int s1 = 0, s2 = 0, s3 = 0; uint64_t t0;
+    bool ok1 = screencast_once(NULL, 120, first, sizeof(first), &s1); out("SCREENCAST FIRST ok=%d streams=%d token=%s", ok1, s1, first[0] ? first : "-");
+    if (!ok1 || !first[0]) return 1;
+    t0 = ms(); bool ok2 = screencast_once(first, 15, second, sizeof(second), &s2); out("SCREENCAST RESTORED ok=%d streams=%d ms=%llu new_token=%d", ok2, s2, (unsigned long long)(ms() - t0), second[0] && strcmp(second, first) != 0);
+    t0 = ms(); bool ok3 = screencast_once(first, 120, third, sizeof(third), &s3); out("SCREENCAST REUSED ok=%d streams=%d ms=%llu", ok3, s3, (unsigned long long)(ms() - t0));
+    return ok2 ? 0 : 1;
+}
+/* portal-test remotedesktop: RemoteDesktop (keyboard + pointer) sharing the screen too (ScreenCast.SelectSources on the
+ * same session), persist_mode 2. Run 1 (the picker asks): the dock's Calculator clicked by absolute position (1120,1040),
+ * its window (60,84) dragged by relative motion (+300,+150), a wheel step, TextEdit started on /home/nexus/rdtest.txt
+ * and typed into (keycodes "remote", keysyms "OK!") and saved with Ctrl+S, hostile calls. Run 2 with the restore
+ * token: no picker; Shift pressed and left down when the session closes (the backend releases it) - desk3. */
+static bool rd_session(const char* restore, int picker_seconds, char* session, size_t size) {
+    char error[600], sender[128], stok[40]; static int n; snprintf(stok, sizeof(stok), "rd%ld_%d", (long)getpid(), ++n);
+    snprintf(sender, sizeof(sender), "%s", dbus_bus_get_unique_name(bus) + 1); for (char* p = sender; *p; p++) if (*p == '.') *p = '_';
+    snprintf(session, size, "/org/freedesktop/portal/desktop/session/%s/%s", sender, stok);
+    static const char* const ifaces[] = {"org.freedesktop.portal.RemoteDesktop", "org.freedesktop.portal.RemoteDesktop", "org.freedesktop.portal.ScreenCast", "org.freedesktop.portal.RemoteDesktop"};
+    static const char* const methods[] = {"CreateSession", "SelectDevices", "SelectSources", "Start"};
+    for (int step = 0; step < 4; step++) {
+        const char* tok = token(); expect_request(tok); DBusMessageIter it, dict; const char* sp = session; const char* parent = "";
+        DBusMessage* m = dbus_message_new_method_call(DEST, OBJ, ifaces[step], methods[step]); dbus_message_iter_init_append(m, &it);
+        if (step) dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &sp);
+        if (step == 3) dbus_message_iter_append_basic(&it, DBUS_TYPE_STRING, &parent);
+        dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict); dict_entry_s(&dict, "handle_token", tok);
+        if (step == 0) dict_entry_s(&dict, "session_handle_token", stok);
+        if (step == 1) { dict_entry_u(&dict, "types", 3); dict_entry_u(&dict, "persist_mode", 2); if (restore && *restore) dict_entry_s(&dict, "restore_token", restore); }
+        if (step == 2) dict_entry_u(&dict, "types", 1);
+        dbus_message_iter_close_container(&it, &dict);
+        DBusMessage* r = call(m, error, sizeof(error)); if (!r) { out("RD %s ERROR %s", methods[step], error); return false; } dbus_message_unref(r);
+        wait_response(step == 3 ? picker_seconds : 20);
+        if (!responded || response_code) { out("RD %s response=%u", methods[step], responded ? response_code : 99); return false; }
+    }
+    return true;
+}
+static bool rd_call(const char* dest, const char* session, const char* member, const char* types, ...) {   /* types: u i d */
+    char error[600]; DBusMessageIter it, dict; va_list l; va_start(l, types);
+    DBusMessage* m = dbus_message_new_method_call(dest, OBJ, !strcmp(dest, DEST) ? "org.freedesktop.portal.RemoteDesktop" : "org.freedesktop.impl.portal.RemoteDesktop", member);
+    dbus_message_iter_init_append(m, &it); dbus_message_iter_append_basic(&it, DBUS_TYPE_OBJECT_PATH, &session);
+    dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict); dbus_message_iter_close_container(&it, &dict);
+    for (const char* t = types; *t; t++) {
+        if (*t == 'u') { dbus_uint32_t v = va_arg(l, unsigned); dbus_message_iter_append_basic(&it, DBUS_TYPE_UINT32, &v); }
+        else if (*t == 'i') { dbus_int32_t v = va_arg(l, int); dbus_message_iter_append_basic(&it, DBUS_TYPE_INT32, &v); }
+        else { double v = va_arg(l, double); dbus_message_iter_append_basic(&it, DBUS_TYPE_DOUBLE, &v); }
+    }
+    va_end(l);
+    DBusMessage* r = call(m, error, sizeof(error)); if (!r) { out("RD %s ERROR %s", member, error); return false; }
+    dbus_message_unref(r); return true;
+}
+static void rd_close_session(const char* session) {
+    char error[600]; DBusMessage* close = dbus_message_new_method_call(DEST, session, "org.freedesktop.portal.Session", "Close"); DBusMessage* r = call(close, error, sizeof(error)); if (r) dbus_message_unref(r);
+}
+static void rd_tap(const char* session, int code) { rd_call(DEST, session, "NotifyKeyboardKeycode", "iu", code, 1u); usleep(30000); rd_call(DEST, session, "NotifyKeyboardKeycode", "iu", code, 0u); usleep(30000); }
+static void rd_tap_sym(const char* session, int sym) { rd_call(DEST, session, "NotifyKeyboardKeysym", "iu", sym, 1u); usleep(30000); rd_call(DEST, session, "NotifyKeyboardKeysym", "iu", sym, 0u); usleep(30000); }
+static int remotedesktop(void) {
+    char session[300], token1[96] = ""; enum { BTN_LEFT_ = 272, KEY_LEFTSHIFT_ = 42, KEY_LEFTCTRL_ = 29, KEY_S_ = 31 };
+    bool ok = rd_session(NULL, 120, session, sizeof(session));
+    snprintf(token1, sizeof(token1), "%s", response_token); dbus_uint32_t node = response_node;
+    out("RD STARTED ok=%d devices=%u streams=%d node=%u token=%s", ok, response_devices, response_streams, node, token1[0] ? token1 : "-");
+    if (!ok) return 1;
+    bool before = rd_call(DEST, session, "NotifyPointerMotionAbsolute", "udd", node, 1120.0, 1040.0); usleep(300000);   /* the dock's Calculator */
+    rd_call(DEST, session, "NotifyPointerButton", "iu", BTN_LEFT_, 1u); usleep(100000); rd_call(DEST, session, "NotifyPointerButton", "iu", BTN_LEFT_, 0u);
+    out("RD CLICKED ok=%d", before); sleep(5);
+    /* its title bar: Aurora cascades new windows (60,84), (88,108), ... and the picker may have been the first: a drag at
+     * the second place, then at the first (after a move the other point is on the desktop or in the window's content) */
+    static const double title[2][2] = {{88 + 140, 108 + 14}, {60 + 140, 84 + 14}};
+    for (int t = 0; t < 2; t++) {
+        rd_call(DEST, session, "NotifyPointerMotionAbsolute", "udd", node, title[t][0], title[t][1]); usleep(300000);
+        rd_call(DEST, session, "NotifyPointerButton", "iu", BTN_LEFT_, 1u); usleep(200000);
+        for (int i = 0; i < 10; i++) { rd_call(DEST, session, "NotifyPointerMotion", "dd", 30.0, 15.0); usleep(60000); }
+        usleep(300000); rd_call(DEST, session, "NotifyPointerButton", "iu", BTN_LEFT_, 0u); usleep(800000);
+    }
+    out("RD DRAGGED"); sleep(1);
+    out("RD SCROLL ok=%d", rd_call(DEST, session, "NotifyPointerAxisDiscrete", "ui", 0u, 1));
+    pid_t pid = fork();
+    if (!pid) { execl("/bin/aurora-app", "aurora-app", "textedit", "/home/nexus/rdtest.txt", (char*)NULL); _exit(127); }
+    sleep(7);   /* TextEdit opens with the focus */
+    static const int remote_keys[] = {19, 18, 50, 24, 20, 18};   /* r e m o t e */
+    for (unsigned i = 0; i < sizeof(remote_keys) / sizeof(*remote_keys); i++) rd_tap(session, remote_keys[i]);
+    rd_tap_sym(session, 'O'); rd_tap_sym(session, 'K'); rd_tap_sym(session, '!');
+    usleep(300000); rd_call(DEST, session, "NotifyKeyboardKeycode", "iu", KEY_LEFTCTRL_, 1u); rd_tap(session, KEY_S_); rd_call(DEST, session, "NotifyKeyboardKeycode", "iu", KEY_LEFTCTRL_, 0u);
+    out("RD TYPED"); sleep(2);
+    /* hostile: straight to the backend (not the frontend's connection), values out of range */
+    bool direct = rd_call("org.freedesktop.impl.portal.desktop.aurora", session, "NotifyKeyboardKeycode", "iu", 30, 1u);
+    out("RD HOSTILE direct-to-backend %s", direct ? "FAIL accepted" : "PASS refused");
+    rd_call(DEST, session, "NotifyKeyboardKeycode", "iu", 4096, 1u); rd_call(DEST, session, "NotifyPointerButton", "iu", 1, 1u);
+    rd_call(DEST, session, "NotifyPointerMotionAbsolute", "udd", 999999u, 10.0, 10.0); rd_call(DEST, session, "NotifyPointerMotion", "dd", 1e300, 0.0);
+    rd_call(DEST, session, "NotifyKeyboardKeysym", "iu", 0x20ac, 1u);   /* the euro sign: not on the US layout */
+    out("RD HOSTILE DONE");
+    rd_close_session(session); sleep(1);
+    if (!token1[0]) return 1;
+    uint64_t t0 = ms(); bool ok2 = rd_session(token1, 15, session, sizeof(session));
+    out("RD RESTORED ok=%d devices=%u streams=%d ms=%llu", ok2, response_devices, response_streams, (unsigned long long)(ms() - t0));
+    if (ok2) { rd_call(DEST, session, "NotifyKeyboardKeycode", "iu", KEY_LEFTSHIFT_, 1u); usleep(200000); rd_close_session(session); }   /* Shift left down */
+    out("RD DONE"); return ok2 ? 0 : 1;
 }
 static void hostile(void) {
     char error[600]; const char* s = "x"; dbus_uint32_t u = 99;
@@ -141,6 +275,8 @@ int main(int argc, char** argv) {
         r = call(m, error, sizeof(error)); out("READONE unknown %s", r ? "accepted" : error); if (r) dbus_message_unref(r);
         return 0;
     }
+    if (!strcmp(cmd, "screencast-restore")) return screencast_restore();
+    if (!strcmp(cmd, "remotedesktop")) return remotedesktop();
     if (!strcmp(cmd, "watch") && argc > 2) {
         dbus_bus_add_match(bus, "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'", NULL); out("WATCHING");
         uint64_t end = ms() + (uint64_t)atoi(argv[2]) * 1000; while (ms() < end && dbus_connection_read_write_dispatch(bus, 200)) {}

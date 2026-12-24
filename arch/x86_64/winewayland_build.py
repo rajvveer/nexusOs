@@ -30,6 +30,12 @@ turns into a small caption bar on screen. The patch (PATCH below, also written a
     made is not returned. Seen with Notepad++ x86 (WoW64): wined3d's GL probe reached the driver with context 1 and
     the process crashed in its UI thread (NULL+0x19 in wayland_wglMakeContextCurrentARB), so the window never got
     input again; now the probe fails and wined3d/Direct2D fall back.
+  * the clipboard and file drag and drop (desk3, winewayland_clipboard.c compiled in, small hooks in wayland.c,
+    wayland_keyboard.c, waylanddrv_main.c, waylanddrv.h): Wine 10.0's driver bound no wl_data_device, so Wayland
+    windows had no clipboard with the rest of the desktop and took no file drops. Wine 10.0's win32u already offers
+    drivers the Win32 clipboard and WINE_DRAG_DROP_POST, so this is unix-side only and the PE side (winewayland.drv)
+    stays Debian's: text (CF_UNICODETEXT <-> text/plain;charset=utf-8) and files (CF_HDROP <-> text/uri-list) both ways,
+    file drops onto a window as WM_DROPFILES; see that file.
 Everything else is Wine 10.0 unchanged. The unix library is compiled from the pinned upstream tarball (dl.winehq.org)
 and linked against the win32u.so/ntdll.so of the Debian libwine package the disk has (wine-lock.json), with the same
 NEEDED libraries as Debian's build; its unix-call table matches the PE side (winewayland.drv) of that package because
@@ -285,6 +291,68 @@ static BOOL wgl_context_make_current(struct wgl_context *ctx, HDC draw_hdc, HDC 
     }
 '''),
 ]
+# desk3: the clipboard and file drops (arch/x86_64/winewayland_clipboard.c, compiled in): hooks into Wine's sources
+PATCH += [
+    ('waylanddrv.h', '''extern struct wayland process_wayland;
+''', '''extern struct wayland process_wayland;
+
+/* NexusOS: clipboard and file drops (winewayland_clipboard.c) */
+void nexus_clipboard_global(struct wl_registry *registry, uint32_t id, uint32_t version);
+void nexus_clipboard_seat(struct wl_seat *seat);
+void nexus_clipboard_serial(uint32_t serial);
+void nexus_clipboard_tick(void);
+'''),
+    ('wayland.c', '''    else if (strcmp(interface, "wp_viewporter") == 0)
+''', '''    else if (strcmp(interface, "wl_data_device_manager") == 0)
+    {
+        nexus_clipboard_global(registry, id, version);   /* NexusOS: clipboard and drops */
+    }
+    else if (strcmp(interface, "wp_viewporter") == 0)
+'''),
+    ('wayland.c', '''        wl_seat_add_listener(seat->wl_seat, &seat_listener, NULL);
+        pthread_mutex_unlock(&seat->mutex);
+''', '''        wl_seat_add_listener(seat->wl_seat, &seat_listener, NULL);
+        pthread_mutex_unlock(&seat->mutex);
+        nexus_clipboard_seat(seat->wl_seat);   /* NexusOS: the seat's data device */
+'''),
+    ('wayland_keyboard.c', '''    struct wayland_win_data *data;
+    HWND hwnd;
+
+    if (!wl_surface) return;
+''', '''    struct wayland_win_data *data;
+    HWND hwnd;
+
+    if (!wl_surface) return;
+    nexus_clipboard_serial(serial);   /* NexusOS: set_selection needs a recent input serial */
+'''),
+    ('wayland_keyboard.c', '''    TRACE_(key)("serial=%u hwnd=%p key=%d scan=%#x state=%#x\\n", serial, hwnd, key, scan, state);
+''', '''    TRACE_(key)("serial=%u hwnd=%p key=%d scan=%#x state=%#x\\n", serial, hwnd, key, scan, state);
+    nexus_clipboard_serial(serial);
+'''),
+    ('waylanddrv_main.c', '''#include <stdlib.h>
+''', '''#include <poll.h>
+#include <stdlib.h>
+'''),
+    ('waylanddrv_main.c', '''    while (wl_display_dispatch_queue(process_wayland.wl_display,
+                                     process_wayland.wl_event_queue) != -1)
+        continue;
+''', '''    /* NexusOS: dispatch with a 250 ms poll timeout, so the clipboard follows Win32 changes (nexus_clipboard_tick) */
+    struct wl_display *display = process_wayland.wl_display;
+    struct wl_event_queue *queue = process_wayland.wl_event_queue;
+    for (;;)
+    {
+        struct pollfd pfd = {wl_display_get_fd(display), POLLIN, 0};
+        while (wl_display_prepare_read_queue(display, queue) != 0)
+            if (wl_display_dispatch_queue_pending(display, queue) == -1) goto failed;
+        wl_display_flush(display);
+        if (poll(&pfd, 1, 250) > 0) { if (wl_display_read_events(display) == -1) goto failed; }
+        else wl_display_cancel_read(display);
+        if (wl_display_dispatch_queue_pending(display, queue) == -1) goto failed;
+        nexus_clipboard_tick();
+    }
+failed:
+'''),
+]
 
 
 def module(name, path):
@@ -352,7 +420,7 @@ def build(cache, work):
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-g0', '-fPIC', '-shared', '-fasynchronous-unwind-tables',
                  '-D__WINESRC__', '-DWINE_UNIX_LIB', '-D_REENTRANT', '-DWINE_NO_LONG_TYPES', '-fno-strict-aliasing', '-Wno-attributes',
                  '-I', drv, '-I', src / 'include', '-I', sdk / 'usr/include', '-I', sdk, '-I', protocols, '-I', include,
-                 *[drv / s for s in UNIX_SOURCES], *generated,
+                 *[drv / s for s in UNIX_SOURCES], HERE / 'winewayland_clipboard.c', *generated,   # desk3: clipboard + drops
                  libs / 'win32u.so', libs / 'ntdll.so', runtime / 'libwayland-client.so.0.23.1', runtime / 'libwayland-egl.so.1.23.1',
                  runtime / 'libxkbcommon.so.0.0.0', libs / 'libxkbregistry.so.0', '-lm', '-o', target)
     readelf = ROOT / 'tools/i686-elf/bin/i686-elf-readelf.exe'

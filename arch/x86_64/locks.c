@@ -118,6 +118,8 @@ static int change_lock(struct held_lock* request, uint32_t fd, bool block) {
     *link = waiter.next; return error;
 }
 int64_t file_lock_call(struct open_file* file, uint32_t fd, uint32_t command, uint64_t argument, bool whole_file) {
+    if (!whole_file && (command == 5 || command == 6 || command == 7 || command == 36 || command == 37 || command == 38) &&
+        !accessible(argument, sizeof(struct flock64), command == 5 || command == 36)) return -14;   /* kabi3: the struct first (Linux copy_from_user) */
     struct lock_file_info info; int error = fd_lock_info(file, &info); if (error) return error;
     struct held_lock request = {.description = file, .device = info.device, .inode = info.inode, .pid = task_pid(), .end = LOCK_END};
     if (whole_file) {

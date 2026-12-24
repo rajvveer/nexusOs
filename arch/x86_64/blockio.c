@@ -24,19 +24,29 @@
 #include "../../kernel/vga.h"
 
 void kernel_io_sleep(void* channel, uint64_t deadline);   /* kernel.c: uninterruptible, the kernel globals kept */
+void kernel_io_spin(const volatile uint64_t* counter, uint64_t until, bool (*probe)(void*), void* argument);   /* kernel.c */
+/* A driver's completion check that reads only memory (nvme.c: the completion queue's phase tag): the unlocked page-in
+ * spin ends as soon as the device wrote the entry, without waiting for its interrupt handler to get the big lock. */
+static bool (*completion_probe)(void*); static void* completion_argument;
+void block_io_probe(bool (*probe)(void*), void* argument) { completion_probe = probe; completion_argument = argument; }
 unsigned spin_held_count(void);                           /* smp.c */
 bool fd_io_free(uint64_t fd);                                         /* kernel.c: pipe, socket, eventfd, epoll, ... */
+bool fd_read_io_free(uint64_t fd);                                    /* kernel.c: I/O-free device descriptions */
 
 static void* volatile owner;          /* cpu_self()->task of the I/O sequence in progress, NULL: none */
 static volatile bool owner_sleeping;  /* the owner sleeps in a disk wait (its big-lock release keeps the role) */
 static int completion_channel, barrier_channel;
-static uint64_t sleeps, barrier_waits, skipped;
-/* Page faults (code page-in, mapped files, swap-in) wait the first millisecond of a request the old way (no switch, no
- * wake-up latency): a latency-sensitive task (an audio player resuming playback) must not pay a sleep per read
- * (test_x64_hda pause/resume). Requests made by system calls (read, write, fsync, write-back) sleep at once, which is
- * what lets other CPUs run beside heavy I/O (test_x64_blockio). Only one task issues block requests at a time. */
+static uint64_t sleeps, barrier_waits, skipped, spins;
+/* Page faults (code page-in, mapped files, swap-in) wait the first millisecond of a request spinning on their CPU (no
+ * switch, no wake-up latency): a latency-sensitive task (an audio player resuming playback) must not pay a sleep per
+ * read (test_x64_hda pause/resume). They spin with the big lock released (kernel_io_spin) and own the I/O path meanwhile,
+ * like a sleeping owner: holding the lock through every page-in serialized all CPUs behind it (perf3: Chrome's cold
+ * start spent ~0.9 s of big-lock hold in page faults). Requests made by system calls (read, write, fsync, write-back)
+ * sleep at once, which is what lets other CPUs run beside heavy I/O (test_x64_blockio). Only one task issues block
+ * requests at a time. `blockio.faultlock` keeps the old spin with the lock held (A/B measurements). */
 #define SPIN_FIRST_NS 1000000ULL
 static volatile uint64_t request_start;
+static volatile uint64_t completions;   /* storage interrupts (block_io_completed): ends an unlocked page-in spin */
 void block_io_request_start(void) { request_start = native_clock_ns(); }
 static void* volatile faulting[64];   /* tasks inside a page fault (block_io_fault), whatever CPU they resume on */
 void block_io_fault(bool on) {
@@ -67,13 +77,25 @@ bool block_io_sleep(void) {
     if (mode < 0) { mode = !boot_option("blockio.spin"); if (!mode) vga_print("[64] BLOCKIO disk waits keep the big lock (blockio.spin)\n"); }
     if (!enabled || !mode || !may_sleep() || pm_freezing()) return false;   /* system sleep: no new sleeping owner (pm.c) */
     if (owner && owner != t) return false;   /* a missing barrier: keep the old serialized wait (never two sequences) */
-    if (in_fault(t) && native_clock_ns() - request_start < SPIN_FIRST_NS) return false;   /* page-in: short waits spin */
+    if (in_fault(t) && native_clock_ns() - request_start < SPIN_FIRST_NS) {   /* page-in: short waits spin */
+        static int unlocked = -1;
+        if (unlocked < 0) unlocked = !boot_option("blockio.faultlock");
+        /* A fault inside a user copy holds its address-space lock: another task of the process may take the big lock
+         * for an I/O-free call and then wait for that lock (order: big lock -> vm_lock), so it spins the old way. */
+        if (!unlocked || cpu_self()->vm_held) return false;
+        owner = t; owner_sleeping = true; spins++;
+        /* slices of at most 200 us: a polled controller (no interrupt, no completion count) is checked again soon */
+        uint64_t until = native_clock_ns() + 200000ULL;
+        kernel_io_spin(&completions, until < request_start + SPIN_FIRST_NS ? until : request_start + SPIN_FIRST_NS, completion_probe, completion_argument);
+        owner_sleeping = false;
+        return true;
+    }
     owner = t; owner_sleeping = true; sleeps++;
     kernel_io_sleep(&completion_channel, native_clock_ns() + 1000000ULL);
     owner_sleeping = false;
     return true;
 }
-void block_io_completed(void) { task_wake_channel(&completion_channel); }   /* storage interrupt handlers */
+void block_io_completed(void) { __atomic_fetch_add(&completions, 1, __ATOMIC_RELEASE); task_wake_channel(&completion_channel); }   /* storage interrupt handlers */
 /* kernel_lock_release: a big-lock release outside a disk wait ends the owner's I/O sequence. */
 void block_io_unlocking(void) {
     if (owner && owner == self() && !owner_sleeping) { owner = NULL; task_wake_channel(&barrier_channel); }
@@ -97,8 +119,20 @@ bool syscall_io_free(const struct registers* r) {
         return true;   /* poll/select/epoll/eventfd: readiness only (regular files are always ready) */
     case 41: case 44: case 45: case 46: case 47: case 48: case 51: case 52: case 53: case 54: case 55: case 299: case 307:
         return true;   /* sockets without names (Unix-domain bind/connect resolve paths: not here) */
-    case 0: case 1: case 19: case 20:
-        return fd_io_free(r->rdi);   /* read/write/readv/writev on a pipe, socket, eventfd, ... */
+    case 1: case 16: case 20:
+        return fd_io_free(r->rdi);   /* write/ioctl/writev on a pipe, socket, eventfd, input/DRM/sound node, ... */
+    case 0: case 17: case 19:
+        return fd_io_free(r->rdi);   /* read/pread/readv */
+    case 5:
+        return fd_read_io_free(r->rdi);   /* fstat of an I/O-free device description (close is not: fd_release collects
+                                           * orphaned disk files, disk_orphan_collect - perf3 saw that fault) */
+    case 61: case 247:
+        return true;   /* wait4/waitid (process records only): the compositor's per-pass waitpid(WNOHANG) waited out a
+                        * whole Chrome launch sequence, 1 s (perf3) */
+    case 72:   /* fcntl: F_DUPFD, F_GETFD/SETFD, F_GETFL/SETFL, F_DUPFD_CLOEXEC, pipe size, seals (not locks, leases, F_NOTIFY) */
+        return r->rsi <= 4 || (r->rsi >= 1030 && r->rsi <= 1034);
+    case 9:   /* anonymous mmap, not MAP_FIXED (that may drop a file's last mapping); reclaim takes its own barrier */
+        return (r->r10 & 0x20) && !(r->r10 & 0x10) && (int64_t)r->r8 == -1;
     default:
         return false;
     }

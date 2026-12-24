@@ -83,7 +83,7 @@ def hardware(vm, values):
         if out and out.strip(): raise RuntimeError('monitor: %s: %s' % (line, out))
 
 
-HOOK = '#!/bin/sh\nwget -q -O /tmp/upower_guest.sh http://10.0.2.2:8979/files/upower_guest.sh && sh /tmp/upower_guest.sh\n'
+HOOK = '#!/bin/sh\nwget -q -O /tmp/upower_guest.sh @HOST@/files/upower_guest.sh && sh /tmp/upower_guest.sh\n'   # @HOST@: HookServer.text()
 started = time.time()
 server = vm = None
 try:
@@ -99,7 +99,7 @@ try:
     server = pkg_vm.HookServer(HOOK, files, WORK / 'uploads')
     os.chdir(WORK)   # -acpitable file= splits on ':' (a drive letter): QEMU gets a relative name
     vm = pkg_vm.Vm(WORK, WORK / 'stage.qcow2', args.qmp_port, tag='upower', accel=args.accel, smp=args.smp, memory='3072',
-                   extra=['-acpitable', 'file=ssdt.aml', '-device', 'pc-testdev', '-S'])
+                   extra=['-acpitable', 'file=ssdt.aml', '-device', 'pc-testdev', '-S'], hook_port=server.port)
     hardware(vm, STEPS['initial'][0])   # before the firmware runs: the battery is there from the start
     vm.q.cmd('cont')
     logged_in, detail = pkg_vm.greeter_login(vm)
@@ -112,7 +112,12 @@ try:
             if name in handled or not name.startswith('step-'): continue
             handled.add(name); step = name[5:]
             print('-- step', step, time.strftime('%H:%M:%S'), flush=True)
-            hardware(vm, STEPS[step][0]); time.sleep(2); server.open_gate(step)
+            hardware(vm, STEPS[step][0]); time.sleep(2)
+            if step == 'initial':   # Chrome's first report must come before AC goes off (it took 12 s to start on a loaded host)
+                until = time.time() + 90
+                while time.time() < until and not any(n in ('chrome-initial', 'chrome-error') for _, n, _ in server.events): time.sleep(1)
+                print('-- chrome initial report', 'seen' if time.time() < until else 'missing (90 s)', time.strftime('%H:%M:%S'), flush=True)
+            server.open_gate(step)
         time.sleep(1)
     log = vm.text()
     for m in re.finditer(r'^UPW (\S+) (PASS|FAIL) ?(.*)$', log, re.M): check(m.group(1), m.group(2) == 'PASS', m.group(3))

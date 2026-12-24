@@ -4,6 +4,7 @@
 #include "../../kernel/vga.h"
 #include "../../kernel/ata.h"
 #include "swap.h"
+#include "cgroup.h"
 
 #define PAGE 4096ULL
 #define DIRTY 1ULL
@@ -11,6 +12,7 @@
  * this cache holds the only copy and reclaim must keep it. (Bit 1 marks swap entries in shared memory: not used.) */
 #define PINNED 4ULL
 #define FRAME (~(PAGE - 1))
+#define READAROUND_PAGES 32ULL   /* page-cache misses of disk files read this aligned window (128 KiB) at once */
 struct memory_block { struct memory_block* next; uint64_t first; uint64_t frames[510]; };
 _Static_assert(sizeof(struct memory_block) == PAGE, "shared memory index page");
 _Static_assert(sizeof(struct memory_file) <= PAGE, "file cache record page");
@@ -48,7 +50,23 @@ static void slot_release(uint64_t* slot) {
     *slot = 0;
 }
 static void fsum_forget(const struct memory_file* file, uint64_t from);
+/* tmpfs size= (tmpfs.c): written pages are charged to the filesystem's quota; sparse growth by truncate is not */
+bool memory_quota_grow(struct memory_file* file, uint64_t new_size) {
+    if (!file->quota) return true;
+    uint64_t want = (new_size + PAGE - 1) / PAGE;
+    if (want <= file->quota_pages) return true;
+    uint64_t more = want - file->quota_pages;
+    if (file->quota->limit && file->quota->used + more > file->quota->limit) return false;
+    file->quota->used += more; file->quota_pages = want; return true;
+}
+static void quota_shrink(struct memory_file* file, uint64_t size) {
+    uint64_t keep = (size + PAGE - 1) / PAGE;
+    if (!file->quota || keep >= file->quota_pages) return;
+    file->quota->used -= file->quota_pages - keep; file->quota_pages = keep;
+}
+void memory_quota_detach(struct memory_file* file) { quota_shrink(file, 0); file->quota = NULL; }   /* tmpfs: the inode goes */
 static void cache_free(struct memory_file* file) {
+    quota_shrink(file, 0);
     if (vm_audit_on) { memory_file_audit_free(file); fsum_forget(file, 0); }
     mark_clean_file(file);
     spin_acquire(&cache_lock);
@@ -65,13 +83,16 @@ static void cache_free(struct memory_file* file) {
     spin_release(&cache_lock);
     page_free((uint64_t)file);
 }
+struct memory_file* mount_file_cache(const fat32_file_t* disk, bool create);   /* mount.c: tmpfs files are their own cache */
 struct memory_file* memory_file_disk_find(const fat32_file_t* disk) {
+    if (disk->mount) { struct memory_file* own = mount_file_cache(disk, false); if (own) return own; }
     uint64_t inode = disk_inode_id(disk);
     for (struct memory_file* f = disk_files; f; f = f->next)
         if (disk_inode_id(&f->disk) == inode) return f;
     return NULL;
 }
 struct memory_file* memory_file_disk_get(const fat32_file_t* disk) {
+    if (disk->mount) { struct memory_file* own = mount_file_cache(disk, true); if (own) { memory_file_retain(own); return own; } }
     struct memory_file* file = memory_file_disk_find(disk);
     if (!file) {
         file = memory_file_create(0); if (!file) return NULL;
@@ -81,6 +102,13 @@ struct memory_file* memory_file_disk_get(const fat32_file_t* disk) {
     }
     memory_file_retain(file); return file;
 }
+/* overlay.c: the page cache of a real file, found or made, not retained (the cache list or the tmpfs inode holds it;
+ * memory_file_disk_get of the overlay handle takes the caller's reference) */
+struct memory_file* memory_file_disk_cache(const fat32_file_t* disk) {
+    struct memory_file* file = memory_file_disk_get(disk); if (!file) return NULL;
+    file->references--;
+    return file;
+}
 uint64_t memory_file_disk_pages(void) {
     uint64_t count = 0;
     for (struct memory_file* f = disk_files; f; f = f->next) count += 1 + f->index_pages + f->pages;
@@ -88,6 +116,7 @@ uint64_t memory_file_disk_pages(void) {
 }
 void memory_file_disk_moved(const fat32_file_t* old, const fat32_file_t* moved) {
     struct memory_file* file = memory_file_disk_find(old); if (!file) return;
+    if (file->disk.mount != old->mount) return;   /* an overlay file: the cache is its real file's (overlay.c moves that one) */
     file->disk = *moved;
     if (moved->detached) {   /* an orphan's data stays in this cache only: nothing is left to write back */
         spin_acquire(&cache_lock);
@@ -100,6 +129,21 @@ void memory_file_disk_moved(const fat32_file_t* old, const fat32_file_t* moved) 
         file->metadata_dirty = false; file->io_error = 0; mark_clean_file(file);
     }
     if (moved->detached && file->references == 1) { memory_file_retain(file); memory_file_release(file); }
+}
+/* ---- kabi3: an orphan got a name (O_TMPFILE + linkat, kernel.c kernel_link_tmpfile): the pages only this cache held
+ * (pinned) are dirty again, and the size and times follow, so write-back puts the file on the disk. ---- */
+void memory_file_disk_relinked(const fat32_file_t* linked) {
+    struct memory_file* file = memory_file_disk_find(linked); if (!file) return;
+    file->disk = *linked;
+    spin_acquire(&cache_lock);
+    for (struct memory_block* b = file->blocks; b; b = b->next) for (unsigned i = 0; i < 510; i++) {
+        uint64_t* frame = &b->frames[i];
+        if (!*frame || swap_entry_is(*frame) || !(*frame & PINNED)) continue;
+        *frame &= ~PINNED; __atomic_sub_fetch(&pinned_total, 1, __ATOMIC_RELAXED);
+        if (!(*frame & DIRTY)) { *frame |= DIRTY; file->dirty_pages++; dirty_total++; }
+    }
+    spin_release(&cache_lock);
+    file->metadata_dirty = true; mark_dirty_file(file);
 }
 struct memory_file* memory_file_create(unsigned flags) {
     struct memory_file* file = (void*)page_alloc(); if (!file) return NULL;
@@ -179,6 +223,7 @@ static bool read_failed;
 bool memory_file_read_failed(void) { return read_failed; }
 static uint64_t new_frame(struct memory_file* file, uint64_t index) {
     uint64_t frame = frame_alloc_user(); if (!frame) return 0;   /* cache pages are user memory: the kernel reserve stays */
+    if (memcg_on) memory_frame_memcg_kind(frame, file->disk_backed ? MEMCG_FILE : MEMCG_SHMEM);   /* memory.stat file/shmem */
     uint64_t offset = index * PAGE;
     if (file->disk_backed && offset < file->valid_size) {
         cache_misses++;
@@ -246,26 +291,34 @@ static uint64_t cache_page(struct memory_file* file, uint64_t index, bool create
     uint64_t* frame = &block->frames[index - first];
     if (swap_entry_is(*frame)) return 0;   /* swapped shared memory: memory_file_page brings it back */
     if (!*frame && create) {
-        uint64_t count = 1;
+        /* Read-around (as Linux's mmap read-around and 128 KiB readahead): one request for the missing pages of the
+         * aligned 32-page window around the miss. perf3: 16 pages forward only made Chrome's cold start issue ~14k
+         * NVMe commands of ~23 KiB, each a full round trip through the device model. */
+        uint64_t count = 1, start = index;
         if (file->disk_backed && writeback_buffer && !run_buffer_busy && index * PAGE < file->valid_size) {
-            while (count < 16 && index - first + count < 510 && !block->frames[index - first + count] &&
-                   (index + count) * PAGE < file->valid_size) count++;
+            uint64_t low = index & ~(READAROUND_PAGES - 1); if (low < first) low = first;
+            while (start > low && !block->frames[start - 1 - first]) start--;
+            count = index - start + 1;
+            while (count < READAROUND_PAGES && start - first + count < 510 && !block->frames[start - first + count] &&
+                   (start + count) * PAGE < file->valid_size) count++;
         }
         if (count > 1) {
-            uint64_t offset = index * PAGE, bytes = count * PAGE;
+            uint64_t offset = start * PAGE, bytes = count * PAGE;
             if (offset + bytes > file->valid_size) bytes = file->valid_size - offset;
             cache_misses++;
             run_buffer_busy = true;
             bool read_ok = fat32_read_file(&file->disk, offset, bytes, writeback_buffer) == (int32_t)bytes;
             run_buffer_busy = false;
             if (read_ok) {
-                for (uint64_t i = 0; i < count; i++) {
+                for (uint64_t k = 0; k < count; k++) {   /* the faulting page first: it must exist if memory runs short */
+                    uint64_t i = (index - start + k) % count;
                     uint64_t page = frame_alloc_user(); if (!page) break;
+                    if (memcg_on) memory_frame_memcg_kind(page, MEMCG_FILE);
                     uint64_t have = bytes > i * PAGE ? bytes - i * PAGE : 0; if (have > PAGE) have = PAGE;
                     memcpy(phys_to_virt(page), writeback_buffer + i * PAGE, have);
-                    fsum_check(file, index + i, page, "FILE_READAHEAD_MISMATCH");
-                    __atomic_store_n(&block->frames[index - first + i], page, __ATOMIC_RELEASE); file->pages++;
-                    if (i) readahead_pages++;
+                    fsum_check(file, start + i, page, "FILE_READAHEAD_MISMATCH");
+                    __atomic_store_n(&block->frames[start - first + i], page, __ATOMIC_RELEASE); file->pages++;
+                    if (k) readahead_pages++;
                 }
                 return block->frames[index - first] & FRAME;
             }
@@ -434,6 +487,7 @@ int64_t memory_file_io(struct memory_file* file, uint64_t address, uint64_t coun
         /* Dirty throttling (Linux balance_dirty_pages): past 10% of RAM in dirty cache the writer writes back first. */
         if (write && file->disk_backed && dirty_total > memory_total_pages() / 10) memory_file_writeback(false, 0, 1 << 20);
         if (memory_pressure()) reclaim_wake();
+        if (write && file->quota && !memory_quota_grow(file, at + part)) return done ? (int64_t)done : -28;   /* tmpfs size= */
         uint64_t frame = memory_file_page(file, at / PAGE, write || file->disk_backed);
         /* No page for want of memory: reclaim (or the OOM killer) and retry, like the fault path -- no ENOMEM on a valid
          * buffer while something can still be freed; a read error ends the copy at once. */
@@ -461,6 +515,7 @@ int memory_file_truncate(struct memory_file* file, uint64_t size) {
     if (file->disk_backed && size > disk_file_max_size(&file->disk)) return -27;
     if ((size < file->size && (file->seals & 2)) || (size > file->size && (file->seals & 4))) return -1;
     if (size < file->size) {
+        quota_shrink(file, size);
         if (file->disk_backed && size < file->valid_size) file->valid_size = size;
         /* New end first: once the mappings are gone, no fault may map a page past it again. */
         spin_acquire(&cache_lock); file->size = size; spin_release(&cache_lock);
@@ -569,7 +624,8 @@ uint64_t memory_file_shrink(struct memory_file* file, uint64_t target) {
     while (*link && freed < target) {
         struct memory_block* b = *link; bool used = false;
         for (unsigned i = 0; i < 510; i++) {
-            if (b->frames[i] && !(b->frames[i] & (DIRTY | PINNED)) && freed < target && page_references(b->frames[i] & FRAME) == 1) {
+            if (b->frames[i] && !(b->frames[i] & (DIRTY | PINNED)) && freed < target && page_references(b->frames[i] & FRAME) == 1 &&
+                (!memcg_scope || memory_frame_in_memcg_scope(b->frames[i] & FRAME))) {   /* cgroup.c: a memcg's own reclaim */
                 fsum_put(file, b->first + i, b->frames[i] & FRAME);
                 page_free(b->frames[i] & FRAME); b->frames[i] = 0; file->pages--; freed++;
             }
