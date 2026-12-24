@@ -1686,6 +1686,7 @@ static int64_t task_futex_fast(struct registers* r) {
     if ((operation != 0 && operation != 9) || task_exiting() || signals_maybe_pending(t->signals) || (r->r10 && !lock3b_on(LOCK3B_FUTEXTO))) return FUTEX_SLOW;
     uint64_t deadline = 0, now = native_clock_ns();
     if (r->r10) {   /* lock3b: timed waits too (as task_futex: WAIT relative, WAIT_BITSET absolute on MONOTONIC or REALTIME) */
+        if (t->restart_armed) return FUTEX_SLOW;   /* it runs again after a stop and keeps its deadline (task_restart_deadline) */
         int64_t timeout[2];
         if (!user_range(r->r10, 16) || copy_from_user(timeout, (const void*)r->r10, 16)) return FUTEX_SLOW;   /* EFAULT: locked path */
         if (timeout[0] < 0 || timeout[1] < 0 || timeout[1] >= 1000000000) return FUTEX_SLOW;                 /* EINVAL: locked path */
@@ -1715,7 +1716,7 @@ static int64_t task_futex_fast(struct registers* r) {
     if (woken) return 0;
     if (expired) return -110;
     kernel_lock_acquire(); /* woken by a signal or exit: decide exactly as the locked path does */
-    bool interrupted = task_exiting() || signals_interrupt_pending();
+    bool interrupted = task_exiting() || signals_interrupt_pending(); if (interrupted && r->r10) task_restart_note(deadline);
     /* lock3b: a timed wait goes on under the lock with its deadline (re-running the call would restart a relative timeout) */
     int64_t timed = interrupted || !r->r10 ? 0 : !accessible(r->rdi, 4, false) ? -14 : futex_wait_until(r, key, mask, deadline, native_clock_ns());   /* (page present, as memory_futex_key) */
     kernel_lock_release();
