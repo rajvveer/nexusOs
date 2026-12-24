@@ -36,6 +36,7 @@ struct proc_handle {
     struct address_space* image; unsigned image_users;   /* /proc/PID/{mem,environ,maps}: the space bound at open (retained), I/O in flight */
     struct proc_handle* next_image;                       /* bound_images list (big kernel lock) */
     void* extra; int extra_class;                         /* ns/{cgroup,mnt,uts}: the namespace bound at open (retained) */
+    bool link;                                            /* O_PATH|O_NOFOLLOW: the magic link itself, not what it leads to */
 };
 /* ---- cont3 proc pidns view BEGIN ----
  * The kernel's procfs belongs to the initial PID namespace. A proc mounted inside another PID namespace (a
@@ -303,7 +304,7 @@ struct proc_handle* proc_open(const char* path, uint64_t flags, int* error) {
         struct node link; *error = resolve(path, false, &link); if (*error) return NULL;
         struct linux_stat st;
         if ((flags & 0x200000) && link.kind == SYSFS && !sysfs_stat(link.fd, &st) && (st.mode & 0170000) == 0120000) { node = link; resolved = true; }   /* O_PATH|O_NOFOLLOW */
-        else if ((flags & 0x200000) && (link.kind == SELF || link.kind == THREAD_SELF)) { node = link; resolved = true; }
+        else if ((flags & 0x200000) && (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind))) { node = link; resolved = true; }
         else if (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind) || namespace_node(link.kind)) {
             *error = -40; return NULL;
         }
@@ -313,7 +314,7 @@ struct proc_handle* proc_open(const char* path, uint64_t flags, int* error) {
     int ns_kind = nsobj_kind(node.kind), ns_slot = ns_kind >= 0 ? task_nsobj_of(node.tid, (unsigned)ns_kind) : 0;
     if (ns_slot < 0) { *error = ns_slot; return NULL; }
     struct proc_handle* handle = (void*)page_alloc(); if (!handle) { *error = -12; return NULL; }
-    handle->node = node;
+    handle->node = node; handle->link = resolved && magic_link(node.kind);
     handle->opener = credentials_clone(credentials_current(), false, error);
     if (!handle->opener) { page_free((uint64_t)handle); return NULL; }
     struct credentials* owner = task_credentials(node.tid);
@@ -397,6 +398,8 @@ int proc_descriptor_path(struct proc_handle* handle, char* result, unsigned capa
             if (node.kind == FDINFO) { strcat(text, "/"); number64(node.fd, number); strcat(text, number); }
         }
         else if (node.kind == NS_DIR) strcat(text, "/ns");
+        else if (node.kind == FD_LINK) { strcat(text, "/fd/"); number64(node.fd, number); strcat(text, number); }
+        else if (magic_link(node.kind)) strcat(text, node.kind == EXE ? "/exe" : node.kind == CWD_LINK ? "/cwd" : "/root");
         else if (node.kind == UID_MAP) strcat(text, "/uid_map");
         else if (node.kind == GID_MAP) strcat(text, "/gid_map");
         else if (node.kind == SETGROUPS) strcat(text, "/setgroups");
@@ -443,7 +446,11 @@ int proc_stat(struct proc_handle* handle, struct linux_stat* stat) {
         stat->mode = 0100444; stat->nlink = 1; stat->block_size = 4096;
         stat->uid = credentials_visible_id(0, false); stat->gid = credentials_visible_id(0, true); return 0;
     }
-    return fill_stat(handle->node, true, stat);
+    return fill_stat(handle->node, !handle->link, stat);
+}
+bool proc_handle_link(struct proc_handle* handle) {   /* kernel.c: readlinkat(fd, "") */
+    struct node node = handle->node; struct linux_stat st;
+    return handle->link || node.kind == SELF || node.kind == THREAD_SELF || (node.kind == SYSFS && !sysfs_stat(node.fd, &st) && (st.mode & 0170000) == 0120000);
 }
 static int copy_text(const char* text, unsigned length, uint64_t* skip, uint64_t address, uint64_t capacity, uint64_t* copied) {
     if (*skip >= length) { *skip -= length; return 0; }

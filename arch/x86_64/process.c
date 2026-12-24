@@ -41,7 +41,7 @@ struct process {
     bool net_shadow;                            /* PR_NEXUS_NET_SHADOW: network configuration changes take no effect (netlink.c) */
     unsigned io_workers;                        /* kabi3: io_uring worker threads among `threads` (task_io_worker) */
     uint8_t prctl_flags;                        /* kabi3: 1 THP_DISABLE, 2 IO_FLUSHER, 4 MDWE refuse-exec-gain, 8 MDWE no-inherit, 16 MEMORY_MERGE */
-    char exit_comm[16]; uint32_t exit_gid;      /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
+    char exit_comm[16]; uint32_t exit_gid; uint8_t exit_cpu;   /* kabi3: what /proc/PID/stat|status show of the zombie (task_zombie_info) */
     uint8_t exit_policy, exit_rt_priority; int8_t exit_nice; bool exit_reset_on_fork;   /* kabi3 r3: sched_get* of the zombie */
     uint16_t exit_ioprio; uint32_t exit_cpu_mask;                                          /* kabi3 r3: ioprio_get, sched_getaffinity */
 };
@@ -59,7 +59,7 @@ struct task {
     struct pid_namespace* children_namespace;
     uint64_t kernel_rsp, allocation, fs, gs, clear_tid;
     uint64_t deadline;
-    uint64_t cpu_ns, run_started;
+    uint64_t cpu_ns, run_started, quota_charged;   /* (cpu.max: its run is charged up to here) */
     struct futex_key futex;
     uint32_t futex_mask;
     bool futex_waiting, timed_out;
@@ -216,10 +216,20 @@ static void timed_unlink(struct task* t) {
 #define WAKE_CREDIT_NS 3000000ULL
 /* kick, task_ready, task_ready_all: the caller holds sched_lock. */
 static void wake_preempt(struct task* t);
+/* The CPUs a task may use (0: every CPU): its sched_setaffinity mask within its cgroup's cpuset, the whole cpuset when
+ * they have none in common (Linux set_cpus_allowed_ptr) */
+static uint32_t task_cpus(const struct task* t) {
+    uint32_t set = cgroup_sched_on && t->cgroup ? cgroup_cpuset(t->cgroup) : 0, both = t->cpu_mask & set;
+    return !set ? t->cpu_mask : both ? both : set;
+}
+static bool may_run(const struct task* t, unsigned cpu) { uint32_t mask = task_cpus(t); return !mask || (mask >> cpu & 1); }
 static void kick(struct task* t) {
-    if (!t->on_cpu && t->cpu_mask) {   /* kabi3: pinned (sched_setaffinity): its own CPUs re-check */
+    uint32_t mask = t->on_cpu ? 0 : task_cpus(t);
+    if (mask) {   /* kabi3: pinned (sched_setaffinity, a cpuset): its own CPUs re-check */
         unsigned me = cpu_self()->index;
-        for (unsigned i = 0; i < cpu_count && i < 32; i++) if ((t->cpu_mask >> i & 1) && i != me && cpus[i].online) { cpus[i].wake_pending = true; smp_send_ipi(i, VEC_WAKE); }
+        for (unsigned i = 0; i < cpu_count && i < 32; i++) if ((mask >> i & 1) && cpus[i].online) {
+            cpus[i].wake_pending = true; if (i == me) cpus[i].resched = true; else smp_send_ipi(i, VEC_WAKE);
+        }
         return;
     }
     if (!t->on_cpu) { if (!smp_wake_idle()) wake_preempt(t); }
@@ -555,7 +565,8 @@ void task_yield(void) {
     t->cpu_ns += elapsed; t->process->cpu_ns += elapsed;
     t->vruntime = charged_runtime(t, elapsed);
     if (cgroup_tracking && t->cgroup && t->cgroup != cgroup_root()) {   /* cpu.stat, group vruntime, cpu.max (cgroup.c) */
-        sched_lock(); uint64_t due = cgroup_account(t->cgroup, elapsed, 0); sched_unlock();
+        sched_lock(); cgroup_account(t->cgroup, elapsed);
+        uint64_t due = cgroup_cpu_charge(t->cgroup, now > t->quota_charged ? now - t->quota_charged : 0); sched_unlock();
         if (due) task_timer_deadline(due);
     }
     if (t->state == WAITING) { t->voluntary++; t->process->voluntary++; } else if (t->state == RUNNABLE) { t->involuntary++; t->process->involuntary++; }
@@ -720,7 +731,7 @@ static void terminate(void) {
         {   /* kabi3: the zombie's name and group for /proc/PID/stat|status until it is reaped (Linux keeps the task_struct) */
             const char* base = t->executable; for (const char* c = t->executable; *c; c++) if (*c == '/') base = c + 1;
             if (t->comm[0]) memcpy(p->exit_comm, t->comm, 15); else strncpy(p->exit_comm, base, 15);
-            p->exit_comm[15] = 0; p->exit_gid = credentials_kernel_id(t->credentials, true, 0);
+            p->exit_comm[15] = 0; p->exit_gid = credentials_kernel_id(t->credentials, true, 0); p->exit_cpu = t->cpu;
             p->exit_policy = t->policy; p->exit_rt_priority = t->rt_priority; p->exit_nice = t->nice; p->exit_reset_on_fork = t->reset_on_fork;   /* kabi3 r3 */
             p->exit_ioprio = t->ioprio; p->exit_cpu_mask = t->cpu_mask;
         }
@@ -1719,7 +1730,7 @@ bool task_zombie_info(uint32_t pid, struct task_info* info) {   /* (procext.c on
     info->state = 'Z'; memcpy(info->name, p->exit_comm, 16); info->oom_score_adj = p->oom_score_adj;
     for (unsigned k = 0; k < 4; k++) { info->uid[k] = credentials_visible_id(p->uid, false); info->gid[k] = credentials_visible_id(p->exit_gid, true); }
     info->cpu_ns = p->cpu_ns; info->faults = p->faults; info->child_faults = p->child_faults; info->child_cpu_ns = p->child_cpu_ns;
-    info->voluntary = p->voluntary; info->involuntary = p->involuntary; return true;
+    info->voluntary = p->voluntary; info->involuntary = p->involuntary; info->processor = p->exit_cpu; return true;
 }
 bool task_info(uint32_t tid, bool thread, struct task_info* info) {
     struct task* t = find(tid);
@@ -2053,28 +2064,34 @@ int64_t task_times(uint64_t address) {
 }
 #define PREEMPT_GRANULARITY_NS 1000000ULL
 #define SLICE_MAX_NS 6000000ULL
-static bool preempt_gap(uint64_t running, uint64_t waiting) {
-    return running > waiting && running - waiting > PREEMPT_GRANULARITY_NS;
-}
-/* Whether `waiting` should take the CPU from `running` (whose own time is `mine`, `ran` of it since it started). With the
- * cpu controller virtual times compare inside one group only: tasks of different groups by the groups that hold them
- * directly below the root; a throttled task, or one whose cpuset excludes this CPU, cannot run now. */
-static bool preempts(const struct task* running, uint64_t mine, uint64_t ran, const struct task* waiting) {
-    if (!cgroup_sched_on) return preempt_gap(mine, waiting->vruntime);
-    struct cgroup *a = cgroup_sched_child(running->cgroup, cgroup_root()), *b = cgroup_sched_child(waiting->cgroup, cgroup_root());
-    if (a == CGROUP_SKIP || b == CGROUP_SKIP) return b != CGROUP_SKIP;
-    if (a == b) return preempt_gap(mine, waiting->vruntime);
-    return preempt_gap(a ? cgroup_sched_vruntime(a) + ran : mine, b ? cgroup_sched_vruntime(b) : waiting->vruntime);
+/* How far `running` (whose own time is `mine`, `ran` of it since it started) is ahead of `waiting`. With the cpu
+ * controller virtual times compare inside one group only: tasks of different groups by the groups that hold them at the
+ * level where their ways part; 0 when `waiting` is throttled, ~0 when `running` is. */
+static uint64_t lead(const struct task* running, uint64_t mine, uint64_t ran, const struct task* waiting) {
+    uint64_t other = waiting->vruntime;
+    if (cgroup_sched_on) for (struct cgroup* level = cgroup_root();;) {
+        struct cgroup *a = cgroup_sched_child(running->cgroup, level), *b = cgroup_sched_child(waiting->cgroup, level);
+        if (a == CGROUP_SKIP || b == CGROUP_SKIP) return b == CGROUP_SKIP ? 0 : ~0ULL;
+        if (a && a == b) { level = a; continue; }
+        if (a) mine = cgroup_sched_vruntime(a, ran);
+        if (b) other = cgroup_sched_vruntime(b, 0);
+        break;
+    }
+    return mine > other ? mine - other : 0;
 }
 static bool should_preempt(void) {
+    unsigned me = cpu_self()->index;
     if (!current || pm_freezing()) return true;   /* system sleep: every task leaves its CPU (pm.c) */
-    if (current->cpu_mask && !(current->cpu_mask >> cpu_self()->index & 1)) return true;   /* outside its affinity mask */
     uint64_t now = native_clock_ns(), ran = now > current->run_started ? now - current->run_started : 0;
-    if (cgroup_sched_on && current->cgroup && cgroup_sched_throttled(current->cgroup, ran)) return true;   /* cpu.max used up */
+    if (cgroup_sched_on && current->cgroup) {   /* cpu.max used up */
+        uint64_t since = now > current->quota_charged ? now - current->quota_charged : 0; current->quota_charged = now;
+        if (cgroup_cpu_charge(current->cgroup, since)) return true;
+    }
+    if (!may_run(current, me)) return true;   /* outside its affinity mask or cpuset */
     uint64_t mine = charged_runtime(current, ran);
     for (struct task* t = runqueue; t; t = t->rq_next) {
-        if (t == current || t->state != RUNNABLE || t->on_cpu || (t->cpu_mask && !(t->cpu_mask >> cpu_self()->index & 1))) continue;
-        if (preempts(current, mine, ran, t)) return true;
+        if (t == current || t->state != RUNNABLE || t->on_cpu || !may_run(t, me)) continue;
+        if (lead(current, mine, ran, t) > PREEMPT_GRANULARITY_NS) return true;
         if (ran >= SLICE_MAX_NS && !(cgroup_sched_on && cgroup_sched_child(t->cgroup, cgroup_root()) == CGROUP_SKIP)) return true;
     }
     return false;
@@ -2082,18 +2099,23 @@ static bool should_preempt(void) {
 /* No CPU is idle for the woken task `t`: reschedule the CPU whose task is furthest ahead in virtual
  * time if `t` would preempt it (sched_lock held, so each CPU's task stays put). */
 static void wake_preempt(struct task* t) {
-    struct cpu* me = cpu_self(); uint64_t now = native_clock_ns(), furthest = 0, victim_ran = 0; int victim = -1;
+    struct cpu* me = cpu_self(); uint64_t now = native_clock_ns(), furthest = PREEMPT_GRANULARITY_NS; int victim = -1;
     for (unsigned i = 0; i < MAX_CPUS; i++) {
         struct cpu* c = &cpus[i]; struct task* u = c->task;
         if (!c->online || !u || u == t || u->state != RUNNABLE) continue;
         uint64_t ran = now > u->run_started ? now - u->run_started : 0;
-        uint64_t v = charged_runtime(u, ran);
-        if (v > furthest) { furthest = v; victim_ran = ran; victim = (int)i; }
+        uint64_t ahead = lead(u, charged_runtime(u, ran), ran, t);
+        if (ahead > furthest) { furthest = ahead; victim = (int)i; }
     }
-    if (victim < 0 || !preempts(cpus[victim].task, furthest, victim_ran, t)) return;
+    if (victim < 0) return;
     /* The return-to-user path rechecks eligibility after releasing sched_lock. */
     if (&cpus[victim] == me) me->resched = true;
     else smp_send_ipi((unsigned)victim, VEC_WAKE);
+}
+/* cgroup.c (sched_lock held): a quota came back, a cpuset or controller changed: tasks that waited may run now */
+void task_kick_waiting(void) {
+    for (struct task* t = runqueue; t; t = t->rq_next)
+        if (t->state == RUNNABLE && !t->on_cpu && !(cgroup_sched_on && cgroup_sched_child(t->cgroup, cgroup_root()) == CGROUP_SKIP)) kick(t);
 }
 /* sched_yield: queue behind every runnable task. */
 void task_sched_yield(void) {
@@ -2216,17 +2238,18 @@ int64_t task_sched_call(struct registers* r) {
         if (target != current && !credentials_capable(credentials_current(), NULL, 23) &&   /* CAP_SYS_NICE or the same user */
             credentials_kernel_id(credentials_current(), false, 1) != credentials_kernel_id(target->credentials, false, 0) &&
             credentials_kernel_id(credentials_current(), false, 1) != credentials_kernel_id(target->credentials, false, 1)) return -1;
+        uint32_t set = target->cgroup ? cgroup_cpuset(target->cgroup) : 0; if (set && !(mask & set)) return -22;   /* none in its cpuset */
         target->cpu_mask = mask == online ? 0 : (uint32_t)mask;
-        if (target != current && target->on_cpu && target->cpu_mask && !(target->cpu_mask >> target->cpu & 1))
+        if (target != current && target->on_cpu && !may_run(target, target->cpu))
             smp_send_ipi(target->cpu, VEC_WAKE);   /* running on an excluded CPU: it leaves it now */
-        if (target == current && current->cpu_mask && !(current->cpu_mask >> cpu_self()->index & 1)) task_yield();   /* move now */
+        if (target == current && !may_run(current, cpu_self()->index)) task_yield();   /* move now */
         return 0;
     }
     case 204: {   /* sched_getaffinity: the online CPUs it may use (kabi3: was CPU 0 only) */
         if (r->rsi < 8 || (r->rsi & 7)) return -22;
         if (!accessible(r->rdx, 8, true)) return -14;
         uint64_t online = cpu_count >= 32 ? 0xFFFFFFFFULL : (1ULL << cpu_count) - 1;
-        uput64(r->rdx, target->cpu_mask ? (target->cpu_mask & online) : online); return 8;
+        uint32_t allowed = task_cpus(target); uput64(r->rdx, allowed ? allowed & online : online); return 8;
     }
     }
     return -38;
@@ -2441,7 +2464,7 @@ static struct task* group_pick(uint32_t cursor) {
     for (unsigned steps = 0; steps < 64; steps++) {
         struct task* best_task = NULL; struct cgroup* best_group = NULL; uint64_t best = ~0ULL;
         for (struct task* t = runqueue; t; t = t->rq_next) {
-            if (t->state != RUNNABLE || t->on_cpu || (t->cpu_mask && !(t->cpu_mask >> me & 1))) continue;   /* (sched_setaffinity) */
+            if (t->state != RUNNABLE || t->on_cpu || !may_run(t, me)) continue;   /* (sched_setaffinity, cpuset) */
             struct cgroup* e = cgroup_sched_child(t->cgroup, level);
             if (e == CGROUP_SKIP) continue;
             if (!e) {
@@ -2452,7 +2475,7 @@ static struct task* group_pick(uint32_t cursor) {
             }
             bool skip = false; for (unsigned i = 0; i < excluded; i++) if (exhausted[i] == e) skip = true;
             if (skip) continue;
-            uint64_t v = cgroup_sched_vruntime(e);
+            uint64_t v = cgroup_sched_vruntime(e, 0);
             if ((!best_task && !best_group) || v < best) { best = v; best_group = e; best_task = NULL; }
         }
         if (best_task) { cgroup_sched_picked(NULL, level, best_task->vruntime); return best_task; }
@@ -2566,14 +2589,14 @@ static int scheduler(bool bsp) {
         cpu_task_stack(chosen->allocation + STACK_BYTES);
         segments_switch_in(&chosen->seg, chosen->space, chosen->fs, chosen->gs); /* TLS slots, LDT, selectors, bases */
         fpu_restore(chosen->fpu);
-        chosen->run_started = native_clock_ns();
+        chosen->run_started = chosen->quota_charged = native_clock_ns();
         if (__builtin_expect(perfprof_on, 0) && chosen->process->pid == 1 && chosen->runnable_since)   /* perfprof.c: run-queue delay */
             perfprof_late(chosen->run_started - chosen->runnable_since, chosen->pid);
         kstat.switches++; c->switches++;
         switch_context(&scheduler_rsp, chosen->kernel_rsp);
         /* The task that ran here yielded back; its kernel stack is free to run elsewhere. */
         sched_lock(); current->on_cpu = false;
-        if (current->state == RUNNABLE && current->cpu_mask && !(current->cpu_mask >> c->index & 1)) kick(current);   /* kabi3: pinned elsewhere */
+        if (current->state == RUNNABLE && !may_run(current, c->index)) kick(current);   /* kabi3: pinned elsewhere */
         current = NULL; sched_unlock();
         cpu_task_stack(c->fallback_top);
     }
@@ -2780,6 +2803,7 @@ void task_cgroup_assign(uint32_t tid, struct cgroup* cg) {   /* cgroup.c moved t
         t->vruntime = cgroup_sched_floor(cg) + (lag < 100000000ULL ? lag : 100000000ULL);
     }
     t->cgroup = cg;
+    if (cgroup_sched_on && t->state == RUNNABLE) { if (t == current) cpu_self()->resched = true; else kick(t); }   /* another quota or cpuset */
     sched_unlock();
 }
 void task_cgroup_clocks(void) {   /* the cpu controller went off for some groups: their tasks join the clock of the level they are in now */
@@ -2798,7 +2822,7 @@ void task_cgroup_set_parked(bool parked) { if (current) current->cg_parked = par
 bool task_cgroup_parked(uint32_t tid) { struct task* t = find(tid); return t && t->cg_parked; }
 void task_cgroup_kick(struct cgroup* cg) {   /* running tasks of cg come back through the kernel (freezer, cpuset) */
     sched_lock();
-    for (struct task* t = tasks; t; t = t->next) if (t->cgroup == cg && t->state == RUNNABLE && t->on_cpu && t != current) kick(t);
+    for (struct task* t = tasks; t; t = t->next) if (t->cgroup == cg && t->state == RUNNABLE && t->on_cpu) { if (t == current) cpu_self()->resched = true; else kick(t); }
     sched_unlock();
 }
 uint64_t task_min_vruntime(void) { sched_lock(); uint64_t v = min_vruntime; sched_unlock(); return v; }   /* cgroup.c: the root level clock */

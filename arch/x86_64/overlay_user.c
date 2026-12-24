@@ -177,6 +177,13 @@ static void copy_up(void) {
         close(fd);
     }
     CHECK(is(P("m/a/z"), "MMz") && is(P("u/a/z"), "MMz") && is(P("l1/a/z"), "l1z"));
+    /* lower files written a moment ago (their data and size are in the page cache only) are copied and executed whole */
+    static char page[9000]; memset(page, 'q', sizeof page); struct stat fresh;
+    for (int i = 0; i < 8; i++) {
+        char low[64], merged[64]; snprintf(low, sizeof low, "l2/big/new%d", i); snprintf(merged, sizeof merged, "m/big/new%d", i);
+        int w = open(P(low), O_WRONLY | O_CREAT | O_TRUNC, 0644); CHECK(w >= 0 && write(w, page, sizeof page) == (ssize_t)sizeof page); if (w >= 0) close(w);
+        CHECK(chmod(P(merged), 0600) == 0 && stat(P(merged), &fresh) == 0 && fresh.st_size == (off_t)sizeof page && unlink(P(merged)) == 0 && unlink(P(low)) == 0);
+    }
     fd = open(P("m/lf"), O_RDONLY); char b[16] = {0}; CHECK(fd >= 0 && read(fd, b, 15) == 2 && !strcmp(b, "LF")); if (fd >= 0) close(fd);
     CHECK(access(P("u/lf"), F_OK) == -1);   /* reading copies nothing */
     puts("[64] OVL PASS: copy-up (append, O_TRUNC, chmod with deep parents, truncate, utimes on a directory, shared mmap; st_ino kept; reads copy nothing)"); fflush(stdout);
@@ -494,7 +501,7 @@ static void userns_caps(void) {
     puts("[64] OVL PASS: user-namespace root over its mapped ids (DAC override, chown, chmod) and not over the host's"); fflush(stdout);
 }
 
-/* 0. the ext4 root's own xattrs (in the inode body): what overlayfs and container image layers rely on */
+/* 0. the ext4 root's own xattrs (in the inode body and one more block): what overlayfs and container image layers rely on */
 static void ext4_xattrs(void) {
     char f[600], v[300]; snprintf(f, sizeof f, "%s/xattr-file", B); REQUIRE(wr(f, "x") == 0);
     CHECK(setxattr(f, "user.a", "alpha", 5, 0) == 0 && getxattr(f, "user.a", v, sizeof v) == 5 && !memcmp(v, "alpha", 5));
@@ -502,15 +509,16 @@ static void ext4_xattrs(void) {
     CHECK(setxattr(f, "trusted.overlay.opaque", "y", 1, 0) == 0 && setxattr(f, "user.a", "gamma!", 6, XATTR_REPLACE) == 0 && getxattr(f, "user.a", v, sizeof v) == 6);
     char list[256]; ssize_t n = listxattr(f, list, sizeof list);
     CHECK(n == (ssize_t)(sizeof("user.a") + sizeof("trusted.overlay.opaque")) && getxattr(f, "user.a", v, 2) == -1 && errno == ERANGE);
-    memset(v, 'v', 200); CHECK(setxattr(f, "user.big", v, 200, 0) == -1 && errno == ENOSPC);   /* beyond the inode body: no xattr blocks */
-    CHECK(setxattr(f, "system.posix_acl_access", v, 4, 0) == -1 && errno == EOPNOTSUPP);
-    CHECK(removexattr(f, "trusted.overlay.opaque") == 0 && removexattr(f, "user.a") == 0 && listxattr(f, list, sizeof list) == 0);
+    memset(v, 'v', 200); CHECK(setxattr(f, "user.big", v, 200, 0) == 0 && getxattr(f, "user.big", v, sizeof v) == 200 && v[199] == 'v');   /* beyond the inode body */
+    static char huge[5000]; CHECK(setxattr(f, "user.huge", huge, sizeof huge, 0) == -1 && errno == ENOSPC);   /* beyond the block */
+    CHECK(setxattr(f, "system.posix_acl_access", v, 4, 0) == -1 && errno == EINVAL);   /* not an ACL */
+    CHECK(removexattr(f, "trusted.overlay.opaque") == 0 && removexattr(f, "user.a") == 0 && removexattr(f, "user.big") == 0 && listxattr(f, list, sizeof list) == 0);
     CHECK(removexattr(f, "user.a") == -1 && errno == ENODATA && unlink(f) == 0);
     /* left on the disk for tests/ext4_linux_validator.py (e2fsck, debugfs ea_list): a file and a directory with xattrs */
     unlink("/xattr-keep"); rmdir("/xattr-keep-dir");
     CHECK(wr("/xattr-keep", "kept") == 0 && setxattr("/xattr-keep", "user.keep", "kept-value", 10, 0) == 0 && setxattr("/xattr-keep", "security.selinux", "x", 1, 0) == 0);
     CHECK(mkdir("/xattr-keep-dir", 0755) == 0 && setxattr("/xattr-keep-dir", "trusted.overlay.opaque", "y", 1, 0) == 0);
-    puts("[64] OVL PASS: ext4 root xattrs (inode body: user./trusted., CREATE/REPLACE, list, ERANGE, ENOSPC beyond the body, EOPNOTSUPP for ACLs)"); fflush(stdout);
+    puts("[64] OVL PASS: ext4 root xattrs (user./trusted., CREATE/REPLACE, list, ERANGE, inode body and block, ENOSPC beyond them, EINVAL for a broken ACL)"); fflush(stdout);
 }
 /* 11. container runtime plumbing: crun/runc re-execute themselves from a sealed memfd copy (fexecve), then check through
  * /proc/self/exe that they run from it (F_GET_SEALS); conmon is a child subreaper. */
