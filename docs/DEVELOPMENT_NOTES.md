@@ -6685,11 +6685,13 @@ all of them:
 - **tmpfs** (`tmpfs.c`): Linux options, swappable pages that are the page cache, links, nodes, all rename flags, xattrs.
   **overlayfs** (`overlay.c`, see its header): whiteouts, opaque directories, copy-up through workdir, userxattr,
   volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. Their xattrs on ext4 are in the inode body and one block
-  per file (ENOSPC beyond it).
+  per file (ENOSPC beyond it). A lower file whose data is still only in the page cache goes to its filesystem before it is
+  copied up (`r_settle`): the copy is made from the inode.
 - **Control groups** (`cgroup.c`; io_uring workers count as threads of their process): v2 at `/sys/fs/cgroup` with cpu,
   cpuset, memory, io, pids, freezer, cgroup.kill, namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices`
   hierarchy Android and older engines use is at `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:`
-  only for tasks in one of its groups). Device access is one question for both (`kernel_device_denied`): v1 rules, then
+  only for tasks in one of its groups). `cpu.max` is a budget as on Linux: what a group ran beyond its quota is taken from
+  its next periods, unused quota is kept up to `cpu.max.burst`. Device access is one question for both (`kernel_device_denied`): v1 rules, then
   the device programs of the group and its ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is
   counted while no group has limits or children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
 - **nexusd** puts each unit in `system.slice/UNIT` (cpu, memory, pids and io enabled), delegates `user@UID.service`, and
@@ -6699,20 +6701,20 @@ all of them:
   EINVAL, bpf(2) is ENOSYS, and cgroup v1/cpuset/tracefs/configfs/pstore mounts are ENODEV. A cgroup tree under a
   read-only sysfs view answers EROFS before EEXIST.
 
-**Use**: `apt install podman` (or `docker.io`) on an ext4 system, then `podman run --rm --network host alpine echo hi`,
-as root or as the desktop user with /etc/subuid entries. A FAT32 root can run namespaces, tmpfs and overlays, not image
-stores.
+**Use**: `apt install podman` (or `docker.io`) on an ext4 system, then `podman run --rm alpine echo hi` as root (a bridge
+network of its own, `-p 8080:80` publishes a port) or `podman run --rm --network host alpine echo hi` as the desktop user
+with /etc/subuid entries. A FAT32 root can run namespaces, tmpfs and overlays, not image stores.
 
 **Tests**: `tests/test_x64_mntns.py`, `test_x64_overlay.py` (`--disks fat,ext4`) and `test_x64_cgroup.py` (kernel
 campaigns, 1 and 2 CPUs, every page reclaimed at the end; `mntns_user.c android_sequence()` replays the Android
 launcher, init, apexd, vold and zygote); with real programs from Debian `tests/test_x64_containers.py` (podman as root
-and as user, builds, nginx, `--phase docker`) and `tests/test_x64_appimage.py` (AppImage, Flatpak), pinned in
+and as user, builds, nginx, a bridge network with a published port, `--phase docker` with docker0) and `tests/test_x64_appimage.py` (AppImage, Flatpak), pinned in
 `tests/containers.lock`.
 
-**Limits**: network namespaces have only a loopback, so containers use the host's network and `flatpak run` stops where
-bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no xattr blocks
-on ext4, no redirect_dir, metacopy, index, idmapped mounts or NFS export in overlayfs; open directories below a mount
-that is moved (MS_MOVE) keep their old names.
+**Limits**: `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no redirect_dir, metacopy, index or NFS
+export in overlayfs; no idmapped mounts, MOVE_MOUNT_BENEATH or MOVE_MOUNT_SET_GROUP (EINVAL), and umount2 with MNT_EXPIRE
+always answers EAGAIN; open directories below a mount that is moved (MS_MOVE) keep their old names.
+
 ## Network namespaces with their own network stack: veth, bridges, forwarding between them (2026-12-24)
 
 - **What a namespace has** (`arch/x86_64/netns.h`, `netns.c`: `struct net`): interfaces with their own `lo` and index
@@ -6753,17 +6755,13 @@ that is moved (MS_MOVE) keep their old names.
 - **Also changed for everybody**: a FIFO reader opened while a writer existed gets POLLHUP when the last writer leaves
   (only a non-blocking reader opened without a writer has to wait for one); PACKET_VNET_HDR and larger TPACKET rings,
   SO_NO_CHECK, SO_RCVTIMEO/SO_SNDTIMEO on netlink sockets, route dumps in Linux's order, `route_localnet`, the signal
-  masks in `/proc/PID/status`; a WireGuard datagram waits for the neighbour entry of its peer instead of being dropped.
+  masks in `/proc/PID/status`; a WireGuard datagram waits for the neighbour entry of its peer instead of being dropped. A bind mount of
+  `/proc/PID/ns/net` (`ip netns add NAME`) keeps the namespace alive without a process (`proc_pin_retain`).
 - **Tests**: `tests/test_x64_netns.py WORK --phase core --smp 1,2` (kernel campaign `/nexus/test-netns`,
   `netns_user.c`: own lo, one port in three namespaces, bridge and veths, ping, 1 MiB TCP and UDP both ways, routing
   only with ip_forward, sysctls, a socket that keeps its namespace, rights, hostile netlink input, Android's shadow,
   io_uring workers, 40 namespaces; the kernel compares its page count), `--phase tools --net-cache DIR` (Debian's iproute2
   and nftables: `ip netns`, NAT out, DNAT in from the host), host side `tests/test_native_network.py`.
-- **Limits**: `ip netns add NAME` and the tools phase need bind mounts of files, which the kernel does not have yet; no
-  br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
+- **Limits**: no br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
   `/sys/class/net` are the same in every namespace, abstract UNIX socket names are shared by all of them; a WireGuard
   device's UDP side follows the device when it moves.
-bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no
-redirect_dir, metacopy, index or NFS export in overlayfs; no idmapped mounts, MOVE_MOUNT_BENEATH or MOVE_MOUNT_SET_GROUP
-(EINVAL), and umount2 with MNT_EXPIRE always answers EAGAIN; open directories below a mount that is moved (MS_MOVE) keep
-their old names.
