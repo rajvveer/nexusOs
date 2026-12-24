@@ -43,6 +43,7 @@ struct signal_state {
     struct handler_table* handlers; struct group_pending* group; struct altstack stack; uint64_t mask; struct queued_signal* queue;
     uint64_t saved_mask; bool restore_mask;
     uint64_t fault_address;   /* the last bad page-fault address (Linux thread.cr2), saved before any sleep */
+    bool traced;              /* app3b: a traced thread keeps ignored signals queued (its tracer sees them, Linux sig_ignored) */
 };
 static struct handler_table boot_handlers;
 static struct group_pending boot_pending;
@@ -57,6 +58,7 @@ static uint8_t fpu[FPU_AREA_BYTES + 64] __attribute__((aligned(64)));
 #define FP_XSTATE_MAGIC2 0x46505845U
 static uint64_t fp_frame_bytes(void) { return xsave_mask ? xsave_size + 4 : 512; }
 static uint32_t mxcsr_mask;
+uint32_t signals_mxcsr_mask(void) { return mxcsr_mask; }   /* ptrace.c: MXCSR bits this CPU knows (XRSTOR and FXRSTOR fault on others) */
 
 static bool default_ignore(unsigned number) { return number == 17 || number == 18 || number == 23 || number == 28; }
 static bool on_altstack(uint64_t rsp) {
@@ -194,7 +196,7 @@ int signals_enqueue(struct signal_state* state, uint64_t number, int code, uint3
     if (number > 64) return -22;
     if (!number) return 0;
     struct action action = state->handlers->entries[number];
-    if (!(state->mask & (1ULL << (number - 1))) && (action.handler == 1 ||
+    if (!(state->mask & (1ULL << (number - 1))) && !state->traced && (action.handler == 1 ||   /* app3b: traced */
         (!action.handler && default_ignore(number)))) return 0;
     struct queued_signal** link = group ? &state->group->queue : &state->queue;
     while (*link) {
@@ -210,6 +212,16 @@ int signals_enqueue(struct signal_state* state, uint64_t number, int code, uint3
     if (number == 17 && code > 0) entry->info.data[1] = (uint32_t)status;
     *link = entry; signalfd_queued(state, (unsigned)number); return 0;
 }
+void signals_set_traced(struct signal_state* state, bool traced) { if (state) state->traced = traced; }   /* app3b: ptrace.c */
+/* app3b: PTRACE_GETSIGMASK/SETSIGMASK and PTRACE_PEEKSIGINFO (a stopped tracee's state; ptrace.c) */
+uint64_t signals_mask_get(struct signal_state* state) { return state ? state->mask : 0; }
+void signals_mask_set(struct signal_state* state, uint64_t mask) { if (state) state->mask = mask & ~UNBLOCKABLE; }
+bool signals_peek(struct signal_state* state, bool shared, uint64_t index, void* info) {   /* the index-th queued siginfo */
+    struct queued_signal* q = !state ? NULL : shared ? state->group->queue : state->queue;
+    for (; q && index; q = q->next) index--;
+    if (!q) return false;
+    memcpy(info, &q->info, sizeof(q->info)); return true;
+}
 int signal_send(int64_t pid, uint64_t number, int code) {
     if (task_active()) return task_signal(pid, number, code);
     if (pid != 0 && pid != 1) return -3;
@@ -224,7 +236,7 @@ int signals_enqueue_info(struct signal_state* state, const void* siginfo, bool g
     unsigned number = (unsigned)info.number;
     if (!number || number > 64) return -22;
     struct action action = state->handlers->entries[number];
-    if (!(state->mask & (1ULL << (number - 1))) && (action.handler == 1 || (!action.handler && default_ignore(number)))) return 1;
+    if (!(state->mask & (1ULL << (number - 1))) && !state->traced && (action.handler == 1 || (!action.handler && default_ignore(number)))) return 1;   /* app3b */
     struct queued_signal** link = group ? &state->group->queue : &state->queue;
     while (*link) {
         if (!timer && number < 32 && (unsigned)(*link)->info.number == number) return 0;
@@ -309,6 +321,11 @@ bool signals_fatal_pending(void) {
             if (n == 9) return true;
             if (n && n <= 64 && !(blocked & (1ULL << (n - 1))) && !actions[n].handler && !default_ignore(n) && !(n >= 19 && n <= 22)) return true;
         }
+    return false;
+}
+bool signals_kill_pending(void) {   /* Linux __fatal_signal_pending for a traced thread, whose other signals its tracer sees first */
+    for (unsigned group = 0; group < 2; group++)
+        for (struct queued_signal* p = group ? active_signals->group->queue : pending; p; p = p->next) if (p->info.number == 9) return true;
     return false;
 }
 bool signals_maybe_pending(struct signal_state* state) {
@@ -423,6 +440,7 @@ static struct registers* deliver(struct registers* r, const struct info64* info)
 struct registers* signal_dispatch(struct registers* r) {
     for (;;) {
         task_stop_point();
+        if (__builtin_expect(ptrace_active, 0) && task_ptrace_jobctl(r)) continue;   /* app3b: ptrace traps and group-stop reports */
         struct queued_signal** chosen = next_signal(false);
         if (!chosen) {
             if (active_signals->restore_mask) { blocked = active_signals->saved_mask; active_signals->restore_mask = false; }
@@ -433,7 +451,7 @@ struct registers* signal_dispatch(struct registers* r) {
         *chosen = entry->next; entry_free(entry);
         if (timer && !posix_timer_unqueued(timer, &info)) continue;   /* si_overrun; a deleted timer's signal is dropped */
         if (number != 9) {   /* a traced thread stops here; the tracer may cancel or replace the signal */
-            int traced = task_ptrace_stop(r, (int)number);
+            int traced = task_ptrace_signal_stop(r, &info);   /* app3b: with its siginfo (GETSIGINFO/SETSIGINFO) */
             if (traced != (int)number) {
                 if (!traced) continue;
                 uint64_t sender = task_ptrace_sender();   /* Linux ptrace_signal: SI_USER from the tracer */
@@ -454,7 +472,7 @@ struct registers* signal_fault(struct registers* r, unsigned number, int code, u
     struct info64 info = {0}; info.number = number; info.code = code; info.data[0] = address;
     if (r->vector == 14) active_signals->fault_address = address;   /* CR2, read at fault time */
     if (number != 9) {   /* Linux ptrace_signal: a traced thread stops on fault signals too (PEEKUSER: the faulting state) */
-        int traced = task_ptrace_stop(r, (int)number);
+        int traced = task_ptrace_signal_stop(r, &info);   /* app3b */
         if (traced != (int)number) {
             if (!traced) return signal_dispatch(r);   /* cancelled: #PF/#GP re-run the instruction, int3 continues after it */
             uint64_t sender = task_ptrace_sender();   /* a replacement comes from the tracer (SI_USER), as in signal_dispatch */
@@ -498,7 +516,6 @@ struct registers* signal_return(struct registers* r) {
     if (s->fpstate) {
         if (!accessible(s->fpstate, 512, false)) return bad_frame();
         memset(fpu, 0, sizeof(fpu)); if (copy_from_user(fpu, (void*)s->fpstate, 512)) return bad_frame();
-        if (*(uint32_t*)(fpu + 24) & ~mxcsr_mask) return bad_frame();
         bool extended = xsave_mask && *(uint32_t*)(fpu + 464) == FP_XSTATE_MAGIC1 &&
                         *(uint32_t*)(fpu + 480) == xsave_size && *(uint32_t*)(fpu + 468) == xsave_size + 4;
         if (extended) {
@@ -506,6 +523,7 @@ struct registers* signal_return(struct registers* r) {
             if (copy_from_user(fpu, (void*)s->fpstate, xsave_size + 4)) return bad_frame();
             if (*(uint32_t*)(fpu + xsave_size) != FP_XSTATE_MAGIC2) extended = false;
         }
+        if (*(uint32_t*)(fpu + 24) & ~mxcsr_mask) return bad_frame();   /* after the last copy: another thread may change the frame between the two */
         if (xsave_mask) {
             /* XRSTOR #GPs on bad headers: accept only standard-form state for enabled features. */
             if (!extended) { memset(fpu + 512, 0, sizeof(fpu) - 512); *(uint64_t*)(fpu + 512) = 3; }
