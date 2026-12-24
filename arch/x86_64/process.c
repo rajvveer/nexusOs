@@ -1868,9 +1868,11 @@ static void io_worker_start(void) {
 }
 int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     if (!current || task_exiting()) return -4;
-    struct task* child = allocate(); if (!child) return -12;
+    struct cgroup* cg; int error = cgroup_fork_prepare(current->cgroup, NULL, true, &cg); if (error) return error;   /* a thread like the others: pids.max, and the group's limits hold for its work */
+    struct task* child = allocate(); if (!child) { cgroup_fork_cancel(cg); return -12; }
+    child->cgroup = cg; child->cgns = current->cgns ? cgroup_ns_get(current->cgns) : NULL; child->uts = current->uts ? uts_ns_get(current->uts) : NULL;
     ((uint64_t*)child->kernel_rsp)[6] = (uint64_t)io_worker_start;
-    int error = -12;
+    error = -12;
     child->credentials = credentials_clone(current->credentials, false, &error); if (!child->credentials) goto failed;
     child->children_namespace = current->children_namespace; pid_namespace_retain(child->children_namespace);
     child->identity = pid_allocate(child->children_namespace); if (!child->identity) { error = -11; goto failed; }
@@ -1887,8 +1889,10 @@ int task_io_worker(void (*entry)(void*), void* argument, const char* name) {
     segments_clone(&child->seg, &current->seg, false); fpu_save(child->fpu);
     strcpy(child->executable, current->executable); child->executable_inode = current->executable_inode;
     strncpy(child->comm, name, 15);
-    child->nice = current->nice; child->runnable_since = native_clock_ns(); child->vruntime = current->vruntime > min_vruntime ? current->vruntime : min_vruntime;
+    uint64_t clock = cgroup_sched_on ? cgroup_sched_floor(child->cgroup) : min_vruntime;
+    child->nice = current->nice; child->runnable_since = native_clock_ns(); child->vruntime = current->vruntime > clock ? current->vruntime : clock;
     child->io_worker = true; child->process->threads++; child->process->io_workers++;
+    cgroup_fork_commit(child->cgroup, false);
     pid_publish(child->identity);
     child->next = tasks; tasks = child;
     sched_lock(); rq_add(child); smp_wake_idle(); sched_unlock();
