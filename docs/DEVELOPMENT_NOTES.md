@@ -6279,7 +6279,8 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
 - Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has
   (the guest's apt takes one whose Valid-Until date has passed); artifacts are checked by size and SHA-256; a rerun names every
   version that differs from the lock.
-- Matrix (Debian 13 packages, 2026-11-15):
+- Matrix (Debian 13 packages, 2026-11-15; foot, Mousepad, htop, Python, git, gdb, strace and valgrind again in the night of
+  2026-12-24, all PASS):
   - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
     SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over
     HTTPS, gdb, strace, valgrind, VS Code.
