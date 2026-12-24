@@ -15,7 +15,6 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "aurora_conf.h"
 #include "aurora_outputs.h"
 #include "aurora_control.h"
 #include "aurora_graphics.h"
@@ -49,7 +48,7 @@ static void identity(const struct aurora_output* o, char* text, size_t size) {
 /* ---- saved layout ---- */
 static void load_saved(void) {
     saved_count = 0;
-    FILE* f = aurora_conf_read(AURORA_DISPLAYS_CONF); if (!f) return;
+    FILE* f = fopen(AURORA_DISPLAYS_CONF, "re"); if (!f) return;
     char line[512];
     while (saved_count < 16 && fgets(line, sizeof(line), f)) {
         struct saved s = {.enabled = true, .scale = 100, .automode = true}; char key[16];
@@ -70,7 +69,7 @@ static void load_saved(void) {
 static void save(void) {
     mkdir(AURORA_STATE_DIR, 0755);
     char temp[] = AURORA_DISPLAYS_CONF ".tmp";
-    FILE* f = aurora_conf_write(temp); if (!f) { perror("Aurora displays.conf"); return; }
+    FILE* f = fopen(temp, "we"); if (!f) { perror("Aurora displays.conf"); return; }
     fprintf(f, "# Aurora display layout (Settings > Displays). One line per monitor: connector, make:model:serial.\n");
     struct saved keep[16]; int kept = 0;
     for (int i = 0; i < AURORA_OUTPUTS; i++) {

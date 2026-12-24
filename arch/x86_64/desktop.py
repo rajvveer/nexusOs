@@ -258,6 +258,9 @@ def build():
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         '-I', SDK / 'usr/include', '-I', SDK, HERE / 'aurora_protocol_user.c', SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'aurora_protocol_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # tests/test_aurora_robust.py
+        '-I', SDK / 'usr/include', '-I', SDK, HERE / 'aurora_robust_user.c', SDK / 'xdg-shell-protocol.c',
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'aurora_robust_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, HERE / 'wine_protocols_user.c', SDK / 'xdg-shell-protocol.c', *protocols,
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'wine_protocols_user.elf')

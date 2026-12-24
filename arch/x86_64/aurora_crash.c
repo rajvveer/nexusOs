@@ -17,7 +17,6 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "aurora_conf.h"
 #include "aurora_session.h"
 
 static bool read_line(const char* path, char* out, size_t size);
@@ -27,7 +26,7 @@ static const char* archive_dir(void) {   /* the kernel's choice (crashlog.c); th
     return stat("/var/log/nexus-crash", &st) == 0 ? "/var/log/nexus-crash" : "/nexus/crash";
 }
 static bool read_line(const char* path, char* out, size_t size) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY); if (fd < 0) return false;
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
     ssize_t n = read(fd, out, size - 1); close(fd);
     if (n <= 0) return false;
     out[n] = 0; char* nl = strchr(out, '\n'); if (nl) *nl = 0;
@@ -48,7 +47,8 @@ void aurora_crash_boot_notice(void) {
     printf("[64] AURORA CRASH NOTICE boot kind=%s file=%s\n", kind, file); fflush(stdout);
     aurora_session_notify("NexusOS", "Problem report", text);
     char dir[600]; snprintf(dir, sizeof(dir), "%s", marker); char* slash = strrchr(dir, '/'); if (slash) { *slash = 0; mkdir(dir, 0700); }
-    FILE* f = aurora_conf_write(marker); if (f) { fprintf(f, "%s\n", latest); fclose(f); }
+    int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) { if (write(fd, latest, strlen(latest)) < 0) {} if (write(fd, "\n", 1) < 0) {} close(fd); }
 }
 static const char* signal_text(int n) {
     switch (n) { case SIGSEGV: return "Segmentation fault"; case SIGBUS: return "Bus error"; case SIGILL: return "Illegal instruction";

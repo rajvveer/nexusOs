@@ -61,6 +61,7 @@ static void switcher_open(int direction) {
 }
 static void close_overlay(void) { if (mode == CLOSED) return; mode = CLOSED; free_entries(); selected = hover = dragged = -1; pressed = false; aurora_host_redraw(); }
 static void cancel(void) { struct aurora_window* back = original; close_overlay(); if (back && alive(back)) aurora_host_activate(back); }
+struct aurora_window* aurora_wm_close(void) { struct aurora_window* back = mode == CLOSED ? NULL : original; close_overlay(); return back && alive(back) ? back : NULL; }
 static void activate(int index) {
     if (index < 0 || index >= entry_count) return;
     struct aurora_window* w = entries[index].window; char app[64]; snprintf(app, sizeof(app), "%s", entries[index].app_id);
@@ -132,6 +133,7 @@ static void show_desktop(void) {
 }
 bool aurora_wm_key(unsigned key, int value, unsigned mods) {
     bool super = mods & AURORA_MOD_SUPER, shift = mods & AURORA_MOD_SHIFT, ctrl = mods & AURORA_MOD_CTRL, alt = mods & AURORA_MOD_ALT;
+    if (value && super && key == KEY_L) { aurora_host_lock(); return true; }   /* from the switcher and the overview, too: aurora_wm_close() */
     if (mode == SWITCHER) {
         if (!value) { if ((key == KEY_LEFTALT || key == KEY_RIGHTALT || key == KEY_LEFTMETA || key == KEY_RIGHTMETA) && !(mods & (AURORA_MOD_ALT | AURORA_MOD_SUPER))) activate(selected); return false; }
         if (key == KEY_TAB || key == KEY_RIGHT || key == KEY_LEFT || key == KEY_GRAVE) {
@@ -171,7 +173,6 @@ bool aurora_wm_key(unsigned key, int value, unsigned mods) {
                      if (info.maximized || info.tile) aurora_host_tile(focus, AURORA_TILE_NONE, false); else aurora_host_minimize(focus, true); }
         return true;
     case KEY_D: show_desktop(); return true;
-    case KEY_L: aurora_host_lock(); return true;
     case KEY_W: overview_open(); return true;
     case KEY_TAB: switcher_open(shift ? -1 : 1); return true;
     }

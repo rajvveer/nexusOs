@@ -13,7 +13,6 @@
 #include <unistd.h>
 #include <linux/input-event-codes.h>
 #include <wayland-server-core.h>
-#include "aurora_conf.h"
 #include "aurora_reader.h"
 #include "aurora_control.h"
 #include "aurora_lock.h"
@@ -157,17 +156,17 @@ static bool receives(const struct watcher* w) { return w->fd >= 0 && (!w->uid ||
  * login.conf; the switches of the user - Super+Alt+S, System Settings, set-screen-reader - change it) ---- */
 #define READER_CONF "/home/nexus/.aurora/screen-reader.conf"
 static int saved_setting(unsigned uid) {   /* 1 on, 0 off, -1 never set */
-    FILE* f = aurora_conf_read(READER_CONF); if (!f) return -1;
+    FILE* f = fopen(READER_CONF, "re"); if (!f) return -1;
     unsigned u; int on, result = -1; while (fscanf(f, "%u %d", &u, &on) == 2) if (u == uid) result = on != 0;
     fclose(f); return result;
 }
 static void save_setting(unsigned uid, bool on) {
     if (saved_setting(uid) == (int)on) return;
-    char lines[2048]; size_t n = 0; FILE* f = aurora_conf_read(READER_CONF);
+    char lines[2048]; size_t n = 0; FILE* f = fopen(READER_CONF, "re");
     if (f) { unsigned u; int v; while (fscanf(f, "%u %d", &u, &v) == 2 && n + 32 < sizeof(lines)) if (u != uid) n += (size_t)snprintf(lines + n, sizeof(lines) - n, "%u %d\n", u, v != 0); fclose(f); }
     n += (size_t)snprintf(lines + n, sizeof(lines) - n, "%u %d\n", uid, on);
     mkdir("/home/nexus/.aurora", 0755);
-    FILE* out = aurora_conf_write(READER_CONF ".tmp"); bool ok = out && fwrite(lines, 1, n, out) == n;
+    FILE* out = fopen(READER_CONF ".tmp", "we"); bool ok = out && fwrite(lines, 1, n, out) == n;
     if (out && fclose(out)) ok = false;
     if (!ok || rename(READER_CONF ".tmp", READER_CONF)) { unlink(READER_CONF ".tmp"); printf("[64] AURORA READER SAVE FAILED uid=%u\n", uid); fflush(stdout); return; }
     printf("[64] AURORA READER SAVED uid=%u screen_reader=%d\n", uid, on); fflush(stdout);

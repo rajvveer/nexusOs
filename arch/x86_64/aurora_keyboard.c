@@ -6,7 +6,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "aurora_conf.h"
 #include "aurora_keyboard.h"
 #include "aurora_control.h"
 
@@ -54,7 +53,7 @@ static bool apply(const int* list, int n, bool save) {
     printf("[64] AURORA KEYBOARD layouts=%s variants=%s active=%s\n", layouts, variants, aurora_keyboard_label()); fflush(stdout);
     if (save) {
         mkdir("/home/nexus/.aurora", 0755);
-        FILE* f = aurora_conf_write(AURORA_KEYBOARD_CONF ".tmp");
+        FILE* f = fopen(AURORA_KEYBOARD_CONF ".tmp", "we");
         if (f) { fprintf(f, "# Aurora input sources (System Settings > Keyboard)\nlayouts=%s\nvariants=%s\n", layouts, variants);
             bool ok = !fflush(f) && !fsync(fileno(f)); fclose(f); if (ok) rename(AURORA_KEYBOARD_CONF ".tmp", AURORA_KEYBOARD_CONF); }
     }
@@ -91,7 +90,7 @@ static bool control_next(const char* args, const char* body, struct aurora_contr
 }
 void aurora_keyboard_init(void) {
     int list[AURORA_LAYOUTS_MAX] = {0}, n = 1;   /* default: US */
-    FILE* f = aurora_conf_read(AURORA_KEYBOARD_CONF);
+    FILE* f = fopen(AURORA_KEYBOARD_CONF, "re");
     if (f) {
         char line[200], layouts[128] = "", variants[128] = "";
         while (fgets(line, sizeof(line), f)) { if (sscanf(line, "layouts=%127s", layouts) == 1) {} else if (sscanf(line, "variants=%127s", variants) == 1) {} }
