@@ -6646,13 +6646,14 @@ all of them:
   (`fully_visible`).
 - **tmpfs** (`tmpfs.c`): Linux options, swappable pages that are the page cache, links, nodes, all rename flags, xattrs.
   **overlayfs** (`overlay.c`, see its header): whiteouts, opaque directories, copy-up through workdir, userxattr,
-  volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. **ext4 xattrs** live in the inode body (ENOSPC beyond it).
-- **Control groups** (`cgroup.c`): v2 at `/sys/fs/cgroup` with cpu, cpuset, memory, io, pids, freezer, cgroup.kill,
-  namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices` hierarchy Android and older engines use is at
-  `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:` only for tasks in one of its groups). Device
-  access is one question for both (`kernel_device_denied`): v1 rules, then the device programs of the group and its
-  ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is counted while no group has limits or
-  children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
+  volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. Their xattrs on ext4 are in the inode body and one block
+  per file (ENOSPC beyond it).
+- **Control groups** (`cgroup.c`; io_uring workers count as threads of their process): v2 at `/sys/fs/cgroup` with cpu,
+  cpuset, memory, io, pids, freezer, cgroup.kill, namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices`
+  hierarchy Android and older engines use is at `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:`
+  only for tasks in one of its groups). Device access is one question for both (`kernel_device_denied`): v1 rules, then
+  the device programs of the group and its ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is
+  counted while no group has limits or children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
 - **nexusd** puts each unit in `system.slice/UNIT` (cpu, memory, pids and io enabled), delegates `user@UID.service`, and
   removes empty groups when units stop and at power-off.
 - **Android's container** (network-shadow tasks, `task_net_shadow`): real tmpfs, shared `/`, slave copies for apps and
@@ -6724,3 +6725,7 @@ that is moved (MS_MOVE) keep their old names.
   br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
   `/sys/class/net` are the same in every namespace, abstract UNIX socket names are shared by all of them; a WireGuard
   device's UDP side follows the device when it moves.
+bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no
+redirect_dir, metacopy, index or NFS export in overlayfs; no idmapped mounts, MOVE_MOUNT_BENEATH or MOVE_MOUNT_SET_GROUP
+(EINVAL), and umount2 with MNT_EXPIRE always answers EAGAIN; open directories below a mount that is moved (MS_MOVE) keep
+their old names.
