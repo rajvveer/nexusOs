@@ -5,6 +5,7 @@
  * propagation flags, mounts over /proc, /sys and /etc/resolv.conf, Android's container sequence (android_user.c, then
  * its init, apexd, vold and zygote), hostile arguments. */
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -379,6 +380,47 @@ static void binds_and_hostile(void) {
 
 /* 7. a filesystem or file mounted over the kernel's own places hides them, in that namespace only (ip netns exec binds a
  * resolv.conf; sandboxes hide /sys and /proc) */
+/* 6b. Which files may be started and with which rights: the mount a program is reached through counts (noexec, nosuid of a
+ * bind), and the interpreter of a script or an ELF file needs the execute permission as the program itself does. */
+static char* whole(const char* path, size_t extra, size_t* size) {
+    struct stat s; int fd = open(path, O_RDONLY | O_CLOEXEC); REQUIRE(fd >= 0 && !fstat(fd, &s));
+    char* b = malloc((size_t)s.st_size + extra); REQUIRE(b != NULL); size_t done = 0; ssize_t n;
+    while (done < (size_t)s.st_size && (n = read(fd, b + done, (size_t)s.st_size - done)) > 0) done += (size_t)n;
+    close(fd); REQUIRE(done == (size_t)s.st_size); *size = done; return b;
+}
+static void put(const char* path, const char* data, size_t size, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); REQUIRE(fd >= 0 && write(fd, data, size) == (ssize_t)size && !fchmod(fd, mode)); close(fd);
+}
+static void name_interpreter(const char* path, const char* program, const char* interpreter) {   /* a copy of program that names another one */
+    size_t size, n = strlen(interpreter) + 1; char* b = whole(program, n, &size); Elf64_Ehdr* h = (void*)b; Elf64_Phdr* p = (void*)(b + h->e_phoff); int at = -1;
+    for (int i = 0; i < h->e_phnum; i++) if (p[i].p_type == PT_INTERP || (p[i].p_type == PT_GNU_STACK && at < 0)) at = i;
+    REQUIRE(at >= 0); p[at].p_type = PT_INTERP; p[at].p_offset = size; p[at].p_filesz = p[at].p_memsz = n;
+    memcpy(b + size, interpreter, n); put(path, b, size + n, 0755); free(b);
+}
+static int start(const char* path, uid_t uid) {   /* 10: ran with effective user 0, 11: with another one, 100 + errno: did not start */
+    pid_t child = fork(); REQUIRE(child >= 0);
+    if (!child) { char* argv[] = {(char*)path, "euid", NULL}; if (setgid(uid) || setuid(uid)) _exit(1); execv(path, argv); _exit(100 + errno); }
+    return wait_child(child);
+}
+static void programs(void) {
+    REQUIRE((mkdir("/tmp/p1", 0755) == 0 || errno == EEXIST) && (mkdir("/tmp/p2", 0755) == 0 || errno == EEXIST) && mount("tmpfs", "/tmp/p1", "tmpfs", 0, "mode=0755") == 0);
+    size_t size; char* self = whole("/proc/self/exe", 0, &size); put("/tmp/p1/run", self, size, 04755); free(self);
+    CHECK(start("/tmp/p1/run", 0) == 10 && start("/tmp/p1/run", 1000) == 10);                                          /* set-user-ID root */
+    CHECK(mount("/tmp/p1", "/tmp/p2", NULL, MS_BIND, NULL) == 0 && start("/tmp/p2/run", 1000) == 10);
+    CHECK(mount(NULL, "/tmp/p2", NULL, MS_REMOUNT | MS_BIND | MS_NOSUID, NULL) == 0 && start("/tmp/p2/run", 1000) == 11 && start("/tmp/p1/run", 1000) == 10);
+    CHECK(mount(NULL, "/tmp/p2", NULL, MS_REMOUNT | MS_BIND | MS_NOEXEC, NULL) == 0);
+    CHECK(start("/tmp/p2/run", 0) == 100 + EACCES && start("/tmp/p2/run", 1000) == 100 + EACCES && start("/tmp/p1/run", 1000) == 10);
+    int fd = open("/tmp/p2/run", O_RDONLY | O_CLOEXEC); void* m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0); CHECK(fd >= 0 && m != MAP_FAILED);
+    CHECK(mprotect(m, 4096, PROT_READ | PROT_EXEC) == -1 && errno == EACCES && mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EPERM);
+    munmap(m, 4096); close(fd);
+    put("/tmp/p1/script", "#!/tmp/p1/run euid\n", 19, 0755); CHECK(start("/tmp/p1/script", 1000) == 10);
+    put("/tmp/p1/away", "#!/tmp/p2/run euid\n", 19, 0755); CHECK(start("/tmp/p1/away", 1000) == 100 + EACCES);           /* its interpreter is reached through noexec */
+    CHECK(chmod("/tmp/p1/run", 04750) == 0 && start("/tmp/p1/run", 1000) == 100 + EACCES && start("/tmp/p1/script", 1000) == 100 + EACCES && start("/tmp/p1/script", 0) == 10);
+    name_interpreter("/tmp/p1/elf", "/tmp/p1/run", "/tmp/p1/run"); CHECK(start("/tmp/p1/elf", 1000) == 100 + EACCES);
+    name_interpreter("/tmp/p1/lost", "/tmp/p1/run", "/tmp/p1/none"); CHECK(start("/tmp/p1/lost", 1000) == 100 + ENOENT);
+    CHECK(umount("/tmp/p2") == 0 && umount("/tmp/p1") == 0); rmdir("/tmp/p1"); rmdir("/tmp/p2");
+    puts("[64] MNTNS PASS: programs start with the permission and the flags of the mount they are reached through"); fflush(stdout);
+}
 static void hidden_places(void) {
     pid_t child = fork(); REQUIRE(child >= 0);
     if (!child) {
@@ -529,6 +571,7 @@ static void android_sequence(void) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "inside")) return in_container();
+    if (argc > 1 && !strcmp(argv[1], "euid")) return geteuid() == 0 ? 10 : 11;
     if (getuid() != 0) { puts("[64] MNTNS FAIL: must run as root"); return 1; }
     tmpfs();
     namespaces();
@@ -536,6 +579,7 @@ int main(int argc, char** argv) {
     bwrap_sequence();
     unprivileged();
     binds_and_hostile();
+    programs();
     hidden_places();
     android_sequence();
     if (failures) { printf("[64] MNTNS FAILED: %d checks\n", failures); return 1; }

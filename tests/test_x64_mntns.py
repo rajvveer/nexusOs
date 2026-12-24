@@ -24,7 +24,7 @@ fatput = importlib.util.module_from_spec(importlib.util.spec_from_file_location(
 importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py').loader.exec_module(fatput)
 
 EXPECT = ['[64] MNTNS PASS: tmpfs', '[64] MNTNS PASS: CLONE_NEWNS', '[64] MNTNS PASS: runc-style', '[64] MNTNS PASS: bubblewrap',
-          '[64] MNTNS PASS: unprivileged', '[64] MNTNS PASS: binds', '[64] MNTNS PASS: mounts over', "[64] MNTNS PASS: Android's container", '[64] MNTNS ALL PASSED', '[64] MNTNS CAMPAIGN PASSED']
+          '[64] MNTNS PASS: unprivileged', '[64] MNTNS PASS: binds', '[64] MNTNS PASS: programs', '[64] MNTNS PASS: mounts over', "[64] MNTNS PASS: Android's container", '[64] MNTNS ALL PASSED', '[64] MNTNS CAMPAIGN PASSED']
 for smp in smps:
     tag = f'smp{smp}'
     disk = WORK / (tag + '-disk.img'); shutil.copyfile(OUT / 'apps64.img', disk)

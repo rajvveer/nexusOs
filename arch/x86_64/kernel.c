@@ -2123,6 +2123,7 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
     if (file && file->kind != FD_FILE && file->kind != FD_MEMORY && !device && !device_memory && !blob) return -19;
     if (device && (!shared || (prot & 4) || offset >= display.size || length > display.size - offset)) return -22;
     if (file && (file->flags & 3) == 1) return -13;
+    if ((prot & 4) && file && file->kind == FD_FILE && (mount_path_flags(file->path) & MOUNT_NOEXEC)) return -1;   /* or ld.so would run what execve refuses */
     bool may_write = !shared || !file || (file->flags & 3) == 2;
     if (shared && (prot & 2) && !may_write) return -13;
     if (shared && may_write && file && file->kind == FD_FILE && (file_executing(&file->file) || swap_file_busy(file->memory))) return -26;
@@ -2231,6 +2232,7 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
         struct vm_area* a = area_find(cursor); if (!a) return -12;
         if ((a->shared || a->device_memory) && (prot & 2) && !a->may_write) return -13;   /* a private one: a binder receive area */
         if ((a->framebuffer && (prot & 4)) || exec_denied(active_space, a->prot, prot)) return -13;
+        if ((prot & 4) && !(a->prot & 4) && a->memory && a->path[0] == '/' && (mount_path_flags(a->path) & MOUNT_NOEXEC)) return -13;
         uint64_t next = a->end < end ? a->end : end;
         if (data_mapping(a->prot, a->shared, a->stack)) removed_data += next - cursor;
         if (data_mapping(prot, a->shared, a->stack)) added_data += next - cursor;
@@ -4112,7 +4114,7 @@ bool kernel_lock_break(void) {
 }
 unsigned user_termination_signal;
 static int native_exec(struct registers* r, bool at);
-struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; const char* name; struct memory_file* orphan; bool anon; struct memory_file* memfd; };
+struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; const char* name; struct memory_file* orphan; bool anon, nosuid; struct memory_file* memfd; };
 /* fexecve/execveat(AT_EMPTY_PATH) of a memfd (crun and runc re-execute themselves from a sealed copy): its pages are
  * the image; the handle is a stand-in carrying MEMFD_EXEC_INO. */
 #define MEMFD_EXEC_INO(m) (0x6000000000000000ULL | (m)->inode)
@@ -4121,10 +4123,19 @@ struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; c
 static int image_open(struct image_source* source) {
     if (source->memfd) { memory_file_retain(source->memfd); source->orphan = source->memfd; source->anon = true; source->size = source->memfd->size; return 0; }
     int error = executable_file(&source->file); if (error) return error;
+    if (source->nosuid) source->file.mode &= ~06000U;
     source->size = source->file.size;
     struct memory_file* cache = source->file.detached ? memory_file_disk_find(&source->file) : NULL;
     if (cache) { memory_file_retain(cache); source->orphan = cache; source->size = cache->size; }
     return 0;
+}
+/* Whether the caller may start the file found at `path` (Linux do_open_execat): asked for the program, for a script's
+ * interpreter and for the one an ELF file names. What the mount says counts too: noexec, and nosuid (image_open). */
+static int image_allowed(struct image_source* source, const char* path, struct open_file* bound) {
+    if (source->file.is_dir || source->file.native_kind) return -13;
+    if (source->memfd) return 0;
+    uint64_t flags = mount_path_flags(path); source->nosuid = flags & MOUNT_NOSUID;
+    int error = flags & MOUNT_NOEXEC ? -13 : disk_exec_access(&source->file); return error ? error : landlock_execute(path, bound);
 }
 static void image_close(struct image_source* source) {
     if (source->orphan) memory_file_release(source->orphan);
@@ -4930,9 +4941,9 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
         if (!image_read(source, ph[i].offset, path, ph[i].filesz) || path[0] != '/' ||
             path[ph[i].filesz - 1] || strlen(path) != ph[i].filesz - 1) goto bad;
         interpreter.name = path;
-        if (canonical_path(path) || !user_readable(path) || !fat32_lookup(path, &interpreter.file) || interpreter.file.is_dir || interpreter.file.native_kind) goto bad;
-        if (landlock_execute(path, NULL)) { result = -13; goto bad; }
-        int interpreter_error = image_open(&interpreter);
+        int interpreter_error = canonical_path(path);
+        if (!interpreter_error) interpreter_error = !user_readable(path) ? -13 : !fat32_lookup(path, &interpreter.file) ? -2 : image_allowed(&interpreter, path, NULL);
+        if (!interpreter_error) interpreter_error = image_open(&interpreter);
         if (interpreter_error) { result = interpreter_error; goto bad; }
         if (disk_permission(&interpreter.file, DISK_MAY_READ)) space->dumpable = false;
         struct elf_header ih;
@@ -5111,8 +5122,7 @@ static int native_exec(struct registers* r, bool at) {
         if (bound->kind != FD_FILE) return -13;
         source.file = bound->file;
     } else if (!fat32_lookup(path, &source.file)) return -2;
-    if (source.file.is_dir || source.file.native_kind) return -13;
-    if (!source.memfd && ((error = disk_exec_access(&source.file)) || (error = landlock_execute(path, bound)))) return error;
+    if ((error = image_allowed(&source, path, bound))) return error;
     source.size = source.file.size;
     int argc, envc; uint64_t bytes = 32;
     if ((error = argument_sizes(argv, &argc, &bytes)) || (error = argument_sizes(envp, &envc, &bytes))) return error;
@@ -5146,8 +5156,9 @@ static int native_exec(struct registers* r, bool at) {
         if ((error = path_at_bound((uint64_t)-100, path, true, NULL))) goto done;
         if (!user_readable(path)) { error = -13; goto done; }
         if (!fat32_lookup(path, &source.file)) { error = -2; goto done; }
-        if (source.file.is_dir || source.file.native_kind || landlock_execute(path, NULL)) { error = -13; goto done; }
-        source.size = source.file.size; source.memfd = NULL;   /* a script's interpreter is a file */
+        source.memfd = NULL;   /* a script's interpreter is a file */
+        if ((error = image_allowed(&source, path, NULL))) goto done;
+        source.size = source.file.size;
         if (bound) { fd_unpin(bound); bound = NULL; }
     }
     if (trace_processes) {

@@ -2046,6 +2046,7 @@ void mount_fstab(void) {
 __attribute__((weak)) int fsprobe_resolve(const char* spec, char* device, unsigned capacity) { (void)spec; (void)device; (void)capacity; return -2; }
 /* ---- mountapi.c: fsopen/fsconfig/fsmount/move_mount/open_tree/fspick/mount_setattr do the same operations ---- */
 bool mount_path_readonly(const char* path) { struct mount* m = mount_find(path, NULL); return m && readonly(m); }   /* kernel.c */
+uint64_t mount_path_flags(const char* path) { struct mount* m = mount_find(path, NULL); return (m ? m : &mntns_now()->root)->flags; }
 bool mount_type_known(const char* type) {
     if (virtual_root(type) || !strcmp(type, "cgroup2") || !strcmp(type, "mqueue")) return true;
     const struct mount_ops* ops = type_named(type); return ops && ops->mount;

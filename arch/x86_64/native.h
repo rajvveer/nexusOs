@@ -1186,6 +1186,9 @@ void kernel_fat_owner(const char* path, fat32_file_t* file);   /* kernel.c: owne
 int mount_root_name(char* path);   /* mount.c: a new name below a bind of a root directory -> its place on the root filesystem */
 bool mount_virtual_nodev(const char* path);                       /* mount.c: the view covering path is nodev */
 bool mount_path_readonly(const char* path);                       /* mount.c: a read-only mount (or bind) covers path */
+#define MOUNT_NOSUID 2ULL
+#define MOUNT_NOEXEC 8ULL
+uint64_t mount_path_flags(const char* path);                      /* mount.c: the MS_* flags of the mount path is reached through (a bind has its own) */
 bool cgroupfs_path(const char* path);
 struct cgroup* proc_cgroup_directory(struct proc_handle* handle);      /* proc.c: an open cgroup2 directory */
 int64_t pidfd_call(struct registers* r);                     /* pidfd_open/send_signal/getfd, clone3, waitid(P_PIDFD) */
