@@ -4897,6 +4897,15 @@ void kernel64_main(void) {
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "nsfs campaign pages reclaimed");
             say("[64] NSFS CAMPAIGN PASSED\n"); finish(0x10);
         }
+        if (fat32_lookup("/nexus/test-netns", &writeback_test)) { /* net3b: network namespaces, veth, bridge (tests/test_x64_netns.py) */
+            uint64_t before = memory_used_pages() - native_network_background_pages() - disk_inode_pages() - memory_file_disk_pages();
+            credentials_boot_root(true);
+            check(run_file("/bin/netns64", 'r') == 0, "network namespaces: own stacks, veth, bridge, forwarding, pins, permissions, teardown");
+            credentials_boot_root(false);
+            check(memory_used_pages() - native_network_background_pages() - disk_inode_pages() - memory_file_disk_pages() == before,
+                  "netns campaign: every namespace, interface, socket and connection reclaimed");
+            say("[64] NETNS CAMPAIGN PASSED\n"); finish(0x10);
+        }
         if (fat32_lookup("/nexus/test-mntns", &writeback_test)) { /* mount/UTS namespaces, tmpfs, pivot_root (tests/test_x64_mntns.py) */
             credentials_boot_root(true);
             check(run_file("/bin/mntns64", 'r') == 0, "mount namespaces: tmpfs, CLONE_NEWNS/NEWUTS, virtual mounts, pivot_root, user-namespace mount rules");

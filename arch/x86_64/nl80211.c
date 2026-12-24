@@ -488,7 +488,7 @@ static int set_cqm(struct wifi_vif* v) {
 
 int nl80211_request(struct netlink_socket* nl, const struct nlmsghdr* rq, const uint8_t* payload, unsigned length) {
     if (length < 4) return -22;
-    if (task_net_namespace()) return -19;                                        /* an isolated namespace has no wiphys */
+    if (net_cur != &init_net) return -19;                                        /* net3b: the wiphys belong to the initial namespace */
     uint8_t cmd = payload[0];
     if (!nl_parse(payload + 4, length - 4, at, NL80211_ATTR_MAX)) return -22;
     bool dump = (rq->flags & NLM_F_DUMP) == NLM_F_DUMP;

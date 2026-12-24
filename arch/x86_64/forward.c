@@ -17,7 +17,7 @@
 #include "../../kernel/ip.h"
 #include "../../kernel/string.h"
 
-extern int32_t sysctl_ip_forward, sysctl_icmp_ratelimit;
+
 uint64_t ip4_forwarded, ip6_forwarded;
 int ip4_transmit(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length);   /* net4.c */
 int ip6_transmit(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length);   /* ipv6.c */

@@ -57,6 +57,41 @@ static uint32_t view_global(struct pid_namespace* view, uint32_t number) {   /* 
 static bool namespace_node(enum kind kind) { return kind == NS_USER || kind == NS_PID || kind == NS_CHILDREN || kind == NS_NET || kind == NS_IPC || extra_ns(kind) >= 0; }
 /* ns/net and ns/ipc name a namespace slot (namespaces.c) */
 static int nsobj_kind(enum kind kind) { return kind == NS_NET ? NSOBJ_NET : kind == NS_IPC ? NSOBJ_IPC : -1; }
+/* ---- net3b nsfs pins BEGIN ----
+ * A bind mount of /proc/PID/ns/net (or ipc) pins the namespace itself (Linux: the nsfs inode), as `ip netns add`,
+ * docker and podman expect when the process that made it is gone: mount.c rewrites the view to
+ * /proc/.nsfs/<net|ipc>/<slot> and holds a reference on the slot; such a node names the namespace, not a task. */
+#define PINNED_TID 0x80000000U
+bool nsobj_alive(unsigned kind, unsigned slot);
+static bool component(const char** path, const char* name);
+static bool decimal(const char** path, uint32_t* value, bool zero);
+static int resolve(const char* path, bool follow, struct node* node);
+struct user_namespace* nsobj_owner(unsigned type, unsigned slot);
+static bool pinned(struct node n) { return (n.tid & PINNED_TID) && nsobj_kind(n.kind) >= 0; }
+static int node_ns_slot(struct node n) { return pinned(n) ? (int)(n.tid & 0xFFFFU) : task_nsobj_of(n.tid, (unsigned)nsobj_kind(n.kind)); }
+static int resolve_pinned(const char* path, struct node* node) {   /* path after "/proc/.nsfs/" */
+    unsigned kind; if (component(&path, "net")) kind = NSOBJ_NET; else if (component(&path, "ipc")) kind = NSOBJ_IPC; else return -2;
+    /* (slot 0 is the initial namespace: docker pins it as /var/run/docker/netns/default for host-network containers) */
+    uint32_t slot; if (!decimal(&path, &slot, true) || *path || slot >= 256 || !nsobj_alive(kind, slot)) return -2;
+    if (!credentials_capable(credentials_current(), nsobj_owner(kind, slot), 21)) return -13;   /* CAP_SYS_ADMIN over its owner */
+    node->kind = kind == NSOBJ_NET ? NS_NET : NS_IPC; node->tid = PINNED_TID | slot; return 0;
+}
+/* mount.c, binding `view`: a /proc/PID/ns/{net,ipc} file becomes its pinned form (out) with a reference taken;
+ * returns (kind + 1) << 24 | slot, or 0 when view is something else. */
+uint32_t proc_pin_namespace(const char* view, char* out) {
+    struct node node; if (resolve(view, true, &node) || nsobj_kind(node.kind) < 0) return 0;
+    int slot = node_ns_slot(node); if (slot < 0) return 0;
+    unsigned kind = (unsigned)nsobj_kind(node.kind);
+    strcpy(out, kind == NSOBJ_NET ? "/proc/.nsfs/net/" : "/proc/.nsfs/ipc/");
+    char number[16]; uint_to_str((uint32_t)slot, number); strcat(out, number);
+    nsobj_retain(kind, (unsigned)slot);
+    return (kind + 1) << 24 | (uint32_t)slot;
+}
+int proc_handle_net_slot(struct proc_handle* h);
+int proc_handle_net_slot(struct proc_handle* h) { return h && h->ns_kind == NSOBJ_NET ? (int)h->ns_slot : -1; }   /* netns.c: IFLA_NET_NS_FD */
+void proc_pin_retain(uint32_t pin) { if (pin) nsobj_retain((pin >> 24) - 1, pin & 0xFFFFFFU); }
+void proc_pin_release(uint32_t pin) { if (pin) nsobj_release((pin >> 24) - 1, pin & 0xFFFFFFU); }
+/* ---- net3b nsfs pins END ---- */
 static struct pid_namespace* node_pid_space(struct node node) {
     if (node.kind == NS_CHILDREN) return task_children_namespace(node.tid);
     struct pid_identity* identity = pid_lookup(node.tid, pid_namespace_root());
@@ -100,6 +135,7 @@ static int resolve(const char* path, bool follow, struct node* node) {
     if (extension >= 0) { node->kind = procext_global_directory((unsigned)extension) ? EXT_DIR : EXT_FILE; node->fd = (uint32_t)extension; return 0; }
     if (component(&path, "cpuinfo")) { node->kind = CPUINFO; return *path ? -20 : 0; }
     if (component(&path, "meminfo")) { node->kind = MEMINFO; return *path ? -20 : 0; }
+    if (component(&path, ".nsfs")) return resolve_pinned(path, node);   /* net3b nsfs pins */
     if (component(&path, "self")) {
         node->tid = task_pid(); if (pid_view && !view_number(pid_view, node->tid)) return -2;   /* not in that namespace */
         if (!*path && !follow) { node->kind = SELF; return 0; }
@@ -218,9 +254,9 @@ static int fill_stat(struct node node, bool follow, struct linux_stat* stat) {
         stat->dev = 8; stat->ino = namespace_id(credentials_namespace(owner)) + 1; stat->mode = 0100444;
         stat->uid = credentials_visible_id(0, false); stat->gid = credentials_visible_id(0, true);
     }
-    if (nsobj_kind(node.kind) >= 0 && follow) {
-        int slot = task_nsobj_of(node.tid, nsobj_kind(node.kind)); if (slot < 0) return -2;
-        stat->dev = 8; stat->ino = nsobj_inode(nsobj_kind(node.kind), slot); stat->mode = 0100444;
+    if (nsobj_kind(node.kind) >= 0 && (follow || pinned(node))) {
+        int slot = node_ns_slot(node); if (slot < 0) return -2;
+        stat->dev = 8; stat->ino = nsobj_inode(nsobj_kind(node.kind), slot); stat->mode = 0100444; stat->nlink = 1;
         stat->uid = credentials_visible_id(0, false); stat->gid = credentials_visible_id(0, true);
     }
     return 0;
@@ -303,13 +339,13 @@ struct proc_handle* proc_open(const char* path, uint64_t flags, int* error) {
         struct node link; *error = resolve(path, false, &link); if (*error) return NULL;
         struct linux_stat st;
         if ((flags & 0x200000) && link.kind == SYSFS && !sysfs_stat(link.fd, &st) && (st.mode & 0170000) == 0120000) { node = link; resolved = true; }   /* O_PATH|O_NOFOLLOW */
-        else if (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind) || namespace_node(link.kind)) {
+        else if (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind) || (namespace_node(link.kind) && !pinned(link))) {
             *error = -40; return NULL;
         }
     }
     if (!resolved) { *error = resolve(path, true, &node); if (*error) return NULL; }
     if ((*error = open_check(node, flags))) return NULL;
-    int ns_kind = nsobj_kind(node.kind), ns_slot = ns_kind >= 0 ? task_nsobj_of(node.tid, (unsigned)ns_kind) : 0;
+    int ns_kind = nsobj_kind(node.kind), ns_slot = ns_kind >= 0 ? node_ns_slot(node) : 0;
     if (ns_slot < 0) { *error = ns_slot; return NULL; }
     struct proc_handle* handle = (void*)page_alloc(); if (!handle) { *error = -12; return NULL; }
     handle->node = node;
@@ -643,7 +679,7 @@ int proc_readlink(const char* path, char* result, unsigned capacity) {
         struct credentials* owner = task_credentials(node.tid); if (!owner) return -2;
         strcpy(text, "user:["); number64(namespace_id(credentials_namespace(owner)) + 1, value); strcat(text, value); strcat(text, "]");
     } else if (nsobj_kind(node.kind) >= 0) {
-        int slot = task_nsobj_of(node.tid, nsobj_kind(node.kind)); if (slot < 0) return -2;
+        int slot = node_ns_slot(node); if (slot < 0) return -2;
         strcpy(text, node.kind == NS_NET ? "net:[" : "ipc:["); number64(nsobj_inode(nsobj_kind(node.kind), slot), value);
         strcat(text, value); strcat(text, "]");
     } else if (node.kind == NS_PID || node.kind == NS_CHILDREN) {

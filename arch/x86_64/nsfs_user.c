@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -142,6 +144,10 @@ static void namespaces(void) {
         struct sockaddr_in far = {.sin_family = AF_INET, .sin_port = htons(53)}; inet_pton(AF_INET, "10.0.2.3", &far.sin_addr);
         CHECK(sendto(udp, "x", 1, 0, (struct sockaddr*)&far, sizeof(far)) == -1 && errno == ENETUNREACH);
         struct sockaddr_in near = {.sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        /* net3b: as on Linux a new namespace's lo starts down (ENETUNREACH even for 127.0.0.1); its root brings it up */
+        CHECK(sendto(udp, "x", 1, 0, (struct sockaddr*)&near, sizeof(near)) == -1 && errno == ENETUNREACH);
+        struct ifreq up; memset(&up, 0, sizeof(up)); strcpy(up.ifr_name, "lo"); up.ifr_flags = IFF_UP;
+        CHECK(ioctl(udp, SIOCSIFFLAGS, &up) == 0);
         CHECK(sendto(udp, "x", 1, 0, (struct sockaddr*)&near, sizeof(near)) == 1 && close(udp) == 0);
         int lo = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
         CHECK(lo >= 0 && bind(lo, (struct sockaddr*)&a, sizeof(a)) == 0 && close(lo) == 0);

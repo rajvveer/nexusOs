@@ -16,12 +16,31 @@
 #include "firewall.h"
 
 /* Network configuration (QEMU user-mode defaults) */
+#ifdef NEXUS_NATIVE64
+/* net3b: eth0's configuration belongs to the initial network namespace; every other one sees none (netns.h) */
+#include "../arch/x86_64/netns.h"
+static net_config_t config_initial = {
+    .ip          = 0x0A00020F,  /* 10.0.2.15 */
+    .gateway     = 0x0A000202,  /* 10.0.2.2 */
+    .subnet_mask = 0xFFFFFF00,  /* 255.255.255.0 */
+    .dns         = 0x0A000203   /* 10.0.2.3 */
+};
+static net_config_t config_none;
+static net_config_t* config_of_net(void) {
+    if (net_cur == &init_net) return &config_initial;
+    memset(&config_none, 0, sizeof(config_none)); return &config_none;
+}
+#define config (*config_of_net())
+bool netns_poll_wanted(void);   /* netns.c: backlog frames or a namespace to tear down */
+unsigned netns_backlog_room(void);
+#else
 static net_config_t config = {
     .ip          = 0x0A00020F,  /* 10.0.2.15 */
     .gateway     = 0x0A000202,  /* 10.0.2.2 */
     .subnet_mask = 0xFFFFFF00,  /* 255.255.255.0 */
     .dns         = 0x0A000203   /* 10.0.2.3 */
 };
+#endif
 
 /* Packet ID counter */
 static uint16_t ip_id_counter = 0;
@@ -74,8 +93,8 @@ static uint16_t loop_size[LOOP_SLOTS];
 static unsigned loop_head, loop_count;
 /* Native: every address of every interface (and IPv6 handles of local addresses) is local too (net4.c). */
 int ip_is_local(uint32_t ip) { return (ip >> 24) == 127 || (config.ip && ip == config.ip) || ip4_local_address(ip); }
-int ip_loopback_pending(void) { return loop_count != 0; }
-int ip_loopback_room(void) { return (int)(LOOP_SLOTS - loop_count); }
+int ip_loopback_pending(void) { return loop_count != 0 || netns_poll_wanted(); }   /* net3b: + the netns backlog */
+int ip_loopback_room(void) { return net_cur == &init_net ? (int)(LOOP_SLOTS - loop_count) : (int)netns_backlog_room(); }
 static void ip_deliver(const void* data, uint16_t len, int loopback);
 extern void native_network_kick(void);
 void ip_loopback_poll(void) {
@@ -152,7 +171,7 @@ void ip_handle_packet(const void* data, uint16_t len) {
     /* Martian sources: loopback, our own and broadcast/multicast addresses never come from the wire (Linux). */
     uint32_t src = ntohl(hdr->src_ip);
     if (!loopback && ((src >> 24) == 127 || (config.ip && src == config.ip) || src >= 0xE0000000U)) return;
-    if (loopback == 1 ? !ip_is_local(dst) : (dst >> 24) == 127) return; /* 127/8 only on the loopback device */
+    if (loopback == 1 ? !ip_is_local(dst) : (dst >> 24) == 127 && !ip4_route_localnet()) return; /* 127/8 only on the loopback device, unless route_localnet (net3b) */
     if (!loopback && ip4_ingress(data, total_len, dst == config.ip || dst == 0xFFFFFFFF || ip4_accept_destination(dst) ||
                                  dst == (config.ip | ~config.subnet_mask) || dhcp_reply)) return;   /* forwarding, NAT (forward.c) */
     if (!loopback && dst != config.ip && dst != 0xFFFFFFFF && !ip4_accept_destination(dst) &&

@@ -9,7 +9,9 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -607,13 +609,16 @@ static void runtime_plumbing(void) {
         _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 6);
     }
     CHECK(wait_child(sp) == 0); rmdir(P("pproc"));
-    /* network namespaces share the loopback device, but not each other's loopback services */
+    /* a network namespace has its own loopback (net3b: its own lo, down until brought up, as on Linux): it reaches its
+     * own loopback services, never the host's */
     int lst = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_in la = {.sin_family = AF_INET, .sin_port = htons(5557), .sin_addr.s_addr = htonl(0x7F000001)};
     CHECK(lst >= 0 && bind(lst, (struct sockaddr*)&la, sizeof la) == 0 && listen(lst, 4) == 0);
     pid_t nn = fork();
     if (!nn) {
         if (unshare(CLONE_NEWNET)) _exit(2);
         int c = socket(AF_INET, SOCK_STREAM, 0); if (c < 0) _exit(3);
+        struct ifreq up; memset(&up, 0, sizeof up); strcpy(up.ifr_name, "lo"); up.ifr_flags = IFF_UP;
+        if (ioctl(c, SIOCSIFFLAGS, &up)) _exit(7);
         if (connect(c, (struct sockaddr*)&la, sizeof la) != -1 || errno != ECONNREFUSED) _exit(4);   /* the host's 127.0.0.1:5557 */
         int own = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in oa = la; oa.sin_port = htons(5558);
         if (own < 0 || bind(own, (struct sockaddr*)&oa, sizeof oa) || listen(own, 2)) _exit(5);

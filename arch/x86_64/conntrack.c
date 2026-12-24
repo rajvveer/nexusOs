@@ -46,9 +46,10 @@ struct conntrack {
 #define IPS_DST_NAT (1u << 5)
 #define IPS_SRC_NAT_DONE (1u << 7)
 #define IPS_DST_NAT_DONE (1u << 8)
-static struct conntrack* entries;
-static unsigned count;
-static uint32_t next_id = 1;
+/* net3b: each network namespace tracks its own connections (netns.h) */
+#define entries (*(struct conntrack**)&net_cur->ct_entries)
+#define count (net_cur->ct_count)
+#define next_id (net_cur->ct_next_id)
 
 static uint32_t timeout_s(const struct conntrack* c) {
     if (c->orig.proto == IPPROTO_TCP)

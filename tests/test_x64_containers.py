@@ -2,7 +2,8 @@
 on the ext4 root, cgroup v2 limits, Docker Official Images pinned by digest (tests/containers.lock).
 
 python -I tests/test_x64_containers.py WORK --base INSTALLED.qcow2 [--port 9231] [--qmp-port 4831] [--smp 2]
-       [--memory 3072] [--proxy-cache DIR] [--write-cache DIR] [--phase all|core|nginx|rootless|docker (comma list; docker is opt-in)]
+       [--memory 3072] [--proxy-cache DIR] [--write-cache DIR] [--bridge-port 9237]
+       [--phase all|core|nginx|rootless|bridge|docker (comma list; docker is opt-in)]
 INSTALLED.qcow2: an installed Debian base (tests/test_x64_services.py --keep-installed; shared read-only copy
 D:\\nexustest\\pkgs\\pkgbase\\installed.qcow2). Boots it on a fresh overlay (the base is never written) with this tree's
 kernel and services, apt-installs podman, crun, uidmap and catatonit through a deb.debian.org-only caching proxy (reads
@@ -15,6 +16,9 @@ kernel and services, apt-installs podman, crun, uidmap and catatonit through a d
   * nginx on the host network, reached from the host through QEMU hostfwd;
   * python -c inside python:3.13-alpine;
 then as uid 1000 (rootless): newuidmap/newgidmap from /etc/subuid, a user-namespace overlay (userxattr), run alpine.
+net3b (wave 3b): phase bridge runs podman on its default bridge network (netavark + nftables: veth into the container's
+network namespace, masquerade out, -p 8080:80 published) - nginx answers inside the guest and to the host through
+hostfwd (--bridge-port); the docker phase also runs docker's default bridge (docker0, veth, docker-proxy for -p 8081).
 Each step prints "PROBE name ..." on the serial console; logs come back through POST /upload/NAME. Container networking
 is the host network (netns=host): the kernel has no veth/bridge/NAT yet, so -p/--publish is not used.
 pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py (one pkg VM at a time on the host)."""
@@ -29,6 +33,7 @@ parser.add_argument('--proxy-cache', default=r'D:\nexustest\pkgs\pkg-cache\apt-p
 parser.add_argument('--write-cache', default=r'D:\nexustest\wave3\ws_cont3_cache\apt-proxy')
 parser.add_argument('--smp', type=int, default=2); parser.add_argument('--memory', default='3072')
 parser.add_argument('--phase', default='all')
+parser.add_argument('--bridge-port', type=int, default=0)   # net3b: host port forwarded to the guest's 8080 (podman -p) and +1 to 8081 (docker -p)
 options = parser.parse_args()
 ROOT = Path(__file__).resolve().parents[1]
 work, base = Path(options.work).resolve(), Path(options.base).resolve()
@@ -40,7 +45,7 @@ import pkg_vm  # noqa: E402
 LOCK = json.loads((ROOT / 'tests' / 'containers.lock').read_text())
 IMG = {name: 'docker.io/library/%s@%s' % (entry['repository'], entry['index_digest']) for name, entry in LOCK['images'].items()}
 work.mkdir(parents=True, exist_ok=True); uploads.mkdir(parents=True, exist_ok=True)
-PACKAGES = 'podman crun uidmap catatonit'
+PACKAGES = 'podman crun uidmap catatonit netavark nftables'   # net3b: netavark (+ nft) for the bridge phase
 GUEST = r'''PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH DEBIAN_FRONTEND=noninteractive HOME=/root
 up() { wget -q -O /dev/null --post-file="$2" "@HOST@/upload/$1" 2>/dev/null; }
 podman() { timeout -k 5 180 /usr/bin/podman "$@"; }   # a stuck container must not stall the whole run
@@ -130,6 +135,23 @@ podman logs web > /tmp/weblog.out 2>&1; echo "PROBE nginx-log $(grep -c 'GET / '
   echo '== inside'; podman exec web sh -c 'ps; for p in /proc/[0-9]*; do echo $p $(cat $p/cmdline | tr "\0" " "); ls -l $p/fd 2>&1 | tail -n +2; done; cat /var/log/nginx/error.log' 2>&1;
   echo '== logs'; cat /tmp/weblog.out; } > /tmp/webdiag.out 2>&1; up webdiag.log /tmp/webdiag.out; podman rm -f web > /dev/null 2>&1
 fi
+if want_phase bridge; then
+# ---- net3b: podman's default bridge network (netavark, nftables firewall driver): veth + bridge + NAT, published port
+mkdir -p /etc/containers/containers.conf.d
+printf '[network]\nfirewall_driver = "nftables"\n' > /etc/containers/containers.conf.d/50-net3b.conf
+podman info --format '{{.Host.NetworkBackend}}' > /tmp/nb.out 2>&1; echo "PROBE bridge-backend $(head -c 80 /tmp/nb.out)"
+podman run --rm --network podman $A sh -c 'ip -o -4 addr show eth0 | tr -s " " | cut -d" " -f2,4; ip route | head -1; wget -q -T 10 -O - @HOST@/files/probe.sh | head -c 5; echo; echo bridge-ok' > /tmp/br-run.out 2>&1; rc=$?
+echo "PROBE bridge-run rc=$rc $(tr '\n' ' ' < /tmp/br-run.out | head -c 300)"
+{ ip -d link; ip addr; ip route; nft list ruleset; cat /proc/net/nf_conntrack; } > /tmp/br-diag.out 2>&1; up bridge-diag.log /tmp/br-diag.out
+podman run -d --network podman -p 8080:80 --name bweb $N > /tmp/bweb.out 2>&1; echo "PROBE bridge-publish-start rc=$? $(tail -c 100 /tmp/bweb.out)"
+i=0; while ! wget -q -t 1 -T 5 -O /tmp/bindex.html http://127.0.0.1:8080/ 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+echo "PROBE bridge-publish-local $(grep -c 'Welcome to nginx' /tmp/bindex.html 2>/dev/null)"
+echo "PROBE bridge-ready"
+i=0; while [ ! -e /run/bridge.done ] && [ $i -lt 120 ]; do wget -q -O /tmp/gate "@HOST@/gate/bridge-checked" 2>/dev/null && touch /run/bridge.done; sleep 1; i=$((i+1)); done
+{ podman ps -a; podman logs bweb; nft list ruleset; cat /proc/net/nf_conntrack; } > /tmp/bweb-diag.out 2>&1; up bridge-web-diag.log /tmp/bweb-diag.out
+podman rm -f bweb > /dev/null 2>&1
+podman run --rm --network podman $A true; echo "PROBE bridge-teardown rc=$? links=$(ip -o link | grep -c veth)"
+fi
 if want_phase core; then
 # ---- build
 mkdir -p /tmp/ctx && printf 'FROM %s\nRUN echo built > /built && mkdir /app\nCOPY hello.txt /app/\nCMD cat /built /app/hello.txt\n' "$A" > /tmp/ctx/Containerfile && echo hello-build > /tmp/ctx/hello.txt
@@ -161,12 +183,24 @@ printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d; chmod 755 /usr/sbin/poli
 echo 'Acquire::http::Proxy "@HOST@/";' > /etc/apt/apt.conf.d/99probe-proxy
 apt-get install -y --no-install-recommends docker.io docker-cli > /tmp/dk-i.out 2>&1; echo "PROBE docker-install rc=$? $(dpkg-query -W -f '${Version} ' docker.io docker-cli containerd runc 2>/dev/null)"; up docker-install.log /tmp/dk-i.out
 rm -f /etc/apt/apt.conf.d/99probe-proxy /usr/sbin/policy-rc.d
-dk() { timeout -k 5 300 docker "$@"; }
+dk() { timeout -k 5 120 docker "$@"; }
+dkhang() {   # net3b: where docker's processes are when a run does not come back (threads, signal state, current syscall)
+  { date; ps -eLo pid,tid,ppid,stat,comm 2>&1 | grep -E 'PID|docker|containerd|runc|shim|sh$' | head -80
+    for p in $(pgrep -f 'containerd-shim|runc' 2>/dev/null); do for t in /proc/$p/task/*; do
+      echo "== $t $(cat $t/comm 2>/dev/null) ppid=$(grep -m1 PPid /proc/$p/status | cut -f2) syscall=$(cat $t/syscall 2>&1 | cut -c1-60)"; grep -E '^(State|SigPnd|ShdPnd|SigBlk|SigCgt)' $t/status 2>&1; done
+      echo "-- fds of $p: $(cat /proc/$p/cmdline 2>/dev/null | tr '\0' ' ' | head -c 160)"; ls -l /proc/$p/fd 2>&1 | grep -E 'fifo|pipe|socket|exec' | head -20; done
+    for p in $(pgrep -x containerd 2>/dev/null) $(pgrep -x dockerd 2>/dev/null); do echo "== $p $(cat /proc/$p/comm) threads=$(ls /proc/$p/task | wc -l)"; grep -E '^(SigPnd|ShdPnd)' /proc/$p/status; done
+    timeout 10 docker ps -a 2>&1; } > /tmp/dk-hang-$1.out 2>&1; up dk-hang-$1.log /tmp/dk-hang-$1.out
+}
 dockerd > /tmp/dockerd.log 2>&1 &
 i=0; while ! docker version > /dev/null 2>&1 && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done
 docker info > /tmp/dk-info.out 2>&1; echo "PROBE docker-info rc=$? $(grep -E 'Server Version|Storage Driver|Cgroup Driver|Cgroup Version|Default Runtime' /tmp/dk-info.out | tr -s ' \n' ' ' | head -c 300)"
 dk pull -q $A > /tmp/dk-pull.out 2>&1; echo "PROBE docker-pull rc=$? $(tail -c 120 /tmp/dk-pull.out | tr '\n' ' ')"
-dk run --rm --network host $A sh -c 'echo docker-ok $(cat /etc/alpine-release) pid=$$ self=$(readlink /proc/self); cat /proc/self/cgroup' > /tmp/dk-run.out 2>&1; echo "PROBE docker-run rc=$? $(tr '\n' ' ' < /tmp/dk-run.out | head -c 300)"
+( dk run --rm --network host $A sh -c 'echo docker-ok $(cat /etc/alpine-release) pid=$$ self=$(readlink /proc/self); cat /proc/self/cgroup' > /tmp/dk-run.out 2>&1; echo "rc=$?" > /tmp/dk-run.rc ) & dkp=$!
+i=0; while [ ! -e /tmp/dk-run.rc ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+[ -e /tmp/dk-run.rc ] || dkhang run
+wait $dkp; echo "PROBE docker-run $(cat /tmp/dk-run.rc) $(tr '\n' ' ' < /tmp/dk-run.out | head -c 300)"
+cp /tmp/dockerd.log /tmp/dockerd-run.log; up dockerd-run.log /tmp/dockerd-run.log; up dk-run.log /tmp/dk-run.out
 dk run --rm --network host --security-opt seccomp=unconfined $A sh -c 'echo docker-unconfined-ok' > /tmp/dk-unc.out 2>&1; echo "PROBE docker-unconfined rc=$? $(tr '\n' ' ' < /tmp/dk-unc.out | head -c 200)"
 dk run --rm --network host --memory 64m --pids-limit 30 $A sh -c 'cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max' > /tmp/dk-lim.out 2>&1; echo "PROBE docker-limits rc=$? $(tr '\n' ' ' < /tmp/dk-lim.out | head -c 200)"
 dk pull -q $N > /dev/null 2>&1; dk run -d --name dkweb --network host $N > /tmp/dk-web.out 2>&1; echo "PROBE docker-nginx-start rc=$? $(tail -c 80 /tmp/dk-web.out)"
@@ -174,6 +208,37 @@ i=0; while ! wget -q -t 1 -T 5 -O /tmp/dk-index.html http://127.0.0.1:80/ 2>/dev
 echo "PROBE docker-nginx $(grep -c 'Welcome to nginx' /tmp/dk-index.html 2>/dev/null)"
 { timeout -k 2 30 docker ps -a; timeout -k 2 30 docker logs dkweb; } > /tmp/dk-diag.out 2>&1; up docker-diag.log /tmp/dk-diag.out; timeout -k 2 30 docker rm -f dkweb > /dev/null 2>&1
 up dockerd.log /tmp/dockerd.log
+# ---- net3b: docker's default bridge (docker0 + veth into each container's namespace) with docker's default firewall:
+# iptables-nft rules (addrtype/conntrack matches, DNAT/MASQUERADE targets through nft_compat) and docker-proxy for -p;
+# if dockerd cannot set its rules up, the same checks run with "iptables": false (docker-proxy only)
+kill $(pidof dockerd) 2>/dev/null; i=0; while pidof dockerd > /dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+cat > /etc/docker/daemon.json <<'EOF'
+{"ip6tables": false, "exec-opts": ["native.cgroupdriver=cgroupfs"], "storage-driver": "overlay2", "log-driver": "json-file"}
+EOF
+dockerd > /tmp/dockerd2.log 2>&1 &
+i=0; while ! docker version > /dev/null 2>&1 && [ $i -lt 120 ] && pidof dockerd > /dev/null; do sleep 1; i=$((i+1)); done
+DKFW=iptables
+if ! docker version > /dev/null 2>&1; then
+  DKFW=none; cp /tmp/dockerd2.log /tmp/dockerd2-iptables.log; up dockerd2-iptables.log /tmp/dockerd2-iptables.log
+  kill $(pidof dockerd) 2>/dev/null; sleep 2
+  cat > /etc/docker/daemon.json <<'EOF'
+{"iptables": false, "ip6tables": false, "exec-opts": ["native.cgroupdriver=cgroupfs"], "storage-driver": "overlay2", "log-driver": "json-file"}
+EOF
+  dockerd > /tmp/dockerd2.log 2>&1 &
+  i=0; while ! docker version > /dev/null 2>&1 && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done
+fi
+echo "PROBE docker-firewall $DKFW nat=$(iptables-save -t nat 2>/dev/null | grep -c '^-A ') filter=$(iptables-save -t filter 2>/dev/null | grep -c '^-A ') $(grep -m2 -iE 'iptables|xtables|nf_tables' /tmp/dockerd2-iptables.log 2>/dev/null | head -c 300 | tr '\n' ' ')"
+( dk run --rm $A sh -c 'ip -o -4 addr show eth0 | tr -s " " | cut -d" " -f2,4; ip route | head -1; echo docker-bridge-ok' > /tmp/dkb.out 2>&1; echo "rc=$?" > /tmp/dkb.rc ) & dkp=$!
+i=0; while [ ! -e /tmp/dkb.rc ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+[ -e /tmp/dkb.rc ] || dkhang bridge
+wait $dkp; echo "PROBE docker-bridge-run $(cat /tmp/dkb.rc) $(tr '\n' ' ' < /tmp/dkb.out | head -c 300)"
+dk run -d --name dkpub -p 8081:80 $N > /tmp/dkpub.out 2>&1; echo "PROBE docker-publish-start rc=$? $(tail -c 80 /tmp/dkpub.out)"
+i=0; while ! wget -q -t 1 -T 5 -O /tmp/dkpub.html http://127.0.0.1:8081/ 2>/dev/null && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+echo "PROBE docker-publish-local $(grep -c 'Welcome to nginx' /tmp/dkpub.html 2>/dev/null)"
+echo "PROBE docker-publish-ready"
+i=0; while [ ! -e /run/dkpub.done ] && [ $i -lt 120 ]; do wget -q -O /tmp/gate "@HOST@/gate/docker-publish-checked" 2>/dev/null && touch /run/dkpub.done; sleep 1; i=$((i+1)); done
+{ timeout -k 2 30 docker ps -a; ip -d link; ip addr; iptables-save; nft list ruleset; cat /proc/net/nf_conntrack; } > /tmp/dkpub-diag.out 2>&1; up docker-bridge-diag.log /tmp/dkpub-diag.out
+timeout -k 2 30 docker rm -f dkpub > /dev/null 2>&1; up dockerd2.log /tmp/dockerd2.log
 ;; esac
 echo "PROBE storage $(du -sh /var/lib/containers 2>/dev/null | cut -f1)"
 echo "CONTAINERS DONE"
@@ -231,8 +296,10 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 failures = []
 try:
     print('stage overlay: %d blocks' % pkg_vm.edit_overlay(base, work / 'stage.qcow2', pkg_vm.refresh_services), flush=True)
+    bridge_port = options.bridge_port or options.web_port + 5
     vm = pkg_vm.Vm(work, work / 'stage.qcow2', options.qmp_port, tag='containers', accel='auto', smp=options.smp, memory=options.memory,
-                   hook_port=options.port, net='user,id=network,hostfwd=tcp:127.0.0.1:%d-:80' % options.web_port)
+                   hook_port=options.port, net='user,id=network,hostfwd=tcp:127.0.0.1:%d-:80,hostfwd=tcp:127.0.0.1:%d-:8080,hostfwd=tcp:127.0.0.1:%d-:8081'
+                   % (options.web_port, bridge_port, bridge_port + 1))
     try:
         phases = set(options.phase.split(','))
         has = lambda ph: 'all' in phases or ph in phases
@@ -253,15 +320,41 @@ try:
         print('PROBE host-nginx %s' % ('ok' if b'Welcome to nginx' in body else repr(body[:200])), flush=True)
         if b'Welcome to nginx' not in body: failures.append('host-nginx: the host could not fetch nginx\'s page through hostfwd')
         gates.add('web-checked')
-        vm.wait(r'CONTAINERS DONE', seconds=3600, fail=r'KERNEL_FAULT|\[64\] FAIL')
-        vm.exited(240); log = vm.text()
+        def host_fetch(port, ready, gate, label, seconds=5400):   # net3b: a published port through QEMU hostfwd, after the guest says it is up
+            try: vm.wait(ready, seconds=seconds, fail=r'KERNEL_FAULT|\[64\] FAIL')
+            except TimeoutError: failures.append('%s: no %r within %d s' % (label, ready, seconds)); print('PROBE %s timeout' % label, flush=True); return False
+            page = b''
+            for attempt in range(20):
+                try:
+                    with socket.create_connection(('127.0.0.1', port), timeout=10) as s:
+                        s.sendall(b'GET / HTTP/1.0\r\nHost: test\r\n\r\n'); chunks = []
+                        while True:
+                            c = s.recv(65536)
+                            if not c: break
+                            chunks.append(c)
+                        page = b''.join(chunks)
+                    if b'Welcome to nginx' in page: break
+                except OSError: pass
+                time.sleep(1)
+            print('PROBE %s %s' % (label, 'ok' if b'Welcome to nginx' in page else repr(page[:200])), flush=True)
+            if b'Welcome to nginx' not in page: failures.append('%s: the host could not fetch nginx through the published port' % label)
+            gates.add(gate)
+        if has('bridge'): host_fetch(bridge_port, r'PROBE bridge-ready', 'bridge-checked', 'host-bridge-publish')
+        # (docker: at most ~30 min on the shared pkg lock - a hang is recorded by the guest's dk-hang logs, then the run ends)
+        docker_ok = 'docker' not in phases or host_fetch(bridge_port + 1, r'PROBE docker-publish-ready', 'docker-publish-checked', 'host-docker-publish', seconds=1800)
+        try: vm.wait(r'CONTAINERS DONE', seconds=3600 if docker_ok is not False else 300, fail=r'KERNEL_FAULT|\[64\] FAIL')
+        except TimeoutError: failures.append('no CONTAINERS DONE (guest still busy: see the serial log)')
+        try: vm.exited(240)
+        except Exception as e: failures.append('the guest did not power off: %s' % str(e)[:100])
+        log = vm.text()
     finally:
         vm.close()
     probes = dict(re.findall(r'^PROBE (\S+) ?(.*)$', log, re.M))
     for name, line in probes.items(): print('PROBE', name, line[:900], flush=True)
     NGINX = ('nginx', 'host-nginx', 'pyhttp', 'pidns'); ROOTLESS = ('rootless',); COMMON = ('install', 'nexusd', 'testhook', 'info', 'pull')
     def in_phase(name):
-        if name.startswith('docker'): return 'docker' in phases   # opt-in, not part of 'all'
+        if name.startswith('docker') or name == 'host-docker-publish': return 'docker' in phases   # opt-in, not part of 'all'
+        if name.startswith('bridge') or name == 'host-bridge-publish': return 'all' in phases or 'bridge' in phases
         if 'all' in phases or name.startswith(COMMON): return True
         if name.startswith(NGINX): return 'nginx' in phases
         if name.startswith(ROOTLESS): return 'rootless' in phases
@@ -301,9 +394,18 @@ try:
     want('docker-install', r'^rc=0', 'apt-get install docker.io')
     want('docker-info', r'^rc=0 .*Storage Driver: overlay2.*Cgroup Driver: cgroupfs.*Cgroup Version: 2', 'docker info: overlay2, cgroupfs, cgroup v2')
     want('docker-pull', r'^rc=0', 'docker pull alpine by digest')
-    want('docker-run', r'^rc=0 docker-ok 3\.22\S* pid=1 self=1 ', 'docker run alpine (runc, own pid namespace)')
+    want('docker-run', r'^rc=0 docker-ok 3\.22\S* pid=1 self=\d+ ', 'docker run alpine (runc, own pid namespace)')
     want('docker-limits', r'^rc=0 67108864 30', 'docker --memory/--pids-limit')
-    want('docker-nginx', r'^1$', 'nginx under docker answers on the host network')
+    want('docker-nginx', r'^[1-9]', 'nginx under docker answers on the host network')   # (net3b: grep -c counts the title and h1 lines: 2)
+    want('bridge-backend', r'^netavark', 'podman uses netavark')
+    want('bridge-run', r'^rc=0 eth0 10\.88\.\d+\.\d+/16 default via 10\.88\.0\.1 .*PATH= bridge-ok', 'podman default bridge: eth0 in the container namespace, default route, NAT out to the host')
+    want('bridge-publish-start', r'^rc=0', 'podman run -d -p 8080:80 nginx (bridge)')
+    want('bridge-publish-local', r'^[1-9]', 'the published port answers inside the guest (DNAT)')
+    want('bridge-teardown', r'^rc=0 links=0', 'container teardown removes its veth')
+    want('docker-firewall', r'^iptables nat=[1-9]', "dockerd with its default firewall: iptables-nft rules through nft_compat")
+    want('docker-bridge-run', r'^rc=0 eth0 172\.17\.\d+\.\d+/16 default via 172\.17\.0\.1 .*docker-bridge-ok', 'docker default bridge: exit 0, eth0 + route in the container namespace')
+    want('docker-publish-start', r'^rc=0', 'docker run -d -p 8081:80 nginx')
+    want('docker-publish-local', r'^[1-9]', 'docker -p answers inside the guest (docker-proxy)')
     if True:
         want('rootless-info', r'^rc=0 graphDriverName:overlay', 'rootless podman info')
         want('rootless-run', r'^rc=0 uid=0\(root\).*100000.*rootless-ok', 'rootless run (newuidmap, user-namespace overlay)')

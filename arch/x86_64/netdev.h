@@ -13,6 +13,7 @@
 #define NEXUS_NETDEV_H
 #include "native.h"
 #include "../../kernel/net.h"
+#include "netns.h"   /* net3b: per-namespace stacks (net_cur) */
 
 struct ip6a { uint8_t b[16]; };
 static inline bool ip6a_eq(const struct ip6a* a, const struct ip6a* b) { return !__builtin_memcmp(a, b, 16); }
@@ -182,7 +183,9 @@ struct netdev {
     struct mc4_group* mc4;
     uint64_t igmp_v1_until_ns, igmp_v2_until_ns, igmp_general_ns;   /* older-version querier present; general answer */
     uint32_t igmp_qrv, igmp_qi_s;                                   /* querier robustness / interval (IGMPv3 queries) */
-    int32_t ipv4_forwarding, rp_filter, src_valid_mark, accept_local, arp_ignore;
+    int32_t ipv4_forwarding, rp_filter, src_valid_mark, accept_local, arp_ignore,   /* netproc.c conf4: keep this block contiguous */
+            route_localnet, arp_notify, proxy_arp, send_redirects, accept_redirects4, promote_secondaries, arp_announce, arp_filter,
+            log_martians, disable_policy, disable_xfrm, tag;   /* net3b */
     /* IPv6 */
     struct ipv6_conf conf6;
     struct inet6_ifaddr* addrs6;
@@ -207,10 +210,25 @@ struct netdev {
     uint64_t created_ns;
     uint32_t tun_owner, tun_group;        /* tun.c */
     bool tun_persist;
+    struct net* net;                      /* net3b: the namespace it belongs to */
+    unsigned master;                      /* net3b: IFLA_MASTER - the bridge it is a port of (ifindex, 0: none) */
+    void* port;                           /* net3b: bridge port state (veth.c) */
 };
-extern struct netdev* netdevs;            /* registry, by index */
-extern struct netdev* netdev_lo;
-extern struct netdev* netdev_eth0;        /* NULL without a NIC */
+/* net3b: the interface registry of the current namespace (netns.h) */
+#define netdevs (net_cur->devices)        /* registry, by index */
+#define netdev_lo (net_cur->lo)
+#define netdev_eth0 (net_cur->eth0)       /* NULL without a NIC, and in every namespace but the initial one */
+int netdev_move_net(struct netdev* dev, struct net* target, const char* new_name);   /* IFLA_NET_NS_FD/PID (netdev.c) */
+/* net3b: veth pairs and bridges (veth.c) */
+bool bridge_port_receive(struct netdev* dev, const uint8_t* frame, unsigned length);   /* a bridge port's frame: consumed */
+void bridge_port_detach(struct netdev* port);
+bool veth_peer_info(const struct netdev* dev, unsigned* ifindex, struct net** net);
+struct nl_builder; struct nl_attr_view;
+int veth_newlink(const char* name, const struct nl_attr_view* data, struct netdev** out);   /* rtnetlink kind "veth" */
+int bridge_newlink(const char* name, const struct nl_attr_view* data, struct netdev** out); /* kind "bridge" */
+int bridge_changelink(struct netdev* bridge, const struct nl_attr_view* data);
+int bridge_set_master(struct netdev* port, unsigned master);                               /* IFLA_MASTER (0: detach) */
+bool veth_bridge_fill(struct nl_builder* b, struct netdev* dev);                            /* link_fill: IFLA_LINK, MASTER, LINKINFO */
 struct netdev* netdev_by_index(unsigned index);
 struct netdev* netdev_by_name(const char* name);
 struct netdev* netdev_create(const char* name, uint16_t type, const struct netdev_ops* ops, void* priv);
@@ -298,8 +316,7 @@ struct route_result {
     uint8_t type;
     bool gateway;
 };
-extern struct route* routes;
-extern struct rule* rules;
+#define routes (net_cur->routes)          /* net3b: per namespace (route.c and netlink.c also name its rules list) */
 int route_add(const struct route* route, bool replace, bool exclusive, bool notify);
 int route_del(const struct route* match, bool notify);   /* fields left 0 match anything */
 void route_flush_dev(struct netdev* dev, uint8_t family);
@@ -347,7 +364,7 @@ struct neighbour {
     unsigned queued;
     uint32_t refcnt;
 };
-extern struct neighbour* neighbours;
+#define neighbours (net_cur->neighbours)  /* net3b: per namespace */
 struct neighbour* neigh_lookup(struct netdev* dev, uint8_t family, const struct ip6a* key);
 int neigh_update_admin(struct netdev* dev, uint8_t family, const struct ip6a* key, const uint8_t* lladdr, uint16_t state,
                        uint8_t flags, bool create, bool replace, bool notify);
@@ -561,12 +578,39 @@ bool net_raw_capable(void);               /* CAP_NET_RAW */
 /* ---- /proc and /sys (netproc.c) ---- */
 /* /proc/sys/net nodes: native.h (procext.c delegates ids >= NETPROC_BASE to netproc.c). */
 void netproc_conf_defaults(struct netdev* dev);
-extern int32_t sysctl_ping_group_low, sysctl_ping_group_high, sysctl_ip_forward, sysctl_ip_default_ttl, sysctl_local_port_low,
-               sysctl_local_port_high, sysctl_icmp_echo_ignore_all, sysctl_icmp_ratelimit, sysctl_icmpv6_ratelimit,
-               sysctl_ip_nonlocal_bind, sysctl_ipv6_nonlocal_bind, sysctl_bindv6only, sysctl_somaxconn,
-               sysctl_icmpv6_echo_ignore_all, sysctl_ip6frag_time, sysctl_ip6frag_high_thresh, sysctl_ip6frag_low_thresh,
-               sysctl_rmem_max, sysctl_wmem_max, sysctl_rmem_default, sysctl_wmem_default, sysctl_tcp_syncookies,
-               sysctl_udp_rmem_min, sysctl_neigh_gc_thresh3, sysctl_flowlabel_consistency, sysctl_auto_flowlabels;
+/* net3b: the net.* sysctls are per namespace (struct net_sysctls in netns.h) */
+#define sysctl_ping_group_low (net_cur->sysctl.ping_group_low)
+#define sysctl_ping_group_high (net_cur->sysctl.ping_group_high)
+#define sysctl_ip_forward (net_cur->sysctl.ip_forward)
+#define sysctl_ip_default_ttl (net_cur->sysctl.ip_default_ttl)
+#define sysctl_local_port_low (net_cur->sysctl.local_port_low)
+#define sysctl_local_port_high (net_cur->sysctl.local_port_high)
+#define sysctl_icmp_echo_ignore_all (net_cur->sysctl.icmp_echo_ignore_all)
+#define sysctl_icmp_ratelimit (net_cur->sysctl.icmp_ratelimit)
+#define sysctl_icmpv6_ratelimit (net_cur->sysctl.icmpv6_ratelimit)
+#define sysctl_ip_nonlocal_bind (net_cur->sysctl.ip_nonlocal_bind)
+#define sysctl_ipv6_nonlocal_bind (net_cur->sysctl.ipv6_nonlocal_bind)
+#define sysctl_bindv6only (net_cur->sysctl.bindv6only)
+#define sysctl_somaxconn (net_cur->sysctl.somaxconn)
+#define sysctl_icmpv6_echo_ignore_all (net_cur->sysctl.icmpv6_echo_ignore_all)
+#define sysctl_ip6frag_time (net_cur->sysctl.ip6frag_time)
+#define sysctl_ip6frag_high_thresh (net_cur->sysctl.ip6frag_high_thresh)
+#define sysctl_ip6frag_low_thresh (net_cur->sysctl.ip6frag_low_thresh)
+#define sysctl_rmem_max (net_cur->sysctl.rmem_max)
+#define sysctl_wmem_max (net_cur->sysctl.wmem_max)
+#define sysctl_rmem_default (net_cur->sysctl.rmem_default)
+#define sysctl_wmem_default (net_cur->sysctl.wmem_default)
+#define sysctl_tcp_syncookies (net_cur->sysctl.tcp_syncookies)
+#define sysctl_udp_rmem_min (net_cur->sysctl.udp_rmem_min)
+#define sysctl_neigh_gc_thresh3 (net_cur->sysctl.neigh_gc_thresh3)
+#define sysctl_flowlabel_consistency (net_cur->sysctl.flowlabel_consistency)
+#define sysctl_auto_flowlabels (net_cur->sysctl.auto_flowlabels)
+#define sysctl_ip_unprivileged_port_start (net_cur->sysctl.ip_unprivileged_port_start)
+/* net3b: the netns backlog (netns.c) - veth transmit and the loopback of non-initial namespaces */
+int netns_backlog_queue(struct netdev* dev, const void* data, unsigned length, uint16_t protocol, bool l3);
+int netns_loopback_queue(const void* packet, unsigned length, uint16_t protocol);
+bool netns_backlog_pending(void);
+void netns_backlog_poll(void);
 
 /* ---- packet filter (nft.c / conntrack.c) ---- */
 #define NF_INET_PRE_ROUTING 0

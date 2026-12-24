@@ -712,8 +712,10 @@ static void unlink_from(struct mnt_namespace* ns, struct mount* m) {
         if (*link == m) { *link = m->next; ns->total--; if (m->virtual_mount) ns->virtual_count--; break; }
 }
 /* ---- cont3 proc pidns view BEGIN: a proc entry's pid namespace (Linux: the procfs instance's) ---- */
+void proc_pin_retain(uint32_t pin); void proc_pin_release(uint32_t pin); uint32_t proc_pin_namespace(const char* view, char* out);   /* net3b */
 static void entry_free(struct mount* m) {   /* an entry that is not a superblock's own (binds, copies, virtual views) */
     if (m->pid_view) pid_namespace_release(m->pid_view);
+    proc_pin_release(m->ns_pin);   /* net3b nsfs pin */
     arena_free((uint64_t)m, sizeof(*m));
 }
 struct pid_namespace* mount_proc_view(const char* path) {   /* NULL: the initial namespace (the kernel's own numbering) */
@@ -935,6 +937,7 @@ static struct mount* clone_entry(const struct mount* from) {
     if (from->ops && !from->bound && !from->virtual_mount) { c->bound = (struct mount*)from; c->subdir[0] = 0; }
     if (c->bound) c->bound->sb_users++;
     if (c->pid_view) pid_namespace_retain(c->pid_view);   /* cont3 proc pidns view */
+    proc_pin_retain(c->ns_pin);                           /* net3b nsfs pin */
     return c;
 }
 static bool virtual_source(const char* path, char* view) {   /* a kernel path (proc, sys, dev, cgroupfs) and its view */
@@ -958,6 +961,7 @@ static int bind_one(const char* source, const char* target, uint64_t flags, stru
         char view[FAT32_PATH_MAX];
         if (virtual_source(source, view)) {
             m->ops = &virtual_ops; m->virtual_mount = true; strcpy(m->subdir, view);
+            if (!directory) { char pinned[64]; if ((m->ns_pin = proc_pin_namespace(view, pinned))) strcpy(m->subdir, pinned); }   /* net3b nsfs pin */
             strcpy(m->type, !strncmp(view, "/proc", 5) ? "proc" : cgroupfs_path(view) ? "cgroup2" : !strncmp(view, "/sys", 4) ? "sysfs" : "devtmpfs");
             m->dev_number = !strncmp(view, "/proc", 5) ? 7 : cgroupfs_path(view) ? CGROUP_DEV : !strncmp(view, "/sys", 4) ? 12 : 9;
             if (source_entry) m->flags = source_entry->flags;

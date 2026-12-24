@@ -32,9 +32,22 @@
 /* Connection table (8 x ~24.7 KB -> .bss) */
 #ifdef NEXUS_NATIVE64
 #include "../arch/x86_64/native.h"
+#include "../arch/x86_64/netns.h"
 /* One allocation per connection: the slot, then the receive and send rings. */
 struct tcp_slot { struct tcp_slot* next; unsigned references; uint64_t bytes; tcp_conn_t connection; };
-static struct tcp_slot* connections;
+/* net3b: each network namespace has its own connections (lookups, ports) and transmit-resume state (netns.h) */
+#define connections (*(struct tcp_slot**)&net_cur->tcp_connections)
+#define tcp_tx_waiting (net_cur->tcp_tx_waiting)
+#define tcp_flush_needed (net_cur->tcp_flush_needed)
+#define tcp_resume_after (net_cur->tcp_resume_after)
+/* A namespace going away (netns.c): its sockets are gone; the connections still closing in it are dropped. */
+void tcp_destroy_net(void) {
+    while (connections) {
+        struct tcp_slot* slot = connections; connections = slot->next;
+        if (slot->references) { vga_print("[64] netns: a TCP connection is still referenced at teardown\n"); continue; }   /* (sockets hold the namespace) */
+        arena_free((uint64_t)slot, slot->bytes);
+    }
+}
 static struct tcp_slot* slot_of(tcp_conn_t* connection) {
     return (void*)((uint8_t*)connection - __builtin_offsetof(struct tcp_slot, connection));
 }
@@ -397,7 +410,7 @@ static tcp_conn_t* tcp_grow(tcp_conn_t* c) {
  * Does NOT touch snd_nxt (callers do). Advertises the current free window.
  * -------------------------------------------------------------------------- */
 #ifdef NEXUS_NATIVE64
-static bool tcp_tx_waiting;   /* some TCB has tx_blocked set */
+/* (tcp_tx_waiting - some TCB has tx_blocked set - is per namespace: netns.h) */
 /* Window field for an outgoing segment. SYN windows are never scaled; later
  * windows are scaled once both sides offered scaling. The right edge we
  * already offered (rcv_adv) is never retracted. */
@@ -520,7 +533,11 @@ static int tcp_xmit_queued(tcp_conn_t* c, uint32_t seq, uint8_t flags, uint32_t 
  * filled, FIN); otherwise after TCP_DELACK_NS. Inside a receive batch those
  * ACKs collapse to one per connection. Duplicate ACKs for out-of-order or old
  * data are never coalesced: the sender counts them for fast retransmit. */
+#ifdef NEXUS_NATIVE64
+static bool tcp_batching;   /* tcp_flush_needed: per namespace (net3b) */
+#else
 static bool tcp_batching, tcp_flush_needed;
+#endif
 static void tcp_ack_policy(tcp_conn_t* c) {
     if (!c->active || (!c->ack_now && !c->ack_bytes && !c->ack_push && !c->ack_dup)) return;
     if (c->ack_dup) { tcp_send_ack(c); return; }
@@ -663,7 +680,7 @@ static void tcp_output(tcp_conn_t* c) {
 /* Send what met a full transmit ring (tcp_xmit / tcp_output), from the network poll once the rings have drained:
  * the SYN or SYN-ACK of a handshake, queued data / FIN and an owed ACK. Every blocked TCB gets its turn, round
  * robin from the one after the TCB that filled a ring first last time, so a bulk sender cannot starve the rest. */
-static uint32_t tcp_resume_after;   /* gen of that TCB (0: start at the head) */
+
 static void tcp_resume(void) {
     if (!tcp_tx_waiting) return;
     tcp_tx_waiting = false;

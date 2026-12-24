@@ -14,8 +14,8 @@
 #include "../../kernel/arp.h"
 #include "../../kernel/string.h"
 
-struct neighbour* neighbours;
-static unsigned neighbour_count;
+/* net3b: the neighbour table is per namespace (netdev.h `neighbours`); RA DNS data (rdnss/dnssl) only of the initial one */
+#define neighbour_count (net_cur->neighbour_count)
 #define NEIGH_MAX 1024
 #define QUEUE_MAX 3
 #define MAX_MULTICAST_SOLICIT 3
@@ -640,6 +640,7 @@ static void dns_label_text(const uint8_t* p, unsigned length, unsigned* at, char
     out[n] = 0;
 }
 static void store_rdnss(struct netdev* dev, const struct ip6a* address, uint32_t lifetime, uint64_t now) {
+    if (dev->net != &init_net) return;   /* net3b: the system resolver's data comes from the initial namespace */
     int slot = -1;
     for (int i = 0; i < DNS_SERVERS; i++) if (rdnss[i].used && rdnss[i].ifindex == dev->index && ip6a_eq(&rdnss[i].address, address)) slot = i;
     if (slot < 0) for (int i = 0; i < DNS_SERVERS; i++) if (!rdnss[i].used || rdnss[i].expires_ns <= now) { slot = i; break; }
@@ -649,7 +650,7 @@ static void store_rdnss(struct netdev* dev, const struct ip6a* address, uint32_t
     rdnss[slot].expires_ns = lifetime == LIFETIME_INFINITE ? ~0ULL : now + (uint64_t)lifetime * 1000000000ULL;
 }
 static void store_dnssl(struct netdev* dev, const char* name, uint32_t lifetime, uint64_t now) {
-    if (!name[0]) return;
+    if (!name[0] || dev->net != &init_net) return;
     int slot = -1;
     for (int i = 0; i < DNS_SERVERS; i++) if (dnssl[i].used && dnssl[i].ifindex == dev->index && !strcmp(dnssl[i].name, name)) slot = i;
     if (slot < 0) for (int i = 0; i < DNS_SERVERS; i++) if (!dnssl[i].used || dnssl[i].expires_ns <= now) { slot = i; break; }
@@ -839,7 +840,7 @@ void ndisc_dev_down(struct netdev* dev) {
         for (struct inet6_ifaddr* a = dev->addrs6; a; a = a->next) a->dad_next_ns = 0;
     } else {
         dhcp6_dev_down(dev);
-        for (unsigned i = 0; i < DNS_SERVERS; i++) { if (rdnss[i].ifindex == dev->index) rdnss[i].used = false; if (dnssl[i].ifindex == dev->index) dnssl[i].used = false; }
+        if (dev->net == &init_net) for (unsigned i = 0; i < DNS_SERVERS; i++) { if (rdnss[i].ifindex == dev->index) rdnss[i].used = false; if (dnssl[i].ifindex == dev->index) dnssl[i].used = false; }
         addrconf_flush_dev(dev, false);
         route_flush_dev(dev, AF_INET6);
     }
@@ -855,20 +856,22 @@ void ndisc_dev_down(struct netdev* dev) {
  * configured by hand; addresses and routes stay until the manager (or their lifetime) removes them, as in Linux */
 void ndisc_forget_ra(struct netdev* dev) {
     dhcp6_dev_down(dev);
-    for (unsigned i = 0; i < DNS_SERVERS; i++) { if (rdnss[i].ifindex == dev->index) rdnss[i].used = false; if (dnssl[i].ifindex == dev->index) dnssl[i].used = false; }
+    if (dev->net == &init_net) for (unsigned i = 0; i < DNS_SERVERS; i++) { if (rdnss[i].ifindex == dev->index) rdnss[i].used = false; if (dnssl[i].ifindex == dev->index) dnssl[i].used = false; }
 }
 void ndisc_dev_carrier(struct netdev* dev, bool on) { (void)dev; (void)on; }
 void ndisc_poll(uint64_t now) {
-    static uint64_t next_second;
+    static uint64_t next_second, second_pass;
     neigh_timers(now);
     for (struct netdev* d = netdevs; d; d = d->next) {
         if (!netdev_running(d) || d->type == ARPHRD_LOOPBACK) continue;
         dad_timers(d, now); rs_timer(d, now);
     }
-    if (now >= next_second) {
-        next_second = now + 1000000000ULL;
+    if (net_tick_due(now, &next_second, &second_pass)) {   /* net3b: in every namespace of the pass */
         for (struct netdev* d = netdevs; d; d = d->next) lifetimes(d, now);
-        for (unsigned i = 0; i < DNS_SERVERS; i++) { if (rdnss[i].used && rdnss[i].expires_ns <= now) rdnss[i].used = false; if (dnssl[i].used && dnssl[i].expires_ns <= now) dnssl[i].used = false; }
+        if (net_cur == &init_net)
+            for (unsigned i = 0; i < DNS_SERVERS; i++) { if (rdnss[i].used && rdnss[i].expires_ns <= now) rdnss[i].used = false; if (dnssl[i].used && dnssl[i].expires_ns <= now) dnssl[i].used = false; }
     }
 }
 void ndisc_init(void) { neighbours = NULL; neighbour_count = 0; }
+/* net3b: a namespace going away (netns.c): its interfaces already took their neighbours; anything left goes. */
+void ndisc_destroy_net(void) { while (neighbours) neigh_free(&neighbours); }

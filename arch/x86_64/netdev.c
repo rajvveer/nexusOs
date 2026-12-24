@@ -9,11 +9,9 @@
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
-struct netdev* netdevs;
-struct netdev* netdev_lo;
-struct netdev* netdev_eth0;
+/* net3b: netdevs, netdev_lo, netdev_eth0 and the ifindex allocator belong to each namespace (netns.h) */
 struct netdev* netdev_rx_current;
-static unsigned next_index = 1;
+#define next_index (net_cur->next_index)
 static bool mirror_valid;   /* netdev_sync_legacy: eth0's configuration has been mirrored */
 const struct ip6a ip6a_all_nodes = {{0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}};
 const struct ip6a ip6a_all_routers = {{0xFF, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
@@ -177,10 +175,11 @@ static void conf6_defaults(struct ipv6_conf* c, uint16_t type, unsigned mtu) {
     if (type == ARPHRD_LOOPBACK) { c->accept_ra = 0; c->autoconf = 0; c->dad_transmits = 0; c->accept_dad = -1; }
 }
 struct netdev* netdev_create(const char* name, uint16_t type, const struct netdev_ops* ops, void* priv) {
-    if (!name_valid(name) || netdev_by_name(name)) return NULL;
+    if (!name_valid(name) || netdev_by_name(name) || net_cur->dying) return NULL;
     struct netdev* d = net_alloc(sizeof(struct netdev)); if (!d) return NULL;
     memset(d, 0, sizeof(*d));
     strcpy(d->name, name); d->type = type; d->ops = ops; d->priv = priv; d->present = true; d->references = 1;
+    d->net = net_cur;   /* net3b */
     d->index = next_index++;
     if (next_index > 0x7FFFFFF0U) next_index = 16;
     while (netdev_by_index(d->index)) d->index = next_index++;
@@ -194,6 +193,7 @@ struct netdev* netdev_create(const char* name, uint16_t type, const struct netde
     d->base_reachable_ms = d->reachable_time_ms = 30000; d->retrans_ms = 1000; d->ra_hop_limit = 64; d->mld_version = 2;
     d->mld_qrv = 2; d->mld_qi_s = 125; d->mld_qri_ms = 10000;
     d->rp_filter = 0; d->created_ns = native_clock_ns();
+    d->send_redirects = d->accept_redirects4 = 1;   /* net3b: Linux defaults of the new conf4 values */
     struct netdev** link = &netdevs;
     while (*link && (*link)->index < d->index) link = &(*link)->next;
     d->next = *link; *link = d;
@@ -206,20 +206,83 @@ void netdev_release(struct netdev* dev) {
     if (dev->present) panic("registered netdev freed");
     net_free(dev, sizeof(*dev));
 }
-int netdev_unregister(struct netdev* dev) {
-    if (!dev->present) return -19;
-    if (dev == netdev_lo || dev == netdev_eth0) return -95;
+static void operstate_update(struct netdev* dev);
+/* net3b: take an interface out of its namespace's state: down, addresses, routes, neighbours, groups, sockets' uses */
+static void netdev_detach_state(struct netdev* dev) {
+    if (dev->master) bridge_port_detach(dev);
     if (dev->flags & IFF_UP) netdev_set_flags(dev, 0, IFF_UP);
     addrconf_flush_dev(dev, true);
     for (unsigned i = 0; i < NETDEV_V4_MAX; i++) if (dev->v4[i].used) netdev_v4_del(dev, dev->v4[i].address, dev->v4[i].plen);
     route_flush_dev(dev, 0); neigh_flush_dev(dev); mld_dev_down(dev); igmp_dev_down(dev); dhcp6_dev_down(dev);
     mc_free_all(dev);
     inet_dev_down(dev); packet_dev_down(dev);
+}
+static void netdev_unlink(struct netdev* dev) {
     for (struct netdev** link = &netdevs; *link; link = &(*link)->next) if (*link == dev) { *link = dev->next; break; }
+}
+static int netdev_unregister_any(struct netdev* dev) {
+    if (!dev->present) return -19;
+    struct net* previous = net_enter(dev->net);   /* the interface's own namespace (a veth peer may live elsewhere) */
+    netdev_detach_state(dev);
+    netdev_unlink(dev);
     dev->present = false;
     rtnl_notify_link(dev, 17 /* RTM_DELLINK */);
+    if (dev == netdev_lo) netdev_lo = NULL;
     if (dev->ops && dev->ops->destroy) dev->ops->destroy(dev);
+    net_leave(previous);
     netdev_release(dev);
+    return 0;
+}
+int netdev_unregister(struct netdev* dev) {
+    if (!dev->present) return -19;
+    if (dev == dev->net->lo || dev == dev->net->eth0) return -95;
+    return netdev_unregister_any(dev);
+}
+/* net3b: a namespace going away (netns.c): every interface goes, lo last. */
+void netdev_destroy_net(void) {
+    struct net* net = net_cur;
+    while (net->devices) {
+        struct netdev* d = net->devices;
+        while (d && d == net->lo && d->next) d = d->next;   /* lo after the others */
+        netdev_unregister_any(d);
+    }
+}
+/* net3b: a new namespace's lo: present, down and without addresses until it is brought up (Linux). */
+static const struct netdev_ops lo_ops;
+void netdev_init_net(void) {
+    struct netdev* lo = netdev_create("lo", ARPHRD_LOOPBACK, &lo_ops, NULL);
+    if (!lo) return;
+    lo->carrier = true; netdev_lo = lo;
+}
+/* net3b: IFLA_NET_NS_FD / IFLA_NET_NS_PID: move an interface into `target` (Linux dev_change_net_namespace). Its
+ * addresses, routes and neighbours stay behind (they are flushed), it arrives down, renamed to `new_name` if given;
+ * a clash of name in the target is EEXIST, a clash of ifindex gets a new index. lo, eth0 and Wi-Fi stay. */
+int netdev_move_net(struct netdev* dev, struct net* target, const char* new_name) {
+    if (!dev->present || !target || target->dying) return -22;
+    if (dev->net == target) return 0;
+    if (dev == dev->net->lo || dev == dev->net->eth0 || dev->hw || !strcmp(dev->kind, "wlan") || dev->type == ARPHRD_LOOPBACK) return -22;
+    const char* name = new_name && new_name[0] ? new_name : dev->name;
+    if (!name_valid(name)) return -22;
+    struct net* previous = net_enter(target);
+    bool clash = netdev_by_name(name) != NULL;
+    net_leave(previous);
+    if (clash) return -17;
+    previous = net_enter(dev->net);
+    netdev_detach_state(dev);
+    netdev_unlink(dev);
+    rtnl_notify_link(dev, 17 /* RTM_DELLINK */);
+    net_leave(previous);
+    previous = net_enter(target);
+    strcpy(dev->name, name);
+    dev->net = target;
+    if (netdev_by_index(dev->index)) { dev->index = next_index++; while (netdev_by_index(dev->index)) dev->index = next_index++; }
+    struct netdev** link = &netdevs;
+    while (*link && (*link)->index < dev->index) link = &(*link)->next;
+    dev->next = *link; *link = dev;
+    netproc_conf_defaults(dev);
+    operstate_update(dev);
+    rtnl_notify_link(dev, 16 /* RTM_NEWLINK */);
+    net_leave(previous);
     return 0;
 }
 bool netdev_running(const struct netdev* dev) { return dev && dev->present && (dev->flags & IFF_UP) && dev->carrier; }
@@ -236,7 +299,11 @@ static void operstate_update(struct netdev* dev) {
     if (dev->type == ARPHRD_LOOPBACK && (dev->flags & IFF_UP)) state = 0;  /* lo reports UNKNOWN, as Linux */
     dev->operstate = state;
 }
-static void link_changed(struct netdev* dev) { operstate_update(dev); rtnl_notify_link(dev, 16 /* RTM_NEWLINK */); }
+void bridge_port_changed(struct netdev* port);   /* veth.c */
+static void link_changed(struct netdev* dev) {
+    operstate_update(dev); rtnl_notify_link(dev, 16 /* RTM_NEWLINK */);
+    if (dev->master) bridge_port_changed(dev);   /* net3b: a bridge's carrier follows its ports */
+}
 int netdev_set_flags(struct netdev* dev, uint32_t flags, uint32_t mask) {
     mask &= IFF_UP | IFF_PROMISC | IFF_ALLMULTI | IFF_MULTICAST | IFF_NOARP;
     bool was_up = (dev->flags & IFF_UP) != 0, was_running = netdev_running(dev);
@@ -253,6 +320,13 @@ int netdev_set_flags(struct netdev* dev, uint32_t flags, uint32_t mask) {
     bool up = (dev->flags & IFF_UP) != 0;
     if (up != was_up) {
         if (dev->ops && dev->ops->state) dev->ops->state(dev);
+        if (up && dev->type == ARPHRD_LOOPBACK) {   /* net3b: lo comes up with 127.0.0.1/8 and ::1 (Linux inetdev/addrconf NETDEV_UP) */
+            bool has = false;
+            for (unsigned i = 0; i < NETDEV_V4_MAX; i++) if (dev->v4[i].used && dev->v4[i].address == 0x7F000001U) has = true;
+            if (!has) netdev_v4_add(dev, 0x7F000001U, 8, 0, 0, dev->name, true);
+            struct ip6a one = ip6a_loopback_address;
+            if (!addrconf_find(dev, &one)) addrconf_add(dev, &one, 128, IFA_F_PERMANENT, LIFETIME_INFINITE, LIFETIME_INFINITE, ORIGIN_MANUAL, NULL, 0, false, NULL);
+        }
         if (up) {
             /* Local and connected routes of the IPv4 addresses come back with the link. */
             for (unsigned i = 0; i < NETDEV_V4_MAX; i++) if (dev->v4[i].used) {
@@ -348,6 +422,7 @@ bool netdev_receive(struct netdev* dev, const void* data, unsigned length) {
     const uint8_t* frame = data;
     if (!dev || length < ETH_HEADER_LEN) return true;
     if (dev != netdev_eth0) { dev->stats.rx_packets++; dev->stats.rx_bytes += length; }
+    if (dev->master && bridge_port_receive(dev, frame, length)) return true;   /* net3b: a bridge port's frames go to its bridge */
     uint8_t pkttype = !(frame[0] & 1) ? (!memcmp(frame, dev->addr, 6) ? PACKET_HOST : PACKET_OTHERHOST) :
                       !memcmp(frame, dev->broadcast, 6) ? PACKET_BROADCAST : PACKET_MULTICAST;
     uint16_t protocol = be16(frame + 12);
@@ -523,12 +598,24 @@ static int eth0_xmit(struct netdev* dev, const void* data, unsigned length) {
     return net_send_packet(dev->hw, data, (uint16_t)length) == 0 ? 0 : -11;
 }
 static const struct netdev_ops eth0_ops = {eth0_xmit, NULL, NULL, NULL};
-static int lo_xmit(struct netdev* dev, const void* data, unsigned length) { (void)dev; (void)data; (void)length; return -95; }
+/* net3b: a frame sent on lo with a packet socket comes back in (Linux loopback_xmit -> netif_rx), through the netns
+ * backlog: the taps see it, a datagram to lo's (zero) MAC reaches the stack (IP itself takes the loopback rings). */
+static int lo_xmit(struct netdev* dev, const void* data, unsigned length) {
+    if (length < ETH_HEADER_LEN || length > 65535 + ETH_HEADER_LEN) return -22;
+    return netns_backlog_queue(dev, data, length, 0, false);
+}
 static const struct netdev_ops lo_ops = {lo_xmit, NULL, NULL, NULL};
 bool netdev_ipv6_enabled(const struct netdev* dev) { return dev && !dev->conf6.disable_ipv6 && dev->mtu >= 1280; }
+/* net3b: tick pollers run outside any namespace's work: multicast timers of every namespace, Wi-Fi in the initial one */
+static uint64_t mc_next_all(uint64_t now) {
+    uint64_t next = ~0ULL; struct net* previous = net_enter(&init_net);
+    netns_foreach(n) { net_enter(n); uint64_t at = mc_next_event(now); if (at < next) next = at; }
+    net_leave(previous); return next;
+}
+static uint64_t wifi_next_initial(uint64_t now) { struct net* previous = net_enter(&init_net); uint64_t at = wifi_next_event(now); net_leave(previous); return at; }
 void netdev_init(void) {
     netmem_init(); route_init(); ndisc_init(); ipv6_init(); nf_init(); conntrack_init();
-    if (tick_register_poller) { tick_register_poller("mcast", mc_next_event); tick_register_poller("wifi", wifi_next_event); }
+    if (tick_register_poller) { tick_register_poller("mcast", mc_next_all); tick_register_poller("wifi", wifi_next_initial); }
     netdev_lo = netdev_create("lo", ARPHRD_LOOPBACK, &lo_ops, NULL);
     if (!netdev_lo) panic("loopback interface");
     netdev_lo->carrier = true; netdev_lo->flags |= IFF_UP; netdev_lo->operstate = 0;
@@ -554,7 +641,9 @@ void netdev_poll(uint64_t now) {
         bool link = netdev_eth0->hw->link_up;
         if (link != netdev_eth0->carrier) netdev_set_carrier(netdev_eth0, link);
     }
-    ndisc_poll(now); ipv6_poll(now); route_poll(now); dhcp6_poll(now); nf_poll(now); conntrack_poll(now); packet_poll(now); wireguard_poll(now); wifi_poll(now);
+    ndisc_poll(now); ipv6_poll(now); route_poll(now); nf_poll(now); conntrack_poll(now);
     for (struct netdev* d = netdevs; d; d = d->next) mld_poll(d, now);
+    if (net_cur != &init_net) return;   /* net3b: network.c runs this in every namespace; the rest is global state */
+    dhcp6_poll(now); packet_poll(now); wireguard_poll(now); wifi_poll(now);
     ip6h_gc(now, false);
 }

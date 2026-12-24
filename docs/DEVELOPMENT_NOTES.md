@@ -55,17 +55,16 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   corking (kabi3's attempt hit an intermittent send02 connect() stall and was taken out), path names over 512 bytes
   (FAT32_PATH_MAX), the remaining liburing and LTP failures (after kabi3's round 3: 1188 pass / 41 fail / 50 broken, 334
   not applicable, 42 not built of 1655 = 92.9 % of pass+fail+broken) and the ENOSYS calls listed in the kabi3 section;
-  network namespaces are a slot only: no per-namespace stack, veth or bridge (podman uses host networking, `flatpak
-  run`'s bubblewrap cannot set up its namespace's lo, docker networking);
+  network namespaces (net3b's section): no br_netfilter, bridge VLAN filtering/STP/hairpin, macvlan/ipvlan/vxlan;
+  iptables-nft extensions beyond docker's set (multiport, mark, REJECT, LOG, ...) and ip6tables NAT targets are refused;
+  /proc/net/snmp and /sys/class/net are not per namespace;
   **stability**: no NMI watchdog (a CPU spinning with interrupts off is reported by its neighbours only); the crash log
   is opt-in per disk (`crashlog_tools.py enable`); stab3's soak/fuzz fixes are merged as a delta after the soak;
-  **wave 3b** (assigned by the lead): net3b - per-netns networking + veth/bridge/netavark, docker's default bridge
-  network end to end (docker run/unconfined/limits/nginx-start exit 137 "Killed" today although the containers run), the
-  "process allocation ownership leak" reported at pid 1's exit after a podman campaign (also in cont3's own run), the
-  netns-dependent LTP BROKs (bind06, clone09, sendmsg03, sendto03, setsockopt05/06/07/09), and the
-  `test_x64_wireguard_1/_2` flake (on the cont3 merge both cases failed twice in a row at high host load - wg0 received
-  6 packets but ping got no reply, 4 TX errors; they passed 6 of 6 runs on the kabi3-round-3 merge at 12-43 % host load
-  and on the stab3 merge at ~50 %): load-sensitive, the timing dependency is not found yet; abi3b - the 31 LTP tests
+  **wave 3b** (assigned by the lead): net3b - DONE (its section): per-netns networking, veth/bridge, podman's bridge
+  network with -p, docker run (exit 0; the 137 was a FIFO POLLHUP bug, see the section) and docker's default bridge +
+  iptables firewall + -p 8081 end to end, the 8 LTP BROKs pass; open: podman's -p reached through 127.0.0.1 inside the
+  guest is unverified after the route_localnet/mark fixes; the wireguard first-ping flake got a fix (hold queue) without
+  a reproduction; the ownership leak went to integ3 (m10); abi3b - the 31 LTP tests
   that became applicable with cont3's features (CONF before) and fail: bpf_map01, bpf_prog01-07 (eBPF beyond
   cgroup-device programs), creat09, fallocate04/05, fgetxattr02, fsconfig03, fsmount01, fspick01, getdents02,
   ioctl_ficlone02, mkdir03, mount03/07, mount_setattr01, open14, openat02, preadv203(_64), setxattr03,
@@ -2121,8 +2120,9 @@ DROP AT MERGE (delimited, the other agent's version wins; my tests check only Li
 - sec3: "cont3 status caps" (procext.c + credentials.c credentials_cap_sets): identical output to sec3's (same lines,
   tab after the colon, 16 hex digits, CapInh..CapAmb then NoNewPrivs right before Seccomp, as Linux).
 
-Known gaps (honest list): network namespaces are a slot only: no per-ns lo/devices/routes/sockets/nft; podman uses host
-networking; -p untested (no veth/bridge/NAT; design for real per-ns stacks in the cont3 notes, planned after the merge).
+Known gaps (honest list): [closed by net3b, wave 3b - see "Network namespaces: per-namespace stacks, ...": per-namespace
+stacks, veth/bridge/NAT, podman's bridge network with -p, bubblewrap's --unshare-net] network namespaces are a slot only:
+no per-ns lo/devices/routes/sockets/nft; podman uses host networking; -p untested (no veth/bridge/NAT; design for real per-ns stacks in the cont3 notes, planned after the merge).
 `podman run --privileged` fails (crun chmods the host's /dev nodes it binds: kernel /dev nodes refuse chmod). Rootless
 conmon cannot write /proc/self/oom_score_adj (EACCES; harmless). docker run needs kabi3's multithreaded execve.
 Flatpak: `flatpak run` stops in bubblewrap's --unshare-net loopback setup (RTM_NEWADDR on the new netns's lo) - the
@@ -2254,6 +2254,108 @@ tests/containers.lock; ext4 xattrs with Linux:
   log needs the disk opted in and a 512-byte-sector root device for the panic-time write; kmemleak is conservative
   (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
   function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
+
+## Network namespaces: per-namespace stacks, veth, bridges, container networking (wave 3b, net3b, 2026-11-15)
+
+What exists now (arch/x86_64; new files netns.h/netns.c, veth.c, netns_user.c; tests at the end):
+
+- **struct net per namespace** (`netns.h`): its interfaces (its own `lo`, ifindex allocator: lo = 1), IPv4/IPv6
+  addresses (on the interfaces), routing tables + policy rules + PMTU/redirect caches, neighbour cache, inet sockets
+  and port space, kernel/tcp.c connections, conntrack table, nf_tables ruleset/batch, and the net.* sysctls
+  (`struct net_sysctls`; ipv4/ipv6 conf all/default per namespace, IPv4 conf inherited from the initial namespace as
+  Linux devconf_inherit_init_net=0, ping_group_range "1 0" and ip_unprivileged_port_start 1024 in new ones). The
+  stack's code works against `net_cur`: the module lists that were globals are macros over its fields (netdevs,
+  netdev_lo, netdev_eth0, routes, neighbours, sysctl_* in netdev.h; rules/route_count in route.c; sockets in inet.c;
+  connections/tcp_tx_waiting/... in kernel/tcp.c; entries in conntrack.c; live/work in nft.c; eth0's config in
+  kernel/ip.c is empty outside the initial namespace). `net_cur` is a kernel global under the big lock like the
+  active address space: a per-task `net_ctx` (process.c) is set by `net_enter/net_leave` and restored by
+  task_context_reload -> `netns_activate` at every big-lock acquisition (a socket call that sleeps comes back in its
+  socket's namespace); the default is the task's namespace. Entry points: socket calls (inet/packet/netlink/tun) enter
+  the socket's namespace, received frames the interface's, network.c runs timers/TCP batches/inet_poll in every
+  namespace (`netns_foreach`), tick pollers loop the namespaces. The initial namespace (slot 0) keeps eth0, the legacy
+  kernel/ip.c + arp.c path, DHCP, Wi-Fi and the nexus/* sysctls (hidden in other namespaces).
+- **Network namespaces are per thread** (process.c `task->net_slot`, Linux nsproxy): clone/unshare/setns change the
+  calling thread; unshare(CLONE_NEWNET) works in a multithreaded process (Go runtimes do it from a locked OS thread:
+  podman, dockerd, netavark). /proc/PID/ns/net is the leader's.
+- **Lifetime**: namespaces.c slot references = threads, /proc/PID/ns/net files, nsfs bind mounts, sockets. The last
+  reference tears the namespace down (netns_destroy: right away, or from the network poll when network code of that
+  namespace is running - netns_reap; like Linux's cleanup_net this can trail the last process by a poll): its
+  interfaces (a veth's peer elsewhere too), routes, rules, neighbours, rulesets, conntrack, the TCP connections still
+  closing. Everything per namespace is network memory (net_alloc: net_background_pages), never charged to the
+  creating process (the lead's rule: such objects outlive their creator).
+- **nsfs pins** (`ip netns add`, docker's and podman's /run/netns): a bind mount of /proc/PID[/task/TID]/ns/net (or
+  ipc) holds the namespace (mount.c `ns_pin`, proc.c `/proc/.nsfs/<net|ipc>/<slot>`; CAP_SYS_ADMIN over its owner to
+  open), so the namespace outlives its creator; umount releases it.
+- **rtnetlink scoped per namespace** (netlink.c): a netlink socket works in the namespace it was created in (requests,
+  dumps, notifications only to that namespace's listeners, port ids per namespace); kinds `veth` (VETH_INFO_PEER with
+  IFLA_NET_NS_FD/PID: the peer in another namespace) and `bridge` (IFLA_BR_* data; stp_state 1 and vlan_filtering 1
+  are refused EOPNOTSUPP - not implemented); IFLA_NET_NS_FD/IFLA_NET_NS_PID on an existing link move it (then the
+  other attributes apply there, e.g. a rename); `ip link add X netns N type ...` creates it there; IFLA_MASTER attaches
+  a bridge port (0 detaches); IFLA_LINK/IFLA_LINK_NETNSID/IFLA_MASTER/IFLA_INFO_SLAVE_KIND in dumps; RTM_GETNSID (ids =
+  namespace slots); SO_RCVTIMEO/SO_SNDTIMEO on netlink sockets. lo, eth0 and Wi-Fi never move. RTM_SETLINK ignores
+  NLM_F_EXCL|NLM_F_CREATE as Linux's rtnl_setlink does (netavark brings links up with them: podman's bridge network failed
+  with "Netlink error: File exists"); route dumps come in Linux's order (by table, destination, prefix length: the
+  default route first, as scripts reading `ip route | head -1` expect).
+- **veth.c**: veth pairs (frames go to the peer through the netns backlog, delivered in the peer's namespace by the
+  network poll; carrier = both ends up; deleting either end deletes both); bridges (FDB learning with ageing_time,
+  unicast to the learnt port, flooding of broadcast/multicast/unknown, local delivery to the bridge's own IP stack,
+  NO-CARRIER until a port runs, link-local group frames not forwarded). The loopback of a non-initial namespace uses
+  the same backlog (the initial namespace keeps kernel/ip.c's ring); a frame a packet socket sends on any lo now comes
+  back in (was EOPNOTSUPP).
+- **Forwarding and NAT** between interfaces of a namespace work as before (forward.c + conntrack + nft hooks):
+  masquerade out of a bridge, DNAT at prerouting and output (`-p`), per-namespace ip_forward and conf/*/forwarding;
+  new conf4 entries route_localnet (honoured), arp_notify, proxy_arp, send_redirects, accept_redirects, promote_secondaries,
+  arp_announce, arp_filter, log_martians, disable_policy, disable_xfrm, tag (what netavark/docker/LTP write).
+- **iptables-nft (nft_compat)** (nft.c): the `match` and `target` expressions iptables-nft emits for extensions without a
+  native translation, with Linux's xt info layouts: matches addrtype (rev 0/1, no --limit-iface), conntrack (rev 3:
+  --ctstate incl. SNAT/DNAT, --ctproto), state, comment, tcp, udp; targets MASQUERADE, DNAT and SNAT (rev 0-2, no
+  NETMAP/port offset), plus NFNL_SUBSYS_NFT_COMPAT GET (revision probing). That is the set docker's default firewall
+  ("iptables": true) installs; other extensions are refused EOPNOTSUPP at rule load, so iptables reports them.
+- **Capabilities over the namespace's owner** (sec3's rule): netlink_admin = CAP_NET_ADMIN, net_raw_capable =
+  CAP_NET_RAW (desktop owner grant only in the initial namespace), bind below ip_unprivileged_port_start =
+  CAP_NET_BIND_SERVICE, all over `net_owner()`; creating/moving into another namespace needs CAP_NET_ADMIN over that
+  one too; TUN/TAP devices are created in the caller's namespace (slirp4netns/pasta), writes are injected there.
+- **Also**: PACKET_VNET_HDR (recv, rings, send with NEEDS_CSUM; GSO refused) and the 16-bit tp_net overflow drop
+  (CVE-2020-14386), TPACKET_V3 tp_feature_req_word accepted, ring blocks up to 32 MiB; SO_NO_CHECK on UDP;
+  /proc/PID/status SigQ/SigPnd/ShdPnd/SigBlk/SigIgn/SigCgt; a new namespace's lo is down without addresses
+  (ENETUNREACH) and gets 127.0.0.1/8 + ::1 when brought up; IPv6 handle GC marks every namespace's connections;
+  WireGuard's handshake/data datagrams wait in net4.c's hold queue while the peer's next hop resolves (the "first
+  ping through the tunnel" loss: an initiation dropped for want of an ARP entry was retried only after 5 s).
+
+**docker** (the exit 137 of every `docker run`, and 127 after the netns work): (1) fifo.c gave no POLLHUP to a FIFO
+reader opened while a writer existed once that writer left (Linux suppresses it only for an O_NONBLOCK reader opened
+without a writer). `runc start` reads exec.fifo through Go's epoll netpoller, so it never saw the EOF after runc init
+exec'd the container's process. containerd-shim's task Start never returned, the container (whose process ran)
+stayed "Created", and the test's `timeout` killed the CLI (137). Found with the new dk-hang diagnostics: runc start
+held exec.fifo open, its main thread in epoll_pwait. (2) A pin of the initial namespace (slot 0: docker's
+/var/run/docker/netns/default, the sandbox of every --network host container) did not resolve (ENOENT, 127). Now:
+docker run, --security-opt seccomp=unconfined, --memory/--pids-limit, nginx detached, the default bridge (eth0
+172.17.0.2/16, default via 172.17.0.1) and `-p 8081:80` reached from the Windows host all pass, with dockerd's default
+`"iptables": true` (iptables-nft through nft_compat: 4 nat + 11 filter rules). Other fixes of the round: RTM_SETLINK
+no longer refuses NLM_F_EXCL (netavark), the nft mark set at OUTPUT lives on to POSTROUTING (IPv4 + IPv6: netavark's
+localhost port-forward masquerade), and route_localnet is honoured on input (127/8 un-NATed on a bridge).
+
+Removed: cont3's "loopback isolation" and the `isolated`/`netns` socket fields (a non-initial namespace has a real
+stack now), the per-process netns slot.
+
+Known gaps (honest): no br_netfilter (bridged frames bypass nft; /proc/sys/net/bridge does not exist), no bridge VLAN
+filtering/STP/hairpin, no macvlan/ipvlan/vxlan; xt extensions beyond the list above (multiport, mark, REJECT, LOG,
+CHECKSUM, ...) and ip6tables NAT targets are refused; a WireGuard device's UDP transport is its current namespace (Linux
+keeps the creating one); per-namespace statistics (/proc/net/snmp) stay global; /sys/class/net stays sysfs.c's static
+lo/eth0 pair whatever namespace reads it.
+
+Tests: `tests/test_x64_netns.py WORK --phase core --smp 1,2` (kernel campaign /nexus/test-netns from
+arch/x86_64/netns_user.c: own lo, one port in three namespaces, bridge + veth over raw rtnetlink with move + rename,
+ping, 1 MiB TCP/UDP both ways, routing with ip_forward, sysctls, deletion, a socket and an nsfs pin keeping a
+namespace, user-namespace root rules, hostile input, 40 namespaces; page-exact reclaim) and `--phase tools --net-cache
+D:\nexustest\pkgs\nettools` (Debian iproute2/nftables via the netwire agent and QEMU user networking: ip netns
+add/exec/del, veth peer netns, move + rename, bridge master, ping/TCP, NAT out through slirp, DNAT prerouting + output);
+`tests/test_x64_containers.py --phase bridge` (podman default network, netavark nftables driver, -p 8080 from the
+host) and `--phase docker` (docker run, docker's default bridge with its default iptables firewall, -p 8081 from the
+host, hang diagnostics); LTP subset `net3b` (66 socket/netns tests). Other areas' campaigns follow the per-namespace
+semantics now: nsfs_user.c and overlay_user.c bring a new namespace's lo up before using 127.0.0.1 (it starts down, as
+on Linux), audit_user.c expects a user's own user+network namespace to accept nft rules for its own ruleset (the
+initial namespace's stays refused).
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

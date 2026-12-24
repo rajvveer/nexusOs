@@ -65,7 +65,9 @@ void ip6h_gc(uint64_t now, bool force) {
     static uint64_t next; if (!force && now < next) return;
     next = now + 1000000000ULL;
     if (!handle_count) return;
-    tcp_foreach(mark_connection, NULL);
+    { struct net* previous = net_enter(net_cur);   /* net3b: the connections of every namespace hold handles */
+      netns_foreach(n) { net_enter(n); tcp_foreach(mark_connection, NULL); }
+      net_leave(previous); }
     for (unsigned b = 0; b < HANDLE_BUCKETS; b++)
         for (struct handle** link = &by_value[b]; *link;) {
             struct handle* h = *link;
@@ -116,6 +118,7 @@ bool ipv6_mc_joined(struct netdev* dev, const struct ip6a* group) {
 void ip6_options_default(struct ip6_send_options* o) { memset(o, 0, sizeof(*o)); o->hop_limit = -1; o->tclass = -1; o->mc_loop = true; }
 static uint32_t fragment_id(void) { uint32_t id; do id = net_random32(); while (!id); return id; }
 static int transmit6(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length) {
+    if (dev == netdev_lo && net_cur != &init_net) return netns_loopback_queue(packet, length, ETH_TYPE_IPV6);   /* net3b */
     if (dev == netdev_lo) {
         int result = ip_loopback_queue(packet, (uint16_t)length);
         if (!result) { dev->stats.tx_packets++; dev->stats.tx_bytes += length; dev->stats.rx_packets++; dev->stats.rx_bytes += length; }
@@ -142,11 +145,11 @@ static int filter6(const uint8_t* packet, unsigned length, struct netdev* in, st
     return nf_hook(&p);
 }
 /* the output hooks on the packet being built: NAT may rewrite it */
-static int filter6_out(uint8_t* packet, unsigned length, struct netdev* out, uint8_t hook, unsigned l4_offset, uint8_t l4_proto, uint32_t mark) {
+static int filter6_out(uint8_t* packet, unsigned length, struct netdev* out, uint8_t hook, unsigned l4_offset, uint8_t l4_proto, uint32_t* mark) {
     if (!nf_active() && !nf_nat_active()) return NF_ACCEPT;
-    struct nf_packet p = {.family = AF_INET6, .hook = hook, .data = packet, .writable = packet, .length = length, .out = out, .mark = mark,
+    struct nf_packet p = {.family = AF_INET6, .hook = hook, .data = packet, .writable = packet, .length = length, .out = out, .mark = *mark,
                           .l4_offset = l4_offset, .l4_proto = l4_proto};
-    return nf_hook(&p);
+    int verdict = nf_hook(&p); *mark = p.mark; return verdict;   /* net3b: the mark lives on to POSTROUTING (as net4.c) */
 }
 int ip6_transmit(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length) { return transmit6(dev, nexthop, packet, length); }   /* forward.c */
 static bool prerouted;   /* forward.c ingress ran PREROUTING on the packet being processed */
@@ -233,14 +236,14 @@ int ip6_send(const struct ip6a* dst, uint8_t next, const void* payload, unsigned
         next_field = ext ? packet + 40 : packet + 6;
     }
     unsigned l4 = o->raw_header ? 40 : 40 + ext;
-    int result = filter6_out(packet, total, dev, NF_INET_LOCAL_OUT, l4, next, o->mark);
+    uint32_t mark = o->mark; int result = filter6_out(packet, total, dev, NF_INET_LOCAL_OUT, l4, next, &mark);
     if (result == NF_ACCEPT && memcmp(packet + 24, dst->b, 16)) {   /* destination NAT at OUTPUT: the new destination's route */
         struct ip6a moved; memcpy(moved.b, packet + 24, 16); struct route_result rr;
         if (ip6a_loopback(&moved) || addrconf_local(&moved, 0, true)) { dev = netdev_lo; nexthop = moved; mtu = 1500; }
         else if (route_lookup(AF_INET6, &moved, NULL, o->oif, o->mark, &rr)) result = NF_DROP;
         else { dev = rr.dev; nexthop = rr.gateway ? rr.nexthop : moved; mtu = rr.mtu ? rr.mtu : dev->mtu6; }
     }
-    if (result == NF_ACCEPT) result = filter6_out(packet, total, dev, NF_INET_POST_ROUTING, l4, next, o->mark);
+    if (result == NF_ACCEPT) result = filter6_out(packet, total, dev, NF_INET_POST_ROUTING, l4, next, &mark);
     if (result != NF_ACCEPT) { if (packet != small) arena_free((uint64_t)packet, total); ip6_stats.out_discards++; return -1; }
     /* A multicast datagram is looped back to local members unless IPV6_MULTICAST_LOOP is off. */
     if (ip6a_multicast(dst) && o->mc_loop && dev != netdev_lo && ipv6_mc_joined(dev, dst) && total <= 1500 && !o->no_route_mc) {
@@ -313,7 +316,7 @@ static void fragment_input(struct netdev* dev, const uint8_t* p, unsigned length
     for (unsigned i = 0; i < REASM_QUEUES; i++) {
         struct reasm6* c = &queues[i];
         if (!c->used) { if (!spare) spare = c; continue; }
-        if (c->id == id && ip6a_eq(&c->src, src) && ip6a_eq(&c->dst, dst)) { q = c; break; }
+        if (c->id == id && ip6a_eq(&c->src, src) && ip6a_eq(&c->dst, dst) && c->dev && c->dev->net == net_cur) { q = c; break; }   /* net3b: per namespace */
         if (!oldest || c->expires_ns < oldest->expires_ns) oldest = c;
     }
     if (!q) {
@@ -367,7 +370,9 @@ static void reasm_expire(uint64_t now) {
         if (!q->used || q->expires_ns > now) continue;
         ip6_stats.reasm_timeout++; ip6_stats.reasm_fails++;
         /* RFC 8200: Time Exceeded (fragment reassembly) only if the first fragment arrived */
-        if (q->first_seen && q->dev && q->dev->present) icmp6_error(q->dev, 3, 1, 0, q->first_packet, q->first_length);
+        if (q->first_seen && q->dev && q->dev->present) {   /* net3b: from the interface's namespace */
+            struct net* previous = net_enter(q->dev->net); icmp6_error(q->dev, 3, 1, 0, q->first_packet, q->first_length); net_leave(previous);
+        }
         reasm6_free(q);
     }
 }

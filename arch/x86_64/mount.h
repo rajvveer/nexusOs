@@ -115,6 +115,7 @@ struct mount {
     unsigned group;                    /* peer group shown as shared:N */
     uint64_t lock_flags;               /* MS_RDONLY/NOSUID/NODEV/NOEXEC that a locked mount may not drop */
     struct pid_namespace* pid_view;    /* cont3: proc mounted in a non-initial pid namespace shows that one (retained; proc.c) */
+    uint32_t ns_pin;                   /* net3b: a bind of /proc/PID/ns/{net,ipc} pins that namespace (retained; proc.c) */
 };
 struct mount* mount_superblock(struct mount* m);   /* the filesystem instance an entry shows (itself for a superblock) */
 void mount_freeze_device(struct block_device* dev, bool freeze);   /* dm suspend/resume: mounts on dev wait / go on */

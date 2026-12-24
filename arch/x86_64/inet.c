@@ -65,8 +65,8 @@ struct inet_socket {
     bool read_closed, write_closed, nodelay, reset_close, connecting, orphan, broadcast, bound_set, receive_errors;
     uint32_t stream_receive, stream_send, keep_idle, keep_interval, keep_count;
     bool keepalive, listening, reuse_address, reuse_port, oob_inline;   /* kabi3: oob_inline (SO_OOBINLINE) */
-    bool isolated;                         /* created in an isolated network namespace (CLONE_NEWNET): loopback only */
-    uint16_t netns;                        /* cont3: its network namespace slot (loopback isolation, loopback_netns_check) */
+    struct net* net;                       /* net3b: its network namespace (a reference; every call runs inside it) */
+    bool no_check;                         /* net3b: SO_NO_CHECK - IPv4 UDP sent without a checksum (0, RFC 768) */
     tcp_conn_t* listener;
     uint32_t owner;
     /* options */
@@ -85,14 +85,14 @@ struct inet_socket {
 #define SOMAXCONN 128   /* backlog cap: each queued connection holds its rings (Linux's default before 5.4) */
 _Static_assert(sizeof(struct inet_socket) <= 4096 && sizeof(struct inet_address) == 16 && sizeof(struct inet6_address) == 28 &&
                sizeof(struct message64) == 56, "INET ABI/allocations");
-static struct inet_socket* sockets;
+/* net3b: each namespace has its own socket list (netns.h): lookups, port allocation and delivery see only it */
+#define sockets (*(struct inet_socket**)&net_cur->inet_sockets)
+static void socket_free(struct inet_socket* s) { struct net* net = s->net; page_free((uint64_t)s); if (net) net_release(net); }
 static bool is4(const struct ip6a* a) { return ip6a_is4(a); }
 static uint32_t v4(const struct ip6a* a) { return ip6a_v4(a); }
 static bool any4(const struct ip6a* a) { return is4(a) && !v4(a); }
 /* An unspecified local address of either kind ("bound to nothing") */
 static bool wildcard(const struct ip6a* a) { return ip6a_any(a) || any4(a); }
-/* CLONE_NEWNET: the caller is in an isolated network namespace, or the socket was created in one (namespaces.c). */
-static bool net_isolated(const struct inet_socket* s) { return s->isolated || task_net_namespace(); }
 
 uint32_t inet_ready(struct inet_socket* s) {
     if (s->listening) return tcp_accept_ready(s->listener) ? 1 : 0;   /* readable while a connection waits for accept */
@@ -192,7 +192,7 @@ static int transmit_one(struct inet_socket* s, struct datagram* packet) {
     } else {
         uint32_t dst = v4(&packet->peer), src = is4(&packet->local) && v4(&packet->local) ? v4(&packet->local) : v4(&s->bound);
         if (!src && dst != 0xFFFFFFFFU) src = ip_source_address(dst);
-        if (s->kind == KIND_DGRAM) {
+        if (s->kind == KIND_DGRAM && !s->no_check) {
             uint32_t sum = (src >> 16) + (src & 0xFFFF) + (dst >> 16) + (dst & 0xFFFF) + IPPROTO_UDP + total;
             uint16_t c = net_fold(net_sum(sum, buffer, total)); put16(buffer + 6, c ? c : 0xFFFF);
         } else if (s->kind == KIND_PING) { buffer[2] = buffer[3] = 0; uint16_t c = ip_checksum(buffer, (uint16_t)total); memcpy(buffer + 2, &c, 2); }
@@ -226,7 +226,7 @@ uint64_t inet_background_pages(void) {
     uint64_t pages = 0; struct inet_socket** link = &sockets;
     while (*link) {
         struct inet_socket* s = *link;
-        if (s->orphan && !s->transmit) { *link = s->next; page_free((uint64_t)s); continue; }
+        if (s->orphan && !s->transmit) { *link = s->next; socket_free(s); continue; }
         if (s->orphan) pages += 1 + s->send_used / 4096;
         link = &s->next;
     }
@@ -250,7 +250,11 @@ static void stop_listening(struct inet_socket* s) {
     tcp_reset(s->listener); tcp_release(s->listener); tcp_collect();
     s->listener = NULL; s->listening = false;
 }
-void inet_close(struct inet_socket* s) {
+static void close_socket(struct inet_socket* s);
+void inet_close(struct inet_socket* s) {   /* net3b: in its namespace */
+    struct net* previous = net_enter(s->net); close_socket(s); net_leave(previous);
+}
+static void close_socket(struct inet_socket* s) {
     if (s->corked) { arena_free((uint64_t)s->corked, s->corked->charge); s->corked = NULL; }   /* kabi3: udp_flush_pending_frames */
     while (s->received) { struct datagram* packet = s->received; s->received = packet->next; arena_free((uint64_t)packet, packet->charge); }
     while (s->errors) { struct datagram* packet = s->errors; s->errors = packet->next; arena_free((uint64_t)packet, packet->charge); }
@@ -268,7 +272,7 @@ void inet_close(struct inet_socket* s) {
         else { tcp_shutdown_read(s->connection); tcp_close(s->connection); }
         tcp_release(s->connection); tcp_collect();
     }
-    page_free((uint64_t)s);
+    socket_free(s);
 }
 static bool ping_allowed(void) {
     uint32_t gid = credentials_kernel_id(credentials_current(), true, 1);
@@ -294,12 +298,12 @@ static int create(uint64_t family, uint64_t type, uint64_t protocol) {
     s->family = (uint8_t)family; s->kind = kind; s->protocol = (uint8_t)(kind == KIND_STREAM ? 6 : kind == KIND_DGRAM ? 17 : protocol);
     s->datagram = kind != KIND_STREAM; s->receive_limit = s->send_limit = 262144;
     s->keep_idle = 7200; s->keep_interval = 75; s->keep_count = 9;   /* Linux defaults */
-    s->owner = task_kernel_uid(); s->isolated = task_net_namespace() != 0; s->netns = (uint16_t)task_net_namespace();
+    s->owner = task_kernel_uid(); s->net = net_cur; net_retain(s->net);   /* net3b: the creator's namespace */
     s->ttl = -1; s->unicast_hops = -1; s->mcast_hops = 1; s->mcast_ttl = 1; s->mc_loop4 = s->mc_loop6 = true; s->mc_all = s->mc_all6 = true;
     s->pmtudisc4 = 1; s->pmtudisc6 = 1; s->checksum_offset = kind == KIND_RAW && family == AF_INET6 && protocol == IPPROTO_ICMPV6 ? 2 : -1;
     s->v6only = family == AF_INET6 && sysctl_bindv6only; s->hdrincl = kind == KIND_RAW && protocol == IPPROTO_RAW;
     if (family == AF_INET) { s->local = s->bound = s->remote = ip6a_from4(0); }
-    int fd = fd_create_inet(s, type); if (fd < 0) { page_free((uint64_t)s); return fd; }
+    int fd = fd_create_inet(s, type); if (fd < 0) { socket_free(s); return fd; }
     s->next = sockets; sockets = s; s->observed_ready = inet_ready(s);
     s->observed_space = s->datagram ? s->send_limit : 0; return fd;
 }
@@ -409,9 +413,6 @@ static int bind_address(struct inet_socket* s, uint64_t pointer, uint64_t size) 
     if (s->connection || (s->local_port && s->kind != KIND_RAW) || s->listening || s->bound_set) return -22;
     struct endpoint e; int error = address_load(s, pointer, size, &e, false); if (error) return error;
     if (s->family == AF_INET6 && is4(&e.address) && s->v6only) return -22;
-    /* CLONE_NEWNET (namespaces.c): an isolated network namespace has only loopback - no other address exists there. */
-    if (net_isolated(s) && !(is4(&e.address) ? !v4(&e.address) || (v4(&e.address) >> 24) == 0x7F : ip6a_any(&e.address) || ip6a_loopback(&e.address)))
-        return -99;   /* EADDRNOTAVAIL */
     bool local, multicast;
     if (is4(&e.address)) {
         uint32_t ip = v4(&e.address); multicast = (ip >> 28) == 14;
@@ -432,7 +433,8 @@ static int bind_address(struct inet_socket* s, uint64_t pointer, uint64_t size) 
     if (s->kind == KIND_RAW) {   /* raw sockets bind an address only */
         s->local = s->bound = e.address; s->local_scope = s->bound_scope = e.scope; s->bound_set = !wildcard(&e.address); return 0;
     }
-    if (port && port < 1024 && s->kind != KIND_PING && !credentials_capable(credentials_current(), pid_namespace_root()->owner, 10)) return -13;
+    /* net3b: CAP_NET_BIND_SERVICE over the namespace's owner below net.ipv4.ip_unprivileged_port_start (Linux) */
+    if (port && (int32_t)port < sysctl_ip_unprivileged_port_start && s->kind != KIND_PING && !credentials_capable(credentials_current(), net_owner(s->net), 10)) return -13;
     struct ip6a saved = s->local; uint32_t saved_scope = s->local_scope;
     s->local = e.address; s->local_scope = e.scope;
     if (port ? port_used(port, s, true) : (s->bind_no_port && s->kind == KIND_STREAM ? false : !(port = unused_port(s)))) { s->local = saved; s->local_scope = saved_scope; return -98; }
@@ -442,37 +444,17 @@ static uint64_t deadline_after(uint64_t timeout) {
     if (!timeout) return 0;
     uint64_t now = native_clock_ns(); return timeout > ~0ULL - now ? ~0ULL : now + timeout;
 }
-/* ---- cont3 loopback isolation BEGIN ----
- * Network namespaces share the one loopback device here (no per-namespace stack yet): a socket may only reach loopback
- * ports whose listening (stream) or bound (datagram) sockets belong to its own namespace - otherwise ECONNREFUSED, so
- * the services of two namespaces never see each other's 127.0.0.1. The port space stays shared: a port bound in one
- * namespace is EADDRINUSE in another. */
-static int loopback_netns_check(const struct inet_socket* s, const struct endpoint* e) {
-    bool loopback = is4(&e->address) ? (v4(&e->address) >> 24) == 0x7F : ip6a_loopback(&e->address);
-    if (!loopback || !e->port || s->kind == KIND_RAW) return 0;
-    bool other = false;
-    for (struct inet_socket* o = sockets; o; o = o->next) {
-        if (o == s || o->orphan || o->local_port != e->port || o->kind != s->kind) continue;
-        if (s->kind == KIND_STREAM && !o->listening) continue;
-        if (o->netns == s->netns) return 0;
-        other = true;
-    }
-    return other ? -111 : 0;
-}
-/* ---- cont3 loopback isolation END ---- */
-/* May `s` send to `e`? 0 or -errno (Linux ip_route_connect / ip6_dst_lookup errors). */
+/* May `s` send to `e`? 0 or -errno (Linux ip_route_connect / ip6_dst_lookup errors). Every outbound path (connect,
+ * sendto/sendmsg with or without a destination, ping and raw sockets) is routed here, in the socket's namespace. */
 static int route_check(struct inet_socket* s, struct endpoint* e) {
-    { int refused = loopback_netns_check(s, e); if (refused) return refused; }   /* cont3 loopback isolation */
-    /* CLONE_NEWNET (process.c, namespaces.c): an isolated network namespace has only loopback - no route anywhere else.
-     * Every outbound path (connect, sendto/sendmsg with or without a destination, ping and raw sockets) is routed here. */
     if (is4(&e->address) && !v4(&e->address))   /* kabi3: 0.0.0.0 is this host (Linux ip_route_connect: the bound source, else loopback) */
         e->address = ip6a_from4(is4(&s->bound) && v4(&s->bound) ? v4(&s->bound) : 0x7F000001U);
-    if (net_isolated(s) && !(is4(&e->address) ? (v4(&e->address) >> 24) == 0x7F : ip6a_loopback(&e->address) || ip6a_any(&e->address)))
-        return -101;   /* ENETUNREACH */
+    /* net3b: a namespace whose lo is down (a new one) has no loopback route (Linux: ENETUNREACH) */
+    if ((is4(&e->address) ? (v4(&e->address) >> 24) == 127 : ip6a_loopback(&e->address)) && (!netdev_lo || !(netdev_lo->flags & IFF_UP))) return -101;
     if (is4(&e->address)) {
         uint32_t ip = v4(&e->address);
         /* 127.0.0.0/8 and our own addresses go through the loopback ring, with or without a NIC */
-        if (!native_network_available() && !ip_is_local(ip) && !netdev_v4_local(ip)) return -101;
+        if (!native_network_available() && net_cur == &init_net && !ip_is_local(ip) && !netdev_v4_local(ip)) return -101;
         if (is4(&s->bound) && (v4(&s->bound) >> 24) == 127 && !ip_is_local(ip)) return -22;   /* a loopback source never leaves the host */
         bool broadcast = ip == 0xFFFFFFFFU;
         for (struct netdev* d = netdevs; d && !broadcast; d = d->next)
@@ -684,7 +666,6 @@ void inet_icmp6_error(const struct ip6a* reporter, uint8_t type, uint8_t code, u
 /* ---- receive ---- */
 static bool socket_takes(const struct inet_socket* o, const struct inet_rx_info* info, bool v6) {
     if (o->orphan) return false;
-    if (o->isolated && info->ifindex != 1) return false;   /* CLONE_NEWNET: loopback only */
     if (v6 ? (o->family != AF_INET6 || (!wildcard(&o->local) && is4(&o->local))) : (o->family == AF_INET6 && o->v6only)) return false;
     if (o->bound_dev && o->bound_dev != info->ifindex && info->ifindex != 1) return false;
     if (!wildcard(&o->local) && !ip6a_eq(&o->local, &info->dst)) {
@@ -760,7 +741,6 @@ void inet_raw_receive(uint8_t family, const struct inet_rx_info* info, uint8_t p
                       const uint8_t* payload, unsigned payload_length) {
     for (struct inet_socket* s = sockets; s; s = s->next) {
         if (s->kind != KIND_RAW || s->family != family || s->orphan || s->protocol != protocol) continue;
-        if (s->isolated && info->ifindex != 1) continue;   /* CLONE_NEWNET: loopback only */
         if (s->bound_dev && s->bound_dev != info->ifindex) continue;
         if (s->bound_set && !ip6a_eq(&s->local, &info->dst)) continue;
         if (!wildcard(&s->remote) && !ip6a_eq(&s->remote, &info->src)) continue;
@@ -1007,7 +987,13 @@ static int64_t datagram_read(struct inet_socket* s, const struct iovec64* vector
     }
     return !errors && (flags & TRUNCATE) ? length : amount;
 }
+static int64_t vectors_io(struct inet_socket* s, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags);
 int64_t inet_vectors(struct inet_socket* s, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
+    struct net* previous = net_enter(s->net);   /* net3b: in the socket's namespace */
+    int64_t result = vectors_io(s, vectors, count, total, write, flags);
+    net_leave(previous); return result;
+}
+static int64_t vectors_io(struct inet_socket* s, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
     if (s->datagram) return write ? datagram_send(s, vectors, count, total, flags, NULL, NULL) : total ? datagram_read(s, vectors, count, total, flags, NULL) : 0;
     if (!write && (flags & ERROR_QUEUE)) return -11;   /* kabi3: tcp_recvmsg -> inet_recv_error: nothing queued */
     if (!write && (flags & 1)) return -22;              /* kabi3: MSG_OOB with no urgent byte pending (tcp_recv_urg) */
@@ -1325,6 +1311,7 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
             return membership(s, name == 20 ? MC_JOIN : MC_LEAVE, &group, (unsigned)index, 0, NULL);
         }
         case 42: case 43: case 44: case 45: case 46: case 47: if (get) return -92; return group_request(s, (unsigned)name, value, given);
+        case 57: if (get) return -92; return given ? -22 : 0;   /* net3b: IPV6_RTHDR - no sticky routing headers (Linux: EINVAL for a type it lacks); empty clears */
         case 29: flag = &s->mc_all6; break;           /* IPV6_MULTICAST_ALL */
         case 23:   /* IPV6_MTU_DISCOVER */
             if (get) { number = s->pmtudisc6; break; }
@@ -1502,6 +1489,8 @@ static int option(struct inet_socket* s, struct registers* r, bool get) {
         } else if (name == 2 || name == 15) {   /* SO_REUSEADDR / SO_REUSEPORT: honoured by bind() (port_used) */
             bool* target = name == 2 ? &s->reuse_address : &s->reuse_port;
             if (get) number = *target; else *target = number != 0;
+        } else if (name == 11 && s->kind == KIND_DGRAM) {   /* net3b: SO_NO_CHECK (UDP; IPv6 always sums, RFC 8200) */
+            if (get) number = s->no_check; else s->no_check = number != 0;
         } else if (name == 10) {   /* kabi3: SO_OOBINLINE (urgent bytes are delivered in the stream here either way) */
             if (get) number = s->oob_inline; else s->oob_inline = number != 0;
         } else if (name == 36) {   /* SO_MARK */
@@ -1578,9 +1567,6 @@ static int64_t accept_socket(struct inet_socket* s, uint64_t address, uint64_t s
     if (!from_tcp_value(c->remote_ip, &remote, &remote_scope) || !from_tcp_value(c->local_ip, &local, &local_scope)) {
         tcp_reset(c); tcp_release(c); tcp_collect(); return -103;
     }
-    if (s->isolated && !(is4(&remote) ? (v4(&remote) >> 24) == 0x7F : ip6a_loopback(&remote))) {   /* CLONE_NEWNET: loopback only */
-        tcp_reset(c); tcp_release(c); tcp_collect(); return -103;   /* ECONNABORTED, as for a connection reset before accept */
-    }
     /* The wait let other threads unmap the user buffers: check them again. Nothing sleeps from here on, and a failed
      * copy drops the connection before a descriptor exists (Linux). */
     if (address) {
@@ -1596,15 +1582,19 @@ static int64_t accept_socket(struct inet_socket* s, uint64_t address, uint64_t s
     n->connection = c; n->local = n->bound = local; n->local_scope = n->bound_scope = local_scope; n->local_port = s->local_port;
     n->remote = remote; n->remote_scope = remote_scope; n->remote_port = c->remote_port;
     n->bound_set = true; n->nodelay = s->nodelay; n->keepalive = s->keepalive; n->bound_dev = s->bound_dev; n->mark = s->mark;
-    n->reuse_address = s->reuse_address; n->reuse_port = s->reuse_port; n->owner = s->owner; n->isolated = s->isolated; n->netns = s->netns;
+    n->reuse_address = s->reuse_address; n->reuse_port = s->reuse_port; n->owner = s->owner; n->net = s->net; net_retain(n->net);
     n->ttl = s->ttl; n->unicast_hops = s->unicast_hops; n->mcast_hops = s->mcast_hops; n->mcast_ttl = s->mcast_ttl; n->tos = s->tos; n->tclass = s->tclass;
     n->pmtudisc4 = s->pmtudisc4; n->pmtudisc6 = s->pmtudisc6; n->checksum_offset = -1; n->mc_loop4 = n->mc_loop6 = true;
     tcp_set_nodelay(c, n->nodelay); tcp_set_keepalive(c, n->keepalive, n->keep_idle, n->keep_interval, n->keep_count);
-    int fd = fd_create_inet(n, flags); if (fd < 0) { tcp_reset(c); tcp_release(c); page_free((uint64_t)n); tcp_collect(); return fd; }
+    int fd = fd_create_inet(n, flags); if (fd < 0) { tcp_reset(c); tcp_release(c); tcp_collect(); socket_free(n); return fd; }
     n->next = sockets; sockets = n; n->observed_ready = inet_ready(n); n->observed_space = 0; changed(n);
     return fd;
 }
-int64_t inet_socket_call(struct inet_socket* s, uint64_t status, struct registers* r) {
+static int64_t socket_call(struct inet_socket* s, uint64_t status, struct registers* r);
+int64_t inet_socket_call(struct inet_socket* s, uint64_t status, struct registers* r) {   /* net3b: in the socket's namespace */
+    struct net* previous = net_enter(s->net); int64_t result = socket_call(s, status, r); net_leave(previous); return result;
+}
+static int64_t socket_call(struct inet_socket* s, uint64_t status, struct registers* r) {
     if (r->rax == 50) return listen_socket(s, (int64_t)(int32_t)r->rsi);
     if (r->rax == 43 || r->rax == 288) return accept_socket(s, r->rsi, r->rdx, r->rax == 288 ? r->r10 : 0, status);
     if (r->rax == 49) return bind_address(s, r->rsi, r->rdx);
@@ -1704,7 +1694,9 @@ int64_t inet_ioctl(struct inet_socket* s, uint64_t command, uint64_t argument) {
         if (!accessible(argument, 4, true)) return -14;
         return uput32(argument, 0);
     }
-    return netif_ioctl_family(s->family, command, argument);
+    struct net* previous = net_enter(s->net);   /* net3b: interface ioctls see the socket's namespace */
+    int result = netif_ioctl_family(s->family, command, argument);
+    net_leave(previous); return result;
 }
 int64_t inet_call(struct registers* r) {
     if (r->rax == 41) return create(r->rdi, r->rsi, r->rdx);

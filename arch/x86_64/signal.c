@@ -104,6 +104,18 @@ bool signals_share_pending(struct signal_state* state, struct signal_state* sour
     page_free((uint64_t)state->group); state->group = source->group; state->group->references++; return true;
 }
 bool signals_masked(struct signal_state* state, unsigned number) { return number && (state->mask & (1ULL << (number - 1))); }
+/* net3b: /proc/PID/status SigPnd, ShdPnd, SigBlk, SigIgn, SigCgt (Linux task_sig): bit n-1 per signal n */
+void signals_status_masks(struct signal_state* state, uint64_t out[5]) {
+    for (unsigned k = 0; k < 5; k++) out[k] = 0;
+    if (!state) return;
+    for (struct queued_signal* p = state->queue; p; p = p->next) if (p->info.number >= 1 && p->info.number <= 64) out[0] |= 1ULL << (p->info.number - 1);
+    for (struct queued_signal* p = state->group->queue; p; p = p->next) if (p->info.number >= 1 && p->info.number <= 64) out[1] |= 1ULL << (p->info.number - 1);
+    out[2] = state->mask;
+    for (unsigned n = 1; n <= 64; n++) {
+        uint64_t handler = state->handlers->entries[n].handler;
+        if (handler == 1) out[3] |= 1ULL << (n - 1); else if (handler) out[4] |= 1ULL << (n - 1);
+    }
+}
 unsigned signals_handler_references(struct signal_state* state) { return state && state->handlers ? state->handlers->references : 0; }   /* kabi3 */
 bool signals_has_handler(struct signal_state* state, unsigned number) { return number && number <= 64 && state->handlers->entries[number].handler > 1; }
 void signals_destroy(struct signal_state* state) {

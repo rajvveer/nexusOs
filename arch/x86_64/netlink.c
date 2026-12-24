@@ -4,7 +4,10 @@
  *    every table (RTM_GET/NEW/DELROUTE, single "ip route get" lookups with RTM_F_FIB_MATCH), neighbours
  *    (RTM_GET/NEW/DELNEIGH, kernel/arp.c entries included), policy rules (RTM_GET/NEW/DELRULE), netconf, and the
  *    notifications of each change to the RTNLGRP_* multicast groups (link, IPv4/IPv6 addresses, routes, rules,
- *    neighbours, IPv6 prefixes, ND user options). Changes need CAP_NET_ADMIN.
+ *    neighbours, IPv6 prefixes, ND user options). Changes need CAP_NET_ADMIN. net3b: a socket works in the network
+ *    namespace it was created in (requests, dumps, notifications); veth pairs (the peer may go to another namespace)
+ *    and bridges are created by kind, IFLA_NET_NS_PID/IFLA_NET_NS_FD move interfaces, IFLA_MASTER attaches bridge
+ *    ports (veth.c); CAP_NET_ADMIN is checked over the user namespace that owns the target namespace.
  *  - NETLINK_GENERIC: the nlctrl family directory and families registered by other modules (wireguard.c).
  *  - NETLINK_NETFILTER: nf_tables (nft.c) with batches.
  *  - NETLINK_KOBJECT_UEVENT: udev monitors bind and receive the kernel uevents of power.c (netlink_uevent).
@@ -36,11 +39,14 @@ struct netlink_socket {
     bool passcred;                           /* SO_PASSCRED: every message carries the kernel's SCM_CREDENTIALS */
     bool batch_active; uint32_t batch_seq;
     struct netlink_socket* next;
+    struct net* net;                         /* net3b: its network namespace (a reference) */
+    uint64_t receive_timeout_ns;             /* net3b: SO_RCVTIMEO (libnetwork sets it on its netlink handles), 0: none */
 };
 struct sockaddr_nl { uint16_t family, pad; uint32_t pid, groups; };
 static const struct object_operations netlink_operations;
 static uint64_t next_id;
 static uint32_t next_portid = 0xFFFFF000U;
+#define rules (net_cur->rules)   /* net3b: the current namespace's policy rules (route.c) */
 static struct netlink_socket* sockets;   /* open sockets (RLIMIT_NOFILE bounds them): port ids are unique among them */
 
 /* CAP_NET_ADMIN, or the desktop owner: uid 1000 in the initial user and PID namespaces (the local session user, as
@@ -58,18 +64,20 @@ static bool desktop_owner(struct credentials* who) {
  * tunnel, sysctl, raw and packet socket belongs to the single initial stack, so nothing there qualifies. */
 /* Network administration is CAP_NET_ADMIN only (wave 3, sec3): the desktop session changes the network through the
  * root service nexus-netd after authorization by nexus-polkitd (nexus_netd.c), never implicitly. */
+/* net3b (sec3's rule): over the user namespace that owns the network namespace being changed (Linux ns_capable(net->user_ns)) -
+ * the current one: the socket's for socket calls, the caller's otherwise. A container's root administers its own
+ * namespace, never the initial one. */
 bool netlink_admin(void) {
-    if (task_net_namespace()) return false;
     struct credentials* who = credentials_current();
-    return credentials_capable(who, pid_namespace_root()->owner, 12);
+    return credentials_capable(who, net_owner(net_cur), 12);
 }
 bool net_raw_capable(void) {
-    if (task_net_namespace()) return false;
     struct credentials* who = credentials_current();
-    return credentials_capable(who, pid_namespace_root()->owner, 13) || (sysctl_owner_raw && desktop_owner(who));
+    return credentials_capable(who, net_owner(net_cur), 13) || (net_cur == &init_net && sysctl_owner_raw && desktop_owner(who));
 }
-static bool portid_used(uint32_t portid, int protocol) {
-    for (struct netlink_socket* nl = sockets; nl; nl = nl->next) if (nl->bound && nl->protocol == protocol && nl->portid == portid) return true;
+static bool admin_over(struct net* net) { return credentials_capable(credentials_current(), net_owner(net), 12); }   /* net3b */
+static bool portid_used(uint32_t portid, int protocol) {   /* (port ids are per namespace, as Linux) */
+    for (struct netlink_socket* nl = sockets; nl; nl = nl->next) if (nl->bound && nl->protocol == protocol && nl->portid == portid && nl->net == net_cur) return true;
     return false;
 }
 static void autobind(struct netlink_socket* nl) {   /* the process id, else a free port id counting down from -4096 */
@@ -186,6 +194,7 @@ void nl_multicast(int protocol, unsigned group, struct nl_builder* b, struct net
     nl_finish(b);
     for (struct netlink_socket* nl = sockets; nl; nl = nl->next) {
         if (nl->protocol != protocol || nl == except || !(nl->groups & (1ULL << (group - 1)))) continue;
+        if (nl->net != net_cur) continue;   /* net3b: events of the namespace they happen in */
         if (queue_bytes(nl, b->buffer, b->used, true, false) || nl->overrun) wake(nl);
     }
 }
@@ -195,7 +204,7 @@ void nl_unicast(struct netlink_socket* nl, struct nl_builder* b) {
     if (queue_bytes(nl, b->buffer, b->used, true, false) || nl->overrun) wake(nl);
 }
 static bool has_listeners(int protocol, unsigned group) {
-    for (struct netlink_socket* nl = sockets; nl; nl = nl->next) if (nl->protocol == protocol && (nl->groups & (1ULL << (group - 1)))) return true;
+    for (struct netlink_socket* nl = sockets; nl; nl = nl->next) if (nl->protocol == protocol && (nl->groups & (1ULL << (group - 1))) && nl->net == net_cur) return true;
     return false;
 }
 
@@ -218,7 +227,7 @@ static void link_fill(struct nl_builder* b, struct netdev* d, uint16_t type, uin
     nl_attr32(b, 35, (uint32_t)d->carrier_changes);                                   /* IFLA_CARRIER_CHANGES */
     nl_attr32(b, 47, (uint32_t)d->carrier_up_count); nl_attr32(b, 48, (uint32_t)d->carrier_down_count);
     nl_attr8(b, 39, 0);                                                               /* IFLA_PROTO_DOWN */
-    nl_attr_string(b, 6, d->type == ARPHRD_LOOPBACK ? "noqueue" : "fq_codel");        /* IFLA_QDISC */
+    nl_attr_string(b, 6, d->type == ARPHRD_LOOPBACK || !strcmp(d->kind, "veth") || !strcmp(d->kind, "bridge") ? "noqueue" : "fq_codel");   /* IFLA_QDISC */
     if (d->alias[0]) nl_attr_string(b, 20, d->alias);                                 /* IFLA_IFALIAS */
     if (d->addr_len) {
         nl_attr(b, 1, d->addr, d->addr_len); nl_attr(b, 2, d->broadcast, d->addr_len);   /* IFLA_ADDRESS, IFLA_BROADCAST */
@@ -235,7 +244,7 @@ static void link_fill(struct nl_builder* b, struct netdev* d, uint16_t type, uin
     uint64_t stats64[24] = {s.rx_packets, s.tx_packets, s.rx_bytes, s.tx_bytes, s.rx_errors, s.tx_errors, s.rx_dropped, s.tx_dropped, s.multicast, s.collisions};
     stats64[23] = s.rx_nohandler;
     nl_attr(b, 23, stats64, sizeof(stats64));                                         /* IFLA_STATS64 */
-    if (d->kind[0]) { nl_nest_begin(b, 18); nl_attr_string(b, 1, d->kind); nl_nest_end(b); }   /* IFLA_LINKINFO / IFLA_INFO_KIND */
+    if (!veth_bridge_fill(b, d) && d->kind[0]) { nl_nest_begin(b, 18); nl_attr_string(b, 1, d->kind); nl_nest_end(b); }   /* IFLA_LINKINFO / IFLA_INFO_KIND (net3b: veth/bridge in veth.c) */
     nl_nest_begin(b, 26);                                                             /* IFLA_AF_SPEC */
     nl_nest_begin(b, AF_INET); { int32_t conf[33] = {0}; conf[0] = d->ipv4_forwarding; conf[3] = 1; conf[6] = 1; conf[8] = d->rp_filter;
         nl_attr(b, 1, conf, sizeof(conf)); } nl_nest_end(b);                         /* IFLA_INET_CONF */
@@ -400,13 +409,31 @@ static void dump_addrs(struct netlink_socket* nl, const struct nlmsghdr* rq, uin
             for (struct inet6_ifaddr* a = d->addrs6; a; a = a->next) { addr6_fill(b, d, a, RTM_NEWADDR, NLM_F_MULTI, rq->seq, nl->portid); send_raw(nl, b); }
     }
 }
+/* net3b: dumps in Linux's order (fib trie / fib6 walk: by table, then destination, shorter prefix first), not in the
+ * order the routes were added - scripts read `ip route | head -1` for the default route (podman/docker containers). */
+static int route_order(const struct route* a, const struct route* b) {
+    if (a->family != b->family) return a->family < b->family ? -1 : 1;
+    if (a->table != b->table) return a->table < b->table ? -1 : 1;
+    int c = memcmp(a->dst.b, b->dst.b, 16); if (c) return c;
+    if (a->plen != b->plen) return a->plen < b->plen ? -1 : 1;
+    return a->metric < b->metric ? -1 : a->metric > b->metric ? 1 : 0;
+}
 static void dump_routes(struct netlink_socket* nl, const struct nlmsghdr* rq, uint8_t family, uint32_t table, struct nl_builder* b) {
-    uint64_t now = native_clock_ns();
+    uint64_t now = native_clock_ns(); unsigned count = 0;
+    for (const struct route* r = routes; r; r = r->next) count++;
+    const struct route** order = count && count <= 8192 ? (void*)arena_alloc((uint64_t)count * sizeof(*order)) : NULL;
+    unsigned n = 0;
     for (const struct route* r = routes; r; r = r->next) {
         if ((family && r->family != family) || (table && r->table != table)) continue;
         if (r->expires_ns && r->expires_ns <= now) continue;
-        route_fill(b, r, RTM_NEWROUTE, NLM_F_MULTI, rq->seq, nl->portid, 0); send_raw(nl, b);
+        if (!order) { route_fill(b, r, RTM_NEWROUTE, NLM_F_MULTI, rq->seq, nl->portid, 0); send_raw(nl, b); continue; }   /* (no memory: list order) */
+        unsigned at = n++;   /* insertion sort: stable, the list is short */
+        while (at && route_order(order[at - 1], r) > 0) { order[at] = order[at - 1]; at--; }
+        order[at] = r;
     }
+    if (!order) return;
+    for (unsigned i = 0; i < n; i++) { route_fill(b, order[i], RTM_NEWROUTE, NLM_F_MULTI, rq->seq, nl->portid, 0); send_raw(nl, b); }
+    arena_free((uint64_t)order, (uint64_t)count * sizeof(*order));
 }
 static void dump_neighbours(struct netlink_socket* nl, const struct nlmsghdr* rq, uint8_t family, unsigned index, struct nl_builder* b) {
     for (struct neighbour* n = neighbours; n; n = n->next) {
@@ -451,28 +478,61 @@ static int parse_inet(uint8_t family, const struct nl_attr_view* a, struct ip6a*
 int tun_create_netlink(const char* name, const struct nl_attr_view* data, unsigned data_length, struct netdev** out);
 int wireguard_create(const char* name, struct netdev** out);
 int dummy_create(const char* name, struct netdev** out);
+/* net3b: IFLA_NET_NS_PID (19) / IFLA_NET_NS_FD (28): the namespace a link is created in or moved to (NULL: none given);
+ * CAP_NET_ADMIN over its owner is required too. */
+static struct net* link_target_net(const struct nl_attr_view* a, int* error) {
+    *error = 0;
+    struct net* target = a[28].present ? netns_from_fd((int)nl_u32(&a[28]), error) : a[19].present ? netns_from_pid(nl_u32(&a[19]), error) : NULL;
+    if (target && !admin_over(target)) { *error = -1; return NULL; }
+    return target;
+}
+static int new_link_in(struct netlink_socket* nl, const struct nlmsghdr* rq, const uint8_t* p, unsigned n, bool create_allowed, struct netdev* known);
 static int new_link(struct netlink_socket* nl, const struct nlmsghdr* rq, const uint8_t* p, unsigned n, bool create_allowed) {
+    if (n < 16) return -22;
+    int32_t index; memcpy(&index, p + 4, 4);
+    struct nl_attr_view a[64]; if (!nl_parse(p + 16, n - 16, a, 63)) return -22;
+    char name[IFNAMSIZ + 1] = {0}; bool named = nl_string(&a[3], name, sizeof(name));
+    struct netdev* d = index > 0 ? netdev_by_index((unsigned)index) : named && strlen(name) < IFNAMSIZ ? netdev_by_name(name) : NULL;
+    int error; struct net* target = link_target_net(a, &error); if (error) return error;
+    if (!target || target == net_cur || (index > 0 && !d)) return new_link_in(nl, rq, p, n, create_allowed, NULL);
+    if (d) {   /* IFLA_NET_NS_*: the interface moves first (`ip link set X netns N [name Y]`), the rest applies there */
+        if (create_allowed && (rq->flags & NLM_F_EXCL) && (rq->flags & NLM_F_CREATE)) return -17;   /* (RTM_SETLINK ignores both) */
+        if ((error = netdev_move_net(d, target, NULL))) return error;
+    } else if (!(rq->flags & NLM_F_CREATE) || !create_allowed) return -19;
+    /* ...or a new link is made directly in that namespace (`ip link add X netns N type ...`) */
+    struct net* previous = net_enter(target); error = new_link_in(nl, rq, p, n, create_allowed, d); net_leave(previous);
+    return error;
+}
+static int new_link_in(struct netlink_socket* nl, const struct nlmsghdr* rq, const uint8_t* p, unsigned n, bool create_allowed, struct netdev* known) {
     (void)nl;
     if (n < 16) return -22;
     int32_t index; memcpy(&index, p + 4, 4); uint32_t flags, change; memcpy(&flags, p + 8, 4); memcpy(&change, p + 12, 4);
     struct nl_attr_view a[64]; if (!nl_parse(p + 16, n - 16, a, 63)) return -22;
     char name[IFNAMSIZ + 1] = {0}; bool named = nl_string(&a[3], name, sizeof(name));
     if (named && strlen(name) >= IFNAMSIZ) return -22;
-    struct netdev* d = index > 0 ? netdev_by_index((unsigned)index) : named ? netdev_by_name(name) : NULL;
+    struct netdev* d = known ? known : index > 0 ? netdev_by_index((unsigned)index) : named ? netdev_by_name(name) : NULL;
     if (index > 0 && !d) return -19;
+    if (known) index = (int32_t)known->index;   /* (moved: its index in this namespace; a name given renames it below) */
+    struct nl_attr_view info[8]; bool has_info = a[18].present && nl_parse(a[18].data, a[18].length, info, 7);
+    if (a[18].present && !has_info) return -22;
     if (!d) {
         if (!(rq->flags & NLM_F_CREATE) || !create_allowed) return -19;
-        struct nl_attr_view info[8];
-        if (!a[18].present || !nl_parse(a[18].data, a[18].length, info, 7)) return -22;
+        if (!has_info) return -22;
         char kind[16] = {0}; if (!nl_string(&info[1], kind, sizeof(kind))) return -22;
         char final[IFNAMSIZ]; int error;
         if (!strcmp(kind, "tun")) error = tun_create_netlink(named ? name : "", info, 8, &d);
         else if (!strcmp(kind, "wireguard")) { error = netdev_name_template(named ? name : "", "wg%d", final); if (!error) error = wireguard_create(final, &d); }
         else if (!strcmp(kind, "dummy")) { error = netdev_name_template(named ? name : "", "dummy%d", final); if (!error) error = dummy_create(final, &d); }
+        else if (!strcmp(kind, "veth")) { error = netdev_name_template(named ? name : "", "veth%d", final); if (!error) error = veth_newlink(final, &info[2], &d); }   /* net3b */
+        else if (!strcmp(kind, "bridge")) { error = netdev_name_template(named ? name : "", "br%d", final); if (!error) error = bridge_newlink(final, &info[2], &d); }
         else return -95;
         if (error) return error;
         rtnl_notify_link(d, RTM_NEWLINK);
-    } else if ((rq->flags & NLM_F_EXCL) && (rq->flags & NLM_F_CREATE)) return -17;
+    } else if (create_allowed && (rq->flags & NLM_F_EXCL) && (rq->flags & NLM_F_CREATE)) return -17;
+    /* net3b: only RTM_NEWLINK refuses an existing link under NLM_F_EXCL; Linux's rtnl_setlink ignores the create flags,
+     * and netavark sends its RTM_SETLINK "set up" (container lo, veths, bridge) with NLM_F_EXCL | NLM_F_CREATE */
+    else if (has_info && info[2].present && !strcmp(d->kind, "bridge")) { int error = bridge_changelink(d, &info[2]); if (error) return error; }   /* net3b */
+    if (a[10].present) { int error = bridge_set_master(d, nl_u32(&a[10])); if (error) return error; }   /* net3b: IFLA_MASTER */
     if (index > 0 && named && strcmp(name, d->name)) { int error = netdev_set_name(d, name); if (error) return error; }
     if (a[4].present) { int error = netdev_set_mtu(d, nl_u32(&a[4])); if (error) return error; }
     if (a[1].present) { int error = netdev_set_address(d, a[1].data, a[1].length); if (error) return error; }
@@ -502,7 +562,19 @@ static int del_link(const uint8_t* p, unsigned n) {
     struct netdev* d = index > 0 ? netdev_by_index((unsigned)index) : named ? netdev_by_name(name) : NULL;
     if (!d) return -19;
     if (!d->kind[0]) return -95;   /* hardware and loopback interfaces cannot be deleted */
-    return netdev_unregister(d);
+    return netdev_unregister(d);   /* (a veth takes its peer along, wherever it is: veth.c) */
+}
+/* net3b: RTM_GETNSID - the id under which the caller's namespace knows another one (NETNSA_PID 2 / NETNSA_FD 3 ->
+ * NETNSA_NSID 1). Ids are the namespaces' slots, the same seen from every namespace; the caller's own has none (-1). */
+static int get_nsid(struct netlink_socket* nl, const struct nlmsghdr* rq, const uint8_t* p, unsigned n, struct nl_builder* b) {
+    if (n < 4) return -22;
+    struct nl_attr_view a[8]; if (!nl_parse(p + 4, n - 4, a, 7)) return -22;
+    int error = -22; struct net* target = a[3].present ? netns_from_fd((int)nl_u32(&a[3]), &error) : a[2].present ? netns_from_pid(nl_u32(&a[2]), &error) : NULL;
+    if (!target) return error;
+    nl_begin(b, 88 /* RTM_NEWNSID */, 0, rq->seq, nl->portid);
+    uint8_t family[4] = {0}; nl_put(b, family, 4);
+    nl_attr32(b, 1, target == net_cur ? 0xFFFFFFFFU : target->slot);
+    nl_send(nl, b); return 1;
 }
 static void legacy_eth0_config(void) {
     /* kernel/ip.c answers ARP and accepts packets for eth0's primary address: keep it in step with netlink changes */
@@ -714,6 +786,7 @@ static void route_request(struct netlink_socket* nl, const struct nlmsghdr* rq, 
     }
     case RTM_NEWLINK: case RTM_SETLINK: error = new_link(nl, rq, p, n, type == RTM_NEWLINK); break;
     case RTM_DELLINK: error = del_link(p, n); break;
+    case RTM_GETNSID: error = get_nsid(nl, rq, p, n, b); break;   /* net3b */
     case RTM_NEWADDR: case RTM_DELADDR: error = addr_change(p, n, type == RTM_NEWADDR, rq->flags); break;
     case RTM_NEWROUTE: case RTM_DELROUTE: error = route_change(p, n, type == RTM_NEWROUTE, rq->flags); break;
     case RTM_GETROUTE: error = route_get(nl, rq, p, n, b); break;
@@ -766,9 +839,10 @@ static int64_t netlink_send(struct netlink_socket* nl, const struct iovec64* vec
 static int64_t netlink_receive(struct netlink_socket* nl, const struct iovec64* vectors, unsigned count, uint64_t total, uint64_t flags,
                                uint64_t descriptor_flags, uint64_t name, uint32_t* name_size, uint32_t* message_flags) {
     if (nl->overrun) { nl->overrun = false; return -105; }
+    uint64_t deadline = nl->receive_timeout_ns ? native_clock_ns() + nl->receive_timeout_ns : 0;
     while (!nl->head) {
         if ((flags & 0x40) || (descriptor_flags & 0x800)) return -11;
-        int error = task_wait_channel(nl); if (error) return error;
+        int error = deadline ? task_wait_until(nl, deadline) : task_wait_channel(nl); if (error) return error == -110 ? -11 : error;
         if (nl->overrun) { nl->overrun = false; return -105; }
     }
     struct nl_datagram* d = nl->head;
@@ -790,7 +864,9 @@ static int64_t netlink_receive(struct netlink_socket* nl, const struct iovec64* 
     return (flags & 0x20) ? size : amount;                                    /* MSG_TRUNC: the real length */
 }
 static int64_t netlink_io(void* object, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
-    return write ? netlink_send(object, vectors, count, total) : netlink_receive(object, vectors, count, total, 0, flags, 0, NULL, NULL);
+    struct net* previous = net_enter(((struct netlink_socket*)object)->net);   /* net3b */
+    int64_t result = write ? netlink_send(object, vectors, count, total) : netlink_receive(object, vectors, count, total, 0, flags, 0, NULL, NULL);
+    net_leave(previous); return result;
 }
 static int netlink_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) {
     (void)flags; struct netlink_socket* nl = object;
@@ -798,7 +874,9 @@ static int netlink_ioctl(void* object, uint64_t command, uint64_t argument, uint
         if (!accessible(argument, 4, true)) return -14;
         return uput32(argument, (uint32_t)(nl->head ? (int)nl->head->size : 0));
     }
-    if (((uint32_t)command & 0xFF00) == 0x8900) return netif_ioctl(command, argument);
+    if (((uint32_t)command & 0xFF00) == 0x8900) {   /* net3b: in its namespace */
+        struct net* previous = net_enter(nl->net); int result = netif_ioctl(command, argument); net_leave(previous); return result;
+    }
     return -25;
 }
 static uint32_t netlink_ready(void* object) { struct netlink_socket* nl = object; return (nl->head || nl->overrun ? 1U : 0) | (nl->overrun ? 8U : 0) | 4U; }
@@ -806,10 +884,12 @@ static void* netlink_source(void* object) { return object; }
 static void netlink_release(void* object) {
     struct netlink_socket* nl = object;
     for (struct netlink_socket** link = &sockets; *link; link = &(*link)->next) if (*link == nl) { *link = nl->next; break; }
+    struct net* net = nl->net, *previous = net_enter(net);                     /* net3b */
     if (nl->protocol == NETLINK_GENERIC) nl80211_socket_closed(nl);          /* Wi-Fi frame registrations, socket owners */
     { void nf_socket_closed(const void* nl); nf_socket_closed(nl); }          /* stab3: its unfinished nf_tables batch */
     while (nl->head) { struct nl_datagram* d = nl->head; nl->head = d->next; arena_free((uint64_t)d, d->charge); }
     page_free((uint64_t)nl);
+    net_leave(previous); net_release(net);
 }
 static void netlink_stat(void* object, struct linux_stat* stat) {
     memset(stat, 0, sizeof(*stat)); stat->dev = 4; stat->ino = ((struct netlink_socket*)object)->id; stat->nlink = 1; stat->mode = 0140777;
@@ -842,8 +922,9 @@ static int create(uint64_t type, uint64_t protocol) {
     struct netlink_socket* nl = (void*)page_alloc(); if (!nl) return -12;
     _Static_assert(sizeof(struct netlink_socket) <= 4096, "netlink socket page");
     memset(nl, 0, sizeof(*nl)); nl->id = ++next_id; nl->protocol = (int)protocol; nl->receive_buffer = nl->send_buffer = 212992;
+    nl->net = net_cur; net_retain(nl->net);   /* net3b: the creator's namespace */
     int fd = fd_create_object(&netlink_operations, nl, (type & 0x800) | (type & 0x80000) | 2, "socket:[netlink]");
-    if (fd < 0) page_free((uint64_t)nl); else { nl->next = sockets; sockets = nl; }
+    if (fd < 0) { net_release(nl->net); page_free((uint64_t)nl); } else { nl->next = sockets; sockets = nl; }
     return fd;
 }
 static bool group_allowed(struct netlink_socket* nl, unsigned group) {
@@ -858,6 +939,7 @@ int64_t netlink_call(struct registers* r) {
     uint64_t descriptor_flags = fd_status_flags(description);
     int64_t result;
     fd_pin(description);
+    struct net* previous = net_enter(nl->net);                                  /* net3b: in the socket's namespace */
     switch (r->rax) {
     case 49: {                                                                  /* bind */
         struct sockaddr_nl name; result = name_load(r->rsi, r->rdx, &name); if (result) break;
@@ -940,6 +1022,13 @@ int64_t netlink_call(struct registers* r) {
             if (value > 0x3FFFFFFF) value = 0x3FFFFFFF;
             if (option == 8 || option == 33) nl->receive_buffer = value * 2 < 2304 ? 2304 : value * 2; else nl->send_buffer = value * 2 < 4608 ? 4608 : value * 2;
             result = 0;
+        } else if (level == 1 && (option == 20 || option == 21 || option == 66 || option == 67)) {   /* net3b: SO_RCVTIMEO/SO_SNDTIMEO (_OLD/_NEW) */
+            if (r->r8 < 16 || !accessible(r->r10, 16, false)) { result = r->r8 < 16 ? -22 : -14; break; }
+            int64_t tv[2]; copy_from_user(tv, (void*)r->r10, 16);
+            if (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000) { result = -33; break; }   /* EDOM, as Linux sock_set_timeout */
+            uint64_t ns = (uint64_t)tv[0] > 18000000000ULL ? 0 : (uint64_t)tv[0] * 1000000000ULL + (uint64_t)tv[1] * 1000ULL;
+            if (option == 20 || option == 66) nl->receive_timeout_ns = ns;       /* (send never blocks here) */
+            result = 0;
         } else if (level == 1 && option == 16) {                               /* SO_PASSCRED */
             if (r->r8 < 4 || !accessible(r->r10, 4, false)) { result = r->r8 < 4 ? -22 : -14; break; }
             nl->passcred = uget32(r->r10) != 0; result = 0;
@@ -974,6 +1063,13 @@ int64_t netlink_call(struct registers* r) {
             if (n) copy_to_user((void*)r->r10, groups, n);
             uput32(r->r8, 8); result = 0; break;
         }
+        if (level == 1 && (option == 20 || option == 66 || option == 21 || option == 67)) {   /* net3b: SO_RCVTIMEO/SO_SNDTIMEO */
+            uint64_t ns = option == 20 || option == 66 ? nl->receive_timeout_ns : 0; int64_t tv[2] = {(int64_t)(ns / 1000000000ULL), (int64_t)(ns % 1000000000ULL / 1000ULL)};
+            if (!accessible(r->r8, 4, true)) { result = -14; break; }
+            int32_t capacity = (int32_t)uget32(r->r8); if (capacity < 16) { result = -22; break; }
+            if (!accessible(r->r10, 16, true)) { result = -14; break; }
+            copy_to_user((void*)r->r10, tv, 16); uput32(r->r8, 16); result = 0; break;
+        }
         if (level == 1 && option == 8) value = nl->receive_buffer;
         else if (level == 1 && option == 7) value = nl->send_buffer;
         else if (level == 1 && option == 3) value = 3;                          /* SO_TYPE: SOCK_RAW */
@@ -993,6 +1089,7 @@ int64_t netlink_call(struct registers* r) {
     case 43: case 288: case 50: result = -95; break;                            /* accept, listen */
     default: result = -95;
     }
+    net_leave(previous);
     fd_unpin(description);
     return result;
 }
@@ -1010,5 +1107,7 @@ void netlink_uevent(const char* message, unsigned length) {
  * the device's link_up): update eth0 now - netdev_set_carrier sends RTM_NEWLINK (RTNLGRP_LINK, IFLA_CARRIER) and
  * reruns IPv6 DAD/router solicitation when the link returns (netdev_poll would notice on its next round anyway). */
 void netlink_link_changed(void) {
+    struct net* previous = net_enter(&init_net);   /* net3b: eth0 is the initial namespace's */
     if (netdev_eth0 && netdev_eth0->hw && netdev_eth0->hw->link_up != netdev_eth0->carrier) netdev_set_carrier(netdev_eth0, netdev_eth0->hw->link_up);
+    net_leave(previous);
 }

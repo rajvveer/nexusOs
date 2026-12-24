@@ -143,9 +143,7 @@ try:
     def want(name, pattern, what):
         line = probes.get(name, '')
         if re.search(pattern, line): return
-        if name.startswith('fp-run') and 'Failed RTM_NEWADDR' in line:   # bubblewrap --unshare-net: needs per-namespace loopback
-            print('GAP %s: network namespaces are a slot only (bubblewrap cannot set up the new namespace\'s lo) - %s' % (name, what), flush=True)
-            return
+        # (net3b: bubblewrap's --unshare-net sets up its namespace's own lo now - a failure there is a failure)
         failures.append('%s: %s (%s)' % (name, line[:300] or 'missing', what))
     want('install', r'^rc=0', 'apt-get install fuse3')
     want('fetched', '^' + pin['sha256'], 'the AppImage arrived intact')

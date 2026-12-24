@@ -1,5 +1,6 @@
 /* AF_PACKET sockets (Linux packet(7)) for tcpdump/libpcap, DHCP clients and other raw link-layer users.
- * socket(AF_PACKET, SOCK_RAW | SOCK_DGRAM, htons(protocol)) needs CAP_NET_RAW in the initial user namespace.
+ * socket(AF_PACKET, SOCK_RAW | SOCK_DGRAM, htons(protocol)) needs CAP_NET_RAW over the owner of the caller's network
+ * namespace; a socket sees and sends on the interfaces of the namespace it was created in (net3b).
  * - bind(sockaddr_ll): protocol (ETH_P_ALL sees outgoing frames too) and interface; protocol 0 receives nothing.
  * - SOCK_RAW carries whole frames (the Ethernet header included), SOCK_DGRAM the network-layer packet with the
  *   link address in sockaddr_ll (sendto builds the header from sll_addr / sll_protocol).
@@ -10,7 +11,11 @@
  *   PACKET_STATISTICS (tpacket_stats / tpacket_stats_v3, reset on read), SIOCGSTAMP(NS), FIONREAD.
  * - memory-mapped receive rings: PACKET_VERSION TPACKET_V1/V2/V3, PACKET_RESERVE, PACKET_HDRLEN, PACKET_RX_RING
  *   and mmap() of the ring (pinned pages of a shared-memory file); TPACKET_V3 blocks retire when full or after
- *   tp_retire_blk_tov ms (packet_poll). PACKET_TX_RING, PACKET_FANOUT and PACKET_VNET_HDR are not supported.
+ *   tp_retire_blk_tov ms (packet_poll). PACKET_TX_RING and PACKET_FANOUT are not supported.
+ * - PACKET_VNET_HDR (SOCK_RAW, net3b): a struct virtio_net_hdr before every frame read (recv and rings: no offloads,
+ *   so it is all zero) and expected before every frame sent (NEEDS_CSUM completed here, GSO refused with EINVAL); a
+ *   ring frame whose network offset no longer fits the 16-bit tp_net (PACKET_RESERVE + header) is dropped (Linux,
+ *   CVE-2020-14386).
  * Every network-layer hook runs under the kernel lock, as the socket calls do. */
 #include "netdev.h"
 #include "nlmsg.h"
@@ -46,6 +51,7 @@ struct membership { unsigned ifindex, count; uint16_t type, alen; uint8_t addres
 struct packet_socket {
     struct packet_socket* next;
     uint64_t id;
+    bool vnet_hdr;                 /* net3b: PACKET_VNET_HDR (SOCK_RAW) */
     unsigned type;                 /* 3 SOCK_RAW, 2 SOCK_DGRAM */
     uint16_t protocol;             /* network byte order, 0: not receiving */
     unsigned ifindex;
@@ -67,6 +73,7 @@ struct packet_socket {
     uint64_t block_opened_ns, block_first_ns, block_last_ns;
     bool block_open, frozen;
     unsigned maps;
+    struct net* net;               /* net3b: its network namespace (a reference) */
 };
 static struct packet_socket* sockets;
 static uint64_t next_id;
@@ -222,13 +229,13 @@ static int ring_setup(struct packet_socket* s, const struct tpacket_req3* req) {
     if (s->maps) return -16;                                    /* EBUSY while mapped */
     if (!req->block_nr) { ring_free(s); return 0; }             /* tp_block_nr 0 tears the ring down */
     if (s->ring) return -16;
-    if (!req->block_size || req->block_size % PAGE || req->block_size > (1U << 22)) return -22;
+    if (!req->block_size || req->block_size % PAGE || req->block_size > (1U << 25)) return -22;   /* (Linux: vmalloc for big blocks) */
     if (req->frame_size < hdrlen_of(s->version) + s->reserve || req->frame_size % 16 || req->frame_size > req->block_size) return -22;
     uint64_t pages = (uint64_t)req->block_size / PAGE * req->block_nr;
     if (pages > RING_MAX_PAGES) return -12;
     uint64_t frames_per_block = req->block_size / req->frame_size;
     if ((uint64_t)req->frame_nr != frames_per_block * req->block_nr) return -22;
-    if (s->version == 2 && (req->sizeof_priv > req->block_size / 2 || req->feature_req_word)) return -22;
+    if (s->version == 2 && req->sizeof_priv > req->block_size / 2) return -22;   /* (tp_feature_req_word: FILL_RXHASH leaves tp_rxhash 0 - no hash here) */
     struct memory_file* file = memory_file_create(2); if (!file) return -12;
     file->size = pages * PAGE; file->seals |= 16;               /* (hole punching refused: the pages stay pinned) */
     uint64_t* list = (void*)arena_alloc((pages * 8 + PAGE - 1) & ~(uint64_t)(PAGE - 1));
@@ -281,11 +288,14 @@ static bool block_ready(struct packet_socket* s, uint64_t now) {
     if (ring_read32(s, block_offset_of(s, s->block) + 8) != TP_STATUS_KERNEL) { if (!s->frozen) s->freeze++; s->frozen = true; return false; }
     s->frozen = false; block_open(s, now); return true;
 }
+static const uint8_t vnet_zero[10];   /* net3b: struct virtio_net_hdr without offloads */
 static void ring_deliver(struct packet_socket* s, const uint8_t* data, unsigned length, unsigned original, unsigned maclen,
                          const struct sockaddr_ll* sll, uint64_t stamp) {
     unsigned hdrlen = hdrlen_of(s->version), macoff, netoff;
     if (s->type == 2) { netoff = align16(hdrlen) + 16 + s->reserve; macoff = netoff; }
-    else { netoff = align16(hdrlen + (maclen < 16 ? 16 : maclen)) + s->reserve; macoff = netoff - maclen; }
+    else { netoff = align16(hdrlen + (maclen < 16 ? 16 : maclen)) + s->reserve + (s->vnet_hdr ? 10 : 0); macoff = netoff - maclen; }
+    if (netoff > 0xFFFF) { s->drops++; return; }   /* net3b: tp_mac/tp_net are 16 bits (Linux tpacket_rcv) */
+    bool vnet = s->vnet_hdr && s->type == 3;      /* net3b: a zero virtio_net_hdr right before the frame */
     unsigned frame = s->req.frame_size, snap = length;
     if (macoff + snap > frame) snap = macoff < frame ? frame - macoff : 0;
     uint32_t status = TP_STATUS_USER | (snap < original ? TP_STATUS_COPY : 0) | (s->drops ? TP_STATUS_LOSING : 0);
@@ -307,6 +317,7 @@ static void ring_deliver(struct packet_socket* s, const uint8_t* data, unsigned 
         h[6] = macoff | (uint32_t)netoff << 16;   /* tp_mac, tp_net */
         ring_write(s, at, h, 48);
         ring_write(s, at + 48, sll, sizeof(*sll));
+        if (vnet) ring_write(s, at + macoff - 10, vnet_zero, 10);
         ring_write(s, at + macoff, data, snap);
         s->prev_packet = s->block_offset; s->block_offset += need; s->block_packets++;
         if (!s->block_first_ns) s->block_first_ns = stamp;
@@ -326,6 +337,7 @@ static void ring_deliver(struct packet_socket* s, const uint8_t* data, unsigned 
         ring_write(s, at + 8, h, 20);
         ring_write(s, at + 32, sll, sizeof(*sll));
     }
+    if (vnet) ring_write(s, at + macoff - 10, vnet_zero, 10);
     ring_write(s, at + macoff, data, snap);
     ring_write32(s, at, status);
     s->head_frame = (s->head_frame + 1) % s->req.frame_nr; s->packets++;
@@ -350,7 +362,7 @@ void packet_tap(struct netdev* dev, const uint8_t* frame, unsigned length, uint8
     uint64_t stamp = 0;
 
     for (struct packet_socket* s = sockets; s; s = s->next) {
-        if (!s->protocol || s->closed) continue;
+        if (!s->protocol || s->closed || s->net != dev->net) continue;   /* net3b: its namespace's interfaces only */
         uint16_t wanted = be16((const uint8_t*)&s->protocol);
         if (wanted != ETH_P_ALL && (outgoing || wanted != protocol)) continue;   /* only ETH_P_ALL taps see transmissions */
         if (s->ifindex && s->ifindex != dev->index) continue;
@@ -393,6 +405,7 @@ static void membership_apply(struct netdev* dev, const struct membership* m, int
 void packet_dev_down(struct netdev* dev) {
     /* an unregistered interface: bound sockets report ENETDOWN, memberships on it go */
     for (struct packet_socket* s = sockets; s; s = s->next) {
+        if (s->net != dev->net) continue;   /* net3b */
         if (s->ifindex == dev->index && !dev->present) { s->error = 100; wake(s); }
         if (dev->present) continue;
         for (unsigned i = 0; i < MEMBERSHIPS; i++) if (s->members[i].count && s->members[i].ifindex == dev->index) {
@@ -437,6 +450,7 @@ static void packet_release(void* object) {
     struct packet_socket* s = object;
     for (struct packet_socket** link = &sockets; *link; link = &(*link)->next) if (*link == s) { *link = s->next; break; }
     packet_socket_count--;
+    struct net* net = s->net, *previous = net_enter(net);   /* net3b: its memberships are on its namespace's interfaces */
     for (unsigned i = 0; i < MEMBERSHIPS; i++) if (s->members[i].count) {
         struct netdev* dev = netdev_by_index(s->members[i].ifindex);
         while (dev && s->members[i].count) { membership_apply(dev, &s->members[i], -1); s->members[i].count--; }
@@ -445,6 +459,7 @@ static void packet_release(void* object) {
     if (s->filter) net_free(s->filter, s->filter_length * sizeof(struct sock_filter));
     ring_free(s);
     net_free(s, sizeof(*s));
+    net_leave(previous); net_release(net);
 }
 static void packet_stat(void* object, struct linux_stat* stat) {
     memset(stat, 0, sizeof(*stat)); stat->dev = 4; stat->ino = 0x50000000ULL + ((struct packet_socket*)object)->id; stat->nlink = 1; stat->mode = 0140777;
@@ -455,7 +470,9 @@ static int64_t packet_send(struct packet_socket* s, const struct iovec64* vector
 static int64_t packet_receive(struct packet_socket* s, const struct iovec64* vectors, unsigned count, uint64_t total, uint64_t flags,
                               uint64_t descriptor_flags, struct message64* message, uint64_t name, uint32_t* name_size);
 static int64_t packet_io(void* object, const struct iovec64* vectors, unsigned count, uint64_t total, bool write, uint64_t flags) {
-    return write ? packet_send(object, vectors, count, total, NULL) : packet_receive(object, vectors, count, total, 0, flags, NULL, 0, NULL);
+    struct net* previous = net_enter(((struct packet_socket*)object)->net);   /* net3b */
+    int64_t result = write ? packet_send(object, vectors, count, total, NULL) : packet_receive(object, vectors, count, total, 0, flags, NULL, 0, NULL);
+    net_leave(previous); return result;
 }
 static int packet_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) {
     (void)flags; struct packet_socket* s = object;
@@ -470,7 +487,9 @@ static int packet_ioctl(void* object, uint64_t command, uint64_t argument, uint6
         if ((uint32_t)command == 0x8906) t[1] /= 1000;
         return copy_to_user((void*)argument, t, 16) ? -14 : 0;
     }
-    if (((uint32_t)command & 0xFF00) == 0x8900) return netif_ioctl(command, argument);
+    if (((uint32_t)command & 0xFF00) == 0x8900) {   /* net3b: in its namespace */
+        struct net* previous = net_enter(s->net); int result = netif_ioctl(command, argument); net_leave(previous); return result;
+    }
     return -25;
 }
 static const struct object_operations packet_operations = {packet_io, packet_ioctl, packet_ready, packet_source, packet_release, packet_stat};
@@ -491,6 +510,14 @@ static int64_t packet_send(struct packet_socket* s, const struct iovec64* vector
     if (!(dev->flags & IFF_UP)) return -100;
     uint16_t protocol = to && to->protocol ? be16((const uint8_t*)&to->protocol) : be16((const uint8_t*)&s->protocol);
     unsigned maclen = header_length(dev), limit = dev->mtu + (s->type == 3 ? maclen : 0);
+    /* net3b: PACKET_VNET_HDR - a struct virtio_net_hdr {flags, gso_type, hdr_len, gso_size, csum_start, csum_offset} leads */
+    uint8_t vnet[10] = {0}; unsigned skip = 0;
+    if (s->vnet_hdr) {
+        if (total < 10) return -22;
+        if (!iov_access(vectors, count, 0, 10, false)) return -14;
+        iov_copy(vectors, count, 0, vnet, 10, true); skip = 10; total -= 10;
+        if (vnet[1] != 0 || (vnet[0] & ~3U)) return -22;   /* GSO (no segmentation offload here) or unknown flags */
+    }
     if (total > limit) return -90;
     if (s->type == 3 && total < maclen) return -22;
     if (s->type == 2 && dev->type == ARPHRD_ETHER && (!to || to->halen < 6)) return -22;   /* the destination address */
@@ -498,9 +525,14 @@ static int64_t packet_send(struct packet_socket* s, const struct iovec64* vector
     uint8_t* frame = big ? (void*)arena_alloc(ETH_HEADER_LEN + 65536) : small; if (!frame) return -12;
     unsigned at = 0;
     if (s->type == 2 && maclen) { memcpy(frame, to->addr, 6); memcpy(frame + 6, dev->addr, 6); put16(frame + 12, protocol); at = ETH_HEADER_LEN; }
-    if (total && !iov_access(vectors, count, 0, total, false)) { if (big) arena_free((uint64_t)frame, ETH_HEADER_LEN + 65536); return -14; }
-    if (total) iov_copy(vectors, count, 0, frame + at, (unsigned)total, true);    /* (true: from user memory) */
+    if (total && !iov_access(vectors, count, skip, total, false)) { if (big) arena_free((uint64_t)frame, ETH_HEADER_LEN + 65536); return -14; }
+    if (total) iov_copy(vectors, count, skip, frame + at, (unsigned)total, true);    /* (true: from user memory) */
     unsigned length = at + (unsigned)total;
+    if (vnet[0] & 1) {   /* VIRTIO_NET_HDR_F_NEEDS_CSUM: the one's complement sum from csum_start, stored at +csum_offset */
+        unsigned start = vnet[6] | (unsigned)vnet[7] << 8, offset = vnet[8] | (unsigned)vnet[9] << 8;
+        if (start > length || offset + 2 > length - start) { if (big) arena_free((uint64_t)frame, ETH_HEADER_LEN + 65536); return -22; }
+        uint16_t sum = net_fold(net_sum(0, frame + start, length - start)); put16(frame + start + offset, sum ? sum : 0xFFFF);
+    }
     if (maclen && s->type == 3) protocol = be16(frame + 12);
     if (!maclen && !protocol && length) protocol = (frame[0] >> 4) == 6 ? ETH_TYPE_IPV6 : ETH_TYPE_IPV4;
     struct packet_socket* saved = sending; sending = s;
@@ -508,7 +540,7 @@ static int64_t packet_send(struct packet_socket* s, const struct iovec64* vector
     sending = saved;
     if (big) arena_free((uint64_t)frame, ETH_HEADER_LEN + 65536);
     if (result == -11) return -105;
-    return result < 0 ? result : (int64_t)total;
+    return result < 0 ? result : (int64_t)(total + skip);
 }
 static void control_put(uint8_t* buffer, unsigned capacity, unsigned* used, int32_t level, int32_t type, const void* data, unsigned length, bool* truncated) {
     unsigned space = 16 + ((length + 7) & ~7U), needed = 16 + length;
@@ -528,9 +560,13 @@ static int64_t packet_receive(struct packet_socket* s, const struct iovec64* vec
         if (s->error) { int e = s->error; s->error = 0; return -e; }
     }
     struct pframe* p = s->head;
+    unsigned vnet = s->vnet_hdr ? 10 : 0;   /* net3b: PACKET_VNET_HDR: a zero virtio_net_hdr first (no offloads) */
+    if (total < vnet) return -22;
+    total -= vnet;
     unsigned amount = total < p->length ? (unsigned)total : p->length;
-    if (amount && !iov_access(vectors, count, 0, amount, true)) return -14;
-    if (amount) iov_copy(vectors, count, 0, p->data, amount, false);
+    if ((amount || vnet) && !iov_access(vectors, count, 0, amount + vnet, true)) return -14;
+    if (vnet) { uint8_t zero[10] = {0}; iov_copy(vectors, count, 0, zero, 10, false); }
+    if (amount) iov_copy(vectors, count, vnet, p->data, amount, false);
     if (name && name_size) {
         struct sockaddr_ll sll = {AF_PACKET, 0, (int32_t)p->ifindex, p->hatype, p->pkttype, p->halen, {0}};
         put16((uint8_t*)&sll.protocol, p->protocol); memcpy(sll.addr, p->addr, 8);
@@ -559,7 +595,7 @@ static int64_t packet_receive(struct packet_socket* s, const struct iovec64* vec
     unsigned length = p->length;
     s->last_stamp_ns = p->stamp_ns;
     if (!(flags & 2)) { s->head = p->next; if (!s->head) s->tail = NULL; frame_free(s, p); }   /* MSG_PEEK keeps it */
-    return (flags & 0x20) ? length : amount;
+    return ((flags & 0x20) ? length : amount) + vnet;
 }
 
 /* ---- socket calls ---- */
@@ -580,8 +616,9 @@ static int create(uint64_t type, uint64_t protocol) {
     struct packet_socket* s = net_alloc(sizeof(*s)); if (!s) return -12;
     memset(s, 0, sizeof(*s)); s->id = ++next_id; s->type = kind; s->protocol = (uint16_t)protocol;
     s->receive_buffer = s->send_buffer = 212992;
+    s->net = net_cur; net_retain(s->net);   /* net3b: the creator's namespace */
     int fd = fd_create_object(&packet_operations, s, (type & 0x800) | (type & 0x80000) | 2, "socket:[packet]");
-    if (fd < 0) { net_free(s, sizeof(*s)); return fd; }
+    if (fd < 0) { net_release(s->net); net_free(s, sizeof(*s)); return fd; }
     s->next = sockets; sockets = s; packet_socket_count++;
     return fd;
 }
@@ -659,7 +696,8 @@ static int set_option(struct packet_socket* s, uint64_t level, uint64_t option, 
     case 12: if (size < 4) return -22; if (s->ring) return -16; if (value > 65535) return -22; s->reserve = value; return 0;   /* PACKET_RESERVE */
     case 14: case 16: case 17: case 21: if (size < 4) return -22; return 0;   /* LOSS, TX_TIMESTAMP, TIMESTAMP, QDISC_BYPASS */
     case 23: if (size < 4) return -22; s->ignore_outgoing = value != 0; return 0;   /* PACKET_IGNORE_OUTGOING */
-    case 15: case 18: case 22: return -95;                           /* VNET_HDR, FANOUT, FANOUT_DATA */
+    case 15: if (size < 4) return -22; if (s->type != 3) return -22; if (s->ring) return -16; s->vnet_hdr = value != 0; return 0;   /* net3b: PACKET_VNET_HDR */
+    case 18: case 22: return -95;                                    /* FANOUT, FANOUT_DATA */
     }
     return -92;
 }
@@ -706,6 +744,7 @@ static int get_option(struct packet_socket* s, uint64_t level, uint64_t option, 
     case 10: return put_int(address, size_address, s->version);
     case 12: return put_int(address, size_address, s->reserve);
     case 23: return put_int(address, size_address, s->ignore_outgoing);
+    case 15: return put_int(address, size_address, s->vnet_hdr);   /* net3b */
     case 14: case 17: case 21: return put_int(address, size_address, 0);
     }
     return -92;
@@ -738,6 +777,7 @@ int64_t packet_call(struct registers* r) {
     uint64_t descriptor_flags = fd_status_flags(description);
     int64_t result;
     fd_pin(description);
+    struct net* previous = net_enter(s->net);   /* net3b: in the socket's namespace */
     switch (r->rax) {
     case 49: { struct sockaddr_ll name; result = name_load(r->rsi, r->rdx, &name); if (!result) result = bind_to(s, &name); break; }
     case 51: result = name_store(s, r->rsi, r->rdx); break;
@@ -784,6 +824,7 @@ int64_t packet_call(struct registers* r) {
     case 55: result = get_option(s, r->rsi, r->rdx, r->r10, r->r8); break;
     default: result = -95;
     }
+    net_leave(previous);
     fd_unpin(description);
     return result;
 }
@@ -792,6 +833,7 @@ int64_t packet_call(struct registers* r) {
 unsigned packet_proc_lines(char* out, unsigned capacity) {
     unsigned used = 0; out[0] = 0;
     for (struct packet_socket* s = sockets; s; s = s->next) {
+        if (s->net != net_cur) continue;   /* net3b: the reader's namespace */
         char line[128], number[24]; unsigned n = 0;
         static const char hex[] = "0123456789abcdef";
         uint64_t id = 0xffff800000000000ULL | s->id << 8;

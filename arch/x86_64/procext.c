@@ -385,6 +385,11 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         text(out, " kB\nVmRSS:\t"); padded(out, resident * 4, 8); text(out, " kB\nVmData:\t"); padded(out, data / 1024, 8);
         text(out, " kB\nVmStk:\t"); padded(out, stack / 1024, 8); text(out, " kB\nVmSwap:\t"); padded(out, swapped * 4, 8);
         text(out, " kB\nThreads:\t"); decimal(out, info.threads);
+        { struct signal_state* task_signal_state(uint32_t tid); void signals_status_masks(struct signal_state* state, uint64_t out[5]);   /* net3b */
+          static const char* const sig_lines[5] = {"\nSigPnd:\t", "\nShdPnd:\t", "\nSigBlk:\t", "\nSigIgn:\t", "\nSigCgt:\t"};
+          uint64_t masks[5]; signals_status_masks(task_signal_state(tid), masks);
+          text(out, "\nSigQ:\t0/"); decimal(out, 127551);
+          for (unsigned k = 0; k < 5; k++) { text(out, sig_lines[k]); hexadecimal(out, masks[k], 16); } }
         { struct credentials* task_credentials(uint32_t tid); bool credentials_status_caps(const struct credentials* c, uint64_t caps[5]);   /* sec3 */
           static const char* const cap_lines[5] = {"\nCapInh:\t", "\nCapPrm:\t", "\nCapEff:\t", "\nCapBnd:\t", "\nCapAmb:\t"};
           uint64_t caps[5]; bool nnp = credentials_status_caps(task_credentials(tid), caps);

@@ -11,6 +11,7 @@ static void irq_restore(uintptr_t flags) { (void)flags; }
 static bool irqs_enabled(void) { return false; }
 #define NEXUS_NATIVE64 1
 #include "../kernel/tcp.c"
+static struct net test_net; struct net* net_cur = &test_net;   /* net3b: tcp.c keeps its connections in the current network namespace */
 static unsigned allocations,sent,random_calls;
 static bool allocation_failure,entropy_failure;static uint64_t allocation_limit;
 static uint8_t last_packet[1600];static unsigned last_size;

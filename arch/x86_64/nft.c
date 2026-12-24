@@ -191,12 +191,13 @@ struct ruleset {
     uint64_t next_handle;
     uint16_t order[RULE_MAX]; unsigned ordered;   /* used rules sorted by (chain, position), rebuilt at commit */
 };
-static struct ruleset* live;         /* committed */
-static struct ruleset* work;         /* staging during a batch */
-static uint32_t generation = 1;
-static bool any_base;                /* cached: does `live` have a base chain (nf_active) */
-static bool batch_failed;            /* a message of the open batch failed: the batch must not commit */
-static const void* batch_owner;      /* the netlink socket whose batch `work` belongs to */
+/* net3b: each network namespace has its own ruleset and batch (netns.h) */
+#define live (*(struct ruleset**)&net_cur->nft_live)            /* committed */
+#define work (*(struct ruleset**)&net_cur->nft_work)            /* staging during a batch */
+#define generation (net_cur->nft_generation)
+#define any_base (net_cur->nft_any_base)                         /* cached: does `live` have a base chain (nf_active) */
+#define batch_failed (net_cur->nft_batch_failed)                 /* a message of the open batch failed: the batch must not commit */
+#define batch_owner (net_cur->nft_batch_owner)                   /* the netlink socket whose batch `work` belongs to */
 
 static void userdata_store(struct userdata* u, const struct nl_attr_view* a) {
     if (!a->present) return;
@@ -255,6 +256,69 @@ static void renumber(struct ruleset* s, unsigned chain) {
  * fwd, connlimit, ct helper/zone/label/event writes, set-based objref, dynset with per-element expressions). */
 static struct nft_set* set_find(struct ruleset* s, int table, const char* name);
 static struct nft_obj* obj_find(struct ruleset* s, unsigned table, uint32_t type, const char* name);
+/* ---- net3b: xtables compat (Linux nft_compat): the "match" and "target" expressions iptables-nft emits for extensions
+ * it has no native translation for, with the xt info blobs as Linux lays them out. The extensions docker's default
+ * bridge rules (and common iptables scripts) use are implemented: addrtype, conntrack (rev 3: state, protocol),
+ * state, comment, tcp, udp, MASQUERADE, DNAT, SNAT; anything else, or an option of these that is not implemented, is
+ * refused (EOPNOTSUPP), and NFNL_MSG_COMPAT_GET tells iptables which revisions exist. ---- */
+struct xt_ext { const char* name; uint8_t target, rev, v4only; uint16_t size; };
+static const struct xt_ext xt_exts[] = {
+    {"addrtype", 0, 1, 1, 8}, {"addrtype", 0, 0, 1, 12}, {"conntrack", 0, 3, 0, 164}, {"state", 0, 0, 0, 4},
+    {"comment", 0, 0, 0, 256}, {"tcp", 0, 0, 0, 12}, {"udp", 0, 0, 0, 10},
+    {"MASQUERADE", 1, 0, 1, 20}, {"DNAT", 1, 2, 1, 44}, {"DNAT", 1, 1, 1, 40}, {"DNAT", 1, 0, 1, 20},
+    {"SNAT", 1, 2, 1, 44}, {"SNAT", 1, 1, 1, 40}, {"SNAT", 1, 0, 1, 20},
+};
+/* The extension `name` revision `rev` (target: 1) or, rev < 0, its highest revision; NULL: none. */
+static const struct xt_ext* xt_find(const char* name, int rev, unsigned target, uint8_t family) {
+    for (unsigned i = 0; i < sizeof(xt_exts) / sizeof(xt_exts[0]); i++) {
+        const struct xt_ext* x = &xt_exts[i];
+        if (x->target != target || strcmp(x->name, name) || (x->v4only && family != 2)) continue;
+        if (rev < 0 || x->rev == rev) return x;   /* (the table lists each extension's highest revision first) */
+    }
+    return NULL;
+}
+static int xt_validate(const char* expr_name, uint8_t family, uint32_t hook, bool nat_chain, const struct nl_attr_view* d) {
+    char name[32]; unsigned target = expr_name[0] == 't';
+    if (family != 2 && family != 10) return -95;                              /* ip / ip6 tables (iptables, ip6tables) */
+    if (!d[1].present || !d[2].present || !d[3].present || !nl_string(&d[1], name, sizeof(name))) return -22;
+    uint32_t rev = nl_be32(&d[2]); const struct xt_ext* x = rev < 256 ? xt_find(name, (int)rev, target, family) : NULL;
+    if (!x) return -95;
+    unsigned length = d[3].length, aligned = (x->size + 7u) & ~7u; const uint8_t* info = d[3].data;
+    if (length != x->size && length != aligned) return -22;                    /* XT_ALIGN(matchsize), as xt_check_match */
+    if (!strcmp(name, "addrtype") && rev == 1) { uint32_t flags; memcpy(&flags, info + 4, 4); if (flags & ~3U) return -95; }   /* LIMIT_IFACE_IN/OUT */
+    if (!strcmp(name, "conntrack")) {
+        uint16_t match; memcpy(&match, info + 146, 2);
+        if (match & ~(1U | 2U | 0x2000U)) return -95;                          /* STATE, PROTO, STATE_ALIAS only */
+    }
+    if (!strcmp(name, "tcp") && info[8]) return -95;                           /* --tcp-option */
+    if (target) {
+        bool dst_hook = hook == 0 || hook == 3, src_hook = hook == 1 || hook == 4, any = hook == 5;
+        if (!nat_chain) return -95;
+        if (name[0] == 'M' && !any && hook != 4) return -95;                   /* MASQUERADE: postrouting */
+        if (name[0] == 'D' && !any && !dst_hook) return -95;                   /* DNAT: prerouting/output */
+        if (name[0] == 'S' && !any && !src_hook) return -95;                   /* SNAT: postrouting/input */
+        uint32_t flags; memcpy(&flags, info + (rev == 0 ? 4 : 0), 4);
+        if (rev == 0) { uint32_t ranges; memcpy(&ranges, info, 4); if (ranges != 1) return -22; }
+        if (flags & ~(1U | 2U | 4U | 8U | 16U)) return -95;                    /* PROTO_OFFSET, NETMAP */
+    }
+    return 0;
+}
+/* NFNL_SUBSYS_NFT_COMPAT / NFNL_MSG_COMPAT_GET: does extension NAME revision REV exist (Linux nfnl_compat_get_rcu)? */
+static int compat_get(struct netlink_socket* nl, const struct nlmsghdr* rq, const uint8_t* payload, unsigned length) {
+    struct nfgenmsg g; const uint8_t* attrs; unsigned attr_len; struct nl_attr_view a[4]; char name[32];
+    if ((rq->type & 0xFF) != 0 || !parse_nfgen(payload, length, &g, &attrs, &attr_len) || !nl_parse(attrs, attr_len, a, 3)) return -22;
+    if (!a[1].present || !a[2].present || !a[3].present || !nl_string(&a[1], name, sizeof(name))) return -22;
+    uint32_t rev = nl_be32(&a[2]), target = nl_be32(&a[3]);
+    const struct xt_ext* best = target <= 1 ? xt_find(name, -1, target, g.family) : NULL;
+    if (!best) return -22;                                                      /* no such extension (EINVAL, as Linux) */
+    if (rev > 255 || !xt_find(name, (int)rev, target, g.family)) return -93;   /* EPROTONOSUPPORT: not that revision */
+    struct nl_builder* b = (void*)arena_alloc(sizeof(*b)); if (!b) return -12;
+    nl_begin(b, (uint16_t)(11 << 8), 0, rq->seq, nl_portid(nl));
+    struct nfgenmsg reply = {g.family, 0, 0}; nl_put(b, &reply, sizeof(reply));
+    nl_attr_string(b, 1, best->name); nl_attr_be32(b, 2, best->rev); nl_attr_be32(b, 3, target);
+    nl_send(nl, b); arena_free((uint64_t)b, sizeof(*b));
+    return 0;   /* then the ACK, if asked for */
+}
 static int validate_rule(struct ruleset* s, int table, int chain, uint8_t* list, unsigned length) {
     const struct nft_chain* c = chain >= 0 ? &s->chains[chain] : NULL;
     bool nat_chain = c && (!c->base || !strcmp(c->type, "nat"));   /* base nat chains and regular chains (jump targets) */
@@ -334,6 +398,10 @@ static int validate_rule(struct ruleset* s, int table, int chain, uint8_t* list,
         }
         if (!strcmp(name, "fib")) { uint32_t result = nl_be32(&d[2]); if (result < 1 || result > 3) return -95; }
         if (!strcmp(name, "rt")) { uint32_t key = nl_be32(&d[2]); if (key > 3) return -95; }
+        if (!strcmp(name, "match") || !strcmp(name, "target")) {               /* net3b: xtables compat */
+            int error = xt_validate(name, table >= 0 ? s->tables[table].family : 0, hook, nat_chain, d); if (error) return error;
+            ok = true;
+        }
         if (!ok) return -95;
         at += (size + 3u) & ~3u;
     }
@@ -834,6 +902,8 @@ static bool element_exprs(struct eval* e, struct nft_elem* el) {
 }
 static bool fib_eval(struct eval* e, const struct nl_attr_view* d);
 static bool exthdr_eval(struct eval* e, const struct nl_attr_view* d);
+static bool xt_match_eval(struct eval* e, const struct nl_attr_view* d);
+static int xt_target_eval(struct eval* e, const struct nl_attr_view* d);
 /* Evaluate one expression; returns false to break out of the rule (no match, or a verdict). */
 static bool eval_expr(struct eval* e, const char* name, const struct nl_attr_view* d, struct nft_rule* rule, uint32_t offset) {
     unsigned avail; uint8_t* r;
@@ -1016,6 +1086,13 @@ static bool eval_expr(struct eval* e, const char* name, const struct nl_attr_vie
     }
     if (!strcmp(name, "exthdr")) return exthdr_eval(e, d);
     if (!strcmp(name, "notrack")) { e->p->untracked = true; return true; }
+    if (!strcmp(name, "match")) { if (!xt_match_eval(e, d)) { e->verdict = NFT_BREAK; return false; } return true; }   /* net3b */
+    if (!strcmp(name, "target")) {
+        int v = xt_target_eval(e, d);
+        if (v == NF_DROP) { e->verdict = NF_DROP; return false; }
+        if (v == NF_ACCEPT) { e->verdict = NF_ACCEPT; e->nat_bound = true; return false; }
+        return true;
+    }
     if (!strcmp(name, "nat") || !strcmp(name, "masq") || !strcmp(name, "redir")) {
         int v = nat_statement(e, name, d);
         if (v == NF_DROP) { e->verdict = NF_DROP; return false; }
@@ -1193,6 +1270,18 @@ static int nat_statement(struct eval* e, const char* name, const struct nl_attr_
     return error ? NF_DROP : NF_ACCEPT;
 }
 /* ---- fib: route lookups (rpfilter: fib saddr . iif oif missing; address types: fib daddr type local) ---- */
+/* The RTN_* type of an address in the current namespace: 1 unicast, 2 local, 3 broadcast, 5 multicast. */
+static uint32_t address_type(bool v6, const struct ip6a* address) {
+    uint32_t type = 1;
+    if (v6) { if (ip6a_multicast(address)) type = 5; else if (addrconf_local(address, 0, true) || ip6a_loopback(address)) type = 2; }
+    else {
+        uint32_t a = ip6a_v4(address);
+        if ((a >> 28) == 14) type = 5; else if (a == 0xFFFFFFFFU) type = 3;
+        else if (netdev_v4_local(a) || (a >> 24) == 127) type = 2;
+        else for (struct netdev* dev = netdevs; dev; dev = dev->next) for (unsigned i = 0; i < NETDEV_V4_MAX; i++) if (dev->v4[i].used && dev->v4[i].broadcast == a) type = 3;
+    }
+    return type;
+}
 static bool fib_eval(struct eval* e, const struct nl_attr_view* d) {
     struct nf_packet* p = e->p; unsigned avail; uint8_t* r = reg_ptr(e, nl_be32(&d[1]), &avail);
     uint32_t result = nl_be32(&d[2]), flags = nl_be32(&d[3]);
@@ -1201,14 +1290,7 @@ static bool fib_eval(struct eval* e, const struct nl_attr_view* d) {
     const uint8_t* field = p->data + (v6 ? ((flags & 1) ? 8 : 24) : ((flags & 1) ? 12 : 16));
     if (v6) memcpy(address.b, field, 16); else address = ip6a_from4(be32(field));
     if (result == 3) {   /* ADDRTYPE (RTN_*) */
-        uint32_t type = 1;
-        if (v6) { if (ip6a_multicast(&address)) type = 5; else if (addrconf_local(&address, 0, true) || ip6a_loopback(&address)) type = 2; }
-        else {
-            uint32_t a = ip6a_v4(&address);
-            if ((a >> 28) == 14) type = 5; else if (a == 0xFFFFFFFFU) type = 3;
-            else if (netdev_v4_local(a) || (a >> 24) == 127) type = 2;
-            else for (struct netdev* dev = netdevs; dev; dev = dev->next) for (unsigned i = 0; i < NETDEV_V4_MAX; i++) if (dev->v4[i].used && dev->v4[i].broadcast == a) type = 3;
-        }
+        uint32_t type = address_type(v6, &address);
         if (flags & 32) type = type != 0;
         memcpy(r, &type, 4); return true;
     }
@@ -1221,6 +1303,76 @@ static bool fib_eval(struct eval* e, const struct nl_attr_view* d) {
     if (result == 1) { uint32_t index = found ? found->index : 0; if (flags & 32) index = index != 0; memcpy(r, &index, 4); }
     else if (found) strncpy((char*)r, found->name, avail < 16 ? avail : 16);
     return true;
+}
+/* ---- net3b: xtables compat evaluation (xt_validate checked names, revisions, sizes and options at load time) ---- */
+static uint32_t xt_state_bit(const struct nf_packet* p, bool conntrack_match) {
+    if (p->untracked) return conntrack_match ? 1u << 8 : 1u << 6;                 /* XT_CONNTRACK_STATE_UNTRACKED / XT_STATE_UNTRACKED */
+    if (!p->ct) return 1u << 0;                                                  /* INVALID */
+    uint32_t bit = conntrack_state_bits(p);
+    if (conntrack_match) { uint32_t status = conntrack_status(p); if (status & (1u << 4)) bit |= 1u << 6; if (status & (1u << 5)) bit |= 1u << 7; }   /* XT_CONNTRACK_STATE_SNAT, _DNAT (IPS_SRC_NAT, IPS_DST_NAT) */
+    return bit;
+}
+static bool xt_ports(const struct nf_packet* p, uint8_t proto, const uint8_t* info, uint8_t inv_src, uint8_t inv_dst, uint8_t invflags) {
+    if (p->l4_proto != proto || p->fragment || p->l4_offset + (proto == IPPROTO_TCP ? 14u : 4u) > p->length) return false;
+    uint16_t range[4]; memcpy(range, info, 8);
+    uint16_t sport = be16(p->data + p->l4_offset), dport = be16(p->data + p->l4_offset + 2);
+    if (((sport >= range[0] && sport <= range[1]) ^ ((invflags & inv_src) != 0)) == 0) return false;
+    return ((dport >= range[2] && dport <= range[3]) ^ ((invflags & inv_dst) != 0)) != 0;
+}
+static bool xt_match_eval(struct eval* e, const struct nl_attr_view* d) {
+    const struct nf_packet* p = e->p; char name[32] = ""; nl_string(&d[1], name, sizeof(name));
+    uint32_t rev = nl_be32(&d[2]); const uint8_t* info = d[3].data;
+    if (!strcmp(name, "comment")) return true;
+    if (!strcmp(name, "addrtype")) {   /* rev 0: u16 source, dest, u32 invert_source, invert_dest; rev 1: u16 source, dest, u32 flags */
+        uint16_t source, dest; uint32_t a, b; memcpy(&source, info, 2); memcpy(&dest, info + 2, 2); memcpy(&a, info + 4, 4);
+        bool inv_src, inv_dst;
+        if (rev == 0) { memcpy(&b, info + 8, 4); inv_src = a != 0; inv_dst = b != 0; } else { inv_src = (a & 1) != 0; inv_dst = (a & 2) != 0; }
+        bool v6 = p->family == AF_INET6; struct ip6a s, t;
+        if (v6) { memcpy(s.b, p->data + 8, 16); memcpy(t.b, p->data + 24, 16); } else { s = ip6a_from4(be32(p->data + 12)); t = ip6a_from4(be32(p->data + 16)); }
+        if (source && ((((1u << address_type(v6, &s)) & source) != 0) ^ inv_src) == 0) return false;
+        if (dest && ((((1u << address_type(v6, &t)) & dest) != 0) ^ inv_dst) == 0) return false;
+        return true;
+    }
+    if (!strcmp(name, "state")) { uint32_t mask; memcpy(&mask, info, 4); return (mask & xt_state_bit(p, false)) != 0; }
+    if (!strcmp(name, "conntrack")) {   /* xt_conntrack_mtinfo3: l4proto at 136, match_flags 146, invert_flags 148, state_mask 150 */
+        uint16_t l4proto, match, invert, state; memcpy(&l4proto, info + 136, 2); memcpy(&match, info + 146, 2); memcpy(&invert, info + 148, 2); memcpy(&state, info + 150, 2);
+        if (match & (1u | 0x2000u)) { if (((state & xt_state_bit(p, true)) != 0) == ((invert & 1u) != 0)) return false; }
+        if (!p->ct) return (match & (1u | 0x2000u)) != 0;
+        if ((match & 2u) && ((p->l4_proto == l4proto) == ((invert & 2u) != 0))) return false;
+        return true;
+    }
+    if (!strcmp(name, "tcp")) {   /* xt_tcp: spts[2], dpts[2], option, flg_mask, flg_cmp, invflags (1 sport, 2 dport, 4 flags) */
+        if (!xt_ports(p, IPPROTO_TCP, info, 1, 2, info[11])) return false;
+        uint8_t flags = p->data[p->l4_offset + 13];
+        return (((flags & info[9]) == info[10]) ^ ((info[11] & 4) != 0)) != 0;
+    }
+    if (!strcmp(name, "udp")) return xt_ports(p, IPPROTO_UDP, info, 1, 2, info[8]);   /* xt_udp: spts[2], dpts[2], invflags */
+    return false;
+}
+/* MASQUERADE / DNAT / SNAT (rev 0: nf_nat_ipv4_multi_range_compat; 1: nf_nat_range; 2: nf_nat_range2), as nat_statement */
+static int xt_target_eval(struct eval* e, const struct nl_attr_view* d) {
+    struct nf_packet* p = e->p; char name[32] = ""; nl_string(&d[1], name, sizeof(name));
+    uint32_t rev = nl_be32(&d[2]); const uint8_t* info = d[3].data;
+    if (!e->in_nat || p->family != AF_INET) return -1;
+    int manip = p->hook == NF_INET_PRE_ROUTING || p->hook == NF_INET_LOCAL_OUT ? 1 : 0;
+    uint32_t flags; struct ip6a low, high; bool have_address = false; uint16_t port_low = 0, port_high = 0; unsigned masq = 0;
+    if (rev == 0) {
+        memcpy(&flags, info + 4, 4);
+        if (flags & 1) { low = ip6a_from4(be32(info + 8)); high = ip6a_from4(be32(info + 12)); have_address = true; }
+        if (flags & 2) { port_low = be16(info + 16); port_high = be16(info + 18); }
+    } else {
+        memcpy(&flags, info, 4);
+        if (flags & 1) { low = ip6a_from4(be32(info + 4)); high = ip6a_from4(be32(info + 20)); have_address = true; }
+        if (flags & 2) { port_low = be16(info + 36); port_high = be16(info + 38); }
+    }
+    if (name[0] == 'M') {
+        if (manip != 0 || p->hook != NF_INET_POST_ROUTING || !p->out) return -1;
+        uint32_t a = netdev_v4_primary(p->out); if (!a) return NF_DROP;
+        low = high = ip6a_from4(a); have_address = true; masq = p->out->index;
+    } else if ((name[0] == 'D') != (manip == 1)) return -1;
+    int error = conntrack_nat_bind(p, manip, have_address ? &low : NULL, have_address ? &high : NULL, port_low, port_high,
+                                   (flags & (4 | 16)) != 0, masq);
+    return error ? NF_DROP : NF_ACCEPT;
 }
 /* ---- exthdr: IPv6 extension headers, TCP options (read; MSS write = clamping) ---- */
 static bool exthdr_eval(struct eval* e, const struct nl_attr_view* d) {
@@ -1501,6 +1653,7 @@ int nfnl_request(struct netlink_socket* nl, const struct nlmsghdr* rq, const uin
         return 0;   /* an ACK ends the transaction (nft waits for it) */
     }
     uint8_t subsys = (uint8_t)(type >> 8), msg = (uint8_t)(type & 0xFF);
+    if (subsys == 11) return compat_get(nl, rq, payload, length);   /* NFNL_SUBSYS_NFT_COMPAT (net3b) */
     if (subsys != NFNL_SUBSYS_NFTABLES) return -22;
     struct nfgenmsg g; const uint8_t* attrs; unsigned attr_len;
     if (!parse_nfgen(payload, length, &g, &attrs, &attr_len)) return -22;
@@ -1567,9 +1720,15 @@ int nfnl_request(struct netlink_socket* nl, const struct nlmsghdr* rq, const uin
     }
 }
 void nf_init(void) { live = NULL; work = NULL; generation = 1; any_base = false; batch_failed = false; batch_owner = NULL; }
+/* net3b: a namespace going away (netns.c) */
+void nf_destroy_net(void) {
+    if (work) { net_free(work, sizeof(*work)); work = NULL; }
+    if (live) { net_free(live, sizeof(*live)); live = NULL; }
+    any_base = false; batch_owner = NULL; batch_failed = false;
+}
 /* expired elements of timeout sets free their slots (lookups already ignore them) */
 void nf_poll(uint64_t now) {
-    static uint64_t next; if (!live || now < next) return; next = now + 1000000000ULL;
+    static uint64_t next, pass; if (!net_tick_due(now, &next, &pass) || !live) return;   /* net3b: every namespace of the pass */
     for (unsigned i = 0; i < ELEM_MAX; i++) if (live->elems[i].used && live->elems[i].expires_ns && live->elems[i].expires_ns <= now) live->elems[i].used = false;
 }
 

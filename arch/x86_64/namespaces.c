@@ -7,14 +7,15 @@
  * against - so a sandboxed process that is root in its own user namespace still cannot setns() back into the
  * initial network namespace (Linux netns_install / ipcns_install).
  *
- * What a namespace isolates: the network namespace is enforced by inet.c (a non-initial netns has only loopback:
- * connect/bind to any other address fail with ENETUNREACH). The IPC namespace scopes System V IPC (sysvipc.c: its
+ * What a namespace isolates: a network namespace is a whole network stack of its own (netns.c, net3b: interfaces,
+ * addresses, routes, sockets and ports, firewall, conntrack, sysctls; created and torn down with the slot). The IPC namespace scopes System V IPC (sysvipc.c: its
  * objects and limits; they go when the namespace goes) and POSIX message queues (not implemented).
  *
  * /proc/PID/ns/{net,ipc} (proc.c) are nsfs magic links named "net:[inode]" / "ipc:[inode]"; an opened one keeps its
  * namespace alive (proc handle reference) and can be passed to setns(2). Inode numbers follow Linux: the initial
  * IPC namespace is PROC_IPC_INIT_INO 0xEFFFFFFF, dynamically created ones come from 0xF0000000 upwards. */
 #include "native.h"
+#include "netns.h"
 
 #define NS_SLOTS 256
 struct nsobj { uint32_t references; uint32_t inode; struct user_namespace* owner; };
@@ -34,6 +35,10 @@ int nsobj_create(unsigned type, struct user_namespace* owner) {
         if (ns->references) continue;
         ns->references = 1; ns->inode = next_inode++; ns->owner = owner;
         if (owner) namespace_retain(owner);
+        if (type == NSOBJ_NET) {   /* net3b: the namespace's own network stack (netns.c) */
+            int error = netns_create(slot);
+            if (error) { if (owner) namespace_release(owner); ns->owner = NULL; ns->references = 0; return error; }
+        }
         return (int)slot;
     }
     return -28;   /* ENOSPC, as Linux when max_{net,ipc}_namespaces is exceeded */
@@ -47,10 +52,12 @@ void nsobj_release(unsigned type, unsigned slot) {
     struct nsobj* ns = slot_of(type, slot);
     if (!slot || --ns->references) return;
     if (type == NSOBJ_IPC) { sysvipc_namespace_gone(slot); mqueue_namespace_gone(slot); }
+    if (type == NSOBJ_NET) netns_destroy(slot);   /* net3b: its interfaces, routes, rulesets, conntrack, closing TCP */
     if (ns->owner) namespace_release(ns->owner);
     ns->owner = NULL;
 }
 uint64_t nsobj_inode(unsigned type, unsigned slot) { return slot_of(type, slot)->inode; }
+bool nsobj_alive(unsigned type, unsigned slot) { return type <= NSOBJ_IPC && slot < NS_SLOTS && table[type][slot].references; }   /* net3b */
 struct user_namespace* nsobj_owner(unsigned type, unsigned slot) { return slot_of(type, slot)->owner; }   /* mount.c: sysfs in a user namespace */
 
 /* setns(2) on an opened /proc/PID/ns/<type> file; proc.c resolves the handle to what it names. type is the CLONE_NEW*
@@ -64,6 +71,7 @@ int namespace_setns(unsigned long type, unsigned slot, struct user_namespace* us
         if (!credentials_capable(self, slot_of(kind, slot)->owner, 21) || !credentials_capable(self, mine, 21)) return -1;
         uint32_t* held = task_nsobj_slot(kind); if (!held) return -22;
         nsobj_retain(kind, slot); nsobj_release(kind, *held); *held = slot;
+        if (kind == NSOBJ_NET) netns_activate(NULL);   /* net3b: network code of this task now works in it */
         return 0;
     }
     if (type == 0x20000000UL) {   /* CLONE_NEWPID: pid_for_children (Linux pidns_install) */
