@@ -153,14 +153,14 @@ static bool field(const char* line, int index, char* out, size_t size) {   /* in
 }
 static bool member_of(const char* user, unsigned gid, const char* group_name) {   /* in group_name (or its gid is the user's) */
     FILE* f = fopen("/etc/group", "re"); if (!f) return false;
-    char line[2048]; bool found = false;
-    while (!found && fgets(line, sizeof(line), f)) {
-        char name[64], id[16], members[1024];
-        if (!field(line, 0, name, sizeof(name)) || strcmp(name, group_name) || !field(line, 2, id, sizeof(id)) || !field(line, 3, members, sizeof(members))) continue;
+    char* line = NULL; size_t room = 0; bool found = false;   /* (the whole line: a name that was cut can be another user's) */
+    while (!found && getline(&line, &room, f) > 0) {
+        char name[64], id[16]; char* members = line; for (int i = 0; i < 3 && members; i++) { members = strchr(members, ':'); if (members) members++; }
+        if (!members || !field(line, 0, name, sizeof(name)) || strcmp(name, group_name) || !field(line, 2, id, sizeof(id))) continue;
         if ((unsigned)strtoul(id, NULL, 10) == gid) found = true;
-        for (char* save = NULL, *m = strtok_r(members, ",", &save); m && !found; m = strtok_r(NULL, ",", &save)) if (!strcmp(m, user)) found = true;
+        for (char* save = NULL, *m = strtok_r(members, ",\n", &save); m && !found; m = strtok_r(NULL, ",\n", &save)) if (!strcmp(m, user)) found = true;
     }
-    fclose(f); return found;
+    free(line); fclose(f); return found;
 }
 bool aurora_shadow_hash(const char* user, char* hash, size_t size) {
     FILE* f = fopen("/etc/shadow", "re");

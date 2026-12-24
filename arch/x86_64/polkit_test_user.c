@@ -3,7 +3,9 @@
  *   - broker QUERY: an auth_admin action challenges; a "yes" action is authorized; an unknown one is denied;
  *   - broker CHECK with the right / wrong password: authorized / denied; a non-admin is denied an admin action;
  *   - the subject is bound to the connecting peer (SO_PEERCRED);
- *   - pkexec (through the broker) with the right password runs a program as root; wrong password / non-admin refused;
+ *   - 40 silent connections of another user keep nobody waiting, and a request may come in pieces;
+ *   - pkexec (through the broker) with the right password runs a program as root, without the caller's further
+ *     descriptors; wrong password / non-admin refused;
  *   - a hostile caller (traps() below: SIGCHLD ignored, signals blocked, no file may grow, little address space): a wrong
  *     password stays wrong and is counted, also for an account whose hash nothing here can compute ('yves'), the right one
  *     still works, and the caller cannot kill or stop the helper to skip the two seconds that a wrong one costs;
@@ -14,6 +16,7 @@
  * Prints POLKIT PASS lines and finally "POLKIT ALL PASSED"; any failure prints "POLKIT FAIL <n>" and exits 1. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -91,7 +94,7 @@ static int run_pkexec(unsigned uid, unsigned gid, const char* password, char* ms
     int pw[2], rp[2]; if (pipe(pw) || pipe(rp)) return -1;
     pid_t pid = fork(); if (pid < 0) return -1;
     if (pid == 0) {
-        dup2(rp[1], 1); dup2(rp[1], 2); close(rp[0]); close(rp[1]);
+        dup2(rp[1], 1); dup2(rp[1], 2); dup2(rp[1], 20); close(rp[0]); close(rp[1]);   /* 20: the program must not get it */
         char fd[8]; snprintf(fd, sizeof(fd), "%d", pw[0]); setenv("PKEXEC_PASSFD", fd, 1); close(pw[1]);
         if (gid) { setgroups(0, NULL); setgid(gid); } if (uid) setuid(uid);
         traps();
@@ -128,13 +131,20 @@ static pid_t start_broker(void) {
     close(rf[1]); char r; ssize_t got = read(rf[0], &r, 1); close(rf[0]);
     return got == 1 ? daemon : -1;
 }
+/* As uid 1001: 40 connections that never send a whole line, then a sign on fd. */
+static void crowd(int fd) {
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; strncpy(a.sun_path, SOCK, sizeof(a.sun_path) - 1);
+    if (setgroups(0, NULL) || setgid(1001) || setuid(1001)) _exit(1);
+    for (int i = 0; i < 40; i++) { int s = socket(AF_UNIX, SOCK_STREAM, 0); if (s < 0 || connect(s, (struct sockaddr*)&a, sizeof(a))) _exit(2); if (i & 1) (void)!send(s, "QUERY 1001 ", 11, MSG_NOSIGNAL); }
+    (void)!write(fd, "R", 1); for (;;) pause();
+}
 static void stop_broker(pid_t daemon) { kill(daemon, 15); waitpid(daemon, NULL, 0); unlink(SOCK); }
 
 int main(int argc, char** argv) {
     (void)argc;
     /* Installed as /sbin/init (the test) AND /bin/pkexec-probe (what pkexec runs): the probe just prints its euid so
      * the parent sees it really became root. Distinguish by the program name pkexec invoked us with. */
-    if (argv[0] && strstr(argv[0], "probe")) { printf("%u\n", (unsigned)geteuid()); return 0; }
+    if (argv[0] && strstr(argv[0], "probe")) { if (fcntl(20, F_GETFD) >= 0) puts("20 is still open"); else printf("%u\n", (unsigned)geteuid()); return 0; }
     if (argv[0] && strstr(argv[0], "chkpwd")) return 7;   /* as /usr/sbin/unix_chkpwd: "wrong password" */
     if (getuid() != 0) return fail(99);   /* the test half must be launched as root (init-as-root) */
 
@@ -165,6 +175,17 @@ int main(int argc, char** argv) {
     int st; waitpid(asker, &st, 0);
     if (!WIFEXITED(st) || WEXITSTATUS(st)) { printf("[64] POLKIT subject-binding child status %d\n", st); return fail(9); }
     printf("[64] POLKIT PASS subject bound to the peer uid (SO_PEERCRED)\n"); fflush(stdout);
+
+    int sign[2]; char ready; if (pipe(sign)) return fail(46);
+    pid_t silent = fork(); if (!silent) crowd(sign[1]);
+    close(sign[1]); if (silent < 0 || read(sign[0], &ready, 1) != 1) return fail(46);
+    double asked = now(); if (broker("QUERY 1000 org.nexus.policy.query\n", out, sizeof(out)) || strcmp(out, "AUTHORIZED")) return fail(47);
+    double answered = now() - asked; if (answered > 4) { printf("[64] POLKIT answered after %.1f s\n", answered); return fail(48); }   /* (each silent one had cost 5 s) */
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; strncpy(a.sun_path, SOCK, sizeof(a.sun_path) - 1); int pieces = socket(AF_UNIX, SOCK_STREAM, 0); ssize_t got = -1;
+    if (pieces >= 0 && !connect(pieces, (struct sockaddr*)&a, sizeof(a)) && write(pieces, "QUERY 1000 org.nexus", 20) == 20 && !usleep(200000) && write(pieces, ".policy.query\n", 14) == 14) got = read(pieces, out, sizeof(out) - 1);
+    close(pieces); if (got != 11 || strncmp(out, "AUTHORIZED\n", 11)) return fail(49);
+    kill(silent, SIGKILL); waitpid(silent, NULL, 0); close(sign[0]);
+    printf("[64] POLKIT PASS 40 silent connections of another user: answered after %.2f s; a request in two pieces is one request\n", answered); fflush(stdout);
 
     if (run_pkexec(1000, 1000, NEXUS_PW, NULL, 0) != 0) return fail(10);   /* nexus is admin: via the broker */
     printf("[64] POLKIT PASS pkexec(admin, right password) ran as root (euid=0)\n"); fflush(stdout);

@@ -6,8 +6,8 @@ A copy of out/apps64-ext4.img gets /usr/libexec/nexus-polkitd, /usr/bin/pkexec (
 helper /usr/libexec/nexus-auth (04755 root), /sbin/init and /bin/pkexec-probe (both out/polkit_test_user.elf, 0755 -
 pkexec itself is the set-uid door), /etc/{passwd,group,shadow} with administrators 'nexus', 'lockb', 'lockp' (sudo)
 and a non-admin 'alice', and /nexus/init-as-root so init runs as root. The driver (arch/x86_64/polkit_test_user.c)
-checks the broker's QUERY/CHECK decisions, the SO_PEERCRED subject binding, that pkexec escalates to root only for an
-administrator with the right password, and that both the broker and pkexec's no-broker fallback go through
+checks the broker's QUERY/CHECK decisions, the SO_PEERCRED subject binding, that silent connections of another user keep
+nobody waiting, that pkexec escalates to root only for an administrator with the right password, and that both the broker and pkexec's no-broker fallback go through
 nexus-auth: 5 wrong passwords (2 s each) lock the account, the 6th attempt is refused even with the right password,
 the tally /var/lib/nexus-auth/USER counts 5, and after the 60 s lockout the account authenticates again (tally 0). A
 caller that ignores SIGCHLD, blocks signals and sets tiny limits gets the same answers, also for 'yves', whose yescrypt

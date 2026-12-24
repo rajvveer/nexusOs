@@ -171,10 +171,9 @@ static bool set_member(const char* group, gid_t gid_if_new, const char* user, bo
         seen = true;
         char* members = line; for (int i = 0; i < 3 && members; i++) { members = strchr(members, ':'); if (members) members++; }
         size_t prefix = members ? (size_t)(members - line) : strlen(line);
-        char list[1024] = ""; if (members) snprintf(list, sizeof(list), "%s", members);
         strncat(out, line, prefix); if (!members) strcat(out, ":");
         bool first = true;
-        for (char* s2 = NULL, *m = strtok_r(list, ",", &s2); m; m = strtok_r(NULL, ",", &s2)) if (strcmp(m, user)) { if (!first) strcat(out, ","); strcat(out, m); first = false; }
+        for (char* s2 = NULL, *m = members ? strtok_r(members, ",", &s2) : NULL; m; m = strtok_r(NULL, ",", &s2)) if (strcmp(m, user)) { if (!first) strcat(out, ","); strcat(out, m); first = false; }
         if (member) { if (!first) strcat(out, ","); strcat(out, user); }
         strcat(out, "\n");
     }
@@ -183,10 +182,11 @@ static bool set_member(const char* group, gid_t gid_if_new, const char* user, bo
 }
 static bool remove_from_all_groups(const char* user, const char* own_group) {
     char* old = slurp("/etc/group"); if (!old) return false;
-    char names[64][64]; int n = 0;
-    for (char* save = NULL, *line = strtok_r(old, "\n", &save); line && n < 64; line = strtok_r(NULL, "\n", &save)) { size_t k = strcspn(line, ":"); if (k < 64) { memcpy(names[n], line, k); names[n++][k] = 0; } }
-    free(old); bool ok = true;
-    for (int i = 0; i < n; i++) if (strcmp(names[i], own_group)) ok &= set_member(names[i], 0, user, false);
+    bool ok = true;
+    for (char* save = NULL, *line = strtok_r(old, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        bool named = strstr(line, user) != NULL; line[strcspn(line, ":")] = 0; if (named && strcmp(line, own_group)) ok &= set_member(line, 0, user, false);
+    }
+    free(old);
     char* text = slurp("/etc/group"); char* next = text ? without(text, own_group, NULL) : NULL;
     ok = ok && next && replace("/etc/group", next, 0644, 0); free(text); free(next); return ok;
 }
