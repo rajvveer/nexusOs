@@ -12,7 +12,8 @@ The desktop disk (read only; a qcow2 overlay holds this tree's desktop.elf and a
   in Activity Monitor: type "sleep", Down, Shift+Delete, "Force it" -> SIGKILL, the process exits;
   Ctrl+Print -> the screen copied to the clipboard as image/png;
   Shift+Super+5 -> the Screenshot panel, "Record Entire Screen" -> an animated PNG until the menu-bar screen-sharing
-  indicator (found on screen by its colour) is clicked;
+  indicator (found on screen by its colour) is clicked. A frame is written when something changed, at most ten a second:
+  the pointer moves for four seconds, and the number of frames is compared with the time that was really recorded;
   no kernel or user fault.
 """
 from pathlib import Path
@@ -92,9 +93,11 @@ try:
         if spot: break
     check('Shift+Super+5 -> Record Entire Screen starts a recording and the menu-bar indicator shows', p and r and on and spot, (bool(p), bool(r), bool(on), spot))
     if spot:
+        for i in range(40): vm.goto(500 + 10 * (i % 20), 500); time.sleep(.1)
         mark2 = len(vm.text()); vm.goto(spot[0] + 4, 14); time.sleep(.3); vm.click()
-        d = seen(vm, r'AURORA SCREENSHOT RECORDED frames=(\d+) seconds=([\d.]+) stopped=(\S+) path=([^\n]*)', mark2, 30)
-        check('clicking the indicator stops it: an animated PNG of >= 10 frames in ~/Pictures', d and int(d.group(1)) >= 10 and d.group(3) == 'indicator' and d.group(4).endswith('.apng'), d and d.group(0))
+        d = seen(vm, r'AURORA SCREENSHOT RECORDED frames=(\d+) seconds=([\d.]+) stopped=(\S+) path=([^\n]*)', mark2, 60)
+        check('clicking the indicator stops it: an animated PNG in ~/Pictures', d and d.group(3) == 'indicator' and d.group(4).startswith('/home/nexus/Pictures/') and d.group(4).endswith('.apng'), d and d.group(0))
+        check('it has a frame for each second of movement and at most ten for each second of the recording', d and 4 <= int(d.group(1)) <= float(d.group(2)) * 10 + 2, d and d.group(0))
     log = vm.text()
     check('no kernel or user fault', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])
 except Exception as error:   # noqa: BLE001
