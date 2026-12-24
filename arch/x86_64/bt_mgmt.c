@@ -369,8 +369,16 @@ void mgmt_new_irk(struct bt_conn* c, const uint8_t* irk, const uint8_t* identity
     uint8_t m[30]; m[0] = c->bonding ? 1 : 0; memset(m + 1, 0, 6); if (c->peer_type == 2 && (c->peer[5] & 0xC0) == 0x40) memcpy(m + 1, c->peer, 6);
     memcpy(m + 7, identity, 6); m[13] = identity_type; memcpy(m + 14, irk, 16); mgmt_event(0x0018, d->index, m, 30, NULL);
 }
+bool mgmt_identity_taken(struct bt_dev* d, const uint8_t* addr, const uint8_t* irk) {   /* the same IRK: it is that device */
+    for (unsigned i = 0; i < 16; i++) if (d->irks[i].used && !memcmp(d->irks[i].addr, addr, 6)) return memcmp(d->irks[i].val, irk, 16) != 0;
+    for (unsigned i = 0; i < 32; i++) if (d->keys[i].used && d->keys[i].type && !memcmp(d->keys[i].addr, addr, 6)) return true;
+    return false;
+}
+bool mgmt_has_link_key(struct bt_dev* d, const uint8_t* addr) { return key_find(d, addr, 0, 0) != NULL; }
 void mgmt_new_link_key_le(struct bt_conn* c, const uint8_t* addr, const uint8_t* key, uint8_t type) {   /* SC-derived BR/EDR key */
-    struct bt_dev* d = c->dev; struct bt_key* k = key_find(d, addr, 0, 0); if (!k) k = key_slot(d);
+    struct bt_dev* d = c->dev; struct bt_key* k = key_find(d, addr, 0, 0);
+    if (k && type != 0x08) return;                                         /* the peer names the address itself: without a comparison it does not get another device's key (CVE-2020-15802) */
+    if (!k) k = key_slot(d);
     memset(k, 0, sizeof(*k)); k->used = true; memcpy(k->addr, addr, 6); k->type = 0; k->key_type = type; memcpy(k->val, key, 16);
     uint8_t m[26]; m[0] = c->bonding ? 1 : 0; memcpy(m + 1, addr, 6); m[7] = 0; m[8] = type; memcpy(m + 9, key, 16); m[25] = 0;
     mgmt_event(0x0009, d->index, m, 26, NULL);
@@ -502,7 +510,7 @@ void mgmt_hci_event(struct bt_dev* d, const uint8_t* e, unsigned length) {
         bool loc_mitm = c->auth_type & 1, rem_mitm = c->remote_auth_known && (c->remote_auth & 1);
         if (c->pending_sec > SEC_MEDIUM && c->remote_io_cap == 0x03) { bt_cmd_async(d, 0x042D, p, 6, NULL, NULL, 0); return; }
         if ((!loc_mitm || c->remote_io_cap == 0x03) && (!rem_mitm || c->io_cap == 0x03)) {
-            bool hint = (!c->ssp_initiator && c->io_cap != 0x03) || key_find(d, p, 0, 0);
+            bool hint = (!c->pair_op && c->io_cap != 0x03) || key_find(d, p, 0, 0);   /* the user did not start it, whoever asked for the authentication; or a key would be replaced */
             if (!hint) { bt_cmd_async(d, 0x042C, p, 6, NULL, NULL, 0); return; }   /* auto-accept (Just Works, no MITM anywhere) */
             mgmt_confirm_request(c, bt_get32(p + 6), true); return;
         }

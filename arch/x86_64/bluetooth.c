@@ -45,6 +45,7 @@ struct bt_pkt* bt_queue_take(struct bt_queue* q) {
     struct bt_pkt* p = q->head; if (!p) return NULL;
     q->head = p->next; if (!q->head) q->tail = NULL; q->count--; q->bytes -= p->len; p->next = NULL; return p;
 }
+void bt_queue_unget(struct bt_queue* q, struct bt_pkt* p) { p->next = q->head; q->head = p; if (!q->tail) q->tail = p; q->count++; q->bytes += p->len; }
 void bt_queue_purge(struct bt_queue* q) { struct bt_pkt* p; while ((p = bt_queue_take(q))) bt_pkt_free(p); }
 bool bt_queue_append(struct bt_queue* q, const uint8_t* data, unsigned n) {
     struct bt_pkt* p = q->tail; const unsigned page = 4096U - (unsigned)sizeof(struct bt_pkt);
@@ -126,7 +127,7 @@ enum { CH_RAW = 0, CH_USER = 1, CH_MONITOR = 2, CH_CONTROL = 3 };
 struct hci_socket {
     bool bound, mgmt_keys, mgmt_agent; unsigned channel; int dev; uint32_t dev_gen; uint64_t id; uint32_t cookie;
     uint32_t type_mask, event_mask[2]; uint16_t opcode; bool data_dir, hci_stamp, so_stamp, monitor_open;
-    struct bt_queue rx; char comm[16]; unsigned holds; bool dead;   /* holds: queued mgmt requests (the worker frees a dead one) */
+    struct bt_queue rx; char comm[16]; unsigned holds; bool dead; uint32_t uid;   /* holds: queued mgmt requests (the worker frees a dead one) */
 };
 static struct hci_socket* sockets[SOCKETS];
 static uint64_t socket_ids;
@@ -1126,10 +1127,11 @@ static const struct object_operations hci_operations = {hci_io, hci_ioctl, hci_r
 static int64_t hci_create(uint64_t type) {
     if ((type & 0xF) != 3) return E_SOCKTNOSUPPORT;
     if (type & ~(0xFULL | 0x800 | 0x80000)) return E_INVAL;
-    unsigned slot = 0; while (slot < SOCKETS && sockets[slot]) slot++;
-    if (slot == SOCKETS) return E_MFILE;
+    unsigned slot = SOCKETS, held = 0; uint32_t uid = task_kernel_uid();
+    for (unsigned i = SOCKETS; i--;) if (!sockets[i]) slot = i; else held += sockets[i]->uid == uid;
+    if (slot == SOCKETS || (held >= BT_USER_SOCKETS && !bt_privileged(12))) return E_MFILE;
     struct hci_socket* s = bt_zalloc(sizeof(*s)); if (!s) return E_NOMEM;
-    s->dev = -1; s->id = ++socket_ids; sockets[slot] = s;
+    s->dev = -1; s->id = ++socket_ids; s->uid = uid; sockets[slot] = s;
     int fd = fd_create_object(&hci_operations, s, (type & 0x800) | (type & 0x80000) | 2, "socket:[bluetooth]");
     if (fd < 0) { sockets[slot] = NULL; bt_free(s, sizeof(*s)); }
     return fd;
@@ -1239,6 +1241,7 @@ bool bluetooth_descriptor(struct open_file* f) { return fd_object(f, &hci_operat
 int64_t bluetooth_call(struct registers* r) {
     if (r->rax == 41) {
         if (r->rdi == 38) { return alg_call(r, NULL); }                    /* AF_ALG */
+        if (task_net_namespace()) return E_AFNOSUPPORT;                    /* the radio belongs to the first network namespace (Linux) */
         switch (r->rdx) {
         case 0: return l2cap_socket_create(r->rsi, r->rdx, false);       /* BTPROTO_L2CAP */
         case 1: return hci_create(r->rsi);                                 /* BTPROTO_HCI */

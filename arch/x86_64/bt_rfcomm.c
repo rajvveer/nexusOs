@@ -30,7 +30,7 @@ struct rcsock {
     uint64_t id; bool bound, listening; uint8_t src[6], channel, dst[6], dchannel; struct rc_dlc* dlc;
     struct rcsock *parent, *accept_head, *accept_next; unsigned backlog, accept_count;
     struct bt_queue rx; uint32_t rx_offset; int error; bool eof, connected_once, shut_rd, shut_wr, defer;
-    uint8_t sec_level;
+    uint8_t sec_level; uint32_t uid; bool trusted;       /* who made it (a child: its listener), with CAP_NET_ADMIN */
 };
 static struct rc_session* sessions;
 static struct rcsock* socks[64]; static uint64_t sock_ids; static unsigned live;
@@ -65,7 +65,7 @@ static void send_msc(struct rc_session* s, struct rc_dlc* d, bool command, uint8
 
 /* ---------- sockets (declarations) ---------- */
 static void sock_wake(struct rcsock* k) { if (k) { bt_wake(k); if (k->parent) bt_wake(k->parent); } }
-static struct rcsock* sock_alloc(void);
+static struct rcsock* sock_alloc(uint32_t uid, bool trusted);
 static void sock_free(struct rcsock* k);
 
 /* ---------- DLCs and sessions ---------- */
@@ -149,7 +149,7 @@ static void incoming_sabm(struct rc_session* s, uint8_t dlci) {
     struct rc_dlc* d = dlc_find(s, dlci);
     if (d && d->state) return;                                             /* known already (connected, waiting for security, closing): repeated, ignored as Linux does */
     struct bt_dev* dev; struct rcsock* listener = incoming_listener(s, dlci, &dev); struct bt_conn* c = l2cap_chan_conn(s->chan);
-    struct rcsock* k = listener && c && (d || (d = dlc_new(s, dlci, false))) ? sock_alloc() : NULL;
+    struct rcsock* k = listener && c && (d || (d = dlc_new(s, dlci, false))) ? sock_alloc(listener->uid, listener->trusted) : NULL;
     if (!k) { if (d && !d->initiator) dlc_free(d, E_CONNREFUSED); refuse_dlc(s, dlci); return; }
     k->parent = listener; k->bound = true; memcpy(k->src, dev->bdaddr, 6); k->channel = listener->channel; memcpy(k->dst, s->peer, 6); k->dchannel = (uint8_t)(dlci >> 1);
     k->sec_level = listener->sec_level; k->dlc = d; d->sock = k; d->sec_level = listener->sec_level;
@@ -356,11 +356,12 @@ static void sock_release(void* object);
 static void sock_stat(void* object, struct linux_stat* stat) { memset(stat, 0, sizeof(*stat)); stat->dev = 4; stat->ino = 0x62000000ULL + ((struct rcsock*)object)->id; stat->nlink = 1; stat->mode = 0140777; stat->block_size = 4096; }
 static const struct object_operations sock_operations = {sock_io, sock_ioctl, sock_ready, sock_source, sock_release, sock_stat};
 bool rfcomm_descriptor(struct open_file* f) { return fd_object(f, &sock_operations) != NULL; }
-static struct rcsock* sock_alloc(void) {
-    unsigned slot = 0; while (slot < 64 && socks[slot]) slot++;
-    if (slot == 64) return NULL;
+static struct rcsock* sock_alloc(uint32_t uid, bool trusted) {
+    unsigned slot = 64, held = 0;
+    for (unsigned i = 64; i--;) if (!socks[i]) slot = i; else held += socks[i]->uid == uid;
+    if (slot == 64 || (held >= BT_USER_SOCKETS && !trusted)) return NULL;
     struct rcsock* k = bt_zalloc(sizeof(*k)); if (!k) return NULL;
-    k->id = ++sock_ids; k->sec_level = SEC_LOW; socks[slot] = k; live++; return k;
+    k->uid = uid; k->trusted = trusted; k->id = ++sock_ids; k->sec_level = SEC_LOW; socks[slot] = k; live++; return k;
 }
 static void sock_free(struct rcsock* k) { for (unsigned i = 0; i < 64; i++) if (socks[i] == k) socks[i] = NULL; bt_queue_purge(&k->rx); live--; bt_free(k, sizeof(*k)); }
 static void sock_close_dlc(struct rcsock* k) {
@@ -379,7 +380,7 @@ int64_t rfcomm_socket_create(uint64_t type, uint64_t protocol) {
     (void)protocol;
     if (type & ~(0xFULL | 0x800 | 0x80000)) return E_INVAL;
     if ((type & 0xF) != 1) return (type & 0xF) == 3 ? E_PROTONOSUPPORT : E_SOCKTNOSUPPORT;   /* SOCK_RAW (TTY control): not offered */
-    struct rcsock* k = sock_alloc(); if (!k) return E_NOMEM;
+    struct rcsock* k = sock_alloc(task_kernel_uid(), bt_privileged(12)); if (!k) return E_NOMEM;
     int fd = fd_create_object(&sock_operations, k, (type & 0x800) | (type & 0x80000) | 2, "socket:[rfcomm]");
     if (fd < 0) sock_free(k);
     return fd;

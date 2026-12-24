@@ -1,10 +1,13 @@
 /* LE Security Manager (Core Vol 3 Part H) on fixed channel 6.
  *  - LE legacy pairing: Just Works and Passkey Entry (TK), c1 confirm values, s1 STK, key distribution
  *    (Encryption Information/Central Identification = LTK/EDIV/Rand, Identity Information/Address = IRK).
- *  - LE Secure Connections: P-256 ECDH (peer keys validated; a reflected key is refused), Just Works, Numeric
- *    Comparison (g2, confirmed through mgmt), Passkey Entry (20 rounds of f4), f5 MacKey/LTK, f6 DHKey checks.
- *  - Method selection and when user space is asked follow Linux (net/bluetooth/smp.c): a locally initiated Just Works
- *    is never confirmed, a responder with NoInputNoOutput is not asked, an existing LTK makes Just Works ask.
+ *  - LE Secure Connections: P-256 ECDH (peer keys validated; our own X coming back is refused), Just Works, Numeric
+ *    Comparison (g2, both sides confirm through mgmt), Passkey Entry (20 rounds of f4), f5 MacKey/LTK, f6 DHKey checks.
+ *  - Who is asked about a pairing without passkey or comparison: nobody when the user started it (PAIR_DEVICE) or with
+ *    NoInputNoOutput, else the user (confirm request with the hint, as Linux). It never replaces the key of a bonded
+ *    peer unless the user started or confirmed it, nor the BR/EDR key of any device.
+ *  - A peer's Security Request with the MITM bit asks for a protected key: an unprotected result is refused (Linux).
+ *  - The identity a peer names is believed when it is its own address or belongs to no other bonded device.
  *  - Encryption: the central starts it with the STK/LTK (LE Start Encryption); the peripheral answers LTK requests
  *    (pairing key, or a stored key by EDIV/Rand, SC keys by address).
  *  - 30 s SMP timeout, any PDU out of sequence or of the wrong size = Pairing Failed and the pairing ends (the core
@@ -12,7 +15,7 @@
 #include "bt.h"
 #include "../../kernel/string.h"
 
-enum { M_JUST_WORKS = 1, M_JUST_CFM, M_REQ_PASSKEY, M_DSP_PASSKEY, M_OVERLAP };
+enum { M_JUST_WORKS = 1, M_JUST_CFM, M_REQ_PASSKEY, M_DSP_PASSKEY, M_OVERLAP, M_NUMERIC };
 enum { W_RSP = 1, W_PUBKEY, W_CONFIRM, W_RANDOM, W_DHKEY, W_ENCRYPT, W_KEYS, W_USER };
 enum { DIST_ENC = 1, DIST_ID = 2, DIST_SIGN = 4, DIST_LINK = 8 };
 struct smp_ctx {
@@ -20,7 +23,7 @@ struct smp_ctx {
     uint8_t preq[7], pres[7], tk[16], prnd[16], rrnd[16], pcnf[16], rcnf[16], stk[16], ltk[16], mackey[16];
     uint8_t sk[32], pk[64], rpk[64], dhkey[32]; bool have_rpk; uint32_t passkey; unsigned round;
     uint8_t ia[7], ra[7];                     /* LE array order: address (6) then type */
-    uint8_t local_dist, remote_dist, got; uint8_t peer_irk[16], id_addr[6], id_type; uint8_t peer_ltk[16], peer_rand[8]; uint16_t peer_ediv; bool got_enc;
+    uint8_t local_dist, remote_dist, got; uint8_t peer_irk[16], id_addr[6], id_type; bool id_valid; uint8_t peer_ltk[16], peer_rand[8]; uint16_t peer_ediv; bool got_enc;
     uint8_t key_size; bool authenticated, passkey_entered; uint64_t deadline; uint8_t dhkey_e[16]; bool dhkey_e_seen;
     uint8_t peer_csrk[16], local_csrk[16]; bool sent_csrk;
 };
@@ -29,13 +32,15 @@ static const uint8_t gen_method[5][5] = {   /* [remote io][local io] */
     {M_JUST_WORKS, M_JUST_CFM, M_REQ_PASSKEY, M_JUST_WORKS, M_REQ_PASSKEY}, {M_JUST_WORKS, M_JUST_CFM, M_REQ_PASSKEY, M_JUST_WORKS, M_REQ_PASSKEY},
     {M_DSP_PASSKEY, M_DSP_PASSKEY, M_REQ_PASSKEY, M_JUST_WORKS, M_DSP_PASSKEY}, {M_JUST_WORKS, M_JUST_CFM, M_JUST_WORKS, M_JUST_WORKS, M_JUST_CFM},
     {M_DSP_PASSKEY, M_DSP_PASSKEY, M_REQ_PASSKEY, M_JUST_WORKS, M_OVERLAP}};
-static const uint8_t sc_method[5][5] = {
-    {M_JUST_WORKS, M_JUST_CFM, M_REQ_PASSKEY, M_JUST_WORKS, M_REQ_PASSKEY}, {M_JUST_WORKS, M_JUST_CFM, M_REQ_PASSKEY, M_JUST_WORKS, M_REQ_PASSKEY},
+static const uint8_t sc_method[5][5] = {   /* two displays with a yes/no answer: Numeric Comparison (Vol 3 Part H table 2.8) */
+    {M_JUST_WORKS, M_JUST_CFM, M_REQ_PASSKEY, M_JUST_WORKS, M_REQ_PASSKEY}, {M_JUST_WORKS, M_NUMERIC, M_REQ_PASSKEY, M_JUST_WORKS, M_NUMERIC},
     {M_DSP_PASSKEY, M_DSP_PASSKEY, M_REQ_PASSKEY, M_JUST_WORKS, M_DSP_PASSKEY}, {M_JUST_WORKS, M_JUST_CFM, M_JUST_WORKS, M_JUST_WORKS, M_JUST_CFM},
-    {M_DSP_PASSKEY, M_DSP_PASSKEY, M_REQ_PASSKEY, M_JUST_WORKS, M_JUST_CFM}};
+    {M_DSP_PASSKEY, M_NUMERIC, M_REQ_PASSKEY, M_JUST_WORKS, M_NUMERIC}};
 
 static void wipe(void* p, unsigned n) { volatile uint8_t* q = p; while (n--) *q++ = 0; }
 static struct smp_ctx* ctx_of(struct bt_conn* c) { return c->smp; }
+static bool passkey_method(const struct smp_ctx* x) { return x->method == M_REQ_PASSKEY || x->method == M_DSP_PASSKEY; }
+static bool bonded(struct bt_conn* c) { return mgmt_find_ltk(c->dev, c->peer, c->peer_type, true) || mgmt_find_ltk(c->dev, c->peer, c->peer_type, false); }
 static void ctx_free(struct bt_conn* c) {
     struct smp_ctx* x = c->smp; if (!x) return;
     for (struct smp_ctx** p = &contexts; *p; p = &(*p)->next) if (*p == x) { *p = x->next; break; }
@@ -47,6 +52,7 @@ static void send_pdu(struct bt_conn* c, uint8_t code, const void* data, unsigned
 static void finish(struct bt_conn* c, int error) {                         /* pairing ended: users learn the outcome */
     struct smp_ctx* x = ctx_of(c); uint32_t id = c->id;
     if (x && !error) { c->sec_level = x->authenticated ? (x->sc && x->key_size == 16 ? SEC_FIPS : SEC_HIGH) : SEC_MEDIUM; }
+    if (x && error) c->pending_sec = c->sec_level;                         /* what this attempt was to reach does not bind the next one */
     ctx_free(c);
     if (!(c = bt_conn_get(id))) return;
     if (c->pair_op) mgmt_pair_done(c, error ? 0x05 : 0);
@@ -81,7 +87,7 @@ static void dist_masks(struct bt_conn* c, bool sc, uint8_t* local, uint8_t* remo
     uint8_t l = 0, r = 0;
     if (c->pair_op || mgmt_bondable(c->dev)) { l = DIST_ENC | DIST_SIGN; r = DIST_ENC | DIST_SIGN; }
     if (c->dev->rpa_resolving) r |= DIST_ID;
-    if (sc && (c->dev->settings & ST_SSP)) { l |= DIST_LINK; r |= DIST_LINK; }
+    if (sc && (c->dev->settings & ST_SSP) && !(c->peer_type == 1 && mgmt_has_link_key(c->dev, c->peer))) { l |= DIST_LINK; r |= DIST_LINK; }   /* the BR/EDR key both sides have stays */
     *local = l; *remote = r;
 }
 static void build_request(struct bt_conn* c, uint8_t code, uint8_t* pdu, uint8_t auth, uint8_t init_dist, uint8_t resp_dist) {
@@ -105,10 +111,17 @@ static void legacy_confirm(struct bt_conn* c, struct smp_ctx* x) {
     bt_smp_c1(x->tk, x->prnd, x->preq + 0, x->pres + 0, x->ia[6], x->ia, x->ra[6], x->ra, x->pcnf);
     send_pdu(c, 0x03, x->pcnf, 16); x->confirm_pending = false;
 }
+/* A pairing without passkey or comparison: has somebody to agree to it first? */
+static bool must_ask(struct bt_conn* c, const struct smp_ctx* x) {
+    if (x->user_ok) return false;
+    return x->initiator ? !c->pair_op && local_io(c) != 0x03 : local_io(c) != 0x03 || bonded(c);
+}
 static void legacy_start_user(struct bt_conn* c, struct smp_ctx* x) {    /* TK: zero (Just Works) or the passkey */
     memset(x->tk, 0, 16);
     switch (x->method) {
-    case M_JUST_WORKS: x->tk_valid = true; break;
+    case M_JUST_WORKS:
+        if (must_ask(c, x)) { x->state = W_USER; mgmt_confirm_request(c, 0, true); return; }
+        x->tk_valid = true; break;
     case M_JUST_CFM: x->state = W_USER; mgmt_confirm_request(c, 0, true); return;
     case M_REQ_PASSKEY: x->state = W_USER; mgmt_passkey_request(c); return;
     case M_DSP_PASSKEY: { uint32_t v = 0; native_random(&v, 4); x->passkey = v % 1000000U; bt_put32(x->tk, x->passkey); x->tk_valid = true; mgmt_passkey_notify(c, x->passkey); break; }
@@ -153,14 +166,12 @@ static void sc_after_random(struct bt_conn* c, struct smp_ctx* x) {      /* nonc
         return;
     }
     sc_keys(x);
-    if (x->method == M_JUST_CFM && !x->user_ok) {
+    if ((x->method == M_JUST_CFM || x->method == M_NUMERIC) && !x->user_ok) {
         const uint8_t* na = x->initiator ? x->prnd : x->rrnd; const uint8_t* nb = x->initiator ? x->rrnd : x->prnd;
         const uint8_t* pka = x->initiator ? x->pk : x->rpk; const uint8_t* pkb = x->initiator ? x->rpk : x->pk;
         x->state = W_USER; mgmt_confirm_request(c, bt_smp_g2(pka, pkb, na, nb), false); return;
     }
-    if (x->method == M_JUST_WORKS && !x->user_ok && !x->initiator && mgmt_find_ltk(c->dev, c->peer, c->peer_type, false) && local_io(c) != 0x03) {
-        x->state = W_USER; mgmt_confirm_request(c, 0, true); return;        /* re-pairing over an existing key: ask */
-    }
+    if (x->method == M_JUST_WORKS && must_ask(c, x)) { x->state = W_USER; mgmt_confirm_request(c, 0, true); return; }
     x->state = W_DHKEY;
     if (x->initiator) sc_send_dhkey_check(c, x);
     else if (x->dhkey_e_seen) {                                             /* the initiator's check arrived during the user step */
@@ -175,7 +186,7 @@ static void sc_public_key_done(struct bt_conn* c, struct smp_ctx* x) {
     if (x->method == M_REQ_PASSKEY) { x->state = W_USER; mgmt_passkey_request(c); return; }
     if (x->method == M_DSP_PASSKEY) { uint32_t v = 0; native_random(&v, 4); x->passkey = v % 1000000U; mgmt_passkey_notify(c, x->passkey); }
     x->state = W_CONFIRM;
-    if (x->method == M_JUST_WORKS || x->method == M_JUST_CFM) { if (!x->initiator) sc_send_confirm(c, x); return; }
+    if (!passkey_method(x)) { if (!x->initiator) sc_send_confirm(c, x); else random16(x->prnd); return; }   /* a nonce the peer cannot know: the comparison rests on it */
     if (x->initiator) sc_send_confirm(c, x);                                /* passkey rounds: the initiator starts */
 }
 static bool sc_keypair(struct smp_ctx* x, struct bt_conn* c) {
@@ -212,8 +223,14 @@ static void sc_link_key(struct bt_conn* c, struct smp_ctx* x) {
     if (ct2) bt_smp_h7(tmp1, x->ltk, ilk); else bt_smp_h6(x->ltk, tmp1, ilk);
     bt_smp_h6(ilk, lebr, key);
     uint8_t type = (c->dev->settings & ST_DEBUG_KEYS) ? 0x03 : x->authenticated && x->key_size == 16 ? 0x08 : 0x07;
-    mgmt_new_link_key_le(c, (x->got & DIST_ID) ? x->id_addr : c->peer, key, type);
+    if (x->id_valid ? x->id_type == 1 : c->peer_type == 1) mgmt_new_link_key_le(c, x->id_valid ? x->id_addr : c->peer, key, type);   /* only a public address is one of BR/EDR */
     wipe(ilk, 16); wipe(key, 16);
+}
+/* The identity address the peer names (with its IRK): public or static random, and the peer's own when it connected with
+ * such an address (as Linux; the IRK of a device that says something else is ignored). */
+static bool identity_valid(const struct bt_conn* c, const struct smp_ctx* x) {
+    if (bt_addr_any(x->id_addr) || (x->id_type == 2 && (x->id_addr[5] & 0xC0) != 0xC0)) return false;
+    return (c->peer_type != 1 && (c->peer[5] & 0xC0) != 0xC0) || (x->id_type == c->peer_type && !memcmp(x->id_addr, c->peer, 6));
 }
 static void keys_maybe_done(struct bt_conn* c, struct smp_ctx* x) {
     uint8_t want = expected_remote(x);
@@ -221,7 +238,7 @@ static void keys_maybe_done(struct bt_conn* c, struct smp_ctx* x) {
     if (x->initiator) distribute_local(c, x);
     if (x->sc) mgmt_new_ltk(c, x->ltk, x->key_size, x->authenticated, false, 0, NULL, true);
     else if (x->got_enc) mgmt_new_ltk(c, x->peer_ltk, x->key_size, x->authenticated, true, x->peer_ediv, x->peer_rand, false);   /* the peer's key: used when we are central */
-    if (x->got & DIST_ID) mgmt_new_irk(c, x->peer_irk, x->id_addr, x->id_type);
+    if (x->id_valid) mgmt_new_irk(c, x->peer_irk, x->id_addr, x->id_type);
     if (x->got & DIST_SIGN) mgmt_new_csrk(c, x->peer_csrk, x->authenticated ? 3 : 1);
     if (x->sent_csrk) mgmt_new_csrk(c, x->local_csrk, x->authenticated ? 2 : 0);
     if (x->sc && ((x->initiator ? x->pres[5] : x->pres[6]) & DIST_LINK)) sc_link_key(c, x);
@@ -252,8 +269,8 @@ void smp_ltk_request(struct bt_conn* c, uint16_t ediv, const uint8_t* rand) {
         const uint8_t* key = x->sc ? x->ltk : x->stk; memcpy(p + 2, key, 16); if (x->key_size < 16) memset(p + 2 + x->key_size, 0, 16 - x->key_size);
         bt_cmd_async(c->dev, 0x201A, p, 18, NULL, NULL, 0); wipe(p, sizeof(p)); return;
     }
-    struct bt_key* k = (!ediv && !memcmp(rand, zero, 8)) ? NULL : mgmt_find_ltk_rand(c->dev, ediv, rand);
-    if (!k && !ediv && !memcmp(rand, zero, 8))                              /* SC keys: by address */
+    struct bt_key* k = x || (!ediv && !memcmp(rand, zero, 8)) ? NULL : mgmt_find_ltk_rand(c->dev, ediv, rand);   /* while pairing only that pairing's key counts */
+    if (!x && !k && !ediv && !memcmp(rand, zero, 8))                        /* SC keys: by address */
         for (unsigned i = 0; i < 32 && !k; i++) { struct bt_key* q = &c->dev->keys[i]; if (q->used && q->type == c->peer_type && q->key_type >= 2 && !memcmp(q->addr, c->peer, 6)) k = q; }
     if (k && !memcmp(k->addr, c->peer, 6)) { memcpy(p + 2, k->val, 16); c->enc_key_size = k->enc_size; c->ltk_level = ltk_level(k); bt_cmd_async(c->dev, 0x201A, p, 18, NULL, NULL, 0); wipe(p, sizeof(p)); return; }
     bt_cmd_async(c->dev, 0x201B, p, 2, NULL, NULL, 0);
@@ -307,7 +324,7 @@ void smp_receive(struct bt_conn* c, const uint8_t* pdu, unsigned length) {
         if (x->key_size < 7) { fail(c, 0x06); return; }
         if ((q[4] & ~x->preq[5]) || (q[5] & ~x->preq[6])) { fail(c, 0x0A); return; }   /* more keys than offered */
         x->method = select_method(x); x->authenticated = x->method != M_JUST_WORKS && x->method != M_JUST_CFM;
-        if (c->pending_sec >= SEC_HIGH && !x->authenticated) { fail(c, 0x03); return; }
+        if (!x->authenticated && (c->pending_sec >= SEC_HIGH || (bonded(c) && !c->pair_op))) { fail(c, 0x03); return; }   /* whoever answers without a comparison does not get the place of a bonded peer */
         if (x->sc) { if (!sc_keypair(x, c)) { fail(c, 0x08); return; } x->state = W_PUBKEY; send_pdu(c, 0x0C, x->pk, 64); return; }
         x->state = W_CONFIRM; legacy_start_user(c, x);
         if ((x = ctx_of(c)) && x->tk_valid) legacy_confirm(c, x);
@@ -316,7 +333,7 @@ void smp_receive(struct bt_conn* c, const uint8_t* pdu, unsigned length) {
     case 0x0C: {                                                           /* Pairing Public Key */
         if (!x || !x->sc || x->state != W_PUBKEY) { if (x) fail(c, 0x08); return; }
         memcpy(x->rpk, q, 64);
-        if (!memcmp(x->rpk, x->pk, 64) || !bt_p256_valid(x->rpk)) { fail(c, 0x0B); return; }   /* reflected or invalid key */
+        if (!memcmp(x->rpk, x->pk, 32) || !bt_p256_valid(x->rpk)) { fail(c, 0x0B); return; }   /* reflected (X alone: the confirm values do not cover Y, CVE-2020-26558) or invalid key */
         if (!x->initiator) send_pdu(c, 0x0C, x->pk, 64);
         sc_public_key_done(c, x); return;
     }
@@ -326,19 +343,22 @@ void smp_receive(struct bt_conn* c, const uint8_t* pdu, unsigned length) {
         if (x->state == W_USER) { x->confirm_pending = true; return; }     /* answered after the user step */
         if (x->sc) {
             if (x->initiator) { x->state = W_RANDOM; send_pdu(c, 0x04, x->prnd, 16); return; }
-            if (x->method == M_JUST_WORKS || x->method == M_JUST_CFM) { fail(c, 0x08); return; }   /* the responder sends Cb in these */
+            if (!passkey_method(x)) { fail(c, 0x08); return; }              /* the responder sends Cb in these */
             sc_send_confirm(c, x); x->state = W_RANDOM; return;
         }
-        if (x->initiator) { x->state = W_RANDOM; send_pdu(c, 0x04, x->prnd, 16); return; }
+        if (x->initiator) {
+            if (!memcmp(q, x->pcnf, 16)) { fail(c, 0x04); return; }         /* our own value back: the peer does not know the passkey */
+            x->state = W_RANDOM; send_pdu(c, 0x04, x->prnd, 16); return;
+        }
         if (x->tk_valid) { legacy_confirm(c, x); x->state = W_RANDOM; } else x->confirm_pending = true;
         return;
     }
     case 0x04: {                                                           /* Pairing Random */
-        if (!x || (x->state != W_RANDOM && !(x->sc && !x->initiator && x->state == W_CONFIRM && (x->method == M_JUST_WORKS || x->method == M_JUST_CFM)))) { if (x) fail(c, 0x08); return; }
+        if (!x || (x->state != W_RANDOM && !(x->sc && !x->initiator && x->state == W_CONFIRM && !passkey_method(x)))) { if (x) fail(c, 0x08); return; }
         memcpy(x->rrnd, q, 16);
         if (x->sc) {
             if (x->initiator) { if (!sc_check_confirm(x)) { fail(c, 0x04); return; } sc_after_random(c, x); return; }
-            if (x->method != M_JUST_WORKS && x->method != M_JUST_CFM && !sc_check_confirm(x)) { fail(c, 0x04); return; }
+            if (passkey_method(x) && !sc_check_confirm(x)) { fail(c, 0x04); return; }
             send_pdu(c, 0x04, x->prnd, 16);
             if (!(x = ctx_of(c))) return;
             sc_after_random(c, x); return;
@@ -371,20 +391,25 @@ void smp_receive(struct bt_conn* c, const uint8_t* pdu, unsigned length) {
     case 0x08: if (!x || x->state != W_KEYS || !(expected_remote(x) & DIST_ID) || (x->got & 0x40)) { if (x) fail(c, 0x08); return; } memcpy(x->peer_irk, q, 16); x->got |= 0x40; return;
     case 0x09:
         if (!x || x->state != W_KEYS || !(x->got & 0x40) || (x->got & DIST_ID) || q[0] > 1) { if (x) fail(c, 0x08); return; }
-        x->id_type = (uint8_t)(q[0] + 1); memcpy(x->id_addr, q + 1, 6); x->got |= DIST_ID; keys_maybe_done(c, x); return;
+        x->id_type = (uint8_t)(q[0] + 1); memcpy(x->id_addr, q + 1, 6); x->got |= DIST_ID; x->id_valid = identity_valid(c, x);
+        if (x->id_valid && memcmp(x->id_addr, c->peer, 6) && mgmt_identity_taken(c->dev, x->id_addr, x->peer_irk)) { fail(c, 0x08); return; }   /* it claims to be another bonded device */
+        keys_maybe_done(c, x); return;
     case 0x0A: {                                                           /* Signing Information (CSRK): after LTK and identity */
         uint8_t want = x ? expected_remote(x) : 0, before = want & (DIST_ENC | DIST_ID);
         if (!x || x->state != W_KEYS || !(want & DIST_SIGN) || (x->got & DIST_SIGN) || (x->got & before) != before) { if (x) fail(c, 0x08); return; }
         memcpy(x->peer_csrk, q, 16); x->got |= DIST_SIGN; keys_maybe_done(c, x); return;
     }
-    case 0x0B:                                                             /* Security Request (we are central) */
+    case 0x0B: {                                                           /* Security Request (we are central) */
         if (c->role != 0) { uint8_t r = 0x07; send_pdu(c, 0x05, &r, 1); return; }   /* only a peripheral may ask (Linux) */
-        if (x) return;
-        { struct bt_key* k = mgmt_find_ltk(c->dev, c->peer, c->peer_type, true);
-          if (!k) for (unsigned i = 0; i < 32 && !k; i++) { struct bt_key* q2 = &c->dev->keys[i]; if (q2->used && q2->type == c->peer_type && q2->key_type >= 2 && !memcmp(q2->addr, c->peer, 6)) k = q2; }
-          if (k && (!(q[0] & 0x04) || k->authenticated)) { bt_le_encrypt(c, k->val, k->ediv, k->rand, k->enc_size); return; } }
-        if (c->pending_sec < SEC_MEDIUM) c->pending_sec = SEC_MEDIUM;
-        smp_start(c, (q[0] & 0x04) ? SEC_HIGH : SEC_MEDIUM); return;
+        if (x || c->enc_pending) return;                                   /* under way */
+        if (c->dev->sc_only && !(q[0] & 0x08)) { uint8_t r = 0x03; send_pdu(c, 0x05, &r, 1); return; }
+        uint8_t want = (q[0] & 0x04) && local_io(c) != 0x03 ? SEC_HIGH : SEC_MEDIUM;   /* the MITM bit; without somebody to ask it cannot be had (Linux) */
+        const struct bt_key* k = mgmt_find_ltk(c->dev, c->peer, c->peer_type, true);
+        if (k && (!c->encrypted || ltk_level(k) >= want)) { bt_le_encrypt_stored(c, k); return; }   /* the stored key first: the device we know has it */
+        if (!c->pair_op && !mgmt_bondable(c->dev) && (q[0] & 0x03)) { uint8_t r = 0x05; send_pdu(c, 0x05, &r, 1); return; }   /* wants to be bonded, and we take nobody now (Linux) */
+        if (c->pending_sec < want) c->pending_sec = want;                  /* a result below it is refused */
+        smp_start(c, want); return;
+    }
     case 0x0E: return;                                                     /* Keypress Notification */
     }
     (void)id;
@@ -393,6 +418,7 @@ int smp_user_reply(struct bt_conn* c, unsigned opcode, uint32_t passkey) {
     struct smp_ctx* x = ctx_of(c);
     if (!x || x->state != W_USER) return E_INVAL;
     if (opcode == 0x001D || opcode == 0x001F) { fail(c, opcode == 0x001D ? 0x0C : 0x01); return 0; }
+    if (opcode != (x->method == M_REQ_PASSKEY ? 0x001EU : 0x001CU)) return E_INVAL;   /* the answer to another question */
     if (opcode == 0x001E) { if (passkey > 999999) { fail(c, 0x01); return 0; } x->passkey = passkey; }
     x->user_ok = true;
     if (!x->sc) {
@@ -418,7 +444,8 @@ void smp_poll(uint64_t now) {
         struct bt_conn* c = bt_conn_get(x->conn_id);
         if (!c) { for (struct smp_ctx** p = &contexts; *p; p = &(*p)->next) if (*p == x) { *p = x->next; break; } wipe(x, sizeof(*x)); bt_free(x, sizeof(*x)); next = contexts; continue; }
         if (!c->pair_op) mgmt_auth_failed(c, 0x08);
-        finish(c, E_TIMEDOUT); bt_disconnect(c, 0x13); next = contexts;   /* the specification: no more SMP on this link */
+        uint32_t id = c->id; finish(c, E_TIMEDOUT); if ((c = bt_conn_get(id))) bt_disconnect(c, 0x13);
+        next = contexts;                                                   /* the specification: no more SMP on this link */
     }
 }
 uint64_t smp_next_event(uint64_t now) { (void)now; uint64_t next = ~0ULL; for (struct smp_ctx* x = contexts; x; x = x->next) if (x->deadline < next) next = x->deadline; return next; }

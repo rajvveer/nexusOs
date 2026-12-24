@@ -17,7 +17,8 @@
  *    MODE/PHY. PSMs below 0x1001 (LE: SPSM below 0x80) need CAP_NET_BIND_SERVICE.
  * Malformed signalling is answered with Command Reject; frames beyond the MTU are dropped; every timeout (connect
  * 40 s, configure 20 s, disconnect 2 s) ends in a closed channel. A peer cannot make us keep or do much: signalling
- * frames up to 672 bytes, 32 dynamic channels per link, 256 frames / 256 KiB of unread data per socket.
+ * frames up to 672 bytes, 32 dynamic channels per link, 256 frames / 256 KiB of unread data per socket (a credit based
+ * channel stops giving credits at half of that).
  * Behaviour follows Linux where peers depend on it: identifiers 1-128, the BR/EDR feature-mask exchange before the first
  * channel (incoming requests answered "pending" meanwhile), LE K-frames are checked against the IMTU (not our MPS) and
  * malformed SDUs are dropped without a disconnect. */
@@ -48,6 +49,7 @@ struct l2sock {
     struct bt_queue rx; uint32_t rx_offset; int error; bool shut_rd, shut_wr, eof, connected_once;
     uint8_t sec_level; bool defer, kernel; uint16_t imtu, omtu; uint8_t mode; bool nonblock_connect;
     uint64_t sndtimeo, rcvtimeo; bool closed;                                          /* SO_SNDTIMEO (also the connect timer, as Linux) / SO_RCVTIMEO, ns; 0 = none */
+    uint32_t uid; bool trusted;                                                        /* who made it (a child: its listener), with CAP_NET_ADMIN */
 };
 static struct l2cap_chan* chans;
 static uint32_t chan_ids; static uint64_t sock_ids; static unsigned live_socks;
@@ -167,12 +169,12 @@ static struct l2sock* find_listener(struct bt_conn* c, uint16_t psm, uint16_t ci
     }
     return any;
 }
-static struct l2sock* sock_alloc(int type);
+static struct l2sock* sock_alloc(int type, uint32_t uid, bool trusted);
 static void sock_free(struct l2sock* s);
 /* A child socket for an incoming channel; NULL when the backlog is full. */
 static struct l2sock* child_socket(struct l2sock* parent, struct l2cap_chan* ch, struct bt_conn* c) {
     if (parent->accept_count >= parent->backlog) return NULL;
-    struct l2sock* s = sock_alloc(parent->type); if (!s) return NULL;
+    struct l2sock* s = sock_alloc(parent->type, parent->uid, parent->trusted); if (!s) return NULL;
     s->parent = parent; s->bound = true; memcpy(s->src, c->dev->bdaddr, 6); s->src_type = parent->src_type; s->psm = parent->psm; s->cid = parent->cid;
     memcpy(s->dst, c->peer, 6); s->dst_type = c->peer_type; s->dpsm = parent->psm; s->sec_level = parent->sec_level; s->defer = parent->defer;
     s->imtu = parent->imtu; s->omtu = parent->omtu; s->chan = ch; ch->sock = s; ch->imtu = parent->imtu ? parent->imtu : L2CAP_DEFAULT_MTU; ch->sec_level = parent->sec_level;
@@ -392,7 +394,7 @@ static void ecred_request(struct bt_conn* c, uint8_t ident, const uint8_t* q, un
 }
 static void coc_kick(struct l2cap_chan* ch) {
     struct bt_conn* c = l2cap_chan_conn(ch); if (!c) return;
-    while (!ch->suspended && ch->tx_credits && ch->txq.head) { struct bt_pkt* p = bt_queue_take(&ch->txq); if (bt_acl_send(c, ch->dcid, p->data, p->len) < 0) { bt_queue_put(&ch->txq, p); break; } ch->tx_credits--; bt_pkt_free(p); }
+    while (!ch->suspended && ch->tx_credits && ch->txq.head) { struct bt_pkt* p = bt_queue_take(&ch->txq); if (bt_acl_send(c, ch->dcid, p->data, p->len) < 0) { bt_queue_unget(&ch->txq, p); break; } ch->tx_credits--; bt_pkt_free(p); }
     if (ch->sock) bt_wake(ch->sock);
 }
 static void signalling(struct bt_conn* c, const uint8_t* data, unsigned length) {
@@ -501,7 +503,14 @@ static void deliver(struct l2cap_chan* ch, const uint8_t* data, unsigned length)
 /* LE K-frames (Linux l2cap_ecred_data_rcv): no credit left = disconnect; a frame beyond the IMTU, an SDU beyond the
  * IMTU or more data than the SDU announced is dropped (the channel stays); a peer using a smaller MPS than ours is
  * followed. */
-static void coc_receive(struct l2cap_chan* ch, struct bt_conn* c, const uint8_t* data, unsigned length) {
+/* Credits go back as data is taken, by the program too: a reader that does not keep up stops the peer, nothing is lost. */
+static void coc_credits(struct l2cap_chan* ch) {
+    struct bt_conn* c = l2cap_chan_conn(ch); uint16_t full = (uint16_t)(ch->imtu / ch->mps + 1);
+    if (!c || ch->state != CHAN_CONNECTED || ch->rx_credits > full / 2) return;
+    if (ch->sock && (ch->sock->rx.count >= RX_PACKETS / 2 || ch->sock->rx.bytes >= RX_LIMIT / 2)) return;
+    uint16_t more = (uint16_t)(full - ch->rx_credits); ch->rx_credits = full; uint8_t r[4]; bt_put16(r, ch->scid); bt_put16(r + 2, more); signal(c, 0x16, next_ident(c), r, 4);
+}
+static void coc_receive(struct l2cap_chan* ch, const uint8_t* data, unsigned length) {
     if (!ch->rx_credits) { send_disconnect(ch); return; }
     if (length > ch->imtu) return;
     ch->rx_credits--;
@@ -519,10 +528,7 @@ static void coc_receive(struct l2cap_chan* ch, struct bt_conn* c, const uint8_t*
         memcpy(ch->sdu + ch->sdu_have, data, length); ch->sdu_have += length;
         if (ch->sdu_have == ch->sdu_len) { uint8_t* sdu = ch->sdu; uint32_t n = ch->sdu_len; ch->sdu = NULL; uint32_t id = ch->id; deliver(ch, sdu, n); bt_free(sdu, n ? n : 1); if (!chan_get(id)) return; }
     }
-    uint16_t full = (uint16_t)(ch->imtu / ch->mps + 1);                   /* give credits back as data is taken */
-    if (ch->rx_credits <= full / 2 && (c = l2cap_chan_conn(ch))) {
-        uint16_t more = (uint16_t)(full - ch->rx_credits); ch->rx_credits = full; uint8_t r[4]; bt_put16(r, ch->scid); bt_put16(r + 2, more); signal(c, 0x16, next_ident(c), r, 4);
-    }
+    coc_credits(ch);
 }
 /* May data that came for a connected channel be taken? Below its level: a program that raises the level of an open channel
  * still gets what the peer sends meanwhile, the ATT channel drops it (both as Linux); when the encryption went away,
@@ -550,7 +556,7 @@ void l2cap_receive(struct bt_conn* c, const uint8_t* frame, unsigned length) {
     if (cid < 0x0040) return;
     struct l2cap_chan* ch = by_scid(c, cid);
     if (!ch || ch->state != CHAN_CONNECTED || !data_allowed(ch, c)) return;
-    if (ch->le_coc) { coc_receive(ch, c, data, n); return; }
+    if (ch->le_coc) { coc_receive(ch, data, n); return; }
     if (n > ch->imtu) return;                                              /* beyond our MTU: dropped */
     deliver(ch, data, n);
 }
@@ -665,11 +671,12 @@ static void sock_release(void* object);
 static void sock_stat(void* object, struct linux_stat* stat) { memset(stat, 0, sizeof(*stat)); stat->dev = 4; stat->ino = 0x61000000ULL + ((struct l2sock*)object)->id; stat->nlink = 1; stat->mode = 0140777; stat->block_size = 4096; }
 static const struct object_operations sock_operations = {sock_io, sock_ioctl, sock_ready, sock_source, sock_release, sock_stat};
 bool l2cap_descriptor(struct open_file* f) { return fd_object(f, &sock_operations) != NULL; }
-static struct l2sock* sock_alloc(int type) {
-    unsigned slot = 0; while (slot < 64 && socks[slot]) slot++;
-    if (slot == 64) return NULL;
+static struct l2sock* sock_alloc(int type, uint32_t uid, bool trusted) {
+    unsigned slot = 64, held = 0;
+    for (unsigned i = 64; i--;) if (!socks[i]) slot = i; else held += socks[i]->uid == uid;
+    if (slot == 64 || (held >= BT_USER_SOCKETS && !trusted)) return NULL;
     struct l2sock* s = bt_zalloc(sizeof(*s)); if (!s) return NULL;
-    s->id = ++sock_ids; s->type = type; s->sec_level = SEC_LOW; s->imtu = L2CAP_DEFAULT_MTU; s->omtu = L2CAP_DEFAULT_MTU;
+    s->uid = uid; s->trusted = trusted; s->id = ++sock_ids; s->type = type; s->sec_level = SEC_LOW; s->imtu = L2CAP_DEFAULT_MTU; s->omtu = L2CAP_DEFAULT_MTU;
     socks[slot] = s; live_socks++; return s;
 }
 static void sock_free(struct l2sock* s) {
@@ -697,7 +704,7 @@ int64_t l2cap_socket_create(uint64_t type, uint64_t protocol, bool kernel) {
     if (type & ~(0xFULL | 0x800 | 0x80000)) return E_INVAL;
     if (t != 1 && t != 5 && t != 3) return t == 2 ? E_PROTONOSUPPORT : E_SOCKTNOSUPPORT;
     if (t == 3 && !bt_privileged(13)) return E_PERM;
-    struct l2sock* s = sock_alloc(t); if (!s) return E_NOMEM;
+    struct l2sock* s = sock_alloc(t, task_kernel_uid(), bt_privileged(12)); if (!s) return E_NOMEM;
     int fd = fd_create_object(&sock_operations, s, (type & 0x800) | (type & 0x80000) | 2, "socket:[l2cap]");
     if (fd < 0) sock_free(s);
     return fd;
@@ -832,12 +839,13 @@ static int64_t sock_recv(struct l2sock* s, const struct iovec64* v, unsigned cou
                     struct bt_pkt* q = s->rx.head; unsigned avail = q->len - s->rx_offset;
                     if (left >= avail) { left -= avail; s->rx_offset = 0; bt_pkt_free(bt_queue_take(&s->rx)); } else { s->rx_offset += left; left = 0; }
                 }
+                if (s->chan && s->chan->le_coc) coc_credits(s->chan);
                 return copied;
             }
-            unsigned n = p->len < total ? p->len : (unsigned)total; *truncated = p->len > total;
+            unsigned length = p->len, n = length < total ? length : (unsigned)total; *truncated = length > total;
             int64_t copied = bt_copy_out_vectors(v, count, p->data, n); if (copied < 0) return copied;
-            if (!(flags & BT_PEEK)) bt_pkt_free(bt_queue_take(&s->rx));
-            return (flags & (1ULL << 41)) && *truncated ? (int64_t)p->len : copied;   /* MSG_TRUNC: the full length */
+            if (!(flags & BT_PEEK)) { bt_pkt_free(bt_queue_take(&s->rx)); if (s->chan && s->chan->le_coc) coc_credits(s->chan); }
+            return (flags & (1ULL << 41)) && *truncated ? (int64_t)length : copied;   /* MSG_TRUNC: the full length */
         }
         if (s->shut_rd || (!s->chan && s->eof)) { if (s->error && s->error != E_CONNRESET) { int e = s->error; s->error = 0; return e; } return 0; }
         if (!s->chan) return s->connected_once ? 0 : E_NOTCONN;

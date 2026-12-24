@@ -42,6 +42,7 @@ void bt_pkt_free(struct bt_pkt* p);
 struct bt_queue { struct bt_pkt *head, *tail; unsigned count, bytes; };
 void bt_queue_put(struct bt_queue* q, struct bt_pkt* p);
 struct bt_pkt* bt_queue_take(struct bt_queue* q);
+void bt_queue_unget(struct bt_queue* q, struct bt_pkt* p);   /* back to the head: it could not be sent yet */
 void bt_queue_purge(struct bt_queue* q);
 bool bt_queue_append(struct bt_queue* q, const uint8_t* data, unsigned n);   /* byte stream: fills the last packet first, so small pieces do not cost a page each */
 
@@ -181,7 +182,9 @@ void mgmt_pair_done(struct bt_conn* c, int mgmt_status);
 void mgmt_new_ltk(struct bt_conn* c, const uint8_t* ltk, uint8_t key_size, bool authenticated, bool central_role, uint16_t ediv, const uint8_t* rand, bool sc);
 void mgmt_new_irk(struct bt_conn* c, const uint8_t* irk, const uint8_t* identity, uint8_t identity_type);
 void mgmt_new_csrk(struct bt_conn* c, const uint8_t* csrk, uint8_t type);   /* type: 0/2 local, 1/3 remote (2/3 authenticated) */
-void mgmt_new_link_key_le(struct bt_conn* c, const uint8_t* addr, const uint8_t* key, uint8_t type);   /* SC cross-transport */
+void mgmt_new_link_key_le(struct bt_conn* c, const uint8_t* addr, const uint8_t* key, uint8_t type);   /* SC cross-transport; an unprotected key never replaces one */
+bool mgmt_identity_taken(struct bt_dev* d, const uint8_t* addr, const uint8_t* irk);   /* another bonded LE device has this identity address */
+bool mgmt_has_link_key(struct bt_dev* d, const uint8_t* addr);
 void mgmt_confirm_request(struct bt_conn* c, uint32_t value, bool hint);
 void mgmt_passkey_request(struct bt_conn* c);
 void mgmt_passkey_notify(struct bt_conn* c, uint32_t passkey);
@@ -269,6 +272,7 @@ bool bt_in_worker(void);
 int bt_wait(void* channel, uint64_t deadline);   /* 0, E_TIMEDOUT, E_INTR (tasks only) */
 void bt_worker_wake(void);                        /* a wait of the worker may be over: resume it at the next safe point */
 bool bt_privileged(unsigned capability);
+#define BT_USER_SOCKETS 16U          /* the socket tables are shared by everybody: what a user without CAP_NET_ADMIN may hold of one */
 
 /* ---------- crypto (bt_crypto.c) ---------- */
 struct bt_aes { uint8_t round[240]; unsigned rounds; };
