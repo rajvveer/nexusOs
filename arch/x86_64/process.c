@@ -1283,22 +1283,18 @@ int task_unshare(uint64_t flags) {
         if (!ns) { filesystem_release(filesystem); if (space) pid_namespace_release(space); credentials_destroy(next); return error; }
         filesystem_set_mntns(filesystem, ns);
     }
-    struct uts_ns* uts = NULL;
-    if (flags & 0x04000000) {
-        struct credentials* saved = credentials_current(); credentials_activate(next);   /* the copy is owned by the new user namespace */
-        uts = uts_ns_new(current->uts, &error); credentials_activate(saved);
-        if (!uts) { if (filesystem) filesystem_release(filesystem); if (space) pid_namespace_release(space); credentials_destroy(next); return error; }
+    struct uts_ns* uts = NULL; struct cgroup_ns* cgns = NULL; int slots[2] = {-1, -1};
+    if (flags & 0x06000000) {   /* CLONE_NEWUTS, CLONE_NEWCGROUP: owned by the new user namespace when one is made too */
+        struct credentials* saved = credentials_current(); credentials_activate(next);
+        bool made = !(flags & 0x04000000) || (uts = uts_ns_new(current->uts, &error));
+        if (made && (flags & 0x02000000)) made = (cgns = cgroup_ns_new(current->cgroup, &error)) != NULL;
+        credentials_activate(saved); if (!made) goto failed;
     }
-    int slots[2] = {-1, -1};
     for (unsigned kind = 0; kind < 2; kind++) if (flags & (kind == NSOBJ_NET ? 0x40000000ULL : 0x08000000ULL)) {
         slots[kind] = nsobj_create(kind, credentials_namespace(next));
-        if (slots[kind] < 0) {
-            error = slots[kind]; if (kind && slots[0] >= 0) nsobj_release(NSOBJ_NET, (unsigned)slots[0]);
-            if (filesystem) filesystem_release(filesystem);
-            if (space) pid_namespace_release(space);
-            credentials_destroy(next); return error;
-        }
+        if (slots[kind] < 0) { error = slots[kind]; goto failed; }
     }
+    /* from here on nothing fails */
     struct credentials* previous = current->credentials; current->credentials = next;
     if (space) { pid_namespace_release(current->children_namespace); current->children_namespace = space; }
     for (unsigned kind = 0; kind < 2; kind++) if (slots[kind] >= 0) {
@@ -1312,12 +1308,15 @@ int task_unshare(uint64_t flags) {
     }
     credentials_activate(next); credentials_destroy(previous);
     if (uts) { if (current->uts) uts_ns_put(current->uts); current->uts = uts; }
-    if (flags & 0x02000000ULL) {   /* with CLONE_NEWUSER: owned by the new user namespace */
-        int e; struct cgroup_ns* ns = cgroup_ns_new(current->cgroup, &e); if (!ns) return e;
-        if (current->cgns) cgroup_ns_put(current->cgns);
-        current->cgns = ns;
-    }
+    if (cgns) { if (current->cgns) cgroup_ns_put(current->cgns); current->cgns = cgns; }
     return 0;
+failed:
+    if (slots[NSOBJ_NET] >= 0) nsobj_release(NSOBJ_NET, (unsigned)slots[NSOBJ_NET]);
+    if (cgns) cgroup_ns_put(cgns);
+    if (uts) uts_ns_put(uts);
+    if (filesystem) filesystem_release(filesystem);
+    if (space) pid_namespace_release(space);
+    credentials_destroy(next); return error;
 }
 /* ---- kabi3: unshare(2) as Linux ksys_unshare, around task_unshare (namespaces, CLONE_FS) ----
  * Flags unshare(2) does not know are EINVAL. CLONE_FILES gives the caller a private copy of a shared descriptor table
