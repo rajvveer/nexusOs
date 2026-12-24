@@ -431,8 +431,7 @@ bool bt_conn_security(struct bt_conn* c, uint8_t level, bool initiator) {
             struct bt_key* k = mgmt_find_ltk(c->dev, c->peer, c->peer_type, true);
             if (k && (k->authenticated ? SEC_HIGH : SEC_MEDIUM) >= level && bt_le_encrypt(c, k->val, k->ediv, k->rand, k->enc_size)) return false;
         }
-        if (smp_start(c, level) < 0) bt_conn_security_changed(c, E_ACCES);
-        return false;
+        smp_start(c, level); return false;                                 /* could not start (no memory): the caller's deadline ends the wait; its list is not touched from in here */
     }
     if (c->auth_pending || c->enc_pending) return false;
     if (c->authenticated && c->sec_level >= level && !c->encrypted) {
