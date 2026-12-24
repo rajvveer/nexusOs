@@ -1676,8 +1676,28 @@ static void test_async_ends(bool root) {
 /* ---------------- init is unkillable (Linux SIGNAL_UNKILLABLE) ---------------- */
 static volatile int usr2_seen;
 static void on_usr2(int sig) { (void)sig; usr2_seen++; }
-static void test_init_protection(void) {
-    if (getpid() != 1) { puts("[64] KABI3 PASS: init protection (skipped: not pid 1)"); return; }
+/* Where each of the processes stands (0 this one, 1 the child, 2 the init of its pid namespace): a stop names its place. A line
+ * per step; when one takes two minutes, every task with what it waits for (SysRq t). In the repeat mode ("init N" in
+ * /nexus/kabi3-only) only the round. */
+static const char* const init_steps[] = {"-", "signals to init", "a pause after them", "SIGPIPE of its own writes", "a handled signal while it waits", "kill(-1): the killer", "kill(-1): the killed one", "a pid namespace",
+                                         "unshare", "its init starts", "its init answers", "SIGTERM from outside", "SIGKILL from outside", "wait for its init", "its process sends SIGKILL", "tells the parent", "waits to be killed"};
+static volatile unsigned char* init_at;   /* shared memory */
+static int init_round, init_rounds;
+static unsigned init_pause = 100000;
+static void init_step(int who, int step) {
+    init_at[who] = (unsigned char)step;
+    if (!who) alarm(120);
+    if (!init_rounds) printf("[64] KABI3 init protection: %s\n", init_steps[step]);
+}
+static void init_stuck(int number) {
+    (void)number; char line[300];
+    int n = snprintf(line, sizeof(line), "[64] KABI3 FAIL: init protection STUCK in round %d: %s / %s / %s\n", init_round, init_steps[init_at[0]], init_steps[init_at[1]], init_steps[init_at[2]]);
+    if (write(1, line, (size_t)n) < 0) {}
+    int fd = open("/proc/sysrq-trigger", O_WRONLY); if (fd >= 0) { if (write(fd, "t", 1) < 0) {} close(fd); }
+    _exit(3);
+}
+static void init_protection_round(void) {
+    usr2_seen = 0; init_at[1] = init_at[2] = 0; init_step(0, 1);
     pid_t kid = fork(); CHECK(kid >= 0);
     if (!kid) {   /* every way of sending: init has no handler for any of these */
         int bad = 0;
@@ -1688,42 +1708,66 @@ static void test_init_protection(void) {
         _exit(bad);
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
-    usleep(100000); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
+    init_step(0, 2); usleep(init_pause); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
+    init_step(0, 3);
     int broken[2]; void (*pipes)(int) = signal(SIGPIPE, SIG_DFL);   /* the SIGPIPE of its own writes neither */
     CHECK(!pipe(broken)); close(broken[0]); ERR(write(broken[1], "x", 1), EPIPE); close(broken[1]);
     CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, broken)); close(broken[0]); ERR(write(broken[1], "x", 1), EPIPE); close(broken[1]); signal(SIGPIPE, pipes);
+    init_step(0, 4);
     struct sigaction sa = {.sa_handler = on_usr2, .sa_flags = SA_RESTART}; sigaction(SIGUSR2, &sa, NULL);   /* (the signal may come while we wait for its sender) */
     kid = fork(); if (!kid) _exit(kill(1, SIGUSR2) != 0);
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     for (int i = 0; i < 6000 && !usr2_seen; i++) usleep(10000);
     CHECK(usr2_seen == 1);   /* a handled signal is delivered */
     /* kill(-1, SIGKILL) reaches everything but init and the caller */
+    init_step(0, 5);
     pid_t sleeper = fork(); if (!sleeper) { for (;;) pause(); }
-    kid = fork(); if (!kid) { usleep(50000); _exit(kill(-1, SIGKILL) != 0); }
+    kid = fork(); if (!kid) { usleep(init_pause / 2); _exit(kill(-1, SIGKILL) != 0); }
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    init_step(0, 6);
     CHECK(waitpid(sleeper, &status, 0) == sleeper && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     /* a pid namespace's init: its own namespace cannot kill it, the parent's SIGKILL does (SIGTERM without a handler: no) */
+    init_step(0, 7);
     kid = fork();
     if (!kid) {
+        init_step(1, 8);
         int p[2]; if (pipe(p) || unshare(CLONE_NEWPID)) _exit(10);
+        init_step(1, 9);
         pid_t init = fork(); if (init < 0) _exit(11);
         if (!init) {
             if (getpid() != 1) _exit(12);
+            init_step(2, 14);
             pid_t j = fork(); if (!j) _exit(kill(1, SIGKILL) || kill(1, SIGTERM) || syscall(SYS_tgkill, 1, 1, SIGKILL) ? 1 : 0);
             int st; if (waitpid(j, &st, 0) != j || !WIFEXITED(st) || WEXITSTATUS(st)) _exit(13);
+            init_step(2, 15);
             if (write(p[1], "k", 1) != 1) _exit(14);
-            for (;;) pause();
+            init_at[2] = 16; for (;;) pause();
         }
+        init_step(1, 10);
         char c; if (read(p[0], &c, 1) != 1) _exit(15);
+        init_step(1, 11);
         if (kill(init, SIGTERM)) _exit(16);
-        usleep(100000);
+        usleep(init_pause);
         int st; if (waitpid(init, &st, WNOHANG) != 0) _exit(17);   /* SIGTERM (default action) from the parent: dropped */
+        init_step(1, 12);
         if (kill(init, SIGKILL)) _exit(18);
+        init_step(1, 13);
         if (waitpid(init, &st, 0) != init || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) _exit(19);
         _exit(0);
     }
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     if (WIFEXITED(status) && WEXITSTATUS(status)) printf("[64] KABI3 init namespace step %d\n", WEXITSTATUS(status));
+}
+static void test_init_protection(int rounds) {   /* rounds 0: once, with a line per step; else that many times, the pauses 100 ms, 5 ms, 200 us and none in turn */
+    if (getpid() != 1) { puts("[64] KABI3 PASS: init protection (skipped: not pid 1)"); return; }
+    init_at = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); CHECK(init_at != MAP_FAILED);
+    void (*before)(int) = signal(SIGALRM, init_stuck); init_rounds = rounds;
+    for (init_round = 0; init_round < (rounds ? rounds : 1) && !failures; init_round++) {
+        static const unsigned pauses[] = {100000, 5000, 200, 0};
+        init_pause = rounds ? pauses[init_round % 4] : 100000; init_protection_round();
+        if (rounds && init_round % 20 == 19) printf("[64] KABI3 init protection: %d rounds\n", init_round + 1);
+    }
+    alarm(0); signal(SIGALRM, before); munmap((void*)init_at, 4096);
     PASS("init protection: SIGKILL/SIGTERM/SIGSTOP by kill, tkill, tgkill, sigqueue, pidfd ignored by init; handled signals delivered; kill(-1) spares init; pid-ns init killed only by the parent's SIGKILL");
 }
 
@@ -2275,7 +2319,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "ltp") && root) run_ltp();
         if (!strcmp(only, "rseqst") && root) run_rseq_selftests();
         if (!strcmp(only, "uringex") && root) run_uring_examples();
-        if (!strcmp(only, "init") && root) test_init_protection();
+        if (!strncmp(only, "init", 4) && root) test_init_protection(atoi(only + 4));   /* "init 300": that many rounds */
         if (!strcmp(only, "quarantine") && root) test_ext4_quarantine();
         if (!strcmp(only, "round2")) test_round2(root);
         if (!strcmp(only, "lifetimes")) test_lifetimes(root);
@@ -2297,9 +2341,8 @@ int main(int argc, char** argv) {
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     test_mqueue(root); test_openat2(); test_splice(); test_statmount(); test_sysctl(root); test_audit(root);
     test_round2(root); test_lifetimes(root);
-    test_round2(root);
     test_own_state(root);
-    if (root) { test_init_protection(); test_ext4_quarantine(); }
+    if (root) { test_init_protection(0); test_ext4_quarantine(); }
     if (failures) { printf("[64] KABI3 FAIL: %d failures\n", failures); return 1; }
     printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user");
     return 0;

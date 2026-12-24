@@ -8,6 +8,7 @@
  * a receiver has taken it. A socket sends on while less than its SO_SNDBUF is charged to it; then it waits (SO_SNDTIMEO)
  * or gets EAGAIN, a stream write returns what it has sent so far, and POLLOUT follows the same test (send_room). */
 #include "native.h"
+#include "netdev.h"   /* net.core.[rw]mem_* of the caller's network namespace */
 #include "../../kernel/string.h"
 
 #define PAGE 4096
@@ -91,7 +92,6 @@ struct socket_pair { struct unix_socket ends[2]; unsigned changing, closing_coun
 #define PACKET_CHARGE 768
 #define SEND_MINIMUM 4608   /* Linux SOCK_MIN_SNDBUF */
 #define MAX_PIECE 262144    /* of a stream write (SO_SNDBUFFORCE allows any limit) */
-extern int32_t sysctl_wmem_max, sysctl_rmem_max, sysctl_wmem_default, sysctl_rmem_default;   /* netproc.c */
 static uint64_t queued_pages;   /* of all packets; past an eighth of the memory every socket is down to a few packets */
 static uint64_t send_limit(const struct unix_socket* socket) {
     return queued_pages > memory_total_pages() / 8 ? SEND_MINIMUM : socket->option_buffer[0];
