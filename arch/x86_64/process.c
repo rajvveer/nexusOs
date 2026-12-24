@@ -103,7 +103,7 @@ struct task {
     bool io_free;                               /* in a system call that never reaches a filesystem (blockio.c) */
     bool in_call, user_access;                  /* inside a system call's handler; that handler waits for a user page (blockio.c) */
     uint64_t starved;                           /* a handler's user access found no memory: page | write (kernel.c page_resolve_held) */
-    uint64_t daemon_patience;                   /* it waits for FUSE daemons on everybody's behalf: so long for each answer (0: no limit) */
+    uint64_t daemon_patience, daemon_until;     /* it waits for FUSE daemons on everybody's behalf: so long for each answer, until then for all (0: no limit) */
     struct call_files call_files;               /* descriptions the running system call looked up (kernel.c call_keep) */
     bool uninterruptible;                       /* in task_sleep_uninterruptible (disk waits): /proc shows 'D' */
     uint64_t traced_sender;                     /* uid << 32 | pid of the tracer that resumed it (injected signals) */
@@ -1826,6 +1826,8 @@ struct call_files* task_call_files(void) { return current ? &current->call_files
 void task_set_starved(uint64_t page) { if (current) current->starved = page; }
 uint64_t task_daemon_patience(void) { return current ? current->daemon_patience : 0; }
 uint64_t task_set_daemon_patience(uint64_t ns) { uint64_t was = task_daemon_patience(); if (current) current->daemon_patience = ns; return was; }
+uint64_t task_set_daemon_until(uint64_t time) { uint64_t was = current ? current->daemon_until : 0; if (current) current->daemon_until = time; return was; }
+bool task_daemon_over(void) { return current && current->daemon_until && native_clock_ns() >= current->daemon_until; }
 uint64_t task_yields(void) { return current ? current->voluntary + current->involuntary : 0; } /* changes when the task slept */
 /* Kernel threads (reclaim.c kswapd): scheduled like tasks but never in `tasks` (no PID, signals, reaping or /proc).
  * They start without the big lock and take it around their work (task_kernel_sleep waits without it). */

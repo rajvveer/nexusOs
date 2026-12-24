@@ -665,13 +665,14 @@ bool fuse_silent(const struct mount* m);
 bool mount_daemon_silent(unsigned id) {   /* it let work on everybody's behalf wait for too long (DAEMON_PATIENCE), and has not answered anything since */
     struct mount* m = mount_by_id(id); return m && !m->dead && m->ops && (m->ops->flags & MOUNT_FUSE) && fuse_silent(m);
 }
+bool mount_daemon_gone(unsigned id) { struct mount* m = mount_by_id(id); return !m || m->dead || !m->sb; }   /* nothing can be written there any more */
 void mnt_shutdown(void) {
     /* FUSE daemons cannot be waited for while the machine stops: their mounts go dead first (no requests) */
     for (struct mount* m = mounts; m; m = m->next) if (m->ops && (m->ops->flags & MOUNT_FUSE)) m->dead = true;
     memory_file_writeback(true, 0, ~0ULL);
     for (;;) {   /* newest first: children before their parents */
         struct mount* last = NULL;
-        for (struct mount* m = mounts; m; m = m->next) last = m;
+        for (struct mount* m = mounts; m; m = m->next) if (!(m->going && m->ops && (m->ops->flags & MOUNT_FUSE))) last = m;   /* (another task takes that one down) */
         if (!last) break;
         unmount_one(last, true);
     }
@@ -835,20 +836,33 @@ static int unmount_one(struct mount* m, bool force) {
     free_mount(m);
     return 0;
 }
+static bool reapable(const struct mount* m) {
+    if (!m->detached || m->going || kernel_mount_busy(m->id)) return false;
+    for (struct mount* c = mounts; c; c = c->next) if (c != m && c->parent == m->id && !c->detached) return false;
+    return true;
+}
+static bool has_daemon(const struct mount* m) { return !m->dead && !m->bound && m->ops && (m->ops->flags & MOUNT_FUSE); }
 static void reap_detached(void) {
-    free_retired();
+    bool daemons = false; free_retired();
     for (struct mount* m = mounts; m;) {
         struct mount* next = m->next;
-        if (m->detached && !m->going && !kernel_mount_busy(m->id)) {
-            bool children = false;
-            for (struct mount* c = mounts; c; c = c->next) if (c != m && c->parent == m->id && !c->detached) children = true;
-            if (!children) {   /* whoever mounts or unmounts something comes by here: a daemon that hangs must not keep him */
-                uint64_t patience = task_set_daemon_patience(DAEMON_PATIENCE); unmount_one(m, false); task_set_daemon_patience(patience);
-                next = mounts;   /* it may have waited: the list may be another one */
-            }
-        }
+        if (reapable(m)) { if (has_daemon(m)) daemons = true; else { unmount_one(m, false); next = mounts; } }   /* it may have waited: the list may be another one */
         m = next;
     }
+    if (daemons) native_daemon_flush(true);   /* the flusher's: whoever mounts or unmounts something comes by here, and does not wait for a daemon of others */
+}
+void mount_reap_daemons(void) {   /* one that does not answer is taken down as it is, one that is still writing is looked at again */
+    uint64_t patience = task_set_daemon_patience(DAEMON_PATIENCE);
+    for (unsigned last = 0;;) {
+        struct mount* m = NULL;
+        for (struct mount* c = mounts; c; c = c->next) if (c->id > last && (!m || c->id < m->id) && has_daemon(c) && reapable(c)) m = c;
+        if (!m) break;
+        last = m->id; m->going = true; task_set_daemon_until(native_clock_ns() + DAEMON_PATIENCE);
+        if (memory_file_sync_daemons(last, 0, true) == -110 && !m->dead && !mount_daemon_silent(last)) m->going = false;
+        else { task_set_daemon_until(native_clock_ns() + DAEMON_PATIENCE); unmount_one(m, false); }   /* (as long again for the answers to its RELEASEs) */
+        task_set_daemon_until(0);
+    }
+    task_set_daemon_patience(patience);
 }
 static bool user_may_mount_block(struct block_partition* part, const char* target, uint64_t flags, char* parent) {
     /* desk3b: no more - the desktop user mounts removable media through the root disk service nexus-diskd (polkit
@@ -1042,7 +1056,11 @@ static int do_umount(const char* path, unsigned flags) {
 int64_t mount_call(struct registers* r) {
     char target[FAT32_PATH_MAX]; int error;
     if (r->rax == 166) {                                    /* umount2(target, flags) */
-        if ((error = resolve_target(r->rdi, target, !(r->rsi & UMOUNT_NOFOLLOW)))) return error;
+        /* A mount point's own full path is taken as it is: the walk would ask its FUSE daemon, and that one may be silent
+         * (Linux: LOOKUP_MOUNTPOINT). */
+        bool known = false; if ((error = kernel_user_path(r->rdi, target))) return error;
+        if (!filesystem_chrooted()) for (struct mount* c = mounts; c; c = c->next) if (in_view(c) && !c->detached && !strcmp(c->path, target)) known = true;
+        if (!known && (error = resolve_target(r->rdi, target, !(r->rsi & UMOUNT_NOFOLLOW)))) return error;
         return do_umount(target, (unsigned)r->rsi);
     }
     if (r->rax == 155) return -22;                          /* pivot_root: the boot hand-over replaces the root (mount_switch_root) */

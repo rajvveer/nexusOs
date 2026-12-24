@@ -23,6 +23,10 @@ bool vm_audit_on;
 uint64_t frame_alloc_user(void) { return page_alloc(); }
 uint64_t memory_total_pages(void) { return sizeof(allocations) / sizeof(allocations[0]); }
 uint64_t native_clock_ns(void) { static uint64_t now; return ++now; }
+struct cpu cpus[MAX_CPUS];
+uint64_t task_set_daemon_until(uint64_t time) { (void)time; abort(); }   /* the daemon_* part of shmem.c: no such files here */
+bool task_daemon_over(void) { abort(); }
+bool mount_daemon_gone(unsigned mount) { (void)mount; abort(); }
 bool usercopy_check(const void* kernel, uint64_t n, bool to_user) { (void)kernel; (void)n; (void)to_user; return true; }   /* uaccess.c: hardened usercopy */
 uint64_t uaccess_copy(void* to, const void* from, uint64_t n) { memcpy(to, from, n); return 0; }
 uint64_t uaccess_clear(void* to, uint64_t n) { memset(to, 0, n); return 0; }

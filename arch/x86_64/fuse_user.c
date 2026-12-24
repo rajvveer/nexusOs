@@ -605,10 +605,31 @@ static void case_exec(void) {
     char* none[] = {"plain", NULL}; CHECK(execv(at(f, "plain"), none) == -1 && errno == EACCES); stop(f); drop(f);
 }
 
-/* ---------------- all cases, side by side after the first ones ---------------- */
+/* ---------------- how long others wait: for a daemon that is slow, one that is silent, one that is not theirs ---------------- */
+static void stranger(struct fs* f, int how) {   /* root at a user's mount: it learns nothing there, and the daemon is not asked */
+    (void)how; struct stat st; struct statfs fs; CHECK(stat(at(f, "x"), &st) == -1 && errno == EACCES); CHECK(!stat(f->point, &st) && S_ISDIR(st.st_mode)); CHECK(!statfs(f->point, &fs) && fs.f_type == 0x65735546);
+}
+static void case_limits(void) {
+    struct fs *a = make("a"), *b = make("b"); struct node *pages = put(a, 1, "slow-pages", S_IFREG | 0600, 40 * 4096, 60), *mine = put(b, 1, "mine", S_IFREG | 0600, 4096, 61); start(a, ""); start(b, "");
+    uint8_t *m = map_file(at(a, "slow-pages"), 40 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED), *k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED);
+    a->delay[FUSE_WRITE] = 3000; for (int i = 0; i < 40; i += 2) m[i * 4096] = 200;   /* twenty requests: each is answered in time, all of them take a minute */
+    pid_t p = user(b, sync_all, 0); pause_ms(500); k[100] = 201; CHECK(WAIT(bytes(b, mine)[100] == 201, 30000)); CHECK(ends(p, 0, 30000));
+    int fd = open(b->point, O_RDONLY | O_DIRECTORY); k[200] = 202; int64_t begun = now(); CHECK(fd >= 0 && !syncfs(fd) && bytes(b, mine)[200] == 202); CHECK(now() - begun < 20000); close(fd);   /* only the files of its own mount */
+    munmap(m, 40 * 4096); CHECK(ends(user(a, detach, MNT_DETACH), 0, 30000)); CHECK(!mounted(a->point)); a->delay[FUSE_WRITE] = 0; ended(a);   /* nobody waits for the end of that mount, and nothing is lost */
+    for (int i = 0; i < 40; i++) CHECK(bytes(a, pages)[i * 4096] == (i & 1 ? pattern(60, (uint64_t)i * 4096) : 200));
+    drop(a); munmap(k, 4096); stop(b); drop(b);
+
+    struct fs *c = make("c"), *d = make("d"); c->valid = 0; put(c, 1, "one", S_IFREG | 0600, 4096, 62); start(c, ""); m = map_file(at(c, "one"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); m[0] = 1; hang_all(c, true); munmap(m, 4096);
+    CHECK(ends(user(c, detach, MNT_DETACH), 0, 20000)); CHECK(!mounted(c->point));   /* silent, and what it said about its root directory is too old: the way to a mount point does not lead through its daemon */
+    start(d, ""); quick(d, 0); stop(d); for (unsigned i = 0; i < DAEMONS; i++) pthread_join(c->threads[i], NULL); close(c->dev); drop(c); drop(d);
+    d = make("d"); d->uid = d->node[0].uid = 1000; d->valid = 0; put(d, 1, "x", S_IFREG | 0600, 100, 63); start(d, ""); CHECK(WAIT(d->count[FUSE_INIT], 10000)); hang_all(d, true);
+    CHECK(ends(user(d, stranger, 0), 0, 10000)); CHECK(!d->held); stop(d); drop(d);
+}
+
+/* ---------------- all cases, side by side after the first ones; the last one alone, for its times ---------------- */
 static const struct { const char* name; void (*run)(void); int seconds, group; } cases[] = {
     {"files", case_files, 60, 0}, {"background", case_background, 60, 0}, {"signals", case_signals, 60, 1}, {"errors", case_errors, 60, 1}, {"cut", case_cut, 60, 1}, {"buffers", case_buffers, 60, 1},
-    {"detach", case_detach, 90, 1}, {"dead", case_dead, 60, 1}, {"small", case_small, 90, 1}, {"changes", case_changes, 60, 1}, {"unlinked", case_unlinked, 60, 1}, {"namespace", case_namespace, 90, 1}, {"exec", case_exec, 60, 1}, {"hanging", case_hanging, 150, 1},
+    {"detach", case_detach, 90, 1}, {"dead", case_dead, 60, 1}, {"small", case_small, 90, 1}, {"changes", case_changes, 60, 1}, {"unlinked", case_unlinked, 60, 1}, {"namespace", case_namespace, 90, 1}, {"exec", case_exec, 60, 1}, {"hanging", case_hanging, 150, 1}, {"limits", case_limits, 120, 2},
 };
 #define CASES (sizeof(cases) / sizeof(cases[0]))
 static void calls(void) {   /* where every thread is */
@@ -629,7 +650,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "exit42")) return 42;
     char only[64] = ""; int fd = open("/nexus/fuse-only", O_RDONLY); if (fd >= 0) { ssize_t n = read(fd, only, sizeof(only) - 1); only[n > 0 ? n : 0] = 0; only[strcspn(only, "\r\n")] = 0; close(fd); }
     umask(022); static char before[32768], after[32768]; mount_list(before, sizeof(before)); int processes = count_processes(), bad = 0; prctl(PR_SET_CHILD_SUBREAPER, 1); signal(SIGPIPE, SIG_IGN);
-    for (int group = 0; group < 2; group++) {
+    for (int group = 0; group < 3; group++) {
         pid_t running[CASES] = {0}; int64_t begun[CASES], left = 0;
         for (unsigned i = 0; i < CASES; i++) if (cases[i].group == group && (!only[0] || !strcmp(only, cases[i].name))) {
             dprintf(1, "[64] FUSE RUN: %s\n", cases[i].name); begun[i] = now(); running[i] = fork(); NEED(running[i] >= 0); left++;
