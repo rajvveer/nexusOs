@@ -121,7 +121,7 @@ bool usbhub_service(void) {
     bool work = false;
     for (unsigned i = 0; i < MAX_HUBS; i++) {
         struct hub_state* hub = &hubs[i];
-        while (hub->device && hub->pending && !hub->device->gone) {
+        if (hub->device && hub->pending && !hub->device->gone) {   /* one round: a hub that always reports changes must not keep the worker */
             uint32_t bits = hub->pending; hub->pending = 0; work = true;
             if (bits & 1) hub_status(hub);
             for (unsigned port = 1; port <= hub->ports && hub->device; port++) if (bits & (1U << port)) port_change(hub, port);

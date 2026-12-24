@@ -186,8 +186,12 @@ const struct block_partition* block_root(void) { return root; }
 static bool in_range(const struct block_device* dev, uint64_t lba, uint32_t count, const void* buffer) {
     return dev && dev->ops && !dev->removed && buffer && lba <= dev->blocks && count <= dev->blocks - lba;
 }
-/* Another task's request may be in flight: tasks wait, task-less contexts must not have started (blockio.c). */
+/* Another task's request may be in flight: tasks wait, task-less contexts must not have started (blockio.c). The USB
+ * worker reads its own disks only (partition scan of a new one), each behind its own lock; it runs on whatever stack
+ * drives it, so it must neither sleep here nor lose the partitions because somebody waits for another disk. */
+bool usb_in_worker(void);
 static bool io_allowed(void) {
+    if (usb_in_worker()) return true;
     block_io_wait_owner();
     if (!block_io_busy()) { block_io_request_start(); return true; }
     vga_print("[64] BLOCKIO request from a task-less context while a disk wait sleeps (refused)\n"); return false;
@@ -224,6 +228,25 @@ uint64_t block_part_sectors(const struct block_partition* part) {   /* whole-dis
     if (!part) return 0;
     return (!part->number && part->scheme == BLOCK_SCHEME_WHOLE ? part->dev->blocks : part->blocks) * (part->dev->block_size / 512);
 }
+/* bounce and rmw serve one request at a time. A request below another one (device mapper) and those of the USB worker,
+ * which reads a new disk while a request of some other disk waits with its data in `bounce`, have buffers of their own. */
+static bool shared_busy;
+static uint8_t* buffer_take(uint8_t* shared, uint64_t bytes) {
+    if (shared_busy || usb_in_worker()) return (uint8_t*)(uintptr_t)dma32_alloc(bytes);
+    shared_busy = true; return shared;
+}
+static void buffer_give(uint8_t* shared, uint8_t* used, uint64_t bytes) { if (used == shared) shared_busy = false; else arena_free((uint64_t)used, bytes); }
+static int covering_io(struct block_device* dev, uint64_t first, uint32_t blocks, uint32_t offset, uint32_t count, uint8_t* data, bool write, uint8_t* buffer) {
+    if (!write) {
+        if (block_read(dev, first, blocks, buffer) < 0) return -1;
+        memcpy(data, buffer + offset * 512, (uint64_t)count * 512); return 0;
+    }
+    if (offset && block_read(dev, first, 1, buffer) < 0) return -1;
+    if ((offset + count) % (dev->block_size / 512) && (blocks > 1 || !offset) &&
+        block_read(dev, first + blocks - 1, 1, buffer + (uint64_t)(blocks - 1) * dev->block_size) < 0) return -1;
+    memcpy(buffer + offset * 512, data, (uint64_t)count * 512);
+    return block_write(dev, first, blocks, buffer);
+}
 static int part_io(const struct block_partition* part, uint64_t sector, uint32_t count, uint8_t* data, bool write) {
     if (!count) return 0;
     if (!part || !data || sector > block_part_sectors(part) || count > block_part_sectors(part) - sector) return -1;
@@ -235,23 +258,20 @@ static int part_io(const struct block_partition* part, uint64_t sector, uint32_t
     uint32_t blocks = (uint32_t)(last - first + 1);
     if ((offset || count % per) && (uint64_t)blocks * dev->block_size <= BOUNCE_BYTES) {
         /* The bounce buffer is DMA32 RAM, so drivers DMA into it directly (no nested bounce). */
-        if (!write) {
-            if (block_read(dev, first, blocks, bounce) < 0) return -1;
-            memcpy(data, bounce + offset * 512, (uint64_t)count * 512); return 0;
-        }
-        if (offset && block_read(dev, first, 1, bounce) < 0) return -1;
-        if ((offset + count) % per && (last != first || !offset) &&
-            block_read(dev, last, 1, bounce + (uint64_t)(blocks - 1) * dev->block_size) < 0) return -1;
-        memcpy(bounce + offset * 512, data, (uint64_t)count * 512);
-        return block_write(dev, first, blocks, bounce);
+        uint64_t bytes = (uint64_t)blocks * dev->block_size;
+        uint8_t* buffer = buffer_take(bounce, bytes); if (!buffer) return -1;
+        int result = covering_io(dev, first, blocks, offset, count, data, write, buffer);
+        buffer_give(bounce, buffer, bytes);
+        return result;
     }
     while (count) {
         uint64_t block = at / per; uint32_t offset = (uint32_t)(at % per);
         if (offset || count < per) {
             uint32_t n = per - offset; if (n > count) n = count;
-            if (block_read(dev, block, 1, rmw) < 0) return -1;
-            if (write) { memcpy(rmw + offset * 512, data, n * 512); if (block_write(dev, block, 1, rmw) < 0) return -1; }
-            else memcpy(data, rmw + offset * 512, n * 512);
+            uint8_t* one = buffer_take(rmw, dev->block_size); if (!one) return -1;
+            int result = covering_io(dev, block, 1, offset, n, data, write, one);
+            buffer_give(rmw, one, dev->block_size);
+            if (result < 0) return -1;
             at += n; count -= n; data += (uint64_t)n * 512;
             continue;
         }
@@ -395,6 +415,7 @@ static int scan_hot(struct block_device* dev, int slot) {
     memset(chunk, 0, HOT_PARTS * sizeof(struct block_partition));
     unsigned count = dev->blocks ? partition_scan(dev, chunk, HOT_PARTS, scratch, SCAN_BYTES) : 0;   /* an empty loop device has none */
     arena_free((uint64_t)scratch, SCAN_BYTES);
+    if (dev->removed) { arena_free((uint64_t)chunk, HOT_PARTS * sizeof(struct block_partition)); return -19; }   /* unplugged meanwhile */
     CHUNK(slot) = chunk;
     for (unsigned i = 0; i < count; i++) {
         if (!chunk[i].number) continue;   /* superfloppy: the whole-disk view serves it */
@@ -407,10 +428,10 @@ int block_hot_add(struct block_device* dev) {
     if (block_register(dev) < 0) return -28;
     int slot = device_slot(dev);
     int error = scan_hot(dev, slot);
-    if (error) vga_print("[64] PART no memory for the partition scan\n");
+    if (error == -12) vga_print("[64] PART no memory for the partition scan\n");
     announce(dev, NULL, "add");
     struct block_partition* list[HOT_PARTS]; unsigned n = block_device_partitions(dev, list, HOT_PARTS);
-    for (unsigned i = 0; i < n; i++) announce(dev, list[i], "add");
+    for (unsigned i = 0; i < n && !dev->removed; i++) announce(dev, list[i], "add");
     return 0;
 }
 static bool partitions_held(struct block_device* dev) {
@@ -485,20 +506,20 @@ int block_rescan(struct block_device* dev) {
     for (unsigned i = 0; i < partition_total; i++) if (part_table[i] && part_table[i]->dev == dev) partition_unlist(part_table[i]);
     if (old) arena_free((uint64_t)old, HOT_PARTS * sizeof(struct block_partition));
     WHOLE(slot).blocks = dev->blocks;
+    block_get(dev);   /* a USB disk may leave during the reads below */
     int error = scan_hot(dev, slot);
     dev->generation++;
     struct block_partition* list[HOT_PARTS]; unsigned n = block_device_partitions(dev, list, HOT_PARTS);
-    for (unsigned i = 0; i < n; i++) announce(dev, list[i], "add");
-    announce(dev, NULL, "change");
+    for (unsigned i = 0; i < n && !dev->removed; i++) announce(dev, list[i], "add");
+    if (dev->removed) error = -19; else announce(dev, NULL, "change");
+    block_put(dev);
     return error;
 }
 void block_get(struct block_device* dev) { if (dev) dev->references++; }
-void block_put(struct block_device* dev) {
-    if (!dev || !dev->references) return;
-    if (dev->references == 2 && !dev->removed && dev->extra && dev->extra->idle) { dev->references--; dev->extra->idle(dev); return; }
-    if (--dev->references || !dev->removed) return;
+static void device_release(struct block_device* dev) {
     int slot = device_slot(dev);
     if (slot >= 0) {
+        void fsprobe_invalidate(const struct block_partition* part); fsprobe_invalidate(&WHOLE(slot));
         if (CHUNK(slot)) { arena_free((uint64_t)CHUNK(slot), HOT_PARTS * sizeof(struct block_partition)); CHUNK(slot) = NULL; }
         memset(&WHOLE(slot), 0, sizeof(WHOLE(slot)));
         DEV(slot) = NULL;
@@ -506,6 +527,27 @@ void block_put(struct block_device* dev) {
     if (dev->major == 8 && dev->minor / 16 < 26) sd_used &= ~(1U << (dev->minor / 16));
     else if (dev->major == 259) ext_minor_free(dev->minor);
     if (dev->extra && dev->extra->release) dev->extra->release(dev);
+}
+/* A USB disk leaves whenever the plug is pulled: the USB worker runs while a request waits for its disk and takes others
+ * away meanwhile. Whoever walks over devices and partitions with reads in between (file system probe, root selection, LVM
+ * and RAID assembly) keeps plain pointers over such a wait, never over any other. So these devices are released from the
+ * boot CPU's poll, when no request is under way. */
+static bool reap_wanted;
+void block_put(struct block_device* dev) {
+    if (!dev || !dev->references) return;
+    if (dev->references == 2 && !dev->removed && dev->extra && dev->extra->idle) { dev->references--; dev->extra->idle(dev); return; }
+    if (--dev->references || !dev->removed) return;
+    if (dev->late_release) reap_wanted = true; else device_release(dev);
+}
+bool block_reap(void) {
+    if (!reap_wanted) return true;
+    if (block_io_defer()) return false;
+    reap_wanted = false;
+    for (unsigned i = 0; i < device_total; i++) {
+        struct block_device* dev = DEV(i);
+        if (dev && dev->late_release && dev->removed && !dev->references) device_release(dev);
+    }
+    return true;
 }
 /* Boot: no root on the boot-time disks. Root selection is repeated while USB mass-storage devices are still
  * being probed (or for rootwait/rootdelay), driving the USB worker; bounded by wait_ns. */
@@ -614,7 +656,7 @@ static void select_root(uint8_t* sector) {
         }
     }
     if (!root) { if (device_total && !root_quiet) vga_print("[64] ROOT no FAT32 volume found\n"); return; }
-    ((struct block_partition*)root)->holders++;   /* the root mount */
+    ((struct block_partition*)root)->holders++; block_get(root->dev);   /* the root mount */
     vga_print("[64] ROOT "); vga_print(root->label); vga_print(" ("); vga_print(block_root_wanted((struct block_partition*)root) > 0 ? "root= on the command line" : root_reason(root));
     vga_print(", FAT32) on "); vga_print(root->dev->kind); vga_print(" start="); print_dec(root->start);
     vga_print(" blocks="); print_dec(root->blocks); vga_print("\n");

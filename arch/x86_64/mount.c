@@ -858,6 +858,7 @@ static bool user_may_mount_block(struct block_partition* part, const char* targe
     if ((flags & (MS_NOSUID | MS_NODEV)) != (MS_NOSUID | MS_NODEV)) return false;
     return user_media_target(target, parent);
 }
+static int mount_on(const struct mount_ops* ops, struct block_partition* part, const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel);
 static int mount_new(const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel) {
     const struct mount_ops* ops = type_named(type);
     if (!ops || !ops->mount) return -19;              /* ENODEV: unknown filesystem type */
@@ -885,7 +886,13 @@ static int mount_new(const char* source, const char* target, const char* type, u
         if (part->dev->removed) return -6;
         if (part->holders) return -16;               /* mounted elsewhere or opened exclusively */
         if (part->dev->read_only) flags |= MS_RDONLY;
+        part->opens++; block_get(part->dev);     /* as an open node: the lookups below may wait for a FUSE daemon */
     }
+    int error = mount_on(ops, part, source, target, type, flags, data, kernel);
+    if (part) { part->opens--; block_put(part->dev); }
+    return error;
+}
+static int mount_on(const struct mount_ops* ops, struct block_partition* part, const char* source, const char* target, const char* type, uint64_t flags, char* data, bool kernel) {
     char parent[FAT32_PATH_MAX]; bool created = false;
     if (!kernel && !capable(CAP_SYS_ADMIN)) {
         if (part && user_may_mount_block(part, target, flags, parent) && (ops->flags & MOUNT_USER_OK)) {

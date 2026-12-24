@@ -88,14 +88,14 @@ static int64_t object_io(void* object, const struct iovec64* vectors, unsigned c
 static int object_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) { (void)object; (void)command; (void)argument; (void)flags; return -25; }
 static uint32_t object_ready(void* object) { struct mount_object* o = object; return o->message[0] ? 1U : 0; }
 static void* object_source(void* object) { return object; }
-static void release_hold(struct mount_object* o) { if (o->held) { block_put(o->held->dev); o->held = NULL; } }
+static void release_hold(struct mount_object* o) { if (o->held) { if (o->held->opens) o->held->opens--; block_put(o->held->dev); o->held = NULL; } }
 static void hold_source(struct mount_object* o) {
     if (!o->source[0] || o->held) return;
     char path[FAT32_PATH_MAX]; strcpy(path, o->source); struct open_file* bound = NULL;
     if (kernel_path_at(AT_FDCWD, path, true, &bound)) return;
     int device = device_lookup(path); if (device < 0) return;
     struct block_partition* part = storage_partition((unsigned)device); if (!part) return;
-    block_get(part->dev); o->held = part;
+    part->opens++; block_get(part->dev); o->held = part;   /* as an open node: BLKRRPART must not drop the partition */
 }
 static void object_release(void* object) { release_hold(object); kfree(object, sizeof(struct mount_object)); }
 static void object_stat(void* object, struct linux_stat* stat) {

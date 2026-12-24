@@ -37,6 +37,8 @@ struct usb_endpoint {
 /* Bulk endpoints (xhci.c) for the mass-storage class (usbstorage.c). A TD is queued from any context that
  * holds the kernel lock (xhci_bulk_submit) and completes through event processing (done/code/actual);
  * xhci_bulk_reset (Reset Endpoint, Stop Endpoint, Set TR Dequeue Pointer) issues commands: worker only.
+ * A buffer goes back to its owner only after its transfer is over: completed, or ended by xhci_bulk_stop /
+ * xhci_device_stop. Until then the controller goes on writing into it whatever the device sends.
  * SuperSpeed UAS pipes use a Primary Stream Array of USB_BULK_STREAMS entries (stream IDs 1..3). */
 #define USB_MAX_BULK 4
 #define USB_BULK_STREAMS 4
@@ -99,6 +101,7 @@ struct usb_device {
     uint8_t device_class, configuration, interface_count, endpoint_count;
     unsigned ep0_enqueue;
     bool used, ep0_cycle, gone, tt_multi, is_hub, hub_multi_tt;
+    bool stopped;                     /* the controller holds none of its transfers any more (xhci_device_stop) */
     /* control transfer completion, written by event processing */
     volatile bool control_done;
     uint8_t control_code;
@@ -144,7 +147,8 @@ const pci_device_t* xhci_pci(const struct xhci* hc);   /* diag.c */
 bool xhci_device_open(struct usb_device* device);        /* Enable Slot + Address Device */
 bool xhci_update_ep0(struct usb_device* device);          /* Evaluate Context with the real bMaxPacketSize0 */
 bool xhci_configure(struct usb_device* device, bool hub, unsigned ports, unsigned think_time, bool multi_tt);
-void xhci_device_close(struct usb_device* device);        /* Disable Slot */
+void xhci_device_stop(struct usb_device* device);         /* worker: Disable Slot, before any class driver frees a buffer */
+void xhci_device_close(struct usb_device* device);        /* its rings and contexts (stops it first if nobody did) */
 int xhci_control_transfer(struct usb_device* device, const uint8_t setup[8], uint64_t buffer, uint16_t length, bool in);
 bool xhci_endpoint_init(struct usb_endpoint* endpoint);     /* allocate its ring/buffer page */
 bool xhci_endpoint_start(struct usb_endpoint* endpoint);    /* queue every report buffer */
@@ -156,7 +160,7 @@ uint64_t xhci_scratch(struct xhci* hc);                   /* one DMA page for co
 unsigned xhci_pool_used(const struct xhci* hc);
 bool usb_endpoint_halted_pending(void);
 void xhci_halt(struct xhci* hc);                          /* system sleep: stop the schedule */
-void xhci_device_forget(struct usb_device* device);       /* after a power loss: release without commands */
+void xhci_device_forget(struct usb_device* device);       /* after a power loss: stopped without a command */
 bool xhci_restart(struct xhci* hc);                       /* after a power loss: reset and program again */
 
 /* Hub class (usbhub.c) */
@@ -170,6 +174,7 @@ bool xhci_bulk_configure(struct usb_device* device);       /* worker: Configure 
 bool xhci_streams_supported(const struct xhci* hc);
 int  xhci_bulk_submit(struct usb_bulk* bulk, unsigned stream, uint64_t physical, uint32_t length, struct usb_bulk_transfer* t);
 bool xhci_bulk_reset(struct usb_bulk* bulk);               /* worker: endpoint stopped/reset, rings emptied, transfers cancelled */
+void xhci_bulk_stop(struct usb_bulk* bulk);                /* any context: ends the transfers still queued; the pipe stays halted */
 uint64_t xhci_dma_limit(const struct xhci* hc);            /* highest DMA address + 1 (AC64) */
 bool xhci_port_connected(struct xhci* hc, unsigned port);  /* root port CCS, no side effects */
 unsigned xhci_port_count_public(const struct xhci* hc);

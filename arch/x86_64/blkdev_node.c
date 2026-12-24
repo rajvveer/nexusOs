@@ -190,6 +190,7 @@ void mount_device_removed(struct block_device* dev);
 static void block_event(struct block_device* dev, struct block_partition* part, const char* action) {
     if (!nodes) return;
     bool removing = !strcmp(action, "remove");
+    if (dev->removed && !removing) return;
     struct block_partition* view = part ? part : block_whole(dev);
     fsprobe_invalidate(view);
     if (removing && !part && dev->removed) mount_device_removed(dev);
@@ -219,6 +220,7 @@ static void block_event(struct block_device* dev, struct block_partition* part, 
     static char identity[6][96];
     /* not on a suspended dm device: the read would wait for the resume its caller (lvm2 renaming it) has yet to do */
     if (!removing && !dm_device_suspended(dev)) { unsigned k = fsprobe_uevent_pairs(view, identity); for (unsigned i = 0; i < k; i++) pairs[count++] = identity[i]; }
+    if (dev->removed && !removing) return;   /* it left during the probe: "remove" was sent */
     if (dev->kind && (!strcmp(dev->kind, "USB") || !strcmp(dev->kind, "UAS"))) pairs[count++] = "ID_BUS=usb";
     storage_uevent(action, devpath, pairs, count);
 }

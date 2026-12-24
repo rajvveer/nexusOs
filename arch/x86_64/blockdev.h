@@ -66,6 +66,7 @@ struct block_device {
     const struct block_extra_ops* extra;  /* optional: eject, discard, partition rescans, ioctls */
     uint64_t discard_granularity;   /* bytes, 0: no discard */
     unsigned generation;            /* bumped on media change / rescan */
+    bool late_release;              /* may go while others wait for a disk (USB): released by block_reap */
 };
 struct block_extra_ops {
     int (*eject)(struct block_device* dev);                      /* stop + eject (SCSI START STOP UNIT), 0 or -errno */
@@ -147,6 +148,7 @@ void block_hot_remove(struct block_device* dev);
 int  block_rescan(struct block_device* dev);
 void block_get(struct block_device* dev);
 void block_put(struct block_device* dev);
+bool block_reap(void);              /* boot CPU's poll: release late_release devices nobody uses any more; false: not now */
 struct block_device* block_find(const char* linux_name);           /* whole disk by Linux name */
 struct block_partition* block_find_partition(const char* linux_name); /* partition or whole disk (number 0) */
 struct block_partition* block_whole(struct block_device* dev);    /* the number-0 view of a disk */
