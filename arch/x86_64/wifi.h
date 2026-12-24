@@ -75,7 +75,7 @@ struct wifi_bss {
 struct wifi_station {                      /* an AP interface's peer (NL80211_CMD_NEW_STATION), or a STA's AP */
     bool used; uint8_t addr[6]; uint16_t aid, capability, listen_interval;
     uint32_t flags;                        /* 1 << NL80211_STA_FLAG_* */
-    struct wifi_key ptk;
+    struct wifi_key ptk; bool encrypted;   /* encrypted: it has had a key since it associated, so no data in clear any more, either way */
     uint64_t rx_packets, tx_packets, rx_bytes, tx_bytes, tx_failed, rx_dropped, connected_ns, last_rx_ns;
     int signal;
 };

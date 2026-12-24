@@ -326,8 +326,15 @@ def scenario(g, note):
     for bad in ('/usr/sbin/iw dev wlan0 set type ibss', '/usr/sbin/iw dev wlan0 connect NexusNet', '/usr/sbin/iw dev wlan0 scan freq 1234'):
         out = g.run(bad, want=None); assert 'command failed' in out, (bad, out)
     g.run('/usr/sbin/iw dev wlan0 link', contains=('Connected to ' + AP2,))
+    def beacon(control, last, sequence, ssid):
+        address = '0200000000' + last
+        return control + '0000' + 'f' * 12 + address * 2 + sequence + '00' * 8 + '6400' + '0100' + '00%02x' % len(ssid) + ssid.encode().hex()
+    for frame in (beacon('8000', 'a1', '0000', 'WholeFrame'), beacon('8000', 'a2', '0100', 'LaterFragment'), beacon('8004', 'a3', '0000', 'FirstFragment')):
+        g.sim('inject wlan3 ' + frame)
+    time.sleep(0.5)
+    g.run('/usr/sbin/iw dev wlan0 scan dump', contains=('SSID: WholeFrame',), absent=('LaterFragment', 'FirstFragment'))   # a part of a frame is never a frame
     note('hostile: %d injected frames (truncated, plain data under keys, bad CCMP, overlong IE, bogus responses) and invalid '
-         'iw requests (ibss, connect, bad frequency): rejected, link kept' % len(junk))
+         'iw requests (ibss, connect, bad frequency): rejected, link kept; fragments are not taken for frames' % len(junk))
 
     # ---- the Aurora Network app's Wi-Fi logic (aurora_wifi.c, headless) through nexus-netd: the session holds no network
     #      rights (CAP_NET_ADMIN); the root service runs the system wpa_supplicant and keeps the machine's saved networks ----
