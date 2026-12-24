@@ -126,6 +126,18 @@ static void abi3b_bpf(bool root) {
 /* ---- mounts (root): per-mount flags in statfs and /proc/mounts, nosymfollow, propagation ids, atime, mount API ---- */
 static int a3_mount(const char* source, const char* target, const char* type, unsigned long flags, const void* data) { return (int)syscall(SYS_mount, source, target, type, flags, data); }
 static int a3_umount(const char* target) { return (int)syscall(SYS_umount2, target, 0); }   /* (glibc's sys/mount.h and linux/mount.h do not mix) */
+/* A fresh writable volume at `path`: a tmpfs where the kernel mounts one, else a bind mount of a private directory with
+ * the same per-mount flags. What only a tmpfs or peer groups can show is skipped without them (a3_tmpfs). */
+static bool a3_tmpfs;
+static void a3_volume_dir(const char* path, char* out, size_t size) { snprintf(out, size, "%s.dir", path); }
+static int a3_volume(const char* path, unsigned long flags) {
+    if (a3_tmpfs) return a3_mount("abi3b", path, "tmpfs", flags, "");
+    char dir[128]; a3_volume_dir(path, dir, sizeof(dir)); mkdir(dir, 0755);
+    if (a3_mount(dir, path, NULL, MS_BIND, NULL)) return -1;
+    return flags ? a3_mount(NULL, path, NULL, MS_REMOUNT | MS_BIND | flags, NULL) : 0;
+}
+static bool a3_volume_gone(const char* path) { char dir[128]; a3_volume_dir(path, dir, sizeof(dir)); return a3_tmpfs || rmdir(dir) == 0; }   /* unmounted and emptied */
+static bool a3_ext4(const char* path) { struct statfs sf; return statfs(path, &sf) == 0 && sf.f_type == 0xEF53; }
 static bool a3_mountinfo_line(const char* point, char* out, size_t size) {
     FILE* f = fopen("/proc/self/mountinfo", "r"); if (!f) return false;
     char line[1024]; bool found = false;
@@ -137,7 +149,7 @@ static bool a3_mountinfo_line(const char* point, char* out, size_t size) {
 static void abi3b_mounts(void) {
     const char* a = "/tmp/abi3b-mnt-a"; const char* b = "/tmp/abi3b-mnt-b"; const char* c = "/tmp/abi3b-mnt-c";
     mkdir(a, 0755); mkdir(b, 0755); mkdir(c, 0755);
-    CHECK(a3_mount("abi3b", a, "tmpfs", MS_NOSYMFOLLOW | MS_NODIRATIME | MS_NOSUID, "") == 0);
+    CHECK(a3_volume(a, MS_NOSYMFOLLOW | MS_NODIRATIME | MS_NOSUID) == 0);
     struct statfs sf; CHECK(statfs(a, &sf) == 0 && (sf.f_flags & 0x2000) && (sf.f_flags & 0x800) && (sf.f_flags & 2));   /* ST_NOSYMFOLLOW, ST_NODIRATIME, ST_NOSUID */
     char line[1024]; CHECK(a3_mountinfo_line(a, line, sizeof(line)) && strstr(line, "nodiratime") && strstr(line, "nosymfollow"));
     char file[128]; snprintf(file, sizeof(file), "%s/target", a); int fd = open(file, O_CREAT | O_RDWR, 0644); CHECK(fd >= 0); if (fd >= 0) close(fd);
@@ -154,7 +166,7 @@ static void abi3b_mounts(void) {
     ERR(accept(tree, NULL, NULL), EBADF);                        /* open_tree fds are O_PATH (accept03) */
     int ep = epoll_create1(0); struct epoll_event ev = {.events = EPOLLIN};
     ERR(epoll_ctl(ep, EPOLL_CTL_ADD, tree, &ev), EBADF);         /* epoll_ctl06 */
-    int ctx = (int)syscall(430, "tmpfs", 0); CHECK(ctx >= 0);
+    int ctx = (int)syscall(430, a3_tmpfs ? "tmpfs" : "vfat", 0); CHECK(ctx >= 0);
     ERR(epoll_ctl(ep, EPOLL_CTL_ADD, ctx, &ev), EPERM);          /* fscontext: no poll */
     CHECK(syscall(431, ctx, 1 /* SET_STRING */, "sync", "false", 0) == 0);   /* superblock flag keys take any value (fspick01) */
     char big[300]; memset(big, 'A', 299); big[299] = 0;
@@ -164,6 +176,8 @@ static void abi3b_mounts(void) {
     char longname[200]; memset(longname, 'x', 199); longname[199] = 0;
     ERR(syscall(430, longname, 0), ENODEV);                      /* an fs name longer than the buffer (no overrun) */
     close(ctx); close(ep); close(tree);
+    char node[128]; snprintf(node, sizeof(node), "%s/blk", a); struct stat s1, s2; char buf[8]; struct timespec pause = {1, 100000000};
+    if (!a3_tmpfs) { CHECK(a3_umount(b) == 0); unlink(link); unlink(file); CHECK(a3_umount(a) == 0); goto nodes; }
     int pick = (int)syscall(433, AT_FDCWD, a, 0); CHECK(pick >= 0);   /* fspick + CMD_RECONFIGURE ro, then rw (fspick01) */
     CHECK(syscall(431, pick, 1, "sync", "false", 0) == 0 && syscall(431, pick, 0, "ro", NULL, 0) == 0 && syscall(431, pick, 7, NULL, NULL, 0) == 0);
     CHECK(statfs(a, &sf) == 0 && (sf.f_flags & 1));
@@ -183,9 +197,8 @@ static void abi3b_mounts(void) {
     CHECK(a3_umount(a) == 0);
     CHECK(a3_mount("abi3b", a, "tmpfs", MS_STRICTATIME, "") == 0);
     fd = open(file, O_CREAT | O_RDWR, 0644); CHECK(fd >= 0);
-    struct stat s1, s2; char buf[8];
     CHECK(write(fd, "hello", 5) == 5 && fstat(fd, &s1) == 0);
-    struct timespec pause = {1, 100000000}; nanosleep(&pause, NULL);
+    nanosleep(&pause, NULL);
     CHECK(pread(fd, buf, 5, 0) == 5 && fstat(fd, &s2) == 0);
     if (!(s2.st_atime > s1.st_atime)) printf("[64] KABI3 atime before %ld.%09ld after %ld.%09ld mtime %ld\n", (long)s1.st_atim.tv_sec, s1.st_atim.tv_nsec, (long)s2.st_atim.tv_sec, s2.st_atim.tv_nsec, (long)s2.st_mtime);
     CHECK(s2.st_atime > s1.st_atime);
@@ -196,16 +209,23 @@ static void abi3b_mounts(void) {
     CHECK(write(fd, "hello", 5) == 5 && fstat(fd, &s1) == 0); nanosleep(&pause, NULL);
     CHECK(pread(fd, buf, 5, 0) == 5 && fstat(fd, &s2) == 0 && s2.st_atime == s1.st_atime);
     if (fd >= 0) close(fd);
-    /* MS_NODEV: a device node there is EACCES before the device (mount03); a loop node creates its device (fgetxattr02) */
-    char node[128]; snprintf(node, sizeof(node), "%s/blk", a);
-    CHECK(a3_umount(a) == 0 && a3_mount("abi3b", a, "tmpfs", MS_NODEV, "") == 0);
-    CHECK(mknod(node, S_IFBLK | 0600, makedev(7, 5)) == 0); ERR(open(node, O_RDWR), EACCES);
-    CHECK(a3_umount(a) == 0 && a3_mount("abi3b", a, "tmpfs", 0, "") == 0);
-    CHECK(mknod(node, S_IFBLK | 0600, makedev(7, 6)) == 0); fd = open(node, O_RDONLY); CHECK(fd >= 0); if (fd >= 0) close(fd);
-    int control = open("/dev/loop-control", O_RDWR); CHECK(control >= 0 && ioctl(control, 0x4C81 /* LOOP_CTL_REMOVE */, 6) == 0);   /* (the campaign counts pages) */
-    if (control >= 0) close(control);
     CHECK(a3_umount(a) == 0);
-    rmdir(a); rmdir(b); rmdir(c);
+nodes:
+    /* MS_NODEV: a device node there is EACCES before the device (mount03); a loop node creates its device (fgetxattr02) */
+    if (a3_tmpfs || a3_ext4("/tmp")) {   /* (a FAT root keeps no block device nodes) */
+        CHECK(a3_volume(a, MS_NODEV) == 0);
+        CHECK(mknod(node, S_IFBLK | 0600, makedev(7, 5)) == 0); ERR(open(node, O_RDWR), EACCES); unlink(node);
+        CHECK(a3_umount(a) == 0 && a3_volume(a, 0) == 0);
+        CHECK(mknod(node, S_IFBLK | 0600, makedev(7, 6)) == 0); fd = open(node, O_RDONLY); CHECK(fd >= 0); if (fd >= 0) close(fd);
+        int control = open("/dev/loop-control", O_RDWR); CHECK(control >= 0 && ioctl(control, 0x4C81 /* LOOP_CTL_REMOVE */, 6) == 0);   /* (the campaign counts pages) */
+        if (control >= 0) close(control);
+        if (!a3_tmpfs) {   /* a hard link through the bind lands in the bound directory, not in the covered one */
+            snprintf(link, sizeof(link), "%s/hard", a); fd = open(file, O_CREAT | O_RDWR, 0644); CHECK(fd >= 0); if (fd >= 0) close(fd);
+            CHECK(syscall(SYS_link, file, link) == 0 && stat(link, &s1) == 0 && s1.st_nlink == 2 && unlink(link) == 0 && unlink(file) == 0);
+        }
+        unlink(node); CHECK(a3_umount(a) == 0);
+    }
+    CHECK(a3_volume_gone(a)); rmdir(a); rmdir(b); rmdir(c);
     PASS("abi3b mounts: statfs/mountinfo per-mount flags, nosymfollow, bind attrs, O_PATH trees, fscontext rules, propagation ids, atime, nodev, loop probe");
 }
 /* ---- memory: MAP_GROWSDOWN and its guard gap (mmap18), PROCMAP_QUERY (ioctl10), /proc/self/pagemap (mmap12),
@@ -353,11 +373,11 @@ static void abi3b_io(bool root) {
         struct epoll_event ee = {.events = EPOLLPRI, .data.fd = mfd}, out;
         CHECK(mfd >= 0 && ep >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, mfd, &ee) == 0 && epoll_wait(ep, &out, 1, 0) == 0);
         ERR(epoll_ctl(ep, EPOLL_CTL_ADD, st, &ee), EPERM);   /* other proc files stay unpollable */
-        CHECK(a3_mount("abi3b", d, "tmpfs", 0, "") == 0 && epoll_wait(ep, &out, 1, 1000) == 1 && (out.events & EPOLLPRI));
+        CHECK(a3_volume(d, 0) == 0 && epoll_wait(ep, &out, 1, 1000) == 1 && (out.events & EPOLLPRI));
         char rb[4096]; lseek(mfd, 0, SEEK_SET); while (read(mfd, rb, sizeof(rb)) > 0) {}
         CHECK(epoll_wait(ep, &out, 1, 0) == 0);                                  /* a read clears it */
         CHECK(a3_umount(d) == 0 && epoll_wait(ep, &out, 1, 1000) == 1 && (out.events & EPOLLPRI));
-        close(st); close(ep); close(mfd); rmdir(d);
+        close(st); close(ep); close(mfd); CHECK(a3_volume_gone(d)); rmdir(d);
     }
     PASS("abi3b io: O_DIRECT pipe packets, splice/vmsplice, aio RWF_NOWAIT, unix recv, MSG_MORE cork, handles, DEFER_TASKRUN (+ poll at arm), self-polls, mounts EPOLLPRI");
 }
@@ -487,9 +507,9 @@ static void abi3b_sched(bool root) {
 /* ---- filesystems (root): renameat2 EXCHANGE/WHITEOUT on tmpfs and an ext4 /tmp, tmpfs size= counts held pages ---- */
 static void abi3b_fs(void) {
     const char* d = "/tmp/abi3b-fs"; mkdir(d, 0755);
-    for (int pass = 0; pass < 2; pass++) {
-        struct statfs sf; if (pass == 0) CHECK(a3_mount("abi3b", d, "tmpfs", 0, "") == 0);
-        else if (statfs("/tmp", &sf) || sf.f_type != 0xEF53) break;   /* the ext4 root (a FAT root has no RENAME_EXCHANGE) */
+    for (int pass = a3_tmpfs ? 0 : 1; pass < 2; pass++) {
+        if (pass == 0) CHECK(a3_mount("abi3b", d, "tmpfs", 0, "") == 0);
+        else if (!a3_ext4("/tmp")) break;   /* the ext4 root (a FAT root has no RENAME_EXCHANGE) */
         char x[96], y[96], g[96]; snprintf(x, sizeof(x), "%s/x", d); snprintf(y, sizeof(y), "%s/y", d); snprintf(g, sizeof(g), "%s/g", d);
         int f = open(x, O_CREAT | O_WRONLY | O_TRUNC, 0644); CHECK(f >= 0 && write(f, "X", 1) == 1); if (f >= 0) close(f);
         f = open(y, O_CREAT | O_WRONLY | O_TRUNC, 0644); CHECK(f >= 0 && write(f, "Y", 1) == 1); if (f >= 0) close(f);
@@ -500,6 +520,7 @@ static void abi3b_fs(void) {
         unlink(x); unlink(y); unlink(g);
         if (pass == 0) CHECK(a3_umount(d) == 0);
     }
+    if (a3_tmpfs) {
     CHECK(a3_mount("abi3b", d, "tmpfs", 0, "size=64k") == 0);
     char s[96], full[96]; snprintf(s, sizeof(s), "%s/sparse", d); snprintf(full, sizeof(full), "%s/full", d);
     int sp = open(s, O_CREAT | O_RDWR, 0644); CHECK(sp >= 0 && ftruncate(sp, 1 << 30) == 0 && pwrite(sp, "x", 1, 512 << 20) == 1);   /* a hole costs nothing */
@@ -510,8 +531,9 @@ static void abi3b_fs(void) {
     CHECK(fallocate(fl, 3 /* PUNCH_HOLE | KEEP_SIZE */, 0, 4096) == 0 && pwrite(fl, block, 4096, (off_t)pages * 4096) == 4096);   /* a punched page is given back */
     close(fl); close(sp); unlink(full); unlink(s);
     CHECK(a3_umount(d) == 0);
+    }
     const char* da = "/tmp/abi3b-fs-a"; mkdir(da, 0755);   /* move_mount(MOVE_MOUNT_BENEATH): below the top mount (move_mount03) */
-    CHECK(a3_mount("abi3b", da, "tmpfs", 0, "") == 0 && a3_mount("abi3b", d, "tmpfs", 0, "") == 0);
+    CHECK(a3_volume(da, 0) == 0 && a3_volume(d, 0) == 0);
     char fa[96], fb[96]; snprintf(fa, sizeof(fa), "%s/A", da); snprintf(fb, sizeof(fb), "%s/B", d);
     int t = open(fa, O_CREAT | O_WRONLY, 0644); if (t >= 0) close(t); t = open(fb, O_CREAT | O_WRONLY, 0644); if (t >= 0) close(t);
     int tree = (int)syscall(428 /* open_tree */, AT_FDCWD, da, 1 /* OPEN_TREE_CLONE */ | O_CLOEXEC), to = open(d, O_PATH | O_NOFOLLOW);
@@ -519,11 +541,11 @@ static void abi3b_fs(void) {
     if (tree >= 0) close(tree); if (to >= 0) close(to);
     snprintf(fa, sizeof(fa), "%s/A", d);
     CHECK(access(fb, F_OK) == 0); ERR(access(fa, F_OK), ENOENT);              /* the top mount still shows */
-    CHECK(a3_umount(d) == 0 && access(fa, F_OK) == 0);                         /* then the one beneath */
-    CHECK(a3_umount(d) == 0 && a3_umount(da) == 0); rmdir(da);
-    for (int pass = 0; pass < 2; pass++) {   /* FS_IOC_GETFLAGS/SETFLAGS: immutable and append-only (unlink09, setxattr03, statx04) */
-        struct statfs sf; if (pass == 0) CHECK(a3_mount("abi3b", d, "tmpfs", 0, "") == 0);
-        else if (statfs("/tmp", &sf) || sf.f_type != 0xEF53) break;
+    CHECK(unlink(fb) == 0 && a3_umount(d) == 0 && access(fa, F_OK) == 0);      /* then the one beneath */
+    CHECK(unlink(fa) == 0 && a3_umount(d) == 0 && a3_umount(da) == 0); CHECK(a3_volume_gone(d) && a3_volume_gone(da)); rmdir(da);
+    for (int pass = a3_tmpfs ? 0 : 1; pass < 2; pass++) {   /* FS_IOC_GETFLAGS/SETFLAGS: immutable and append-only (unlink09, setxattr03, statx04) */
+        if (pass == 0) CHECK(a3_mount("abi3b", d, "tmpfs", 0, "") == 0);
+        else if (!a3_ext4("/tmp")) break;
         char p[96]; snprintf(p, sizeof(p), "%s/flagged", d);
         int f = open(p, O_CREAT | O_RDWR, 0644), flags = 0; CHECK(f >= 0 && write(f, "keep", 4) == 4 && ioctl(f, FS_IOC_GETFLAGS, &flags) == 0);
         int immutable = flags | FS_IMMUTABLE_FL; struct stat kept;
@@ -545,6 +567,11 @@ static void abi3b_fs(void) {
     PASS("abi3b fs: renameat2 EXCHANGE/WHITEOUT (tmpfs, ext4), tmpfs size= by held pages, SEEK_DATA/HOLE, MOVE_MOUNT_BENEATH, inode flags");
 }
 static void test_abi3b(bool root) {
+    if (root) {   /* does this kernel mount a tmpfs? */
+        const char* d = "/tmp/abi3b-probe"; mkdir(d, 0755); a3_tmpfs = a3_mount("abi3b", d, "tmpfs", 0, "") == 0;
+        if (a3_tmpfs) CHECK(a3_umount(d) == 0); else printf("[64] KABI3 abi3b: no tmpfs in this kernel, bind mounts instead\n");
+        rmdir(d); fflush(stdout);
+    }
     abi3b_path_max();
     abi3b_bpf(root);
     abi3b_memory();

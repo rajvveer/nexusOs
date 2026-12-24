@@ -354,6 +354,13 @@ static int create_in(const char* path, uint32_t mode, uint32_t rdev, const char*
     return error;
 }
 static void root_target(const char* path, char* full) { TARGET(t); if (translate(path, &t) && !t.fs) strcpy(full, t.full); else strcpy(full, path); }
+/* link and mknod work on the root file system's own paths (vfs.c): a path through a bind mount of a root directory becomes the
+ * path of that directory (it was created in the covered one). -30: the bind is read-only */
+int mount_root_path(char* path) {
+    TARGET(t); if (!translate(path, &t) || t.fs) return 0;
+    if (readonly(t.m)) return -30;
+    strcpy(path, t.full); return 0;
+}
 static int fat_create_code(int error) { return !error ? 0 : error == -17 ? -2 : error == -2 || error == -20 ? -3 : error == -28 ? -4 : -1; }
 int mnt_create_path(const char* path, bool is_dir, fat32_file_t* out) {
     int r = create_in(path, is_dir ? S_IFDIR | 0777 : S_IFREG | 0666, 0, NULL, out, true);

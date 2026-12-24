@@ -557,6 +557,7 @@ static int do_chown(struct path_target* t, uint32_t user_uid, uint32_t user_gid)
     int error = ext4_setattr(f, &attr); if (error) return error;
     return refresh_everywhere(f);
 }
+int mount_root_path(char* path);   /* mount.c */
 static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t newaddr, uint64_t flags) {
     if (flags & ~0x1400ULL) return -22;
     if ((flags & 0x1000) && !capable(2)) return -2; /* AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH */
@@ -572,6 +573,7 @@ static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t 
     if (!source.disk) return proc_path(source.path) ? -18 : -1;
     if (!posix) return -1; /* vfat has no hard links */
     if (source.file.is_dir) return -1;
+    if ((error = mount_root_path(path))) return error;
     fat32_file_t existing;
     if (!ext4_lookup(path, &existing)) return -17;
     if ((error = disk_parent_access(path))) return error;
@@ -590,6 +592,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     if ((error = kernel_path_at(dirfd, path, false, &bound))) return error;
     if (type == S_IFBLK && !strncmp(path, "/dev/", 5) && device_lookup(path) < 0) { int storage_mknod(const char* path, uint32_t rdev); return storage_mknod(path, (uint32_t)dev); }   /* /dev is devtmpfs */
     if (bound || proc_path(path) || device_lookup(path) >= 0) return -17;
+    if ((error = mount_root_path(path))) return error;
     fat32_file_t file;
     if (disk_lookup(path, &file)) return -17;
     if (!posix) {
@@ -833,6 +836,7 @@ static int64_t do_xattr(struct registers* r) {
     bool mounted = t.disk && t.file.mount && mnt_file_xattrs(&t.file);   /* an ext4 volume beside the root (the Android disk) */
     bool ext4_file = (posix && t.disk && !t.file.mount) || mounted;
     if (!ext4_file) return list ? 0 : -95;
+    if ((set || remove) && (t.file.iflags & 0x30U)) return -1;   /* immutable / append-only (Linux xattr_permission; LTP setxattr03) */
     bool trusted = !list && !strncmp(name, "trusted.", 8), user = !list && !strncmp(name, "user.", 5), security = !list && !strncmp(name, "security.", 9);
     bool acl = !list && (!strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
     unsigned type = t.file.mode & S_IFMT;

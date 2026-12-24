@@ -691,7 +691,7 @@ static void misc(void) {
     long before_fork = syscall(SYS_ioprio_get, 1, 0); CHECK(before_fork == (2 << 13 | 1 << 3 | 1));
     kid = fork(); CHECK(kid >= 0); if (!kid) _exit(syscall(SYS_ioprio_get, 1, 0) == before_fork ? 0 : 1);
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
-    CHECK(syscall(SYS_ioprio_get, 2, 0) >= 0 && syscall(SYS_ioprio_set, 1, 0, 0) == 0 && syscall(SYS_ioprio_get, 1, 0) == (2 << 13 | 4));
+    CHECK(syscall(SYS_ioprio_get, 2, 0) >= 0 && syscall(SYS_ioprio_set, 1, 0, 0) == 0 && syscall(SYS_ioprio_get, 1, 0) == 0);   /* class NONE set on purpose reads back (Linux get_task_raw_ioprio; LTP ioprio_set02) */
     ERR(syscall(SYS_rseq, NULL, 32, 0, 0x53053053), EINVAL);   /* wave 3: glibc registered this thread's area (kabi3.c) */
     CHECK(&__rseq_size == NULL || __rseq_size >= 20);
     puts("[64] KABI MISC PASS: quotactl/quotactl_fd errno, getcpu, rseq registered by glibc (sched_getcpu from cpu_id)");

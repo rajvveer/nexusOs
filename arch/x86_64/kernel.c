@@ -3126,7 +3126,8 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
      * LTP's tmpdir cleanup probes every entry with O_DIRECTORY and hung on FIFOs - 11 test timeouts) */
     if (exists && (flags & 0x10000) && !entry.is_dir && entry.native_kind && entry.native_kind != FAT32_NATIVE_SYMLINK) return -20;
     if (exists && (entry.mode & 0170000) == 0020000 && !(flags & 0x200000ULL)) {   /* a character special file on disk (a container's /dev): the kernel's node */
-        bool device_char_path(uint32_t rdev, char* out, unsigned capacity); char node[64];
+        bool device_char_path(uint32_t rdev, char* out, unsigned capacity); bool mount_path_nodev(const char* path); char node[64];
+        if (mount_path_nodev(path)) return -13;   /* MS_NODEV (Linux may_open_dev): a user's volume brings no devices */
         { unsigned need = ((flags & 3) != 1 ? DISK_MAY_READ : 0) | ((flags & 3) ? DISK_MAY_WRITE : 0); int denied = disk_access(&entry, need, true); if (denied) return denied; }
         return device_char_path(entry.rdev, node, sizeof(node)) ? file_open_resolved(node, (flags & ~0x20000ULL) | 1ULL << 40, NULL, internal, mode) : -6;
     }
@@ -3559,6 +3560,7 @@ static int filesystem_stat(uint64_t source, uint64_t output, bool descriptor) {
         stat.fsid[0] = space.serial; stat.fsid[1] = space.start_lba;
         if (disk_posix()) { disk_statfs(&stat.type, &stat.files, &stat.free_files); stat.flags = 0x420; /* ST_VALID|ST_NOATIME */ }
         if (disk_posix() ? fat32_is_readonly() : !private_path(path) || fat32_is_readonly()) stat.flags |= 1;
+        { bool mount_statfs_flags(const char* path, uint64_t* flags); uint64_t f; if (mount_statfs_flags(path, &f)) stat.flags |= f & ~0x1000ULL; }   /* a bind mount of a root directory: its own flags too (the root keeps noatime) */
         break;
     }
     case 4: stat.type = 0x534F434B; stat.flags |= 8; break;
