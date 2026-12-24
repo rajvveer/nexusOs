@@ -7,11 +7,16 @@
  * A drive pulled out while still mounted is lazily unmounted, with a warning. Files (aurora_places.c) lists the
  * mounts below /media and unmounts/ejects them. NTFS and ext4 drives go through their FUSE drivers when installed
  * (ntfs-3g, fuse2fs); otherwise the notice says which program is missing. Disks holding a system mount (the root
- * when booted from USB) are never touched. */
+ * when booted from USB) are never touched.
+ *
+ * Aurora has one thread and is pid 1, and a bad drive answers after minutes or never: everything that reads a drive or
+ * mounts it is done by a child, one drive after the other (next_job). A drive plugged in while the screen is locked is
+ * mounted when the user is back. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,11 +28,18 @@
 #include <linux/netlink.h>
 #include <wayland-server.h>
 #include "aurora_media.h"
+#include "aurora_lock.h"
 
 #define MEDIA_UID 1000
 static void (*notify)(const char* text);
 static int uevents = -1;
-static struct wl_event_source* source;
+static struct wl_event_loop* events;
+static struct wl_event_source *source, *report_source;
+/* What waits for the child. name "": the drives that were there before the desktop. */
+#define JOBS 32
+static struct job { bool gone; char name[44], type[16], label[80], uuid[80]; } jobs[JOBS];
+static int job_count; static pid_t worker;
+static int report = -1;   /* the child's end of the pipe its notices come through, one string each */
 
 static const char* property(const char* data, size_t size, const char* key) {
     size_t n = strlen(key);
@@ -105,7 +117,7 @@ static void volume_name(const char* label, const char* uuid, char* out, size_t c
 }
 static void say(const char* format, const char* name, const char* detail) {
     char text[256]; snprintf(text, sizeof(text), format, name, detail ? detail : "");
-    if (notify) notify(text);
+    size_t n = strlen(text) + 1; if (report >= 0 && write(report, text, n) != (ssize_t)n) perror("aurora media: notice");
 }
 /* A FUSE driver run as the desktop user: helper SOURCE POINT -o OPTIONS (it mounts through /dev/fuse itself). */
 static int fuse_helper(const char* const* candidates, const char* device, const char* point, const char* options) {
@@ -169,14 +181,51 @@ static void removed(const char* name) {
     printf("[64] AURORA MEDIA UNSAFE REMOVAL source=%s point=%s detach=%d\n", device, point, result ? -errno : 0); fflush(stdout);
     say("\"%s\" was removed without ejecting it first. Recent changes may be lost.%s", leaf, "");
 }
+static void coldplug(void);
+static void next_job(void);
+static int job_report(int fd, uint32_t mask, void* data) {
+    (void)mask; (void)data; char text[4096]; ssize_t n = read(fd, text, sizeof(text) - 1);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+    if (n > 0) { text[n] = 0; for (const char* p = text; p < text + n; p += strlen(p) + 1) if (*p && notify) notify(p); return 0; }
+    wl_event_source_remove(report_source); report_source = NULL; close(fd); next_job(); return 0;   /* the child is done */
+}
+bool aurora_media_reaped(pid_t pid) { if (pid <= 0 || pid != worker) return false; worker = 0; next_job(); return true; }
+static void next_job(void) {
+    int i = 0; while (i < job_count && aurora_lock_active() && !jobs[i].gone) i++;   /* locked: nothing new is mounted */
+    if (worker || report_source || i == job_count) return;
+    int p[2]; if (pipe2(p, O_CLOEXEC)) { perror("aurora media: pipe"); return; }
+    fflush(stdout); fflush(stderr); pid_t pid = fork();
+    if (pid < 0) { perror("aurora media: fork"); close(p[0]); close(p[1]); return; }
+    if (!pid) {
+        /* nothing else of Aurora's stays open here: a program whose connection or pipe Aurora closes meanwhile must notice */
+        report = dup2(p[1], 3); close_range(4, ~0U, 0); fcntl(report, F_SETFD, FD_CLOEXEC);
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); signal(SIGCHLD, SIG_DFL);
+        if (jobs[i].gone) removed(jobs[i].name); else if (!jobs[i].name[0]) coldplug(); else automount(jobs[i].name, jobs[i].type, jobs[i].label, jobs[i].uuid);
+        _exit(0);
+    }
+    close(p[1]); memmove(&jobs[i], &jobs[i + 1], (size_t)(--job_count - i) * sizeof(*jobs)); worker = pid;
+    fcntl(p[0], F_SETFL, O_NONBLOCK); report_source = wl_event_loop_add_fd(events, p[0], WL_EVENT_READABLE, job_report, NULL);
+    if (!report_source) { perror("aurora media: watch"); close(p[0]); }
+}
+void aurora_media_unlocked(void) { next_job(); }
+static void job_add(bool gone, const char* name, const char* type, const char* label, const char* uuid) {
+    for (int i = job_count; i-- > 0; ) if (!strcmp(jobs[i].name, name)) {   /* pulled out before its turn, or announced again */
+        if (!jobs[i].gone) memmove(&jobs[i], &jobs[i + 1], (size_t)(--job_count - i) * sizeof(*jobs)); else if (gone) return;
+    }
+    if (job_count == JOBS) { printf("[64] AURORA MEDIA SKIP /dev/%s (too many drives at once)\n", name); fflush(stdout); return; }
+    struct job* j = &jobs[job_count++]; *j = (struct job){.gone = gone};
+    snprintf(j->name, sizeof(j->name), "%s", name); snprintf(j->type, sizeof(j->type), "%s", type ? type : "");
+    snprintf(j->label, sizeof(j->label), "%s", label ? label : ""); snprintf(j->uuid, sizeof(j->uuid), "%s", uuid ? uuid : "");
+    next_job();
+}
 static void handle(const char* data, size_t size) {
     const char* action = property(data, size, "ACTION"), *subsystem = property(data, size, "SUBSYSTEM"), *name = property(data, size, "DEVNAME");
     if (!action || !subsystem || !name || strcmp(subsystem, "block") || strchr(name, '/') || strlen(name) > 40) return;
-    if (!strcmp(action, "remove")) { removed(name); return; }
+    if (!strcmp(action, "remove")) { job_add(true, name, NULL, NULL, NULL); return; }
     if (strcmp(action, "add")) return;
     const char* bus = property(data, size, "ID_BUS"), *usage = property(data, size, "ID_FS_USAGE"), *type = property(data, size, "ID_FS_TYPE");
     if (!bus || strcmp(bus, "usb") || !usage || strcmp(usage, "filesystem") || !type) return;
-    automount(name, type, property(data, size, "ID_FS_LABEL"), property(data, size, "ID_FS_UUID"));
+    job_add(false, name, type, property(data, size, "ID_FS_LABEL"), property(data, size, "ID_FS_UUID"));
 }
 static int readable(int fd, uint32_t mask, void* data) {
     (void)mask; (void)data;
@@ -246,7 +295,7 @@ static void coldplug(void) {
     closedir(d);
 }
 bool aurora_media_init(struct wl_event_loop* loop, void (*notice)(const char* text)) {
-    notify = notice;
+    notify = notice; events = loop;
     uevents = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
     if (uevents < 0) { perror("aurora media: uevent socket"); return false; }
     struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = 1};
@@ -254,6 +303,6 @@ bool aurora_media_init(struct wl_event_loop* loop, void (*notice)(const char* te
         perror("aurora media: uevent listener"); close(uevents); uevents = -1; return false;
     }
     printf("[64] AURORA MEDIA listening\n"); fflush(stdout);
-    coldplug();
+    job_add(false, "", NULL, NULL, NULL);   /* coldplug() */
     return true;
 }
