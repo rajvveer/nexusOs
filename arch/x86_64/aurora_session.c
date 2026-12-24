@@ -299,6 +299,7 @@ void aurora_session_start(const char* name, const char* password) {
     pid_t pid = fork();
     if (!pid) {
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); signal(SIGCHLD, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+        setsid();   /* its user may stop it or signal its group: not the one of pid 1 */
         if (dup2(pw[0], 0) < 0 || dup2(sv[1], NEXUS_SESSION_FD) < 0) _exit(127);
         execl(NEXUS_SESSION_PROGRAM, "nexus-session", "start", u.name, id_text, (char*)NULL); _exit(127);
     }

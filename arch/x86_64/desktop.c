@@ -2748,7 +2748,8 @@ static void shell_action(int action){
             char** program=command;while(program[0]&&program[0][0]!='/'&&strchr(program[0],'='))program++;
             if(!program[0]||program[0][0]!='/'){free_arguments(loaded);shell_message("The launch configuration is invalid.");return;}}
         pid_t child=aurora_session_foreign()?aurora_session_run(command,app_commands[i].name):fork();   /* another user's session: its agent starts it as that user */
-        if(!child){while(command[0]&&command[0][0]!='/'&&strchr(command[0],'=')){if(!strcmp(command[0],"X11=rootless"))aurora_xwm_child_env();else putenv(command[0]);command++;}   /* X11=rootless: Aurora's X display */
+        if(!child){setsid();   /* pid 1's own session is for its helpers: nexusd trusts it, and "kill 0" in a script reaches all of a group */
+            while(command[0]&&command[0][0]!='/'&&strchr(command[0],'=')){if(!strcmp(command[0],"X11=rootless"))aurora_xwm_child_env();else putenv(command[0]);command++;}   /* X11=rootless: Aurora's X display */
             execv(command[0],command);perror("Aurora application exec");_exit(127);}
         free_arguments(loaded);
         if(child<0){shell_message("Could not start application: process or memory limit.");return;}
@@ -2832,7 +2833,7 @@ static bool shell_key(unsigned key,int value){
     if(value&&!aurora_lock_active()&&(key==KEY_SYSRQ||(super&&shift&&key==KEY_5))){   /* Print (Shift: a portion, Ctrl: to the clipboard), Shift+Super+5: the panel; Shift+Super+1..4 stay aurora_wm's (window to workspace): aurora_screenshot.h */
         shell_keys[key/8]|=mask;if(key==KEY_5){shell_action(AURORA_ACTION_SCREENSHOT);return true;}
         char* argv[]={"/bin/aurora-app","screenshot",shift?"--region":"--screen",control?"--clipboard":NULL,NULL};
-        pid_t pid=aurora_session_foreign()?aurora_session_run(argv,"screenshot"):fork();if(!pid){execv(argv[0],argv);_exit(127);}
+        pid_t pid=aurora_session_foreign()?aurora_session_run(argv,"screenshot"):fork();if(!pid){setsid();execv(argv[0],argv);_exit(127);}
         if(!aurora_session_foreign())aurora_screencopy_permit(pid);   /* the user asked for this picture */
         printf("[64] AURORA SCREENSHOT KEY %s%s pid=%ld\n",argv[2],control?" clipboard":"",(long)pid);fflush(stdout);return true;}
     if(value&&super&&(key==KEY_EQUAL||key==KEY_MINUS)){shell_keys[key/8]|=mask;aurora_a11y_zoom(key==KEY_EQUAL?1:-1);return true;}   /* magnifier */
