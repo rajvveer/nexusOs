@@ -233,7 +233,7 @@ int aurora_authdialog_main(int argc, char** argv) {
     char what[200], words[180] = ""; if (ask.description) auth_clean(words, sizeof(words), ask.description, 160);
     if (ask.account) auth_account_text(ask.account, ask.accounts, what, sizeof(what)); else if (ask.pass_fd >= 0 && words[0]) snprintf(what, sizeof(what), "%s", words); else auth_action_text(action, what, sizeof(what));
     snprintf(sentence, sizeof(sentence), "%s wants to %s%s", app_name, what, ask.program ? ":" : "");
-    if (words[0] && strcmp(words, what)) { auth_clean(words, sizeof(words), ask.description, 110); snprintf(says, sizeof(says), "%s says: \"%s\"", app_name, words); }
+    if (words[0] && strcmp(words, what)) { auth_clean(words, sizeof(words), ask.description, 110); for (char* q = words; *q; q++) if (*q == '"') *q = '\''; snprintf(says, sizeof(says), "%s says: \"%s\"", app_name, words); }
     int height = lay_out(500, false); if (!fits) refuse("the command is too long to be shown");
     struct aurora_user me; bool known = aurora_user_by_uid((unsigned)getuid(), &me), own = ask.account && known && !strcmp(ask.account[0], "passwd") && !strcmp(ask.account[1], me.name);
     char line[256], reply[128]; snprintf(line, sizeof(line), "QUERY %u %s\n", (unsigned)getuid(), action); bool asked = aurora_authz_request(line, reply, sizeof(reply));

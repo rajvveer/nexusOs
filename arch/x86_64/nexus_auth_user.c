@@ -171,10 +171,9 @@ static bool set_member(const char* group, gid_t gid_if_new, const char* user, bo
         seen = true;
         char* members = line; for (int i = 0; i < 3 && members; i++) { members = strchr(members, ':'); if (members) members++; }
         size_t prefix = members ? (size_t)(members - line) : strlen(line);
-        char list[1024] = ""; if (members) snprintf(list, sizeof(list), "%s", members);
         strncat(out, line, prefix); if (!members) strcat(out, ":");
         bool first = true;
-        for (char* s2 = NULL, *m = strtok_r(list, ",", &s2); m; m = strtok_r(NULL, ",", &s2)) if (strcmp(m, user)) { if (!first) strcat(out, ","); strcat(out, m); first = false; }
+        for (char* s2 = NULL, *m = members ? strtok_r(members, ",", &s2) : NULL; m; m = strtok_r(NULL, ",", &s2)) if (strcmp(m, user)) { if (!first) strcat(out, ","); strcat(out, m); first = false; }
         if (member) { if (!first) strcat(out, ","); strcat(out, user); }
         strcat(out, "\n");
     }

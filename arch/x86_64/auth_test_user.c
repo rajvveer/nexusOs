@@ -7,7 +7,8 @@
  *   passwords throttle root's checks (even the right one, also from three parallel helpers, also when the caller lets no
  *   file grow and ignores SIGCHLD and SIGXFSZ) while nexus still verifies; path-like and over-long input refused;
  *   as an administrator: useradd (uid 1001, private group, /home/alice 0700; no names of system accounts or groups),
- *   admin grant, no self-demotion or self-deletion, userdel. Log: [64] AUTHTEST ... ; failures: [64] AUTHTEST FAIL. */
+ *   admin grant, no self-demotion or self-deletion, userdel (she leaves every group, also a large one).
+ * Log: [64] AUTHTEST ... ; failures: [64] AUTHTEST FAIL. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -51,12 +52,17 @@ static bool file_has(const char* path, const char* text) {
     ssize_t n = read(fd, data, sizeof(data) - 1); close(fd); return n > 0 && strstr(data, text);
 }
 
-static int promote(void) {   /* /bin/authtest-root promote: nexus joins sudo (test setup only) */
+static const char* crew(const char* more) {   /* a line of /etc/group with 1,300 characters of members */
+    static char text[2048]; int n = snprintf(text, sizeof(text), "crew:x:900:");
+    for (int i = 0; i < 70; i++) n += snprintf(text + n, sizeof(text) - (size_t)n, "%sa-member-called-%02d", i ? "," : "", i);
+    snprintf(text + n, sizeof(text) - (size_t)n, "%s\n", more); return text;
+}
+static int promote(void) {   /* /bin/authtest-root promote: nexus joins sudo, and there is a large group with alice in it (test setup only) */
     CHECK(geteuid() == 0);
     char data[4096] = {0}; int fd = open("/etc/group", O_RDONLY | O_CLOEXEC); CHECK(fd >= 0);
     ssize_t n = read(fd, data, sizeof(data) - 1); close(fd); CHECK(n > 0);
     char* at = strstr(data, "sudo:x:27:\n"); CHECK(at);
-    char next[4200]; snprintf(next, sizeof(next), "%.*ssudo:x:27:nexus\n%s", (int)(at - data), data, at + strlen("sudo:x:27:\n"));
+    char next[6400]; snprintf(next, sizeof(next), "%.*ssudo:x:27:nexus\n%s%s", (int)(at - data), data, at + strlen("sudo:x:27:\n"), crew(",alice"));
     fd = open("/etc/group", O_WRONLY | O_TRUNC | O_CLOEXEC); CHECK(fd >= 0 && write(fd, next, strlen(next)) == (ssize_t)strlen(next) && !close(fd));
     return 0;
 }
@@ -137,6 +143,7 @@ int main(int argc, char** argv, char** envp) {
     snprintf(line, sizeof(line), "%s\n", NEW_PW); CHECK(HELPER(line, "admin", "alice", "1") == AURORA_AUTH_OK && file_has("/etc/group", "sudo:x:27:nexus,alice\n"));
     CHECK(HELPER(line, "admin", "nexus", "0") == AURORA_AUTH_DENIED && HELPER(line, "userdel", "nexus") == AURORA_AUTH_DENIED);
     CHECK(HELPER(line, "userdel", "alice") == AURORA_AUTH_OK && !file_has("/etc/passwd", "alice:") && file_has("/etc/group", "sudo:x:27:nexus\n"));
+    CHECK(file_has("/etc/group", crew("")));   /* she left the large group, and it kept everybody else */
     CHECK(HELPER("alicePw1\n", "verify", "alice") == AURORA_AUTH_UNKNOWN_USER);
     PASS("administrator: useradd (uid 1001, group, /home/alice 0700; no names of system accounts and groups), admin grant, no self-demotion or self-deletion, userdel");
     puts("[64] AUTHTEST ALL PASSED"); fflush(stdout);

@@ -571,9 +571,10 @@ static DBusHandlerResult begin_operation(DBusMessage* m, unsigned uid, long pid,
  * ALLOW_INTERACTIVE_AUTHORIZATION flag), is put to the authorization broker nexus-polkitd as the polkit action logind
  * uses (org.freedesktop.login1.<op>[-multiple-sessions|-ignore-inhibit]). AUTHORIZED: done; DENIED: AccessDenied;
  * CHALLENGE: Aurora's authentication dialog (aurora-app authenticate, the genuine one the secure attention key checks)
- * runs as the caller in the caller's graphical session and hands the password it verified to logind on a pipe; logind
+ * runs as the caller in the caller's graphical session and hands the password it verified to logind on a socket; logind
  * has the broker CHECK it once more itself before the operation starts. Cancelled or failed: AccessDenied. Without the
  * broker or a graphical session of the caller: InteractiveAuthorizationRequired, as before. */
+#include "privileged.h"   /* root_peer() */
 #define POLKIT_SOCKET "/run/nexus-polkit.sock"
 #define AUTH_DIALOG "/bin/aurora-app"
 #define MAX_AUTH 4
@@ -583,7 +584,7 @@ static bool broker_ask(const char* line, char* reply, size_t size) {   /* one re
     reply[0] = 0; int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return false;
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", POLKIT_SOCKET);
     bool ok = false;
-    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, line, strlen(line)) == (ssize_t)strlen(line)) {
+    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && root_peer(s) && write(s, line, strlen(line)) == (ssize_t)strlen(line)) {   /* (only root's broker decides, and sees the password) */
         size_t used = 0; uint64_t end = now_us(CLOCK_MONOTONIC) + 15000000;   /* a wrong password costs the broker 2 s */
         while (used < size - 1) {
             uint64_t now = now_us(CLOCK_MONOTONIC); if (now >= end) break;
