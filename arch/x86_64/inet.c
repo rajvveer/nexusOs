@@ -417,6 +417,7 @@ static int address_output(struct inet_socket* s, uint64_t pointer, uint64_t size
 static int bind_address(struct inet_socket* s, uint64_t pointer, uint64_t size) {
     if (s->connection || (s->local_port && s->kind != KIND_RAW) || s->listening || s->bound_set) return -22;
     struct endpoint e; int error = address_load(s, pointer, size, &e, false); if (error) return error;
+    if (s->kind == KIND_STREAM && (error = landlock_net(e.port, false))) return error;
     if (s->family == AF_INET6 && is4(&e.address) && s->v6only) return -22;
     /* CLONE_NEWNET (namespaces.c): an isolated network namespace has only loopback - no other address exists there. */
     if (net_isolated(s) && !(is4(&e.address) ? !v4(&e.address) || (v4(&e.address) >> 24) == 0x7F : ip6a_any(&e.address) || ip6a_loopback(&e.address)))
@@ -552,6 +553,7 @@ static int connect_address(struct inet_socket* s, uint64_t pointer, uint64_t siz
         }
     }
     struct endpoint e; int error = address_load(s, pointer, size, &e, s->datagram); if (error) return error;
+    if (s->kind == KIND_STREAM && (error = landlock_net(e.port, true))) return error;
     if (s->listening) return -106;   /* EISCONN, as Linux for a socket in TCP_LISTEN */
     if (s->connection) {
         if (!s->connecting) return -106;
@@ -1766,4 +1768,3 @@ unsigned inet_proc_lines(int family, int kind, char* out, unsigned capacity) {
     }
     out[n] = 0; return n;
 }
-bool inet_socket_tcp(struct inet_socket* s, int* family) { *family = s->family; return s->kind == KIND_STREAM; }   /* landlock.c */

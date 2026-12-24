@@ -1683,7 +1683,7 @@ static int link_paths(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64
     char path[FAT32_PATH_MAX]; struct open_file* bound;
     if ((error = kernel_user_path(newaddr, path))) return error;
     if (!path[0]) return -2;
-    if ((error = kernel_path_at(newdir, path, false, &bound))) return error;
+    if ((error = kernel_path_at(newdir, path, false, &bound)) || (error = landlock_refer(source.path, source.bound, path, false, false))) return error;
     fat32_file_t existing;
     if (bound || mnt_lookup(path, &existing)) return -17;
     if (!source.disk) return -2;
@@ -1706,7 +1706,7 @@ static int mknod_path(uint64_t directory, uint64_t address, uint64_t mode, uint6
     char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
-    if ((error = kernel_path_at(directory, path, false, &bound))) return error;
+    if ((error = kernel_path_at(directory, path, false, &bound)) || (error = landlock_make(path, type))) return error;
     fat32_file_t file;
     if (bound || mnt_lookup(path, &file)) return -17;
     if ((error = mnt_parent_access(path))) return error;

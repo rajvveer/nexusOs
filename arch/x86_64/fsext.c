@@ -67,7 +67,8 @@ static int link_call(uint64_t old_directory, uint64_t old_address, uint64_t new_
     int error = resolve(old_directory, old_address, flags, (flags & AT_SYMLINK_FOLLOW) != 0, from, &bound, &description);
     if (!error) error = description ? fd_description_stat(description, &source) : native_path_stat(from, bound, (flags & AT_SYMLINK_FOLLOW) != 0, &source);
     if (error) return error;
-    if ((error = native_path_resolve(new_directory, new_address, false, to, &bound))) return error;
+    struct open_file* from_bound = description ? description : bound;
+    if ((error = native_path_resolve(new_directory, new_address, false, to, &bound)) || (error = landlock_refer(from, from_bound, to, false, false))) return error;
     if (shm_path(from) || shm_path(to)) return shm_link_path(from, to);   /* /dev/shm names (sem_open) */
     error = native_path_stat(to, bound, false, &target);
     if (!error) return -17;
@@ -241,7 +242,7 @@ static int readahead_call(uint64_t fd, int64_t offset, uint64_t count) {
 static int truncate_call(uint64_t address, int64_t length) {
     if (length < 0) return -22;
     char path[FAT32_PATH_MAX]; struct open_file* bound; struct regular_view view;
-    int error = native_path_resolve(AT_FDCWD, address, true, path, &bound); if (error) return error;
+    int error = native_path_resolve(AT_FDCWD, address, true, path, &bound); if (error || (error = landlock_truncate(path, bound))) return error;
     fat32_file_t file; struct memory_file* cache = NULL;
     if (bound) {
         int kind = fd_regular(bound, &view);

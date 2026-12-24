@@ -1287,7 +1287,10 @@ struct open_file {
     const struct object_operations* ops; void* object; /* FD_OBJECT (pty.c, inotify.c) */
     struct open_file *view_next, *view_prev; /* descriptions sharing f->memory (disk caches) */
     struct open_file *sk_next, *sk_prev;     /* socket descriptions (garbage collector) */
-    int32_t owner_pid; uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: F_SETOWN(_EX), F_SETSIG, F_SET_RW_HINT (kept) */
+    struct pid_identity* owner; uint32_t owner_by[2];   /* F_SETOWN(_EX), F_SETLEASE: who gets its signals (a reference: a number that
+                                                         * is given out again names nobody), and the kernel's real and effective user
+                                                         * ID of the caller who said so (Linux fown_struct) */
+    uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: 1 thread, 2 process, 3 group; F_SETSIG, F_SET_RW_HINT (kept) */
     uint16_t socket_mode;   /* fchmod of a socket: 0100000 | mode, 0 as created (0777) */
     char path[FAT32_PATH_MAX];
 };
@@ -1497,22 +1500,30 @@ static bool async_set(struct open_file* d, bool on, int fd) {   /* false: the ta
 void fd_async_event(void* source) {
     for (unsigned i = 0; i < ASYNC_SLOTS; i++) {
         struct open_file* d = async_files[i];
-        if (!d || !d->owner_type || !d->owner_pid || fd_event_source(d) != source) continue;
+        if (!d || !d->owner || fd_event_source(d) != source) continue;
         uint32_t ready = fd_ready(d); bool reads = (d->flags & 3) != 1, writes = (d->flags & 3) != 0;
         if (!((reads && (ready & 0x19)) || (writes && (ready & 4)))) continue;
-        uint32_t target = task_internal_pid((uint32_t)d->owner_pid); if (!target) continue;
-        if (d->owner_signal) {   /* F_SETSIG: a queued siginfo with si_code POLL_IN/POLL_OUT, si_band and si_fd (Linux send_sigio_to_task) */
-            bool in = reads && (ready & 0x19);
-            task_signal_poll(target, d->owner_type == 3, d->owner_signal, in ? 1 : 2, in ? 0x41 : 0x304, async_fds[i]);
-        } else if (d->owner_type == 3) task_signal_group(target, 29); else task_signal_process(target, 29);   /* SIGIO */
+        task_send_sigio(d->owner, d->owner_type, d->owner_by, d->owner_signal, reads && (ready & 0x19) ? 1 : 2, async_fds[i]);
     }
+}
+/* Who gets the signals of a description - O_ASYNC, a lease break (Linux __f_setown): `number` names a thread, process or
+ * group in the caller's PID namespace, 0 nobody. The caller's user IDs go with it: the signal comes later, from anywhere,
+ * and reaches only what he may signal himself (process.c task_send_sigio). */
+static int owner_set(struct open_file* d, unsigned type, uint32_t number) {
+    struct pid_identity* owner = pid_lookup(number, task_pid_namespace()); if (number && !owner) return -3;
+    pid_retain(owner); pid_release(d->owner); d->owner = owner; d->owner_type = (uint8_t)type;
+    for (unsigned i = 0; i < 2; i++) d->owner_by[i] = credentials_kernel_id(credentials_current(), false, i);
+    return 0;
+}
+static int32_t owner_number(struct open_file* d) {   /* F_GETOWN: 0 without one, or once it is gone (Linux pid_task) */
+    return d->owner && task_owner_exists(d->owner, d->owner_type) ? (int32_t)pid_number(d->owner, task_pid_namespace()) : 0;
 }
 /* ---- kabi3: file leases (F_SETLEASE/F_GETLEASE, fcntl(2) "Leases") ----
  * A lease belongs to a description of a regular file. An open by another process that conflicts (any open against
  * F_WRLCK, a write or truncating open against F_RDLCK) starts a break: the holder gets SIGIO (or its F_SETSIG signal)
  * and the opener waits until the lease is downgraded or removed, or lease-break-time seconds pass (then it is removed);
  * O_NONBLOCK openers get EWOULDBLOCK. truncate(2) opens for writing, so it breaks leases too. */
-struct lease { struct open_file* d; uint64_t inode; uint32_t owner; int type; bool breaking, break_write; uint64_t deadline; unsigned mount; };   /* mount: inode numbers repeat across volumes */
+struct lease { struct open_file* d; uint64_t inode; uint32_t owner; int type; bool breaking, break_write; uint64_t deadline; unsigned mount; int fd; };   /* mount: inode numbers repeat across volumes; fd: si_fd */
 #define LEASES 64
 static struct lease leases[LEASES];
 static unsigned lease_count;
@@ -1525,7 +1536,7 @@ static bool lease_other_opens(struct open_file* d, uint64_t inode, bool writers_
             x->file.mount == d->file.mount && disk_inode_id(&x->file) == inode && (!writers_only || (x->flags & 3))) return true;
     return false;
 }
-static int64_t lease_set(struct open_file* d, uint64_t type) {
+static int64_t lease_set(struct open_file* d, uint64_t type, int fd) {
     if (d->kind != FD_FILE || d->file.is_dir) return -22;
     if (kabi3_knob("sys/fs/leases-enable") == 0) return -22;
     struct lease* mine = lease_of(d);
@@ -1538,8 +1549,8 @@ static int64_t lease_set(struct open_file* d, uint64_t type) {
     if (!mine) {
         for (unsigned i = 0; i < LEASES && !mine; i++) if (!leases[i].d) mine = &leases[i];
         if (!mine) return -12;
-        *mine = (struct lease){d, inode, task_pid(), 0, false, false, 0, d->file.mount}; lease_count++;
-        if (!d->owner_type) { d->owner_type = 2; d->owner_pid = (int32_t)task_visible_pid(task_pid()); }   /* the setter owns its SIGIO */
+        *mine = (struct lease){d, inode, task_pid(), 0, false, false, 0, d->file.mount, fd}; lease_count++;
+        if (!d->owner) owner_set(d, 2, task_visible_pid(task_pid()));   /* the setter owns its SIGIO */
     } else if (mine->breaking && (type == 1 || mine->break_write)) return -11;      /* no upgrade, nor a read lease a writer breaks */
     mine->type = (int)type; task_wake_channel(&lease_channel); return 0;
 }
@@ -1554,9 +1565,7 @@ static int lease_break(unsigned mount, uint64_t inode, bool write, bool nonblock
         if (!l->breaking) {
             int64_t seconds = kabi3_knob("sys/fs/lease-break-time"); if (seconds < 0) seconds = 45;
             l->breaking = true; l->deadline = now + (uint64_t)seconds * 1000000000ULL;
-            unsigned number = l->d->owner_signal ? l->d->owner_signal : 29;   /* SIGIO */
-            uint32_t target = l->d->owner_pid ? task_internal_pid((uint32_t)l->d->owner_pid) : l->owner;
-            if (l->d->owner_type == 3) task_signal_group(target, number); else task_signal_process(target ? target : l->owner, number);
+            if (l->d->owner) task_send_sigio(l->d->owner, l->d->owner_type, l->d->owner_by, l->d->owner_signal, 3, l->fd);   /* POLL_MSG */
         }
         if (nonblock) return -11;
         if (now >= l->deadline) { lease_drop(l); continue; }   /* lease-break-time over: removed */
@@ -1574,6 +1583,7 @@ void fd_release(struct open_file* f) {
         task_set_io_free(false); block_io_barrier();   /* also from an I/O-free call (recvmsg dropping SCM_RIGHTS): the teardown
                                                         * (orphan disposal) is filesystem work, never beside another disk wait */
         if (f->flags & 0x2000) async_set(f, false, 0);   /* kabi3: O_ASYNC list */
+        pid_release(f->owner); f->owner = NULL;
         if (lease_count) { struct lease* l = lease_of(f); if (l) lease_drop(l); }   /* kabi3: its lease ends with it */
         struct memory_file* memory = f->memory; f->memory = NULL;
         if (memory) {
@@ -1946,23 +1956,24 @@ static int64_t descriptor_control(uint64_t fd, uint64_t command, uint64_t argume
         return 0;
     /* kabi3 fcntl surface: the owner and signal of O_ASYNC I/O (round 2: delivered by fd_async_event; FIOASYNC is the same
      * switch), write-life hints; F_DUPFD_QUERY compares descriptions */
-    case 8: d->owner_type = (int32_t)argument < 0 ? 3 : 2; d->owner_pid = (int32_t)argument < 0 ? -(int32_t)argument : (int32_t)argument; return 0;   /* F_SETOWN: <0 group */
-    case 9: return d->owner_type == 3 ? -(int64_t)d->owner_pid : d->owner_pid;                       /* F_GETOWN (owner_type: F_OWNER_* + 1) */
+    case 8: if ((uint32_t)argument == 0x80000000U) return -22;                                           /* F_SETOWN: < 0 a group */
+        return owner_set(d, (int32_t)argument < 0 ? 3 : 2, (int32_t)argument < 0 ? 0U - (uint32_t)argument : (uint32_t)argument);
+    case 9: return d->owner_type == 3 ? -(int64_t)owner_number(d) : owner_number(d);                    /* F_GETOWN (owner_type: F_OWNER_* + 1) */
     case 10: if (argument > 64) return -22; d->owner_signal = (uint8_t)argument; return 0;              /* F_SETSIG */
     case 11: return d->owner_signal;                                                                     /* F_GETSIG */
     case 15: {                                                                                           /* F_SETOWN_EX */
         struct { int32_t type, pid; } owner;
         if (!accessible(argument, 8, false) || copy_from_user(&owner, (const void*)argument, 8)) return -14;
         if (owner.type < 0 || owner.type > 2) return -22;
-        d->owner_type = (uint8_t)(owner.type + 1); d->owner_pid = owner.pid; return 0;
+        return owner_set(d, (unsigned)owner.type + 1, (uint32_t)owner.pid);
     }
     case 16: {                                                                                           /* F_GETOWN_EX */
-        struct { int32_t type, pid; } owner = {d->owner_type ? d->owner_type - 1 : 1, d->owner_pid};
+        struct { int32_t type, pid; } owner = {d->owner_type ? d->owner_type - 1 : 1, owner_number(d)};
         return !accessible(argument, 8, true) || copy_to_user((void*)argument, &owner, 8) ? -14 : 0;
     }
     case 1027: { struct open_file* other = file_get(argument); return !other ? -9 : other == d; }      /* F_DUPFD_QUERY */
     case 1028: return d->created ? 1 : 0;                                                                /* kabi3: F_CREATED_QUERY */
-    case 1024: return lease_set(d, argument);                                                            /* F_SETLEASE */
+    case 1024: return lease_set(d, argument, (int)fd);                                                   /* F_SETLEASE */
     case 1025: { struct lease* l = lease_of(d); return l ? l->type : 2; }                             /* F_GETLEASE (F_UNLCK: none) */
     case 1035: { uint64_t hint = d->rw_hint; return !accessible(argument, 8, true) || copy_to_user((void*)argument, &hint, 8) ? -14 : 0; }   /* F_GET_RW_HINT */
     case 1036: {                                                                                         /* F_SET_RW_HINT */
@@ -2991,7 +3002,8 @@ static int file_rename(uint64_t old_dir, uint64_t old_address, uint64_t new_dir,
     if ((error = user_path(new_address, to))) return error;
     if (dot_leaf(from) || dot_leaf(to)) return -16;
     char spelled[FAT32_PATH_MAX]; strcpy(spelled, to);   /* the caller's spelling of the last component */
-    if ((error = path_at(old_dir, from, false)) || (error = path_at(new_dir, to, false))) return error;
+    if ((error = path_at(old_dir, from, false)) || (error = path_at(new_dir, to, false)) ||
+        (error = landlock_refer(from, NULL, to, true, (flags & 2) != 0))) return error;
     if (shm_path(from) || shm_path(to)) return shm_rename_path(from, to, flags & 1);
     if ((error = writable_parent(from)) || (error = writable_parent(to))) return error;
     fat32_file_t source, target;
@@ -3058,7 +3070,7 @@ static int directory_change(uint64_t directory, uint64_t address, bool create, u
     if (result) return result;
     unsigned dot = dot_leaf(path); if (!create && dot) return dot == 1 ? -22 : -39;
     unsigned length = strlen(path); while (length > 1 && path[length - 1] == '/') path[--length] = 0;
-    if ((result = path_at(directory, path, false))) return result;
+    if ((result = path_at(directory, path, false)) || (result = create ? landlock_make(path, 0040000) : landlock_remove(path, true))) return result;
     char view[FAT32_PATH_MAX]; const char* v = mount_virtual_path(path, view);   /* also through a container's sysfs or cgroup2 mount */
     if (CG_PATH(v) || cgroupfs_path(v)) {
         if (v != path && mount_path_readonly(path)) return -30;
@@ -3093,7 +3105,7 @@ int unix_path_inode(const char* source, bool create, uint64_t* inode) {
     fat32_file_t file; bool exists = fat32_lookup(path, &file);
     if (create) {
         if (exists) return -98;
-        if ((error = writable_parent(path))) return error;
+        if ((error = landlock_make(path, 0140000)) || (error = writable_parent(path))) return error;
         error = fat32_create_socket_path(path, &file);
         if (error) return error == -2 ? -98 : error == -3 ? -2 : error == -4 ? -28 : -5;
         if (disk_file_touch(&file)) { fat32_remove_path(path); return -5; }
@@ -3125,7 +3137,7 @@ static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
     if (flags & ~0x200ULL) return -22;
     if (flags & 0x200) return directory_change(directory, address, false, 0);
     char path[FAT32_PATH_MAX]; int error = user_path(address, path); if (error) return error;
-    if ((error = path_at(directory, path, false))) return error;
+    if ((error = path_at(directory, path, false)) || (error = landlock_remove(path, false))) return error;
     char view[FAT32_PATH_MAX]; const char* v = mount_virtual_path(path, view);   /* a container's view of /dev/shm, /dev/mqueue */
     if (v != path && mount_path_readonly(path)) return -30;
     if (shm_path(v)) return shm_unlink_path(v);
@@ -3142,7 +3154,7 @@ static int file_symlink(uint64_t target_address, uint64_t directory, uint64_t na
     int64_t copied = strncpy_from_user(target, target_address, FAT32_PATH_MAX); int error = copied < 0 ? (int)copied : 0;
     if (error) return error;
     if (!target[0]) return -2;
-    if ((error = user_path(name_address, path)) || (error = path_at(directory, path, false))) return error;
+    if ((error = user_path(name_address, path)) || (error = path_at(directory, path, false)) || (error = landlock_make(path, 0120000))) return error;
     { bool storage_kernel_link(const char* path); if (storage_kernel_link(path)) return 0; }   /* /dev/<vg>/<lv> is the kernel's already */
     if ((error = writable_parent(path))) return error;
     fat32_file_t file;
@@ -3370,6 +3382,7 @@ static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, 
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound;
     error = path_at_bound(directory, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
+    if (!error) error = landlock_open(path, bound, flags);
     int result = error ? error : file_open_resolved(path, flags, bound, false, mode);
     static unsigned misses;
     if (trace_processes && result < 0 && result != -11 && misses < 128 && (!strncmp(path, "/proc/", 6) || !strncmp(path, "/sys/", 5) || !strncmp(path, "/dev/", 5))) {
@@ -3392,6 +3405,7 @@ int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound;
     int error = path_at_bound((uint64_t)-100, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
+    if (!error) error = landlock_open(path, bound, flags);
     return error ? error : file_open_resolved(path, flags, bound, false, mode);
 }
 /* crashlog.c: the file a core dump goes into, by the rules of Linux do_coredump. Nothing that exists is ever written: what
@@ -3437,7 +3451,7 @@ struct memory_file* kernel_file_memory(struct open_file* f) { return f ? f->memo
 int kernel_resolved_stat(const char* path, struct open_file* bound, bool follow, struct linux_stat* st) { return resolved_stat(path, bound, follow, st); }
 int kernel_truncate_path(const char* source, uint64_t size) {
     char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound;
-    int error = path_at_bound((uint64_t)-100, path, true, &bound); if (error) return error;
+    int error = path_at_bound((uint64_t)-100, path, true, &bound); if (error || (error = landlock_truncate(path, bound))) return error;
     int fd = file_open_resolved(path, 1, bound, true, 0); if (fd < 0) return fd;
     struct open_file* f = file_get(fd); fd_pin(f); error = file_truncate(f, size); fd_unpin(f); fd_close(fd);
     return error;
@@ -4789,6 +4803,7 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
             path[ph[i].filesz - 1] || strlen(path) != ph[i].filesz - 1) goto bad;
         interpreter.name = path;
         if (canonical_path(path) || !user_readable(path) || !fat32_lookup(path, &interpreter.file) || interpreter.file.is_dir || interpreter.file.native_kind) goto bad;
+        if (landlock_execute(path, NULL)) { result = -13; goto bad; }
         int interpreter_error = image_open(&interpreter);
         if (interpreter_error) { result = interpreter_error; goto bad; }
         if (disk_permission(&interpreter.file, DISK_MAY_READ)) space->dumpable = false;
@@ -4963,7 +4978,7 @@ static int native_exec(struct registers* r, bool at) {
         source.file = bound->file;
     } else if (!fat32_lookup(path, &source.file)) return -2;
     if (source.file.is_dir || source.file.native_kind) return -13;
-    if (!source.memfd && (error = disk_exec_access(&source.file))) return error;
+    if (!source.memfd && ((error = disk_exec_access(&source.file)) || (error = landlock_execute(path, bound)))) return error;
     source.size = source.file.size;
     int argc, envc; uint64_t bytes = 32;
     if ((error = argument_sizes(argv, &argc, &bytes)) || (error = argument_sizes(envp, &envc, &bytes))) return error;
@@ -4997,7 +5012,7 @@ static int native_exec(struct registers* r, bool at) {
         if ((error = path_at_bound((uint64_t)-100, path, true, NULL))) goto done;
         if (!user_readable(path)) { error = -13; goto done; }
         if (!fat32_lookup(path, &source.file)) { error = -2; goto done; }
-        if (source.file.is_dir || source.file.native_kind) { error = -13; goto done; }
+        if (source.file.is_dir || source.file.native_kind || landlock_execute(path, NULL)) { error = -13; goto done; }
         source.size = source.file.size; source.memfd = NULL;   /* a script's interpreter is a file */
         if (bound) { fd_unpin(bound); bound = NULL; }
     }

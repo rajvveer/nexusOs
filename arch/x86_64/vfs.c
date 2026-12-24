@@ -541,7 +541,7 @@ static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t 
     if ((error = kernel_user_path(newaddr, path))) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
-    if ((error = kernel_path_at(newdir, path, false, &bound))) return error;
+    if ((error = kernel_path_at(newdir, path, false, &bound)) || (error = landlock_refer(source.path, source.bound, path, false, false))) return error;
     if (!bound && (shm_path(source.path) || shm_path(path))) return source.disk ? -18 : shm_link_path(source.path, path);   /* sem_open */
     if (bound || proc_path(path) || device_lookup(path) >= 0) return -17;
     if (!source.disk) return proc_path(source.path) ? -18 : -1;
@@ -564,7 +564,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
-    if ((error = kernel_path_at(dirfd, path, false, &bound))) return error;
+    if ((error = kernel_path_at(dirfd, path, false, &bound)) || (error = landlock_make(path, type))) return error;
     if (type == S_IFBLK && !strncmp(path, "/dev/", 5) && device_lookup(path) < 0) { int storage_mknod(const char* path, uint32_t rdev); return storage_mknod(path, (uint32_t)dev); }   /* /dev is devtmpfs */
     if (bound || proc_path(path) || device_lookup(path) >= 0) return -17;
     fat32_file_t file;

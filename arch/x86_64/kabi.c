@@ -282,25 +282,10 @@ static int64_t vectored_call(uint64_t fd, uint64_t address, uint64_t count, int6
 }
 /* PR_SET_PDEATHSIG / PR_GET_PDEATHSIG (credentials.c prctl): a signal per thread, sent to the thread's process when
  * its parent process is gone (process.c reparenting; Linux: when the parent *thread* exits, which is the same for a
- * single-threaded parent such as PostgreSQL's postmaster). Not inherited by fork, kept over exec. */
-#define PDEATH_MAX 1024
-static struct { uint32_t tid; uint8_t number; } pdeaths[PDEATH_MAX];
-static unsigned pdeath_count;
-static int pdeath_slot(uint32_t tid) { for (unsigned i = 0; i < pdeath_count; i++) if (pdeaths[i].tid == tid) return (int)i; return -1; }
-int64_t kabi_pdeath_set(uint64_t number) {
-    if (number > 64) return -22;
-    uint32_t tid = task_tid(); int slot = pdeath_slot(tid);
-    if (!number) { if (slot >= 0) pdeaths[slot] = pdeaths[--pdeath_count]; return 0; }
-    if (slot < 0) { if (pdeath_count == PDEATH_MAX) return -12; slot = (int)pdeath_count++; pdeaths[slot].tid = tid; }
-    pdeaths[slot].number = (uint8_t)number; return 0;
-}
-int64_t kabi_pdeath_get(uint64_t address) {
-    int slot = pdeath_slot(task_tid()); int32_t number = slot >= 0 ? pdeaths[slot].number : 0;
-    if (!accessible(address, 4, true)) return -14;
-    return uput32(address, (uint32_t)number);
-}
-unsigned kabi_pdeath_signal(uint32_t tid) { int slot = pdeath_slot(tid); return slot >= 0 ? pdeaths[slot].number : 0; }
-void kabi_pdeath_forget(uint32_t tid) { if (!pdeath_count) return; int slot = pdeath_slot(tid); if (slot >= 0) pdeaths[slot] = pdeaths[--pdeath_count]; }
+ * single-threaded parent such as PostgreSQL's postmaster). Not inherited by fork, kept over exec - but not when the new
+ * program has other rights, nor over a change of the effective or file system IDs (credentials.c set_ids). */
+int64_t kabi_pdeath_set(uint64_t number) { if (number > 64) return -22; task_set_pdeath((unsigned)number); return 0; }
+int64_t kabi_pdeath_get(uint64_t address) { return !accessible(address, 4, true) ? -14 : uput32(address, task_pdeath()); }
 int64_t kabi_call(struct registers* r) {
     switch (r->rax) {
     case 295: case 296: return vectored_call(r->rdi, r->rsi, r->rdx, (int64_t)r->r10, 0, r->rax == 296, false);

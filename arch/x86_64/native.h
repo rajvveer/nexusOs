@@ -414,6 +414,7 @@ void credentials_boot_root(bool root);  /* the next boot session runs as root (t
 void credentials_activate(struct credentials* credentials);
 struct credentials* credentials_clone(struct credentials* source, bool new_user_namespace, int* error);
 struct credentials* credentials_exec(struct credentials* source);
+bool credentials_exec_raised(struct credentials* old, struct credentials* next);   /* the new program has other rights than the one that started it */
 bool credentials_exec_secure(bool file_setid);   /* AT_SECURE for the execve being prepared */
 void credentials_destroy(struct credentials* credentials);
 uint32_t credentials_id(struct credentials* credentials, bool group, unsigned which);
@@ -735,7 +736,9 @@ int64_t task_futex_waitv(struct registers* registers);   /* futex_waitv (449, ka
 int64_t kabi3_knob(const char* name);   /* kabi3.c: an integer sysctl's value (-1: none) */
 extern unsigned fd_async_count; void fd_async_event(void* source);
 void inotify_self_event(const fat32_file_t* file, uint32_t mask);   /* kabi3: inotify.c, the object's own watches only */
-int task_signal_poll(uint32_t pid, bool group, unsigned number, int code, int64_t band, int fd);   /* kabi3: F_SETSIG siginfo (process.c) */   /* kernel.c: O_ASYNC / SIGIO */
+void task_send_sigio(struct pid_identity* owner, unsigned type, const uint32_t by[2], unsigned number, unsigned reason, int fd);   /* process.c, for kernel.c: O_ASYNC / SIGIO, F_SETSIG, lease breaks */
+bool task_owner_exists(struct pid_identity* owner, unsigned type);
+uint64_t task_exec_id(uint32_t pid);      /* process.c: a number no other process or program ever has (0: no such process) */
 int64_t task_session(uint64_t call, int64_t pid, int64_t group);
 void task_set_clear_tid(uint64_t address);
 void native_set_executable(const char* path);
@@ -1189,7 +1192,15 @@ unsigned sysvipc_objects(void);
 struct landlock_domain;
 extern unsigned landlock_users;                             /* credentials with a domain (native_dispatch fast path) */
 int64_t landlock_call(struct registers* r);                 /* landlock_create_ruleset, _add_rule, _restrict_self */
-int64_t landlock_check(struct registers* r);                /* native_dispatch: 0 or -EACCES/-EXDEV/... */
+int64_t landlock_check(struct registers* r);                /* native_dispatch, for calls without a path: 0 or -EACCES/-EPERM */
+/* Asked by every operation with the path it has resolved, right after that: 0 or the call's error */
+int landlock_open(const char* path, struct open_file* bound, uint64_t flags);
+int landlock_make(const char* path, uint32_t mode);
+int landlock_remove(const char* path, bool directory);
+int landlock_refer(const char* from, struct open_file* bound, const char* to, bool removable, bool exchange);
+int landlock_truncate(const char* path, struct open_file* bound);
+int landlock_execute(const char* path, struct open_file* bound);
+int landlock_net(uint16_t port, bool connect);
 int landlock_core_check(const char* path, bool replaces);   /* the caller's core file: 0 or -EACCES */
 void landlock_retain(struct landlock_domain* domain);       /* credentials.c: a copy of credentials keeps the sandbox */
 void landlock_release(struct landlock_domain* domain);
@@ -1200,8 +1211,8 @@ int64_t mountapi_call(struct registers* r);                 /* mountapi.c: fsope
 void space_exit_mappings(void);                             /* kernel.c: exit_mm (process.c terminate) */
 int64_t kabi_pdeath_set(uint64_t number);                   /* kabi.c: PR_SET_PDEATHSIG / PR_GET_PDEATHSIG */
 int64_t kabi_pdeath_get(uint64_t address);
-unsigned kabi_pdeath_signal(uint32_t tid);
-void kabi_pdeath_forget(uint32_t tid);
+unsigned task_pdeath(void);                               /* process.c: the caller's, 0 none */
+void task_set_pdeath(unsigned number);
 /* ---- kabi3 (wave 3): io_uring, rseq, POSIX message queues, statmount/listmount, openat2, splice/tee ---- */
 #define IOURING_SYSCALL_VECTOR 0x1F0U     /* native_dispatch: a request issued as its system call (no seccomp, no signal delivery) */
 #define IOURING_FIXED_FD 0x7FFFFF00U      /* file_get: the file of the io_uring request in progress (+1: its second file) */
