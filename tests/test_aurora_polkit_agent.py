@@ -73,7 +73,7 @@ do_passfd_service() {
         exec "/bin/aurora-app", "authenticate", "org.nexus.network.configure", "--app", "Agent test", "--passfd", fileno(S)' > /tmp/passctl.out 2>&1
     i=0; while ! grep -q 'AURORA AUTH' /tmp/passctl.out && [ $i -lt 30 ]; do sleep 1; i=$((i + 1)); done
     cat /tmp/passctl.out; grep -q '^parent nexusd' /tmp/passctl.out && grep -q "AURORA AUTH REFUSED why=--passfd is for root's own services" /tmp/passctl.out; }
-do_wifi_start() {   # a virtual radio, and nobody has started wpa_supplicant for it
+do_wifi_start() {   # a virtual radio, and nobody has started wpa_supplicant for it ("no connection": nexusd emptied /run after nexus-netd had made its socket there)
     echo add > /proc/sys/net/nexus/wifi_sim; sleep 1
     as_nexus /usr/bin/perl -e 'use Socket; socket(S, PF_UNIX, SOCK_STREAM, 0) && connect(S, sockaddr_un("/run/nexus-netd.sock")) or die "no connection: $!"; syswrite(S, "WIFI-START wlan0\n"); shutdown(S, 1); print <S>' > /tmp/wifi.out 2>&1
     echo 'del phy0' > /proc/sys/net/nexus/wifi_sim; cat /tmp/wifi.out; [ "$(cat /tmp/wifi.out)" = AUTH-REQUIRED ]; }
@@ -210,17 +210,17 @@ try:
         time.sleep(1); vm.shot('sak-genuine'); check('SAK did not lock the screen there', not re.search(r'AURORA LOCKED', vm.text()[mark:]))
         mark = len(vm.text()); vm.tap('esc')
         check('Esc cancels the dialog', seen(vm, r'\[64\] AURORA AUTH CANCELLED', mark, 30)); time.sleep(1)
-        server.open_gate('dialog2-done')
+    since = len(vm.text()); server.open_gate('dialog2-done')
     for step, what in (('sak-preload', 'an LD_PRELOAD look-alike'), ('sak-filter', 'a dialog under its starter\'s system call filter')):   # the same program, but somebody has a hand in it: not trusted
         if not wait_event(server, vm, step, 300): continue
-        seen(vm, r'\[64\] AURORA AUTH DIALOG action=org.freedesktop.policykit.exec', len(vm.text()) - 4000, 60)
-        seen(vm, r'\[64\] AURORA WINDOW app=nexus.authenticate', len(vm.text()) - 4000, 30); time.sleep(2)
+        seen(vm, r'\[64\] AURORA AUTH DIALOG action=org.freedesktop.policykit.exec', since, 60)
+        seen(vm, r'\[64\] AURORA WINDOW app=nexus.authenticate', since, 30); time.sleep(2)
         mark = len(vm.text()); sak(vm)
         g = seen(vm, r'\[64\] AURORA SAK genuine=(\d) pid=\d+ app_id=(\S+) -> lock', mark, 20)
         check('SAK on %s: not genuine, the screen locks' % what, g and g.group(1) == '0' and g.group(2) == 'nexus.authenticate' and seen(vm, r'\[64\] AURORA LOCKED reason=secure-attention', mark, 20), re.findall(r'AURORA (?:SAK|LOCKED)[^\n]*', vm.text()[mark:])[:3])
         time.sleep(1); vm.shot(step.replace('preload', 'lock')); unlock(vm)
         vm.tap('esc'); seen(vm, r'\[64\] AURORA AUTH CANCELLED', mark, 30); time.sleep(1)
-        server.open_gate(step + '-done')
+        since = len(vm.text()); server.open_gate(step + '-done')
     if wait_event(server, vm, 'sak-other', 300):   # an ordinary window
         seen(vm, r'\[64\] AURORA WINDOW app=nexus.calculator', len(vm.text()) - 4000, 60); time.sleep(2)
         mark = len(vm.text()); sak(vm)
@@ -248,9 +248,9 @@ try:
                 seen(vm, r'\[64\] AURORA WINDOW app=nexus.authenticate', mark, 60); time.sleep(1.5); vm.shot('settings-dialog')
                 mark = len(vm.text()); vm.type(NPW); vm.tap('ret')
                 check('the account is added after authentication', seen(vm, r'\[64\] SETTINGS USERS Add user code=0', mark, 60))
-        server.open_gate('settings-done')
+        since = len(vm.text()); server.open_gate('settings-done')
     if wait_event(server, vm, 'dialog4', 300):   # lockout
-        seen(vm, r'\[64\] AURORA AUTH DIALOG action=org.freedesktop.policykit.exec', len(vm.text()) - 4000, 60); time.sleep(2)
+        seen(vm, r'\[64\] AURORA AUTH DIALOG action=org.freedesktop.policykit.exec', since, 60); time.sleep(2)
         for attempt in range(1, 6):
             mark = len(vm.text()); vm.type('nope-%d' % attempt); vm.tap('ret')
             seen(vm, r'\[64\] AURORA AUTH (WRONG attempt=%d|LOCKED)' % attempt, mark, 40); time.sleep(.5)
