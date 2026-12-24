@@ -140,6 +140,20 @@ if [ "$boot" = 1 ]; then
   check user-session-bus-kept sh -c '! asuser "nexusctl --user status dbus.socket" >/dev/null 2>&1 && nexusctl is-active dbus-session@1000.service && [ -S /run/user/1000/bus ]'
   check user-debian-gpg-agent sh -c 'ls /etc/systemd/user/sockets.target.wants/; [ -L /etc/systemd/user/sockets.target.wants/gpg-agent.socket ] && asuser "nexusctl --user is-active gpg-agent.socket" && [ -S /run/user/1000/gnupg/S.gpg-agent ] &&
     asuser "gpg-connect-agent \"GETINFO version\" /bye" | grep "^D 2\." && asuser "nexusctl --user is-active gpg-agent.service"'
+  # ------------------------------------------------------------------ the sandbox of a service
+  # t-box FOLDER...: "box FOLDER rw|ro ENTRIES", tried with a file of its own; the first one still has the device number of /
+  printf '#!/bin/sh\n[ "$(stat -c %%d "$1")" = "$(stat -c %%d /)" ] && echo "box device of /"\nfor d in "$@"; do n=$(ls -A "$d" | wc -l); if touch "$d/t-box.try" 2>/dev/null; then rm -f "$d/t-box.try"; m=rw; else m=ro; fi; echo "box $d $m $n"; done\n' > /usr/local/bin/t-box
+  chmod 0755 /usr/local/bin/t-box; touch /tmp/t-box.outside; mkdir -p /var/log/t-box/in /media/t-box; mount -t tmpfs none /media/t-box; touch /media/t-box/file
+  check box-full sh -c 'nexusctl start t-boxfull && nexusctl start t-boxfull; out=$(nexusctl logs -u t-boxfull -o cat); echo "$out";
+    for want in "device of /" "/usr ro [1-9]" "/etc ro [1-9]" "/var rw [1-9]" "/run rw [1-9]" "/tmp rw 0" "/var/tmp rw 0" "/home ro 0" "/root ro 0" "/run/user ro 0"; do [ "$(echo "$out" | grep -c "^box $want")" = 2 ] || { echo "not twice: $want"; exit 1; }; done;
+    nexusctl show t-boxfull | grep -qx Result=success && [ "$(cat /etc/t-box.pre)" = outside ] && [ -e /tmp/t-box.outside ] && [ ! -e /tmp/a ]'
+  check box-tmp-deleted sh -c 'i=0; while [ "$(ls -A /run/nexus/private | tr "\n" " ")" != "empty file none " ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done; ls -A /run/nexus/private; [ $i -lt 40 ] && [ -s /etc/passwd ] && [ "$(stat -c %a /run/nexus/private)" = 700 ]'
+  check box-strict sh -c 'nexusctl start t-boxstrict; sleep 2; out=$(nexusctl logs -u t-boxstrict -o cat); echo "$out";
+    for want in "/usr ro [1-9]" "/etc ro [1-9]" "/var ro [1-9]" "/run ro [1-9]" "/media/t-box ro 1" "/home ro [1-9]" "/var/lib/t-box rw 0" "/run/t-box rw 0" "/var/log/t-box rw 1" "/var/log/t-box/in ro 0" "/var/lib/nexus ro 0"; do echo "$out" | grep -q "^box $want" || { echo "missing: $want"; exit 1; }; done'
+  check box-holds-no-drive sh -c 'pid=$(nexusctl show t-boxstrict | sed -n "s/^MainPID=//p"); grep " /media/t-box " /proc/$pid/mountinfo && umount /media/t-box && ! grep " /media/t-box " /proc/$pid/mountinfo; r=$?; nexusctl stop t-boxstrict; exit $r'
+  check box-caps sh -c 'nexusctl start t-boxcaps; nexusctl logs -u t-boxcaps -o cat | tr "\t\n" "  " > /tmp/t-box.caps; cat /tmp/t-box.caps; grep -Eq "CapEff: 0*1 CapBnd: 0*1 NoNewPrivs: 1 " /tmp/t-box.caps'
+  check box-fails-closed sh -c '! nexusctl start t-boxbad; nexusctl is-failed --quiet t-boxbad && nexusctl logs -u t-boxbad -g "the sandbox cannot be made" -n 1 | grep /nonexistent/place'
+  check box-told sh -c 'nexusctl logs -u nexusd -g "logrotate.service: settings that are not applied" -n 1 | grep ProtectKernelModules'
   # ------------------------------------------------------------------ journal rate limiting (journald.conf of the test: 2000 per 10 s)
   check ratelimit sh -c 'nexusctl start t-spam; sleep 1; logger -t ratecheck other-source-ok; sleep 1; n=$(nexusctl logs -u t-spam -o cat | grep -c spam-line-padding); echo "$n kept"; [ $n -ge 1990 ] && [ $n -le 4000 ] && nexusctl logs -g other-source-ok -n 1 | grep ratecheck'
   check ratelimit-notice sh -c 'i=0; while [ $i -lt 80 ]; do nexusctl logs -u nexusd -g Suppressed -n 3 | grep -E "Suppressed [0-9]+ messages from t-spam.service" && exit 0; sleep 0.25; i=$((i+1)); done; exit 1'
