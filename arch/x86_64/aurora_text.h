@@ -18,6 +18,10 @@ bool aurora_text_ready(void);   /* FreeType and the UI face loaded (tried once) 
  * baseline at physical (x, baseline) into canvas (cw x ch, stride pixels). Returns the advance in 1/64 px. */
 int64_t aurora_text_run(const char* s, int n, int size64, int bold64, int x, int baseline, uint32_t color,
                         uint32_t* canvas, int cw, int ch, int stride);
+/* The system's monospace face (fontconfig "monospace"), for terminals and source text. Metrics in 1/64 px of a cell. */
+bool aurora_mono_metrics(int size64, int* advance64, int* ascent64, int* descent64);   /* false: there is none */
+/* One character, its cell's left edge at physical x; one the face lacks comes from another font, scaled into `room` pixels. */
+void aurora_mono_glyph(uint32_t cp, int size64, bool bold, int x, int baseline, int room, uint32_t color, uint32_t* canvas, int cw, int ch, int stride);
 /* true when s[0..n) has a byte outside printable ASCII (the built-in tables cannot show it). */
 bool aurora_text_needs_shaping(const char* s, int n);
 #endif

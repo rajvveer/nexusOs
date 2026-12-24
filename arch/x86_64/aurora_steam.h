@@ -1,5 +1,5 @@
 /* The Steam client on the Aurora desktop (shared by the compositor's launcher, aurora_wineapps.c, and Files,
- * aurora_extra.c).
+ * aurora_files.c).
  *
  * Its windows are painted by other processes than the one that owns them (a built-in Chromium). Wine 10's Wayland
  * driver cannot do that (WineHQ bug 56014): the windows stay black. Through Wine's X11 driver and Aurora's rootless

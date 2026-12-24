@@ -28,7 +28,7 @@ static enum file_type file_header(const unsigned char *b,size_t n) {
     if (n>=2 && b[0]=='M' && b[1]=='Z') return FILE_WIN;
     return memchr(b,0,n)?FILE_BINARY:FILE_OTHER;
 }
-static enum file_type file_type_of(const char *full,const struct stat *st) {
+static inline enum file_type file_type_of(const char *full,const struct stat *st) {
     if (S_ISDIR(st->st_mode)) return FILE_DIR;
     if (S_ISLNK(st->st_mode)) return FILE_LINK;
     if (!S_ISREG(st->st_mode)) return FILE_SPECIAL;
@@ -39,30 +39,19 @@ static enum file_type file_type_of(const char *full,const struct stat *st) {
     close(fd);
     return n<0?FILE_SPECIAL:file_header(data,(size_t)n);
 }
-static inline void file_details(char *out,size_t size,const char *full) {
-    static const char *labels[]={
-        "File", "Folder", "ZIP archive", "RAR archive", "Debian package",
-        "MZ executable", "ELF x86-64 program", "Other ELF or library",
-        "Binary data", "Symbolic link", "Special or unreadable item", "Photo", "Linux AppImage (type 2)", "Mach-O (needs macOS)"
-    };
-    struct stat st;
-    if (lstat(full,&st)) { snprintf(out,size,"Cannot inspect: %.64s",strerror(errno)); return; }
-    snprintf(out,size,"%s   %lld bytes   mode %03o",labels[file_type_of(full,&st)],
-             (long long)st.st_size,(unsigned)(st.st_mode&0777));
-}
-/* Prepare a single literal argv[0] for the native command parser. The user
- * must still press Enter before any executable starts. */
+/* One quoted word for the shell command that Terminal types for "runfile": in single quotes, where a shell
+ * gives no character a meaning. The user must still press Enter before any executable starts. */
 static inline int file_command(char *out,size_t size,const char *full) {
     if (!full || *full!='/' || size<4) return af_fail(EINVAL);
     size_t n=0;
-    out[n++]='"';
+    out[n++]='\'';
     for (const unsigned char *p=(const unsigned char *)full;*p;p++) {
         if (*p<32 || *p==127) return af_fail(EINVAL);
-        if (n+4>size) return af_fail(ENAMETOOLONG);
-        if (*p=='"' || *p=='\\') out[n++]='\\';
+        if (n+6>size) return af_fail(ENAMETOOLONG);
+        if (*p=='\'') { memcpy(out+n,"'\\'",3); n+=3; }
         out[n++]=(char)*p;
     }
-    out[n++]='"';out[n]=0;
+    out[n++]='\'';out[n]=0;
     return 0;
 }
 static inline int launch_command(char *out,size_t size,const char *full,enum file_type kind){

@@ -11,7 +11,7 @@ boot 1 (hot-plug, QMP device_add/device_del usb-storage):
   - NEXUSUSB is plugged in: Aurora mounts /dev/sdX1 at /media/nexus/NEXUSUSB (vfat, nosuid,nodev, uid 1000);
   - Files (Spotlight) shows it in the sidebar; a click opens it (2 items); Eject unmounts it and stops the drive,
     which then leaves /dev (kernel "stopped by eject"); pulling it out afterwards gives no warning;
-  - plugged in again it is mounted again; Unmount in the sidebar unmounts it (the drive stays);
+  - plugged in again it is mounted again; Eject is refused while a Terminal works on it, and works afterwards;
   - PHOTOS is plugged in and pulled out while mounted: Aurora warns and lazily unmounts it;
 boot 2 (coldplug): PHOTOS is attached at power-on and mounted when the desktop starts.
 Every boot fails on a kernel or user-mode fault. Screenshots and serial logs stay in WORK/boot*/.
@@ -98,8 +98,14 @@ def check(name, ok, detail=''):
 def files_window(vm, after):
     vm.tap('ctrl', 'spc'); time.sleep(1); vm.type('files'); time.sleep(1); vm.tap('ret')
     vm.wait(r'AURORA LAUNCH app=files pid=\d+', after, 60)
-    m = vm.wait(r'AURORA WINDOW app=([^ ]*) title=Files x=(-?\d+) y=(-?\d+)', after, 90)
-    return int(m.group(2)) + 1, int(m.group(3)) + 28 + 1   # content origin (test_wine.py: titlebar 28, border 1)
+    m = vm.wait(r'AURORA WINDOW app=(nexus\.files) title=[^\n]* x=(-?\d+) y=(-?\d+)', after, 90)
+    return int(m.group(2)), int(m.group(3))   # the window's corner
+
+
+def drive_row(vm, after, name):
+    """Where the sidebar shows a drive: (its row, its Eject button), from the window's corner."""
+    m = vm.wait(r'AURORA FILES DRIVE x=(\d+) y=(\d+) eject=(\d+),(\d+) name=%s' % name, after, 30)
+    return (int(m.group(1)), int(m.group(2))), (int(m.group(3)), int(m.group(4)))
 
 
 def click(vm, x, y):
@@ -121,26 +127,32 @@ def boot_hotplug(disk, sticks):
         check('kernel mount line is nosuid,nodev for the user', re.search(r'\[64\] MOUNT ' + disk_node + r'1 on /media/nexus/NEXUSUSB type vfat \(rw\)', log), log[-600:])
         time.sleep(1); vm.shot('notice')
         x, y = files_window(vm, mark); time.sleep(3); vm.shot('files')
-        click(vm, x + 80, y + 400)   # focus click on an empty part of the sidebar
-        click(vm, x + 40, y + 110 + 10)
+        row, eject = drive_row(vm, mark, 'NEXUSUSB')
+        mark = len(vm.text()); click(vm, x + row[0], y + row[1])
         f = vm.wait(r'AURORA FILES FOLDER path=(\S+) items=(\d+)', mark, 30)
         check('sidebar opens the drive (HELLO.TXT, DATA)', f.group(1) == '/media/nexus/NEXUSUSB' and f.group(2) == '2', f.group(0))
         time.sleep(1); vm.shot('files-drive')
-        mark = len(vm.text()); click(vm, x + 168 - 28, y + 110 + 31)
+        mark = len(vm.text()); click(vm, x + eject[0], y + eject[1])
         e = vm.wait(r'AURORA FILES EJECT source=(\S+) disk=(\S+) result=(-?\d+)', mark, 30)
         check('Eject unmounts and stops the drive', e.group(1) == disk_node + '1' and e.group(2) == disk_node and e.group(3) == '0', e.group(0))
         check('kernel removed the ejected drive', vm.wait(r'stopped by eject', mark, 20))
-        check('Files went back to Home', vm.wait(r'AURORA FILES FOLDER path=/home/nexus ', mark, 10))
+        check('Files went back to Home', re.search(r'AURORA FILES FOLDER path=/home/nexus ', vm.text()[mark:]))
         time.sleep(2); vm.shot('ejected')
         mark = len(vm.text()); vm.unplug('usb1'); time.sleep(5)
         check('pulling an ejected drive gives no warning', 'UNSAFE REMOVAL' not in vm.text()[mark:])
-        # 2. plug again -> mounted again -> Unmount from the sidebar
+        # 2. plug again -> mounted again -> a program works on it: Eject says so and leaves it mounted; then it works
         mark = len(vm.text()); vm.plug('usb2', sticks['usb'])
         m = vm.wait(r'AURORA MEDIA MOUNTED source=(/dev/sd[a-z]+)1 point=(\S+) type=vfat', mark, 90)
         check('re-plugged stick is mounted again', m.group(2) == '/media/nexus/NEXUSUSB', m.group(0))
-        time.sleep(1.5); click(vm, x + 50, y + 110 + 32)
-        u = vm.wait(r'AURORA FILES UNMOUNT source=(\S+) point=(\S+) result=(-?\d+)', mark, 30)
-        check('Unmount from the sidebar', u.group(2) == '/media/nexus/NEXUSUSB' and u.group(3) == '0', u.group(0))
+        time.sleep(1.5); again = m.group(1); mark2 = len(vm.text()); vm.tap('ctrl', 'spc'); time.sleep(1); vm.type('terminal'); time.sleep(1); vm.tap('ret')
+        vm.wait(r'AURORA WINDOW app=nexus.terminal', mark2, 60); time.sleep(2); vm.type('cd /media/nexus/NEXUSUSB\n'); time.sleep(1)
+        mark2 = len(vm.text()); click(vm, x + 14, y + 8); click(vm, x + eject[0], y + eject[1])   # Files comes in front of the Terminal
+        u = vm.wait(r'AURORA FILES EJECT source=(\S+) disk=(\S+) result=(-?\d+)', mark2, 30); time.sleep(1); vm.shot('eject-busy')
+        check('Eject of a drive in use is refused', u.group(1) == again + '1' and u.group(3) == '-16', u.group(0))
+        vm.tap('alt', 'tab'); time.sleep(1); vm.type('cd\n'); time.sleep(1)
+        mark2 = len(vm.text()); click(vm, x + 14, y + 8); click(vm, x + eject[0], y + eject[1])   # Files comes in front of the Terminal
+        u = vm.wait(r'AURORA FILES EJECT source=(\S+) disk=(\S+) result=(-?\d+)', mark2, 30)
+        check('and works when it is free', u.group(3) == '0', u.group(0))
         vm.unplug('usb2'); time.sleep(3)
         # 3. surprise removal while mounted
         mark = len(vm.text()); vm.plug('usb3', sticks['photos'])

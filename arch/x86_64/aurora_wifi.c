@@ -1,4 +1,4 @@
-/* Aurora Network: the Wi-Fi page ("Wi-Fi" segment of `aurora-app network`) and `aurora-app network --wifi ...`.
+/* Settings > Wi-Fi (also in `aurora-app network`) and `aurora-app network --wifi ...`.
  *
  * Wi-Fi is wpa_supplicant (Debian's, arch/x86_64/wifi_install.py) over the kernel's nl80211; this file only talks to
  * its control socket (the protocol wpa_cli speaks): STATUS, SCAN, SCAN_RESULTS, LIST_NETWORKS, ADD/SET/SELECT/
@@ -27,16 +27,19 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "../../kernel/appui.h"
+#include <xkbcommon/xkbcommon.h>
+#include "aurora_host.h"
+#include "aurora_settings.h"
+#include "aurora_ui.h"
 
 #define OWN_DIR "/tmp/aurora-wpa"
 #define SYSTEM_DIR "/run/wpa_supplicant"
 #define CONF_FMT "/home/nexus/.aurora/wpa_supplicant-%s.conf"
-#define MAX_NETS 12
+#define MAX_NETS 32
 
 struct wifi_net { char ssid[33], bssid[18], security[16]; int signal, freq; bool saved, current; };
 static struct wifi_net nets[MAX_NETS]; static int net_count, selected = -1;
-static char iface[IFNAMSIZ], state[32], current_ssid[33], current_bssid[18], wifi_message[160], password[64];
+static char iface[IFNAMSIZ], state[32], current_ssid[33], current_bssid[18], wifi_message[160]; static struct ui_edit password;
 static int current_signal; static bool password_focus;
 static unsigned serial;
 
@@ -110,7 +113,13 @@ static void security_of(const char* flags, char* out, size_t size) {
     bool sae = strstr(flags, "SAE") != NULL, psk = strstr(flags, "PSK") != NULL, eap = strstr(flags, "EAP") != NULL;
     snprintf(out, size, "%s", sae && psk ? "WPA2/WPA3" : sae ? "WPA3" : psk ? "WPA2" : eap ? "Enterprise" : strstr(flags, "WEP") ? "WEP" : "Open");
 }
-void aurora_wifi_refresh(void) {
+static int level_of(int signal) { return signal >= -55 ? 4 : signal >= -65 ? 3 : signal >= -75 ? 2 : 1; }
+static int by_use(const void* a, const void* b) {   /* in use, saved, near; then by name, so that the list stays put */
+    const struct wifi_net *x = a, *y = b; if (x->current != y->current) return x->current ? -1 : 1;
+    if (x->saved != y->saved) return x->saved ? -1 : 1;
+    int d = level_of(y->signal) - level_of(x->signal); return d ? d : strcasecmp(x->ssid, y->ssid);
+}
+static void aurora_wifi_refresh(void) {
     /* Keep selection tied to the same SSID and security mode across scans.
      * A network moving into the old row must not receive the password. */
     struct wifi_net previous = {0};
@@ -118,13 +127,13 @@ void aurora_wifi_refresh(void) {
     selected = -1;
     net_count = 0; state[0] = current_ssid[0] = current_bssid[0] = 0; current_signal = 0;
     if (!find_iface()) {
-        memset(password, 0, sizeof(password)); password_focus = false;
+        explicit_bzero(&password, sizeof(password)); password_focus = false;
         snprintf(wifi_message, sizeof(wifi_message), "No Wi-Fi adapter");
         return;
     }
     static char r[8192];
     if (!wpa("STATUS", r, sizeof(r))) {
-        memset(password, 0, sizeof(password)); password_focus = false;
+        explicit_bzero(&password, sizeof(password)); password_focus = false;
         snprintf(state, sizeof(state), "not running"); return;
     }
     for (char* l = strtok(r, "\n"); l; l = strtok(NULL, "\n")) {
@@ -152,9 +161,12 @@ void aurora_wifi_refresh(void) {
         char needle[40]; snprintf(needle, sizeof(needle), "\t%s\t", nets[i].ssid);
         nets[i].saved = strstr(saved, needle) != NULL;
         nets[i].current = !strcmp(state, "COMPLETED") && !strcmp(nets[i].ssid, current_ssid);
+    }
+    if (net_count > 1) qsort(nets, (size_t)net_count, sizeof(nets[0]), by_use);
+    for (int i = 0; i < net_count; i++) {
         if (!strcmp(previous.ssid, nets[i].ssid) && !strcmp(previous.security, nets[i].security)) selected = i;
     }
-    if (selected < 0) { memset(password, 0, sizeof(password)); password_focus = false; }
+    if (selected < 0) { explicit_bzero(&password, sizeof(password)); password_focus = false; }
 }
 static int saved_id(const char* ssid) {
     static char r[4096]; if (!wpa("LIST_NETWORKS", r, sizeof(r))) return -1;
@@ -233,52 +245,62 @@ int aurora_wifi_cli(int argc, char** argv) {
 }
 
 /* ---- the page ---- */
-#define WROW 26
-static int list_y, list_x, list_w, field_y, buttons_y, connect_x, forget_x, scan_x;
-void aurora_wifi_draw(int x, int y, int w, int cy) {
-    int cx = x + 18;
-    char line[160];
-    if (!iface[0]) snprintf(line, sizeof(line), "No Wi-Fi adapter");
-    else if (!strcmp(state, "COMPLETED")) snprintf(line, sizeof(line), "%s: connected to %s (%d dBm)", iface, current_ssid, current_signal);
-    else snprintf(line, sizeof(line), "%s: %s", iface, state[0] ? state : "not running");
-    appui_px_text(cx, cy, line, APPUI_F_BODY, !strcmp(state, "COMPLETED") ? APPUI_GREEN : APPUI_TEXT); cy += 30;
-    list_x = cx - 8; list_w = w - 20; list_y = cy - y;
-    appui_px_card(list_x, cy - 6, list_w, WROW * (net_count ? net_count : 1) + 12, 10, APPUI_PANEL);
-    if (!net_count) appui_px_text(cx, cy, "No networks found (Scan)", APPUI_F_SMALL, APPUI_SUBTLE);
+enum { NET = 1, SECRET, REVEAL, CONNECT, FORGET, SCAN };
+static uint64_t refreshed_ms, scanned_ms; static bool reveal;
+bool settings_wifi_present(void) { return find_iface(); }
+static void tell(void) { if (wifi_message[0]) settings_message(wifi_message); }
+static void scan(void) { wifi_message[0] = 0; if (ensure_supplicant()) { wpa_ok("SCAN"); scanned_ms = app_ms(); } else tell(); }
+static void enter(void) { password_focus = false; selected = -1; explicit_bzero(&password, sizeof(password)); aurora_wifi_refresh(); refreshed_ms = app_ms(); if (iface[0]) scan(); }
+static void leave(void) { explicit_bzero(&password, sizeof(password)); password_focus = false; }
+static void bars(int x, int cy, int signal, uint32_t color) { int level = level_of(signal); for (int i = 0; i < 4; i++) { int h = 4 + i * 4; ui_box(x + i * 5, cy + 8 - h, 3, h, 1, i < level ? color : ui_mix_colors(UI_CARD, 0xFFFFFF, 40)); } }
+static int draw(int x, int y, int w) {
+    if (!iface[0]) { ui_empty(x + w / 2, y + 150, G_WIFI, "No Wi-Fi adapter", "Connect a USB Wi-Fi adapter. A cable works too: see Network."); return y + 260; }
+    bool online = !strcmp(state, "COMPLETED"), joining = !strcmp(state, "ASSOCIATING") || !strcmp(state, "AUTHENTICATING") || !strcmp(state, "4WAY_HANDSHAKE") || !strcmp(state, "GROUP_HANDSHAKE") || !strcmp(state, "ASSOCIATED"), searching = app_ms() - scanned_ms < 4000 && scanned_ms; char text[120];
+    ui_card(x, y, w, 76); set_badge(x + 16, y + 18, 40, G_WIFI, online ? 0x34C759 : 0x0A84FF); ui_txt_fit(x + 70, y + 28, w - 190, online ? current_ssid : joining ? "Connecting..." : "Not connected", 15, 1, UI_TEXT);
+    if (online) snprintf(text, sizeof(text), "Connected, %s signal", current_signal >= -55 ? "very good" : current_signal >= -67 ? "good" : current_signal >= -75 ? "weak" : "very weak"); else snprintf(text, sizeof(text), "%s", searching ? "Looking for networks" : "Choose a network below");
+    ui_txt_fit(x + 70, y + 49, w - 190, text, 12, 0, UI_SUB); int bw = ui_button_w("Search", G_REFRESH); ui_button(UI_ID(SCAN, 0), x + w - 16 - bw, y + 22, bw, 32, "Search", G_REFRESH, searching ? UI_OFF : 0); y += 76;
+    y = set_head(x, y + SET_GAP, w, "Networks", NULL); int open_h = 0; if (selected >= 0) { const struct wifi_net* n = &nets[selected]; open_h = n->current || (n->saved && !password_focus) || !strcmp(n->security, "Open") || !strcmp(n->security, "Enterprise") || !strcmp(n->security, "WEP") ? 52 : 56; }
+    ui_card(x, y, w, net_count ? net_count * SET_ROW + open_h : 80); if (!net_count) ui_txt_c(x + w / 2, y + 40, searching ? "Looking for networks..." : "No networks nearby", 13, 0, UI_FAINT);
     for (int i = 0; i < net_count; i++) {
-        int ry = cy + i * WROW;
-        if (i == selected) appui_px_row(list_x + 4, ry - 4, list_w - 8, WROW - 2, true);
-        appui_px_text(cx, ry, nets[i].ssid, APPUI_F_BODY, APPUI_TEXT);
-        snprintf(line, sizeof(line), "%s  %d dBm%s%s", nets[i].security, nets[i].signal, nets[i].saved ? "  saved" : "", nets[i].current ? "  connected" : "");
-        appui_px_text_r(x + w - 30, ry + 2, line, APPUI_F_SMALL, nets[i].current ? APPUI_GREEN : APPUI_SUBTLE);
+        const struct wifi_net* n = &nets[i]; int id = UI_ID(NET, i); bool open = !strcmp(n->security, "Open"), can = open || !strncmp(n->security, "WPA", 3); ui_hot(id, x, y, w, SET_ROW); if (i == selected) ui_tint(x + 4, y + 4, w - 8, SET_ROW + open_h - 8, 9, 0xFFFFFF, 14); else if (ui_over(id)) ui_tint(x + 4, y + 4, w - 8, SET_ROW - 8, 9, 0xFFFFFF, 10);
+        if (i && i != selected && i - 1 != selected) set_line(x + 32, y, w - 32);
+        bars(x + 18, y + SET_ROW / 2, n->signal, n->current ? UI_GREEN : UI_TEXT); snprintf(text, sizeof(text), "%s%s%s", n->current ? "Connected, " : n->saved ? "Saved, " : "", open ? "without a password" : n->security, n->freq >= 5925 ? ", 6 GHz" : n->freq >= 5000 ? ", 5 GHz" : ", 2.4 GHz");
+        set_row(x + 34, y, w - 34, SET_ROW, n->ssid, text, 40); if (n->current) ui_glyph(G_CHECK, x + w - 36, y + 16, 18, UI_GREEN); else if (!open) ui_glyph(G_LOCK, x + w - 34, y + 17, 15, UI_FAINT); ui_note_button(x, y, w, SET_ROW, n->ssid); y += SET_ROW;
+        if (i != selected) continue;
+        int right = x + w - 16, cw = ui_button_w("Connect", 0), fw = ui_button_w("Forget", 0); if (!n->current && can) { ui_button(UI_ID(CONNECT, 0), right - cw, y + 4, cw, 34, "Connect", 0, UI_PRIMARY | (!open && !n->saved && strlen(password.text) < 8 ? UI_OFF : 0)); right -= cw + 8; }
+        if (n->saved || n->current) { ui_button(UI_ID(FORGET, 0), right - fw, y + 4, fw, 34, "Forget", 0, 0); right -= fw + 8; }
+        if (!can) ui_txt_fit(x + 50, y + 20, right - x - 50, strcmp(n->security, "WEP") ? "Company networks with a user name are not supported yet." : "WEP is not safe and is not supported.", 12, 0, UI_ORANGE);
+        else if (!open && !n->current && !n->saved) { ui_entry(UI_ID(SECRET, 0), x + 50, y + 5, right - x - 92, 32, &password, password_focus, "Password", 0, reveal ? 0 : UI_SECRET); ui_icon_button(UI_ID(REVEAL, 0), right - 38, y + 6, 30, reveal ? G_EYE_OFF : G_EYE, 0, reveal ? "Hide the password" : "Show the password"); } else ui_txt_fit(x + 50, y + 20, right - x - 60, n->current ? "This network is in use." : n->saved ? "The password is saved." : "Anyone nearby can read what is sent without encryption.", 12, 0, UI_SUB);
+        y += open_h;
     }
-    cy += WROW * (net_count ? net_count : 1) + 20;
-    appui_px_text(cx, cy, "Password", APPUI_F_SMALL, APPUI_SUBTLE); cy += 18;
-    char masked[64]; size_t n = strlen(password); if (n > sizeof(masked) - 1) n = sizeof(masked) - 1; memset(masked, '*', n); masked[n] = 0;
-    field_y = cy - y; appui_px_field(cx, cy, w - 40, 28, masked, password_focus); cy += 40;
-    buttons_y = cy - y; scan_x = 18; forget_x = w - 260; connect_x = w - 140;
-    appui_px_button(x + scan_x, cy, 100, 30, "Scan", false);
-    appui_px_button(x + forget_x, cy, 110, 30, "Forget", false);
-    appui_px_button(x + connect_x, cy, 110, 30, "Connect", true);
-    cy += 44;
-    if (wifi_message[0]) appui_px_text(cx, cy, wifi_message, APPUI_F_SMALL, strstr(wifi_message, "not") || strstr(wifi_message, "Could") || strstr(wifi_message, "must") ? APPUI_ORANGE : APPUI_GREEN);
+    if (!net_count) y += 80;
+    return set_note(x, y + 12, w, G_INFO, UI_FAINT, "Saved networks are joined by themselves after starting.");
 }
-bool aurora_wifi_click(int px, int py) {
-    password_focus = false;
-    if (net_count && py >= list_y - 4 && py < list_y + net_count * WROW - 4 && px >= 10 && px < 10 + list_w) { selected = (py - list_y + 4) / WROW; password[0] = 0; return true; }
-    if (py >= field_y && py < field_y + 28) { password_focus = true; return true; }
-    if (py >= buttons_y && py < buttons_y + 30) {
-        if (px >= scan_x && px < scan_x + 100) { if (ensure_supplicant()) { wpa_ok("SCAN"); snprintf(wifi_message, sizeof(wifi_message), "Scanning..."); } return true; }
-        if (selected >= 0 && selected < net_count && px >= connect_x && px < connect_x + 110) { wifi_connect(nets[selected].ssid, password, nets[selected].security); password[0] = 0; return true; }
-        if (selected >= 0 && selected < net_count && px >= forget_x && px < forget_x + 110) { wifi_forget(nets[selected].ssid); return true; }
+static void join(void) {
+    if (selected < 0 || selected >= net_count) return;
+    struct wifi_net n = nets[selected]; char c[64]; int id;
+    if (n.saved && !password.text[0] && ensure_supplicant() && (id = saved_id(n.ssid)) >= 0) {   /* the saved password */
+        snprintf(c, sizeof(c), "SELECT_NETWORK %d", id); bool ok = wpa_ok(c); wpa_ok("ENABLE_NETWORK all no-connect"); snprintf(wifi_message, sizeof(wifi_message), ok ? "Connecting to %s..." : "Could not connect to %s", n.ssid);
+    } else wifi_connect(n.ssid, password.text, n.security);
+    explicit_bzero(&password, sizeof(password)); password_focus = false; tell(); aurora_wifi_refresh();
+}
+static void forget(bool yes) { if (yes && selected >= 0 && selected < net_count) { char ssid[33]; memcpy(ssid, nets[selected].ssid, sizeof(ssid)); wifi_forget(ssid); tell(); aurora_wifi_refresh(); } }
+static void click(int id, int x, int y) {
+    (void)y; int i = UI_INDEX(id); password_focus = false; char text[120];
+    switch (UI_KIND(id)) {
+    case SCAN: scan(); break;
+    case NET: if (i >= net_count) break; explicit_bzero(&password, sizeof(password)); selected = selected == i ? -1 : i; password_focus = selected == i && !nets[i].saved && strcmp(nets[i].security, "Open"); break;
+    case SECRET: password_focus = true; ui_edit_click(&password, id, x); break;
+    case REVEAL: reveal = !reveal; password_focus = true; break;
+    case CONNECT: join(); break;
+    case FORGET: snprintf(text, sizeof(text), "Forget \"%.40s\"?", nets[selected].ssid); ui_ask(text, "Its password has to be typed again the next time.", "Forget", UI_DANGER, forget); break;
     }
-    return false;
 }
-bool aurora_wifi_key(char k) {
+static bool key(uint32_t sym, unsigned mods, const char* utf8) {
     if (!password_focus) return false;
-    size_t n = strlen(password);
-    if (k == '\n') { if (selected >= 0 && selected < net_count) wifi_connect(nets[selected].ssid, password, nets[selected].security); password[0] = 0; password_focus = false; }
-    else if (k == '\b' || k == 127) { if (n) password[n - 1] = 0; }
-    else if ((unsigned char)k >= 32 && (unsigned char)k < 127 && n + 1 < sizeof(password)) { password[n] = k; password[n + 1] = 0; }
-    return true;
+    if (sym == XKB_KEY_Escape) { password_focus = false; selected = -1; return true; }
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (strlen(password.text) >= 8) join(); else settings_message("The password has at least 8 characters."); return true; }
+    ui_edit_key(&password, sym, mods, utf8); return true;
 }
+static bool tick(void) { if (app_ms() - refreshed_ms < 3000) return false; refreshed_ms = app_ms(); aurora_wifi_refresh(); return true; }
+const struct settings_page settings_wifi = {"wifi", "Wi-Fi", G_WIFI, 0x5AA9FF, "wireless wlan internet password", enter, leave, draw, NULL, click, NULL, key, tick};

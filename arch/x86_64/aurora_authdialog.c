@@ -13,11 +13,12 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "aurora_authdialog.h"
+#include <xkbcommon/xkbcommon.h>
 #include "aurora_auth.h"
+#include "aurora_authdialog.h"
+#include "aurora_host.h"
+#include "aurora_ui.h"
 #include "../../kernel/window.h"
-#include "../../kernel/appui.h"
-#include "../../kernel/macui.h"
 
 #define TRIES 5            /* the account helper's tally (aurora_auth.c / nexus-auth) */
 #define LOCKOUT_S 60       /* how long the dialog refuses input after the broker reports the lockout */
@@ -54,13 +55,13 @@ static const struct { const char* action; const char* what; } WHAT[] = {
     {"org.nexus.network.configure", "change the network settings"}, {"org.nexus.network.vpn", "connect or disconnect a VPN"},
     {"org.nexus.settings.datetime", "set the date and time"}, {"org.nexus.settings.hostname", "change the computer's name"},
 };
-static char action[128], app_name[96], what[160], who[160], typed[256], status_line[160], **program;
-static int typed_len, failures, pass_fd = -1;
-static bool cancel_focus;
+static char action[128], app_name[96], what[160], who[160], status_line[160], **program;
+static struct ui_edit typed; static int failures, pass_fd = -1;
+static bool cancel_focus, bad; static const char* account = "";
 static time_t locked_until;
 static pid_t checker = -1; static int checker_pipe = -1;   /* a CHECK runs in a child: the window keeps drawing */
 
-static void wipe(void) { memset(typed, 0, sizeof(typed)); typed_len = 0; }
+static void wipe(void) { explicit_bzero(&typed, sizeof(typed)); }
 static void leave(int code, const char* why) {
     wipe(); printf("[64] AURORA AUTH %s action=%s\n", why, action); fflush(stdout); exit(code);
 }
@@ -89,65 +90,70 @@ static void authorized(const char* password) {
     wipe(); exit(code);
 }
 static void submit(void) {
-    if (checker > 0 || !typed_len || time(NULL) < locked_until) return;
+    if (checker > 0 || !typed.text[0] || time(NULL) < locked_until) return;
+    if (strlen(typed.text) > 255) { wipe(); return; }
     int p[2]; if (pipe2(p, O_CLOEXEC)) return;
-    char line[512]; snprintf(line, sizeof(line), "CHECK %u %s %s\n", (unsigned)getuid(), action, typed);
+    char line[512]; snprintf(line, sizeof(line), "CHECK %u %s %s\n", (unsigned)getuid(), action, typed.text);
     pid_t pid = fork();
-    if (pid < 0) { close(p[0]); close(p[1]); memset(line, 0, sizeof(line)); return; }
+    if (pid < 0) { close(p[0]); close(p[1]); explicit_bzero(line, sizeof(line)); return; }
     if (!pid) {
         close(p[0]); char reply[128]; if (!aurora_authz_request(line, reply, sizeof(reply))) strcpy(reply, "UNREACHABLE");
         if (write(p[1], reply, strlen(reply)) < 0) {} _exit(0);
     }
-    memset(line, 0, sizeof(line)); close(p[1]); checker = pid; checker_pipe = p[0];
-    fcntl(checker_pipe, F_SETFL, O_NONBLOCK); snprintf(status_line, sizeof(status_line), "Checking...");
+    explicit_bzero(line, sizeof(line)); close(p[1]); checker = pid; checker_pipe = p[0];
+    fcntl(checker_pipe, F_SETFL, O_NONBLOCK); bad = false; snprintf(status_line, sizeof(status_line), "Checking...");
 }
-bool aurora_authdialog_tick(void) {
+static bool tick(void) {
     static bool sealed; if (!sealed) { sealed = true; prctl(PR_SET_DUMPABLE, 0); }   /* connected (Aurora checked it, aurora_sak.h): no ptrace from here on */
     static time_t shown; bool redraw = false; time_t now = time(NULL);
     if (locked_until && now != shown) { shown = now; redraw = true;
-        if (now >= locked_until) { locked_until = 0; snprintf(status_line, sizeof(status_line), "You can try again."); }
-        else snprintf(status_line, sizeof(status_line), "Too many failed attempts: try again in %ld s.", (long)(locked_until - now)); }
+        if (now >= locked_until) { locked_until = 0; bad = false; snprintf(status_line, sizeof(status_line), "You can try again."); }
+        else snprintf(status_line, sizeof(status_line), "Too many wrong passwords. Try again in %ld s.", (long)(locked_until - now)); }
     if (checker <= 0) return redraw;
     char reply[128]; ssize_t n = read(checker_pipe, reply, sizeof(reply) - 1);
     if (n < 0 && errno == EAGAIN) return redraw;
     reply[n > 0 ? n : 0] = 0; close(checker_pipe); checker_pipe = -1; waitpid(checker, NULL, 0); checker = -1;
-    if (!strcmp(reply, "AUTHORIZED")) { char password[256]; snprintf(password, sizeof(password), "%s", typed); authorized(password); }
-    wipe();
+    if (!strcmp(reply, "AUTHORIZED")) { char password[256]; snprintf(password, sizeof(password), "%.255s", typed.text); authorized(password); }
+    wipe(); bad = true;
     if (!strcmp(reply, "DENIED throttled")) {
         locked_until = now + LOCKOUT_S; printf("[64] AURORA AUTH LOCKED action=%s\n", action); fflush(stdout);
-        snprintf(status_line, sizeof(status_line), "Too many failed attempts: try again in %d s.", LOCKOUT_S);
+        snprintf(status_line, sizeof(status_line), "Too many wrong passwords. Try again in %d s.", LOCKOUT_S);
     } else if (!strncmp(reply, "DENIED", 6)) {
         failures++; printf("[64] AURORA AUTH WRONG attempt=%d reply=%s\n", failures, reply); fflush(stdout);
-        if (failures >= TRIES) { locked_until = now + LOCKOUT_S; snprintf(status_line, sizeof(status_line), "Too many failed attempts: try again in %d s.", LOCKOUT_S); }
-        else snprintf(status_line, sizeof(status_line), "Wrong password. %d of %d attempts left.", TRIES - failures, TRIES);
+        if (failures >= TRIES) { locked_until = now + LOCKOUT_S; snprintf(status_line, sizeof(status_line), "Too many wrong passwords. Try again in %d s.", LOCKOUT_S); }
+        else snprintf(status_line, sizeof(status_line), "Wrong password. %d %s left.", TRIES - failures, TRIES - failures == 1 ? "try" : "tries");
     } else snprintf(status_line, sizeof(status_line), "The authorization service did not answer.");
     return true;
 }
-static void key(int id, char k) {
-    (void)id; unsigned char c = (unsigned char)k;
-    if (k == 27) leave(1, "CANCELLED");
-    if (k == '\t') { cancel_focus = !cancel_focus; return; }
-    if (k == '\n') { if (cancel_focus) leave(1, "CANCELLED"); submit(); return; }
-    if (checker > 0 || time(NULL) < locked_until) return;
-    if (k == '\b') { if (typed_len) typed[--typed_len] = 0; return; }
-    if (c >= 32 && c < 127 && typed_len < (int)sizeof(typed) - 1) { typed[typed_len++] = k; typed[typed_len] = 0; if (status_line[0] && failures < TRIES) status_line[0] = 0; }
+enum { PASSWORD = 1, CANCEL, OK };
+static bool key(uint32_t sym, unsigned mods, const char* utf8) {
+    if (sym == XKB_KEY_Escape) leave(1, "CANCELLED");
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) { cancel_focus = !cancel_focus; return true; }
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (cancel_focus) leave(1, "CANCELLED"); submit(); return true; }
+    if (checker > 0 || time(NULL) < locked_until) return true;
+    cancel_focus = false; if (ui_edit_key(&typed, sym, mods, utf8) && status_line[0] && failures < TRIES) { status_line[0] = 0; bad = false; }
+    return true;
 }
 static void click(int id, int x, int y) {
-    int cx, cy, w, h; window_content_px(id, &cx, &cy, &w, &h); (void)cx; (void)cy;
-    if (y >= h - 52 && y < h - 16) { if (x >= w - 270 && x < w - 150) leave(1, "CANCELLED"); if (x >= w - 140 && x < w - 20) submit(); }
+    (void)id; int hit = ui_at(x, y);
+    switch (UI_KIND(hit)) {
+    case PASSWORD: cancel_focus = false; if (checker <= 0 && !locked_until) ui_edit_click(&typed, hit, x); break;
+    case CANCEL: leave(1, "CANCELLED"); break;
+    case OK: submit(); break;
+    }
 }
 static void draw(int id, int a, int b, int c, int d) {
-    (void)a; (void)b; (void)c; (void)d; int x, y, w, h; window_content_px(id, &x, &y, &w, &h); appui_px_fill(x, y, w, h, APPUI_BG);
-    appui_px_text(x + 20, y + 16, "Authentication Required", APPUI_F_TITLE, APPUI_TEXT);
-    char line[300]; snprintf(line, sizeof(line), "%s wants to %s.", app_name, what); appui_px_text(x + 20, y + 52, line, APPUI_F_BODY, APPUI_TEXT);
-    snprintf(line, sizeof(line), "Action: %s", action); appui_px_text(x + 20, y + 78, line, APPUI_F_SMALL, APPUI_SUBTLE);
-    appui_px_text(x + 20, y + 102, who, APPUI_F_BODY, APPUI_SUBTLE);
-    char shown[64]; int n = typed_len < 40 ? typed_len : 40; for (int i = 0; i < n; i++) shown[i] = '*'; shown[n] = 0;
-    appui_px_text(x + 20, y + 140, "Password", APPUI_F_BODY, APPUI_SUBTLE); appui_px_secret_field(x + 120, y + 134, w - 150, 30, shown, !cancel_focus && checker <= 0 && !locked_until);
-    if (status_line[0]) appui_px_text(x + 120, y + 172, status_line, APPUI_F_SMALL, failures || locked_until ? APPUI_RED : APPUI_SUBTLE);
-    appui_px_text(x + 20, y + h - 44, "Super+Esc checks this dialog", APPUI_F_SMALL, APPUI_SUBTLE);
-    appui_px_button(x + w - 270, y + h - 52, 120, 34, "Cancel", cancel_focus); appui_px_button(x + w - 140, y + h - 52, 120, 34, "Authenticate", !cancel_focus);
+    (void)a; (void)b; (void)c; (void)d; int w, h; window_content_px(id, NULL, NULL, &w, &h); char line[300]; bool blocked = checker > 0 || locked_until;
+    int x = 28, cw = w - 56, y = 56; ui_grad(x, y, 52, 52, 13, 0x5E8BFF, 0x3557D8); ui_glyph(G_SHIELD, x + 11, y + 11, 30, 0xFFFFFF);
+    snprintf(line, sizeof(line), "%s wants to %s", app_name, what); int text = ui_para(x + 70, y, cw - 70, line, 16, 22, UI_TEXT, 4); ui_txt_fit(x + 70, text + 9, cw - 70, action, 11, 0, UI_FAINT); y = text + 22 > y + 52 ? text + 34 : y + 66;
+    ui_avatar_letter(x, y, 34, account); ui_para(x + 46, y, cw - 46, who, 13, 18, UI_SUB, 2); y += 48;
+    ui_entry(UI_ID(PASSWORD, 0), x, y, cw, 36, &typed, !cancel_focus && !blocked, "Password", G_LOCK, UI_SECRET); if (bad) ui_stroke_color(x, y, cw, 36, 8, UI_RED, 200); y += 46;
+    if (status_line[0]) { if (bad) ui_glyph(G_WARN, x + 2, y + 1, 15, UI_RED); ui_txt_fit(x + (bad ? 24 : 2), y + 9, cw - 24, status_line, 13, 0, bad ? 0xFF7B72 : UI_SUB); }
+    int by = h - 56; ui_hair(0, by - 14, w); ui_glyph(G_KEYBOARD, x, by + 9, 16, UI_FAINT); ui_txt_fit(x + 24, by + 17, cw - 250, "Super+Esc: is it genuine?", 12, 0, UI_FAINT);
+    ui_button(UI_ID(CANCEL, 0), w - 28 - 218, by, 100, 34, "Cancel", 0, 0); if (cancel_focus) ui_stroke_color(w - 28 - 218, by, 100, 34, 8, ui_accent, 255);
+    ui_button(UI_ID(OK, 0), w - 28 - 110, by, 110, 34, checker > 0 ? "Checking..." : "Allow", 0, UI_PRIMARY | (blocked || !typed.text[0] ? UI_OFF : 0));
 }
+static bool closed(void) { leave(1, "CANCELLED"); return true; }
 int aurora_authdialog_main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc < 3 || argv[2][0] == '-') { fprintf(stderr, "usage: aurora-app authenticate ACTION [--app NAME] [--description TEXT] [--passfd N] [-- PROGRAM ARG...]\n"); exit(2); }
@@ -174,8 +180,12 @@ int aurora_authdialog_main(int argc, char** argv) {
     if (!strcmp(reply, "AUTHORIZED")) { printf("[64] AURORA AUTH NO-DIALOG action=%s\n", action); fflush(stdout); authorized(""); }
     if (strcmp(reply, "CHALLENGE")) { printf("[64] AURORA AUTH DENIED action=%s reply=%s\n", action, reply); fflush(stdout); exit(!strcmp(reply, "DENIED throttled") ? 4 : 3); }
     struct aurora_user me; bool known = aurora_user_by_uid((unsigned)getuid(), &me);
-    snprintf(who, sizeof(who), "Type the password of %s (%s)%s.", known && me.gecos[0] ? me.gecos : known ? me.name : "this account",
-             known ? me.name : "?", known && me.admin ? ", an administrator" : "");
+    static char full[80]; snprintf(full, sizeof(full), "%s", known && me.gecos[0] ? me.gecos : known ? me.name : "?"); account = full;
+    if (!known) snprintf(who, sizeof(who), "Type the password of this account to allow it.");
+    else if (!strcmp(full, me.name)) snprintf(who, sizeof(who), "Type the password of %s%s to allow it.", me.name, me.admin ? ", an administrator," : "");
+    else snprintf(who, sizeof(who), "Type the password of %s (%s)%s to allow it.", full, me.name, me.admin ? ", an administrator," : "");
     printf("[64] AURORA AUTH DIALOG action=%s app=%s user=%s\n", action, app_name, known ? me.name : "?"); fflush(stdout);
-    int id = window_create("Authentication Required", 0, 0, 72, 16, draw, key); window_set_on_click(id, click); return id;
+    static const struct app_hooks hooks = {.key = key, .tick = tick, .tick_ms = 50, .close = closed, .cleanup = wipe};
+    int id = window_create("Authentication Required", 0, 0, 60, 20, draw, NULL); if (id < 0) return id;
+    app_size(500, 330, 420, 320); app_unified(40); app_hooks(&hooks); window_set_on_click(id, click); return id;
 }

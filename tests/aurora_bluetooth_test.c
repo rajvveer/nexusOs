@@ -27,23 +27,51 @@ static int fake_write(int sock, const void* buf, unsigned n) {
 }
 #include "aurora_bt_push_sim.h"
 #include "../arch/x86_64/aurora_bluetooth.c"
-void appui_px_button(int x,int y,int w,int h,const char* label,bool primary) {
-    assert(x >= 0 && x+w <= 608 && y >= 0 && y+h <= 800 && label); (void)primary;
+/* The toolkit: every control the page draws is written down and has to lie inside the page. Off controls take no press. */
+enum { PAGE_W = 608 };
+uint32_t ui_accent = 0x0A84FF;
+static struct { int id; bool off; } controls[256]; static int control_count, secret_shown;
+static void inside(int x, int y, int w, int h) { assert(x >= 0 && x + w <= PAGE_W && y >= 0 && w > 0 && h > 0); }
+static void control(int id, int x, int y, int w, int h, int flags) {
+    inside(x, y, w, h); assert(UI_KIND(id) && control_count < 256); controls[control_count].id = id; controls[control_count++].off = flags & UI_OFF;
 }
-void appui_px_card(int x,int y,int w,int h,int r,uint32_t c) { assert(x >= 0 && x+w <= 608 && y >= 0 && y+h <= 800 && r && c); }
-void appui_px_row(int x,int y,int w,int h,bool selected) { assert(x >= 0 && x+w <= 608 && y >= 0 && y+h <= 800 && selected); }
-int appui_px_text(int x,int y,const char* s,int f,uint32_t c) { assert(x >= 0 && y < 800 && s && f >= 0 && c); return 0; }
-void appui_px_text_r(int x,int y,const char* s,int f,uint32_t c) { assert(x <= 608 && y < 800 && s && f >= 0 && c); }
-void appui_px_secret_field(int x,int y,int w,int h,const char* s,bool caret) {
-    assert(x >= 0 && x+w <= 608 && y >= 0 && y+h <= 800 && caret && strspn(s, "*")==strlen(s));
+static void words(int x, const char* s, int size) { assert(x >= 0 && x <= PAGE_W && s && size > 0); if (bt.digits[0] && !strcmp(s, bt.digits)) secret_shown++; }
+int ui_txt(int x, int cy, const char* s, int px, int bold, uint32_t color) { (void)cy; (void)bold; (void)color; words(x, s, px); return x; }
+void ui_txt_c(int x, int cy, const char* s, int px, int bold, uint32_t color) { ui_txt(x, cy, s, px, bold, color); }
+void ui_txt_r(int x, int cy, const char* s, int px, int bold, uint32_t color) { ui_txt(x, cy, s, px, bold, color); }
+int ui_txt_fit(int x, int cy, int w, const char* s, int px, int bold, uint32_t color) { assert(w > 0 && x + w <= PAGE_W); return ui_txt(x, cy, s, px, bold, color); }
+int ui_txt_w(const char* s, int px, int bold) { (void)bold; return (int)strlen(s) * px / 2; }
+int ui_button_w(const char* label, int glyph) { return (int)strlen(label) * 7 + (glyph ? 54 : 32); }
+void ui_glyph(int glyph, int x, int y, int size, uint32_t color) { (void)color; assert(glyph); inside(x, y, size, size); }
+void ui_card(int x, int y, int w, int h) { inside(x, y, w, h); }
+void ui_box(int x, int y, int w, int h, int r, uint32_t color) { (void)r; (void)color; inside(x, y, w, h); }
+void ui_tint(int x, int y, int w, int h, int r, uint32_t color, int alpha) { (void)r; (void)color; (void)alpha; inside(x, y, w, h); }
+void ui_stroke_color(int x, int y, int w, int h, int r, uint32_t color, int alpha) { (void)r; (void)color; (void)alpha; inside(x, y, w, h); }
+void ui_progress(int x, int y, int w, int h, int permille, uint32_t color) { (void)color; inside(x, y, w, h); assert(permille >= 0 && permille <= 1000); }
+void ui_empty(int x, int cy, int glyph, const char* title, const char* text) { (void)cy; assert(glyph && title); words(x, text, 1); }
+void ui_note_button(int x, int y, int w, int h, const char* label) { inside(x, y, w, h); words(x, label, 1); }
+bool ui_over(int id) { (void)id; return false; }
+void ui_hot(int id, int x, int y, int w, int h) { control(id, x, y, w, h, 0); }
+void ui_row(int id, int x, int y, int w, int h, bool selected) { (void)selected; control(id, x, y, w, h, 0); }
+void ui_switch(int id, int x, int y, bool on, int flags) { (void)on; control(id, x, y, 38, 22, flags); }
+void ui_button(int id, int x, int y, int w, int h, const char* label, int glyph, int flags) { (void)glyph; words(x, label, 1); control(id, x, y, w, h, flags); }
+int set_head(int x, int y, int w, const char* title, const char* text) { (void)text; inside(x, y, w, 1); words(x, title, 1); return y + 30; }
+void set_row(int x, int y, int w, int h, const char* label, const char* detail, int room) { inside(x, y, w, h); assert(room >= 0 && room < w); words(x, label, 1); words(x, detail, 1); }
+void set_line(int x, int y, int w) { inside(x, y, w, 1); }
+int set_note(int x, int y, int w, int glyph, uint32_t color, const char* text) { (void)color; assert(glyph); inside(x, y, w, 1); words(x, text, 1); return y + 40; }
+void set_badge(int x, int y, int size, int glyph, uint32_t color) { (void)color; assert(glyph); inside(x, y, size, size); }
+static uint64_t clock_ms;
+uint64_t app_ms(void) { return clock_ms; }
+static const struct settings_page* const page = &settings_bluetooth;
+
+static bool tick_at(uint64_t ms) { clock_ms = ms; return page->tick(); }
+static bool available(int id) {
+    control_count = 0; int bottom = page->draw(0, 0, PAGE_W); assert(bottom > 0);
+    for (int i = 0; i < control_count; i++) if (controls[i].id == id) return !controls[i].off;
+    return false;
 }
-static void click_action(int a) {
-    aurora_bt_draw(0, 0, 608, 48);
-    for (int i = 0; i < button_count; i++) if (buttons[i].action == a) {
-        aurora_bt_click(buttons[i].x + 10, buttons[i].y + 5); return;
-    }
-    assert(0 && "missing action");
-}
+static void press(int id) { assert(available(id)); page->click(id, 0, 0); page->draw(0, 0, PAGE_W); }
+static void click_action(int a) { press(UI_ID(a, 0)); }
 static void event(unsigned code, unsigned idx, const uint8_t* data, unsigned n) {
     uint8_t packet[512] = {(uint8_t)code,0,(uint8_t)idx,(uint8_t)(idx >> 8),(uint8_t)n,(uint8_t)(n >> 8)};
     assert(n <= sizeof(packet)-6);
@@ -60,7 +88,7 @@ static void done(unsigned op, unsigned status, const uint8_t* q, unsigned n) {
 /* Synthetic OPP receiver. Fragment SDP in two separate transactions and
  * split every OBEX stream response into single-byte reads. */
 static void outgoing(unsigned opcode) {
-    for (int i = 0; i < 300 && push.stage && push.tx_sent < push.tx_size; i++) aurora_bt_tick(now + 1);
+    for (int i = 0; i < 300 && push.stage && push.tx_sent < push.tx_size; i++) tick_at(now + 1);
     assert(wire_len && wire[0] == opcode);
     if (opcode == 6) assert(push_be16(wire + 3) == wire_len - 5);
     else assert(push_be16(wire + 1) == wire_len);
@@ -69,14 +97,14 @@ static void respond(const uint8_t* bytes, unsigned n) {
     assert(reply_pos == reply_len && n <= sizeof(from_peer));
     memcpy(from_peer, bytes, n);
     reply_len = n; reply_pos = 0; wire_len = 0;
-    for (int i = 0; i < 300 && reply_pos < reply_len; i++) aurora_bt_tick(now + 1);
+    for (int i = 0; i < 300 && reply_pos < reply_len; i++) tick_at(now + 1);
     assert(reply_pos == reply_len);
 }
 static void start_file(void) {
     click_action(FILES);
     assert(push.count == 1 && push.chosen < 0 && !strcmp(push.files[0].name, "File.txt"));
-    aurora_bt_draw(0, 0, 608, 48);
-    aurora_bt_click(30, rows_y + 1);
+    assert(!available(UI_ID(FILE_SEND, 0)));
+    press(UI_ID(FILE_ROW, 0));
     assert(push.chosen == 0);
     click_action(FILE_SEND);
 }
@@ -109,8 +137,7 @@ static void no_open_files(void) {
 static void transfer_tests(void) {
     uint8_t classic[13] = {1,2,3,4,5,6,0};
     event(11, 2, classic, 13);
-    aurora_bt_draw(0, 0, 608, 48);
-    aurora_bt_click(30, rows_y + 2 * ROW_H + 1);
+    press(UI_ID(PEER, 2));
     assert(selection() && selection()->connected && !selection()->id[6]);
     replaced = 1;
     start_file();
@@ -176,14 +203,14 @@ static void transfer_tests(void) {
     respond((uint8_t[]){0xa0,0,2}, 3); /* malformed final acknowledgement */
     assert(bt.error && !strstr(bt.message, "accepted")); no_open_files();
     start_file();
-    aurora_bt_tick(now + 61000);
+    tick_at(now + 61000);
     assert(bt.error); no_open_files();
     puts("PASS Object Push: selection, SDP continuation, secure RFCOMM, OBEX, rejection and cleanup");
 }
 
 int main(void) {
-    aurora_bt_open(1);
-    assert(!aurora_bt_tick(2));
+    clock_ms = 1; page->enter();
+    assert(!tick_at(2));
     uint8_t idx[4] = {1,0,2,0}, info[280] = {0}, flags[4] = {192};
     done(INDEX_LIST, 0, idx, 4);
     info[0] = 7; info[9] = 193; info[10] = 10; info[13] = 128;
@@ -216,7 +243,7 @@ int main(void) {
     assert(bt.count == 2);
     scan[1] = 0;
     event(19, 2, scan, 2);
-    aurora_bt_click(22, rows_y + 1);
+    press(UI_ID(PEER, 0));
     click_action(LINK);
     assert(sent[12] == 2 && sent[13] == 4);
     uint8_t prompt[13] = {1,2,3,4,5,6,1,0,0x40,0xe2,1,0,0};
@@ -242,10 +269,11 @@ int main(void) {
     assert(!bt.peers[0].paired);
     click_action(LINK);
     event(16, 2, prompt, 7);
-    for (const char* k = "00x045"; *k; k++) aurora_bt_key(*k);
-    click_action(SEND);
-    assert(bt.pending == PAIR);
-    aurora_bt_key('6');
+    for (const char* k = "00x045"; *k; k++) assert(page->key((uint32_t)*k, 0, (char[2]){*k, 0}));
+    assert(!available(UI_ID(SEND, 0)) && secret_shown);   /* five digits are not enough */
+    page->key(XKB_KEY_Return, 0, "\r");
+    assert(bt.pending == PAIR && !strcmp(bt.digits, "00045"));
+    page->key('7', 0, "7"); page->key(XKB_KEY_BackSpace, 0, "\b"); page->key('6', 0, "6");
     click_action(SEND);
     assert(u32(sent+13) == 456 && !bt.digits[0]);
     done(PASSKEY, 0, prompt, 7);
@@ -257,12 +285,14 @@ int main(void) {
     transfer_tests();
     for (int i = 0; i < 100; i++) { adv[0] = (uint8_t)i; event(18, 2, adv, 20); }
     assert(bt.count == MAX_PEERS);
-    click_action(NEXT); click_action(PREVIOUS);
+    for (int i = 0; i < bt.count; i++) assert(available(UI_ID(PEER, i)));   /* the page scrolls, every device is on it */
+    press(UI_ID(PEER, MAX_PEERS - 1)); assert(bt.selected == MAX_PEERS - 1);
     event(5, 2, NULL, 0);
     assert(!bt.count && !bt.ready && bt.selected == -1);
     done(INDEX_LIST, 0, (uint8_t[2]){0}, 2);
     click_action(RETRY);
-    assert(aurora_bt_tick(now + 40000));
+    assert(tick_at(now + 40000));
+    page->leave();
     puts("PASS Aurora Bluetooth management simulation");
     return 0;
 }

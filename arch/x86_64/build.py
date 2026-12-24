@@ -167,6 +167,8 @@ def unthrottle(pid):
     # efficiency cores while its window is minimized or covered; guest timers then tick at 15.6 ms.
     # Opt the VM process out of both policies (PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
     # PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, state 0 = never throttle).
+    # Also back to normal CPU, memory and disk priority: a launcher started by Task Scheduler (or `start /low`) hands
+    # its own low ones to QEMU, and the guest's disk requests then take 1-17 ms instead of 0.2 ms.
     if sys.platform != 'win32':
         return False
     try:
@@ -181,7 +183,12 @@ def unthrottle(pid):
             return False
         try:
             state = State(1, 0x1 | 0x4, 0)
-            return bool(kernel32.SetProcessInformation(wintypes.HANDLE(handle), 4, ctypes.byref(state), ctypes.sizeof(state)))
+            done = bool(kernel32.SetProcessInformation(wintypes.HANDLE(handle), 4, ctypes.byref(state), ctypes.sizeof(state)))
+            kernel32.SetPriorityClass(wintypes.HANDLE(handle), 0x20)  # NORMAL_PRIORITY_CLASS
+            memory, disk = wintypes.ULONG(5), wintypes.ULONG(2)  # MEMORY_PRIORITY_NORMAL; IoPriorityNormal
+            kernel32.SetProcessInformation(wintypes.HANDLE(handle), 0, ctypes.byref(memory), ctypes.sizeof(memory))
+            ctypes.WinDLL('ntdll').NtSetInformationProcess(wintypes.HANDLE(handle), 33, ctypes.byref(disk), ctypes.sizeof(disk))
+            return done
         finally:
             kernel32.CloseHandle(wintypes.HANDLE(handle))
     except (ImportError, OSError, AttributeError, TypeError):

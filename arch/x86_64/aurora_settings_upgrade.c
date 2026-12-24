@@ -25,10 +25,11 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "aurora_settings.h"
+#include <xkbcommon/xkbcommon.h>
 #include "aurora_auth.h"
-#include "../../kernel/macui.h"
-#include "../../kernel/appui.h"
+#include "aurora_filekit.h"
+#include "aurora_settings.h"
+#include "aurora_ui.h"
 
 #define DIR_PATH "/home/nexus/.local/state/nexus/upgrade"   /* = migrate_disk.py UPDIR */
 #define REQUEST_PATH DIR_PATH "/request.json"
@@ -41,12 +42,11 @@ static int root_kind;
 static bool requested, rollback_requested, finish_requested, firstboot_running, firstboot_failed;
 static char failure[420], result_text[3][200], hostname[64], timezone_name[64], locale_name[48], user_name[33], old_disk[80];
 static unsigned long long used_bytes, total_bytes; static unsigned packages;
-static char inputs[2][64]; static int field;   /* password, confirm */
+static struct ui_edit inputs[2]; static int field = -1;   /* password, confirm */
+enum { FIELD = 1, GO, CANCEL, SHUTDOWN, KEEP, BACK };
 struct rect { int x, y, w, h; };
 static struct rect hit_fields[2], hit_go, hit_cancel, hit_shutdown, hit_keep, hit_back;
-static int page_x, page_y;
 
-static bool inside(int x, int y, struct rect r) { return r.w && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h; }
 static bool exists(const char* path) { struct stat st; return !stat(path, &st); }
 static size_t read_text(const char* path, char* out, size_t size) {
     out[0] = 0; int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
@@ -87,8 +87,8 @@ static void load(void) {
     for (int i = 0; i < 3; i++) result_text[i][0] = 0;
     old_disk[0] = 0; firstboot_running = firstboot_failed = false; packages = 0;
     if (read_text(RESULT_PATH, json, sizeof(json))) {
-        char when[40]; json_string(json, "upgraded", when, sizeof(when)); json_string(json, "old_disk", old_disk, sizeof(old_disk));
-        snprintf(result_text[0], sizeof(result_text[0]), "Upgraded on %s: %lld files (%.2f GB) copied and compared, %lld differences.",
+        char when[40]; json_string(json, "upgraded", when, sizeof(when)); if (strlen(when) > 16 && when[10] == 'T') { when[10] = ' '; when[16] = 0; } json_string(json, "old_disk", old_disk, sizeof(old_disk));
+        snprintf(result_text[0], sizeof(result_text[0]), "Upgraded on %s: %lld files (%.2f GB) were copied and compared, with %lld differences.",
                  when, json_number(json, "files"), (double)json_number(json, "bytes") / 1e9, json_number(json, "differences"));
         snprintf(result_text[1], sizeof(result_text[1]), "%lld file names from the old disk had no known capitalisation and are kept in lower case.",
                  json_number(json, "names_kept_lower_case"));
@@ -124,11 +124,11 @@ static bool write_file(const char* path, const char* text) {
     return true;
 }
 static void schedule(void) {
-    if (strlen(inputs[0]) < 6) { settings_message("The password needs at least 6 characters."); return; }
-    if (strcmp(inputs[0], inputs[1])) { settings_message("The passwords do not match."); return; }
+    if (strlen(inputs[0].text) < 6) { settings_message("The password needs at least 6 characters."); return; }
+    if (strcmp(inputs[0].text, inputs[1].text)) { settings_message("The passwords do not match."); return; }
     char hash[256];
-    if (!aurora_make_hash(inputs[0], hash, sizeof(hash))) { settings_message("Could not make the password hash (no random source)."); return; }
-    memset(inputs, 0, sizeof(inputs)); field = 0;
+    if (!aurora_make_hash(inputs[0].text, hash, sizeof(hash))) { settings_message("Could not make the password hash (no random source)."); return; }
+    explicit_bzero(inputs, sizeof(inputs)); field = -1;
     char json[1024]; time_t now = time(NULL); struct tm tm; gmtime_r(&now, &tm); char when[32]; strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
     snprintf(json, sizeof(json), "{\"version\": 1, \"requested\": \"%s\", \"user\": \"%s\", \"password_hash\": \"%s\", \"hostname\": \"%s\"%s%s%s%s%s%s}\n",
              when, user_name, hash, hostname, timezone_name[0] ? ", \"timezone\": \"" : "", timezone_name, timezone_name[0] ? "\"" : "",
@@ -153,88 +153,81 @@ static void shutdown_now(void) {
     if (kill(1, SIGTERM)) settings_message("Could not shut down: use the menu (Shut Down).");
     else settings_message("Shutting down...");
 }
-static void enter(void) { memset(inputs, 0, sizeof(inputs)); field = 0; load(); }
-static int line(int x, int y, const char* text, int font, unsigned color) { appui_px_text(x, y, text, font, color); return y + (font == APPUI_F_SMALL ? 20 : 26); }
-static void draw(int x, int y, int w, int h) {
-    (void)w; (void)h; page_x = x; page_y = y;
-    memset(hit_fields, 0, sizeof(hit_fields)); hit_go = hit_cancel = hit_shutdown = hit_keep = hit_back = (struct rect){0, 0, 0, 0};
-    appui_px_text(x + 20, y + 14, "System Upgrade", APPUI_F_TITLE, APPUI_TEXT);
-    int ty = y + 56; char text[240];
+static void enter(void) { explicit_bzero(inputs, sizeof(inputs)); field = -1; load(); }
+static void leave(void) { explicit_bzero(inputs, sizeof(inputs)); field = -1; }
+/* the state of the disk: a coloured icon, a title, a sentence; returns the bottom */
+static int hero(int x, int y, int w, int glyph, uint32_t color, const char* title, const char* text) {
+    int lines = 1 + ui_txt_w(text, 13, 0) / (w - 104), h = 60 + lines * 19; if (h < 88) h = 88; ui_card(x, y, w, h); set_badge(x + 20, y + 20, 48, glyph, color); ui_txt_fit(x + 86, y + 32, w - 104, title, 16, 1, UI_TEXT); ui_para(x + 86, y + 46, w - 104, text, 13, 19, UI_SUB, 5); return y + h;
+}
+static void fact(int x, int y, int w, const char* label, const char* value) { ui_txt(x + 16, y + 21, label, 14, 0, UI_TEXT); ui_txt_fit(x + w - 16 - (ui_txt_w(value, 14, 0) < w * 6 / 10 ? ui_txt_w(value, 14, 0) : w * 6 / 10), y + 21, w * 6 / 10, value, 14, 0, UI_SUB); }
+static int buttons(int x, int y, const char* first, struct rect* a, int a_id, int glyph, const char* second, struct rect* b, int b_id) {
+    int bw = 0; if (first) { bw = ui_button_w(first, glyph); ui_button(UI_ID(a_id, 0), x, y, bw, 34, first, glyph, UI_PRIMARY); *a = (struct rect){x, y, bw, 34}; bw += 10; }
+    if (second) { int sw = ui_button_w(second, 0); ui_button(UI_ID(b_id, 0), x + bw, y, sw, 34, second, 0, 0); *b = (struct rect){x + bw, y, sw, 34}; }
+    return y + 34;
+}
+static int draw(int x, int y, int w) {
+    memset(hit_fields, 0, sizeof(hit_fields)); hit_go = hit_cancel = hit_shutdown = hit_keep = hit_back = (struct rect){0, 0, 0, 0}; char text[360], used[32], total[32], need[32];
+    file_size_text(used, sizeof(used), (int64_t)used_bytes); file_size_text(total, sizeof(total), (int64_t)total_bytes); file_size_text(need, sizeof(need), (int64_t)used_bytes + 1600000000);
     if (root_kind == ROOT_FAT) {
-        ty = line(x + 20, ty, "This disk runs the basic system (FAT32). The full system adds apt and the Software app, system", APPUI_F_BODY, APPUI_TEXT);
-        ty = line(x + 20, ty, "services, printing and signed core updates, on an ext4 disk with permissions for every file.", APPUI_F_BODY, APPUI_TEXT);
-        ty = line(x + 20, ty + 6, "Everything is kept: your documents, browser profiles, Windows programs (Wine) and settings. Every", APPUI_F_SMALL, APPUI_SUBTLE);
-        ty = line(x + 20, ty, "file is compared with the original before the new disk is used, and the old disk stays on the PC", APPUI_F_SMALL, APPUI_SUBTLE);
-        ty = line(x + 20, ty, "until you keep the upgrade or go back to it.", APPUI_F_SMALL, APPUI_SUBTLE);
-        snprintf(text, sizeof(text), "In use on this disk: %.1f GB. The PC needs about %.1f GB free beside the disk file. It is done while NexusOS is off.",
-                 (double)used_bytes / 1e9, (double)used_bytes / 1e9 + 1.6);
-        ty = line(x + 20, ty + 6, text, APPUI_F_SMALL, APPUI_TEXT);
-        if (failure[0]) { snprintf(text, sizeof(text), "The last attempt did not finish (the disk is unchanged): %.180s", failure); ty = line(x + 20, ty + 6, text, APPUI_F_SMALL, 0xE0675B); }
-        ty += 16;
         if (requested) {
-            ty = line(x + 20, ty, "The upgrade is scheduled: it starts the next time NexusOS starts.", APPUI_F_BOLD, APPUI_TEXT);
-            ty = line(x + 20, ty, "Shut down now; the launcher shows the progress, then starts the upgraded system.", APPUI_F_SMALL, APPUI_SUBTLE);
-            appui_px_button(x + 20, ty + 10, 170, 30, "Shut Down Now", true); hit_shutdown = (struct rect){20, ty + 10 - y, 170, 30};
-            appui_px_button(x + 200, ty + 10, 170, 30, "Cancel the Upgrade", false); hit_cancel = (struct rect){200, ty + 10 - y, 170, 30};
+            y = hero(x, y, w, G_CLOCK, 0x5E5CE6, "The upgrade is ready to start", "Shut down now. The upgrade runs when NexusOS is started again: a window on the PC shows its progress, then the upgraded system starts.");
+            y = buttons(x, y + 18, "Shut down now", &hit_shutdown, SHUTDOWN, G_POWER, "Do not upgrade", &hit_cancel, CANCEL);
         } else {
-            snprintf(text, sizeof(text), "Account %s on the full system: a password is needed (administrator tasks).", user_name);
-            ty = line(x + 20, ty, text, APPUI_F_BODY, APPUI_TEXT);
-            static const char* const labels[2] = {"Password", "Confirm"};
-            for (int i = 0; i < 2; i++) {
-                char shown[64]; size_t n = strlen(inputs[i]); memset(shown, '*', n); shown[n] = 0;
-                appui_px_text(x + 20, ty + 10, labels[i], APPUI_F_BODY, APPUI_SUBTLE); appui_px_field(x + 180, ty + 4, 280, 28, shown, i == field);
-                hit_fields[i] = (struct rect){180, ty + 4 - y, 280, 28}; ty += 38;
-            }
-            snprintf(text, sizeof(text), "Computer name %s; time zone %s.", hostname, timezone_name[0] ? timezone_name : "Etc/UTC");
-            ty = line(x + 20, ty + 4, text, APPUI_F_SMALL, APPUI_SUBTLE);
-            appui_px_button(x + 180, ty + 8, 220, 30, "Upgrade at Next Start", true); hit_go = (struct rect){180, ty + 8 - y, 220, 30};
+            y = hero(x, y, w, G_ARROW_UP, 0x0A84FF, "Upgrade to the full system", "This disk has the basic system (FAT32). The full one adds the Software app and apt, printing, system services, signed updates and permissions for every file.");
+            if (failure[0]) { snprintf(text, sizeof(text), "The last attempt did not finish, and nothing was changed: %.250s", failure); y = set_note(x, y + 14, w, G_WARN, UI_ORANGE, text); }
+            y = set_head(x, y + SET_GAP, w, "What happens", NULL); static const struct { int glyph; const char* text; } steps[3] = {
+                {G_CHECK, "Everything is kept: documents, browser profiles, Windows programs and settings."}, {G_SHIELD, "Every file is compared with the original before the new disk is used."}, {G_RESTORE, "The old disk stays on the PC until you keep the upgrade or go back to it."}};
+            ui_card(x, y, w, 3 * 36 + 12); for (int i = 0; i < 3; i++) { ui_glyph(steps[i].glyph, x + 18, y + 16 + i * 36, 16, UI_GREEN); ui_txt_fit(x + 46, y + 24 + i * 36, w - 60, steps[i].text, 13, 0, UI_TEXT); } y += 3 * 36 + 12;
+            snprintf(text, sizeof(text), "%s are in use here. The PC needs about %s free beside the disk file.", used, need); y = set_note(x, y + 12, w, G_DISK, UI_FAINT, text);
+            snprintf(text, sizeof(text), "Password for %s", user_name); y = set_head(x, y + SET_GAP, w, text, "The full system asks for it when a program is installed. It needs at least 6 characters."); int fw = (w - 12) / 2;
+            for (int i = 0; i < 2; i++) { hit_fields[i] = (struct rect){x + i * (fw + 12), y, fw, 34}; ui_entry(UI_ID(FIELD, i), hit_fields[i].x, y, fw, 34, &inputs[i], i == field, i ? "The same again" : "Password", G_LOCK, UI_SECRET); }
+            y += 50; const char* label = "Upgrade at the next start"; int bw = ui_button_w(label, 0); ui_button(UI_ID(GO, 0), x, y, bw, 34, label, 0, UI_PRIMARY); hit_go = (struct rect){x, y, bw, 34};
+            snprintf(text, sizeof(text), "Computer: %s, time zone: %s", hostname, timezone_name[0] ? timezone_name : "UTC"); ui_txt_fit(x + bw + 16, y + 17, w - bw - 16, text, 12, 0, UI_FAINT); y += 34;
         }
     } else if (root_kind == ROOT_EXT4 && result_text[0][0]) {
-        for (int i = 0; i < 3; i++) ty = line(x + 20, ty, result_text[i], i ? APPUI_F_SMALL : APPUI_F_BODY, i ? APPUI_SUBTLE : APPUI_TEXT);
-        if (firstboot_running) { snprintf(text, sizeof(text), "Finishing: installing the system packages (%u installed so far). Keep NexusOS running.", packages); ty = line(x + 20, ty + 6, text, APPUI_F_BOLD, APPUI_TEXT); }
-        if (firstboot_failed) {   /* a broken full system is never kept: only the way back is offered */
-            ty = line(x + 20, ty + 6, "The first start could not install the system packages (nexusctl logs nexus-firstboot).", APPUI_F_BOLD, APPUI_TEXT);
-            ty = line(x + 20, ty + 2, "Nothing of yours is lost: go back to the old disk, it is unchanged.", APPUI_F_SMALL, APPUI_SUBTLE);
-        }
-        ty += 16;
+        if (firstboot_running) { snprintf(text, sizeof(text), "The system packages are being installed: %u so far. Programs can be used meanwhile, please keep NexusOS running.", packages); y = hero(x, y, w, G_DOWNLOAD, 0xFF9F0A, "Almost done", text); }
+        else if (firstboot_failed) y = hero(x, y, w, G_WARN, 0xFF453A, "The first start did not finish", "The system packages could not be installed. Nothing of yours is lost: the old disk is unchanged and you can go back to it.");
+        else y = hero(x, y, w, G_CHECK, 0x34C759, "This is the full system", "The upgrade worked. Look around, then keep it or go back.");
+        y += 14; for (int i = 0; i < 3; i++) y = set_note(x, y, w, i == 0 ? G_SHIELD : i == 1 ? G_TYPE : G_DISK, UI_FAINT, result_text[i]) + 6;
+        y += 12;
         if (rollback_requested || finish_requested) {
-            ty = line(x + 20, ty, rollback_requested ? "Going back to the old disk the next time NexusOS starts (what changed here is kept beside it)."
-                                                     : "The old disk is deleted on the PC the next time NexusOS starts.", APPUI_F_BOLD, APPUI_TEXT);
-            appui_px_button(x + 20, ty + 10, 170, 30, "Shut Down Now", true); hit_shutdown = (struct rect){20, ty + 10 - y, 170, 30};
-            appui_px_button(x + 200, ty + 10, 130, 30, "Cancel", false); hit_cancel = (struct rect){200, ty + 10 - y, 130, 30};
-        } else {
-            if (!firstboot_failed) { appui_px_button(x + 20, ty + 10, 230, 30, "Keep the Full System", true); hit_keep = (struct rect){20, ty + 10 - y, 230, 30}; }
-            appui_px_button(x + 260, ty + 10, 230, 30, "Go Back to the Old Disk", false); hit_back = (struct rect){260, ty + 10 - y, 230, 30};
-        }
-    } else if (root_kind == ROOT_EXT4) {
-        line(x + 20, ty, "This disk runs the full system.", APPUI_F_BODY, APPUI_TEXT);
-    } else line(x + 20, ty, "Upgrades are made from a FAT32 desktop disk.", APPUI_F_BODY, APPUI_TEXT);
+            y = set_note(x, y, w, G_CLOCK, UI_ORANGE, rollback_requested ? "At the next start the old disk is used again. What changed here is kept beside it." : "At the next start the old disk is deleted on the PC.");
+            y = buttons(x, y + 14, "Shut down now", &hit_shutdown, SHUTDOWN, G_POWER, "Cancel", &hit_cancel, CANCEL);
+        } else y = buttons(x, y, firstboot_failed ? NULL : "Keep the full system", &hit_keep, KEEP, G_CHECK, "Go back to the old disk", &hit_back, BACK);   /* a broken full system is never kept: only the way back is offered */
+    } else {
+        bool full = root_kind == ROOT_EXT4; y = hero(x, y, w, full ? G_CHECK : G_INFO, full ? 0x34C759 : 0x64697A, full ? "This is the full system" : "Nothing to upgrade", full ? "There is nothing to upgrade. Programs and updates come from Software." : "Upgrades are for desktop disks with the basic system (FAT32).");
+        y += SET_GAP; ui_card(x, y, w, full ? 3 * 42 : 42); fact(x, y, w, "Computer", hostname); y += 42;
+        if (full) { snprintf(text, sizeof(text), "%s of %s", used, total); set_line(x, y, w); fact(x, y, w, "In use on this disk", text); y += 42; snprintf(text, sizeof(text), "%u", packages); set_line(x, y, w); fact(x, y, w, "Installed packages", text); y += 42; }
+    }
     static char reported[400]; char controls[400];   /* window-local control centres (tests drive the page by them) */
-    #define C(r) (r).w ? page_x + (r).x + (r).w / 2 : 0, (r).w ? page_y + (r).y + (r).h / 2 : 0
+    #define C(r) (r).w ? (r).x + (r).w / 2 : 0, (r).w ? (r).y + (r).h / 2 : 0
     snprintf(controls, sizeof(controls), "[64] UPGRADE CONTROLS field0=%d,%d field1=%d,%d go=%d,%d cancel=%d,%d shutdown=%d,%d keep=%d,%d back=%d,%d\n",
              C(hit_fields[0]), C(hit_fields[1]), C(hit_go), C(hit_cancel), C(hit_shutdown), C(hit_keep), C(hit_back));
     #undef C
     if (strcmp(controls, reported)) { strcpy(reported, controls); fputs(controls, stdout); fflush(stdout); }
+    return y;
 }
-static void click(int x, int y) {
-    for (int i = 0; i < 2; i++) if (inside(x, y, hit_fields[i])) { field = i; settings_redraw(); return; }
-    if (inside(x, y, hit_go)) { schedule(); return; }
-    if (inside(x, y, hit_cancel)) { cancel(); return; }
-    if (inside(x, y, hit_shutdown)) { shutdown_now(); return; }
-    if (inside(x, y, hit_keep)) { ask(FINISH_PATH, "FINISH"); return; }
-    if (inside(x, y, hit_back)) { ask(ROLLBACK_PATH, "ROLLBACK"); return; }
+static void click(int id, int x, int y) {
+    (void)y; field = -1;
+    switch (UI_KIND(id)) {
+    case FIELD: field = UI_INDEX(id); ui_edit_click(&inputs[field], id, x); break;
+    case GO: schedule(); break;
+    case CANCEL: cancel(); break;
+    case SHUTDOWN: shutdown_now(); break;
+    case KEEP: ask(FINISH_PATH, "FINISH"); break;     /* both can be cancelled until the next start */
+    case BACK: ask(ROLLBACK_PATH, "ROLLBACK"); break;
+    }
 }
-static void key(char k) {
-    if (root_kind != ROOT_FAT || requested) return;
-    if (k == '\t') { field = (field + 1) % 2; settings_redraw(); return; }
-    if (k == '\n') { if (field == 0) field = 1; else schedule(); settings_redraw(); return; }
-    char* text = inputs[field]; size_t n = strlen(text);
-    if (k == '\b') { if (n) text[n - 1] = 0; settings_redraw(); return; }
-    if ((unsigned char)k >= 32 && (unsigned char)k < 127 && n < sizeof(inputs[0]) - 1) { text[n] = k; text[n + 1] = 0; settings_redraw(); }
+static bool key(uint32_t sym, unsigned mods, const char* utf8) {
+    if (root_kind != ROOT_FAT || requested) return false;
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) { field = field == 0 ? 1 : 0; return true; }
+    if (field < 0) return false;
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (field == 0) field = 1; else schedule(); return true; }
+    return sym != XKB_KEY_Up && sym != XKB_KEY_Down && ui_edit_key(&inputs[field], sym, mods, utf8);
 }
 static bool tick(void) {   /* the first start's progress: refresh every 5 s until the Debian base is installed */
     static int count;
     if (root_kind != ROOT_EXT4 || !result_text[0][0] || (!firstboot_running && packages >= 100) || ++count < 100) return false;
     count = 0; load(); return true;
 }
-const struct settings_page settings_upgrade = {"upgrade", "System Upgrade", ICON_SETTINGS, enter, draw, click, NULL, key, tick};
+const struct settings_page settings_upgrade = {"upgrade", "System Upgrade", G_REFRESH, 0xFFC95C, "update full system fat32 ext4 disk debian", enter, leave, draw, NULL, click, NULL, key, tick};

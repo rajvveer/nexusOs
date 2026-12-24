@@ -41,7 +41,11 @@ static void pointer_button(void* d,struct wl_pointer* p,uint32_t serial,uint32_t
 }
 static void axis(void* d,struct wl_pointer* p,uint32_t t,uint32_t axis,wl_fixed_t v){(void)d;(void)p;(void)t;(void)axis;(void)v;}
 static void pointer_frame(void* d,struct wl_pointer* p){(void)d;(void)p;}
-static const struct wl_pointer_listener pointer_listener={.enter=pointer_enter,.leave=pointer_leave,.motion=pointer_motion,.button=pointer_button,.axis=axis,.frame=pointer_frame};
+/* A wheel event of a version 5+ seat also carries these three; libwayland aborts the client on a missing one. */
+static void axis_source(void* d, struct wl_pointer* p, uint32_t source) { (void)d; (void)p; (void)source; }
+static void axis_stop(void* d, struct wl_pointer* p, uint32_t time, uint32_t which) { (void)d; (void)p; (void)time; (void)which; }
+static void axis_discrete(void* d, struct wl_pointer* p, uint32_t which, int32_t steps) { (void)d; (void)p; (void)which; (void)steps; }
+static const struct wl_pointer_listener pointer_listener={.enter=pointer_enter,.leave=pointer_leave,.motion=pointer_motion,.button=pointer_button,.axis=axis,.frame=pointer_frame,.axis_source=axis_source,.axis_stop=axis_stop,.axis_discrete=axis_discrete};
 static void keyboard_map(void* d,struct wl_keyboard* k,uint32_t fmt,int fd,uint32_t size){(void)d;(void)k;CHECK(fmt==1&&size&&!close(fd));}
 static void keyboard_enter(void* d,struct wl_keyboard* k,uint32_t serial,struct wl_surface* s,struct wl_array* keys){(void)d;(void)k;(void)serial;(void)keys;keyboard_target=s;}
 static void keyboard_leave(void* d,struct wl_keyboard* k,uint32_t serial,struct wl_surface* s){(void)d;(void)k;(void)serial;(void)s;keyboard_target=NULL;}

@@ -3,6 +3,8 @@
 Never builds or publishes. One private image is reused across both boots; failures
 retain it and any live VM for diagnosis. --reuse-image requires reviewed SHA-256
 provenance (disk, disk_sha256, source, source_sha256, reviewed=true).
+The clicks and the source disk are those of the interface before 2026-12-23: for the applications
+as they are now run tests/test_aurora_apps.py. aurora.py publish still reads the result of this one.
 """
 from pathlib import Path
 import argparse
@@ -96,7 +98,7 @@ del sample_files,sample_index,changed_index
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('work',type=Path,nargs='?',default=nexus_paths.runs('native64-aurora-desktop'))
 parser.add_argument('--reuse-image',type=Path);parser.add_argument('--reuse-provenance',type=Path)
-parser.add_argument('--backend-test',type=Path,default=OUT/'aurora_extra_fixed_test.elf')
+parser.add_argument('--backend-test',type=Path,default=OUT/'aurora_backend_test.elf')
 parser.add_argument('--accel',choices=('tcg','whpx'),default='tcg')
 parser.add_argument('--self-test',action='store_true');args=parser.parse_args()
 acceleration={'tcg':['-cpu','max'],'whpx':['-accel','whpx,kernel-irqchip=off','-cpu','qemu64,+rdrand']}[args.accel]

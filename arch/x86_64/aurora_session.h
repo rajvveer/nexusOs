@@ -33,13 +33,14 @@ pid_t aurora_session_run(char** command, const char* tag);
 bool aurora_session_reaped(pid_t pid, int status); /* a launcher/agent process of ours exited */
 void aurora_session_idle_inhibit(int delta);      /* idle inhibitors (zwp_idle_inhibit, logind "idle"): no idle lock */
 bool aurora_session_idle_inhibited(void);
-void aurora_session_notify(const char* text);      /* a notification of the desktop user's own session (history, DND) */
+void aurora_session_notify(const char* app, const char* summary, const char* body);   /* a notification of the desktop user's own session (history, DND) */
 
 /* ---- services of desktop.c ---- */
 void aurora_host_session_switched(void);           /* park/unpark windows, clear the selection, repaint */
 void aurora_host_reaped(pid_t pid, int status);    /* a program of a foreign session ended (agent report) */
 void aurora_host_session_end_clients(unsigned uid, int signal_number);   /* the desktop user's logout: its clients */
 void aurora_shell_notice(const char* text);        /* the notice area */
+void aurora_shell_banner(const char* app, const char* summary, const char* body);   /* a program's notification */
 void aurora_host_power_request(bool reboot);       /* logind PowerOff/Reboot: the orderly shutdown, forced */
 /* ---- services of aurora_lock.c ---- */
 void aurora_lock_session_result(int code, unsigned uid);   /* the launcher's verdict (AURORA_AUTH_*) */

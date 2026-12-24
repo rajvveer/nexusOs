@@ -9,12 +9,11 @@
 #include "../../kernel/framebuffer.h"
 
 #define ENTRIES 48
-#define THUMB_W 320
-#define THUMB_H 200
+#define OVERVIEW_RADIUS 8   /* round corners of the overview's windows */
 struct entry {
     struct aurora_window* window; char title[96], app_id[64]; int icon, screen, workspace; bool minimized;
     int x, y, w, h;                     /* overview: desktop rectangle of the thumbnail */
-    uint32_t* thumb; int tw, th;        /* overview thumbnail (THUMB_W x THUMB_H at most) */
+    uint32_t* thumb; int tw, th;        /* overview thumbnail, in the pixels of its display */
 };
 static struct entry entries[ENTRIES]; static int entry_count, selected = -1;
 static enum { CLOSED, SWITCHER, OVERVIEW } mode;
@@ -28,7 +27,7 @@ static bool alive(struct aurora_window* w) {   /* still a toplevel of the deskto
 }
 static void free_entries(void) { for (int i = 0; i < entry_count; i++) free(entries[i].thumb); entry_count = 0; }
 /* Windows of the current workspace (all workspaces for the switcher when all is set), topmost first. */
-static void collect(bool thumbnails) {
+static void collect(void) {
     free_entries();
     struct aurora_window* list[ENTRIES]; int n = aurora_host_windows(list, ENTRIES), workspace = aurora_host_workspace();
     for (int i = 0; i < n && entry_count < ENTRIES; i++) {
@@ -38,14 +37,6 @@ static void collect(bool thumbnails) {
         e->window = list[i]; snprintf(e->title, sizeof(e->title), "%s", info.title ? info.title : ""); snprintf(e->app_id, sizeof(e->app_id), "%s", info.app_id ? info.app_id : "");
         e->icon = info.icon; e->screen = info.screen; e->workspace = info.workspace; e->minimized = info.minimized;
         e->x = info.x; e->y = info.y; e->w = info.w; e->h = info.h;
-        if (thumbnails && info.w > 0 && info.h > 0) {
-            int tw = THUMB_W, th = (int)((int64_t)info.h * THUMB_W / info.w);
-            if (th > THUMB_H) { th = THUMB_H; tw = (int)((int64_t)info.w * THUMB_H / info.h); }
-            if (tw < 8) tw = 8; if (th < 8) th = 8;
-            e->thumb = malloc((size_t)tw * th * 4);
-            if (e->thumb && !aurora_host_thumbnail(e->window, e->thumb, tw, th)) { free(e->thumb); e->thumb = NULL; }
-            e->tw = tw; e->th = th;
-        }
     }
 }
 
@@ -61,7 +52,7 @@ static void switcher_layout(void) {
 }
 static struct aurora_window* original;   /* focused when the overlay opened (back to it on Esc) */
 static void switcher_open(int direction) {
-    collect(false);
+    collect();
     if (!entry_count) return;
     original = aurora_host_focus(); aurora_host_focus_none();   /* the old window must not see Alt released (menu activation) */
     mode = SWITCHER; selected = entry_count > 1 ? (direction > 0 ? 1 : entry_count - 1) : 0;
@@ -101,11 +92,28 @@ static void overview_layout(void) {
         }
     }
 }
+/* The windows' pictures, at the size the layout gives them (sharp text) and with round corners. */
+static void overview_thumbnails(void) {
+    for (int i = 0; i < entry_count; i++) {
+        struct entry* e = &entries[i]; int scale = aurora_host_screen_scale(e->screen), tw = (e->w * scale + 60) / 120, th = (e->h * scale + 60) / 120, r = OVERVIEW_RADIUS * scale / 120;
+        e->thumb = malloc((size_t)tw * th * 4); e->tw = tw; e->th = th;
+        if (!e->thumb) continue;
+        if (!aurora_host_thumbnail(e->window, e->thumb, tw, th)) { free(e->thumb); e->thumb = NULL; continue; }
+        for (int k = 0; k < tw * th; k++) e->thumb[k] |= 0xFF000000u;
+        if (tw < 2 * r || th < 2 * r) continue;
+        for (int y = 0; y < r; y++) for (int x = 0; x < r; x++) {   /* coverage of the corner's pixels, from 4x4 samples */
+            int inside = 0; for (int s = 0; s < 16; s++) { int ax = 8 * (r - x) - 1 - 2 * (s & 3), ay = 8 * (r - y) - 1 - 2 * (s >> 2); inside += ax * ax + ay * ay <= 64 * r * r; }
+            uint32_t a = (uint32_t)inside * 255 / 16 << 24;
+            uint32_t* at[] = {&e->thumb[y * tw + x], &e->thumb[y * tw + tw - 1 - x], &e->thumb[(th - 1 - y) * tw + x], &e->thumb[(th - 1 - y) * tw + tw - 1 - x]};
+            for (int c = 0; c < 4; c++) *at[c] = (*at[c] & 0xFFFFFF) | a;
+        }
+    }
+}
 static void overview_open(void) {
-    collect(true); original = aurora_host_focus(); aurora_host_focus_none(); mode = OVERVIEW; selected = entry_count ? 0 : -1; overview_layout(); aurora_host_redraw();
+    collect(); original = aurora_host_focus(); aurora_host_focus_none(); mode = OVERVIEW; selected = entry_count ? 0 : -1; overview_layout(); overview_thumbnails(); aurora_host_redraw();
     printf("[64] AURORA OVERVIEW open windows=%d workspace=%d\n", entry_count, aurora_host_workspace() + 1); fflush(stdout);
 }
-static void overview_refresh(void) { if (mode == OVERVIEW) { int keep = selected; collect(true); overview_layout(); selected = keep < entry_count ? keep : entry_count - 1; aurora_host_redraw(); } }
+static void overview_refresh(void) { if (mode == OVERVIEW) { int keep = selected; collect(); overview_layout(); overview_thumbnails(); selected = keep < entry_count ? keep : entry_count - 1; aurora_host_redraw(); } }
 static int entry_at(int x, int y) {
     for (int i = 0; i < entry_count; i++) if (x >= entries[i].x && y >= entries[i].y && x < entries[i].x + entries[i].w && y < entries[i].y + entries[i].h + 24) return i;
     return -1;
@@ -189,8 +197,8 @@ bool aurora_wm_overlay_bounds(int* x, int* y, int* w, int* h) {
 }
 /* A thumbnail into the logical rectangle x,y,w,h (macui scales it to the display's resolution). */
 static void blit(const struct entry* e, int x, int y, int w, int h) {
-    if (!e->thumb) { ui_rrect(x, y, w, h, 6, 0x2A2A30, 255); ui_icon(e->icon, x + w / 2 - 24, y + h / 2 - 24, 48); return; }
-    ui_image(x, y, w, h, e->thumb, e->tw, e->th, e->tw, false);
+    if (!e->thumb) { ui_rrect(x, y, w, h, OVERVIEW_RADIUS, 0x2A2A30, 255); ui_icon(e->icon, x + w / 2 - 24, y + h / 2 - 24, 48); return; }
+    ui_image(x, y, w, h, e->thumb, e->tw, e->th, e->tw, true);
 }
 void aurora_wm_draw(int dx, int dy, int dw, int dh, int k) {
     if (mode == SWITCHER) {
@@ -224,9 +232,9 @@ void aurora_wm_draw(int dx, int dy, int dw, int dh, int k) {
         int ex = e->x, ey = e->y; if (i == dragged) { ex = drag_x - e->w / 2; ey = drag_y - e->h / 2; }
         if (ex + e->w < dx || ex > dx + dw || ey + e->h + 24 < dy || ey > dy + dh) continue;
         int x = (ex - dx) * k, y = (ey - dy) * k, w = e->w * k, h = e->h * k;
-        ui_shadow(x, y, w, h, 6 * k, 14 * k, 110, 3 * k);
+        ui_shadow(x, y, w, h, OVERVIEW_RADIUS * k, 14 * k, 110, 3 * k);
         blit(e, x, y, w, h);
-        if (i == selected || i == hover) ui_rrect_stroke(x - 3 * k, y - 3 * k, w + 6 * k, h + 6 * k, 8 * k, i == selected ? 0x5A9CFF : 0xFFFFFF, 220);
+        if (i == selected || i == hover) ui_rrect_stroke(x - 3 * k, y - 3 * k, w + 6 * k, h + 6 * k, (OVERVIEW_RADIUS + 3) * k, i == selected ? 0x5A9CFF : 0xFFFFFF, 220);
         char title[48]; snprintf(title, sizeof(title), "%.40s%s", e->title, strlen(e->title) > 40 ? "..." : "");
         ui_text_center(x + w / 2, y + h + 6 * k, title, UF_SMALL, 0xF2F2F5);
     }

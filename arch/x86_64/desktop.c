@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -30,6 +31,7 @@
 #include "aurora_steam.h"
 #include "aurora_games.h"   /* games round (play): the games disk as the Wine prefix, frames per client */
 #include "aurora_power.h"
+#include "aurora_banner.h"
 #include "aurora_services.h"
 #include "aurora_outputs.h"
 #include "aurora_control.h"
@@ -87,6 +89,8 @@ struct surface {
     struct popup_rules positioner;
     struct popup_box popup_box, next_geometry;
     bool popup_dismissed, popup_grabbed, geometry_changed, geometry_clamp;
+    struct popup_box geometry_set; bool geometry_new;   /* what the client set (w 0: nothing); geometry_x.. is that cut to the window's pictures, again at every commit: Chrome sets a new size a commit before its new picture */
+    bool inside; int32_t inside_w, inside_h; uint32_t placed_at;   /* toplevel: wholly in the work area at its last commit, and its size then; when it got its place */
     struct cached_state cache;
     enum role_kind kind;
     bool synchronized;
@@ -103,7 +107,7 @@ struct surface {
     bool parked;                                    /* another user's session's window (aurora_session.h): off the window list */
     uint32_t* dock_thumb;                           /* DOCK_THUMB^2 picture while minimized (the dock shows it) */
     int requested_w, requested_h, min_w, min_h, max_w, max_h;
-    int saved_x, saved_y, saved_w, saved_h;
+    int saved_x, saved_y, saved_w, saved_h, saved_dx, saved_dy;   /* before it was maximized or tiled; saved_dx, dy: where the window started in its buffer (the shadow) */
     char title[128], app_id[96];
     uint32_t configure; unsigned references;
     struct rects damage_surface, damage_buffer, content_damage; /* pending (two spaces) and applied-unpainted */
@@ -162,7 +166,7 @@ static bool pointer_absolute;           /* the last pointer motion came from an 
 static struct popup_box screen_damage[SCREEN_RECTS]; static int screen_damage_count;
 /* Shell layers: the first seven (power: aurora_power.c) live on the primary display; SNAP (the drop preview of a dragged window) and WM (switcher,
  * overview: aurora_wm.c) are desktop layers drawn on whichever displays they cover. */
-enum { SHELL_DOCK, SHELL_MENUBAR, SHELL_MENU, SHELL_LAUNCHPAD, SHELL_SPOTLIGHT, SHELL_NOTICE, SHELL_POWER, SHELL_SNAP, SHELL_WM, SHELL_LOCK, SHELL_ZOOM, SHELL_COUNT };
+enum { SHELL_DOCK, SHELL_MENUBAR, SHELL_MENU, SHELL_LAUNCHPAD, SHELL_SPOTLIGHT, SHELL_NOTICE, SHELL_BANNER, SHELL_POWER, SHELL_SNAP, SHELL_WM, SHELL_LOCK, SHELL_ZOOM, SHELL_COUNT };
 #define SHELL_DESKTOP_LAYERS ((1U<<SHELL_SNAP)|(1U<<SHELL_WM)|(1U<<SHELL_LOCK)|(1U<<SHELL_ZOOM))
 static int wm_workspace, wm_snap_kind, wm_snap_screen;   /* current workspace; drop preview: 0 none, 1 left, 2 right, 3 maximize */
 #define DOCK_THUMB 96
@@ -200,7 +204,7 @@ static uint8_t pressed[(KEY_MAX + 8) / 8];
 static bool aurora_mode, shutting_down, desktop_focus;
 static struct surface* moving;
 static uint32_t resize_edges;
-static int move_x, move_y, move_w, move_h, move_px, move_py;
+static int move_x, move_y, move_w, move_h, move_px, move_py, move_dx, move_dy;   /* move_dx, dy: the window's corner in its buffer */
 static uint8_t shell_keys[(KEY_MAX + 8) / 8];
 static unsigned window_sequence;
 static char shell_notice[160];
@@ -355,6 +359,7 @@ static void surface_release(struct surface* surface) {
 static void focus_surface(struct surface* surface);
 static bool surface_origin(struct surface* surface,int64_t* x,int64_t* y);
 static int window_bounds(struct surface* surface,struct popup_box* box);
+static int corner_x(struct surface* surface); static int corner_y(struct surface* surface);
 static void popup_configure(struct surface* surface);
 static void popup_scene(void);
 static void selection_focus(void);
@@ -509,6 +514,26 @@ static void surface_input(struct wl_client* c, struct wl_resource* resource, str
  * fullscreen configure and committed (boxed), so an ordinary application going fullscreen is not shown in a black
  * frame for the moment its old, smaller picture is still up. */
 static bool boxed(const struct surface* s) { return aurora_mode && s->kind == ROLE_TOPLEVEL && s->fullscreen && s->boxed && !s->x11; }
+/* A window that lies wholly in the work area stays there when it grows by itself (Chrome's first picture is half as wide
+ * as its window), and so does any window in its first seconds. One the user moved over an edge, or is resizing, is left alone. */
+static void keep_inside(struct surface* s) {
+    struct popup_box box;
+    if (!aurora_mode || s->kind != ROLE_TOPLEVEL || !s->pixels || !s->placed || s->x11 || s->maximized || s->fullscreen || s->tile || moving == s || window_bounds(s, &box) <= 0) return;
+    struct popup_box a = work_area(surface_screen(s), false);
+    if ((s->inside || milliseconds() - s->placed_at < 5000) && (box.w != s->inside_w || box.h != s->inside_h)) {
+        int64_t x = (int64_t)s->x + box.x, y = (int64_t)s->y + box.y;
+        if (x + box.w > a.x + a.w) x = a.x + a.w - box.w;
+        if (y + box.h > a.y + a.h) y = a.y + a.h - box.h;
+        if (x < a.x) x = a.x;
+        if (y < a.y) y = a.y;
+        if (x - box.x != s->x || y - box.y != s->y) {
+            s->x = (int32_t)(x - box.x); s->y = (int32_t)(y - box.y);
+            printf("[64] AURORA KEPT INSIDE app=%s x=%d y=%d w=%d h=%d\n", s->app_id, s->x + box.x, s->y + box.y, box.w, box.h); fflush(stdout);
+        }
+    }
+    s->inside_w = box.w; s->inside_h = box.h;
+    s->inside = s->x + box.x >= a.x && s->y + box.y >= a.y && (int64_t)s->x + box.x + box.w <= a.x + a.w && (int64_t)s->y + box.y + box.h <= a.y + a.h;
+}
 static void place_filling(struct surface* s, struct popup_box a) {   /* maximized or fullscreen in area a */
     struct popup_box b; s->x = a.x; s->y = a.y;
     if (!boxed(s) || !s->pixels || window_bounds(s, &b) <= 0) return;
@@ -728,7 +753,8 @@ static void apply_cached(struct surface* surface) {
     }
     cache->opaque_changed = false;
     if(cache->geometry_changed){surface->geometry_x=cache->geometry.x;surface->geometry_y=cache->geometry.y;
-        surface->geometry_w=cache->geometry.w;surface->geometry_h=cache->geometry.h;surface->geometry_clamp=true;}
+        surface->geometry_w=cache->geometry.w;surface->geometry_h=cache->geometry.h;surface->geometry_clamp=true;
+        surface->geometry_set=(struct popup_box){surface->geometry_x,surface->geometry_y,surface->geometry_w,surface->geometry_h};surface->geometry_new=true;}
     if (cache->input_changed) {
         region_clear(&surface->input); surface->input = cache->input; cache->input.rectangles = NULL;
         surface->input_set = cache->input_set;
@@ -770,10 +796,16 @@ static void apply_tree(struct surface* root) {
         while (child->parent && child->parent != root) child = child->parent;
         if (child->parent == root && child->synchronized) apply_cached(surface);
     }
+    struct surface* window=root_surface(root);struct popup_box before={0};
+    if(window&&window->geometry_set.w&&!window->geometry_clamp){
+        before=(struct popup_box){window->geometry_x,window->geometry_y,window->geometry_w,window->geometry_h};
+        window->geometry_x=window->geometry_set.x;window->geometry_y=window->geometry_set.y;window->geometry_w=window->geometry_set.w;window->geometry_h=window->geometry_set.h;window->geometry_clamp=true;}
     wl_list_for_each(surface,&surfaces,link)if(surface->geometry_clamp){
         struct popup_box bounds;
         int ready=window_bounds(surface,&bounds);
         if(!ready)continue; /* Initial geometry may be committed before the first buffer exists. */
+        if(ready<0&&surface==window&&before.w&&!surface->geometry_new){surface->geometry_clamp=false;surface->geometry_x=before.x;surface->geometry_y=before.y;surface->geometry_w=before.w;surface->geometry_h=before.h;continue;}
+        surface->geometry_new=false;
         if(ready<0){surface->geometry_clamp=false;if(surface->xdg)wl_resource_post_error(surface->xdg,XDG_SURFACE_ERROR_INVALID_SIZE,"geometry outside surface bounds");continue;}
         surface->geometry_clamp=false;
         surface->geometry_x=bounds.x;surface->geometry_y=bounds.y;surface->geometry_w=bounds.w;surface->geometry_h=bounds.h;
@@ -784,23 +816,26 @@ static void apply_tree(struct surface* root) {
         else{if(!top->configure_pending)top->boxed=true;if(top->boxed)place_filling(top,work_area(surface_screen(top),true));}
     }
     if(aurora_mode&&root->kind==ROLE_TOPLEVEL&&root->pixels&&!root->placed){
-        root->placed=true;
+        root->placed=true;root->placed_at=milliseconds();
         if(!root->maximized&&!root->fullscreen){
             struct popup_box box;if(window_bounds(root,&box)>0){   /* cascade on the display under the pointer (or the parent's) */
                 struct aurora_output* screen=root->transient_for&&root->transient_for->screen_set?surface_screen(root->transient_for):surface_screen(NULL);
                 struct popup_box a=work_area(screen,false);
-                root->x=a.x+60+(int)(window_sequence++%6)*28;root->y=a.y+28+(int)(window_sequence%5)*24;
-                if((int64_t)root->x+box.w>a.x+a.w)root->x=a.x+a.w-box.w;
-                if((int64_t)root->y+box.h>a.y+a.h)root->y=a.y+a.h-box.h;
-                if(root->x<a.x)root->x=a.x;if(root->y<a.y)root->y=a.y;
+                bool question=!strcmp(root->app_id,"nexus.authenticate")||!strcmp(root->app_id,"nexus.prompt");
+                if(question){root->x=a.x+(a.w-box.w)/2-box.x;root->y=a.y+(a.h-box.h)/3-box.y;}   /* a question stands in the middle */
+                else{root->x=a.x+60+(int)(window_sequence++%6)*28-box.x;root->y=a.y+28+(int)(window_sequence%5)*24-box.y;}
+                if((int64_t)root->x+box.x+box.w>a.x+a.w)root->x=a.x+a.w-box.w-box.x;
+                if((int64_t)root->y+box.y+box.h>a.y+a.h)root->y=a.y+a.h-box.h-box.y;
+                if(root->x+box.x<a.x)root->x=a.x-box.x;if(root->y+box.y<a.y)root->y=a.y-box.y;
                 root->screen=screen->index;root->screen_set=true;
-                if(box.w>a.w||box.h>a.h){root->requested_w=a.w;root->requested_h=a.h;configure(root);}
+                if(box.w>a.w||box.h>a.h){root->requested_w=box.w<a.w?box.w:a.w;root->requested_h=box.h<a.h?box.h:a.h;configure(root);}   /* too large for the display: only the side that does not fit gets smaller */
             }
         }
-        printf("[64] AURORA WINDOW app=%s title=%s x=%d y=%d\n",root->app_id,root->title,root->x,root->y);fflush(stdout);
+        printf("[64] AURORA WINDOW app=%s title=%s x=%d y=%d\n",root->app_id,root->title,corner_x(root),corner_y(root));fflush(stdout);
     }
     if(aurora_mode&&root->kind==ROLE_TOPLEVEL&&root->pixels&&root->placed&&!root->x11&&!root->maximized&&!root->fullscreen&&!root->tile&&moving!=root&&
        android_window(root))android_window_fit(root);
+    else keep_inside(root);
     refresh_scene();
 }
 static void surface_commit(struct wl_client* client, struct wl_resource* resource) {
@@ -817,9 +852,9 @@ static void surface_commit(struct wl_client* client, struct wl_resource* resourc
     if (cache_surface(surface) && !effective_sync(surface)) apply_tree(surface);
     if (boost_client && surface->resource && wl_resource_get_client(surface->resource) == boost_client && nanoseconds() < boost_until) paint_asap = true;
     if (surface->kind == ROLE_CURSOR) { cursor_dirty = true; cursor_image_serial++; }
-    if(unmap){surface->configured=surface->acked=false;surface->configure_pending=surface->configure_deferred=false;surface->geometry_w=surface->geometry_h=0;surface->geometry_clamp=false;surface->popup_grabbed=false;
+    if(unmap){surface->configured=surface->acked=false;surface->configure_pending=surface->configure_deferred=false;surface->geometry_w=surface->geometry_h=surface->geometry_set.w=0;surface->geometry_clamp=false;surface->popup_grabbed=false;
         if(surface->kind==ROLE_TOPLEVEL){surface->placed=surface->minimized=surface->maximized=surface->fullscreen=false;
-            surface->x=surface->y=surface->saved_x=surface->saved_y=surface->saved_w=surface->saved_h=0;
+            surface->x=surface->y=surface->saved_x=surface->saved_y=surface->saved_w=surface->saved_h=surface->saved_dx=surface->saved_dy=0;
             surface->requested_w=surface->requested_h=surface->min_w=surface->min_h=surface->max_w=surface->max_h=0;surface->title[0]=surface->app_id[0]=0;}
         refresh_scene();}
 }
@@ -929,6 +964,9 @@ static int window_bounds(struct surface* root,struct popup_box* box) {
     if(left<INT32_MIN||left>INT32_MAX||top<INT32_MIN||top>INT32_MAX||right<=left||bottom<=top||right-left>INT32_MAX||bottom-top>INT32_MAX)return -1;
     *box=(struct popup_box){left,top,right-left,bottom-top};return true;
 }
+/* The visible corner of a window on the desktop: s->x,y is its buffer's, which includes a shadow the client drew. */
+static int corner_x(struct surface* s){struct popup_box b;return window_bounds(s,&b)>0?s->x+b.x:s->x;}
+static int corner_y(struct surface* s){struct popup_box b;return window_bounds(s,&b)>0?s->y+b.y:s->y;}
 static struct surface* topmost_popup(struct surface* surface) {
     struct surface *s,*family=popup_family(surface);
     wl_list_for_each_reverse(s,&popups,popup_link)if(s->role&&popup_family(s)==family)return s;
@@ -1042,9 +1080,9 @@ static void role_reset(struct surface* s){
      * that popup's popup (or subsurface), a parent cycle the family walks never leave. It keeps its kind then, and
      * any new role is refused as before. */
     struct surface* p;wl_list_for_each(p,&popups,popup_link)if(p->popup_parent==s)return;
-    s->configured=s->acked=false;s->configure_pending=s->configure_deferred=false;s->geometry_w=s->geometry_h=0;s->geometry_clamp=false;
+    s->configured=s->acked=false;s->configure_pending=s->configure_deferred=false;s->geometry_w=s->geometry_h=s->geometry_set.w=0;s->geometry_clamp=false;
     s->placed=s->minimized=s->maximized=s->fullscreen=s->boxed=s->desktop_hidden=s->parked=false;s->tile=0;
-    s->x=s->y=s->saved_x=s->saved_y=s->saved_w=s->saved_h=0;
+    s->x=s->y=s->saved_x=s->saved_y=s->saved_w=s->saved_h=s->saved_dx=s->saved_dy=0;
     s->requested_w=s->requested_h=s->min_w=s->min_h=s->max_w=s->max_h=0;s->title[0]=s->app_id[0]=0;
     s->kind=ROLE_NONE;
 }
@@ -1058,7 +1096,7 @@ static void top_parent(struct wl_client* c,struct wl_resource* r,struct wl_resou
     s->transient_for=p;
 }
 static void top_title(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);char old[sizeof(s->title)];memcpy(old,s->title,sizeof(old));snprintf(s->title,sizeof(s->title),"%s",text);android_title(s);
-    if(aurora_mode&&s->placed&&strcmp(old,s->title)){printf("[64] AURORA TITLE app=%s title=%s x=%d y=%d\n",s->app_id,s->title,s->x,s->y);fflush(stdout);} /* title changes of mapped windows (tests) */
+    if(aurora_mode&&s->placed&&strcmp(old,s->title)){printf("[64] AURORA TITLE app=%s title=%s x=%d y=%d\n",s->app_id,s->title,corner_x(s),corner_y(s));fflush(stdout);} /* title changes of mapped windows (tests) */
     shell_dirty|=1U<<SHELL_MENUBAR;dirty=true; }
 static void top_app_id(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);snprintf(s->app_id,sizeof(s->app_id),"%s",text);android_title(s);shell_dirty|=(1U<<SHELL_MENUBAR)|(1U<<SHELL_DOCK);dirty=true; }
 static bool begin_move(struct wl_client* c,struct wl_resource* r,struct wl_resource* seat,uint32_t serial) {
@@ -1067,10 +1105,10 @@ static bool begin_move(struct wl_client* c,struct wl_resource* r,struct wl_resou
         popup_family(button_origin)!=s||popup_grab||s->fullscreen||window_bounds(s,&box)<=0)return false;
     if(s->maximized||s->tile){   /* dragging a maximized or tiled window takes it back to its own size, under the pointer */
         int old_w=box.w,grab=pointer_x-(s->x+box.x);s->maximized=false;s->tile=0;restore_geometry(s);
-        s->x=pointer_x-(int)((int64_t)grab*s->requested_w/(old_w?old_w:1))-box.x;s->y=pointer_y-14-box.y;
-        box.w=s->requested_w;box.h=s->requested_h;if(s->configured)configure(s);
+        s->x=pointer_x-(int)((int64_t)grab*s->requested_w/(old_w?old_w:1))-s->saved_dx;s->y=pointer_y-14-s->saved_dy;
+        box=(struct popup_box){s->saved_dx,s->saved_dy,s->requested_w,s->requested_h};if(s->configured)configure(s);
     }
-    moving=s;resize_edges=0;move_x=s->x;move_y=s->y;move_w=box.w;move_h=box.h;move_px=pointer_x;move_py=pointer_y;
+    moving=s;resize_edges=0;move_x=s->x;move_y=s->y;move_w=box.w;move_h=box.h;move_dx=box.x;move_dy=box.y;move_px=pointer_x;move_py=pointer_y;
     pointer_grab=NULL;button_origin=NULL;button_serial=0;swallowed_buttons|=pointer_buttons&~1U;pointer_update();
     return true;
 }
@@ -1087,19 +1125,20 @@ static void top_resize(struct wl_client* c,struct wl_resource* r,struct wl_resou
 static void top_max_size(struct wl_client* c,struct wl_resource* r,int32_t w,int32_t h) { (void)c;struct surface* s=wl_resource_get_user_data(r);if(w<0||h<0){wl_resource_post_error(r,XDG_TOPLEVEL_ERROR_INVALID_SIZE,"negative size constraint");return;}s->max_w=w;s->max_h=h; }
 static void top_min_size(struct wl_client* c,struct wl_resource* r,int32_t w,int32_t h) { (void)c;struct surface* s=wl_resource_get_user_data(r);if(w<0||h<0){wl_resource_post_error(r,XDG_TOPLEVEL_ERROR_INVALID_SIZE,"negative size constraint");return;}s->min_w=w;s->min_h=h; }
 static void save_window(struct surface* s){
-    if(s->maximized||s->fullscreen)return;struct popup_box box;
-    s->saved_x=s->x;s->saved_y=s->y;s->saved_w=s->requested_w;s->saved_h=s->requested_h;
-    if(!s->x11&&window_bounds(s,&box)>0){s->saved_w=box.w;s->saved_h=box.h;}   /* X windows: the frame size is Aurora's (Xwayland's buffer may lag) */
+    if(s->maximized||s->fullscreen||s->tile)return;struct popup_box box;
+    s->saved_x=s->x;s->saved_y=s->y;s->saved_w=s->requested_w;s->saved_h=s->requested_h;s->saved_dx=s->saved_dy=0;
+    if(!s->x11&&window_bounds(s,&box)>0){s->saved_w=box.w;s->saved_h=box.h;s->saved_dx=box.x;s->saved_dy=box.y;}   /* X windows: the frame size is Aurora's (Xwayland's buffer may lag) */
 }
 static void restore_geometry(struct surface* s){
     struct aurora_output* screen=surface_screen(s);struct popup_box a=work_area(screen,false);
     s->requested_w=s->saved_w>0?s->saved_w:a.w*3/4;s->requested_h=s->saved_h>0?s->saved_h:a.h*3/4;
     if(s->requested_w>a.w)s->requested_w=a.w;if(s->requested_h>a.h)s->requested_h=a.h;
-    s->x=s->saved_x;s->y=s->saved_y;
-    if(!aurora_output_at(s->x+s->requested_w/2,s->y+14)||aurora_output_at(s->x+s->requested_w/2,s->y+14)!=screen){   /* saved on another display: centre here */
-        s->x=a.x+(a.w-s->requested_w)/2;s->y=a.y+(a.h-s->requested_h)/2;}
-    if(s->x<a.x+120-s->requested_w)s->x=a.x+120-s->requested_w;if(s->x>a.x+a.w-120)s->x=a.x+a.w-120;
-    if(s->y<a.y)s->y=a.y;if(s->y>a.y+a.h-28)s->y=a.y+a.h-28;
+    int x=s->saved_x+s->saved_dx,y=s->saved_y+s->saved_dy;   /* the visible corner */
+    if(!aurora_output_at(x+s->requested_w/2,y+14)||aurora_output_at(x+s->requested_w/2,y+14)!=screen){   /* saved on another display: centre here */
+        x=a.x+(a.w-s->requested_w)/2;y=a.y+(a.h-s->requested_h)/2;}
+    if(x<a.x+120-s->requested_w)x=a.x+120-s->requested_w;if(x>a.x+a.w-120)x=a.x+a.w-120;
+    if(y<a.y)y=a.y;if(y>a.y+a.h-28)y=a.y+a.h-28;
+    s->x=x-s->saved_dx;s->y=y-s->saved_dy;
 }
 static void top_maximize(struct wl_client* c,struct wl_resource* r) { (void)c;struct surface* s=wl_resource_get_user_data(r);cancel_move(s);if(aurora_mode){save_window(s);s->maximized=true;}else s->fullscreen=false;if(s->configured)configure(s); }
 static void top_restore(struct wl_client* c,struct wl_resource* r) { (void)c;struct surface* s=wl_resource_get_user_data(r);cancel_move(s);if(aurora_mode&&(s->maximized||s->fullscreen))restore_geometry(s);s->maximized=s->fullscreen=false;if(s->configured)configure(s); }
@@ -1491,10 +1530,10 @@ static void pointer_button(unsigned code, bool down) {
         if(!inside){struct surface* first=popup_grab;while(first->popup_parent&&first->popup_parent->kind==ROLE_POPUP&&first->popup_parent->popup_grabbed)first=first->popup_parent;
             popup_dismiss(first);swallowed_buttons|=mask;pointer_buttons|=mask;pointer_grab=NULL;return;}
     }
-    if(aurora_mode&&moving&&!down&&code==BTN_LEFT){struct surface* moved=moving;bool resized=resize_edges!=0;moving=NULL;resize_edges=0;pointer_buttons&=~mask;pointer_grab=NULL;screen_update(moved);
+    if(aurora_mode&&moving&&!down&&code==BTN_LEFT){struct surface* moved=moving;bool resized=resize_edges!=0;moving=NULL;resize_edges=0;pointer_buttons&=~mask;pointer_grab=NULL;screen_update(moved);moved->inside=false;moved->placed_at=milliseconds()-5000;
         if(!resized)wm_drop(moved);   /* dropped on a snap edge: tiled or maximized there */
         configure(moved);popups_reconstrain(moved);pointer_update();
-        printf("[64] AURORA MOVED app=%s x=%d y=%d screen=%s\n",moved->app_id,moved->x,moved->y,surface_screen(moved)->name);fflush(stdout);return;}
+        printf("[64] AURORA MOVED app=%s x=%d y=%d screen=%s\n",moved->app_id,corner_x(moved),corner_y(moved),surface_screen(moved)->name);fflush(stdout);return;}
     if(aurora_mode&&down&&!pointer_buttons&&shell_hit(pointer_x,pointer_y)){
         pointer_buttons|=mask;swallowed_buttons|=mask;pointer_grab=NULL;
         if(code==BTN_LEFT)shell_click(pointer_x,pointer_y);return;
@@ -1673,17 +1712,17 @@ static void copy_run(uint32_t* dst, const uint32_t* src, int64_t n, int scale) {
  * draw_item's fast path: the damage code draws nothing below an opaque area, so blending there mixed each frame
  * with the previous one (a game's half-transparent quad crept from 128 to 171 - games round). */
 static void draw_scaled(const struct item* it, struct popup_box c) {
-    const struct surface* s = it->s; const struct view* v = &it->v; const struct opaque_map* m = &s->omap; int f = it->k > 0 ? it->k : 1, band = 0;
+    const struct surface* s = it->s; const struct view* v = &it->v; const struct opaque_map* m = &s->omap; int q = it->k > 0 ? it->k * 120 : it->k120, band = 0;   /* q: the output's scale in 120ths */
     for (int64_t y = c.y; y < (int64_t)c.y + c.h; y++) {
         int64_t by = (v->y0 + (y - it->y) * v->dy) / 65536; by = by < 0 ? 0 : by >= s->height ? s->height - 1 : by;
         const uint32_t* row = s->pixels + (size_t)by * (size_t)s->width; uint32_t* dst = canvas + (size_t)y * stride;
-        int64_t sy = (y - it->y) / f;   /* surface-local row (opaque map) */
+        int64_t sy = (y - it->y) * 120 / q;   /* surface-local row (opaque map) */
         while (band < m->bands && m->band[band].y1 <= sy) band++;
         const struct ospan* span = band < m->bands && m->band[band].y0 <= sy ? m->span + m->band[band].first : NULL; int spans = span ? m->band[band].count : 0;
         for (int64_t x = c.x; x < (int64_t)c.x + c.w; x++) {
             int64_t bx = (v->x0 + (x - it->x) * v->dx) / 65536; bx = bx < 0 ? 0 : bx >= s->width ? s->width - 1 : bx;
             uint32_t p = row[bx], a = p >> 24; bool solid = a == 255;
-            if (!solid && spans) { int64_t sx = (x - it->x) / f; for (int k = 0; k < spans; k++) if (sx >= span[k].x0 && sx < span[k].x1) { solid = true; break; } }
+            if (!solid && spans) { int64_t sx = (x - it->x) * 120 / q; for (int k = 0; k < spans; k++) if (sx >= span[k].x0 && sx < span[k].x1) { solid = true; break; } }
             if (solid) dst[x] = p & 0xFFFFFF; else if (a) dst[x] = blend_pixel(p, dst[x]);
         }
     }
@@ -2053,6 +2092,7 @@ struct data_device { struct wl_list link; struct wl_resource* resource; };
 static struct source* selection;
 static void source_release(struct source* source) {
     if(--source->references)return;
+    if(aurora_mode)aurora_clipboard_source_gone(source,false);
     while(source->types){struct mime_type* next=source->types->next;free(source->types);source->types=next;}
     free(source->owned);free(source);
 }
@@ -2091,7 +2131,9 @@ static void dnd_source_gone(struct source* source);
 static void source_destroy(struct wl_resource* resource) {
     struct source* source=wl_resource_get_user_data(resource);source->resource=NULL;
     dnd_source_gone(source);   /* its drag ends with it */
-    if(selection==source){selection=NULL;source_release(source);selection_focus();}
+    bool current=selection==source;if(current){selection=NULL;source_release(source);}
+    if(aurora_mode)aurora_clipboard_source_gone(source,current);   /* its text stays on the clipboard */
+    if(current&&!selection)selection_focus();
     source_release(source);
 }
 static void source_offer(struct wl_client* client,struct wl_resource* resource,const char* mime) {
@@ -2133,7 +2175,7 @@ static void clipboard_record(struct source* source){
     if(source_has(source,"x-kde-passwordManagerHint")||aurora_ime_secret_focus()||aurora_lock_active()){puts("[64] AURORA CLIPBOARD private (password field): not kept");fflush(stdout);return;}
     int p[2];if(pipe2(p,O_CLOEXEC))return;
     if(source->x11)aurora_xwm_selection_send(mime,p[1]);else{wl_data_source_send_send(source->resource,mime,p[1]);close(p[1]);}
-    aurora_clipboard_capture(p[0],aurora_session_active_uid());
+    aurora_clipboard_capture(p[0],aurora_session_active_uid(),source);
 }
 bool aurora_host_set_text_selection(const char* data,size_t size){
     struct source* source=calloc(1,sizeof(*source));if(!source)return false;
@@ -2143,6 +2185,8 @@ bool aurora_host_set_text_selection(const char* data,size_t size){
     if(selection){if(selection->resource)wl_data_source_send_cancelled(selection->resource);source_release(selection);}
     selection=source;selection_focus();return true;
 }
+bool aurora_host_selection_empty(void){return !selection&&!aurora_xwm_selection_pending();}
+void aurora_host_drop_text_selection(void){if(selection&&selection->owned){source_release(selection);selection=NULL;selection_focus();}}
 /* ---- drag and drop (wl_data_device v1-v3) ----
  * A drag starts from the surface a still-held button was pressed on (its serial); the pointer then belongs to the drag:
  * the surface under it gets wl_data_device enter/motion/leave with a fresh offer of the source's MIME types (only the
@@ -2304,19 +2348,26 @@ static const ui_app_t aurora_apps[]={
     {"Chrome",32,ICON_CHROME,"Google Chrome"},{"Terminal",1,ICON_TERMINAL,"Terminal"},
     {"Notes",10,ICON_NOTES,"Notes"},{"Calendar",12,ICON_CALENDAR,"Calendar"},
     {"Calculator",3,ICON_CALC,"Calculator"},{"Paint",15,ICON_PAINT,"Paint"},
-    {"Minesweeper",16,ICON_GENERIC,"Minesweeper"},{"Desktop Help",14,ICON_HELP,"Desktop Help"},
+    {"Minesweeper",16,ICON_MINES,"Minesweeper"},{"Desktop Help",14,ICON_HELP,"Desktop Help"},
     {"About This NexusOS",UI_ACT_ABOUT,ICON_INFO,"About This NexusOS"},
     {"Visual Studio Code",40,ICON_VSCODE,NULL},{"Firefox",41,ICON_FIREFOX,NULL},
     {"LibreOffice Writer",42,ICON_WRITER,NULL},{"LibreOffice Calc",43,ICON_SHEET,NULL},
-    {"X11 Desktop",44,ICON_MONITOR,NULL},  /* rootful Xwayland (wine_install.py --only xwayland) */
-    {"Wine Configuration",45,ICON_SETTINGS,NULL},{"Windows Programs",46,ICON_FOLDER,NULL},   /* wine_install.py --only wine */
-    {"Network",AURORA_ACTION_NETWORK,ICON_SETTINGS,"Network"},   /* aurora_network.c */
-    {"Software",48,ICON_TASKS,NULL},   /* apt front end (sysinstall.py services: /nexus/apps/software.args) */
+    {"X11 Desktop",44,ICON_X11,NULL},  /* rootful Xwayland (wine_install.py --only xwayland) */
+    {"Wine Configuration",45,ICON_WINE,NULL},{"Windows Programs",46,ICON_WINDOWS,NULL},   /* wine_install.py --only wine */
+    {"Network",AURORA_ACTION_NETWORK,ICON_NETWORK,"Network"},   /* aurora_network.c */
+    {"Software",48,ICON_SOFTWARE,NULL},   /* apt front end (sysinstall.py services: /nexus/apps/software.args) */
     {"Activity Monitor",49,ICON_MONITOR,"Activity Monitor"},
     {"Photos",60,ICON_PHOTOS,"Photos"},
     {"Nexus Home",61,ICON_NEXUS_HOME,"Nexus Home"},
     {"System Settings",UI_ACT_SETTINGS,ICON_SETTINGS,"System Settings"}
 };
+/* aurora-app's windows that are no program of their own in the Launchpad */
+static int small_window_icon(const char* app_id){
+    static const struct{const char* id;int icon;}list[]={{"nexus.package",ICON_PACKAGE},{"nexus.authenticate",ICON_LOCK},{"nexus.prompt",ICON_LOCK},
+        {"nexus.filechooser",ICON_FOLDER},{"nexus.notifications",ICON_BELL},{"nexus.clipboard",ICON_CLIP}};
+    for(unsigned i=0;i<sizeof(list)/sizeof(*list);i++)if(!strcmp(app_id,list[i].id))return list[i].icon;
+    return ICON_GENERIC;
+}
 static struct {int action;const char* name;const char* app_id;pid_t pid;} app_commands[]={
     {2,"files","nexus.files",0},{32,"chrome","google-chrome",0},{1,"terminal","nexus.terminal",0},
     {10,"notes","nexus.notes",0},{12,"calendar","nexus.calendar",0},{3,"calculator","nexus.calculator",0},
@@ -2337,6 +2388,15 @@ static const struct {int action;const char* path;} app_configs[]={{32,"/nexus/ch
     {40,"/nexus/apps/vscode.args"},{41,"/nexus/apps/firefox.args"},{42,"/nexus/apps/writer.args"},{43,"/nexus/apps/calc.args"},
     {44,"/nexus/apps/x11.args"},{45,"/nexus/apps/winecfg.args"},{46,"/nexus/apps/wine-programs.args"},
     {48,"/nexus/apps/software.args"}};
+/* What the Launchpad and Spotlight list: the Dock's eight programs, and of the others those that are installed. */
+static void apps_refresh(void){
+    static ui_app_t shown[sizeof(aurora_apps)/sizeof(*aurora_apps)];int n=0;
+    for(unsigned i=0;i<sizeof(aurora_apps)/sizeof(*aurora_apps);i++){
+        bool installed=true;if(i>=8)for(unsigned k=0;k<sizeof(app_configs)/sizeof(*app_configs);k++)if(app_configs[k].action==aurora_apps[i].action)installed=!access(app_configs[k].path,R_OK);
+        if(installed)shown[n++]=aurora_apps[i];
+    }
+    wineapps_refresh(shown,n,8);
+}
 /* Chrome: the GPU launch file when a virgl render node exists, else the software one. */
 static const char* chrome_arguments(const char* fallback){
     if(!access("/dev/dri/renderD128",R_OK|W_OK)&&!access("/nexus/chrome-desktop-gpu.args",R_OK))return "/nexus/chrome-desktop-gpu.args";
@@ -2408,6 +2468,14 @@ static void game_lock_changed(void){
 }
 /* aurora_power.c services */
 void aurora_shell_notice(const char* text){shell_message(text);}
+/* A program's notification: a card with the program's icon when its name is one the Launchpad knows. */
+void aurora_shell_banner(const char* app,const char* summary,const char* body){
+    int icon=-1;for(unsigned i=0;icon<0&&app[0]&&i<sizeof(aurora_apps)/sizeof(*aurora_apps);i++)
+        if(!strcasecmp(app,aurora_apps[i].name)||(aurora_apps[i].title&&!strcasecmp(app,aurora_apps[i].title)))icon=aurora_apps[i].icon;
+    aurora_banner_post(app,summary,body,icon,milliseconds());shell_dirty|=1U<<SHELL_BANNER;dirty=true;
+    char text[512];snprintf(text,sizeof(text),"%s%s%s%s%s",app,app[0]?": ":"",summary,summary[0]&&body[0]?" - ":"",body);aurora_reader_notice(text);
+}
+static void plain_notify(const char* app,const char* summary,const char* body){char text[512];snprintf(text,sizeof(text),"%s%s%s%s%s",app,app[0]?": ":"",summary,body[0]?" - ":"",body);shell_message(text);}
 void aurora_shell_redraw(bool everything){if(everything){damage_screen(screen_box());shell_dirty=SHELL_ALL;}else shell_dirty|=(1U<<SHELL_POWER)|(1U<<SHELL_MENUBAR);dirty=true;}
 /* The dock magnifies toward the pointer, so its extent depends on the pointer: x,y is tested against the dock the next
  * frame lays out for a pointer there (confine() probes points), then the layout for the real pointer is restored. */
@@ -2423,6 +2491,7 @@ static bool shell_bar_hit(int x,int y){struct surface* root=popup_family(focus);
 static bool shell_hit(int x,int y){
     if(!aurora_mode)return false;
     if(shell_overlay())return true;
+    if(!aurora_lock_active()&&aurora_banner_at(aurora_output_primary()->w,SHELL_X(x),SHELL_Y(y))>=0)return true;
     return shell_bar_hit(x,y);
 }
 static bool app_running(const ui_app_t* app){
@@ -2552,7 +2621,7 @@ static void shutdown_step(uint32_t now){
 static void shell_action(int action){
     if(!action)return;
     shell_canvas();
-    if(action==UI_ACT_SPOTLIGHT||action==UI_ACT_LAUNCHPAD)wineapps_refresh(aurora_apps,sizeof(aurora_apps)/sizeof(*aurora_apps),8); /* newly installed Windows programs */
+    if(action==UI_ACT_SPOTLIGHT||action==UI_ACT_LAUNCHPAD)apps_refresh(); /* newly installed programs */
     if(action==UI_ACT_SPOTLIGHT){spotlight_open();launchpad_close();menubar_close();focus_surface(NULL);shell_dirty=SHELL_ALL;dirty=true;return;}
     if(action==UI_ACT_LAUNCHPAD){launchpad_open();spotlight_close();menubar_close();focus_surface(NULL);shell_dirty=SHELL_ALL;dirty=true;return;}
     menubar_close();spotlight_close();launchpad_close();shell_dirty=SHELL_ALL;dirty=true;
@@ -2612,6 +2681,7 @@ static void shell_click(int x,int y){
     if(aurora_wm_overlay()){aurora_wm_pointer(x,y,BTN_LEFT,true);refresh_scene();return;}   /* switcher / overview (desktop coordinates) */
     x=SHELL_X(x);y=SHELL_Y(y);
     if(aurora_power_open()){shell_action(aurora_power_click(x,y));refresh_scene();return;}
+    if(!aurora_lock_active()){int card=aurora_banner_at(aurora_output_primary()->w,x,y);if(card>=0){aurora_banner_dismiss(card);refresh_scene();return;}}   /* a click takes the card away */
     if(spotlight_is_open()){int action=spotlight_click(x,y);if(!spotlight_hit(x,y))spotlight_close();shell_action(action);refresh_scene();return;}
     if(launchpad_is_open()){shell_action(launchpad_click(x,y));refresh_scene();return;}
     if(menubar_menu_open()&&!menubar_hit(x,y)){
@@ -2630,17 +2700,17 @@ static void shell_motion(void){
     int64_t dx=(int64_t)pointer_x-move_px,dy=(int64_t)pointer_y-move_py;
     struct aurora_output* under=aurora_output_at(pointer_x,pointer_y);struct popup_box a=work_area(under?under:surface_screen(moving),false);   /* the display the pointer drags across */
     if(!resize_edges){
-        int64_t x=(int64_t)move_x+dx,y=(int64_t)move_y+dy,min_x=a.x+120-(int64_t)move_w,max_x=a.x+a.w-120,max_y=a.y+a.h-28;
+        int64_t x=(int64_t)move_x+move_dx+dx,y=(int64_t)move_y+move_dy+dy,min_x=a.x+120-(int64_t)move_w,max_x=a.x+a.w-120,max_y=a.y+a.h-28;
         if(x<min_x)x=min_x;if(x>max_x)x=max_x;if(y<a.y)y=a.y;if(y>max_y)y=max_y;
-        moving->x=x;moving->y=y;wm_snap_update();
+        moving->x=(int)(x-move_dx);moving->y=(int)(y-move_dy);wm_snap_update();
     }else{
         int64_t w=(int64_t)move_w+(resize_edges&4?-dx:resize_edges&8?dx:0),h=(int64_t)move_h+(resize_edges&1?-dy:resize_edges&2?dy:0);
         int min_w=moving->min_w>120?moving->min_w:120,min_h=moving->min_h>80?moving->min_h:80;
         if(w<min_w)w=min_w;if(h<min_h)h=min_h;
         if(moving->max_w&&w>moving->max_w)w=moving->max_w;if(moving->max_h&&h>moving->max_h)h=moving->max_h;
         if(w>(int)width)w=width;if(h>(int)height)h=height;
-        if(resize_edges&4){int64_t x=(int64_t)move_x+move_w-w;if(x<a.x+120-w)x=a.x+120-w;if(x>a.x+a.w-120)x=a.x+a.w-120;moving->x=x;}
-        if(resize_edges&1){int64_t y=(int64_t)move_y+move_h-h;if(y<a.y)y=a.y;if(y>a.y+a.h-28)y=a.y+a.h-28;moving->y=y;}
+        if(resize_edges&4){int64_t x=(int64_t)move_x+move_dx+move_w-w;if(x<a.x+120-w)x=a.x+120-w;if(x>a.x+a.w-120)x=a.x+a.w-120;moving->x=(int)(x-move_dx);}
+        if(resize_edges&1){int64_t y=(int64_t)move_y+move_dy+move_h-h;if(y<a.y)y=a.y;if(y>a.y+a.h-28)y=a.y+a.h-28;moving->y=(int)(y-move_dy);}
         if(moving->requested_w!=w||moving->requested_h!=h){moving->requested_w=w;moving->requested_h=h;configure(moving);}
     }
     dirty=true;
@@ -2708,7 +2778,7 @@ static void menubar_context(void){   /* the app menu of the window its Quit acts
     menubar_app_android(active&&android_window(active));}
 static const char* shell_label(void){
     menubar_context();
-    struct surface* active=popup_family(focus);const char* label="Finder";
+    struct surface* active=popup_family(focus);const char* label="Files";   /* the desktop belongs to Files */
     if(active){label=active->title[0]?active->title:"Application";
         for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)if(!strcmp(active->app_id,app_commands[i].app_id))
             for(unsigned j=0;j<sizeof(aurora_apps)/sizeof(*aurora_apps);j++)if(aurora_apps[j].action==app_commands[i].action)label=aurora_apps[j].name;}
@@ -2729,9 +2799,8 @@ static bool shell_element(int element,struct popup_box* bounds){
     case SHELL_SPOTLIGHT:if(!spotlight_bounds(&x,&y,&w,&h))return false;break;
     case SHELL_NOTICE:{
         if(!notice_visible())return false;
-        int box=sw-40;if(box>760)box=760;x=sw/2-box/2;y=48;h=48;
-        char shown[sizeof(shell_notice)];snprintf(shown,sizeof(shown),"%.*s",(box-32)/8,shell_notice);
-        int text=16+ui_text_width(shown,UF_UI)+4;w=text>box?text:box;break;}
+        aurora_message_bounds(shell_notice,sw,&x,&y,&w,&h);break;}
+    case SHELL_BANNER:if(!aurora_banner_bounds(sw,&x,&y,&w,&h))return false;break;
     case SHELL_POWER:if(!aurora_power_bounds(&x,&y,&w,&h))return false;break;
     case SHELL_SNAP:case SHELL_WM:case SHELL_LOCK:case SHELL_ZOOM:{   /* desktop layers: desktop rectangle, handed over in primary coordinates */
         struct popup_box r={0};
@@ -2753,10 +2822,8 @@ static void shell_draw(unsigned mask){
     if(mask&(1U<<SHELL_MENU))menubar_draw_menu();
     if(mask&(1U<<SHELL_LAUNCHPAD))launchpad_draw();
     if(mask&(1U<<SHELL_SPOTLIGHT))spotlight_draw();
-    if((mask&(1U<<SHELL_NOTICE))&&notice_visible()){
-        int box=sw-40;if(box>760)box=760;int x=sw/2-box/2;
-        ui_rrect(x,48,box,48,12,0x1A2234,245);ui_text_n(x+16,63,shell_notice,(box-32)/8,UF_UI,0xFFFFFF);
-    }
+    if((mask&(1U<<SHELL_NOTICE))&&notice_visible())aurora_message_draw(shell_notice,sw);
+    if(mask&(1U<<SHELL_BANNER))aurora_banner_draw(sw);
     if(mask&(1U<<SHELL_POWER))aurora_power_draw();
 }
 
@@ -2805,7 +2872,7 @@ int aurora_host_windows(struct aurora_window** list,int capacity){
 void aurora_host_window_info(struct aurora_window* w,struct aurora_window_info* info){
     struct surface* s=(struct surface*)w;struct popup_box b;if(window_bounds(s,&b)<=0)b=(struct popup_box){0,0,s->view.w,s->view.h};
     *info=(struct aurora_window_info){s->title[0]?s->title:s->app_id,s->app_id,s->x+b.x,s->y+b.y,b.w,b.h,s->minimized,s->maximized,s->fullscreen,
-        popup_family(focus)==s,s->tile,s->workspace,surface_screen(s)->index,ICON_GENERIC};
+        popup_family(focus)==s,s->tile,s->workspace,surface_screen(s)->index,small_window_icon(s->app_id)};
     for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)if(!strcmp(s->app_id,app_commands[i].app_id))
         for(unsigned j=0;j<sizeof(aurora_apps)/sizeof(*aurora_apps);j++)if(aurora_apps[j].action==app_commands[i].action)info->icon=aurora_apps[j].icon;
 }
@@ -2859,14 +2926,14 @@ void aurora_host_move_screen(struct aurora_window* w,int direction){
         int distance=(d->x+d->w/2)-(from->x+from->w/2);if((direction<0)!=(distance<0)||!distance)continue;
         if(!to||abs(distance)<best){to=d;best=abs(distance);}}
     if(!to)return;
-    struct popup_box b;int bw=window_bounds(s,&b)>0?b.w:s->requested_w;
+    struct popup_box b;if(window_bounds(s,&b)<=0)b=(struct popup_box){0,0,s->requested_w,s->requested_h};
     int64_t nx=to->x+(int64_t)(s->x-from->x)*to->w/(from->w?from->w:1),ny=to->y+(int64_t)(s->y-from->y)*to->h/(from->h?from->h:1);
     struct popup_box a=work_area(to,false);
-    if(nx+bw>a.x+a.w)nx=a.x+a.w-bw;if(nx<a.x)nx=a.x;if(ny<a.y)ny=a.y;if(ny>a.y+a.h-28)ny=a.y+a.h-28;
+    if(nx+b.x+b.w>a.x+a.w)nx=a.x+a.w-b.w-b.x;if(nx+b.x<a.x)nx=a.x-b.x;if(ny+b.y<a.y)ny=a.y-b.y;if(ny+b.y>a.y+a.h-28)ny=a.y+a.h-28-b.y;
     s->x=(int)nx;s->y=(int)ny;s->screen=to->index;s->screen_set=true;
     if(s->configured&&(s->maximized||s->fullscreen||s->tile))configure(s);
     refresh_scene();dirty=true;
-    printf("[64] AURORA MOVED app=%s x=%d y=%d screen=%s\n",s->app_id,s->x,s->y,to->name);fflush(stdout);
+    printf("[64] AURORA MOVED app=%s x=%d y=%d screen=%s\n",s->app_id,corner_x(s),corner_y(s),to->name);fflush(stdout);
 }
 void aurora_host_window_workspace(struct aurora_window* w,int workspace){
     struct surface* s=(struct surface*)w;if(!s||!s->role||workspace<0||workspace>=AURORA_WORKSPACES)return;
@@ -2996,15 +3063,21 @@ void aurora_host_screen_rect(int screen,int* x,int* y,int* w,int* h){
     *x=d->x;*y=d->y;*w=d->w;*h=d->h;
 }
 int aurora_host_screen_count(void){return aurora_outputs_count();}
+int aurora_host_screen_scale(int screen){
+    struct aurora_output* d=screen>=0?aurora_output_slot(screen):NULL;if(!d||!d->enabled)d=aurora_output_primary();
+    return d->scale120>0?d->scale120:120;
+}
 /* Thumbnail: the window's surface tree drawn with a scaled view into a private canvas (outside paint()). */
 static bool thumbnail_sampled(struct surface* root,uint32_t* pixels,int tw,int th);
-/* Smaller than the window: drawn whole at 1:1 into a scratch canvas, then box-filtered (legible text); otherwise sampled. */
+/* Drawn whole into a scratch canvas at the next whole scale, then box-filtered (legible text); sampled if that is its size. */
 bool aurora_host_thumbnail(struct aurora_window* w,uint32_t* pixels,int tw,int th){
     struct surface* root=(struct surface*)w;struct popup_box b;
     for(int i=0;i<tw*th;i++)pixels[i]=0x202024;
     if(!root||!root->pixels||tw<=0||th<=0||window_bounds(root,&b)<=0)return false;
-    if(b.w<=tw||b.h<=th||b.w>4096||b.h>4096)return thumbnail_sampled(root,pixels,tw,th);
-    uint32_t* full=malloc((size_t)b.w*b.h*4);if(!full)return thumbnail_sampled(root,pixels,tw,th);
+    int k=(int)((root->view.dx+65535)>>16);if(k<1)k=1;if(k>4)k=4;   /* the buffer's own density */
+    while(k<4&&b.w*k<tw&&b.h*k<th)k++;
+    if(b.w*k<=tw||b.h*k<=th||b.w*k>8192||b.h*k>8192)return thumbnail_sampled(root,pixels,tw,th);
+    b.w*=k;b.h*=k;uint32_t* full=malloc((size_t)b.w*b.h*4);if(!full)return thumbnail_sampled(root,pixels,tw,th);
     if(!thumbnail_sampled(root,full,b.w,b.h)){free(full);return false;}
     int64_t f=(int64_t)tw*65536/b.w;if((int64_t)th*65536/b.h<f)f=(int64_t)th*65536/b.h;
     int ow=(int)(b.w*f>>16),oh=(int)(b.h*f>>16),ox=(tw-ow)/2,oy=(th-oh)/2;
@@ -3069,7 +3142,7 @@ static const uint32_t* dock_x11_icon(struct surface* s){
 }
 static void dock_extra_draw(int k,int x,int y,int size){
     if(k<0||k>=dock_extra_total)return;struct dock_extra* e=&dock_extras[k];
-    int icon=e->app>=0?aurora_apps[e->app].icon:ICON_GENERIC;const uint32_t* own=e->app<0?dock_x11_icon(e->s):NULL;   /* an X program's _NET_WM_ICON */
+    int icon=e->app>=0?aurora_apps[e->app].icon:e->s?small_window_icon(e->s->app_id):ICON_GENERIC;const uint32_t* own=e->app<0?dock_x11_icon(e->s):NULL;   /* an X program's _NET_WM_ICON */
     if(e->kind!=EXTRA_WINDOW||!e->s->dock_thumb){if(own)ui_image(x,y,size,size,own,AURORA_XICON,AURORA_XICON,AURORA_XICON,true);else ui_icon(icon,x,y,size);return;}
     ui_rrect(x,y,size,size,6,0x1A1A1E,230);
     ui_image(x+2,y+2,size-4,size-4,e->s->dock_thumb,DOCK_THUMB,DOCK_THUMB,DOCK_THUMB,false);
@@ -3117,7 +3190,7 @@ void aurora_host_x11_detach(struct aurora_window* w){struct surface* s=(struct s
 void aurora_host_x11_title(struct aurora_window* w,const char* title,const char* app_id){
     struct surface* s=(struct surface*)w;if(!s||!s->x11)return;char old[sizeof(s->title)];memcpy(old,s->title,sizeof(old));
     if(title)snprintf(s->title,sizeof(s->title),"%s",title);if(app_id)snprintf(s->app_id,sizeof(s->app_id),"%s",app_id);
-    if(strcmp(old,s->title)){printf("[64] AURORA TITLE app=%s title=%s x=%d y=%d\n",s->app_id,s->title,s->x,s->y);fflush(stdout);}
+    if(strcmp(old,s->title)){printf("[64] AURORA TITLE app=%s title=%s x=%d y=%d\n",s->app_id,s->title,corner_x(s),corner_y(s));fflush(stdout);}
     shell_dirty|=(1U<<SHELL_MENUBAR)|(1U<<SHELL_DOCK);dirty=true;
 }
 void aurora_host_x11_moved(struct aurora_window* w,int x,int y){
@@ -3130,7 +3203,7 @@ void aurora_host_x11_limits(struct aurora_window* w,int min_w,int min_h,int max_
     struct surface* s=(struct surface*)w;if(!s||!s->x11)return;s->min_w=min_w>0?min_w:0;s->min_h=min_h>0?min_h:0;s->max_w=max_w>0?max_w:0;s->max_h=max_h>0?max_h:0;}
 void aurora_host_x11_geometry(struct aurora_window* w,int x,int y,int width,int height){
     struct surface* s=(struct surface*)w;if(!s||!s->x11)return;
-    if(width<=0||height<=0){s->geometry_x=s->geometry_y=s->geometry_w=s->geometry_h=0;}
+    if(width<=0||height<=0){s->geometry_x=s->geometry_y=s->geometry_w=s->geometry_h=s->geometry_set.w=0;}
     else{s->geometry_x=x;s->geometry_y=y;s->geometry_w=width;s->geometry_h=height;}
     s->geometry_clamp=s->geometry_w>0;dirty=true;   /* checked against the surface at its next commit (window_bounds) */
 }
@@ -3170,7 +3243,7 @@ static bool x11_begin(struct surface* s,uint32_t edges){
     if(!(s->maximized||s->tile)||window_bounds(s,&box)<=0)box=(struct popup_box){0,0,s->requested_w,s->requested_h};   /* the frame size Aurora gave (the buffer may lag) */
     if(s->maximized||s->tile){int old_w=box.w,grab=pointer_x-(s->x+box.x);s->maximized=false;s->tile=0;restore_geometry(s);
         s->x=pointer_x-(int)((int64_t)grab*s->requested_w/(old_w?old_w:1))-box.x;s->y=pointer_y-14-box.y;box.w=s->requested_w;box.h=s->requested_h;configure(s);}
-    moving=s;resize_edges=edges;move_x=s->x;move_y=s->y;move_w=box.w;move_h=box.h;move_px=pointer_x;move_py=pointer_y;
+    moving=s;resize_edges=edges;move_x=s->x;move_y=s->y;move_w=box.w;move_h=box.h;move_dx=box.x;move_dy=box.y;move_px=pointer_x;move_py=pointer_y;
     pointer_grab=NULL;button_origin=NULL;button_serial=0;swallowed_buttons|=pointer_buttons&~1U;pointer_update();
     if(edges)configure(s);
     printf("[64] AURORA X11 %s app=%s\n",edges?"RESIZE":"MOVE",s->app_id);fflush(stdout);return true;
@@ -3188,7 +3261,7 @@ void aurora_host_x11_work_area(int x,int y,int* ax,int* ay,int* aw,int* ah){
 bool aurora_host_x11_focused(void){struct surface* f=popup_family(focus);return f&&f->x11;}
 int aurora_host_x11_stack(struct aurora_xwin** list,int capacity){int n=0;struct surface* s;wl_list_for_each(s,&windows,window_link)if(s->x11&&n<capacity)list[n++]=s->x11;return n;}
 void aurora_host_x11_selection(const char* const* mimes,int count){
-    if(count<=0){if(selection&&selection->x11){source_release(selection);selection=NULL;selection_focus();}return;}
+    if(count<=0){if(selection&&selection->x11){struct source* gone=selection;selection=NULL;if(!count)aurora_clipboard_source_gone(gone,true);source_release(gone);if(!selection)selection_focus();}return;}
     struct source* source=calloc(1,sizeof(*source));if(!source)return;
     for(int i=count-1;i>=0;i--){size_t n=strlen(mimes[i]);struct mime_type* t=malloc(sizeof(*t)+n+1);if(!t)break;memcpy(t->name,mimes[i],n+1);t->next=source->types;source->types=t;}
     source->references=1;source->used=true;source->x11=true;
@@ -3260,6 +3333,7 @@ static int loop_timeout(uint32_t now,uint32_t clock_due){
     if(cursor_dirty)timeout=0;
     if(aurora_mode){int32_t left=(int32_t)(clock_due-now);if(left<0)left=0;if(timeout<0||left<timeout)timeout=left;}
     if(shell_notice[0]){int32_t left=(int32_t)(notice_until-now);if(left<0)left=0;if(timeout<0||left<timeout)timeout=left;}
+    {int left=aurora_banner_timeout(now);if(left>=0&&(timeout<0||left<timeout))timeout=left;}
     if(shutting_down&&(timeout<0||timeout>250))timeout=250;   /* shutdown_step() */
     if(aurora_mode){int power=aurora_power_timeout(now);if(power>=0&&(timeout<0||power<timeout))timeout=power;}
     if(aurora_mode&&(timeout<0||timeout>5000))timeout=5000;   /* aurora_lock_tick(): idle lock, lock screen clock */
@@ -3299,20 +3373,20 @@ static void outputs_changed(void) {
         struct aurora_output* d=s->screen_set?aurora_output_slot(s->screen):NULL;
         if(d&&d->enabled&&d->mirror<0&&screen_origin[d->index][2]&&(d->x!=screen_origin[d->index][0]||d->y!=screen_origin[d->index][1])){
             s->x+=d->x-screen_origin[d->index][0];s->y+=d->y-screen_origin[d->index][1];
-            printf("[64] AURORA WINDOW SHIFTED app=%s screen=%s x=%d y=%d\n",s->app_id,d->name,s->x,s->y);fflush(stdout);}
+            printf("[64] AURORA WINDOW SHIFTED app=%s screen=%s x=%d y=%d\n",s->app_id,d->name,corner_x(s),corner_y(s));fflush(stdout);}
         if(!d||!d->enabled||d->mirror>=0){   /* its display is gone (or now mirrors another): keep the offset on the primary one */
             struct aurora_output* p=aurora_output_primary();struct popup_box a=work_area(p,false),b;
-            int bw=window_bounds(s,&b)>0?b.w:s->requested_w;
-            s->x=a.x+40;s->y=a.y+30;if(bw<a.w)s->x=a.x+(a.w-bw)/2;
+            if(window_bounds(s,&b)<=0)b=(struct popup_box){0,0,s->requested_w,s->requested_h};
+            s->x=a.x-b.x+(b.w<a.w?(a.w-b.w)/2:0);s->y=a.y+30-b.y;
             s->screen=p->index;s->screen_set=true;
-            printf("[64] AURORA WINDOW MOVED app=%s screen=%s x=%d y=%d\n",s->app_id,p->name,s->x,s->y);fflush(stdout);
+            printf("[64] AURORA WINDOW MOVED app=%s screen=%s x=%d y=%d\n",s->app_id,p->name,corner_x(s),corner_y(s));fflush(stdout);
         }
         else if(!s->maximized&&!s->fullscreen&&!s->tile){   /* a display that shrank (scale, mode): the window stays inside it */
             struct popup_box a=work_area(d,false),b;a.h=d->y+d->h-a.y;   /* below the menu bar, down to the display's edge */
             if(window_bounds(s,&b)>0){int64_t right=(int64_t)s->x+b.x+b.w,bottom=(int64_t)s->y+b.y+b.h,nx=s->x,ny=s->y;
                 if(right>a.x+a.w)nx-=right-(a.x+a.w);if(bottom>a.y+a.h)ny-=bottom-(a.y+a.h);
                 if(nx+b.x<a.x)nx=a.x-b.x;if(ny+b.y<a.y)ny=a.y-b.y;
-                if(nx!=s->x||ny!=s->y){s->x=(int)nx;s->y=(int)ny;printf("[64] AURORA WINDOW SHIFTED app=%s screen=%s x=%d y=%d\n",s->app_id,d->name,s->x,s->y);fflush(stdout);}}
+                if(nx!=s->x||ny!=s->y){s->x=(int)nx;s->y=(int)ny;printf("[64] AURORA WINDOW SHIFTED app=%s screen=%s x=%d y=%d\n",s->app_id,d->name,corner_x(s),corner_y(s));fflush(stdout);}}
         }
         if(s->configured&&(s->maximized||s->fullscreen||s->tile))configure(s);   /* the display may have a new size */
     }
@@ -3359,6 +3433,15 @@ static int attach_input(void) {
     if (!found) { errno = ENODEV; return -1; }
     return 0;
 }
+/* wineserver keeps its sockets in $XDG_RUNTIME_DIR/wine and refuses to start when others can open that folder ("must not
+ * be accessible by other users": every Windows program then exits at once). A disk converted from FAT32 (no modes there)
+ * can carry such folders with 0755; the whole runtime directory belongs to the session user, so close them again. */
+static void private_runtime_folders(void){
+    DIR* top=opendir("/run/user/1000/wine");if(!top)return;
+    fchmod(dirfd(top),0700);
+    for(struct dirent* e;(e=readdir(top));)if(!strncmp(e->d_name,"server-",7))fchmodat(dirfd(top),e->d_name,0700,0);
+    closedir(top);
+}
 static int setup(void) {
     if(!aurora_outputs_open()){perror("Nexus desktop displays");return -1;}
     {int w,h;aurora_outputs_bounds(&w,&h);width=(unsigned)w;height=(unsigned)h;}
@@ -3370,7 +3453,7 @@ static int setup(void) {
     if(aurora_mode){
         if(primary->mode_w<640||primary->mode_h<480){errno=ENOTSUP;return -1;}
         if(!ui_set_apps(aurora_apps,sizeof(aurora_apps)/sizeof(*aurora_apps),8)){errno=EINVAL;return -1;}
-        wineapps_refresh(aurora_apps,sizeof(aurora_apps)/sizeof(*aurora_apps),8);
+        apps_refresh();
         ui_wallpaper_init();dock_init();dock_set_running_query(app_running);dock_set_extra(dock_extra_count,dock_extra_draw,dock_extra_name,dock_extra_running);
     }
     wl_list_init(&surfaces);wl_list_init(&endpoints);wl_list_init(&data_devices);wl_list_init(&outputs);wl_list_init(&popups);wl_list_init(&windows);xkb_context=xkb_context_new(XKB_CONTEXT_NO_FLAGS);
@@ -3399,6 +3482,7 @@ static int setup(void) {
     if(aurora_mode)aurora_xwm_init(display);   /* rootless Xwayland: Aurora is the X11 window manager (aurora_xwm.h) */
     if(setenv("XDG_RUNTIME_DIR","/run/user/1000",1)||setenv("WAYLAND_DISPLAY","wayland-0",1)||
        setenv("XDG_SESSION_TYPE","wayland",1)||setenv("XDG_CURRENT_DESKTOP","NexusOS",1)||wl_display_add_socket(display,"wayland-0"))return -1;
+    private_runtime_folders();
     setenv("MESA_VK_WSI_DEBUG","sw",0);   /* Vulkan on the host GPU (Venus): Aurora composites on the CPU and cannot map a swapchain image that lives in GPU memory, so Mesa presents through wl_shm (it copies the frame out of a host-visible buffer); lavapipe presents that way anyway; a set value stays */
     setenv("WINEDEBUG","-all",0);   /* games (io): Windows programs started from the desktop do not write Wine's fixme/err lines to the console (each character is a serial-port exit); a set value stays */
     if (attach_input()) return -1;
@@ -3458,7 +3542,7 @@ int main(int argc,char** argv) {
             }
         }
     }
-    aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:shell_message); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
+    aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
     if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);} /* USB drives: automount + notices */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
@@ -3472,6 +3556,7 @@ int main(int argc,char** argv) {
         if(aurora_mode){aurora_lock_tick();aurora_reader_tick();android_link_tick(now);}
         if(aurora_mode&&(int32_t)(now-clock_due)>=0){char next[64];clock_due=now+clock_delay();ui_format_clock(next);if(strcmp(next,clock_text)){strcpy(clock_text,next);shell_dirty|=1U<<SHELL_MENUBAR;dirty=true;}}
         if(shell_notice[0]&&(int32_t)(now-notice_until)>=0){shell_notice[0]=0;dirty=true;}
+        if(aurora_banner_expire(now)){shell_dirty|=1U<<SHELL_BANNER;dirty=true;pointer_update();}
         if(child>0||aurora_mode){int result;pid_t done;
             while((done=waitpid(-1,&result,WNOHANG))>0){
                 if(aurora_services_reaped(done,result,shutting_down))continue;
@@ -3493,7 +3578,7 @@ int main(int argc,char** argv) {
         if(aurora_mode){int action=aurora_power_tick(milliseconds(),!dirty);if(action)shell_action(action);}
         if(stats_enabled)stats_report();
     }
-    wl_display_destroy_clients(display);
+    wl_display_destroy_clients(display);if(aurora_mode)aurora_host_drop_text_selection();
     if(!wl_list_empty(&surfaces)||!wl_list_empty(&windows)||!wl_list_empty(&popups)||!wl_list_empty(&endpoints)||!wl_list_empty(&outputs)||!wl_list_empty(&data_devices)||selection){fprintf(stderr,"[64] DESKTOP RESOURCE LEAK\n");status=1;}
     if(aurora_mode)ui_wallpaper_release();aurora_canvas(NULL,0,0);
     wl_display_destroy(display);close(keymap_fd);xkb_state_unref(key_state);xkb_keymap_unref(keymap);xkb_context_unref(xkb_context);aurora_outputs_close();

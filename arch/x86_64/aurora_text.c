@@ -19,7 +19,7 @@ SYM(FT_Get_Char_Index); SYM(FT_Render_Glyph); SYM(FT_Outline_EmboldenXY); SYM(FT
 SYM(hb_ft_font_create_referenced); SYM(hb_ft_font_changed); SYM(hb_font_destroy); SYM(hb_buffer_create); SYM(hb_buffer_destroy);
 SYM(hb_buffer_add_utf8); SYM(hb_buffer_guess_segment_properties); SYM(hb_shape); SYM(hb_buffer_get_glyph_infos);
 SYM(hb_buffer_get_glyph_positions); SYM(hb_buffer_clear_contents);
-SYM(FcInitLoadConfigAndFonts); SYM(FcPatternCreate); SYM(FcPatternDestroy); SYM(FcPatternAddString); SYM(FcPatternAddCharSet);
+SYM(FcInitLoadConfigAndFonts); SYM(FcPatternCreate); SYM(FcPatternDestroy); SYM(FcPatternAddString); SYM(FcPatternAddCharSet); SYM(FcPatternAddInteger);
 SYM(FcCharSetCreate); SYM(FcCharSetAddChar); SYM(FcCharSetDestroy); SYM(FcConfigSubstitute); SYM(FcDefaultSubstitute);
 SYM(FcFontMatch); SYM(FcPatternGetString); SYM(FcPatternGetInteger); SYM(FcPatternGetCharSet); SYM(FcCharSetHasChar);
 #undef SYM
@@ -51,6 +51,7 @@ static bool load_libraries(void) {
         !LOAD(fcl, FcConfigSubstitute) || !LOAD(fcl, FcDefaultSubstitute) || !LOAD(fcl, FcFontMatch) || !LOAD(fcl, FcPatternGetString) ||
         !LOAD(fcl, FcPatternGetInteger) || !LOAD(fcl, FcPatternGetCharSet) || !LOAD(fcl, FcCharSetHasChar))
         p_FcFontMatch = NULL;   /* no fallback fonts: characters outside Aileron are skipped */
+    if (p_FcFontMatch) LOAD(fcl, FcPatternAddInteger);
     return true;
 }
 static bool add_face(FT_Face ft, const char* path, int index) {
@@ -141,7 +142,7 @@ static const struct glyph* glyph(int fi, uint32_t id, int64_t size64, int bold64
     FT_Int32 flags = f->bitmap ? FT_LOAD_COLOR : FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP;
     if (p_FT_Load_Glyph(f->ft, id, flags)) return NULL;
     FT_GlyphSlot slot = f->ft->glyph;
-    if (slot->format == FT_GLYPH_FORMAT_OUTLINE && bold64 > 0) p_FT_Outline_EmboldenXY(&slot->outline, bold64, bold64);
+    if (slot->format == FT_GLYPH_FORMAT_OUTLINE && bold64 > 0) p_FT_Outline_EmboldenXY(&slot->outline, bold64, size64 < 40 * 64 ? 0 : bold64 / 2);   /* mostly in width: the dot of an i must stay a dot */
     if (slot->format != FT_GLYPH_FORMAT_BITMAP && p_FT_Render_Glyph(slot, FT_RENDER_MODE_NORMAL)) return NULL;
     FT_Bitmap* b = &slot->bitmap; bool color = b->pixel_mode == FT_PIXEL_MODE_BGRA;
     if (!color && b->pixel_mode != FT_PIXEL_MODE_GRAY) return NULL;
@@ -189,8 +190,9 @@ static void blit(const struct glyph* g, int x, int y, uint32_t color, uint32_t* 
             } else {
                 uint32_t a = g->data[(size_t)row * g->w + col]; if (!a) continue;
                 if (a == 255) { dst[px] = color & 0xFFFFFF; continue; }
-                uint32_t rb = (((color & 0xFF00FF) * a + (d & 0xFF00FF) * (255 - a)) / 255) & 0xFF00FF;
-                uint32_t gg = (((color & 0x00FF00) * a + (d & 0x00FF00) * (255 - a)) / 255) & 0x00FF00;
+                a += a >> 7;   /* 0..256: two channels at once need a shift; a division by 255 lets red's remainder run into blue */
+                uint32_t rb = (((color & 0xFF00FF) * a + (d & 0xFF00FF) * (256 - a)) >> 8) & 0xFF00FF;
+                uint32_t gg = (((color & 0x00FF00) * a + (d & 0x00FF00) * (256 - a)) >> 8) & 0x00FF00;
                 dst[px] = rb | gg;
             }
         }
@@ -252,4 +254,39 @@ int64_t aurora_text_run(const char* s, int n, int size64, int bold64, int x, int
     if (run_face >= 0) pen = draw_run(run_face, s + run_start, at - run_start, size64, bold64, pen, baseline, color, canvas, cw, ch, stride);
     (void)missing;
     return pen - start;
+}
+/* ---- the monospace face: 0 regular, 1 bold ---- */
+static int mono_face(bool bold) {
+    static int faces_found[2] = {-2, -2}; int* face = &faces_found[bold];
+    if (*face != -2) return *face;
+    *face = -1; if (!aurora_text_ready() || !p_FcFontMatch) return -1;
+    if (!fc_tried) { fc_tried = true; fc = p_FcInitLoadConfigAndFonts(); }
+    FcPattern* pattern = fc ? p_FcPatternCreate() : NULL; if (!pattern) return -1;
+    p_FcPatternAddString(pattern, FC_FAMILY, (const FcChar8*)"monospace"); if (p_FcPatternAddInteger) p_FcPatternAddInteger(pattern, FC_WEIGHT, bold ? FC_WEIGHT_BOLD : FC_WEIGHT_REGULAR);
+    p_FcConfigSubstitute(fc, pattern, FcMatchPattern); p_FcDefaultSubstitute(pattern); FcResult result; FcPattern* match = p_FcFontMatch(fc, pattern, &result); FcChar8* file = NULL; int index = 0;
+    if (match && p_FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file) {
+        p_FcPatternGetInteger(match, FC_INDEX, 0, &index); int found = face_for_path((const char*)file, index);
+        if (found > 0 && !faces[found].bitmap && (faces[found].ft->face_flags & FT_FACE_FLAG_FIXED_WIDTH)) *face = found;
+        printf("[64] AURORA MONO FONT %s bold=%d usable=%d\n", (const char*)file, bold, *face >= 0); fflush(stdout);
+    }
+    if (match) p_FcPatternDestroy(match);
+    p_FcPatternDestroy(pattern); return *face;
+}
+bool aurora_mono_metrics(int size64, int* advance64, int* ascent64, int* descent64) {
+    int fi = mono_face(false); if (fi < 0 || !set_size(&faces[fi], size64)) return false;
+    FT_Face ft = faces[fi].ft; FT_UInt id = p_FT_Get_Char_Index(ft, '0'); if (!id || p_FT_Load_Glyph(ft, id, FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP)) return false;
+    *advance64 = (int)((int64_t)ft->max_advance_width * size64 / ft->units_per_EM); if (*advance64 > size64 || *advance64 < size64 / 3) *advance64 = (int)ft->glyph->advance.x;
+    *ascent64 = (int)((int64_t)ft->ascender * size64 / ft->units_per_EM); *descent64 = (int)(-(int64_t)ft->descender * size64 / ft->units_per_EM); return true;
+}
+void aurora_mono_glyph(uint32_t cp, int size64, bool bold, int x, int baseline, int room, uint32_t color, uint32_t* canvas, int cw, int ch, int stride) {
+    int fi = mono_face(bold); if (fi < 0) fi = mono_face(false); if (fi < 0) return;
+    FT_UInt id = p_FT_Get_Char_Index(faces[fi].ft, cp); int bold64 = 0; if (!id && bold) { int regular = mono_face(false); if (regular >= 0 && (id = p_FT_Get_Char_Index(faces[regular].ft, cp))) { fi = regular; bold64 = size64 / 26; } }
+    if (!id) {
+        fi = p_FT_Get_Char_Index(faces[0].ft, cp) ? 0 : fallback(cp); if (fi < 0 || !(id = p_FT_Get_Char_Index(faces[fi].ft, cp))) return;
+        struct face* f = &faces[fi]; if (!set_size(f, size64) || p_FT_Load_Glyph(f->ft, id, f->bitmap ? FT_LOAD_COLOR : FT_LOAD_TARGET_LIGHT | FT_LOAD_NO_BITMAP)) return;
+        int64_t advance = f->bitmap ? (int64_t)f->ft->glyph->advance.x * size64 / ((int64_t)f->strike * 64) : f->ft->glyph->advance.x; if (advance > (int64_t)room * 64 && advance > 0) { size64 = (int)((int64_t)size64 * room * 64 / advance); advance = (int64_t)room * 64; }
+        x += (int)(((int64_t)room * 64 - advance) / 128);
+    }
+    if (!set_size(&faces[fi], size64)) return;
+    const struct glyph* g = glyph(fi, id, size64, bold64); if (g) blit(g, x, baseline, color, canvas, cw, ch, stride);
 }

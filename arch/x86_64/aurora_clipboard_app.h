@@ -3,5 +3,4 @@
 #define AURORA_CLIPBOARD_APP_H
 #include <stdbool.h>
 int aurora_clipboard_open(void);
-bool aurora_clipboard_tick(void);
 #endif

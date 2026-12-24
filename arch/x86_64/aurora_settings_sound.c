@@ -7,12 +7,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include "aurora_settings.h"
-#include "../../kernel/macui.h"
-#include "../../kernel/appui.h"
+#include "aurora_ui.h"
 
 #define MAX_CARDS 8
 struct entry { char id[16], name[40]; bool playback, capture; };
-static struct entry cards[MAX_CARDS]; static int count, list_y, page_y, ticks;
+enum { OUTPUT = 1, INPUT };
+static struct entry cards[MAX_CARDS]; static int count, ticks;
 static char output[16], input[16], want_output[16] = "auto", want_input[16] = "auto";
 static bool foreign;
 
@@ -37,55 +37,32 @@ static void load(void) {
 }
 static void set(const char* key, const char* value) {
     char request[96], reply[512]; snprintf(request, sizeof(request), "set-sound %s=%s\n", key, value);
-    if (!settings_request(request, reply, sizeof(reply))) { char text[600]; snprintf(text, sizeof(text), "Could not change it: %s", reply); settings_message(text); }
+    if (!settings_request(request, reply, sizeof(reply))) { char text[600]; snprintf(text, sizeof(text), "This could not be changed: %s", reply); settings_message(text); }
     load();
 }
 static void enter(void) { ticks = 0; load(); }
-/* Rows of one direction: Automatic, then the cards; returns the next y. */
-static int rows(int x, int y, bool capture, const char* want, const char* active) {
-    appui_px_row(x + 16, y, 560, 30, !strcmp(want, "auto"));
-    char text[120]; const char* current = "none";
-    for (int i = 0; i < count; i++) if (!strcmp(cards[i].id, active)) current = cards[i].name;
-    snprintf(text, sizeof(text), "Automatic (now: %s)", current);
-    appui_px_text(x + 28, y + 7, text, APPUI_F_BODY, APPUI_TEXT); y += 34;
-    for (int i = 0; i < count; i++) {
-        if (capture ? !cards[i].capture : !cards[i].playback) continue;
-        appui_px_row(x + 16, y, 560, 30, !strcmp(want, cards[i].id));
-        appui_px_text(x + 28, y + 7, cards[i].name, APPUI_F_BODY, APPUI_TEXT);
-        if (!strcmp(active, cards[i].id)) appui_px_text_r(x + 566, y + 7, "in use", APPUI_F_SMALL, APPUI_SUBTLE);
-        y += 34;
+/* The choices of one direction: Automatic (index 0), then the cards (index + 1). */
+static int choices(int x, int y, int w, bool capture, const char* want, const char* active) {
+    int rows = 1; const char* now = NULL; for (int i = 0; i < count; i++) { rows += capture ? cards[i].capture : cards[i].playback; if (!strcmp(cards[i].id, active)) now = cards[i].name; }
+    y = set_head(x, y, w, capture ? "Microphone" : "Speakers and headphones", NULL); ui_card(x, y, w, rows * SET_ROW); char text[120];
+    for (int i = -1; i < count; i++) {
+        if (i >= 0 && (capture ? !cards[i].capture : !cards[i].playback)) continue;
+        int id = UI_ID(capture ? INPUT : OUTPUT, i + 1); bool on = i < 0 ? !strcmp(want, "auto") : !strcmp(want, cards[i].id), used = i >= 0 && !strcmp(cards[i].id, active);
+        ui_hot(id, x, y, w, SET_ROW); if (ui_over(id)) ui_tint(x + 4, y + 4, w - 8, SET_ROW - 8, 9, 0xFFFFFF, 12); if (i >= 0) set_line(x + 40, y, w - 40);
+        set_badge(x + 16, y + 11, 28, i < 0 ? G_RESTORE : capture ? G_MIC : G_VOLUME, i < 0 ? 0x5E5CE6 : used ? 0x34C759 : 0x64697A);
+        if (i < 0) snprintf(text, sizeof(text), now ? "The one plugged in last, now %.60s" : "The one plugged in last", now);
+        set_row(x + 40, y, w - 40, SET_ROW, i < 0 ? "Automatic" : cards[i].name, i < 0 ? text : used ? "In use" : NULL, 30); if (on) ui_glyph(G_CHECK, x + w - 36, y + 16, 18, ui_shade(ui_accent, 20)); ui_note_button(x, y, w, SET_ROW, i < 0 ? "Automatic" : cards[i].name); y += SET_ROW;
     }
     return y;
 }
-static int output_end, input_start;
-static void draw(int x, int y, int w, int h) {
-    (void)w; (void)h; page_y = y;
-    appui_px_text(x + 20, y + 14, "Sound", APPUI_F_TITLE, APPUI_TEXT);
-    list_y = y + 56;
-    appui_px_text(x + 20, list_y, "Output", APPUI_F_BODY, APPUI_SUBTLE);
-    output_end = rows(x, list_y + 24, false, want_output, output);
-    input_start = output_end + 16;
-    appui_px_text(x + 20, input_start, "Input", APPUI_F_BODY, APPUI_SUBTLE);
-    int end = rows(x, input_start + 24, true, want_input, input);
-    if (foreign) appui_px_text(x + 20, end + 16, "/etc/asound.conf was written by hand: these choices are not applied.", APPUI_F_SMALL, APPUI_SUBTLE);
-    else if (!count) appui_px_text(x + 20, end + 16, "No sound device.", APPUI_F_SMALL, APPUI_SUBTLE);
+static int draw(int x, int y, int w) {
+    if (!count) { ui_empty(x + w / 2, y + 150, G_MUTE, "No sound device", "Plug in a headset or a USB sound card and it appears here."); return y + 260; }
+    y = choices(x, y, w, false, want_output, output) + SET_GAP; y = choices(x, y, w, true, want_input, input) + 14;
+    return set_note(x, y, w, foreign ? G_WARN : G_INFO, foreign ? UI_ORANGE : UI_FAINT, foreign ? "/etc/asound.conf was written by hand, so these choices are not used." : "Programs that are already playing keep their device until they are started again. The volume is set in each program and on the PC.");
 }
-/* Which entry a row y hits: -1 automatic, card index, or -2 none. */
-static int hit(int y, int top, bool capture) {
-    if (y < top) return -2;
-    int row = (y - top) / 34;
-    if (!row) return -1;
-    for (int i = 0, k = 1; i < count; i++) {
-        if (capture ? !cards[i].capture : !cards[i].playback) continue;
-        if (k++ == row) return i;
-    }
-    return -2;
-}
-static void click(int x, int y) {
-    if (x < 16 || x > 576) return;
-    int absolute = page_y + y;
-    if (absolute < output_end) { int i = hit(absolute, list_y + 24, false); if (i >= -1) set("output", i < 0 ? "auto" : cards[i].id); }
-    else if (absolute > input_start) { int i = hit(absolute, input_start + 24, true); if (i >= -1) set("input", i < 0 ? "auto" : cards[i].id); }
+static void click(int id, int x, int y) {
+    (void)x; (void)y; int i = UI_INDEX(id) - 1; if (UI_KIND(id) != OUTPUT && UI_KIND(id) != INPUT) return;
+    if (i < count) set(UI_KIND(id) == INPUT ? "input" : "output", i < 0 ? "auto" : cards[i].id);
 }
 static bool tick(void) { if (++ticks % 40 == 0) load(); return false; }
-const struct settings_page settings_sound = {"sound", "Sound", ICON_MUSIC, enter, draw, click, NULL, NULL, tick};
+const struct settings_page settings_sound = {"sound", "Sound", G_VOLUME, 0xFF6B81, "speaker headphones microphone volume audio output input", enter, NULL, draw, NULL, click, NULL, NULL, tick};

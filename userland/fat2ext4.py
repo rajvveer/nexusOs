@@ -223,7 +223,8 @@ class Converter:
             uid, gid = (self.uid, self.gid) if self.owned(child_path) else (0, 0)
             if is_dir:
                 mode = 0o1777 if child_path.lower() == '/tmp' else 0o755
-                if child_path.lower() in ('/run/user/%d' % self.uid, self.home.lower()):   # private: other accounts cannot read the user's files
+                runtime = '/run/user/%d' % self.uid
+                if child_path.lower() in (runtime, self.home.lower()) or child_path.lower().startswith(runtime + '/'):   # private: other accounts cannot read the user's files (wineserver refuses a runtime folder others can open)
                     mode = 0o700
                 cino, cinode = self.fs.begin_dir(ino, mode, uid, gid, t or None)
                 self.convert_dir(first if first else self.fat.rootc, cino, cinode, ino, child_path)

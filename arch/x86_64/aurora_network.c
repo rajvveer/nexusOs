@@ -1,5 +1,5 @@
-/* Aurora "Network" settings (an aurora-app tool: `aurora-app network`), and the boot step that applies the saved
- * settings (`aurora-app network --apply`, started once by the desktop).
+/* Settings > Network (also the application `aurora-app network`), and the boot step that applies the saved settings
+ * (`aurora-app network --apply`, started once by the desktop).
  *
  * Status: every interface (link state, MAC, IPv4 and IPv6 addresses with their kind), the default routes of both
  * families, the DNS servers in use (/etc/resolv.conf as the kernel generates it) and VPN interfaces (WireGuard, TUN).
@@ -20,7 +20,7 @@
  * same rules. At boot, an /etc/nftables.conf of the user's own is loaded with /usr/sbin/nft when nft is installed
  * (Debian's nftables.service does that); otherwise firewall=1 builds the table. Changing settings needs the desktop
  * owner's network administration rights (netlink.c netlink_admin), which the session has.
- * Wi-Fi: the "Wi-Fi" segment shows aurora_wifi.c's page (networks, password, Connect/Forget/Scan over wpa_supplicant). */
+ * Wi-Fi is aurora_wifi.c, Bluetooth aurora_bluetooth.c. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -42,9 +42,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include "../../kernel/window.h"
-#include "../../kernel/appui.h"
-#include "../../kernel/macui.h"
+#include <xkbcommon/xkbcommon.h>
+#include "aurora_host.h"
+#include "aurora_settings.h"
+#include "aurora_ui.h"
 
 #define CONF_PATH "/etc/nexus/network.conf"
 #define USER_CONF "/home/nexus/.aurora/network.conf"
@@ -53,21 +54,9 @@
 
 struct settings { bool dhcp, firewall; char static4[64], dns[200], allow_tcp[100]; bool slaac; char static6[100]; };
 static struct settings conf = {true, false, "", "", "22", true, ""};
-static char status_lines[48][120]; static int status_count;
 static char message[200];
-static int focus = -1;                          /* 0 static4, 1 dns, 2 allow_tcp */
 static uint64_t refreshed_ms;
-static int win = -1;
-static bool bluetooth_page;
-void aurora_bt_draw(int x, int y, int w, int cy);
-void aurora_bt_open(uint64_t ms);
-void aurora_bt_leave(void);
-bool aurora_bt_tick(uint64_t ms);
-void aurora_bt_click(int x, int y);
-void aurora_bt_key(char k);
-static bool wifi_page;                          /* the Wi-Fi segment (aurora_wifi.c) */
-void aurora_wifi_refresh(void); void aurora_wifi_draw(int x, int y, int w, int cy); bool aurora_wifi_click(int px, int py);
-bool aurora_wifi_key(char k); void aurora_wifi_boot(void);
+void aurora_wifi_boot(void);
 
 static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
@@ -351,7 +340,7 @@ static int apply(const struct settings* s, bool boot, const struct settings* old
         if ((e = firewall_on(s->allow_tcp)) < 0) { errors++; snprintf(message, sizeof(message), "Firewall: %s", strerror(-e)); }
     } else if (!boot) firewall_off();
     if (!boot) write_nftables_conf(s);
-    if (!errors) snprintf(message, sizeof(message), "Settings applied.");
+    if (!errors) snprintf(message, sizeof(message), "Network settings applied");
     return errors;
 }
 int aurora_network_apply(void) {
@@ -365,49 +354,41 @@ int aurora_network_apply(void) {
 }
 
 /* ---- status ---- */
-static void line(const char* format, const char* a, const char* b, const char* c) {
-    if (status_count >= 48) return;
-    snprintf(status_lines[status_count++], sizeof(status_lines[0]), format, a ? a : "", b ? b : "", c ? c : "");
-}
+struct link { char name[IFNAMSIZ], mac[18], v4[3][24], v6[4][52]; int v4s, v6s; bool up, running, vpn; };
+static struct link links[8]; static int link_count; static char router4[INET_ADDRSTRLEN], router6[INET6_ADDRSTRLEN], servers[200], domains[120], route_link[IFNAMSIZ];
 static const char* kind_of(const char* name) {
-    if (!strncmp(name, "wg", 2)) return "WireGuard VPN"; if (!strncmp(name, "tun", 3) || !strncmp(name, "tap", 3)) return "tunnel"; return NULL;
+    if (!strncmp(name, "wg", 2)) return "WireGuard VPN";
+    if (!strncmp(name, "tun", 3) || !strncmp(name, "tap", 3)) return "VPN tunnel";
+    if (!strncmp(name, "wl", 2)) return "Wi-Fi";
+    return !strncmp(name, "eth", 3) || !strncmp(name, "en", 2) ? "Ethernet" : "Network";
 }
 static void refresh(void) {
-    status_count = 0;
-    struct ifaddrs* list = NULL; char names[16][IFNAMSIZ]; int name_count = 0;
+    memset(links, 0, sizeof(links)); link_count = 0; router4[0] = router6[0] = servers[0] = domains[0] = route_link[0] = 0;
+    struct ifaddrs* list = NULL;
     if (getifaddrs(&list) == 0) {
         for (struct ifaddrs* i = list; i; i = i->ifa_next) {
-            bool seen = false; for (int k = 0; k < name_count; k++) if (!strcmp(names[k], i->ifa_name)) seen = true;
-            if (!seen && name_count < 16) strcpy(names[name_count++], i->ifa_name);
-        }
-        for (int k = 0; k < name_count; k++) {
-            if (!strcmp(names[k], "lo")) continue;
-            unsigned flags = 0; for (struct ifaddrs* i = list; i; i = i->ifa_next) if (!strcmp(i->ifa_name, names[k])) flags = i->ifa_flags;
-            const char* state = !(flags & IFF_UP) ? "off" : (flags & IFF_RUNNING) ? "connected" : "no link";
-            const char* kind = kind_of(names[k]);
-            char head[64]; snprintf(head, sizeof(head), "%s%s%s", names[k], kind ? "  " : "", kind ? kind : "");
-            line("%s: %s", head, state, NULL);
-            for (struct ifaddrs* i = list; i; i = i->ifa_next) {
-                if (strcmp(i->ifa_name, names[k]) || !i->ifa_addr) continue;
-                char text[INET6_ADDRSTRLEN] = ""; int plen = 0;
-                if (i->ifa_addr->sa_family == AF_INET) {
-                    inet_ntop(AF_INET, &((struct sockaddr_in*)i->ifa_addr)->sin_addr, text, sizeof(text));
-                    if (i->ifa_netmask) { uint32_t m = ntohl(((struct sockaddr_in*)i->ifa_netmask)->sin_addr.s_addr); while (m & 0x80000000U) { plen++; m <<= 1; } }
-                    char t[64]; snprintf(t, sizeof(t), "%s/%d", text, plen); line("    IPv4  %s%s", t, conf.dhcp && !strcmp(names[k], "eth0") ? "  (DHCP)" : "", NULL);
-                } else if (i->ifa_addr->sa_family == AF_INET6) {
-                    struct in6_addr* a = &((struct sockaddr_in6*)i->ifa_addr)->sin6_addr;
-                    inet_ntop(AF_INET6, a, text, sizeof(text));
-                    const char* scope = IN6_IS_ADDR_LINKLOCAL(a) ? "  link-local" : (a->s6_addr[0] & 0xFE) == 0xFC ? "  unique-local" : "  global";
-                    line("    IPv6  %s%s", text, scope, NULL);
-                }
+            if (!strcmp(i->ifa_name, "lo")) continue;
+            struct link* l = NULL; for (int k = 0; k < link_count; k++) if (!strcmp(links[k].name, i->ifa_name)) l = &links[k];
+            if (!l) { if (link_count == 8) continue; l = &links[link_count++]; snprintf(l->name, sizeof(l->name), "%s", i->ifa_name); l->vpn = strstr(kind_of(l->name), "VPN") != NULL;
+                char path[80], mac[32] = ""; snprintf(path, sizeof(path), "/sys/class/net/%s/address", l->name); FILE* f = fopen(path, "r"); if (f) { if (!fgets(mac, sizeof(mac), f)) mac[0] = 0; fclose(f); }
+                mac[strcspn(mac, "\n")] = 0;
+                if (!mac[0]) { struct ifreq q; memset(&q, 0, sizeof(q)); memcpy(q.ifr_name, l->name, IFNAMSIZ); int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0); if (fd >= 0) { if (!ioctl(fd, SIOCGIFHWADDR, &q)) { const unsigned char* m = (const unsigned char*)q.ifr_hwaddr.sa_data; snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]); } close(fd); } }
+                snprintf(l->mac, sizeof(l->mac), "%.17s", mac); }
+            l->up = i->ifa_flags & IFF_UP; l->running = l->up && (i->ifa_flags & IFF_RUNNING); if (!i->ifa_addr) continue;
+            char text[INET6_ADDRSTRLEN] = "";
+            if (i->ifa_addr->sa_family == AF_INET && l->v4s < 3) {
+                int plen = 0; inet_ntop(AF_INET, &((struct sockaddr_in*)i->ifa_addr)->sin_addr, text, sizeof(text));
+                if (i->ifa_netmask) { uint32_t m = ntohl(((struct sockaddr_in*)i->ifa_netmask)->sin_addr.s_addr); while (m & 0x80000000U) { plen++; m <<= 1; } }
+                snprintf(l->v4[l->v4s++], sizeof(l->v4[0]), "%.15s/%d", text, plen);
+            } else if (i->ifa_addr->sa_family == AF_INET6 && l->v6s < 4) {
+                const struct in6_addr* a = &((struct sockaddr_in6*)i->ifa_addr)->sin6_addr; inet_ntop(AF_INET6, a, text, sizeof(text)); snprintf(l->v6[l->v6s++], sizeof(l->v6[0]), "%s%s", text, IN6_IS_ADDR_LINKLOCAL(a) ? " (local)" : "");
             }
         }
         freeifaddrs(list);
     }
     FILE* f = fopen("/proc/net/route", "r");
     if (f) {
-        char l[256]; while (fgets(l, sizeof(l), f)) { char ifn[32]; unsigned dst, gw; if (sscanf(l, "%31s %x %x", ifn, &dst, &gw) == 3 && dst == 0) {
-            struct in_addr g = {gw}; char t[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &g, t, sizeof(t)); line("Default IPv4 route: via %s dev %s", t, ifn, NULL); } }
+        char l[256]; while (fgets(l, sizeof(l), f)) { char ifn[32]; unsigned dst, gw; if (sscanf(l, "%31s %x %x", ifn, &dst, &gw) == 3 && dst == 0 && !router4[0]) { struct in_addr g = {gw}; inet_ntop(AF_INET, &g, router4, sizeof(router4)); snprintf(route_link, sizeof(route_link), "%.15s", ifn); } }
         fclose(f);
     }
     f = fopen("/proc/net/ipv6_route", "r");
@@ -417,99 +398,110 @@ static void refresh(void) {
             if (sscanf(l, "%32s %2s %32s %2s %32s %x %x %x %x %31s", dst, dplen, src, splen, next, &metric, &refs, &use, &flags, ifn) == 10 &&
                 !strcmp(dst, "00000000000000000000000000000000") && !strcmp(dplen, "00") && strcmp(ifn, "lo")) {
                 struct in6_addr a; for (int i = 0; i < 16; i++) { unsigned v; sscanf(next + 2 * i, "%2x", &v); a.s6_addr[i] = (uint8_t)v; }
-                char t[INET6_ADDRSTRLEN]; inet_ntop(AF_INET6, &a, t, sizeof(t)); line("Default IPv6 route: via %s dev %s", t, ifn, NULL); break;
+                inet_ntop(AF_INET6, &a, router6, sizeof(router6)); break;
             }
         }
         fclose(f);
     }
     f = fopen("/etc/resolv.conf", "r");
-    if (f) { char l[256]; while (fgets(l, sizeof(l), f)) { l[strcspn(l, "\r\n")] = 0; if (!strncmp(l, "nameserver ", 11)) line("DNS server: %s", l + 11, NULL, NULL); else if (!strncmp(l, "search ", 7)) line("Search domains: %s", l + 7, NULL, NULL); } fclose(f); }
+    if (f) {
+        char l[256]; while (fgets(l, sizeof(l), f)) { l[strcspn(l, "\r\n")] = 0; size_t n = strlen(servers); if (!strncmp(l, "nameserver ", 11)) snprintf(servers + n, sizeof(servers) - n, "%s%s", n ? ", " : "", l + 11); else if (!strncmp(l, "search ", 7)) snprintf(domains, sizeof(domains), "%s", l + 7); }
+        fclose(f);
+    }
     refreshed_ms = now_ms();
 }
 
-/* ---- the window ---- */
-#define ROW 22
-#define FIELDS 4
-#define TOGGLES 3
-static int field_y[FIELDS], toggle_y[TOGGLES], apply_y, apply_x;
-static char* field_text(int i) { return i == 0 ? conf.static4 : i == 1 ? conf.static6 : i == 2 ? conf.dns : conf.allow_tcp; }
-static unsigned field_size(int i) { return i == 0 ? sizeof(conf.static4) : i == 1 ? sizeof(conf.static6) : i == 2 ? sizeof(conf.dns) : sizeof(conf.allow_tcp); }
-static void draw(int id, int ccx, int ccy, int ccw, int cch) {
-    (void)ccx; (void)ccy; (void)ccw; (void)cch;
-    int x, y, w, h; if (!appui_content(id, &x, &y, &w, &h)) return;
-    appui_px_fill(x, y, w, h, APPUI_BG);
-    int cx = x + 18, cy = y + 14;
-    appui_px_text(cx, cy, "Network", APPUI_F_TITLE, APPUI_TEXT);
-    static const char* const segments[3] = {"Wired", "Wi-Fi", "Bluetooth"}; appui_px_segment(x + w - 320, cy, 300, 26, segments, 3, bluetooth_page ? 2 : wifi_page ? 1 : 0);
-    cy += 34;
-    if (bluetooth_page) { aurora_bt_draw(x, y, w, cy); return; }
-    if (wifi_page) { aurora_wifi_draw(x, y, w, cy); return; }
-    appui_px_card(cx - 8, cy - 6, w - 20, ROW * (status_count > 12 ? 12 : status_count) + 16, 10, APPUI_PANEL);
-    for (int i = 0; i < status_count && i < 12; i++) { appui_px_text(cx, cy, status_lines[i], i && status_lines[i][0] == ' ' ? APPUI_F_SMALL : APPUI_F_BODY, status_lines[i][0] == ' ' ? APPUI_SUBTLE : APPUI_TEXT); cy += ROW; }
-    cy += 24;
-    const char* toggles[TOGGLES] = {"Automatic IPv4 (DHCP)", "Automatic IPv6 (router advertisements)", "Firewall (block unsolicited inbound traffic)"};
-    bool values[TOGGLES] = {conf.dhcp, conf.slaac, conf.firewall};
-    for (int i = 0; i < TOGGLES; i++) {
-        toggle_y[i] = cy - y; appui_px_text(cx, cy + 3, toggles[i], APPUI_F_BODY, APPUI_TEXT); appui_px_toggle(x + w - 70, cy, values[i]); cy += 32;
-    }
-    const char* labels[FIELDS] = {"Static IPv4 (address/prefix gateway)", "Static IPv6 (address/prefix gateway)", "DNS servers, IPv4 or IPv6 (empty: automatic)",
-                                  "Allowed inbound TCP ports"};
-    for (int i = 0; i < FIELDS; i++) {
-        appui_px_text(cx, cy, labels[i], APPUI_F_SMALL, i == 0 && conf.dhcp ? APPUI_FAINT : APPUI_SUBTLE); cy += 18;
-        field_y[i] = cy - y; appui_px_field(cx, cy, w - 40, 28, field_text(i), focus == i); cy += 38;
-    }
-    apply_x = w - 140; apply_y = cy - y; appui_px_button(x + apply_x, cy, 110, 30, "Apply", true);
-    if (message[0]) appui_px_text(cx, cy + 8, message, APPUI_F_SMALL, strstr(message, "fail") || strstr(message, ":") ? APPUI_ORANGE : APPUI_GREEN);
+/* ---- the page ---- */
+enum { DHCP = 1, SLAAC, WALL, FIELD, APPLY, UNDO };
+enum { ADDRESS4, ROUTER4, ADDRESS6, ROUTER6, DNS, PORTS, FIELDS };
+static struct ui_edit fields[FIELDS]; static int focus = -1; static bool edited;
+static void split(const char* pair, struct ui_edit* a, struct ui_edit* b) { char text[120]; snprintf(text, sizeof(text), "%s", pair); char* gap = strchr(text, ' '); if (gap) { *gap++ = 0; while (*gap == ' ') gap++; } ui_edit_set(a, text); ui_edit_set(b, gap ? gap : ""); }
+static void fill(void) { split(conf.static4, &fields[ADDRESS4], &fields[ROUTER4]); split(conf.static6, &fields[ADDRESS6], &fields[ROUTER6]); ui_edit_set(&fields[DNS], conf.dns); ui_edit_set(&fields[PORTS], conf.allow_tcp); edited = false; }
+static bool valid(int family, const char* text, bool prefix) {   /* "" is fine */
+    char copy[80]; if (!text[0]) return true; if (strlen(text) >= sizeof(copy)) return false;
+    strcpy(copy, text); char* slash = strchr(copy, '/'); if (slash) { if (!prefix) return false; *slash = 0; char* end; long n = strtol(slash + 1, &end, 10); if (*end || end == slash + 1 || n < 1 || n > (family == AF_INET ? 32 : 128)) return false; }
+    struct in6_addr a; return inet_pton(family, copy, &a) == 1;
 }
+static const char* fault(void) {   /* what is wrong with the fields that are shown */
+    if (!conf.dhcp && !valid(AF_INET, fields[ADDRESS4].text, true)) return "The IPv4 address looks like 192.168.1.20/24.";
+    if (!conf.dhcp && !valid(AF_INET, fields[ROUTER4].text, false)) return "The IPv4 router looks like 192.168.1.1.";
+    if (!conf.dhcp && fields[ROUTER4].text[0] && !fields[ADDRESS4].text[0]) return "The router needs an IPv4 address of this computer as well.";
+    if (!valid(AF_INET6, fields[ADDRESS6].text, true)) return "The IPv6 address looks like 2001:db8::20/64.";
+    if (!valid(AF_INET6, fields[ROUTER6].text, false)) return "The IPv6 router looks like fe80::1.";
+    if (fields[ROUTER6].text[0] && !fields[ADDRESS6].text[0]) return "The router needs an IPv6 address of this computer as well.";
+    char list[1024]; snprintf(list, sizeof(list), "%s", fields[DNS].text);
+    for (char* save = NULL, *t = strtok_r(list, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) if (strncmp(t, "search=", 7) && !valid(AF_INET, t, false) && !valid(AF_INET6, t, false)) return "DNS servers are addresses, for example 1.1.1.1, 2606:4700:4700::1111.";
+    snprintf(list, sizeof(list), "%s", fields[PORTS].text);
+    for (char* save = NULL, *t = strtok_r(list, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) { char* end; long n = strtol(t, &end, 10); if (*end || n < 1 || n > 65535) return "Ports are numbers from 1 to 65535, for example 22, 80."; }
+    return NULL;
+}
+static bool join(char* out, size_t size, const struct ui_edit* a, const struct ui_edit* b) { return (size_t)snprintf(out, size, "%s%s%s", a->text, b->text[0] ? " " : "", b->text) < size; }
 static void apply_now(void) {
-    message[0] = 0;
-    struct settings old = {true, false, "", "", "22", true, ""}; load_settings(&old);   /* what is replaced */
-    if (save_settings(&conf)) apply(&conf, false, &old);
-    refresh();
+    const char* wrong = fault(); if (wrong) { settings_message(wrong); return; }
+    struct settings next = conf; bool fits = join(next.static4, sizeof(next.static4), &fields[ADDRESS4], &fields[ROUTER4]) && join(next.static6, sizeof(next.static6), &fields[ADDRESS6], &fields[ROUTER6]) &&
+        (size_t)snprintf(next.dns, sizeof(next.dns), "%s", fields[DNS].text) < sizeof(next.dns) && (size_t)snprintf(next.allow_tcp, sizeof(next.allow_tcp), "%s", fields[PORTS].text) < sizeof(next.allow_tcp);
+    if (!fits) { settings_message("One of the fields is too long."); return; }
+    message[0] = 0; struct settings old = {true, false, "", "", "22", true, ""}; load_settings(&old);   /* what is replaced */
+    conf = next; if (save_settings(&conf)) apply(&conf, false, &old);
+    printf("[64] NETWORK SETTINGS SAVED dhcp=%d static4=%s slaac=%d static6=%s dns=%s firewall=%d allow_tcp=%s %s\n", conf.dhcp, conf.static4, conf.slaac, conf.static6, conf.dns, conf.firewall, conf.allow_tcp, message); fflush(stdout);
+    settings_message(message); fill(); focus = -1; refresh();
 }
-static void click(int id, int px, int py) {
-    (void)id; int w = 0, h = 0, x, y; appui_content(win, &x, &y, &w, &h);
-    if (py >= 14 && py < 40 && px >= w - 320 && px < w - 20) {
-        bool was_bt = bluetooth_page;
-        bluetooth_page = px >= w - 120;
-        wifi_page = !bluetooth_page && px >= w - 220;
-        if (was_bt && !bluetooth_page) aurora_bt_leave();
-        if (bluetooth_page && !was_bt) aurora_bt_open(now_ms());
-        if (wifi_page) aurora_wifi_refresh();
-        return;
+static int entry(int x, int y, int w, const char* label, const char* detail, int field, const char* hint, bool dim) {
+    int fw = w > 520 ? 290 : 230; set_line(x, y, w); set_row(x, y, w, SET_ROW, label, detail, fw); ui_entry(UI_ID(FIELD, field), x + w - 12 - fw, y + 9, fw, 32, &fields[field], focus == field && !dim, hint, 0, 0); return y + SET_ROW;
+}
+static int fact(int x, int y, int w, const char* label, const char* value, bool first) {
+    if (!first) set_line(x, y, w);
+    ui_txt(x + 16, y + 20, label, 13, 0, UI_SUB); int vw = ui_txt_w(value, 13, 0), room = w - 32 - 140; ui_txt_fit(x + w - 16 - (vw < room ? vw : room), y + 20, room, value, 13, 0, UI_TEXT); return y + 40;
+}
+static int connection(int x, int y, int w, const struct link* l) {
+    bool on = l->running, main = !strcmp(l->name, route_link); const char* kind = kind_of(l->name); char title[80], text[120]; snprintf(title, sizeof(title), "%s", kind);
+    snprintf(text, sizeof(text), "%s", !l->up ? "Switched off" : !on ? (l->vpn ? "Not connected" : "No cable or no signal") : l->v4s || l->v6s ? (main ? "Connected to the internet" : "Connected") : "Connected, waiting for an address");
+    int rows = 1 + (l->v4s > 0) + (main && router4[0]) + (main && router6[0]) + (main && servers[0]) + (main && domains[0]) + (l->mac[0] != 0); int six = l->v6s ? 40 + (l->v6s - 1) * 20 : 0; ui_card(x, y, w, 76 + (rows - 1) * 40 + six + 4);
+    set_badge(x + 16, y + 18, 40, l->vpn ? G_SHIELD : !strncmp(l->name, "wl", 2) ? G_WIFI : G_CABLE, on ? 0x34C759 : 0x64697A); ui_txt_fit(x + 70, y + 28, w - 160, title, 15, 1, UI_TEXT);
+    ui_dot(x + 74, y + 49, 4, on && (l->v4s || l->v6s) ? UI_GREEN : on ? UI_ORANGE : UI_FAINT); ui_txt_fit(x + 85, y + 49, w - 175, text, 12, 0, UI_SUB); ui_txt_r(x + w - 16, y + 38, l->name, 12, 0, UI_FAINT); y += 76;
+    char all[200] = ""; for (int i = 0; i < l->v4s; i++) snprintf(all + strlen(all), sizeof(all) - strlen(all), "%s%s", i ? ", " : "", l->v4[i]); if (all[0]) y = fact(x, y, w, "IPv4 address", all, false);
+    if (main && router4[0]) y = fact(x, y, w, "Router", router4, false);
+    if (l->v6s) { set_line(x, y, w); for (int i = 0; i < l->v6s; i++) fact(x, y + i * 20, w, i ? "" : l->v6s > 1 ? "IPv6 addresses" : "IPv6 address", l->v6[i], true); y += 40 + (l->v6s - 1) * 20; }
+    if (main && router6[0]) y = fact(x, y, w, "IPv6 router", router6, false);
+    if (main && servers[0]) y = fact(x, y, w, "DNS servers", servers, false);
+    if (main && domains[0]) y = fact(x, y, w, "Search domains", domains, false);
+    if (l->mac[0]) y = fact(x, y, w, "Hardware address", l->mac, false);
+    return y + 4;
+}
+static int draw(int x, int y, int w) {
+    if (!link_count) { ui_empty(x + w / 2, y + 100, G_CABLE, "No network device", "Connect a cable or a USB network adapter."); y += 190; }
+    for (int i = 0; i < link_count; i++) y = connection(x, y, w, &links[i]) + 14;
+    y += 12; int right = x + w - 16; char text[80];
+    y = set_head(x, y, w, "IPv4", NULL); ui_card(x, y, w, (conf.dhcp ? 1 : 3) * SET_ROW); set_row(x, y, w, SET_ROW, "Automatic", conf.dhcp ? "The router gives this computer its address (DHCP)" : "Off: the address below is used", 44); ui_switch(UI_ID(DHCP, 0), right - 38, y + 14, conf.dhcp, 0); y += SET_ROW;
+    if (!conf.dhcp) { y = entry(x, y, w, "Address", NULL, ADDRESS4, "192.168.1.20/24", false); y = entry(x, y, w, "Router", NULL, ROUTER4, "192.168.1.1", false); }
+    y = set_head(x, y + SET_GAP, w, "IPv6", NULL); ui_card(x, y, w, 3 * SET_ROW); set_row(x, y, w, SET_ROW, "Automatic", "The router announces the addresses", 44); ui_switch(UI_ID(SLAAC, 0), right - 38, y + 14, conf.slaac, 0); y += SET_ROW;
+    y = entry(x, y, w, "Address", conf.slaac ? "In addition, if you need one" : NULL, ADDRESS6, conf.slaac ? "None" : "2001:db8::20/64", false); y = entry(x, y, w, "Router", NULL, ROUTER6, "None", false);
+    y = set_head(x, y + SET_GAP, w, "Names and safety", NULL); ui_card(x, y, w, (conf.firewall ? 3 : 2) * SET_ROW); int fw = w > 520 ? 290 : 230; set_row(x, y, w, SET_ROW, "DNS servers", "They turn names into addresses", fw); ui_entry(UI_ID(FIELD, DNS), x + w - 12 - fw, y + 9, fw, 32, &fields[DNS], focus == DNS, "Automatic", 0, 0); y += SET_ROW;
+    set_line(x, y, w); set_row(x, y, w, SET_ROW, "Firewall", conf.firewall ? "On: nobody reaches this computer unasked" : "Off: every connection from outside is accepted", 44); ui_switch(UI_ID(WALL, 0), right - 38, y + 14, conf.firewall, 0); y += SET_ROW;
+    if (conf.firewall) { snprintf(text, sizeof(text), "TCP ports that are let in"); y = entry(x, y, w, "Exceptions", text, PORTS, "None", false); }
+    if (edited) { const char* wrong = fault(); y += 16; int bw = ui_button_w("Apply", 0) + 24, uw = ui_button_w("Undo", 0); ui_button(UI_ID(APPLY, 0), x + w - bw, y, bw, 34, "Apply", 0, UI_PRIMARY | (wrong ? UI_OFF : 0)); ui_button(UI_ID(UNDO, 0), x + w - bw - 10 - uw, y, uw, 34, "Undo", 0, 0); if (wrong) { ui_glyph(G_WARN, x + 2, y + 9, 16, UI_ORANGE); ui_txt_fit(x + 26, y + 17, w - bw - uw - 50, wrong, 12, 0, UI_ORANGE); } y += 34; }
+    return y;
+}
+static void click(int id, int x, int y) {
+    (void)y; int i = UI_INDEX(id), was = focus; focus = -1;
+    switch (UI_KIND(id)) {
+    case FIELD: focus = i; if (was != i) app_redraw(); ui_edit_click(&fields[i], id, x); break;
+    case DHCP: conf.dhcp = !conf.dhcp;
+        if (!conf.dhcp && !fields[ADDRESS4].text[0]) for (int k = 0; k < link_count; k++) if (!strcmp(links[k].name, "eth0") && links[k].v4s) { ui_edit_set(&fields[ADDRESS4], links[k].v4[0]); ui_edit_set(&fields[ROUTER4], !strcmp(route_link, "eth0") ? router4 : ""); }   /* stay connected: start with the present address */
+        apply_now(); break;
+    case SLAAC: conf.slaac = !conf.slaac; apply_now(); break;
+    case WALL: conf.firewall = !conf.firewall; apply_now(); break;
+    case APPLY: apply_now(); break;
+    case UNDO: fill(); break;
     }
-    if (bluetooth_page) { aurora_bt_click(px, py); return; }
-    if (wifi_page) { aurora_wifi_click(px, py); aurora_wifi_refresh(); return; }
-    for (int i = 0; i < TOGGLES; i++) if (py >= toggle_y[i] && py < toggle_y[i] + 22 && px >= w - 70 && px < w - 30) {
-        if (i == 0) conf.dhcp = !conf.dhcp; else if (i == 1) conf.slaac = !conf.slaac; else conf.firewall = !conf.firewall;
-        apply_now(); return;
-    }
-    focus = -1;
-    for (int i = 0; i < FIELDS; i++) if (py >= field_y[i] && py < field_y[i] + 28) focus = i;
-    if (py >= apply_y && py < apply_y + 30 && px >= apply_x && px < apply_x + 110) apply_now();
 }
-static void key(int id, char k) {
-    (void)id;
-    if (bluetooth_page) { aurora_bt_key(k); return; }
-    if (wifi_page) { aurora_wifi_key(k); return; }
-    if (k == '\t') { focus = (focus + 1) % FIELDS; return; }
-    if (focus < 0) return;
-    char* t = field_text(focus); size_t n = strlen(t);
-    if (k == '\n') { apply_now(); return; }
-    if (k == '\b' || k == 127) { if (n) t[n - 1] = 0; return; }
-    if ((unsigned char)k >= 32 && (unsigned char)k < 127 && n + 1 < field_size(focus)) { t[n] = k; t[n + 1] = 0; }
+static bool key(uint32_t sym, unsigned mods, const char* utf8) {
+    static const int order[FIELDS] = {ADDRESS4, ROUTER4, ADDRESS6, ROUTER6, DNS, PORTS}; if (focus < 0) return false;
+    if (sym == XKB_KEY_Escape) { focus = -1; return true; }
+    if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (edited) apply_now(); else focus = -1; return true; }
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) { int step = sym == XKB_KEY_Tab ? 1 : FIELDS - 1, at = 0; while (order[at] != focus) at++; do at = (at + step) % FIELDS; while ((conf.dhcp && order[at] <= ROUTER4) || (!conf.firewall && order[at] == PORTS)); focus = order[at]; ui_edit_all(&fields[focus]); return true; }
+    char before[1024]; strcpy(before, fields[focus].text); bool used = ui_edit_key(&fields[focus], sym, mods, utf8); if (strcmp(before, fields[focus].text)) edited = true; return used;
 }
-int aurora_network_open(void) {
-    load_settings(&conf); refresh();
-    win = window_create("Network", 40, 2, 76, 50, draw, key);
-    if (win >= 0) window_set_on_click(win, click);
-    return win;
-}
-bool aurora_network_tick(void) {
-    if (win < 0) return false;
-    if (bluetooth_page) return aurora_bt_tick(now_ms());
-    if (now_ms() - refreshed_ms < 3000) return false;
-    refresh();
-    if (wifi_page) aurora_wifi_refresh();
-    return true;
-}
+static void enter(void) { load_settings(&conf); fill(); focus = -1; refresh(); }
+static bool tick(void) { if (now_ms() - refreshed_ms < 3000) return false; refresh(); return true; }
+const struct settings_page settings_network = {"network", "Network", G_CABLE, 0x5AC8FA, "ethernet cable internet ip address dhcp dns router firewall ipv6 vpn", enter, NULL, draw, NULL, click, NULL, key, tick};

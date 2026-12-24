@@ -4,6 +4,35 @@ Previous handoffs are preserved at `handoff/notes/HANDOFF_BEFORE_DOWNLOADS.md`
 and `handoff/notes/HANDOFF_BEFORE_DAILYUSE.md`. The ws_* trees are historical snapshots;
 **do not apply their merge recipe again**.
 
+## New interface of the built-in applications (2026-12-23)
+
+All applications in `/usr/bin/aurora-app` (Files, Notes, Terminal, Calendar, Calculator, Paint, Minesweeper, Photos,
+Activity Monitor, Desktop Help, Nexus Home, System Settings, the file, package and password dialogs, Notifications,
+Clipboard), Software and the lock screen were drawn again with one toolkit.
+
+- **`aurora_ui.c/.h`** is that toolkit: immediate mode, anti-aliased text, icons, buttons, fields, menus, questions,
+  scrolling. What the pointer is over comes from the same call that draws it (`ui_hot`, `ui_at`), so a hit area cannot
+  differ from the picture. `aurora_host.h` is what `aurora_app.c` gives the applications (window, clipboard, processes),
+  `aurora_apps.h` lists them. One application is one file: `aurora_<name>.c`.
+- **Windows** are ARGB surfaces with their own header (52 px) and a 40 px transparent margin for the shadow
+  (`xdg_surface.set_window_geometry`). `desktop.c` places, snaps, clamps and logs the visible corner (`corner_x`,
+  `corner_y`); the buffer starts 40 px further out.
+- **Shared parts**: `aurora_area.c` (text with undo and selection), `aurora_vt.c` (terminal screen), `aurora_filekit.c`
+  (lists and icons of files, also in the file dialog), `aurora_pictures.c` (decoding outside the interface),
+  `aurora_launch.c` (which program opens a file).
+- **The crash**: Aurora announces `wl_seat` 5, but the pointer listener of the applications had no functions for the events
+  that came with version 5 (`axis_source`, `axis_stop`, `axis_discrete`). libwayland ends a program that gets such an
+  event, so every built-in application died at the first turn of the wheel. The listeners of all clients in the tree
+  (`aurora_app.c` and the test programs) have them now.
+- **Slow Chrome**: a launcher started by Task Scheduler runs with a low CPU, memory and disk priority, and QEMU inherits it;
+  a disk request of the guest then takes 1-17 ms instead of 0.2 ms. `build.py unthrottle` sets the normal priorities.
+- **Clipboard**: a copied text stays when its program closes (`aurora_clipboard_source_gone`).
+- `kernel/macui.c` and `kernel/appui.c` are shared with the 32-bit kernel, which still builds.
+
+Tests: `tests/test_aurora_apps.py` opens every application, takes a screenshot, gives it random input and closes it.
+`tests/test_aurora_models.py`, `_notes`, `_photos`, `_files_history` and `_archive` run without a desktop.
+`tests/test_aurora_desktop.py` still clicks at the positions of the old windows and needs its pinned disk.
+
 ## Kernel I/O and wake-up speed; larger disks after System Upgrade (2026-12-22)
 
 Measured on one PC (QEMU/WHPX, 4 vCPUs, 4 GB), the previous main with QEMU's APIC against this tree:
@@ -1754,7 +1783,7 @@ core updates (kernel + Aurora + UEFI loader) come as signed bundles into A/B slo
   (`lpadmin -p X -v ipp://host/ipp/print -m everywhere`). Printing from Chrome (the desktop's
   `/nexus/chrome-desktop.args`), Firefox (Mozilla's release, as NexusOS ships it) and LibreOffice Writer print dialogs
   reaches a network printer with the document's text.
-- **Software app** (`software_ui.c` -> `/usr/bin/nexus-software`, Aurora app 47 / Spotlight "Software"): search,
+- **Software app** (`nexus_software.c` -> `/usr/bin/nexus-software`, Aurora app 47 / Spotlight "Software"): search,
   install, remove, Installed filter, Updates (Check for updates, Update all) with progress; changes run
   `sudo /usr/lib/nexus/nexus-pkg-helper` with the user's password (wrong password refused and logged).
 - **Core updates**: `arch/x86_64/update_bundle.py keygen|build|show` (format in its header: tar with MANIFEST, an

@@ -1,53 +1,68 @@
-/* Guest-only fixture. Run as /sbin/init on a disposable image. */
-#define _GNU_SOURCE
-#undef NDEBUG
-#include <assert.h>
-#include "../arch/x86_64/aurora_extra.c"
-void aurora_child_disconnect(void) { abort(); }
-bool window_content_px(int id,int *x,int *y,int *w,int *h) {
-    (void)id;(void)x;(void)y;(void)h;if(w)*w=752;return true;
-}
-int places_click(int x,int y,char *folder,size_t size,char *note,size_t cap) {
-    (void)x;(void)y;(void)note;(void)cap;snprintf(folder,size,"%s",home_dir());return 1;
-}
-static void press(unsigned code){files_key(0,(char)code);}
-static void enter(const char *s){while(*s)press((unsigned char)*s++);press('\n');}
+/* Aurora Files: the real application on a window host in memory (aurora_app_host.h), with real folders under /tmp.
+ * Runs as /sbin/init of a disposable image (tests/test_aurora_files_history.py). */
+#define HOST_RECORDS_STARTS
+#include "aurora_app_host.h"
+#include "../arch/x86_64/aurora_files.c"
 
+static int named(const char* name) { for (int i = 0; i < item_count; i++) if (!strcmp(items[i].name, name)) return i; return -1; }
+static bool exists(const char* path) { struct stat st; return !lstat(path, &st); }
+static void put(const char* path, const char* text) { int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600); assert(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && !close(fd)); }
+static void wanted(const char* path) { h_key(XKB_KEY_l, APP_CTRL); assert(location_focus); h_key(XKB_KEY_a, APP_CTRL); h_type(path); h_type("\n"); }
+static void find_text(int where, const char* text) { h_key(where ? XKB_KEY_g : XKB_KEY_f, APP_CTRL); if (where) h_press(UI_ID(SCOPE, where)); h_key(XKB_KEY_a, APP_CTRL); h_type(text); h_settle(!walk.on); }
+#define ITEM_OF(name) UI_ID(ITEM, named(name))
+
+static void navigation(const char* home) {
+    char at[PATH_MAX];
+    assert(item_count == 3 && !strcmp(items[0].name, "B side") && !strcmp(items[1].name, "zebra") && !strcmp(items[2].name, "alpha"));
+    h_press_twice(ITEM_OF("zebra")); assert(!item_count && visit_at == 1);
+    h_press(UI_ID(BACK, 0)); assert(!strcmp(folder, home) && visit_at == 0 && current == 1);       /* the folder we came from is chosen */
+    h_press(UI_ID(BACK, 1)); assert(!item_count && visit_at == 1);
+    h_key(XKB_KEY_BackSpace, 0); assert(!strcmp(folder, home) && current == 1);
+    h_key(XKB_KEY_Left, APP_ALT); assert(!item_count); h_key(XKB_KEY_Right, APP_ALT); assert(item_count == 3);
+    wanted("~/here/B side"); snprintf(at, sizeof(at), "%s/B side", home); assert(!location_focus && !strcmp(folder, at) && !item_count);
+    wanted("/no/such/folder"); assert(!strcmp(folder, at) && message_bad); h_key(XKB_KEY_Escape, 0); h_key(XKB_KEY_Escape, 0);
+    wanted(home); assert(item_count == 3);
+    for (int i = 0; i < HISTORY; i++) { wanted("~/here/B side"); wanted(home); }
+    assert(visit_count == HISTORY && visit_at == HISTORY - 1);
+}
+static void searching(void) {
+    char block[8192]; memset(block, 'x', sizeof(block));
+    find_text(0, "ALP"); assert(item_count == 1 && named("alpha") == 0); h_key(XKB_KEY_Escape, 0); assert(item_count == 3 && !search.text[0]);
+    find_text(2, "hello"); assert(item_count == 1 && named("alpha") == 0); h_press(SEARCH_CLEAR << 16); assert(item_count == 3);
+    int fd = open("alpha", O_WRONLY | O_APPEND); assert(fd >= 0); for (int i = 0; i < 32; i++) assert(write(fd, block, sizeof(block)) == (ssize_t)sizeof(block)); assert(!close(fd));
+    fd = open("alpha", O_WRONLY | O_APPEND); assert(fd >= 0 && write(fd, "outside", 7) == 7 && !close(fd));
+    find_text(2, "outside"); assert(!item_count);                    /* beyond the part of a file that is searched */
+    h_key(XKB_KEY_Escape, 0); fd = open("alpha", O_WRONLY | O_TRUNC); assert(fd >= 0 && write(fd, "hello", 5) == 5 && !close(fd)); h_key(XKB_KEY_F5, 0); h_key(XKB_KEY_Escape, 0); assert(item_count == 3);
+}
+static void changes(const char* home) {
+    char at[PATH_MAX], bin[PATH_MAX];
+    h_press(ITEM_OF("alpha")); assert(marked_count() == 1); h_key(XKB_KEY_c, APP_CTRL); assert(clip_count == 1 && !clip_cut && host.clipboard && strstr(host.clipboard, "alpha"));
+    h_key(XKB_KEY_v, APP_CTRL); h_settle(!job.kind); assert(named("alpha (2)") >= 0 && item_count == 4);        /* a copy beside the original gets a free name */
+    h_press(ITEM_OF("alpha (2)")); h_key(XKB_KEY_F2, 0); assert(ui_asking()); h_key(XKB_KEY_a, APP_CTRL); h_type("beta\n"); assert(!ui_asking() && exists("beta") && !exists("alpha (2)") && current == named("beta"));
+    h_key(XKB_KEY_F2, 0); h_key(XKB_KEY_a, APP_CTRL); h_type("alpha\n"); assert(exists("beta") && exists("alpha") && message_bad);     /* never over another item */
+    h_key(XKB_KEY_Escape, 0); h_key(XKB_KEY_z, APP_CTRL); h_settle(exists("alpha (2)")); assert(!exists("beta"));
+    h_press(ITEM_OF("alpha (2)")); h_key(XKB_KEY_x, APP_CTRL); assert(clip_cut); wanted("~/here/B side"); h_key(XKB_KEY_v, APP_CTRL); h_settle(!job.kind); assert(named("alpha (2)") == 0 && !exists("alpha (2)")); wanted(home);
+    int x, y, to_x, to_y; h_frame(); assert(h_find(ITEM_OF("alpha"), &x, &y) && h_find(ITEM_OF("zebra"), &to_x, &to_y)); h_drag_to(x, y, to_x, to_y); h_settle(!job.kind); assert(!exists("alpha") && exists("zebra/alpha"));       /* dropped on a folder: moved */
+    h_key(XKB_KEY_z, APP_CTRL); h_settle(exists("alpha")); assert(!exists("zebra/alpha"));
+    h_press(ITEM_OF("alpha")); h_key(XKB_KEY_Delete, 0); h_settle(!exists("alpha")); trash_folder(bin, sizeof(bin), "files"); assert(snprintf(at, sizeof(at), "%s/alpha", bin) > 0 && exists(at));
+    h_key(XKB_KEY_b, APP_CTRL); assert(trash_shown && item_count == 1 && !strcmp(items[0].origin, home)); h_press(UI_ID(ITEM, 0)); h_key(XKB_KEY_Return, 0); h_settle(exists("alpha")); assert(!item_count);
+    wanted(home); h_press(ITEM_OF("alpha")); h_key(XKB_KEY_Delete, 0); h_settle(!exists("alpha")); h_key(XKB_KEY_b, APP_CTRL); h_frame(); h_press(EMPTY << 16); assert(ui_asking()); h_type("\n"); h_settle(!item_count && !job.kind); assert(!exists(at)); wanted(home);
+}
+static void opening(const char* home) {
+    char expected[PATH_MAX + 64]; const char* const package[] = {"HELLO.DEB", "hello_mixed.DeB", "hello_long.deb"};
+    for (int i = 0; i < 3; i++) {
+        put(package[i], "!<arch>\n"); h_key(XKB_KEY_F5, 0); h_press_twice(ITEM_OF(package[i])); assert(snprintf(expected, sizeof(expected), "|/bin/xdg-open|%s/%s", home, package[i]) > 0 && !strcmp(h_started, expected)); assert(!unlink(package[i]));
+    }
+    put("words.txt", "hello\n"); h_key(XKB_KEY_F5, 0); h_press_twice(ITEM_OF("words.txt")); assert(snprintf(expected, sizeof(expected), "|aurora|notes|%s/words.txt", home) > 0 && !strcmp(h_started, expected)); assert(!unlink("words.txt"));
+    int before = h_starts; if (mkfifo("pipe", 0600)) { assert(errno == EPERM || errno == EOPNOTSUPP); return; }        /* FAT32 has no pipes */
+    h_key(XKB_KEY_F5, 0); h_press_twice(ITEM_OF("pipe")); assert(h_starts == before && message_bad); assert(!unlink("pipe")); h_key(XKB_KEY_F5, 0);
+}
 int main(void) {
-    char temp[]="/tmp/history-XXXXXX"; assert(mkdtemp(temp));
-    assert(!setenv("HOME",temp,1)&&!chdir(temp));
-    assert(!mkdir("zebra",0700)&&!mkdir("B side",0700));
-    int fd=open("alpha",O_CREAT|O_EXCL|O_WRONLY,0600);
-    assert(fd>=0&&write(fd,"hello",5)==5&&!close(fd));
-    strcpy(path,temp);files_refresh();
-    assert(entry_count==3&&folder_count==2&&!strcasecmp(entries[0],"B side")&&!strcasecmp(entries[1],"zebra"));
-    press(0x81);press('\n');assert(!entry_count&&visit_at==1);
-    files_click(0,PLACES_WIDTH+20,80);assert(!strcmp(path,temp)&&selected==1&&visit_at==0);
-    files_click(0,PLACES_WIDTH+90,80);assert(!entry_count&&visit_at==1);
-    press('\b');assert(!strcmp(path,temp)&&selected==1);
-    press(0x82);assert(!entry_count);press(0x83);assert(selected==1);
-    press(7);enter("hello");assert(entry_count==1&&!strcasecmp(entries[0],"alpha"));
-    press(12);enter("alpha");assert(file_prompt==F_LOCATION&&!strcmp(path,temp)&&file_content&&entry_count==1);
-    press(27);assert(file_content&&entry_count==1&&strstr(message,"matches"));
-    press(27);assert(entry_count==3);
-    /* A match beyond the content scan limit is deliberately omitted. */
-    char block[8192];memset(block,'x',sizeof(block));
-    fd=open("alpha",O_WRONLY|O_APPEND);assert(fd>=0);
-    for(int i=0;i<32;i++)assert(write(fd,block,sizeof(block))==(ssize_t)sizeof(block));
-    assert(write(fd,"outside",7)==7&&!close(fd));
-    press(7);enter("outside");assert(!entry_count&&strstr(message,"256 KiB"));
-    press(27);assert(entry_count==3);
-    files_click(0,PLACES_WIDTH+240,80);assert(file_prompt==F_LOCATION);enter("~/B side");
-    assert(!file_prompt&&!entry_count);press(0x82);assert(entry_count==3);
-    press(12);enter("zebra");assert(!entry_count&&visit_at+1==visit_count);
-    press(0x83);assert(!entry_count);press(0x87);assert(entry_count==3);
-    assert(!rmdir("zebra"));unsigned index=visit_at;
-    press(0x82);assert(!strcmp(path,temp)&&visit_at==index);
-    press(18);assert(entry_count==2);
-    for(unsigned i=0;i<FILE_HISTORY;i++){press(12);enter("B side");files_click(0,8,32);}
-    assert(visit_count==FILE_HISTORY&&visit_at==FILE_HISTORY-1);
-    file_job=100;press(0x82);assert(visit_at==FILE_HISTORY-1);file_job=-1;
-    press(0x82);assert(!entry_count);press(0x83);assert(entry_count==2);
-    free_entries();assert(!unlink("alpha")&&!rmdir("B side")&&!chdir("/")&&!rmdir(temp));
-    puts("AURORA FILE HISTORY PASSED");return 0;
+    char user[] = "/tmp/files-XXXXXX", home[64]; assert(mkdtemp(user) && !setenv("HOME", user, 1) && !unsetenv("XDG_DATA_HOME") && !chdir(user) && !mkdir("here", 0700) && !chdir("here"));
+    snprintf(home, sizeof(home), "%s/here", user);       /* the user's own folder gets Documents, Pictures, ... on its own */
+    assert(!mkdir("zebra", 0700) && !mkdir("B side", 0700)); put("alpha", "hello");
+    assert(files_app_open(home) >= 0); h_frame();
+    navigation(home); searching(); changes(home); opening(home);
+    h_press(UI_ID(VIEW, 1)); assert(view == 1); h_frame(); h_press(ITEM_OF("zebra")); assert(marked_count() == 1); h_press(UI_ID(VIEW, 0));
+    host_close(); puts("AURORA FILE HISTORY PASSED"); fflush(stdout); return 0;
 }

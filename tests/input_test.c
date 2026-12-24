@@ -158,10 +158,10 @@ int main(void) {
     assert(seat_revoked(a.seat)); device_close(KEYBOARD, 0, &a);
     inputs[1].present = false; assert(device_open_check(MOUSE, 0) == -19);
     struct directory_item item; assert(device_directory(DIRECTORY, 7, &item) == 1 && !strcmp(item.name, "input") && item.type == 4);
-    const char* tail[] = {"pts", "shm", "rtc0", "net", "ptmx", "tty"};
+    const char* tail[] = {"pts", "shm", "rtc0", "net", "binder", "hwbinder", "vndbinder", "ptmx", "tty"};
     for (unsigned i = 0; i < sizeof(tail) / sizeof(tail[0]); ++i)
         assert(device_directory(DIRECTORY, 8 + i, &item) == 1 && !strcmp(item.name, tail[i]));
-    assert(!device_directory(DIRECTORY, 14, &item));
+    assert(!device_directory(DIRECTORY, 17, &item));
     assert(device_directory(INPUT_DIRECTORY, 2, &item) == 1 && !strcmp(item.name, "event0") && item.type == 2);
     assert(device_directory(INPUT_DIRECTORY, 3, &item) == 1 && !strcmp(item.name, "event1") && !device_directory(INPUT_DIRECTORY, 4, &item));
     struct linux_stat stat; device_stat(KEYBOARD, &stat); assert(stat.uid == 1000 && stat.mode == 0020400 && stat.rdev == 0xD40);

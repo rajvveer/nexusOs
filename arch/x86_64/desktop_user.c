@@ -81,7 +81,11 @@ static void motion(void* d,struct wl_pointer* p,uint32_t time,wl_fixed_t x,wl_fi
 static void button(void* d,struct wl_pointer* p,uint32_t serial,uint32_t time,uint32_t button,uint32_t state){(void)d;(void)p;(void)serial;(void)time;if(button==272&&state){clicked=true;clicks++;paint();puts("[64] WAYLAND CLIENT POINTER PASSED");fflush(stdout);}}
 static void axis(void* d,struct wl_pointer* p,uint32_t time,uint32_t axis,wl_fixed_t value){(void)d;(void)p;(void)time;(void)axis;(void)value;}
 static void pointer_frame(void* d,struct wl_pointer* p){(void)d;(void)p;}
-static const struct wl_pointer_listener pointer_listener={.enter=pointer_enter,.leave=pointer_leave,.motion=motion,.button=button,.axis=axis,.frame=pointer_frame};
+/* A wheel event of a version 5+ seat also carries these three; libwayland aborts the client on a missing one. */
+static void axis_source(void* d, struct wl_pointer* p, uint32_t source) { (void)d; (void)p; (void)source; }
+static void axis_stop(void* d, struct wl_pointer* p, uint32_t time, uint32_t which) { (void)d; (void)p; (void)time; (void)which; }
+static void axis_discrete(void* d, struct wl_pointer* p, uint32_t which, int32_t steps) { (void)d; (void)p; (void)which; (void)steps; }
+static const struct wl_pointer_listener pointer_listener={.enter=pointer_enter,.leave=pointer_leave,.motion=motion,.button=button,.axis=axis,.frame=pointer_frame,.axis_source=axis_source,.axis_stop=axis_stop,.axis_discrete=axis_discrete};
 static void capabilities(void* d,struct wl_seat* s,uint32_t caps){(void)d;CHECK((caps&3)==3);struct wl_keyboard* k=wl_seat_get_keyboard(s);struct wl_pointer* p=wl_seat_get_pointer(s);CHECK(k&&p);wl_keyboard_add_listener(k,&keyboard_listener,NULL);wl_pointer_add_listener(p,&pointer_listener,NULL);}
 static void seat_name(void* d,struct wl_seat* s,const char* name){(void)d;(void)s;CHECK(name&&*name);}
 static const struct wl_seat_listener seat_listener={capabilities,seat_name};

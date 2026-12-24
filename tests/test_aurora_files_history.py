@@ -1,73 +1,24 @@
-"""Run Aurora Files navigation on two disposable offline images.
-Requires the x64 kernel floppy and unpacked glibc runtime under arch/x86_64/out.
+"""Aurora Files, the real application without a display, on two disposable offline images: navigation, search, copy, move,
+rename, undo, drag and drop, the Trash and what a double click starts (tests/aurora_files_history_test.c).
+Requires the x64 boot image and unpacked glibc runtime under arch/x86_64/out.
 """
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 import tempfile
 
-sys.dont_write_bytecode = True
-ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / 'arch/x86_64/out'
-RUNTIME = OUT / 'chrome-root/usr/lib/x86_64-linux-gnu'
-sys.path.insert(0, str(ROOT / 'userland'))
-import ext4lib
-import fatput
-
-
-def run_case(work, binary, kind):
-    disk = work / (kind + '.img')
-    serial = work / (kind + '.log')
-    files = [(binary, 'sbin/init'),
-             (RUNTIME / 'ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2'),
-             (RUNTIME / 'libc.so.6', 'lib/x86_64-linux-gnu/libc.so.6')]
-    if kind == 'fat':
-        with disk.open('xb') as f:
-            f.truncate(64 << 20)
-        fs = fatput.Fat32(str(disk), create=True)
-        try:
-            for src, dest in files:
-                fs.put(str(src), dest)
-            fs.mkdir('tmp')
-            fs.mkdir('home/nexus')
-        finally:
-            fs.close()
-    else:
-        ext4lib.mkfs(str(disk), size_bytes=64 << 20)
-        fs = ext4lib.Writer(str(disk))
-        try:
-            for src, dest in files:
-                fs.put_file(str(src), '/' + dest, mode=0o755)
-            fs.ensure_dir(['tmp'], mode=0o1777)
-            fs.ensure_dir(['home', 'nexus'])
-        finally:
-            fs.close()
-    qemu = shutil.which('qemu-system-x86_64') or r'C:\Program Files\qemu\qemu-system-x86_64.exe'
-    proc = subprocess.run([qemu, '-cpu', 'max', '-m', '192', '-net', 'none',
-                           '-drive', f'file={work / "kernel.img"},format=raw,if=floppy,readonly=on',
-                           '-drive', f'file={disk},format=raw,if=ide', '-boot', 'a', '-display', 'none',
-                           '-vga', 'none', '-device', 'virtio-vga', '-serial', f'file:{serial}',
-                           '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4'], timeout=60)
-    log = serial.read_text(errors='replace')
-    if (proc.returncode != 33 or "AURORA FILE HISTORY PASSED" not in log
-            or "INIT SESSION RETURNED" not in log or "KERNEL_FAULT" in log or "USER_FAULT" in log):
-        raise AssertionError(log[-3500:])
-    print(f"{kind} folder navigation and search passed")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import aurora_guest
 
 
 def main():
     with tempfile.TemporaryDirectory(prefix='aurora-files-') as tmp:
         work = Path(tmp)
-        binary = work / 'history.elf'
-        zig = shutil.which('zig') or str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe')
-        subprocess.run([zig, 'cc', '-target', 'x86_64-linux-gnu.2.41', '-DNEXUS_HOSTED=1', '-DNEXUS_AURORA=1',
-                        '-ffunction-sections',
-                        '-fdata-sections', '-Wl,--gc-sections', '-Wall', '-Wextra', '-Werror', '-O2', '-fPIE', '-pie',
-                        '-x', 'c', str(ROOT / 'tests/aurora_files_history_test.c'), '-o', str(binary)], check=True)
-        shutil.copyfile(OUT / 'nexus64.img', work / 'kernel.img')
+        binary = work / 'files.elf'
+        aurora_guest.build(aurora_guest.ROOT / 'tests/aurora_files_history_test.c', binary)
         for kind in ('fat', 'ext4'):
-            run_case(work, binary, kind)
+            aurora_guest.boot(work, kind, [(binary, 'sbin/init'), *aurora_guest.runtime('libxkbcommon.so.0')],
+                              'AURORA FILE HISTORY PASSED')
+            print(f'{kind} Aurora Files passed')
 
 
 if __name__ == '__main__':

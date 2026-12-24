@@ -502,10 +502,10 @@ def sumatra_verify(name):
 
 
 def gate_files(c):
-    win = c.window('Files', 60)
+    win = c.window('wtfiles', 60)   # the title is the folder
     if not check('desktop', 'Files: window opens on a folder with a Windows program', win, ''): return
     _, _, x, y = win; c.vm.home(); time.sleep(2); c.shot('files')
-    c.here(); c.vm.move_to(x + 1 + 168 + 120, y + 28 + 1 + 82 + 13); c.vm.double_click()   # first row: content y 82..108, right of the 168 px drives sidebar (aurora_extra.c, aurora_places.c)
+    c.here(); c.vm.move_to(x + 290, y + 101); c.vm.double_click()   # the first row of the list, right of the 200 px sidebar (aurora_filekit.c)
     started_wine = c.wait(r'AURORA FILES WINE pid=\d+ path=/home/nexus/wtfiles/HelloWindows\.exe', 30)
     check('desktop', 'Files: double-click on an .exe starts it with Wine (wine start /unix)', started_wine, '')
     gui = c.window('Wine GUI Test', 180)
@@ -568,13 +568,14 @@ def gate_spotlight(c):
 
 def gate_terminal(c):
     c.vm.home(); c.here(); c.vm.ctrl('spc'); time.sleep(1.2); c.vm.type('terminal'); time.sleep(1.2); c.vm.tap('ret')
-    win = c.window('Terminal', 60)
+    win = c.window(r'Terminal - [^\n]*?', 60)
     if not check('desktop', 'Terminal opens', win, ''): return
     time.sleep(2); c.here()
-    c.vm.type('wine cmd /c echo terminal-ok > Z:/home/nexus/term.txt\n')
-    done = c.wait(r'AURORA COMMAND DONE status=(\d+)', 240)
+    c.vm.type("wine cmd /c 'echo terminal-ok > Z:/home/nexus/term.txt'; exit\n")   # the shell ends with that status, its window with it
+    done = c.wait(r'AURORA PTY CLOSED status=(\d+)', 240)
     check('desktop', 'the Terminal runs "wine cmd" (exit status 0)', done and done.group(1) == '0', done and done.group(0))
-    time.sleep(1); c.shot('terminal'); c.close(win)
+    time.sleep(1); c.shot('terminal')
+    if not done: c.close(win)
 
 
 # ------------------------------------------------------------------ main

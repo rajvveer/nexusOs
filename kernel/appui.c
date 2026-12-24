@@ -34,9 +34,15 @@ appui_theme_t appui_theme(void) {
 /* ---- pixel helpers ---------------------------------------------------------*/
 #ifdef NEXUS_AURORA
 void (*appui_a11y_note)(int kind, int x, int y, int w, int h, const char* text, int state);
+int (*appui_hover)(int x, int y, int w, int h);
+uint32_t appui_accent = APPUI_ACCENT;
+#define HOVER(x, y, w, h) (appui_hover ? appui_hover(x, y, w, h) : 0)
+#define ACCENT appui_accent
 #define A11Y(k, x, y, w, h, t, s) do { if (appui_a11y_note) appui_a11y_note(k, x, y, w, h, t, s); } while (0)
 #else
 #define A11Y(k, x, y, w, h, t, s) do { } while (0)
+#define HOVER(x, y, w, h) 0
+#define ACCENT APPUI_ACCENT
 #endif
 static int FH(int f) { return ui_font_height(f); }
 /* vertical offset to centre a line of font f in a row of height h */
@@ -55,16 +61,20 @@ int  appui_px_font_h(int f) { return FH(f); }
 bool appui_content(int id, int* x, int* y, int* w, int* h) { return window_content_px(id, x, y, w, h); }
 
 void appui_px_row(int x, int y, int w, int h, bool selected) {
-    if (selected) ui_rrect(x, y, w, h, h > 28 ? 8 : 6, APPUI_ACCENT, 255);
+    int over = HOVER(x, y, w, h);
+    if (selected) ui_rrect(x, y, w, h, h > 28 ? 8 : 6, ACCENT, 255);
+    else if (over) ui_rrect(x, y, w, h, h > 28 ? 8 : 6, 0xFFFFFF, 14);
     A11Y(APPUI_A11Y_ROW, x, y, w, h, NULL, selected);
 }
 
 void appui_px_field(int x, int y, int w, int h, const char* text, bool caret) {
-    ui_rrect(x, y, w, h, h / 2 > 10 ? 8 : h / 2, APPUI_FIELD, 255);
-    ui_rrect_stroke(x, y, w, h, h / 2 > 10 ? 8 : h / 2, 0xFFFFFF, 30);
+    int r = h / 2 > 8 ? 8 : h / 2;
+    ui_rrect(x, y, w, h, r, caret ? 0x202126 : APPUI_FIELD, 255);
+    if (caret) ui_rrect_stroke(x - 1, y - 1, w + 2, h + 2, r + 1, ACCENT, 90);
+    ui_rrect_stroke(x, y, w, h, r, caret ? ACCENT : 0xFFFFFF, caret ? 255 : HOVER(x, y, w, h) ? 40 : 22);
     int ty = y + vcenter(APPUI_F_BODY, h);
     int end = text && text[0] ? ui_text(x + 12, ty, text, APPUI_F_BODY, APPUI_TEXT) : x + 12;
-    if (caret) ui_blend_rect(end + 1, y + 6, 2, h - 12, APPUI_ACCENT, 255);
+    if (caret) ui_blend_rect(end + 1, y + (h > 18 ? (h - 18) / 2 : 2), 2, h > 18 ? 18 : h - 4, ACCENT, 255);
     A11Y(APPUI_A11Y_FIELD, x, y, w, h, text, caret);
 }
 void appui_px_secret_field(int x, int y, int w, int h, const char* masked, bool caret) {
@@ -78,24 +88,30 @@ void appui_px_secret_field(int x, int y, int w, int h, const char* masked, bool 
 }
 
 void appui_px_button(int x, int y, int w, int h, const char* label, bool primary) {
-    ui_rrect(x, y, w, h, 7, primary ? APPUI_ACCENT : 0x48484E, 255);
-    if (!primary) ui_rrect_stroke(x, y, w, h, 7, 0xFFFFFF, 40);
+    int over = HOVER(x, y, w, h), r = h >= 28 ? 8 : 6;
+    uint32_t fill = primary ? ACCENT : 0x32333A;
+    if (over) fill = ui_mix(fill, over == 2 ? 0 : 0xFFFFFF, over == 2 ? 36 : primary ? 30 : 14);
+    ui_rrect(x, y, w, h, r, fill, 255);
+    if (!primary) ui_rrect_stroke(x, y, w, h, r, 0xFFFFFF, 18);
     ui_text_center(x + w / 2, y + vcenter(APPUI_F_BODY, h), label, APPUI_F_BODY, primary ? 0xFFFFFF : APPUI_TEXT);
     A11Y(APPUI_A11Y_BUTTON, x, y, w, h, label, primary);
 }
 
 void appui_px_toggle(int x, int y, bool on) {
-    int w = 40, h = 22;
-    ui_rrect(x, y, w, h, h / 2, on ? APPUI_GREEN : 0x55555C, 255);
+    int w = 40, h = 22, over = HOVER(x, y, w, h);
+    ui_rrect(x, y, w, h, h / 2, on ? (over ? ui_mix(ACCENT, 0xFFFFFF, 26) : ACCENT) : over ? 0x54565E : 0x484A52, 255);
     ui_circle(x + (on ? w - h / 2 : h / 2), y + h / 2, h / 2 - 3, 0xFFFFFF, 255);
     A11Y(APPUI_A11Y_TOGGLE, x, y, w, h, NULL, on);
 }
 
 void appui_px_segment(int x, int y, int w, int h, const char* const* labels, int n, int sel) {
-    ui_rrect(x, y, w, h, 7, 0x3A3A40, 255);
+    ui_rrect(x, y, w, h, 8, APPUI_FIELD, 255);
+    ui_rrect_stroke(x, y, w, h, 8, 0xFFFFFF, 14);
     int sw = w / n;
     for (int i = 0; i < n; i++) {
-        if (i == sel) ui_rrect(x + i * sw + 2, y + 2, sw - 4, h - 4, 6, 0x5A5A62, 255);
+        int over = HOVER(x + i * sw, y, sw, h);
+        if (i == sel) ui_rrect(x + i * sw + 2, y + 2, sw - 4, h - 4, 6, 0x4B4D55, 255);
+        else if (over) ui_rrect(x + i * sw + 2, y + 2, sw - 4, h - 4, 6, 0xFFFFFF, 16);
         ui_text_center(x + i * sw + sw / 2, y + vcenter(APPUI_F_BODY, h), labels[i], APPUI_F_BODY,
                        i == sel ? 0xFFFFFF : APPUI_SUBTLE);
         A11Y(APPUI_A11Y_SEGMENT, x + i * sw, y, sw, h, labels[i], i == sel);
@@ -148,7 +164,7 @@ void appui_status(int x, int y, int w, const char* text) {
 
 void appui_row(int x, int y, int w, bool selected, uint8_t normal, uint8_t selected_color) {
     (void)normal; (void)selected_color;
-    if (selected) ui_rrect(x * CW + 2, y * CH, w * CW - 4, CH, 6, APPUI_ACCENT, 255);
+    if (selected) ui_rrect(x * CW + 2, y * CH, w * CW - 4, CH, 6, ACCENT, 255);
 }
 
 void appui_kv(int x, int y, const char* key, const char* value, int value_x, int max) {

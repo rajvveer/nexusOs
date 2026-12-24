@@ -1,4 +1,4 @@
-/* System Settings host (aurora_settings.h): sidebar, page dispatch and the control-socket client. */
+/* System Settings host (aurora_settings.h): the window, its sidebar, page dispatch and the control-socket client. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
@@ -9,31 +9,31 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
-#include "aurora_settings.h"
-#include "aurora_extra.h"
+#include <xkbcommon/xkbcommon.h>
+#include "aurora_auth.h"
 #include "aurora_control.h"
+#include "aurora_host.h"
+#include "aurora_settings.h"
+#include "aurora_ui.h"
 #include "../../kernel/window.h"
-#include "../../kernel/macui.h"
-#include "../../kernel/appui.h"
 
-/* ---- the page table: one line per page ---- */
-static const struct settings_page* const pages[] = {
-    &settings_displays,
-    &settings_users,
-    &settings_keyboard,
-    &settings_upgrade,   /* System Upgrade: FAT32 disk -> the full system (aurora_settings_upgrade.c, migrate_disk.py) */
-    &settings_a11y,
-    &settings_sound,
-    &settings_appearance,
+/* ---- the pages in the order of the sidebar; NULL: a gap ---- */
+static const struct settings_page* const all_pages[] = {
+    &settings_wifi, &settings_network, &settings_bluetooth, NULL,
+    &settings_displays, &settings_sound, &settings_appearance, NULL,
+    &settings_a11y, &settings_keyboard, NULL,
+    &settings_users, &settings_upgrade,          /* System Upgrade: FAT32 disk -> the full system (migrate_disk.py) */
 };
-#define PAGE_COUNT ((int)(sizeof(pages) / sizeof(pages[0])))
-#define SIDEBAR_W 200
-static int current, window_id = -1;
-static char status[200];
-static bool needs_redraw = true;
+static const struct settings_page* const network_pages[] = {&settings_wifi, &settings_network, &settings_bluetooth};
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+enum { PAGE = 64, SEARCH, SEARCH_CLEAR, PROFILE, BAR };
+enum { SIDE = 224, COLUMN = 640 };
+static const struct settings_page* const* pages = all_pages; static int page_count = COUNT(all_pages);
+static int current, win_w, win_h, content; static struct ui_scroll scroll; static struct ui_edit search; static bool searching, everything;
+static struct aurora_user me;
 
-void settings_message(const char* text) { snprintf(status, sizeof(status), "%s", text); needs_redraw = true; window_send_key(0); }
-void settings_redraw(void) { needs_redraw = true; }
+void settings_message(const char* text) { ui_toast(text); }
+void settings_redraw(void) { app_redraw(); }
 bool settings_request(const char* request, char* reply, size_t size) {
     if (size) reply[0] = 0;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -72,49 +72,112 @@ bool settings_request(const char* request, char* reply, size_t size) {
     return ok;
 }
 
+/* ---- the look of a page ---- */
+int set_head(int x, int y, int w, const char* title, const char* text) {
+    if (title) { ui_txt_fit(x + 2, y + 10, w, title, 14, 1, UI_TEXT); y += 22; }
+    if (text) y = ui_para(x + 2, y, w - 4, text, 12, 18, UI_SUB, 3) + 2;
+    return y + 6;
+}
+void set_line(int x, int y, int w) { ui_hair(x + 16, y, w - 32); }
+void set_row(int x, int y, int w, int h, const char* label, const char* detail, int room) {
+    int space = w - 32 - room - (room ? 14 : 0);
+    if (detail && detail[0]) { ui_txt_fit(x + 16, y + h / 2 - 9, space, label, 14, 0, UI_TEXT); ui_txt_fit(x + 16, y + h / 2 + 10, space, detail, 12, 0, UI_SUB); }
+    else ui_txt_fit(x + 16, y + h / 2, space, label, 14, 0, UI_TEXT);
+}
+int set_note(int x, int y, int w, int glyph, uint32_t color, const char* text) {
+    if (glyph) ui_glyph(glyph, x + 2, y + 1, 16, color);
+    return ui_para(x + (glyph ? 26 : 2), y, w - (glyph ? 28 : 4), text, 12, 18, color == UI_FAINT ? UI_SUB : color, 6);
+}
+void set_badge(int x, int y, int size, int glyph, uint32_t color) {
+    ui_grad(x, y, size, size, size / 4, ui_shade(color, 14), ui_shade(color, -12)); int g = size * 6 / 10; ui_glyph(glyph, x + (size - g) / 2, y + (size - g) / 2, g, 0xFFFFFF);
+}
+int set_sheet(int x, int y, int w, int h, int width, int height, const char* title, const char* text, int* left) {
+    if (width > w - 24) width = w - 24;
+    ui_hot(UI_ID(SET_BLANK, 1), 0, 0, win_w, win_h); ui_tint(0, 0, win_w, win_h, 12, 0x000000, 120);
+    int sx = x + (w - width) / 2, sy = y + (h - height) / 2 - 10; if (sy < 12) sy = 12; *left = sx + 24;
+    for (int i = 4; i > 0; i--) ui_tint(sx - i * 3, sy - i * 2, width + i * 6, height + i * 7, 14 + i * 2, 0x000000, 16);
+    ui_box(sx, sy, width, height, 14, 0x2A2B31); ui_stroke(sx, sy, width, height, 14, 30); ui_txt_fit(sx + 24, sy + 30, width - 48, title, 17, 1, UI_TEXT);
+    return text ? ui_para(sx + 24, sy + 48, width - 48, text, 13, 19, UI_SUB, 4) + 12 : sy + 56;
+}
+
 /* ---- window ---- */
-static void draw(int id, int a, int b, int c, int d) {
-    (void)a; (void)b; (void)c; (void)d; int x, y, w, h; window_content_px(id, &x, &y, &w, &h);
-    appui_px_fill(x, y, w, h, APPUI_BG);
-    appui_px_fill(x, y, SIDEBAR_W, h, APPUI_SIDEBAR); appui_px_vsep(x + SIDEBAR_W, y, h);
-    for (int i = 0; i < PAGE_COUNT; i++) {
-        int ry = y + 12 + i * 34;
-        appui_px_row(x + 8, ry, SIDEBAR_W - 16, 30, i == current);
-        appui_px_appicon(pages[i]->icon, x + 16, ry + 5, 20);
-        appui_px_text(x + 44, ry + 7, pages[i]->name, APPUI_F_BODY, APPUI_TEXT);
-    }
-    int cx = x + SIDEBAR_W + 1, cw = w - SIDEBAR_W - 1, ch = h - 28;
-    if (pages[current]->draw) pages[current]->draw(cx, y, cw, ch);
-    appui_px_sep(cx, y + h - 28, cw);
-    appui_px_text(cx + 12, y + h - 22, status, APPUI_F_SMALL, APPUI_SUBTLE);
-    needs_redraw = false;
-}
+static bool listed(const struct settings_page* p) { return p && (!search.text[0] || strcasestr(p->name, search.text) || strcasestr(p->words, search.text)); }
 static void select_page(int index) {
-    if (index < 0 || index >= PAGE_COUNT) return;
-    current = index; status[0] = 0;
+    if (index < 0 || index >= page_count || !pages[index]) return;
+    if (index != current && pages[current] && pages[current]->leave) pages[current]->leave();
+    current = index; scroll.pos = scroll.target = 0; content = 0;
     if (pages[current]->enter) pages[current]->enter();
-    printf("[64] SETTINGS PAGE %s\n", pages[current]->id); fflush(stdout);
+    printf("[64] SETTINGS PAGE %s\n", pages[current]->id); fflush(stdout); app_redraw();
 }
+static void sidebar(void) {
+    static char reported[600]; char places[600]; size_t used = (size_t)snprintf(places, sizeof(places), "[64] SETTINGS SIDEBAR"); int y = UI_HEADER + 2; bool gap = false, any = false;
+    ui_fill(0, 0, SIDE, win_h, UI_SIDE); ui_vhair(SIDE - 1, 0, win_h);
+    if (everything) {
+        ui_entry(UI_ID(SEARCH, 0), 12, y, SIDE - 24, 30, &search, searching, "Search", G_SEARCH, 0); if (search.text[0]) ui_icon_button(UI_ID(SEARCH_CLEAR, 0), SIDE - 40, y + 2, 26, G_CLOSE, 0, "Clear"); y += 42;
+        if (!search.text[0] && me.name[0]) {
+            const char* name = me.gecos[0] ? me.gecos : me.name; ui_hot(UI_ID(PROFILE, 0), 8, y, SIDE - 16, 50); if (ui_over(UI_ID(PROFILE, 0))) ui_tint(8, y, SIDE - 16, 50, 10, 0xFFFFFF, 14);
+            ui_avatar_letter(16, y + 7, 36, name); ui_txt_fit(62, y + 16, SIDE - 78, name, 14, 1, UI_TEXT); ui_txt_fit(62, y + 34, SIDE - 78, me.admin ? "Administrator" : "Standard account", 12, 0, UI_SUB); y += 60;
+        }
+    }
+    for (int i = 0; i < page_count; i++) {
+        if (!pages[i]) { gap = any; continue; }
+        if (!listed(pages[i])) continue;
+        if (gap) y += 10;
+        gap = false; any = true; ui_side_item(UI_ID(PAGE, i), 8, y, SIDE - 16, pages[i]->glyph, i == current ? 0xFFFFFF : pages[i]->tint, pages[i]->name, NULL, i == current);
+        if (used < sizeof(places)) used += (size_t)snprintf(places + used, sizeof(places) - used, " %s=%d,%d", pages[i]->id, SIDE / 2, y + 16);
+        y += 34;
+    }
+    if (!any) ui_txt_c(SIDE / 2, y + 24, "Nothing found", 13, 0, UI_FAINT);
+    if (used + 1 < sizeof(places) && !search.text[0]) { strcat(places, "\n"); if (strcmp(places, reported)) { strcpy(reported, places); fputs(places, stdout); fflush(stdout); } }   /* where the pages are (tests) */
+}
+static void draw(int id, int a, int b, int c, int d) {
+    (void)a; (void)b; (void)c; (void)d; window_content_px(id, NULL, NULL, &win_w, &win_h); const struct settings_page* p = pages[current]; sidebar();
+    int area = win_w - SIDE, cw = area - 48 > COLUMN ? COLUMN : area - 48, cx = SIDE + (area - cw) / 2, view = win_h - UI_HEADER;
+    ui_txt_fit(cx, 27, cw, p->name, 17, 1, UI_TEXT); ui_hair(SIDE, UI_HEADER - 1, area);
+    ui_scroll_range(&scroll, view, content); ui_clip(SIDE, UI_HEADER, area, view); int top = UI_HEADER + 18 - (int)scroll.pos, total = p->draw(cx, top, cw) - top + 18 + 24; ui_unclip();
+    if (total != content) { content = total; app_redraw(); }
+    ui_scrollbar(UI_ID(BAR, 0), win_w - 12, UI_HEADER, view, &scroll);
+    if (p->overlay) p->overlay(SIDE, UI_HEADER, area, view);
+}
+static void search_changed(void) { if (!search.text[0] || listed(pages[current])) return; for (int i = 0; i < page_count; i++) if (listed(pages[i])) { select_page(i); return; } }
 static void click(int id, int x, int y) {
-    (void)id;
-    if (x < SIDEBAR_W) { int row = (y - 12) / 34; if (y >= 12 && row < PAGE_COUNT) select_page(row); return; }
-    if (pages[current]->click) pages[current]->click(x - SIDEBAR_W - 1, y);
+    (void)id; int hit = ui_at(x, y), kind = UI_KIND(hit); searching = kind == SEARCH;
+    if (kind == SEARCH) ui_edit_click(&search, hit, x); else if (kind == SEARCH_CLEAR) ui_edit_set(&search, "");
+    else if (kind == PAGE) { if (UI_INDEX(hit) != current) select_page(UI_INDEX(hit)); }
+    else if (kind == PROFILE) { for (int i = 0; i < page_count; i++) if (pages[i] == &settings_users) select_page(i); }
+    else if (x >= SIDE || kind < PAGE) { if (kind != BAR && y >= UI_HEADER && pages[current]->click) pages[current]->click(kind < PAGE ? hit : 0, x, y); }
 }
+static bool bar_held;
 static void drag(int x, int y, int phase) {
-    if (pages[current]->drag && (phase != 0 || x > SIDEBAR_W)) pages[current]->drag(x - SIDEBAR_W - 1, y, phase);
+    if (phase == 0) bar_held = UI_KIND(ui_at(x, y)) == BAR;
+    if (bar_held) { ui_scroll_drag(&scroll, y, UI_HEADER, win_h - UI_HEADER, phase); return; }
+    if (pages[current]->drag && (phase || (x >= SIDE && y >= UI_HEADER))) pages[current]->drag(x, y, phase);
 }
-static void key(int id, char k) { (void)id; if (k && pages[current]->key) pages[current]->key(k); }
-bool aurora_settings_tick(void) {
-    bool changed = pages[current]->tick ? pages[current]->tick() : false;
-    return changed || needs_redraw;
+static void wheel(int x, int y, int dx, int dy) { (void)y; (void)dx; if (x >= SIDE) ui_scroll_by(&scroll, dy); }
+static bool key(uint32_t sym, unsigned mods, const char* utf8) {
+    if (searching) {
+        if (sym == XKB_KEY_Escape) { ui_edit_set(&search, ""); searching = false; return true; }
+        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { ui_edit_set(&search, ""); searching = false; return true; }
+        if (sym != XKB_KEY_Up && sym != XKB_KEY_Down && ui_edit_key(&search, sym, mods, utf8)) { search_changed(); return true; }
+    } else if (pages[current]->key && pages[current]->key(sym, mods, utf8)) return true;
+    if (everything && (mods & APP_CTRL) && (sym == XKB_KEY_f || sym == XKB_KEY_F)) { searching = true; ui_edit_all(&search); return true; }
+    int step = sym == XKB_KEY_Down ? 1 : sym == XKB_KEY_Up ? -1 : 0;
+    if (step) { for (int i = current + step; i >= 0 && i < page_count; i += step) if (listed(pages[i])) { select_page(i); break; } return true; }
+    if (sym == XKB_KEY_Page_Down || sym == XKB_KEY_Page_Up) { ui_scroll_by(&scroll, (sym == XKB_KEY_Page_Down ? 1 : -1) * (win_h - UI_HEADER - 60)); return true; }
+    return false;
+}
+static bool tick(void) { return pages[current]->tick ? pages[current]->tick() : false; }
+static void cleanup(void) { if (pages[current]->leave) pages[current]->leave(); }
+static int open_window(const char* title, const char* page, int w, int h) {
+    static const struct app_hooks hooks = {.key = key, .wheel = wheel, .drag = drag, .tick = tick, .tick_ms = 50, .cleanup = cleanup};
+    int id = window_create(title, 0, 0, 112, 40, draw, NULL); if (id < 0) return id;
+    app_size(w, h, 660, 400); app_unified(UI_HEADER); app_hooks(&hooks); window_set_on_click(id, click);
+    if (!aurora_user_by_uid(getuid(), &me)) me.name[0] = 0;
+    int start = 0; for (int i = 0; i < page_count; i++) if (pages[i] && !strcmp(pages[i]->id, page)) start = i;
+    current = start; select_page(start); return id;
 }
 int aurora_settings_open(const char* page) {
-    window_id = window_create("System Settings", 0, 0, 112, 42, draw, key);
-    if (window_id < 0) return -1;
-    window_set_on_click(window_id, click);
-    aurora_app_set_drag(drag);
-    int start = 0;
-    for (int i = 0; page && i < PAGE_COUNT; i++) if (!strcmp(pages[i]->id, page)) start = i;
-    select_page(start);
-    return window_id;
+    everything = true; bool known = false; for (int i = 0; page && i < page_count; i++) if (pages[i] && !strcmp(pages[i]->id, page)) known = true;
+    return open_window("System Settings", known ? page : "displays", 900, 660);
 }
+int aurora_network_open(void) { pages = network_pages; page_count = COUNT(network_pages); return open_window("Network", settings_wifi_present() ? "wifi" : "network", 860, 620); }

@@ -70,7 +70,10 @@ void aurora_shell_redraw(bool everything);   /* desktop.c */
 unsigned aurora_notices_session_uid(void) { return sessions[active].uid; }
 void aurora_notices_changed(void) { aurora_shell_redraw(false); }
 /* the desktop user's notifications (aurora_services.c, $XDG_RUNTIME_DIR/aurora-notify of the boot account) */
-void aurora_session_notify(const char* text) { if (aurora_notice_post(sessions[0].uid, "", text) && active == 0) aurora_shell_notice(text); }
+static bool post(unsigned uid, const char* app, const char* summary, const char* body) {   /* recorded; true: show the card */
+    char text[512]; snprintf(text, sizeof(text), "%s%s%s", summary, summary[0] && body[0] ? " - " : "", body); return aurora_notice_post(uid, app, text);
+}
+void aurora_session_notify(const char* app, const char* summary, const char* body) { if (post(sessions[0].uid, app, summary, body) && active == 0) aurora_shell_banner(app, summary, body); }
 void aurora_session_idle_inhibit(int delta) { inhibitors += delta; if (inhibitors < 0) inhibitors = 0; }
 bool aurora_session_idle_inhibited(void) { return inhibitors > 0 || aurora_idle_inhibited() > 0; }   /* logind's + Wayland clients' */
 static void activate(int index) {
@@ -114,9 +117,8 @@ static int notify_ready(int fd, uint32_t mask, void* data) {
         for (char* p = buf; *p && count < 3; p++) if (*p == '\x1f') { *p = 0; fields[count++] = p + 1; }
         for (unsigned i = 0; i < 3; i++) for (char* p = fields[i]; *p; p++) if ((unsigned char)*p < 0x20) *p = ' ';
         printf("[64] AURORA NOTIFY app=%s summary=%s user=%s%s\n", fields[0], fields[1], s->name, s == &sessions[active] ? "" : " (background session: not shown)"); fflush(stdout);
-        char text[512]; snprintf(text, sizeof(text), "%s%s%s%s%s", fields[0], fields[0][0] ? ": " : "", fields[1], fields[2][0] ? " - " : "", fields[2]);
-        bool banner = aurora_notice_post(s->uid, fields[0], text);   /* history (Notification Centre); Do Not Disturb */
-        if (s == &sessions[active] && banner) aurora_shell_notice(text);   /* one user's notifications are not shown to another */
+        bool banner = post(s->uid, fields[0], fields[1], fields[2]);   /* history (Notification Centre); Do Not Disturb */
+        if (s == &sessions[active] && banner) aurora_shell_banner(fields[0], fields[1], fields[2]);   /* one user's notifications are not shown to another */
     }
 }
 static void release(struct session* s) {

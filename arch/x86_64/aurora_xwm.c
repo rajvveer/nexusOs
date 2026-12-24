@@ -877,14 +877,15 @@ static void selection_owner_changed(uint32_t owner) {   /* XFixes: CLIPBOARD has
     sel_generation++; in_clear(); sel_owner = 0; sel_target_count = 0;
     if (!owner) { if (sel_from_x) { sel_from_x = false; aurora_host_x11_selection(NULL, 0); } return; }
     if (!aurora_host_x11_focused()) {   /* only while X has the keyboard (Wine owns it from another connection: no same-client test) */
-        ODD("CLIPBOARD taken by X window 0x%x without the keyboard focus: not shared", owner); if (sel_from_x) { sel_from_x = false; aurora_host_x11_selection(NULL, 0); } return; }
+        ODD("CLIPBOARD taken by X window 0x%x without the keyboard focus: not shared", owner); if (sel_from_x) { sel_from_x = false; aurora_host_x11_selection(NULL, -1); } return; }
     own_clipboard = false; sel_owner = owner;
     x_convert_selection(wm_window, ATOM(CLIPBOARD), ATOM(TARGETS), ATOM(_AURORA_TARGETS), last_time);
 }
 static void selection_notify(const uint8_t* e) {   /* an answer to our ConvertSelection */
     uint32_t requestor = get32(e + 8), selection = get32(e + 12), target = get32(e + 16), property = get32(e + 20);
     if (requestor != wm_window || selection != ATOM(CLIPBOARD)) return;
-    if (target == ATOM(TARGETS)) { if (property) x_get_property(wm_window, ATOM(_AURORA_TARGETS), true, XA_ATOM, 0, 64, targets_reply, sel_generation, 0); else targets_reply(NULL, 0, sel_generation, 0); return; }
+    if (target == ATOM(TARGETS)) { if (!sel_owner) return;   /* the clipboard changed since it was asked */
+        if (property) x_get_property(wm_window, ATOM(_AURORA_TARGETS), true, XA_ATOM, 0, 64, targets_reply, sel_generation, 0); else targets_reply(NULL, 0, sel_generation, 0); return; }
     struct incoming* t = in_current(); if (!t || t->target != target) return;
     if (t->timer) wl_event_source_timer_update(t->timer, 10000);   /* from now on: 10 s without progress ends it (INCR owners too) */
     if (!property) { in_finish(false); return; }
@@ -895,14 +896,15 @@ static void wl_atom_reply(const uint8_t* r, size_t size, uint32_t index, uint32_
     if (generation != sel_generation || (int)index >= wl_atom_count) return;
     wl_atoms[index].atom = r && size >= 12 ? get32(r + 8) : 0;
 }
+bool aurora_xwm_selection_pending(void) { return xstate == XS_READY && sel_owner && !sel_from_x; }
 void aurora_xwm_selection_changed(const void* selection, bool from_x11) {
     if (xstate != XS_READY) { last_selection = NULL; return; }
     if (selection == last_selection && from_x11 == last_from_x) return;
     last_selection = selection; last_from_x = from_x11;
-    if (from_x11) return;   /* the X owner's own copy */
+    if (from_x11 || (!selection && aurora_xwm_selection_pending())) return;   /* the X owner's own copy */
     sel_generation++; in_clear(); wl_atom_count = 0;
     if (sel_from_x) sel_from_x = false;
-    if (!selection) { if (own_clipboard) { x_set_selection_owner(0, ATOM(CLIPBOARD), 0); own_clipboard = false; } return; }
+    if (!selection) { sel_owner = 0; if (own_clipboard) { x_set_selection_owner(0, ATOM(CLIPBOARD), 0); own_clipboard = false; } return; }
     sel_owner = 0; own_clipboard = true; x_set_selection_owner(wm_window, ATOM(CLIPBOARD), 0);
     const char* types[32]; int n = aurora_host_selection_types(types, 32);
     for (int i = 0; i < n && wl_atom_count < 32; i++) {
