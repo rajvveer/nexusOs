@@ -999,6 +999,11 @@ bool signals_nocldstop(struct signal_state* state);
 bool signals_stop_pending(void);
 uint64_t space_resident_pages(struct address_space* space);
 uint64_t space_read(struct address_space* space, uint64_t address, void* output, uint64_t count);
+uint64_t space_next_page(struct address_space* space, uint64_t at, uint64_t end);   /* core files: the next page with contents */
+bool space_dump_skips(struct address_space* space, uint64_t address);
+struct open_file* kernel_core_create(const char* name);   /* core files: a new file of the caller, pinned; or NULL */
+bool kernel_may_follow(const char* path);                 /* fs.protected_symlinks for the last link of a path */
+int disk_may_link(const fat32_file_t* file);              /* vfs.c: fs.protected_hardlinks: 0 or -EPERM */
 void space_arguments(struct address_space* space, uint64_t range[4]);
 uint64_t space_virtual_bytes(struct address_space* space, uint64_t* stack, uint64_t* data);
 uint64_t space_locked_bytes(struct address_space* space);   /* mlocked bytes (VmLck) */
@@ -1149,6 +1154,7 @@ struct landlock_domain;
 extern unsigned landlock_users;                             /* credentials with a domain (native_dispatch fast path) */
 int64_t landlock_call(struct registers* r);                 /* landlock_create_ruleset, _add_rule, _restrict_self */
 int64_t landlock_check(struct registers* r);                /* native_dispatch: 0 or -EACCES/-EXDEV/... */
+int landlock_core_check(const char* path, bool replaces);   /* the caller's core file: 0 or -EACCES */
 void landlock_retain(struct landlock_domain* domain);       /* credentials.c: a copy of credentials keeps the sandbox */
 void landlock_release(struct landlock_domain* domain);
 struct landlock_domain* credentials_landlock(const struct credentials* credentials);

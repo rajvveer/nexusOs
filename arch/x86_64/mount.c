@@ -1274,7 +1274,8 @@ static int link_paths(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64
     struct target a, b; bool am = translate(source.path[0] ? source.path : path, &a), bm = translate(path, &b);
     if (!source.file.mount || !bm || !b.fs || b.fs->id != source.file.mount || (am && a.fs != b.fs)) return -18;
     if (source.file.is_dir) return -1;
-    if ((error = mnt_parent_access(path))) return error;
+    if (readonly(b.fs) || readonly(b.m)) return -30;
+    if ((error = disk_may_link(&source.file)) || (error = mnt_parent_access(path))) return error;
     struct mount* m = b.fs;
     if (!m->ops->link) return -1;                         /* vfat, exfat: no hard links (EPERM) */
     if ((error = m->ops->link(m, &source.file, b.rest))) return error;

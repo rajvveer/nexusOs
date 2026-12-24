@@ -102,7 +102,7 @@ for smp in SMPS:
         set_mode(disk, 'user,oops,bugreport,sysrq')
         code, log = boot(f'rel{smp}', disk, 'stab.probe', smp)
         for l in stab_lines(log): print('   ', l)
-        ok = code == 33 and 'STAB DONE failures=0' in log and all(f'STAB PASS {m}' in log for m in ('user-segv', 'user-core', 'oops', 'oops-taint', 'bugreport', 'sysrq')) and '[64] SYSRQ show tasks' in log and '[64] TASK pid=' in log and 'SYSRQ emergency sync done' in log
+        ok = code == 33 and 'STAB DONE failures=0' in log and all(f'STAB PASS {m}' in log for m in ('user-segv', 'user-core', 'core-existing', 'core-symlink', 'core-limit', 'oops', 'oops-taint', 'bugreport', 'sysrq')) and '[64] SYSRQ show tasks' in log and '[64] TASK pid=' in log and 'SYSRQ emergency sync done' in log
         check(ok and 'kguard: killed' in log and '[64] FAIL' not in log, f'smp{smp} release: user crash report + core file, oops archived, bugreport', log)
         clean(disk)
     if 'watchdog' in ONLY:
@@ -145,6 +145,8 @@ for smp in SMPS:
         for l in stab_lines(log2): print('   ', l)
         check(ok1 and code == 33 and 'archive=/var/log/nexus-crash' in log2 and 'STAB PASS panic-archive' in log2 and 'STAB PASS user-segv' in log2,
               f'smp{smp} ext4 root: panic archived under /var/log/nexus-crash, user report there', log if not ok1 else log2)
+        check(all(f'STAB PASS {m}' in log2 for m in ('user-core', 'core-existing', 'core-symlink', 'core-foreign', 'core-sparse', 'core-limit')) and 'STAB DONE failures=0' in log2,
+              f'smp{smp} ext4 root: core files are new files with holes, within RLIMIT_CORE', log2)
         clean(disk)
     if 'debug' in ONLY:
         image = OUT / 'nexus64-debug.img'

@@ -15,9 +15,12 @@
  * return addresses found on its stack mapped to file offsets, its memory map), at most 10 a minute and 200 per boot;
  * with RLIMIT_CORE > 0 also an ELF core file "core.<pid>" in its working directory (NT_PRSTATUS, NT_PRPSINFO, NT_FILE,
  * a PT_LOAD per readable mapping, file-backed read-only mappings beyond their ELF header left out; Linux's default
- * coredump_filter), and the wait status gets WCOREDUMP. Boot option crashlog=off disables all of it. */
+ * coredump_filter), and the wait status gets WCOREDUMP. The core file is always a new file of the program's user (kernel.c
+ * kernel_core_create). Boot option crashlog=off disables all of it. */
 #include "native.h"
 #include "kdebug.h"
+#include "swap.h"
+#include "mount.h"
 #include "../../kernel/string.h"
 #include "../../kernel/vga.h"
 
@@ -30,7 +33,11 @@ int disk_create_node(const char* path, uint32_t mode, uint32_t rdev, const char*
 int disk_file_extents(fat32_file_t* file, const struct block_partition** part, int (*emit)(void* context, uint64_t offset, uint64_t sector, uint64_t sectors), void* context);
 int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity);
 struct address_space* space_current(void);
-void task_sleep_uninterruptible(void* channel, uint64_t deadline);
+void block_io_breathe(void);              /* blockio.c */
+int disk_write_room(const fat32_file_t* file, struct memory_file* cache, uint64_t offset, uint64_t* count);   /* write_room.c */
+bool disk_file_holes(const fat32_file_t* file);
+fat32_file_t* kernel_file_disk(struct open_file* file);         /* kernel.c */
+struct memory_file* kernel_file_memory(struct open_file* file);
 extern uint64_t cpu_kstack_top[];
 
 volatile bool crash_stop_cpus, block_poll_only;
@@ -92,13 +99,13 @@ static void header_lines(struct text* t, const char* kind, const char* reason) {
 #endif
     put_text(t, "\n");
 }
-static void registers_text(struct text* t, const struct registers* r) {
+static void registers_text(struct text* t, const struct registers* r, uint64_t cr2) {
     static const char* const names[] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip", "flags"};
     const uint64_t values[] = {r->rax, r->rbx, r->rcx, r->rdx, r->rsi, r->rdi, r->rbp, r->rsp, r->r8, r->r9, r->r10, r->r11, r->r12, r->r13, r->r14, r->r15, r->rip, r->flags};
     put_text(t, "registers:");
     for (unsigned i = 0; i < 18; i++) { put_text(t, i % 4 ? " " : "\n  "); put_text(t, names[i]); put_text(t, "="); put_hex(t, values[i]); }
     put_text(t, "\nvector: "); put_number(t, r->vector); put_text(t, " error: "); put_hex(t, r->error);
-    uint64_t cr2; __asm__ volatile("mov %%cr2,%0" : "=r"(cr2)); put_text(t, " cr2: "); put_hex(t, cr2); put_text(t, "\n");
+    put_text(t, " cr2: "); put_hex(t, cr2); put_text(t, "\n");
 }
 static uint64_t stack_top_for(uint64_t rsp) { uint64_t top = cpu_kstack_top[cpu_self()->index]; return rsp < top && top - rsp <= 17 * 4096ULL ? top : 0; }
 
@@ -140,7 +147,8 @@ void crashlog_oops(const char* what, const struct registers* r) {
     header_lines(&t, "oops", what);
     if (r) {
         char symbol[112]; ksym_format(r->rip, symbol, sizeof(symbol));
-        put_text(&t, "rip: "); put_text(&t, symbol); put_text(&t, "\n"); registers_text(&t, r);
+        uint64_t cr2; __asm__ volatile("mov %%cr2,%0" : "=r"(cr2));
+        put_text(&t, "rip: "); put_text(&t, symbol); put_text(&t, "\n"); registers_text(&t, r, cr2);
         emit_target = &t; kdebug_backtrace("  ", r->rbp, r->rsp, stack_top_for(r->rsp), emit_into); emit_target = NULL;
         /* stab3 r2: on the console too (a fuzz disk has no crash log; trinity's contained oopses came without a trace) */
         vga_print("[64] CRASHLOG oops at "); vga_print(symbol); vga_print("\n");
@@ -163,6 +171,9 @@ static bool write_file(const char* path, const char* data, uint64_t length, uint
     if (!fat32_lookup(path, &file) && create(path, false, mode, &file) < 0) return false;
     if (fat32_truncate_file(&file, 0) < 0) return false;
     return !length || fat32_write_file(&file, 0, length, data) >= 0;
+}
+static bool write_new(const char* path, const char* data, uint64_t length, uint32_t mode) {   /* never into a file that exists */
+    fat32_file_t file; return create(path, false, mode, &file) >= 0 && (!length || fat32_write_file(&file, 0, length, data) >= 0);
 }
 static void ensure_dir(const char* path) { fat32_file_t d; if (!fat32_lookup(path, &d)) create(path, true, 0755, &d); }
 static bool archive(const char* prefix, const char* kind, const char* reason, const char* text, uint64_t length, uint64_t when, bool latest) {
@@ -355,7 +366,8 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
     unsigned result = core && task_is_dumpable(task_tid()) ? write_core(r, number, comm) : 0;
     if (!archive_ready || window_count >= 10 || boot_count >= 200) return result;
     window_count++; boot_count++;
-    static char buffer[16384]; struct text t = {buffer, 0, sizeof(buffer)}; buffer[0] = 0;
+    const unsigned capacity = 16384; char* buffer = (char*)arena_alloc(capacity); if (!buffer) return result;   /* (several programs may crash at once) */
+    struct text t = {buffer, 0, capacity}; buffer[0] = 0;
     char when[20]; stamp(now_seconds(), when);
     put_text(&t, "NexusOS application crash report\nprocess: "); put_text(&t, comm); put_text(&t, "\nexecutable: "); put_text(&t, exe);
     put_text(&t, "\npid: "); put_number(&t, task_pid()); put_text(&t, " tid: "); put_number(&t, task_tid()); put_text(&t, " uid: "); put_number(&t, task_uid());
@@ -363,7 +375,7 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
     put_text(&t, ") code="); put_number(&t, (uint64_t)(int64_t)code); put_text(&t, " address="); put_hex(&t, address);
     put_text(&t, "\ncore file: "); put_text(&t, result ? "written (core.<pid> in the working directory)" : core ? "not written" : "off (RLIMIT_CORE 0)");
     put_text(&t, "\nrip: "); put_hex(&t, r->rip); locate(&t, r->rip); put_text(&t, "\n");
-    registers_text(&t, r);
+    registers_text(&t, r, r->vector == 14 ? address : 0);   /* CR2 itself may be another program's by now */
     put_text(&t, "stack (return addresses into executable mappings):\n");
     unsigned shown = 0;
     for (unsigned i = 0; i < 512 && shown < 24; i++) {
@@ -374,28 +386,51 @@ unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, ui
     put_text(&t, "memory map:\n");
     char line[320];
     for (uint64_t i = 0; i < 512; i++) { int n = space_map_line(space_current(), i, line, sizeof(line) - 1); if (n <= 0) break; line[n] = 0; put_text(&t, "  "); put_text(&t, line); }
-    char dir[80]; strcpy(dir, archive_dir); strcat(dir, "/user"); ensure_dir(dir);
-    char path[200], pid_text[24]; number64(task_pid(), pid_text);
-    strcpy(path, dir); strcat(path, "/"); strcat(path, comm); strcat(path, "-"); strcat(path, pid_text); strcat(path, "-"); strcat(path, when); strcat(path, ".txt");
-    if (write_file(path, buffer, t.length, 0600)) { vga_print("[64] CRASHLOG saved "); vga_print(path); vga_print("\n"); }
+    char path[200], pid_text[24]; number64(task_pid(), pid_text);   /* (root's directory, made at boot) */
+    strcpy(path, archive_dir); strcat(path, "/user/"); strcat(path, comm); strcat(path, "-"); strcat(path, pid_text); strcat(path, "-"); strcat(path, when); strcat(path, ".txt");
+    if (write_new(path, buffer, t.length, 0600)) { vga_print("[64] CRASHLOG saved "); vga_print(path); vga_print("\n"); }
+    arena_free((uint64_t)buffer, capacity);
     return result;
 }
-/* ELF core file (Linux layout: gdb/eu-stack read it). */
+/* ---- ELF core file (Linux layout: gdb/eu-stack read it) ----
+ * Written as Linux do_coredump does it: into a new file (kernel_core_create), through the page cache as write(2) would, with
+ * holes where the program never touched a page. RLIMIT_CORE counts what is really written, RLIMIT_FSIZE and a full disk end
+ * it, and so does SIGKILL; between two pieces everybody else has the kernel and the disk. */
+struct core_file { struct memory_file* cache; fat32_file_t* disk; uint64_t limit, written; };
+static bool core_stopped(void) { return task_exiting() || signals_pending_set(signals_current(), 1ULL << 8); }
+static bool core_put(struct core_file* c, uint64_t at, const void* data, uint64_t count) {
+    uint64_t room = count;
+    if (core_stopped() || count > c->limit - c->written || at + count > task_file_size_limit() || (c->cache->seals & 28)) return false;
+    if (c->disk && (at + count > disk_file_max_size(c->disk) || disk_write_room(c->disk, c->cache, at, &room) || room < count)) return false;
+    for (uint64_t done = 0; done < count;) {
+        uint64_t to = at + done, part = 4096 - (to & 4095); if (part > count - done) part = count - done;
+        if (c->disk && memory_file_dirty_total() > memory_total_pages() / 10) memory_file_writeback(false, 0, 1 << 20);
+        if (memory_pressure()) reclaim_wake();
+        uint64_t frame = memory_file_page(c->cache, to / 4096, true);
+        for (unsigned attempt = 0; !frame && !memory_file_read_failed() && !core_stopped() && attempt < 64; attempt++) {
+            if (!reclaim_direct(1) && reclaim_oom_hopeless()) break;
+            frame = memory_file_page(c->cache, to / 4096, true);
+        }
+        if (!frame) return false;
+        memcpy((uint8_t*)phys_to_virt(frame) + (to & 4095), (const uint8_t*)data + done, part);
+        if (to + part > c->cache->size) c->cache->size = to + part;
+        memory_file_dirty(c->cache, to / 4096); done += part;
+    }
+    c->written += count;
+    return !c->disk || !mount_write_through(c->disk) || !memory_file_sync(c->cache, at, at + count);
+}
 struct elf64_header { uint8_t ident[16]; uint16_t type, machine; uint32_t version; uint64_t entry, phoff, shoff; uint32_t flags; uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx; };
 struct elf64_phdr { uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align; };
 static unsigned write_core(struct registers* r, unsigned number, const char* comm) {
-    char path[FAT32_PATH_MAX], pid_text[24]; number64(task_pid(), pid_text);
-    strcpy(path, "core."); strcat(path, pid_text);
-    if (native_path_canonical((uint64_t)-100, path, false, NULL) != 0 && path[0] != '/') return 0;
-    if (!native_parent_writable(path)) { vga_print("[64] CRASHLOG core: working directory not writable\n"); return 0; }
-    struct core_work { struct mapping maps[256]; char map_text[256][200]; uint8_t notes[16384], file_note[8192]; struct elf64_phdr ph[257]; };
+    uint64_t limit = task_resource_soft(4), phnum = 1, notes_size = 0;
+    if (limit < 4096) return 0;   /* Linux min_coredump */
+    struct core_work { struct mapping maps[256]; char map_text[256][200]; uint8_t notes[16384], file_note[8192], page[4096]; struct elf64_phdr ph[257]; };
     struct core_work* w = (struct core_work*)arena_alloc(sizeof(struct core_work)); if (!w) return 0;
     struct mapping* maps = w->maps; char (*map_text)[200] = w->map_text; unsigned count = 0;
     for (uint64_t i = 0; i < 256; i++) {
         int n = space_map_line(space_current(), i, map_text[count], sizeof(map_text[0]) - 1); if (n <= 0) break; map_text[count][n] = 0;
         if (parse_map(map_text[count], &maps[count])) count++;
     }
-    uint64_t limit = task_resource_soft(4), phnum = 1, notes_size = 0;
     /* notes: PRSTATUS (336), PRPSINFO (136), FILE */
     uint8_t* notes = w->notes; const uint64_t notes_capacity = sizeof(w->notes); uint64_t at = 0;
     #define NOTE(type_, desc_, size_) do { uint32_t h3[3] = {5, (uint32_t)(size_), (uint32_t)(type_)}; if (at + 12 + 8 + ((size_) + 3) / 4 * 4 > notes_capacity) break; \
@@ -432,6 +467,7 @@ static unsigned write_core(struct registers* r, unsigned number, const char* com
         bool file_ro = maps[i].path[0] == '/' && maps[i].perms[1] != 'w';
         uint64_t size = maps[i].end - maps[i].start;
         uint64_t dump = file_ro ? (maps[i].offset == 0 ? 4096 : 0) : size;   /* coredump_filter 0x33: ELF headers of file mappings */
+        if (space_dump_skips(space_current(), maps[i].start)) dump = 0;
         ph[phnum] = (struct elf64_phdr){1, (uint32_t)((maps[i].perms[0] == 'r' ? 4 : 0) | (maps[i].perms[1] == 'w' ? 2 : 0) | (maps[i].perms[2] == 'x' ? 1 : 0)),
                                         0, maps[i].start, 0, dump, size, 4096};
         phnum++;
@@ -443,33 +479,23 @@ static unsigned write_core(struct registers* r, unsigned number, const char* com
     struct elf64_header eh; memset(&eh, 0, sizeof(eh));
     memcpy(eh.ident, "\x7f" "ELF", 4); eh.ident[4] = 2; eh.ident[5] = 1; eh.ident[6] = 1;
     eh.type = 4; eh.machine = 62; eh.version = 1; eh.phoff = sizeof(eh); eh.ehsize = sizeof(eh); eh.phentsize = sizeof(struct elf64_phdr); eh.phnum = (uint16_t)phnum;
-    fat32_file_t file;
-    unsigned result = 0;
-    if (!fat32_lookup(path, &file) && create(path, false, 0600, &file) < 0) goto done;
-    fat32_truncate_file(&file, 0);
-    uint64_t written = 0;
-    if (fat32_write_file(&file, 0, sizeof(eh), &eh) < 0 || fat32_write_file(&file, sizeof(eh), phnum * sizeof(struct elf64_phdr), ph) < 0 ||
-        fat32_write_file(&file, ph[0].offset, notes_size, notes) < 0) goto done;
-    written = ph[0].offset + notes_size;
-    uint8_t* chunk = (uint8_t*)arena_alloc(65536); if (!chunk) goto done;
-    for (unsigned i = 1; i < phnum && written < limit; i++) {
-        for (uint64_t done = 0; done < ph[i].filesz && written < limit; done += 65536) {
-            uint64_t n = ph[i].filesz - done < 65536 ? ph[i].filesz - done : 65536;
-            for (uint64_t page = 0; page < n; page += 4096) {   /* never-touched pages (no PTE) and unreadable ones dump as zeros:
-                                                                 a sparse heap must not be populated by its own core dump */
-                uint32_t probe; uint64_t va = ph[i].vaddr + done + page;
-                if (user_read32(va, &probe) || copy_from_user(chunk + page, (const void*)va, 4096)) memset(chunk + page, 0, 4096);
-            }
-            if (fat32_write_file(&file, ph[i].offset + done, n, chunk) < 0) { arena_free((uint64_t)chunk, 65536); goto done; }
-            written = ph[i].offset + done + n;
+    char name[32], pid_text[24]; number64(task_pid(), pid_text); strcpy(name, "core."); strcat(name, pid_text);
+    struct open_file* f = kernel_core_create(name);
+    if (!f) { vga_print("[64] CRASHLOG no core: "); vga_print(name); vga_print(" cannot be created in the working directory\n"); arena_free((uint64_t)w, sizeof(struct core_work)); return 0; }
+    struct core_file out = {kernel_file_memory(f), kernel_file_disk(f), limit, 0};
+    struct address_space* space = space_current(); bool holes = !out.disk || disk_file_holes(out.disk); unsigned pages = 0;
+    bool whole = core_put(&out, 0, &eh, sizeof(eh)) && core_put(&out, sizeof(eh), ph, phnum * sizeof(struct elf64_phdr)) && core_put(&out, ph[0].offset, notes, notes_size);
+    for (unsigned i = 1; i < phnum; i++)
+        for (uint64_t at = ph[i].vaddr, end = at + ph[i].filesz; whole && at < end; at += 4096) {
+            if (!(++pages & 15)) { task_yield(); block_io_breathe(); }   /* 64 KiB: the others' turn */
+            if (holes && (at = space_next_page(space, at, end)) >= end) break;
+            if (space_read(space, at, w->page, 4096) != 4096) { if (holes) continue; memset(w->page, 0, 4096); }   /* (FAT has no holes: zeros) */
+            whole = core_put(&out, ph[i].offset + (at - ph[i].vaddr), w->page, 4096);
         }
-    }
-    arena_free((uint64_t)chunk, 65536);
-    vga_print("[64] CRASHLOG core file "); vga_print(path); vga_print("\n");
-    result = 0x80;
-done:
-    arena_free((uint64_t)w, sizeof(struct core_work));
-    return result;
+    if (whole && offset > out.cache->size && offset <= task_file_size_limit()) fd_resize(f, offset);   /* it may end in a hole */
+    vga_print("[64] CRASHLOG core file "); vga_print(fd_internal_path(f)); vga_print(whole ? "\n" : " (cut short)\n");
+    fd_unpin(f); arena_free((uint64_t)w, sizeof(struct core_work));
+    return 0x80;   /* also when it was cut short, as Linux */
 }
 
 /* ---- /proc/sysrq-trigger (procext.c, root): Linux's magic SysRq keys that make sense here ---- */

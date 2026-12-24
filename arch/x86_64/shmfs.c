@@ -100,7 +100,8 @@ int shm_link_path(const char* from, const char* to) {
     if (!shm_path(from) || !shm_path(to)) return -18;    /* EXDEV across file systems */
     int error = valid_name(to + 9); if (error) return error;
     struct shm_entry* source = find_name(from + 9); if (!source) return -2;
-    if (!owner_or_capable(source->file) && !(memory_file_access(source->file, false) && memory_file_access(source->file, true))) return -1;   /* protected_hardlinks */
+    if (!owner_or_capable(source->file) && kabi3_knob("sys/fs/protected_hardlinks") &&   /* as disk_may_link (vfs.c) */
+        ((source->file->mode & 04000) || !memory_file_access(source->file, false) || !memory_file_access(source->file, true))) return -1;
     if (find_name(to + 9)) return -17;
     if (count >= MAX_ENTRIES) return -28;
     struct shm_entry* e = (void*)page_alloc(); if (!e) return -12;
