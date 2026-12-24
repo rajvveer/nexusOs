@@ -1,7 +1,9 @@
 /* The kernel's Bluetooth stack (arch/x86_64/bluetooth.c and bt_*.c, unchanged) on the build PC, without a VM. This file is
  * the kernel around it - memory, descriptors, clock, credentials, the worker's stack - and runs the hostile peer and the
  * program without rights of arch/x86_64/bluez_user.c against it: tests/test_bt_host.py cuts them out of that program
- * (hostile.inc), so the VM campaign (tests/test_x64_bluez.py) and this test check the same cases.
+ * (hostile.inc), so the VM campaign (tests/test_x64_bluez.py) and this test check the same cases. After it two controllers
+ * in range of each other, both driven by this stack: what must work (pairing, stored keys, transfers), a device that lies,
+ * and random use of all of it while packets are damaged, repeated and lost ("bad lines", each from its own seed).
  * Every object ends where an inaccessible page begins and its address is not used again, so an access behind an object or
  * after its release ends the test at that instruction. The clock is a counter: nothing waits, every run is the same. */
 #define NEXUS_HOST_TEST 1
@@ -36,20 +38,34 @@ static uint32_t caller_uid, caller = 100; static uint64_t caller_namespace;
 static bool verbose;
 static void give_up(const char* text) { printf("BT HOST: %s\n", text); fflush(stdout); _Exit(3); }
 
+static char folder[400];                                                    /* of this program: its symbols are there */
+static void print_places(void* const* trace, unsigned n) {                  /* return addresses as functions and lines */
+    static bool ready; void* self = (void*)(int64_t)-1; if (!ready) { SymSetOptions(0x12); SymInitialize(self, folder, 1); ready = true; }
+    for (unsigned i = 0; i < n; i++) {
+        struct { uint32_t size, type; uint64_t reserved[2]; uint32_t index, bytes; uint64_t base; uint32_t flags; uint64_t value, address; uint32_t reg, scope, tag, length, capacity; char name[200]; } symbol = {.size = 88, .capacity = 199};
+        struct { uint32_t size; void* key; uint32_t number; const char* file; uint64_t address; } line = {.size = 40}; uint64_t offset; uint32_t column;
+        if (SymFromAddr(self, (uint64_t)trace[i] - 1, &offset, &symbol) && SymGetLineFromAddr64(self, (uint64_t)trace[i] - 1, &column, &line)) printf("  %s  %s:%u\n", symbol.name, line.file, line.number);
+    }
+}
+
 /* ---------- memory ---------- */
 #define PAGE 4096ULL
-struct block { uint64_t magic, bytes, total; };                            /* first page of a reservation; the object follows, its end at the guard page */
+struct block { uint64_t magic, bytes, total; struct block *next, *previous; void* made_by[8]; };   /* first page of a reservation; the object follows, its end at the guard page */
+static struct block* all_blocks;
 static unsigned blocks; static uint64_t block_bytes, block_peak, blocks_ever;
 uint64_t arena_alloc(uint64_t bytes) {
     uint64_t data = (bytes + PAGE - 1) & ~(PAGE - 1), total = PAGE + data + PAGE;
     struct block* b = VirtualAlloc(NULL, total, 0x2000, 1);                /* reserve */
     if (!b || !VirtualAlloc(b, PAGE + data, 0x1000, 4)) return 0;          /* commit: zeroed, as the kernel's pages */
-    *b = (struct block){0x626C6F636BULL, bytes, total}; blocks++; blocks_ever++; block_bytes += bytes; if (block_bytes > block_peak) block_peak = block_bytes;
+    *b = (struct block){.magic = 0x626C6F636BULL, .bytes = bytes, .total = total, .next = all_blocks}; if (all_blocks) all_blocks->previous = b;
+    all_blocks = b; RtlCaptureStackBackTrace(2, 8, b->made_by, NULL); blocks++; blocks_ever++; block_bytes += bytes; if (block_bytes > block_peak) block_peak = block_bytes;
     return (uint64_t)b + PAGE + data - ((bytes + 15) & ~15ULL);
 }
 void arena_free(uint64_t address, uint64_t bytes) {
     struct block* b = (void*)(address & ~0xFFFFULL);                       /* reservations begin at 64 KiB; a released one faults here */
     if (b->magic != 0x626C6F636BULL || b->bytes != bytes) give_up("an object is released with another size than it was made with");
+    if (b->next) b->next->previous = b->previous;
+    if (b->previous) b->previous->next = b->next; else all_blocks = b->next;
     blocks--; block_bytes -= bytes;
     static void* resting[1U << 14]; static unsigned at; VirtualFree(b, b->total, 0x4000);
     if (resting[at]) VirtualFree(resting[at], 0, 0x8000);                  /* the address of an object rests for 16,384 releases */
@@ -224,7 +240,8 @@ static uint64_t ms_now(void) { return now_ns / 1000000; }
 #undef CHECK
 
 /* ---------- two controllers in range of each other, both driven by this kernel: what must work ---------- */
-#define CHECK(t, ...) do { if (!(t)) { printf("BT HOST FAIL line=%d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); hfail++; } } while (0)
+static uint32_t noisy_seed, reached[3]; static bool noisy;                                                         /* damaged traffic: nothing has to succeed, only to end well */
+#define CHECK(t, ...) do { if (!(t) && !noisy) { printf("BT HOST FAIL line=%d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); hfail++; } } while (0)
 enum { LE_LINK = 0x50, ACL_LINK = 0x51 };
 static struct { int fd; unsigned index; uint8_t address[6]; uint8_t io, auth, key[16]; bool has_key, confirmed; } radio[2];
 /* What the program at each controller (bluetoothd) saw and what its user answers. */
@@ -232,7 +249,11 @@ static struct { unsigned asked, wants_passkey, failed, lost; bool hint, shown, y
 static uint8_t user_type;                                                 /* of the pairing: 1 LE, 0 BR/EDR */
 static int control = -1; static uint8_t offered_key[16]; static int authenticating = -1; static unsigned air_frames, hangups[2]; static bool private_address;   /* device 1 uses a resolvable private address */
 static void (*dishonest)(int c, uint8_t* smp, unsigned n);                 /* changes the pairing messages of a device on their way */
-static void air(int c, const uint8_t* e, unsigned n) { uint8_t p[300] = {4}; if (radio[c].fd < 0) return; memcpy(p + 1, e, n); if (write(radio[c].fd, p, n + 1) != (ssize_t)(n + 1)) { printf("BT HOST FAIL: event 0x%02x refused: %s\n", e[0], strerror(errno)); hfail++; } }
+static uint32_t chance_state = 1, noise;                                    /* one packet in `noise` */
+static uint32_t chance(uint32_t n) { chance_state ^= chance_state << 13; chance_state ^= chance_state >> 17; chance_state ^= chance_state << 5; return chance_state % n; }
+static void air(int c, const uint8_t* e, unsigned n) { uint8_t p[300] = {4}; if (radio[c].fd < 0) return;
+    memcpy(p + 1, e, n); if (noise && n > 2 && !chance(noise * 4)) p[3 + chance(n - 2)] = (uint8_t)chance(256);   /* what an event tells comes from the other device too */
+    if (write(radio[c].fd, p, n + 1) != (ssize_t)(n + 1) && !noisy) { printf("BT HOST FAIL: event 0x%02x refused: %s\n", e[0], strerror(errno)); hfail++; } }
 static void air_complete(int c, unsigned op, const uint8_t* r, unsigned n) { uint8_t e[260] = {0x0E, (uint8_t)(3 + n), 1, (uint8_t)op, (uint8_t)(op >> 8)}; memcpy(e + 5, r, n); air(c, e, 5 + n); }
 static void air_encrypted(int c, unsigned handle, uint8_t status) { uint8_t e[6] = {0x08, 4, status, (uint8_t)handle, 0, !status}; air(c, e, 6); }
 static bool slow; static int slow_device = -1;                              /* a successful authentication with stored keys is not reported yet */
@@ -286,6 +307,25 @@ static void air_command(int c, const uint8_t* b) {
     default: air_complete(c, op, r, 1);
     }
 }
+/* What bad reception and bad devices do to a packet: bytes changed, a piece missing, twice, not at all. */
+static void seal(uint8_t* f, ssize_t n) {                                   /* the check sequence of an RFCOMM frame: right again */
+    if (n < 4) return;
+    uint8_t fcs = 0xFF; for (int i = 0; i < ((f[1] & 0xEF) == 0xEF ? 2 : 3); i++) { fcs ^= f[i]; for (int k = 0; k < 8; k++) fcs = (uint8_t)(fcs & 1 ? fcs >> 1 ^ 0xE0 : fcs >> 1); }
+    f[n - 1] = (uint8_t)~fcs;
+}
+static ssize_t damage(uint8_t* b, ssize_t n) {                              /* H:4 ACL packet; the controller's own length stays right */
+    static const uint16_t values[10] = {0, 1, 2, 3, 4, 0x7F, 0x80, 0xFF, 0x40, 0x7FFF};
+    switch (chance(6)) {
+    case 0: for (uint32_t i = chance(4) + 1; i-- && n > 5;) b[5 + chance((uint32_t)n - 5)] = (uint8_t)chance(256); break;
+    case 1: if (n > 9) b[9 + chance((uint32_t)(n - 9 < 12 ? n - 9 : 12))] = (uint8_t)values[chance(10)]; break;
+    case 2: if (n > 11) { uint32_t at = 9 + chance((uint32_t)(n - 10 < 24 ? n - 10 : 24)); uint16_t v = chance(3) ? values[chance(10)] : (uint16_t)(0 - chance(8)); b[at] = (uint8_t)v; b[at + 1] = (uint8_t)(v >> 8); } break;
+    case 3: if (n > 9) { n = 9 + (ssize_t)chance((uint32_t)n - 8); b[5] = (uint8_t)(n - 9); b[6] = (uint8_t)((n - 9) >> 8); } break;   /* shorter, a whole frame again */
+    case 4: if (n < 700) { uint32_t more = chance(300); for (uint32_t i = 0; i < more; i++) b[n + i] = (uint8_t)chance(256); n += more; b[5] = (uint8_t)(n - 9); b[6] = (uint8_t)((n - 9) >> 8); } break;
+    default: if (n > 5) n = 5 + (ssize_t)chance((uint32_t)n - 5);           /* cut off: the frame says more than there is */
+    }
+    if (n > 12 && b[7] >= 0x40 && chance(2)) seal(b + 9, n - 9);
+    b[3] = (uint8_t)(n - 5); b[4] = (uint8_t)((n - 5) >> 8); return n;
+}
 static bool manage(int c, unsigned op, const void* data, unsigned n) { uint8_t m[80] = {(uint8_t)op, (uint8_t)(op >> 8), (uint8_t)radio[c].index, 0, (uint8_t)n, 0}; memcpy(m + 6, data, n); return write(control, m, 6 + n) == (ssize_t)(6 + n); }
 static void users(void) {                                                   /* bluetoothd and the person in front of each device */
     uint8_t m[400]; struct pollfd p = {control, POLLIN, 0};
@@ -317,7 +357,8 @@ static void on_air(int ms) {
             uint8_t done[7] = {0x13, 5, 1, b[1], (uint8_t)(b[2] & 0x0F), 1, 0}; air(c, done, 7); air_frames++;
             if (dishonest && n > 9 && b[7] == 6 && !b[8]) dishonest(c, b + 9, (unsigned)n - 9);
             if (!(b[2] & 0x30)) b[2] |= 0x20;                               /* first fragment: another flag in the other direction */
-            if (write(radio[1 - c].fd, b, (size_t)n) != n) { printf("BT HOST FAIL: ACL frame of %d bytes refused: %s\n", (int)n, strerror(errno)); hfail++; }
+            if (noise && !chance(noise)) { uint32_t copies = chance(2) ? 1 : chance(5); if (chance(3)) n = damage(b, n); if (!copies) continue; while (--copies) (void)!write(radio[1 - c].fd, b, (size_t)n); }
+            if (write(radio[1 - c].fd, b, (size_t)n) != n && !noisy) { printf("BT HOST FAIL: ACL frame of %d bytes refused: %s\n", (int)n, strerror(errno)); hfail++; }
         }
         users(); if (any) continue;
         if (ms_now() >= end) return;
@@ -354,6 +395,10 @@ static struct pair_of start_pair(bool rfcomm, bool le, unsigned number, int leve
     for (int c = 0; c < 2; c++) { memcpy(rc[c].bdaddr, radio[c].address, 6); memcpy(l2[c].bdaddr, radio[c].address, 6); }
     const void *from = rfcomm ? (void*)&rc[0] : (void*)&l2[0], *to = rfcomm ? (void*)&rc[1] : (void*)&l2[1]; unsigned n = rfcomm ? sizeof(rc[0]) : sizeof(l2[0]);
     p.listener = socket(31, type, rfcomm ? 3 : 0); p.client = socket(31, type, rfcomm ? 3 : 0);
+    if (noisy) for (int i = 0; i < 2; i++) {                                /* another mode (credits, enhanced credits), BT_DEFER_SETUP */
+        uint8_t mode = (uint8_t)chance(5); uint32_t yes = 1; if (!rfcomm && mode > 2) (void)!setsockopt(i ? p.client : p.listener, 274, 15, &mode, 1);
+        if (!chance(5)) (void)!setsockopt(i ? p.client : p.listener, 274, 7, &yes, 4);
+    }
     CHECK(!bind(p.listener, to, n) && !set_security(p.listener, level) && !listen(p.listener, 2), "listener: %s", strerror(errno));
     CHECK(!bind(p.client, from, n) && !set_security(p.client, client_level ? client_level : level) && connect(p.client, to, n) < 0 && errno == EINPROGRESS, "connect: %s", strerror(errno));
     return p;
@@ -377,7 +422,7 @@ static void transfer_check(const char* what, int from, int to, uint64_t total, u
         if (round >= rest) for (ssize_t k; (k = recv(to, b, sizeof(b), 0)) > 0; got += (uint64_t)k) for (ssize_t i = 0; i < k; i++) wrong += b[i] != stream_byte(got + (uint64_t)i);
         idle = sent + got == before && round >= rest ? idle + 1 : 0;
     }
-    CHECK(got == total && !wrong, "%s: %llu of %llu bytes arrived, %u wrong", what, (unsigned long long)got, (unsigned long long)total, wrong);
+    reached[2] += (uint32_t)got; CHECK(got == total && !wrong, "%s: %llu of %llu bytes arrived, %u wrong", what, (unsigned long long)got, (unsigned long long)total, wrong);
 }
 static void switch_on(int c, const uint8_t* address) {
     uint8_t create[2] = {0xFF, 0}, reply[4] = {0}, on = 1; memcpy(radio[c].address, address, 6); radio[c].fd = open("/dev/vhci", O_RDWR | O_NONBLOCK);
@@ -461,24 +506,49 @@ static int legitimate(void) {
     close(control); printf("BT HOST: two devices %s, %u frames on the air\n", hfail ? "FAILED" : "PASSED", air_frames); return hfail != 0;
 }
 
-static char folder[400];                                                    /* of this program: its symbols are there */
+/* The same devices and services on a bad line: any order of what programs do, damaged packets. Everything must come back at the end. */
+static bool bad_line(uint32_t seed) {
+    noisy_seed = seed; chance_state = seed * 2654435761U | 1; noisy = true; noise = 0; hfail = 0; struct { uint16_t f, d, c; } a = {31, 0xFFFF, 3}; static const uint8_t address[2][6] = {{0x01, 0, 0, 1, 0xAA, 0}, {0x02, 0, 1, 1, 0xAA, 0}};
+    control = socket(31, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, 1); (void)!bind(control, &a, 6); radio[0].fd = radio[1].fd = -1; radio[1].index = 0xFF; slow_device = -1; authenticating = -1;
+    for (int c = 0; c < 2; c++) switch_on(c, address[c]);
+    noise = (uint32_t[]){4, 12, 40, 200}[chance(4)]; struct pair_of open[4]; for (int i = 0; i < 4; i++) open[i] = (struct pair_of){-1, -1, -1};
+    for (uint32_t step = 0; step < 14; step++) {
+        struct pair_of* p = &open[chance(4)]; bool le = chance(2); int level = (int)chance(4);
+        switch (chance(8)) {
+        case 0: case 1: pair(le, (uint8_t)chance(5), (uint8_t)chance(5), chance(4), chance(4)); user[0].wrong = !chance(4); reached[0] += user[0].keys && user[1].keys; break;
+        case 2: case 3: case 4:
+            if (p->listener >= 0) close_pair(*p);
+            client_level = (int)chance(4); *p = start_pair(!le && chance(2), le, le ? 0x0081 + chance(2) : chance(2) ? 0x1001 : 9, level); client_level = 0;
+            if (chance(3)) finish_pair(p);
+            reached[1] += p->server >= 0;
+            break;
+        case 5: if (p->client >= 0) { int to = p->server >= 0 ? p->server : p->client; transfer_check("", chance(2) ? p->client : to, chance(2) ? to : p->client, 1 + chance(20000), 1 + chance(1200), chance(20)); } break;
+        case 6: if (p->client >= 0) set_security(chance(2) || p->server < 0 ? p->client : p->server, 1 + (int)chance(4)); on_air(200); break;
+        default: if (p->listener >= 0) { close_pair(*p); *p = (struct pair_of){-1, -1, -1}; } else if (chance(2)) forget(); break;
+        }
+    }
+    for (int i = 0; i < 4; i++) if (open[i].listener >= 0) close_pair(open[i]);
+    noise = 0; for (int c = 0; c < 2; c++) switch_off(c);
+    close(control); noisy = false;
+    for (unsigned i = 0; i < 200000 && (bluetooth_live_objects() || blocks != 1); i++) pass(step_ns);
+    if (bluetooth_live_objects() || blocks != 1) { printf("BT HOST FAIL: bad line %u: %u objects, %u blocks of memory left\n", seed, bluetooth_live_objects(), blocks); for (struct block* b = all_blocks; b; b = b->next) if (b->next) { printf(" %u bytes made by\n", (unsigned)b->bytes); print_places(b->made_by, 8); } return false; }
+    return true;
+}
 static int32_t crashed(void* pointers) {                                    /* says where in the kernel's source it happened */
     uint32_t code = **(uint32_t**)pointers; if (code != 0xC0000005U && code != 0xC000001DU && code != 0x80000003U) return 0;
+    if (noisy) printf("BT HOST: bad line %u\n", noisy_seed);
     printf("BT HOST: exception 0x%x after %u ACL frames and %u commands of the kernel\n", code, host_acl_count, host_cmd_count);
-    void *trace[40], *self = (void*)(int64_t)-1; unsigned n = RtlCaptureStackBackTrace(0, 40, trace, NULL); SymSetOptions(0x12); SymInitialize(self, folder, 1);
-    for (unsigned i = 0; i < n; i++) {
-        struct { uint32_t size, type; uint64_t reserved[2]; uint32_t index, bytes; uint64_t base; uint32_t flags; uint64_t value, address; uint32_t reg, scope, tag, length, capacity; char name[200]; } symbol = {.size = 88, .capacity = 199};
-        struct { uint32_t size; void* key; uint32_t number; const char* file; uint64_t address; } line = {.size = 40}; uint64_t offset; uint32_t column;
-        if (SymFromAddr(self, U(trace[i]) - 1, &offset, &symbol) && SymGetLineFromAddr64(self, U(trace[i]) - 1, &column, &line)) printf("  %s  %s:%u\n", symbol.name, line.file, line.number);
-    }
+    void* trace[40]; print_places(trace, RtlCaptureStackBackTrace(0, 40, trace, NULL));
     fflush(stdout); _Exit(4);
 }
 int main(int argc, char** argv) {
     verbose = argc > 1 && !strcmp(argv[1], "-v"); AddVectoredExceptionHandler(1, crashed);
     snprintf(folder, sizeof(folder), "%s", argv[0]); for (size_t n = strlen(folder); n && folder[n] != '/' && folder[n] != '\\'; n--) folder[n] = 0;
-    bluetooth_init();
-    int result = hostile(); result |= legitimate();
-    for (unsigned i = 0; i < 200000 && bluetooth_live_objects(); i++) pass(step_ns);   /* links and pairings that end by a time limit */
+    bluetooth_init(); uint32_t first = 1, count = 200; int result = 0;
+    if (argc > 3 && !strcmp(argv[1], "line")) { first = (uint32_t)atoi(argv[2]); count = (uint32_t)atoi(argv[3]); } else { result = hostile(); result |= legitimate(); }
+    reached[2] = 0; for (uint32_t i = 0; i < count; i++) result |= !bad_line(first + i);
+    printf("BT HOST: %u bad lines: %u pairings, %u connections, %u KiB got through\n", count, reached[0], reached[1], reached[2] >> 10);
+    for (unsigned i = 0; i < 200000 && (bluetooth_live_objects() || blocks != 1); i++) pass(step_ns);   /* links and pairings that end by a time limit */
     if (bluetooth_live_objects()) { printf("BT HOST: %u objects left after the last socket was closed\n", bluetooth_live_objects()); result = 1; }
     if (blocks != 1) { printf("BT HOST: %u blocks of memory (%llu bytes) left, expected the worker's stack\n", blocks, (unsigned long long)block_bytes); result = 1; }
     printf("BT HOST %s: %u commands of the kernel answered, %llu objects made, at most %llu KiB at a time, %llu s of simulated time\n", result ? "FAILED" : "PASSED", host_cmd_count,

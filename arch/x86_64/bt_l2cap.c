@@ -614,13 +614,14 @@ void l2cap_poll(uint64_t now) {
         struct bt_conn* c = l2cap_chan_conn(ch);
         if (ch->await_info && c && c->info_deadline && now >= c->info_deadline) { info_complete(c); next = chans; continue; }   /* no answer: go on */
         if (!ch->deadline || now < ch->deadline) continue;
-        ch->deadline = 0; next = chans;                                    /* what follows may free any channel */
+        ch->deadline = 0;
         if (ch->state == CHAN_DISCONN || ch->state == CHAN_CONNECT) chan_closed(ch, ch->state == CHAN_DISCONN ? 0 : E_TIMEDOUT);
         else if (ch->pending_rsp || ch->deferred) refuse_pending(ch, 0x0003);
         else if (ch->await_info && !ch->initiator) refuse_pending(ch, 0x0002);
         else if (ch->state == CHAN_SECURITY) chan_closed(ch, E_TIMEDOUT);   /* the peer does not know the channel yet */
         else if (ch->state == CHAN_CONFIG) send_disconnect(ch);
         else if (ch->state == CHAN_CONNECTED && ch->suspended) { if (chan_secure(ch, c)) chan_resume(ch); else chan_abort(ch, E_ACCES); }
+        next = chans;                                                      /* this channel, or any other, may be gone */
     }
 }
 uint64_t l2cap_next_event(uint64_t now) {

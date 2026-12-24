@@ -1,8 +1,10 @@
 """The kernel's Bluetooth stack against a hostile peer and a program without rights, on this PC and without a VM
 (tests/bt_host_test.c). The cases are the ones of `hw64 hostile` in arch/x86_64/bluez_user.c, cut out of that program, so
-what is added there for the VM campaign (tests/test_x64_bluez.py, cases hostile and hostile_smp) runs here as well.
+what is added there for the VM campaign (tests/test_x64_bluez.py, cases hostile and hostile_smp) runs here as well. Then two
+devices pair and talk to each other: what must work, a device that lies, and 200 lines with damaged packets.
 
-    python -I tests/test_bt_host.py [-v]     -v: with the kernel's messages"""
+    python -I tests/test_bt_host.py [-v]                 -v: with the kernel's messages
+    python -I tests/test_bt_host.py line FIRST COUNT     only the damaged lines, from seed FIRST (a failure names its seed)"""
 from pathlib import Path
 import os
 import subprocess
@@ -30,7 +32,8 @@ with tempfile.TemporaryDirectory(prefix='nexus-bt-') as directory:
     compiler = [str(ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'), 'cc', '-target', 'x86_64-windows-gnu', '-std=gnu11', '-O1', '-DNEXUS_NATIVE64=1',
                 '-D__USE_MINGW_ANSI_STDIO=1', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined', '-fno-sanitize-recover=all']
     subprocess.run([*compiler, '-I', str(work), str(ROOT / 'tests/bt_host_test.c'), *(str(KERNEL / name) for name in SOURCES), '-ldbghelp', '-o', str(program)], check=True)
-    result = subprocess.run([str(program), *sys.argv[1:]], capture_output=True, text=True, errors='replace', timeout=240)
+    result = subprocess.run([str(program), *sys.argv[1:]], capture_output=True, text=True, errors='replace', timeout=3600 if 'line' in sys.argv else 240)
     print(result.stdout[-6000:], result.stderr[-3000:])
-    assert result.returncode == 0 and 'BZ HOSTILE PASSED' in result.stdout and 'BT HOST PASSED' in result.stdout, f'exit {result.returncode & 0xFFFFFFFF:#x}'
+    wanted = ['BT HOST PASSED'] if 'line' in sys.argv else ['BZ HOSTILE PASSED', 'two devices PASSED', 'BT HOST PASSED']
+    assert result.returncode == 0 and all(text in result.stdout for text in wanted), f'exit {result.returncode & 0xFFFFFFFF:#x}'
 print('PASS Bluetooth stack against a hostile peer')
