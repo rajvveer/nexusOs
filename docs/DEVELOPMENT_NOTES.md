@@ -1920,7 +1920,7 @@ native.h.
   affected), PERF_EVENTS_*; unknown options EINVAL instead of ENOSYS); fcntl F_SETOWN/F_GETOWN(_EX) and F_SETSIG/
   F_GETSIG with O_ASYNC signal-driven I/O and leases (F_SETLEASE/F_GETLEASE) since round 2, F_DUPFD_QUERY,
   F_GET/SET_RW_HINT; F_NOTIFY stays EINVAL; AF_UNIX takes the generic SOL_SOCKET options (SO_SNDBUF/RCVBUF(FORCE) doubled, RCVLOWAT, KEEPALIVE,
-  REUSEADDR, PRIORITY, PASSSEC, BROADCAST, RCVTIMEO/SNDTIMEO kept but not applied); ioctl coverage is per device class
+  REUSEADDR, PRIORITY, PASSSEC, BROADCAST, RCVTIMEO/SNDTIMEO); ioctl coverage is per device class
   (unchanged; terminals, block, sockets, input, DRM, sound, USB as their sections describe). O_DIRECT on regular files
   opens (page-cache I/O, no alignment rules) instead of EINVAL.
 - **Fixed on the way**: execve of a multithreaded process was ENOSYS (-38): now Linux de_thread (the other threads are
@@ -2055,6 +2055,19 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   (sndbuf charge, EAGAIN/POLLOUT); CLOCK_*_ALARM reads; pidfd_send_signal on /proc/PID; kill/rt_sigqueueinfo by TID
   with the named task offered the signal first; `/dev/full`; select/pselect keep the timeout under the
   STICKY_TIMEOUTS personality.
+- **Limits and lifetimes of IPC** (security review, 2026-12-24). *Unix sockets* (ipc.c): every queued message is charged
+  to its sender, its bytes plus `PACKET_CHARGE` 768; a socket sends while it is below its SO_SNDBUF (212992 by default,
+  about 277 small messages; `net.core.wmem_max` caps the option), else it waits (SO_SNDTIMEO), answers EAGAIN or, on a
+  stream, the bytes written so far. POLLOUT comes back when a quarter is left. A stream write goes out in pieces of at
+  most half the limit, so one recv returns at most one piece; a datagram or record above SO_SNDBUF - 32 is EMSGSIZE.
+  When all queues together hold more than an eighth of the memory, every socket is down to 4608 bytes. Descriptors in
+  flight are counted per user (ETOOMANYREFS), an io_uring descriptor is refused. A message leaves its queue only when
+  the reader's addresses are good, and nothing sleeps between choosing it and taking it. A program that must never wait
+  for a client uses MSG_DONTWAIT (nexusd cuts such a client off; Wayland clients have 1 MiB in the compositor).
+  *Binder*: the receive area is read-only for its owner for good (mprotect EACCES), and what a buffer refers to is kept
+  in kernel memory. After the first context manager only its user can become the next one while the device is open
+  anywhere. *mq_notify*: a registration ends with its process and at its exec. *System V semaphores*: the undo record
+  is looked up again after every sleep.
 - **Two old bugs found by LTP**: (1) inet.c `transmit_one` pointed `o.source` at a variable declared inside an inner
   block, so an IPv6 datagram/ping/raw socket bound to a specific address sent with a stale stack value as its source:
   wrong checksum, the datagram silently dropped by the receiver (LTP recvmsg02 hung on [::1]; any UDP client bound to
