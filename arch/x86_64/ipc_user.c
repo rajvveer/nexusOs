@@ -4,7 +4,10 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
 #include <time.h>
 #include <signal.h>
 #include <unistd.h>
@@ -69,6 +72,60 @@ static int timeouts(void) {
     clock_gettime(CLOCK_MONOTONIC, &start);
     if (accept(listener, 0, 0) != -1 || errno != EAGAIN || elapsed_ms(&start) < 150) return 62;
     if (close(listener)) return 63;
+    return 0;
+}
+/* What a socket has queued is bounded by its SO_SNDBUF: EAGAIN and no POLLOUT when it is full, SO_SNDTIMEO, partial and
+ * complete writes, EPIPE for a writer that waits, EMSGSIZE for a record that never fits; and a descriptor that is being
+ * sent stays usable although its number is closed while the sender waits. */
+static char block[300000];
+struct sending { int socket, fd, result; };
+static void* send_blocking(void* argument) { struct sending* s = argument; s->result = send_descriptor(s->socket, s->fd, "late"); return NULL; }
+static ssize_t fill(int socket, size_t size) {   /* bytes until EAGAIN */
+    ssize_t total = 0, n;
+    while ((n = send(socket, block, size, MSG_DONTWAIT | MSG_NOSIGNAL)) > 0 && total < 4000000) total += n;
+    return n == -1 && errno == EAGAIN ? total : -1;
+}
+static ssize_t drain(int socket) {
+    static char data[300000]; ssize_t total = 0, n;
+    while ((n = recv(socket, data, sizeof(data), MSG_DONTWAIT)) > 0) total += n;
+    return n == -1 && errno == EAGAIN ? total : -1;
+}
+static int bounds(void) {
+    int pair[2], status = 0; if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return 70;
+    ssize_t queued = fill(pair[0], 1000); struct pollfd p = {pair[0], POLLOUT, 0};
+    if (queued < 50000 || queued > 1000000 || poll(&p, 1, 0) != 0) { printf("[64] IPC BOUNDS queued %ld\n", (long)queued); return 71; }
+    struct timeval value = {0, 200000}, none = {0, 0}; struct timespec start; clock_gettime(CLOCK_MONOTONIC, &start);
+    if (setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value)) || send(pair[0], "x", 1, MSG_NOSIGNAL) != -1 || errno != EAGAIN || elapsed_ms(&start) < 150) return 72;
+    if (drain(pair[1]) != queued || poll(&p, 1, 0) != 1 || !(p.revents & POLLOUT)) return 73;
+    ssize_t part = send(pair[0], block, sizeof(block), MSG_DONTWAIT);   /* what fits, not all or nothing */
+    if (part <= 0 || part >= (ssize_t)sizeof(block) || drain(pair[1]) != part) return 74;
+    if (setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &none, sizeof(none))) return 75;
+    pid_t child = fork(); if (child < 0) return 76;
+    if (!child) {   /* reads everything back while the parent waits for room again and again */
+        close(pair[0]); unsigned at = 0; char data[7000]; ssize_t n;
+        while ((n = read(pair[1], data, sizeof(data))) > 0) for (ssize_t i = 0; i < n; i++, at++) if (data[i] != (char)(at % sizeof(block) * 7)) _exit(1);
+        _exit(n == 0 && at == 10 * sizeof(block) ? 0 : 2);
+    }
+    close(pair[1]); for (unsigned i = 0; i < sizeof(block); i++) block[i] = (char)(i * 7);
+    for (unsigned i = 0; i < 10; i++) if (write(pair[0], block, sizeof(block)) != (ssize_t)sizeof(block)) return 77;
+    if (close(pair[0]) || waitpid(child, &status, 0) != child || status) { printf("[64] IPC BOUNDS reader status %x\n", status); return 78; }
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) || (child = fork()) < 0) return 79;
+    if (!child) { close(pair[1]); while (send(pair[0], block, 5000, MSG_NOSIGNAL) > 0) {} _exit(errno == EPIPE ? 0 : 3); }
+    close(pair[0]); struct timespec pause = {0, 100000000}; nanosleep(&pause, NULL);
+    if (close(pair[1]) || waitpid(child, &status, 0) != child || status) return 80;
+    int small = 10000; if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) || setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small))) return 81;
+    if (send(pair[0], block, 20000, MSG_DONTWAIT) != -1 || errno != EMSGSIZE || send(pair[0], block, 15000, MSG_DONTWAIT) != 15000) return 82;
+    if (fill(pair[0], 1) < 1 || drain(pair[1]) < 15001) return 83;
+    int fd = open("/etc/native64.dat", O_RDONLY); struct sending s = {pair[0], fd, 0}; pthread_t thread; char byte = 0;
+    ssize_t records = fill(pair[0], 1); if (fd < 0 || records < 1 || pthread_create(&thread, NULL, send_blocking, &s)) return 84;
+    nanosleep(&pause, NULL); if (close(fd)) return 85;
+    while (records--) if (recv(pair[1], &byte, 1, 0) != 1) return 85;
+    if (pthread_join(thread, NULL) || s.result != 4) return 86;
+    char text[8], control[CMSG_SPACE(sizeof(int))]; struct iovec iov = {text, sizeof(text)}; int received = -1;
+    struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+    if (recvmsg(pair[1], &message, 0) != 4 || memcmp(text, "late", 4) || !CMSG_FIRSTHDR(&message)) return 87;
+    memcpy(&received, CMSG_DATA(CMSG_FIRSTHDR(&message)), sizeof(received));
+    if (read(received, &byte, 1) != 1 || (unsigned char)byte != 11 || close(received) || close(pair[0]) || close(pair[1])) return 88;
     return 0;
 }
 int main(void) {
@@ -141,6 +198,7 @@ int main(void) {
         if (send_descriptor(pair[0], pair[1], "cycle") != 5 || close(pair[1]) || close(pair[0])) return 28;
     }
     int timeout_status = timeouts(); if (timeout_status) return timeout_status;
-    puts("[64] IPC ALL PASSED: records/streams, credentials, rights, shared offsets, dup/fcntl, EOF, cycle cleanup and timeouts");
+    if ((timeout_status = bounds())) return timeout_status;
+    puts("[64] IPC ALL PASSED: records/streams, credentials, rights, shared offsets, dup/fcntl, EOF, cycle cleanup, timeouts and bounded queues");
     return 0;
 }
