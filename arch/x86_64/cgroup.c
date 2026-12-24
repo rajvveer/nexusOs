@@ -396,6 +396,7 @@ struct cgroup_ns* cgroup_ns_new(struct cgroup* at, int* error) {
     *error = 0; return ns;
 }
 uint64_t cgroup_ns_inode(struct cgroup_ns* ns) { return ns ? ns->inode : init_ns.inode; }
+struct user_namespace* cgroup_ns_owner(struct cgroup_ns* ns) { return ns ? ns->owner : NULL; }   /* NS_GET_USERNS (proc.c); NULL: the initial one */
 int cgroup_ns_setns(struct cgroup_ns* target) {
     struct credentials* c = credentials_current();
     if (!credentials_capable(c, target->owner, CAP_SYS_ADMIN) || !credentials_capable(c, credentials_namespace(c), CAP_SYS_ADMIN)) return -1;

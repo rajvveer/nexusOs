@@ -56,7 +56,7 @@ bool device_physical_mapping(unsigned device, uint64_t offset, uint64_t length, 
 void device_physical_retain(uint32_t token) { drm_blob_map_retain(token); }
 void device_physical_release(uint32_t token) { drm_blob_map_release(token); }
 int device_lookup(const char* path) {
-    char view[FAT32_PATH_MAX]; path = mount_virtual_path(path, view);   /* a container's /dev view (mount.c) */
+    char view[320]; path = mount_virtual_head(path, view, sizeof(view));   /* a container's /dev view (mount.c); no node has a longer name */
     if (!strcmp(path, "/dev/ptmx")) return DEVICE_PTMX;
     if (!strcmp(path, "/dev/tty")) return DEVICE_TTY;
     if (!strncmp(path, "/dev/pts/", 9)) return pty_lookup(path + 9);

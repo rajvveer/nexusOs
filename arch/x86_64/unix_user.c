@@ -40,7 +40,7 @@ static void abstract_tests(void) {
     char buffer[32]; struct sockaddr_un address; socklen_t size = sizeof(address);
     CHECK(getsockname(server, (struct sockaddr*)&address, &size) == 0 && size == 2 && address.sun_family == AF_UNIX);
     CHECK(getpeername(server, (struct sockaddr*)&address, &size) == -1 && errno == ENOTCONN);
-    CHECK(read(server, buffer, 1) == -1 && errno == ENOTCONN && listen(server, 1) == -1 && errno == EINVAL);
+    CHECK(read(server, buffer, 1) == -1 && errno == EINVAL && listen(server, 1) == -1 && errno == EINVAL);   /* Linux unix_stream_read_generic: EINVAL on a socket that was never connected */
     int reuse = 0; socklen_t reuse_size = sizeof(reuse);
     CHECK(!getsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, &reuse_size) && !reuse && reuse_size == sizeof(reuse));
     reuse = 1;

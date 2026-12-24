@@ -133,6 +133,14 @@ int disk_remove_path(const char* path) {
     if (victim.detached) ext4_release(&victim);
     return 0;
 }
+/* abi3b: renameat2 RENAME_EXCHANGE (2) / RENAME_WHITEOUT (4, | NOREPLACE 1) on the root filesystem: ext4 has them, FAT32 not */
+static uint32_t fsuid(void); static uint32_t fsgid(void);
+int disk_rename2_path(const char* from, const char* to, unsigned flags, fat32_file_t* moved, fat32_file_t* replaced) {
+    if (!posix) return -95;
+    int e = ext4_rename2(from, to, flags, fsuid(), fsgid(), moved, replaced);
+    if (!e) { moved->mount = 0; replaced->mount = 0; }
+    return e;
+}
 int disk_rename_path(const char* from, const char* to, bool no_replace, fat32_file_t* moved, fat32_file_t* replaced) {
     if (!posix) return fat32_rename_path(from, to, no_replace, moved, replaced);
     return ext4_rename(from, to, no_replace, moved, replaced);
@@ -236,7 +244,7 @@ static void parent_of(const char* path, char* parent) {
 }
 int disk_parent_access(const char* path) {
     if (!posix) return 0;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent, -12); parent_of(path, parent);
     fat32_file_t dir;
     int error = ext4_lookup(parent, &dir); if (error) return error == -20 ? -20 : -2;
     if (!dir.is_dir) return -20;
@@ -244,14 +252,20 @@ int disk_parent_access(const char* path) {
     return check_mode(&dir, DISK_MAY_WRITE | DISK_MAY_EXEC, false);
 }
 int disk_delete_access(const char* path, const fat32_file_t* victim) {
+    if (victim && (victim->iflags & 0x30U)) return -1;   /* abi3b: immutable / append-only: no unlink, rmdir or rename (LTP unlink09) */
     if (!posix) return 0;
     int error = disk_parent_access(path); if (error) return error;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent, -12); parent_of(path, parent);
     fat32_file_t dir; if (ext4_lookup(parent, &dir)) return -2;
     if ((dir.mode & S_ISVTX) && victim && fsuid() != victim->uid && fsuid() != dir.uid && !capable_on(victim, CAP_FOWNER)) return -1;   /* cont3 */
     return 0;
 }
 int disk_open_access(const fat32_file_t* file, uint64_t flags) {
+    if ((file->iflags & 0x30U) && !(flags & 0x200000)) {   /* abi3b: Linux may_open - immutable: no writing; append-only: O_APPEND to write, no O_TRUNC */
+        bool writing = (flags & 3) != 0;
+        if ((file->iflags & 0x10U) && (writing || (flags & 0x200))) return -1;
+        if ((file->iflags & 0x20U) && ((writing && !(flags & 0x400)) || (flags & 0x200))) return -1;
+    }
     if (!posix) return 0;
     unsigned mask = 0, access = flags & 3;
     if (access != 1) mask |= DISK_MAY_READ;
@@ -327,7 +341,7 @@ int disk_create_tmpfile(const char* directory, const char* name_path, uint32_t m
 }
 int disk_link_tmpfile(fat32_file_t* file, const char* path) {
     if (!posix) return -95;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent, -12); parent_of(path, parent);
     fat32_file_t dir; int error = ext4_lookup(parent, &dir); if (error) return error;
     if (!dir.is_dir) return -20;
     const char* leaf = path + strlen(path); while (leaf > path && leaf[-1] != '/') leaf--;
@@ -359,7 +373,7 @@ int disk_create_node(const char* path, uint32_t mode, uint32_t rdev, const char*
     }
     if (type != S_IFLNK) mode = (mode & S_IFMT) | (mode & 07777 & ~filesystem_umask());
     uint32_t uid = fsuid(), gid = fsgid();
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent, -12); parent_of(path, parent);
     fat32_file_t dir;
     if (!ext4_lookup(parent, &dir) && (dir.mode & S_ISGID)) {
         gid = dir.gid;
@@ -393,6 +407,11 @@ bool disk_stat(const fat32_file_t* file, struct memory_file* cache, struct linux
 }
 
 int disk_seek_data(fat32_file_t* file, struct memory_file* cache, uint64_t offset, bool hole, uint64_t* result) {
+    if (file->mount) {   /* abi3b: a mounted filesystem's file - never ext4's extent tree (its inode number is the mount's) */
+        uint64_t length = cache ? cache->size : file->size;
+        if (offset >= length) return -6;
+        *result = hole ? length : offset; return 0;   /* other mounts: the whole file is data (Linux generic_file_llseek) */
+    }
     uint64_t size = cache ? cache->size : file->size;
     bool orphan = cache && cache->disk.detached;   /* never written back: the disk inode is stale */
     if (cache && !orphan && (cache->dirty_pages || cache->metadata_dirty)) {
@@ -419,10 +438,13 @@ void disk_statfs(uint64_t* type, uint64_t* files, uint64_t* free_files) {
 /* ------------------------------------------------------------------ syscalls */
 bool mnt_lookup(const char*, fat32_file_t*);
 int mnt_refresh_file(fat32_file_t* file);
-struct path_target { char path[FAT32_PATH_MAX]; struct open_file* bound; fat32_file_t file; bool disk; };
+struct path_target { char* path; struct open_file* bound; fat32_file_t file; bool disk; };
+static void path_target_done(struct path_target* t) { kpath_free(t->path); }   /* path: a PATH_MAX buffer (kpath.c), NULL without memory (target_at) */
+#define PATH_TARGET(name) struct path_target name __attribute__((cleanup(path_target_done))) = {.path = kpath_alloc()}
 /* Resolve (dirfd, path) to a disk inode. AT_EMPTY_PATH (flags 0x1000) uses dirfd itself. */
 static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_ok, struct path_target* t) {
     t->bound = NULL; t->disk = false;
+    if (!t->path) return -12;
     int error;
     if (!address) { if (!empty_ok) return -14; t->path[0] = 0; }
     else if ((error = kernel_user_path(address, t->path))) return error;
@@ -448,6 +470,22 @@ static int target_at(uint64_t dirfd, uint64_t address, bool follow, bool empty_o
     t->disk = true; return 0;
 }
 static int refresh_everywhere(fat32_file_t* file) { file_refresh_views(file); return 0; }
+/* abi3b: FS_IOC_GETFLAGS / FS_IOC_SETFLAGS (kernel.c ioctl): on the ext4 root i_flags (IMMUTABLE 0x10, APPEND 0x20,
+ * NODUMP 0x40, NOATIME 0x80 change; EXTENTS shows), journaled through ext4_setattr; tmpfs through mount.c; else ENOTTY.
+ * Owner or CAP_FOWNER; changing IMMUTABLE/APPEND needs CAP_LINUX_IMMUTABLE (Linux fileattr_set_prepare). */
+int mnt_inode_flags(fat32_file_t* file, bool set, uint32_t* flags);
+int disk_inode_flags(fat32_file_t* file, bool set, uint32_t* flags) {
+    if (file->mount) return mnt_inode_flags(file, set, flags);
+    if (!posix) return -25;
+    ext4_refresh(file);
+    if (!set) { *flags = file->iflags & (0xF0U | 0x80000U); return 0; }
+    if (ext4_is_readonly()) return -30;
+    if (!owner_or_capable(file)) return -1;
+    if (((*flags ^ file->iflags) & 0x30U) && !capable(9 /* CAP_LINUX_IMMUTABLE */)) return -1;
+    struct ext4_attr attr; memset(&attr, 0, sizeof(attr)); attr.valid = EXT4_ATTR_FLAGS; attr.iflags = *flags & 0xF0U;
+    int error = ext4_setattr(file, &attr); if (error) return error;
+    return refresh_everywhere(file);
+}
 static int do_chmod(struct path_target* t, uint64_t mode) {
     if (!t->disk && !t->bound && proc_path(t->path) && capable(CAP_FOWNER)) return 0;   /* root's chmod of a proc file (Android init: /proc/cmdline 0440): accepted, the synthesized modes stay */
     if (!t->disk) {   /* kabi3: /dev/shm (shmfs) names and memory files take chmod on an ext4 root too (LTP's lib chmods its /dev/shm area) */
@@ -464,6 +502,7 @@ static int do_chmod(struct path_target* t, uint64_t mode) {
         return (mode & 07777) == (st.mode & 07777) ? 0 : -1;
     }
     if (ext4_is_readonly() || mount_path_readonly(t->path)) return -30;
+    if (t->file.iflags & 0x30U) return -1;   /* abi3b: immutable / append-only */
     if (!owner_or_capable(&t->file)) return -1;
     if ((t->file.mode & S_IFMT) == S_IFLNK) return -95;
     mode &= 07777;
@@ -480,7 +519,8 @@ static int attrib_event(int error, struct path_target* t) {
 int vfs_fchmod(void* description, uint64_t mode) {
     struct open_file* f = description; fat32_file_t* disk = kernel_file_disk(f);
     if (!disk) return -1;
-    struct path_target t; t.bound = f; t.disk = true; t.file = *disk; strcpy(t.path, fd_internal_path(f));
+    PATH_TARGET(t); if (!t.path) return -12;
+    t.bound = f; t.disk = true; t.file = *disk; strcpy(t.path, fd_internal_path(f));
     if (posix) ext4_refresh(&t.file);
     return attrib_event(do_chmod(&t, mode), &t);
 }
@@ -494,6 +534,7 @@ static int do_chown(struct path_target* t, uint32_t user_uid, uint32_t user_gid)
         t->disk = true;
     }
     if (!t->disk) return t->bound || proc_path(t->path) || device_lookup(t->path) >= 0 ? -1 : -2;
+    if (t->file.iflags & 0x30U) return -1;   /* abi3b: immutable / append-only (Linux notify_change) */
     uint32_t uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu;
     if (user_uid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_uid, false, &uid)) return -22;
     if (user_gid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_gid, true, &gid)) return -22;
@@ -537,9 +578,9 @@ int disk_may_link(const fat32_file_t* file) {
 static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t newaddr, uint64_t flags) {
     if (flags & ~0x1400ULL) return -22;
     if ((flags & 0x1000) && !capable(2)) return -2; /* AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH */
-    struct path_target source;
+    PATH_TARGET(source);
     int error = target_at(olddir, oldaddr, (flags & 0x400) != 0, (flags & 0x1000) != 0, &source); if (error) return error;
-    char path[FAT32_PATH_MAX];
+    KPATH(path, -12);
     if ((error = kernel_user_path(newaddr, path))) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
@@ -563,7 +604,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     if (!type) type = S_IFREG;
     if (type != S_IFREG && type != S_IFCHR && type != S_IFBLK && type != S_IFIFO && type != S_IFSOCK) return -22;
     if ((type == S_IFCHR || type == S_IFBLK) && !(type == S_IFCHR && dev == 0) && (!capable(CAP_MKNOD) || kernel_device_denied(type, (uint32_t)dev, 4))) return -1;   /* whiteouts (0:0) need no capability (Linux 5.8) */
-    char path[FAT32_PATH_MAX]; int error = kernel_user_path(address, path); if (error) return error;
+    KPATH(path, -12); int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
     struct open_file* bound;
     if ((error = kernel_path_at(dirfd, path, false, &bound)) || (error = landlock_make(path, type))) return error;
@@ -573,7 +614,7 @@ static int do_mknod(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t de
     if (mnt_lookup(path, &file)) return -17;
     if (!posix) {
         if (type == S_IFCHR || type == S_IFBLK || type == S_IFIFO) return -1;
-        char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+        KPATH(parent, -12); parent_of(path, parent);
         if (fat32_is_readonly() || !kernel_private_path(parent)) return -30;
     }
     if ((error = mount_root_name(path))) return error;   /* from here on its place on the root filesystem */
@@ -599,6 +640,8 @@ static void unix_to_fat(int64_t seconds, uint16_t* date, uint16_t* time) {
 }
 static int do_utimes(struct path_target* t, int64_t atime, int64_t mtime) {
     if (!t->disk) return t->bound ? 0 : proc_path(t->path) || device_lookup(t->path) >= 0 ? 0 : -2;
+    /* abi3b: Linux vfs_utimes/notify_change - both UTIME_OMIT does nothing; immutable: EPERM; append-only: only "now" for both */
+    if (!(atime == UTIME_OMIT_NS && mtime == UTIME_OMIT_NS) && ((t->file.iflags & 0x10U) || ((t->file.iflags & 0x20U) && !(atime == UTIME_NOW_NS && mtime == UTIME_NOW_NS)))) return -1;
     if (!posix) {
         /* vfat: the write time is stored (Windows programs and archivers set it); FAT has no access time of day. */
         if (mtime == UTIME_OMIT_NS) return 0;
@@ -674,7 +717,7 @@ static void ts_set(struct statx_ts* ts, int64_t sec, uint64_t ns) { ts->sec = se
 static int do_statx(uint64_t dirfd, uint64_t address, uint64_t flags, uint64_t mask, uint64_t output) {
     if (flags & ~(0x100ULL | 0x800ULL | 0x1000ULL | 0x6000ULL) || (flags & 0x6000) == 0x6000 || (mask & 0x80000000ULL)) return -22;
     if (!accessible(output, sizeof(struct statx64), true)) return -14;
-    struct path_target t;
+    PATH_TARGET(t);
     int error = target_at(dirfd, address, !(flags & 0x100), (flags & 0x1000) != 0, &t); if (error) return error;
     struct linux_stat st;
     if (t.bound) { if ((error = fd_description_stat(t.bound, &st))) return error; }
@@ -687,7 +730,7 @@ static int do_statx(uint64_t dirfd, uint64_t address, uint64_t flags, uint64_t m
     x.rdev_minor = (uint32_t)((st.rdev & 0xFF) | ((st.rdev >> 12) & ~0xFFULL));
     x.dev_major = (uint32_t)(((st.dev >> 8) & 0xFFF) | ((st.dev >> 32) & ~0xFFFULL));
     x.dev_minor = (uint32_t)((st.dev & 0xFF) | ((st.dev >> 12) & ~0xFFULL));
-    x.mnt_id = 20 + st.dev; x.mask |= 0x1000;   /* the mountinfo id (mount.c), as fsext.c statx */
+    { uint64_t mount_statx_id(const char* path, uint64_t dev); x.mnt_id = mount_statx_id(t.bound ? fd_internal_path(t.bound) : t.path, st.dev); x.mask |= 0x1000; }   /* the mountinfo id (mount.c), as fsext.c statx (abi3b: per mount) */
     if (mask & 0x4000) { x.mask = (x.mask & ~0x1000U) | 0x4000; x.mnt_id += 0x80000000ULL; }   /* STATX_MNT_ID_UNIQUE (statmount, kabi3.c) */
     if (t.disk && posix) {
         if (t.file.btime) { ts_set(&x.btime, t.file.btime / 1000000000LL, (uint64_t)(t.file.btime % 1000000000LL)); x.mask |= 0x800; }
@@ -703,7 +746,7 @@ static int do_statx(uint64_t dirfd, uint64_t address, uint64_t flags, uint64_t m
 static int do_access(uint64_t dirfd, uint64_t address, uint64_t mode, uint64_t flags) {
     if (mode & ~7ULL) return -22;
     if (flags & ~(0x100ULL | 0x200ULL | 0x1000ULL)) return -22;
-    struct path_target t;
+    PATH_TARGET(t);
     int error = target_at(dirfd, address, !(flags & 0x100), (flags & 0x1000) != 0, &t); if (error) return error;
     if (!t.disk || !posix) {
         struct linux_stat st;
@@ -793,6 +836,7 @@ static int xattr_target(struct registers* r, bool by_fd, bool follow, struct pat
         return error;
     }
     struct open_file* f = kernel_file(r->rdi); if (!f) return -9;
+    if (!t->path) return -12;
     fat32_file_t* disk = kernel_file_disk(f);
     t->bound = f; t->disk = disk != NULL; strcpy(t->path, fd_internal_path(f));
     if (disk) { t->file = *disk; if (t->file.mount) { if (mnt_refresh_file(&t->file)) return -5; } else if (posix) ext4_refresh(&t->file); }
@@ -803,7 +847,7 @@ static int64_t do_xattr(struct registers* r) {
     bool by_fd = call == 190 || call == 193 || call == 196 || call == 199;
     bool follow = !(call == 189 || call == 192 || call == 195 || call == 198);
     bool set = call <= 190, get = call >= 191 && call <= 193, list = call >= 194 && call <= 196, remove = call >= 197;
-    struct path_target t; t.disk = false;
+    PATH_TARGET(t);
     int error = xattr_target(r, by_fd, follow, &t); if (error) return error;
     char name[256];                                         /* XATTR_NAME_MAX 255 + NUL: empty or longer is ERANGE */
     if (!list) {
@@ -820,6 +864,7 @@ static int64_t do_xattr(struct registers* r) {
     bool mounted = t.disk && t.file.mount && mnt_file_xattrs(&t.file);
     bool ext4_file = (posix && t.disk && !t.file.mount) || mounted;
     if (!ext4_file) return list ? 0 : -95;
+    if ((set || remove) && (t.file.iflags & 0x30U)) return -1;   /* immutable / append-only (Linux xattr_permission; LTP setxattr03) */
     bool trusted = !list && !strncmp(name, "trusted.", 8), user = !list && !strncmp(name, "user.", 5), security = !list && !strncmp(name, "security.", 9);
     bool acl = !list && (!strcmp(name, "system.posix_acl_access") || !strcmp(name, "system.posix_acl_default"));
     unsigned type = t.file.mode & S_IFMT;
@@ -876,7 +921,7 @@ static int64_t do_xattr(struct registers* r) {
     arena_free((uint64_t)buffer, room); return result;
 }
 int64_t vfs_call(struct registers* r) {
-    struct path_target t; int error; int64_t times[2];
+    PATH_TARGET(t); int error; int64_t times[2];
     switch (r->rax) {
     case 188: case 189: case 190: case 191: case 192: case 193: case 194: case 195: case 196: case 197: case 198: case 199:
         return do_xattr(r);
@@ -906,6 +951,7 @@ int64_t vfs_call(struct registers* r) {
         }
         if (!disk) { int s = fd_socket_chown(f, (uint32_t)r->rsi, (uint32_t)r->rdx); if (s != 1) return s; }
         if (!disk) return kernel_file_memory(f) ? 0 : -1;
+        if (!t.path) return -12;
         t.bound = f; t.disk = true; t.file = *disk; strcpy(t.path, fd_internal_path(f));
         if (posix) ext4_refresh(&t.file);
         return attrib_event(do_chown(&t, (uint32_t)r->rsi, (uint32_t)r->rdx), &t);
@@ -927,6 +973,7 @@ int64_t vfs_call(struct registers* r) {
     case 280: {
         uint64_t flags = r->r10;
         if (flags & ~(0x100ULL | 0x1000ULL)) return -22;
+        if (!r->rsi && (int32_t)r->rdi == -100) return -14;   /* abi3b: no name and AT_FDCWD is a path call (Linux do_utimes: EFAULT; LTP utimes01) */
         if (r->rdx) { if ((error = read_timespec(r->rdx, times))) return error; }
         else times[0] = times[1] = UTIME_NOW_NS;
         if ((error = target_at(r->rdi, r->rsi, !(flags & 0x100), !r->rsi || (flags & 0x1000), &t))) return error;
@@ -936,7 +983,7 @@ int64_t vfs_call(struct registers* r) {
     case 269: return do_access(r->rdi, r->rsi, r->rdx, 0);
     case 439: return do_access(r->rdi, r->rsi, r->rdx, r->r10);
     case 76: {
-        char path[FAT32_PATH_MAX];
+        KPATH(path, -12);
         if ((int64_t)r->rsi < 0) return -22;
         if ((error = kernel_user_path(r->rdi, path))) return error;
         return kernel_truncate_path(path, r->rsi);

@@ -14,7 +14,11 @@
 /* FAT32 limits */
 #define FAT32_MAX_OPEN   32
 #define FAT32_LFN_MAX    255
+#ifdef NEXUS_NATIVE64
+#define FAT32_PATH_MAX   4096   /* abi3b: Linux PATH_MAX; the 64-bit kernel keeps such buffers off the stack (arch/x86_64/kpath.c) */
+#else
 #define FAT32_PATH_MAX   512
+#endif
 #define FAT32_NATIVE_SOCKET 1
 #define FAT32_NATIVE_SYMLINK 2
 

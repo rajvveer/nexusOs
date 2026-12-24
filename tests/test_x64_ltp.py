@@ -7,7 +7,7 @@ This script makes a FAT staging image (apps64.img grown) with /opt/ltp/{bin,runt
 permissions, ownership, links: what LTP's fs and syscalls tests assume) and boots it with /nexus/test-kabi3 +
 /nexus/kabi3-only=ltp: /bin/kabi3 (root, pid 1) runs every runtest line ("[64] LTP <group> <tag> PASS|FAIL|BROK|CONF|
 WARN|TIMEOUT|NOTBUILT|SHELL"). Summary: per-group counts in WORKDIR/ltp-summary.txt.
-Usage: python -I tests/test_x64_ltp.py WORKDIR LTP_OUT_DIR [--groups syscalls,mm,...] [--smp 2] [--accel whpx|tcg] [--size MB] [--minimal]
+Usage: python -I tests/test_x64_ltp.py WORKDIR LTP_OUT_DIR [--groups syscalls,mm,...] [--smp 2] [--accel whpx|tcg] [--size MB] [--minimal] [--verbose]
        [--monitor PORT] [--busybox PATH] [--libgcc PATH]
 """
 from pathlib import Path
@@ -28,6 +28,8 @@ groups = option('--groups', 'syscalls,syscalls-ipc,mm,fs,fs_perms_simple,sched,p
 smp = int(option('--smp', '2')); accel = option('--accel', 'whpx'); size_mb = int(option('--size', '700'))
 minimal = '--minimal' in args
 if minimal: args.remove('--minimal')
+verbose = '--verbose' in args   # abi3b: log the whole output of every test that does not pass
+if verbose: args.remove('--verbose')
 monitor = option('--monitor', '')   # an HMP port (ws_kabi3_tools/sample.py)
 busybox = Path(option('--busybox', r'D:\nexustest\wave3\ws_kabi3_dl\busybox\busybox'))   # Debian busybox-static (kabi3-lock.json): /bin/sh + applets
 libgcc = Path(option('--libgcc', r'D:\nexustest\wave3\ws_kabi3_dl\libgcc\libgcc_s.so.1'))   # Debian libgcc-s1 (kabi3-lock.json): glibc's pthread_exit/pthread_cancel unwinder
@@ -111,6 +113,7 @@ batch = ['fatput', str(fat), 'put', str(WORK / 'marker'), 'nexus/test-kabi3', 'p
          'mkdir', 'opt/ltp', 'mkdir', 'opt/ltp/bin', 'mkdir', 'opt/ltp/runtest', 'put', str(WORK / 'groups'), 'opt/ltp/groups', 'put', str(WORK / 'kconfig'), 'opt/ltp/kconfig']
 if busybox.exists(): batch += ['put', str(busybox), 'bin/busybox']   # the runner links sh, cat, true... to it
 if libgcc.exists(): batch += ['put', str(libgcc), 'lib/x86_64-linux-gnu/libgcc_s.so.1']   # else pthread_exit aborts ("libgcc_s.so.1 must be installed")
+if verbose: batch += ['put', str(WORK / 'marker'), 'opt/ltp/verbose']
 for f in sorted((LTP / 'runtest').iterdir()): batch += ['put', str(f), 'opt/ltp/runtest/' + f.name]
 wanted = None
 if minimal:   # only the programs the chosen runtest files start (quick experiments; helpers they exec are left out)

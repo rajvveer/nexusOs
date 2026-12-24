@@ -135,12 +135,12 @@ void inotify_event(const char* path, const fat32_file_t* file, uint32_t mask, ui
     if (!file) { if (!fat32_lookup(path, &found)) return; file = &found; }
     uint64_t inode = disk_inode_id(file); uint32_t directory = file->is_dir ? IN_ISDIR : 0; bool unlinked = file->detached;
     if ((mask & CHILD_EVENTS) && path[0] == '/' && path[1]) {
-        char parent[FAT32_PATH_MAX]; unsigned size = strlen(path), leaf = size;
-        if (size >= sizeof(parent)) return;
+        KPATH_TRY(parent); unsigned size = strlen(path), leaf = size;
+        if (size >= FAT32_PATH_MAX) return;
         while (leaf && path[leaf - 1] != '/') leaf--;
-        memcpy(parent, path, leaf > 1 ? leaf - 1 : 1); parent[leaf > 1 ? leaf - 1 : 1] = 0;
+        if (parent) { memcpy(parent, path, leaf > 1 ? leaf - 1 : 1); parent[leaf > 1 ? leaf - 1 : 1] = 0; }
         fat32_file_t directory_entry;
-        if (path[leaf] && fat32_lookup(parent, &directory_entry))
+        if (parent && path[leaf] && fat32_lookup(parent, &directory_entry))   /* (without memory the directory's watches miss this one) */
             deliver(disk_inode_id(&directory_entry), (mask & CHILD_EVENTS) | directory, cookie, path + leaf, unlinked);
     }
     if (mask & SELF_EVENTS)   /* (DELETE_SELF and MOVE_SELF carry no IN_ISDIR on Linux: LTP inotify02/04) */
@@ -227,7 +227,7 @@ static int create(uint64_t flags) {
 static int add_watch(struct inotify* in, uint64_t address, uint32_t mask) {
     if (!(mask & ALL_EVENTS)) return -22;
     if ((mask & IN_MASK_ADD) && (mask & IN_MASK_CREATE)) return -22;
-    char path[FAT32_PATH_MAX]; struct open_file* bound = NULL; struct linux_stat stat;
+    KPATH(path, -12); struct open_file* bound = NULL; struct linux_stat stat;
     int error = native_path_resolve((uint64_t)-100, address, !(mask & IN_DONT_FOLLOW), path, &bound);
     if (!error) error = native_path_stat(path, bound, !(mask & IN_DONT_FOLLOW), &stat);
     if (error) return error;

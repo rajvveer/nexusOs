@@ -54,23 +54,30 @@ static void slot_release(uint64_t* slot) {
     *slot = 0;
 }
 static void fsum_forget(const struct memory_file* file, uint64_t from);
-/* tmpfs size= (tmpfs.c): written pages are charged to the filesystem's quota; sparse growth by truncate is not */
-bool memory_quota_grow(struct memory_file* file, uint64_t new_size) {
-    if (!file->quota) return true;
-    uint64_t want = (new_size + PAGE - 1) / PAGE;
-    if (want <= file->quota_pages) return true;
-    uint64_t more = want - file->quota_pages;
-    if (file->quota->limit && file->quota->used + more > file->quota->limit) return false;
-    file->quota->used += more; file->quota_pages = want; return true;
+/* tmpfs size= (tmpfs.c): every page a file holds, resident or swapped, is charged to its filesystem (Linux counts shmem's
+ * blocks): a hole costs nothing and a punched page is given back. The charge is taken where a page enters the list
+ * (new_frame refuses it when the filesystem is full, so a store through a mapping cannot pass the limit either), under
+ * cache_lock like the page count itself. */
+static bool quota_full(const struct memory_file* file) { return file->quota && file->quota->limit && file->quota->used >= file->quota->limit; }
+static void page_counted(struct memory_file* file) { file->pages++; if (file->quota) file->quota->used++; }
+static void page_dropped(struct memory_file* file) { file->pages--; if (file->quota) file->quota->used--; }
+bool memory_quota_full(struct memory_file* file) { spin_acquire(&cache_lock); bool full = quota_full(file); spin_release(&cache_lock); return full; }
+/* fallocate: does the filesystem have a page for everything that pages [first, last) of the file have not got yet? */
+bool memory_quota_room(struct memory_file* file, uint64_t first, uint64_t last) {
+    if (!file->quota || !file->quota->limit) return true;
+    uint64_t missing = last - first;
+    spin_acquire(&cache_lock);
+    for (struct memory_block* b = file->blocks; b && b->first < last; b = b->next)
+        for (unsigned i = 0; i < 510; i++) if (b->frames[i] && b->first + i >= first && b->first + i < last) missing--;
+    bool room = file->quota->used < file->quota->limit ? missing <= file->quota->limit - file->quota->used : !missing;
+    spin_release(&cache_lock); return room;
 }
-static void quota_shrink(struct memory_file* file, uint64_t size) {
-    uint64_t keep = (size + PAGE - 1) / PAGE;
-    if (!file->quota || keep >= file->quota_pages) return;
-    file->quota->used -= file->quota_pages - keep; file->quota_pages = keep;
+void memory_quota_detach(struct memory_file* file) {   /* tmpfs: the inode goes; what still maps the file keeps its pages */
+    if (!file->quota) return;
+    spin_acquire(&cache_lock); file->quota->used -= file->pages; file->quota = NULL; spin_release(&cache_lock);
 }
-void memory_quota_detach(struct memory_file* file) { quota_shrink(file, 0); file->quota = NULL; }   /* tmpfs: the inode goes */
 static void cache_free(struct memory_file* file) {
-    quota_shrink(file, 0);
+    memory_quota_detach(file);
     if (vm_audit_on) { memory_file_audit_free(file); fsum_forget(file, 0); }
     mark_clean_file(file);
     spin_acquire(&cache_lock);
@@ -226,6 +233,7 @@ void memory_file_cache_stats(uint64_t* misses, uint64_t* readahead) { *misses = 
 static bool read_failed;
 bool memory_file_read_failed(void) { return read_failed; }
 static uint64_t new_frame(struct memory_file* file, uint64_t index) {
+    if (quota_full(file)) return 0;
     uint64_t frame = frame_alloc_user(); if (!frame) return 0;   /* cache pages are user memory: the kernel reserve stays */
     if (memcg_on) memory_frame_memcg_kind(frame, file->disk_backed ? MEMCG_FILE : MEMCG_SHMEM);   /* memory.stat file/shmem */
     uint64_t offset = index * PAGE;
@@ -254,7 +262,10 @@ uint64_t memory_file_page(struct memory_file* file, uint64_t index, bool create)
     for (;;) {
         spin_acquire(&cache_lock); /* shared memory: the fault path may add pages as well */
         uint64_t* slot = cache_slot(file, index), entry = slot ? *slot : 0;
-        if (!swap_entry_is(entry)) { uint64_t frame = cache_page(file, index, create); spin_release(&cache_lock); return frame; }
+        if (!swap_entry_is(entry)) {
+            uint64_t frame = cache_page(file, index, create); if (!frame && create) read_failed = quota_full(file);   /* SIGBUS or ENOSPC: no memory would help */
+            spin_release(&cache_lock); return frame;
+        }
         spin_release(&cache_lock);
         int error; uint64_t frame = swap_read(entry, true, &error);   /* may sleep */
         if (!frame) {
@@ -323,7 +334,7 @@ static uint64_t fill_run(struct memory_file* file, struct memory_block* block, c
         }
     }
     uint64_t fresh = new_frame(file, index);
-    __atomic_store_n(&block->frames[at], fresh, __ATOMIC_RELEASE); if (fresh) file->pages++;
+    __atomic_store_n(&block->frames[at], fresh, __ATOMIC_RELEASE); if (fresh) page_counted(file);
     return fresh;
 }
 /* Blocks and frames are published with release stores: the fault path may be reading the list. */
@@ -679,7 +690,6 @@ int64_t memory_file_io(struct memory_file* file, uint64_t address, uint64_t coun
         /* Dirty throttling (Linux balance_dirty_pages): past 10% of RAM in dirty cache the writer writes back first. */
         if (write && file->disk_backed && dirty_total > memory_total_pages() / 10) memory_file_writeback(false, 0, 1 << 20);
         if (memory_pressure()) reclaim_wake();
-        if (write && file->quota && !memory_quota_grow(file, at + part)) return done ? (int64_t)done : -28;   /* tmpfs size= */
         uint64_t frame = memory_file_page(file, at / PAGE, write || file->disk_backed);
         /* No page for want of memory: reclaim (or the OOM killer) and retry, like the fault path -- no ENOMEM on a valid
          * buffer while something can still be freed; a read error ends the copy at once. */
@@ -691,7 +701,7 @@ int64_t memory_file_io(struct memory_file* file, uint64_t address, uint64_t coun
             if (at >= file->size) return (int64_t)done;
             count = file->size - offset; if (part > count - done) part = count - done;
         }
-        if ((write || file->disk_backed) && !frame) return done ? (int64_t)done : file->disk_backed ? -5 : -12;
+        if ((write || file->disk_backed) && !frame) return done ? (int64_t)done : file->disk_backed ? -5 : memory_quota_full(file) ? -28 : -12;   /* ENOSPC: tmpfs size= */
         if (frame) page_retain(frame);   /* the copy may fault on the user buffer: reclaim must not take the page */
         if (write) {   /* SMAP copies: a user buffer unmapped meanwhile (the disk wait dropped the BKL) ends the copy short */
             uint64_t left = uaccess_copy((uint8_t*)phys_to_virt(frame) + (at & (PAGE - 1)), (void*)(address + done), part); part -= left;
@@ -712,7 +722,6 @@ int memory_file_truncate(struct memory_file* file, uint64_t size) {
     if ((size < file->size && (file->seals & 2)) || (size > file->size && (file->seals & 4))) return -1;
     if (file->daemon && size <= file->size) file->cut = true;
     if (size < file->size) {
-        quota_shrink(file, size);
         if (file->disk_backed && size < file->valid_size) file->valid_size = size;
         /* New end first: once the mappings are gone, no fault may map a page past it again. */
         spin_acquire(&cache_lock); file->size = size; spin_release(&cache_lock);
@@ -725,7 +734,7 @@ int memory_file_truncate(struct memory_file* file, uint64_t size) {
         while (*link) {
             struct memory_block* block = *link; bool used = false;
             for (unsigned i = 0; i < 510; i++) if (block->frames[i]) {
-                if (block->first + i >= end) { drop_dirty_frame(file, &block->frames[i]); slot_release(&block->frames[i]); file->pages--; }
+                if (block->first + i >= end) { drop_dirty_frame(file, &block->frames[i]); slot_release(&block->frames[i]); page_dropped(file); }
                 else used = true;
             }
             if (used) link = &block->next;
@@ -742,6 +751,26 @@ int memory_file_truncate(struct memory_file* file, uint64_t size) {
     }
     if (file->disk_backed && !file->disk.detached) { file->metadata_dirty = true; mark_dirty_file(file); }
     file->size = size; file->changed = native_realtime_ns(); return 0;
+}
+/* abi3b: lseek SEEK_DATA/SEEK_HOLE on a file whose data is its cache (memfd, /dev/shm): a page that holds a frame or a swap
+ * entry is data, a page never written or punched is a hole (Linux shmem_file_llseek, page granular). */
+int memory_file_seek_data(struct memory_file* file, uint64_t offset, bool hole, uint64_t* result) {
+    uint64_t size = file->size;
+    if (offset >= size) return -6;   /* ENXIO */
+    uint64_t pages = (size + PAGE - 1) / PAGE, index = offset / PAGE, found = pages;
+    spin_acquire(&cache_lock);
+    while (index < pages) {   /* block by block: a sparse file may be terabytes long */
+        struct memory_block* b = file->blocks; uint64_t next = pages;
+        for (; b && !(index >= b->first && index < b->first + 510); b = b->next) if (b->first > index && b->first < next) next = b->first;
+        if (!b) { if (hole) { found = index; break; } index = next; continue; }
+        uint64_t stop = b->first + 510 < pages ? b->first + 510 : pages;
+        while (index < stop && (b->frames[index - b->first] != 0) == hole) index++;
+        if (index < stop) { found = index; break; }
+    }
+    spin_release(&cache_lock);
+    if (found >= pages) { if (!hole) return -6; *result = size; return 0; }   /* no more data: ENXIO; the end is a hole */
+    uint64_t at = found * PAGE; *result = at < offset ? offset : at > size ? size : at;
+    return 0;
 }
 /* fallocate(PUNCH_HOLE) / madvise(MADV_REMOVE): free whole pages in the range, zero partial ones. */
 int memory_file_punch(struct memory_file* file, uint64_t offset, uint64_t length) {
@@ -772,7 +801,7 @@ int memory_file_punch(struct memory_file* file, uint64_t offset, uint64_t length
             uint64_t index = block->first + i;
             if (index >= first && index < last) {
                 drop_dirty_frame(file, &block->frames[i]);
-                slot_release(&block->frames[i]); file->pages--;
+                slot_release(&block->frames[i]); page_dropped(file);
             } else used = true;
         }
         if (used) link = &block->next;

@@ -675,6 +675,7 @@ static void sock_release(void* object);
 static void sock_stat(void* object, struct linux_stat* stat) { memset(stat, 0, sizeof(*stat)); stat->dev = 4; stat->ino = 0x61000000ULL + ((struct l2sock*)object)->id; stat->nlink = 1; stat->mode = 0140777; stat->block_size = 4096; }
 static const struct object_operations sock_operations = {sock_io, sock_ioctl, sock_ready, sock_source, sock_release, sock_stat};
 bool l2cap_descriptor(struct open_file* f) { return fd_object(f, &sock_operations) != NULL; }
+int l2cap_socket_type(struct open_file* f) { struct l2sock* s = fd_object(f, &sock_operations); return s ? (int)s->type : 0; }
 static struct l2sock* sock_alloc(int type, uint32_t uid, bool trusted) {
     unsigned slot = 64, held = 0;
     for (unsigned i = 64; i--;) if (!socks[i]) slot = i; else held += socks[i]->uid == uid;

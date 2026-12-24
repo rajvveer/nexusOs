@@ -131,7 +131,7 @@ static void audit_line(const char* what, struct address_space* space, struct vm_
     if (audit_lines >= 40) return;
     audit_lines++;
     say("[64] AUDIT "); say(what); say(" pid="); hex(audit_pid(space)); say(" va="); hex(va); say(" pte="); hex(entry); say(" extra="); hex(extra);
-    if (a) { say(" area="); hex(a->start); put('-'); hex(a->end); say(" prot="); hex(a->prot); say(" shared="); hex(a->shared); say(" mem="); hex((uint64_t)a->memory); say(" path="); say(a->path); }
+    if (a) { say(" area="); hex(a->start); put('-'); hex(a->end); say(" prot="); hex(a->prot); say(" shared="); hex(a->shared); say(" mem="); hex((uint64_t)a->memory); say(" path="); say(kstr_text(a->name)); }
     put('\n');
 }
 static bool audit_area(const struct vm_area* a) { return !a->device_memory && !a->framebuffer; }

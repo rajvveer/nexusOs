@@ -44,6 +44,7 @@ struct cgroup_ns* cgroup_ns_get(struct cgroup_ns* ns);      /* +1 reference (clo
 void cgroup_ns_put(struct cgroup_ns* ns);
 struct cgroup_ns* cgroup_ns_new(struct cgroup* at, int* error); /* CLONE_NEWCGROUP */
 uint64_t cgroup_ns_inode(struct cgroup_ns* ns);
+struct user_namespace* cgroup_ns_owner(struct cgroup_ns* ns);
 int cgroup_ns_setns(struct cgroup_ns* target);              /* setns(CLONE_NEWCGROUP) of the current task */
 
 /* ---- memory.c / reclaim.c / shmem.c / swap.c ---- */

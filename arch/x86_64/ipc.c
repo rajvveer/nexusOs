@@ -85,7 +85,13 @@ struct unix_socket {
     uint64_t sent; bool choked;   /* charged for its packets that nobody has taken yet; it was found full: somebody waits for room */
     bool binding_now;             /* a bind is creating the socket file (sleeps) */
     uint32_t option_buffer[2], option_lowat, option_flags;   /* SO_SNDBUF, SO_RCVBUF; kabi3: generic SOL_SOCKET options (kept) */
+    void* bpf_filter;   /* abi3b: SO_ATTACH_BPF socket filter (ebpf.c), run on each message this socket receives */
 };
+void* ebpf_socket_prog(uint32_t fd, int* error);   /* ebpf.c (abi3b) */
+void ebpf_socket_prog_put(void* prog);
+uint64_t ebpf_socket_filter(void* prog, uint64_t length, int (*read)(void* cookie, uint64_t offset, void* out, unsigned size), void* cookie);
+struct packet;
+static int packet_read_bytes(void* cookie, uint64_t offset, void* out, unsigned size);
 struct socket_pair { struct unix_socket ends[2]; unsigned changing, closing_count; };
 /* What a queued packet costs its sender besides its bytes: the buffers of a small message, as Linux counts them (truesize). */
 #define PACKET_CHARGE 768
@@ -129,6 +135,7 @@ void ipc_path_unlinked(uint64_t inode) {
 _Static_assert(sizeof(struct message64) == 56 && sizeof(struct packet) + MAX_RIGHTS * sizeof(void*) + sizeof(struct chunk) < PAGE / 2 + 256 && sizeof(struct socket_pair) <= PAGE, "IPC ABI/allocations");
 unsigned ipc_live_pairs(void) { return live_pairs; }
 bool ipc_rights_inflight(void) { return rights_owners != NULL; }
+int ipc_socket_type(const struct unix_socket* socket) { return (int)socket->type; }
 uint32_t ipc_ready(struct unix_socket* socket) {
     if (socket->state == LISTENING) return socket->pending_head ? 1 : 0;
     if (socket->type == 2 && socket->state == UNCONNECTED) return (send_room(socket) ? 4 : 0) | (socket->head || socket->read_closed ? 1 : 0) | (socket->error ? 8 : 0);
@@ -184,6 +191,7 @@ void ipc_close(struct unix_socket* socket) {
         task_wake_channel(peer); task_wake_channel(&peer->sent); event_source_changed(peer, 0);
     }
     socket->closed = socket->read_closed = socket->write_closed = true;
+    if (socket->bpf_filter) { ebpf_socket_prog_put(socket->bpf_filter); socket->bpf_filter = NULL; }   /* abi3b */
     task_wake_channel(socket); event_source_changed(socket, 0);
     socket->pair->closing_count++; socket->closing_next = closing; closing = socket;
     if (draining) return;
@@ -288,6 +296,15 @@ static void packet_queue(struct unix_socket* target, struct packet* packet) {
     if (target->tail) target->tail->next = packet; else target->head = packet;
     target->tail = packet; task_wake_channel(target); event_source_changed(target, 1);
 }
+/* abi3b: the program of SO_ATTACH_BPF on the receiving socket decides how much of a datagram or record arrives (Linux
+ * sk_filter; not on streams). False: nothing, and the packet is gone. */
+static bool packet_passes(struct unix_socket* target, struct packet* packet) {
+    if (!target->bpf_filter || target->type == 1) return true;
+    uint64_t keep = ebpf_socket_filter(target->bpf_filter, packet->size, packet_read_bytes, packet);
+    if (!keep) { packet_free(packet); return false; }
+    if (keep < packet->size) { packet->from->sent -= packet->size - keep; packet->size = keep; }   /* the sender is charged for the rest only */
+    return true;
+}
 static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count,
                             uint64_t total, struct rights* rights, uint64_t flags) {
     if (flags & 0x1ULL) return -95; /* Linux unix sockets reject only MSG_OOB; other send flags are ignored */
@@ -307,9 +324,20 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
         struct packet* packet;
         int error = iov_access(vectors, (unsigned)count, done, piece, false) ? packet_build(socket, vectors, count, done, piece, rights, &packet) : -14;
         if (error) return done ? (int64_t)done : error;
-        packet_queue(peer, packet); done += piece;
+        if (packet_passes(peer, packet)) packet_queue(peer, packet);
+        done += piece;
         if (done == total) return (int64_t)done;
     }
+}
+static int packet_read_bytes(void* cookie, uint64_t offset, void* out, unsigned size) {   /* abi3b: LD_ABS/LD_IND of a socket filter */
+    const struct packet* p = cookie; struct chunk* chunk = p->data; uint8_t* o = out;
+    if (offset + size > p->size) return -1;
+    while (chunk && offset >= chunk->used) { offset -= chunk->used; chunk = chunk->next; }
+    while (size && chunk) {
+        uint64_t part = chunk->used - offset; if (part > size) part = size;
+        memcpy(o, chunk->data + offset, part); o += part; size -= (unsigned)part; offset = 0; chunk = chunk->next;
+    }
+    return size ? -1 : 0;
 }
 static void packet_copy(const struct packet* p, uint64_t offset, void* output, uint64_t size) {
     struct chunk* chunk = p->data;
@@ -400,7 +428,7 @@ static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64*
      * ends, an error or a signal; a later packet that carries descriptors ends the call before it (its rights stay) */
     bool waitall = socket->type == 1 && (flags & 0x100) && !(flags & PEEK);
     out->message.flags = 0; out->message.name_size = 0;
-    if (socket->state != CONNECTED) return -107;
+    if (socket->state != CONNECTED) return socket->type == 1 ? -22 : -107;   /* abi3b: SOCK_STREAM EINVAL (Linux unix_stream_read_generic; LTP splice07), SEQPACKET ENOTCONN */
     uint64_t total = 0, deadline = deadline_after(socket->receive_timeout);
     for (;;) {
         for (;;) {
@@ -469,7 +497,8 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
     if (!iov_access(vectors, (unsigned)count, 0, total, false)) return -14;
     if ((error = packet_build(socket, vectors, count, 0, total, rights, &packet))) return error;
     packet->source_length = socket->local_address.length; memcpy(packet->source, socket->local_address.name, socket->local_address.length);
-    target->queued++; packet_queue(target, packet); return (int64_t)total;
+    if (packet_passes(target, packet)) { target->queued++; packet_queue(target, packet); }
+    return (int64_t)total;
 }
 /* one datagram from the socket's own queue, with the sender's address */
 static int64_t dgram_receive(struct unix_socket* socket, const struct iovec64* vectors, uint64_t count, uint64_t capacity,
@@ -727,6 +756,14 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
               socket->option_buffer[receive] = doubled < minimum ? minimum : doubled; if (!receive) send_space(socket); }
             return 0;
         case 18: socket->option_lowat = v ? v : 1; return 0;                     /* SO_RCVLOWAT */
+        case 50: {   /* abi3b: SO_ATTACH_BPF (an eBPF socket filter program fd, ebpf.c) */
+            int error; void* prog = ebpf_socket_prog(v, &error); if (!prog) return error;
+            if (socket->bpf_filter) ebpf_socket_prog_put(socket->bpf_filter);
+            socket->bpf_filter = prog; return 0;
+        }
+        case 27:     /* SO_DETACH_FILTER / SO_DETACH_BPF */
+            if (!socket->bpf_filter) return -2;
+            ebpf_socket_prog_put(socket->bpf_filter); socket->bpf_filter = NULL; return 0;
         case 2: case 9: case 12: case 34: case 6: case 5: case 15: case 47:   /* REUSEADDR KEEPALIVE PRIORITY PASSSEC BROADCAST DONTROUTE REUSEPORT BUSY_POLL */
             { unsigned bit = r->rdx == 2 ? 1 : r->rdx == 9 ? 2 : r->rdx == 34 ? 4 : r->rdx == 6 ? 8 : r->rdx == 5 ? 16 : r->rdx == 15 ? 32 : 0;
               if (r->rdx == 12 && v > 6 && !credentials_capable(credentials_current(), NULL, 12)) return -1;

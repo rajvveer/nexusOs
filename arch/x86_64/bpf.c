@@ -4,8 +4,9 @@
  * Commands: BPF_PROG_LOAD (that program type, and BPF_PROG_TYPE_CGROUP_SKB without context access, which loads but attaches
  * nowhere: cilium/ebpf's feature probe; CAP_SYS_ADMIN or CAP_BPF, as with unprivileged_bpf_disabled=2),
  * BPF_PROG_ATTACH (BPF_F_ALLOW_MULTI, BPF_F_REPLACE; none = one program, replaced), BPF_PROG_DETACH, BPF_PROG_QUERY
- * (ids, ENOSPC with the needed count), BPF_PROG_GET_FD_BY_ID; everything else is EINVAL. A program fd is an anonymous
- * object ("anon_inode:bpf-prog"); attachments hold their own reference; a removed cgroup drops its programs.
+ * (ids, ENOSPC with the needed count), BPF_PROG_GET_FD_BY_ID; the maps and BPF_PROG_TYPE_SOCKET_FILTER are ebpf.c's
+ * (abi3b); everything else is EINVAL. A program fd is an anonymous object ("anon_inode:bpf-prog"); attachments hold
+ * their own reference; a removed cgroup drops its programs.
  * Verifier: eBPF ALU/ALU64 (K and X sources, no END/CALL), JMP/JMP32 conditionals and JA with forward offsets only (so
  * every program terminates), EXIT, and LDX W/H/B from the context (r1, never written) at offsets 0..11 (struct
  * bpf_cgroup_dev_ctx: access_type = type | access << 16, major, minor). No stack, no maps, no helpers.
@@ -222,6 +223,7 @@ static int by_id(const uint8_t* attr) {
     for (struct bpf_prog* p = programs; p; p = p->next) if (p->id == id) return prog_fd(p);
     return -2;
 }
+int ebpf_map_call(uint64_t command, const uint8_t* attr); int ebpf_prog_load(const uint8_t* attr);   /* ebpf.c */
 int64_t bpf_call(struct registers* r) {
     uint64_t command = r->rdi, address = r->rsi, size = r->rdx;
     uint8_t attr[128]; memset(attr, 0, sizeof(attr));
@@ -235,7 +237,8 @@ int64_t bpf_call(struct registers* r) {
     }
     if (!accessible(address, size, false) || copy_from_user(attr, (const void*)address, size)) return -14;
     switch (command) {
-    case 5: return load(attr);                         /* BPF_PROG_LOAD */
+    case 0: case 1: case 2: case 3: case 4: case 21: return privileged() ? ebpf_map_call(command, attr) : -1;   /* BPF_MAP_* */
+    case 5: { uint32_t type; memcpy(&type, attr, 4); return type != 1 ? load(attr) : privileged() ? ebpf_prog_load(attr) : -1; }   /* BPF_PROG_LOAD; 1: a socket filter */
     case 8: return attach(attr, false);                /* BPF_PROG_ATTACH */
     case 9: return attach(attr, true);                 /* BPF_PROG_DETACH */
     case 13: return by_id(attr);                       /* BPF_PROG_GET_FD_BY_ID */

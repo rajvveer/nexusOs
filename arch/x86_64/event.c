@@ -299,7 +299,8 @@ static int control(struct event_poll* poll, int operation, int fd, uint64_t addr
         while (above && !poll->ways[above]) above--;
         if (above + 1 + sets_below(inner, poll, 0, check) > NESTS) return -40;
     }
-    if (!fd_pollable(target)) return -1;
+    bool fd_epollable(struct open_file* f);   /* kernel.c (abi3b: + /proc mounts files) */
+    if (!fd_epollable(target)) return -1;
     if (operation < 1 || operation > 3) return -22;
     struct event event = {0};
     if (operation != 2) {
