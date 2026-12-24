@@ -19,6 +19,10 @@ hook (tests/units_guest.sh, served on this run's port) checks, as root after eve
   users    user@1000.service (nexusd --user) with the session, its units at login (/etc/nexus/user), on-demand start,
            its own journal, timers and sockets as the user, ~/.config/nexus/user + daemon-reload, enable, another user
            and nobody refused, session-end / session
+  sandbox  PrivateTmp= (empty at each start, shared by the commands of a unit, deleted afterwards without following a
+           link), ProtectSystem=full/strict, ProtectHome=, nested ReadWritePaths/ReadOnlyPaths/InaccessiblePaths, State-
+           and RuntimeDirectory stay writable, "+" runs outside, CapabilityBoundingSet=, a place that does not exist
+           fails the start, a drive that is unmounted outside goes from the sandbox too, what is not applied is named
   journal  rate limit per source: 2000 of 30000 records kept, the "Suppressed N messages" record, another source
            unaffected
   parity   sockets: a plain PORT is dual stack (IPv4 and IPv6 clients, IPv4-mapped peer), [::]:PORT with
@@ -107,6 +111,16 @@ SYSTEM = {
     't-pglob.service': '[Service]\nType=oneshot\nExecStart=/bin/sh -c "echo ran >> /run/t-pglob.ran; rm -f /run/t-glob/*.job"\n',
     't-ploop.path': '[Path]\nPathExists=/run/t-loop\nTriggerLimitBurst=4\nTriggerLimitIntervalSec=20s\n' + INSTALL % 'paths',
     't-ploop.service': '[Service]\nType=oneshot\nExecStart=/bin/true\n',
+    # sandbox (nexusd_sandbox.c); units_guest.sh writes t-box
+    't-boxfull.service': '[Service]\nType=oneshot\nPrivateTmp=yes\nProtectSystem=full\nProtectHome=yes\nExecStartPre=+/bin/sh -c "echo outside > /etc/t-box.pre"\n'
+                         'ExecStart=/usr/local/bin/t-box /usr /etc /var /run /tmp /var/tmp /home /root /run/user\n'
+                         'ExecStart=/bin/sh -c "mkdir -p /tmp/a/b/c && ln -s /etc /tmp/a/b/etc && echo x > /tmp/a/b/c/file"\nExecStart=/usr/bin/test -s /tmp/a/b/c/file\n',
+    't-boxstrict.service': '[Service]\nProtectSystem=strict\nProtectHome=read-only\nStateDirectory=t-box\nRuntimeDirectory=t-box\nReadWritePaths=/var/log/t-box -/nonexistent\n'
+                           'ReadOnlyPaths=/var/log/t-box/in\nInaccessiblePaths=/var/lib/nexus\nExecStart=/bin/sh -c "/usr/local/bin/t-box /usr /etc /var /run /media/t-box /home '
+                           '/var/lib/t-box /run/t-box /var/log/t-box /var/log/t-box/in /var/lib/nexus; exec sleep 100000"\n',
+    't-boxcaps.service': '[Service]\nType=oneshot\nNoNewPrivileges=yes\nCapabilityBoundingSet=CAP_CHOWN CAP_SYS_TIME\nCapabilityBoundingSet=~CAP_SYS_TIME\n'
+                         'ExecStart=/bin/grep -E "^(CapEff|CapBnd|NoNewPrivs)" /proc/self/status\n',
+    't-boxbad.service': '[Service]\nType=oneshot\nReadOnlyPaths=/nonexistent/place\nExecStart=/bin/true\n',
     # journal
     't-spam.service': '[Service]\nType=oneshot\nExecStart=/bin/sh -c "yes spam-line-padding | head -n 30000"\n',
     # parity: IPv6/dual stack, FIFO, netlink, sequential packets

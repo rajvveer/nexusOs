@@ -6,6 +6,10 @@ ConditionFileIsExecutable=/usr/libexec/nexus-polkitd
 ExecStart=/usr/libexec/nexus-polkitd
 Restart=on-failure
 RestartSec=1
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user

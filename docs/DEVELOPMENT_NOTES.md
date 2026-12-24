@@ -1156,6 +1156,19 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   once-a-period stamp. apt-daily's `flock -w` needs POSIX timers (`timer_create`, kabi's posix_timers.c in this wave):
   on a kernel without them apt-daily fires and then fails ("flock: cannot set up timer"); the units test probes the
   kernel and accepts only that failure there. logrotate needed `MAP_POPULATE` (the same memory_map hunk as kabi's).
+- **The sandbox of a system service** (`nexusd_sandbox.c`, included by nexusd.c; before, these settings were read and
+  not applied): `PrivateTmp=`, `ProtectSystem=yes|full|strict`, `ProtectHome=yes|read-only|tmpfs`, `ReadOnlyPaths=`,
+  `ReadWritePaths=`, `InaccessiblePaths=` through a mount namespace of its own for every command of the unit,
+  `CapabilityBoundingSet=` through the bounding set, `NoNewPrivileges=` also for commands with `!`; a command with `+`
+  runs outside. RuntimeDirectory=, StateDirectory=, LogsDirectory= and CacheDirectory= stay writable. A sandbox that
+  cannot be made fails the start (exit status 226, capabilities 218; the unit's journal says why). `/run/nexus/private`
+  (root's, 0700) holds the closed and the empty folder and each unit's own /tmp and /var/tmp, which are deleted when it
+  ended. Under `strict` a service that is root can still make new entries directly in `/`. What nexusd does not do for a
+  Debian unit (`PrivateDevices=`, `RestrictNamespaces=`, `SystemCallFilter=` ...) is named in the journal when the unit
+  starts first: "UNIT: settings that are not applied: ..."; where nexusd is not root (FAT32 roots, `--user`) that is all
+  of it but NoNewPrivileges=. The read-only part needs a kernel that enforces read-only bind mounts (mount.c). In use for
+  nexus-polkitd, nexus-upower, chrony, avahi-daemon and nexus-update-fetch; not for dbus (its set-user-ID launch helper),
+  nexus-diskd (its mounts are for everybody), cron, cups and the units of a session.
 - **Named pipes** (kernel, `arch/x86_64/fifo.c` + pipe.c helpers, a hook in kernel.c's open): `mkfifo` nodes on the
   ext4 root and on tmpfs open as Linux does: O_RDONLY waits for a writer and O_WRONLY for a reader (O_NONBLOCK:
   O_RDONLY at once, O_WRONLY without a reader ENXIO), O_RDWR never waits; the pipe lives while a description is open;
@@ -2539,7 +2552,8 @@ core updates (kernel + Aurora + UEFI loader) come as signed bundles into A/B slo
   NexusOS `xdg-open` kept by dpkg-divert), then the installer settings (user + password via chpasswd -> yescrypt,
   groups sudo/lpadmin/..., host name, time zone, `locale-gen`, e.g. en_US.UTF-8 + hi_IN).
 - **nexusd** (`arch/x86_64/nexusd.c`, `/usr/lib/nexus/nexusd` set-user-ID root on ext4; Aurora stays pid 1 as the user
-  and starts it from `aurora_services.c`; only pid 1 or root may start it): systemd-style units from
+  and starts it from `aurora_services.c`; only pid 1 or root may start it: pid 1 leaves a message in a socket pair that
+  it made itself, which the kernel confirms, and hands it over as fd 3): systemd-style units from
   `/usr/lib/nexus/services` (vendor), `/etc/nexus/services` (admin) and Debian's `/etc|/usr/lib/systemd/system`;
   Requires/Wants/After/Before/Conflicts, templates, drop-ins, Type simple/exec/forking/oneshot/notify (+ReadyPath),
   Restart with doubling backoff and a start limit, User/Group/Environment/RuntimeDirectory..., conditions, session

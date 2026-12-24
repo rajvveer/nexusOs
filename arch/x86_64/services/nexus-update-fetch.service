@@ -7,3 +7,7 @@ Type=oneshot
 ExecStart=/usr/sbin/nexus-update auto
 Nice=10
 TimeoutStartSec=4h
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
