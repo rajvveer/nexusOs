@@ -25,6 +25,7 @@
 #include <spa/buffer/meta.h>
 #include <spa/pod/builder.h>
 #include "nexus_screencast.h"
+#include "nexus_text.h"
 
 #define I_SESSION "org.freedesktop.impl.portal.Session"
 #define I_REQUEST "org.freedesktop.impl.portal.Request"
@@ -577,6 +578,7 @@ static void picker_read(struct cast_session* c) {
 /* The chosen sources ("output NAME" / "window ID" lines) become streams; false: none of them exists (any more). */
 static bool begin_streams(struct cast_session* c, const char* choice) {
     char copy[sizeof(c->out)]; snprintf(copy, sizeof(copy), "%s", choice); snprintf(c->choice, sizeof(c->choice), "%s", choice);
+    utf8_clean(c->choice);   /* it goes back in Start's results */
     for (char* save = NULL, *line = strtok_r(copy, "\n", &save); line && c->nstreams < MAX_STREAMS; line = strtok_r(NULL, "\n", &save)) {
         struct stream* s = stream_new(c, line);
         if (!s) { note("unknown choice %s", line); continue; }
@@ -630,10 +632,10 @@ static bool args(DBusMessage* m, const char** handle, const char** session, cons
     *options = it; return true;
 }
 /* restore_data (suv) from the frontend: ours = ("aurora", 1, <s choice>); persist_mode alongside. */
-static void read_restore(struct cast_session* c, DBusMessageIter* options) {
+static void read_restore(struct cast_session* c, DBusMessage* m, DBusMessageIter* options) {
     uint32_t persist = 0; if (option_u32(options, "persist_mode", &persist) && persist <= 2) c->persist = persist;
     DBusMessageIter rv, rs, inner;
-    if (option(options, "restore_data", &rv) && dbus_message_iter_get_arg_type(&rv) == DBUS_TYPE_STRUCT) {
+    if (option(options, "restore_data", &rv) && dbus_message_iter_get_arg_type(&rv) == DBUS_TYPE_STRUCT && portal_frontend(m)) {
         const char* vendor = ""; dbus_uint32_t version = 0; dbus_message_iter_recurse(&rv, &rs);
         if (dbus_message_iter_get_arg_type(&rs) == DBUS_TYPE_STRING) { dbus_message_iter_get_basic(&rs, &vendor); dbus_message_iter_next(&rs); }
         if (dbus_message_iter_get_arg_type(&rs) == DBUS_TYPE_UINT32) { dbus_message_iter_get_basic(&rs, &version); dbus_message_iter_next(&rs); }
@@ -658,6 +660,14 @@ static bool restore_session(struct cast_session* c, bool sources) {
     if (!sources) { c->choice[0] = 0; start_reply(c, 0); }   /* devices only: no streams to wait for */
     return true;
 }
+/* A session belongs to the connection that made it (the portal frontend). Its answers carry the streams and the restore
+ * data, so nobody else may start it or choose its sources. */
+static bool by_creator(const struct cast_session* c, DBusMessage* m, const char* member) {
+    const char* sender = dbus_message_get_sender(m); if (sender && !strcmp(sender, c->creator)) return true;
+    note("session %s: %s from %s refused (not the session's portal)", c->path, member, sender ? sender : "-");
+    DBusMessage* r = dbus_message_new_error(m, "org.freedesktop.DBus.Error.AccessDenied", "not the session's portal"); if (r) { dbus_connection_send(bus, r, NULL); dbus_message_unref(r); }
+    return false;
+}
 static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remote) {
     const char *handle, *path, *app; DBusMessageIter options;
     bool start = !strcmp(member, "Start");
@@ -665,6 +675,7 @@ static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remo
     if (!args(m, &handle, &path, &app, &options, start)) return fail(m, remote ? "RemoteDesktop: (o o s [s] a{sv}) expected" : "ScreenCast: (o o s [s] a{sv}) expected");
     if (!strcmp(member, "CreateSession")) {
         if (session_at(path)) return fail(m, "session exists");
+        if (strlen(path) >= sizeof(((struct cast_session*)0)->path)) return fail(m, "the session's object path is too long");
         struct cast_session* c = NULL; for (int i = 0; i < MAX_SESSIONS && !c; i++) if (!sessions[i].used && sessions[i].picker == 0) c = &sessions[i];
         if (!c) { reply_empty(m, 2); note("CreateSession refused: %d sessions", MAX_SESSIONS); return DBUS_HANDLER_RESULT_HANDLED; }
         memset(c, 0, sizeof(*c)); c->pipe = -1; c->uinput = -1; snprintf(c->path, sizeof(c->path), "%s", path); snprintf(c->app, sizeof(c->app), "%s", app);
@@ -676,6 +687,7 @@ static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remo
     }
     struct cast_session* c = session_at(path);
     if (!c || (remote && !c->remote) || (start && c->remote != remote)) { reply_empty(m, 2); return DBUS_HANDLER_RESULT_HANDLED; }
+    if (!by_creator(c, m, member)) return DBUS_HANDLER_RESULT_HANDLED;
     if (!strcmp(member, "SelectSources")) {   /* also for a remote desktop session: it then shares the screen too */
         uint32_t types = SOURCE_MONITOR, cursor = CURSOR_HIDDEN;
         if (option_u32(&options, "types", &types) && (!types || (types & ~(SOURCE_MONITOR | SOURCE_WINDOW)))) {
@@ -683,14 +695,14 @@ static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remo
         }
         if (option_u32(&options, "cursor_mode", &cursor) && cursor != CURSOR_HIDDEN && cursor != CURSOR_EMBEDDED) cursor = CURSOR_EMBEDDED;   /* metadata: embedded instead */
         c->types = types; c->cursor = cursor; c->multiple = option_bool(&options, "multiple"); c->selected = true;
-        if (!c->remote) read_restore(c, &options);   /* a remote desktop session persists through SelectDevices */
+        if (!c->remote) read_restore(c, m, &options);   /* a remote desktop session persists through SelectDevices */
         note("SelectSources %s types=%u cursor=%u multiple=%d persist=%u restore=%s", c->path, types, cursor, c->multiple, (unsigned)c->persist, c->restore[0] ? c->restore : "-");
         reply_empty(m, 0); return DBUS_HANDLER_RESULT_HANDLED;
     }
     if (!strcmp(member, "SelectDevices")) {
         uint32_t types = DEVICE_KEYBOARD | DEVICE_POINTER; option_u32(&options, "types", &types);
         if (!(types & (DEVICE_KEYBOARD | DEVICE_POINTER))) { reply_empty(m, 2); note("SelectDevices %s: types=%u not offered", c->path, (unsigned)types); return DBUS_HANDLER_RESULT_HANDLED; }   /* touchscreen only */
-        c->devices = types & (DEVICE_KEYBOARD | DEVICE_POINTER); read_restore(c, &options);
+        c->devices = types & (DEVICE_KEYBOARD | DEVICE_POINTER); read_restore(c, m, &options);
         note("SelectDevices %s types=%u persist=%u restore=%s", c->path, (unsigned)c->devices, (unsigned)c->persist, c->restore[0] ? "yes" : "-");
         reply_empty(m, 0); return DBUS_HANDLER_RESULT_HANDLED;
     }
@@ -700,7 +712,7 @@ static DBusHandlerResult cast_call(DBusMessage* m, const char* member, bool remo
     if (sources && !aurora_up()) { reply_empty(m, 2); return DBUS_HANDLER_RESULT_HANDLED; }
     if (sources) wl_display_roundtrip(wl);   /* the current windows */
     c->start_call = dbus_message_ref(m);
-    if (dbus_validate_path(handle, NULL) && dbus_connection_register_object_path(bus, handle, &request_vtable, c)) { snprintf(c->request, sizeof(c->request), "%s", handle); c->request_registered = true; }
+    if (strlen(handle) < sizeof(c->request) && dbus_connection_register_object_path(bus, handle, &request_vtable, c)) { snprintf(c->request, sizeof(c->request), "%s", handle); c->request_registered = true; }
     if (c->restore[0] && restore_session(c, sources)) return DBUS_HANDLER_RESULT_HANDLED;
     if (!spawn_picker(c)) start_reply(c, 2);
     return DBUS_HANDLER_RESULT_HANDLED;
@@ -724,9 +736,9 @@ DBusHandlerResult remote_call(DBusMessage* m, const char* member) {
     DBusMessageIter it; const char* path = NULL;
     if (!dbus_message_iter_init(m, &it) || !take(&it, DBUS_TYPE_OBJECT_PATH, &path) || dbus_message_iter_get_arg_type(&it) != DBUS_TYPE_ARRAY) return fail(m, "RemoteDesktop: (o a{sv} ...) expected");
     DBusMessageIter options = it; dbus_message_iter_next(&it);
-    struct cast_session* c = session_at(path); const char* sender = dbus_message_get_sender(m);
+    struct cast_session* c = session_at(path);
     if (!c || !c->remote || !c->started || c->uinput < 0) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "no started remote desktop session");
-    if (!sender || strcmp(sender, c->creator)) { note("RemoteDesktop %s: %s from %s refused (not the session's portal)", c->path, member, sender ? sender : "-"); return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "not the session's portal"); }
+    if (!by_creator(c, m, member)) return DBUS_HANDLER_RESULT_HANDLED;
     if (!(c->granted & (pointer ? DEVICE_POINTER : DEVICE_KEYBOARD))) return error_reply(m, "org.freedesktop.DBus.Error.AccessDenied", "device not granted");
     struct input_event e[6]; double dx, dy; dbus_uint32_t u, state; dbus_int32_t i;
     if (!strcmp(member, "NotifyPointerMotion")) {
