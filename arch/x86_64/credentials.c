@@ -9,7 +9,9 @@ struct id_range { uint32_t inside, kernel, count; };
 struct id_map { unsigned count; struct id_range ranges[340]; };
 struct user_namespace {
     struct user_namespace* parent; struct id_map *uid, *gid;
+    struct user_namespace *next, **link;   /* `namespaces`: all but the initial one */
     unsigned references, depth; uint32_t owner; uint64_t id;
+    uint32_t limit, below;                 /* user.max_user_namespaces, and how many there are at any depth below this one */
     bool groups_allowed, parent_setfcap;
 };
 struct group_list { unsigned references, count; uint32_t ids[]; };
@@ -21,7 +23,8 @@ struct credentials {
     unsigned securebits; bool no_new_privs;
     struct landlock_domain* landlock;   /* landlock.c: the sandbox goes where the credentials go (fork, io_uring workers) */
 };
-static struct user_namespace initial_namespace = {.groups_allowed = true};
+static struct user_namespace initial_namespace = {.groups_allowed = true, .limit = 15000};
+static struct user_namespace* namespaces;
 static struct credentials initial_credentials = {
     .space = &initial_namespace, .uid = {1000,1000,1000,1000}, .gid = {1000,1000,1000,1000},
     .bounding = ALL_CAPS
@@ -101,10 +104,35 @@ void namespace_release(struct user_namespace* space) {
         if (!space || !space->references) panic("unowned user namespace");
         if (--space->references) return;
         struct user_namespace* parent = space->parent;
+        for (struct user_namespace* at = parent; at; at = at->parent) at->below--;
+        if ((*space->link = space->next)) space->next->link = space->link;
         if (space->uid) page_free((uint64_t)space->uid);
         if (space->gid) page_free((uint64_t)space->gid);
         page_free((uint64_t)space); space = parent;
     }
+}
+/* user.max_user_namespaces (Linux ucounts): the limit holds at every level above a new namespace, there for those that descend
+ * from the same user of that level. bwrap --disable-userns relies on it: it allows one more and goes there itself. */
+static bool namespace_room(struct user_namespace* space, uint32_t owner) {
+    for (; space; owner = space->owner, space = space->parent) {
+        if (space->below < space->limit) continue;   /* (the usual case: not even all of them are too many) */
+        uint32_t used = 0;
+        for (struct user_namespace* s = namespaces; s; s = s->next) {
+            struct user_namespace* at = s; while (at && at->parent != space) at = at->parent;
+            if (at && at->owner == owner) used++;
+        }
+        if (used >= space->limit) return false;
+    }
+    return true;
+}
+uint32_t namespace_limit(struct user_namespace* space) { return space->limit; }
+int namespace_write_limit(struct credentials* opener, const char* text) {   /* the file is the one of the namespace it was opened in */
+    if (!credentials_capable(active, opener->space, 24)) return -1;
+    uint64_t value = 0; unsigned digits = 0; while (*text == ' ' || *text == '\t') text++;
+    for (; *text >= '0' && *text <= '9'; text++, digits++) if ((value = value * 10 + (uint64_t)(*text - '0')) > 0x7FFFFFFFULL) return -22;
+    while (*text == ' ' || *text == '\t' || *text == '\n') text++;
+    if (!digits || *text) return -22;
+    opener->space->limit = (uint32_t)value; return 0;
 }
 static bool map_id(struct user_namespace* space, bool group, uint32_t value, bool to_kernel, uint32_t* result) {
     if (value == 0xFFFFFFFFU) return false;
@@ -168,10 +196,13 @@ struct credentials* credentials_clone(struct credentials* source, bool new_user_
         if (!map_id(source->space, false, source->uid[1], false, &mapped) || !map_id(source->space, true, source->gid[1], false, &mapped)) {
             *error = -1; goto failed;
         }
-        if (source->space->depth >= 32) { *error = -87; goto failed; }
+        if (source->space->depth >= 32 || !namespace_room(source->space, source->uid[1])) { *error = -28; goto failed; }   /* ENOSPC (since Linux 4.9) */
         struct user_namespace* space = (void*)page_alloc(); if (!space) goto failed;
         space->parent = copy->space; space->references = 1; space->depth = source->space->depth + 1;
-        space->owner = source->uid[1]; space->id = ++next_namespace;
+        space->owner = source->uid[1]; space->id = ++next_namespace; space->limit = 0x7FFFFFFFU; space->below = 0;
+        if ((space->next = namespaces)) namespaces->link = &space->next;
+        space->link = &namespaces; namespaces = space;
+        for (struct user_namespace* at = space->parent; at; at = at->parent) at->below++;
         space->groups_allowed = source->space->groups_allowed;
         space->parent_setfcap = credentials_capable(source, source->space, 31);
         copy->space = space; copy->permitted = copy->effective = copy->bounding = ALL_CAPS;

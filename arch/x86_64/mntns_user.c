@@ -257,7 +257,7 @@ static void bwrap_sequence(void) {
         int target = in_root(new, "/etc", O_PATH), host = in_root(new, "host", O_PATH); CHILD(target >= 0 && host >= 0 && same_file(target, "/newroot/etc"), 26);
         snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", etc); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", target); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 27);
         snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", all); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", host); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 28);
-        CHILD(access("/newroot/etc/passwd", F_OK) == 0 && access("/newroot/host/bin/mntns64", X_OK) == 0, 29);
+        CHILD(access("/newroot/etc/hosts", F_OK) == 0 && access("/newroot/host/bin/mntns64", X_OK) == 0, 29);
         CHILD(umount2("/newroot/host", MNT_DETACH) == 0 && close(old) == 0 && close(new) == 0 && close(all) == 0 && close(etc) == 0 && close(up) == 0 && close(target) == 0 && close(host) == 0, 30);
         CHILD(umount2("/oldroot", MNT_DETACH) == 0, 13);
         CHILD(access("/oldroot/nexus", F_OK) == -1, 14);
@@ -288,6 +288,7 @@ static void bwrap_sequence(void) {
 #define REFUSED(path, flags) (open(path, flags, 0600) == -1 && (errno == EACCES || errno == EROFS || errno == EPERM))
 static bool fat_root(void) { struct statfs s; return statfs("/", &s) == 0 && s.f_type == 0x4D44; }
 static void write_map(const char* file, const char* text) { int fd = open(file, O_WRONLY); if (fd >= 0) { if (write(fd, text, strlen(text)) < 0) {} close(fd); } }
+#define USER_LIMIT "/proc/sys/user/max_user_namespaces"
 static void unprivileged(void) {
     REQUIRE(mkdir("/tmp/up", 0777) == 0 || errno == EEXIST);
     REQUIRE(mount("tmpfs", "/tmp/up", "tmpfs", MS_RDONLY, "mode=0777") == 0);   /* a read-only mount the owner of a new namespace must not loosen */
@@ -295,7 +296,7 @@ static void unprivileged(void) {
     if (!child) {
         CHILD(setgid(1000) == 0 && setuid(1000) == 0 && prctl(PR_SET_DUMPABLE, 1) == 0, 2);   /* setuid cleared it (as Linux) */
         CHILD(mount("tmpfs", "/tmp", "tmpfs", 0, NULL) == -1 && errno == EPERM, 3);
-        CHILD(unshare(CLONE_NEWNS) == -1 && errno == EPERM, 4);
+        CHILD(unshare(CLONE_NEWNS) == -1 && errno == EPERM && REFUSED(USER_LIMIT, O_WRONLY), 4);
         CHILD(pivot("/tmp", "/tmp") == -1 && errno == EPERM, 5);
         CHILD(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0, 6);
         write_map("/proc/self/setgroups", "deny"); write_map("/proc/self/uid_map", "0 1000 1"); write_map("/proc/self/gid_map", "0 1000 1");
@@ -323,6 +324,19 @@ static void unprivileged(void) {
                 CHILD(REFUSED("/tmp/userns-t/o/secret", O_RDONLY) && umount("/tmp/userns-t/o") == 0, 39);
         }
         CHILD(umount("/tmp/userns-t") == 0, 16);
+        /* bwrap --disable-userns: whoever rules a user namespace allows one more below it and goes there; nothing deeper is made any more */
+        pid_t jail = fork(); CHILD(jail >= 0, 40);
+        if (!jail) {
+            char b[32]; CHILD(rd(USER_LIMIT, b, sizeof b) > 0 && !strcmp(b, "2147483647\n") && wr(USER_LIMIT, "-1") == -EINVAL && wr(USER_LIMIT, "1x") == -EINVAL, 41);
+            CHILD(wr(USER_LIMIT, "1") == 0 && rd(USER_LIMIT, b, sizeof b) > 0 && !strcmp(b, "1\n"), 42);
+            CHILD(unshare(CLONE_NEWUSER) == 0 && rd(USER_LIMIT, b, sizeof b) > 0 && !strcmp(b, "2147483647\n"), 43);
+            CHILD(unshare(CLONE_NEWUSER) == -1 && errno == ENOSPC, 44);
+            _exit(0);
+        }
+        CHILD(wait_child(jail) == 0, 45);
+        int full = 1;   /* the one before goes with its process: there is room for one again */
+        for (int i = 0; full && i < 500; i++) { if (i) usleep(10000); jail = fork(); if (!jail) _exit(unshare(CLONE_NEWUSER) != 0); full = jail < 0 || wait_child(jail); }
+        CHILD(!full, 46);
         CHILD(unshare(CLONE_NEWPID) == 0, 17);
         pid_t inner = fork(); CHILD(inner >= 0, 18);
         if (!inner) {

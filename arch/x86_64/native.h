@@ -449,6 +449,8 @@ uint64_t namespace_id(struct user_namespace* space);
 bool namespace_mapping(struct user_namespace* space, struct user_namespace* reader, bool group, unsigned index, uint32_t values[3]);
 bool namespace_groups_allowed(struct user_namespace* space);
 int namespace_write_map(struct user_namespace* space, struct credentials* opener, bool group, const char* text, unsigned size, uint64_t offset);
+uint32_t namespace_limit(struct user_namespace* space);                       /* user.max_user_namespaces */
+int namespace_write_limit(struct credentials* opener, const char* text);
 int namespace_write_groups(struct user_namespace* space, struct credentials* opener, const char* text, unsigned size, uint64_t offset);
 struct pid_namespace {
     struct pid_namespace* parent;
@@ -1093,6 +1095,7 @@ int procext_global_child(int parent, uint64_t position, char* name, bool* direct
 int procext_task(const char* name);
 const char* procext_task_name(unsigned index);
 uint32_t procext_mode(bool task, unsigned index);
+bool procext_namespace_limit(unsigned index);                                  /* sys/user: the file of a user namespace */
 int64_t procext_read(bool task, unsigned index, uint32_t tid, bool thread, uint64_t address, uint64_t count, uint64_t offset);
 int64_t procext_write(unsigned index, uint32_t tid, uint64_t address, uint64_t count);
 /* /proc/sys/net (netproc.c): procext node ids from NETPROC_BASE */

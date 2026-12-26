@@ -907,6 +907,39 @@ static void test_mqueue(bool root) {
 
 /* ---------------- openat2, splice/tee/vmsplice, statmount/listmount ---------------- */
 static long openat2_(int dir, const char* path, struct open_how* how, size_t size) { return syscall(SYS_openat2, dir, path, how, size); }
+/* test_openat2 in a changed root, with descriptors from inside and from outside of it (root only: chroot) */
+static void openat2_changed_root(int dir, int rootfs) {
+    struct open_how how = {.flags = O_RDONLY};
+    pid_t jail = fork(); CHECK(jail >= 0);
+    if (!jail) {
+        if (chroot("/tmp/kabi3-o2/rootfs") || chdir("/usr")) _exit(1);
+        struct { int dir; const char* path; unsigned resolve; int error; } in[] = {
+            {AT_FDCWD, "/usr/lib/x", RESOLVE_NO_MAGICLINKS, 0}, {AT_FDCWD, "lib/x", RESOLVE_BENEATH, 0}, {AT_FDCWD, "../lib/x", RESOLVE_IN_ROOT, 0}, {AT_FDCWD, "../lib/x", RESOLVE_NO_XDEV, 0},
+            {AT_FDCWD, "../../../lib/x", RESOLVE_NO_MAGICLINKS, 0}, {AT_FDCWD, "../usr/lib/x", RESOLVE_BENEATH, EXDEV}, {rootfs, "/", RESOLVE_IN_ROOT, 0}, {rootfs, "/usr/lib/x", RESOLVE_IN_ROOT, 0},
+            {rootfs, "usr/lib/x", RESOLVE_BENEATH, 0}, {dir, "d/file", RESOLVE_BENEATH, 0}, {dir, "rootfs/lib/x", RESOLVE_IN_ROOT, ENOENT}, {dir, "/", RESOLVE_IN_ROOT, 0}, {-1, "/usr/lib/x", RESOLVE_NO_SYMLINKS, 0},
+            {-1, "/usr/lib/x", RESOLVE_IN_ROOT, EBADF}, {-1, "/usr/lib/x", RESOLVE_BENEATH, EXDEV}, {rootfs, "usr/lib/x/", RESOLVE_BENEATH, ENOTDIR}, {rootfs, "usr/none", RESOLVE_IN_ROOT, ENOENT}};
+        for (unsigned i = 0; i < sizeof(in) / sizeof(*in); i++) {
+            how.resolve = in[i].resolve; errno = 0; int got = (int)openat2_(in[i].dir, in[i].path, &how, sizeof(how));
+            if (in[i].error ? got != -1 || errno != in[i].error : got < 0) { printf("[64] KABI3 openat2 in a changed root: case %u gives %d errno %d\n", i, got, errno); fflush(stdout); _exit(2); }
+            if (got >= 0) close(got);
+        }
+        /* directories without the right to search them stop the walk, also on the way to a link's target; a removed start directory is empty */
+        if (mkdir("/closed", 0700) || symlink("/usr/lib/x", "/closed/out") || mkdir("/usr/gone", 0755)) _exit(3);
+        int gone = open("/usr/gone", O_RDONLY | O_DIRECTORY); if (gone < 0 || rmdir("/usr/gone") || symlink("/etc", "/usr/gone")) _exit(4);
+        how.resolve = RESOLVE_BENEATH; if (openat2_(gone, "passwd", &how, sizeof(how)) != -1 || errno != ENOENT) _exit(5);
+        how.resolve = RESOLVE_IN_ROOT; if (openat2_(gone, "/passwd", &how, sizeof(how)) != -1 || errno != ENOENT) _exit(6);
+        struct stat posix; bool owned = stat("/closed", &posix) == 0 && (posix.st_mode & 0777) == 0700 && chmod("/closed", 0711) == 0 && stat("/closed", &posix) == 0 && (posix.st_mode & 0777) == 0711 && chmod("/closed", 0700) == 0;   /* (a FAT root keeps no modes) */
+        pid_t user = fork();
+        if (!user) {
+            if (setgid(1000) || setuid(1000)) _exit(1);
+            how.resolve = RESOLVE_NO_MAGICLINKS; int got = (int)openat2_(AT_FDCWD, "/closed/out", &how, sizeof(how)); _exit(owned ? got == -1 && errno == EACCES ? 0 : 2 : 0);
+        }
+        int status = 0; if (waitpid(user, &status, 0) != user || status) _exit(7);
+        if (unlink("/closed/out") || rmdir("/closed") || unlink("/usr/gone")) _exit(8);
+        _exit(0);
+    }
+    int jailed = -1; CHECK(waitpid(jail, &jailed, 0) == jail && jailed == 0); if (jailed) printf("[64] KABI3 openat2 chroot child status %x\n", jailed);
+}
 static void test_openat2(void) {
     mkdir("/tmp/kabi3-o2", 0755); mkdir("/tmp/kabi3-o2/d", 0755);
     int f = open("/tmp/kabi3-o2/d/file", O_RDWR | O_CREAT, 0644); CHECK(f >= 0); close(f);
@@ -962,36 +995,7 @@ static void test_openat2(void) {
     char pw[8] = {0}; fd = openat2_(rootfs, "etc/abs", &how, sizeof(how)); CHECK(fd >= 0);
     if (fd >= 0) { CHECK(read((int)fd, pw, 6) == 6 && !memcmp(pw, "root:x", 6)); close((int)fd); }   /* not the host's /etc/passwd */
     how.resolve = RESOLVE_BENEATH; ERR(openat2_(rootfs, "lib/x", &how, sizeof(how)), EXDEV); ERR(openat2_(rootfs, "etc/alt", &how, sizeof(how)), EXDEV);
-    /* the same in a changed root, with descriptors from inside and from outside of it */
-    pid_t jail = fork(); CHECK(jail >= 0);
-    if (!jail) {
-        if (chroot("/tmp/kabi3-o2/rootfs") || chdir("/usr")) _exit(1);
-        struct { int dir; const char* path; unsigned resolve; int error; } in[] = {
-            {AT_FDCWD, "/usr/lib/x", RESOLVE_NO_MAGICLINKS, 0}, {AT_FDCWD, "lib/x", RESOLVE_BENEATH, 0}, {AT_FDCWD, "../lib/x", RESOLVE_IN_ROOT, 0}, {AT_FDCWD, "../lib/x", RESOLVE_NO_XDEV, 0},
-            {AT_FDCWD, "../../../lib/x", RESOLVE_NO_MAGICLINKS, 0}, {AT_FDCWD, "../usr/lib/x", RESOLVE_BENEATH, EXDEV}, {rootfs, "/", RESOLVE_IN_ROOT, 0}, {rootfs, "/usr/lib/x", RESOLVE_IN_ROOT, 0},
-            {rootfs, "usr/lib/x", RESOLVE_BENEATH, 0}, {dir, "d/file", RESOLVE_BENEATH, 0}, {dir, "rootfs/lib/x", RESOLVE_IN_ROOT, ENOENT}, {dir, "/", RESOLVE_IN_ROOT, 0}, {-1, "/usr/lib/x", RESOLVE_NO_SYMLINKS, 0},
-            {-1, "/usr/lib/x", RESOLVE_IN_ROOT, EBADF}, {-1, "/usr/lib/x", RESOLVE_BENEATH, EXDEV}, {rootfs, "usr/lib/x/", RESOLVE_BENEATH, ENOTDIR}, {rootfs, "usr/none", RESOLVE_IN_ROOT, ENOENT}};
-        for (unsigned i = 0; i < sizeof(in) / sizeof(*in); i++) {
-            how.resolve = in[i].resolve; errno = 0; int got = (int)openat2_(in[i].dir, in[i].path, &how, sizeof(how));
-            if (in[i].error ? got != -1 || errno != in[i].error : got < 0) { printf("[64] KABI3 openat2 in a changed root: case %u gives %d errno %d\n", i, got, errno); fflush(stdout); _exit(2); }
-            if (got >= 0) close(got);
-        }
-        /* directories without the right to search them stop the walk, also on the way to a link's target; a removed start directory is empty */
-        if (mkdir("/closed", 0700) || symlink("/usr/lib/x", "/closed/out") || mkdir("/usr/gone", 0755)) _exit(3);
-        int gone = open("/usr/gone", O_RDONLY | O_DIRECTORY); if (gone < 0 || rmdir("/usr/gone") || symlink("/etc", "/usr/gone")) _exit(4);
-        how.resolve = RESOLVE_BENEATH; if (openat2_(gone, "passwd", &how, sizeof(how)) != -1 || errno != ENOENT) _exit(5);
-        how.resolve = RESOLVE_IN_ROOT; if (openat2_(gone, "/passwd", &how, sizeof(how)) != -1 || errno != ENOENT) _exit(6);
-        struct stat posix; bool owned = stat("/closed", &posix) == 0 && (posix.st_mode & 0777) == 0700 && chmod("/closed", 0711) == 0 && stat("/closed", &posix) == 0 && (posix.st_mode & 0777) == 0711 && chmod("/closed", 0700) == 0;   /* (a FAT root keeps no modes) */
-        pid_t user = fork();
-        if (!user) {
-            if (setgid(1000) || setuid(1000)) _exit(1);
-            how.resolve = RESOLVE_NO_MAGICLINKS; int got = (int)openat2_(AT_FDCWD, "/closed/out", &how, sizeof(how)); _exit(owned ? got == -1 && errno == EACCES ? 0 : 2 : 0);
-        }
-        int status = 0; if (waitpid(user, &status, 0) != user || status) _exit(7);
-        if (unlink("/closed/out") || rmdir("/closed") || unlink("/usr/gone")) _exit(8);
-        _exit(0);
-    }
-    int jailed = -1; CHECK(waitpid(jail, &jailed, 0) == jail && jailed == 0); if (jailed) printf("[64] KABI3 openat2 chroot child status %x\n", jailed);
+    if (!geteuid()) openat2_changed_root(dir, rootfs);
     close(rootfs);
     unlink("/tmp/kabi3-o2/rootfs/lib"); unlink("/tmp/kabi3-o2/rootfs/etc/alt"); unlink("/tmp/kabi3-o2/rootfs/etc/abs"); unlink("/tmp/kabi3-o2/rootfs/etc/passwd");
     unlink("/tmp/kabi3-o2/rootfs/usr/lib/x"); rmdir("/tmp/kabi3-o2/rootfs/usr/lib"); rmdir("/tmp/kabi3-o2/rootfs/usr"); rmdir("/tmp/kabi3-o2/rootfs/etc"); rmdir("/tmp/kabi3-o2/rootfs");
