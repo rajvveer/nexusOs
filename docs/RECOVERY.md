@@ -16,6 +16,25 @@ python -I arch/x86_64/nexus_recovery.py point --source current.img --repo histor
 
 Record the printed restore point ID. Point the VM at `upgrade.img`, apply the update there, and confirm the desktop and files work. Keep `current.img` offline. To create only the restore point, omit `--output upgrade.img`. The [backup tool](BACKUP.md) reuses unchanged blocks and may return the previous ID for an identical image.
 
+## Require a restore point for System Upgrade
+
+System Upgrade converts a FAT32 desktop to ext4 between sessions. Normally it keeps the original as a sibling named `*-fat.img` until you choose to keep the new system or run `finish`. To retain a separate, verified copy after that, set **NEXUS_RESTORE_REPO** in the host process before starting the desktop launcher. Use an absolute path to a dedicated, private repository with enough free space. For example, in PowerShell, set the variable before starting the launcher from that same terminal.
+
+```powershell
+$env:NEXUS_RESTORE_REPO = 'D:\NexusHistory'
+```
+
+Choose System Upgrade in Settings and shut down cleanly. Leave the variable set for every launcher invocation until the conversion succeeds. The same option works for a direct offline conversion of a chosen copy.
+
+```powershell
+python -I arch/x86_64/migrate_disk.py run --disk upgrade.img
+python -I arch/x86_64/migrate_disk.py status --disk upgrade.img
+```
+
+The upgrade saves and verifies a complete restore point under the upgrade lock before conversion. The terminal prints the ID and a successful upgrade records it in the host status file. If the restore point fails or leaves insufficient space, the upgrade stops and the original request remains pending. The launcher can still start the old installation. Correct the problem before retrying. This option cannot honor `--skip` because the backup includes the entire image.
+
+Unset the variable with `Remove-Item Env:NEXUS_RESTORE_REPO` when finished. Leaving it unset keeps the launcher's usual sibling-only behavior. The option applies to `migrate_disk.py run` and System Upgrade in the launcher. For routine package updates or standalone conversions through `sysinstall.py`, create a point manually.
+
 ## Roll back
 
 List the saved IDs and replace `POINT_ID` below with the complete ID you want to recover.
@@ -26,6 +45,12 @@ python -I arch/x86_64/nexus_recovery.py rollback --repo history --snapshot POINT
 ```
 
 Rollback reconstructs the entire disk as of that point. It verifies each block, including zero-filled ranges, reads the new image back and checks its filesystem before making the output visible. Select `recovered.img` in the VM with the previous disk detached. Keep the previous disk for any newer work. These commands leave the VM configuration unchanged.
+
+**A point taken after an upgrade request in Settings includes the pending request.** The launcher may otherwise attempt the upgrade again. To start the old system without repeating that request, use the following command instead. It verifies the complete image, removes the pending FAT32 upgrade request only on the new copy, then checks the edited filesystem. It refuses images without a pending FAT32 upgrade. The saved point remains byte-for-byte intact.
+
+```text
+python -I arch/x86_64/nexus_recovery.py rollback --repo D:\NexusHistory --snapshot POINT_ID --output previous.img --cancel-upgrade
+```
 
 ## Factory reset
 
@@ -51,4 +76,4 @@ On ext4, new files and directories belong to the owner of the pristine home dire
 
 Leave the original images and repository intact. A failed operation may have saved a verified point before stopping. Check the list above. Close open writers, check free space, and choose a new output name. If an image has a pending journal or filesystem errors, work from an independent, clean copy. The recovery tool never repairs an input. For a damaged backup, verify an independent repository. Do a separate boot check before relying on a recovered system.
 
-Fixture-only host checks run with `python -I tests/test_nexus_recovery.py` and `python -I tests/test_nexus_backup.py`.
+Fixture-only host checks run with `python -I tests/test_nexus_recovery.py`, `python -I tests/test_upgrade_restore_point.py` and `python -I tests/test_nexus_backup.py`.
