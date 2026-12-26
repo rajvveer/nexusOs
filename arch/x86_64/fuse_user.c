@@ -52,7 +52,7 @@ static void pause_ms(int ms) { struct timespec t = {ms / 1000, ms % 1000 * 10000
 #define REQUEST (128u * 1024 + 4096)
 struct node { uint64_t parent, size, room, data, mtime; int64_t known; uint32_t mode, uid, links; unsigned seed; bool slow; char name[256]; };   /* parent 0: has no name any more */
 struct fs {
-    int dev; uint32_t uid; char point[80]; bool apart; pthread_mutex_t lock; pthread_t threads[DAEMONS];
+    int dev; uint32_t uid; char point[80]; bool apart, pause_after_unlink; pthread_mutex_t lock; pthread_t threads[DAEMONS];
     volatile int hang[64], delay[64], error[64], count[64], everything;
     volatile int held, opens, closes, wrong, ready, command;
     volatile uint32_t opener;                         /* who asked for the last OPEN */
@@ -197,6 +197,7 @@ static void* daemon_main(void* argument) {
         pthread_mutex_unlock(&f->lock); if (keep) continue;
         if (knobs && f->delay[op]) pause_ms(f->delay[op]);
         if (knobs && f->error[op]) { f->count[op]++; reply(f, h, f->error[op], NULL, 0); } else answer(f, request);
+        if (op == FUSE_UNLINK && f->pause_after_unlink) pause_ms(250);
     }
     free(request); return NULL;
 }
@@ -216,7 +217,7 @@ static struct fs* make(const char* tag) {
 }
 static void start(struct fs* f, const char* more) {
     f->dev = open("/dev/fuse", O_RDWR | O_CLOEXEC); NEED(f->dev >= 0); sigset_t all, was; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &was);   /* signals are for the users */
-    for (unsigned i = 0; i < DAEMONS; i++) NEED(!pthread_create(&f->threads[i], NULL, daemon_main, f));
+    for (unsigned i = 0; i < (f->pause_after_unlink ? 1u : DAEMONS); i++) NEED(!pthread_create(&f->threads[i], NULL, daemon_main, f));
     pthread_sigmask(SIG_SETMASK, &was, NULL);
     char options[160]; snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=%u,group_id=%u%s", f->dev, f->uid, f->uid, more);
     NEED(!mount("test", f->point, "fuse.test", MS_NOSUID | MS_NODEV, options));
@@ -227,7 +228,7 @@ static pid_t start_apart(struct fs* f) {   /* the daemon as a process of its own
     NEED(WAIT(f->ready, 20000)); f->ready = 0; return p;
 }
 static void ended(struct fs* f) {   /* unmounted: the daemon's threads end, and it has got everything back */
-    for (unsigned i = 0; i < DAEMONS; i++) pthread_join(f->threads[i], NULL);
+    for (unsigned i = 0; i < (f->pause_after_unlink ? 1u : DAEMONS); i++) pthread_join(f->threads[i], NULL);
     close(f->dev); CHECK(!f->wrong); if (!WAIT(f->opens == f->closes, 1000)) { dprintf(1, "[64] FUSE FAIL %s: %d handles opened, %d released\n", testing, f->opens, f->closes); failures++; }
 }
 static void stop(struct fs* f) { bool ok = !umount2(f->point, 0); CHECK(ok); if (!ok) NEED(!umount2(f->point, MNT_FORCE)); ended(f); }
@@ -598,6 +599,9 @@ static void case_unlinked(void) {
     struct fs* f = make("a"); put(f, 1, "u0", S_IFREG | 0600, 4096, 50); put(f, 1, "u1", S_IFREG | 0600, 4096, 51); start(f, ""); pid_t p[4]; p[0] = user(f, unlink_close, 0); CHECK(WAIT(f->ready == 1, 20000)); p[1] = user(f, unlink_close, 1); CHECK(WAIT(f->ready == 2, 20000));
     f->everything = 1; f->hang[FUSE_FLUSH] = 1; f->hang[FUSE_RELEASE] = 1; CHECK(ends(p[0], 0, 20000)); CHECK(ends(p[1], 0, 20000)); p[2] = user(f, close_many, 2); p[3] = user(f, close_many, 3); CHECK(ends(p[2], 0, 30000)); CHECK(ends(p[3], 0, 30000));
     CHECK(WAIT(f->held >= 2, 20000)); let_go(f); f->everything = 0; stop(f); drop(f);
+    /* A single reader pauses after answering UNLINK. A normal umount immediately
+     * afterwards must still let it receive the asynchronous RELEASE. */
+    f = make("drain"); f->pause_after_unlink = true; start(f, ""); quick(f, 0); stop(f); drop(f);
 }
 
 /* ---------------- other users and namespaces; a program that is served by the daemon ---------------- */
