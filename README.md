@@ -10,6 +10,8 @@
 
 <h1 align="center">NexusOS</h1>
 
+[5.1 RC1 testing guide](docs/RC1.md) · [Recovery and reset](docs/RECOVERY.md) · [Update release checks](docs/UPDATE_RELEASE.md)
+
 <p align="center"><b>A hybrid operating system built entirely from scratch — taking the best of Windows, macOS, and Linux, with none of the bloat.</b></p>
 
 <p align="center"><i>No GRUB. No Linux kernel. No third-party bootloader. Just raw metal.</i></p>
@@ -400,8 +402,8 @@ by kptr_restrict + CAP_SYSLOG), kernel lockdown (integrity/confidentiality, from
 exposed at /sys/kernel/security/lockdown), an authorization broker (nexus-polkitd + pkexec, admin password via
 /etc/shadow), and UEFI Secure Boot: the
 firmware verifies the Authenticode-signed loader against the enrolled db certificate and the loader verifies
-KERNEL.BIN (RSA-2048/SHA-256). KASLR (relocation table only, no
-boot-time slide yet), GPU/media coverage and input-method engines (IBus, Mozc; fcitx5 with Pinyin, Anthy and
+KERNEL.BIN (RSA-2048/SHA-256). KASLR uses a boot-time slide on native x86-64.
+GPU/media coverage and input-method engines (IBus, Mozc; fcitx5 with Pinyin, Anthy and
 Hangul works) remain incomplete. This remains a development OS.
 
 Power management (native x86-64): the NexusOS menu offers Sleep, Hibernate, Restart and Shut Down; the power

@@ -42,8 +42,8 @@ class Recovery(unittest.TestCase):
                 fs.put_bytes(b'other user', '/home/guest/Documents/other')
 
     def command(self, *args, code=0):
-        proc = subprocess.run([sys.executable, '-I', recovery.__file__, *map(str, args), '--repo', str(self.repo)],
-                              cwd=self.work, text=True, capture_output=True)
+        proc = subprocess.run([sys.executable, '-I', '-X', 'utf8', recovery.__file__, *map(str, args), '--repo', str(self.repo)],
+                              cwd=self.work, encoding='utf-8', capture_output=True)
         self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
         self.assertNotIn('Traceback', proc.stderr)
         return proc.stdout

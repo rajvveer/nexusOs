@@ -20,6 +20,9 @@ HOST = {   # name: (seconds allowed, command)
     'sound': (300, ['test_hda_codec.py']), 'ide-fat': (300, ['test_ata_wait.py']), 'cache': (300, ['test_cache_writeback.py']),
     'cpufreq': (300, ['test_cpufreq_host.py']), 'acpi-ec': (300, ['test_acpi_ec_host.py']), 'wifi-firmware': (300, ['test_mt7922fw.py']),
     'update-slots': (300, ['test_uefi_abslot.py']),
+    'update-feed': (300, ['test_update_feed.py', '{work}', '--package-only']),
+    'backup': (300, ['test_nexus_backup.py']), 'recovery': (300, ['test_nexus_recovery.py']),
+    'upgrade-restore': (300, ['test_upgrade_restore_point.py']),
     # more of the kernel and of what starts it
     'usb-classes': (300, ['test_usbclass_sim.py']), 'input': (300, ['test_input.py']), 'network': (300, ['test_native_network.py']),
     'gpu-memory': (300, ['test_gpu_memory.py']), 'sound-abi': (300, ['test_sound_abi.py']), 'boot-image': (300, ['test_x64_image.py']),

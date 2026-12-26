@@ -95,11 +95,11 @@ class UpgradePoint(unittest.TestCase):
         self.assertFalse(upgrade.side(self.disk, '-fat.img').exists())
         for cancel in (True, False):
             output = self.work / ('safe.img' if cancel else 'exact.img')
-            args = [sys.executable, '-I', recovery.__file__, 'rollback', '--repo', str(self.repo),
+            args = [sys.executable, '-I', '-X', 'utf8', recovery.__file__, 'rollback', '--repo', str(self.repo),
                     '--snapshot', key, '--output', str(output)]
             if cancel:
                 args.append('--cancel-upgrade')
-            proc = subprocess.run(args, text=True, capture_output=True, cwd=self.work)
+            proc = subprocess.run(args, encoding='utf-8', capture_output=True, cwd=self.work)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(upgrade.pending(output), None if cancel else 'upgrade')
             self.assertEqual(upgrade.fat_read(output, '/home/nexus/Documents/test.txt'), b'personal data fixture')

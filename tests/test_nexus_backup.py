@@ -23,8 +23,8 @@ class Backups(unittest.TestCase):
         self.source, self.repo, self.cloud, self.out = (self.base / p for p in ('source', 'repo', 'cloud', 'out'))
 
     def cli(self, *args, code=0):
-        proc = subprocess.run([sys.executable, '-I', str(Path(backup.__file__)), *map(str, args)],
-                              capture_output=True, text=True, cwd=self.base)
+        proc = subprocess.run([sys.executable, '-I', '-X', 'utf8', str(Path(backup.__file__)), *map(str, args)],
+                              capture_output=True, encoding='utf-8', cwd=self.base)
         self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
         self.assertNotIn('Traceback', proc.stderr)
         return proc.stdout
