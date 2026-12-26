@@ -3526,8 +3526,9 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     if (binder_minor >= 0) return binder_open(vpath, flags);      /* /dev/binder, hwbinder, vndbinder (binder.c): FD_OBJECTs */
     int device = device_lookup(path);
     if (device >= 0) {
-        if (vpath != path && mount_virtual_nodev(path)) return -13;   /* a nodev view */
         struct linux_stat st; device_stat((unsigned)device, &st);
+        /* A nodev bind of /dev still permits directory lookups, including bubblewrap's O_PATH directory handle. */
+        if ((st.mode & 0170000) != 0040000 && vpath != path && mount_virtual_nodev(path)) return -13;
         if (!path_only && kernel_device_denied(st.mode, st.rdev, requested)) return -1;
     }
     /* an O_PATH open of /dev/tty, /dev/ptmx or a pts node opens nothing (crun binds the host's /dev/tty into rootless

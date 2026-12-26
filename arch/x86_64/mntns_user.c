@@ -207,6 +207,14 @@ static void container_root(void) {
         CHILD(mkdirat(procdir, "sys/no-such-dir", 0755) == -1 && errno == EROFS && close(procdir) == 0, 33);
         CHILD(mount("sysfs", "/tmp/c/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 11);
         CHILD(mount("cgroup2", "/tmp/c/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 12);
+        /* A nodev view of /dev still has directory entries. Looking up the directory is not a device open. */
+        CHILD(mount("/dev", "/tmp/c/dev", NULL, MS_BIND, NULL) == 0 &&
+              mount(NULL, "/tmp/c/dev", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NODEV, NULL) == 0, 34);
+        CHILD(mkdir("/tmp/c/dev", 0755) == -1 && errno == EEXIST, 35);
+        int devdir = open("/tmp/c/dev", O_PATH | O_DIRECTORY | O_NOFOLLOW);
+        CHILD(devdir >= 0 && close(devdir) == 0, 36);
+        CHILD(open("/tmp/c/dev/null", O_RDONLY) == -1 && errno == EACCES, 37);
+        CHILD(umount("/tmp/c/dev") == 0, 38);
         CHILD(mount("tmpfs", "/tmp/c/dev", "tmpfs", MS_NOSUID, "mode=755,size=65536k") == 0, 13);
         CHILD(wr("/tmp/c/dev/null", "") == 0 && mount("/dev/null", "/tmp/c/dev/null", NULL, MS_BIND, NULL) == 0, 14);   /* a file bind of a device */
         CHILD(mkdir("/tmp/c/dev/pts", 0755) == 0 && mount("devpts", "/tmp/c/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") == 0, 15);
