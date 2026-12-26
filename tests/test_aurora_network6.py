@@ -11,8 +11,8 @@ and boots twice on tests/netfix.py (RA with prefix 2001:db8:1::/64 + RDNSS, DHCP
           and search domain (the RA's RDNSS and the DHCP server are not used); then the test opens Network from
           Spotlight and types a new static IPv6 setting (2001:db8:7::b/64 2001:db8:7::1) + Enter: the old address and
           route are gone, the new ones work from the wire, the new setting is saved (the app asks nexus-netd, the root
-          network service, which nexus-polkitd authorizes - no prompt for this disk's passwordless accounts - and which
-          writes /etc/nexus/network.conf)
+          network service, which writes /etc/nexus/network.conf after the test administrator supplies the password
+          in Aurora's authentication dialog)
   boot 2  (same overlay = the same disk) the new setting is applied at boot
 No kernel or user fault; the overlay is deleted at the end."""
 from pathlib import Path
@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 import x64_overlay  # noqa: E402
+import aurora_network_auth as admin  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
@@ -178,6 +179,10 @@ def main():
             (staging / 'net6.script', 'nexus/net6.script'), (staging / 'desktop.args', 'nexus/desktop.args'), (staging / 'network.conf', 'etc/nexus/network.conf'),
             # the root network service + broker Aurora's root phase starts (the session itself has no network rights)
             (OUT / 'nexus-netd.elf', 'usr/libexec/nexus-netd'), (OUT / 'nexus-polkitd.elf', 'usr/libexec/nexus-polkitd'), (OUT / 'nexus-auth.elf', 'usr/libexec/nexus-auth')]
+    for target, data in admin.files().items():
+        source = staging / Path(target).name
+        source.write_bytes(data)
+        puts.append((source, target))
     proc = q = None
     try:
         x64_overlay.stage(args.disk, overlay, puts)
@@ -206,6 +211,9 @@ def main():
         q.tap('tab'); q.tap('tab')                        # focus: static IPv4, then static IPv6
         for _ in range(40): q.tap('backspace')
         q.type(NEW_SETTING); time.sleep(0.5); q.tap('ret')
+        fx.wait(lambda: admin.WINDOW in text()[before:], 60, 'network authorization dialog')
+        time.sleep(1.5); q.type(admin.PASSWORD); q.tap('ret')
+        fx.wait(lambda: admin.APPROVED in text()[before:], 60, 'network authorization')
         time.sleep(4)
         shot = WORK / 'network-app.ppm'
         try:
