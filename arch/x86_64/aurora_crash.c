@@ -34,13 +34,13 @@ static bool read_line(const char* path, char* out, size_t size) {
     return out[0] != 0;
 }
 static void seen_path(char* out, size_t size) { const char* home = getenv("HOME"); snprintf(out, size, "%s/.aurora/crash-seen", home && *home ? home : "/home/nexus"); }
-void aurora_crash_boot_notice(void) {
+bool aurora_crash_boot_notice(void) {
     char latest[512 + 1], path[600], seen[512] = "", marker[600];
     snprintf(path, sizeof(path), "%s/LATEST", archive_dir());
-    if (!read_line(path, latest, sizeof(latest) - 1)) return;
+    if (!read_line(path, latest, sizeof(latest) - 1)) return false;
     seen_path(marker, sizeof(marker));
     FILE* f = aurora_conf_read(marker); if (f) { if (fgets(seen, sizeof(seen), f)) seen[strcspn(seen, "\n")] = 0; fclose(f); }
-    if (!strcmp(seen, latest)) return;
+    if (!strcmp(seen, latest)) return false;
     char file[256] = "", kind[32] = "problem"; const char* reason = "";
     sscanf(latest, "%255s %31s", file, kind);
     const char* p = strchr(latest, ' '); if (p) p = strchr(p + 1, ' '); if (p) reason = p + 1;
@@ -48,7 +48,10 @@ void aurora_crash_boot_notice(void) {
     snprintf(text, sizeof(text), "NexusOS restarted because of a problem (%s: %.200s). The report is in %s/%s.", kind, reason, archive_dir(), file);
     printf("[64] AURORA CRASH NOTICE boot kind=%s file=%s\n", kind, file); fflush(stdout);
     aurora_session_notify("NexusOS", "Problem report", text);
-    strcat(latest, "\n"); if (!aurora_conf_save(marker, latest, strlen(latest), true)) perror("aurora: crash-seen");
+    strcat(latest, "\n"); if (!aurora_conf_save(marker, latest, strlen(latest), true)) {
+        perror("aurora: crash-seen"); return false;   /* a read-only home must not force safe mode on every boot */
+    }
+    return !strcmp(kind, "panic");
 }
 static const char* signal_text(int n) {
     switch (n) { case SIGSEGV: return "Segmentation fault"; case SIGBUS: return "Bus error"; case SIGILL: return "Illegal instruction";

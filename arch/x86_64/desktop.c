@@ -61,6 +61,7 @@
 #include "aurora_screenshot.h"
 #include "aurora_datetime.h"
 #include "aurora_autostart.h"
+#include "aurora_recovery.h"
 #include "aurora_update.h"
 #include "viewporter-server-protocol.h"
 #include "../../kernel/macui.h"
@@ -3832,8 +3833,27 @@ int main(int argc,char** argv) {
     if(argc>1&&!strcmp(argv[1],"--aurora")){aurora_mode=true;for(int i=1;i<argc;i++)argv[i]=argv[i+1];argc--;}
     if(argc>1&&!strcmp(argv[1],"--stats")){stats_enabled=true;for(int i=1;i<argc;i++)argv[i]=argv[i+1];argc--;}
     if(setup()){perror("Nexus desktop setup");return 1;}fb_mark_dirty_all();paint();puts("[64] DESKTOP READY");fflush(stdout);
+    /* A new kernel panic or a one-shot request starts a minimal desktop. Keep the
+     * greeter, system services, accessibility and explicit session commands intact. */
+    aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify);
+    bool safe_session=false;
+    if(aurora_mode){
+        bool aurora_crash_boot_notice(void);
+        bool crashed=aurora_crash_boot_notice(), requested=recovery_requested();
+        if(requested&&!recovery_set(false)){
+            perror("aurora: clearing safe startup");
+            requested=false;
+            aurora_session_notify("NexusOS","Startup preference unavailable","Cannot clear the Safe Mode request. Check space and permissions in your home folder.");
+        }
+        safe_session=crashed||requested||kernel_option("nexus.safe=1");
+        if(safe_session){
+            setenv("NEXUS_SAFE_SESSION","1",1);
+            printf("[64] AURORA SAFE SESSION cause=%s\n",crashed?"panic":requested?"requested":"boot");fflush(stdout);
+            aurora_session_notify("NexusOS","Safe Mode","Login items, cloud sync and Android startup are paused. Open System Health in Settings to review them.");
+        }else unsetenv("NEXUS_SAFE_SESSION");
+    }
     /* Only resume the desktop owner's explicit login job, in the owner's user context. */
-    if(aurora_mode && getuid()!=0 && getuid()==geteuid() && !access("/usr/bin/rclone",X_OK)){
+    if(aurora_mode && !safe_session && getuid()!=0 && getuid()==geteuid() && !access("/usr/bin/rclone",X_OK)){
         const char* home=getenv("HOME");
         char marker[1024];
         if(home && *home=='/'){
@@ -3845,11 +3865,9 @@ int main(int argc,char** argv) {
             }
         }
     }
-    aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
-    if(aurora_mode){void aurora_crash_boot_notice(void);aurora_crash_boot_notice();}   /* "NexusOS restarted because of a problem" (aurora_crash.c) */
     if(aurora_mode)aurora_update_notices(wl_display_get_event_loop(display));   /* NexusOS core updates: ready, started, did not start */
-    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_touch_init(wl_display_get_event_loop(display),&touch_host);aurora_remote_init(wl_display_get_event_loop(display));aurora_sound_init(wl_display_get_event_loop(display),shell_message);aurora_mediasession_start(wl_display_get_event_loop(display));aurora_appvolume_init(wl_display_get_event_loop(display));} /* USB drives: automount + notices */
-    if(aurora_mode){aurora_datetime_init(wl_display_get_event_loop(display));if(!wl_event_loop_add_idle(wl_display_get_event_loop(display),autostart_idle,NULL))aurora_autostart_run();}   /* Date & Time without a root service, login items (aurora_datetime.h, aurora_autostart.h) */
+    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));if(!safe_session)android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_touch_init(wl_display_get_event_loop(display),&touch_host);aurora_remote_init(wl_display_get_event_loop(display));aurora_sound_init(wl_display_get_event_loop(display),shell_message);aurora_mediasession_start(wl_display_get_event_loop(display));aurora_appvolume_init(wl_display_get_event_loop(display));} /* USB drives: automount + notices */
+    if(aurora_mode){aurora_datetime_init(wl_display_get_event_loop(display));if(!safe_session&&!wl_event_loop_add_idle(wl_display_get_event_loop(display),autostart_idle,NULL))aurora_autostart_run();}   /* Date & Time without a root service, login items (aurora_datetime.h, aurora_autostart.h) */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
     /* Event driven: sleep until input, a client request, a child exit or the next due frame/clock/notice. */

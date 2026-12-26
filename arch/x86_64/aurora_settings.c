@@ -23,14 +23,14 @@ static const struct settings_page* const all_pages[] = {
     &settings_displays, &settings_sound, &settings_appearance, NULL,
     &settings_a11y, &settings_keyboard, &settings_datetime, NULL,
     &settings_defaults, &settings_startup, &settings_privacy, &settings_storage, NULL,
-    &settings_users, &settings_upgrade,          /* System Upgrade: FAT32 disk -> the full system (migrate_disk.py) */
+    &settings_users, &settings_upgrade, &settings_health,          /* System Upgrade: FAT32 disk -> the full system (migrate_disk.py) */
 };
 static const struct settings_page* const network_pages[] = {&settings_wifi, &settings_network, &settings_bluetooth};
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
-enum { PAGE = 64, SEARCH, SEARCH_CLEAR, PROFILE, BAR };
+enum { PAGE = 64, SEARCH, SEARCH_CLEAR, PROFILE, BAR, SIDE_BAR };
 enum { SIDE = 224, COLUMN = 640 };
 static const struct settings_page* const* pages = all_pages; static int page_count = COUNT(all_pages);
-static int current, win_w, win_h, content; static struct ui_scroll scroll; static struct ui_edit search; static bool searching, everything;
+static int current, win_w, win_h, content; static struct ui_scroll scroll, side_scroll; static int side_top; static bool reveal; static struct ui_edit search; static bool searching, everything;
 static struct aurora_user me;
 
 void settings_message(const char* text) { ui_toast(text); }
@@ -107,7 +107,7 @@ static bool listed(const struct settings_page* p) { return p && (!search.text[0]
 static void select_page(int index) {
     if (index < 0 || index >= page_count || !pages[index]) return;
     if (index != current && pages[current] && pages[current]->leave) pages[current]->leave();
-    current = index; scroll.pos = scroll.target = 0; content = 0;
+    reveal = true; current = index; scroll.pos = scroll.target = 0; content = 0;
     if (pages[current]->enter) pages[current]->enter();
     printf("[64] SETTINGS PAGE %s\n", pages[current]->id); fflush(stdout); app_redraw();
 }
@@ -121,6 +121,23 @@ static void sidebar(void) {
             ui_avatar_letter(16, y + 7, 36, name); ui_txt_fit(62, y + 16, SIDE - 78, name, 14, 1, UI_TEXT); ui_txt_fit(62, y + 34, SIDE - 78, me.admin ? "Administrator" : "Standard account", 12, 0, UI_SUB); y += 60;
         }
     }
+    side_top = y;
+    int height = 0, selected = -1;
+    for (int i = 0; i < page_count; ++i) {
+        if (!pages[i]) { gap = height != 0; continue; }
+        if (!listed(pages[i])) continue;
+        if (gap) height += 10;
+        if (i == current) selected = height;
+        height += 34; gap = false;
+    }
+    if (reveal && selected >= 0) {
+        side_scroll.view = win_h - side_top;
+        ui_scroll_show(&side_scroll, selected, selected + 34);
+        reveal = false;
+    }
+    ui_scroll_range(&side_scroll, win_h - side_top, height + 4);
+    ui_clip(0, side_top, SIDE, win_h - side_top);
+    y -= (int)side_scroll.pos; gap = false;
     for (int i = 0; i < page_count; i++) {
         if (!pages[i]) { gap = any; continue; }
         if (!listed(pages[i])) continue;
@@ -130,6 +147,8 @@ static void sidebar(void) {
         y += 34;
     }
     if (!any) ui_txt_c(SIDE / 2, y + 24, "Nothing found", 13, 0, UI_FAINT);
+    ui_unclip();
+    if (side_scroll.max) ui_scrollbar(UI_ID(SIDE_BAR, 0), SIDE - 10, side_top, win_h - side_top, &side_scroll);
     if (used + 1 < sizeof(places) && !search.text[0]) { strcat(places, "\n"); if (strcmp(places, reported)) { strcpy(reported, places); fputs(places, stdout); fflush(stdout); } }   /* where the pages are (tests) */
 }
 static void draw(int id, int a, int b, int c, int d) {
@@ -144,22 +163,23 @@ static void draw(int id, int a, int b, int c, int d) {
 static void search_changed(void) { if (!search.text[0] || listed(pages[current])) return; for (int i = 0; i < page_count; i++) if (listed(pages[i])) { select_page(i); return; } }
 static void click(int id, int x, int y) {
     (void)id; int hit = ui_at(x, y), kind = UI_KIND(hit); searching = kind == SEARCH;
-    if (kind == SEARCH) ui_edit_click(&search, hit, x); else if (kind == SEARCH_CLEAR) ui_edit_set(&search, "");
+    if (kind == SEARCH) ui_edit_click(&search, hit, x); else if (kind == SEARCH_CLEAR) { ui_edit_set(&search, ""); reveal = true; }
     else if (kind == PAGE) { if (UI_INDEX(hit) != current) select_page(UI_INDEX(hit)); }
     else if (kind == PROFILE) { for (int i = 0; i < page_count; i++) if (pages[i] == &settings_users) select_page(i); }
     else if (x >= SIDE || kind < PAGE) { if (kind != BAR && y >= UI_HEADER && pages[current]->click) pages[current]->click(kind < PAGE ? hit : 0, x, y); }
 }
-static bool bar_held;
+static int bar_held;
 static void drag(int x, int y, int phase) {
-    if (phase == 0) bar_held = UI_KIND(ui_at(x, y)) == BAR;
-    if (bar_held) { ui_scroll_drag(&scroll, y, UI_HEADER, win_h - UI_HEADER, phase); return; }
+    if (phase == 0) bar_held = UI_KIND(ui_at(x, y));
+    if (bar_held == SIDE_BAR) { ui_scroll_drag(&side_scroll, y, side_top, win_h - side_top, phase); return; }
+    if (bar_held == BAR) { ui_scroll_drag(&scroll, y, UI_HEADER, win_h - UI_HEADER, phase); return; }
     if (pages[current]->drag && (phase || (x >= SIDE && y >= UI_HEADER))) pages[current]->drag(x, y, phase);
 }
-static void wheel(int x, int y, int dx, int dy) { (void)y; (void)dx; if (x >= SIDE) ui_scroll_by(&scroll, dy); }
+static void wheel(int x, int y, int dx, int dy) { (void)y; (void)dx; ui_scroll_by(x >= SIDE ? &scroll : &side_scroll, dy); }
 static bool key(uint32_t sym, unsigned mods, const char* utf8) {
     if (searching) {
-        if (sym == XKB_KEY_Escape) { ui_edit_set(&search, ""); searching = false; return true; }
-        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { ui_edit_set(&search, ""); searching = false; return true; }
+        if (sym == XKB_KEY_Escape) { reveal = true; ui_edit_set(&search, ""); searching = false; return true; }
+        if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { reveal = true; ui_edit_set(&search, ""); searching = false; return true; }
         if (sym != XKB_KEY_Up && sym != XKB_KEY_Down && ui_edit_key(&search, sym, mods, utf8)) { search_changed(); return true; }
     } else if (pages[current]->key && pages[current]->key(sym, mods, utf8)) return true;
     if (everything && (mods & APP_CTRL) && (sym == XKB_KEY_f || sym == XKB_KEY_F)) { searching = true; ui_edit_all(&search); return true; }
