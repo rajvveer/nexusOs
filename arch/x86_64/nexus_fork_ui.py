@@ -341,7 +341,7 @@ class Library:
         key.configure(show='●', exportselection=False)
         for event in ('<<Copy>>', '<<Cut>>'):
             key.bind(event, lambda _: 'break')
-        text(card, 'Ghost Live can send your request and up to 5 guest frames per task. API charges may apply. Use the shield to check the model.',
+        text(card, 'Ghost Live can send your request and up to 5 guest frames per task. API charges may apply. Right-click the bar and select the shield to check the model.',
              14, MUTED, wraplength=510).pack(fill='x', pady=(12, 0))
         detail = text(card, '', 14, ACCENT, wraplength=510)
         detail.pack(fill='x', pady=(4, 0))

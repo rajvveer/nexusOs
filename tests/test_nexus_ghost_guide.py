@@ -66,6 +66,16 @@ class ProposalTests(unittest.TestCase):
             ocr.extract.return_value += '\n[7,8] Notes'
             self.assertIsNone(guide.label_step('double-click Notes', b'frame', SIZE, Mock()))
 
+    def test_task_manager_aliases_use_the_exact_activity_monitor_label(self):
+        read = Mock(return_value='[21,42] Task Manager\n[50,70] Activity Monitor')
+        for prompt in ('open taskmanager.', 'open Task Manager', 'bhai taskmanager ko khol do!'):
+            step = guide.label_step(prompt, b'frame', SIZE, Mock(), extract=read)
+            self.assertEqual((step['action'], step['x'], step['y']), ('click', 50, 70))
+        read.reset_mock()
+        for prompt in ('open taskmanager and notes', 'task manager mat kholo', 'open taskmanager?'):
+            self.assertIsNone(guide.label_step(prompt, b'frame', SIZE, Mock(), extract=read))
+        read.assert_not_called()
+
     def test_injected_ocr_only_reads_requested_labels_on_supplied_frame(self):
         cancel = Mock()
         read = Mock(return_value='[10,12] Files\n[32,51] Notes\n[80,92] Calculator')

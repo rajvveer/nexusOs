@@ -20,6 +20,19 @@ POINT = dict(CLICK, action='point')
 
 
 class Commands(unittest.TestCase):
+    def test_task_manager_launch_requires_a_complete_request_and_app_support(self):
+        for prompt in ('open task manager', 'open taskmanager', 'Open the Task Manager.',
+                       'Please launch TaskManager!', 'Task manager kholo', 'taskmanager ko khol do।',
+                       'Zara Task Manager open kar do.', 'open task manager, please.',
+                       '  OPEN   TASK   MANAGER,  ', 'start Activity Monitor'):
+            with self.subTest(prompt=prompt):
+                self.assertEqual(live.direct(prompt, True), [('launch', 'monitor')])
+                self.assertEqual(live.direct(prompt, False), [])
+        for prompt in ('taskmanager', 'open taskmanager.exe', 'open task managers', 'do not open task manager',
+                       'task manager mat kholo', 'open task manager?', 'how to open task manager',
+                       'open taskmanager then kill the browser', 'open task manager, close notes'):
+            self.assertEqual(live.direct(prompt, True), [], prompt)
+
     def test_direct_requires_complete_matching_navigation(self):
         self.assertEqual(live.direct('bhai notes kholo fir window left snap karo', True),
                          [('launch', 'notes'), ('key', 'win+left')])
@@ -96,6 +109,15 @@ class Session(unittest.TestCase):
         self.model._chat.assert_not_called()
         self.review.assert_not_called()
 
+    def test_taskmanager_uses_the_guest_monitor_shortcut_locally(self):
+        self.send('Open TaskManager.')
+        self.assertIn('locally', self.wait())
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[1], 'm')
+        self.bridge._screen.assert_not_called()
+        self.model._chat.assert_not_called()
+        self.review.assert_not_called()
+
     def test_point_never_clicks_and_exact_label_click_still_needs_preview(self):
         self.send('Files kaha hai')
         self.wait()
@@ -158,6 +180,42 @@ class Session(unittest.TestCase):
         self.assertIn('notes', self.wait())
         self.key.assert_not_called()
         self.launch.assert_called_once()
+
+    def test_confident_spoken_app_launch_stays_local(self):
+        def hear(cancel, progress, *, on_command, on_level):
+            on_level(35)
+            progress('open task')
+            on_command('open task manager')
+            return 'open task manager'
+
+        self.dictate.side_effect = hear
+        self.session.submit(dict(type='voice', fast=False))
+        self.assertEqual(self.wait(), 'Opening Activity Monitor')
+        self.assertIn(dict(type='mic', level=35), self.events)
+        self.assertIn(dict(type='mic', words='open task'), self.events)
+        self.launch.assert_called_once()
+        self.assertEqual(self.launch.call_args.args[1], 'm')
+        self.assertFalse(self.launch.call_args.kwargs['fast'])
+        self.assertFalse(any(e['type'] == 'draft' for e in self.events))
+        self.bridge._screen.assert_not_called()
+        self.model._chat.assert_not_called()
+
+    def test_spoken_commands_outside_one_verified_launch_stay_editable(self):
+        for words, verified in (('open task manager', None), ('Of and extended families', None),
+                                ('open notes', 'open calculator'), ('show desktop', 'show desktop'),
+                                ('open notes then open paint', 'open notes then open paint')):
+            def hear(cancel, progress, *, on_command, on_level):
+                if verified:
+                    on_command(verified)
+                return words
+            self.dictate.side_effect = hear
+            self.session.submit(dict(type='voice'))
+            self.assertEqual(self.wait(), 'Ready')
+            self.assertIn(dict(type='draft', text=words), self.events)
+        self.launch.assert_not_called()
+        self.key.assert_not_called()
+        self.bridge._screen.assert_not_called()
+        self.model._chat.assert_not_called()
 
     def test_voice_and_revisions_only_draft(self):
         self.session.submit(dict(type='voice'))

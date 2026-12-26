@@ -64,7 +64,7 @@ APP_LABELS = {'files', 'notes', 'calendar', 'calculator', 'paint', 'photos', 'ac
               'visual studio code', 'media player', 'preview'}
 APP_ALIASES = {'file manager': 'files', 'notepad': 'notes', 'text editor': 'notes',
                'gallery': 'photos', 'settings': 'system settings', 'task manager': 'activity monitor',
-               'vs code': 'visual studio code', 'vscode': 'visual studio code'}
+               'taskmanager': 'activity monitor', 'vs code': 'visual studio code', 'vscode': 'visual studio code'}
 
 
 CHARS = dict(zip(" -=[]\\;',./" + chr(96), 'spc minus equal bracket_left bracket_right backslash semicolon apostrophe comma dot slash grave_accent'.split()))
@@ -94,7 +94,9 @@ def _open_target(text):
 
 def open_target(prompt):
     """Resolve an explicit app request, without matching words in a longer goal."""
-    name = _open_target(_request(prompt))
+    # Accept a dictated ending like ", please." but keep questions out of direct launches.
+    text = _request(prompt).rstrip(' ,।').removesuffix(' please').rstrip(' ,')
+    name = _open_target(text)
     return APP_ALIASES.get(name, name)
 
 

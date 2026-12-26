@@ -40,7 +40,7 @@ static const struct action { const char *name, *button, *app, *aliases[4]; } act
     {"terminal", "Open Terminal", "shell", {"shell", "console"}},
     {"calculator", "Open Calculator", "calculator", {"calc"}},
     {"settings", "Open Settings", "settings", {"system settings"}},
-    {"monitor", "Open Monitor", "monitor", {"activity monitor", "task manager", "system monitor"}},
+    {"monitor", "Open Monitor", "monitor", {"activity monitor", "task manager", "taskmanager", "system monitor"}},
     {"calendar", "Open Calendar", "calendar", {NULL}},
     {"paint", "Open Paint", "paint", {NULL}},
     {"study", "Start study setup", NULL, {"study mode", "coding mode"}},
@@ -140,6 +140,8 @@ static bool strip_suffix(char* text,const char* suffix) {
 static const struct action* launch_request(char* text) {
     static const char* const verbs[]={"open ","launch ","start ","show me ","show ","go to "};
     static const char* const endings[]={" kholo"," khol"," khol do"," khol de"," kholna"," open karo"," open kar"," open kar do"};
+    strip_suffix(text,",");
+    strip_suffix(text,"।");
     bool explicit=false;
     for (size_t i=0;i<COUNT(verbs);i++) {
         if (strncmp(text,verbs[i],strlen(verbs[i]))) continue;
@@ -148,7 +150,10 @@ static const struct action* launch_request(char* text) {
         explicit=true;
         break;
     }
-    for (size_t i=0;!explicit && i<COUNT(endings);i++) explicit=strip_suffix(text,endings[i]);
+    for (size_t i=0;!explicit && i<COUNT(endings);i++) {
+        explicit=strip_suffix(text,endings[i]);
+        if (explicit) strip_suffix(text," ko");
+    }
     if (explicit && !strcmp(text,"system settings")) return named("settings");
     bool pane=strip_suffix(text," settings");
     if (!explicit && !pane) return NULL;

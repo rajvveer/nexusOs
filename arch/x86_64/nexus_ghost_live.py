@@ -149,13 +149,27 @@ class LiveSession:
             self.emit(dict(type='status', busy=True, text=text))
 
         if task['type'] == 'voice':
-            status('Listening on this PC. Stop cancels dictation.')
-            words = dictate(cancel, lambda text: status('Listening   ' + text))
+            def feedback(**detail):
+                check()
+                self.emit(dict(type='mic', **detail))
+
+            heard = []
+            words = dictate(cancel, lambda text: feedback(words=text), on_command=heard.append,
+                            on_level=lambda level: feedback(level=level))
             check()
-            if valid(words):
-                self.emit(dict(type='draft', text=words))
-                return 'Check the words, then select Run'
-            return 'No transcript selected'
+            if not valid(words):
+                return 'No transcript selected'
+            # Only one final, confident built-in launch can bypass the editor.
+            # Speech never implicitly authorizes a screenshot, model or review step.
+            steps = direct(words, self.apps) if heard == [words] else []
+            if len(steps) == 1 and steps[0][0] == 'launch':
+                name = steps[0][1]
+                check()
+                guide.launch(self.bridge.control, APPS[name], cancel, fast=task.get('fast') is not False)
+                return 'Opening ' + ('Activity Monitor' if name == 'monitor' else name.title())
+            self.emit(dict(type='draft', text=words))
+            return 'Ready'
+
         def answer(text):
             check()
             text = text.strip()
@@ -183,7 +197,8 @@ class LiveSession:
                 # No coordinates in a keyboard action. Skip the screendump.
                 guide.execute(self.bridge.control, step, (1280, 800), cancel, fast=fast)
         if steps:
-            return answer('Sent locally   ' + '  /  '.join(value for _, value in steps))
+            names = ['Activity Monitor' if v == 'monitor' else v for _, v in steps]
+            return answer('Sent locally   ' + '  /  '.join(names))
         previous = []
         for n in range(LIMIT):
             if n and cancel.wait(.18 if fast else .4):

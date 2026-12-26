@@ -5,11 +5,13 @@ from tkinter import font
 
 from nexus_ghost_float import FloatPosition
 
-WIDTH, HEIGHT, MINI = 640, 122, (174, 52)
-BG, FIELD, INK, MUTED = '#22283b', '#161d30', '#f7faff', '#c2cbe1'
+WIDTH, HEIGHT, MINI = 500, 66, (174, 52)
+PILL = (294, 44)
+KEY_COLOR = '#010203'
+BG, INK, MUTED = '#303942', '#f7faff', '#d1dae5'
 MINT, ORANGE, RED = '#90ffe4', '#ffdaa6', '#ffb2c5'
 FONT, BOLD = 'Segoe UI', 'Segoe UI Semibold'
-ICONS = ('mic', 'mute', 'sound', 'up', 'down', 'min', 'close', 'expand', 'stop', 'shield', 'grip')
+ICONS = ('mic', 'mute', 'sound', 'up', 'down', 'min', 'close', 'expand', 'stop', 'shield', 'more', 'send')
 
 
 class Skin:
@@ -33,8 +35,8 @@ class Skin:
         return self.part(ICONS.index(name)*32, 224+32*lit, 32, 32)
 
     def cap(self, n):
-        width, height = ((74,36), (74,36), (74,36), (64,36), (66,26), (66,26), (32,32))[n]
-        return self.part(n*80, 292, width, height)
+        width, height = ((42,42), (42,42), (42,42), (42,42), (66,26), (66,26), (32,32))[n]
+        return self.part(n*68, 292, width, height)
 
     def compact_icon(self, name):
         # Native image buttons need the same pixels behind their transparent corners.
@@ -46,19 +48,29 @@ class Skin:
         self.cache[name] = result
         return result
 
+    def circle(self, n, icon):
+        key = (n,icon)
+        if key not in self.cache:
+            im = tk.PhotoImage(master=self.sheet.tk, width=42, height=42)
+            self.copy(im, WIDTH-54, 12, 42, 42)
+            self.copy(im, 0, 0, 42, 42, src=self.cap(n))
+            self.copy(im, 0, 0, 32, 32, 5, 5, self.icon(icon))
+            self.cache[key] = im
+        return self.cache[key]
+
     def plate(self, width, height):
-        """Grow between the header and input, never stretch corners or glyphs."""
         if width == MINI[0]:
             return self.part(0, HEIGHT, *MINI)
+        if (width,height) == (WIDTH,HEIGHT):
+            return self.part(0,0,width,height)
         w = width // 2
         base = tk.PhotoImage(master=self.sheet.tk, width=width, height=height)
         for x, dx, length in ((0,0,w), (WIDTH-width+w,w,width-w)):
-            self.copy(base, x,0,length,55,dx)
-            extra = height - HEIGHT
-            self.copy(base, x,55,length,HEIGHT-55,dx,55+extra)
-            if extra:
-                base.tk.call(base, 'copy', self.sheet, '-from', x,54,x+length,55,
-                             '-to', dx,55,dx+length,55+extra)
+            self.copy(base, x,0,length,33,dx)
+            self.copy(base, x,33,length,33,dx,height-33)
+            if height > HEIGHT:
+                base.tk.call(base, 'copy', self.sheet, '-from', x,32,x+length,33,
+                             '-to', dx,33,dx+length,height-33)
         return base
 
 
@@ -68,7 +80,7 @@ class Surface:
         root = self.root
         self.skin = skin = Skin(root)
         self.dock_at = FloatPosition()
-        self.compact = False
+        self.compact = self.editing = self.pill = False
         self._press = None
         self._layout = None
         self._size = WIDTH, HEIGHT
@@ -76,10 +88,12 @@ class Surface:
         self.fast = tk.BooleanVar(root, True)
         self.speak = tk.BooleanVar(root, False)
         self.shortcut = 'Esc to stop'
+        self.levels, self.partial = [], ''
+        self.voice_font = font.Font(root=root, family=BOLD, size=-16)
         self.status, self.status_color = 'Connecting…', INK
         self.consent = ''
-        self.info_open = False
-        self.canvas = tk.Canvas(root, bg=BG, width=WIDTH, height=HEIGHT, highlightthickness=0,
+        self.menu_open = self.info_open = False
+        self.canvas = tk.Canvas(root, bg=KEY_COLOR, width=WIDTH, height=HEIGHT, highlightthickness=0,
                                 bd=0, relief='flat', takefocus=False)
         self.canvas.pack()
         self.canvas.bind('<ButtonPress-1>', self.begin_drag)
@@ -87,16 +101,18 @@ class Surface:
         self.canvas.bind('<ButtonRelease-1>', self.end_drag)
         self.canvas.bind('<Motion>', self.cursor)
         self.canvas.bind('<Double-1>', self.double)
+        root.bind('<Button-3>', lambda _: self.toggle_menu())
         self.body_font = font.Font(root=root, family=FONT, size=-14)
         self.caption_font = font.Font(root=root, family=FONT, size=-12)
-        self.entry = tk.Entry(root, bg=FIELD, fg=INK, insertbackground=MINT, width=15,
-                              relief='flat', bd=0, font=(FONT, -16), selectbackground='#31766f',
+        self.entry = tk.Entry(root, bg=BG, fg=INK, insertbackground=MINT, width=15,
+                              relief='flat', bd=0, font=(FONT, -17), selectbackground='#31766f',
                               selectforeground='white', highlightthickness=0, exportselection=False)
         self.entry.bind('<Return>', lambda _: self.run())
-        self.hint = tk.Label(self.entry, font=(FONT, -15), padx=0, pady=0, bg=FIELD, fg='#b6c1dc',
+        self.hint = tk.Label(self.entry, font=(FONT, -17), padx=0, pady=0, bg=BG, fg='#b9bdd0',
                              cursor='xterm', bd=0, anchor='w')
         self.hint.bind('<Button-1>', lambda _: self.entry.focus_set())
-        self.entry.bind('<FocusIn>', lambda _: self.hint.place_forget())
+        self.entry.bind('<FocusIn>', lambda _: self.focus_entry())
+        self.entry.bind('<ButtonPress-1>', lambda _: self.dismiss_panels())
         self.entry.bind('<FocusOut>', lambda _: self.placeholder())
         self.controls_list = []
 
@@ -125,41 +141,56 @@ class Surface:
         self.shield = button('Privacy', self.privacy, 'shield', hint='Model, privacy and shortcut')
         self.read_aloud = button('Read aloud', None, 'mute', kind=tk.Checkbutton, variable=self.speak,
                                  selectimage=skin.icon('sound', True), hint='Read answers aloud')
-        self.dock = button('Move up', self.move, 'up', hint='Switch between top and bottom')
+        self.dock = button('Move down', self.move, 'down', hint='Switch between top and bottom')
         self.shrink = button('Collapse', self.collapse, 'min', hint='Minimize Ghost')
         self.dismiss = button('Close', self.close, 'close', hint='Close Ghost Live for this session')
-        self.voice_btn = button('Dictate', self.voice, 'mic', hint='Dictate one phrase. Review before Run.')
-        self.voice_btn.configure(bg=FIELD, activebackground=FIELD)
-        self.run_btn = button('Run', self.run, cap=0, hint='Run or change direction')
-        self.run_btn.configure(bg=FIELD, activebackground=FIELD, fg='#0a2a2b', activeforeground='#0a2a2b')
-        self.stop_btn = button('Stop', self.stop, cap=3, hint='Stop the current task')
-        self.stop_btn.configure(bg=FIELD, activebackground=FIELD, fg='#fff0f3')
+        self.voice_btn = button('Dictate', self.voice, 'mic', hint='Speak once. Clear app requests open directly.')
+        self.more = button('Options', self.toggle_menu, 'more')
+        self.run_btn = button('Run', self.run, 'send')
+        self.stop_btn = button('Stop', self.stop, 'stop')
+        self.stop_btn.configure(image=skin.circle(3,'stop'))
         self.expand = button('Expand', self.restore, 'expand')
         self.mini_stop = button('Stop', self.stop, 'stop')
         self.expand.configure(image=skin.compact_icon('expand'))
         self.mini_stop.configure(image=skin.compact_icon('stop'))
+        self.clear_reply = button('Dismiss', self.clear_answer, 'close')
+        root.bind('<Control-comma>', lambda _: self.toggle_menu())
         self.controls()
+
+    def toggle_menu(self):
+        self.no_tip()
+        self.compact = False
+        self.menu_open = not (self.menu_open or self.info_open)
+        self.info_open = False
+        self.render()
+
+    def dismiss_panels(self):
+        if self.menu_open or self.info_open:
+            self.menu_open = self.info_open = False
+            self.render()
+
+    def focus_entry(self):
+        self.editing = True
+        self.dismiss_panels()
+        self.hint.place_forget()
+
+    def clear_answer(self):
+        self.menu_open = self.info_open = False
+        self.message('Ready')
 
     def hint_for(self, widget, text, hover=False):
         self.no_tip()
-        if self.compact:
-            return
         if widget == self.run_btn and widget['state'] == 'normal':
-            widget.configure(image=self.skin.cap(1))
-        if widget == self.read_aloud:
-            text += '  ·  ' + ('On' if self.speak.get() else 'Off')
+            widget.configure(image=self.skin.circle(1,'send'))
         if not hover:
             widget.configure(highlightthickness=1, highlightbackground=MINT, highlightcolor=MINT)
             self._tip = widget
-
-        def show():
-            self._timer = None
-            if self.compact:
-                return
-            self.canvas.itemconfigure('heading', state='hidden')
-            self.canvas.create_text(60, 28, text=text, width=max(110, self._size[0]-380),
-                                    font=(BOLD, -12), anchor='w', fill=MINT, tags='hint')
-        self._timer = self.root.after(410 if hover else 20, show)
+        if self.menu_open:
+            def show():
+                self._timer = None
+                self.canvas.itemconfigure('menu-title', state='hidden')
+                self.canvas.create_text(26, 24 + (HEIGHT if self.top else 0), text=text, font=(BOLD, -13), anchor='w', fill=MINT, tags='hint')
+            self._timer = self.root.after(280 if hover else 20, show)
 
     def no_tip(self):
         if self._timer:
@@ -169,18 +200,17 @@ class Surface:
             self._tip.configure(highlightthickness=0)
             self._tip = None
         self.canvas.delete('hint')
-        self.canvas.itemconfigure('heading', state='normal')
+        self.canvas.itemconfigure('menu-title', state='normal')
         if self.run_btn['state'] == 'normal':
-            self.run_btn.configure(image=self.skin.cap(0))
+            self.run_btn.configure(image=self.skin.circle(0,'send'))
 
     def cursor(self, event):
-        self.canvas.configure(cursor='hand2' if self.compact else 'fleur' if event.y < 54 else '')
+        self.canvas.configure(cursor='hand2' if self.compact else 'xterm' if self.pill else
+                              'fleur' if event.x < 64 else '')
 
     def begin_drag(self, event):
-        if self.bounds and (self.compact or event.y < 54):
+        if self.bounds:
             self._press = (event.x_root, event.y_root, *self.bounds[:2], False)
-        elif 56 <= event.y - (self._size[1] - HEIGHT) < 108:
-            self.entry.focus_set()
 
     def drag(self, event):
         if not self._press:
@@ -198,35 +228,46 @@ class Surface:
     def end_drag(self, event):
         clicked = self._press and not self._press[-1]
         self._press = None
-        if clicked and self.compact:
-            self.restore()
+        if clicked:
+            if self.compact or self.pill:
+                if self.listening:
+                    self.stop()
+                self.restore()
+            elif getattr(event, 'x', 70) < 60:
+                self.collapse()
+            else:
+                self.entry.focus_set()
 
     def double(self, event):
-        if not self.compact and event.y < 54:
-            self.dock_at.reset()
-            self.top = False
-            self.dock.configure(image=self.skin.icon('up'), text='Move up')
+        self.dock_at.reset()
+        self.top = True
+        self.dock.configure(image=self.skin.icon('down'), text='Move down')
+        self.render()
 
     def move(self):
         self.dock_at.reset()
         self.top = not self.top
         self.dock.configure(text='Move down' if self.top else 'Move up',
                             image=self.skin.icon('down' if self.top else 'up'))
+        self.menu_open = self.info_open = False
+        self.render()
 
     def privacy(self):
         self.no_tip()
+        self.menu_open = False
         self.info_open = not self.info_open
         self.render()
 
     def collapse(self):
-        self.info_open = False
+        self.menu_open = self.info_open = False
         self.no_tip()
         self.compact = True
         self.root.focus_set()
         self.controls()
 
     def restore(self):
-        self.compact = False
+        self.compact = self.menu_open = self.info_open = False
+        self.editing = True
         self.controls()
         self.entry.focus_set()
 
@@ -244,95 +285,135 @@ class Surface:
     def controls(self):
         allow = self.ready and not self.stopping and not self.listening and not self.compact
         self.run_btn.configure(text='Steer' if self.busy and not self.listening else 'Run',
-                               state='normal' if allow else 'disabled', image=self.skin.cap(0 if allow else 2))
+                               state='normal' if allow else 'disabled', image=self.skin.circle(0 if allow else 2,'send'))
         self.voice_btn.configure(state='normal' if self.ready and not self.busy else 'disabled')
         self.stop_btn.configure(state='normal' if self.busy and not self.stopping else 'disabled')
-        self.hint.configure(text='Listening for one phrase…' if self.listening else
-                            'Give a new instruction…' if self.busy else 'Ask Ghost to do something…')
+        self.hint.configure(text='Give a new instruction…' if self.busy else 'Ask Ghost…')
         self.placeholder()
         self.render()
 
+    def draw_voice(self):
+        canvas = self.canvas
+        canvas.delete('voice')
+        if not self.listening or self.compact:
+            return
+        width, height = self._size
+        y = 22 if self.pill else 33 if self.top else height - 33
+        left = 18 if self.pill else 65
+        right = width - (80 if self.pill else 184)
+        content = self.partial or ('Talk or type' if self.levels else 'Starting mic…')
+        if self.stopping:
+            content = 'Stopping…'
+        # Keep partial words inside the field. The full draft is always editable.
+        if self.voice_font.measure(content) > right - left:
+            content = content[-50:]
+            while content and self.voice_font.measure('…' + content) > right - left:
+                content = content[1:]
+            content = '…' + content
+        canvas.create_text(left, y, anchor='w', text=content, font=self.voice_font,
+                           fill='white', tags='voice')
+        if self.levels and not self.stopping:
+            # Four short vertical strokes reflect the most recent mic levels.
+            for i, level in enumerate(([0] * 4 + self.levels)[-4:]):
+                x = right + 12 + i*5
+                amplitude = (2, 5, 4, 2)[i] + round(6 * (level / 100) ** .5)
+                canvas.create_line(x, y-amplitude, x, y+amplitude, width=2, capstyle='round',
+                                   fill='white', tags=('voice', 'wave'))
+
     def render(self):
         canvas, skin = self.canvas, self.skin
-        width = MINI[0] if self.compact else getattr(self, 'max_width', WIDTH)
-        accent = ORANGE if self.stopping else MINT if self.ready else MUTED
-        if self.listening:
-            accent = RED
-        detail = '\n' in self.status or self.body_font.measure(self.status) > min(128, width-497)
-        shown = 'Listening' if self.listening else 'Working' if self.busy else 'Ready'
-        state = self.status if not detail else shown
-        if self.compact:
-            state = 'Stopping' if self.stopping else shown if self.busy else 'Ghost'
-        # A single text measurement path handles mixed scripts, line breaks and display scaling.
-        def measure(text, face, wrap):
-            obj = canvas.create_text(0, 0, text=text, width=wrap, font=face)
-            _, y, _, end = canvas.bbox(obj)
-            canvas.delete(obj)
-            return end-y
-
         extra = 0
+        detail = self.status not in ('', 'Ready', 'Working…') and not self.listening
+        quiet = self.ready and not (self.busy or self.editing or self.entry.get() or detail)
+        self.pill = not (self.compact or self.menu_open or self.info_open) and (quiet or self.listening)
+        width = MINI[0] if self.compact else PILL[0] if self.pill else getattr(self, 'max_width', WIDTH)
         if not self.compact:
-            if self.info_open:
-                extra = measure(self.consent, self.caption_font, width-150) + 14
-            elif detail:
-                extra = measure(self.status, self.body_font, width-54) + 10
-        height = MINI[1] if self.compact else HEIGHT + extra
-        key = (width, height, self.compact, self.busy, self.listening, extra)
+            if self.menu_open:
+                extra = 86
+            elif self.info_open or detail:
+                face = self.caption_font if self.info_open else self.body_font
+                wrap = width - (128 if self.info_open else 78)
+                content = self.consent if self.info_open else self.status
+                obj = canvas.create_text(0, 0, text=content, width=wrap, font=face)
+                _, y, _, end = canvas.bbox(obj)
+                canvas.delete(obj)
+                extra = end-y+27
+        height = MINI[1] if self.compact else PILL[1] if self.pill else HEIGHT + extra
+        key = width, height, self.top, self.compact, self.busy, self.listening, self.menu_open, self.info_open
         if self._layout != key:
             self._layout = key
             self._size = (width, height)
             canvas.configure(width=width, height=height)
-            self.back = skin.plate(width, height)
+            self.back = (skin.part(0, 342 + self.listening*44, *PILL) if self.pill else
+                         skin.plate(width, height))
             canvas.delete('plate')
             canvas.create_image(0, 0, anchor='nw', image=self.back, tags='plate')
             canvas.tag_lower('plate')
             for button in self.controls_list:
                 button.place_forget()
-            if self.compact:
+            if self.pill:
+                self.entry.place_forget()
+                action = self.stop_btn if self.listening else self.voice_btn
+                action.configure(image=skin.part(300, 342 + self.listening*44, 34, 34))
+                action.place(x=254, y=5, width=34, height=34)
+            elif self.compact:
                 self.entry.place_forget()
                 action = self.mini_stop if self.busy else self.expand
                 action.place(x=130, y=10, width=32, height=32)
             else:
-                self.expand.place_forget()
-                self.shield.place(x=width-344, y=12, width=32, height=32)
-                self.normal.place(x=width-303, y=15, width=66, height=26)
-                self.quick.place(x=width-234, y=15, width=66, height=26)
-                for i, button in enumerate((self.read_aloud, self.dock, self.shrink, self.dismiss)):
-                    button.place(x=width-155+i*36, y=12, width=32, height=32)
+                self.voice_btn.configure(image=skin.icon('mic'))
+                self.stop_btn.configure(image=skin.circle(3,'stop'))
+                # Keep the composer fixed when the top-docked bar opens downwards.
+                row = 0 if self.top else extra
+                body = HEIGHT if self.top else 0
+                if self.menu_open:
+                    self.normal.place(x=22, y=body+40, width=66, height=26)
+                    self.quick.place(x=91, y=body+40, width=66, height=26)
+                    for i,button in enumerate((self.read_aloud,self.shield,self.dock,self.shrink,self.dismiss)):
+                        button.place(x=width-235+i*43, y=body+37, width=32, height=32)
+                elif detail and not self.info_open and not self.busy:
+                    self.clear_reply.place(x=width-52, y=body+7, width=32, height=32)
+                self.more.place(x=width-138, y=row+17, width=32, height=32)
                 if self.busy:
-                    self.stop_btn.place(x=width-88, y=64+extra, width=64, height=36)
+                    self.stop_btn.place(x=width-54, y=row+12, width=42, height=42)
+                    if not self.listening:
+                        self.run_btn.place(x=width-100, y=row+12, width=42, height=42)
                 else:
-                    self.voice_btn.place(x=width-140, y=66+extra, width=32, height=32)
-                if not self.listening:
-                    self.run_btn.place(x=width-(170 if self.busy else 98), y=64+extra, width=74, height=36)
-                self.entry.place(x=34, y=68+extra, height=28, width=width-(218 if self.busy else 189))
+                    self.voice_btn.place(x=width-98, y=row+17, width=32, height=32)
+                    self.run_btn.place(x=width-54, y=row+12, width=42, height=42)
+                if self.listening:
+                    self.entry.place_forget()
+                else:
+                    self.entry.place(x=65, y=row+18, height=30, width=width-212)
 
         canvas.delete('info')
-        def text(x, y, content, face, fill=INK, anchor='w', wrap=0, tags='info'):
-            canvas.create_text(x, y, text=content, anchor=anchor, width=wrap, font=face, fill=fill, tags=tags)
+        self.draw_voice()
+        def text(x,y,content,face,fill=INK,anchor='w',wrap=0,tags='info'):
+            canvas.create_text(x,y,text=content,anchor=anchor,width=wrap,font=face,fill=fill,tags=tags)
 
-        def dot(x, y, tags='info'):
-            canvas.create_oval(x-4, y-4, x+4, y+4, outline='', fill=accent, tags=tags)
-
-        canvas.create_image(29 if self.compact else 33, 26 if self.compact else 28,
+        if self.pill:
+            if not self.listening:
+                text(18, 22, 'Control computer', self.voice_font, 'white')
+            return
+        row = 0 if self.top or self.compact else extra
+        body = HEIGHT if self.top else 0
+        canvas.create_image(29 if self.compact else 34, 26 if self.compact else row+33,
                             image=skin.part(180, HEIGHT, 44, 44), tags='info')
         if self.compact:
-            text(54, 25, state, (BOLD, -14 if self.busy else -16), accent if self.busy else INK)
-            if not self.busy:
-                dot(113, 26)
+            state = 'Listening' if self.listening else 'Working' if self.busy else 'Ghost'
+            if self.stopping:
+                state = 'Stopping'
+            text(53,25,state,(BOLD,-14 if self.busy else -16),MINT if self.busy else INK)
             return
-
-        canvas.delete('hint')
-        heading = ('info', 'heading')
-        text(60, 27, 'Ghost', (BOLD, -18), tags=heading)
-        self.shield.configure(image=skin.icon('shield', self.info_open))
-        if 148 + self.caption_font.measure(state) * 1.15 < width-344:
-            dot(126, 28, heading)
-            text(138, 28, state, (FONT, -13), self.status_color if self.busy else MUTED, tags=heading)
-        if width >= 620 and self.caption_font.measure(state) < 88:
-            canvas.create_image(width-376, 28, image=skin.icon('grip'), tags='info')
-        if self.info_open:
-            text(27, 54, self.consent, self.caption_font, MUTED, 'nw', width-150)
-            text(width-26, 54, self.shortcut, (BOLD, -12), MINT, 'ne')
+        self.more.configure(image=skin.icon('more', self.menu_open or self.info_open))
+        if extra:
+            line = HEIGHT if self.top else extra
+            canvas.create_line(24,line,width-24,line,fill='#505964',tags='info')
+        if self.menu_open:
+            text(26,23+body,'Ghost',(BOLD,-14),tags=('info','menu-title'))
+            text(width-28,23+body,self.shortcut,self.caption_font,MUTED,'e')
+        elif self.info_open:
+            text(24,13+body,self.consent,self.caption_font,MUTED,'nw',width-128)
+            text(width-24,13+body,self.shortcut,(BOLD,-12),MINT,'ne')
         elif detail:
-            text(27, 54, self.status, self.body_font, self.status_color, 'nw', width-54)
+            text(24,13+body,self.status,self.body_font,self.status_color,'nw',width-78)

@@ -12,7 +12,7 @@ import tkinter as tk
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nexus_ghost_surface import Surface, WIDTH, BG, INK, MINT, ORANGE
+from nexus_ghost_surface import Surface, WIDTH, BG, INK, MINT, ORANGE, KEY_COLOR
 from nexus_ghost_glass import Glass
 
 
@@ -102,6 +102,8 @@ class Windows:
         win.geometry(f'{width}x{height}+{x}+{y}')
         win.update_idletasks()
         hwnd = w.HWND(self.u.GetAncestor(w.HWND(win.winfo_id()), 2))
+        if not marker:
+            self.glass.apply(hwnd.value, x, y, width, height, 33)
         if win.state() == 'withdrawn':
             style = self.u.GetWindowLongW(hwnd, -20)
             # WS_EX_NOACTIVATE during mapping, permanently click-through for the ring.
@@ -110,9 +112,6 @@ class Windows:
             win.update_idletasks()
             if not marker:
                 self.u.SetWindowLongW(hwnd, -20, style)
-
-        if not marker:
-            self.glass.apply(hwnd.value, x, y, width, height, 26)
 
     def shortcuts(self, visible, closed, events):
         # Use a separate thread queue because Tk consumes thread messages in its event loop.
@@ -161,18 +160,21 @@ class Bar(Surface):
     def __init__(self, root, windows, send):
         self.root, self.windows, self.send = root, windows, send
         self.events, self.visible, self.closed = Queue(), Event(), Event()
-        self.ready = self.busy = self.stopping = self.listening = self.top = False
+        self.ready = self.busy = self.stopping = self.listening = False
+        self.top = True
         self.motion = Takeover()
         self.point = self.bounds = None
         root.withdraw()
         root.title('Nexus Ghost')
         root.overrideredirect(True)
         root.attributes('-topmost', True)
-        root.configure(bg=BG, highlightthickness=0)
+        root.configure(bg=KEY_COLOR, highlightthickness=0)
+        if sys.platform == 'win32':
+            root.attributes('-transparentcolor', KEY_COLOR)
         root.protocol('WM_DELETE_WINDOW', self.close)
-        root.bind('<Escape>', lambda _: self.stop())
+        root.bind('<Escape>', lambda _: self.escape())
         if not windows.glass.opaque:
-            root.attributes('-alpha', .82)
+            root.attributes('-alpha', .88)
         self.mount()
 
         self.ring = tk.Toplevel(root)
@@ -205,7 +207,7 @@ class Bar(Surface):
         if not prompt or len(prompt) > 320 or not prompt.isprintable():
             self.message('Use 1 to 320 printable characters.', ORANGE)
             return
-        self.info_open = False
+        self.editing = self.menu_open = self.info_open = False
         self.entry.delete(0, 'end')
         self.clear_mark()
         self.busy = True
@@ -219,11 +221,24 @@ class Bar(Surface):
     def voice(self):
         if self.ready and not self.busy and not self.compact:
             self.clear_mark()
-            self.info_open = False
+            self.editing = self.menu_open = self.info_open = False
             self.busy = self.listening = True
-            self.message('Listening once… Stop to cancel.', MINT)
+            self.levels, self.partial = [], ''
+            self.message('Ready')
             self.controls()
-            self.output(dict(type='voice'))
+            request = dict(type='voice')
+            if not self.fast.get():
+                request['fast'] = False
+            self.output(request)
+
+    def escape(self):
+        if self.busy:
+            self.stop()
+        elif self.info_open or self.menu_open:
+            self.dismiss_panels()
+        elif self.ready:
+            self.editing = False
+            self.clear_answer()
 
     def stop(self):
         self.clear_mark()
@@ -267,23 +282,43 @@ class Bar(Surface):
             self.consent = (f'Run may send your request and up to 5 guest frames to {model}. '
                             '\n30s per task. API charges may apply.' if cloud else
                             'Local only. Up to 5 guest frames per task, 30s limit. '
-                            '\nDictate records once. Review before Run.')
+                            '\nMic listens once. Clear app requests can open apps directly.')
             self.ready = True
             self.message('Ready')
             self.controls()
+        elif kind == 'mic' and self.listening and not self.stopping:
+            level, words = event.get('level'), event.get('words')
+            if type(level) is int and 0 <= level <= 100:
+                self.levels = (self.levels + [level])[-4:]
+            if isinstance(words, str) and words.isprintable():
+                self.partial = words[:320]
+            self.draw_voice()
         elif kind == 'status':
             self.busy = event.get('busy') is True
             if not self.busy:
+                was_listening = self.listening
                 self.stopping = self.listening = False
             if not self.stopping:
-                self.message(event.get('text', ''), MINT if self.busy else INK)
+                text = event.get('text', '')
+                self.message(text, MINT if self.busy else INK)
+                if not self.busy and text.startswith(('Opening ', 'Sent locally   ')):
+                    self.root.after(1800, self.clear_feedback, text)
             self.controls()
+            if not self.busy and was_listening and self.editing and not self.compact:
+                self.entry.focus_set()
         elif kind == 'draft' and not self.stopping:
             self.entry.delete(0, 'end')
             self.entry.insert(0, event['text'])
+            self.editing = True
             self.placeholder()
+            if self.visible.is_set() and not self.compact and self.windows.frame():
+                self.entry.focus_set()
         elif kind == 'point' and self.busy and not self.stopping:
             self.point, self.expires = event, monotonic() + 1.3
+
+    def clear_feedback(self, text):
+        if self.status == text and not self.busy:
+            self.message('Ready')
 
     def follow(self):
         frame = self.windows.frame()

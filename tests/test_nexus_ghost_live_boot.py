@@ -146,7 +146,8 @@ def exercise(qmp, proc, log, bridge, answer):
 
             launch('calculator kholo', 'calculator')
             launch('notes kholo', 'notes')
-            for app in ('files', 'calendar', 'paint', 'settings', 'help', 'monitor', 'about', 'photos', 'terminal'):
+            launch('open task manager', 'monitor')
+            for app in ('files', 'calendar', 'paint', 'settings', 'help', 'about', 'photos', 'terminal'):
                 launch('open ' + app, app)
         finally:
             session.close()

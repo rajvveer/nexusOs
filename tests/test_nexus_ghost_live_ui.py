@@ -85,6 +85,146 @@ class BarTest(unittest.TestCase):
         self.bar.receive(dict(type='ready', model='Groq / test' if cloud else 'Local only', cloud=cloud))
         self.root.update_idletasks()
 
+    def choose(self, button):
+        if self.bar.info_open:
+            self.bar.more.invoke()
+        if not self.bar.menu_open:
+            self.bar.more.invoke()
+        self.assertTrue(button.place_info(), button['text'])
+        button.invoke()
+
+    def assert_idle(self):
+        b = self.bar
+        self.assertEqual(b._size, (294, 44))
+        self.assertEqual(self.labels(), ['Control computer'])
+        self.assertTrue(b.voice_btn.place_info())
+        for control in (b.entry, b.more, b.run_btn, b.stop_btn):
+            self.assertFalse(control.place_info())
+        images = [i for i in b.canvas.find_all() if b.canvas.type(i) == 'image']
+        self.assertEqual(len(images), 1)  # Only the background, no orb.
+
+    def assert_editor(self):
+        b = self.bar
+        self.root.update_idletasks()
+        self.assertEqual((self.root.winfo_reqwidth(), self.root.winfo_reqheight()), (500, 66))
+        self.assertEqual(self.labels(), [])
+        for control in (b.entry, b.run_btn, b.voice_btn, b.more):
+            self.assertTrue(control.place_info())
+        self.assertFalse(b.stop_btn.place_info())
+
+    def test_idle_click_opens_editor_and_escape_returns_to_idle(self):
+        self.ready()
+        b = self.bar
+        b.follow()
+        self.assert_idle()
+        self.assertEqual(b.bounds, (493, 44, 787, 88))
+        self.drag(1, 2)
+        self.assert_editor()
+        self.assertEqual(b.bounds, (390, 44, 890, 110))
+        b.escape()
+        b.follow()
+        self.assert_idle()
+        with patch.object(b.entry, 'focus_force') as focus:
+            b.receive(('press', True))
+            self.assert_editor()
+            focus.assert_called_once()
+        self.assertEqual(self.messages, [])
+
+    def test_microphone_and_partial_words_stay_in_one_row_until_draft(self):
+        self.ready(cloud=False)
+        b = self.bar
+        self.assert_idle()
+        idle_blue = b.back.get(147, 22)[2]
+        b.voice_btn.invoke()
+        self.assertEqual(b._size, (294, 44))
+        self.assertEqual(self.labels(), ['Starting mic\u2026'])
+        self.assertTrue(b.stop_btn.place_info())
+        self.assertFalse(b.voice_btn.place_info())
+        self.assertFalse(b.entry.place_info())
+        red, green, blue = b.back.get(147, 22)
+        self.assertGreater(blue, max(red, green, idle_blue))
+        b.receive(dict(type='mic', level=0))
+        self.assertEqual(self.labels(), ['Talk or type'])
+        strokes = b.canvas.find_withtag('wave')
+        self.assertEqual(len(strokes), 4)
+        self.assertTrue(all(b.canvas.type(i) == 'line' for i in strokes))
+        words = 'open task manager'
+        b.receive(dict(type='mic', words=words))
+        self.assertEqual(self.labels(), [words])
+        self.assertEqual(b._size, (294, 44))
+        self.assertTrue(b.stop_btn.place_info())
+        self.assertEqual(b.entry.get(), '')
+        b.receive(dict(type='draft', text=words))
+        b.receive(dict(type='status', text='Ready', busy=False))
+        self.assertEqual(b.entry.get(), words)
+        self.assert_editor()
+        self.assertFalse(b.canvas.find_withtag('wave'))
+        self.assertEqual(self.messages, [dict(type='voice')])
+
+    def test_normal_speed_voice_and_stop(self):
+        self.ready()
+        b = self.bar
+        self.choose(b.normal)
+        if b.menu_open:
+            b.more.invoke()
+        b.voice_btn.invoke()
+        self.assertEqual(self.messages, [dict(type='voice', fast=False)])
+        b.stop_btn.invoke()
+        b.receive(dict(type='mic', words='late preview'))
+        self.assertNotIn('late preview', self.labels())
+        self.assertEqual(self.messages[1:], [dict(type='stop')])
+
+    def test_menu_toggles_settings_and_opens_disclosure(self):
+        self.ready()
+        b = self.bar
+        options = (b.normal, b.quick, b.shield, b.read_aloud, b.dock, b.shrink, b.dismiss)
+        self.assertTrue(self.root.bind('<Button-3>'))
+        self.assertFalse(b.menu_open)
+        self.assertFalse(any(option.place_info() for option in options))
+        for opened in (True, False):
+            b.more.invoke()
+            self.assertEqual(b.menu_open, opened)
+            self.assertFalse(b.info_open)
+            for option in options:
+                self.assertEqual(bool(option.place_info()), opened, option['text'])
+            self.assertNotIn(b.consent, self.labels())
+            self.assertEqual(b.shortcut in self.labels(), opened)
+        self.choose(b.shield)
+        self.assertTrue(b.info_open)
+        self.assertFalse(b.menu_open)
+        self.assertFalse(any(option.place_info() for option in options))
+        self.assertIn(b.consent, self.labels())
+        self.assertIn(b.shortcut, self.labels())
+        self.assertGreater(b._size[1], 66)
+        b.more.invoke()
+        self.assertFalse(b.info_open)
+        self.assertFalse(b.menu_open)
+        self.assert_idle()
+        self.assertNotIn(b.consent, self.labels())
+        self.assertEqual(self.messages, [])
+
+    def test_corner_pixels_match_transparency_key(self):
+        self.ready()
+        b = self.bar
+        if sys.platform == 'win32':
+            self.assertEqual(str(self.root.attributes('-transparentcolor')), '#010203')
+        for state in ('idle', 'editor', 'menu', 'privacy', 'compact'):
+            if state == 'editor':
+                b.restore()
+            elif state == 'menu':
+                b.more.invoke()
+            elif state == 'privacy':
+                self.choose(b.shield)
+            elif state == 'compact':
+                self.choose(b.shrink)
+            with self.subTest(state=state):
+                width, height = b._size
+                self.assertEqual((b.back.width(), b.back.height()), (width, height))
+                for x in (0, width - 1):
+                    for y in (0, height - 1):
+                        self.assertEqual(b.back.get(x, y), (1, 2, 3))
+                self.assertNotEqual(b.back.get(width // 2, height // 2), (1, 2, 3))
+
     def test_disclosure_run_and_steer(self):
         b = self.bar
         self.assertIn(b.status, self.labels())
@@ -95,16 +235,11 @@ class BarTest(unittest.TestCase):
         b.voice_btn.invoke()
         self.assertEqual(self.messages, [])
         self.ready()
-        self.assertIn('Ready', self.labels())
+        self.assertNotIn('Ready', self.labels())
         self.assertNotIn(b.consent, self.labels())
         self.assertNotIn(b.shortcut, self.labels())
-        self.assertEqual(b._size, (ui.WIDTH, 122))
-        b.shield.invoke()
+        self.choose(b.shield)
         self.assertIn(b.consent, self.labels())
-        self.assertGreater(b._size[1], 122)
-        b.shield.invoke()
-        self.assertEqual(b._size[1], 122)
-        self.assertNotIn(b.consent, self.labels())
         self.assertEqual(b.run_btn['state'], 'normal')
         self.assertEqual(b.voice_btn['state'], 'normal')
         self.assertTrue(b.voice_btn.place_info())
@@ -116,19 +251,22 @@ class BarTest(unittest.TestCase):
         b.run_btn.invoke()
         self.assertEqual(self.messages, [dict(type='run', prompt='Café', fast=True)])
         self.assertEqual(b.entry.get(), '')
+        self.assertFalse(b.info_open)
+        self.assertNotIn(b.consent, self.labels())
         self.assertEqual(b.run_btn['text'], 'Steer')
         self.assertIn('new instruction', b.hint['text'])
         self.assertTrue(b.stop_btn.place_info())
         self.assertFalse(b.voice_btn.place_info())
         b.receive(dict(type='status', text='Opening Files', busy=True))
         self.assertEqual(b.status, 'Opening Files')
+        self.assertIn(b.status, self.labels())
         b.voice_btn.invoke()
         self.assertEqual((b.normal['text'], b.quick['text']), ('Normal', 'Fast'))
-        b.normal.invoke()
+        self.choose(b.normal)
         b.entry.insert(0, 'Try Notes')
         b.run_btn.invoke()
         self.assertEqual(self.messages[1:], [dict(type='run', prompt='Try Notes', fast=False)])
-        b.quick.invoke()
+        self.choose(b.quick)
         self.assertTrue(b.fast.get())
         b.stop_btn.invoke()
         b.stop()
@@ -147,7 +285,8 @@ class BarTest(unittest.TestCase):
         self.assertIn('Local only', b.consent)
         self.assertNotIn('API charges', b.consent)
         self.assertEqual(b.voice_btn['text'], 'Dictate')
-        self.assertIn('Dictate records once', b.consent)
+        self.assertIn('Mic listens once', b.consent)
+        self.assertIn('open apps directly', b.consent)
         b.voice_btn.invoke()
         b.voice_btn.invoke()
         self.assertEqual(b.run_btn['state'], 'disabled')
@@ -167,14 +306,14 @@ class BarTest(unittest.TestCase):
         b = self.bar
         self.assertFalse(b.speak.get())
         self.assertEqual(b.read_aloud['text'], 'Read aloud')
-        b.read_aloud.invoke()
+        self.choose(b.read_aloud)
         b.voice_btn.invoke()
         b.receive(dict(type='draft', text='Ask what is open'))
         b.receive(dict(type='status', text='Review before running', busy=False))
         self.assertEqual(self.messages, [dict(type='voice')])
         b.run_btn.invoke()
         self.assertEqual(self.messages[-1], dict(type='run', prompt='Ask what is open', fast=True, speak=True))
-        b.read_aloud.invoke()
+        self.choose(b.read_aloud)
         b.entry.insert(0, 'Ask about Notes')
         b.run_btn.invoke()
         self.assertEqual(self.messages[-1], dict(type='run', prompt='Ask about Notes', fast=True))
@@ -183,7 +322,8 @@ class BarTest(unittest.TestCase):
         b = self.bar
         b.receive(dict(type='ready', model='Groq / qwen/qwen3.8-27b', cloud=True))
         b.receive(('shortcut', True))
-        b.move()
+        b.restore()
+        self.choose(b.dock)
         self.root.update_idletasks()
         self.assertIn('Ask', b.hint['text'])
         # Tk leaves withdrawn widgets at 1x1, but the placement still has its real width.
@@ -200,6 +340,14 @@ class BarTest(unittest.TestCase):
         b.receive(dict(type='status', text='A\n' * 310, busy=False))
         self.root.update_idletasks()
         self.assertLess(self.root.winfo_reqheight(), 480)
+        b.receive(dict(type='status', text='Files is open.', busy=False))
+        self.assertIn('Files is open.', self.labels())
+        self.assertTrue(b.clear_reply.place_info())
+        b.entry.insert(0, 'Try Notes')
+        b.clear_reply.invoke()
+        self.assertEqual(b.entry.get(), 'Try Notes')
+        self.assertEqual(self.labels(), [])
+        self.assertFalse(b.clear_reply.place_info())
         b.receive(dict(type='status', text='Ready', busy=False))
         self.root.update_idletasks()
         self.assertEqual(self.root.winfo_reqheight(), height)
@@ -207,12 +355,13 @@ class BarTest(unittest.TestCase):
     def test_collapse_and_expand_preserve_draft_and_options(self):
         self.ready()
         b = self.bar
+        b.restore()
         b.follow()
         full = b.bounds
         b.entry.insert(0, 'A draft for later')
-        b.read_aloud.invoke()
-        b.normal.invoke()
-        b.shrink.invoke()
+        self.choose(b.read_aloud)
+        self.choose(b.normal)
+        self.choose(b.shrink)
         b.follow()
         self.assertTrue(b.compact)
         self.assertLess(b.bounds[2] - b.bounds[0], full[2] - full[0])
@@ -237,7 +386,7 @@ class BarTest(unittest.TestCase):
         self.ready()
         b = self.bar
         b.receive(dict(type='status', text='Opening Files', busy=True))
-        b.shrink.invoke()
+        self.choose(b.shrink)
         self.assertIn('Working', self.labels())
         self.assertTrue(b.mini_stop.place_info())
         self.assertFalse(b.expand.place_info())
@@ -258,20 +407,21 @@ class BarTest(unittest.TestCase):
         b = self.bar
         b.follow()
         b.receive(('shortcut', True))
-        b.shield.invoke()
+        self.choose(b.shield)
         self.assertIn('Ctrl+Shift+J', self.labels())
-        b.shrink.invoke()
+        self.choose(b.shrink)
         with patch.object(b.entry, 'focus_force') as focus:
             b.receive(('press', True))
             self.assertFalse(b.compact)
+            self.assert_editor()
             focus.assert_called_once()
             self.assertFalse(self.messages)
             b.receive(('shortcut', False))
-            b.shield.invoke()
+            self.choose(b.shield)
             self.assertIn('Esc to stop', self.labels())
             b.receive(('shortcut', True))
             b.voice_btn.invoke()
-            b.shrink.invoke()
+            self.choose(b.shrink)
             self.assertIn('Listening', self.labels())
             b.receive(('press', True))
             self.assertTrue(b.compact)
@@ -281,8 +431,8 @@ class BarTest(unittest.TestCase):
     def drag(self, dx, dy):
         b = self.bar
         x, y = b.bounds[:2]
-        start = SimpleNamespace(y=24, x_root=x+25, y_root=y+24)
-        end = SimpleNamespace(y=24, x_root=start.x_root+dx, y_root=start.y_root+dy)
+        start = SimpleNamespace(x=25, y=24, x_root=x+25, y_root=y+24)
+        end = SimpleNamespace(x=25+dx, y=24+dy, x_root=start.x_root+dx, y_root=start.y_root+dy)
         b.begin_drag(start)
         b.drag(end)
         b.end_drag(end)
@@ -291,40 +441,65 @@ class BarTest(unittest.TestCase):
     def test_drag_and_reset_dock(self):
         self.ready()
         b = self.bar
+        b.restore()
         b.follow()
-        bottom = b.bounds
-        self.drag(1, 2)
-        self.assertEqual(b.bounds, bottom)
-        self.drag(-40, -80)
-        self.assertEqual(b.bounds[:2], (bottom[0]-40, bottom[1]-80))
-        b.dock.invoke()
-        b.follow()
-        self.assertEqual(b.bounds[0], bottom[0])
-        self.assertLess(b.bounds[1], bottom[1]-80)
+        top = b.bounds
+        self.assertTrue(b.top)
         self.assertEqual(b.dock['text'], 'Move down')
-        self.drag(40, 50)
-        b.double(SimpleNamespace(y=24))
+        self.assertEqual(top, (390, 44, 890, 110))
+        self.drag(1, 2)
+        self.assertTrue(b.compact)
+        b.expand.invoke()
         b.follow()
-        self.assertEqual(b.bounds, bottom)
+        self.assertEqual(b.bounds, top)
+        self.drag(-40, 80)
+        self.assertEqual(b.bounds[:2], (top[0]-40, top[1]+80))
+        self.choose(b.dock)
+        b.follow()
+        self.assertFalse(b.top)
+        self.assertEqual(b.bounds[0], top[0])
+        self.assertGreater(b.bounds[1], top[1]+80)
         self.assertEqual(b.dock['text'], 'Move up')
+        self.drag(40, -50)
+        b.double(SimpleNamespace(x=25, y=24))
+        b.follow()
+        self.assertEqual(b.bounds, top)
+        self.assertEqual(b.dock['text'], 'Move down')
+
+    def test_reply_opens_away_from_docked_input(self):
+        self.ready()
+        b = self.bar
+        b.restore()
+        idle_y = int(b.entry.place_info()['y'])
+        b.receive(dict(type='status', text='Files is open.', busy=False))
+        self.assertEqual(int(b.entry.place_info()['y']), idle_y)
+        self.choose(b.dock)
+        self.assertGreater(int(b.entry.place_info()['y']), idle_y)
+        b.double(SimpleNamespace(x=25, y=24))
+        self.assertEqual(int(b.entry.place_info()['y']), idle_y)
+        self.assertIn('Files is open.', self.labels())
 
     def test_compact_drag_moves_bar_without_expanding_it(self):
         self.ready()
         b = self.bar
+        b.restore()
         b.follow()
-        x, y = b.bounds[:2]
-        b.shrink.invoke()
+        self.choose(b.shrink)
         b.follow()
-        self.drag(50, -60)
+        left, _, right, bottom = b.bounds
+        self.drag(50, 60)
         self.assertTrue(b.compact)
         self.drag(0, 0)
         self.assertFalse(b.compact)
-        self.assertEqual(b.bounds[:2], (x+50, y-60))
+        # A manually dragged bar retains its bottom center across size changes.
+        self.assertEqual((b.bounds[0] + b.bounds[2]) // 2, (left + right) // 2 + 50)
+        self.assertEqual(b.bounds[3], bottom + 60)
         self.assertFalse(self.messages)
 
     def test_input_validation_and_pipe_failure(self):
         self.ready()
         b = self.bar
+        b.restore()
         for invalid in ('', '  ', 'bad\nrequest', 'a' * 321):
             b.entry.delete(0, 'end')
             b.entry.insert(0, invalid)
@@ -370,19 +545,20 @@ class BarTest(unittest.TestCase):
         self.ready()
         b = self.bar
         self.windows.frame.return_value = (0, 0, 1280, 800), (0, 0, 1280, 800), False
+        b.receive(dict(type='status', text='Found', busy=False))
         self.root.update_idletasks()
         b.follow()
-        bottom = b.bounds
+        top = b.bounds
         b.receive(dict(type='status', text='Finding', busy=True))
-        y = (bottom[1] + bottom[3]) // 2
+        y = (top[1] + top[3]) // 2
         b.receive(dict(type='point', x=640, y=y, width=1280, height=800))
         b.receive(dict(type='status', text='Found', busy=False))
         b.follow()
-        self.assertLess(b.bounds[1], bottom[1])
+        self.assertGreater(b.bounds[1], top[1])
         self.windows.show.assert_called_with(b.ring, 620, y - 20, 40, 40, marker=True)
         b.clear_mark()
         b.follow()
-        self.assertEqual(b.bounds, bottom)
+        self.assertEqual(b.bounds, top)
 
     def test_final_point_outlasts_status_but_never_next_command(self):
         self.ready()
