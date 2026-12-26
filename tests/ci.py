@@ -19,7 +19,6 @@ HOST = {   # name: (seconds allowed, command)
     'ahci': (300, ['test_ahci_sim.py']), 'nvme': (300, ['test_nvme_sim.py']), 'ethernet': (300, ['test_nic_sim.py']),
     'sound': (300, ['test_hda_codec.py']), 'ide-fat': (300, ['test_ata_wait.py']), 'cache': (300, ['test_cache_writeback.py']),
     'cpufreq': (300, ['test_cpufreq_host.py']), 'acpi-ec': (300, ['test_acpi_ec_host.py']), 'wifi-firmware': (300, ['test_mt7922fw.py']),
-    'downloads': (300, ['test_downloads_host.py']),
     'update-slots': (300, ['test_uefi_abslot.py']),
     # more of the kernel and of what starts it
     'usb-classes': (300, ['test_usbclass_sim.py']), 'input': (300, ['test_input.py']), 'network': (300, ['test_native_network.py']),
@@ -31,7 +30,7 @@ HOST = {   # name: (seconds allowed, command)
     'terminal-monitor': (300, ['test_aurora_models.py']), 'local-files': (300, ['test_local_file.py']), 'devtools-json': (300, ['test_inspect_json.py']),
     # the tools that make disks
     'rootfs-import': (300, ['test_nexus_rootfs.py']), 'disk-overlay': (300, ['test_overlay_base.py']),
-    'downloads': (300, ['test_downloads_host.py']), 'bluetooth': (300, ['test_bt_host.py']),
+    'downloads': (300, ['test_downloads_host.py']), 'bluetooth': (300, ['test_bt_host.py']), 'wifi': (300, ['test_wifi_host.py']),
 }
 BOOT = {
     'kernel': (900, ['test_x64.py', '{work}']),
