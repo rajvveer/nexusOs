@@ -446,11 +446,27 @@ def chrome_boot(index, server):
         if options.chrome_only_start:
             if options.audio: tone_phase(server, r)
             r['chrome_closed'] = close_focused(vm); vm.close(); audio_capture_check(vm, r); return r
-        # the page's white area right of the 960 px video stage: probes there
-        box = page_box(image)
+        # Keep the original launch geometry and startup timings. Only the subsequent page probes need a wide window.
+        r['initial_page_box'] = page_box(image)
+        area = page_probe_area(r['initial_page_box'])
+        if area is None:
+            vm.tap('esc'); time.sleep(.3)   # dismiss Chrome's update bubble if it covers the banner
+            vm.tap('meta_l', 'up')          # Aurora: maximize the focused window
+            deadline = time.perf_counter() + 15
+            previous = None
+            while True:
+                vm.check(); time.sleep(.3); vm.screendump(); image = vm.image()
+                box = page_box(image); area = page_probe_area(box)
+                if area and box == previous: break   # wait for Chrome to repaint after the configure
+                if time.perf_counter() >= deadline:
+                    image.save(vm.work / 'chrome-probes.png')
+                    raise AssertionError(f'no stable Chrome page margin after maximize: banner box {box}')
+                previous = box
+            image.save(vm.work / 'chrome-probes.png')
+        else:
+            box = r['initial_page_box']
         r['page_box'] = box
-        # the page's right margin (main is at most 1500 px wide from x=48): plain white, beside the 960x540 video stage
-        area = (max(box[0] + 1600, box[2] - 280), box[1] + 220, box[2] - 40, box[3] - 80)
+        r['page_probe_area'] = area
         # over the page the cursor is Chrome's (wl_pointer.set_cursor): calibrate its opaque pixels there
         cursor = Cursor(vm); cursor.capture_ms = []
         cx, cy = (area[0] + area[2]) // 2, (area[1] + area[3]) // 2
@@ -493,8 +509,18 @@ def page_box(image):
     for y in range(0, h, 4):
         for x in range(0, w, 8):
             if px[x, y] == (0x12, 0xA4, 0xB7): xs.append(x); ys.append(y)
-    if not xs: return (0, 0, w, h)
+    if not xs: return None
     return (min(xs), min(ys), max(xs), min(h - 80, max(ys) + 800))
+
+
+def page_probe_area(box):
+    # Keep the probe on the page's plain right margin beyond main (x=48, max-width=1500) and the 960x540 video.
+    if not box: return None
+    left, top, right, bottom = box
+    x0, y0, x1, y1 = max(left + 1600, right - 280), top + 220, right - 40, bottom - 80
+    # Room for all three calibration points and a move >60 px horizontally and >40 vertically even from the middle.
+    if x1 - x0 < 160 or y1 - y0 < 200: return None
+    return x0, y0, x1, y1
 
 
 def firefox_boot(index):
