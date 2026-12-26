@@ -110,10 +110,15 @@ def assemble(folder, apt, desk):
         samples(dest / 'Lessons')
         launcher(dest, 'Start Nexus Fork.cmd', '')
         launcher(dest, 'Start Nexus Ghost.cmd', '')
+        launcher(dest, 'Start Ghost with Groq.cmd', ' --groq')
         launcher(dest, 'Try Cricket Lab.cmd', ' "Lessons\\Cricket-1240.nxfork"')
         (dest / 'START HERE.txt').write_text(
             'Nexus Ghost   /   NexusOS Windows preview\n\n'
-            'Extract this entire folder and open Start Nexus Ghost.cmd.\n'
+            'For Groq, extract the folder and open Start Ghost with Groq.cmd.\n'
+            'Keep the suggested GPT-OSS 120B model. Qwen 3.8 27B handles screens.\n'
+            'Enter your own key, choose Use API model, then Demo and Launch desktop.\n'
+            'Keys stay in memory for this launcher session. Do not put them in a chat.\n\n'
+            'For other options open Start Nexus Ghost.cmd.\n'
             'Choose Ghost settings > API key. Choose your provider and model, paste your key\n'
             'and select Test connection, then Use API model. For offline chat choose Local.\n'
             'Open Demo > Launch desktop, then press Ctrl+Shift+Space.\n'

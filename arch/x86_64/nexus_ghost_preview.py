@@ -11,10 +11,12 @@ TIMEOUT = 55
 MAX_PACKET = 6 << 20
 MAX_REPLY = 1536  # 320 UTF-8 characters plus the JSON envelope fit in a Windows pipe.
 SHOW_ONLY = ('point', 'done')
-POSITIONS = ('point', 'click')
-LABELS = {'point': 'Look here', 'click': 'Click once', 'type': 'Type text',
+POSITIONS = ('point', 'click', 'double_click', 'right_click', 'drag')
+LABELS = {'point': 'Look here', 'click': 'Click once', 'double_click': 'Double-click',
+          'right_click': 'Right-click', 'drag': 'Drag with left button', 'type': 'Type text',
           'key': 'Press a key', 'scroll': 'Scroll', 'done': 'Review the result'}
 BG, PANEL, INK, MUTED, MINT = '#11161f', '#1c2533', '#f0f4fa', '#b7c7d9', '#6ae5cb'
+GOLD = '#ffc286'
 
 
 def _packet(image, step):
@@ -27,14 +29,19 @@ def _packet(image, step):
     if not isinstance(step, dict) or not isinstance(step.get('action'), str) or step['action'] not in LABELS:
         raise ValueError('Unknown action.')
     action, reason = step['action'], step.get('reason')
-    if not isinstance(reason, str) or len(reason.encode()) > 4096:
+    if not isinstance(reason, str) or not reason.strip() or not reason.isprintable() or len(reason) > 350:
         raise ValueError('Invalid reason.')
     fields = {'action', 'reason'}
     if action in POSITIONS:
-        fields.update(('x', 'y'))
-        for name, limit in [('x', width), ('y', height)]:
+        axes = [('x', width), ('y', height)]
+        if action == 'drag':
+            axes.extend([('end_x', width), ('end_y', height)])
+        for name, limit in axes:
+            fields.add(name)
             if type(step.get(name)) is not int or not 0 <= step[name] < limit:
                 raise ValueError('Target outside frame.')
+        if action == 'drag' and (step['x'], step['y']) == (step['end_x'], step['end_y']):
+            raise ValueError('Drag needs two distinct targets.')
     elif action != 'done':
         fields.add('value')
         value = step.get('value')
@@ -89,13 +96,13 @@ def review(image: bytes, step: dict, cancel) -> str | tuple[str, str]:
     return 'stop'
 
 
-def _mark(canvas, x, y):
+def _mark(canvas, x, y, accent=MINT):
     """Contrasting inner and outer strokes stay visible over light and dark apps."""
-    for color, width in [(BG, 6), (MINT, 3)]:
+    for color, width in [(BG, 6), (accent, 3)]:
         canvas.create_oval(x - 15, y - 15, x + 15, y + 15, outline=color, width=width)
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             canvas.create_line(x + dx * 7, y + dy * 7, x + dx * 22, y + dy * 22, fill=color, width=width)
-    canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=MINT, outline=BG, width=1)
+    canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=accent, outline=BG, width=1)
 
 
 def _scale(width, height, screen_w, screen_h):
@@ -103,6 +110,20 @@ def _scale(width, height, screen_w, screen_h):
     room_w = min(1280, max(240, screen_w - 392))
     room_h = min(800, max(180, screen_h - 222))
     return max(1, (width + room_w - 1) // room_w, (height + room_h - 1) // room_h)
+
+
+def _closeup(tk, parent, frame, x, y, width, accent):
+    """Show an exact 2x crop so nearby buttons can be distinguished at small sizes."""
+    w, h = min(width, frame.width()), min(54, frame.height())
+    left = min(max(0, x - w // 2), frame.width() - w)
+    top = min(max(0, y - h // 2), frame.height() - h)
+    crop = tk.PhotoImage(width=w * 2, height=h * 2)
+    frame.tk.call(str(crop), 'copy', str(frame), '-from', left, top, left + w, top + h, '-zoom', 2, 2)
+    detail = tk.Canvas(parent, bg=BG, highlightthickness=0, width=w * 2, height=h * 2)
+    detail.pack(pady=(0, 14))
+    detail.create_image(0, 0, anchor='nw', image=crop)
+    detail.image = crop
+    _mark(detail, (x - left) * 2 + 1, (y - top) * 2 + 1, accent=accent)
 
 
 def _show_frame(tk, main, card, frame, step, scale):
@@ -114,18 +135,25 @@ def _show_frame(tk, main, card, frame, step, scale):
     if step['action'] not in POSITIONS:
         return
     x, y = step['x'], step['y']
+    if step['action'] != 'drag':
+        _mark(view, x // scale, y // scale)
+        _closeup(tk, card, frame, x, y, 134, MINT)
+        return
+    ex, ey = step['end_x'], step['end_y']
+    for color, width in [(BG, 7), (GOLD, 3)]:
+        view.create_line(x // scale, y // scale, ex // scale, ey // scale,
+                         arrow='last', arrowshape=(24, 30, 10), fill=color, width=width)
     _mark(view, x // scale, y // scale)
-    # Also show an exact 2x crop so nearby buttons can be distinguished at small sizes.
-    w, h = min(134, frame.width()), min(54, frame.height())
-    left = min(max(0, x - w // 2), frame.width() - w)
-    top = min(max(0, y - h // 2), frame.height() - h)
-    crop = tk.PhotoImage(width=w * 2, height=h * 2)
-    frame.tk.call(str(crop), 'copy', str(frame), '-from', left, top, left + w, top + h, '-zoom', 2, 2)
-    detail = tk.Canvas(card, bg=BG, highlightthickness=0, width=w * 2, height=h * 2)
-    detail.pack(pady=(0, 14))
-    detail.create_image(0, 0, anchor='nw', image=crop)
-    detail.image = crop
-    _mark(detail, (x - left) * 2 + 1, (y - top) * 2 + 1)
+    _mark(view, ex // scale, ey // scale, accent=GOLD)
+    # Two 130 px crops and an 8 px gap fit in the same space as one regular close-up.
+    pair = tk.Frame(card, bg=PANEL)
+    pair.pack()
+    for name, px, py, color in [('From', x, y, MINT), ('To', ex, ey, GOLD)]:
+        column = tk.Frame(pair, bg=PANEL)
+        column.pack(side='left', padx=(0, 8) if name == 'From' else 0)
+        tk.Label(column, text=f'{name}  {px}, {py}', font=('Segoe UI', -13, 'bold'),
+                 bg=PANEL, fg=color).pack(pady=(0, 10))
+        _closeup(tk, column, frame, px, py, 65, color)
 
 
 def _dialog(packet):
@@ -187,7 +215,7 @@ def _dialog(packet):
     card = tk.Frame(main, bg=PANEL, padx=16, pady=16)
     card.pack(side='right', fill='y')
     label(card, LABELS[action], 19, INK, True).pack(fill='x', pady=(0, 6))
-    if action in POSITIONS:
+    if action in POSITIONS and action != 'drag':
         label(card, f"X  {step['x']}     Y  {step['y']} px", 14, MINT, True).pack(fill='x', pady=(0, 10))
     _show_frame(tk, main, card, frame, step, scale)
     if 'value' in step:
@@ -225,7 +253,7 @@ def _dialog(packet):
             try:
                 payload = _revision(field.get())
             except ValueError:
-                info.configure(text='Use 1 to 320 printable characters.', fg='#ffc286')
+                info.configure(text='Use 1 to 320 printable characters.', fg=GOLD)
                 field.focus_set()
                 return
             finish(payload)

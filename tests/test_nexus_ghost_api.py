@@ -69,6 +69,33 @@ class ApiTest(unittest.TestCase):
                 conn.close.assert_called_once()
         self.assertEqual(self.connect.call_count, len(routes))
 
+    def test_groq_model_selection_happens_before_approval(self):
+        model = api.ApiModel('Groq', api.PROVIDERS['Groq'], KEY)
+        for visual in (False, True):
+            expected = 'qwen/qwen3.8-27b' if visual else 'openai/gpt-oss-120b'
+            conn = self.reply()
+            model.answer('Point to Files', approve=self.allow, image=PNG if visual else None, guide=visual)
+            payload = self.payload(conn)
+            self.assertEqual(self.allow.call_args.kwargs['destination'], 'Groq / ' + expected)
+            self.assertEqual(payload['model'], expected)
+            self.assertFalse(payload['include_reasoning'])
+            self.assertEqual(payload['reasoning_effort'], 'none' if visual else 'low')
+            if visual:
+                self.assertEqual(payload['response_format'], {'type': 'json_object'})
+            self.assertNotIn(KEY.encode(), conn.request.call_args.kwargs['body'])
+        with self.assertRaises(PermissionError):
+            model.answer('screen', approve=lambda *args, **kw: 'no', image=PNG)
+        self.assertEqual(self.connect.call_count, 2)
+        self.assertEqual(api.ApiModel('Groq', 'custom', KEY).target(True), 'custom')
+
+    def test_native_app_allowlist_matches_provider_ids(self):
+        import re
+        path = Path(api.__file__).with_name('aurora_ghost_engine.c')
+        table = path.read_text(encoding='utf8').split('actions[] = {', 1)[1].split('};', 1)[0]
+        ids = re.findall(r'^\s*\{"([a-z]+)",', table, re.MULTILINE)
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(tuple(ids), api.APPS)
+
     def test_reject_invalid_or_unapproved_calls_before_connecting(self):
         for args in [('unknown', 'model', KEY), ('Groq', '', KEY), ('Groq', 'x\n', KEY),
                      ('Gemini', 'test', 'bad\r\nkey'), ('OpenAI', 'model', ''), ('OpenRouter', 'm', 'k' * 1025)]:

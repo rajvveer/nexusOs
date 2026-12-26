@@ -80,11 +80,11 @@ def choices(parent, values, multiple=False, rows=4):
 
 
 class Library:
-    def __init__(self, root, store, initial=None):
+    def __init__(self, root, store, initial=None, *, groq=False):
         self.root, self.store = root, store
         self.records, self.selected, self.busy = {}, None, False
         root.configure(bg=BG)
-        root.title('Nexus Fork   /   NexusOS')
+        root.title('Nexus Ghost   /   Groq' if groq else 'Nexus Fork   /   NexusOS')
         width = max(900, min(1040, root.winfo_screenwidth() - 48))
         height = max(610, min(686, root.winfo_screenheight() - 100))
         root.geometry(f'{width}x{height}')
@@ -122,7 +122,8 @@ class Library:
         self.body = frame(root, padx=32, pady=25)
         self.body.pack(fill='both', expand=True)
         root.bind('<Escape>', lambda _: self.home() if not self.busy else None)
-        self.refresh(after=(lambda: self.inspect(initial)) if initial else None)
+        after = (lambda: self.ghost_settings('API key')) if groq else None
+        self.refresh(after=(lambda: self.inspect(initial)) if initial else after)
 
     def close(self):
         if self.busy:
@@ -336,9 +337,18 @@ class Library:
         key.configure(show='●', exportselection=False)
         for event in ('<<Copy>>', '<<Cut>>'):
             key.bind(event, lambda _: 'break')
-        text(card, 'Review requests on Windows before sharing prompts, files or screenshots with the provider. '
-             'Choose a vision model for screen questions. API usage may cost money.',
+        text(card, 'Review each online request before sharing. API usage may cost money.',
              14, MUTED, wraplength=510).pack(fill='x', pady=(12, 0))
+        detail = text(card, '', 14, ACCENT, wraplength=510)
+        detail.pack(fill='x', pady=(4, 0))
+
+        def update_models(_=None):
+            from nexus_ghost_api import GROQ_OSS
+            pair = provider.get() == 'Groq' and model.get().strip() in GROQ_OSS
+            detail.configure(text=('Groq uses GPT-OSS for chat and Qwen 3.8 27B for screens.' if pair else
+                                   'Choose a model with image input for screen questions.'))
+        model.bind('<KeyRelease>', update_models)
+        update_models()
         text(card, 'Test connection asks for an OK reply without sharing your files.',
              14, WARM, wraplength=510).pack(fill='x', pady=(6, 0))
 
@@ -347,6 +357,7 @@ class Library:
             key.delete(0, 'end')
             model.delete(0, 'end')
             model.insert(0, PROVIDERS[provider.get()])
+            update_models()
             self.notice('Enter the key for ' + provider.get() + '.')
         provider.bind('<<ComboboxSelected>>', changed)
 
@@ -396,6 +407,7 @@ class Library:
         button(actions, 'Use API model', submit, True).pack(side='left')
         button(actions, 'Test connection', lambda: submit(True)).pack(side='left', padx=8)
         button(actions, 'Clear key', clear).pack(side='right')
+        key.focus_set()
         if current == 'API key':
             self.notice('Leave the key blank to keep the current connection. Clear key turns off AI.')
 
@@ -652,7 +664,7 @@ class Library:
         button(self.body, 'Done', self.home).pack(side='left', anchor='n')
 
 
-def run(store, initial=None):
+def run(store, initial=None, *, groq=False):
     root = tk.Tk()
-    Library(root, store, initial)
+    Library(root, store, initial, groq=groq)
     root.mainloop()

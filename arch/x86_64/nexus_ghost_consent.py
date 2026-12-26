@@ -328,6 +328,7 @@ def _dialog(kind, details):
     elif kind == 'screen':
         title, action = 'Capture one NexusOS frame?', 'Allow one frame'
         detail = ('Only the NexusOS window will be captured. Hide private information first. '
+                  'Guide may read labels with Windows offline text recognition. '
                   + (f'Review the frame before deciding whether to send it to {destination}.' if destination else
                      'Ghost uses Ollama on this PC and may read the frame with Windows offline text recognition.')
                   + ' Guide may also show this frame in a preview. Actions need separate approval.')

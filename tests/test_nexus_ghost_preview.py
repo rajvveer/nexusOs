@@ -17,6 +17,9 @@ import nexus_ghost_preview as preview
 # Header only. The mocked renderer supplies the decoded size independently.
 PNG = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR' + (1920).to_bytes(4, 'big') + (1080).to_bytes(4, 'big')
 CLICK = dict(action='click', x=1919, y=1079, reason='Open settings')
+DOUBLE = dict(CLICK, action='double_click')
+RIGHT = dict(CLICK, action='right_click')
+DRAG = dict(CLICK, action='drag', end_x=0, end_y=0, reason='Move the window')
 TYPE = dict(action='type', value=' "hello" \n\t', reason='Insert this example')
 
 
@@ -35,8 +38,8 @@ class ReviewTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_each_kind_uses_private_pipe_and_one_explicit_approval(self):
-        for step in (CLICK, TYPE, {**CLICK, 'action': 'point'}, dict(action='done', reason='Complete'),
-                     dict(action='key', value='ctrl-s', reason='Save'), dict(action='scroll', value='down', reason='Read')):
+        for step in (CLICK, DOUBLE, RIGHT, DRAG, TYPE, {**CLICK, 'action': 'point'}, dict(action='done', reason='Complete'),
+                     dict(action='key', value='ctrl+s', reason='Save'), dict(action='scroll', value='down', reason='Read')):
             with self.subTest(action=step['action']):
                 child = self.start.return_value = process()
                 self.assertEqual(preview.review(PNG, step, self.cancel), 'apply')
@@ -52,7 +55,7 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual((payload['width'], payload['height']), (1920, 1080))
                 child.stdin.close.assert_called_once()
                 self.assertTrue(child.stdout.closed)
-        self.assertEqual(self.start.call_count, 6)
+        self.assertEqual(self.start.call_count, 9)
 
     def test_fail_closed_on_decline_bad_exit_and_unexpected_responses(self):
         for data, status in ((b'', 2), (b'APPLY\n', 2), (b'APPLY\nAPPLY\n', 0), (b'yes', 0), (b'', 0)):
@@ -95,6 +98,10 @@ class ReviewTests(unittest.TestCase):
         for step in (dict(action='shell', reason='Run'), {**CLICK, 'y': 1080},
                      {**CLICK, 'x': -1}, {**CLICK, 'y': True}, {**CLICK, 'x': 1.5},
                      {**CLICK, 'value': 'extra'}, {**CLICK, 'reason': 'x' * 4097},
+                     dict(DOUBLE, count=3), dict(RIGHT, end_x=7), dict(DRAG, end_x=-1),
+                     dict(DRAG, end_y=1080), dict(DRAG, end_y=False), dict(DRAG, end_x=4.5),
+                     dict(DRAG, end_x=1919, end_y=1079), dict(DRAG, value='extra'),
+                     {k: v for k, v in DRAG.items() if k != 'end_y'},
                      {**TYPE, 'value': None}, {**TYPE, 'value': 'न'}, {**TYPE, 'value': ''}):
             self.assertEqual(preview.review(PNG, step, self.cancel), 'stop')
         for image in (None, b'', b'png', PNG + bytes(4 << 20), PNG[:16] + b'\xff' * 8):
@@ -189,6 +196,31 @@ class ReviewTests(unittest.TestCase):
         for action in ('Stop', 'escape', 'dismiss', 'timeout'):
             tk = self.dialog(CLICK, action)
             tk.Button.return_value.focus_set.assert_called_once()
+
+    def test_each_gesture_is_named_before_explicit_approval_and_can_be_skipped(self):
+        for step, title in [(DOUBLE, 'Double-click'), (RIGHT, 'Right-click'), (DRAG, 'Drag with left button')]:
+            tk = self.dialog(step, 'Apply')
+            self.assertIn(title, [c.kwargs.get('text') for c in tk.Label.call_args_list])
+            self.dialog(step, 'Stop')
+            self.dialog(step, 'Use goal', 'Show desktop')
+
+    def test_drag_arrow_and_two_edge_closeups_fit_the_single_target_card(self):
+        with patch.object(preview, '_mark') as mark:
+            tk = self.dialog(DRAG, 'Apply + next')
+        labels = [c.kwargs['text'] for c in tk.Label.call_args_list]
+        self.assertIn('From  1919, 1079', labels)
+        self.assertIn('To  0, 0', labels)
+        arrows = tk.Canvas.return_value.create_line.call_args_list
+        self.assertEqual(len(arrows), 2)
+        for arrow in arrows:
+            self.assertEqual(arrow.args, (959, 539, 0, 0))
+            self.assertEqual(arrow.kwargs['arrow'], 'last')
+        self.assertEqual([c.args[1:] for c in mark.call_args_list], [(959, 539), (0, 0), (129, 107), (1, 1)])
+        self.assertEqual(mark.call_args_list[2].kwargs['accent'], preview.MINT)
+        self.assertEqual(mark.call_args_list[3].kwargs['accent'], preview.GOLD)
+        crops = tk.Canvas.call_args_list[1:]
+        self.assertEqual([c.kwargs['height'] for c in crops], [108, 108])
+        self.assertEqual(sum(c.kwargs['width'] for c in crops) + 8, 268)
 
     def test_read_only_close_and_actionable_explicit_apply(self):
         self.dialog({**CLICK, 'action': 'point'}, 'Close')

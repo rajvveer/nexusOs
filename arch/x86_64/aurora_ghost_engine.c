@@ -17,6 +17,7 @@
 #include "aurora_ghost_engine.h"
 #include "aurora_host.h"
 #include "aurora_launch.h"
+#include "aurora_settings.h"
 
 #define PROJECT "/home/nexus/Project"
 #define MAX_PROMPT 2048
@@ -31,12 +32,53 @@ static pid_t child;
 static int channel = -1, reply = -1;
 struct result { char type, text[MAX_TEXT+1]; };
 _Static_assert(sizeof(struct result) <= 4096, "keep replies within PIPE_BUF");
-static const struct action { const char *name, *button, *app; } actions[] = {
-    {"notes","Open Notes","notes"}, {"files","Open Files","files"}, {"terminal","Open Terminal","shell"},
-    {"calculator","Open Calculator","calculator"}, {"settings","Open Settings","settings"},
-    {"monitor","Open Monitor","monitor"}, {"calendar","Open Calendar","calendar"},
-    {"paint","Open Paint","paint"}, {"study","Start study setup",NULL}, {"health","Open System Health","settings"}
+/* Only these IDs are accepted from a model. Settings IDs are also the fixed
+ * page arguments understood by aurora_settings_open(). Aliases are local. */
+static const struct action { const char *name, *button, *app, *aliases[4]; } actions[] = {
+    {"notes", "Open Notes", "notes", {"note", "notepad", "text editor"}},
+    {"files", "Open Files", "files", {"file manager", "project", "project folder"}},
+    {"terminal", "Open Terminal", "shell", {"shell", "console"}},
+    {"calculator", "Open Calculator", "calculator", {"calc"}},
+    {"settings", "Open Settings", "settings", {"system settings"}},
+    {"monitor", "Open Monitor", "monitor", {"activity monitor", "task manager", "system monitor"}},
+    {"calendar", "Open Calendar", "calendar", {NULL}},
+    {"paint", "Open Paint", "paint", {NULL}},
+    {"study", "Start study setup", NULL, {"study mode", "coding mode"}},
+    {"health", "Open System Health", "settings", {"system health"}},
+    {"home", "Open Nexus Home", "home", {"nexus home"}},
+    {"fork", "Open Nexus Fork", "fork", {"nexus fork"}},
+    {"photos", "Open Photos", "photos", {"gallery", "pictures"}},
+    {"diskutil", "Open Disk Utility", "diskutil", {"disk utility", "disk manager"}},
+    {"help", "Open Help", "help", {"nexus help", "nexusos help"}},
+    {"about", "About NexusOS", "about", {"about nexusos", "system info", "system information"}},
+    {"minesweeper", "Open Minesweeper", "minesweeper", {"mines"}},
+    {"screenshot", "Screenshot panel", "screenshot", {"screenshot panel", "screen capture"}},
+    {"notifications", "Open Notifications", "notifications", {"notification center", "notification centre"}},
+    {"clipboard", "Clipboard history", "clipboard", {"clipboard history"}},
+    {"wifi", "Open Wi-Fi", "settings", {"wi-fi", "wi fi"}},
+    {"network", "Open Network", "settings", {"internet", "ethernet"}},
+    {"bluetooth", "Open Bluetooth", "settings", {NULL}},
+    {"displays", "Open Displays", "settings", {"display", "screen", "resolution"}},
+    {"sound", "Open Sound", "settings", {"audio", "volume", "microphone"}},
+    {"appearance", "Open Appearance", "settings", {"theme", "themes", "dark mode"}},
+    {"accessibility", "Open Accessibility", "settings", {"a11y"}},
+    {"keyboard", "Open Keyboard", "settings", {"keyboard layout"}},
+    {"datetime", "Open Date & Time", "settings", {"date and time", "date & time", "time zone", "clock"}},
+    {"defaults", "Open Default Apps", "settings", {"default apps", "default applications"}},
+    {"startup", "Open Login Items", "settings", {"login items", "startup apps"}},
+    {"privacy", "Open Privacy", "settings", {"permissions"}},
+    {"storage", "Open Storage", "settings", {"disk space"}},
+    {"users", "Open Users", "settings", {"accounts", "user accounts"}},
+    {"upgrade", "Open Upgrade page", "settings", {"system upgrade", "system update"}}
 };
+#define COUNT(a) (sizeof(a)/sizeof((a)[0]))
+/* These actions require a local request. They have no provider ID. */
+static const struct action create_note = {.button="Create note"}, edit_file = {.button="Edit in Notes"};
+static const struct action quiet_on = {.button="Enable DND"}, quiet_off = {.button="Disable DND"};
+static const struct action volume_up = {.button="Raise app volume"}, volume_down = {.button="Lower app volume"};
+static const struct action mute = {.button="Mute app"};
+static char note_body[MAX_PROMPT+1];
+static struct playback { int card, sub, volume; long pid; char name[64]; } playing;
 static const struct action* pending;
 static void state(const char* s) { snprintf(status,sizeof(status),"%s",s); }
 static void say(const char* s) { snprintf(answer,sizeof(answer),"%s",s); }
@@ -81,8 +123,106 @@ static bool attachment(char* text) {
     return ok && pos && !memchr(text,0,pos);
 }
 
+static const struct action* named(const char* id) {
+    for (size_t i=0;i<COUNT(actions);i++)
+        if (!strcmp(actions[i].name,id)) return &actions[i];
+    return NULL;
+}
+static bool page(const struct action* a) {
+    return a->app && !strcmp(a->app,"settings") && strcmp(a->name,"settings");
+}
+static bool strip_suffix(char* text,const char* suffix) {
+    size_t n=strlen(text), k=strlen(suffix);
+    if (n<=k || strcmp(text+n-k,suffix)) return false;
+    text[n-k]=0;
+    return true;
+}
+static const struct action* launch_request(char* text) {
+    static const char* const verbs[]={"open ","launch ","start ","show me ","show ","go to "};
+    static const char* const endings[]={" kholo"," khol"," khol do"," khol de"," kholna"," open karo"," open kar"," open kar do"};
+    bool explicit=false;
+    for (size_t i=0;i<COUNT(verbs);i++) {
+        if (strncmp(text,verbs[i],strlen(verbs[i]))) continue;
+        text+=strlen(verbs[i]);
+        if (!strncmp(text,"the ",4)) text+=4;
+        explicit=true;
+        break;
+    }
+    for (size_t i=0;!explicit && i<COUNT(endings);i++) explicit=strip_suffix(text,endings[i]);
+    if (explicit && !strcmp(text,"system settings")) return named("settings");
+    bool pane=strip_suffix(text," settings");
+    if (!explicit && !pane) return NULL;
+    for (size_t i=0;i<COUNT(actions);i++) {
+        const struct action* a=&actions[i];
+        if (pane && !page(a)) continue;
+        if (!strcmp(text,a->name)) return a;
+        for (size_t j=0;j<COUNT(a->aliases) && a->aliases[j];j++)
+            if (!strcmp(text,a->aliases[j])) return a;
+    }
+    return NULL;
+}
+
+/* Keep punctuation, case and UTF-8 in the user's text. Only the instruction
+ * is matched case-insensitively. A model reply never passes through here. */
+static bool note_request(const char* prompt) {
+    static const char* const prefixes[]={"create a note","create note","create a new note","new note",
+        "make a note","take a note","write a note","note likho","note banao","ek note banao","note:"};
+    for (size_t i=0;i<COUNT(prefixes);i++) {
+        size_t len=strlen(prefixes[i]);
+        if (strncasecmp(prompt,prefixes[i],len)) continue;
+        const char* body=prompt+len;
+        if (prefixes[i][len-1]!=':' && *body && *body!=':' && !isspace((unsigned char)*body)) continue;
+        body+=strspn(body," \t");
+        if (*body==':') body++;
+        body+=strspn(body," \t\r\n");
+        if (!*body) { say("Tell me what to put in the note. Try 'note likho: Maths at 5 PM'."); return true; }
+        snprintf(note_body,sizeof(note_body),"%s",body);
+        snprintf(answer,sizeof(answer),"Create a new text file in Documents/Notes with this text?\n\n%s",note_body);
+        pending=&create_note;
+        return true;
+    }
+    return false;
+}
+
+/* The desktop mixer controls individual playback streams, not the host PC.
+ * With multiple streams, let the user choose in Sound instead of guessing. */
+static bool one_stream(struct playback* stream) {
+    char reply[256]; int used=0;
+    if (!settings_request("app-volumes\n",reply,sizeof(reply))) return false;
+    return sscanf(reply,"app card=%d sub=%d pid=%ld volume=%d name=%63s%n",
+                  &stream->card,&stream->sub,&stream->pid,&stream->volume,stream->name,&used)==5 &&
+           used && !strcmp(reply+used,"\n") && stream->pid>0 && stream->volume>=0 && stream->volume<=100;
+}
+static int target_volume(const struct action* action) {
+    int v=action==&mute ? 0 : playing.volume+(action==&volume_up ? 10 : -10);
+    return v<0 ? 0 : v>100 ? 100 : v;
+}
+static bool volume_request(const struct action* action) {
+    if (!one_stream(&playing)) {
+        pending=named("sound");
+        say("Use Windows for overall volume. Open Sound to adjust individual apps in NexusOS when they are playing.");
+    } else if (target_volume(action)==playing.volume) {
+        snprintf(answer,sizeof(answer),"%s is already at %d%%.",playing.name,playing.volume);
+    } else {
+        pending=action;
+        snprintf(answer,sizeof(answer),"Change %s from %d%% to %d%%? NexusOS remembers this app's volume. Windows controls overall volume.",
+                 playing.name,playing.volume,target_volume(action));
+    }
+    return true;
+}
+
 /* Match complete phrases only. Even voice-triggered launches need a click. */
 static bool local_request(const char* prompt) {
+    static const char* const prefixes[]={"hey ghost ","ghost ","bhai ","zara ","please ","can you ","could you ","would you "};
+    prompt+=strspn(prompt," \t\r\n");
+    for (int pass=0;pass<4;pass++) {
+        size_t i=0;
+        while (i<COUNT(prefixes) && strncasecmp(prompt,prefixes[i],strlen(prefixes[i]))) i++;
+        if (i==COUNT(prefixes)) break;
+        prompt+=strlen(prefixes[i]);
+        prompt+=strspn(prompt," \t\r\n");
+    }
+    if (note_request(prompt)) return true;
     char q[128]; size_t n = 0; bool space = false;
     for (const unsigned char* p = (const unsigned char*)prompt; *p; p++) {
         if (isspace(*p)) { space = n > 0; continue; }
@@ -93,8 +233,12 @@ static bool local_request(const char* prompt) {
     }
     if (n && strchr(".!?",q[n-1])) n--;
     q[n] = 0;
+    strip_suffix(q," please");
     if (!strcmp(q,"help") || !strcmp(q,"hi") || !strcmp(q,"hello") || !strcmp(q,"namaste")) {
-        say("Try 'notes kholo', 'open calculator', 'system status' or 'study mode'. Click a suggested action only if you want to run it.\n\nAsk in English or Hinglish. From Fork, choose Ask Ghost and press Ctrl+I to include the selected file once.\n\nCtrl+K   Ask about one NexusOS screen\nCtrl+G   Guide a task or say 'Guide' before a voice request\nCtrl+M   Dictate a message\nCtrl+R   Read the answer aloud\nEsc   Stop     Ctrl+N   New chat\n\nCheck the Windows launcher for your model. Review API requests on Windows before sending. Guide minimizes Ghost so you can see the task. Review each action or stop on Windows.");
+        say("Try 'notes kholo', 'open photos', 'display settings kholo', 'system status' or 'study mode'.\n\n"
+            "Try 'note likho: Call Ravi at 5', 'dnd on', 'volume down' or 'open disk utility'. Review the button before confirming any action.\n\n"
+            "From Fork, choose Ask Ghost and type 'edit this file' to open it in Notes. Ctrl+I includes the selected file with one question.\n\n"
+            "Ctrl+K   Ask about one NexusOS screen\nCtrl+G   Guide a task or say 'Guide' before a voice request\nCtrl+M   Dictate a message\nCtrl+R   Read the answer aloud\nEsc   Stop     Ctrl+N   New chat\n\nCheck the Windows launcher for your model. Review API requests on Windows before sending. Guide minimizes Ghost so you can see the task. Review each action or stop on Windows.");
         return true;
     }
     if (!strcmp(q,"system status") || !strcmp(q,"ram kitni hai") || !strcmp(q,"memory") || !strcmp(q,"ram")) {
@@ -110,35 +254,133 @@ static bool local_request(const char* prompt) {
         }
         if (total) snprintf(answer,sizeof(answer),"NexusOS memory\n%lu MiB total, %lu MiB %s.\n\nActivity Monitor shows which programs are using memory.",total/1024,(available?available:free_kb)/1024,available?"available":"free");
         else say("Memory statistics are unavailable. Open Activity Monitor to check the desktop.");
-        pending = &actions[5]; return true;
+        pending=named("monitor"); return true;
     }
-    const char* text = q;
-    if (!strncmp(text,"please ",7)) text += 7;
-    if (!strncmp(text,"bhai ",5)) text += 5;
-    if (!strcmp(text,"study mode") || !strcmp(text,"coding mode") || !strcmp(text,"padhai shuru karo")) text = "open study";
-    if (!strcmp(text,"system health")) text = "open health";
-    for (size_t i=0;i<sizeof(actions)/sizeof(actions[0]);i++) {
-        static const char* const patterns[] = {"open %s","launch %s","start %s","%s kholo","%s khol","%s khol do","%s open karo","%s open kar"};
-        for (size_t k=0;k<sizeof(patterns)/sizeof(patterns[0]);k++) {
-            char command[64]; snprintf(command,sizeof(command),patterns[k],actions[i].name);
-            if (strcmp(text,command)) continue;
-            pending=&actions[i];
-            if (!pending->app) say("I can open Files, Notes and Terminal together for a study session. No commands will run in Terminal.");
-            else snprintf(answer,sizeof(answer),"Select \"%s\" below to continue in NexusOS.",pending->button);
-            return true;
+    if (!strcmp(q,"edit this file") || !strcmp(q,"edit current file") || !strcmp(q,"open this file in notes") ||
+        !strcmp(q,"edit selected file") || !strcmp(q,"ye file edit karo") || !strcmp(q,"file edit karo")) {
+        if (!*leaf) say("Select a file in Nexus Fork, choose Ask Ghost and ask me to edit this file.");
+        else {
+            pending=&edit_file;
+            snprintf(answer,sizeof(answer),"Open %s in Notes for editing? Only your saved edits change the file.",leaf);
         }
+        return true;
     }
-    return false;
+    if (!strcmp(q,"dnd on") || !strcmp(q,"dnd on karo") || !strcmp(q,"turn on do not disturb") ||
+        !strcmp(q,"do not disturb on") || !strcmp(q,"mute notifications")) {
+        pending=&quiet_on; say("Turn on Do Not Disturb? NexusOS will keep notifications without showing banners."); return true;
+    }
+    if (!strcmp(q,"dnd off") || !strcmp(q,"dnd off karo") || !strcmp(q,"turn off do not disturb") ||
+        !strcmp(q,"do not disturb off") || !strcmp(q,"unmute notifications")) {
+        pending=&quiet_off; say("Turn off Do Not Disturb? NexusOS will show notification banners again."); return true;
+    }
+    if (!strcmp(q,"volume up") || !strcmp(q,"increase volume") || !strcmp(q,"volume badhao") ||
+        !strcmp(q,"awaaz badhao") || !strcmp(q,"turn up the volume")) return volume_request(&volume_up);
+    if (!strcmp(q,"volume down") || !strcmp(q,"decrease volume") || !strcmp(q,"volume kam karo") ||
+        !strcmp(q,"awaaz kam karo") || !strcmp(q,"turn down the volume")) return volume_request(&volume_down);
+    if (!strcmp(q,"mute") || !strcmp(q,"mute audio") || !strcmp(q,"mute karo") || !strcmp(q,"mute sound")) return volume_request(&mute);
+    if (!strcmp(q,"study mode") || !strcmp(q,"coding mode") || !strcmp(q,"padhai shuru karo")) pending=named("study");
+    else if (!strcmp(q,"system health")) pending=named("health");
+    else pending=launch_request(q);
+    if (!pending) return false;
+    if (!pending->app) say("I can open Files, Notes and Terminal together for a study session. No commands will run in Terminal.");
+    else if (!strcmp(pending->name,"notifications")) say("Opening Notifications also marks the current notifications as read.");
+    else if (!strcmp(pending->name,"screenshot")) say("Open the Screenshot panel? You choose what to capture there.");
+    else snprintf(answer,sizeof(answer),"Select \"%s\" below to continue in NexusOS.",pending->button);
+    return true;
 }
 
+/* A note created on request belongs in the native notebook. Keep Save answer
+ * in Home as before. Never use note text to construct a filename or argument. */
+static bool save_text(const char* text,bool notebook) {
+    char path[160],name[32],tag[17];
+    const char* home=getenv("HOME");
+    if (!home || home[0]!='/' || strlen(home)>90 || !identifier(tag)) {
+        state("Home folder unavailable"); return false;
+    }
+    int dir=open(home,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (dir<0) { state("Home folder unavailable"); return false; }
+    if (notebook) {
+        static const char* const folders[]={"Documents","Notes"};
+        for (size_t i=0;i<COUNT(folders);i++) {
+            int next=-1;
+            if (!mkdirat(dir,folders[i],0700) || errno==EEXIST)
+                next=openat(dir,folders[i],O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            close(dir);
+            if (next<0) { state("Documents/Notes unavailable"); return false; }
+            dir=next;
+        }
+    }
+    snprintf(name,sizeof(name),"Ghost-%s.txt",tag);
+    snprintf(path,sizeof(path),"%s/%s%s",home,notebook?"Documents/Notes/":"",name);
+    int fd=openat(dir,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+    close(dir);
+    if (fd<0) { state("Cannot create a new note"); return false; }
+    size_t left=strlen(text);
+    while (left) {
+        ssize_t n=write(fd,text,left);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) break;
+        left-=(size_t)n;
+        text+=n;
+    }
+    bool ok=!left && !fsync(fd);
+    if (close(fd)) ok=false;
+    if (!ok) { state("Could not finish writing the note"); return false; }
+    bool opened=app_start_aurora("notes",path);
+    if (notebook) state(opened?"Saved a new note in Documents/Notes":"Saved in Documents/Notes. Could not open Notes.");
+    else state(opened?"Saved a new note in Home":"Saved in Home. Could not open Notes.");
+    return true;
+}
+void ghost_save(void) {
+    if (*answer && !child) save_text(answer,false);
+}
+
+static bool set_volume(const struct action* action) {
+    struct playback now;
+    if (!one_stream(&now) || now.pid!=playing.pid || now.card!=playing.card || now.sub!=playing.sub ||
+        now.volume!=playing.volume || strcmp(now.name,playing.name)) {
+        state("Playback changed. Ask again to review the current volume."); return false;
+    }
+    char command[96],reply[256];
+    int v=target_volume(action);
+    snprintf(command,sizeof(command),"set-app-volume card=%d sub=%d percent=%d\n",now.card,now.sub,v);
+    if (!settings_request(command,reply,sizeof(reply))) { state("Could not change the app volume"); return false; }
+    snprintf(status,sizeof(status),"%s volume set to %d%%",now.name,v);
+    return true;
+}
 bool ghost_apply(void) {
     const struct action* a=pending;
     if (!a || child) return false;
     pending=NULL; *speech=0;
+    if (a==&create_note) {
+        bool saved=save_text(note_body,true);
+        *note_body=0;
+        if (saved) say(status);
+        return saved;
+    }
+    if (a==&quiet_on || a==&quiet_off) {
+        char reply[256];
+        if (!settings_request(a==&quiet_on?"set-dnd 1\n":"set-dnd 0\n",reply,sizeof(reply))) {
+            state("Could not change Do Not Disturb"); return false;
+        }
+        state(a==&quiet_on?"Do Not Disturb is on":"Do Not Disturb is off");
+        say(status); return true;
+    }
+    if (a==&volume_up || a==&volume_down || a==&mute) {
+        bool changed=set_volume(a);
+        say(status); return changed;
+    }
     const char* folder=project_folder()?PROJECT:NULL;
     bool ok;
-    if (!a->app) ok=app_start_aurora("files",folder)&&app_start_aurora("notes",NULL)&&app_start_aurora("shell",folder);
-    else ok=app_start_aurora(a->app,!strcmp(a->name,"health")?"health":
+    if (a==&edit_file) {
+        char path[sizeof(PROJECT)+sizeof(leaf)]; struct stat st;
+        snprintf(path,sizeof(path),PROJECT "/%s",leaf);
+        if (!folder || !*leaf || lstat(path,&st) || !S_ISREG(st.st_mode)) {
+            state("The selected file is missing or has moved"); return false;
+        }
+        ok=app_start_aurora("notes",path);
+    } else if (!a->app) ok=app_start_aurora("files",folder)&&app_start_aurora("notes",NULL)&&app_start_aurora("shell",folder);
+    else ok=app_start_aurora(a->app,page(a)?a->name:
                               (!strcmp(a->app,"files")||!strcmp(a->app,"shell"))?folder:NULL);
     state(ok?"Launch requested":"Could not start the program");
     return ok;
@@ -148,30 +390,17 @@ bool ghost_apply(void) {
 static bool suggest(const char* data) {
     const char* split=strchr(data,'\n');
     if (!split || !split[1+strspn(split+1," \t\r\n")]) return false;
-    for (size_t i=0; i<sizeof(actions)/sizeof(actions[0]); i++) {
+    for (size_t i=0; i<COUNT(actions); i++) {
         size_t len=strlen(actions[i].name);
         if ((size_t)(split-data)!=len || memcmp(data,actions[i].name,len)) continue;
         pending=&actions[i];
         say(split+1);
-        state(pending->app ? "Review the suggested app before opening it" :
-              "Study setup opens Files, Notes and Terminal");
+        if (!pending->app) state("Study setup opens Files, Notes and Terminal");
+        else if (!strcmp(pending->name,"notifications")) state("Opening Notifications also marks current notifications as read");
+        else state("Review the suggested app before opening it");
         return true;
     }
     return false;
-}
-void ghost_save(void) {
-    if (!*answer || child) return;
-    char path[128], tag[17];
-    const char* home=getenv("HOME");
-    if (!home || home[0]!='/' || strlen(home)>90 || !identifier(tag)) { state("Home folder unavailable"); return; }
-    snprintf(path,sizeof(path),"%s/Ghost-%s.txt",home,tag);
-    int fd=open(path,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (fd<0) { state("Cannot create a new note"); return; }
-    size_t n=strlen(answer);
-    bool ok=write(fd,answer,n)==(ssize_t)n && fsync(fd)==0;
-    if (close(fd)) ok=false;
-    if (!ok) { state("Could not finish writing the note"); return; }
-    state(app_start_aurora("notes",path)?"Saved a new note in Home":"Saved in Home. Could not open Notes.");
 }
 
 /* Dedicated opt-in COM2 channel. One LF-delimited frame per request. Identifiers

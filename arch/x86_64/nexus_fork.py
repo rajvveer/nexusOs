@@ -454,7 +454,9 @@ def main(argv=None):
     course = action.add_parser('course')
     course.add_argument('destination', type=Path)
     course.add_argument('paths', nargs='+', type=Path)
-    action.add_parser('gui').add_argument('source', nargs='?')
+    gui = action.add_parser('gui')
+    gui.add_argument('source', nargs='?')
+    gui.add_argument('--groq', action='store_true', help='open the Groq setup page')
     for verb in ('demo', 'create', 'import', 'launch', 'checkpoint', 'rollback', 'clone', 'export'):
         sub = action.add_parser(verb)
         sub.add_argument('name')
@@ -483,7 +485,7 @@ def main(argv=None):
         store = Store(args.root, args.runtime)
         if args.cmd in (None, 'gui'):
             import nexus_fork_ui
-            nexus_fork_ui.run(store, getattr(args, 'source', None))
+            nexus_fork_ui.run(store, getattr(args, 'source', None), groq=getattr(args, 'groq', False))
         elif args.cmd == 'list':
             print(json.dumps(store.list(), indent=2))
         elif args.cmd == 'create':

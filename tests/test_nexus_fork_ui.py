@@ -258,6 +258,22 @@ class LauncherTest(unittest.TestCase):
         self.clipboard.assert_not_called()
         self.store.launch.assert_not_called()
 
+    def test_groq_launcher_opens_ready_but_never_auto_sends(self):
+        import nexus_ghost_api as api
+        with patch.object(api.ApiModel, 'answer') as send:
+            self.app = ui.Library(self.root, self.store, groq=True)
+            self.root.geometry('900x610')
+            self.wait()
+            provider = next(self.widgets(ui.ttk.Combobox))
+            self.assertEqual(provider.get(), 'Groq')
+            fields = [v for v in self.widgets(ui.tk.Entry) if v is not provider]
+            self.assertEqual(fields[0].get(), 'openai/gpt-oss-120b')
+            self.assertEqual(fields[1].get(), '')
+            self.assertTrue(fields[1]['show'])
+            self.assertLessEqual(self.app.body.winfo_reqheight(), self.app.body.winfo_height())
+            send.assert_not_called()
+            self.store.launch.assert_not_called()
+
     def test_ghost_modes_apply_to_next_launch_only(self):
         self.demo['ghost'] = False
         self.open()

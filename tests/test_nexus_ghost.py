@@ -184,6 +184,37 @@ class BridgeTest(unittest.TestCase):
         b.peer.sendall.assert_called_once_with(b'preview')
         self.assertTrue(self.cancel.is_set())
 
+    def test_groq_guide_grounds_model_in_the_exact_approved_frame(self):
+        self.bridge.model = model = ghost.ApiModel('Groq', 'openai/gpt-oss-120b', 'test-credential')
+        self.cancel.wait = Mock(return_value=False)
+        model._chat = Mock(return_value=json.dumps(CLICK))
+        self.review.return_value = 'stop'
+        with (patch.object(self.bridge, '_screen', return_value=PNG) as screen,
+              patch('nexus_ghost_ocr.extract', return_value='[171,45] Files') as labels,
+              patch.object(guide, 'execute') as execute):
+            self.respond('G', 'please indicate the file button')
+        screen.assert_called_once()
+        labels.assert_called_once_with(PNG, self.cancel)
+        self.assertEqual([c.args[0] for c in self.confirm.call_args_list], ['screen', 'api'])
+        for call in self.confirm.call_args_list:
+            self.assertTrue(call.kwargs['destination'].endswith('qwen/qwen3.8-27b'))
+        prompt = self.confirm.call_args.kwargs['prompt']
+        self.assertIn('[171,45] Files', prompt)
+        self.assertEqual(model._chat.call_args.args[0]['messages'][-1]['content'][0]['text'], prompt)
+        execute.assert_not_called()
+
+    def test_shortcut_even_in_groq_mode_stays_local_and_reviewed(self):
+        self.bridge.model = model = ghost.ApiModel('Groq', 'openai/gpt-oss-120b', 'test-credential')
+        model._chat = Mock()
+        self.cancel.wait = Mock(return_value=False)
+        self.review.return_value = 'stop'
+        with patch.object(self.bridge, '_screen', return_value=PNG), patch.object(guide, 'execute') as execute:
+            self.respond('G', 'workspace 2')
+            execute.assert_not_called()
+        self.confirm.assert_called_once()
+        self.assertEqual(self.review.call_args.args[1]['value'], 'win+2')
+        model._chat.assert_not_called()
+
     def test_guide_reviews_every_step_and_stops_on_decline(self):
         self.cancel.wait = Mock(return_value=False)
         model = self.remote()

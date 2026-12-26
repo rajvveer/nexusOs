@@ -11,15 +11,24 @@ from nexus_ghost_model import LocalModel, SYSTEM, _check, MAX_ANSWER
 
 # The credential is bound to one HTTPS origin. Never follow redirects or take an
 # endpoint from a guest, lesson, model response, environment variable or file.
-PROVIDERS = {'OpenAI': 'gpt-4.1-mini', 'OpenRouter': 'openai/gpt-4.1-mini',
-             'Gemini': 'gemini-helium', 'Groq': 'llama-3.3-70b-versatile'}
+GROQ_TEXT = 'openai/gpt-oss-120b'
+GROQ_VISION = 'qwen/qwen3.8-27b'
+GROQ_OSS = (GROQ_TEXT, 'openai/gpt-oss-20b')
+PROVIDERS = {'Groq': GROQ_TEXT, 'OpenAI': 'gpt-4.1-mini', 'OpenRouter': 'openai/gpt-4.1-mini',
+             'Gemini': 'gemini-helium'}
 _ROUTES = {'OpenAI': ('api.openai.com', '/v1/chat/completions'),
            'OpenRouter': ('openrouter.ai', '/api/v1/chat/completions'),
            'Gemini': ('generativelanguage.googleapis.com', '/v1beta/openai/chat/completions'),
            'Groq': ('api.groq.com', '/openai/v1/chat/completions')}
-APPS = ('notes', 'files', 'terminal', 'calculator', 'settings', 'monitor', 'calendar', 'paint', 'study', 'health')
-ACTION = """If the user directly asks to open a specific NexusOS app, you may suggest one for approval.
-Only in this case, put [[open:ID]] on a final separate line. Allowed IDs are """ + ', '.join(APPS) + '.'
+APPS = ('notes', 'files', 'terminal', 'calculator', 'settings', 'monitor', 'calendar', 'paint', 'study', 'health',
+        'home', 'fork', 'photos', 'diskutil', 'help', 'about', 'minesweeper', 'screenshot', 'notifications',
+        'clipboard', 'wifi', 'network', 'bluetooth', 'displays', 'sound', 'appearance', 'accessibility',
+        'keyboard', 'datetime', 'defaults', 'startup', 'privacy', 'storage', 'users', 'upgrade')
+ACTION = """When the user asks to open an app or to show a specific setting, propose the closest supported option.
+Explain that they must confirm the button. For settings only offer to open the pane, never claim a change.
+End such an answer with [[open:ID]] on a final separate line. IDs are """ + ', '.join(APPS) + """.
+For other desktop actions, advise the user to type their goal in Guide (Ctrl+G), which previews each step.
+Example: "Where do I adjust my screen resolution?" -> "Select Open Displays to adjust resolution.\n[[open:displays]]" """
 TEST = 'Reply with OK.'
 
 
@@ -78,6 +87,12 @@ class ApiModel(LocalModel):
     @property
     def destination(self):
         return self.provider + ' / ' + self.model
+
+    def target(self, visual=False):
+        # Select before showing the approval so the displayed destination is exact.
+        if visual and self.provider == 'Groq' and self.model in GROQ_OSS:
+            return GROQ_VISION
+        return self.model
 
     def _chat(self, payload, cancelled, progress):
         host, path = _ROUTES[self.provider]
@@ -154,9 +169,10 @@ class ApiModel(LocalModel):
             return session.is_set() or (cancel is not None and cancel.is_set())
 
         _check(cancelled)
+        model = self.target(image is not None)
         if not test:
             transcript = '\n\n'.join(f'You\n{q}\nGhost\n{a}' for q, a in history)
-            if approve('api', cancel, destination=self.destination, prompt=prompt,
+            if approve('api', cancel, destination=self.provider + ' / ' + model, prompt=prompt,
                        context=context or transcript, image=image) != 'yes':
                 raise PermissionError('API request cancelled.')
         _check(cancelled)
@@ -177,7 +193,15 @@ class ApiModel(LocalModel):
             content = [{'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': data}}]
         messages.append({'role': 'user', 'content': content})
         cap = 'max_completion_tokens' if self.provider in ('OpenAI', 'Groq') else 'max_tokens'
-        payload = {'model': self.model, 'messages': messages, 'stream': True, cap: 64 if test else 1024}
+        payload = {'model': model, 'messages': messages, 'stream': True, cap: 64 if test else 1024}
+        if self.provider == 'Groq':
+            if model in GROQ_OSS:
+                payload.update(reasoning_effort='low', include_reasoning=False,
+                               max_completion_tokens=256 if test else 1536)
+            elif model == GROQ_VISION:
+                payload.update(reasoning_effort='none', include_reasoning=False)
+                if guide:
+                    payload.update(response_format={'type': 'json_object'}, temperature=0, max_completion_tokens=320)
         result = self._chat(payload, cancelled, progress)
         with self._lock:
             _check(cancelled)
