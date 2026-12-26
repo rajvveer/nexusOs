@@ -71,7 +71,14 @@ def publish(stage, output):
         os.link(stage, output)  # Same filesystem. TemporaryDirectory removes the staging link.
 
 
-def rollback(repo, key, output):
+def update_fat_space(fs):
+    # FAT's cached free count must agree with the latest allocations, or be unknown.
+    sector = struct.unpack_from('<H', fs.rd(0, 512), 48)[0]
+    if 0 < sector < fs.rsv and fs.rd(sector * 512, 4) == b'RRaA':
+        fs.wr(sector * 512 + 488, struct.pack('<II', fs.free_clusters(), 0xFFFFFFFF))
+
+
+def rollback(repo, key, output, cancel_upgrade=False):
     new_output(output, repo)
     data = backup.manifest(repo, key)
     if data['dirs'] or len(data['files']) != 1:
@@ -89,7 +96,18 @@ def rollback(repo, key, output):
                     raise ValueError('restored image failed read-back verification')
             if f.read(1):
                 raise ValueError('unexpected data after restored image')
-        inspect_image(stage)
+        is_ext = inspect_image(stage)
+        if cancel_upgrade:
+            # A Settings-initiated point contains the still-pending request. Only edit the new copy.
+            upgrade = backup.module(HERE / 'migrate_disk.py')
+            if is_ext or upgrade.pending(stage) != 'upgrade':
+                raise ValueError('the selected image has no pending FAT32 upgrade')
+            with closing(fat.Fat32(str(stage))) as fs:
+                fs.rm(upgrade.REQUEST)
+                update_fat_space(fs)
+            inspect_image(stage)
+            if upgrade.pending(stage):
+                raise ValueError('upgrade request still present in recovered image')
         publish(stage, output)
     print('Recovered', key, 'to', output)
 
@@ -149,10 +167,7 @@ def copy_personal(source, stage, is_ext):
         backup.guest_folders(source, stream, FOLDERS, put, missing_ok=True)
         if not is_ext:
             dest.flush_fat()
-            # FAT's cached free count must agree with the new allocations, or be unknown.
-            sector = struct.unpack_from('<H', dest.rd(0, 512), 48)[0]
-            if 0 < sector < dest.rsv and dest.rd(sector * 512, 4) == b'RRaA':
-                dest.wr(sector * 512 + 488, struct.pack('<II', dest.free_clusters(), 0xFFFFFFFF))
+            update_fat_space(dest)
 
     def verify(name, raw):
         if name in expected and expected.pop(name) != (None if raw is None else backup.digest(raw)):
@@ -198,6 +213,7 @@ def main(argv=None):
             cmd.add_argument('--source', type=Path, required=True, help='offline desktop disk image')
         if name == 'rollback':
             cmd.add_argument('--snapshot', required=True, help='exact restore point ID')
+            cmd.add_argument('--cancel-upgrade', action='store_true', help='remove a pending FAT32 upgrade request on the restored copy')
         if name == 'reset':
             cmd.add_argument('--pristine', type=Path, required=True, help='trusted offline clean installation')
             cmd.add_argument('--keep-personal-files', action='store_true', help='copy ' + ', '.join(FOLDERS))
@@ -210,7 +226,7 @@ def main(argv=None):
             if args.output:
                 rollback(args.repo, key, args.output)
         elif args.command == 'rollback':
-            rollback(args.repo, args.snapshot, args.output)
+            rollback(args.repo, args.snapshot, args.output, args.cancel_upgrade)
         else:
             reset(args.source, args.pristine, args.repo, args.output, args.keep_personal_files)
         return 0
