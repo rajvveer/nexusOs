@@ -91,10 +91,6 @@ static int tally_end(int result) {
 static int checked_verify(const char* user, const char* password) {
     int r = tally_begin(user); return r != AURORA_AUTH_OK ? r : tally_end(aurora_auth_verify(user, password));
 }
-static int check_caller_password(const struct aurora_user* u, const char* password) {
-    int r = checked_verify(u->name, password);
-    return r == AURORA_AUTH_NO_PASSWORD ? AURORA_AUTH_OK : r;   /* an account without a password has nothing to prove */
-}
 /* verify for somebody who is neither root nor the account: right or wrong, no word about the state of the account. The try
  * is counted and takes as long as one at an account that has a password. */
 static int strangers_verify(const char* user, const char* password) {
@@ -241,9 +237,11 @@ static int cmd_verify(const char* name) {
 }
 static int cmd_passwd(const char* name) {
     struct aurora_user me, target; if (read_lines(2) || !caller(&me) || !aurora_user_find(name, &target) || !input[1][0]) return fail(AURORA_AUTH_INVALID);
-    bool self = me.uid == target.uid;
+    bool self = me.uid == target.uid && !strcmp(me.name, target.name);
     if (!self && !me.admin) return fail(AURORA_AUTH_DENIED);
-    int r = self && target.password == AURORA_PW_NONE ? AURORA_AUTH_OK : check_caller_password(&me, input[0]);
+    int r = checked_verify(me.name, input[0]);
+    /* Only initial setup of this very account accepts an empty current password. The tally lock serializes two attempts. */
+    if (self && !input[0][0] && r == AURORA_AUTH_NO_PASSWORD) r = AURORA_AUTH_OK;
     if (r != AURORA_AUTH_OK) return fail(r);
     if (!writable()) return fail(AURORA_AUTH_READONLY);
     char hash[512]; if (!aurora_make_hash(input[1], hash, sizeof(hash))) return fail(AURORA_AUTH_UNAVAILABLE);
@@ -254,7 +252,7 @@ static bool yes_no(const char* value) { return (value[0] == '0' || value[0] == '
 static int cmd_useradd(const char* name, const char* full, const char* admin) {
     struct aurora_user me; if (read_lines(2) || !caller(&me) || !valid_name(name) || !valid_text(full) || !yes_no(admin) || !input[1][0]) return fail(AURORA_AUTH_INVALID);
     if (!me.admin) return fail(AURORA_AUTH_DENIED);
-    int r = check_caller_password(&me, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
+    int r = checked_verify(me.name, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
     if (!writable()) return fail(AURORA_AUTH_READONLY);
     if (!lock_accounts()) return fail(AURORA_AUTH_UNAVAILABLE);
     /* no name that a user, a system account or a group has: the account's own group of that name would be the group (sudo, wheel, docker) */
@@ -284,7 +282,7 @@ static int cmd_useradd(const char* name, const char* full, const char* admin) {
 static int cmd_userdel(const char* name) {
     struct aurora_user me, target; if (read_lines(1) || !caller(&me) || !aurora_user_find(name, &target)) return fail(AURORA_AUTH_INVALID);
     if (!me.admin || me.uid == target.uid || target.uid == 0) return fail(AURORA_AUTH_DENIED);
-    int r = check_caller_password(&me, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
+    int r = checked_verify(me.name, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
     if (!writable()) return fail(AURORA_AUTH_READONLY);
     if (!lock_accounts()) return fail(AURORA_AUTH_UNAVAILABLE);
     char* passwd = slurp("/etc/passwd"); char* next = passwd ? without(passwd, name, NULL) : NULL;
@@ -296,9 +294,9 @@ static int cmd_userdel(const char* name) {
 static int cmd_admin(const char* name, const char* value) {
     struct aurora_user me, target; if (read_lines(1) || !caller(&me) || !yes_no(value) || !aurora_user_find(name, &target)) return fail(AURORA_AUTH_INVALID);
     bool on = value[0] == '1'; if (!me.admin || (me.uid == target.uid && !on)) return fail(AURORA_AUTH_DENIED);   /* no removing one's own rights */
-    int r = check_caller_password(&me, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
+    int r = checked_verify(me.name, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
     if (!writable()) return fail(AURORA_AUTH_READONLY);
-    if (on && target.password == AURORA_PW_NONE) return fail(AURORA_AUTH_NO_PASSWORD);   /* every program of such an account would be root without a question */
+    if (on && target.password == AURORA_PW_NONE) return fail(AURORA_AUTH_NO_PASSWORD);   /* require a password before promotion */
     if (!lock_accounts() || !set_member("sudo", 27, name, on)) return fail(AURORA_AUTH_UNAVAILABLE);
     wipe(); snprintf(message, sizeof(message), "%s %s an administrator\n", name, on ? "is now" : "is no longer"); return AURORA_AUTH_OK;
 }

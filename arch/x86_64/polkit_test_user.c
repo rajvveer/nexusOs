@@ -2,6 +2,7 @@
  * /nexus/init-as-root). It launches /usr/libexec/nexus-polkitd and exercises the broker and pkexec:
  *   - broker QUERY: an auth_admin action challenges; a "yes" action is authorized; an unknown one is denied;
  *   - broker CHECK with the right / wrong password: authorized / denied; a non-admin is denied an admin action;
+ *   - an administrator with an empty hash can sign in and set an initial password, but cannot authorize admin work;
  *   - the subject is bound to the connecting peer (SO_PEERCRED);
  *   - 40 silent connections of another user keep nobody waiting, and a request may come in pieces;
  *   - pkexec (through the broker) with the right password runs a program as root, without the caller's further
@@ -30,7 +31,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "aurora_auth.h"
+
 #define SOCK "/run/nexus-polkit.sock"
+#define FIRST_PW "firstPass5"
 #define NEXUS_PW "nexusPass1"
 #define ALICE_PW "alicePass2"
 #define LOCKB_PW "lockbPass3"   /* uid 1002, admin: locked out through the broker */
@@ -64,18 +68,19 @@ static void traps(void) {
     signal(SIGCHLD, SIG_IGN); signal(SIGXFSZ, SIG_IGN); signal(SIGALRM, SIG_IGN); sigprocmask(SIG_SETMASK, &all, NULL);
     setrlimit(RLIMIT_NOFILE, &files); setrlimit(RLIMIT_FSIZE, &grow); setrlimit(RLIMIT_AS, &memory);
 }
-/* nexus-auth verify USER as uid: its exit status (0: right password), 128 + N for signal N */
-static int run_auth(unsigned uid, const char* user, const char* password) {
+/* nexus-auth COMMAND USER as uid: its exit status, 128 + N for signal N. Input lacks the final newline. */
+static int auth_command(unsigned uid, const char* command, const char* user, const char* input) {
     int in[2]; if (pipe(in)) return -1;
     pid_t pid = fork(); if (pid < 0) return -1;
     if (pid == 0) {
         dup2(in[0], 0); close(in[0]); close(in[1]); if (setgroups(0, NULL) || setgid(uid) || setuid(uid)) _exit(126);
-        traps(); execl("/usr/libexec/nexus-auth", "nexus-auth", "verify", user, (char*)NULL); _exit(126);
+        traps(); execl(AURORA_HELPER, "nexus-auth", command, user, (char*)NULL); _exit(126);
     }
-    close(in[0]); (void)!write(in[1], password, strlen(password)); (void)!write(in[1], "\n", 1); close(in[1]);
+    close(in[0]); (void)!write(in[1], input, strlen(input)); (void)!write(in[1], "\n", 1); close(in[1]);
     int status; if (waitpid(pid, &status, 0) != pid) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
+static int run_auth(unsigned uid, const char* user, const char* password) { return auth_command(uid, "verify", user, password); }
 /* As the caller: the helper cannot be killed or stopped while it waits out a wrong password. */
 static int skip_delay(void) {
     if (setgroups(0, NULL) || setgid(1000) || setuid(1000)) return 1;
@@ -165,6 +170,16 @@ int main(int argc, char** argv) {
     /* alice (uid 1001) is not an administrator: an admin action is denied even with her correct password. */
     if (broker("CHECK 1001 org.nexus.network.configure " ALICE_PW "\n", out, sizeof(out)) || strcmp(out, "DENIED")) return fail(8);
     printf("[64] POLKIT PASS CHECK non-admin -> DENIED\n"); fflush(stdout);
+    /* A passwordless login does not grant administrative rights, even if a CHECK carries arbitrary text. */
+    if (run_auth(1005, "empty", "") != AURORA_AUTH_NO_PASSWORD) return fail(60);
+    if (broker_line("QUERY 1005 org.nexus.network.configure\n", out, sizeof(out)) || strcmp(out, "DENIED password-required")) return fail(61);
+    if (broker_line("CHECK 1005 org.freedesktop.policykit.exec \n", out, sizeof(out)) || strcmp(out, "DENIED password-required")) return fail(62);
+    if (broker_line("CHECK 1005 org.nexus.accounts.manage arbitrary\n", out, sizeof(out)) || strcmp(out, "DENIED password-required")) return fail(63);
+    if (broker("QUERY 1005 org.nexus.policy.query\n", out, sizeof(out)) || strcmp(out, "AUTHORIZED")) return fail(64);
+    if (run_pkexec(1005, 1005, "", out, sizeof(out)) != -1 || !strstr(out, "authentication failed")) return fail(65);
+    if (auth_command(1005, "passwd", "alice", "\n" FIRST_PW) != AURORA_AUTH_NO_PASSWORD) return fail(66);
+    if (run_auth(1001, "alice", ALICE_PW) != AURORA_AUTH_OK) return fail(67);
+    printf("[64] POLKIT PASS passwordless sign-in preserved, admin work denied by broker, pkexec and account helper\n"); fflush(stdout);
     /* Subject binding (SO_PEERCRED): a non-root client may only ask about its own uid. */
     pid_t asker = fork();
     if (asker == 0) {
@@ -232,6 +247,12 @@ int main(int argc, char** argv) {
     /* pkexec's fallback: stop the broker, so pkexec checks through the helper itself. */
     stop_broker(daemon);
     char msg[256];
+    if (run_pkexec(1005, 1005, "", msg, sizeof(msg)) != -1 || !strstr(msg, "authentication failed")) return fail(68);
+    if (auth_command(1005, "passwd", "empty", "\n") != AURORA_AUTH_INVALID) return fail(69);
+    if (auth_command(1005, "passwd", "empty", "\n" FIRST_PW) != AURORA_AUTH_OK) return fail(70);
+    if (auth_command(1005, "passwd", "empty", "\notherPass6") != AURORA_AUTH_WRONG) return fail(71);
+    if (run_pkexec(1005, 1005, FIRST_PW, msg, sizeof(msg)) != 0) return fail(72);
+    printf("[64] POLKIT PASS pkexec fallback denied until the account sets its own first password\n"); fflush(stdout);
     if (run_pkexec(1000, 1000, NEXUS_PW, msg, sizeof(msg)) != 0) { printf("[64] POLKIT fallback: %s\n", msg); return fail(30); }
     printf("[64] POLKIT PASS pkexec fallback (no broker) ran as root with the right password\n"); fflush(stdout);
     t0 = now(); space = 64 << 20;
@@ -252,6 +273,9 @@ int main(int argc, char** argv) {
     if (run_pkexec(1003, 1003, LOCKP_PW, msg, sizeof(msg)) != 0) { printf("[64] POLKIT lockp recovery: %s\n", msg); return fail(40); }
     if (tally("lockp") != 0) return fail(41);   /* a right password resets the count */
     daemon = start_broker(); if (daemon < 0) return fail(42);
+    if (broker("QUERY 1005 org.nexus.network.configure\n", out, sizeof(out)) || strcmp(out, "CHALLENGE")) return fail(73);
+    if (broker("CHECK 1005 org.nexus.network.configure " FIRST_PW "\n", out, sizeof(out)) || strcmp(out, "AUTHORIZED")) return fail(74);
+    printf("[64] POLKIT PASS new password required and accepted by broker\n"); fflush(stdout);
     if (broker_line("CHECK 1002 org.nexus.network.configure " LOCKB_PW "\n", out, sizeof(out)) || strcmp(out, "AUTHORIZED")) {
         printf("[64] POLKIT lockb recovery reply '%s'\n", out); return fail(43);
     }

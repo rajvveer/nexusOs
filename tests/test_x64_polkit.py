@@ -4,8 +4,8 @@ python -I tests/test_x64_polkit.py [WORK] [--smp N] [--tcg]
 
 A copy of out/apps64-ext4.img gets /usr/libexec/nexus-polkitd, /usr/bin/pkexec (04755 root), the shared password
 helper /usr/libexec/nexus-auth (04755 root), /sbin/init and /bin/pkexec-probe (both out/polkit_test_user.elf, 0755 -
-pkexec itself is the set-uid door), /etc/{passwd,group,shadow} with administrators 'nexus', 'lockb', 'lockp' (sudo)
-and a non-admin 'alice', and /nexus/init-as-root so init runs as root. The driver (arch/x86_64/polkit_test_user.c)
+pkexec itself is the set-uid door), /etc/{passwd,group,shadow} with administrators 'nexus', 'lockb', 'lockp', 'empty'
+(the last one has no password yet) and a non-admin 'alice', and /nexus/init-as-root so init runs as root. The driver (arch/x86_64/polkit_test_user.c)
 checks the broker's QUERY/CHECK decisions, the SO_PEERCRED subject binding, that silent connections of another user keep
 nobody waiting, that pkexec escalates to root only for an administrator with the right password, and that both the broker and pkexec's no-broker fallback go through
 nexus-auth: 5 wrong passwords (2 s each) lock the account, the 6th attempt is refused even with the right password,
@@ -46,14 +46,15 @@ shutil.copyfile(OUT / 'apps64-ext4.img', disk)
 staged = WORK / 'staged'; staged.mkdir(exist_ok=True)
 ACCOUNTS = (   # name, uid, admin, password, salt
     ('nexus', 1000, True, 'nexusPass1', 'NexusSaltValue12'), ('alice', 1001, False, 'alicePass2', 'AliceSaltValue34'),
-    ('lockb', 1002, True, 'lockbPass3', 'LockBSaltValue56'), ('lockp', 1003, True, 'lockpPass4', 'LockPSaltValue78'))
+    ('lockb', 1002, True, 'lockbPass3', 'LockBSaltValue56'), ('lockp', 1003, True, 'lockpPass4', 'LockPSaltValue78'),
+    ('empty', 1005, True, '', ''))
 files = {
     'passwd': 'root:x:0:0:root:/root:/bin/bash\n' + ''.join(f'{n}:x:{u}:{u}:{n}:/home/{n}:/bin/bash\n' for n, u, _, _, _ in ACCOUNTS)
               + 'yves:x:1004:1004:yves:/home/yves:/bin/bash\n',
     'group': 'root:x:0:\nshadow:x:42:\nsudo:x:27:' + ','.join(n for n, _, a, _, _ in ACCOUNTS if a) + ',yves\n'
              + ''.join(f'{n}:x:{u}:\n' for n, u, _, _, _ in ACCOUNTS) + 'yves:x:1004:\n',
     'shadow': 'root:%s:20000:0:99999:7:::\n' % sha512_crypt('rootSecret8', 'RootSaltValue123')
-              + ''.join('%s:%s:20000:0:99999:7:::\n' % (n, sha512_crypt(p, s)) for n, _, _, p, s in ACCOUNTS)
+              + ''.join('%s:%s:20000:0:99999:7:::\n' % (n, sha512_crypt(p, s) if p else '') for n, _, _, p, s in ACCOUNTS)
               + 'yves:$y$j9T$F5Jx5fExrKuPp53xLKQ..1$X3DX6M94c7o.9agCG9G317fhZg9SqC.5i5rd.RhAtQ7:20000:0:99999:7:::\n',
 }
 for name, text in files.items(): (staged / name).write_text(text, newline='\n')
