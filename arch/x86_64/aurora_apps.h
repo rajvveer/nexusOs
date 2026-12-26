@@ -13,6 +13,7 @@ int monitor_app_open(void);                 /* aurora_monitor.c */
 int photos_app_open(const char* path);      /* aurora_photos.c: a picture, a folder, or NULL: all pictures */
 int software_app_open(const char* argument); /* aurora_software.c: --updates */
 int package_app_open(const char* path);     /* aurora_package.c: a .deb file */
+int fork_app_open(void);                    /* aurora_fork.c */
 int home_app_open(void);                    /* aurora_home.c */
 int about_app_open(void), help_app_open(void);      /* aurora_help.c */
 int player_app_open(int argc, char** argv);  /* aurora_player.c: films and music */

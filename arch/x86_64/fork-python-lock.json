@@ -1,0 +1,16 @@
+[
+  {
+    "name": "libpython3.13-minimal",
+    "version": "3.13.5-2+deb13u5",
+    "url": "https://deb.debian.org/debian/pool/main/p/python3.13/libpython3.13-minimal_3.13.5-2+deb13u5_amd64.deb",
+    "sha256": "a4aa6a9a8c77f87bfe545e1d14ec42c001d189ace90e3aa75deec882b39dee49",
+    "bytes": 863168
+  },
+  {
+    "name": "python3.13-minimal",
+    "version": "3.13.5-2+deb13u5",
+    "url": "https://deb.debian.org/debian/pool/main/p/python3.13/python3.13-minimal_3.13.5-2+deb13u5_amd64.deb",
+    "sha256": "c1fda9e7b1bf15b2fa75a238d8a8710e142fe14c722fc650c5fc614f078c9073",
+    "bytes": 2224552
+  }
+]
