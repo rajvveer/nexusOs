@@ -281,6 +281,17 @@ static const char* root_place(const char* path, char* full) {
     if (rest[0]) { if (full[1]) strcat(full, "/"); strcat(full, rest); }
     return full;
 }
+/* A tmpfs file bind follows its inode. Refresh by inode and generation even after unlink, using
+ * the name of the mount point for the caller's path. Neither tmpfs lookup nor refresh sleeps. */
+static int target_lookup(const struct target* t, fat32_file_t* out) {
+    if (!t->m->file_pin) return fs_lookup(t->fs, t->rest, t->root ? t->name : NULL, out);
+    if (!t->root) return -20;
+    if (t->fs->dead) return -5;
+    *out = t->m->file_pin->disk;
+    int error = t->fs->ops->refresh(t->fs, out);
+    if (!error) stamp(t->fs, out, t->name);
+    return error;
+}
 /* ---- fat32_* / disk_* routing ---- */
 bool mnt_lookup(const char* path, fat32_file_t* out) {
     TARGET(t, false);
@@ -292,14 +303,14 @@ bool mnt_lookup(const char* path, fat32_file_t* out) {
         if (t.root) { strncpy(out->name, t.name, FAT32_LFN_MAX); out->name[FAT32_LFN_MAX] = 0; }
         return true;
     }
-    return fs_lookup(t.fs, t.rest, t.root ? t.name : NULL, out) == 0;
+    return target_lookup(&t, out) == 0;
 }
 int mnt_lookup_status(const char* path, fat32_file_t* out) {
     TARGET(t, -12);
     if (!translate(path, &t)) { int r = disk_lookup_status(path, out); if (!r) out->mount = 0; return r; }
     if (t.virtual_path) return -2;
     if (!t.fs) { int r = disk_lookup_status(t.full, out); if (!r) { out->mount = 0; if (t.root) strcpy(out->name, t.name); } return r; }
-    int error = fs_lookup(t.fs, t.rest, t.root ? t.name : NULL, out);
+    int error = target_lookup(&t, out);
     return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : t.fs->ops && (t.fs->ops->flags & MOUNT_FUSE) ? error : -5;   /* a daemon's own words (ENOTCONN: it is gone) */
 }
 int mnt_refresh_file(fat32_file_t* file) {
@@ -912,6 +923,7 @@ static void entry_free(struct mount* m) {
     if (id_cache[m->id & 255] == m) id_cache[m->id & 255] = NULL;
     if (m->pid_view) pid_namespace_release(m->pid_view);   /* Linux: the procfs instance's pid namespace */
     proc_pin_release(m->ns_pin);
+    if (m->file_pin) memory_file_release(m->file_pin);
     if (m->part) { if (m->part->holders) m->part->holders--; block_put(m->part->dev); }
     arena_free((uint64_t)m, sizeof(*m));
 }
@@ -924,6 +936,7 @@ static struct mount* clone_entry(const struct mount* from) {
     if (c->bound) c->bound->sb_users++;
     if (c->pid_view) pid_namespace_retain(c->pid_view);
     proc_pin_retain(c->ns_pin);
+    if (c->file_pin) memory_file_retain(c->file_pin);
     return c;
 }
 static void link_before(struct mnt_namespace* ns, struct mount* m, struct mount* next) {   /* next: NULL = at the end */
@@ -991,9 +1004,11 @@ static void unmount_from(struct mnt_namespace* ns, struct mount* m, bool force) 
     char* path __attribute__((cleanup(kpath_cleanup))) = created ? kpath_alloc() : NULL;   /* (without memory that directory stays behind) */
     if (path) strcpy(path, m->path);
     if (sb == m || (ns == &init_mntns && !m->virtual_mount)) { vga_print("[64] MOUNT unmounted "); vga_print(m->path); vga_print("\n"); }
+    bool collect = m->file_pin && m->file_pin->disk.detached && m->file_pin->references == 2;   /* inode and last bind */
     unlink_entry(m); leave_group(m); m->master = 0;
     if (sb == m) { m->orphan = true; m->next = orphans; orphans = m; } else entry_free(m);
     if (sb) sb_put(sb, force);
+    if (collect && !stopping) disk_orphan_collect();   /* only after the mount has left: collection may sleep */
     fat32_file_t gone;
     if (path && !mount_path(path) && !mnt_detach_path(path, &gone) && gone.detached) mnt_dispose_file(&gone);   /* udisks-style mount point under /media/<user> */
 }
@@ -1377,6 +1392,17 @@ static struct mount* bind_entry(const char* source, struct mount* from, uint64_t
                 struct mount* fs = from->ops ? mount_superblock(from) : NULL;
                 if (fs) { m->bound = fs; m->ops = fs->ops; m->dev_number = fs->dev_number; fs->sb_users++; strcpy(m->type, fs->type); strcpy(m->options, fs->options); }
                 else { m->dev_number = 1; strcpy(m->type, disk_posix() ? "ext4" : "vfat"); }
+                /* bubblewrap binds a temporary file and immediately unlinks it. tmpfs keeps an
+                 * unlinked regular inode while its cache is held (tmpfs.c t_cache, disk_inode_live). */
+                if (!directory && fs && fs->ops == &tmpfs_mount_ops) {
+                    fat32_file_t file;
+                    if ((*error = fs_lookup(fs, inner, NULL, &file))) { entry_drop(m); return NULL; }
+                    if ((file.mode & S_IFMT) == S_IFREG) {
+                        m->file_pin = fs->ops->cache(fs, &file, true);
+                        if (!m->file_pin) { *error = -12; entry_drop(m); return NULL; }
+                        memory_file_retain(m->file_pin);
+                    }
+                }
                 m->flags = from->flags & COPIED_FLAGS;
             }
             strcpy(m->subdir, inner); m->lock_flags = from->lock_flags;
