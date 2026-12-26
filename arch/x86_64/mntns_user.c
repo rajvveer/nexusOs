@@ -264,10 +264,21 @@ static void bwrap_sequence(void) {
         snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", all); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", host); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 28);
         CHILD(access("/newroot/etc/hosts", F_OK) == 0 && access("/newroot/host/bin/mntns64", X_OK) == 0, 29);
         CHILD(umount2("/newroot/host", MNT_DETACH) == 0 && close(old) == 0 && close(new) == 0 && close(all) == 0 && close(etc) == 0 && close(up) == 0 && close(target) == 0 && close(host) == 0, 30);
+        /* bubblewrap --ro-bind-data: the temporary file goes away before the second pivot. A bind of
+         * the bind must still see the original inode, even after the old name has been used again. */
+        char info[32];
+        CHILD(wr("/bindfile", "original") == 0 && wr("/newroot/.info", "covered") == 0 && wr("/newroot/.copy", "base") == 0, 31);
+        CHILD(mount("/bindfile", "/newroot/.info", NULL, MS_BIND, NULL) == 0 &&
+              mount(NULL, "/newroot/.info", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0, 32);
+        CHILD(unlink("/bindfile") == 0 && rd("/newroot/.info", info, sizeof info) == 8 && !strcmp(info, "original"), 33);
+        CHILD(wr("/bindfile", "replacement") == 0 && mount("/newroot/.info", "/newroot/.copy", NULL, MS_BIND, NULL) == 0, 34);
+        CHILD(umount2("/newroot/.info", MNT_DETACH) == 0 && rd("/newroot/.info", info, sizeof info) == 7 && !strcmp(info, "covered"), 35);
         CHILD(umount2("/oldroot", MNT_DETACH) == 0, 13);
         CHILD(access("/oldroot/nexus", F_OK) == -1, 14);
         CHILD(chdir("/newroot") == 0 && pivot(".", ".") == 0 && umount2(".", MNT_DETACH) == 0 && chdir("/") == 0, 15);
         CHILD(access("/usr/mntns64", X_OK) == 0 && access("/newroot", F_OK) == -1, 16);
+        CHILD(rd("/.copy", info, sizeof info) == 8 && !strcmp(info, "original") && wr("/.copy", "bad") == -EROFS, 36);
+        CHILD(umount2("/.copy", MNT_DETACH) == 0 && rd("/.copy", info, sizeof info) == 4 && !strcmp(info, "base"), 37);
         char b[64]; int fd = open("/dev/zero", O_RDONLY); CHILD(fd >= 0 && read(fd, b, 4) == 4 && !b[0], 17);
         CHILD(rd("/proc/self/stat", b, sizeof b) > 0, 18);
         /* the new root is the namespace's own: setns leads to it, and only a chroot forbids another user namespace (bwrap makes one here) */
