@@ -982,6 +982,16 @@ static int thread_read(struct proc* p, struct thread* th, uint64_t buffer, uint6
 }
 
 /* ---- the descriptor ---- */
+/* The counters of BINDER_WRITE_READ say which commands have run and what has been delivered. Storing them must not fail for want of
+ * a free page: native_dispatch runs a call that did again, from the old counters. So this waits for the page itself. */
+static bool counters_store(uint64_t address, const struct binder_write_read* bwr) {
+    uint64_t starved = task_starved(); task_set_starved(0);   /* a page the read or write itself is to run again for */
+    while (!accessible(address, sizeof(*bwr), true)) {
+        if (!task_starved()) return false;
+        task_set_starved(0); if (!user_touch(address, sizeof(*bwr), true)) return false;
+    }
+    task_set_starved(starved); return !copy_to_user((void*)address, bwr, sizeof(*bwr));
+}
 static int binder_ioctl(void* object, uint64_t command, uint64_t argument, uint64_t flags) {
     struct proc* p = object;
     struct thread* th = get_thread(p); if (!th) return -12;
@@ -992,9 +1002,10 @@ static int binder_ioctl(void* object, uint64_t command, uint64_t argument, uint6
         struct binder_write_read bwr;
         if (!accessible(argument, sizeof(bwr), true) || copy_from_user(&bwr, (const void*)argument, sizeof(bwr))) { result = -14; break; }
         if (bwr.write_size) result = thread_write(p, th, bwr.write_buffer, bwr.write_size, &bwr.write_consumed);
+        if (!result && bwr.write_size && bwr.read_size && !counters_store(argument, &bwr)) result = -14;   /* the read may wait for long */
         if (!result && bwr.read_size) result = thread_read(p, th, bwr.read_buffer, bwr.read_size, &bwr.read_consumed, (flags & 0x800) != 0);
         else if (result) bwr.read_consumed = 0;
-        if (copy_to_user((void*)argument, &bwr, sizeof(bwr))) result = -14;
+        if (!counters_store(argument, &bwr)) result = -14;
         break;
     }
     case BINDER_SET_MAX_THREADS: {

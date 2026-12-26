@@ -1327,6 +1327,7 @@ int64_t pipe_splice(struct pipe_end* in, struct pipe_end* out, uint64_t length, 
 int64_t pipe_peek_user(struct pipe_end* end, uint64_t address, uint64_t count);   /* pipe.c: copy without consuming */
 void pipe_consume(struct pipe_end* end, uint64_t count);
 unsigned pipe_room(struct pipe_end* end);
+bool pipe_busy(struct pipe_end* end); void pipe_hold(struct pipe_end* end, bool on);   /* pipe.c: another thread's splice has this end; take it or give it back */
 int64_t mqueue_call(struct registers* r);                                    /* mqueue.c: mq_open .. mq_getsetattr */
 bool mqueue_path(const char* path);                                          /* /dev/mqueue/<name> */
 int mqueue_lookup(const char* name);
