@@ -3308,6 +3308,12 @@ static int directory_change(uint64_t directory, uint64_t address, bool create, u
     unsigned dot = dot_leaf(path); if (!create && dot) return dot == 1 ? -22 : -39;
     unsigned length = strlen(path); while (length > 1 && path[length - 1] == '/') path[--length] = 0;
     if ((result = path_at(directory, path, false)) || (result = create ? landlock_make(path, 0040000) : landlock_remove(path, true))) return result;
+    /* mkdirat on an existing virtual name must report EEXIST before checking for a read-only mount.
+     * Disk lookup deliberately skips procfs and sysfs, including their bind mounts. */
+    if (create && proc_path(path)) {
+        struct linux_stat st;
+        if (!proc_path_stat(path, false, &st)) return -17;
+    }
     KPATH_VIEW(view, -12); const char* v = mount_virtual_path(path, view);   /* also through a container's sysfs or cgroup2 mount */
     if (CG_PATH(v) || cgroupfs_path(v)) {
         if (v != path && mount_path_readonly(path)) return -30;

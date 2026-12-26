@@ -192,11 +192,12 @@ struct credentials* credentials_clone(struct credentials* source, bool new_user_
         copy->groups->references++;
     }
     if (new_user_namespace) {
+        /* A full ancestor also blocks a nested namespace whose IDs have not been mapped yet. */
+        if (source->space->depth >= 32 || !namespace_room(source->space, source->uid[1])) { *error = -28; goto failed; }   /* ENOSPC (since Linux 4.9) */
         uint32_t mapped;
         if (!map_id(source->space, false, source->uid[1], false, &mapped) || !map_id(source->space, true, source->gid[1], false, &mapped)) {
             *error = -1; goto failed;
         }
-        if (source->space->depth >= 32 || !namespace_room(source->space, source->uid[1])) { *error = -28; goto failed; }   /* ENOSPC (since Linux 4.9) */
         struct user_namespace* space = (void*)page_alloc(); if (!space) goto failed;
         space->parent = copy->space; space->references = 1; space->depth = source->space->depth + 1;
         space->owner = source->uid[1]; space->id = ++next_namespace; space->limit = 0x7FFFFFFFU; space->below = 0;

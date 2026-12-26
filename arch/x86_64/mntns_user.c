@@ -200,6 +200,11 @@ static void container_root(void) {
         CHILD(wr("/tmp/c/marker", "container") == 0, 8);
         CHILD(mount("proc", "/tmp/c/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 9);
         CHILD(mount("/proc/sys", "/tmp/c/proc/sys", NULL, MS_BIND, NULL) == 0 && mount(NULL, "/tmp/c/proc/sys", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0, 10);
+        /* Like bubblewrap, ensure a directory exists even after its parent or the name itself was mounted read-only. */
+        int procdir = open("/tmp/c/proc", O_DIRECTORY | O_PATH | O_CLOEXEC);
+        CHILD(procdir >= 0 && mkdirat(procdir, "sys", 0755) == -1 && errno == EEXIST, 31);
+        CHILD(mkdirat(procdir, "sys/kernel", 0755) == -1 && errno == EEXIST, 32);
+        CHILD(mkdirat(procdir, "sys/no-such-dir", 0755) == -1 && errno == EROFS && close(procdir) == 0, 33);
         CHILD(mount("sysfs", "/tmp/c/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 11);
         CHILD(mount("cgroup2", "/tmp/c/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 12);
         CHILD(mount("tmpfs", "/tmp/c/dev", "tmpfs", MS_NOSUID, "mode=755,size=65536k") == 0, 13);

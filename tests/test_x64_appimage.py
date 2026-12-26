@@ -161,6 +161,8 @@ try:
     want('fp-export', r'^rc=0 bundle=\d+', 'flatpak build-export (runtime + app) and build-bundle')
     want('fp-runtime', r'^rc=0', 'flatpak install of the runtime from a local file:// repo')
     want('fp-app', r'^rc=0', 'flatpak install --bundle')
+    if "bwrap: Can't create file /proc:" in probes.get('fp-app', ''):
+        failures.append('Flatpak installed the bundle but bubblewrap could not set up /proc')
     want('fp-run', r'^rc=0 flatpak-hello uid=0 pid=\d+ self=\d+ app=org\.nexustest\.Hello', 'flatpak run as root (bubblewrap sandbox)')
     want('fp-run-user', r'^rc=0 flatpak-hello uid=1000 pid=\d+ self=\d+ app=org\.nexustest\.Hello', 'flatpak run as uid 1000 (unprivileged bubblewrap: user namespace)')
     enosys = sorted(set(re.findall(r'ENOSYS syscall=(\S+)', log)))
