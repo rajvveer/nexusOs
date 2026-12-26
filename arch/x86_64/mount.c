@@ -1317,11 +1317,13 @@ static int mount_filesystem(const struct mount_ops* ops, struct block_partition*
         } else if (!(ops->flags & MOUNT_FUSE)) return -1;   /* EPERM */
     }
     struct linux_stat st;
-    if (!stat_path(target, &st)) return -2;
-    if ((st.mode & S_IFMT) != S_IFDIR) return -20;
-    if (is_virtual) return mount_virtual(source, target, type, flags, data);
-    struct mount* m = new_entry(); char* options = kalloc(4096);   /* overlay layer lists run long (Linux: a page) */
-    int error = !m || !options ? -12 : part && part->dev->removed ? -6 : part && part->holders ? -16 : 0;   /* (creating the directory slept) */
+    int error = !stat_path(target, &st) ? -2 : (st.mode & S_IFMT) != S_IFDIR ? -20 : 0;
+    if (is_virtual) return error ? error : mount_virtual(source, target, type, flags, data);
+    struct mount* m = NULL; char* options = NULL;
+    if (!error) {
+        m = new_entry(); options = kalloc(4096);   /* overlay layer lists run long (Linux: a page) */
+        error = !m || !options ? -12 : part && part->dev->removed ? -6 : part && part->holders ? -16 : 0;   /* (creating the directory slept) */
+    }
     if (!error) {
         m->ops = ops; m->flags = flags & ~(MS_REMOUNT | MS_BIND | MS_MOVE | MS_REC | MS_SILENT | MS_PROPAGATION | MS_KERNMOUNT);
         if (flags & MS_STRICTATIME) strictatime_used = true;

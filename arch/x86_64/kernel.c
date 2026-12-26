@@ -1397,7 +1397,7 @@ struct open_file {
                                                          * is given out again names nobody), and the kernel's real and effective user
                                                          * ID of the caller who said so (Linux fown_struct) */
     uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: 1 thread, 2 process, 3 group; F_SETSIG, F_SET_RW_HINT (kept) */
-    uint8_t user;            /* user_records[] */
+    struct record_user* user;   /* descriptor_room: whose record this is */
     uint16_t socket_mode;   /* fchmod of a socket: 0100000 | mode, 0 as created (0777) */
     char path[FAT32_PATH_MAX];
 };
@@ -1550,17 +1550,33 @@ int fd_description_path(struct open_file* f, char* result, unsigned capacity) {
     unsigned size = strlen(text), extra = strlen(tail); if (size + extra >= capacity) return -36;
     memcpy(result, text, size); memcpy(result + size, tail, extra + 1); return (int)(size + extra);
 }
-/* Each record of `files` (a description, or a descriptor that shares one) is a page, so their number is limited: without
+/* Each record of `files` (a description, or a descriptor that shares one) takes whole pages. Their number is limited: without
  * CAP_SYS_ADMIN to fs.file-max, a tenth of the memory (Linux files_init), and one user to half of that, so that nobody can
  * leave the others without descriptors. ENFILE above it. */
-static uint32_t file_records, user_records[256];   /* the second by the low byte of the real user id */
+struct record_user { struct record_user* next; uint32_t uid, records; };   /* by the real user id; gone with its last record */
+static struct record_user* record_users; static uint32_t file_records;
 static bool prune_pending; static void descriptors_prune(void);
 uint64_t fd_records_max(void) { return memory_total_pages() / 10; }
+static struct record_user* record_user_find(uint32_t uid) {   /* the one found comes to the front: the next call is mostly the same user's */
+    for (struct record_user** link = &record_users; *link; link = &(*link)->next) if ((*link)->uid == uid) {
+        struct record_user* user = *link; *link = user->next; user->next = record_users; return record_users = user;
+    }
+    return NULL;
+}
+static void record_user_put(struct record_user* user) {
+    if (--user->records) return;
+    struct record_user** link = &record_users; while (*link != user) link = &(*link)->next;
+    *link = user->next; kfree(user, sizeof(*user));
+}
+static bool descriptors_full(uint64_t limit) {
+    if (file_records < limit / 2) return false;
+    struct record_user* user = record_user_find(credentials_kernel_id(credentials_current(), false, 0));
+    return file_records >= limit || (user && user->records >= limit / 2);
+}
 static bool descriptor_room(void) {
-    uint64_t limit = fd_records_max(); if (file_records < limit / 2) return true;
-    if (prune_pending) descriptors_prune();   /* closed ones still count */
-    return (file_records < limit && user_records[(uint8_t)credentials_kernel_id(credentials_current(), false, 0)] < limit / 2) ||
-           credentials_capable(credentials_current(), NULL, 21);
+    uint64_t limit = fd_records_max(); if (!descriptors_full(limit)) return true;
+    if (prune_pending) { descriptors_prune(); if (!descriptors_full(limit)) return true; }   /* closed ones counted too (a walk over all records: only at a limit) */
+    return credentials_capable(credentials_current(), NULL, 21);
 }
 static struct open_file* descriptor_new(int number) {
     if (!active_descriptors) panic("descriptor allocation without table");
@@ -1573,8 +1589,13 @@ static struct open_file* descriptor_new(int number) {
     }
     /* (dead descriptions are freed by descriptors_prune: a walk over all of them for one to reuse cost O(n) per call) */
     struct open_file* f = (void*)arena_alloc(sizeof(struct open_file)); if (!f) return NULL;   /* (zeroed pages) */
+    uint32_t uid = credentials_kernel_id(credentials_current(), false, 0); struct record_user* user = record_user_find(uid);
+    if (!user) {
+        if (!(user = kalloc(sizeof(*user)))) { arena_free((uint64_t)f, sizeof(*f)); return NULL; }
+        *user = (struct record_user){record_users, uid, 0}; record_users = user;
+    }
     f->next = files; files = f;
-    f->user = (uint8_t)credentials_kernel_id(credentials_current(), false, 0); file_records++; user_records[f->user]++;
+    f->user = user; user->records++; file_records++;
     f->fd = number; f->open = true; f->references = 1; f->id = ++descriptor_id; f->table = table;
     if ((unsigned)number < FD_INDEX_SLOTS) table->slots[number] = f; else table->big[number - FD_INDEX_SLOTS] = f;
     f->owner_uid = credentials_kernel_id(credentials_current(), false, 1); f->owner_gid = credentials_kernel_id(credentials_current(), true, 1);
@@ -1768,7 +1789,7 @@ static void descriptors_prune(void) {
     struct open_file** link = &files;
     while (*link) {
         struct open_file* f = *link;
-        if (!f->open && !f->references && !f->releasing) { *link = f->next; file_records--; user_records[f->user]--; arena_free((uint64_t)f, sizeof(struct open_file)); }
+        if (!f->open && !f->references && !f->releasing) { *link = f->next; file_records--; record_user_put(f->user); arena_free((uint64_t)f, sizeof(struct open_file)); }
         else link = &f->next;
     }
 }
@@ -2052,7 +2073,7 @@ struct descriptor_table* fd_table_clone(struct descriptor_table* source, bool sh
     }
     struct descriptor_table* table = fd_table_new(false); if (!table) return NULL;
     struct descriptor_table* saved = active_descriptors; active_descriptors = table;
-    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == source) {
+    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == source && descriptor_in(source, f->fd) == f) {   /* (one entry per number, or a copy would be out of the index) */
         struct open_file* copy = descriptor_room() ? descriptor_new(f->fd) : NULL;
         if (!copy) { active_descriptors = saved; fd_table_release(table); return NULL; }
         copy->description = f->description ? f->description : f; copy->references = 0;

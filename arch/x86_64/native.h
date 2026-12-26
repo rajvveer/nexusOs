@@ -654,7 +654,8 @@ uint64_t task_net_namespace(void);    /* the calling thread's network namespace:
 /* PR_NEXUS_NET_SHADOW (prctl 0x4E585302, 1 = set, 0 = get): the process and its descendants change no network
  * configuration - their netlink/ioctl/sysctl changes succeed without effect (netlink.c). The Android container's
  * init gets it (android_user.c): Android configures "its" interface like a phone in the desktop's own stack. It covers
- * the initial network namespace only: in one of its own such a process configures the real thing (netns.h). */
+ * the initial network namespace only: in one of its own such a process configures the real thing (netns.h).
+ * Its terminals and abstract socket names stay separate in either case (pty.c, ipc.c). */
 #define PR_NEXUS_NET_SHADOW 0x4E585302
 bool task_net_shadow(void);           /* set, and the network code works in the initial namespace: do not apply */
 bool task_net_shadowed(void);         /* set */
