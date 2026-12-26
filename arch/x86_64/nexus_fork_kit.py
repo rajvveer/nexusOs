@@ -96,11 +96,12 @@ def assemble(folder, apt, desk):
         for item in ('build', 'nexus_fork', 'nexus_fork_package', 'nexus_fork_ui', 'nexus_fork_card', 'nexus_workspace',
                      'nexus_ghost', 'nexus_ghost_api', 'nexus_ghost_model', 'nexus_ghost_guide',
                      'nexus_ghost_consent', 'nexus_ghost_preview', 'nexus_ghost_ocr',
-                     'nexus_ghost_live', 'nexus_ghost_live_ui', 'nexus_ghost_dictate'):
+                     'nexus_ghost_live', 'nexus_ghost_live_ui', 'nexus_ghost_dictate',
+                     'nexus_ghost_float', 'nexus_ghost_glass', 'nexus_ghost_surface'):
             path = dest / 'arch/x86_64' / (item + '.py')
             path.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(HERE / path.name, path)
-        for name in ('userland/fatput.py', 'tests/overlay_stage.py', 'tests/qmp_local.py', 'docs/NEXUS_FORK.md',
+        for name in ('arch/x86_64/nexus_ghost_glass.png', 'userland/fatput.py', 'tests/overlay_stage.py', 'tests/qmp_local.py', 'docs/NEXUS_FORK.md',
                      'docs/NEXUS_GHOST.md',
                      'docs/FORK_PILOT.md', 'LICENSE', 'arch/x86_64/uacpi/LICENSE', 'arch/x86_64/firmware/LICENSE.r8169'):
             path = dest / name
@@ -118,6 +119,7 @@ def assemble(folder, apt, desk):
             'For Groq, extract the folder and open Start Ghost with Groq.cmd.\n'
             'Keep the suggested GPT-OSS 120B model. Qwen 3.8 27B handles screens.\n'
             'Enter your own key, choose Use API model, then Demo and Ghost Live.\n'
+            'Drag the glass bar by its header. Minimize with the minus icon or tap the compact pill to reopen.\n'
             'In the floating bar try calculator kholo, workspace 2 or Terminal kaha hai.\n'
             'Run can send your goal and up to five guest frames to your provider in 30s.\n'
             'Desktop navigation can run immediately. Review clicks, edits and model actions.\n'

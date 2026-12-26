@@ -28,6 +28,7 @@ HOST = {   # name: (seconds allowed, command)
     'ghost-permission': (90, ['test_nexus_ghost_consent.py']), 'ghost-guide': (90, ['test_nexus_ghost_preview.py']),
     'ghost-bridge': (90, ['test_nexus_ghost.py']), 'ghost-ocr': (90, ['test_nexus_ghost_ocr.py']),
     'ghost-controls': (90, ['test_nexus_ghost_guide.py']),
+    'ghost-position': (90, ['test_nexus_ghost_float.py']), 'ghost-glass': (90, ['test_nexus_ghost_glass.py']),
     'ghost-dictation': (90, ['test_nexus_ghost_dictate.py']),
     'ghost-live': (90, ['test_nexus_ghost_live.py']), 'ghost-bar': (90, ['test_nexus_ghost_live_ui.py']),
     'upgrade-restore': (300, ['test_upgrade_restore_point.py']),
