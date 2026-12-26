@@ -141,6 +141,40 @@ static int bounds(void) {
     if (read(received, &byte, 1) != 1 || (unsigned char)byte != 11 || close(received) || close(pair[0]) || close(pair[1])) return 88;
     return 0;
 }
+/* A user whose queues hold more than his share of the memory: each of his sockets still passes one small message, a record that
+ * is too large for that waits (EAGAIN, no POLLOUT) until the queues are gone, and another user is not affected. */
+static int share(void) {
+    enum { MOST = 480 }; static int hog[MOST][2]; int pair[2], stream[2], count = 0, status = 0; struct pollfd p = {0, POLLOUT, 0};
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) || socketpair(AF_UNIX, SOCK_STREAM, 0, stream)) return 90;
+    p.fd = pair[0]; ssize_t queued = 0;
+    while (count < MOST && queued != 1) {   /* one byte costs a page */
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, hog[count])) return 91;
+        queued = fill(hog[count][0], 1); if (queued > 1) queued = fill(hog[count][1], 1); count++; if (queued < 0) return 92;
+    }
+    if (queued != 1) printf("[64] IPC SHARE not reached with %d socket pairs (more memory than this test is made for)\n", count);
+    else {
+        if (poll(&p, 1, 0) != 1 || send(pair[0], block, 5000, MSG_DONTWAIT) != -1 || errno != EAGAIN || poll(&p, 1, 0) != 0) return 93;
+        if (send(pair[0], block, 1000, MSG_DONTWAIT) != 1000 || send(pair[0], block, 1, MSG_DONTWAIT) != -1 || errno != EAGAIN || poll(&p, 1, 0) != 0) return 94;
+        if (drain(pair[1]) != 1000 || poll(&p, 1, 0) != 1) return 95;
+        ssize_t part = send(stream[0], block, 100000, MSG_DONTWAIT); if (part < 1000 || part > 4096 || drain(stream[1]) != part) return 96;
+    }
+    if (!geteuid()) {
+        pid_t child = fork(); if (child < 0) return 97;
+        if (!child) { int own[2]; _exit(setgid(65534) || setuid(65534) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, own) || send(own[0], block, 100000, MSG_DONTWAIT) != 100000 ? 1 : 0); }
+        if (waitpid(child, &status, 0) != child || status) return 97;
+    }
+    pid_t child = fork(); if (child < 0) return 98;
+    if (!child) {   /* waits for the share, and is woken when the queues go */
+        for (int i = 0; i < count; i++) { close(hog[i][0]); close(hog[i][1]); }
+        _exit(send(pair[0], block, 5000, MSG_NOSIGNAL) == 5000 ? 0 : 1);
+    }
+    struct timespec pause = {0, 100000000}; nanosleep(&pause, NULL);
+    for (int i = 0; i < count; i++) if (close(hog[i][0]) || close(hog[i][1])) return 99;
+    if (waitpid(child, &status, 0) != child || status || drain(pair[1]) != 5000 || poll(&p, 1, 0) != 1) return 100;
+    queued = fill(stream[0], 1000); if (queued < 50000 || drain(stream[1]) != queued) return 101;
+    if (close(pair[0]) || close(pair[1]) || close(stream[0]) || close(stream[1])) return 102;
+    return 0;
+}
 int main(void) {
     int pair[2], yes = 1;
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return 1;
@@ -212,6 +246,7 @@ int main(void) {
     }
     int timeout_status = timeouts(); if (timeout_status) return timeout_status;
     if ((timeout_status = bounds())) return timeout_status;
+    if ((timeout_status = share())) return timeout_status;
     puts("[64] IPC ALL PASSED: records/streams, credentials, rights, shared offsets, dup/fcntl, EOF, cycle cleanup, timeouts and bounded queues");
     return 0;
 }

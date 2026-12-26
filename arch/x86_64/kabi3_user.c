@@ -1019,6 +1019,17 @@ static void test_splice(void) {
     CHECK(splice(p[0], NULL, q[1], NULL, 64, 0) == 8 && read(q[0], in, 8) == 8 && !memcmp(in, "vmsplice", 8));
     close(p[1]); CHECK(splice(p[0], NULL, q[1], NULL, 1, 0) == 0);
     close(p[0]); close(q[0]); close(q[1]); close(fd); unlink(path);
+    /* a splice waits for room in a socket: the bytes are its own, another reader neither gets nor loses any */
+    int s[2]; CHECK(pipe2(p, O_NONBLOCK) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, s) == 0 && write(p[1], "splice me", 9) == 9);
+    char full[1000] = {0}; long queued = 0, got = 0; ssize_t n; while ((n = send(s[0], full, sizeof(full), MSG_DONTWAIT)) > 0) queued += n;
+    struct pollfd readable = {p[0], POLLIN, 0}; CHECK(poll(&readable, 1, 0) == 1);
+    pid_t splicer = fork(); if (!splicer) _exit(splice(p[0], NULL, s[0], NULL, 64, 0) == 9 ? 0 : 1);
+    int tries = 0; while (poll(&readable, 1, 0) == 1 && ++tries < 5000) usleep(1000);
+    CHECK(tries < 5000); ERR(read(p[0], in, 9), EAGAIN); CHECK(write(p[1], " later", 6) == 6); ERR(read(p[0], in, 9), EAGAIN);
+    while (got < queued + 9 && (n = read(s[1], full, got < queued && queued - got < (long)sizeof(full) ? (size_t)(queued - got) : sizeof(full))) > 0) got += n;
+    int status = -1; CHECK(got == queued + 9 && n == 9 && !memcmp(full, "splice me", 9)); CHECK(waitpid(splicer, &status, 0) == splicer && status == 0);
+    memset(in, 0, sizeof(in)); CHECK(read(p[0], in, sizeof(in)) == 6 && !memcmp(in, " later", 6)); ERR(read(p[0], in, 1), EAGAIN);
+    close(p[0]); close(p[1]); close(s[0]); close(s[1]);
     PASS("splice (file<->pipe, offsets), tee, vmsplice, pipe-to-pipe, errors");
 }
 static void test_statmount(void) {
