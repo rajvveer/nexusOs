@@ -35,6 +35,10 @@ static struct aurora_user me;
 
 void settings_message(const char* text) { ui_toast(text); }
 void settings_redraw(void) { app_redraw(); }
+void settings_show_row(int y, int height) {
+    int top = (int)scroll.pos + y - UI_HEADER;
+    ui_scroll_show(&scroll, top, top + height);
+}
 bool settings_request(const char* request, char* reply, size_t size) {
     if (size) reply[0] = 0;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);

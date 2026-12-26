@@ -208,9 +208,11 @@ def main():
         q.tap('ctrl', 'spc'); time.sleep(1.5); q.type('Network'); time.sleep(1.5); q.tap('ret')
         fx.wait(lambda: 'AURORA APP OPEN app=network' in text()[before:], 120, 'the Network app')
         time.sleep(3)
-        q.tap('tab'); q.tap('tab')                        # focus: static IPv4, then static IPv6
-        for _ in range(40): q.tap('backspace')
-        q.type(NEW_SETTING); time.sleep(0.5); q.tap('ret')
+        # DHCP hides IPv4 fields. Tab enters the IPv6 address, then its separate router field.
+        addr, router = NEW_SETTING.split()
+        q.tap('tab'); q.type(addr)
+        q.tap('tab'); q.type(router)
+        time.sleep(0.5); q.tap('ret')
         fx.wait(lambda: admin.WINDOW in text()[before:], 60, 'network authorization dialog')
         time.sleep(1.5); q.type(admin.PASSWORD); q.tap('ret')
         fx.wait(lambda: admin.APPROVED in text()[before:], 60, 'network authorization')

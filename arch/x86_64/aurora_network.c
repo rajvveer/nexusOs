@@ -155,7 +155,10 @@ static void refresh(void) {
 /* ---- the page ---- */
 enum { DHCP = 1, SLAAC, WALL, FIELD, APPLY, UNDO };
 enum { ADDRESS4, ROUTER4, ADDRESS6, ROUTER6, DNS, PORTS, FIELDS };
-static struct ui_edit fields[FIELDS]; static int focus = -1; static bool edited;
+static struct ui_edit fields[FIELDS]; static int focus = -1; static bool edited, reveal_focus;
+static void reveal_row(int field, int y) {
+    if (reveal_focus && focus == field) { reveal_focus = false; settings_show_row(y, SET_ROW); }
+}
 static void split(const char* pair, struct ui_edit* a, struct ui_edit* b) { char text[120]; snprintf(text, sizeof(text), "%s", pair); char* gap = strchr(text, ' '); if (gap) { *gap++ = 0; while (*gap == ' ') gap++; } ui_edit_set(a, text); ui_edit_set(b, gap ? gap : ""); }
 static void fill(void) { split(conf.static4, &fields[ADDRESS4], &fields[ROUTER4]); split(conf.static6, &fields[ADDRESS6], &fields[ROUTER6]); ui_edit_set(&fields[DNS], conf.dns); ui_edit_set(&fields[PORTS], conf.allow_tcp); edited = false; }
 static bool valid(int family, const char* text, bool prefix) {   /* "" is fine */
@@ -189,6 +192,7 @@ static void apply_now(void) {
     settings_message(message); fill(); focus = -1; refresh();
 }
 static int entry(int x, int y, int w, const char* label, const char* detail, int field, const char* hint, bool dim) {
+    reveal_row(field, y);
     int fw = w > 520 ? 290 : 230; set_line(x, y, w); set_row(x, y, w, SET_ROW, label, detail, fw); ui_entry(UI_ID(FIELD, field), x + w - 12 - fw, y + 9, fw, 32, &fields[field], focus == field && !dim, hint, 0, 0); return y + SET_ROW;
 }
 static int fact(int x, int y, int w, const char* label, const char* value, bool first) {
@@ -218,7 +222,7 @@ static int draw(int x, int y, int w) {
     if (!conf.dhcp) { y = entry(x, y, w, "Address", NULL, ADDRESS4, "192.168.1.20/24", false); y = entry(x, y, w, "Router", NULL, ROUTER4, "192.168.1.1", false); }
     y = set_head(x, y + SET_GAP, w, "IPv6", NULL); ui_card(x, y, w, 3 * SET_ROW); set_row(x, y, w, SET_ROW, "Automatic", "The router announces the addresses", 44); ui_switch(UI_ID(SLAAC, 0), right - 38, y + 14, conf.slaac, 0); y += SET_ROW;
     y = entry(x, y, w, "Address", conf.slaac ? "In addition, if you need one" : NULL, ADDRESS6, conf.slaac ? "None" : "2001:db8::20/64", false); y = entry(x, y, w, "Router", NULL, ROUTER6, "None", false);
-    y = set_head(x, y + SET_GAP, w, "Names and safety", NULL); ui_card(x, y, w, (conf.firewall ? 3 : 2) * SET_ROW); int fw = w > 520 ? 290 : 230; set_row(x, y, w, SET_ROW, "DNS servers", "They turn names into addresses", fw); ui_entry(UI_ID(FIELD, DNS), x + w - 12 - fw, y + 9, fw, 32, &fields[DNS], focus == DNS, "Automatic", 0, 0); y += SET_ROW;
+    y = set_head(x, y + SET_GAP, w, "Names and safety", NULL); reveal_row(DNS, y); ui_card(x, y, w, (conf.firewall ? 3 : 2) * SET_ROW); int fw = w > 520 ? 290 : 230; set_row(x, y, w, SET_ROW, "DNS servers", "They turn names into addresses", fw); ui_entry(UI_ID(FIELD, DNS), x + w - 12 - fw, y + 9, fw, 32, &fields[DNS], focus == DNS, "Automatic", 0, 0); y += SET_ROW;
     set_line(x, y, w); set_row(x, y, w, SET_ROW, "Firewall", conf.firewall ? "On: nobody reaches this computer unasked" : "Off: every connection from outside is accepted", 44); ui_switch(UI_ID(WALL, 0), right - 38, y + 14, conf.firewall, 0); y += SET_ROW;
     if (conf.firewall) { snprintf(text, sizeof(text), "TCP ports that are let in"); y = entry(x, y, w, "Exceptions", text, PORTS, "None", false); }
     if (edited) { const char* wrong = fault(); y += 16; int bw = ui_button_w("Apply", 0) + 24, uw = ui_button_w("Undo", 0); ui_button(UI_ID(APPLY, 0), x + w - bw, y, bw, 34, "Apply", 0, UI_PRIMARY | (wrong ? UI_OFF : 0)); ui_button(UI_ID(UNDO, 0), x + w - bw - 10 - uw, y, uw, 34, "Undo", 0, 0); if (wrong) { ui_glyph(G_WARN, x + 2, y + 9, 16, UI_ORANGE); ui_txt_fit(x + 26, y + 17, w - bw - uw - 50, wrong, 12, 0, UI_ORANGE); } y += 34; }
@@ -238,12 +242,20 @@ static void click(int id, int x, int y) {
     }
 }
 static bool key(uint32_t sym, unsigned mods, const char* utf8) {
-    static const int order[FIELDS] = {ADDRESS4, ROUTER4, ADDRESS6, ROUTER6, DNS, PORTS}; if (focus < 0) return false;
+    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
+        /* The field enum follows the visible order. Skip hidden entries when
+         * entering the form as well as when moving between its fields. */
+        int step = sym == XKB_KEY_Tab ? 1 : FIELDS - 1;
+        if (focus < 0) focus = step == 1 ? FIELDS - 1 : 0;
+        do focus = (focus + step) % FIELDS;
+        while ((conf.dhcp && focus <= ROUTER4) || (!conf.firewall && focus == PORTS));
+        ui_edit_all(&fields[focus]); reveal_focus = true; return true;
+    }
+    if (focus < 0) return false;
     if (sym == XKB_KEY_Escape) { focus = -1; return true; }
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) { if (edited) apply_now(); else focus = -1; return true; }
-    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) { int step = sym == XKB_KEY_Tab ? 1 : FIELDS - 1, at = 0; while (order[at] != focus) at++; do at = (at + step) % FIELDS; while ((conf.dhcp && order[at] <= ROUTER4) || (!conf.firewall && order[at] == PORTS)); focus = order[at]; ui_edit_all(&fields[focus]); return true; }
     char before[1024]; strcpy(before, fields[focus].text); bool used = ui_edit_key(&fields[focus], sym, mods, utf8); if (strcmp(before, fields[focus].text)) edited = true; return used;
 }
-static void enter(void) { load_settings(&conf); fill(); focus = -1; refresh(); }
+static void enter(void) { load_settings(&conf); fill(); focus = -1; reveal_focus = false; refresh(); }
 static bool tick(void) { if (now_ms() - refreshed_ms < 3000) return false; refresh(); return true; }
 const struct settings_page settings_network = {"network", "Network", G_CABLE, 0x5AC8FA, "ethernet cable internet ip address dhcp dns router firewall ipv6 vpn", enter, NULL, draw, NULL, click, NULL, key, tick};

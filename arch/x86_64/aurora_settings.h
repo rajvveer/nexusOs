@@ -32,6 +32,7 @@ struct settings_page {
 bool settings_request(const char* request, char* reply, size_t size);
 void settings_message(const char* text);         /* a short note over the window */
 void settings_redraw(void);
+void settings_show_row(int y, int height);  /* call once when keyboard focus changes */
 
 /* ---- the look of a page ---- */
 int  set_head(int x, int y, int w, const char* title, const char* text);   /* the name of a group (text: an explanation, may be NULL); returns the top of its card */
