@@ -67,7 +67,7 @@ FP=/tmp/fp; rm -rf $FP; mkdir -p $FP/rt/files/bin $FP/app/files/bin && cd $FP
 cp /bin/busybox rt/files/bin/busybox && for a in sh echo cat id ls readlink head; do ln -s busybox rt/files/bin/$a; done
 printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -C ] && { : > "$2"; shift; }; shift; done\n' > rt/files/bin/ldconfig && chmod 755 rt/files/bin/ldconfig   # flatpak's ld.so.cache step
 printf '[Runtime]\nname=org.nexustest.Platform\nruntime=org.nexustest.Platform/x86_64/1\nsdk=org.nexustest.Platform/x86_64/1\n' > rt/metadata
-printf '#!/bin/sh\necho flatpak-hello uid=$(id -u) pid=$$ self=$(readlink /proc/self) app=$FLATPAK_ID\nhead -2 /.flatpak-info\nls /app/bin\n' > app/files/bin/hello && chmod 755 app/files/bin/hello
+printf '#!/bin/sh\necho flatpak-hello uid=$(id -u) pid=$$ self=$(readlink /proc/self) app=$FLATPAK_ID\nhead -2 /.flatpak-info || exit 1\nls /app/bin\n' > app/files/bin/hello && chmod 755 app/files/bin/hello
 printf '[Application]\nname=org.nexustest.Hello\nruntime=org.nexustest.Platform/x86_64/1\ncommand=hello\n' > app/metadata
 { flatpak build-export --runtime --files=files repo rt 1 && flatpak build-finish app --command=hello && flatpak build-export repo app stable && flatpak build-bundle repo hello.flatpak org.nexustest.Hello stable; } > /tmp/fpe.out 2>&1
 echo "PROBE fp-export rc=$? bundle=$(stat -c %s hello.flatpak 2>/dev/null)"
