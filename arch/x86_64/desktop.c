@@ -3020,6 +3020,16 @@ static bool shell_key(unsigned key,int value){
     if(!value&&(shell_keys[key/8]&mask)){shell_keys[key/8]&=~mask;return true;}
     {int action=0;if(aurora_reader_key(key,value,mods,&action)){if(value)shell_keys[key/8]|=mask;if(action)shell_action(action);refresh_scene();shell_dirty=SHELL_ALL;dirty=true;return true;}}   /* aurora_reader.h */
     if(aurora_wm_key(key,value,mods)){if(value)shell_keys[key/8]|=mask;shell_dirty=SHELL_ALL;dirty=true;return true;}   /* aurora_wm.h shortcuts */
+    /* Super+Alt launches built-in apps without searching, typing, or running a command. */
+    if(value&&super&&alt&&!control&&!shift&&!aurora_lock_active()&&!shell_overlay()){
+        static const struct { unsigned key; int action; } apps[]={
+            {KEY_F,2},{KEY_N,10},{KEY_C,3},{KEY_P,15},{KEY_I,UI_ACT_SETTINGS},{KEY_H,14},
+            {KEY_M,49},{KEY_K,12},{KEY_T,1},{KEY_A,UI_ACT_ABOUT},{KEY_O,60}
+        };
+        for(unsigned i=0;i<sizeof(apps)/sizeof(*apps);i++)if(key==apps[i].key){
+            shell_keys[key/8]|=mask;shell_action(apps[i].action);return true;
+        }
+    }
     if(value&&key==KEY_SPACE&&control&&shift&&!alt&&!super&&!aurora_lock_active()){
         shell_keys[key/8]|=mask;shell_action(AURORA_ACTION_GHOST);return true; /* Ctrl+Shift+Space opens or raises Nexus Ghost */
     }

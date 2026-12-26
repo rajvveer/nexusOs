@@ -95,7 +95,8 @@ def assemble(folder, apt, desk):
         dest = Path(tmp) / 'kit'
         for item in ('build', 'nexus_fork', 'nexus_fork_package', 'nexus_fork_ui', 'nexus_fork_card', 'nexus_workspace',
                      'nexus_ghost', 'nexus_ghost_api', 'nexus_ghost_model', 'nexus_ghost_guide',
-                     'nexus_ghost_consent', 'nexus_ghost_preview', 'nexus_ghost_ocr'):
+                     'nexus_ghost_consent', 'nexus_ghost_preview', 'nexus_ghost_ocr',
+                     'nexus_ghost_live', 'nexus_ghost_live_ui', 'nexus_ghost_dictate'):
             path = dest / 'arch/x86_64' / (item + '.py')
             path.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(HERE / path.name, path)
@@ -116,7 +117,11 @@ def assemble(folder, apt, desk):
             'Nexus Ghost   /   NexusOS Windows preview\n\n'
             'For Groq, extract the folder and open Start Ghost with Groq.cmd.\n'
             'Keep the suggested GPT-OSS 120B model. Qwen 3.8 27B handles screens.\n'
-            'Enter your own key, choose Use API model, then Demo and Launch desktop.\n'
+            'Enter your own key, choose Use API model, then Demo and Ghost Live.\n'
+            'In the floating bar try calculator kholo, workspace 2 or Terminal kaha hai.\n'
+            'Run can send your goal and up to five guest frames to your provider in 30s.\n'
+            'Desktop navigation can run immediately. Review clicks, edits and model actions.\n'
+            'Ctrl+Shift+J focuses the bar or stops a task while the shortcut is available.\n'
             'Keys stay in memory for this launcher session. Do not put them in a chat.\n\n'
             'For other options open Start Nexus Ghost.cmd.\n'
             'Choose Ghost settings > API key. Choose your provider and model, paste your key\n'
@@ -124,7 +129,7 @@ def assemble(folder, apt, desk):
             'Open Demo > Launch desktop, then press Ctrl+Shift+Space.\n'
             'Type notes kholo or select a project file and choose Ask Ghost > Include file.\n'
             'Ctrl+G starts Guide with your typed goal. Check each step carefully on Windows.\n'
-            'API sends are reviewed on Windows and may cost money. Read docs\\NEXUS_GHOST.md.\n\n'
+            'Requests may cost money. Read docs\\NEXUS_GHOST.md.\n\n'
             'To try the Python lesson, open Try Cricket Lab.cmd.\n'
             'Read the files, choose Import lesson, then Launch desktop.\n'
             'In Terminal type python3 score.py and press Enter.\n'

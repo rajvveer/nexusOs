@@ -251,6 +251,10 @@ class Library:
         button(bar, 'Launch desktop', lambda: self.change(
             'Desktop session active. Shut down inside NexusOS to return.', lambda: self.store.launch(name),
             name, 'Desktop session ended'), True).pack(side='left')
+        if item.get('ghost') is True and self.store.ghost_model:
+            button(bar, 'Ghost Live', lambda: self.change(
+                'Focus NexusOS to see Ghost Live. Shut down inside NexusOS to return.', lambda: self.store.launch(name, live=True),
+                name, 'Desktop session ended')).pack(side='left', padx=(9, 0))
         button(bar, 'Fork a copy', self.clone).pack(side='left', padx=9)
         button(bar, 'Share files', self.share).pack(side='left')
         columns = frame(self.body)
@@ -293,7 +297,7 @@ class Library:
         active = self.store.ghost_model
         current = 'Local' if active is True else 'Off' if active is False else 'API key'
         mode = mode or current
-        self.page('Nexus Ghost', 'Launch a new desktop and press Ctrl+Shift+Space. For a project file, select it in Fork and choose Ask Ghost.')
+        self.page('Nexus Ghost', 'Choose Ghost Live for a floating bar or Launch desktop and press Ctrl+Shift+Space for the in-app assistant.')
         tabs = frame(self.body)
         tabs.pack(fill='x', pady=(4, 12))
         for name in ('Local', 'API key', 'Off'):
@@ -313,7 +317,7 @@ class Library:
             local = mode == 'Local'
             text(card, 'Run on this PC' if local else 'Disconnect the model', 18, TEXT, True).pack(fill='x')
             details = ('Ghost uses Ollama on Windows. Chat needs llama3.2:3b and Ask screen needs '
-                       'llama3.2-vision:11b or Windows offline text recognition. Windows asks before each frame or voice message.'
+                       'llama3.2-vision:11b or Windows offline text recognition. In Ghost Live, Run lets Ghost see up to five guest frames.'
                        if local else 'Keep desktop shortcuts like Open Notes. Chat, screen questions and voice input will be unavailable.')
             text(card, details, 15, MUTED, wraplength=505).pack(fill='x', pady=(6, 0))
             if current == 'API key':
@@ -337,7 +341,7 @@ class Library:
         key.configure(show='●', exportselection=False)
         for event in ('<<Copy>>', '<<Cut>>'):
             key.bind(event, lambda _: 'break')
-        text(card, 'Review each online request before sharing. API usage may cost money.',
+        text(card, 'API usage may cost money. Ghost Live can share up to 5 guest frames per task. Other requests are reviewed individually.',
              14, MUTED, wraplength=510).pack(fill='x', pady=(12, 0))
         detail = text(card, '', 14, ACCENT, wraplength=510)
         detail.pack(fill='x', pady=(4, 0))

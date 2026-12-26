@@ -258,6 +258,18 @@ class LauncherTest(unittest.TestCase):
         self.clipboard.assert_not_called()
         self.store.launch.assert_not_called()
 
+    def test_live_is_explicit_and_requires_ghost(self):
+        self.demo['ghost'] = True
+        self.open()
+        self.store.launch.assert_not_called()
+        self.press('Ghost Live')
+        self.store.launch.assert_called_once_with('Demo-1', live=True)
+        self.store.ghost_model = False
+        self.app.refresh()
+        self.wait()
+        with self.assertRaises(StopIteration):
+            self.button('Ghost Live')
+
     def test_groq_launcher_opens_ready_but_never_auto_sends(self):
         import nexus_ghost_api as api
         with patch.object(api.ApiModel, 'answer') as send:

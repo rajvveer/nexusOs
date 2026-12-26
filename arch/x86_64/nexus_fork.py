@@ -248,7 +248,8 @@ class Store:
         digest = check_hash(manifest.get('base.img'))
         base = self._base(digest, self.runtime / 'base.img')
         info = dict(base=digest, kernel=check_hash(manifest.get('kernel.img')), runtime=package.RUNTIME,
-                    title=title, chapter=chapter, files=list(files), ghost=manifest.get("ghost") == 1)
+                    title=title, chapter=chapter, files=list(files), ghost=manifest.get("ghost") == 1,
+                    live_apps=manifest.get("live_apps") == 1)
         with self._publish(name, self.runtime / 'kernel.img', info) as dest:
             with overlay_stage.edit_overlay(base, dest) as fs:
                 stage(fs, ['nexus', 'desktop.args'], b'--aurora\n/bin/aurora-app\nfork\n')
@@ -393,13 +394,15 @@ class Store:
             return old
 
     @contextlib.contextmanager
-    def session(self, name, *, monitor=None, tcg=False, ghost=None):
+    def session(self, name, *, monitor=None, tcg=False, ghost=None, live=False):
         """Hold the desktop lock until QEMU exits. Only the integration test passes a monitor."""
         if not build.QEMU.is_file():
             raise RuntimeError('Install QEMU for Windows in C:\\Program Files\\qemu first.')
         selected = self.ghost_model if ghost is None else ghost
         with (self.use(name) as (disk, kernel, info), tempfile.TemporaryDirectory(dir=self.root) as tmp,
               local_bridge(selected if info.get('ghost') is True or ghost is not None else False) as bridge):
+            if live and (not bridge or monitor):
+                raise ValueError('Ghost Live needs a visible desktop and an active Ghost connection.')
             opts = build.desktop_machine_options(str(disk).replace(',', ',,'), network=False,
                                                  root_format='qcow2', boot_image=kernel)
             opts[opts.index('virtio-vga,id=video0')] += ',xres=1280,yres=800'
@@ -426,7 +429,12 @@ class Store:
                         if not monitor:
                             build.unthrottle(proc.pid)
                             build.reveal_window(proc, serial)
-                        yield proc, serial
+                        if live:
+                            from nexus_ghost_live import live_bar
+                            with live_bar(bridge, proc.pid, apps=info.get('live_apps') is True):
+                                yield proc, serial
+                        else:
+                            yield proc, serial
                     finally:
                         if proc.poll() is None:
                             proc.terminate()
@@ -440,8 +448,8 @@ class Store:
                 raise RuntimeError('Shutdown was not confirmed. The pre-boot checkpoint is available. ' + detail)
             self.images.finish_boot(disk, proc.returncode)
 
-    def launch(self, name):
-        with self.session(name) as (proc, _):
+    def launch(self, name, *, live=False):
+        with self.session(name, live=live) as (proc, _):
             proc.wait()
 
 

@@ -238,6 +238,9 @@ def boot(name):
                         key('tab')
                     key('ret')
                     wait('AURORA APP OPEN app=calculator', 10)
+                    # Opening the process precedes mapping and focus. On a busy
+                    # machine Alt+F4 could still close Ghost during that gap.
+                    wait('AURORA WINDOW app=nexus.calculator ', 15)
                     key('alt-f4')
                     wait('AURORA APP CLOSED app=calculator')
                     time.sleep(.45)
@@ -252,6 +255,7 @@ def boot(name):
                     key('tab')
                 key('ret')
                 wait('AURORA APP OPEN app=notes', 10)
+                wait('AURORA WINDOW app=nexus.notes ', 15)
                 key('alt-f4')
                 wait('AURORA APP CLOSED app=notes')
                 time.sleep(.5)

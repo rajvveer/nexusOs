@@ -28,6 +28,8 @@ HOST = {   # name: (seconds allowed, command)
     'ghost-permission': (90, ['test_nexus_ghost_consent.py']), 'ghost-guide': (90, ['test_nexus_ghost_preview.py']),
     'ghost-bridge': (90, ['test_nexus_ghost.py']), 'ghost-ocr': (90, ['test_nexus_ghost_ocr.py']),
     'ghost-controls': (90, ['test_nexus_ghost_guide.py']),
+    'ghost-dictation': (90, ['test_nexus_ghost_dictate.py']),
+    'ghost-live': (90, ['test_nexus_ghost_live.py']), 'ghost-bar': (90, ['test_nexus_ghost_live_ui.py']),
     'upgrade-restore': (300, ['test_upgrade_restore_point.py']),
     # more of the kernel and of what starts it
     'usb-classes': (300, ['test_usbclass_sim.py']), 'input': (300, ['test_input.py']), 'network': (300, ['test_native_network.py']),

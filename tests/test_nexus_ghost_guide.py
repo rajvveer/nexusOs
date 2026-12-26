@@ -22,6 +22,11 @@ class ProposalTests(unittest.TestCase):
             'maximize window': 'win+up', 'restore window': 'win+down',
             'show desktop': 'win+d', 'desktop dikhao': 'win+d',
             'open launchpad': 'win', 'show all windows': 'win+w',
+            'please launch Google Chrome': 'ctrl+alt+c', 'bhai Chrome khol do': 'ctrl+alt+c',
+            'chrome ko open kar do': 'ctrl+alt+c', 'browser kholo': 'ctrl+alt+c',
+            'Spotlight kholo': 'ctrl+space', 'zara Launchpad open karo': 'win',
+            'agli window pe jao': 'alt+tab', 'window ko maximize kar do': 'win+up',
+            'sab kuch select kar do': 'ctrl+a', 'undo karo': 'ctrl+z', 'find kholo': 'ctrl+f',
             'workspace 2': 'win+2', 'workspace 4 pe jao': 'win+4',
             'move window to workspace 3': 'win+shift+3', 'window ko workspace 1 par bhejo': 'win+shift+1',
             'previous workspace': 'ctrl+win+left', 'agla workspace': 'ctrl+win+right',
@@ -38,7 +43,9 @@ class ProposalTests(unittest.TestCase):
 
     def test_no_partial_matches_or_unlisted_keys(self):
         for text in ('save file and quit', 'what does ctrl+s do', 'do not save', 'workspace 5', 'workspace 0',
-                     'workspace 2 then 4', 'save file?', 'press win+d then ctrl+s', 'press win+l'):
+                     'workspace 2 then 4', 'save file?', 'press win+d then ctrl+s', 'press win+l',
+                     'open Chrome?', 'chrome mat kholo', 'bhai chrome aur notes kholo', 'please do not undo',
+                     'open terminal', 'chrome kholo and search', 'press ctrl+shift+space'):
             self.assertIsNone(guide.shortcut(text))
         for key in ('enter', 'return', 'delete', 'backspace', 'ctrl+alt+delete', 'power', 'alt+f4', 'win+r',
                     'ctrl+alt+t', 'ctrl+v', 'ctrl+w', 'win+shift+5', 'meta_l', 'win+1\nctrl+s', 'ctrl+s,ctrl+w'):
@@ -58,6 +65,29 @@ class ProposalTests(unittest.TestCase):
             self.assertIsNone(guide.label_step('right-click Note', b'frame', SIZE, Mock()))
             ocr.extract.return_value += '\n[7,8] Notes'
             self.assertIsNone(guide.label_step('double-click Notes', b'frame', SIZE, Mock()))
+
+    def test_injected_ocr_only_reads_requested_labels_on_supplied_frame(self):
+        cancel = Mock()
+        read = Mock(return_value='[10,12] Files\n[32,51] Notes\n[80,92] Calculator')
+        with patch.dict(sys.modules, nexus_ghost_ocr=None):
+            for prompt in ('open Terminal', 'open anything', 'notes mat kholo', 'open Notes and Files',
+                           'notes kholo?', 'open Notes then save', 'save the file'):
+                self.assertIsNone(guide.label_step(prompt, b'frame', SIZE, cancel, extract=read))
+            read.assert_not_called()
+            for prompt, xy in [('bhai Notes kholo', (32, 51)), ('launch calculator', (80, 92)),
+                               ('file manager ko khol do', (10, 12)), ('Notes pe click kar do', (32, 51))]:
+                read.reset_mock()
+                step = guide.label_step(prompt, b'frame', SIZE, cancel, extract=read)
+                read.assert_called_once_with(b'frame', cancel)
+                self.assertEqual((step['action'], step['x'], step['y']), ('click', *xy))
+            for labels in ('[1,2] Notes\n[3,4] Notes', '[1280,12] Notes', '[3,4] My Notes'):
+                read.return_value = labels
+                self.assertIsNone(guide.label_step('open notes', b'frame', SIZE, cancel, extract=read))
+            read.side_effect = RuntimeError()
+            self.assertIsNone(guide.label_step('open notes', b'frame', SIZE, cancel, extract=read))
+            read.side_effect = InterruptedError()
+            with self.assertRaises(InterruptedError):
+                guide.label_step('open notes', b'frame', SIZE, cancel, extract=read)
 
     def test_model_instructions_fit_original_budget_and_name_allowed_actions(self):
         prompt = guide.instruction('🙂' * 320, SIZE, ['double_click'] * 5)
@@ -143,8 +173,63 @@ class PacketTests(unittest.TestCase):
             guide.execute(self.control, DRAG, SIZE, self.cancel)
         self.assertEqual(self.buttons(), [('left', True), ('left', False)])
 
+    def test_fast_mode_reduces_waits_without_combining_events(self):
+        for step in (DRAG, DOUBLE, RIGHT, guide.shortcut('chrome kholo'),
+                     dict(action='type', value='Aa', reason='Test'), dict(action='scroll', value='down', reason='Test')):
+            with self.subTest(step=step):
+                self.send.reset_mock()
+                self.cancel.wait.reset_mock()
+                guide.execute(self.control, step, SIZE, self.cancel)
+                expected = self.packets()
+                delays = [c.args[0] for c in self.cancel.wait.call_args_list]
+                if step['action'] == 'key':
+                    self.assertEqual(delays, [.03, .022])
+                self.send.reset_mock()
+                self.cancel.wait.reset_mock()
+                guide.execute(self.control, step, SIZE, self.cancel, fast=True)
+                self.assertEqual(self.packets(), expected)
+                fast = [c.args[0] for c in self.cancel.wait.call_args_list]
+                self.assertEqual(len(fast), len(delays))
+                self.assertTrue(all(0 < short < normal for short, normal in zip(fast, delays)))
+
+    def test_live_launch_keys_are_not_model_actions(self):
+        for letter in 'fncpihmktao':
+            shortcut = 'win+alt+' + letter
+            self.assertIsNone(guide.shortcut('press ' + shortcut))
+            for action, value in [('key', shortcut), ('launch', letter)]:
+                with self.assertRaises(ValueError):
+                    guide.execute(self.control, dict(action=action, value=value, reason='Test'), SIZE, self.cancel)
+        for invalid in ('', 'fn', 'n-alt', 'N', 'x', 's', ' ', 't\n', 2, ['s'], None):
+            with self.assertRaises(ValueError):
+                guide.launch(self.control, invalid, self.cancel)
+        self.control.open.assert_not_called()
+        for letter in 'fncpihmktao':
+            self.send.reset_mock()
+            guide.launch(self.control, letter, self.cancel, fast=True)
+            down, up = self.packets()
+            keys = ['meta_l', 'alt', letter]
+            self.assertEqual([e['data']['key']['data'] for e in down], keys)
+            self.assertEqual([e['data']['key']['data'] for e in up], keys[::-1])
+            self.assertTrue(all(e['data']['down'] for e in down))
+            self.assertFalse(any(e['data']['down'] for e in up))
+
+    def test_fast_stop_releases_held_keys_and_buttons(self):
+        self.cancel.wait.return_value = True
+        with self.assertRaises(InterruptedError):
+            guide.launch(self.control, 'f', self.cancel, fast=True)
+        down, up = self.packets()
+        self.assertEqual([e['data']['key']['data'] for e in up], ['f', 'alt', 'meta_l'])
+        self.assertFalse(any(e['data']['down'] for e in up))
+        self.send.reset_mock()
+        self.cancel.wait.side_effect = [False, False, True]
+        with self.assertRaises(InterruptedError):
+            guide.execute(self.control, DRAG, SIZE, self.cancel, fast=True)
+        self.assertEqual(self.buttons(), [('left', True), ('left', False)])
+        self.assertEqual(len(self.packets()), 4)
+
     def test_shortcuts_emit_only_bounded_qcodes_then_release_in_reverse(self):
         for value, keys in [('win+left', ['meta_l', 'left']), ('win+shift+3', ['meta_l', 'shift', '3']),
+                            ('ctrl+space', ['ctrl', 'spc']), ('ctrl+alt+c', ['ctrl', 'alt', 'c']),
                             ('ctrl+win+right', ['ctrl', 'meta_l', 'right']), ('ctrl+s', ['ctrl', 's']),
                             ('ctrl+plus', ['ctrl', 'equal']), ('win+minus', ['meta_l', 'minus'])]:
             self.send.reset_mock()
