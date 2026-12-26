@@ -396,6 +396,22 @@ static void unprivileged(void) {
 /* 6. propagation flags, binds, hostile arguments */
 static void binds_and_hostile(void) {
     mkdir("/tmp/h1", 0755); mkdir("/tmp/h2", 0755); wr("/tmp/hf", "file");
+    /* Podman probes its overlay home relative to the parent. A self-bind changes the
+     * mount, even when the inode and st_dev are exactly the same as before. */
+    int parent = open("/tmp", O_PATH | O_DIRECTORY);
+    struct open_how how = {.flags = O_PATH | O_NOFOLLOW | O_CLOEXEC, .resolve = RESOLVE_NO_XDEV};
+    REQUIRE(parent >= 0);
+    int plain = syscall(SYS_openat2, parent, "h1", &how, sizeof how);
+    CHECK(plain >= 0); if (plain >= 0) close(plain);
+    REQUIRE(mount("/tmp/h1", "/tmp/h1", NULL, MS_BIND, NULL) == 0);
+    int bound = syscall(SYS_openat2, parent, "h1", &how, sizeof how);
+    CHECK(bound == -1 && errno == EXDEV); if (bound >= 0) close(bound);
+    int inside = open("/tmp/h1", O_PATH | O_DIRECTORY);
+    REQUIRE(inside >= 0);
+    int up = syscall(SYS_openat2, inside, "..", &how, sizeof how);
+    CHECK(up == -1 && errno == EXDEV); if (up >= 0) close(up);
+    close(inside); close(parent);
+    REQUIRE(umount("/tmp/h1") == 0);
     CHECK(mount("tmpfs", "/tmp/h1", "tmpfs", 0, NULL) == 0 && wr("/tmp/h1/in", "in") == 0);
     CHECK(mount("/tmp/h1", "/tmp/hf", NULL, MS_BIND, NULL) == -1 && errno == ENOTDIR);
     CHECK(mount("/tmp/hf", "/tmp/h2", NULL, MS_BIND, NULL) == -1 && errno == ENOTDIR);

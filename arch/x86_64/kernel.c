@@ -2844,6 +2844,10 @@ static int may_follow_link(const char* path, unsigned parent, const fat32_file_t
 #define RULE_NO_SYMLINKS RULES(4)
 #define RULE_BENEATH RULES(8)
 #define RULE_IN_ROOT RULES(16)
+uint64_t mount_statx_id(const char* path, uint64_t dev);   /* mount.c: the mountinfo id, including binds */
+static bool crossed_mount(const char* path, uint64_t dev, uint64_t start_dev, uint64_t start_id) {
+    return dev != start_dev || mount_statx_id(path, dev) != start_id;
+}
 static int resolve_path(char* path, unsigned follow, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
     bool follow_final = (follow & FOLLOW_LAST) != 0, scoped = (follow & (RULE_BENEATH | RULE_IN_ROOT)) != 0;   /* scoped: the walk never leaves the directory it starts in */
@@ -2858,8 +2862,13 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
         strcpy(out, "/proc");
     }
     unsigned count = strlen(out), floor = count, links = 0; const char* p = pending;
-    uint64_t filesystem = 0;   /* RESOLVE_NO_XDEV: the one the walk stays on */
-    if (follow & RULE_NO_XDEV) { struct linux_stat start; int error = resolved_stat(out, anchor, true, &start); if (error) return error; filesystem = start.dev; }
+    /* RESOLVE_NO_XDEV also stops at a bind of the same filesystem. Keep the device
+     * check for virtual trees and compare the mount id at every step of the walk. */
+    uint64_t filesystem = 0, mount_id = 0;
+    if (follow & RULE_NO_XDEV) {
+        struct linux_stat start; int error = resolved_stat(out, anchor, true, &start); if (error) return error;
+        filesystem = start.dev; mount_id = mount_statx_id(out, filesystem);
+    }
     while (*p) {
         while (*p == '/') p++;
         const char* part = p;
@@ -2879,7 +2888,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
             if (scoped) { if (count <= floor) anchor = scope; }
             else if (!strcmp(out, filesystem_path(active_filesystem, true))) anchor = filesystem_directory(active_filesystem, true);
             struct linux_stat stat; int error = resolved_stat(out, anchor, true, &stat); if (error) return error;
-            if ((follow & RULE_NO_XDEV) && stat.dev != filesystem) return -18;
+            if ((follow & RULE_NO_XDEV) && crossed_mount(out, stat.dev, filesystem, mount_id)) return -18;
             if (!user_readable(out)) return -13;
             continue;
         }
@@ -2907,7 +2916,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
         if (error && (error != -2 || more || trailing)) return error;
         if ((follow & RULE_NO_XDEV) && !error) {
             if (!virtual && device < 0 && (error = disk_path_stat(out, &stat))) return error;
-            if (stat.dev != filesystem) return -18;
+            if (crossed_mount(out, stat.dev, filesystem, mount_id)) return -18;
         }
         if (link && (more || trailing || follow_final)) {
             if (follow & RULE_NO_SYMLINKS) return -40;
@@ -2923,7 +2932,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
                     if (!user_readable(target)) return -13;
                     if (more || trailing || (follow & RULE_NO_XDEV)) {
                         struct linux_stat stat; int error = resolved_stat(target, anchor, true, &stat); if (error) return error;
-                        if ((follow & RULE_NO_XDEV) && stat.dev != filesystem) return -18;
+                        if ((follow & RULE_NO_XDEV) && crossed_mount(target, stat.dev, filesystem, mount_id)) return -18;
                         if ((more || trailing) && (stat.mode & 0170000) != 0040000) return -20;
                     }
                     strcpy(out, target); count = strlen(out);
@@ -2944,7 +2953,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
             if (target[0] == '/') {
                 if (follow & RULE_BENEATH) return -18;
                 anchor = scoped ? scope : filesystem_directory(active_filesystem, true); strcpy(out, anchor ? anchor->path : "/"); count = floor = strlen(out);
-                if (follow & RULE_NO_XDEV) { if ((error = resolved_stat(out, anchor, true, &stat))) return error; if (stat.dev != filesystem) return -18; }
+                if (follow & RULE_NO_XDEV) { if ((error = resolved_stat(out, anchor, true, &stat))) return error; if (crossed_mount(out, stat.dev, filesystem, mount_id)) return -18; }
             } else { anchor = parent_anchor; count = parent; out[count] = 0; }
             strcpy(pending, expanded); p = pending; continue;
         }
@@ -4099,7 +4108,7 @@ int fd_information(struct descriptor_table* table, uint32_t number, uint64_t val
     struct open_file* f = entry->description ? entry->description : entry;
     struct linux_stat stat; int error = fd_description_stat(f, &stat); if (error) return error;
     values[0] = f->position; values[1] = (f->flags & ~0x80000ULL) | (entry->close_exec ? 0x80000ULL : 0);
-    { uint64_t mount_statx_id(const char* path, uint64_t dev); values[2] = mount_statx_id(f->path, stat.dev); }   /* kabi3: mnt_id as statx and mountinfo number it (abi3b: per mount, mount.c) */
+    values[2] = mount_statx_id(f->path, stat.dev);   /* kabi3: mnt_id as statx and mountinfo number it (abi3b: per mount, mount.c) */
     values[3] = stat.ino; return 0;
 }
 /* fdinfo.c: the type-specific /proc/PID/fdinfo lines (eventfd, epoll, and FD_OBJECT tables with an fdinfo hook) */
