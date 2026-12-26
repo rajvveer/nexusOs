@@ -93,11 +93,14 @@ def assemble(folder, apt, desk):
     folder.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder.parent) as tmp:
         dest = Path(tmp) / 'kit'
-        for item in ('build', 'nexus_fork', 'nexus_fork_package', 'nexus_fork_ui', 'nexus_fork_card', 'nexus_workspace'):
+        for item in ('build', 'nexus_fork', 'nexus_fork_package', 'nexus_fork_ui', 'nexus_fork_card', 'nexus_workspace',
+                     'nexus_ghost', 'nexus_ghost_api', 'nexus_ghost_model', 'nexus_ghost_guide',
+                     'nexus_ghost_consent', 'nexus_ghost_preview', 'nexus_ghost_ocr'):
             path = dest / 'arch/x86_64' / (item + '.py')
             path.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(HERE / path.name, path)
-        for name in ('userland/fatput.py', 'tests/overlay_stage.py', 'docs/NEXUS_FORK.md',
+        for name in ('userland/fatput.py', 'tests/overlay_stage.py', 'tests/qmp_local.py', 'docs/NEXUS_FORK.md',
+                     'docs/NEXUS_GHOST.md',
                      'docs/FORK_PILOT.md', 'LICENSE', 'arch/x86_64/uacpi/LICENSE', 'arch/x86_64/firmware/LICENSE.r8169'):
             path = dest / name
             path.parent.mkdir(exist_ok=True, parents=True)
@@ -106,10 +109,18 @@ def assemble(folder, apt, desk):
         runtime.build(lab, apt, desk)
         samples(dest / 'Lessons')
         launcher(dest, 'Start Nexus Fork.cmd', '')
+        launcher(dest, 'Start Nexus Ghost.cmd', '')
         launcher(dest, 'Try Cricket Lab.cmd', ' "Lessons\\Cricket-1240.nxfork"')
         (dest / 'START HERE.txt').write_text(
-            'Nexus Fork   /   Windows preview\n\n'
-            'Extract the complete folder to a local drive. Open Try Cricket Lab.cmd.\n'
+            'Nexus Ghost   /   NexusOS Windows preview\n\n'
+            'Extract this entire folder and open Start Nexus Ghost.cmd.\n'
+            'Choose Ghost settings > API key. Choose your provider and model, paste your key\n'
+            'and select Test connection, then Use API model. For offline chat choose Local.\n'
+            'Open Demo > Launch desktop, then press Ctrl+Shift+Space.\n'
+            'Type notes kholo or select a project file and choose Ask Ghost > Include file.\n'
+            'Ctrl+G starts Guide with your typed goal. Check each step carefully on Windows.\n'
+            'API sends are reviewed on Windows and may cost money. Read docs\\NEXUS_GHOST.md.\n\n'
+            'To try the Python lesson, open Try Cricket Lab.cmd.\n'
             'Read the files, choose Import lesson, then Launch desktop.\n'
             'In Terminal type python3 score.py and press Enter.\n'
             'Change one ball in Notes, press Ctrl+S and run it again.\n\n'

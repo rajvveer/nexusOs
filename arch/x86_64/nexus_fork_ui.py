@@ -3,6 +3,7 @@ import hashlib
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
+from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -106,7 +107,10 @@ class Library:
         button(nav, 'Import package', self.open_file).pack(fill='x', pady=8)
         button(nav, 'Paste data link', self.paste).pack(fill='x')
         button(nav, 'Build course', self.course).pack(fill='x', pady=(8, 0))
-        text(nav, 'MY DESKTOPS', 12, MUTED, True).pack(fill='x', pady=(26, 0))
+        button(nav, 'Ghost settings', self.ghost_settings).pack(fill='x', pady=(8, 0))
+        self.ghost_status = text(nav, self.ghost_label(), 13, ACCENT, True)
+        self.ghost_status.pack(fill='x', pady=(5, 0))
+        text(nav, 'MY DESKTOPS', 12, MUTED, True).pack(fill='x', pady=(18, 0))
         bottom = frame(nav)
         bottom.pack(side='bottom', fill='x', pady=(14, 0))
         button(bottom, 'Demo', self.demo).pack(side='left')
@@ -125,6 +129,7 @@ class Library:
             messagebox.showinfo('Still working', 'Shut down any open NexusOS desktop and wait for the current task to finish.',
                                 parent=self.root)
         else:
+            self.store.ghost_model = False
             self.root.destroy()
 
     def notice(self, value, color=MUTED):
@@ -144,6 +149,9 @@ class Library:
                 if isinstance(widget, (tk.Button, tk.Entry, tk.Text, tk.Listbox)) and widget['state'] in ('normal', 'active'):
                     widget.configure(state='disabled')
                     disabled.append(widget)
+                elif isinstance(widget, ttk.Combobox) and widget.instate(['!disabled']):
+                    widget.state(['disabled'])
+                    disabled.append(widget)
                 freeze(widget)
         freeze(self.root)
 
@@ -160,7 +168,10 @@ class Library:
                 self.root.after(60, poll)
                 return
             for widget in disabled:
-                widget.configure(state='normal')
+                if isinstance(widget, ttk.Combobox):
+                    widget.state(['!disabled'])
+                else:
+                    widget.configure(state='normal')
             self.busy = False
             if success:
                 self.notice('Ready')
@@ -228,6 +239,9 @@ class Library:
         if item['running']:
             text(self.body, 'This desktop is in use. Shut it down and click Refresh.', 15, WARM).pack(anchor='w')
             return
+        if item.get('ghost') is False:
+            text(self.body, 'This desktop predates Ghost. Choose Demo to try it on a new desktop.',
+                 14, WARM, wraplength=555).pack(fill='x', pady=(0, 8))
         if item['pending']:
             text(self.body, 'Last shutdown unconfirmed. Check your recovery points before continuing.',
                  14, WARM, wraplength=555).pack(fill='x', pady=(0, 8))
@@ -267,6 +281,123 @@ class Library:
 
     def change(self, label, task, name, note):
         self.work(label, task, lambda _: self.refresh(name, note))
+
+    def ghost_label(self):
+        active = self.store.ghost_model
+        mode = 'Local' if active is True else 'Off' if active is False else active.provider
+        return f'Ghost   /   {mode}'
+
+    def ghost_settings(self, mode=None):
+        from nexus_ghost_api import ApiModel, PROVIDERS
+        active = self.store.ghost_model
+        current = 'Local' if active is True else 'Off' if active is False else 'API key'
+        mode = mode or current
+        self.page('Nexus Ghost', 'Launch a new desktop and press Ctrl+Shift+Space. For a project file, select it in Fork and choose Ask Ghost.')
+        tabs = frame(self.body)
+        tabs.pack(fill='x', pady=(4, 12))
+        for name in ('Local', 'API key', 'Off'):
+            button(tabs, name, lambda value=name: self.ghost_settings(value) if value != mode else None,
+                   name == mode).pack(side='left', padx=(0, 8))
+        card = frame(self.body, CARD, padx=18, pady=14)
+        card.pack(fill='x')
+
+        def apply(value):
+            self.store.ghost_model = value
+            label = self.ghost_label()
+            self.ghost_status.configure(text=label)
+            self.home()
+            self.notice(label + '   ·   Ready for the next desktop launch.', ACCENT)
+
+        if mode != 'API key':
+            local = mode == 'Local'
+            text(card, 'Run on this PC' if local else 'Disconnect the model', 18, TEXT, True).pack(fill='x')
+            details = ('Ghost uses Ollama on Windows. Chat needs llama3.2:3b and Ask screen needs '
+                       'llama3.2-vision:11b or Windows offline text recognition. Windows asks before each frame or voice message.'
+                       if local else 'Keep desktop shortcuts like Open Notes. Chat, screen questions and voice input will be unavailable.')
+            text(card, details, 15, MUTED, wraplength=505).pack(fill='x', pady=(6, 0))
+            if current == 'API key':
+                text(card, 'Applying this change clears the current API key.', 14, WARM).pack(fill='x', pady=(10, 0))
+            button(self.body, 'Use local model' if local else 'Turn off AI', lambda: apply(local), True).pack(anchor='w', pady=14)
+            return
+
+        row = frame(card)
+        row.pack(fill='x')
+        left = frame(row)
+        left.pack(side='left', fill='y', padx=(0, 12))
+        text(left, 'Provider', 14, MUTED, True).pack(fill='x', pady=(12, 5))
+        provider = ttk.Combobox(left, values=tuple(PROVIDERS), state='readonly', width=14,
+                                font=(FONT, -15), exportselection=False)
+        provider.pack(fill='x', ipady=6)
+        provider.set(active.provider if current == 'API key' else next(iter(PROVIDERS)))
+        right = frame(row)
+        right.pack(side='left', fill='x', expand=True)
+        model = field(right, 'Model ID', active.model if current == 'API key' else PROVIDERS[provider.get()])
+        key = field(card, 'API key   ·   Kept in memory until you close the launcher')
+        key.configure(show='●', exportselection=False)
+        for event in ('<<Copy>>', '<<Cut>>'):
+            key.bind(event, lambda _: 'break')
+        text(card, 'Review requests on Windows before sharing prompts, files or screenshots with the provider. '
+             'Choose a vision model for screen questions. API usage may cost money.',
+             14, MUTED, wraplength=510).pack(fill='x', pady=(12, 0))
+        text(card, 'Test connection asks for an OK reply without sharing your files.',
+             14, WARM, wraplength=510).pack(fill='x', pady=(6, 0))
+
+        def changed(_):
+            # Never carry a pasted key from one provider to another.
+            key.delete(0, 'end')
+            model.delete(0, 'end')
+            model.insert(0, PROVIDERS[provider.get()])
+            self.notice('Enter the key for ' + provider.get() + '.')
+        provider.bind('<<ComboboxSelected>>', changed)
+
+        def submit(test=False):
+            name, ident, secret = provider.get(), model.get().strip(), key.get().strip()
+            if not secret and current == 'API key' and (name, ident) == (active.provider, active.model):
+                candidate = active
+            elif not secret or not ident:
+                self.notice('Enter a model ID and its API key.', WARM)
+                return
+            else:
+                try:
+                    candidate = ApiModel(name, ident, secret)
+                except (ValueError, RuntimeError):
+                    self.notice('Check the provider, model ID and key format.', WARM)
+                    return
+            if not test:
+                apply(candidate)
+                return
+
+            def check():
+                # Keep test traffic separate from conversations. Do not display
+                # provider responses or errors that could contain the key.
+                try:
+                    candidate.reset()
+                    started = monotonic()
+                    if candidate.answer('Reply with OK.'):
+                        return monotonic() - started
+                except Exception:
+                    return None
+                finally:
+                    candidate.reset()
+            self.work('Testing ' + name + '…', check, lambda seconds: self.notice(
+                f'Connected to {name}. Test reply in {seconds:.2f} s.' if seconds is not None else
+                'Connection failed. Check the key, model, quota and network.', ACCENT if seconds is not None else WARM))
+
+        def clear():
+            key.delete(0, 'end')
+            if current == 'API key':
+                apply(False)
+                self.notice('API key cleared. Ghost is off.', ACCENT)
+            else:
+                self.notice('Key field cleared.')
+
+        actions = frame(self.body)
+        actions.pack(fill='x', pady=(14, 0))
+        button(actions, 'Use API model', submit, True).pack(side='left')
+        button(actions, 'Test connection', lambda: submit(True)).pack(side='left', padx=8)
+        button(actions, 'Clear key', clear).pack(side='right')
+        if current == 'API key':
+            self.notice('Leave the key blank to keep the current connection. Clear key turns off AI.')
 
     def suggest(self, stem):
         used = {s.casefold() for s in self.records}

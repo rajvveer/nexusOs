@@ -20,6 +20,7 @@ import fatput
 import overlay_stage
 import nexus_workspace as ws
 import nexus_fork_package as package
+from nexus_ghost import local_bridge
 
 
 PROJECT = ['home', 'nexus', 'Project']
@@ -169,6 +170,7 @@ class Store:
         self.cache.mkdir(mode=0o700, exist_ok=True)
         ws.independent(self.cache, directory=True)
         self.images = Images()
+        self.ghost_model = True  # Local only. The launcher may opt into API or switch off.
 
     def _base(self, digest, source=None):
         path = self.cache / (check_hash(digest) + '.img')
@@ -246,7 +248,7 @@ class Store:
         digest = check_hash(manifest.get('base.img'))
         base = self._base(digest, self.runtime / 'base.img')
         info = dict(base=digest, kernel=check_hash(manifest.get('kernel.img')), runtime=package.RUNTIME,
-                    title=title, chapter=chapter, files=list(files))
+                    title=title, chapter=chapter, files=list(files), ghost=manifest.get("ghost") == 1)
         with self._publish(name, self.runtime / 'kernel.img', info) as dest:
             with overlay_stage.edit_overlay(base, dest) as fs:
                 stage(fs, ['nexus', 'desktop.args'], b'--aurora\n/bin/aurora-app\nfork\n')
@@ -341,7 +343,7 @@ class Store:
             info = self._profile(folder)
             disk = folder / 'desktop.qcow2'
             ws.independent(disk)
-            entry = dict(name=ws.label(folder.name), title=info['title'], chapter=info['chapter'], files=info['files'],
+            entry = dict(name=ws.label(folder.name), ghost=info.get('ghost') is True, title=info['title'], chapter=info['chapter'], files=info['files'],
                          checkpoints=[], size=disk.stat().st_size, pending=(folder / 'pending-boot').exists(), running=False)
             with contextlib.ExitStack() as stack:
                 try:
@@ -391,17 +393,21 @@ class Store:
             return old
 
     @contextlib.contextmanager
-    def session(self, name, *, monitor=None, tcg=False):
+    def session(self, name, *, monitor=None, tcg=False, ghost=None):
         """Hold the desktop lock until QEMU exits. Only the integration test passes a monitor."""
         if not build.QEMU.is_file():
             raise RuntimeError('Install QEMU for Windows in C:\\Program Files\\qemu first.')
-        with self.use(name) as (disk, kernel, _), tempfile.TemporaryDirectory(dir=self.root) as tmp:
+        selected = self.ghost_model if ghost is None else ghost
+        with (self.use(name) as (disk, kernel, info), tempfile.TemporaryDirectory(dir=self.root) as tmp,
+              local_bridge(selected if info.get('ghost') is True or ghost is not None else False) as bridge):
             opts = build.desktop_machine_options(str(disk).replace(',', ',,'), network=False,
                                                  root_format='qcow2', boot_image=kernel)
             opts[opts.index('virtio-vga,id=video0')] += ',xres=1280,yres=800'
             if monitor:
                 opts[opts.index('sdl')] = 'none'
                 opts.extend(['-qmp', monitor])
+            if bridge:
+                opts.extend(bridge.options)
             serial = Path(tmp) / 'console.log'
             cmd = [build.QEMU, *build.desktop_cpu_options(force_tcg=tcg), '-smp', '2', '-m', '2048', *opts,
                    '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', '-no-reboot', '-monitor', 'none',
@@ -411,6 +417,12 @@ class Store:
                 with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                       startupinfo=None if monitor else build.hidden_startup()) as proc:
                     try:
+                        if bridge:
+                            try:
+                                bridge.start()
+                            except OSError:
+                                detail = (Path(tmp) / 'qemu.log').read_text(errors='replace').strip()[-360:]
+                                raise RuntimeError('Could not open the Ghost connection. ' + detail) from None
                         if not monitor:
                             build.unthrottle(proc.pid)
                             build.reveal_window(proc, serial)

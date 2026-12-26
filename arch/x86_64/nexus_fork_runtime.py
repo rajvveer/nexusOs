@@ -204,6 +204,7 @@ def build(dest, apt, desk=None):
         make_disk(folder / 'base.img', files)
         shutil.copyfile(OUT / 'nexus64.img', folder / 'kernel.img')
         hashes = {name: aurora.digest(folder / name) for name in ('base.img', 'kernel.img')}
+        hashes['ghost'] = 1
         (folder / 'runtime.json').write_text(json.dumps(hashes, indent=2) + '\n', encoding='utf-8')
         folder.rename(dest)
     print(f'Built {dest} from {len(packages)} verified packages, {len(files)} files, '

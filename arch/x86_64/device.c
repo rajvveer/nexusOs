@@ -1,5 +1,6 @@
 /* Basic native character devices; random bytes use the same checked source as getrandom. */
 #include "native.h"
+#include "../../kernel/port.h"
 #include "../../kernel/string.h"
 #include "gpu.h"
 #include "gpu_memory.h"
@@ -9,13 +10,114 @@
 
 enum { DIRECTORY, NULL_DEVICE, ZERO_DEVICE, RANDOM_DEVICE, URANDOM_DEVICE, FRAMEBUFFER, INPUT_DIRECTORY, KEYBOARD, MOUSE,
        SOUND_DIRECTORY, SOUND_CONTROL, SOUND_PCM, DRI_DIRECTORY, DRI_CARD, DRI_RENDER, DMABUF, SYNC_FILE, PTS_DIRECTORY, SHM_DIRECTORY, RTC_DEVICE, NET_DIRECTORY,
-       SOUND_CAPTURE, BINDER, HWBINDER, VNDBINDER, MQUEUE_DIRECTORY, FULL_DEVICE, DEVICE_COUNT };   /* FULL_DEVICE: /dev/full */
+       SOUND_CAPTURE, BINDER, HWBINDER, VNDBINDER, MQUEUE_DIRECTORY, FULL_DEVICE, GHOST_DEVICE, DEVICE_COUNT };
 static const char* paths[] = {"/dev", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/fb0", "/dev/input", "/dev/input/event0", "/dev/input/event1",
                               "/dev/snd", "/dev/snd/controlC0", "/dev/snd/pcmC0D0p", "/dev/dri", "/dev/dri/card0", "/dev/dri/renderD128",
                               "/dmabuf:", "anon_inode:sync_file", "/dev/pts", "/dev/shm", "/dev/rtc0", "/dev/net", "/dev/snd/pcmC0D0c",
                               "/dev/binder", "/dev/hwbinder", "/dev/vndbinder",   /* binder.c opens these as descriptor objects */
-                              "/dev/mqueue", "/dev/full"};
-static const unsigned numbers[] = {0, 0x103, 0x105, 0x108, 0x109, 0x1D00, 0, 0xD40, 0xD41, 0, 0x7400, 0x7410, 0, 0xE200, 0xE280, 0, 0, 0, 0, 0xFD00, 0, 0x7418, 0xA3C, 0xA3D, 0xA3E, 0, 0x107};
+                              "/dev/mqueue", "/dev/full", "/dev/ghost"};
+static const unsigned numbers[] = {0, 0x103, 0x105, 0x108, 0x109, 0x1D00, 0, 0xD40, 0xD41, 0, 0x7400, 0x7410, 0, 0xE200, 0xE280, 0, 0, 0, 0, 0xFD00, 0, 0x7418, 0xA3C, 0xA3D, 0xA3E, 0, 0x107, 0xAFC};
+
+/* Ghost uses only an explicitly assigned QEMU COM2. Check that the host provided
+ * the option in fw_cfg: a command line embedded in a kernel or disk is insufficient.
+ * Test boot_option first, so an ordinary boot never probes even the firmware ports here. */
+enum { GHOST_COM = 0x2F8, GHOST_LSR = GHOST_COM + 5, GHOST_SCR = GHOST_COM + 7 };
+static struct input_reader* ghost_owner;   /* open description, shared across fork and dup, under the big lock */
+static bool ghost_error;
+static bool ghost_requested(void) {
+    static const char key[] = "nexus.ghost=1", name[] = "opt/nexus/cmdline";
+    if (!boot_option(key)) return false;
+    port_word_out(0x510, 0);
+    for (unsigned i = 0; i < 4; i++) if (port_byte_in(0x511) != "QEMU"[i]) return false;
+    port_word_out(0x510, 0x19);
+    uint32_t count = 0;
+    for (unsigned i = 0; i < 4; i++) count = (count << 8) | port_byte_in(0x511);
+    if (count > 0x1000) return false;
+    for (unsigned i = 0; i < count; i++) {
+        uint8_t entry[64];
+        for (unsigned j = 0; j < sizeof(entry); j++) entry[j] = port_byte_in(0x511);
+        if (memcmp(entry + 8, name, sizeof(name))) continue;
+        uint32_t size = (uint32_t)entry[0] << 24 | (uint32_t)entry[1] << 16 | entry[2] << 8 | entry[3];
+        uint16_t item = entry[4] << 8 | entry[5];
+        if (item < 0x20 || item >= 0x4000 || size > NEXUS_BOOT_CMDLINE_MAX) return false;
+        port_word_out(0x510, item);
+        unsigned matched = 0;
+        for (unsigned j = 0; j <= size; j++) {
+            uint8_t c = j == size ? 0 : port_byte_in(0x511);
+            if (!c || c == ' ' || c == '\r' || c == '\n' || c == '\t') {
+                if (matched == sizeof(key) - 1) return true;
+                if (!c) return false;
+                matched = 0;
+            } else matched = matched < sizeof(key) - 1 && c == key[matched] ? matched + 1 : sizeof(key);
+        }
+        return false;
+    }
+    return false;
+}
+static bool ghost_present(void) {
+    static int present = -1;
+    if (present < 0) {
+        present = 0;
+        if (ghost_requested() && port_byte_in(GHOST_LSR) != 0xFF) {
+            uint8_t saved = port_byte_in(GHOST_SCR);
+            port_byte_out(GHOST_SCR, 0x55); bool ok = port_byte_in(GHOST_SCR) == 0x55;
+            port_byte_out(GHOST_SCR, 0xAA); present = ok && port_byte_in(GHOST_SCR) == 0xAA;
+            port_byte_out(GHOST_SCR, saved);
+        }
+    }
+    return present != 0;
+}
+static bool ghost_user(void) {
+    struct credentials* who = credentials_current();
+    uint32_t uid = seat_console_uid();
+    /* Exclude root and init, whose tokens are exempt from seat revocation. Check
+     * again on use, including inherited descriptions and descriptors passed over a socket. */
+    return uid && task_pid() > 1 && !namespace_id(credentials_namespace(who)) &&
+           task_pid_namespace() == pid_namespace_root() && !filesystem_mntns(NULL) && !mntns_chrooted() &&
+           credentials_kernel_id(who, false, 0) == uid && credentials_kernel_id(who, false, 1) == uid &&
+           credentials_kernel_id(who, false, 3) == uid;
+}
+static int ghost_check(uint64_t flags, bool granted) {
+    if (!ghost_present()) return -19;
+    if (granted || !ghost_user()) return -13;
+    if ((flags & 0x803) != 0x802 || (flags & (0x40 | 0x80 | 0x200 | 0x400))) return -22;   /* O_RDWR | O_NONBLOCK */
+    return ghost_owner && !seat_revoked(ghost_owner->seat) ? -11 : 0;
+}
+static void ghost_open(struct input_reader* reader) {
+    reader->seat = seat_open_token();
+    ghost_owner = reader;
+    ghost_error = false;
+    port_byte_out(GHOST_COM + 3, 3); port_byte_out(GHOST_COM + 1, 0);     /* 8N1, no interrupts */
+    port_byte_out(GHOST_COM + 3, 0x83); port_byte_out(GHOST_COM, 1);      /* divisor 1 */
+    port_byte_out(GHOST_COM + 1, 0); port_byte_out(GHOST_COM + 3, 3);
+    port_byte_out(GHOST_COM + 2, 0xC7);   /* reset FIFOs, let QEMU deliver 14-byte batches */
+    port_byte_out(GHOST_COM + 4, 3);      /* DTR, RTS */
+}
+static bool ghost_active(const struct input_reader* reader) {
+    return reader && reader == ghost_owner && !seat_revoked(reader->seat) && ghost_user();
+}
+static unsigned ghost_ready(void) {
+    uint8_t status = port_byte_in(GHOST_LSR);
+    if (status & 0x1E) ghost_error = true;   /* overrun/line error: never silently continue a damaged stream */
+    return ghost_error ? 8U : (status & 1U) | (status & 0x20 ? 4U : 0U);
+}
+static int64_t ghost_io(struct input_reader* reader, uint64_t buffer, uint64_t count, bool write) {
+    if (!ghost_active(reader)) return -19;
+    if (!count) return 0;
+    uint8_t bytes[64];
+    if (count > sizeof(bytes)) count = sizeof(bytes);
+    if (!accessible(buffer, count, !write) || (write && copy_from_user(bytes, (const void*)buffer, count))) return -14;
+    if (!ghost_active(reader)) return -19;   /* user fault handling can drop the big lock */
+    unsigned done = 0;
+    while (done < count && (ghost_ready() & (write ? 4U : 1U))) {
+        if (write) port_byte_out(GHOST_COM, bytes[done]);
+        else bytes[done] = port_byte_in(GHOST_COM);
+        done++;
+    }
+    if (!done) return ghost_error ? -5 : -11;
+    if (!write && copy_to_user((void*)buffer, bytes, done)) return -14;
+    return done;
+}
 static bool random_device(unsigned device) { return device == RANDOM_DEVICE || device == URANDOM_DEVICE; }
 static bool input_device(unsigned device) { return device == KEYBOARD || device == MOUSE; }
 static bool sound_device(unsigned device) { return device == SOUND_CONTROL || device == SOUND_PCM || device == SOUND_CAPTURE; }
@@ -26,7 +128,7 @@ static bool drm_device(unsigned device) { return device >= DRI_CARD && device <=
  * or a block device, so they need not wait for one: the compositor's input and display and the sound engine keep running
  * while another task owns the disk path. */
 bool device_io_free(unsigned device) {
-    return input_device(device) || sound_device(device) || random_device(device) || device == DRI_CARD || device == NULL_DEVICE || device == ZERO_DEVICE;
+    return input_device(device) || sound_device(device) || random_device(device) || device == DRI_CARD || device == NULL_DEVICE || device == ZERO_DEVICE || device == GHOST_DEVICE;
 }
 /* Of the display's ioctls DIRTYFB, PAGE_FLIP and the cursor: a compositor shows its frame whatever the disk does. */
 bool device_ioctl_io_free(unsigned device, uint32_t command) {
@@ -43,7 +145,7 @@ static bool sound_visible(unsigned device) {   /* card 0 nodes (a USB card can b
 }
 static bool visible(unsigned device) { return device < SOUND_DIRECTORY || (device <= SOUND_PCM && sound_visible(device)) || ((device == DRI_DIRECTORY || device == DRI_CARD) && drm_available()) || (device == DRI_RENDER && drm_render_available()) ||
                                                 device == PTS_DIRECTORY || device == SHM_DIRECTORY || device == RTC_DEVICE || device == NET_DIRECTORY || device == MQUEUE_DIRECTORY || device == FULL_DEVICE ||
-                                                (device == SOUND_CAPTURE && sound_visible(device)) || binder_node(device); }
+                                                (device == SOUND_CAPTURE && sound_visible(device)) || binder_node(device) || (device == GHOST_DEVICE && ghost_present()); }
 bool device_framebuffer(unsigned device) { return device == FRAMEBUFFER && framebuffer_get(); }
 struct memory_file* device_mapping(unsigned device, uint64_t* offset, uint64_t length, struct input_reader* reader) {
     if (device >= DEVICE_HW) return hwnode_mapping(device, offset, length, reader);
@@ -79,6 +181,7 @@ int device_open_check(unsigned device, uint64_t flags) {
     if (binder_node(device)) return -6;   /* kernel.c hands these paths to binder_open() before the device table */
     if (drm_device(device)) return device == DRI_CARD || device == DRI_RENDER ? drm_open_check() : -6;
     if (device == RTC_DEVICE) return rtc_device_open_check(flags);   /* power.c */
+    if (device == GHOST_DEVICE) return ghost_check(flags, granted);
     if (sound_device(device)) {
         /* root, pid 1 or the seat's console user (seat.c); or a container's node (Android's /dev/snd system:audio
          * 0660: audioserver is in group audio) whose owner, group and mode already allowed this open */
@@ -101,12 +204,14 @@ uint64_t device_open(unsigned device, uint64_t flags, struct input_reader* reade
     if (sound_device(device)) sound_open(sound_node(device), reader, granted);
     if (drm_device(device) && drm_open(device - DRI_CARD, flags, reader)) reader->sequence = 0;
     if (device == RTC_DEVICE) rtc_device_open(reader);
+    if (device == GHOST_DEVICE && !ghost_check(flags, granted)) ghost_open(reader);
     return 0;
 }
 void device_close(unsigned device, uint64_t flags, struct input_reader* reader) {
     if (device >= DEVICE_HW) { hwnode_close(device, flags, reader); return; }
     if (device >= DEVICE_STORAGE) { storage_close(device, flags, reader); return; }
     if (device == FRAMEBUFFER && (flags & 3)) framebuffer_release();
+    if (device == GHOST_DEVICE && reader == ghost_owner) { ghost_owner = NULL; ghost_error = false; }
     if (sound_device(device)) sound_close(sound_node(device), reader);
     if (drm_device(device)) drm_close(device - DRI_CARD, reader);
 }
@@ -119,6 +224,7 @@ int64_t device_io(unsigned device, uint64_t buffer, uint64_t count, bool write, 
     if (sound_device(device)) return sound_io(sound_node(device), buffer, count, write, flags, reader);
     if (drm_device(device)) return drm_io(device - DRI_CARD, buffer, count, write, flags, reader);
     if (device == RTC_DEVICE) return write ? -9 : rtc_device_read(buffer, count, (flags & 0x800) != 0, reader);
+    if (device == GHOST_DEVICE) return ghost_io(reader, buffer, count, write);
     if (count > 0x7FFFF000) count = 0x7FFFF000;
     if (random_device(device)) return write ? random_write_user(buffer, count) : random_read_user(buffer, count, device == RANDOM_DEVICE, (flags & 0x800) != 0);
     if (!count || (!write && device == NULL_DEVICE)) return 0;
@@ -204,6 +310,7 @@ uint32_t device_ready(unsigned device, const struct input_reader* reader) {
     if (sound_device(device)) return sound_ready(sound_node(device), reader);
     if (drm_device(device)) return drm_ready(device - DRI_CARD, reader);
     if (device == RTC_DEVICE) return rtc_device_ready(reader);
+    if (device == GHOST_DEVICE) return ghost_active(reader) ? ghost_ready() : 0x18U;   /* nonblocking, no IRQ wakeups */
     return input_device(device) ? (seat_revoked(reader->seat) ? 1U : input_ready(device - KEYBOARD, reader)) : random_device(device) ? random_poll() : 5U;
 }
 bool device_seekable(unsigned device) { return device == NULL_DEVICE || device == ZERO_DEVICE || device == FULL_DEVICE || random_device(device); }   /* pread/pwrite as Linux mem.c (kabi3) */
@@ -222,8 +329,8 @@ void device_stat(unsigned device, struct linux_stat* stat) {
     stat->rdev = numbers[device]; stat->block_size = 4096;
     if (directory(device)) { uint64_t t = hwnode_changed_ns(); stat->mtime = stat->ctime = stat->atime = (int64_t)(t / 1000000000ULL); stat->mtime_ns = stat->ctime_ns = stat->atime_ns = t % 1000000000ULL; }   /* follows hot-plugged nodes (games round, io) */
     if (drm_device(device)) stat->mode = device == DRI_CARD || device == DRI_RENDER ? 0020666 : 0600;
-    if (device == RTC_DEVICE) stat->mode = 0020600;
-    stat->uid = credentials_visible_id(device == FRAMEBUFFER || input_device(device) || sound_device(device) ? seat_console_uid() : 0, false); stat->gid = credentials_visible_id(0, true);
+    if (device == RTC_DEVICE || device == GHOST_DEVICE) stat->mode = 0020600;
+    stat->uid = credentials_visible_id(device == FRAMEBUFFER || input_device(device) || sound_device(device) || device == GHOST_DEVICE ? seat_console_uid() : 0, false); stat->gid = credentials_visible_id(0, true);
 }
 void device_description_stat(unsigned device, const struct input_reader* reader, struct linux_stat* stat) {
     device_stat(device, stat);
@@ -268,7 +375,7 @@ bool device_char_path(uint32_t rdev, char* out, unsigned capacity) {
     else if (major == 136 && minor < 4096) {
         char digits[8]; unsigned n = 0, v = minor; do { digits[n++] = (char)('0' + v % 10); v /= 10; } while (v);
         strcpy(pts, "/dev/pts/"); unsigned at = strlen(pts); while (n) pts[at++] = digits[--n]; pts[at] = 0; path = pts;
-    } else for (unsigned i = 0; i < DEVICE_COUNT; i++) if (numbers[i] && numbers[i] == ((major << 8) | minor) && visible(i)) { path = paths[i]; break; }
+    } else for (unsigned i = 0; i < DEVICE_COUNT; i++) if (i != GHOST_DEVICE && numbers[i] && numbers[i] == ((major << 8) | minor) && visible(i)) { path = paths[i]; break; }
     if (!path || strlen(path) >= capacity) return false;
     strcpy(out, path); return true;
 }

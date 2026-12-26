@@ -453,6 +453,7 @@ static bool is(const char* name) { return !strcmp(app, name); }
 static int open_application(int argc, char** argv) {
     const char* argument = argc == 3 ? argv[2] : NULL;
     if (is("calculator")) return calculator_app_open(); if (is("calendar")) return calendar_app_open(); if (is("paint")) return paint_app_open(argument); if (is("minesweeper")) return mines_app_open(); if (is("notes")) return notes_app_open(argument); if (is("monitor")) return monitor_app_open(); if (is("terminal") || is("shell") || is("runfile")) return terminal_app_open(app, argument); if (is("files")) return files_app_open(argument);
+    if (is("ghost")) return ghost_app_open(argument);
     if (is("fork") && argc == 2) return fork_app_open();
     if (is("network")) return aurora_network_open();
     if (is("filechooser") || is("prompt")) { aurora_dialog_open(app); return 0; }   /* the desktop portal's dialogs (aurora_dialogs.h) */
@@ -486,7 +487,7 @@ int main(int argc, char** argv) {
     if (argc >= 3 && !strcmp(argv[1], "screenshot") && argv[2][0] == '-') { int status = aurora_screenshot_main(argc, argv); if (status != AURORA_SCREENSHOT_ASK) return status; }   /* taking a picture: its own connection; the user is asked in a window below */
     if (argc >= 2 && !strcmp(argv[1], "diskutil-helper")) return diskutil_helper(argc - 1, argv + 1);                   /* Disk Utility's half that changes disks */
     if (argc == 4 && !strcmp(argv[1], "player") && !strcmp(argv[2], "--probe")) return player_probe(argv[3]);
-    if (argc < 2 || (argc > 3 && strcmp(argv[1], "authenticate") && strcmp(argv[1], "player") && strcmp(argv[1], "screenshot"))) { fprintf(stderr, "Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home|fork|player|preview|screenshot|diskutil|help|about|settings|network|software|package|open [PATH]\n"); return 2; }
+    if (argc < 2 || (argc > 3 && strcmp(argv[1], "authenticate") && strcmp(argv[1], "player") && strcmp(argv[1], "screenshot"))) { fprintf(stderr, "Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home|fork|ghost|player|preview|screenshot|diskutil|help|about|settings|network|software|package|open [PATH]\n"); return 2; }
     app = argv[1]; system_ticks = (uint32_t)(app_ms() * 1193182 / 65536000);
     if (is("open") && argc == 3) return app_open_file(argv[2]);   /* no window of its own */
     if (is("network") && argc == 3 && !strcmp(argv[2], "--apply")) return aurora_network_apply();   /* boot step, no window */

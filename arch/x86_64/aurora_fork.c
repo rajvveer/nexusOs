@@ -16,7 +16,7 @@
 
 #define PROJECT "/home/nexus/Project"
 enum { MAX_FILES = 24, LEAF = 48, ROW = 48 };
-enum { LIST = 1, EDIT, FILES, TERMINAL, BAR, TITLE, CHAPTER };
+enum { LIST = 1, EDIT, FILES, TERMINAL, GHOST, BAR, TITLE, CHAPTER };
 static char metadata[81 + 49 + MAX_FILES * (LEAF + 1) + 1];
 static const char *title, *chapter, *names[MAX_FILES];
 static int count, selected, focus = LIST, list_y, list_h;
@@ -55,10 +55,10 @@ static void launch(int action) {
     if (lstat(PROJECT, &st) || !S_ISDIR(st.st_mode)) { ui_toast("The Project folder is unavailable."); return; }
     const char *app, *argument = PROJECT;
     char path[sizeof(PROJECT) + LEAF + 1];
-    if (action == EDIT || action == LIST) {
+    if (action == EDIT || action == LIST || action == GHOST) {
         snprintf(path, sizeof(path), PROJECT "/%s", names[selected]);
         if (lstat(path, &st) || !S_ISREG(st.st_mode)) { ui_toast("This file is missing or has moved."); return; }
-        app = "notes"; argument = path;
+        app = action == GHOST ? "ghost" : "notes"; argument = path;
     } else if (action == FILES) app = "files";
     else if (action == TERMINAL) app = "shell";
     else return;
@@ -83,8 +83,8 @@ static bool key(uint32_t sym, unsigned mods, const char* utf8) {
     case XKB_KEY_Page_Up: select_row(selected - list_h / ROW); break;
     case XKB_KEY_Page_Down: select_row(selected + list_h / ROW); break;
     case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab:
-        if (sym == XKB_KEY_ISO_Left_Tab || (mods & APP_SHIFT)) focus = focus == LIST ? TERMINAL : focus - 1;
-        else focus = focus == TERMINAL ? LIST : focus + 1;
+        if (sym == XKB_KEY_ISO_Left_Tab || (mods & APP_SHIFT)) focus = focus == LIST ? GHOST : focus - 1;
+        else focus = focus == GHOST ? LIST : focus + 1;
         if (focus == LIST) select_row(selected);
         break;
     case XKB_KEY_Return: case XKB_KEY_KP_Enter: case XKB_KEY_space: launch(focus); break;
@@ -99,7 +99,7 @@ static void click(int id, int x, int y) {
     if (action == LIST) {
         select_row(UI_INDEX(hit));
         if (app_clicks() == 2) launch(LIST);
-    } else if (action == FILES || action == TERMINAL || action == EDIT) {
+    } else if (action == FILES || action == TERMINAL || action == EDIT || action == GHOST) {
         focus = action; launch(action);
     }
 }
@@ -144,7 +144,7 @@ static void button(int action, int right, int y, const char* label, int glyph) {
     int w = ui_button_w(label, glyph);
     ui_button(UI_ID(action, 0), right - w, y, w, 32, label, glyph, action == EDIT ? UI_PRIMARY : 0);
     if (focus == action && app_focused()) ui_stroke_color(right - w - 3, y - 3, w + 6, 38, 10, MINT, 220);
-    ui_tip(action == EDIT ? "Open the selected file as text" : PROJECT);
+    ui_tip(action == GHOST ? "Ask about this file. Choose Include file before sending." : action == EDIT ? "Open the selected file as text" : PROJECT);
 }
 
 static void draw_list(int x, int y, int w, int h) {
@@ -182,7 +182,8 @@ static void draw(int id, int a, int b, int c, int d) {
     int x = w > 980 ? (w - 940) / 2 : 20, width = w - x * 2;
     banner(x, UI_HEADER + 6, width);
     ui_txt(x, 213, "Project files", 17, 1, UI_TEXT);
-    if (width > 580) ui_txt(x + 140, 214, PROJECT, 13, 0, MUTED);
+    if (width > 660) ui_txt(x + 140, 214, PROJECT, 13, 0, MUTED);
+    button(GHOST, x + width - ui_button_w("Edit in Notes", G_PENCIL) - 9, 197, "Ask Ghost", G_LAYERS);
     button(EDIT, x + width, 197, "Edit in Notes", G_PENCIL);
     int panel = h - 338;
     if (panel > count * ROW + 12) panel = count * ROW + 12;
