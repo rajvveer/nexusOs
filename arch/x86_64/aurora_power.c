@@ -71,7 +71,7 @@ static struct battery* battery_named(const char* name, bool create) {
     if (!create || battery_count == BATTERIES) return NULL;
     struct battery* b = &batteries[battery_count++]; memset(b, 0, sizeof(*b)); snprintf(b->name, sizeof(b->name), "%s", name); b->capacity = -1; return b;
 }
-static void read_supplies(void) {
+static void read_supplies(bool mains_only) {
     DIR* d = opendir("/sys/class/power_supply"); struct dirent* e; bool online = false; int mains = 0;
     if (!d) return;
     while ((e = readdir(d))) {
@@ -80,7 +80,7 @@ static void read_supplies(void) {
         snprintf(path, sizeof(path), "%s/type", directory);
         if (read_text(path, text, sizeof(text)) <= 0) continue;
         if (!strcmp(text, "Mains")) { mains++; if (read_number(directory, "online", 0)) online = true; continue; }
-        if (strcmp(text, "Battery")) continue;
+        if (mains_only || strcmp(text, "Battery")) continue;
         struct battery* b = battery_named(e->d_name, true); if (!b) continue;
         b->present = read_number(directory, "present", 1) != 0;
         b->capacity = (int)read_number(directory, "capacity", -1);
@@ -126,27 +126,53 @@ static int battery_summary(int* state, int* minutes) {
  * power restores it (Windows' battery saver, GNOME's power-saver-on-low-battery). ---- */
 static const char* const mode_names[3] = {"power-saver", "balanced", "performance"};
 static const char* const mode_labels[3] = {"Low Power", "Balanced", "Performance"};
-static int mode = -1; static bool mode_choices[3], saver_auto;
+static int mode = -1; static bool mode_choices[3], saver_auto, follow_source;
 static void read_mode(void) {
+    int previous = mode;
     char text[96]; mode = -1; mode_choices[0] = mode_choices[1] = mode_choices[2] = false;
     if (read_text("/sys/power/policy/profile_choices", text, sizeof(text)) > 0)
         for (int i = 0; i < 3; i++) { const char* at = strstr(text, mode_names[i]); size_t n = strlen(mode_names[i]); mode_choices[i] = at && (!at[n] || at[n] == ' '); }
     if (read_text("/sys/power/policy/profile", text, sizeof(text)) > 0) for (int i = 0; i < 3; i++) if (!strcmp(text, mode_names[i])) mode = i;
+    if (mode != previous) follow_source = false;   /* respect a change from the PowerProfiles API, including a hold */
 }
 static int mode_count(void) { return mode_choices[0] + mode_choices[1] + mode_choices[2]; }
+static bool can_follow_source(void) {
+    int state, minutes;
+    return uevent_fd >= 0 && ac_count && mode >= 0 && mode_choices[0] && mode_choices[1] && battery_summary(&state, &minutes) >= 0;
+}
 static int set_mode(int value, bool automatic) {
     if (value < 0 || value > 2 || !mode_choices[value]) return -EINVAL;
     int error = write_text("/sys/power/policy/profile", mode_names[value]);
-    printf("[64] AURORA POWER profile %s%s error=%d\n", mode_names[value], automatic ? " (battery saver)" : "", error); fflush(stdout);
-    if (!error) mode = value;
-    if (!automatic) saver_auto = false;   /* the user's own choice is kept when power returns */
+    printf("[64] AURORA POWER profile %s%s error=%d\n", mode_names[value], !automatic ? "" : follow_source ? " (automatic)" : " (battery saver)", error); fflush(stdout);
+    if (!error) {
+        mode = value;
+        if (!automatic) saver_auto = follow_source = false;   /* keep a manual selection when the source changes */
+    }
     aurora_shell_redraw(false); return error;
 }
 static void status_changed(void) {
     int state = 0, minutes, percent = battery_summary(&state, &minutes);
+    /* Session opt-in. Do not guess from missing readings or override a new external profile while switching. */
+    if (follow_source && !can_follow_source()) follow_source = false;
+    if (follow_source && (ac_online || state == 2)) {
+        int target = ac_online ? 1 : 0;
+        if (mode != target) {
+            read_mode();
+            if (follow_source && set_mode(target, true)) {
+                follow_source = false; aurora_shell_notice("Automatic power switching is unavailable.");
+            }
+        }
+    }
     /* the item also opens the power mode when there is neither battery nor backlight but a CPU driver to switch */
     menubar_set_power(percent, state, backlight[0] != 0 || mode_choices[2]);
     aurora_shell_redraw(false);
+}
+
+static void toggle_source(void) {
+    if (!can_follow_source()) return;
+    follow_source = !follow_source; saver_auto = false;
+    status_changed();
+    printf("[64] AURORA POWER automatic=%d\n", follow_source); fflush(stdout);
 }
 
 /* ---- uevents ---- */
@@ -160,6 +186,7 @@ static void supply_event(const char* m, size_t size) {
     if (!name || !type) return;
     if (!strcmp(type, "Mains")) {
         const char* online = field(m, size, "POWER_SUPPLY_ONLINE"); if (online) ac_online = *online == '1';
+        if (follow_source && ac_count > 1) read_supplies(true);   /* check all adapters without consuming battery level changes */
         if (ac_online && saver_auto) {   /* battery saver ends with external power */
             saver_auto = false; read_mode();
             if (mode == 0 && !set_mode(1, true)) aurora_shell_notice("Power connected: Balanced power mode is back.");
@@ -187,7 +214,7 @@ static void supply_event(const char* m, size_t size) {
         aurora_shell_notice(text); printf("[64] AURORA POWER battery critical %d%%\n", percent); fflush(stdout);
     } else if (!strcmp(b->level, "Low")) {
         read_mode();
-        bool saver = mode == 1 && mode_choices[0] && !ac_online && !set_mode(0, true);   /* battery saver */
+        bool saver = !follow_source && mode == 1 && mode_choices[0] && !ac_online && !set_mode(0, true);   /* battery saver */
         if (saver) saver_auto = true;
         if (minutes >= 0) snprintf(text, sizeof(text), "Battery low: %d%% remaining (about %d:%02d).%s", percent, minutes / 60, minutes % 60,
                                    saver ? " Low Power mode is on until you connect power." : " Connect power soon.");
@@ -202,7 +229,7 @@ static void pm_event(const char* event) {
         if (aurora_lock_for_sleep) aurora_lock_for_sleep();
         aurora_shell_redraw(true); ack_pending = true; ack_since = now_ms();
     } else if (!strncmp(event, "post-", 5)) {
-        ack_pending = false; read_supplies(); read_backlight(); status_changed();
+        ack_pending = false; read_supplies(false); read_backlight(); status_changed();
         if (aurora_lock_after_sleep) aurora_lock_after_sleep();
         aurora_shell_redraw(true);   /* video memory may not have survived the sleep */
     } else if (!strcmp(event, "shutdown-prepare")) {
@@ -248,7 +275,7 @@ static int term_ready(int fd, uint32_t mask, void* data) {
     dialog = panel = false; shutdown_requested = true; aurora_shell_redraw(true); return 0;
 }
 bool aurora_power_init(struct wl_event_loop* loop) {
-    read_supplies(); read_backlight(); read_mode();
+    read_supplies(false); read_backlight(); read_mode();
     int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
     struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = 1};
     if (fd >= 0 && (bind(fd, (struct sockaddr*)&address, sizeof(address)) || !wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, uevent_ready, NULL))) { close(fd); fd = -1; }
@@ -316,6 +343,7 @@ static void button_box(int i, int* bx, int* by, int* bw) { int x, y; dialog_box(
 static int panel_height(void) {
     int state, minutes; int h = 20; if (battery_summary(&state, &minutes) >= 0) h += 92;
     if (mode_count() >= 2) h += 66;
+    if (can_follow_source()) h += 32;
     if (backlight[0]) h += 62;
     return h;
 }
@@ -333,6 +361,11 @@ static bool mode_box(int i, int* bx, int* by, int* bw) {
     *bw = width; *bx = x + 20 + slot * (width + gap);
     *by = y + 14 + (battery_summary(&state, &minutes) >= 0 ? 92 : 0) + 10 + 24;
     return true;
+}
+
+static int source_row(void) {
+    int x, y, w;
+    return can_follow_source() && mode_box(1, &x, &y, &w) ? y + 32 : -1;
 }
 
 bool aurora_power_open(void) { return dialog || panel; }
@@ -388,6 +421,12 @@ void aurora_power_draw(void) {
             ui_text_center(bx + bw / 2, by + (26 - ui_font_height(UF_SMALL)) / 2, mode_labels[i], UF_SMALL, 0xFFFFFF);
         }
         row += 56;
+        if (can_follow_source()) {
+            ui_text(x + 20, row + (24 - ui_font_height(UF_UI)) / 2, "Low Power on battery", UF_UI, 0xFFFFFF);
+            ui_rrect(x + w - 56, row + 2, 36, 20, 10, follow_source ? UI_RGB(10, 100, 230) : UI_RGB(90, 90, 98), 255);
+            ui_circle(x + w - (follow_source ? 30 : 46), row + 12, 8, 0xFFFFFF, 255);
+            row += 32;
+        }
     }
     if (backlight[0]) {
         ui_blend_rect(x + 12, row, w - 24, 1, 0xFFFFFF, 40); row += 10;
@@ -443,6 +482,7 @@ static bool key_press(unsigned key) {
         if (key == KEY_ESC) { panel = false; puts("[64] AURORA POWER panel closed"); fflush(stdout); aurora_shell_redraw(true); }
         else if (key == KEY_LEFT || key == KEY_DOWN) set_brightness(brightness - (brightness_max + 9) / 10);
         else if (key == KEY_RIGHT || key == KEY_UP) set_brightness(brightness + (brightness_max + 9) / 10);
+        else if (key == KEY_A) toggle_source();
         else if (key >= KEY_1 && key <= KEY_3 && mode_count() >= 2) {   /* 1 Low Power, 2 Balanced, 3 Performance */
             if (set_mode((int)(key - KEY_1), false)) aurora_shell_notice("This power mode is not available.");
         }
@@ -477,6 +517,8 @@ int aurora_power_click(int x, int y) {
                 return 0;
             }
         }
+        int auto_y = source_row();
+        if (auto_y >= 0 && x >= px + 20 && x < px + pw - 20 && y >= auto_y && y < auto_y + 24) { toggle_source(); return 0; }
         int sx, sy, sw; slider_box(&sx, &sy, &sw);
         if (backlight[0] && y >= sy - 12 && y < sy + 20 && x >= sx - 10 && x < sx + sw + 10) set_brightness(((x - sx) * brightness_max + sw / 2) / sw);
     }
@@ -489,11 +531,12 @@ bool aurora_power_action(int action) {
     if (action == UI_ACT_BATTERY) {
         panel = !panel; dialog = false; puts(panel ? "[64] AURORA POWER panel open" : "[64] AURORA POWER panel closed"); fflush(stdout);
         if (panel) {
-            read_supplies(); read_backlight(); read_mode(); status_changed();
+            read_supplies(false); read_backlight(); read_mode(); status_changed();
             int px, py, pw, ph, sx, sy, sw, mx[3] = {-1, -1, -1}, my = -1, mw = 0; panel_box(&px, &py, &pw, &ph); slider_box(&sx, &sy, &sw);
             for (int i = 0; i < 3; i++) { int bx, by, bw; if (mode_box(i, &bx, &by, &bw)) { mx[i] = bx + bw / 2; my = by + 13; mw = bw; } }
-            printf("[64] AURORA POWER panel geometry x=%d y=%d w=%d h=%d slider_x=%d slider_y=%d slider_w=%d modes=%d,%d,%d mode_y=%d mode_w=%d mode=%s\n",
-                   px, py, pw, ph, sx, sy, sw, mx[0], mx[1], mx[2], my, mw, mode >= 0 ? mode_names[mode] : "none");
+            int auto_y = source_row();
+            printf("[64] AURORA POWER panel geometry x=%d y=%d w=%d h=%d slider_x=%d slider_y=%d slider_w=%d modes=%d,%d,%d mode_y=%d mode_w=%d mode=%s auto_y=%d automatic=%d\n",
+                   px, py, pw, ph, sx, sy, sw, mx[0], mx[1], mx[2], my, mw, mode >= 0 ? mode_names[mode] : "none", auto_y < 0 ? -1 : auto_y + 12, follow_source);
             fflush(stdout);
         }
         aurora_shell_redraw(true); return true;

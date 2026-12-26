@@ -668,7 +668,10 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   lid, GetCriticalAction, uevent-driven signals) and power-profiles-daemon 0.30 (`org.freedesktop.UPower.PowerProfiles`
   + `net.hadess.PowerProfiles`, holds). Kernel `/sys/power/policy/profile{,_choices}` -> cpufreq governor/EPP. Aurora's
   battery panel has a Power Mode row (keys 1-3) and battery saver (Low on battery: Balanced -> Low Power until power
-  returns). Chrome's `navigator.getBattery()` reads UPower.
+  returns). On laptops, switch on **Low Power on battery** in the battery panel (key A) to use Low Power whenever
+  discharging and Balanced on external power for this session. It is off by default. Switching it off keeps the
+  current mode. Selecting a profile manually or changing it through PowerProfiles also ends automatic switching.
+  Chrome's `navigator.getBattery()` reads UPower.
 - **Hibernation**: ACPI NVS saved/restored in S3 and S4; image into an active swap partition or swap file (`resume=`
   UUID/LABEL/PARTUUID/`/dev/NAME`/MAJ:MIN, `resume_offset=`, `/sys/power/resume{,_offset}`; header page tagged, SWAPSPACE2
   back after restore/discard), read back and verified before it is marked valid, memory reclaimed down to `image_size`
