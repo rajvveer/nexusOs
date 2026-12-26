@@ -1,5 +1,7 @@
 # Back up and restore NexusOS
 
+For an offline system restore point, a separate disk to update, or a factory reset with personal files, see [Desktop recovery](RECOVERY.md).
+
 Run the host tool from the checkout with Python 3.10 or newer. Each repository holds one source's history. Choose a private location outside the source, ideally on a separate disk. Backups are **unencrypted**. A raw image can include logins, deleted data and every account.
 
 ## Choose a source
