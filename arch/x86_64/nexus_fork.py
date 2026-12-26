@@ -249,7 +249,7 @@ class Store:
         base = self._base(digest, self.runtime / 'base.img')
         info = dict(base=digest, kernel=check_hash(manifest.get('kernel.img')), runtime=package.RUNTIME,
                     title=title, chapter=chapter, files=list(files), ghost=manifest.get("ghost") == 1,
-                    live_apps=manifest.get("live_apps") == 1)
+                    live_apps=manifest.get("live_apps") == 1, chrome=manifest.get("chrome") == 1)
         with self._publish(name, self.runtime / 'kernel.img', info) as dest:
             with overlay_stage.edit_overlay(base, dest) as fs:
                 stage(fs, ['nexus', 'desktop.args'], b'--aurora\n/bin/aurora-app\nfork\n')
@@ -431,7 +431,8 @@ class Store:
                             build.reveal_window(proc, serial)
                         if live:
                             from nexus_ghost_live import live_bar
-                            with live_bar(bridge, proc.pid, apps=info.get('live_apps') is True):
+                            with live_bar(bridge, proc.pid, apps=info.get('live_apps') is True,
+                                          chrome=info.get('chrome') is True):
                                 yield proc, serial
                         else:
                             yield proc, serial

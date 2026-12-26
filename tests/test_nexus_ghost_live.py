@@ -200,8 +200,75 @@ class Session(unittest.TestCase):
         self.bridge._screen.assert_not_called()
         self.model._chat.assert_not_called()
 
+    def test_complete_spoken_launch_needs_no_confidence_callback_or_enter(self):
+        for words, key in (('open task manager', 'm'), ('Open TaskManager.', 'm'),
+                           ('task manager kholo', 'm'), ('open notes', 'n')):
+            with self.subTest(words=words):
+                self.dictate.return_value = words
+                self.session.submit(dict(type='voice'))
+                self.assertTrue(self.wait().startswith('Opening '))
+                self.launch.assert_called_once()
+                self.assertEqual(self.launch.call_args.args[1], key)
+                self.launch.reset_mock()
+        self.assertFalse(any(e['type'] == 'draft' for e in self.events))
+        self.bridge._screen.assert_not_called()
+        self.model._chat.assert_not_called()
+        self.review.assert_not_called()
+
+    def test_chrome_launch_uses_browser_shortcut_without_a_frame_or_prompt(self):
+        self.session.chrome = True
+        for words in ('open chrome', 'open Google Chrome.', 'browser kholo'):
+            self.dictate.return_value = words
+            self.session.submit(dict(type='voice'))
+            self.assertEqual(self.wait(), 'Opening Chrome')
+            self.key.assert_called_once()
+            self.assertEqual(self.key.call_args.args[1]['value'], 'ctrl+alt+c')
+            self.key.reset_mock()
+        self.send('Chrome khol do')
+        self.assertIn('locally', self.wait())
+        self.key.assert_called_once()
+        self.assertEqual(self.key.call_args.args[1]['value'], 'ctrl+alt+c')
+        self.launch.assert_not_called()
+        self.review.assert_not_called()
+        self.model._chat.assert_not_called()
+        self.bridge._screen.assert_not_called()
+        self.assertFalse(any(e['type'] == 'draft' for e in self.events))
+
+    def test_missing_chrome_is_explained_without_executing_a_partial_plan(self):
+        self.dictate.return_value = 'open chrome'
+        self.session.submit(dict(type='voice'))
+        self.assertEqual(self.wait(), live.NO_CHROME)
+        self.send('open notes then open chrome')
+        self.assertEqual(self.wait(), live.NO_CHROME)
+        self.launch.assert_not_called()
+        self.key.assert_not_called()
+        self.bridge._screen.assert_not_called()
+        self.review.assert_not_called()
+        self.model._chat.assert_not_called()
+
+    def test_voice_does_not_launch_on_unsupported_desktop_or_cancelled_recording(self):
+        self.session.apps = False
+        self.dictate.return_value = 'open task manager'
+        self.session.submit(dict(type='voice'))
+        self.assertEqual(self.wait(), 'Ready')
+        self.assertIn(dict(type='draft', text='open task manager'), self.events)
+        self.session.apps = True
+
+        def stopped(cancel, progress, **kwargs):
+            progress('open task manager')
+            cancel.set()
+            return 'open task manager'
+
+        self.dictate.side_effect = stopped
+        self.session.submit(dict(type='voice'))
+        self.assertEqual(self.wait(), 'Stopped')
+        self.launch.assert_not_called()
+        self.bridge._screen.assert_not_called()
+        self.model._chat.assert_not_called()
+
     def test_spoken_commands_outside_one_verified_launch_stay_editable(self):
-        for words, verified in (('open task manager', None), ('Of and extended families', None),
+        for words, verified in (('do not open task manager', None), ('Of and extended families', None),
+                                ('open task manager?', None), ('open task manager then open files', None),
                                 ('open notes', 'open calculator'), ('show desktop', 'show desktop'),
                                 ('open notes then open paint', 'open notes then open paint')):
             def hear(cancel, progress, *, on_command, on_level):

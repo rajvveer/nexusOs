@@ -88,13 +88,13 @@ def exercise(qmp, proc, log, bridge, answer):
         approved = check_terminal(step)
         return 'apply'
 
-    def run(prompt, marker=None):
+    def run(prompt, marker=None, *, voice=False):
         nonlocal current
         current = prompt
         events.clear()
         idle.clear()
         offset = len(console())
-        request = dict(type='run', prompt=prompt, fast=True)
+        request = dict(type='voice', fast=True) if voice else dict(type='run', prompt=prompt, fast=True)
         begin = time.perf_counter()
         session.submit(request)
         # Read the new guest marker before waiting for UI status or window paint.
@@ -103,13 +103,14 @@ def exercise(qmp, proc, log, bridge, answer):
         console()
         current = None
         if marker:
-            print(f'PASS {prompt} -> {marker} in {elapsed:.1f} ms')
+            label = 'voice ' + prompt if voice else prompt
+            print(f'PASS {label} -> {marker} in {elapsed:.1f} ms')
         return offset, elapsed
 
-    def launch(prompt, app):
-        offset, _ = run(prompt, 'AURORA APP OPEN app=' + app + ' ')
+    def launch(prompt, app, *, voice=False):
+        offset, _ = run(prompt, 'AURORA APP OPEN app=' + app + ' ', voice=voice)
         wait('AURORA WINDOW app=nexus.' + app + ' ', offset, seconds=20)
-        shot(app)
+        shot('voice-' + app if voice else app)
         offset = len(console())
         qmp.command('human-monitor-command', {'command-line': 'sendkey alt-f4 50'})
         wait(f'AURORA APP CLOSED app={app} status=0', offset)
@@ -123,7 +124,8 @@ def exercise(qmp, proc, log, bridge, answer):
 
     with patch.object(preview, 'review', review):
         import nexus_ghost_live as live
-        session = live.LiveSession(bridge, emit, apps=True)
+        session = live.LiveSession(bridge, emit, apps=profile.get('live_apps') is True,
+                                   chrome=profile.get('chrome') is True)
         try:
             offset, _ = run('Terminal kaha hai')
             points = [event for event in events if event.get('type') == 'point']
@@ -147,8 +149,27 @@ def exercise(qmp, proc, log, bridge, answer):
             launch('calculator kholo', 'calculator')
             launch('notes kholo', 'notes')
             launch('open task manager', 'monitor')
+            # A final transcript alone, without a high-confidence on_command callback.
+            with patch.object(live, 'dictate', return_value='open task manager') as dictate, \
+                    patch.object(live, 'review') as voice_review:
+                launch('open task manager', 'monitor', voice=True)
+                dictate.assert_called_once()
+                voice_review.assert_not_called()
+                assert not any(event.get('type') == 'draft' for event in events), events
             for app in ('files', 'calendar', 'paint', 'settings', 'help', 'about', 'photos', 'terminal'):
                 launch('open ' + app, app)
+            if session.chrome:
+                with patch.object(live, 'dictate', return_value='open chrome'), \
+                        patch.object(live, 'review') as browser_review:
+                    offset, _ = run('open chrome', 'AURORA LAUNCH app=chrome pid=', voice=True)
+                    browser_review.assert_not_called()
+                    assert not any(event.get('type') == 'draft' for event in events), events
+                    wait('AURORA WINDOW app=google-chrome ', offset, seconds=120)
+                    time.sleep(2)
+                    shot('voice-chrome')
+                    print('PASS Chrome window opened on voice request')
+                    qmp.command('human-monitor-command', {'command-line': 'sendkey alt-f4 50'})
+                    time.sleep(1)
         finally:
             session.close()
 
@@ -164,6 +185,8 @@ def exercise(qmp, proc, log, bridge, answer):
 
 store.demo('Demo')
 assert store.list()[0]['ghost']
+with store.use('Demo') as (_, _, profile):
+    assert profile.get('live_apps') is True
 monitor = qmp_local.QmpMonitor(work, timeout=15)
 original_start = ghost.Bridge.start
 captured = []

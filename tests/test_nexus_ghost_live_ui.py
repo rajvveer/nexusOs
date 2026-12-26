@@ -161,6 +161,18 @@ class BarTest(unittest.TestCase):
         self.assertFalse(b.canvas.find_withtag('wave'))
         self.assertEqual(self.messages, [dict(type='voice')])
 
+    def test_spoken_launch_returns_to_pill_without_editor_or_enter(self):
+        self.ready()
+        b = self.bar
+        for name in ('Activity Monitor', 'Chrome'):
+            b.voice_btn.invoke()
+            b.receive(dict(type='mic', level=20))
+            b.receive(dict(type='status', text='Opening ' + name, busy=False))
+            self.assert_idle()
+            self.assertEqual(b.entry.get(), '')
+            self.assertFalse(b.canvas.find_withtag('wave'))
+        self.assertEqual(self.messages, [dict(type='voice')] * 2)
+
     def test_normal_speed_voice_and_stop(self):
         self.ready()
         b = self.bar
@@ -286,7 +298,7 @@ class BarTest(unittest.TestCase):
         self.assertNotIn('API charges', b.consent)
         self.assertEqual(b.voice_btn['text'], 'Dictate')
         self.assertIn('Mic listens once', b.consent)
-        self.assertIn('open apps directly', b.consent)
+        self.assertIn('opens it directly', b.consent)
         b.voice_btn.invoke()
         b.voice_btn.invoke()
         self.assertEqual(b.run_btn['state'], 'disabled')

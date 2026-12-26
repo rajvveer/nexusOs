@@ -21,7 +21,8 @@ SECONDS = 30
 APPS = {'files': 'f', 'notes': 'n', 'calculator': 'c', 'paint': 'p', 'settings': 'i',
         'help': 'h', 'monitor': 'm', 'calendar': 'k', 'terminal': 't', 'about': 'a', 'photos': 'o'}
 ALIASES = {'activity monitor': 'monitor', 'system settings': 'settings', 'desktop help': 'help',
-           'calc': 'calculator', 'about nexusos': 'about'}
+           'calc': 'calculator', 'about nexusos': 'about', 'google chrome': 'chrome', 'browser': 'chrome'}
+NO_CHROME = 'Chrome is missing from this desktop. Create a new Demo with the Chrome kit.'
 # Only complete, user-entered desktop navigation commands qualify. No text,
 # save, undo, clicks, model proposals or untrusted on-screen labels.
 NAVIGATION = {'win', 'win+w', 'win+d', 'win+up', 'win+down', 'win+left', 'win+right',
@@ -41,7 +42,7 @@ def direct(prompt, apps):
         if apps:
             name = guide.open_target(part)
             name = ALIASES.get(name, name)
-            if name in APPS:
+            if name in APPS or name == 'chrome':
                 result.append(('launch', name))
                 continue
         step = guide.shortcut(part)
@@ -58,8 +59,9 @@ def valid(prompt):
 class LiveSession:
     """One worker, one replaceable pending goal. Stop invalidates both immediately."""
 
-    def __init__(self, bridge, emit, *, apps=False):
+    def __init__(self, bridge, emit, *, apps=False, chrome=False):
         self.bridge, self.emit, self.apps = bridge, emit, apps
+        self.chrome = chrome
         self.cloud = isinstance(bridge.model, ApiModel)
         self.destination = bridge.model.provider + ' / ' + bridge.model.target(True) if self.cloud else 'Local'
         self.ocr = LiveOCR()
@@ -148,6 +150,15 @@ class LiveSession:
             check()
             self.emit(dict(type='status', busy=True, text=text))
 
+        def launch(name, fast):
+            check()
+            if name == 'chrome':
+                # Aurora reserves Super+Alt+C for Calculator. Chrome has its own shortcut.
+                step = dict(action='key', value=guide.OPEN_KEYS['chrome'], reason='Open Chrome in NexusOS.')
+                guide.execute(self.bridge.control, step, (1280, 800), cancel, fast=fast)
+            else:
+                guide.launch(self.bridge.control, APPS[name], cancel, fast=fast)
+
         if task['type'] == 'voice':
             def feedback(**detail):
                 check()
@@ -159,13 +170,14 @@ class LiveSession:
             check()
             if not valid(words):
                 return 'No transcript selected'
-            # Only one final, confident built-in launch can bypass the editor.
-            # Speech never implicitly authorizes a screenshot, model or review step.
-            steps = direct(words, self.apps) if heard == [words] else []
+            # An explicit launch in the final transcript is enough. An optional
+            # grammar match must agree. Partial speech never dispatches input.
+            steps = direct(words, self.apps) if not heard or heard == [words] else []
             if len(steps) == 1 and steps[0][0] == 'launch':
                 name = steps[0][1]
-                check()
-                guide.launch(self.bridge.control, APPS[name], cancel, fast=task.get('fast') is not False)
+                if name == 'chrome' and not self.chrome:
+                    return NO_CHROME
+                launch(name, task.get('fast') is not False)
                 return 'Opening ' + ('Activity Monitor' if name == 'monitor' else name.title())
             self.emit(dict(type='draft', text=words))
             return 'Ready'
@@ -186,12 +198,14 @@ class LiveSession:
 
         prompt, fast = task['prompt'], task['fast']
         steps = direct(prompt, self.apps)
+        if ('launch', 'chrome') in steps and not self.chrome:
+            return NO_CHROME
         for n, (action, value) in enumerate(steps):
             if n and cancel.wait(.20 if fast else .40):
                 raise InterruptedError()
             status(f'{n + 1}/{len(steps)}   {action.title()} {value}')
             if action == 'launch':
-                guide.launch(self.bridge.control, APPS[value], cancel, fast=fast)
+                launch(value, fast)
             else:
                 step = dict(action='key', value=value, reason='User requested desktop navigation.')
                 # No coordinates in a keyboard action. Skip the screendump.
@@ -260,7 +274,7 @@ class LiveSession:
 
 
 @contextmanager
-def live_bar(bridge, pid, *, apps=False):
+def live_bar(bridge, pid, *, apps=False, chrome=False):
     """The UI process never receives the API key, image bytes or an input handle."""
     ui = Path(__file__).with_name('nexus_ghost_live_ui.py')
     child = subprocess.Popen([sys.executable, '-I', '-B', str(ui), str(pid)], stdin=subprocess.PIPE,
@@ -284,7 +298,7 @@ def live_bar(bridge, pid, *, apps=False):
                     with suppress(OSError):
                         child.terminate()
 
-    session = LiveSession(bridge, emit, apps=apps)
+    session = LiveSession(bridge, emit, apps=apps, chrome=chrome)
 
     def receive():
         try:

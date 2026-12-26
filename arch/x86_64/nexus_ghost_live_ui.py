@@ -282,7 +282,7 @@ class Bar(Surface):
             self.consent = (f'Run may send your request and up to 5 guest frames to {model}. '
                             '\n30s per task. API charges may apply.' if cloud else
                             'Local only. Up to 5 guest frames per task, 30s limit. '
-                            '\nMic listens once. Clear app requests can open apps directly.')
+                            '\nMic listens once. A single app command opens it directly.')
             self.ready = True
             self.message('Ready')
             self.controls()
@@ -295,13 +295,16 @@ class Bar(Surface):
             self.draw_voice()
         elif kind == 'status':
             self.busy = event.get('busy') is True
+            was_listening = self.listening
             if not self.busy:
-                was_listening = self.listening
                 self.stopping = self.listening = False
             if not self.stopping:
                 text = event.get('text', '')
+                # Aurora shows its own launch notice. Keep the mic pill in place.
+                if was_listening and not self.busy and text.startswith('Opening '):
+                    text = 'Ready'
                 self.message(text, MINT if self.busy else INK)
-                if not self.busy and text.startswith(('Opening ', 'Sent locally   ')):
+                if not self.busy and text.startswith('Sent locally   '):
                     self.root.after(1800, self.clear_feedback, text)
             self.controls()
             if not self.busy and was_listening and self.editing and not self.compact:

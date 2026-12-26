@@ -85,7 +85,7 @@ exit /b 1
     (folder / filename).write_bytes(text.replace('\n', '\r\n').encode('ascii'))
 
 
-def assemble(folder, apt, desk):
+def assemble(folder, apt, desk, *, browser=False):
     # A closed list prevents stale disk images, secrets, working files or logs
     # from entering the archive. All desktop files are built in a fresh folder.
     if os.path.lexists(folder):
@@ -108,7 +108,9 @@ def assemble(folder, apt, desk):
             path.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / name, path)
         lab = dest / 'arch/x86_64/out/fork-runtime'
-        runtime.build(lab, apt, desk)
+        runtime.build(lab, apt, desk, browser=browser)
+        template = '1 GiB' if browser else '160 MiB'
+        browser_hint = 'Try open Chrome in this offline desktop.\n' if browser else ''
         samples(dest / 'Lessons')
         launcher(dest, 'Start Nexus Fork.cmd', '')
         launcher(dest, 'Start Nexus Ghost.cmd', '')
@@ -120,7 +122,8 @@ def assemble(folder, apt, desk):
             'Keep the suggested GPT-OSS 120B model. Qwen 3.8 27B handles screens.\n'
             'Enter your own key, choose Use API model, then Demo and Ghost Live.\n'
             'Click Control computer to type, or tap the mic and wait for Talk or type.\n'
-            'Try open task manager. Clear built-in app requests can launch directly.\n'
+            'Try open task manager. A complete request to open one built-in app runs directly.\n'
+            f'{browser_hint}'
             'For an editable draft, check the words and press Enter to send.\n'
             'Drag the bar to move it. Right-click for options or use the three dots when typing.\n'
             'In the floating bar try calculator kholo, workspace 2 or Terminal kaha hai.\n'
@@ -142,7 +145,7 @@ def assemble(folder, apt, desk):
             'For other lessons use Start Nexus Fork.cmd. To preview all three chapters\n'
             'in a browser, open Lessons\\The-last-over.html. No upload or account needed.\n\n'
             'Requires Windows x64, Python 3.11+ with Tk and QEMU in C:\\Program Files\\qemu.\n'
-            'The first desktop needs a 160 MiB template copy and 2 GiB of guest RAM.\n'
+            f'The first desktop needs a {template} template copy and 2 GiB of guest RAM.\n'
             'Use Shut Down inside NexusOS to finish. The Windows library is private to\n'
             'this Windows account and stored in %LOCALAPPDATA%\\NexusFork\\Library.\n'
             'The files are not encrypted. See docs\\NEXUS_FORK.md for details.\n'
@@ -163,5 +166,6 @@ if __name__ == '__main__':
     parser.add_argument('dest', type=Path)
     parser.add_argument('--apt-cache', type=Path, required=True)
     parser.add_argument('--desk-cache', type=Path)
+    parser.add_argument('--with-chrome', action='store_true', help='Use local Chrome archives in a private test kit.')
     args = parser.parse_args()
-    assemble(args.dest, args.apt_cache, args.desk_cache)
+    assemble(args.dest, args.apt_cache, args.desk_cache, browser=args.with_chrome)

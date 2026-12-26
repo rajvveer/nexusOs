@@ -30,6 +30,17 @@ import elfneeded
 import runtime
 
 SIZE = 160 << 20
+BROWSER_SIZE = 1024 << 20
+CHROME_ARGS = b"""/opt/google/chrome/chrome
+--ozone-platform=wayland
+--disable-gpu
+--no-first-run
+--no-default-browser-check
+--disable-background-networking
+--ipc-connection-timeout=120
+--user-data-dir=/home/nexus/chrome-desktop-profile
+chrome://newtab/
+"""
 LIB = 'lib/x86_64-linux-gnu/'
 PACKAGES = """
 dash coreutils grep sed libacl1 libattr1 libcap2 libgmp10 libselinux1 libffi8
@@ -146,13 +157,13 @@ def verify_elf(files, scratch):
                     raise ValueError(f'Missing {lib} required by {name}')
 
 
-def make_disk(path, files):
+def make_disk(path, files, size=SIZE):
     fat = aurora.fat
     start = fat.DATA_LBA
-    total = SIZE // fat.SECTOR - start
+    total = size // fat.SECTOR - start
     with path.open('xb') as image:
         aurora.storage.sparse(image)
-        image.truncate(SIZE)
+        image.truncate(size)
         mbr = bytearray(fat.SECTOR)
         mbr[446 + 4] = 0x0c
         struct.pack_into('<II', mbr, 446 + 8, start, total)
@@ -186,7 +197,7 @@ def make_disk(path, files):
             raise ValueError('Missing runtime directory.')
 
 
-def build(dest, apt, desk=None):
+def build(dest, apt, desk=None, *, browser=False):
     if os.path.lexists(dest):
         raise FileExistsError('Choose a new runtime directory.')
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -201,14 +212,22 @@ def build(dest, apt, desk=None):
         (licenses / 'packages.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
         files = guest_files(packages, apt, desk, licenses)
         verify_elf(files, Path(temp) / 'check.elf')
-        make_disk(folder / 'base.img', files)
+        if browser:
+            from nexus_fork_browser import build_files
+            build_files(files, licenses)
+            if not files.get('opt/google/chrome/chrome', b'').startswith(b'\x7fELF'):
+                raise ValueError('Missing Chrome executable.')
+            files['nexus/chrome-desktop.args'] = CHROME_ARGS
+        make_disk(folder / 'base.img', files, BROWSER_SIZE if browser else SIZE)
         shutil.copyfile(OUT / 'nexus64.img', folder / 'kernel.img')
         hashes = {name: aurora.digest(folder / name) for name in ('base.img', 'kernel.img')}
         hashes['ghost'] = 1
         hashes['live_apps'] = 1
+        if browser:
+            hashes['chrome'] = 1
         (folder / 'runtime.json').write_text(json.dumps(hashes, indent=2) + '\n', encoding='utf-8')
         folder.rename(dest)
-    print(f'Built {dest} from {len(packages)} verified packages, {len(files)} files, '
+    print(f'Built {dest} from {len(packages)} verified base packages, {len(files)} files, '
           f'{sum(map(len, files.values())) / (1 << 20):.1f} MiB of data.')
     print(json.dumps(hashes, indent=2))
 
@@ -218,5 +237,6 @@ if __name__ == '__main__':
     parser.add_argument('dest', type=Path)
     parser.add_argument('--apt-cache', type=Path, required=True)
     parser.add_argument('--desk-cache', type=Path)
+    parser.add_argument('--with-chrome', action='store_true', help='Add Chrome from the local locked package cache.')
     args = parser.parse_args()
-    build(args.dest, args.apt_cache, args.desk_cache)
+    build(args.dest, args.apt_cache, args.desk_cache, browser=args.with_chrome)

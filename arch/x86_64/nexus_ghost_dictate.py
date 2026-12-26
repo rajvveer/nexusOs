@@ -11,7 +11,8 @@ import nexus_ghost_consent as consent
 # dictation by guessing the nearest command. The caller decides what it can run.
 _APPS = ('files', 'file manager', 'notes', 'notepad', 'calculator', 'paint', 'settings',
          'system settings', 'help', 'desktop help', 'monitor', 'activity monitor', 'task manager',
-         'taskmanager', 'calendar', 'terminal', 'about nexusos', 'photos', 'chrome', 'launchpad', 'spotlight')
+         'taskmanager', 'calendar', 'terminal', 'about nexusos', 'photos', 'chrome', 'google chrome',
+         'browser', 'launchpad', 'spotlight')
 _COMMANDS = frozenset(
     phrase for app in _APPS
     for phrase in ('open ' + app, 'launch ' + app, app + ' kholo', app + ' khol do', app + ' open karo')
