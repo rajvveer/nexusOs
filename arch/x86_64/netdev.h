@@ -277,6 +277,7 @@ struct route {
     uint32_t table, metric, mtu, flags, advmss, hoplimit;
     uint64_t expires_ns;                  /* 0: permanent */
     uint64_t created_ns;
+    bool ra;                              /* out of a router advertisement (route_from_ra) */
 };
 struct rule {
     struct rule* next;
@@ -304,6 +305,7 @@ int route_add(const struct route* route, bool replace, bool exclusive, bool noti
 int route_del(const struct route* match, bool notify);   /* fields left 0 match anything */
 void route_flush_dev(struct netdev* dev, uint8_t family);
 void route_flush_proto(struct netdev* dev, uint8_t family, uint8_t protocol);
+void route_from_ra(const struct route* route, bool live);   /* a default router or on-link prefix advertised (live) or withdrawn */
 /* Route `dst` (oif: SO_BINDTODEVICE/IPV6_PKTINFO/scope id, 0 none; src: a bound source or NULL; mark: SO_MARK).
  * 0 or -ENETUNREACH (-101) / -EHOSTUNREACH (-113) / -EACCES (prohibit) / -EINVAL. */
 int route_lookup(uint8_t family, const struct ip6a* dst, const struct ip6a* src, unsigned oif, uint32_t mark,

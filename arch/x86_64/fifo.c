@@ -9,8 +9,8 @@
 #include "native.h"
 #include "../../kernel/string.h"
 
-struct fifo_node { uint64_t identity; struct pipe_end* any; unsigned opens; struct fifo_node* next; };
-struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; uint32_t generation; char path[1024]; };
+struct fifo_node { uint64_t identity; uint32_t generation; struct pipe_end* any; unsigned opens; struct fifo_node* next; };
+struct fifo_file { struct fifo_node* node; struct pipe_end *reader, *writer; unsigned writers_at_open; uint32_t generation; struct linux_stat opened; char path[1024]; };
 _Static_assert(sizeof(struct fifo_file) <= 4096, "fifo description record");
 static struct fifo_node* nodes;
 static const struct object_operations fifo_operations;
@@ -50,8 +50,9 @@ static uint32_t file_ready(void* object) {
 }
 static void* file_source(void* object) { struct fifo_file* f = object; return f->reader ? (void*)f->reader : (void*)f->writer; }
 static void file_stat(void* object, struct linux_stat* stat) {
-    struct fifo_file* f = object;
-    if (disk_path_stat(f->path, stat)) { memset(stat, 0, sizeof(*stat)); stat->mode = 0010600; stat->ino = f->node->identity; stat->nlink = 0; }
+    struct fifo_file* f = object; struct linux_stat now;
+    *stat = f->opened;   /* unlinked or renamed: as it was opened, never another file that has the name now */
+    if (!disk_path_stat(f->path, &now) && now.dev == stat->dev && now.ino == stat->ino) *stat = now; else stat->nlink = 0;
     stat->size = (int64_t)pipe_available(f->reader ? f->reader : f->writer); stat->block_size = 4096;
 }
 static const struct object_operations fifo_operations = {file_io, file_ioctl, file_ready, file_source, file_release, file_stat};
@@ -62,21 +63,29 @@ bool fifo_matches(struct open_file* description, const fat32_file_t* file) {
            f->node->identity == disk_inode_id(file);
 }
 bool fifo_description(struct open_file* description) { return fd_object(description, &fifo_operations) != NULL; }
+/* An unlinked FIFO keeps its inode while a description is open (kernel.c disk_inode_live), as on Linux: its number, which
+ * finds the pipe, is not given to a new file that would then get the old FIFO's readers and data. */
+bool fifo_inode_open(uint64_t identity) {
+    for (const struct fifo_node* node = nodes; node; node = node->next) if (node->identity == identity) return true;
+    return false;
+}
 
 int fifo_open(uint64_t identity, uint32_t generation, uint64_t flags, const char* path) {
     unsigned access = flags & 3; bool nonblock = (flags & 0x800) != 0;
     if (access == 3) return -22;
+    struct linux_stat opened;   /* before the pipe is looked up: this may wait */
+    if (disk_path_stat(path, &opened)) { memset(&opened, 0, sizeof(opened)); opened.mode = 0010000; opened.ino = identity; opened.uid = opened.gid = 65534; }
     struct fifo_node* node = nodes;
-    while (node && node->identity != identity) node = node->next;
+    while (node && (node->identity != identity || node->generation != generation)) node = node->next;
     if (!node && access == 1 && nonblock) return -6;   /* O_WRONLY|O_NONBLOCK and nobody reads: ENXIO */
     if (node && access == 1 && nonblock && !pipe_end_open(node->any, false)) return -6;
     struct fifo_file* f = (void*)page_alloc(); if (!f) return -12;
     if (!node) {
         node = (void*)page_alloc(); if (!node) { page_free((uint64_t)f); return -12; }
         node->any = pipe_create_named(); if (!node->any) { page_free((uint64_t)node); page_free((uint64_t)f); return -12; }
-        node->identity = identity; node->opens = 0; node->next = nodes; nodes = node;
+        node->identity = identity; node->generation = generation; node->opens = 0; node->next = nodes; nodes = node;
     }
-    f->generation = generation;
+    f->generation = generation; f->opened = opened;
     node->opens++; f->node = node; f->reader = f->writer = NULL;
     size_t length = strlen(path); if (length >= sizeof(f->path)) length = sizeof(f->path) - 1;
     memcpy(f->path, path, length); f->path[length] = 0;

@@ -20,7 +20,8 @@ enum { AURORA_AUTH_OK, AURORA_AUTH_WRONG, AURORA_AUTH_NO_PASSWORD, AURORA_AUTH_L
        AURORA_AUTH_DENIED, AURORA_AUTH_READONLY, AURORA_AUTH_INVALID, AURORA_AUTH_THROTTLED };
 
 /* Login accounts: uid 1000..59999 (and root only when asked), in /etc/passwd order; password state filled in
- * (AURORA_PW_UNKNOWN when /etc/shadow is unreadable here). */
+ * (AURORA_PW_UNKNOWN when /etc/shadow is unreadable here). 0 when /etc/passwd cannot be read; only a disk without that
+ * file gets one made-up account without a password ("nexus", uid 1000). */
 int aurora_users(struct aurora_user* out, int capacity, bool with_root);
 bool aurora_user_find(const char* name, struct aurora_user* out);
 bool aurora_user_by_uid(unsigned uid, struct aurora_user* out);

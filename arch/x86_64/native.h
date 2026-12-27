@@ -312,7 +312,11 @@ struct memory_file {
     bool daemon, syncing;              /* a FUSE file: its reads and writes wait for a process; a write-back pass runs */
     bool cut;                          /* made shorter, and the daemon has not been told yet */
     uint64_t cuts, pass;               /* times it was made shorter; the last memory_file_sync_daemons pass that saw it */
+    struct memory_quota* quota; uint64_t quota_pages; /* tmpfs size= (tmpfs.c): pages this file charged to its filesystem */
 };
+struct memory_quota { uint64_t used, limit; };   /* pages; limit 0: none */
+bool memory_quota_grow(struct memory_file* file, uint64_t new_size);   /* shmem.c: charge growth to file->quota (false: ENOSPC) */
+void memory_quota_detach(struct memory_file* file);                     /* shmem.c: return the charge, forget the quota */
 struct memory_file* memory_file_create(unsigned flags);
 void memory_file_retain(struct memory_file* file);
 void memory_file_release(struct memory_file* file);
@@ -397,11 +401,6 @@ struct filesystem_state* filesystem_clone(struct filesystem_state* source, bool 
 void filesystem_activate(struct filesystem_state* state);
 void filesystem_release(struct filesystem_state* state);
 bool mount_detached_proc(struct open_file* file);
-unsigned filesystem_mount_space(void);
-int filesystem_new_mount_space(struct filesystem_state* state);
-int mount_space_create(void);
-void mount_space_retain(unsigned slot);
-void mount_space_release(unsigned slot);
 unsigned filesystem_users(struct filesystem_state* state);   /* tasks sharing it (CLONE_FS); setns(CLONE_NEWUSER) */
 bool filesystem_chrooted(void);
 struct open_file* filesystem_directory(struct filesystem_state* state, bool root);
@@ -415,6 +414,7 @@ void credentials_boot_root(bool root);  /* the next boot session runs as root (t
 void credentials_activate(struct credentials* credentials);
 struct credentials* credentials_clone(struct credentials* source, bool new_user_namespace, int* error);
 struct credentials* credentials_exec(struct credentials* source);
+bool credentials_exec_raised(struct credentials* old, struct credentials* next);   /* the new program has other rights than the one that started it */
 bool credentials_exec_secure(bool file_setid);   /* AT_SECURE for the execve being prepared */
 void credentials_destroy(struct credentials* credentials);
 uint32_t credentials_id(struct credentials* credentials, bool group, unsigned which);
@@ -424,6 +424,7 @@ struct user_namespace* credentials_namespace(struct credentials* credentials);
 bool credentials_kernel_from_visible(uint32_t id, bool group, uint32_t* result);
 bool credentials_in_group(struct credentials* credentials, uint32_t gid, bool real);
 bool credentials_capable(struct credentials* credentials, struct user_namespace* space, unsigned capability);
+bool credentials_capable_wrt(uint32_t uid, uint32_t gid, unsigned capability);   /* over an inode with this owner, in the caller's user namespace */
 bool credentials_signal_allowed(struct credentials* target);
 bool credentials_inspect_allowed(struct credentials* target, bool dumpable);
 bool credentials_limits_allowed(struct credentials* target);
@@ -455,8 +456,6 @@ struct pid_namespace* pid_namespace_root(void);
 struct pid_namespace* pid_namespace_create(struct pid_namespace* parent, struct credentials* owner, int* error);
 void pid_namespace_retain(struct pid_namespace* space);
 void pid_namespace_release(struct pid_namespace* space);
-struct pid_namespace* proc_pid_view(void);              /* kernel.c: the namespace of the /proc the caller sees */
-void proc_view_forget(struct pid_namespace* space);     /* kernel.c: a namespace ends (pid.c) */
 bool pid_namespace_contains(struct pid_namespace* ancestor, struct pid_namespace* space);
 struct pid_identity* pid_allocate(struct pid_namespace* space);
 void pid_publish(struct pid_identity* pid);
@@ -495,9 +494,11 @@ struct input_reader { uint64_t sequence; int clock; bool report; uint32_t seat; 
 /* seat.c: the console user (logind-style device access for the one seat; pid 1 sets it on session switches) */
 uint32_t seat_console_uid(void);
 bool seat_device_access(void);                 /* root, pid 1 or the console user may open console devices */
+bool seat_input_access(void);                  /* ... and the console's keyboard and pointer: not the console user's own programs */
 uint32_t seat_open_token(void);                /* stored in an input reader at open */
 bool seat_revoked(uint32_t token);             /* the console user changed since (not for root/pid 1 readers) */
 int64_t seat_prctl(uint64_t operation, uint64_t value);   /* prctl(PR_NEXUS_SEAT, 0 get | 1 set, uid) */
+void uinput_seat_changed(uint32_t uid);        /* uinput.c: what the virtual keyboards of other users hold down goes up */
 #define PR_NEXUS_SEAT 0x4E585301
 #define PR_NEXUS_CAMERA 0x4E585303                  /* camera privacy rules (v4l2.c v4l2_privacy_prctl) */
 int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c);
@@ -737,7 +738,9 @@ int64_t task_futex_waitv(struct registers* registers);   /* futex_waitv (449, ka
 int64_t kabi3_knob(const char* name);   /* kabi3.c: an integer sysctl's value (-1: none) */
 extern unsigned fd_async_count; void fd_async_event(void* source);
 void inotify_self_event(const fat32_file_t* file, uint32_t mask);   /* kabi3: inotify.c, the object's own watches only */
-int task_signal_poll(uint32_t pid, bool group, unsigned number, int code, int64_t band, int fd);   /* kabi3: F_SETSIG siginfo (process.c) */   /* kernel.c: O_ASYNC / SIGIO */
+void task_send_sigio(struct pid_identity* owner, unsigned type, const uint32_t by[2], unsigned number, unsigned reason, int fd);   /* process.c, for kernel.c: O_ASYNC / SIGIO, F_SETSIG, lease breaks */
+bool task_owner_exists(struct pid_identity* owner, unsigned type);
+uint64_t task_exec_id(uint32_t pid);      /* process.c: a number no other process or program ever has (0: no such process) */
 int64_t task_session(uint64_t call, int64_t pid, int64_t group);
 void task_set_clear_tid(uint64_t address);
 void native_set_executable(const char* path);
@@ -760,6 +763,8 @@ struct directory_item { uint64_t inode, next; uint8_t type; char name[256]; };
 unsigned cg_total(void);
 const char* cg_task_path(uint32_t tid);
 bool cg_device(unsigned mode, uint32_t dev, unsigned access);
+bool cg_confined(void);
+bool kernel_device_denied(uint32_t mode, uint64_t rdev, unsigned access);   /* kernel.c: by the v1 rules or a v2 device program; 1 read, 2 write, 4 mknod */
 int cg_change(const char* path, bool create);
 int cg_resolve(const char* path, unsigned* node);
 int cg_stat(unsigned node, struct linux_stat* st);
@@ -843,6 +848,7 @@ int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument);
 struct pipe_end* fd_anonymous_pipe(struct open_file* file);
 void pipe_owner(struct pipe_end* end, struct linux_stat* st);
 int pipe_chown(struct pipe_end* end, uint32_t uid, uint32_t gid);
+int pipe_chmod(struct pipe_end* end, uint32_t mode);
 uint64_t pipe_identity(struct pipe_end* end);
 unsigned pipe_available(struct pipe_end* end);
 uint32_t pipe_ready(struct pipe_end* end);
@@ -853,6 +859,7 @@ int pipe_wait(struct pipe_end* any);
 int fifo_open(uint64_t identity, uint32_t generation, uint64_t flags, const char* path); /* open(2) of a FIFO inode */
 bool fifo_matches(struct open_file* description, const fat32_file_t* file);
 bool fifo_description(struct open_file* description);
+bool fifo_inode_open(uint64_t identity);                    /* a description of this FIFO inode is open */
 struct event_poll;
 int fd_create_epoll(struct event_poll* poll, bool close_exec);
 struct event_poll* fd_epoll(struct open_file* description);
@@ -915,6 +922,7 @@ bool signals_share_pending(struct signal_state* state, struct signal_state* sour
 void signals_disable_altstack(struct signal_state* state);
 bool signals_masked(struct signal_state* state, unsigned number);
 bool signals_has_handler(struct signal_state* state, unsigned number);
+bool task_init_ignores(uint64_t number);                                     /* process.c: the calling thread is an init without a handler for it */
 void signals_activate(struct signal_state* state);
 void signals_destroy(struct signal_state* state);
 void signals_selftest(void);
@@ -1104,6 +1112,7 @@ struct kslab_page;
 struct kslab { unsigned size, pages; uint64_t objects; struct kslab_page* partial; };   /* kslab.c: size-byte slots in pages */
 void* kslab_alloc(struct kslab* slab);          /* zeroed object, NULL without memory */
 void kslab_free(struct kslab* slab, void* object);
+uint64_t cgroup_hierarchy_pages(void);          /* cgroup.c: pages of the cgroups themselves (they outlive their creator) */
 void* kalloc(uint64_t bytes);                    /* zeroed; size classes up to 2016 bytes, else the arena */
 void kfree(void* object, uint64_t bytes);       /* the size given to kalloc */
 /* signal.c additions */
@@ -1131,7 +1140,28 @@ bool sigpending_charge_current(uint32_t* charged);           /* a POSIX timer's 
 void sigpending_uncharge(uint32_t charged);
 uint32_t sigpending_count(uint32_t uid);
 /* pidfd.c */
-struct clone3_request { struct registers* frame; uint64_t pidfd; bool clear_sighand; };
+struct cgroup;
+struct clone3_request { struct registers* frame; uint64_t pidfd; bool clear_sighand; struct cgroup* cgroup; };   /* cgroup: CLONE_INTO_CGROUP */
+struct proc_handle* kernel_file_proc(struct open_file* description);   /* kernel.c: an FD_PROC description's handle */
+/* cont3: mount namespaces (mount.c; filesystem_state.mntns, NULL = initial) and UTS namespaces (uts.c) */
+struct mnt_namespace; struct uts_ns;
+struct mnt_namespace* filesystem_mntns(struct filesystem_state* state);   /* NULL state: the active one */
+void filesystem_set_mntns(struct filesystem_state* state, struct mnt_namespace* ns);
+struct mnt_namespace* mntns_copy(struct mnt_namespace* from, struct user_namespace* owner, int* error);
+struct mnt_namespace* mntns_get(struct mnt_namespace* ns);
+void mntns_put(struct mnt_namespace* ns);
+bool mntns_chrooted(void);   /* the caller's root is not its mount namespace's root */
+struct uts_ns* uts_ns_new(struct uts_ns* from, int* error);
+struct uts_ns* uts_ns_get(struct uts_ns* ns);
+void uts_ns_put(struct uts_ns* ns);
+const char* mount_virtual_path(const char* path, char* buffer);   /* mount.c: a path inside proc/sys/dev views -> the kernel path */
+const char* mount_source_path(const char* path, char* full);   /* mount.c: the place on the root filesystem of a path below a bind of a root directory, else path */
+void kernel_fat_owner(const char* path, fat32_file_t* file);   /* kernel.c: owner and mode the FAT32 root's access rules give a file (overlay.c) */
+int mount_root_name(char* path);   /* mount.c: a new name below a bind of a root directory -> its place on the root filesystem */
+bool mount_virtual_nodev(const char* path);                       /* mount.c: the view covering path is nodev */
+bool mount_path_readonly(const char* path);                       /* mount.c: a read-only mount (or bind) covers path */
+bool cgroupfs_path(const char* path);
+struct cgroup* proc_cgroup_directory(struct proc_handle* handle);      /* proc.c: an open cgroup2 directory */
 int64_t pidfd_call(struct registers* r);                     /* pidfd_open/send_signal/getfd, clone3, waitid(P_PIDFD) */
 void pidfd_process_changed(struct pid_identity* identity);   /* process.c: exited / reaped */
 int pidfd_clone_install(struct pid_identity* identity, uint64_t address);   /* process.c: CLONE_PIDFD */
@@ -1166,7 +1196,15 @@ unsigned sysvipc_objects(void);
 struct landlock_domain;
 extern unsigned landlock_users;                             /* credentials with a domain (native_dispatch fast path) */
 int64_t landlock_call(struct registers* r);                 /* landlock_create_ruleset, _add_rule, _restrict_self */
-int64_t landlock_check(struct registers* r);                /* native_dispatch: 0 or -EACCES/-EXDEV/... */
+int64_t landlock_check(struct registers* r);                /* native_dispatch, for calls without a path: 0 or -EACCES/-EPERM */
+/* Asked by every operation with the path it has resolved, right after that: 0 or the call's error */
+int landlock_open(const char* path, struct open_file* bound, uint64_t flags);
+int landlock_make(const char* path, uint32_t mode);
+int landlock_remove(const char* path, bool directory);
+int landlock_refer(const char* from, struct open_file* bound, const char* to, bool removable, bool exchange);
+int landlock_truncate(const char* path, struct open_file* bound);
+int landlock_execute(const char* path, struct open_file* bound);
+int landlock_net(uint16_t port, bool connect);
 int landlock_core_check(const char* path, bool replaces);   /* the caller's core file: 0 or -EACCES */
 void landlock_retain(struct landlock_domain* domain);       /* credentials.c: a copy of credentials keeps the sandbox */
 void landlock_release(struct landlock_domain* domain);
@@ -1177,8 +1215,8 @@ int64_t mountapi_call(struct registers* r);                 /* mountapi.c: fsope
 void space_exit_mappings(void);                             /* kernel.c: exit_mm (process.c terminate) */
 int64_t kabi_pdeath_set(uint64_t number);                   /* kabi.c: PR_SET_PDEATHSIG / PR_GET_PDEATHSIG */
 int64_t kabi_pdeath_get(uint64_t address);
-unsigned kabi_pdeath_signal(uint32_t tid);
-void kabi_pdeath_forget(uint32_t tid);
+unsigned task_pdeath(void);                               /* process.c: the caller's, 0 none */
+void task_set_pdeath(unsigned number);
 /* ---- kabi3 (wave 3): io_uring, rseq, POSIX message queues, statmount/listmount, openat2, splice/tee ---- */
 #define IOURING_SYSCALL_VECTOR 0x1F0U     /* native_dispatch: a request issued as its system call (no seccomp, no signal delivery) */
 #define IOURING_FIXED_FD 0x7FFFFF00U      /* file_get: the file of the io_uring request in progress (+1: its second file) */
@@ -1193,11 +1231,14 @@ bool signalfd_descriptor(struct open_file* description);                    /* s
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode);           /* kernel.c: open(2) of a resolved absolute path */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode);   /* kernel.c: open(2) of a resolved absolute path; -EAGAIN: a part of it has become a symbolic link */
 int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
 int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
+struct open_file** task_fixed_files(void);                                  /* process.c: of the calling thread */
+int64_t inner_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);   /* a system call for a request (iouring.c, aio.c) */
 struct open_file* iouring_fixed_file(uint64_t fd);
 struct memory_file* iouring_mapping(struct open_file* description, uint64_t* offset, uint64_t length);
+bool iouring_descriptor(struct open_file* description);
 bool fd_nowait_capable(struct open_file* description);
 void iouring_task_exec(uint32_t tid, uint32_t pid);
 void iouring_task_exit(uint32_t tid, uint32_t pid, bool last_user);         /* process.c: thread exit; exit/exec of the process */
@@ -1231,6 +1272,7 @@ int mqueue_unlink_path(const char* path);
 void mqueue_device_stat(unsigned device, struct linux_stat* stat);
 int mqueue_directory(uint64_t position, struct directory_item* item);
 void mqueue_namespace_gone(uint32_t slot);
+void mqueue_process_gone(uint32_t pid);                                      /* process.c: the end of a process or its exec drops its mq_notify registrations; can sleep */
 unsigned mqueue_objects(void);
 uint32_t mqueue_proc_mode(const char* name);                                 /* /proc/sys/fs/mqueue */
 int mqueue_proc_text(const char* name, char* out, unsigned capacity);

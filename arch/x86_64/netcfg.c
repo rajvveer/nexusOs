@@ -270,9 +270,10 @@ static int firewall_off(void) {
     int e = run_batch(&b); return e == -ENOENT ? 0 : e;
 }
 static int firewall_on(const char* allow_tcp) {
-    firewall_off();
+    /* one transaction: the old table goes and the new one comes together (or the old one stays), never a moment without it */
     static struct nbuf b; batch_begin(&b);
-    unsigned at = msg_begin(&b, (10 << 8) | 0 /* NEWTABLE */, NLM_F_CREATE | NLM_F_ACK, 1, 0); attr_str(&b, 1, "nexus"); msg_end(&b, at);
+    unsigned at = msg_begin(&b, (10 << 8) | 26 /* DESTROYTABLE: none is fine */, NLM_F_ACK, 1, 0); attr_str(&b, 1, "nexus"); msg_end(&b, at);
+    at = msg_begin(&b, (10 << 8) | 0 /* NEWTABLE */, NLM_F_CREATE | NLM_F_ACK, 1, 0); attr_str(&b, 1, "nexus"); msg_end(&b, at);
     at = msg_begin(&b, (10 << 8) | 3 /* NEWCHAIN */, NLM_F_CREATE | NLM_F_ACK, 1, 0);
     attr_str(&b, 1, "nexus"); attr_str(&b, 3, "input");
     nest(&b, 4); attr_be32(&b, 1, 1 /* NF_INET_LOCAL_IN */); attr_be32(&b, 2, 0); unnest(&b);
@@ -341,7 +342,7 @@ static bool netd_exchange(const char* request, char* reply, size_t size) {
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", NETCFG_SOCKET);
     struct timeval tv = {30, 0}; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     size_t length = strlen(request), used = 0;
-    bool ok = !connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, request, length) == (ssize_t)length;
+    bool ok = !connect(s, (struct sockaddr*)&a, sizeof(a)) && root_peer(s) && send(s, request, length, MSG_NOSIGNAL) == (ssize_t)length;   /* (a request can carry a Wi-Fi password) */
     if (ok) shutdown(s, SHUT_WR);
     while (ok && used + 1 < size) { ssize_t n = read(s, reply + used, size - 1 - used); if (n <= 0) break; used += (size_t)n; }
     reply[used] = 0; close(s);

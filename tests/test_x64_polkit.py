@@ -9,7 +9,9 @@ and a non-admin 'alice', and /nexus/init-as-root so init runs as root. The drive
 checks the broker's QUERY/CHECK decisions, the SO_PEERCRED subject binding, that pkexec escalates to root only for an
 administrator with the right password, and that both the broker and pkexec's no-broker fallback go through
 nexus-auth: 5 wrong passwords (2 s each) lock the account, the 6th attempt is refused even with the right password,
-the tally /var/lib/nexus-auth/USER counts 5, and after the 60 s lockout the account authenticates again (tally 0).
+the tally /var/lib/nexus-auth/USER counts 5, and after the 60 s lockout the account authenticates again (tally 0). A
+caller that ignores SIGCHLD, blocks signals and sets tiny limits gets the same answers, also for 'yves', whose yescrypt
+hash cannot be computed on this disk (/usr/sbin/unix_chkpwd is there and says "wrong").
 About 90 s of the run is that lockout waiting.
 
 Needs out/nexus-polkitd.elf, out/pkexec.elf, out/polkit_test_user.elf, out/nexus-auth.elf (arch/x86_64/desktop.py).
@@ -46,11 +48,13 @@ ACCOUNTS = (   # name, uid, admin, password, salt
     ('nexus', 1000, True, 'nexusPass1', 'NexusSaltValue12'), ('alice', 1001, False, 'alicePass2', 'AliceSaltValue34'),
     ('lockb', 1002, True, 'lockbPass3', 'LockBSaltValue56'), ('lockp', 1003, True, 'lockpPass4', 'LockPSaltValue78'))
 files = {
-    'passwd': 'root:x:0:0:root:/root:/bin/bash\n' + ''.join(f'{n}:x:{u}:{u}:{n}:/home/{n}:/bin/bash\n' for n, u, _, _, _ in ACCOUNTS),
-    'group': 'root:x:0:\nshadow:x:42:\nsudo:x:27:' + ','.join(n for n, _, a, _, _ in ACCOUNTS if a) + '\n'
-             + ''.join(f'{n}:x:{u}:\n' for n, u, _, _, _ in ACCOUNTS),
+    'passwd': 'root:x:0:0:root:/root:/bin/bash\n' + ''.join(f'{n}:x:{u}:{u}:{n}:/home/{n}:/bin/bash\n' for n, u, _, _, _ in ACCOUNTS)
+              + 'yves:x:1004:1004:yves:/home/yves:/bin/bash\n',
+    'group': 'root:x:0:\nshadow:x:42:\nsudo:x:27:' + ','.join(n for n, _, a, _, _ in ACCOUNTS if a) + ',yves\n'
+             + ''.join(f'{n}:x:{u}:\n' for n, u, _, _, _ in ACCOUNTS) + 'yves:x:1004:\n',
     'shadow': 'root:%s:20000:0:99999:7:::\n' % sha512_crypt('rootSecret8', 'RootSaltValue123')
-              + ''.join('%s:%s:20000:0:99999:7:::\n' % (n, sha512_crypt(p, s)) for n, _, _, p, s in ACCOUNTS),
+              + ''.join('%s:%s:20000:0:99999:7:::\n' % (n, sha512_crypt(p, s)) for n, _, _, p, s in ACCOUNTS)
+              + 'yves:$y$j9T$F5Jx5fExrKuPp53xLKQ..1$X3DX6M94c7o.9agCG9G317fhZg9SqC.5i5rd.RhAtQ7:20000:0:99999:7:::\n',
 }
 for name, text in files.items(): (staged / name).write_text(text, newline='\n')
 marker = staged / 'marker'; marker.write_bytes(b'1')
@@ -60,6 +64,7 @@ v.put_file(str(OUT / 'pkexec.elf'), 'usr/bin/pkexec', mode=0o4755, uid=0, gid=0)
 v.put_file(str(OUT / 'nexus-auth.elf'), 'usr/libexec/nexus-auth', mode=0o4755, uid=0, gid=0)   # the one password checker
 v.put_file(str(OUT / 'polkit_test_user.elf'), 'sbin/init', mode=0o755, uid=0, gid=0)
 v.put_file(str(OUT / 'polkit_test_user.elf'), 'bin/pkexec-probe', mode=0o755, uid=0, gid=0)
+v.put_file(str(OUT / 'polkit_test_user.elf'), 'usr/sbin/unix_chkpwd', mode=0o755, uid=0, gid=0)
 v.put_file(str(staged / 'passwd'), 'etc/passwd', mode=0o644, uid=0, gid=0)
 v.put_file(str(staged / 'group'), 'etc/group', mode=0o644, uid=0, gid=0)
 v.put_file(str(staged / 'shadow'), 'etc/shadow', mode=0o640, uid=0, gid=42)

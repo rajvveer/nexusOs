@@ -72,6 +72,24 @@ static void drop(void) {
 }
 
 /* ---- trinity ---- */
+/* Where every process is (state, system call, kernel stack): printed with a hang, which says nothing by itself. */
+static void report_tasks(void) {
+    static const char* const parts[] = {"stat", "syscall", "kstack"};
+    DIR* d = opendir("/proc"); struct dirent* e;
+    while (d && (e = readdir(d))) {
+        int pid = atoi(e->d_name); if (pid < 2) continue;
+        printf("FUZZ TASK");
+        for (int i = 0; i < 3; i++) {
+            char path[64], text[640]; snprintf(path, sizeof(path), "/proc/%d/%s", pid, parts[i]);
+            int fd = open(path, O_RDONLY); ssize_t got = fd < 0 ? 0 : read(fd, text, sizeof(text) - 1); if (fd >= 0) close(fd);
+            text[got > 0 ? got : 0] = 0; for (char* c = text; *c; c++) if (*c == '\n') *c = ' ';
+            printf(" %s=[%s]", parts[i], text);
+        }
+        printf("\n");
+    }
+    if (d) closedir(d);
+    fflush(stdout);
+}
 static int run_trinity(void) {
     mkdir("/tmp", 01777); mkdir("/tmp/fz", 0777); chmod("/tmp/fz", 0777);
     char seedtext[24]; snprintf(seedtext, sizeof(seedtext), "%u", seed);
@@ -93,7 +111,7 @@ static int run_trinity(void) {
     }
     if (!done) {
         kill(-pid, SIGINT); for (int i = 0; i < 40 && !(done = waitpid(pid, &status, WNOHANG)); i++) usleep(500000);
-        if (!done) { printf("FUZZ HANG trinity did not stop on SIGINT\n"); kill(-pid, SIGKILL); waitpid(pid, &status, 0); }
+        if (!done) { printf("FUZZ HANG trinity did not stop on SIGINT\n"); report_tasks(); kill(-pid, SIGKILL); waitpid(pid, &status, 0); }
     } else printf("FUZZ trinity exited early status=%#x\n", status);
     kill(-pid, SIGKILL);
     while (waitpid(-1, NULL, WNOHANG) > 0) {}
@@ -482,9 +500,12 @@ static void kill_everything(void) {
 static void cleanup_state(void) {
     static const char* const files[] = {"/proc/sysvipc/shm", "/proc/sysvipc/sem", "/proc/sysvipc/msg"};
     unsigned removed = 0;
-    for (int k = 0; k < 3; k++) {
-        FILE* f = fopen(files[k], "r"); if (!f) continue;
-        char line[512]; if (!fgets(line, sizeof(line), f)) { fclose(f); continue; }   /* header */
+    /* The kernel makes the table anew for every read(2): what a pass removes moves the rest up, past the next read's offset.
+     * So again until a pass removes nothing (one pass left every second buffer of objects: a false ownership leak at exit). */
+    for (int k = 0; k < 3; k++) for (unsigned before = ~0U; before != removed;) {
+        before = removed;
+        FILE* f = fopen(files[k], "r"); if (!f) break;
+        char line[512]; if (!fgets(line, sizeof(line), f)) { fclose(f); break; }   /* header */
         while (fgets(line, sizeof(line), f)) {
             long key, id; if (sscanf(line, "%ld %ld", &key, &id) != 2) continue;
             int r = k == 0 ? (int)syscall(SYS_shmctl, id, 0 /* IPC_RMID */, NULL) : k == 1 ? (int)syscall(SYS_semctl, id, 0, 0 /* IPC_RMID */, 0)

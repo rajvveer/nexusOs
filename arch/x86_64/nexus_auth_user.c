@@ -222,7 +222,7 @@ static int cmd_useradd(const char* name, const char* full, const char* admin) {
     char hash[512]; if (!aurora_make_hash(input[1], hash, sizeof(hash))) { free(passwd); return fail(AURORA_AUTH_UNAVAILABLE); }
     char line[512]; snprintf(line, sizeof(line), "%s:x:%u:%u:%s:/home/%s:/bin/bash\n", name, uid, uid, full, name);
     char* next = without(passwd, name, line);
-    bool ok = next && replace("/etc/passwd", next, 0644, 0) && set_member(name, uid, name, false) && set_shadow(name, hash);
+    bool ok = next && set_shadow(name, hash) && replace("/etc/passwd", next, 0644, 0) && set_member(name, uid, name, false);   /* (the password first: an account without a line in shadow has none) */
     if (ok) {   /* the private group needs a line even with no members */
         char* group = slurp("/etc/group"); char add[128]; snprintf(add, sizeof(add), "%s:x:%u:\n", name, uid);
         char* g2 = group ? without(group, name, add) : NULL; ok = g2 && replace("/etc/group", g2, 0644, 0); free(group); free(g2);

@@ -2,6 +2,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -78,8 +79,17 @@ static int timeouts(void) {
  * complete writes, EPIPE for a writer that waits, EMSGSIZE for a record that never fits; and a descriptor that is being
  * sent stays usable although its number is closed while the sender waits. */
 static char block[300000];
-struct sending { int socket, fd, result; };
-static void* send_blocking(void* argument) { struct sending* s = argument; s->result = send_descriptor(s->socket, s->fd, "late"); return NULL; }
+struct sending { int socket, fd, result; volatile int tid; };
+static void* send_blocking(void* argument) { struct sending* s = argument; s->tid = (int)syscall(SYS_gettid); s->result = send_descriptor(s->socket, s->fd, "late"); return NULL; }
+static int waits(const struct sending* s) {   /* its thread sleeps in the send (a busy host may take seconds to start it) */
+    for (int i = 0; i < 3000; i++) {
+        char path[64], text[256]; snprintf(path, sizeof(path), "/proc/self/task/%d/stat", s->tid);
+        int fd = s->tid ? open(path, O_RDONLY) : -1; ssize_t n = fd < 0 ? 0 : read(fd, text, sizeof(text) - 1); if (fd >= 0) close(fd);
+        const char* state = n > 0 ? (text[n] = 0, strrchr(text, ')')) : NULL; if (state && state[1] == ' ' && state[2] == 'S') return 1;
+        struct timespec ms = {0, 10000000}; nanosleep(&ms, NULL);
+    }
+    return 0;
+}
 static ssize_t fill(int socket, size_t size) {   /* bytes until EAGAIN */
     ssize_t total = 0, n;
     while ((n = send(socket, block, size, MSG_DONTWAIT | MSG_NOSIGNAL)) > 0 && total < 4000000) total += n;
@@ -116,9 +126,9 @@ static int bounds(void) {
     int small = 10000; if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) || setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small))) return 81;
     if (send(pair[0], block, 20000, MSG_DONTWAIT) != -1 || errno != EMSGSIZE || send(pair[0], block, 15000, MSG_DONTWAIT) != 15000) return 82;
     if (fill(pair[0], 1) < 1 || drain(pair[1]) < 15001) return 83;
-    int fd = open("/etc/native64.dat", O_RDONLY); struct sending s = {pair[0], fd, 0}; pthread_t thread; char byte = 0;
+    int fd = open("/etc/native64.dat", O_RDONLY); struct sending s = {pair[0], fd, 0, 0}; pthread_t thread; char byte = 0;
     ssize_t records = fill(pair[0], 1); if (fd < 0 || records < 1 || pthread_create(&thread, NULL, send_blocking, &s)) return 84;
-    nanosleep(&pause, NULL); if (close(fd)) return 85;
+    if (!waits(&s) || close(fd)) return 85;
     while (records--) if (recv(pair[1], &byte, 1, 0) != 1) return 85;
     if (pthread_join(thread, NULL) || s.result != 4) return 86;
     char text[8], control[CMSG_SPACE(sizeof(int))]; struct iovec iov = {text, sizeof(text)}; int received = -1;

@@ -32,7 +32,8 @@ const char* cg_task_path(uint32_t tid) {
     struct task* t = find(tid);
     return t && t->devices_group ? cg[t->devices_group].path : "/";
 }
-static bool cg_admin(void) { return credentials_capable(credentials_current(), NULL, 21); }
+/* The host sets the rules: a container's root (in a PID namespace of its own) may be the host's uid 0, and could lift them. */
+static bool cg_admin(void) { return credentials_capable(credentials_current(), NULL, 21) && task_pid_namespace() == pid_namespace_root(); }
 static const char* cg_leaf(const char* path) {
     const char* last = path;
     while (*path) if (*path++ == '/') last = path;
@@ -100,7 +101,7 @@ int cg_stat(unsigned node, struct linux_stat* st) {
     if (cg_index(node) < 0) return -2;
     unsigned file = node & 7;
     memset(st, 0, sizeof(*st));
-    st->dev = 13; st->ino = node; st->block_size = 4096; st->nlink = file ? 1 : 2;
+    st->dev = 15; st->ino = node; st->block_size = 4096; st->nlink = file ? 1 : 2;
     st->mode = !file ? 0040755 : file == CG_LIST ? 0100444 : file >= CG_ALLOW ? 0100200 : 0100644;
     st->uid = credentials_visible_id(0, false); st->gid = credentials_visible_id(0, true);
     return 0;
@@ -146,6 +147,7 @@ bool cg_device(unsigned mode, uint32_t dev, unsigned access) {
     struct cg_rule r = {(dev >> 8) & 4095, (dev & 255) | ((dev >> 12) & 0xfff00), type == 0020000 ? 'c' : 'b', access};
     return cg_permits(current->devices_group, r);
 }
+bool cg_confined(void) { return current && current->devices_group; }   /* in a group with rules of its own: Android's container */
 static void cg_space(char** p) { while (**p == ' ' || **p == '\t' || **p == '\n') ++*p; }
 static bool cg_uint(char** p, unsigned* value, unsigned limit) {
     *value = 0;

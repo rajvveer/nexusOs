@@ -101,6 +101,25 @@ void route_flush_proto(struct netdev* dev, uint8_t family, uint8_t protocol) {
     }
 }
 
+/* Routes out of router advertisements (ndisc.c). Any host on the link can send those, so an interface gets at most 16
+ * default routers and 32 on-link prefixes that way: known ones are refreshed, more are ignored. A route somebody made
+ * here, by hand or with an address, stays as it is. */
+#define RA_ROUTERS 16
+#define RA_PREFIXES 32
+void route_from_ra(const struct route* route, bool live) {
+    struct route want = *route; want.ra = true; bool router = !ip6a_any(&want.gateway); unsigned known = 0;
+    for (struct route** link = &routes; *link; link = &(*link)->next) {
+        struct route* r = *link; if (r->family != AF_INET6 || r->oif != want.oif) continue;
+        if (route_same(r, &want)) {
+            if (!r->ra) return;
+            if (live) route_add(&want, true, false, true); else route_unlink(link, true);
+            return;
+        }
+        if (r->ra && ip6a_any(&r->gateway) != router) known++;
+    }
+    if (live && known < (router ? RA_ROUTERS : RA_PREFIXES)) route_add(&want, true, false, true);
+}
+
 /* ---- rules ---- */
 #define FR_ACT_TO_TBL 1
 #define FR_ACT_GOTO 2

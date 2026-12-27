@@ -23,6 +23,10 @@ static inline bool af_name(const char *leaf) {
         if (*p<32 || *p==127) return false;
     return true;
 }
+/* A name out of a folder that may be a stranger's stick: it has to stay inside that folder. */
+static inline bool af_entry(const char *leaf) {
+    return *leaf && !strchr(leaf,'/') && strcmp(leaf,".") && strcmp(leaf,"..");
+}
 static inline int af_join(char *dest,const char *dir,const char *leaf) {
     if (!af_name(leaf)) return af_fail(EINVAL);
     int n=snprintf(dest,PATH_MAX,"%s%s%s",dir,!strcmp(dir,"/")?"":"/",leaf);
@@ -62,7 +66,7 @@ static inline void af_discard(int parent,const char *name) {
     if (!d) { close(fd); return; }
     struct dirent *e;
     while ((e=readdir(d))) {
-        if (strcmp(e->d_name,".") && strcmp(e->d_name,"..")) af_discard(fd,e->d_name);
+        if (af_entry(e->d_name)) af_discard(fd,e->d_name);
     }
     closedir(d);
     unlinkat(parent,name,AT_REMOVEDIR);
@@ -114,7 +118,7 @@ static int af_copy_node(int parent,const char *src,int target,const char *name,u
                 struct dirent *e=readdir(d);
                 if (!e) { if (errno) rc=-1; break; }
                 if (!strcmp(e->d_name,".") || !strcmp(e->d_name,"..") || !strcasecmp(e->d_name,AF_TRASH)) continue;
-                rc=af_copy_node(dirfd(d),e->d_name,out,e->d_name,depth+1,staging_dev,staging_ino);
+                rc=af_entry(e->d_name)?af_copy_node(dirfd(d),e->d_name,out,e->d_name,depth+1,staging_dev,staging_ino):af_fail(EIO);
             }
             int saved=errno; closedir(d); errno=saved;
         }

@@ -6,6 +6,7 @@
 #include "../../kernel/string.h"
 #include "swap.h"
 #include "random.h"
+#include "cgroup.h"
 
 /* Global entries; a trailing '/' marks a directory. */
 static const char* const globals[] = {
@@ -37,7 +38,8 @@ static const char* const globals[] = {
     "devices", "misc",                                                              /* majors: libdevmapper finds device-mapper here */
     "sysvipc/", "sysvipc/shm", "sysvipc/sem", "sysvipc/msg", "sys/kernel/sem", "sys/kernel/msgmax", "sys/kernel/msgmnb",   /* sysvipc.c */
     "sys/kernel/msgmni", "sys/kernel/shmmax", "sys/kernel/shmall", "sys/kernel/shmmni", "sys/kernel/shm_rmid_forced",
-    "interrupts", "timer_list", "cgroups",                                                     /* tick.c: interrupt counts, tickless idle state */
+    "interrupts", "timer_list", "cgroups",                                          /* tick.c: interrupt counts, tickless idle state; cgroup.c: controllers */
+    "sys/kernel/overflowuid", "sys/kernel/overflowgid",                             /* cont3: bubblewrap (flatpak) reads them */
     "pressure/", "pressure/memory", "pressure/cpu", "pressure/io",   /* PSI: no stall accounting (all zero); triggers are accepted and never fire (Android lmkd) */
     "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/kernel/tainted", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
     "sys/fs/pipe-max-size", "sys/fs/pipe-user-pages-soft", "sys/fs/pipe-user-pages-hard", "sys/fs/lease-break-time", "sys/fs/leases-enable",
@@ -250,13 +252,17 @@ static void kallsyms_emit(struct output* out) {
 /* The mount table (mount.c): the root, the virtual filesystems and every mounted filesystem. In mountinfo the
  * ids match name_to_handle_at/statx (20 + device) and device numbers match stat st_dev. */
 unsigned mount_proc_text(char* out, unsigned capacity, bool mountinfo);
-static void mount_table(struct output* out, bool info) {
-    char* buffer = (void*)arena_alloc(32768); if (!buffer) { out->error = -12; return; }
-    unsigned length = mount_proc_text(buffer, 32768, info); emit(out, buffer, length);
-    arena_free((uint64_t)buffer, 32768);
+#define MOUNT_TEXT 131072   /* room for about a thousand mounts */
+static void mount_table(struct output* out, bool info, uint32_t tid) {   /* tid: that task's mount namespace and root (0: the caller's) */
+    char* buffer = (void*)arena_alloc(MOUNT_TEXT); if (!buffer) { out->error = -12; return; }
+    struct filesystem_state* saved = filesystem_current(), *view = tid ? task_filesystem(tid) : NULL;
+    if (view) filesystem_activate(view);
+    unsigned length = mount_proc_text(buffer, MOUNT_TEXT, info);
+    if (view) filesystem_activate(saved);
+    emit(out, buffer, length);
+    arena_free((uint64_t)buffer, MOUNT_TEXT);
 }
-static void mounts(struct output* out) { mount_table(out, false); }
-static void mountinfo(struct output* out) { mount_table(out, true); }
+static void mounts(struct output* out) { mount_table(out, false, 0); }
 unsigned sound_proc_status(unsigned card, unsigned sub, char* out, unsigned capacity);   /* sound.c */
 static void global_file(struct output* out, unsigned index) {
     const char* name = globals[index];
@@ -265,7 +271,9 @@ static void global_file(struct output* out, unsigned index) {
     } else if (!strncmp(name, "pressure/", 9)) {
         text(out, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
     } else if (!strcmp(name, "cgroups")) {
+        char buffer[512]; int n = cgroup_proc_cgroups(buffer, sizeof(buffer)); const char* rows = buffer; while (n > 0 && *rows++ != '\n') n--;
         text(out, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ndevices\t1\t"); decimal(out, cg_total()); text(out, "\t1\n");
+        if (n > 1) emit(out, rows, (uint64_t)(n - 1));   /* the controllers of the unified hierarchy (cgroup.c) */
     } else if (!strcmp(name, "stat")) {
         uint64_t busy[MAX_CPUS] = {0}, uptime = native_clock_ns(), total_busy = 0, total_idle = 0; unsigned running = 0, count = 0;
         task_cpu_usage(busy, &running, &count);
@@ -297,7 +305,7 @@ static void global_file(struct output* out, unsigned index) {
         else { int n = sysvipc_proc_text(name, buffer, 262144); if (n < 0) out->error = n; else emit(out, buffer, (uint64_t)n); arena_free((uint64_t)buffer, 262144); }
     }
     else if (!strcmp(name, "filesystems")) text(out, "nodev\tcgroup\nnodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tpipefs\nnodev\tsockfs\n\tvfat\n"
-                                                   "\text4\n\texfat\n\tiso9660\nnodev\tfuse\n\tfuseblk\nnodev\tfusectl\n");
+                                                   "\text4\n\texfat\n\tiso9660\nnodev\tfuse\n\tfuseblk\nnodev\tfusectl\nnodev\tcgroup2\nnodev\tmqueue\nnodev\toverlay\n");
     else if (!strcmp(name, "mounts")) mounts(out);
     else if (!strcmp(name, "partitions")) { char buffer[4096]; storage_proc_partitions(buffer, sizeof(buffer)); text(out, buffer); }
     else if (!strcmp(name, "mdstat")) { char buffer[4096]; md_proc_mdstat(buffer, sizeof(buffer)); text(out, buffer); }
@@ -355,7 +363,7 @@ static void global_file(struct output* out, unsigned index) {
             {"sys/kernel/osrelease", "6.12.0-nexusos-amd64\n"}, {"sys/kernel/ostype", "Linux\n"},
             {"sys/kernel/pid_max", "4194304\n"}, {"sys/kernel/threads-max", "63431\n"}, {"sys/kernel/ngroups_max", "65536\n"},
             {"sys/kernel/cap_last_cap", "40\n"}, {"sys/kernel/unprivileged_userns_clone", "1\n"},
-            {"sys/user/max_user_namespaces", "15000\n"}, {"sys/vm/overcommit_memory", "0\n"}, {"sys/vm/max_map_count", "65530\n"},
+            {"sys/user/max_user_namespaces", "15000\n"}, {"sys/kernel/overflowuid", "65534\n"}, {"sys/kernel/overflowgid", "65534\n"}, {"sys/vm/overcommit_memory", "0\n"}, {"sys/vm/max_map_count", "65530\n"},
         };
         for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) if (!strcmp(name, values[i].name)) { text(out, values[i].value); return; }
         out->error = -21;
@@ -373,6 +381,7 @@ static void memory_range(struct output* out, struct address_space* space, uint64
 }
 static void task_file(struct output* out, unsigned index, uint32_t tid, bool thread) {
     struct task_info info; if (!task_info(tid, thread, &info) && (thread || !task_zombie_info(tid, &info))) { out->error = -3; return; }   /* kabi3: zombies */
+    if (info.space) space_retain(info.space);   /* reading it waits for swapped pages: the process may end, and be reaped, meanwhile */
     uint64_t stack = 0, data = 0, size = info.space ? space_virtual_bytes(info.space, &stack, &data) : 0;
     uint64_t resident = info.space ? space_resident_pages(info.space) : 0, swapped = 0;
     if (index == STATUS && info.space) { struct vm_usage usage; vm_space_usage(info.space, &usage); swapped = usage.swap; }
@@ -448,9 +457,8 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         for (unsigned i = 0; i < trace.count; i++) { text(out, " "); hexadecimal(out, trace.frames[i], 16); }
         text(out, "\n"); break;
     }
-    case MOUNTS: mounts(out); break;
-    case CGROUP: text(out, "1:devices:"); text(out, cg_task_path(tid)); text(out, "\n"); break;
-    case MOUNTINFO: mountinfo(out); break;
+    case MOUNTS: mount_table(out, false, tid); break;
+    case MOUNTINFO: mount_table(out, true, tid); break;
     case OOM_SCORE_ADJ: signed_decimal(out, info.oom_score_adj); text(out, "\n"); break;
     case OOM_SCORE: { uint64_t score = 0; if (info.space) reclaim_oom_badness(info.space, info.oom_score_adj, &score); decimal(out, score); text(out, "\n"); break; }
     case SYSCALL: {   /* kabi3: Linux proc_pid_syscall (ptrace access) */
@@ -458,6 +466,10 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         char line[200]; int n = task_syscall_text(thread ? info.tid : info.pid, line, sizeof(line));
         if (n < 0) out->error = n; else emit(out, line, (uint64_t)n);
         break;
+    }
+    case CGROUP: {   /* the v1 device hierarchy (devices_cgroup.h) and the unified one (cgroup.c) */
+        char buffer[1100]; int n = cgroup_proc_text(tid, buffer, sizeof(buffer)); if (n < 0) { out->error = n; break; }
+        text(out, "1:devices:"); text(out, cg_task_path(tid)); text(out, "\n"); emit(out, buffer, (uint64_t)n); break;
     }
     case SMAPS: case SMAPS_ROLLUP: {   /* reads the live space (Linux binds it at open; proc.c does that for maps) */
         if (!task_inspect_allowed(tid)) { out->error = -13; break; }   /* addresses: ptrace read access, like maps */
@@ -469,6 +481,7 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         page_free((uint64_t)buffer); break;
     }
     }
+    if (info.space) space_release(info.space);
 }
 /* mem, environ and maps read the address space bound at open (proc.c image files: ptrace access was checked for the
  * opener then, and the file ends with that image, as Linux binds the mm in __mem_open/proc_maps_open). */

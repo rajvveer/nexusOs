@@ -68,8 +68,9 @@ int main(int argc, char** argv) {
     CHECK(init >= 0);
     if (!init) {
         close(pair[0]);
-        CHECK(getpid() == 1 && syscall(SYS_gettid) == 1 && getppid() == 0 && getpgrp() == 1 && getsid(0) == 1);
-        CHECK(setsid() == -1 && errno == EPERM);
+        /* Linux: the parent's group and session are outside the namespace (0); setsid() makes init a leader */
+        CHECK(getpid() == 1 && syscall(SYS_gettid) == 1 && getppid() == 0 && getpgrp() == 0 && getsid(0) == 0);
+        CHECK(setsid() == 1 && getpgrp() == 1 && getsid(0) == 1 && setsid() == -1 && errno == EPERM);
         CHECK(stat("/proc/self/ns/pid", &retained) == 0 && retained.st_ino != initial.st_ino);
         char proc_id[24] = {0}; CHECK(readlink("/proc/self", proc_id, sizeof(proc_id) - 1) > 0 && strcmp(proc_id, "1"));
         CHECK(fstat(old_namespace, &retained) == 0 && retained.st_ino == initial.st_ino); close(old_namespace);

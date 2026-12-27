@@ -8,11 +8,13 @@ DIR (optional; default: this tree's out/nexus-polkitd.elf and out/pkexec.elf, bu
 pkexec; they are staged as /usr/libexec/nexus-polkitd and /usr/bin/pkexec
 (04755 root) and the hook starts the broker as root.
   no dialog: org.nexus.policy.query (rule yes) is authorized at once; a standard user is refused pkexec's action
-  dialog: pkexec's action for "id -u": a wrong password (attempt 1 of 5 shown), then the right one -> the program runs as
-          root (prints 0); a second dialog cancelled with Esc -> exit 1, nothing run
-  Settings > Users: New account -> the dialog (the form has no "Your password" field) -> the account exists
+  refused: --passfd that is not the socketpair of a root process (a file gets no password), a command line too long to be shown
+  dialog: pkexec's action for "id -u", whatever action the starter names: the dialog shows the full command; a wrong password
+          (attempt 1 of 5 shown), then the right one -> the program runs as root (prints 0); a second dialog cancelled with
+          Esc -> exit 1, nothing run
+  Settings > Users: New account -> the dialog says which account it creates and runs the account helper -> the account exists
   lockout: five wrong passwords -> the dialog locks itself (countdown), then the broker answers DENIED throttled
-  secure attention key (Super+Esc, aurora_sak.h): on the genuine dialog a banner confirms it; on the same dialog run
+  secure attention key (Super+Esc, aurora_sak.h): on the genuine dialog a banner confirms it and names the command; on the same dialog run
           with LD_PRELOAD (code injected into a look-alike) and on another window (Calculator) the real lock screen
           comes up at once, and the password unlocks it
 Result: WORK/result.json.
@@ -59,6 +61,8 @@ do_admin() { getent group sudo | grep -qw nexus || usermod -aG sudo nexus; id ne
 do_carol() { useradd -M -u 1301 -s /bin/bash carol && printf 'carol:%s\n' 'Carol-pw-731' | chpasswd && id carol; }
 do_yes() { as_nexus $AA authenticate org.nexus.policy.query; }
 do_standard() { setpriv --reuid=1301 --regid=1301 --init-groups env HOME=/tmp XDG_RUNTIME_DIR=/tmp $AA authenticate org.freedesktop.policykit.exec -- /usr/bin/id -u; r=$?; echo "exit $r"; [ $r = 3 ]; }
+do_passfd() { rm -f /tmp/passfd; as_nexus $AA authenticate org.nexus.network.configure --app "Agent test" --passfd 5 5>/tmp/passfd; r=$?; echo "exit $r"; [ $r = 2 ] && [ ! -s /tmp/passfd ]; }
+do_long() { as_nexus $AA authenticate org.freedesktop.policykit.exec --app "Agent test" -- /usr/bin/id "$(head -c 3000 /dev/zero | tr '\0' x)"; r=$?; echo "exit $r"; [ $r = 2 ]; }
 do_run_root() { cat /tmp/agent1.out; [ "$(cat /tmp/agent1.rc)" = 0 ] && grep -qx 0 /tmp/agent1.out; }
 do_cancel() { cat /tmp/agent2.out; [ "$(cat /tmp/agent2.rc)" = 1 ] && ! grep -qx 0 /tmp/agent2.out; }
 do_account() { id dora && getent passwd dora | grep -q '/home/dora'; }
@@ -73,7 +77,9 @@ event ready
 gate login
 check rule-yes-no-dialog do_yes
 check standard-user-refused do_standard
-( as_nexus $AA authenticate org.freedesktop.policykit.exec --app "Agent test" -- /usr/bin/id -u > /tmp/agent1.out 2>&1; echo $? > /tmp/agent1.rc ) &
+check passfd-only-for-root do_passfd
+check too-long-to-be-shown do_long
+( as_nexus $AA authenticate org.nexus.network.configure --app "Agent test" --description "Save your settings" -- /usr/bin/id -u > /tmp/agent1.out 2>&1; echo $? > /tmp/agent1.rc ) &
 event dialog1
 gate dialog1-done
 sleep 2
@@ -162,6 +168,7 @@ try:
     if wait_event(server, vm, 'dialog1', 300):   # wrong, then right
         mark = len(vm.text()); d = dialog(vm, 0)
         check('the dialog names the action, the application and the user', d and d.group(1) == 'org.freedesktop.policykit.exec' and d.group(2) == 'Agent test' and d.group(3) == 'nexus', d and d.group(0))
+        check('it says itself what will run: the full command', re.search(r'\[64\] AURORA AUTH ASKS Agent test wants to run a program as an administrator: /usr/bin/id -u\r?\n', vm.text()), re.findall(r'AURORA AUTH ASKS[^\n]*', vm.text()))
         vm.shot('dialog'); mark = len(vm.text()); vm.type('wrong-password-1'); vm.tap('ret')
         check('a wrong password is reported (attempt 1)', seen(vm, r'\[64\] AURORA AUTH WRONG attempt=1 reply=DENIED', mark, 30)); time.sleep(1.5); vm.shot('dialog-wrong')
         mark = len(vm.text()); vm.type(NPW); vm.tap('ret')
@@ -173,6 +180,7 @@ try:
         mark = len(vm.text()); sak(vm)
         g = seen(vm, r'\[64\] AURORA SAK genuine=(\d) pid=\d+ action=(\S+) app=([^\n]*)', mark, 20)
         check('SAK on the genuine dialog: confirmed (action, application)', g and g.group(1) == '1' and g.group(2) == 'org.freedesktop.policykit.exec' and g.group(3) == 'Agent test', g and g.group(0))
+        check('the banner names the command', seen(vm, r'\[64\] AURORA SAK says Genuine NexusOS dialog: Agent test wants to run /usr/bin/id -u', mark, 20), re.findall(r'AURORA SAK says[^\n]*', vm.text()[mark:]))
         check('the genuine dialog was recognised when it connected', re.search(r'\[64\] AURORA SAK dialog connected pid=\d+ action=org.freedesktop.policykit.exec', vm.text()))
         time.sleep(1); vm.shot('sak-genuine'); check('SAK did not lock the screen there', not re.search(r'AURORA LOCKED', vm.text()[mark:]))
         mark = len(vm.text()); vm.tap('esc')
@@ -210,6 +218,7 @@ try:
                 vm.shot('settings-form'); mark = len(vm.text()); vm.click(sx + int(f.group(9)), sy + int(f.group(10)))
                 d = seen(vm, r'\[64\] AURORA AUTH DIALOG action=(\S+) app=System Settings user=nexus', mark, 60)
                 check('Create opens the authentication dialog', d, d and d.group(0))
+                check('it names the account that will be created', seen(vm, r'\[64\] AURORA AUTH ASKS System Settings wants to create the account dora\r?\n', mark, 20), re.findall(r'AURORA AUTH ASKS[^\n]*', vm.text()[mark:]))
                 seen(vm, r'\[64\] AURORA WINDOW app=nexus.authenticate', mark, 60); time.sleep(1.5); vm.shot('settings-dialog')
                 mark = len(vm.text()); vm.type(NPW); vm.tap('ret')
                 check('the account is added after authentication', seen(vm, r'\[64\] SETTINGS USERS Add user code=0', mark, 60))
@@ -228,8 +237,8 @@ try:
     vm.wait(r'AURAGENT DONE', 0, 600)
     lines = re.findall(r'^AURAGENT (\S+) (PASS|FAIL)(.*)$', vm.text(), re.M)
     for name, state, detail in lines: check('guest: ' + name, state == 'PASS', detail.strip())
-    check('every guest check ran', len(lines) >= 9, len(lines))
-    check('no typed password appears in the log', all(pw not in vm.text() for pw in (NPW, 'wrong-password-1', 'nope-3')))
+    check('every guest check ran', len(lines) >= 11, len(lines))
+    check('no typed password appears in the log', all(pw not in vm.text() for pw in (NPW, 'wrong-password-1', 'nope-3', 'Dora-pw-5521')))
     check('no kernel or user fault', not vm.faults(), vm.faults()[:3])
 except Exception as error:   # noqa: BLE001
     check('test ran to the end', False, repr(error))

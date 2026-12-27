@@ -23,7 +23,8 @@ static ssize_t proc_file(pid_t pid, const char* name, char* buffer, size_t size)
     close(fd); if (n < 0 || used == size) return -1;
     buffer[used] = 0; return (ssize_t)used;
 }
-/* code loaded into the process by the dynamic loader on the environment's say, or a debugger that holds it */
+/* code loaded into the process by the dynamic loader on the environment's say, or a debugger that holds it (when the
+ * kernel tells: NexusOS prints TracerPid 0 for everybody so far) */
 static bool injected(pid_t pid) {
     static char text[65536]; ssize_t n = proc_file(pid, "environ", text, sizeof(text)); if (n < 0) return true;
     for (ssize_t i = 0; i < n; i += (ssize_t)strlen(text + i) + 1)

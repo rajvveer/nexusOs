@@ -14,6 +14,7 @@
 #include "random.h"   /* kernel CRNG (random.c) */
 #include "kdebug.h"   /* watchdog, crash log, debug-kernel hooks */
 #include "perfprof.h"
+#include "cgroup.h"
 
 #define PAGE 4096ULL
 #define PRESENT 1ULL
@@ -673,7 +674,7 @@ static bool page_file_read(fat32_file_t* file, uint32_t offset, uint32_t count, 
     return false;
 }
 #include "vm_reclaim.inc"
-static bool page_resolve(uint64_t address, bool write, bool execute) {
+static bool page_resolve_once(uint64_t address, bool write, bool execute, uint64_t* spare) {
     if (!user_range(address, 1)) return false;
     task_set_io_free(false);   /* blockio.c: a fault may reach file, swap and reclaim code, so every sleep below (direct
                                 * reclaim, the OOM wait) resumes behind a sleeping I/O owner, whatever the last syscall was */
@@ -700,7 +701,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         if (!write || !(*slot & COW)) return false;
         uint64_t frame = *slot & ADDRESS, old = 0;
         if (page_references(frame) > 1) {
-            bool retry = false; uint64_t replacement = vm_user_frame(&retry); if (!replacement) return retry;
+            bool retry = false; uint64_t replacement = vm_user_frame(&retry, spare); if (!replacement) return retry;
             memcpy(phys_to_virt(replacement), phys_to_virt(frame), PAGE); old = frame; frame = replacement;
         }
         *slot = frame | page_flags(a->prot);
@@ -726,11 +727,11 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         bool slept = task_yields() != yields; memory_file_release(file);
         /* No memory for the cache page: reclaim and retry (also when another CPU freed memory meanwhile); a read error is
          * SIGBUS. Failing a valid fault under pressure killed processes (SIGSEGV) instead of waiting for reclaim. */
-        if (!backing) { if (failed) return false; if (reclaim_low()) reclaim_direct(1); return !task_exiting(); }
+        if (!backing) { if (failed) return false; if (reclaim_low() || memcg_failed_pending()) reclaim_direct(1); return !task_exiting(); }
         if (slept) return true;   /* (a disk, a daemon, swapped shared memory): the tables may have changed */
         uint64_t frame = backing, flags = page_flags(a->prot);
         if (!a->shared && write) {
-            bool retry = false; frame = vm_user_frame(&retry); if (!frame) return retry;
+            bool retry = false; frame = vm_user_frame(&retry, spare); if (!frame) return retry;
             memcpy(phys_to_virt(frame), phys_to_virt(backing), PAGE);
         } else {
             page_retain(frame);
@@ -743,7 +744,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         *slot = frame | flags; __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
     }
     if (a->file_backed && !a->image_segment && offset >= a->file.size) return false;
-    bool retry = false; uint64_t frame = vm_user_frame(&retry); if (!frame) return retry;
+    bool retry = false; uint64_t frame = vm_user_frame(&retry, spare); if (!frame) return retry;
     uint8_t* data = phys_to_virt(frame);
     if (a->image_segment) {
         uint64_t begin = offset > a->image_begin ? offset : a->image_begin;
@@ -754,7 +755,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
                 uint64_t yields = task_yields(); struct memory_file* file = a->memory; memory_file_retain(file);
                 uint64_t backing = memory_file_page(file, offset / PAGE, true); bool failed = !backing && memory_file_read_failed();
                 bool slept = task_yields() != yields; memory_file_release(file);
-                if (!backing) { page_free(frame); if (failed) return false; if (reclaim_low()) reclaim_direct(1); return !task_exiting(); }
+                if (!backing) { page_free(frame); if (failed) return false; if (reclaim_low() || memcg_failed_pending()) reclaim_direct(1); return !task_exiting(); }
                 if (slept) { page_free(frame); return true; }   /* the page is in the cache now: map it as the area is then */
                 memcpy(data + begin - offset, (uint8_t*)phys_to_virt(backing) + begin - offset, end - begin);
             }
@@ -770,6 +771,12 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
     }
     *slot = frame | page_flags(a->prot);
     __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
+}
+static bool page_resolve(uint64_t address, bool write, bool execute) {
+    uint64_t spare = 0; bool ok = page_resolve_once(address, write, execute, &spare);
+    if (ok && spare) ok = page_resolve_once(address, write, execute, &spare);   /* the reserve's page came after a sleep: area and table entry looked up again, the page in hand */
+    if (spare) page_free(spare);
+    return ok;
 }
 /* A resident page-cache page for a not-present fault (the space lock is held): mapped the way
  * page_resolve maps it. False: the locked path decides (dirty tracking, disk I/O, SIGBUS). */
@@ -962,8 +969,8 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
     if (!space || space == &kernel_space) return 0;
     bool call = task_in_call(), io_free = task_io_free(), outer = task_set_user_access(call);   /* a handler's access, as page_resolve_held */
     task_set_starved(0);
+    space_retain(space);   /* the barrier and a fault may sleep on the disk while the last task of that space exits or executes another image */
     block_io_barrier();   /* faults below may read files: no other task may be inside a disk wait (blockio.c) */
-    space_retain(space);   /* a fault may sleep on the disk while the last task of that space exits */
     bool locked = space_lock_other(space); struct address_space* saved = active_space; uint64_t done = 0;
     while (done < count) {
         uint64_t va = address + done, page = va & ~(PAGE - 1), offset = va & (PAGE - 1), part = PAGE - offset; if (part > count - done) part = count - done;
@@ -1286,7 +1293,11 @@ struct open_file {
     const struct object_operations* ops; void* object; /* FD_OBJECT (pty.c, inotify.c) */
     struct open_file *view_next, *view_prev; /* descriptions sharing f->memory (disk caches) */
     struct open_file *sk_next, *sk_prev;     /* socket descriptions (garbage collector) */
-    int32_t owner_pid; uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: F_SETOWN(_EX), F_SETSIG, F_SET_RW_HINT (kept) */
+    struct pid_identity* owner; uint32_t owner_by[2];   /* F_SETOWN(_EX), F_SETLEASE: who gets its signals (a reference: a number that
+                                                         * is given out again names nobody), and the kernel's real and effective user
+                                                         * ID of the caller who said so (Linux fown_struct) */
+    uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: 1 thread, 2 process, 3 group; F_SETSIG, F_SET_RW_HINT (kept) */
+    uint16_t socket_mode;   /* fchmod of a socket: 0100000 | mode, 0 as created (0777) */
     char path[FAT32_PATH_MAX];
 };
 static bool file_executing(const fat32_file_t* file);
@@ -1302,7 +1313,10 @@ static struct open_file* files;
 static struct open_file* socket_descs;
 static struct descriptor_table* active_descriptors;
 static uint64_t descriptor_id;
-struct filesystem_state { unsigned references, mount_space; struct open_file *root, *cwd; unsigned umask; };
+struct mnt_namespace;
+struct mnt_namespace* mntns_get(struct mnt_namespace* ns);   /* mount.c: +1 reference (NULL: the initial namespace) */
+void mntns_put(struct mnt_namespace* ns);
+struct filesystem_state { unsigned references; struct open_file *root, *cwd; unsigned umask; struct mnt_namespace* mntns; };   /* mntns: NULL = initial */
 static struct filesystem_state initial_filesystem = {.umask = 022};
 static struct filesystem_state* active_filesystem = &initial_filesystem;
 struct filesystem_state* filesystem_current(void) { return active_filesystem; }
@@ -1333,9 +1347,9 @@ struct filesystem_state* filesystem_clone(struct filesystem_state* source, bool 
     }
     struct filesystem_state* state = (void*)page_alloc(); if (!state) return NULL;
     *state = *source; state->references = 1;
-    mount_space_retain(state->mount_space);
     if (state->root) fd_pin(state->root);
     if (state->cwd) fd_pin(state->cwd);
+    if (state->mntns) mntns_get(state->mntns);
     return state;
 }
 void filesystem_release(struct filesystem_state* state) {
@@ -1344,17 +1358,28 @@ void filesystem_release(struct filesystem_state* state) {
     if (state == active_filesystem) panic("releasing active filesystem state");
     if (state->root) fd_unpin(state->root);
     if (state->cwd) fd_unpin(state->cwd);
-    mount_space_release(state->mount_space);
+    if (state->mntns) mntns_put(state->mntns);
     page_free((uint64_t)state);
 }
-unsigned filesystem_mount_space(void) { return active_filesystem->mount_space; }
-unsigned task_mount_space(uint32_t tid) { struct filesystem_state* state = task_filesystem(tid); return state ? state->mount_space : 0; }
-int filesystem_new_mount_space(struct filesystem_state* state) {
-    int space = mount_space_create();
-    if (space < 0) return space;
-    mount_space_release(state->mount_space);
-    state->mount_space = (unsigned)space;
-    return 0;
+/* mount namespaces (mount.c): the namespace of a filesystem state (CLONE_FS sharers share it), its replacement
+ * (unshare/clone CLONE_NEWNS, setns), and pivot_root moving the roots and working directories of its users */
+struct mnt_namespace* filesystem_mntns(struct filesystem_state* state) { return (state ? state : active_filesystem)->mntns; }
+void filesystem_set_mntns(struct filesystem_state* state, struct mnt_namespace* ns) {   /* takes the caller's reference */
+    struct mnt_namespace* old = state->mntns; state->mntns = ns; if (old) mntns_put(old);
+}
+bool filesystem_pivot(struct filesystem_state* state, const char* old_root, struct open_file* new_root) {
+    if (!state || state == &initial_filesystem) return false;
+    bool changed = false; struct open_file** slots[2] = {&state->root, &state->cwd};
+    for (unsigned i = 0; i < 2; i++) {
+        struct open_file* now = *slots[i];
+        if (!strcmp(now ? now->path : "/", old_root)) { fd_pin(new_root); *slots[i] = new_root; if (now) fd_unpin(now); changed = true; }
+    }
+    return changed;
+}
+int filesystem_set_root(struct filesystem_state* state, struct open_file* directory, bool root) {   /* setns(CLONE_NEWNS): / and cwd */
+    struct open_file** slot = root ? &state->root : &state->cwd; struct open_file* now = *slot;
+    if (directory) fd_pin(directory);
+    *slot = directory; if (now) fd_unpin(now); return 0;
 }
 unsigned filesystem_users(struct filesystem_state* state) { return state ? state->references : 0; }   /* setns(user) */
 _Static_assert(sizeof(struct linux_stat) == 144 && __builtin_offsetof(struct linux_stat, size) == 48, "x86-64 stat ABI");
@@ -1481,22 +1506,30 @@ static bool async_set(struct open_file* d, bool on, int fd) {   /* false: the ta
 void fd_async_event(void* source) {
     for (unsigned i = 0; i < ASYNC_SLOTS; i++) {
         struct open_file* d = async_files[i];
-        if (!d || !d->owner_type || !d->owner_pid || fd_event_source(d) != source) continue;
+        if (!d || !d->owner || fd_event_source(d) != source) continue;
         uint32_t ready = fd_ready(d); bool reads = (d->flags & 3) != 1, writes = (d->flags & 3) != 0;
         if (!((reads && (ready & 0x19)) || (writes && (ready & 4)))) continue;
-        uint32_t target = task_internal_pid((uint32_t)d->owner_pid); if (!target) continue;
-        if (d->owner_signal) {   /* F_SETSIG: a queued siginfo with si_code POLL_IN/POLL_OUT, si_band and si_fd (Linux send_sigio_to_task) */
-            bool in = reads && (ready & 0x19);
-            task_signal_poll(target, d->owner_type == 3, d->owner_signal, in ? 1 : 2, in ? 0x41 : 0x304, async_fds[i]);
-        } else if (d->owner_type == 3) task_signal_group(target, 29); else task_signal_process(target, 29);   /* SIGIO */
+        task_send_sigio(d->owner, d->owner_type, d->owner_by, d->owner_signal, reads && (ready & 0x19) ? 1 : 2, async_fds[i]);
     }
+}
+/* Who gets the signals of a description - O_ASYNC, a lease break (Linux __f_setown): `number` names a thread, process or
+ * group in the caller's PID namespace, 0 nobody. The caller's user IDs go with it: the signal comes later, from anywhere,
+ * and reaches only what he may signal himself (process.c task_send_sigio). */
+static int owner_set(struct open_file* d, unsigned type, uint32_t number) {
+    struct pid_identity* owner = pid_lookup(number, task_pid_namespace()); if (number && !owner) return -3;
+    pid_retain(owner); pid_release(d->owner); d->owner = owner; d->owner_type = (uint8_t)type;
+    for (unsigned i = 0; i < 2; i++) d->owner_by[i] = credentials_kernel_id(credentials_current(), false, i);
+    return 0;
+}
+static int32_t owner_number(struct open_file* d) {   /* F_GETOWN: 0 without one, or once it is gone (Linux pid_task) */
+    return d->owner && task_owner_exists(d->owner, d->owner_type) ? (int32_t)pid_number(d->owner, task_pid_namespace()) : 0;
 }
 /* ---- kabi3: file leases (F_SETLEASE/F_GETLEASE, fcntl(2) "Leases") ----
  * A lease belongs to a description of a regular file. An open by another process that conflicts (any open against
  * F_WRLCK, a write or truncating open against F_RDLCK) starts a break: the holder gets SIGIO (or its F_SETSIG signal)
  * and the opener waits until the lease is downgraded or removed, or lease-break-time seconds pass (then it is removed);
  * O_NONBLOCK openers get EWOULDBLOCK. truncate(2) opens for writing, so it breaks leases too. */
-struct lease { struct open_file* d; uint64_t inode; uint32_t owner; int type; bool breaking, break_write; uint64_t deadline; unsigned mount; };   /* mount: inode numbers repeat across volumes */
+struct lease { struct open_file* d; uint64_t inode; uint32_t owner; int type; bool breaking, break_write; uint64_t deadline; unsigned mount; int fd; };   /* mount: inode numbers repeat across volumes; fd: si_fd */
 #define LEASES 64
 static struct lease leases[LEASES];
 static unsigned lease_count;
@@ -1509,7 +1542,7 @@ static bool lease_other_opens(struct open_file* d, uint64_t inode, bool writers_
             x->file.mount == d->file.mount && disk_inode_id(&x->file) == inode && (!writers_only || (x->flags & 3))) return true;
     return false;
 }
-static int64_t lease_set(struct open_file* d, uint64_t type) {
+static int64_t lease_set(struct open_file* d, uint64_t type, int fd) {
     if (d->kind != FD_FILE || d->file.is_dir) return -22;
     if (kabi3_knob("sys/fs/leases-enable") == 0) return -22;
     struct lease* mine = lease_of(d);
@@ -1522,8 +1555,8 @@ static int64_t lease_set(struct open_file* d, uint64_t type) {
     if (!mine) {
         for (unsigned i = 0; i < LEASES && !mine; i++) if (!leases[i].d) mine = &leases[i];
         if (!mine) return -12;
-        *mine = (struct lease){d, inode, task_pid(), 0, false, false, 0, d->file.mount}; lease_count++;
-        if (!d->owner_type) { d->owner_type = 2; d->owner_pid = (int32_t)task_visible_pid(task_pid()); }   /* the setter owns its SIGIO */
+        *mine = (struct lease){d, inode, task_pid(), 0, false, false, 0, d->file.mount, fd}; lease_count++;
+        if (!d->owner) owner_set(d, 2, task_visible_pid(task_pid()));   /* the setter owns its SIGIO */
     } else if (mine->breaking && (type == 1 || mine->break_write)) return -11;      /* no upgrade, nor a read lease a writer breaks */
     mine->type = (int)type; task_wake_channel(&lease_channel); return 0;
 }
@@ -1538,9 +1571,7 @@ static int lease_break(unsigned mount, uint64_t inode, bool write, bool nonblock
         if (!l->breaking) {
             int64_t seconds = kabi3_knob("sys/fs/lease-break-time"); if (seconds < 0) seconds = 45;
             l->breaking = true; l->deadline = now + (uint64_t)seconds * 1000000000ULL;
-            unsigned number = l->d->owner_signal ? l->d->owner_signal : 29;   /* SIGIO */
-            uint32_t target = l->d->owner_pid ? task_internal_pid((uint32_t)l->d->owner_pid) : l->owner;
-            if (l->d->owner_type == 3) task_signal_group(target, number); else task_signal_process(target ? target : l->owner, number);
+            if (l->d->owner) task_send_sigio(l->d->owner, l->d->owner_type, l->d->owner_by, l->d->owner_signal, 3, l->fd);   /* POLL_MSG */
         }
         if (nonblock) return -11;
         if (now >= l->deadline) { lease_drop(l); continue; }   /* lease-break-time over: removed */
@@ -1558,6 +1589,7 @@ void fd_release(struct open_file* f) {
         task_set_io_free(false); block_io_barrier();   /* also from an I/O-free call (recvmsg dropping SCM_RIGHTS): the teardown
                                                         * (orphan disposal) is filesystem work, never beside another disk wait */
         if (f->flags & 0x2000) async_set(f, false, 0);   /* kabi3: O_ASYNC list */
+        pid_release(f->owner); f->owner = NULL;
         if (lease_count) { struct lease* l = lease_of(f); if (l) lease_drop(l); }   /* kabi3: its lease ends with it */
         struct memory_file* memory = f->memory; f->memory = NULL;
         if (memory) {
@@ -1579,7 +1611,7 @@ void fd_release(struct open_file* f) {
         if (f->kind == FD_EPOLL) event_destroy(f->poll);
         if (f->kind == FD_COUNTER) counter_destroy(f->counter);
         if (f->kind == FD_PROC) proc_close(f->proc);
-        if (f->kind == FD_DEVICE) device_close(f->device, f->flags, &f->input);
+        if (f->kind == FD_DEVICE && !(f->flags & 0x200000ULL)) device_close(f->device, f->flags, &f->input);   /* O_PATH: never opened */
         if (f->kind == FD_OBJECT) f->ops->release(f->object);
         if (f->kind == FD_FILE && inotify_watches) inotify_event(f->path, &f->file, (f->flags & 3) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, 0);
         fd_release_test_sleep(f);   /* tests/test_x64_fdrace.py: the disk wait inotify_event's lookup may take, on demand */
@@ -1773,6 +1805,8 @@ int fd_create_object(const struct object_operations* operations, void* object, u
     f->close_exec = (flags & 0x80000) != 0; strcpy(f->path, path); return number;
 }
 void* fd_object(struct open_file* f, const struct object_operations* operations) { return f && f->kind == FD_OBJECT && f->ops == operations ? f->object : NULL; }
+/* cont3: a mount object (fsmount/open_tree fd) moved into place names its mount: /proc/self/fd/N then leads there */
+void fd_object_set_path(struct open_file* f, const char* path) { if (f && f->kind == FD_OBJECT && strlen(path) < sizeof(f->path)) strcpy(f->path, path); }
 uint64_t fd_status_flags(struct open_file* f) { return f->flags; }
 struct event_poll* fd_epoll(struct open_file* f) { return f && f->kind == FD_EPOLL ? f->poll : NULL; }
 struct event_counter* fd_counter(struct open_file* f) { return f && f->kind == FD_COUNTER ? f->counter : NULL; }   /* kabi3 */
@@ -1928,23 +1962,24 @@ static int64_t descriptor_control(uint64_t fd, uint64_t command, uint64_t argume
         return 0;
     /* kabi3 fcntl surface: the owner and signal of O_ASYNC I/O (round 2: delivered by fd_async_event; FIOASYNC is the same
      * switch), write-life hints; F_DUPFD_QUERY compares descriptions */
-    case 8: d->owner_type = (int32_t)argument < 0 ? 3 : 2; d->owner_pid = (int32_t)argument < 0 ? -(int32_t)argument : (int32_t)argument; return 0;   /* F_SETOWN: <0 group */
-    case 9: return d->owner_type == 3 ? -(int64_t)d->owner_pid : d->owner_pid;                       /* F_GETOWN (owner_type: F_OWNER_* + 1) */
+    case 8: if ((uint32_t)argument == 0x80000000U) return -22;                                           /* F_SETOWN: < 0 a group */
+        return owner_set(d, (int32_t)argument < 0 ? 3 : 2, (int32_t)argument < 0 ? 0U - (uint32_t)argument : (uint32_t)argument);
+    case 9: return d->owner_type == 3 ? -(int64_t)owner_number(d) : owner_number(d);                    /* F_GETOWN (owner_type: F_OWNER_* + 1) */
     case 10: if (argument > 64) return -22; d->owner_signal = (uint8_t)argument; return 0;              /* F_SETSIG */
     case 11: return d->owner_signal;                                                                     /* F_GETSIG */
     case 15: {                                                                                           /* F_SETOWN_EX */
         struct { int32_t type, pid; } owner;
         if (!accessible(argument, 8, false) || copy_from_user(&owner, (const void*)argument, 8)) return -14;
         if (owner.type < 0 || owner.type > 2) return -22;
-        d->owner_type = (uint8_t)(owner.type + 1); d->owner_pid = owner.pid; return 0;
+        return owner_set(d, (unsigned)owner.type + 1, (uint32_t)owner.pid);
     }
     case 16: {                                                                                           /* F_GETOWN_EX */
-        struct { int32_t type, pid; } owner = {d->owner_type ? d->owner_type - 1 : 1, d->owner_pid};
+        struct { int32_t type, pid; } owner = {d->owner_type ? d->owner_type - 1 : 1, owner_number(d)};
         return !accessible(argument, 8, true) || copy_to_user((void*)argument, &owner, 8) ? -14 : 0;
     }
     case 1027: { struct open_file* other = file_get(argument); return !other ? -9 : other == d; }      /* F_DUPFD_QUERY */
     case 1028: return d->created ? 1 : 0;                                                                /* kabi3: F_CREATED_QUERY */
-    case 1024: return lease_set(d, argument);                                                            /* F_SETLEASE */
+    case 1024: return lease_set(d, argument, (int)fd);                                                   /* F_SETLEASE */
     case 1025: { struct lease* l = lease_of(d); return l ? l->type : 2; }                             /* F_GETLEASE (F_UNLCK: none) */
     case 1035: { uint64_t hint = d->rw_hint; return !accessible(argument, 8, true) || copy_to_user((void*)argument, &hint, 8) ? -14 : 0; }   /* F_GET_RW_HINT */
     case 1036: {                                                                                         /* F_SET_RW_HINT */
@@ -2559,6 +2594,14 @@ static int memory_file_descriptor(struct memory_file* memory, const char* path, 
     f->flags = flags | 0x8000; f->close_exec = (flags & 0x80000) != 0; strcpy(f->path, path); return number;
 }
 int fd_create_memory(struct memory_file* memory, const char* path, uint64_t flags) { return memory_file_descriptor(memory, path, flags); }
+/* proc.c: /proc/PID/exe of a task exec'd from a memfd resolves to this stand-in description of it (file_open_resolved
+ * reopens a bound memory description: crun's is_self_cloned reads its seals). Used within one path walk (big lock). */
+struct open_file* kernel_memory_description(struct memory_file* memory, const char* path) {
+    static struct open_file shadow;
+    memset(&shadow, 0, sizeof(shadow)); shadow.kind = FD_MEMORY; shadow.memory = memory; shadow.references = 1;
+    strncpy(shadow.path, path, sizeof(shadow.path) - 1);
+    return &shadow;
+}
 static int memory_create(uint64_t address, uint64_t flags) {
     if ((flags & ~0x1BULL) || (flags & 0x18) == 0x18) return -22;
     char path[280] = "/memfd:"; unsigned length = 0;
@@ -2589,44 +2632,6 @@ static int resolved_stat(const char* path, struct open_file* bound, bool follow,
     if (device >= 0) { device_stat((unsigned)device, stat); return 0; }
     return proc_path(path) ? proc_path_stat(path, follow, stat) : disk_path_stat(path, stat);
 }
-/* Pseudo filesystems mounted below a container root (mount -t proc|sysfs|devpts on <root>/proc, as LXC does before it
- * starts Android's init): the kernel's /proc, /sys and /dev/pts live at fixed paths, so such a mount is an alias that
- * path lookup follows, and ".." from the alias leads back to the directory it covers. A proc alias keeps the PID
- * namespace of the task that mounted it (as a Linux proc instance does): a reader chrooted where that alias is its
- * /proc sees process numbers of that namespace (proc_pid_view); the namespace's end clears it (proc_view_forget). */
-#define PATH_ALIASES 32
-static struct { char from[FAT32_PATH_MAX]; const char* to; struct pid_namespace* space; } path_aliases[PATH_ALIASES];
-static unsigned path_alias_count;
-static const char* path_alias_of(const char* path);
-bool path_alias_is(const char* from, const char* to) { const char* alias = path_alias_of(from); return alias && !strcmp(alias, to); }
-int path_alias_add(const char* from, const char* to) {
-    if (!strcmp(from, to)) return 0;
-    struct pid_namespace* space = !strcmp(to, "/proc") ? task_pid_namespace() : NULL;
-    for (unsigned i = 0; i < path_alias_count; i++) if (!strcmp(path_aliases[i].from, from)) { path_aliases[i].to = to; path_aliases[i].space = space; return 0; }
-    if (path_alias_count == PATH_ALIASES || strlen(from) >= FAT32_PATH_MAX) return -12;
-    strcpy(path_aliases[path_alias_count].from, from); path_aliases[path_alias_count].space = space; path_aliases[path_alias_count++].to = to; return 0;
-}
-struct pid_namespace* proc_pid_view(void) {
-    if (path_alias_count && filesystem_chrooted()) {
-        const char* root = filesystem_path(active_filesystem, true); unsigned size = strlen(root);
-        for (unsigned i = 0; i < path_alias_count; i++)
-            if (path_aliases[i].space && !strncmp(path_aliases[i].from, root, size) && !strcmp(path_aliases[i].from + size, "/proc")) return path_aliases[i].space;
-    }
-    return pid_namespace_root();
-}
-void proc_view_forget(struct pid_namespace* space) {
-    for (unsigned i = 0; i < path_alias_count; i++) if (path_aliases[i].space == space) path_aliases[i].space = NULL;
-}
-static const char* path_alias_of(const char* path) {
-    for (unsigned i = 0; i < path_alias_count; i++) if (!strcmp(path_aliases[i].from, path)) return path_aliases[i].to;
-    return NULL;
-}
-static const char* path_alias_back(const char* path) {   /* the covered directory inside the caller's root */
-    const char* root = filesystem_path(active_filesystem, true); unsigned size = strlen(root);
-    for (unsigned i = 0; i < path_alias_count; i++)
-        if (!strcmp(path_aliases[i].to, path) && (size == 1 || (!strncmp(path_aliases[i].from, root, size) && path_aliases[i].from[size] == '/'))) return path_aliases[i].from;
-    return NULL;
-}
 /* fs.protected_symlinks (Linux may_follow_link): in a sticky directory that everybody may write to (/tmp) the last symbolic
  * link of a path is followed only when it belongs to the caller or to the directory's owner. `parent`: length of that
  * directory in `path`. A FAT root knows no owners. */
@@ -2641,8 +2646,11 @@ bool kernel_may_follow(const char* path) {   /* the same for a walk of its own (
     if (parent > 1) parent--;
     return proc_path(path) || device_lookup(path) >= 0 || !fat32_lookup(path, &file) || may_follow_link(path, parent, &file);
 }
-static int resolve_path(char* path, bool follow_final, struct open_file* base, struct open_file** bound) {
+#define FOLLOW_LAST 1u    /* resolve_path: a symbolic link as the last component is followed (the others always are) */
+#define FOLLOW_NOTHING 2u /* the path was resolved before and names no link: one that appeared meanwhile is EAGAIN */
+static int resolve_path(char* path, unsigned follow, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
+    bool follow_final = (follow & FOLLOW_LAST) != 0;
     if (bound) *bound = NULL;
     struct open_file* anchor = path[0] != '/' && base ? base : filesystem_directory(active_filesystem, path[0] == '/');
     char pending[FAT32_PATH_MAX], out[FAT32_PATH_MAX]; strcpy(pending, path); strcpy(out, anchor ? anchor->path : "/");
@@ -2664,7 +2672,6 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
         if (size == 2 && part[0] == '.' && part[1] == '.') {
             if (proc_tree && !strcmp(out, "/proc")) continue;
             if (!strcmp(out, filesystem_path(active_filesystem, true))) continue;
-            { const char* back = path_alias_count ? path_alias_back(out) : NULL; if (back) { strcpy(out, back); count = strlen(out); } }
             while (count > 1 && out[count - 1] != '/') count--;
             if (count > 1) count--;
             out[count] = 0; anchor = NULL;
@@ -2677,8 +2684,6 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
         if (count + (count > 1) + size >= sizeof(out)) return -36;
         if (count > 1) out[count++] = '/';
         memcpy(out + count, part, size); count += size; out[count] = 0;
-        { const char* to = path_alias_count ? path_alias_of(out) : NULL;
-          if (to) { strcpy(out, to); count = strlen(out); parent = count; while (parent > 1 && out[parent - 1] != '/') parent--; if (parent > 1) parent--; } }
         if (!user_readable(out)) return -13;
         const char* remaining = p; while (*remaining == '/') remaining++;
         bool more = *remaining != 0, trailing = *p == '/' && !more, link = false, directory = false;
@@ -2696,6 +2701,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
                 strcpy(out + start, file.name); count = start + name_size;
             }
         }
+        if ((follow & FOLLOW_NOTHING) && link && (more || trailing || follow_final)) return -11;
         if (error && (error != -2 || more || trailing)) return error;
         if (link && (more || trailing || follow_final)) {
             if (!more && !virtual && device < 0 && !may_follow_link(out, parent, &file)) return -13;
@@ -2731,7 +2737,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
     out[count] = 0; strcpy(path, out); if (bound) *bound = anchor; return 0;
 }
 static int canonical_path(char* path) { return resolve_path(path, true, NULL, NULL); }
-static int path_at_bound(uint64_t directory, char* path, bool follow_final, struct open_file** bound) {
+static int path_at_bound(uint64_t directory, char* path, unsigned follow, struct open_file** bound) {
     if (!path[0]) return -2;
     struct open_file* base = NULL;
     if (path[0] != '/' && (int32_t)directory != -100) {
@@ -2739,7 +2745,7 @@ static int path_at_bound(uint64_t directory, char* path, bool follow_final, stru
         struct linux_stat stat; int error = fd_description_stat(base, &stat); if (error) return error;
         if ((stat.mode & 0170000) != 0040000) return -20;
     }
-    return resolve_path(path, follow_final, base, bound);
+    return resolve_path(path, follow, base, bound);
 }
 static int path_at(uint64_t directory, char* path, bool follow_final) { return path_at_bound(directory, path, follow_final, NULL); }
 static bool path_below(const char* path, const char* prefix) {
@@ -2749,6 +2755,13 @@ static bool path_below(const char* path, const char* prefix) {
         if (c != (unsigned char)prefix[i]) return false;
     }
     return !path[i] || path[i] == '/';
+}
+/* What Android's container may not write, although its root's credentials are the host root's (it has no user namespace): the
+ * host's knobs, as LXC's sys:ro and proc:mixed have it - /sys, /proc/sys but net (the network shadow keeps those apart) and
+ * /proc/sysrq-trigger. Its launcher put it into a device group of its own, which only the host changes (devices_cgroup.h).
+ * `path`: the kernel's own, whatever mount it was reached through (mount_virtual_path). */
+static bool container_protects(const char* path) {
+    return cg_confined() && (path_below(path, "/sys") || !strcmp(path, "/proc/sysrq-trigger") || (path_below(path, "/proc/sys") && !path_below(path, "/proc/sys/net")));
 }
 static bool private_path(const char* path) {
     return path_below(path, "/home/nexus") || path_below(path, "/tmp") || path_below(path, "/run/user/1000");
@@ -2761,14 +2774,24 @@ static bool root_private_path(const char* path) {   /* + the password tally, nex
     return path_below(path, "/var/lib/nexus") || path_below(path, "/var/lib/nexus-auth") || path_below(path, "/run/nexus-wpa");
 }
 static bool root_state_path(const char* path) { return path_below(path, "/etc/nexus") || path_below(path, "/run") || root_private_path(path) || path_below(path, "/media"); }   /* /run: root services' sockets; /media: nexus-diskd's mount points (desk3b) */
+/* A path below a bind of a root directory counts as the place it was bound from (mount.c mount_source_path). */
 static bool user_readable(const char* path) {
-    if (!disk_posix() && root_private_path(path)) return credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
-    return disk_posix() || !private_path(path) || credentials_kernel_id(credentials_current(), false, 3) == 1000 ||
+    if (disk_posix()) return true;
+    char full[FAT32_PATH_MAX]; path = mount_source_path(path, full);
+    return (!root_private_path(path) && (!private_path(path) || credentials_kernel_id(credentials_current(), false, 3) == 1000)) ||
            credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
 }
-bool kernel_private_path(const char* path) { return private_path(path); }
+bool kernel_private_path(const char* path) { char full[FAT32_PATH_MAX]; return private_path(mount_source_path(path, full)); }
+void kernel_fat_owner(const char* path, fat32_file_t* f) {   /* `path`: on the root filesystem. Overlay layers check these */
+    bool user = private_path(path);
+    f->uid = f->gid = user ? 1000 : 0;
+    f->mode = f->is_dir ? 0040000 : f->native_kind == FAT32_NATIVE_SOCKET ? 0140000 : f->native_kind == FAT32_NATIVE_SYMLINK ? 0120000 : 0100000;
+    f->mode |= f->native_kind == FAT32_NATIVE_SYMLINK ? 0777 : user || root_private_path(path) ? 0700 : 0755;   /* (Linux vfat: 0755) */
+}
 static bool user_writable(const char* path) {
-    return disk_posix() || mount_path(path) || (private_path(path) && (credentials_kernel_id(credentials_current(), false, 3) == 1000 || credentials_capable(credentials_current(), NULL, 1))) ||
+    if (disk_posix() || mount_path(path)) return true;
+    char full[FAT32_PATH_MAX]; path = mount_source_path(path, full);
+    return (private_path(path) && (credentials_kernel_id(credentials_current(), false, 3) == 1000 || credentials_capable(credentials_current(), NULL, 1))) ||
            (root_state_path(path) && credentials_capable(credentials_current(), NULL, 1));
 }
 static void parent_path(const char* path, char* parent) {
@@ -2778,12 +2801,11 @@ static void parent_path(const char* path, char* parent) {
     if (end > 1) end--;
     parent[end] = 0;
 }
-bool mount_path_readonly(const char* path);   /* mount.c: a read-only (bind) mount covers path */
 static int writable_parent(const char* path) { /* 0 or -errno */
     if (mount_path_readonly(path)) return -30;
     if (disk_posix() || mount_path(path)) return disk_parent_access(path);
-    char parent[FAT32_PATH_MAX]; parent_path(path, parent);
-    return !fat32_is_readonly() && (user_writable(parent) || (root_state_path(path) && credentials_capable(credentials_current(), NULL, 1))) ? 0 : -30;
+    char parent[FAT32_PATH_MAX], full[FAT32_PATH_MAX]; parent_path(path, parent);
+    return !fat32_is_readonly() && (user_writable(parent) || (root_state_path(mount_source_path(path, full)) && credentials_capable(credentials_current(), NULL, 1))) ? 0 : -30;
 }
 static bool same_file(const fat32_file_t* a, const fat32_file_t* b) {
     return disk_same_inode(a, b);
@@ -2794,13 +2816,14 @@ int disk_file_touch(fat32_file_t* file) {
     uint16_t time = (now.hour << 11) | (now.minute << 5) | (now.second / 2);
     return fat32_set_times(file, date, time) ? -5 : 0;
 }
-/* Cache-scoped refresh: only descriptions on this cache, and VMAs only when it is mapped. */
+/* Cache-scoped refresh: only descriptions on this cache, and VMAs only when it is mapped. Descriptions of an overlay
+ * file share its real file's cache but keep their own (overlay) handle: only handles of the cache's filesystem follow. */
 void memory_file_refresh_views(struct memory_file* cache) {
     disk_orphan_refresh(&cache->disk);
-    for (struct open_file* f = cache->views; f; f = f->view_next) if (!f->description && f->kind == FD_FILE) f->file = cache->disk;
+    for (struct open_file* f = cache->views; f; f = f->view_next) if (!f->description && f->kind == FD_FILE && f->file.mount == cache->disk.mount) f->file = cache->disk;
     if (!cache->maps) return;
     for (struct address_space* space = spaces; space; space = space->next)
-        for (struct vm_area* a = space->maps; a; a = a->next) if (a->memory == cache && a->file_backed) a->file = cache->disk;
+        for (struct vm_area* a = space->maps; a; a = a->next) if (a->memory == cache && a->file_backed && a->file.mount == cache->disk.mount) a->file = cache->disk;
 }
 void file_refresh_views(const fat32_file_t* file) {
     disk_orphan_refresh(file);
@@ -2811,11 +2834,14 @@ void file_refresh_views(const fat32_file_t* file) {
 }
 bool disk_inode_live(const fat32_file_t* file) {
     if (memory_file_disk_find(file)) return true;
-    /* Regular-file descriptions (open) and file mappings (mmap, image segments) all hold the cache. */
-    if (!file->is_dir) return false;
+    /* Regular-file descriptions (open) and file mappings (mmap, image segments) all hold the cache. Directories and what
+     * O_PATH names (a symbolic link, FIFO, socket or device node) have none: their descriptions are looked for, or a new
+     * file with the freed inode number would be read through the old descriptor (readlinkat(fd, "")). */
+    if (!file->is_dir && !file->native_kind) return false;
+    if (file->native_kind == 3 && fifo_inode_open(disk_inode_id(file))) return true;   /* a FIFO's own descriptions (fifo.c) */
     for (struct open_file* f = files; f; f = f->next)
         if (!f->description && f->references && f->kind == FD_FILE && same_file(&f->file, file)) return true;
-    for (struct address_space* space = spaces; space; space = space->next)
+    if (file->is_dir) for (struct address_space* space = spaces; space; space = space->next)
         for (struct vm_area* a = space->maps; a; a = a->next) if (a->file_backed && same_file(&a->file, file)) return true;
     return false;
 }
@@ -2837,7 +2863,7 @@ static int executable_file(fat32_file_t* file) {
     if (!cache) return 0;
     if (memory_file_writable_maps(cache)) return -26;
     memory_file_retain(cache); int error = memory_file_sync(cache, 0, ~0ULL);
-    if (!error) *file = cache->disk;
+    if (!error && cache->disk.mount == file->mount) *file = cache->disk;   /* (an overlay file keeps its handle) */
     memory_file_release(cache); return error;
 }
 /* kabi3: growing a file past RLIMIT_FSIZE: SIGXFSZ and EFBIG (Linux inode_newsize_ok; LTP truncate03) */
@@ -2923,12 +2949,12 @@ int path_moved(char* path, const char* from, const char* to, bool apply) {
     if (apply) { char tail[FAT32_PATH_MAX]; strcpy(tail, path + old); strcpy(path, to); strcat(path, tail); }
     return 0;
 }
-static int file_paths_moved(const fat32_file_t* file, const char* from, const char* to, bool apply) {
+static int file_paths_moved(const fat32_file_t* file, const char* from, const char* to, bool apply) {   /* apply: always 0; a file opened since the check whose new path is too long keeps the old text */
     for (struct open_file* f = files; f; f = f->next) {
         if (f->description || !f->references || f->kind != FD_FILE) continue;
         if (!file->is_dir && !same_file(file, &f->file)) continue;
         if (f->file.detached && !strcmp(f->path, from)) continue;
-        int error = path_moved(f->path, from, to, apply); if (error) return error;
+        int error = path_moved(f->path, from, to, apply); if (error && !apply) return error;
     }
     return task_files_moved(from, to, disk_inode_id(file), file->is_dir, apply);
 }
@@ -2936,20 +2962,20 @@ static int sync_inode(fat32_file_t* file) {
     struct memory_file* cache = memory_file_disk_find(file);
     if (cache) {
         memory_file_retain(cache); int error = memory_file_sync(cache, 0, ~0ULL);
-        if (!error) *file = cache->disk;
+        if (!error && cache->disk.mount == file->mount) *file = cache->disk;   /* (an overlay file keeps its handle) */
         memory_file_release(cache); if (error) return error;
     }
     file->native_ino = disk_inode_id(file); return 0;
 }
 static void file_views_moved(const fat32_file_t* old, const fat32_file_t* moved) {
     struct memory_file* cache = old->is_dir ? NULL : memory_file_disk_find(old);
-    if (!old->is_dir) {
+    if (!old->is_dir && !old->native_kind) {
         /* Every description and mapping of a regular file holds its cache (none: nothing to move). */
         if (cache) {
             for (struct open_file* f = cache->views; f; f = f->view_next)
-                if (!f->description && f->references && f->kind == FD_FILE) f->file = *moved;
+                if (!f->description && f->references && f->kind == FD_FILE && f->file.mount == old->mount) f->file = *moved;
             if (cache->maps) for (struct address_space* space = spaces; space; space = space->next)
-                for (struct vm_area* a = space->maps; a; a = a->next) if (a->file_backed && a->memory == cache) a->file = *moved;
+                for (struct vm_area* a = space->maps; a; a = a->next) if (a->file_backed && a->memory == cache && a->file.mount == old->mount) a->file = *moved;
         }
         memory_file_disk_moved(old, moved); return;
     }
@@ -2972,7 +2998,7 @@ static int file_detach(const char* path, fat32_file_t* file) {
      * (Wine's anonymous mappings: wineserver/mapping.c) would otherwise be zero-filled onto the disk first. */
     int error = 0;
     if (file->is_dir || ((disk_posix() || file->mount) && file->nlink > 1)) error = sync_inode(file);
-    else { struct memory_file* cache = memory_file_disk_find(file); if (cache) *file = cache->disk; file->native_ino = disk_inode_id(file); }
+    else { struct memory_file* cache = memory_file_disk_find(file); if (cache && cache->disk.mount == file->mount) *file = cache->disk; file->native_ino = disk_inode_id(file); }
     if (error) return error;
     if ((error = disk_inode_reserve(1))) return error;
     struct disk_orphan* owner = disk_orphan_prepare(); if (!owner) return -12;
@@ -2990,13 +3016,14 @@ static unsigned dot_leaf(const char* path) {
 }
 static int file_rename(uint64_t old_dir, uint64_t old_address, uint64_t new_dir, uint64_t new_address, uint32_t flags) {
     if (flags & ~7u || (flags & 2 && flags & 5)) return -22;
-    if (flags & 6) return -95;
+    /* RENAME_WHITEOUT needs no capability since Linux 5.8 (unprivileged overlayfs) */
     char from[FAT32_PATH_MAX], to[FAT32_PATH_MAX];
     int error = user_path(old_address, from); if (error) return error;
     if ((error = user_path(new_address, to))) return error;
     if (dot_leaf(from) || dot_leaf(to)) return -16;
     char spelled[FAT32_PATH_MAX]; strcpy(spelled, to);   /* the caller's spelling of the last component */
-    if ((error = path_at(old_dir, from, false)) || (error = path_at(new_dir, to, false))) return error;
+    if ((error = path_at(old_dir, from, false)) || (error = path_at(new_dir, to, false)) ||
+        (error = landlock_refer(from, NULL, to, true, (flags & 2) != 0))) return error;
     if (shm_path(from) || shm_path(to)) return shm_rename_path(from, to, flags & 1);
     if ((error = writable_parent(from)) || (error = writable_parent(to))) return error;
     fat32_file_t source, target;
@@ -3018,6 +3045,24 @@ static int file_rename(uint64_t old_dir, uint64_t old_address, uint64_t new_dir,
         if (keep + strlen(leaf) >= sizeof(to)) return -36;
         to[keep] = 0; strcat(to, leaf); exists = false;
     }
+    if (flags & 6) {   /* RENAME_EXCHANGE / RENAME_WHITEOUT: mounted filesystems that have them (tmpfs, overlay); FAT32/ext4 do not */
+        int mount_rename2(const char* from, const char* to, unsigned flags, fat32_file_t* moved, fat32_file_t* replaced);
+        if (!source.mount) return -95;
+        if ((flags & 2) && !exists) return -2;
+        if ((error = sync_inode(&source)) || (exists && (error = sync_inode(&target)))) return error;
+        struct disk_orphan* owner = exists && !(flags & 2) ? disk_orphan_prepare() : NULL;
+        if (exists && !(flags & 2) && !owner) return -12;
+        fat32_file_t moved, replaced;
+        if ((error = mount_rename2(from, to, flags, &moved, &replaced))) { disk_orphan_cancel(owner); return error; }
+        moved.native_ino = source.native_ino; file_views_moved(&source, &moved);
+        if (flags & 2) { replaced.native_ino = target.native_ino; file_views_moved(&target, &replaced); }
+        else if (exists && replaced.detached) file_retired(owner, &target, &replaced, to);
+        else disk_orphan_cancel(owner);
+        if (!(flags & 2)) file_paths_moved(&source, from, to, true);
+        disk_orphan_collect();
+        if (inotify_watches) { uint32_t cookie = inotify_cookie(); inotify_event(from, &moved, IN_MOVED_FROM, cookie); inotify_event(to, &moved, IN_MOVED_TO, cookie); }
+        return 0;
+    }
     if ((error = file_paths_moved(&source, from, to, false))) return error;
     if ((error = sync_inode(&source)) || (exists && (error = sync_inode(&target)))) return error;
     if ((error = disk_inode_reserve(2))) return error;
@@ -3030,7 +3075,7 @@ static int file_rename(uint64_t old_dir, uint64_t old_address, uint64_t new_dir,
     if (exists) file_retired(owner, &target, &replaced, to);
     moved.native_ino = source.native_ino;
     file_views_moved(&source, &moved);
-    if (file_paths_moved(&source, from, to, true)) panic("rename path changed after validation");
+    file_paths_moved(&source, from, to, true);
     disk_inode_rekey(&source, &moved); disk_orphan_collect();
     if (inotify_watches) {
         uint32_t cookie = inotify_cookie();
@@ -3045,8 +3090,13 @@ static int directory_change(uint64_t directory, uint64_t address, bool create, u
     if (result) return result;
     unsigned dot = dot_leaf(path); if (!create && dot) return dot == 1 ? -22 : -39;
     unsigned length = strlen(path); while (length > 1 && path[length - 1] == '/') path[--length] = 0;
-    if ((result = path_at(directory, path, false))) return result;
-    if (CG_PATH(path)) return cg_change(path, create);
+    if ((result = path_at(directory, path, false)) || (result = create ? landlock_make(path, 0040000) : landlock_remove(path, true))) return result;
+    char view[FAT32_PATH_MAX]; const char* v = mount_virtual_path(path, view);   /* also through a container's sysfs or cgroup2 mount */
+    if (CG_PATH(v) || cgroupfs_path(v)) {
+        if (v != path && mount_path_readonly(path)) return -30;
+        if (CG_PATH(v)) return cg_change(v, create);   /* the v1 devices hierarchy (devices_cgroup.h) */
+        return create ? cgroupfs_mkdir(v, (uint32_t)mode & 07777 & ~active_filesystem->umask) : cgroupfs_rmdir(v);
+    }
     fat32_file_t file; bool exists = fat32_lookup(path, &file);
     if (create && exists) return -17;
     if (!create && !exists) return -2;
@@ -3075,7 +3125,7 @@ int unix_path_inode(const char* source, bool create, uint64_t* inode) {
     fat32_file_t file; bool exists = fat32_lookup(path, &file);
     if (create) {
         if (exists) return -98;
-        if ((error = writable_parent(path))) return error;
+        if ((error = landlock_make(path, 0140000)) || (error = writable_parent(path))) return error;
         error = fat32_create_socket_path(path, &file);
         if (error) return error == -2 ? -98 : error == -3 ? -2 : error == -4 ? -28 : -5;
         if (disk_file_touch(&file)) { fat32_remove_path(path); return -5; }
@@ -3084,10 +3134,9 @@ int unix_path_inode(const char* source, bool create, uint64_t* inode) {
     } else {
         if (!exists) return -2;
         if (file.native_kind != FAT32_NATIVE_SOCKET) return -111;
-        bool mount_root_bind_source(const char* path, char* full); char full[FAT32_PATH_MAX];
+        char full[FAT32_PATH_MAX]; const char* place = mount_source_path(path, full);
         if (disk_posix() || file.mount ? disk_permission(&file, DISK_MAY_WRITE) != 0
-                                       : !user_writable(mount_root_bind_source(path, full) ? full : path) &&
-                                         !(path_below(path, "/run") && !root_private_path(path))) return -13;   /* FAT32: /run sockets are 0666 (root services) */
+                                       : !user_writable(path) && !(path_below(place, "/run") && !root_private_path(place))) return -13;   /* FAT32: /run sockets are 0666 (root services) */
     }
     *inode = file_identity(&file); return 0;
 }
@@ -3108,9 +3157,11 @@ static int file_unlink(uint64_t directory, uint64_t address, uint64_t flags) {
     if (flags & ~0x200ULL) return -22;
     if (flags & 0x200) return directory_change(directory, address, false, 0);
     char path[FAT32_PATH_MAX]; int error = user_path(address, path); if (error) return error;
-    if ((error = path_at(directory, path, false))) return error;
-    if (shm_path(path)) return shm_unlink_path(path);
-    if (mqueue_path(path)) return mqueue_unlink_path(path);
+    if ((error = path_at(directory, path, false)) || (error = landlock_remove(path, false))) return error;
+    char view[FAT32_PATH_MAX]; const char* v = mount_virtual_path(path, view);   /* a container's view of /dev/shm, /dev/mqueue */
+    if (v != path && mount_path_readonly(path)) return -30;
+    if (shm_path(v)) return shm_unlink_path(v);
+    if (mqueue_path(v)) return mqueue_unlink_path(v);
     { bool storage_kernel_link(const char* path); if (storage_kernel_link(path)) return 0; }   /* /dev/<vg>/<lv>: kept (lvm2 re-links) */
     { bool storage_unlink_node(const char* path); if (storage_unlink_node(path)) return 0; }   /* a node mknod made in /dev */
     if (device_lookup(path) >= 0) return -1;   /* /dev nodes are the kernel's: EPERM, as devfs (libdevmapper expects it) */
@@ -3123,7 +3174,7 @@ static int file_symlink(uint64_t target_address, uint64_t directory, uint64_t na
     int64_t copied = strncpy_from_user(target, target_address, FAT32_PATH_MAX); int error = copied < 0 ? (int)copied : 0;
     if (error) return error;
     if (!target[0]) return -2;
-    if ((error = user_path(name_address, path)) || (error = path_at(directory, path, false))) return error;
+    if ((error = user_path(name_address, path)) || (error = path_at(directory, path, false)) || (error = landlock_make(path, 0120000))) return error;
     { bool storage_kernel_link(const char* path); if (storage_kernel_link(path)) return 0; }   /* /dev/<vg>/<lv> is the kernel's already */
     if ((error = writable_parent(path))) return error;
     fat32_file_t file;
@@ -3150,14 +3201,16 @@ static int file_open_tmpfile(const char* path, uint64_t flags, struct open_file*
     if (!dir.is_dir) return -20;
     if (!disk_posix() || dir.mount || mount_path(path)) return -95;
     if (strlen(path) + 24 >= FAT32_PATH_MAX) return -36;
-    char name[FAT32_PATH_MAX]; path_child(name, path, "#tmpfile");
+    char name[FAT32_PATH_MAX], directory[FAT32_PATH_MAX]; path_child(name, path, "#tmpfile");
     int error = writable_parent(name); if (error) return error;   /* write and search permission, read-only mounts */
+    if ((error = mount_root_name(name))) return error;   /* below a bind of a root directory: its source */
+    strcpy(directory, name); directory[strlen(name) - 9 > 1 ? strlen(name) - 9 : 1] = 0;
     if ((error = disk_inode_reserve(1))) return error;
     struct disk_orphan* owner = disk_orphan_prepare(); if (!owner) return -12;
     fat32_file_t entry;
     for (unsigned attempt = 0;; attempt++) {   /* (the scratch name only has to be free in the directory) */
-        char leaf[24] = "#"; uint_to_str(++tmpfile_sequence, leaf + 1); path_child(name, path, leaf);
-        error = disk_create_tmpfile(path, name, (uint32_t)mode, &entry);
+        char leaf[24] = "#"; uint_to_str(++tmpfile_sequence, leaf + 1); path_child(name, directory, leaf);
+        error = disk_create_tmpfile(directory, name, (uint32_t)mode, &entry);
         if (error != -17 || attempt == 8) break;
     }
     if (error) { disk_orphan_cancel(owner); return error; }
@@ -3190,6 +3243,13 @@ int kernel_link_tmpfile(const fat32_file_t* file, const char* path) {
     if (inotify_watches) inotify_event(path, &linked, IN_CREATE, 0);
     return 0;
 }
+/* The cgroup rules on a device node, wherever the node is: the v1 devices hierarchy (devices_cgroup.h) and the device
+ * programs of cgroup v2 (bpf.c) must both allow it. access: 1 read, 2 write, 4 mknod. */
+bool kernel_device_denied(uint32_t mode, uint64_t rdev, unsigned access) {
+    int bpf_device_access_dev(bool block, uint64_t rdev, unsigned access);
+    uint32_t kind = mode & 0170000; if (kind != 0020000 && kind != 0060000) return false;
+    return !cg_device(mode, (uint32_t)rdev, access) || bpf_device_access_dev(kind == 0060000, rdev, (access & 3) << 1 | access >> 2);   /* there: 1 mknod, 2 read, 4 write */
+}
 /* bit 40 of flags (open(2) flags are 32-bit): a container's /dev node on disk granted the access (its owner, group and
  * mode: Android's /dev/snd is system:audio 0660 for audioserver), so the kernel node's own console-user check is skipped */
 static int file_open_resolved(const char* path, uint64_t flags, struct open_file* bound, bool internal, uint64_t mode) {
@@ -3205,33 +3265,40 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
         if (flags & 0x200) { int error = memory_file_truncate(bound->memory, 0); if (error) return error; }
         return memory_file_descriptor(bound->memory, bound->path, flags);
     }
-    if (shm_path(path)) return shm_open_path(path, flags, (uint32_t)mode, active_filesystem->umask);
-    unsigned requested = (flags & 3) == 0 ? 1 : (flags & 3) == 1 ? 2 : 3;
-    if (kmsg_path(path) && !cg_device(0020000, 0x10b, requested)) return -1;
-    if (!strcmp(path, "/dev/net/tun") && !cg_device(0020000, 0xac8, requested)) return -1;
-    int binder_minor = binder_lookup(path);
-    if (binder_minor >= 0 && !cg_device(0020000, (10U << 8) | (unsigned)binder_minor, requested)) return -1;
-    if (mqueue_path(path)) return mqueue_open_path(path, flags, (uint32_t)mode, active_filesystem->umask);   /* /dev/mqueue (mqueue.c) */
-    if (kmsg_path(path)) return kmsg_open(flags); /* /dev/kmsg (kmsg.c) */
+    char view[FAT32_PATH_MAX]; const char* vpath = mount_virtual_path(path, view);   /* a container's proc/sys/dev view (mount.c) */
+    bool path_only = (flags & 0x200000ULL) != 0;   /* O_PATH: a node is located, never opened (Linux) */
+    unsigned requested = ((flags & 3) != 1 ? 1u : 0) | ((flags & 3) ? 2u : 0);
+    if (vpath != path && (flags & (3 | 0x200)) && mount_path_readonly(path)) return -30;   /* a read-only view (runc's readonly paths) */
+    if (shm_path(vpath)) return shm_open_path(vpath, flags, (uint32_t)mode, active_filesystem->umask);
+    /* nodes outside device.c: /dev/kmsg c 1:11, /dev/net/tun c 10:200, the binder devices c 10:N */
+    bool kmsg = kmsg_path(vpath), tun = !strcmp(vpath, "/dev/net/tun"); int binder_minor = binder_lookup(vpath);
+    if ((kmsg || tun || binder_minor >= 0) && !path_only && kernel_device_denied(0020000, kmsg ? 0x10b : tun ? 0xac8 : (10U << 8) | (unsigned)binder_minor, requested)) return -1;
+    if (mqueue_path(vpath)) return mqueue_open_path(vpath, flags, (uint32_t)mode, active_filesystem->umask);   /* /dev/mqueue (mqueue.c) */
+    if (kmsg) return kmsg_open(flags); /* /dev/kmsg (kmsg.c) */
     if (!node_granted && !user_readable(path)) return -13;
-    if (!strcmp(path, "/dev/net/tun")) return tun_open(flags);   /* TUN/TAP (tun.c): an FD_OBJECT, not a numbered device */
-    if (binder_minor >= 0) return binder_open(path, flags);       /* /dev/binder, hwbinder, vndbinder (binder.c): FD_OBJECTs */
+    if (tun) return tun_open(flags);   /* TUN/TAP (tun.c): an FD_OBJECT, not a numbered device */
+    if (binder_minor >= 0) return binder_open(vpath, flags);      /* /dev/binder, hwbinder, vndbinder (binder.c): FD_OBJECTs */
     int device = device_lookup(path);
     if (device >= 0) {
+        if (vpath != path && mount_virtual_nodev(path)) return -13;   /* a nodev view */
         struct linux_stat st; device_stat((unsigned)device, &st);
-        if (!cg_device(st.mode, st.rdev, requested)) return -1;
+        if (!path_only && kernel_device_denied(st.mode, st.rdev, requested)) return -1;
     }
-    if (device >= 0 && (unsigned)device >= DEVICE_PTMX && (unsigned)device < DEVICE_STORAGE) return pty_open_device((unsigned)device, flags);
+    /* an O_PATH open of /dev/tty, /dev/ptmx or a pts node opens nothing (crun binds the host's /dev/tty into rootless
+     * containers; without a controlling terminal opening it is ENXIO) */
+    if (device >= 0 && (unsigned)device >= DEVICE_PTMX && (unsigned)device < DEVICE_STORAGE && !path_only) return pty_open_device((unsigned)device, flags);
     if (device >= 0) {
-        int error = device_open_check((unsigned)device, node_granted ? flags | 1ULL << 40 : flags); if (error) return error;
+        if (path_only) flags &= 0x200000ULL | 0x10000ULL | 0x20000ULL | 0x80000ULL;   /* (crun opens dev/pts so) */
+        int error = device_open_check((unsigned)device, path_only ? flags & 0x10000ULL : node_granted ? flags | 1ULL << 40 : flags); if (error) return error;
         int fd = unused_descriptor_until(0, internal ? 0x80000000ULL : task_resource_soft(7)); if (fd < 0) return fd;
         struct open_file* f = descriptor_new(fd); if (!f) return -12;
         f->kind = FD_DEVICE; f->device = (unsigned)device; f->flags = flags; f->close_exec = (flags & 0x80000) != 0;
-        f->position = device_open(f->device, node_granted ? flags | 1ULL << 40 : flags, &f->input);
+        f->position = path_only ? 0 : device_open(f->device, node_granted ? flags | 1ULL << 40 : flags, &f->input);
         strcpy(f->path, path); return fd;
     }
     if (proc_path(path)) {
         int error;
+        if ((flags & (3 | 0x200)) && !(flags & 0x200000ULL) && container_protects(vpath)) return -30;
         struct open_file* object = bound ? NULL : proc_fd_object(path);
         if (object && object->kind == FD_PIPE) return pipe_reopen_descriptor(object, flags);
         struct proc_handle* proc = bound && bound->kind == FD_PROC ? proc_clone(bound->proc, flags, &error) : proc_open(path, flags, &error);
@@ -3243,6 +3310,7 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
         f->kind = FD_PROC; f->proc = proc; f->flags = flags; f->close_exec = (flags & 0x80000) != 0;
         error = proc_descriptor_path(proc, f->path, sizeof(f->path));
         if (error < 0) { descriptor_close(f); return error; }
+        if (vpath != path) strcpy(f->path, path);   /* through a mount: the namespace's own path (.. stays inside its root) */
         return fd;
     }
     if ((flags & 0x10040) == 0x10040) return -22;
@@ -3254,29 +3322,25 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
                   0x80000ULL | 0x10000ULL | 0x20000ULL | 0x8000ULL | 0x200000ULL | 0x4000ULL | 0x40000ULL)) return -22;   /* O_DIRECT: block nodes only (below) */
     fat32_file_t entry;
     bool exists;
+again:
     if (bound && bound->kind == FD_FILE) { entry = bound->file; exists = true; }
     else exists = fat32_lookup(path, &entry);
     /* kabi3: O_DIRECTORY on a FIFO or device node is ENOTDIR before anything opens it (a FIFO open would wait for a writer:
      * LTP's tmpdir cleanup probes every entry with O_DIRECTORY and hung on FIFOs - 11 test timeouts) */
     if (exists && (flags & 0x10000) && !entry.is_dir && entry.native_kind && entry.native_kind != FAT32_NATIVE_SYMLINK) return -20;
-    if (exists && (entry.mode & 0170000) == 0020000 && !(flags & 0x200000ULL)) {   /* a character special file on disk (a container's /dev): the kernel's node */
-        bool device_char_path(uint32_t rdev, char* out, unsigned capacity); char node[64];
-        { unsigned need = ((flags & 3) != 1 ? DISK_MAY_READ : 0) | ((flags & 3) ? DISK_MAY_WRITE : 0); int denied = disk_access(&entry, need, true); if (denied) return denied; }
-        return device_char_path(entry.rdev, node, sizeof(node)) ? file_open_resolved(node, (flags & ~0x20000ULL) | 1ULL << 40, NULL, internal, mode) : -6;
-    }
-    if (exists && (entry.mode & 0170000) == 0060000) {   /* a block special file on disk (mdadm mknods a temporary one): the kernel's node */
-        bool storage_rdev_path(uint32_t rdev, char* out, unsigned capacity); char node[64];
-        return storage_rdev_path(entry.rdev, node, sizeof(node)) ? file_open_resolved(node, flags, NULL, internal, mode) : -6;
+    bool block_node = exists && (entry.mode & 0170000) == 0060000;
+    if ((block_node || (exists && (entry.mode & 0170000) == 0020000)) && !path_only) {   /* a device node on disk (a container's /dev, mdadm's temporary one): the kernel's node of that number */
+        bool device_char_path(uint32_t rdev, char* out, unsigned capacity), storage_rdev_path(uint32_t rdev, char* out, unsigned capacity); char node[64]; bool trusted;
+        int mount_device_access(const char* path, const fat32_file_t* node, bool* trusted);
+        unsigned need = ((flags & 3) != 1 ? DISK_MAY_READ : 0) | ((flags & 3) ? DISK_MAY_WRITE : 0);
+        int denied = mount_device_access(path, &entry, &trusted); if (denied || (denied = disk_access(&entry, need, true))) return denied;   /* nodev, FUSE: EACCES */
+        if (!(block_node ? storage_rdev_path : device_char_path)(entry.rdev, node, sizeof(node))) return -6;
+        return file_open_resolved(node, (flags & ~0x20000ULL) | (trusted && !block_node ? 1ULL << 40 : 0), NULL, internal, mode);
     }
     /* O_DIRECT on a file: served through the page cache (no alignment rules), as filesystems without direct I/O did (kabi3: fio direct=1, liburing) */
     if (!exists && !(flags & 0x40)) return -2;
     if (exists && (flags & 0xC0) == 0xC0) return -17;
     if (exists && entry.is_dir && (flags & 0x40)) return -21;   /* kabi3: O_CREAT on a directory (Linux do_open: EISDIR; LTP open11) */
-    if (exists && (entry.mode & 0170000) == 0020000 && !(flags & 0x200000ULL)) {   /* kabi3: a character special file on disk (mknod): the kernel's device of that number, else ENXIO */
-        bool device_rdev_path(uint32_t rdev, char* out, unsigned capacity); char node[64];
-        if (disk_posix() || entry.mount) { int error = disk_open_access(&entry, flags); if (error) return error; }
-        return device_rdev_path(entry.rdev, node, sizeof(node)) ? file_open_resolved(node, flags, NULL, internal, mode) : -6;
-    }
     if (!disk_posix() && !mount_path(path) && (flags & (3 | 0x40 | 0x200 | 0x400)) && (fat32_is_readonly() || !user_writable(path))) return -30;
     if (exists && entry.native_kind == 3 && !(flags & 0x200000ULL)) {   /* a FIFO (mkfifo): its pipe (fifo.c) */
         if (disk_posix() || entry.mount) { int error = disk_open_access(&entry, flags); if (error) return error; }
@@ -3295,13 +3359,19 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     } else if (disk_posix() || entry.mount) {
         if (entry.is_dir && (flags & (3 | 0x200))) return -21;
         int error = disk_open_access(&entry, flags); if (error) return error;
+        if (entry.mount && (flags & (3 | 0x200))) {   /* overlay: copy-up before the page cache is chosen */
+            int mount_open_write(const char* path, fat32_file_t* entry, uint64_t flags);
+            if ((error = mount_open_write(path, &entry, flags))) return error;
+        }
     }
     if ((flags & 0x10000) && !entry.is_dir) return -20;
     if (entry.is_dir && (flags & (3 | 0x200))) return -21;
     if (exists && (flags & 0x40000) && credentials_kernel_id(credentials_current(), false, 3) != entry.uid &&
         !credentials_capable(credentials_current(), NULL, 3)) return -1;   /* kabi3: O_NOATIME, owner or CAP_FOWNER (LTP open02) */
     if (exists && lease_count && !entry.is_dir) {   /* kabi3: a conflicting open breaks file leases (and may wait) */
+        uint64_t yields = task_yields();
         int error = lease_break(entry.mount, disk_inode_id(&entry), (flags & 3) || (flags & 0x200), (flags & 0x800) != 0); if (error) return error;
+        if (task_yields() != yields) goto again;   /* it waited: the name may have got another file by now, the file another owner or mode */
     }
     if ((flags & (3 | 0x200)) && entry.read_only && !credentials_capable(credentials_current(), NULL, 1)) return -13;
     if ((flags & 3) && file_executing(&entry)) return -26;
@@ -3334,6 +3404,7 @@ static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, 
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound;
     error = path_at_bound(directory, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
+    if (!error) error = landlock_open(path, bound, flags);
     int result = error ? error : file_open_resolved(path, flags, bound, false, mode);
     static unsigned misses;
     if (trace_processes && result < 0 && result != -11 && misses < 128 && (!strncmp(path, "/proc/", 6) || !strncmp(path, "/sys/", 5) || !strncmp(path, "/dev/", 5))) {
@@ -3351,11 +3422,12 @@ int kernel_readlink(const char* path, char* target, unsigned capacity) {   /* op
     if ((unsigned)length >= capacity) return -36;
     memcpy(target, text, (unsigned)length); target[length] = 0; return length;
 }
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (kabi3.c): an absolute path it resolved */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode) {   /* openat2 (kabi3.c): an absolute path it resolved (no link is followed any more: EAGAIN) */
     if (!path[0]) return -2;
     if (path[strlen(path) - 1] == '/') flags |= 0x10000;
     struct open_file* bound;
-    int error = path_at_bound((uint64_t)-100, path, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, &bound);
+    int error = path_at_bound((uint64_t)-100, path, (!(flags & 0x20000) && (flags & 0xC0) != 0xC0 ? FOLLOW_LAST : 0) | FOLLOW_NOTHING, &bound);
+    if (!error) error = landlock_open(path, bound, flags);
     return error ? error : file_open_resolved(path, flags, bound, false, mode);
 }
 /* crashlog.c: the file a core dump goes into, by the rules of Linux do_coredump. Nothing that exists is ever written: what
@@ -3391,6 +3463,7 @@ struct pipe_end* fd_anonymous_pipe(struct open_file* file) {
     return file && file->kind == FD_PIPE ? file->pipe : NULL;
 }
 fat32_file_t* kernel_file_disk(struct open_file* f) { return f && f->kind == FD_FILE ? &f->file : NULL; }
+struct proc_handle* kernel_file_proc(struct open_file* f) { return f && f->kind == FD_PROC ? f->proc : NULL; }
 int kernel_file_device(struct open_file* f, struct input_reader** reader) {   /* fuse.c: /dev/fuse descriptors in mount(2)'s fd= */
     if (!f || f->kind != FD_DEVICE) return -1;
     if (reader) *reader = &f->input;
@@ -3400,11 +3473,16 @@ struct memory_file* kernel_file_memory(struct open_file* f) { return f ? f->memo
 int kernel_resolved_stat(const char* path, struct open_file* bound, bool follow, struct linux_stat* st) { return resolved_stat(path, bound, follow, st); }
 int kernel_truncate_path(const char* source, uint64_t size) {
     char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound;
-    int error = path_at_bound((uint64_t)-100, path, true, &bound); if (error) return error;
+    int error = path_at_bound((uint64_t)-100, path, true, &bound); if (error || (error = landlock_truncate(path, bound))) return error;
     int fd = file_open_resolved(path, 1, bound, true, 0); if (fd < 0) return fd;
     struct open_file* f = file_get(fd); fd_pin(f); error = file_truncate(f, size); fd_unpin(f); fd_close(fd);
     return error;
 }
+struct open_file* kernel_directory_open(const char* path, int* error) {   /* mount.c pivot_root: a pinned directory description */
+    int fd = file_open_resolved(path, 0x10000, NULL, true, 0); if (fd < 0) { *error = fd; return NULL; }
+    struct open_file* f = file_get(fd); fd_pin(f); fd_close(fd); *error = 0; return f;
+}
+void kernel_directory_close(struct open_file* f) { if (f) fd_unpin(f); }
 static int filesystem_change(uint64_t call, uint64_t argument) {
     char path[FAT32_PATH_MAX]; struct open_file* bound;
     if (call == 81) {
@@ -3611,6 +3689,7 @@ static void stat_fill(const fat32_file_t* file, const char* path, struct linux_s
     struct linux_stat st = {0};
     st.dev = 1; st.nlink = 1; st.uid = 1000; st.gid = 1000; st.block_size = PAGE;
     if (file) {
+        char full[FAT32_PATH_MAX]; if (path) path = mount_source_path(path, full);
         bool private = path && private_path(path);
         st.uid = credentials_visible_id(private ? 1000 : 0, false); st.gid = credentials_visible_id(private ? 1000 : 0, true);
         st.ino = disk_inode_id(file); st.nlink = file->detached ? 0 : 1;
@@ -3646,7 +3725,7 @@ int fd_socket_chown(struct open_file* f, uint32_t user_uid, uint32_t user_gid) {
     uint32_t uid = 0xFFFFFFFFu, gid = 0xFFFFFFFFu;
     if (user_uid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_uid, false, &uid)) return -22;
     if (user_gid != 0xFFFFFFFFu && !credentials_kernel_from_visible(user_gid, true, &gid)) return -22;
-    bool may = credentials_capable(c, NULL, 0);   /* CAP_CHOWN */
+    bool may = credentials_capable_wrt(f->owner_uid, f->owner_gid, 0);   /* CAP_CHOWN over the socket */
     if (uid != 0xFFFFFFFFu && uid != f->owner_uid && !may) return -1;
     if (gid != 0xFFFFFFFFu && gid != f->owner_gid && !may &&
         (credentials_kernel_id(c, false, 3) != f->owner_uid || !credentials_in_group(c, gid, false))) return -1;
@@ -3654,20 +3733,30 @@ int fd_socket_chown(struct open_file* f, uint32_t user_uid, uint32_t user_gid) {
     if (gid != 0xFFFFFFFFu) f->owner_gid = gid;
     return 0;
 }
+/* fchmod of a socket or an anonymous pipe (conmon sets its attach socket's mode): their own inode's, by the owner or
+ * CAP_FOWNER. 1: neither of them. */
+static int fd_own_chmod(struct open_file* f, uint64_t mode) {
+    if (f->kind == FD_PIPE) return pipe_chmod(f->pipe, (uint32_t)mode);
+    if (f->kind != FD_SOCKET && f->kind != FD_INET) return 1;
+    if (credentials_kernel_id(credentials_current(), false, 3) != f->owner_uid && !credentials_capable_wrt(f->owner_uid, f->owner_gid, 3)) return -1;
+    f->socket_mode = 0100000 | (mode & 07777); return 0;
+}
 int fd_description_stat(struct open_file* f, struct linux_stat* st) {
     if (f->kind == FD_MEMORY) { memory_file_stat(f->memory, st); return 0; }
     if (f->kind == FD_DEVICE) { device_description_stat(f->device, &f->input, st); return 0; }
     if (f->kind == FD_PROC) return proc_stat(f->proc, st);
-    if (f->kind == FD_OBJECT) { f->ops->stat(f->object, st); return 0; }
+    if (f->kind == FD_OBJECT) {   /* an anonymous object without a number of its own shows the description's (never its address) */
+        f->ops->stat(f->object, st); if (st->dev == 6 && !st->ino) st->ino = f->id; return 0;
+    }
     stat_fill(f->kind == FD_FILE ? &f->file : NULL, f->path, st);
     if (f->kind != FD_FILE) {
         st->uid = credentials_visible_id(f->owner_uid, false); st->gid = credentials_visible_id(f->owner_gid, true);
     }
     if (f->kind == FD_SOCKET || f->kind == FD_INET) {
-        st->mode = 0140777; st->ino = f->id; st->dev = 4; st->rdev = 0;
+        st->mode = 0140000 | (f->socket_mode ? f->socket_mode & 07777 : 0777); st->ino = f->id; st->dev = 4; st->rdev = 0;
     }
     if (f->kind == FD_PIPE) {
-        st->mode = 0010600; st->ino = pipe_identity(f->pipe); pipe_owner(f->pipe, st); st->dev = 5; st->rdev = 0;
+        st->ino = pipe_identity(f->pipe); pipe_owner(f->pipe, st); st->dev = 5; st->rdev = 0;
     }
     if (f->kind == FD_EPOLL || f->kind == FD_COUNTER) {
         st->mode = 0600; st->ino = f->id; st->dev = 6; st->rdev = 0;
@@ -3727,8 +3816,9 @@ static int filesystem_stat(uint64_t source, uint64_t output, bool descriptor) {
     case 9: stat.type = 0x01021994; stat.flags = 0x2B; break;
     case 10: stat.type = 0x01021994; break;
     case 11: stat.type = 0x1CD1; stat.flags |= 8; break; /* devpts */
-    case 13: stat.type = 0x27e0eb; stat.flags |= 8; break; /* cgroup v1 */
+    case 15: stat.type = 0x27e0eb; stat.flags |= 8; break; /* cgroup v1: the devices hierarchy (devices_cgroup.h) */
     case 12: stat.type = 0x62656572; stat.flags |= 8; break; /* sysfs (sysfs.c st_dev 12; libudev's sd-device checks it) */
+    case 13: stat.type = 0x63677270; stat.flags |= 8; break; /* cgroup2 (cgroup.c CGROUP_DEV; systemd, runc and podman check it) */
     default: return -38;
     }
     return copy_to_user((void*)output, &stat, sizeof(stat)) ? -14 : 0;
@@ -3819,8 +3909,8 @@ int fd_resize(struct open_file* f, uint64_t size) { return file_truncate(f, size
 uint64_t native_scratch_map(uint64_t bytes) { return (uint64_t)memory_map(0, bytes, 3, 0x22, (uint64_t)-1, 0); }
 void native_scratch_unmap(uint64_t address, uint64_t bytes) { memory_unmap(address, bytes); }
 int native_path_stat(const char* path, struct open_file* bound, bool follow, struct linux_stat* stat) { return resolved_stat(path, bound, follow, stat); }
-bool native_path_private(const char* path) { return private_path(path); }
-bool native_path_root_private(const char* path) { return root_private_path(path); }   /* sec3: fsext.c fat_chmod */
+bool native_path_private(const char* path) { return kernel_private_path(path); }
+bool native_path_root_private(const char* path) { char full[FAT32_PATH_MAX]; return root_private_path(mount_source_path(path, full)); }   /* sec3: fsext.c fat_chmod */
 bool fd_positional(struct open_file* f) {   /* kabi3: Linux FMODE_PREAD/FMODE_PWRITE - without it the pread/pwrite family is ESPIPE */
     return f->kind == FD_FILE || f->kind == FD_MEMORY || f->kind == FD_PROC ||
            (f->kind == FD_DEVICE && (f->device >= DEVICE_STORAGE || device_seekable(f->device)));
@@ -3830,6 +3920,9 @@ int64_t fd_transfer(struct open_file* f, uint64_t buffer, uint64_t count, uint64
     int64_t result = write ? description_write(f, buffer, count, offset, positional) : description_read(f, buffer, count, offset, positional);
     fd_unpin(f); return result;
 }
+uint64_t mount_identity(const fat32_file_t* f);   /* mount.c: st_ino of a mounted file */
+/* A directory entry's name as a program may use it: an empty one or one with a '/' (a damaged or prepared medium) would lead out of the folder. */
+static bool entry_name_valid(const char* name) { for (const char* c = name; *c; c++) if (*c == '/') return false; return name[0] != 0; }
 static int64_t directory_read(uint64_t fd, uint64_t address, uint64_t capacity) {
     struct open_file* f = file_get(fd); if (!f) return -9;
     if ((f->flags & 3) == 1 || (f->flags & 0x200000)) return -9;   /* O_PATH: no listing (Linux) */
@@ -3847,7 +3940,7 @@ static int64_t directory_read(uint64_t fd, uint64_t address, uint64_t capacity) 
                 char parent[FAT32_PATH_MAX]; parent_path(f->path, parent);
                 if (!fat32_lookup(parent, &entry)) return copied ? (int64_t)copied : -5;
             }
-            item.inode = disk_inode_id(&entry); result = 1;
+            item.inode = entry.mount ? mount_identity(&entry) : disk_inode_id(&entry); result = 1;   /* d_ino == st_ino (mnt_stat) */
         } else if (!f->file.dir_lba && f->position < 4) {
             strcpy(item.name, f->position == 2 ? "dev" : "proc"); item.type = 4; item.inode = 1; item.next = f->position + 1; result = 1;
         } else if (f->position - (f->file.dir_lba ? 2 : 4) > 0xFFFFFFFFULL) result = 0;
@@ -3855,12 +3948,12 @@ static int64_t directory_read(uint64_t fd, uint64_t address, uint64_t capacity) 
             /* FAT32 positions count entries; ext4 positions are byte cookies (stable while entries are unlinked) */
             fat32_file_t entry; uint64_t base = f->file.dir_lba ? 2 : 4, cookie = f->position - base;
             result = disk_read_dir_at(&f->file, &cookie, &entry);
-            if (result < 0) result = -5;
+            if (result < 0 || (result > 0 && !entry_name_valid(entry.name))) result = -5;   /* (Linux verify_dirent_name) */
             if (result > 0) {
                 if (!f->file.dir_lba && (path_below(entry.name, "dev") || path_below(entry.name, "proc"))) { f->position = base + cookie; continue; }
                 static const uint8_t dirent_type[6] = {8, 12, 10, 1, 2, 6}; /* regular, socket, symlink, fifo, chr, blk */
                 strcpy(item.name, entry.name); item.type = entry.is_dir ? 4 : entry.native_kind < 6 ? dirent_type[entry.native_kind] : 8;
-                item.next = base + cookie; item.inode = disk_inode_id(&entry);
+                item.next = base + cookie; item.inode = entry.mount ? mount_identity(&entry) : disk_inode_id(&entry);
             }
         }
         if (result <= 0) return copied ? (int64_t)copied : result;
@@ -3926,10 +4019,14 @@ bool kernel_lock_break(void) {
 }
 unsigned user_termination_signal;
 static int native_exec(struct registers* r, bool at);
-struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; const char* name; struct memory_file* orphan; };
+struct image_source { uint64_t size; const uint8_t* memory; fat32_file_t file; const char* name; struct memory_file* orphan; bool anon; struct memory_file* memfd; };
+/* fexecve/execveat(AT_EMPTY_PATH) of a memfd (crun and runc re-execute themselves from a sealed copy): its pages are
+ * the image; the handle is a stand-in carrying MEMFD_EXEC_INO. */
+#define MEMFD_EXEC_INO(m) (0x6000000000000000ULL | (m)->inode)
 /* A file image for exec (ETXTBSY checks; its cache is written back first). An unlinked file's data is never
  * written back (file_detach), so its headers and size are read through its cache, as read(2) would see them. */
 static int image_open(struct image_source* source) {
+    if (source->memfd) { memory_file_retain(source->memfd); source->orphan = source->memfd; source->anon = true; source->size = source->memfd->size; return 0; }
     int error = executable_file(&source->file); if (error) return error;
     source->size = source->file.size;
     struct memory_file* cache = source->file.detached ? memory_file_disk_find(&source->file) : NULL;
@@ -3959,8 +4056,8 @@ static bool image_read(struct image_source* source, uint64_t off, void* buffer, 
 }
 /* binfmt_script: "#!interpreter [one argument]" -> argv = interpreter, [argument], script, argv[1..].
  * Returns 1 for a non-script, 0 with a new vector (and the interpreter in `path`), or an error. */
-static int script_interpreter(fat32_file_t* file, const char* requested, char*** arguments, int* argc, uint64_t* extra, char* path) {
-    char line[256]; struct image_source source = {0}; source.file = *file;
+static int script_interpreter(fat32_file_t* file, struct memory_file* memfd, const char* requested, char*** arguments, int* argc, uint64_t* extra, char* path) {
+    char line[256]; struct image_source source = {0}; source.file = *file; source.memfd = memfd;
     int error = image_open(&source); if (error) return error;
     *file = source.file;
     int got = source.size < sizeof(line) ? (int)source.size : (int)sizeof(line);
@@ -4267,6 +4364,7 @@ struct registers* native_dispatch(struct registers* r) {
     case 91: {
         struct open_file* f = file_get(r->rdi);
         if (f && (f->flags & 0x200000)) { r->rax = (uint64_t)-9; break; }   /* kabi3: no fchmod through O_PATH (LTP open13) */
+        int own = f ? fd_own_chmod(f, r->rsi) : 1; if (own != 1) { r->rax = (uint64_t)(int64_t)own; break; }
         r->rax = !f ? -9 : f->kind == FD_MEMORY ? memory_file_chmod(f->memory, r->rsi) : disk_posix() || (f->kind == FD_FILE && f->file.mount) ? vfs_fchmod(f, r->rsi) : fsext_call(r); break;
     }
     case 77: { struct open_file* f = file_get(r->rdi); r->rax = f ? file_truncate(f, r->rsi) : -9; break; }
@@ -4495,6 +4593,7 @@ struct registers* native_dispatch(struct registers* r) {
     case 222: case 223: case 224: case 225: case 226: case 283: case 286: case 287: r->rax = posix_timer_call(r); break;   /* timer_*, timerfd_* (posix_timers.c) */
     case 128: case 129: case 282: case 289: case 297: r->rax = signalfd_syscall(r); break;   /* rt_sigtimedwait, rt_sig(tg)queueinfo, signalfd(4) (signalfd.c) */
     case 424: case 434: case 435: case 438: r->rax = pidfd_call(r); break;   /* pidfd_send_signal, pidfd_open, clone3, pidfd_getfd (pidfd.c) */
+    case 321: { int64_t bpf_call(struct registers* r); r->rax = bpf_call(r); break; }   /* bpf(2): cgroup device programs (bpf.c) */
     case 444: case 445: case 446: r->rax = landlock_call(r); break;   /* Landlock (landlock.c) */
     case 428: case 429: case 430: case 431: case 432: case 433: case 442: r->rax = mountapi_call(r); break;   /* new mount API (mountapi.c) */
     case 29: case 30: case 31: case 64: case 65: case 66: case 67: case 68: case 69: case 70: case 71: case 220:   /* System V IPC */
@@ -4656,7 +4755,8 @@ static int load_segments(uint64_t root, struct image_source* source, const struc
         area->file = source->file; area->image_memory = source->memory;
         if (area->file_backed) area->file.native_ino = disk_inode_id(&source->file);
         if (area->file_backed) {
-            area->memory = memory_file_disk_get(&area->file);
+            if (source->anon) { area->memory = source->orphan; memory_file_retain(area->memory); }   /* a memfd image */
+            else area->memory = memory_file_disk_get(&area->file);
             if (!area->memory) return -12;
             area->memory->exec_maps++; area->memory->maps++;
         }
@@ -4690,7 +4790,8 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
     }
     struct address_space* saved_space = active_space;
     struct address_space* space = space_create(); if (!space) { image_close(source); return -12; }
-    space_activate(space);
+    void task_exec_space(struct address_space* space);   /* process.c (cont3): survives sleeps in the reads below */
+    space_activate(space); task_exec_space(space);
     /* Linux would_dump: an image the caller may execute but not read leaves the process non-dumpable (no ptrace
      * or /proc/PID/mem reads of it by the same user). */
     if (!source->memory && disk_permission(&source->file, DISK_MAY_READ)) space->dumpable = false;
@@ -4728,6 +4829,7 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
             path[ph[i].filesz - 1] || strlen(path) != ph[i].filesz - 1) goto bad;
         interpreter.name = path;
         if (canonical_path(path) || !user_readable(path) || !fat32_lookup(path, &interpreter.file) || interpreter.file.is_dir || interpreter.file.native_kind) goto bad;
+        if (landlock_execute(path, NULL)) { result = -13; goto bad; }
         int interpreter_error = image_open(&interpreter);
         if (interpreter_error) { result = interpreter_error; goto bad; }
         if (disk_permission(&interpreter.file, DISK_MAY_READ)) space->dumpable = false;
@@ -4786,7 +4888,7 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
     space->auxv_start = sp + ((uint64_t)argc + envc + 3) * 8; space->auxv_end = space->auxv_start + sizeof(aux);   /* app3b: /proc/PID/auxv */
     *loaded = (struct loaded_image){space, entry, sp}; result = 0; space = NULL;
 bad:
-    space_activate(saved_space);
+    task_exec_space(NULL); space_activate(saved_space);   /* cont3 exec space */
     if (space) space_release(space);
     image_close(&interpreter); image_close(source);
     if (ph) arena_free((uint64_t)ph, (uint64_t)header.phnum * sizeof(*ph));
@@ -4799,7 +4901,7 @@ uint64_t storage_background_pages(void);   /* storage_alloc.c */
 void mount_reap(void); unsigned mount_count(void);   /* mount.c */
 uint64_t swap_kernel_pages(void);   /* swap.c: active areas' metadata (a session may swapoff/swapon fstab areas) */
 static int run_image(struct image_source* source, int argc, const char* const* argv) {
-    uint64_t network_pages = native_network_background_pages(), storage_pages = storage_background_pages() + swap_kernel_pages();
+    uint64_t network_pages = native_network_background_pages(), storage_pages = storage_background_pages() + swap_kernel_pages() + cgroup_hierarchy_pages();
     uint64_t checkpoint = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
 #ifdef NEXUS_DEBUG_KERNEL
     memdebug_mark();
@@ -4819,7 +4921,7 @@ static int run_image(struct image_source* source, int argc, const char* const* a
         }
     }
     mount_reap();   /* mounts of a mount namespace that died with the session's processes */
-    network_pages = native_network_background_pages(); storage_pages = storage_background_pages() + swap_kernel_pages();
+    network_pages = native_network_background_pages(); storage_pages = storage_background_pages() + swap_kernel_pages() + cgroup_hierarchy_pages();
     uint64_t after = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
     if (after != checkpoint) {
 #ifdef NEXUS_DEBUG_KERNEL
@@ -4891,12 +4993,18 @@ static int native_exec(struct registers* r, bool at) {
         struct linux_stat stat; if ((error = resolved_stat(path, bound, false, &stat))) return error;
         if ((stat.mode & 0170000) == 0120000) return -40;
     }
-    if (bound) {
+    if (bound && bound->kind == FD_MEMORY) {   /* a memfd: its mode must allow execution (Linux: MFD_NOEXEC_SEAL gives 0666) */
+        struct memory_file* m = bound->memory;
+        if (!(m->mode & 0111) || !memory_file_access(m, false)) return -13;
+        memset(&source.file, 0, sizeof(source.file));
+        source.file.size = m->size; source.file.mode = 0100000 | (m->mode & 0777); source.file.uid = m->uid; source.file.gid = m->gid; source.file.nlink = 1;
+        source.file.native_ino = MEMFD_EXEC_INO(m); source.memfd = m;
+    } else if (bound) {
         if (bound->kind != FD_FILE) return -13;
         source.file = bound->file;
     } else if (!fat32_lookup(path, &source.file)) return -2;
     if (source.file.is_dir || source.file.native_kind) return -13;
-    if ((error = disk_exec_access(&source.file))) return error;
+    if (!source.memfd && ((error = disk_exec_access(&source.file)) || (error = landlock_execute(path, bound)))) return error;
     source.size = source.file.size;
     int argc, envc; uint64_t bytes = 32;
     if ((error = argument_sizes(argv, &argc, &bytes)) || (error = argument_sizes(envp, &envc, &bytes))) return error;
@@ -4920,7 +5028,7 @@ static int native_exec(struct registers* r, bool at) {
     char script_name[FAT32_PATH_MAX]; strcpy(script_name, requested); /* a nested level passes its interpreter */
     bool unreadable = false; /* a script the caller may not read: the image is not dumpable (prepare_image checks the ELF) */
     for (unsigned depth = 0;; depth++) {
-        int found = script_interpreter(&source.file, script_name, &arguments, &actual_argc, &script_bytes[depth], path);
+        int found = script_interpreter(&source.file, source.memfd, script_name, &arguments, &actual_argc, &script_bytes[depth], path);
         if (found > 0) break;
         if (found < 0) { error = found; goto done; }
         if (disk_permission(&source.file, DISK_MAY_READ)) unreadable = true;
@@ -4930,8 +5038,8 @@ static int native_exec(struct registers* r, bool at) {
         if ((error = path_at_bound((uint64_t)-100, path, true, NULL))) goto done;
         if (!user_readable(path)) { error = -13; goto done; }
         if (!fat32_lookup(path, &source.file)) { error = -2; goto done; }
-        if (source.file.is_dir || source.file.native_kind) { error = -13; goto done; }
-        source.size = source.file.size;
+        if (source.file.is_dir || source.file.native_kind || landlock_execute(path, NULL)) { error = -13; goto done; }
+        source.size = source.file.size; source.memfd = NULL;   /* a script's interpreter is a file */
         if (bound) { fd_unpin(bound); bound = NULL; }
     }
     if (trace_processes) {
@@ -4952,6 +5060,9 @@ static int native_exec(struct registers* r, bool at) {
         error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached, &source.file);
         if (error) space_release(loaded.space);
         else {
+            void task_exe_memory_set(struct memory_file* memory);
+            if (source.memfd) memory_file_retain(source.memfd);
+            task_exe_memory_set(source.memfd);   /* /proc/self/exe reopens the memfd (crun's is_self_cloned) */
             exec_ids(now);
             if (ids[1] != ids[0] || ids[4] != ids[3] || memcmp(ids, now, sizeof(ids))) space_set_dumpable(loaded.space, false);
         }
@@ -5223,6 +5334,7 @@ void kernel64_main(void) {
     watchdog_init();  /* soft-lockup / hung-task watchdog, watchdogd (watchdog.c); a permanent thread: before the stack pool */
     reclaim_init();   /* watermarks, kswapd (permanent: before the baselines below) */
     { void perfprof_init(void); perfprof_init(); }   /* boot option perf.prof: sampling profiler table (perfprof.c) */
+    cgroup_init();    /* the root cgroup (cgroup.c) */
     vdso_init();
     { /* ~4 MiB set-associative metadata cache (directory/FAT sectors) */
         uint64_t bytes = 1024ULL * 4112, cache = arena_alloc(bytes); if (cache) fat32_set_volume_cache((void*)cache, bytes);
@@ -5383,6 +5495,28 @@ void kernel64_main(void) {
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "nsfs campaign pages reclaimed");
             say("[64] NSFS CAMPAIGN PASSED\n"); finish(0x10);
         }
+        if (fat32_lookup("/nexus/test-mntns", &writeback_test)) { /* mount/UTS namespaces, tmpfs, pivot_root (tests/test_x64_mntns.py) */
+            credentials_boot_root(true);
+            check(run_file("/bin/mntns64", 'r') == 0, "mount namespaces: tmpfs, CLONE_NEWNS/NEWUTS, virtual mounts, pivot_root, user-namespace mount rules");
+            credentials_boot_root(false);
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "mntns campaign pages reclaimed");
+            say("[64] MNTNS CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-overlay", &writeback_test)) { /* overlayfs (tests/test_x64_overlay.py) */
+            credentials_boot_root(true);
+            check(run_file("/bin/overlay64", 'r') == 0, "overlayfs: merged view, copy-up, whiteouts, rename, links, xattrs, container root, user namespaces");
+            credentials_boot_root(false);
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "overlay campaign pages reclaimed");
+            say("[64] OVERLAY CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-cgroup", &writeback_test)) { /* cgroup v2 (tests/test_x64_cgroup.py) */
+            credentials_boot_root(true);
+            check(run_file("/bin/cgroup64", 'r') == 0, "cgroup v2: hierarchy, controllers, namespaces, CLONE_INTO_CGROUP, delegation");
+            credentials_boot_root(false);
+            check(cgroup_count() == 1, "cgroup campaign: every cgroup removed");
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "cgroup campaign pages reclaimed");
+            say("[64] CGROUP CAMPAIGN PASSED\n"); finish(0x10);
+        }
         if (fat32_lookup("/nexus/test-kabi", &writeback_test)) { /* Linux ABI: timers, signalfd, pidfd, clone3 (tests/test_x64_kabi.py) */
             check(run_file("/bin/kabi64", '0') == 0, "kabi: POSIX timers, timerfd, itimers, signalfd, sigtimedwait, pidfd, clone3, quotactl");
             check(run_file("/bin/kabi2", '0') == 0, "kabi2: System V IPC, Landlock, RLIMIT_SIGPENDING, fdinfo, mount API errors");
@@ -5433,7 +5567,10 @@ void kernel64_main(void) {
             say("[64] ASLR CAMPAIGN PASSED\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-binder", &writeback_test)) { /* Android binder IPC (tests/test_x64_binder.py) */
+            check(run_file("/bin/binder64", 'u') == 0, "BINDER: the desktop user cannot become the service manager");
+            credentials_boot_root(true);
             check(run_file("/bin/binder64", '0') == 0, "BINDER: manager, service and client over /dev/binder");
+            credentials_boot_root(false);
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "BINDER campaign pages reclaimed");
             say("[64] BINDER CAMPAIGN PASSED\n"); finish(0x10);
         }

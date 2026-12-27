@@ -13,7 +13,8 @@
  *
  * openat2: Linux's open_how checks (E2BIG for unknown non-zero tails, strict flag/mode rules); RESOLVE_NO_SYMLINKS,
  * NO_MAGICLINKS, NO_XDEV, BENEATH and IN_ROOT walk the path component by component (lstat, readlink), RESOLVE_CACHED
- * with O_CREAT/O_TRUNC/O_TMPFILE is EAGAIN; the resolved path is then opened (the walk and the open are two steps).
+ * with O_CREAT/O_TRUNC/O_TMPFILE is EAGAIN; the resolved path is then opened without following any link: one that was put
+ * into the path after the walk (it may have waited for a FUSE daemon) is EAGAIN, as in Linux a rename during the walk.
  *
  * splice/tee/vmsplice: pipe-to-pipe and tee move bytes between the pipe rings (pipe.c pipe_splice); pipe-to-file/
  * socket peeks into a bounce buffer, writes, and consumes what was written; file-to-pipe reads at most the pipe's
@@ -103,6 +104,7 @@ static int64_t rseq_call(uint64_t area, uint32_t len, int32_t flags, uint32_t si
 
 /* ---- openat2 ---- */
 int kernel_path_at(uint64_t directory, char* path, bool follow, struct open_file** bound);
+uint64_t task_yields(void);   /* process.c: changes when the task slept */
 #define RESOLVE_NO_XDEV 1u
 #define RESOLVE_NO_MAGICLINKS 2u
 #define RESOLVE_NO_SYMLINKS 4u
@@ -128,13 +130,13 @@ static int path_join(char* path, const char* name, unsigned length) {
 }
 /* Walk `input` from `base` (absolute, canonical) under the RESOLVE_* rules into `out`. */
 static int resolve_walk(const char* base, const char* input, uint32_t resolve, bool follow_last, char* out) {
-    char* rest = kalloc(2 * FAT32_PATH_MAX); if (!rest) return -12;
-    char* link = rest + FAT32_PATH_MAX;
-    const char* root = (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT)) ? base : filesystem_path(filesystem_current(), true);
-    if (!root[0]) root = "/";
+    char* rest = kalloc(3 * FAT32_PATH_MAX); if (!rest) return -12;
+    char *link = rest + FAT32_PATH_MAX, *root = rest + 2 * FAT32_PATH_MAX;   /* a copy: the walk sleeps, and a thread that shares it can change the root */
+    strcpy(root, (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT)) ? base : filesystem_path(filesystem_current(), true));
+    if (!root[0]) strcpy(root, "/");
     unsigned floor = strlen(root); if (floor > 1 && root[floor - 1] == '/') floor--;
     int error = 0, links = 0; struct linux_stat st; uint64_t start_dev = 0;
-    if (strlen(input) >= FAT32_PATH_MAX) { kfree(rest, 2 * FAT32_PATH_MAX); return -36; }
+    if (strlen(input) >= FAT32_PATH_MAX) { kfree(rest, 3 * FAT32_PATH_MAX); return -36; }
     strcpy(rest, input);
     if (!native_path_stat(base, NULL, true, &st)) start_dev = st.dev;
     if (rest[0] == '/') { if (resolve & RESOLVE_BENEATH) { error = -18; goto done; } strcpy(out, root); }
@@ -181,7 +183,7 @@ static int resolve_walk(const char* base, const char* input, uint32_t resolve, b
         if ((resolve & RESOLVE_NO_XDEV) && st.dev != start_dev) { error = -18; goto done; }
     }
 done:
-    kfree(rest, 2 * FAT32_PATH_MAX);
+    kfree(rest, 3 * FAT32_PATH_MAX);
     return error;
 }
 static int64_t openat2_call(int64_t directory, uint64_t address, uint64_t how_address, uint64_t size) {
@@ -219,8 +221,12 @@ static int64_t openat2_call(int64_t directory, uint64_t address, uint64_t how_ad
             if (!result && (st.mode & 0170000) != 0040000) result = -20;
             if (!result) { const char* p = fd_internal_path(bound); if (strlen(p) >= FAT32_PATH_MAX) result = -36; else strcpy(base, p); }
         }
-        if (!result) result = resolve_walk(base, input, (uint32_t)how.resolve, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, out);
-        if (!result) result = kernel_open_path(out, flags, how.mode);
+        for (unsigned attempt = 0; !result; attempt++) {   /* -EAGAIN: somebody changed the tree between the walk and the open */
+            result = resolve_walk(base, input, (uint32_t)how.resolve, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, out);
+            if (!result) result = kernel_open_path(out, flags, how.mode);
+            if (result != -11 || attempt == 2) break;
+            result = 0;
+        }
     }
     kfree(paths, 3 * FAT32_PATH_MAX); return result;
 }

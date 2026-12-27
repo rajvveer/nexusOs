@@ -1,9 +1,9 @@
 """ext4 crash consistency: kill the VM during an fsync-heavy workload, recover, verify, repeat.
 
 Usage: python -I tests/test_x64_ext4_crash.py [WORK] [--iterations 20] [--commit-crashes 1,2,3,5,8]
-                                              [--accel tcg|whpx] [--linux] [--seed N]
+                                              [--accel tcg|whpx] [--linux] [--seed N] [--per-image 20]
 
-Random kills (one image, state carried across iterations): /bin/crash64 appends checksummed records,
+Random kills (state carried across --per-image iterations, then a fresh image): /bin/crash64 appends checksummed records,
 atomically replaces a generation file (write, fsync, rename, directory fsync), creates/unlinks churn files
 and resizes a scratch file, printing "CRASH FSYNCED n" after each durable step. The host kills QEMU at a
 random moment; then (1) ext4check replays the journal in memory and checks the whole volume, (2) with
@@ -12,7 +12,8 @@ be clean, (3) the next boot's kernel recovers the journal/orphans and the worklo
 fsync'd record and generation survived ("CRASH VERIFY records>=n") with no stale bytes in unsynced files.
 Commit crashes (a fresh image per N): the kernel powers off right after the N-th commit block is durable
 and before checkpointing, so recovery must replay the journal; checked the same way.
-The final boot of the random-kill image ends cleanly and the volume must check clean without replay.
+The final boot of a random-kill image ends cleanly and the volume must check clean without replay. An image takes about 50
+boots before the records fill it (less with WHPX); a kill after the workload has ended early is not counted as one.
 """
 from pathlib import Path
 import argparse
@@ -38,6 +39,7 @@ ap.add_argument('--linux', action='store_true')
 ap.add_argument('--linux-every', type=int, default=1)
 ap.add_argument('--seed', type=int, default=None)
 ap.add_argument('--smp', type=int, default=1)   # CPUs of the guest (kabi3)
+ap.add_argument('--per-image', type=int, default=20)
 args = ap.parse_args()
 WORK = args.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)
 seed = args.seed if args.seed is not None else int(time.time())
@@ -122,27 +124,30 @@ def host_check(disk, tag):
 summary = {'seed': seed, 'random': [], 'commit': []}
 print('crash test seed', seed, 'accel', args.accel, flush=True)
 # ---- random kills ----------------------------------------------------------------------------------
-disk = prepare('random', '8')
-expected_records = 0
-for i in range(args.iterations):
-    delay = rng.uniform(0.05, 4.0)
-    r = run(disk, 'random-%02d' % i, kill_after=delay)
-    assert r['records'] >= expected_records and r['generation'] >= expected_records, ('lost fsync\'d data', i, r['records'], r['generation'], expected_records)
-    replayed, note = host_check(disk, 'random-%02d' % i)
-    line = 'iteration %2d: kill %.2fs after start -> next boot saw records=%d gen=%d (needed >= %d); boot replay=%s orphans=%s; %s' % (
-        i, delay, r['records'], r['generation'], expected_records, r['replayed'], r['orphans'], note)
-    print(line, flush=True); summary['random'].append(line)
-    expected_records = r['last_fsynced']
+kills = i = 0
+while i < args.iterations:
+    disk = prepare('random', '8'); expected_records = 0; full = False; end = min(i + args.per_image, args.iterations)
+    while i < end and not full:
+        delay = rng.uniform(0.05, 4.0)
+        r = run(disk, 'random-%02d' % i, kill_after=delay)
+        assert r['records'] >= expected_records and r['generation'] >= expected_records, ('lost fsync\'d data', i, r['records'], r['generation'], expected_records)
+        replayed, note = host_check(disk, 'random-%02d' % i)
+        line = 'iteration %2d: kill %.2fs after start -> next boot saw records=%d gen=%d (needed >= %d); boot replay=%s orphans=%s; %s' % (
+            i, delay, r['records'], r['generation'], expected_records, r['replayed'], r['orphans'], note)
+        full = 'CRASH VOLUME NEARLY FULL' in r['log']
+        if full: line += '; the volume was full, no kill'
+        print(line, flush=True); summary['random'].append(line)
+        expected_records = r['last_fsynced']; kills += r['killed'] and not full; i += 1
+    final = run(disk, 'random-final')
+    assert final['rc'] == 33 and final['records'] >= expected_records and '[64] CRASH CAMPAIGN PASSED' in final['log'], final['log'][-3000:]
+    c = ext4lib.Checker(str(disk)); errors = c.run()
+    assert not errors and not c.replayed and not (c.fs.sb.incompat & ext4lib.INCOMPAT_RECOVER) and c.fs.sb.state & ext4lib.STATE_VALID, errors[:10]
+    c.fs.close()
+    print('final boot: records=%d (>= %d), clean shutdown, volume clean without replay' % (final['records'], expected_records), flush=True)
+    disk.unlink()
 orphans = sum('orphans=True' in line for line in summary['random'])   # by chance: a short run may have none
-assert orphans or args.iterations < 20, 'no crash left an unlinked-but-open inode to recover'
-print('%d of %d kills left an unlinked-but-open inode, freed by the next boot' % (orphans, len(summary['random'])), flush=True)
-final = run(disk, 'random-final')
-assert final['rc'] == 33 and final['records'] >= expected_records and '[64] CRASH CAMPAIGN PASSED' in final['log'], final['log'][-3000:]
-c = ext4lib.Checker(str(disk)); errors = c.run()
-assert not errors and not c.replayed and not (c.fs.sb.incompat & ext4lib.INCOMPAT_RECOVER) and c.fs.sb.state & ext4lib.STATE_VALID, errors[:10]
-c.fs.close()
-print('final boot: records=%d (>= %d), clean shutdown, volume clean without replay' % (final['records'], expected_records), flush=True)
-disk.unlink()
+assert orphans or kills < 20, 'no crash left an unlinked-but-open inode to recover'
+print('%d of %d kills left an unlinked-but-open inode, freed by the next boot' % (orphans, kills), flush=True)
 # ---- deterministic power-off right after a journal commit -----------------------------------------------
 for n in [int(x) for x in args.commit_crashes.split(',') if x]:
     disk = prepare('commit-%d' % n, 'commit:%d' % n)
@@ -158,4 +163,4 @@ for n in [int(x) for x in args.commit_crashes.split(',') if x]:
         expected = r['last_fsynced']
     disk.unlink()
 print('PASS ext4 crash consistency: %d random kills + %d commit-boundary power-offs, seed %d' % (
-    len(summary['random']), len(summary['commit']), seed), flush=True)
+    kills, len(summary['commit']), seed), flush=True)

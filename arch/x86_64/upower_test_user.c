@@ -268,6 +268,16 @@ static int check(void) {
         get_property(bus, PP, PP_PATH, PP, "ActiveProfile", &v, err); if (strcmp(v.s, "performance")) fail("after the holder left, ActiveProfile %s", v.s);
         say("HOLD second holder left -> %s", v.s);
     } else if (other) { dbus_connection_close(other); dbus_connection_unref(other); }
+    {   /* a long reason and name, cut inside a character: the list of holds must still be readable (libdbus ended the daemon) */
+        static char wide[400]; for (unsigned i = 0; i + 3 < sizeof(wide); i += 3) memcpy(wide + i, "\xE0\xA4\x95", 3);
+        const char* text = wide; uint32_t mine = 0;
+        r = call(bus, PP, PP_PATH, PP, "HoldProfile", err, DBUS_TYPE_STRING, &hold, DBUS_TYPE_STRING, &text, DBUS_TYPE_STRING, &text, DBUS_TYPE_INVALID);
+        if (!r) fail("HoldProfile with a long reason: %s", err);
+        else { dbus_message_get_args(r, NULL, DBUS_TYPE_UINT32, &mine, DBUS_TYPE_INVALID); dbus_message_unref(r); }
+        if (!get_property(bus, PP, PP_PATH, PP, "ActiveProfileHolds", &v, err)) fail("ActiveProfileHolds with a long reason: %s", err);
+        r = call(bus, PP, PP_PATH, PP, "ReleaseProfile", err, DBUS_TYPE_UINT32, &mine, DBUS_TYPE_INVALID);
+        if (!r) fail("ReleaseProfile of the long reason: %s", err); else dbus_message_unref(r);
+    }
     const char* balanced = "balanced", *saver = "power-saver";
     if (call(bus, PP, PP_PATH, PP, "HoldProfile", err, DBUS_TYPE_STRING, &balanced, DBUS_TYPE_STRING, &reason, DBUS_TYPE_STRING, &app, DBUS_TYPE_INVALID) || !strstr(err, "InvalidArgs")) fail("HoldProfile balanced: %s", err);
     uint32_t nonexistent = 0x7FFFFFF0U;

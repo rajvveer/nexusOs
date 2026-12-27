@@ -542,6 +542,13 @@ static void test_uring_misc(void) {
     s = get_sqe(&a); prep(s, IORING_OP_MSG_RING, devnull, NULL, 1, 1, 2);
     CHECK(submit_wait(&a, 1) == 1 && get_cqe(&a, c, 3000) && c->res == -EBADFD);
     close(devnull);
+    {   /* a ring never travels in a message, and nothing of the refused message arrives */
+        int pair[2]; CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0); char byte = 'r'; struct iovec part = {&byte, 1};
+        union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } control; memset(&control, 0, sizeof(control));
+        struct msghdr m = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = control.room, .msg_controllen = sizeof(control.room)};
+        control.h.cmsg_level = SOL_SOCKET; control.h.cmsg_type = SCM_RIGHTS; control.h.cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(&control.h), &a.fd, sizeof(int));
+        ERR(sendmsg(pair[0], &m, 0), EINVAL); ERR(recv(pair[1], &byte, 1, MSG_DONTWAIT), EAGAIN); close(pair[0]); close(pair[1]);
+    }
     struct io_uring_rsrc_update ru = {.offset = (unsigned)-1, .data = (uint64_t)a.fd};
     CHECK(uring_register(a.fd, IORING_REGISTER_RING_FDS, &ru, 1) == 1 && ru.offset < 16);
     s = get_sqe(&a); prep(s, IORING_OP_NOP, -1, NULL, 0, 0, 3); flush_sq(&a);
@@ -753,8 +760,10 @@ static void test_mqueue(bool root) {
     CHECK(mq_send(q, "low", 3, 1) == 0 && mq_send(q, "high", 4, 9) == 0 && mq_send(q, "low2", 4, 1) == 0);
     ERR(mq_send(q, "x", 1, 32768), EINVAL);
     char big_msg[100] = {0}; ERR(mq_send(q, big_msg, 65, 0), EMSGSIZE);
+    ERR(syscall(SYS_mq_timedsend, q, big_msg, (size_t)-24, 0, NULL), EMSGSIZE);
     char buf[64]; unsigned prio;
     ERR(mq_receive(q, buf, 10, &prio), EMSGSIZE);
+    ERR(mq_receive(q, (char*)8, 64, &prio), EFAULT); ERR(mq_receive(q, buf, 64, (unsigned*)8), EFAULT);   /* the message stays */
     CHECK(mq_receive(q, buf, 64, &prio) == 4 && prio == 9 && !memcmp(buf, "high", 4));
     CHECK(mq_receive(q, buf, 64, &prio) == 3 && prio == 1 && !memcmp(buf, "low", 3));
     CHECK(mq_receive(q, buf, 64, &prio) == 4 && !memcmp(buf, "low2", 4));
@@ -794,6 +803,18 @@ static void test_mqueue(bool root) {
     CHECK(thread_notified == 77);
     CHECK(mq_receive(q, buf, 64, NULL) == 1);
     struct sigevent badev = {.sigev_notify = 9}; ERR(mq_notify(q, &badev), EINVAL);
+    /* a registration ends with its process, and at its exec, although the queue stays open here */
+    kid = fork(); if (!kid) _exit(mq_notify(q, &sev) == 0 ? 0 : 1);
+    CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(mq_notify(q, &sev) == 0 && mq_notify(q, NULL) == 0);
+    int gate[2], hold[2]; CHECK(pipe2(gate, O_CLOEXEC) == 0 && pipe(hold) == 0); kid = fork();
+    if (!kid) {
+        char number[16]; snprintf(number, sizeof(number), "%d", hold[0]); close(hold[1]); if (mq_notify(q, &sev)) _exit(1);
+        execl("/proc/self/exe", "kabi3", "hold", number, NULL); _exit(2);
+    }
+    close(gate[1]); close(hold[0]); CHECK(read(gate[0], buf, 1) == 0);   /* the child runs the new program */
+    CHECK(mq_notify(q, &sev) == 0 && mq_notify(q, NULL) == 0);
+    close(gate[0]); close(hold[1]); CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
     /* /dev/mqueue and /proc/sys/fs/mqueue */
     CHECK(mq_send(wo, "abc", 3, 0) == 0);
     int fd = open("/dev/mqueue/kabi3q", O_RDONLY); CHECK(fd >= 0);
@@ -1903,6 +1924,7 @@ static void test_round2(bool root) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-ok")) return 42;
+    if (argc > 2 && !strcmp(argv[1], "hold")) { char end; return read(atoi(argv[2]), &end, 1) == 0 ? 42 : 1; }   /* test_mqueue: until the parent closes its end */
     if (argc > 1 && !strcmp(argv[1], "rseq-raw")) return rseq_raw();
     bool root = argc > 1 && argv[1][0] == 'r';
     char only[32] = {0}; FILE* of = fopen("/nexus/kabi3-only", "r");   /* debugging: run one area */

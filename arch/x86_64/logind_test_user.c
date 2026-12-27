@@ -5,7 +5,8 @@
  *                                                             --delay a sleep delay inhibitor, closed MS after PrepareForSleep(true)
  *   logind-test [--log FILE] call METHOD [b|t|s:VALUE...]     a Manager method; prints the reply or the error name
  *   logind-test [--log FILE] hostile                          malformed and unauthorised requests (each must fail cleanly)
- *   logind-test [--log FILE] take-device MAJOR MINOR SECONDS  TakeControl + TakeDevice on the caller's session; reads it
+ *   logind-test [--log FILE] take-device MAJOR MINOR SECONDS [SESSION]   TakeControl + TakeDevice on that session (the
+ *                                                             caller's; only root gets the control); reads the device
  * Output lines start with "LT ". Exit status 0 unless the bus could not be reached. */
 #define _GNU_SOURCE
 #include <dbus/dbus.h>
@@ -120,6 +121,16 @@ static void hostile(void) {
     DBusError e; dbus_error_init(&e); DBusMessage* r = dbus_connection_send_with_reply_and_block(bus, m, 5000, &e); dbus_message_unref(m);
     if (!r) snprintf(error, sizeof(error), "%s", e.name ? e.name : "?"); dbus_error_free(&e);
     expect_error("set-property", r, error, "PropertyReadOnly");
+    /* long text that is not ASCII, quoted in errors: a cut inside a character made libdbus end the daemon */
+    static char wide[400]; for (unsigned i = 0; i + 3 < sizeof(wide); i += 3) memcpy(wide + i, "\xE0\xA4\x95", 3);
+    s = wide; expect_error("wide-session", call(ROOT, MANAGER, "GetSession", error, sizeof(error), DBUS_TYPE_STRING, &s, DBUS_TYPE_INVALID), error, "NoSuchSession");
+    expect_error("wide-seat", call(ROOT, MANAGER, "GetSeat", error, sizeof(error), DBUS_TYPE_STRING, &s, DBUS_TYPE_INVALID), error, "NoSuchSeat");
+    expect_error("wide-what", NULL, (inhibit(wide, "t", "t", "block", error, sizeof(error)) < 0) ? error : "accepted", "InvalidArgs");
+    expect_error("wide-mode", NULL, (inhibit("sleep", "t", "t", wide, error, sizeof(error)) < 0) ? error : "accepted", "InvalidArgs");
+    iface = MANAGER; prop = wide; expect_error("wide-property", call(ROOT, "org.freedesktop.DBus.Properties", "Get", error, sizeof(error), DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &prop, DBUS_TYPE_INVALID), error, "UnknownProperty");
+    iface = wide; prop = "IdleHint"; expect_error("wide-interface", call(ROOT, "org.freedesktop.DBus.Properties", "Get", error, sizeof(error), DBUS_TYPE_STRING, &iface, DBUS_TYPE_STRING, &prop, DBUS_TYPE_INVALID), error, "UnknownInterface");
+    subsystem = wide; dev = "x"; expect_error("wide-subsystem", call(ROOT "/session/auto", "org.freedesktop.login1.Session", "SetBrightness", error, sizeof(error), DBUS_TYPE_STRING, &subsystem, DBUS_TYPE_STRING, &dev, DBUS_TYPE_UINT32, &u, DBUS_TYPE_INVALID), error, "InvalidArgs");
+    r = call(ROOT, MANAGER, "ListSeats", error, sizeof(error), DBUS_TYPE_INVALID); out("HOSTILE still-answers %s %s", r ? "PASS" : "FAIL", r ? "" : error); if (r) dbus_message_unref(r);
     out("HOSTILE DONE");
 }
 static DBusHandlerResult watch_filter(DBusConnection* c, DBusMessage* m, void* data) {
@@ -140,7 +151,7 @@ static DBusHandlerResult watch_filter(DBusConnection* c, DBusMessage* m, void* d
 int main(int argc, char** argv) {
     int first = 1;
     if (argc > 2 && !strcmp(argv[1], "--log")) { logfile = fopen(argv[2], "ae"); first = 3; }
-    if (argc <= first) { fprintf(stderr, "usage: logind-test [--log FILE] list|manager|session ID|user UID|seat|by-pid PID|can|inhibit W M S|watch S [--delay MS]|call M ...|hostile|take-device MA MI S\n"); return 2; }
+    if (argc <= first) { fprintf(stderr, "usage: logind-test [--log FILE] list|manager|session ID|user UID|seat|by-pid PID|can|inhibit W M S|watch S [--delay MS]|call M ...|hostile|take-device MA MI S [ID]\n"); return 2; }
     DBusError e; dbus_error_init(&e); bus = dbus_bus_get(DBUS_BUS_SYSTEM, &e);
     if (!bus) { out("ERROR no system bus: %s", e.message); return 1; }
     const char* cmd = argv[first]; char error[512];
@@ -200,7 +211,7 @@ int main(int argc, char** argv) {
     }
     if (!strcmp(cmd, "hostile")) { hostile(); return 0; }
     if (!strcmp(cmd, "take-device") && argc > first + 3) {
-        const char* p = object("GetSession", "auto", 0, false, error, sizeof(error)); if (!p) { out("DEVICE ERROR no session: %s", error); return 0; }
+        const char* p = object("GetSession", argc > first + 4 ? argv[first + 4] : "auto", 0, false, error, sizeof(error)); if (!p) { out("DEVICE ERROR no session: %s", error); return 0; }
         dbus_bool_t force = 0; DBusMessage* r = call(p, "org.freedesktop.login1.Session", "TakeControl", error, sizeof(error), DBUS_TYPE_BOOLEAN, &force, DBUS_TYPE_INVALID);
         if (!r) { out("DEVICE ERROR TakeControl %s", error); return 0; } dbus_message_unref(r);
         r = call(p, "org.freedesktop.login1.Session", "TakeControl", error, sizeof(error), DBUS_TYPE_BOOLEAN, &force, DBUS_TYPE_INVALID);

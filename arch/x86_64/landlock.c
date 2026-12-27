@@ -9,19 +9,18 @@
  * rule grants it; moving or linking into another directory needs REFER on both sides and must not give the file more
  * rights than it had (EXDEV), the basic rights failing first (EACCES), as Linux's current_check_refer_path.
  *
- * Checked operations (native_dispatch calls landlock_check before the handler, on the resolved canonical path):
+ * Checked operations (the handler asks landlock_open, _make, ... with the canonical path it has resolved, so the check
+ * and the operation see the same one; landlock_check in native_dispatch is for calls without a path):
  * open/openat/openat2/creat (READ_FILE, WRITE_FILE, READ_DIR for directories, TRUNCATE for O_TRUNC, MAKE_REG when it
- * creates; O_PATH is not checked), execve/execveat (EXECUTE on the program), mkdir (MAKE_DIR), mknod (MAKE_REG/CHAR/
- * BLOCK/FIFO/SOCK), symlink (MAKE_SYM), unlink/rmdir (REMOVE_FILE/REMOVE_DIR), link/rename (above), truncate(2)
+ * creates; O_PATH is not checked), execve/execveat (EXECUTE on the program, its #! and ELF interpreters), mkdir (MAKE_DIR),
+ * mknod (MAKE_REG/CHAR/BLOCK/FIFO/SOCK), symlink (MAKE_SYM), unlink/rmdir (REMOVE_FILE/REMOVE_DIR), link/rename (above), truncate(2)
  * (TRUNCATE), ftruncate (TRUNCATE as allowed when the description was opened: layers added later do not apply),
  * bind of a path AF_UNIX socket (MAKE_SOCK), and TCP bind/connect (BIND_TCP/CONNECT_TCP by port; AF_UNSPEC connect is
  * always allowed). open_by_handle_at is refused while a layer handles filesystem rights. ptrace and the
  * PTRACE_MODE_READ /proc files of a task are allowed only into the same or a nested domain (process.c).
  *
  * Differences from Linux (documented): rules are tied to the path a rule's fd had when it was added (Linux: the inode),
- * so a renamed rule directory or another bind mount of it does not carry the rule; the ELF interpreter and #! programs
- * are not checked for EXECUTE (Linux: open_exec); the check and the operation are two steps under the big lock, a
- * concurrent rename of a parent between them is not excluded. Locking: the big kernel lock. */
+ * so a renamed rule directory or another bind mount of it does not carry the rule. Locking: the big kernel lock. */
 #include "native.h"
 #include "uaccess.h"
 #include "../../kernel/string.h"
@@ -60,10 +59,8 @@ unsigned landlock_users;   /* credentials with a domain: kernel.c skips landlock
 
 uint64_t fd_description_id(struct open_file* description);   /* kernel.c */
 uint64_t fd_next_description_id(void);
-int kernel_user_path(uint64_t address, char* path);
-int kernel_path_at(uint64_t directory, char* path, bool follow, struct open_file** bound);
+fat32_file_t* kernel_file_disk(struct open_file* f);
 int kernel_resolved_stat(const char* path, struct open_file* bound, bool follow, struct linux_stat* st);
-bool inet_socket_tcp(struct inet_socket* socket, int* family);   /* inet.c */
 
 /* ---- rulesets and domains ---- */
 static struct ruleset* ruleset_new(uint64_t fs, uint64_t net) {
@@ -121,7 +118,7 @@ static uint32_t ruleset_ready(void* object) { (void)object; return 0; }
 static void* ruleset_source(void* object) { return object; }
 static void ruleset_release(void* object) { ruleset_put(object); }
 static void ruleset_stat(void* object, struct linux_stat* stat) {
-    memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->ino = 1 + ((uint64_t)object >> 3 & 0xFFFFFFFULL); stat->nlink = 1; stat->mode = 0600;
+    (void)object; memset(stat, 0, sizeof(*stat)); stat->dev = 6; stat->nlink = 1; stat->mode = 0600;
     stat->uid = credentials_visible_id(credentials_kernel_id(credentials_current(), false, 1), false);
     stat->gid = credentials_visible_id(credentials_kernel_id(credentials_current(), true, 1), true); stat->block_size = 4096;
 }
@@ -236,44 +233,55 @@ static uint64_t make_right(uint32_t mode) {
     }
 }
 static uint64_t remove_right(uint32_t mode) { return (mode & S_IFMT) == S_IFDIR ? FS_REMOVE_DIR : FS_REMOVE_FILE; }
-/* A path argument resolved as the handler will: 0 (path, *exists, *mode), or an error for the handler to report. */
-static int resolve(uint64_t directory, uint64_t address, bool follow, char* path, bool* exists, uint32_t* mode) {
-    if (kernel_user_path(address, path) || !path[0]) return -1;
-    struct open_file* bound = NULL;
-    if (kernel_path_at(directory, path, follow, &bound)) return -1;
-    if (bound) { const char* p = fd_internal_path(bound); if (!p || p[0] != '/') return -1; strcpy(path, p); }
-    struct linux_stat st; *exists = !kernel_resolved_stat(path, bound, follow, &st); *mode = *exists ? st.mode : 0;
-    return 0;
+/* The operations ask with the canonical path that they have resolved themselves and go on to use, never with the caller's
+ * text: another thread may change that, or what a slow (FUSE) lookup finds, between two looks. 0, or the call's error: that
+ * something exists already, or does not, is said before what the domain refuses, as in Linux. */
+static struct landlock_domain* confined(void) { return landlock_users ? credentials_landlock(credentials_current()) : NULL; }
+/* Where that is in the hierarchy: the path, or that of an open file (a /proc/PID/fd link, AT_EMPTY_PATH). NULL: nowhere -
+ * a pipe, a socket, an anonymous object, a memfd (Linux: internal mounts). */
+static const char* place(const char* path, struct open_file* bound) {
+    if (bound) path = fd_internal_path(bound);
+    return path && path[0] == '/' && !(bound && !kernel_file_disk(bound) && !strncmp(path, "/memfd:", 7)) ? path : NULL;
 }
-static int64_t check(const struct landlock_domain* d, const char* path, uint64_t access) { return allowed(d, path, access, 0) ? 0 : -13; }
-static int64_t check_open(const struct landlock_domain* d, uint64_t directory, uint64_t address, uint64_t flags) {
-    if (flags & 0x200000) return 0;   /* O_PATH */
-    char path[FAT32_PATH_MAX]; bool exists; uint32_t mode;
-    if (resolve(directory, address, !(flags & 0x20000) && !((flags & 0xC0) == 0xC0), path, &exists, &mode)) return 0;
-    if (exists && (flags & 0xC0) == 0xC0) return 0;   /* O_CREAT|O_EXCL: EEXIST from the handler */
-    if (!exists) {
-        if (!(flags & 0x40)) return 0;   /* ENOENT from the handler */
-        char parent[FAT32_PATH_MAX]; parent_of(path, parent);
-        if (!allowed(d, parent, FS_MAKE_REG, 0)) return -13;
-        return check(d, path, ((flags & 3) != 1 ? FS_READ_FILE : 0) | ((flags & 3) ? FS_WRITE_FILE : 0));
-    }
-    if ((mode & S_IFMT) == S_IFDIR) return (flags & 3) ? 0 : check(d, path, FS_READ_DIR);   /* writing a directory: EISDIR */
+static int check(const struct landlock_domain* d, const char* path, uint64_t access) { return allowed(d, path, access, 0) ? 0 : -13; }
+int landlock_open(const char* path, struct open_file* bound, uint64_t flags) {
+    struct landlock_domain* d = confined(); if (!d || (flags & 0x200000)) return 0;   /* O_PATH */
+    const char* p = place(path, bound); if (!p) return 0;
     uint64_t access = ((flags & 3) != 1 ? FS_READ_FILE : 0) | ((flags & 3) ? FS_WRITE_FILE : 0);
-    if ((flags & 0x200) && (mode & S_IFMT) == 0100000) access |= FS_TRUNCATE;
-    return check(d, path, access);
+    bool exclusive = (flags & 0xC0) == 0xC0; struct linux_stat st;
+    int error = kernel_resolved_stat(path, bound, !(flags & 0x20000) && !exclusive, &st);
+    if (error) {
+        if (error != -2 || !(flags & 0x40)) return error;
+        char parent[FAT32_PATH_MAX]; parent_of(p, parent);
+        return allowed(d, parent, FS_MAKE_REG, 0) ? check(d, p, access) : -13;
+    }
+    if (exclusive) return -17;
+    if ((st.mode & S_IFMT) == S_IFDIR && !(flags & 0x400000)) return (flags & 3) ? -21 : check(d, p, FS_READ_DIR);   /* O_TMPFILE writes there */
+    if ((flags & 0x200) && (st.mode & S_IFMT) == 0100000) access |= FS_TRUNCATE;
+    return check(d, p, access);
 }
-/* rename/link (Linux current_check_refer_path); exchange: RENAME_EXCHANGE */
-static int64_t check_refer(const struct landlock_domain* d, uint64_t old_dir, uint64_t old_address, uint64_t new_dir, uint64_t new_address,
-                           bool follow_old, bool removable, bool exchange) {
-    char old_path[FAT32_PATH_MAX], new_path[FAT32_PATH_MAX], old_parent[FAT32_PATH_MAX], new_parent[FAT32_PATH_MAX];
-    bool old_exists, new_exists; uint32_t old_mode, new_mode;
-    if (resolve(old_dir, old_address, follow_old, old_path, &old_exists, &old_mode) || !old_exists) return 0;
-    if (resolve(new_dir, new_address, false, new_path, &new_exists, &new_mode)) return 0;
-    if (exchange && !new_exists) return 0;
-    parent_of(old_path, old_parent); parent_of(new_path, new_parent);
-    uint64_t request1 = exchange ? make_right(new_mode) : 0, request2 = make_right(old_mode);   /* source dir, target dir */
-    if (removable) { request1 |= remove_right(old_mode); if (new_exists) request2 |= remove_right(new_mode); }
-    if (!strcmp(old_parent, new_parent)) return allowed(d, new_parent, request1 | request2, 0) ? 0 : -13;
+int landlock_make(const char* path, uint32_t mode) {   /* mkdir, mknod, symlink, bind */
+    struct landlock_domain* d = confined(); struct linux_stat st; if (!d) return 0;
+    int error = kernel_resolved_stat(path, NULL, false, &st); if (error != -2) return error ? error : -17;
+    char parent[FAT32_PATH_MAX]; parent_of(path, parent); return check(d, parent, make_right(mode));
+}
+int landlock_remove(const char* path, bool directory) {   /* rmdir, unlink */
+    struct landlock_domain* d = confined(); struct linux_stat st; if (!d) return 0;
+    int error = kernel_resolved_stat(path, NULL, false, &st); if (error) return error;
+    char parent[FAT32_PATH_MAX]; parent_of(path, parent); return check(d, parent, directory ? FS_REMOVE_DIR : FS_REMOVE_FILE);
+}
+/* rename (removable; exchange: RENAME_EXCHANGE) and link, Linux current_check_refer_path */
+int landlock_refer(const char* from, struct open_file* bound, const char* to, bool removable, bool exchange) {
+    struct landlock_domain* d = confined(); if (!d) return 0;
+    const char* old_path = place(from, bound); if (!old_path) return 0;
+    char old_parent[FAT32_PATH_MAX], new_parent[FAT32_PATH_MAX]; struct linux_stat old_stat, new_stat;
+    int error = kernel_resolved_stat(from, bound, false, &old_stat); if (error) return error;
+    error = kernel_resolved_stat(to, NULL, false, &new_stat); if (error && (error != -2 || exchange)) return error;
+    bool new_exists = !error; if (new_exists && !removable) return -17;
+    parent_of(old_path, old_parent); parent_of(to, new_parent);
+    uint64_t request1 = exchange ? make_right(new_stat.mode) : 0, request2 = make_right(old_stat.mode);   /* source dir, target dir */
+    if (removable) { request1 |= remove_right(old_stat.mode); if (new_exists) request2 |= remove_right(new_stat.mode); }
+    if (!strcmp(old_parent, new_parent)) return check(d, new_parent, request1 | request2);
     bool denied = false, exdev = false;
     for (unsigned i = 0; i < d->layers; i++) {
         const struct ruleset* l = d->layer[i]; uint64_t h = handled(l);
@@ -282,52 +290,25 @@ static int64_t check_refer(const struct landlock_domain* d, uint64_t old_dir, ui
         if ((request1 & h & ~g1) || (request2 & h & ~g2)) { denied = true; continue; }
         if (!(g1 & FS_REFER) || !(g2 & FS_REFER)) { exdev = true; continue; }
         /* no more rights at the destination than the file had at its source (both ways for an exchange) */
-        if ((g2 & h & ~granted(l, old_path)) || (exchange && (g1 & h & ~granted(l, new_path)))) exdev = true;
+        if ((g2 & h & ~granted(l, old_path)) || (exchange && (g1 & h & ~granted(l, to)))) exdev = true;
     }
     return denied ? -13 : exdev ? -18 : 0;
 }
-static int64_t check_parent(const struct landlock_domain* d, uint64_t directory, uint64_t address, uint64_t access) {
-    char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; bool exists; uint32_t mode;
-    if (resolve(directory, address, false, path, &exists, &mode)) return 0;
-    parent_of(path, parent); return check(d, parent, access);
+int landlock_truncate(const char* path, struct open_file* bound) {
+    struct landlock_domain* d = confined(); struct linux_stat st; if (!d) return 0;
+    const char* p = place(path, bound); if (!p) return 0;
+    int error = kernel_resolved_stat(path, bound, true, &st); return error ? error : check(d, p, FS_TRUNCATE);
 }
-static int64_t check_remove(const struct landlock_domain* d, uint64_t directory, uint64_t address, bool directory_only) {
-    char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; bool exists; uint32_t mode;
-    if (resolve(directory, address, false, path, &exists, &mode) || !exists) return 0;
-    parent_of(path, parent); return check(d, parent, directory_only ? FS_REMOVE_DIR : remove_right(mode));
+int landlock_execute(const char* path, struct open_file* bound) {   /* a program or an interpreter that exists (Linux open_exec) */
+    struct landlock_domain* d = confined(); if (!d) return 0;
+    const char* p = place(path, bound); return p ? check(d, p, FS_EXECUTE) : 0;
 }
-static int64_t check_net(const struct landlock_domain* d, uint64_t fd, uint64_t address, uint64_t length, uint64_t access) {
-    bool net = false; for (unsigned i = 0; i < d->layers; i++) if (d->layer[i]->handled_net) net = true;
-    struct open_file* f = fd_lookup(fd);
-    if (!f) return 0;
-    uint64_t flags; struct inet_socket* s = fd_inet(f, &flags); int family;
-    if (!s) {   /* AF_UNIX bind of a path: MAKE_SOCK in its directory */
-        if (access != NET_BIND_TCP || !fd_socket(fd, &flags) || length <= 2 || !handles_fs(d) || !accessible(address, 3, false)) return 0;
-        char first = (char)uget8(address + 2);
-        if (!first) return 0;   /* abstract */
-        char name[110]; uint64_t n = length - 2 < sizeof(name) - 1 ? length - 2 : sizeof(name) - 1;
-        if (!accessible(address + 2, n, false)) return 0;
-        copy_from_user(name, (const void*)(address + 2), n); name[n] = 0;
-        char path[FAT32_PATH_MAX], parent[FAT32_PATH_MAX]; strcpy(path, name); struct open_file* bound = NULL;
-        if (kernel_path_at((uint64_t)-100, path, false, &bound) || bound) return 0;
-        parent_of(path, parent); return check(d, parent, FS_MAKE_SOCK);
-    }
-    if (!net || !inet_socket_tcp(s, &family)) return 0;
-    if (length < 2 || !accessible(address, length < 28 ? length : 28, false)) return length < 2 ? -22 : 0;
-    uint16_t sa_family = uget16(address);
-    if (sa_family != 0 && sa_family != 2 && sa_family != 10) return 0;
-    if ((sa_family == 0 || sa_family == 2) && length < 16) return -22;
-    if (sa_family == 10 && length < 24) return -22;
-    if (sa_family == 0) {
-        if (access == NET_CONNECT_TCP) return 0;   /* disconnecting is always allowed */
-        uint32_t any = uget32(address + 4); if (any) return -97;   /* EAFNOSUPPORT */
-    } else if (sa_family != (uint16_t)family) return -22;
-    uint16_t raw = uget16(address + 2); uint16_t port = (uint16_t)(raw >> 8 | raw << 8);
-    for (unsigned i = 0; i < d->layers; i++) {
-        const struct ruleset* l = d->layer[i]; uint64_t want = access & l->handled_net;
-        if (!want) continue;
-        uint64_t g = 0; for (struct net_rule* n = l->net; n; n = n->next) if (n->port == port) g |= n->access;
-        if (want & ~g) return -13;
+int landlock_net(uint16_t port, bool connect) {   /* a TCP socket (inet.c) */
+    struct landlock_domain* d = confined();
+    for (unsigned i = 0; d && i < d->layers; i++) {
+        const struct ruleset* l = d->layer[i]; uint64_t want = (connect ? NET_CONNECT_TCP : NET_BIND_TCP) & l->handled_net;
+        for (struct net_rule* n = l->net; n; n = n->next) if (n->port == port) want &= ~n->access;
+        if (want) return -13;
     }
     return 0;
 }
@@ -337,7 +318,7 @@ int landlock_core_check(const char* path, bool replaces) {
     char parent[FAT32_PATH_MAX]; parent_of(path, parent);
     return allowed(d, parent, FS_MAKE_REG | (replaces ? FS_REMOVE_FILE : 0), 0) && allowed(d, path, FS_WRITE_FILE, 0) ? 0 : -13;
 }
-/* native_dispatch, before the handler: 0, or the error the call fails with */
+/* native_dispatch, before the handler: what has no path to check. 0, or the error the call fails with */
 int64_t landlock_check(struct registers* r) {
     struct landlock_domain* d = credentials_landlock(credentials_current()); if (!d) return 0;
     switch (r->rax) {
@@ -345,50 +326,12 @@ int64_t landlock_check(struct registers* r) {
      * the mount topology (a bind mount would sidestep its path rules) - sec3 audit; mount(2), umount2, pivot_root and
      * the new mount API (open_tree, move_mount, fsopen, fsconfig, fsmount, fspick, mount_setattr) */
     case 165: case 166: case 155: case 428: case 429: case 430: case 431: case 432: case 433: case 442: return handles_fs(d) ? -1 : 0;
-    case 2: return check_open(d, (uint64_t)-100, r->rdi, r->rsi);
-    case 85: return check_open(d, (uint64_t)-100, r->rdi, 0x241);
-    case 257: return check_open(d, r->rdi, r->rsi, r->rdx);
-    case 437: {   /* openat2(dirfd, path, struct open_how { u64 flags, mode, resolve }, size) */
-        uint64_t how; if (r->r10 < 8 || !accessible(r->rdx, 8, false)) return 0;
-        how = uget64(r->rdx); return check_open(d, r->rdi, r->rsi, how);
-    }
-    case 59: case 322: {
-        char path[FAT32_PATH_MAX]; bool exists; uint32_t mode;
-        uint64_t directory = r->rax == 59 ? (uint64_t)-100 : r->rdi, address = r->rax == 59 ? r->rdi : r->rsi;
-        if (r->rax == 322 && (r->r8 & 0x1000)) {   /* AT_EMPTY_PATH */
-            char first = 1; if (accessible(address, 1, false)) first = (char)uget8(address);
-            if (!first) { struct open_file* f = fd_lookup(directory); const char* p = f ? fd_internal_path(f) : NULL; return p && p[0] == '/' ? check(d, p, FS_EXECUTE) : 0; }
-        }
-        if (resolve(directory, address, !(r->rax == 322 && (r->r8 & 0x100)), path, &exists, &mode) || !exists) return 0;
-        return check(d, path, FS_EXECUTE);
-    }
-    case 83: return check_parent(d, (uint64_t)-100, r->rdi, FS_MAKE_DIR);
-    case 258: return check_parent(d, r->rdi, r->rsi, FS_MAKE_DIR);
-    case 133: return check_parent(d, (uint64_t)-100, r->rdi, make_right((uint32_t)r->rsi & S_IFMT ? (uint32_t)r->rsi : 0100000));
-    case 259: return check_parent(d, r->rdi, r->rsi, make_right((uint32_t)r->rdx & S_IFMT ? (uint32_t)r->rdx : 0100000));
-    case 88: return check_parent(d, (uint64_t)-100, r->rsi, FS_MAKE_SYM);
-    case 266: return check_parent(d, r->rsi, r->rdx, FS_MAKE_SYM);
-    case 84: return check_remove(d, (uint64_t)-100, r->rdi, true);
-    case 87: return check_remove(d, (uint64_t)-100, r->rdi, false);
-    case 263: return check_remove(d, r->rdi, r->rsi, (r->rdx & 0x200) != 0);
-    case 82: return check_refer(d, (uint64_t)-100, r->rdi, (uint64_t)-100, r->rsi, false, true, false);
-    case 264: return check_refer(d, r->rdi, r->rsi, r->rdx, r->r10, false, true, false);
-    case 316: return check_refer(d, r->rdi, r->rsi, r->rdx, r->r10, false, true, (r->r8 & 2) != 0);
-    case 86: return check_refer(d, (uint64_t)-100, r->rdi, (uint64_t)-100, r->rsi, false, false, false);
-    case 265: return check_refer(d, r->rdi, r->rsi, r->rdx, r->r10, (r->r8 & 0x400) != 0, false, false);
-    case 76: {
-        char path[FAT32_PATH_MAX]; bool exists; uint32_t mode;
-        if (resolve((uint64_t)-100, r->rdi, true, path, &exists, &mode) || !exists) return 0;
-        return check(d, path, FS_TRUNCATE);
-    }
     case 77: {   /* ftruncate: the rights of the layers that existed when the description was opened */
         struct open_file* f = fd_lookup(r->rdi); const char* p = f ? fd_internal_path(f) : NULL;
         if (!p || p[0] != '/') return 0;
         return allowed(d, p, FS_TRUNCATE, fd_description_id(f)) ? 0 : -13;
     }
-    case 304: return handles_fs(d) ? -13 : 0;   /* open_by_handle_at: no path to check */
-    case 49: return check_net(d, r->rdi, r->rsi, r->rdx, NET_BIND_TCP);
-    case 42: return check_net(d, r->rdi, r->rsi, r->rdx, NET_CONNECT_TCP);
+    case 304: return handles_fs(d) ? -13 : 0;   /* open_by_handle_at */
     }
     return 0;
 }

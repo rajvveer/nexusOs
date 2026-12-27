@@ -4,17 +4,22 @@
  *   - broker CHECK with the right / wrong password: authorized / denied; a non-admin is denied an admin action;
  *   - the subject is bound to the connecting peer (SO_PEERCRED);
  *   - pkexec (through the broker) with the right password runs a program as root; wrong password / non-admin refused;
+ *   - a hostile caller (traps() below: SIGCHLD ignored, signals blocked, no file may grow, little address space): a wrong
+ *     password stays wrong and is counted, also for an account whose hash nothing here can compute ('yves'), the right one
+ *     still works, and the caller cannot kill or stop the helper to skip the two seconds that a wrong one costs;
  *   - lockout on the broker path: 5 wrong passwords for 'lockb' (each delayed 2 s by nexus-auth) and the 6th attempt -
  *     even with the RIGHT password - is "DENIED throttled"; the shared tally /var/lib/nexus-auth/lockb counts 5;
- *   - lockout on pkexec's fallback (broker stopped): the same for 'lockp';
+ *   - lockout on pkexec's fallback (broker stopped): the same for 'lockp', with the hostile caller;
  *   - recovery: once the 60 s lockout has expired both accounts authenticate again and their tallies reset to 0.
  * Prints POLKIT PASS lines and finally "POLKIT ALL PASSED"; any failure prints "POLKIT FAIL <n>" and exits 1. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <grp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -48,6 +53,38 @@ static int broker(const char* request, char* out, size_t size) {
     out[strcspn(out, " ")] = 0; return 0;
 }
 
+/* What a hostile caller can leave behind for a set-user-ID program; space: its address space limit, 0 for a friendly one */
+static rlim_t space;
+static void traps(void) {
+    if (!space) return;
+    struct rlimit files = {8, 8}, grow = {0, 0}, memory = {space, space}; sigset_t all; sigfillset(&all);
+    signal(SIGCHLD, SIG_IGN); signal(SIGXFSZ, SIG_IGN); signal(SIGALRM, SIG_IGN); sigprocmask(SIG_SETMASK, &all, NULL);
+    setrlimit(RLIMIT_NOFILE, &files); setrlimit(RLIMIT_FSIZE, &grow); setrlimit(RLIMIT_AS, &memory);
+}
+/* nexus-auth verify USER as uid: its exit status (0: right password), 128 + N for signal N */
+static int run_auth(unsigned uid, const char* user, const char* password) {
+    int in[2]; if (pipe(in)) return -1;
+    pid_t pid = fork(); if (pid < 0) return -1;
+    if (pid == 0) {
+        dup2(in[0], 0); close(in[0]); close(in[1]); if (setgroups(0, NULL) || setgid(uid) || setuid(uid)) _exit(126);
+        traps(); execl("/usr/libexec/nexus-auth", "nexus-auth", "verify", user, (char*)NULL); _exit(126);
+    }
+    close(in[0]); (void)!write(in[1], password, strlen(password)); (void)!write(in[1], "\n", 1); close(in[1]);
+    int status; if (waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+/* As the caller: the helper cannot be killed or stopped while it waits out a wrong password. */
+static int skip_delay(void) {
+    if (setgroups(0, NULL) || setgid(1000) || setuid(1000)) return 1;
+    int in[2]; if (pipe(in)) return 2;
+    pid_t pid = fork(); if (!pid) { dup2(in[0], 0); close(in[1]); execl("/usr/libexec/nexus-auth", "nexus-auth", "verify", "nexus", (char*)NULL); _exit(126); }
+    double start = now(); char path[64], text[512] = ""; snprintf(path, sizeof(path), "/proc/%d/status", (int)pid); (void)!write(in[1], "wrongpw\n", 8); close(in[1]);
+    for (int i = 0; i < 500 && !strstr(text, "\nUid:\t0\t0\t0\t"); i++) { usleep(10000); FILE* f = fopen(path, "r"); size_t n = f ? fread(text, 1, sizeof(text) - 1, f) : 0; text[n] = 0; if (f) fclose(f); }   /* (it has started) */
+    int killed = kill(pid, SIGKILL) ? errno : 0, stopped = kill(pid, SIGSTOP) ? errno : 0, status; if (waitpid(pid, &status, 0) != pid) return 3;
+    printf("[64] POLKIT helper: SIGKILL %s, SIGSTOP %s, status %x after %.1f s\n", strerror(killed), strerror(stopped), (unsigned)status, now() - start); fflush(stdout);
+    return killed == EPERM && stopped == EPERM && WIFEXITED(status) && WEXITSTATUS(status) == 1 && now() - start >= 1.9 ? 0 : 4;
+}
+
 /* Run pkexec as uid/gid with `password` on a pipe (PKEXEC_PASSFD), executing /bin/pkexec-probe which writes its
  * euid to stdout. Returns the probe's euid, or -1 if pkexec refused; pkexec's message goes to msg (if given). */
 static int run_pkexec(unsigned uid, unsigned gid, const char* password, char* msg, size_t msgsize) {
@@ -57,6 +94,7 @@ static int run_pkexec(unsigned uid, unsigned gid, const char* password, char* ms
         dup2(rp[1], 1); dup2(rp[1], 2); close(rp[0]); close(rp[1]);
         char fd[8]; snprintf(fd, sizeof(fd), "%d", pw[0]); setenv("PKEXEC_PASSFD", fd, 1); close(pw[1]);
         if (gid) { setgroups(0, NULL); setgid(gid); } if (uid) setuid(uid);
+        traps();
         char* argv[] = {"pkexec", "/bin/pkexec-probe", NULL};
         execv("/usr/bin/pkexec", argv); _exit(126);
     }
@@ -97,6 +135,7 @@ int main(int argc, char** argv) {
     /* Installed as /sbin/init (the test) AND /bin/pkexec-probe (what pkexec runs): the probe just prints its euid so
      * the parent sees it really became root. Distinguish by the program name pkexec invoked us with. */
     if (argv[0] && strstr(argv[0], "probe")) { printf("%u\n", (unsigned)geteuid()); return 0; }
+    if (argv[0] && strstr(argv[0], "chkpwd")) return 7;   /* as /usr/sbin/unix_chkpwd: "wrong password" */
     if (getuid() != 0) return fail(99);   /* the test half must be launched as root (init-as-root) */
 
     pid_t daemon = start_broker(); if (daemon < 0) return fail(2);
@@ -134,6 +173,23 @@ int main(int argc, char** argv) {
     if (run_pkexec(1001, 1001, ALICE_PW, NULL, 0) == 0) return fail(12);
     printf("[64] POLKIT PASS pkexec(non-admin) refused\n"); fflush(stdout);
 
+    /* The hostile caller. yves: every answer but "right" is good, whatever still fits into the address space. */
+    static const unsigned mib[] = {2, 3, 4, 5, 6, 8, 12, 64};
+    for (unsigned i = 0; i < sizeof(mib) / sizeof(*mib); i++) {
+        space = (rlim_t)mib[i] << 20; int code = run_auth(1004, "yves", "anything"); printf("[64] POLKIT yves with %u MiB: %d\n", mib[i], code); fflush(stdout);
+        if (code == 0 || (mib[i] == 64 && code != 5 && code != 1 && code != 9)) return fail(50);   /* (with room to run: it cannot check, or it is wrong) */
+    }
+    if (run_auth(1000, "nexus", NEXUS_PW) != 0 || tally("nexus") != 0) return fail(51);
+    if (run_auth(1000, "nexus", "wrongpw") != 1 || tally("nexus") != 1) { printf("[64] POLKIT tally %d\n", tally("nexus")); return fail(52); }
+    if (run_pkexec(1000, 1000, "wrongpw", NULL, 0) == 0) return fail(53);
+    if (run_pkexec(1000, 1000, NEXUS_PW, NULL, 0) != 0) return fail(54);
+    space = 0;
+    printf("[64] POLKIT PASS hostile caller (SIGCHLD ignored, signals blocked, FSIZE 0, small address space): wrong passwords refused and counted, the right one works\n"); fflush(stdout);
+    fflush(stdout); pid_t impatient = fork(); if (!impatient) _exit(skip_delay());
+    int skipped; if (waitpid(impatient, &skipped, 0) != impatient || !WIFEXITED(skipped) || WEXITSTATUS(skipped)) return fail(55);
+    if (run_auth(1000, "nexus", NEXUS_PW) != 0) return fail(56);
+    printf("[64] POLKIT PASS the caller can neither kill nor stop the helper during its delay\n"); fflush(stdout);
+
     /* Lockout on the broker path (lockb): five wrong passwords, each delayed by the helper, then the right one. */
     double t0 = now();
     for (int i = 0; i < 5; i++)
@@ -152,9 +208,10 @@ int main(int argc, char** argv) {
     char msg[256];
     if (run_pkexec(1000, 1000, NEXUS_PW, msg, sizeof(msg)) != 0) { printf("[64] POLKIT fallback: %s\n", msg); return fail(30); }
     printf("[64] POLKIT PASS pkexec fallback (no broker) ran as root with the right password\n"); fflush(stdout);
-    t0 = now();
+    t0 = now(); space = 64 << 20;
+    if (run_pkexec(1004, 1004, "anything", NULL, 0) == 0) return fail(45);
     for (int i = 0; i < 5; i++) if (run_pkexec(1003, 1003, "wrongpw", NULL, 0) == 0) return fail(31 + i);
-    took = now() - t0;
+    space = 0; took = now() - t0;
     if (took < 9.0) { printf("[64] POLKIT pkexec 5 wrong took %.1f s\n", took); return fail(36); }
     if (tally("lockp") != 5) { printf("[64] POLKIT lockp tally %d\n", tally("lockp")); return fail(37); }
     double locked_at = now();

@@ -11,6 +11,10 @@ hook (tests/units_guest.sh, served on this run's port) checks, as root after eve
            started directly; Accept=yes: one instance per connection (inetd stdin/stdout, fd 3), instances removed,
            MaxConnections; hostile: a path that is not a socket (left untouched), address in use, invalid address,
            a service that never accepts (trigger limit), Accept=yes without a template
+  notify   only the service's main process counts (NotifyAccess=main): not its child, not another program of its user;
+           MAINPID= of processes that are not the unit's ignored, the stop still ends the right process
+  control  one user holds at most 16 connections while root is served; questions about 600 invented instances leave no
+           unit behind
   timers   OnBootSec, OnActiveSec + OnUnitActiveSec (interval), OnCalendar (*:*:0/5, the trigger second), an elapse while
            the unit still runs is skipped, list-timers, stop, an invalid calendar, a missing unit, Persistent= catch-up
            of a missed elapse (stamp 3 days old) vs a non-persistent twin
@@ -18,7 +22,8 @@ hook (tests/units_guest.sh, served on this run's port) checks, as root after eve
            PathExistsGlob, the trigger limit of a condition that stays true
   users    user@1000.service (nexusd --user) with the session, its units at login (/etc/nexus/user), on-demand start,
            its own journal, timers and sockets as the user, ~/.config/nexus/user + daemon-reload, enable, another user
-           and nobody refused, session-end / session
+           and nobody refused, session-end / session; a socket of the user's own at the display server's path: logind
+           sees who listens there and asks nothing
   journal  rate limit per source: 2000 of 30000 records kept, the "Suppressed N messages" record, another source
            unaffected
   parity   sockets: a plain PORT is dual stack (IPv4 and IPv6 clients, IPv4-mapped peer), [::]:PORT with
@@ -77,6 +82,8 @@ SYSTEM = {
     't-quit.socket': '[Socket]\nListenStream=/run/t-quit.sock\nTriggerLimitBurst=4\nTriggerLimitIntervalSec=10s\n',
     't-quit.service': '[Service]\nType=oneshot\nExecStart=/bin/true\n',
     't-notpl.socket': '[Socket]\nListenStream=/run/t-notpl.sock\nAccept=yes\n',
+    # who may speak for a notify unit
+    't-nown.service': '[Service]\nType=notify\nUser=nobody\nRuntimeDirectory=t-nown\nExecStart=%s notify-own /run/t-nown\n' % T,
     # timers
     't-boot.timer': '[Timer]\nOnBootSec=1s\n' + INSTALL % 'timers',
     't-boot.service': '[Service]\nType=oneshot\nExecStart=/bin/sh -c "date +%%s >> /run/t-boot.ran"\n',
@@ -159,6 +166,8 @@ USER = {
     'u-tick.service': '[Service]\nType=oneshot\nExecStart=/bin/sh -c "date >> %h/u-tick.ran"\n',
     'u-sock.socket': '[Socket]\nListenStream=%t/u-sock.sock\n' + INSTALL % 'sockets',
     'u-sock.service': '[Service]\nExecStart=%s listen\n' % T,
+    'u-ctl.socket': '[Socket]\nListenStream=%t/aurora-control\n',   # the display server's path (no display server in this test)
+    'u-ctl.service': '[Service]\nExecStart=%s listen\n' % T,
 }
 JOURNALD = ('[Journal]\nSystemMaxFileSize=4M\nSystemMaxFiles=8\nForwardToConsole=no\nMaxLevelConsole=3\n'
             'RateLimitIntervalSec=10s\nRateLimitBurst=2000\n')

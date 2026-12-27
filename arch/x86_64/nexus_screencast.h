@@ -5,7 +5,8 @@
  * (aurora_screencopy.c) published as a PipeWire Video/Source stream (BGRx/BGRA, shared-memory buffers that are the
  * Wayland capture buffers themselves: no extra copy), driven by the capture's damage up to the negotiated frame rate.
  * libpipewire-0.3.so.0 is loaded on first use (without PipeWire the other portals work and Start answers 2).
- * Restore tokens (persist_mode): Start gives the frontend restore_data ("aurora", 1, the chosen sources).
+ * Restore tokens (persist_mode): Start gives the frontend restore_data ("aurora", 1, the chosen sources); from any other
+ * caller they are ignored and the picker asks.
  * org.freedesktop.impl.portal.RemoteDesktop version 2 (desk3 round 2): CreateSession, SelectDevices (keyboard, pointer;
  * persist_mode), ScreenCast.SelectSources on the same session, Start (the same picker asks "Allow Remote Control"),
  * NotifyPointerMotion/MotionAbsolute (screen streams)/Button/Axis/AxisDiscrete, NotifyKeyboardKeycode/Keysym (US
@@ -29,6 +30,7 @@ DBusHandlerResult screencast_properties(DBusMessage* m, const char* member);    
 int screencast_pollfds(struct pollfd* fds, int capacity);                         /* fds to wait on (at most CAST_POLLFDS) */
 void screencast_dispatch(const struct pollfd* fds, int n);                        /* after poll(), the same fds */
 int screencast_timeout(int timeout);                                              /* the poll timeout, shortened for frames */
+bool portal_frontend(DBusMessage* m);                                             /* nexus_portal.c: m comes from the portal frontend, which has asked the user */
 bool screencast_child(pid_t pid, int status);                                     /* a picker exited: true if it was ours */
 #define I_REMOTE "org.freedesktop.impl.portal.RemoteDesktop"
 DBusHandlerResult remote_call(DBusMessage* m, const char* member);                /* a method of I_REMOTE */

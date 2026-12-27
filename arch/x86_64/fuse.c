@@ -358,10 +358,9 @@ static int lookup_child(struct conn* c, uint32_t parent, const char* name, uint3
     done_with(r, e);
     return e;
 }
-static unsigned operations;   /* mount operations in progress, all connections: mount.c keeps the records of unmounted ones meanwhile */
-unsigned fuse_operations(void) { return operations; }
-static struct conn* hold(struct mount* m) { struct conn* c = m->sb; if (c) { c->active++; operations++; } return c; }
-static void put(struct conn* c) { operations--; if (!--c->active) release_conn(c); }
+void fuse_abort(struct mount* m) { if (m->sb) abort_conn(m->sb); }   /* umount -f */
+static struct conn* hold(struct mount* m) { struct conn* c = m->sb; if (c) c->active++; return c; }
+static void put(struct conn* c) { if (!--c->active) release_conn(c); }
 static int walk(struct conn* c, const char* path, uint32_t* parent_out, const char** leaf, bool want_parent) {
     uint32_t at = 0; char part[256];
     for (const char* p = path;;) {

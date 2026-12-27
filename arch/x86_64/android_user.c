@@ -35,14 +35,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
+#include <linux/audit.h>
+#include <linux/capability.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <stddef.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -128,6 +134,66 @@ static void forward_kmsg(int fd) {
     }
 }
 
+/* ---- confinement ----
+ * There is no user namespace: the container's root is the host's uid 0, so a taken-over Android service would be the host's
+ * root. What it needs less than Waydroid's LXC gives is taken away before its first program runs, for all of its processes:
+ * - devices: it opens the nodes made below and nothing else (a group of the devices controller, whose rules only the host
+ *   changes; as in LXC's default list any node may be made, so ueventd's mknod for a plugged-in disk works and opens nothing).
+ * - capabilities, out of the bounding set: kernel modules, raw I/O, the clock (Android's network time would move the host's),
+ *   reboot (init sees that it is missing and exits, which ends the container), accounting, MAC, audit reading, perf, BPF,
+ *   checkpoint. No service of the image asks for one of them (init does not start a service that asks for a missing one) and
+ *   system_server takes what is there. SYS_ADMIN, SYS_PTRACE (incidentd, system_server; only the container's own processes
+ *   have numbers in its PID namespace), MKNOD (init makes kmsg, random and ptmx itself), SYS_CHROOT and the rest stay.
+ * - system calls, by a seccomp filter: chroot, because a second one is the way out of the first (in the image only sshd,
+ *   rsync's daemon and toybox's chroot command use it, none of which starts by itself), pivot_root, file handles (they open
+ *   any inode of the disk), modules, kexec, swap, reboot, ports, accounting, perf and bpf.
+ * - no_new_privs is not set: run-as, or an su the user installed, need their set-user-ID bit or file capabilities as under
+ *   Waydroid, and what an exec can gain ends at the same bounding set and filter, which nothing in the container can lift. */
+#define DEVICES "/sys/fs/cgroup/devices"
+static bool put(const char* path, const char* text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC); if (fd < 0) return false;
+    ssize_t n = write(fd, text, strlen(text)); int error = errno; close(fd); errno = error;
+    return n == (ssize_t)strlen(text);
+}
+static bool device_rules(void) {
+    static const char* const allowed[] = {"c *:* m", "b *:* m", "c 1:3 rw", "c 1:5 rw", "c 1:7 rw", "c 1:8 rw", "c 1:9 rw", "c 1:11 rw",   /* null zero full random urandom kmsg */
+        "c 5:0 rw", "c 5:2 rw", "c 136:* rw", "c 10:60 rw", "c 10:61 rw", "c 10:62 rw", "c 10:183 r", "c 10:200 rw", "c 10:229 rw", "c 116:* rw"};   /* tty ptmx pts binder* hw_random tun fuse snd */
+    if ((mkdir(DEVICES "/android", 0755) && errno != EEXIST) || !put(DEVICES "/android/devices.deny", "a")) return false;
+    for (unsigned i = 0; i < sizeof(allowed) / sizeof(*allowed); i++) if (!put(DEVICES "/android/devices.allow", allowed[i])) return false;
+    return true;
+}
+static bool device_group(bool enter) { return put(enter ? DEVICES "/android/cgroup.procs" : DEVICES "/cgroup.procs", "0"); }   /* this process; children inherit it */
+#define BPF_LOAD(field) (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, field))
+#define BPF_WHEN(test, value, yes, no) (struct sock_filter)BPF_JUMP(BPF_JMP | (test) | BPF_K, value, yes, no)
+#define BPF_ANSWER(value) (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, value)
+static unsigned refuse(struct sock_filter* code, unsigned n, const unsigned short* calls, unsigned count, unsigned bpf) {
+    for (unsigned i = 0; i < count; i++) {
+        code[n++] = BPF_WHEN(BPF_JEQ, calls[i], 0, 1);
+        code[n++] = BPF_ANSWER(SECCOMP_RET_ERRNO | (calls[i] == bpf ? ENOSYS : EPERM));   /* bpf: as the kernel answers, which has none */
+    }
+    code[n++] = BPF_ANSWER(SECCOMP_RET_ALLOW); return n;
+}
+static bool confine(void) {   /* the calling process, inside its new root and before it executes anything there */
+    static const unsigned char dropped[] = {CAP_SYS_MODULE, CAP_SYS_RAWIO, CAP_SYS_PACCT, CAP_SYS_BOOT, CAP_SYS_TIME, CAP_MAC_OVERRIDE, CAP_MAC_ADMIN,
+                                            CAP_AUDIT_READ, CAP_PERFMON, CAP_BPF, CAP_CHECKPOINT_RESTORE};
+    for (unsigned i = 0; i < sizeof(dropped); i++) if (prctl(PR_CAPBSET_DROP, (unsigned long)dropped[i], 0, 0, 0)) return false;
+    static const unsigned short low[] = {SYS_pivot_root, SYS_chroot, SYS_acct, SYS_swapon, SYS_swapoff, SYS_reboot, SYS_iopl, SYS_ioperm, SYS_init_module, SYS_delete_module};
+    static const unsigned short high[] = {SYS_kexec_load, SYS_perf_event_open, SYS_open_by_handle_at, SYS_finit_module, SYS_kexec_file_load, SYS_bpf};
+    static const unsigned short ia32[] = {51, 61, 87, 88, 101, 110, 115, 128, 129, 217, 283, 336, 342, 350, 357};   /* acct chroot swapon reboot ioperm iopl swapoff *_module pivot_root kexec perf handle finit bpf */
+    struct sock_filter code[96]; unsigned n = 0;
+    code[n++] = BPF_LOAD(arch); unsigned other = n++;
+    code[n++] = BPF_LOAD(nr); unsigned upper = n++;
+    code[n++] = BPF_WHEN(BPF_JGE, SYS_pivot_root, 1, 0); code[n++] = BPF_ANSWER(SECCOMP_RET_ALLOW);   /* most calls: read, write, ioctl, ... */
+    code[n++] = BPF_WHEN(BPF_JGT, SYS_delete_module, 0, 1); code[n++] = BPF_ANSWER(SECCOMP_RET_ALLOW);   /* futex, epoll_wait, clock_gettime */
+    n = refuse(code, n, low, sizeof(low) / sizeof(*low), SYS_bpf);
+    code[upper] = BPF_WHEN(BPF_JGE, SYS_kexec_load, (unsigned char)(n - upper - 1), 0);
+    n = refuse(code, n, high, sizeof(high) / sizeof(*high), SYS_bpf);
+    code[other] = BPF_WHEN(BPF_JEQ, AUDIT_ARCH_X86_64, 0, (unsigned char)(n - other - 1));
+    code[n++] = BPF_LOAD(nr); n = refuse(code, n, ia32, sizeof(ia32) / sizeof(*ia32), 357);
+    struct sock_fprog program = {(unsigned short)n, code};
+    return !prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0);
+}
+
 /* ---- a program inside the container (its root; the launcher's PID namespace) ---- */
 static char* const android_env[] = {"PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin",
     "ANDROID_ROOT=/system", "ANDROID_DATA=/data", "ANDROID_STORAGE=/storage", "ANDROID_ART_ROOT=/apex/com.android.art",
@@ -156,7 +222,7 @@ static void run_inside_as(const char* label, char* const argv[], const char* fil
     if (pid == 0) {
         dup2(out[1], 1); dup2(out[1], 2);
         int null = open("/dev/null", O_RDONLY); if (null >= 0) dup2(null, 0);
-        if (chroot(root) || chdir("/")) _exit(126);
+        if (!device_group(true) || chroot(root) || chdir("/") || !confine()) _exit(126);
         char** env = inside_env();   /* as root: /data/system/environ is system's */
         if (uid) {
             gid_t groups[] = {1004, 1007, 1011, 1015, 1028, 3001, 3002, 3003, 3006};   /* input log adb sdcard_rw sdcard_r net_bt* inet net_bw_stats */
@@ -194,7 +260,7 @@ static void logcat_start(void) {
     pid_t pid = fork();
     if (pid == 0) {
         dup2(out[1], 1); dup2(out[1], 2);
-        if (chroot(root) || chdir("/")) _exit(126);
+        if (!device_group(true) || chroot(root) || chdir("/") || !confine()) _exit(126);
         char* const argv[] = {"/system/bin/logcat", "-v", "brief", "-b", "main,system,crash,events", NULL};
         execve(argv[0], argv, android_env); _exit(127);
     }
@@ -305,6 +371,8 @@ static pid_t container_setup(const char* xdg, const char* display, bool open_soc
     /* The container's own mount namespace (as LXC): Android's bind mounts (apexd's /apex/<name>, init's) die with the
      * container. */
     if (unshare(CLONE_NEWNS)) say("unshare(CLONE_NEWNS): %s (mounts land in the host namespace)", strerror(errno));
+    /* and its own System V IPC and message queues: Android's system user has the desktop user's number (uid 1000) */
+    if (unshare(CLONE_NEWIPC)) say("unshare(CLONE_NEWIPC): %s (shared memory segments are the host's)", strerror(errno));
     /* 3. LXC's lxc.mount.auto = proc sys:ro, and devpts (proc below, by init: its PID namespace's process numbers). Here
      * they are the kernel's aliases of /proc, /sys and /dev/pts (mount.c), which outlive the container: a later start
      * mounts them again (proc then shows its new PID namespace), and emptying dev/ must not follow dev/pts. */
@@ -338,9 +406,12 @@ static pid_t container_setup(const char* xdg, const char* display, bool open_soc
             if (check > 0) waitpid(check, NULL, 0);
         }
     }
+    /* init inherits the launcher's device group: it joins Android's for the fork and leaves it again */
+    if (!device_rules() || !device_group(true)) { say("FAIL device rules: %s", strerror(errno)); return -1; }
     /* the first fork after this is the namespace's PID 1: init (the probe above must come before) */
     if (unshare(CLONE_NEWPID)) say("unshare(CLONE_NEWPID): %s (init will not be PID 1)", strerror(errno));
-    pid_t init = fork();
+    pid_t init = fork(); int fork_error = errno;
+    if (init && !device_group(false)) say("the launcher keeps Android's device rules: %s", strerror(errno));
     if (init == 0) {
         pseudo("proc", "proc", 0);   /* as lxc-start mounts it: in the container's PID namespace, so /proc/1 is init */
         if (chroot(root) || chdir("/")) { printf("[and] FAIL chroot %s: %s\n", root, strerror(errno)); _exit(126); }
@@ -350,10 +421,11 @@ static pid_t container_setup(const char* xdg, const char* display, bool open_soc
          * configuration netd and IpClient apply (addresses, routes, rules, sysctls) changes only Android's view, so
          * starting or stopping Android never takes NexusOS offline. Inherited by every Android process. */
         if (prctl(0x4E585302 /* PR_NEXUS_NET_SHADOW */, 1, 0, 0, 0) != 1) printf("[and] network shadow unavailable: %s\n", strerror(errno));
+        if (!confine()) { printf("[and] FAIL confinement: %s\n", strerror(errno)); _exit(126); }
         execve("/init", args, env);
         printf("[and] FAIL exec /init: %s\n", strerror(errno)); _exit(127);
     }
-    if (init < 0) say("FAIL fork: %s", strerror(errno)); else say("init started (pid %d)", init);
+    if (init < 0) say("FAIL fork: %s", strerror(fork_error)); else say("init started (pid %d)", init);
     return init;
 }
 

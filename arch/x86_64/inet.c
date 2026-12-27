@@ -66,6 +66,7 @@ struct inet_socket {
     uint32_t stream_receive, stream_send, keep_idle, keep_interval, keep_count;
     bool keepalive, listening, reuse_address, reuse_port, oob_inline;   /* kabi3: oob_inline (SO_OOBINLINE) */
     bool isolated;                         /* created in an isolated network namespace (CLONE_NEWNET): loopback only */
+    uint16_t netns;                        /* cont3: its network namespace slot (loopback isolation, loopback_netns_check) */
     tcp_conn_t* listener;
     uint32_t owner;
     /* options */
@@ -302,7 +303,7 @@ static int create(uint64_t family, uint64_t type, uint64_t protocol) {
     s->family = (uint8_t)family; s->kind = kind; s->protocol = (uint8_t)(kind == KIND_STREAM ? 6 : kind == KIND_DGRAM ? 17 : protocol);
     s->datagram = kind != KIND_STREAM; s->receive_limit = s->send_limit = 262144;
     s->keep_idle = 7200; s->keep_interval = 75; s->keep_count = 9;   /* Linux defaults */
-    s->owner = task_kernel_uid(); s->isolated = task_net_namespace() != 0;
+    s->owner = task_kernel_uid(); s->isolated = task_net_namespace() != 0; s->netns = (uint16_t)task_net_namespace();
     s->ttl = -1; s->unicast_hops = -1; s->mcast_hops = 1; s->mcast_ttl = 1; s->mc_loop4 = s->mc_loop6 = true; s->mc_all = s->mc_all6 = true;
     s->pmtudisc4 = 1; s->pmtudisc6 = 1; s->checksum_offset = kind == KIND_RAW && family == AF_INET6 && protocol == IPPROTO_ICMPV6 ? 2 : -1;
     s->v6only = family == AF_INET6 && sysctl_bindv6only; s->hdrincl = kind == KIND_RAW && protocol == IPPROTO_RAW;
@@ -416,6 +417,7 @@ static int address_output(struct inet_socket* s, uint64_t pointer, uint64_t size
 static int bind_address(struct inet_socket* s, uint64_t pointer, uint64_t size) {
     if (s->connection || (s->local_port && s->kind != KIND_RAW) || s->listening || s->bound_set) return -22;
     struct endpoint e; int error = address_load(s, pointer, size, &e, false); if (error) return error;
+    if (s->kind == KIND_STREAM && (error = landlock_net(e.port, false))) return error;
     if (s->family == AF_INET6 && is4(&e.address) && s->v6only) return -22;
     /* CLONE_NEWNET (namespaces.c): an isolated network namespace has only loopback - no other address exists there. */
     if (net_isolated(s) && !(is4(&e.address) ? !v4(&e.address) || (v4(&e.address) >> 24) == 0x7F : ip6a_any(&e.address) || ip6a_loopback(&e.address)))
@@ -450,11 +452,30 @@ static uint64_t deadline_after(uint64_t timeout) {
     if (!timeout) return 0;
     uint64_t now = native_clock_ns(); return timeout > ~0ULL - now ? ~0ULL : now + timeout;
 }
+/* ---- cont3 loopback isolation BEGIN ----
+ * Network namespaces share the one loopback device here (no per-namespace stack yet): a socket may only reach loopback
+ * ports whose listening (stream) or bound (datagram) sockets belong to its own namespace - otherwise ECONNREFUSED, so
+ * the services of two namespaces never see each other's 127.0.0.1. The port space stays shared: a port bound in one
+ * namespace is EADDRINUSE in another. */
+static int loopback_netns_check(const struct inet_socket* s, const struct endpoint* e) {
+    bool loopback = is4(&e->address) ? (v4(&e->address) >> 24) == 0x7F : ip6a_loopback(&e->address);
+    if (!loopback || !e->port || s->kind == KIND_RAW) return 0;
+    bool other = false;
+    for (struct inet_socket* o = sockets; o; o = o->next) {
+        if (o == s || o->orphan || o->local_port != e->port || o->kind != s->kind) continue;
+        if (s->kind == KIND_STREAM && !o->listening) continue;
+        if (o->netns == s->netns) return 0;
+        other = true;
+    }
+    return other ? -111 : 0;
+}
+/* ---- cont3 loopback isolation END ---- */
 /* May `s` send to `e`? 0 or -errno (Linux ip_route_connect / ip6_dst_lookup errors). */
 /* `connecting`: connect() on a UDP socket may name port 0 - Linux routes it and succeeds (Android's DnsResolver probes
  * "is there an IPv4 route" with connect(8.8.8.8:0) before every lookup; refusing it makes every DNS query fail ENONET).
  * The socket then stays unconnected here (remote_port 0), so send() without an address reports EDESTADDRREQ. */
 static int route_check(struct inet_socket* s, struct endpoint* e, bool connecting) {
+    { int refused = loopback_netns_check(s, e); if (refused) return refused; }   /* cont3 loopback isolation */
     /* CLONE_NEWNET (process.c, namespaces.c): an isolated network namespace has only loopback - no route anywhere else.
      * Every outbound path (connect, sendto/sendmsg with or without a destination, ping and raw sockets) is routed here. */
     if (is4(&e->address) && !v4(&e->address))   /* kabi3: 0.0.0.0 is this host (Linux ip_route_connect: the bound source, else loopback) */
@@ -532,6 +553,7 @@ static int connect_address(struct inet_socket* s, uint64_t pointer, uint64_t siz
         }
     }
     struct endpoint e; int error = address_load(s, pointer, size, &e, s->datagram); if (error) return error;
+    if (s->kind == KIND_STREAM && (error = landlock_net(e.port, true))) return error;
     if (s->listening) return -106;   /* EISCONN, as Linux for a socket in TCP_LISTEN */
     if (s->connection) {
         if (!s->connecting) return -106;
@@ -1599,7 +1621,7 @@ static int64_t accept_socket(struct inet_socket* s, uint64_t address, uint64_t s
     n->connection = c; n->local = n->bound = local; n->local_scope = n->bound_scope = local_scope; n->local_port = s->local_port;
     n->remote = remote; n->remote_scope = remote_scope; n->remote_port = c->remote_port;
     n->bound_set = true; n->nodelay = s->nodelay; n->keepalive = s->keepalive; n->bound_dev = s->bound_dev; n->mark = s->mark;
-    n->reuse_address = s->reuse_address; n->reuse_port = s->reuse_port; n->owner = s->owner; n->isolated = s->isolated;
+    n->reuse_address = s->reuse_address; n->reuse_port = s->reuse_port; n->owner = s->owner; n->isolated = s->isolated; n->netns = s->netns;
     n->ttl = s->ttl; n->unicast_hops = s->unicast_hops; n->mcast_hops = s->mcast_hops; n->mcast_ttl = s->mcast_ttl; n->tos = s->tos; n->tclass = s->tclass;
     n->pmtudisc4 = s->pmtudisc4; n->pmtudisc6 = s->pmtudisc6; n->checksum_offset = -1; n->mc_loop4 = n->mc_loop6 = true;
     tcp_set_nodelay(c, n->nodelay); tcp_set_keepalive(c, n->keepalive, n->keep_idle, n->keep_interval, n->keep_count);
@@ -1746,4 +1768,3 @@ unsigned inet_proc_lines(int family, int kind, char* out, unsigned capacity) {
     }
     out[n] = 0; return n;
 }
-bool inet_socket_tcp(struct inet_socket* s, int* family) { *family = s->family; return s->kind == KIND_STREAM; }   /* landlock.c */

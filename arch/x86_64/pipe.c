@@ -10,11 +10,15 @@
 #define PIPE_MAX_PAGES 256U   /* Linux /proc/sys/fs/pipe-max-size: 1 MiB */
 struct pipe;
 struct pipe_end { struct pipe* pipe; bool write, closed; unsigned users; };   /* users: open file descriptions */
+/* Ring pages by real user (Linux account_pipe_buffers): capacities count, whether used or not. An unprivileged user above
+ * fs.pipe-user-pages-soft gets new pipes of two pages, above fs.pipe-user-pages-hard none. */
+struct pipe_user { struct pipe_user* next; uint32_t uid; uint64_t pages; };
 struct pipe {
+    struct pipe_user* user;
     struct pipe_end ends[2];
     uint8_t* pages[PIPE_MAX_PAGES];   /* the ring, page by page; NULL until first written */
     unsigned capacity, head, used;
-    uint32_t uid, gid;
+    uint32_t uid, gid, mode;   /* mode: its own inode's, 0600 until an fchmod */
     uint64_t id;
     unsigned writers_seen;   /* named pipes (fifo.c): write ends opened so far (Linux pipe->w_counter) */
 };
@@ -46,13 +50,19 @@ static void ring_copy(struct pipe* pipe, unsigned position, const struct iovec64
 void pipe_owner(struct pipe_end* end, struct linux_stat* st) {
     st->uid = credentials_visible_id(end->pipe->uid, false);
     st->gid = credentials_visible_id(end->pipe->gid, true);
+    st->mode = 0010000 | end->pipe->mode;
+}
+int pipe_chmod(struct pipe_end* end, uint32_t mode) {
+    struct pipe* p = end->pipe;
+    if (p->uid != credentials_kernel_id(credentials_current(), false, 3) && !credentials_capable_wrt(p->uid, p->gid, 3)) return -1;   /* CAP_FOWNER */
+    p->mode = mode & 07777; return 0;
 }
 int pipe_chown(struct pipe_end* end, uint32_t uid, uint32_t gid) {
     struct pipe* p = end->pipe;
     struct credentials* who = credentials_current();
     if (uid != ~0U && !credentials_kernel_from_visible(uid, false, &uid)) return -22;
     if (gid != ~0U && !credentials_kernel_from_visible(gid, true, &gid)) return -22;
-    if (!credentials_capable(who, NULL, 0)) {
+    if (!credentials_capable_wrt(p->uid, p->gid, 0)) {   /* CAP_CHOWN over the pipe */
         if (p->uid != credentials_kernel_id(who, false, 3) || (uid != ~0U && uid != p->uid)) return -1;
         if (gid != ~0U && gid != p->gid && !credentials_in_group(who, gid, false)) return -1;
     }
@@ -69,6 +79,30 @@ uint32_t pipe_ready(struct pipe_end* end) {
     return end->write ? (pipe->capacity - pipe->used >= slot ? 4U : 0) | (pipe->ends[0].closed ? 8U : 0) :
                         (pipe->used ? 1U : 0) | (pipe->ends[1].closed ? 16U : 0);
 }
+static struct pipe_user* pipe_users;
+static bool pipe_unprivileged(void) {   /* CAP_SYS_RESOURCE, CAP_SYS_ADMIN */
+    return !credentials_capable(credentials_current(), NULL, 24) && !credentials_capable(credentials_current(), NULL, 21);
+}
+static bool pipe_over(const struct pipe_user* user, uint64_t more, const char* knob) {
+    int64_t limit = kabi3_knob(knob); return limit > 0 && user->pages + more > (uint64_t)limit;
+}
+static void pipe_uncharge(struct pipe_user* user, uint64_t pages) {
+    if (user->pages -= pages) return;
+    struct pipe_user** link = &pipe_users; while (*link != user) link = &(*link)->next;
+    *link = user->next; kfree(user, sizeof(*user));
+}
+static int pipe_charge(struct pipe* pipe) {   /* a new pipe: its capacity to the caller's account, cut to two pages above the soft limit */
+    uint32_t uid = credentials_kernel_id(credentials_current(), false, 0); bool limited = pipe_unprivileged();
+    struct pipe_user* user = pipe_users; while (user && user->uid != uid) user = user->next;
+    if (!user) {
+        if (!(user = kalloc(sizeof(*user)))) return -12;
+        *user = (struct pipe_user){pipe_users, uid, 0}; pipe_users = user;
+    }
+    uint64_t pages = pipe->capacity / PIPE_PAGE;
+    if (limited && pages > 2 && pipe_over(user, pages, "sys/fs/pipe-user-pages-soft")) { pages = 2; pipe->capacity = 2 * PIPE_PAGE; }
+    if (limited && pipe_over(user, pages, "sys/fs/pipe-user-pages-hard")) { pipe_uncharge(user, 0); return -23; }
+    user->pages += pages; pipe->user = user; return 0;
+}
 void pipe_close(struct pipe_end* end) {
     if (end->closed || !end->users) panic("pipe endpoint closed twice");
     if (--end->users) return;   /* another description (a reopen through /proc/PID/fd/N) still uses this end */
@@ -76,6 +110,7 @@ void pipe_close(struct pipe_end* end) {
     task_wake_channel(pipe);
     event_source_changed(&pipe->ends[0], 0); event_source_changed(&pipe->ends[1], 0);
     if (pipe->ends[0].closed && pipe->ends[1].closed) {
+        pipe_uncharge(pipe->user, pipe->capacity / PIPE_PAGE);
         pages_free(pipe->pages, PIPE_MAX_PAGES); page_free((uint64_t)pipe);
     }
 }
@@ -100,6 +135,7 @@ static unsigned pipe_default_capacity(void) {   /* kabi3: Linux alloc_pipe_info:
 struct pipe_end* pipe_create_named(void) {
     struct pipe* pipe = (void*)page_alloc(); if (!pipe) return NULL;
     pipe->capacity = pipe_default_capacity(); pipe->id = ++next_id;   /* kabi3: fs.pipe-max-size bounds unprivileged pipes */
+    if (pipe_charge(pipe)) { page_free((uint64_t)pipe); return NULL; }
     for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, true, 0};
     return &pipe->ends[0];
 }
@@ -111,12 +147,13 @@ int pipe_create(uint64_t address, uint64_t flags) {
     if (!accessible(address, 8, true)) return -14;
     struct pipe* pipe = (void*)page_alloc(); if (!pipe) return -12;   /* zeroed: no ring pages yet */
     pipe->capacity = pipe_default_capacity();   /* kabi3: fs.pipe-max-size bounds unprivileged pipes */
+    int refused = pipe_charge(pipe); if (refused) { page_free((uint64_t)pipe); return refused; }
     pipe->id = ++next_id;
     pipe->uid = credentials_kernel_id(credentials_current(), false, 3);
-    pipe->gid = credentials_kernel_id(credentials_current(), true, 3);
+    pipe->gid = credentials_kernel_id(credentials_current(), true, 3); pipe->mode = 0600;
     for (unsigned i = 0; i < 2; i++) pipe->ends[i] = (struct pipe_end){pipe, i != 0, false, 1};
     int read = fd_create_pipe(&pipe->ends[0], false, flags);
-    if (read < 0) { page_free((uint64_t)pipe); return read; }
+    if (read < 0) { pipe_uncharge(pipe->user, pipe->capacity / PIPE_PAGE); page_free((uint64_t)pipe); return read; }
     int write = fd_create_pipe(&pipe->ends[1], true, flags);
     if (write < 0) { pipe->ends[1].closed = true; pipe->ends[1].users = 0; fd_close(read); return write; }
     int ends[2] = {read, write}; if (copy_to_user((void*)address, ends, sizeof(ends))) { fd_close(read); fd_close(write); return -14; } return 0;
@@ -165,6 +202,8 @@ int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument) 
     if (argument > (uint64_t)kabi3_knob("sys/fs/pipe-max-size") && !credentials_capable(credentials_current(), NULL, 24)) return -1;   /* kabi3: the sysctl */
     if (capacity < pipe->used) return -16;
     if (capacity == pipe->capacity) return capacity;
+    uint64_t before = pipe->capacity / PIPE_PAGE, after = capacity / PIPE_PAGE;   /* Linux pipe_set_size: growing past the user's limits is refused, shrinking never */
+    if (after > before && pipe_unprivileged() && (pipe_over(pipe->user, after - before, "sys/fs/pipe-user-pages-soft") || pipe_over(pipe->user, after - before, "sys/fs/pipe-user-pages-hard"))) return -1;
     /* the bytes in order into a fresh ring of the new size, page by page */
     uint8_t* fresh[PIPE_MAX_PAGES] = {0};
     unsigned need = (pipe->used + PIPE_PAGE - 1) / PIPE_PAGE;
@@ -179,6 +218,7 @@ int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument) 
     }
     pages_free(pipe->pages, PIPE_MAX_PAGES);
     memcpy(pipe->pages, fresh, sizeof(fresh)); pipe->capacity = capacity; pipe->head = 0;
+    pipe->user->pages += after; pipe_uncharge(pipe->user, before);
     task_wake_channel(pipe); event_source_changed(&pipe->ends[1], 4); return capacity;
 }
 /* ---- splice/tee/vmsplice (kabi3.c) ---- */

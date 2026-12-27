@@ -17,6 +17,7 @@
 struct neighbour* neighbours;
 static unsigned neighbour_count;
 #define NEIGH_MAX 1024
+#define NEIGH_DEV_MAX 512                 /* of one interface: a flood on one link leaves the other links' entries alone */
 #define QUEUE_MAX 3
 #define MAX_MULTICAST_SOLICIT 3
 #define MAX_UNICAST_SOLICIT 3
@@ -51,20 +52,23 @@ static void neigh_free(struct neighbour** link) {
     struct neighbour* n = *link; *link = n->next; neighbour_count--;
     queue_drop(n, false); net_free(n, sizeof(*n));
 }
-static bool gc_one(void) {
-    struct neighbour** victim = NULL;
+/* Make room (dev: among this interface's entries, NULL: all): failed entries go first, then those that never confirmed
+ * their address (another host's word only), then the others; the one unused for the longest time each. */
+static bool gc_one(const struct netdev* dev) {
+    struct neighbour** victim = NULL; unsigned lowest = 0;
     for (struct neighbour** link = &neighbours; *link; link = &(*link)->next) {
-        struct neighbour* n = *link;
-        if (n->state & (NUD_PERMANENT | NUD_NOARP)) continue;
+        struct neighbour* n = *link; unsigned worth = n->state & NUD_FAILED ? 0 : n->confirmed_ns ? 2 : 1;
+        if ((dev && n->dev != dev) || (n->state & (NUD_PERMANENT | NUD_NOARP))) continue;
         if (n->refcnt) continue;
-        if (!victim || (n->state & NUD_FAILED) || n->used_ns < (*victim)->used_ns) victim = link;
+        if (!victim || worth < lowest || (worth == lowest && n->used_ns < (*victim)->used_ns)) { victim = link; lowest = worth; }
     }
     if (!victim) return false;
     rtnl_notify_neigh(*victim, 29 /* RTM_DELNEIGH */);
     neigh_free(victim); return true;
 }
 static struct neighbour* neigh_create(struct netdev* dev, uint8_t family, const struct ip6a* key) {
-    if (neighbour_count >= NEIGH_MAX && !gc_one()) return NULL;
+    unsigned own = 0; for (struct neighbour* o = neighbours; o; o = o->next) if (o->dev == dev) own++;
+    if ((own >= NEIGH_DEV_MAX && !gc_one(dev)) || (neighbour_count >= NEIGH_MAX && !gc_one(NULL))) return NULL;
     struct neighbour* n = net_alloc(sizeof(*n)); if (!n) return NULL;
     memset(n, 0, sizeof(*n)); n->dev = dev; n->family = family; n->key = *key; n->updated_ns = n->used_ns = native_clock_ns();
     n->next = neighbours; neighbours = n; neighbour_count++;
@@ -153,6 +157,7 @@ static void neigh_timers(uint64_t now) {
     for (struct neighbour** link = &neighbours; *link;) {
         struct neighbour* n = *link;
         if (n->timer_ns && now >= n->timer_ns) {
+            n->refcnt++;   /* what a solicitation sends may need a new entry (its route changed): gc_one leaves this one */
             switch (n->state) {
             case NUD_INCOMPLETE:
                 if (n->probes < MAX_MULTICAST_SOLICIT) { solicit(n, false, NULL); n->probes++; n->timer_ns = now + (uint64_t)n->dev->retrans_ms * 1000000ULL; }
@@ -169,6 +174,7 @@ static void neigh_timers(uint64_t now) {
                 break;
             default: n->timer_ns = 0; break;
             }
+            n->refcnt--;
         }
         /* garbage: failed or stale entries unused for a minute */
         if (!(n->state & (NUD_PERMANENT | NUD_NOARP)) && !n->refcnt && (n->state & (NUD_FAILED | NUD_STALE)) && now - n->used_ns > 60000000000ULL &&
@@ -464,8 +470,14 @@ static void dad_succeeded(struct netdev* dev, struct inet6_ifaddr* a) {
     }
 }
 static void create_temporary(struct netdev* dev, struct inet6_ifaddr* parent, uint64_t now);
+/* What other hosts on the link cause is logged at most 10 lines a second. */
+static bool log_allowed(void) {
+    static uint64_t window; static unsigned logged; uint64_t now = native_clock_ns();
+    if (now - window > 1000000000ULL) { window = now; logged = 0; }
+    return logged < 10 && ++logged;
+}
 static void dad_failed(struct netdev* dev, struct inet6_ifaddr* a) {
-    net_log_addr("[64] IPv6: duplicate address ", &a->addr, " detected\n");
+    if (log_allowed()) net_log_addr("[64] IPv6: duplicate address ", &a->addr, " detected\n");
     a->dad_next_ns = 0;
     if (a->flags & IFA_F_STABLE_PRIVACY && a->dad_count < TEMP_IDGEN_RETRIES && (a->origin == ORIGIN_RA || a->origin == ORIGIN_KERNEL_LL)) {
         /* RFC 7217 5.1: try the next DAD counter */
@@ -482,7 +494,7 @@ static void dad_failed(struct netdev* dev, struct inet6_ifaddr* a) {
         struct inet6_ifaddr* parent = a->public_parent; uint8_t tries = a->regen_count;
         addr_remove(dev, a, true);
         if (parent && tries < TEMP_IDGEN_RETRIES) { dev->temp_attempts = tries + 1u; create_temporary(dev, parent, native_clock_ns()); }
-        else net_log("[64] IPv6: giving up on temporary addresses after DAD failures\n");
+        else if (log_allowed()) net_log("[64] IPv6: giving up on temporary addresses after DAD failures\n");
         return;
     }
     a->flags |= IFA_F_DADFAILED;
@@ -702,8 +714,7 @@ static void receive_ra(struct netdev* dev, const struct ip6a* src, const uint8_t
         struct route def = {.family = AF_INET6, .plen = 0, .protocol = RTPROT_RA, .type = RTN_UNICAST, .table = RT_TABLE_MAIN, .oif = dev->index,
                             .metric = 1024, .pref = pref, .hoplimit = hop};
         def.gateway = *src;
-        if (!lifetime) route_del(&def, true);
-        else { def.expires_ns = now + (uint64_t)lifetime * 1000000000ULL; route_add(&def, true, false, true); }
+        def.expires_ns = now + (uint64_t)lifetime * 1000000000ULL; route_from_ra(&def, lifetime != 0);
     }
     bool rdnss_seen = false;
     for (unsigned at = 0; at < opts_length; at += (unsigned)opts[at + 1] * 8) {
@@ -720,8 +731,7 @@ static void receive_ra(struct netdev* dev, const struct ip6a* src, const uint8_t
                 struct route r = {.family = AF_INET6, .plen = (uint8_t)plen, .protocol = RTPROT_KERNEL, .type = RTN_UNICAST, .table = RT_TABLE_MAIN,
                                   .oif = dev->index, .metric = 256};
                 r.dst = prefix;
-                if (!valid) route_del(&r, true);
-                else { r.expires_ns = valid == LIFETIME_INFINITE ? 0 : now + (uint64_t)valid * 1000000000ULL; route_add(&r, true, false, true); }
+                r.expires_ns = valid == LIFETIME_INFINITE ? 0 : now + (uint64_t)valid * 1000000000ULL; route_from_ra(&r, valid != 0);
             }
             if (pflags & 0x40) slaac(dev, &prefix, plen, valid, preferred, now);
             rtnl_notify_prefix(dev, &prefix, plen, pflags, valid, preferred);
@@ -778,7 +788,7 @@ static void receive_na(struct netdev* dev, const struct ip6a* dst, const uint8_t
     struct inet6_ifaddr* a = addrconf_find(dev, &target);
     if (a) {
         if (a->flags & IFA_F_TENTATIVE) dad_failed(dev, a);   /* someone else holds the address */
-        else net_log_addr("[64] IPv6: neighbour advertisement for our address ", &target, " (duplicate?)\n");
+        else if (log_allowed()) net_log_addr("[64] IPv6: neighbour advertisement for our address ", &target, " (duplicate?)\n");
         return;
     }
     const uint8_t* tlla = option_find(opts, opts_length, 2);

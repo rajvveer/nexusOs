@@ -33,9 +33,9 @@ struct packet {
     unsigned source_length; uint8_t source[109];   /* datagram sender's address */
     unsigned rights_count; struct open_file* rights[];
 };
-/* The descriptors of a message on its way into a packet. Each holds a reference of its own from the lookup on: another
- * thread can close its number at any time. */
-struct rights { unsigned count, pinned; struct open_file* files[MAX_RIGHTS]; };
+/* The descriptors of a message on its way into a packet. Each holds a reference of its own from the lookup on (another
+ * thread can close its number at any time), which goes over to the packet. */
+struct rights { unsigned count; struct open_file* files[MAX_RIGHTS]; };
 #define UNIX_DGRAM_QLEN 512   /* Linux net.unix.max_dgram_qlen */
 static int reserve_rights(unsigned count, struct rights_owner** owner) {
     if (!count) return 0;
@@ -63,16 +63,7 @@ static unsigned rights_landed(struct packet* packet) {
     }
     return count;
 }
-/* Before a sleep in the middle of a send: a socket that only this call still holds would look unreachable to the
- * collector (kernel.c descriptors_collect), which empties the queues of such sockets. */
-static void rights_pin(struct rights* rights) {
-    if (rights) while (rights->pinned < rights->count) fd_pin(rights->files[rights->pinned++]);
-}
-static void rights_drop(struct rights* rights) {
-    for (unsigned i = 0; i < rights->count; i++) fd_release(rights->files[i]);   /* not taken over by a packet */
-    for (unsigned i = 0; i < rights->pinned; i++) fd_unpin(rights->files[i]);
-    rights->count = rights->pinned = 0;
-}
+static void rights_drop(struct rights* rights) { while (rights->count) fd_release(rights->files[--rights->count]); }   /* what no packet took over */
 struct socket_pair;
 struct binding;
 struct unix_address { unsigned length; uint8_t name[109]; };
@@ -238,6 +229,7 @@ static int controls_load(const struct message64* message, struct rights* rights)
             for (uint64_t i = 0; i < bytes / 4; i++) {
                 int fd; copy_from_user(&fd, (const uint8_t*)data + i * 4, 4);
                 struct open_file* description = fd_lookup((uint64_t)(int64_t)fd); if (!description) return -9;
+                if (iouring_descriptor(description)) return -22;   /* as Linux: a ring can hold the very socket it waits in, and neither would ever go */
                 fd_reference(description); rights->files[rights->count++] = description;
             }
         } else if (control.type == 2) {
@@ -257,10 +249,6 @@ static uint64_t deadline_after(uint64_t timeout) {
 static int wait_bounded(void* channel, uint64_t deadline) {
     if (!deadline) return task_wait_channel(channel);
     int error = task_wait_until(channel, deadline); return error == -110 ? -11 : error;
-}
-static int send_wait(void* channel, struct rights* rights, uint64_t flags, uint64_t deadline) {
-    if (flags & DONTWAIT) return -11;
-    rights_pin(rights); return wait_bounded(channel, deadline);
 }
 static int broken_pipe(uint64_t flags) {
     if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
@@ -311,7 +299,7 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
         if (stream && !total) return 0;
         if (!stream && total > socket->option_buffer[0] - 32) return -90;
         if (!send_room(socket)) {
-            int error = send_wait(&socket->sent, rights, flags, deadline); if (error) return done ? (int64_t)done : error;
+            int error = flags & DONTWAIT ? -11 : wait_bounded(&socket->sent, deadline); if (error) return done ? (int64_t)done : error;
             continue;
         }
         uint64_t piece = total - done, most = send_limit(socket) / 2 - 64; if (most > MAX_PIECE) most = MAX_PIECE;
@@ -469,14 +457,13 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
     if (!to) { if (!socket->dgram_connected) return -107; to = &socket->dgram_peer; }
     struct unix_address target_address = *to; int error;
     struct unix_socket* target; uint64_t deadline = deadline_after(socket->send_timeout);
-    if (target_address.length && target_address.name[0]) rights_pin(rights);   /* the path lookup can wait for the disk */
     for (;;) {   /* the target is looked up again after every wait: it may have closed meanwhile */
         if (socket->write_closed) return broken_pipe(flags);
         if (total > socket->option_buffer[0] - 32) return -90;                  /* EMSGSIZE: larger than the socket buffer */
         target = dgram_target(&target_address, &error); if (!target) return error;
         void* full = !send_room(socket) ? (void*)&socket->sent : target->queued >= UNIX_DGRAM_QLEN ? (void*)target : NULL;
         if (!full) break;
-        if ((error = send_wait(full, rights, flags, deadline))) return error;
+        if ((error = flags & DONTWAIT ? -11 : wait_bounded(full, deadline))) return error;
     }
     struct packet* packet;   /* nothing sleeps from here on: the target stays */
     if (!iov_access(vectors, (unsigned)count, 0, total, false)) return -14;
@@ -850,7 +837,7 @@ int64_t ipc_socket_call(struct unix_socket* socket, uint64_t status_flags, struc
         struct unix_address to; bool named = dgram_unconnected(socket) && message.name;
         if (named) { error = address_load(message.name, message.name_size, &to); if (error) return error; }
         else if (message.name || message.name_size) return -106;
-        struct rights rights; rights.count = rights.pinned = 0;
+        struct rights rights; rights.count = 0;
         int64_t result = controls_load(&message, &rights);
         if (!result) result = dgram_unconnected(socket) ? dgram_send(socket, named ? &to : NULL, vectors, message.count, total, &rights, flags) :
                                                           send_vectors(socket, vectors, message.count, total, &rights, flags);

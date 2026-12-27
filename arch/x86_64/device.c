@@ -56,6 +56,7 @@ bool device_physical_mapping(unsigned device, uint64_t offset, uint64_t length, 
 void device_physical_retain(uint32_t token) { drm_blob_map_retain(token); }
 void device_physical_release(uint32_t token) { drm_blob_map_release(token); }
 int device_lookup(const char* path) {
+    char view[FAT32_PATH_MAX]; path = mount_virtual_path(path, view);   /* a container's /dev view (mount.c) */
     if (!strcmp(path, "/dev/ptmx")) return DEVICE_PTMX;
     if (!strcmp(path, "/dev/tty")) return DEVICE_TTY;
     if (!strncmp(path, "/dev/pts/", 9)) return pty_lookup(path + 9);
@@ -64,13 +65,6 @@ int device_lookup(const char* path) {
     for (unsigned i = 0; i < DEVICE_COUNT; i++) if (visible(i) && !strcmp(path, paths[i])) return i;
     int hw = hwnode_lookup(path); if (hw >= 0) return hw;   /* hot-plug class devices (hwnode.c) */
     return storage_lookup(path);   /* disks, partitions, loop/mapper/fuse nodes (blkdev_node.c) */
-}
-/* kabi3: the /dev node of a character device number: a mknod'ed node on disk opens the kernel's device (LTP open11) */
-bool device_rdev_path(uint32_t rdev, char* out, unsigned capacity) {
-    const char* path = rdev == 0x500 ? "/dev/tty" : rdev == 0x502 ? "/dev/ptmx" : NULL;
-    for (unsigned i = 0; !path && i < DEVICE_COUNT; i++) if (numbers[i] && numbers[i] == rdev && visible(i)) path = paths[i];
-    if (!path || strlen(path) >= capacity) return false;
-    strcpy(out, path); return true;
 }
 int device_open_check(unsigned device, uint64_t flags) {
     if (device >= DEVICE_HW) return hwnode_open_check(device, flags);
@@ -93,8 +87,7 @@ int device_open_check(unsigned device, uint64_t flags) {
     }
     if (device == FRAMEBUFFER || input_device(device)) {
         if (device == FRAMEBUFFER ? !framebuffer_get() : !input_available(device - KEYBOARD)) return -19;
-        if (!seat_device_access()) return -13;
-        if (input_device(device) && (flags & 3)) return -13;
+        if (input_device(device) ? !seat_input_access() || (flags & 3) : !seat_device_access()) return -13;
     }
     return 0;
 }
@@ -141,7 +134,7 @@ int64_t device_io(unsigned device, uint64_t buffer, uint64_t count, bool write, 
         if (write ? copy_from_user((void*)video, data, count) : copy_to_user(data, (const void*)video, count)) return -14;
         *position += count; return count;
     }
-    if (write) return device == NULL_DEVICE || device == ZERO_DEVICE ? (int64_t)count : -9;
+    if (write) return device == NULL_DEVICE || device == ZERO_DEVICE ? (int64_t)count : device == FULL_DEVICE ? -28 : -9;   /* /dev/full: ENOSPC */
     if (!accessible(buffer, count, true)) return -14;
     if (device == ZERO_DEVICE || device == FULL_DEVICE) { if (clear_user(buffer, count)) return -14; }
     return count;

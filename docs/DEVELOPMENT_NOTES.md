@@ -611,6 +611,12 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   set-uid root) runs a program as root after the caller (an admin) authenticates (via the broker if up, else itself).
   Both check passwords ONLY through the nexus-auth helper (`aurora_auth_verify_helper`, aurora_auth.c), never in
   process, so they share its per-account lockout (5 wrong -> 60 s) and 2 s delay with the lock screen and login.
+  **Rules for every program that checks a password or changes its user** (`privileged.h`): a set-user-ID program starts with
+  `privileged_start()` (the caller's ignored and blocked signals, timers, limits, closed descriptors and umask are put
+  back); a child's answer is `child_status()` (no status, e.g. SIGCHLD ignored, is never "right password"); an answer from a
+  socket counts, and a password goes into it, only when `root_peer()` says that root is at the other end. nexus-auth takes
+  root for all its user IDs, so the caller cannot signal it, and writes a try down before it looks at the password. New
+  shadow files are root's alone (0600, O_EXCL) until they have their group.
   Built in desktop.py. Test: `tests/test_x64_polkit.py` (ext4 + DeskVm, 1+2 CPUs; includes the lockout on both
   paths and recovery after it expires). Client API +
   "move the Network panel behind the broker / drop the session's implicit CAP_NET_ADMIN" steps are in
@@ -686,9 +692,10 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   DISCOVER without a server (IPv6-only nets looked dual-stack to AI_ADDRCONFIG). `wine_runner_user.c`: `host PORT ADDR`.
   Test `tests/test_x64_ipv6_apps.py` (desk disk overlay; `tests/netfix.py` = reusable Python network: ARP/NDP/RA/DHCPv4/
   DHCPv6/DNS/user-space TCP+HTTP/mDNS/tunnels), `tests/wine/winsock6.c`.
-- **Network app** (`aurora_network.c`): `slaac=0|1`, `static6=ADDR/PLEN GW` (+ replaced static4/6 removed); saves to
-  `/etc/nexus/network.conf`, or on EROFS/EACCES (FAT32 desk disk, private_path) to `/home/nexus/.aurora/network.conf`
-  which overrides. `ndisc_forget_ra()` drops RA/DHCPv6 DNS when accept_ra goes 0. Test `tests/test_aurora_network6.py`.
+- **Network app** (`aurora_network.c`): `slaac=0|1`, `static6=ADDR/PLEN GW` (+ replaced static4/6 removed); saves through
+  nexus-netd to `/etc/nexus/network.conf`; without that service (old disks) itself, or on EROFS/EACCES (FAT32, private_path)
+  to `/home/nexus/.aurora/network.conf`, which nothing that runs as root reads. `ndisc_forget_ra()` drops RA/DHCPv6 DNS
+  when accept_ra goes 0. Test `tests/test_aurora_network6.py`.
 - **Multicast**: new `mcast.c` (RFC 3678 API incl. MCAST_MSFILTER, IGMPv1/v2/v3 + MLDv1/v2 with state-change bursts,
   delivery filter, `/proc/net/mcfilter[6]`) replacing the IGMP of net4.c and MLD of icmp6.c; agent `mcast_user.c`, test
   `tests/test_x64_multicast.py`. **mDNS**: avahi-daemon on by default (`services/avahi-daemon.service`, `sysinstall.py`
@@ -1259,7 +1266,10 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   One session is active: other sessions' windows are parked, the clipboard is cleared on every switch, the control
   socket answers root + the active user only, the console devices follow the active user (kernel `seat.c`:
   `prctl(PR_NEXUS_SEAT)` by pid 1; input/fb/sound opens of other users fail; open input/fb descriptors of the previous
-  user are revoked (ENODEV), like EVIOCREVOKE). Menu N > Switch User... / Log Out... (appended LAST: tests click rows by
+  user are revoked (ENODEV), like EVIOCREVOKE). `/dev/input/event0` and `event1` carry what everybody types, passwords
+  included: only pid 1, root and logind's TakeDevice open them, not the active user's programs (as on Linux). A root
+  program with a user's fsuid is judged as that user, and a uinput device takes events only while its user has the seat.
+  Menu N > Switch User... / Log Out... (appended LAST: tests click rows by
   position), Tab on the lock screen = Switch User. **FAT roots** (the user's desktop disk): only the boot account (no
   set-ID bits, private-path rule in the kernel), documented; file privacy between users needs an ext4 root.
 - **logind** (`nexus_logind.c` = `/usr/lib/nexus/nexus-logind`, unit `services/nexus-logind.service`, policy
@@ -1267,7 +1277,11 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   (ListSessions/Users/Seats, GetSession*/GetUser*, Can*/PowerOff/Reboot/Suspend/Hibernate/HybridSleep,
   Inhibit (block/delay, 128/uid), PrepareForSleep/PrepareForShutdown, Lock/Unlock/Activate/Terminate, TakeControl /
   TakeDevice (revocable descriptors) / PauseDevice / ResumeDevice, properties). Seat truth = Aurora's `sessions`
-  command; `authorize()` is the seam for sec2's polkit-like broker (now: active session's user or root).
+  command, believed only from pid 1 (SO_PEERCRED: the socket lies in the user's folder), and the kernel's console user
+  at the moment of a device open, a power or a brightness request; `authorize()` is the seam for sec2's polkit-like
+  broker (now: active session's user or root). TakeControl is root's: Aurora is the controller of every session.
+  Text of clients that goes back into D-Bus passes `utf8_clean()` (`nexus_text.h`) in every daemon: libdbus ends the
+  program when a cut leaves half a character.
 - **Screen reader** (`aurora_reader.c/.h`, `aurora_a11y_bridge.c` = `/usr/libexec/aurora-a11y-bridge`,
   `a11y/orca-wayland`): Super+Alt+S (also on the lock screen) or System Settings > Accessibility > Screen reader starts
   Debian's Orca (`apt install orca`) for the active session's user. The bridge (1) exports the Aurora shell (menu bar +
@@ -1302,22 +1316,28 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   passed to OpenURI.OpenURI asks for x-scheme-handler/file - files go through OpenFile with a descriptor). Not done:
   ScreenCast (PipeWire crashes without timerfd/signalfd/timer_create - kabi's area); `aurora_capture.c` already exports
   frames over the control socket ("frame"/"screenshot") for it.
-- **Authentication agent** (`aurora_authdialog.c/.h`: `aurora-app authenticate ACTION [--app NAME] [--description
-  TEXT] [--passfd N] [-- PROGRAM ARGS]`) for sec2's broker (nexus-polkitd on /run/nexus-polkit.sock: QUERY/CHECK) and
-  pkexec: QUERY; AUTHORIZED = no dialog; CHALLENGE = a modal naming the application, what it wants to do and the
+- **Authentication agent** (`aurora_authdialog.c/.h`; its command line and words, shared with the secure attention key:
+  `aurora_authtext.h`): `aurora-app authenticate ACTION [--app NAME] [--description TEXT] [--passfd N] [--newpass N]
+  [--account OPERATION ARG... | -- PROGRAM ARG...]` for sec2's broker (nexus-polkitd on /run/nexus-polkit.sock: QUERY/CHECK)
+  and pkexec: QUERY; AUTHORIZED = no dialog; CHALLENGE = a modal naming the application, what it wants to do and the
   action id, asking the user's own password; each try is a CHECK (the broker's 2 s delay runs in a child, the dialog
-  keeps drawing), wrong ones show "N of 5 attempts left", 5 failures or "DENIED throttled" lock it with a countdown.
-  Success: password to fd N and/or PROGRAM via /usr/bin/pkexec with $PKEXEC_PASSFD. Exit 0/1 cancel/2 no broker/
-  3 not allowed/4 locked. Settings > Users (add, delete, make/remove administrator) goes through it when the broker
-  answers (no "Your password" field then; the verified password still goes to nexus-auth, which re-checks it); action
-  `org.nexus.accounts.manage` if the broker lists it, else pkexec's `org.freedesktop.policykit.exec`.
+  keeps drawing), wrong ones show how many tries are left, 5 failures or "DENIED throttled" lock it with a countdown.
+  Exit 0/1 cancel/2 no broker, or refused/3 not allowed/4 locked/10 + AURORA_AUTH_*: the account helper could not do it.
+  Every program of the user can start it, so it believes nothing its starter says: the sentence is made from the request,
+  the starter's TEXT is shown as a quote. `-- PROGRAM` always asks for pkexec's action `org.freedesktop.policykit.exec`,
+  shows the whole command line (anything but printable ASCII as \xNN; refused when it does not fit) and runs it via
+  /usr/bin/pkexec with $PKEXEC_PASSFD. `--account passwd USER | useradd USER FULLNAME 0|1 | userdel USER | admin USER 0|1`
+  runs nexus-auth with the typed password (`--newpass N`: a pipe with the new one): Settings > Users uses it for every
+  change and never has the administrator's password. `--passfd N` hands the password only to root's own service that
+  started the dialog: N must be a socketpair whose SO_PEERCRED is uid 0 and the parent's pid (nexus-logind).
   **Secure attention key** (`aurora_sak.c/.h`): Super+Esc is handled before anything else sees the keyboard (clients,
-  input method, the screen reader's grabs). On the genuine dialog a banner confirms it ("Genuine NexusOS
-  authentication: APP asks for ACTION"); anything else - another window, a look-alike - brings the real lock screen up
+  input method, the screen reader's grabs). On the genuine dialog a banner confirms it and says what it does ("Genuine
+  NexusOS dialog: APP wants to run COMMAND"); anything else - another window, a look-alike - brings the real lock screen up
   at once; on the lock screen it confirms that screen. "Genuine" is decided when the dialog's Wayland connection is
-  made (pid via SO_PEERCRED: /proc/PID/exe is /bin/aurora-app, argv[1] "authenticate", no LD_PRELOAD /
-  LD_LIBRARY_PATH / LD_AUDIT), so a process that connected first and then exec'd aurora-app does not pass; the dialog
-  makes itself non-dumpable once connected (no ptrace / /proc/PID/mem from the user's other processes).
+  made (pid via SO_PEERCRED: /proc/PID/exe is /bin/aurora-app, argv[1] "authenticate", no LD_PRELOAD / LD_LIBRARY_PATH /
+  LD_AUDIT in the whole environment, Aurora's own namespaces), so a process that connected first and then exec'd aurora-app
+  does not pass; the dialog makes itself non-dumpable once connected (no ptrace / /proc/PID/mem from the user's other
+  processes).
   **Integrator seams (ws_sec2)**: `nexus_polkitd.c` (+ add `{"org.nexus.accounts.manage", RULE_AUTH_ADMIN}` to POLICY[]),
   `pkexec_user.c`, sec2's `aurora_auth.c`/`.h` (`aurora_auth_verify_helper`), their desktop.py build lines and the
   sysinstall/unit lines that install pkexec 04755 + nexus-polkitd and start the broker as root [all done at the
@@ -1548,10 +1568,11 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
   it before its SIGTERM/SIGKILL (`aurora_netstatus_shutdown`); netd first stops the system wpa_supplicants it started
   (TERMINATE, pid file fallback), which `-B` reparented to pid 1.
 - **nexus-netd** (`nexus_netd.c`, engine `netcfg.c/.h` shared with aurora_network.c by `#include`): applies
-  `/etc/nexus/network.conf` at start (imports the session's old `/home/nexus/.aurora/network.conf` once, strictly
-  validated), runs the system wpa_supplicant (`/run/nexus-wpa`, `/var/lib/nexus/wpa_supplicant-IFACE.conf`, imports the
-  session's saved networks keeping only whitelisted keys), and serves `/run/nexus-netd.sock`: PING, GET, APPLY, SET
-  (key=value ... END), WPA (read-only commands + SCAN), WIFI-START, WIFI-CONNECT, WIFI-FORGET. Changes are authorized
+  `/etc/nexus/network.conf` at start (else the defaults; it reads nothing from the session's folder, which every program
+  of the user can write), runs the system wpa_supplicant (`/run/nexus-wpa`, `/var/lib/nexus/wpa_supplicant-IFACE.conf`),
+  and serves `/run/nexus-netd.sock`: PING, GET, APPLY, SET
+  (key=value ... END), WPA (read-only commands + SCAN), WIFI-START, WIFI-CONNECT, WIFI-FORGET. Changes (APPLY too: it puts
+  back what root changed by hand) are authorized
   through nexus-polkitd for the peer's SO_PEERCRED uid (`org.nexus.network.configure`): CHALLENGE -> `AUTH-REQUIRED`, the
   Network panel then runs the Aurora authentication dialog (`aurora-app authenticate`) and repeats the request
   (netcfg.c `netd_request`); a request may also carry `AUTH <password>`. Hostile input: 5 s / 8 KiB per request, strict
@@ -2523,6 +2544,9 @@ core updates (kernel + Aurora + UEFI loader) come as signed bundles into A/B slo
   units. Journal `/var/log/journal/system.journal` (rotation, `/etc/nexus/journald.conf`) from unit output, syslog
   (`/dev/log`, sender pid from SCM_CREDENTIALS) and `/dev/kmsg`. `policy-rc.d` hands `invoke-rc.d` to nexusd (no SysV
   script ever runs). CLI `nexusctl start|stop|restart|status|enable|disable|logs ...` (socket `/run/nexus/control`).
+  Notify messages count only from the processes `NotifyAccess=` names or root (the kernel's SCM_CREDENTIALS), `MAINPID=`
+  and `PIDFile=` only for a live process of that unit; a user has at most 16 control connections, answers are buffered
+  (a client that does not read is dropped after 10 s) and a unit that was only asked about leaves the table again.
 - **Kernel** (new files `kmsg.c`, `timekeeping.c`, `uts.c`, `bootslot.c`; small hunks in kernel.c/process.c/
   credentials.c/ipc.c/procext.c/fsext.c/vdso.c): /dev/kmsg + syslog(2) (`dmesg`), settable/slewed CLOCK_REALTIME
   (adjtimex, clock_adjtime, clock_settime, settimeofday, vDSO `NXVDSO03`), sethostname/setdomainname, AF_UNIX
@@ -6129,7 +6153,7 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   ALLOW_INTERACTIVE_AUTHORIZATION flag) that would be "challenge" (another user logged in, someone else's block
   inhibitor, inactive session) go to nexus-polkitd as `org.freedesktop.login1.<op>[-multiple-sessions|-ignore-inhibit]`
   (added to POLICY[], auth_admin); CHALLENGE runs Aurora's authentication dialog as the caller in the caller's session
-  (`aurora-app authenticate ... --passfd 3`), logind re-CHECKs the password with the broker before it acts; cancel/fail
+  (`aurora-app authenticate ... --passfd 3`, a socketpair), logind re-CHECKs the password with the broker before it acts; cancel/fail
   = AccessDenied; no broker or no graphical session = InteractiveAuthorizationRequired as before.
 - **Screenshot** (`aurora_screenshot.c`, `aurora-app screenshot`): Print Screen whole screen, Shift+Print drag a
   portion of the frozen screen (Space: click a window = its own pixels), Ctrl+ any = to the clipboard (image/png,
@@ -6429,7 +6453,7 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
   `WORK/matrix.md`, screenshots `WORK/<batch>/shots`.
 - Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has;
   artifacts are checked by size and SHA-256; a rerun names every version that differs from the lock.
-- Matrix (Debian 13 packages, 2026-11-15; quick set again where noted in the results below):
+- Matrix (Debian 13 packages, 2026-11-15):
   - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
     SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over
     HTTPS, gdb, strace, valgrind, VS Code.
@@ -6440,3 +6464,22 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
   - FAIL by the test itself, corrected but not run again: File Roller (extract folder), KeePassXC (needed qtwayland5).
   - Not run: Flathub programs, AppImages, Steam's Linux client (its launcher is a 32-bit program; the kernel runs no 32-bit
     Linux programs).
+
+**Update slots after a power cut** (`uefi/abslot.c`). The kernel's `sync` ends when the ext4 journal has the transaction; the
+blocks go to their places later. So a power cut can leave `/boot/nexus` (a new slot, bootctl) in the log only, and the UEFI
+loader runs before anything has replayed it: it saw the old state, or a mixture, and could start the factory slot or a slot with
+files missing. The loader now scans the log when the volume needs recovery (`ab_journal`: descriptor, commit and revoke blocks,
+every tag format, wrap-around, only complete transactions) and reads the newest logged copy of a block (`ab_disk`). It does not
+replay anything itself; the kernel's mount still does. Serial line: `[uefi] A/B ext4 journal: N blocks of M transactions are not
+in place yet, read from the log`.
+- `python -I tests/test_uefi_abslot.py --disks 150 --damaged 150 [--seed N]` (no VM, also in `tests/ci.py host --only
+  update-slots`): compiles the loader's reader for the host, composes disks as a cut leaves them and compares every file it
+  reads with the replayed volume; damaged logs must end in an error, not in a crash or a loop.
+- `python -I tests/test_x64_update_powercut.py WORK --base INSTALLED.qcow2 --cuts 8`: kills QEMU at random moments of
+  `nexus-update apply` and of the first boot of the new slot. After each cut: the volume is consistent, the default and the
+  trial slot are complete, the loader starts the version before or the new one (the new one once apply has reported success).
+- Other power cut tests: `test_x64_ext4_crash.py` (journal, fsync promises; a fresh image every 20 kills, because the records fill
+  it), `test_x64_fatcheck.py --cases powerloss` (FAT32), `test_x64_integrity.py --cases powerloss` (dm-integrity).
+- Long desktop runs: `test_x64_soak.py WORK --hours 10 --disk DESKTOP.img`; the short form is `--hours 0.05 --cycle 1
+  --suspend-every 1.5 --net-every 1` (one cycle, about 5 minutes). `--judge` gives the verdict on a run that was cut short or is
+  still running; the last line names the growth of kernel memory per cycle.
