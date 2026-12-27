@@ -123,7 +123,10 @@ static void clean_folder(const char* dir, bool run) {
     if (!d) { if (at >= 0) close(at); return; }
     bool left = false;
     while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || (run && (!strcmp(e->d_name, "user") || !strcmp(e->d_name, "nexus")))) continue;   /* /run: Aurora's sockets; our lock */
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        /* Aurora starts nexus-netd before nexusd. Its socket and the supplicant's control directory survive manager restarts. */
+        if (run && (!strcmp(e->d_name, "user") || !strcmp(e->d_name, "nexus") ||
+                    !strcmp(e->d_name, "nexus-netd.sock") || !strcmp(e->d_name, "nexus-wpa"))) continue;
         if (!strncmp(e->d_name, ".gone-", 6)) left = true;
         else if (unlinkat(at, e->d_name, 0) && unlinkat(at, e->d_name, AT_REMOVEDIR)) left |= box_aside(at, e->d_name, at);
     }

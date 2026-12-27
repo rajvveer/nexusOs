@@ -200,8 +200,21 @@ static void container_root(void) {
         CHILD(wr("/tmp/c/marker", "container") == 0, 8);
         CHILD(mount("proc", "/tmp/c/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 9);
         CHILD(mount("/proc/sys", "/tmp/c/proc/sys", NULL, MS_BIND, NULL) == 0 && mount(NULL, "/tmp/c/proc/sys", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0, 10);
+        /* Like bubblewrap, ensure a directory exists even after its parent or the name itself was mounted read-only. */
+        int procdir = open("/tmp/c/proc", O_DIRECTORY | O_PATH | O_CLOEXEC);
+        CHILD(procdir >= 0 && mkdirat(procdir, "sys", 0755) == -1 && errno == EEXIST, 31);
+        CHILD(mkdirat(procdir, "sys/kernel", 0755) == -1 && errno == EEXIST, 32);
+        CHILD(mkdirat(procdir, "sys/no-such-dir", 0755) == -1 && errno == EROFS && close(procdir) == 0, 33);
         CHILD(mount("sysfs", "/tmp/c/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 11);
         CHILD(mount("cgroup2", "/tmp/c/sys/fs/cgroup", "cgroup2", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 12);
+        /* A nodev view of /dev still has directory entries. Looking up the directory is not a device open. */
+        CHILD(mount("/dev", "/tmp/c/dev", NULL, MS_BIND, NULL) == 0 &&
+              mount(NULL, "/tmp/c/dev", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NODEV, NULL) == 0, 34);
+        CHILD(mkdir("/tmp/c/dev", 0755) == -1 && errno == EEXIST, 35);
+        int devdir = open("/tmp/c/dev", O_PATH | O_DIRECTORY | O_NOFOLLOW);
+        CHILD(devdir >= 0 && close(devdir) == 0, 36);
+        CHILD(open("/tmp/c/dev/null", O_RDONLY) == -1 && errno == EACCES, 37);
+        CHILD(umount("/tmp/c/dev") == 0, 38);
         CHILD(mount("tmpfs", "/tmp/c/dev", "tmpfs", MS_NOSUID, "mode=755,size=65536k") == 0, 13);
         CHILD(wr("/tmp/c/dev/null", "") == 0 && mount("/dev/null", "/tmp/c/dev/null", NULL, MS_BIND, NULL) == 0, 14);   /* a file bind of a device */
         CHILD(mkdir("/tmp/c/dev/pts", 0755) == 0 && mount("devpts", "/tmp/c/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC, "newinstance,ptmxmode=0666,mode=0620") == 0, 15);
@@ -257,12 +270,23 @@ static void bwrap_sequence(void) {
         int target = in_root(new, "/etc", O_PATH), host = in_root(new, "host", O_PATH); CHILD(target >= 0 && host >= 0 && same_file(target, "/newroot/etc"), 26);
         snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", etc); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", target); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 27);
         snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", all); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", host); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 28);
-        CHILD(access("/newroot/etc/passwd", F_OK) == 0 && access("/newroot/host/bin/mntns64", X_OK) == 0, 29);
+        CHILD(access("/newroot/etc/hosts", F_OK) == 0 && access("/newroot/host/bin/mntns64", X_OK) == 0, 29);
         CHILD(umount2("/newroot/host", MNT_DETACH) == 0 && close(old) == 0 && close(new) == 0 && close(all) == 0 && close(etc) == 0 && close(up) == 0 && close(target) == 0 && close(host) == 0, 30);
+        /* bubblewrap --ro-bind-data: the temporary file goes away before the second pivot. A bind of
+         * the bind must still see the original inode, even after the old name has been used again. */
+        char info[32];
+        CHILD(wr("/bindfile", "original") == 0 && wr("/newroot/.info", "covered") == 0 && wr("/newroot/.copy", "base") == 0, 31);
+        CHILD(mount("/bindfile", "/newroot/.info", NULL, MS_BIND, NULL) == 0 &&
+              mount(NULL, "/newroot/.info", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0, 32);
+        CHILD(unlink("/bindfile") == 0 && rd("/newroot/.info", info, sizeof info) == 8 && !strcmp(info, "original"), 33);
+        CHILD(wr("/bindfile", "replacement") == 0 && mount("/newroot/.info", "/newroot/.copy", NULL, MS_BIND, NULL) == 0, 34);
+        CHILD(umount2("/newroot/.info", MNT_DETACH) == 0 && rd("/newroot/.info", info, sizeof info) == 7 && !strcmp(info, "covered"), 35);
         CHILD(umount2("/oldroot", MNT_DETACH) == 0, 13);
         CHILD(access("/oldroot/nexus", F_OK) == -1, 14);
         CHILD(chdir("/newroot") == 0 && pivot(".", ".") == 0 && umount2(".", MNT_DETACH) == 0 && chdir("/") == 0, 15);
         CHILD(access("/usr/mntns64", X_OK) == 0 && access("/newroot", F_OK) == -1, 16);
+        CHILD(rd("/.copy", info, sizeof info) == 8 && !strcmp(info, "original") && wr("/.copy", "bad") == -EROFS, 36);
+        CHILD(umount2("/.copy", MNT_DETACH) == 0 && rd("/.copy", info, sizeof info) == 4 && !strcmp(info, "base"), 37);
         char b[64]; int fd = open("/dev/zero", O_RDONLY); CHILD(fd >= 0 && read(fd, b, 4) == 4 && !b[0], 17);
         CHILD(rd("/proc/self/stat", b, sizeof b) > 0, 18);
         /* the new root is the namespace's own: setns leads to it, and only a chroot forbids another user namespace (bwrap makes one here) */
@@ -288,6 +312,7 @@ static void bwrap_sequence(void) {
 #define REFUSED(path, flags) (open(path, flags, 0600) == -1 && (errno == EACCES || errno == EROFS || errno == EPERM))
 static bool fat_root(void) { struct statfs s; return statfs("/", &s) == 0 && s.f_type == 0x4D44; }
 static void write_map(const char* file, const char* text) { int fd = open(file, O_WRONLY); if (fd >= 0) { if (write(fd, text, strlen(text)) < 0) {} close(fd); } }
+#define USER_LIMIT "/proc/sys/user/max_user_namespaces"
 static void unprivileged(void) {
     REQUIRE(mkdir("/tmp/up", 0777) == 0 || errno == EEXIST);
     REQUIRE(mount("tmpfs", "/tmp/up", "tmpfs", MS_RDONLY, "mode=0777") == 0);   /* a read-only mount the owner of a new namespace must not loosen */
@@ -295,7 +320,7 @@ static void unprivileged(void) {
     if (!child) {
         CHILD(setgid(1000) == 0 && setuid(1000) == 0 && prctl(PR_SET_DUMPABLE, 1) == 0, 2);   /* setuid cleared it (as Linux) */
         CHILD(mount("tmpfs", "/tmp", "tmpfs", 0, NULL) == -1 && errno == EPERM, 3);
-        CHILD(unshare(CLONE_NEWNS) == -1 && errno == EPERM, 4);
+        CHILD(unshare(CLONE_NEWNS) == -1 && errno == EPERM && REFUSED(USER_LIMIT, O_WRONLY), 4);
         CHILD(pivot("/tmp", "/tmp") == -1 && errno == EPERM, 5);
         CHILD(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0, 6);
         write_map("/proc/self/setgroups", "deny"); write_map("/proc/self/uid_map", "0 1000 1"); write_map("/proc/self/gid_map", "0 1000 1");
@@ -323,6 +348,19 @@ static void unprivileged(void) {
                 CHILD(REFUSED("/tmp/userns-t/o/secret", O_RDONLY) && umount("/tmp/userns-t/o") == 0, 39);
         }
         CHILD(umount("/tmp/userns-t") == 0, 16);
+        /* bwrap --disable-userns: whoever rules a user namespace allows one more below it and goes there; nothing deeper is made any more */
+        pid_t jail = fork(); CHILD(jail >= 0, 40);
+        if (!jail) {
+            char b[32]; CHILD(rd(USER_LIMIT, b, sizeof b) > 0 && !strcmp(b, "2147483647\n") && wr(USER_LIMIT, "-1") == -EINVAL && wr(USER_LIMIT, "1x") == -EINVAL, 41);
+            CHILD(wr(USER_LIMIT, "1") == 0 && rd(USER_LIMIT, b, sizeof b) > 0 && !strcmp(b, "1\n"), 42);
+            CHILD(unshare(CLONE_NEWUSER) == 0 && rd(USER_LIMIT, b, sizeof b) > 0 && !strcmp(b, "2147483647\n"), 43);
+            CHILD(unshare(CLONE_NEWUSER) == -1 && errno == ENOSPC, 44);
+            _exit(0);
+        }
+        CHILD(wait_child(jail) == 0, 45);
+        int full = 1;   /* the one before goes with its process: there is room for one again */
+        for (int i = 0; full && i < 500; i++) { if (i) usleep(10000); jail = fork(); if (!jail) _exit(unshare(CLONE_NEWUSER) != 0); full = jail < 0 || wait_child(jail); }
+        CHILD(!full, 46);
         CHILD(unshare(CLONE_NEWPID) == 0, 17);
         pid_t inner = fork(); CHILD(inner >= 0, 18);
         if (!inner) {
@@ -358,6 +396,22 @@ static void unprivileged(void) {
 /* 6. propagation flags, binds, hostile arguments */
 static void binds_and_hostile(void) {
     mkdir("/tmp/h1", 0755); mkdir("/tmp/h2", 0755); wr("/tmp/hf", "file");
+    /* Podman probes its overlay home relative to the parent. A self-bind changes the
+     * mount, even when the inode and st_dev are exactly the same as before. */
+    int parent = open("/tmp", O_PATH | O_DIRECTORY);
+    struct open_how how = {.flags = O_PATH | O_NOFOLLOW | O_CLOEXEC, .resolve = RESOLVE_NO_XDEV};
+    REQUIRE(parent >= 0);
+    int plain = syscall(SYS_openat2, parent, "h1", &how, sizeof how);
+    CHECK(plain >= 0); if (plain >= 0) close(plain);
+    REQUIRE(mount("/tmp/h1", "/tmp/h1", NULL, MS_BIND, NULL) == 0);
+    int bound = syscall(SYS_openat2, parent, "h1", &how, sizeof how);
+    CHECK(bound == -1 && errno == EXDEV); if (bound >= 0) close(bound);
+    int inside = open("/tmp/h1", O_PATH | O_DIRECTORY);
+    REQUIRE(inside >= 0);
+    int up = syscall(SYS_openat2, inside, "..", &how, sizeof how);
+    CHECK(up == -1 && errno == EXDEV); if (up >= 0) close(up);
+    close(inside); close(parent);
+    REQUIRE(umount("/tmp/h1") == 0);
     CHECK(mount("tmpfs", "/tmp/h1", "tmpfs", 0, NULL) == 0 && wr("/tmp/h1/in", "in") == 0);
     CHECK(mount("/tmp/h1", "/tmp/hf", NULL, MS_BIND, NULL) == -1 && errno == ENOTDIR);
     CHECK(mount("/tmp/hf", "/tmp/h2", NULL, MS_BIND, NULL) == -1 && errno == ENOTDIR);

@@ -6,7 +6,9 @@
  * socketpair(SOCK_DGRAM) ends are connected to each other and keep message boundaries like SOCK_SEQPACKET.
  * Every queue is bounded by its senders: a packet is charged to the socket that sent it (its bytes and PACKET_CHARGE) until
  * a receiver has taken it. A socket sends on while less than its SO_SNDBUF is charged to it; then it waits (SO_SNDTIMEO)
- * or gets EAGAIN, a stream write returns what it has sent so far, and POLLOUT follows the same test (send_room). */
+ * or gets EAGAIN, a stream write returns what it has sent so far, and POLLOUT follows the same test (send_room).
+ * The pages of all queues are counted per user too (struct ipc_user): a user past his share of the memory is down to one
+ * small message for each of his sockets, the others notice nothing. */
 #include "native.h"
 #include "../../kernel/string.h"
 
@@ -66,6 +68,7 @@ static unsigned rights_landed(struct packet* packet) {
 }
 static void rights_drop(struct rights* rights) { while (rights->count) fd_release(rights->files[--rights->count]); }   /* what no packet took over */
 struct socket_pair;
+struct ipc_user;
 struct binding;
 struct unix_address { unsigned length; uint8_t name[109]; };
 enum socket_state { UNCONNECTED, LISTENING, CONNECTED };
@@ -84,6 +87,8 @@ struct unix_socket {
     struct unix_socket* closing_next;
     unsigned queued; bool dgram_connected; struct unix_address dgram_peer;   /* unconnected SOCK_DGRAM */
     uint64_t sent; bool choked;   /* charged for its packets that nobody has taken yet; it was found full: somebody waits for room */
+    uint64_t refused;             /* bytes of the record it was full for */
+    struct unix_socket *squeezed_next, **squeezed_link;   /* in ipc_user.squeezed */
     bool binding_now;             /* a bind is creating the socket file (sleeps) */
     uint32_t option_buffer[2], option_lowat, option_flags;   /* SO_SNDBUF, SO_RCVBUF; kabi3: generic SOL_SOCKET options (kept) */
     void* bpf_filter;   /* abi3b: SO_ATTACH_BPF socket filter (ebpf.c), run on each message this socket receives */
@@ -93,27 +98,56 @@ void ebpf_socket_prog_put(void* prog);
 uint64_t ebpf_socket_filter(void* prog, uint64_t length, int (*read)(void* cookie, uint64_t offset, void* out, unsigned size), void* cookie);
 struct packet;
 static int packet_read_bytes(void* cookie, uint64_t offset, void* out, unsigned size);
-struct socket_pair { struct unix_socket ends[2]; unsigned changing, closing_count; };
+struct socket_pair { struct unix_socket ends[2]; struct ipc_user* user; unsigned changing, closing_count; };
 /* What a queued packet costs its sender besides its bytes: the buffers of a small message, as Linux counts them (truesize). */
 #define PACKET_CHARGE 768
 #define SEND_MINIMUM 4608   /* Linux SOCK_MIN_SNDBUF */
 #define MAX_PIECE 262144    /* of a stream write (SO_SNDBUFFORCE allows any limit) */
+#define SEND_SMALL 1792     /* bytes that fit into the packet's own page beside MAX_RIGHTS descriptors */
 #include "netdev.h"   /* sysctl_wmem_max, sysctl_rmem_max, sysctl_wmem_default, sysctl_rmem_default of the network namespace */
-static uint64_t queued_pages;   /* of all packets; past an eighth of the memory every socket is down to a few packets */
-static uint64_t send_limit(const struct unix_socket* socket) {
-    return queued_pages > memory_total_pages() / 8 ? SEND_MINIMUM : socket->option_buffer[0];
+/* What one user's sockets have queued. The pages of a queue can neither be swapped out nor do they count for a process, and a
+ * program can have any number of sockets, so SO_SNDBUF alone is no bound. The user is the one who made the socket, for a
+ * connection the one who connected: what a service cannot deliver is its client's. */
+struct ipc_user { struct ipc_user* next; uint64_t pairs, pages; struct unix_socket* squeezed; uint32_t uid; };
+static struct ipc_user* ipc_users;
+static uint64_t queued_pages;       /* of all users */
+static unsigned squeezed_sockets;   /* of all users: found full because of the share */
+/* A user's share is what all queues together leave of a quarter of the memory: an eighth for one user alone, less the more
+ * others have, and always something for one who has nothing queued. */
+static bool crowded(const struct ipc_user* user) { return user->pages + queued_pages > memory_total_pages() / 4; }
+static void squeeze(struct unix_socket* socket) {
+    if (socket->squeezed_link || socket->closed) return;
+    struct unix_socket** head = &socket->pair->user->squeezed; socket->squeezed_next = *head; if (*head) (*head)->squeezed_link = &socket->squeezed_next;
+    socket->squeezed_link = head; *head = socket; squeezed_sockets++;
 }
-/* May the socket send now? The next message may reach over the limit, so one of any allowed size always gets through. */
-static bool send_room(struct unix_socket* socket) {
-    if (socket->sent < send_limit(socket)) return true;
-    socket->choked = true; return false;
+static void unsqueeze(struct unix_socket* socket) {
+    if (!socket->squeezed_link) return;
+    *socket->squeezed_link = socket->squeezed_next; if (socket->squeezed_next) socket->squeezed_next->squeezed_link = socket->squeezed_link;
+    socket->squeezed_link = NULL; socket->squeezed_next = NULL; squeezed_sockets--;
 }
-/* Whoever waits for room goes on when a quarter of the limit is left in the queues (Linux unix_write_space). */
+/* May the socket send a record of `size` bytes now (0: part of a stream)? The next message may reach over the limit, so one of
+ * any allowed size always gets through. Past the user's share only an empty socket sends, and only what fits one page: each
+ * of his sockets still works and costs about as much as the socket itself. */
+static bool send_room(struct unix_socket* socket, uint64_t size) {
+    bool crowd = crowded(socket->pair->user);
+    if (crowd ? !socket->sent && size <= SEND_SMALL : socket->sent < socket->option_buffer[0]) { socket->refused = 0; return true; }
+    socket->choked = true; socket->refused = size; if (crowd) squeeze(socket);
+    return false;
+}
+/* Whoever waits for room goes on when a quarter of the limit is left in the queues (Linux unix_write_space); past the user's
+ * share when nothing is left, or when the user is within it again (squeeze_end). */
 static void send_space(struct unix_socket* socket) {
-    if (!socket->choked || socket->closed || socket->sent * 4 > send_limit(socket)) return;
-    socket->choked = false; task_wake_channel(&socket->sent); event_source_changed(socket, 4);
+    if (!socket->choked || socket->closed) return;
+    if (crowded(socket->pair->user)) { if (socket->sent) { squeeze(socket); return; } }
+    else if (socket->sent * 4 > socket->option_buffer[0]) return;
+    unsqueeze(socket); socket->choked = false; task_wake_channel(&socket->sent); event_source_changed(socket, 4);
 }
-struct binding { struct binding* next; struct unix_socket* socket; struct unix_address address; uint64_t inode; };
+/* Counted pages came free, which can bring any user below his share again. */
+static void squeeze_end(void) {
+    for (struct ipc_user* user = ipc_users; user; user = user->next)
+        while (user->squeezed && !crowded(user)) { struct unix_socket* socket = user->squeezed; unsqueeze(socket); send_space(socket); }
+}
+struct binding { struct binding* next; struct unix_socket* socket; struct unix_address address; uint64_t inode; bool shadow; };
 static struct binding* bindings;
 static uint32_t autobind_sequence;
 static unsigned live_pairs;
@@ -133,16 +167,16 @@ void ipc_path_unlinked(uint64_t inode) {
         b = next;
     }
 }
-_Static_assert(sizeof(struct message64) == 56 && sizeof(struct packet) + MAX_RIGHTS * sizeof(void*) + sizeof(struct chunk) < PAGE / 2 + 256 && sizeof(struct socket_pair) <= PAGE, "IPC ABI/allocations");
+_Static_assert(sizeof(struct message64) == 56 && sizeof(struct packet) + MAX_RIGHTS * sizeof(void*) + sizeof(struct chunk) + SEND_SMALL <= PAGE && sizeof(struct socket_pair) <= PAGE, "IPC ABI/allocations");
 unsigned ipc_live_pairs(void) { return live_pairs; }
 bool ipc_rights_inflight(void) { return rights_owners != NULL; }
 int ipc_socket_type(const struct unix_socket* socket) { return (int)socket->type; }
 uint32_t ipc_ready(struct unix_socket* socket) {
     if (socket->state == LISTENING) return socket->pending_head ? 1 : 0;
-    if (socket->type == 2 && socket->state == UNCONNECTED) return (send_room(socket) ? 4 : 0) | (socket->head || socket->read_closed ? 1 : 0) | (socket->error ? 8 : 0);
+    if (socket->type == 2 && socket->state == UNCONNECTED) return (send_room(socket, socket->refused) ? 4 : 0) | (socket->head || socket->read_closed ? 1 : 0) | (socket->error ? 8 : 0);
     if (socket->state == UNCONNECTED) return 4 | 16;
     struct unix_socket* peer = socket->peer;
-    uint32_t ready = !peer || send_room(socket) ? 4 : 0;   /* kabi3: no POLLOUT while a send would wait */
+    uint32_t ready = !peer || send_room(socket, socket->refused) ? 4 : 0;   /* kabi3: no POLLOUT while a send would wait */
     if (socket->head || socket->read_closed || !peer || peer->write_closed) ready |= 1;
     if (socket->read_closed || !peer || peer->write_closed) ready |= 0x2000;
     if (!peer || (socket->read_closed && socket->write_closed)) ready |= 16;
@@ -156,17 +190,26 @@ int64_t ipc_available(struct unix_socket* socket) {
     for (struct packet* p = socket->head; p; p = p->next) { total += p->size - p->consumed; if (socket->type == 2) break; }
     return total > 0x7FFFFFFF ? 0x7FFFFFFF : (int64_t)total;
 }
+static void pair_free(struct socket_pair* pair) {
+    struct ipc_user* user = pair->user;
+    if (!--user->pairs) {   /* a queued packet keeps its sender's pair, a closed socket is on no list */
+        if (user->pages || user->squeezed) panic("Unix socket accounting");
+        struct ipc_user** link = &ipc_users; while (*link != user) link = &(*link)->next;
+        *link = user->next; kfree(user, sizeof(*user));
+    }
+    live_pairs--; page_free((uint64_t)pair);
+}
 static void reap(struct socket_pair* pair) {
     if (!pair->changing && !pair->closing_count && pair->ends[0].closed && pair->ends[1].closed) {
         for (unsigned i = 0; i < 2; i++) { pid_release(pair->ends[i].peer_pid); pid_release(pair->ends[i].listen_pid); }
-        live_pairs--; page_free((uint64_t)pair);
+        pair_free(pair);
     }
 }
 /* The packet has left its queue (or never reached one). Releasing its descriptors can sleep. */
 static void packet_free(struct packet* packet) {
     for (struct chunk *chunk = packet->data->next, *next; chunk; chunk = next) { next = chunk->next; page_free((uint64_t)chunk); }
-    queued_pages -= packet->pages;
-    struct unix_socket* from = packet->from; from->sent -= packet->size + PACKET_CHARGE; send_space(from);
+    struct unix_socket* from = packet->from; queued_pages -= packet->pages; from->pair->user->pages -= packet->pages;
+    from->sent -= packet->size + PACKET_CHARGE; send_space(from); if (squeezed_sockets && packet->pages) squeeze_end();
     from->pair->changing--; reap(from->pair);
     unsigned rights = rights_landed(packet);
     for (unsigned i = 0; i < rights; i++) fd_release(packet->rights[i]);
@@ -191,7 +234,7 @@ void ipc_close(struct unix_socket* socket) {
         peer->peer = NULL; socket->peer = NULL;
         task_wake_channel(peer); task_wake_channel(&peer->sent); event_source_changed(peer, 0);
     }
-    socket->closed = socket->read_closed = socket->write_closed = true;
+    socket->closed = socket->read_closed = socket->write_closed = true; unsqueeze(socket);
     if (socket->bpf_filter) { ebpf_socket_prog_put(socket->bpf_filter); socket->bpf_filter = NULL; }   /* abi3b */
     task_wake_channel(socket); event_source_changed(socket, 0);
     socket->pair->closing_count++; socket->closing_next = closing; closing = socket;
@@ -264,13 +307,14 @@ static int broken_pipe(uint64_t flags) {
     return -32;
 }
 /* A packet with bytes [skip, skip + size) of the caller's buffers, which iov_access has found readable, and with the
- * descriptors that are left in `rights`; charged to the sender. Does not sleep, so what the caller has looked up stays valid. */
+ * descriptors that are left in `rights`; charged to the sender and, but for the one small message of a socket whose user is past
+ * his share, to its user. Does not sleep, so what the caller has looked up stays valid. */
 static int packet_build(struct unix_socket* from, const struct iovec64* vectors, uint64_t count, uint64_t skip, uint64_t size,
                         struct rights* rights, struct packet** result) {
     struct packet* packet = (void*)page_alloc(); if (!packet) return -12;
-    unsigned files = rights ? rights->count : 0;
+    unsigned files = rights ? rights->count : 0; struct ipc_user* user = from->pair->user;
     struct chunk* tail = packet->data = (void*)&packet->rights[files]; tail->room = (uint32_t)(PAGE - (uint64_t)(tail->data - (uint8_t*)packet));
-    packet->size = size; packet->pages = 1; queued_pages++;
+    packet->size = size; if (!crowded(user)) { packet->pages = 1; user->pages++; queued_pages++; }
     packet->from = from; from->pair->changing++; from->sent += size + PACKET_CHARGE;
     packet->credentials[0] = task_pid(); packet->credentials[1] = task_kernel_uid();
     packet->sender = pid_lookup(task_pid(), pid_namespace_root()); pid_retain(packet->sender);
@@ -284,7 +328,7 @@ static int packet_build(struct unix_socket* from, const struct iovec64* vectors,
         while (part) {
             if (tail->used == tail->room) {
                 struct chunk* next = (void*)page_alloc(); if (!next) { packet_free(packet); return -12; }
-                next->room = PAGE - sizeof(*next); tail->next = next; tail = next; packet->pages++; queued_pages++;
+                next->room = PAGE - sizeof(*next); tail->next = next; tail = next; packet->pages++; user->pages++; queued_pages++;
             }
             uint64_t bytes = tail->room - tail->used; if (bytes > part) bytes = part;
             if (copy_from_user(tail->data + tail->used, (void*)address, bytes)) { packet_free(packet); return -14; }
@@ -316,11 +360,11 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
         if (socket->write_closed || !peer || peer->read_closed) return done ? (int64_t)done : broken_pipe(flags);
         if (stream && !total) return 0;
         if (!stream && total > socket->option_buffer[0] - 32) return -90;
-        if (!send_room(socket)) {
+        if (!send_room(socket, stream ? 0 : total)) {
             int error = flags & DONTWAIT ? -11 : wait_bounded(&socket->sent, deadline); if (error) return done ? (int64_t)done : error;
             continue;
         }
-        uint64_t piece = total - done, most = send_limit(socket) / 2 - 64; if (most > MAX_PIECE) most = MAX_PIECE;
+        uint64_t piece = total - done, most = crowded(socket->pair->user) ? SEND_SMALL : socket->option_buffer[0] / 2 - 64; if (most > MAX_PIECE) most = MAX_PIECE;
         if (stream && piece > most) piece = most;
         if (!iov_access(vectors, (unsigned)count, done, piece, false)) return done ? (int64_t)done : -14;
         if (task_yields() != yields) continue;   /* see receive_vectors */
@@ -495,7 +539,7 @@ static int64_t dgram_send(struct unix_socket* socket, const struct unix_address*
         if (total > socket->option_buffer[0] - 32) return -90;                  /* EMSGSIZE: larger than the socket buffer */
         target = dgram_target(&target_address, &error); if (!target) return error;
         uint64_t yields = task_yields();
-        void* full = !send_room(socket) ? (void*)&socket->sent : target->queued >= UNIX_DGRAM_QLEN ? (void*)target : NULL;
+        void* full = !send_room(socket, total) ? (void*)&socket->sent : target->queued >= UNIX_DGRAM_QLEN ? (void*)target : NULL;
         if (full) { if ((error = flags & DONTWAIT ? -11 : wait_bounded(full, deadline))) return error; continue; }
         if (!iov_access(vectors, (unsigned)count, 0, total, false)) return -14;
         if (task_yields() == yields) break;   /* see receive_vectors */
@@ -562,8 +606,13 @@ static struct pid_identity* current_credentials(uint32_t credentials[3]) {
     struct pid_identity* pid = pid_lookup(task_pid(), pid_namespace_root()); pid_retain(pid); return pid;
 }
 static struct socket_pair* pair_create(unsigned type) {
+    uint32_t uid = task_kernel_uid(); struct ipc_user* user = ipc_users; while (user && user->uid != uid) user = user->next;
     struct socket_pair* pair = (void*)page_alloc(); if (!pair) return NULL;
-    live_pairs++;
+    if (!user) {
+        user = kalloc(sizeof(*user)); if (!user) { page_free((uint64_t)pair); return NULL; }
+        user->uid = uid; user->next = ipc_users; ipc_users = user;
+    }
+    pair->user = user; user->pairs++; live_pairs++;
     for (unsigned i = 0; i < 2; i++) {
         struct unix_socket* end = &pair->ends[i]; end->pair = pair; end->type = type; end->closed = true;
         end->option_buffer[0] = sysctl_wmem_default < SEND_MINIMUM ? SEND_MINIMUM : (uint32_t)sysctl_wmem_default;
@@ -576,7 +625,7 @@ static int socket_create(uint64_t domain, uint64_t type, uint64_t protocol) {
     struct socket_pair* pair = pair_create(kind); if (!pair) return -12;
     pair->ends[0].closed = false;
     int fd = fd_create_socket(&pair->ends[0], type);
-    if (fd < 0) { live_pairs--; page_free((uint64_t)pair); }
+    if (fd < 0) pair_free(pair);
     return fd;
 }
 static int address_load(uint64_t pointer, uint64_t size, struct unix_address* address) {
@@ -603,9 +652,12 @@ static int address_output(uint64_t pointer, uint64_t size_pointer, const struct 
     }
     return 0;
 }
+/* Abstract names belong to a network namespace. Android runs in the desktop's (task_net_shadowed), so its names and the
+ * desktop's are kept apart here: its system user has the desktop user's number, all that many a listener asks for (X11). */
 static struct binding* abstract_binding(const struct unix_address* address) {
     for (struct binding* b = bindings; b; b = b->next)
-        if (!b->address.name[0] && b->address.length == address->length && !memcmp(b->address.name, address->name, address->length)) return b;
+        if (!b->address.name[0] && b->shadow == task_net_shadowed() && b->address.length == address->length &&
+            !memcmp(b->address.name, address->name, address->length)) return b;
     return NULL;
 }
 static int bind_address(struct unix_socket* socket, struct unix_address* address) {
@@ -627,7 +679,7 @@ static int bind_address(struct unix_socket* socket, struct unix_address* address
         socket->binding_now = false;
         if (error) { page_free((uint64_t)binding); return error; }
     }
-    binding->socket = socket; binding->address = *address; binding->next = bindings; bindings = binding;
+    binding->socket = socket; binding->address = *address; binding->shadow = task_net_shadowed(); binding->next = bindings; bindings = binding;
     socket->binding = binding; socket->local_address = *address; return 0;
 }
 static int socket_bind(struct unix_socket* socket, uint64_t pointer, uint64_t size) {
@@ -799,7 +851,7 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
         size = 12; break;
     case SO_NEXUS_PEER_IMAGE: value[0] = socket->peer_image && space_image(task_space(pid_number(socket->peer_pid, pid_namespace_root()))) == socket->peer_image; break;
     case 30: value[0] = socket->state == LISTENING; break;
-    case 7: case 8: value[0] = socket->option_buffer[r->rdx == 8]; break;   /* SO_SNDBUF bounds what the socket has queued (send_limit); SO_RCVBUF is only reported, as Linux */
+    case 7: case 8: value[0] = socket->option_buffer[r->rdx == 8]; break;   /* SO_SNDBUF bounds what the socket has queued (send_room); SO_RCVBUF is only reported, as Linux */
     case 18: value[0] = socket->option_lowat ? socket->option_lowat : 1; break;
     case 9: value[0] = (socket->option_flags & 2) != 0; break;
     case 34: value[0] = (socket->option_flags & 4) != 0; break;

@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
             maps("1000 1000 1\n"); CHECK(getuid() == 1000);
             if (depth < 32) CHECK(unshare(CLONE_NEWUSER) == 0);
         }
-        CHECK(unshare(CLONE_NEWUSER) == -1 && errno == EUSERS); _exit(0);
+        CHECK(unshare(CLONE_NEWUSER) == -1 && errno == ENOSPC); _exit(0);
     }
     CHECK(waitpid(child, &status, 0) == child && status == 0);
     puts("[64] NAMESPACE ALL PASSED: real clone/unshare, procfs maps/task links, capability drops, exec and nesting cleanup");

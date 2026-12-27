@@ -840,10 +840,26 @@ static int fu_mount_common(struct mount* m, char* options, bool block) {
 }
 static int fu_mount(struct mount* m, char* options) { return fu_mount_common(m, options, false); }
 static int fub_mount(struct mount* m, char* options) { return fu_mount_common(m, options, true); }
+/* Unlink can leave a RELEASE in flight after the last close has returned. finish()
+ * wakes &c->pending for these asynchronous requests. Give them one bounded wait
+ * at normal unmount, without holding up close or waiting for unrelated work. */
+static bool releasing(const struct request* r) {
+    for (; r; r = r->next)
+        if (r->abandoned && (r->opcode == RELEASE || r->opcode == RELEASEDIR)) return true;
+    return false;
+}
+static void drain_releases(struct conn* c) {
+    uint64_t patience = task_daemon_patience();
+    uint64_t until = native_clock_ns() + (patience && patience < DAEMON_PATIENCE ? patience : DAEMON_PATIENCE);
+    while (!c->aborted && !c->silent && !task_daemon_over() && !task_in_user_access() &&
+           (releasing(c->queue) || releasing(c->pending)))
+        if (await(c, &c->pending, until)) break;
+}
 static int fu_unmount(struct mount* m, bool force) {
     struct conn* c = hold(m); if (!c) return 0;
     if (!c->aborted && !force) {
         for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i, !task_daemon_over());
+        drain_releases(c);
         if (c->block && c->initialized) { struct request* r = new_request(c, DESTROY, 0, 0, 0); if (r) { int e = call(c, r); done_with(r, e); } }
     }
     c->mounted = false; c->m = NULL; m->sb = NULL;

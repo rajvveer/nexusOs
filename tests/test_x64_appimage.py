@@ -67,12 +67,13 @@ FP=/tmp/fp; rm -rf $FP; mkdir -p $FP/rt/files/bin $FP/app/files/bin && cd $FP
 cp /bin/busybox rt/files/bin/busybox && for a in sh echo cat id ls readlink head; do ln -s busybox rt/files/bin/$a; done
 printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -C ] && { : > "$2"; shift; }; shift; done\n' > rt/files/bin/ldconfig && chmod 755 rt/files/bin/ldconfig   # flatpak's ld.so.cache step
 printf '[Runtime]\nname=org.nexustest.Platform\nruntime=org.nexustest.Platform/x86_64/1\nsdk=org.nexustest.Platform/x86_64/1\n' > rt/metadata
-printf '#!/bin/sh\necho flatpak-hello uid=$(id -u) pid=$$ self=$(readlink /proc/self) app=$FLATPAK_ID\nhead -2 /.flatpak-info\nls /app/bin\n' > app/files/bin/hello && chmod 755 app/files/bin/hello
+printf '#!/bin/sh\necho flatpak-hello uid=$(id -u) pid=$$ self=$(readlink /proc/self) app=$FLATPAK_ID\nhead -2 /.flatpak-info || exit 1\nls /app/bin\n' > app/files/bin/hello && chmod 755 app/files/bin/hello
 printf '[Application]\nname=org.nexustest.Hello\nruntime=org.nexustest.Platform/x86_64/1\ncommand=hello\n' > app/metadata
 { flatpak build-export --runtime --files=files repo rt 1 && flatpak build-finish app --command=hello && flatpak build-export repo app stable && flatpak build-bundle repo hello.flatpak org.nexustest.Hello stable; } > /tmp/fpe.out 2>&1
 echo "PROBE fp-export rc=$? bundle=$(stat -c %s hello.flatpak 2>/dev/null)"
 { flatpak remote-add --system --no-gpg-verify nexustest file://$FP/repo && $T flatpak install -y --noninteractive --system nexustest org.nexustest.Platform//1; } > /tmp/fpr.out 2>&1; echo "PROBE fp-runtime rc=$? $(tail -c 120 /tmp/fpr.out | tr '\n' ' ')"
 $T flatpak install -y --noninteractive --system --bundle hello.flatpak > /tmp/fpa.out 2>&1; echo "PROBE fp-app rc=$? $(tail -c 120 /tmp/fpa.out | tr '\n' ' ')"
+echo "PROBE fp-bwrap $(grep -c 'bwrap:' /tmp/fpa.out)"
 flatpak list --columns=application,branch > /tmp/fpl.out 2>&1; echo "PROBE fp-list $(tr '\n' ' ' < /tmp/fpl.out | head -c 200)"
 $T flatpak run org.nexustest.Hello > /tmp/fprun.out 2>&1; echo "PROBE fp-run rc=$? $(tr '\n' ' ' < /tmp/fprun.out | head -c 300)"
 if [ -n "$U" ]; then
@@ -161,6 +162,7 @@ try:
     want('fp-export', r'^rc=0 bundle=\d+', 'flatpak build-export (runtime + app) and build-bundle')
     want('fp-runtime', r'^rc=0', 'flatpak install of the runtime from a local file:// repo')
     want('fp-app', r'^rc=0', 'flatpak install --bundle')
+    want('fp-bwrap', r'^0$', 'bundle installation without bubblewrap errors')
     want('fp-run', r'^rc=0 flatpak-hello uid=0 pid=\d+ self=\d+ app=org\.nexustest\.Hello', 'flatpak run as root (bubblewrap sandbox)')
     want('fp-run-user', r'^rc=0 flatpak-hello uid=1000 pid=\d+ self=\d+ app=org\.nexustest\.Hello', 'flatpak run as uid 1000 (unprivileged bubblewrap: user namespace)')
     enosys = sorted(set(re.findall(r'ENOSYS syscall=(\S+)', log)))

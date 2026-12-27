@@ -28,6 +28,7 @@ struct pipe {
     unsigned writers_seen;   /* named pipes (fifo.c): write ends opened so far (Linux pipe->w_counter) */
     unsigned plain, seg_head, segs;   /* abi3b: packet boundaries (above) */
     uint32_t seg[PIPE_SEGMENTS];
+    uint32_t holder[2];      /* by end: the thread whose splice is under way (pipe_hold), 0 none */
 };
 static void seg_added(struct pipe* p, unsigned bytes, bool packet) {   /* bytes appended at the tail */
     if (!packet && !p->segs) { p->plain += bytes; return; }
@@ -53,6 +54,9 @@ static unsigned seg_plain_run(const struct pipe* p) {   /* plain bytes before th
     return run;
 }
 _Static_assert(sizeof(struct pipe) <= 4096, "pipe record size");
+/* A splice between a pipe and a file or socket (kabi3.c splice_copy) sleeps between counting the pipe's bytes or its room and
+ * moving them. Its end of the pipe is its own that long, as with Linux's pipe lock: to others the pipe is empty or full. */
+static bool held(const struct pipe* pipe, bool write) { return pipe->holder[write] && pipe->holder[write] != task_tid(); }
 static uint64_t next_id;
 static void pages_free(uint8_t** pages, unsigned count) {
     for (unsigned i = 0; i < count; i++) if (pages[i]) { page_free((uint64_t)pages[i]); pages[i] = NULL; }
@@ -108,6 +112,7 @@ static bool packets_full(const struct pipe* p) {   /* every slot holds a packet:
 }
 uint32_t pipe_ready(struct pipe_end* end) {
     struct pipe* pipe = end->pipe;
+    if (held(pipe, end->write)) return end->write && pipe->ends[0].closed ? 8U : 0;
     /* kabi3: writable while a page-sized slot is free, as Linux's page-buffer pipes (pipe_full; LTP epoll_wait06) */
     uint32_t slot = pipe->capacity < 4096 ? pipe->capacity : 4096;
     return end->write ? (pipe->capacity - pipe->used >= slot && !(end->packet && packets_full(pipe)) ? 4U : 0) | (pipe->ends[0].closed ? 8U : 0) :
@@ -205,11 +210,11 @@ int64_t pipe_io(struct pipe_end* end, const struct iovec64* vectors, unsigned co
             signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
             return done ? (int64_t)done : -32;
         }
-        uint64_t yields = task_yields();
-        unsigned room = write ? pipe->capacity - pipe->used : pipe->used;
+        uint64_t yields = task_yields(); bool busy = held(pipe, write);
+        unsigned room = busy ? 0 : write ? pipe->capacity - pipe->used : pipe->used;
         bool packet_write = write && end->packet;   /* abi3b: O_DIRECT - one packet of at most PIPE_BUF per pass, a slot each */
         if (packet_write && (packets_full(pipe) || room < (total - done < PIPE_BUF ? total - done : PIPE_BUF))) room = 0;
-        if (!write && !room && pipe->ends[1].closed) return 0;
+        if (!write && !room && !busy && pipe->ends[1].closed) return 0;
         if (!room || (write && total <= PIPE_BUF && room < total)) {
             if (nonblock) return done ? (int64_t)done : -11;
             if (brief) { brief = false; task_wait_briefly(&pipe->used, pipe->used); continue; }
@@ -246,7 +251,7 @@ int64_t pipe_control(struct pipe_end* end, uint64_t command, uint64_t argument) 
     while (capacity < argument) capacity *= 2;
     if (capacity > PIPE_MAX_PAGES * PIPE_PAGE) return -1;   /* EPERM past pipe-max-size (an unprivileged Linux task) */
     if (argument > (uint64_t)kabi3_knob("sys/fs/pipe-max-size") && !credentials_capable(credentials_current(), NULL, 24)) return -1;   /* kabi3: the sysctl */
-    if (capacity < pipe->used) return -16;
+    if (capacity < pipe->used || (pipe->holder[1] && capacity < pipe->capacity)) return -16;
     if (capacity == pipe->capacity) return capacity;
     uint64_t before = pipe->capacity / PIPE_PAGE, after = capacity / PIPE_PAGE;   /* Linux pipe_set_size: growing past the user's limits is refused, shrinking never */
     if (after > before && pipe_unprivileged() && (pipe_over(pipe->user, after - before, "sys/fs/pipe-user-pages-soft") || pipe_over(pipe->user, after - before, "sys/fs/pipe-user-pages-hard"))) return -1;
@@ -272,6 +277,10 @@ unsigned pipe_room(struct pipe_end* end) { return end->pipe->capacity - end->pip
 static void pipe_changed(struct pipe* pipe) {
     task_wake_channel(pipe); event_source_changed(&pipe->ends[0], 1); event_source_changed(&pipe->ends[1], 4);
 }
+bool pipe_busy(struct pipe_end* end) { return held(end->pipe, end->write); }
+void pipe_hold(struct pipe_end* end, bool on) {   /* only after pipe_busy() said no */
+    end->pipe->holder[end->write] = on ? task_tid() : 0; if (!on) pipe_changed(end->pipe);
+}
 /* The first `count` buffered bytes into user memory, left in the pipe. */
 int64_t pipe_peek_user(struct pipe_end* end, uint64_t address, uint64_t count) {
     struct pipe* pipe = end->pipe; if (count > pipe->used) count = pipe->used;
@@ -288,14 +297,14 @@ int64_t pipe_splice(struct pipe_end* in, struct pipe_end* out, uint64_t length, 
     struct pipe *a = in->pipe, *b = out->pipe;
     if (a == b || in->write || !out->write) return -22;
     for (;;) {
-        if (!a->used) {
-            if (a->ends[1].closed) return 0;
+        if (held(a, false) || !a->used) {
+            if (!held(a, false) && a->ends[1].closed) return 0;
             if (nonblock) return -11;
             int e = task_wait_channel(a); if (e) return e;
             continue;
         }
         if (b->ends[0].closed) { signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false); return -32; }
-        if (b->used == b->capacity) {
+        if (held(b, true) || b->used == b->capacity) {
             if (nonblock) return -11;
             int e = task_wait_channel(b); if (e) return e;
             continue;

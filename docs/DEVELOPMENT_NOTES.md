@@ -744,6 +744,12 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   channel (one radio; a cross-channel AP is refused in set_channel and wifi_start_ap). Tests: tests/test_x64_wifi2.py
   (sysfs, monitor via the netwire agent's MONCAP, GCMP connect+ARP, STA+AP concurrency + channel constraint), 1+2 CPU.
   Still a gap: an automated screenshot test of the Aurora Wi-Fi tab (its logic has headless coverage; the drawing does not).
+- **Wi-Fi without a VM**: `python -I tests/test_wifi_host.py` compiles the unchanged `wifi.c` and the data path of the RZ616
+  for the PC (`tests/wifi_host_test.c`, about 20 s, also in `tests/ci.py host`): a station, an access point and a third radio
+  that hears and sends everything, then lines of random frames (`FIRST COUNT` for other seeds). It holds the rules of the
+  security review of 2026-12-24: a frame with More Fragments or a fragment number is dropped (nothing here puts fragments
+  together, CVE-2020-26142); a key that is installed twice keeps its packet numbers (CVE-2017-13077); a peer that has had a
+  key gets no data in clear and none is taken from it, the control port (EAPOL) excepted; a pairwise key names its peer.
 - **Not done / limits**: no real Wi-Fi driver (MT7922: implement wifi_driver_ops + firmware), no CONNECT (fullmac),
   monitor/mesh/P2P, TKIP/GCMP, hardware scan offload; one interface per radio; `/sys/class/ieee80211` absent (`iw phy
   NAME` needs `phy#N`); the Network app's Wi-Fi tab drawing was not exercised by an automated GUI test (its logic is);
@@ -2171,9 +2177,13 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   about 277 small messages; `net.core.wmem_max` caps the option), else it waits (SO_SNDTIMEO), answers EAGAIN or, on a
   stream, the bytes written so far. POLLOUT comes back when a quarter is left. A stream write goes out in pieces of at
   most half the limit, so one recv returns at most one piece; a datagram or record above SO_SNDBUF - 32 is EMSGSIZE.
-  When all queues together hold more than an eighth of the memory, every socket is down to 4608 bytes. Descriptors in
+  The pages of all queues are counted per user (`struct ipc_user`: who made the socket, or who connected); a user's share
+  is what all queues leave of a quarter of the memory, an eighth for one user alone. Past it each of his sockets passes
+  one message of up to 1792 bytes at a time, larger records wait or get EAGAIN; other users notice nothing. Descriptors in
   flight are counted per user (ETOOMANYREFS), an io_uring descriptor is refused. A message leaves its queue only when
-  the reader's addresses are good, and nothing sleeps between choosing it and taking it. The collector of descriptors in
+  the reader's addresses are good. Checking those can wait for another task's disk access (blockio.c gate); that task goes
+  on inside its call first, so the code chooses the message, the peer or the pipe's bytes again when `task_yields()` has
+  changed, and `fd_release` and `fd_transfer` end with `block_io_barrier()`. The collector of descriptors in
   flight (kernel.c `descriptors_collect`) sleeps between two discards, so a new socket starts as reachable: before, one
   created meanwhile lost its queue (`test_x64_fdrace.py`, worker litter). A program that must never wait
   for a client uses MSG_DONTWAIT (nexusd cuts such a client off; Wayland clients have 1 MiB in the compositor).

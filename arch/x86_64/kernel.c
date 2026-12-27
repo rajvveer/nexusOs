@@ -1397,7 +1397,7 @@ struct open_file {
                                                          * is given out again names nobody), and the kernel's real and effective user
                                                          * ID of the caller who said so (Linux fown_struct) */
     uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: 1 thread, 2 process, 3 group; F_SETSIG, F_SET_RW_HINT (kept) */
-    uint8_t user;            /* user_records[] */
+    struct record_user* user;   /* descriptor_room: whose record this is */
     uint16_t socket_mode;   /* fchmod of a socket: 0100000 | mode, 0 as created (0777) */
     char path[FAT32_PATH_MAX];
 };
@@ -1550,17 +1550,33 @@ int fd_description_path(struct open_file* f, char* result, unsigned capacity) {
     unsigned size = strlen(text), extra = strlen(tail); if (size + extra >= capacity) return -36;
     memcpy(result, text, size); memcpy(result + size, tail, extra + 1); return (int)(size + extra);
 }
-/* Each record of `files` (a description, or a descriptor that shares one) is a page, so their number is limited: without
+/* Each record of `files` (a description, or a descriptor that shares one) takes whole pages. Their number is limited: without
  * CAP_SYS_ADMIN to fs.file-max, a tenth of the memory (Linux files_init), and one user to half of that, so that nobody can
  * leave the others without descriptors. ENFILE above it. */
-static uint32_t file_records, user_records[256];   /* the second by the low byte of the real user id */
+struct record_user { struct record_user* next; uint32_t uid, records; };   /* by the real user id; gone with its last record */
+static struct record_user* record_users; static uint32_t file_records;
 static bool prune_pending; static void descriptors_prune(void);
 uint64_t fd_records_max(void) { return memory_total_pages() / 10; }
+static struct record_user* record_user_find(uint32_t uid) {   /* the one found comes to the front: the next call is mostly the same user's */
+    for (struct record_user** link = &record_users; *link; link = &(*link)->next) if ((*link)->uid == uid) {
+        struct record_user* user = *link; *link = user->next; user->next = record_users; return record_users = user;
+    }
+    return NULL;
+}
+static void record_user_put(struct record_user* user) {
+    if (--user->records) return;
+    struct record_user** link = &record_users; while (*link != user) link = &(*link)->next;
+    *link = user->next; kfree(user, sizeof(*user));
+}
+static bool descriptors_full(uint64_t limit) {
+    if (file_records < limit / 2) return false;
+    struct record_user* user = record_user_find(credentials_kernel_id(credentials_current(), false, 0));
+    return file_records >= limit || (user && user->records >= limit / 2);
+}
 static bool descriptor_room(void) {
-    uint64_t limit = fd_records_max(); if (file_records < limit / 2) return true;
-    if (prune_pending) descriptors_prune();   /* closed ones still count */
-    return (file_records < limit && user_records[(uint8_t)credentials_kernel_id(credentials_current(), false, 0)] < limit / 2) ||
-           credentials_capable(credentials_current(), NULL, 21);
+    uint64_t limit = fd_records_max(); if (!descriptors_full(limit)) return true;
+    if (prune_pending) { descriptors_prune(); if (!descriptors_full(limit)) return true; }   /* closed ones counted too (a walk over all records: only at a limit) */
+    return credentials_capable(credentials_current(), NULL, 21);
 }
 static struct open_file* descriptor_new(int number) {
     if (!active_descriptors) panic("descriptor allocation without table");
@@ -1573,8 +1589,13 @@ static struct open_file* descriptor_new(int number) {
     }
     /* (dead descriptions are freed by descriptors_prune: a walk over all of them for one to reuse cost O(n) per call) */
     struct open_file* f = (void*)arena_alloc(sizeof(struct open_file)); if (!f) return NULL;   /* (zeroed pages) */
+    uint32_t uid = credentials_kernel_id(credentials_current(), false, 0); struct record_user* user = record_user_find(uid);
+    if (!user) {
+        if (!(user = kalloc(sizeof(*user)))) { arena_free((uint64_t)f, sizeof(*f)); return NULL; }
+        *user = (struct record_user){record_users, uid, 0}; record_users = user;
+    }
     f->next = files; files = f;
-    f->user = (uint8_t)credentials_kernel_id(credentials_current(), false, 0); file_records++; user_records[f->user]++;
+    f->user = user; user->records++; file_records++;
     f->fd = number; f->open = true; f->references = 1; f->id = ++descriptor_id; f->table = table;
     if ((unsigned)number < FD_INDEX_SLOTS) table->slots[number] = f; else table->big[number - FD_INDEX_SLOTS] = f;
     f->owner_uid = credentials_kernel_id(credentials_current(), false, 1); f->owner_gid = credentials_kernel_id(credentials_current(), true, 1);
@@ -1768,7 +1789,7 @@ static void descriptors_prune(void) {
     struct open_file** link = &files;
     while (*link) {
         struct open_file* f = *link;
-        if (!f->open && !f->references && !f->releasing) { *link = f->next; file_records--; user_records[f->user]--; arena_free((uint64_t)f, sizeof(struct open_file)); }
+        if (!f->open && !f->references && !f->releasing) { *link = f->next; file_records--; record_user_put(f->user); arena_free((uint64_t)f, sizeof(struct open_file)); }
         else link = &f->next;
     }
 }
@@ -2052,7 +2073,7 @@ struct descriptor_table* fd_table_clone(struct descriptor_table* source, bool sh
     }
     struct descriptor_table* table = fd_table_new(false); if (!table) return NULL;
     struct descriptor_table* saved = active_descriptors; active_descriptors = table;
-    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == source) {
+    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == source && descriptor_in(source, f->fd) == f) {   /* (one entry per number, or a copy would be out of the index) */
         struct open_file* copy = descriptor_room() ? descriptor_new(f->fd) : NULL;
         if (!copy) { active_descriptors = saved; fd_table_release(table); return NULL; }
         copy->description = f->description ? f->description : f; copy->references = 0;
@@ -2823,6 +2844,10 @@ static int may_follow_link(const char* path, unsigned parent, const fat32_file_t
 #define RULE_NO_SYMLINKS RULES(4)
 #define RULE_BENEATH RULES(8)
 #define RULE_IN_ROOT RULES(16)
+uint64_t mount_statx_id(const char* path, uint64_t dev);   /* mount.c: the mountinfo id, including binds */
+static bool crossed_mount(const char* path, uint64_t dev, uint64_t start_dev, uint64_t start_id) {
+    return dev != start_dev || mount_statx_id(path, dev) != start_id;
+}
 static int resolve_path(char* path, unsigned follow, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
     bool follow_final = (follow & FOLLOW_LAST) != 0, scoped = (follow & (RULE_BENEATH | RULE_IN_ROOT)) != 0;   /* scoped: the walk never leaves the directory it starts in */
@@ -2837,8 +2862,13 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
         strcpy(out, "/proc");
     }
     unsigned count = strlen(out), floor = count, links = 0; const char* p = pending;
-    uint64_t filesystem = 0;   /* RESOLVE_NO_XDEV: the one the walk stays on */
-    if (follow & RULE_NO_XDEV) { struct linux_stat start; int error = resolved_stat(out, anchor, true, &start); if (error) return error; filesystem = start.dev; }
+    /* RESOLVE_NO_XDEV also stops at a bind of the same filesystem. Keep the device
+     * check for virtual trees and compare the mount id at every step of the walk. */
+    uint64_t filesystem = 0, mount_id = 0;
+    if (follow & RULE_NO_XDEV) {
+        struct linux_stat start; int error = resolved_stat(out, anchor, true, &start); if (error) return error;
+        filesystem = start.dev; mount_id = mount_statx_id(out, filesystem);
+    }
     while (*p) {
         while (*p == '/') p++;
         const char* part = p;
@@ -2858,7 +2888,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
             if (scoped) { if (count <= floor) anchor = scope; }
             else if (!strcmp(out, filesystem_path(active_filesystem, true))) anchor = filesystem_directory(active_filesystem, true);
             struct linux_stat stat; int error = resolved_stat(out, anchor, true, &stat); if (error) return error;
-            if ((follow & RULE_NO_XDEV) && stat.dev != filesystem) return -18;
+            if ((follow & RULE_NO_XDEV) && crossed_mount(out, stat.dev, filesystem, mount_id)) return -18;
             if (!user_readable(out)) return -13;
             continue;
         }
@@ -2886,7 +2916,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
         if (error && (error != -2 || more || trailing)) return error;
         if ((follow & RULE_NO_XDEV) && !error) {
             if (!virtual && device < 0 && (error = disk_path_stat(out, &stat))) return error;
-            if (stat.dev != filesystem) return -18;
+            if (crossed_mount(out, stat.dev, filesystem, mount_id)) return -18;
         }
         if (link && (more || trailing || follow_final)) {
             if (follow & RULE_NO_SYMLINKS) return -40;
@@ -2902,7 +2932,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
                     if (!user_readable(target)) return -13;
                     if (more || trailing || (follow & RULE_NO_XDEV)) {
                         struct linux_stat stat; int error = resolved_stat(target, anchor, true, &stat); if (error) return error;
-                        if ((follow & RULE_NO_XDEV) && stat.dev != filesystem) return -18;
+                        if ((follow & RULE_NO_XDEV) && crossed_mount(target, stat.dev, filesystem, mount_id)) return -18;
                         if ((more || trailing) && (stat.mode & 0170000) != 0040000) return -20;
                     }
                     strcpy(out, target); count = strlen(out);
@@ -2923,7 +2953,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
             if (target[0] == '/') {
                 if (follow & RULE_BENEATH) return -18;
                 anchor = scoped ? scope : filesystem_directory(active_filesystem, true); strcpy(out, anchor ? anchor->path : "/"); count = floor = strlen(out);
-                if (follow & RULE_NO_XDEV) { if ((error = resolved_stat(out, anchor, true, &stat))) return error; if (stat.dev != filesystem) return -18; }
+                if (follow & RULE_NO_XDEV) { if ((error = resolved_stat(out, anchor, true, &stat))) return error; if (crossed_mount(out, stat.dev, filesystem, mount_id)) return -18; }
             } else { anchor = parent_anchor; count = parent; out[count] = 0; }
             strcpy(pending, expanded); p = pending; continue;
         }
@@ -3308,6 +3338,12 @@ static int directory_change(uint64_t directory, uint64_t address, bool create, u
     unsigned dot = dot_leaf(path); if (!create && dot) return dot == 1 ? -22 : -39;
     unsigned length = strlen(path); while (length > 1 && path[length - 1] == '/') path[--length] = 0;
     if ((result = path_at(directory, path, false)) || (result = create ? landlock_make(path, 0040000) : landlock_remove(path, true))) return result;
+    /* mkdirat on an existing virtual name must report EEXIST before checking for a read-only mount.
+     * Disk lookup deliberately skips procfs and sysfs, including their bind mounts. */
+    if (create && proc_path(path)) {
+        struct linux_stat st;
+        if (!proc_path_stat(path, false, &st)) return -17;
+    }
     KPATH_VIEW(view, -12); const char* v = mount_virtual_path(path, view);   /* also through a container's sysfs or cgroup2 mount */
     if (CG_PATH(v) || cgroupfs_path(v)) {
         if (v != path && mount_path_readonly(path)) return -30;
@@ -3499,8 +3535,9 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
     if (binder_minor >= 0) return binder_open(vpath, flags);      /* /dev/binder, hwbinder, vndbinder (binder.c): FD_OBJECTs */
     int device = device_lookup(path);
     if (device >= 0) {
-        if (vpath != path && mount_virtual_nodev(path)) return -13;   /* a nodev view */
         struct linux_stat st; device_stat((unsigned)device, &st);
+        /* A nodev bind of /dev still permits directory lookups, including bubblewrap's O_PATH directory handle. */
+        if ((st.mode & 0170000) != 0040000 && vpath != path && mount_virtual_nodev(path)) return -13;
         if (!path_only && kernel_device_denied(st.mode, st.rdev, requested)) return -1;
     }
     /* an O_PATH open of /dev/tty, /dev/ptmx or a pts node opens nothing (crun binds the host's /dev/tty into rootless
@@ -4071,7 +4108,7 @@ int fd_information(struct descriptor_table* table, uint32_t number, uint64_t val
     struct open_file* f = entry->description ? entry->description : entry;
     struct linux_stat stat; int error = fd_description_stat(f, &stat); if (error) return error;
     values[0] = f->position; values[1] = (f->flags & ~0x80000ULL) | (entry->close_exec ? 0x80000ULL : 0);
-    { uint64_t mount_statx_id(const char* path, uint64_t dev); values[2] = mount_statx_id(f->path, stat.dev); }   /* kabi3: mnt_id as statx and mountinfo number it (abi3b: per mount, mount.c) */
+    values[2] = mount_statx_id(f->path, stat.dev);   /* kabi3: mnt_id as statx and mountinfo number it (abi3b: per mount, mount.c) */
     values[3] = stat.ino; return 0;
 }
 /* fdinfo.c: the type-specific /proc/PID/fdinfo lines (eventfd, epoll, and FD_OBJECT tables with an fdinfo hook) */

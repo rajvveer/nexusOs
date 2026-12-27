@@ -117,10 +117,13 @@ int procext_task(const char* name) {
 const char* procext_task_name(unsigned index) { return index < TASK_FILES ? process_files[index] : NULL; }
 bool procext_task_zombie(unsigned index) { return index == STATUS || index == STAT || index == STATM || index == CMDLINE || index == COMM; }   /* kabi3 */
 static bool vm_sysctl(unsigned index) { return index < GLOBALS && !strncmp(globals[index], "sys/vm/", 7) && globals[index][7] && strcmp(globals[index], "sys/vm/overcommit_memory") && strcmp(globals[index], "sys/vm/max_map_count"); }
+/* The limits below sys/user: each user namespace has its own, for CAP_SYS_RESOURCE in it to change (Linux set_permissions) */
+bool procext_namespace_limit(unsigned index) { return index < GLOBALS && !strcmp(globals[index], "sys/user/max_user_namespaces"); }
 uint32_t procext_mode(bool task, unsigned index) {
     if (!task && index >= NETPROC_BASE) return netproc_mode(index - NETPROC_BASE);
     if (!task && index < GLOBALS && sysvipc_proc_mode(globals[index])) return sysvipc_proc_mode(globals[index]);
     if (!task && vm_sysctl(index)) return !strcmp(globals[index], "sys/vm/drop_caches") ? 0100200 : 0100644;   /* reclaim.c sysctls */
+    if (!task && procext_namespace_limit(index)) return 0100644;
     if (!task && index < GLOBALS) {
         const char* n = globals[index];
         if (!strcmp(n, "sys/kernel/seccomp/actions_logged") || !strcmp(n, "sys/kernel/kptr_restrict") ||
@@ -352,6 +355,8 @@ static void global_file(struct output* out, unsigned index) {
         else { unsigned n = memdebug_kmemleak_text(buffer, 65536, out->skip == 0); emit(out, buffer, n); arena_free((uint64_t)buffer, 65536); }
     } else if (!strcmp(name, "sys/kernel/seccomp/actions_avail") || !strcmp(name, "sys/kernel/seccomp/actions_logged")) {
         char buffer[128]; unsigned n = seccomp_actions_text(name[18] == 'l', buffer, sizeof(buffer)); emit(out, buffer, n);   /* seccomp.c */
+    } else if (!strcmp(name, "sys/user/max_user_namespaces")) {
+        decimal(out, namespace_limit(credentials_namespace(credentials_current()))); text(out, "\n");
     } else if (!strcmp(name, "sys/kernel/yama/ptrace_scope")) {
         decimal(out, (uint64_t)(unsigned)native_yama_scope()); text(out, "\n");       /* Yama ptrace restriction (process.c) */
     } else if (!strcmp(name, "sys/kernel/hostname") || !strcmp(name, "sys/kernel/domainname")) {
@@ -363,7 +368,7 @@ static void global_file(struct output* out, unsigned index) {
             {"sys/kernel/osrelease", "6.12.0-nexusos-amd64\n"}, {"sys/kernel/ostype", "Linux\n"},
             {"sys/kernel/pid_max", "4194304\n"}, {"sys/kernel/threads-max", "63431\n"}, {"sys/kernel/ngroups_max", "65536\n"},
             {"sys/kernel/cap_last_cap", "40\n"}, {"sys/kernel/unprivileged_userns_clone", "1\n"},
-            {"sys/user/max_user_namespaces", "15000\n"}, {"sys/kernel/overflowuid", "65534\n"}, {"sys/kernel/overflowgid", "65534\n"}, {"sys/vm/overcommit_memory", "0\n"}, {"sys/vm/max_map_count", "65530\n"},
+            {"sys/kernel/overflowuid", "65534\n"}, {"sys/kernel/overflowgid", "65534\n"}, {"sys/vm/overcommit_memory", "0\n"}, {"sys/vm/max_map_count", "65530\n"},
         };
         for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); i++) if (!strcmp(name, values[i].name)) { text(out, values[i].value); return; }
         out->error = -21;

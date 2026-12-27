@@ -449,6 +449,8 @@ uint64_t namespace_id(struct user_namespace* space);
 bool namespace_mapping(struct user_namespace* space, struct user_namespace* reader, bool group, unsigned index, uint32_t values[3]);
 bool namespace_groups_allowed(struct user_namespace* space);
 int namespace_write_map(struct user_namespace* space, struct credentials* opener, bool group, const char* text, unsigned size, uint64_t offset);
+uint32_t namespace_limit(struct user_namespace* space);                       /* user.max_user_namespaces */
+int namespace_write_limit(struct credentials* opener, const char* text);
 int namespace_write_groups(struct user_namespace* space, struct credentials* opener, const char* text, unsigned size, uint64_t offset);
 struct pid_namespace {
     struct pid_namespace* parent;
@@ -652,7 +654,8 @@ uint64_t task_net_namespace(void);    /* the calling thread's network namespace:
 /* PR_NEXUS_NET_SHADOW (prctl 0x4E585302, 1 = set, 0 = get): the process and its descendants change no network
  * configuration - their netlink/ioctl/sysctl changes succeed without effect (netlink.c). The Android container's
  * init gets it (android_user.c): Android configures "its" interface like a phone in the desktop's own stack. It covers
- * the initial network namespace only: in one of its own such a process configures the real thing (netns.h). */
+ * the initial network namespace only: in one of its own such a process configures the real thing (netns.h).
+ * Its terminals and abstract socket names stay separate in either case (pty.c, ipc.c). */
 #define PR_NEXUS_NET_SHADOW 0x4E585302
 bool task_net_shadow(void);           /* set, and the network code works in the initial namespace: do not apply */
 bool task_net_shadowed(void);         /* set */
@@ -1093,6 +1096,7 @@ int procext_global_child(int parent, uint64_t position, char* name, bool* direct
 int procext_task(const char* name);
 const char* procext_task_name(unsigned index);
 uint32_t procext_mode(bool task, unsigned index);
+bool procext_namespace_limit(unsigned index);                                  /* sys/user: the file of a user namespace */
 int64_t procext_read(bool task, unsigned index, uint32_t tid, bool thread, uint64_t address, uint64_t count, uint64_t offset);
 int64_t procext_write(unsigned index, uint32_t tid, uint64_t address, uint64_t count);
 /* /proc/sys/net (netproc.c): procext node ids from NETPROC_BASE */
@@ -1324,6 +1328,7 @@ int64_t pipe_splice(struct pipe_end* in, struct pipe_end* out, uint64_t length, 
 int64_t pipe_peek_user(struct pipe_end* end, uint64_t address, uint64_t count);   /* pipe.c: copy without consuming */
 void pipe_consume(struct pipe_end* end, uint64_t count);
 unsigned pipe_room(struct pipe_end* end);
+bool pipe_busy(struct pipe_end* end); void pipe_hold(struct pipe_end* end, bool on);   /* pipe.c: another thread's splice has this end; take it or give it back */
 int64_t mqueue_call(struct registers* r);                                    /* mqueue.c: mq_open .. mq_getsetattr */
 bool mqueue_path(const char* path);                                          /* /dev/mqueue/<name> */
 int mqueue_lookup(const char* name);

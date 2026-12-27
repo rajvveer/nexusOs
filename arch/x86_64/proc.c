@@ -298,6 +298,7 @@ static int open_check(struct node node, uint64_t flags) {
     if ((flags & 0x40) && node_directory(node)) return -21;
     if (magic_link(node.kind)) return -6;
     bool write = (flags & 3) || (flags & 0x200);
+    if (node.kind == EXT_FILE && procext_namespace_limit(node.fd)) return write && !credentials_capable(credentials_current(), credentials_namespace(credentials_current()), 24) ? -13 : 0;
     if (node.kind == EXT_FILE && node.fd < NETPROC_BASE && (procext_mode(false, node.fd) & 0600) != 0400) {   /* /proc/sys/vm: root-owned modes */
         uint32_t mode = procext_mode(false, node.fd);
         bool root = credentials_kernel_id(credentials_current(), false, 3) == 0 || credentials_capable(credentials_current(), NULL, 1);
@@ -714,6 +715,11 @@ int64_t proc_write(struct proc_handle* handle, uint64_t address, uint64_t count,
     if (handle->node.kind == SYSFS) return sysfs_write(handle->node.fd, address, count);
     if (handle->node.kind == CGROUPFS) return cgroupfs_write(handle->node.fd, handle->node.tid, address, count);
     if (handle->node.kind == EXT_FILE && handle->node.fd >= NETPROC_BASE) return procext_write(handle->node.fd, 0, address, count);   /* sysctl */
+    if (handle->node.kind == EXT_FILE && procext_namespace_limit(handle->node.fd)) {
+        char value[32]; if (!count) return 0; if (count >= sizeof(value)) return -22;
+        if (copy_from_user(value, (const void*)address, count)) return -14;
+        value[count] = 0; int error = namespace_write_limit(handle->opener, value); return error ? error : (int64_t)count;
+    }
     if (handle->node.kind == EXT_FILE) return procext_write_global(handle->node.fd, address, count);
     if (handle->node.kind != UID_MAP && handle->node.kind != GID_MAP && handle->node.kind != SETGROUPS) return -13;
     if (!count || count >= 4096) return -22;
