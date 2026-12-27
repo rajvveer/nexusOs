@@ -2,6 +2,8 @@
 
 Use an independent workspace for a desktop that remembers your files between boots. Each workspace has its own boot image and writable disk. A workspace in this guide is a virtual machine. The four virtual desktops inside Aurora are separate.
 
+For a clean coding lab with private copies, checkpoints and shareable lessons, see [Nexus Fork](NEXUS_FORK.md). Launch it with `build.bat fork` after preparing the lab runtime. It never imports your installed desktop.
+
 ## First launch
 
 On Windows, shut down the desktop VM. In a checkout with Python 3.11+, QEMU, the prepared desktop SDK, the pinned build tools and a FAT32 desktop image, run these commands from the repository root.

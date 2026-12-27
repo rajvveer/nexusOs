@@ -6,6 +6,7 @@ REM Usage: build.bat [run|legacy|desktop [--gpu|--vulkan|--uefi|--legacy-devices
 REM        build.bat games-disk create [--size 64G]^|info^|check     build.bat games add PATH...^|list^|remove NAME^|get NAME FOLDER
 REM ============================================================================
 
+REM build.bat fork [gui^|demo^|launch^|create^|checkpoint^|clone^|rollback^|export^|import^|card^|course^|list] --help
 REM build.bat workspace create^|start^|run^|list^|status^|check^|checkpoint^|restore^|recover --help
 REM build.bat preview [--build] [--graphics cpu^|virgl^|venus] [--project DIR]
 REM build.bat backup create^|watch^|list^|verify^|restore^|sync --help
@@ -33,6 +34,7 @@ if "%1"=="run" goto run_desktop
 if "%1"=="legacy" goto build_and_run
 if "%1"=="desktop" goto run_desktop
 if "%1"=="hardware" goto run_games
+if "%1"=="fork" goto run_games
 if "%1"=="workspace" goto run_games
 if "%1"=="containers" goto run_games
 if "%1"=="preview" goto run_games

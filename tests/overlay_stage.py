@@ -7,6 +7,7 @@ here, then checked with `qemu-img check`).
 The base image is never opened for writing; the overlay holds a few MiB, so tests need no multi-GB disk copy.
 QEMU then boots the overlay (its own writes go into the overlay too)."""
 from pathlib import Path
+import contextlib
 import importlib.util
 import os
 import struct
@@ -91,6 +92,30 @@ def write_qcow2(path, backing, size, clusters):
         struct.pack_into('>Q', image, l2_offset + t * CLUSTER + 8 * (index % entries), (data_offset + d * CLUSTER) | (1 << 63))
         image[data_offset + d * CLUSTER:data_offset + (d + 1) * CLUSTER] = bytes(clusters[index])
     Path(path).write_bytes(bytes(image))
+
+
+@contextlib.contextmanager
+def edit_overlay(base, overlay):
+    """Stage an unpublished desktop with a relative backing path. Caller checks the result."""
+    base, overlay = Path(base).resolve(), Path(overlay).absolute()
+    if os.path.lexists(overlay): raise FileExistsError(overlay)
+    spec = importlib.util.spec_from_file_location('overlay_fatput', ROOT / 'userland/fatput.py')
+    fatput = importlib.util.module_from_spec(spec); spec.loader.exec_module(fatput)
+    with tempfile.TemporaryDirectory(dir=overlay.parent) as tmp:
+        view = CowFile(base, Path(tmp) / 'sync')
+        try:
+            fatput.open = lambda path, mode: view
+            with contextlib.closing(fatput.Fat32(base)) as fs:
+                yield fs
+            # Windows may spell TEMP with an 8.3 alias. Match the resolved
+            # base above without following a link at the new overlay path.
+            name = Path(os.path.relpath(base, overlay.parent.resolve(strict=True))).as_posix()
+            if len(name.encode()) > 1023: raise ValueError('Backing path too long')
+            write_qcow2(overlay, name, base.stat().st_size, view.chunks)
+        except SystemExit as exc:
+            raise ValueError(str(exc)) from exc
+        finally:
+            view.scratch.close(); view.base.close()
 
 
 def stage(base, overlay, files):
