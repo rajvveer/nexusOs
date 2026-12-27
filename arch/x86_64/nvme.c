@@ -101,6 +101,12 @@ static void nvme_irq(void* context) {
     }
     if (pending && c->irq_stats) c->irq_stats->irqs++;
 }
+/* blockio.c's unlocked page-in spin: the next completion entry carries the current phase (memory only, no registers). */
+static bool completion_posted(void* argument) {
+    struct nvme_queue* q = argument;
+    volatile uint32_t* entry = (volatile uint32_t*)(q->cq + (uint64_t)q->cq_head * 16);
+    return ((entry[3] >> 16) & 1) == q->phase;
+}
 /* 0 ok, -1 command error status, -2 timeout or controller fatal status (reset required). */
 static int execute(struct nvme_ctrl* c, struct nvme_queue* q, uint32_t* command, unsigned timeout_ms) {
     if (++q->cid == 0xFFFF) q->cid = 1;
@@ -127,7 +133,7 @@ static int execute(struct nvme_ctrl* c, struct nvme_queue* q, uint32_t* command,
                 return -2;
             }
         }
-        block_wait(c->irq);
+        block_io_probe(completion_posted, q); block_wait(c->irq); block_io_probe(NULL, NULL);
     }
     if (q->status & 0x7FF) {
         message(c, "command error opcode="); print_hex32(command[0] & 0xFF); vga_print(" status="); print_hex32(q->status); vga_print("\n");

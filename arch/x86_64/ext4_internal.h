@@ -218,6 +218,7 @@ int ext4_prepare_commit(void);
 void ext4_after_commit(void);
 void ext4_after_checkpoint(void);                    /* quarantined frees become allocatable */
 bool ext4_quarantine_full(void);
+bool ext4_quarantine_pressure(void);                  /* kabi3: a quarter of the free blocks are quarantined */
 void ext4_fail(const char* why);                     /* fatal metadata error: volume becomes read-only */
 void ext4_log(const char* a, const char* b, uint64_t value);
 uint64_t ext4_now_ns(void);

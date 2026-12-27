@@ -50,6 +50,10 @@ static const struct object_operations pidfd_operations = {pidfd_io, pidfd_ioctl,
 unsigned pidfd_fdinfo_text(struct open_file* description, char* out, unsigned capacity) {   /* kernel.c fd_information_text */
     void* object = fd_object(description, &pidfd_operations); return object ? pidfd_fdinfo(object, out, capacity) : 0;
 }
+int pidfd_process(struct open_file* f, uint32_t* pid) {   /* process_madvise/process_mrelease (kabi3x.c) */
+    struct pidfd* p = fd_object(f, &pidfd_operations); if (!p) return -9;
+    *pid = p->pid; return 0;
+}
 void pidfd_process_changed(struct pid_identity* identity) { if (identity) event_source_changed(identity, 1); }
 static int pidfd_create(struct pid_identity* identity, uint64_t flags) {
     struct pidfd* p = kslab_alloc(&pidfd_slab); if (!p) return -12;
@@ -78,7 +82,13 @@ static int64_t pidfd_open_call(int64_t pid, uint64_t flags) {
 }
 static int64_t pidfd_send_signal_call(uint64_t fd, uint64_t number, uint64_t address, uint64_t flags) {
     if ((flags & ~7ULL) || (flags & (flags - 1))) return -22;   /* PIDFD_SIGNAL_THREAD / _THREAD_GROUP / _PROCESS_GROUP */
-    struct open_file* f; struct pidfd* p = pidfd_get(fd, &f); if (!f || !p) return -9;
+    struct open_file* f; struct pidfd* p = pidfd_get(fd, &f);
+    struct pidfd directory_target; uint32_t leader;   /* kabi3: a /proc/<pid> directory stands for its process (Linux tgid_pidfd_to_pid) */
+    if (f && !p && !kernel_proc_process(f, &leader)) {
+        directory_target.identity = pid_lookup(leader, pid_namespace_root()); if (!directory_target.identity) return -3;
+        directory_target.pid = leader; p = &directory_target;
+    }
+    if (!f || !p) return -9;
     uint32_t visible = pid_number(p->identity, task_pid_namespace()); if (!visible) return -22;
     if (number > 64) return -22;
     if (address) {

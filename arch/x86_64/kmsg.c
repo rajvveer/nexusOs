@@ -235,16 +235,17 @@ int64_t kmsg_syslog(uint64_t type, uint64_t buffer, uint64_t length) {
     if (type == 10 && !may_read()) return -1;
     switch (type) {
     case 0: case 1: return 0;
-    case 6: case 7: case 8: return 0;            /* console level: the console is the serial log, always on */
+    case 6: case 7: return 0;                    /* console level: the console is the serial log, always on */
+    case 8: return (int64_t)length < 1 || length > 8 ? -22 : 0;   /* kabi3: SYSLOG_ACTION_CONSOLE_LEVEL 1..8 (Linux; LTP syslog12) */
     case 10: return (int64_t)KMSG_SLOTS * KMSG_TEXT;
     case 5: spin_acquire(&kmsg_lock); clear_seq = next_seq; spin_release(&kmsg_lock); return 0;
     case 9: { spin_acquire(&kmsg_lock); uint64_t first = next_seq > KMSG_SLOTS ? next_seq - KMSG_SLOTS : 0, from = syslog_seq < first ? first : syslog_seq;
               uint64_t bytes = 0; for (uint64_t q = from; q < next_seq; q++) bytes += ring[q % KMSG_SLOTS].length + 20;
               spin_release(&kmsg_lock); return (int64_t)bytes; }
     }
-    if ((int64_t)length < 0) return -22;
+    if ((int64_t)length < 0 || !buffer) return -22;   /* kabi3: NULL buffer EINVAL before a zero length (Linux do_syslog) */
     if (!length) return 0;
-    if (!buffer || !accessible(buffer, length, true)) return -14;
+    if (!accessible(buffer, length, true)) return -14;
     if (!ring) return 0;
     uint64_t written = 0;
     if (type == 2) {   /* destructive read from the syslog position; blocks until something is there */

@@ -4,12 +4,13 @@
 
 #define EDGE 0x80000000U
 #define ONESHOT 0x40000000U
+#define EXCLUSIVE 0x10000000U   /* kabi3: EPOLLEXCLUSIVE */
 #define READY_BITS 0x23DFU
 struct event { uint32_t events; uint64_t data; } __attribute__((packed));
 struct event_poll;
 struct watch {
     struct watch *next, *prev; struct open_file* description; int fd;
-    struct event interest; uint32_t last, pending; bool armed;
+    struct event interest; uint32_t last, pending; bool armed, exclusive;   /* exclusive: EPOLLEXCLUSIVE */
     void* source; struct event_poll* owner; struct watch *s_next, *s_prev; unsigned s_bucket;
     struct watch *r_next, *r_prev; bool on_ready;   /* the owner's ready list */
 };
@@ -21,7 +22,7 @@ struct event_poll { struct event_poll* next; struct watch *watches, *last; unsig
 struct event_counter { uint64_t value; bool semaphore; int id; };   /* id: fdinfo eventfd-id */
 struct pollfd64 { int32_t fd; uint16_t events, returned; };
 /* poll()/ppoll() callers hook each polled source so that only they are woken. */
-struct poll_hook { struct poll_hook *s_next, *s_prev; void* source; void* channel; unsigned s_bucket; bool linked; };
+/* struct poll_hook: native.h (iouring.c arms hooks too; `fired` counts the wake-ups) */
 struct poll_item { struct pollfd64 request; struct open_file* description; struct poll_hook hook; };
 _Static_assert(sizeof(struct event) == 12 && sizeof(struct pollfd64) == 8, "event ABI layout");
 static struct event_poll* polls;
@@ -68,12 +69,18 @@ static void ready_del(struct watch* w) {
     w->on_ready = false; w->r_next = w->r_prev = NULL; p->ready_count--;
 }
 static void wake_hooks(void* source) {
-    for (struct poll_hook* h = hook_buckets[source_hash(source)]; h; h = h->s_next) if (h->source == source) task_wake_channel(h->channel);
+    for (struct poll_hook* h = hook_buckets[source_hash(source)]; h; h = h->s_next) if (h->source == source) { h->fired++; if (h->notify) h->notify(h); else task_wake_channel(h->channel); }
 }
+void event_hook_add(struct poll_hook* h, void* source, void* channel) { h->source = source; h->channel = channel; hook_index(h); }
+void event_hook_remove(struct poll_hook* h) { hook_unindex(h); }
 /* Something about an epoll set changed: its epoll_wait callers, pollers of its descriptor and epoll sets
  * that watch it (nested epoll, bounded by the depth check in control()) re-check. */
 static void wake_poll(struct event_poll* poll) { task_wake_channel(poll); wake_hooks(poll); event_source_changed(poll, 1); }
 void counter_destroy(struct event_counter* counter) { page_free((uint64_t)counter); }
+void counter_signal(struct event_counter* counter) {   /* io_uring CQ notification (Linux eventfd_signal) */
+    if (counter->value < ~0ULL - 1) counter->value++;
+    task_wake_channel(counter); event_source_changed(counter, 1);
+}
 uint32_t counter_ready(struct event_counter* counter) { return (counter->value ? 1U : 0) | (counter->value < ~0ULL - 1 ? 4U : 0); }
 static int create_counter(uint32_t value, uint64_t flags) {
     if (flags & ~(0x80000ULL | 0x800ULL | 1ULL)) return -22;
@@ -116,11 +123,19 @@ uint32_t event_ready(struct event_poll* poll) {
     return 0;
 }
 void event_source_changed(void* source, uint32_t events) {
+    bool exclusive_woken = false;   /* kabi3: EPOLLEXCLUSIVE - an event wakes one waiting exclusive instance (Linux ep_poll_callback) */
     for (struct watch *w = watch_buckets[source_hash(source)], *next; w; w = next) {
         next = w->s_next;
-        if (w->source == source && refresh(w, events)) { ready_add(w); wake_poll(w->owner); }
+        if (w->source != source || !refresh(w, events)) continue;
+        ready_add(w);
+        if (w->exclusive) {
+            if (exclusive_woken || !task_channel_waiting(w->owner)) continue;
+            exclusive_woken = true;
+        }
+        wake_poll(w->owner);
     }
     wake_hooks(source);
+    if (fd_async_count) fd_async_event(source);   /* kabi3: O_ASYNC owners (kernel.c) */
 }
 static void remove_watch(struct event_poll* poll, struct watch* w) {
     if (w->prev) w->prev->next = w->next; else poll->watches = w->next;
@@ -182,6 +197,7 @@ static unsigned depth_above(struct event_poll* poll, unsigned limit) {
 }
 static int control(struct event_poll* poll, int operation, int fd, uint64_t address) {
     struct open_file* target = fd_lookup((uint64_t)(int64_t)fd); if (!target) return -9;
+    if (fd_status_flags(target) & 0x200000) return -9;   /* kabi3: an O_PATH descriptor (LTP epoll_ctl06) */
     if (fd_epoll(target) == poll) return -22;
     /* Linux EPOLL_MAX_NESTS: at most 4 epoll sets below the outermost one, and no cycles (ELOOP). */
     if (operation == 1 && fd_epoll(target) &&
@@ -192,7 +208,9 @@ static int control(struct event_poll* poll, int operation, int fd, uint64_t addr
     if (operation != 2) {
         if (!accessible(address, sizeof(event), false)) return -14;
         copy_from_user(&event, (void*)address, sizeof(event));
-        if (event.events & ~(READY_BITS | EDGE | ONESHOT | 0x20000000U)) return -22;
+        /* kabi3: EPOLLEXCLUSIVE only on EPOLL_CTL_ADD, not for an epoll target, with IN/OUT/ERR/HUP/WAKEUP/ET (Linux ep_ctl) */
+        if ((event.events & EXCLUSIVE) && (operation != 1 || fd_epoll(target) || (event.events & ~(1U | 4U | 8U | 16U | 0x20000000U | EDGE | EXCLUSIVE)))) return -22;
+        if (event.events & ~(READY_BITS | EDGE | ONESHOT | 0x20000000U | EXCLUSIVE)) return -22;
         event.events &= ~0x20000000U; /* EPOLLWAKEUP has no effect without suspend-block privilege. */
     }
     /* the watch of (fd, description) in this set: through the source index, not along the set's whole list */
@@ -200,12 +218,14 @@ static int control(struct event_poll* poll, int operation, int fd, uint64_t addr
     while (w && (w->owner != poll || w->fd != fd || w->description != target)) w = w->s_next;
     if (operation == 1 && w) return -17;
     if (operation != 1 && !w) return -2;
+    if (operation == 3 && w->exclusive) return -22;   /* an exclusive watch cannot be modified */
     if (operation == 2) remove_watch(poll, w);
     else {
         if (!w) {
             w = (void*)page_alloc(); if (!w) return -12;
             memset(w, 0, sizeof(*w));
             w->fd = fd; w->description = target; poll->count++;
+            w->exclusive = (event.events & EXCLUSIVE) != 0; event.events &= ~EXCLUSIVE;
             w->prev = poll->last; if (poll->last) poll->last->next = w; else poll->watches = w;
             poll->last = w;
             w->source = source; w->owner = poll; watch_index(w);
@@ -260,7 +280,7 @@ static int poll_requests(uint64_t address, struct pollfd64* requests, uint64_t c
         if (items[i].request.fd >= 0) items[i].description = fd_lookup((uint64_t)items[i].request.fd);
         if (items[i].description) {
             fd_pin(items[i].description);
-            items[i].hook.source = fd_event_source(items[i].description); items[i].hook.channel = items; hook_index(&items[i].hook);
+            items[i].hook.source = fd_event_source(items[i].description); items[i].hook.channel = items; items[i].hook.notify = NULL; hook_index(&items[i].hook);
         }
     }
     int result;
@@ -339,7 +359,7 @@ static int64_t select_call(struct registers* r) {
         }
     }
     if (count) arena_free((uint64_t)requests, count * sizeof(*requests));
-    if (timeout && result != -14 && accessible(timeout, 16, true)) {
+    if (timeout && result != -14 && !(task_personality() & 0x4000000U) && accessible(timeout, 16, true)) {   /* kabi3: STICKY_TIMEOUTS keeps it (Linux poll_select_finish; LTP personality02) */
         uint64_t later = native_clock_ns(), remaining = deadline > later ? deadline - later : 0;
         int64_t value[2] = {(int64_t)(remaining / 1000000000), (int64_t)(remaining % 1000000000 / (r->rax == 23 ? 1000 : 1))};
         copy_to_user((void*)timeout, value, 16);

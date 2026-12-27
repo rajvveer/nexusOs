@@ -20,6 +20,7 @@
 #define PAGE 4096ULL
 #define MS 1000000ULL
 void task_kernel_sleep(void* channel, uint64_t deadline);
+void task_kernel_sleep_unless(void* channel, uint64_t deadline, volatile int* pending);
 int task_oom_kill(uint32_t pid);
 bool task_process_alive(uint32_t pid);
 bool task_space_held(struct address_space* space);
@@ -28,7 +29,7 @@ void task_sched_yield(void);
 static int swappiness = 60, page_cluster = 3, watermark_scale = 10;
 static uint64_t min_free_kbytes, user_min_free_kbytes;
 static int kswapd_channel;
-static volatile bool kswapd_idle;   /* sleeping: a wake-up is worth sending */
+static volatile int kswapd_kicked;   /* a wake-up is pending (kswapd has no timeout: it must never be lost) */
 static uint32_t oom_victim; static uint64_t oom_victim_since;
 static struct address_space* oom_victim_space;   /* compared only, never dereferenced: held until the victim is reaped */
 static uint64_t stat_kswapd_wakes, stat_direct, stat_steal_kswapd, stat_steal_direct, stat_scan_kswapd, stat_scan_direct;
@@ -123,11 +124,12 @@ static void kswapd_main(void) {
         if (vm_audit_on && native_clock_ns() - audited > 5000 * MS) {
             audited = native_clock_ns(); kernel_lock_acquire(); block_io_barrier(); vm_audit(); kernel_lock_release();
         }
-        /* Woken by the fault and file I/O paths when the allocator reported pressure; the timeout only catches
-         * pressure from other allocations. It never runs, and never preempts anybody, while memory is plentiful. */
-        kswapd_idle = true;
-        task_kernel_sleep(&kswapd_channel, native_clock_ns() + 1000 * MS);
-        kswapd_idle = false;
+        /* Woken by the fault and file I/O paths when the allocator reported pressure, and for every other allocation
+         * (kernel memory, network buffers) when a CPU returns to user mode or the boot CPU makes its device pass
+         * (process.c: memory_pressure() -> reclaim_wake()). No timeout: it never runs, never preempts anybody and never
+         * wakes an idle machine while memory is plentiful (mm.audit keeps its 5 s audit timer). */
+        task_kernel_sleep_unless(&kswapd_channel, vm_audit_on ? native_clock_ns() + 5000 * MS : 0, &kswapd_kicked);
+        __atomic_store_n(&kswapd_kicked, 0, __ATOMIC_SEQ_CST);   /* consumed; (full barrier) the check below sees the waker's pressure */
         if (!memory_pressure() && !short_of(1)) continue;
         kernel_lock_acquire();
         block_io_barrier();
@@ -143,7 +145,7 @@ static void kswapd_main(void) {
         kernel_lock_release();
     }
 }
-void reclaim_wake(void) { if (kswapd_idle) { kswapd_idle = false; task_wake_channel(&kswapd_channel); } }
+void reclaim_wake(void) { if (!kswapd_kicked) { __atomic_store_n(&kswapd_kicked, 1, __ATOMIC_SEQ_CST); task_wake_channel(&kswapd_channel); } }
 void reclaim_init(void) {
     vm_audit_on = boot_option("mm.audit");
     compute_watermarks();

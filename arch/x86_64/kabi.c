@@ -9,12 +9,7 @@
  * caller's own uid/gid for the GETQUOTA queries). Firefox asks Q_GETQUOTA for the profile's disk and falls back to
  * statfs on any error.
  *
- * rseq: not implemented, on purpose (ENOSYS, not logged as missing). glibc >= 2.35 registers every thread and on
- * failure sets __rseq_size = 0 and rseq_area.cpu_id = RSEQ_CPU_ID_REGISTRATION_FAILED, so sched_getcpu() uses
- * getcpu (vDSO/syscall) and nothing else in glibc depends on it (the glibc.pthread.rseq=0 tunable gives the same
- * state); tcmalloc and librseq users fall back the same way. A registered rseq would have to be updated (cpu_id) and
- * checked for critical-section aborts on every return to user mode after preemption, migration or a signal, which
- * the lockless preemption path cannot do safely. tests/test_x64_kabi.py proves the fallback (rseq64). */
+ * rseq: implemented in wave 3 (kabi3.c; native_dispatch sends 334 there). */
 #include "native.h"
 #include "uaccess.h"
 #include "mount.h"
@@ -224,7 +219,8 @@ static int64_t ioprio_call(bool set, int32_t which, int32_t who, uint32_t value)
         any = true;
         if (set) {
             if (uid != my_uid && uid != my_euid && !credentials_capable(c, NULL, 23)) { denied = true; continue; }
-            uint16_t v = (uint16_t)value; task_ioprio(tid, 1, &v, NULL, NULL);
+            uint16_t v = (uint16_t)value;
+            if (task_ioprio(tid, 1, &v, NULL, NULL) && which == 1) return -3;   /* kabi3 r3: an unreaped zombie answers ioprio_get, but ioprio_set is ESRCH (Linux set_task_ioprio: PF_EXITING) */
         } else {   /* PGRP/USER: the best (lowest class, then lowest level) priority, as Linux ioprio_best */
             uint16_t e = effective_ioprio(value_now, nice);
             if (!have || (e >> 13) < (best >> 13) || ((e >> 13) == (best >> 13) && (e & 7) < (best & 7))) best = e;
@@ -258,7 +254,9 @@ struct memory_file* kernel_file_cache(struct open_file* f, uint64_t* flags, cons
 static int64_t vectored_call(uint64_t fd, uint64_t address, uint64_t count, int64_t position, uint64_t flags, bool write, bool two) {
     struct open_file* f = fd_lookup(fd); if (!f) return -9;
     uint64_t status = fd_status_flags(f);
-    if ((status & 0x200000) || (write ? !(status & 3) : (status & 3) == 1)) return -9;
+    if (status & 0x200000) return -9;
+    if (!(two && position == -1) && !fd_positional(f)) return -29;   /* kabi3: ESPIPE before the access mode (Linux do_preadv/do_pwritev; LTP pwritev202) */
+    if (write ? !(status & 3) : (status & 3) == 1) return -9;
     if (count > 1024) return -22;
     if (flags & ~0xFULL) return -95;   /* RWF_HIPRI | RWF_DSYNC | RWF_SYNC | RWF_NOWAIT */
     bool positional = !(two && position == -1);
@@ -335,7 +333,7 @@ int64_t kabi_call(struct registers* r) {
  * argument is 32 bits wide, bits 8-13 = it is sign-extended. execve(at), clone, exit, rt_sigreturn are not listed. */
 #define U32(n) (1u << (n))
 #define I32(n) (0x101u << (n))
-static const uint16_t narrow_table[453] = {
+static const uint16_t narrow_table[463] = {
     [0] = U32(0), [1] = U32(0), [2] = U32(1), [3] = U32(0), [5] = U32(0), [7] = U32(1) | I32(2),
     [8] = U32(0) | U32(2), [13] = I32(0), [14] = I32(0), [16] = U32(0) | U32(1), [17] = U32(0), [18] = U32(0),
     [21] = U32(1), [23] = I32(0), [26] = U32(2), [28] = I32(2), [32] = U32(0), [33] = U32(0) | U32(1), [36] = I32(0),
@@ -375,7 +373,12 @@ static const uint16_t narrow_table[453] = {
     [332] = I32(0) | U32(2) | U32(3), [424] = I32(0) | I32(1) | U32(3), [434] = I32(0) | U32(1),
     [436] = U32(0) | U32(1) | U32(2), [437] = I32(0), [438] = I32(0) | I32(1) | U32(2),
     [439] = I32(0) | U32(2) | U32(3), [441] = I32(0) | I32(2), [443] = U32(0) | U32(1) | U32(2),
-    [452] = I32(0) | U32(3)
+    [452] = I32(0) | U32(3),
+    /* kabi3: rseq, io_uring, POSIX message queues, splice/tee/vmsplice, openat2, statmount/listmount */
+    [334] = U32(1) | I32(2) | U32(3), [425] = U32(0), [426] = U32(0) | U32(1) | U32(2) | U32(3), [427] = U32(0) | U32(1) | U32(3),
+    [240] = I32(1) | U32(2), [242] = I32(0) | U32(3), [243] = I32(0), [244] = I32(0), [245] = I32(0),
+    [275] = I32(0) | I32(2) | U32(5), [276] = I32(0) | I32(1) | U32(3), [278] = I32(0) | U32(3),
+    [457] = U32(3), [458] = U32(3)
 };
 uint16_t kabi_narrow(struct registers* r, uint64_t saved[6]) {
     if (r->rax >= sizeof(narrow_table) / sizeof(narrow_table[0])) return 0;

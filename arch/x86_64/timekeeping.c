@@ -91,6 +91,13 @@ static int64_t slew_left(uint64_t now) {
     int64_t done = (int64_t)((__int128)(int64_t)(now - slew_start) * SLEW_MULT >> 32);
     return slew_total >= 0 ? slew_total - done : slew_total + done;
 }
+/* kabi3 r3: the PLL offset adjtimex reports moves once a second (Linux second_overflow), not continuously: read right
+ * after ADJ_OFFSET it is what was set, however long the two calls took apart (LTP clock_adjtime01 compares them; under
+ * load the 500 ppm slew moved it between the calls). The clock itself keeps slewing smoothly. */
+static int64_t slew_reported(uint64_t now) {
+    if (!slew_end || now >= slew_end) return slew_left(now);
+    return slew_left(slew_start + (now - slew_start) / NSEC * NSEC);
+}
 /* BSP device poll: end a finished slew exactly at its end time */
 void timekeeping_poll(void) {
     if (!__atomic_load_n(&slew_end, __ATOMIC_RELAXED)) return;
@@ -208,7 +215,7 @@ static int64_t adjtimex_call(uint64_t address) {
         if (modes & (ADJ_FREQUENCY | ADJ_TICK)) rebase();
     }
     now = native_clock_ns();
-    int64_t real = evaluate(now, line.real_base, line.mono_base, line.mult), left = slew_left(now);
+    int64_t real = evaluate(now, line.real_base, line.mono_base, line.mult), left = slew_reported(now);   /* kabi3 r3 */
     tx.offset = singleshot ? old_slew / 1000 : (status & STA_NANO) ? left : left / 1000;
     tx.freq = freq; tx.maxerror = maxerror; tx.esterror = esterror; tx.status = status; tx.constant = constant;
     tx.precision = 1; tx.tolerance = MAXFREQ_SCALED; tx.time_sec = real / NSEC;
@@ -243,7 +250,8 @@ int64_t timekeeping_call(struct registers* r) {
     }
     case 159: return adjtimex_call(r->rdi);
     case 305:     /* clock_adjtime: CLOCK_REALTIME only */
-        if ((uint32_t)r->rdi != 0) return -95;
+        if ((int32_t)r->rdi >= 16 || ((int32_t)r->rdi < 0 && ((uint32_t)r->rdi & 7) == 7)) return -22;   /* kabi3: no such clock (Linux clockid_to_kclock): EINVAL */
+        if ((uint32_t)r->rdi != 0) return -95;   /* a clock that cannot be adjusted */
         return adjtimex_call(r->rsi);
     }
     return -38;

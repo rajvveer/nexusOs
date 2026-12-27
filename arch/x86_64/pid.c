@@ -36,12 +36,23 @@ struct pid_namespace* pid_namespace_create(struct pid_namespace* parent, struct 
     *error = 0; return space;
 }
 struct pid_identity* pid_allocate(struct pid_namespace* space) {
-    /* shortcut: IDs grow monotonically; add reuse for sustained process churn. */
-    for (struct pid_namespace* ns = space; ns; ns = ns->parent)
-        if (ns->dead || ns->last == 0x7FFFFFFFU) return NULL;
+    /* kabi3: IDs are allocated cyclically below kernel.pid_max and wrap to 300 (RESERVED_PIDS) once past it, skipping the
+     * numbers still held (Linux alloc_pid: idr_alloc_cyclic(pid_min, pid_max)); LTP fork13 forks a million children
+     * with pid_max 32768 and getpid01/getppid01 check pid <= pid_max. */
+    int64_t knob = kabi3_knob("sys/kernel/pid_max"); uint32_t max = knob > 300 && knob <= 0x7FFFFFFF ? (uint32_t)knob : 4194304;
+    uint32_t chosen[64];
+    for (struct pid_namespace* ns = space; ns; ns = ns->parent) {
+        if (ns->dead || ns->depth >= 64) return NULL;
+        uint32_t number = ns->last, tries = 0;
+        do {
+            number = number + 1 >= max ? (ns->last > 300 ? 300 : 1) : number + 1;
+            if (++tries > max) return NULL;   /* every ID is in use (Linux EAGAIN) */
+        } while (pid_lookup(number, ns));
+        chosen[ns->depth] = number;
+    }
     struct pid_identity* pid = (void*)page_alloc(); if (!pid) return NULL;
     pid->space = space; pid_namespace_retain(space); pid->references = 1;
-    for (struct pid_namespace* ns = space; ns; ns = ns->parent) pid->numbers[ns->depth] = ++ns->last;
+    for (struct pid_namespace* ns = space; ns; ns = ns->parent) pid->numbers[ns->depth] = ns->last = chosen[ns->depth];
     pid->next = identities; identities = pid; return pid;
 }
 void pid_publish(struct pid_identity* pid) {

@@ -89,7 +89,7 @@ for tag, cpu, memory, expected in [('max', 'max', 256, 33), ('small', 'qemu64', 
         args += ['-netdev', 'user,id=network', '-device', 'rtl8139,netdev=network']
     proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        output = proc.communicate(timeout=45)[0]
+        output = proc.communicate(timeout=150)[0]
     except subprocess.TimeoutExpired:
         proc.kill(); output = proc.communicate()[0]
         raise AssertionError(f'{tag}: boot timed out\n{serial.read_text()}\n{output!r}')

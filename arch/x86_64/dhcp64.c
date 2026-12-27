@@ -88,6 +88,16 @@ static void drop_lease(const char* why) {
     lease.bound = false; netdev_sync_legacy();
 }
 void native_dhcp_start(void) { if (enabled) restart(0); else state = STOPPED; }
+/* network.c (quiet network): when native_dhcp_poll has work next - the lease's renew/expiry while BOUND, the next
+ * transmission otherwise; ~0 when stopped or without a link (a carrier change counts as traffic there). */
+uint64_t native_dhcp_next_event(void) {
+    if (state == STOPPED || !(netdev_eth0 && netdev_running(netdev_eth0))) return ~0ULL;
+    if (state == BOUND) return lease.bound && expire_at < renew_at ? expire_at : renew_at;
+    uint64_t due = next_send;
+    if (lease.bound && expire_at < due) due = expire_at;
+    if (state == RENEWING && rebind_at < due) due = rebind_at;
+    return due;
+}
 bool native_dhcp_enabled(void) { return enabled; }
 void native_dhcp_enable(bool on) {
     if (on == enabled) return;

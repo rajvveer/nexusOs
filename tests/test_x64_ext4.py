@@ -38,6 +38,7 @@ ap.add_argument('--accel', default='both', choices=['tcg', 'whpx', 'both'])
 ap.add_argument('--linux', action='store_true')
 ap.add_argument('--no-scripts', action='store_true')
 ap.add_argument('--only', choices=['disk', 'writes', 'linuxmade', 'readonly', 'scripts'])
+ap.add_argument('--smp', type=int, default=1)   # CPUs of the guest (kabi3)
 args = ap.parse_args()
 WORK = args.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)
 
@@ -61,7 +62,7 @@ def digest(path):
 
 def boot(disk, accel, tag, timeout=240, memory=128, extra=()):
     serial = WORK / (tag + '.log'); serial.unlink(missing_ok=True)
-    cmd = [QEMU, *ACCEL[accel], '-m', str(memory), '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
+    cmd = [QEMU, *ACCEL[accel], '-smp', str(args.smp), '-m', str(memory), '-drive', f'file={OUT / "nexus64.img"},format=raw,if=floppy,readonly=on',
            '-drive', f'file={disk},format=raw,if=ide', '-boot', 'a', '-display', 'none', '-vga', 'none', '-device', 'virtio-vga',
            '-serial', f'file:{serial}', '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=4', *extra]
     t = time.time()

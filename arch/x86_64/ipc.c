@@ -74,8 +74,23 @@ struct unix_socket {
     struct packet *head, *tail;
     struct unix_socket* closing_next;
     unsigned queued; bool dgram_connected; struct unix_address dgram_peer;   /* unconnected SOCK_DGRAM */
+    uint32_t option_buffer[2], option_lowat, option_flags;   /* kabi3: generic SOL_SOCKET options (kept) */
 };
 struct socket_pair { struct unix_socket ends[2]; unsigned changing, closing_count; };
+/* ---- kabi3: connected SOCK_DGRAM / SOCK_SEQPACKET pairs are bounded as Linux bounds them by the sender's sk_sndbuf:
+ * each queued message charges its bytes plus an skb's overhead (truesize), so a full receiver makes the sender wait or
+ * get EAGAIN (and POLLOUT clears) instead of the kernel queueing without limit (LTP sendfile07). A message always fits an
+ * empty queue (larger ones than the buffer are not refused). Stream sockets keep their unbounded queues. ---- */
+#define UNIX_PACKET_CHARGE 768
+static uint64_t pair_charge(const struct unix_socket* receiver) {
+    uint64_t charge = 0;
+    for (const struct packet* p = receiver->head; p; p = p->next) charge += p->size - p->consumed + UNIX_PACKET_CHARGE;
+    return charge;
+}
+static uint64_t pair_limit(const struct unix_socket* sender) { return sender->option_buffer[0] ? sender->option_buffer[0] : 212992; }
+static bool pair_full(const struct unix_socket* sender, const struct unix_socket* receiver, uint64_t size) {
+    return sender->type != 1 && receiver->head && pair_charge(receiver) + size + UNIX_PACKET_CHARGE > pair_limit(sender);
+}
 struct binding { struct binding* next; struct unix_socket* socket; struct unix_address address; uint64_t inode; };
 static struct binding* bindings;
 static uint32_t autobind_sequence;
@@ -104,7 +119,7 @@ uint32_t ipc_ready(struct unix_socket* socket) {
     if (socket->type == 2 && socket->state == UNCONNECTED) return 4 | (socket->head || socket->read_closed ? 1 : 0) | (socket->error ? 8 : 0);
     if (socket->state == UNCONNECTED) return 4 | 16;
     struct unix_socket* peer = socket->peer;
-    uint32_t ready = 4;
+    uint32_t ready = peer && pair_full(socket, peer, 0) ? 0 : 4;   /* kabi3: no POLLOUT while the pair's queue is full */
     if (socket->head || socket->read_closed || !peer || peer->write_closed) ready |= 1;
     if (socket->read_closed || !peer || peer->write_closed) ready |= 0x2000;
     if (!peer || (socket->read_closed && socket->write_closed)) ready |= 16;
@@ -168,7 +183,8 @@ void ipc_mark(struct unix_socket* socket) {
             for (unsigned i = 0; i < p->rights_count; i++) fd_mark(p->rights[i]);
 }
 static int vectors_load(const struct message64* message, struct iovec64* vectors, uint64_t* total) {
-    if (message->count > MAX_IOV) return -22;
+    if (message->count > MAX_IOV) return -90;   /* kabi3: UIO_MAXIOV: EMSGSIZE (Linux __copy_msghdr) */
+    if (message->name && (int32_t)message->name_size < 0) return -22;   /* kabi3: a negative name length */
     if (message->count && !accessible(message->vectors, message->count * sizeof(*vectors), false)) return -14;
     if (message->count && copy_from_user(vectors, (void*)message->vectors, message->count * sizeof(*vectors))) return -14;
     *total = 0;
@@ -215,6 +231,14 @@ static int64_t send_vectors(struct unix_socket* socket, const struct iovec64* ve
     }
     for (uint64_t i = 0; i < count; i++) if (vectors[i].size && !accessible(vectors[i].address, vectors[i].size, false)) return -14;
     if (!total && socket->type == 1) return 0;
+    while (pair_full(socket, peer, total)) {   /* kabi3: a datagram/seqpacket pair's queue is full */
+        if (flags & DONTWAIT) return -11;
+        int error = task_wait_channel(peer); if (error) return error;
+        if (socket->write_closed || peer->read_closed || peer->closed) {
+            if (!(flags & NOSIGNAL)) signals_enqueue(signals_current(), 13, 0, task_visible_pid(task_pid()), task_kernel_uid(), 0, false);
+            return -32;
+        }
+    }
     struct packet* packet = (void*)page_alloc(); if (!packet) return -12;
     int accounting = reserve_rights(rights_count, &packet->owner);
     if (accounting) { packet_free(packet); return accounting; }
@@ -350,6 +374,7 @@ static int64_t receive_vectors(struct unix_socket* socket, const struct iovec64*
                 socket->head = packet->next; if (!socket->head) socket->tail = NULL;
                 if (socket->queued) socket->queued--;
                 packet_free(packet); task_wake_channel(socket);   /* a datagram sender may wait for queue room */
+                if (socket->type != 1 && socket->peer) event_source_changed(socket->peer, 4);   /* the sender is writable again */
             } else {
                 packet->consumed += wanted;
                 release_rights(packet);
@@ -509,6 +534,7 @@ static int address_load(uint64_t pointer, uint64_t size, struct unix_address* ad
 }
 static int address_output(uint64_t pointer, uint64_t size_pointer, const struct unix_address* address, bool copy) {
     if (!accessible(size_pointer, 4, true)) return -14;
+    if ((int32_t)uget32(size_pointer) < 0) return -22;   /* kabi3: Linux move_addr_to_user */
     uint32_t actual = address->length + 2, amount = uget32(size_pointer); if (amount > actual) amount = actual;
     if (amount && !accessible(pointer, amount, true)) return -14;
     if (copy) {
@@ -613,6 +639,18 @@ static int socket_accept(struct unix_socket* listener, uint64_t address, uint64_
     return fd;
 }
 static int socketpair_create(uint64_t domain, uint64_t type, uint64_t protocol, uint64_t address) {
+    if ((type & ~(0x80000ULL | 0x800ULL | 15ULL)) || (type & 15) >= 11) return -22;   /* kabi3: Linux checks the type before the family */
+    if (domain == 2 || domain == 10) {   /* kabi3: inet_create's protocol rules, then sock_no_socketpair (LTP socketpair01) */
+        unsigned kind = type & 15; bool known;
+        if (kind == 1) known = protocol == 0 || protocol == 6;
+        else if (kind == 2) known = protocol == 0 || protocol == 17 || protocol == 136 || protocol == (domain == 2 ? 1ULL : 58ULL);
+        else if (kind == 3) known = protocol && protocol < 256;
+        else return -94;
+        if (!known) return -93;
+        bool net_raw_capable(void);   /* netlink.c */
+        if (kind == 3 && !net_raw_capable()) return -1;
+        return -95;
+    }
     int kind = socket_type(domain, type, protocol); if (kind < 0) return kind;
     if (!accessible(address, 8, true)) return -14;
     struct socket_pair* pair = pair_create(kind); if (!pair) return -12;
@@ -648,14 +686,30 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
         if ((uint64_t)time[0] > (~0ULL - micros) / 1000000000ULL) return -22;
         *target = (uint64_t)time[0] * 1000000000ULL + micros; return 0;
     }
-    if (!get) {
-        if (r->rdx != 16 && r->rdx != 2) return -92;
+    if (!get && r->rdx != 16) {   /* kabi3: SOL_SOCKET options every Linux socket takes (sock_setsockopt) */
         if (r->r8 < 4) return -22;
         if (!accessible(r->r10, 4, false)) return -14;
-        /* AF_UNIX names remain exclusive. Go sets SO_REUSEADDR on all
-         * listeners, including local sockets which have no TIME_WAIT. */
-        if (r->rdx == 2) socket->reuse_address = uget32(r->r10) != 0;
-        else socket->pass_credentials = uget32(r->r10) != 0;
+        uint32_t v = uget32(r->r10);
+        switch (r->rdx) {
+        case 7: case 8: case 32: case 33:   /* SO_SNDBUF/SO_RCVBUF(FORCE): stored doubled, at least 4608/2304 */
+            if ((r->rdx == 32 || r->rdx == 33) && !credentials_capable(credentials_current(), NULL, 12)) return -1;
+            { uint64_t doubled = (uint64_t)(v > 0x7FFFFFFF / 2 ? 0x7FFFFFFF / 2 : v) * 2, minimum = r->rdx == 7 || r->rdx == 32 ? 4608 : 2304;
+              socket->option_buffer[r->rdx == 8 || r->rdx == 33] = (uint32_t)(doubled < minimum ? minimum : doubled); }
+            return 0;
+        case 18: socket->option_lowat = v ? v : 1; return 0;                     /* SO_RCVLOWAT */
+        case 2: case 9: case 12: case 34: case 6: case 5: case 15: case 47:   /* REUSEADDR KEEPALIVE PRIORITY PASSSEC BROADCAST DONTROUTE REUSEPORT BUSY_POLL */
+            { unsigned bit = r->rdx == 2 ? 1 : r->rdx == 9 ? 2 : r->rdx == 34 ? 4 : r->rdx == 6 ? 8 : r->rdx == 5 ? 16 : r->rdx == 15 ? 32 : 0;
+              if (r->rdx == 12 && v > 6 && !credentials_capable(credentials_current(), NULL, 12)) return -1;
+              if (r->rdx == 2) socket->reuse_address = v != 0;   /* AF_UNIX names stay exclusive: Go sets it on every listener */
+              if (bit) socket->option_flags = v ? socket->option_flags | bit : socket->option_flags & ~bit; }
+            return 0;
+        }
+        return -92;
+    }
+    if (!get) {
+        if (r->r8 < 4) return -22;
+        if (!accessible(r->r10, 4, false)) return -14;
+        socket->pass_credentials = uget32(r->r10) != 0;
         return 0;
     }
     if (!accessible(r->r8, 4, true)) return -14;
@@ -671,7 +725,13 @@ static int socket_option(struct unix_socket* socket, struct registers* r, bool g
         value[2] = socket->have_peer_credentials ? credentials_visible_id(socket->peer_credentials[2], true) : 0xFFFFFFFFU;
         size = 12; break;
     case 30: value[0] = socket->state == LISTENING; break;
-    case 7: case 8: value[0] = 212992; break; /* SO_SNDBUF/SO_RCVBUF: Linux default; queues here are not byte-limited */
+    case 7: case 8: value[0] = socket->option_buffer[r->rdx == 8] ? socket->option_buffer[r->rdx == 8] : 212992; break; /* SO_SNDBUF/SO_RCVBUF: Linux default; queues here are not byte-limited */
+    case 18: value[0] = socket->option_lowat ? socket->option_lowat : 1; break;
+    case 9: value[0] = (socket->option_flags & 2) != 0; break;
+    case 34: value[0] = (socket->option_flags & 4) != 0; break;
+    case 6: value[0] = (socket->option_flags & 8) != 0; break;
+    case 5: value[0] = (socket->option_flags & 16) != 0; break;
+    case 15: value[0] = (socket->option_flags & 32) != 0; break;
     case 38: break;
     case 39: value[0] = 1; break;
     default: return -92;

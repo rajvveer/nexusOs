@@ -154,6 +154,13 @@ static bool queue_bytes(struct netlink_socket* nl, const uint8_t* data, unsigned
     nl->tail = d; nl->count++; nl->queued += size;
     return true;
 }
+/* mqueue.c mq_notify(SIGEV_THREAD): glibc's 32-byte cookie as one datagram to its netlink socket (size 0: is it one). */
+int netlink_send_raw(struct open_file* description, const void* data, unsigned size) {
+    struct netlink_socket* nl = fd_object(description, &netlink_operations); if (!nl) return -9;
+    if (!size) return 0;
+    if (!queue_bytes(nl, data, size, true, false)) return -105;
+    wake(nl); return 0;
+}
 void nl_send(struct netlink_socket* nl, struct nl_builder* b) {
     if (b->overflow) return;
     nl_finish(b); queue_bytes(nl, b->buffer, b->used, !nl->dumping || nl->dump_first, true);   /* dump parts share datagrams */

@@ -109,6 +109,10 @@ int main(int argc, char** argv) {
         CHECK(pthread_create(&threads[0], NULL, last_thread, NULL) == 0);
         syscall(SYS_exit, 0); CHECK(0);
     }
+    if (argv[1][0] == 'f' && getpid() == 1) {   /* an init ignores SIG_DFL signals (Linux SIGNAL_UNKILLABLE): a child dies */
+        pid_t child = fork(); CHECK(child >= 0);
+        if (child) { int status; CHECK(waitpid(child, &status, 0) == child); _exit(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM ? 143 : 1); }
+    }
     if (argv[1][0] == 'g' || argv[1][0] == 'f') {
         CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
         CHECK(pthread_create(&threads[0], NULL, blocked_thread, NULL) == 0);

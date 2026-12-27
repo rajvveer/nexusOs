@@ -94,12 +94,15 @@ static void clear_queue(struct queued_signal* queue) {
     while (queue) { struct queued_signal* next = queue->next; entry_drop(queue); queue = next; }
 }
 void signals_disable_altstack(struct signal_state* state) { state->stack = (struct altstack){0, 2, 0, 0}; }
+void signals_block_all(struct signal_state* state) { state->mask = ~0ULL; }   /* io_uring workers (process.c) */
+void* signals_handlers_id(struct signal_state* state) { return state ? state->handlers : NULL; }   /* kcmp KCMP_SIGHAND (kabi3x.c) */
 bool signals_share_pending(struct signal_state* state, struct signal_state* source) {
     if (state->group->references != 1 || state->group->queue) panic("sharing nonempty signal group");
     if (source->group->references == 0xFFFFFFFFU) return false;
     page_free((uint64_t)state->group); state->group = source->group; state->group->references++; return true;
 }
 bool signals_masked(struct signal_state* state, unsigned number) { return number && (state->mask & (1ULL << (number - 1))); }
+unsigned signals_handler_references(struct signal_state* state) { return state && state->handlers ? state->handlers->references : 0; }   /* kabi3 */
 bool signals_has_handler(struct signal_state* state, unsigned number) { return number && number <= 64 && state->handlers->entries[number].handler > 1; }
 void signals_destroy(struct signal_state* state) {
     if (!state || state == active_signals || state == &boot_signals) panic("invalid signal context release");
@@ -371,6 +374,7 @@ static struct registers* deliver(struct registers* r, const struct info64* info)
         unsigned core = crashlog_user_signal(r, number, info->code, info->data[0]);
         user_termination_signal = number | core; user_result = 128 + number; return NULL;
     }
+    rseq_signal_deliver(r);   /* an interrupted rseq critical section restarts at its abort handler (kabi3.c) */
     uint64_t top = r->rsp;
     bool use_alt = (action.flags & SA_ONSTACK) && !(alternate.flags & 2) && !on_altstack(top);
     if (use_alt) top = alternate.sp + alternate.size;

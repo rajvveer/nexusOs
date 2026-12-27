@@ -359,6 +359,13 @@ int ext4_txn_begin(unsigned credits) {
         int error = ext4_txn_commit();
         if (!error && ext4_cache_free_buffers() < credits + 64 + buffer_count / 4) error = ext4_checkpoint();
         if (error) { txn_depth--; return error; }
+    } else if (ext4_quarantine_pressure()) {   /* kabi3: make quarantined frees allocatable again */
+        static unsigned pressure_checkpoints;   /* logged at 1, 2, 4, 8, ...: how often this path runs */
+        pressure_checkpoints++;
+        if (!(pressure_checkpoints & (pressure_checkpoints - 1))) ext4_log("[EXT4] quarantine pressure checkpoints ", "", pressure_checkpoints);
+        int error = ext4_txn_commit();
+        if (!error) error = ext4_checkpoint();
+        if (error) { txn_depth--; return error; }
     }
     return 0;
 }

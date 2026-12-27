@@ -11,6 +11,7 @@
 #define NEXUS_EXT4_SECOND_H
 /* ext4.c */
 #define ext4 ext4b
+#define ext4_quarantine_pressure ext4b_quarantine_pressure
 #define ext4_after_checkpoint ext4b_after_checkpoint
 #define ext4_after_commit ext4b_after_commit
 #define ext4_create ext4b_create

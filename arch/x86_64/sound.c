@@ -509,6 +509,13 @@ void sound_poll(void) {
     for (unsigned i = 0; i < SOUND_CARDS; i++) if (cards[i].present) { cur = &cards[i]; card_poll(); }
     cur = saved;
 }
+/* process.c: while a DMA engine runs, the boot CPU's pass (sound_poll) stays at every scheduler round. AC'97 is polled
+ * and its BDL reaches only as far as the mixer committed: a pass at most once a millisecond halted the bus master
+ * (perf3: test_x64_audio phase A at 21-29k frames/s instead of 44.1k). */
+bool sound_active(void) {
+    for (unsigned i = 0; i < SOUND_CARDS; i++) if (cards[i].present && (cards[i].mix_.engine || cards[i].cap_.engine)) return true;
+    return false;
+}
 static void card_poll(void) {
     uint64_t now = native_clock_ns();
     if (now < mix.next_poll_ns) return;

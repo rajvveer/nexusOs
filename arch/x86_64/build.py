@@ -289,14 +289,20 @@ def whpx_security_flags():
         return ''
 
 
+def whpx_irqchip():
+    """WHPX local APIC: 'on' = inside the hypervisor (timer interrupts within ~10 us instead of ~0.6 ms late, because QEMU
+    rounds its timers to host milliseconds; waking another CPU needs no round trip through QEMU: thread hand-over 18 -> 8 us,
+    loopback 45 -> 18 us; Unigine Heaven, Direct3D 11 on DXVK and Venus: 24-39 frames a second -> 64; Chrome cold start
+    5.6 -> 4.0 s). NEXUS_WHPX_APIC=0 goes back to QEMU's own. With 'on' the firmware offers no S3 (desktop_cpu_options): QEMU
+    exits at S3 entry ("WHPX: Unexpected VP exit code 4"), so Sleep is suspend-to-idle there (power.c pm_mem_is_deep)."""
+    return 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
+
+
 def desktop_cpu_options(force_tcg=False, vulkan=False):
     if not force_tcg and whpx_available():
-        # The hypervisor's local APIC instead of QEMU's: timer interrupts arrive within ~10 us instead of ~0.6 ms late
-        # (QEMU rounds its timers to host milliseconds), and waking another CPU is no round trip through QEMU (thread
-        # hand-over 18 -> 8 us, loopback 45 -> 18 us; Unigine Heaven, Direct3D 11 on DXVK and Venus: 24-39 frames a
-        # second -> 64). NEXUS_WHPX_APIC=0 goes back to QEMU's.
-        irqchip = 'off' if os.environ.get('NEXUS_WHPX_APIC') == '0' else 'on'
-        return ['-accel', 'whpx,kernel-irqchip=' + irqchip, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
+        irqchip = whpx_irqchip()
+        no_s3 = ['-global', 'ICH9-LPC.disable_s3=1', '-global', 'PIIX4_PM.disable_s3=1'] if irqchip == 'on' else []   # see whpx_irqchip
+        return ['-accel', 'whpx,kernel-irqchip=' + irqchip, *no_s3, '-cpu', 'qemu64,+rdrand' + host_cpu_flags() + whpx_security_flags()]
     return ['-cpu', 'max']
 
 
@@ -521,6 +527,8 @@ def build(debug=False):
         HERE / 'kabi_user.c', '-o', OUT / 'kabi_user.elf')  # Linux ABI conformance: timers, signalfd, pidfd, clone3 (tests/test_x64_kabi.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kabi2_user.c', '-o', OUT / 'kabi2_user.elf')  # SysV IPC, Landlock, mount API, fdinfo, RLIMIT_SIGPENDING (tests/test_x64_kabi.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'kabi3_user.c', '-o', OUT / 'kabi3_user.elf')  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kguard_user.c', '-o', OUT / 'kguard_user.elf')  # kguard oops containment (tests/test_x64_kguard.py)
     for program in ('stab_user', 'nexus_bugreport', 'fuzz_user'):  # watchdog/crash-log/debug-kernel campaign (tests/test_x64_stab.py); bug report collector; fuzzing (tests/test_x64_fuzz.py)
@@ -655,7 +663,7 @@ def build(debug=False):
     for source in ('storage_alloc', 'scsi', 'usbstorage', 'blkdev_node', 'mount', 'fatfs', 'fsprobe', 'console_prompt', 'osinstall', 'loop', 'iso9660', 'exfat', 'fuse', 'keyring', 'aes', 'sha256', 'argon2', 'luks', 'cryptroot', 'crypttab', 'keymaps', 'lvm_boot', 'md', 'dm'):  # storage: SCSI disks over USB Bulk-Only/UAS
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(nasm, '-f', 'elf64', HERE / 'aes_ni.asm', '-o', OUT / 'aes_ni.o'); drivers.append(OUT / 'aes_ni.o')  # dm-crypt AES-NI
-    for source in ('swap', 'reclaim', 'blockio'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL
+    for source in ('swap', 'reclaim', 'blockio', 'perfprof'):  # swap areas and cache, page reclaim, kswapd, OOM killer (swap.h); disk waits without the BKL; perf.prof profiler
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'netlink.c', '-o', OUT / 'netlink.o')  # AF_NETLINK, SIOCGIF* ioctls, /proc/net (Wine nsiproxy)
     drivers.append(OUT / 'netlink.o')
@@ -663,7 +671,7 @@ def build(debug=False):
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr', 'random', 'watchdog', 'crashlog', 'lockdep', 'memdebug'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR; random numbers (random.h); lockup watchdog; persistent crash log; debug-kernel checks (kdebug.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
+    for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi', 'iouring', 'kabi3', 'mqueue', 'kabi3x', 'aio'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl; io_uring, rseq, statmount, mqueue, AIO
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     make(zig, *flags, '-c', HERE / 'seat.c', '-o', OUT / 'seat.o'); drivers.append(OUT / 'seat.o')  # the seat's console user (device access)
     for source in ('ata', 'fat32', 'string', 'rtc', 'pci', 'net', 'arp', 'ip', 'icmp', 'udp', 'tcp', 'firewall'):
@@ -750,7 +758,8 @@ def build(debug=False):
         'put', OUT / 'events_user.elf', 'bin/events64',
         'put', OUT / 'namespaces_user.elf', 'bin/namespaces64',
         'put', OUT / 'unix_user.elf', 'bin/unix64',
-        'put', OUT / 'runtime/COPYRIGHT.glibc', 'share/licenses/glibc.txt']
+        'put', OUT / 'runtime/COPYRIGHT.glibc', 'share/licenses/glibc.txt',
+        'put', OUT / 'runtime/COPYRIGHT.libgcc', 'share/licenses/libgcc.txt']   # kabi3 r3: libgcc_s.so.1 (runtime.py)
     for library in runtime.LIBRARIES:
         install += ['put', OUT / 'runtime' / library, 'lib/x86_64-linux-gnu/' + library]
     install += ['put', OUT / 'runtime/ld-linux-x86-64.so.2', 'lib64/ld-linux-x86-64.so.2']
@@ -764,6 +773,7 @@ def build(debug=False):
         'put', OUT / 'nsfs_user.elf', 'bin/nsfs64',  # nsfs magic links + setns (tests/test_x64_nsfs.py)
         'put', OUT / 'kabi_user.elf', 'bin/kabi64',  # Linux ABI conformance (tests/test_x64_kabi.py)
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
+        'put', OUT / 'kabi3_user.elf', 'bin/kabi3',  # io_uring, rseq, mqueue, openat2, splice, statmount (tests/test_x64_kabi3.py)
         'put', OUT / 'kguard_user.elf', 'bin/kguard64',  # kguard oops containment (tests/test_x64_kguard.py)
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
         'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
