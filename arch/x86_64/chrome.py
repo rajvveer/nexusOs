@@ -2,6 +2,9 @@
 
 This is a development bootstrap, not proof of the final in-OS installation flow.
 No package maintenance script, external kernel, init system or daemon is run.
+
+    python -I chrome.py             everything, on out/chrome64.img
+    python -I chrome.py --runtime   only the Debian libraries (out/chrome-root), which the desktop is built with
 """
 from pathlib import Path, PurePosixPath
 from concurrent.futures import ThreadPoolExecutor
@@ -12,10 +15,11 @@ import json
 import posixpath
 import re
 import shutil
-import subprocess
+import sys
 import tarfile
 import urllib.parse
-import urllib.request
+_debmirror_spec = importlib.util.spec_from_file_location('debmirror', Path(__file__).resolve().parent / 'debmirror.py')
+debmirror = importlib.util.module_from_spec(_debmirror_spec); _debmirror_spec.loader.exec_module(debmirror)   # Debian's mirror, then its archive
 _nexus_paths_spec = importlib.util.spec_from_file_location('nexus_paths', Path(__file__).resolve().parent / 'nexus_paths.py')
 nexus_paths = importlib.util.module_from_spec(_nexus_paths_spec); _nexus_paths_spec.loader.exec_module(nexus_paths)   # data locations
 
@@ -44,7 +48,7 @@ def fetch(package):
         if cached:
             shutil.copyfile(cached, temporary)
         else:
-            with urllib.request.urlopen(package['url'], timeout=60) as response, temporary.open('wb') as f:
+            with debmirror.open(package['url']) as response, temporary.open('wb') as f:
                 received = 0
                 while block := response.read(1024 * 1024):
                     received += len(block)
@@ -92,8 +96,9 @@ def module(name, path):
     result = importlib.util.module_from_spec(spec); spec.loader.exec_module(result); return result
 
 
-def main():
+def main(runtime=False):
     packages = json.loads((HERE / 'chrome-lock.json').read_text())
+    if runtime: packages = [p for p in packages if p['name'] != 'google-chrome-stable']
     CACHE.mkdir(parents=True, exist_ok=True); TREE.mkdir(parents=True, exist_ok=True)
     print('Verifying', len(packages), 'application/library archives', flush=True)
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -118,6 +123,7 @@ def main():
                     if target.startswith('/'): target = target.lstrip('/')
                     elif member.issym(): target = posixpath.join(posixpath.dirname(name), target)
                     links[name] = safe_name(posixpath.normpath(target))
+    if runtime: print('Debian runtime libraries:', len(regular), 'files in', TREE, flush=True); return
     def resolve(name, seen=None):
         seen = set() if seen is None else seen
         if name in seen: raise ValueError('Cyclic package symlink: ' + name)
@@ -137,14 +143,13 @@ def main():
     installed['lib/ld-linux-x86-64.so.2'] = installed[loader]
     by_name = {}
     for name in installed: by_name.setdefault(PurePosixPath(name).name, name)
-    readelf = ROOT / 'tools/i686-elf/bin/i686-elf-readelf.exe'
+    needed = module('chrome_elfneeded', HERE / 'elfneeded.py').needed
     queue = ['opt/google/chrome/chrome']; checked = set()
     while queue:
         name = queue.pop()
         if name in checked: continue
         checked.add(name)
-        output = subprocess.check_output([str(readelf), '-d', str(installed[name])], text=True)
-        for dependency in re.findall(r'Shared library: \[(.*?)\]', output):
+        for dependency in needed(installed[name]):
             if dependency not in by_name: raise ValueError(name + ' requires missing ' + dependency)
             queue.append(by_name[dependency])
     print('PASS Chrome dependency closure:', len(checked), 'ELF images', flush=True)
@@ -168,4 +173,4 @@ if __name__ == '__main__':
         try: safe_name(bad)
         except ValueError: continue
         raise AssertionError('Unsafe archive path accepted')
-    main()
+    main('--runtime' in sys.argv[1:])

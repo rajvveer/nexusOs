@@ -1,11 +1,13 @@
 """Pinned amd64 RAR runtime. Return guest paths for overlay_stage without touching any disk image."""
 import hashlib
+import importlib.util
 import io
 import os
 from pathlib import Path
 import tarfile
 import tempfile
-import urllib.request
+_debmirror_spec = importlib.util.spec_from_file_location('debmirror', Path(__file__).resolve().parent / 'debmirror.py')
+debmirror = importlib.util.module_from_spec(_debmirror_spec); _debmirror_spec.loader.exec_module(debmirror)   # Debian's mirror, then its archive
 
 OUT = Path(__file__).resolve().parent / 'out'
 LIB = 'lib/x86_64-linux-gnu/'
@@ -56,7 +58,7 @@ def fetch(cache, urls, length, checksum):
         return data
     for url in urls:
         try:
-            with urllib.request.urlopen(url, timeout=25) as response:
+            with debmirror.open(url, timeout=25) as response:
                 data = response.read(length + 1)
             if len(data) != length or hashlib.sha256(data).hexdigest() != checksum:
                 raise ValueError(f'Unexpected checksum for {url}')

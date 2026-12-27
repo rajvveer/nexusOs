@@ -1,9 +1,11 @@
 """Fetch verified application runtime libraries; never install or boot an external OS."""
 from pathlib import Path
 import hashlib
+import importlib.util
 import io
 import tarfile
-import urllib.request
+_debmirror_spec = importlib.util.spec_from_file_location('debmirror', Path(__file__).resolve().parent / 'debmirror.py')
+debmirror = importlib.util.module_from_spec(_debmirror_spec); _debmirror_spec.loader.exec_module(debmirror)   # Debian's mirror, then its archive
 
 ROOT = Path(__file__).resolve().parents[2]
 URL = 'https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u4_amd64.deb'
@@ -31,7 +33,7 @@ def fetch(url, sha256, directory):
         if not cache.exists():
             cache.parent.mkdir(parents=True, exist_ok=True)
             temporary = cache.with_suffix('.part')
-            with urllib.request.urlopen(url, timeout=60) as response, temporary.open('wb') as output:
+            with debmirror.open(url) as response, temporary.open('wb') as output:
                 while block := response.read(1024 * 1024): output.write(block)
             temporary.replace(cache)
     data = cache.read_bytes()
