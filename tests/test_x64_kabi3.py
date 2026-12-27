@@ -47,7 +47,8 @@ fatput = module('fatput', ROOT / 'userland/fatput.py')
 ext4lib = module('ext4lib', ROOT / 'userland/ext4lib.py')
 EXPECT = [
     '[64] KABI3 PASS: io_uring setup', '[64] KABI3 PASS: io_uring files', '[64] KABI3 PASS: io_uring poll',
-    '[64] KABI3 PASS: io_uring net', '[64] KABI3 PASS: io_uring misc', '[64] KABI3 PASS: exec from a multithreaded process',
+    '[64] KABI3 PASS: io_uring net', '[64] KABI3 PASS: io_uring misc', '[64] KABI3 PASS: io_uring in a Landlock sandbox',
+    '[64] KABI3 PASS: exec from a multithreaded process',
     '[64] KABI3 PASS: rseq: glibc registration', '[64] KABI3 PASS: rseq: preemption', '[64] KABI3 PASS: rseq raw',
     '[64] KABI3 PASS: POSIX message queues', '[64] KABI3 PASS: openat2', '[64] KABI3 PASS: splice',
     '[64] KABI3 PASS: statmount/listmount', '[64] KABI3 PASS: kernel.io_uring_disabled',
@@ -93,7 +94,8 @@ for tag, smp, root in CASES:
     problems = []
     if process.returncode != 33: problems.append(f'exit code {process.returncode}')
     problems += [f'forbidden: {bad}' for bad in FORBIDDEN if bad in log]
-    problems += [f'missing: {text}' for text in EXPECT if text not in log]
+    wanted = [f'[64] KABI3 ALL PASSED ({who})' for who in ('user', 'root')] + ['[64] KABI3 CAMPAIGN PASSED'] if area else EXPECT
+    problems += [f'missing: {text}' for text in wanted if text not in log]
     if root == 'ext4' and '[64] PASS native ATA/ext4 root mount' not in log: problems.append('no ext4 root')
     if problems:
         print(f'FAIL {tag}: ' + '; '.join(problems)); print(log[-3000:]); failed.append(tag); continue

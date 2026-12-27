@@ -346,7 +346,10 @@ static void fragment_input(struct netdev* dev, const uint8_t* p, unsigned length
         q->first_seen = true;
     }
     if (!q->last_seen || !q->first_seen || q->received != q->total) return;
-    unsigned whole = q->unfragmentable_length + q->total;
+    /* the lengths add up; the pieces must also lie end to end: one that came before the last fragment may reach beyond the total */
+    unsigned whole = q->unfragmentable_length + q->total, at = 0;
+    for (struct fragment6* g = q->fragments; g; g = g->next) { if (g->offset != at) break; at += g->length; }
+    if (at != q->total) goto discard;
     if (whole - 40 > 65535) goto discard;
     uint8_t* packet = (void*)arena_alloc(whole); if (!packet) goto discard;
     memcpy(packet, q->unfragmentable, q->unfragmentable_length);

@@ -485,11 +485,12 @@ static void area_release(struct vm_area* area) {
     disk_orphan_collect();
 }
 static int sync_mappings(uint64_t start, uint64_t end) {
-    for (struct vm_area* a = areas; a && a->start < end; a = a->next) {
-        if (!a->shared || !a->memory || !a->memory->disk_backed || a->end <= start || a->start >= end) continue;
+    for (struct vm_area* a = areas; a && a->start < end;) {
+        if (!a->shared || !a->memory || !a->memory->disk_backed || a->end <= start || a->start >= end) { a = a->next; continue; }
         uint64_t begin = a->start > start ? a->start : start, stop = a->end < end ? a->end : end;
         int error = memory_file_sync(a->memory, a->offset + begin - a->start, a->offset + stop - a->start);
-        if (error) return error;
+        if (error || stop >= end) return error;
+        for (a = areas; a && a->end <= stop; a = a->next) ;   /* another thread may have changed the mappings meanwhile */
     }
     return 0;
 }
@@ -662,12 +663,14 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
     bool partial_image_page = a->image_segment && (offset < a->image_begin || offset + PAGE > a->image_end);
     if (a->memory && !partial_image_page) {
         if (offset >= a->memory->size) return false;
-        uint64_t yields = task_yields();
-        uint64_t backing = memory_file_page(a->memory, offset / PAGE, true);
+        uint64_t yields = task_yields(); struct memory_file* file = a->memory;
+        memory_file_retain(file);   /* the read may wait for a FUSE daemon, and another thread may unmap the area meanwhile */
+        uint64_t backing = memory_file_page(file, offset / PAGE, true); bool failed = !backing && memory_file_read_failed();
+        bool slept = task_yields() != yields; memory_file_release(file);
         /* No memory for the cache page: reclaim and retry (also when another CPU freed memory meanwhile); a read error is
          * SIGBUS. Failing a valid fault under pressure killed processes (SIGSEGV) instead of waiting for reclaim. */
-        if (!backing) { if (memory_file_read_failed()) return false; if (reclaim_low()) reclaim_direct(1); return !task_exiting(); }
-        if (task_yields() != yields) return true;   /* it slept (swapped shared memory): the tables may have changed */
+        if (!backing) { if (failed) return false; if (reclaim_low()) reclaim_direct(1); return !task_exiting(); }
+        if (slept) return true;   /* (a disk, a daemon, swapped shared memory): the tables may have changed */
         uint64_t frame = backing, flags = page_flags(a->prot);
         if (!a->shared && write) {
             bool retry = false; frame = vm_user_frame(&retry); if (!frame) return retry;
@@ -691,8 +694,11 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
         if (end > begin) {
             if (a->image_memory) memcpy(data + begin - offset, a->image_memory + begin, end - begin);
             else if (a->memory) {
-                uint64_t backing = memory_file_page(a->memory, offset / PAGE, true);
-                if (!backing) { page_free(frame); if (memory_file_read_failed()) return false; if (reclaim_low()) reclaim_direct(1); return !task_exiting(); }
+                uint64_t yields = task_yields(); struct memory_file* file = a->memory; memory_file_retain(file);
+                uint64_t backing = memory_file_page(file, offset / PAGE, true); bool failed = !backing && memory_file_read_failed();
+                bool slept = task_yields() != yields; memory_file_release(file);
+                if (!backing) { page_free(frame); if (failed) return false; if (reclaim_low()) reclaim_direct(1); return !task_exiting(); }
+                if (slept) { page_free(frame); return true; }   /* the page is in the cache now: map it as the area is then */
                 memcpy(data + begin - offset, (uint8_t*)phys_to_virt(backing) + begin - offset, end - begin);
             }
             else if (!page_file_read(&a->file, (uint32_t)begin, (uint32_t)(end - begin), data + begin - offset)) {
@@ -796,15 +802,87 @@ static bool copy_into(uint64_t root, uint64_t va, const void* data, uint64_t n) 
     }
     return true;
 }
+/* One user page for a system call's handler (accessible(), a fault inside a user copy). The handler keeps pointers that
+ * only the big lock protects, so the lock is not let go for the disk (blockio.c) nor for memory: when none is free the
+ * access fails, and native_dispatch waits for the page once the handler is done and runs the call again. */
+static bool page_resolve_held(uint64_t page, bool write) {
+    uint64_t before = task_starved(); bool io_free = task_io_free(), outer = task_set_user_access(true);
+    task_set_starved(0);
+    bool ok = page_resolve(page, write, false), starved = task_starved() != 0;   /* reclaim.c reclaim */
+    task_set_user_access(outer); task_set_io_free(io_free);
+    task_set_starved(starved ? (page & ~(PAGE - 1)) | 2 | (write ? 1 : 0) : before);
+    return ok && !starved;
+}
+/* Bring user pages in where nothing is held: a disk read or a wait for memory lets other tasks run, as a fault in user
+ * mode does. Ends at the first page that cannot be had; the access itself then decides what that means. */
+bool user_touch(uint64_t a, uint64_t n, bool write) {
+    if (!n || !user_range(a, n)) return false;
+    for (uint64_t page = a & ~(PAGE - 1), end = a + n; page < end; page += PAGE)
+        for (unsigned attempt = 0; ; attempt++) {
+            uint64_t need = PRESENT | USER | (write ? WRITE : 0), *slot = pte(process_root, page, false);
+            if (slot && (*slot & need) == need) break;
+            if (attempt == 4096 || task_exiting() || !page_resolve(page, write, false)) return false;
+        }
+    return true;
+}
+/* A system call's arguments before its handler starts: the pages it will use that are not in memory (a file's, swapped
+ * ones; any missing page while memory is short) come in now, with the big lock let go for the disk. Fresh anonymous
+ * memory needs no wait and is left to the handler. The arguments may be anything, so nothing here is an error. */
+#define TOUCH_BYTES (64ULL << 20)
+static void touch_range(uint64_t a, uint64_t n, bool write) {
+    if (!n || !user_range(a, 1)) return;
+    if (n > TOUCH_BYTES) n = TOUCH_BYTES;
+    if (n > USER_END - a) n = USER_END - a;
+    struct vm_area* area = NULL;
+    for (uint64_t page = a & ~(PAGE - 1), end = a + n; page < end; page += PAGE) {
+        uint64_t *slot = pte(process_root, page, false), entry = slot ? *slot : 0;
+        if (entry & PRESENT) continue;
+        if (!area || page < area->start || page >= area->end) { area = area_find(page); if (!area) return; }
+        if (!area->memory && !area->file_backed && !area->image_segment && !swap_entry_is(entry) && !memory_pressure()) continue;
+        if (!user_touch(page, 1, write)) return;
+        area = NULL;   /* it may have slept */
+    }
+}
+static void touch_vectors(uint64_t vectors, uint64_t count, bool write) {
+    uint64_t left = TOUCH_BYTES;
+    if (count > 1024) return;
+    touch_range(vectors, count * 16, false);
+    for (uint64_t i = 0; i < count && left; i++) {
+        uint64_t v[2]; if (!user_range(vectors + i * 16, 16) || copy_from_user(v, (const void*)(vectors + i * 16), 16)) return;
+        if (v[1] > left) v[1] = left;
+        touch_range(v[0], v[1], write); left -= v[1];
+    }
+}
+static void touch_message(uint64_t message, bool write) {   /* struct msghdr */
+    uint64_t m[6]; touch_range(message, 56, false);
+    if (!user_range(message, 56) || copy_from_user(m, (const void*)message, 48)) return;
+    touch_range(m[0], (uint32_t)m[1] > 128 ? 128 : (uint32_t)m[1], write); touch_range(m[4], m[5] > 65536 ? 65536 : m[5], write);
+    touch_vectors(m[2], m[3], write);
+}
+static void touch_arguments(const struct registers* r) {
+    switch (r->rax) {
+    case 0: case 17: case 45: touch_range(r->rsi, r->rdx, true); return;    /* read, pread64, recvfrom */
+    case 1: case 18: case 44: touch_range(r->rsi, r->rdx, false); return;   /* write, pwrite64, sendto */
+    case 19: case 295: case 327: touch_vectors(r->rsi, r->rdx, true); return;    /* readv, preadv(2) */
+    case 20: case 296: case 328: touch_vectors(r->rsi, r->rdx, false); return;   /* writev, pwritev(2) */
+    case 46: case 47: touch_message(r->rsi, r->rax == 47); return;               /* sendmsg, recvmsg */
+    case 299: case 307:   /* recvmmsg, sendmmsg */
+        for (uint64_t i = 0; i < (uint32_t)r->rdx && i < 32; i++) touch_message(r->rsi + i * 64, r->rax == 299);
+        return;
+    }
+    const uint64_t arguments[6] = {r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9};
+    for (unsigned i = 0; i < 6; i++)   /* what looks like an address: its page, and the next one for a structure at the end */
+        if (arguments[i] >= 1ULL << 32 && arguments[i] < USER_END) touch_range(arguments[i], 256, false);
+}
 bool accessible(uint64_t a, uint64_t n, bool writable) {
     if (!user_range(a, n)) return false;
-    uint64_t end = a + n;
+    uint64_t end = a + n; bool held = task_in_call();
     for (uint64_t page = a & ~(PAGE - 1); page < end; page += PAGE) {
         uint64_t need = PRESENT | USER | (writable ? WRITE : 0);
         for (unsigned attempt = 0; ; attempt++) {   /* swap-in, then COW; direct reclaim asks for a retry (each one slept) */
             uint64_t* slot = pte(process_root, page, false);
             if (slot && (*slot & need) == need) break;
-            if (attempt == 4096 || task_exiting() || !page_resolve(page, writable, false)) return false;
+            if (attempt == 4096 || task_exiting() || !(held ? page_resolve_held(page, writable) : page_resolve(page, writable, false))) return false;
         }
     }
     return true;
@@ -825,6 +903,8 @@ static uint64_t present_pages(uint64_t physical, unsigned level, uint64_t base) 
  * copy of the page, which stays read-only; shared read-only and PROT_NONE mappings refuse. Returns the bytes copied. */
 int64_t space_access(struct address_space* space, uint64_t address, void* buffer, uint64_t count, bool write) {
     if (!space || space == &kernel_space) return 0;
+    bool call = task_in_call(), io_free = task_io_free(), outer = task_set_user_access(call);   /* a handler's access, as page_resolve_held */
+    task_set_starved(0);
     block_io_barrier();   /* faults below may read files: no other task may be inside a disk wait (blockio.c) */
     space_retain(space);   /* a fault may sleep on the disk while the last task of that space exits */
     bool locked = space_lock_other(space); struct address_space* saved = active_space; uint64_t done = 0;
@@ -837,7 +917,7 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
         for (unsigned attempt = 0; (!slot || (*slot & need) != need) && attempt < 4096 && !task_exiting(); attempt++) {
             active_space = space; bool ok = page_resolve(page, write && !force, false); active_space = saved;   /* fault in there */
             slot = pte(space->root, page, false);
-            if (!ok) break;
+            if (!ok || task_starved()) break;
         }
         if (!slot || (*slot & need) != need) break;
         if (*slot & MMIO) break;   /* possibly outside the direct map (a framebuffer above 4 GiB) */
@@ -851,6 +931,7 @@ int64_t space_access(struct address_space* space, uint64_t address, void* buffer
         done += part;
     }
     if (locked) spin_release(&space->vm_lock);
+    task_set_user_access(outer); task_set_starved(0); if (call) task_set_io_free(io_free);
     space_release(space);
     return (int64_t)done;
 }
@@ -1138,7 +1219,12 @@ struct filesystem_state* filesystem_current(void) { return active_filesystem; }
 void filesystem_activate(struct filesystem_state* state) { active_filesystem = state ? state : &initial_filesystem; }
 unsigned filesystem_umask(void) { return active_filesystem->umask; }
 unsigned filesystem_exchange_umask(unsigned mask) { unsigned old = active_filesystem->umask; active_filesystem->umask = mask; return old; }
-struct open_file* filesystem_directory(struct filesystem_state* state, bool root) { return root ? state->root : state->cwd; }
+static bool call_keep(struct open_file* f);
+/* The root or working directory; another thread's chdir (CLONE_FS) or another process may replace it while a call sleeps. */
+struct open_file* filesystem_directory(struct filesystem_state* state, bool root) {
+    struct open_file* f = root ? state->root : state->cwd;
+    return !f || (state == active_filesystem && state->references <= 1) || call_keep(f) ? f : NULL;
+}
 const char* filesystem_path(struct filesystem_state* state, bool root) {
     struct open_file* dir = filesystem_directory(state, root); return dir ? dir->path : "/";
 }
@@ -1190,14 +1276,44 @@ static struct open_file* descriptor_in(struct descriptor_table* table, uint64_t 
     return f && f->open && f->table == table && (uint64_t)f->fd == fd ? f : NULL;
 }
 static struct open_file* descriptor_get(uint64_t fd) { return descriptor_in(active_descriptors, fd); }
-static struct open_file* file_get(uint64_t fd) {
+static struct open_file* file_peek(uint64_t fd) {
     if ((uint32_t)fd - IOURING_FIXED_FD < 2) return iouring_fixed_file(fd);   /* iouring.c: the request's (registered) file */
     struct open_file* f = descriptor_get(fd); return f && f->description ? f->description : f;
+}
+struct open_file* fd_peek(uint64_t fd) { return file_peek(fd); }
+/* A description that a system call looked up stays until the call has returned (Linux fdget): the call may sleep, and
+ * another thread that closes the descriptor meanwhile would free it. The entries are pins; a call uses few descriptors. */
+static bool gc_pending;
+static struct open_file** call_file(struct call_files* c, unsigned i) { return i < 6 ? &c->few[i] : &c->more[i - 6]; }
+static bool call_keep(struct open_file* f) {
+    struct call_files* c = task_in_call() ? task_call_files() : NULL; if (!c) return true;
+    for (unsigned i = c->count, seen = 0; i && seen < 4; seen++) if (*call_file(c, --i) == f) return true;
+    if (c->count >= 6 && c->count - 6 >= c->room) {
+        uint32_t room = c->room ? c->room * 2 : 58; struct open_file** more = kalloc((uint64_t)room * 8); if (!more) return false;
+        if (c->more) { memcpy(more, c->more, (uint64_t)c->room * 8); kfree(c->more, (uint64_t)c->room * 8); }
+        c->more = more; c->room = room;
+    }
+    fd_pin(f); *call_file(c, c->count++) = f; return true;
+}
+void fd_call_end(unsigned mark) {
+    struct call_files* c = task_call_files();
+    while (c && c->count > mark) {
+        struct open_file* f = *call_file(c, --c->count);
+        if (f->references == 1) { fd_unpin(f); continue; }   /* closed meanwhile: its teardown is ours, and may sleep */
+        f->references--; f->kernel_references--;
+        if (f->kind == FD_SOCKET && !f->open && ipc_rights_inflight()) gc_pending = true;   /* perhaps only in flight now */
+    }
+    if (c && !mark && c->more) { struct open_file** more = c->more; uint32_t room = c->room; c->more = NULL; c->room = 0; kfree(more, (uint64_t)room * 8); }
+}
+static struct open_file* file_get(uint64_t fd) {
+    struct open_file* f = file_peek(fd);
+    return !f || active_descriptors->references == 1 || call_keep(f) ? f : NULL;   /* one user: nobody else can close it */
 }
 struct open_file* fd_lookup(uint64_t fd) { return file_get(fd); }
 struct open_file* fd_lookup_table(struct descriptor_table* table, uint64_t fd) {
     if (!table) return NULL;
-    struct open_file* f = descriptor_in(table, fd); return f && f->description ? f->description : f;
+    struct open_file* f = descriptor_in(table, fd); if (f && f->description) f = f->description;
+    return !f || (table == active_descriptors && table->references == 1) || call_keep(f) ? f : NULL;
 }
 int fd_next_number(struct descriptor_table* table, uint32_t minimum) {
     int result = -1;
@@ -1444,7 +1560,6 @@ static bool collect_after(struct open_file* entry) {
     struct open_file* d = entry && entry->description ? entry->description : entry;
     return !d || d->kind == FD_SOCKET || d->kind == FD_EPOLL;
 }
-static bool gc_pending;
 void native_gc_poll(void) {
     static uint64_t last; uint64_t now;
     if (block_io_defer()) return;   /* closing a description may write: not while a disk wait sleeps */
@@ -1774,7 +1889,7 @@ static int lock_populate(uint64_t start, uint64_t end, bool ignore_errors) {
             cursor = next->start; continue;
         }
         if (!a->prot || lock_special(a)) { cursor = a->end; continue; }
-        if (!accessible(cursor, 1, false) && !ignore_errors) return -12;
+        if (!user_touch(cursor, 1, false) && !ignore_errors) return -12;
         cursor += PAGE;
     }
     return 0;
@@ -2149,8 +2264,27 @@ static void flush_main(void) {
         kernel_lock_release();
     }
 }
+/* Files of a FUSE daemon (only their mappings leave dirty pages behind: write(2) writes through) have a flusher of their
+ * own, as every backing device has on Linux: it sleeps until the daemon answers, and nobody else waits with it. */
+static int daemon_flush_channel;
+static volatile int daemon_flush_wanted;   /* 1: look after them again, 2: write them now */
+static bool daemon_flush_timed;            /* it looks again within a second anyway */
+static void daemon_flush_main(void) {
+    for (;;) {
+        task_kernel_sleep_unless(&daemon_flush_channel, daemon_flush_timed ? native_clock_ns() + 1000000000ULL : 0, &daemon_flush_wanted);
+        kernel_lock_acquire(); block_io_barrier();
+        bool now = __atomic_exchange_n(&daemon_flush_wanted, 0, __ATOMIC_SEQ_CST) == 2;
+        memory_file_sync_daemons(0, now ? 0 : 3000000000ULL, false);
+        daemon_flush_timed = memory_file_daemons_dirty() != 0;
+        kernel_lock_release();
+    }
+}
+void native_daemon_flush(bool now) {
+    if (daemon_flush_wanted == 2 || (!now && (daemon_flush_wanted || daemon_flush_timed))) return;
+    __atomic_store_n(&daemon_flush_wanted, now ? 2 : 1, __ATOMIC_SEQ_CST); task_wake_channel(&daemon_flush_channel);
+}
 static void flush_init(void) {   /* at boot, with kswapd: permanent, part of the ownership checks' baseline */
-    if (!(flush_thread = task_kernel_thread(flush_main, "flush"))) say("[64] WRITEBACK no memory for the flush thread\n");
+    if (!(flush_thread = task_kernel_thread(flush_main, "flush")) || !task_kernel_thread(daemon_flush_main, "flush-fuse")) say("[64] WRITEBACK no memory for the flush thread\n");
 }
 void native_writeback_poll(bool idle) {
     if (flush_wanted) { task_wake_channel(&flush_channel); return; }   /* again: it may have been about to sleep */
@@ -2167,7 +2301,7 @@ static void file_sync_all(void) {
     uint64_t start = native_clock_ns();
     uint64_t pieces = memory_file_dirty_total() / (FLUSH_PIECE / PAGE) + 2 * memory_file_dirty_files();   /* a busy writer must not hold it up for ever */
     if (disk_posix()) while (pieces-- && memory_file_writeback_slice(false, native_clock_ns() - start, FLUSH_PIECE, FLUSH_SLICE_NS)) block_io_breathe();
-    memory_file_writeback(true, 0, ~0ULL); block_flush_all();
+    memory_file_sync_daemons(0, 0, true); memory_file_writeback(true, 0, ~0ULL); block_flush_all();
 }
 static int64_t memory_core(uint64_t address, uint64_t length, uint64_t vector) { return vm_mincore(address, length, vector); }
 static int memory_sync(uint64_t address, uint64_t length, uint64_t flags) {
@@ -2404,7 +2538,7 @@ static const char* path_alias_back(const char* path) {   /* the covered director
 static int resolve_path(char* path, bool follow_final, struct open_file* base, struct open_file** bound) {
     if (!path[0]) return -2;
     if (bound) *bound = NULL;
-    struct open_file* anchor = path[0] == '/' ? active_filesystem->root : base ? base : active_filesystem->cwd;
+    struct open_file* anchor = path[0] != '/' && base ? base : filesystem_directory(active_filesystem, path[0] == '/');
     char pending[FAT32_PATH_MAX], out[FAT32_PATH_MAX]; strcpy(pending, path); strcpy(out, anchor ? anchor->path : "/");
     bool proc_tree = anchor && mount_detached_proc(anchor);
     if (proc_tree) {
@@ -2428,7 +2562,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
             while (count > 1 && out[count - 1] != '/') count--;
             if (count > 1) count--;
             out[count] = 0; anchor = NULL;
-            if (!strcmp(out, filesystem_path(active_filesystem, true))) anchor = active_filesystem->root;
+            if (!strcmp(out, filesystem_path(active_filesystem, true))) anchor = filesystem_directory(active_filesystem, true);
             struct linux_stat stat; int error = resolved_stat(out, anchor, true, &stat); if (error) return error;
             if (!user_readable(out)) return -13;
             continue;
@@ -2481,7 +2615,7 @@ static int resolve_path(char* path, bool follow_final, struct open_file* base, s
             }
             if ((unsigned)length + strlen(p) >= sizeof(expanded)) return -36;
             strcpy(expanded, target); strcat(expanded, p);
-            if (target[0] == '/') { anchor = active_filesystem->root; strcpy(out, filesystem_path(active_filesystem, true)); count = strlen(out); }
+            if (target[0] == '/') { anchor = filesystem_directory(active_filesystem, true); strcpy(out, filesystem_path(active_filesystem, true)); count = strlen(out); }
             else { anchor = parent_anchor; count = parent; out[count] = 0; }
             strcpy(pending, expanded); p = pending; continue;
         }
@@ -2694,8 +2828,9 @@ static int file_paths_moved(const fat32_file_t* file, const char* from, const ch
 static int sync_inode(fat32_file_t* file) {
     struct memory_file* cache = memory_file_disk_find(file);
     if (cache) {
-        int error = memory_file_sync(cache, 0, ~0ULL); if (error) return error;
-        *file = cache->disk;
+        memory_file_retain(cache); int error = memory_file_sync(cache, 0, ~0ULL);
+        if (!error) *file = cache->disk;
+        memory_file_release(cache); if (error) return error;
     }
     file->native_ino = disk_inode_id(file); return 0;
 }
@@ -3172,7 +3307,8 @@ static int filesystem_change(uint64_t call, uint64_t argument) {
 static int64_t filesystem_getcwd(uint64_t address, uint64_t capacity) {
     const char* cwd = filesystem_path(active_filesystem, false);
     if (active_filesystem->cwd) {
-        struct linux_stat stat; int error = fd_description_stat(active_filesystem->cwd, &stat);
+        struct open_file* directory = filesystem_directory(active_filesystem, false);
+        struct linux_stat stat; int error = directory ? fd_description_stat(directory, &stat) : -2;
         if (error || !stat.nlink) return -2;
     }
     const char* visible = filesystem_visible_path(cwd); char text[FAT32_PATH_MAX + 16] = "";
@@ -3739,7 +3875,8 @@ struct registers* native_dispatch(struct registers* r) {
             block_io_fault(true);
             bool resolved = USER_MODE(r) ? page_resolve(cr2, (r->error & 2) != 0, (r->error & 16) != 0) :
                             !(r->error & 24) && cpu_self()->task && kernel_lock_held() && user_range(cr2, 1) && !uaccess_smap_violation(r, cr2) &&
-                            spin_held(&active_space->vm_lock) && page_resolve(cr2, (r->error & 2) != 0, false);
+                            spin_held(&active_space->vm_lock) &&
+                            (task_in_call() ? page_resolve_held(cr2, (r->error & 2) != 0) : page_resolve(cr2, (r->error & 2) != 0, false));
             block_io_fault(false);
             if (resolved) return r;
         }
@@ -3828,12 +3965,15 @@ struct registers* native_dispatch(struct registers* r) {
         }
     }
     uint64_t wide[6]; uint16_t narrowed = kabi_narrow(r, wide);   /* int arguments ignore their upper halves (kabi.c) */
+    touch_arguments(r);   /* the last point where nothing is held: from here on a user access keeps the big lock (page_resolve_held) */
+    struct call_files* looked_up = task_call_files(); unsigned kept = looked_up ? looked_up->count : 0;
     bool io_free = syscall_io_free(r); task_set_io_free(io_free);   /* blockio.c: such calls run beside a sleeping disk wait */
-    if (!io_free && block_io_blocked()) {
+    if (io_free ? block_io_closed() : block_io_blocked()) {
         uint64_t waited = perfprof_on && task_pid() == 1 ? native_clock_ns() : 0;
-        block_io_barrier();
+        if (io_free) block_io_gate(); else block_io_barrier();
         if (waited) perfprof_wait("pid1-barrier", (uint16_t)r->rax, native_clock_ns() - waited);   /* perfprof.c: pid 1 */
     }
+    bool outer = task_set_in_call(true); task_set_starved(0);
     int64_t landlocked = landlock_users ? landlock_check(r) : 0;   /* landlock.c: the caller's domain allows it */
     if (landlocked) r->rax = (uint64_t)landlocked;
     else switch (r->rax) {
@@ -4213,6 +4353,13 @@ struct registers* native_dispatch(struct registers* r) {
     }
     }
     if (narrowed) kabi_restore(r, narrowed, wide);   /* the caller's registers, as the syscall ABI preserves them */
+    task_set_in_call(outer);
+    if (looked_up && looked_up->count > kept) fd_call_end(kept);
+    uint64_t starved = task_starved();
+    if (starved && !outer) {   /* a page the handler reached for needs memory or a FUSE daemon: wait for it here, then run the call again */
+        task_set_starved(0); bool here = user_touch(starved & ~(PAGE - 1), 1, starved & 1);
+        if (here && (int64_t)r->rax == -14) { r->rax = call; r->rip -= 2; return native_syscall_finish(r, call); }
+    }
     if (inner) { task_set_io_free(false); block_io_barrier(); return r; }   /* io_uring: no restart, no signal delivery (iouring.c); the
                                                                              caller may go on into filesystem code (file release) */
     if (sandbox_trace) {   /* sbxtrace: namespace probes and calls */
@@ -4541,6 +4688,11 @@ static int argument_sizes(uint64_t vector, int* count, uint64_t* bytes) {
 }
 /* Real, effective and filesystem user then group IDs. Linux begin_new_exec/commit_creds: an exec by a caller whose
  * effective IDs differ from its real ones, or one that changes effective/filesystem IDs (set-ID), is not dumpable. */
+void credentials_exec_setid(bool set_uid, uint32_t uid, bool set_gid, uint32_t gid);
+void native_exec_identity(const void* file, bool arm) {   /* process.c task_exec: no sleep between the two calls */
+    credentials_exec_setid(false, 0, false, 0);
+    if (arm) disk_exec_arm(file); else disk_exec_finished();
+}
 static void exec_ids(uint32_t ids[6]) {
     struct credentials* c = credentials_current();
     for (unsigned i = 0; i < 6; i++) ids[i] = credentials_kernel_id(c, i >= 3, i % 3 == 2 ? 3 : i % 3);
@@ -4623,9 +4775,7 @@ static int native_exec(struct registers* r, bool at) {
     if (!error) {
         if (unreadable) space_set_dumpable(loaded.space, false);
         uint32_t ids[6], now[6]; exec_ids(ids);
-        disk_exec_arm(&source.file);
-        error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached);
-        disk_exec_finished();
+        error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached, &source.file);
         if (error) space_release(loaded.space);
         else {
             exec_ids(now);

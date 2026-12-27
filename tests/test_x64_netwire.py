@@ -522,12 +522,23 @@ def main():
             return send
         assert net.rpc(padded, wrap=frag4(overlap, 77), timeout=3, expect=False) is None, 'overlapping IPv4 fragments accepted'
         assert net.rpc(padded, wrap=frag4(lambda n: list(reversed(in_order(n))), 78)) == 'OK', 'IPv4 fragments'
+        # lengths that add up to the total although one piece lies far behind it (a write past the reassembly buffer once)
+        beyond = [(60000, 984, True), (0, 8, True), (992, 8, False)]
+        for i in range(120):
+            order = [beyond[(i + k) % 3] for k in range(3)]
+            for offset, length, more in order:
+                net.send4(ip4(RPC4, net.guest4, 17, b'\xA5' * length, ident=0x5000 + i, frag=(offset // 8) | (0x2000 if more else 0)))
+                net.send6(ip6(hostile(15), GUEST_GLOBAL, 44, fragment_header(17, offset, more, 0x5000 + i) + b'\xA5' * length))
+            if i % 10 == 9: time.sleep(0.02)
+        assert net.rpc(padded, wrap=frag4(in_order, 79)) == 'OK', 'IPv4 reassembly after pieces beyond the total'
+        assert net.rpc(padded, wrap=fragments(in_order, 0x1005), source=hostile(9)) == 'OK', 'IPv6 reassembly after pieces beyond the total'
+        assert 'KERNEL_FAULT' not in serial_text() and 'panic' not in serial_text().lower(), 'the kernel failed on pieces beyond the total'
         assert net.rpc('PING 2001:db8:1::1', retry=True) == 'RESULT 64 129'
         counters = snmp6(net)
         assert counters['Ip6ReasmOKs'] >= 3 and counters['Ip6ReasmFails'] >= 5 and counters['Ip6ReasmTimeout'] >= 1 and counters['Ip6InHdrErrors'] >= 8, counters
         note(f'hostile IPv6: 6 parameter problems with Linux codes/pointers, skippable option delivered, padding/chain/jumbo/truncated/'
              f'martian packets dropped, out-of-order/overlap/tiny/oversize fragments, reassembly timeout, 200-fragment flood; '
-             f'IPv4 overlap; Ip6ReasmOKs {counters["Ip6ReasmOKs"]} Fails {counters["Ip6ReasmFails"]} InHdrErrors {counters["Ip6InHdrErrors"]}')
+             f'IPv4 overlap, pieces beyond the total; Ip6ReasmOKs {counters["Ip6ReasmOKs"]} Fails {counters["Ip6ReasmFails"]} InHdrErrors {counters["Ip6InHdrErrors"]}')
 
         # ---- router advertisements: validation, a second prefix, default router lifetime 0 ----
         bad = lambda tag: ((a6(f'2001:db8:{tag}::'), 64, 0xC0, 600, 300),)

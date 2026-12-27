@@ -223,6 +223,7 @@ static bool reclaim(unsigned pages, bool may_oom) {
         shrink(32 + pages, true, priority);
         if (user_room(pages)) return true;
     }
+    if (task_in_user_access()) { task_set_starved(2); return false; }   /* a handler's access waits for nobody (kernel.c page_resolve_held) */
     if (!may_oom) return false;
     /* Linux: no second victim while the last one still holds its memory (exiting, or a zombie not reaped yet) */
     if (oom_victim && task_space_held(oom_victim_space) && native_clock_ns() - oom_victim_since < 10000 * MS) {

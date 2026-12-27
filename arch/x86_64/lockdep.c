@@ -220,12 +220,14 @@ void lockdep_might_sleep(const char* where, void* ip) {
         if (function_start((uint64_t)s->held[i].ip) == (uint64_t)space_lock_task) continue;   /* kernel_space's (static) one too */
         bad++;
     }
-    if (!bad && !s->irq_depth) return;
+    bool access = task_in_user_access() && !block_io_gate_shut();   /* blockio.c: only the wait behind the gate may sleep there */
+    if (!bad && !s->irq_depth && !access) return;
     static uint64_t last_ip[8]; static unsigned next;
     for (unsigned i = 0; i < 8; i++) if (last_ip[i] == (uint64_t)ip) return;   /* once per call site */
     last_ip[next++ % 8] = (uint64_t)ip; sleep_reports++;
     s->busy = true;
-    report_begin(s->irq_depth ? "sleeping function called from interrupt context" : "sleeping function called with a spinlock held", ip);
+    report_begin(s->irq_depth ? "sleeping function called from interrupt context" : bad ? "sleeping function called with a spinlock held"
+                 : "a system call's handler sleeps inside a user access", ip);
     vga_print("[64] KDEBUG   in "); vga_print(where); vga_print("\n");
     s->busy = false;
     report_end();
