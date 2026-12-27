@@ -27,10 +27,11 @@ void ip6a_mask(struct ip6a* a, unsigned length) { for (unsigned i = length; i < 
 void ip6a_solicited(const struct ip6a* t, struct ip6a* group) { *group = (struct ip6a){{0xFF, 2, [11] = 1, [12] = 0xFF, t->b[13], t->b[14], t->b[15]}}; }
 bool ip6h_address(uint32_t handle, struct ip6a* address, uint32_t* scope) { (void)handle; (void)address; (void)scope; return false; }
 /* two Ethernet interfaces */
-static struct netdev eth1 = {.index = 3, .name = "eth1", .type = ARPHRD_ETHER, .flags = IFF_UP | IFF_MULTICAST, .addr = {2, 0, 0, 0, 1, 1}, .present = true, .carrier = true,
+static struct netdev eth1 = {.net = &init_net, .index = 3, .name = "eth1", .type = ARPHRD_ETHER, .flags = IFF_UP | IFF_MULTICAST, .addr = {2, 0, 0, 0, 1, 1}, .present = true, .carrier = true,
     .ipv6_ready = true, .mtu = 1500, .mtu6 = 1500, .base_reachable_ms = 30000, .reachable_time_ms = 30000, .retrans_ms = 1000,
     .conf6 = {.accept_ra = 1, .accept_ra_defrtr = 1, .accept_ra_pinfo = 1, .autoconf = 1, .max_addresses = 16}};
-static struct netdev eth0; struct netdev* netdevs = &eth0; struct netdev* netdev_lo;
+static struct netdev eth0;
+struct net init_net = {.devices = &eth0, .eth0 = &eth0}; struct net* net_cur = &init_net;
 struct netdev* netdev_by_index(unsigned index) { return index == 2 ? &eth0 : index == 3 ? &eth1 : NULL; }
 bool netdev_running(const struct netdev* dev) { return (dev->flags & IFF_UP) && dev->carrier; }
 bool netdev_ipv6_enabled(const struct netdev* dev) { (void)dev; return true; }
