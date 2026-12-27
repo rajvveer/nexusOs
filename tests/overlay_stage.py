@@ -107,7 +107,9 @@ def edit_overlay(base, overlay):
             fatput.open = lambda path, mode: view
             with contextlib.closing(fatput.Fat32(base)) as fs:
                 yield fs
-            name = Path(os.path.relpath(base, overlay.parent)).as_posix()
+            # Windows may spell TEMP with an 8.3 alias. Match the resolved
+            # base above without following a link at the new overlay path.
+            name = Path(os.path.relpath(base, overlay.parent.resolve(strict=True))).as_posix()
             if len(name.encode()) > 1023: raise ValueError('Backing path too long')
             write_qcow2(overlay, name, base.stat().st_size, view.chunks)
         except SystemExit as exc:

@@ -31,6 +31,21 @@ class ForkTest(unittest.TestCase):
         self.store.demo('Lab')
         self.share = self.folder / 'shared.nxfork'
 
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows short path aliases')
+    def test_short_library_path_keeps_the_relative_backing_name(self):
+        import ctypes
+        alias = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(self.folder), alias, len(alias))
+        self.assertTrue(0 < length < len(alias))
+        folder = Path(alias.value)
+        if folder == self.folder.resolve():
+            self.skipTest('No short path alias on this volume')
+        self.assertTrue(folder.samefile(self.folder))
+        library = fork.Store(folder / 'Library', self.store.runtime)
+        library.demo('Alias')
+        with library.use('Alias') as (disk, _, info):
+            self.assertEqual(library.images.inspect(disk)['backing-filename'], fork.backing(info['base']))
+
     def test_clone_and_rollback_keep_edits_private(self):
         self.store.checkpoint('Lab', 'Intro')
         self.store.clone('Lab', 'Student', 'Intro')
