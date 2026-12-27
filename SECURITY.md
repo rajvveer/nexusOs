@@ -2,12 +2,17 @@
 
 NexusOS is under development. The December 2026 review was internal and covered selected parts of the native x86-64 system. An independent external audit is still outstanding. Results from one revision or one guest configuration apply only to that combination.
 
+## Report a vulnerability
+
+Keep vulnerability details out of public issues, forks and pull requests. If you already have a private channel with the maintainer, use it. Otherwise, [request a private contact method](https://github.com/rajvveer/nexusOs/issues/new?title=Private%20contact%20request&body=Please%20provide%20a%20private%20way%20to%20contact%20the%20maintainer.). Leave the public request generic. Do not include the affected component, technical details, logs, screenshots or personal contact information.
+
+In the private report, include the revision, boot mode, test configuration and a minimal reproduction. Remove credentials, account data and signing material from logs.
+
 ## Safe evaluation
 
 - Use a disposable QEMU disk and a separate test account. Keep real browser profiles, credentials, signing keys and personal files off the test disk.
 - Set a password for each administrator. The authorization broker rejects administrative requests from accounts without a password, including on legacy FAT32 desktops. Setting a first password for your own account remains available. See [the authorization service](arch/x86_64/nexus_polkitd.c).
 - With multiple disks, set `root=PARTUUID=...` to select the intended root partition explicitly. Automatic ext4 discovery depends on probe order. Selecting a partition does not authenticate its contents. See [root selection](arch/x86_64/ext4_dev.c) and [device identifiers](arch/x86_64/fsprobe.c).
-- For a private report, include the revision, boot mode, test configuration and a minimal reproduction. Remove credentials, account data and signing material from logs. Keep sensitive details out of public issues.
 
 ## What changed during the review
 

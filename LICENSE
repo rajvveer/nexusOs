@@ -2,25 +2,40 @@ NexusOS Proprietary License (All Rights Reserved)
 
 Copyright (c) 2026 rajvveer (https://github.com/rajvveer). All rights reserved.
 
-This repository and everything in it, including the NexusOS name and logo, source
-code, assembly, build scripts, tests, documentation, screenshots, artwork and any
-binaries or disk images built from them (together, the "Software"), belongs only to
-the copyright holder. The only exceptions are the third-party components listed at
-the end of this file.
+This license covers the NexusOS name and logo, source code, assembly, build
+scripts, tests, documentation, screenshots, artwork and any binaries or disk
+images built from them (together, the "Software"). The copyright holder retains
+all rights in the Software except those expressly granted here. Contributions
+are covered by section 4. Third-party components keep their own licenses as
+listed at the end of this file.
 
-The source code is published for viewing only. It is not open source. Making it
-visible on GitHub does not give anyone permission to use it.
+NexusOS is proprietary. The official repository is
+https://github.com/rajvveer/nexusOs.
 
 1. What you may do
 
-   a. View the Software on GitHub, and use GitHub's "fork" feature only to the
-      extent that GitHub's Terms of Service require for public repositories.
-   b. Read the Software for your own private study.
+   a. View the Software on GitHub, read it for private study and use GitHub's
+      fork feature as permitted by GitHub's Terms of Service.
+   b. To prepare, submit, review or test a contribution to the official
+      repository, you may clone, copy, build, run, modify and test the
+      Software. This includes reproducing bugs and testing proposed fixes.
+      You may do this locally or in GitHub Actions.
+   c. For those same purposes, you may maintain a public GitHub fork, push
+      changes to it and submit issues, patches, documentation and pull
+      requests to the official repository. You may share relevant excerpts,
+      screenshots and test results there. GitHub Actions may produce and
+      retain temporary build artifacts for testing and review.
+
+   Section 1 is written permission for these activities. You do not need
+   separate approval to start a contribution. Keep the license and existing
+   attribution notices intact. These permissions do not extend to publishing
+   independent releases or distributing NexusOS as a separate product.
 
 2. What you may not do without prior written permission from the copyright holder
 
-   a. Copy, reproduce or mirror the Software or any part of it, except as
-      allowed in section 1.
+   The restrictions below apply outside the permissions in section 1.
+
+   a. Copy, reproduce or mirror the Software or any part of it.
    b. Modify, translate or adapt the Software, or create derivative works of it.
    c. Distribute, publish, sublicense, sell, rent or lease the Software or any
       derivative work, or make it available to others in any other way.
@@ -39,10 +54,12 @@ visible on GitHub does not give anyone permission to use it.
 
 4. Contributions
 
-   If you submit an issue, patch or pull request, you give the copyright holder
-   a perpetual, worldwide, royalty-free and irrevocable right to use, modify and
-   relicense your contribution as part of the Software. Contributing does not
-   give you any rights in the Software.
+   Submit only material you have the right to contribute under these terms.
+   You retain your rights in your original work. By submitting an issue, patch,
+   pull request or other contribution to the official repository, you give the
+   copyright holder a perpetual, worldwide, royalty-free and irrevocable right
+   to use, modify and relicense your contribution as part of the Software.
+   Contributing gives you no additional rights in NexusOS.
 
 5. Permissions and commercial licensing
 
