@@ -22,6 +22,10 @@
 
 ---
 
+## Nexus Ghost preview
+
+Open [Nexus Ghost](docs/NEXUS_GHOST.md) with **Ctrl+Shift+Space** on a new [Nexus Fork](docs/NEXUS_FORK.md) desktop. Choose a local model or a reviewed API connection in the Windows launcher. Guide can highlight a target and send approved clicks, text and navigation keys inside the guest.
+
 ## 📸 Screenshots
 
 ### Native x86-64 NexusOS 

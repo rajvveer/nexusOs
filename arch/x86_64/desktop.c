@@ -2585,6 +2585,7 @@ static void bind_data_manager(struct wl_client* client,void* data,uint32_t versi
     (void)data;struct wl_resource* resource=wl_resource_create(client,&wl_data_device_manager_interface,version,id);
     if(!resource){wl_client_post_no_memory(client);return;}wl_resource_set_implementation(resource,&data_manager_interface,NULL,NULL);
 }
+enum { AURORA_ACTION_GHOST = 62 };
 static const ui_app_t aurora_apps[]={
     {"Files",2,ICON_FINDER,"Files"},{"Launchpad",UI_ACT_LAUNCHPAD,ICON_LAUNCHPAD,NULL},
     {"Chrome",32,ICON_CHROME,"Google Chrome"},{"Terminal",1,ICON_TERMINAL,"Terminal"},
@@ -2603,7 +2604,8 @@ static const ui_app_t aurora_apps[]={
     {"Nexus Home",61,ICON_NEXUS_HOME,"Nexus Home"},
     {"System Settings",UI_ACT_SETTINGS,ICON_SETTINGS,"System Settings"},
     {"Screenshot",AURORA_ACTION_SCREENSHOT,ICON_SCREENSHOT,"Screenshot"},{"Media Player",AURORA_ACTION_PLAYER,ICON_PLAYER,NULL},   /* appended: Launchpad positions stay */
-    {"Preview",AURORA_ACTION_PREVIEW,ICON_PREVIEW,NULL},{"Disk Utility",AURORA_ACTION_DISKUTIL,ICON_DISKUTIL,"Disk Utility"}
+    {"Preview",AURORA_ACTION_PREVIEW,ICON_PREVIEW,NULL},{"Disk Utility",AURORA_ACTION_DISKUTIL,ICON_DISKUTIL,"Disk Utility"},
+    {"Nexus Ghost",AURORA_ACTION_GHOST,ICON_NEXUS_HOME,"Nexus Ghost"}
 };
 /* aurora-app's windows that are no program of their own in the Launchpad */
 static int small_window_icon(const char* app_id){
@@ -2622,7 +2624,7 @@ static struct {int action;const char* name;const char* app_id;pid_t pid;} app_co
     {AURORA_ACTION_NETWORK,"network","nexus.network",0},
     {48,"software","nexus.software",0},
     {49,"monitor","nexus.monitor",0},
-    {60,"photos","nexus.photos",0},{61,"home","nexus.home",0},
+    {60,"photos","nexus.photos",0},{61,"home","nexus.home",0},{AURORA_ACTION_GHOST,"ghost","nexus.ghost",0},
     {UI_ACT_SETTINGS,"settings","nexus.settings",0},
     {UI_ACT_NOTIFS,"notifications","nexus.notifications",0},   /* the Notification Centre (menu-bar bell) */
     {AURORA_ACTION_CLIPBOARD,"clipboard","nexus.clipboard",0},   /* Super+V: the clipboard history (aurora_clipboard.h) */
@@ -2868,7 +2870,7 @@ static void shutdown_step(uint32_t now){
 /* Every shell action has its own number, also those of other headers: two equal ones (the screen-sharing indicator once
  * had the Android item's, so a click on it stopped nothing) do not compile here. */
 __attribute__((unused)) static void shell_actions_differ(int action){switch(action){
-    case 1:case 2:case 3:case 10:case 12:case 14:case 15:case 16:case 32:case 40:case 41:case 42:case 43:case 44:case 45:case 46:case 48:case 49:case 60:case 61:   /* app_commands */
+    case 1:case 2:case 3:case 10:case 12:case 14:case 15:case 16:case 32:case 40:case 41:case 42:case 43:case 44:case 45:case 46:case 48:case 49:case 60:case 61:case AURORA_ACTION_GHOST:case UI_ACT_REMOTE_STOP:   /* app_commands */
     case UI_ACT_LAUNCHPAD:case UI_ACT_ABOUT:case UI_ACT_SPOTLIGHT:case UI_ACT_LOCK:case UI_ACT_RESTART:case UI_ACT_SHUTDOWN:case UI_ACT_CONSOLE:case UI_ACT_SLEEP:
     case UI_ACT_FORCEQUIT:case UI_ACT_CLOSEWIN:case UI_ACT_MINIMIZE:case UI_ACT_ZOOM:case UI_ACT_SHORTCUTS:case UI_ACT_NOTIFS:case UI_ACT_NEWFILE:
     case UI_ACT_HIBERNATE:case UI_ACT_BATTERY:case UI_ACT_POWERDIALOG:case UI_ACT_SHUTDOWN_NOW:case UI_ACT_LOGOUT:case UI_ACT_SWITCHUSER:
@@ -3018,6 +3020,19 @@ static bool shell_key(unsigned key,int value){
     if(!value&&(shell_keys[key/8]&mask)){shell_keys[key/8]&=~mask;return true;}
     {int action=0;if(aurora_reader_key(key,value,mods,&action)){if(value)shell_keys[key/8]|=mask;if(action)shell_action(action);refresh_scene();shell_dirty=SHELL_ALL;dirty=true;return true;}}   /* aurora_reader.h */
     if(aurora_wm_key(key,value,mods)){if(value)shell_keys[key/8]|=mask;shell_dirty=SHELL_ALL;dirty=true;return true;}   /* aurora_wm.h shortcuts */
+    /* Super+Alt launches built-in apps without searching, typing, or running a command. */
+    if(value&&super&&alt&&!control&&!shift&&!aurora_lock_active()&&!shell_overlay()){
+        static const struct { unsigned key; int action; } apps[]={
+            {KEY_F,2},{KEY_N,10},{KEY_C,3},{KEY_P,15},{KEY_I,UI_ACT_SETTINGS},{KEY_H,14},
+            {KEY_M,49},{KEY_K,12},{KEY_T,1},{KEY_A,UI_ACT_ABOUT},{KEY_O,60}
+        };
+        for(unsigned i=0;i<sizeof(apps)/sizeof(*apps);i++)if(key==apps[i].key){
+            shell_keys[key/8]|=mask;shell_action(apps[i].action);return true;
+        }
+    }
+    if(value&&key==KEY_SPACE&&control&&shift&&!alt&&!super&&!aurora_lock_active()){
+        shell_keys[key/8]|=mask;shell_action(AURORA_ACTION_GHOST);return true; /* Ctrl+Shift+Space opens or raises Nexus Ghost */
+    }
     if(value&&((key==KEY_SPACE&&control)||(key==KEY_F4&&!alt&&!control))){
         shell_keys[key/8]|=mask;
         if(shell_overlay()){menubar_close();spotlight_close();launchpad_close();refresh_scene();}

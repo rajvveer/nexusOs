@@ -32,6 +32,7 @@ class LauncherTest(unittest.TestCase):
         self.clipboard = self.mock(self.root, 'clipboard_append')
         self.mock(self.root, 'clipboard_clear')
         self.store = Mock()
+        self.store.ghost_model = True
         self.demo = dict(name='Demo-1', title='Hello, NexusOS', chapter='12:40',
                          files=['README.md', 'hello.sh'], checkpoints=['start'],
                          size=1000000, pending=False, running=False)
@@ -190,6 +191,7 @@ class LauncherTest(unittest.TestCase):
             self.button('Launch desktop').invoke()
             self.assertTrue(self.app.busy)
             self.button('Demo').invoke()
+            self.assertEqual(self.button('Ghost settings')['state'], 'disabled')
             self.store.demo.assert_not_called()
             self.app.close()
             self.dialog.showinfo.assert_called_once()
@@ -197,6 +199,110 @@ class LauncherTest(unittest.TestCase):
             wait.set()
             self.wait()
         self.store.launch.assert_called_once_with('Demo-1')
+
+    def test_ghost_setup_test_is_explicit_and_never_shows_secrets(self):
+        import nexus_ghost_api as api
+        secret = 'sk-test-not-a-real-credential'
+        self.app = ui.Library(self.root, self.store)
+        self.root.geometry('900x610')
+        self.wait()
+        self.press('Ghost settings')
+        self.press('API key')
+        self.assertLessEqual(self.app.body.winfo_reqheight(), self.app.body.winfo_height())
+        self.assertLessEqual(self.app.body.winfo_reqwidth(), self.app.body.winfo_width())
+        provider = next(self.widgets(ui.ttk.Combobox))
+        model, key = [v for v in self.widgets(ui.tk.Entry) if v is not provider]
+        self.assertEqual(model.get(), api.PROVIDERS[provider.get()])
+        self.assertTrue(key['show'])
+        self.assertFalse(int(key['exportselection']))
+        self.press('Use API model')
+        self.assertIs(self.store.ghost_model, True)
+        key.insert(0, secret)
+        provider.set('OpenRouter')
+        provider.event_generate('<<ComboboxSelected>>')
+        self.wait()
+        self.assertEqual(key.get(), '')
+        self.assertEqual(model.get(), api.PROVIDERS['OpenRouter'])
+        model.delete(0, 'end')
+        model.insert(0, 'provider/test-model')
+        key.insert(0, secret)
+        with patch.object(api.ApiModel, 'answer', side_effect=[RuntimeError(secret), secret]) as send:
+            send.assert_not_called()
+            self.press('Test connection')
+            self.assertIn('failed', self.app.status['text'])
+            self.dialog.showerror.assert_not_called()
+            self.assertNotIn(secret, self.app.status['text'])
+            self.assertIs(self.store.ghost_model, True)
+            self.assertTrue(provider.instate(['readonly', '!disabled']))
+            self.press('Test connection')
+            self.assertIn('Connected', self.app.status['text'])
+            self.assertNotIn(secret, self.app.status['text'])
+            self.press('Use API model')
+            self.assertEqual(send.call_count, 2)
+            send.assert_called_with('Reply with OK.')
+        self.assertEqual(self.store.ghost_model.provider, 'OpenRouter')
+        self.assertEqual(self.store.ghost_model.model, 'provider/test-model')
+        self.assertIn('OpenRouter', self.app.ghost_status['text'])
+        self.press('Ghost settings')
+        self.assertEqual(next(e for e in self.widgets(ui.tk.Entry) if e['show']).get(), '')
+        provider = next(self.widgets(ui.ttk.Combobox))
+        provider.set('Gemini')
+        provider.event_generate('<<ComboboxSelected>>')
+        self.wait()
+        with patch.object(api.ApiModel, 'answer') as send:
+            self.press('Test connection')
+            send.assert_not_called()
+        self.assertEqual(self.store.ghost_model.provider, 'OpenRouter')
+        self.press('Clear key')
+        self.assertIs(self.store.ghost_model, False)
+        self.clipboard.assert_not_called()
+        self.store.launch.assert_not_called()
+
+    def test_live_is_explicit_and_requires_ghost(self):
+        self.demo['ghost'] = True
+        self.open()
+        self.store.launch.assert_not_called()
+        self.press('Ghost Live')
+        self.store.launch.assert_called_once_with('Demo-1', live=True)
+        self.store.ghost_model = False
+        self.app.refresh()
+        self.wait()
+        with self.assertRaises(StopIteration):
+            self.button('Ghost Live')
+
+    def test_groq_launcher_opens_ready_but_never_auto_sends(self):
+        import nexus_ghost_api as api
+        with patch.object(api.ApiModel, 'answer') as send:
+            self.app = ui.Library(self.root, self.store, groq=True)
+            self.root.geometry('900x610')
+            self.wait()
+            provider = next(self.widgets(ui.ttk.Combobox))
+            self.assertEqual(provider.get(), 'Groq')
+            fields = [v for v in self.widgets(ui.tk.Entry) if v is not provider]
+            self.assertEqual(fields[0].get(), 'openai/gpt-oss-120b')
+            self.assertEqual(fields[1].get(), '')
+            self.assertTrue(fields[1]['show'])
+            self.assertLessEqual(self.app.body.winfo_reqheight(), self.app.body.winfo_height())
+            send.assert_not_called()
+            self.store.launch.assert_not_called()
+
+    def test_ghost_modes_apply_to_next_launch_only(self):
+        self.demo['ghost'] = False
+        self.open()
+        self.assertTrue(any('predates Ghost' in w['text'] for w in self.widgets(ui.tk.Label)))
+        self.press('Ghost settings')
+        self.press('Off')
+        self.press('Cancel')
+        self.assertIs(self.store.ghost_model, True)
+        self.press('Ghost settings')
+        self.press('Off')
+        self.press('Turn off AI')
+        self.assertIs(self.store.ghost_model, False)
+        self.press('Ghost settings')
+        self.press('Local')
+        self.press('Use local model')
+        self.assertIs(self.store.ghost_model, True)
+        self.store.launch.assert_not_called()
 
     def test_paste_rejects_paths(self):
         self.open()

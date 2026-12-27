@@ -26,6 +26,17 @@ static void port_byte_out(uint16_t port, uint8_t byte) {
         reply_status[4] = 0x20;
     }
 }
+/* The ordinary desktop does not have a Ghost host bridge. Any firmware
+ * access during device enumeration on such a boot is a regression. */
+bool boot_option(const char* key) { assert(!strcmp(key, "nexus.ghost=1")); return false; }
+static void port_word_out(uint16_t port, uint16_t data) { (void)port; (void)data; abort(); }
+static bool in_container;
+struct user_namespace* credentials_namespace(struct credentials* c) { assert(c == (void*)1); return NULL; }
+uint64_t namespace_id(struct user_namespace* ns) { assert(!ns); return 0; }
+struct pid_namespace* pid_namespace_root(void) { return NULL; }
+struct pid_namespace* task_pid_namespace(void) { return NULL; }
+struct mnt_namespace* filesystem_mntns(struct filesystem_state* state) { assert(!state); return NULL; }
+bool mntns_chrooted(void) { return in_container; }
 #include "../arch/x86_64/input.c"
 #include "../arch/x86_64/device.c"
 static uint32_t seat_told; void uinput_seat_changed(uint32_t uid) { seat_told = uid; }
@@ -68,7 +79,7 @@ void framebuffer_release(void) { assert(display_refs); display_refs--; }
 bool native_random_available(void) { return false; }
 bool native_random(void* data, uint64_t count) { (void)data; (void)count; return false; }
 struct credentials* credentials_current(void) { return (void*)1; }
-uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which) { assert(credentials == (void*)1 && !group && (which == 1 || which == 3)); return which == 3 ? fsuid : euid; }
+uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which) { assert(credentials == (void*)1 && !group && (which == 0 || which == 1 || which == 3)); return which == 3 ? fsuid : euid; }
 uint32_t credentials_visible_id(uint32_t id, bool group) { (void)group; return id; }
 uint64_t native_clock_ns(void) { return ticks += 1000; }
 uint64_t native_realtime_ns(void) { return native_clock_ns() + 1700000000000000000ULL; }
@@ -83,6 +94,12 @@ static int read_events(unsigned index, struct input_reader* reader) {
 }
 static void exact(unsigned n, unsigned type, unsigned code, int value) { assert(events[n].type == type && events[n].code == code && events[n].value == value); }
 int main(void) {
+    assert(!ghost_present() && device_open_check(GHOST_DEVICE, 0x802) == -19);
+    assert(ghost_user());
+    in_container = true; assert(!ghost_user()); in_container = false;
+    pid = 1; assert(!ghost_user()); pid = 2;
+    euid = 0; assert(!ghost_user()); euid = 1000;
+    fsuid = 2000; assert(!ghost_user()); fsuid = 1000;
     busy = true; uint64_t start = ticks;
     assert(!send_port(0x64, 0xAD) && ticks - start >= 100000000 && !commands);
     busy = false; start = ticks; uint8_t byte;

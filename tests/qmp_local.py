@@ -34,7 +34,8 @@ class QmpMonitor:
         self.owns_path=path is None
         if self.owns_path and self.path.exists():raise FileExistsError(self.path)
 
-    def open(self):
+    def connect_local(self):
+        """Connect to a private QEMU Unix stream without assuming its wire protocol."""
         if self.socket is not None:raise RuntimeError('QMP already open')
         deadline=time.monotonic()+self.timeout
         while True:
@@ -53,7 +54,11 @@ class QmpMonitor:
             if error not in (2,3,10049,10061):raise OSError(error,'QMP local socket connect failed')
             if time.monotonic()>=deadline:raise TimeoutError('QMP local socket unavailable')
             time.sleep(.01)
-        self.socket=peer
+        return peer
+
+    def open(self):
+        deadline=time.monotonic()+self.timeout
+        self.socket=self.connect_local()
         try:
             self.buffer.clear()
             if 'QMP' not in self._read(deadline):raise RuntimeError('Missing QMP greeting')
