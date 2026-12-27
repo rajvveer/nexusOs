@@ -5,6 +5,9 @@
     python -I arch/x86_64/update_bundle.py release OUT.nxu [--version V] [--keydir DIR] [--no-init] [--no-loader]
     python -I arch/x86_64/update_bundle.py publish-folder DIR [--version V] [--channel stable] [--note TEXT ...]
                                           [--notes FILE] [--bundle OUT.nxu] [--keydir DIR] [--no-init] [--no-loader]
+    python -I arch/x86_64/update_bundle.py stage DIR --bundle OUT.nxu [--version V] [--channel stable] [--note TEXT ...]
+                                          [--notes FILE] [--keydir DIR]
+    python -I arch/x86_64/update_bundle.py preflight DIR [--version V] [--channel stable] [--keyring FILE]
     python -I arch/x86_64/update_bundle.py verify BUNDLE|DIR [--keyring arch/x86_64/keys/nexusos-update.pgp]
     python -I arch/x86_64/update_bundle.py keygen KEYDIR [--uid "NexusOS updates <updates@nexus.invalid>"]
     python -I arch/x86_64/update_bundle.py build OUT.nxu --version V (--key KEYDIR/update-key.json | --sign-command CMD)
@@ -26,8 +29,11 @@ Release signing (the NexusOS release key):
                 --bundle), the signed channel index, SHA256SUMS; checks the result like a system would and prints the
                 files to upload. NexusOS systems find them at SOURCE/NAME (update.conf; the default is the newest
                 GitHub release of the project). --note adds a line that people read before they install the update.
+  stage         prepares a new directory from a signed bundle. Only a complete, checked release appears at DIR.
+  preflight     checks the exact upload set, checksums, signatures, channel and version (defaults to stable and RELEASE).
+                Needs only public keys. See docs/UPDATE_RELEASE.md.
   verify        checks a bundle the way a NexusOS system does: the MANIFEST signature against the keyring, every
-                member's size + SHA-256, regular files only, and kernel.sig against uefi/keys/kernel.crt. Given a
+                member's size + SHA-256, regular files only, and kernel.sig against uefi/keys/kernel.der. Given a
                 folder: its channel indices and the bundles they name.
 
 Channel index (nexusos-CHANNEL.txt with the detached signature nexusos-CHANNEL.txt.sig, the same kind as a MANIFEST's),
@@ -67,7 +73,9 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -77,6 +85,7 @@ VERSION_RE = re.compile(r'[0-9][0-9A-Za-z.+~-]{0,63}')
 CHANNEL_RE = re.compile(r'[a-z][a-z0-9-]{0,31}')
 BUNDLE_NAME_RE = re.compile(r'[0-9A-Za-z][0-9A-Za-z._-]{0,120}\.nxu')
 DATE_RE = re.compile(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ')
+BUNDLE_LIMIT, INDEX_SIG_LIMIT, MANIFEST_LIMIT = 1024 ** 3, 8192, 65536
 INDEX_LIMIT, NOTES_LIMIT, NOTE_CHARS = 65536, 20, 300   # nexus-update reads no larger index
 
 
@@ -94,6 +103,7 @@ def default_keydir():
 
 
 TREE_KEYRING = HERE / 'keys' / 'nexusos-update.pgp'
+KERNEL_CERT = HERE / 'uefi/keys/kernel.der'
 
 
 def module(name, path):
@@ -165,21 +175,30 @@ def verify_bundle(bundle, keyring, unsigned_kernel=False):
     """Raise SystemExit with the reason unless the bundle is one a NexusOS system would install; its version.
     unsigned_kernel: a kernel without the Secure Boot signature is fine (tests: they have no Secure Boot keys)."""
     problems = []
-    with tarfile.open(bundle) as tar:
+    if not 0 < Path(bundle).stat().st_size <= BUNDLE_LIMIT: raise SystemExit('bundle size outside client limits')
+    with tarfile.open(bundle, 'r:') as tar:
         members = tar.getmembers(); names = [m.name for m in members]
         if any(not m.isreg() for m in members): problems.append('a member is not a regular file')
         if len(set(names)) != len(names): problems.append('duplicate members')
         if names[:2] != ['MANIFEST', 'MANIFEST.sig']: problems.append('MANIFEST and MANIFEST.sig must come first')
+        if any(m.size > MANIFEST_LIMIT for m in members[:2]): problems.append('manifest or signature too large')
+        if not ('kernel.bin' in names or 'init' in names): problems.append('no kernel or init')
+        if 'kernel.sig' in names and 'kernel.bin' not in names: problems.append('kernel.sig without a kernel')
+        if problems: raise SystemExit('bundle %s refused: %s' % (bundle, '; '.join(problems)))
         data = {m.name: tar.extractfile(m).read() for m in members if m.isreg()}
     manifest = data.get('MANIFEST', b'')
     if not openpgp_verify(Path(keyring).read_bytes(), data.get('MANIFEST.sig', b''), manifest): problems.append('the MANIFEST signature does not verify with ' + str(keyring))
-    lines = manifest.decode('utf-8', 'replace').splitlines()
+    lines = manifest.decode('utf-8', 'replace').split('\n')
+    versions = [l[9:] for l in lines if l.startswith('Version: ')]
+    if len(versions) != 1 or not VERSION_RE.fullmatch(versions[0]): problems.append('expected one valid Version line')
     if not lines or lines[0] != 'NexusOS-Update: 1': problems.append('unknown bundle format')
     listed = {}
     for line in lines:
         if line.startswith('File: '):
-            parts = line[6:].split()
-            if len(parts) != 3: problems.append('bad File line'); continue
+            parts = line[6:].split(' ')
+            if (len(parts) != 3 or parts[0] not in MEMBERS or parts[0] in listed or
+                    not re.fullmatch('[1-9][0-9]{0,9}', parts[1]) or not re.fullmatch('[0-9a-f]{64}', parts[2])):
+                problems.append('bad or duplicate File line'); continue
             listed[parts[0]] = (int(parts[1]), parts[2])
     for name in names:
         if name in ('MANIFEST', 'MANIFEST.sig'): continue
@@ -196,11 +215,11 @@ def verify_bundle(bundle, keyring, unsigned_kernel=False):
             from cryptography.hazmat.primitives import hashes
             from cryptography.hazmat.primitives.asymmetric import padding
             from cryptography.exceptions import InvalidSignature
-            cert = x509.load_der_x509_certificate((HERE / 'uefi/keys/kernel.der').read_bytes())
+            cert = x509.load_der_x509_certificate(KERNEL_CERT.read_bytes())
             try: cert.public_key().verify(data['kernel.sig'], data['kernel.bin'], padding.PKCS1v15(), hashes.SHA256())
             except InvalidSignature: problems.append('kernel.sig does not verify with uefi/keys/kernel.der')
     if problems: raise SystemExit('bundle %s refused: %s' % (bundle, '; '.join(problems)))
-    version = next((l[9:] for l in lines if l.startswith('Version: ')), '?')
+    version = versions[0]
     print('[update] %s verifies: version %s, %s' % (bundle, version, ', '.join(n for n in names if n not in ('MANIFEST', 'MANIFEST.sig'))))
     return version
 
@@ -218,10 +237,12 @@ def read_index(text):
     for line in lines[1:]:
         key, colon, value = line.partition(': ')
         if colon: fields.setdefault(key, value)
-    name, size, sha = (fields.get('Bundle', '').split() + ['', '', ''])[:3]
+    parts = fields.get('Bundle', '').split(' ')
+    if len(parts) != 3: raise SystemExit('channel index: bad Bundle')
+    name, size, sha = parts
     for what, ok in (('Channel', CHANNEL_RE.fullmatch(fields.get('Channel', ''))), ('Version', VERSION_RE.fullmatch(fields.get('Version', ''))),
                      ('Date', DATE_RE.fullmatch(fields.get('Date', ''))),
-                     ('Bundle', BUNDLE_NAME_RE.fullmatch(name) and re.fullmatch('[1-9][0-9]{0,10}', size) and re.fullmatch('[0-9a-f]{64}', sha))):
+                     ('Bundle', BUNDLE_NAME_RE.fullmatch(name) and re.fullmatch('[1-9][0-9]{0,9}', size) and int(size) <= BUNDLE_LIMIT and re.fullmatch('[0-9a-f]{64}', sha))):
         if not ok: raise SystemExit('channel index: bad ' + what)
     return {'channel': fields['Channel'], 'version': fields['Version'], 'date': fields['Date'], 'bundle': name, 'size': int(size), 'sha256': sha,
             'notes': [l[7:] for l in lines if l.startswith('Notes: ')]}
@@ -231,14 +252,16 @@ def verify_folder(folder, keyring, unsigned_kernel=False):
     """Check every channel index of a release folder with its bundle; the indices."""
     found = []
     for path in sorted(Path(folder).glob('nexusos-*.txt')):
+        if path.stat().st_size > INDEX_LIMIT: raise SystemExit('channel index too large')
         text, signature = path.read_bytes(), path.with_name(path.name + '.sig')
+        if signature.is_file() and signature.stat().st_size > INDEX_SIG_LIMIT: raise SystemExit('channel signature too large')
         if not signature.is_file() or not openpgp_verify(Path(keyring).read_bytes(), signature.read_bytes(), text):
             raise SystemExit('%s: the signature does not verify with %s' % (path, keyring))
         index = read_index(text); bundle = Path(folder) / index['bundle']
         if path.name != 'nexusos-%s.txt' % index['channel']: raise SystemExit('%s is the index of channel %s' % (path, index['channel']))
         if not bundle.is_file(): raise SystemExit('%s names %s, which is not in the folder' % (path, bundle.name))
-        data = bundle.read_bytes()
-        if (len(data), hashlib.sha256(data).hexdigest()) != (index['size'], index['sha256']): raise SystemExit('%s does not match its index (size or SHA-256)' % bundle)
+        if bundle.stat().st_size != index['size']: raise SystemExit('%s does not match its index (size)' % bundle)
+        if file_sha256(bundle) != index['sha256']: raise SystemExit('%s does not match its index (SHA-256)' % bundle)
         version = verify_bundle(bundle, keyring, unsigned_kernel)
         if version != index['version']: raise SystemExit('%s offers %s, the bundle is %s' % (path, index['version'], version))
         print('[update] channel %s: version %s of %s' % (index['channel'], index['version'], index['date'])); found.append(index)
@@ -246,16 +269,105 @@ def verify_folder(folder, keyring, unsigned_kernel=False):
     return found
 
 
+def release_files(channel, version):
+    if not CHANNEL_RE.fullmatch(channel) or not VERSION_RE.fullmatch(version): raise SystemExit('bad channel or version')
+    # The release host renames + and ~ to dots. Bind the index to the final file name.
+    name = 'nexusos-%s.nxu' % re.sub('[^0-9A-Za-z.-]', '.', version)
+    index = 'nexusos-%s.txt' % channel
+    return [name, index, index + '.sig']
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1 << 20), b''): digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sums(folder, files):
+    return ''.join('%s  %s\n' % (file_sha256(folder / f), f) for f in files).encode()
+
+
+def check_trial(bundle):
+    # abslot.c immediately rolls back a missing or unusable trial kernel, even on a machine with a factory kernel.
+    z = module('nexus_update_image', HERE / 'zimage.py')
+    with tarfile.open(bundle, 'r:') as tar:
+        if 'kernel.bin' not in tar.getnames(): raise SystemExit('a trial boot needs a kernel')
+        if tar.getmember('kernel.bin').size > z.KERNEL_LIMIT - z.LOAD: raise SystemExit('kernel too large for the loader')
+        image = tar.extractfile('kernel.bin').read()
+        try:
+            at, h = z.find_header(image)
+            if (h['version'] not in (1, 2) or h['header_size'] < z.V1_SIZE or h['load'] != z.LOAD or
+                    h['trampoline'] % 4096 or h['trampoline'] >= z.LOAD or h['memory_end'] > z.KERNEL_LIMIT or
+                    h.get('image_size', len(image)) + z.LOAD > h['memory_end']):
+                raise ValueError('invalid kernel header')
+            if h['version'] == 2 and h['header_size'] >= z.V2.size and (
+                    at + z.V2.size > len(image) or h['reloc_offset'] + h['reloc_size'] > len(image) or
+                    (h['cmdline_offset'] and h['cmdline_offset'] + z.CMDLINE_MAX > len(image))):
+                raise ValueError('invalid kernel metadata')
+            if not z.LOAD <= h['entry64'] < z.LOAD + len(z.unpack(image)): raise ValueError('invalid kernel entry')
+        except (ValueError, zlib.error) as e: raise SystemExit('unusable trial kernel: %s' % e) from e
+        if 'BOOTX64.EFI' in tar.getnames():
+            if tar.getmember('BOOTX64.EFI').size > (8 << 20): raise SystemExit('slot loader exceeds 8 MiB')
+            if not __debug__: raise SystemExit('loader verification requires Python without -O')
+            efi = module('nexus_update_sbefi', HERE / 'uefi/secureboot_efi.py')
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / 'BOOTX64.EFI'
+                path.write_bytes(tar.extractfile('BOOTX64.EFI').read())
+                try: efi.verify_pe(path, HERE / 'uefi/keys/db.der')
+                except (AssertionError, ValueError, IndexError, efi.struct.error) as e:
+                    raise SystemExit('invalid slot loader: %s' % e) from e
+
+
+def preflight(folder, channel, version, keyring):
+    """The exact files for one release. A complete multi-channel archive still uses verify."""
+    files = release_files(channel, version)
+    expected = files + ['SHA256SUMS']
+    if folder.is_symlink() or not folder.is_dir(): raise SystemExit('expected a release directory')
+    paths = list(folder.iterdir())
+    if set(p.name for p in paths) != set(expected) or any(p.is_symlink() or not p.is_file() for p in paths):
+        raise SystemExit('release must contain exactly these regular files: ' + ', '.join(expected))
+    index, = verify_folder(folder, keyring)
+    if (index['channel'], index['version'], index['bundle']) != (channel, version, files[0]):
+        raise SystemExit('wrong release channel, version or bundle name')
+    if not any(n.strip() for n in index['notes']): raise SystemExit('missing release notes')
+    check_trial(folder / files[0])
+    expected_sums = sums(folder, files)
+    checksums = folder / 'SHA256SUMS'
+    if checksums.stat().st_size != len(expected_sums) or checksums.read_bytes() != expected_sums:
+        raise SystemExit('SHA256SUMS does not match the release')
+    return expected
+
+
+def stage(folder, channel, version, bundle, notes, sign, keyring):
+    """Keep partial output private and never mix a new release with old files."""
+    if folder.exists() or folder.is_symlink(): raise SystemExit('%s exists: stage in a new directory' % folder)
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder.parent, prefix='.nexus-stage-') as temp:
+        ready = Path(temp) / 'release'
+        write_folder(ready, channel, version, bundle, notes, sign)
+        files = preflight(ready, channel, version, keyring)
+        ready.rename(folder)
+    return files
+
+
 def publish_folder(folder, channel, version, bundle, notes, sign, keyring, unsigned_kernel=False):
     """The release folder: bundle, signed index, SHA256SUMS; the names of the files to upload."""
+    files = write_folder(folder, channel, version, bundle, notes, sign)
+    verify_folder(folder, keyring, unsigned_kernel)
+    return files
+
+
+def write_folder(folder, channel, version, bundle, notes, sign):
+    if not 0 < Path(bundle).stat().st_size <= BUNDLE_LIMIT: raise SystemExit('bundle size outside client limits')
     if not CHANNEL_RE.fullmatch(channel): raise SystemExit('bad channel %r (lower case letters, digits, -)' % channel)
     notes = [' '.join(n.split()) for n in notes if n.strip()]
     if not notes: raise SystemExit('say what is new: --note "..." (or --notes FILE); people read it before they install the update')
     if len(notes) > NOTES_LIMIT or any(len(n) > NOTE_CHARS or not n.isprintable() for n in notes):
         raise SystemExit('notes: at most %d lines of at most %d printable characters' % (NOTES_LIMIT, NOTE_CHARS))
     folder.mkdir(parents=True, exist_ok=True)
-    # GitHub renames uploads with other characters (+ and ~ become dots): the index must name the final file
-    name = 'nexusos-%s.nxu' % re.sub('[^0-9A-Za-z.-]', '.', version); index = folder / ('nexusos-%s.txt' % channel)
+    files = release_files(channel, version)
+    name, index = files[0], folder / files[1]
     date = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
     if index.is_file():
         old = read_index(index.read_bytes())
@@ -265,9 +377,7 @@ def publish_folder(folder, channel, version, bundle, notes, sign, keyring, unsig
     if Path(bundle).resolve() != (folder / name).resolve(): (folder / name).write_bytes(data)
     text = index_text(channel, version, date, name, data, notes)
     index.write_bytes(text); index.with_name(index.name + '.sig').write_bytes(sign(text))
-    files = [name, index.name, index.name + '.sig']
-    (folder / 'SHA256SUMS').write_bytes(''.join('%s  %s\n' % (hashlib.sha256((folder / f).read_bytes()).hexdigest(), f) for f in files).encode())
-    verify_folder(folder, keyring, unsigned_kernel)
+    (folder / 'SHA256SUMS').write_bytes(sums(folder, files))
     return files + ['SHA256SUMS']
 
 
@@ -312,14 +422,22 @@ def main(argv):
     rk.add_argument('--uid', default='NexusOS release updates <updates@nexusos.invalid>')
     rk.add_argument('--tree-keyring', type=Path, default=TREE_KEYRING, help=argparse.SUPPRESS)   # tests: a scratch copy
     r = sub.add_parser('release'); r.add_argument('out', type=Path)
-    pf = sub.add_parser('publish-folder'); pf.add_argument('dir', type=Path); pf.add_argument('--channel', default='stable')
-    pf.add_argument('--bundle', type=Path, help='an existing bundle instead of making one'); pf.add_argument('--note', action='append', default=[], metavar='TEXT')
-    pf.add_argument('--notes', type=Path, help='a text file, one note a line')
+    pf = sub.add_parser('publish-folder'); st = sub.add_parser('stage'); pre = sub.add_parser('preflight')
+    for p in (pf, st, pre):
+        p.add_argument('dir', type=Path); p.add_argument('--channel', default='stable')
+    for p in (pf, st):
+        p.add_argument('--bundle', type=Path, required=p is st, help='an existing signed bundle')
+        p.add_argument('--note', action='append', default=[], metavar='TEXT')
+        p.add_argument('--notes', type=Path, help='a text file, one note a line')
+    pre.add_argument('--keyring', type=Path, default=TREE_KEYRING)
     pf.add_argument('--unsigned-kernel', action='store_true', help=argparse.SUPPRESS)   # tests: a bundle without kernel.sig
-    for p in (r, pf):
-        p.add_argument('--version', help='default: arch/x86_64/RELEASE'); p.add_argument('--keydir', type=Path)
-        p.add_argument('--no-init', action='store_true'); p.add_argument('--no-loader', action='store_true')
+    for p in (r, pf, st, pre):
+        p.add_argument('--version', help='default: arch/x86_64/RELEASE')
+    for p in (r, pf, st):
+        p.add_argument('--keydir', type=Path)
         p.add_argument('--tree-keyring', type=Path, default=TREE_KEYRING, help=argparse.SUPPRESS)
+    for p in (r, pf):
+        p.add_argument('--no-init', action='store_true'); p.add_argument('--no-loader', action='store_true')
     v = sub.add_parser('verify'); v.add_argument('bundle', type=Path); v.add_argument('--keyring', type=Path, default=TREE_KEYRING)
     a = ap.parse_args(argv)
     if a.action == 'release-key':
@@ -334,14 +452,22 @@ def main(argv):
         a.tree_keyring.parent.mkdir(parents=True, exist_ok=True); a.tree_keyring.write_bytes(key.public_packets())
         a.tree_keyring.with_suffix('.fingerprint').write_text(key.fingerprint.hex().upper() + '\n')
         print('[update] release key %s: private %s, public %s (back up %s)' % (key.fingerprint.hex().upper(), private, a.tree_keyring, keydir))
-    elif a.action in ('release', 'publish-folder'):
+    elif a.action == 'preflight':
+        files = preflight(a.dir, a.channel, a.version or release_version(), a.keyring)
+        print('[update] verified release:', ', '.join(files))
+    elif a.action in ('release', 'publish-folder', 'stage'):
         keydir = a.keydir or default_keydir(); private = keydir / 'update-key.json'
         if not private.is_file(): raise SystemExit('no release key in %s: create it once with `update_bundle.py release-key`' % keydir)
         key = pgp().TestKey.load(private.read_text())
         if not a.tree_keyring.is_file() or openpgp_packets(a.tree_keyring.read_bytes())[0] != (6, key.key_body):
             raise SystemExit('the release key in %s is not the one in %s: systems would refuse the bundle' % (private, a.tree_keyring))
-        if a.action == 'publish-folder':
+        if a.action in ('publish-folder', 'stage'):
             notes = a.note + (a.notes.read_text(encoding='utf-8').splitlines() if a.notes else [])
+            if a.action == 'stage':
+                version = a.version or release_version()
+                files = stage(a.dir, a.channel, version, a.bundle, notes, key.detach_sign, a.tree_keyring)
+                print('[update] staged version %s in %s: %s' % (version, a.dir, ', '.join(files)))
+                return 0
             if a.bundle:
                 version = verify_bundle(a.bundle, a.tree_keyring, a.unsigned_kernel); bundle = a.bundle
                 if a.version and a.version != version: raise SystemExit('%s is version %s, not %s' % (a.bundle, version, a.version))

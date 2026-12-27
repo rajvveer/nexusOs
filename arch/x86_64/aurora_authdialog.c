@@ -265,7 +265,8 @@ int aurora_authdialog_main(int argc, char** argv) {
     struct aurora_user me; bool known = aurora_user_by_uid((unsigned)getuid(), &me), own = ask.account && known && !strcmp(ask.account[0], "passwd") && !strcmp(ask.account[1], me.name);
     char line[256], reply[128]; snprintf(line, sizeof(line), "QUERY %s %s\n", subject, action); bool asked = aurora_authz_request(line, reply, sizeof(reply));
     if (!asked && !ask.account) leave(2, "UNAVAILABLE");
-    if (!asked || (own && !strcmp(reply, "DENIED not-an-administrator"))) { snprintf(reply, sizeof(reply), "CHALLENGE"); empty_ok = own; }   /* the account helper has the last word: administrators only, and everybody for the password they have (or not) */
+    /* Changing one's own password goes to nexus-auth. It alone can accept a blank current password for initial setup. */
+    if (!asked || (own && (!me.admin || !strcmp(reply, "DENIED password-required")))) { snprintf(reply, sizeof(reply), "CHALLENGE"); empty_ok = own; }
     if (!strcmp(reply, "AUTHORIZED")) {
         printf("[64] AURORA AUTH NO-DIALOG action=%s\n", action); fflush(stdout); if (!ask.account) authorized("");
         change_account("", reply, sizeof(reply)); account_done(reply); leave(3, "DENIED");

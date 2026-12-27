@@ -632,10 +632,12 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   empty field. A new account gets a number above every login account, every group, every owner of a folder in /home and
   the highest number ever given (`/var/lib/nexus-auth/.last-uid`), so nobody inherits the files of a deleted account; its
   folder /home/NAME steps aside as /home/NAME.NUMBER when the name is used again.
-- **An administrator without a password** is root for every program it runs: pkexec, nexus-polkitd and nexus-auth accept the
-  empty password (pam_unix `nullok`, Debian's default), so nothing asks. nexus-auth therefore does not make an account
-  without a password an administrator, and Settings > Users shows "No password" where it can read that. A system disk
-  without /etc/shadow (FAT32) has no passwords at all and always works that way.
+- **Set an administrator password before running applications.** An empty password field still allows local sign-in.
+  On an installed ext4 system, open System Settings > Users, select your own account and choose Change password.
+  Enter the new password twice. When asked for the current password, leave it blank only for the first setup and
+  choose Allow. On a basic FAT32 desktop, account changes are unavailable. Use System Upgrade to move to ext4
+  and set the password on the upgrade page. Until then, operations that require administrator authentication are denied.
+  An existing passwordless session can set its own first password, so use a trusted session for setup.
 - **pkexec** waits at most a minute for the password on its standard input or $PKEXEC_PASSFD.
 - **Use**: default build is SMAP-on; add `nosmap` to the kernel cmdline to disable, `lockdown=integrity` to lock down.
   power2: `int kernel_lockdown_level(void);` (weak) then `if (kernel_lockdown_level() >= 1) /* refuse unauth hibernate */`.
@@ -666,7 +668,10 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   lid, GetCriticalAction, uevent-driven signals) and power-profiles-daemon 0.30 (`org.freedesktop.UPower.PowerProfiles`
   + `net.hadess.PowerProfiles`, holds). Kernel `/sys/power/policy/profile{,_choices}` -> cpufreq governor/EPP. Aurora's
   battery panel has a Power Mode row (keys 1-3) and battery saver (Low on battery: Balanced -> Low Power until power
-  returns). Chrome's `navigator.getBattery()` reads UPower.
+  returns). On laptops, switch on **Low Power on battery** in the battery panel (key A) to use Low Power whenever
+  discharging and Balanced on external power for this session. It is off by default. Switching it off keeps the
+  current mode. Selecting a profile manually or changing it through PowerProfiles also ends automatic switching.
+  Chrome's `navigator.getBattery()` reads UPower.
 - **Hibernation**: ACPI NVS saved/restored in S3 and S4; image into an active swap partition or swap file (`resume=`
   UUID/LABEL/PARTUUID/`/dev/NAME`/MAJ:MIN, `resume_offset=`, `/sys/power/resume{,_offset}`; header page tagged, SWAPSPACE2
   back after restore/discard), read back and verified before it is marked valid, memory reclaimed down to `image_size`
@@ -1657,8 +1662,8 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
   action after a successful CHECK, as polkit's unix-process subject: QUERY answers AUTHORIZED for it meanwhile, another
   program of the same user is challenged again; the requests name the process as `UID:PID`: nexus-netd and nexus-diskd
   their client, the dialog its starter; a CHECK with a password is always verified), root subjects authorized, `auth_admin` falls
-  back to root's identity only when no account is an administrator (polkit's behaviour), passwordless identities
-  authorized as pam_unix `nullok` (the FAT32 desktop without accounts keeps working without prompts), strict parsing, a
+  back to root's identity only when no account is an administrator (polkit's behaviour). An empty hash on the chosen
+  identity returns `DENIED password-required` even for a remembered action. The broker uses strict parsing, a
   5 s read timeout per client, `DENIED <reason>`. Network actions are `auth_admin_keep`.
 - **FAT32 root policy** (kernel.c): `/etc/nexus` and `/run` are root-writable (CAP_DAC_OVERRIDE), `/var/lib/nexus`,
   `/var/lib/nexus-auth` (password tally) and `/run/nexus-wpa` root-private; sockets under `/run` are connectable by any

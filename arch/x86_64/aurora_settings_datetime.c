@@ -77,7 +77,7 @@ static void run_system(const char* what, char* const args[]) {   /* timedatectl 
         argv[n++] = "--description"; argv[n++] = (char*)what; argv[n++] = "--"; argv[n++] = "/usr/bin/timedatectl"; for (int i = 0; args[i] && n < 15; i++) argv[n++] = args[i]; argv[n] = NULL;
         execv(argv[0], argv); _exit(127);
     }
-    job = pid; snprintf(job_what, sizeof(job_what), "%s", what); 
+    job = pid; snprintf(job_what, sizeof(job_what), "%s", what);
 }
 static void request(const char* line) {
     char reply[256]; bool ok = settings_request(line, reply, sizeof(reply));

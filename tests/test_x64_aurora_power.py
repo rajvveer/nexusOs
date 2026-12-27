@@ -24,7 +24,8 @@ slider and the battery notifications run against the kernel's real ACPI path.
   profile  the battery panel's power mode (Low Power / Balanced / Performance: keys 3 and 1, a click on Balanced) ->
            /sys/power/policy/profile -> the cpufreq governor, seen at the SSDT's _PCT register (P0 for performance,
            the lowest P-state for power-saver); battery saver: the battery Low on DC turns Balanced into Low Power
-           (lowest P-state), connecting power brings Balanced back.
+           (lowest P-state), connecting power brings Balanced back. Opt in to Low Power on ordinary battery use too,
+           then check that a manual profile takes precedence.
   double   Chrome open, power button pressed twice: shut down at once (Chrome asked to close), power off.
   critical battery critical while on battery: Aurora warns, the kernel's policy (hibernate; unavailable -> power off)
            ends the session through Aurora (PM_EVENT=shutdown-prepare), power off.
@@ -412,8 +413,24 @@ def scenario_profile():
         run.shot('battery_saver')
         run.acpi_event(**CHARGING); run.wait_serial(r'AURORA POWER profile balanced \(battery saver\) error=0', before, 60)
         assert on_battery == 2, f'_PCT in battery saver {on_battery}'
+        # Opt in through the visible switch, then test the actual governor well above the Low threshold.
+        before = len(run.text()); run.click(item + 20, 14); run.wait_serial(r'AURORA POWER panel open', before, 30)
+        geometry = panel_geometry(run, before)
+        assert geometry['automatic'] == 0 and geometry['auto_y'] > 0, geometry
+        run.click(geometry['x'] + geometry['w'] // 2, geometry['auto_y'])
+        run.wait_serial(r'AURORA POWER automatic=1', before, 30)
+        battery = dict(ac=False, battery_state=1, remaining=30000, rate=12000)
+        before = len(run.text()); run.acpi_event(**battery)
+        run.wait_serial(r'AURORA POWER profile power-saver \(automatic\) error=0', before, 60)
+        time.sleep(2); automatic = read_pstate(run); assert automatic == 2, f'_PCT in automatic Low Power {automatic}'
+        run.acpi_event(**CHARGING); run.wait_serial(r'AURORA POWER profile balanced \(automatic\) error=0', before, 60)
+        before = len(run.text()); run.tap('3'); run.wait_serial(r'AURORA POWER profile performance error=0', before, 30)
+        run.acpi_event(**battery); run.wait_serial(r'POWER AC \S+ offline', before, 60); time.sleep(2)
+        assert read_pstate(run) == 0 and '(automatic)' not in run.text()[before:], 'manual Performance was overridden'
+        run.tap('esc'); run.wait_serial(r'AURORA POWER panel closed', before, 30)
         run.check_log()
-        run.step('profile', performance_pstate=performance, power_saver_pstate=saver, battery_saver_pstate=on_battery)
+        run.step('profile', performance_pstate=performance, power_saver_pstate=saver, battery_saver_pstate=on_battery,
+                 automatic_pstate=automatic)
     finally: run.close()
 
 

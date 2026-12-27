@@ -5,7 +5,7 @@ NexusOS is under development. The December 2026 review was internal and covered 
 ## Safe evaluation
 
 - Use a disposable QEMU disk and a separate test account. Keep real browser profiles, credentials, signing keys and personal files off the test disk.
-- Set a password for each administrator. On legacy FAT32 desktops, an account with an empty password hash can satisfy a password prompt without user input. See [the authorization service](arch/x86_64/nexus_polkitd.c).
+- Set a password for each administrator. The authorization broker rejects administrative requests from accounts without a password, including on legacy FAT32 desktops. Setting a first password for your own account remains available. See [the authorization service](arch/x86_64/nexus_polkitd.c).
 - With multiple disks, set `root=PARTUUID=...` to select the intended root partition explicitly. Automatic ext4 discovery depends on probe order. Selecting a partition does not authenticate its contents. See [root selection](arch/x86_64/ext4_dev.c) and [device identifiers](arch/x86_64/fsprobe.c).
 - For a private report, include the revision, boot mode, test configuration and a minimal reproduction. Remove credentials, account data and signing material from logs. Keep sensitive details out of public issues.
 

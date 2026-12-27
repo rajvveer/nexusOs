@@ -21,7 +21,8 @@ BLOCK = 1 << 20
 ZERO = bytes(BLOCK)
 HASH = re.compile(r'[0-9a-f]{64}')
 ID = re.compile(r'\d{8}T\d{12}Z-([0-9a-f]{64})')
-DOCUMENTS = '/home/nexus/Documents'
+HOME = '/home/nexus'
+DOCUMENTS = HOME + '/Documents'
 MAX_DOCUMENT = 64 << 20
 
 
@@ -243,6 +244,17 @@ def inventory(source):
 
 def documents(path, stream, dirs, add_file):
     """Read the desktop account's Documents directory only, without mounting the image."""
+    def visit(name, raw):
+        if raw is None:
+            dirs.append(name)
+        else:
+            add_file(name, io.BytesIO(raw), len(raw))
+
+    guest_folders(path, stream, [DOCUMENTS.rsplit('/', 1)[1]], visit)
+
+
+def guest_folders(path, stream, folders, visit, *, missing_ok=False):
+    """Visit selected desktop folders in parent-first order. None denotes a directory."""
     libdir = HERE.parents[1] / 'userland'
     ext = module(libdir / 'ext4lib.py')
     size = os.fstat(stream.fileno()).st_size
@@ -273,7 +285,7 @@ def documents(path, stream, dirs, add_file):
                         raise ValueError('document exceeds 64 MiB, back up the entire image')
                     yield raw.decode(), None, fs.read_file(child)
                 else:
-                    raise ValueError('unsupported link or special file in Documents')
+                    raise ValueError('unsupported link or special file in personal files')
         else:
             for name, _, _, entry, _ in fs.named_entries(node):
                 if name in ('.', '..'):
@@ -282,6 +294,8 @@ def documents(path, stream, dirs, add_file):
                 if entry[11] & 0x10:
                     yield name, first, None
                 else:
+                    if entry[12] & 0xE0 == 0xA0 and entry[12] & 7:  # kernel/fat32.c native kinds
+                        raise ValueError('unsupported link or special file in personal files')
                     length = int.from_bytes(entry[28:32], 'little')
                     if length > MAX_DOCUMENT:
                         raise ValueError('document exceeds 64 MiB, back up the entire image')
@@ -296,13 +310,13 @@ def documents(path, stream, dirs, add_file):
         if not node or node in visited:
             raise ValueError(f'missing or cyclic directory: {name}')
         visited.add(node)
-        dirs.append(name)
+        visit(name, None)
         for part, subdir, raw in entries(node):
             child = name + '/' + component(part)
             if subdir is not None:
                 walk(subdir, child)
             else:
-                add_file(child, io.BytesIO(raw), len(raw))
+                visit(child, raw)
 
     try:
         if is_ext:
@@ -310,8 +324,20 @@ def documents(path, stream, dirs, add_file):
             js = ext.journal_super(fs) if journal else None
             if fs.sb.incompat & ext.INCOMPAT_RECOVER or (journal and (not js or js['start'])):
                 raise ValueError('guest journal requires recovery, boot and shut down NexusOS cleanly first')
-        root = fs.lookup(DOCUMENTS) if is_ext else fs.lookup_dir(DOCUMENTS.strip('/').split('/'))
-        walk(root, 'Documents')
+        parts = HOME.strip('/').split('/')
+        parent = fs.lookup(HOME) if is_ext else fs.lookup_dir(parts)
+        if not parent or (is_ext and not stat.S_ISDIR(fs.read_inode(parent).mode)):
+            raise ValueError('missing guest home directory')
+        for folder in folders:
+            component(folder)
+            if is_ext:
+                root = fs.lookup(HOME + '/' + folder)
+            else:
+                root = fs.lookup_dir(parts + [folder]) if fs.find_name(parent, folder) else None
+            if root is None and missing_ok:
+                continue
+            walk(root, folder)
+        return is_ext
     finally:
         fs.f.close()
 

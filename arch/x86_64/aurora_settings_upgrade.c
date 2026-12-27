@@ -125,8 +125,15 @@ static bool write_file(const char* path, const char* text) {
     return true;
 }
 static void schedule(void) {
-    if (strlen(inputs[0].text) < 6) { settings_message("The password needs at least 6 characters."); return; }
-    if (strcmp(inputs[0].text, inputs[1].text)) { settings_message("The passwords do not match."); return; }
+    if (strlen(inputs[0].text) < 6) {
+        field = 0; ui_edit_all(&inputs[field]);
+        settings_message("The password needs at least 6 characters."); return;
+    }
+    if (strcmp(inputs[0].text, inputs[1].text)) {
+        field = 1; ui_edit_all(&inputs[field]);
+        puts("[64] UPGRADE VALIDATION mismatch"); fflush(stdout);
+        settings_message("Passwords do not match. Re-enter the second password."); return;
+    }
     char hash[256];
     if (!aurora_make_hash(inputs[0].text, hash, sizeof(hash))) { settings_message("Could not make the password hash (no random source)."); return; }
     explicit_bzero(inputs, sizeof(inputs)); field = -1;

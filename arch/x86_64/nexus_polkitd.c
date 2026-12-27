@@ -21,9 +21,9 @@
  * authentication for an action for 5 minutes (polkit's temporary authorization), so the mechanism's later QUERY is
  * AUTHORIZED without a second dialog. It is remembered for one process and ends with it: another program of the same user
  * has to ask the user itself. That process is <pid> - a mechanism names its client (SO_PEERCRED), the dialog the program
- * that started it -, else the one that asks; when root asks and names none, nothing is remembered or used. An identity
- * without a password (empty hash, the FAT32 desktop's
- * accounts) authenticates without one, as pam_unix "nullok" (Debian's default) does: QUERY answers AUTHORIZED.
+ * that started it -, else the one that asks; when root asks and names none, nothing is remembered or used.
+ * The authenticating account needs a password even for a remembered decision. An empty hash allows local sign-in
+ * and first password setup through nexus-auth, but never satisfies an authentication rule here.
  * An action may carry a different rule for a subject in the active local session (polkit's allow_active, ACTIVE[]):
  * that is the seat's console user (prctl PR_NEXUS_SEAT), e.g. mounting removable media is "yes" there (desk3b).
  *
@@ -162,9 +162,10 @@ static int decide(const struct subject* who, const char* action, const char* pas
     if (admin_rule && !subject.admin) {
         if (administrators_exist() || !aurora_user_by_uid(0, &identity)) { *why = "not-an-administrator"; return -1; }   /* polkit offers root only without administrators */
     }
-    if (keep_rule && (!password || !password[0]) && kept_valid(who, action)) return 1;   /* a CHECK with a password is always verified */
     if (identity.password == AURORA_PW_LOCKED) { *why = "account-locked"; return -1; }
-    if (identity.password == AURORA_PW_NONE) return 1;                  /* pam_unix nullok */
+    if (identity.password == AURORA_PW_NONE) { *why = "password-required"; return -1; }
+    if (identity.password != AURORA_PW_SET) { *why = "account-unavailable"; return -1; }
+    if (keep_rule && (!password || !password[0]) && kept_valid(who, action)) return 1;   /* a CHECK with a password is always verified */
     if (!password || !password[0]) return 0;                            /* QUERY, or CHECK without a password: challenge */
     int r = aurora_auth_verify_helper(identity.name, password);        /* the helper sleeps 2 s on a wrong password */
     if (r == AURORA_AUTH_OK) { if (keep_rule) keep(who, action); return 1; }

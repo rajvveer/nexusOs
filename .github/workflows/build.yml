@@ -35,7 +35,7 @@ jobs:
           python-version: '3.14'
       - name: Python and Rust packages
         run: |
-          python -m pip install --disable-pip-version-check pillow==12.3.0
+          python -m pip install --disable-pip-version-check pillow==12.3.0 cryptography==49.0.0
           rustup target add x86_64-unknown-none
       # The compiler, the assembler and the pinned Debian packages: the build checks the SHA-256 of each one before use.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

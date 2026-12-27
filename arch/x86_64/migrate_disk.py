@@ -31,6 +31,9 @@ services installed (sysinstall.py), the account gets the request's password (sud
 the volume is checked (ext4 consistency), and only then are the files renamed: D -> D-fat.img, D.upgrading -> D. Any
 failure leaves D as it was. `rollback` puts the FAT disk back (D -> D-full.img, D-fat.img -> D); `finish` deletes the
 disk that is no longer used. --skip leaves a path out (tests: their disk copies' browser profile folders).
+
+Optional: set NEXUS_RESTORE_REPO to a private backup directory to require a verified whole-image restore point before
+conversion. This includes every account and is incompatible with --skip. See docs/RECOVERY.md.
 """
 from pathlib import Path
 import argparse
@@ -257,6 +260,22 @@ def new_size_mib(before, used):
     return max(before >> 20, -(-(filled + max(filled, ROOM_LEFT)) >> 30) * 1024)
 
 
+def pre_upgrade_point(disk, repo, skips, need):
+    """Opt-in only. No guest edits or conversion work before the point is verified."""
+    if not repo.strip(): raise Refused('NEXUS_RESTORE_REPO is empty')
+    if skips: raise Refused('a whole-image restore point cannot honor --skip')
+    recovery = module('migrate_recovery', HERE / 'nexus_recovery.py')
+    folder = Path(repo)
+    for suffix in ('-fat.img', '-full.img', '.upgrade.lock', '.upgrading', '.upgrading.migration.json',
+                   '.migration.json', '.upgrade.json', '.upgrade.json.part'):
+        recovery.backup.separate(folder, side(disk, suffix))
+    key = recovery.point(disk, folder)
+    # An on-volume repository may have used space the upgrade needs.
+    if free_bytes(disk.parent) < need: raise Refused('not enough space beside the disk after saving the restore point')
+    if in_use(disk): raise Refused('the disk was opened while preparing the upgrade')
+    return key
+
+
 def run(disk, yes=False, size_mib=None, cache=None, skips=(), request_required=False, password_hash=None):
     disk = Path(disk).resolve(); new = side(disk, '.upgrading'); kept = side(disk, '-fat.img'); lock = side(disk, '.upgrade.lock')
     if not disk.is_file(): raise Refused('no disk %s' % disk)
@@ -266,17 +285,19 @@ def run(disk, yes=False, size_mib=None, cache=None, skips=(), request_required=F
     if kept.exists(): raise Refused('%s exists: an earlier upgrade is not finished (rollback or finish first)' % kept.name)
     if side(disk, '-full.img').exists(): raise Refused('%s exists: finish the earlier rollback first' % side(disk, '-full.img').name)
     if in_use(disk): raise Refused('%s is in use (NexusOS is running?): shut it down first' % disk.name)
+    repo = os.environ.get('NEXUS_RESTORE_REPO')
     raw = fat_read(disk, REQUEST)
     if raw is None and request_required: raise Refused('the system did not ask for an upgrade')
     try: request = validate_request(raw) if raw is not None else {'user': 'nexus'}
     except Refused as error:   # a request this tool will never carry out: the page shows why (no retry at every start)
-        mark_failed(disk, str(error)); save_state(disk, {'state': 'failed', 'reason': str(error), 'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
+        if repo is None:
+            mark_failed(disk, str(error)); save_state(disk, {'state': 'failed', 'reason': str(error), 'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
         raise
     used = fat_used_bytes(disk); need = used + EXTRA_SPACE; free = free_bytes(disk.parent)
     if free < need:
         reason = ('not enough free space beside %s: %.1f GB needed (its used space %.1f GB + 1.5 GB), %.1f GB free'
                   % (disk.name, need / 1e9, used / 1e9, free / 1e9))
-        if raw is not None: mark_failed(disk, reason); save_state(disk, {'state': 'failed', 'reason': reason, 'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
+        if raw is not None and repo is None: mark_failed(disk, reason); save_state(disk, {'state': 'failed', 'reason': reason, 'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())})
         raise Refused(reason)
     settings = {**settings_from_disk(disk, request['user']), **request}
     if password_hash:
@@ -294,7 +315,11 @@ def run(disk, yes=False, size_mib=None, cache=None, skips=(), request_required=F
     try: fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY); os.write(fd, str(os.getpid()).encode()); os.close(fd)
     except FileExistsError: raise Refused('another upgrade of this disk is running (%s)' % lock.name)
     t0 = time.time(); before = disk.stat().st_size
+    preparing = repo is not None
     try:
+        if preparing:
+            key = pre_upgrade_point(disk, repo, skips, need)
+            preparing = False
         new.unlink(missing_ok=True); Path(str(new) + '.migration.json').unlink(missing_ok=True)
         uid, gecos = account(disk, request['user'])
         config = {'USERNAME': request['user'], 'USERID': str(uid), 'FULLNAME': gecos or request['user'],
@@ -328,12 +353,15 @@ def run(disk, yes=False, size_mib=None, cache=None, skips=(), request_required=F
         try: _replace(new, disk)
         except BaseException: _replace(kept, disk); raise   # the old disk goes back under its name before anything else
         side(disk, '.upgrading.migration.json').replace(side(disk, '.migration.json')) if side(disk, '.upgrading.migration.json').exists() else None
+        if repo is not None: result['restore_point'] = key
         save_state(disk, {'state': 'upgraded', **result, 'report': side(disk, '.migration.json').name})
         print('[upgrade] done in %d s: %s is the full system now (%s files, %.2f GB compared, %d differences); the old disk is %s until '
               '`finish` (or Keep in System Settings > System Upgrade). The first start installs the system packages (a few minutes).'
               % (result['seconds'], disk.name, result['files'], (result['bytes'] or 0) / 1e9, result['differences'], kept.name), flush=True)
         return result
     except BaseException as error:
+        if preparing:   # Preserve the pending request and any earlier staging files. The launcher can retry.
+            raise Refused('pre-upgrade restore point check failed: %s' % error) from error
         for path in (new, side(disk, '.upgrading.migration.json')): _unlink(path)
         reason = str(error) if isinstance(error, (Refused, SystemExit)) else '%s: %s' % (type(error).__name__, error)
         if kind_of(disk) == 'fat' and not kept.exists():
@@ -447,6 +475,7 @@ def status(disk):
     for name in ('-fat.img', '-full.img', '.upgrading'):
         if side(disk, name).exists(): print('beside:   %s (%.1f GB)' % (side(disk, name).name, side(disk, name).stat().st_size / 1e9))
     print('pending:  %s' % (pending(disk) or 'nothing'))
+    if state.get('restore_point'): print('restore point: %s' % state['restore_point'])
     if state.get('reason'): print('failure:  %s' % state['reason'])
 
 

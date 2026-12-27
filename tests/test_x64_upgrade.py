@@ -1,7 +1,7 @@
 """System Upgrade end to end: a FAT32 desktop disk becomes the full system and goes back, the way a user does it
 (System Settings > System Upgrade in NexusOS, arch/x86_64/migrate_disk.py run by the launcher between two sessions).
 
-    python -I tests/test_x64_upgrade.py WORK --source DESKTOP.img [--cache DIR] [--accel auto|whpx|tcg] [--qmp-port 4773]
+    python -I tests/test_x64_upgrade.py WORK --source DESKTOP.img [--cache DIR] [--accel auto|whpx|tcg] [--qmp-port 4773] [--memory MiB]
            [--no-keep-cycle]
 
 --source: a FAT32 desktop disk with Aurora, Chrome, Firefox, Wine (e.g. the integrator's disk; only read: the test makes
@@ -42,6 +42,7 @@ ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path); ap.add_argument('--source', type=Path, required=True)
 ap.add_argument('--cache', type=Path, help='debian_base.py cache (default NEXUS_BASE_CACHE)')
 ap.add_argument('--accel', default='auto', choices=('auto', 'whpx', 'tcg'))
+ap.add_argument('--memory', type=int, default=3072, help='guest RAM in MiB')
 ap.add_argument('--qmp-port', type=int, default=4773); ap.add_argument('--no-keep-cycle', action='store_true')
 args = ap.parse_args()
 WORK = args.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)
@@ -109,7 +110,7 @@ def refused(name, call, expect):
 
 def boot(disk, tag):
     """One session on the disk (through an overlay that is committed into the disk afterwards, as if booted directly)."""
-    return pkg_vm.Vm(WORK, disk, args.qmp_port, tag=tag, accel=args.accel, smp=2, memory='3072', overlay_name='session.qcow2')
+    return pkg_vm.Vm(WORK, disk, args.qmp_port, tag=tag, accel=args.accel, smp=2, memory=str(args.memory), overlay_name='session.qcow2')
 
 
 def commit(vm):
@@ -166,7 +167,7 @@ def edge_cases():
         if fs.lookup(path): fs.remove(path)
         fs.put_bytes(FAILING_STAGE2, path, 0o755, 0, 0)
     pkg_vm.edit_overlay(D, fail, edit)
-    vm = pkg_vm.Vm(WORK, fail, args.qmp_port, tag='edge', accel=args.accel, smp=2, memory='3072', overlay_name=session.name)
+    vm = pkg_vm.Vm(WORK, fail, args.qmp_port, tag='edge', accel=args.accel, smp=2, memory=str(args.memory), overlay_name=session.name)
     try:
         logged, detail = pkg_vm.greeter_login(vm, password=PW, seconds=900)
         m = vm.wait(r'\[nexusd\] nexus-firstboot\.service (?:finished|failed) \(result: ([\w-]+)\)', 0, 900)
@@ -215,10 +216,10 @@ try:
     vm.wait(r'\[64\] UPGRADE STATE fat used=\d+', 0, 600); sx, sy = page(vm)
     c = controls(vm, 0); time.sleep(2)
     vm.click(sx + c['field0'][0], sy + c['field0'][1]); vm.type(PW); vm.click(sx + c['field1'][0], sy + c['field1'][1]); vm.type(PW + 'x')
-    mark = len(vm.text()); vm.click(sx + c['go'][0], sy + c['go'][1]); time.sleep(4)
+    mark = len(vm.text()); vm.click(sx + c['go'][0], sy + c['go'][1])
+    vm.wait(r'\[64\] UPGRADE VALIDATION mismatch', mark, 30)
     check('boot1: mismatching passwords: no request', '[64] UPGRADE REQUEST' not in vm.text()[mark:])
-    vm.click(sx + c['field1'][0], sy + c['field1'][1])
-    for _ in range(len(PW) + 2): vm.tap('backspace')
+    # A mismatch must focus and select the entire confirmation for a keyboard retry.
     vm.type(PW); mark = len(vm.text()); vm.click(sx + c['go'][0], sy + c['go'][1])
     m = vm.wait(r'\[64\] UPGRADE REQUEST written user=(\S+) host=(\S+)', mark, 60)
     check('boot1: the page writes the request', m.group(1) == 'nexus', m.group(0))

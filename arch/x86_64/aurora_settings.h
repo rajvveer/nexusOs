@@ -32,6 +32,7 @@ struct settings_page {
 bool settings_request(const char* request, char* reply, size_t size);
 void settings_message(const char* text);         /* a short note over the window */
 void settings_redraw(void);
+void settings_show_row(int y, int height);  /* call once when keyboard focus changes */
 
 /* ---- the look of a page ---- */
 int  set_head(int x, int y, int w, const char* title, const char* text);   /* the name of a group (text: an explanation, may be NULL); returns the top of its card */
@@ -43,7 +44,7 @@ int  set_sheet(int x, int y, int w, int h, int width, int height, const char* ti
 enum { SET_ROW = 50, SET_GAP = 26, SET_BLANK = 63 };
 
 extern const struct settings_page settings_wifi, settings_network, settings_bluetooth, settings_displays, settings_sound, settings_appearance,
-                                  settings_a11y, settings_keyboard, settings_datetime, settings_defaults, settings_startup, settings_privacy, settings_storage, settings_users, settings_upgrade;
+                                  settings_a11y, settings_keyboard, settings_datetime, settings_defaults, settings_startup, settings_privacy, settings_storage, settings_users, settings_upgrade, settings_health;
 int aurora_settings_open(const char* page);      /* the window with every page */
 int aurora_network_open(void);                   /* the window with the connections only */
 bool settings_wifi_present(void);                /* aurora_wifi.c: there is a Wi-Fi adapter */

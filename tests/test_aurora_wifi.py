@@ -11,8 +11,8 @@ wpa_supplicant also as /usr/sbin/, where nexus-netd looks) and two scripts:
   as root, where the desktop starts its network service (/usr/libexec/nexus-netd): two radios and hostapd on wlan1, which
   the desktop user may not set up, then the real nexus-netd;
   as the desktop's application (the desktop user, no capabilities): `aurora-app network --wifi scan`, then `connect
-  NexusNet PASSPHRASE` (the Network app's own code; nexus-netd runs wpa_supplicant and nexus-polkitd allows the change
-  without a question, the disk's accounts have no password) and the Network window.
+  NexusNet PASSPHRASE` (the Network app's own code; nexus-netd runs wpa_supplicant and the test administrator
+  approves network changes through Aurora's authentication dialog) and the Network window.
 A wrong passphrase first must not connect; the right one must, and `connect` must name the security in use (WPA2). The
 window opens on its Wi-Fi page; the test checks what the page shows ("[64] AURORA WIFI PAGE ... state=COMPLETED
 ssid=NexusNet") and the screenshot (the green badge of the connected network).
@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 import desk_vm  # noqa: E402
 import overlay_stage  # noqa: E402
+import aurora_network_auth as admin  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
@@ -115,6 +116,7 @@ files.update({'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_
               'usr/libexec/nexus-netd': ROOT_SCRIPT.encode(), 'usr/lib/nexus-wifitest/nexus-netd': OUT / 'nexus-netd.elf',
               'usr/libexec/nexus-polkitd': OUT / 'nexus-polkitd.elf', 'usr/libexec/nexus-auth': OUT / 'nexus-auth.elf',
               'nexus/desktop.args': b'--aurora\n/bin/sh\n/home/nexus/wifitest.sh\n'})
+files.update(admin.files())
 print('staging %d files' % len(files), flush=True)
 overlay_stage.stage(DISK, overlay, files)
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay)
@@ -122,7 +124,21 @@ try:
     vm.wait(r'\[64\] AURORA READY', seconds=300)
     ap = vm.wait(r'WIFITEST (AP-ENABLED|AP FAILED)', seconds=120, fail=None)
     check('hostapd runs a WPA2-PSK access point on the virtual radio wlan1', ap.group(1) == 'AP-ENABLED', vm.text()[-1500:])
-    ready = vm.wait(r'WIFITEST READY', seconds=400, fail=None); log = vm.text()
+    # Each CLI command has its own process. Its temporary grant ends with that process.
+    # The script captures CLI stdout, so use the compositor's window and the broker's decision.
+    after = approvals = 0
+    deadline = time.monotonic() + 400
+    while True:
+        event = vm.wait(re.escape(admin.WINDOW) + '|WIFITEST READY', after, deadline - time.monotonic(), fail=None)
+        after += event.end()
+        if event.group() == 'WIFITEST READY': break
+        time.sleep(1.5); vm.type(admin.PASSWORD); vm.tap('ret')
+        approved = vm.wait(re.escape(admin.APPROVED), after, 60, fail=None)
+        after += approved.end()
+        approvals += 1
+    log = vm.text()
+    check('the broker authorized both connect commands through the password dialog',
+          approvals >= 2 and log.count('[64] NETD WIFI-CONNECT uid=1000 ssid=NexusNet -> OK') == 2, approvals)
     scan = re.search(r'WIFITEST scan: ([^\n]*)', log)
     check('the scan lists NexusNet as WPA2', scan and re.match(r'NexusNet\t-?\d+ dBm\tWPA2\t', scan.group(1)), scan and scan.group(0))
     wrong = re.search(r'WIFITEST after-wrong: ([^\n]*)', log)
@@ -132,10 +148,10 @@ try:
           (right and right.group(0), re.findall(r'\[64\] NETD WIFI[^\n]*', log)[-3:]))
     status = re.search(r'WIFITEST status: ([^\n]*)', log)
     check('aurora-app network --wifi connect: wlan0 COMPLETED with NexusNet', status and 'COMPLETED' in status.group(1) and 'NexusNet' in status.group(1), status and status.group(0))
-    w = vm.wait(r'AURORA WINDOW app=nexus.network title=[^\n]* x=(-?\d+) y=(-?\d+)', ready.end(), 60, fail=None)
+    w = vm.wait(r'AURORA WINDOW app=nexus.network title=[^\n]* x=(-?\d+) y=(-?\d+)', after, 60, fail=None)
     buf = re.findall(r'DESKTOP SCALE surface=\d+ app=nexus.network buffer=(\d+)x(\d+)', vm.text())
     page = None
-    try: page = vm.wait(r'AURORA WIFI PAGE iface=wlan0 state=COMPLETED ssid=NexusNet networks=(\d+)', ready.end(), 30, fail=None)
+    try: page = vm.wait(r'AURORA WIFI PAGE iface=wlan0 state=COMPLETED ssid=NexusNet networks=(\d+)', after, 30, fail=None)
     except TimeoutError: pass
     check('the Network window\'s Wi-Fi page shows wlan0 connected to NexusNet and the network list', page and int(page.group(1)) >= 1, re.findall(r'AURORA WIFI PAGE[^\n]*', vm.text())[-3:])
     time.sleep(2); shot = vm.shot('wifi')

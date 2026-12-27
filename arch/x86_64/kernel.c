@@ -2558,11 +2558,12 @@ void memory_file_writeprotect_range(struct memory_file* file, uint64_t first, ui
 #define FLUSH_SLICE_NS 1500000ULL   /* and no further file after this long */
 static int flush_channel;
 static bool flush_thread, flush_idle_pass;
-static volatile bool flush_wanted;   /* requested, or being done (big lock) */
+static volatile int flush_wanted;   /* requested, or being done (big lock) */
+static bool flush_requested(void) { return __atomic_load_n(&flush_wanted, __ATOMIC_SEQ_CST) != 0; }
 static uint64_t flush_last;
 bool disk_posix(void);
 static volatile bool daemon_flush_busy;    /* flush-fuse works (daemon_flush_main): not in the middle of an unmount when a session ends */
-bool native_writeback_active(void) { return flush_wanted || daemon_flush_busy; }
+bool native_writeback_active(void) { return flush_requested() || daemon_flush_busy; }
 static void flush_pass(bool idle) {
     uint64_t age = idle ? 200000000ULL : 3000000000ULL, budget = idle ? 512 * 1024 : 256 * 1024;
     flush_last = native_clock_ns();
@@ -2578,11 +2579,14 @@ static bool flush_due(bool idle) {
 }
 static void flush_main(void) {
     for (;;) {
-        while (!flush_wanted) task_kernel_sleep(&flush_channel, native_clock_ns() + 1000000000ULL);
+        /* Dirty-page and journal deadlines already wake native_writeback_poll.
+         * Recheck under the scheduler lock so a request racing the sleep cannot
+         * be lost. No independent periodic wake is needed on a clean disk. */
+        while (!flush_requested()) task_kernel_sleep_unless(&flush_channel, 0, &flush_wanted);
         kernel_lock_acquire(); block_io_barrier();
         disk_commit_poll();
         if (memory_file_dirty_files()) { block_io_breathe(); flush_pass(flush_idle_pass); }
-        flush_wanted = false;
+        __atomic_store_n(&flush_wanted, 0, __ATOMIC_SEQ_CST);
         kernel_lock_release();
     }
 }
@@ -2611,13 +2615,15 @@ static void flush_init(void) {   /* at boot, with kswapd: permanent, part of the
     if (!(flush_thread = task_kernel_thread(flush_main, "flush")) || !task_kernel_thread(daemon_flush_main, "flush-fuse")) say("[64] WRITEBACK no memory for the flush thread\n");
 }
 void native_writeback_poll(bool idle) {
-    if (flush_wanted) { task_wake_channel(&flush_channel); return; }   /* again: it may have been about to sleep */
+    if (flush_requested()) return;
     if (!flush_due(idle) || block_io_defer()) return;
     if (!flush_thread) {   /* no memory for it at boot: the old way */
         disk_commit_poll(); if (memory_file_dirty_files()) flush_pass(idle);
         return;
     }
-    flush_idle_pass = idle; flush_wanted = true; task_wake_channel(&flush_channel);
+    flush_idle_pass = idle;
+    __atomic_store_n(&flush_wanted, 1, __ATOMIC_SEQ_CST);
+    task_wake_channel(&flush_channel);
 }
 /* sync(2), syncfs(2). What was dirty at the call goes to disk in pieces first, so other programs' file calls wait for
  * one piece and not for all of it; the last pass writes the rest, retries failed files and commits the journal. */
@@ -5593,8 +5599,13 @@ void native_io_poll(void) {
  * 100 ms collector. The 5 s IOSTAT/KSTAT/MEMSTAT trace is deferrable (Linux's deferrable timers): it is written when
  * the boot CPU passes anyway, never by waking an idle machine. */
 uint64_t native_polls_next_event(uint64_t now) {
-    if (flush_wanted) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
+    if (flush_requested()) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
     uint64_t due = disk_commit_next_event(now);
+    /* Preserve the old one-second writeback recheck without scheduling a
+     * worker on a clean disk. An AP can dirty a page or start a journal
+     * transaction between this poll and the BSP's final idle handshake.
+     * A normal scheduler pass refreshes this bound before the next halt. */
+    if (due > now + 1000000000ULL) due = now + 1000000000ULL;
     if (memory_file_dirty_files() && now + 20000000ULL < due) due = now + 20000000ULL;
     if ((gc_pending || prune_pending) && now + 100000000ULL < due) due = now + 100000000ULL;
     return due;
