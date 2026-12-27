@@ -394,6 +394,9 @@ class PerfVm:
             if caller: snap['sites'][caller] = (acquires, wait, hold)
         o += 40 * sites
         snap['text'] = struct.unpack_from(f'<{text_bytes >> 4}I', data, o); snap['text_base'] = text_base
+        snap['slide'] = text_base - (KERNEL_VMA + 0x100000)   # lock3b: KASLR slide (0 for kernels that record the unslid base)
+        o += 4 * (text_bytes >> 4)
+        snap['nobkl'] = list(struct.unpack_from(f'<{buckets}Q', data, o)) if len(data) >= o + 8 * buckets else [0] * buckets   # lock3b
         return snap
 
     def perfprof_report(self, a, b, top=30):
@@ -402,8 +405,9 @@ class PerfVm:
         from collections import Counter
         if not a or not b: return None
         syms = self._syms; funcs = sorted((v, s, n) for n, (v, s) in syms.items() if v >= KERNEL_VMA); addrs = [f[0] for f in funcs]
+        slide = b.get('slide', 0)
         def sym(address):
-            i = bisect.bisect_right(addrs, address) - 1
+            i = bisect.bisect_right(addrs, address - slide) - 1   # lock3b: unslid (KASLR)
             return funcs[i][2] if i >= 0 else '?'
         d = lambda k: [y - x for x, y in zip(a[k], b[k])]
         user, kernel, idle = sum(d('user')), sum(d('kernel')), sum(d('idle'))
@@ -428,6 +432,7 @@ class PerfVm:
                 'bkl': [{'what': bname(i), 'acquires': acq[i], 'contended': cont[i], 'wait_ms': round(wait[i] / 1e6, 1), 'hold_ms': round(hold[i] / 1e6, 1),
                          'hold_max_ms_since_boot': round(b['hold_max_ns'][i] / 1e6, 1)} for i in lock if acq[i]],
                 'bkl_total_ms': {'wait': round(sum(wait) / 1e6, 1), 'hold': round(sum(hold) / 1e6, 1), 'acquires': sum(acq)},
+                'nobkl_calls': sorted(((bname(i), n) for i, n in enumerate(d('nobkl')) if n), key=lambda x: -x[1])[:20] if 'nobkl' in a and 'nobkl' in b else [],   # lock3b
                 'bkl_taskless_sites': sites[:top]}
 
     def close(self, keep_overlay=False):

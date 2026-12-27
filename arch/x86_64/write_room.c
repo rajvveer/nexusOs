@@ -48,6 +48,7 @@ static bool room_holes(const fat32_file_t* file) {
     struct mount* m = mount_by_id(file->mount);
     return m && !m->dead && m->ops && (m->ops->flags & MOUNT_POSIX);
 }
+bool disk_file_holes(const fat32_file_t* file) { return room_holes(file); }   /* crashlog.c: core files */
 static struct room* room_of(unsigned mount) {
     struct room* pick = NULL;
     for (unsigned i = 0; i < ROOM_VOLUMES; i++) if (rooms[i].used && rooms[i].mount == mount) { rooms[i].stamp = ++room_clock; return &rooms[i]; }

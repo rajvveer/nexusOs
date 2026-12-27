@@ -13,7 +13,8 @@ automatic login). WORK/stage.qcow2 over it gets the tree's services, desktop, au
          /run/user/1201 0700; nexus's file refused; logind: sessions, seat, session 2 active (Type wayland, Leader the
          agent), GetSessionByPID(terminal) = session 2, CanPowerOff yes for alice; console devices alice's, nexus's
          processes refused (input device, alice's runtime folder, the control socket); hostile logind requests;
-         an idle inhibitor reaches Aurora                                                          -> event checked1
+         an idle inhibitor reaches Aurora; her media session (desk3b: the agent started PipeWire + WirePlumber as
+         alice in /run/user/1201 - stand-ins, fakemedia_user.c, as the base has no PipeWire)          -> event checked1
   GUI    Switch User (aurora-app ctl switch-user in alice's terminal); the greeter: nexus signs in   -> gate nexus
   hook   nexus active, alice online; alice's terminal is not among the windows; logind Active flags; console nexus's;
          alice's TakeDevice reader is revoked                                                      -> event checked2
@@ -23,7 +24,7 @@ automatic login). WORK/stage.qcow2 over it gets the tree's services, desktop, au
   GUI    the lock screen after the resume: alice's password                                         -> gate resumed
   hook   PrepareForSleep(false) seen, delay ordering in the journal                               -> event checked3
   GUI    Log Out (aurora-app ctl logout in her terminal): the greeter                               -> gate out
-  hook   no process of alice left, /run/user/1201 empty, logind: session 2 removed (SessionRemoved), nexus's remains
+  hook   no process of alice left (her media services neither), /run/user/1201 empty, logind: session 2 removed (SessionRemoved), nexus's remains
          -> event checked4; GUI: nexus unlocks his session -> gate final; hook: PowerOff through logind (root): Aurora
          shuts down and the machine powers off.
 Result: WORK/result.json.
@@ -91,6 +92,7 @@ do_nexus_control() { out=$(as_nexus /bin/aurora-app ctl lock 2>&1); echo "$out";
 do_root_control() { /bin/aurora-app ctl sessions | tee /tmp/as-sessions.txt; grep -q 'id=2 uid=1201 gid=1201 user=alice' /tmp/as-sessions.txt && grep -q 'state=active active=1' /tmp/as-sessions.txt; }
 do_hostile() { as_alice $LT hostile | tee /tmp/lt-hostile.txt; grep -q 'HOSTILE DONE' /tmp/lt-hostile.txt && ! grep -q 'HOSTILE .* FAIL' /tmp/lt-hostile.txt; }
 do_idle() { as_alice $LT inhibit idle block 12 > /tmp/lt-idle.txt 2>&1 & sleep 3; a=$(/bin/aurora-app ctl sessions | grep -o 'idle_inhibited=[01]'); wait; sleep 2; b=$(/bin/aurora-app ctl sessions | grep -o 'idle_inhibited=[01]'); cat /tmp/lt-idle.txt; echo "during $a after $b"; [ "$a" = idle_inhibited=1 ] && [ "$b" = idle_inhibited=0 ]; }
+do_media() { for n in pipewire wireplumber; do p=$(pgrep -u 1201 -x $n | head -1); [ -n "$p" ] || { echo "no $n of alice"; return 1; }; echo "$n pid $p"; tr '\0' '\n' < /proc/$p/environ | grep -x 'XDG_RUNTIME_DIR=/run/user/1201' || return 1; tr '\0' '\n' < /proc/$p/environ | grep -q '^DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1201/bus' || return 1; done; [ -S /run/user/1201/pipewire-0 ]; }
 do_take_device() { as_alice $LT take-device 13 64 600 > /tmp/lt-dev.txt 2>&1 & echo $! > /tmp/lt-dev.pid; sleep 4; cat /tmp/lt-dev.txt; grep -q 'DEVICE TAKEN 13:64' /tmp/lt-dev.txt; }
 do_nexus_active() { /bin/aurora-app ctl sessions | tee /tmp/as-s2.txt; grep -q 'id=1 uid=1000 gid=1000 user=nexus leader=1 state=active active=1' /tmp/as-s2.txt && grep -q 'id=2 uid=1201 .* state=online active=0' /tmp/as-s2.txt; }
 do_parked() { /bin/aurora-app ctl windows | tee /tmp/as-w.txt; ! grep -q 'app=nexus.terminal' /tmp/as-w.txt && grep -q 'session_uid=1000' /tmp/as-w.txt; }
@@ -127,6 +129,7 @@ check nexus-control-refused do_nexus_control
 check root-sees-sessions do_root_control
 check logind-hostile do_hostile
 check idle-inhibitor-to-aurora do_idle
+check alice-media-session do_media
 check alice-TakeDevice do_take_device
 $LT --log /tmp/lt-sig.txt watch 1800 > /dev/null 2>&1 &
 event checked1
@@ -211,6 +214,8 @@ try:
         pkg_vm.refresh_services(fs)   # services, desktop, aurora-app, nexus-auth + nexus-session, nexus-logind, logind-test
         pkg_vm.put(fs, '/usr/lib/nexus/tests/test-hook', HOOK_RUNNER.replace('@PORT@', str(args.hook_port)), 0o755)
         pkg_vm.put(fs, '/nexus/desktop.args', '--aurora\n/usr/lib/nexus/tests/svctest-wait\n')
+        fake = (ROOT / 'arch/x86_64/out/fakemedia_user.elf').read_bytes()   # desk3b: PipeWire stand-ins for the media session check
+        for name in ('pipewire', 'wireplumber'): pkg_vm.put(fs, '/usr/bin/' + name, fake, 0o755)
     print('stage overlay: %d blocks' % pkg_vm.edit_overlay(base, WORK / 'stage.qcow2', stage, nbd_port=args.nbd_port), flush=True)
     hook = HOOK.replace('@PORT@', str(args.hook_port)).replace('@APW@', APW)
     server = pkg_vm.HookServer(hook, {}, WORK / 'uploads', None, port=args.hook_port)
@@ -226,6 +231,10 @@ try:
     verdict = type_password(vm, APW, 'alice')
     login = re.search(r'\[64\] AURORA SESSION LOGIN user=alice uid=1201 id=2 agent=(\d+) first=1', vm.text()[mark:])
     check('greeter: alice signs in (first login, session 2, the launcher became her agent)', verdict == ('UNLOCKED', 'greeter') and login, (verdict, bool(login)))
+    try: media = vm.wait(r'NEXUS-SESSION media session user=alice ready bus=\d pipewire=1 wireplumber=1', mark, 60, fail=None)
+    except TimeoutError: media = None
+    fakes = re.findall(r'FAKEMEDIA (pipewire|wireplumber) uid=1201 runtime=/run/user/1201 bus=1 connected=(\d)', vm.text()[mark:])
+    check('her media session: the agent starts PipeWire then WirePlumber as alice (desk3b)', media and ('pipewire', '0') in fakes and ('wireplumber', '1') in fakes, (bool(media), fakes))
     time.sleep(3); mark = len(vm.text()); spotlight(vm, 'terminal')
     launch = vm.wait(r'\[64\] AURORA LAUNCH app=terminal pid=(\d+)', mark, 60)
     win = vm.wait(r'\[64\] AURORA WINDOW app=nexus.terminal title=[^\n]*', mark, 120); time.sleep(2)

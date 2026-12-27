@@ -40,6 +40,7 @@ static void icmp4_error(struct netdev* in, uint8_t type, uint8_t code, uint32_t 
     limit4[slot].used = true; limit4[slot].dst = src; limit4[slot].next_ns = now + (uint64_t)(sysctl_icmp_ratelimit > 0 ? sysctl_icmp_ratelimit : 0) * 1000000ULL;
     unsigned quote = length < 548 ? length : 548;                                    /* within 576 bytes (RFC 1812 4.3.2.3) */
     uint8_t body[8 + 548]; memset(body, 0, 8); body[0] = type; body[1] = code; put32(body + 4, info); memcpy(body + 8, packet, quote);
+    uint16_t sum = ip_checksum(body, (uint16_t)(8 + quote)); memcpy(body + 2, &sum, 2);
     uint32_t from = in ? netdev_v4_primary(in) : 0; if (!from) from = source_select4(src, NULL);
     (void)dst;
     extern int ip4_hold_unresolved; ip4_hold_unresolved++;

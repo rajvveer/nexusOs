@@ -47,6 +47,8 @@
 #include "aurora_a11y.h"
 #include "aurora_ime.h"
 #include "aurora_media.h"
+#include "aurora_touch.h"
+#include "aurora_remote.h"
 #include "aurora_sound.h"
 #include "aurora_xwm.h"
 #include "aurora_screencopy.h"
@@ -57,6 +59,7 @@
 #include "aurora_screenshot.h"
 #include "aurora_datetime.h"
 #include "aurora_autostart.h"
+#include "aurora_update.h"
 #include "viewporter-server-protocol.h"
 #include "../../kernel/macui.h"
 #include "../../kernel/dock.h"
@@ -540,7 +543,9 @@ static void surface_input(struct wl_client* c, struct wl_resource* resource, str
  * frame for the moment its old, smaller picture is still up. */
 static bool boxed(const struct surface* s) { return aurora_mode && s->kind == ROLE_TOPLEVEL && s->fullscreen && s->boxed && !s->x11; }
 /* A window that lies wholly in the work area stays there when it grows by itself (Chrome's first picture is half as wide
- * as its window), and so does any window in its first seconds. One the user moved over an edge, or is resizing, is left alone. */
+ * as its window), and so does any window in its first seconds. One the user moved over an edge, or is resizing, is left alone.
+ * One that grew larger than the work area is asked, once, for a size that fits. */
+static void configure(struct surface* surface);
 static void keep_inside(struct surface* s) {
     struct popup_box box;
     if (!aurora_mode || s->kind != ROLE_TOPLEVEL || !s->pixels || !s->placed || s->x11 || s->maximized || s->fullscreen || s->tile || moving == s || window_bounds(s, &box) <= 0) return;
@@ -554,6 +559,10 @@ static void keep_inside(struct surface* s) {
         if (x - box.x != s->x || y - box.y != s->y) {
             s->x = (int32_t)(x - box.x); s->y = (int32_t)(y - box.y);
             printf("[64] AURORA KEPT INSIDE app=%s x=%d y=%d w=%d h=%d\n", s->app_id, s->x + box.x, s->y + box.y, box.w, box.h); fflush(stdout);
+        }
+        if (box.w > a.w || box.h > a.h) {
+            int w = box.w < a.w ? box.w : a.w, h = box.h < a.h ? box.h : a.h;
+            if (s->requested_w != w || s->requested_h != h) { s->requested_w = w; s->requested_h = h; configure(s); }
         }
     }
     s->inside_w = box.w; s->inside_h = box.h;
@@ -1334,9 +1343,9 @@ static void get_endpoint(struct wl_client* c,struct wl_resource* seat,uint32_t i
 }
 static void get_keyboard(struct wl_client* c,struct wl_resource* r,uint32_t id){get_endpoint(c,r,id,true);}
 static void get_pointer(struct wl_client* c,struct wl_resource* r,uint32_t id){get_endpoint(c,r,id,false);}
-static void get_touch(struct wl_client* c,struct wl_resource* r,uint32_t id){(void)c;(void)id;wl_resource_post_error(r,WL_SEAT_ERROR_MISSING_CAPABILITY,"no touch hardware");}
+static void get_touch(struct wl_client* c,struct wl_resource* r,uint32_t id){aurora_touch_get(c,r,id);}   /* desk3b: aurora_touch.c */
 static const struct wl_seat_interface seat_interface={get_pointer,get_keyboard,get_touch,destroy_request};
-static void bind_seat(struct wl_client* c,void* data,uint32_t version,uint32_t id){(void)data;struct wl_resource* r=wl_resource_create(c,&wl_seat_interface,version,id);if(!r){wl_client_post_no_memory(c);return;}wl_resource_set_implementation(r,&seat_interface,NULL,NULL);wl_seat_send_capabilities(r,WL_SEAT_CAPABILITY_POINTER|WL_SEAT_CAPABILITY_KEYBOARD);if(version>=2)wl_seat_send_name(r,"nexus-seat0");}
+static void bind_seat(struct wl_client* c,void* data,uint32_t version,uint32_t id){(void)data;struct wl_resource* r=wl_resource_create(c,&wl_seat_interface,version,id);if(!r){wl_client_post_no_memory(c);return;}wl_resource_set_implementation(r,&seat_interface,NULL,NULL);wl_seat_send_capabilities(r,WL_SEAT_CAPABILITY_POINTER|WL_SEAT_CAPABILITY_KEYBOARD|(aurora_touch_present()?WL_SEAT_CAPABILITY_TOUCH:0));aurora_touch_seat(r);if(version>=2)wl_seat_send_name(r,"nexus-seat0");}
 static bool surface_origin(struct surface* surface, int64_t* x, int64_t* y) {
     *x = *y = 0;
     for (struct surface* s = surface; s; s = s->parent?s->parent:s->popup_parent){
@@ -1677,6 +1686,40 @@ static int input_event(int fd,uint32_t mask,void* data) {
     }
     if(size<0&&errno!=EAGAIN&&errno!=EINTR){perror("input");return -1;}return 0;
 }
+/* ---- touch (desk3b): the host side of aurora_touch.c ---- */
+static struct wl_resource* touch_hit(int x,int y,double* lx,double* ly){   /* the surface pointer_update() would pick at x,y */
+    if(aurora_mode&&(aurora_lock_active()||shell_hit(x,y)||aurora_wm_overlay()||moving))return NULL;
+    int saved_x=pointer_x,saved_y=pointer_y;pointer_x=x;pointer_y=y;
+    struct surface* target=NULL,*root,*active=popup_family(focus);
+    if(aurora_mode)wl_list_for_each_reverse(root,&x11_overrides,window_link)if(root->mapped&&(target=hit_family(root)))break;
+    if(!target&&active&&active->kind==ROLE_TOPLEVEL)target=hit_family(active);
+    if(!target&&aurora_mode)wl_list_for_each_reverse(root,&windows,window_link){if(!root->mapped)continue;target=hit_family(root);if(target)break;}
+    if(!target&&!aurora_mode)wl_list_for_each_reverse(root,&surfaces,link){if(root==active||root->parent||!root->mapped||root->kind!=ROLE_TOPLEVEL)continue;target=hit_family(root);if(target)break;}
+    pointer_x=saved_x;pointer_y=saved_y;
+    int64_t ox,oy;if(!target||!target->resource||!surface_origin(target,&ox,&oy))return NULL;
+    if(popup_grab&&wl_resource_get_client(target->resource)!=wl_resource_get_client(popup_grab->resource))return NULL;
+    if(aurora_mode&&target->x11&&aurora_xwm_frame_hit(target->x11,(int)(x-ox),(int)(y-oy)))return NULL;   /* Aurora's X frame: the pointer path */
+    *lx=(double)(x-ox);*ly=(double)(y-oy);return target->resource;
+}
+static bool touch_origin(struct wl_resource* r,double* x,double* y){struct surface* s=wl_resource_get_user_data(r);int64_t ox,oy;if(!s||!surface_origin(s,&ox,&oy))return false;*x=(double)ox;*y=(double)oy;return true;}
+static void touch_pointer(int x,int y,int button){pointer_absolute=false;motion_abs[0]=motion_abs_last[0]=x;motion_abs[1]=motion_abs_last[1]=y;if(!pointer_motion())pointer_update();if(button>=0)pointer_button(BTN_LEFT,button!=0);}
+static void touch_scroll(double dx,double dy,bool stop){
+    struct endpoint* e;uint32_t time=milliseconds();
+    wl_list_for_each(e,&endpoints,link)if(!e->keyboard&&endpoint_for(e,pointer_focus)){bool framed=wl_resource_get_version(e->resource)>=5;
+        if(framed)wl_pointer_send_axis_source(e->resource,WL_POINTER_AXIS_SOURCE_FINGER);
+        if(stop){if(framed){wl_pointer_send_axis_stop(e->resource,time,WL_POINTER_AXIS_VERTICAL_SCROLL);wl_pointer_send_axis_stop(e->resource,time,WL_POINTER_AXIS_HORIZONTAL_SCROLL);}}
+        else{if(dy)wl_pointer_send_axis(e->resource,time,WL_POINTER_AXIS_VERTICAL_SCROLL,wl_fixed_from_double(dy));if(dx)wl_pointer_send_axis(e->resource,time,WL_POINTER_AXIS_HORIZONTAL_SCROLL,wl_fixed_from_double(dx));}
+        if(framed)wl_pointer_send_frame(e->resource);}
+    input_boost(pointer_focus);
+}
+static void touch_focus(struct wl_resource* r){struct surface* s=wl_resource_get_user_data(r);if(s&&!popup_grab&&popup_family(s)->kind!=ROLE_IME_POPUP){focus_surface(popup_family(s));input_boost(s);}}
+static void touch_screen(int* x,int* y,int* w,int* h){   /* QEMU's touch devices report on head 0, as its tablet (input_event above) */
+    struct aurora_output* head=aurora_output_slot(0);if(!head||!head->enabled)head=aurora_output_primary();if(head->mirror>=0&&aurora_output_slot(head->mirror))head=aurora_output_slot(head->mirror);
+    *x=head->x;*y=head->y;*w=head->w;*h=head->h;
+}
+static void touch_activity(void){if(aurora_mode)aurora_lock_activity();}
+static void touch_desktop(int* x,int* y,int* w,int* h){struct popup_box b=screen_box();*x=b.x;*y=b.y;*w=b.w;*h=b.h;}   /* remote touch devices span every display */
+static const struct aurora_touch_host touch_host={touch_hit,touch_origin,touch_pointer,touch_scroll,touch_focus,touch_screen,touch_activity,touch_desktop};
 /* ---- Damage-driven composition -------------------------------------------------
  * paint() builds the bottom-to-top list of drawn surfaces, turns surface content
  * damage, moved/mapped/unmapped/restacked surfaces and changed shell elements into
@@ -2670,6 +2713,7 @@ static void shell_action(int action){
     if(action==UI_ACT_LOGOUT){aurora_session_logout();return;}if(action==UI_ACT_SWITCHUSER){aurora_lock_switch_user();return;}   /* aurora_session.h */
     if(action==UI_ACT_INPUT_NEXT){aurora_keyboard_next();return;}
     if(action==UI_ACT_CAPTURE_STOP){aurora_screencopy_stop_all();shell_message("Screen sharing stopped.");return;}   /* the menu-bar indicator (aurora_screencopy.h) */
+    if(action==UI_ACT_REMOTE_STOP){aurora_remote_stop_all();shell_message("Remote control stopped.");return;}   /* desk3b: aurora_remote.h */
     if(action==UI_ACT_SHUTDOWN){
         shutting_down=!shutting_down;shutdown_quiet=shutdown_began=milliseconds();shutdown_stage=shutdown_forced=0;aurora_power_restart(false);aurora_ime_restarts(!shutting_down);   /* no input-method restarts while ending programs */
         if(shutting_down){aurora_session_shutdown();android_session_stop();struct surface* s;wl_list_for_each(s,&windows,window_link)if(s->role)toplevel_close(s);
@@ -2681,10 +2725,11 @@ static void shell_action(int action){
     if(action==UI_ACT_ZOOM){if(active&&active->role){if(active->maximized||active->fullscreen)top_restore(wl_resource_get_client(active->role),active->role);else top_maximize(wl_resource_get_client(active->role),active->role);}return;}
     if(action>=DOCK_EXTRA_ACTION){dock_extra_click(action-DOCK_EXTRA_ACTION);return;}   /* a running app or minimized window in the dock */
     if(shutting_down){shell_message("Finish or cancel shutdown before opening another application.");return;}
-    if(action>=WINEAPPS_ACTION_BASE&&action<WINEAPPS_ACTION_BASE+WINEAPPS_MAX){char name[64]="";bool android=wineapps_is_android(action);int pid=wineapps_launch(action,name,sizeof(name));
-        if(pid>0&&android){desktop_focus=false;printf("[64] AURORA LAUNCH app=android:%s pid=%d\n",name,pid);fflush(stdout);char text[96];snprintf(text,sizeof(text),"Opening %s...",name);shell_message(text);}
+    if(action>=WINEAPPS_ACTION_BASE&&action<WINEAPPS_ACTION_BASE+WINEAPPS_MAX){char name[64]="",text[96];bool android=wineapps_is_android(action),installed=wineapps_system(action);int pid=wineapps_launch(action,name,sizeof(name));
+        if(pid>0&&(android||installed)){desktop_focus=false;printf("[64] AURORA LAUNCH app=%s:%s pid=%d\n",android?"android":"desktop",name,pid);fflush(stdout);snprintf(text,sizeof(text),"Opening %s...",name);shell_message(text);}
         else if(pid>0){desktop_focus=false;printf("[64] AURORA LAUNCH app=wine:%s pid=%d\n",name,pid);fflush(stdout);shell_message("Opening Windows program...");}
         else if(android)shell_message("The Android app could not be started.");
+        else if(installed)shell_message("The application could not be started.");
         else{shell_message(pid==-ENODEV?"This program is on the games disk, which is not attached.":pid==-EBUSY?STEAM_BUSY_TEXT:pid==-ENOTSUP?STEAM_NO_X11_TEXT:
                            "The Windows program could not be started.");}
         return;}
@@ -3514,6 +3559,7 @@ static int setup(void) {
     if(!xkb_context)return -1;
     if(!keymap_build("us",""))return -1;
     display=wl_display_create();if(!display||wl_display_init_shm(display))return -1;
+    wl_display_set_default_max_buffer_size(display,1<<20);   /* a client's socket queue is bounded (ipc.c): events for a busy client wait here; with libwayland's 4 KiB it would be disconnected */
     aurora_dmabuf_init(display); /* GPU clients: zwp_linux_dmabuf_v1 when /dev/dri/renderD128 exists */
     if(!wl_global_create(display,&wl_compositor_interface,4,NULL,bind_compositor)||!wl_global_create(display,&xdg_wm_base_interface,5,NULL,bind_shell)||!wl_global_create(display,&wl_seat_interface,5,NULL,bind_seat))return -1;
     frame_timer_open();
@@ -3576,6 +3622,7 @@ static void android_session_boot(void){
         execl(ANDROID_SESSION,"android-session","daemon","--size",size,"--density",density,(char*)NULL);_exit(127);}
     if(pid>0){printf("[64] AURORA ANDROID SESSION pid=%d size=%s density=%s\n",(int)pid,size,density);fflush(stdout);android_present=getuid()==1000;}   /* Android: the first account's */
 }
+static void autostart_idle(void* data){(void)data;aurora_autostart_run();}   /* after the X display is open (aurora_xwm.c, an earlier idle callback): login items find it */
 int main(int argc,char** argv) {
     aurora_netstatus_privsep(); /* pid 1 started as root: root services (nexus-netd), then the desktop user for good (aurora_netstatus.c) */
     bool chrome_session=argc==2&&!strcmp(argv[1],"--chrome-session");
@@ -3600,8 +3647,9 @@ int main(int argc,char** argv) {
     }
     aurora_services_start(wl_display_get_event_loop(display),aurora_mode?aurora_session_notify:plain_notify); /* notifications (history, Do Not Disturb: aurora_notices.c), nexusd services + journal (aurora_services.c) */
     if(aurora_mode){void aurora_crash_boot_notice(void);aurora_crash_boot_notice();}   /* "NexusOS restarted because of a problem" (aurora_crash.c) */
-    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_sound_init(wl_display_get_event_loop(display),shell_message);aurora_mediasession_start(wl_display_get_event_loop(display));aurora_appvolume_init(wl_display_get_event_loop(display));} /* USB drives: automount + notices */
-    if(aurora_mode){aurora_datetime_init(wl_display_get_event_loop(display));aurora_autostart_run();}   /* Date & Time without a root service, login items (aurora_datetime.h, aurora_autostart.h) */
+    if(aurora_mode)aurora_update_notices(wl_display_get_event_loop(display));   /* NexusOS core updates: ready, started, did not start */
+    if(aurora_mode){puts("[64] AURORA READY persistent desktop");fflush(stdout);aurora_netstatus_boot(wl_display_get_event_loop(display));android_session_boot();aurora_media_init(wl_display_get_event_loop(display),shell_message);aurora_touch_init(wl_display_get_event_loop(display),&touch_host);aurora_remote_init(wl_display_get_event_loop(display));aurora_sound_init(wl_display_get_event_loop(display),shell_message);aurora_mediasession_start(wl_display_get_event_loop(display));aurora_appvolume_init(wl_display_get_event_loop(display));} /* USB drives: automount + notices */
+    if(aurora_mode){aurora_datetime_init(wl_display_get_event_loop(display));if(!wl_event_loop_add_idle(wl_display_get_event_loop(display),autostart_idle,NULL))aurora_autostart_run();}   /* Date & Time without a root service, login items (aurora_datetime.h, aurora_autostart.h) */
     pid_t child=-1;if(argc>1){child=fork();if(child<0){perror("desktop fork");return 1;}if(!child){execv(argv[1],argv+1);perror("desktop exec");_exit(127);}}
     uint32_t clock_due=milliseconds()+clock_delay();int status=0;bool main_done=false;char clock_text[64];ui_format_clock(clock_text);
     /* Event driven: sleep until input, a client request, a child exit or the next due frame/clock/notice. */

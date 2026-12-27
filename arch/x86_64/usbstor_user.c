@@ -1,12 +1,15 @@
 /* USB mass storage campaign (tests/test_x64_usbstorage.py): runs as /sbin/init on an ext4 root, the stick is sda.
- *   storage64 [phase]       unprivileged phases, then execs /bin/storage64-root (set-user-ID root) for "root"
- * Phases: basic (nodes, stat, ioctls, sysfs, /proc/partitions, pattern reads, unaligned/O_DIRECT writes, errors,
- * O_EXCL), root (BLKRRPART busy/ok, BLKPG delete/add/resize + uevents), hotplug (uevent add of sdb, I/O, surprise
- * removal while reading: EIO, remove uevent, node gone). The host coordinates hot-plug through QMP on markers. */
+ *   storage64 [phase]       the unprivileged check, then /bin/storage64-root (set-user-ID root) for everything else
+ * Phases: user (desk3b: the session owns no block device - USB nodes root:disk 0660, uid 1000 cannot open them),
+ * basic (nodes, stat, ioctls, sysfs, /proc/partitions, pattern reads, unaligned/O_DIRECT writes, errors, O_EXCL), root
+ * (BLKRRPART busy/ok, BLKPG delete/add/resize + uevents, other users refused), hotplug (uevent add of sdb, I/O, surprise
+ * removal while reading: EIO, remove uevent, node gone) - basic, root and hotplug as root. The host coordinates
+ * hot-plug through QMP on markers. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/blkpg.h>
 #include <linux/fs.h>
 #include <linux/hdreg.h>
@@ -78,7 +81,7 @@ static void phase_basic(void) {
     CHECK(strstr(text, " sda\n") && strstr(text, " sda1\n") && strstr(text, " sda2\n"));
     struct stat st; CHECK(stat("/dev/sda", &st) == 0 && S_ISBLK(st.st_mode) && major(st.st_rdev) == 8 && minor(st.st_rdev) == 0);
     CHECK(stat("/dev/sda2", &st) == 0 && S_ISBLK(st.st_mode) && major(st.st_rdev) == 8 && minor(st.st_rdev) == 2);
-    CHECK(st.st_uid == 1000 && st.st_gid == 6 && (st.st_mode & 0777) == 0660);
+    CHECK(st.st_uid == 0 && st.st_gid == 6 && (st.st_mode & 0777) == 0660);   /* desk3b: root:disk, USB drives too */
     DIR* dev = opendir("/dev"); CHECK(dev); int seen = 0; struct dirent* e;
     while ((e = readdir(dev))) { if (!strcmp(e->d_name, "sda") || !strcmp(e->d_name, "sda2")) { CHECK(e->d_type == DT_BLK); seen++; } }
     closedir(dev); CHECK(seen == 2);
@@ -90,7 +93,9 @@ static void phase_basic(void) {
     int ro = -1; CHECK(ioctl(fd, BLKROGET, &ro) == 0 && ro == 0);
     unsigned short rotational = 9; CHECK(ioctl(fd, BLKROTATIONAL, &rotational) == 0 && rotational == 0);
     struct hd_geometry g; CHECK(ioctl(fd, HDIO_GETGEO, &g) == 0 && g.heads == 255 && g.sectors == 63 && g.start == 0);
-    CHECK(ioctl(fd, BLKRRPART) == -1 && errno == EACCES);              /* needs CAP_SYS_ADMIN */
+    /* desk3b: the owner rule is gone - root (CAP_SYS_ADMIN) re-reads the partitions and flushes, as Linux */
+    CHECK(ioctl(fd, BLKRRPART) == 0);
+    CHECK(ioctl(fd, BLKFLSBUF) == 0);
     CHECK(ioctl(fd, 0x12345678) == -1 && errno == ENOTTY);
     CHECK(lseek(fd, 0, SEEK_END) == (off_t)bytes);
     uint8_t mbr[512]; CHECK(pread(fd, mbr, 512, 0) == 512 && mbr[510] == 0x55 && mbr[511] == 0xAA);
@@ -155,6 +160,19 @@ static void phase_basic(void) {
     CHECK(open("/dev/sda9", O_RDONLY) == -1 && errno == ENOENT);
     say("BASIC PASSED: nodes, stat, block ioctls, sysfs, /proc/partitions, pattern I/O, O_DIRECT, ENOSPC, O_EXCL");
 }
+/* integ3: an ioctl on an inherited descriptor in a child running as `uid` without capabilities: 0 or its errno */
+static int as_user(uid_t uid, int fd, unsigned long request) {
+    pid_t pid = fork(); if (pid < 0) return -1;
+    if (!pid) { if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(97); _exit(ioctl(fd, request) == 0 ? 0 : errno & 0x7f); }
+    int status; if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
+static int open_as_user(uid_t uid, const char* path) {   /* 0 if `uid` could open path read-only, else its errno */
+    pid_t pid = fork(); if (pid < 0) return -1;
+    if (!pid) { if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(97); _exit(open(path, O_RDONLY | O_CLOEXEC) >= 0 ? 0 : errno & 0x7f); }
+    int status; if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+    return WEXITSTATUS(status);
+}
 static void phase_root(void) {
     CHECK(geteuid() == 0);
     int events = uevent_socket();
@@ -163,6 +181,16 @@ static void phase_root(void) {
     CHECK(ioctl(disk, BLKRRPART) == -1 && errno == EBUSY);                  /* a partition is open */
     CHECK(ioctl(part, BLKRRPART) == -1 && errno == EINVAL);                 /* not on a partition */
     close(part);
+    CHECK(as_user(1001, disk, BLKRRPART) == EACCES && as_user(1001, disk, BLKFLSBUF) == EACCES);   /* integ3: another user */
+    CHECK(as_user(1000, disk, BLKRRPART) == EACCES && as_user(1000, disk, BLKFLSBUF) == EACCES);   /* desk3b: the desktop user neither */
+    CHECK(open_as_user(1000, "/dev/sda") == EACCES && open_as_user(1000, "/dev/sda2") == EACCES);
+    int nvme = open("/dev/nvme0n1", O_RDONLY | O_CLOEXEC); CHECK(nvme >= 0);   /* integ3: a non-removable disk: CAP_SYS_ADMIN only */
+    CHECK(as_user(1000, nvme, BLKRRPART) == EACCES && as_user(1000, nvme, BLKFLSBUF) == EACCES);
+    struct stat ns; CHECK(fstat(nvme, &ns) == 0); close(nvme);
+    unlink("/root-usbstor-nvme");   /* its node made by root and given to the user grants nothing either */
+    CHECK(mknod("/root-usbstor-nvme", S_IFBLK | 0600, ns.st_rdev) == 0 && chown("/root-usbstor-nvme", 1000, 1000) == 0);
+    CHECK(open_as_user(1000, "/root-usbstor-nvme") == EACCES);
+    CHECK(unlink("/root-usbstor-nvme") == 0);
     CHECK(ioctl(disk, BLKRRPART) == 0);
     CHECK(wait_uevent(events, "remove", "sda2", 10) && wait_uevent(events, "add", "sda2", 10) && wait_uevent(events, "change", "sda", 10));
     struct stat st; CHECK(stat("/dev/sda2", &st) == 0 && S_ISBLK(st.st_mode));
@@ -224,19 +252,31 @@ static void phase_hotplug(void) {
     printf("[64] USBSTOR HOTPLUG REMOVE PASSED reads=%llu\n", (unsigned long long)reads); fflush(stdout);
     close(events);
 }
+static void phase_user(void) {   /* desk3b: the desktop user (uid 1000, no groups) owns no block device */
+    CHECK(getuid() == 1000 && geteuid() == 1000);
+    struct stat st; CHECK(stat("/dev/sda", &st) == 0 && S_ISBLK(st.st_mode) && st.st_uid == 0 && st.st_gid == 6 && (st.st_mode & 0777) == 0660);
+    errno = 0; CHECK(open("/dev/sda", O_RDONLY | O_CLOEXEC) == -1 && errno == EACCES);
+    errno = 0; CHECK(open("/dev/sda2", O_RDWR | O_CLOEXEC) == -1 && errno == EACCES);
+    say("USER PASSED: USB nodes root:disk 0660, the desktop user cannot open them (the disk service nexus-diskd does that)");
+}
 int main(int argc, char** argv) {
     char mode[32] = "all";
     if (argc > 1) snprintf(mode, sizeof(mode), "%s", argv[1]);
     else if (slurp("/nexus/usbstor-mode", mode, sizeof(mode)) <= 0) strcpy(mode, "all");
+    mode[strcspn(mode, "\n")] = 0;
     const char* phase = mode;
     if (!strcmp(phase, "root")) { phase_root(); return 0; }
-    phase_basic();
-    if (access("/bin/storage64-root", X_OK) == 0) {
+    bool hotplug = strcmp(phase, "nohotplug") && strcmp(phase, "rootnohotplug");
+    if (geteuid() != 0 && access("/bin/storage64-root", X_OK) == 0) {   /* the session's view, then the rest as root */
+        phase_user();
         pid_t pid = fork(); CHECK(pid >= 0);
-        if (!pid) { execl("/bin/storage64-root", "storage64-root", "root", (char*)NULL); _exit(98); }
+        if (!pid) { execl("/bin/storage64-root", "storage64-root", hotplug ? "rootall" : "rootnohotplug", (char*)NULL); _exit(98); }
         int status; CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        return 0;
     }
-    if (strcmp(phase, "nohotplug")) phase_hotplug();
+    phase_basic();
+    if (geteuid() == 0) phase_root();
+    if (hotplug) phase_hotplug();
     say("ALL PASSED");
     return 0;
 }

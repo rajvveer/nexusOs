@@ -45,10 +45,11 @@ void native_network_poll(void) {
     if(!stack||net_is_busy())return;
     bool frames=ready&&native_nic_rx_pending(),loop=ip_loopback_pending(),air=wifi_rx_pending();   /* air: the virtual Wi-Fi medium */
     uint64_t now=native_clock_ns();
-    if(!frames&&!loop&&!air&&now<next_timers)return;
+    if(!frames&&!loop&&!air&&!wireguard_rx_pending()&&now<next_timers)return;
     system_ticks=(uint32_t)(now/(1000000000ULL*65536/1193182));
     if(frames||loop){tcp_batch_begin();if(frames)native_nic_poll();if(loop)ip_loopback_poll();tcp_batch_end();}
     if(air){tcp_batch_begin();wifi_rx_flush();tcp_batch_end();} /* NIC frames, loopback (ip.c) */
+    if(wireguard_rx_pending()){tcp_batch_begin();wireguard_rx_flush();tcp_batch_end();} /* what came out of a tunnel */
     if(now>=next_timers){next_timers=now+TIMER_PERIOD_NS;tcp_timer();tcp_collect();if(ready)native_dhcp_poll();netdev_poll(now);igmp_poll(now);ip4_hold_poll(now);}
     inet_poll();
 }
@@ -77,7 +78,7 @@ static uint64_t traffic(void) {
 static bool wireguard_up(void) { for (struct netdev* d = netdevs; d; d = d->next) if (!strcmp(d->kind, "wireguard")) return true; return false; }
 uint64_t native_network_next_event(uint64_t now) {
     if(!stack) return ~0ULL;
-    if(net_is_busy()||(ready&&native_nic_rx_pending())||ip_loopback_pending()) return now;
+    if(net_is_busy()||(ready&&native_nic_rx_pending())||ip_loopback_pending()||wireguard_rx_pending()) return now;
     if(rz_pci_active()||!tcp_timers_idle()) return next_timers;
     uint64_t seen = traffic();
     if (seen != traffic_seen || !traffic_at) { traffic_seen = seen; traffic_at = now; }
@@ -101,7 +102,7 @@ bool native_loopback_poll(void) {
     if(!stack||net_is_busy())return false;
     system_ticks=(uint32_t)(native_clock_ns()/(1000000000ULL*65536/1193182));
     delivering=true;
-    for(unsigned round=0;round<LOOPBACK_ROUNDS&&ip_loopback_pending();round++){tcp_batch_begin();ip_loopback_poll();tcp_batch_end();}
+    for(unsigned round=0;round<LOOPBACK_ROUNDS&&(ip_loopback_pending()||wireguard_rx_pending());round++){tcp_batch_begin();ip_loopback_poll();wireguard_rx_flush();tcp_batch_end();}
     delivering=false;inet_poll();return true;
 }
 bool native_network_selftest(uint16_t port) {

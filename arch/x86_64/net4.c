@@ -235,12 +235,16 @@ bool ip4_accept_destination(uint32_t address) {
 
 /* ---- ICMP port unreachable for UDP without a socket (RFC 1122 4.1.3.1), rate limited per destination ---- */
 static struct { uint32_t dst; uint64_t next_ns; bool used; } unreachable_limit[16];
-void icmp4_port_unreachable(uint32_t source, uint32_t destination, uint16_t source_port, uint16_t destination_port, const void* data, unsigned length) {
-    if (!source || (source >> 28) >= 14 || ip_is_local(source) || (destination >> 28) >= 14) return;
-    uint64_t now = native_clock_ns(); unsigned slot = source % 16;   /* one error per icmp_ratelimit ms per destination */
-    if (unreachable_limit[slot].used && unreachable_limit[slot].dst == source && unreachable_limit[slot].next_ns > now) return;
+bool icmp4_rate_allow(uint32_t source) {   /* one error per icmp_ratelimit ms per destination (nft.c: rejects too) */
+    uint64_t now = native_clock_ns(); unsigned slot = source % 16;
+    if (unreachable_limit[slot].used && unreachable_limit[slot].dst == source && unreachable_limit[slot].next_ns > now) return false;
     unreachable_limit[slot].used = true; unreachable_limit[slot].dst = source;
     unreachable_limit[slot].next_ns = now + (uint64_t)(sysctl_icmp_ratelimit > 0 ? sysctl_icmp_ratelimit : 0) * 1000000ULL;
+    return true;
+}
+void icmp4_port_unreachable(uint32_t source, uint32_t destination, uint16_t source_port, uint16_t destination_port, const void* data, unsigned length) {
+    if (!source || (source >> 28) >= 14 || ip_is_local(source) || (destination >> 28) >= 14) return;
+    if (!icmp4_rate_allow(source)) return;
     unsigned quoted = length > 520 ? 520 : length;
     uint8_t message[8 + 28 + 520] = {0};
     message[0] = 3; message[1] = 3;

@@ -91,6 +91,8 @@ void task_kernel_sleep(void* channel, uint64_t deadline);           /* such a th
 void task_kernel_sleep_unless(void* channel, uint64_t deadline, volatile int* pending);   /* not when *pending is set; 0: no deadline */
 void kernel_lock_acquire(void);
 void kernel_lock_release(void);
+bool kernel_lock_contended(void);   /* lock3b: another CPU spins for the big lock */
+bool kernel_lock_break(void);       /* lock3b (kernel.c): let it in and take the lock back (long sections), see there */
 void smp_send_ipi(unsigned cpu, unsigned vector);
 bool smp_wake_idle(void); /* false: no CPU was idle */
 void smp_tlb_shootdown(uint64_t root, bool drop);
@@ -497,6 +499,8 @@ uint32_t seat_open_token(void);                /* stored in an input reader at o
 bool seat_revoked(uint32_t token);             /* the console user changed since (not for root/pid 1 readers) */
 int64_t seat_prctl(uint64_t operation, uint64_t value);   /* prctl(PR_NEXUS_SEAT, 0 get | 1 set, uid) */
 #define PR_NEXUS_SEAT 0x4E585301
+#define PR_NEXUS_CAMERA 0x4E585303                  /* camera privacy rules (v4l2.c v4l2_privacy_prctl) */
+int64_t v4l2_privacy_prctl(uint64_t operation, uint64_t a, uint64_t b, uint64_t c);
 void input_init(void);
 void input_irq(void);
 bool native_nic_init(void);
@@ -529,6 +533,12 @@ int ip_loopback_pending(void);    /* kernel/ip.c: loopback packets waiting for t
 int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t data);
 int64_t task_itimer(uint64_t call, uint64_t which, uint64_t value, uint64_t old);   /* alarm, getitimer, setitimer */
 int task_ptrace_stop(struct registers* r, int number);
+/* app3b: ptrace.c hooks (kernel.c syscall entry/exit and #DB/#BP, signal.c, seccomp.c, trap64) */
+extern unsigned ptrace_active;
+bool task_ptraced(void); bool task_ptrace_syscall_enter(struct registers* r); void task_ptrace_syscall_exit(struct registers* r, uint64_t call);
+struct registers* task_ptrace_trap(struct registers* r); void ptrace_kernel_debug_trap(void); uint64_t ptrace_debug_stack_top(unsigned cpu);
+int task_ptrace_signal_stop(struct registers* r, void* info); bool task_ptrace_jobctl(struct registers* r); int task_ptrace_seccomp(struct registers* r, uint32_t data);
+void task_ptrace_exit_event(struct registers* r); bool task_trap_pending(void);
 struct address_space* task_space(uint32_t tid);
 int task_set_name_tid(uint32_t tid, const char* name);
 int64_t space_access(struct address_space* space, uint64_t address, void* buffer, uint64_t count, bool write);
@@ -685,6 +695,7 @@ bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
 bool task_uid_alive(uint32_t uid);
 void keyring_process_exit(uint32_t pid, uint32_t session);   /* kabi3: keyring.c, process.c terminate */
 void task_syscall_mark(struct registers* frame, int64_t number);   /* kabi3: /proc/PID/syscall */
+void task_restart_note(uint64_t deadline); void task_restart_arm(uint64_t call); bool task_restart_deadline(uint64_t* deadline);   /* timed sleeps ended by a stop only keep their deadline (process.c) */
 int task_syscall_text(uint32_t tid, char* out, unsigned capacity);   /* kabi3: EPOLLEXCLUSIVE (event.c) */
 /* Internal IDs serve the scheduler and the initial procfs mount. */
 uint32_t task_pid(void);
@@ -917,7 +928,7 @@ int signal_mask_change(uint64_t how, uint64_t set, uint64_t old, uint64_t size);
 int signal_pending_mask(uint64_t address, uint64_t size);
 int signal_altstack(uint64_t address, uint64_t old, uint64_t rsp);
 int signal_send(int64_t pid, uint64_t number, int code);
-struct registers* signal_dispatch(struct registers* r);
+struct registers* signal_dispatch(struct registers* r); struct registers* signal_dispatch_restart(struct registers* r, unsigned again);
 struct registers* signal_fault(struct registers* r, unsigned number, int code, uint64_t address);
 struct registers* signal_return(struct registers* r);
 
@@ -999,7 +1010,13 @@ bool signals_nocldstop(struct signal_state* state);
 bool signals_stop_pending(void);
 uint64_t space_resident_pages(struct address_space* space);
 uint64_t space_read(struct address_space* space, uint64_t address, void* output, uint64_t count);
+uint64_t space_next_page(struct address_space* space, uint64_t at, uint64_t end);   /* core files: the next page with contents */
+bool space_dump_skips(struct address_space* space, uint64_t address);
+struct open_file* kernel_core_create(const char* name);   /* core files: a new file of the caller, pinned; or NULL */
+bool kernel_may_follow(const char* path);                 /* fs.protected_symlinks for the last link of a path */
+int disk_may_link(const fat32_file_t* file);              /* vfs.c: fs.protected_hardlinks: 0 or -EPERM */
 void space_arguments(struct address_space* space, uint64_t range[4]);
+void space_auxv(struct address_space* space, uint64_t range[2]);   /* app3b: /proc/PID/auxv */
 uint64_t space_virtual_bytes(struct address_space* space, uint64_t* stack, uint64_t* data);
 uint64_t space_locked_bytes(struct address_space* space);   /* mlocked bytes (VmLck) */
 int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity);
@@ -1008,6 +1025,7 @@ struct task_info {
     char state, name[16]; int nice, oom_score_adj; unsigned processor;
     uint64_t cpu_ns, start_ns, faults, child_faults, child_cpu_ns, voluntary, involuntary;
     struct address_space* space; struct terminal* terminal;
+    uint32_t tracer;   /* app3b: the tracer's process (kernel pid; 0 untraced) - /proc status TracerPid */
 };
 bool task_info(uint32_t tid, bool thread, struct task_info* info);
 /* /proc/PID/task/TID/kstack (kernel option debug.kstack): where a task sleeps in the kernel */
@@ -1149,6 +1167,7 @@ struct landlock_domain;
 extern unsigned landlock_users;                             /* credentials with a domain (native_dispatch fast path) */
 int64_t landlock_call(struct registers* r);                 /* landlock_create_ruleset, _add_rule, _restrict_self */
 int64_t landlock_check(struct registers* r);                /* native_dispatch: 0 or -EACCES/-EXDEV/... */
+int landlock_core_check(const char* path, bool replaces);   /* the caller's core file: 0 or -EACCES */
 void landlock_retain(struct landlock_domain* domain);       /* credentials.c: a copy of credentials keeps the sandbox */
 void landlock_release(struct landlock_domain* domain);
 struct landlock_domain* credentials_landlock(const struct credentials* credentials);
@@ -1166,6 +1185,11 @@ void kabi_pdeath_forget(uint32_t tid);
 struct poll_hook { struct poll_hook *s_next, *s_prev; void* source; void* channel; unsigned s_bucket; bool linked; uint32_t fired; void (*notify)(struct poll_hook* hook); };
 void event_hook_add(struct poll_hook* hook, void* source, void* channel);   /* event.c: wake `channel` (and count) on changes */
 void event_hook_remove(struct poll_hook* hook);
+/* event.c: what a (kernel, real) uid holds of kernel objects no resource limit covers: epoll watches (count), io_uring memory (bytes) */
+enum { USER_WATCHES, USER_RINGS, USER_KINDS };
+bool object_charge(uint32_t uid, unsigned kind, uint64_t amount, uint64_t limit);   /* false: over the limit, nothing charged */
+void object_uncharge(uint32_t uid, unsigned kind, uint64_t amount);
+bool signalfd_descriptor(struct open_file* description);                    /* signalfd.c */
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */

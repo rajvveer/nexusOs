@@ -363,7 +363,7 @@ unsigned pmtu_get(uint8_t family, const struct ip6a* dst) {
     return 0;
 }
 void pmtu_update(uint8_t family, const struct ip6a* dst, unsigned mtu) {
-    unsigned floor = family == AF_INET6 ? 1280 : 552;   /* IPv6 minimum link MTU; Linux min_pmtu for IPv4 */
+    unsigned floor = family == AF_INET6 ? 1280 : 576;   /* IPv6 minimum link MTU; IPv4: what TCP always sends (ip_route_mss: 536 + 40) must fit */
     if (mtu < floor) mtu = floor;
     uint64_t now = native_clock_ns(); unsigned victim = 0;
     for (unsigned i = 0; i < PMTU_ENTRIES; i++) {

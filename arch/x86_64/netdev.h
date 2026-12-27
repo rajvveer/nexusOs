@@ -503,7 +503,7 @@ struct inet_rx_info {
     bool multicast;
 };
 bool inet_udp_receive(const struct inet_rx_info* info, const void* data, unsigned length); /* false: no socket (port unreachable) */
-void inet_icmp6_error(const struct ip6a* reporter, uint8_t type, uint8_t code, uint32_t info, const uint8_t* inner, unsigned length);
+bool inet_icmp6_error(const struct ip6a* reporter, uint8_t type, uint8_t code, uint32_t info, const uint8_t* inner, unsigned length);   /* true: a socket has the quoted flow */
 void inet_raw_receive(uint8_t family, const struct inet_rx_info* info, uint8_t protocol, const uint8_t* packet, unsigned length,
                       const uint8_t* payload, unsigned payload_length);
 bool inet_ping_receive(uint8_t family, const struct inet_rx_info* info, const uint8_t* message, unsigned length);
@@ -512,6 +512,8 @@ void inet_dev_down(struct netdev* dev);
 unsigned inet_proc_lines(int family, int kind, char* out, unsigned capacity);   /* /proc/net/{tcp,udp,raw}[6]; kind 1..4 */
 bool inet_wireguard_port(uint16_t port, uint8_t family);                        /* wireguard.c */
 bool wireguard_receive(const struct inet_rx_info* info, const void* data, unsigned length);
+bool wireguard_rx_pending(void);                                                 /* decrypted packets that wait for the network poll */
+void wireguard_rx_flush(void);
 void wifi_poll(uint64_t now);                                                    /* wifi.c: MLME timers, beacons, scans */
 bool wifi_rx_pending(void);                                                      /* frames on the virtual radio medium */
 void wifi_rx_flush(void);
@@ -524,6 +526,7 @@ uint64_t mc_next_event(uint64_t now);                                           
 uint64_t wifi_next_event(uint64_t now);                                         /* wifi.c: scan dwell, auth/assoc retry, beacons, beacon loss */
 void wireguard_poll(uint64_t now);                                               /* timers (netdev_poll) */
 void icmp4_port_unreachable(uint32_t source, uint32_t destination, uint16_t source_port, uint16_t destination_port, const void* data, unsigned length);
+bool icmp4_rate_allow(uint32_t source);                                          /* net4.c: net.ipv4.icmp_ratelimit for errors sent to `source` */
 
 /* ---- AF_PACKET (packet.c) ---- */
 void packet_tap(struct netdev* dev, const uint8_t* frame, unsigned length, uint8_t pkttype, uint16_t protocol, bool outgoing);

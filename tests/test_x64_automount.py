@@ -4,7 +4,9 @@
            [--smp 2]
 
 --source (a published desktop64 image, default the fresh lead copy) is only read: out/desktop.elf (/sbin/init) and
-out/aurora_app.elf (/bin/aurora-app) go into WORK/staged.qcow2, a few-MiB overlay on it (tests/overlay_stage.py),
+out/aurora_app.elf (/bin/aurora-app) and the root disk service with its broker (desk3b: out/nexus-diskd.elf,
+nexus-polkitd.elf, nexus-auth.elf in /usr/libexec - Aurora's root phase starts them; the mounts are the service's)
+go into WORK/staged.qcow2, a few-MiB overlay on it (tests/overlay_stage.py),
 and every boot adds its own throw-away overlay on top, on a PC with an xHCI controller. Two FAT sticks are built on the host (FAT32 "NEXUSUSB", FAT16 "PHOTOS").
 
 boot 1 (hot-plug, QMP device_add/device_del usb-storage):
@@ -148,7 +150,7 @@ def boot_hotplug(disk, sticks):
         vm.wait(r'AURORA WINDOW app=nexus.terminal', mark2, 60); time.sleep(2); vm.type('cd /media/nexus/NEXUSUSB\n'); time.sleep(1)
         mark2 = len(vm.text()); click(vm, x + 14, y + 8); click(vm, x + eject[0], y + eject[1])   # Files comes in front of the Terminal
         u = vm.wait(r'AURORA FILES EJECT source=(\S+) disk=(\S+) result=(-?\d+)', mark2, 30); time.sleep(1); vm.shot('eject-busy')
-        check('Eject of a drive in use is refused', u.group(1) == again + '1' and u.group(3) == '-16', u.group(0))
+        check('Eject of a drive in use is refused and says so', u.group(1) == again + '1' and u.group(3) != '0' and re.search(r' is in use', vm.text()[mark2:]), u.group(0))
         vm.tap('alt', 'tab'); time.sleep(1); vm.type('cd\n'); time.sleep(1)
         mark2 = len(vm.text()); click(vm, x + 14, y + 8); click(vm, x + eject[0], y + eject[1])   # Files comes in front of the Terminal
         u = vm.wait(r'AURORA FILES EJECT source=(\S+) disk=(\S+) result=(-?\d+)', mark2, 30)
@@ -181,7 +183,10 @@ def boot_coldplug(disk, sticks):
 import overlay_stage  # noqa: E402
 disk = WORK / 'staged.qcow2'
 try:
-    staged = overlay_stage.stage(args.source, disk, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'nexus/desktop.args': '--aurora\n'})
+    staged = overlay_stage.stage(args.source, disk, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'nexus/desktop.args': '--aurora\n',
+                                                     # desk3b: the root disk service mounts for the session (polkit: yes for the active session)
+                                                     'usr/libexec/nexus-diskd': OUT / 'nexus-diskd.elf', 'usr/libexec/nexus-polkitd': OUT / 'nexus-polkitd.elf',
+                                                     'usr/libexec/nexus-auth': OUT / 'nexus-auth.elf'})
     print(f'staged {staged >> 10} KiB into {disk.name} over {args.source}', flush=True)
     sticks = {'usb': WORK / 'nexususb.img', 'photos': WORK / 'photos.img'}
     mbr_stick(sticks['usb'], 64 * 1024 * 1024, 32, 'NEXUSUSB', {'HELLO.TXT': b'hello from a USB stick\n', 'DATA/README.TXT': b'nested\n'})

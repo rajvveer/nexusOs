@@ -21,6 +21,7 @@
  * are 0x80000000 + the mountinfo id (statx STATX_MNT_ID_UNIQUE agrees). */
 #include "native.h"
 #include "uaccess.h"
+#include "nobkl.h"   /* lock3b */
 #include "mount.h"
 #include "blockdev.h"
 #include "../../kernel/string.h"
@@ -59,6 +60,14 @@ static int rseq_update(struct task_rseq* t, struct registers* r) {
     uint32_t cpu = cpu_self()->index, ids[2] = {cpu, cpu}, tail[2] = {0, cpu};   /* cpu_id_start, cpu_id; node_id, mm_cid */
     if (copy_to_user((void*)t->area, ids, 8) || copy_to_user((void*)(t->area + 20), tail, 8)) return -14;
     return 0;
+}
+/* lock3b: the same update at trap64's return without the big lock (the area belongs to the running task; user copies fault
+ * in like any BKL-free call's). False: run rseq_user_return under the lock (it raises the SIGSEGV); the update is idempotent. */
+bool rseq_user_return_unlocked(struct registers* r) {
+    struct task_rseq* t = task_rseq_state();
+    if (!t || !t->area) { if (t) t->event = false; return true; }
+    if (rseq_update(t, r)) { t->event = true; return false; }
+    return true;
 }
 struct registers* rseq_user_return(struct registers* r) {
     struct task_rseq* t = task_rseq_state();
@@ -156,6 +165,7 @@ static int resolve_walk(const char* base, const char* input, uint32_t resolve, b
             if (++links > 40) { error = -40; goto done; }
             int n = kernel_readlink(out, link, FAT32_PATH_MAX); if (n < 0) { error = n; goto done; }
             if (magic && link[0] != '/') { error = -40; goto done; }   /* pipe:[..], socket:[..]: nothing to walk */
+            if (last && !kernel_may_follow(out)) { error = -13; goto done; }   /* fs.protected_symlinks */
             if (link[0] == '/') {
                 if (resolve & RESOLVE_BENEATH) { error = -18; goto done; }
                 strcpy(out, root);
@@ -528,6 +538,7 @@ static struct { const char* name; int64_t value, min, max; } knobs[] = {
     {"sys/kernel/keys/maxbytes", 20000, 1, 0x7FFFFFFF}, {"sys/kernel/keys/gc_delay", 300, 0, 0x7FFFFFFF},
     {"sys/kernel/pid_max", 4194304, 301, 4194304}, {"sys/fs/inotify/max_user_instances", 128, 0, 0x7FFFFFFF},
     {"sys/fs/inotify/max_user_watches", 65536, 0, 0x7FFFFFFF}, {"sys/fs/inotify/max_queued_events", 16384, 0, 0x7FFFFFFF},
+    {"sys/fs/protected_hardlinks", 1, 0, 1}, {"sys/fs/protected_symlinks", 1, 0, 1},   /* vfs.c disk_may_link, kernel.c may_follow_link */
 };
 static char core_pattern[128] = "core"; static int32_t printk_levels[4] = {4, 4, 1, 7};
 int64_t kabi3_knob(const char* name) {   /* the current value (pipe.c, inotify.c): -1 if unknown */
@@ -536,6 +547,7 @@ int64_t kabi3_knob(const char* name) {   /* the current value (pipe.c, inotify.c
 }
 uint32_t kabi3_proc_mode(const char* name) {
     if (!strcmp(name, "sys/kernel/io_uring_disabled") || !strcmp(name, "sys/kernel/io_uring_group") || !strcmp(name, "sys/kernel/tainted")) return 0100644;
+    if (!strncmp(name, "sys/fs/protected_", 17)) return 0100600;
     if (kabi3_knob(name) >= 0 || !strcmp(name, "sys/kernel/printk") || !strcmp(name, "sys/kernel/core_pattern")) return 0100644;
     if (!strcmp(name, "sys/kernel/version")) return 0100444;
     return mqueue_proc_mode(name);

@@ -331,6 +331,12 @@ static int64_t check_net(const struct landlock_domain* d, uint64_t fd, uint64_t 
     }
     return 0;
 }
+/* A core file is created (and what has its name removed) with the rights of the dying program (kernel.c kernel_core_create). */
+int landlock_core_check(const char* path, bool replaces) {
+    struct landlock_domain* d = credentials_landlock(credentials_current()); if (!d) return 0;
+    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    return allowed(d, parent, FS_MAKE_REG | (replaces ? FS_REMOVE_FILE : 0), 0) && allowed(d, path, FS_WRITE_FILE, 0) ? 0 : -13;
+}
 /* native_dispatch, before the handler: 0, or the error the call fails with */
 int64_t landlock_check(struct registers* r) {
     struct landlock_domain* d = credentials_landlock(credentials_current()); if (!d) return 0;

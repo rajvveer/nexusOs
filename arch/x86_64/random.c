@@ -26,6 +26,7 @@
 #include "boot_info.h"
 #include "power.h"
 #include "uaccess.h"
+#include "nobkl.h"   /* lock3b */
 #include "../../kernel/irqflags.h"
 #include "../../kernel/pci.h"
 #include "../../kernel/string.h"
@@ -495,7 +496,11 @@ static int wait_for_random_bytes(void) {
 /* ---- user copies ---- */
 /* Random bytes into validated user memory (Linux get_random_bytes_user): the ChaCha key words of the state are
  * overwritten first, so the state cannot be recovered even if the copy sleeps; short count on a fault. */
-static int64_t user_bytes(uint64_t address, uint64_t length) {
+static int64_t user_bytes_mode(uint64_t address, uint64_t length, bool unlocked);
+static int64_t user_bytes(uint64_t address, uint64_t length) { return user_bytes_mode(address, length, false); }
+/* unlocked (lock3b, nobkl.c getrandom without the big lock): no accessible() pre-check - a fault in copy_to_user is resolved
+ * by trap64's unlocked fault path or under the big lock (a bad page ends the copy short, -14 when nothing was copied) */
+static int64_t user_bytes_mode(uint64_t address, uint64_t length, bool unlocked) {
     uint32_t state[16]; uint8_t block[256]; uint64_t done = 0; unsigned pages = 0;
     if (!length) return 0;
     if (length > MAX_RW_COUNT) length = MAX_RW_COUNT;
@@ -505,7 +510,7 @@ static int64_t user_bytes(uint64_t address, uint64_t length) {
         while (done < length) {
             uint64_t at = address + done, part = 4096 - (at & 4095);
             if (part > length - done) part = length - done;
-            if (at < address || !accessible(at, part, true)) break;
+            if (at < address || !(unlocked ? user_range(at, part) : accessible(at, part, true))) break;
             uint64_t left = copy_to_user((void*)at, source + done, part);
             done += part - left; if (left) break;
         }
@@ -515,7 +520,7 @@ static int64_t user_bytes(uint64_t address, uint64_t length) {
     while (done < length) {
         uint64_t at = address + done, part = 4096 - (at & 4095);
         if (part > length - done) part = length - done;
-        if (at < address || !accessible(at, part, true)) break;
+        if (at < address || !(unlocked ? user_range(at, part) : accessible(at, part, true))) break;
         bool fault = false;
         for (uint64_t off = 0; off < part;) {
             unsigned n = part - off < sizeof(block) ? (unsigned)(part - off) : (unsigned)sizeof(block);
@@ -525,7 +530,7 @@ static int64_t user_bytes(uint64_t address, uint64_t length) {
         }
         done += part;
         if (fault) break;
-        if (!(++pages & 15) && done < length && (signals_interrupt_pending() || task_exiting())) break;   /* Linux: per page */
+        if (!(++pages & 15) && done < length && !unlocked && (signals_interrupt_pending() || task_exiting())) break;   /* Linux: per page (unlocked: <= 64 KiB) */
     }
     wg_memzero(block, sizeof(block)); wg_memzero(state, sizeof(state));
     return done ? (int64_t)done : -14;
@@ -559,6 +564,15 @@ int64_t random_getrandom(uint64_t address, uint64_t length, uint64_t flags) {
     if (length > MAX_RW_COUNT) length = MAX_RW_COUNT;
     if (length && (address + length < address || !user_range(address, length))) return -14;
     return user_bytes(address, length);
+}
+/* lock3b: getrandom(2) without the big lock (nobkl.c) once the CRNG is ready (or GRND_INSECURE): the CRNG has its own locks.
+ * Waiting for it, and requests above 64 KiB (user_bytes checks for signals there, which needs the lock), take the locked path. */
+int64_t random_getrandom_unlocked(uint64_t address, uint64_t length, uint64_t flags) {
+    uint32_t f = (uint32_t)flags;
+    if ((f & ~7U) || (f & 6U) == 6U || length > 65536) return NOBKL_SLOW;   /* errors and big requests: random_getrandom decides */
+    if (!random_ready() && !(f & 4U)) return NOBKL_SLOW;
+    if (length && (address + length < address || !user_range(address, length))) return -14;
+    return user_bytes_mode(address, length, true);
 }
 int64_t random_read_user(uint64_t address, uint64_t length, bool random_device, bool nonblock) {
     if (!random_ready()) {

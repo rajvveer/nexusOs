@@ -25,6 +25,7 @@
 #include "aurora_host.h"
 #include "aurora_launch.h"
 #include "aurora_ui.h"
+#include "privileged.h"
 #include "../../kernel/macui.h"
 #include "../../kernel/window.h"
 extern void aurora_child_disconnect(void);
@@ -57,8 +58,8 @@ static char* output_of(char* const argv[], size_t most, double seconds, size_t* 
         if (room - used < 65536) { size_t more = room ? room * 2 : 1 << 18; if (more > most + 65537) more = most + 65537; char* grown = more > used + 1 ? realloc(data, more) : NULL; if (!grown) break; data = grown; room = more; }
         ssize_t n = read(p[0], data + used, room - used - 1); if (n < 0 && errno == EINTR) continue; if (n <= 0) { good = !n; break; } used += (size_t)n; if (used > most) break;
     }
-    close(p[0]); if (!good) kill(pid, SIGKILL); int status = -1; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    if (!good || !WIFEXITED(status) || WEXITSTATUS(status) || !data) { free(data); return NULL; }
+    close(p[0]); if (!good) kill(pid, SIGKILL); int status = child_status(pid);
+    if (!good || status || !data) { free(data); return NULL; }
     data[used] = 0; *size = used; return data;
 }
 static void turn_picture(struct shot* s, int quarter) {        /* clockwise */

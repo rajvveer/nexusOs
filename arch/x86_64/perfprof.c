@@ -27,6 +27,7 @@ struct perfprof {
     struct pp_comm comm[PP_COMMS];
     struct pp_site site[PP_SITES];
     uint32_t text[PP_TEXT_BYTES >> PP_TEXT_SHIFT];
+    uint64_t nobkl[PP_BUCKETS];   /* lock3b: system calls that ran without the big lock (nobkl.c, private futexes), by number */
 };
 bool perfprof_on;
 struct perfprof* perfprof_table;
@@ -51,7 +52,7 @@ void perfprof_init(void) {
     uint64_t bytes = (sizeof(struct perfprof) + 4095) & ~4095ULL, table = arena_alloc(bytes);
     if (!table) { vga_print("[64] PERFPROF no memory for the table\n"); return; }
     struct perfprof* p = (struct perfprof*)table;   /* arena_alloc returns zeroed pages */
-    p->size = sizeof(*p); p->text_base = KERNEL_VMA + 0x100000; p->text_bytes = PP_TEXT_BYTES; p->buckets = PP_BUCKETS;
+    p->size = sizeof(*p); p->text_base = kaslr_image_va(0x100000);   /* lock3b: the slid text (KASLR); the host unslides */ p->text_bytes = PP_TEXT_BYTES; p->buckets = PP_BUCKETS;
     p->comms = PP_COMMS; p->cpus = MAX_CPUS; p->sites = PP_SITES;
     __atomic_store_n(&p->magic, PP_MAGIC, __ATOMIC_RELEASE);
     perfprof_table = p; __atomic_store_n(&perfprof_on, true, __ATOMIC_RELEASE);
@@ -98,6 +99,9 @@ void perfprof_wait(const char* what, uint16_t bucket, uint64_t ns) {
 void perfprof_late(uint64_t ns, uint32_t tid) {
     if (ns < 8000000ULL) return;
     vga_print("[64] PERFPROF LATE pid=1 tid="); say_number(tid); vga_print(" us="); say_number(ns / 1000); vga_print("\n");
+}
+void perfprof_nobkl(uint16_t call) {   /* lock3b: process.c trap64, a call served without the big lock */
+    struct perfprof* p = perfprof_table; if (p && call < 512) __atomic_fetch_add(&p->nobkl[call], 1, __ATOMIC_RELAXED);
 }
 /* smp.c kernel_lock_acquire / kernel_lock_release. */
 void perfprof_lock_acquired(uint64_t started, uint64_t caller) {

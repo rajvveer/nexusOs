@@ -1,0 +1,13 @@
+# Once a day: nexus-update auto asks the server at most once in 20 hours; the other starts are for a computer that was
+# off or offline. There is no way to know that a connection is metered on NexusOS: AUTO=check or off is for those.
+[Unit]
+Description=Daily look for a NexusOS update
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5h
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers
+DefaultEnabled=yes

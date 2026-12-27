@@ -1,10 +1,10 @@
 /* Settings > Users: the accounts (/etc/passwd: uid 1000 and up), their password and administrator state, adding and
  * deleting accounts, changing passwords, and the login options (automatic login, lock after idle time, lock before
- * sleep: AURORA_LOGIN_CONF, re-read by the desktop through "reload-login"). Account changes go through the helper
- * /usr/libexec/nexus-auth (set-user-ID root on ext4 roots): on a FAT root /etc cannot be written and the page says so.
- * With the authorization broker running (nexus-polkitd, aurora_authdialog.h) adding, deleting and promoting accounts
- * first asks it through the authentication dialog (action org.nexus.accounts.manage, else pkexec's action): the forms
- * then have no "Your password" field; the password the dialog verified is handed to nexus-auth, which checks it too. */
+ * sleep: AURORA_LOGIN_CONF, re-read by the desktop through "reload-login"). Account changes are made by the helper
+ * /usr/libexec/nexus-auth (set-user-ID root on ext4 roots; on a FAT root /etc cannot be written and the page says so),
+ * and the authentication dialog runs it (aurora_authdialog.h, --account): this page hands over the operation and, on a
+ * pipe, the new password; the dialog says in its own words what will happen and asks for the user's password, which
+ * this page never sees. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -22,13 +22,12 @@
 #define USERS 16
 static struct aurora_user users[USERS]; static int count, selected;
 static struct aurora_login_conf conf;
-static bool writable, helper, agent;   /* agent: the broker answers, admin actions go through the dialog */
-static const char* agent_action = AURORA_ACTION_ACCOUNTS;
-static pid_t agent_pid = -1; static int agent_fd = -1; static char agent_reply[256]; static size_t agent_used; static bool agent_done;
+static bool writable, helper;
+static pid_t dialog = -1; static const char* dialog_what; static char dialog_done[120];   /* the running dialog, the operation's name in the log and what the page says afterwards */
 enum { FORM_NONE, FORM_PASSWORD, FORM_ADD, FORM_ADMIN, FORM_DELETE };
 static int form, field;              /* the open form and its focused field */
-static int form_fields(void) { return form == FORM_PASSWORD ? 3 : form == FORM_ADD ? (agent ? 3 : 4) : form == FORM_NONE ? 0 : agent ? 0 : 1; }
-static struct ui_edit inputs[4];     /* password: current, new, confirm | add: full name, account, password, your password */
+static int form_fields(void) { return form == FORM_PASSWORD ? 2 : form == FORM_ADD ? 3 : 0; }
+static struct ui_edit inputs[3];     /* password: new, again | add: full name, account, password */
 static bool add_admin;
 enum { USER = 1, PASSWORD, ADMIN, DELETE, ADD, AUTOLOGIN, LOCK, SLEEP, FIELD, FORM_OK, FORM_CANCEL, FORM_IS_ADMIN };
 struct rect { int x, y, w, h; };
@@ -49,31 +48,8 @@ static void load(void) {
             if (n > 0) { text[n] = 0; writable = strstr(text, "writable=1") != NULL; }
         }
     }
-    agent = writable && aurora_authz_available();
-    if (agent) agent_action = aurora_authz_known(AURORA_ACTION_ACCOUNTS) ? AURORA_ACTION_ACCOUNTS : AURORA_ACTION_EXEC;
-    printf("[64] SETTINGS USERS count=%d writable=%d helper=%d autologin=%d lock_after=%d agent=%d\n", count, writable, helper, conf.autologin, conf.lock_after, agent); fflush(stdout);
+    printf("[64] SETTINGS USERS count=%d writable=%d helper=%d autologin=%d lock_after=%d agent=%d\n", count, writable, helper, conf.autologin, conf.lock_after, writable && aurora_authz_available()); fflush(stdout);
     settings_redraw();
-}
-/* Run the helper with stdin lines; its status (AURORA_AUTH_*) and first output line. */
-static int run_helper(const char* const* argv, const char* const* lines, int line_count, char* output, size_t size) {
-    output[0] = 0; if (!helper) return AURORA_AUTH_UNAVAILABLE;
-    int in[2], out[2]; if (pipe2(in, O_CLOEXEC)) return AURORA_AUTH_UNAVAILABLE;
-    if (pipe2(out, O_CLOEXEC)) { close(in[0]); close(in[1]); return AURORA_AUTH_UNAVAILABLE; }
-    pid_t pid = fork();
-    if (pid < 0) { close(in[0]); close(in[1]); close(out[0]); close(out[1]); return AURORA_AUTH_UNAVAILABLE; }
-    if (!pid) { dup2(in[0], 0); dup2(out[1], 1); execv(AURORA_HELPER, (char* const*)argv); _exit(AURORA_AUTH_UNAVAILABLE); }
-    close(in[0]); close(out[1]);
-    for (int i = 0; i < line_count; i++) { (void)!write(in[1], lines[i], strlen(lines[i])); (void)!write(in[1], "\n", 1); }
-    close(in[1]);
-    ssize_t n = read(out[0], output, size - 1); close(out[0]); if (n > 0) { output[n] = 0; output[strcspn(output, "\n")] = 0; }
-    int status = 0; while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    return WIFEXITED(status) ? WEXITSTATUS(status) : AURORA_AUTH_UNAVAILABLE;
-}
-static void result(const char* what, int code, const char* output) {
-    char text[200];
-    if (code == AURORA_AUTH_OK) snprintf(text, sizeof(text), "%s", output[0] ? output : what);
-    else snprintf(text, sizeof(text), "%s: %s", what, aurora_auth_message(code));
-    settings_message(text); printf("[64] SETTINGS USERS %s code=%d\n", what, code); fflush(stdout);
 }
 static void save_conf(void) {
     if (!aurora_login_conf_save(&conf)) { settings_message("The sign-in options could not be saved."); return; }
@@ -81,37 +57,32 @@ static void save_conf(void) {
     printf("[64] SETTINGS LOGIN autologin=%d lock_after=%d lock_on_sleep=%d\n", conf.autologin, conf.lock_after, conf.lock_on_sleep); fflush(stdout);
 
 }
-/* The authentication dialog in its own process (aurora-app authenticate): the verified password comes back on a pipe. */
-static void begin_auth(const char* description) {
-    int p[2]; if (pipe2(p, O_CLOEXEC)) { settings_message("Could not start the authentication dialog."); return; }
-    pid_t pid = fork();
-    if (pid < 0) { close(p[0]); close(p[1]); settings_message("Could not start the authentication dialog."); return; }
+/* Starts the dialog, in its own process, for one of the account helper's operations; fresh: the new password, or NULL.
+ * what: its name in the log; dialog_done has the sentence for a good end. */
+static void begin(const char* what, const char* const* operation, const char* fresh) {
+    int p[2] = {-1, -1}; pid_t pid = -1; char line[80]; int n = snprintf(line, sizeof(line), "%s\n", fresh ? fresh : "");
+    if (!fresh || (!pipe2(p, O_CLOEXEC) && write(p[1], line, (size_t)n) == n)) pid = fork();   /* (it is in the pipe before anybody can close the other end) */
+    explicit_bzero(line, sizeof(line));
     if (!pid) {
-        if (dup2(p[1], 3) < 0) _exit(2);
-        char* argv[] = {(char*)"aurora-app", (char*)"authenticate", (char*)agent_action, (char*)"--app", (char*)"System Settings",
-                        (char*)"--description", (char*)description, (char*)"--passfd", (char*)"3", NULL};
-        execv("/proc/self/exe", argv); execv("/bin/aurora-app", argv); _exit(2);
+        const char* argv[20] = {"aurora-app", "authenticate", AURORA_ACTION_ACCOUNTS, "--app", "System Settings"}; int k = 5;
+        if (fresh) { if (p[0] == 3 ? fcntl(3, F_SETFD, 0) : dup2(p[0], 3) != 3) _exit(2); argv[k++] = "--newpass"; argv[k++] = "3"; }
+        argv[k++] = "--account"; while (*operation && k < 19) argv[k++] = *operation++;
+        execv("/proc/self/exe", (char* const*)argv); execv("/bin/aurora-app", (char* const*)argv); _exit(2);
     }
-    close(p[1]); agent_fd = p[0]; fcntl(agent_fd, F_SETFL, O_NONBLOCK); agent_pid = pid; agent_used = 0; agent_reply[0] = 0;
-    printf("[64] SETTINGS USERS AUTH started action=%s\n", agent_action); fflush(stdout);
+    if (p[0] >= 0) { close(p[0]); close(p[1]); }
+    if (pid < 0) { settings_message("The password dialog did not start."); return; }
+    dialog = pid; dialog_what = what; printf("[64] SETTINGS USERS AUTH started action=%s\n", AURORA_ACTION_ACCOUNTS); fflush(stdout);
 }
-static void submit(void);
-static bool tick(void) {   /* the dialog's verdict */
-    if (agent_pid <= 0) return false;
-    ssize_t n; while (agent_used < sizeof(agent_reply) - 1 && (n = read(agent_fd, agent_reply + agent_used, sizeof(agent_reply) - 1 - agent_used)) > 0) agent_used += (size_t)n;
-    agent_reply[agent_used] = 0;
-    int status; if (waitpid(agent_pid, &status, WNOHANG) != agent_pid) return false;
-    close(agent_fd); agent_fd = -1; agent_pid = -1;
-    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 2; char* nl = strchr(agent_reply, '\n');
-    printf("[64] SETTINGS USERS AUTH result=%d\n", code); fflush(stdout);
-    if (code == 0 && nl) {
-        *nl = 0; ui_edit_set(form == FORM_ADD ? &inputs[3] : &inputs[0], agent_reply);
-        explicit_bzero(agent_reply, sizeof(agent_reply)); agent_done = true; submit(); agent_done = false; return true;
-    }
-    explicit_bzero(agent_reply, sizeof(agent_reply));
-    settings_message(code == 1 ? "Authentication cancelled." : code == 3 ? "You are not allowed to change user accounts (administrators only)." :
-                     code == 4 ? "Too many failed attempts: try again later." : "The authorization service is not available.");
-    return true;
+static bool tick(void) {   /* how the dialog ended: aurora_authdialog.h */
+    if (dialog <= 0) return false;
+    int status; pid_t got = waitpid(dialog, &status, WNOHANG); if (!got || (got < 0 && errno == EINTR)) return false;
+    int code = got == dialog && WIFEXITED(status) ? WEXITSTATUS(status) : 2; dialog = -1;
+    printf("[64] SETTINGS USERS AUTH result=%d\n", code);
+    if (code && code < AURORA_AUTH_HELPER_FAILED) { fflush(stdout); settings_message(code == 1 ? "Nothing was changed." : code == 3 ? "Only administrators can change accounts." : code == 4 ? "Too many wrong passwords. Try again in a minute." : "The password dialog did not start."); return true; }
+    if (code) code -= AURORA_AUTH_HELPER_FAILED;
+    printf("[64] SETTINGS USERS %s code=%d\n", dialog_what, code); fflush(stdout);
+    if (!code) { settings_message(dialog_done); form = FORM_NONE; clear_inputs(); } else settings_message(code == AURORA_AUTH_INVALID ? "This name is in use or not allowed." : aurora_auth_message(code));
+    load(); return true;
 }
 /* NULL when the helper (nexus_auth_user.c valid_name) will accept it. */
 static const char* name_problem(const char* name) {
@@ -123,36 +94,25 @@ static const char* name_problem(const char* name) {
     return NULL;
 }
 static void submit(void) {
-    struct aurora_user* u = count ? &users[selected] : NULL; char output[160]; int code;
-    for (int i = 0; i < 4; i++) if (strlen(inputs[i].text) > 63) { settings_message("At most 63 characters in a field."); return; }
-    if (form == FORM_ADD && !agent_done) {
-        if (!inputs[1].text[0] || name_problem(inputs[1].text)) { field = 1; settings_message(inputs[1].text[0] ? "Choose another account name." : "An account name is needed."); return; }
+    struct aurora_user* u = count ? &users[selected] : NULL; if (dialog > 0) return;
+    for (int i = 0; i < 3; i++) if (strlen(inputs[i].text) > 63) { settings_message("At most 63 characters in a field."); return; }
+    if (form == FORM_ADD) {
+        const char* name = inputs[1].text; const char* operation[] = {"useradd", name, inputs[0].text[0] ? inputs[0].text : name, add_admin ? "1" : "0", NULL};
+        if (!name[0] || name_problem(name)) { field = 1; settings_message(name[0] ? "Choose another account name." : "An account name is needed."); return; }
         if (!inputs[2].text[0]) { field = 2; settings_message("A password is needed."); return; }
+        snprintf(dialog_done, sizeof(dialog_done), "The account %.31s was created.", name); begin("Add user", operation, inputs[2].text);
+    } else if (form == FORM_PASSWORD && u) {
+        const char* operation[] = {"passwd", u->name, NULL};
+        if (!inputs[0].text[0]) { settings_message("Type a new password."); return; }
+        if (strcmp(inputs[0].text, inputs[1].text)) { settings_message("The new passwords do not match."); return; }
+        snprintf(dialog_done, sizeof(dialog_done), "The password of %s was changed.", u->name); begin("Change password", operation, inputs[0].text);
+    } else if (form == FORM_ADMIN && u) {
+        const char* operation[] = {"admin", u->name, u->admin ? "0" : "1", NULL};
+        snprintf(dialog_done, sizeof(dialog_done), "%s is now %s.", u->name, u->admin ? "a standard account" : "an administrator"); begin("Administrator", operation, NULL);
+    } else if (form == FORM_DELETE && u) {
+        const char* operation[] = {"userdel", u->name, NULL};
+        snprintf(dialog_done, sizeof(dialog_done), "The account %s was deleted.", u->name); begin("Delete user", operation, NULL);
     }
-    if (agent && !agent_done && (form == FORM_ADD || ((form == FORM_ADMIN || form == FORM_DELETE) && u))) {   /* ask the broker first */
-        if (agent_pid > 0) return;
-        char description[160];
-        if (form == FORM_ADD) snprintf(description, sizeof(description), "create the account %.60s", inputs[1].text);
-        else if (form == FORM_DELETE) snprintf(description, sizeof(description), "delete the account %s", u->name);
-        else snprintf(description, sizeof(description), "%s %s as an administrator", u->admin ? "remove" : "make", u->name);
-        begin_auth(description); return;
-    }
-    if (form == FORM_PASSWORD && u) {
-        if (strcmp(inputs[1].text, inputs[2].text)) { settings_message("The new passwords do not match."); return; }
-        if (!inputs[1].text[0]) { settings_message("Type a new password."); return; }
-        const char* argv[] = {"nexus-auth", "passwd", u->name, NULL}; const char* lines[] = {inputs[0].text, inputs[1].text};
-        code = run_helper(argv, lines, 2, output, sizeof(output)); result("Change password", code, output);
-    } else if (form == FORM_ADD) {
-        const char* argv[] = {"nexus-auth", "useradd", inputs[1].text, inputs[0].text[0] ? inputs[0].text : inputs[1].text, add_admin ? "1" : "0", NULL}; const char* lines[] = {inputs[3].text, inputs[2].text};
-        code = run_helper(argv, lines, 2, output, sizeof(output)); result("Add user", code, output);
-    } else if ((form == FORM_ADMIN || form == FORM_DELETE) && u) {
-        const char* admin_argv[] = {"nexus-auth", "admin", u->name, u->admin ? "0" : "1", NULL}; const char* delete_argv[] = {"nexus-auth", "userdel", u->name, NULL};
-        const char* lines[] = {inputs[0].text};
-        code = run_helper(form == FORM_ADMIN ? admin_argv : delete_argv, lines, 1, output, sizeof(output));
-        result(form == FORM_ADMIN ? "Administrator" : "Delete user", code, output);
-    } else return;
-    clear_inputs(); if (code == AURORA_AUTH_OK) form = FORM_NONE;
-    load();
 }
 static void enter(void) { form = FORM_NONE; clear_inputs(); load(); }
 static void leave(void) { form = FORM_NONE; clear_inputs(); }
@@ -180,19 +140,19 @@ static int draw(int x, int y, int w) {
 static void overlay(int x, int y, int w, int h) {
     memset(hit_fields, 0, sizeof(hit_fields)); memset(&hit_ok, 0, sizeof(hit_ok));
     if (form != FORM_NONE) {
-        static const char* const password_labels[3] = {"Current password", "New password", "New password again"}; static const char* const add_labels[4] = {"Full name", "Account name", "Password", "Your own password"};
+        static const char* const password_labels[2] = {"New password", "New password again"}; static const char* const add_labels[3] = {"Full name", "Account name", "Password"};
         int fields = form_fields(), left, width = w - 24 < 420 ? w - 24 : 420; const struct aurora_user* u = &users[selected]; char title[120], text[260]; bool wrong = false; text[0] = 0;
-        if (form == FORM_PASSWORD) { snprintf(title, sizeof(title), "New password for %.64s", shown_name(u)); if (u->password == AURORA_PW_NONE) snprintf(text, sizeof(text), "This account has no password yet: leave the first field empty."); }
+        if (form == FORM_PASSWORD) snprintf(title, sizeof(title), "New password for %.64s", shown_name(u));
         else if (form == FORM_ADD) snprintf(title, sizeof(title), "New account");
         else if (form == FORM_ADMIN) { snprintf(title, sizeof(title), u->admin ? "Make %.64s a standard account?" : "Make %.64s an administrator?", shown_name(u)); snprintf(text, sizeof(text), u->admin ? "They can no longer install programs or change the system." : "Administrators can install programs, change the system and see every file."); }
         else { snprintf(title, sizeof(title), "Delete the account %.64s?", shown_name(u)); snprintf(text, sizeof(text), "The files in %.100s stay on the disk.", u->home); }
         int lines = text[0] ? 1 + ui_txt_w(text, 13, 0) / (width - 48) : 0, height = 56 + (lines ? lines * 19 + 4 : 0) + fields * 58 + (form == FORM_ADD ? 44 : 0) + 66, fy = set_sheet(x, y, w, h, width, height, title, text[0] ? text : NULL, &left), fw = width - 48;
         for (int i = 0; i < fields; i++) {
-            const char* label = form == FORM_PASSWORD ? password_labels[i] : form == FORM_ADD ? add_labels[i] : "Your password"; bool secret = form != FORM_ADD || i >= 2; if (form == FORM_PASSWORD && i == 2 && inputs[2].text[0] && strncmp(inputs[1].text, inputs[2].text, strlen(inputs[2].text))) wrong = true;
-            ui_txt(left, fy + 6, label, 12, 0, UI_SUB); if (form == FORM_PASSWORD && i == 2 && wrong) ui_txt_r(left + fw, fy + 6, "Not the same", 12, 0, UI_ORANGE); if (form == FORM_ADD && i == 1 && name_problem(inputs[1].text)) ui_txt_r(left + fw, fy + 6, name_problem(inputs[1].text), 12, 0, UI_ORANGE); ui_entry(UI_ID(FIELD, i), left, fy + 17, fw, 32, &inputs[i], i == field, form == FORM_ADD && i == 1 ? "small letters, no spaces" : NULL, 0, secret ? UI_SECRET : 0); hit_fields[i] = place(left, fy + 17, fw, 32); fy += 58;
+            const char* label = form == FORM_PASSWORD ? password_labels[i] : add_labels[i]; bool secret = form != FORM_ADD || i >= 2; if (form == FORM_PASSWORD && i == 1 && inputs[1].text[0] && strncmp(inputs[0].text, inputs[1].text, strlen(inputs[1].text))) wrong = true;
+            ui_txt(left, fy + 6, label, 12, 0, UI_SUB); if (wrong) ui_txt_r(left + fw, fy + 6, "Not the same", 12, 0, UI_ORANGE); if (form == FORM_ADD && i == 1 && name_problem(inputs[1].text)) ui_txt_r(left + fw, fy + 6, name_problem(inputs[1].text), 12, 0, UI_ORANGE); ui_entry(UI_ID(FIELD, i), left, fy + 17, fw, 32, &inputs[i], i == field, form == FORM_ADD && i == 1 ? "small letters, no spaces" : NULL, 0, secret ? UI_SECRET : 0); hit_fields[i] = place(left, fy + 17, fw, 32); fy += 58;
         }
         if (form == FORM_ADD) { ui_txt(left, fy + 16, "Administrator", 14, 0, UI_TEXT); ui_switch(UI_ID(FORM_IS_ADMIN, 0), left + fw - 38, fy + 5, add_admin, 0); fy += 44; }
-        const char* yes = form == FORM_PASSWORD ? "Change" : form == FORM_ADD ? "Create" : form == FORM_DELETE ? "Delete" : "Continue"; bool busy = agent_pid > 0;
+        const char* yes = form == FORM_PASSWORD ? "Change" : form == FORM_ADD ? "Create" : form == FORM_DELETE ? "Delete" : "Continue"; bool busy = dialog > 0;
         hit_ok = place(left + fw - 110, fy + 8, 110, 34); ui_button(UI_ID(FORM_OK, 0), hit_ok.x, hit_ok.y, 110, 34, busy ? "Waiting..." : yes, 0, UI_PRIMARY | (form == FORM_DELETE ? UI_DANGER : 0) | (busy ? UI_OFF : 0)); ui_button(UI_ID(FORM_CANCEL, 0), left + fw - 220, fy + 8, 100, 34, "Cancel", 0, 0);
     }
     static char reported[600]; char controls[600];   /* window-local centres of the controls (tests drive the page by them) */
@@ -202,7 +162,7 @@ static void overlay(int x, int y, int w, int h) {
 #undef C
     if (strcmp(controls, reported)) { strcpy(reported, controls); fputs(controls, stdout); fflush(stdout); }
 }
-static void open_form(int which) { form = which; clear_inputs(); add_admin = false; if (which == FORM_PASSWORD && users[selected].password == AURORA_PW_NONE) field = 1; settings_redraw(); }
+static void open_form(int which) { form = which; clear_inputs(); add_admin = false; settings_redraw(); }
 static void close_form(void) { form = FORM_NONE; clear_inputs(); settings_redraw(); }
 static void click(int id, int x, int y) {
     (void)y; int i = UI_INDEX(id);

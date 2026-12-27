@@ -4,11 +4,12 @@ fsck-clean results, corrupted images (in-guest fuzzing) and surprise removal of 
 python -I tests/test_x64_mount.py <work> [--cases root,fuzz,removal,fatroot,smp1] [--accel tcg|whpx] [--qmp-port 4651]
 
   root     ext4 root (NVMe); /sbin/init = mount64 (arch/x86_64/mount_user.c), /bin/mount64-root set-user-ID root:
-           privileged vfat campaign then the desktop-user /media/nexus mount; the host checks the FAT16 volume
+           privileged vfat campaign then the desktop user's mounts, refused (desk3b: EPERM even at /media/nexus with
+           nosuid,nodev - the root disk service nexus-diskd mounts for the session); the host checks the FAT16 volume
            afterwards (no lost/cross-linked clusters, clean bit set, the files the guest wrote)
   fuzz     120 mutated FAT12 images written to a second stick and mounted/walked/written in the guest
   removal  QMP device_del of a stick while the guest reads and writes a file on it
-  fatroot  the user phase on the FAT32 desktop-style root (no root user at all)
+  fatroot  the (refused) user phase on the FAT32 desktop-style root (no root user at all)
   smp1     the root campaign on one CPU
 """
 from pathlib import Path
@@ -180,7 +181,7 @@ for case in cases:
             errors = vol.check(); assert not errors, errors
             assert vol.read('/Long File Name with spaces and été.txt') == pattern(100000, 2)
             assert vol.read('/map.bin') == pattern(65536, 6)
-            assert vol.read('/after-remount.txt') == b'rw again\n' and vol.read('/from-user.txt') == b'desktop\n'
+            assert vol.read('/after-remount.txt') == b'rw again\n' and vol.find('/from-user.txt') is None   # desk3b: no user mount
             assert vol.read('/SUB/DATA.BIN') == pattern(300000, 1) and vol.find('/orphan.bin') is None and vol.find('/STICK') is None
             assert vol.read('/big.bin')[:1 << 20] == pattern(5 << 20, 5)[:1 << 20] and vol.read('/big.bin')[1 << 20:] == bytes(2 << 20)
         elif case == 'fuzz':
@@ -199,7 +200,7 @@ for case in cases:
             base_checks(case, rc, log)
             assert '[64] MOUNT USER PASSED' in log, log[-3000:]
             vol = fatimage.FatVolume(partition(a, 2048, 32768)); errors = vol.check(); assert not errors, errors
-            assert vol.read('/from-user.txt') == b'desktop\n'
+            assert vol.find('/from-user.txt') is None   # desk3b: the desktop user cannot mount it (nexus-diskd does)
         results[case] = 'PASS'; print(f'PASS {case}', flush=True)
     finally:
         for p in (root, a, b): p.unlink(missing_ok=True)

@@ -20,6 +20,7 @@ HOST = {   # name: (seconds allowed, command)
     'sound': (300, ['test_hda_codec.py']), 'ide-fat': (300, ['test_ata_wait.py']), 'cache': (300, ['test_cache_writeback.py']),
     'cpufreq': (300, ['test_cpufreq_host.py']), 'acpi-ec': (300, ['test_acpi_ec_host.py']), 'wifi-firmware': (300, ['test_mt7922fw.py']),
     'downloads': (300, ['test_downloads_host.py']),
+    'update-slots': (300, ['test_uefi_abslot.py']),
 }
 BOOT = {
     'kernel': (900, ['test_x64.py', '{work}']),

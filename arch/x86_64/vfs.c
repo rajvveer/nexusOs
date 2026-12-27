@@ -518,6 +518,15 @@ static int do_chown(struct path_target* t, uint32_t user_uid, uint32_t user_gid)
     int error = ext4_setattr(f, &attr); if (error) return error;
     return refresh_everywhere(f);
 }
+/* fs.protected_hardlinks (Linux may_linkat), for every file system: a new name is only given to a file of the caller, or to
+ * a plain one that he may read and write anyway - not to a set-ID program, a device or a file he can merely name. */
+int mnt_permission(const fat32_file_t* file, unsigned mask);   /* mount.c */
+int disk_may_link(const fat32_file_t* file) {
+    if (owner_or_capable(file) || !kabi3_knob("sys/fs/protected_hardlinks")) return 0;
+    uint32_t mode = file->mode;
+    return (mode & S_IFMT) == S_IFREG && !(mode & S_ISUID) && (mode & (S_ISGID | 010)) != (S_ISGID | 010) &&
+           !mnt_permission(file, DISK_MAY_READ | DISK_MAY_WRITE) ? 0 : -1;
+}
 static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t newaddr, uint64_t flags) {
     if (flags & ~0x1400ULL) return -22;
     if ((flags & 0x1000) && !capable(2)) return -2; /* AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH */
@@ -535,7 +544,8 @@ static int do_link(uint64_t olddir, uint64_t oldaddr, uint64_t newdir, uint64_t 
     if (source.file.is_dir) return -1;
     fat32_file_t existing;
     if (!ext4_lookup(path, &existing)) return -17;
-    if ((error = disk_parent_access(path))) return error;
+    if (ext4_is_readonly()) return -30;
+    if ((error = disk_may_link(&source.file)) || (error = disk_parent_access(path))) return error;
     if (source.file.detached) return kernel_link_tmpfile(&source.file, path);   /* kabi3: an O_TMPFILE inode (else ENOENT) */
     if ((error = ext4_link(&source.file, path))) return error;
     return refresh_everywhere(&source.file);

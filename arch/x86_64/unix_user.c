@@ -146,8 +146,12 @@ static void datagram_tests(void) {
     struct cmsghdr* c = CMSG_FIRSTHDR(&message); CHECK(c && c->cmsg_type == SCM_CREDENTIALS);
     struct ucred cred; memcpy(&cred, CMSG_DATA(c), sizeof(cred)); CHECK(cred.pid == getpid() && cred.uid == getuid());
     /* queue limit, then room again */
-    int sent = 0; while (sendto(sender, "q", 1, MSG_DONTWAIT, (struct sockaddr*)&rx, rx_size) == 1) sent++;
-    CHECK(errno == EAGAIN && sent == 512 && recv(receiver, buffer, sizeof(buffer), 0) == 1 && sendto(sender, "q", 1, MSG_DONTWAIT, (struct sockaddr*)&rx, rx_size) == 1);
+    int sent = 0, second = socket(AF_UNIX, SOCK_DGRAM, 0), more = 0;
+    while (sendto(sender, "q", 1, MSG_DONTWAIT, (struct sockaddr*)&rx, rx_size) == 1) sent++;           /* its own SO_SNDBUF */
+    CHECK(errno == EAGAIN && sent >= 10 && sent <= 512 && second >= 0);
+    while (sendto(second, "q", 1, MSG_DONTWAIT, (struct sockaddr*)&rx, rx_size) == 1) more++;           /* the receiver's queue */
+    CHECK(errno == EAGAIN && sent + more == 512 && close(second) == 0);
+    CHECK(recv(receiver, buffer, sizeof(buffer), 0) == 1 && sendto(sender, "q", 1, MSG_DONTWAIT, (struct sockaddr*)&rx, rx_size) == 1);
     /* errors: nobody bound, a stream socket bound */
     struct sockaddr_un nobody = {.sun_family = AF_UNIX}; memcpy(nobody.sun_path, "\0nexus-dgram-none", 17);
     CHECK(sendto(sender, "x", 1, 0, (struct sockaddr*)&nobody, 2 + 17) == -1 && errno == ECONNREFUSED);
