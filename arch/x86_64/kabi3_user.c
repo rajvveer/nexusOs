@@ -38,6 +38,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/reboot.h>
 #include <sys/wait.h>
 #include <sys/sysmacros.h>
 #include <time.h>
@@ -668,6 +669,63 @@ static void test_exec_threads(const char* self) {
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 42);
     PASS("exec from a multithreaded process with io_uring workers (de_thread)");
 }
+/* What another process sends while its target is inside execve() is pending in the new program. exec may sleep in there: it
+ * ends the old program's requests, that closes files, and a closed file may wait for the disk (with the boot option
+ * test.sleep-delay it always waits: a signal lost there shows in the first round). In every other round a second thread takes
+ * the signals until exec ends it; the one it holds at that moment is the only one that may be missing. */
+static int* exec_taken;
+static void on_exec_signal(int sig) { (void)sig; __atomic_fetch_add(exec_taken, 1, __ATOMIC_RELAXED); }
+static void* exec_taker(void* arg) { sigset_t none; sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &none, NULL); return sleeper(arg); }
+static int exec_signals_left(int fd) {   /* the new program: are those there that the sender counts? 42: all, 43: all but one, 44 less */
+    int want, got = 0; if (read(fd, &want, sizeof(want)) != sizeof(want)) return 2;
+    sigset_t set; sigemptyset(&set); sigaddset(&set, SIGRTMIN); struct timespec now = {0, 0};
+    while (sigtimedwait(&set, NULL, &now) == SIGRTMIN) got++;
+    return got == want ? 42 : got == want - 1 ? 43 : 44;
+}
+static void test_exec_signals(const char* self) {
+    exec_taken = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); if (exec_taken == MAP_FAILED) { CHECK(!"mmap"); return; }
+    pid_t busy = fork(); CHECK(busy >= 0);
+    if (!busy) {   /* the disk is in use all the time */
+        char data[4096] = {0}; int fd = open("/tmp/kabi3-exec-disk", O_RDWR | O_CREAT, 0600); if (fd < 0) _exit(1);
+        for (;;) if (pwrite(fd, data, sizeof(data), 0) != (ssize_t)sizeof(data) || fsync(fd)) _exit(1);
+    }
+    int most = 0;
+    for (int round = 0; round < 40 && busy > 0 && failures == area_failures; round++) {
+        bool threaded = round & 1; int inside[2], count[2]; *exec_taken = 0;
+        if (pipe2(inside, O_CLOEXEC) || pipe(count)) { CHECK(!"pipe"); break; }
+        pid_t kid = fork(); if (kid < 0) { CHECK(!"fork"); break; }
+        if (!kid) {
+            sigset_t set; sigemptyset(&set); sigaddset(&set, SIGRTMIN); sigprocmask(SIG_BLOCK, &set, NULL);
+            signal(SIGRTMIN, on_exec_signal);
+            pthread_t t; if (threaded && pthread_create(&t, NULL, exec_taker, NULL)) _exit(3);
+            struct ring r; int pipes[8][2]; static char byte[8]; if (ring_init(&r, 8, NULL)) _exit(4);
+            for (int i = 0; i < 8; i++) {   /* requests with the last reference to their files */
+                if (pipe(pipes[i])) _exit(5);
+                struct io_uring_sqe* s = get_sqe(&r); prep(s, IORING_OP_READ, pipes[i][0], &byte[i], 1, (uint64_t)-1, (uint64_t)i); s->flags = i & 1 ? IOSQE_ASYNC : 0;
+            }
+            if (submit(&r) != 8) _exit(6);
+            for (int i = 0; i < 8; i++) close(pipes[i][0]);
+            char fd[16]; snprintf(fd, sizeof(fd), "%d", count[0]); close(count[1]);
+            if (write(inside[1], "x", 1) != 1) _exit(7);
+            execl(self, self, "exec-signals", fd, NULL); _exit(8);
+        }
+        close(inside[1]); close(count[0]); char byte; int sent = 0; union sigval none = {0};
+        CHECK(read(inside[0], &byte, 1) == 1);
+        struct pollfd end = {inside[0], POLLIN, 0};
+        while (poll(&end, 1, 0) == 0) if (!sigqueue(kid, SIGRTMIN, none)) sent++; else if (errno != EAGAIN) break;   /* until exec closed the pipe */
+        int want = sent - __atomic_load_n(exec_taken, __ATOMIC_RELAXED), status = 0; if (want > most) most = want;
+        CHECK(write(count[1], &want, sizeof(want)) == (ssize_t)sizeof(want)); close(count[1]); close(inside[0]);
+        CHECK(waitpid(kid, &status, 0) == kid);
+        if (!WIFEXITED(status) || !(WEXITSTATUS(status) == 42 || (threaded && WEXITSTATUS(status) == 43))) {
+            printf("[64] KABI3 FAIL exec lost signals: round %d, %d sent during exec%s, status 0x%x\n", round, want, threaded ? ", a second thread" : "", status); failures++;
+        }
+    }
+    CHECK(busy <= 0 || (kill(busy, SIGKILL) == 0 && waitpid(busy, NULL, 0) == busy));
+    unlink("/tmp/kabi3-exec-disk"); munmap(exec_taken, 4096);
+    printf("[64] KABI3 signals during exec: up to %d waited for the new program\n", most);
+    CHECK(most > 0);
+    PASS("signals sent during exec are pending in the new program, also those chosen for a thread that exec ends");
+}
 
 /* ---------------- rseq ---------------- */
 extern const unsigned int __rseq_size __attribute__((weak));
@@ -849,6 +907,39 @@ static void test_mqueue(bool root) {
 
 /* ---------------- openat2, splice/tee/vmsplice, statmount/listmount ---------------- */
 static long openat2_(int dir, const char* path, struct open_how* how, size_t size) { return syscall(SYS_openat2, dir, path, how, size); }
+/* test_openat2 in a changed root, with descriptors from inside and from outside of it (root only: chroot) */
+static void openat2_changed_root(int dir, int rootfs) {
+    struct open_how how = {.flags = O_RDONLY};
+    pid_t jail = fork(); CHECK(jail >= 0);
+    if (!jail) {
+        if (chroot("/tmp/kabi3-o2/rootfs") || chdir("/usr")) _exit(1);
+        struct { int dir; const char* path; unsigned resolve; int error; } in[] = {
+            {AT_FDCWD, "/usr/lib/x", RESOLVE_NO_MAGICLINKS, 0}, {AT_FDCWD, "lib/x", RESOLVE_BENEATH, 0}, {AT_FDCWD, "../lib/x", RESOLVE_IN_ROOT, 0}, {AT_FDCWD, "../lib/x", RESOLVE_NO_XDEV, 0},
+            {AT_FDCWD, "../../../lib/x", RESOLVE_NO_MAGICLINKS, 0}, {AT_FDCWD, "../usr/lib/x", RESOLVE_BENEATH, EXDEV}, {rootfs, "/", RESOLVE_IN_ROOT, 0}, {rootfs, "/usr/lib/x", RESOLVE_IN_ROOT, 0},
+            {rootfs, "usr/lib/x", RESOLVE_BENEATH, 0}, {dir, "d/file", RESOLVE_BENEATH, 0}, {dir, "rootfs/lib/x", RESOLVE_IN_ROOT, ENOENT}, {dir, "/", RESOLVE_IN_ROOT, 0}, {-1, "/usr/lib/x", RESOLVE_NO_SYMLINKS, 0},
+            {-1, "/usr/lib/x", RESOLVE_IN_ROOT, EBADF}, {-1, "/usr/lib/x", RESOLVE_BENEATH, EXDEV}, {rootfs, "usr/lib/x/", RESOLVE_BENEATH, ENOTDIR}, {rootfs, "usr/none", RESOLVE_IN_ROOT, ENOENT}};
+        for (unsigned i = 0; i < sizeof(in) / sizeof(*in); i++) {
+            how.resolve = in[i].resolve; errno = 0; int got = (int)openat2_(in[i].dir, in[i].path, &how, sizeof(how));
+            if (in[i].error ? got != -1 || errno != in[i].error : got < 0) { printf("[64] KABI3 openat2 in a changed root: case %u gives %d errno %d\n", i, got, errno); fflush(stdout); _exit(2); }
+            if (got >= 0) close(got);
+        }
+        /* directories without the right to search them stop the walk, also on the way to a link's target; a removed start directory is empty */
+        if (mkdir("/closed", 0700) || symlink("/usr/lib/x", "/closed/out") || mkdir("/usr/gone", 0755)) _exit(3);
+        int gone = open("/usr/gone", O_RDONLY | O_DIRECTORY); if (gone < 0 || rmdir("/usr/gone") || symlink("/etc", "/usr/gone")) _exit(4);
+        how.resolve = RESOLVE_BENEATH; if (openat2_(gone, "passwd", &how, sizeof(how)) != -1 || errno != ENOENT) _exit(5);
+        how.resolve = RESOLVE_IN_ROOT; if (openat2_(gone, "/passwd", &how, sizeof(how)) != -1 || errno != ENOENT) _exit(6);
+        struct stat posix; bool owned = stat("/closed", &posix) == 0 && (posix.st_mode & 0777) == 0700 && chmod("/closed", 0711) == 0 && stat("/closed", &posix) == 0 && (posix.st_mode & 0777) == 0711 && chmod("/closed", 0700) == 0;   /* (a FAT root keeps no modes) */
+        pid_t user = fork();
+        if (!user) {
+            if (setgid(1000) || setuid(1000)) _exit(1);
+            how.resolve = RESOLVE_NO_MAGICLINKS; int got = (int)openat2_(AT_FDCWD, "/closed/out", &how, sizeof(how)); _exit(owned ? got == -1 && errno == EACCES ? 0 : 2 : 0);
+        }
+        int status = 0; if (waitpid(user, &status, 0) != user || status) _exit(7);
+        if (unlink("/closed/out") || rmdir("/closed") || unlink("/usr/gone")) _exit(8);
+        _exit(0);
+    }
+    int jailed = -1; CHECK(waitpid(jail, &jailed, 0) == jail && jailed == 0); if (jailed) printf("[64] KABI3 openat2 chroot child status %x\n", jailed);
+}
 static void test_openat2(void) {
     mkdir("/tmp/kabi3-o2", 0755); mkdir("/tmp/kabi3-o2/d", 0755);
     int f = open("/tmp/kabi3-o2/d/file", O_RDWR | O_CREAT, 0644); CHECK(f >= 0); close(f);
@@ -904,11 +995,12 @@ static void test_openat2(void) {
     char pw[8] = {0}; fd = openat2_(rootfs, "etc/abs", &how, sizeof(how)); CHECK(fd >= 0);
     if (fd >= 0) { CHECK(read((int)fd, pw, 6) == 6 && !memcmp(pw, "root:x", 6)); close((int)fd); }   /* not the host's /etc/passwd */
     how.resolve = RESOLVE_BENEATH; ERR(openat2_(rootfs, "lib/x", &how, sizeof(how)), EXDEV); ERR(openat2_(rootfs, "etc/alt", &how, sizeof(how)), EXDEV);
+    if (!geteuid()) openat2_changed_root(dir, rootfs);
     close(rootfs);
     unlink("/tmp/kabi3-o2/rootfs/lib"); unlink("/tmp/kabi3-o2/rootfs/etc/alt"); unlink("/tmp/kabi3-o2/rootfs/etc/abs"); unlink("/tmp/kabi3-o2/rootfs/etc/passwd");
     unlink("/tmp/kabi3-o2/rootfs/usr/lib/x"); rmdir("/tmp/kabi3-o2/rootfs/usr/lib"); rmdir("/tmp/kabi3-o2/rootfs/usr"); rmdir("/tmp/kabi3-o2/rootfs/etc"); rmdir("/tmp/kabi3-o2/rootfs");
     close(dir); unlink("/tmp/kabi3-o2/link"); unlink("/tmp/kabi3-o2/abs"); unlink("/tmp/kabi3-o2/up"); unlink("/tmp/kabi3-o2/d/file"); rmdir("/tmp/kabi3-o2/d"); rmdir("/tmp/kabi3-o2");
-    PASS("openat2: RESOLVE_NO_SYMLINKS (every component)/BENEATH/IN_ROOT (crun rootfs pattern)/NO_MAGICLINKS/NO_XDEV/CACHED, open_how size rules (E2BIG), flag and mode checks");
+    PASS("openat2: RESOLVE_NO_SYMLINKS (every component)/BENEATH/IN_ROOT (crun rootfs pattern)/NO_MAGICLINKS/NO_XDEV/CACHED, in a changed root, open_how size rules (E2BIG), flag and mode checks");
 }
 static void test_splice(void) {
     int p[2], q[2]; CHECK(pipe(p) == 0 && pipe(q) == 0);
@@ -1035,7 +1127,9 @@ static void test_audit(bool root) {
     memset(&sa, 0, sizeof(sa)); sa.size = 48; sa.policy = 0; sa.nice = 5;
     CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
     sa.policy = 6; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EINVAL);   /* (round 2: zero deadline fails __checkparam_dl first, as Linux) */
-    sa.rt = 10000000; sa.dl = sa.per = 30000000; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EBUSY);   /* valid: no bandwidth to admit */
+    sa.rt = 10000000; sa.dl = sa.per = 30000000;   /* valid (abi3b: admitted for CAP_SYS_NICE, EPERM without it - Linux; was EBUSY) */
+    if (geteuid()) ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EPERM);
+    else { CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0 && sched_getscheduler(0) == 6); sa.policy = 0; sa.rt = sa.dl = sa.per = 0; CHECK(syscall(SYS_sched_setattr, 0, &sa, 0) == 0); sa.policy = 6; }
     sa.rt = sa.dl = sa.per = 0;
     sa.policy = 0; sa.flags = 0x20; ERR(syscall(SYS_sched_setattr, 0, &sa, 0), EOPNOTSUPP);
     ERR(syscall(SYS_sched_getattr, 0, &sa, 8, 0), EINVAL);
@@ -1364,7 +1458,17 @@ static void ltp_dump_states(pid_t group, const char* tag) {
         }
         if (t) closedir(t);
     }
-    closedir(d); fflush(stdout);
+    closedir(d);
+    FILE* tcp = fopen("/proc/net/tcp", "r");   /* abi3b: the TCP connections then (a stall in connect/accept) */
+    if (tcp) { char row[256]; int rows = 0; while (rows++ < 24 && fgets(row, sizeof(row), tcp)) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s tcp %s\n", tag, row); } fclose(tcp); }
+    for (int pass = 0; pass < 2; pass++) {   /* abi3b: loopback traffic over one second (a storm or a standstill) and the tick state */
+        FILE* dev = fopen("/proc/net/dev", "r");
+        if (dev) { char row[256]; while (fgets(row, sizeof(row), dev)) if (strstr(row, "lo:")) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s netdev%d %s\n", tag, pass, row); } fclose(dev); }
+        if (!pass) sleep(1);
+    }
+    FILE* timers = fopen("/proc/timer_list", "r");
+    if (timers) { char row[256]; while (fgets(row, sizeof(row), timers)) if (strstr(row, "now at") || strstr(row, "next_poll") || strstr(row, "next_timer") || strstr(row, "tick_stopped") || strstr(row, "idle_calls") || strstr(row, "cpu:")) { row[strcspn(row, "\n")] = 0; printf("[64] LTPSTATE %s timer %s\n", tag, row); } fclose(timers); }
+    fflush(stdout);
 }
 /* kabi3: what systemd-detect-virt prints (CPUID hypervisor bit, then the vendor leaf 0x40000000), handed to LTP's
  * tst_is_virt() through its LTP_VIRT_OVERRIDE knob - the image has no systemd-detect-virt, so LTP missed that it runs in
@@ -1467,7 +1571,10 @@ static void run_ltp(void) {
                 char copy[2048]; snprintf(copy, sizeof(copy), "%s", tail);
                 for (char* l = strtok(copy, "\n"); l; l = strtok(NULL, "\n")) printf("[64] LTPLOG %s: %.240s\n", tag, l);
             }
-            if (strcmp(verdict, "PASS") && strcmp(verdict, "CONF")) {
+            if (strcmp(verdict, "PASS") && !access("/opt/ltp/verbose", F_OK)) {   /* abi3b: test_x64_ltp.py --verbose: the whole (kept) output */
+                int shown = 0;
+                for (char* l = strtok(captured, "\n"); l && shown < 160; l = strtok(NULL, "\n"), shown++) printf("[64] LTPLOG %s: %.240s\n", tag, l);
+            } else if (strcmp(verdict, "PASS") && strcmp(verdict, "CONF")) {
                 int shown = 0; const char* previous = NULL;
                 for (char* l = strtok(captured, "\n"); l && shown < 6; l = strtok(NULL, "\n")) {
                     if (strstr(l, "TFAIL") || strstr(l, "TBROK") || strstr(l, "TWARN") || strstr(l, "Test timeouted")) {
@@ -1676,8 +1783,29 @@ static void test_async_ends(bool root) {
 /* ---------------- init is unkillable (Linux SIGNAL_UNKILLABLE) ---------------- */
 static volatile int usr2_seen;
 static void on_usr2(int sig) { (void)sig; usr2_seen++; }
-static void test_init_protection(void) {
-    if (getpid() != 1) { puts("[64] KABI3 PASS: init protection (skipped: not pid 1)"); return; }
+/* Where each of the processes stands (0 this one, 1 the child, 2 the init of its pid namespace): a stop names its place. A line
+ * per step; when one takes two minutes, every task with what it waits for (SysRq t). In the repeat mode ("init N" in
+ * /nexus/kabi3-only) only the round. */
+static const char* const init_steps[] = {"-", "signals to init", "a pause after them", "SIGPIPE of its own writes", "a handled signal while it waits", "kill(-1): the killer", "kill(-1): the killed one", "a pid namespace",
+                                         "unshare", "its init starts", "its init answers", "SIGTERM from outside", "SIGKILL from outside", "wait for its init", "its process sends SIGKILL", "tells the parent", "waits to be killed",
+                                         "signals while init blocks them", "reboot(2) in a pid namespace"};
+static volatile unsigned char* init_at;   /* shared memory */
+static int init_round, init_rounds;
+static unsigned init_pause = 100000;
+static void init_step(int who, int step) {
+    init_at[who] = (unsigned char)step;
+    if (!who) alarm(120);
+    if (!init_rounds) printf("[64] KABI3 init protection: %s\n", init_steps[step]);
+}
+static void init_stuck(int number) {
+    (void)number; char line[300];
+    int n = snprintf(line, sizeof(line), "[64] KABI3 FAIL: init protection STUCK in round %d: %s / %s / %s\n", init_round, init_steps[init_at[0]], init_steps[init_at[1]], init_steps[init_at[2]]);
+    if (write(1, line, (size_t)n) < 0) {}
+    int fd = open("/proc/sysrq-trigger", O_WRONLY); if (fd >= 0) { if (write(fd, "t", 1) < 0) {} close(fd); }
+    _exit(3);
+}
+static void init_protection_round(void) {
+    usr2_seen = 0; init_at[1] = init_at[2] = 0; init_step(0, 1);
     pid_t kid = fork(); CHECK(kid >= 0);
     if (!kid) {   /* every way of sending: init has no handler for any of these */
         int bad = 0;
@@ -1688,43 +1816,96 @@ static void test_init_protection(void) {
         _exit(bad);
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
-    usleep(100000); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
+    init_step(0, 2); usleep(init_pause); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
+    init_step(0, 3);
     int broken[2]; void (*pipes)(int) = signal(SIGPIPE, SIG_DFL);   /* the SIGPIPE of its own writes neither */
     CHECK(!pipe(broken)); close(broken[0]); ERR(write(broken[1], "x", 1), EPIPE); close(broken[1]);
     CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, broken)); close(broken[0]); ERR(write(broken[1], "x", 1), EPIPE); close(broken[1]); signal(SIGPIPE, pipes);
+    init_step(0, 4);
     struct sigaction sa = {.sa_handler = on_usr2, .sa_flags = SA_RESTART}; sigaction(SIGUSR2, &sa, NULL);   /* (the signal may come while we wait for its sender) */
     kid = fork(); if (!kid) _exit(kill(1, SIGUSR2) != 0);
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     for (int i = 0; i < 6000 && !usr2_seen; i++) usleep(10000);
     CHECK(usr2_seen == 1);   /* a handled signal is delivered */
-    /* kill(-1, SIGKILL) reaches everything but init and the caller */
-    pid_t sleeper = fork(); if (!sleeper) { for (;;) pause(); }
-    kid = fork(); if (!kid) { usleep(50000); _exit(kill(-1, SIGKILL) != 0); }
+    /* Blocked when they come (glibc blocks every signal around fork, and the new child may be the sender): they wait, end no wait and do nothing
+     * once they are let through */
+    init_step(0, 17);
+    sigset_t some, before, waiting; sigemptyset(&some); sigaddset(&some, SIGTERM); sigaddset(&some, SIGHUP); sigaddset(&some, SIGTSTP); sigprocmask(SIG_BLOCK, &some, &before);
+    kid = fork(); if (!kid) _exit(kill(1, SIGTERM) || kill(1, SIGHUP) || syscall(SYS_tgkill, 1, 1, SIGTSTP));
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    CHECK(!sigpending(&waiting) && sigismember(&waiting, SIGTERM) == 1 && sigismember(&waiting, SIGHUP) == 1 && sigismember(&waiting, SIGTSTP) == 1);
+    struct timespec moment = {0, 1000000}; CHECK(ppoll(NULL, 0, &moment, &before) == 0);
+    sigprocmask(SIG_SETMASK, &before, NULL); CHECK(!sigpending(&waiting) && !sigismember(&waiting, SIGTERM) && !sigismember(&waiting, SIGHUP) && !sigismember(&waiting, SIGTSTP));
+    /* kill(-1, SIGKILL) reaches everything but init and the caller */
+    init_step(0, 5);
+    pid_t sleeper = fork(); if (!sleeper) { for (;;) pause(); }
+    kid = fork(); if (!kid) { usleep(init_pause / 2); _exit(kill(-1, SIGKILL) != 0); }
+    CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
+    init_step(0, 6);
     CHECK(waitpid(sleeper, &status, 0) == sleeper && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
     /* a pid namespace's init: its own namespace cannot kill it, the parent's SIGKILL does (SIGTERM without a handler: no) */
+    init_step(0, 7);
     kid = fork();
     if (!kid) {
+        init_step(1, 8);
         int p[2]; if (pipe(p) || unshare(CLONE_NEWPID)) _exit(10);
+        init_step(1, 9);
         pid_t init = fork(); if (init < 0) _exit(11);
         if (!init) {
             if (getpid() != 1) _exit(12);
+            init_step(2, 14);
             pid_t j = fork(); if (!j) _exit(kill(1, SIGKILL) || kill(1, SIGTERM) || syscall(SYS_tgkill, 1, 1, SIGKILL) ? 1 : 0);
             int st; if (waitpid(j, &st, 0) != j || !WIFEXITED(st) || WEXITSTATUS(st)) _exit(13);
+            sigset_t term, before; sigemptyset(&term); sigaddset(&term, SIGTERM); sigprocmask(SIG_BLOCK, &term, &before);
+            j = fork(); if (!j) _exit(kill(1, SIGTERM) != 0);
+            if (waitpid(j, &st, 0) != j || !WIFEXITED(st) || WEXITSTATUS(st)) _exit(13);
+            sigprocmask(SIG_SETMASK, &before, NULL);
+            init_step(2, 15);
             if (write(p[1], "k", 1) != 1) _exit(14);
-            for (;;) pause();
+            init_at[2] = 16; for (;;) pause();
         }
+        init_step(1, 10);
         char c; if (read(p[0], &c, 1) != 1) _exit(15);
+        init_step(1, 11);
         if (kill(init, SIGTERM)) _exit(16);
-        usleep(100000);
+        usleep(init_pause);
         int st; if (waitpid(init, &st, WNOHANG) != 0) _exit(17);   /* SIGTERM (default action) from the parent: dropped */
+        init_step(1, 12);
         if (kill(init, SIGKILL)) _exit(18);
+        init_step(1, 13);
         if (waitpid(init, &st, 0) != init || !WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) _exit(19);
         _exit(0);
     }
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     if (WIFEXITED(status) && WEXITSTATUS(status)) printf("[64] KABI3 init namespace step %d\n", WEXITSTATUS(status));
-    PASS("init protection: SIGKILL/SIGTERM/SIGSTOP by kill, tkill, tgkill, sigqueue, pidfd ignored by init; handled signals delivered; kill(-1) spares init; pid-ns init killed only by the parent's SIGKILL");
+    /* reboot(2) inside ends that init, whose parent sees SIGHUP for a restart, SIGINT for a power-off */
+    init_step(0, 18);
+    for (int way = 0; way < 2; way++) {
+        kid = fork();
+        if (!kid) {
+            if (unshare(CLONE_NEWPID)) _exit(10);
+            pid_t init = fork(); if (init < 0) _exit(11);
+            if (!init) {
+                if (getpid() != 1) _exit(12);
+                pid_t j = fork(); if (!j) { reboot(way ? RB_POWER_OFF : RB_AUTOBOOT); _exit(1); }
+                for (;;) pause();
+            }
+            int st; _exit(waitpid(init, &st, 0) == init && WIFSIGNALED(st) && WTERMSIG(st) == (way ? SIGINT : SIGHUP) ? 0 : 13);
+        }
+        CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+}
+static void test_init_protection(int rounds) {   /* rounds 0: once, with a line per step; else that many times, the pauses 100 ms, 5 ms, 200 us and none in turn */
+    if (getpid() != 1) { puts("[64] KABI3 PASS: init protection (skipped: not pid 1)"); return; }
+    init_at = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); CHECK(init_at != MAP_FAILED);
+    void (*before)(int) = signal(SIGALRM, init_stuck); init_rounds = rounds;
+    for (init_round = 0; init_round < (rounds ? rounds : 1) && !failures; init_round++) {
+        static const unsigned pauses[] = {100000, 5000, 200, 0};
+        init_pause = rounds ? pauses[init_round % 4] : 100000; init_protection_round();
+        if (rounds && init_round % 20 == 19) printf("[64] KABI3 init protection: %d rounds\n", init_round + 1);
+    }
+    alarm(0); signal(SIGALRM, before); munmap((void*)init_at, 4096);
+    PASS("init protection: SIGKILL/SIGTERM/SIGSTOP by kill, tkill, tgkill, sigqueue, pidfd ignored by init, also when they were blocked; handled signals delivered; kill(-1) spares init; pid-ns init killed only by the parent's SIGKILL and by reboot(2)");
 }
 
 /* ---------------- round 2 (kabi3): SIGIO, leases, O_TMPFILE, keyrings, unshare(CLONE_FILES), datagram pair
@@ -1881,8 +2062,34 @@ static void keys_many(void) {   /* root: 1159 keys, all of them found again */
     }
     for (int r = 0; r < 19; r++) { snprintf(name, sizeof(name), "kabi3_%d_59", r); CHECK(r2_key(10, rings[r], (long)"user", (long)name, 0) == last[r]); }
 }
+static void watchers_other(void) {   /* another user has his own number of inotify instances and watches */
+    CHECK(!setresuid(3501, 3501, 3501)); int fd = inotify_init1(0); CHECK(fd >= 0 && inotify_add_watch(fd, "/", IN_CREATE) >= 0);
+}
+static void watchers_all(void) {   /* root: one user takes all of his */
+    int count = 0, fd = -1; CHECK(!setresuid(3500, 3500, 0)); while (count < 1000 && (fd = inotify_init1(0)) >= 0) count++;
+    CHECK(fd < 0 && errno == EMFILE && count >= 64 && count < 1000); CHECK(!setresuid(0, 0, 0) && own_child(watchers_other));
+    CHECK(!setresuid(3500, 3500, 0)); ERR(inotify_init1(0), EMFILE); CHECK(!close(3 + count / 2) && inotify_init1(0) >= 0);
+}
+static void maps_many(void) {   /* /proc/self/maps and smaps of a long list: each mapping once, in order */
+    enum { PAIRS = 3000, BUFFER = 8 << 20 }; char* base = mmap(NULL, (PAIRS + 2) * 8192L, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); CHECK(base != MAP_FAILED);
+    int split = 0; while (split < PAIRS + 2 && !mprotect(base + split * 8192L, 4096, PROT_READ)) split++;   /* (the first and the last pair may join a neighbour) */
+    unsigned long from = (unsigned long)base + 8192, to = from + PAIRS * 8192UL; char* text = malloc(BUFFER); CHECK(split == PAIRS + 2 && text != NULL); if (!text) return;
+    for (int smaps = 0; smaps < 2; smaps++) {
+        int fd = open(smaps ? "/proc/self/smaps" : "/proc/self/maps", O_RDONLY); long used = 0, n; int lines = 0, wrong = 0; unsigned long last = 0;
+        while (used < BUFFER - 1 && (n = read(fd, text + used, smaps ? BUFFER - 1 - used : 65536 < BUFFER - 1 - used ? 65536 : BUFFER - 1 - used)) > 0) used += n;
+        text[used] = 0; close(fd);
+        for (char* line = text; line && *line; line = (line = strchr(line, '\n')) ? line + 1 : NULL) {
+            char* rest; unsigned long begin = strtoul(line, &rest, 16); if (*rest != '-') continue;
+            unsigned long end = strtoul(rest + 1, &rest, 16); if (*rest != ' ') continue;
+            if (begin < last || end <= begin) wrong++;
+            last = end; if (begin >= from && end <= to) { lines++; if (end - begin != 4096) wrong++; }
+        }
+        CHECK(fd >= 0 && lines == 2 * PAIRS && !wrong);
+    }
+    free(text);
+}
 static void test_own_state(bool root) {
-    CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) CHECK(own_child(keys_many));
+    CHECK(own_child(maps_many)); CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) { CHECK(own_child(keys_many)); CHECK(own_child(watchers_all)); }
     /* 70 processes at once (for root: 70 users), each with a timer slack, a request-key default and a message queue */
     enum { CROWD = 70 }; int ready[2], gate[2], good = 0, status; pid_t kids[CROWD]; char c; CHECK(pipe(ready) == 0 && pipe(gate) == 0); fflush(stdout);
     for (int i = 0; i < CROWD; i++) {
@@ -2259,9 +2466,11 @@ static void test_lifetimes(bool root) {
     }
     PASS("unlinked FIFO and O_PATH link keep their inode, inode numbers of anonymous descriptors, RLIMIT_NPROC counts threads, fs.file-max, opens whose number is closed meanwhile, pipe pages per user, long mount API names");
 }
+#include "abi3b_user.inc"   /* abi3b (wave 3b): area "abi3b" */
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-ok")) return 42;
+    if (argc > 2 && !strcmp(argv[1], "exec-signals")) return exec_signals_left(atoi(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "hold")) { char end; return read(atoi(argv[2]), &end, 1) == 0 ? 42 : 1; }   /* test_mqueue: until the parent closes its end */
     if (argc > 1 && !strcmp(argv[1], "rseq-raw")) return rseq_raw();
     bool root = argc > 1 && argv[1][0] == 'r';
@@ -2272,6 +2481,7 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "poll")) test_uring_poll();
         if (!strncmp(only, "pollx", 5)) { int times = atoi(only + 5) > 0 ? atoi(only + 5) : 20; for (int i = 0; i < times && !failures; i++) test_uring_poll(); printf("[64] KABI3 pollx %d rounds, %d failures\n", times, failures); }   /* kabi3 r3: SMP repeat (POLL_REMOVE race) */
         if (!strcmp(only, "misc")) test_uring_misc();
+        if (!strcmp(only, "exec")) { test_exec_threads(argv[0]); test_exec_signals(argv[0]); }
         if (!strcmp(only, "sandbox")) test_uring_sandbox();
         if (!strcmp(only, "ends")) test_async_ends(root);
         if (!strcmp(only, "audit")) test_audit(root);
@@ -2279,11 +2489,12 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "ltp") && root) run_ltp();
         if (!strcmp(only, "rseqst") && root) run_rseq_selftests();
         if (!strcmp(only, "uringex") && root) run_uring_examples();
-        if (!strcmp(only, "init") && root) test_init_protection();
+        if (!strncmp(only, "init", 4) && root) test_init_protection(atoi(only + 4));   /* "init 300": that many rounds */
         if (!strcmp(only, "quarantine") && root) test_ext4_quarantine();
         if (!strcmp(only, "round2")) test_round2(root);
         if (!strcmp(only, "lifetimes")) test_lifetimes(root);
         if (!strcmp(only, "own")) test_own_state(root);
+        if (!strcmp(only, "abi3b")) test_abi3b(root);
         if (!strcmp(only, "forkbench")) { struct timespec f0, f1; clock_gettime(CLOCK_MONOTONIC, &f0); for (int i = 0; i < 20000; i++) { pid_t k = fork(); if (!k) _exit(i & 255); int st; if (k < 0 || waitpid(k, &st, 0) != k) { failures++; break; } } clock_gettime(CLOCK_MONOTONIC, &f1); printf("[64] KABI3 forkbench 20000 fork/exit/wait: %ld us each\n", ((f1.tv_sec - f0.tv_sec) * 1000000L + (f1.tv_nsec - f0.tv_nsec) / 1000) / 20000); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpmore", 7)) { if (atoi(only + 7) > 0) tcp_more_rounds = atoi(only + 7); test_tcp_more(); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpspin", 7)) test_tcp_spin(atoi(only + 7) > 0 ? atoi(only + 7) : 1000);   /* kabi3 r3 */
@@ -2291,7 +2502,7 @@ int main(int argc, char** argv) {
     }
     test_uring_setup(); test_uring_files(); test_uring_poll(); test_uring_net(); test_uring_misc(); test_uring_sandbox();
     test_async_ends(root);
-    test_exec_threads(argv[0]);
+    test_exec_threads(argv[0]); test_exec_signals(argv[0]);
     test_rseq_glibc(); test_rseq_preempt();
     pid_t kid = fork(); CHECK(kid >= 0);
     if (!kid) {
@@ -2301,9 +2512,9 @@ int main(int argc, char** argv) {
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     test_mqueue(root); test_openat2(); test_splice(); test_statmount(); test_sysctl(root); test_audit(root);
     test_round2(root); test_lifetimes(root);
-    test_round2(root);
     test_own_state(root);
-    if (root) { test_init_protection(); test_ext4_quarantine(); }
+    test_abi3b(root);
+    if (root) { test_init_protection(0); test_ext4_quarantine(); }
     if (failures) { printf("[64] KABI3 FAIL: %d failures\n", failures); return 1; }
     printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user");
     return 0;

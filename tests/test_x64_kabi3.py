@@ -19,6 +19,8 @@ Usage: python -I tests/test_x64_kabi3.py [WORKDIR] [--only smp1,smp2,smp4,ext4] 
   --cmdline TEXT   kernel boot options (fw_cfg), for example test.sleep-delay=2000: every sleep inside a system call takes
                    up to 2 ms longer (blockio.c), which shows state used across a sleep
   --image FILE     boot this kernel instead of out/nexus64.img: out/nexus64-debug.img after `build.py build --debug`
+  --area NAME      only one part of /bin/kabi3, for example net, poll, exec, audit, round2, lifetimes or own; "init 300" goes 300 times
+                   through the protection of init and pid namespaces, with pauses from 100 ms to none between the steps
 """
 from pathlib import Path
 import importlib.util
@@ -56,12 +58,12 @@ EXPECT = [
     '[64] KABI3 PASS: io_uring setup', '[64] KABI3 PASS: io_uring files', '[64] KABI3 PASS: io_uring poll',
     '[64] KABI3 PASS: io_uring net', '[64] KABI3 PASS: io_uring misc', '[64] KABI3 PASS: io_uring in a Landlock sandbox',
     '[64] KABI3 PASS: async lifetimes: select', '[64] KABI3 PASS: async lifetimes: a watched', '[64] KABI3 PASS: async lifetimes: io_destroy', '[64] KABI3 PASS: async lifetimes: io_uring',
-    '[64] KABI3 PASS: exec from a multithreaded process',
+    '[64] KABI3 PASS: exec from a multithreaded process', '[64] KABI3 PASS: signals sent during exec',
     '[64] KABI3 PASS: rseq: glibc registration', '[64] KABI3 PASS: rseq: preemption', '[64] KABI3 PASS: rseq raw',
     '[64] KABI3 PASS: POSIX message queues', '[64] KABI3 PASS: openat2', '[64] KABI3 PASS: splice',
     '[64] KABI3 PASS: own state',
     '[64] KABI3 PASS: statmount/listmount', '[64] KABI3 PASS: kernel.io_uring_disabled',
-    '[64] KABI3 PASS: ENOSYS audit calls', '[64] KABI3 PASS: init protection', '[64] KABI3 PASS: ext4 quarantine', '[64] KABI3 PASS: O_ASYNC', '[64] KABI3 PASS: zombie', '[64] KABI3 PASS: exit releases files', '[64] KABI3 PASS: pthread_exit', '[64] KABI3 PASS: unlinked FIFO', '[64] KABI3 ALL PASSED (user)', '[64] KABI3 ALL PASSED (root)',
+    '[64] KABI3 PASS: ENOSYS audit calls', '[64] KABI3 PASS: init protection', '[64] KABI3 PASS: ext4 quarantine', '[64] KABI3 PASS: O_ASYNC', '[64] KABI3 PASS: zombie', '[64] KABI3 PASS: exit releases files', '[64] KABI3 PASS: pthread_exit', '[64] KABI3 PASS: unlinked FIFO', '[64] KABI3 PASS: abi3b PATH_MAX', '[64] KABI3 PASS: abi3b bpf', '[64] KABI3 PASS: abi3b mounts', '[64] KABI3 PASS: abi3b memory', '[64] KABI3 PASS: abi3b io', '[64] KABI3 PASS: abi3b uring', '[64] KABI3 PASS: abi3b sched', '[64] KABI3 PASS: abi3b fs', '[64] KABI3 ALL PASSED (user)', '[64] KABI3 ALL PASSED (root)',
     '[64] PASS kabi3: io_uring, rseq, POSIX mqueue', '[64] PASS kabi3 as root',
     '[64] PASS kabi3 campaign rings and message queues released', '[64] PASS kabi3 campaign pages reclaimed',
     '[64] KABI3 CAMPAIGN PASSED',

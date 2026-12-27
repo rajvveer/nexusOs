@@ -55,7 +55,7 @@ struct net {
     void* route_cache;                    /* route.c: PMTU and redirect exceptions (allocated on first use) */
     /* sockets: inet.c's list, kernel/tcp.c's connections and its transmit-resume state */
     void* inet_sockets;
-    void* tcp_connections; uint32_t tcp_resume_after; bool tcp_tx_waiting, tcp_flush_needed;
+    void* tcp_connections; uint32_t tcp_resume_after, tcp_reaped; bool tcp_tx_waiting, tcp_flush_needed;
     /* packet filter */
     void* ct_entries; unsigned ct_count; uint32_t ct_next_id;          /* conntrack.c */
     void *nft_live, *nft_work; uint32_t nft_generation; bool nft_any_base, nft_batch_failed; const void* nft_batch_owner;   /* nft.c */

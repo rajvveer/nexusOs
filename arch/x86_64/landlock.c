@@ -252,7 +252,7 @@ int landlock_open(const char* path, struct open_file* bound, uint64_t flags) {
     int error = kernel_resolved_stat(path, bound, !(flags & 0x20000) && !exclusive, &st);
     if (error) {
         if (error != -2 || !(flags & 0x40)) return error;
-        char parent[FAT32_PATH_MAX]; parent_of(p, parent);
+        KPATH(parent, -12); parent_of(p, parent);
         return allowed(d, parent, FS_MAKE_REG, 0) ? check(d, p, access) : -13;
     }
     if (exclusive) return -17;
@@ -263,18 +263,18 @@ int landlock_open(const char* path, struct open_file* bound, uint64_t flags) {
 int landlock_make(const char* path, uint32_t mode) {   /* mkdir, mknod, symlink, bind */
     struct landlock_domain* d = confined(); struct linux_stat st; if (!d) return 0;
     int error = kernel_resolved_stat(path, NULL, false, &st); if (error != -2) return error ? error : -17;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent); return check(d, parent, make_right(mode));
+    KPATH(parent, -12); parent_of(path, parent); return check(d, parent, make_right(mode));
 }
 int landlock_remove(const char* path, bool directory) {   /* rmdir, unlink */
     struct landlock_domain* d = confined(); struct linux_stat st; if (!d) return 0;
     int error = kernel_resolved_stat(path, NULL, false, &st); if (error) return error;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent); return check(d, parent, directory ? FS_REMOVE_DIR : FS_REMOVE_FILE);
+    KPATH(parent, -12); parent_of(path, parent); return check(d, parent, directory ? FS_REMOVE_DIR : FS_REMOVE_FILE);
 }
 /* rename (removable; exchange: RENAME_EXCHANGE) and link, Linux current_check_refer_path */
 int landlock_refer(const char* from, struct open_file* bound, const char* to, bool removable, bool exchange) {
     struct landlock_domain* d = confined(); if (!d) return 0;
     const char* old_path = place(from, bound); if (!old_path) return 0;
-    char old_parent[FAT32_PATH_MAX], new_parent[FAT32_PATH_MAX]; struct linux_stat old_stat, new_stat;
+    KPATH(old_parent, -12); KPATH(new_parent, -12); struct linux_stat old_stat, new_stat;
     int error = kernel_resolved_stat(from, bound, false, &old_stat); if (error) return error;
     error = kernel_resolved_stat(to, NULL, false, &new_stat); if (error && (error != -2 || exchange)) return error;
     bool new_exists = !error; if (new_exists && !removable) return -17;
@@ -315,7 +315,7 @@ int landlock_net(uint16_t port, bool connect) {   /* a TCP socket (inet.c) */
 /* A core file is created (and what has its name removed) with the rights of the dying program (kernel.c kernel_core_create). */
 int landlock_core_check(const char* path, bool replaces) {
     struct landlock_domain* d = credentials_landlock(credentials_current()); if (!d) return 0;
-    char parent[FAT32_PATH_MAX]; parent_of(path, parent);
+    KPATH(parent, -12); parent_of(path, parent);
     return allowed(d, parent, FS_MAKE_REG | (replaces ? FS_REMOVE_FILE : 0), 0) && allowed(d, path, FS_WRITE_FILE, 0) ? 0 : -13;
 }
 /* native_dispatch, before the handler: what has no path to check. 0, or the error the call fails with */

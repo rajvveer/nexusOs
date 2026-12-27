@@ -222,6 +222,7 @@ struct bt_conn* l2cap_chan_conn(struct l2cap_chan* ch);
 uint16_t l2cap_chan_omtu(struct l2cap_chan* ch);
 uint8_t l2cap_chan_sec(struct l2cap_chan* ch);
 bool l2cap_descriptor(struct open_file* f);
+int l2cap_socket_type(struct open_file* f);
 int64_t l2cap_socket_create(uint64_t type, uint64_t protocol, bool kernel);
 int64_t l2cap_call(struct registers* r, struct open_file* f);
 unsigned l2cap_live(void);

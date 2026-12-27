@@ -159,9 +159,14 @@ static void endings(void) {
     if (failures == before) printf("[pipewait] PASS a blocked call ends with EINTR on a signal, 0 at end of file, EPIPE without readers\n");
 }
 
+static void time_up(int number) {   /* the test may be init, which no signal ends that it does not handle */
+    (void)number; static const char text[] = "[pipewait] FAIL: the time limit ended the test\n";
+    if (write(1, text, sizeof(text) - 1) < 0) {}
+    _exit(142);
+}
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    alarm(300);
+    signal(SIGALRM, time_up); alarm(300);
     stream(48ull << 20);
     records();
     pingpong(100000);

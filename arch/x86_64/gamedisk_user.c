@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -149,6 +150,29 @@ static void put(const char* path, const void* data, size_t length) {
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); CHECK(fd >= 0);
     CHECK(write(fd, data, length) == (ssize_t)length && close(fd) == 0);
 }
+/* A mounted ext4 volume (uid 0): inode flags (FS_IOC_SETFLAGS) are kept and obeyed; noatime (its fstab line) leaves access
+ * times alone, relatime writes the first read after a change - and never touches the change time. */
+enum { FS_IMMUTABLE_FL = 0x10, FS_APPEND_FL = 0x20 };   /* <linux/fs.h> does not mix with glibc's <sys/mount.h> */
+#define FS_IOC_GETFLAGS 0x80086601UL
+#define FS_IOC_SETFLAGS 0x40086602UL
+static void do_flags(const char* volume) {
+    char path[300]; snprintf(path, sizeof(path), "%s/flagged", volume); int flags = 0; char c;
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); CHECK(fd >= 0 && write(fd, "flags", 5) == 5);
+    CHECK(ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0);
+    int immutable = flags | FS_IMMUTABLE_FL, append = flags | FS_APPEND_FL; CHECK(ioctl(fd, FS_IOC_SETFLAGS, &immutable) == 0);
+    CHECK(unlink(path) == -1 && errno == EPERM); CHECK(open(path, O_WRONLY | O_CLOEXEC) == -1 && errno == EPERM);
+    CHECK(chmod(path, 0600) == -1 && errno == EPERM); CHECK(truncate(path, 0) == -1 && errno == EPERM);
+    CHECK(ioctl(fd, FS_IOC_SETFLAGS, &append) == 0 && open(path, O_WRONLY | O_CLOEXEC) == -1 && errno == EPERM);
+    int tail = open(path, O_WRONLY | O_APPEND | O_CLOEXEC); CHECK(tail >= 0 && write(tail, "+", 1) == 1); close(tail);
+    CHECK(ioctl(fd, FS_IOC_SETFLAGS, &flags) == 0);
+    struct stat a, b; struct timespec wait = {1, 100000000}; CHECK(fstat(fd, &a) == 0 && a.st_size == 6); nanosleep(&wait, NULL);
+    CHECK(pread(fd, &c, 1, 0) == 1 && fstat(fd, &b) == 0 && b.st_atime == a.st_atime);                       /* noatime */
+    CHECK(mount(NULL, volume, NULL, MS_REMOUNT | MS_RELATIME, NULL) == 0);
+    CHECK(pread(fd, &c, 1, 0) == 1 && fstat(fd, &b) == 0 && b.st_atime > a.st_atime && b.st_ctime == a.st_ctime && b.st_mtime == a.st_mtime);
+    nanosleep(&wait, NULL); CHECK(pread(fd, &c, 1, 0) == 1 && fstat(fd, &a) == 0 && a.st_atime == b.st_atime);   /* newer than the last change: not again */
+    CHECK(mount(NULL, volume, NULL, MS_REMOUNT | MS_NOATIME, NULL) == 0);
+    close(fd); CHECK(unlink(path) == 0);
+}
 static int do_posix(const char* dir) {
     char a[768], b[768], text[4096]; struct stat st; struct statfs fs;
     CHECK(mkdir(dir, 0755) == 0 || errno == EEXIST); CHECK(chdir(dir) == 0);
@@ -236,7 +260,7 @@ static int do_root(void) {
     CHECK(stat("/games/incoming", &st) == 0 && S_ISDIR(st.st_mode));
     do_write("/games/root-data.bin", 24u << 20, 11);
     CHECK(mkdir("/games/kept", 0755) == 0 && symlink("root-data.bin", "/games/kept/link") == 0);
-    do_posix("/games/posix-root");
+    do_posix("/games/posix-root"); do_flags("/games");
     CHECK(chdir("/") == 0);
     say("ROOT fstab mount, two instances: ok");
     /* 2. one ext4 volume beside the root: the same device again and another volume are refused */

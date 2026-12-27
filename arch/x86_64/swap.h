@@ -131,5 +131,6 @@ unsigned vm_reclaim_scan(unsigned budget, unsigned max_anon, bool file, unsigned
 void vm_space_usage(struct address_space* space, struct vm_usage* usage);
 int vm_swap_unuse(unsigned type);             /* swapoff: bring every page of that area back (0 or -ENOMEM) */
 void vm_usage_total(struct vm_usage* usage);  /* all address spaces (meminfo AnonPages/Mapped) */
-int space_smaps_entry(struct address_space* space, uint64_t index, char* text, unsigned capacity, bool rollup);
+struct map_cursor;
+int space_smaps_entry(struct address_space* space, struct map_cursor* at, char* text, unsigned capacity, bool rollup);
 #endif

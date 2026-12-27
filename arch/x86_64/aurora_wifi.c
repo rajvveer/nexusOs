@@ -104,14 +104,18 @@ static bool conf_has_networks(void) {
     char l[256]; bool any = false; while (fgets(l, sizeof(l), f)) if (!strncmp(l, "network={", 9)) any = true;
     fclose(f); return any;
 }
-/* A wpa_supplicant for the interface: the system's, or ours (started here) */
-static bool ensure_supplicant(void) {
+/* A wpa_supplicant for the interface: the system's, or ours (started here). ask: the user wants it now, so nexus-netd's
+ * question for the password may come up; false (the page only opened, the boot step): no question. */
+static bool start_supplicant(bool ask) {
     if (!iface[0] && !find_iface()) { snprintf(wifi_message, sizeof(wifi_message), "No Wi-Fi adapter"); return false; }
     char r[256]; if (wpa("PING", r, sizeof(r)) && !strncmp(r, "PONG", 4)) return true;
     if (via_netd()) {   /* nexus-netd runs the system supplicant */
         char request[64]; snprintf(request, sizeof(request), "WIFI-START %s\n", iface);
-        if (netd_request(request, r, sizeof(r), false, NULL) && !strncmp(r, "OK", 2)) return true;
-        r[strcspn(r, "\n")] = 0; snprintf(wifi_message, sizeof(wifi_message), "Wi-Fi service: %s", r[0] ? r : "no answer"); return false;
+        if (netd_request(request, r, sizeof(r), ask, "Network") && !strncmp(r, "OK", 2)) return true;
+        r[strcspn(r, "\n")] = 0;
+        if (!strcmp(r, "AUTH-REQUIRED")) snprintf(wifi_message, sizeof(wifi_message), "Wi-Fi is off. Press Search to turn it on.");
+        else snprintf(wifi_message, sizeof(wifi_message), "Wi-Fi service: %s", r[0] ? r : "no answer");
+        return false;
     }
     if (access("/usr/sbin/wpa_supplicant", X_OK)) { snprintf(wifi_message, sizeof(wifi_message), "wpa_supplicant is not installed (wifi_install.py)"); return false; }
     char path[128]; conf_path(path, sizeof(path));
@@ -134,6 +138,7 @@ static bool ensure_supplicant(void) {
     snprintf(wifi_message, sizeof(wifi_message), "wpa_supplicant did not start (status %d)", status);
     return false;
 }
+static bool ensure_supplicant(void) { return start_supplicant(true); }
 static void security_of(const char* flags, char* out, size_t size) {
     bool sae = strstr(flags, "SAE") != NULL, psk = strstr(flags, "PSK") != NULL, eap = strstr(flags, "EAP") != NULL;
     snprintf(out, size, "%s", sae && psk ? "WPA2/WPA3" : sae ? "WPA3" : psk ? "WPA2" : eap ? "Enterprise" : strstr(flags, "WEP") ? "WEP" : "Open");
@@ -183,7 +188,7 @@ static void aurora_wifi_refresh(void) {
             if (sscanf(l, "%17s %d %d %199s %63[^\n]", bssid, &freq, &signal, flags, ssid) < 4 || !strcmp(bssid, "bssid")) continue;
             if (!ssid[0]) continue;                                                         /* hidden */
             int k = -1; for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, ssid)) k = i;
-            if (k >= 0 && nets[k].signal >= signal) continue;                               /* the strongest BSS per SSID */
+            if (k >= 0 && (!strcmp(nets[k].bssid, current_bssid) || (nets[k].signal >= signal && strcmp(bssid, current_bssid)))) continue;   /* one row per SSID: the BSS in use (its security is what counts), else the strongest one */
             if (k < 0) { if (net_count >= MAX_NETS) continue; k = net_count++; }
             struct wifi_net* n = &nets[k]; memset(n, 0, sizeof(*n));
             snprintf(n->ssid, sizeof(n->ssid), "%s", ssid); snprintf(n->bssid, sizeof(n->bssid), "%s", bssid);
@@ -257,7 +262,7 @@ static bool wifi_forget(const char* ssid) {
     return ok;
 }
 /* Boot step (aurora-app network --apply): reconnect to saved networks */
-void aurora_wifi_boot(void) { if (find_iface() && conf_has_networks()) ensure_supplicant(); }
+void aurora_wifi_boot(void) { if (find_iface() && conf_has_networks()) start_supplicant(false); }
 
 /* ---- CLI ---- */
 int aurora_wifi_cli(int argc, char** argv) {
@@ -283,8 +288,9 @@ int aurora_wifi_cli(int argc, char** argv) {
     if (!strcmp(cmd, "connect") && argc >= 2) {
         if (!ensure_supplicant()) { printf("wifi: %s\n", wifi_message); return 1; }
         wpa_ok("SCAN"); sleep(2); aurora_wifi_refresh();
-        char security[sizeof(current_security)]; snprintf(security, sizeof(security), "%s", argc >= 3 ? "WPA2/WPA3" : "Open");   /* a copy: every refresh fills and sorts nets[] again */
-        for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, argv[1])) snprintf(security, sizeof(security), "%s", nets[i].security);
+        /* A copy: every refresh sorts the list again. With a password never an open network: anybody nearby can use its name. */
+        char security[sizeof(nets[0].security)]; snprintf(security, sizeof(security), "%s", argc >= 3 ? "WPA2/WPA3" : "Open");
+        for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, argv[1]) && (argc < 3 || strcmp(nets[i].security, "Open"))) memcpy(security, nets[i].security, sizeof(security));
         if (!wifi_connect(argv[1], argc >= 3 ? argv[2] : NULL, security)) { printf("wifi: %s\n", wifi_message); return 1; }
         for (int i = 0; i < 40; i++) { aurora_wifi_refresh(); if (!strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1])) break; usleep(500000); }
         bool joined = !strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1]);   /* THIS network, not a saved fallback */
@@ -301,8 +307,8 @@ enum { NET = 1, SECRET, REVEAL, CONNECT, FORGET, SCAN };
 static uint64_t refreshed_ms, scanned_ms; static bool reveal;
 bool settings_wifi_present(void) { return find_iface(); }
 static void tell(void) { if (wifi_message[0]) settings_message(wifi_message); }
-static void scan(void) { wifi_message[0] = 0; if (ensure_supplicant()) { wpa_ok("SCAN"); scanned_ms = app_ms(); } else tell(); }
-static void enter(void) { password_focus = false; selected = -1; explicit_bzero(&password, sizeof(password)); aurora_wifi_refresh(); refreshed_ms = app_ms(); if (iface[0]) scan(); }
+static void scan(bool ask) { wifi_message[0] = 0; if (start_supplicant(ask)) { wpa_ok("SCAN"); scanned_ms = app_ms(); } else tell(); }
+static void enter(void) { password_focus = false; selected = -1; explicit_bzero(&password, sizeof(password)); aurora_wifi_refresh(); refreshed_ms = app_ms(); if (iface[0]) scan(false); }
 static void leave(void) { explicit_bzero(&password, sizeof(password)); password_focus = false; }
 static void bars(int x, int cy, int signal, uint32_t color) { int level = level_of(signal); for (int i = 0; i < 4; i++) { int h = 4 + i * 4; ui_box(x + i * 5, cy + 8 - h, 3, h, 1, i < level ? color : ui_mix_colors(UI_CARD, 0xFFFFFF, 40)); } }
 static int draw(int x, int y, int w) {
@@ -344,7 +350,7 @@ static void forget(bool yes) { if (yes && selected >= 0 && selected < net_count)
 static void click(int id, int x, int y) {
     (void)y; int i = UI_INDEX(id); password_focus = false; char text[120];
     switch (UI_KIND(id)) {
-    case SCAN: scan(); break;
+    case SCAN: scan(true); break;
     case NET: if (i >= net_count) break; explicit_bzero(&password, sizeof(password)); selected = selected == i ? -1 : i; password_focus = selected == i && !nets[i].saved && strcmp(nets[i].security, "Open"); break;
     case SECRET: password_focus = true; ui_edit_click(&password, id, x); break;
     case REVEAL: reveal = !reveal; password_focus = true; break;

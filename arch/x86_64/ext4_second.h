@@ -38,6 +38,7 @@
 #define ext4_refresh ext4b_refresh
 #define ext4_release ext4b_release
 #define ext4_rename ext4b_rename
+#define ext4_rename2 ext4b_rename2
 #define ext4_seek_data ext4b_seek_data
 #define ext4_xattr_get ext4b_xattr_get
 #define ext4_xattr_list ext4b_xattr_list

@@ -245,7 +245,7 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   D:\nexustest\pkgs\{bluez,wifi,desk-apt,polkit-tools,ime,pkgbase}];
   **stability** (wave 3, stab3): no NMI watchdog (a CPU spinning with interrupts off is reported by its neighbours,
   without its own backtrace); the crash log is opt-in per disk (crashlog_tools.py enable; the user's FAT32 disk needs it
-  at publish); pid 1 is not SIGNAL_UNKILLABLE yet (kabi3);
+  at publish);
   **the user's disk** (publish steps, with a backup): its 6,576 lost FAT clusters from before wave 2 (`userland/fatfsck.py -a`
   or one boot with `fsck.mode=force`), pkg2's patched winewayland.so (`winewayland_build.py install`), fcitx5 optional
   (`ime_install.py`, 55 MiB).
@@ -539,7 +539,8 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   (IOCTL_DEV, scopes, audit).
 - New mount API: a detached mount is only a description until move_mount attaches it (the filesystem is created there,
   so device/option errors appear at move_mount, not at CMD_CREATE);
-  MOVE_MOUNT_SET_GROUP/BENEATH and MOUNT_ATTR_IDMAP are EINVAL; filesystem types are mount.c's.
+  MOVE_MOUNT_SET_GROUP and MOUNT_ATTR_IDMAP are EINVAL, MOVE_MOUNT_BENEATH takes cloned trees (open_tree) only; filesystem
+  types are mount.c's.
 - RLIMIT_SIGPENDING counters are per kernel uid (not per user namespace); /proc/PID/status has no SigQ line.
 - PR_SET_PDEATHSIG fires when the parent process is gone (Linux: the parent thread). As in Linux it is cleared by an exec
   that changes the rights and by a change of the effective or file system IDs, and is sent with the parent's rights.
@@ -607,9 +608,13 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   PolicyKit1-CheckAuthorization-subset broker on the Unix socket `/run/nexus-polkit.sock`
   (`QUERY uid action` -> AUTHORIZED|CHALLENGE|DENIED; `CHECK uid action password` -> AUTHORIZED|DENIED; rules
   yes/auth_self/auth_admin/no); the subject is bound to the peer (SO_PEERCRED). `/usr/bin/pkexec` (pkexec_user.c,
-  set-uid root) runs a program as root after the caller (an admin) authenticates (via the broker if up, else itself).
+  set-uid root) runs a program as root after the caller (an admin) authenticates (via the broker if up, else itself),
+  in root's home folder as polkit's does (the dialog shows no folder that relative names could belong to).
   Both check passwords ONLY through the nexus-auth helper (`aurora_auth_verify_helper`, aurora_auth.c), never in
-  process, so they share its per-account lockout (5 wrong -> 60 s) and 2 s delay with the lock screen and login.
+  process, so they share its per-account lockout (5 wrong -> 60 s) and 2 s delay with the lock screen and login. (Known
+  limit, as with pam_faillock: whoever can run a program here can block an account for that minute.) nexus-session checks
+  without the tally only when the helper is not installed. Once the user ID 59999 is taken a new account gets the lowest
+  free one.
   **Rules for every program that checks a password or changes its user** (`privileged.h`): a set-user-ID program starts with
   `privileged_start()` (the caller's ignored and blocked signals, timers, limits, closed descriptors and umask are put
   back); a child's answer is `child_status()` (no status, e.g. SIGCHLD ignored, is never "right password"); an answer from a
@@ -822,7 +827,8 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   (`bt_conn_secure`: encryption on, key size known and at least 7 bytes, worth of the key), also while it is connected; the
   user is asked for every pairing without a comparison that he did not start; a key made without a comparison never replaces
   a stored one by itself; what a peer can make the kernel keep has a limit (32 channels per link, 256 unread frames per
-  socket, one accepted RFCOMM session per link). After a wait (`bt_conn_security` false) ask again when the link is idle: the
+  socket, one accepted RFCOMM session per link). One exception, as in Linux: a channel that our own program opens with HIGH on a
+  device without input and output goes on with MEDIUM (`settle_for_medium`, l2cap-tester "SSP - Success 2"). After a wait (`bt_conn_security` false) ask again when the link is idle: the
   attempt that ran may have been somebody else's.
 - **Bluetooth limits**: no SCO/eSCO or ISO (no Bluetooth audio: HFP/A2DP need SCO/ISO + PipeWire), no BNEP, no
   HIDP/uhid (Bluetooth keyboards/mice), no /dev/rfkill, no LE privacy (RPA generation/resolution), legacy advertising/
@@ -1310,6 +1316,8 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   makes game controllers only, except on a descriptor that root or Aurora opened (remote desktop, below).
   **Nothing waits for an agent**: it runs as its user, who can stop it. `aurora_session_run()` returns a number of
   Aurora's own at once; "started"/"failed"/"exit" records are matched with it (16 unanswered, 64 running per session).
+  The agent, like every program Aurora starts for its user, leads a process session of its own (`setsid()`): in pid 1's
+  are only its helpers (nexusd trusts them), and nobody else's stopped program or group signal is pid 1's business.
   **Accounts that cannot be read stay locked**: only a missing /etc/passwd means "no accounts"; an unknown password state
   goes to the checker. A user gets 256 Wayland and 12 control connections (Aurora: 65536 descriptors), so nobody can use
   them up for the others. HOME of Aurora is always its own user's; `aurora_session_home()` is the active user's. In
@@ -1369,20 +1377,26 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   keeps drawing), wrong ones show how many tries are left, 5 failures or "DENIED throttled" lock it with a countdown.
   Exit 0/1 cancel/2 no broker, or refused/3 not allowed/4 locked/10 + AURORA_AUTH_*: the account helper could not do it.
   Every program of the user can start it, so it believes nothing its starter says: the sentence is made from the request,
-  the starter's TEXT is shown as a quote. `-- PROGRAM` always asks for pkexec's action `org.freedesktop.policykit.exec`,
+  the starter's NAME and TEXT are quotes in printable ASCII (any other character could come from a font of the user's and
+  be large enough to cover the rest), and of the starter's environment only the way to Aurora and the language are kept
+  (WAYLAND_DEBUG=1 has libwayland write every key to stderr). In the command a mark in the margin says that a row ends
+  inside a word. `-- PROGRAM` always asks for pkexec's action `org.freedesktop.policykit.exec`,
   shows the whole command line (anything but printable ASCII as \xNN; refused when it does not fit) and runs it via
   /usr/bin/pkexec with $PKEXEC_PASSFD. `--account passwd USER | useradd USER FULLNAME 0|1 | userdel USER | admin USER 0|1`
   runs nexus-auth with the typed password (`--newpass N`: a pipe with the new one): Settings > Users uses it for every
   change and never has the administrator's password. `--passfd N` hands the password only to root's own service that
-  started the dialog: N must be a socketpair whose SO_PEERCRED is uid 0 and the parent's pid (nexus-logind).
+  started the dialog: N must be a socketpair whose SO_PEERCRED is uid 0 and the parent's pid (nexus-logind). A connection
+  to a service is none (one of its ends has a name): nexusd adopts orphans and sends back a command it does not know.
   **Secure attention key** (`aurora_sak.c/.h`): Super+Esc is handled before anything else sees the keyboard (clients,
   input method, the screen reader's grabs). On the genuine dialog a banner confirms it and says what it does ("Genuine
   NexusOS dialog: APP wants to run COMMAND"); anything else - another window, a look-alike - brings the real lock screen up
   at once; on the lock screen it confirms that screen. "Genuine" is decided when the dialog's Wayland connection is
   made (pid via SO_PEERCRED: /proc/PID/exe is /bin/aurora-app, argv[1] "authenticate", no LD_PRELOAD / LD_LIBRARY_PATH /
-  LD_AUDIT in the whole environment, Aurora's own namespaces), so a process that connected first and then exec'd aurora-app
+  LD_AUDIT in the whole environment, no system call filter - its maker could answer for the kernel -, Aurora's own
+  namespaces), so a process that connected first and then exec'd aurora-app
   does not pass; the dialog makes itself non-dumpable once connected (no ptrace / /proc/PID/mem from the user's other
-  processes).
+  processes). While it has the keyboard no window, unmanaged X window or pointer picture of another program is drawn over
+  it (desktop.c `dialog_client`).
   **Integrator seams (ws_sec2)**: `nexus_polkitd.c` (+ add `{"org.nexus.accounts.manage", RULE_AUTH_ADMIN}` to POLICY[]),
   `pkexec_user.c`, sec2's `aurora_auth.c`/`.h` (`aurora_auth_verify_helper`), their desktop.py build lines and the
   sysinstall/unit lines that install pkexec 04755 + nexus-polkitd and start the broker as root [all done at the
@@ -1627,7 +1641,8 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
   of the user can write), runs the system wpa_supplicant (`/run/nexus-wpa`, `/var/lib/nexus/wpa_supplicant-IFACE.conf`),
   and serves `/run/nexus-netd.sock`: PING, GET, APPLY, SET
   (key=value ... END), WPA (read-only commands + SCAN), WIFI-START, WIFI-CONNECT, WIFI-FORGET. Changes (APPLY too: it puts
-  back what root changed by hand) are authorized
+  back what root changed by hand; WIFI-START unless the supplicant runs: the Wi-Fi page then asks when Search is pressed,
+  not when it opens) are authorized
   through nexus-polkitd for the peer's SO_PEERCRED uid (`org.nexus.network.configure`): CHALLENGE -> `AUTH-REQUIRED`, the
   Network panel then runs the Aurora authentication dialog (`aurora-app authenticate`) and repeats the request
   (netcfg.c `netd_request`); a request may also carry `AUTH <password>`. Hostile input: 5 s / 8 KiB per request, strict
@@ -1997,12 +2012,15 @@ native.h.
   data), **Linux AIO** (aio_ring at the context address with AIO_RING_MAGIC; PREAD/PWRITE/PREADV/PWRITEV/FSYNC/FDSYNC
   complete at submission as on Linux without O_DIRECT, POLL completes on readiness, io_cancel EINPROGRESS, RESFD),
   **futex_waitv** (449: up to 128 32-bit futexes, index of the woken one; process.c futex_vwaits beside the futex hash).
+- **Long lists are gone through once**: /proc/PID/maps, smaps and the crash report walk the mappings with a cursor (struct
+  map_cursor), not by number: with some thousand mappings each read held the big lock for the square of that.
 - **No table of the system for what one user makes** (a few could fill it for everybody): PR_SET_MDWE and the
   membarrier(2) registrations are fields of the address space (MDWE goes over fork and execve unless NO_INHERIT, and is
   enforced as Linux map_deny_write_exec: EACCES from mmap, mprotect, shmat and the exec of an image with a writable and
   executable segment; registrations go over fork, end with execve, and a vfork child's exit leaves them alone); the timer
   slack is the thread's; the RLIMIT_MSGQUEUE charge is summed over the queues; the key table and the request-key defaults
-  grow (keys: up to a page in 16 of RAM) and shrink again. kabi3_user.c test_own_state.
+  grow (keys: up to a page in 16 of RAM) and shrink again; fs.inotify.max_user_instances and max_user_watches count for each
+  user. Still for the whole system: O_ASYNC descriptions (128), file leases (64). kabi3_user.c test_own_state.
 - **ioctl/fcntl/prctl/sockopt surface** (audit): prctl options credentials.c does not handle now go to kabi3x.c
   (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting,
   TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE (kept, not enforced), MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
@@ -2020,7 +2038,10 @@ native.h.
   the handshake ended (inet.c, Linux tcp_poll); **init is unkillable** (process.c init_ignores, Linux
   SIGNAL_UNKILLABLE/sig_ignored): a pid namespace's init (the global one included) gets from kill/tkill/tgkill/
   rt_sig(tg)queueinfo/pidfd_send_signal only signals it handles or blocks; SIGKILL/SIGSTOP from an ancestor namespace
-  still reach a namespace's init, never the global init (tests that relied on killing pid 1 now fork: threads_user.c
+  still reach a namespace's init, never the global init, and the kernel's own signals to a process group (a terminal's, the
+  hang-up of an orphaned one) follow the same rule. That hang-up comes only when an exit takes a group with a stopped
+  member its last parent in the session (Linux kill_orphaned_pgrp; init's own group never had one: a user who stopped the
+  agent of their session once took the desktop down with the next exit) (tests that relied on killing pid 1 now fork: threads_user.c
   'f'); **descriptors >= 510** had no index (every lookup and every allocation walked all descriptions in the system:
   O(n^2) per allocation, a process with 10,000 pipes spent minutes in fd_create_pipe) - descriptor tables now carry a
   growable `big[]` index and descriptor_new no longer walks for a dead description to reuse (descriptors_prune frees
@@ -2495,7 +2516,11 @@ clones, SBX_* env at exec, each seccomp filter install with its executable).
   and the setter's IDs: O_ASYNC signals and lease breaks reach only whom he may signal (`task_send_sigio`).
   `fs.protected_hardlinks` and `fs.protected_symlinks` (both 1, 0600). RLIMIT_NPROC counts threads and io_uring workers;
   it and RLIMIT_SIGPENDING default to RAM / 256 KiB (2 GB: 8192), at most 63408. An ELF file has 64 KiB of program headers
-  at most.
+  at most. A ring's poller is counted but not refused (Linux needs no thread for polls and timeouts); without one
+  (no memory) the request ends with EAGAIN. Set-ID bits go with every change of the contents: write, truncate, fallocate
+  (`disk_write_privs`). Exec (`task_exec`) ends what the old program arranged first, because that can sleep; between the look
+  at the tracer and the new credentials nothing sleeps, and a failure there ends the process. A core dump works in
+  descriptors and directories of its own (`kernel_core_create`), so the other threads cannot touch its file.
 - **Kernel hardening.** SMEP per CPU; stack protector with a boot-seeded canary (entry.asm); W^X audit at boot; UMIP ON with
   Linux-compatible emulation (`tests/test_x64_umip.py`); kptr/dmesg_restrict. SMAP: mechanism + `smap` boot option, OFF by
   default (151 direct user-access sites, incl. memory.c self-tests, still need uaccess windows - list in the sec notes;
@@ -2958,6 +2983,24 @@ Hibernation is not part of this (power agent).
   big lock released (`delay()`, blockio.c). `tests/test_x64_kabi.py` and `test_x64_kabi3.py` pass it with
   `--cmdline test.sleep-delay=2000 --only smp4`; any test does through fw_cfg `opt/nexus/cmdline`. A debug kernel shows
   more, as freed pages are poisoned: `build.py build --debug`, then `--image arch/x86_64/out/nexus64-debug.img`.
+- **A signal that an init has blocked does not end it later** (signal.c `default_nothing`). `init_ignores()` refuses what an
+  init has no handler for, but not a signal that is blocked when it is sent (Linux `sig_ignored`) - and glibc blocks every
+  signal around fork(): a child that signalled its init at once got it queued, and the default action ended the init (of a
+  container, or the desktop) while fork() returned. A default action from the queue of an init does nothing now, SIGKILL and
+  SIGSTOP apart (Linux `get_signal`). It follows that alarm() without a handler does not end pid 1 (the test programs that
+  run as /sbin/init have one), that reboot(2) in a pid namespace kills its init and the parent sees SIGHUP or SIGINT as the
+  reason (`space->reboot`, Linux `reboot_pid_ns`), and that an orderly shutdown ends an init without a SIGTERM handler at
+  once. Test: kabi3 "init protection"; `--area "init 300"` goes through it 300 times with pauses from 100 ms to none, and
+  a step that stands still for two minutes is named, with every task of the system.
+- **Timers and idle CPUs** (tick.c): a processor tells the boot CPU that it works again in one place, after its idle loop
+  (`tick_idle_leave`); a second look at the wake-up flag inside the loop could disagree with the loop's and sent it to work
+  with its tick off. The boot CPU reads the next deadline again once it has seen every other CPU idle: one that had set a
+  timer and gone idle between the two looks was missed, and the timer came with whatever event followed (up to 10 s).
+  `test.idle-delay=N` (microseconds) holds the boot CPU up between them: `tests/test_x64_tickless.py --cases handover`. A
+  late wake-up in that test says how late the timer interrupts themselves came at most: of the same size, the host was busy.
+- A signal sent while its target is inside exec is not lost: the queues move when the new state takes over (`signals_take`),
+  after the work that may sleep. A wake-up IPI that arrives in the kernel, waiting for the big lock, makes the return to user
+  mode look for signals again (trap64 `leave`), and a disk wait inside a timed one gives it back its deadline and outcome.
 - Limits that count everything a user holds: RLIMIT_NPROC counts threads, io_uring workers and exits nobody collected, its
   default (and RLIMIT_SIGPENDING's) is memory pages / 64 as in Linux, at most 63408; `fs.pipe-user-pages-soft/-hard` count
   pipe capacity; `fs.file-max` (a tenth of the memory, as every descriptor is a page here; one user gets half) gives ENFILE.
@@ -6362,6 +6405,11 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - A daemon is another process: slow, wrong, stopped, dead or silent. Whoever asks it something waits without locks and can
   be killed (`fuse.c call`); other signals wait for the answer. After the answer everything is looked up again: the file may
   have been cut, closed, renamed, unlinked or unmounted meanwhile, and the daemon may have put another file under the name.
+  The wait gives the kernel globals back as a disk wait does (`kernel_io_wait`): exec reads a program that a daemon serves
+  while the next address space is active. What a daemon answers to LOOKUP reaches the caller (EIO, EACCES; ENOTCONN when it
+  is gone): only ENOENT means that there is no such file.
+- munmap and msync wait until what was stored through a shared mapping is written; a process that ends does not, killed or
+  by exit_group, its data is left to `flush-fuse`. Calls that only name a range (munmap, mprotect, madvise, mremap...) bring no page in.
 - Work on everybody's behalf (`flush-fuse`, sync(2), the end of a lazily detached mount) has a limit per answer
   (`DAEMON_PATIENCE`, 5 s: `task_set_daemon_patience`). A daemon that let it pass is left out until it answers anything
   (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
@@ -6384,6 +6432,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   its daemon has knobs per opcode (hang, delay, error). `--case NAME` runs one of them. Also in `tests/ci.py boot`.
 - The daemon is asked at every open(2), opendir, exec and access(2), with the caller's ids (`mnt_open_file`, `mnt_access`):
   what one user has open or in the page cache says nothing about the next one.
+- umount(2) and mount(2) find the mount point through the directory above it (`mount.c daemon_mount_point`), so that a mount
+  whose daemon is dead or never answered can be taken away; `fusermount -u` names it relative to that directory.
 - Open: the first read, write and directory handle of a file stay with it until umount or unlink (a further one is released
   at once); FLUSH only at umount; no FUSE_INTERRUPT; nodes are kept until umount; unprivileged mounts in a user namespace
   are EPERM (Linux allows them since 4.18).
@@ -6428,14 +6478,17 @@ new lock and the lock order is unchanged (see "Finer kernel locking").
 - **Unmapping** (`space_zap`): frames and page tables go back to the allocator only after the TLB shootdown, 512 at a time.
 - **Lazy TLB** (`smp.c`): a shootdown that freed no page table (mprotect, copy-on-write, unmapped leaves) marks a CPU that
   idles as stale instead of waking it with an interrupt; it flushes in `smp_tlb_idle_exit` before it runs a task (Dekker
-  order on `cpus[].idle` and `tlb_stale`). Freed page tables and dying spaces interrupt every CPU as before: an idle CPU's
-  paging-structure caches may still point into them.
+  order on `cpus[].idle` and `cpu_flags[].stale`). Freed page tables and dying spaces interrupt every CPU as before: an idle
+  CPU's paging-structure caches may still point into them.
 - **Lock breaks** (`kernel_lock_break`: only when another CPU spins for the BKL): read/pread of cached files every 256 KiB
   (not when a dup, a thread or a child shares the file position), the exit of a process every 16 page tables
-  (`space_exit_mappings`). As on Linux a parent can now see its child between exit and zombie, so wait4 may return EINTR
-  for a handler without SA_RESTART there.
+  (`space_exit_mappings`). Only between two steps, never after the last: taking the lock back goes through the I/O barrier,
+  so a break can last as long as another task's disk wait. As on Linux a parent can see the child of such a longer exit
+  between exit and zombie, so wait4 may return EINTR for a handler without SA_RESTART there.
 - **Wake-up interrupts** for idle CPUs are sent when the waker leaves its lock section (`wake_ipi_flush`), except to a CPU
   that polls in its idle loop.
+- What a CPU says about itself in these paths (it spins for the BKL, CPUs to wake, stale TLB) is in `cpu_flags[]`, one cache
+  line per CPU, so the lock's hot path writes no line that the other CPUs need.
 
 | Path | Lock now | Rule |
 |---|---|---|
@@ -6626,7 +6679,8 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
 - Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has
   (the guest's apt takes one whose Valid-Until date has passed); artifacts are checked by size and SHA-256; a rerun names every
   version that differs from the lock.
-- Matrix (Debian 13 packages, 2026-11-15):
+- Matrix (Debian 13 packages, 2026-11-15; foot, Mousepad, htop, Python, git, gdb, strace and valgrind again in the night of
+  2026-12-24, all PASS):
   - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
     SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over
     HTTPS, gdb, strace, valgrind, VS Code.
@@ -6765,3 +6819,56 @@ always answers EAGAIN; open directories below a mount that is moved (MS_MOVE) ke
 - **Limits**: no br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
   `/sys/class/net` are the same in every namespace, abstract UNIX socket names are shared by all of them; a WireGuard
   device's UDP side follows the device when it moves.
+bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no
+redirect_dir, metacopy, index or NFS export in overlayfs; no idmapped mounts or MOVE_MOUNT_SET_GROUP (EINVAL),
+MOVE_MOUNT_BENEATH for cloned trees only, and umount2 with MNT_EXPIRE always answers EAGAIN; open directories below a mount
+that is moved (MS_MOVE) keep their old names.
+
+## Linux ABI: 4096-byte paths, eBPF, renameat2, mounts, MSG_MORE and io_uring details (2026-12-24)
+
+Checks: `/bin/kabi3` area `abi3b` (`arch/x86_64/abi3b_user.inc`), eight PASS lines that `tests/test_x64_kabi3.py` expects.
+
+- **Paths up to 4096 bytes** (`FAT32_PATH_MAX` on the 64-bit kernel; AF_UNIX addresses keep 108). A 4 KiB buffer never sits
+  on the kernel stack: `KPATH(name, failure)` (`native.h`, `kpath.c`) declares a `char*` with a page from a 256-page pool that
+  is released at the end of the scope and returns `failure` (empty in a void function) when there is no memory. It stands
+  before anything is locked, pinned or allocated, because that return would leave it behind; `KPATH_TRY(name)` leaves the
+  check for NULL to the function, `CASE_PATH(name)` is the form for the system call switch (`kernel.c`), `KPATH_VIEW(name,
+  failure)` a buffer for `mount_virtual_path` (NULL while no namespace has such a view). `sizeof(name)` is a pointer's size,
+  and a `goto` must not jump over the macro (the compiler refuses that). Code that only asks what a path starts with needs no
+  page: `mount_virtual_head` and `mount_source_head` cut to a small buffer. Structures with a path are heap objects: `struct
+  open_file` is 2 pages, a mount 3 (a container with 45 mounts: 540 KiB). Mapping names and a task's executable are immutable
+  reference-counted strings (`kstr`): read them with `kstr_text`, take `kstr_get` for a copy, replace the pointer.
+- **eBPF**: bpf(2) is `bpf_call` in `bpf.c` (cgroup device programs; ENOSYS in Android's container); it hands the map commands
+  and `BPF_PROG_TYPE_SOCKET_FILTER` to `ebpf.c`: array and hash maps, a verifier (register types, value ranges, stack
+  initialisation, NULL checks) and an interpreter with run-time bounds; SO_ATTACH_BPF/SO_DETACH_BPF filter AF_UNIX datagram
+  and seqpacket receives. Needs CAP_BPF or CAP_SYS_ADMIN (`kernel.unprivileged_bpf_disabled` = 2).
+- **Files**: renameat2 RENAME_EXCHANGE and RENAME_WHITEOUT on ext4 (the root and mounted volumes, one journal transaction:
+  `ext4_rename2`) and tmpfs, RENAME_EXCHANGE on overlayfs, which itself renames with the whiteout in one step and puts a
+  whiteout back when the operation over it fails; inode flags immutable, append-only, nodump, noatime (`chattr`/`lsattr`,
+  FS_IOC_GETFLAGS/SETFLAGS, statx attributes) on ext4 and tmpfs, enforced for unlink, rename, open for writing, truncate,
+  chmod, chown, utimes and xattrs; SEEK_DATA/SEEK_HOLE on memfd, /dev/shm and tmpfs; FICLONE and FIDEDUPERANGE answer
+  EOPNOTSUPP; link and mknod through a bind mount of a root directory land in the bind.
+- **tmpfs size=** counts every page a file holds (`shmem.c` `page_counted`), so a sparse file and stores through a mapping
+  are inside the limit too: ENOSPC for a write or fallocate, SIGBUS for a store that finds no room (as Linux).
+- **Mounts**: per-mount flags in statfs and /proc/mounts (nodiratime, nosymfollow); MS_NOSYMFOLLOW in path walks and openat2;
+  MS_NODEV refuses block and character nodes; relatime/strictatime/noatime on mounted volumes (the root keeps noatime);
+  `move_mount(MOVE_MOUNT_BENEATH)`; /proc/mounts and mountinfo poll EPOLLPRI after a change of the namespace they were opened
+  in; opening a 7:N node creates loopN; `O_PATH|O_NOFOLLOW` opens a /proc magic link itself; nsfs ioctls.
+- **Memory**: MAP_GROWSDOWN with its guard gap, `ioctl(PROCMAP_QUERY)`, /proc/PID/pagemap, remap_file_pages, /dev/zero maps.
+- **Processes**: PR_SET_TSC (CR4.TSD per task); CPU time split into user and system by tick samples; RLIMIT_CPU
+  (SIGXCPU, SIGKILL); SCHED_DEADLINE admission control (95 % per CPU; the task runs at the real-time weight).
+- **Sockets and pipes**: TCP MSG_MORE corking (`tcp_set_cork`: a partial segment waits for a send without it, FIN,
+  TCP_NODELAY or 200 ms); SO_RCVTIMEO and SO_SNDTIMEO on AF_UNIX; packet pipes (`pipe2(O_DIRECT)`); splice with an anon-inode
+  file is EINVAL before any wait; a loopback packet queued as the boot CPU goes idle wakes it (fences in `network.c`, `tick.c`).
+- **io_uring**: DEFER_TASKRUN defers completions to the issuer's next wait; futex waits are queued at submission
+  (`task_futex_async_arm`); WAITID needs no worker; recvmsg takes provided buffers; MSG_WAITALL gathers on stream sockets only.
+
+**Use**: `python -I tests/test_x64_kabi3.py WORK [--only smp2,ext4] [--area abi3b]`; `python -I tests/test_games_disk.py WORK
+--cases kernel` checks the inode flags on a mounted ext4 volume; `python -I tests/test_x64_ltp.py WORK LTP_DIR --verbose` logs
+the whole output of every LTP test that does not pass.
+
+**Limits**: FAT32 and exFAT have no exchange or whiteout (a FUSE daemon answers for itself), overlayfs refuses a
+RENAME_WHITEOUT asked by a program (EINVAL); inode flags on ext4 and tmpfs only (FAT: ENOTTY; append-only directories and
+link() are not checked).
+SCHED_DEADLINE is admission only (no EDF, no throttling; the child of such a task starts as SCHED_NORMAL). Cgroup device
+programs and socket filters are the only eBPF program types. System time is sampled, not measured.

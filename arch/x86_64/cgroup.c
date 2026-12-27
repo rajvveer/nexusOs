@@ -397,6 +397,7 @@ struct cgroup_ns* cgroup_ns_new(struct cgroup* at, int* error) {
     *error = 0; return ns;
 }
 uint64_t cgroup_ns_inode(struct cgroup_ns* ns) { return ns ? ns->inode : init_ns.inode; }
+struct user_namespace* cgroup_ns_owner(struct cgroup_ns* ns) { return ns ? ns->owner : NULL; }   /* NS_GET_USERNS (proc.c); NULL: the initial one */
 int cgroup_ns_setns(struct cgroup_ns* target) {
     struct credentials* c = credentials_current();
     if (!credentials_capable(c, target->owner, CAP_SYS_ADMIN) || !credentials_capable(c, credentials_namespace(c), CAP_SYS_ADMIN)) return -1;
@@ -694,6 +695,7 @@ static int write_subtree(struct cgroup* cg, const char* text) {
     cg->subtree_control = (uint8_t)((cg->subtree_control | enable) & ~disable);
     recount_flags();
     if (disable & (1u << CT_CPU)) task_cgroup_clocks();
+    if (disable & ((1u << CT_CPU) | (1u << CT_CPUSET))) { sched_lock(); task_kick_waiting(); sched_unlock(); }   /* no longer throttled or confined */
     return 0;
 }
 /* cgroup.procs / cgroup.threads */
@@ -764,10 +766,10 @@ static int write_cpu_max(struct cgroup* cg, const char* text) {
     if (!line_end(p)) { if (parse_u64(&p, &period) || !line_end(p)) return -22; }
     if (period < 1000 || period > 1000000) return -22;                 /* Linux: 1 ms .. 1 s */
     if (quota != NOLIMIT && (quota < 1000 || quota > (1ULL << 44) || quota * 1000 < cg->burst)) return -22;
-    sched_lock();   /* cgroup_account runs under it on every CPU: no throttle may land after the limit is lifted */
+    sched_lock();   /* cgroup_cpu_charge runs under it on every CPU: no throttle may land after the limit is lifted */
     cg->quota = quota == NOLIMIT ? NOLIMIT : quota * 1000; cg->period = period * 1000;
     cg->period_start = native_clock_ns(); cg->runtime = quota == NOLIMIT ? 0 : (int64_t)cg->quota;
-    if (cg->throttled) { cg->throttled_ns += native_clock_ns() - cg->throttle_since; cg->throttled = false; smp_wake_idle(); }
+    if (cg->throttled) { cg->throttled_ns += native_clock_ns() - cg->throttle_since; cg->throttled = false; task_kick_waiting(); }
     sched_unlock();
     return 0;
 }
@@ -833,6 +835,7 @@ static int write_cpuset(struct cgroup* cg, unsigned f, const char* text) {
     if (mask && cg->parent && cg->parent->parent && controller_on(cg->parent, CT_CPUSET) && cg->parent->cpus && (mask & ~cg->parent->cpus)) return -22;
     strcpy(cg->cpus_text, t); cg->cpus = mask;
     kick_subtree(cg);   /* tasks on CPUs outside the new set leave them */
+    sched_lock(); task_kick_waiting(); sched_unlock();
     return 0;
 }
 int64_t cgroupfs_write(uint32_t node, uint32_t generation, uint64_t address, uint64_t count) {
@@ -1068,64 +1071,51 @@ static void new_period(struct cgroup* cg, uint64_t now) {
     if (now < cg->period_start + cg->period) return;
     uint64_t periods = (now - cg->period_start) / cg->period; int64_t most = (int64_t)(cg->quota + cg->burst);
     cg->period_start += periods * cg->period;
-    if (cg->period_active) cg->nr_periods++;
+    if (cg->period_active || cg->throttled) cg->nr_periods++;
     cg->period_active = false;
     cg->runtime = cg->runtime >= most || periods > (uint64_t)(most - cg->runtime) / cg->quota ? most : cg->runtime + (int64_t)(periods * cg->quota);
-    if (cg->throttled && cg->runtime > 0) { cg->throttled = false; cg->throttled_ns += now - cg->throttle_since; }
+    if (!cg->throttled) return;
+    if (cg->runtime > 0) { cg->throttled = false; cg->throttled_ns += now - cg->throttle_since; } else cg->nr_throttled++;
 }
-uint64_t cgroup_account(struct cgroup* cg, uint64_t ns, uint64_t weight) {
-    (void)weight;
-    if (!cg) return 0;
-    uint64_t now = 0, deadline = 0;
+void cgroup_account(struct cgroup* cg, uint64_t ns) {
     for (struct cgroup* g = cg; g && g->parent; g = g->parent) {
         g->usage_ns += ns;
-        if (!cgroup_sched_on || !controller_on(g, CT_CPU)) continue;
-        g->vruntime += ns * 1024 / group_weight(g);
-        if (g->quota == NOLIMIT) continue;
+        if (cgroup_sched_on && controller_on(g, CT_CPU)) g->vruntime += ns * 1024 / group_weight(g);
+    }
+}
+uint64_t cgroup_cpu_charge(struct cgroup* cg, uint64_t ns) {
+    uint64_t now = 0, until = 0;
+    if (cgroup_sched_on) for (struct cgroup* g = cg; g && g->parent; g = g->parent) {
+        if (g->quota == NOLIMIT || !controller_on(g, CT_CPU)) continue;
         if (!now) now = native_clock_ns();
         new_period(g, now);
-        g->period_active = true; g->runtime -= (int64_t)ns;
-        if (!g->throttled && g->runtime <= 0) {
-            g->throttled = true; g->nr_throttled++; g->throttle_since = now;
-            if (!deadline || g->period_start + g->period < deadline) deadline = g->period_start + g->period;
-        }
+        if (ns) { g->period_active = true; g->runtime -= (int64_t)ns; }
+        if (!g->throttled && g->runtime <= 0) { g->throttled = true; g->nr_throttled++; g->throttle_since = now; }
+        if (g->throttled && (!until || g->period_start + g->period < until)) until = g->period_start + g->period;
     }
-    return deadline;   /* the caller arms it after sched_unlock (task_timer_deadline takes sched_lock) */
-}
-bool cgroup_sched_throttled(struct cgroup* cg, uint64_t ran) {
-    for (struct cgroup* g = cg; g && g->parent; g = g->parent) {
-        if (!controller_on(g, CT_CPU) || g->quota == NOLIMIT) continue;
-        if (g->throttled) return true;
-        uint64_t now = native_clock_ns();
-        if (now >= g->period_start + g->period) continue;   /* a new period: the quota is back */
-        if (g->runtime <= (int64_t)ran) return true;
-    }
-    return false;
+    return until;
 }
 void cgroup_cpu_expire(uint64_t now) {
     if (!cgroup_sched_on) return;
     bool woke = false; uint64_t next = 0;
-    sched_lock();   /* the same lock as cgroup_account and the cpu.max writer */
+    sched_lock();   /* the same lock as cgroup_cpu_charge and the cpu.max writer */
     for (unsigned id = 1; id < CG_MAX; id++) {
         struct cgroup* g = table[id];
         if (!g || g->removed || g->quota == NOLIMIT || !controller_on(g, CT_CPU)) continue;
-        if (!g->throttled) continue;
-        new_period(g, now); if (!g->throttled) { woke = true; continue; }
-        if (!next || g->period_start + g->period < next) next = g->period_start + g->period;
+        if (g->throttled) { new_period(g, now); woke |= !g->throttled; }
+        if (g->throttled && (!next || g->period_start + g->period < next)) next = g->period_start + g->period;
     }
-    if (woke) smp_wake_idle();
+    if (woke) task_kick_waiting();
     sched_unlock();
     if (next) task_timer_deadline(next);
 }
-static bool cpu_allowed(struct cgroup* cg) {
+uint32_t cgroup_cpuset(struct cgroup* cg) {
     for (struct cgroup* g = cg; g && g->parent; g = g->parent)
-        if (controller_on(g, CT_CPUSET) && g->cpus) return (cpu_effective(cg) >> cpu_self()->index) & 1;
-    return true;
+        if (controller_on(g, CT_CPUSET) && g->cpus) return (uint32_t)cpu_effective(cg);
+    return 0;
 }
 struct cgroup* cgroup_sched_child(struct cgroup* task_cg, struct cgroup* level) {
-    struct cgroup* cg = task_cg ? task_cg : &root_cgroup;
-    if (!cpu_allowed(cg)) return CGROUP_SKIP;
-    struct cgroup* g = sched_group(cg);      /* the task's own scheduling entity group */
+    struct cgroup* g = sched_group(task_cg ? task_cg : &root_cgroup);   /* the task's own scheduling entity group */
     if (g == level) return NULL;
     for (;;) {                               /* up the chain of scheduling groups until the one directly below level */
         if (g->throttled) return CGROUP_SKIP;
@@ -1135,7 +1125,7 @@ struct cgroup* cgroup_sched_child(struct cgroup* task_cg, struct cgroup* level) 
         g = up;
     }
 }
-uint64_t cgroup_sched_vruntime(struct cgroup* cg) { return cg->vruntime; }
+uint64_t cgroup_sched_vruntime(struct cgroup* cg, uint64_t ran) { return cg->vruntime + (ran ? ran * 1024 / group_weight(cg) : 0); }
 #define WAKE_CREDIT_NS 3000000ULL
 /* Each scheduling level keeps its own virtual clock (child_min: the latest virtual time picked there, a task's or a
  * group's), as CFS keeps one per cfs_rq: a group that was idle rejoins near that clock, never with an unbounded

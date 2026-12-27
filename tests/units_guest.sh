@@ -147,7 +147,8 @@ if [ "$boot" = 1 ]; then
   check box-full sh -c 'nexusctl start t-boxfull && nexusctl start t-boxfull; out=$(nexusctl logs -u t-boxfull -o cat); echo "$out";
     for want in "device of /" "/usr ro [1-9]" "/etc ro [1-9]" "/var rw [1-9]" "/run rw [1-9]" "/tmp rw 0" "/var/tmp rw 0" "/home ro 0" "/root ro 0" "/run/user ro 0"; do [ "$(echo "$out" | grep -c "^box $want")" = 2 ] || { echo "not twice: $want"; exit 1; }; done;
     nexusctl show t-boxfull | grep -qx Result=success && [ "$(cat /etc/t-box.pre)" = outside ] && [ -e /tmp/t-box.outside ] && [ ! -e /tmp/a ]'
-  check box-tmp-deleted sh -c 'i=0; while [ "$(ls -A /run/nexus/private | tr "\n" " ")" != "empty file none " ] && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done; ls -A /run/nexus/private; [ $i -lt 40 ] && [ -s /etc/passwd ] && [ "$(stat -c %a /run/nexus/private)" = 700 ]'
+  # (what stays there are the folders of services that run: nexus-polkitd, chrony, ...)
+  check box-tmp-deleted sh -c 'i=0; while ls -A /run/nexus/private | grep -E "^(t-box|\.gone-)" && [ $i -lt 40 ]; do sleep 0.25; i=$((i+1)); done; ls -A /run/nexus/private; [ $i -lt 40 ] && [ -s /etc/passwd ] && [ "$(stat -c %a /run/nexus/private)" = 700 ]'
   check box-strict sh -c 'nexusctl start t-boxstrict; sleep 2; out=$(nexusctl logs -u t-boxstrict -o cat); echo "$out";
     for want in "/usr ro [1-9]" "/etc ro [1-9]" "/var ro [1-9]" "/run ro [1-9]" "/media/t-box ro 1" "/home ro [1-9]" "/var/lib/t-box rw 0" "/run/t-box rw 0" "/var/log/t-box rw 1" "/var/log/t-box/in ro 0" "/var/lib/nexus ro 0"; do echo "$out" | grep -q "^box $want" || { echo "missing: $want"; exit 1; }; done'
   check box-holds-no-drive sh -c 'pid=$(nexusctl show t-boxstrict | sed -n "s/^MainPID=//p"); grep " /media/t-box " /proc/$pid/mountinfo && umount /media/t-box && ! grep " /media/t-box " /proc/$pid/mountinfo; r=$?; nexusctl stop t-boxstrict; exit $r'

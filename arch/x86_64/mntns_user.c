@@ -5,8 +5,11 @@
  * propagation flags, mounts over /proc, /sys and /etc/resolv.conf, Android's container sequence (android_user.c, then
  * its init, apexd, vold and zygote), hostile arguments. */
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -25,6 +28,9 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("[64] MNTNS FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); fflush(stdout); failures++; } } while (0)
@@ -185,7 +191,7 @@ static void container_root(void) {
     if (!child) {
         CHILD(unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWCGROUP) == 0, 2);
         CHILD(mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0, 3);
-        CHILD(pivot(".", ".") == -1 && errno == EINVAL, 4);                          /* cwd "/" is the current root */
+        CHILD(pivot(".", ".") == -1 && errno == EBUSY, 4);                           /* cwd "/" is on the current root */
         mkdir("/tmp/c", 0755);
         CHILD(mount("tmpfs", "/tmp/c", "tmpfs", 0, "mode=0755") == 0, 5);
         CHILD(mount("/tmp/c", "/tmp/c", NULL, MS_BIND | MS_REC, NULL) == 0, 6);      /* the rootfs bound onto itself */
@@ -203,7 +209,9 @@ static void container_root(void) {
               mount("/lib64", "/tmp/c/lib64", NULL, MS_BIND | MS_REC, NULL) == 0, 16);
         CHILD(mount("/etc/fstab_none", "/tmp/c/etc", NULL, MS_BIND, NULL) == -1 && errno == ENOENT, 18);
         CHILD(chdir("/tmp/c") == 0, 19);
-        CHILD(pivot("/tmp/c", "/tmp") == -1 && errno == EINVAL, 20);                  /* put_old outside new_root */
+        CHILD(pivot("/tmp/c", "/tmp") == -1 && errno == EBUSY, 20);                   /* put_old on the root's own mount: asked first (Linux) */
+        CHILD(mkdir("/tmp/c2", 0755) == 0 && mount("tmpfs", "/tmp/c2", "tmpfs", 0, NULL) == 0 && pivot("/tmp/c", "/tmp/c2") == -1 && errno == EINVAL &&
+              umount("/tmp/c2") == 0 && rmdir("/tmp/c2") == 0, 20);                   /* put_old on another mount outside new_root */
         CHILD(pivot("/tmp/c/marker", "/tmp/c/marker") == -1 && errno == ENOTDIR, 21);
         CHILD(pivot("/tmp/c/etc", "/tmp/c/etc") == -1 && errno == EINVAL, 22);         /* not a mount point */
         CHILD(pivot(".", ".") == 0, 23);
@@ -224,6 +232,8 @@ static void container_root(void) {
 }
 
 /* 4. bubblewrap's sequence: tmpfs base, pivot into it, build newroot from /oldroot binds, pivot again */
+static int in_root(int root, const char* path, int flags) { struct open_how how = {.flags = (unsigned)flags | O_CLOEXEC, .resolve = RESOLVE_IN_ROOT}; return (int)syscall(SYS_openat2, root, path, &how, sizeof how); }
+static bool same_file(int fd, const char* path) { struct stat a, b; return fstat(fd, &a) == 0 && stat(path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino; }
 static void bwrap_sequence(void) {
     pid_t child = fork(); REQUIRE(child >= 0);
     if (!child) {
@@ -239,6 +249,16 @@ static void bwrap_sequence(void) {
         CHILD(mkdir("/newroot/proc", 0755) == 0 && mount("proc", "/newroot/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) == 0, 10);
         CHILD(mkdir("/newroot/dev", 0755) == 0 && mount("tmpfs", "/newroot/dev", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") == 0, 11);
         CHILD(wr("/newroot/dev/zero", "") == 0 && mount("/oldroot/dev/zero", "/newroot/dev/zero", NULL, MS_BIND | MS_NOSUID, NULL) == 0, 12);
+        /* bubblewrap 0.12: source and target are descriptors that openat2 finds below the old and the new root */
+        int old = open("/oldroot", O_PATH | O_CLOEXEC), new = open("/newroot", O_PATH | O_CLOEXEC); char from[64], to[64];
+        int all = in_root(old, "/", O_PATH), etc = in_root(old, "/etc", O_PATH), up = in_root(old, "../../etc/../etc", O_PATH); CHILD(old >= 0 && new >= 0 && all >= 0 && etc >= 0 && up >= 0, 23);
+        CHILD(same_file(all, "/oldroot") && same_file(etc, "/oldroot/etc") && same_file(up, "/oldroot/etc"), 24);
+        CHILD(mkdirat(new, "etc", 0755) == 0 && mkdirat(new, "host", 0755) == 0, 25);
+        int target = in_root(new, "/etc", O_PATH), host = in_root(new, "host", O_PATH); CHILD(target >= 0 && host >= 0 && same_file(target, "/newroot/etc"), 26);
+        snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", etc); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", target); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 27);
+        snprintf(from, sizeof from, "/oldroot/proc/self/fd/%d", all); snprintf(to, sizeof to, "/oldroot/proc/self/fd/%d", host); CHILD(mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0, 28);
+        CHILD(access("/newroot/etc/passwd", F_OK) == 0 && access("/newroot/host/bin/mntns64", X_OK) == 0, 29);
+        CHILD(umount2("/newroot/host", MNT_DETACH) == 0 && close(old) == 0 && close(new) == 0 && close(all) == 0 && close(etc) == 0 && close(up) == 0 && close(target) == 0 && close(host) == 0, 30);
         CHILD(umount2("/oldroot", MNT_DETACH) == 0, 13);
         CHILD(access("/oldroot/nexus", F_OK) == -1, 14);
         CHILD(chdir("/newroot") == 0 && pivot(".", ".") == 0 && umount2(".", MNT_DETACH) == 0 && chdir("/") == 0, 15);
@@ -359,7 +379,13 @@ static void binds_and_hostile(void) {
     int file = open("/tmp/hf", O_RDONLY | O_CLOEXEC); char magic[64]; snprintf(magic, sizeof magic, "/proc/self/fd/%d", file); CHECK(file >= 0);
     int link = open(magic, O_PATH | O_NOFOLLOW | O_CLOEXEC); snprintf(magic, sizeof magic, "/proc/self/fd/%d", link); CHECK(link >= 0);
     CHECK(mount("/tmp/hf", magic, NULL, MS_BIND, NULL) == -1 && errno == ENOENT);   /* the link itself, not what it leads to */
-    close(link); close(file);
+    char leads[64]; memset(leads, 0, sizeof leads); struct stat at;
+    CHECK(readlinkat(link, "", leads, sizeof leads - 1) == 7 && !strcmp(leads, "/tmp/hf") && fstat(link, &at) == 0 && S_ISLNK(at.st_mode));
+    snprintf(magic, sizeof magic, "/proc/self/fd/%d", file);
+    int tree = (int)syscall(428, AT_FDCWD, "/tmp/hf", 1 | O_CLOEXEC);   /* open_tree(OPEN_TREE_CLONE), move_mount: with T_SYMLINKS onto the file, without onto the link */
+    CHECK(tree >= 0 && syscall(429, tree, "", AT_FDCWD, magic, 4) == -1 && errno == ENOENT);
+    CHECK(syscall(429, tree, "", AT_FDCWD, magic, 4 | 0x10) == 0 && umount("/tmp/hf") == 0);
+    close(tree); close(link); close(file);
     pid_t child = fork(); REQUIRE(child >= 0);
     if (!child) {   /* pivot_root(2)'s errors */
         CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 && mkdir("/tmp/h1/old", 0755) == 0, 2);
@@ -379,6 +405,47 @@ static void binds_and_hostile(void) {
 
 /* 7. a filesystem or file mounted over the kernel's own places hides them, in that namespace only (ip netns exec binds a
  * resolv.conf; sandboxes hide /sys and /proc) */
+/* 6b. Which files may be started and with which rights: the mount a program is reached through counts (noexec, nosuid of a
+ * bind), and the interpreter of a script or an ELF file needs the execute permission as the program itself does. */
+static char* whole(const char* path, size_t extra, size_t* size) {
+    struct stat s; int fd = open(path, O_RDONLY | O_CLOEXEC); REQUIRE(fd >= 0 && !fstat(fd, &s));
+    char* b = malloc((size_t)s.st_size + extra); REQUIRE(b != NULL); size_t done = 0; ssize_t n;
+    while (done < (size_t)s.st_size && (n = read(fd, b + done, (size_t)s.st_size - done)) > 0) done += (size_t)n;
+    close(fd); REQUIRE(done == (size_t)s.st_size); *size = done; return b;
+}
+static void put(const char* path, const char* data, size_t size, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); REQUIRE(fd >= 0 && write(fd, data, size) == (ssize_t)size && !fchmod(fd, mode)); close(fd);
+}
+static void name_interpreter(const char* path, const char* program, const char* interpreter) {   /* a copy of program that names another one */
+    size_t size, n = strlen(interpreter) + 1; char* b = whole(program, n, &size); Elf64_Ehdr* h = (void*)b; Elf64_Phdr* p = (void*)(b + h->e_phoff); int at = -1;
+    for (int i = 0; i < h->e_phnum; i++) if (p[i].p_type == PT_INTERP || (p[i].p_type == PT_GNU_STACK && at < 0)) at = i;
+    REQUIRE(at >= 0); p[at].p_type = PT_INTERP; p[at].p_offset = size; p[at].p_filesz = p[at].p_memsz = n;
+    memcpy(b + size, interpreter, n); put(path, b, size + n, 0755); free(b);
+}
+static int start(const char* path, uid_t uid) {   /* 10: ran with effective user 0, 11: with another one, 100 + errno: did not start */
+    pid_t child = fork(); REQUIRE(child >= 0);
+    if (!child) { char* argv[] = {(char*)path, "euid", NULL}; if (setgid(uid) || setuid(uid)) _exit(1); execv(path, argv); _exit(100 + errno); }
+    return wait_child(child);
+}
+static void programs(void) {
+    REQUIRE((mkdir("/tmp/p1", 0755) == 0 || errno == EEXIST) && (mkdir("/tmp/p2", 0755) == 0 || errno == EEXIST) && mount("tmpfs", "/tmp/p1", "tmpfs", 0, "mode=0755") == 0);
+    size_t size; char* self = whole("/proc/self/exe", 0, &size); put("/tmp/p1/run", self, size, 04755); free(self);
+    CHECK(start("/tmp/p1/run", 0) == 10 && start("/tmp/p1/run", 1000) == 10);                                          /* set-user-ID root */
+    CHECK(mount("/tmp/p1", "/tmp/p2", NULL, MS_BIND, NULL) == 0 && start("/tmp/p2/run", 1000) == 10);
+    CHECK(mount(NULL, "/tmp/p2", NULL, MS_REMOUNT | MS_BIND | MS_NOSUID, NULL) == 0 && start("/tmp/p2/run", 1000) == 11 && start("/tmp/p1/run", 1000) == 10);
+    CHECK(mount(NULL, "/tmp/p2", NULL, MS_REMOUNT | MS_BIND | MS_NOEXEC, NULL) == 0);
+    CHECK(start("/tmp/p2/run", 0) == 100 + EACCES && start("/tmp/p2/run", 1000) == 100 + EACCES && start("/tmp/p1/run", 1000) == 10);
+    int fd = open("/tmp/p2/run", O_RDONLY | O_CLOEXEC); void* m = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0); CHECK(fd >= 0 && m != MAP_FAILED);
+    CHECK(mprotect(m, 4096, PROT_READ | PROT_EXEC) == -1 && errno == EACCES && mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0) == MAP_FAILED && errno == EPERM);
+    munmap(m, 4096); close(fd);
+    put("/tmp/p1/script", "#!/tmp/p1/run euid\n", 19, 0755); CHECK(start("/tmp/p1/script", 1000) == 10);
+    put("/tmp/p1/away", "#!/tmp/p2/run euid\n", 19, 0755); CHECK(start("/tmp/p1/away", 1000) == 100 + EACCES);           /* its interpreter is reached through noexec */
+    CHECK(chmod("/tmp/p1/run", 04750) == 0 && start("/tmp/p1/run", 1000) == 100 + EACCES && start("/tmp/p1/script", 1000) == 100 + EACCES && start("/tmp/p1/script", 0) == 10);
+    name_interpreter("/tmp/p1/elf", "/tmp/p1/run", "/tmp/p1/run"); CHECK(start("/tmp/p1/elf", 1000) == 100 + EACCES);
+    name_interpreter("/tmp/p1/lost", "/tmp/p1/run", "/tmp/p1/none"); CHECK(start("/tmp/p1/lost", 1000) == 100 + ENOENT);
+    CHECK(umount("/tmp/p2") == 0 && umount("/tmp/p1") == 0); rmdir("/tmp/p1"); rmdir("/tmp/p2");
+    puts("[64] MNTNS PASS: programs start with the permission and the flags of the mount they are reached through"); fflush(stdout);
+}
 static void hidden_places(void) {
     pid_t child = fork(); REQUIRE(child >= 0);
     if (!child) {
@@ -420,7 +487,7 @@ static void unmount_tree(const char* path) {   /* zygote UnmountTree: every line
     while (n) umount2(found[--n], MNT_DETACH);
 }
 static void step(int fd) { if (write(fd, "s", 1) != 1) _exit(99); }
-static void await(int fd) { char c; if (read(fd, &c, 1) != 1) _exit(98); }
+static void await(int fd) { char c; struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, 120000) != 1 || read(fd, &c, 1) != 1) _exit(98); }
 static void android_app(const char* source, int ready, int go) {   /* an app process, forked by zygote */
     CHILD(unshare(CLONE_NEWNS) == 0 && mount(source, "/storage", NULL, MS_BIND | MS_REC, NULL) == 0, 60);
     CHILD(access("/storage/emulated", F_OK) == 0 && access("/storage/emulated/0/DCIM", F_OK) == -1, 61);
@@ -463,13 +530,13 @@ static void android_init(int ready, int go) {   /* pid 1 of the container, chroo
     CHILD(mount("/data/user", "/data_mirror/null", NULL, MS_BIND | MS_REC, NULL) == 0, 43);
     CHILD(mount("/data/data", "/data/user/0", NULL, MS_BIND, NULL) == 0 && access("/data_mirror/null/0/pkg", F_OK) == 0, 44);   /* reaches the mirror */
     CHILD(mount("/system/bin", "/data/file", NULL, MS_BIND, NULL) == -1 && errno == ENOTDIR, 45);
-    int up[2], down[2]; CHILD(pipe(up) == 0 && pipe(down) == 0, 46);
+    int up[2], down[2][2]; CHILD(pipe(up) == 0 && pipe(down[0]) == 0 && pipe(down[1]) == 0, 46);
     pid_t zygote = fork(); CHILD(zygote >= 0, 47);
     if (!zygote) {
         CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_SLAVE | MS_REC, NULL) == 0, 50);
         unmount_tree("/storage"); CHILD(access("/storage/emulated", F_OK) == -1, 51);
         CHILD(access("/apex/com.android.art/lib", F_OK) == 0 && mount("tmpfs", "/data_mirror", "tmpfs", 0, NULL) == 0, 52);
-        pid_t apps[2]; for (int i = 0; i < 2; i++) { apps[i] = fork(); CHILD(apps[i] >= 0, 53); if (!apps[i]) android_app(i ? "/mnt/pass_through/0" : "/mnt/user/0", up[1], down[0]); }
+        pid_t apps[2]; for (int i = 0; i < 2; i++) { apps[i] = fork(); CHILD(apps[i] >= 0, 53); if (!apps[i]) android_app(i ? "/mnt/pass_through/0" : "/mnt/user/0", up[1], down[i][0]); }
         for (int i = 0; i < 2; i++) { int s = wait_child(apps[i]); CHILD(s == 0, 54); }
         _exit(0);
     }
@@ -477,10 +544,10 @@ static void android_init(int ready, int go) {   /* pid 1 of the container, chroo
     CHILD(access("/data/app/private", F_OK) == -1 && access("/data_mirror/null/0/pkg", F_OK) == 0 && access("/storage/emulated", F_OK) == 0, 70);   /* the apps' own mounts stay theirs */
     CHILD(mount("/data/media", "/mnt/user/0/emulated", NULL, MS_BIND, NULL) == 0 && mount("/data/media", "/mnt/pass_through/0/emulated", NULL, MS_BIND, NULL) == 0, 71);   /* vold */
     CHILD(access("/storage/emulated/0/DCIM", F_OK) == 0 && access("/mnt/installer/0/emulated/0/DCIM", F_OK) == 0, 72);
-    step(down[1]); step(down[1]); await(up[0]); await(up[0]);
+    step(down[0][1]); step(down[1][1]); await(up[0]); await(up[0]);
     CHILD(umount("/mnt/user/0/emulated") == 0 && umount2("/mnt/pass_through/0/emulated", MNT_DETACH) == 0, 73);
     CHILD(access("/storage/emulated/0/DCIM", F_OK) == -1 && access("/mnt/androidwritable/0/emulated/0/DCIM", F_OK) == -1, 74);
-    step(down[1]); step(down[1]);
+    step(down[0][1]); step(down[1][1]);
     int code = wait_child(zygote); CHILD(code == 0, 75);
     step(ready); await(go);
     _exit(0);
@@ -507,7 +574,12 @@ static void android_sequence(void) {
         close(r[1]); char c; if (read(r[0], &c, 1) != 1) { int s = wait_child(init); printf("[64] MNTNS Android init exit %d\n", s); _exit(9); }
         CHILD(contains(AT("/apex/com.android.art/lib"), "art") && access(AT("/run/user/1000/wayland-1"), F_OK) == 0, 10);   /* the launcher shares init's namespace */
         pid_t shell = fork(); CHILD(shell >= 0, 11);
-        if (!shell) { CHILD(chroot("/tmp/and") == 0 && chdir("/") == 0 && contains("/linkerconfig/ld.config.txt", "default") && contains("/proc/mounts", " /apex/com.android.art ") && !contains("/proc/mounts", "/tmp/and"), 12); _exit(0); }
+        if (!shell) {
+            CHILD(chroot("/tmp/and") == 0 && chdir("/") == 0 && contains("/linkerconfig/ld.config.txt", "default"), 12);
+            CHILD(contains("/proc/mounts", " /apex/com.android.art ") && contains("/proc/self/mountinfo", " /tmp/and/system/apex/com.android.art /apex/com.android.art "), 13);
+            CHILD(!contains("/proc/mounts", "/tmp/and"), 14);   /* binds show the filesystem's device, as Linux does, not the directory */
+            _exit(0);
+        }
         CHILD(wait_child(shell) == 0, 13);
         step(up[1]); await(down[0]);
         CHILD(access("/tmp/late/later", F_OK) == 0, 14);                 /* the host's later mounts arrive, one way */
@@ -529,6 +601,7 @@ static void android_sequence(void) {
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "inside")) return in_container();
+    if (argc > 1 && !strcmp(argv[1], "euid")) return geteuid() == 0 ? 10 : 11;
     if (getuid() != 0) { puts("[64] MNTNS FAIL: must run as root"); return 1; }
     tmpfs();
     namespaces();
@@ -536,6 +609,7 @@ int main(int argc, char** argv) {
     bwrap_sequence();
     unprivileged();
     binds_and_hostile();
+    programs();
     hidden_places();
     android_sequence();
     if (failures) { printf("[64] MNTNS FAILED: %d checks\n", failures); return 1; }

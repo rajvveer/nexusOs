@@ -319,10 +319,11 @@ struct memory_file {
     void* syncing;                     /* the task whose write-back pass runs */
     bool cut;                          /* made shorter, and the daemon has not been told yet */
     uint64_t cuts, pass;               /* times it was made shorter; the last memory_file_sync_daemons pass that saw it */
-    struct memory_quota* quota; uint64_t quota_pages; /* tmpfs size= (tmpfs.c): pages this file charged to its filesystem */
+    struct memory_quota* quota; /* tmpfs size= (tmpfs.c): the filesystem that `pages` are charged to */
 };
 struct memory_quota { uint64_t used, limit; };   /* pages; limit 0: none */
-bool memory_quota_grow(struct memory_file* file, uint64_t new_size);   /* shmem.c: charge growth to file->quota (false: ENOSPC) */
+bool memory_quota_full(struct memory_file* file);                       /* shmem.c: a new page was refused for the quota, not for want of memory */
+bool memory_quota_room(struct memory_file* file, uint64_t first, uint64_t last);   /* abi3b: ... has a page for everything the range misses */
 void memory_quota_detach(struct memory_file* file);                     /* shmem.c: return the charge, forget the quota */
 struct memory_file* memory_file_create(unsigned flags);
 void memory_file_retain(struct memory_file* file);
@@ -456,6 +457,7 @@ struct pid_namespace {
     unsigned references, depth;
     uint32_t last, init;
     bool dead;
+    uint8_t reboot;           /* reboot(2) inside: the signal its init's parent sees as the reason of the end (acpi.c) */
 };
 struct pid_identity {
     struct pid_identity* next;
@@ -538,6 +540,7 @@ void hwnode_init(void);                /* hwnode.c: /dev/uinput, virtual test ca
 void hwnode_poll(uint64_t now);        /* hwnode.c: cameras, force-feedback durations */
 bool bluetooth_descriptor(struct open_file* description);   /* bluetooth.c: AF_BLUETOOTH sockets, AF_ALG */
 int64_t bluetooth_call(struct registers* registers);
+int bluetooth_socket_type(struct open_file* description);
 struct iovec64;
 bool hwnode_write_vectors(unsigned device, const struct iovec64* vectors, unsigned count, uint64_t total, uint64_t flags, struct input_reader* reader, int64_t* result);   /* hwnode.c: writev = one message */
 void usb_init(void);
@@ -715,6 +718,7 @@ int task_wait_channel_killable_until(void* channel, uint64_t deadline);
 int kernel_io_wait(void* channel, uint64_t deadline, bool killable);   /* kernel.c: the kernel globals kept (killable: a FUSE daemon's answer) */
 bool signals_fatal_pending(void);
 int task_wait_until(void* channel, uint64_t deadline);
+int task_wait_word(void* channel, uint64_t deadline, const volatile unsigned* word, unsigned seen);   /* ... unless *word has changed (sched_lock alone protects it) */
 void task_wake_channel(void* channel);
 bool task_channel_waiting(void* channel);
 bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
@@ -770,7 +774,6 @@ bool task_owner_exists(struct pid_identity* owner, unsigned type);
 uint64_t task_exec_id(uint32_t pid);      /* process.c: a number no other process or program ever has (0: no such process) */
 int64_t task_session(uint64_t call, int64_t pid, int64_t group);
 void task_set_clear_tid(uint64_t address);
-void native_set_executable(const char* path);
 void native_exit_trace(struct registers* registers, unsigned status);
 extern unsigned user_termination_signal;
 extern int user_result;
@@ -860,6 +863,7 @@ uint64_t inet_background_pages(void);
 void inet_datagram_receive(uint32_t source, uint32_t destination, uint16_t source_port, uint16_t destination_port, const void* data, uint16_t length);
 void inet_icmp_error(uint32_t reporter, const void* data, uint16_t length);
 uint32_t inet_ready(struct inet_socket* socket);
+int inet_socket_type(const struct inet_socket* socket);
 unsigned inet_available(struct inet_socket* socket);
 bool iov_access(const struct iovec64* vectors, unsigned count, uint64_t skip, uint64_t length, bool write);
 void iov_copy(const struct iovec64* vectors, unsigned count, uint64_t skip, uint8_t* data, unsigned length, bool write);
@@ -939,17 +943,21 @@ unsigned ipc_live_pairs(void);
 void ipc_path_unlinked(uint64_t inode);
 int unix_path_inode(const char* path, bool create, uint64_t* inode);
 uint32_t ipc_ready(struct unix_socket* socket);
+int ipc_socket_type(const struct unix_socket* socket);
+int fd_socket_type(struct open_file* description);   /* kernel.c: SOCK_STREAM 1, SOCK_DGRAM 2, SOCK_SEQPACKET 5...; 0: another kind of file */
 int64_t ipc_available(struct unix_socket* socket);
 
 struct signal_state;
 struct signal_state* signals_current(void);
 struct signal_state* signals_create(struct signal_state* source, bool share_handlers);
 struct signal_state* signals_exec(struct signal_state* source);
+void signals_take(struct signal_state* state, struct signal_state* source);   /* exec: the signals pending in the old state */
 bool signals_share_pending(struct signal_state* state, struct signal_state* source);
 void signals_disable_altstack(struct signal_state* state);
 bool signals_masked(struct signal_state* state, unsigned number);
 bool signals_has_handler(struct signal_state* state, unsigned number);
 bool task_init_ignores(uint64_t number);                                     /* process.c: the calling thread is an init without a handler for it */
+bool task_is_init(void);                                                     /* process.c: the calling process is the init of its pid namespace */
 void signals_activate(struct signal_state* state);
 void signals_destroy(struct signal_state* state);
 void signals_selftest(void);
@@ -1034,6 +1042,7 @@ bool task_group_exists(uint32_t group, uint32_t session);
 bool task_group_orphaned(uint32_t group);
 int task_signal_group(uint32_t group, unsigned number);
 int task_signal_process(uint32_t pid, unsigned number);
+bool task_handles_signal(uint32_t pid, unsigned number);
 void task_stop(unsigned number);
 void task_stop_point(void);
 int64_t task_rusage(int64_t who, uint64_t address);
@@ -1048,13 +1057,13 @@ uint64_t space_read(struct address_space* space, uint64_t address, void* output,
 uint64_t space_next_page(struct address_space* space, uint64_t at, uint64_t end);   /* core files: the next page with contents */
 bool space_dump_skips(struct address_space* space, uint64_t address);
 struct open_file* kernel_core_create(const char* name);   /* core files: a new file of the caller, pinned; or NULL */
-bool kernel_may_follow(const char* path);                 /* fs.protected_symlinks for the last link of a path */
 int disk_may_link(const fat32_file_t* file);              /* vfs.c: fs.protected_hardlinks: 0 or -EPERM */
 void space_arguments(struct address_space* space, uint64_t range[4]);
 void space_auxv(struct address_space* space, uint64_t range[2]);   /* app3b: /proc/PID/auxv */
 uint64_t space_virtual_bytes(struct address_space* space, uint64_t* stack, uint64_t* data);
 uint64_t space_locked_bytes(struct address_space* space);   /* mlocked bytes (VmLck) */
-int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity);
+struct map_cursor { struct vm_area* area; uint64_t end, yields; };   /* all zero: before the first mapping */
+int space_map_line(struct address_space* space, struct map_cursor* at, char* line, unsigned capacity);   /* the next one as a line of /proc/PID/maps; 0: no more */
 struct task_info {
     uint32_t pid, tid, ppid, group, session, threads, uid[4], gid[4];
     char state, name[16]; int nice, oom_score_adj; unsigned processor;
@@ -1142,6 +1151,26 @@ void kslab_free(struct kslab* slab, void* object);
 uint64_t cgroup_hierarchy_pages(void);          /* cgroup.c: pages of the cgroups themselves (they outlive their creator) */
 void* kalloc(uint64_t bytes);                    /* zeroed; size classes up to 2016 bytes, else the arena */
 void kfree(void* object, uint64_t bytes);       /* the size given to kalloc */
+/* abi3b (wave 3b) kpath.c: FAT32_PATH_MAX (4096, Linux PATH_MAX) path buffers off the kernel stack. KPATH(name, failure)
+ * declares `char* name` = an empty buffer of FAT32_PATH_MAX bytes, released at scope exit (sizeof(name) is a pointer's:
+ * use FAT32_PATH_MAX); without memory the function returns `failure` (nothing for a void function: KPATH(name, );).
+ * KPATH_TRY(name): the same buffer, but the function itself handles NULL. KPATH_VIEW(name, failure): the buffer of
+ * mount_virtual_path, NULL while the caller's mount namespace has no virtual mounts (nothing is translated then).
+ * kstr: immutable reference-counted strings (NULL = ""). */
+void kpath_init(void);
+char* kpath_alloc(void);                         /* NULL without memory */
+void kpath_free(char* buffer);
+void kpath_cleanup(char** buffer);
+bool mount_virtual_active(void);                 /* mount.c: the caller's mount namespace has mounts of proc, sysfs or devtmpfs */
+#define KPATH_TRY(name) char* name __attribute__((cleanup(kpath_cleanup))) = kpath_alloc()
+#define KPATH(name, failure) KPATH_TRY(name); if (!name) return failure
+#define KPATH_VIEW(name, failure) bool name##_needed = mount_virtual_active(); \
+    char* name __attribute__((cleanup(kpath_cleanup))) = name##_needed ? kpath_alloc() : NULL; if (name##_needed && !name) return failure
+struct kstr;
+struct kstr* kstr_new(const char* text);
+struct kstr* kstr_get(struct kstr* s);
+void kstr_put(struct kstr* s);
+const char* kstr_text(const struct kstr* s);
 /* signal.c additions */
 int signals_enqueue_info(struct signal_state* state, const void* siginfo, bool group, void* timer);   /* 0, 1 ignored, -errno */
 int signals_dequeue(uint64_t mask, void* siginfo);           /* the caller's lowest pending signal of mask (0: none) */
@@ -1181,12 +1210,16 @@ bool mntns_chrooted(void);   /* the caller's root is not its mount namespace's r
 struct uts_ns* uts_ns_new(struct uts_ns* from, int* error);
 struct uts_ns* uts_ns_get(struct uts_ns* ns);
 void uts_ns_put(struct uts_ns* ns);
-const char* mount_virtual_path(const char* path, char* buffer);   /* mount.c: a path inside proc/sys/dev views -> the kernel path */
-const char* mount_source_path(const char* path, char* full);   /* mount.c: the place on the root filesystem of a path below a bind of a root directory, else path */
+const char* mount_virtual_path(const char* path, char* buffer);   /* mount.c: a path inside proc/sys/dev views -> the kernel path (KPATH_VIEW) */
+const char* mount_virtual_head(const char* path, char* buffer, unsigned size);   /* the same cut to size - 1 characters: what a name starts with, without a page */
+const char* mount_source_head(const char* path, char* buffer, unsigned size);   /* mount.c: the place on the root filesystem of a path below a bind of a root directory (its first size - 1 characters), else path */
 void kernel_fat_owner(const char* path, fat32_file_t* file);   /* kernel.c: owner and mode the FAT32 root's access rules give a file (overlay.c) */
 int mount_root_name(char* path);   /* mount.c: a new name below a bind of a root directory -> its place on the root filesystem */
 bool mount_virtual_nodev(const char* path);                       /* mount.c: the view covering path is nodev */
 bool mount_path_readonly(const char* path);                       /* mount.c: a read-only mount (or bind) covers path */
+#define MOUNT_NOSUID 2ULL
+#define MOUNT_NOEXEC 8ULL
+uint64_t mount_path_flags(const char* path);                      /* mount.c: the MS_* flags of the mount path is reached through (a bind has its own) */
 bool cgroupfs_path(const char* path);
 struct cgroup* proc_cgroup_directory(struct proc_handle* handle);      /* proc.c: an open cgroup2 directory */
 int64_t pidfd_call(struct registers* r);                     /* pidfd_open/send_signal/getfd, clone3, waitid(P_PIDFD) */
@@ -1258,8 +1291,8 @@ bool signalfd_descriptor(struct open_file* description);                    /* s
 void counter_signal(struct event_counter* counter);                         /* event.c: eventfd += 1 */
 struct event_counter* fd_counter(struct open_file* description);           /* kernel.c: an eventfd's counter, else NULL */
 uint64_t fd_flags_exchange(struct open_file* description, uint64_t flags); /* kernel.c: set the status flags, the old ones */
-int kernel_open_path(char* path, uint64_t flags, uint64_t mode);   /* kernel.c: open(2) of a resolved absolute path; -EAGAIN: a part of it has become a symbolic link */
-int kernel_readlink(const char* path, char* target, unsigned capacity);     /* kernel.c: a symbolic link's text */
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode);   /* kernel.c: open(2) of the kernel's own absolute path; -EAGAIN: a part of it has become a symbolic link */
+int kernel_openat2(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode, uint32_t resolve);   /* kernel.c: openat(2) under openat2's RESOLVE_* rules */
 int64_t iouring_call(struct registers* r);                                  /* iouring.c: io_uring_setup/enter/register */
 struct open_file** task_fixed_files(void);                                  /* process.c: of the calling thread */
 int64_t inner_call(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);   /* a system call for a request (iouring.c, aio.c) */
@@ -1271,7 +1304,7 @@ void iouring_task_exec(uint32_t tid, uint32_t pid);
 void iouring_task_exit(uint32_t tid, uint32_t pid, bool last_user);         /* process.c: thread exit; exit/exec of the process */
 unsigned iouring_objects(void);
 extern int iouring_disabled; extern int64_t iouring_group;                  /* kernel.io_uring_disabled / io_uring_group */
-int task_io_worker(void (*entry)(void*), void* argument, const char* name); /* process.c: a kernel-only thread of the caller's process */
+int task_io_worker(void (*entry)(void*), void* argument, const char* name, bool limited); /* process.c: a kernel-only thread of the caller's process (limited: by RLIMIT_NPROC) */
 void task_io_worker_zap(uint32_t tid);                                      /* ... ends it (its waits return -EINTR) */
 struct credentials* task_credentials_exchange(struct credentials* credentials);
 void task_sched_yield(void);

@@ -29,7 +29,7 @@ static inline int child_status(pid_t pid) {
 /* The other end of the Unix socket fd belongs to root: of a connection, the program that listens; of a socketpair, the
  * program that made it. Asked before a password is sent and before an answer is believed. */
 static inline bool root_peer(int fd) {
-    struct ucred peer; socklen_t size = sizeof(peer);
+    struct ucred peer = {0, (uid_t)-1, (gid_t)-1}; socklen_t size = sizeof(peer);   /* (a system call filter can say "done" and do nothing) */
     return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) && size == sizeof(peer) && peer.uid == 0;
 }
 static inline void privileged_start(void) {

@@ -278,15 +278,19 @@ static void destroy_request(struct wl_client* client, struct wl_resource* resour
 /* ---- what one client can make Aurora keep ----
  * Aurora is pid 1: the OOM killer never takes it, and it holds a copy of every picture, region and object of its clients.
  * A client that passes one of these limits, which are far above what programs use, loses its connection (Xwayland, one
- * client for all X programs, has four times as much). */
+ * client for all X programs, has four times as much). One program can have many connections, so there is a limit for all
+ * of them together as well: past it the program that makes Aurora keep the most loses all of its connections. */
 #define CLIENT_OBJECTS 8192
 #define CLIENT_SURFACES 2048
 #define CLIENT_BYTES (16 << 20)        /* regions and MIME types */
 #define CLIENT_BUFFER_SIDE 16384       /* pixels: four 4K displays side by side */
 #define TREE_DEPTH 32                  /* subsurfaces in subsurfaces, popups of popups */
+#define CLIENTS_KEEP (256LL << 20)     /* all together, beside their pictures, with a connection and an object counted as: */
+#define KEEPS_CONNECTION (512 << 10)   /* its buffers, and up to 1024 descriptors on their way */
+#define KEEPS_OBJECT 1024
 struct client_watch {
     struct wl_listener gone, made; struct wl_client* client; struct wl_event_source* end;
-    unsigned created; int64_t bytes; uint64_t pictures; bool refused;
+    unsigned created; int64_t bytes, keeps; uint64_t pictures; pid_t pid; bool refused;
 };
 static void client_gone(struct wl_listener* listener, void* data) {   /* after the client's last object */
     (void)data; struct client_watch* w = wl_container_of(listener, w, gone);
@@ -300,22 +304,47 @@ static struct client_watch* client_watch(struct wl_client* client) {
 static unsigned client_share(const struct client_watch* w) { return aurora_xwm_client(w->client) ? 4 : 1; }
 static void client_end(void* data) { struct client_watch* w = data; w->end = NULL; wl_client_destroy(w->client); }
 /* The connection ends from the event loop: the caller may be in the middle of a request of this or of another client. */
-static void client_refuse(struct client_watch* w, const char* why) {
+static void client_refuse(struct client_watch* w, const char* why) {   /* why NULL: another connection of the same program */
     if (!w || w->refused) return;
-    w->refused = true; pid_t pid = 0; uid_t uid = 0; wl_client_get_credentials(w->client, &pid, &uid, NULL);
-    printf("[64] AURORA CLIENT REFUSED pid=%d uid=%u %s\n", (int)pid, (unsigned)uid, why); fflush(stdout);
+    w->refused = true; uid_t uid = 0; wl_client_get_credentials(w->client, NULL, &uid, NULL);
+    if (why) { printf("[64] AURORA CLIENT REFUSED pid=%d uid=%u %s\n", (int)w->pid, (unsigned)uid, why); fflush(stdout); }
     wl_client_post_no_memory(w->client);
     w->end = wl_event_loop_add_idle(wl_display_get_event_loop(display), client_end, w);
 }
+static enum wl_iterator_result client_object(struct wl_resource* resource, void* data) { (void)resource; ++*(unsigned*)data; return WL_ITERATOR_CONTINUE; }
+static void clients_check(int64_t made) {   /* counts everything anew each time a sixteenth of the limit was made */
+    static int64_t unseen; struct wl_list* list = wl_display_get_client_list(display); struct wl_client *a, *b;
+    struct client_watch *w, *o; struct surface* s; int64_t all = 0;
+    if ((unseen += made) < CLIENTS_KEEP / 16) return;
+    unseen = 0;
+    wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL) {
+        unsigned live = 0; wl_client_for_each_resource(a, client_object, &live);
+        w->keeps = KEEPS_CONNECTION + w->bytes + (int64_t)live * KEEPS_OBJECT;
+    }
+    wl_list_for_each(s, &surfaces, link) if (s->watch) s->watch->keeps += (int64_t)sizeof(*s);
+    wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL && !w->refused) all += w->keeps;
+    while (all > CLIENTS_KEEP) {
+        const char* why = "the most connections and objects, and all programs together have too many"; int64_t high = 0; pid_t most = 0;
+        wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL && !w->refused) {
+            int64_t program = 0;
+            wl_client_for_each(b, list) if ((o = client_watch(b)) != NULL && !o->refused && o->pid == w->pid) program += o->keeps;
+            if (program > high) { high = program; most = w->pid; }
+        }
+        if (!high) return;
+        wl_client_for_each(a, list) if ((w = client_watch(a)) != NULL && !w->refused && w->pid == most) { client_refuse(w, why); why = NULL; }
+        all -= high;
+    }
+}
 static void client_charge(struct client_watch* w, int64_t bytes) {   /* negative: given back */
     if (!w) return;
-    w->bytes += bytes;
-    if (bytes > 0 && w->bytes > (int64_t)CLIENT_BYTES * client_share(w)) client_refuse(w, "too many regions or MIME types");
+    w->bytes += bytes; if (bytes <= 0) return;
+    if (w->bytes > (int64_t)CLIENT_BYTES * client_share(w)) client_refuse(w, "too many regions or MIME types");
+    clients_check(bytes);
 }
 void aurora_host_charge(struct wl_client* client, int64_t bytes) { client_charge(client_watch(client), bytes); }
-static enum wl_iterator_result client_object(struct wl_resource* resource, void* data) { (void)resource; ++*(unsigned*)data; return WL_ITERATOR_CONTINUE; }
 static void client_made(struct wl_listener* listener, void* data) {
     (void)data; struct client_watch* w = wl_container_of(listener, w, made); unsigned live = 0;
+    clients_check(KEEPS_OBJECT);
     if (++w->created % 1024) return;
     wl_client_for_each_resource(w->client, client_object, &live);
     if (live > CLIENT_OBJECTS * client_share(w)) client_refuse(w, "too many objects");
@@ -323,8 +352,9 @@ static void client_made(struct wl_listener* listener, void* data) {
 static void client_created(struct wl_listener* listener, void* data) {
     (void)listener; struct wl_client* client = data; struct client_watch* w = calloc(1, sizeof(*w));
     if (!w) { wl_client_post_no_memory(client); return; }
-    w->client = client; w->gone.notify = client_gone; w->made.notify = client_made;
+    w->client = client; w->gone.notify = client_gone; w->made.notify = client_made; wl_client_get_credentials(client, &w->pid, NULL, NULL);
     wl_client_add_destroy_late_listener(client, &w->gone); wl_client_add_resource_created_listener(client, &w->made);
+    clients_check(KEEPS_CONNECTION);
 }
 /* Room for another copy of a picture. One client may have a third of the computer's memory in pictures; all together
  * half of it, then the client that has the most goes. */
@@ -550,6 +580,12 @@ static bool surface_visible(struct surface* surface) {
     }
     return false;
 }
+/* The genuine password dialog (aurora_sak.h) has the keyboard: its client, else NULL. Nothing that another program draws -
+ * a window, an unmanaged X window, a pointer picture - lies over it then: what it says has to be read. */
+static struct wl_client* dialog_client(void) {
+    struct surface* s = popup_family(focus); struct wl_client* c = s && s->resource ? wl_resource_get_client(s->resource) : NULL;
+    return aurora_sak_dialog(c) ? c : NULL;
+}
 static void refresh_scene(void) {
     popup_scene();
     struct surface* surface, *prefer = NULL;
@@ -566,6 +602,9 @@ static void refresh_scene(void) {
     if(!focus&&!shell_overlay()&&!desktop_focus){
         if(aurora_mode){wl_list_for_each_reverse(surface,&windows,window_link)if(surface->mapped){focus_surface(surface);break;}}
         else wl_list_for_each_reverse(surface,&surfaces,link)if(surface->mapped&&surface->kind==ROLE_TOPLEVEL){focus_surface(surface);break;}
+    }
+    if (dialog_client() && (surface = popup_family(focus))->kind == ROLE_TOPLEVEL && surface->window_link.next != &windows) {   /* a window that came without the focus (a menu is open) goes below it */
+        wl_list_remove(&surface->window_link); wl_list_insert(windows.prev, &surface->window_link);
     }
     if (pointer_grab && !pointer_grab->mapped) pointer_grab = NULL;
     pointer_update(); dirty = true;
@@ -1509,7 +1548,10 @@ static struct surface* hit_tree(struct surface* root){
     }
     return NULL;
 }
+/* Unmanaged X windows lie above every window, wherever they like: not over the password dialog. */
+static bool held_back(struct surface* root){struct surface* s;if(root->x11&&dialog_client())wl_list_for_each(s,&x11_overrides,window_link)if(s==root)return true;return false;}
 static struct surface* hit_family(struct surface* root){
+    if(held_back(root))return NULL;   /* what is not seen is not hit */
     struct surface *popup,*hit;wl_list_for_each_reverse(popup,&popups,popup_link)
         if(popup_family(popup)==root&&(hit=hit_tree(popup)))return hit;
     return hit_tree(root);
@@ -1879,7 +1921,7 @@ static void items_build(void) {
     struct surface* root; item_count = 0; backdrop_count = 0;
     if (aurora_mode && (aurora_wm_overview() || aurora_lock_active())) return;   /* overview: thumbnails; locked: nothing */
     if (aurora_mode) { wl_list_for_each(root, &windows, window_link) if (root->mapped) items_family(root);
-        wl_list_for_each(root, &x11_overrides, window_link) if (root->mapped) items_family(root);   /* X menus and tooltips */
+        wl_list_for_each(root, &x11_overrides, window_link) if (root->mapped && !held_back(root)) items_family(root);   /* X menus and tooltips */
         int px, py; struct wl_resource* ime = aurora_ime_popup(&px, &py); struct surface* p = ime ? wl_resource_get_user_data(ime) : NULL;
         if (p && p->mapped) items_family(p);   /* the input method's candidates above every window */
         return; }
@@ -2037,9 +2079,9 @@ static void collect_damage(void) {
 }
 /* Cursor in effect: 0 hidden, 1 Aurora's arrow, 2 the pointer-focus client's cursor surface; box is its screen rectangle. */
 static int cursor_current(struct popup_box* box, struct surface** image) {
-    struct endpoint* e = cursor_owner; *image = NULL;
-    if (dnd_cursor(box, image)) return 2;   /* the drag icon follows the pointer */
-    if (e && e->cursor_set && endpoint_for(e, pointer_focus) && !moving && !shell_hit(pointer_x, pointer_y)) {
+    struct endpoint* e = cursor_owner; struct wl_client* dialog = dialog_client(); *image = NULL;   /* (over the password dialog: its own or Aurora's) */
+    if (!dialog && dnd_cursor(box, image)) return 2;   /* the drag icon follows the pointer */
+    if (e && e->cursor_set && endpoint_for(e, pointer_focus) && (!dialog || wl_resource_get_client(e->resource) == dialog) && !moving && !shell_hit(pointer_x, pointer_y)) {
         struct surface* s = e->cursor;
         if (!s || !s->resource || !s->pixels || s->view.w <= 0 || s->view.h <= 0) return 0;
         int64_t x = (int64_t)pointer_x - e->hot_x, y = (int64_t)pointer_y - e->hot_y;
@@ -2883,7 +2925,8 @@ static void shell_action(int action){
             char** program=command;while(program[0]&&program[0][0]!='/'&&strchr(program[0],'='))program++;
             if(!program[0]||program[0][0]!='/'){free_arguments(loaded);shell_message("The launch configuration is invalid.");return;}}
         pid_t child=aurora_session_foreign()?aurora_session_run(command,app_commands[i].name):fork();   /* another user's session: its agent starts it as that user */
-        if(!child){while(command[0]&&command[0][0]!='/'&&strchr(command[0],'=')){if(!strcmp(command[0],"X11=rootless"))aurora_xwm_child_env();else putenv(command[0]);command++;}   /* X11=rootless: Aurora's X display */
+        if(!child){setsid();   /* pid 1's own session is for its helpers: nexusd trusts it, and "kill 0" in a script reaches all of a group */
+            while(command[0]&&command[0][0]!='/'&&strchr(command[0],'=')){if(!strcmp(command[0],"X11=rootless"))aurora_xwm_child_env();else putenv(command[0]);command++;}   /* X11=rootless: Aurora's X display */
             execv(command[0],command);perror("Aurora application exec");_exit(127);}
         free_arguments(loaded);
         if(child<0){shell_message("Could not start application: process or memory limit.");return;}
@@ -2967,7 +3010,7 @@ static bool shell_key(unsigned key,int value){
     if(value&&!aurora_lock_active()&&(key==KEY_SYSRQ||(super&&shift&&key==KEY_5))){   /* Print (Shift: a portion, Ctrl: to the clipboard), Shift+Super+5: the panel; Shift+Super+1..4 stay aurora_wm's (window to workspace): aurora_screenshot.h */
         shell_keys[key/8]|=mask;if(key==KEY_5){shell_action(AURORA_ACTION_SCREENSHOT);return true;}
         char* argv[]={"/bin/aurora-app","screenshot",shift?"--region":"--screen",control?"--clipboard":NULL,NULL};
-        pid_t pid=aurora_session_foreign()?aurora_session_run(argv,"screenshot"):fork();if(!pid){execv(argv[0],argv);_exit(127);}
+        pid_t pid=aurora_session_foreign()?aurora_session_run(argv,"screenshot"):fork();if(!pid){setsid();execv(argv[0],argv);_exit(127);}
         if(!aurora_session_foreign())aurora_screencopy_permit(pid);   /* the user asked for this picture */
         printf("[64] AURORA SCREENSHOT KEY %s%s pid=%ld\n",argv[2],control?" clipboard":"",(long)pid);fflush(stdout);return true;}
     if(value&&super&&(key==KEY_EQUAL||key==KEY_MINUS)){shell_keys[key/8]|=mask;aurora_a11y_zoom(key==KEY_EQUAL?1:-1);return true;}   /* magnifier */

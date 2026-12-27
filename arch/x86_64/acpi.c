@@ -342,8 +342,9 @@ void platform_shutdown(unsigned code) {
 
 /* reboot(2) with Linux's semantics (kernel/reboot.c). Allowed with CAP_SYS_BOOT in the initial user namespace,
  * or for the console session owner (uid 1000 in the initial user and PID namespaces, like logind's active-seat
- * policy). Inside a child PID namespace (Linux pid_ns_reboot) RESTART/RESTART2 send SIGHUP and POWER_OFF/HALT
- * SIGINT to that namespace's init, given CAP_SYS_BOOT over its owner namespace; CAD_ON/CAD_OFF there: EINVAL.
+ * policy). Inside a child PID namespace (Linux reboot_pid_ns) the call kills that namespace's init, given CAP_SYS_BOOT over
+ * its owner namespace, and the init's parent sees it ended by SIGHUP (RESTART/RESTART2) or SIGINT (POWER_OFF/HALT);
+ * CAD_ON/CAD_OFF there: EINVAL.
  * CAD_ON/CAD_OFF choose what Ctrl-Alt-Del does (immediate restart / SIGINT to init: power_ctrl_alt_del).
  * SW_SUSPEND hibernates and returns 0 after the resume. Data reaches the disk before the machine stops; the
  * other processors are stopped first (pm_stop_other_cpus). */
@@ -365,9 +366,10 @@ int64_t platform_reboot_call(struct registers* r) {
     struct pid_namespace* space = task_pid_namespace();
     if (space != pid_namespace_root()) {
         if (!credentials_capable(who, space->owner, 22)) return -1;
-        if (command == CMD_RESTART || command == CMD_RESTART2) return space->init ? task_signal_process(space->init, 1) < 0 ? -3 : 0 : -3;
-        if (command == CMD_POWER_OFF || command == CMD_HALT) return space->init ? task_signal_process(space->init, 2) < 0 ? -3 : 0 : -3;
-        return -22;
+        bool restart = command == CMD_RESTART || command == CMD_RESTART2;
+        if (!restart && command != CMD_POWER_OFF && command != CMD_HALT) return -22;
+        space->reboot = restart ? 1 : 2;   /* (process.c terminate) */
+        return space->init && task_signal_process(space->init, 9) >= 0 ? 0 : -3;
     }
     bool owner = !namespace_id(credentials_namespace(who)) && credentials_kernel_id(who, false, 1) == 1000;
     if (!credentials_capable(who, NULL, 22) && !owner) return -1;

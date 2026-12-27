@@ -109,9 +109,10 @@ void aurora_session_boot_login(bool logged_in) {
 
 /* ---- descriptors ----
  * Each connection costs Aurora one. Without any left it can neither read the accounts nor start a program, and every
- * session shares them: a user gets CONNECTIONS (a busy desktop with browsers and Windows programs needs a few dozen),
- * Aurora itself many more than the usual 1024. */
+ * session shares them: a user gets CONNECTIONS (a busy desktop with browsers and Windows programs needs a few dozen), one
+ * program a quarter of them (most use one; the user's other programs still have room), Aurora itself many more than the usual 1024. */
 #define CONNECTIONS 256
+#define CONNECTIONS_PROGRAM (CONNECTIONS / 4)
 #define DESCRIPTORS 65536
 struct share { uid_t uid; unsigned count; };
 static rlim_t usual_descriptors; static struct wl_listener joined; static struct wl_event_source* trimming;
@@ -128,9 +129,10 @@ static void trim(void* data) {   /* an idle callback: a client may not be destro
             if (pid == getpid()) continue;   /* Aurora's own ends: Xwayland, the input method */
             unsigned i = 0; while (i < users && seen[i].uid != uid) i++;
             if (i == 16) i = 15; else if (i == users) seen[users++] = (struct share){uid, 0};
-            if (++seen[i].count <= CONNECTIONS) continue;
+            unsigned program = 1; for (struct wl_list* l = list->next; l != link; l = l->next) { pid_t p; wl_client_get_credentials(wl_client_from_link(l), &p, NULL, NULL); program += p == pid; }
+            bool greedy = program > CONNECTIONS_PROGRAM; if (!greedy && ++seen[i].count <= CONNECTIONS) continue;
             static uint64_t said; uint64_t now = realtime_us();
-            if (now - said > 5000000) { said = now; printf("[64] AURORA CLIENTS uid=%u pid=%ld refused: %d connections already\n", (unsigned)uid, (long)pid, CONNECTIONS); fflush(stdout); }
+            if (now - said > 5000000) { said = now; printf("[64] AURORA CLIENTS uid=%u pid=%ld refused: %d connections already%s\n", (unsigned)uid, (long)pid, greedy ? CONNECTIONS_PROGRAM : CONNECTIONS, greedy ? " of this program" : ""); fflush(stdout); }
             wl_client_destroy(c); again = true;
         }
     }
@@ -299,6 +301,7 @@ void aurora_session_start(const char* name, const char* password) {
     pid_t pid = fork();
     if (!pid) {
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); signal(SIGCHLD, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+        setsid();   /* its user may stop it or signal its group: not the one of pid 1 */
         if (dup2(pw[0], 0) < 0 || dup2(sv[1], NEXUS_SESSION_FD) < 0) _exit(127);
         execl(NEXUS_SESSION_PROGRAM, "nexus-session", "start", u.name, id_text, (char*)NULL); _exit(127);
     }

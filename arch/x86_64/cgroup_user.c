@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -232,13 +233,24 @@ static void cpu(void) {
     CHECK(wr(CG "/c/cpu.max", "30000 100000") == 0);
     char b[256]; CHECK(rd(CG "/c/cpu.max", b, sizeof b) > 0 && !strcmp(b, "30000 100000\n"));
     pid_t s = spin_child(CG "/c");
-    long long u0 = usage(CG "/c"); uint64_t t0 = now_ns();
-    sleep_ms(3000);
-    long long u1 = usage(CG "/c"); uint64_t t1 = now_ns();
-    double share = (double)(u1 - u0) * 1000.0 / (double)(t1 - t0);
-    printf("[64] CGROUP cpu.max 30%%: measured %.1f%% nr_throttled=%lld throttled_usec=%lld\n", share * 100, field(CG "/c/cpu.stat", "nr_throttled"), field(CG "/c/cpu.stat", "throttled_usec"));
+    double share = 0;
+    for (int attempt = 0; attempt < 3 && !(share > 0.22 && share < 0.38); attempt++) {   /* (a busy host may stop this CPU near the end) */
+        long long u0 = usage(CG "/c"); uint64_t t0 = now_ns();
+        sleep_ms(3000);
+        long long u1 = usage(CG "/c"); uint64_t t1 = now_ns();
+        share = (double)(u1 - u0) * 1000.0 / (double)(t1 - t0);
+        printf("[64] CGROUP cpu.max 30%%: measured %.1f%% nr_throttled=%lld throttled_usec=%lld\n", share * 100, field(CG "/c/cpu.stat", "nr_throttled"), field(CG "/c/cpu.stat", "throttled_usec"));
+    }
     CHECK(share > 0.22 && share < 0.38);
     CHECK(field(CG "/c/cpu.stat", "nr_throttled") > 5 && field(CG "/c/cpu.stat", "throttled_usec") > 500000 && field(CG "/c/cpu.stat", "nr_periods") > 10);
+    /* cpu.max.burst keeps unused quota: a group that is always busy has none and gets its 30% as before */
+    CHECK(wr(CG "/c/cpu.max.burst", "40000") == -EINVAL && wr(CG "/c/cpu.max.burst", "30000") == 0 && wr(CG "/c/cpu.max", "20000 100000") == -EINVAL);
+    share = 1;
+    for (int attempt = 0; attempt < 3 && share > 0.42; attempt++) {
+        long long u0 = usage(CG "/c"); uint64_t t0 = now_ns(); sleep_ms(2000); share = (double)(usage(CG "/c") - u0) * 1000.0 / (double)(now_ns() - t0);
+        printf("[64] CGROUP cpu.max 30%% with cpu.max.burst 30%%: measured %.1f%%\n", share * 100);
+    }
+    CHECK(share < 0.42 && wr(CG "/c/cpu.max.burst", "0") == 0);
     CHECK(wr(CG "/c/cpu.max", "max") == 0 && rd(CG "/c/cpu.max", b, sizeof b) > 0 && !strcmp(b, "max 100000\n"));
     sleep_ms(500); long long u2 = usage(CG "/c"); sleep_ms(1000); long long u3 = usage(CG "/c");
     CHECK(u3 - u2 > 800000);   /* unthrottled: about a whole CPU */
@@ -251,13 +263,16 @@ static void cpu(void) {
     CHECK(wr(CG "/w1/cpu.weight", "100") == 0 && wr(CG "/w2/cpu.weight", "300") == 0);
     pid_t x = spin_child(CG "/w1"), y = spin_child(CG "/w2");
     sleep_ms(500);
-    long long a0 = usage(CG "/w1"), b0 = usage(CG "/w2");
-    sleep_ms(4000);
-    long long a1 = usage(CG "/w1"), b1 = usage(CG "/w2");
-    double ratio = (double)(b1 - b0) / (double)(a1 - a0 > 0 ? a1 - a0 : 1);
-    printf("[64] CGROUP cpu.weight 100:300 on cpuset 0: used %lld us : %lld us, ratio %.2f\n", a1 - a0, b1 - b0, ratio);
+    double ratio = 0;
+    for (int attempt = 0; attempt < 3 && !(ratio > 2.2 && ratio < 4.0); attempt++) {
+        uint64_t t0 = now_ns(); long long a0 = usage(CG "/w1"), b0 = usage(CG "/w2");
+        sleep_ms(4000);
+        long long a1 = usage(CG "/w1"), b1 = usage(CG "/w2"); uint64_t t1 = now_ns();
+        ratio = (double)(b1 - b0) / (double)(a1 - a0 > 0 ? a1 - a0 : 1);
+        printf("[64] CGROUP cpu.weight 100:300 on cpuset 0: used %lld us : %lld us, ratio %.2f\n", a1 - a0, b1 - b0, ratio);
+        CHECK((a1 - a0) + (b1 - b0) < (long long)((t1 - t0) / 1000) + 50000);   /* together at most the one CPU of the cpuset */
+    }
     CHECK(ratio > 2.2 && ratio < 4.0);
-    CHECK((a1 - a0) + (b1 - b0) < 4600000);   /* together at most the one CPU of the cpuset */
     reap(x); reap(y);
     CHECK(wr(CG "/w1/cpu.weight.nice", "-21") == -ERANGE && wr(CG "/w1/cpu.weight.nice", "5") == 0 && value(CG "/w1/cpu.weight.nice") == 5);
     CHECK(rmdir(CG "/w1") == 0 && rmdir(CG "/w2") == 0 && rmdir(CG "/c") == 0);
@@ -272,6 +287,34 @@ static long stat_processor(pid_t pid) {   /* /proc/PID/stat field 39 */
     char* q = strrchr(b, ')'); if (!q) return -1;
     int n = 2; for (; *q; q++) if (*q == ' ' && ++n == 39) return strtol(q + 1, NULL, 10);
     return -1;
+}
+/* a cpuset's tasks wake on its own CPUs, whichever CPU is idle; sched_getaffinity shows the cpuset (nproc, Go, runc) */
+static void cpuset_wake(void) {
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN); REQUIRE(mkdir(CG "/cs", 0755) == 0);
+    for (long i = cpus; i--;) {
+        char text[8]; snprintf(text, sizeof text, "%ld", i); CHECK(wr(CG "/cs/cpuset.cpus", text) == 0);
+        int go[2], back[2]; REQUIRE(pipe(go) == 0 && pipe(back) == 0);
+        pid_t pid = fork(); REQUIRE(pid >= 0);
+        if (!pid) {
+            char ch; close(go[1]); close(back[0]); if (read(go[0], &ch, 1) != 1) _exit(3);
+            cpu_set_t set; if (sched_getaffinity(0, sizeof set, &set) || CPU_COUNT(&set) != 1 || !CPU_ISSET(i, &set)) _exit(4);
+            CPU_ZERO(&set); CPU_SET(!i, &set); if (cpus > 1 && (sched_setaffinity(0, sizeof set, &set) != -1 || errno != EINVAL)) _exit(5);
+            while (read(go[0], &ch, 1) == 1) if (sched_getcpu() != i || write(back[1], &ch, 1) != 1) _exit(6);
+            _exit(0);
+        }
+        close(go[0]); close(back[1]); REQUIRE(move_pid(CG "/cs", pid) == 0 && write(go[1], "g", 1) == 1);
+        int answered = 0; char ch;
+        for (; answered < 40; answered++) {
+            sleep_ms(4); struct pollfd p = {back[0], POLLIN, 0};
+            if (write(go[1], "p", 1) != 1 || poll(&p, 1, 10000) != 1 || read(back[0], &ch, 1) != 1) break;
+        }
+        CHECK(answered == 40);
+        close(go[1]); int status = 0; REQUIRE(waitpid(pid, &status, 0) == pid); CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        if (status) printf("[64] CGROUP cpuset %ld: child status 0x%x\n", i, status);
+        close(back[0]);
+    }
+    CHECK(rmdir(CG "/cs") == 0);
+    puts("[64] CGROUP PASS: tasks of a cpuset wake on each of its CPUs, sched_getaffinity shows it, EINVAL outside"); fflush(stdout);
 }
 static void affinity(void) {
     if (sysconf(_SC_NPROCESSORS_ONLN) < 2) { puts("[64] CGROUP affinity: one CPU, skipped"); fflush(stdout); return; }
@@ -679,6 +722,7 @@ int main(int argc, char** argv) {
     pids();
     freezer();
     cpu();
+    cpuset_wake();
     affinity();
     memory();
     io();

@@ -11,6 +11,8 @@
  *               remaining time, huge timeouts, zero timeouts, many concurrent sleepers with distinct deadlines.
  *   b           busy CPUs: a thread spins (an application processor or the boot CPU is never idle) while other threads
  *               sleep short periods; their sleeps stay accurate (the tick runs where it is needed).
+ *   r<seconds>  idle hand-over: one thread alone, on every CPU in turn, sleeps 0.6 to 3 ms at a time. The moment it goes to sleep is the one
+ *               in which the boot CPU looks at the timers and at the other CPUs to stop its tick: a timer it missed would come seconds late.
  *   p<seconds>  audio playback: a 440 Hz tone through libasound (hw:0,0) as media players feed it, measured like m:
  *               blocking snd_pcm_writei with a 500 ms buffer, then non-blocking writes paced by snd_pcm_wait (poll)
  *               with a 100 ms buffer. Prints "[64] TICK MEASURE audio-<phase> ..."; underruns are failures.
@@ -25,6 +27,7 @@
 #include <linux/futex.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -59,10 +62,17 @@ static long long read_number(const char* path) { char text[64]; return read_file
 /* ---- lateness statistics ---- */
 static uint64_t late_limit_ns = 20000000ULL;   /* one sleep may end at most this late (TCG on a loaded host) */
 struct stats { const char* name; unsigned n; uint64_t sum, max; uint64_t samples[64]; };
+/* How late the boot CPU's one-shot timer interrupts came at most since boot, in us (-1: not known): a late wake-up of that size was the
+ * machine's - a busy host lets a virtual CPU or its timer wait - and one with punctual interrupts is the kernel's. */
+static long long interrupt_late(void) {
+    static char text[8192]; char* at = read_file("/proc/timer_list", text, sizeof(text)) ? strstr(text, "event_late_max") : NULL;
+    if (at) at = strchr(at, ':');
+    return at ? strtoll(at + 1, NULL, 10) / 1000 : -1;
+}
 static void stats_add(struct stats* s, uint64_t wanted, uint64_t elapsed) {
     if (elapsed + 50000 < wanted) { fail("%s woke %llu us early (wanted %llu us)", s->name, (unsigned long long)((wanted - elapsed) / 1000), (unsigned long long)(wanted / 1000)); return; }
     uint64_t late = elapsed > wanted ? elapsed - wanted : 0;
-    if (late > late_limit_ns) fail("%s woke %llu us late (wanted %llu us)", s->name, (unsigned long long)(late / 1000), (unsigned long long)(wanted / 1000));
+    if (late > late_limit_ns) fail("%s woke %llu us late (wanted %llu us; the timer interrupt itself up to %lld us late)", s->name, (unsigned long long)(late / 1000), (unsigned long long)(wanted / 1000), interrupt_late());
     if (s->n < 64) s->samples[s->n] = late;
     s->n++; s->sum += late; if (late > s->max) s->max = late;
 }
@@ -72,7 +82,7 @@ static void stats_report(struct stats* s) {
     unsigned k = s->n < 64 ? s->n : 64; qsort(s->samples, k, sizeof(s->samples[0]), compare);
     say("LATENCY %s n=%u median_us=%llu mean_us=%llu max_us=%llu", s->name, s->n, (unsigned long long)(s->samples[k / 2] / 1000),
         (unsigned long long)(s->sum / s->n / 1000), (unsigned long long)(s->max / 1000));
-    if (s->samples[k / 2] > 5000000ULL) fail("%s median lateness %llu us", s->name, (unsigned long long)(s->samples[k / 2] / 1000));
+    if (s->samples[k / 2] > 5000000ULL) fail("%s median lateness %llu us (n=%u; timer interrupts up to %lld us late)", s->name, (unsigned long long)(s->samples[k / 2] / 1000), s->n, interrupt_late());
 }
 
 /* ---- idle measurement ---- */
@@ -327,20 +337,27 @@ static void accuracy(void) {
         start = mono();   /* before arming: the expiries count from the settime call */
         if (syscall(SYS_timerfd_settime, tfd, 0, &spec, NULL)) fail("timerfd_settime: %s", strerror(errno));
         uint64_t total = 0;
-        while (total < 10) { uint64_t n; if (read(tfd, &n, 8) != 8) { fail("timerfd read: %s", strerror(errno)); break; } total += n; }
-        stats_add(&tf, total * 10000000ULL, mono() - start); stats_report(&tf); close(tfd);
+        while (total < 10) {
+            uint64_t n; if (read(tfd, &n, 8) != 8) { fail("timerfd read: %s", strerror(errno)); break; }
+            total += n; stats_add(&tf, total * 10000000ULL, mono() - start);   /* every expiry: one sample is no median */
+        }
+        stats_report(&tf); close(tfd);
     }
     timer_t timer; struct sigevent event = {.sigev_notify = SIGEV_SIGNAL, .sigev_signo = SIGUSR1};
     signal(SIGUSR1, on_usr1);
     if (timer_create(CLOCK_MONOTONIC, &event, &timer)) {
         if (errno == ENOSYS) say("timer_create: ENOSYS (not in this kernel), skipped"); else fail("timer_create: %s", strerror(errno));
     } else {
-        struct itimerspec spec = {{0, 0}, {0, 30000000}}; usr1 = 0; start = mono();
-        if (timer_settime(timer, 0, &spec, NULL)) fail("timer_settime: %s", strerror(errno));
-        while (!usr1 && mono() - start < 2000000000ULL) pause();
-        struct stats pt = {.name = "posix_timer"}; stats_add(&pt, 30000000ULL, mono() - start); stats_report(&pt);
-        if (!usr1) fail("POSIX timer never fired");
-        timer_delete(timer);
+        sigset_t block, old; sigemptyset(&block); sigaddset(&block, SIGUSR1); sigprocmask(SIG_BLOCK, &block, &old);   /* it comes in ppoll only, not between the look and the sleep */
+        struct stats pt = {.name = "posix_timer"}; struct timespec rest = ts(2000000000ULL);
+        for (unsigned i = 0; i < 9; i++) {
+            struct itimerspec spec = {{0, 0}, {0, 30000000}}; usr1 = 0; start = mono();
+            if (timer_settime(timer, 0, &spec, NULL)) fail("timer_settime: %s", strerror(errno));
+            ppoll(NULL, 0, &rest, &old);
+            uint64_t took = mono() - start; if (!usr1) { fail("POSIX timer never fired"); break; }
+            stats_add(&pt, 30000000ULL, took);
+        }
+        stats_report(&pt); sigprocmask(SIG_SETMASK, &old, NULL); timer_delete(timer);
     }
 
     /* a wake-up after a long idle period (the tick was stopped meanwhile) */
@@ -431,6 +448,25 @@ static void busy(void) {
     stats_report(&alt);
 }
 
+/* ---- idle hand-over ---- */
+static void handover(unsigned seconds) {
+    unsigned cpus = online_cpus(); uint32_t seed = 1; cpu_set_t all; if (sched_getaffinity(0, sizeof(all), &all)) { fail("sched_getaffinity: %s", strerror(errno)); return; }
+    for (unsigned cpu = 0; cpu < cpus; cpu++) {
+        cpu_set_t set; CPU_ZERO(&set); CPU_SET(cpu, &set);
+        if (sched_setaffinity(0, sizeof(set), &set)) { fail("sched_setaffinity(%u): %s", cpu, strerror(errno)); return; }
+        uint64_t end = mono() + seconds * 1000000000ULL, worst = 0; unsigned n = 0, late_5ms = 0;
+        while (mono() < end) {
+            seed = seed * 1103515245U + 12345U; uint64_t delay = 600000 + (seed >> 8) % 2400000; struct timespec t = ts(delay);
+            uint64_t start = mono(); nanosleep(&t, NULL); uint64_t took = mono() - start, late = took > delay ? took - delay : 0;
+            n++; if (late > 5000000ULL) late_5ms++; if (late > worst) worst = late;
+        }
+        say("HANDOVER cpu%u sleeps=%u over_5ms=%u max_us=%llu interrupt_max_us=%lld", cpu, n, late_5ms, (unsigned long long)(worst / 1000), interrupt_late());
+        if (late_5ms * 4 > n) fail("cpu%u: %u of %u sleeps ended more than 5 ms late: timers set on the way to idle are missed", cpu, late_5ms, n);
+        else if (worst > 500000000ULL) fail("cpu%u: a sleep ended %llu ms late: its timer was missed", cpu, (unsigned long long)(worst / 1000000));   /* (more than a hiccup of a busy host) */
+    }
+    sched_setaffinity(0, sizeof(all), &all);
+}
+
 int main(int argc, char** argv) {
     char config[256] = {0};
     int fd = open("/nexus/test-power", O_RDONLY);
@@ -446,6 +482,7 @@ int main(int argc, char** argv) {
         case 'a': accuracy(); break;
         case 'h': hostile(); break;
         case 'b': busy(); break;
+        case 'r': handover(m[1] ? (unsigned)atoi(m + 1) : 5); break;
         case 'p': audio(m[1] ? (unsigned)atoi(m + 1) : 6); break;
         case 'P': audio_sleep(); break;
         default: fail("unknown mode %s", m);

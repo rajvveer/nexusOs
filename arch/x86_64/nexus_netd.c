@@ -18,7 +18,7 @@
  *   SET  [AUTH <password>] key=value... END -> OK <message> | AUTH-REQUIRED | DENIED <why> | INVALID <why> | ERROR <message>
  *   APPLY [AUTH <password>]               -> as SET                               (the saved settings once more)
  *   WPA IFACE COMMAND                     -> wpa_supplicant's reply; read-only commands and SCAN only
- *   WIFI-START IFACE                      -> OK | ERROR <why>
+ *   WIFI-START IFACE [AUTH ...]           -> OK (it runs already), or as SET
  *   WIFI-CONNECT IFACE SSIDHEX SECURITY [SECRETHEX] [AUTH <password> on the next line] -> as SET
  *   WIFI-FORGET IFACE SSIDHEX [AUTH ...]  -> as SET
  * Hostile input: a request must arrive within 5 s and fit 8 KiB, and no other client waits for it (service_clients.h);
@@ -119,8 +119,9 @@ static bool wpa(const char* iface, const char* command, char* reply, size_t size
     return ok;
 }
 static bool wpa_ok(const char* iface, const char* command) { char r[64]; return wpa(iface, command, r, sizeof(r)) && !strncmp(r, "OK", 2); }
+static bool supplicant_answers(const char* iface) { char r[64]; return wpa(iface, "PING", r, sizeof(r)) && !strncmp(r, "PONG", 4); }
 static bool ensure_supplicant(const char* iface, char* why, size_t size) {
-    char r[64]; if (wpa(iface, "PING", r, sizeof(r)) && !strncmp(r, "PONG", 4)) return true;
+    if (supplicant_answers(iface)) return true;
     if (access("/usr/sbin/wpa_supplicant", X_OK)) { snprintf(why, size, "wpa_supplicant is not installed"); return false; }
     mkdir(WPA_DIR, 0700); chmod(WPA_DIR, 0700);
     char conf[128]; snprintf(conf, sizeof(conf), WPA_CONF_FMT, iface);
@@ -141,7 +142,7 @@ static bool ensure_supplicant(const char* iface, char* why, size_t size) {
     }
     if (child < 0) { snprintf(why, size, "fork: %s", strerror(errno)); return false; }
     int status = child_status(child);
-    for (int i = 0; i < 40; i++) { if (wpa(iface, "PING", r, sizeof(r)) && !strncmp(r, "PONG", 4)) return true; usleep(100000); }
+    for (time_t end = clients_now() + 5; clients_now() < end; usleep(100000)) if (supplicant_answers(iface)) return true;   /* (one that hangs takes 4 s for each answer: the other clients wait) */
     snprintf(why, size, "wpa_supplicant did not start (status %d)", status);
     return false;
 }
@@ -269,9 +270,10 @@ static void serve(struct client* k, int state) {
         goto done;
     }
     if (fields >= 2 && !strcmp(verb, "WIFI-START")) {
-        char why[160];
-        if (!iface_ok(iface)) reply_text(c, "INVALID interface\n");
-        else if (ensure_supplicant(iface, why, sizeof(why))) reply_text(c, "OK\n");
+        char why[160]; const char* password = auth_line(&cursor);
+        if (!iface_ok(iface)) { reply_text(c, "INVALID interface\n"); goto done; }
+        if (!supplicant_answers(iface) && !gate(c, peer.uid, password, "WIFI-START")) goto done;   /* a change: the radio goes on and joins the saved networks */
+        if (ensure_supplicant(iface, why, sizeof(why))) reply_text(c, "OK\n");
         else { snprintf(out, sizeof(out), "ERROR %s\n", why); reply_text(c, out); }
         goto done;
     }

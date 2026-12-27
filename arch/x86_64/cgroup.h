@@ -28,15 +28,19 @@ void cgroup_fork_cancel(struct cgroup* cg);                 /* the clone failed 
 void cgroup_fork_commit(struct cgroup* cg, bool new_process);
 void cgroup_task_exit(struct cgroup* cg, bool last_thread); /* the task became a zombie */
 void cgroup_task_release(struct cgroup* cg);                /* the zombie is reaped (pids uncharge, reference) */
-uint64_t cgroup_account(struct cgroup* cg, uint64_t ns, uint64_t weight); /* task_yield: cpu time (sched_lock held); a cpu.max deadline to arm */
+void cgroup_account(struct cgroup* cg, uint64_t ns);        /* task_yield: cpu time, the groups' virtual time (sched_lock held) */
+/* cpu.max (sched_lock held): `ns` more run time, charged at every tick (should_preempt) and when the task leaves its CPU;
+ * returns when the first throttled level gets its next quota (the caller arms that deadline), 0: none is throttled */
+uint64_t cgroup_cpu_charge(struct cgroup* cg, uint64_t ns);
+uint32_t cgroup_cpuset(struct cgroup* cg);                  /* its CPUs as a mask, 0: every CPU */
+void task_kick_waiting(void);                               /* process.c (sched_lock held): runnable tasks may have become eligible */
 /* Group pick (sched_lock held): the entity under `level` that `task_cg` competes as: NULL = the task itself (it is in
  * level's scheduling domain), CGROUP_SKIP = not runnable now (outside level, throttled), else the child group. */
 #define CGROUP_SKIP ((struct cgroup*)1)
 struct cgroup* cgroup_sched_child(struct cgroup* task_cg, struct cgroup* level);
-uint64_t cgroup_sched_vruntime(struct cgroup* cg);
+uint64_t cgroup_sched_vruntime(struct cgroup* cg, uint64_t ran);   /* with `ran` ns of run time not yet accounted */
 void cgroup_sched_picked(struct cgroup* cg, struct cgroup* level, uint64_t vruntime);   /* cg NULL: a task of level with vruntime */
 uint64_t cgroup_sched_floor(struct cgroup* task_cg);        /* task_ready: the virtual clock of the task's scheduling level */
-bool cgroup_sched_throttled(struct cgroup* cg, uint64_t ran_ns);  /* should_preempt: the running task's quota is gone */
 void cgroup_cpu_expire(uint64_t now);                       /* trap64 deadline pass: quota periods (big lock) */
 bool cgroup_user_return(void);                              /* trap64 leave: freezer, memory.high (big lock); true: slept */
 struct cgroup_ns* cgroup_ns_root(void);
@@ -44,6 +48,7 @@ struct cgroup_ns* cgroup_ns_get(struct cgroup_ns* ns);      /* +1 reference (clo
 void cgroup_ns_put(struct cgroup_ns* ns);
 struct cgroup_ns* cgroup_ns_new(struct cgroup* at, int* error); /* CLONE_NEWCGROUP */
 uint64_t cgroup_ns_inode(struct cgroup_ns* ns);
+struct user_namespace* cgroup_ns_owner(struct cgroup_ns* ns);
 int cgroup_ns_setns(struct cgroup_ns* target);              /* setns(CLONE_NEWCGROUP) of the current task */
 
 /* ---- memory.c / reclaim.c / shmem.c / swap.c ---- */

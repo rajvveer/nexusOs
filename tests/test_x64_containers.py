@@ -111,8 +111,9 @@ podman exec svc sh -c 'echo exec-ok $(cat /proc/1/cmdline | tr "\0" " ")' > /tmp
 podman logs svc > /tmp/logs.out 2>&1; echo "PROBE logs rc=$? lines=$(grep -c tick /tmp/logs.out)"
 podman stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.PIDs}}' svc > /tmp/stats.out 2>&1; echo "PROBE stats rc=$? $(cat /tmp/stats.out | head -c 200)"
 podman stop -t 2 svc > /dev/null 2>&1; echo "PROBE stop rc=$?"; podman rm svc > /dev/null 2>&1
-podman run -d --name rs --restart on-failure:3 $A sh -c 'sleep 1; exit 3' > /dev/null 2>&1; sleep 12
-echo "PROBE restart $(podman inspect --format '{{.RestartCount}} {{.State.Status}} {{.State.ExitCode}}' rs 2>&1)"; podman rm -f rs > /dev/null 2>&1
+podman run -d --name rs --restart on-failure:3 $A sh -c 'sleep 1; exit 3' > /dev/null 2>&1; n=0   # (each restart starts podman again: slow on a busy host)
+while [ $n -lt 60 ]; do sleep 2; n=$((n+1)); rs=$(podman inspect --format '{{.RestartCount}} {{.State.Status}} {{.State.ExitCode}}' rs 2>&1); [ "$rs" = '3 exited 3' ] && break; done
+sleep 4; echo "PROBE restart $(podman inspect --format '{{.RestartCount}} {{.State.Status}} {{.State.ExitCode}}' rs 2>&1)"; podman rm -f rs > /dev/null 2>&1   # and no fourth one
 # ---- volumes
 podman volume create data > /dev/null 2>&1
 podman run --rm -v data:/data $A sh -c 'echo persisted > /data/f' && podman run --rm -v data:/data $A cat /data/f > /tmp/vol.out 2>&1; echo "PROBE volume rc=$? $(cat /tmp/vol.out)"

@@ -4,7 +4,7 @@
 
 The desktop disk is only read: a small qcow2 overlay in WORK gets the tree's desktop, applications and the client. Checked:
   * after every case - popups whose surfaces are gone, a picture 20000 pixels wide, rectangles, subsurfaces, objects,
-    surfaces, MIME types and pictures without end, a picture whose memory is cut, a screenshot into a pipe - another
+    surfaces, MIME types, pictures and connections without end, a picture whose memory is cut, a screenshot into a pipe - another
     connection gets its answer from Aurora within two seconds (a picture in a file whose FUSE daemon never answers: the case
     "first" of tests/test_x64_fuse.py);
   * the connections that went too far ended for the right reason, and a window title cannot add a line to the log;
@@ -34,7 +34,7 @@ ACCEL = 'tcg' if '--tcg' in argv else 'whpx'
 SCRIPT = '#!/bin/sh\n/bin/robust-client\nexec /bin/aurora-app calculator\n'
 # case: what its connection has to come to (errno 71 EPROTO: a protocol error; the reason of the others is in Aurora's log)
 ENDS = {'buffer-side': 'refused errno=71 wl_surface', 'subsurfaces-deep': 'refused errno=71 wl_subcompositor', 'pool-short': 'refused errno=71 wl_buffer',
-        'region-long': 'alive', 'types-many': 'alive', 'screenshots': 'alive'}
+        'region-long': 'alive', 'types-many': 'alive', 'screenshots': 'alive', 'connections-many': 'alive'}
 REASONS = {'regions-many': 'too many regions or MIME types', 'objects-many': 'too many objects', 'surfaces-many': 'too many surfaces', 'pictures-many': 'too large pictures'}
 checks = []
 
@@ -72,12 +72,13 @@ try:
     check('the desktop starts', seen(vm, r'\[64\] AURORA READY', seconds=300))
     end = seen(vm, r'\[64\] ROBUST PASSED (\d+)', seconds=600); log = vm.text()
     answers = re.findall(r'\[64\] ROBUST ANSWER (\S+) ms=(\d+)', log); failed = re.search(r'\[64\] ROBUST FAIL[^\n]*', log)
-    check('Aurora lives on and answers another program after each of the cases', end and len(answers) == int(end.group(1)) >= 12, failed and failed.group(0) or answers)
+    check('Aurora lives on and answers another program after each of the cases', end and len(answers) == int(end.group(1)) >= 13, failed and failed.group(0) or answers)
     check('within two seconds', answers and all(int(ms) < 2000 for _, ms in answers), answers)
     ends = {m.group(1): (m.group(2), m.group(3)) for m in re.finditer(r'\[64\] ROBUST CASE (\S+) pid=(\d+) ([^\r\n]*)', log)}
     for case, wanted in ENDS.items(): check('%s: %s' % (case, wanted), ends.get(case, ('', ''))[1].startswith(wanted), ends.get(case))
     for case, why in REASONS.items():
         check('%s: %s' % (case, why), case in ends and re.search(r'AURORA CLIENT REFUSED pid=%s uid=\d+ %s' % (ends[case][0], why), log), re.findall(r'AURORA CLIENT REFUSED[^\n]*', log))
+    check('connections-many: a program gets a quarter of its user\'s connections', 'connections-many' in ends and re.search(r'AURORA CLIENTS uid=\d+ pid=%s refused: 64 connections already of this program' % ends['connections-many'][0], log), re.findall(r'AURORA CLIENTS [^\n]*', log))
     check('a screenshot goes into a memfd and not into a pipe', re.search(r'ROBUST FRAME pipe: ERROR[^\n]*memfd', log) and 'ROBUST FRAME memfd: OK' in log, re.findall(r'ROBUST FRAME[^\n]*', log))
     check('a window title stays on its line of the log', 'a title of two lines' in log and not re.search(r'(?m)^\[64\] a title of two lines', log))
     check('what Aurora starts has the usual SIGPIPE', 'ROBUST START sigpipe=default' in log, re.findall(r'ROBUST START[^\n]*', log))

@@ -24,14 +24,21 @@ static ssize_t proc_file(pid_t pid, const char* name, char* buffer, size_t size)
     close(fd); if (n < 0 || used == size) return -1;
     buffer[used] = 0; return (ssize_t)used;
 }
-/* code loaded into the process by the dynamic loader on the environment's say, or a debugger that holds it (when the
- * kernel tells: NexusOS prints TracerPid 0 for everybody so far) */
+/* The number after key ("\nSeccomp:") in /proc/PID/status, -1 none: of the last such line, because the program's name stands
+ * before all others, its starter chooses it, and it can hold a line break and a line of its own. */
+static long status_number(const char* text, const char* key) {
+    const char* last = NULL; for (const char* p = text; (p = strstr(p, key)); p++) last = p;
+    return last ? strtol(last + strlen(key), NULL, 10) : -1;
+}
+/* code loaded into the process by the dynamic loader on the environment's say, a debugger that holds it (when the kernel
+ * tells: NexusOS prints TracerPid 0 for everybody so far), or a system call filter that its starter put on it: who made
+ * the filter can answer the process's calls instead of the kernel - "connected", "the peer is root" - and hand it files */
 static bool injected(pid_t pid) {
     static char text[65536]; ssize_t n = proc_file(pid, "environ", text, sizeof(text)); if (n < 0) return true;
     for (ssize_t i = 0; i < n; i += (ssize_t)strlen(text + i) + 1)
         if (!strncmp(text + i, "LD_PRELOAD=", 11) || !strncmp(text + i, "LD_LIBRARY_PATH=", 16) || !strncmp(text + i, "LD_AUDIT=", 9)) return true;
     if (proc_file(pid, "status", text, sizeof(text)) <= 0) return true;
-    const char* tracer = strstr(text, "\nTracerPid:"); return !tracer || strtol(tracer + 11, NULL, 10) != 0;
+    return status_number(text, "\nTracerPid:") || status_number(text, "\nSeccomp:");
 }
 /* It sees the files Aurora sees and root is root: in a user or mount namespace of its own the "broker" it sends the
  * password to can be anybody's program. */
@@ -55,7 +62,7 @@ static bool genuine_dialog(pid_t pid, char* app, size_t app_size, char* action, 
     char line[AUTH_LINE_MAX]; const char* argv[AUTH_ARGS_MAX + 1]; int argc = 0; n = proc_file(pid, "cmdline", line, sizeof(line));
     for (ssize_t i = 0; i < n && argc <= AUTH_ARGS_MAX; i += (ssize_t)strlen(line + i) + 1) argv[argc++] = line + i;
     struct auth_request ask; if (argc < 3 || strcmp(argv[1], "authenticate") || auth_parse(argc, argv, &ask)) return false;
-    snprintf(action, action_size, "%s", ask.action); snprintf(app, app_size, "%s", ask.app[0] ? ask.app : "an application");
+    snprintf(action, action_size, "%s", ask.action); snprintf(app, app_size, ask.app[0] ? "\"%s\"" : "%s", ask.app[0] ? ask.app : "an application");   /* (the name is the starter's choice: a quote) */
     char command[1200]; if (ask.account) auth_account_text(ask.account, ask.accounts, asks, asks_size); else if (ask.program && auth_command_text(ask.program, ask.programs, command, sizeof(command))) snprintf(asks, asks_size, "run %s", command); else auth_action_text(ask.action, asks, asks_size);
     return true;
 }
@@ -89,6 +96,7 @@ static void client_created(struct wl_listener* listener, void* data) {
     printf("[64] AURORA SAK dialog connected pid=%d action=%s\n", (int)pid, action); fflush(stdout);
 }
 void aurora_sak_init(struct wl_display* display) { created.notify = client_created; wl_display_add_client_created_listener(display, &created); }
+bool aurora_sak_dialog(struct wl_client* client) { for (int i = 0; i < DIALOGS; i++) if (client && dialogs[i].client == client) return true; return false; }
 bool aurora_sak_key(unsigned key, bool pressed, bool super_held) {
     if (key != KEY_ESC) return false;
     if (!pressed) { bool was = held; held = false; return was; }

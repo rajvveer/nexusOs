@@ -103,89 +103,9 @@ static int64_t rseq_call(uint64_t area, uint32_t len, int32_t flags, uint32_t si
 }
 
 /* ---- openat2 ---- */
-int kernel_path_at(uint64_t directory, char* path, bool follow, struct open_file** bound);
-uint64_t task_yields(void);   /* process.c: changes when the task slept */
-#define RESOLVE_NO_XDEV 1u
-#define RESOLVE_NO_MAGICLINKS 2u
-#define RESOLVE_NO_SYMLINKS 4u
 #define RESOLVE_BENEATH 8u
 #define RESOLVE_IN_ROOT 16u
 #define RESOLVE_CACHED 32u
-static bool magic_link(const char* path) {   /* /proc/<pid|self|thread-self>/.../<link>: fd/N, cwd, root, exe, ns/... */
-    if (strncmp(path, "/proc/", 6)) return false;
-    unsigned slashes = 0; for (const char* p = path + 6; *p; p++) if (*p == '/') slashes++;
-    return slashes >= 1;
-}
-static void path_pop(char* path, unsigned floor) {
-    unsigned n = strlen(path); while (n > floor && path[n - 1] != '/') n--;
-    if (n > floor && n > 1) n--;
-    if (n < floor) n = floor;
-    path[n ? n : 1] = 0; if (!n) path[0] = '/';
-}
-static int path_join(char* path, const char* name, unsigned length) {
-    unsigned n = strlen(path);
-    if (n + 1 + length >= FAT32_PATH_MAX) return -36;
-    if (n != 1 || path[0] != '/') path[n++] = '/';
-    memcpy(path + n, name, length); path[n + length] = 0; return 0;
-}
-/* Walk `input` from `base` (absolute, canonical) under the RESOLVE_* rules into `out`. */
-static int resolve_walk(const char* base, const char* input, uint32_t resolve, bool follow_last, char* out) {
-    char* rest = kalloc(3 * FAT32_PATH_MAX); if (!rest) return -12;
-    char *link = rest + FAT32_PATH_MAX, *root = rest + 2 * FAT32_PATH_MAX;   /* a copy: the walk sleeps, and a thread that shares it can change the root */
-    strcpy(root, (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT)) ? base : filesystem_path(filesystem_current(), true));
-    if (!root[0]) strcpy(root, "/");
-    unsigned floor = strlen(root); if (floor > 1 && root[floor - 1] == '/') floor--;
-    int error = 0, links = 0; struct linux_stat st; uint64_t start_dev = 0;
-    if (strlen(input) >= FAT32_PATH_MAX) { kfree(rest, 3 * FAT32_PATH_MAX); return -36; }
-    strcpy(rest, input);
-    if (!native_path_stat(base, NULL, true, &st)) start_dev = st.dev;
-    if (rest[0] == '/') { if (resolve & RESOLVE_BENEATH) { error = -18; goto done; } strcpy(out, root); }
-    else strcpy(out, base);
-    if ((resolve & RESOLVE_NO_XDEV) && !native_path_stat(out, NULL, true, &st) && st.dev != start_dev) { error = -18; goto done; }
-    unsigned at = 0;
-    while (rest[at]) {
-        while (rest[at] == '/') at++;
-        if (!rest[at]) break;
-        unsigned end = at; while (rest[end] && rest[end] != '/') end++;
-        bool last = true; for (unsigned k = end; rest[k]; k++) if (rest[k] != '/') { last = false; break; }
-        unsigned length = end - at; const char* name = rest + at; at = end;
-        if (length == 1 && name[0] == '.') continue;
-        if (length == 2 && name[0] == '.' && name[1] == '.') {
-            if (strlen(out) <= floor || !strcmp(out, root)) { if (resolve & RESOLVE_BENEATH) { error = -18; goto done; } continue; }
-            path_pop(out, floor);
-            if ((resolve & RESOLVE_NO_XDEV) && !native_path_stat(out, NULL, false, &st) && st.dev != start_dev) { error = -18; goto done; }
-            continue;
-        }
-        char saved[FAT32_PATH_MAX]; strcpy(saved, out);
-        if ((error = path_join(out, name, length))) goto done;
-        int missing = native_path_stat(out, NULL, false, &st);
-        if (missing) { if (last) break; error = missing; goto done; }
-        if ((st.mode & 0170000) == 0120000 && (!last || follow_last)) {
-            bool magic = magic_link(out);
-            if ((resolve & RESOLVE_NO_SYMLINKS) || (magic && (resolve & RESOLVE_NO_MAGICLINKS))) { error = -40; goto done; }
-            if (magic && (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT))) { error = -18; goto done; }   /* nd_jump_link: scoped */
-            if (++links > 40) { error = -40; goto done; }
-            int n = kernel_readlink(out, link, FAT32_PATH_MAX); if (n < 0) { error = n; goto done; }
-            if (magic && link[0] != '/') { error = -40; goto done; }   /* pipe:[..], socket:[..]: nothing to walk */
-            if (last && !kernel_may_follow(out)) { error = -13; goto done; }   /* fs.protected_symlinks */
-            if (link[0] == '/') {
-                if (resolve & RESOLVE_BENEATH) { error = -18; goto done; }
-                strcpy(out, root);
-                if ((resolve & RESOLVE_NO_XDEV) && !native_path_stat(out, NULL, true, &st) && st.dev != start_dev) { error = -18; goto done; }
-            } else strcpy(out, saved);
-            unsigned tail = strlen(rest + at);
-            if ((unsigned)n + 1 + tail >= FAT32_PATH_MAX) { error = -36; goto done; }
-            char* rebuilt = kalloc(FAT32_PATH_MAX); if (!rebuilt) { error = -12; goto done; }
-            memcpy(rebuilt, link, (unsigned)n); rebuilt[n] = '/'; strcpy(rebuilt + n + 1, rest + at);
-            strcpy(rest, rebuilt); kfree(rebuilt, FAT32_PATH_MAX); at = 0;
-            continue;
-        }
-        if ((resolve & RESOLVE_NO_XDEV) && st.dev != start_dev) { error = -18; goto done; }
-    }
-done:
-    kfree(rest, 3 * FAT32_PATH_MAX);
-    return error;
-}
 static int64_t openat2_call(int64_t directory, uint64_t address, uint64_t how_address, uint64_t size) {
     struct { uint64_t flags, mode, resolve; } how;
     if (size < 24) return -22;
@@ -206,29 +126,7 @@ static int64_t openat2_call(int64_t directory, uint64_t address, uint64_t how_ad
     if (how.resolve & ~0x3FULL) return -22;
     if ((how.resolve & RESOLVE_BENEATH) && (how.resolve & RESOLVE_IN_ROOT)) return -22;
     if ((how.resolve & RESOLVE_CACHED) && (flags & (0x40 | 0x200 | 0x400000))) return -11;
-    if (!(how.resolve & ~RESOLVE_CACHED)) return sys(257, (uint64_t)directory, address, flags, how.mode, 0, 0);
-    char* paths = kalloc(3 * FAT32_PATH_MAX); if (!paths) return -12;
-    char *input = paths, *base = paths + FAT32_PATH_MAX, *out = paths + 2 * FAT32_PATH_MAX;
-    int64_t result = strncpy_from_user(input, address, FAT32_PATH_MAX);
-    if (result >= FAT32_PATH_MAX) result = -36;
-    else if (result == 0) result = -2;
-    if (result > 0) {
-        struct open_file* bound = NULL; strcpy(base, ".");
-        result = directory == -100 ? 0 : fd_lookup((uint64_t)directory) ? 0 : -9;
-        if (!result) result = kernel_path_at((uint64_t)directory, base, true, &bound);
-        if (!result && bound) {   /* the directory descriptor itself: its path */
-            struct linux_stat st; result = fd_description_stat(bound, &st);
-            if (!result && (st.mode & 0170000) != 0040000) result = -20;
-            if (!result) { const char* p = fd_internal_path(bound); if (strlen(p) >= FAT32_PATH_MAX) result = -36; else strcpy(base, p); }
-        }
-        for (unsigned attempt = 0; !result; attempt++) {   /* -EAGAIN: somebody changed the tree between the walk and the open */
-            result = resolve_walk(base, input, (uint32_t)how.resolve, !(flags & 0x20000) && (flags & 0xC0) != 0xC0, out);
-            if (!result) result = kernel_open_path(out, flags, how.mode);
-            if (result != -11 || attempt == 2) break;
-            result = 0;
-        }
-    }
-    kfree(paths, 3 * FAT32_PATH_MAX); return result;
+    return kernel_openat2((uint64_t)directory, address, flags, how.mode, (uint32_t)how.resolve & ~RESOLVE_CACHED);
 }
 
 /* ---- splice / tee / vmsplice ---- */
@@ -266,6 +164,14 @@ static int64_t splice_copy(struct open_file* fi, int64_t off_in, struct open_fil
     }
     native_scratch_unmap(buffer, size); return result;
 }
+/* abi3b: Linux f_op->splice_read / splice_write - regular files, sockets, FIFOs and device nodes have them; anon-inode
+ * files (epoll, eventfd, signalfd, timerfd, pidfd, inotify, io_uring, the mount API...) and directories do not: EINVAL
+ * before any wait for pipe data or room (LTP splice07 hung on an empty pipe -> eventfd). */
+static bool splice_capable(struct open_file* f) {
+    struct linux_stat st; if (fd_description_stat(f, &st)) return false;
+    unsigned type = st.mode & 0170000;
+    return type == 0100000 || type == 0140000 || type == 0010000 || type == 0020000 || type == 0060000;
+}
 int64_t kabi3_splice(uint64_t in, int64_t off_in, uint64_t out, int64_t off_out, uint64_t length, uint32_t flags) {
     struct open_file *fi = fd_lookup(in), *fo = fd_lookup(out);
     if (!fi || !fo) return -9;
@@ -276,6 +182,7 @@ int64_t kabi3_splice(uint64_t in, int64_t off_in, uint64_t out, int64_t off_out,
     if ((pi && off_in != -1) || (po && off_out != -1)) return -29;
     if ((off_in != -1 && off_in < 0) || (off_out != -1 && off_out < 0)) return -22;
     if (!po && (so & 0x400)) return -22;   /* O_APPEND output file (Linux do_splice; kabi3 r2: was tested on the input side - LTP splice03) */
+    if ((pi && !po && !splice_capable(fo)) || (po && !pi && !splice_capable(fi))) return -22;   /* abi3b */
     if (!length) return 0;
     fd_pin(fi); fd_pin(fo);   /* the waits sleep: another thread may close either descriptor meanwhile */
     int64_t result = pi && po ? pipe_splice(pi, po, length, (flags & 2) || ((si | so) & 0x800), false)
@@ -324,9 +231,22 @@ static int64_t vmsplice_call(uint64_t fd, uint64_t vectors, uint64_t count, uint
     if (count > 1024) return -22;
     uint64_t status = fd_status_flags(f); bool writing = (status & 3) != 0;
     if (writing && fuse_daemon()) return -38;
-    fd_pin(f);
+    fd_pin(f);   /* the waits sleep: another thread may close the descriptor meanwhile */
+    if (writing) {   /* abi3b: Linux vmsplice_to_pipe - wait for some room, fill what fits, return that (a 128 KiB vmsplice into a
+                      * 64 KiB pipe returns 64 KiB; it blocked until a reader that only runs afterwards: LTP vmsplice01) */
+        bool nonblock = (flags & 2) || (status & 0x800);
+        int64_t result = pipe_wait_room(end, nonblock);
+        if (!result && fd_peek(fd) != f) result = -9;   /* closed while it waited: the number may be another file's by now */
+        if (!result) {
+            uint64_t saved = fd_flags_exchange(f, fd_status_flags(f) | 0x800);
+            result = sys(20, fd, vectors, count, 0, 0, 0);
+            fd_flags_exchange(f, (fd_status_flags(f) & ~0x800ULL) | (saved & 0x800));
+            if (result == -11 && !nonblock && fd_peek(fd) == f) result = sys(20, fd, vectors, count, 0, 0, 0);   /* an atomic (<= PIPE_BUF) write the room cannot take yet */
+        }
+        fd_unpin(f); return result;
+    }
     uint64_t saved = (flags & 2) ? fd_flags_exchange(f, status | 0x800) : 0;
-    int64_t result = sys(writing ? 20 : 19, fd, vectors, count, 0, 0, 0);
+    int64_t result = sys(19, fd, vectors, count, 0, 0, 0);
     if (flags & 2) fd_flags_exchange(f, (fd_status_flags(f) & ~0x800ULL) | (saved & 0x800));
     fd_unpin(f); return result;
 }
@@ -440,7 +360,10 @@ static int64_t statmount_call(uint64_t request, uint64_t buffer, uint64_t size, 
     int count = mount_table(text, lines, 512);
     struct mnt_line* m = NULL;
     for (int i = 0; i < count; i++) if (lines[i].id == id - UNIQUE) m = &lines[i];
-    if (!m) { result = -2; goto done; }
+    if (!m) {   /* abi3b: a mount of the namespace outside the caller's root: EPERM without CAP_SYS_ADMIN (Linux) */
+        bool mount_id_in_namespace(uint32_t id);
+        result = mount_id_in_namespace((uint32_t)(id - UNIQUE)) && !credentials_capable(credentials_current(), NULL, 21) ? -1 : -2; goto done;
+    }
     struct sm_buffer b = {out, size < capacity ? size : capacity, 512, false};
     uint32_t* w32 = (uint32_t*)out; uint64_t* w64 = (uint64_t*)out;   /* struct statmount, 512 bytes */
     uint64_t done_mask = 0;
@@ -463,7 +386,10 @@ static int64_t statmount_call(uint64_t request, uint64_t buffer, uint64_t size, 
         w64[10] = shared; w64[11] = master;
         done_mask |= 2;
     }
-    if (mask & 4) { w64[12] = optional_value(m->optional, "propagate_from:"); done_mask |= 4; }
+    if (mask & 4) {   /* abi3b: a slave's dominating peer group - mountinfo omits propagate_from when it is the master (LTP statmount04) */
+        uint64_t from = optional_value(m->optional, "propagate_from:");
+        w64[12] = from ? from : optional_value(m->optional, "master:"); done_mask |= 4;
+    }
     if (mask & 8) { w32[26] = sm_string(&b, m->root); done_mask |= 8; }
     if (mask & 0x10) { w32[27] = sm_string(&b, m->point); done_mask |= 0x10; }
     char type[64]; strncpy(type, m->type, 63); type[63] = 0; char* dot = type; while (*dot && *dot != '.') dot++;
@@ -505,7 +431,11 @@ static int64_t listmount_call(uint64_t request, uint64_t ids, uint64_t count, ui
     int n = mount_table(text, lines, 512);
     uint32_t top = 0;
     if (id == ~0ULL) { for (int i = 0; i < n; i++) { bool has_parent = false; for (int k = 0; k < n; k++) if (k != i && lines[k].id == lines[i].parent) has_parent = true; if (!has_parent) { top = lines[i].id; break; } } }
-    else { top = (uint32_t)(id - UNIQUE); bool found = false; for (int i = 0; i < n; i++) if (lines[i].id == top) found = true; if (!found) { result = -2; goto done; } }
+    else {
+        top = (uint32_t)(id - UNIQUE); bool found = false; for (int i = 0; i < n; i++) if (lines[i].id == top) found = true;
+        bool mount_id_in_namespace(uint32_t id);   /* abi3b: outside the caller's root: EPERM without CAP_SYS_ADMIN */
+        if (!found) { result = mount_id_in_namespace(top) && !credentials_capable(credentials_current(), NULL, 21) ? -1 : -2; goto done; }
+    }
     /* The subtree of `top`, itself included. Each parent is looked up once: with the big lock held 512 mounts must be done quickly. */
     for (int i = 0; i < n; i++) { lines[i].up = -1; for (int k = 0; k < n; k++) if (k != i && lines[k].id == lines[i].parent) lines[i].up = k; }
     for (int i = 0; i < n; i++) {
@@ -544,6 +474,7 @@ static struct { const char* name; int64_t value, min, max; } knobs[] = {
     {"sys/kernel/pid_max", 4194304, 301, 4194304}, {"sys/fs/inotify/max_user_instances", 128, 0, 0x7FFFFFFF},
     {"sys/fs/inotify/max_user_watches", 65536, 0, 0x7FFFFFFF}, {"sys/fs/inotify/max_queued_events", 16384, 0, 0x7FFFFFFF},
     {"sys/fs/protected_hardlinks", 1, 0, 1}, {"sys/fs/protected_symlinks", 1, 0, 1},   /* vfs.c disk_may_link, kernel.c may_follow_link */
+    {"sys/kernel/unprivileged_bpf_disabled", 2, 1, 2},   /* abi3b: bpf(2) needs CAP_BPF/CAP_SYS_ADMIN (0 is not offered: no unprivileged eBPF) */
 };
 static char core_pattern[128] = "core"; static int32_t printk_levels[4] = {4, 4, 1, 7};
 int64_t kabi3_knob(const char* name) {   /* the current value (pipe.c, inotify.c): -1 if unknown */

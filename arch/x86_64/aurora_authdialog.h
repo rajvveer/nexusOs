@@ -14,9 +14,11 @@
  *   --account OPERATION    passwd USER | useradd USER FULLNAME 0|1 | userdel USER | admin USER 0|1: the account helper
  *                          (nexus_auth_user.c) does it; --newpass N is a pipe with the new password (passwd, useradd).
  *   --passfd N             the password goes to root's own service that started the dialog (nexus-logind): N has to be
- *                          that service's socketpair (SO_PEERCRED), and nobody else gets it.
+ *                          that service's socketpair (SO_PEERCRED, and no name on either end, as a connection has), and
+ *                          nobody else gets it.
  * Any program of the user can start this dialog, so the sentence it shows is made from the request (aurora_authtext.h);
- * the starter's name is shortened and its TEXT only a quote - except for a --passfd starter, which is root.
+ * the starter's NAME (shortened) and TEXT are quotes in printable ASCII - only a --passfd starter, which is root, says
+ * the sentence itself - and of its environment only the way to Aurora and the language are kept.
  * Exit status: 0 authorized (or PROGRAM's status), 1 cancelled, 2 usage or no broker, 3 not allowed, 4 locked out,
  * AURORA_AUTH_HELPER_FAILED + AURORA_AUTH_*: the account helper could not do it.
  * Lines "[64] AURORA AUTH ..." go to stdout for tests (never the password). */

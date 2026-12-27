@@ -9,19 +9,21 @@
 struct cgroup_ns* task_cgroup_ns(uint32_t tid);   /* process.c */
 struct mnt_namespace; struct uts_ns;
 struct mnt_namespace* task_mnt_ns(uint32_t tid); struct mnt_namespace* mntns_get(struct mnt_namespace* ns); void mntns_put(struct mnt_namespace* ns);
-uint64_t mntns_inode(struct mnt_namespace* ns); int mntns_setns(struct mnt_namespace* ns);   /* mount.c */
+uint64_t mntns_inode(struct mnt_namespace* ns); int mntns_setns(struct mnt_namespace* ns); struct user_namespace* mntns_owner(struct mnt_namespace* ns);   /* mount.c */
 struct uts_ns* task_uts_ns(uint32_t tid); struct uts_ns* uts_ns_get(struct uts_ns* ns); void uts_ns_put(struct uts_ns* ns);
-uint64_t uts_ns_inode(struct uts_ns* ns); int uts_ns_setns(struct uts_ns* ns);   /* uts.c */
+uint64_t uts_ns_inode(struct uts_ns* ns); int uts_ns_setns(struct uts_ns* ns); struct user_namespace* uts_ns_owner(struct uts_ns* ns);   /* uts.c */
+static struct user_namespace* ns0_owner(void* n) { return cgroup_ns_owner(n); } static struct user_namespace* ns1_owner(void* n) { return mntns_owner(n); }
+static struct user_namespace* ns2_owner(void* n) { return uts_ns_owner(n); }
 static void* ns0_task(uint32_t t) { return task_cgroup_ns(t); } static void* ns0_get(void* n) { return cgroup_ns_get(n); }
 static void ns0_put(void* n) { cgroup_ns_put(n); } static uint64_t ns0_inode(void* n) { return cgroup_ns_inode(n); } static int ns0_setns(void* n) { return cgroup_ns_setns(n); }
 static void* ns1_task(uint32_t t) { return task_mnt_ns(t); } static void* ns1_get(void* n) { return mntns_get(n); }
 static void ns1_put(void* n) { mntns_put(n); } static uint64_t ns1_inode(void* n) { return mntns_inode(n); } static int ns1_setns(void* n) { return mntns_setns(n); }
 static void* ns2_task(uint32_t t) { return task_uts_ns(t); } static void* ns2_get(void* n) { return uts_ns_get(n); }
 static void ns2_put(void* n) { uts_ns_put(n); } static uint64_t ns2_inode(void* n) { return uts_ns_inode(n); } static int ns2_setns(void* n) { return uts_ns_setns(n); }
-static const struct ns_class { const char* name; uint64_t flag; void* (*task)(uint32_t); void* (*get)(void*); void (*put)(void*); uint64_t (*inode)(void*); int (*setns)(void*); } ns_classes[3] = {
-    {"cgroup", 0x02000000UL, ns0_task, ns0_get, ns0_put, ns0_inode, ns0_setns},
-    {"mnt", 0x00020000UL, ns1_task, ns1_get, ns1_put, ns1_inode, ns1_setns},
-    {"uts", 0x04000000UL, ns2_task, ns2_get, ns2_put, ns2_inode, ns2_setns},
+static const struct ns_class { const char* name; uint64_t flag; void* (*task)(uint32_t); void* (*get)(void*); void (*put)(void*); uint64_t (*inode)(void*); int (*setns)(void*); struct user_namespace* (*owner)(void*); } ns_classes[3] = {
+    {"cgroup", 0x02000000UL, ns0_task, ns0_get, ns0_put, ns0_inode, ns0_setns, ns0_owner},
+    {"mnt", 0x00020000UL, ns1_task, ns1_get, ns1_put, ns1_inode, ns1_setns, ns1_owner},
+    {"uts", 0x04000000UL, ns2_task, ns2_get, ns2_put, ns2_inode, ns2_setns, ns2_owner},
 };
 
 enum kind { ROOT, PROCESS, TASKS, THREAD, FDS, FD_LINK, UID_MAP, GID_MAP, SETGROUPS, NS_DIR, NS_USER, SELF, THREAD_SELF, EXE, NS_PID, NS_CHILDREN, FDINFO_DIR, FDINFO, CWD_LINK, ROOT_LINK, CPUINFO, MEMINFO, SYSFS, EXT_FILE, EXT_DIR, EXT_TASK, RESOLV, NS_NET, NS_IPC,
@@ -36,6 +38,8 @@ struct proc_handle {
     struct address_space* image; unsigned image_users;   /* /proc/PID/{mem,environ,maps}: the space bound at open (retained), I/O in flight */
     struct proc_handle* next_image;                       /* bound_images list (big kernel lock) */
     void* extra; int extra_class;                         /* ns/{cgroup,mnt,uts}: the namespace bound at open (retained) */
+    bool link_itself;                                     /* abi3b: O_PATH|O_NOFOLLOW of a magic link - the link, not its target: nothing is bound */
+    struct mnt_namespace* mounts; uint64_t mount_event;   /* abi3b: mounts, mountinfo - their namespace (retained), its event when opened or last read */
 };
 /* ---- cont3 proc pidns view BEGIN ----
  * The kernel's procfs belongs to the initial PID namespace. A proc mounted inside another PID namespace (a
@@ -53,6 +57,17 @@ static uint32_t view_global(struct pid_namespace* view, uint32_t number) {   /* 
     return identity ? identity->numbers[0] : 0;
 }
 /* ---- cont3 proc pidns view END ---- */
+/* abi3b: /proc/mounts, /proc/PID/mounts and mountinfo are pollable (Linux mounts_poll): always readable, plus
+ * EPOLLPRI|EPOLLERR once the mount table changed after the open or the last read (mount.c touch_namespace). */
+uint64_t mntns_event(struct mnt_namespace* ns);   /* mount.c: counts its changes; the namespace is the event source */
+static bool mounts_node(struct node n) {
+    return (n.kind == EXT_FILE && n.fd == 5 /* procext.c globals: "mounts" */) ||
+           (n.kind == EXT_TASK && ((n.fd & ~EXT_THREAD) == 7 || (n.fd & ~EXT_THREAD) == 8) /* MOUNTS, MOUNTINFO */);
+}
+static struct mnt_namespace* mounts_of(struct node n) { return mounts_node(n) ? mntns_get(task_mnt_ns(n.kind == EXT_TASK ? n.tid : task_tid())) : NULL; }
+bool proc_handle_pollable(struct proc_handle* handle) { return handle->mounts != NULL; }
+void* proc_handle_source(struct proc_handle* handle) { return handle->mounts; }
+uint32_t proc_handle_ready(struct proc_handle* handle) { return handle->mounts && mntns_event(handle->mounts) != handle->mount_event ? 5 | 2 | 8 : 5; }
 /* This procfs is mounted in the initial PID namespace; self links use its IDs. */
 static bool namespace_node(enum kind kind) { return kind == NS_USER || kind == NS_PID || kind == NS_CHILDREN || kind == NS_NET || kind == NS_IPC || extra_ns(kind) >= 0; }
 /* ns/net and ns/ipc name a namespace slot (namespaces.c) */
@@ -103,7 +118,7 @@ static bool resolv_path(const char* path) { return !strcmp(path, "/etc/resolv.co
 static bool kernel_proc_path(const char* path) { return (!strncmp(path, "/proc", 5) && (!path[5] || path[5] == '/')) || sysfs_path(path) || resolv_path(path); }
 /* A path inside a proc/sysfs/cgroup2 mount of the caller's mount namespace (a container's /proc) names the kernel's
  * own tree (mount.c mount_virtual_path); the namespace's other mounts never do. */
-bool proc_path(const char* path) { char view[FAT32_PATH_MAX]; return kernel_proc_path(mount_virtual_path(path, view)); }
+bool proc_path(const char* path) { char head[64]; return kernel_proc_path(mount_virtual_head(path, head, sizeof(head))); }   /* (its beginning tells) */
 void number64(uint64_t value, char* text) {
     char reversed[20]; unsigned count = 0;
     do { reversed[count++] = '0' + value % 10; value /= 10; } while (value);
@@ -124,7 +139,7 @@ static bool decimal(const char** path, uint32_t* value, bool zero) {
 }
 static int resolve(const char* path, bool follow, struct node* node) {
     struct pid_namespace* pid_view = mount_proc_view(path);   /* cont3 proc pidns view */
-    char view[FAT32_PATH_MAX]; path = mount_virtual_path(path, view);
+    KPATH_VIEW(view, -12); path = mount_virtual_path(path, view);
     if (!kernel_proc_path(path)) return -2;
     if (resolv_path(path)) { *node = (struct node){.kind = RESOLV}; return 0; }
     if (cgroupfs_path(path)) { *node = (struct node){.kind = CGROUPFS}; return cgroupfs_resolve(path, &node->fd, &node->tid); }
@@ -335,22 +350,22 @@ static void image_bind(struct proc_handle* handle) {
 }
 struct proc_handle* proc_open(const char* path, uint64_t flags, int* error) {
     release_dead_images();
-    struct node node; bool resolved = false;
+    struct node node; bool resolved = false, link_itself = false;
     if (flags & 0x20000) {
         struct node link; *error = resolve(path, false, &link); if (*error) return NULL;
         struct linux_stat st;
         if ((flags & 0x200000) && link.kind == SYSFS && !sysfs_stat(link.fd, &st) && (st.mode & 0170000) == 0120000) { node = link; resolved = true; }   /* O_PATH|O_NOFOLLOW */
-        else if ((flags & 0x200000) && (link.kind == SELF || link.kind == THREAD_SELF)) { node = link; resolved = true; }
         else if (link.kind == SELF || link.kind == THREAD_SELF || magic_link(link.kind) || (namespace_node(link.kind) && !pinned(link))) {
-            *error = -40; return NULL;
+            if (!(flags & 0x200000)) { *error = -40; return NULL; }
+            node = link; resolved = true; link_itself = true;   /* abi3b: O_PATH|O_NOFOLLOW locates the (magic) link itself (Linux; LTP mount08) */
         }
     }
     if (!resolved) { *error = resolve(path, true, &node); if (*error) return NULL; }
     if ((*error = open_check(node, flags))) return NULL;
-    int ns_kind = nsobj_kind(node.kind), ns_slot = ns_kind >= 0 ? node_ns_slot(node) : 0;
+    int ns_kind = link_itself ? -1 : nsobj_kind(node.kind), ns_slot = ns_kind >= 0 ? node_ns_slot(node) : 0;
     if (ns_slot < 0) { *error = ns_slot; return NULL; }
     struct proc_handle* handle = (void*)page_alloc(); if (!handle) { *error = -12; return NULL; }
-    handle->node = node;
+    handle->node = node; handle->link_itself = link_itself;
     handle->opener = credentials_clone(credentials_current(), false, error);
     if (!handle->opener) { page_free((uint64_t)handle); return NULL; }
     struct credentials* owner = task_credentials(node.tid);
@@ -358,12 +373,13 @@ struct proc_handle* proc_open(const char* path, uint64_t flags, int* error) {
         handle->space = credentials_namespace(owner); namespace_retain(handle->space);
     }
     if (handle->node.view) pid_namespace_retain(handle->node.view);   /* cont3 proc pidns view */
-    if (node.kind == NS_PID || node.kind == NS_CHILDREN) {
+    if (!link_itself && (node.kind == NS_PID || node.kind == NS_CHILDREN)) {
         handle->pid_space = node_pid_space(node); pid_namespace_retain(handle->pid_space);
     }
     handle->ns_kind = ns_kind;
     if (ns_kind >= 0) { handle->ns_slot = (uint32_t)ns_slot; nsobj_retain((unsigned)ns_kind, handle->ns_slot); }
-    if (extra_ns(node.kind) >= 0) { handle->extra_class = extra_ns(node.kind); handle->extra = ns_classes[handle->extra_class].get(ns_classes[handle->extra_class].task(node.tid)); }
+    if (!link_itself && extra_ns(node.kind) >= 0) { handle->extra_class = extra_ns(node.kind); handle->extra = ns_classes[handle->extra_class].get(ns_classes[handle->extra_class].task(node.tid)); }
+    if ((handle->mounts = mounts_of(node))) handle->mount_event = mntns_event(handle->mounts);   /* abi3b */
     image_bind(handle);
     *error = 0; return handle;
 }
@@ -380,6 +396,7 @@ struct proc_handle* proc_clone(struct proc_handle* source, uint64_t flags, int* 
     if (handle->node.view) pid_namespace_retain(handle->node.view);
     if (handle->ns_kind >= 0) nsobj_retain(handle->ns_kind, handle->ns_slot);
     if (handle->extra) ns_classes[handle->extra_class].get(handle->extra);
+    if (handle->mounts) { mntns_get(handle->mounts); handle->mount_event = mntns_event(handle->mounts); }
     image_bind(handle);   /* a reopen is a fresh open: the current image, checked above */
     *error = 0; return handle;
 }
@@ -389,6 +406,7 @@ void proc_close(struct proc_handle* handle) {
     if (handle->node.view) pid_namespace_release(handle->node.view);
     if (handle->ns_kind >= 0) nsobj_release(handle->ns_kind, handle->ns_slot);
     if (handle->extra) ns_classes[handle->extra_class].put(handle->extra);
+    if (handle->mounts) mntns_put(handle->mounts);
     if (handle->image) {   /* still bound: unlink it */
         struct proc_handle** link = &bound_images; while (*link != handle) link = &(*link)->next_image;
         *link = handle->next_image; space_release(handle->image);
@@ -404,7 +422,11 @@ int proc_descriptor_path(struct proc_handle* handle, char* result, unsigned capa
     struct node node = handle->node; char text[96] = "/proc", number[24];
     if (node.kind == SYSFS) return sysfs_node_path(node.fd, result, capacity);
     if (node.kind == CGROUPFS) return cgroupfs_node_path(node.fd, result, capacity);
-    if (handle->extra) {
+    if (handle->link_itself && namespace_node(node.kind)) {   /* abi3b: the link, not the namespace it leads to */
+        strcat(text, "/"); number64(node.tid, number); strcat(text, number); strcat(text, "/ns/");
+        strcat(text, extra_ns(node.kind) >= 0 ? ns_classes[extra_ns(node.kind)].name : node.kind == NS_USER ? "user" : node.kind == NS_PID ? "pid" :
+                     node.kind == NS_CHILDREN ? "pid_for_children" : node.kind == NS_NET ? "net" : "ipc");
+    } else if (handle->extra) {
         const struct ns_class* c = &ns_classes[handle->extra_class];
         strcpy(text, c->name); strcat(text, ":["); number64(c->inode(handle->extra), number); strcat(text, number); strcat(text, "]");
     } else if (node.kind == NS_USER) {
@@ -433,7 +455,13 @@ int proc_descriptor_path(struct proc_handle* handle, char* result, unsigned capa
             strcat(text, "/fdinfo");
             if (node.kind == FDINFO) { strcat(text, "/"); number64(node.fd, number); strcat(text, number); }
         }
+        else if (node.kind == FD_LINK) { strcat(text, "/fd/"); number64(node.fd, number); strcat(text, number); }   /* abi3b: O_PATH|O_NOFOLLOW links */
+        else if (node.kind == EXE) strcat(text, "/exe");
+        else if (node.kind == CWD_LINK) strcat(text, "/cwd");
+        else if (node.kind == ROOT_LINK) strcat(text, "/root");
         else if (node.kind == NS_DIR) strcat(text, "/ns");
+        else if (node.kind == FD_LINK) { strcat(text, "/fd/"); number64(node.fd, number); strcat(text, number); }
+        else if (magic_link(node.kind)) strcat(text, node.kind == EXE ? "/exe" : node.kind == CWD_LINK ? "/cwd" : "/root");
         else if (node.kind == UID_MAP) strcat(text, "/uid_map");
         else if (node.kind == GID_MAP) strcat(text, "/gid_map");
         else if (node.kind == SETGROUPS) strcat(text, "/setgroups");
@@ -445,10 +473,39 @@ int proc_descriptor_path(struct proc_handle* handle, char* result, unsigned capa
     unsigned size = strlen(text); if (size >= capacity) return -36;
     memcpy(result, text, size + 1); return size;
 }
+/* abi3b: ioctl(PROCMAP_QUERY) on /proc/PID/maps (Linux 6.11 do_procmap_query): the bound space's VMA at query_addr (or
+ * the next one with PROCMAP_QUERY_COVERING_OR_NEXT_VMA), filtered by the VMA_* permission bits and FILE_BACKED_VMA;
+ * the name is copied when vma_name_size/vma_name_addr ask for it (ENAMETOOLONG when it does not fit), no build ids. */
+int space_map_query(struct address_space* space, uint64_t addr, bool next, unsigned want, bool file_only, uint64_t out[8], char* name, unsigned capacity);
+int64_t proc_maps_query(struct proc_handle* handle, uint64_t argument) {
+    if (handle->node.kind != EXT_TASK || (handle->node.fd & ~EXT_THREAD) != 6 /* MAPS (procext.c) */) return -25;
+    uint64_t q[13]; memset(q, 0, sizeof(q));
+    uint64_t size; if (!accessible(argument, 8, false) || copy_from_user(&size, (const void*)argument, 8)) return -14;
+    if (size < 104) return -22;   /* through build_id_addr (v1) */
+    if (size > 4096) return -7;
+    if (!accessible(argument, size, true) || copy_from_user(q, (const void*)argument, 104)) return -14;
+    for (uint64_t at = 104; at < size; at++) if (uget8(argument + at)) return -7;   /* unknown tail must be zero */
+    uint64_t flags = q[1], addr = q[2]; uint32_t name_size = (uint32_t)q[10], build_id_size = (uint32_t)(q[10] >> 32); uint64_t name_addr = q[11];
+    if (flags & ~0x3FULL) return -22;
+    if (!!name_size != !!name_addr || build_id_size) return -22;   /* (no build ids here) */
+    if (!handle->image || !image_live(handle)) return -3;
+    uint64_t out[8]; KPATH(name, -12);
+    int error = space_map_query(handle->image, addr, flags & 0x10, (unsigned)(flags & 15), flags & 0x20, out, name, FAT32_PATH_MAX); if (error) return error;
+    q[3] = out[0]; q[4] = out[1]; q[5] = out[2]; q[6] = 4096; q[7] = out[3]; q[8] = out[4];
+    q[9] = out[5] | out[6] << 32;   /* dev_major, dev_minor */
+    uint32_t length = name[0] ? (uint32_t)strlen(name) + 1 : 0;
+    if (name_size) {
+        if (length > name_size) return -36;
+        if (length && (!accessible(name_addr, length, true) || copy_to_user((void*)name_addr, name, length))) return -14;
+    }
+    q[10] = length;   /* vma_name_size out, build_id_size 0 */
+    return copy_to_user((void*)argument, q, 104) ? -14 : 0;
+}
+bool proc_handle_link_itself(struct proc_handle* handle) { return handle && handle->link_itself; }   /* abi3b (mount.c) */
 /* setns(2) on an opened /proc/PID/ns/<type> file: the namespace bound at open (namespaces.c checks and installs). */
 int proc_setns(struct proc_handle* handle, uint64_t nstype) {
     switch (handle->node.kind) {
-    case NS_USER: return handle->space ? namespace_setns(0x10000000UL, 0, handle->space, NULL, nstype) : -22;
+    case NS_USER: return handle->space && !handle->link_itself ? namespace_setns(0x10000000UL, 0, handle->space, NULL, nstype) : -22;
     case NS_PID: case NS_CHILDREN: return namespace_setns(0x20000000UL, 0, NULL, handle->pid_space, nstype);
     case NS_NET: return namespace_setns(0x40000000UL, handle->ns_slot, NULL, NULL, nstype);
     case NS_IPC: return namespace_setns(0x08000000UL, handle->ns_slot, NULL, NULL, nstype);
@@ -459,7 +516,64 @@ int proc_setns(struct proc_handle* handle, uint64_t nstype) {
     default: return -22;
     }
 }
+/* abi3b: nsfs ioctls on an opened /proc/PID/ns/<type> (Linux ns_ioctl): NS_GET_NSTYPE, NS_GET_OWNER_UID (user namespaces;
+ * others EINVAL), NS_GET_MNTNS_ID (mount namespaces: the id statmount reports), NS_GET_PARENT (pid and user namespaces;
+ * others EINVAL) and NS_GET_USERNS: a new descriptor when the answer is the caller's own namespace or (pid) one below it,
+ * EPERM when it lies outside what the caller may see (an ancestor, or the initial namespace's absent parent). */
+struct user_namespace* namespace_parent_of(struct user_namespace* space);
+uint32_t namespace_owner_uid(struct user_namespace* space);
+int kernel_open_path(char* path, uint64_t flags, uint64_t mode);
+static int64_t open_ns_file(const char* text) { KPATH(path, -12); strcpy(path, text); return kernel_open_path(path, 0x80000, 0); }   /* O_RDONLY|O_CLOEXEC */
+static int64_t user_ns_answer(struct user_namespace* answer) {
+    struct user_namespace* own = credentials_namespace(credentials_current());
+    if (!answer) return -1;   /* the initial namespace has no parent: EPERM */
+    for (struct user_namespace* s = own; s; s = namespace_parent_of(s)) if (s == answer && s != own) return -1;   /* an ancestor of the caller's */
+    if (answer == own) return open_ns_file("/proc/self/ns/user");
+    return -1;   /* (a namespace below the caller's without a task to name it here: EPERM) */
+}
+static int64_t owner_answer(struct user_namespace* owner) {   /* a recorded owner (NULL: the initial namespace) */
+    struct user_namespace* own = credentials_namespace(credentials_current());
+    return user_ns_answer(owner ? owner : namespace_parent_of(own) ? NULL : own);
+}
+int64_t proc_ns_ioctl(struct proc_handle* handle, uint64_t command, uint64_t argument) {
+    enum kind k = handle->node.kind;
+    if (!namespace_node(k) || handle->link_itself) return -25;   /* ENOTTY */
+    uint64_t type = k == NS_USER ? 0x10000000ULL : k == NS_PID || k == NS_CHILDREN ? 0x20000000ULL : k == NS_NET ? 0x40000000ULL : k == NS_IPC ? 0x08000000ULL : ns_classes[extra_ns(k)].flag;
+    switch (command) {
+    case 0xB703: return (int64_t)type;                                   /* NS_GET_NSTYPE */
+    case 0xB704:                                                         /* NS_GET_OWNER_UID */
+        if (k != NS_USER || !handle->space) return -22;
+        if (!accessible(argument, 4, true)) return -14;
+        return uput32(argument, credentials_visible_id(namespace_owner_uid(handle->space), false)) ? -14 : 0;
+    case 0x8008B705:                                                     /* NS_GET_MNTNS_ID */
+        if (k != NS_MNT || !handle->extra) return -22;
+        if (!accessible(argument, 8, true)) return -14;
+        return uput64(argument, mntns_inode(handle->extra)) ? -14 : 0;
+    case 0xB702:                                                         /* NS_GET_PARENT */
+        if (k == NS_USER) return user_ns_answer(namespace_parent_of(handle->space));
+        if (k == NS_PID || k == NS_CHILDREN) {
+            struct pid_namespace* space = handle->pid_space; if (!space) return -22;
+            struct pid_namespace *parent = space->parent, *own = task_pid_namespace();
+            if (!parent) return -1;
+            struct pid_namespace* p = parent; while (p && p != own) p = p->parent;
+            if (!p) return -1;                                           /* above the caller's namespace: EPERM (Linux pidns_get_parent) */
+            if (parent == own) return open_ns_file("/proc/self/ns/pid");
+            if (!parent->init) return -1;
+            char text[48] = "/proc/", number[24]; number64(parent->init, number); strcat(text, number); strcat(text, "/ns/pid");   /* (its init, numbered in the caller's view) */
+            return open_ns_file(text);
+        }
+        return -22;
+    case 0xB701:                                                         /* NS_GET_USERNS: the owning user namespace */
+        if (k == NS_USER) return user_ns_answer(namespace_parent_of(handle->space));
+        if ((k == NS_PID || k == NS_CHILDREN) && handle->pid_space) return user_ns_answer(handle->pid_space->owner);
+        if (handle->ns_kind >= 0) return owner_answer(nsobj_owner((unsigned)handle->ns_kind, handle->ns_slot));
+        if (handle->extra) return owner_answer(ns_classes[handle->extra_class].owner(handle->extra));
+        return -22;
+    }
+    return -25;
+}
 int proc_stat(struct proc_handle* handle, struct linux_stat* stat) {
+    if (handle->link_itself) return fill_stat(handle->node, false, stat);   /* abi3b: O_PATH|O_NOFOLLOW - the link */
     if (handle->extra) {
         memset(stat, 0, sizeof(*stat)); stat->dev = 8; stat->ino = ns_classes[handle->extra_class].inode(handle->extra);
         stat->mode = 0100444; stat->nlink = 1; stat->block_size = 4096;
@@ -481,6 +595,10 @@ int proc_stat(struct proc_handle* handle, struct linux_stat* stat) {
         stat->uid = credentials_visible_id(0, false); stat->gid = credentials_visible_id(0, true); return 0;
     }
     return fill_stat(handle->node, true, stat);
+}
+bool proc_handle_link(struct proc_handle* handle) {   /* kernel.c: readlinkat(fd, "") */
+    struct node node = handle->node; struct linux_stat st;
+    return handle->link_itself || (node.kind == SYSFS && !sysfs_stat(node.fd, &st) && (st.mode & 0170000) == 0120000);
 }
 static int copy_text(const char* text, unsigned length, uint64_t* skip, uint64_t address, uint64_t capacity, uint64_t* copied) {
     if (*skip >= length) { *skip -= length; return 0; }
@@ -539,6 +657,7 @@ int64_t proc_read(struct proc_handle* handle, uint64_t address, uint64_t count, 
     if (kind == SYSFS) return sysfs_read(handle->node.fd, address, count, offset);
     if (kind == CGROUPFS) return cgroupfs_read(handle->node.fd, handle->node.tid, address, count, offset);
     if (directory(kind)) return -21;
+    if (handle->mounts) handle->mount_event = mntns_event(handle->mounts);   /* abi3b: a read clears EPOLLPRI */
     if (kind == EXT_FILE || kind == EXT_TASK)
         return procext_read(kind == EXT_TASK, handle->node.fd & ~EXT_THREAD, handle->node.tid, (handle->node.fd & EXT_THREAD) != 0, address, count, offset);
     if (kind != UID_MAP && kind != GID_MAP && kind != SETGROUPS && kind != FDINFO && kind != CPUINFO && kind != MEMINFO && kind != RESOLV) return -22;
@@ -670,7 +789,7 @@ int proc_readlink(const char* path, char* result, unsigned capacity) {
     struct node node; int error = resolve(path, false, &node); if (error) return error;
     if (node.kind == SYSFS) return sysfs_readlink(node.fd, result, capacity);
     if (node.kind == CGROUPFS) return -22;
-    char text[512], value[24]; text[0] = 0;
+    KPATH(text, -12); char value[24];   /* abi3b: /proc/PID/exe, cwd, root name PATH_MAX paths */
     if (extra_ns(node.kind) >= 0) {
         if (!task_credentials(node.tid)) return -2;
         const struct ns_class* c = &ns_classes[extra_ns(node.kind)];
@@ -692,7 +811,7 @@ int proc_readlink(const char* path, char* result, unsigned capacity) {
     } else if (node.kind == EXE) {
         const char* name = task_executable(node.tid); if (!name) return -2; strcpy(text, filesystem_visible_path(name));
         if (task_executable_deleted(node.tid)) {
-            if (strlen(text) + 10 >= sizeof(text)) return -36;
+            if (strlen(text) + 10 >= FAT32_PATH_MAX) return -36;
             strcat(text, " (deleted)");
         }
     } else if (node.kind == CWD_LINK || node.kind == ROOT_LINK) {

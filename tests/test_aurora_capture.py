@@ -3,10 +3,9 @@
 
 python -I tests/test_aurora_capture.py [WORK] [--disk DESKTOP64.img] [--tcg] [--smp N[,M]]
 
-The desktop disk (a writable copy; see AGENT_COMMON) gets out/desktop.elf, aurora-app, /bin/capturetest and the same
+A qcow2 overlay on the desktop disk (which is only read) gets out/desktop.elf, aurora-app, /bin/capturetest and the same
 program as /bin/capturetest-denied, and ~/.aurora/screen-capture.conf allowing /bin/capturetest (System Settings >
-Privacy > Screen Recording), then boots through a qcow2 overlay with "/bin/capturetest suite" as the desktop's
-application, once per CPU count:
+Privacy > Screen Recording), and boots with "/bin/capturetest suite" as the desktop's application, once per CPU count:
   * the capture globals are visible only to allowed programs (another executable, or the allowed one with LD_PRELOAD,
     does not see them);
   * output sessions: constraints, the first frame immediately with full damage, then frames that wait for damage and
@@ -25,7 +24,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
 import desk_vm  # noqa: E402
-import aurora_vm  # noqa: E402
+import overlay_stage  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 argv = sys.argv[1:]
@@ -41,13 +40,14 @@ def check(name, ok, detail=''):
     checks.append((name, bool(ok))); print('%s %s%s' % ('PASS' if ok else 'FAIL', name, '' if ok else '  (%s)' % str(detail)[:400]), flush=True)
 
 
-STAGED = ['bin/capturetest', 'bin/capturetest-denied', 'home/nexus/.aurora/screen-capture.conf']
-aurora_vm.stage(DISK, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'bin/capturetest': OUT / 'capture_user.elf',
-                       'bin/capturetest-denied': OUT / 'capture_user.elf', 'nexus/desktop.args': '--aurora\n/bin/capturetest\nsuite\n',
-                       'home/nexus/.aurora/screen-capture.conf': '# System Settings > Privacy > Screen Recording\nallow=/bin/capturetest\n'})
-try:
-    for smp in SMPS:
-        vm = desk_vm.DeskVm(WORK / ('smp%d' % smp), DISK, heads=1, accel=ACCEL, smp=smp, usb=True, vnc_heads=[])
+FILES = {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'bin/capturetest': OUT / 'capture_user.elf',
+         'bin/capturetest-denied': OUT / 'capture_user.elf', 'nexus/desktop.args': b'--aurora\n/bin/capturetest\nsuite\n',
+         'home/nexus/.aurora/screen-capture.conf': b'# System Settings > Privacy > Screen Recording\nallow=/bin/capturetest\n'}
+stage_dir = WORK / 'stage'; stage_dir.mkdir(parents=True, exist_ok=True)
+for smp in SMPS:
+    overlay = stage_dir / ('smp%d.qcow2' % smp); overlay.unlink(missing_ok=True); overlay_stage.stage(DISK, overlay, FILES)   # the disk itself is only read
+    try:
+        vm = desk_vm.DeskVm(WORK / ('smp%d' % smp), DISK, heads=1, accel=ACCEL, smp=smp, usb=True, vnc_heads=[], overlay=overlay)
         try:
             vm.wait(r'\[64\] AURORA READY', seconds=300)
             result = vm.wait(r'\[64\] CAPTEST RESULT (PASS|FAIL)[^\n]*', seconds=300, fail=None)
@@ -65,9 +65,8 @@ try:
             check('smp%d: no kernel or user fault' % smp, 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])
         finally:
             vm.close()
-finally:
-    # the desk disk is shared by the desk tests: leave nothing of this test behind
-    aurora_vm.module('capture_fatput', ROOT / 'userland/fatput.py').edit(['fatput', str(DISK), *[x for p in STAGED for x in ('rm', p)]])
+    finally:
+        overlay.unlink(missing_ok=True)
 ok = checks and all(c[1] for c in checks)
 print('RESULT', 'PASS' if ok else 'FAIL', len(checks), 'checks', flush=True)
 sys.exit(0 if ok else 1)

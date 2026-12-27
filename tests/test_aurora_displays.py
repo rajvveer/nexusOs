@@ -169,6 +169,7 @@ try:
     vm.wait(r'AURORA OUTPUTS CHANGED', mark, seconds=30)
     lay = layout(vm, mark); assert lay['Virtual-1']['mirror'] == '-' and lay['Virtual-1']['pos'] == (1024, 0), lay
     track(vm, lay)
+    win.update(0)   # (moved up: the window is taller than this display's free area)
     results['extend'] = 'Virtual-1 extended again, right of Virtual-2'
     # a resolution change that is kept, then one that reverts by itself
     vm.wait(r'SETTINGS LAYOUT Virtual-1 x=', mark, seconds=30); time.sleep(.5)

@@ -510,6 +510,7 @@ static void orderly_step(void) {
         orderly_signal(9, false); memory_file_writeback(true, 0, ~0ULL);
         orderly_stage = 2; orderly_at = native_clock_ns(); orderly_signal(15, true);
         say("[64] POWER ORDERLY: applications ended, stopping init\n");
+        if (!task_handles_signal(1, 15)) { orderly_stage = 3; orderly_signal(9, true); }   /* an init that does not handle SIGTERM takes no notice of it */
     } else if (orderly_stage == 2 && elapsed > (urgent ? 3000000000ULL : 10000000000ULL)) {
         orderly_stage = 3; orderly_signal(9, true);
     }

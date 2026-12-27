@@ -22,6 +22,7 @@ void uts_ns_put(struct uts_ns* ns) {
     kfree(ns, sizeof(*ns));
 }
 uint64_t uts_ns_inode(struct uts_ns* ns) { return (ns ? ns : &init_uts)->inode; }
+struct user_namespace* uts_ns_owner(struct uts_ns* ns) { return ns ? ns->owner : NULL; }   /* NS_GET_USERNS (proc.c); NULL: the initial one */
 struct uts_ns* uts_ns_new(struct uts_ns* from, int* error) {   /* CLONE_NEWUTS: a copy owned by the caller's user namespace */
     struct uts_ns* ns = kalloc(sizeof(*ns)); if (!ns) { *error = -12; return NULL; }
     if (!from) from = &init_uts;
