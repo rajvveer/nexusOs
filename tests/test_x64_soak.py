@@ -104,7 +104,8 @@ def stage():
     (files / 'login.conf').write_bytes(b'autologin=1\nlock_after=0\nlock_on_sleep=0\n')
     puts = [(OUT / 'desktop.elf', 'sbin/init'), (OUT / 'aurora_app.elf', 'bin/aurora-app'), (files / 'desktop.args', 'nexus/desktop.args'),
             (files / 'login.conf', 'home/nexus/.aurora/login.conf')]
-    puts += [(soak / name, 'nexus/soak/' + name) for name in ('soak.sh', 'stressng.sh', 'video.html', 'canvas.html', 'storage.html')]
+    for name in ('soak.sh', 'stressng.sh', 'video.html', 'canvas.html', 'storage.html'):   # LF: git checks them out with CRLF on Windows, bash stops at the first function
+        (files / name).write_bytes((soak / name).read_bytes().replace(b'\r\n', b'\n')); puts.append((files / name, 'nexus/soak/' + name))
     (files / 'pstore.bin').write_bytes(bytes(128 * 1024)); puts.append((files / 'pstore.bin', 'nexus/crash/pstore.bin'))   # the crash log, opted in
     if args.program == 'stressng': puts += stress_files(files)
     x64_overlay.stage(BASE, overlay, puts)
@@ -206,6 +207,7 @@ def main():
         if (WORK / 'overlay.qcow2').stat().st_size > (3 << 30):   # disk budget of the run folder (4 GB cap)
             note('overlay.qcow2 passed 3 GiB: stopping the soak (disk budget)'); stats['stopped_for_disk'] = True; break
         if gap > 600 and asleep_since is None: note(f'HANG: no heartbeat for {gap:.0f} s'); break
+        if not beats and gap > 300: note('no heartbeat at all: the session program did not start (serial.log)'); break
         now = time.time()
         if next_sleep and now >= next_sleep and 'AURORA READY' in log:
             next_sleep = now + args.suspend_every * 60; before = len(log)

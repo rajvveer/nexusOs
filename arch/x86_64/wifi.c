@@ -10,6 +10,8 @@
  * action frames reach it as NL80211_CMD_FRAME) and NL80211_CMD_FRAME transmissions; the kernel beacons from hostapd's
  * template (inserting the TIM element), keeps the station table and keys, and bridges data between associated
  * stations and the interface. Robust management frames are CCMP-protected to MFP peers (BIP for group addressed).
+ * Received frames: fragments are dropped (no reassembly; a part is never taken for a frame), and a peer that has had a
+ * key neither gets nor delivers data in clear. A key that is installed a second time keeps its packet numbers.
  * Everything runs under the BKL (syscalls and the network poll). */
 #include "wifi.h"
 #include "mt7922station.h"
@@ -708,6 +710,8 @@ int wifi_set_key(struct wifi_vif* v, const uint8_t* addr, unsigned index, uint32
     if (group_mgmt && (pairwise || index < 4 || index > 5)) return -22;
     if (!group_mgmt && !pairwise && (index < 1 || index > 3)) return -22;
     struct wifi_key* k = key_slot(v, addr, index, pairwise, true); if (!k) return -2;
+    if (pairwise) peer_of(v, addr)->encrypted = true;
+    if (k->set && k->cipher == cipher && k->index == index && !memcmp(k->key, key, key_len)) return 0;   /* the same key again: starting its packet numbers over would repeat nonces and take replays (KRACK; mac80211 does nothing either) */
     memset(k, 0, sizeof(*k)); k->set = true; k->cipher = cipher; k->index = (uint8_t)index; k->mic_len = (uint8_t)mic;
     memcpy(k->key, key, key_len); k->rounds = (uint8_t)aes_expand(k->rk, key, key_len);
     uint64_t rsc = 0; for (unsigned i = 0; i < seq_len && i < 6; i++) rsc |= (uint64_t)seq[i] << (8 * i);
@@ -740,6 +744,13 @@ static unsigned data_frame(struct wifi_vif* v, const uint8_t* eth, unsigned leng
     memcpy(f + 24, rfc1042, 6); memcpy(f + 30, eth + 12, 2); memcpy(f + 32, eth + 14, length - 14);
     (void)v; return 32 + length - 14;
 }
+static bool key_missing(const struct wifi_station* s) { return s->encrypted && !s->ptk.set; }   /* between two keys: only the control port may go in clear (mac80211 WLAN_STA_USES_ENCRYPTION) */
+/* The key of a group addressed frame, NULL in an open BSS; false: there is none, and a station with a key would get it in clear. */
+static bool group_key(struct wifi_vif* v, struct wifi_key** key) {
+    *key = v->default_key >= 1 && v->default_key <= 3 && v->gtk_tx[v->default_key].set ? &v->gtk_tx[v->default_key] : NULL;
+    for (unsigned i = 0; i < WIFI_STA_MAX && !*key; i++) if (v->stations[i].used && v->stations[i].encrypted) return false;
+    return true;
+}
 static int data_send(struct wifi_vif* v, unsigned n, struct wifi_key* key, struct wifi_station* peer) {
     if (key && key->set) n = pkt_protect(key, tx_buffer, n);
     int e = radio_tx(v, tx_buffer, n, 0);
@@ -753,7 +764,7 @@ static int wlan_xmit(struct netdev* dev, const void* data, unsigned length) {
     if (v->iftype == NL80211_IFTYPE_STATION) {
         if (v->sme != WIFI_ASSOCIATED) { dev->stats.tx_dropped++; return 0; }
         bool control = proto == v->control_port_ethertype;
-        if (!control && !(v->ap.flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED))) { dev->stats.tx_dropped++; return 0; }
+        if (!control && (!(v->ap.flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED)) || key_missing(&v->ap))) { dev->stats.tx_dropped++; return 0; }
         if (v->radio->scanning && v->radio->freq != v->freq) { dev->stats.tx_dropped++; return 0; }   /* off channel */
         unsigned n = data_frame(v, eth, length, v->bssid, dev->addr, eth, true); if (!n) { dev->stats.tx_dropped++; return 0; }
         bool plain = control && v->control_port_no_encrypt;
@@ -762,13 +773,12 @@ static int wlan_xmit(struct netdev* dev, const void* data, unsigned length) {
     if (v->iftype != NL80211_IFTYPE_AP || !v->ap_started) { dev->stats.tx_dropped++; return 0; }
     if (group_addr(eth)) {
         unsigned n = data_frame(v, eth, length, eth, dev->addr, eth + 6, false); if (!n) return 0;
-        struct wifi_key* k = v->default_key >= 1 && v->default_key <= 3 ? &v->gtk_tx[v->default_key] : NULL;
-        if (!k || !k->set) { bool any = false; for (unsigned i = 0; i < WIFI_STA_MAX; i++) if (v->stations[i].used && v->stations[i].ptk.set) any = true; if (any) { dev->stats.tx_dropped++; return 0; } k = NULL; }
+        struct wifi_key* k; if (!group_key(v, &k)) { dev->stats.tx_dropped++; return 0; }
         return data_send(v, n, k, NULL);
     }
     struct wifi_station* s = wifi_station_find(v, eth);
     if (!s || !(s->flags & STA_BIT(NL80211_STA_FLAG_ASSOCIATED))) { dev->stats.tx_dropped++; return 0; }
-    if (proto != ETH_P_PAE && !(s->flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED))) { dev->stats.tx_dropped++; return 0; }
+    if (proto != ETH_P_PAE && (!(s->flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED)) || key_missing(s))) { dev->stats.tx_dropped++; return 0; }
     unsigned n = data_frame(v, eth, length, eth, dev->addr, eth + 6, false); if (!n) { dev->stats.tx_dropped++; return 0; }
     return data_send(v, n, &s->ptk, s);
 }
@@ -790,8 +800,8 @@ static void data_rx(struct wifi_vif* v, uint8_t* f, unsigned length, const struc
     } else return;
     unsigned subtype = f[0] >> 4;
     if (subtype & 4) return;                                                         /* null data (no payload) */
-    unsigned h = hdr_len(f);
-    if (f[1] & 0x40) {
+    unsigned h = hdr_len(f); bool clear = !(f[1] & 0x40);
+    if (!clear) {
         struct wifi_key* k = NULL;
         if (length < h + 8) return;
         if (!group_addr(a1)) k = peer->ptk.set ? &peer->ptk : NULL;
@@ -801,7 +811,7 @@ static void data_rx(struct wifi_vif* v, uint8_t* f, unsigned length, const struc
     if (length < h + 8 || memcmp(f + h, rfc1042, 6)) { v->dev->stats.rx_dropped++; return; }
     uint16_t proto = (uint16_t)(f[h + 6] << 8 | f[h + 7]);
     bool control = proto == (v->iftype == NL80211_IFTYPE_STATION ? v->control_port_ethertype : ETH_P_PAE);
-    if (!control && !(peer->flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED))) { v->dev->stats.rx_dropped++; return; }
+    if (!control && (!(peer->flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED)) || (clear && peer->encrypted))) { v->dev->stats.rx_dropped++; return; }
     unsigned payload = length - h - 8;
     uint8_t* eth = eth_buffer; memcpy(eth, dst, 6); memcpy(eth + 6, src, 6); eth[12] = f[h + 6]; eth[13] = f[h + 7];
     memcpy(eth + 14, f + h + 8, payload);
@@ -811,9 +821,8 @@ static void data_rx(struct wifi_vif* v, uint8_t* f, unsigned length, const struc
         if (group_addr(dst) || (other && other != peer)) {
             unsigned n = data_frame(v, eth, payload + 14, dst, v->dev->addr, src, false);
             if (n) {
-                if (other) { if (other->flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED)) data_send(v, n, &other->ptk, other); return; }
-                struct wifi_key* k = v->default_key >= 1 && v->default_key <= 3 && v->gtk_tx[v->default_key].set ? &v->gtk_tx[v->default_key] : NULL;
-                data_send(v, n, k, NULL);
+                if (other) { if ((other->flags & STA_BIT(NL80211_STA_FLAG_AUTHORIZED)) && !key_missing(other)) data_send(v, n, &other->ptk, other); return; }
+                struct wifi_key* k; if (group_key(v, &k)) data_send(v, n, k, NULL);
             }
         }
     }
@@ -893,10 +902,13 @@ void wifi_rx(struct wifi_radio* r, const uint8_t* frame, unsigned length, const 
         struct wifi_vif* v = vi ? r->vif2 : r->vif;
         if (!v || !v->dev || !(v->dev->flags & IFF_UP)) continue;
         if (v->iftype == NL80211_IFTYPE_MONITOR) { monitor_tap(v, frame, length, st); continue; }
+        unsigned type = (frame[0] >> 2) & 3; if (type != 0 && type != 2) continue;   /* management and data */
+        if ((frame[1] & 0x04) || (frame[22] & 0x0F)) {                               /* More Fragments, or a later fragment (CVE-2020-26142) */
+            if (!memcmp(frame + 4, v->dev->addr, 6)) v->dev->stats.rx_dropped++;
+            continue;
+        }
         uint8_t* f = rx_buffer; memcpy(f, frame, length);                            /* a per-vif copy (decrypt is in place) */
-        unsigned type = (f[0] >> 2) & 3;
-        if (type == 0) mgmt_rx(v, f, length, st);
-        else if (type == 2) data_rx(v, f, length, st);
+        if (type == 0) mgmt_rx(v, f, length, st); else data_rx(v, f, length, st);
     }
 }
 void wifi_tx_status(struct wifi_radio* r, uint64_t cookie, bool acked) {

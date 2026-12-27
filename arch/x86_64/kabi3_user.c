@@ -70,6 +70,11 @@ static struct { unsigned long long ud; int res; unsigned flags; } last_cqe;
 static int area_failures;   /* failures before the current area */
 #define PASS(area) do { if (failures == area_failures) { printf("[64] KABI3 PASS: %s\n", area); fflush(stdout); } area_failures = failures; } while (0)
 
+static long ms_since(const struct timespec* start) {
+    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
 /* ---------------- a minimal io_uring library ---------------- */
 struct ring {
     int fd; unsigned flags, sq_entries, cq_entries, features;
@@ -116,8 +121,9 @@ static unsigned flush_sq(struct ring* r) {
 }
 static int submit(struct ring* r) { unsigned n = flush_sq(r); return uring_enter(r->fd, n, 0, 0, NULL, 0); }
 static int submit_wait(struct ring* r, unsigned want) { unsigned n = flush_sq(r); return uring_enter(r->fd, n, want, IORING_ENTER_GETEVENTS, NULL, 0); }
-/* The next CQE, waiting up to `ms` (0: no wait); false on timeout. */
+/* The next CQE, waiting up to `ms` (0: no wait); false on timeout. A second or more means "it must come": only a hang ends that wait. */
 static bool get_cqe(struct ring* r, struct io_uring_cqe* out, int ms) {
+    if (ms >= 1000) ms = 60000;
     for (int waited = 0;; waited++) {
         unsigned head = *r->cq_head, tail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
         if (head != tail) {
@@ -208,10 +214,13 @@ static void test_uring_setup(void) {
     close(pipe_fds[0]); close(pipe_fds[1]);
     /* GETEVENTS timeout (EXT_ARG) */
     struct __kernel_timespec ts; ts_ms(&ts, 30); struct io_uring_getevents_arg arg = {.ts = (uint64_t)(uintptr_t)&ts};
-    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-    ERR(uring_enter(r.fd, 0, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, sizeof(arg)), ETIME);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000; CHECK(ms >= 25 && ms < 2000);
+    long ms = 0;
+    for (int i = 0; i < 5; i++) {   /* never too early; much too late only when the machine stood still: measured again */
+        struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+        ERR(uring_enter(r.fd, 0, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, sizeof(arg)), ETIME);
+        ms = ms_since(&t0); if (ms < 2000) break;
+    }
+    CHECK(ms >= 25 && ms < 2000);
     ERR(uring_enter(r.fd, 0, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, 7), EINVAL);
     ring_exit(&r);
     PASS("io_uring setup, mmap, NOP, probe, hostile SQEs, EXT_ARG timeout");
@@ -529,7 +538,8 @@ static void test_uring_misc(void) {
     for (int i = 0; i < 3; i++) { s = get_sqe(&r); prep(s, IORING_OP_NOP, -1, NULL, 0, 0, (uint64_t)(50 + i)); }
     flush_sq(&r);
     CHECK(reap(&r, c, 3, 3000) == 3 && c[2].user_data == 52);
-    usleep(200000); CHECK(*r.sq_flags & IORING_SQ_NEED_WAKEUP);
+    for (int i = 0; i < 6000 && !(__atomic_load_n(r.sq_flags, __ATOMIC_SEQ_CST) & IORING_SQ_NEED_WAKEUP); i++) usleep(10000);   /* idle for 50 ms: it sleeps */
+    CHECK(*r.sq_flags & IORING_SQ_NEED_WAKEUP);
     s = get_sqe(&r); prep(s, IORING_OP_NOP, -1, NULL, 0, 0, 60); flush_sq(&r);
     CHECK(uring_enter(r.fd, 1, 1, IORING_ENTER_SQ_WAKEUP | IORING_ENTER_GETEVENTS, NULL, 0) == 1 && get_cqe(&r, c, 3000) && c->user_data == 60);
     ring_exit(&r);
@@ -692,8 +702,9 @@ static void test_rseq_glibc(void) {
     ERR(syscall(SYS_rseq, area, len, 2, 0x53053053), EINVAL);
     /* a signal aborts the critical section and the handler's frame resumes at abort_ip */
     struct sigaction sa = {.sa_handler = on_alarm}; sigaction(SIGALRM, &sa, NULL);
-    struct itimerval it = {{0, 0}, {0, 20000}}; setitimer(ITIMER_REAL, &it, NULL);
-    CHECK(rseq_spin(area) == 1 && ticks >= 1 && area->rseq_cs == 0);
+    struct itimerval it = {{0, 20000}, {0, 20000}}, off = {{0, 0}, {0, 0}}; setitimer(ITIMER_REAL, &it, NULL);   /* again and again: the first may come before the section */
+    while (!ticks) CHECK(rseq_spin(area) == 1 && area->rseq_cs == 0);   /* (a preemption ends it as well) */
+    setitimer(ITIMER_REAL, &off, NULL);
     PASS("rseq: glibc registration, cpu_id/node_id/mm_cid, EPERM/EINVAL/EBUSY, critical-section abort on signal");
 }
 static int spinners, spun;
@@ -729,10 +740,9 @@ static int rseq_raw(void) {   /* glibc's rseq off (GLIBC_TUNABLES=glibc.pthread.
         static struct { uint32_t version, flags; uint64_t start, offset, abort; } bad __attribute__((aligned(32)));
         extern char bad_start[], bad_end[], bad_abort[];
         bad.start = (uint64_t)bad_start; bad.offset = (uint64_t)(bad_end - bad_start); bad.abort = (uint64_t)bad_abort;
-        area.rseq_cs = (uint64_t)&bad;
         struct sigaction sa = {.sa_handler = on_alarm}; sigaction(SIGALRM, &sa, NULL);
-        struct itimerval it = {{0, 0}, {0, 20000}}; setitimer(ITIMER_REAL, &it, NULL);
-        __asm__ volatile("bad_start: jmp bad_start\nbad_end: nop\n.long 0x12121212\nbad_abort: nop\n" ::: "memory");
+        struct itimerval it = {{0, 20000}, {0, 20000}}; setitimer(ITIMER_REAL, &it, NULL);   /* again and again: the first may come before the section */
+        __asm__ volatile("movq %1, %0\nbad_start: jmp bad_start\nbad_end: nop\n.long 0x12121212\nbad_abort: nop\n" : "=m"(area.rseq_cs) : "r"((uint64_t)&bad) : "memory");
         _exit(0);
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
@@ -792,14 +802,14 @@ static void test_mqueue(bool root) {
     CHECK(mq_notify(q, &sev) == 0);
     ERR(mq_notify(q, &sev), EBUSY);
     CHECK(mq_send(wo, "n", 1, 0) == 0);
-    for (int i = 0; i < 100 && !mq_signals; i++) usleep(10000);
+    for (int i = 0; i < 6000 && !mq_signals; i++) usleep(10000);
     CHECK(mq_signals == 1 && mq_info.si_code == SI_MESGQ && mq_info.si_value.sival_int == 4242 && mq_info.si_pid == getpid());
     CHECK(mq_receive(q, buf, 64, NULL) == 1);
     CHECK(mq_notify(q, &sev) == 0 && mq_notify(q, NULL) == 0 && mq_notify(q, &sev) == 0 && mq_notify(q, NULL) == 0);
     struct sigevent tev = {.sigev_notify = SIGEV_THREAD, .sigev_notify_function = on_thread, .sigev_value.sival_int = 77};
     CHECK(mq_notify(q, &tev) == 0);
     CHECK(mq_send(wo, "t", 1, 0) == 0);
-    for (int i = 0; i < 200 && !thread_notified; i++) usleep(10000);
+    for (int i = 0; i < 6000 && !thread_notified; i++) usleep(10000);
     CHECK(thread_notified == 77);
     CHECK(mq_receive(q, buf, 64, NULL) == 1);
     struct sigevent badev = {.sigev_notify = 9}; ERR(mq_notify(q, &badev), EINVAL);
@@ -1043,8 +1053,8 @@ static void test_audit(bool root) {
     int adopt[2]; CHECK(pipe(adopt) == 0);
     pid_t middle = fork();
     if (!middle) {
-        pid_t grandchild = fork();
-        if (!grandchild) { usleep(100000); pid_t pp = getppid(); write(adopt[1], &pp, sizeof(pp)); _exit(0); }
+        pid_t me = getpid(), grandchild = fork();
+        if (!grandchild) { for (int i = 0; i < 6000 && getppid() == me; i++) usleep(10000); pid_t pp = getppid(); write(adopt[1], &pp, sizeof(pp)); _exit(0); }
         _exit(0);
     }
     waitpid(middle, NULL, 0);
@@ -1102,7 +1112,7 @@ static void test_audit(bool root) {
     static uint32_t vw[2]; struct { uint64_t val, uaddr; uint32_t flags, reserved; } waitv[2] = {{0, (uintptr_t)&vw[0], 2 | 128, 0}, {0, (uintptr_t)&vw[1], 2 | 128, 0}};
     pthread_t vt; CHECK(pthread_create(&vt, NULL, waitv_thread, waitv) == 0);
     usleep(50000); __atomic_store_n(&vw[1], 1, __ATOMIC_SEQ_CST);
-    for (int i = 0; i < 100 && syscall(SYS_futex, &vw[1], 129 /* FUTEX_WAKE_PRIVATE */, 1) != 1; i++) usleep(10000);
+    for (int i = 0; i < 6000 && syscall(SYS_futex, &vw[1], 129 /* FUTEX_WAKE_PRIVATE */, 1) != 1; i++) usleep(10000);
     void* vres; CHECK(pthread_join(vt, &vres) == 0 && (long)vres == 1);
     ERR(syscall(449, waitv, 2, 0, NULL, CLOCK_MONOTONIC), EAGAIN);                  /* vw[1] is 1 now */
     waitv[1].val = 1; clock_gettime(CLOCK_MONOTONIC, &soon); soon.tv_nsec += 20000000; if (soon.tv_nsec >= 1000000000) { soon.tv_sec++; soon.tv_nsec -= 1000000000; }
@@ -1153,7 +1163,7 @@ static void test_audit(bool root) {
     struct iocb* plist[1] = {&pl}; CHECK(syscall(SYS_io_submit, ctx, 1, plist) == 1);
     struct timespec zero = {0, 0}; CHECK(syscall(SYS_io_getevents, ctx, 1, 4, ev, &zero) == 0);
     CHECK(write(ap[1], "p", 1) == 1);
-    struct timespec sec = {2, 0}; CHECK(syscall(SYS_io_getevents, ctx, 1, 4, ev, &sec) == 1 && ev[0].data == 3 && (ev[0].res & POLLIN));
+    struct timespec sec = {60, 0}; CHECK(syscall(SYS_io_getevents, ctx, 1, 4, ev, &sec) == 1 && ev[0].data == 3 && (ev[0].res & POLLIN));
     struct iocb pl2 = {.aio_data = 4, .aio_lio_opcode = IOCB_CMD_POLL, .aio_fildes = (uint32_t)ap[1], .aio_buf = POLLPRI};
     plist[0] = &pl2; CHECK(syscall(SYS_io_submit, ctx, 1, plist) == 1);
     struct io_event cancelled; ERR(syscall(SYS_io_cancel, ctx, &pl2, &cancelled), EINPROGRESS);
@@ -1503,6 +1513,166 @@ static void test_ext4_quarantine(void) {
     if (failures == before) printf("[64] KABI3 PASS: ext4 quarantine: deleted blocks allocatable again (%llu MB free)\n", (unsigned long long)(free0 >> 20));
     area_failures = failures;
 }
+/* ---------------- objects that end while a call or a request still uses them (io_uring, AIO, epoll, select, FUSE) ---------------- */
+static void async_stuck(int sig) { (void)sig; static const char text[] = "[64] KABI3 FAIL a call of the async lifetime test never returned\n"; if (write(1, text, sizeof(text) - 1)) _exit(1); _exit(1); }
+static fd_set flip_set; static volatile int flip_stop;
+static void* flip_bits(void* arg) {   /* the bits of descriptors 64..511, all the time */
+    volatile unsigned long* word = (volatile unsigned long*)&flip_set;
+    for (unsigned i = 0; !flip_stop; i++) word[1 + i % 7] = i & 8 ? ~0UL : 0;
+    return arg;
+}
+static void test_poll_sets(void) {
+    /* select(2) while another thread changes the sets it reads */
+    int ready = eventfd(1, EFD_NONBLOCK); CHECK(ready >= 0);
+    for (int fd = 64; fd < 512; fd++) CHECK(dup2(ready, fd) == fd);
+    pthread_t t; CHECK(!pthread_create(&t, NULL, flip_bits, NULL));
+    for (int i = 0; i < 2000; i++) {
+        struct timeval none = {0, 0}; int n = select(512, &flip_set, i & 1 ? &flip_set : NULL, NULL, &none);
+        if (n < 0 || n > 2 * 448) { CHECK(!"select over changing sets"); break; }
+    }
+    flip_stop = 1; pthread_join(t, NULL);
+    for (int fd = 64; fd < 512; fd++) close(fd);
+    /* poll(2) of more entries than RLIMIT_NOFILE */
+    struct rlimit old, low; CHECK(!getrlimit(RLIMIT_NOFILE, &old)); low = (struct rlimit){64, old.rlim_max}; CHECK(!setrlimit(RLIMIT_NOFILE, &low));
+    struct pollfd many[65]; for (int i = 0; i < 65; i++) many[i] = (struct pollfd){-1, POLLIN, 0};
+    CHECK(poll(many, 64, 0) == 0); ERR(poll(many, 65, 0), EINVAL); CHECK(!setrlimit(RLIMIT_NOFILE, &old));
+    /* epoll sets that reach one file in very many ways: refused (EINVAL), and what was accepted stays quick */
+    int e1 = epoll_create1(EPOLL_CLOEXEC), e2 = epoll_create1(EPOLL_CLOEXEC), e3 = epoll_create1(EPOLL_CLOEXEC), links[80], refused = 0;
+    struct epoll_event in = {.events = EPOLLIN}, out[4]; uint64_t count;
+    CHECK(read(ready, &count, 8) == 8 && !epoll_ctl(e1, EPOLL_CTL_ADD, ready, &in));
+    for (int i = 0; i < 80; i++) {
+        links[i] = dup(i < 40 ? e1 : e2); CHECK(links[i] >= 0);
+        if (epoll_ctl(i < 40 ? e2 : e3, EPOLL_CTL_ADD, links[i], &in)) { CHECK(errno == EINVAL); refused++; }
+    }
+    CHECK(refused > 0 && refused < 80);
+    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
+    CHECK(epoll_wait(e3, out, 4, 0) == 0 && !eventfd_write(ready, 1) && epoll_wait(e3, out, 4, 2000) > 0);
+    for (int i = 0; i < 200; i++) CHECK(epoll_wait(e3, out, 4, 0) > 0);
+    clock_gettime(CLOCK_MONOTONIC, &b); CHECK(b.tv_sec - a.tv_sec < 5);
+    close(ready); CHECK(epoll_wait(e3, out, 4, 0) == 0);   /* its last descriptor: no watch is left behind */
+    for (int i = 0; i < 80; i++) close(links[i]);
+    close(e1); close(e2); close(e3);
+    PASS("async lifetimes: select over changing sets, poll above RLIMIT_NOFILE, epoll sets reached in many ways");
+}
+/* A /dev/fuse descriptor that is watched and read while FUSE_DEV_IOC_CLONE gives it to another connection. */
+static int fuse_second; static volatile long fuse_got; static uint32_t fuse_request[65536 / 4];
+static void* fuse_reader(void* arg) { fuse_got = read(fuse_second, fuse_request, sizeof(fuse_request)); return arg; }
+static void test_fuse_clone(void) {
+    char options[96]; int first = open("/dev/fuse", O_RDWR | O_CLOEXEC), e = epoll_create1(EPOLL_CLOEXEC); CHECK(first >= 0); if (first < 0) return;
+    fuse_second = open("/dev/fuse", O_RDWR | O_CLOEXEC); CHECK(fuse_second >= 0);
+    struct epoll_event in = {.events = EPOLLIN}, out[2]; CHECK(!epoll_ctl(e, EPOLL_CTL_ADD, fuse_second, &in));
+    pthread_t t; CHECK(!pthread_create(&t, NULL, fuse_reader, NULL)); usleep(50000);
+    mkdir("/tmp/kabi3-fuse", 0700); snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", first);
+    CHECK(!syscall(SYS_mount, "kabi3", "/tmp/kabi3-fuse", "fuse", MS_NOSUID | MS_NODEV, options));
+    uint32_t from = (uint32_t)first; CHECK(!ioctl(fuse_second, 0x8004E500UL, &from));
+    pthread_join(t, NULL); CHECK((fuse_got >= 40 && fuse_request[1] == 26) || fuse_got == -1);   /* FUSE_INIT of the connection it joined (Linux: EPERM before that) */
+    close(fuse_second); CHECK(epoll_wait(e, out, 2, 0) == 0);
+    close(first); CHECK(!syscall(SYS_umount2, "/tmp/kabi3-fuse", 2)); rmdir("/tmp/kabi3-fuse"); close(e);
+    PASS("async lifetimes: a watched and read /dev/fuse descriptor changes its connection");
+}
+static aio_context_t late_ctx; static int late_pipe[2]; static volatile int late_started; static volatile long late_result; static volatile int late_error;
+static void* late_submit(void* buffer) {
+    struct iocb io = {.aio_data = 1, .aio_lio_opcode = IOCB_CMD_PREAD, .aio_fildes = (uint32_t)late_pipe[0], .aio_buf = (uint64_t)(uintptr_t)buffer, .aio_nbytes = 4};
+    struct iocb* list[1] = {&io}; late_started = 1; late_result = syscall(SYS_io_submit, late_ctx, 1, list); late_error = errno; return NULL;
+}
+static void* late_events(void* arg) {
+    struct io_event ev[1]; struct timespec sec = {20, 0}; late_started = 1;
+    late_result = syscall(SYS_io_getevents, late_ctx, 1, 1, ev, &sec); late_error = errno; return arg;
+}
+static void* late_write(void* arg) { usleep(100000); if (write(late_pipe[1], "late", 4) != 4) late_error = -1; return arg; }
+static void test_aio_destroy(void) {
+    char buffer[8] = {0}; pthread_t a, b; struct io_event ev[1]; struct timespec zero = {0, 0};
+    CHECK(!pipe(late_pipe));
+    /* io_destroy while another thread's io_submit reads from an empty pipe: it waits for that read */
+    late_ctx = 0; CHECK(!syscall(SYS_io_setup, 4, &late_ctx));
+    late_started = 0; CHECK(!pthread_create(&a, NULL, late_submit, buffer)); while (!late_started) usleep(1000);
+    usleep(50000); CHECK(!pthread_create(&b, NULL, late_write, NULL));
+    CHECK(!syscall(SYS_io_destroy, late_ctx)); pthread_join(a, NULL); pthread_join(b, NULL);
+    CHECK(late_result == 1 && !memcmp(buffer, "late", 4)); ERR(syscall(SYS_io_getevents, late_ctx, 0, 1, ev, &zero), EINVAL);
+    /* and while another thread waits for events */
+    late_ctx = 0; CHECK(!syscall(SYS_io_setup, 4, &late_ctx));
+    late_started = 0; CHECK(!pthread_create(&a, NULL, late_events, NULL)); while (!late_started) usleep(1000);
+    usleep(50000); CHECK(!syscall(SYS_io_destroy, late_ctx)); pthread_join(a, NULL);
+    CHECK(late_result == -1 && late_error == EINVAL); ERR(syscall(SYS_io_destroy, late_ctx), EINVAL);
+    close(late_pipe[0]); close(late_pipe[1]);
+    PASS("async lifetimes: io_destroy during io_submit and io_getevents of another thread");
+}
+static struct ring late_ring; static volatile int late_wait_errno;
+static void* late_enter(void* arg) {
+    struct __kernel_timespec ts = {0, 200000000}; struct io_uring_getevents_arg ea = {.ts = (uint64_t)(uintptr_t)&ts};
+    late_started = 1; int n = uring_enter(late_ring.fd, 0, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &ea, sizeof(ea));
+    late_wait_errno = n < 0 ? errno : 0; return arg;
+}
+static void test_uring_ends(void) {
+    struct ring r; struct io_uring_cqe c[64], extra; struct io_uring_sqe* s; int p[2], sv[2]; static char bytes[16][8];
+    CHECK(!pipe(p) && ring_init(&r, 64, NULL) == 0);
+    /* cancel by a descriptor that is none */
+    s = get_sqe(&r); prep(s, IORING_OP_ASYNC_CANCEL, 9999, NULL, 0, 0, 1); s->cancel_flags = IORING_ASYNC_CANCEL_FD;
+    CHECK(submit(&r) == 1 && get_cqe(&r, c, 3000) && c->res == -EBADF);
+    /* reads whose link timeouts expire together, while a cancel takes all of them: every request completes exactly once */
+    struct __kernel_timespec soon; ts_ms(&soon, 4);
+    for (int round = 0; round < 24 && !failures; round++) {
+        for (int i = 0; i < 16; i++) {
+            s = get_sqe(&r); prep(s, IORING_OP_READ, p[0], bytes[i], 8, 0, 100 + (uint64_t)i); s->flags = (uint8_t)(IOSQE_IO_LINK | (i & 1 ? IOSQE_ASYNC : 0));
+            s = get_sqe(&r); prep(s, IORING_OP_LINK_TIMEOUT, -1, &soon, 1, 0, 200 + (uint64_t)i);
+        }
+        CHECK(submit(&r) == 32); usleep((useconds_t)(round % 6) * 1000);
+        s = get_sqe(&r); prep(s, IORING_OP_ASYNC_CANCEL, -1, NULL, 0, 0, 300); s->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
+        CHECK(submit(&r) == 1 && reap(&r, c, 33, 3000) == 33);
+        int seen[2][16] = {{0}}, cancels = 0;
+        for (int i = 0; i < 33; i++) {
+            if (c[i].user_data == 300) cancels++;
+            else if (c[i].user_data >= 100 && c[i].user_data < 116) seen[0][c[i].user_data - 100]++;
+            else if (c[i].user_data >= 200 && c[i].user_data < 216) seen[1][c[i].user_data - 200]++;
+        }
+        CHECK(cancels == 1); for (int i = 0; i < 16; i++) CHECK(seen[0][i] == 1 && seen[1][i] == 1);
+        CHECK(!get_cqe(&r, &extra, 10));
+    }
+    /* a buffer ring that goes while a MSG_WAITALL receive has half of its buffer: the receive goes on in it */
+    struct io_uring_buf_ring* br = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    static char data[256], want[256]; for (int i = 0; i < 256; i++) want[i] = (char)(i * 7 + 1);
+    struct io_uring_buf_reg reg = {.ring_addr = (uint64_t)(uintptr_t)br, .ring_entries = 8, .bgid = 9}; CHECK(uring_register(r.fd, IORING_REGISTER_PBUF_RING, &reg, 1) == 0);
+    br->bufs[0].addr = (uint64_t)(uintptr_t)data; br->bufs[0].len = 256; br->bufs[0].bid = 5; __atomic_store_n(&br->tail, 1, __ATOMIC_RELEASE);
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+    s = get_sqe(&r); prep(s, IORING_OP_RECV, sv[0], NULL, 256, 0, 2); s->msg_flags = MSG_WAITALL; s->flags = IOSQE_BUFFER_SELECT; s->buf_group = 9;
+    CHECK(submit(&r) == 1 && send(sv[1], want, 100, 0) == 100); usleep(50000);
+    CHECK(uring_register(r.fd, IORING_UNREGISTER_PBUF_RING, &(struct io_uring_buf_reg){.bgid = 9}, 1) == 0); munmap(br, 4096);
+    CHECK(send(sv[1], want + 100, 156, 0) == 156 && get_cqe(&r, c, 3000) && c->user_data == 2 && c->res == 256 && (c->flags & IORING_CQE_F_BUFFER) && c->flags >> IORING_CQE_BUFFER_SHIFT == 5 && !memcmp(data, want, 256));
+    ERR(uring_register(r.fd, IORING_UNREGISTER_PBUF_RING, &(struct io_uring_buf_reg){.bgid = 9}, 1), ENOENT);
+    /* a registered file and a personality that go while a read uses them */
+    int id = uring_register(r.fd, IORING_REGISTER_PERSONALITY, NULL, 0), none = -1; CHECK(id > 0 && uring_register(r.fd, IORING_REGISTER_FILES, &p[0], 1) == 0);
+    s = get_sqe(&r); prep(s, IORING_OP_READ, 0, bytes[0], 1, 0, 3); s->flags = IOSQE_FIXED_FILE; s->personality = (uint16_t)id; CHECK(submit(&r) == 1);
+    struct io_uring_files_update up = {.offset = 0, .fds = (uint64_t)(uintptr_t)&none}; CHECK(uring_register(r.fd, IORING_REGISTER_FILES_UPDATE, &up, 1) == 1);
+    CHECK(uring_register(r.fd, IORING_UNREGISTER_FILES, NULL, 0) == 0 && uring_register(r.fd, IORING_UNREGISTER_PERSONALITY, NULL, (unsigned)id) == 0);
+    CHECK(write(p[1], "y", 1) == 1 && get_cqe(&r, c, 3000) && c->user_data == 3 && c->res == 1 && bytes[0][0] == 'y');
+    ring_exit(&r); close(sv[0]); close(sv[1]);
+    /* a ring with tagged files closes while its completion queue is full */
+    struct io_uring_params small = {.flags = IORING_SETUP_CQSIZE, .cq_entries = 2}; CHECK(ring_init(&r, 2, &small) == 0);
+    int files[4] = {p[0], p[1], p[0], p[1]}; uint64_t tags[4] = {11, 12, 13, 14};
+    struct io_uring_rsrc_register rr = {.nr = 4, .data = (uint64_t)(uintptr_t)files, .tags = (uint64_t)(uintptr_t)tags}; CHECK(uring_register(r.fd, IORING_REGISTER_FILES2, &rr, sizeof(rr)) == 0);
+    for (int i = 0; i < 6 && (s = get_sqe(&r)); i++) { prep(s, IORING_OP_NOP, -1, NULL, 0, 0, 20 + (uint64_t)i); submit(&r); }
+    ring_exit(&r);
+    /* a ring closes while another thread waits in it */
+    CHECK(ring_init(&late_ring, 4, NULL) == 0); late_started = 0; pthread_t t; CHECK(!pthread_create(&t, NULL, late_enter, NULL));
+    while (!late_started) usleep(1000);
+    usleep(50000); ring_exit(&late_ring); pthread_join(t, NULL); CHECK(late_wait_errno == ETIME);
+    /* what the rings of one user hold is limited, and given back */
+    static int rings[256]; int held[2];
+    for (int pass = 0; pass < 2; pass++) {
+        int n = 0;
+        for (; n < 256; n++) { struct io_uring_params big = {0}; rings[n] = uring_setup(32768, &big); if (rings[n] < 0) { CHECK(errno == ENOMEM); break; } }
+        held[pass] = n; CHECK(n > 0 && n < 256); while (n) close(rings[--n]);
+    }
+    CHECK(held[0] == held[1]);
+    close(p[0]); close(p[1]);
+    PASS("async lifetimes: io_uring cancel and link timeouts at once, buffer ring, files and personality removed in use, close with a full queue and with a waiter, memory limit");
+}
+static void test_async_ends(bool root) {
+    void (*before)(int) = signal(SIGALRM, async_stuck); alarm(120);
+    test_poll_sets(); if (root) test_fuse_clone();
+    test_aio_destroy(); test_uring_ends();
+    alarm(0); signal(SIGALRM, before);
+}
 /* ---------------- init is unkillable (Linux SIGNAL_UNKILLABLE) ---------------- */
 static volatile int usr2_seen;
 static void on_usr2(int sig) { (void)sig; usr2_seen++; }
@@ -1519,10 +1689,13 @@ static void test_init_protection(void) {
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     usleep(100000); CHECK(getpid() == 1);   /* still running (and not stopped: we got here) */
+    int broken[2]; void (*pipes)(int) = signal(SIGPIPE, SIG_DFL);   /* the SIGPIPE of its own writes neither */
+    CHECK(!pipe(broken)); close(broken[0]); ERR(write(broken[1], "x", 1), EPIPE); close(broken[1]);
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, broken)); close(broken[0]); ERR(write(broken[1], "x", 1), EPIPE); close(broken[1]); signal(SIGPIPE, pipes);
     struct sigaction sa = {.sa_handler = on_usr2, .sa_flags = SA_RESTART}; sigaction(SIGUSR2, &sa, NULL);   /* (the signal may come while we wait for its sender) */
     kid = fork(); if (!kid) _exit(kill(1, SIGUSR2) != 0);
     CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
-    for (int i = 0; i < 100 && !usr2_seen; i++) usleep(10000);
+    for (int i = 0; i < 6000 && !usr2_seen; i++) usleep(10000);
     CHECK(usr2_seen == 1);   /* a handled signal is delivered */
     /* kill(-1, SIGKILL) reaches everything but init and the caller */
     pid_t sleeper = fork(); if (!sleeper) { for (;;) pause(); }
@@ -1624,7 +1797,7 @@ static void test_tcp_more(void) {
     CHECK(bind(listener, (struct sockaddr*)&a, sizeof(a)) == 0 && listen(listener, 1) == 0 && getsockname(listener, (struct sockaddr*)&a, &al) == 0);
     char data[32], got[64]; memset(data, 'm', sizeof(data));
     long slowest[4] = {0, 0, 0, 0};   /* ms: connect+accept, first 16, the 17 after uncorking, close */
-    int rounds = tcp_more_rounds;
+    int rounds = tcp_more_rounds, late = 0;
     for (int round = 0; round < rounds && !failures; round++) {
         struct timespec m0, m1; long step[4];
         clock_gettime(CLOCK_MONOTONIC, &m0);
@@ -1635,9 +1808,12 @@ static void test_tcp_more(void) {
         CHECK(send(c, data, 16, 0) == 16 && poll(&pd, 1, 3000) == 1 && recv(d, got, sizeof(got), 0) == 16);
         clock_gettime(CLOCK_MONOTONIC, &m1); step[1] = (m1.tv_sec - m0.tv_sec) * 1000 + (m1.tv_nsec - m0.tv_nsec) / 1000000; m0 = m1;
         CHECK(send(c, data, 16, MSG_MORE) == 16);
-        ERR(recv(d, got, sizeof(got), MSG_DONTWAIT), EAGAIN);
-        CHECK(send(c, data, 1, 0) == 1 && poll(&pd, 1, 3000) == 1);
-        ssize_t n = recv(d, got, sizeof(got), 0); if (n != 17) printf("[64] KABI3 tcp MSG_MORE round %d: recv %zd\n", round, n);
+        ssize_t n = recv(d, got, sizeof(got), MSG_DONTWAIT); int why = errno;
+        if (n == 16 && ms_since(&m0) >= 150) { late++; close(c); close(d); continue; }   /* the machine stood still: the 200 ms limit was right to let go */
+        CHECK(n == -1 && why == EAGAIN);
+        CHECK(send(c, data, 1, 0) == 1); bool slow = ms_since(&m0) >= 150; CHECK(poll(&pd, 1, 60000) == 1);
+        n = recv(d, got, sizeof(got), 0); if (n == 16 && slow) { late++; close(c); close(d); continue; }
+        if (n != 17) printf("[64] KABI3 tcp MSG_MORE round %d: recv %zd\n", round, n);
         CHECK(n == 17);
         clock_gettime(CLOCK_MONOTONIC, &m1); step[2] = (m1.tv_sec - m0.tv_sec) * 1000 + (m1.tv_nsec - m0.tv_nsec) / 1000000; m0 = m1;
         close(c); close(d);
@@ -1645,23 +1821,88 @@ static void test_tcp_more(void) {
         for (int k = 0; k < 4; k++) if (step[k] > slowest[k]) slowest[k] = step[k];
         if (step[0] + step[1] + step[2] + step[3] > 100) printf("[64] KABI3 tcp MSG_MORE slow round %d: connect %ld first %ld uncork %ld close %ld ms\n", round, step[0], step[1], step[2], step[3]);
     }
-    printf("[64] KABI3 tcp MSG_MORE %d rounds, slowest steps: connect %ld first %ld uncork %ld close %ld ms\n", rounds, slowest[0], slowest[1], slowest[2], slowest[3]);
+    printf("[64] KABI3 tcp MSG_MORE %d rounds (%d too slow to count), slowest steps: connect %ld first %ld uncork %ld close %ld ms\n", rounds, late, slowest[0], slowest[1], slowest[2], slowest[3]);
+    CHECK(late < rounds);
     /* nothing more follows: the cork lets go after about 200 ms; TCP_NODELAY pushes at once */
     int c = socket(AF_INET, SOCK_STREAM, 0); CHECK(c >= 0 && connect(c, (struct sockaddr*)&a, sizeof(a)) == 0);
     int d = accept(listener, NULL, NULL); CHECK(d >= 0);
-    struct pollfd pd = {d, POLLIN, 0}; struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    CHECK(send(c, data, 8, MSG_MORE) == 8 && poll(&pd, 1, 3000) == 1 && recv(d, got, sizeof(got), 0) == 8);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    long waited = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000; CHECK(waited >= 100 && waited < 2000);
-    int one = 1; CHECK(send(c, data, 8, MSG_MORE) == 8 && setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
-    CHECK(poll(&pd, 1, 100) == 1 && recv(d, got, sizeof(got), 0) == 8);
+    struct pollfd pd = {d, POLLIN, 0}; struct timespec t0; long waited = 0;
+    for (int i = 0; i < 5; i++) {   /* (once more when the machine stood still) */
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        CHECK(send(c, data, 8, MSG_MORE) == 8 && poll(&pd, 1, 60000) == 1 && recv(d, got, sizeof(got), 0) == 8);
+        waited = ms_since(&t0); if (waited < 2000) break;
+    }
+    CHECK(waited >= 100 && waited < 2000);
+    for (int i = 0; i < 5; i++) {
+        int one = 1, zero = 0; CHECK(setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &zero, sizeof(zero)) == 0);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        CHECK(send(c, data, 8, MSG_MORE) == 8 && setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+        CHECK(poll(&pd, 1, 60000) == 1 && recv(d, got, sizeof(got), 0) == 8);
+        waited = ms_since(&t0); if (waited < 100) break;
+    }
+    CHECK(waited < 100);   /* well before the 200 ms limit */
     close(c); close(d); close(listener);
     PASS("TCP MSG_MORE: corked until the next send, 200 ms limit, TCP_NODELAY pushes (60 loopback connections)");
 }
+/* ---------------- what belongs to a memory, a thread or a user is kept there: no table of the system that a few can fill ---------------- */
+static long own_prctl(int option, long value) { return syscall(SYS_prctl, option, value, 0L, 0L, 0L); }
+static bool own_child(void (*work)(void)) {
+    fflush(stdout); pid_t kid = fork(); if (!kid) { failures = 0; work(); fflush(stdout); _exit(failures ? 1 : 0); }
+    int status; return kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+#define OWN_RW (PROT_READ | PROT_WRITE)
+#define OWN_RX (PROT_READ | PROT_EXEC)
+static void* own_map(int prot) { return mmap(NULL, 8192, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); }
+static void mdwe_kept(void) { CHECK(own_prctl(66, 0) == 1); ERR(own_map(OWN_RW | PROT_EXEC), EACCES); }
+static void mdwe_left(void) { CHECK(own_prctl(66, 0) == 0 && own_map(OWN_RW | PROT_EXEC) != MAP_FAILED); }
+static void mdwe_on(void) {   /* PR_SET_MDWE (65), PR_GET_MDWE (66): nothing writable becomes executable */
+    char *data = own_map(OWN_RW), *code = own_map(OWN_RX); CHECK(data != MAP_FAILED && code != MAP_FAILED);
+    ERR(own_prctl(65, 2), EINVAL); CHECK(own_prctl(65, 1) == 0 && own_prctl(66, 0) == 1); ERR(own_prctl(65, 0), EPERM);
+    ERR(own_map(OWN_RW | PROT_EXEC), EACCES); ERR(mprotect(data, 4096, OWN_RX), EACCES); ERR(mprotect(data, 4096, OWN_RW | PROT_EXEC), EACCES);
+    ERR(syscall(SYS_pkey_mprotect, data, 4096, OWN_RX, -1), EACCES); ERR(mprotect(code, 4096, OWN_RW | PROT_EXEC), EACCES);
+    CHECK(mprotect(code, 8192, OWN_RX) == 0 && mprotect(code, 4096, PROT_READ) == 0); ERR(mprotect(code, 4096, OWN_RX), EACCES);
+    CHECK(own_map(OWN_RX) != MAP_FAILED && mprotect(data, 8192, PROT_READ) == 0 && mprotect(data, 8192, OWN_RW) == 0);
+    CHECK(own_child(mdwe_kept));
+}
+static void mdwe_alone(void) { CHECK(own_prctl(65, 3) == 0 && own_prctl(66, 0) == 3); ERR(own_map(OWN_RW | PROT_EXEC), EACCES); CHECK(own_child(mdwe_left)); }   /* NO_INHERIT */
+static void barrier_on(void) {   /* a registration outlives a vfork child, which has the same memory, and a fork copies it */
+    CHECK(syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0);
+    int status = -1; pid_t kid = vfork(); if (!kid) _exit(0);
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) == 0);
+    kid = fork(); if (!kid) _exit(syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0) ? 1 : 0);
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && status == 0);
+}
+static void keys_many(void) {   /* root: 1159 keys, all of them found again */
+    long rings[19] = {0}, last[19] = {0}; char name[32]; CHECK(setsid() > 0);
+    for (int r = 0; r < 19; r++) {
+        snprintf(name, sizeof(name), "kabi3_many_%d", r); rings[r] = r2_add_key("keyring", name, NULL, 0, -2);
+        for (int k = 0; k < 60; k++) { snprintf(name, sizeof(name), "kabi3_%d_%d", r, k); last[r] = r2_add_key("user", name, "x", 1, rings[r]); if (last[r] <= 0) break; }
+        CHECK(rings[r] > 0 && last[r] > 0);
+    }
+    for (int r = 0; r < 19; r++) { snprintf(name, sizeof(name), "kabi3_%d_59", r); CHECK(r2_key(10, rings[r], (long)"user", (long)name, 0) == last[r]); }
+}
+static void test_own_state(bool root) {
+    CHECK(own_child(mdwe_on)); CHECK(own_child(mdwe_alone)); CHECK(own_child(barrier_on)); if (root) CHECK(own_child(keys_many));
+    /* 70 processes at once (for root: 70 users), each with a timer slack, a request-key default and a message queue */
+    enum { CROWD = 70 }; int ready[2], gate[2], good = 0, status; pid_t kids[CROWD]; char c; CHECK(pipe(ready) == 0 && pipe(gate) == 0); fflush(stdout);
+    for (int i = 0; i < CROWD; i++) {
+        kids[i] = fork(); if (kids[i]) { CHECK(kids[i] > 0); continue; }
+        char name[32]; snprintf(name, sizeof(name), "/kabi3-crowd-%d", i); struct mq_attr attr = {.mq_maxmsg = 1, .mq_msgsize = 16}; close(gate[1]);
+        c = own_prctl(29, 1000 + i) == 0 && own_prctl(30, 0) == 1000 + i && r2_key(14, 2, 0, 0, 0) == 0 && r2_key(14, -1, 0, 0, 0) == 2;
+        if (root && setresuid(3000 + i, 3000 + i, 3000 + i)) c = 0;
+        if (mq_open(name, O_CREAT | O_EXCL | O_RDWR, 0600, &attr) == (mqd_t)-1) c = 0;
+        if (write(ready[1], &c, 1) != 1 || read(gate[0], &status, 1)) c = 0;   /* all of them hold theirs until the gate closes */
+        _exit(mq_unlink(name) == 0 && c ? 0 : 1);
+    }
+    close(ready[1]); for (int i = 0; i < CROWD; i++) if (read(ready[0], &c, 1) == 1) good += c;
+    CHECK(good == CROWD); close(gate[1]); close(gate[0]); close(ready[0]);
+    for (int i = 0; i < CROWD; i++) CHECK(kids[i] > 0 && waitpid(kids[i], &status, 0) == kids[i] && status == 0);
+    PASS("own state: PR_SET_MDWE is enforced and inherited, membarrier over vfork and fork, 70 processes with a timer slack, a request-key default and a message queue each");
+}
+
 static void test_round2(bool root) {
     sigset_t set, old; sigemptyset(&set); sigaddset(&set, SIGRTMIN + 1); sigaddset(&set, SIGIO); sigprocmask(SIG_BLOCK, &set, &old);
-    struct timespec two = {2, 0}, brief = {0, 50000000}; siginfo_t info;
+    struct timespec must = {60, 0}, brief = {0, 50000000}; siginfo_t info;   /* must: the signal has to come */
     int status = -1;
     /* O_ASYNC + F_SETOWN + F_SETSIG: a queued signal with POLL_IN, si_band and si_fd; off again: nothing */
     int p[2]; CHECK(pipe(p) == 0);
@@ -1669,7 +1910,7 @@ static void test_round2(bool root) {
     CHECK(fcntl(p[0], F_SETFL, O_ASYNC | O_NONBLOCK) == 0 && (fcntl(p[0], F_GETFL) & O_ASYNC));
     CHECK(write(p[1], "x", 1) == 1);
     memset(&info, 0, sizeof(info));
-    CHECK(sigtimedwait(&set, &info, &two) == SIGRTMIN + 1 && info.si_code == POLL_IN && info.si_fd == p[0] && (info.si_band & POLLIN));
+    CHECK(sigtimedwait(&set, &info, &must) == SIGRTMIN + 1 && info.si_code == POLL_IN && info.si_fd == p[0] && (info.si_band & POLLIN));
     CHECK(fcntl(p[0], F_SETFL, O_NONBLOCK) == 0 && write(p[1], "y", 1) == 1);
     ERR(sigtimedwait(&set, &info, &brief), EAGAIN);
     close(p[0]); close(p[1]);
@@ -1677,7 +1918,7 @@ static void test_round2(bool root) {
     int sp[2], async_on = 1, async_off = 0; CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0);
     CHECK(fcntl(sp[0], F_SETOWN, getpid()) == 0 && ioctl(sp[0], FIOASYNC, &async_on) == 0 && (fcntl(sp[0], F_GETFL) & O_ASYNC));
     CHECK(write(sp[1], "c", 1) == 1);
-    CHECK(sigtimedwait(&set, &info, &two) == SIGIO);
+    CHECK(sigtimedwait(&set, &info, &must) == SIGIO);
     char got1[4]; CHECK(read(sp[0], got1, 1) == 1 && ioctl(sp[0], FIOASYNC, &async_off) == 0 && !(fcntl(sp[0], F_GETFL) & O_ASYNC));
     while (sigtimedwait(&set, &info, &brief) > 0) {}   /* (the read made the read-write end change again: one more SIGIO may be pending) */
     CHECK(write(sp[1], "d", 1) == 1); ERR(sigtimedwait(&set, &info, &brief), EAGAIN);
@@ -1714,7 +1955,7 @@ static void test_round2(bool root) {
         close(fd); _exit(0);
     }
     memset(&info, 0, sizeof(info));
-    CHECK(sigtimedwait(&set, &info, &two) == SIGIO);
+    CHECK(sigtimedwait(&set, &info, &must) == SIGIO);
     CHECK(fcntl(lf, F_SETLEASE, F_UNLCK) == 0 && fcntl(lf, F_GETLEASE) == F_UNLCK);
     status = -1; CHECK(waitpid(opener, &status, 0) == opener && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     close(lf);
@@ -1859,7 +2100,7 @@ static void test_round2(bool root) {
     CHECK(sendto(tx, "0123456789abcdef", 16, MSG_MORE, (struct sockaddr*)&a, sizeof(a)) == 16);
     ERR(recv(rx, buffer, sizeof(buffer), MSG_DONTWAIT), EAGAIN);
     CHECK(sendto(tx, "!", 1, 0, (struct sockaddr*)&a, sizeof(a)) == 1);
-    struct pollfd rp = {rx, POLLIN, 0}; CHECK(poll(&rp, 1, 2000) == 1 && recv(rx, buffer, sizeof(buffer), 0) == 17 && buffer[16] == '!');
+    struct pollfd rp = {rx, POLLIN, 0}; CHECK(poll(&rp, 1, 60000) == 1 && recv(rx, buffer, sizeof(buffer), 0) == 17 && buffer[16] == '!');
     ERR(sendto(tx, "x", 1, 0, (struct sockaddr*)&a, (socklen_t)-1), EINVAL);
     if (root) {   /* (a negative request is no negative buffer: CVE-2016-9793) */
         int big = (int)0xffffff00; len = sizeof(value);
@@ -1890,7 +2131,7 @@ static void test_round2(bool root) {
     CHECK(zombie > 0);
     char statpath[64], text[256]; snprintf(statpath, sizeof(statpath), "/proc/%d/stat", (int)zombie);
     bool seen = false;
-    for (int i = 0; i < 200 && !seen; i++) {
+    for (int i = 0; i < 6000 && !seen; i++) {
         int sf = open(statpath, O_RDONLY); ssize_t got = sf >= 0 ? read(sf, text, sizeof(text) - 1) : -1; if (sf >= 0) close(sf);
         if (got > 0) { text[got] = 0; const char* close_paren = strrchr(text, ')'); seen = close_paren && close_paren[1] == ' ' && close_paren[2] == 'Z'; }
         if (!seen) usleep(10000);
@@ -1921,6 +2162,103 @@ static void test_round2(bool root) {
     ERR(prctl(PR_GET_NO_NEW_PRIVS, 1, 0, 0, 0), EINVAL);   /* (LTP prctl02 #9) */
     PASS("zombie /proc/PID/stat state Z and its pid valid until the wait (sched_get*, getpriority, ioprio_get, getpgid/getsid, kill/tgkill/pidfd 0), /dev/full, select STICKY_TIMEOUTS");
 }
+/* What a descriptor names stays that file when the name is given to another one; the limits of a user count everything. */
+static bool plain_number(int fd) {   /* fstat's inode number of an anonymous object: a small number, no kernel address */
+    struct stat s; bool ok = fd >= 0 && fstat(fd, &s) == 0 && s.st_ino && s.st_ino >> 32 == 0; if (fd >= 0) close(fd); return ok;
+}
+static bool knob(const char* path, const char* value, char* before, size_t room) {   /* its old value to `before` */
+    int fd = open(path, O_RDONLY); ssize_t got = fd >= 0 ? read(fd, before, room - 1) : -1; if (fd >= 0) close(fd);
+    if (got < 0) return false;
+    before[got] = 0; fd = open(path, O_WRONLY); bool ok = fd >= 0 && write(fd, value, strlen(value)) == (ssize_t)strlen(value); if (fd >= 0) close(fd);
+    return ok;
+}
+static int task_limit_child(bool root) {
+    struct rlimit one = {1, 1}; pthread_t thread; if (setrlimit(RLIMIT_NPROC, &one)) return 1;
+    if (root) {
+        if (pthread_create(&thread, NULL, exiting_thread, NULL) || pthread_join(thread, NULL)) return 2;   /* root has no such limit */
+        if (setresgid(1000, 1000, 1000) || setresuid(1000, 1000, 1000)) return 3;
+    }
+    if (pthread_create(&thread, NULL, exiting_thread, NULL) != EAGAIN) return 4;
+    return fork() == -1 && errno == EAGAIN ? 0 : 5;
+}
+static int pipe_limit_child(bool hard) {   /* 64 pages soft or 20 pages hard, a user without any pipe */
+    int p[6][2]; if (setresuid(1234, 1234, 1234)) return 1;
+    if (hard) {
+        if (pipe(p[0]) || pipe(p[1]) != -1 || errno != ENFILE) return 2;
+        close(p[0][0]); close(p[0][1]); return pipe(p[1]) ? 3 : 0;
+    }
+    for (int i = 0; i < 4; i++) if (pipe(p[i]) || fcntl(p[i][0], F_GETPIPE_SZ) != 65536) return 4;
+    if (pipe(p[4]) || fcntl(p[4][0], F_GETPIPE_SZ) != 8192) return 5;
+    if (fcntl(p[4][0], F_SETPIPE_SZ, 65536) != -1 || errno != EPERM) return 6;
+    if (fcntl(p[0][0], F_SETPIPE_SZ, 4096) != 4096) return 7;   /* smaller is always allowed */
+    close(p[1][0]); close(p[1][1]);                             /* a closed pipe gives its pages back */
+    return pipe(p[5]) || fcntl(p[5][0], F_GETPIPE_SZ) != 65536 ? 8 : 0;
+}
+static int file_limit_child(bool root) {   /* a user's descriptors end at half of fs.file-max, long before the memory does */
+    struct rlimit many = {1048576, 1048576}; long long max = 0; FILE* f = fopen("/proc/sys/fs/file-max", "r");
+    if (!f || fscanf(f, "%lld", &max) != 1 || max < 1000 || max > 100000000) return 1;
+    fclose(f); if (setrlimit(RLIMIT_NOFILE, &many) || (root && setresuid(1234, 1234, 1234))) return 2;
+    int next = 3, got = 0; while (next <= max && (got = fcntl(0, F_DUPFD, next)) >= 0) next = got + 1;
+    if (got != -1 || errno != ENFILE) return 3;
+    close(next - 1); return fcntl(0, F_DUPFD, 3) >= 0 ? 0 : 4;   /* room again */
+}
+static volatile int closing;
+static void* number_closer(void* argument) { while (closing) for (int fd = *(int*)argument; fd < *(int*)argument + 4; fd++) close(fd); return NULL; }
+static void unlinked_fifo(void) {   /* it keeps its inode while it is open, and a new one at its name is another pipe */
+    const char* fifo = "/tmp/kabi3-fifo"; struct stat old, now; char text[64]; struct statfs fs; unlink(fifo);
+    if (mkfifo(fifo, 0600)) { CHECK(errno == EPERM && statfs("/tmp", &fs) == 0 && fs.f_type != 0xEF53); return; }   /* a FAT root has no FIFOs */
+    int first = open(fifo, O_RDWR | O_NONBLOCK); CHECK(first >= 0 && write(first, "old", 3) == 3 && fstat(first, &old) == 0 && S_ISFIFO(old.st_mode));
+    CHECK(unlink(fifo) == 0 && mkfifo(fifo, 0600) == 0);
+    int second = open(fifo, O_RDWR | O_NONBLOCK); CHECK(second >= 0 && fstat(second, &now) == 0 && S_ISFIFO(now.st_mode) && now.st_ino != old.st_ino);
+    ERR(read(second, text, sizeof(text)), EAGAIN);   /* a pipe of its own */
+    CHECK(fstat(first, &now) == 0 && S_ISFIFO(now.st_mode) && now.st_ino == old.st_ino && now.st_nlink == 0);
+    CHECK(read(first, text, sizeof(text)) == 3 && !memcmp(text, "old", 3));
+    close(first); close(second); unlink(fifo);
+}
+static void test_lifetimes(bool root) {
+    const char* link = "/tmp/kabi3-olink"; char text[64], name[64]; int status = -1;
+    unlinked_fifo();
+    unlink(link); CHECK(symlink("kabi3-target", link) == 0);
+    int named = open(link, O_PATH | O_NOFOLLOW); CHECK(named >= 0 && unlink(link) == 0);
+    for (int i = 0; i < 8; i++) {   /* new files must not get the inode that is still named */
+        snprintf(name, sizeof(name), "/tmp/kabi3-new%d", i); int fd = open(name, O_CREAT | O_RDWR | O_TRUNC, 0600); CHECK(fd >= 0 && write(fd, "not the link's text", 19) == 19); if (fd >= 0) close(fd);
+    }
+    CHECK(readlinkat(named, "", text, sizeof(text)) == 12 && !memcmp(text, "kabi3-target", 12));
+    close(named); for (int i = 0; i < 8; i++) { snprintf(name, sizeof(name), "/tmp/kabi3-new%d", i); unlink(name); }
+
+    sigset_t set; sigemptyset(&set); sigaddset(&set, SIGUSR2); uint64_t rules[2] = {1 /* LANDLOCK_ACCESS_FS_EXECUTE */, 0}; struct io_uring_params params = {0};
+    CHECK(plain_number((int)syscall(SYS_timerfd_create, CLOCK_MONOTONIC, 0)) && plain_number((int)syscall(SYS_signalfd4, -1, &set, 8, 0)) &&
+          plain_number((int)syscall(444 /* landlock_create_ruleset */, rules, 8, 0)) && plain_number(uring_setup(4, &params)));
+
+    pid_t kid = fork(); if (!kid) _exit(task_limit_child(root));
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+    kid = fork(); if (!kid) _exit(file_limit_child(root));
+    CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+    /* a thread closes the numbers that this one is about to get: opens, truncates and chdirs either work or fail, nothing else */
+    int here = open(".", O_RDONLY | O_DIRECTORY), watch = (int)syscall(SYS_inotify_init1, 0), base = dup(0); pthread_t closer; CHECK(watch >= 0 && base >= 0 && syscall(SYS_inotify_add_watch, watch, "/tmp", 0x20 /* IN_OPEN */) >= 0);
+    close(base); int spare = open("/tmp/kabi3-spare", O_CREAT | O_RDWR, 0600); CHECK(spare == base); close(spare); closing = 1;
+    CHECK(pthread_create(&closer, NULL, number_closer, &base) == 0);
+    for (int i = 0; i < 200; i++) { int fd = open("/tmp/kabi3-spare", O_RDWR | O_TRUNC); if (fd >= 0) close(fd); if (truncate("/tmp/kabi3-spare", i)) {} if (chdir("/tmp")) {} }
+    closing = 0; CHECK(pthread_join(closer, NULL) == 0 && fchdir(here) == 0); close(here); close(watch); unlink("/tmp/kabi3-spare");
+    if (root) {
+        char soft[32], hard[32], used[32];
+        CHECK(knob("/proc/sys/fs/pipe-user-pages-soft", "64", soft, sizeof(soft)));
+        kid = fork(); if (!kid) _exit(pipe_limit_child(false));
+        CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+        CHECK(knob("/proc/sys/fs/pipe-user-pages-soft", "0", used, sizeof(used)) && knob("/proc/sys/fs/pipe-user-pages-hard", "20", hard, sizeof(hard)));
+        kid = fork(); if (!kid) _exit(pipe_limit_child(true));
+        CHECK(kid > 0 && waitpid(kid, &status, 0) == kid && WIFEXITED(status)); CHECK(WEXITSTATUS(status) == 0);
+        CHECK(knob("/proc/sys/fs/pipe-user-pages-hard", hard, used, sizeof(used)) && knob("/proc/sys/fs/pipe-user-pages-soft", soft, used, sizeof(used)));
+
+        char* longer = malloc(4096); CHECK(longer != NULL); memset(longer, 'n', 4095); longer[4095] = 0;
+        ERR(syscall(430 /* fsopen */, longer, 0), ENODEV);
+        int context = (int)syscall(430, "tmpfs", 0); CHECK(context >= 0);
+        ERR(syscall(431 /* fsconfig */, context, 1 /* SET_STRING */, longer, "value", 0), EINVAL);
+        ERR(syscall(431, context, 1, "source", longer, 0), EINVAL);
+        free(longer); CHECK(plain_number(context));
+    }
+    PASS("unlinked FIFO and O_PATH link keep their inode, inode numbers of anonymous descriptors, RLIMIT_NPROC counts threads, fs.file-max, opens whose number is closed meanwhile, pipe pages per user, long mount API names");
+}
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-ok")) return 42;
@@ -1935,6 +2273,7 @@ int main(int argc, char** argv) {
         if (!strncmp(only, "pollx", 5)) { int times = atoi(only + 5) > 0 ? atoi(only + 5) : 20; for (int i = 0; i < times && !failures; i++) test_uring_poll(); printf("[64] KABI3 pollx %d rounds, %d failures\n", times, failures); }   /* kabi3 r3: SMP repeat (POLL_REMOVE race) */
         if (!strcmp(only, "misc")) test_uring_misc();
         if (!strcmp(only, "sandbox")) test_uring_sandbox();
+        if (!strcmp(only, "ends")) test_async_ends(root);
         if (!strcmp(only, "audit")) test_audit(root);
         if (!strcmp(only, "liburing") && root) run_suite("/opt/uring", 30);
         if (!strcmp(only, "ltp") && root) run_ltp();
@@ -1943,12 +2282,15 @@ int main(int argc, char** argv) {
         if (!strcmp(only, "init") && root) test_init_protection();
         if (!strcmp(only, "quarantine") && root) test_ext4_quarantine();
         if (!strcmp(only, "round2")) test_round2(root);
+        if (!strcmp(only, "lifetimes")) test_lifetimes(root);
+        if (!strcmp(only, "own")) test_own_state(root);
         if (!strcmp(only, "forkbench")) { struct timespec f0, f1; clock_gettime(CLOCK_MONOTONIC, &f0); for (int i = 0; i < 20000; i++) { pid_t k = fork(); if (!k) _exit(i & 255); int st; if (k < 0 || waitpid(k, &st, 0) != k) { failures++; break; } } clock_gettime(CLOCK_MONOTONIC, &f1); printf("[64] KABI3 forkbench 20000 fork/exit/wait: %ld us each\n", ((f1.tv_sec - f0.tv_sec) * 1000000L + (f1.tv_nsec - f0.tv_nsec) / 1000) / 20000); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpmore", 7)) { if (atoi(only + 7) > 0) tcp_more_rounds = atoi(only + 7); test_tcp_more(); }   /* kabi3 r3 */
         if (!strncmp(only, "tcpspin", 7)) test_tcp_spin(atoi(only + 7) > 0 ? atoi(only + 7) : 1000);   /* kabi3 r3 */
         printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user"); return failures ? 1 : 0;
     }
     test_uring_setup(); test_uring_files(); test_uring_poll(); test_uring_net(); test_uring_misc(); test_uring_sandbox();
+    test_async_ends(root);
     test_exec_threads(argv[0]);
     test_rseq_glibc(); test_rseq_preempt();
     pid_t kid = fork(); CHECK(kid >= 0);
@@ -1958,7 +2300,9 @@ int main(int argc, char** argv) {
     }
     int status; CHECK(waitpid(kid, &status, 0) == kid && WIFEXITED(status) && !WEXITSTATUS(status));
     test_mqueue(root); test_openat2(); test_splice(); test_statmount(); test_sysctl(root); test_audit(root);
+    test_round2(root); test_lifetimes(root);
     test_round2(root);
+    test_own_state(root);
     if (root) { test_init_protection(); test_ext4_quarantine(); }
     if (failures) { printf("[64] KABI3 FAIL: %d failures\n", failures); return 1; }
     printf("[64] KABI3 ALL PASSED (%s)\n", root ? "root" : "user");

@@ -12,8 +12,10 @@
  *   PING                              -> OK nexus-diskd 1
  *   LIST                              -> one "name=... node=... key=value ..." line per block device, then END
  *   MOUNT DEV                         -> OK <mount point>          (/media/<user>/<label>, nosuid,nodev, owned by the caller)
+ *   AUTOMOUNT DEV UID                 -> as MOUNT, for user UID  (only from Aurora, pid 1, and only for the user who has the screen)
  *   UNMOUNT DEV|POINT                 -> OK
- *   DETACH POINT                      -> OK                         (lazy unmount of a mount whose device is gone)
+ *   DETACH POINT                      -> OK detached | OK not mounted   (lazy unmount of a mount whose device is gone; "detached" also
+ *                                        when the service did it on its own in the last minute)
  *   EJECT DEV  /  POWEROFF DEV        -> OK <message>               (every volume of the drive unmounted, LUKS closed, stopped)
  *   FORMAT DEV fat32|exfat|ext4 LABEL -> OK <formatted device>      (a whole disk first gets a GPT with one partition)
  *   PARTITION DEV gpt|dos             -> OK <new partition>         (a new table with one partition over the disk)
@@ -59,6 +61,11 @@ static inline bool diskd_label(const char* label, const char* type, char* clean,
     return true;
 }
 
+/* A connection for the next exchange, made before that is in a child process: diskd_open() here, diskd_use() there. The
+ * service takes the process that connected for its client, and an administrator's permission holds for that one (5 minutes,
+ * nexus_polkitd.c). -1: not running. */
+int diskd_open(void);
+void diskd_use(int fd);
 /* One exchange: the reply's text (all lines, trailing newline removed) in reply. false: the service
  * cannot be reached (reply says why). */
 bool diskd_exchange(const char* request, char* reply, size_t size);

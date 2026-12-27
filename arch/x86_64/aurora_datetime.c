@@ -18,8 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "aurora_datetime.h"
 #include "aurora_control.h"
+#include "aurora_session.h"
 
 void aurora_shell_redraw(bool everything);   /* desktop.c: the menu-bar clock */
 static char zone[128], server[128] = "pool.ntp.org", last[200] = "never";
@@ -38,15 +40,13 @@ static void apply_zone(void) {
     tzset();
 }
 static bool write_text(const char* leaf, const char* text) {
-    char path[PATH_MAX], tmp[PATH_MAX + 8], dir[PATH_MAX]; file_of(leaf, path, sizeof(path)); snprintf(dir, sizeof(dir), "%s/.aurora", home()); mkdir(dir, 0700);
-    snprintf(tmp, sizeof(tmp), "%s.new", path); FILE* f = fopen(tmp, "we"); if (!f) return false;
-    fputs(text, f); if (fclose(f) || rename(tmp, path)) { unlink(tmp); return false; } return true;
+    char path[PATH_MAX]; file_of(leaf, path, sizeof(path)); return aurora_conf_save(path, text, strlen(text), true);
 }
-static void save_conf(void) { char text[300]; snprintf(text, sizeof(text), "# System Settings > Date & Time\nntp=%d\nserver=%s\n", ntp, server); write_text("datetime.conf", text); }
+static bool save_conf(void) { char text[300]; snprintf(text, sizeof(text), "# System Settings > Date & Time\nntp=%d\nserver=%s\n", ntp, server); return write_text("datetime.conf", text); }
 static void load(void) {
-    char path[PATH_MAX], line[256]; file_of("timezone", path, sizeof(path)); FILE* f = fopen(path, "re");
+    char path[PATH_MAX], line[256]; file_of("timezone", path, sizeof(path)); FILE* f = aurora_conf_read(path);
     if (f) { if (fgets(line, sizeof(line), f)) { line[strcspn(line, "\r\n")] = 0; if (zone_ok(line)) snprintf(zone, sizeof(zone), "%s", line); } fclose(f); }
-    file_of("datetime.conf", path, sizeof(path)); f = fopen(path, "re");
+    file_of("datetime.conf", path, sizeof(path)); f = aurora_conf_read(path);
     if (f) { while (fgets(line, sizeof(line), f)) { line[strcspn(line, "\r\n")] = 0; if (!strncmp(line, "ntp=", 4)) ntp = line[4] == '1'; else if (!strncmp(line, "server=", 7) && line[7]) snprintf(server, sizeof(server), "%s", line + 7); } fclose(f); }
 }
 
@@ -92,7 +92,7 @@ static void start_sync(void) {
     if (!pid) {
         char report[200]; int code = sntp(server, report, sizeof(report));
         printf("[64] AURORA DATETIME NTP %s\n", report); fflush(stdout);
-        char tmp[PATH_MAX + 8]; snprintf(tmp, sizeof(tmp), "%s.new", status); FILE* f = fopen(tmp, "we"); if (f) { time_t t = time(NULL); fprintf(f, "%s at %ld\n", report, (long)t); if (!fclose(f)) rename(tmp, status); }
+        char text[300]; int n = snprintf(text, sizeof(text), "%s at %ld\n", report, (long)time(NULL)); if (!aurora_conf_save(status, text, (size_t)n, false)) perror("aurora: clock status");
         _exit(code);
     }
     sync_child = pid; printf("[64] AURORA DATETIME NTP query server=%s pid=%ld\n", server, (long)pid); fflush(stdout);
@@ -100,7 +100,7 @@ static void start_sync(void) {
 bool aurora_datetime_reaped(pid_t pid, int status) {
     if (pid != sync_child) return false;
     sync_child = -1; char path[PATH_MAX]; snprintf(path, sizeof(path), "/run/user/%u/aurora-ntp-status", (unsigned)getuid());
-    FILE* f = fopen(path, "re"); if (f) { if (fgets(last, sizeof(last), f)) last[strcspn(last, "\n")] = 0; fclose(f); }
+    FILE* f = aurora_conf_read(path); if (f) { if (fgets(last, sizeof(last), f)) last[strcspn(last, "\n")] = 0; fclose(f); }
     bool good = WIFEXITED(status) && !WEXITSTATUS(status);
     if (again && ntp) start_sync();
     else if (ntp && !good) { retry_ms = retry_ms ? retry_ms * 2 : 30000; if (retry_ms > 3600000) retry_ms = 3600000; if (timer) wl_event_source_timer_update(timer, retry_ms); }   /* no network yet, for example */
@@ -116,7 +116,9 @@ static bool report(const char* args, const char* body, struct aurora_control_rep
     return true;
 }
 static bool set(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t error_size) {
-    (void)body; (void)reply;
+    (void)body;
+    /* the clock and its settings are the whole computer's, and are kept in the first account's folder */
+    if (aurora_session_foreign() && strcmp(args, "sync")) { snprintf(error, error_size, "Only the first account of this computer can change the date and time"); return false; }
     if (!strncmp(args, "zone=", 5)) {
         if (!zone_ok(args + 5)) { snprintf(error, error_size, "unknown time zone"); return false; }
         snprintf(zone, sizeof(zone), "%s", args + 5); char text[160]; snprintf(text, sizeof(text), "%s\n", zone);
@@ -131,11 +133,12 @@ static bool set(const char* args, const char* body, struct aurora_control_reply*
         printf("[64] AURORA DATETIME SET time=%lld\n", t); fflush(stdout); aurora_shell_redraw(false); return true;
     }
     if (!strncmp(args, "ntp=", 4)) {
-        ntp = args[4] == '1'; const char* s = strstr(args, "server=");
+        const char* s = strstr(args, "server=");
         if (s) { s += 7; size_t n = strcspn(s, " "); if (!n || n >= sizeof(server)) { snprintf(error, error_size, "bad server"); return false; }
             for (size_t i = 0; i < n; i++) if (!isalnum((unsigned char)s[i]) && !strchr(".-:[]", s[i])) { snprintf(error, error_size, "bad server"); return false; }
             memcpy(server, s, n); server[n] = 0; }
-        save_conf(); printf("[64] AURORA DATETIME NTP %s server=%s\n", ntp ? "on" : "off", server); fflush(stdout);
+        ntp = args[4] == '1'; if (!save_conf()) aurora_control_print(reply, "not-saved\n");
+        printf("[64] AURORA DATETIME NTP %s server=%s\n", ntp ? "on" : "off", server); fflush(stdout);
         retry_ms = 0; if (ntp) start_sync(); else if (sync_child > 0) { again = false; kill(sync_child, SIGKILL); }
         return true;
     }

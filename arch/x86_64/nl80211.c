@@ -341,7 +341,7 @@ static int key_command(struct netlink_socket* nl, const struct nlmsghdr* rq, str
     uint8_t mac[6]; bool has_mac = mac_of(&at[NL80211_ATTR_MAC], mac);
     if (has_mac && !memcmp(mac, "\xff\xff\xff\xff\xff\xff", 6)) has_mac = false;
     bool pairwise = k.type == NL80211_KEYTYPE_PAIRWISE || (k.type == -1 && has_mac);
-    if (k.index > 5) return -22;
+    if (k.index > 5 || (pairwise && !has_mac)) return -22;
     if (cmd == NL80211_CMD_NEW_KEY) {
         if (!k.data) return -22;
         return wifi_set_key(v, pairwise ? mac : NULL, k.index, k.cipher, k.data, k.length, k.seq, k.seq_length, pairwise);

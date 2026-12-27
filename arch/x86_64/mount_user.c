@@ -165,6 +165,12 @@ static void phase_root(void) {
     for (int i = 0; i < 65536; i++) map[i] = pat(i, 6);
     CHECK(msync(map, 65536, MS_SYNC) == 0 && munmap(map, 65536) == 0 && close(fd) == 0);
     check_pattern("/mnt/usb/map.bin", 65536, 6);
+    /* fallocate(2) needs a descriptor that is open for writing, also on a mounted volume (vfat itself has no fallocate) */
+    for (int i = 0; i < 3; i++) {
+        fd = open("/mnt/usb/map.bin", (i == 0 ? O_RDONLY : i == 1 ? O_PATH : O_RDWR) | O_CLOEXEC); CHECK(fd >= 0);
+        CHECK(fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, 0, 4096) == -1 && errno == (i < 2 ? EBADF : EOPNOTSUPP)); close(fd);
+    }
+    check_pattern("/mnt/usb/map.bin", 65536, 6);
     /* unlinked while open: the data stays readable, the space returns at close */
     write_pattern("/mnt/usb/orphan.bin", 1 << 20, 7);
     fd = open("/mnt/usb/orphan.bin", O_RDWR | O_CLOEXEC); CHECK(fd >= 0);
@@ -176,6 +182,7 @@ static void phase_root(void) {
     CHECK(free_blocks("/mnt/usb") > held);
     /* busy, remount ro/rw */
     fd = open("/mnt/usb/HELLO.TXT", O_RDONLY | O_CLOEXEC); CHECK(fd >= 0);
+    CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 5) == -1 && errno == EBADF);   /* not opened for writing */
     CHECK(umount("/mnt/usb") == -1 && errno == EBUSY); close(fd);
     CHECK(chdir("/mnt/usb/SUB") == 0 && umount("/mnt/usb") == -1 && errno == EBUSY && chdir("/") == 0);
     CHECK(mount(NULL, "/mnt/usb", NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) == 0);

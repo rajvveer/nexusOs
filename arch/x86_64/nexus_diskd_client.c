@@ -15,11 +15,17 @@
 #include "nexus_diskd.h"
 
 static void wipe(void* p, size_t n) { volatile char* c = p; while (n--) *c++ = 0; }
-bool diskd_exchange(const char* request, char* reply, size_t size) {
-    reply[0] = 0;
-    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) { snprintf(reply, size, "ERROR socket: %s", strerror(errno)); return false; }
+static int opened = -1;
+int diskd_open(void) {
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return -1;
     struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", DISKD_SOCKET);
-    if (connect(s, (struct sockaddr*)&a, sizeof(a))) { snprintf(reply, size, "ERROR the disk service (nexus-diskd) is not running: %s", strerror(errno)); close(s); return false; }
+    if (connect(s, (struct sockaddr*)&a, sizeof(a))) { int e = errno; close(s); errno = e; return -1; }
+    return s;
+}
+void diskd_use(int fd) { opened = fd; }
+bool diskd_exchange(const char* request, char* reply, size_t size) {
+    reply[0] = 0; int s = opened; opened = -1;
+    if (s < 0 && (s = diskd_open()) < 0) { snprintf(reply, size, "ERROR the disk service (nexus-diskd) is not running: %s", strerror(errno)); return false; }
     size_t n = strlen(request), done = 0;
     while (done < n) { ssize_t w = send(s, request + done, n - done, MSG_NOSIGNAL); if (w <= 0) { if (w < 0 && errno == EINTR) continue; break; } done += (size_t)w; }
     shutdown(s, SHUT_WR);

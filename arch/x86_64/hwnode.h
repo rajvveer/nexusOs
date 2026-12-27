@@ -9,6 +9,11 @@
 
 #define DEVICE_HW 0x3000000U
 #define HWNODE_SLOTS 96U
+/* The owner that hwnode_add() gets for a node of the seat (seat.c): 1000 stands for the console user, whose programs may
+ * open it. HWNODE_INPUT is a keyboard, mouse, touchscreen or tablet: it carries what everybody types, so it is root's and
+ * follows the rule of the console's own keyboard (device.c): the display server opens it, and logind for the session that
+ * has the seat; once that session lost the seat its descriptor is dead (ENODEV). */
+#define HWNODE_INPUT 0xFFFFFFFEU
 
 struct hwnode_ops {
     int (*open_check)(unsigned minor, uint64_t flags);                       /* optional: 0 or -errno */

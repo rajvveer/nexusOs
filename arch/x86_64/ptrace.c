@@ -143,7 +143,7 @@ static void ptrace_note(const char* what, uint32_t tid, unsigned number) {
 static void ptrace_resume(struct task* t, int signal) { t->traced_resume = (int8_t)signal; t->traced_resumed = native_clock_ns(); task_wake_channel(&t->traced_resume); }
 static int ptrace_link(struct task* t, struct task* tracer) {
     int error; struct credentials* recorded = credentials_clone(current->credentials, false, &error); if (!recorded) return error;
-    t->tracer = tracer; t->tracer_credentials = recorded; ptrace_active++;
+    t->tracer = tracer; t->tracer_credentials = recorded; ptrace_active++; space_touch(t->space);
     if (t->signals) signals_set_traced(t->signals, true);
     return 0;
 }
@@ -198,7 +198,7 @@ static int ptrace_stop(struct registers* r, uint32_t code, uint8_t kind, const s
     if (!t || !t->tracer || !t->pt) return -1;
     if (exit_event ? signals_kill_pending() : pt_dying()) return -1;   /* no stop on the way out: a SIGKILL has already woken what it found stopped */
     struct ptrace_state* pt = t->pt;
-    pt->code = code; pt->kind = kind; pt->info_set = true;
+    pt->code = code; pt->kind = kind; pt->info_set = true; pt->trap_pending = false;   /* any stop answers an INTERRUPT (Linux) */
     if (info) pt->info = *info;
     else {   /* Linux ptrace_do_notify: SIGTRAP with si_code = the code, the tracee's pid and uid */
         memset(&pt->info, 0, sizeof(pt->info)); pt->info.signo = 5; pt->info.code = (int32_t)code;
@@ -600,10 +600,10 @@ int64_t task_ptrace(uint64_t request, int64_t pid, uint64_t address, uint64_t da
     struct ptrace_state* pt = t->pt;
     bool stopped = pt_stopped(t);
     if (request == 8) { signal_kernel(t->process, 9); return 0; }   /* PTRACE_KILL: works on a running tracee too (Linux) */
-    if (request == 0x4207) {   /* PTRACE_INTERRUPT (SEIZE only): EVENT_STOP at its next return to user mode */
+    if (request == 0x4207) {   /* PTRACE_INTERRUPT (SEIZE only): EVENT_STOP at its next return to user mode, in a stop: after that one */
         if (!pt->seized) return -5;
-        if (!stopped) {
-            pt->trap_pending = true;   /* a disk wait goes on: the trap is taken at its end */
+        pt->trap_pending = true;
+        if (!stopped) {   /* a disk wait goes on: the trap is taken at its end */
             sched_lock(); if (t->state == WAITING && !t->uninterruptible) task_ready(t); else if (t->on_cpu && t != current) kick(t); sched_unlock();
         }
         return 0;

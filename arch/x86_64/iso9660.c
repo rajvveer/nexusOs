@@ -22,6 +22,8 @@
 #define S_IFLNK 0120000
 #define MULTI_EXTENT 1u
 #define CE_DEPTH 16
+#define FILE_PARTS 1024                /* of a multi-extent file: 4 TiB */
+#define DIR_BYTES (256u << 20)         /* a directory that says it is longer is damaged */
 
 struct isofs {
     struct block_partition* part;
@@ -58,7 +60,7 @@ static int64_t record_time(const uint8_t* t) {
 static int64_t long_time(const uint8_t* t) {   /* 17-byte "YYYYMMDDHHMMSScc" + offset */
     unsigned v[7]; const unsigned width[7] = {4, 2, 2, 2, 2, 2, 2}; unsigned at = 0;
     for (unsigned i = 0; i < 7; i++) { v[i] = 0; for (unsigned k = 0; k < width[i]; k++) { char c = (char)t[at++]; if (c < '0' || c > '9') return 0; v[i] = v[i] * 10 + (unsigned)(c - '0'); } }
-    if (!v[1] || v[1] > 12 || !v[2] || v[2] > 31) return 0;
+    if (v[0] < 1900 || v[0] > 2261 || !v[1] || v[1] > 12 || !v[2] || v[2] > 31) return 0;   /* (nanoseconds since 1970 end in 2262) */
     int64_t s = days_from_civil(v[0], v[1], v[2]) * 86400 + v[3] * 3600 + v[4] * 60 + v[5] - (int64_t)(int8_t)t[16] * 900;
     return s * 1000000000LL + (int64_t)v[6] * 10000000LL;
 }
@@ -127,7 +129,9 @@ static void rock_ridge(struct isofs* fs, const uint8_t* su, unsigned length, str
     r->target[target_length] = 0;
     arena_free((uint64_t)area, BLOCK);
 }
-/* Parse the record at b + offset (len checked by the caller). */
+/* A whole directory record inside its block, its name inside the record. */
+static bool record_ok(const uint8_t* d, uint32_t within) { return d[0] >= 34 && within + d[0] <= BLOCK && 33u + d[32] <= d[0]; }
+/* Parse the record at d (record_ok: checked by the caller). */
 static void parse(struct isofs* fs, const uint8_t* d, uint32_t block, uint32_t offset, bool joliet, struct record* r) {
     memset(r, 0, sizeof(*r));
     r->extent = get_le32(d + 2) + d[1]; r->size = get_le32(d + 10); r->flags = d[25]; r->block = block; r->offset = offset;
@@ -158,6 +162,9 @@ static void parse(struct isofs* fs, const uint8_t* d, uint32_t block, uint32_t o
         unsigned su = 33 + name_length + (name_length & 1 ? 0 : 1) + fs->skip;
         if (su < d[0]) rock_ridge(fs, d + su, d[0] - su, r);
     }
+    if (r->dot) return;   /* a name is one path component, and never "." or ".." */
+    for (char* c = r->name; *c; c++) if (*c == '/') *c = '_';
+    if (r->name[0] == '.' && (!r->name[1] || (r->name[1] == '.' && !r->name[2]))) r->name[0] = '_';
 }
 static uint64_t ino_of(const struct record* r) {
     if (r->flags & 2) return (uint64_t)r->extent << 11 | 1;
@@ -170,13 +177,14 @@ static int fill(struct isofs* fs, const struct record* r, fat32_file_t* f) {
     if (dir && r->child) {   /* a relocated directory: its length from its own "." record */
         uint8_t* b; if (read_block(fs, f->first, &b) || b[0] < 34) return -5;
         f->parent = get_le32(b + 10);
-    } else if (dir) f->parent = (uint32_t)r->size;
+    } else if (dir) f->parent = r->size > 0xFFFFFFFFULL ? 0xFFFFFFFFU : (uint32_t)r->size;
     f->dir_lba = r->block; f->dir_off = r->offset; f->iflags = r->flags & 0x80 ? MULTI_EXTENT : 0;
     strncpy(f->name, r->name, FAT32_LFN_MAX); f->name[FAT32_LFN_MAX] = 0;
     uint64_t ino = ino_of(r); f->ino = (uint32_t)ino; f->generation = (uint32_t)(ino >> 32);
     if (r->have_px && !fs->override_perm) {
-        f->mode = r->mode; f->uid = r->uid; f->gid = r->gid; f->nlink = r->nlink ? r->nlink : 1;
-        if (r->child) f->mode = S_IFDIR | (r->mode & 07777);
+        uint32_t type = r->mode & S_IFMT;   /* PX names the type, but the record says whether it is a directory */
+        if (dir) type = S_IFDIR; else if (type != S_IFLNK && type != 0020000 && type != 0060000 && type != 0010000 && type != 0140000) type = S_IFREG;
+        f->mode = type | (r->mode & 07777); f->uid = r->uid; f->gid = r->gid; f->nlink = r->nlink ? r->nlink : 1;
         uint32_t k; if (credentials_kernel_from_visible(r->uid, false, &k)) f->uid = k;
         if (credentials_kernel_from_visible(r->gid, true, &k)) f->gid = k;
     } else {
@@ -195,7 +203,7 @@ static void root(struct isofs* fs, fat32_file_t* f) {
     f->mtime = f->atime = f->ctime = f->btime = fs->created;
     if (fs->rock) {   /* the root's "." record carries its Rock Ridge attributes */
         uint8_t* b; struct record r;
-        if (!read_block(fs, fs->root_extent, &b) && b[0] >= 34) {
+        if (!read_block(fs, fs->root_extent, &b) && record_ok(b, 0)) {
             uint8_t copy[256]; memcpy(copy, b, b[0]);
             parse(fs, copy, fs->root_extent, 0, false, &r);
             if (r.have_px && !fs->override_perm) {
@@ -208,24 +216,25 @@ static void root(struct isofs* fs, fat32_file_t* f) {
 }
 /* The record at *position (byte offset in the directory extent) -> r; 1, 0 at the end, -errno. */
 static int next_record(struct isofs* fs, uint32_t extent, uint32_t size, uint64_t* position, struct record* r) {
+    if (size > DIR_BYTES) size = DIR_BYTES;
     while (*position < size) {
         uint32_t block = extent + (uint32_t)(*position / BLOCK), within = (uint32_t)(*position % BLOCK);
         uint8_t* b; if (read_block(fs, block, &b)) return -5;
         unsigned len = b[within];
         if (!len) { *position = (*position / BLOCK + 1) * BLOCK; continue; }
-        if (len < 34 || within + len > BLOCK || 33u + b[within + 32] > len) return -5;
+        if (within + 34 > BLOCK || !record_ok(b + within, within)) return -5;
         uint8_t record[256]; memcpy(record, b + within, len);
         *position += len;
         parse(fs, record, block, within, fs->joliet, r);
         if (r->dot || (r->flags & 4) || r->relocated) continue;   /* ".", "..", associated files, relocated directories */
         if (!r->name[0]) continue;
         if ((r->flags & 0x80)) {   /* multi-extent: the size of every following part of the same file */
-            uint64_t total = r->size, at = *position; struct record more;
+            uint64_t total = r->size, at = *position; struct record more; unsigned parts = 1;
             while (at < size) {
                 uint32_t mb = extent + (uint32_t)(at / BLOCK), mw = (uint32_t)(at % BLOCK);
                 uint8_t* x; if (read_block(fs, mb, &x)) return -5;
                 unsigned l = x[mw]; if (!l) { at = (at / BLOCK + 1) * BLOCK; continue; }
-                if (l < 34 || mw + l > BLOCK) return -5;
+                if (mw + 34 > BLOCK || !record_ok(x + mw, mw) || ++parts > FILE_PARTS) return -5;
                 uint8_t rec[256]; memcpy(rec, x + mw, l); at += l;
                 parse(fs, rec, mb, mw, fs->joliet, &more);
                 total += more.size; *position = at;
@@ -306,7 +315,7 @@ static int64_t iso_read(struct mount* m, fat32_file_t* f, uint64_t offset, uint6
     if (f->is_dir) return -21;
     if ((f->mode & S_IFMT) == S_IFLNK) {   /* the link target, from the record's SL entries */
         uint8_t* b; if (read_block(fs, f->dir_lba, &b)) return -5;
-        uint8_t record[256]; unsigned len = b[f->dir_off]; if (len < 34 || f->dir_off + len > BLOCK) return -5;
+        uint8_t record[256]; unsigned len = b[f->dir_off]; if (f->dir_off + 34 > BLOCK || !record_ok(b + f->dir_off, f->dir_off)) return -5;
         memcpy(record, b + f->dir_off, len);
         struct record* r = (void*)arena_alloc(sizeof(struct record)); if (!r) return -12;
         parse(fs, record, f->dir_lba, f->dir_off, false, r);
@@ -318,12 +327,12 @@ static int64_t iso_read(struct mount* m, fat32_file_t* f, uint64_t offset, uint6
     if (length > f->size - offset) length = f->size - offset;
     if (!(f->iflags & MULTI_EXTENT)) return extent_read(fs, f->first, f->size, offset, length, buffer);
     /* multi-extent: walk the parts from the first record */
-    uint64_t done = 0, base = 0; uint32_t block = f->dir_lba, within = f->dir_off;
+    uint64_t done = 0, base = 0; uint32_t block = f->dir_lba, within = f->dir_off; unsigned parts = 0;
     while (done < length) {
         uint8_t* b; if (read_block(fs, block, &b)) return -5;
         unsigned len = b[within];
-        if (!len) { block++; within = 0; continue; }
-        if (len < 34 || within + len > BLOCK) return -5;
+        if (!len && within) { block++; within = 0; continue; }   /* the next part did not fit into this block */
+        if (within + 34 > BLOCK || !record_ok(b + within, within) || ++parts > FILE_PARTS) return -5;
         uint32_t extent = get_le32(b + within + 2) + b[within + 1], size = get_le32(b + within + 10); uint8_t flags = b[within + 25];
         if (offset + done < base + size) {
             int64_t n = extent_read(fs, extent, size, offset + done - base, length - done, (uint8_t*)buffer + done);

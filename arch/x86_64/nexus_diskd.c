@@ -9,14 +9,16 @@
  *   filesystem-mount(-system), filesystem-unmount-others, eject-media(-system), power-off-drive(-system),
  *   modify-device(-system), encrypted-unlock(-system), encrypted-lock-others, org.nexus.disks.health.
  * "-system" = a drive that is neither USB-attached nor removable, or the one the system runs from. The active local session's user (the seat's console
- * user) mounts, ejects and unlocks removable media without a password; format/partition/check and everything on internal
+ * user) mounts, ejects and unlocks removable media without a password (Aurora, which runs as the first account, asks for
+ * that user when a drive is plugged in: AUTOMOUNT); format/partition/check and everything on internal
  * disks need an administrator: for an INTERACTIVE request this service starts Aurora's password dialog in the caller's
  * session itself (ask_user, as nexus-logind does), with a sentence that names the operation and the drive; the password
  * goes from the dialog to this service only, and what is done is exactly what the dialog said. A disk that holds
  * the running system (a mount outside the media folders or swap, also through encryption, a volume group or a RAID; every
  * disk when the system's own is not known) is never written, checked or ejected; the state is looked up again once the
  * drive's lock is held. A mount belongs to the user below whose /media/<user> it is (root's folder, readable by that
- * user's group only); an unlocked LUKS volume to the user that unlocked it (/run/nexus-diskd/unlocked/<name>).
+ * user's group only), and files of a file system without owners are that user's alone (umask); an unlocked LUKS volume
+ * belongs to the user that unlocked it (/run/nexus-diskd/unlocked/<name>).
  * Volumes whose device disappears while mounted are lazily unmounted and their LUKS mapping closed (kernel uevents), as
  * udisks' cleanup does.
  * Tools: Debian's dosfstools, exfatprogs, e2fsprogs, fdisk (sfdisk), cryptsetup, ntfs-3g (media_install.py disktools);
@@ -44,6 +46,7 @@
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -284,12 +287,12 @@ static bool broker(const char* line, char* reply, size_t size) {
     close(s); reply[used] = 0; reply[strcspn(reply, "\n")] = 0;
     return used > 0;
 }
-/* 1 authorized, 0 authentication required, -1 denied (why) */
-static int authorize(unsigned uid, const char* action, const char* password, char* why, size_t size) {
+/* 1 authorized, 0 authentication required, -1 denied (why). pid: the client; what the user allowed is remembered for that process */
+static int authorize(unsigned uid, pid_t pid, const char* action, const char* password, char* why, size_t size) {
     if (uid == 0) return 1;
     char line[512], reply[128];
-    if (password) snprintf(line, sizeof(line), "CHECK %u %s %s\n", uid, action, password);
-    else snprintf(line, sizeof(line), "QUERY %u %s\n", uid, action);
+    if (password) snprintf(line, sizeof(line), "CHECK %u:%d %s %s\n", uid, (int)pid, action, password);
+    else snprintf(line, sizeof(line), "QUERY %u:%d %s\n", uid, (int)pid, action);
     bool ok = broker(line, reply, sizeof(reply)); wipe(line, sizeof(line));
     if (!ok) { snprintf(why, size, "no-broker"); return -1; }
     if (!strcmp(reply, "AUTHORIZED")) return 1;
@@ -299,7 +302,8 @@ static int authorize(unsigned uid, const char* action, const char* password, cha
 }
 
 /* ---------------------------------------------------------------- the request being served */
-static int client = -1; static unsigned peer_uid; static gid_t peer_gid; static char peer_name[64];
+#define PR_NEXUS_SEAT 0x4E585301   /* the user who has the screen (seat.c) */
+static int client = -1; static unsigned peer_uid; static pid_t peer_pid; static gid_t peer_gid; static char peer_name[64];
 static const char* password; static const char* passphrase;
 static char op[16], arg1[128];
 static bool interactive; static char app_name[64];         /* the client waits while the user answers a dialog; its name */
@@ -314,7 +318,7 @@ static void reply(const char* format, ...) {
 /* 1 go on; 0 replied (AUTH-REQUIRED / DENIED) */
 static int gate(const char* action) {
     if (agreed[0] && strcmp(agreed, sentence)) { reply("BUSY the drive has changed while the password dialog was open"); return 0; }
-    char why[96]; int a = authorize(peer_uid, action, password, why, sizeof(why));
+    char why[96]; int a = authorize(peer_uid, peer_pid, action, password, why, sizeof(why));
     if (a == 1) return 1;
     if (a == 0 && interactive) { snprintf(wanted, sizeof(wanted), "%s", action); return 0; }   /* serve() asks once the drive's lock is free, then starts over */
     if (a == 0) reply("AUTH-REQUIRED %s", action); else reply("DENIED %s", why);
@@ -442,15 +446,15 @@ static int mount_at(const struct dev* d, const char* base, char* point, size_t s
         chosen = !mkdir(point, 0700);
     }
     if (!chosen) { snprintf(msg, msize, "no free mount point in %s", base); return -1; }
-    unsigned long flags = MS_NOSUID | MS_NODEV; char options[200] = ""; const char* type = d->fstype;
-    if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,shortname=mixed,utf8,showexec,flush,errors=remount-ro", peer_uid, (unsigned)peer_gid);
-    else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,iocharset=utf8,errors=remount-ro", peer_uid, (unsigned)peer_gid);
-    else if (!strcmp(type, "iso9660") || !strcmp(type, "udf")) { flags |= MS_RDONLY; snprintf(options, sizeof(options), "uid=%u,gid=%u,iocharset=utf8", peer_uid, (unsigned)peer_gid); }
+    unsigned long flags = MS_NOSUID | MS_NODEV; char options[200] = ""; const char* type = d->fstype;   /* no owners on the disk: the masks keep everybody else out */
+    if (!strcmp(type, "vfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,umask=0077,shortname=mixed,utf8,showexec,flush,errors=remount-ro", peer_uid, (unsigned)peer_gid);
+    else if (!strcmp(type, "exfat")) snprintf(options, sizeof(options), "uid=%u,gid=%u,umask=0077,iocharset=utf8,errors=remount-ro", peer_uid, (unsigned)peer_gid);
+    else if (!strcmp(type, "iso9660") || !strcmp(type, "udf")) { flags |= MS_RDONLY; snprintf(options, sizeof(options), "uid=%u,gid=%u,mode=0500,dmode=0500,iocharset=utf8", peer_uid, (unsigned)peer_gid); }
     else if (!strcmp(type, "ext4") || !strcmp(type, "ext3") || !strcmp(type, "ext2")) {   /* POSIX ownership on disk (take-ownership at format) */
         if (fuse_mount("fuse2fs", d->node, point, "allow_other,nosuid,nodev", msg, msize)) { rmdir(point); return -1; }
         return 0;
     } else if (!strcmp(type, "ntfs") || !strcmp(type, "ntfs3")) {
-        snprintf(options, sizeof(options), "uid=%u,gid=%u,windows_names,allow_other,nosuid,nodev", peer_uid, (unsigned)peer_gid);
+        snprintf(options, sizeof(options), "uid=%u,gid=%u,umask=0077,windows_names,allow_other,nosuid,nodev", peer_uid, (unsigned)peer_gid);
         if (fuse_mount("ntfs-3g", d->node, point, options, msg, msize)) { rmdir(point); return -1; }
         return 0;
     } else { rmdir(point); snprintf(msg, msize, "cannot mount a %s file system", type[0] ? type : "unknown"); return -1; }
@@ -690,7 +694,7 @@ static void serve(int c) {
     client = c;
     struct ucred peer; socklen_t len = sizeof(peer);
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len)) return;
-    peer_uid = peer.uid; struct passwd* pw = getpwuid(peer.uid);
+    peer_uid = peer.uid; peer_pid = peer.pid; struct passwd* pw = getpwuid(peer.uid);
     peer_gid = pw ? pw->pw_gid : peer.gid; snprintf(peer_name, sizeof(peer_name), "%s", pw ? pw->pw_name : peer.uid == 1000 ? "nexus" : "");
     snprintf(op, sizeof(op), "request"); arg1[0] = 0;
     int got = read_request(c, request, sizeof(request));
@@ -719,6 +723,18 @@ static void serve(int c) {
 done:
     wipe(request, sizeof(request)); wipe(answer, sizeof(answer)); password = passphrase = NULL;
 }
+/* Mounts that left with their drive in the last minute: the desktop asks DETACH when it hears of the removal, maybe after
+ * this service did it, and warns only when the drive had not been ejected before. */
+static struct { char point[PATH_MAX]; time_t when; } pulled[8];
+static time_t seconds_now(void) { struct timespec t; clock_gettime(CLOCK_BOOTTIME, &t); return t.tv_sec; }
+static void pulled_note(const char* point) {
+    unsigned oldest = 0; for (unsigned i = 1; i < 8; i++) if (pulled[i].when < pulled[oldest].when) oldest = i;
+    snprintf(pulled[oldest].point, sizeof(pulled[oldest].point), "%s", point); pulled[oldest].when = seconds_now() + 1;
+}
+static bool was_pulled(const char* point) {
+    for (unsigned i = 0; i < 8; i++) if (pulled[i].when && seconds_now() - pulled[i].when < 60 && !strcmp(pulled[i].point, point)) return true;
+    return false;
+}
 static void handle(const char* first) {
     char a2[32] = "", a3[64] = ""; int fields = sscanf(first, "%15s %127s %31s %63s", op, arg1, a2, a3); snprintf(sentence, sizeof(sentence), "perform %s", op);
     if (fields < 1) { reply("INVALID empty"); return; }
@@ -726,6 +742,13 @@ static void handle(const char* first) {
     if (!strcmp(op, "PING")) { reply("OK nexus-diskd 1"); return; }
     if (!strcmp(op, "LIST")) { list_devices(); return; }
     if (fields < 2) { reply("INVALID missing device"); return; }
+    if (!strcmp(op, "AUTOMOUNT")) {   /* from here on this is MOUNT, asked by the user who has the screen */
+        if (peer_pid != 1) { reply("DENIED only the desktop can ask for another user"); return; }
+        char* end; errno = 0; unsigned long uid = strtoul(a2, &end, 10); if (fields != 3 || a2[0] < '0' || a2[0] > '9' || *end || errno) { reply("INVALID usage: AUTOMOUNT DEV UID"); return; }
+        long seat = prctl(PR_NEXUS_SEAT, 0, 0, 0, 0); if (seat < 0 || uid != (unsigned long)seat) { reply("DENIED user %lu does not have the screen", uid); return; }
+        struct passwd* pw = getpwuid((uid_t)uid); if (!pw) { reply("DENIED unknown-user"); return; }
+        peer_uid = pw->pw_uid; peer_gid = pw->pw_gid; snprintf(peer_name, sizeof(peer_name), "%s", pw->pw_name); snprintf(op, sizeof(op), "MOUNT");
+    }
     /* LABEL may contain spaces: the rest of the line after the type */
     const char* label_text = a3;
     if (fields >= 4) { const char* p = first; for (int f = 0; f < 3; f++) { while (*p && *p != ' ') p++; while (*p == ' ') p++; } label_text = p; }
@@ -736,7 +759,7 @@ static void handle(const char* first) {
     if (point_arg) snprintf(sentence, sizeof(sentence), "unmount %.100s", point_arg);
     if (detach) {   /* a mount whose device left: lazily unmounted (the owner, or root) */
         struct find f = {NULL, point_arg, "", "", ""};
-        if (!each_mount(find_visit, &f)) { reply("OK not mounted"); return; }
+        if (!each_mount(find_visit, &f)) { reply(own_point(point_arg) && was_pulled(point_arg) ? "OK detached" : "OK not mounted"); return; }
         if (!own_point(point_arg) && !gate(A "filesystem-unmount-others")) return;
         struct stat st; if (!strncmp(f.source, "/dev/", 5) && !stat(f.source, &st)) { reply("INVALID the device is still present: use UNMOUNT"); return; }
         if (umount2(point_arg, MNT_DETACH)) { reply("ERROR %s", strerror(errno)); return; }
@@ -865,7 +888,7 @@ static struct child children[CHILDREN_MAX + 8];   /* connections; the last 8 pla
 static void detach_all(const char* node) {
     for (int guard = 0; guard < 8; guard++) {
         char point[PATH_MAX]; if (!mounted(node, point, sizeof(point)) || !media_point(point)) break;
-        int r = umount2(point, MNT_DETACH) ? -errno : 0; if (!r) rmdir(point);
+        int r = umount2(point, MNT_DETACH) ? -errno : 0; if (!r) { rmdir(point); pulled_note(point); }
         printf("[64] DISKD UNSAFE REMOVAL source=%s point=%s detach=%d\n", node, point, r); fflush(stdout);
         if (r) break;
     }

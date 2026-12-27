@@ -2,7 +2,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -34,11 +33,16 @@
 #define SESSIONS 8
 #define LOGIND_NOTIFY "/run/nexus/logind-notify"   /* nexus-logind re-reads "sessions" when poked (nexus_logind.c) */
 enum { FREE, STARTING, READY, ENDING };
+#define PROGRAMS 64      /* running programs that Aurora started in one foreign session */
+#define UNANSWERED 16    /* ... of which so many may wait for the agent's answer */
+#define NUMBERS 0x40000000   /* aurora_session_run()'s numbers: above every process number */
+struct program { pid_t number, pid; };   /* number 0: free; pid 0: the agent has not answered yet */
 struct session {
     int state, id; unsigned uid, gid; char name[33], home[129];
     bool boot, logged_in, was_up; uint64_t since_us;
     pid_t agent; int ctl, listen_fd, control_fd, notify_fd;
     struct wl_event_source *ctl_source, *listen_source, *notify_source;
+    struct program programs[PROGRAMS];
 };
 static struct session sessions[SESSIONS];
 static int active;   /* index of the active session (0 = the desktop user's own) */
@@ -197,6 +201,29 @@ static void release(struct session* s) {
     logind_poke();
     if (was_ready || was_active) aurora_lock_session_ended(uid, was_active);
 }
+/* ---- the agent of a foreign session ----
+ * It starts the session's programs, and it runs as that user, who can stop it. Aurora, the one process that everybody's
+ * desktop runs in, therefore never waits for it: a request that does not fit into the socket has failed, and a program is
+ * known by a number of Aurora's own until its end. The agent's process numbers are only its word, they stay in here. */
+static bool agent_send(struct session* s, const char* data, size_t size) { return s->ctl >= 0 && send(s->ctl, data, size, MSG_NOSIGNAL | MSG_DONTWAIT) == (ssize_t)size; }
+static bool send_logout(struct session* s) { return agent_send(s, "logout", sizeof("logout")); }
+static void program_ended(struct program* p, int status) {
+    pid_t number = p->number; p->number = p->pid = 0;
+    if (!aurora_reader_reaped(number)) aurora_host_reaped(number, status);
+}
+static void program_answered(struct session* s, pid_t pid) {   /* requests are answered in their order; pid 0: it could not be started */
+    struct program* p = NULL;
+    for (int i = 0; i < PROGRAMS; i++) if (s->programs[i].number && !s->programs[i].pid && (!p || s->programs[i].number < p->number)) p = &s->programs[i];
+    if (!p) return;
+    printf("[64] AURORA SESSION PROGRAM user=%s number=%ld pid=%ld\n", s->name, (long)p->number, (long)pid); fflush(stdout);
+    if (pid > 1) { p->pid = pid; return; }
+    program_ended(p, 127 << 8); if (s == &sessions[active]) aurora_shell_notice("The application could not be started.");
+}
+pid_t aurora_session_pid(pid_t number) {
+    if (number < NUMBERS) return number;
+    for (int i = 1; i < SESSIONS; i++) for (int k = 0; k < PROGRAMS; k++) if (sessions[i].programs[k].number == number) return sessions[i].programs[k].pid;
+    return 0;
+}
 static void record(struct session* s, char* data, size_t size, int* fds, int nfds) {
     char* f[16]; int n = 0;
     if (!size || data[size - 1]) goto drop;
@@ -215,8 +242,7 @@ static void record(struct session* s, char* data, size_t size, int* fds, int nfd
         s->listen_source = wl_event_loop_add_fd(loop, s->listen_fd, WL_EVENT_READABLE, wayland_ready, s);
         s->notify_source = wl_event_loop_add_fd(loop, s->notify_fd, WL_EVENT_READABLE, notify_ready, s);
         if (!s->listen_source || !s->notify_source || !aurora_control_add_listener(s->control_fd, s->uid)) {
-            const char logout[] = "logout"; if (send(s->ctl, logout, sizeof(logout), MSG_NOSIGNAL) < 0) {}
-            s->state = ENDING; aurora_lock_session_result(AURORA_AUTH_UNAVAILABLE, s->uid); goto drop;
+            send_logout(s); s->state = ENDING; aurora_lock_session_result(AURORA_AUTH_UNAVAILABLE, s->uid); goto drop;
         }
         s->state = READY; s->was_up = true; s->since_us = realtime_us();
         printf("[64] AURORA SESSION LOGIN user=%s uid=%u id=%d agent=%ld first=%s\n", s->name, s->uid, s->id, (long)s->agent, f[4]); fflush(stdout);
@@ -224,7 +250,12 @@ static void record(struct session* s, char* data, size_t size, int* fds, int nfd
         aurora_lock_session_result(AURORA_AUTH_OK, s->uid);
         goto drop;
     }
-    if (!strcmp(f[0], "exit") && n == 3) { if (!aurora_reader_reaped((pid_t)atoi(f[1]))) aurora_host_reaped((pid_t)atoi(f[1]), atoi(f[2])); goto drop; }
+    if (!strcmp(f[0], "started") && n == 3) { program_answered(s, (pid_t)atoi(f[2])); goto drop; }
+    if (!strcmp(f[0], "failed") && n == 3) { program_answered(s, 0); goto drop; }
+    if (!strcmp(f[0], "exit") && n == 3) {
+        pid_t pid = (pid_t)atoi(f[1]); for (int i = 0; pid > 1 && i < PROGRAMS; i++) if (s->programs[i].number && s->programs[i].pid == pid) { program_ended(&s->programs[i], atoi(f[2])); break; }
+        goto drop;
+    }
     if (!strcmp(f[0], "bye")) { s->state = ENDING; goto drop; }
 drop:
     for (int i = 0; i < nfds; i++) if (fds[i] >= 0) close(fds[i]);
@@ -246,13 +277,12 @@ static bool read_record(struct session* s, char* out, size_t* size, int* fds, in
 static char buffer[NEXUS_SESSION_RECORD + 1];
 static int ctl_ready(int fd, uint32_t mask, void* data) {
     struct session* s = data; (void)fd;
-    for (;;) {
+    for (int i = 0; i < AT_A_TIME; i++) {
         size_t size; int fds[4], nfds;
         if (!read_record(s, buffer, &size, fds, &nfds)) { release(s); return 0; }
-        if (!size) break;
+        if (!size) { if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) release(s); return 0; }
         record(s, buffer, size, fds, nfds);
     }
-    if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) release(s);
     return 0;
 }
 void aurora_session_start(const char* name, const char* password) {
@@ -292,7 +322,9 @@ bool aurora_session_reaped(pid_t pid, int status) {
     }
     return false;
 }
-static bool send_logout(struct session* s) { const char logout[] = "logout"; return s->ctl >= 0 && send(s->ctl, logout, sizeof(logout), MSG_NOSIGNAL) == (ssize_t)sizeof(logout); }
+/* An agent that takes no request any more cannot be signalled either (it runs as another user): the session ends without
+ * it. It notices that its socket is closed once it runs again. */
+static void end_session(struct session* s) { s->state = ENDING; if (!send_logout(s)) release(s); }
 void aurora_session_logout(void) {
     struct session* s = &sessions[active];
     printf("[64] AURORA SESSION LOGOUT REQUEST user=%s uid=%u\n", s->name, s->uid); fflush(stdout);
@@ -301,13 +333,17 @@ void aurora_session_logout(void) {
         aurora_host_session_end_clients(s->uid, SIGTERM); aurora_session_boot_login(false); aurora_lock_session_ended(s->uid, true); return;
     }
     if (s->state != READY) return;
-    s->state = ENDING; if (!send_logout(s) && s->agent > 0) kill(s->agent, SIGTERM);
-    activate(0); aurora_lock_session_ended(s->uid, true);   /* the greeter at once; the agent ends the user's processes */
+    unsigned uid = s->uid; s->state = ENDING; bool told = send_logout(s);
+    activate(0); aurora_lock_session_ended(uid, true);   /* the greeter at once; the agent ends the user's processes */
+    if (!told) release(s);
 }
 void aurora_session_shutdown(void) { for (int i = 1; i < SESSIONS; i++) if (sessions[i].state == READY) { sessions[i].state = ENDING; send_logout(&sessions[i]); } }
 pid_t aurora_session_run(char** command, const char* tag) {
     struct session* s = &sessions[active];
     if (s->boot || s->state != READY) return -1;
+    struct program* p = NULL; int waiting = 0;
+    for (int i = 0; i < PROGRAMS; i++) if (!s->programs[i].number) p = &s->programs[i]; else if (!s->programs[i].pid) waiting++;
+    if (!p || waiting >= UNANSWERED) { printf("[64] AURORA SESSION PROGRAM user=%s app=%s refused: %s\n", s->name, tag, p ? "the agent does not answer" : "too many programs"); fflush(stdout); return -1; }
     static char out[NEXUS_SESSION_RECORD]; size_t used = 0; char** env = command; int envc = 0;
     while (command[0] && command[0][0] != '/' && strchr(command[0], '=')) { command++; envc++; }
     int argc = 0; while (command[argc]) argc++;
@@ -320,20 +356,9 @@ pid_t aurora_session_run(char** command, const char* tag) {
     PUT(counts[1]);
     for (int i = 0; i < envc; i++) PUT(env[i]);
 #undef PUT
-    if (send(s->ctl, out, used, MSG_NOSIGNAL) != (ssize_t)used) return -1;
-    /* the agent answers at once ("started"/"failed"); other records that come first are handled on the way */
-    for (int waited = 0; waited < 3000; waited += 20) {
-        struct pollfd p = {s->ctl, POLLIN, 0}; if (poll(&p, 1, 20) <= 0) continue;
-        size_t size; int fds[4], nfds;
-        if (!read_record(s, buffer, &size, fds, &nfds)) return -1;   /* closed: ctl_ready will release it */
-        if (!size) continue;
-        if (size > 8 && !memcmp(buffer, "started", 8) && !strcmp(buffer + 8, tag)) {   /* never 0 to a caller that goes on as after fork(): it would run the program in Aurora itself */
-            for (int i = 0; i < nfds; i++) close(fds[i]);
-            size_t at = 8 + strlen(tag) + 1; long pid = at < size ? strtol(buffer + at, NULL, 10) : 0; return pid > 1 && pid <= INT32_MAX ? (pid_t)pid : -1; }
-        if (size > 7 && !memcmp(buffer, "failed", 7) && !strcmp(buffer + 7, tag)) { for (int i = 0; i < nfds; i++) close(fds[i]); return -1; }
-        record(s, buffer, size, fds, nfds);
-    }
-    return -1;
+    if (!agent_send(s, out, used)) return -1;
+    static pid_t last = NUMBERS; if (++last == INT32_MAX) last = NUMBERS + 1;
+    p->number = last; p->pid = 0; return last;   /* never 0: the caller goes on as after fork() and would run the program in Aurora itself */
 }
 
 /* ---- control socket: the seat for logind and tests ---- */
@@ -378,7 +403,7 @@ static bool control_terminate(const char* args, const char* body, struct aurora_
     struct session* s = by_id_text(args); if (!s) { snprintf(error, size, "no such session"); return false; }
     if (s == &sessions[active]) aurora_session_logout();
     else if (s->boot) { aurora_reader_session_end(s->uid); aurora_clipboard_forget(s->uid); aurora_host_session_end_clients(s->uid, SIGTERM); s->logged_in = false; logind_poke(); }
-    else { s->state = ENDING; send_logout(s); }
+    else end_session(s);
     return true;
 }
 static bool control_inhibit(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {

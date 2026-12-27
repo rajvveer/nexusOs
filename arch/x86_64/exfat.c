@@ -31,16 +31,25 @@
 #define NOFATCHAIN 1u
 #define PARENT_CONTIG 2u
 #define EOC 0xFFFFFFFFu
+#define BAD_CLUSTER 0xFFFFFFF7u         /* above it: end marks (Linux reads all of them as the end) */
+#define MAX_CLUSTERS 0xFFFFFFF5u        /* the specification's limit; the largest cluster number stays below BAD_CLUSTER */
 #define MAX_SET 19
+#define DIR_ENTRIES (256u * 1048576 / 32)   /* a directory has at most 256 MiB */
 
 struct sector_cache { uint64_t sector; uint8_t* data; uint64_t used; bool valid, dirty; };
 struct ident { uint64_t slot, ino; };
+/* A walk along a FAT chain. A chain never comes back to a cluster it passed: `mark` stays behind and moves up at every
+ * power of two (Brent), so a loop ends the walk soon after it was entered, not after as many steps as a file claims. */
+struct chain { uint32_t at, mark; uint64_t steps, move; };
+struct dir_iter { uint32_t first; struct chain at; uint64_t index, limit; bool contig; };   /* limit: entries (DataLength / 32) */
 struct exfat {
     struct mount* m; struct block_partition* part;
     uint32_t sector_size, scale, cluster_sectors, cluster_bytes, entries_per_cluster;
     uint64_t volume_sectors, fat_offset, fat_length, heap_offset;
     uint32_t clusters, root_cluster, serial, free_count, next_free, epoch;   /* epoch: bumped when clusters are freed */
     bool readonly, found_dirty, marked_dirty, io_failed, quiet, keep_dots;
+    unsigned damaged;                                 /* entry sets skipped (the messages about them end after a few) */
+    struct dir_iter scan; uint32_t scan_epoch;        /* where the last readdir call ended */
     uint32_t* bitmap_chain; uint32_t bitmap_clusters; uint64_t bitmap_bytes;
     uint16_t* upcase;
     uint32_t uid, gid; uint16_t fmask, dmask; int64_t offset_ns;
@@ -117,6 +126,15 @@ static int fat_get(struct exfat* fs, uint32_t c, uint32_t* value) {
     uint8_t* s = sector_get(fs, sector); if (!s) return -5;
     *value = get_le32(s + at % fs->sector_size); return 0;
 }
+static void chain_begin(struct chain* w, uint32_t first) { w->at = w->mark = first; w->steps = 0; w->move = 1; }
+static int chain_next(struct exfat* fs, struct chain* w) {   /* 0, -ENODATA behind the last cluster, -EIO: a damaged chain */
+    uint32_t next; if (fat_get(fs, w->at, &next)) return -5;
+    if (next > BAD_CLUSTER) return -61;
+    if (!valid_cluster(fs, next) || next == w->mark) return -5;
+    w->at = next;
+    if (++w->steps == w->move) { w->mark = next; w->move *= 2; }
+    return 0;
+}
 static int fat_set(struct exfat* fs, uint32_t c, uint32_t value) {
     if (c >= fs->clusters + 2) return -5;
     uint64_t at = (uint64_t)c * 4, sector = fs->fat_offset + at / fs->sector_size;
@@ -132,10 +150,11 @@ static int bitmap_locate(struct exfat* fs, uint32_t c, uint64_t* sector, unsigne
     *sector = cluster_sector(fs, fs->bitmap_chain[which]) + within / fs->sector_size; *byte = (unsigned)(within % fs->sector_size); *bit = index % 8;
     return 0;
 }
-static int bitmap_get(struct exfat* fs, uint32_t c, bool* used) {
+static int bitmap_get(struct exfat* fs, uint32_t c, bool* used, bool* byte_full) {   /* byte_full: c is the first of eight taken ones */
     uint64_t sector; unsigned byte, bit; if (bitmap_locate(fs, c, &sector, &byte, &bit)) return -5;
     uint8_t* s = sector_get(fs, sector); if (!s) return -5;
-    *used = (s[byte] >> bit) & 1; return 0;
+    *used = (s[byte] >> bit) & 1; if (byte_full) *byte_full = !bit && s[byte] == 0xFF;
+    return 0;
 }
 static int bitmap_set(struct exfat* fs, uint32_t c, bool used) {
     uint64_t sector; unsigned byte, bit; if (bitmap_locate(fs, c, &sector, &byte, &bit)) return -5;
@@ -165,9 +184,10 @@ static int allocate_one(struct exfat* fs, uint32_t hint, uint32_t* out) {
     if (!fs->free_count) return -28;
     if (!valid_cluster(fs, hint)) hint = fs->next_free;
     if (!valid_cluster(fs, hint)) hint = 2;
-    for (uint32_t n = 0; n < fs->clusters; n++) {
-        uint32_t c = 2 + (hint - 2 + n) % fs->clusters;
-        bool used; if (bitmap_get(fs, c, &used)) return -5;
+    for (uint64_t n = 0; n < fs->clusters; n++) {
+        uint32_t c = 2 + (uint32_t)((hint - 2 + n) % fs->clusters);
+        bool used, eight; if (bitmap_get(fs, c, &used, &eight)) return -5;
+        if (eight && (uint64_t)c + 6 <= fs->clusters) n += 7;
         if (used) continue;
         if (bitmap_set(fs, c, true)) return -5;
         fs->next_free = c + 1; *out = c; return 0;
@@ -175,20 +195,16 @@ static int allocate_one(struct exfat* fs, uint32_t hint, uint32_t* out) {
     return -28;
 }
 static int cluster_at(struct exfat* fs, fat32_file_t* f, uint64_t index, uint32_t* out) {
-    if (!valid_cluster(fs, f->first)) return -5;
+    if (!valid_cluster(fs, f->first) || index >= fs->clusters) return -5;
     if (f->iflags & NOFATCHAIN) {
-        if (index >= fs->clusters || f->first + index >= (uint64_t)fs->clusters + 2) return -5;
+        if (f->first + index >= (uint64_t)fs->clusters + 2) return -5;
         *out = (uint32_t)(f->first + index); return 0;
     }
-    uint32_t c = f->first; uint64_t at = 0;
-    if (f->chain_epoch == fs->epoch + 1 && f->cursor_index <= index && valid_cluster(fs, f->cursor)) { c = f->cursor; at = f->cursor_index; }
-    for (; at < index; at++) {
-        uint32_t next; if (fat_get(fs, c, &next) || !valid_cluster(fs, next)) return -5;
-        c = next;
-        if (at > fs->clusters) return -5;   /* a loop */
-    }
-    if (index <= 0xFFFFFFFFULL) { f->cursor = c; f->cursor_index = (uint32_t)index; f->chain_epoch = fs->epoch + 1; }
-    *out = c; return 0;
+    struct chain w; chain_begin(&w, f->first); uint64_t at = 0;
+    if (f->chain_epoch == fs->epoch + 1 && f->cursor_index <= index && valid_cluster(fs, f->cursor)) { chain_begin(&w, f->cursor); at = f->cursor_index; }
+    for (; at < index; at++) if (chain_next(fs, &w)) return -5;   /* shorter than the file, damaged, or a loop */
+    f->cursor = w.at; f->cursor_index = (uint32_t)index; f->chain_epoch = fs->epoch + 1;
+    *out = w.at; return 0;
 }
 static int free_clusters(struct exfat* fs, uint32_t first, uint64_t count, bool contig) {   /* count: for NoFatChain objects */
     if (!valid_cluster(fs, first)) return 0;
@@ -291,7 +307,6 @@ static bool same_utf16(struct exfat* fs, const uint16_t* a, unsigned an, const u
 }
 
 /* ---- directories ---- */
-struct dir_iter { uint32_t first, cluster; uint64_t index, limit; bool contig; };   /* limit: entries (DataLength / 32) */
 struct entry_set {
     uint8_t raw[MAX_SET * 32]; unsigned count;                 /* File + secondaries */
     uint64_t sectors[MAX_SET]; uint16_t offsets[MAX_SET];      /* where each entry lives */
@@ -299,25 +314,41 @@ struct entry_set {
     uint16_t name[256]; unsigned name_length;
 };
 static void iter_begin(struct exfat* fs, struct dir_iter* it, uint32_t first, bool contig, uint64_t length) {
-    it->first = first; it->cluster = first; it->index = 0; it->contig = contig;
+    it->first = first; chain_begin(&it->at, first); it->index = 0; it->contig = contig;
     it->limit = length ? length / 32 : (uint64_t)fs->clusters * fs->entries_per_cluster;
+    if (it->limit > DIR_ENTRIES) it->limit = DIR_ENTRIES;
 }
 /* Location of entry `index` (advancing the iterator's cluster: indexes only grow). */
 static int iter_locate(struct exfat* fs, struct dir_iter* it, uint64_t index, uint64_t* sector, unsigned* offset) {
     if (index >= it->limit) return -61;   /* ENODATA: past the end */
-    uint64_t want = index / fs->entries_per_cluster, have = it->index / fs->entries_per_cluster;
-    if (want < have || !valid_cluster(fs, it->cluster)) { it->cluster = it->first; have = 0; }
-    while (have < want) {
-        uint32_t next;
-        if (it->contig) next = it->cluster + 1;
-        else if (fat_get(fs, it->cluster, &next)) return -5;
-        if (!valid_cluster(fs, next)) return -61;
-        it->cluster = next; have++;
+    if (!valid_cluster(fs, it->first)) return it->first ? -5 : -61;
+    uint64_t want = index / fs->entries_per_cluster, have = it->index / fs->entries_per_cluster; int e = 0;
+    if (want < have) { chain_begin(&it->at, it->first); have = 0; }
+    for (; !e && have < want; have++) {
+        if (!it->contig) e = chain_next(fs, &it->at);
+        else if (valid_cluster(fs, it->at.at + 1)) it->at.at++;
+        else e = -5;
     }
-    it->index = index;
+    it->index = e ? 0 : index;
+    if (e) { chain_begin(&it->at, it->first); return e; }
     uint64_t byte = (index % fs->entries_per_cluster) * 32;
-    *sector = cluster_sector(fs, it->cluster) + byte / fs->sector_size; *offset = (unsigned)(byte % fs->sector_size);
+    *sector = cluster_sector(fs, it->at.at) + byte / fs->sector_size; *offset = (unsigned)(byte % fs->sector_size);
     return 0;
+}
+/* What a set's checksum does not say (whoever wrote the volume computed it): a DataLength the volume can hold ... */
+static bool set_fits(struct exfat* fs, const struct entry_set* set) { return get_le64(set->raw + 32 + 24) <= (uint64_t)fs->clusters * fs->cluster_bytes; }
+/* ... and a whole name that is one path component: no '/', no NUL, not "." or "..". */
+static bool set_name(struct entry_set* set) {
+    unsigned n = 0, length = set->raw[32 + 3];
+    for (unsigned i = 2; i < set->count && n < length; i++) {
+        if (set->raw[i * 32] != 0xC1) continue;
+        for (unsigned k = 0; k < 15 && n < length; k++) {
+            uint16_t c = get_le16(set->raw + i * 32 + 2 + k * 2); if (!c || c == '/') return false;
+            set->name[n++] = c;
+        }
+    }
+    set->name_length = n;
+    return n && n == length && !(set->name[0] == '.' && (n == 1 || (n == 2 && set->name[1] == '.')));
 }
 /* The next valid entry set at or after *index; 1 found (index past it), 0 end, -errno. */
 static int next_set(struct exfat* fs, struct dir_iter* it, uint64_t* index, struct entry_set* set) {
@@ -333,31 +364,18 @@ static int next_set(struct exfat* fs, struct dir_iter* it, uint64_t* index, stru
         unsigned count = s[offset + 1] + 1u;
         if (count < 3 || count > MAX_SET) { (*index)++; continue; }
         set->index = *index; set->count = count;
-        bool ok = true;
         for (unsigned i = 0; i < count; i++) {
             uint64_t sec; unsigned off;
-            if (iter_locate(fs, it, *index + i, &sec, &off)) { ok = false; break; }
+            if ((e = iter_locate(fs, it, *index + i, &sec, &off))) return e == -61 ? 0 : e;
             uint8_t* d = sector_get(fs, sec); if (!d) return -5;
             memcpy(set->raw + i * 32, d + off, 32); set->sectors[i] = sec; set->offsets[i] = (uint16_t)off;
         }
-        if (!ok) return 0;
         uint8_t* stream = set->raw + 32;
         bool valid = stream[0] == 0xC0 && get_le16(set->raw + 2) == set_checksum(set->raw, count);
-        unsigned length = valid ? stream[3] : 0;
-        if (valid && (!length || (length + 14) / 15 > count - 2)) valid = false;
         for (unsigned i = 2; valid && i < count; i++) if (set->raw[i * 32] != 0xC1 && set->raw[i * 32] < 0xE0) valid = false;
-        if (valid) {
-            unsigned n = 0;
-            for (unsigned i = 2; i < count && n < length; i++) {
-                if (set->raw[i * 32] != 0xC1) continue;
-                for (unsigned k = 0; k < 15 && n < length; k++) set->name[n++] = get_le16(set->raw + i * 32 + 2 + k * 2);
-            }
-            set->name_length = n;
-            if (n != length || name_hash(fs, set->name, n) != get_le16(stream + 4)) valid = false;
-        }
         *index += count;
-        if (valid) return 1;
-        vga_print("[64] exfat: skipping a damaged directory entry set (run fsck.exfat)\n");
+        if (valid && set_fits(fs, set) && set_name(set) && name_hash(fs, set->name, set->name_length) == get_le16(stream + 4)) return 1;
+        if (++fs->damaged <= 16) vga_print(fs->damaged < 16 ? "[64] exfat: skipping a damaged directory entry set (run fsck.exfat)\n" : "[64] exfat: more damaged directory entry sets, not reported any more\n");
     }
 }
 static uint64_t slot_of(struct exfat* fs, const struct entry_set* set) { return set->sectors[0] * (fs->sector_size / 32) + set->offsets[0] / 32; }
@@ -380,6 +398,9 @@ static void ident_set(struct exfat* fs, uint64_t slot, uint64_t ino) {
     fs->idents[fs->ident_count++] = (struct ident){slot, ino};
 }
 static uint64_t fresh_ino(struct exfat* fs) { return (1ULL << 42) + ++fs->generation; }
+/* dir_lba holds the File entry's sector only when every sector number fits (and none is the root's mark); entries of
+ * larger volumes are found by their index in the parent. */
+static bool entry_by_sector(struct exfat* fs) { return fs->volume_sectors <= MOUNT_ROOT_LBA; }
 static void fill(struct exfat* fs, const struct entry_set* set, const fat32_file_t* dir, fat32_file_t* f) {
     memset(f, 0, sizeof(*f));
     const uint8_t* e = set->raw; const uint8_t* stream = set->raw + 32;
@@ -388,7 +409,7 @@ static void fill(struct exfat* fs, const struct entry_set* set, const fat32_file
     f->first = get_le32(stream + 20); f->size = get_le64(stream + 24);
     f->iflags = (stream[1] & 2 ? NOFATCHAIN : 0) | (dir->iflags & NOFATCHAIN ? PARENT_CONTIG : 0);
     f->read_only = (attr & ATTR_RO) && !f->is_dir;
-    f->dir_lba = (uint32_t)set->sectors[0]; f->dir_off = set->offsets[0];
+    f->dir_lba = entry_by_sector(fs) ? (uint32_t)set->sectors[0] : 1; f->dir_off = set->offsets[0];
     f->parent = dir->first; f->entry_index = (uint32_t)set->index; f->lfn_count = (uint8_t)(set->count - 1);
     from_utf16(set->name, set->name_length, f->name, sizeof(f->name));
     uint64_t ino = ident_get(fs, slot_of(fs, set)); f->ino = (uint32_t)ino; f->generation = (uint32_t)(ino >> 32);
@@ -418,7 +439,8 @@ static int find(struct exfat* fs, const fat32_file_t* dir, const char* name, str
         if (get_le16(set->raw + 32 + 4) == hash && same_utf16(fs, set->name, set->name_length, wanted, (unsigned)n)) return 0;
     return r < 0 ? r : -2;
 }
-static int walk(struct exfat* fs, const char* path, fat32_file_t* dir, const char** leaf) {
+/* The directory of the last component. `avoid` (a first cluster, 0: none): EINVAL when that directory is on the way. */
+static int walk(struct exfat* fs, const char* path, fat32_file_t* dir, const char** leaf, uint32_t avoid) {
     root_file(fs, dir);
     char part[1024];
     for (const char* p = path;;) {
@@ -431,7 +453,7 @@ static int walk(struct exfat* fs, const char* path, fat32_file_t* dir, const cha
         struct entry_set* set = (void*)arena_alloc(sizeof(*set)); if (!set) return -12;
         int e = find(fs, dir, part, set);
         if (!e && !(get_le16(set->raw + 4) & ATTR_DIR)) e = -20;
-        if (!e) { fat32_file_t child; fill(fs, set, dir, &child); *dir = child; }
+        if (!e) { fat32_file_t child; fill(fs, set, dir, &child); *dir = child; if (avoid && child.first == avoid) e = -22; }
         arena_free((uint64_t)set, sizeof(*set));
         if (e) return e;
         p = after;
@@ -443,7 +465,7 @@ static void leaf_name(const char* leaf, char* name, unsigned capacity) {
 static int ex_lookup(struct mount* m, const char* path, fat32_file_t* out) {
     struct exfat* fs = fs_of(m);
     if (!path[0]) { root_file(fs, out); return 0; }
-    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf); if (e) return e;
+    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf, 0); if (e) return e;
     char name[1024]; leaf_name(leaf, name, sizeof(name));
     if (!name[0]) { *out = dir; return 0; }
     struct entry_set* set = (void*)arena_alloc(sizeof(*set)); if (!set) return -12;
@@ -455,18 +477,17 @@ static int ex_lookup(struct mount* m, const char* path, fat32_file_t* out) {
 /* The entry set of a handle, re-read from disk (sectors from the parent's chain). */
 static int load_set(struct exfat* fs, const fat32_file_t* f, struct entry_set* set) {
     struct dir_iter it; iter_begin(fs, &it, f->parent, (f->iflags & PARENT_CONTIG) != 0, 0);
-    unsigned count = f->lfn_count + 1u;
+    unsigned count = f->lfn_count + 1u; bool direct = entry_by_sector(fs);
     if (count < 3 || count > MAX_SET) return -5;
     for (unsigned i = 0; i < count; i++) {
         uint64_t sector; unsigned offset;
-        if (i == 0) { sector = f->dir_lba; offset = f->dir_off; }
-        else if (f->dir_off + i * 32 < fs->sector_size) { sector = f->dir_lba; offset = f->dir_off + i * 32; }
+        if (direct && f->dir_off + i * 32 < fs->sector_size) { sector = f->dir_lba; offset = f->dir_off + i * 32; }
         else if (iter_locate(fs, &it, (uint64_t)f->entry_index + i, &sector, &offset)) return -5;
         uint8_t* d = sector_get(fs, sector); if (!d) return -5;
         memcpy(set->raw + i * 32, d + offset, 32); set->sectors[i] = sector; set->offsets[i] = (uint16_t)offset;
     }
     if (set->raw[0] != 0x85 || set->raw[32] != 0xC0 || set->raw[1] + 1u != count) return -2;
-    set->count = count; set->index = f->entry_index; return 0;
+    set->count = count; set->index = f->entry_index; return set_fits(fs, set) ? 0 : -5;
 }
 static int store_set(struct exfat* fs, struct entry_set* set) {   /* checksum, then each touched sector once */
     put_le16(set->raw + 2, set_checksum(set->raw, set->count));
@@ -486,10 +507,8 @@ static int ex_refresh(struct mount* m, fat32_file_t* f) {
     if (f->detached) return 0;
     struct entry_set* set = (void*)arena_alloc(sizeof(*set)); if (!set) return -12;
     int e = load_set(fs, f, set);
+    if (!e && !set_name(set)) e = -5;
     if (!e) {
-        unsigned n = 0, length = set->raw[32 + 3];
-        for (unsigned i = 2; i < set->count && n < length; i++) for (unsigned k = 0; k < 15 && n < length; k++) set->name[n++] = get_le16(set->raw + i * 32 + 2 + k * 2);
-        set->name_length = n;
         fat32_file_t dir; memset(&dir, 0, sizeof(dir)); dir.first = f->parent; dir.iflags = f->iflags & PARENT_CONTIG ? NOFATCHAIN : 0;
         uint32_t cursor = f->cursor, cursor_index = f->cursor_index, epoch = f->chain_epoch;
         fill(fs, set, &dir, f);
@@ -564,6 +583,7 @@ static int zero_cluster(struct exfat* fs, uint32_t c) {
 static int grow_to(struct exfat* fs, fat32_file_t* f, uint64_t bytes, bool zero) {
     uint64_t have = f->first ? clusters_for(fs, f->size) : 0, need = clusters_for(fs, bytes);
     if (f->first && !valid_cluster(fs, f->first)) return -5;
+    if (need > have && need - have > fs->free_count) return -28;   /* at once: not after taking every free cluster */
     uint32_t last = 0;
     if (have && cluster_at(fs, f, have - 1, &last)) return -5;
     if (!have) f->iflags &= ~NOFATCHAIN;   /* a new allocation is FAT-chained */
@@ -571,7 +591,7 @@ static int grow_to(struct exfat* fs, fat32_file_t* f, uint64_t bytes, bool zero)
         uint32_t fresh;
         if (last && (f->iflags & NOFATCHAIN)) {   /* contiguous: take the next cluster, else become a FAT chain */
             bool used = true;
-            if (valid_cluster(fs, last + 1) && !bitmap_get(fs, last + 1, &used) && !used) {
+            if (valid_cluster(fs, last + 1) && !bitmap_get(fs, last + 1, &used, NULL) && !used) {
                 if (bitmap_set(fs, last + 1, true)) return -5;
                 fresh = last + 1;
                 if (zero && zero_cluster(fs, fresh)) return -5;
@@ -657,8 +677,10 @@ static int ex_readdir(struct mount* m, const fat32_file_t* dir, uint64_t* cookie
     if (!dir->is_dir) return -20;
     struct entry_set* set = (void*)arena_alloc(sizeof(*set)); if (!set) return -12;
     struct dir_iter it; dir_iter_of(fs, dir, &it);
+    if (fs->scan.first == it.first && fs->scan.contig == it.contig && fs->scan_epoch == fs->epoch && fs->scan.index <= *cookie) { fs->scan.limit = it.limit; it = fs->scan; }
     uint64_t index = *cookie;
     int r = next_set(fs, &it, &index, set);
+    fs->scan = it; fs->scan_epoch = fs->epoch;   /* the next call goes on from here: not along the whole chain again */
     if (r == 1) { fill(fs, set, dir, out); *cookie = index; }
     arena_free((uint64_t)set, sizeof(*set));
     return r;
@@ -678,8 +700,8 @@ static int clean_name(struct exfat* fs, const char* leaf, char* name, unsigned c
 static int free_run(struct exfat* fs, fat32_file_t* dir, unsigned count, uint64_t* out) {
     for (unsigned attempt = 0; attempt < 2; attempt++) {
         struct dir_iter it; dir_iter_of(fs, dir, &it);
-        uint64_t run_start = 0; unsigned run = 0;
-        for (uint64_t index = 0;; index++) {
+        uint64_t run_start = 0, index = 0; unsigned run = 0;
+        for (;; index++) {
             uint64_t sector; unsigned offset;
             int e = iter_locate(fs, &it, index, &sector, &offset);
             if (e == -61) break;
@@ -688,11 +710,13 @@ static int free_run(struct exfat* fs, fat32_file_t* dir, unsigned count, uint64_
             if (s[offset] < 0x80) { if (!run) run_start = index; if (++run == count) { *out = run_start; return 0; } }
             else run = 0;
         }
+        if (index + fs->entries_per_cluster > DIR_ENTRIES) return -28;
         if (dir->dir_lba == MOUNT_ROOT_LBA) {   /* the root: a FAT chain without a size entry */
-            uint32_t last = dir->first, next;
-            for (uint32_t n = 0; n <= fs->clusters; n++) { if (fat_get(fs, last, &next)) return -5; if (next == EOC || !valid_cluster(fs, next)) break; last = next; }
-            uint32_t fresh; int e = allocate_one(fs, last + 1, &fresh); if (e) return e;
-            if (zero_cluster(fs, fresh) || fat_set(fs, fresh, EOC) || fat_set(fs, last, fresh)) return -5;
+            struct chain w; chain_begin(&w, dir->first); int e;
+            while (!(e = chain_next(fs, &w))) {}
+            if (e != -61) return e;
+            uint32_t fresh; if ((e = allocate_one(fs, w.at + 1, &fresh))) return e;
+            if (zero_cluster(fs, fresh) || fat_set(fs, fresh, EOC) || fat_set(fs, w.at, fresh)) return -5;
         } else {
             int e = grow_to(fs, dir, dir->size + fs->cluster_bytes, true); if (e) return e;
             dir->size += fs->cluster_bytes;
@@ -731,10 +755,10 @@ static int ex_create(struct mount* m, const char* path, uint32_t mode, uint32_t 
     struct exfat* fs = fs_of(m);
     uint32_t type = mode & 0170000;
     if (type != S_IFREG && type != S_IFDIR) return -1;   /* exfat: no symlinks, sockets, fifos or devices */
-    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf); if (e) return e;
+    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf, 0); if (e) return e;
     char name[1024]; if ((e = clean_name(fs, leaf, name, sizeof(name)))) return e;
     struct entry_set* set = (void*)arena_alloc(sizeof(*set)); if (!set) return -12;
-    if (!find(fs, &dir, name, set)) { arena_free((uint64_t)set, sizeof(*set)); return -17; }
+    if ((e = find(fs, &dir, name, set)) != -2) { arena_free((uint64_t)set, sizeof(*set)); return e ? e : -17; }
     uint16_t attributes = type == S_IFDIR ? ATTR_DIR : ATTR_ARCHIVE;
     if (type == S_IFREG && !(mode & 0222)) attributes |= ATTR_RO;
     e = build_set(fs, name, attributes, set);
@@ -772,7 +796,7 @@ static int dir_empty(struct exfat* fs, const fat32_file_t* dir) {   /* 1 empty, 
 }
 static int ex_unlink(struct mount* m, const char* path, int directory, fat32_file_t* victim) {
     struct exfat* fs = fs_of(m);
-    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf); if (e) return e;
+    fat32_file_t dir; const char* leaf; int e = walk(fs, path, &dir, &leaf, 0); if (e) return e;
     char name[1024]; leaf_name(leaf, name, sizeof(name));
     struct entry_set* set = (void*)arena_alloc(sizeof(*set)); if (!set) return -12;
     e = find(fs, &dir, name, set);
@@ -796,8 +820,8 @@ static int ex_release(struct mount* m, fat32_file_t* f) {
 static int ex_rename(struct mount* m, const char* from, const char* to, unsigned flags, fat32_file_t* moved, fat32_file_t* replaced) {
     struct exfat* fs = fs_of(m);
     fat32_file_t sdir, tdir; const char *sleaf, *tleaf;
-    int e = walk(fs, from, &sdir, &sleaf); if (e) return e;
-    if ((e = walk(fs, to, &tdir, &tleaf))) return e;
+    int e = walk(fs, from, &sdir, &sleaf, 0); if (e) return e;
+    if ((e = walk(fs, to, &tdir, &tleaf, 0))) return e;
     char sname[1024], tname[1024]; leaf_name(sleaf, sname, sizeof(sname));
     if ((e = clean_name(fs, tleaf, tname, sizeof(tname)))) return e;
     struct entry_set *source = (void*)arena_alloc(sizeof(struct entry_set)), *target = (void*)arena_alloc(sizeof(struct entry_set));
@@ -806,11 +830,10 @@ static int ex_rename(struct mount* m, const char* from, const char* to, unsigned
     fat32_file_t sfile;
     if ((e = find(fs, &sdir, sname, source))) goto done;
     fill(fs, source, &sdir, &sfile);
-    if (sfile.is_dir) {   /* not into itself or below: walk the target's path components */
-        unsigned n = strlen(from);
-        if (!strncmp(to, from, n) && (to[n] == '/' || !to[n]) && strcmp(from, to)) { e = -22; goto done; }
-    }
-    bool exists = !find(fs, &tdir, tname, target);
+    /* not into itself or below, whatever the case of the names in the path: its first cluster must not be on the way */
+    if (sfile.is_dir && sfile.first && (e = walk(fs, to, &tdir, &tleaf, sfile.first))) goto done;
+    if ((e = find(fs, &tdir, tname, target)) && e != -2) goto done;
+    bool exists = !e; e = 0;
     if (exists && target->sectors[0] == source->sectors[0] && target->offsets[0] == source->offsets[0]) {
         uint16_t units[256]; int n = to_utf16(tname, units, 255);
         if (n == (int)source->name_length && !memcmp(units, source->name, (size_t)n * 2)) { *moved = sfile; e = 0; goto done; }
@@ -1023,9 +1046,10 @@ static int ex_mount(struct mount* m, char* options) {
     fs->volume_sectors = get_le64(bs + 72); fs->fat_offset = get_le32(bs + 80); fs->fat_length = get_le32(bs + 84);
     fs->heap_offset = get_le32(bs + 88); fs->clusters = get_le32(bs + 92); fs->root_cluster = get_le32(bs + 96); fs->serial = get_le32(bs + 100);
     uint16_t flags = get_le16(bs + 106); unsigned fats = bs[110];
-    if (fs->volume_sectors * fs->scale > block_part_sectors(fs->part)) { vga_print("[64] exfat: volume larger than its partition; using the partition size\n"); fs->volume_sectors = block_part_sectors(fs->part) / fs->scale; }
+    uint64_t room = block_part_sectors(fs->part) / fs->scale;
+    if (fs->volume_sectors > room) { vga_print("[64] exfat: volume larger than its partition; using the partition size\n"); fs->volume_sectors = room; }
     if (get_le16(bs + 104) >> 8 != 1 || fats < 1 || fats > 2 || fs->fat_offset < 24 || !fs->fat_length || fs->heap_offset < fs->fat_offset + fs->fat_length * fats ||
-        !fs->clusters || (uint64_t)fs->clusters * 4 + 8 > (uint64_t)fs->fat_length * fs->sector_size ||
+        !fs->clusters || fs->clusters > MAX_CLUSTERS || (uint64_t)fs->clusters * 4 + 8 > (uint64_t)fs->fat_length * fs->sector_size ||
         fs->heap_offset + (uint64_t)fs->clusters * fs->cluster_sectors > fs->volume_sectors || !valid_cluster(fs, fs->root_cluster)) goto failed;
     if (fats == 2 && (flags & 1)) fs->fat_offset += fs->fat_length;   /* TexFAT: the active FAT */
     for (unsigned i = 0; i < CACHE_SECTORS; i++) { fs->cache[i].data = (void*)arena_alloc(4096); if (!fs->cache[i].data) { e = -12; goto failed; } }
@@ -1045,8 +1069,8 @@ static int ex_mount(struct mount* m, char* options) {
         else if (d[0] == 0x82 && !upcase_first) { upcase_checksum = get_le32(d + 4); upcase_first = get_le32(d + 20); upcase_length = get_le64(d + 24); }
         else if (d[0] == 0x83) { uint16_t u[11]; unsigned n = d[1] > 11 ? 11 : d[1]; for (unsigned k = 0; k < n; k++) u[k] = get_le16(d + 2 + k * 2); from_utf16(u, n, fs->label, sizeof(fs->label)); }
     }
-    if (!valid_cluster(fs, bitmap_first) || bitmap_length < (fs->clusters + 7) / 8 || bitmap_length > (uint64_t)fs->clusters * fs->cluster_bytes) { vga_print("[64] exfat: no allocation bitmap\n"); goto failed; }
-    fs->bitmap_bytes = bitmap_length; fs->bitmap_clusters = (uint32_t)clusters_for(fs, bitmap_length);
+    fs->bitmap_bytes = ((uint64_t)fs->clusters + 7) / 8; fs->bitmap_clusters = (uint32_t)clusters_for(fs, fs->bitmap_bytes);   /* what the volume needs, whatever the entry says beyond it */
+    if (!valid_cluster(fs, bitmap_first) || bitmap_length < fs->bitmap_bytes) { vga_print("[64] exfat: no allocation bitmap\n"); fs->bitmap_clusters = 0; goto failed; }
     fs->bitmap_chain = (void*)arena_alloc(((uint64_t)fs->bitmap_clusters * 4 + 4095) / 4096 * 4096); if (!fs->bitmap_chain) { e = -12; goto failed; }
     for (uint32_t i = 0, c = bitmap_first; i < fs->bitmap_clusters; i++) {
         if (!valid_cluster(fs, c)) { e = -5; goto failed; }

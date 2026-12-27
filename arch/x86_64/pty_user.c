@@ -32,6 +32,18 @@ static void catch(int number, int flags) {
     struct sigaction action = {.sa_handler = handler, .sa_flags = flags}; sigemptyset(&action.sa_mask);
     sigaction(number, &action, NULL);
 }
+/* Waits until thread `tid` of process `pid` sleeps in the kernel ("State:\tS"): on a busy machine no fixed pause is long
+ * enough. Only a hang ends the wait (a minute). */
+static void sleeping(pid_t pid, pid_t tid) {
+    char path[96], text[256]; snprintf(path, sizeof(path), "/proc/%d/task/%d/status", (int)pid, (int)tid);
+    for (int i = 0; i < 60000; i++) {
+        int file = open(path, O_RDONLY); CHECK(file >= 0);
+        ssize_t n = read(file, text, sizeof(text) - 1); CHECK(close(file) == 0 && n > 0);
+        text[n] = 0; const char* state = strstr(text, "State:\t"); if (state && state[7] == 'S') return;
+        usleep(1000);
+    }
+    CHECK(!"the thread never went to sleep");
+}
 static int drain(int master, char* text, size_t size) {
     /* Collect everything the slave side produced so far (non-blocking master). */
     size_t used = 0; struct pollfd item = {master, POLLIN, 0};
@@ -107,9 +119,12 @@ int main(void) {
     /* ---- raw input, VMIN/VTIME ---- */
     cfmakeraw(&mode); mode.c_cc[VMIN] = 0; mode.c_cc[VTIME] = 2;
     CHECK(tcsetattr(slave, TCSAFLUSH, &mode) == 0 && fcntl(slave, F_SETFL, 0) == 0);
-    struct timespec before, after; clock_gettime(CLOCK_MONOTONIC, &before);
-    CHECK(read(slave, text, 10) == 0); clock_gettime(CLOCK_MONOTONIC, &after);
-    long elapsed = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000;
+    long elapsed = 0;
+    for (int i = 0; i < 5; i++) {   /* never too early; much too late only when the machine stood still: measured again */
+        struct timespec before, after; clock_gettime(CLOCK_MONOTONIC, &before);
+        CHECK(read(slave, text, 10) == 0); clock_gettime(CLOCK_MONOTONIC, &after);
+        elapsed = (after.tv_sec - before.tv_sec) * 1000 + (after.tv_nsec - before.tv_nsec) / 1000000; if (elapsed < 2000) break;
+    }
     CHECK(elapsed >= 150 && elapsed < 2000);
     CHECK(write(master, "\003\r\177", 3) == 3 && read(slave, text, 10) == 3 && !memcmp(text, "\003\r\177", 3)); /* no ISIG/ICRNL */
     CHECK(drain(master, text, sizeof(text)) == 0);                                            /* no echo */
@@ -171,7 +186,11 @@ int main(void) {
         CHILD(tcsetpgrp(tty, getpid()) == 0);
         /* foreground job stopped by ^Z, resumed by SIGCONT */
         job = fork(); CHILD(job >= 0);
-        if (!job) { setpgid(0, 0); signal(SIGTSTP, SIG_DFL); write(report[1], "Z", 1); pause(); _exit(0); }
+        if (!job) {
+            setpgid(0, 0); signal(SIGTSTP, SIG_DFL);
+            while (tcgetpgrp(tty) != getpid()) usleep(1000);                                   /* ^Z goes to the foreground group */
+            write(report[1], "Z", 1); pause(); _exit(0);
+        }
         setpgid(job, job); CHILD(tcsetpgrp(tty, job) == 0);
         status = status_of(job, WUNTRACED); CHILD(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTSTP);
         CHILD(signals[SIGCHLD] >= 1);
@@ -191,25 +210,26 @@ int main(void) {
         setpgid(job, job);
         status = status_of(job, WUNTRACED); CHILD(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTTOU);
         CHILD(kill(job, SIGKILL) == 0 && WIFSIGNALED(status_of(job, 0)));
-        write(report[1], "H", 1);
         catch(SIGHUP, 0);
-        pause();                                                                                /* SIGHUP when the master closes */
+        sigset_t hangup, before; sigemptyset(&hangup); sigaddset(&hangup, SIGHUP);
+        CHILD(sigprocmask(SIG_BLOCK, &hangup, &before) == 0 && write(report[1], "H", 1) == 1);
+        CHILD(sigsuspend(&before) == -1 && errno == EINTR);                                     /* SIGHUP when the master closes */
         CHILD(signals[SIGHUP] == 1 && read(tty, line, 1) == 0);
         CHILD(open("/dev/tty", O_RDWR) == -1);
         _exit(0);
     }
     close(report[1]);
     CHECK(read(report[0], text, 1) == 1 && text[0] == 'R');
-    usleep(300000);
+    sleeping(leader, leader);                                                                   /* in its read of the terminal */
     size.ws_col = 100; CHECK(ioctl(master, TIOCSWINSZ, &size) == 0);
-    usleep(300000);
+    sleeping(leader, leader);                                                                   /* the read goes on after SIGWINCH */
     CHECK(write(master, "\003", 1) == 1);
     CHECK(read(report[0], text, 1) == 1 && text[0] == 'J');
-    usleep(100000); CHECK(write(master, "job\n", 4) == 4);
+    CHECK(write(master, "job\n", 4) == 4);
     CHECK(read(report[0], text, 1) == 1 && text[0] == 'Z');
-    usleep(200000); CHECK(write(master, "\032", 1) == 1);
+    CHECK(write(master, "\032", 1) == 1);
     CHECK(read(report[0], text, 1) == 1 && text[0] == 'H');
-    usleep(200000); close(master);
+    close(master);
     int status = status_of(leader, 0);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     /* ---- resource usage of the waited-for children ---- */

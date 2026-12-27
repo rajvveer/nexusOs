@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <pwd.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "ext-foreign-toplevel-list-v1-server-protocol.h"
 #include "ext-image-capture-source-v1-server-protocol.h"
 #include "ext-image-copy-capture-v1-server-protocol.h"
@@ -39,6 +40,7 @@
 #include "aurora_lock.h"
 #include "aurora_control.h"
 #include "aurora_dmabuf.h"
+#include "aurora_sak.h"
 #include "../../kernel/menubar.h"
 #include "../../kernel/macui.h"
 
@@ -87,27 +89,35 @@ static void indicator_arm(void);
 
 static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
-/* ---- who may capture ---- */
-struct trust { struct wl_client* client; bool allowed; struct wl_listener gone; };
-static struct trust trust_cache[64];
-static void trust_gone(struct wl_listener* l, void* data) { (void)data; struct trust* t = wl_container_of(l, t, gone); wl_list_remove(&t->gone.link); t->client = NULL; }
-static bool environ_clean(pid_t pid) {
-    char path[64], buf[65536]; snprintf(path, sizeof(path), "/proc/%ld/environ", (long)pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
-    size_t used = 0; ssize_t n;
-    while (used < sizeof(buf) - 1 && (n = read(fd, buf + used, sizeof(buf) - 1 - used)) > 0) used += (size_t)n;
-    close(fd); if (used >= sizeof(buf) - 1) return false;   /* an environment this large is not ours to trust */
-    buf[used] = 0;
-    for (size_t i = 0; i < used; i += strlen(buf + i) + 1)
-        if (!strncmp(buf + i, "LD_PRELOAD=", 11) || !strncmp(buf + i, "LD_LIBRARY_PATH=", 16) || !strncmp(buf + i, "LD_AUDIT=", 9)) return false;
-    return true;
+/* ---- who may capture (the rule: aurora_screencopy.h) ---- */
+#define PERMIT_MS 15000        /* from the user's press to the connection that takes the picture */
+struct viewer { struct wl_listener gone; pid_t pid; enum aurora_program program; bool asked; };   /* asked: the user wants what this process captures */
+static struct { pid_t pid; unsigned long long began; uint64_t until; } permits[8];
+static char looked_at[PATH_MAX];   /* the program file that aurora_screencopy_program() saw last */
+static struct wl_listener viewer_created;
+static unsigned long long began(pid_t pid) {   /* with the pid it says which process it is, and exec changes neither; 0: it is gone */
+    char path[64], text[1024]; snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    ssize_t n = read(fd, text, sizeof(text) - 1); close(fd); if (n <= 0) return 0;
+    text[n] = 0; const char* at = strrchr(text, ')');
+    for (int field = 3; at && field <= 22; field++) at = strchr(at + 1, ' ');   /* 3 is the first one after the name, 22 the start time */
+    return at ? strtoull(at + 1, NULL, 10) : 0;
+}
+void aurora_screencopy_permit(pid_t pid) {
+    unsigned long long start = pid > 0 ? began(pid) : 0; unsigned at = 0; if (!start) return;
+    for (unsigned i = 0; i < sizeof(permits) / sizeof(*permits); i++) { if (permits[i].pid == pid) { at = i; break; } if (permits[i].until < permits[at].until) at = i; }
+    permits[at].pid = pid; permits[at].began = start; permits[at].until = now_ms() + PERMIT_MS;
+}
+static bool permitted(pid_t pid) {
+    for (unsigned i = 0; i < sizeof(permits) / sizeof(*permits); i++) if (permits[i].pid == pid && permits[i].until > now_ms() && permits[i].began == began(pid)) return true;
+    return false;
 }
 /* allow=/absolute/path lines of ~/.aurora/screen-capture.conf (System Settings > Privacy > Screen Recording) */
 static bool user_allowed(const char* exe, uid_t uid) {
     struct passwd pw, *found = NULL; char pwbuf[2048], path[PATH_MAX], line[PATH_MAX + 16];
     const char* home = !getpwuid_r(uid, &pw, pwbuf, sizeof(pwbuf), &found) && found && found->pw_dir ? found->pw_dir : getenv("HOME");
     if (!home || home[0] != '/' || (size_t)snprintf(path, sizeof(path), "%s/%s", home, AURORA_CAPTURE_CONF) >= sizeof(path)) return false;
-    FILE* f = fopen(path, "re"); if (!f) return false;
+    FILE* f = aurora_conf_read(path); if (!f) return false;
     bool allowed = false;
     while (!allowed && fgets(line, sizeof(line), f)) {
         size_t n = strlen(line); while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
@@ -115,30 +125,41 @@ static bool user_allowed(const char* exe, uid_t uid) {
     }
     fclose(f); return allowed;
 }
-static bool decide(struct wl_client* c) {
-    pid_t pid; uid_t uid; gid_t gid; wl_client_get_credentials(c, &pid, &uid, &gid);
-    if (pid <= 0 || (uid != getuid() && uid != 0) || !aurora_session_client_visible(c)) return false;
-    char link[64], exe[PATH_MAX]; snprintf(link, sizeof(link), "/proc/%ld/exe", (long)pid);
-    ssize_t n = readlink(link, exe, sizeof(exe) - 1); if (n <= 0) return false; exe[n] = 0;
-    bool builtin = !strcmp(exe, "/bin/aurora-app") || !strcmp(exe, "/usr/bin/aurora-app") || !strcmp(exe, "/usr/libexec/xdg-desktop-portal-aurora");
-    bool ok = (builtin || user_allowed(exe, uid)) && environ_clean(pid);
-    printf("[64] AURORA CAPTURE CLIENT pid=%ld exe=%s %s\n", (long)pid, exe, ok ? "allowed" : "refused"); fflush(stdout);
-    return ok;
+static bool installed(const char* link, const char* path) {   /* the process runs this file: the name that the kernel keeps for it, and the file itself */
+    char real[PATH_MAX]; struct stat a, b;
+    return realpath(path, real) && !strcmp(real, looked_at) && !stat(link, &a) && !stat(real, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
-static bool trusted(const struct wl_client* client) {
-    struct wl_client* c = (struct wl_client*)client;
-    for (unsigned i = 0; i < sizeof(trust_cache) / sizeof(*trust_cache); i++) if (trust_cache[i].client == c) return trust_cache[i].allowed;
-    bool ok = decide(c);
-    for (unsigned i = 0; i < sizeof(trust_cache) / sizeof(*trust_cache); i++) if (!trust_cache[i].client) {
-        trust_cache[i].client = c; trust_cache[i].allowed = ok; trust_cache[i].gone.notify = trust_gone;
-        wl_client_add_destroy_listener(c, &trust_cache[i].gone); break;
-    }
-    return ok;
+enum aurora_program aurora_screencopy_program(pid_t pid, uid_t uid) {
+    looked_at[0] = 0; if (pid <= 0 || (uid && uid != getuid())) return AURORA_PROGRAM_OTHER;   /* another user's processes cannot be looked at */
+    char link[64]; snprintf(link, sizeof(link), "/proc/%ld/exe", (long)pid);
+    ssize_t n = readlink(link, looked_at, sizeof(looked_at) - 1); looked_at[n > 0 ? n : 0] = 0; if (n <= 0) return AURORA_PROGRAM_OTHER;
+    enum aurora_program program = installed(link, "/usr/libexec/xdg-desktop-portal-aurora") ? AURORA_PROGRAM_PORTAL : user_allowed(looked_at, uid) ? AURORA_PROGRAM_ALLOWED :
+                                  installed(link, "/bin/aurora-app") ? AURORA_PROGRAM_APP : AURORA_PROGRAM_OTHER;
+    return program && aurora_sak_untouched(pid) ? program : AURORA_PROGRAM_OTHER;
 }
+static void viewer_gone(struct wl_listener* l, void* data) {
+    (void)data; struct viewer* v = wl_container_of(l, v, gone); wl_list_remove(&v->gone.link);
+    if (v->asked) aurora_screencopy_permit(v->pid);   /* the window where the user pressed closes before the same process takes the picture */
+    free(v);
+}
+static struct viewer* viewer_of(const struct wl_client* c) {
+    struct wl_listener* l = wl_client_get_destroy_listener((struct wl_client*)c, viewer_gone); struct viewer* v = NULL;
+    return l ? wl_container_of(l, v, gone) : NULL;
+}
+static void viewer_new(struct wl_listener* l, void* data) {
+    (void)l; struct wl_client* c = data; struct viewer* v = calloc(1, sizeof(*v)); if (!v) return;   /* without one it is a stranger */
+    uid_t uid; gid_t gid; wl_client_get_credentials(c, &v->pid, &uid, &gid);
+    v->program = aurora_screencopy_program(v->pid, uid); v->asked = v->program == AURORA_PROGRAM_APP && permitted(v->pid);
+    v->gone.notify = viewer_gone; wl_client_add_destroy_listener(c, &v->gone);
+    if (looked_at[0]) { printf("[64] AURORA CAPTURE CLIENT pid=%ld exe=%s %s\n", (long)v->pid, looked_at, v->asked || v->program >= AURORA_PROGRAM_ALLOWED ? "allowed" : v->program ? "asks" : "refused"); fflush(stdout); }
+}
+static bool may_capture(const struct wl_client* c) { const struct viewer* v = viewer_of(c); return v && (v->asked || v->program >= AURORA_PROGRAM_ALLOWED); }
+void aurora_screencopy_input(struct wl_client* c) { struct viewer* v = viewer_of(c); if (v && v->program == AURORA_PROGRAM_APP) v->asked = true; }
 static struct wl_global* wlr_global;   /* desk3b: zwlr_screencopy_manager_v1 */
 bool aurora_screencopy_global_visible(const struct wl_client* client, const struct wl_global* global) {
     if (!global || (global != list_global && global != output_source_global && global != toplevel_source_global && global != copy_global && global != wlr_global)) return true;
-    return trusted(client);
+    const struct viewer* v = viewer_of(client);
+    return v && (v->program >= AURORA_PROGRAM_ALLOWED || (v->program == AURORA_PROGRAM_APP && global != wlr_global));
 }
 
 /* ---- damage ---- */
@@ -166,7 +187,7 @@ static void send_details(struct wl_resource* r, struct toplevel* t) {
     ext_foreign_toplevel_handle_v1_send_app_id(r, t->app_id); ext_foreign_toplevel_handle_v1_send_done(r);
 }
 static void announce(struct list_client* l, struct toplevel* t) {
-    if (l->stopped) return;
+    if (l->stopped || !aurora_session_client_visible(wl_resource_get_client(l->resource))) return;   /* (the list is the active session's) */
     struct wl_resource* r = wl_resource_create(wl_resource_get_client(l->resource), &ext_foreign_toplevel_handle_v1_interface, wl_resource_get_version(l->resource), 0);
     struct handle* h = r ? calloc(1, sizeof(*h)) : NULL;
     if (!h) { if (r) wl_resource_destroy(r); wl_client_post_no_memory(wl_resource_get_client(l->resource)); return; }
@@ -447,6 +468,7 @@ static void copy_create_session(struct wl_client* c, struct wl_resource* r, uint
     struct session* s = new_session(c, wl_resource_get_version(r), id, src); if (!s) return;
     s->cursors = options & EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS;
     printf("[64] AURORA CAPTURE SESSION %s %s cursors=%d\n", s->kind == SOURCE_OUTPUT ? "output" : "window", s->kind == SOURCE_OUTPUT ? s->output : (s->t ? s->t->id : "-"), s->cursors); fflush(stdout);
+    if (!may_capture(c)) { puts("[64] AURORA CAPTURE REFUSED: the user did not ask for it"); fflush(stdout); session_stop(s); return; }
     if ((s->kind == SOURCE_OUTPUT && !s->output[0]) || (s->kind == SOURCE_TOPLEVEL && !s->t)) { session_stop(s); return; }
     send_constraints(s);
 }
@@ -527,7 +549,15 @@ struct wlr_frame {
 };
 static struct wl_list wlr_waiting;   /* frames waiting for damage */
 static struct wl_event_source* wlr_timer;
+/* pictures over the control socket: one after the other they are a capture as well, which the indicator shows and ends */
+static uint64_t socket_first, socket_last; static bool socket_stopped;
+bool aurora_screencopy_socket(void) {
+    uint64_t now = now_ms(); if (now - socket_last >= WLR_ACTIVE_MS) { socket_first = now; socket_stopped = false; }
+    socket_last = now; if (wlr_timer) wl_event_source_timer_update(wlr_timer, INDICATOR_MS + 50);
+    return !socket_stopped;
+}
 static bool wlr_capturing(uint64_t now) {
+    if (!socket_stopped && now - socket_last < WLR_ACTIVE_MS && socket_last - socket_first >= INDICATOR_MS) return true;
     for (int i = 0; i < WLR_CLIENTS; i++) { struct wlr_client* c = &wlr_clients[i];
         if (c->client && !c->stopped && now - c->last_ms < WLR_ACTIVE_MS && c->last_ms - c->first_ms >= INDICATOR_MS) return true; }
     return false;
@@ -660,6 +690,7 @@ static void wlr_presented(struct aurora_output* o, const int32_t (*rects)[4], in
     }
 }
 static void wlr_stop_all(void) {
+    socket_stopped = true;
     for (int i = 0; i < WLR_CLIENTS; i++) if (wlr_clients[i].client) wlr_clients[i].stopped = true;
     struct wlr_frame *f, *next; wl_list_for_each_safe(f, next, &wlr_waiting, link) wlr_frame_fail(f);
 }
@@ -788,5 +819,6 @@ bool aurora_screencopy_init(struct wl_display* d) {
     if (!list_global || !output_source_global || !toplevel_source_global || !copy_global || !indicator_timer_source) return false;
     static const menubar_status_t indicator = {indicator_width, indicator_draw, UI_ACT_CAPTURE_STOP};
     menubar_status_add(&indicator);
+    viewer_created.notify = viewer_new; wl_display_add_client_created_listener(d, &viewer_created);
     display = d; return true;
 }

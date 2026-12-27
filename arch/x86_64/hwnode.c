@@ -66,17 +66,21 @@ int hwnode_lookup(const char* path) {
     for (unsigned i = 0; i < HWNODE_SLOTS; i++) if (nodes[i].used && !strcmp(nodes[i].path, path)) return (int)number_of(i);
     return -1;
 }
-/* Seat devices (input, uinput, sound, video: registered for "uid 1000") belong to the seat's console user (logind's ACL
- * model): with another user at the console, a background session may not open them (sec3 audit: they were fixed to
- * uid 1000 - its processes could read the active user's keyboard and inject input through /dev/uinput). */
-static uint32_t owner_of(const struct hwnode* n) { return n->uid == 1000 ? seat_console_uid() : n->uid; }
+/* Seat devices (game controllers, uinput, sound, video: registered for "uid 1000") belong to the seat's console user
+ * (logind's ACL model): with another user at the console, a background session may not open them (sec3 audit: they were
+ * fixed to uid 1000 - its processes could read the active user's keyboard and inject input through /dev/uinput). What it
+ * opened before gets nothing either while its user is not at the screen: uinput.c refuses its events, evdev.c, v4l2.c and
+ * sound.c give it no controller events, no frames and silence; that comes back with its user. */
+static uint32_t owner_of(const struct hwnode* n) { return n->uid == HWNODE_INPUT ? 0 : n->uid == 1000 ? seat_console_uid() : n->uid; }
+static bool lost(const struct hwnode* n, const struct input_reader* reader) { return n->uid == HWNODE_INPUT && seat_revoked(reader->seat); }
 int hwnode_open_check(unsigned device, uint64_t flags) {
     struct hwnode* n = node_of(device, true);
     if (!n) return -19;
     if ((flags & 3) == 3 || (flags & 0x10000)) return (flags & 0x10000) ? -20 : -22;   /* O_ACCMODE 3, O_DIRECTORY */
     uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
     bool granted = flags >> 40 & 1; flags &= ~(1ULL << 40);   /* kernel.c: a container's /dev node on disk allowed it */
-    if (uid && !granted && !(n->uid == 1000 ? seat_device_access() : uid == n->uid)) {   /* the console user / display server (pid 1), else by mode */
+    bool input = n->uid == HWNODE_INPUT;
+    if (uid && (input || !granted) && !(input ? seat_input_access() : n->uid == 1000 ? seat_device_access() : uid == n->uid)) {   /* the console user / display server (pid 1), else by mode */
         bool write = (flags & 3) != 0, read = (flags & 3) != 1;
         if ((read && !(n->mode & 04)) || (write && !(n->mode & 02))) return -13;
     }
@@ -84,7 +88,7 @@ int hwnode_open_check(unsigned device, uint64_t flags) {
 }
 void hwnode_open(unsigned device, uint64_t flags, struct input_reader* reader) {
     struct hwnode* n = node_of(device, true);
-    memset(reader, 0, sizeof(*reader));
+    memset(reader, 0, sizeof(*reader)); reader->seat = seat_open_token();
     if (!n) return;
     n->opens++;
     if (n->ops->open) n->ops->open(n->cookie, flags, reader);
@@ -98,7 +102,7 @@ void hwnode_close(unsigned device, uint64_t flags, struct input_reader* reader) 
 }
 int64_t hwnode_io(unsigned device, uint64_t buffer, uint64_t count, bool write, uint64_t flags, struct input_reader* reader) {
     struct hwnode* n = node_of(device, true);
-    if (!n) return -19;
+    if (!n || lost(n, reader)) return -19;
     return n->ops->io ? n->ops->io(n->cookie, reader, buffer, count, write, flags) : -22;
 }
 /* writev on a node with message semantics: true when the node took it (result set), false = per-vector writes. */
@@ -110,12 +114,12 @@ bool hwnode_write_vectors(unsigned device, const struct iovec64* vectors, unsign
 void hwnode_set_write_vectors(int slot, hwnode_vectors_fn fn) { if (slot >= 0 && slot < (int)HWNODE_SLOTS && nodes[slot].used) nodes[slot].write_vectors = fn; }
 int hwnode_ioctl(unsigned device, uint64_t command, uint64_t argument, struct input_reader* reader, uint64_t flags) {
     struct hwnode* n = node_of(device, true);
-    if (!n) return -19;
+    if (!n || lost(n, reader)) return -19;
     return n->ops->ioctl ? (int)n->ops->ioctl(n->cookie, reader, command, argument, flags) : -25;
 }
 uint32_t hwnode_ready(unsigned device, const struct input_reader* reader) {
     struct hwnode* n = node_of(device, true);
-    if (!n) return 8U | 16U;                           /* POLLERR | POLLHUP */
+    if (!n || lost(n, reader)) return 8U | 16U;        /* POLLERR | POLLHUP */
     return n->ops->ready ? n->ops->ready(n->cookie, reader) : 5U;
 }
 void* hwnode_source(unsigned device, const struct input_reader* reader) {

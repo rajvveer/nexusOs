@@ -12,7 +12,8 @@ of an apps64.img copy; its modes come from /nexus/stab-mode, kernel triggers fro
   panic     a kernel panic on IDE, AHCI and NVMe roots: the record is written to /nexus/crash/pstore.bin at panic time
             (polled I/O), the next boot archives it (crash-*.txt + LATEST) and clears it (a third boot finds nothing);
             a pstore.bin whose header was rewritten since boot (deleted/moved: sectors reused) is not written at all
-  ext4      the same panic + user report on an ext4 root with /var/log: archived under /var/log/nexus-crash
+  ext4      the same panic + user report on an ext4 root with /var/log: archived under /var/log/nexus-crash, in directories
+            and files of root's whatever the first boot left there (a directory of uid 1000, a link named LATEST)
   debug     the debug kernel (out/nexus64-debug.img, `build.py build --debug`): lockdep inversion, slab redzone / double
             free / use-after-free, page use-after-free write, sleeping with a spinlock held, kmemleak, page double free
             (panic) - each must produce its "[64] KDEBUG BUG: ..." report
@@ -145,6 +146,8 @@ for smp in SMPS:
         for l in stab_lines(log2): print('   ', l)
         check(ok1 and code == 33 and 'archive=/var/log/nexus-crash' in log2 and 'STAB PASS panic-archive' in log2 and 'STAB PASS user-segv' in log2,
               f'smp{smp} ext4 root: panic archived under /var/log/nexus-crash, user report there', log if not ok1 else log2)
+        check(all(f'STAB PASS {m}' in log2 for m in ('crash-files', 'report-owner', 'report-name')) and '/var/log/nexus-crash was not root' in log2,
+              f'smp{smp} ext4 root: the crash log is root\'s, a user report its user\'s, names stay one line', log2)
         check(all(f'STAB PASS {m}' in log2 for m in ('user-core', 'core-existing', 'core-symlink', 'core-foreign', 'core-sparse', 'core-limit')) and 'STAB DONE failures=0' in log2,
               f'smp{smp} ext4 root: core files are new files with holes, within RLIMIT_CORE', log2)
         clean(disk)

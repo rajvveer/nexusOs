@@ -2,8 +2,9 @@
 
 python -I tests/test_aurora_screenshot.py [WORK] [--disk DESKTOP64.img] [--tcg] [--smp N]
 
-The desktop disk (read only; a qcow2 overlay holds this tree's desktop.elf and aurora-app; the desktop's application is
-/usr/bin/sleep 900, a process to force quit) boots, then:
+The desktop disk (read only; a qcow2 overlay holds this tree's desktop.elf and aurora-app; the desktop's application is a
+script that starts "aurora-app screenshot --screen" twice and becomes /usr/bin/sleep 900, a process to force quit) boots, then:
+  the script's own pictures: the user is asked; "Deny" -> exit 1 and no file, "Allow" -> the picture is saved;
   Print Screen -> the whole screen saved as a PNG in ~/Pictures (1920x1080);
   Shift+Print, drag 400x300 on the frozen screen -> that portion saved (400x300);
   Spotlight "activity" -> Activity Monitor opens;
@@ -12,7 +13,8 @@ The desktop disk (read only; a qcow2 overlay holds this tree's desktop.elf and a
   in Activity Monitor: type "sleep", Down, Shift+Delete, "Force it" -> SIGKILL, the process exits;
   Ctrl+Print -> the screen copied to the clipboard as image/png;
   Shift+Super+5 -> the Screenshot panel, "Record Entire Screen" -> an animated PNG until the menu-bar screen-sharing
-  indicator (found on screen by its colour) is clicked;
+  indicator (found on screen by its colour) is clicked. A frame is written when something changed, at most ten a second:
+  the pointer moves for four seconds, and the number of frames is compared with the time that was really recorded;
   no kernel or user fault.
 """
 from pathlib import Path
@@ -26,6 +28,13 @@ import desk_vm  # noqa: E402
 import overlay_stage  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
+SCRIPT = r'''#!/bin/sh
+export AURORA_UI_TRACE=1
+for answer in deny allow; do
+    /bin/aurora-app screenshot --screen --output /tmp/asked.png; echo "[64] ASKED status=$? size=$(stat -c %s /tmp/asked.png 2>/dev/null)."
+done
+exec /usr/bin/sleep 900
+'''
 argv = sys.argv[1:]
 positional = [a for i, a in enumerate(argv) if not a.startswith('--') and (i == 0 or argv[i - 1] not in ('--disk', '--smp'))]
 WORK = Path(positional[0]) if positional else desk_vm.nexus_paths.runs('screenshot')
@@ -46,10 +55,17 @@ def seen(vm, pattern, mark, seconds):
 
 WORK.mkdir(parents=True, exist_ok=True)
 stage_dir = WORK / 'stage'; stage_dir.mkdir(exist_ok=True); overlay = stage_dir / 'overlay.qcow2'; overlay.unlink(missing_ok=True)
-overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'nexus/desktop.args': b'--aurora\n/usr/bin/sleep\n900\n'})
+overlay_stage.stage(DISK, overlay, {'sbin/init': OUT / 'desktop.elf', 'bin/aurora-app': OUT / 'aurora_app.elf', 'nexus/desktop.args': b'--aurora\n/bin/sh\n/nexus/asks.sh\n', 'nexus/asks.sh': SCRIPT.encode()})
 vm = desk_vm.DeskVm(WORK, DISK, heads=1, accel=ACCEL, smp=SMP, usb=True, vnc_heads=[], overlay=overlay)
 try:
-    vm.wait(r'\[64\] AURORA READY', seconds=300); time.sleep(4)
+    vm.wait(r'\[64\] AURORA READY', seconds=300)
+    ask = seen(vm, r'AURORA SCREENSHOT ASK record=0', 0, 60); time.sleep(2); vm.shot('question'); vm.press('nexus.screenshot', 'Deny')
+    no = seen(vm, r'ASKED status=(\d+) size=(\d*)\.', 0, 30)
+    check('a program that starts the tool gets no picture by itself: the user is asked, "Deny" gives none',
+          ask and no and no.groups() == ('1', '') and 'AURORA SCREENSHOT SAVED' not in vm.text(), no and no.group(0))
+    mark = no.end() if no else len(vm.text()); seen(vm, r'AURORA SCREENSHOT ASK record=0', mark, 60); time.sleep(2); vm.press('nexus.screenshot', 'Allow', after=mark)
+    m = seen(vm, r'AURORA SCREENSHOT SAVED screen 1920x1080 path=/tmp/asked.png', mark, 30); yes = seen(vm, r'ASKED status=(\d+) size=(\d*)\.', mark, 30)
+    check('"Allow" gives it this picture', m and yes and yes.group(1) == '0' and int(yes.group(2) or 0) > 10000, yes and yes.group(0)); time.sleep(2)
     mark = len(vm.text()); vm.tap('print')
     m = seen(vm, r'AURORA SCREENSHOT SAVED screen (\d+)x(\d+) path=([^\n]*)', mark, 60)
     check('Print Screen saves the whole screen in ~/Pictures', m and (m.group(1), m.group(2)) == ('1920', '1080') and m.group(3).startswith('/home/nexus/Pictures/Screenshot '), m and m.group(0))
@@ -92,9 +108,11 @@ try:
         if spot: break
     check('Shift+Super+5 -> Record Entire Screen starts a recording and the menu-bar indicator shows', p and r and on and spot, (bool(p), bool(r), bool(on), spot))
     if spot:
+        for i in range(40): vm.goto(500 + 10 * (i % 20), 500); time.sleep(.1)
         mark2 = len(vm.text()); vm.goto(spot[0] + 4, 14); time.sleep(.3); vm.click()
-        d = seen(vm, r'AURORA SCREENSHOT RECORDED frames=(\d+) seconds=([\d.]+) stopped=(\S+) path=([^\n]*)', mark2, 30)
-        check('clicking the indicator stops it: an animated PNG of >= 10 frames in ~/Pictures', d and int(d.group(1)) >= 10 and d.group(3) == 'indicator' and d.group(4).endswith('.apng'), d and d.group(0))
+        d = seen(vm, r'AURORA SCREENSHOT RECORDED frames=(\d+) seconds=([\d.]+) stopped=(\S+) path=([^\n]*)', mark2, 60)
+        check('clicking the indicator stops it: an animated PNG in ~/Pictures', d and d.group(3) == 'indicator' and d.group(4).startswith('/home/nexus/Pictures/') and d.group(4).endswith('.apng'), d and d.group(0))
+        check('it has a frame for each second of movement and at most ten for each second of the recording', d and 4 <= int(d.group(1)) <= float(d.group(2)) * 10 + 2, d and d.group(0))
     log = vm.text()
     check('no kernel or user fault', 'KERNEL_FAULT' not in log and 'USER_FAULT' not in log, re.findall(r'[^\n]*_FAULT[^\n]*', log)[:3])
 except Exception as error:   # noqa: BLE001

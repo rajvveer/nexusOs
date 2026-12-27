@@ -266,6 +266,7 @@ static int open_check(struct node node, uint64_t flags) {
         !credentials_capable(credentials_current(), NULL, 1)) return -13;
     struct address_space* image = image_node(node) ? task_space(node.tid) : NULL;
     if (image && image != space_current() && !task_inspect_allowed(node.tid)) return -13;
+    if (image && image != space_current() && (procext_mode(true, node.fd & ~EXT_THREAD) & 0200)) space_touch(image);   /* mem */
     return 0;
 }
 /* An image file serves the bound space while any task still runs in it (Linux: mm_users); after the target's exec

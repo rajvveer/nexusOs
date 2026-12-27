@@ -532,8 +532,8 @@ static struct stream* stream_new(struct cast_session* c, const char* line) {
     return s;
 }
 
-/* ---- RemoteDesktop input (desk3 round 2): one uinput device per started session (/dev/uinput is group 1000, the desktop
- * user's). The kernel feeds its keys and pointer into the console nodes Aurora reads, so injected input takes the path of
+/* ---- RemoteDesktop input (desk3 round 2): one uinput device per started session, on a descriptor from Aurora. The
+ * kernel feeds its keys and pointer into the console nodes Aurora reads, so injected input takes the path of
  * real input (shortcuts, the lock screen, focus). Absolute positions use the console pointer's 0..32767 range, which
  * Aurora maps onto its first display; positions on another display go there by absolute (0,0) + relative motion. ---- */
 #define DEVICE_KEYBOARD 1u
@@ -550,11 +550,26 @@ static void rd_emit(struct cast_session* c, unsigned type, unsigned code, int va
     struct input_event e[2]; ev(&e[0], type, code, value); ev(&e[1], EV_SYN, SYN_REPORT, 0); rd_write(c, e, 2);
 }
 static bool rd_pressed(const struct cast_session* c, unsigned k) { return k <= KEY_MAX && (c->down[k / 8] & (1u << (k % 8))); }
+/* /dev/uinput as Aurora opens it for this backend, over a socket pair (aurora_remote.h): a program that opens the node
+ * itself gets game controllers only. Aurora closes its end when it refuses. */
+static int rd_device(void) {
+    const char* run = getenv("XDG_RUNTIME_DIR"); int pair[2], fd = -1; if (!run || strlen(run) > 80) { errno = ENOENT; return -1; }
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair)) return -1;
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s/aurora-control", run);
+    char text[] = "remote-input\n", control[CMSG_SPACE(sizeof(int))]; memset(control, 0, sizeof(control)); struct iovec iov = {text, sizeof(text) - 1};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(c), &pair[1], sizeof(int));
+    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); struct timeval tv = {3, 0}; setsockopt(pair[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    bool sent = s >= 0 && !connect(s, (struct sockaddr*)&a, sizeof(a)) && sendmsg(s, &m, MSG_NOSIGNAL) == (ssize_t)iov.iov_len; int error = errno;
+    close(pair[1]); iov = (struct iovec){text, 1}; m.msg_controllen = sizeof(control);
+    if (sent) { ssize_t n = recvmsg(pair[0], &m, MSG_CMSG_CLOEXEC); error = n < 0 ? errno : EACCES; c = n > 0 ? CMSG_FIRSTHDR(&m) : NULL; if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(&fd, CMSG_DATA(c), sizeof(int)); }
+    if (s >= 0) close(s); close(pair[0]); errno = error; return fd;
+}
 /* desk3b: the touchscreen (INPUT_PROP_DIRECT, protocol B over the whole desktop: Aurora maps a device named "Aurora remote
  * desktop touch" onto the bounding box of its displays, aurora_touch.c), and the stop channel: Aurora's menu-bar indicator
  * writes LED_MISC into a remote device's evdev node (aurora_remote.c), uinput hands it to us, the session ends. */
 static int rd_open_touch(struct cast_session* c) {
-    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    int fd = rd_device();
     if (fd < 0) { note("RemoteDesktop: /dev/uinput: %s", strerror(errno)); return -1; }
     bool ok = !ioctl(fd, UI_SET_EVBIT, EV_KEY) && !ioctl(fd, UI_SET_EVBIT, EV_ABS) && !ioctl(fd, UI_SET_EVBIT, EV_SYN) && !ioctl(fd, UI_SET_EVBIT, EV_LED) &&
               !ioctl(fd, UI_SET_LEDBIT, LED_MISC) && !ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH) && !ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
@@ -571,7 +586,7 @@ static bool rd_open(struct cast_session* c) {
     if (c->uinput >= 0 || c->touch >= 0) return true;
     if ((c->granted & DEVICE_TOUCHSCREEN) && (c->touch = rd_open_touch(c)) < 0) return false;
     if (!(c->granted & (DEVICE_KEYBOARD | DEVICE_POINTER))) { note("RemoteDesktop %s: touch device ready", c->path); return true; }
-    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    int fd = rd_device();
     if (fd < 0) { note("RemoteDesktop: /dev/uinput: %s", strerror(errno)); return false; }
     bool ok = !ioctl(fd, UI_SET_EVBIT, EV_KEY) && !ioctl(fd, UI_SET_EVBIT, EV_REL) && !ioctl(fd, UI_SET_EVBIT, EV_ABS) && !ioctl(fd, UI_SET_EVBIT, EV_SYN) &&
               !ioctl(fd, UI_SET_EVBIT, EV_LED) && !ioctl(fd, UI_SET_LEDBIT, LED_MISC);

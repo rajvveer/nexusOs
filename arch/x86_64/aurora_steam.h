@@ -18,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 
 #define STEAM_OPTION_1 "-no-cef-sandbox"
 #define STEAM_OPTION_2 "-cef-disable-gpu"
@@ -69,7 +70,7 @@ static inline int steam_wine_session(bool* steam) {
 static inline bool steam_x11_env(bool apply) {
     const char* runtime = getenv("XDG_RUNTIME_DIR"); if (!runtime || runtime[0] != '/') runtime = "/run/user/1000";
     char path[PATH_MAX], line[256]; snprintf(path, sizeof(path), "%s/aurora-x11.env", runtime);
-    FILE* f = fopen(path, "re"); if (!f) return false;
+    FILE* f = aurora_conf_read(path); if (!f) return false;
     bool display = false;
     while (fgets(line, sizeof(line), f)) {
         size_t n = strlen(line); while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;

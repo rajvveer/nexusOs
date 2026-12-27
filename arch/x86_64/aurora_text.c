@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_OUTLINE_H
@@ -52,6 +53,8 @@ static bool load_libraries(void) {
         !LOAD(fcl, FcPatternGetInteger) || !LOAD(fcl, FcPatternGetCharSet) || !LOAD(fcl, FcCharSetHasChar))
         p_FcFontMatch = NULL;   /* no fallback fonts: characters outside Aileron are skipped */
     if (p_FcFontMatch) LOAD(fcl, FcPatternAddInteger);
+    /* pid 1 uses the system's fonts and font settings only: a FIFO below the home folder would hold up the whole desktop */
+    __typeof__(FcConfigEnableHome)* home = (__typeof__(home))symbol(fcl, "FcConfigEnableHome"); if (home && getpid() == 1) home(FcFalse);
     return true;
 }
 static bool add_face(FT_Face ft, const char* path, int index) {

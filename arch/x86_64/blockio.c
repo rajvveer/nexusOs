@@ -85,8 +85,27 @@ bool block_io_closed(void) { return gate && !task_in_user_access(); }
 static bool gives_way(void) { return waiting && !owner && previous == self() && !task_in_user_access(); }
 bool block_io_blocked(void) { return block_io_busy() || block_io_closed() || gives_way(); }
 bool block_io_owner_self(void) { void* o = owner; return o && o == self(); }
+/* Boot option test.sleep-delay=N (microseconds; --cmdline of tests/test_x64_kabi.py and test_x64_kabi3.py). What a system call
+ * looked up may be gone after a sleep, but most sleeps are too short or too rare for a test program to run into that. With
+ * the option every point where a handler may sleep takes a pseudo-random time of up to N longer, the big lock released: a disk
+ * wait (its task stays the I/O owner, so only I/O-free calls run meanwhile, as in any disk wait), the barrier before
+ * file-system work (thus the release of a last reference and what follows an explicit wait) and the return from a wait in an
+ * I/O-free call. Nothing sleeps that could not sleep without it: not a user access, nobody under a spinlock, and the owner
+ * of the I/O path gives it up nowhere else. */
+static int delay_limit = -1; static int delay_channel; static uint64_t delay_seed = 0x2545F4914F6CDD1DULL;
+static void delay(void) {
+    if (delay_limit < 0) {
+        uint32_t option = boot_option_number("test.sleep-delay="); delay_limit = option > 100000 ? 100000 : (int)option;
+        if (delay_limit) vga_print("[64] TEST sleep-delay active\n");
+    }
+    if (!delay_limit || !task_in_call() || task_in_user_access() || pm_freezing() || !may_sleep()) return;
+    delay_seed ^= delay_seed << 13; delay_seed ^= delay_seed >> 7; delay_seed ^= delay_seed << 17;
+    kernel_io_sleep(&delay_channel, native_clock_ns() + delay_seed % ((uint64_t)delay_limit * 1000ULL) + 1);
+}
+void block_io_test_delay(void) { if (delay_limit) delay(); }
 void block_io_barrier(void) {
     if (!may_sleep()) return;   /* callers holding other locks did their barrier before taking them (space_access) */
+    if (delay_limit && !block_io_owner_self()) delay();
     if (gives_way()) { previous = NULL; kernel_io_sleep(&turn_channel, native_clock_ns() + GIVE_WAY_NS); }
     do { block_io_gate(); block_io_wait_owner(); } while (block_io_closed());
 }
@@ -138,6 +157,7 @@ bool block_io_sleep(void) {
     }
     owner = t; owner_sleeping = true; sleeps++;
     kernel_io_sleep(&completion_channel, native_clock_ns() + 1000000ULL);
+    block_io_test_delay();
     owner_sleeping = false;
     return true;
 }

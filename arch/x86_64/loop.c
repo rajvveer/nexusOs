@@ -254,7 +254,7 @@ static int loop_ioctl(struct block_device* dev, uint64_t command, uint64_t argum
         if (!(lo->flags & LO_FLAGS_READ_ONLY)) return -22;
         struct open_file* f = kernel_file(argument); if (!f) return -9;
         uint64_t flags; const char* path; struct memory_file* cache = kernel_file_cache(f, &flags, &path);
-        if (!cache || cache->size != backing_size(lo)) return -22;
+        if (!cache || cache->daemon || cache->size != backing_size(lo)) return -22;   /* daemon: see bind() */
         fd_reference(f); struct open_file* old = lo->backing; lo->backing = f; lo->cache = cache;
         if (path) { strncpy(lo->path, path, sizeof(lo->path) - 1); }
         fd_release(old); announce(lo); return 0;

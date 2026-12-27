@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_auth.h"
 #include "privileged.h"
 
@@ -152,14 +153,14 @@ static bool field(const char* line, int index, char* out, size_t size) {   /* in
 }
 static bool member_of(const char* user, unsigned gid, const char* group_name) {   /* in group_name (or its gid is the user's) */
     FILE* f = fopen("/etc/group", "re"); if (!f) return false;
-    char line[2048]; bool found = false;
-    while (!found && fgets(line, sizeof(line), f)) {
-        char name[64], id[16], members[1024];
-        if (!field(line, 0, name, sizeof(name)) || strcmp(name, group_name) || !field(line, 2, id, sizeof(id)) || !field(line, 3, members, sizeof(members))) continue;
+    char* line = NULL; size_t room = 0; bool found = false;   /* (the whole line: a name that was cut can be another user's) */
+    while (!found && getline(&line, &room, f) > 0) {
+        char name[64], id[16]; char* members = line; for (int i = 0; i < 3 && members; i++) { members = strchr(members, ':'); if (members) members++; }
+        if (!members || !field(line, 0, name, sizeof(name)) || strcmp(name, group_name) || !field(line, 2, id, sizeof(id))) continue;
         if ((unsigned)strtoul(id, NULL, 10) == gid) found = true;
-        for (char* save = NULL, *m = strtok_r(members, ",", &save); m && !found; m = strtok_r(NULL, ",", &save)) if (!strcmp(m, user)) found = true;
+        for (char* save = NULL, *m = strtok_r(members, ",\n", &save); m && !found; m = strtok_r(NULL, ",\n", &save)) if (!strcmp(m, user)) found = true;
     }
-    fclose(f); return found;
+    free(line); fclose(f); return found;
 }
 bool aurora_shadow_hash(const char* user, char* hash, size_t size) {
     FILE* f = fopen("/etc/shadow", "re");
@@ -174,7 +175,7 @@ bool aurora_shadow_hash(const char* user, char* hash, size_t size) {
     char line[1024]; bool found = false; hash[0] = 0;
     while (!found && fgets(line, sizeof(line), f)) { char name[64]; if (field(line, 0, name, sizeof(name)) && !strcmp(name, user)) { found = true; field(line, 1, hash, size); } }
     bool failed = !found && ferror(f); memset(line, 0, sizeof(line)); fclose(f);
-    if (!found) hash[0] = 0;   /* no entry: no password */
+    if (!found && size > 1) memcpy(hash, "!", 2);   /* no line: locked, as pam_unix (only an empty field means "no password") */
     return !failed;            /* (but not when the rest of the file could not be read) */
 }
 static int password_state(const char* user) {
@@ -286,7 +287,7 @@ const char* aurora_auth_message(int code) {
 /* ---- login.conf ---- */
 void aurora_login_conf(struct aurora_login_conf* conf) {
     *conf = (struct aurora_login_conf){.autologin = false, .lock_on_sleep = true, .lock_after = 300};
-    FILE* f = fopen(AURORA_LOGIN_CONF, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(AURORA_LOGIN_CONF); if (!f) return;
     char line[128]; int v;
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "autologin=%d", &v) == 1) conf->autologin = v != 0;
@@ -296,9 +297,6 @@ void aurora_login_conf(struct aurora_login_conf* conf) {
     fclose(f);
 }
 bool aurora_login_conf_save(const struct aurora_login_conf* conf) {
-    mkdir("/home/nexus/.aurora", 0755);
-    FILE* f = fopen(AURORA_LOGIN_CONF ".tmp", "we"); if (!f) return false;
-    fprintf(f, "# Aurora login and lock settings (System Settings > Users).\nautologin=%d\nlock_after=%d\nlock_on_sleep=%d\n", conf->autologin, conf->lock_after, conf->lock_on_sleep);
-    bool ok = !fflush(f) && !fsync(fileno(f)); fclose(f);
-    return ok && !rename(AURORA_LOGIN_CONF ".tmp", AURORA_LOGIN_CONF);
+    char text[200]; int n = snprintf(text, sizeof(text), "# Aurora login and lock settings (System Settings > Users).\nautologin=%d\nlock_after=%d\nlock_on_sleep=%d\n", conf->autologin, conf->lock_after, conf->lock_on_sleep);
+    return aurora_conf_save(AURORA_LOGIN_CONF, text, (size_t)n, true);
 }

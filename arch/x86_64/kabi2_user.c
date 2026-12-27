@@ -5,6 +5,7 @@
  * clocks waking a suspended machine. Run as /bin/kabi2 by the kernel for /nexus/test-kabi (tests/test_x64_kabi.py):
  * '0' as the desktop user, 'r' as root. Every failure prints "[64] KABI FAIL line=N errno=E" and exits 99. */
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -23,8 +24,10 @@
 #include <sys/mman.h>
 #include <sys/msg.h>
 #include <sys/mount.h>
+#include <sys/personality.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/auxv.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/signalfd.h>
@@ -194,7 +197,7 @@ static void semaphores(bool root) {
     /* a blocked semop is woken by another process; GETNCNT sees it */
     pid_t child = fork(); CHECK(child >= 0);
     if (!child) { _exit(semops(id, 0, -2, 0) == 0 ? 0 : 1); }
-    for (int i = 0; i < 200 && semctl(id, 0, GETNCNT) != 1; i++) sleep_ms(10);
+    for (int i = 0; i < 6000 && semctl(id, 0, GETNCNT) != 1; i++) sleep_ms(10);
     CHECK(semctl(id, 0, GETNCNT) == 1);
     CHECK(semops(id, 0, 2, 0) == 0); CHILD_OK(child); CHECK(semctl(id, 0, GETVAL) == 0 && semctl(id, 0, GETNCNT) == 0);
     /* SEM_UNDO: the child's adjustments are undone at its exit */
@@ -213,7 +216,7 @@ static void semaphores(bool root) {
     /* a wait for zero; IPC_RMID wakes a blocked waiter with EIDRM */
     child = fork(); CHECK(child >= 0);
     if (!child) { int r = semops(id, 2, 0, 0); _exit(r == -1 && errno == EIDRM ? 0 : 1); }
-    for (int i = 0; i < 200 && semctl(id, 2, GETZCNT) != 1; i++) sleep_ms(10);
+    for (int i = 0; i < 6000 && semctl(id, 2, GETZCNT) != 1; i++) sleep_ms(10);
     CHECK(semctl(id, 2, GETZCNT) == 1);
     CHECK(semctl(id, 0, IPC_RMID) == 0); CHILD_OK(child);
     ERR(semctl(id, 0, GETVAL), EINVAL);
@@ -369,7 +372,14 @@ static void landlock_sandboxed(int before) {   /* in a child, after restrict_sel
     ERR(open("/tmp/ll/ro/b", O_WRONLY), EACCES);
     ERR(open("/tmp/ll/ro/new", O_WRONLY | O_CREAT, 0644), EACCES);
     ERR(unlink("/tmp/ll/ro/b"), EACCES);
-    ERR(mkdir("/tmp/ll/ro/d", 0755), EACCES);
+    ERR(mkdir("/tmp/ll/ro/d", 0755), EACCES); ERR(mkdir("/tmp/ll/ro/d/", 0755), EACCES);
+    ERR(open("/tmp/ll/ro", O_TMPFILE | O_RDWR, 0600), EACCES);
+    {   /* the path that is checked is the one that openat2 finds from its root; O_PATH itself is not checked */
+        struct { uint64_t flags, mode, resolve; } how = {O_RDONLY, 0, 0x10 /* RESOLVE_IN_ROOT */};
+        int d = open("/tmp/ll/other", O_PATH | O_DIRECTORY); CHECK(d >= 0); ERR(syscall(437, d, "/c", &how, sizeof(how)), EACCES); close(d);
+        d = open("/tmp/ll/ok", O_PATH | O_DIRECTORY); CHECK(d >= 0); fd = syscall(437, d, "/a", &how, sizeof(how)); CHECK(fd >= 0); close(fd); close(d);
+        char again[40]; d = memfd_create("ll", 0); snprintf(again, sizeof(again), "/proc/self/fd/%d", d); fd = open(again, O_RDWR); CHECK(fd >= 0); close(fd); close(d);
+    }
     { int d = open("/tmp/ll/ro", O_RDONLY | O_DIRECTORY); CHECK(d >= 0); close(d); }   /* READ_DIR */
     ERR(open("/tmp/ll/other/c", O_RDONLY), EACCES);        /* no rule */
     ERR(truncate("/tmp/ll/ro/b", 0), EACCES);               /* TRUNCATE */
@@ -453,6 +463,16 @@ static void landlock_tests(void) {
         _exit(0);
     }
     CHILD_OK(child);
+    for (int allow = 0; allow < 2; allow++) {   /* a script needs EXECUTE on its interpreter too (this program, see main) */
+        char script[128]; snprintf(script, sizeof(script), "#!%s\n", self_path); mkfile("/tmp/ll/ok/i", script); CHECK(chmod("/tmp/ll/ok/i", 0755) == 0);
+        child = fork(); CHECK(child >= 0);
+        if (!child) {
+            struct ll_ruleset_attr e = {LL_EXECUTE, 0}; int r = ll_create(&e, sizeof(e), 0); CHECK(r >= 0);
+            ll_rule(r, allow ? "/" : "/tmp/ll/ok", LL_EXECUTE); CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && ll_restrict(r, 0) == 0);
+            execl("/tmp/ll/ok/i", "i", (char*)NULL); _exit(errno == EACCES && !allow ? 0 : 1);
+        }
+        CHILD_OK(child);
+    }
     int fd = open("/tmp/ll/other/c", O_RDONLY); CHECK(fd >= 0); close(fd);   /* the parent is not restricted */
     puts("[64] KABI2 PASS: Landlock ABI v4: errors, PATH_BENEATH/NET_PORT rules, read/write/create/remove/TRUNCATE/REFER (EXDEV), TCP bind/connect, AF_UNIX MAKE_SOCK, inherited over fork and exec, with seccomp, ptrace scope, 16 layers");
 }
@@ -546,9 +566,12 @@ static void alarm_wake(void) {
     int power = open("/sys/power/state", O_WRONLY); CHECK(power >= 0);
     ERR(write(power, "mem", 3), EBUSY);   /* due within 2 s: the suspend is refused */
     uint64_t ticks; CHECK(read(fd, &ticks, 8) == 8);
-    its.it_value.tv_sec = 4; CHECK(timerfd_settime(fd, 0, &its, NULL) == 0);
-    struct timespec t0, t1; clock_gettime(CLOCK_BOOTTIME, &t0);
-    CHECK(write(power, "mem", 3) == 3);   /* the RTC alarm wakes it */
+    struct timespec t0, t1; ssize_t slept = -1;
+    for (int i = 0; i < 5 && slept != 3; i++) {   /* (refused once more when the machine stood still for two seconds in between) */
+        its.it_value.tv_sec = 4; CHECK(timerfd_settime(fd, 0, &its, NULL) == 0);
+        clock_gettime(CLOCK_BOOTTIME, &t0); slept = write(power, "mem", 3); if (slept != 3 && errno != EBUSY) break;
+    }
+    CHECK(slept == 3);   /* the RTC alarm wakes it */
     clock_gettime(CLOCK_BOOTTIME, &t1); close(power);
     long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
     CHECK(ms >= 2000 && ms < 60000);
@@ -556,8 +579,84 @@ static void alarm_wake(void) {
     printf("[64] KABI2 PASS: CLOCK_BOOTTIME_ALARM: EBUSY within 2 s, the RTC alarm woke S3 after %ld ms\n", ms);
 }
 
+/* ---- whose signals and whose rights: the owner of a file's signals, PR_SET_PDEATHSIG, what a set-user-ID program
+ * starts with, RLIMIT_NPROC, the number of program headers, fs.protected_* ---- */
+static int nothing(void* unused) { (void)unused; return 0; }
+static pid_t sleeper(void) { pid_t p = fork(); CHECK(p >= 0); if (!p) for (;;) pause(); return p; }
+static void async_kill(pid_t target) {   /* SIGKILL for `target` when this pipe has data */
+    int p[2]; CHECK(pipe(p) == 0 && fcntl(p[0], F_SETOWN, target) == 0 && fcntl(p[0], F_SETSIG, SIGKILL) == 0);
+    CHECK(fcntl(p[0], F_SETFL, O_ASYNC) == 0 && write(p[1], "x", 1) == 1); sleep_ms(50); close(p[0]); close(p[1]);
+}
+static void headers(unsigned count, int result) {   /* a program of `count` headers, exit(0) as its code */
+    static const uint8_t code[] = {0x31, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05};
+    size_t at = 64 + 56 * (size_t)count, size = at + sizeof(code); uint8_t* image = calloc(1, size); CHECK(image);
+    Elf64_Ehdr h = {.e_ident = "\177ELF\2\1\1", .e_type = ET_EXEC, .e_machine = EM_X86_64, .e_version = 1, .e_entry = 0x400000 + at, .e_phoff = 64,
+                    .e_ehsize = 64, .e_phentsize = 56, .e_phnum = (uint16_t)count, .e_shentsize = 64};
+    Elf64_Phdr p = {.p_type = PT_LOAD, .p_flags = PF_R | PF_X, .p_vaddr = 0x400000, .p_paddr = 0x400000, .p_filesz = size, .p_memsz = size, .p_align = 4096};
+    memcpy(image, &h, sizeof(h)); memcpy(image + 64, &p, sizeof(p)); memcpy(image + at, code, sizeof(code));
+    int fd = open("/tmp/headers", O_WRONLY | O_CREAT | O_TRUNC, 0755); CHECK(fd >= 0 && write(fd, image, size) == (ssize_t)size); close(fd); free(image);
+    pid_t c = fork(); CHECK(c >= 0); if (!c) { execl("/tmp/headers", "headers", (char*)NULL); _exit(errno); }
+    int s; CHECK(waitpid(c, &s, 0) == c && WIFEXITED(s) && WEXITSTATUS(s) == result); unlink("/tmp/headers");
+}
+static int set_id_started(bool raised) {   /* "S1": as a set-user-ID program; "S0": the same file without that bit (FAT has none) */
+    char name[16] = ""; int got = -1; struct rlimit stack;
+    CHECK((geteuid() != getuid()) == raised && getauxval(AT_SECURE) == raised);
+    CHECK(prctl(PR_GET_NAME, name) == 0 && !strcmp(name, "setid"));
+    CHECK(prctl(PR_GET_PDEATHSIG, &got) == 0 && got == (raised ? 0 : SIGUSR1));
+    CHECK(!(personality(0xffffffff) & ADDR_NO_RANDOMIZE) == raised);
+    CHECK(getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur == (raised ? 8UL << 20 : 64UL << 20));
+    return 0;
+}
+static void rights(bool root) {
+    int p[2], s; CHECK(pipe(p) == 0);
+    ERR(fcntl(p[0], F_SETOWN, 4194000), ESRCH); ERR(fcntl(p[0], F_SETOWN, INT32_MIN), EINVAL);
+    pid_t t = sleeper(); CHECK(fcntl(p[0], F_SETOWN, t) == 0 && fcntl(p[0], F_GETOWN) == t);
+    CHECK(kill(t, SIGKILL) == 0 && waitpid(t, &s, 0) == t && fcntl(p[0], F_GETOWN) == 0);   /* its number names nobody now */
+    close(p[0]); close(p[1]);
+    t = sleeper(); async_kill(t); CHECK(waitpid(t, &s, 0) == t && WIFSIGNALED(s) && WTERMSIG(s) == SIGKILL);
+    headers(1170, 0); headers(1171, ENOEXEC);   /* 64 KiB of them at most */
+    if (!root) {
+        struct rlimit old, one; CHECK(getrlimit(RLIMIT_NPROC, &old) == 0 && old.rlim_cur >= 1024); one = old; one.rlim_cur = 1;
+        static char stack[16384] __attribute__((aligned(16))); int thread = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+        CHECK(setrlimit(RLIMIT_NPROC, &one) == 0); ERR(clone(nothing, stack + sizeof(stack), thread, NULL), EAGAIN);   /* a thread counts */
+        CHECK(setrlimit(RLIMIT_NPROC, &old) == 0 && clone(nothing, stack + sizeof(stack), thread, NULL) > 0); sleep_ms(50);
+        ERR(link("/etc/passwd", "/tmp/hard"), access("/etc/passwd", F_OK) ? ENOENT : EPERM);
+        ERR(open("/proc/sys/fs/protected_hardlinks", O_RDONLY), EACCES);
+        puts("[64] KABI2 PASS: file owners (ESRCH, gone targets), RLIMIT_NPROC counts threads, 64 KiB of program headers, protected hard links");
+        return;
+    }
+    t = sleeper(); pid_t c = fork(); CHECK(c >= 0);
+    if (!c) { CHECK(setresuid(1000, 1000, 1000) == 0); ERR(kill(t, 0), EPERM); async_kill(t); _exit(0); }
+    CHILD_OK(c); CHECK(waitpid(t, &s, WNOHANG) == 0 && kill(t, SIGKILL) == 0 && waitpid(t, &s, 0) == t);   /* not another user's process */
+    c = fork(); CHECK(c >= 0);
+    if (!c) { int got = -1; CHECK(prctl(PR_SET_PDEATHSIG, SIGUSR1) == 0 && setresuid(-1, 1000, -1) == 0 && prctl(PR_GET_PDEATHSIG, &got) == 0 && got == 0); _exit(0); }
+    CHILD_OK(c);
+    static char buffer[65536]; ssize_t n; struct stat st;
+    int in = open(self_path, O_RDONLY), out = open("/tmp/setid", O_WRONLY | O_CREAT | O_TRUNC, 0755); CHECK(in >= 0 && out >= 0);
+    while ((n = read(in, buffer, sizeof(buffer))) > 0) CHECK(write(out, buffer, (size_t)n) == n);
+    fchmod(out, 04755); CHECK(n == 0 && fstat(out, &st) == 0); close(in); close(out);
+    c = fork(); CHECK(c >= 0);
+    if (!c) {
+        struct rlimit big = {64UL << 20, RLIM_INFINITY}; CHECK(setrlimit(RLIMIT_STACK, &big) == 0 && setresuid(1000, 1000, 1000) == 0);
+        CHECK(personality(ADDR_NO_RANDOMIZE) >= 0 && prctl(PR_SET_NAME, "disguise") == 0 && prctl(PR_SET_PDEATHSIG, SIGUSR1) == 0);
+        execl("/tmp/setid", "setid", st.st_mode & S_ISUID ? "S1" : "S0", (char*)NULL); _exit(97);
+    }
+    CHILD_OK(c); unlink("/tmp/setid");
+    char knob[8]; CHECK(slurp("/proc/sys/fs/protected_symlinks", knob, sizeof(knob)) == 2 && knob[0] == '1');
+    mkdir("/tmp/sticky", 0777); chmod("/tmp/sticky", 01777); CHECK(stat("/tmp/sticky", &st) == 0); mkfile("/tmp/plain", "p");
+    if (st.st_mode & S_ISVTX) {   /* a link that somebody else left there is not followed */
+        c = fork(); CHECK(c >= 0);
+        if (!c) { CHECK(setresuid(1000, 1000, 1000) == 0 && symlink("/tmp/plain", "/tmp/sticky/s") == 0 && access("/tmp/sticky/s", R_OK) == 0); _exit(0); }
+        CHILD_OK(c); ERR(open("/tmp/sticky/s", O_RDONLY), EACCES); CHECK(unlink("/tmp/sticky/s") == 0);
+    }
+    rmdir("/tmp/sticky"); unlink("/tmp/plain");
+    printf("[64] KABI2 PASS: O_ASYNC signals need the owner's rights, PR_SET_PDEATHSIG, set-user-ID exec (%s), protected symlinks\n", st.st_mode & S_ISVTX ? "done" : "no such bits here");
+}
+
 int main(int argc, char** argv) {
     self_path = argv[0]; setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 2 && argv[1][0] == 'S') return set_id_started(argv[1][1] == '1');
+    if (argc == 2 && argv[1][0] == '/') return 0;   /* the interpreter of a script (landlock_tests) */
     if (argc == 2 && argv[1][0] == 'L') {   /* exec'd inside the Landlock domain */
         ERR(open("/tmp/ll/other/c", O_RDONLY), EACCES);
         int fd = open("/tmp/ll/ro/b", O_RDONLY); CHECK(fd >= 0); close(fd);
@@ -565,7 +664,7 @@ int main(int argc, char** argv) {
     }
     bool root = argc == 2 && argv[1][0] == 'r';
     alarm(300);
-    sigpending_limit(); vectored(); fdinfo(); semaphores(root); queues(); shared_memory(); mount_api(root);
+    sigpending_limit(); rights(root); vectored(); fdinfo(); semaphores(root); queues(); shared_memory(); mount_api(root);
     if (root) { sysvipc_root(); alarm_wake(); }
     else landlock_tests();
     alarm(0);

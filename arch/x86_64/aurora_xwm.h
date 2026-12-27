@@ -40,6 +40,7 @@ bool aurora_xwm_init(struct wl_display* display);                      /* Aurora
 void aurora_xwm_child_env(void);                                       /* in a forked child: DISPLAY + XAUTHORITY */
 bool aurora_xwm_global_visible(const struct wl_client* client, const struct wl_global* global);   /* xwayland_shell_v1 */
 bool aurora_xwm_reaped(pid_t pid, int status);                         /* true: it was Xwayland */
+bool aurora_xwm_client(const struct wl_client* client);                /* Aurora's Xwayland: one client for every X program */
 void aurora_xwm_surface_created(struct wl_resource* surface);          /* WL_SURFACE_ID association */
 void aurora_xwm_detached(struct aurora_xwin* w);                       /* its X11 role ended (the surface went) */
 void aurora_xwm_configure(struct aurora_xwin* w, int x, int y, int width, int height, unsigned flags);   /* outer frame */

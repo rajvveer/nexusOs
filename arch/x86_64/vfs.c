@@ -48,7 +48,9 @@ bool disk_root_present(void) { return ext4_probe(); }
 bool disk_mount_root(void) {
     if (ext4_probe()) {
         int error = ext4_mount();
-        if (!error) { posix = true; return true; }
+        if (!error) {   /* the partition is in use: no second mount (another driver on the same journal), no exclusive open */
+            posix = true; ((struct block_partition*)ext4_dev_partition())->holders++; return true;
+        }
         char n[24]; number64((uint64_t)-error, n);
         vga_print("[VFS] ext4 root found but not mountable, errno="); vga_print(n); vga_print("\n");
         return false;
@@ -271,7 +273,7 @@ void disk_exec_arm(const fat32_file_t* file) {
 }
 void disk_exec_finished(void) { if (pending_setid) { credentials_exec_setid(false, 0, false, 0); pending_setid = false; } }
 bool disk_exec_secure(const fat32_file_t* file) {   /* the set-ID bits of file would change the caller's real IDs */
-    if (!posix || (file->mode & S_IFMT) != S_IFREG) return false;
+    if ((!posix && !file->mount) || (file->mode & S_IFMT) != S_IFREG) return false;   /* (a FAT root has none, its mounted volumes may) */
     struct credentials* c = credentials_current();
     return ((file->mode & S_ISUID) && file->uid != credentials_kernel_id(c, false, 0)) ||
            ((file->mode & S_ISGID) && (file->mode & 010) && file->gid != credentials_kernel_id(c, true, 0));

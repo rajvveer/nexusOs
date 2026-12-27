@@ -233,6 +233,12 @@ bool user_touch(uint64_t address, uint64_t size, bool write);   /* kernel.c: bri
  * memory for (blockio.c, kernel.c page_resolve_held). The setters return the previous value. */
 bool task_in_call(void); bool task_set_in_call(bool on); bool task_in_user_access(void); bool task_set_user_access(bool on);
 uint64_t task_starved(void); void task_set_starved(uint64_t page); bool task_io_free(void);
+/* Work on everybody's behalf (the flusher, sync(2), the end of a detached mount) gives a FUSE daemon this long for each
+ * answer; one that let it pass is left out until it answers something (fuse.c call, mount_daemon_silent). */
+#define DAEMON_PATIENCE 5000000000ULL
+uint64_t task_daemon_patience(void); uint64_t task_set_daemon_patience(uint64_t ns);   /* returns the previous one */
+/* And for all of them together: past this time (0: none) such work asks nothing more, what is left waits for the flusher. */
+uint64_t task_set_daemon_until(uint64_t time); bool task_daemon_over(void);
 #include "uaccess.h"   /* SMAP: every user access goes through copy_to_user, copy_from_user, uget32, uput32... */
 /* ---- Address layout (memory.c) ----
  * Lower half (PML4 entries 0-255): user space only, 0x10000 .. 0x7FFFFFFFF000 (each space's own tables).
@@ -309,7 +315,8 @@ struct memory_file {
     unsigned maps;                     /* live VMAs using this cache */
     struct open_file* views;           /* descriptions using this cache */
     struct memory_file* shmem_prev; bool swappable; /* shared memory whose pages may go to swap (shmem.c list via next) */
-    bool daemon, syncing;              /* a FUSE file: its reads and writes wait for a process; a write-back pass runs */
+    bool daemon;                       /* a FUSE file: its reads and writes wait for a process */
+    void* syncing;                     /* the task whose write-back pass runs */
     bool cut;                          /* made shorter, and the daemon has not been told yet */
     uint64_t cuts, pass;               /* times it was made shorter; the last memory_file_sync_daemons pass that saw it */
     struct memory_quota* quota; uint64_t quota_pages; /* tmpfs size= (tmpfs.c): pages this file charged to its filesystem */
@@ -345,6 +352,10 @@ int memory_file_sync_daemons(unsigned mount, uint64_t min_age_ns, bool retry);  
 uint64_t memory_file_daemons_dirty(void);
 void native_daemon_flush(bool now);                                                /* kernel.c: wake their flusher */
 bool mount_waits_for_daemon(const fat32_file_t* file);                             /* mount.c */
+bool mount_daemon_silent(unsigned mount); bool mount_daemon_gone(unsigned mount);  /* mount.c */
+void mount_reap_daemons(void);                                                     /* mount.c, for the flusher */
+bool memory_file_passing(void);                                                    /* this task writes a FUSE file back now */
+int memory_file_daemon_throttle(struct memory_file* file);                         /* before a store to a mapped page of it; not 0: it waited (or < 0) */
 int memory_file_writeback_slice(bool all, uint64_t min_age_ns, uint64_t budget_bytes, uint64_t slice_ns);
 void native_writeback_poll(bool idle);
 bool native_writeback_active(void);   /* the flush thread has work: tasks may not be all gone for shutdown yet */
@@ -416,6 +427,7 @@ struct credentials* credentials_clone(struct credentials* source, bool new_user_
 struct credentials* credentials_exec(struct credentials* source);
 bool credentials_exec_raised(struct credentials* old, struct credentials* next);   /* the new program has other rights than the one that started it */
 bool credentials_exec_secure(bool file_setid);   /* AT_SECURE for the execve being prepared */
+bool credentials_exec_gains(void);               /* an execve gives root the capabilities back that it has given up */
 void credentials_destroy(struct credentials* credentials);
 uint32_t credentials_id(struct credentials* credentials, bool group, unsigned which);
 uint32_t credentials_kernel_id(struct credentials* credentials, bool group, unsigned which);
@@ -468,6 +480,15 @@ void pid_selftest(void);
 struct address_space* space_current(void);
 bool space_dumpable(struct address_space* space);
 void space_set_dumpable(struct address_space* space, bool dumpable);
+/* Which program image runs in a space: a number of its own for every execve and fork, 0 once somebody else could have
+ * changed it or read its secrets: another process traced it, opened its /proc/PID/mem, used process_vm_readv/writev or
+ * pidfd_getfd on it, or its environment made the loader run other code (LD_PRELOAD, ...). A Unix socket remembers the
+ * image that connected; getsockopt(SOL_SOCKET, SO_NEXUS_PEER_IMAGE) says 1 while that very image still runs there.
+ * SO_PEERCRED cannot tell this: its process may have connected first and called execve afterwards. (Super+Esc in
+ * Aurora, aurora_sak.c, relies on it.) */
+#define SO_NEXUS_PEER_IMAGE 0x4E585301
+uint64_t space_image(struct address_space* space);
+void space_touch(struct address_space* space);
 struct address_space* space_clone(struct address_space* source);
 void space_activate(struct address_space* space);
 void space_retain(struct address_space* space);
@@ -688,6 +709,8 @@ int task_waitid(uint64_t kind, uint64_t id, uint64_t info, uint64_t options, uin
 void task_yield(void);
 int task_wait_channel(void* channel);
 int task_wait_channel_killable(void* channel);   /* only a fatal signal ends it */
+int task_wait_channel_killable_until(void* channel, uint64_t deadline);
+int kernel_io_wait(void* channel, uint64_t deadline, bool killable);   /* kernel.c: the kernel globals kept (killable: a FUSE daemon's answer) */
 bool signals_fatal_pending(void);
 int task_wait_until(void* channel, uint64_t deadline);
 void task_wake_channel(void* channel);
@@ -695,6 +718,8 @@ bool task_channel_waiting(void* channel);
 bool task_session_alive(uint32_t session);   /* kabi3: keyring.c */
 bool task_uid_alive(uint32_t uid);
 void keyring_process_exit(uint32_t pid, uint32_t session);   /* kabi3: keyring.c, process.c terminate */
+void keyring_process_exec(uint32_t pid);
+void keyring_session_left(uint32_t session);                 /* keyring.c, process.c setsid */
 void task_syscall_mark(struct registers* frame, int64_t number);   /* kabi3: /proc/PID/syscall */
 void task_restart_note(uint64_t deadline); void task_restart_arm(uint64_t call); bool task_restart_deadline(uint64_t* deadline);   /* timed sleeps ended by a stop only keep their deadline (process.c) */
 int task_syscall_text(uint32_t tid, char* out, unsigned capacity);   /* kabi3: EPOLLEXCLUSIVE (event.c) */
@@ -929,7 +954,7 @@ void signals_selftest(void);
 int signals_enqueue(struct signal_state* state, uint64_t number, int code, uint32_t sender, uint32_t uid, int status, bool group);
 bool signals_interrupt_pending(void);
 bool signals_reap_children(struct signal_state* state);
-bool signals_should_restart(void);
+bool signals_should_restart(bool trapped);
 int signals_wait_mask(uint64_t address, uint64_t size);
 int signal_action(uint64_t number, uint64_t action, uint64_t old, uint64_t size);
 int signal_mask_change(uint64_t how, uint64_t set, uint64_t old, uint64_t size);
@@ -1015,7 +1040,7 @@ void signals_discard(struct signal_state* state, uint64_t mask);
 void signals_discard_thread(struct signal_state* state, uint64_t mask);   /* the thread's own queue only */
 bool signals_ignored(struct signal_state* state, unsigned number);
 bool signals_nocldstop(struct signal_state* state);
-bool signals_stop_pending(void);
+bool signals_stop_pending(bool trapped);
 uint64_t space_resident_pages(struct address_space* space);
 uint64_t space_read(struct address_space* space, uint64_t address, void* output, uint64_t count);
 uint64_t space_next_page(struct address_space* space, uint64_t at, uint64_t end);   /* core files: the next page with contents */
@@ -1281,8 +1306,7 @@ int netlink_send_raw(struct open_file* description, const void* data, unsigned s
 int64_t kabi3x_call(struct registers* r);                                   /* kabi3x.c: the ENOSYS audit's calls */
 bool device_seekable(unsigned device);                                      /* device.c: /dev/null, zero, random, urandom take pread/pwrite */
 void kabi3_handle_note(uint64_t inode, uint64_t dev, const char* path);     /* fsext.c name_to_handle_at -> open_by_handle_at */
-void kabi3_task_clone(uint32_t parent, uint32_t child);   /* kabi3x.c: timer slack inheritance */
-void kabi3_task_exit(uint32_t tid, bool last_user);                         /* kabi3x.c: robust futex lists, membarrier */
+void kabi3_task_exit(uint32_t tid, bool last_user);                         /* kabi3x.c: robust futex lists */
 int64_t aio_call(struct registers* r);                                      /* aio.c: io_setup .. io_pgetevents */
 void aio_exit(uint32_t pid);                                                /* aio.c: exit/exec drop the process's contexts */
 unsigned aio_objects(void);

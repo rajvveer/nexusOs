@@ -316,6 +316,21 @@ static void unprivileged(void) {
     }
     int code = wait_child(child); if (code) printf("[64] MNTNS unprivileged child exit %d\n", code);
     CHECK(code == 0);
+    for (int hidden = 0; hidden < 2; hidden++) {   /* what a container hides below /proc, a user namespace inside it must not get back with a new proc */
+        child = fork(); REQUIRE(child >= 0);
+        if (!child) {
+            CHILD(unshare(CLONE_NEWNS) == 0 && (!hidden || mount("tmpfs", "/proc/sys", "tmpfs", MS_RDONLY, NULL) == 0), 2);
+            CHILD(setgid(1000) == 0 && setuid(1000) == 0 && unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) == 0, 3);
+            pid_t inner = fork(); CHILD(inner >= 0, 4);
+            if (!inner) {
+                int r = mount("proc", "/tmp/up", "proc", 0, NULL); CHILD(hidden ? r == -1 && errno == EPERM : r == 0, 5);
+                CHILD(umount("/proc/sys") == -1 && errno == EINVAL, 6); _exit(0);
+            }
+            _exit(wait_child(inner));
+        }
+        code = wait_child(child); if (code) printf("[64] MNTNS hidden=%d child exit %d\n", hidden, code);
+        CHECK(code == 0);
+    }
     CHECK(umount("/tmp/up") == 0); rmdir("/tmp/userns-t"); rmdir("/tmp/up");
     puts("[64] MNTNS PASS: unprivileged (EPERM without a user namespace; tmpfs in its own, nodev forced, MNT_LOCKED umount/remount/move refused, proc only with its own pid namespace; the FAT32 root's private files stay private through binds and overlays)"); fflush(stdout);
 }
@@ -341,7 +356,24 @@ static void binds_and_hostile(void) {
     CHECK(mount("tmpfs", "/tmp/nonexist", "tmpfs", 0, NULL) == -1 && errno == ENOENT);
     CHECK(mount("tmpfs", "/tmp/h1", "tmpfs", 0, (const char*)1) == -1 && errno == EFAULT);
     CHECK(syscall(SYS_pivot_root, (const char*)1, "/") == -1 && errno == EFAULT);
-    unlink("/tmp/hf"); rmdir("/tmp/h1"); rmdir("/tmp/h2");
+    int file = open("/tmp/hf", O_RDONLY | O_CLOEXEC); char magic[64]; snprintf(magic, sizeof magic, "/proc/self/fd/%d", file); CHECK(file >= 0);
+    int link = open(magic, O_PATH | O_NOFOLLOW | O_CLOEXEC); snprintf(magic, sizeof magic, "/proc/self/fd/%d", link); CHECK(link >= 0);
+    CHECK(mount("/tmp/hf", magic, NULL, MS_BIND, NULL) == -1 && errno == ENOENT);   /* the link itself, not what it leads to */
+    close(link); close(file);
+    pid_t child = fork(); REQUIRE(child >= 0);
+    if (!child) {   /* pivot_root(2)'s errors */
+        CHILD(unshare(CLONE_NEWNS) == 0 && mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == 0 && mkdir("/tmp/h1/old", 0755) == 0, 2);
+        CHILD(pivot("/tmp/h1", "/tmp/h1/old") == -1 && errno == EBUSY, 3);           /* no mount: on the root filesystem */
+        CHILD(mount("tmpfs", "/tmp/h2", "tmpfs", 0, NULL) == 0 && pivot("/tmp/h2", "/tmp/h1") == -1 && errno == EBUSY, 4);
+        CHILD(mount("tmpfs", "/tmp/h1", "tmpfs", 0, NULL) == 0 && pivot("/tmp/h2", "/tmp/h1") == -1 && errno == EINVAL, 5);   /* put_old not below new_root */
+        CHILD(pivot("/tmp/h2", "/tmp/hf") == -1 && errno == ENOTDIR && mkdir("/tmp/h2/old", 0755) == 0, 6);
+        CHILD(mount(NULL, "/tmp/h2", NULL, MS_SHARED, NULL) == 0 && pivot("/tmp/h2", "/tmp/h2/old") == -1 && errno == EINVAL, 7);
+        CHILD(mount(NULL, "/tmp/h2", NULL, MS_PRIVATE, NULL) == 0 && pivot("/tmp/h2", "/tmp/h2/old") == 0, 8);
+        _exit(0);
+    }
+    int code = wait_child(child); if (code) printf("[64] MNTNS pivot_root errors child exit %d\n", code);
+    CHECK(code == 0);
+    rmdir("/tmp/h1/old"); unlink("/tmp/hf"); rmdir("/tmp/h1"); rmdir("/tmp/h2");
     puts("[64] MNTNS PASS: binds outlive their source, propagation flags in mountinfo, unbindable, hostile arguments"); fflush(stdout);
 }
 

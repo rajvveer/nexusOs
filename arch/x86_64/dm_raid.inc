@@ -80,7 +80,7 @@ static void rset_start(struct rset* r) {   /* resync first (a dirty or new set),
 }
 static int source_of(struct rset* r, int not) { for (unsigned i = 0; i < r->n; i++) if ((int)i != not && rm_in_sync(&r->m[i])) return (int)i; return -1; }
 static void rset_step(struct rset* r) {   /* one piece of the running sync action (set locked) */
-    uint64_t n = r->sectors - r->pos < DMRAID_STEP ? r->sectors - r->pos : DMRAID_STEP;
+    uint64_t n = r->pos >= r->sectors ? 0 : r->sectors - r->pos < DMRAID_STEP ? r->sectors - r->pos : DMRAID_STEP;   /* (pos: from the superblock) */
     int src = source_of(r, r->action == RA_RECOVER ? r->target : -1);
     if (src < 0) { r->action = RA_IDLE; return; }
     if (n && block_part_read(r->m[src].data, r->pos, (uint32_t)n, r->buf) < 0) { rset_fail(r, &r->m[src], "read error during sync: faulty"); return; }

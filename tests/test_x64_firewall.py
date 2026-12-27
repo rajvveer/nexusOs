@@ -10,6 +10,8 @@ inet filter rule sets with `nft -f` and observes the effect from the wire:
     showing the established rule was what let it through; a counter in the chain advances.
   - reject: `tcp dport 2323 reject with tcp reset` answers an IPv6 and an IPv4 SYN with an RST, `tcp dport 2324
     reject` with ICMPv6 port unreachable, an unlisted port gets nothing (policy drop).
+  - unusual SYNs: the longest IPv4 header is rejected with a well-formed ICMP error, a stream of rejected packets with
+    few of them, and packets that were dropped leave nothing in the connection table.
   - `nft list ruleset` shows live counter values (packets > 0 after traffic was dropped).
   - flush: connectivity returns.
 Usage: test_x64_firewall.py [work dir] [cpus]. The disk is a private copy."""
@@ -67,6 +69,30 @@ def tcp4_syn(src, dst, sport, dport):
     h = struct.pack('!HHIIHHHH', sport, dport, 1234, 0, (5 << 12) | 0x02, 65535, 0, 0)
     c = nw.checksum(src + dst + struct.pack('!BBH', 0, 6, len(h)) + h)
     return h[:16] + struct.pack('!H', c) + h[18:]
+
+
+def hostile_syns(net):
+    """IPv4 SYNs no ordinary host sends, against ACCEPT_ESTABLISHED. Returns the note."""
+    seen = []; net.ip4_hook = lambda proto, src, dst, payload: seen.append((proto, dst, payload))
+    def syn(source, sport, dport, options=b''):
+        packet = struct.pack('!BBHHHBBH4s4s', 0x45 + len(options) // 4, 0, 40 + len(options), 1, 0, 64, 6, 0, source, net.guest4) + options
+        packet = packet[:10] + struct.pack('!H', nw.checksum(packet)) + packet[12:] + tcp4_syn(source, net.guest4, sport, dport)
+        net.send4(packet); return packet
+    def unreachable(): return [p for proto, dst, p in seen if proto == 1 and dst == nw.ROUTER4 and p[0] == 3]
+    sent = syn(nw.ROUTER4, 41324, 2324, b'\1' * 40); time.sleep(1.5); answers = unreachable()
+    assert len(answers) == 1 and answers[0][1] == 3 and nw.checksum(answers[0]) == 0 and answers[0][8:] == sent[:68], ('the answer to a 60 byte header', answers)
+    for i in range(400):
+        syn(nw.ROUTER4, 42000 + i, 2324)
+        if i % 16 == 15: time.sleep(0.005)
+    time.sleep(0.5); more = len(unreachable()) - 1; assert 1 <= more <= 4, ('answers to 400 rejected packets', more)
+    for i in range(6000):
+        syn(nw.a4(f'203.0.113.{i % 250 + 1}'), 1024 + i, 2325)
+        if i % 64 == 63: time.sleep(0.005)
+    time.sleep(0.5); net.ip4_hook = None; table = net.rpc('FILE /proc/net/nf_conntrack', retry=True)
+    left = [line for line in table.splitlines() if ' dport=2325 ' in line or ' dport=2324 ' in line]
+    assert not left and net.rpc('TCP 2001:db8:5::80 80') == 'RESULT 0', ('entries of dropped packets', len(left), left[:3])
+    return (f'unusual SYNs: a 60 byte IPv4 header rejected with a well-formed ICMP error, {more} answers to 400 rejected packets, '
+            f'6000 dropped SYNs left no entry among the {len(table.splitlines())} tracked connections and outbound TCP works')
 
 
 def load_ruleset(net, text):
@@ -134,6 +160,7 @@ def main():
         assert rst4 == [2323], ('IPv4: the SYN to 2323 is answered with an RST, 2325 dropped', rst4)
         note('reject: `reject with tcp reset` answered IPv6 and IPv4 SYNs to 2323 with an RST, `reject` sent ICMPv6 port '
              'unreachable for 2324, the unlisted 2325 was silently dropped')
+        note(hostile_syns(net))
 
         load_ruleset(net, DROP_ALL)
         t = net.rpc('TCP 2001:db8:5::80 80', timeout=20)   # the SYN/ACK comes back but no established rule accepts it

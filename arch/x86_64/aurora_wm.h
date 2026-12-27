@@ -55,4 +55,5 @@ void aurora_wm_draw(int dx, int dy, int dw, int dh, int k);
 bool aurora_wm_pointer(int x, int y, int button, bool down);           /* desktop coordinates; true: consumed */
 void aurora_wm_motion(int x, int y);
 void aurora_wm_windows_changed(void);                                  /* a window appeared, went or changed */
+struct aurora_window* aurora_wm_close(void);                           /* the screen is locked: no overlay; the window that had the keyboard before it (NULL: none) */
 #endif

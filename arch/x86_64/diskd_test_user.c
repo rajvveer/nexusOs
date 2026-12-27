@@ -16,6 +16,9 @@
  *   - a stick pulled out while mounted is lazily unmounted by the service; power-off stops the other one
  *   - hostile requests (oversized, NUL, stalled, bad names, bad labels, extra lines, unknown verbs, too many clients)
  *   - /media/<user> is root's: a link planted there is not followed, a folder of the user's is taken back (0750, his group)
+ *   - AUTOMOUNT: only pid 1 (Aurora) may ask, only for the user who has the screen; that user's drive is read by nobody else
+ *   - the settings files of the desktop (aurora_conf.h; ext4 root): a FIFO, a link, a large and a foreign file are refused at
+ *     once, nothing is written through a planted link or into a foreign folder
  *   - volume names with spaces and other letters; an ext4 stick is nosuid,nodev from the moment it appears
  *   - formatting a partition closes the encrypted volume that is open on it; another user cannot lock it, nor open what root
  *     unlocked; the volume of a stick that was pulled out is closed
@@ -35,6 +38,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -42,8 +46,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "nexus_diskd.h"
 
+#define PR_NEXUS_SEAT 0x4E585301   /* the user who has the screen (seat.c) */
 #define NEXUS_PW "nexusPass1"
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("[64] DISKD TEST FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); fflush(stdout); failures++; } } while (0)
@@ -138,8 +144,55 @@ static void planted_link(void) {   /* uid 1000; main() made /media/nexus the use
     printf("[64] DISKD TEST PASS a link in /media/nexus is not followed, the folder is root's again\n");
 }
 static void not_my_media(void) {   /* uid 1001, while the console user's stick is mounted */
-    struct stat st; errno = 0; CHECK(stat("/media/nexus/TESTSTICK", &st) < 0 && errno == EACCES);
-    printf("[64] DISKD TEST PASS another user cannot reach the console user's stick\n");
+    struct stat st; if (posix_root) { errno = 0; CHECK(stat("/media/nexus/TESTSTICK", &st) < 0 && errno == EACCES); }   /* (a FAT32 root has no permissions: there the mount's masks keep her out) */
+    errno = 0; CHECK(open("/media/nexus/TESTSTICK/HELLO.TXT", O_RDONLY | O_CLOEXEC) < 0 && errno == EACCES);
+    printf("[64] DISKD TEST PASS another user cannot read the console user's stick\n");
+}
+static void not_the_desktop(void) { char req[128]; snprintf(req, sizeof(req), "AUTOMOUNT /dev/%s1 1000", stick); CHECK(starts(ask(req, NULL, NULL), "DENIED only the desktop")); }   /* uid 1000, but not pid 1 */
+static void her_drive(void) {   /* uid 1001 */
+    struct stat st; CHECK(stat("/media/alice/TESTSTICK/HELLO.TXT", &st) == 0 && st.st_uid == 1001 && !(st.st_mode & 077));
+    int fd = open("/media/alice/TESTSTICK/hers.txt", O_WRONLY | O_CREAT | O_CLOEXEC, 0644); CHECK(fd >= 0); if (fd >= 0) close(fd);
+}
+static void not_his_drive(void) { errno = 0; CHECK(open("/media/alice/TESTSTICK/HELLO.TXT", O_RDONLY | O_CLOEXEC) < 0 && errno == EACCES); }   /* uid 1000 */
+static void automount(void) {   /* pid 1, as Aurora: a drive that is plugged in while alice has the screen */
+    char req[128]; snprintf(req, sizeof(req), "AUTOMOUNT /dev/%s1 1001", stick);
+    CHECK(as_user(1000, not_the_desktop) == 0);
+    CHECK(starts(ask(req, NULL, NULL), "DENIED user 1001 does not have the screen"));
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1001, 0, 0) == 0); CHECK(starts(ask(req, NULL, NULL), "OK /media/alice/TESTSTICK"));
+    CHECK(as_user(1001, her_drive) == 0); CHECK(as_user(1000, not_his_drive) == 0);
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == 0); CHECK(starts(ask("UNMOUNT /media/alice/TESTSTICK", NULL, NULL), "OK"));
+    snprintf(req, sizeof(req), "AUTOMOUNT /dev/%s1 -1", stick); CHECK(starts(ask(req, NULL, NULL), "INVALID usage"));
+    printf("[64] DISKD TEST PASS the desktop has a drive mounted for the user at the screen, who alone can read it\n");
+}
+/* What Aurora reads and writes below a home folder, with what a program of the user can put there. main() made alice's things. */
+#define CONF "/tmp/diskd-conf"
+static bool holds(const char* path, const char* text) {
+    char b[64] = ""; int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return false;
+    ssize_t n = read(fd, b, sizeof(b) - 1); close(fd); return n >= 0 && !strcmp(b, text);
+}
+static bool refused(const char* path, int error) {
+    errno = 0; FILE* f = aurora_conf_read(path); int e = errno; if (!f && e == error) return true;
+    printf("[64] DISKD TEST settings file %s: %s, errno %d instead of %d\n", path, f ? "opened" : "refused", e, error); if (f) fclose(f);
+    return false;
+}
+static void settings_files(void) {   /* uid 1000 */
+    alarm(20);   /* an open that waits for a FIFO's other side ends the test */
+    char line[32] = ""; struct stat st;
+    CHECK(aurora_conf_save(CONF "/a.conf", "a=1\n", 4, true) && aurora_conf_save(CONF "/a.conf", "a=2\n", 4, false) && holds(CONF "/a.conf", "a=2\n"));
+    FILE* f = aurora_conf_read(CONF "/a.conf"); CHECK(f && fgets(line, sizeof(line), f) && !strcmp(line, "a=2\n") && !fgets(line, sizeof(line), f)); if (f) fclose(f);
+    CHECK(refused(CONF "/none.conf", ENOENT)); CHECK(refused(CONF, EINVAL)); CHECK(refused(CONF "/alice.conf", EPERM));
+    int fd = open(CONF "/big.conf", O_WRONLY | O_CREAT | O_CLOEXEC, 0644); CHECK(fd >= 0 && !ftruncate(fd, AURORA_CONF_MAX + 1)); if (fd >= 0) close(fd); CHECK(refused(CONF "/big.conf", EFBIG));
+    CHECK(!mkfifo(CONF "/fifo.conf", 0600) && refused(CONF "/fifo.conf", EINVAL));
+    CHECK(!symlink(CONF "/a.conf", CONF "/link.conf") && refused(CONF "/link.conf", ELOOP));
+    f = aurora_conf_open(CONF "/link.conf", 0); CHECK(f != NULL); if (f) fclose(f);   /* where a link is allowed (login items) */
+    CHECK(aurora_conf_save(CONF "/victim", "keep\n", 5, false));
+    CHECK(!symlink(CONF "/victim", CONF "/a.conf.new") && aurora_conf_save(CONF "/a.conf", "a=3\n", 4, true) && holds(CONF "/a.conf", "a=3\n") && !lstat(CONF "/a.conf", &st) && S_ISREG(st.st_mode));
+    CHECK(!symlink(CONF "/victim", CONF "/b.conf") && aurora_conf_save(CONF "/b.conf", "b=1\n", 4, false) && holds(CONF "/b.conf", "b=1\n") && !lstat(CONF "/b.conf", &st) && S_ISREG(st.st_mode));
+    CHECK(!mkfifo(CONF "/c.conf.new", 0600) && aurora_conf_save(CONF "/c.conf", "c=1\n", 4, false) && holds(CONF "/c.conf", "c=1\n"));
+    CHECK(holds(CONF "/victim", "keep\n"));
+    CHECK(!symlink(CONF, CONF "/folder") && !aurora_conf_save(CONF "/folder/a.conf", "x\n", 2, false) && holds(CONF "/a.conf", "a=3\n"));
+    errno = 0; CHECK(!aurora_conf_save(CONF "-alice/a.conf", "x\n", 2, false) && errno == EPERM && !exists(CONF "-alice/a.conf") && !exists(CONF "-alice/a.conf.new"));
+    alarm(0); printf("[64] DISKD TEST PASS settings files: a FIFO, a link, a folder, a large and a foreign file are refused at once; nothing is written through a link or into a foreign folder\n");
 }
 static void no_owner_rule(void) {   /* uid 1000 */
     char dev[64], part[64]; snprintf(dev, sizeof(dev), "/dev/%s", stick); snprintf(part, sizeof(part), "/dev/%s1", stick);
@@ -157,12 +210,12 @@ static void session_mount(void) {   /* uid 1000, the console user */
     char req[128]; snprintf(req, sizeof(req), "MOUNT %s", part);
     const char* r = ask(req, NULL, NULL); CHECK(starts(r, "OK /media/nexus/TESTSTICK"));
     char point[256]; snprintf(point, sizeof(point), "%s", starts(r, "OK ") ? r + 3 : "/media/nexus/TESTSTICK");
-    CHECK(mount_line(point, text, sizeof(text)) && strstr(text, "vfat") && strstr(text, "nosuid") && strstr(text, "nodev") && strstr(text, "uid=1000"));
+    CHECK(mount_line(point, text, sizeof(text)) && strstr(text, "vfat") && strstr(text, "nosuid") && strstr(text, "nodev") && strstr(text, "uid=1000") && strstr(text, "fmask=0077") && strstr(text, "dmask=0077"));
     char path[300]; snprintf(path, sizeof(path), "%s/HELLO.TXT", point);
     int fd = open(path, O_RDONLY); char buf[64] = ""; CHECK(fd >= 0 && read(fd, buf, sizeof(buf) - 1) > 0 && starts(buf, "hello from the host")); if (fd >= 0) close(fd);
     snprintf(path, sizeof(path), "%s/from-session.txt", point);
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644); CHECK(fd >= 0 && write(fd, "session\n", 8) == 8); if (fd >= 0) close(fd);
-    struct stat st; CHECK(stat(path, &st) == 0 && st.st_uid == 1000);
+    struct stat st; CHECK(stat(path, &st) == 0 && st.st_uid == 1000 && !(st.st_mode & 077));
     r = ask(req, NULL, NULL); CHECK(starts(r, "OK /media/nexus/TESTSTICK"));   /* mounting again: the same point */
     printf("[64] DISKD TEST PASS the console user mounts removable media without a password (%s)\n", point);
 }
@@ -186,7 +239,7 @@ static void modify(void) {   /* uid 1000 */
     CHECK(!exists("/media/nexus/TESTSTICK"));   /* unmounted first, its directory removed */
     char part[64]; snprintf(part, sizeof(part), "%s", starts(r, "OK ") ? r + 3 : "/dev/sda1");
     snprintf(req, sizeof(req), "MOUNT %s", part); r = ask(req, NULL, NULL); CHECK(starts(r, "OK /media/nexus/NEWVOL"));
-    CHECK(mount_line("/media/nexus/NEWVOL", text, sizeof(text)) && strstr(text, "exfat"));
+    CHECK(mount_line("/media/nexus/NEWVOL", text, sizeof(text)) && strstr(text, "exfat") && strstr(text, "fmask=0077") && strstr(text, "dmask=0077"));
     snprintf(req, sizeof(req), "UNMOUNT /media/nexus/NEWVOL"); CHECK(starts(ask(req, NULL, NULL), "OK"));
     /* names: 11 characters fit exFAT (a longer one is refused before anything is written), spaces and other letters */
     snprintf(req, sizeof(req), "FORMAT %s exfat TwelveLetter", part); CHECK(starts(ask(req, NEXUS_PW, NULL), "INVALID the name"));
@@ -232,7 +285,9 @@ static void modify_open_volume(void) {   /* uid 1000 */
     if (!tools) return;
     char req[160], mapper[96]; snprintf(mapper, sizeof(mapper), "/dev/mapper/luks-%s1", stick);
     snprintf(req, sizeof(req), "MOUNT %s", mapper); CHECK(starts(ask(req, NULL, NULL), "OK /media/nexus/SECRET"));
-    snprintf(req, sizeof(req), "FORMAT /dev/%s1 fat32 PLAIN", stick); CHECK(starts(ask(req, NEXUS_PW, NULL), "OK"));   /* the partition below the open volume */
+    snprintf(req, sizeof(req), "FORMAT /dev/%s1 fat32 PLAIN", stick);
+    CHECK(starts(ask(req, NULL, NULL), "AUTH-REQUIRED org.freedesktop.udisks2.modify-device"));   /* what modify() may still do, another process may not */
+    CHECK(starts(ask(req, NEXUS_PW, NULL), "OK"));   /* the partition below the open volume */
     CHECK(!exists(mapper) && !exists("/media/nexus/SECRET"));
     /* back to a plain FAT32 stick for the rest */
     snprintf(req, sizeof(req), "FORMAT /dev/%s fat32 TESTSTICK", stick); CHECK(starts(ask(req, NULL, NULL), "OK"));
@@ -350,8 +405,14 @@ int main(void) {
       printf("[64] DISKD TEST PASS broker lists the udisks2 actions with their active-session rules\n"); }
     CHECK(as_user(1000, no_owner_rule) == 0);
     if (posix_root) { CHECK(as_user(1000, planted_link) == 0); CHECK(unlink("/media/nexus/TESTSTICK") == 0); }
+    if (getpid() == 1) automount();
+    if (posix_root) {
+        CHECK(!mkdir(CONF, 0700) && !chown(CONF, 1000, 1000) && !mkdir(CONF "-alice", 0777) && !chmod(CONF "-alice", 0777) && !chown(CONF "-alice", 1001, 1001));
+        int fd = open(CONF "/alice.conf", O_WRONLY | O_CREAT | O_CLOEXEC, 0644); CHECK(fd >= 0 && write(fd, "a=9\n", 4) == 4 && !fchown(fd, 1001, 1001)); if (fd >= 0) close(fd);
+        CHECK(as_user(1000, settings_files) == 0);
+    }
     CHECK(as_user(1000, session_mount) == 0);
-    if (posix_root) CHECK(as_user(1001, not_my_media) == 0);
+    CHECK(as_user(1001, not_my_media) == 0);
     CHECK(as_user(1001, other_user) == 0);
     CHECK(as_user(1000, modify) == 0);
     CHECK(as_user(1001, not_my_volume) == 0);

@@ -30,9 +30,11 @@ void aurora_session_boot_login(bool logged_in);    /* the desktop user's own ses
 void aurora_session_boot_greeter(void);            /* at boot the greeter comes first: not signed in yet */
 void aurora_session_logout(void);                  /* end the active session; the greeter follows */
 void aurora_session_shutdown(void);                /* Shut Down: every other session logs out */
-/* Start a program in the active (foreign) session: leading KEY=VALUE entries become its environment. -1 on failure,
- * never 0. */
+/* Ask the active (foreign) session's agent to start a program: leading KEY=VALUE entries become its environment. Returns a
+ * number of Aurora's own at once (above every process number, never 0; -1: not possible now). aurora_reader_reaped() or
+ * aurora_host_reaped() gets that number when the program ended or could not be started. */
 pid_t aurora_session_run(char** command, const char* tag);
+pid_t aurora_session_pid(pid_t number);            /* the process behind such a number as the agent named it, 0 before; process numbers unchanged */
 bool aurora_session_reaped(pid_t pid, int status); /* a launcher/agent process of ours exited */
 void aurora_session_idle_inhibit(int delta);      /* idle inhibitors (zwp_idle_inhibit, logind "idle"): no idle lock */
 bool aurora_session_idle_inhibited(void);

@@ -684,7 +684,9 @@ def run_game(game):
     script = guest_script(game); (folder / 'wine-test.script').write_text(script)
     files = io.tree_files(script)
     files['usr/bin/nexus-game-tool'] = io.build_linux(WORK / 'bin', 'gameplay_user.c', 'nexus-game-tool')
-    if GPU: files['usr/bin/nexus-gfx-tool'] = io.build_linux(WORK / 'bin', 'gamegfx_user.c', 'nexus-gfx-tool')
+    if GPU:
+        files['usr/bin/nexus-gfx-tool'] = io.build_linux(WORK / 'bin', 'gamegfx_user.c', 'nexus-gfx-tool')
+        files['home/nexus/.aurora/screen-capture.conf'] = 'allow=%s\n' % GFX_TOOL   # it takes its pictures without asking
     global DEVTOOLS
     if args.devtools and DEVTOOLS is None: DEVTOOLS = DevtoolsPool(args.devtools_port)
     if args.devtools: files['usr/bin/nexus-tcprelay'] = io.build_linux(WORK / 'bin', 'tcprelay_user.c', 'nexus-tcprelay')

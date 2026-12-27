@@ -411,7 +411,7 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   legacy clone), exit_signal (0 or any signal; such "clone children" are waited for with __WALL/__WCLONE, as Linux),
   stack + stack_size, tls, CLONE_CLEAR_SIGHAND, every Linux argument check (E2BIG for non-zero tails). glibc 2.41 now
   creates every thread and posix_spawn child through clone3. set_tid: EPERM unprivileged, else EINVAL (pid numbers here
-  only grow); CLONE_INTO_CGROUP: EBADF (no cgroup2); PIDFD_THREAD: EINVAL.
+  only grow); PIDFD_THREAD: EINVAL.
 - **quotactl/quotactl_fd** answer as Linux does without quotas (ENOENT/ENOTBLK/ENODEV, vfat ENOSYS, ext4 ESRCH/EPERM per
   command); **getcpu**; **pkey_alloc/free/mprotect** (no PKU: ENOSPC, keys -1/0 = mprotect); **set/get_mempolicy, mbind**
   (one node, mode kept per thread); **ioprio_set/get** (kept per thread, inherited; not used by the block layer);
@@ -457,9 +457,10 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
 - **Landlock ABI v4** (`landlock.c`): landlock_create_ruleset (version query, size/E2BIG/ENOMSG rules),
   landlock_add_rule (PATH_BENEATH, NET_PORT; EBADFD/EINVAL as Linux), landlock_restrict_self (no_new_privs or
   CAP_SYS_ADMIN, 16 layers, E2BIG). Domains are per thread, inherited by every thread/process created afterwards, kept
-  over exec; ptrace and the PTRACE_MODE_READ /proc files reach only the same or a nested domain. native_dispatch asks
-  landlock_check (only while some thread has a domain) before open/openat/openat2/creat (READ_FILE, WRITE_FILE,
-  READ_DIR, TRUNCATE for O_TRUNC, MAKE_REG to create), execve(at) (EXECUTE), mkdir, mknod, symlink, unlink, rmdir,
+  over exec; ptrace and the PTRACE_MODE_READ /proc files reach only the same or a nested domain. Every operation asks
+  `landlock_open/_make/_remove/_refer/_truncate/_execute/_net` itself, with the canonical path it has resolved and goes on
+  to use (a new path operation must do that too): open/openat/openat2/creat (READ_FILE, WRITE_FILE,
+  READ_DIR, TRUNCATE for O_TRUNC, MAKE_REG to create), execve(at) (EXECUTE, also on the #! and ELF interpreters), mkdir, mknod, symlink, unlink, rmdir,
   link, rename (REFER: reparenting needs it on both sides and must not gain rights, EXDEV after EACCES), truncate,
   ftruncate (the layers that existed when the file was opened), bind of a path AF_UNIX socket (MAKE_SOCK) and TCP
   bind/connect by port. Works under seccomp filters; Chrome's sandbox (which probes Landlock) still passes.
@@ -534,16 +535,14 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   still be swapped); SHM_HUGETLB is ENOMEM; the IPC sysctls are written by the initial root only (Linux: the
   namespace's root too).
 - Landlock: rules hold the path their fd had (Linux: the inode), so renaming a rule directory or another bind mount of
-  it does not carry the rule; the ELF interpreter and #! interpreters are not checked for EXECUTE; the check and the
-  operation are two steps (a concurrent rename of a parent in between is not excluded); open_by_handle_at is refused
-  while a layer handles filesystem rights; no ABI v5+ (IOCTL_DEV, scopes, audit).
+  it does not carry the rule; open_by_handle_at is refused while a layer handles filesystem rights; no ABI v5+
+  (IOCTL_DEV, scopes, audit).
 - New mount API: a detached mount is only a description until move_mount attaches it (the filesystem is created there,
-  so device/option errors appear at move_mount, not at CMD_CREATE); AT_RECURSIVE clones no submounts;
-  MOVE_MOUNT_SET_GROUP/BENEATH and MOUNT_ATTR_IDMAP are EINVAL; filesystem types are mount.c's (vfat, exfat, iso9660,
-  fuse, fuseblk): tmpfs, proc, ext4 and the others are ENODEV through either API.
+  so device/option errors appear at move_mount, not at CMD_CREATE);
+  MOVE_MOUNT_SET_GROUP/BENEATH and MOUNT_ATTR_IDMAP are EINVAL; filesystem types are mount.c's.
 - RLIMIT_SIGPENDING counters are per kernel uid (not per user namespace); /proc/PID/status has no SigQ line.
-- PR_SET_PDEATHSIG fires when the parent process is gone (Linux: the parent thread) and is not cleared by a set-user-ID
-  exec or a credential change.
+- PR_SET_PDEATHSIG fires when the parent process is gone (Linux: the parent thread). As in Linux it is cleared by an exec
+  that changes the rights and by a change of the effective or file system IDs, and is sent with the parent's rights.
 - [wave-2 merge: open(O_PATH) of /proc and /sys entries works now (hw2). Allowing it had made util-linux lsblk lose
   FSTYPE/LABEL (its libudev path found the device but no udev database); block devices' sysfs uevent files now carry
   the udev blkid properties (merge section), and test_x64_fstools basic passes with O_PATH on.]
@@ -616,11 +615,23 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   back); a child's answer is `child_status()` (no status, e.g. SIGCHLD ignored, is never "right password"); an answer from a
   socket counts, and a password goes into it, only when `root_peer()` says that root is at the other end. nexus-auth takes
   root for all its user IDs, so the caller cannot signal it, and writes a try down before it looks at the password. New
-  shadow files are root's alone (0600, O_EXCL) until they have their group.
+  shadow files are root's alone (0600, O_EXCL) until they have their group. nexus-polkitd and nexus-netd read their clients
+  side by side (`service_clients.h`): a silent connection keeps nobody waiting.
   Built in desktop.py. Test: `tests/test_x64_polkit.py` (ext4 + DeskVm, 1+2 CPUs; includes the lockout on both
   paths and recovery after it expires). Client API +
   "move the Network panel behind the broker / drop the session's implicit CAP_NET_ADMIN" steps are in
   `C:\nexustest\wave2\ws_sec2_notes.md` (deferred from live code because net2 is editing netlink.c/aurora_network.c).
+- **Accounts** (nexus-auth, nexus_auth_user.c): `verify` tells only root and the account itself that an account is locked
+  or has no password. Anybody else hears right or wrong; only an empty try at an account without a password is right (the
+  login screen asks that way). An account that has no line in /etc/shadow is locked, as in pam_unix; "no password" is an
+  empty field. A new account gets a number above every login account, every group, every owner of a folder in /home and
+  the highest number ever given (`/var/lib/nexus-auth/.last-uid`), so nobody inherits the files of a deleted account; its
+  folder /home/NAME steps aside as /home/NAME.NUMBER when the name is used again.
+- **An administrator without a password** is root for every program it runs: pkexec, nexus-polkitd and nexus-auth accept the
+  empty password (pam_unix `nullok`, Debian's default), so nothing asks. nexus-auth therefore does not make an account
+  without a password an administrator, and Settings > Users shows "No password" where it can read that. A system disk
+  without /etc/shadow (FAT32) has no passwords at all and always works that way.
+- **pkexec** waits at most a minute for the password on its standard input or $PKEXEC_PASSFD.
 - **Use**: default build is SMAP-on; add `nosmap` to the kernel cmdline to disable, `lockdown=integrity` to lock down.
   power2: `int kernel_lockdown_level(void);` (weak) then `if (kernel_lockdown_level() >= 1) /* refuse unauth hibernate */`.
   desk2/pkg2: gate a privileged GUI action via `/run/nexus-polkit.sock` (QUERY then CHECK), then act through pkexec or a
@@ -1269,6 +1280,16 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   user are revoked (ENODEV), like EVIOCREVOKE). `/dev/input/event0` and `event1` carry what everybody types, passwords
   included: only pid 1, root and logind's TakeDevice open them, not the active user's programs (as on Linux). A root
   program with a user's fsuid is judged as that user, and a uinput device takes events only while its user has the seat.
+  The nodes of plugged-in and virtual keyboards, mice, touchscreens and tablets follow the same rule (`HWNODE_INPUT`).
+  Game controllers stay the active user's (udev's uaccess rule): a descriptor in a background session gets nothing and
+  goes on with SYN_DROPPED when its user is back; its camera gets no frames and its microphone silence. `/dev/uinput`
+  makes game controllers only, except on a descriptor that root or Aurora opened (remote desktop, below).
+  **Nothing waits for an agent**: it runs as its user, who can stop it. `aurora_session_run()` returns a number of
+  Aurora's own at once; "started"/"failed"/"exit" records are matched with it (16 unanswered, 64 running per session).
+  **Accounts that cannot be read stay locked**: only a missing /etc/passwd means "no accounts"; an unknown password state
+  goes to the checker. A user gets 256 Wayland and 12 control connections (Aurora: 65536 descriptors), so nobody can use
+  them up for the others. HOME of Aurora is always its own user's; `aurora_session_home()` is the active user's. In
+  another user's session Aurora starts only applications installed for everybody, through the agent.
   Menu N > Switch User... / Log Out... (appended LAST: tests click rows by
   position), Tab on the lock screen = Switch User. **FAT roots** (the user's desktop disk): only the boot account (no
   set-ID bits, private-path rule in the kernel), documented; file privacy between users needs an ext4 root.
@@ -1343,6 +1364,16 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   sysinstall/unit lines that install pkexec 04755 + nexus-polkitd and start the broker as root [all done at the
   wave-2 merge]. Without the broker everything behaves as before. Test: `tests/test_aurora_polkit_agent.py` (the
   tree's own out/nexus-polkitd.elf + out/pkexec.elf; `--polkit-dir DIR` for others).
+- **Whose connection is it?** (secure attention key) What `/proc/PID` says about the process behind a Wayland connection
+  can be right and still be about another program: a process may connect first, leave the connection to a child and only
+  then become `/bin/aurora-app`, or put code of its own into the dialog. So the kernel numbers the program images (kernel.c
+  `space_image`: a new number for every execve and fork) and marks an image when another process gets a way into it
+  (ptrace, `/proc/PID/mem`, process_vm_readv/writev, pidfd_getfd) or when it starts with foreign code (LD_PRELOAD,
+  LD_LIBRARY_PATH, LD_AUDIT, GCONV_PATH). connect() leaves the number with the socket, and
+  `getsockopt(SOL_SOCKET, SO_NEXUS_PEER_IMAGE)` answers 1 only while the process that connected still runs that very
+  image and nobody reached into it. Aurora asks after it has read /proc, when the dialog connects and once more when
+  Super+Esc is pressed (aurora_sak.c `aurora_same_program`, for every other place that trusts /proc of a client, too).
+  Test: `/bin/unix64` (`image_tests`).
 - **Clipboard history** (`aurora_clipboard.c/.h`, picker `aurora_clipboard_app.c` = `aurora-app clipboard`, Super+V):
   Aurora reads every text selection an application sets (as a clipboard manager does), keeps 25 per user (256 KiB
   each) in memory only, forgets a user's at logout; the picker puts an entry back (Aurora serves it), Delete removes,
@@ -1577,8 +1608,10 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
   Network panel then runs the Aurora authentication dialog (`aurora-app authenticate`) and repeats the request
   (netcfg.c `netd_request`); a request may also carry `AUTH <password>`. Hostile input: 5 s / 8 KiB per request, strict
   validation, NUL refused, interface names `wl[a-z0-9]`, Wi-Fi strings without quotes/backslashes.
-- **nexus-polkitd** gained auth_*_keep (5-minute temporary authorization of uid+action after a successful CHECK; QUERY
-  answers AUTHORIZED meanwhile; a CHECK with a password is always verified), root subjects authorized, `auth_admin` falls
+- **nexus-polkitd** gained auth_*_keep (5-minute temporary authorization of one process (uid, pid, start time) for an
+  action after a successful CHECK, as polkit's unix-process subject: QUERY answers AUTHORIZED for it meanwhile, another
+  program of the same user is challenged again; the requests name the process as `UID:PID`: nexus-netd and nexus-diskd
+  their client, the dialog its starter; a CHECK with a password is always verified), root subjects authorized, `auth_admin` falls
   back to root's identity only when no account is an administrator (polkit's behaviour), passwordless identities
   authorized as pam_unix `nullok` (the FAT32 desktop without accounts keeps working without prompts), strict parsing, a
   5 s read timeout per client, `DENIED <reason>`. Network actions are `auth_admin_keep`.
@@ -1598,15 +1631,14 @@ CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
    owner (Linux task_dump_owner) or CAP_DAC_OVERRIDE at open.
 4. Seat devices (`/dev/uinput`, `/dev/input/event*`, ALSA hw nodes, video4linux) were fixed to uid 1000: with another user
    at the console a background session could read its input or inject keystrokes -> hwnode.c follows the console user
-   (seat_device_access). Open descriptors are not revoked at a switch (limit).
+   (seat_device_access). What was open before the switch is refused too, or gets nothing (the seat section below).
 5. TUN/TAP creation needed only CAP_NET_RAW -> CAP_NET_ADMIN (owner attach as Linux tun_not_capable).
 6. Landlock: a restricted thread could change the mount topology -> mount, umount2, pivot_root and the new mount API are
    EPERM for a domain that handles fs rights (Linux hook_sb_mount & co).
 Reviewed without findings: kill/pidfd signal permissions, ptrace/Yama and /proc/PID/{mem,maps,environ,fd,ns,cwd,root,exe},
 set-ID exec (mapped owners only, no_new_privs, tracer), SCM_CREDENTIALS (own ids only), SysV IPC (ipcperms), prlimit,
 ioprio, keyctl, loop/dm/md/blockdev, mount (CAP_SYS_ADMIN, user USB mounts under /media/USER), sysfs power writes (the
-session owner by policy), uts/time/swap syscalls. Requirements for cont3's mount/user/cgroup namespaces and overlayfs:
-`C:\nexustest\wave3\ws_sec3_notes.md`.
+session owner by policy), uts/time/swap syscalls.
 
 **Self-protection added**: hardened usercopy (uaccess.c `usercopy_check` before every copy_to/from_user: size > INT_MAX
 or wrap, kernel text copied out, task-stack objects that run past the stack or into its guard page are refused and
@@ -1692,16 +1724,23 @@ run on a copy of the integ desk disk (no Debian `swapon` on it).
   own write op and polled completion (`block_poll_only`; IDE, AHCI, NVMe tested), header last + flush. The next boot
   archives it as `crash-YYYYMMDD-HHMMSS.txt` in `/var/log/nexus-crash` (a root with /var/log) or `/nexus/crash`, names it
   in `LATEST` ("file kind reason") and clears the record. kguard oopses and watchdog reports are archived by watchdogd
-  within 10 s (`oops-*.txt`, `softlockup-*`, `lockwait-*`, `hungtask-*`). On ext4: directories 0755, reports 0600 (kernel
-  addresses, like dmesg_restrict), LATEST 0644. Host side: `crashlog_tools.py status|read DISK` (read = the pending
+  within 10 s (`oops-*.txt`, `softlockup-*`, `lockwait-*`, `hungtask-*`). On ext4 all of it is root's: directories 0755,
+  reports 0600 (kernel addresses, like dmesg_restrict; `sudo nexus-bugreport` collects them), LATEST 0644. At boot, before
+  init, directories that somebody else owns or may write into are made root's again, and a LATEST or pstore.bin that is not
+  a plain file of root's with one name is replaced, never written through; reports are always new files. The kernel uses
+  the root volume directly: what a program has mounted over these paths does not count, and with /var/log on a volume of
+  its own the directory is `/nexus/crash`. Host side: `crashlog_tools.py status|read DISK` (read = the pending
   panic report of a machine that no longer boots). Boot option `crashlog=off`.
 - **User crash reports + core files**: a process killed by a core signal (SEGV BUS ILL FPE ABRT TRAP SYS QUIT XCPU XFSZ)
-  gets `<dir>/user/<name>-<pid>-<time>.txt` (owned by its user, 0600 on ext4): signal, code, fault address, registers,
+  gets `<dir>/user/<name>-<pid>-<time>.txt` (0600 on ext4, owned by its user, or by root when the program is not
+  dumpable; control characters in names become `_`): signal, code, fault address, registers,
   the faulting mapping + file offset, return addresses on its stack mapped to files, its memory map; at most 10 a
-  minute, 200 per boot. With `RLIMIT_CORE` > 0 (`ulimit -c unlimited`) an ELF core `core.<pid>` in its working
+  minute, 200 per boot. With `RLIMIT_CORE` >= 4096 (`ulimit -c unlimited`) an ELF core `core.<pid>` in its working
   directory (NT_PRSTATUS/NT_PRPSINFO/NT_FILE, PT_LOAD per readable mapping, file-backed read-only mappings only their
-  ELF header page = Linux's default coredump_filter, never-touched pages written as zeros without populating them,
-  RLIMIT_CORE bytes at most) and WCOREDUMP in the wait status. signal.c deliver() hook.
+  ELF header page = Linux's default coredump_filter, never-touched pages are holes,
+  RLIMIT_CORE written bytes at most) and WCOREDUMP in the wait status. signal.c deliver() hook. As Linux's do_coredump it
+  never writes into a file that exists (`kernel_core_create`: an old name is removed, the new file is created exclusively,
+  with the rights of the program that died) and ends on SIGKILL.
 - **Aurora** (`aurora_crash.c`, 3 hooks in desktop.c): at startup "NexusOS restarted because of a problem (<kind>:
   <reason>). The report is in <dir>/<file>." once per LATEST (~/.aurora/crash-seen); an app Aurora started that crashes:
   "<name> quit unexpectedly (Segmentation fault). A crash report was saved: <path>" instead of the generic notice.
@@ -1929,19 +1968,26 @@ native.h.
   (the RESOLVE_* rules applied component by component during the walk: IN_ROOT keeps `..` and absolute symlinks inside
   dirfd, BENEATH refuses escapes with EXDEV, NO_SYMLINKS on every component, magic links ELOOP with NO_MAGICLINKS and
   EXDEV under BENEATH/IN_ROOT as Linux nd_jump_link, NO_XDEV against dirfd's mount including root jumps; RESOLVE_CACHED
-  EAGAIN for O_CREAT/O_TRUNC/O_TMPFILE; open_how E2BIG/EINVAL/mode rules; tested with crun's container-rootfs pattern;
-  cont3 wrote another openat2 for crun - this one replaces it at the merge),
+  EAGAIN for O_CREAT/O_TRUNC/O_TMPFILE; open_how E2BIG/EINVAL/mode rules; tested with crun's container-rootfs pattern),
   **splice/tee/vmsplice** (pipe.c moves bytes between rings; file<->pipe through a bounce buffer, never losing pipe
   data), **Linux AIO** (aio_ring at the context address with AIO_RING_MAGIC; PREAD/PWRITE/PREADV/PWRITEV/FSYNC/FDSYNC
   complete at submission as on Linux without O_DIRECT, POLL completes on readiness, io_cancel EINPROGRESS, RESFD),
   **futex_waitv** (449: up to 128 32-bit futexes, index of the woken one; process.c futex_vwaits beside the futex hash).
+- **No table of the system for what one user makes** (a few could fill it for everybody): PR_SET_MDWE and the
+  membarrier(2) registrations are fields of the address space (MDWE goes over fork and execve unless NO_INHERIT, and is
+  enforced as Linux map_deny_write_exec: EACCES from mmap, mprotect, shmat and the exec of an image with a writable and
+  executable segment; registrations go over fork, end with execve, and a vfork child's exit leaves them alone); the timer
+  slack is the thread's; the RLIMIT_MSGQUEUE charge is summed over the queues; the key table and the request-key defaults
+  grow (keys: up to a page in 16 of RAM) and shrink again. kabi3_user.c test_own_state.
 - **ioctl/fcntl/prctl/sockopt surface** (audit): prctl options credentials.c does not handle now go to kabi3x.c
-  (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting - cont3 has its own, keep one at the merge,
+  (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting,
   TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE (kept, not enforced), MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
+  (PR_SET/GET_CHILD_SUBREAPER with Linux find_new_reaper reparenting - cont3 has its own, keep one at the merge,
+  TIMERSLACK, GET_TID_ADDRESS, THP_DISABLE, IO_FLUSHER, MEMORY_MERGE, MDWE, MCE_KILL, TIMING, TSC (enable only), SPECULATION_CTRL (not
   affected), PERF_EVENTS_*; unknown options EINVAL instead of ENOSYS); fcntl F_SETOWN/F_GETOWN(_EX) and F_SETSIG/
   F_GETSIG with O_ASYNC signal-driven I/O and leases (F_SETLEASE/F_GETLEASE) since round 2, F_DUPFD_QUERY,
   F_GET/SET_RW_HINT; F_NOTIFY stays EINVAL; AF_UNIX takes the generic SOL_SOCKET options (SO_SNDBUF/RCVBUF(FORCE) doubled, RCVLOWAT, KEEPALIVE,
-  REUSEADDR, PRIORITY, PASSSEC, BROADCAST, RCVTIMEO/SNDTIMEO kept but not applied); ioctl coverage is per device class
+  REUSEADDR, PRIORITY, PASSSEC, BROADCAST, RCVTIMEO/SNDTIMEO); ioctl coverage is per device class
   (unchanged; terminals, block, sockets, input, DRM, sound, USB as their sections describe). O_DIRECT on regular files
   opens (page-cache I/O, no alignment rules) instead of EINVAL.
 - **Fixed on the way**: execve of a multithreaded process was ENOSYS (-38): now Linux de_thread (the other threads are
@@ -1986,7 +2032,6 @@ numbers dispatched, the runtime calls are exercised by /bin/kabi3 and LTP). The 
 | 163 | acct | BSD process accounting: as Linux with CONFIG_BSD_PROCESS_ACCT=n |
 | 246, 320 | kexec_load, kexec_file_load | no kexec (CONFIG_KEXEC=n) |
 | 300, 301 | fanotify_init/mark | no fanotify (CONFIG_FANOTIFY=n); inotify is implemented |
-| 321 | bpf | no eBPF here (seccomp classic BPF is implemented); cont3's merge adds cgroup-device programs only - update this row then |
 | 323 | userfaultfd | no userfaultfd (CONFIG_USERFAULTFD=n) |
 | 335 | uretprobe | no uprobes |
 | 447 | memfd_secret | secretmem disabled (Linux's answer without it) |
@@ -2076,6 +2121,21 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   (sndbuf charge, EAGAIN/POLLOUT); CLOCK_*_ALARM reads; pidfd_send_signal on /proc/PID; kill/rt_sigqueueinfo by TID
   with the named task offered the signal first; `/dev/full`; select/pselect keep the timeout under the
   STICKY_TIMEOUTS personality.
+- **Limits and lifetimes of IPC** (security review, 2026-12-24). *Unix sockets* (ipc.c): every queued message is charged
+  to its sender, its bytes plus `PACKET_CHARGE` 768; a socket sends while it is below its SO_SNDBUF (212992 by default,
+  about 277 small messages; `net.core.wmem_max` caps the option), else it waits (SO_SNDTIMEO), answers EAGAIN or, on a
+  stream, the bytes written so far. POLLOUT comes back when a quarter is left. A stream write goes out in pieces of at
+  most half the limit, so one recv returns at most one piece; a datagram or record above SO_SNDBUF - 32 is EMSGSIZE.
+  When all queues together hold more than an eighth of the memory, every socket is down to 4608 bytes. Descriptors in
+  flight are counted per user (ETOOMANYREFS), an io_uring descriptor is refused. A message leaves its queue only when
+  the reader's addresses are good, and nothing sleeps between choosing it and taking it. The collector of descriptors in
+  flight (kernel.c `descriptors_collect`) sleeps between two discards, so a new socket starts as reachable: before, one
+  created meanwhile lost its queue (`test_x64_fdrace.py`, worker litter). A program that must never wait
+  for a client uses MSG_DONTWAIT (nexusd cuts such a client off; Wayland clients have 1 MiB in the compositor).
+  *Binder*: the receive area is read-only for its owner for good (mprotect EACCES), and what a buffer refers to is kept
+  in kernel memory. After the first context manager only its user can become the next one while the device is open
+  anywhere. *mq_notify*: a registration ends with its process and at its exec. *System V semaphores*: the undo record
+  is looked up again after every sleep.
 - **Two old bugs found by LTP**: (1) inet.c `transmit_one` pointed `o.source` at a variable declared inside an inner
   block, so an IPv6 datagram/ping/raw socket bound to a specific address sent with a stale stack value as its source:
   wrong checksum, the datagram silently dropped by the receiver (LTP recvmsg02 hung on [::1]; any UDP client bound to
@@ -2174,9 +2234,9 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   threads as Linux's). The kernel.org selftests pass completely.
 - **LTP**: applicable pass rate 93.8% after round 3 (1091 of 1163; round 2: 93.4%, round 1: 76.7%). What still fails,
   by cause:
-  - Owned by cont3 (namespaces/containers; expected to pass after the merge): unshare/clone of CLONE_NEWNS/NEWCGROUP/
-    NEWUTS (unshare01/02/04, clone11, clone304, pivot_root01, statmount03, mount_setattr02, ioctl_ns02/03), tmpfs
-    mounts (madvise01, move_mount03), tests that create a network namespace for raw/packet sockets or interface
+  - Added since ("Containers", at the end; LTP was not run again): unshare/clone of CLONE_NEWNS/NEWCGROUP/NEWUTS
+    (unshare01/02/04, clone11, clone304, pivot_root01, statmount03, mount_setattr02, ioctl_ns02/03) and tmpfs mounts
+    (madvise01, move_mount03). Still open: tests that create a network namespace for raw/packet sockets or interface
     ioctls (bind06, clone09, sendmsg03, sendto03, setsockopt05/06/07/09), mount API pollability (epoll_ctl06 fspick,
     epoll_wait10 /proc/mounts POLLPRI): 21 tests, 95.6% with them.
   - Test environment: no core dumps (abort01, kill11, waitpid01, waitid10, madvise08 coredump_filter); hackbench01/02
@@ -2194,7 +2254,7 @@ EOPNOTSUPP, URING_CMD on non-sockets EOPNOTSUPP, recvmsg with provided buffers E
   - Timeouts (LTP's own, not diagnosed): fork14, io_submit04, munmap04, splice07, vmsplice01; crashes: sigaction02
     (SIGSEGV); fallocate06 (loop image ENOSPC).
   The per-test list with the first failure message of each is in the run's ltp-summary.txt (WORK dir).
-- **Surface**: AF_UNIX SO_RCVTIMEO/SO_SNDTIMEO are stored but not applied; PR_SET_MDWE is recorded but not enforced;
+- **Surface**: AF_UNIX SO_RCVTIMEO/SO_SNDTIMEO are stored but not applied;
   PR_SET_TSC accepts only PR_TSC_ENABLE; F_NOTIFY answers EINVAL; pipe2(O_DIRECT) packet pipes are EINVAL; TCP
   MSG_MORE is accepted but does not cork (round 3 tried and took it out again, see there); PIDs below pid_max are reused
   only after a wrap (Linux idr_alloc_cyclic).
@@ -2407,6 +2467,13 @@ clones, SBX_* env at exec, each seccomp filter install with its executable).
 - **Yama** ptrace_scope=1 (ancestor / CAP_SYS_PTRACE / PR_SET_PTRACER), `/proc/sys/kernel/yama/ptrace_scope`.
 - **ASLR (complete).** PIE/ld.so (20 bits, 2 MiB), mmap (28 bits), stack gap, brk gap (level 2), AT_RANDOM;
   `personality(ADDR_NO_RANDOMIZE)`, `/proc/sys/kernel/randomize_va_space`. Test: `tests/test_x64_aslr.py`.
+- **Between users, as Linux** (tests: `/bin/kabi2` rights(), `/bin/stab64` core_files). A set-user-ID program starts without
+  its caller's personality bits (PER_CLEAR_ON_SETID), parent death signal, ambient capabilities and a stack limit above 8 MiB;
+  every exec clears the thread name and the thread and process keyrings. F_SETOWN/F_SETLEASE hold a reference to the target
+  and the setter's IDs: O_ASYNC signals and lease breaks reach only whom he may signal (`task_send_sigio`).
+  `fs.protected_hardlinks` and `fs.protected_symlinks` (both 1, 0600). RLIMIT_NPROC counts threads and io_uring workers;
+  it and RLIMIT_SIGPENDING default to RAM / 256 KiB (2 GB: 8192), at most 63408. An ELF file has 64 KiB of program headers
+  at most.
 - **Kernel hardening.** SMEP per CPU; stack protector with a boot-seeded canary (entry.asm); W^X audit at boot; UMIP ON with
   Linux-compatible emulation (`tests/test_x64_umip.py`); kptr/dmesg_restrict. SMAP: mechanism + `smap` boot option, OFF by
   default (151 direct user-access sites, incl. memory.c self-tests, still need uaccess windows - list in the sec notes;
@@ -2848,6 +2915,36 @@ Hibernation is not part of this (power agent).
   - The task that owned the disk path last gives way once (at most 0.5 ms) to tasks that wait for it.
   - The owner takes the BKL first when it wakes (`lock_urgent`).
   - A disk wait sleeps only with no spinlock other than its own vm_lock. `blockio.spin` restores the old behaviour.
+
+### State over a sleep: the rules, and a boot option that finds what breaks them (security review, 2026-12-24)
+- A system call lets others run in an explicit wait (`task_wait_*`), in disk and file-system work, when it releases the
+  last reference of a description, and in a request to a FUSE daemon (as long as the daemon likes). User memory access inside
+  a handler never does. What was read before such a point is held by a reference or looked up again
+  (`task_yields()` changes when the task slept). Found in this review and fixed:
+  - a page fault that got its frame from the reserve after a sleep, an open that waited for a lease, a mount table walk;
+  - a **walk along a global list whose body closes something**: exec and the release of a descriptor table followed `files`
+    while another task's prune freed the entry just closed. They go by descriptor number now;
+  - a **new description is visible before its call has returned**: another thread may close the number while O_TRUNC waits
+    for a FUSE daemon. The openers `call_keep()` it; chdir and truncate check what the number names afterwards;
+  - the socket garbage collector starts again when a discard slept: sockets made meanwhile carry no mark yet;
+  - **unmapping releases files**, and the last user of an unlinked file waits for its disposal: `area_unmap()` takes all
+    areas off the list before it releases the first, mmap(MAP_FIXED) and mremap(MREMAP_FIXED) look at the list again;
+  - the **records of unlinked files** (inode.c `orphans_dispose()`): one task disposes of a record (`busy`); a second close
+    during a FUSE daemon's RELEASE freed it twice.
+- **`test.sleep-delay=N`** (microseconds, off by default): every such point takes a pseudo-random time up to N longer, the
+  big lock released (`delay()`, blockio.c). `tests/test_x64_kabi.py` and `test_x64_kabi3.py` pass it with
+  `--cmdline test.sleep-delay=2000 --only smp4`; any test does through fw_cfg `opt/nexus/cmdline`. A debug kernel shows
+  more, as freed pages are poisoned: `build.py build --debug`, then `--image arch/x86_64/out/nexus64-debug.img`.
+- Limits that count everything a user holds: RLIMIT_NPROC counts threads, io_uring workers and exits nobody collected, its
+  default (and RLIMIT_SIGPENDING's) is memory pages / 64 as in Linux, at most 63408; `fs.pipe-user-pages-soft/-hard` count
+  pipe capacity; `fs.file-max` (a tenth of the memory, as every descriptor is a page here; one user gets half) gives ENFILE.
+  Root (CAP_SYS_ADMIN, CAP_SYS_RESOURCE) is exempt.
+- **Android's container** (android_user.c `confine()`): init runs with a capability bounding set without modules, raw I/O,
+  reboot, clock, MAC, BPF and perf; a seccomp filter refuses pivot_root, chroot, swap, kexec, module, file-handle and perf
+  calls; a devices group allows only the nodes it was given; its own IPC namespace; /sys, /proc/sys (but net) and
+  sysrq-trigger are read-only. no_new_privs is not set, because programs inside may rely on set-user-ID bits or file
+  capabilities (run-as, su); what they can gain ends at the bounding set and the filter. A user namespace is still missing:
+  uid 0 and 1000 inside are the host's.
 
 ### Tests
 - `python -I tests\test_x64_swap.py <work> [--only api,stress,oom,ext4,debian] [--smp 1,2,4] [--repeat N] [--desktop-disk IMG]`.
@@ -6117,16 +6214,20 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   enter/leave/position, buffer_constraints on resize, `stopped` when a display/window goes or the user stops it).
   Output frames are the composed canvas after `present()` (active session only; locked = the lock screen); window
   frames render the surface tree at 1:1 (`aurora_host_thumbnail`), also covered/minimized windows, not while locked.
-  **Only trusted clients see the globals** (`aurora_ime.c` global filter): /bin/aurora-app, the portal backend
-  /usr/libexec/xdg-desktop-portal-aurora, or a program listed as `allow=/path` in `~/.aurora/screen-capture.conf`,
-  without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, of the active session (a same-user program can edit that file: the
-  boundary is against sandboxed/other users' programs). A capture session older than 1 s shows a purple menu-bar
-  indicator; clicking it stops every capture (`UI_ACT_CAPTURE_STOP`). Control `capture-windows` (ids + rectangles).
+  **One rule for every way to a picture** (`aurora_screencopy.h`; these protocols and `screenshot`/`frame` of the control
+  socket): always the portal backend /usr/libexec/xdg-desktop-portal-aurora (it asks the user) and programs listed as
+  `allow=/path` in `~/.aurora/screen-capture.conf` (a same-user program can edit that file: the boundary is against
+  sandboxed/other users' programs); /bin/aurora-app, which every program can start, only when the user asked: the Print
+  key, or a key or button pressed in a window of the same process. A program is known by its installed file (path and
+  inode) when it connects, without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, debugger or foreign namespaces, in the active
+  session. A capture session older than 1 s, or a series of socket pictures, shows a purple menu-bar indicator; clicking
+  it stops every capture (`UI_ACT_CAPTURE_STOP`). Control `capture-windows` (ids + rectangles).
   desktop.c hooks: present() loop end, apply_cached content, role_destroy, shell_action, two host functions.
 - **ScreenCast portal** (Chrome `getDisplayMedia()` works): `nexus_screencast.c` in xdg-desktop-portal-aurora
   (`org.freedesktop.impl.portal.ScreenCast` v5: CreateSession/SelectSources/Start, monitor + window sources, cursor
   hidden/embedded, session Close/Closed; libpipewire loaded at run time) shows the consent dialog `aurora-app
-  screenshare` (aurora_sharepicker.c: displays then windows, Enter/click shares, Esc cancels) and publishes each source
+  screenshare` (aurora_sharepicker.c: displays then windows; Cancel has the focus, Tab + Enter or "Share" shares, Esc
+  cancels, nothing counts in the first 700 ms with the keyboard: aurora_host.h app_calm) and publishes each source
   as a PipeWire `Video/Source` stream whose memfd buffers are the capture's wl_shm buffers (no copy), damage-driven up
   to the negotiated rate (<= 60 fps). The portal backend is now built by desktop.py (build.py's loop no longer builds
   nexus_portal). **The stack on a desktop disk**: `python -I arch/x86_64/media_install.py install DISK --groups
@@ -6158,7 +6259,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - **Screenshot** (`aurora_screenshot.c`, `aurora-app screenshot`): Print Screen whole screen, Shift+Print drag a
   portion of the frozen screen (Space: click a window = its own pixels), Ctrl+ any = to the clipboard (image/png,
   served until replaced), Shift+Super+5 / Launchpad "Screenshot" = the panel incl. **Record
-  Entire Screen** (animated PNG, 10 fps, stopped by the indicator); files in ~/Pictures.
+  Entire Screen** (animated PNG, 10 fps, stopped by the indicator); files in ~/Pictures. Started by another program, or
+  typed in a terminal, `aurora-app screenshot --screen|...` asks first ("Take a picture of the screen?"; Deny = exit 1).
   Not macOS's Shift+Super+3/4: Aurora's Shift+Super+1..4 already move the focused window to workspace N (aurora_wm.c).
 - **Tests**: `test_aurora_capture.py` (27 checks per CPU count: visibility, frames, damage, ARGB, 56 fps at 1080p,
   cursors, window frames incl. minimized, hostile requests, indicator), `test_aurora_screencast.py --browser chrome
@@ -6202,7 +6304,8 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   session, Start (the share picker asks "Allow Remote Control"), NotifyPointerMotion/MotionAbsolute (screen streams;
   another display = absolute corner + relative)/Button/Axis/AxisDiscrete, NotifyKeyboardKeycode/Keysym (US layout,
   Shift added) through one /dev/uinput device per session (the kernel feeds it to the console nodes Aurora reads, so no
-  compositor change); Notify* only from the frontend connection that created the session; keys still down are
+  compositor change; the descriptor comes from Aurora, control command `remote-input`, only for the portal backend in the
+  desktop user's own session); Notify* only from the frontend connection that created the session; keys still down are
   released when the session ends; restore tokens ("devices N" + sources).
 - **Wine clipboard and file drops** (winewayland_clipboard.c, compiled into winewayland.so by winewayland_build.py with
   hooks in wayland.c/wayland_keyboard.c/waylanddrv_main.c/waylanddrv.h): unix side only - Wine 10.0's win32u already
@@ -6229,6 +6332,26 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
 - **Time server**: a server changed while a query runs replaces that query; a failed query is repeated after 30 s, then
   after doubled pauses up to an hour.
 
+## Files of a FUSE daemon: what may wait for it, and for how long (2026-12-24)
+
+- A daemon is another process: slow, wrong, stopped, dead or silent. Whoever asks it something waits without locks and can
+  be killed (`fuse.c call`); other signals wait for the answer. After the answer everything is looked up again: the file may
+  have been cut, closed, renamed, unlinked or unmounted meanwhile, and the daemon may have put another file under the name.
+- Work on everybody's behalf (`flush-fuse`, sync(2), the end of a lazily detached mount) has a limit per answer
+  (`DAEMON_PATIENCE`, 5 s: `task_set_daemon_patience`). A daemon that let it pass is left out until it answers anything
+  (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
+  A plain umount waits without limit; killed, it leaves the mount and the data. `umount -f` ends the connection at once:
+  every waiting call returns an error, also in a mount that is still in use.
+- The kernel knows a daemon's file by its node (nodeid + generation, `fuse.c new_node`), never by the inode number the daemon
+  reports. A node keeps its type; attributes with an impossible type or size are EIO. RELEASE is only waited for at umount.
+- `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 14 cases with a time limit each;
+  its daemon has knobs per opcode (hang, delay, error). `--case NAME` runs one of them. Also in `tests/ci.py boot`.
+- The daemon is asked at every open(2), opendir, exec and access(2), with the caller's ids (`mnt_open_file`, `mnt_access`):
+  what one user has open or in the page cache says nothing about the next one.
+- Open: the first read, write and directory handle of a file stay with it until umount or unlink (a further one is released
+  at once); FLUSH only at umount; no FUSE_INTERRUPT; nodes are kept until umount; unprivileged mounts in a user namespace
+  are EPERM (Linux allows them since 4.18).
+
 ## Building from a clean clone, checks on GitHub (2026-12-24)
 
 - `python -I arch/x86_64/build.py build` on a fresh clone needs only Python (with Pillow), Rust with
@@ -6241,7 +6364,7 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   snapshot.debian.org: the same path on two known days, else the day that first had the file. The callers check size and
   SHA-256 as before. New downloaders of Debian files use it (wine_install.py's `fetch_package` has its own).
 - **GitHub** (`.github/workflows/build.yml`): every pull request and every commit on main is built from a clean checkout
-  (release and debug kernel, desktop, applications), then `tests/ci.py host` (drivers against simulated hardware) and
+  (release and debug kernel, desktop, applications), then `tests/ci.py host` (kernel, desktop and tool code without a VM) and
   `tests/ci.py boot` (kernel self-tests, Linux ABI, block I/O, ext4 in QEMU without hardware virtualisation) run; logs and
   images are kept for 14 days. The actions are pinned by commit, the job has read access only and no secrets: releases are
   signed on the owner's PC. `tests/ci.py` works the same on any PC; its lists are written by hand (see its header).
@@ -6330,6 +6453,10 @@ boot and the rollback are the ones described above ("Core updates"); new is ever
   3. the bundle: never more than the signed size is written, then size and SHA-256 of the index, then the bundle's own
      signature and version; `apply` checks every member against the signed manifest again before a slot is touched;
   4. addresses: https only, also for every redirect (followed by the script, not by wget); http only if SOURCE itself is http.
+  A bundle given as a file (`apply FILE`) may lie where the user's programs can write: it is read once, into `$STATE/apply.*`
+  (0700, root), and only that copy is listed, checked, unpacked and installed. tar creates no file (members come through a
+  pipe into new plain files), so a link or folder in a bundle is refused and could not be followed. Cases in
+  `tests/test_update_script.py` (`--local` runs only those).
   wget runs as `_apt` without capabilities and new privileges, and gets no file but its log: root's `head` stores what comes
   through the pipe. One run at a time (`flock`, a lock only root can open). What an attacker can still do: answer nothing, or
   keep answering with the newest index the system knows (a system that never had one: with any genuine one that is newer than
@@ -6356,8 +6483,8 @@ ConnectToEIS, touch, keysyms of other layouts, the media session and the Screens
 - **Disk service** `nexus-diskd` (`nexus_diskd.c/.h`, /usr/libexec/nexus-diskd): a root process that does for the desktop
   what udisksd does on Linux. FAT32 roots: a child of Aurora's root phase (`aurora_netstatus.c`); ext4 roots:
   `services/nexus-diskd.service`. One request per connection on /run/nexus-diskd.sock: MOUNT, UNMOUNT, DETACH, EJECT,
-  POWEROFF, FORMAT, PARTITION, CHECK, LUKSFORMAT, UNLOCK, LOCK, HEALTH (NVMe log), LIST, PING; the format is in
-  `nexus_diskd.h`.
+  POWEROFF, FORMAT, PARTITION, CHECK, LUKSFORMAT, UNLOCK, LOCK, HEALTH (NVMe log), LIST, PING, and AUTOMOUNT, with which
+  Aurora (pid 1, the first account) mounts for the user who has the screen; the format is in `nexus_diskd.h`.
 - **Block devices belong to root** (`blkdev_node.c`): the desktop user has no access to raw USB drives, BLKRRPART and
   BLKFLSBUF need CAP_SYS_ADMIN, mount(2) of a block device by a user is EPERM. The boot option
   `mount.allow_user_block=1` brings the old mount rule back.
@@ -6370,8 +6497,10 @@ ConnectToEIS, touch, keysyms of other layouts, the media session and the Screens
   not hold the running system (also through dm and md; if that cannot be found out, nothing is written); the state is
   read again after the drive's lock is held; labels follow the file system's rules; tools are started without a shell
   and with fixed paths; mounts are always nosuid,nodev at /media/USER/LABEL. /media/USER belongs to root (0750, the
-  user's group), so nobody can swap a mount point. At most 16 requests at a time, 12 per user, 5 s to send one.
-- **Clients**: the automounter (`aurora_media.c`, never blocks, repeats while a drive is busy), Unmount and Eject in
+  user's group), so nobody can swap a mount point; FAT, exFAT and NTFS files are the user's alone (umask 0077), ISO 9660
+  is 0500. At most 16 requests at a time, 12 per user, 5 s to send one.
+- **Clients**: the automounter (`aurora_media.c`, never blocks, repeats while a drive is busy; a drive that comes while
+  the screen is locked is mounted after the unlock, for the user who unlocked), Unmount and Eject in
   Files, Disk Utility (`aurora_diskutil.c`; internal disks and LUKS now work on FAT32 desktops too) and `udisksctl`
   (`udisksctl_user.c`: mount, unmount, unlock, lock, power-off, info, status; only where Debian's is not installed).
   Pulling out a mounted drive unmounts it and closes its LUKS volume.
@@ -6439,6 +6568,10 @@ enough for gdb, strace, valgrind, Wine's server and LTP:
   poll and a futex wait with a timeout go on with their old deadline (`task_restart_note` / `_arm` / `_deadline` in process.c,
   Linux's restart_block); epoll_wait, semop and sigtimedwait give EINTR, as on Linux. A signal that arrives during the stop and
   has a handler still ends the call with EINTR (`signal_dispatch_restart`): programs that wait for SIGCONT need that.
+- **INTERRUPT and other stops** (Linux's rules): whatever stop comes first answers it (`ptrace_stop` clears `trap_pending`); sent
+  while the thread is in a stop, it gives one more stop after that one. Under PTRACE_SYSCALL the answer is the stop at the call's
+  exit, and the call still runs again, even if the tracer detaches there: whether an INTERRUPT ended it is noted before that stop
+  (`trapped` in native_syscall_finish). Without this, `strace -p` ended with Ctrl-C left the program with EINTR from its read.
 - Limits: interrupted calls show EINTR at the exit stop (no ERESTARTSYS); a seccomp SIGSYS (RET_TRAP) gives no signal stop;
   SYSEMU and SECCOMP_GET_FILTER are EIO; no 32-bit tracees; watchpoints hit by the kernel's own user copies are not reported;
   select, pselect and ppoll go on with the time they wrote back, not with the deadline.
@@ -6483,3 +6616,59 @@ in place yet, read from the log`.
 - Long desktop runs: `test_x64_soak.py WORK --hours 10 --disk DESKTOP.img`; the short form is `--hours 0.05 --cycle 1
   --suspend-every 1.5 --net-every 1` (one cycle, about 5 minutes). `--judge` gives the verdict on a run that was cut short or is
   still running; the last line names the growth of kernel memory per cycle.
+  `test_x64.py` runs its configurations two at a time on four or more processors: `--only NAME,...` picks some, `--jobs N`
+  sets how many run at once. Checks must not depend on the speed of the PC: a guest program compares counts and times with
+  the time that really passed, gives what has to come a minute, and waits until the other side sleeps instead of pausing.
+## Containers: control groups, mount namespaces, tmpfs, overlayfs (2026-12-24)
+
+What podman, docker, bubblewrap (Flatpak), AppImages and Android's container (Waydroid) stand on. One implementation for
+all of them:
+
+- **Mount namespaces** (`mount.c`, `mount.h`): `struct mnt_namespace` holds a list of entries in mount order; each entry
+  knows the entry it is mounted on (`above`). A filesystem instance (superblock) is shared by all entries that show it
+  and ends with the last entry, open file or overlay layer (`sb_users`, `pins`, `orphans`). Files keep the path strings
+  of their namespace: the root filesystem has no entry of its own, pivot_root changes which entry is the root
+  (`rooted`), not the names. Every driver call runs between `enter()` and `unpin()`, because it can sleep.
+- **Propagation** is Linux's: shared, private, slave and unbindable, peer groups and masters in mountinfo, copies for
+  mounts, unmounts and moves (`graft`, `copies_leave`). The initial `/` says `shared:1`, but copies of the initial
+  namespace only receive from it until a program makes it shared itself; a namespace of another user namespace gets
+  locked slave copies.
+- **Kernel views**: proc, sysfs, cgroup2, devpts and binds of `/proc`, `/sys`, `/dev` nodes are entries that translate a
+  path to the kernel's own (`mount_virtual_path`); a proc mounted in a pid namespace shows that namespace (`pid_view`).
+  A real filesystem mounted over `/proc`, `/sys`, `/dev` or `/etc/resolv.conf` hides the kernel's files.
+- **Mount calls**: mount, umount2, pivot_root, fsopen/fsmount/open_tree/move_mount/mount_setattr/fspick (with
+  AT_RECURSIVE), setns, statmount/listmount. In a user namespace: tmpfs, overlay, proc (with a pid namespace of its
+  own), sysfs (with a network namespace of its own), cgroup2, devpts, mqueue, binds; always nodev; Landlock domains get
+  EPERM. The path rules of a FAT32 root (`kernel.c` private_path) are applied to the place a bind or overlay layer comes
+  from (`mount_source_path`, `kernel_fat_owner`); a new proc or sysfs there must not show what an outer container hides
+  (`fully_visible`).
+- **tmpfs** (`tmpfs.c`): Linux options, swappable pages that are the page cache, links, nodes, all rename flags, xattrs.
+  **overlayfs** (`overlay.c`, see its header): whiteouts, opaque directories, copy-up through workdir, userxattr,
+  volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. **ext4 xattrs** live in the inode body (ENOSPC beyond it).
+- **Control groups** (`cgroup.c`): v2 at `/sys/fs/cgroup` with cpu, cpuset, memory, io, pids, freezer, cgroup.kill,
+  namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices` hierarchy Android and older engines use is at
+  `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:` only for tasks in one of its groups). Device
+  access is one question for both (`kernel_device_denied`): v1 rules, then the device programs of the group and its
+  ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is counted while no group has limits or
+  children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
+- **nexusd** puts each unit in `system.slice/UNIT` (cpu, memory, pids and io enabled), delegates `user@UID.service`, and
+  removes empty groups when units stop and at power-off.
+- **Android's container** (network-shadow tasks, `task_net_shadow`): real tmpfs, shared `/`, slave copies for apps and
+  vold's later mounts as on Linux; three exceptions keep its known paths: a bind of something that is not a directory is
+  EINVAL, bpf(2) is ENOSYS, and cgroup v1/cpuset/tracefs/configfs/pstore mounts are ENODEV. A cgroup tree under a
+  read-only sysfs view answers EROFS before EEXIST.
+
+**Use**: `apt install podman` (or `docker.io`) on an ext4 system, then `podman run --rm --network host alpine echo hi`,
+as root or as the desktop user with /etc/subuid entries. A FAT32 root can run namespaces, tmpfs and overlays, not image
+stores.
+
+**Tests**: `tests/test_x64_mntns.py`, `test_x64_overlay.py` (`--disks fat,ext4`) and `test_x64_cgroup.py` (kernel
+campaigns, 1 and 2 CPUs, every page reclaimed at the end; `mntns_user.c android_sequence()` replays the Android
+launcher, init, apexd, vold and zygote); with real programs from Debian `tests/test_x64_containers.py` (podman as root
+and as user, builds, nginx, `--phase docker`) and `tests/test_x64_appimage.py` (AppImage, Flatpak), pinned in
+`tests/containers.lock`.
+
+**Limits**: network namespaces have only a loopback, so containers use the host's network and `flatpak run` stops where
+bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no xattr blocks
+on ext4, no redirect_dir, metacopy, index, idmapped mounts or NFS export in overlayfs; open directories below a mount
+that is moved (MS_MOVE) keep their old names.

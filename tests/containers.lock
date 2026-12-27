@@ -1,0 +1,12 @@
+{
+  "comment": "Docker Official Images used by tests/test_x64_containers.py, pinned by the digest of their multi-arch index (registry-1.docker.io, looked up 2026-11-12); amd64_digest is the linux/amd64 manifest podman resolves. Licenses: alpine (MIT + per-package), debian (DFSG), nginx (BSD-2-Clause), python (PSF-2.0); none of it enters the kernel.",
+  "images": {
+    "alpine": {"repository": "alpine", "tag": "3.22", "index_digest": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f", "amd64_digest": "sha256:9db2934886712d877c932e07249c75a59e6ca27adfbccc05261987a17bef2d63"},
+    "debian": {"repository": "debian", "tag": "trixie", "index_digest": "sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6", "amd64_digest": "sha256:bfc36aecdece0387418759dba474aa856c026ca8087da3606b41b90ab0509c99"},
+    "nginx": {"repository": "nginx", "tag": "1.28-alpine", "index_digest": "sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236", "amd64_digest": "sha256:0dcc88822d45581e65ae329f8be769762bf628d3b2bb7d2a077d4aa5c98b30e3"},
+    "python": {"repository": "python", "tag": "3.13-alpine", "index_digest": "sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e", "amd64_digest": "sha256:d76f585fb0d5107dd47143da5e61554fd9cae656a30f3470f815cb8475769b6a"}
+  },
+  "artifacts": {
+    "appimagetool": {"url": "https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage", "size": 15092216, "sha256": "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0", "license": "MIT (appimagetool), type-2 runtime with static libfuse3 (LGPL-2.1) and squashfuse (BSD-2-Clause): userland test artifact only"}
+  }
+}

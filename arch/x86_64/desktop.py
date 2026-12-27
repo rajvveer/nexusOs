@@ -232,7 +232,7 @@ def build():
         '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, *text, HERE / 'desktop.c', HERE / 'aurora_graphics.c', HERE / 'aurora_dmabuf.c',
         HERE / 'aurora_protocols.c', HERE / 'aurora_wineapps.c', HERE / 'aurora_outputs.c', HERE / 'aurora_control.c', HERE / 'aurora_wm.c',
         HERE / 'aurora_text.c', HERE / 'aurora_lock.c', HERE / 'aurora_auth.c', HERE / 'aurora_keyboard.c', HERE / 'aurora_a11y.c', HERE / 'aurora_ime.c',
-        HERE / 'aurora_power.c', HERE / 'aurora_netstatus.c', HERE / 'aurora_services.c', HERE / 'aurora_media.c', HERE / 'aurora_sound.c', HERE / 'aurora_session.c', HERE / 'aurora_banner.c', HERE / 'aurora_idle.c', HERE / 'aurora_capture.c', HERE / 'aurora_notices.c', HERE / 'aurora_reader.c', HERE / 'aurora_sak.c', HERE / 'aurora_clipboard.c', *protocols,
+        HERE / 'aurora_power.c', HERE / 'aurora_netstatus.c', HERE / 'aurora_services.c', HERE / 'aurora_media.c', HERE / 'nexus_diskd_client.c', HERE / 'aurora_sound.c', HERE / 'aurora_session.c', HERE / 'aurora_banner.c', HERE / 'aurora_idle.c', HERE / 'aurora_capture.c', HERE / 'aurora_notices.c', HERE / 'aurora_reader.c', HERE / 'aurora_sak.c', HERE / 'aurora_clipboard.c', *protocols,
         HERE / 'aurora_games.c',   # games round (play): Wine prefix on the games disk, frames per client
         HERE / 'aurora_xwm.c', PROTOCOL_SDK / 'xwayland-shell-v1-protocol.c',   # rootless Xwayland window manager (xwm)
         HERE / 'aurora_crash.c',   # crash notices: restarted after a crash, an application crashed (stab3)
@@ -258,6 +258,9 @@ def build():
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         '-I', SDK / 'usr/include', '-I', SDK, HERE / 'aurora_protocol_user.c', SDK / 'xdg-shell-protocol.c',
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'aurora_protocol_user.elf')
+    compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',   # tests/test_aurora_robust.py
+        '-I', SDK / 'usr/include', '-I', SDK, HERE / 'aurora_robust_user.c', SDK / 'xdg-shell-protocol.c',
+        OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'aurora_robust_user.elf')
     compiler.run(compiler.compiler(), 'cc', '-target', 'x86_64-linux-gnu.2.41', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         '-I', SDK / 'usr/include', '-I', SDK, '-I', PROTOCOL_SDK, HERE / 'wine_protocols_user.c', SDK / 'xdg-shell-protocol.c', *protocols,
         OUT / 'chrome-root/usr/lib/x86_64-linux-gnu/libwayland-client.so.0.23.1', '-o', OUT / 'wine_protocols_user.elf')

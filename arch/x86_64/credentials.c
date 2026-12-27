@@ -229,6 +229,10 @@ void credentials_exec_setid(bool set_uid, uint32_t uid, bool set_gid, uint32_t g
 bool credentials_exec_secure(bool file_setid) {
     return file_setid || active->uid[1] != active->uid[0] || active->gid[1] != active->gid[0];
 }
+bool credentials_exec_gains(void) {
+    return !(active->securebits & 1) && (!credentials_id(active, false, 0) || !credentials_id(active, false, 1)) &&
+           ((active->inheritable | active->bounding) & ~active->permitted);
+}
 #define CAP_FS_MASK ((1ULL << 0) | (1ULL << 1) | (1ULL << 2) | (1ULL << 3) | (1ULL << 4) | (1ULL << 9) | (1ULL << 27) | (1ULL << 32))
 /* setuid/setgid/setreuid/setregid/setresuid/setresgid/setfsuid/setfsgid with Linux capability fixups. */
 static int64_t set_ids(struct registers* r) {
@@ -300,6 +304,7 @@ struct credentials* credentials_exec_traced(struct credentials* source, struct c
     uint32_t visible; /* the file's owner must be representable in the caller's namespace */
     if (exec_ids.uid_set && map_id(next->space, false, exec_ids.uid, false, &visible)) next->uid[1] = exec_ids.uid;
     if (exec_ids.gid_set && map_id(next->space, true, exec_ids.gid, false, &visible)) next->gid[1] = exec_ids.gid;
+    if (next->uid[1] != next->uid[0] || next->gid[1] != next->gid[0]) next->ambient = 0;   /* not for programs with rights of their own (Linux) */
     uint64_t permitted = next->ambient; bool root_effective = !credentials_id(next, false, 1);
     if (!(next->securebits & 1) && (!credentials_id(next, false, 0) || root_effective))
         permitted = next->inheritable | next->bounding;

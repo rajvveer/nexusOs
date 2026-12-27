@@ -109,10 +109,12 @@ void fsprobe_invalidate(const struct block_partition* part) {
 }
 const struct fs_identity* fsprobe_get(struct block_partition* p) {
     for (unsigned i = 0; i < PROBE_CACHE; i++) if (cache[i].used && cache[i].part == p && cache[i].generation == p->dev->generation) return &cache[i].id;
+    /* The USB worker may probe another disk during these reads, or take this one away: the slot is chosen afterwards. */
+    struct fs_identity id; probe(p, &id);
+    static struct fs_identity gone; if (p->dev->removed) { gone = id; return &gone; }
     unsigned slot = 0;
     for (unsigned i = 0; i < PROBE_CACHE; i++) if (!cache[i].used) { slot = i; break; } else if (i == PROBE_CACHE - 1) slot = cache_epoch % PROBE_CACHE;
-    cache[slot].used = true; cache[slot].part = p; cache[slot].generation = p->dev->generation;
-    probe(p, &cache[slot].id);
+    cache[slot].used = true; cache[slot].part = p; cache[slot].generation = p->dev->generation; cache[slot].id = id;
     return &cache[slot].id;
 }
 int fsprobe_type(struct block_partition* part, char* type, unsigned capacity) {

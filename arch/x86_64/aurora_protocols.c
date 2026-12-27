@@ -35,17 +35,20 @@ bool aurora_region_contains(const struct rectangle* region, int64_t x, int64_t y
         if (x >= r->x && y >= r->y && x < (int64_t)r->x + r->w && y < (int64_t)r->y + r->h) inside = r->add;
     return inside;
 }
-static void region_free(struct rectangle* region) { while (region) { struct rectangle* next = region->next; free(region); region = next; } }
-static bool region_copy(struct wl_resource* region, struct rectangle** out) {
+static void region_free(struct wl_client* client, struct rectangle* region) {
+    while (region) { struct rectangle* next = region->next; free(region); region = next; aurora_host_charge(client, -AURORA_RECTANGLE_BYTES); }
+}
+static bool region_copy(struct wl_client* client, struct wl_resource* region, struct rectangle** out) {
     *out = NULL; if (!region) return true;
     struct rectangle** tail = out;
     for (const struct rectangle* r = aurora_host_region(region); r; r = r->next) {
-        if (!(*tail = malloc(sizeof(**tail)))) { region_free(*out); *out = NULL; return false; }
-        **tail = *r; (*tail)->next = NULL; tail = &(*tail)->next;
+        if (!(*tail = malloc(sizeof(**tail)))) { region_free(client, *out); *out = NULL; return false; }
+        **tail = *r; (*tail)->next = NULL; tail = &(*tail)->next; aurora_host_charge(client, AURORA_RECTANGLE_BYTES);
     }
     /* A region with nothing added is empty, not infinite: keep a zero-size marker so contains() is false. */
-    if (!*out && !(*out = calloc(1, sizeof(**out)))) return false;
-    return true;
+    if (*out) return true;
+    if (!(*out = calloc(1, sizeof(**out)))) return false;
+    aurora_host_charge(client, AURORA_RECTANGLE_BYTES); return true;
 }
 
 /* ---- wp_viewporter ---- */
@@ -247,13 +250,14 @@ static void constraint_destroy(struct wl_resource* resource) {
         if (c->kind == AURORA_CONSTRAINT_LOCK && c->hint && c->surface) released = (typeof(released)){true, c->surface, c->hint_x, c->hint_y};
         printf("[64] AURORA CONSTRAINT %s off\n", c->kind == AURORA_CONSTRAINT_LOCK ? "lock" : "confine"); fflush(stdout);
     }
-    wl_list_remove(&c->link); wl_list_remove(&c->surface_destroy.link); region_free(c->region); region_free(c->pending); free(c);
+    struct wl_client* client = wl_resource_get_client(resource);
+    wl_list_remove(&c->link); wl_list_remove(&c->surface_destroy.link); region_free(client, c->region); region_free(client, c->pending); free(c);
     aurora_host_constraints_changed();
 }
 static void constraint_region(struct wl_client* client, struct wl_resource* r, struct wl_resource* region) {
-    (void)client; struct constraint* c = wl_resource_get_user_data(r); struct rectangle* copy;
-    if (!region_copy(region, &copy)) { wl_resource_post_no_memory(r); return; }
-    region_free(c->pending); c->pending = copy; c->pending_set = true;
+    struct constraint* c = wl_resource_get_user_data(r); struct rectangle* copy;
+    if (!region_copy(client, region, &copy)) { wl_resource_post_no_memory(r); return; }
+    region_free(client, c->pending); c->pending = copy; c->pending_set = true;
 }
 static void lock_hint(struct wl_client* client, struct wl_resource* r, wl_fixed_t x, wl_fixed_t y) {
     (void)client; struct constraint* c = wl_resource_get_user_data(r); c->pending_hint = true; c->pending_x = x; c->pending_y = y;
@@ -272,7 +276,7 @@ static void constrain(struct wl_client* client, struct wl_resource* manager, uin
     c = calloc(1, sizeof(*c));
     struct wl_resource* r = wl_resource_create(client, kind == AURORA_CONSTRAINT_LOCK ? &zwp_locked_pointer_v1_interface : &zwp_confined_pointer_v1_interface,
                                                wl_resource_get_version(manager), id);
-    if (!c || !r || !region_copy(region, &c->region)) { if (c) free(c); if (r) wl_resource_destroy(r); wl_resource_post_no_memory(manager); return; }
+    if (!c || !r || !region_copy(client, region, &c->region)) { if (c) free(c); if (r) wl_resource_destroy(r); wl_resource_post_no_memory(manager); return; }
     c->resource = r; c->surface = surface; c->kind = kind; c->lifetime = lifetime; c->surface_destroy.notify = constraint_surface_gone;
     wl_resource_add_destroy_listener(surface, &c->surface_destroy); wl_list_insert(constraints.prev, &c->link);
     wl_resource_set_implementation(r, kind == AURORA_CONSTRAINT_LOCK ? (const void*)&locked_interface : (const void*)&confined_interface, c, constraint_destroy);
@@ -294,7 +298,7 @@ static void bind_constraints(struct wl_client* c, void* data, uint32_t version, 
 void aurora_constraints_commit(struct wl_resource* surface) {
     struct constraint* c; bool changed = false;
     wl_list_for_each(c, &constraints, link) if (c->surface == surface) {
-        if (c->pending_set) { region_free(c->region); c->region = c->pending; c->pending = NULL; c->pending_set = false; changed = true; }
+        if (c->pending_set) { region_free(wl_resource_get_client(surface), c->region); c->region = c->pending; c->pending = NULL; c->pending_set = false; changed = true; }
         if (c->pending_hint) { c->hint = true; c->hint_x = c->pending_x; c->hint_y = c->pending_y; c->pending_hint = false; }
     }
     if (changed) aurora_host_constraints_changed();

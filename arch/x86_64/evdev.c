@@ -6,6 +6,8 @@
  * EFFECTS/MASK, EVIOCSABS, EVIOCSFF/RMFF (force feedback), EVIOCGRAB (while grabbed, the other evdev and joydev fds get
  * nothing; what happened meanwhile is never delivered to them),
  * EVIOCREVOKE, EVIOCSCLOCKID. write() of input_events: EV_FF play/stop and FF_GAIN, EV_LED (to the driver).
+ * Who may open it: a game controller's nodes belong to the console user (udev's uaccess rule for joysticks), those of a
+ * keyboard, mouse, touchscreen or tablet are HWNODE_INPUT.
  * The input core's filtering applies: keys only on a state change (value 2 = repeat), absolute axes only on a change
  * beyond their fuzz, relative axes only when non-zero.
  * joydev (/dev/input/jsN, char 13:N) for devices that have joystick axes or buttons: struct js_event reads, starting
@@ -45,7 +47,8 @@ struct evdev {
     struct js_corr { int32_t coef[8]; int16_t prec; uint16_t type; } js_corr[ABS_MAX + 1];   /* per joydev axis */
 };
 _Static_assert(sizeof(struct js_corr) == 36, "struct js_corr");
-struct handle { bool used, js; struct evdev* device; uint64_t sequence, generation; int clock; bool dropped, init_pending; unsigned init_next; };
+struct handle { bool used, js; struct evdev* device; uint64_t sequence, generation; int clock; bool dropped, init_pending; unsigned init_next;
+                uint32_t user, seat; };                                 /* the console user who opened it (0: root, the display server) and the seat then */
 static struct evdev* devices;                                           /* DEVICES entries, allocated on first use (~400 KiB) */
 static struct handle handles[HANDLES];
 static uint64_t generations; static unsigned input_numbers;
@@ -57,6 +60,17 @@ bool evdev_is_joystick(const struct evdev_desc* d) {
     if (evdev_test_bit(d->ev, EV_ABS) && evdev_test_bit(d->abs, ABS_X) && evdev_test_bit(d->abs, ABS_Y) &&
         !evdev_test_bit(d->key, BTN_MOUSE) && !evdev_test_bit(d->key, 0x14A /* BTN_TOUCH */) && !evdev_test_bit(d->key, BTN_DIGI)) return true;
     return false;
+}
+static bool controller(const struct evdev* d) { return evdev_is_joystick(&d->desc) && !evdev_test_bit(d->desc.prop, INPUT_PROP_DIRECT); }
+/* A controller is for the user at the screen. A descriptor of a session in the background gets nothing and holds nothing
+ * (its grab, its rumble). When its user is back it goes on with the present state, as after an overflow: SYN_DROPPED,
+ * joydev's initial events. */
+static bool away(const struct handle* h) { return h->user && h->user != seat_console_uid(); }
+static bool back(const struct handle* h) { return h->user && !away(h) && seat_revoked(h->seat); }
+static bool taken(const struct evdev* d, const struct handle* h) { return d->grab && d->grab != h && !away(d->grab); }   /* another descriptor's EVIOCGRAB */
+static void resume(struct handle* h) {
+    if (!back(h)) return;
+    h->seat = seat_open_token(); h->sequence = h->device->sequence; h->dropped = !h->js; h->init_pending = h->js; h->init_next = 0;
 }
 void* evdev_context(const struct evdev* device) { return device ? device->context : NULL; }
 int evdev_index(const struct evdev* device) { return device ? device->event_index : -1; }
@@ -144,7 +158,7 @@ void evdev_poll(uint64_t now) {
         if (!devices) return;
         struct evdev* d = &devices[i]; bool changed = false;
         if (!d->used || d->gone) continue;
-        for (unsigned k = 0; k < EVDEV_FF_MAX; k++) if (d->effects[k].used && d->effects[k].playing && d->effects[k].until && now >= d->effects[k].until) { d->effects[k].playing = false; changed = true; }
+        for (unsigned k = 0; k < EVDEV_FF_MAX; k++) if (d->effects[k].used && d->effects[k].playing && ((d->effects[k].until && now >= d->effects[k].until) || away(d->effects[k].owner))) { d->effects[k].playing = false; changed = true; }
         if (changed) ff_update(d);
     }
 }
@@ -318,7 +332,7 @@ struct evdev* evdev_create(const struct evdev_desc* desc, const struct evdev_ops
     if (d->event_index < 0) { d->used = false; return NULL; }
     joydev_maps(d);
     char path[32] = "/dev/input/event"; decimal_append(path, (unsigned)strlen(path), sizeof(path), (unsigned)d->event_index);
-    d->event_slot = hwnode_add(path, 13, 64U + (unsigned)d->event_index, (unsigned)(d - devices), 0660, 1000, &event_ops, "input");
+    d->event_slot = hwnode_add(path, 13, 64U + (unsigned)d->event_index, (unsigned)(d - devices), 0660, controller(d) ? 1000 : HWNODE_INPUT, &event_ops, "input");
     if (d->js_index >= 0) {
         char js[32] = "/dev/input/js"; decimal_append(js, (unsigned)strlen(js), sizeof(js), (unsigned)d->js_index);
         d->js_slot = hwnode_add(js, 13, (unsigned)d->js_index, (unsigned)(d - devices), 0664, 1000, &js_ops, "input");
@@ -377,7 +391,9 @@ static int open_check(unsigned cookie, uint64_t flags) {
 static void open_common(unsigned cookie, struct input_reader* reader, bool js) {
     struct evdev* d = device_of(cookie); if (!d) return;
     for (unsigned i = 0; i < HANDLES; i++) if (!handles[i].used) {
-        handles[i] = (struct handle){.used = true, .js = js, .device = d, .sequence = d->sequence, .generation = ++generations, .init_pending = js};
+        uint32_t uid = credentials_kernel_id(credentials_current(), false, 3);
+        handles[i] = (struct handle){.used = true, .js = js, .device = d, .sequence = d->sequence, .generation = ++generations, .init_pending = js,
+                                     .user = uid == seat_console_uid() && task_pid() != 1 ? uid : 0, .seat = reader->seat};
         reader->sequence = handles[i].generation << 8 | (i + 1); return;
     }
 }
@@ -396,8 +412,8 @@ static uint32_t ready_common(unsigned cookie, const struct input_reader* reader)
     if (!h || h->device->gone) return 8U | 16U;
     const struct evdev* d = h->device;
     if (h->js && h->init_pending) return 1U | 64U;
-    if (d->grab && d->grab != h) return 0;
-    return h->sequence != d->sequence ? 1U | 64U : 0;
+    if (away(h) || taken(d, h)) return 0;
+    return back(h) || h->dropped || h->sequence != d->sequence ? 1U | 64U : 0;
 }
 static void* source_common(unsigned cookie, const struct input_reader* reader) { (void)cookie; const struct handle* h = handle_of(reader); return h ? (void*)h->device : NULL; }
 struct input_event64 { int64_t seconds, microseconds; uint16_t type, code; int32_t value; };
@@ -411,6 +427,7 @@ static int64_t event_io(unsigned cookie, struct input_reader* reader, uint64_t b
         for (; done < n; done++) {
             struct input_event64 e; copy_from_user(&e, (const void*)(buffer + done * sizeof(e)), sizeof(e));
             if (d->gone) break;
+            if (away(h)) continue;                                       /* rumble and lights: of the user at the screen */
             if (e.type == EV_FF && evdev_test_bit(d->desc.ev, EV_FF)) {
                 if (e.code == FF_GAIN) { if (evdev_test_bit(d->desc.ff, FF_GAIN)) { d->gain = e.value < 0 ? 0 : e.value > 0xFFFF ? 0xFFFF : (unsigned)e.value; ff_update(d); } }
                 else if (e.code < EVDEV_FF_MAX) ff_play(d, e.code, e.value);
@@ -420,17 +437,18 @@ static int64_t event_io(unsigned cookie, struct input_reader* reader, uint64_t b
         return (int64_t)(done * sizeof(struct input_event64));
     }
     for (;;) {
-        bool ready = (!d->grab || d->grab == h) && h->sequence != d->sequence;
-        if (ready) break;
+        resume(h);
+        if (!away(h) && !taken(d, h) && (h->dropped || h->sequence != d->sequence)) break;
         if (flags & 0x800) return E_AGAIN;
         int error = task_wait_channel(d); if (error) return error;
-        if (!h->used || d->gone) return E_NODEV;
+        if (handle_of(reader) != h || d->gone || (!controller(d) && seat_revoked(reader->seat))) return E_NODEV;   /* revoked meanwhile: these are the next user's keys */
     }
     uint64_t wanted = count / sizeof(struct input_event64), used = 0, offset = h->clock == 1 ? 0 : realtime_offset();
     if (!accessible(buffer, wanted * sizeof(struct input_event64), true)) return E_FAULT;
-    while (used < wanted && h->sequence != d->sequence) {
+    while (used < wanted && (h->dropped || h->sequence != d->sequence)) {
         struct queued q;
-        if (d->sequence - h->sequence > QUEUE) { q = (struct queued){native_clock_ns(), EV_SYN, SYN_DROPPED, 0}; h->sequence = d->sequence; }   /* overflow */
+        if (h->dropped) { q = (struct queued){native_clock_ns(), EV_SYN, SYN_DROPPED, 0}; h->dropped = false; }
+        else if (d->sequence - h->sequence > QUEUE) { q = (struct queued){native_clock_ns(), EV_SYN, SYN_DROPPED, 0}; h->sequence = d->sequence; }   /* overflow */
         else q = d->events[h->sequence++ % QUEUE];
         uint64_t t = q.time + offset;
         struct input_event64 out = {(int64_t)(t / 1000000000ULL), (int64_t)(t % 1000000000ULL / 1000), q.type, q.code, q.value};
@@ -522,7 +540,7 @@ static int64_t event_ioctl(unsigned cookie, struct input_reader* reader, uint64_
         return 0;
     }
     if (dir == 1 && nr == 0x90) {                                         /* EVIOCGRAB */
-        if (argument) { if (d->grab) return E_BUSY; d->grab = h; } else { if (d->grab != h) return E_INVAL; grab_release(d); }
+        if (argument) { if (d->grab && !away(d->grab)) return E_BUSY; d->grab = h; } else { if (d->grab != h) return E_INVAL; grab_release(d); }
         return 0;
     }
     if (dir == 1 && nr == 0x91) { if (argument) return E_INVAL; ff_release_owner(d, h); h->used = false; reader->sequence = 0; if (d->grab == h) grab_release(d); task_wake_channel(d); return 0; }   /* EVIOCREVOKE */
@@ -550,8 +568,9 @@ static int64_t js_io(unsigned cookie, struct input_reader* reader, uint64_t buff
     if (write) return E_INVAL;
     if (count < sizeof(struct js_event)) return E_INVAL;
     for (;;) {
-        bool pending = h->init_pending;
-        if (!pending && !d->grab) for (uint64_t s = h->sequence; s != d->sequence && !pending; s++) {
+        resume(h);
+        bool pending = h->init_pending && !away(h);
+        if (!pending && !away(h) && !taken(d, h)) for (uint64_t s = h->sequence; s != d->sequence && !pending; s++) {
             if (d->sequence - s > QUEUE) { pending = true; break; }
             const struct queued* q = &d->events[s % QUEUE];
             pending = (q->type == EV_KEY && q->code <= KEY_MAX && d->js_button_of[q->code] >= 0) || (q->type == EV_ABS && q->code <= ABS_MAX && d->js_axis_of[q->code] >= 0);
@@ -560,7 +579,7 @@ static int64_t js_io(unsigned cookie, struct input_reader* reader, uint64_t buff
         if (pending) break;
         if (flags & 0x800) return E_AGAIN;
         int error = task_wait_channel(d); if (error) return error;
-        if (!h->used || d->gone) return E_NODEV;
+        if (handle_of(reader) != h || d->gone) return E_NODEV;
     }
     uint64_t wanted = count / sizeof(struct js_event), used = 0;
     if (!accessible(buffer, wanted * sizeof(struct js_event), true)) return E_FAULT;
@@ -573,7 +592,7 @@ static int64_t js_io(unsigned cookie, struct input_reader* reader, uint64_t buff
             else if (i < d->js_button_count + d->js_axis_count) { unsigned a = d->js_axes[i - d->js_button_count]; e = (struct js_event){now_ms, js_axis_value(d, a, d->desc.absinfo[a].value), 0x80 | 0x02, (uint8_t)(i - d->js_button_count)}; }
             else { h->init_pending = false; h->sequence = d->sequence; continue; }
         } else {
-            if (h->sequence == d->sequence || d->grab) break;
+            if (h->sequence == d->sequence || taken(d, h)) break;
             if (d->sequence - h->sequence > QUEUE) { h->init_pending = true; h->init_next = 0; continue; }   /* overflow: resend the state */
             const struct queued* q = &d->events[h->sequence++ % QUEUE];
             if (q->type == EV_KEY && q->code <= KEY_MAX && d->js_button_of[q->code] >= 0 && q->value != 2) e = (struct js_event){(uint32_t)(q->time / 1000000ULL), (int16_t)(q->value != 0), 0x01, (uint8_t)d->js_button_of[q->code]};
@@ -587,9 +606,10 @@ static int64_t js_io(unsigned cookie, struct input_reader* reader, uint64_t buff
 static uint32_t js_ready(unsigned cookie, const struct input_reader* reader) {
     (void)cookie; const struct handle* h = handle_of(reader);
     if (!h || h->device->gone) return 8U | 16U;
-    if (h->init_pending) return 1U | 64U;
+    if (away(h)) return 0;
+    if (h->init_pending || back(h)) return 1U | 64U;
     const struct evdev* d = h->device;
-    if (d->grab) return 0;
+    if (taken(d, h)) return 0;
     for (uint64_t s = h->sequence; s != d->sequence; s++) {
         if (d->sequence - s > QUEUE) return 1U | 64U;
         const struct queued* q = &d->events[s % QUEUE];

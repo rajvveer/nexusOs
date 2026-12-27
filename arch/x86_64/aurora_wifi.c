@@ -41,7 +41,7 @@
 
 struct wifi_net { char ssid[33], bssid[18], security[16]; int signal, freq; bool saved, current; };
 static struct wifi_net nets[MAX_NETS]; static int net_count, selected = -1;
-static char iface[IFNAMSIZ], state[32], current_ssid[33], current_bssid[18], wifi_message[160]; static struct ui_edit password;
+static char iface[IFNAMSIZ], state[32], current_ssid[33], current_bssid[18], current_security[24], wifi_message[160]; static struct ui_edit password;
 static int current_signal; static bool password_focus;
 static unsigned serial;
 
@@ -138,6 +138,13 @@ static void security_of(const char* flags, char* out, size_t size) {
     bool sae = strstr(flags, "SAE") != NULL, psk = strstr(flags, "PSK") != NULL, eap = strstr(flags, "EAP") != NULL;
     snprintf(out, size, "%s", sae && psk ? "WPA2/WPA3" : sae ? "WPA3" : psk ? "WPA2" : eap ? "Enterprise" : strstr(flags, "WEP") ? "WEP" : "Open");
 }
+/* What the running connection uses: "key_mgmt=" of wpa_supplicant's STATUS. The scan (security_of) says what a network
+ * offers, and the one with this name that was scanned need not be the access point joined. */
+static void security_used(const char* mgmt, char* out, size_t size) {
+    bool eap = strstr(mgmt, "EAP") || strstr(mgmt, "802.1X");
+    snprintf(out, size, "%s", eap ? "Enterprise" : strstr(mgmt, "SAE") ? "WPA3" : strstr(mgmt, "WPA2-PSK") || strstr(mgmt, "FT-PSK") ? "WPA2" :
+             strstr(mgmt, "WPA-PSK") ? "WPA" : !strcmp(mgmt, "NONE") ? "Open" : mgmt);
+}
 static int level_of(int signal) { return signal >= -55 ? 4 : signal >= -65 ? 3 : signal >= -75 ? 2 : 1; }
 static int by_use(const void* a, const void* b) {   /* in use, saved, near; then by name, so that the list stays put */
     const struct wifi_net *x = a, *y = b; if (x->current != y->current) return x->current ? -1 : 1;
@@ -150,7 +157,7 @@ static void aurora_wifi_refresh(void) {
     struct wifi_net previous = {0};
     if (selected >= 0 && selected < net_count) previous = nets[selected];
     selected = -1;
-    net_count = 0; state[0] = current_ssid[0] = current_bssid[0] = 0; current_signal = 0;
+    net_count = 0; state[0] = current_ssid[0] = current_bssid[0] = current_security[0] = 0; current_signal = 0;
     if (!find_iface()) {
         explicit_bzero(&password, sizeof(password)); password_focus = false;
         snprintf(wifi_message, sizeof(wifi_message), "No Wi-Fi adapter");
@@ -165,6 +172,7 @@ static void aurora_wifi_refresh(void) {
         if (!strncmp(l, "wpa_state=", 10)) snprintf(state, sizeof(state), "%s", l + 10);
         else if (!strncmp(l, "ssid=", 5)) snprintf(current_ssid, sizeof(current_ssid), "%s", l + 5);
         else if (!strncmp(l, "bssid=", 6)) snprintf(current_bssid, sizeof(current_bssid), "%s", l + 6);
+        else if (!strncmp(l, "key_mgmt=", 9)) security_used(l + 9, current_security, sizeof(current_security));
     }
     if (wpa("SIGNAL_POLL", r, sizeof(r))) { char* s = strstr(r, "RSSI="); if (s) current_signal = atoi(s + 5); }
     static char saved[4096]; if (!wpa("LIST_NETWORKS", saved, sizeof(saved))) saved[0] = 0;
@@ -275,12 +283,13 @@ int aurora_wifi_cli(int argc, char** argv) {
     if (!strcmp(cmd, "connect") && argc >= 2) {
         if (!ensure_supplicant()) { printf("wifi: %s\n", wifi_message); return 1; }
         wpa_ok("SCAN"); sleep(2); aurora_wifi_refresh();
-        const char* security = argc >= 3 ? "WPA2/WPA3" : "Open";
-        for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, argv[1])) security = nets[i].security;
+        char security[sizeof(current_security)]; snprintf(security, sizeof(security), "%s", argc >= 3 ? "WPA2/WPA3" : "Open");   /* a copy: every refresh fills and sorts nets[] again */
+        for (int i = 0; i < net_count; i++) if (!strcmp(nets[i].ssid, argv[1])) snprintf(security, sizeof(security), "%s", nets[i].security);
         if (!wifi_connect(argv[1], argc >= 3 ? argv[2] : NULL, security)) { printf("wifi: %s\n", wifi_message); return 1; }
         for (int i = 0; i < 40; i++) { aurora_wifi_refresh(); if (!strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1])) break; usleep(500000); }
-        printf("wifi connect %s security=%s state=%s bssid=%s signal=%d\n", argv[1], security, state, current_bssid, current_signal);
-        return !strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1]) ? 0 : 1;   /* joined THIS network, not a saved fallback */
+        bool joined = !strcmp(state, "COMPLETED") && !strcmp(current_ssid, argv[1]);   /* THIS network, not a saved fallback */
+        printf("wifi connect %s security=%s state=%s bssid=%s signal=%d\n", argv[1], joined && current_security[0] ? current_security : security, state, current_bssid, current_signal);
+        return joined ? 0 : 1;
     }
     if (!strcmp(cmd, "forget") && argc >= 2) { bool ok = wifi_forget(argv[1]); printf("wifi: %s\n", wifi_message); return ok ? 0 : 1; }
     fputs("usage: aurora-app network --wifi status|scan|saved|connect SSID [PASSPHRASE]|forget SSID\n", stderr);
@@ -307,9 +316,11 @@ static int draw(int x, int y, int w) {
     y = set_head(x, y + SET_GAP, w, "Networks", NULL); int open_h = 0; if (selected >= 0) { const struct wifi_net* n = &nets[selected]; open_h = n->current || (n->saved && !password_focus) || !strcmp(n->security, "Open") || !strcmp(n->security, "Enterprise") || !strcmp(n->security, "WEP") ? 52 : 56; }
     ui_card(x, y, w, net_count ? net_count * SET_ROW + open_h : 80); if (!net_count) ui_txt_c(x + w / 2, y + 40, searching ? "Looking for networks..." : "No networks nearby", 13, 0, UI_FAINT);
     for (int i = 0; i < net_count; i++) {
-        const struct wifi_net* n = &nets[i]; int id = UI_ID(NET, i); bool open = !strcmp(n->security, "Open"), can = open || !strncmp(n->security, "WPA", 3); ui_hot(id, x, y, w, SET_ROW); if (i == selected) ui_tint(x + 4, y + 4, w - 8, SET_ROW + open_h - 8, 9, 0xFFFFFF, 14); else if (ui_over(id)) ui_tint(x + 4, y + 4, w - 8, SET_ROW - 8, 9, 0xFFFFFF, 10);
+        const struct wifi_net* n = &nets[i]; int id = UI_ID(NET, i); bool open = !strcmp(n->security, "Open"), can = open || !strncmp(n->security, "WPA", 3);
+        const char* shown = n->current && current_security[0] ? current_security : n->security;   /* connected: what is really used */
+        ui_hot(id, x, y, w, SET_ROW); if (i == selected) ui_tint(x + 4, y + 4, w - 8, SET_ROW + open_h - 8, 9, 0xFFFFFF, 14); else if (ui_over(id)) ui_tint(x + 4, y + 4, w - 8, SET_ROW - 8, 9, 0xFFFFFF, 10);
         if (i && i != selected && i - 1 != selected) set_line(x + 32, y, w - 32);
-        bars(x + 18, y + SET_ROW / 2, n->signal, n->current ? UI_GREEN : UI_TEXT); snprintf(text, sizeof(text), "%s%s%s", n->current ? "Connected, " : n->saved ? "Saved, " : "", open ? "without a password" : n->security, n->freq >= 5925 ? ", 6 GHz" : n->freq >= 5000 ? ", 5 GHz" : ", 2.4 GHz");
+        bars(x + 18, y + SET_ROW / 2, n->signal, n->current ? UI_GREEN : UI_TEXT); snprintf(text, sizeof(text), "%s%s%s", n->current ? "Connected, " : n->saved ? "Saved, " : "", !strcmp(shown, "Open") ? "without a password" : shown, n->freq >= 5925 ? ", 6 GHz" : n->freq >= 5000 ? ", 5 GHz" : ", 2.4 GHz");
         set_row(x + 34, y, w - 34, SET_ROW, n->ssid, text, 40); if (n->current) ui_glyph(G_CHECK, x + w - 36, y + 16, 18, UI_GREEN); else if (!open) ui_glyph(G_LOCK, x + w - 34, y + 17, 15, UI_FAINT); ui_note_button(x, y, w, SET_ROW, n->ssid); y += SET_ROW;
         if (i != selected) continue;
         int right = x + w - 16, cw = ui_button_w("Connect", 0), fw = ui_button_w("Forget", 0); if (!n->current && can) { ui_button(UI_ID(CONNECT, 0), right - cw, y + 4, cw, 34, "Connect", 0, UI_PRIMARY | (!open && !n->saved && strlen(password.text) < 8 ? UI_OFF : 0)); right -= cw + 8; }

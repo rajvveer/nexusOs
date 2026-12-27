@@ -63,7 +63,7 @@ static pid_t spin_child(const char* cgroup) {   /* a busy child placed in cgroup
 }
 static void reap(pid_t pid) { kill(pid, SIGKILL); int status; waitpid(pid, &status, 0); }
 
-/* /proc/PID/cgroup: "1:devices:/..." (the v1 devices hierarchy) and then this hierarchy's line, "0::PATH" */
+/* /proc/PID/cgroup: this hierarchy's line, "0::PATH" (after "1:devices:PATH" for tasks in a group of the v1 devices hierarchy) */
 static bool in_group(const char* path, const char* line) {
     char b[4096]; if (rd(path, b, sizeof b) <= 0) return false;
     const char* own = strncmp(b, "0::", 3) ? strstr(b, "\n0::") : b; if (!own) return false;

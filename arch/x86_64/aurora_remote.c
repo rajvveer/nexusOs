@@ -13,6 +13,8 @@
 #include <unistd.h>
 #include <wayland-server.h>
 #include "aurora_remote.h"
+#include "aurora_control.h"
+#include "aurora_screencopy.h"
 #include "aurora_power.h"
 #include "../../kernel/macui.h"
 #include "../../kernel/menubar.h"
@@ -36,8 +38,8 @@ static void drop(struct remote* r) {
     r->fd = -1; r->source = NULL; r->number = -1;
 }
 static int readable(int fd, uint32_t mask, void* data) {
-    struct remote* r = data; struct input_event e[32]; ssize_t n;
-    while ((n = read(fd, e, sizeof(e))) > 0) {}   /* its events reach the desktop through the console nodes anyway */
+    struct remote* r = data; struct input_event e[32]; ssize_t n = 0;
+    for (int round = 0; round < 32 && (n = read(fd, e, sizeof(e))) > 0; round++) {}   /* its events reach the desktop through the console nodes anyway */
     if ((n < 0 && errno != EAGAIN && errno != EINTR) || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) { drop(r); update(); }
     return 0;
 }
@@ -92,8 +94,24 @@ static void draw(int x, int cy) {
     for (int row = 0; row < 11; row++) ui_blend_rect(x + 10, cy - 6 + row, row < 8 ? row / 2 + 1 : 2, 1, 0xFFFFFF, 255);   /* the arrow head */
     ui_blend_rect(x + 13, cy + 1, 2, 5, 0xFFFFFF, 255);
 }
+static bool control_input(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
+    (void)args; (void)body; (void)reply;
+    if (aurora_control_peer_uid() != getuid() || aurora_control_peer_program() != AURORA_PROGRAM_PORTAL) { snprintf(error, size, "only for the desktop portal"); return false; }
+    int to = aurora_control_peer_fd(); if (to < 0) { snprintf(error, size, "remote-input needs a socket (SCM_RIGHTS)"); return false; }
+    int fd = open("/dev/uinput", O_RDWR | O_NONBLOCK | O_CLOEXEC); bool ok = false;
+    if (fd < 0) snprintf(error, size, "/dev/uinput: %s", strerror(errno));
+    else {
+        char byte = 0, control[CMSG_SPACE(sizeof(int))]; memset(control, 0, sizeof(control)); struct iovec iov = {&byte, 1};
+        struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof(control)};
+        struct cmsghdr* c = CMSG_FIRSTHDR(&m); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(c), &fd, sizeof(int));
+        ok = sendmsg(to, &m, MSG_NOSIGNAL | MSG_DONTWAIT) == 1; if (!ok) snprintf(error, size, "sendmsg: %s", strerror(errno));
+        close(fd);
+    }
+    close(to); if (ok) { printf("[64] AURORA REMOTE CONTROL input for the portal pid=%ld\n", (long)aurora_control_peer_pid()); fflush(stdout); }
+    return ok;
+}
 bool aurora_remote_init(struct wl_event_loop* loop) {
-    event_loop = loop;
+    event_loop = loop; aurora_control_register("remote-input", false, control_input);
     for (int i = 0; i < REMOTES; i++) { remotes[i].fd = -1; remotes[i].number = -1; }
     int fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_KOBJECT_UEVENT);
     struct sockaddr_nl address = {.nl_family = AF_NETLINK, .nl_groups = 1};

@@ -15,9 +15,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_outputs.h"
 #include "aurora_control.h"
 #include "aurora_graphics.h"
+#include "aurora_session.h"
 #include "../../kernel/macui.h"
 
 #define HEADS 16
@@ -48,7 +50,7 @@ static void identity(const struct aurora_output* o, char* text, size_t size) {
 /* ---- saved layout ---- */
 static void load_saved(void) {
     saved_count = 0;
-    FILE* f = fopen(AURORA_DISPLAYS_CONF, "re"); if (!f) return;
+    FILE* f = aurora_conf_read(AURORA_DISPLAYS_CONF); if (!f) return;
     char line[512];
     while (saved_count < 16 && fgets(line, sizeof(line), f)) {
         struct saved s = {.enabled = true, .scale = 100, .automode = true}; char key[16];
@@ -57,7 +59,7 @@ static void load_saved(void) {
             int a, b, c;
             if (sscanf(t, "enabled=%d", &a) == 1) s.enabled = a != 0;
             else if (sscanf(t, "primary=%d", &a) == 1) s.primary = a != 0;
-            else if (sscanf(t, "pos=%d,%d", &a, &b) == 2) { s.x = a; s.y = b; }
+            else if (sscanf(t, "pos=%d,%d", &a, &b) == 2) { if (a >= -32768 && a <= 32768 && b >= -32768 && b <= 32768) { s.x = a; s.y = b; } }   /* as apply-displays */
             else if (sscanf(t, "mode=%dx%d@%d", &a, &b, &c) == 3) { s.mode_w = a; s.mode_h = b; s.refresh = c; s.automode = false; }
             else if (sscanf(t, "scale=%d", &a) == 1 && AURORA_SCALE_VALID(a <= 4 ? a * 100 : a)) s.scale = a <= 4 ? a * 100 : a;   /* "150%" or 1..4 */
             else if (!strncmp(t, "mirror=", 7)) snprintf(s.mirror, sizeof(s.mirror), "%s", strcmp(t + 7, "-") ? t + 7 : "");
@@ -66,10 +68,10 @@ static void load_saved(void) {
     }
     fclose(f);
 }
+static bool stored = true;   /* the layout in use is on the disk */
 static void save(void) {
-    mkdir(AURORA_STATE_DIR, 0755);
-    char temp[] = AURORA_DISPLAYS_CONF ".tmp";
-    FILE* f = fopen(temp, "we"); if (!f) { perror("Aurora displays.conf"); return; }
+    stored = false; if (aurora_session_foreign()) { printf("[64] AURORA DISPLAYS NOT SAVED (another user's session)\n"); fflush(stdout); return; }
+    char* text = NULL; size_t size = 0; FILE* f = open_memstream(&text, &size); if (!f) { perror("Aurora displays.conf"); return; }
     fprintf(f, "# Aurora display layout (Settings > Displays). One line per monitor: connector, make:model:serial.\n");
     struct saved keep[16]; int kept = 0;
     for (int i = 0; i < AURORA_OUTPUTS; i++) {
@@ -89,9 +91,8 @@ static void save(void) {
         else fprintf(f, "display %s %s enabled=%d primary=%d pos=%d,%d mode=%dx%d@%d scale=%d%% mirror=%s\n", s->name, s->identity, s->enabled, s->primary, s->x, s->y,
                      s->mode_w, s->mode_h, s->refresh, s->scale, s->mirror[0] ? s->mirror : "-");
     }
-    if (fflush(f) || fsync(fileno(f))) perror("Aurora displays.conf");
-    fclose(f);
-    if (rename(temp, AURORA_DISPLAYS_CONF)) perror("Aurora displays.conf rename");
+    stored = !fclose(f) && aurora_conf_save(AURORA_DISPLAYS_CONF, text, size, true); if (!stored) perror("Aurora displays.conf");
+    free(text); if (!stored) return;
     load_saved();
     printf("[64] AURORA DISPLAYS SAVED\n"); fflush(stdout);
 }
@@ -724,7 +725,7 @@ static bool control_displays(const char* args, const char* body, struct aurora_c
     char text[16384]; aurora_outputs_describe(text, sizeof(text)); aurora_control_print(reply, "%s", text); return true;
 }
 static bool control_apply(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
-    (void)args; (void)reply;
+    (void)args;
     struct aurora_output_request requests[AURORA_OUTPUTS]; int count = 0;
     for (const char* line = body; line && *line;) {
         const char* eol = strchr(line, '\n'); size_t length = eol ? (size_t)(eol - line) : strlen(line);
@@ -757,12 +758,13 @@ static bool control_apply(const char* args, const char* body, struct aurora_cont
     }
     if (!count) { snprintf(error, size, "no displays given"); return false; }
     if (!aurora_outputs_apply(requests, count, error, size)) return false;
+    if (!stored) aurora_control_print(reply, "not-saved\n");
     if (layout_changed) layout_changed();
     return true;
 }
 /* "scale NAME PERCENT": one display's scale, everything else as it is (scripts, tests). */
 static bool control_scale(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
-    (void)body; (void)reply; char name[32]; int percent; char extra;
+    (void)body; char name[32]; int percent; char extra;
     if (!args || sscanf(args, "%31s %d%c", name, &percent, &extra) != 2) { snprintf(error, size, "expected: scale NAME PERCENT"); return false; }
     struct aurora_output_request requests[AURORA_OUTPUTS]; int count = 0; bool found = false;
     for (int i = 0; i < AURORA_OUTPUTS; i++) {
@@ -776,6 +778,7 @@ static bool control_scale(const char* args, const char* body, struct aurora_cont
     }
     if (!found) { snprintf(error, size, "no display %s", name); return false; }
     if (!aurora_outputs_apply(requests, count, error, size)) return false;
+    if (!stored) aurora_control_print(reply, "not-saved\n");
     if (layout_changed) layout_changed();
     return true;
 }

@@ -11,7 +11,7 @@
 #include "aurora_idle.h"
 
 struct inhibitor { struct wl_list link; struct wl_resource* resource; struct wl_resource* surface; struct wl_listener surface_gone; };
-static struct wl_list inhibitors;
+static struct wl_list inhibitors; static unsigned alive;
 static bool logged;
 
 static void inhibitor_free(struct wl_resource* resource) {
@@ -19,7 +19,7 @@ static void inhibitor_free(struct wl_resource* resource) {
     if (!in) return;
     wl_list_remove(&in->link); if (in->surface) wl_list_remove(&in->surface_gone.link);
     free(in);
-    printf("[64] AURORA IDLE INHIBITOR released (%d left)\n", wl_list_length(&inhibitors)); fflush(stdout);
+    printf("[64] AURORA IDLE INHIBITOR released (%u left)\n", --alive); fflush(stdout);
 }
 static void surface_gone(struct wl_listener* listener, void* data) {   /* the surface died first: the inhibitor is inert */
     (void)data; struct inhibitor* in = wl_container_of(listener, in, surface_gone);
@@ -35,7 +35,7 @@ static void create_inhibitor(struct wl_client* client, struct wl_resource* manag
     wl_resource_add_destroy_listener(surface, &in->surface_gone);
     wl_list_insert(&inhibitors, &in->link);
     wl_resource_set_implementation(r, &inhibitor_impl, in, inhibitor_free);
-    printf("[64] AURORA IDLE INHIBITOR created (%d)\n", wl_list_length(&inhibitors)); fflush(stdout);
+    printf("[64] AURORA IDLE INHIBITOR created (%u)\n", ++alive); fflush(stdout);
 }
 static const struct zwp_idle_inhibit_manager_v1_interface manager_impl = {.destroy = destroy, .create_inhibitor = create_inhibitor};
 static void bind_manager(struct wl_client* client, void* data, uint32_t version, uint32_t id) {

@@ -57,6 +57,7 @@ static struct auth_request ask; static const char* const action = ask.action;
 /* What the window says. sentence and command are made from the request; says is the starter's text, and only a quote. */
 static char app_name[64], sentence[300], command[1200], says[200], who[200], status_line[160];
 static char fresh[256];    /* the new password of an account operation */
+static char subject[32];   /* uid:pid, for the broker: whom an authorization is remembered for */
 static struct ui_edit typed; static int failures;
 static bool cancel_focus, bad, empty_ok, fits, whole; static const char* account = "";   /* fits: all of it has room in a window; whole: and this one shows it */
 static time_t locked_until;
@@ -114,7 +115,7 @@ static void submit(void) {
     if (checker > 0 || (!typed.text[0] && !empty_ok) || !whole || time(NULL) < locked_until) return;
     if (strlen(typed.text) > 255) { wipe(); return; }
     int p[2]; if (pipe2(p, O_CLOEXEC)) return;
-    char line[512]; snprintf(line, sizeof(line), "CHECK %u %s %s\n", (unsigned)getuid(), action, typed.text);
+    char line[512]; snprintf(line, sizeof(line), "CHECK %s %s %s\n", subject, action, typed.text);
     pid_t pid = fork();
     if (pid < 0) { close(p[0]); close(p[1]); explicit_bzero(line, sizeof(line)); return; }
     if (!pid) {
@@ -217,12 +218,16 @@ static bool read_fresh(int fd) {   /* the new password: one line */
     *end = 0; return true;
 }
 int aurora_authdialog_main(int argc, char** argv) {
+    pid_t starter = getppid();
     signal(SIGPIPE, SIG_IGN); signal(SIGCHLD, SIG_DFL);   /* (ignored, as some starters leave it, a child has no status) */
+    unsetenv("WAYLAND_DEBUG");   /* libwayland would write every key that is typed here to the starter's stderr */
     const char* wrong = auth_parse(argc, (const char* const*)argv, &ask);
     if (!wrong && ask.pass_fd >= 0 && !root_starter(ask.pass_fd)) wrong = "--passfd is for root's own services";
     if (!wrong && ask.new_fd >= 0 && !read_fresh(ask.new_fd)) wrong = "--newpass gave no password";
     if (!wrong && ask.program && !auth_command_text(ask.program, ask.programs, command, sizeof(command))) wrong = "the command is too long to be shown";
     if (wrong) refuse(wrong);
+    if (ask.pass_fd < 0 && starter > 1) snprintf(subject, sizeof(subject), "%u:%d", (unsigned)getuid(), (int)starter);
+    else snprintf(subject, sizeof(subject), "%u", (unsigned)getuid());   /* (a service of root asks for its client itself) */
     snprintf(app_name, sizeof(app_name), "%s", ask.app);
     if (!app_name[0]) {   /* the requesting program: the parent's name */
         char path[64], name[64] = ""; snprintf(path, sizeof(path), "/proc/%d/comm", (int)getppid()); FILE* f = fopen(path, "re");
@@ -233,10 +238,10 @@ int aurora_authdialog_main(int argc, char** argv) {
     char what[200], words[180] = ""; if (ask.description) auth_clean(words, sizeof(words), ask.description, 160);
     if (ask.account) auth_account_text(ask.account, ask.accounts, what, sizeof(what)); else if (ask.pass_fd >= 0 && words[0]) snprintf(what, sizeof(what), "%s", words); else auth_action_text(action, what, sizeof(what));
     snprintf(sentence, sizeof(sentence), "%s wants to %s%s", app_name, what, ask.program ? ":" : "");
-    if (words[0] && strcmp(words, what)) { auth_clean(words, sizeof(words), ask.description, 110); snprintf(says, sizeof(says), "%s says: \"%s\"", app_name, words); }
+    if (words[0] && strcmp(words, what)) { auth_clean(words, sizeof(words), ask.description, 110); for (char* q = words; *q; q++) if (*q == '"') *q = '\''; snprintf(says, sizeof(says), "%s says: \"%s\"", app_name, words); }
     int height = lay_out(500, false); if (!fits) refuse("the command is too long to be shown");
     struct aurora_user me; bool known = aurora_user_by_uid((unsigned)getuid(), &me), own = ask.account && known && !strcmp(ask.account[0], "passwd") && !strcmp(ask.account[1], me.name);
-    char line[256], reply[128]; snprintf(line, sizeof(line), "QUERY %u %s\n", (unsigned)getuid(), action); bool asked = aurora_authz_request(line, reply, sizeof(reply));
+    char line[256], reply[128]; snprintf(line, sizeof(line), "QUERY %s %s\n", subject, action); bool asked = aurora_authz_request(line, reply, sizeof(reply));
     if (!asked && !ask.account) leave(2, "UNAVAILABLE");
     if (!asked || (own && !strcmp(reply, "DENIED not-an-administrator"))) { snprintf(reply, sizeof(reply), "CHALLENGE"); empty_ok = own; }   /* the account helper has the last word: administrators only, and everybody for the password they have (or not) */
     if (!strcmp(reply, "AUTHORIZED")) {

@@ -3,7 +3,9 @@
  * ready (and starts a stopped unit), MEDIUM/HARDWARE ERROR are retried once, ILLEGAL REQUEST and DATA PROTECT
  * fail at once (EOPNOTSUPP/EIO, EROFS), a missing medium is ENOMEDIUM; transport failures go through the
  * transport's reset (USB: Bulk-Only reset recovery, UAS pipe resets) at most three times before the unit is
- * taken offline. A logical block size of 1024/2048 bytes (optical media) is presented as 512-byte sectors,
+ * taken offline; a time-out counts twice, and a unit that then does not answer its reset either is offline at
+ * once: everybody who wants a disk waits meanwhile. A logical block size of 1024/2048 bytes (optical media) is
+ * presented as 512-byte sectors,
  * read-only. */
 #include "scsi.h"
 #include "../../kernel/string.h"
@@ -57,11 +59,13 @@ static int run(struct scsi_disk* d, struct scsi_command* c, unsigned flags) {
         if (r == SCSI_GOOD) return 0;
         if (r < 0) {
             if (r == -19 || t->gone(d->context)) return -19;
-            if (++transport_errors > 3) { d->offline = true; log_disk(d, "transport keeps failing: unit offline"); return -5; }
+            transport_errors += r == -110 ? 2 : 1;
+            if (transport_errors > 3) { d->offline = true; log_disk(d, "transport keeps failing: unit offline"); return -5; }
             d->resets++;
             if (!(flags & QUIET)) log_disk(d, r == -110 ? "command timed out: transport reset" : "transport error: reset");
             int e = t->reset(d->context, d->lun);
             if (e == -19) return -19;
+            if (e && r == -110) { d->offline = true; log_disk(d, "no answer to the reset either: unit offline"); return -5; }
             continue;
         }
         if (r == SCSI_BUSY) { if (++attempts > 30) return -5; t->sleep(d->context, 100000000ULL); continue; }
@@ -160,7 +164,7 @@ static int capacity(struct scsi_disk* d) {
         } else if (last == 0xFFFFFFFFULL) return r16 ? r16 : -5;
     }
     if (bs != 512 && bs != 1024 && bs != 2048 && bs != 4096) { log_disk(d, "unsupported logical block size"); return -5; }
-    if (last == ~0ULL) return -5;
+    if (last >= (1ULL << 62) / bs) { log_disk(d, "impossible capacity"); return -5; }   /* byte counts stay below 2^62 everywhere */
     d->blocks = last + 1; d->block_size = bs;
     d->use16 = d->blocks > 0xFFFFFFFFULL;
     return 0;
@@ -190,7 +194,7 @@ int scsi_disk_probe(struct scsi_disk* d) {
     if (!d->cache_known) d->write_cache = true;   /* unknown: send SYNCHRONIZE CACHE (ILLEGAL REQUEST disables it) */
     struct block_device* b = &d->block;
     unsigned factor = (unsigned)emulated(d);
-    b->kind = d->kind; b->driver = d; b->ops = &scsi_disk_ops; b->extra = &scsi_extra;
+    b->kind = d->kind; b->driver = d; b->ops = &scsi_disk_ops; b->extra = &scsi_extra; b->late_release = true;
     b->block_size = factor > 1 ? 512 : d->block_size;
     b->blocks = d->blocks * factor;
     uint32_t per = d->transport->max_transfer / d->block_size; if (!per) per = 1;
@@ -262,7 +266,7 @@ int scsi_disk_io(struct scsi_disk* d, uint64_t lba, uint32_t count, void* data, 
     if (r) b->stats.errors++;
     b->stats.busy_ticks += block_ticks() - begin;
     d->transport->release(d->context);
-    block_put(b);   /* may release the disk (device left meanwhile): nothing touches it afterwards */
+    block_put(b);   /* maybe the last reference (device left meanwhile): it stays until block_reap */
     return r;
 }
 int scsi_disk_flush(struct scsi_disk* d) {

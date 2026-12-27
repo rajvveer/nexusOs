@@ -9,7 +9,8 @@ only with Debian's tools (`ip link add type wireguard`, `wg set`, `ip addr/route
   - cryptokey routing: an inner packet whose source is outside the peer's allowed IPs is dropped
   - wg-quick-style policy routing: fwmark on the tunnel, default route through wg0 in table 51820, `ip rule not
     fwmark`: an HTTP GET to a "public" address goes through the tunnel while the encapsulated UDP itself stays on eth0
-  - hostile input on the listen port (bad mac1, truncated, unknown type, replayed data) never breaks the tunnel
+  - hostile input on the listen port (bad mac1, truncated, unknown type, replayed data, a message inside a message a
+    thousand times over, handshake requests in masses) never breaks the tunnel
 Usage: test_x64_wireguard.py [work dir] [cpus]. The disk is a private copy."""
 from pathlib import Path
 import hashlib
@@ -97,6 +98,7 @@ class Peer:
         self.tcp = {}
         self.guest_endpoint = None
         self.last_data_message = None
+        self.ident = 0
         net.udp4_hook = self.udp
 
     # outer transport
@@ -104,8 +106,9 @@ class Peer:
         src, dst = nw.ROUTER4, self.guest_endpoint[0]
         u = struct.pack('!HHHH', 51820, self.guest_endpoint[1], 8 + len(message), 0) + message
         c = csum(src + dst + struct.pack('!BBH', 0, 17, len(u)) + u) or 0xFFFF
-        u = u[:6] + struct.pack('!H', c) + u[8:]
-        self.net.send4(nw.ip4(src, dst, 17, u))
+        u = u[:6] + struct.pack('!H', c) + u[8:]; self.ident = (self.ident + 1) & 0xFFFF
+        for at in range(0, len(u), 1480):   # (a long one in fragments)
+            self.net.send4(nw.ip4(src, dst, 17, u[at:at + 1480], ident=self.ident, frag=at // 8 | (0x2000 if at + 1480 < len(u) else 0)))
     def udp(self, src, dst, sport, dport, data):
         if dport != 51820 or dst != nw.ROUTER4: return False
         self.guest_endpoint = (src, sport)
@@ -140,7 +143,7 @@ class Peer:
         self.events.append(('handshake', 'guest-initiated'))
         self.send(reply)
     # we initiate: the guest answers as responder
-    def initiate(self):
+    def initiate(self, send=True):
         C = HASH(CONSTRUCTION); H = HASH(C, IDENTIFIER); H = HASH(H, self.guest_pub)
         e = X25519PrivateKey.generate(); e_priv, e_pub = raw_private(e), raw_public(e)
         local = os.urandom(4)
@@ -149,6 +152,7 @@ class Peer:
         C, k = KDF(2, C, DH(self.priv, self.guest_pub)); stamp = AEAD(k, 0, tai64n(), H); H = HASH(H, stamp)
         m = b'\x01\0\0\0' + local + e_pub + static + stamp
         m += MAC(HASH(b'mac1----', self.guest_pub), m) + bytes(16)
+        if not send: return m
         self.pending = {'C': C, 'H': H, 'e_priv': e_priv, 'local': local}
         self.send(m)
     def on_response(self, m):
@@ -173,10 +177,11 @@ class Peer:
         length = struct.unpack('!H', plain[2:4])[0]; packet = plain[:length]
         with self.lock: self.inner.append(packet)
         self.ip(packet)
-    def tunnel(self, packet):
+    def seal(self, packet, counter):
         k = self.keys; padded = packet + bytes((-len(packet)) % 16)
-        msg = b'\x04\0\0\0' + k['remote'] + struct.pack('<Q', k['counter']) + AEAD(k['send'], k['counter'], padded, b'')
-        k['counter'] += 1; self.send(msg); return msg
+        return b'\x04\0\0\0' + k['remote'] + struct.pack('<Q', counter) + AEAD(k['send'], counter, padded, b'')
+    def tunnel(self, packet):
+        counter = self.keys['counter']; self.keys['counter'] += 1; msg = self.seal(packet, counter); self.send(msg); return msg
     # the inner IPv4 host
     def ip(self, p):
         src, dst, proto, ihl = p[12:16], p[16:20], p[9], (p[0] & 15) * 4; body = p[ihl:]
@@ -278,6 +283,30 @@ def main():
         assert len([p for p in peer.inner if p[9] == 1 and p[20] == 0 and p[24:26] == b'\x53\x53']) == count == 1, 'replayed data message was accepted'
         run(net, '/usr/bin/ping -c 1 -W 3 10.66.0.1', contains=('1 received',))
         note('hostile input (bad mac1, random response/data, unknown type, empty) ignored; a replayed data message dropped; tunnel still up')
+
+        # a message whose packet is a message to our port again, and so on: the innermost one arrives, whatever the depth
+        here, there, levels = A4('10.66.0.1'), A4('10.66.0.2'), 1000
+        first = peer.keys['counter']; peer.keys['counter'] += levels
+        packet = ip4(here, there, 17, nw.udp4(here, there, 7777, 7001, b'PUT /tmp/nested ' + b'deep'.hex().encode()))
+        for level in range(levels):   # (the outermost one is opened first: the lowest counter)
+            message = peer.seal(packet, first + levels - 1 - level)
+            packet = ip4(here, there, 17, nw.udp4(here, there, 51820, 51820, message))
+        peer.send(message)
+        nw.until(lambda: net.rpc('FILE /tmp/nested', retry=True).strip() == 'deep', 15, f'the packet inside {levels} messages ({len(message)} bytes)')
+        # the guest took the inner sender for the peer's new address: the next message from outside corrects that
+        echo = struct.pack('!BBHHH', 8, 0, 0, 0x5454, 1) + b'outside'; echo = echo[:2] + struct.pack('!H', csum(echo)) + echo[4:]
+        peer.tunnel(ip4(here, there, 1, echo))
+        net.wait(lambda: [p for p in peer.inner if p[9] == 1 and p[20] == 0 and p[24:26] == b'\x54\x54'], 10, 'an echo reply after the nested message')
+        run(net, '/usr/bin/ping -c 1 -W 3 10.66.0.1', contains=('1 received',))
+        # valid handshake requests in masses: a few are answered, each costs the machine its curve operations
+        requests = [peer.initiate(send=False) for _ in range(200)]; known = len(peer.events)
+        for m in requests: peer.send(m)
+        time.sleep(1.5); unasked = [e for e in peer.events[known:] if e[0] == 'error' and 'unexpected response' in e[1]]   # (this peer kept none of the requests)
+        answered = len(unasked); peer.events[known:] = [e for e in peer.events[known:] if e not in unasked]
+        assert 1 <= answered <= 60, ('answers to 200 handshake requests', answered)
+        peer.initiate(); net.wait(lambda: peer.pending is None, 10, 'a handshake after the masses')
+        peer.tunnel(ip4(here, there, 1, echo)); run(net, '/usr/bin/ping -c 1 -W 3 10.66.0.1', contains=('1 received',))
+        note(f'a packet inside {levels} nested messages arrived, 200 handshake requests got {answered} answers; tunnel still up')
 
         # wg-quick style: everything through the tunnel except the tunnel itself
         run(net, f'/usr/bin/wg set wg0 fwmark 51820 peer {peer_pub_text} allowed-ips 0.0.0.0/0')

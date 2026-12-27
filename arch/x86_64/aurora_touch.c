@@ -224,8 +224,8 @@ static void close_device(struct device* dev) {
     capabilities_changed();
 }
 static int readable(int fd, uint32_t mask, void* data) {
-    struct device* dev = data; (void)mask; struct input_event events[64]; ssize_t n;
-    while ((n = read(fd, events, sizeof(events))) > 0) {
+    struct device* dev = data; (void)mask; struct input_event events[64]; ssize_t n = 0;
+    for (int round = 0; round < 32 && (n = read(fd, events, sizeof(events))) > 0; round++) {   /* a program (uinput) can write as fast as this reads: the event loop calls again */
         for (ssize_t i = 0; i < n / (ssize_t)sizeof(*events); i++) {
             const struct input_event* e = &events[i];
             if (e->type == EV_SYN && e->code == SYN_DROPPED) { dev->dropped = true; continue; }
@@ -264,7 +264,7 @@ static void try_open(int number) {
     if (!dev) { close(fd); return; }
     memset(dev, 0, sizeof(*dev)); dev->fd = fd; dev->number = number; dev->mt = mt; dev->slot = 0;
     ioctl(fd, EVIOCGABS(mt ? ABS_MT_POSITION_X : ABS_X), &dev->ax); ioctl(fd, EVIOCGABS(mt ? ABS_MT_POSITION_Y : ABS_Y), &dev->ay);
-    if (mt) { struct input_absinfo slot; if (!ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &slot)) dev->slot = slot.value; }
+    if (mt) { struct input_absinfo slot; if (!ioctl(fd, EVIOCGABS(ABS_MT_SLOT), &slot)) dev->slot = slot.value >= 0 && slot.value < SLOTS ? slot.value : -1; }
     ioctl(fd, EVIOCGNAME(sizeof(dev->name) - 1), dev->name);
     dev->whole = !strncmp(dev->name, "Aurora remote desktop", 21);   /* RemoteDesktop/EIS touch: over the whole desktop (nexus_screencast.c) */
     int clock = CLOCK_MONOTONIC; ioctl(fd, EVIOCSCLOCKID, &clock);

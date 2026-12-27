@@ -6,10 +6,10 @@
  * /media/<user>/<label> like the automounter, aurora_media.c), Eject, and LUKS2 (encrypt while erasing; Unlock / Lock).
  *
  * Who runs an operation: the root disk service nexus-diskd (nexus_diskd.h), internal disks and encryption included. The
- * helper (`aurora-app diskutil-helper OP ...`, a child of the window) is its client: it checks the arguments, sends the
- * request and, when the service answers AUTH-REQUIRED (erasing and internal disks need an administrator; the user at the
- * screen mounts, ejects and unlocks removable drives without a password), shows Aurora's password dialog and repeats the
- * request with the password. The service checks everything itself: it refuses disks that hold a system mount (anything
+ * helper (a child of the window, or `aurora-app diskutil-helper OP ...`) is its client: it checks the arguments and sends
+ * the request. Erasing and internal disks need an administrator (the user at the screen mounts, ejects and unlocks
+ * removable drives without a password): the service shows Aurora's password dialog itself, and the permission holds five
+ * minutes for this window. The service checks everything: it refuses disks that hold a system mount (anything
  * mounted outside /media), names that are not plain /dev nodes, and another user's mounts without authorization.
  * Passphrases arrive on the helper's standard input, never as arguments. The tools (dosfstools, exfatprogs, e2fsprogs,
  * fdisk, cryptsetup-bin, fuse2fs) come from media_install.py --groups disktools or the Software application.
@@ -192,9 +192,14 @@ static void start_job(const char* op, char* const args[], int nargs, const char*
     if (!diskd_available()) { ui_ask("Disks cannot be changed", "The disk service (nexus-diskd) does not run on this system.", "OK", 0, NULL); printf("[64] AURORA DISKUTIL REFUSED op=%s why=no-service\n", op); fflush(stdout); return; }
     int out[2], in[2]; if (pipe2(out, O_CLOEXEC)) return; if (pipe2(in, O_CLOEXEC)) { close(out[0]); close(out[1]); return; }
     char* argv[24]; int n = 0;
-    argv[n++] = "/bin/aurora-app"; argv[n++] = "diskutil-helper"; argv[n++] = (char*)op; for (int i = 0; i < nargs && n < 23; i++) argv[n++] = args[i]; argv[n] = NULL;
-    fflush(NULL); pid_t pid = fork(); if (pid < 0) { close(out[0]); close(out[1]); close(in[0]); close(in[1]); return; }
-    if (!pid) { aurora_child_disconnect(); dup2(in[0], 0); dup2(out[1], 1); execv(argv[0], argv); _exit(127); }
+    argv[n++] = "diskutil-helper"; argv[n++] = (char*)op; for (int i = 0; i < nargs && n < 23; i++) argv[n++] = args[i]; argv[n] = NULL;
+    int service = diskd_open();   /* this window is the service's client, not the short-lived helper */
+    fflush(NULL); pid_t pid = fork(); if (pid < 0) { close(out[0]); close(out[1]); close(in[0]); close(in[1]); if (service >= 0) close(service); return; }
+    if (!pid) {
+        aurora_child_disconnect(); if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0) _exit(127);
+        close(in[1]); diskd_use(service); int code = diskutil_helper(n, argv); fflush(stdout); _exit(code);
+    }
+    if (service >= 0) close(service);
     close(out[1]); close(in[0]); if (input) { size_t k = strlen(input); if (write(in[1], input, k) != (ssize_t)k || write(in[1], "\n", 1) != 1) {} }
     close(in[1]); job = pid; job_out = out[0]; fcntl(job_out, F_SETFL, O_NONBLOCK); app_watch(job_out); job_used = 0; job_detail[0] = job_target[0] = 0; job_ok = false; snprintf(job_op, sizeof(job_op), "%s", op); snprintf(job_what, sizeof(job_what), "%s", what);
     printf("[64] AURORA DISKUTIL START op=%s\n", op); fflush(stdout);

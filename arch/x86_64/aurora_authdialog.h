@@ -7,7 +7,8 @@
  * QUERY uid ACTION; AUTHORIZED: done without a dialog; CHALLENGE: a modal dialog names the requesting application, what
  * it wants to do and the action id, and asks for the user's own password (auth_self / auth_admin rules); each attempt
  * is a CHECK, wrong ones are reported with the attempt count, the broker's lockout (five tries, "DENIED throttled")
- * locks the dialog with a countdown. What follows a right password:
+ * locks the dialog with a countdown. What the broker remembers (auth_admin_keep) is for the program that started this
+ * dialog. What follows a right password:
  *   -- PROGRAM ARG...      the program runs through /usr/bin/pkexec. Whatever ACTION says, the action is pkexec's, and the
  *                          dialog shows the full command line; one too long to be shown is refused.
  *   --account OPERATION    passwd USER | useradd USER FULLNAME 0|1 | userdel USER | admin USER 0|1: the account helper

@@ -5,14 +5,16 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "aurora_conf.h"
 #include "aurora_a11y.h"
 #include "aurora_control.h"
+#include "aurora_session.h"
 
 static struct aurora_a11y settings = {.zoom = 200};
 const struct aurora_a11y* aurora_a11y(void) { return &settings; }
 bool aurora_a11y_load(struct aurora_a11y* out) {
     *out = (struct aurora_a11y){.zoom = 200};
-    FILE* f = fopen(AURORA_A11Y_CONF, "re"); if (!f) return false;
+    FILE* f = aurora_conf_read(AURORA_A11Y_CONF); if (!f) return false;
     char line[128]; int v;
     while (fgets(line, sizeof(line), f)) {
         if (sscanf(line, "larger_text=%d", &v) == 1) out->larger_text = v;
@@ -25,13 +27,13 @@ bool aurora_a11y_load(struct aurora_a11y* out) {
     }
     fclose(f); return true;
 }
-static void save(void) {
-    mkdir("/home/nexus/.aurora", 0755);
-    FILE* f = fopen(AURORA_A11Y_CONF ".tmp", "we"); if (!f) return;
-    fprintf(f, "# Aurora accessibility (System Settings > Accessibility)\nlarger_text=%d\ncontrast=%d\ninvert=%d\nmagnifier=%d\nreduce_motion=%d\nsticky_keys=%d\nzoom=%d\n",
+static bool visitor;   /* another user chose these: they are not saved, and the desktop user finds the saved ones again */
+static bool save(void) {   /* false: not on the disk */
+    visitor = aurora_session_foreign(); if (visitor) return false;
+    char text[300]; int n = snprintf(text, sizeof(text), "# Aurora accessibility (System Settings > Accessibility)\nlarger_text=%d\ncontrast=%d\ninvert=%d\nmagnifier=%d\nreduce_motion=%d\nsticky_keys=%d\nzoom=%d\n",
             settings.larger_text, settings.contrast, settings.invert, settings.magnifier, settings.reduce_motion, settings.sticky_keys, settings.zoom);
-    bool ok = !fflush(f) && !fsync(fileno(f)); fclose(f);
-    if (ok) rename(AURORA_A11Y_CONF ".tmp", AURORA_A11Y_CONF);
+    if (aurora_conf_save(AURORA_A11Y_CONF, text, (size_t)n, true)) return true;
+    perror("aurora: a11y.conf"); return false;
 }
 static void report(void) {
     printf("[64] AURORA A11Y larger_text=%d contrast=%d invert=%d magnifier=%d zoom=%d reduce_motion=%d sticky_keys=%d\n", settings.larger_text, settings.contrast,
@@ -49,7 +51,7 @@ static bool control_get(const char* args, const char* body, struct aurora_contro
     return true;
 }
 static bool control_set(const char* args, const char* body, struct aurora_control_reply* reply, char* error, size_t size) {
-    (void)body; (void)reply; struct aurora_a11y next = settings;
+    (void)body; struct aurora_a11y next = settings;
     char copy[256]; snprintf(copy, sizeof(copy), "%s", args ? args : "");
     for (char* save_ptr = NULL, *word = strtok_r(copy, " ", &save_ptr); word; word = strtok_r(NULL, " ", &save_ptr)) {
         char key[32]; int v; char extra;
@@ -64,7 +66,12 @@ static bool control_set(const char* args, const char* body, struct aurora_contro
         else if (!strcmp(key, "sticky_keys")) next.sticky_keys = v;
         else { snprintf(error, size, "unknown setting %.31s", key); return false; }
     }
-    settings = next; save(); report(); aurora_host_a11y_changed(); return true;
+    settings = next; bool saved = save(); report(); aurora_host_a11y_changed(); if (!saved) aurora_control_print(reply, "not-saved\n");
+    return true;
+}
+void aurora_a11y_session_changed(void) {
+    if (!visitor || aurora_session_foreign()) return;
+    visitor = false; aurora_a11y_load(&settings); report(); aurora_host_a11y_changed();
 }
 void aurora_a11y_init(void) {
     aurora_a11y_load(&settings);

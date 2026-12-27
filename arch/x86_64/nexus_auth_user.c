@@ -1,7 +1,10 @@
 /* nexus-auth: NexusOS account helper, /usr/libexec/nexus-auth (set-user-ID root on ext4 roots).
  *
  *   nexus-auth status                       -> "posix=0|1 writable=0|1 libcrypt=0|1"
- *   nexus-auth verify USER                  stdin: PASSWORD          exit status: AURORA_AUTH_* (0 = right password)
+ *   nexus-auth verify USER                  stdin: PASSWORD          exit status: AURORA_AUTH_* (0 = right password). That an
+ *                                           account is locked or has no password is told to root and to the account itself;
+ *                                           anybody else hears "wrong password", just as late (an empty try at an account
+ *                                           without a password is the right one)
  *   nexus-auth passwd USER                  stdin: OLD NEW           the user (old password), or an administrator (own password)
  *   nexus-auth useradd USER FULLNAME ADMIN  stdin: CALLER NEW        an administrator: new account, private group, /home/USER
  *   nexus-auth userdel USER                 stdin: CALLER            an administrator, not the caller's account (home kept)
@@ -92,6 +95,14 @@ static int check_caller_password(const struct aurora_user* u, const char* passwo
     int r = checked_verify(u->name, password);
     return r == AURORA_AUTH_NO_PASSWORD ? AURORA_AUTH_OK : r;   /* an account without a password has nothing to prove */
 }
+/* verify for somebody who is neither root nor the account: right or wrong, no word about the state of the account. The try
+ * is counted and takes as long as one at an account that has a password. */
+static int strangers_verify(const char* user, const char* password) {
+    int r = tally_begin(user); if (r != AURORA_AUTH_OK) return r;
+    r = aurora_auth_verify(user, password);
+    if (r == AURORA_AUTH_LOCKED || (r == AURORA_AUTH_NO_PASSWORD && password[0])) { char hash[512]; aurora_make_hash(password, hash, sizeof(hash)); r = AURORA_AUTH_WRONG; }
+    return tally_end(r);
+}
 
 /* ---- /etc files ---- */
 static int lock_fd = -1;
@@ -128,17 +139,32 @@ static bool has_line(const char* text, const char* name) {
     for (const char* line = text; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) if (!strncmp(line, name, n) && line[n] == ':') return true;
     return false;
 }
-/* The user ID of a new account: above every login account and every owner of a folder in /home (a deleted account's
- * folder is kept and must not go to the next account); 0: none left. */
-static unsigned next_uid(const char* passwd) {
-    unsigned next = 1001;
-    for (const char* line = passwd; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) {
-        unsigned uid; if (sscanf(line, "%*[^:\n]:%*[^:\n]:%u:", &uid) == 1 && uid >= next && uid < 60000) next = uid + 1;
+/* The number of a new account and of its own group: above every number that a login account, a group or the owner of a
+ * folder in /home has, and above the highest one ever given (LAST_UID): what a deleted account left behind - its folder,
+ * files elsewhere, on drives that are not here now - must not go to the next one. 0: none left. */
+#define LAST_UID TALLY_DIR "/.last-uid"   /* (no account has such a name) */
+static unsigned above(unsigned next, unsigned used) { return used >= next && used < 60000 ? used + 1 : next; }
+static unsigned above_all(unsigned next, const char* text) {   /* the third field of every line of passwd or group */
+    for (const char* line = text; line && *line; line = strchr(line, '\n'), line = line ? line + 1 : NULL) {
+        const char* p = line; for (int i = 0; i < 2 && p; i++) { p += strcspn(p, ":\n"); p = *p == ':' ? p + 1 : NULL; }
+        if (p) next = above(next, (unsigned)strtoul(p, NULL, 10));
     }
+    return next;
+}
+static unsigned next_uid(const char* passwd, const char* groups) {
+    unsigned next = above_all(above_all(1001, passwd), groups);
     DIR* d = opendir("/home"); struct dirent* e;
-    while (d && (e = readdir(d))) { struct stat st; if (e->d_name[0] != '.' && !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && st.st_uid >= next && st.st_uid < 60000) next = st.st_uid + 1; }
+    while (d && (e = readdir(d))) { struct stat st; if (e->d_name[0] != '.' && !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) next = above(next, st.st_uid); }
     if (d) closedir(d);
+    char* last = slurp(LAST_UID); if (!last) return 0;
+    next = above(next, (unsigned)strtoul(last, NULL, 10)); free(last);
     return next < 60000 ? next : 0;
+}
+static bool remember_uid(unsigned uid) {   /* before an account gets the number, and before one that has it goes */
+    folder("/var", 0755); folder("/var/lib", 0755); folder(TALLY_DIR, 0700);
+    char* last = slurp(LAST_UID); if (!last) return false;
+    bool known = strtoul(last, NULL, 10) >= uid; free(last); if (known || uid >= 60000) return true;
+    char text[16]; snprintf(text, sizeof(text), "%u\n", uid); return replace(LAST_UID, text, 0600, 0);
 }
 /* The lines of text whose first field is not name, plus extra (when given). */
 static char* without(const char* text, const char* name, const char* extra) {
@@ -171,10 +197,9 @@ static bool set_member(const char* group, gid_t gid_if_new, const char* user, bo
         seen = true;
         char* members = line; for (int i = 0; i < 3 && members; i++) { members = strchr(members, ':'); if (members) members++; }
         size_t prefix = members ? (size_t)(members - line) : strlen(line);
-        char list[1024] = ""; if (members) snprintf(list, sizeof(list), "%s", members);
         strncat(out, line, prefix); if (!members) strcat(out, ":");
         bool first = true;
-        for (char* s2 = NULL, *m = strtok_r(list, ",", &s2); m; m = strtok_r(NULL, ",", &s2)) if (strcmp(m, user)) { if (!first) strcat(out, ","); strcat(out, m); first = false; }
+        for (char* s2 = NULL, *m = members ? strtok_r(members, ",", &s2) : NULL; m; m = strtok_r(NULL, ",", &s2)) if (strcmp(m, user)) { if (!first) strcat(out, ","); strcat(out, m); first = false; }
         if (member) { if (!first) strcat(out, ","); strcat(out, user); }
         strcat(out, "\n");
     }
@@ -183,10 +208,11 @@ static bool set_member(const char* group, gid_t gid_if_new, const char* user, bo
 }
 static bool remove_from_all_groups(const char* user, const char* own_group) {
     char* old = slurp("/etc/group"); if (!old) return false;
-    char names[64][64]; int n = 0;
-    for (char* save = NULL, *line = strtok_r(old, "\n", &save); line && n < 64; line = strtok_r(NULL, "\n", &save)) { size_t k = strcspn(line, ":"); if (k < 64) { memcpy(names[n], line, k); names[n++][k] = 0; } }
-    free(old); bool ok = true;
-    for (int i = 0; i < n; i++) if (strcmp(names[i], own_group)) ok &= set_member(names[i], 0, user, false);
+    bool ok = true;
+    for (char* save = NULL, *line = strtok_r(old, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        bool named = strstr(line, user) != NULL; line[strcspn(line, ":")] = 0; if (named && strcmp(line, own_group)) ok &= set_member(line, 0, user, false);
+    }
+    free(old);
     char* text = slurp("/etc/group"); char* next = text ? without(text, own_group, NULL) : NULL;
     ok = ok && next && replace("/etc/group", next, 0644, 0); free(text); free(next); return ok;
 }
@@ -195,7 +221,8 @@ static bool remove_from_all_groups(const char* user, const char* own_group) {
 static int writable(void) { return geteuid() == 0 && !faccessat(AT_FDCWD, "/etc/passwd", W_OK, AT_EACCESS) ? 1 : 0; }   /* effective IDs: access() would ask for the caller */
 static int cmd_verify(const char* name) {
     if (read_lines(1)) return fail(AURORA_AUTH_INVALID);
-    int r = checked_verify(name, input[0]); return fail(r);
+    struct aurora_user u; bool own = caller_uid == 0 || (aurora_user_find(name, &u) && u.uid == caller_uid);
+    int r = own ? checked_verify(name, input[0]) : strangers_verify(name, input[0]); return fail(r);
 }
 static int cmd_passwd(const char* name) {
     struct aurora_user me, target; if (read_lines(2) || !caller(&me) || !aurora_user_find(name, &target) || !input[1][0]) return fail(AURORA_AUTH_INVALID);
@@ -216,9 +243,13 @@ static int cmd_useradd(const char* name, const char* full, const char* admin) {
     if (!writable()) return fail(AURORA_AUTH_READONLY);
     if (!lock_accounts()) return fail(AURORA_AUTH_UNAVAILABLE);
     /* no name that a user, a system account or a group has: the account's own group of that name would be the group (sudo, wheel, docker) */
-    char* passwd = slurp("/etc/passwd"); char* groups = slurp("/etc/group"); unsigned uid = passwd ? next_uid(passwd) : 0;
+    char* passwd = slurp("/etc/passwd"); char* groups = slurp("/etc/group"); unsigned uid = passwd && groups ? next_uid(passwd, groups) : 0;
     bool taken = !passwd || !groups || has_line(passwd, name) || has_line(groups, name) || !strcmp(name, "sudo") || !strcmp(name, "wheel"); free(groups);
     if (taken || !uid) { free(passwd); return fail(AURORA_AUTH_INVALID); }
+    /* What an earlier account of this name left is not the new one's: the folder steps aside as /home/NAME.NUMBER. */
+    char home[160], aside[180] = ""; struct stat old; snprintf(home, sizeof(home), "/home/%s", name);
+    if (!lstat(home, &old) && old.st_uid >= 1000 && old.st_uid != uid) snprintf(aside, sizeof(aside), "%s.%u", home, (unsigned)old.st_uid);
+    if (!remember_uid(uid) || (aside[0] && rename(home, aside))) { free(passwd); return fail(AURORA_AUTH_UNAVAILABLE); }
     char hash[512]; if (!aurora_make_hash(input[1], hash, sizeof(hash))) { free(passwd); return fail(AURORA_AUTH_UNAVAILABLE); }
     char line[512]; snprintf(line, sizeof(line), "%s:x:%u:%u:%s:/home/%s:/bin/bash\n", name, uid, uid, full, name);
     char* next = without(passwd, name, line);
@@ -228,7 +259,6 @@ static int cmd_useradd(const char* name, const char* full, const char* admin) {
         char* g2 = group ? without(group, name, add) : NULL; ok = g2 && replace("/etc/group", g2, 0644, 0); free(group); free(g2);
     }
     if (ok && admin[0] == '1') ok = set_member("sudo", 27, name, true);
-    char home[160]; snprintf(home, sizeof(home), "/home/%s", name);
     if (ok && (mkdir(home, 0700) && errno != EEXIST)) ok = false;
     if (ok && chown(home, uid, uid) && geteuid() == 0) ok = false;
     free(passwd); free(next); memset(hash, 0, sizeof(hash)); wipe();
@@ -242,7 +272,7 @@ static int cmd_userdel(const char* name) {
     if (!writable()) return fail(AURORA_AUTH_READONLY);
     if (!lock_accounts()) return fail(AURORA_AUTH_UNAVAILABLE);
     char* passwd = slurp("/etc/passwd"); char* next = passwd ? without(passwd, name, NULL) : NULL;
-    bool ok = next && replace("/etc/passwd", next, 0644, 0) && set_shadow(name, NULL) && remove_from_all_groups(name, name);
+    bool ok = next && remember_uid(target.uid) && replace("/etc/passwd", next, 0644, 0) && set_shadow(name, NULL) && remove_from_all_groups(name, name);
     free(passwd); free(next); wipe();
     if (!ok) return AURORA_AUTH_UNAVAILABLE;
     snprintf(message, sizeof(message), "deleted %s (home kept)\n", name); return AURORA_AUTH_OK;
@@ -252,6 +282,7 @@ static int cmd_admin(const char* name, const char* value) {
     bool on = value[0] == '1'; if (!me.admin || (me.uid == target.uid && !on)) return fail(AURORA_AUTH_DENIED);   /* no removing one's own rights */
     int r = check_caller_password(&me, input[0]); if (r != AURORA_AUTH_OK) return fail(r);
     if (!writable()) return fail(AURORA_AUTH_READONLY);
+    if (on && target.password == AURORA_PW_NONE) return fail(AURORA_AUTH_NO_PASSWORD);   /* every program of such an account would be root without a question */
     if (!lock_accounts() || !set_member("sudo", 27, name, on)) return fail(AURORA_AUTH_UNAVAILABLE);
     wipe(); snprintf(message, sizeof(message), "%s %s an administrator\n", name, on ? "is now" : "is no longer"); return AURORA_AUTH_OK;
 }

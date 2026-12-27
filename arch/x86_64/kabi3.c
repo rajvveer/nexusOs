@@ -332,7 +332,7 @@ static int64_t vmsplice_call(uint64_t fd, uint64_t vectors, uint64_t count, uint
 }
 
 /* ---- statmount / listmount ---- */
-struct mnt_line { uint32_t id, parent, major, minor; char *root, *point, *options, *optional, *type, *source, *super; };
+struct mnt_line { uint32_t id, parent, major, minor; char *root, *point, *options, *optional, *type, *source, *super; int up; bool below; };   /* up, below: listmount */
 static char* field(char** cursor) {   /* next space-separated field (NUL-terminated in place) */
     char* p = *cursor; while (*p == ' ') p++;
     char* start = p; while (*p && *p != ' ' && *p != '\n') p++;
@@ -506,19 +506,18 @@ static int64_t listmount_call(uint64_t request, uint64_t ids, uint64_t count, ui
     uint32_t top = 0;
     if (id == ~0ULL) { for (int i = 0; i < n; i++) { bool has_parent = false; for (int k = 0; k < n; k++) if (k != i && lines[k].id == lines[i].parent) has_parent = true; if (!has_parent) { top = lines[i].id; break; } } }
     else { top = (uint32_t)(id - UNIQUE); bool found = false; for (int i = 0; i < n; i++) if (lines[i].id == top) found = true; if (!found) { result = -2; goto done; } }
+    /* The subtree of `top`, itself included. Each parent is looked up once: with the big lock held 512 mounts must be done quickly. */
+    for (int i = 0; i < n; i++) { lines[i].up = -1; for (int k = 0; k < n; k++) if (k != i && lines[k].id == lines[i].parent) lines[i].up = k; }
+    for (int i = 0; i < n; i++) {
+        int at = i, steps = 0; while (at >= 0 && lines[at].id != top && ++steps <= n) at = lines[at].up;
+        lines[i].below = at >= 0 && lines[at].id == top;
+    }
     bool reverse = flags & 1; uint64_t written = 0, cursor = last ? last - UNIQUE : (reverse ? 0x100000000ULL : 0);
     while (written < count) {
         int best = -1;
         for (int i = 0; i < n; i++) {
             uint32_t v = lines[i].id;
-            if (reverse ? v >= cursor : v <= cursor) continue;
-            bool below = false; uint32_t walk = v;   /* in the subtree of `top` (the mount itself included) */
-            for (int depth = 0; depth < 64; depth++) {
-                if (walk == top) { below = true; break; }
-                uint32_t up = 0; for (int k = 0; k < n; k++) if (lines[k].id == walk) up = lines[k].parent;
-                if (!up || up == walk) break; walk = up;
-            }
-            if (!below) continue;
+            if (!lines[i].below || (reverse ? v >= cursor : v <= cursor)) continue;
             if (best < 0 || (reverse ? v > lines[best].id : v < lines[best].id)) best = i;
         }
         if (best < 0) break;
@@ -534,7 +533,7 @@ done:
 }
 
 /* ---- sysctls: kernel.io_uring_disabled, kernel.io_uring_group (iouring.c), kernel.tainted ---- */
-static uint64_t kernel_tainted;
+extern volatile uint32_t kernel_taint;   /* crashlog.c: an oops, a warning, a soft lockup */
 /* kabi3 round 2: integer sysctls LTP and programs read or set (Linux defaults and proc_dointvec_minmax ranges). */
 static struct { const char* name; int64_t value, min, max; } knobs[] = {
     {"sys/fs/pipe-max-size", 1048576, 4096, 1048576}, {"sys/fs/pipe-user-pages-soft", 16384, 0, 0x7FFFFFFF},
@@ -562,7 +561,7 @@ int kabi3_proc_text(const char* name, char* out, unsigned capacity) {
     char number[24];
     if (!strcmp(name, "sys/kernel/io_uring_disabled")) { number64((uint64_t)iouring_disabled, number); }
     else if (!strcmp(name, "sys/kernel/io_uring_group")) { if (iouring_group < 0) strcpy(number, "-1"); else number64((uint64_t)iouring_group, number); }
-    else if (!strcmp(name, "sys/kernel/tainted")) number64(kernel_tainted, number);   /* taint flags (none set by the kernel itself) */
+    else if (!strcmp(name, "sys/kernel/tainted")) number64(kernel_taint, number);
     else if (kabi3_knob(name) >= 0) number64((uint64_t)kabi3_knob(name), number);
     else if (!strcmp(name, "sys/kernel/printk") || !strcmp(name, "sys/kernel/core_pattern") || !strcmp(name, "sys/kernel/version")) {
         char line[160]; line[0] = 0;
@@ -605,7 +604,7 @@ int64_t kabi3_sysctl_write(const char* name, const char* text) {
     int64_t v; int e = parse_int(text, &v); if (e) return e;
     if (!strcmp(name, "sys/kernel/io_uring_disabled")) { if (v < 0 || v > 2) return -22; iouring_disabled = (int)v; return 0; }
     if (!strcmp(name, "sys/kernel/io_uring_group")) { if (v < -1 || v > 0x7FFFFFFF) return -22; iouring_group = v; return 0; }
-    if (!strcmp(name, "sys/kernel/tainted")) { if (v < 0) return -22; kernel_tainted |= (uint64_t)v; return 0; }   /* bits only add (Linux) */
+    if (!strcmp(name, "sys/kernel/tainted")) { if (v < 0) return -22; __atomic_fetch_or(&kernel_taint, (uint32_t)v, __ATOMIC_RELAXED); return 0; }   /* bits only add (Linux) */
     for (unsigned i = 0; i < sizeof(knobs) / sizeof(knobs[0]); i++)
         if (!strcmp(knobs[i].name, name)) { if (v < knobs[i].min || v > knobs[i].max) return -22; knobs[i].value = v; return 0; }
     return -2;

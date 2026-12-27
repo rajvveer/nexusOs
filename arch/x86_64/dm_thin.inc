@@ -100,8 +100,9 @@ static bool data_resize(struct pool* p, uint64_t blocks) {   /* refs/committed f
 /* ---- reading metadata ---- */
 struct walk { struct pool* p; int error; uint8_t* level[TP_DEPTH]; };
 typedef int (*leaf_fn)(struct walk* w, uint64_t key, const uint8_t* value, void* ctx);
+static int leaf_top(struct walk* w, uint64_t key, const uint8_t* value, void* ctx);
 static int walk_tree(struct walk* w, uint64_t root, uint32_t value_size, unsigned depth, leaf_fn fn, void* ctx, uint64_t low, uint64_t high) {
-    if (depth >= TP_DEPTH || root == 0 || root >= w->p->meta_blocks) return -22;
+    if (depth >= (fn == leaf_top ? 3 : TP_DEPTH) || root == 0 || root >= w->p->meta_blocks) return -22;   /* leaf_top's own walks use the levels from 3 on */
     uint8_t* b = w->level[depth];
     if (!b && !(b = w->level[depth] = (void*)arena_alloc(TP_BLOCK))) return -12;
     if (meta_read(w->p, root, b) < 0) return -5;

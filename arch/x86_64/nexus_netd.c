@@ -21,8 +21,9 @@
  *   WIFI-START IFACE                      -> OK | ERROR <why>
  *   WIFI-CONNECT IFACE SSIDHEX SECURITY [SECRETHEX] [AUTH <password> on the next line] -> as SET
  *   WIFI-FORGET IFACE SSIDHEX [AUTH ...]  -> as SET
- * Hostile input: a request must arrive within 5 s and fit 8 KiB; every value is validated (netcfg_validate, Wi-Fi names
- * and passphrases without quotes/backslashes/control characters, interface names wl[a-z0-9]).
+ * Hostile input: a request must arrive within 5 s and fit 8 KiB, and no other client waits for it (service_clients.h);
+ * every value is validated (netcfg_validate, Wi-Fi names and passphrases without quotes/backslashes/control characters,
+ * interface names wl[a-z0-9]).
  * Log lines "[64] NETD ..." go to the console (never a password or passphrase). */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -47,7 +48,8 @@
 #define BROKER "/run/nexus-polkit.sock"
 #define WPA_DIR "/run/nexus-wpa"
 #define WPA_CONF_FMT "/var/lib/nexus/wpa_supplicant-%s.conf"
-#define REQUEST_MAX 8192
+#define REQUEST_SIZE 8192
+#include "service_clients.h"
 
 static struct netcfg current;
 static unsigned serial;
@@ -66,12 +68,13 @@ static bool broker(const char* line, char* reply, size_t size) {
     close(s); reply[used] = 0; reply[strcspn(reply, "\n")] = 0;
     return used > 0;
 }
-/* 1 authorized, 0 authentication required, -1 denied (why) */
-static int authorize(unsigned uid, const char* password, char* why, size_t size) {
+/* 1 authorized, 0 authentication required, -1 denied (why). c: the client; what the user allowed is remembered for its process */
+static int authorize(int c, unsigned uid, const char* password, char* why, size_t size) {
     if (uid == 0) return 1;
-    char line[400], reply[128];
-    if (password) snprintf(line, sizeof(line), "CHECK %u %s %s\n", uid, NETCFG_ACTION, password);
-    else snprintf(line, sizeof(line), "QUERY %u %s\n", uid, NETCFG_ACTION);
+    char line[400], reply[128]; struct ucred peer; socklen_t length = sizeof(peer);
+    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &length)) { snprintf(why, size, "not-authorized"); return -1; }
+    if (password) snprintf(line, sizeof(line), "CHECK %u:%d %s %s\n", uid, (int)peer.pid, NETCFG_ACTION, password);
+    else snprintf(line, sizeof(line), "QUERY %u:%d %s\n", uid, (int)peer.pid, NETCFG_ACTION);
     bool ok = broker(line, reply, sizeof(reply)); wipe(line, sizeof(line));
     if (!ok) { snprintf(why, size, "no-broker"); return -1; }
     if (!strcmp(reply, "AUTHORIZED")) return 1;
@@ -197,23 +200,8 @@ static void wifi_boot(void) {
 
 /* ---- requests ---- */
 static void reply_text(int c, const char* text) { size_t n = strlen(text); (void)!write(c, text, n); }
-/* The whole request (until the client shuts down its side, or 8 KiB), within 5 s; NUL bytes refused. */
-static int read_request(int c, char* buffer, size_t size) {
-    size_t used = 0; struct timespec start; clock_gettime(CLOCK_MONOTONIC, &start);
-    while (used + 1 < size) {
-        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-        int left = 5000 - (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_nsec - start.tv_nsec) / 1000000);
-        if (left <= 0) return -ETIMEDOUT;
-        struct pollfd p = {c, POLLIN, 0}; int r = poll(&p, 1, left); if (r <= 0) return -ETIMEDOUT;
-        ssize_t n = read(c, buffer + used, size - 1 - used);
-        if (n < 0) return -errno;
-        if (n == 0) break;
-        if (memchr(buffer + used, 0, (size_t)n)) return -EINVAL;
-        used += (size_t)n;
-    }
-    if (used + 1 >= size) return -E2BIG;
-    buffer[used] = 0; return (int)used;
-}
+/* A request is all that the client sends until it shuts down its side; NUL bytes are refused. */
+static int request_end(struct client* k, size_t from, bool last) { return last ? 1 : memchr(k->text + from, 0, k->used - from) ? -EINVAL : 0; }
 static char* next_line(char** cursor) {
     char* line = *cursor; if (!line || !*line) return NULL;
     char* nl = strchr(line, '\n'); if (nl) { *nl = 0; *cursor = nl + 1; } else *cursor = line + strlen(line);
@@ -226,20 +214,17 @@ static const char* auth_line(char** cursor) {
     char* line = next_line(cursor); return line + 5;
 }
 static int gate(int c, unsigned uid, const char* password, const char* what) {   /* replies itself unless authorized */
-    char why[96]; int a = authorize(uid, password, why, sizeof(why));
+    char why[96]; int a = authorize(c, uid, password, why, sizeof(why));
     if (a == 1) return 1;
     char out[160]; snprintf(out, sizeof(out), a == 0 ? "AUTH-REQUIRED\n" : "DENIED %s\n", why); reply_text(c, out);
     printf("[64] NETD %s uid=%u -> %s", what, uid, out); fflush(stdout);
     return 0;
 }
-static void serve(int c) {
-    static char request[REQUEST_MAX];
-    struct ucred peer; socklen_t len = sizeof(peer);
-    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &peer, &len)) return;
-    int got = read_request(c, request, sizeof(request));
-    if (got < 0) { reply_text(c, got == -E2BIG ? "INVALID request too large\n" : got == -ETIMEDOUT ? "INVALID timeout\n" : "INVALID malformed\n");
-                   printf("[64] NETD refused a request uid=%u error=%d\n", (unsigned)peer.uid, got); fflush(stdout); return; }
-    char* cursor = request; char* first = next_line(&cursor);
+static void serve(struct client* k, int state) {
+    int c = k->fd; struct ucred peer = k->peer;
+    if (state < 0) { reply_text(c, state == -E2BIG ? "INVALID request too large\n" : state == -ETIMEDOUT ? "INVALID timeout\n" : "INVALID malformed\n");
+                     printf("[64] NETD refused a request uid=%u error=%d\n", (unsigned)peer.uid, state); fflush(stdout); return; }
+    char* cursor = k->text; char* first = next_line(&cursor);
     char out[600];
     if (!first) { reply_text(c, "INVALID empty\n"); goto done; }
     if (!strcmp(first, "PING")) { reply_text(c, "OK nexus-netd 1\n"); goto done; }
@@ -307,7 +292,7 @@ static void serve(int c) {
     }
     reply_text(c, "INVALID unknown request\n");
 done:
-    wipe(request, sizeof(request));
+    wipe(k->text, sizeof(k->text));
 }
 
 /* Shut Down: the desktop user cannot signal root processes, so Aurora's root phase hands the services the read end of a
@@ -317,10 +302,6 @@ static int lifeline_fd(void) {
     const char* v = getenv("NEXUS_LIFELINE_FD"); int fd = -1;
     if (v && *v) { char* end; long n = strtol(v, &end, 10); if (!*end && n > 2 && n < 1024 && !fcntl((int)n, F_SETFD, FD_CLOEXEC)) fd = (int)n; }
     unsetenv("NEXUS_LIFELINE_FD"); return fd;
-}
-static bool lifeline_ended(int fd, short revents) {
-    if (fd < 0 || !revents) return false;
-    char b; ssize_t n = read(fd, &b, 1); return n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN);
 }
 static void stop_supplicants(void) {
     DIR* d = opendir(WPA_DIR); if (!d) return;
@@ -353,17 +334,9 @@ int main(int argc, char** argv) {
     boot_settings();
     wifi_boot();
     printf("[64] NETD READY pid=%d\n", (int)getpid()); fflush(stdout);
-    for (;;) {
-        while (waitpid(-1, NULL, WNOHANG) > 0) {}
-        struct pollfd p[2] = {{s, POLLIN, 0}, {lifeline, POLLIN, 0}};
-        if (poll(p, lifeline >= 0 ? 2 : 1, 1000) <= 0) continue;
-        if (lifeline_ended(lifeline, p[1].revents)) {
-            stop_supplicants(); close(s); unlink(NETCFG_SOCKET);
-            puts("[64] NETD STOP (the session is shutting down)"); fflush(stdout);
-            return 0;
-        }
-        if (!(p[0].revents & POLLIN)) continue;
-        int c = accept4(s, NULL, NULL, SOCK_CLOEXEC); if (c < 0) continue;
-        serve(c); close(c);
-    }
+    clients_start();
+    while (clients_round(s, lifeline, 1000, serve)) while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    stop_supplicants(); close(s); unlink(NETCFG_SOCKET);
+    puts("[64] NETD STOP (the session is shutting down)"); fflush(stdout);
+    return 0;
 }

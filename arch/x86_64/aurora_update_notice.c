@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include "aurora_conf.h"
 #include "aurora_lock.h"
 #include "aurora_session.h"
 #include "aurora_update.h"
@@ -18,16 +19,15 @@
 static struct wl_event_source* timer; static struct timespec read_at; static ino_t read_inode;
 static char seen[2][200]; static bool seen_known;   /* the last result, the last offer */
 
-static void seen_path(char* out, size_t size, const char* name) { const char* home = getenv("HOME"); snprintf(out, size, "%s/.aurora%s", home && *home ? home : "/home/nexus", name); }
+static void seen_path(char* out, size_t size) { const char* home = getenv("HOME"); snprintf(out, size, "%s/.aurora/update-seen", home && *home ? home : "/home/nexus"); }
 static void seen_load(void) {
-    char path[600], text[512]; seen_known = true; seen_path(path, sizeof(path), "/update-seen"); int fd = open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return;
-    ssize_t n = read(fd, text, sizeof(text) - 1); close(fd); text[n > 0 ? n : 0] = 0; char* second = strchr(text, '\n'); if (!second) return;
-    *second++ = 0; second[strcspn(second, "\n")] = 0; snprintf(seen[0], sizeof(seen[0]), "%s", text); snprintf(seen[1], sizeof(seen[1]), "%s", second);
+    char path[600]; seen_known = true; seen_path(path, sizeof(path)); FILE* f = aurora_conf_read(path); if (!f) return;
+    for (int i = 0; i < 2 && fgets(seen[i], sizeof(seen[i]), f); i++) seen[i][strcspn(seen[i], "\n")] = 0;
+    fclose(f);
 }
 static void seen_save(void) {
-    char path[600], next[600], text[512]; seen_path(path, sizeof(path), ""); mkdir(path, 0700); seen_path(path, sizeof(path), "/update-seen"); seen_path(next, sizeof(next), "/update-seen.new");
-    int fd = open(next, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600), n = snprintf(text, sizeof(text), "%s\n%s\n", seen[0], seen[1]); if (fd < 0) return;
-    bool good = write(fd, text, (size_t)n) == n; if (close(fd) || !good || rename(next, path)) unlink(next);
+    char path[600], text[512]; seen_path(path, sizeof(path)); int n = snprintf(text, sizeof(text), "%s\n%s\n", seen[0], seen[1]);
+    if (!aurora_conf_save(path, text, (size_t)n, true)) perror("aurora: update-seen");
 }
 /* shown once for `key` (which: 0 a result, 1 an offer) */
 static void tell(int which, const char* key, const char* title, const char* text) {

@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
     CHECK(epoll_wait(outer, got, 2, 0) == 0);
     pid_t poker = fork(); CHECK(poker >= 0);
     if (!poker) { usleep(100000); _exit(write(wake[1], "x", 1) == 1 ? 0 : 1); }
-    CHECK(epoll_wait(outer, got, 2, 5000) == 1 && got[0].data.u64 == 9 && (got[0].events & EPOLLIN));
+    CHECK(epoll_wait(outer, got, 2, 60000) == 1 && got[0].data.u64 == 9 && (got[0].events & EPOLLIN));
     CHECK(epoll_wait(outer, got, 2, 0) == 0);                                      /* edge-triggered: reported once */
     CHECK(epoll_wait(inner, got, 2, 0) == 1 && got[0].data.u64 == 7);
     event.events = EPOLLIN; CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, outer, &event) == -1 && errno == ELOOP);  /* cycle */

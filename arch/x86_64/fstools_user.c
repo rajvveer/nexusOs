@@ -69,8 +69,8 @@ static int fuzz(const char* type, const char* image, unsigned rounds) {
     for (unsigned round = 0; round < rounds; round++) {
         memcpy(copy, data, size);
         unsigned flips = 1 + next_random() % 24;
-        for (unsigned i = 0; i < flips; i++) {   /* mostly metadata: the first 2 MiB, sometimes anywhere */
-            size_t span = (next_random() & 3) ? (size < (2u << 20) ? size : (2u << 20)) : size;
+        for (unsigned i = 0; i < flips; i++) {   /* mostly metadata: the first 2 MiB (small images: also the first 128 KiB), sometimes anywhere */
+            size_t near = size <= (16u << 20) && (next_random() & 1) ? 128u << 10 : 2u << 20, span = (next_random() & 3) && near < size ? near : size;
             size_t at = next_random() % span;
             copy[at] = (next_random() & 1) ? (unsigned char)next_random() : (unsigned char)(copy[at] ^ (1u << (next_random() % 8)));
         }
@@ -98,7 +98,19 @@ static int fuzz(const char* type, const char* image, unsigned rounds) {
     printf("[64] FSTOOLS FUZZ PASSED type=%s rounds=%u mounted=%u refused=%u entries=%u bytes=%u\n", type, rounds, mounted, refused, walked, read_bytes);
     fflush(stdout); return 0;
 }
+static uint32_t little(const unsigned char* p, unsigned n) { uint32_t v = 0; while (n--) v = v << 8 | p[n]; return v; }
+/* "circle IMAGE": the first cluster of the root directory of a FAT32 or exFAT image is followed by itself. */
+static int circle(const char* image) {
+    unsigned char b[512]; int fd = open(image, O_RDWR);
+    if (fd < 0 || pread(fd, b, sizeof(b), 0) != (ssize_t)sizeof(b)) { perror(image); return 1; }
+    int ex = !memcmp(b + 3, "EXFAT   ", 8);
+    uint64_t sector = ex ? 1u << b[108] : little(b + 11, 2), fat = sector * (ex ? little(b + 80, 4) : little(b + 14, 2)), length = sector * (ex ? little(b + 84, 4) : little(b + 36, 4));
+    uint32_t root = ex ? little(b + 96, 4) : little(b + 44, 4);
+    for (unsigned i = 0; i < (ex ? 1u : b[16]); i++) if (pwrite(fd, &root, 4, (off_t)(fat + i * length + root * 4ULL)) != 4) { perror("circle"); return 1; }
+    return close(fd) != 0;
+}
 int main(int argc, char** argv) {
+    if (argc == 3 && !strcmp(argv[1], "circle")) return circle(argv[2]);
     /* "fstools-root rename FROM TO": rename(2) itself (coreutils mv refuses a case-only rename as "the same file",
      * as on Linux vfat, after renameat2(RENAME_NOREPLACE) said EEXIST) */
     if (argc == 4 && !strcmp(argv[1], "rename")) { if (rename(argv[2], argv[3])) { perror("rename"); return 1; } return 0; }

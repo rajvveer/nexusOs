@@ -9,9 +9,11 @@
  * direct-access LUN becomes a block device sdX (blockdev.c block_hot_add: partitions, /dev, uevents).
  *
  * I/O runs in whatever context calls the block layer (kernel lock held, any CPU): transfers are queued and
- * waited for while usb_drive() processes events and runs the worker (so hot-plug proceeds meanwhile). Stalls,
+ * waited for while usb_drive() processes events and runs the worker (so hot-plug proceeds meanwhile); a task
+ * sleeps without the kernel lock when the answer takes longer (io_step). Stalls,
  * timeouts and protocol errors are recovered by the worker (xHC endpoint reset + Set TR Dequeue, CLEAR_FEATURE
  * (ENDPOINT_HALT), Bulk-Only Mass Storage Reset): the I/O path requests it and drives the worker until done.
+ * No request returns while the controller still holds a transfer on its buffer (finish).
  * Surprise removal: the worker detaches the device (port change), waiters return ENODEV, the block devices are
  * hot-removed; memory lives until the last block device reference is gone. Removable-media LUNs are polled
  * (TEST UNIT READY every 2 s) for medium insertion/removal. */
@@ -76,21 +78,37 @@ static void st_release(void* context) {
     ustor_free(st);
 }
 static bool st_gone(void* context) { return ((struct ustor*)context)->gone; }
-static void spin_drive(uint64_t until) {
-    while (native_clock_ns() < until) { usb_drive(); for (unsigned i = 0; i < 64; i++) __asm__ volatile("pause"); }
+
+/* ---- waits ----
+ * The worker yields (usb_sleep). Any other context lets events and the worker go on and polls for as long as a healthy
+ * device needs for one transfer; then a task sleeps without the kernel lock (blockio.c) until a transfer completes or
+ * the next tick, so that a device that does not answer holds up only those who want a disk. */
+#define SPIN_NS 500000ULL
+#define TASKLESS_NS 10000000000ULL        /* the boot CPU's own disk work cannot sleep: a shorter patience */
+extern volatile bool block_poll_only;     /* crashlog.c: a panic record is being written (no sleeps) */
+static bool serve_recoveries(void);
+static void io_step(uint64_t begin) {
+    if (native_clock_ns() - begin < SPIN_NS || block_poll_only || !block_io_sleep()) for (unsigned i = 0; i < 16; i++) __asm__ volatile("pause");
+    usb_drive();
 }
 static void st_sleep(void* context, uint64_t ns) {
     (void)context;
-    if (usb_in_worker()) usb_sleep(ns); else spin_drive(native_clock_ns() + ns);
+    if (usb_in_worker()) { usb_sleep(ns); return; }
+    for (uint64_t begin = native_clock_ns(); native_clock_ns() - begin < ns; ) io_step(begin);
+}
+static uint64_t command_deadline(const struct scsi_command* c) {
+    bool taskless = !usb_in_worker() && !cpu_self()->task;
+    return native_clock_ns() + (taskless && c->timeout_ns > TASKLESS_NS ? TASKLESS_NS : c->timeout_ns);
 }
 
 /* ---- transfers ---- */
 static int wait_transfer(struct ustor* st, struct usb_bulk_transfer* t, uint64_t deadline) {
+    uint64_t begin = native_clock_ns();
     while (!t->done) {
         if (st->gone) return -19;
         if (native_clock_ns() >= deadline) return -110;
-        if (usb_in_worker()) usb_sleep(0);
-        else { usb_drive(); for (unsigned i = 0; i < 16; i++) __asm__ volatile("pause"); }
+        if (usb_in_worker()) { serve_recoveries(); usb_sleep(0); }   /* another disk's request may wait for the worker */
+        else io_step(begin);
     }
     switch (t->code) {
     case 1: case 13: return (int)t->actual;     /* success, short packet */
@@ -132,26 +150,45 @@ static int recover(struct ustor* st, unsigned what) {
     if (st->gone) return -19;
     if (usb_in_worker()) return do_recover(st, what);
     st->recover |= what; st->recovering = true; usb_worker_kick();
-    uint64_t deadline = native_clock_ns() + 20000000000ULL;
+    uint64_t begin = native_clock_ns();
     while (st->recovering && !st->gone) {
-        if (native_clock_ns() >= deadline) { log_storage(st, "endpoint recovery timed out"); return -110; }
-        usb_drive(); for (unsigned i = 0; i < 64; i++) __asm__ volatile("pause");
+        if (native_clock_ns() - begin >= 20000000000ULL) { log_storage(st, "endpoint recovery timed out"); return -110; }
+        io_step(begin);
     }
     return st->gone ? -19 : st->recover_result;
 }
+/* Worker: the recoveries that requests outside the worker wait for. */
+static bool serve_recoveries(void) {
+    bool work = false;
+    for (unsigned i = 0; i < MAX_STORAGE; i++) {
+        struct ustor* st = storages[i];
+        if (!st || !st->recovering) continue;
+        unsigned what = st->recover; st->recover = 0;
+        st->recover_result = do_recover(st, what);
+        st->recovering = false; work = true; block_io_completed();
+    }
+    return work;
+}
 static int lock(struct ustor* st) {
+    uint64_t begin = native_clock_ns();
     while (st->busy) {
         if (st->gone) return -19;
-        if (usb_in_worker()) usb_sleep(0); else { usb_drive(); __asm__ volatile("pause"); }
+        if (usb_in_worker()) { serve_recoveries(); usb_sleep(0); } else io_step(begin);   /* its holder may wait for a recovery */
     }
     if (st->gone) return -19;
     st->busy = true; return 0;
 }
-static void unlock(struct ustor* st) { st->busy = false; }
+/* The end of every request. After an error, a time-out or a failed recovery a transfer may still be queued: it ends here,
+ * before the caller has its buffer back. (Once st->gone is set the worker has stopped the whole device.) */
+static int finish(struct ustor* st, int result) {
+    struct usb_bulk* pipes[ROLES] = {st->in, st->out, st->command, st->status};
+    for (unsigned i = 0; i < ROLES && !st->gone; i++) if (pipes[i]) xhci_bulk_stop(pipes[i]);
+    st->busy = false; return result;
+}
 
 /* ---- Bulk-Only Transport ---- */
 static int bot_command(struct ustor* st, unsigned lun, struct scsi_command* c, bool sense_request) {
-    uint64_t deadline = native_clock_ns() + c->timeout_ns;
+    uint64_t deadline = command_deadline(c);
     uint8_t *cbw = st->small, *csw = st->small + 64;
     uint32_t tag = ++st->tag;
     memset(cbw, 0, 32);
@@ -204,14 +241,12 @@ static int bot_command(struct ustor* st, unsigned lun, struct scsi_command* c, b
 static int bot_execute(void* context, unsigned lun, struct scsi_command* c) {
     struct ustor* st = context;
     int r = lock(st); if (r) return r;
-    r = bot_command(st, lun, c, false);
-    unlock(st); return r;
+    return finish(st, bot_command(st, lun, c, false));
 }
 static int bot_reset(void* context, unsigned lun) {
     (void)lun; struct ustor* st = context;
     int r = lock(st); if (r) return r;
-    r = recover(st, RECOVER_BOT_RESET);
-    unlock(st); return r;
+    return finish(st, recover(st, RECOVER_BOT_RESET));
 }
 
 /* ---- USB Attached SCSI ---- */
@@ -229,7 +264,7 @@ static int uas_status(struct ustor* st, const uint8_t* iu, int length, uint16_t 
     return -71;
 }
 static int uas_command(struct ustor* st, unsigned lun, struct scsi_command* c) {
-    uint64_t deadline = native_clock_ns() + c->timeout_ns;
+    uint64_t deadline = command_deadline(c);
     const uint16_t tag = 1;
     uint8_t *iu = st->small, *status = st->small + 256;
     if (c->length > DMA_BYTES || c->cdb_length > 16) return -22;
@@ -291,14 +326,12 @@ failed:
 static int uas_execute(void* context, unsigned lun, struct scsi_command* c) {
     struct ustor* st = context;
     int r = lock(st); if (r) return r;
-    r = uas_command(st, lun, c);
-    unlock(st); return r;
+    return finish(st, uas_command(st, lun, c));
 }
 static int uas_reset(void* context, unsigned lun) {
     (void)lun; struct ustor* st = context;
     int r = lock(st); if (r) return r;
-    r = recover(st, RECOVER_PIPES);
-    unlock(st); return r;
+    return finish(st, recover(st, RECOVER_PIPES));
 }
 static void st_changed(void* context) { (void)context; usb_worker_kick(); }   /* an ejected unit: usbstorage_service removes it */
 static const struct scsi_transport bot_transport = {bot_execute, bot_reset, st_gone, st_sleep, st_retain, st_release, DMA_BYTES, st_changed};
@@ -350,7 +383,9 @@ static struct usb_bulk* setup_pipe(struct usb_device* device, const struct endpo
     b->dci = (uint8_t)((e->address & 15) * 2 + (b->in ? 1 : 0));
     b->max_packet = e->max_packet & 0x7FF;
     b->burst = device->speed >= USB_SPEED_SUPER ? (e->burst > 15 ? 15 : e->burst) : 0;
-    if (!b->dci || !xhci_bulk_init(b, streams)) return NULL;
+    if (b->dci < 2) return NULL;                                                          /* endpoint 0 */
+    for (unsigned i = 0; i < device->bulk_count; i++) if (device->bulk[i].dci == b->dci) return NULL;   /* one endpoint for two pipes */
+    if (!xhci_bulk_init(b, streams)) return NULL;
     device->bulk_count++;
     return b;
 }
@@ -480,12 +515,7 @@ failed:
     st_release(st);
     return false;
 }
-void usbstorage_detach(struct usb_device* device) {
-    for (unsigned b = 0; b < device->bulk_count && b < USB_MAX_BULK; b++)
-        for (unsigned s = 0; s < USB_BULK_STREAMS; s++) {
-            struct usb_bulk_ring* ring = &device->bulk[b].rings[s];
-            if (ring->active) { ring->active->code = 26; ring->active->done = true; ring->active = NULL; }
-        }
+void usbstorage_detach(struct usb_device* device) {   /* its transfers are over (usb.c release_classes) */
     struct ustor* st = device->class_state[0];
     if (!st) return;
     st->gone = true; st->device = NULL; device->class_state[0] = NULL;
@@ -500,14 +530,7 @@ void usbstorage_detach(struct usb_device* device) {
 }
 /* Worker: requested endpoint recovery, then medium polling of removable logical units. */
 bool usbstorage_service(void) {
-    bool work = false;
-    for (unsigned i = 0; i < MAX_STORAGE; i++) {
-        struct ustor* st = storages[i];
-        if (!st || !st->recovering) continue;
-        unsigned what = st->recover; st->recover = 0;
-        st->recover_result = do_recover(st, what);
-        st->recovering = false; work = true;
-    }
+    bool work = serve_recoveries();
     for (unsigned i = 0; i < MAX_STORAGE; i++) {   /* ejected fixed-medium units leave (power-off) */
         struct ustor* st = storages[i];
         if (!st || st->gone || st->busy) continue;

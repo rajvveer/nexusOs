@@ -180,6 +180,19 @@ static void session_changes(void) {   /* uid 1000, administrator with a password
     CHECK(!has_address("10.0.2.77"));
     printf("[64] NETD TEST PASS authorization: AUTH-REQUIRED, wrong password DENIED, broker-authorized change applied and kept 5 min\n");
 }
+static void other_program(void) {   /* uid 1000: what the user allowed session_changes()'s process a moment ago is not this one's */
+    char reply[256], line[100]; CHECK(netd("SET\ndhcp=1\nEND\n", reply, sizeof(reply)) && !strcmp(reply, "AUTH-REQUIRED"));
+    CHECK(broker("QUERY 1000 org.nexus.network.configure\n", reply, sizeof(reply)) && !strcmp(reply, "CHALLENGE"));
+    /* a dialog names the program that started it */
+    snprintf(line, sizeof(line), "CHECK 1000:%d org.nexus.network.configure " NEXUS_PW "\n", (int)getpid()); fflush(stdout);
+    pid_t dialog = fork(); if (!dialog) _exit(broker(line, reply, sizeof(reply)) && !strcmp(reply, "AUTHORIZED") ? 0 : 1);
+    int status = 1; CHECK(waitpid(dialog, &status, 0) == dialog && !status);
+    CHECK(netd("SET\ndhcp=1\nEND\n", reply, sizeof(reply)) && starts(reply, "OK"));
+    pid_t child = fork(); if (!child) _exit(netd("SET\ndhcp=1\nEND\n", reply, sizeof(reply)) && !strcmp(reply, "AUTH-REQUIRED") ? 0 : 1);
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    CHECK(broker("QUERY 1000:1 org.nexus.network.configure\n", reply, sizeof(reply)) && !strcmp(reply, "CHALLENGE"));   /* root's process */
+    printf("[64] NETD TEST PASS an authorization is kept for the program that asked, not for others of the same user\n");
+}
 static void hostile_netd(void) {   /* uid 1000 */
     char reply[512];
     CHECK(netd("SET\nbogus=1\nEND\n", reply, sizeof(reply)) && starts(reply, "INVALID bogus"));
@@ -205,11 +218,11 @@ static void hostile_netd(void) {   /* uid 1000 */
     CHECK(netd("WIFI-CONNECT wlan9 zz WPA2 3132333435363738\n", reply, sizeof(reply)) && starts(reply, "INVALID"));
     CHECK(netd("WIFI-CONNECT eth0 41 Open\n", reply, sizeof(reply)) && starts(reply, "INVALID"));
     CHECK(netd("WIFI-START ../x\n", reply, sizeof(reply)) && starts(reply, "INVALID"));
-    /* a stalled client: netd gives up on it after 5 s and serves the next one */
+    /* a stalled client: netd gives up on it after 5 s, and the next one does not wait for that */
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_un a = {.sun_family = AF_UNIX}; strcpy(a.sun_path, "/run/nexus-netd.sock");
     CHECK(s >= 0 && !connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, "SE", 2) == 2);
     time_t t0 = time(NULL); CHECK(netd("PING\n", reply, sizeof(reply)) && starts(reply, "OK"));
-    CHECK(time(NULL) - t0 <= 12);
+    CHECK(time(NULL) - t0 <= 3);
     char r2[64] = ""; ssize_t n = read(s, r2, sizeof(r2) - 1); CHECK(n > 0 && starts(r2, "INVALID timeout")); close(s);
     for (int i = 0; i < 100; i++) { s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (!connect(s, (struct sockaddr*)&a, sizeof(a))) (void)!write(s, "PING\n", 5); close(s); }
     CHECK(netd("PING\n", reply, sizeof(reply)) && starts(reply, "OK"));
@@ -218,7 +231,8 @@ static void hostile_netd(void) {   /* uid 1000 */
 static void hostile_broker(void) {   /* uid 1000 */
     char reply[256];
     const char* bad[] = {"QUERY -1 org.nexus.policy.query\n", "QUERY 1000\n", "QUERY 99999999999 org.nexus.policy.query\n", "QUERY 1000 org/nexus/x\n",
-                         "QUERY 1000 org.nexus.policy.query extra\n", "QUERY  1000 org.nexus.policy.query\n", "check 1000 org.nexus.policy.query\n", "\n"};
+                         "QUERY 1000 org.nexus.policy.query extra\n", "QUERY  1000 org.nexus.policy.query\n", "check 1000 org.nexus.policy.query\n", "\n",
+                         "QUERY 1000: org.nexus.policy.query\n", "QUERY 1000:0 org.nexus.policy.query\n", "QUERY 1000:x org.nexus.policy.query\n", "QUERY :1 org.nexus.policy.query\n"};
     for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); i++) CHECK(broker(bad[i], reply, sizeof(reply)) && starts(reply, "DENIED malformed"));
     char longpw[400]; memset(longpw, 'p', sizeof(longpw)); memcpy(longpw, "CHECK 1000 org.nexus.network.configure ", 39); longpw[sizeof(longpw) - 2] = '\n'; longpw[sizeof(longpw) - 1] = 0;
     CHECK(broker(longpw, reply, sizeof(reply)) && starts(reply, "DENIED malformed"));
@@ -229,7 +243,7 @@ static void hostile_broker(void) {   /* uid 1000 */
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_un a = {.sun_family = AF_UNIX}; strcpy(a.sun_path, "/run/nexus-polkit.sock");
     CHECK(s >= 0 && !connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, "QUERY 10", 8) == 8);
     time_t t0 = time(NULL); CHECK(broker("QUERY 1000 org.nexus.policy.query\n", reply, sizeof(reply)) && !strcmp(reply, "AUTHORIZED"));
-    CHECK(time(NULL) - t0 <= 12); close(s);
+    CHECK(time(NULL) - t0 <= 3); close(s);
     printf("[64] NETD TEST PASS hostile broker requests: malformed, another subject, unknown action, stalled client, garbage\n");
 }
 static void non_admin(void) {   /* uid 1001 */
@@ -267,6 +281,7 @@ int main(void) {
     whole_reply = false; printf("[64] NETD TEST PASS the settings in the session's own folder are not taken over\n");
     CHECK(as_user(1000, unprivileged_network) == 0);
     CHECK(as_user(1000, session_changes) == 0);
+    CHECK(as_user(1000, other_program) == 0);
     CHECK(as_user(1000, hostile_netd) == 0);
     CHECK(as_user(1000, hostile_broker) == 0);
     CHECK(as_user(1001, non_admin) == 0);

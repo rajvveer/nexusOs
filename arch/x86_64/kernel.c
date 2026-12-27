@@ -408,12 +408,14 @@ struct vm_area;
 struct address_space {
     struct address_space* next; struct vm_area* maps;
     uint64_t root, map_hint, brk, brk_floor; unsigned references; bool dumpable;
+    uint8_t mdwe; uint32_t membarrier; /* PR_SET_MDWE bits, membarrier(2) registrations (kabi3x.c) */
     struct vm_area* lookup_hint; /* last VMA found (cleared when that VMA is released) */
     struct vm_area* retired; unsigned retired_count; /* lock3b: VMAs an unlocked mprotect merged away (vm_nobkl.inc), freed by areas_reap */
     volatile int vm_lock; /* maps, lookup_hint and the user page tables (see space_lock_task) */
     uint64_t arg_start, arg_end, env_start, env_end; /* argv/envp strings on the initial stack (/proc/pid/cmdline) */
     uint64_t auxv_start, auxv_end;                   /* app3b: the auxiliary vector on the initial stack (/proc/pid/auxv) */
     bool lock_future, lock_onfault; /* mlockall MCL_FUTURE [MCL_ONFAULT]: new mappings are locked (Linux def_flags) */
+    uint64_t image; bool touched;   /* space_image(): a number no other space ever has; another process had a way into it */
 };
 static struct address_space kernel_space, *spaces, *active_space = &kernel_space;
 #define process_root (active_space->root)
@@ -530,6 +532,11 @@ static struct vm_area* space_area(struct address_space* space, uint64_t address)
 }
 static struct vm_area* area_find(uint64_t address) { return space_area(active_space, address); }
 static bool data_mapping(unsigned prot, bool shared, bool stack) { return (prot & 2) && !shared && !stack; }
+/* Linux map_deny_write_exec: with PR_SET_MDWE no mapping is writable and executable, and none becomes executable that was
+ * not (old: a new mapping's own protection). */
+static bool exec_denied(const struct address_space* space, unsigned old, uint64_t prot) {
+    return (space->mdwe & 1) && (prot & 4) && ((prot & 2) || !(old & 4));
+}
 static bool memory_growth(uint64_t total_removed, uint64_t total_added, uint64_t data_removed, uint64_t data_added) {
     bool grows = total_added > total_removed, data_grows = data_added > data_removed;
     uint64_t span = USER_END - USER_START;
@@ -657,12 +664,16 @@ static int area_unmap(uint64_t start, uint64_t end) {
     int error = sync_mappings(start, end); if (error) return error;
     if (!area_split(start) || !area_split(end)) return -12;
     space_zap(active_space, start, end, true);
-    struct vm_area** link = &areas;
-    while (*link && (*link)->start < end) {   /* (sorted by address) */
+    /* All of them leave the list before the first one is released: the last user of an unlinked file waits for the disk
+     * or for a FUSE daemon, and other threads of the program change the list meanwhile. */
+    struct vm_area* gone = NULL;
+    for (struct vm_area** link = &areas; *link && (*link)->start < end;) {   /* (sorted by address) */
         struct vm_area* a = *link;
-        if (a->start >= start && a->end <= end) { *link = a->next; area_release(a); }
-        else link = &a->next;
+        if (a->start < start || a->end > end) { link = &a->next; continue; }
+        *link = a->next; a->next = gone; gone = a;
+        if (active_space->lookup_hint == a) active_space->lookup_hint = NULL;
     }
+    while (gone) { struct vm_area* a = gone; gone = a->next; area_release(a); }
     return 0;
 }
 static bool page_file_read(fat32_file_t* file, uint32_t offset, uint32_t count, void* output) {
@@ -694,6 +705,7 @@ static bool page_resolve_once(uint64_t address, bool write, bool execute, uint64
             __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
         }
         if (write && (*slot & FILE_WRITE) && a->memory && a->shared) {
+            int waited = memory_file_daemon_throttle(a->memory); if (waited) return waited > 0;
             memory_file_dirty(a->memory, (a->offset + va - a->start) / PAGE);
             *slot = (*slot | WRITE) & ~FILE_WRITE;
             __asm__ volatile("invlpg (%0)" :: "r"(va) : "memory"); return true;
@@ -721,6 +733,7 @@ static bool page_resolve_once(uint64_t address, bool write, bool execute, uint64
     bool partial_image_page = a->image_segment && (offset < a->image_begin || offset + PAGE > a->image_end);
     if (a->memory && !partial_image_page) {
         if (offset >= a->memory->size) return false;
+        if (write && a->shared) { int waited = memory_file_daemon_throttle(a->memory); if (waited) return waited > 0; }
         uint64_t yields = task_yields(); struct memory_file* file = a->memory;
         memory_file_retain(file);   /* the read may wait for a FUSE daemon, and another thread may unmap the area meanwhile */
         uint64_t backing = memory_file_page(file, offset / PAGE, true); bool failed = !backing && memory_file_read_failed();
@@ -885,7 +898,7 @@ bool user_touch(uint64_t a, uint64_t n, bool write) {
         for (unsigned attempt = 0; ; attempt++) {
             uint64_t need = PRESENT | USER | (write ? WRITE : 0), *slot = pte(process_root, page, false);
             if (slot && (*slot & need) == need) break;
-            if (attempt == 4096 || task_exiting() || !page_resolve(page, write, false)) return false;
+            if (attempt == 4096 || task_exiting() || signals_fatal_pending() || !page_resolve(page, write, false)) return false;
         }
     return true;
 }
@@ -933,6 +946,9 @@ static void touch_arguments(const struct registers* r) {
     case 299: case 307:   /* recvmmsg, sendmmsg */
         for (uint64_t i = 0; i < (uint32_t)r->rdx && i < 32; i++) touch_message(r->rsi + i * 64, r->rax == 299);
         return;
+    case 9: case 10: case 11: case 12: case 25: case 26: case 28: case 30: case 67: case 149: case 150: case 216: case 325: case 329:
+        return;   /* mmap, mprotect, munmap, brk, mremap, msync, madvise, shmat, shmdt, mlock...: a place, nothing there is used (and it may be a FUSE daemon's) */
+    case 27: touch_range(r->rdx, (r->rsi + PAGE - 1) / PAGE, true); return;      /* mincore */
     }
     const uint64_t arguments[6] = {r->rdi, r->rsi, r->rdx, r->r10, r->r8, r->r9};
     for (unsigned i = 0; i < 6; i++)   /* what looks like an address: its page, and the next one for a structure at the end */
@@ -1053,9 +1069,7 @@ uint64_t space_virtual_bytes(struct address_space* space, uint64_t* stack, uint6
     return total;
 }
 /* One /proc/pid/maps line for the VMA at `index`; 0 past the last VMA. */
-int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity) {
-    struct vm_area* a = space->maps; while (a && index--) a = a->next;
-    if (!a) return 0;
+static int map_line(struct address_space* space, struct vm_area* a, char* line, unsigned capacity) {   /* (capacity: at least 128) */
     static const char digits[] = "0123456789abcdef";
     char text[FAT32_PATH_MAX + 128]; unsigned n = 0;
     uint64_t values[3] = {a->start, a->end, a->offset};
@@ -1075,16 +1089,28 @@ int space_map_line(struct address_space* space, uint64_t index, char* line, unsi
     const char* name = a->path[0] ? filesystem_visible_path(a->path) : a->stack ? "[stack]" : a->start == VDSO_ADDRESS ? "[vdso]" :
                        a->start >= space->brk_floor && a->end <= ((space->brk + PAGE - 1) & ~(PAGE - 1)) && a->end > space->brk_floor ? "[heap]" : "";
     if (name[0]) { while (n < 73) text[n++] = ' '; }
-    unsigned size = strlen(name); if (n + size + 2 > sizeof(text)) size = sizeof(text) - n - 2;
-    memcpy(text + n, name, size); n += size; text[n++] = '\n';
-    if (n > capacity) return -36;
-    memcpy(line, text, n); return (int)n;
+    for (unsigned most = (capacity < sizeof(text) ? capacity : sizeof(text)) - 1; *name && n < most; name++) {   /* cut to fit; a line break in a name as Linux writes it */
+        if (*name != '\n') text[n++] = *name; else if (n + 4 <= most) { memcpy(text + n, "\\012", 4); n += 4; }
+    }
+    text[n++] = '\n'; memcpy(line, text, n); return (int)n;
 }
+int space_map_line(struct address_space* space, uint64_t index, char* line, unsigned capacity) {
+    struct vm_area* a = space->maps; while (a && index--) a = a->next;
+    return a ? map_line(space, a, line, capacity) : 0;
+}
+int space_map_line_at(struct address_space* space, uint64_t address, char* line, unsigned capacity) {   /* crashlog.c: the mapping that holds address */
+    struct vm_area* a = space_area(space, address); return a ? map_line(space, a, line, capacity) : 0;
+}
+bool space_executable(struct address_space* space, uint64_t address) { struct vm_area* a = space_area(space, address); return a && (a->prot & 4); }
 uint64_t space_root(struct address_space* space) { return space ? space->root : 0; }   /* membarrier (kabi3x.c) */
+uint32_t* space_membarrier(struct address_space* space) { return &space->membarrier; }
+uint8_t* space_mdwe(struct address_space* space) { return &space->mdwe; }
 uint64_t space_resident_pages(struct address_space* space) { return space && space != &kernel_space ? present_pages(space->root, 3, 0) : 0; }
 struct address_space* space_current(void) { return active_space; }
 bool space_dumpable(struct address_space* space) { return space->dumpable; }
 void space_set_dumpable(struct address_space* space, bool dumpable) { space->dumpable = dumpable; }
+uint64_t space_image(struct address_space* space) { return space && !space->touched ? space->image : 0; }
+void space_touch(struct address_space* space) { if (space && space != &kernel_space) space->touched = true; }
 static void cr3_load(struct address_space* space) {
     set_cr3(space->root); cpu_self()->loaded_space = space;
 }
@@ -1136,8 +1162,10 @@ static struct address_space* space_create(void) {
     struct address_space* space = (void*)page_alloc(); if (!space) return NULL;
     space->root = frame_alloc();
     if (!space->root) { page_free((uint64_t)space); return NULL; }
+    space->mdwe = active_space->mdwe & 2 ? 0 : active_space->mdwe;   /* over fork and execve, unless PR_MDWE_NO_INHERIT */
     /* Lower half (user) starts empty; kernel entries 256-511 are shared (all exist before the first space). */
     memcpy((uint64_t*)phys_to_virt(space->root) + 256, boot_pml4 + 256, PAGE / 2);
+    static uint64_t images; space->image = ++images;
     space->references = 1; space->dumpable = true; space->next = spaces; spaces = space; return space;
 }
 void space_retain(struct address_space* space) {
@@ -1190,9 +1218,10 @@ struct address_space* space_clone(struct address_space* source) {
     if (!source || source == &kernel_space) return NULL;
     struct address_space* child = space_create(); if (!child) return NULL;
     child->map_hint = source->map_hint; child->brk = source->brk; child->brk_floor = source->brk_floor;
+    child->membarrier = source->membarrier;
     child->arg_start = source->arg_start; child->arg_end = source->arg_end; child->env_start = source->env_start; child->env_end = source->env_end;
     child->auxv_start = source->auxv_start; child->auxv_end = source->auxv_end;   /* app3b */
-    child->dumpable = source->dumpable;
+    child->dumpable = source->dumpable; child->touched = source->touched;
     if (!segments_space_clone(source, child)) { space_release(child); return NULL; } /* fork copies the LDT */
     struct vm_area** tail = &child->maps;
     for (struct vm_area* a = source->maps; a; a = a->next) {
@@ -1297,6 +1326,7 @@ struct open_file {
                                                          * is given out again names nobody), and the kernel's real and effective user
                                                          * ID of the caller who said so (Linux fown_struct) */
     uint8_t owner_type, owner_signal, rw_hint;   /* kabi3: 1 thread, 2 process, 3 group; F_SETSIG, F_SET_RW_HINT (kept) */
+    uint8_t user;            /* user_records[] */
     uint16_t socket_mode;   /* fchmod of a socket: 0100000 | mode, 0 as created (0777) */
     char path[FAT32_PATH_MAX];
 };
@@ -1449,6 +1479,18 @@ int fd_description_path(struct open_file* f, char* result, unsigned capacity) {
     unsigned size = strlen(text); if (size >= capacity) return -36;
     memcpy(result, text, size + 1); return (int)size;
 }
+/* Each record of `files` (a description, or a descriptor that shares one) is a page, so their number is limited: without
+ * CAP_SYS_ADMIN to fs.file-max, a tenth of the memory (Linux files_init), and one user to half of that, so that nobody can
+ * leave the others without descriptors. ENFILE above it. */
+static uint32_t file_records, user_records[256];   /* the second by the low byte of the real user id */
+static bool prune_pending; static void descriptors_prune(void);
+uint64_t fd_records_max(void) { return memory_total_pages() / 10; }
+static bool descriptor_room(void) {
+    uint64_t limit = fd_records_max(); if (file_records < limit / 2) return true;
+    if (prune_pending) descriptors_prune();   /* closed ones still count */
+    return (file_records < limit && user_records[(uint8_t)credentials_kernel_id(credentials_current(), false, 0)] < limit / 2) ||
+           credentials_capable(credentials_current(), NULL, 21);
+}
 static struct open_file* descriptor_new(int number) {
     if (!active_descriptors) panic("descriptor allocation without table");
     struct descriptor_table* table = active_descriptors;
@@ -1461,6 +1503,7 @@ static struct open_file* descriptor_new(int number) {
     /* (dead descriptions are freed by descriptors_prune: a walk over all of them for one to reuse cost O(n) per call) */
     struct open_file* f = (void*)page_alloc(); if (!f) return NULL;
     memset(f, 0, sizeof(*f)); f->next = files; files = f;
+    f->user = (uint8_t)credentials_kernel_id(credentials_current(), false, 0); file_records++; user_records[f->user]++;
     f->fd = number; f->open = true; f->references = 1; f->id = ++descriptor_id; f->table = table;
     if ((unsigned)number < FD_INDEX_SLOTS) table->slots[number] = f; else table->big[number - FD_INDEX_SLOTS] = f;
     f->owner_uid = credentials_kernel_id(credentials_current(), false, 1); f->owner_gid = credentials_kernel_id(credentials_current(), true, 1);
@@ -1468,7 +1511,8 @@ static struct open_file* descriptor_new(int number) {
 }
 static int unused_descriptor_until(int minimum, uint64_t limit) {
     if (minimum < 0) return -22;
-    if (limit > 0x80000000ULL) limit = 0x80000000ULL;
+    if (limit >= 0x80000000ULL) limit = 0x80000000ULL;   /* (the kernel's own: a new working directory) */
+    else if (!descriptor_room()) return -23;
     for (uint64_t number = (unsigned)minimum; number < limit; number++) if (!descriptor_get(number)) return (int)number;
     return -24;
 }
@@ -1623,6 +1667,7 @@ void fd_release(struct open_file* f) {
 void fd_mark(struct open_file* f) { f->reachable = true; }
 static void descriptors_collect(void) {
     /* Only sockets can hold descriptors in flight, so only sockets can form unreachable cycles. */
+again:
     if (!socket_descs) return;
     for (struct open_file* s = socket_descs; s; s = s->sk_next) s->reachable = s->scanned = false;
     for (struct open_file* f = files; f; f = f->next) {
@@ -1641,7 +1686,8 @@ static void descriptors_collect(void) {
         struct open_file* garbage = NULL;
         for (struct open_file* s = socket_descs; s; s = s->sk_next) if (s->references && !s->reachable) { garbage = s; break; }
         if (!garbage) break;
-        garbage->reachable = true; ipc_discard(garbage->socket);
+        uint64_t yields = task_yields(); garbage->reachable = true; ipc_discard(garbage->socket);
+        if (task_yields() != yields) goto again;   /* the last reference of a file in flight waited for the disk: sockets made meanwhile carry no mark yet */
     }
 }
 static void descriptors_prune(void) {
@@ -1649,7 +1695,7 @@ static void descriptors_prune(void) {
     struct open_file** link = &files;
     while (*link) {
         struct open_file* f = *link;
-        if (!f->open && !f->references && !f->releasing) { *link = f->next; page_free((uint64_t)f); }
+        if (!f->open && !f->references && !f->releasing) { *link = f->next; file_records--; user_records[f->user]--; page_free((uint64_t)f); }
         else link = &f->next;
     }
 }
@@ -1669,12 +1715,14 @@ void fd_unpin(struct open_file* f) {
 static int descriptor_close(struct open_file* entry) {
     if (!entry || !entry->open) return -9;
     struct open_file* d = entry->description ? entry->description : entry;
-    int error = d->kind == FD_FILE && d->memory && d->memory->io_error ? file_sync(d) : 0;
-    if (task_active() && entry->table == active_descriptors) file_locks_close(d, task_pid());
+    bool mine = task_active() && entry->table == active_descriptors;
     if (entry->table && (unsigned)entry->fd < FD_INDEX_SLOTS && entry->table->slots[entry->fd] == entry) entry->table->slots[entry->fd] = NULL;
     else if (entry->table && (unsigned)entry->fd >= FD_INDEX_SLOTS && (unsigned)entry->fd - FD_INDEX_SLOTS < entry->table->big_size &&
              entry->table->big[entry->fd - FD_INDEX_SLOTS] == entry) entry->table->big[entry->fd - FD_INDEX_SLOTS] = NULL;
-    entry->open = false; prune_pending = true; fd_release(d); return error;
+    entry->open = false; prune_pending = true;   /* the number is free before anything waits: another thread may close it as well, or get it for a new file */
+    int error = d->kind == FD_FILE && d->memory && d->memory->io_error ? file_sync(d) : 0;
+    if (mine) file_locks_close(d, task_pid());
+    fd_release(d); return error;
 }
 static bool collect_after(struct open_file* entry) {
     /* Unreachable sockets only exist while SCM_RIGHTS descriptors are queued in messages. */
@@ -1723,6 +1771,7 @@ int fd_install_into(uint32_t tid, uint32_t srcfd, uint32_t newfd, bool setfd, bo
     struct open_file* previous = setfd ? descriptor_in(target, newfd) : NULL;
     int number = setfd ? (int)newfd : unused_descriptor(0);
     if (number < 0) { result = number; goto done; }
+    if (!descriptor_room()) { result = -23; goto done; }
     struct open_file* entry = descriptor_new(number);
     if (!entry) { result = -12; goto done; }
     entry->description = source; entry->references = 0; entry->close_exec = close_exec; fd_reference(source);
@@ -1737,7 +1786,7 @@ static int fd_duplicate(uint64_t old, uint64_t target, bool close_exec, bool sam
     struct open_file* source = file_get(old); if (!source || target > 0x7FFFFFFF) return -9;
     if (old == target) return same_ok ? (int)target : -22;
     if (target >= task_resource_soft(7)) return -9;
-    struct open_file* previous = descriptor_get(target);
+    struct open_file* previous = descriptor_get(target); if (!previous && !descriptor_room()) return -23;
     struct open_file* entry = descriptor_new((int)target); if (!entry) return -12;
     entry->description = source; entry->references = 0; entry->close_exec = close_exec; fd_reference(source);
     bool collect = previous && collect_after(previous);
@@ -1749,6 +1798,7 @@ int fd_create_socket(struct unix_socket* socket, uint64_t flags) {
     int number = unused_descriptor(0); if (number < 0) return number;
     struct open_file* f = descriptor_new(number); if (!f) return -12;
     f->kind = FD_SOCKET; f->socket = socket; f->flags = 2 | (flags & 0x800);
+    f->reachable = true;   /* descriptors_collect may be asleep between two discards: a socket it has not seen is not garbage */
     f->sk_prev = NULL; f->sk_next = socket_descs; if (socket_descs) socket_descs->sk_prev = f; socket_descs = f;
     f->close_exec = (flags & 0x80000) != 0; return number;
 }
@@ -1883,7 +1933,8 @@ void fd_table_release(struct descriptor_table* table) {
     if (!table || !table->references) panic("invalid descriptor table release");
     if (--table->references) return;
     if (table == active_descriptors) panic("releasing active descriptor table");
-    for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == table) descriptor_close(f);
+    /* By number, never along `files`: closing may sleep, and what is closed may then be freed by another task's prune. */
+    for (uint64_t fd = 0; fd < FD_INDEX_SLOTS + (uint64_t)table->big_size; fd++) descriptor_close(descriptor_in(table, fd));
     descriptors_collect();
     descriptors_prune();
     if (!files && ipc_live_pairs()) panic("socket endpoint ownership leak");
@@ -1925,7 +1976,7 @@ struct descriptor_table* fd_table_clone(struct descriptor_table* source, bool sh
     struct descriptor_table* table = fd_table_new(false); if (!table) return NULL;
     struct descriptor_table* saved = active_descriptors; active_descriptors = table;
     for (struct open_file* f = files; f; f = f->next) if (f->open && f->table == source) {
-        struct open_file* copy = descriptor_new(f->fd);
+        struct open_file* copy = descriptor_room() ? descriptor_new(f->fd) : NULL;
         if (!copy) { active_descriptors = saved; fd_table_release(table); return NULL; }
         copy->description = f->description ? f->description : f; copy->references = 0;
         copy->close_exec = f->close_exec; fd_reference(copy->description);
@@ -1933,8 +1984,9 @@ struct descriptor_table* fd_table_clone(struct descriptor_table* source, bool sh
     active_descriptors = saved; return table;
 }
 void fd_close_exec(void) {
-    for (struct open_file* f = files; f; f = f->next)
-        if (f->table == active_descriptors && f->open && f->close_exec) descriptor_close(f);
+    for (uint64_t fd = 0; fd < FD_INDEX_SLOTS + (uint64_t)active_descriptors->big_size; fd++) {   /* (by number: fd_table_release) */
+        struct open_file* f = descriptor_get(fd); if (f && f->close_exec) descriptor_close(f);
+    }
     descriptors_collect(); descriptors_prune();
 }
 static int64_t descriptor_control(uint64_t fd, uint64_t command, uint64_t argument) {
@@ -2034,6 +2086,7 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
     /* + MAP_POPULATE / MAP_NONBLOCK: read-ahead hints, the pages fault in on use (libime's kenlm maps its models so) */
     if (flags & ~(3ULL | 0x10ULL | 0x20ULL | 0x40ULL | 0x800ULL | 0x1000ULL | 0x2000ULL | 0x4000ULL | 0x8000ULL | 0x10000ULL | 0x20000ULL | 0x100000ULL)) return -22;
     if ((flags & 0x2000) && !memlock_permitted()) return -1;   /* MAP_LOCKED with RLIMIT_MEMLOCK 0 */
+    if (exec_denied(active_space, (unsigned)prot, prot)) return -13;
     length = (length + PAGE - 1) & ~(PAGE - 1);
     bool fixed = (flags & (0x10 | 0x100000)) != 0;
     /* Linux mmap_min_addr: nothing maps below 64 KiB (EPERM); a lower hint is raised to it. MAP_32BIT
@@ -2099,10 +2152,6 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
         if (!a->memory) { area_release(a); return -12; }
         a->memory->size = length; memory_file_swappable(a->memory);
     }
-    if (fixed) {
-        int error = area_unmap(address, address + length);
-        if (error) { area_release(a); return error; }
-    }
     a->start = address; a->end = address + length; a->prot = (unsigned)prot;
     a->shared = shared; a->may_write = may_write;
     if (a->memory && shared && may_write) a->memory->writable_maps++;
@@ -2118,6 +2167,11 @@ static int64_t memory_map(uint64_t address, uint64_t length, uint64_t prot, uint
         a->physical_cache = blob_cache == 2 ? UNCACHED : 0;
         device_physical_retain(blob_token);
     }
+    if (fixed) do {   /* the new area holds and counts what its release gives back; the unmap may sleep (write-back, the
+                       * last user of a file): another thread may map here meanwhile, the file may be renamed (below) */
+        int error = area_unmap(address, address + length);
+        if (error) { area_release(a); return error; }
+    } while (!area_free(address, address + length));
     if (file && file->kind == FD_FILE) { a->file_backed = true; a->file = file->file; a->offset = offset; }
     if (file && (file->kind == FD_FILE || file->kind == FD_MEMORY)) strcpy(a->path, file->path);
     else if (device) strcpy(a->path, "/dev/fb0");
@@ -2162,7 +2216,10 @@ static bool area_mergeable(const struct vm_area* a, const struct vm_area* b) {
 static void areas_merge(uint64_t start, uint64_t end) {
     for (struct vm_area* a = areas; a && a->start <= end;) {
         struct vm_area* b = a->next;
-        if (b && a->end >= start && area_mergeable(a, b)) { a->end = b->end; a->next = b->next; area_release(b); continue; }
+        if (b && a->end >= start && area_mergeable(a, b)) {   /* nothing behind b: only its record goes (area_release may sleep) */
+            a->end = b->end; a->next = b->next; if (active_space->lookup_hint == b) active_space->lookup_hint = NULL;
+            page_free((uint64_t)b); continue;
+        }
         a = b;
     }
 }
@@ -2176,7 +2233,7 @@ static int memory_protect(uint64_t address, uint64_t length, uint64_t prot) {
     while (cursor < end) {
         struct vm_area* a = area_find(cursor); if (!a) return -12;
         if ((a->shared || a->device_memory) && (prot & 2) && !a->may_write) return -13;   /* a private one: a binder receive area */
-        if (a->framebuffer && (prot & 4)) return -13;
+        if ((a->framebuffer && (prot & 4)) || exec_denied(active_space, a->prot, prot)) return -13;
         uint64_t next = a->end < end ? a->end : end;
         if (data_mapping(a->prot, a->shared, a->stack)) removed_data += next - cursor;
         if (data_mapping(prot, a->shared, a->stack)) added_data += next - cursor;
@@ -2207,7 +2264,9 @@ static int64_t memory_remap(uint64_t old, uint64_t old_size, uint64_t new_size, 
     if (fixed && ((target & (PAGE - 1)) || !user_range(target, new_size) || (target < old + old_size && old < target + new_size))) return -22;
     if (keep && old_size != new_size) return -22;
     if (!user_range(old, old_size ? old_size : PAGE)) return -14;
-    struct vm_area* a = area_find(old);
+    struct vm_area* a;
+again:
+    a = area_find(old);
     if (!a || old + (old_size ? old_size : PAGE) > a->end) return -14;
     if (a->framebuffer) return -22;
     if (!old_size && (!a->shared || !a->memory || !may_move)) return -22;
@@ -2235,7 +2294,10 @@ static int64_t memory_remap(uint64_t old, uint64_t old_size, uint64_t new_size, 
             destination = v->end;
         }
         if (!user_range(destination, new_size)) return -12;
-    } else { int error = area_unmap(target, target + new_size); if (error) return error; }
+    } else {
+        uint64_t yields = task_yields(); int error = area_unmap(target, target + new_size); if (error) return error;
+        if (task_yields() != yields) goto again;   /* it slept (write-back, the last user of a file): the mappings may have changed */
+    }
     /* Page tables for every present source page first, so the move itself cannot fail. */
     for (uint64_t va = old; va < old + old_size;) {
         uint64_t* from = pte(process_root, va, false);
@@ -2366,7 +2428,8 @@ static bool flush_thread, flush_idle_pass;
 static volatile bool flush_wanted;   /* requested, or being done (big lock) */
 static uint64_t flush_last;
 bool disk_posix(void);
-bool native_writeback_active(void) { return flush_wanted; }
+static volatile bool daemon_flush_busy;    /* flush-fuse works (daemon_flush_main): not in the middle of an unmount when a session ends */
+bool native_writeback_active(void) { return flush_wanted || daemon_flush_busy; }
 static void flush_pass(bool idle) {
     uint64_t age = idle ? 200000000ULL : 3000000000ULL, budget = idle ? 512 * 1024 : 256 * 1024;
     flush_last = native_clock_ns();
@@ -2391,17 +2454,19 @@ static void flush_main(void) {
     }
 }
 /* Files of a FUSE daemon (only their mappings leave dirty pages behind: write(2) writes through) have a flusher of their
- * own, as every backing device has on Linux: it sleeps until the daemon answers, and nobody else waits with it. */
+ * own, as every backing device has on Linux: nobody else waits for the daemon with it. One daemon that does not answer
+ * does not keep it from the other mounts either (shmem.c memory_file_sync_daemons). It also takes detached mounts down. */
 static int daemon_flush_channel;
 static volatile int daemon_flush_wanted;   /* 1: look after them again, 2: write them now */
 static bool daemon_flush_timed;            /* it looks again within a second anyway */
 static void daemon_flush_main(void) {
     for (;;) {
         task_kernel_sleep_unless(&daemon_flush_channel, daemon_flush_timed ? native_clock_ns() + 1000000000ULL : 0, &daemon_flush_wanted);
-        kernel_lock_acquire(); block_io_barrier();
+        kernel_lock_acquire(); block_io_barrier(); daemon_flush_busy = true;
         bool now = __atomic_exchange_n(&daemon_flush_wanted, 0, __ATOMIC_SEQ_CST) == 2;
         memory_file_sync_daemons(0, now ? 0 : 3000000000ULL, false);
-        daemon_flush_timed = memory_file_daemons_dirty() != 0;
+        mount_reap_daemons();
+        daemon_flush_timed = memory_file_daemons_dirty() != 0; daemon_flush_busy = false;
         kernel_lock_release();
     }
 }
@@ -2423,11 +2488,24 @@ void native_writeback_poll(bool idle) {
 }
 /* sync(2), syncfs(2). What was dirty at the call goes to disk in pieces first, so other programs' file calls wait for
  * one piece and not for all of it; the last pass writes the rest, retries failed files and commits the journal. */
-static void file_sync_all(void) {
+static void file_sync_disks(void) {
     uint64_t start = native_clock_ns();
     uint64_t pieces = memory_file_dirty_total() / (FLUSH_PIECE / PAGE) + 2 * memory_file_dirty_files();   /* a busy writer must not hold it up for ever */
     if (disk_posix()) while (pieces-- && memory_file_writeback_slice(false, native_clock_ns() - start, FLUSH_PIECE, FLUSH_SLICE_NS)) block_io_breathe();
-    memory_file_sync_daemons(0, 0, true); memory_file_writeback(true, 0, ~0ULL); block_flush_all();
+    memory_file_writeback(true, 0, ~0ULL); block_flush_all();
+}
+/* The files of FUSE mounts come after the disks, and for a limited time: a daemon may be slow or never answer (Linux does
+ * not wait for them at all, wait_sb_inodes). What they wrote into files and devices of their own then goes to the disks. */
+static void file_sync_all(void) {
+    file_sync_disks(); if (!memory_file_daemons_dirty()) return;
+    uint64_t outer = task_set_daemon_until(native_clock_ns() + 3 * DAEMON_PATIENCE);
+    memory_file_sync_daemons(0, 0, true); task_set_daemon_until(outer);
+    file_sync_disks();
+}
+static int file_sync_mount(struct open_file* f) {   /* syncfs(2): the caller's own mount, as long as its daemon takes */
+    if (!f) return -9;
+    if (f->kind == FD_FILE && mount_waits_for_daemon(&f->file)) return memory_file_sync_daemons(f->file.mount, 0, true);
+    file_sync_disks(); return 0;
 }
 static int64_t memory_core(uint64_t address, uint64_t length, uint64_t vector) { return vm_mincore(address, length, vector); }
 static int memory_sync(uint64_t address, uint64_t length, uint64_t flags) {
@@ -2508,9 +2586,12 @@ static int memory_advise(uint64_t address, uint64_t length, uint64_t advice) {
         if (a->framebuffer && (advice == 4 || advice == 8)) return -22;
         cursor = a->end < end ? a->end : end;
     }
-    if (advice == 9) for (cursor = address; cursor < end;) {
-        struct vm_area* a = area_find(cursor); uint64_t stop = a->end < end ? a->end : end;
-        int error = memory_file_punch(a->memory, a->offset + cursor - a->start, stop - cursor); if (error) return error;
+    if (advice == 9) for (cursor = address; cursor < end;) {   /* a punch may sleep (a swapped page): looked up and checked again */
+        struct vm_area* a = area_find(cursor);
+        if (!a || !a->memory || a->image_segment || !a->shared || !a->may_write || a->device_memory || a->memory->disk_backed) return -12;
+        uint64_t stop = a->end < end ? a->end : end; struct memory_file* file = a->memory; memory_file_retain(file);
+        int error = memory_file_punch(file, a->offset + cursor - a->start, stop - cursor); memory_file_release(file);
+        if (error) return error;
         cursor = stop;
     }
     if (advice == 4 || advice == 8) {
@@ -2692,8 +2773,7 @@ static int resolve_path(char* path, unsigned follow, struct open_file* base, str
         if (virtual) { error = proc_path_stat(out, false, &stat); link = !error && (stat.mode & 0170000) == 0120000; directory = !error && (stat.mode & 0170000) == 0040000; }
         else if (device >= 0) { device_stat((unsigned)device, &stat); directory = (stat.mode & 0170000) == 0040000; link = (stat.mode & 0170000) == 0120000; }
         else {
-            if (!fat32_lookup(out, &file)) error = -2;
-            else {
+            if (!(error = fat32_lookup_status(out, &file))) {   /* (a disk error or a dead FUSE daemon is not "no such file") */
                 if (file.native_kind > (disk_posix() || file.mount ? DISK_KIND_BLK : FAT32_NATIVE_SYMLINK)) return -5;
                 link = file.native_kind == FAT32_NATIVE_SYMLINK; directory = file.is_dir;
                 unsigned name_size = strlen(file.name), start = parent + (parent > 1);
@@ -2945,7 +3025,10 @@ static int64_t file_write(uint64_t fd, uint64_t buffer, uint64_t count, uint64_t
 int path_moved(char* path, const char* from, const char* to, bool apply) {
     unsigned old = strlen(from), replacement = strlen(to), length = strlen(path);
     if (strncmp(path, from, old) || (path[old] && path[old] != '/')) return 0;
-    if (replacement + length - old >= FAT32_PATH_MAX) return -36;
+    if (replacement + length - old >= FAT32_PATH_MAX) {
+        if (!apply) return -36;
+        path[0] = '/'; memset(path + 1, '?', 299); path[300] = 0; return 0;   /* opened while the rename waited: a name that no file can have */
+    }
     if (apply) { char tail[FAT32_PATH_MAX]; strcpy(tail, path + old); strcpy(path, to); strcat(path, tail); }
     return 0;
 }
@@ -3071,7 +3154,9 @@ static int file_rename(uint64_t old_dir, uint64_t old_address, uint64_t new_dir,
     fat32_file_t moved, replaced;
     error = fat32_rename_path(from, to, (flags & 1) || !exists, &moved, &replaced);
     if (error) { disk_orphan_cancel(owner); return error; }
-    if (exists && !replaced.detached && replaced.native_ino) { disk_orphan_cancel(owner); file_refresh_views(&replaced); exists = false; }
+    /* A FUSE daemon was asked again: what had the name may be gone by now, or be another file. */
+    if (exists && !replaced.detached) { disk_orphan_cancel(owner); if (replaced.native_ino) file_refresh_views(&replaced); exists = false; }
+    if (exists && mount_waits_for_daemon(&replaced) && !same_file(&target, &replaced)) target = replaced;
     if (exists) file_retired(owner, &target, &replaced, to);
     moved.native_ino = source.native_ino;
     file_views_moved(&source, &moved);
@@ -3221,6 +3306,7 @@ static int file_open_tmpfile(const char* path, uint64_t flags, struct open_file*
     struct open_file* f = next_fd < 0 ? NULL : descriptor_new(next_fd);
     if (!f) { disk_orphan_collect(); return next_fd < 0 ? next_fd : -12; }
     f->file = entry; f->position = 0; f->open = true;
+    if (!call_keep(f)) { descriptor_close(f); return -12; }   /* (file_open_resolved) */
     f->flags = flags & ~(0x400000ULL | 0x10000ULL | 0x80ULL);   /* (a regular file description from here on) */
     f->close_exec = (flags & 0x80000) != 0;
     char leaf[24] = "#"; uint_to_str((uint32_t)entry.ino, leaf + 1); path_child(f->path, path, leaf);   /* Linux d_path: "/dir/#ino (deleted)" */
@@ -3292,6 +3378,7 @@ static int file_open_resolved(const char* path, uint64_t flags, struct open_file
         int error = device_open_check((unsigned)device, path_only ? flags & 0x10000ULL : node_granted ? flags | 1ULL << 40 : flags); if (error) return error;
         int fd = unused_descriptor_until(0, internal ? 0x80000000ULL : task_resource_soft(7)); if (fd < 0) return fd;
         struct open_file* f = descriptor_new(fd); if (!f) return -12;
+        f->kind = FD_CONSOLE; if (!call_keep(f)) { descriptor_close(f); return -12; }   /* (kept as below; no device to close yet) */
         f->kind = FD_DEVICE; f->device = (unsigned)device; f->flags = flags; f->close_exec = (flags & 0x80000) != 0;
         f->position = path_only ? 0 : device_open(f->device, node_granted ? flags | 1ULL << 40 : flags, &f->input);
         strcpy(f->path, path); return fd;
@@ -3368,6 +3455,7 @@ again:
     if (entry.is_dir && (flags & (3 | 0x200))) return -21;
     if (exists && (flags & 0x40000) && credentials_kernel_id(credentials_current(), false, 3) != entry.uid &&
         !credentials_capable(credentials_current(), NULL, 3)) return -1;   /* kabi3: O_NOATIME, owner or CAP_FOWNER (LTP open02) */
+    if (exists && !internal && entry.mount) { int error = mnt_open_file(&entry, flags); if (error) return error; }   /* a FUSE daemon decides about every open itself */
     if (exists && lease_count && !entry.is_dir) {   /* kabi3: a conflicting open breaks file leases (and may wait) */
         uint64_t yields = task_yields();
         int error = lease_break(entry.mount, disk_inode_id(&entry), (flags & 3) || (flags & 0x200), (flags & 0x800) != 0); if (error) return error;
@@ -3379,6 +3467,9 @@ again:
     struct open_file* free_slot = descriptor_new(next_fd); if (!free_slot) return -12;
     entry.native_ino = disk_inode_id(&entry);
     free_slot->file = entry; free_slot->position = 0; free_slot->open = true;
+    /* The number is in the table already: another thread may close it while the rest waits for the disk or a FUSE daemon
+     * (O_TRUNC, inotify's lookup). The description itself then stays until this call has returned. */
+    if (!call_keep(free_slot)) { descriptor_close(free_slot); return -12; }
     free_slot->created = !exists;   /* kabi3: F_CREATED_QUERY */
     free_slot->flags = flags;
     free_slot->close_exec = (flags & 0x80000) != 0;
@@ -3395,6 +3486,7 @@ again:
         int error = file_truncate(free_slot, 0);
         if (error) { descriptor_close(free_slot); return error; }
     }
+    if (internal && descriptor_get((uint64_t)free_slot->fd) != free_slot) return -9;   /* the caller finds the file by its number, and another thread closed that */
     return free_slot->fd;
 }
 static int file_open(uint64_t directory, uint64_t path_address, uint64_t flags, uint64_t mode) {
@@ -3475,7 +3567,8 @@ int kernel_truncate_path(const char* source, uint64_t size) {
     char path[FAT32_PATH_MAX]; strcpy(path, source); struct open_file* bound;
     int error = path_at_bound((uint64_t)-100, path, true, &bound); if (error || (error = landlock_truncate(path, bound))) return error;
     int fd = file_open_resolved(path, 1, bound, true, 0); if (fd < 0) return fd;
-    struct open_file* f = file_get(fd); fd_pin(f); error = file_truncate(f, size); fd_unpin(f); fd_close(fd);
+    struct open_file* f = file_get(fd); if (!f) return -9;   /* (another thread closed the number while the open waited) */
+    fd_pin(f); error = file_truncate(f, size); fd_unpin(f); fd_close(fd);
     return error;
 }
 struct open_file* kernel_directory_open(const char* path, int* error) {   /* mount.c pivot_root: a pinned directory description */
@@ -3503,7 +3596,9 @@ static int filesystem_change(uint64_t call, uint64_t argument) {
     if (call == 161 && !credentials_capable(credentials_current(), credentials_namespace(credentials_current()), 18)) return -1;
     /* The retained directory is a kernel reference, independent of user fd slots. */
     int fd = file_open_resolved(path, 0x10000, bound, true, 0); if (fd < 0) return fd;
-    struct open_file* captured = file_get(fd); fd_pin(captured); fd_close(fd);
+    struct open_file* captured = file_get(fd);   /* another thread may have closed or reused the number while the open waited */
+    if (!captured || (captured->kind == FD_FILE ? !captured->file.is_dir : captured->kind != FD_PROC && captured->kind != FD_DEVICE)) return -9;
+    fd_pin(captured); fd_close(fd);
     struct open_file** target = call == 161 ? &active_filesystem->root : &active_filesystem->cwd;
     struct open_file* previous = *target; *target = captured;
     if (previous) fd_unpin(previous);
@@ -3973,17 +4068,18 @@ static unsigned last_fault, last_error;
 static char executable_path[FAT32_PATH_MAX];
 static uint8_t ipc_seen[512];static bool trace_fresh(uint8_t* seen, uint64_t key) { if (key >= 512 || seen[key] >= 3) return false; seen[key]++; return true; }
 void native_set_executable(const char* path) { strcpy(executable_path, path); }
-/* blockio.c: a sleeping disk wait must resume with the kernel globals it left (exec builds the next image in a space it
- * activated itself; another task's big-lock section reloads every global meanwhile). */
-void kernel_io_sleep(void* channel, uint64_t deadline) {
+/* A sleeping wait for the disk (blockio.c) or, killable, for a FUSE daemon must resume with the kernel globals it left (exec
+ * builds the next image in a space it activated itself; another task's big-lock section reloads every global meanwhile). */
+int kernel_io_wait(void* channel, uint64_t deadline, bool killable) {
     struct address_space* space = active_space; struct descriptor_table* files = active_descriptors;
     struct signal_state* signals = signals_current(); struct credentials* credentials = credentials_current();
     struct filesystem_state* fs = active_filesystem; char path[FAT32_PATH_MAX];
     strcpy(path, executable_path);
-    task_sleep_uninterruptible(channel, deadline);
+    int result = 0; if (killable) result = task_wait_channel_killable_until(channel, deadline); else task_sleep_uninterruptible(channel, deadline);
     space_activate(space); fd_table_activate(files); signals_activate(signals); credentials_activate(credentials); filesystem_activate(fs);
-    strcpy(executable_path, path);
+    strcpy(executable_path, path); return result;
 }
+void kernel_io_sleep(void* channel, uint64_t deadline) { kernel_io_wait(channel, deadline, false); }
 /* blockio.c: a short page-in wait spins on this CPU (no switch, no wake-up latency) but without the big lock, until
  * *counter changes (a storage interrupt) or `until`; the same state rules as kernel_io_sleep. */
 void kernel_io_spin(const volatile uint64_t* counter, uint64_t until, bool (*probe)(void*), void* argument) {
@@ -4346,12 +4442,13 @@ struct registers* native_dispatch(struct registers* r) {
     case 18: r->rax = file_write(r->rdi, r->rsi, r->rdx, r->r10, true); break;
     case 162: file_sync_all(); r->rax = 0; break;
     case 169: r->rax = platform_reboot_call(r); break;
-    case 306: r->rax = file_get(r->rdi) ? (file_sync_all(), 0) : (uint64_t)-9; break;
+    case 306: r->rax = (uint64_t)(int64_t)file_sync_mount(file_get(r->rdi)); break;
     case 74: case 75: {
         struct open_file* f = file_get(r->rdi);
         if (f && f->kind != FD_FILE && f->kind != FD_MEMORY && !(f->kind == FD_DEVICE && f->device >= DEVICE_STORAGE)) { r->rax = (uint64_t)-22; break; }   /* kabi3: no fsync method (Linux EINVAL: pipes, sockets, /dev/null; LTP fdatasync02) */
         r->rax = f ? file_sync(f) : -9;
         if (!r->rax && f && f->kind == FD_FILE && disk_sync() < 0) r->rax = (uint64_t)-5;
+        if (!r->rax && f && f->kind == FD_FILE) r->rax = (uint64_t)(int64_t)mnt_fsync_file(&f->file);   /* a FUSE daemon's own buffers */
         break;
     }
     case 73: {
@@ -4664,15 +4761,16 @@ struct registers* native_dispatch(struct registers* r) {
 /* The common syscall exit: restart after a SA_RESTART handler, then deliver signals (BKL held). */
 struct registers* native_syscall_finish(struct registers* r, uint64_t call) {
     task_syscall_mark(NULL, -1);   /* kabi3 */
+    bool trapped = __builtin_expect(ptrace_active, 0) && task_trap_pending();   /* the tracer's INTERRUPT ended the call; the exit stop answers it, and the tracer may detach there */
     if (__builtin_expect(ptrace_active, 0) && task_ptraced()) task_ptrace_syscall_exit(r, call);   /* app3b: syscall-exit stop */
     if (!user_range(r->rip, 1) || !user_range(r->rsp, 1)) { user_termination_signal = 11; user_result = 139; return NULL; }
     r->flags &= ~((3ULL << 12) | (1ULL << 14) | (1ULL << 18));
     unsigned again = 0;   /* the call runs again: 1 also after a handler with SA_RESTART, 2 only after a stop */
     if ((int64_t)r->rax == -4 && (call == 0 || call == 1 || call == 16 || call == 19 || call == 20 || (call >= 42 && call <= 47) || call == 61 || call == 247 || call == 288 || call == 307 ||
-        (call == 202 && !r->r10) || call == 73 || (call == 72 && (r->rsi == 7 || r->rsi == 38))) && signals_should_restart()) {
+        (call == 202 && !r->r10) || call == 73 || (call == 72 && (r->rsi == 7 || r->rsi == 38))) && signals_should_restart(trapped)) {
         r->rax = call; r->rip -= 2; again = 1;
     } else if ((int64_t)r->rax == -4 && (call == 7 || call == 23 || call == 34 || call == 130 || call == 270 || call == 271 ||
-                                         call == 35 || call == 230 || (call == 202 && r->r10)) && signals_stop_pending()) {
+                                         call == 35 || call == 230 || (call == 202 && r->r10)) && signals_stop_pending(trapped)) {
         r->rax = call; r->rip -= 2; again = 2; task_restart_arm(call);   /* the timed ones keep their deadline */
     }
     return signal_dispatch_restart(r, again);
@@ -4691,7 +4789,7 @@ static bool elf_headers(struct image_source* source, struct elf_header* h, struc
     if (!image_read(source, 0, h, sizeof(*h))) return false;
     if (h->ident[0] != 127 || h->ident[1] != 'E' || h->ident[2] != 'L' || h->ident[3] != 'F' ||
         h->ident[4] != 2 || h->ident[5] != 1 || h->ident[6] != 1 || h->version != 1 ||
-        (h->type != 2 && h->type != 3) || h->machine != 62 || h->ehsize != 64 || h->phsize != 56 || !h->phnum ||
+        (h->type != 2 && h->type != 3) || h->machine != 62 || h->ehsize != 64 || h->phsize != 56 || !h->phnum || h->phnum > 65536 / 56 ||
         h->phoff > n || h->phnum > (n - h->phoff) / 56) return false;
     if (h->type == 2) bias = 0;
     if (h->entry > ~0ULL - bias || !user_range(h->entry + bias, 1)) return false;
@@ -4748,6 +4846,7 @@ static int load_segments(uint64_t root, struct image_source* source, const struc
         if (h->phoff >= ph[i].offset && h->phoff - ph[i].offset <= ph[i].filesz &&
             (uint64_t)h->phnum * h->phsize <= ph[i].filesz - (h->phoff - ph[i].offset))
             *phdr = ph[i].va + h->phoff - ph[i].offset;
+        if (exec_denied(active_space, prot, prot)) return -13;
         if (!area_add(ph[i].va & ~(PAGE - 1), end, prot, false)) return -12;
         struct vm_area* area = area_find(ph[i].va);
         area->image_segment = true; area->file_backed = source->memory == NULL;
@@ -4782,6 +4881,12 @@ static bool stack_bytes(uint64_t root, uint64_t* cursor, const void* source, uin
     return copy_into(root, *cursor, source, count);
 }
 struct loaded_image { struct address_space* space; uint64_t entry, stack; };
+/* Linux PER_CLEAR_ON_SETID: how a program with other rights than its caller is laid out is not the caller's to say. It
+ * starts without READ_IMPLIES_EXEC, ADDR_NO_RANDOMIZE, ADDR_COMPAT_LAYOUT and MMAP_PAGE_ZERO. */
+static uint32_t exec_persona(const struct image_source* source) {
+    bool raised = !source->memory && (disk_exec_secure(&source->file) || credentials_exec_gains());
+    return task_personality() & ~(raised ? 0x0740000U : 0U);
+}
 static int prepare_image(struct image_source* source, int argc, const char* const* argv,
                          int envc, const char* const* environment, const char* executable, struct loaded_image* loaded) {
     if (argc < 1 || envc < 0 || (uint64_t)argc + envc > STACK_SIZE / 16) return -7;
@@ -4809,7 +4914,7 @@ static int prepare_image(struct image_source* source, int argc, const char* cons
      * 2 MiB-granular because modern PIE segments carry p_align 0x200000; mmap/stack/brk are page-granular. */
     uint64_t extra = 0; native_random(&extra, sizeof(extra));
     int aslr_level = native_randomize_va_space;
-    bool aslr = randomized && aslr_level != 0 && !(task_personality() & 0x0040000 /*ADDR_NO_RANDOMIZE*/);
+    bool aslr = randomized && aslr_level != 0 && !(exec_persona(source) & 0x0040000 /*ADDR_NO_RANDOMIZE*/);
     uint64_t app_bias = 0x10000000000ULL + (aslr ? (seed[0] & 0xFFFFFULL) << 21 : 0);      /* 20 bits, 2 MiB */
     uint64_t interp_bias = 0x40000000000ULL + (aslr ? (seed[1] & 0xFFFFFULL) << 21 : 0);   /* 20 bits, 2 MiB */
     mmap_base = 0x200000000000ULL + (aslr ? (seed[2] & 0xFFFFFFFULL) << 12 : 0);           /* 28 bits, 4 KiB */
@@ -4973,6 +5078,12 @@ static void exec_ids(uint32_t ids[6]) {
     struct credentials* c = credentials_current();
     for (unsigned i = 0; i < 6; i++) ids[i] = credentials_kernel_id(c, i >= 3, i % 3 == 2 ? 3 : i % 3);
 }
+/* The environment tells the dynamic loader or the C library to run code of the caller's choice in the new program. */
+static bool foreign_code(int count, char* const* environment) {
+    static const char* const names[] = {"LD_PRELOAD=", "LD_LIBRARY_PATH=", "LD_AUDIT=", "GCONV_PATH="};
+    for (int i = 0; i < count; i++) for (unsigned k = 0; k < sizeof(names) / sizeof(*names); k++) if (!strncmp(environment[i], names[k], strlen(names[k]))) return true;
+    return false;
+}
 static int native_exec(struct registers* r, bool at) {
     uint64_t argv = at ? r->rdx : r->rsi, envp = at ? r->r10 : r->rdx;
     uint32_t flags = at ? (uint32_t)r->r8 : 0;
@@ -5056,7 +5167,8 @@ static int native_exec(struct registers* r, bool at) {
     error = prepare_image(&source, actual_argc, (const char* const*)arguments, envc, (const char* const*)environment, requested, &loaded);
     if (!error) {
         if (unreadable) space_set_dumpable(loaded.space, false);
-        uint32_t ids[6], now[6]; exec_ids(ids);
+        if (foreign_code(envc, environment)) space_touch(loaded.space);
+        uint32_t ids[6], now[6], persona = exec_persona(&source); exec_ids(ids);
         error = task_exec(r, loaded.entry, loaded.stack, loaded.space, path, disk_inode_id(&source.file), source.file.detached, &source.file);
         if (error) space_release(loaded.space);
         else {
@@ -5065,6 +5177,7 @@ static int native_exec(struct registers* r, bool at) {
             task_exe_memory_set(source.memfd);   /* /proc/self/exe reopens the memfd (crun's is_self_cloned) */
             exec_ids(now);
             if (ids[1] != ids[0] || ids[4] != ids[3] || memcmp(ids, now, sizeof(ids))) space_set_dumpable(loaded.space, false);
+            task_personality_call(persona);
         }
     }
 done:
@@ -5271,7 +5384,7 @@ void native_io_poll(void) {
  * 100 ms collector. The 5 s IOSTAT/KSTAT/MEMSTAT trace is deferrable (Linux's deferrable timers): it is written when
  * the boot CPU passes anyway, never by waking an idle machine. */
 uint64_t native_polls_next_event(uint64_t now) {
-    if (native_writeback_active()) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
+    if (flush_wanted) return now + 1000000ULL;   /* the flush thread works: look again when it is done */
     uint64_t due = disk_commit_next_event(now);
     if (memory_file_dirty_files() && now + 20000000ULL < due) due = now + 20000000ULL;
     if ((gc_pending || prune_pending) && now + 100000000ULL < due) due = now + 100000000ULL;
@@ -5560,6 +5673,14 @@ void kernel64_main(void) {
             check(!iouring_objects() && !mqueue_objects(), "kabi3 campaign rings and message queues released");
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "kabi3 campaign pages reclaimed");
             say("[64] KABI3 CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-fuse", &writeback_test)) { /* files of a FUSE daemon that is slow, wrong, dead or silent (tests/test_x64_fuse.py) */
+            unsigned mounts = mount_count(); credentials_boot_root(true);
+            check(run_file("/bin/fuse64", 'r') == 0, "FUSE: files, write-back, signals, errors, buffers, lazy and forced umount, dead and silent daemons");
+            credentials_boot_root(false);
+            check(mount_count() == mounts, "FUSE campaign mounts released");
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "FUSE campaign pages reclaimed");
+            say("[64] FUSE CAMPAIGN PASSED\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-aslr", &writeback_test)) { /* ASLR (tests/test_x64_aslr.py) */
             check(run_file("/bin/aslr64", '0') == 0, "ASLR: PIE/mmap/stack/brk randomized, AT_RANDOM fresh, ADDR_NO_RANDOMIZE honored");

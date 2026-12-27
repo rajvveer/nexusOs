@@ -106,13 +106,13 @@ static struct dmabuf* import(struct params* p, int32_t width, int32_t height, ui
     if (width <= 0 || height <= 0 || width > 16384 || height > 16384) { *error = ERROR_INVALID_DIMENSIONS; *why = "invalid size"; return NULL; }
     if (flags || (p->modifier != MODIFIER_LINEAR && p->modifier != MODIFIER_INVALID)) { *why = "unsupported layout"; return NULL; }
     if ((uint64_t)p->stride < (uint64_t)width * 4 || (p->stride & 3) || (p->offset & 3)) { *error = ERROR_OUT_OF_BOUNDS; *why = "invalid stride"; return NULL; }
-    off_t size = lseek(p->fd, 0, SEEK_END);
-    if (size < 0 || (uint64_t)p->offset + (uint64_t)p->stride * (uint64_t)(height - 1) + (uint64_t)width * 4 > (uint64_t)size) {
-        *error = ERROR_OUT_OF_BOUNDS; *why = "plane exceeds the dma-buf"; return NULL;
-    }
-    struct prime_handle prime = {0, 0, p->fd};
+    struct prime_handle prime = {0, 0, p->fd};   /* first: any other file could make lseek() wait (a FUSE daemon) */
     if (drm(IOWR(0x2E, sizeof(prime)), &prime)) { *why = "dma-buf is not a virtio-gpu buffer"; return NULL; }
     if (!handle_retain(prime.handle)) { *why = "out of memory"; return NULL; }
+    off_t size = lseek(p->fd, 0, SEEK_END);
+    if (size < 0 || (uint64_t)p->offset + (uint64_t)p->stride * (uint64_t)(height - 1) + (uint64_t)width * 4 > (uint64_t)size) {
+        handle_release(prime.handle); *error = ERROR_OUT_OF_BOUNDS; *why = "plane exceeds the dma-buf"; return NULL;
+    }
     struct dmabuf* buffer = calloc(1, sizeof(*buffer));
     struct resource_info info = {prime.handle, 0, 0, 0};
     struct map_request map = {0, prime.handle, 0};

@@ -35,5 +35,6 @@ const struct aurora_sound_card* aurora_sound_find(const struct aurora_sound_stat
 #ifndef AURORA_SOUND_STANDALONE
 struct wl_event_loop;
 void aurora_sound_init(struct wl_event_loop* loop, void (*notify)(const char* text));
+void aurora_sound_session_changed(void);   /* another user's choice of devices ends with that user's turn at the screen */
 #endif
 #endif

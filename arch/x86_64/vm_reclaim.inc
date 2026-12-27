@@ -439,14 +439,14 @@ static int vm_unuse_space(struct address_space* space, unsigned type, bool* foun
 int vm_swap_unuse(unsigned type) {
     for (unsigned round = 0; round < 32; round++) {
         bool found = false;
-        for (struct address_space* space = spaces; space; ) {
-            space_retain(space);
+        struct address_space* space = spaces; if (space) space_retain(space);
+        while (space) {
             int error = vm_unuse_space(space, type, &found);
-            struct address_space* next = space->next;
-            space_release(space);   /* may free it (its task exited while a read slept): next was read first */
-            if (error) return error;
-            if (task_exiting() || signals_interrupt_pending()) return -4;
+            struct address_space* next = space->next; if (next) space_retain(next);
+            space_release(space);   /* may free it (its task exited while a read slept) and wait for that: next is held */
             space = next;
+            if (!error && (task_exiting() || signals_interrupt_pending())) error = -4;
+            if (error) { if (space) space_release(space); return error; }
         }
         int error = memory_file_unuse(type); if (error) return error;
         if (swap_area_idle(type)) return 0;

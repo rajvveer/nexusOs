@@ -65,7 +65,8 @@ bool settings_request(const char* request, char* reply, size_t size) {
         /* the reply ends with a line "OK" or "ERROR ..." */
         char* last = used > 1 ? text + used - 2 : text; while (last > text && last[-1] != '\n') last--;
         if (used && text[used - 1] == '\n') {
-            if (!strcmp(last, "OK\n")) { ok = done = true; *last = 0; snprintf(reply, size, "%s", text); }
+            if (!strcmp(last, "OK\n")) { ok = done = true; *last = 0; snprintf(reply, size, "%s", text);
+                if (last - text >= 10 && !strcmp(last - 10, "not-saved\n")) settings_message("This is kept until the computer is switched off"); }   /* another user's session, or the disk refused it */
             else if (!strncmp(last, "ERROR ", 6)) { done = true; last[strlen(last) - 1] = 0; snprintf(reply, size, "%s", last + 6); }
         }
     }

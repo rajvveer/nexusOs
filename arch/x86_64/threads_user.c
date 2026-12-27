@@ -86,8 +86,20 @@ static void* bit_waiter(void* argument) {
     CHECK(syscall(SYS_futex, &futex_word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 0, NULL, NULL, (uintptr_t)argument) == 0);
     return argument;
 }
+/* Waits until thread `tid` of process `pid` sleeps in the kernel ("State:\tS"): on a busy machine no fixed pause is long
+ * enough. Only a hang ends the wait (a minute). */
+static void sleeping(pid_t pid, pid_t tid) {
+    char path[96], text[256]; snprintf(path, sizeof(path), "/proc/%d/task/%d/status", (int)pid, (int)tid);
+    for (int i = 0; i < 60000; i++) {
+        int file = open(path, O_RDONLY); CHECK(file >= 0);
+        ssize_t n = read(file, text, sizeof(text) - 1); CHECK(close(file) == 0 && n > 0);
+        text[n] = 0; const char* state = strstr(text, "State:\t"); if (state && state[7] == 'S') return;
+        usleep(1000);
+    }
+    CHECK(!"the thread never went to sleep");
+}
 static void* pinned_reader(void* argument) {
-    (void)argument; atomic_store(&blocking_ready, 1);
+    (void)argument; atomic_store(&blocking_ready, (int)syscall(SYS_gettid));
     char byte; CHECK(read(pair[0], &byte, 1) == 1 && byte == 'P'); return NULL;
 }
 static void* blocked_thread(void* argument) {
@@ -152,9 +164,8 @@ int main(int argc, char** argv) {
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
     CHECK(pthread_create(&threads[0], NULL, pinned_reader, NULL) == 0);
     while (!atomic_load(&blocking_ready)) CHECK(sched_yield() == 0);
-    /* On another CPU the reader may still be between the flag and read(): let it block first. */
-    struct timespec settle = {.tv_nsec = 50000000}; CHECK(nanosleep(&settle, NULL) == 0);
-    CHECK(sched_yield() == 0 && close(pair[0]) == 0);
+    sleeping(main_pid, atomic_load(&blocking_ready));   /* the reader may still be between the flag and read(): it blocks first */
+    CHECK(close(pair[0]) == 0);
     int reused = open("/etc/native64.dat", O_RDONLY); CHECK(reused == pair[0]);
     CHECK(write(pair[1], "P", 1) == 1 && pthread_join(threads[0], NULL) == 0);
     CHECK(close(reused) == 0 && close(pair[1]) == 0);
@@ -162,7 +173,7 @@ int main(int argc, char** argv) {
     while (atomic_load(&bit_waiters) != 2) CHECK(sched_yield() == 0);
     CHECK(syscall(SYS_futex, &futex_word, FUTEX_WAKE, 2, NULL, NULL, 0) == 0);
     for (int i = 1; i >= 0; i--) {
-        uint64_t limit = clock_ns(CLOCK_MONOTONIC) + 2000000000;
+        uint64_t limit = clock_ns(CLOCK_MONOTONIC) + 60000000000;
         for (;;) {
             long woke = syscall(SYS_futex, &futex_word, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 1U << i);
             CHECK(woke == 0 || woke == 1); if (woke) break;
@@ -177,10 +188,10 @@ int main(int argc, char** argv) {
         file = open("/etc/native64.dat", O_RDONLY); CHECK(file >= 0);
         uint32_t* moved = mmap(NULL, 4096, PROT_READ, MAP_SHARED, file, 0); CHECK(moved != MAP_FAILED && moved != shared && close(file) == 0);
         CHECK(munmap(shared, 4096) == 0);
-        struct timespec limit = {.tv_sec = 2};
+        struct timespec limit = {.tv_sec = 60};
         CHECK(syscall(SYS_futex, moved, FUTEX_WAIT, value, &limit, NULL, 0) == 0); _exit(0);
     }
-    uint64_t until = clock_ns(CLOCK_MONOTONIC) + 2000000000;
+    uint64_t until = clock_ns(CLOCK_MONOTONIC) + 60000000000;
     while (!syscall(SYS_futex, shared, FUTEX_WAKE, 1, NULL, NULL, 0)) CHECK(clock_ns(CLOCK_MONOTONIC) < until && sched_yield() == 0);
     CHECK(waitpid(child, &status, 0) == child && status == 0 && munmap(shared, 4096) == 0);
     puts("[64] THREAD fork from worker, pinned descriptor reuse and selective/cross-process futex wake PASS");

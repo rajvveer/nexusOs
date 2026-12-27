@@ -29,7 +29,7 @@ static const char* const globals[] = {
     "net/unix", "net/protocols", "net/wireless", "net/mcfilter", "net/mcfilter6",
     "kallsyms",                                                                     /* kernel symbols (addresses gated by kptr_restrict + CAP_SYSLOG) */
     "kmemleak",                                                                     /* memdebug.c: suspected kernel leaks (debug kernel; scans at offset 0) */
-    "sys/kernel/tainted",                                                           /* crashlog.c: Linux taint flags (D oops, W warning, L soft lockup) */
+    "sys/kernel/tainted",                                                           /* crashlog.c: Linux taint flags (D oops, W warning, L soft lockup), read and set in kabi3.c */
     "sys/kernel/nexus_crash_dir",                                                   /* crashlog.c: this boot's crash report directory (Aurora) */
     "sysrq-trigger",                                                                /* crashlog.c: root writes c (crash), t (tasks), w (blocked), l (backtrace), s (sync) */
     "cmdline",                                                                    /* the kernel command line (bootslot.c) */
@@ -41,7 +41,7 @@ static const char* const globals[] = {
     "interrupts", "timer_list", "cgroups",                                          /* tick.c: interrupt counts, tickless idle state; cgroup.c: controllers */
     "sys/kernel/overflowuid", "sys/kernel/overflowgid",                             /* cont3: bubblewrap (flatpak) reads them */
     "pressure/", "pressure/memory", "pressure/cpu", "pressure/io",   /* PSI: no stall accounting (all zero); triggers are accepted and never fire (Android lmkd) */
-    "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/kernel/tainted", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
+    "sys/kernel/io_uring_disabled", "sys/kernel/io_uring_group", "sys/fs/mqueue/", "sys/fs/mqueue/queues_max",   /* kabi3.c, mqueue.c */
     "sys/fs/pipe-max-size", "sys/fs/pipe-user-pages-soft", "sys/fs/pipe-user-pages-hard", "sys/fs/lease-break-time", "sys/fs/leases-enable",
     "sys/fs/protected_hardlinks", "sys/fs/protected_symlinks",
     "sys/kernel/version", "sys/kernel/printk", "sys/kernel/core_pattern", "sys/kernel/core_uses_pid", "sys/kernel/keys/",
@@ -341,8 +341,8 @@ static void global_file(struct output* out, unsigned index) {
         decimal(out, (uint64_t)(unsigned)native_get_dmesg_restrict()); text(out, "\n");
     } else if (!strcmp(name, "kallsyms")) {
         kallsyms_emit(out);
-    } else if (!strcmp(name, "sys/kernel/tainted")) {
-        extern volatile uint32_t kernel_taint; decimal(out, kernel_taint); text(out, "\n");
+    } else if (!strcmp(name, "sys/fs/file-max")) {
+        uint64_t fd_records_max(void); decimal(out, fd_records_max()); text(out, "\n");   /* kernel.c descriptor_room */
     } else if (!strcmp(name, "sys/kernel/nexus_crash_dir")) {
         const char* crashlog_archive_dir(void); const char* dir = crashlog_archive_dir(); if (*dir) { text(out, dir); text(out, "\n"); }
     } else if (!strcmp(name, "kmemleak")) {
@@ -467,9 +467,12 @@ static void task_file(struct output* out, unsigned index, uint32_t tid, bool thr
         if (n < 0) out->error = n; else emit(out, line, (uint64_t)n);
         break;
     }
-    case CGROUP: {   /* the v1 device hierarchy (devices_cgroup.h) and the unified one (cgroup.c) */
+    case CGROUP: {   /* the unified hierarchy (cgroup.c). The v1 device hierarchy (devices_cgroup.h) has a line, before it, only for tasks in one
+                      * of its groups: programs that know of cgroup v2 only take the first line (conmon, for memory.events) */
         char buffer[1100]; int n = cgroup_proc_text(tid, buffer, sizeof(buffer)); if (n < 0) { out->error = n; break; }
-        text(out, "1:devices:"); text(out, cg_task_path(tid)); text(out, "\n"); emit(out, buffer, (uint64_t)n); break;
+        const char* devices = cg_task_path(tid);
+        if (strcmp(devices, "/")) { text(out, "1:devices:"); text(out, devices); text(out, "\n"); }
+        emit(out, buffer, (uint64_t)n); break;
     }
     case SMAPS: case SMAPS_ROLLUP: {   /* reads the live space (Linux binds it at open; proc.c does that for maps) */
         if (!task_inspect_allowed(tid)) { out->error = -13; break; }   /* addresses: ptrace read access, like maps */

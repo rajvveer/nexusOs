@@ -29,8 +29,10 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server.h>
+#include "aurora_conf.h"
 #include "aurora_xwm.h"
 #include "aurora_primary.h"
+#include "aurora_clipboard.h"
 #include "aurora_control.h"
 #include "aurora_graphics.h"
 #include "xwayland-shell-v1-server-protocol.h"
@@ -798,17 +800,10 @@ static void in_finish(bool ok) {
     *t = (struct incoming){.fd = -1}; in_head = (in_head + 1) % TRANSFERS; in_count--;
     in_next();
 }
-/* A write to a client's pipe whose reader may be gone: EPIPE, never SIGPIPE (whose default would end Aurora). */
-static ssize_t pipe_write(int fd, const void* data, size_t size) {
-    struct sigaction ignore = {.sa_handler = SIG_IGN}, old; sigemptyset(&ignore.sa_mask);
-    bool swapped = !sigaction(SIGPIPE, &ignore, &old); ssize_t n = write(fd, data, size); int error = errno;
-    if (swapped) sigaction(SIGPIPE, &old, NULL);
-    errno = error; return n;
-}
 static int in_writable(int fd, uint32_t mask, void* data) {
     (void)fd; (void)mask; (void)data; struct incoming* t = in_current(); if (!t) return 0;
     while (t->written < t->size) {
-        ssize_t n = pipe_write(t->fd, t->data + t->written, t->size - t->written);
+        ssize_t n = aurora_give(t->fd, t->data + t->written, t->size - t->written);
         if (n > 0) { t->written += (size_t)n; if (t->timer) wl_event_source_timer_update(t->timer, 10000); continue; }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && errno == EAGAIN) return 0;
@@ -818,12 +813,12 @@ static int in_writable(int fd, uint32_t mask, void* data) {
     if (t->source) { wl_event_source_remove(t->source); t->source = NULL; }
     return 0;
 }
-static void in_push(const uint8_t* data, size_t n) {
-    struct incoming* t = in_current(); if (!t || !n) return;
-    if (t->size + n > MAX_TRANSFER) { in_finish(false); return; }
+static bool in_push(const uint8_t* data, size_t n) {   /* false: the transfer ended here (in_current() is the next one) */
+    struct incoming* t = in_current(); if (!t || !n) return t != NULL;
+    if (t->size + n > MAX_TRANSFER) { in_finish(false); return false; }
     if (t->size + n > t->cap) { size_t cap = t->cap ? t->cap : 4096; while (cap < t->size + n) cap *= 2;
-        uint8_t* grown = realloc(t->data, cap); if (!grown) { in_finish(false); return; } t->data = grown; t->cap = cap; }
-    memcpy(t->data + t->size, data, n); t->size += n;
+        uint8_t* grown = realloc(t->data, cap); if (!grown) { in_finish(false); return false; } t->data = grown; t->cap = cap; }
+    memcpy(t->data + t->size, data, n); t->size += n; return true;
 }
 static void in_flush(void) {   /* write what arrived; finished transfers end once written */
     struct incoming* t = in_current(); if (!t) return;
@@ -839,7 +834,7 @@ static void in_property(const uint8_t* r, size_t size, uint32_t tag, uint32_t of
     if (!prop_parse(r, size, &p)) { if (t->incr && r) { t->finished = true; x_delete_property(wm_window, ATOM(_AURORA_DATA)); in_flush(); } else in_finish(false); return; }
     if (p.type == ATOM(INCR) && !t->incr && offset == 0) { t->incr = true; x_delete_property(wm_window, ATOM(_AURORA_DATA)); return; }   /* chunks follow */
     if (t->incr && offset == 0 && p.bytes == 0) { t->finished = true; x_delete_property(wm_window, ATOM(_AURORA_DATA)); in_flush(); return; }
-    in_push(p.data, p.bytes); t = in_current(); if (!t) return;
+    if (!in_push(p.data, p.bytes)) return;
     if (t->timer) wl_event_source_timer_update(t->timer, 10000);
     if (p.after) { in_read(offset + (uint32_t)(p.bytes / 4)); return; }
     x_delete_property(wm_window, ATOM(_AURORA_DATA));   /* INCR: the deletion asks for the next chunk */
@@ -858,8 +853,7 @@ static void in_next(void) {
 static void selection_send(int sel, const char* mime, int fd) {   /* a Wayland program pastes what an X program owns */
     if (fd < 0) return;
     S = &sels[sel];
-    if (xstate != XS_READY || !sel_owner || !mime || in_count == TRANSFERS) { close(fd); return; }
-    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    if (xstate != XS_READY || !sel_owner || !mime || in_count == TRANSFERS || !aurora_give_ok(fd)) { close(fd); return; }
     struct incoming* t = &in_queue[(in_head + in_count) % TRANSFERS]; *t = (struct incoming){.fd = fd, .sel = sel}; snprintf(t->mime, sizeof(t->mime), "%s", mime); in_count++;
     if (in_count == 1) in_next();
 }
@@ -1028,7 +1022,8 @@ static void selection_request(const uint8_t* e) {
     *o = (struct outgoing){.fd = p[0], .requestor = requestor, .property = property, .type = target == ATOM(TEXT) ? ATOM(UTF8_STRING) : target, .selection = selection, .reading = true};
     o->source = wl_event_loop_add_fd(loop, p[0], WL_EVENT_READABLE, out_readable, o);
     o->timer = wl_event_loop_add_timer(loop, out_timeout, o); if (o->timer) wl_event_source_timer_update(o->timer, 10000);
-    if (!o->source || !(SEL_INDEX ? aurora_primary_send(mime, p[1]) : aurora_host_selection_send(mime, p[1]))) { notify_requestor(requestor, selection, target, 0, time); out_end(o); }
+    bool asked = false; if (!o->source) close(p[1]); else asked = SEL_INDEX ? aurora_primary_send(mime, p[1]) : aurora_host_selection_send(mime, p[1]);
+    if (!asked) { notify_requestor(requestor, selection, target, 0, time); out_end(o); }
 }
 static void out_property_deleted(uint32_t window, uint32_t property) {
     for (int i = 0; i < TRANSFERS; i++) if (out[i].incr && out[i].waiting && out[i].requestor == window && out[i].property == property) { out[i].waiting = false; out_chunk(&out[i]); return; }
@@ -1264,7 +1259,7 @@ static void x_input(void) {
 static int x_ready(int fd, uint32_t mask, void* data) {
     (void)data;
     if (mask & WL_EVENT_WRITABLE) x_flush();
-    if (mask & WL_EVENT_READABLE) for (;;) {
+    if (mask & WL_EVENT_READABLE) for (int round = 0; round < 16; round++) {   /* the event loop calls again for the rest */
         if (icap - ilen < 65536) { size_t cap = icap ? icap * 2 : 131072; if (cap > (8u << 20)) { x_break("input overflow"); return 0; }
             uint8_t* grown = realloc(ibuf, cap); if (!grown) { x_break("out of memory"); return 0; } ibuf = grown; icap = cap; }
         ssize_t n = recv(fd, ibuf + ilen, icap - ilen, MSG_DONTWAIT);
@@ -1323,6 +1318,7 @@ static int listen_ready(int fd, uint32_t mask, void* data) {   /* an X client co
         return 0; }
     spawn(); return 0;
 }
+bool aurora_xwm_client(const struct wl_client* client) { return client && client == server; }
 static void server_destroyed(struct wl_listener* l, void* data) {
     (void)l; (void)data; server = NULL; say("Xwayland's Wayland connection closed");
     teardown("Xwayland left");
@@ -1379,7 +1375,7 @@ static bool open_display(void) {
         char lock[40], path[108]; snprintf(lock, sizeof(lock), "/tmp/.X%d-lock", n); snprintf(path, sizeof(path), "/tmp/.X11-unix/X%d", n);
         int fd = open(lock, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444);
         if (fd < 0 && errno == EEXIST) {   /* stale when its process is gone */
-            char text[16] = {0}; int old = open(lock, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); ssize_t got = old >= 0 ? read(old, text, sizeof(text) - 1) : -1; if (old >= 0) close(old);
+            char text[16] = {0}; int old = open(lock, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); ssize_t got = old >= 0 ? read(old, text, sizeof(text) - 1) : -1; if (old >= 0) close(old);
             long pid = got > 0 ? strtol(text, NULL, 10) : 0;
             if (pid > 0 && pid != getpid() && (kill((pid_t)pid, 0) == 0 || errno == EPERM)) continue;
             unlink(lock); unlink(path); fd = open(lock, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444);
@@ -1422,7 +1418,7 @@ static bool write_auth(void) {
 }
 static void read_config(void) {
     const char* home = getenv("HOME"); char path[256]; snprintf(path, sizeof(path), "%s/.aurora/x11.conf", home && home[0] == '/' && strcmp(home, "/") ? home : "/home/nexus");
-    FILE* f = fopen(path, "re"); if (!f) return; char line[128];
+    FILE* f = aurora_conf_read(path); if (!f) return; char line[128];
     while (fgets(line, sizeof(line), f)) { if (!strncmp(line, "export=", 7)) export_display = line[7] == '1'; else if (!strncmp(line, "rootless=", 9)) enabled = line[9] != '0';
         else if (!strncmp(line, "shell=", 6)) use_shell = line[6] != '0'; }   /* shell=0: WL_SURFACE_ID as with Xwayland before 23.1 */
     fclose(f);

@@ -147,7 +147,7 @@ static bool parse(struct hid_state* state, const uint8_t* data, unsigned length)
                     offsets[report_count].id = (uint8_t)global.report_id; offsets[report_count].bits = 0; report_count++;
                 }
                 unsigned position = offsets[slot].bits, total = global.size * global.count;
-                if (global.size > 32 || total > 4096 || position + total > 0xFFFF) return false;
+                if (global.size > 32 || global.count > 4096 || total > 4096 || position + total > 0xFFFF) return false;
                 int32_t logical_max = global.logical_min >= 0 && global.logical_max < global.logical_min ? (int32_t)global.raw_max : global.logical_max;
                 if (!(value & ITEM_CONSTANT) && global.size && global.count) {
                     bool range = have_min && have_max;
@@ -238,7 +238,7 @@ static void report(struct usb_endpoint* endpoint, const uint8_t* data, unsigned 
             for (unsigned k = 0; k < item->count; k++) {
                 int32_t value = (int32_t)field(data, item->bit + k * item->size, item->size, is_signed);
                 if (value < item->logical_min || value > item->logical_max) continue;
-                uint32_t usage = item->usage_min + (uint32_t)(value - item->logical_min);
+                uint32_t usage = item->usage_min + ((uint32_t)value - (uint32_t)item->logical_min);
                 if (usage > item->usage_max) continue;
                 unsigned page = usage >> 16, number = usage & 0xFFFF;
                 if (page == 7) {

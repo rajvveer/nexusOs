@@ -65,6 +65,7 @@ struct stream {
     uint64_t writes, xruns, starts, played;
     struct card_state* owner;
     uint32_t gain[2], owner_pid;              /* per-application volume (Q16 per channel, 65536 = 100 %), the opener */
+    uint32_t listener;                        /* capture: the console user who opened it; silence while another user has the seat (0: root, a container) */
 };
 /* Device timeline (absolute frames): played = DMA read position, queued = end of what the engine was given, cleared =
    ring zeroed below. idle_ns: since when a cyclic engine has had nothing to play. */
@@ -368,6 +369,7 @@ static void capture_copy(struct stream* s, uint64_t device, uint64_t position, u
         }
         if (s->gain[0] != 65536 || s->gain[1] != 65536)   /* the recorder's volume (Aurora: Privacy & Security > Microphone off = 0) */
             for (uint64_t i = 0; i < n * CHANNELS; i++) out[i] = (int16_t)(((int32_t)out[i] * (int32_t)s->gain[i & 1]) >> 16);
+        if (s->listener && s->listener != seat_console_uid()) memset(out, 0, n * FRAME_BYTES);
         device += n; position = fwd(s, position, n); frames -= n;
     }
 }
@@ -1374,6 +1376,7 @@ void sound_open(unsigned node, struct input_reader* reader, bool container) {
         struct stream* s = &streams[i];
         memset(s, 0, sizeof(*s)); s->index = i; s->used = true; s->state = NX_STATE_OPEN; s->capture = node == 2; s->owner = cur; s->container = container;
         s->gain[0] = s->gain[1] = 65536; s->owner_pid = task_pid(); volume_event(s, 3);   /* its volume became active */
+        uint32_t uid = credentials_kernel_id(credentials_current(), false, 3); s->listener = !container && uid == seat_console_uid() && task_pid() != 1 ? uid : 0;
         reader->sequence = cur->generation << 8 | (i + 1); trace(s, 0xF4, 0, 0); return;
     }
 }

@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <linux/fb.h>
 #include <linux/input.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/timerfd.h>
@@ -68,7 +70,8 @@
 #include "../../kernel/spotlight.h"
 #include "../../kernel/framebuffer.h"
 
-struct region { struct rectangle* rectangles; };
+struct client_watch;   /* what a client makes Aurora keep: client_charge() */
+struct region { struct rectangle* rectangles; struct client_watch* owner; };
 enum role_kind { ROLE_NONE, ROLE_TOPLEVEL, ROLE_SUBSURFACE, ROLE_CURSOR, ROLE_POPUP, ROLE_IME_POPUP };
 static bool ime_scene;   /* aurora_ime.c changed whether or where its candidate popup shows */
 struct shell_binding { struct wl_resource* resource; unsigned references; };
@@ -91,6 +94,7 @@ struct surface {
     struct wl_list plane, pending_plane, cached_plane;
     struct wl_list sibling, pending_sibling, cached_sibling;
     struct wl_resource *resource, *xdg, *role, *buffer;
+    struct client_watch* watch;
     struct wl_resource* subsurface;
     struct surface* parent;
     struct surface* popup_parent;
@@ -271,12 +275,85 @@ static uint32_t milliseconds(void) { struct timespec t; clock_gettime(CLOCK_MONO
 static uint64_t nanoseconds(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
 static uint64_t cpu_nanoseconds(clockid_t clock) { struct timespec t; if (!stats_enabled || clock_gettime(clock, &t)) return 0; return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }
 static void destroy_request(struct wl_client* client, struct wl_resource* resource) { (void)client; wl_resource_destroy(resource); }
-static void region_clear(struct region* region) { while (region->rectangles) { struct rectangle* next = region->rectangles->next; free(region->rectangles); region->rectangles = next; } }
+/* ---- what one client can make Aurora keep ----
+ * Aurora is pid 1: the OOM killer never takes it, and it holds a copy of every picture, region and object of its clients.
+ * A client that passes one of these limits, which are far above what programs use, loses its connection (Xwayland, one
+ * client for all X programs, has four times as much). */
+#define CLIENT_OBJECTS 8192
+#define CLIENT_SURFACES 2048
+#define CLIENT_BYTES (16 << 20)        /* regions and MIME types */
+#define CLIENT_BUFFER_SIDE 16384       /* pixels: four 4K displays side by side */
+#define TREE_DEPTH 32                  /* subsurfaces in subsurfaces, popups of popups */
+struct client_watch {
+    struct wl_listener gone, made; struct wl_client* client; struct wl_event_source* end;
+    unsigned created; int64_t bytes; uint64_t pictures; bool refused;
+};
+static void client_gone(struct wl_listener* listener, void* data) {   /* after the client's last object */
+    (void)data; struct client_watch* w = wl_container_of(listener, w, gone);
+    if (w->end) wl_event_source_remove(w->end);
+    wl_list_remove(&w->made.link); free(w);
+}
+static struct client_watch* client_watch(struct wl_client* client) {
+    struct wl_listener* listener = wl_client_get_destroy_late_listener(client, client_gone); struct client_watch* w;
+    return listener ? wl_container_of(listener, w, gone) : NULL;
+}
+static unsigned client_share(const struct client_watch* w) { return aurora_xwm_client(w->client) ? 4 : 1; }
+static void client_end(void* data) { struct client_watch* w = data; w->end = NULL; wl_client_destroy(w->client); }
+/* The connection ends from the event loop: the caller may be in the middle of a request of this or of another client. */
+static void client_refuse(struct client_watch* w, const char* why) {
+    if (!w || w->refused) return;
+    w->refused = true; pid_t pid = 0; uid_t uid = 0; wl_client_get_credentials(w->client, &pid, &uid, NULL);
+    printf("[64] AURORA CLIENT REFUSED pid=%d uid=%u %s\n", (int)pid, (unsigned)uid, why); fflush(stdout);
+    wl_client_post_no_memory(w->client);
+    w->end = wl_event_loop_add_idle(wl_display_get_event_loop(display), client_end, w);
+}
+static void client_charge(struct client_watch* w, int64_t bytes) {   /* negative: given back */
+    if (!w) return;
+    w->bytes += bytes;
+    if (bytes > 0 && w->bytes > (int64_t)CLIENT_BYTES * client_share(w)) client_refuse(w, "too many regions or MIME types");
+}
+void aurora_host_charge(struct wl_client* client, int64_t bytes) { client_charge(client_watch(client), bytes); }
+static enum wl_iterator_result client_object(struct wl_resource* resource, void* data) { (void)resource; ++*(unsigned*)data; return WL_ITERATOR_CONTINUE; }
+static void client_made(struct wl_listener* listener, void* data) {
+    (void)data; struct client_watch* w = wl_container_of(listener, w, made); unsigned live = 0;
+    if (++w->created % 1024) return;
+    wl_client_for_each_resource(w->client, client_object, &live);
+    if (live > CLIENT_OBJECTS * client_share(w)) client_refuse(w, "too many objects");
+}
+static void client_created(struct wl_listener* listener, void* data) {
+    (void)listener; struct wl_client* client = data; struct client_watch* w = calloc(1, sizeof(*w));
+    if (!w) { wl_client_post_no_memory(client); return; }
+    w->client = client; w->gone.notify = client_gone; w->made.notify = client_made;
+    wl_client_add_destroy_late_listener(client, &w->gone); wl_client_add_resource_created_listener(client, &w->made);
+}
+/* Room for another copy of a picture. One client may have a third of the computer's memory in pictures; all together
+ * half of it, then the client that has the most goes. */
+static bool pictures_room(struct surface* surface, uint64_t bytes) {
+    static uint64_t half; struct surface* s; struct client_watch* most = surface->watch; uint64_t all = bytes;
+    if (!half) { long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE); half = pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size / 2 : 1ULL << 30; }
+    if (!surface->watch) return false;
+    wl_list_for_each(s, &surfaces, link) if (s->watch) s->watch->pictures = 0;
+    surface->watch->pictures = bytes;
+    wl_list_for_each(s, &surfaces, link) {
+        uint64_t kept = (s->pixels ? (uint64_t)s->width * (uint64_t)s->height * 4 : 0) + (s->cache.pixels ? (uint64_t)s->cache.width * (uint64_t)s->cache.height * 4 : 0);
+        all += kept; if (s->watch) s->watch->pictures += kept;
+    }
+    if (surface->watch->pictures > half / 3 * 2 && !aurora_xwm_client(surface->watch->client)) { client_refuse(surface->watch, "too large pictures"); return false; }
+    if (all <= half) return true;
+    wl_list_for_each(s, &surfaces, link) if (s->watch && s->watch->pictures > most->pictures) most = s->watch;
+    client_refuse(most, "the most pictures, and memory for them ran out"); return most != surface->watch;
+}
+static void region_clear(struct region* region) {
+    while (region->rectangles) {
+        struct rectangle* next = region->rectangles->next; free(region->rectangles); region->rectangles = next;
+        client_charge(region->owner, -AURORA_RECTANGLE_BYTES);
+    }
+}
 static bool region_copy(struct region* to, const struct region* from) {
-    struct region next = {0}; struct rectangle** tail = &next.rectangles;
+    struct region next = {.owner = from->owner}; struct rectangle** tail = &next.rectangles;
     for (struct rectangle* r = from->rectangles; r; r = r->next) {
         *tail = malloc(sizeof(**tail)); if (!*tail) { region_clear(&next); return false; }
-        **tail = *r; (*tail)->next = NULL; tail = &(*tail)->next;
+        **tail = *r; (*tail)->next = NULL; tail = &(*tail)->next; client_charge(next.owner, AURORA_RECTANGLE_BYTES);
     }
     region_clear(to); *to = next; return true;
 }
@@ -286,21 +363,37 @@ static bool region_has(const struct region* region, int x, int y) {
         if ((int64_t)x >= r->x && (int64_t)y >= r->y && (int64_t)x < (int64_t)r->x + r->w && (int64_t)y < (int64_t)r->y + r->h) result = r->add;
     return result;
 }
-static void region_destroy(struct wl_resource* resource) { struct region* region = wl_resource_get_user_data(resource); region_clear(region); free(region); }
+/* A wl_region: its adds and subtracts in order. A region that gets very long is no longer exact: past REGION_RECTANGLES
+ * a subtraction is dropped and an addition widens the last rectangle. */
+#define REGION_RECTANGLES 1024
+struct region_object { struct region region; struct rectangle* last; unsigned count; };
+static void region_destroy(struct wl_resource* resource) { struct region_object* object = wl_resource_get_user_data(resource); region_clear(&object->region); free(object); }
 static void region_rectangle(struct wl_resource* resource, int32_t x, int32_t y, int32_t w, int32_t h, bool add) {
     if (w <= 0 || h <= 0) return;
+    struct region_object* object = wl_resource_get_user_data(resource); struct rectangle* last = object->last;
+    if (object->count >= REGION_RECTANGLES && !add) return;
+    if (object->count >= REGION_RECTANGLES && last->add) {
+        int64_t right = (int64_t)last->x + last->w, bottom = (int64_t)last->y + last->h;
+        if ((int64_t)x + w > right) right = (int64_t)x + w;
+        if ((int64_t)y + h > bottom) bottom = (int64_t)y + h;
+        if (x < last->x) last->x = x;
+        if (y < last->y) last->y = y;
+        right -= last->x; bottom -= last->y;
+        last->w = right > INT32_MAX ? INT32_MAX : (int32_t)right; last->h = bottom > INT32_MAX ? INT32_MAX : (int32_t)bottom;
+        return;
+    }
     struct rectangle* rectangle = malloc(sizeof(*rectangle)); if (!rectangle) { wl_resource_post_no_memory(resource); return; }
     *rectangle = (struct rectangle){.x=x,.y=y,.w=w,.h=h,.add=add};
-    struct region* region = wl_resource_get_user_data(resource); struct rectangle** tail = &region->rectangles;
-    while (*tail) tail = &(*tail)->next; *tail = rectangle;
+    if (last) last->next = rectangle; else object->region.rectangles = rectangle;
+    object->last = rectangle; object->count++; client_charge(object->region.owner, AURORA_RECTANGLE_BYTES);
 }
 static void region_add(struct wl_client* c, struct wl_resource* r, int32_t x, int32_t y, int32_t w, int32_t h) { (void)c; region_rectangle(r,x,y,w,h,true); }
 static void region_subtract(struct wl_client* c, struct wl_resource* r, int32_t x, int32_t y, int32_t w, int32_t h) { (void)c; region_rectangle(r,x,y,w,h,false); }
 static const struct wl_region_interface region_interface = {destroy_request,region_add,region_subtract};
 static void create_region(struct wl_client* client, struct wl_resource* compositor, uint32_t id) {
-    struct region* data = calloc(1,sizeof(*data)); struct wl_resource* resource = wl_resource_create(client,&wl_region_interface,1,id);
+    struct region_object* data = calloc(1,sizeof(*data)); struct wl_resource* resource = wl_resource_create(client,&wl_region_interface,1,id);
     if (!data || !resource) { free(data); if (resource) wl_resource_destroy(resource); wl_resource_post_no_memory(compositor); return; }
-    wl_resource_set_implementation(resource,&region_interface,data,region_destroy);
+    data->region.owner = client_watch(client); wl_resource_set_implementation(resource,&region_interface,data,region_destroy);
 }
 /* Opaque coverage of the current buffer: XRGB is fully opaque, otherwise the client's opaque region. */
 static void omap_build(struct surface* s) {
@@ -388,7 +481,7 @@ static void focus_surface(struct surface* surface);
 static bool surface_origin(struct surface* surface,int64_t* x,int64_t* y);
 static int window_bounds(struct surface* surface,struct popup_box* box);
 static int corner_x(struct surface* surface); static int corner_y(struct surface* surface);
-static void popup_configure(struct surface* surface);
+static void popup_configure(struct surface* surface,bool asked);
 static void popup_scene(void);
 static void selection_focus(void);
 static struct wl_list* parked_windows(void);
@@ -594,11 +687,12 @@ static void x11_configure(struct surface* s) {
  * (its own caption bar: back, minimize, maximize, close; input region = the app). A configure size would resize the
  * whole Android display (hwcomposer do_hotplug), so Aurora never sends one but the work area, and never tiles them. */
 static bool android_window(const struct surface* s){return !s->x11&&(!strncmp(s->app_id,"waydroid.",9)||!strcmp(s->app_id,"Waydroid"));}
+static void one_line(char* text){for(;*text;text++)if((unsigned char)*text<0x20||*text==0x7F)*text=' ';}
 static void android_title(struct surface* s){if(!strcmp(s->app_id,"Waydroid")&&!strcmp(s->title,"Waydroid"))snprintf(s->title,sizeof(s->title),"Android");}
 static void configure(struct surface* surface) {
     if (surface->x11) { x11_configure(surface); return; }
     if (!surface->xdg || !surface->role || !surface->resource) return;   /* role objects outliving their wl_surface are inert */
-    if(surface->kind==ROLE_POPUP){popup_configure(surface);return;}
+    if(surface->kind==ROLE_POPUP){popup_configure(surface,true);return;}
     if(aurora_mode&&surface->configure_pending&&moving==surface&&resize_edges){surface->configure_deferred=true;return;} /* throttle interactive resizes only */
     int w=width,h=height;
     if(aurora_mode){w=surface->requested_w;h=surface->requested_h;
@@ -656,7 +750,7 @@ static bool cache_surface(struct surface* surface) {
         if (buffer) {
             int pitch = buffer->stride;
             uint32_t format = buffer->format;
-            if (w <= 0 || h <= 0 || (uint64_t)w * 4 > (uint64_t)pitch || (uint64_t)w * h > SIZE_MAX / 4 ||
+            if (w <= 0 || h <= 0 || w > CLIENT_BUFFER_SIDE || h > CLIENT_BUFFER_SIDE || (uint64_t)w * 4 > (uint64_t)pitch ||
                 (format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888)) {
                 wl_resource_post_error(resource,WL_SURFACE_ERROR_INVALID_SIZE,"invalid software buffer"); return false;
             }
@@ -695,7 +789,7 @@ static bool cache_surface(struct surface* surface) {
                 }
                 bool fresh = !surface->pixels || surface->width != w || surface->height != h;
                 if (fresh) {
-                    uint32_t* store = malloc((size_t)w * h * 4);
+                    uint32_t* store = pictures_room(surface, (uint64_t)w * h * 4) ? malloc((size_t)w * h * 4) : NULL;
                     if (!store) { aurora_view_end(buffer); wl_resource_post_no_memory(resource); return false; }
                     if (surface->resource && (surface->width != w || surface->height != h)) {
                         printf("[64] DESKTOP BUFFER surface=%u %dx%d\n", wl_resource_get_id(surface->resource), w, h);
@@ -721,7 +815,7 @@ static bool cache_surface(struct surface* surface) {
             } else {
                 /* Synchronized subsurface: keep a full private copy until the parent applies it. */
                 uint32_t* pixels = surface->cache.pixels && !surface->cache.in_place && surface->cache.width == w && surface->cache.height == h ?
-                    surface->cache.pixels : malloc((size_t)w * h * 4);
+                    surface->cache.pixels : pictures_room(surface, (uint64_t)w * h * 4) ? malloc((size_t)w * h * 4) : NULL;
                 if (!pixels) { aurora_view_end(buffer); wl_resource_post_no_memory(resource); return false; }
                 for (int y = 0; y < h; y++) memcpy(pixels + (size_t)y*w,source + (size_t)y*pitch,(size_t)w*4);
                 if (xrgb) for (size_t i = 0; i < (size_t)w*h; i++) pixels[i] |= 0xFF000000;
@@ -897,9 +991,13 @@ static void surface_transform(struct wl_client* c, struct wl_resource* r, int32_
 static void surface_scale(struct wl_client* c, struct wl_resource* r, int32_t scale) { (void)c; if (scale < 1) wl_resource_post_error(r,WL_SURFACE_ERROR_INVALID_SCALE,"invalid scale"); else ((struct surface*)wl_resource_get_user_data(r))->next_scale = scale; }
 static const struct wl_surface_interface surface_interface = {.destroy=destroy_request,.attach=surface_attach,.damage=surface_damage,.frame=surface_frame,.set_opaque_region=surface_opaque,.set_input_region=surface_input,.commit=surface_commit,.set_buffer_transform=surface_transform,.set_buffer_scale=surface_scale,.damage_buffer=surface_damage_buffer};
 static void create_surface(struct wl_client* client, struct wl_resource* compositor, uint32_t id) {
+    struct client_watch* watch = client_watch(client); struct surface* other; unsigned count = 0;
+    if (!watch) { wl_resource_post_no_memory(compositor); return; }
+    wl_list_for_each(other, &surfaces, link) if (other->watch == watch) count++;
+    if (count >= CLIENT_SURFACES * client_share(watch)) { client_refuse(watch, "too many surfaces"); return; }
     struct surface* surface = calloc(1,sizeof(*surface)); struct wl_resource* resource = wl_resource_create(client,&wl_surface_interface,wl_resource_get_version(compositor),id);
     if (!surface || !resource) { free(surface); if (resource) wl_resource_destroy(resource); wl_resource_post_no_memory(compositor); return; }
-    surface->resource = resource; surface->references = 1; surface->scale = surface->next_scale = 1;
+    surface->resource = resource; surface->watch = watch; surface->references = 1; surface->scale = surface->next_scale = 1;
     wl_list_init(&surface->children); wl_list_init(&surface->pending_children); wl_list_init(&surface->cached_children);
     wl_list_init(&surface->cached_plane); wl_list_init(&surface->sibling); wl_list_init(&surface->pending_sibling); wl_list_init(&surface->cached_sibling);
     wl_list_init(&surface->popup_link);
@@ -955,6 +1053,18 @@ static void subsurface_desync(struct wl_client* client, struct wl_resource* reso
 static const struct wl_subsurface_interface subsurface_interface = {
     destroy_request, subsurface_position, subsurface_above, subsurface_below, subsurface_sync, subsurface_desync
 };
+static struct surface* tree_child(struct surface* s, struct wl_list* link) {   /* the child at this link of s->children; NULL: s's own plane */
+    struct surface* child; return link == &s->plane ? NULL : wl_container_of(link, child, sibling);
+}
+/* Levels of subsurfaces below s: a client may also build its tree from the bottom up. */
+static unsigned tree_height(struct surface* s) {
+    unsigned most = 0;
+    for (struct wl_list* link = s->children.next; link != &s->children; link = link->next) {
+        struct surface* child = tree_child(s, link); unsigned height = child ? tree_height(child) + 1 : 0;
+        if (height > most) most = height;
+    }
+    return most;
+}
 static void get_subsurface(struct wl_client* client, struct wl_resource* manager, uint32_t id,
                            struct wl_resource* resource, struct wl_resource* parent_resource) {
     struct surface* surface = wl_resource_get_user_data(resource);
@@ -962,9 +1072,11 @@ static void get_subsurface(struct wl_client* client, struct wl_resource* manager
     if (surface->xdg || surface->subsurface || (surface->kind != ROLE_NONE && surface->kind != ROLE_SUBSURFACE)) {
         wl_resource_post_error(manager, WL_SUBCOMPOSITOR_ERROR_BAD_SURFACE, "surface already has a role"); return;
     }
-    for (struct surface* ancestor = parent; ancestor; ancestor = ancestor->parent) if (ancestor == surface) {
+    unsigned depth = tree_height(surface) + 1;
+    for (struct surface* ancestor = parent; ancestor; ancestor = ancestor->parent, depth++) if (ancestor == surface) {
         wl_resource_post_error(manager, WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, "subsurface cycle"); return;
     }
+    if (depth > TREE_DEPTH) { wl_resource_post_error(manager, WL_SUBCOMPOSITOR_ERROR_BAD_PARENT, "subsurfaces nested too deep"); return; }
     struct wl_resource* role = wl_resource_create(client, &wl_subsurface_interface, 1, id);
     if (!role) { wl_resource_post_no_memory(manager); return; }
     surface->parent = parent; surface->subsurface = role; surface->kind = ROLE_SUBSURFACE; surface->synchronized = true;
@@ -983,17 +1095,17 @@ static void bind_subcompositor(struct wl_client* client, void* data, uint32_t ve
 static struct surface* popup_family(struct surface* s) {
     while(s&&(s->parent||s->popup_parent))s=s->parent?s->parent:s->popup_parent;return s;
 }
+/* The box around the pictures of s and of the subsurfaces below it, with s at x,y (TREE_DEPTH levels of 32-bit positions fit). */
+struct extent { bool found; int64_t left,top,right,bottom; };
+static void tree_extent(struct surface* s,int64_t x,int64_t y,struct extent* e) {
+    if(s->pixels){int64_t r=x+s->view.w,b=y+s->view.h;
+        if(!e->found||x<e->left)e->left=x;if(!e->found||y<e->top)e->top=y;if(!e->found||r>e->right)e->right=r;if(!e->found||b>e->bottom)e->bottom=b;e->found=true;}
+    for(struct wl_list* link=s->children.next;link!=&s->children;link=link->next){struct surface* child=tree_child(s,link);if(child)tree_extent(child,x+child->x,y+child->y,e);}
+}
 static int window_bounds(struct surface* root,struct popup_box* box) {
     if(root->geometry_w&&!root->geometry_clamp){*box=(struct popup_box){root->geometry_x,root->geometry_y,root->geometry_w,root->geometry_h};return true;}
-    bool found=false;int64_t left=0,top=0,right=0,bottom=0;struct surface* s;
-    wl_list_for_each(s,&surfaces,link){
-        if(!s->pixels)continue;int64_t x=0,y=0;struct surface* p=s;
-        while(p!=root&&p->parent){if(__builtin_add_overflow(x,p->x,&x)||__builtin_add_overflow(y,p->y,&y))return -1;p=p->parent;}
-        if(p!=root)continue;int64_t r,b;
-        if(__builtin_add_overflow(x,s->view.w,&r)||__builtin_add_overflow(y,s->view.h,&b))return -1;
-        if(!found||x<left)left=x;if(!found||y<top)top=y;if(!found||r>right)right=r;if(!found||b>bottom)bottom=b;found=true;
-    }
-    if(!found)return false;
+    struct extent e={0};tree_extent(root,0,0,&e);int64_t left=e.left,top=e.top,right=e.right,bottom=e.bottom;
+    if(!e.found)return false;
     if(root->geometry_w){int64_t r=(int64_t)root->geometry_x+root->geometry_w,b=(int64_t)root->geometry_y+root->geometry_h;
         if(left<root->geometry_x)left=root->geometry_x;if(top<root->geometry_y)top=root->geometry_y;if(right>r)right=r;if(bottom>b)bottom=b;}
     if(left<INT32_MIN||left>INT32_MAX||top<INT32_MIN||top>INT32_MAX||right<=left||bottom<=top||right-left>INT32_MAX||bottom-top>INT32_MAX)return -1;
@@ -1015,8 +1127,8 @@ static void popup_done(struct surface* s) {
 static void popup_scene(void) {
     struct surface* s;popup_grab=NULL;
     wl_list_for_each_reverse(s,&popups,popup_link){
-        bool invalid=false;
-        for(struct surface* p=s->popup_parent;p;p=p->popup_parent)
+        bool invalid=!s->resource;   /* its wl_surface is gone: the role object that is left stands for nothing */
+        for(struct surface* p=s->popup_parent;p&&!invalid;p=p->popup_parent)
             if(!p->resource||!p->role||p->popup_dismissed||(s->mapped&&!surface_visible(p))){invalid=true;break;}
         if(invalid)popup_done(s);
         if(!popup_grab&&s->role&&s->popup_grabbed&&!s->popup_dismissed)popup_grab=s;
@@ -1032,18 +1144,22 @@ static void popup_dismiss(struct surface* target) {
     }
     refresh_scene();
 }
-static void popup_configure(struct surface* s) {
-    struct surface* parent=s->popup_parent;struct popup_box geometry;int64_t x,y,lx,ly,hx,hy;
+/* asked: placed at its client's request, whose mistakes are protocol errors. When only the window moved, a popup that no
+ * longer fits keeps its place: its client did nothing wrong. */
+static void popup_configure(struct surface* s,bool asked) {
+    struct surface* parent=s->popup_parent;struct popup_box geometry,place;int64_t x,y,lx,ly,hx,hy;
+    if(!s->resource||!s->xdg||!s->role)return;   /* role objects outlive their wl_surface */
     if(!parent||!parent->resource||!parent->role||window_bounds(parent,&geometry)<=0){
-        wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,"popup parent has no geometry");return;}
+        if(asked)wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,"popup parent has no geometry");return;}
     const struct popup_rules* p=&s->positioner;struct aurora_output* screen=surface_screen(popup_family(parent));   /* popups stay on their window's display */
     int64_t left=aurora_mode?screen->x:0,top=aurora_mode?screen->y:0,right=aurora_mode?(int64_t)screen->x+screen->w:(int64_t)width,bottom=aurora_mode?(int64_t)screen->y+screen->h:(int64_t)height;
     if(p->x<0||p->y<0||(int64_t)p->x+p->rw>geometry.w||(int64_t)p->y+p->rh>geometry.h||
         !surface_origin(parent,&x,&y)||__builtin_add_overflow(x,geometry.x,&x)||__builtin_add_overflow(y,geometry.y,&y)||
         __builtin_sub_overflow(left,x,&lx)||__builtin_sub_overflow(top,y,&ly)||
         __builtin_sub_overflow(right,x,&hx)||__builtin_sub_overflow(bottom,y,&hy)||
-        !popup_place(p,lx,ly,hx,hy,&s->popup_box)){
-        wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POSITIONER,"invalid popup placement");return;}
+        !popup_place(p,lx,ly,hx,hy,&place)){
+        if(asked)wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POSITIONER,"invalid popup placement");return;}
+    s->popup_box=place;
     xdg_popup_send_configure(s->role,s->popup_box.x,s->popup_box.y,s->popup_box.w,s->popup_box.h);
     printf("[64] DESKTOP POPUP surface=%u x=%d y=%d w=%d h=%d\n",wl_resource_get_id(s->resource),s->popup_box.x,s->popup_box.y,s->popup_box.w,s->popup_box.h);fflush(stdout);
     s->configure=wl_display_next_serial(display);s->acked=false;s->configured=true;xdg_surface_send_configure(s->xdg,s->configure);
@@ -1075,12 +1191,12 @@ static void popup_grab_request(struct wl_client* client,struct wl_resource* reso
 static void popup_reposition_request(struct wl_client* c,struct wl_resource* r,struct wl_resource* positioner,uint32_t token){
     (void)c;struct surface* s=wl_resource_get_user_data(r);const struct popup_rules* rules=wl_resource_get_user_data(positioner);
     if(rules->w<=0||rules->h<=0||rules->rw<=0||rules->rh<=0){wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POSITIONER,"incomplete positioner");return;}
-    if(!s->role||s->popup_dismissed)return;
-    s->positioner=*rules;xdg_popup_send_repositioned(s->role,token);popup_configure(s);   /* repositioned, then the new configure */
+    if(!s->role||!s->resource||s->popup_dismissed)return;
+    s->positioner=*rules;xdg_popup_send_repositioned(s->role,token);popup_configure(s,true);   /* repositioned, then the new configure */
 }
 /* Reactive popups (xdg_positioner.set_reactive) of a window that moved get a new placement. */
 static void popups_reconstrain(struct surface* root){
-    struct surface* s;wl_list_for_each(s,&popups,popup_link)if(s->role&&!s->popup_dismissed&&s->positioner.reactive&&popup_family(s)==root)popup_configure(s);
+    struct surface* s;wl_list_for_each(s,&popups,popup_link)if(s->role&&!s->popup_dismissed&&s->positioner.reactive&&popup_family(s)==root)popup_configure(s,false);
 }
 static const struct xdg_popup_interface popup_interface={.destroy=popup_destroy_request,.grab=popup_grab_request,.reposition=popup_reposition_request};
 static void positioner_destroy(struct wl_resource* resource){free(wl_resource_get_user_data(resource));}
@@ -1130,10 +1246,10 @@ static void top_parent(struct wl_client* c,struct wl_resource* r,struct wl_resou
     for(struct surface* q=p;q;q=q->transient_for)if(q==s){wl_resource_post_error(r,XDG_TOPLEVEL_ERROR_INVALID_PARENT,"parent loop");return;}
     s->transient_for=p;
 }
-static void top_title(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);char old[sizeof(s->title)];memcpy(old,s->title,sizeof(old));snprintf(s->title,sizeof(s->title),"%s",text);android_title(s);
+static void top_title(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);char old[sizeof(s->title)];memcpy(old,s->title,sizeof(old));snprintf(s->title,sizeof(s->title),"%s",text);one_line(s->title);android_title(s);
     if(aurora_mode&&s->placed&&strcmp(old,s->title)){printf("[64] AURORA TITLE app=%s title=%s x=%d y=%d\n",s->app_id,s->title,corner_x(s),corner_y(s));fflush(stdout);} /* title changes of mapped windows (tests) */
     shell_dirty|=1U<<SHELL_MENUBAR;dirty=true; }
-static void top_app_id(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);snprintf(s->app_id,sizeof(s->app_id),"%s",text);android_title(s);shell_dirty|=(1U<<SHELL_MENUBAR)|(1U<<SHELL_DOCK);dirty=true; }
+static void top_app_id(struct wl_client* c,struct wl_resource* r,const char* text) { (void)c;struct surface* s=wl_resource_get_user_data(r);snprintf(s->app_id,sizeof(s->app_id),"%s",text);one_line(s->app_id);android_title(s);shell_dirty|=(1U<<SHELL_MENUBAR)|(1U<<SHELL_DOCK);dirty=true; }
 static bool begin_move(struct wl_client* c,struct wl_resource* r,struct wl_resource* seat,uint32_t serial) {
     struct surface* s=wl_resource_get_user_data(r);struct popup_box box;
     if(!aurora_mode||!seat||wl_resource_get_client(seat)!=c||serial!=button_serial||!(pointer_buttons&1)||
@@ -1203,6 +1319,8 @@ static void get_popup(struct wl_client* c,struct wl_resource* r,uint32_t id,stru
     struct surface* p=parent?wl_resource_get_user_data(parent):NULL;
     if(!p||!p->resource||!p->role||(p->kind!=ROLE_TOPLEVEL&&p->kind!=ROLE_POPUP)){
         wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,"popup requires an xdg parent");return;}
+    unsigned depth=1;for(struct surface* q=p->popup_parent;q;q=q->popup_parent)depth++;
+    if(depth>TREE_DEPTH){wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT,"popups nested too deep");return;}
     if(rules->w<=0||rules->h<=0||rules->rw<=0||rules->rh<=0){wl_resource_post_error(s->shell->resource,XDG_WM_BASE_ERROR_INVALID_POSITIONER,"incomplete positioner");return;}
     s->role=wl_resource_create(c,&xdg_popup_interface,wl_resource_get_version(r),id);if(!s->role){wl_resource_post_no_memory(r);return;}
     s->kind=ROLE_POPUP;s->popup_parent=p;p->references++;s->references++;s->positioner=*rules;
@@ -1413,7 +1531,7 @@ static void pointer_update(void) {
     }
     if(aurora_mode&&!pointer_buttons&&!moving&&shell_hit(pointer_x,pointer_y))target=NULL;
     if(moving)target=NULL;
-    if(target&&popup_grab&&wl_resource_get_client(target->resource)!=wl_resource_get_client(popup_grab->resource))target=NULL;
+    if(target&&popup_grab&&popup_grab->resource&&wl_resource_get_client(target->resource)!=wl_resource_get_client(popup_grab->resource))target=NULL;
     if (target) {
         if (!surface_origin(target, &local_x, &local_y)) target = NULL;
         else { local_x = pointer_x - local_x; local_y = pointer_y - local_y; }
@@ -1578,7 +1696,7 @@ static void pointer_button(unsigned code, bool down) {
     if (down && !pointer_buttons) pointer_grab = pointer_focus;
     if (down && pointer_focus&&!popup_grab&&popup_family(pointer_focus)->kind!=ROLE_IME_POPUP) focus_surface(popup_family(pointer_focus));   /* a candidate click keeps the text focus */
     struct endpoint* e; uint32_t serial = wl_display_next_serial(display);
-    if(down&&pointer_focus){button_serial=serial;button_origin=pointer_focus;}
+    if(down&&pointer_focus){button_serial=serial;button_origin=pointer_focus;if(pointer_focus->resource)aurora_screencopy_input(wl_resource_get_client(pointer_focus->resource));}
     wl_list_for_each(e, &endpoints, link) if (!e->keyboard && endpoint_for(e, pointer_focus)) {
         wl_pointer_send_button(e->resource, serial, milliseconds(), code, down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
         if (wl_resource_get_version(e->resource) >= 5) wl_pointer_send_frame(e->resource);
@@ -1605,6 +1723,7 @@ static void keyboard_event(unsigned key,int value) {
     if(key==KEY_ESC&&value&&popup_grab){popup_dismiss(popup_grab);return;}
     struct surface* family=popup_family(focus);
     if(!game&&key==KEY_F4&&value&&(pressed[KEY_LEFTALT/8]&(1U<<(KEY_LEFTALT%8)))&&family&&family->role&&family->kind==ROLE_TOPLEVEL){if(aurora_mode)shell_keys[key/8]|=1U<<(key%8);toplevel_close(family);return;}
+    if(value&&focus&&focus->resource)aurora_screencopy_input(wl_resource_get_client(focus->resource));   /* a press of the user, whoever gets the key: aurora_screencopy.h */
     if(aurora_mode&&focus){bool took=aurora_ime_key(milliseconds(),key,value?1:0);   /* an input method's keyboard grab */
         aurora_ime_modifiers(xkb_state_serialize_mods(key_state,XKB_STATE_MODS_DEPRESSED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LATCHED),xkb_state_serialize_mods(key_state,XKB_STATE_MODS_LOCKED),xkb_state_serialize_layout(key_state,XKB_STATE_LAYOUT_EFFECTIVE));
         if(took){input_boost(focus);return;}}
@@ -1653,8 +1772,9 @@ static void touch_dispatch(uint32_t now) {
     }
 }
 static int input_event(int fd,uint32_t mask,void* data) {
-    (void)mask;bool mouse=(uintptr_t)data!=0;struct input_event events[32];ssize_t size;
-    while((size=read(fd,events,sizeof(events)))>0)for(size_t i=0;i<(size_t)size/sizeof(*events);i++){
+    (void)mask;bool mouse=(uintptr_t)data!=0;struct input_event events[32];ssize_t size=0;
+    /* A program with /dev/uinput can write as fast as this reads: after 2048 events the others get their turn (the event loop calls again). */
+    for(int round=0;round<64&&(size=read(fd,events,sizeof(events)))>0;round++)for(size_t i=0;i<(size_t)size/sizeof(*events);i++){
         struct input_event* event=events+i;bool* dropped=mouse?&mouse_dropped:&key_dropped;
         if(event->type==EV_SYN&&event->code==SYN_DROPPED){if(mouse){touch=(struct gesture_state){.blocked=true};}*dropped=true;continue;}
         if(*dropped){if(event->type==EV_SYN&&event->code==SYN_REPORT){uint8_t keys[sizeof(pressed)]={0};if(ioctl(fd,EVIOCGKEY(sizeof(keys)),keys)<0)return -1;
@@ -2160,7 +2280,7 @@ static void paint(void) {
     if (drew) { stats.paints++; stats.paint_ns += cost; if (cost > stats.paint_max_ns) stats.paint_max_ns = cost; }
 }
 struct mime_type { struct mime_type* next; char name[]; };
-struct source { struct wl_resource* resource; struct mime_type* types; unsigned references; bool used; uint32_t actions; char* owned; size_t owned_size; bool x11; };   /* owned: Aurora's own text (clipboard history); x11: the X CLIPBOARD (aurora_xwm.c) */
+struct source { struct wl_resource* resource; struct mime_type* types; unsigned type_count, references; struct client_watch* watch; int64_t charged; bool used; uint32_t actions; char* owned; size_t owned_size; bool x11; };   /* owned: Aurora's own text (clipboard history); x11: the X CLIPBOARD (aurora_xwm.c) */
 struct data_device { struct wl_list link; struct wl_resource* resource; };
 static struct source* selection;
 static void source_release(struct source* source) {
@@ -2202,20 +2322,24 @@ static void selection_focus(void) { struct data_device* device;wl_list_for_each(
     if(aurora_mode)aurora_xwm_selection_changed(selection,selection&&selection->x11); }   /* the X CLIPBOARD follows */
 static void dnd_source_gone(struct source* source);
 static void source_destroy(struct wl_resource* resource) {
-    struct source* source=wl_resource_get_user_data(resource);source->resource=NULL;
+    struct source* source=wl_resource_get_user_data(resource);source->resource=NULL;client_charge(source->watch,-source->charged);source->watch=NULL;   /* an offer elsewhere may keep it a little longer */
     dnd_source_gone(source);   /* its drag ends with it */
     bool current=selection==source;if(current){selection=NULL;source_release(source);}
     if(aurora_mode)aurora_clipboard_source_gone(source,current);   /* its text stays on the clipboard */
     if(current&&!selection)selection_focus();
     source_release(source);
 }
+#define SOURCE_TYPES 256   /* programs name up to about fifty; each offer lists them all */
 static void source_offer(struct wl_client* client,struct wl_resource* resource,const char* mime) {
     (void)client;struct source* source=wl_resource_get_user_data(resource);
     if(source->used){wl_resource_post_error(resource,WL_DATA_SOURCE_ERROR_INVALID_SOURCE,"cannot change an active source");return;}
     if(source_has(source,mime))return;
-    size_t length=strlen(mime);if(length>SIZE_MAX-sizeof(struct mime_type)-1){wl_resource_post_no_memory(resource);return;}
+    if(source->type_count==SOURCE_TYPES){printf("[64] AURORA CLIPBOARD a source names more than %d types: the others are left out\n",SOURCE_TYPES);fflush(stdout);}
+    if(source->type_count>=SOURCE_TYPES){source->type_count=SOURCE_TYPES+1;return;}
+    size_t length=strlen(mime);   /* a request is at most 4 KB */
     struct mime_type* type=malloc(sizeof(*type)+length+1);if(!type){wl_resource_post_no_memory(resource);return;}
-    memcpy(type->name,mime,length+1);type->next=source->types;source->types=type;
+    memcpy(type->name,mime,length+1);type->next=source->types;source->types=type;source->type_count++;
+    int64_t bytes=(int64_t)(sizeof(*type)+length+32);source->charged+=bytes;client_charge(source->watch,bytes);
 }
 #define DND_ACTIONS (WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY|WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE|WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK)
 static void source_set_actions(struct wl_client* client,struct wl_resource* resource,uint32_t actions){
@@ -2228,7 +2352,7 @@ static const struct wl_data_source_interface source_interface={.offer=source_off
 static void create_source(struct wl_client* client,struct wl_resource* manager,uint32_t id) {
     struct source* source=calloc(1,sizeof(*source));struct wl_resource* resource=wl_resource_create(client,&wl_data_source_interface,wl_resource_get_version(manager),id);
     if(!source||!resource){free(source);if(resource)wl_resource_destroy(resource);wl_resource_post_no_memory(manager);return;}
-    source->resource=resource;source->references=1;wl_resource_set_implementation(resource,&source_interface,source,source_destroy);
+    source->resource=resource;source->references=1;source->watch=client_watch(client);wl_resource_set_implementation(resource,&source_interface,source,source_destroy);
 }
 static void clipboard_record(struct source* source);
 static void set_selection(struct wl_client* client,struct wl_resource* resource,struct wl_resource* offered,uint32_t serial) {
@@ -2387,13 +2511,15 @@ static void dnd_surface_gone(struct surface* surface){
 static void start_drag(struct wl_client* client,struct wl_resource* resource,struct wl_resource* source_resource,struct wl_resource* origin,struct wl_resource* icon,uint32_t serial) {
     (void)resource;struct source* source=source_resource?wl_resource_get_user_data(source_resource):NULL;
     struct surface* from=origin?wl_resource_get_user_data(origin):NULL,*image=icon?wl_resource_get_user_data(icon):NULL;
-    if(image&&image!=from&&(image->xdg||(image->kind!=ROLE_NONE&&image->kind!=ROLE_CURSOR))){wl_resource_post_error(resource,WL_DATA_DEVICE_ERROR_ROLE,"the drag icon has another role");return;}
+    if(image&&(image==from||image->xdg||(image->kind!=ROLE_NONE&&image->kind!=ROLE_CURSOR))){wl_resource_post_error(resource,WL_DATA_DEVICE_ERROR_ROLE,"the drag icon has another role");return;}
     if(source&&source->used){wl_resource_post_error(resource,WL_DATA_SOURCE_ERROR_INVALID_SOURCE,"source already used");return;}
     /* only the client whose surface got the still-held button, with that button's serial */
-    bool valid=!dnd.active&&!dnd.dropped&&pointer_buttons&&serial&&serial==button_serial&&from&&button_origin&&popup_family(button_origin)==popup_family(from)&&
+    bool valid=!dnd.active&&pointer_buttons&&serial&&serial==button_serial&&from&&button_origin&&popup_family(button_origin)==popup_family(from)&&
                wl_resource_get_client(from->resource)==client&&!moving&&!(aurora_mode&&aurora_lock_active());
     if(!valid){if(source_resource)wl_data_source_send_cancelled(source_resource);return;}
-    if(dnd.dropped)dnd_end();
+    if(dnd.dropped){   /* the last drop's target never finished: it cannot keep every later drag from starting */
+        if(dnd.source&&dnd.source->resource&&wl_resource_get_version(dnd.source->resource)>=3)wl_data_source_send_cancelled(dnd.source->resource);
+        dnd_end();}
     if(image){image->kind=ROLE_CURSOR;}
     dnd.active=true;dnd.source=source;dnd.origin=client;dnd.icon=image;dnd.mask=pointer_buttons;
     if(source){source->used=true;source->references++;}
@@ -2547,6 +2673,7 @@ static void game_lock_changed(void){
 void aurora_shell_notice(const char* text){shell_message(text);}
 /* A program's notification: a card with the program's icon when its name is one the Launchpad knows. */
 void aurora_shell_banner(const char* app,const char* summary,const char* body){
+    if(aurora_lock_active())return;   /* neither shown nor spoken to whoever stands before a locked screen; aurora_notices.c has recorded it */
     int icon=-1;for(unsigned i=0;icon<0&&app[0]&&i<sizeof(aurora_apps)/sizeof(*aurora_apps);i++)
         if(!strcasecmp(app,aurora_apps[i].name)||(aurora_apps[i].title&&!strcasecmp(app,aurora_apps[i].title)))icon=aurora_apps[i].icon;
     aurora_banner_post(app,summary,body,icon,milliseconds());shell_dirty|=1U<<SHELL_BANNER;dirty=true;
@@ -2695,6 +2822,15 @@ static void shutdown_step(uint32_t now){
     /* keep the reason on screen for as long as the wait lasts */
     if(text&&(stage!=shutdown_stage||!shell_notice[0]||(int32_t)(notice_until-now)<1000))shell_message(text);
 }
+/* Every shell action has its own number, also those of other headers: two equal ones (the screen-sharing indicator once
+ * had the Android item's, so a click on it stopped nothing) do not compile here. */
+__attribute__((unused)) static void shell_actions_differ(int action){switch(action){
+    case 1:case 2:case 3:case 10:case 12:case 14:case 15:case 16:case 32:case 40:case 41:case 42:case 43:case 44:case 45:case 46:case 48:case 49:case 60:case 61:   /* app_commands */
+    case UI_ACT_LAUNCHPAD:case UI_ACT_ABOUT:case UI_ACT_SPOTLIGHT:case UI_ACT_LOCK:case UI_ACT_RESTART:case UI_ACT_SHUTDOWN:case UI_ACT_CONSOLE:case UI_ACT_SLEEP:
+    case UI_ACT_FORCEQUIT:case UI_ACT_CLOSEWIN:case UI_ACT_MINIMIZE:case UI_ACT_ZOOM:case UI_ACT_SHORTCUTS:case UI_ACT_NOTIFS:case UI_ACT_NEWFILE:
+    case UI_ACT_HIBERNATE:case UI_ACT_BATTERY:case UI_ACT_POWERDIALOG:case UI_ACT_SHUTDOWN_NOW:case UI_ACT_LOGOUT:case UI_ACT_SWITCHUSER:
+    case UI_ACT_ANDROID:case UI_ACT_ANDROID_STOP:case UI_ACT_CAPTURE_STOP:case UI_ACT_SETTINGS:case UI_ACT_INPUT_NEXT:
+    case AURORA_ACTION_NETWORK:case AURORA_ACTION_CLIPBOARD:case AURORA_ACTION_SCREENSHOT:case AURORA_ACTION_PREVIEW:case AURORA_ACTION_PLAYER:case AURORA_ACTION_DISKUTIL:break;}}
 static void shell_action(int action){
     if(!action)return;
     shell_canvas();
@@ -2832,6 +2968,7 @@ static bool shell_key(unsigned key,int value){
         shell_keys[key/8]|=mask;if(key==KEY_5){shell_action(AURORA_ACTION_SCREENSHOT);return true;}
         char* argv[]={"/bin/aurora-app","screenshot",shift?"--region":"--screen",control?"--clipboard":NULL,NULL};
         pid_t pid=aurora_session_foreign()?aurora_session_run(argv,"screenshot"):fork();if(!pid){execv(argv[0],argv);_exit(127);}
+        if(!aurora_session_foreign())aurora_screencopy_permit(pid);   /* the user asked for this picture */
         printf("[64] AURORA SCREENSHOT KEY %s%s pid=%ld\n",argv[2],control?" clipboard":"",(long)pid);fflush(stdout);return true;}
     if(value&&super&&(key==KEY_EQUAL||key==KEY_MINUS)){shell_keys[key/8]|=mask;aurora_a11y_zoom(key==KEY_EQUAL?1:-1);return true;}   /* magnifier */
     if(!value&&(shell_keys[key/8]&mask)){shell_keys[key/8]&=~mask;return true;}
@@ -2892,7 +3029,7 @@ static bool shell_element(int element,struct popup_box* bounds){
         if(element==SHELL_LOCK){if(!aurora_lock_active())return false;r=(struct popup_box){0,0,(int32_t)width,(int32_t)height};}
         else if(element==SHELL_ZOOM){if(!aurora_a11y_lens(pointer_x,pointer_y,&r.x,&r.y,&r.w,&r.h))return false;}
         else if(element==SHELL_SNAP){if(!moving||!wm_snap_kind)return false;r=wm_snap_rect();}
-        else if(!aurora_wm_overlay_bounds(&r.x,&r.y,&r.w,&r.h))return false;
+        else if(aurora_lock_active()||!aurora_wm_overlay_bounds(&r.x,&r.y,&r.w,&r.h))return false;   /* pictures of the windows: never on the lock screen */
         if(r.w<=0||r.h<=0)return false;
         *bounds=(struct popup_box){r.x-p->x,r.y-p->y,r.w,r.h};return true;}
     default:return false;
@@ -2972,7 +3109,7 @@ void aurora_host_set_workspace(int workspace){
 }
 int aurora_host_workspace(void){return wm_workspace;}
 void aurora_host_activate(struct aurora_window* w){
-    struct surface* s=(struct surface*)w;if(!s||!s->role||s->parked)return;
+    struct surface* s=(struct surface*)w;if(!s||!s->role||!s->resource||s->parked)return;
     if(s->workspace!=wm_workspace)aurora_host_set_workspace(s->workspace);
     /* Raised first (games, io): without a focus (the window switcher took it) refresh_scene() gives the keyboard to the top
      * window - that must be this one, not the previously active window for an instant (enter + leave: two Wine programs
@@ -3104,22 +3241,26 @@ static void input_menu_draw(int x,int cy){int w=input_menu_width();ui_rrect(x,cy
 /* aurora_lock.h services: while locked no window is shown or focused; afterwards the last focus comes back. */
 static struct surface* focus_before_lock;
 void aurora_host_lock_changed(bool locked){
-    if(locked){focus_before_lock=popup_family(focus);menubar_close();spotlight_close();launchpad_close();moving=NULL;focus_surface(NULL);}
+    if(locked){if(dnd.active)dnd_cancel("locked");
+        aurora_banner_dismiss(-1);shell_notice[0]=0;   /* no message of a program over the lock screen; the Notification Centre keeps them */
+        struct surface* back=(struct surface*)aurora_wm_close();focus_before_lock=back?back:popup_family(focus);
+        menubar_close();spotlight_close();launchpad_close();moving=NULL;focus_surface(NULL);}
     else{struct surface* s;bool alive=false;wl_list_for_each(s,&windows,window_link)if(s==focus_before_lock&&s->mapped)alive=true;
-        if(alive)focus_surface(focus_before_lock);focus_before_lock=NULL;}
+        if(alive)focus_surface(focus_before_lock);focus_before_lock=NULL;aurora_media_unlocked();}
     refresh_scene();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
 }
 void aurora_host_lock_redraw(void){shell_dirty|=1U<<SHELL_LOCK;dirty=true;}
 /* aurora_session.h services: the active session's windows only (the others are parked); no clipboard across users. */
 static struct wl_list* parked_windows(void){static struct wl_list list;static bool ready;if(!ready){wl_list_init(&list);ready=true;}return &list;}
 void aurora_host_session_switched(void){
-    struct surface *s,*t;struct wl_list* parked=parked_windows();
+    struct surface *s,*t;struct wl_list* parked=parked_windows();if(dnd.active)dnd_cancel("session switched");
     wl_list_for_each_safe(s,t,&windows,window_link)if(!s->resource||!aurora_session_client_visible(wl_resource_get_client(s->resource))){wl_list_remove(&s->window_link);wl_list_insert(parked->prev,&s->window_link);s->parked=true;}
     wl_list_for_each_safe(s,t,parked,window_link)if(s->resource&&aurora_session_client_visible(wl_resource_get_client(s->resource))){wl_list_remove(&s->window_link);wl_list_insert(windows.prev,&s->window_link);s->parked=false;}
     wl_list_for_each(s,&x11_overrides,window_link)s->parked=!s->resource||!aurora_session_client_visible(wl_resource_get_client(s->resource));   /* X menus */
     if(selection){if(selection->resource)wl_data_source_send_cancelled(selection->resource);source_release(selection);selection=NULL;}
     aurora_primary_clear();   /* the primary selection too */
     aurora_appvolume_session_changed();   /* that user's per-application volumes */
+    aurora_keyboard_session_changed();aurora_a11y_session_changed();aurora_sound_session_changed();   /* the desktop user's own settings come back */
     for(unsigned i=0;i<sizeof(app_commands)/sizeof(*app_commands);i++)app_commands[i].pid=0;   /* "starting" belongs to the session left */
     moving=NULL;focus_before_lock=NULL;focus_surface(NULL);refresh_scene();pointer_update();damage_screen(screen_box());shell_dirty=SHELL_ALL;cursor_dirty=true;dirty=true;
 }
@@ -3156,14 +3297,16 @@ int aurora_host_screen_scale(int screen){
 }
 /* Thumbnail: the window's surface tree drawn with a scaled view into a private canvas (outside paint()). */
 static bool thumbnail_sampled(struct surface* root,uint32_t* pixels,int tw,int th);
+#define THUMBNAIL_CANVAS 4096
 /* Drawn whole into a scratch canvas at the next whole scale, then box-filtered (legible text); sampled if that is its size. */
 bool aurora_host_thumbnail(struct aurora_window* w,uint32_t* pixels,int tw,int th){
     struct surface* root=(struct surface*)w;struct popup_box b;
     for(int i=0;i<tw*th;i++)pixels[i]=0x202024;
     if(!root||!root->pixels||tw<=0||th<=0||window_bounds(root,&b)<=0)return false;
+    if(b.w>THUMBNAIL_CANVAS||b.h>THUMBNAIL_CANVAS)return thumbnail_sampled(root,pixels,tw,th);   /* a client can give its window any size */
     int k=(int)((root->view.dx+65535)>>16);if(k<1)k=1;if(k>4)k=4;   /* the buffer's own density */
     while(k<4&&b.w*k<tw&&b.h*k<th)k++;
-    if(b.w*k<=tw||b.h*k<=th||b.w*k>8192||b.h*k>8192)return thumbnail_sampled(root,pixels,tw,th);
+    if(b.w*k<=tw||b.h*k<=th||b.w*k>THUMBNAIL_CANVAS||b.h*k>THUMBNAIL_CANVAS)return thumbnail_sampled(root,pixels,tw,th);
     b.w*=k;b.h*=k;uint32_t* full=malloc((size_t)b.w*b.h*4);if(!full)return thumbnail_sampled(root,pixels,tw,th);
     if(!thumbnail_sampled(root,full,b.w,b.h)){free(full);return false;}
     int64_t f=(int64_t)tw*65536/b.w;if((int64_t)th*65536/b.h<f)f=(int64_t)th*65536/b.h;
@@ -3276,7 +3419,7 @@ struct aurora_window* aurora_host_x11_attach(struct wl_resource* r,struct aurora
     wl_resource_set_implementation(s->role,NULL,s,x11_role_destroy);
     s->kind=ROLE_TOPLEVEL;s->x11=x;s->references++;s->configured=s->acked=s->placed=true;
     s->x=x0;s->y=y0;s->requested_w=w;s->requested_h=h;s->workspace=wm_workspace;
-    snprintf(s->title,sizeof(s->title),"%s",title?title:"");snprintf(s->app_id,sizeof(s->app_id),"%s",app_id?app_id:"");
+    snprintf(s->title,sizeof(s->title),"%s",title?title:"");snprintf(s->app_id,sizeof(s->app_id),"%s",app_id?app_id:"");one_line(s->title);one_line(s->app_id);
     struct aurora_output* o=aurora_output_at(x0+w/2,y0+h/2);if(!o)o=aurora_output_nearest(x0+w/2,y0+h/2);s->screen=o->index;s->screen_set=true;
     wl_list_insert((unmanaged?&x11_overrides:&windows)->prev,&s->window_link);
     if(!aurora_session_client_visible(client)){s->parked=true;if(!unmanaged){wl_list_remove(&s->window_link);wl_list_insert(parked_windows()->prev,&s->window_link);}}
@@ -3287,6 +3430,7 @@ void aurora_host_x11_detach(struct aurora_window* w){struct surface* s=(struct s
 void aurora_host_x11_title(struct aurora_window* w,const char* title,const char* app_id){
     struct surface* s=(struct surface*)w;if(!s||!s->x11)return;char old[sizeof(s->title)];memcpy(old,s->title,sizeof(old));
     if(title)snprintf(s->title,sizeof(s->title),"%s",title);if(app_id)snprintf(s->app_id,sizeof(s->app_id),"%s",app_id);
+    one_line(s->title);one_line(s->app_id);
     if(strcmp(old,s->title)){printf("[64] AURORA TITLE app=%s title=%s x=%d y=%d\n",s->app_id,s->title,corner_x(s),corner_y(s));fflush(stdout);}
     shell_dirty|=(1U<<SHELL_MENUBAR)|(1U<<SHELL_DOCK);dirty=true;
 }
@@ -3554,12 +3698,14 @@ static int setup(void) {
         apps_refresh();
         ui_wallpaper_init();dock_init();dock_set_running_query(app_running);dock_set_extra(dock_extra_count,dock_extra_draw,dock_extra_name,dock_extra_running);
     }
-    wl_list_init(&surfaces);wl_list_init(&endpoints);wl_list_init(&data_devices);wl_list_init(&outputs);wl_list_init(&popups);wl_list_init(&windows);xkb_context=xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    wl_list_init(&surfaces);wl_list_init(&endpoints);wl_list_init(&data_devices);wl_list_init(&outputs);wl_list_init(&popups);wl_list_init(&windows);xkb_context=xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES);   /* the system's layouts only: ~/.config/xkb could have a FIFO, and reading it would hold up pid 1 */
+    if(xkb_context){xkb_context_include_path_append(xkb_context,"/etc/xkb");xkb_context_include_path_append(xkb_context,"/usr/share/X11/xkb");}
     wl_list_init(&x11_overrides);
     if(!xkb_context)return -1;
     if(!keymap_build("us",""))return -1;
     display=wl_display_create();if(!display||wl_display_init_shm(display))return -1;
     wl_display_set_default_max_buffer_size(display,1<<20);   /* a client's socket queue is bounded (ipc.c): events for a busy client wait here; with libwayland's 4 KiB it would be disconnected */
+    static struct wl_listener clients={.notify=client_created};wl_display_add_client_created_listener(display,&clients);
     aurora_dmabuf_init(display); /* GPU clients: zwp_linux_dmabuf_v1 when /dev/dri/renderD128 exists */
     if(!wl_global_create(display,&wl_compositor_interface,4,NULL,bind_compositor)||!wl_global_create(display,&xdg_wm_base_interface,5,NULL,bind_shell)||!wl_global_create(display,&wl_seat_interface,5,NULL,bind_seat))return -1;
     frame_timer_open();
@@ -3623,8 +3769,19 @@ static void android_session_boot(void){
     if(pid>0){printf("[64] AURORA ANDROID SESSION pid=%d size=%s density=%s\n",(int)pid,size,density);fflush(stdout);android_present=getuid()==1000;}   /* Android: the first account's */
 }
 static void autostart_idle(void* data){(void)data;aurora_autostart_run();}   /* after the X display is open (aurora_xwm.c, an earlier idle callback): login items find it */
+/* A pipe or socket whose reader went away must not end pid 1, and one client can send a thousand descriptors at once:
+ * Aurora ignores SIGPIPE and has room for descriptors up to its hard limit. What it starts gets the usual state back. */
+static struct rlimit child_files;static bool child_files_set;
+static void child_defaults(void){signal(SIGPIPE,SIG_DFL);if(child_files_set)setrlimit(RLIMIT_NOFILE,&child_files);}
+static bool process_defaults(void){
+    if(signal(SIGPIPE,SIG_IGN)==SIG_ERR||pthread_atfork(NULL,NULL,child_defaults))return false;
+    struct rlimit files;if(getrlimit(RLIMIT_NOFILE,&files))return false;
+    child_files=files;files.rlim_cur=files.rlim_max;child_files_set=!setrlimit(RLIMIT_NOFILE,&files);
+    return true;
+}
 int main(int argc,char** argv) {
     aurora_netstatus_privsep(); /* pid 1 started as root: root services (nexus-netd), then the desktop user for good (aurora_netstatus.c) */
+    if(!process_defaults()){perror("Nexus desktop process set-up");return 1;}
     bool chrome_session=argc==2&&!strcmp(argv[1],"--chrome-session");
     if(argc==1||chrome_session){int count=0;char** command=load_arguments(chrome_session?chrome_arguments("/nexus/chrome-desktop.args"):"/nexus/desktop.args",argv[0],&count);
         if(command){argc=count;argv=command;}else if(chrome_session||errno!=ENOENT){perror("desktop arguments");return 1;}}
@@ -3669,6 +3826,7 @@ int main(int argc,char** argv) {
                 if(aurora_mode&&aurora_lock_reaped(done,result))continue;   /* a lock screen password check */
                 if(aurora_mode&&aurora_session_reaped(done,result))continue;   /* a session launcher/agent (aurora_session.h) */
                 if(aurora_mode&&aurora_reader_reaped(done))continue;   /* the screen reader (aurora_reader.h) */
+                if(aurora_mode&&aurora_media_reaped(done))continue;   /* it mounted a drive (aurora_media.h) */
                 if(aurora_mode&&aurora_xwm_reaped(done,result))continue;   /* rootless Xwayland (aurora_xwm.h) */
                 if(aurora_mode&&aurora_mediasession_reaped(done,result))continue;   /* session bus, PipeWire, WirePlumber */
                 if(aurora_mode&&aurora_datetime_reaped(done,result))continue;   /* an SNTP query (aurora_datetime.h) */

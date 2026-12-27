@@ -4,10 +4,11 @@ python -I tests/test_x64_auth_ext4.py [WORK] [--smp N] [--tcg]
 
 A copy of out/apps64-ext4.img (built by arch/x86_64/build.py) gets /usr/libexec/nexus-auth (04755 root), /etc/passwd,
 group and shadow (0640 root:shadow; SHA-512-crypt hashes made on the host), /sbin/init = out/auth_test_user.elf (runs as
-uid 1000; arch/x86_64/auth_test_user.c lists its checks), /bin/authtest-root (the same program, 04755 root, used once to
-make nexus an administrator) and /bin/authpre.so (an LD_PRELOAD probe). The host then reads the image: nexus has the new
-password hash, alice is gone from passwd/group/shadow, the tally /var/lib/nexus-auth/root is root's 0600 and counts the
-failures. The image copy is deleted afterwards.
+uid 1000; arch/x86_64/auth_test_user.c lists its checks), /bin/authtest-root (the same program, 04755 root, used to make
+nexus an administrator and to set up accounts that are locked, have no password or no line in /etc/shadow) and
+/bin/authpre.so (an LD_PRELOAD probe). The host then reads the image: nexus has the new password hash, alice is gone from
+passwd/group/shadow, the tally /var/lib/nexus-auth/root is root's 0600 and counts the failures. The image copy is deleted
+afterwards.
 """
 from pathlib import Path
 import importlib.util

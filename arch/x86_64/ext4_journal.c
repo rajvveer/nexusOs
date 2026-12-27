@@ -210,20 +210,28 @@ static uint32_t tag_bytes(void) {
     return (jnl.wide ? 12 : 8) + (jnl.csum2 ? 2 : 0);
 }
 
-/* Revocation table used only during recovery (lives in the staging area's tail). */
+/* Revocation table used only during recovery (lives in the staging area's tail), sorted by block. */
 struct revoke { uint64_t block; uint32_t sequence; };
 static struct revoke* revokes; static unsigned revoke_count, revoke_cap;
-static void revoke_add(uint64_t block, uint32_t sequence) {
-    for (unsigned i = 0; i < revoke_count; i++) if (revokes[i].block == block) {
-        if ((int32_t)(sequence - revokes[i].sequence) > 0) revokes[i].sequence = sequence;
-        return;
+static unsigned revoke_at(uint64_t block) {   /* the first entry that is not below `block` */
+    unsigned lo = 0, hi = revoke_count;
+    while (lo < hi) { unsigned mid = (lo + hi) / 2; if (revokes[mid].block < block) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static bool revoke_add(uint64_t block, uint32_t sequence) {
+    unsigned at = revoke_at(block);
+    if (at < revoke_count && revokes[at].block == block) {
+        if ((int32_t)(sequence - revokes[at].sequence) > 0) revokes[at].sequence = sequence;
+        return true;
     }
-    if (revoke_count < revoke_cap) revokes[revoke_count++] = (struct revoke){block, sequence};
-    else ext4_fail("journal revoke table overflow");
+    if (revoke_count == revoke_cap) { ext4_fail("journal revoke table overflow"); return false; }
+    ext4_move(&revokes[at + 1], &revokes[at], (uint64_t)(revoke_count - at) * sizeof(*revokes));
+    revokes[at] = (struct revoke){block, sequence}; revoke_count++;
+    return true;
 }
 static bool revoked(uint64_t block, uint32_t sequence) {
-    for (unsigned i = 0; i < revoke_count; i++) if (revokes[i].block == block) return (int32_t)(revokes[i].sequence - sequence) >= 0;
-    return false;
+    unsigned at = revoke_at(block);
+    return at < revoke_count && revokes[at].block == block && (int32_t)(revokes[at].sequence - sequence) >= 0;
 }
 
 /* One recovery pass: scan (find end), revoke (collect), replay (write home blocks). */
@@ -284,7 +292,7 @@ static int recovery_pass(int pass, uint32_t start, uint32_t sequence, uint32_t* 
                 uint32_t used = be32(blk + 12), width = jnl.wide ? 8 : 4;
                 if (used > EXT4_BLOCK) used = EXT4_BLOCK;
                 for (uint32_t o = 16; o + width <= used; o += width)
-                    revoke_add(width == 8 ? (uint64_t)be32(blk + o) << 32 | be32(blk + o + 4) : be32(blk + o), seq);
+                    if (!revoke_add(width == 8 ? (uint64_t)be32(blk + o) << 32 | be32(blk + o + 4) : be32(blk + o), seq)) return -E_FSCORRUPT;   /* never replay without the rest */
             }
             j = jnext(j); continue;
         }
@@ -308,6 +316,12 @@ int ext4_journal_load_extents(const struct ext4_jextent* extents, unsigned count
     jnl.csum3 = jnl.incompat & JBD2_FEATURE_CSUM_V3; jnl.csum2 = jnl.incompat & JBD2_FEATURE_CSUM_V2;
     jnl.wide = jnl.incompat & JBD2_FEATURE_64BIT;
     if (!jnl.maxlen || jnl.maxlen > size_blocks || !jnl.first || jnl.first >= jnl.maxlen) return -E_FSCORRUPT;
+    /* every block of the log is mapped, inside the volume: jmap's 0 is never a place to write to */
+    for (uint64_t at = 0; at < jnl.maxlen; ) {
+        unsigned i = 0; while (i < count && !(at >= extents[i].lblk && at - extents[i].lblk < extents[i].len)) i++;
+        if (i == count || !extents[i].pblk || extents[i].pblk >= ext4.blocks || extents[i].len > ext4.blocks - extents[i].pblk) { ext4_log("[EXT4] the journal has a hole or lies outside the volume", "", at); return -E_FSCORRUPT; }
+        at = (uint64_t)extents[i].lblk + extents[i].len;
+    }
     memcpy(jnl.uuid, sb + 0x30, 16);
     if ((jnl.csum2 || jnl.csum3) && be32(sb + 0xFC) != jsb_csum(sb)) { ext4_log("[EXT4] journal superblock checksum mismatch", "", 0); return -E_FSCORRUPT; }
     jnl.seed = ext4_crc32c(0xFFFFFFFFu, jnl.uuid, 16);
