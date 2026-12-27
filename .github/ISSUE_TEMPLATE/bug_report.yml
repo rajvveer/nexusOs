@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a problem with NexusOS, its build tools or its documentation.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Issues are public.** If you suspect a vulnerability, leave the details out of this form and follow [SECURITY.md](https://github.com/rajvveer/nexusOs/blob/main/SECURITY.md) to request a private channel.
+        Remove credentials, keys and personal information from text and attachments.
+
+        Please [check existing issues](https://github.com/rajvveer/nexusOs/issues) first. Section 4 of the [license](https://github.com/rajvveer/nexusOs/blob/main/LICENSE) applies to issue submissions.
+  - type: input
+    id: revision
+    attributes:
+      label: NexusOS version or commit
+      description: Share the release, image name or output of `git rev-parse --short HEAD` if known.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Where did this happen?
+      description: Include the host OS, target architecture, QEMU version or hardware model, and boot mode if relevant. For a documentation issue, link the page.
+      placeholder: Windows 11, native x86-64, QEMU with TCG, UEFI
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the commands or actions leading up to the problem. If it happens only sometimes, tell us how often.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include the error message or the last screen you saw if the system stopped responding.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log excerpt (optional)
+      description: Paste only the relevant build or serial output. Remove credentials, signing keys and personal information, including usernames in paths.
+      render: text

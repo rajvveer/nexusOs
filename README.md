@@ -10,15 +10,14 @@
 
 <h1 align="center">NexusOS</h1>
 
-[5.1 RC1 testing guide](docs/RC1.md) · [Recovery and reset](docs/RECOVERY.md) · [Update release checks](docs/UPDATE_RELEASE.md)
+[Contribute](CONTRIBUTING.md) · [Report a bug or request a feature](https://github.com/rajvveer/nexusOs/issues/new/choose) · [5.1 RC1 testing guide](docs/RC1.md) · [Recovery and reset](docs/RECOVERY.md) · [Update release checks](docs/UPDATE_RELEASE.md)
 
 <p align="center"><b>A hybrid operating system built entirely from scratch — taking the best of Windows, macOS, and Linux, with none of the bloat.</b></p>
 
 <p align="center"><i>No GRUB. No Linux kernel. No third-party bootloader. Just raw metal.</i></p>
 
-> **© 2026 rajvveer. All rights reserved.** The source is published for viewing only and is **not open source**.
-> Copying, modifying, redistributing, rebranding or launching NexusOS (or any part of it) as your own
-> product is not allowed without written permission. See [LICENSE](LICENSE).
+**Contributions are welcome.** You can fork, build, test and modify NexusOS to contribute back to this repository.
+Start with the [contributor guide](CONTRIBUTING.md) and the [license](LICENSE). For security concerns, follow [SECURITY.md](SECURITY.md).
 
 ---
 
@@ -1497,18 +1496,12 @@ qemu-system-i386 -cpu max -fda nexus.img -hda disk.img -m 512M -display sdl \
 
 **NexusOS Proprietary License — All Rights Reserved.** Copyright © 2026 [rajvveer](https://github.com/rajvveer).
 
-NexusOS is **source-available, not open source**. You may view the code on GitHub and read it for private study.
-Without written permission from the copyright holder you may **not**:
+NexusOS is **source-available**. Section 1 of the [license](LICENSE) allows private study and contributions
+through public GitHub forks and pull requests. You retain your rights in your original work and grant the
+project the rights described in section 4 when you submit a contribution.
 
-- copy, mirror, modify or create derivative works of NexusOS;
-- redistribute, publish, sell or sublicense it;
-- use it in or as any product, service, OS distribution or website;
-- rebrand it, present it as your own work, or launch it under another name;
-- remove copyright or author notices, or use the NexusOS name, logo or screenshots to promote anything.
-
-For permissions or commercial licensing, contact [rajvveer on GitHub](https://github.com/rajvveer).
-Third-party components (uACPI, Lua, kilo, Picolibc, the Aileron font, Realtek firmware, Wayland protocol files and
-the certifi root certificates) keep their own licenses; the full terms and the list are in [LICENSE](LICENSE).
+Independent distribution, rebranding and commercial use require separate written permission from
+[rajvveer](https://github.com/rajvveer). Third-party components keep their own licenses, listed in [LICENSE](LICENSE).
 
 ---
 
