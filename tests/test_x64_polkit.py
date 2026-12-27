@@ -21,12 +21,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import desk_vm  # noqa: E402
 from sha512_crypt import sha512_crypt  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 args = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith('--') and sys.argv[i - 1] not in ('--smp', '--qmp-port')]
-WORK = Path(args[0]) if args else Path(r'C:\nexustest\wave2\ws_sec2_runs\polkit')
+WORK = Path(args[0]) if args else nexus_paths.runs('polkit')
 SMP = int(sys.argv[sys.argv.index('--smp') + 1]) if '--smp' in sys.argv else 2
 # QMP port: --qmp-port N, else the sec2 agent range (desk_vm's default 4660-4669 belongs to the desk agent)
 QMP = int(sys.argv[sys.argv.index('--qmp-port') + 1]) if '--qmp-port' in sys.argv else 4714

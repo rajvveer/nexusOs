@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define CHECK(c, ...) do { if (!(c)) { printf("[64] FAIL: " __VA_ARGS__); printf(" (errno %d)\n", errno); exit(1); } } while (0)
@@ -124,6 +125,18 @@ static void tun_persist_owner(void) {
     CHECK(ioctl(fd, TUNSETPERSIST, (void*)1) == 0, "TUNSETPERSIST on");
     CHECK(ioctl(fd, TUNSETOWNER, (void*)1000) == 0, "TUNSETOWNER");
     close(fd);                                              /* persistent: the interface stays */
+    if (getuid() == 0) {   /* (run as root) the owner may attach without CAP_NET_ADMIN; creating needs it (Linux tun_set_iff) */
+        pid_t child = fork();
+        if (!child) {
+            if (setgid(1000) || setuid(1000)) _exit(90);
+            struct ifreq r; int t = open("/dev/net/tun", O_RDWR); memset(&r, 0, sizeof(r)); r.ifr_flags = IFF_TUN | IFF_NO_PI; strncpy(r.ifr_name, "tunp", IFNAMSIZ - 1);
+            if (ioctl(t, TUNSETIFF, &r)) _exit(1); close(t);
+            t = open("/dev/net/tun", O_RDWR); memset(&r, 0, sizeof(r)); r.ifr_flags = IFF_TUN | IFF_NO_PI; strncpy(r.ifr_name, "tunx", IFNAMSIZ - 1);
+            _exit(ioctl(t, TUNSETIFF, &r) == -1 && errno == EPERM ? 0 : 2);
+        }
+        int status = 0; waitpid(child, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "uid 1000 attaches to its own persistent tunp, cannot create tunx (%#x)", status);
+    }
     int again = open("/dev/net/tun", O_RDWR); struct ifreq ifr; memset(&ifr, 0, sizeof(ifr));
     ifr.ifr_flags = IFF_TUN | IFF_NO_PI; strncpy(ifr.ifr_name, "tunp", IFNAMSIZ - 1);
     CHECK(ioctl(again, TUNSETIFF, &ifr) == 0, "re-attach to the persistent tunp");

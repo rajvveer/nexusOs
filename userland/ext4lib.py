@@ -414,6 +414,14 @@ class Ext4:
         self.ipg, self.bpg = sb.inodes_per_group, sb.blocks_per_group
         self.isize = sb.inode_size
         self.blocks = sb.blocks_count
+        # A damaged superblock must not size what is read or allocated (fuzzing found a checker that committed 56 GB):
+        # the geometry has to be plausible and the volume no larger than its partition / image.
+        if not (8 <= self.bpg <= 8 * BLOCK and self.bpg % 8 == 0) or not (1 <= self.ipg <= 8 * BLOCK) or \
+                self.isize not in (128, 256, 512, 1024, 2048, 4096) or self.desc_size not in (32, 64, 128, 256, 512, 1024) or \
+                sb.first_data_block > 1 or not self.blocks:
+            raise ValueError('implausible ext4 geometry (damaged superblock)')
+        if self.blocks * BLOCK > self.length + (1 << 20):
+            raise ValueError('ext4 volume of %d blocks does not fit its %d-byte partition' % (self.blocks, self.length))
         self.ngroups = (self.blocks - sb.first_data_block + self.bpg - 1) // self.bpg
         self.gdt_blocks = (self.ngroups * self.desc_size + BLOCK - 1) // BLOCK
         gdt = b''.join(self.rb(sb.first_data_block + 1 + i) for i in range(self.gdt_blocks))
@@ -520,6 +528,8 @@ class Ext4:
     # inodes ----------------------------------------------------------------
     def inode_loc(self, ino):
         g, i = divmod(ino - 1, self.ipg)
+        if ino < 1 or g >= len(self.gds):   # a damaged reference (e.g. s_journal_inum) past the inode table
+            raise ValueError('inode number %d out of range' % ino)
         off = i * self.isize
         return self.gds[g].inode_table + off // BLOCK, off % BLOCK
 
@@ -547,6 +557,8 @@ class Ext4:
             magic, entries, emax, depth = struct.unpack_from('<HHHH', node, 0)
             if magic != EXT_MAGIC:
                 raise ValueError('bad extent header')
+            if entries > (len(node) - 12) // 12 or depth > 5 or (depth_expected is not None and depth != depth_expected):
+                raise ValueError('bad extent header (%d entries, depth %d)' % (entries, depth))   # damaged: never read past it or loop
             for i in range(entries):
                 o = 12 + 12 * i
                 if depth == 0:
@@ -560,7 +572,7 @@ class Ext4:
                     child = (hi << 32) | lo
                     if tree_blocks is not None:
                         tree_blocks.append(child)
-                    walk(self.rb(child))
+                    walk(self.rb(child), depth - 1)
         walk(inode.block)
         return out
 
@@ -1316,10 +1328,14 @@ def journal_map(fs):
         return None
     inode = fs.read_inode(jino)
     out = {}
+    n = inode.size // BLOCK
+    if n > fs.blocks:   # a damaged journal inode must not size the map (fuzzing: tens of GB)
+        raise ValueError('journal inode of %d blocks is larger than the volume' % n)
     for lblk, pblk, ln, uninit in fs.file_blocks(inode):
+        if len(out) + ln > fs.blocks:
+            raise ValueError('journal extents map more blocks than the volume has')
         for k in range(ln):
             out[lblk + k] = pblk + k
-    n = inode.size // BLOCK
     return [out.get(i) for i in range(n)]
 
 
@@ -1743,8 +1759,11 @@ class Checker:
                 self.err('journal needs recovery (start=%d)' % js['start'])
         self.journal = js
 
+    MAX_ERRORS = 2000   # a damaged image can produce millions: keep the first ones and count the rest
+
     def err(self, msg):
-        self.errors.append(msg)
+        if len(self.errors) < self.MAX_ERRORS: self.errors.append(msg)
+        elif len(self.errors) == self.MAX_ERRORS: self.errors.append('more errors not listed (the first %d are)' % self.MAX_ERRORS)
 
     def run(self):
         fs = self.fs
@@ -2026,6 +2045,8 @@ class Checker:
                 self.err('inode %d bad extent magic' % ino); return
             if entries > emax:
                 self.err('inode %d extent node overfull' % ino); return
+            if entries > (len(node) - 12) // 12 or depth > 5:   # a damaged header must not read past the node or recurse forever
+                self.err('inode %d extent node of %d bytes claims %d entries at depth %d' % (ino, len(node), entries, depth)); return
             if depth_hint is not None and depth != depth_hint:
                 self.err('inode %d extent depth mismatch' % ino)
             prev = None
@@ -2090,9 +2111,13 @@ class Checker:
         dx_blocks = set()
         if indexed:
             dx_blocks = self.check_htree(ino, inode, blocks)
-        for lb in range(nblocks):
-            if lb not in blocks:
-                self.err('directory %d hole at block %d' % (ino, lb)); continue
+        # holes are counted from the mapped blocks, never by walking a (possibly damaged, huge) i_size block by block
+        mapped = sorted(lb for lb in blocks if lb < nblocks)
+        holes = nblocks - len(mapped)
+        if holes:
+            first = next((lb for lb, have in enumerate(mapped) if lb != have), len(mapped))
+            self.err('directory %d has %d holes (first at block %d) in %d blocks' % (ino, holes, first, nblocks))
+        for lb in mapped:
             blk = fs.rb(blocks[lb])
             if lb in dx_blocks:
                 if lb == 0:

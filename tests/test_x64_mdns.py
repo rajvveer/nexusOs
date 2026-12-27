@@ -2,7 +2,7 @@
 (nss-mdns), DNS-SD browsing and publishing, a network printer found and printed to by CUPS through DNS-SD, the
 guest's own IPP Everywhere printer (ippeveprinter) announced on the wire. Checked from both ends.
 
-    python -I C:\\nexustest\\wave2\\pkgvm_lock.py run net2 -- python -I tests/test_x64_mdns.py WORK
+    python -I tests/test_x64_mdns.py WORK
            [--base INSTALLED.qcow2] [--smp 2] [--qmp-port 4724] [--port 9126]
 
 BASE (default: the production round's installed test base, read only) gets the worktree's services through
@@ -27,13 +27,14 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 import pkg_vm  # noqa: E402
 import ipp_printer  # noqa: E402
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path)
-ap.add_argument('--base', type=Path, default=Path(r'D:\nexustest\prod\ws_desk_runs\pkgbase\installed.qcow2'))
+ap.add_argument('--base', type=Path, default=nexus_paths.file('NEXUS_PKG_BASE', nexus_paths.runs('pkgbase') / 'installed.qcow2'))
 ap.add_argument('--smp', type=int, default=2); ap.add_argument('--qmp-port', type=int, default=4724)
 ap.add_argument('--port', type=int, default=9126, help='fixture UDP; +1 QEMU dgram; +2 IPP printer; +3 qemu-nbd')
 ap.add_argument('--accel', default='auto', choices=('auto', 'whpx', 'tcg'))

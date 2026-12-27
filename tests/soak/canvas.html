@@ -1,0 +1,25 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>soak canvas</title></head>
+<body style="margin:0;font:13px sans-serif">
+<canvas id="c" width="800" height="400"></canvas><div id="list"></div>
+<script>
+// Rendering and memory churn: a canvas with thousands of shapes per frame, a DOM list that grows and is rebuilt, typed
+// arrays allocated and dropped (garbage collection), a Web Worker computing hashes.
+const c = document.getElementById('c'), g = c.getContext('2d'), list = document.getElementById('list');
+let frame = 0, keep = [];
+function tick() {
+  frame++; g.clearRect(0, 0, 800, 400);
+  for (let i = 0; i < 2000; i++) { g.fillStyle = `rgba(${(i * 7 + frame) % 255},${(i * 13) % 255},${(frame * 3) % 255},0.5)`;
+    g.fillRect((i * 37 + frame) % 800, (i * 53) % 400, 6, 6); }
+  if (frame % 30 === 0) {
+    keep.push(new Float64Array(1 << 16).fill(frame)); if (keep.length > 40) keep = keep.slice(20);
+    const li = document.createElement('div'); li.textContent = `frame ${frame} ${keep.length}`; list.prepend(li);
+    if (list.childElementCount > 500) list.innerHTML = '';
+  }
+  requestAnimationFrame(tick);
+}
+tick();
+const worker = new Worker(URL.createObjectURL(new Blob([`
+  onmessage = e => { let h = 0; for (let i = 0; i < 5e6; i++) h = (h * 31 + i) | 0; postMessage(h); };`], {type: 'text/javascript'})));
+worker.onmessage = () => setTimeout(() => worker.postMessage(0), 500); worker.postMessage(0);
+</script></body></html>

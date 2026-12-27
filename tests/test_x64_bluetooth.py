@@ -12,12 +12,13 @@ from pathlib import Path
 import argparse, importlib.util, json, re, shutil, socket, subprocess, time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 HERE = ROOT / 'arch/x86_64'
 OUT = HERE / 'out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 CASES = ['hci', 'smp']
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('work', nargs='?', type=Path, default=Path(r'D:\nexustest\native64-bluetooth'))
+parser.add_argument('work', nargs='?', type=Path, default=nexus_paths.runs('native64-bluetooth'))
 parser.add_argument('--tcg', action='store_true'); parser.add_argument('--qmp-port', type=int, default=4756)
 parser.add_argument('--only', nargs='+', choices=CASES, default=CASES)
 options = parser.parse_args()

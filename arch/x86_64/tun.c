@@ -157,11 +157,11 @@ static int set_iff(struct tun_file* tf, uint64_t argument) {
             if (strcmp(dev->kind, tap ? "tap" : "tun")) return -22;
             t = tun_of(dev); if (!t) return -22;
             if (t->attached && !(want & IFF_MULTI_QUEUE)) return -16;   /* EBUSY: already owned */
-            if (t->owner != ~0u && t->owner != credentials_kernel_id(credentials_current(), false, 3) && !net_raw_capable()) return -1;
+            if (t->owner != ~0u && t->owner != credentials_kernel_id(credentials_current(), false, 3) && !netlink_admin()) return -1;   /* Linux tun_not_capable */
         }
     }
     if (!t) {
-        if (!net_raw_capable()) return -1;                     /* creating a new interface needs CAP_NET_ADMIN/owner */
+        if (!netlink_admin()) return -1;                       /* creating a new interface needs CAP_NET_ADMIN (was CAP_NET_RAW) */
         t = create_device(name, tap, credentials_kernel_id(credentials_current(), false, 3));
         if (!t) return -12;
     }

@@ -4,7 +4,7 @@ python -I tests/test_x64_firefox_esr.py WORK --base INSTALLED.qcow2 [--port 9105
        [--proxy-cache DIR] [--write-cache DIR] [--smp 2]
 INSTALLED.qcow2: the installed Debian base that tests/test_x64_services.py --keep-installed leaves (pkg group).
 Boots it on a fresh overlay (the base is never written), installs firefox-esr through a deb.debian.org-only caching
-proxy (reads --proxy-cache, default the shared D:\\nexustest\\pkgs\\pkg-cache\\apt-proxy, read only; new downloads go to
+proxy (reads --proxy-cache, default nexus_paths NEXUS_APT_PROXY_CACHE, read only; new downloads go to
 --write-cache), then as the desktop user runs `firefox-esr --headless --screenshot` of a local page and checks the PNG
 (size, PNG signature, the page's colour), and `firefox-esr --version`. Fails on any USER_FAULT of firefox, on
 KERNEL_FAULT, and lists every `ENOSYS syscall=` seen.
@@ -16,11 +16,12 @@ pkg-style: run it under C:\\nexustest\\wave2\\pkgvm_lock.py; the refreshed test 
 from pathlib import Path
 import argparse, http.server, re, struct, sys, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 
+sys.path.insert(0, str(Path(__file__).resolve().parent)); import nexus_paths  # noqa: E402
 parser = argparse.ArgumentParser()
 parser.add_argument('work'); parser.add_argument('--base', required=True)
 parser.add_argument('--port', type=int, default=9105); parser.add_argument('--qmp-port', type=int, default=4705)
-parser.add_argument('--proxy-cache', default=r'D:\nexustest\pkgs\pkg-cache\apt-proxy')
-parser.add_argument('--write-cache', default=r'D:\nexustest\wave2\ws_kabi_cache\apt-proxy')
+parser.add_argument('--proxy-cache', default=str(nexus_paths.cache('apt-proxy')))
+parser.add_argument('--write-cache', default=str(nexus_paths.runs('apt-proxy-new')))
 parser.add_argument('--smp', type=int, default=2); parser.add_argument('--memory', default='2048')
 options = parser.parse_args()
 ROOT = Path(__file__).resolve().parents[1]

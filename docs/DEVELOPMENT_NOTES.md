@@ -222,12 +222,12 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   timerfd/signalfd, the journal flood, SMAP default-on, the FAT lost-cluster cause, fatput rmdir, workspace paths in the
   scripts pkg2 converted, Notepad++ x86 under Wine - see the wave-2 sections below):
   the `test_x64_hda` click is QEMU's timer-mode hda-codec overrun, attributed by the test (hw2 section; interleaved on the merged tree 2026-11-12: test_x64_hda 4/4 vs base 4/4, test_x64_audio 4/4 vs base 4/4);
-  **security**: Secure Boot signs KERNEL.BIN only - the command line (EFI LoadOptions, `\EFI\NEXUS\CMDLINE.TXT`) is not
-  signed, so ESP access can set `lockdown=none`, `nosmap`, `roothash=`, `init=` (needs a signed/built-in command line or
-  an allowlist under Secure Boot); the kernel has no entropy source besides RDRAND (Bluetooth SC pairing, getrandom on
-  CPUs without it); KASLR has no boot-time slide; the desktop owner (uid 1000) still administers the network implicitly
-  (netlink.c `desktop_owner`): moving the Network panel and the Wi-Fi supplicant behind nexus-polkitd needs a root
-  network service first (FAT32 roots have no set-ID and no root process);
+  **security**: the command line is covered under Secure Boot (signed built-in line + allowlist), KASLR has a boot-time
+  slide ("Boot chain" below), the kernel has its own random number generator and the network is administered only by the
+  root service nexus-netd behind nexus-polkitd ("Security completion" below); unsigned `root=`/`cryptroot=` still pick the
+  root volume under Secure Boot (no measured boot/TPM), the physical load address and the direct-map base are not
+  randomized, seat-device descriptors are not revoked at a session switch, there is no vDSO getrandom and the kernel
+  stack-protector guard is seeded before the random number generator exists;
   **desktop**: logind InteractiveAuthorization through the broker, the ScreenCast portal (PipeWire; timerfd/signalfd/
   timer_create exist now), X11 PRIMARY selection (zwp_primary_selection_v1), an Aurora Wi-Fi tab screenshot test;
   Wine 10.0's winewayland has no wl_data_device (no clipboard/drag and drop for Wayland Wine windows) and HTAs cannot
@@ -237,11 +237,12 @@ are in `C:\nexustest\prod\reports\*.md`, the integrator's merge record in `C:\ne
   (no EC/WMI), wake-on-LAN (QEMU NICs);
   **hardware**: MT7922 Wi-Fi (`struct wifi_driver_ops`, `arch/x86_64/wifi.h`) and btmtk firmware, Bluetooth SCO/ISO
   audio, HID host/uhid, rfkill, LE privacy, SDL2/ffmpeg application checks; every driver still unverified on real hardware;
-  **size**: kernel.bin is 2,768,896 of the 2,946,560-byte floppy cap (177,664 left, 94% used): the next wave needs a
-  compressed kernel image or a larger cap;
-  **workspace**: new wave-2 tests and installers again name `D:\nexustest` paths (32 tests; bluez/wifi caches default to
-  the agents' folders `D:\nexustest\wave2\ws_hw2_pkgs` / `ws_net2_pkgs`): move them to nexus_paths + shared read-only
-  caches like `D:\nexustest\pkgs\storage2`;
+  **size**: solved by the compressed kernel image (boot chain section below);
+  **workspace**: [wave 3, stab3: done - the 32 tests and the bluez/wifi installers use nexus_paths; shared read-only caches
+  D:\nexustest\pkgs\{bluez,wifi,desk-apt,polkit-tools,ime,pkgbase}];
+  **stability** (wave 3, stab3): no NMI watchdog (a CPU spinning with interrupts off is reported by its neighbours,
+  without its own backtrace); the crash log is opt-in per disk (crashlog_tools.py enable; the user's FAT32 disk needs it
+  at publish); pid 1 is not SIGNAL_UNKILLABLE yet (kabi3);
   **the user's disk** (publish steps, with a backup): its 6,576 lost FAT clusters from before wave 2 (`userland/fatfsck.py -a`
   or one boot with `fsck.mode=force`), pkg2's patched winewayland.so (`winewayland_build.py install`), fcitx5 optional
   (`ime_install.py`, 55 MiB).
@@ -1425,6 +1426,328 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   dialog's exec and its connection (the kernel reports TracerPid 0); the fully trusted path is a prompt drawn by
   Aurora itself. Logind's challenges still answer InteractiveAuthorizationRequired; switching users needs the target's
   password even for the previous user (macOS behaviour).
+
+## Boot chain: compressed kernel, KASLR slide, Secure Boot command line, boot time (wave 3, boot3, 2026-11-12)
+
+- **Compressed kernel.bin (M1)**: `arch/x86_64/zimage.py` packs the flat image (`out/kernel-flat.bin`) into
+  `out/kernel.bin` = NXKRNL64 header **version 2** + a 32-bit BIOS stub (`zboot.asm` + `zboot.c`, i686, runs at 16 MiB)
+  + the image as one raw DEFLATE stream + the KASLR relocation table + a 256-byte built-in command line. Every boot
+  path loads that file: BIOS stage 2 (floppy, El Torito, BIOS boot partition; `boot/boot2.asm` loads it at 0x100000 as
+  before) jumps into the stub, which copies itself to 16 MiB, unpacks (`inflate.h`, own bounds-checked decoder, CRC-32)
+  and jumps to start32; BOOTX64.EFI verifies the signature over the compressed file and unpacks it itself. Version 1
+  (flat) still boots. Image + BSS limit 8 MiB (linker.ld, `NEXUS_KERNEL_LIMIT` in boot_info.h; OVMF keeps 8 MiB.. for
+  itself), text/rodata 4 KiB-protected up to 8 MiB (`protect_kernel` image_pt). Sizes: kernel.bin 1.43 MB (flat
+  2.77 MB, DEFLATE 50.5%); floppy headroom 1.51 MB compressed (~3 MB of kernel growth), image+BSS headroom 3.37 MB.
+  `zimage.py info|unpack|relocs|cmdline KERNEL.BIN`. Record: `C:\nexustest\wave3\boot3_M1.md`.
+- **KASLR (M2)**: the loaders pick a random 2 MiB-aligned slide in [0, 1016 MiB] (509 slots; entropy: UEFI
+  EFI_RNG_PROTOCOL, RDSEED, RDRAND, folded with TSC/PIT jitter; without RDSEED/RDRAND the boot log says WEAK) and add it
+  to the ~25,900 in-image absolute relocation sites (table from `kernel-relocs.elf`, checked byte-identical to the
+  shipped image; `kaslr_boot.h` validates every entry before writing). `kaslr.c` holds `kaslr_info` (slide, flags,
+  slots, the build's SHA-256 of the unrelocated text+rodata); start32 maps the image at KERNEL_VMA + slide through
+  `boot_kpd` (entry.asm), `virt_to_phys` subtracts the slide (native.h; `kaslr_offset()` is the accessor for
+  symbolizers), protect_kernel unmaps the rest of the image window. `/proc/kallsyms` reveals slid addresses
+  (kptr_restrict + CAP_SYSLOG as before); the crash path prints `[64] KERNEL_OFFSET`; `arch/x86_64/ksymbolize.py LOG`
+  symbolizes RIP/KERNEL_STACK lines with the logged slide. Hibernation: the identity is the build SHA (the same for
+  every slide); the image records its slide and the resuming kernel jumps into the image's layout (CR3 switch and a
+  small GDT through the direct map: `hibernate_restore_tail`, pm_asm.asm). `nokaslr` keeps the linked addresses;
+  `kaslr.slide=N` forces one (tests; refused under Secure Boot). Boot log:
+  `[64] KASLR on slide=0x... text=0x... slots=509 by=bios-stub|uefi entropy=efi-rng+rdseed+rdrand+tsc`.
+  Not randomized: the physical load address (0x100000) and the direct-map base. Callers must not call an undefined
+  weak function directly (its PC-relative displacement cannot be relocated; kernel.c's CRNG hook calls indirectly).
+- **CRNG seed seam (sec3)**: struct nexus_boot_info gains at its end `rng_seed_size, rng_seed_flags, rng_seed[64]`
+  (UEFI: EFI_RNG + RDSEED/RDRAND/TSC; BIOS: the stub's hand-off block at 0x9A00, `struct nexus_bios_handoff`, copied and
+  wiped by boot_info.c) and `cmdline_refused[256]`; kernel.c feeds the seed to sec3's weak `random_add_bootloader` and
+  wipes it. A loader starting a pre-wave-3 kernel passes the old boot_info size (A/B rollbacks stay bootable).
+- **Secure Boot covers the command line (M3)**: under firmware Secure Boot the command line is kernel.bin's built-in
+  line (signed with the kernel; `zimage.py cmdline kernel.bin "..."` or `NEXUS_KERNEL_CMDLINE` at build time, then
+  sign), the loader's own options (nexus.secureboot=1, A/B, `diag` when D is held), then only the options of
+  CMDLINE.TXT / EFI LoadOptions that `uefi/cmdline_policy.h` allows: `rootwait noresume diag quiet noswap
+  lockdown=confidentiality` + hardware workarounds (`noioapic noapic nox2apic x2apic nosmp acpi=off acpi.noaml nohz=off
+  tsc=pmtimer|hpet tick=pit|lapic nvme.apst=keep usb-storage.no_uas hda.* ac97.capture=line rd.lvm=0 lvm=0 rd.md=0 md=0
+  raid=noautodetect nexus.install.encrypt nexus.install.poweroff`) and the keys `root= resume= resume_offset=
+  cryptroot= cryptroot.name= cryptroot.tries= rd.luks.uuid= rd.lvm.vg= rd.lvm.lv= vconsole.keymap=
+  rd.vconsole.keymap= video= diag.wait= acpi_osi= nexus.install= loglevel=`; the A/B keys only from LoadOptions
+  carrying nexus.chained=1. Everything else (lockdown=none|integrity, nosmap, nokaslr, kaslr.slide=, init=, roothash=,
+  nexus.slot=, nexus.secureboot=, kguard.probe, traces, test hooks, nexus.install.yes, unknown words) is refused:
+  `Secure Boot: refused unsigned kernel option X (CMDLINE.TXT|LoadOptions)` on the console/COM1 and
+  `[64] SECUREBOOT refused unsigned kernel options: ...` in the kernel log; `[64] SECUREBOOT ... cmdline=signed+allowlist`.
+  QEMU fw_cfg `opt/nexus/cmdline` is hypervisor input and not filtered. A/B bundles carry the signed built-in line in
+  their kernel.bin. Also: a hibernation image is not restored under kernel lockdown (CRC-checked, not authenticated).
+  Residual risks: unsigned `root=`/`cryptroot=` still choose the root volume (redirection to another partition stays
+  possible; needs measured boot/TPM); someone who can write EFI boot entries can choose the other signed A/B slot
+  (rollback to an older signed kernel).
+- **Boot time (M4)**, WHPX, launcher machine (q35, NVMe, e1000e, xHCI, AC97, 4 CPUs, 2 GiB), QEMU start ->
+  `[64] LOADING /sbin/init` (`tests/boot_phases.py DISK WORK [--uefi]`, host timestamps of every serial line):
+  BIOS 2.82 s -> 1.80 s, UEFI 2.47 s -> 2.21 s (OVMF itself varied 1.10-1.37 s between runs; the loader phase
+  0.63 -> 0.18 s, USB 0.27 -> 0.18 s). Cuts: stage 2's D-key window 0.5 s -> 0.1 s and multi-sector INT 13h reads (a
+  track / a 32 KiB chunk per call; the floppy read was 0.65 s) - x86-64 parts of boot2.asm only, the i386 stage 2 is
+  byte-identical; the compressed kernel (1.36 MB less to read); UEFI loader D-key window 300 -> 60 ms and the A/B root
+  search connects only PCI storage/USB controllers instead of every handle (180 ms + a 94 ms ExitBootServices: the
+  firmware's network stack); USB root ports debounced together (one 100 ms TATTDB instead of one per device, usb.c).
+  Not ours: QEMU/WHPX start ~0.6 s, SeaBIOS ~0.3 s, OVMF ~1.1-1.4 s. Left: SMP/TSC sync 50 ms, AHCI link settle 100 ms
+  (Linux's debounce timing), LAPIC/TSC calibration, boot self-tests (~80 ms; kept, tests grep their markers).
+- **Tests**: `tests/test_x64_zboot.py [--whpx]` (format, inflate fuzz vs zlib on x86-64+i686, corrupt/short images,
+  flat v1, BIOS/UEFI boots, +1.5 MiB / 8 MiB headroom relinks), `tests/test_x64_kaslr_boot.py [--whpx]` (table vs
+  kaslr.py, C applier vs zimage.slid, hostile tables, identity, slot choice, forced/random/weak/UEFI/SMP boots, kallsyms
+  address = kernel.elf + slide, kguard faults symbolized), `tests/test_x64_sb_cmdline.py` (policy fuzz, hostile
+  CMDLINE.TXT and EFI boot-entry LoadOptions under Secure Boot, signed built-in line honoured, tampered built-in line
+  refused, Secure Boot off unfiltered), `tests/test_x64_update_sb.py` (now also: hostile CMDLINE.TXT refused on every
+  boot, the bundle's signed built-in line in slot b, a slot-a kernel whose built-in line was changed after signing
+  refused), `tests/test_x64_suspend.py` (hibernation across different slides on BIOS and UEFI; hibernate-kernel builds
+  its other kernel with zimage), `tests/boot_phases.py` (measurement).
+
+## Security completion: kernel CRNG, root network service, privilege audit (wave 3, sec3, 2026-11-14)
+
+**Kernel random number generator** (new `arch/x86_64/random.c` + `random.h`; Linux 6.x drivers/char/random.c construction,
+written from its description). A BLAKE2s input pool (256-bit credit) feeds a ChaCha20 CRNG: base key reseeded from the
+pool when 128/256 bits are credited and then every 60 s (sooner early in boot), per-CPU keys by fast key erasure,
+per-CPU 96-byte batches for `get_random_u32/u64`, `get_random_u32_below` (Lemire). Sources: interrupt timing (per-CPU
+SipHash fast pool, hook in process.c trap64, credit count/64 bits per mix), a jitterentropy-style CPU-jitter source
+(memory-walk timing, stuck/repetition/adaptive-proportion health tests, 1 bit per 3 non-stuck samples with a 25 % margin;
+run at boot when not ready and by waiters), RDSEED/RDRAND (64 bytes at boot, credited only with `random.trust_cpu`, mixed
+into every extraction), the boot-loader seed (`random_add_bootloader()`; boot3's M2 adds the boot_info field,
+`random.trust_bootloader`), **virtio-rng** (modern PCI, polled, INTx off, credited 1000/1024 like Linux; harvested at boot,
+at every reseed and by waiters; `build.py` launcher adds `-device virtio-rng-pci`), and the **seed file**
+`/var/lib/nexus/random-seed` (kernel: loaded after the root mount, refreshed at once, saved in vfs.c `disk_shutdown`;
+credit rules like systemd-random-seed: the creditable flag is written only when the CRNG was ready and is cleared on disk
+before the old seed is credited; never with `random.seed_credit=0` or a read-only root; on ext4 only a root:root 0600
+regular file; on FAT32 `/var/lib/nexus` is root-private by kernel policy; created only where `/var/lib/nexus` exists -
+made by Aurora's root phase and the installer - so test and application disks stay byte-identical).
+Boot KATs: BLAKE2s (RFC 7693), ChaCha20 (RFC 8439 2.3.2) and the construction itself against a host model; a failure
+panics. Boot lines `[64] RANDOM cpu ... selftest=pass`, `[64] RANDOM crng init done source=... uptime_ms=...`.
+- User ABI: getrandom (GRND_NONBLOCK/RANDOM/INSECURE, blocking until ready, interruptible, MAX_RW clamp, short count at a
+  fault, upper flag bits ignored), `/dev/random` (blocks until ready) and `/dev/urandom` (never blocks), both 0666: writes
+  mix without credit, poll POLLIN once ready (wakes epoll/poll waiters), ioctls RNDGETENTCNT, RNDADDTOENTCNT,
+  RNDADDENTROPY (all bytes must reach the pool), RNDZAPENTCNT/RNDCLEARPOOL (no-ops), RNDRESEEDCRNG (ENODATA before init),
+  others EINVAL, all but the first CAP_SYS_ADMIN; `/proc/sys/kernel/random/{boot_id,entropy_avail,poolsize,
+  urandom_min_reseed_secs,uuid,write_wakeup_threshold}` (the two tunables root-writable, accepted and ignored as Linux);
+  AT_RANDOM per exec. vDSO getrandom is NOT provided: glibc 2.41 uses `__vdso_getrandom` only when the vDSO exports it and
+  otherwise calls the syscall (~230 ns for 16 bytes under WHPX).
+- Kernel consumers: `native_random()` is the CRNG (ASLR, AT_RANDOM, TCP ISN, ephemeral ports, LUKS/osinstall keys and
+  UUIDs, Bluetooth SMP, WireGuard, DHCP xids, TUN/rtl8169 MACs, dm-integrity salts); `net_random32` (IPv6 temporary
+  addresses, ND/DAD nonces, MLD/DHCPv6 timers, fragment ids) = `get_random_u32`; NAT `random` port selection (was the
+  TSC); ext4 inode generations (was an LCG). A CPU without RDRAND now runs dynamic ELF programs (exec used to refuse).
+- Not covered: the kernel stack-protector guard is still seeded in entry.asm before C (RDRAND, RDTSC fallback); boot3's
+  M2 seed should feed it too. A disk image cloned with its seed file credits the same seed on both machines (as systemd).
+
+**Root network service and the session's lost network rights.** `netlink.c netlink_admin()` is CAP_NET_ADMIN only now
+(the desktop owner keeps only `owner_raw` CAP_NET_RAW for ping/tcpdump); TUN/TAP creation needs CAP_NET_ADMIN (was
+CAP_NET_RAW); nfnetlink now requires CAP_NET_ADMIN at all (audit finding below).
+- **Aurora's root phase**: the kernel starts an init that carries the ELF note `NexusOS`/0x4E580001/`init-privdrop` as root
+  (credentials.c `credentials_init_privdrop`, one-shot `credentials_boot_task` in process.c task_run; every other init and
+  the kernel keep uid 1000). `aurora_netstatus_privsep()` (first line of desktop.c main) starts `/usr/libexec/nexus-netd`
+  and, on a FAT32 root, `/usr/libexec/nexus-polkitd` (ext4: nexusd's unit), then drops to uid/gid 1000 with no groups and
+  no capabilities for good (it exits rather than run the desktop as root); `/nexus/init-as-root` test disks keep root.
+  Without nexus-netd on the disk the root phase runs `aurora-app network --apply` once before the drop.
+  Line: `[64] AURORA PRIVSEP root services started (...); desktop runs as uid=1000 gid=1000 CapEff=0000000000000000`.
+  Shut Down: the desktop user cannot signal root processes, so the services get the read end of a "lifeline" pipe
+  (`NEXUS_LIFELINE_FD`; pid 1 holds the close-on-exec write end) and stop on end-of-file; desktop.c `processes()` closes
+  it before its SIGTERM/SIGKILL (`aurora_netstatus_shutdown`); netd first stops the system wpa_supplicants it started
+  (TERMINATE, pid file fallback), which `-B` reparented to pid 1.
+- **nexus-netd** (`nexus_netd.c`, engine `netcfg.c/.h` shared with aurora_network.c by `#include`): applies
+  `/etc/nexus/network.conf` at start (imports the session's old `/home/nexus/.aurora/network.conf` once, strictly
+  validated), runs the system wpa_supplicant (`/run/nexus-wpa`, `/var/lib/nexus/wpa_supplicant-IFACE.conf`, imports the
+  session's saved networks keeping only whitelisted keys), and serves `/run/nexus-netd.sock`: PING, GET, APPLY, SET
+  (key=value ... END), WPA (read-only commands + SCAN), WIFI-START, WIFI-CONNECT, WIFI-FORGET. Changes are authorized
+  through nexus-polkitd for the peer's SO_PEERCRED uid (`org.nexus.network.configure`): CHALLENGE -> `AUTH-REQUIRED`, the
+  Network panel then runs the Aurora authentication dialog (`aurora-app authenticate`) and repeats the request
+  (netcfg.c `netd_request`); a request may also carry `AUTH <password>`. Hostile input: 5 s / 8 KiB per request, strict
+  validation, NUL refused, interface names `wl[a-z0-9]`, Wi-Fi strings without quotes/backslashes.
+- **nexus-polkitd** gained auth_*_keep (5-minute temporary authorization of uid+action after a successful CHECK; QUERY
+  answers AUTHORIZED meanwhile; a CHECK with a password is always verified), root subjects authorized, `auth_admin` falls
+  back to root's identity only when no account is an administrator (polkit's behaviour), passwordless identities
+  authorized as pam_unix `nullok` (the FAT32 desktop without accounts keeps working without prompts), strict parsing, a
+  5 s read timeout per client, `DENIED <reason>`. Network actions are `auth_admin_keep`.
+- **FAT32 root policy** (kernel.c): `/etc/nexus` and `/run` are root-writable (CAP_DAC_OVERRIDE), `/var/lib/nexus`,
+  `/var/lib/nexus-auth` (password tally) and `/run/nexus-wpa` root-private; sockets under `/run` are connectable by any
+  user (root services authenticate peers); root's chmod in the root-private ones succeeds without effect (fixed
+  root-only 0700, like vfat `quiet`; wpa_supplicant chmods its control socket) - fsext.c `fat_chmod`.
+- Installed by `sysinstall.py services --aurora` (ext4: `/usr/libexec/nexus-netd`); FAT32 desktop disks need
+  `usr/libexec/{nexus-netd,nexus-polkitd,nexus-auth}` staged with desktop.elf (publish step).
+
+**Privilege audit** (each with an exploit-style regression in `audit_user.c` / `netd_test_user.c`):
+1. nfnetlink (nftables) had no capability check: any user, even a sandbox in its own netns, could list/flush/replace the
+   host firewall -> netlink.c: CAP_NET_ADMIN for every NETLINK_NETFILTER message.
+2. setpriority/sched_setscheduler/sched_setparam/sched_setaffinity checked nothing (renice other users' processes, raise
+   priority, take SCHED_FIFO) -> process.c task_sched_call: owner or CAP_SYS_NICE, RLIMIT_NICE/RLIMIT_RTPRIO.
+3. `/proc/PID/oom_score_adj` (and comm) of another user's process was writable (get root daemons OOM-killed) -> proc.c:
+   owner (Linux task_dump_owner) or CAP_DAC_OVERRIDE at open.
+4. Seat devices (`/dev/uinput`, `/dev/input/event*`, ALSA hw nodes, video4linux) were fixed to uid 1000: with another user
+   at the console a background session could read its input or inject keystrokes -> hwnode.c follows the console user
+   (seat_device_access). Open descriptors are not revoked at a switch (limit).
+5. TUN/TAP creation needed only CAP_NET_RAW -> CAP_NET_ADMIN (owner attach as Linux tun_not_capable).
+6. Landlock: a restricted thread could change the mount topology -> mount, umount2, pivot_root and the new mount API are
+   EPERM for a domain that handles fs rights (Linux hook_sb_mount & co).
+Reviewed without findings: kill/pidfd signal permissions, ptrace/Yama and /proc/PID/{mem,maps,environ,fd,ns,cwd,root,exe},
+set-ID exec (mapped owners only, no_new_privs, tracer), SCM_CREDENTIALS (own ids only), SysV IPC (ipcperms), prlimit,
+ioprio, keyctl, loop/dm/md/blockdev, mount (CAP_SYS_ADMIN, user USB mounts under /media/USER), sysfs power writes (the
+session owner by policy), uts/time/swap syscalls. Requirements for cont3's mount/user/cgroup namespaces and overlayfs:
+`C:\nexustest\wave3\ws_sec3_notes.md`.
+
+**Self-protection added**: hardened usercopy (uaccess.c `usercopy_check` before every copy_to/from_user: size > INT_MAX
+or wrap, kernel text copied out, task-stack objects that run past the stack or into its guard page are refused and
+logged; `hardened_usercopy=off`); `__ro_after_init` for the IDT and the stack-protector guard page (kernel.c
+`kernel_ro_after_init` after the root mount); `/proc/PID/status` now shows CapInh/CapPrm/CapEff/CapBnd/CapAmb and
+NoNewPrivs as Linux (procext.c + credentials.c `credentials_status_caps`). Already present: stack protector,
+SMEP/SMAP/UMIP, W^X, kptr/dmesg restrict, lockdown, init_on_alloc/free (page_alloc and kslab zero), reference overflow
+panics. Cost of hardened usercopy (WHPX, on vs off, median of interleaved boots, two sessions): getrandom(16) 234/220 and
+223/230 ns, read(64) 107/107 and 105/105 ns, getppid 102/95 and 94/97 ns, fstat 144/147 and 136/145 ns - within noise.
+
+**Tests** (`w3sec3`): `test_x64_random.py WORK` (12 cases: cpu smp1/2, trust_cpu=off, no-RDRAND jitter, virtio-rng,
+unready + blocked readers woken by RNDADDENTROPY + EINTR, seed-file credit/no-credit on ext4 and FAT32, seed creation
+only with /var/lib/nexus); `test_x64_netd.py WORK` (FAT32 + ext4 x 1/2 CPUs: uid 1000 refused everywhere, broker
+AUTH-REQUIRED/CHECK/keep, hostile netd and broker requests); `test_x64_audit.py WORK` (smp1/2 + WHPX cost A/B).
+Changed: `test_x64_wifi.py`'s Aurora Wi-Fi section now goes through nexus-netd (import of the session's saved network
+without engine/cert keys, system supplicant, connect/scan/forget, restart reconnect; the session-owned supplicant path
+needs CAP_NET_ADMIN the session no longer has); `test_aurora_network.py` asserts the root phase, netd and the lifeline
+stop at Shut Down; `test_aurora_network6.py` stages netd/polkitd/nexus-auth (the setting lands in /etc/nexus);
+`test_x64.py` no_entropy boots `-cpu max,-rdrand,-rdseed` with every test passing; network tests run their agents as
+root (`/nexus/init-as-root`); tun/packet campaigns use root for the admin parts; `test_x64_netwire.py` ports from
+`NEXUS_NETWIRE_PORTS`.
+Found on the way: WireGuard's "first tunnel ping lost" (previous section's unexplained miss; 2 of 4 runs at 1 CPU here)
+was `wireguard_poll(now)` with a `now` read before the poll's frames were processed: a session the handshake response
+created in between was newer than it, `now - created_ns` wrapped and the fresh keypair was wiped (wireguard.c now
+re-reads the clock). `test_x64_ipv6_apps.py`'s page attached onload/onerror after the images, so an image that finished
+first was never counted and Chrome's page never reported (gate timeout under host load); the page now counts images
+that are already complete.
+Verified in QEMU (2026-11-14, final build): w3sec3 3/3, net 14/14, w2net 10/10 without mdns (needs a pkg base; not
+run), full 30/30, sec 9/9, w2sec 7/7, power_aurora 1/1 (the desk disk needs `/nexus/hiber.img`), swap api; on the
+build before the last fsext.c chmod change: desk 11/11, w2desk 8/8 without the pkg-base tests (sessions, portal, orca,
+polkit_agent: not run), test_x64_kabi, test_aurora_fcitx5, test_x64_swap_chrome. `test_x64_swap --only debian` cannot
+run on a copy of the integ desk disk (no Debian `swapon` on it).
+
+## Stability and reliability: debug kernel, lockup watchdog, crash log, crash reports, fuzzing, soak (wave 3, stab3, 2026-11-13)
+
+- **Debug kernel** (`python -I arch/x86_64/build.py build --debug` -> `out/kernel-debug{,-flat}.bin`, `kernel-debug.elf`,
+  `nexus64-debug.img`, `nexus64-debug-uefi.img`, `nexus64-debug.iso`, `efiboot-debug.img`; the release outputs stay as they
+  were): `-DNEXUS_DEBUG_KERNEL=1 -fno-omit-frame-pointer`, hooks compile to nothing in the release build (`kdebug.h`).
+  - **lockdep** (`lockdep.c`, hooks in smp.c `kernel_lock_*`, `spin_acquire/try/release`, `sched_lock/unlock`): a class per
+    static lock (named from kallsyms: pmm_lock, cache_lock, swap_lock, kmsg_lock, serial_lock, dm_lock, ...; new static locks
+    of any wave-3 area are classified automatically) and per acquiring function for embedded locks (`lock@space_lock_task`,
+    `lock@space_lock_other`, `lock@space_fault_fast`, uACPI's); per-CPU held-lock stacks; order graph with cycle reports
+    ("possible circular locking dependency" + the existing chain + held locks + backtrace); hard-IRQ vs IRQs-enabled
+    usage; sleeping with a spinlock held / in an IRQ handler (task_yield). Reports continue (Linux behaviour).
+  - **page/slab sanitizer** (`memdebug.c`, hooks in memory.c `zone_alloc`/`page_free`/`page_index`/`memory_page_claim` and
+    the allocation wrappers, kslab.c debug layout): freed pages filled with 0x6b and held in a 1024-page quarantine
+    (64 when free memory is low; counted as free, so every page baseline still balances; drained when an allocation
+    finds no free page, else reclaim stops early and writes fail short - test_x64_swap), poison verified when they
+    leave it and when reallocated (use-after-free WRITE with alloc + free sites); retain/free/references of a free or
+    quarantined page panics with both sites (double free); kslab objects get redzones (overflow either side), a
+    256-object quarantine, double free / invalid free / UAF-write reports; kalloc too.
+  - **kmemleak** (`/proc/kmemleak`: a read from offset 0 scans; watchdogd scans every 10 minutes): roots = kernel
+    .data/.bss + page tables, conservative scan of every reachable page/slab object (direct-map and physical
+    addresses, end-of-object pointers), objects unreferenced in two scans and older than 10 s reported with their
+    allocation site; `[64] KMEMLEAK ...` console lines.
+  - run_file_args' "process allocation ownership leak" panic first prints the pages allocated since its checkpoint and
+    still held, by allocation site (debug kernel). List checks on the runqueue / wait / timer queues (KDEBUG_LIST_CHECK);
+    `KDEBUG_REFCOUNT` (the core refcounts - address space, fs state, open file, pid - already panic on overflow/underflow).
+  - **I/O ownership** (`KDEBUG_IO_OWNED`, blockio.c's rule): a task inside ext4 metadata code (`ext4_journal.c` get) or the
+    orphan collector (`inode.c`) while another task sleeps in a disk wait as the I/O owner reports "filesystem code
+    entered while another task owns the I/O path (missing block_io_barrier)" (the terminate()/io_free race class; the
+    lead's one-line fix is in process.c terminate()). lockdep's stats line counts them (`io_owner=`).
+  - Running the suite on it: `python -I tests/debug_tree.py D:\...\dbgtree` (a copy of the tree whose out/ holds the debug
+    images under the usual names; tools + chrome-root are junctions), `w3_suite.py ... <dbgtree>\NexusOS RUNS group...`,
+    then `python -I tests/debug_tree.py --scan RUNS` lists every distinct KDEBUG/KMEMLEAK/WATCHDOG report.
+- **Lockup watchdog, release kernel, on by default** (`watchdog.c`): soft lockup = a CPU in kernel mode for
+  `watchdog_thresh` (20 s) without returning to user, a scheduler pass or idle (per-CPU progress counters bumped in
+  trap64's return path and the scheduler loop; checked from every interrupt, rate-limited, so neighbours report a CPU
+  spinning with interrupts off); lock waits over the threshold in the big-lock / sched-lock / spinlock spin loops report
+  the lock, its holder CPU and the waiter's stack; hung task = uninterruptible sleep (D) over `hung_task_timeout_secs`
+  (120 s) found by the kernel thread `watchdogd` (every 10 s); "init exited but tasks remain" dumps every task (SysRq-t
+  style: `task_dump_all`). Reports: `[64] WATCHDOG: BUG: soft lockup - CPU#n stuck for Ns! [comm:pid]`, `... waited Ns for
+  the big kernel lock held by CPU#m`, `INFO: task comm:pid blocked for more than N seconds.` + symbolized backtrace,
+  written to COM1 directly (a stuck console-lock holder cannot block it) and into the crash log. Boot options
+  `nowatchdog`/`watchdog=off`, `watchdog_thresh=N`, `hung_task_timeout_secs=N` (0 off), `watchdog.panic`.
+- **Persistent crash log** (`crashlog.c`, `crashlog_tools.py`): opt-in per disk - only a disk with `/nexus/crash` keeps
+  one (`python -I arch/x86_64/crashlog_tools.py enable DISK` makes `/nexus/crash/pstore.bin`, 128 KiB; test disks without
+  it are never written). At boot (init path only) the kernel maps pstore.bin to sectors and writes this boot's header
+  into its first sector; at panic that sector is read back first and nothing is written unless it is still there (a
+  pstore.bin deleted, replaced or moved since boot - its sectors maybe another file's now - is left alone); `panic()` parks the other CPUs
+  (wake IPI + checks in trap64 and every spin loop), prints a symbolized backtrace and writes the report (reason, CPU,
+  task, backtrace, earlier oops/watchdog reports, the newest kernel-log records) into those sectors with the driver's
+  own write op and polled completion (`block_poll_only`; IDE, AHCI, NVMe tested), header last + flush. The next boot
+  archives it as `crash-YYYYMMDD-HHMMSS.txt` in `/var/log/nexus-crash` (a root with /var/log) or `/nexus/crash`, names it
+  in `LATEST` ("file kind reason") and clears the record. kguard oopses and watchdog reports are archived by watchdogd
+  within 10 s (`oops-*.txt`, `softlockup-*`, `lockwait-*`, `hungtask-*`). On ext4: directories 0755, reports 0600 (kernel
+  addresses, like dmesg_restrict), LATEST 0644. Host side: `crashlog_tools.py status|read DISK` (read = the pending
+  panic report of a machine that no longer boots). Boot option `crashlog=off`.
+- **User crash reports + core files**: a process killed by a core signal (SEGV BUS ILL FPE ABRT TRAP SYS QUIT XCPU XFSZ)
+  gets `<dir>/user/<name>-<pid>-<time>.txt` (owned by its user, 0600 on ext4): signal, code, fault address, registers,
+  the faulting mapping + file offset, return addresses on its stack mapped to files, its memory map; at most 10 a
+  minute, 200 per boot. With `RLIMIT_CORE` > 0 (`ulimit -c unlimited`) an ELF core `core.<pid>` in its working
+  directory (NT_PRSTATUS/NT_PRPSINFO/NT_FILE, PT_LOAD per readable mapping, file-backed read-only mappings only their
+  ELF header page = Linux's default coredump_filter, never-touched pages written as zeros without populating them,
+  RLIMIT_CORE bytes at most) and WCOREDUMP in the wait status. signal.c deliver() hook.
+- **Aurora** (`aurora_crash.c`, 3 hooks in desktop.c): at startup "NexusOS restarted because of a problem (<kind>:
+  <reason>). The report is in <dir>/<file>." once per LATEST (~/.aurora/crash-seen); an app Aurora started that crashes:
+  "<name> quit unexpectedly (Segmentation fault). A crash report was saved: <path>" instead of the generic notice.
+- **Linux interfaces**: `/proc/sys/kernel/nexus_crash_dir` (this boot's report directory; Aurora reads it),
+  `/proc/sys/kernel/tainted` (D 128 = oops/die, W 512 = warning/KDEBUG report, L 16384 = soft
+  lockup; trinity stops on taint like on Linux), `/proc/sysrq-trigger` (root/CAP_SYS_ADMIN: `c` panic, `t`/`w` task dump,
+  `l` backtrace, `s` sync; others EINVAL).
+- **nexus-bugreport** (`nexus_bugreport.c`, `/bin/nexus-bugreport` on apps64.img; install it as /usr/bin/nexus-bugreport):
+  one tar with uname/os-release, /proc (version cmdline cpuinfo meminfo vmstat zoneinfo swaps interrupts mounts
+  partitions timer_list kmemleak ...), process list, dmesg (syslog(2); CAP_SYSLOG or dmesg_restrict=0), the nexusd
+  journal (last 4 MiB of each), crash reports (not pstore.bin or cores), MANIFEST; nothing from home directories.
+  `nexus-bugreport [-o FILE.tar | --stdout] [--no-journal]`.
+- **Fixes in other areas** (found by the debug kernel, fuzzing and the debug regression): nft.c parsed nf_tables
+  attributes into `a[16]` but read `a[17]` (stack overread; every set failed with EOPNOTSUPP on the debug build) ->
+  `a[18]`; acpi_os.c uACPI mutex release / event signal wake under irq_save (sched_lock was taken with IF=1 from
+  hibernate_write; storage IRQs take it too);
+  hibernate prepare: writer buffers retry after reclaim (+ smaller stream fallback);
+  terminate()/io_free race confirmed by the page sanitizer (page double free of a disk_orphan record);
+  kernel.c unix_path_inode: sendto/write on an AF_UNIX datagram socket (I/O-free calls) resolved the path in ext4 beside
+  another task's disk wait (KDEBUG_IO_OWNED in 7 pkg-style runs) -> task_set_io_free(false) + block_io_barrier() first;
+  nft.c: a socket closed mid-batch drops its staging ruleset (nf_socket_closed from netlink.c), an empty live ruleset
+  is freed at commit (struct fuzzing: 500 pages held); kernel.c test.fd-release-sleep injection resumes through the
+  barrier; pm.c (debug only) forgets free-page poison after a hibernation restore;
+  ext4lib.py Checker/reader bounds for hostile images; test harness: pkg_vm.py HookServer cache_store (per-process
+  .part name, retry on WinError 5/32, identical target accepted, never raises - shared read-only apt caches),
+  test_x64_kabi_debian/firefox_esr/mdns/upower take w2fix's hook_port hunks (+ nexus_paths defaults),
+  test_x64_suspend squeeze precondition (freed into swap OR already in swap), ime_install.py overlay report next to
+  the overlay, power_user.c cpufreq-powersave race (boot3 has the same line).
+- **Fuzzing** (`fuzz_user.c` = /sbin/init of `tests/test_x64_fuzz.py`; pinned Debian debs in `arch/x86_64/fuzz-lock.json`,
+  cache `nexus_paths.cache('fuzz')` / NEXUS_FUZZ_CACHE): `--mode trinity` (Debian trixie trinity 1.9+git20241022, GPL-2,
+  test tool only) as root (kill family + reboot/kexec/module/swap/umount excluded) or uid 1000; `--mode struct`
+  (netlink route / nftables batches / genl, ioctls of drm/snd/v4l2/evdev/uinput/dm/loop/tun/rtc/pty, SCM_RIGHTS cycles,
+  ptrace, seccomp + classic BPF + Landlock); `--mode fsimg` (damaged MBR/GPT vfat, ISO 9660, exFAT made in the guest by
+  Debian's mkfs.exfat, LUKS2 headers: loop + partscan, mount, walk, write); `--mode ext4root` (a damaged ext4 root per
+  boot, walked). Each boot ends with kill-everything + `ipcrm -a` + `nft flush ruleset` so the kernel's ownership check
+  at init exit finds real leaks only. `tests/fuzz_host_checkers.py` fuzzes userland/fatfsck.py and ext4lib's Checker on
+  the host (every worker in a 1 GiB Windows Job Object + watchdog, one at a time).
+- **Soak** (`tests/test_x64_soak.py`, `tests/soak/`): the read-only desktop disk through a qcow2 overlay (nothing copied),
+  this tree's Aurora, `soak.sh` cycling Chrome (fresh profile: WebM record + playback, WebAudio, canvas/DOM/worker,
+  IndexedDB), Firefox, Wine Notepad, a verified copy loop, a bash "build", aurora-app loops, /dev/shm pressure; the host
+  sleeps the machine (S3 via Aurora's sleep key) and drops the link periodically; `--program stressng` runs Debian
+  stress-ng 0.19.02 class by class. Pass rules in the test's docstring (kernel memory: Slab+PageTables+KernelStack).
+- **Tests**: `tests/test_x64_stab.py` (release: probes off, disk without /nexus/crash unchanged, user report + core,
+  oops, bugreport; watchdog: soft lockup + hung task; panic on IDE/AHCI/NVMe + host read; ext4 root; debug: lockdep,
+  slab, page UAF, sleep-in-atomic, kmemleak, page double free), `userland/tests/test_ext4check_hostile.py`,
+  `tests/test_x64_fuzz.py`, `tests/test_x64_soak.py`, `tests/fuzz_host_checkers.py`.
+- **Test paths**: the 32 wave-2 tests + bluez/wifi installers use nexus_paths (no `C:\nexustest`/`D:\nexustest` left);
+  new settings NEXUS_DESK_SOURCE (desk_source(): read-only full desktop disk), NEXUS_PKG_BASE, caches bluez, wifi,
+  desk-apt, polkit-tools, ime (shared read-only copies in D:\nexustest\pkgs\<name>, pkgbase in D:\nexustest\pkgs\pkgbase).
+- **Results (2026-11-12..15; stab3 r2)**: debug kernel: the stab debug group catches every planted bug (lockdep cycle, slab
+  redzone/double free/UAF, page UAF, sleep-in-atomic, kmemleak, page double free). Full debug-kernel regression (all
+  wave-3 groups + desk) found and got fixed: the terminate()/io_free race (page double free of a disk_orphan record),
+  sched_lock taken with IF=1 from uACPI (hibernate), the nft.c a[17] overread, a Unix-datagram path lookup beside
+  another task's disk wait (KDEBUG_IO_OWNED, 7 runs), and harness bugs (hook_port, read-only caches, Appearance row,
+  power_user race, debug-tree boot2.bin, quarantine vs reclaim, hibernation restore poison). Release stab groups
+  18/18 (smp 1+2), Aurora crash notice 6/6, hibernate writer retry verified (test_x64_suspend incl. squeeze,
+  crypttab, acpi). Fuzzing (debug kernel): struct ~546,000 execs over 10 boots (4 of them launched as trinity, see below) (one leak found and fixed: nf_tables
+  staging/live ruleset kept after a socket died mid-batch; remaining init-exit residue under investigation: an orphan
+  record, nl80211 lazily created state, a keyring key); the trinity/fsimg/ext4root modes only really ran after the
+  fuzz.conf CRLF fix of 11-15 22:15 (results: ws_stab3_notes.md); host checkers 18,400 execs (ext4lib: 5 hostile-image
+  bugs fixed). Soak (release, 4 vCPU, 2 GiB): 7.0 h desktop soak, 39 cycles of Chrome/Firefox/Wine Notepad/copy
+  verify/bash build/24 app open-close/638 MiB /dev/shm, 21 network down/up, 0 kernel faults/watchdog/kguard reports,
+  0 crashes; its sleep requests never reached the guest (soak harness: QEMU's USB keyboard has no Sleep key - fixed),
+  a separate 29 min run did 3 S3 suspend/resume cycles under load, all woke. Kernel memory (meminfo Slab): +3.7 MiB
+  over 6 h, linear (~117 KiB per cycle) - within the 16 MiB rule but a real slow leak, site not identified yet
+  (open item). Tickless: late-wakeup outliers under host load on base and stab3 alike (integ3's interleave decides).
+- **Limits**: no NMI (backtraces of a CPU spinning with interrupts off come from its neighbours' view only); the crash
+  log needs the disk opted in and a 512-byte-sector root device for the panic-time write; kmemleak is conservative
+  (stale stack words hide leaks; nft/SysV objects are state, not leaks); lockdep keys embedded locks by acquiring
+  function (two functions taking the same lock are two classes); trinity GPL-2 stays a test tool.
 
 ## ACPI and power management: uACPI, sleep, hibernation, cpufreq (2026-10-18, power agent)
 

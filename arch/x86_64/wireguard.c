@@ -431,6 +431,9 @@ int wireguard_create(const char* name, struct netdev** out) {
 }
 /* timers (netdev_poll): handshake retransmission, keepalives, key expiry */
 void wireguard_poll(uint64_t now) {
+    /* `now` was read before this poll's frames were processed (network.c): a keypair a handshake response created in
+     * between is newer than it, and `now - created_ns` wrapped, wiping the fresh session (the first tunnel ping lost) */
+    uint64_t fresh = native_clock_ns(); if (fresh > now) now = fresh;
     for (unsigned d = 0; d < WG_DEVICES; d++) {
         struct wg_device* w = devices[d]; if (!w || !w->dev || !(w->dev->flags & IFF_UP)) continue;
         for (unsigned i = 0; i < WG_PEERS; i++) {

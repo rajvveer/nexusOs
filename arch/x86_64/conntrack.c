@@ -330,7 +330,8 @@ int conntrack_nat_bind(struct nf_packet* p, int manip, const struct ip6a* low, c
         uint16_t lo = port_low, hi = port_high ? port_high : port_low;
         if (!lo) { lo = is_icmp ? 0 : original < 1024 ? 600 : 1024; hi = is_icmp ? 65535 : original < 1024 ? 1023 : 65535; }
         if (hi < lo) { uint16_t x = lo; lo = hi; hi = x; }
-        uint32_t span = (uint32_t)hi - lo + 1, start = random ? (uint32_t)native_tsc() % span : (original >= lo && original <= hi ? original - lo : (uint32_t)(c->id * 2654435761u) % span);
+        uint32_t get_random_u32_below(uint32_t ceiling);   /* random.c: NF_NAT_RANGE_PROTO_RANDOM draws from the CRNG (was the TSC) */
+        uint32_t span = (uint32_t)hi - lo + 1, start = random ? get_random_u32_below(span) : (original >= lo && original <= hi ? original - lo : (uint32_t)(c->id * 2654435761u) % span);
         bool found = false;
         for (uint32_t i = 0; i < span && i < 65536; i++) {
             uint16_t candidate = (uint16_t)(lo + (start + i) % span);

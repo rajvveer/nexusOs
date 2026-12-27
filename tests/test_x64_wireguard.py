@@ -211,7 +211,7 @@ def main():
     agent = nw.build_agent(WORK)
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     fatput = load_module('fp', ROOT / 'userland/fatput.py')
-    fatput.main(['fatput', str(disk), 'put', str(agent), 'sbin/init'])
+    fatput.main(['fatput', str(disk), 'put', str(agent), 'sbin/init', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     assert nettools.install([str(disk), '--cache', str(PKG_CACHE), '--report', str(WORK / 'install.json')]) == 0
     serial = WORK / 'serial.log'; serial.unlink(missing_ok=True)
     net = nw.Network(); peer = Peer(net)

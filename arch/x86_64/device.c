@@ -5,6 +5,7 @@
 #include "gpu_memory.h"
 #include "hwnode.h"
 #include "sound_hw.h"
+#include "random.h"
 
 enum { DIRECTORY, NULL_DEVICE, ZERO_DEVICE, RANDOM_DEVICE, URANDOM_DEVICE, FRAMEBUFFER, INPUT_DIRECTORY, KEYBOARD, MOUSE,
        SOUND_DIRECTORY, SOUND_CONTROL, SOUND_PCM, DRI_DIRECTORY, DRI_CARD, DRI_RENDER, DMABUF, SYNC_FILE, PTS_DIRECTORY, SHM_DIRECTORY, RTC_DEVICE, NET_DIRECTORY,
@@ -66,8 +67,7 @@ int device_open_check(unsigned device, uint64_t flags) {
     if ((flags & 0xC0) == 0xC0) return -17;
     if (directory(device)) return flags & (3 | 0x200) ? -21 : 0;
     if (flags & 0x10000) return -20;
-    /* shortcut: entropy injection needs a kernel mixing pool; hardware RNG nodes stay read-only. */
-    if (random_device(device) && (flags & 3)) return -13;
+    /* /dev/random and /dev/urandom are 0666: writes mix into the kernel pool without credit (random.c) */
     if (binder_node(device)) return -6;   /* kernel.c hands these paths to binder_open() before the device table */
     if (drm_device(device)) return device == DRI_CARD || device == DRI_RENDER ? drm_open_check() : -6;
     if (device == RTC_DEVICE) return rtc_device_open_check(flags);   /* power.c */
@@ -113,6 +113,7 @@ int64_t device_io(unsigned device, uint64_t buffer, uint64_t count, bool write, 
     if (drm_device(device)) return drm_io(device - DRI_CARD, buffer, count, write, flags, reader);
     if (device == RTC_DEVICE) return write ? -9 : rtc_device_read(buffer, count, (flags & 0x800) != 0, reader);
     if (count > 0x7FFFF000) count = 0x7FFFF000;
+    if (random_device(device)) return write ? random_write_user(buffer, count) : random_read_user(buffer, count, device == RANDOM_DEVICE, (flags & 0x800) != 0);
     if (!count || (!write && device == NULL_DEVICE)) return 0;
     if (device == FRAMEBUFFER) {
         const struct framebuffer_info* fb = framebuffer_get(); if (!fb) return -19;
@@ -128,7 +129,6 @@ int64_t device_io(unsigned device, uint64_t buffer, uint64_t count, bool write, 
     if (write) return device == NULL_DEVICE || device == ZERO_DEVICE ? (int64_t)count : -9;
     if (!accessible(buffer, count, true)) return -14;
     if (device == ZERO_DEVICE) { if (clear_user(buffer, count)) return -14; }
-    else if (native_random_user(buffer, count) < 0) return -11;
     return count;
 }
 int64_t device_seek(unsigned device, uint64_t* position, int64_t offset, uint64_t whence, struct input_reader* reader) {
@@ -162,6 +162,7 @@ int device_ioctl(unsigned device, uint64_t command, uint64_t argument, struct in
     if (sound_device(device)) return (int)sound_ioctl(sound_node(device), command, argument, flags, reader);
     if (drm_device(device)) return drm_ioctl(device - DRI_CARD, command, argument, reader, flags);
     if (device == RTC_DEVICE) return rtc_device_ioctl(command, argument);
+    if (random_device(device)) return random_ioctl(command, argument);   /* RNDGETENTCNT ... RNDRESEEDCRNG */
     if (device != FRAMEBUFFER) return -25;
     const struct framebuffer_info* fb = framebuffer_get(); if (!fb) return -19;
     if (command == 0x4602) {
@@ -186,6 +187,7 @@ void* device_event_source(unsigned device, const struct input_reader* reader) {
     if (device >= DEVICE_STORAGE) return storage_event_source(device, reader);
     if (drm_device(device)) return drm_event_source(device - DRI_CARD, reader);
     if (device == RTC_DEVICE) return rtc_device_source();
+    if (random_device(device)) return random_event_source();   /* readable once the CRNG is ready */
     return input_device(device) ? input_source(device - KEYBOARD) : sound_device(device) ? sound_source(sound_node(device)) : NULL;
 }
 uint32_t device_ready(unsigned device, const struct input_reader* reader) {
@@ -194,7 +196,7 @@ uint32_t device_ready(unsigned device, const struct input_reader* reader) {
     if (sound_device(device)) return sound_ready(sound_node(device), reader);
     if (drm_device(device)) return drm_ready(device - DRI_CARD, reader);
     if (device == RTC_DEVICE) return rtc_device_ready(reader);
-    return input_device(device) ? (seat_revoked(reader->seat) ? 1U : input_ready(device - KEYBOARD, reader)) : random_device(device) ? (native_random_available() ? 1U : 0) : 5U;
+    return input_device(device) ? (seat_revoked(reader->seat) ? 1U : input_ready(device - KEYBOARD, reader)) : random_device(device) ? random_poll() : 5U;
 }
 bool device_pollable(unsigned device) { if (device >= DEVICE_HW) return true; if (device >= DEVICE_STORAGE) return storage_pollable(device); return input_device(device) || random_device(device) || sound_device(device) || drm_device(device) || device == RTC_DEVICE; }
 void device_stat(unsigned device, struct linux_stat* stat) {
@@ -204,7 +206,7 @@ void device_stat(unsigned device, struct linux_stat* stat) {
     if (device >= DEVICE_PTMX) { pty_device_stat(device, stat); return; }
     memset(stat, 0, sizeof(*stat)); stat->dev = 9; stat->ino = device + 1; stat->nlink = directory(device) ? 2 : 1;
     if (device == PTS_DIRECTORY || device == SHM_DIRECTORY) stat->dev = device == PTS_DIRECTORY ? 11 : 10;   /* devpts / tmpfs mount roots (mountinfo 0:11, 0:10) */
-    stat->mode = device == SHM_DIRECTORY ? 0041777 : directory(device) ? 0040555 : device == FRAMEBUFFER ? 0020600 : input_device(device) ? 0020400 : random_device(device) ? 0020444 :
+    stat->mode = device == SHM_DIRECTORY ? 0041777 : directory(device) ? 0040555 : device == FRAMEBUFFER ? 0020600 : input_device(device) ? 0020400 : random_device(device) ? 0020666 :
                  sound_device(device) ? 0020660 : 0020666;
     stat->rdev = numbers[device]; stat->block_size = 4096;
     if (directory(device)) { uint64_t t = hwnode_changed_ns(); stat->mtime = stat->ctime = stat->atime = (int64_t)(t / 1000000000ULL); stat->mtime_ns = stat->ctime_ns = stat->atime_ns = t % 1000000000ULL; }   /* follows hot-plugged nodes (games round, io) */

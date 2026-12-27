@@ -26,16 +26,17 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 HERE = ROOT / 'arch/x86_64'
 OUT = HERE / 'out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 CASES = ['uinput', 'smp', 'vpad', 'none', 'udev']
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument('work', nargs='?', type=Path, default=Path(r'D:\nexustest\native64-gamepad'))
+parser.add_argument('work', nargs='?', type=Path, default=nexus_paths.runs('native64-gamepad'))
 parser.add_argument('--tcg', action='store_true'); parser.add_argument('--qmp-port', type=int, default=4753)
 parser.add_argument('--only', nargs='+', choices=CASES, default=CASES)
 parser.add_argument('--udev-debug', action='store_true')
-parser.add_argument('--udev-disk', type=Path, default=Path(r'D:\nexustest\prod\integ_desk_disk\desktop64.img'))   # read only
+parser.add_argument('--udev-disk', type=Path, default=nexus_paths.desk_source())   # read only
 options = parser.parse_args()
 WORK = options.work.resolve(); WORK.mkdir(parents=True, exist_ok=True)
 

@@ -1,0 +1,31 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>soak video</title></head>
+<body style="margin:0;background:#111;color:#ddd;font:14px sans-serif">
+<canvas id="c" width="640" height="360" style="display:none"></canvas>
+<video id="v" width="640" height="360" loop muted autoplay></video>
+<div id="s">recording</div>
+<script>
+// A local "video page": a canvas animation is recorded to WebM (VP8) with MediaRecorder, then played back in a loop
+// through a <video> element (decode path), while a WebAudio oscillator plays a tone. Every 2 minutes a new clip is
+// recorded and the old object URL released, so encoder, decoder and media buffers churn for the whole soak.
+const c = document.getElementById('c'), g = c.getContext('2d'), v = document.getElementById('v'), s = document.getElementById('s');
+let t = 0, url = null, cycles = 0;
+function draw() {
+  t += 1; g.fillStyle = `hsl(${t % 360},60%,30%)`; g.fillRect(0, 0, 640, 360);
+  for (let i = 0; i < 40; i++) { g.fillStyle = `hsl(${(t * 3 + i * 9) % 360},80%,60%)`; g.beginPath();
+    g.arc(320 + Math.sin(t / 30 + i) * 280, 180 + Math.cos(t / 40 + i * 2) * 150, 10 + i % 15, 0, 6.3); g.fill(); }
+  requestAnimationFrame(draw);
+}
+draw();
+function record() {
+  if (!window.MediaRecorder) { s.textContent = 'no MediaRecorder'; return; }
+  const chunks = [], r = new MediaRecorder(c.captureStream(30), {mimeType: 'video/webm'});
+  r.ondataavailable = e => chunks.push(e.data);
+  r.onstop = () => { if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(new Blob(chunks, {type: 'video/webm'}));
+                     v.src = url; v.play().catch(() => {}); cycles++; s.textContent = `clip ${cycles}`; };
+  r.start(1000); setTimeout(() => r.stop(), 8000);
+}
+record(); setInterval(record, 120000);
+try { const a = new AudioContext(), o = a.createOscillator(), gain = a.createGain(); gain.gain.value = 0.02;
+      o.frequency.value = 440; o.connect(gain).connect(a.destination); o.start(); } catch (e) {}
+</script></body></html>

@@ -1,5 +1,6 @@
 /* FAT slots can move or be reused; live native inode identities must not. */
 #include "native.h"
+#include "kdebug.h"
 #include "../../kernel/string.h"
 
 struct slot_identity { uint64_t slot, inode; struct slot_identity* chain; };
@@ -57,6 +58,7 @@ void disk_orphan_refresh(const fat32_file_t* file) {
     panic("detached inode has no chain owner");
 }
 void disk_orphan_collect(void) {
+    KDEBUG_IO_OWNED("orphan collection");   /* stab3 debug kernel */
     struct disk_orphan** link = &orphans;
     while (*link) {
         struct disk_orphan* orphan = *link;

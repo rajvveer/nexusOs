@@ -108,9 +108,10 @@ void block_irq_detach(pci_device_t* pci, unsigned irq, void* context) {
 }
 /* One step of a completion wait. Device interrupts reach only the bootstrap CPU: there it halts until
  * a storage interrupt (or the tick); application processors, and devices without an interrupt, poll. */
+extern volatile bool block_poll_only;   /* crashlog.c: a panic record is being written (no sleeps, no IRQ waits) */
 void block_wait(unsigned irq) {
-    if (block_io_sleep()) return;   /* task context: sleep without the big lock (blockio.c) */
-    if (!irq || cpu_self()->index) {
+    if (!block_poll_only && block_io_sleep()) return;   /* task context: sleep without the big lock (blockio.c) */
+    if (!irq || cpu_self()->index || block_poll_only) {
         /* Polling: pace register reads (~4 us apart). In a VM every MMIO read is an exit that takes the
          * device model's global lock, and a tight loop of them delays the very completion awaited.
          * Shootdowns aimed at this CPU are answered meanwhile (the big lock is held here). */
@@ -187,7 +188,7 @@ static bool in_range(const struct block_device* dev, uint64_t lba, uint32_t coun
 }
 /* Another task's request may be in flight: tasks wait, task-less contexts must not have started (blockio.c). */
 static bool io_allowed(void) {
-    block_io_barrier();
+    block_io_wait_owner();
     if (!block_io_busy()) { block_io_request_start(); return true; }
     vga_print("[64] BLOCKIO request from a task-less context while a disk wait sleeps (refused)\n"); return false;
 }

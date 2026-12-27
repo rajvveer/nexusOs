@@ -323,14 +323,14 @@ check_diag_key:
     mov dword [0x97F8], 0
     xor ax, ax
     mov es, ax
-    mov bx, [es:0x046C]        ; BIOS tick count (18.2 Hz): look for ~0.5 s
-.poll:
+    mov bx, [es:0x046C]        ; BIOS tick count (18.2 Hz): look for ~0.1 s (a key held from power-on repeats
+.poll:                          ; into the BIOS buffer long before; the old 0.5 s window was boot3 M4's biggest wait)
     mov ah, 0x01
     int 0x16
     jnz .key
     mov ax, [es:0x046C]
     sub ax, bx
-    cmp ax, 9
+    cmp ax, 2
     jb .poll
     jmp .no_key
 .key:
@@ -453,8 +453,11 @@ load_kernel:
 %ifdef NEXUS_X86_64
     cmp byte [use_lba], 0
     je .chs_read
-    mov ax, [dest_offset]       ; INT 13h AH=42h: one sector to BOUNCE_SEG:dest_offset
+    mov ax, [dest_offset]       ; INT 13h AH=42h: the rest of the chunk (<= 64 sectors) to BOUNCE_SEG:dest_offset
     mov [dap_offset], ax
+    mov ax, [chunk_count]
+    mov [dap_count], ax
+    mov [read_count], ax
     mov eax, [cur_lba]
     mov [dap_lba], eax
     mov di, 3
@@ -489,8 +492,21 @@ load_kernel:
     mov ax, BOUNCE_SEG
     mov es, ax
     mov bx, [dest_offset]
+%ifdef NEXUS_X86_64
+    mov ax, [spt]               ; sectors left on this track (CL = first sector, 1-based), at most the chunk's rest
+    sub al, cl
+    inc al
+    xor ah, ah
+    cmp ax, [chunk_count]
+    jbe .chs_count
+    mov ax, [chunk_count]
+.chs_count:
+    mov [read_count], ax
+    mov ah, 0x02
+%else
     mov ah, 0x02
     mov al, 1
+%endif
     mov di, 3
 .retry:
     pusha
@@ -504,13 +520,18 @@ load_kernel:
     jmp .retry
 .read_ok:
     popa
-    add word [dest_offset], 512
 %ifdef NEXUS_X86_64
-    inc dword [cur_lba]
+    mov ax, [read_count]        ; several sectors per call (boot3 M4: the floppy read was ~0.65 s one sector at a time)
+    sub [chunk_count], ax
+    movzx eax, ax
+    add [cur_lba], eax
+    shl ax, 9
+    add [dest_offset], ax
 %else
+    add word [dest_offset], 512
     inc word [cur_lba]
-%endif
     dec word [chunk_count]
+%endif
     jmp .read_loop
 
 .chunk_read_done:
@@ -581,8 +602,9 @@ heads:         dw 2
 %ifdef NEXUS_X86_64
 cur_lba:       dd 0
 use_lba:       db 0
+read_count:    dw 0             ; sectors of the current INT 13h read
 dap:           db 16, 0         ; INT 13h AH=42h disk address packet
-               dw 1
+dap_count:     dw 1
 dap_offset:    dw 0
                dw BOUNCE_SEG
 dap_lba:       dd 0, 0

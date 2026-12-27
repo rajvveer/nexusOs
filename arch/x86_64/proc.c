@@ -208,6 +208,11 @@ static int open_check(struct node node, uint64_t flags) {
     if (write && node.kind != UID_MAP && node.kind != GID_MAP && node.kind != SETGROUPS && !(node.kind == SYSFS && sysfs_writable(node.fd)) &&
         !(node.kind == EXT_TASK && (procext_mode(true, node.fd & ~EXT_THREAD) & 0200)) &&
         !(node.kind == EXT_FILE && node.fd >= NETPROC_BASE && (procext_mode(false, node.fd) & 0200))) return node_directory(node) ? -21 : -13;
+    if (write && node.kind == EXT_TASK) {   /* 0644 files owned by the task's euid (Linux task_dump_owner): owner or CAP_DAC_OVERRIDE (sec3 audit: any user could raise a root daemon's oom_score_adj) */
+        struct credentials* owner = task_credentials(node.tid);
+        uint32_t uid = owner && task_is_dumpable(node.tid) ? credentials_kernel_id(owner, false, 1) : 0;
+        if (credentials_kernel_id(credentials_current(), false, 3) != uid && !credentials_capable(credentials_current(), NULL, 1)) return -13;
+    }
     if (write && node.kind != SYSFS && !(node.kind == EXT_FILE && node.fd >= NETPROC_BASE) &&   /* (sysctls: netproc_write decides) */
         !task_is_dumpable(node.tid) && credentials_kernel_id(credentials_current(), false, 3) != 0 &&
         !credentials_capable(credentials_current(), NULL, 1)) return -13;

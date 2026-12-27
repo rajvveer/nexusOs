@@ -3,7 +3,7 @@ the input sysfs objects that Chrome's libudev enumeration reads) and drives its 
 
     python -I tests/test_x64_gamepad_chrome.py [--work DIR] [--disk DESKTOP64.img] [--port 9153] [--qmp-port 4754]
 
---disk is a desktop disk with Chrome, used read only (default: the integrator's D:\\nexustest\\prod\\integ_desk_disk\\desktop64.img);
+--disk is a desktop disk with Chrome, used read only (default: nexus_paths NEXUS_DESK_SOURCE);
 through tests/overlay_stage.py this tree's desktop.elf (/sbin/init), aurora_app.elf
 (/bin/aurora-app) and a Chrome argument file (fresh profile in /tmp, the host page treated as secure) are staged into
 it, then it boots through a qcow2 overlay with the kernel option vpad. Chrome is opened from the Aurora dock on
@@ -26,16 +26,17 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import aurora_vm  # noqa: E402
 import overlay_stage  # noqa: E402
 
 OUT = ROOT / 'arch/x86_64/out'
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('--work', type=Path, default=None)
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\prod\integ_desk_disk\desktop64.img'))   # read only
+ap.add_argument('--disk', type=Path, default=nexus_paths.desk_source())   # read only
 ap.add_argument('--port', type=int, default=9153); ap.add_argument('--qmp-port', type=int, default=4754)
 args = ap.parse_args()
-WORK = (args.work or Path(r'D:\nexustest\wave2\ws_hw2_runs') / 'gamepad_chrome').resolve(); WORK.mkdir(parents=True, exist_ok=True)
+WORK = (args.work or nexus_paths.runs('gamepad_chrome')).resolve(); WORK.mkdir(parents=True, exist_ok=True)
 for old in WORK.iterdir():
     if old.is_file() and old.suffix in ('.log', '.qcow2', '.png', '.ppm', '.json'): old.unlink()
 assert 'New folder' not in str(args.disk), 'never boot the real desktop disk'

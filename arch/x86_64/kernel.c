@@ -10,6 +10,8 @@
 #include "boot_info.h"
 #include "gpu.h"
 #include "swap.h"
+#include "random.h"   /* kernel CRNG (random.c) */
+#include "kdebug.h"   /* watchdog, crash log, debug-kernel hooks */
 
 #define PAGE 4096ULL
 #define PRESENT 1ULL
@@ -31,6 +33,7 @@ static uint64_t framebuffer_cache = UNCACHED; /* user /dev/fb0 mapping type: WRI
 #define STACK_SIZE NATIVE_STACK_SIZE
 
 extern uint64_t boot_pml4[], boot_pdpt[], boot_pd[], gdt64[], isr_table[];
+extern uint64_t boot_kpd[];   /* entry.asm: the kernel image map at KERNEL_VMA + KASLR slide (kaslr.c) */
 extern uint8_t __text_start[], __text_end[], __rodata_start[], __rodata_end[];
 extern uint8_t kernel_stack_guard[], syscall_stack_top[], ist_stack_top[];
 extern uint8_t test_elf[], test_elf_end[];
@@ -163,12 +166,15 @@ void vga_print_color(const char* s, uint8_t color) { (void)color; say(s); }
 static void hex(uint64_t n) { say("0x"); for (int i = 60; i >= 0; i -= 4) put("0123456789ABCDEF"[(n >> i) & 15]); }
 static void finish(unsigned code) __attribute__((noreturn));
 static void finish(unsigned code) {
+#ifdef NEXUS_DEBUG_KERNEL
+    { unsigned lockdep_stats_text(char* out, unsigned capacity); char s[200]; lockdep_stats_text(s, sizeof(s)); say("[64] KDEBUG "); say(s); }   /* coverage of this boot */
+#endif
     if (code == 0x10) { memory_file_writeback(true, 0, ~0ULL); disk_shutdown(); block_flush_all(); nvme_shutdown_all(); }
     block_report();
     serial_drain();
     platform_shutdown(code); /* isa-debug-exit under QEMU, else ACPI S5 on success (acpi.c) */
 }
-void panic(const char* why) { display_references = 0; serial_drain(); serial_direct = true; say("[64] FAIL: "); say(why); put('\n'); finish(0x12); }
+void panic(const char* why) { display_references = 0; serial_drain(); serial_direct = true; say("[64] FAIL: "); say(why); put('\n'); crashlog_panic(why, 0, 0, 0); finish(0x12); }
 static void check(bool ok, const char* what) { if (!ok) panic(what); say("[64] PASS "); say(what); put('\n'); }
 
 static uint64_t tsc_frequency, boot_tsc, realtime_epoch;
@@ -403,23 +409,28 @@ static void space_flush_page(struct address_space* space, uint64_t va);
 #define program_break (active_space->brk)
 #define break_floor (active_space->brk_floor)
 static uint64_t first_pt[512] __attribute__((aligned(4096))), second_pt[512] __attribute__((aligned(4096)));
+static uint64_t image_pt[2][512] __attribute__((aligned(4096)));   /* physical 4-8 MiB (linker.ld: image + BSS below 8 MiB) */
 static void protect_kernel(void) {
-    /* Keep the executing 4 MiB (kernel image) mapping executable until its replacement is ready. */
-    for (unsigned i = 2; i < 2048; i++) boot_pd[i] |= NX;
+    /* Keep the executing 8 MiB (kernel image) mapping executable until its replacement is ready. */
+    for (unsigned i = 4; i < 2048; i++) boot_pd[i] |= NX;
     if (framebuffer) {
         /* Firmware mappings may have cached writes before both aliases become UC. */
         __asm__ volatile("wbinvd" ::: "memory");
         for (uint64_t i = display.physical >> 21; i <= (display.physical + display.size - 1) >> 21; i++) boot_pd[i] |= UNCACHED;
     }
-    for (unsigned i = 1; i < 1024; i++) { /* physical 0-4 MiB (the kernel image): through the direct map and the kernel image map */
-        uint64_t a = (uint64_t)i * PAGE, v = KERNEL_VMA + a, flags = PRESENT | WRITE | NX;
+    for (unsigned i = 1; i < 2048; i++) { /* physical 0-8 MiB (the kernel image): through the direct map and the kernel image map */
+        uint64_t a = (uint64_t)i * PAGE, v = kaslr_image_va(a), flags = PRESENT | WRITE | NX;
         if (v >= (uint64_t)__text_start && v < (uint64_t)__text_end) flags = PRESENT;
         if (v >= (uint64_t)__rodata_start && v < (uint64_t)__rodata_end) flags = PRESENT | NX;
         if (v == (uint64_t)kernel_stack_guard) flags = 0;
-        (i < 512 ? first_pt : second_pt)[i & 511] = a | flags;
+        (i < 512 ? first_pt : i < 1024 ? second_pt : image_pt[(i >> 9) - 2])[i & 511] = a | flags;
     }
     boot_pd[0] = virt_to_phys(first_pt) | PRESENT | WRITE;
     boot_pd[1] = virt_to_phys(second_pt) | PRESENT | WRITE;
+    boot_pd[2] = virt_to_phys(image_pt[0]) | PRESENT | WRITE;
+    boot_pd[3] = virt_to_phys(image_pt[1]) | PRESENT | WRITE;
+    /* the kernel image map (KERNEL_VMA + KASLR slide) shares these tables and maps nothing but the image's 8 MiB */
+    for (unsigned i = 0, first = (unsigned)(kaslr_info.slide >> 21); i < 512; i++) boot_kpd[i] = i >= first && i < first + 4 ? boot_pd[i - first] : 0;
     boot_pml4[0] = 0; /* the boot identity map ends: the lower half belongs to user space */
     kernel_space.root = virt_to_phys(boot_pml4);
     set_cr3(kernel_space.root);
@@ -611,7 +622,7 @@ static bool page_resolve(uint64_t address, bool write, bool execute) {
     uint64_t va = address & ~(PAGE - 1);
     uint64_t* slot = pte(process_root, va, true);
     if (!slot) { if (task_exiting()) return false; reclaim_direct(1); return true; }   /* no page-table page: reclaim, retry */
-    if (block_io_busy() && (a->memory || a->file_backed || a->image_segment || swap_entry_is(*slot))) {
+    if (block_io_blocked() && (a->memory || a->file_backed || a->image_segment || swap_entry_is(*slot))) {
         block_io_barrier(); return true;   /* may read a file or swap: after the sleeping owner, with fresh state */
     }
     if (memory_pressure()) reclaim_wake();
@@ -1018,8 +1029,22 @@ struct address_space* space_clone(struct address_space* source) {
 struct idt_entry { uint16_t low, cs; uint8_t ist, flags; uint16_t mid; uint32_t high, zero; } __attribute__((packed));
 struct descriptor { uint16_t limit; uint64_t base; } __attribute__((packed));
 struct tss64 { uint32_t reserved0; uint64_t rsp[3], reserved1, ist[7], reserved2; uint16_t reserved3, io_base; } __attribute__((packed));
-static struct idt_entry idt[256];
+static struct idt_entry idt[256] __attribute__((aligned(4096)));   /* exactly one page: read-only after init */
 static struct tss64 tss[MAX_CPUS];
+/* __ro_after_init (Linux): once boot is done, the IDT and hardening.c's stack-protector guard page lose their write
+ * permission in the kernel's 4 KiB tables (both the image map and the direct map use them), on every CPU. */
+void kernel_ro_after_init(void) {
+    extern uint64_t __stack_chk_guard[];
+    const void* pages[] = {idt, __stack_chk_guard}; unsigned done = 0;
+    for (unsigned k = 0; k < 2; k++) {
+        uint64_t v = (uint64_t)pages[k], i = (v - KERNEL_VMA) / PAGE;
+        if ((v & (PAGE - 1)) || v < KERNEL_VMA || !i || i >= 2048) continue;
+        (i < 512 ? first_pt : i < 1024 ? second_pt : image_pt[(i >> 9) - 2])[i & 511] &= ~WRITE; done++;
+    }
+    __asm__ volatile("mov %%cr3,%%rax; mov %%rax,%%cr3" ::: "rax", "memory");
+    smp_tlb_shootdown(kernel_space.root, false);
+    say(done == 2 ? "[64] Hardening: IDT and stack-protector guard read-only after init\n" : "[64] Hardening: ro_after_init incomplete\n");
+}
 /* The running task's kernel stack: ring-3 interrupts (TSS RSP0) and SYSCALL (per-CPU stub). */
 void cpu_task_stack(uint64_t top) { unsigned i = cpu_self()->index; tss[i].rsp[0] = cpu_kstack_top[i] = top; }
 /* Per-CPU part of the descriptor tables and MSRs; the BSP runs it from cpu_tables, every AP from ap_main. */
@@ -1221,6 +1246,8 @@ static void fd_release_test_sleep(struct open_file* f) {
     if (on && f->kind == FD_FILE && task_active() && kernel_lock_held() && spin_held_count() == (cpu_self()->vm_held ? 1u : 0u)) {   /* blockio.c may_sleep */
         if (on == 1) { on = 2; vga_print("[64] TEST fd-release-sleep active\n"); }
         kernel_io_sleep(&channel, native_clock_ns() + 1000000ULL);
+        block_io_barrier();   /* stab3: a real disk wait here keeps this task the I/O owner; the injected plain sleep must not
+                               * resume beside another task's disk wait either (debug kernel KDEBUG_IO_OWNED, fdrace inject) */
     }
 }
 void fd_release(struct open_file* f) {
@@ -2089,22 +2116,9 @@ static uint64_t memory_break(uint64_t value) {
     if (new_end < old_end && area_unmap(new_end, old_end)) return program_break;
     program_break = value; return value;
 }
-bool native_random_available(void) {
-    uint32_t a, b, c, d; __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
-    return (c & (1U << 30)) != 0;
-}
-bool native_random(void* output, uint64_t length) {
-    if (!native_random_available()) return false;
-    uint8_t* p = output;
-    while (length) {
-        uint64_t value = 0; uint8_t ok = 0;
-        for (unsigned retry = 0; retry < 10 && !ok; retry++) __asm__ volatile("rdrand %0; setc %1" : "=r"(value), "=qm"(ok) :: "cc");
-        if (!ok) return false;
-        uint64_t count = length < sizeof(value) ? length : sizeof(value);
-        memcpy(p, &value, count); p += count; length -= count;
-    }
-    return true;
-}
+/* The kernel CRNG (random.c) serves every in-kernel consumer; it exists on every CPU model (RDRAND or not). */
+bool native_random_available(void) { return random_ready(); }
+bool native_random(void* output, uint64_t length) { get_random_bytes(output, length); return true; }
 static int64_t console_write(uint64_t address, uint64_t length) {
     if (!length) return 0;
     if (!accessible(address, length, false)) return -14;
@@ -2311,13 +2325,23 @@ static bool path_below(const char* path, const char* prefix) {
 static bool private_path(const char* path) {
     return path_below(path, "/home/nexus") || path_below(path, "/tmp") || path_below(path, "/run/user/1000");
 }
+/* FAT32 root (no permissions on disk): root services keep their state where the session cannot change it. /etc/nexus
+ * is root-writable (world-readable, like the rest of the system), /var/lib/nexus and /var/lib/nexus-auth are root-private
+ * (0700: Wi-Fi secrets, the random seed, the password tally). Neither may be written or (the latter) read without
+ * CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH. */
+static bool root_private_path(const char* path) {   /* + the password tally, nexus-netd's wpa_supplicant control sockets */
+    return path_below(path, "/var/lib/nexus") || path_below(path, "/var/lib/nexus-auth") || path_below(path, "/run/nexus-wpa");
+}
+static bool root_state_path(const char* path) { return path_below(path, "/etc/nexus") || path_below(path, "/run") || root_private_path(path); }   /* /run: root services' sockets */
 static bool user_readable(const char* path) {
+    if (!disk_posix() && root_private_path(path)) return credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
     return disk_posix() || !private_path(path) || credentials_kernel_id(credentials_current(), false, 3) == 1000 ||
            credentials_capable(credentials_current(), NULL, 1) || credentials_capable(credentials_current(), NULL, 2);
 }
 bool kernel_private_path(const char* path) { return private_path(path); }
 static bool user_writable(const char* path) {
-    return disk_posix() || mount_path(path) || (private_path(path) && (credentials_kernel_id(credentials_current(), false, 3) == 1000 || credentials_capable(credentials_current(), NULL, 1)));
+    return disk_posix() || mount_path(path) || (private_path(path) && (credentials_kernel_id(credentials_current(), false, 3) == 1000 || credentials_capable(credentials_current(), NULL, 1))) ||
+           (root_state_path(path) && credentials_capable(credentials_current(), NULL, 1));
 }
 static void parent_path(const char* path, char* parent) {
     strcpy(parent, path);
@@ -2330,7 +2354,8 @@ bool mount_path_readonly(const char* path);   /* mount.c: a read-only (bind) mou
 static int writable_parent(const char* path) { /* 0 or -errno */
     if (mount_path_readonly(path)) return -30;
     if (disk_posix() || mount_path(path)) return disk_parent_access(path);
-    char parent[FAT32_PATH_MAX]; parent_path(path, parent); return !fat32_is_readonly() && user_writable(parent) ? 0 : -30;
+    char parent[FAT32_PATH_MAX]; parent_path(path, parent);
+    return !fat32_is_readonly() && (user_writable(parent) || (root_state_path(path) && credentials_capable(credentials_current(), NULL, 1))) ? 0 : -30;
 }
 static bool same_file(const fat32_file_t* a, const fat32_file_t* b) {
     return disk_same_inode(a, b);
@@ -2606,6 +2631,8 @@ static int directory_change(uint64_t directory, uint64_t address, bool create, u
 }
 static uint64_t file_identity(const fat32_file_t* file) { return disk_inode_id(file); }
 int unix_path_inode(const char* source, bool create, uint64_t* inode) {
+    task_set_io_free(false); block_io_barrier();   /* stab3: sendto/write on a Unix datagram socket (I/O-free calls) reach a path
+                                                    * lookup = filesystem code: never beside another task's disk wait (blockio.c) */
     char path[FAT32_PATH_MAX];
     unsigned size = strlen(source); if (!size || size >= sizeof(path)) return -36;
     if (source[size - 1] == '/') return -22;
@@ -2624,7 +2651,8 @@ int unix_path_inode(const char* source, bool create, uint64_t* inode) {
         if (file.native_kind != FAT32_NATIVE_SOCKET) return -111;
         bool mount_root_bind_source(const char* path, char* full); char full[FAT32_PATH_MAX];
         if (disk_posix() || file.mount ? disk_permission(&file, DISK_MAY_WRITE) != 0
-                                       : !user_writable(mount_root_bind_source(path, full) ? full : path)) return -13;
+                                       : !user_writable(mount_root_bind_source(path, full) ? full : path) &&
+                                         !(path_below(path, "/run") && !root_private_path(path))) return -13;   /* FAT32: /run sockets are 0666 (root services) */
     }
     *inode = file_identity(&file); return 0;
 }
@@ -2992,7 +3020,7 @@ static void stat_fill(const fat32_file_t* file, const char* path, struct linux_s
         st.ino = disk_inode_id(file); st.nlink = file->detached ? 0 : 1;
         st.mode = (file->is_dir ? 0040000 : file->native_kind == FAT32_NATIVE_SOCKET ? 0140000 :
                    file->native_kind == FAT32_NATIVE_SYMLINK ? 0120000 : 0100000) |
-                  ((file->native_kind == FAT32_NATIVE_SYMLINK ? 0777 : private ? 0700 : 0555) & (file->read_only ? ~0222U : ~0U));
+                  ((file->native_kind == FAT32_NATIVE_SYMLINK ? 0777 : private || (path && root_private_path(path)) ? 0700 : 0555) & (file->read_only ? ~0222U : ~0U));
         st.size = file->size; st.blocks = ((uint64_t)file->size + 511) / 512;
         st.atime = st.mtime = st.ctime = fat32_time_to_unix(file->wdate, file->wtime);
         struct memory_file* cache = memory_file_disk_find(file);
@@ -3196,6 +3224,7 @@ uint64_t native_scratch_map(uint64_t bytes) { return (uint64_t)memory_map(0, byt
 void native_scratch_unmap(uint64_t address, uint64_t bytes) { memory_unmap(address, bytes); }
 int native_path_stat(const char* path, struct open_file* bound, bool follow, struct linux_stat* stat) { return resolved_stat(path, bound, follow, stat); }
 bool native_path_private(const char* path) { return private_path(path); }
+bool native_path_root_private(const char* path) { return root_private_path(path); }   /* sec3: fsext.c fat_chmod */
 int64_t fd_transfer(struct open_file* f, uint64_t buffer, uint64_t count, uint64_t offset, bool positional, bool write) {
     fd_pin(f);
     int64_t result = write ? description_write(f, buffer, count, offset, positional) : description_read(f, buffer, count, offset, positional);
@@ -3432,13 +3461,16 @@ struct registers* native_dispatch(struct registers* r) {
                 say("[64] kguard: killed pid="); hex(task_pid()); say(" tid="); hex(task_tid());
                 say(overflow ? " (kernel stack overflow)" : (r->vector == 14 && uaccess_smap_violation(r, cr2)) ? " (SMAP violation)" : " (kernel fault)");
                 say(" - system alive\n"); serial_drain();
+                crashlog_oops("kguard: oops contained, task killed", r);   /* persistent crash log (crashlog.c) */
                 task_kguard_kill();   /* noreturn: terminates this task and returns to the scheduler */
             }
             /* uncontained: likely return addresses on the rest of this stack page, for symbolizing kernel.elf */
             for (uint64_t at = r->rsp & ~7ULL, end = (r->rsp | 4095) + 1, shown = 0; at < end && shown < 24; at += 8) {
                 uint64_t word = *(volatile uint64_t*)at;
-                if (word >= 0xFFFFFFFF80100000ULL && word < 0xFFFFFFFF80800000ULL) { say("[64] KERNEL_STACK "); hex(word); put('\n'); shown++; }
+                if (word - kaslr_image_va(0x100000) < 0x700000ULL) { say("[64] KERNEL_STACK "); hex(word); put('\n'); shown++; }
             }
+            say("[64] KERNEL_OFFSET "); hex(kaslr_info.slide); say(" (KASLR slide: subtract from rip/KERNEL_STACK for kernel.elf; ksymbolize.py)\n");
+            crashlog_oops("uncontained kernel exception", r);
             panic("uncontained kernel exception");
         }
         fault_location("[64] FAULT_IMAGE ", r->rip);
@@ -3760,12 +3792,7 @@ struct registers* native_dispatch(struct registers* r) {
     }
     case 160: r->rax = r->rsi ? task_resource_limit(0, (uint32_t)r->rdi, r->rsi, 0) : -14; break;
     case 302: r->rax = task_resource_limit((uint32_t)r->rdi, (uint32_t)r->rsi, r->rdx, r->r10); break;
-    case 318:
-        if (r->rdx & ~3ULL) r->rax = (uint64_t)-22;
-        else if (!r->rsi) r->rax = 0;
-        else if (!accessible(r->rdi, r->rsi, true)) r->rax = (uint64_t)-14;
-        else r->rax = (uint64_t)native_random_user(r->rdi, r->rsi);
-        break;
+    case 318: r->rax = (uint64_t)random_getrandom(r->rdi, r->rsi, r->rdx); break;   /* getrandom (random.c) */
     case 102: case 107: r->rax = credentials_id(credentials_current(), false, call == 102 ? 0 : 1); break;
     case 104: case 108: r->rax = credentials_id(credentials_current(), true, call == 104 ? 0 : 1); break;
     case 118: case 120:
@@ -3815,6 +3842,9 @@ struct registers* native_dispatch(struct registers* r) {
     case 317: r->rax = seccomp_syscall(r); break; /* seccomp(2): strict/filter/notify (seccomp.c) */
     case 0x6B01: { extern int64_t kguard_probe_smap(uint64_t); r->rax = (uint64_t)kguard_probe_smap(r->rdi); break; } /* kguard.c: stray SMAP read (test only) */
     case 0x6B02: { extern int64_t kguard_probe_overflow(void); r->rax = (uint64_t)kguard_probe_overflow(); break; }   /* kguard.c: kernel-stack overflow (test only) */
+    case 0x6B03: { extern int64_t usercopy_probe(uint64_t, uint64_t); r->rax = (uint64_t)usercopy_probe(r->rdi, r->rsi); break; }   /* uaccess.c: hardened usercopy (test only) */
+    case 0x6B10: case 0x6B11: case 0x6B12: case 0x6B13: case 0x6B14: case 0x6B15: case 0x6B16: case 0x6B17:
+    case 0x6B18: case 0x6B19: r->rax = (uint64_t)stab_probe(r->rax, r->rdi, r->rsi); break;   /* crashlog.c: watchdog/debug-kernel test triggers (stab.probe) */
     case 135: r->rax = task_personality_call(r->rdi); break; /* personality(2): ADDR_NO_RANDOMIZE etc. (process.c) */
     case 36: case 37: case 38: r->rax = task_itimer(call, r->rdi, r->rsi, r->rdx); break;     /* getitimer, alarm, setitimer */
     case 103: r->rax = kmsg_syslog(r->rdi, r->rsi, r->rdx); break;                           /* syslog(2) (kmsg.c) */
@@ -4117,6 +4147,9 @@ uint64_t swap_kernel_pages(void);   /* swap.c: active areas' metadata (a session
 static int run_image(struct image_source* source, int argc, const char* const* argv) {
     uint64_t network_pages = native_network_background_pages(), storage_pages = storage_background_pages() + swap_kernel_pages();
     uint64_t checkpoint = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
+#ifdef NEXUS_DEBUG_KERNEL
+    memdebug_mark();
+#endif
     const char* environment[] = {"HOME=/home/nexus", "USER=nexus", "LANG=C.UTF-8", "PATH=/bin:/usr/bin:/opt/google/chrome"};
     struct loaded_image loaded = {0}; int result = -1;
     if (!prepare_image(source, argc, argv, 4, environment, executable_path, &loaded)) {
@@ -4135,6 +4168,15 @@ static int run_image(struct image_source* source, int argc, const char* const* a
     network_pages = native_network_background_pages(); storage_pages = storage_background_pages() + swap_kernel_pages();
     uint64_t after = memory_used_pages() - memory_file_disk_pages() - disk_inode_pages() - network_pages - storage_pages;
     if (after != checkpoint) {
+#ifdef NEXUS_DEBUG_KERNEL
+        memdebug_report_since_mark();   /* which allocation sites still hold pages (memdebug.c) */
+#endif
+        {   /* both sides of the balance (a page freed that predates the checkpoint shows as a negative delta) */
+            char n[24]; const struct { const char* name; uint64_t pages; } part[] = {{"[64] OWNERSHIP checkpoint=", checkpoint}, {" now=", after}, {" (used=", memory_used_pages()},
+                {" file=", memory_file_disk_pages()}, {" inode=", disk_inode_pages()}, {" net=", network_pages}, {" storage=", storage_pages}};
+            for (unsigned i = 0; i < sizeof(part) / sizeof(part[0]); i++) { say(part[i].name); number64(part[i].pages, n); say(n); }
+            say(")\n");
+        }
         say("[64] LEAK pages="); hex((uint64_t)((int64_t)after - (int64_t)checkpoint)); say(" mounts="); hex(mount_count()); put(10);
         say("[64] FAIL: process allocation ownership leak\n");   /* a report for the tests: the shutdown goes on (it used to hang here for a few lost pages) */
     }
@@ -4428,7 +4470,7 @@ static void vdso_init(void) {
 static void ata_halt_wait(void) {
     if (block_io_sleep()) return;   /* task context: sleep without the big lock until IRQ14 or a tick (blockio.c) */
     /* Device IRQs reach only the BSP: an application processor polls the controller instead. */
-    if (cpu_self()->index) { smp_tlb_poll(); __asm__ volatile("pause"); return; }
+    if (cpu_self()->index || block_poll_only) { smp_tlb_poll(); __asm__ volatile("pause"); return; }   /* block_poll_only: panic-time writes */
     /* Only the tick and IDE (IRQ_WAKE vectors) may interrupt a disk wait: NIC/input handlers must
      * not run while a syscall is mid-way through kernel state (irq.c). */
     irq_wait_restricted();
@@ -4496,17 +4538,23 @@ void fpu_cpu_init(void) {
 }
 void kernel64_main(void) {
     boot_info_init(); screen_init();
-    say("NexusOS native x86-64 - custom kernel development target\n\n"); boot_info_print();
+    say("NexusOS native x86-64 - custom kernel development target\n\n"); boot_info_print(); kaslr_report();
     sandbox_trace = boot_option("sbxtrace");   /* log sandbox setup: namespaces, SBX_* env, seccomp installs */
     smap_wanted = !boot_option("nosmap");   /* CR4.SMAP on unless `nosmap` (uaccess.h) */
     { extern bool kguard_probe_armed; kguard_probe_armed = boot_option("kguard.probe"); }   /* kguard.c test triggers */
+    { extern bool hardened_usercopy; char v[8]; if (boot_value("hardened_usercopy", v, sizeof(v)) && !strcmp(v, "off")) hardened_usercopy = false; }   /* uaccess.c */
     uint64_t efer; uint32_t lo, hi;
     __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080)); efer = ((uint64_t)hi << 32) | lo;
     check(sizeof(void*) == 8 && (efer & (1 << 10)), "64-bit long mode active");
     cpu_tables(); fpu_init(); acpi_init(); protect_kernel(); memory_init(); memory_selftest(); serial_ring_init(); kmsg_init();
     platform_init(); screen_map_high();
+    random_init_early();   /* CRNG: CPU RNG (random.trust_cpu), boot information, known-answer self-test (random.c) */
+    /* the loader's entropy (boot_info.h rng_seed: EFI_RNG / RDSEED / RDRAND), once random.trust_bootloader is known; then wiped */
+    if (boot_info.rng_seed_size) random_add_bootloader(boot_info.rng_seed, boot_info.rng_seed_size, boot_info.rng_seed_flags);
+    memset(boot_info.rng_seed, 0, sizeof(boot_info.rng_seed));
     uint64_t kernel_pages = memory_used_pages();
     space_selftest(); descriptor_selftest(); signals_selftest(); credentials_selftest(); pid_selftest(); time_init(); kmsg_clock_start(); timekeeping_init(realtime_epoch);
+    random_init();   /* CPU-jitter entropy until the CRNG is ready (CPUs without RDRAND) */
     acpi_aml_init(); /* uACPI: namespace, SCI, EC, ACPI devices; table-only mode on failure (acpi_aml.c) */
     check(security_verify_wx(), "W^X: no kernel mapping is both writable and executable"); hardening_report();
     { char option[32]; lockdown_init(boot_value("lockdown", option, sizeof(option)) ? option : ""); }   /* Secure Boot or `lockdown=` */
@@ -4514,6 +4562,7 @@ void kernel64_main(void) {
     input_init();
     memory_file_writeback_init();
     flush_init();     /* the write-back thread (permanent: before the stack pool and the baselines below) */
+    watchdog_init();  /* soft-lockup / hung-task watchdog, watchdogd (watchdog.c); a permanent thread: before the stack pool */
     reclaim_init();   /* watermarks, kswapd (permanent: before the baselines below) */
     vdso_init();
     { /* ~4 MiB set-associative metadata cache (directory/FAT sectors) */
@@ -4522,6 +4571,7 @@ void kernel64_main(void) {
     }
     pci_bar_fixup(); /* before the first pci_init() scan */
     native_network_init();sound_init();virtio_gpu_init();drm_init();platform_selftest();
+    random_late_init();   /* virtio-rng (after platform_selftest's MSI-X probe of it), resume reseed */
     power_init(); /* ACPI devices in /sys, power events, suspend/resume registry (power.c) */
     /* IDE, AHCI and NVMe disks, partitions and the root volume: FAT32 (blockdev.c) or ext4 (ext4_dev.c);
      * allocates before the baseline. */
@@ -4546,6 +4596,8 @@ void kernel64_main(void) {
         if (boot_option("gpu.fw") || boot_option("gpu.hw")) { void gpu_firmware_probe(void); gpu_firmware_probe(); }
         if (boot_option("rz616.fw") || boot_option("rz616.sta")) { void rz_pci_probe(void); rz_pci_probe(); }
         native_nic_late_init(); /* NIC firmware from /lib/firmware (kept for resume: before the baseline) */
+        random_seed_load();   /* /var/lib/nexus/random-seed: mixed (credited per random.c's rules) and refreshed */
+        kernel_ro_after_init();   /* boot done: IDT + stack-protector guard read-only */
         kernel_pages = memory_used_pages(); /* the mounted volume's caches are permanent */
         void osinstall_check(void); osinstall_check(); kernel_pages = memory_used_pages(); /* USB system -> internal disk (osinstall.c) */
         fat32_file_t writeback_test;
@@ -4556,11 +4608,16 @@ void kernel64_main(void) {
             say("[64] NETWORK CAMPAIGN PASSED\n");finish(0x10);
         }
         if (fat32_lookup("/nexus/test-tun", &writeback_test)) {   /* TUN/TAP (tests/test_x64_tun.py, tun.c) */
+            credentials_boot_root(true);   /* creating TUN/TAP interfaces needs CAP_NET_ADMIN (sec3: the desktop owner no longer has it) */
             check(run_file("/bin/tun64", '0') == 0, "TUN/TAP data path, ioctls, persistence");
+            credentials_boot_root(false);
             say("[64] TUN CAMPAIGN PASSED\n"); finish(0x10);
         }
         if (fat32_lookup("/nexus/test-packet", &writeback_test)) {   /* AF_PACKET (tests/test_x64_packet.py, packet.c) */
             uint64_t before = memory_used_pages() - native_network_background_pages() - disk_inode_pages() - memory_file_disk_pages();
+            credentials_boot_root(true);   /* /proc/sys/net/nexus/owner_raw is root's (sec3) */
+            check(run_file("/bin/packet64", 'k') == 0, "owner_raw: root withdraws and restores the desktop owner's CAP_NET_RAW");
+            credentials_boot_root(false);
             check(run_file("/bin/packet64", '0') == 0, "AF_PACKET capture, sending, BPF, memberships and mmap rings");
             check(!packet_socket_count && memory_used_pages() - native_network_background_pages() - disk_inode_pages() - memory_file_disk_pages() == before,
                   "packet sockets, rings and frames reclaimed");
@@ -4677,6 +4734,23 @@ void kernel64_main(void) {
             check(!posix_timer_objects() && memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "kabi campaign timers and pages reclaimed");
             say("[64] KABI CAMPAIGN PASSED\n"); finish(0x10);
         }
+        if (fat32_lookup("/nexus/test-random", &writeback_test)) { /* kernel CRNG ABI (tests/test_x64_random.py, random.c) */
+            char mode[2] = {'0', 0}; fat32_read_file(&writeback_test, 0, 1, mode);
+            check(run_file("/bin/random64", mode[0]) == 0, "random: getrandom, /dev/random, /dev/urandom, ioctls, sysctls, AT_RANDOM, fork, statistics (user)");
+            credentials_boot_root(true);
+            check(run_file("/bin/random64", mode[0] == 'b' ? 'B' : 'r') == 0, "random as root: RND* ioctls, blocking readers woken, sysctl writes");
+            credentials_boot_root(false);
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "random campaign pages reclaimed");
+            say("[64] RANDOM CAMPAIGN PASSED\n"); finish(0x10);
+        }
+        if (fat32_lookup("/nexus/test-audit", &writeback_test)) { /* privilege-audit regressions (tests/test_x64_audit.py, sec3) */
+            credentials_boot_root(true);
+            check(run_file("/bin/audit64", '0') == 0, "audit: nftables, scheduling, oom_score_adj, seat devices, TUN, hardened usercopy");
+            credentials_boot_root(false);
+            check(run_file("/bin/audit64", 'p') == 0, "audit: syscall cost");
+            check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "audit campaign pages reclaimed");
+            say("[64] AUDIT CAMPAIGN PASSED\n"); finish(0x10);
+        }
         if (fat32_lookup("/nexus/test-aslr", &writeback_test)) { /* ASLR (tests/test_x64_aslr.py) */
             check(run_file("/bin/aslr64", '0') == 0, "ASLR: PIE/mmap/stack/brk randomized, AT_RANDOM fresh, ADDR_NO_RANDOMIZE honored");
             check(memory_used_pages() == kernel_pages + disk_inode_pages() + memory_file_disk_pages(), "ASLR campaign pages reclaimed");
@@ -4722,6 +4796,10 @@ void kernel64_main(void) {
         else say("[64] INIT from the booted slot\n");
         if (boot_lookup(init_path, &init)) {
             { fat32_file_t marker; credentials_boot_root(fat32_lookup("/nexus/init-as-root", &marker)); }   /* test disks */
+            { bool credentials_init_privdrop(fat32_file_t* file); void credentials_boot_init_root(bool on);   /* Aurora's root phase (credentials.c) */
+              bool privdrop = credentials_init_privdrop(&init); credentials_boot_init_root(privdrop);
+              if (privdrop) say("[64] INIT starts as root: it drops to the desktop user after starting the root services\n"); }
+            crashlog_boot();   /* only a system that starts init: map /nexus/crash/pstore.bin, archive the last crash (crashlog.c) */
             swap_boot();   /* /etc/fstab swap entries (swap.c) */
             trace_processes = true; const char* argv[] = {init_path, "--chrome-session"};
             bool chrome_session = fw_chrome_session(session_select, session_read);
@@ -4763,7 +4841,9 @@ void kernel64_main(void) {
     loader_tests();
     check(run_program(test_elf, test_elf_end - test_elf, '0') == 0, "ELF64 ring-3 + SYSCALL + pointers above 4 GiB");
     const unsigned vectors[] = {14, 14, 14, 14, 6, 13};
-    const unsigned errors[] = {5, 4, 7, 21, 0, 0};
+    /* '1' reads KERNEL_VMA + 1 MiB: the image (supervisor page, error 5) at the linked addresses, an unmapped address (4)
+     * when KASLR moved the image */
+    const unsigned errors[] = {kaslr_info.slide ? 4U : 5U, 4, 7, 21, 0, 0};
     for (unsigned i = 0; i < 6; i++) {
         int status = run_program(test_elf, test_elf_end - test_elf, '1' + i);
         if (status != (i == 4 ? 132 : 139) || last_fault != vectors[i] || last_error != errors[i]) panic("user isolation test");

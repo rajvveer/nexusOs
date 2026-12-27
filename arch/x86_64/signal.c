@@ -366,7 +366,11 @@ static struct registers* bad_frame(void) {
 static struct registers* deliver(struct registers* r, const struct info64* info) {
     unsigned number = info->number; struct action action = actions[number];
     if (action.handler == 1 || (!action.handler && default_ignore(number))) return r;
-    if (!action.handler) { user_termination_signal = number; user_result = 128 + number; return NULL; }
+    if (!action.handler) {
+        unsigned crashlog_user_signal(struct registers* r, unsigned number, int code, uint64_t address);   /* crashlog.c: report + core */
+        unsigned core = crashlog_user_signal(r, number, info->code, info->data[0]);
+        user_termination_signal = number | core; user_result = 128 + number; return NULL;
+    }
     uint64_t top = r->rsp;
     bool use_alt = (action.flags & SA_ONSTACK) && !(alternate.flags & 2) && !on_altstack(top);
     if (use_alt) top = alternate.sp + alternate.size;

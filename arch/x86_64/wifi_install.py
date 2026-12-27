@@ -24,7 +24,7 @@ nt = importlib.util.module_from_spec(_spec); _spec.loader.exec_module(nt)
 
 nt.NAME = 'wifi'
 nt.LOCK = HERE / 'wifi-lock.json'
-nt.DEFAULT_CACHE = Path(os.environ.get('NEXUS_WIFI_PKGS', r'D:\nexustest\pkgs\wifi'))
+nt.DEFAULT_CACHE = nt.nexus_paths.cache('wifi', 'NEXUS_WIFI_PKGS')   # NEXUS_WIFI_PKGS / NEXUS_WIFI_CACHE (shared, read only)
 nt.ROOTS = ['wpasupplicant', 'hostapd', 'iw']
 nt.GROUPS = {'wifi': {'trixie': nt.ROOTS}}
 nt.SKIP = dict(nt.SKIP, **{

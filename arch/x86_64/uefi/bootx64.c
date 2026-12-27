@@ -20,13 +20,15 @@
 #include "../boot_info.h"
 #include "sb_verify.h"
 #include "sb_pubkey.h"
+#include "../inflate.h"   /* kernel.bin version 2: the compressed image (zimage.py) */
+#include "cmdline_policy.h"  /* Secure Boot: the unsigned options that may reach the kernel */
 
 /* Minimal EFI runtime-services view: GetVariable is the 7th function pointer after the 24-byte table header. */
 typedef EFI_STATUS (*EFI_GET_VARIABLE)(const CHAR16* name, const EFI_GUID* guid, uint32_t* attributes, UINTN* size, void* data);
 struct efi_runtime_services { uint8_t header[24]; void* before[6]; EFI_GET_VARIABLE get_variable; };
 static const EFI_GUID global_variable_guid = {0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
 
-#define KERNEL_LIMIT 0x600000ULL      /* the kernel image + BSS never extend past 6 MiB (linker.ld) */
+#define KERNEL_LIMIT NEXUS_KERNEL_LIMIT  /* the kernel image + BSS never extend past 8 MiB (linker.ld, boot_info.h) */
 #define LOW_LIMIT 0xFFFFFFULL         /* loader buffers: below 16 MiB, under the kernel's page pool */
 
 static EFI_SYSTEM_TABLE* st;
@@ -79,6 +81,7 @@ static void decimal_text(uint64_t value, char* text) {
     *text = 0;
 }
 /* After ExitBootServices the console protocols are gone: talk to COM1 directly. */
+static void serial_print(const char* text);
 static void serial_print(const char* text) {
     for (; *text; text++) {
         for (unsigned spins = 0; spins < 100000; spins++) {
@@ -145,6 +148,33 @@ static void append_option(struct nexus_boot_info* info, const char* text, uint64
         info->cmdline[used++] = text[i] == '\r' || text[i] == '\n' || text[i] == '\t' ? ' ' : text[i];
     info->cmdline[used] = 0;
 }
+/* Options from an UNSIGNED source (CMDLINE.TXT, LoadOptions). With firmware Secure Boot active (sb_policy) only those
+ * cmdline_policy.h allows pass; the others are logged and listed in info->cmdline_refused for the kernel's log. */
+static bool sb_policy;
+static void serial_print(const char* text);
+static bool cmdline_word(const char* cmdline, const char* word);
+static const char* source = " (LoadOptions)\n";   /* where the options being filtered come from (log text) */
+static void append_unsigned(struct nexus_boot_info* info, const char* text, uint64_t length, bool chained) {
+    if (!sb_policy) { append_option(info, text, length); return; }
+    for (uint64_t at = 0; at < length; ) {
+        while (at < length && (text[at] == ' ' || text[at] == '\t' || text[at] == '\r' || text[at] == '\n')) at++;
+        uint64_t start = at;
+        while (at < length && text[at] != ' ' && text[at] != '\t' && text[at] != '\r' && text[at] != '\n' && text[at]) at++;
+        if (at == start) { at++; continue; }
+        unsigned n = (unsigned)(at - start < NEXUS_BOOT_CMDLINE_MAX ? at - start : NEXUS_BOOT_CMDLINE_MAX - 1);
+        if (cmdline_unsigned_allowed(text + start, n, chained)) { append_option(info, text + start, n); continue; }
+        char word[NEXUS_BOOT_CMDLINE_MAX]; for (unsigned i = 0; i < n; i++) word[i] = text[start + i] >= ' ' && text[start + i] <= '~' ? text[start + i] : '?';
+        word[n] = 0;
+        print("Secure Boot: refused unsigned kernel option "); print(word); print(source);
+        serial_print("[uefi] Secure Boot: refused unsigned kernel option "); serial_print(word); serial_print("\n");
+        unsigned used = 0; while (info->cmdline_refused[used]) used++;
+        if (used + n + 2 < NEXUS_BOOT_CMDLINE_MAX) {
+            if (used) info->cmdline_refused[used++] = ' ';
+            for (unsigned i = 0; i < n; i++) info->cmdline_refused[used++] = word[i];
+            info->cmdline_refused[used] = 0;
+        }
+    }
+}
 /* Shell arguments arrive as UCS-2 LoadOptions ("bootx64.efi noioapic"). Boot-manager entries often
  * carry binary OptionalData instead, so anything that is not printable ASCII text is ignored. */
 static void options_from_image(struct nexus_boot_info* info, const EFI_LOADED_IMAGE* loaded) {
@@ -160,7 +190,8 @@ static void options_from_image(struct nexus_boot_info* info, const EFI_LOADED_IM
     while (end < length && text[end] != ' ') end++;
     if (end >= 4 && (text[end - 4] == '.' && (text[end - 3] | 32) == 'e' && (text[end - 2] | 32) == 'f' && (text[end - 1] | 32) == 'i'))
         start = end;
-    append_option(info, text + start, length - start);
+    /* the A/B options a first-stage loader passes to a chained slot loader count only together with nexus.chained=1 */
+    append_unsigned(info, text + start, length - start, cmdline_word(text + start, "nexus.chained=1"));
 }
 static bool cmdline_video(const char* cmdline, uint32_t* width, uint32_t* height) {
     for (const char* p = cmdline; *p; p++) {
@@ -391,7 +422,7 @@ static uint32_t pci_cfg(unsigned bus, unsigned device, unsigned function, unsign
 }
 static bool diag_key(void) {
     if (!st->con_in) return false;
-    for (unsigned round = 0; round < 30; round++) {                       /* ~300 ms: D held from power-on */
+    for (unsigned round = 0; round < 6; round++) {   /* ~60 ms: D held from power-on is already queued (was 300 ms: boot3 M4) */
         EFI_INPUT_KEY key;
         while (!EFI_ERROR(st->con_in->read_key_stroke(st->con_in, &key))) if (key.unicode_char == 'd' || key.unicode_char == 'D') return true;
         bs->stall(10000);
@@ -481,6 +512,118 @@ static void diag_firmware_report(EFI_FILE* root, struct nexus_boot_info* info) {
     print(EFI_ERROR(status) ? "Diagnostics: could not write \\NEXUSDIAG.TXT on the boot volume\n" : "Diagnostics: firmware part written to \\NEXUSDIAG.TXT\n");
     bs->free_pages(buffer, size / 4096);
 }
+#include "../kaslr_boot.h"   /* KASLR slide choice + relocation (shared with the BIOS stub zboot.c) */
+/* NXKRNL64 header checks shared by the ESP kernel and A/B slot kernels: version 1 = the flat image (placed as is),
+ * version 2 = the compressed image (zimage.py; unpacked to load_address by kernel_unpack). `at` = the header's offset. */
+static bool kernel_header_ok(const struct nexus_kernel_header* h, uint64_t at, uint64_t file_size) {
+    if (h->magic != NEXUS_KERNEL_MAGIC || (h->version != 1 && h->version != 2) || h->load_address != 0x100000 ||
+        (h->trampoline & 4095) || h->trampoline >= 0x100000) return false;
+    uint64_t image = file_size;
+    if (h->version == 2) {
+        if (at + NEXUS_KERNEL_HEADER_V2_SIZE > file_size || h->header_size < NEXUS_KERNEL_HEADER_V2_SIZE || h->method != NEXUS_ZIMAGE_DEFLATE ||
+            h->file_size != file_size || !h->image_size || h->payload_offset > file_size || h->payload_size > file_size - h->payload_offset) return false;
+        if (h->header_size >= sizeof(*h)) {   /* the KASLR table and the built-in command line lie inside the file */
+            if (at + sizeof(*h) > file_size || h->reloc_offset > file_size || h->reloc_size > file_size - h->reloc_offset ||
+                (h->cmdline_offset && (h->cmdline_offset > file_size || NEXUS_BOOT_CMDLINE_MAX > file_size - h->cmdline_offset))) return false;
+        }
+        image = h->image_size;
+    } else if (h->header_size < NEXUS_KERNEL_HEADER_V1_SIZE) return false;
+    return h->memory_end <= KERNEL_LIMIT && h->memory_end >= h->load_address + image &&
+           h->entry64 >= h->load_address && h->entry64 < h->load_address + image;
+}
+/* Version 2: unpack the payload into [target, target + image_size) and check the CRC-32 (the signature, if any, was
+ * checked over the compressed file before). */
+static bool kernel_unpack(const struct nexus_kernel_header* h, const uint8_t* file, uint8_t* target) {
+    struct inflate_stream stream; uint32_t produced;
+    int status = inflate_raw(target, h->image_size, file + h->payload_offset, h->payload_size, &stream, &produced);
+    return status == INFLATE_OK && produced == h->image_size && inflate_crc32(target, h->image_size) == h->image_crc32;
+}
+/* Entropy: the firmware's EFI_RNG_PROTOCOL (default algorithm), RDSEED, RDRAND, folded with TSC jitter. */
+typedef struct EFI_RNG_PROTOCOL {
+    EFI_STATUS (*get_info)(struct EFI_RNG_PROTOCOL*, UINTN*, EFI_GUID*);
+    EFI_STATUS (*get_rng)(struct EFI_RNG_PROTOCOL*, const EFI_GUID*, UINTN, uint8_t*);
+} EFI_RNG_PROTOCOL;
+static const EFI_GUID rng_guid = {0x3152BCA5, 0xEADE, 0x433D, {0x86, 0x2E, 0xC0, 0x1C, 0xDC, 0x29, 0x1F, 0x44}};
+static uint32_t gather_entropy(uint8_t* out, unsigned size) {
+    uint32_t sources = NEXUS_KASLR_TSC, r[4];
+    EFI_RNG_PROTOCOL* rng = NULL;
+    memset(out, 0, size);
+    if (!EFI_ERROR(bs->locate_protocol(&rng_guid, NULL, (void**)&rng)) && rng && !EFI_ERROR(rng->get_rng(rng, NULL, size, out))) sources |= NEXUS_KASLR_EFI_RNG;
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(0), "c"(0));
+    uint32_t max = r[0];
+    __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(1), "c"(0));
+    bool rdrand = (r[2] >> 30) & 1, rdseed = false;
+    if (max >= 7) { __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(7), "c"(0)); rdseed = (r[1] >> 18) & 1; }
+    static uint64_t pool;
+    for (unsigned at = 0; at < size; at += 8) {
+        uint64_t value = 0; uint8_t ok = 0; uint32_t low, high;
+        for (unsigned tries = 0; rdseed && !ok && tries < 100; tries++) __asm__ volatile("rdseed %0; setc %1" : "=r"(value), "=qm"(ok));
+        if (ok) { pool ^= value; sources |= NEXUS_KASLR_RDSEED; }
+        ok = 0;
+        for (unsigned tries = 0; rdrand && !ok && tries < 10; tries++) __asm__ volatile("rdrand %0; setc %1" : "=r"(value), "=qm"(ok));
+        if (ok) { pool = kaslr_mix64(pool ^ value); sources |= NEXUS_KASLR_RDRAND; }
+        __asm__ volatile("rdtsc" : "=a"(low), "=d"(high));
+        pool = kaslr_mix64(pool + ((uint64_t)high << 32 | low) + 0x9E3779B97F4A7C15ULL);
+        for (unsigned k = 0; k < 8 && at + k < size; k++) out[at + k] ^= (uint8_t)(pool >> (8 * k));
+    }
+    return sources;
+}
+/* QEMU fw_cfg opt/nexus/cmdline (the kernel appends it too, boot_info.c): options this loader acts on (nokaslr). */
+static void fw_cfg_options(char* out, unsigned size) {
+    out[0] = 0;
+    uint8_t c; uint16_t selector = 0; uint32_t length = 0, count = 0;
+    __asm__ volatile("outw %0,%1" :: "a"((uint16_t)0), "Nd"((uint16_t)0x510));
+    for (unsigned i = 0; i < 4; i++) { __asm__ volatile("inb %1,%0" : "=a"(c) : "Nd"((uint16_t)0x511)); if (c != "QEMU"[i]) return; }
+    __asm__ volatile("outw %0,%1" :: "a"((uint16_t)0x19), "Nd"((uint16_t)0x510));
+    for (unsigned i = 0; i < 4; i++) { __asm__ volatile("inb %1,%0" : "=a"(c) : "Nd"((uint16_t)0x511)); count = count << 8 | c; }
+    static const char name[] = "opt/nexus/cmdline";
+    for (uint32_t i = 0; i < count && i < 0x1000; i++) {
+        uint8_t entry[64]; bool match = !selector;
+        for (unsigned j = 0; j < 64; j++) __asm__ volatile("inb %1,%0" : "=a"(entry[j]) : "Nd"((uint16_t)0x511));
+        for (unsigned j = 0; j < sizeof(name) && match; j++) if (entry[8 + j] != (uint8_t)name[j]) match = false;
+        if (match) { length = (uint32_t)entry[0] << 24 | (uint32_t)entry[1] << 16 | (uint32_t)entry[2] << 8 | entry[3]; selector = (uint16_t)(entry[4] << 8 | entry[5]); }
+    }
+    if (!selector) return;
+    __asm__ volatile("outw %0,%1" :: "a"(selector), "Nd"((uint16_t)0x510));
+    unsigned n = 0;
+    for (uint32_t i = 0; i < length && n + 1 < size; i++) {
+        __asm__ volatile("inb %1,%0" : "=a"(c) : "Nd"((uint16_t)0x511));
+        if (!c) break;
+        out[n++] = c < ' ' || c > 126 ? ' ' : (char)c;
+    }
+    out[n] = 0;
+}
+/* KASLR on the unpacked image (kaslr.c, kaslr_boot.h). Returns an error text or NULL. */
+static const char* kernel_kaslr(const struct nexus_kernel_header* h, const uint8_t* file, uint8_t* image, const char* cmdline, bool secure) {
+    if (h->header_size < sizeof(*h) || !h->kaslr_offset) { print("KASLR: off (this kernel.bin has no relocation table)\n"); return NULL; }
+    if ((h->kaslr_offset & 15) || h->image_size < sizeof(struct nexus_kaslr_info) || h->kaslr_offset > h->image_size - sizeof(struct nexus_kaslr_info))
+        return "invalid KASLR structure offset";
+    struct nexus_kaslr_info* k = (struct nexus_kaslr_info*)(image + h->kaslr_offset);
+    if (k->magic != NEXUS_KASLR_MAGIC) return "no KASLR structure in the image";
+    static char options[2 * NEXUS_BOOT_CMDLINE_MAX + 2];
+    unsigned n = 0; while (cmdline[n] && n < NEXUS_BOOT_CMDLINE_MAX) { options[n] = cmdline[n]; n++; }
+    options[n++] = ' '; fw_cfg_options(options + n, NEXUS_BOOT_CMDLINE_MAX);
+    uint8_t random[8]; uint32_t sources = gather_entropy(random, sizeof(random));
+    uint64_t value = 0; for (unsigned i = 0; i < 8; i++) value |= (uint64_t)random[i] << (8 * i);
+    uint64_t slide; uint32_t flags;
+    const char* error = kaslr_choose(options, !secure, value, sources, &slide, &flags);
+    if (error) return error;
+    if (slide) {
+        if (!h->reloc_size || h->reloc_bytes < 8 || h->reloc_bytes > 0x400000) return "missing or invalid KASLR relocation table";
+        uint8_t* table = (uint8_t*)allocate_outside(h->reloc_bytes);
+        if (!table) return "no memory for the KASLR relocation table";
+        struct inflate_stream stream; uint32_t produced;
+        if (inflate_raw(table, h->reloc_bytes, file + h->reloc_offset, h->reloc_size, &stream, &produced) != INFLATE_OK ||
+            produced != h->reloc_bytes || inflate_crc32(table, produced) != h->reloc_crc32) error = "KASLR relocation table corrupt";
+        if (!error) error = kaslr_relocate(image, h->image_size, table, produced, slide);
+        bs->free_pages((uint64_t)table, (h->reloc_bytes + 4095) / 4096);
+        if (error) return error;
+    }
+    k->slide = slide; k->flags = flags | NEXUS_KASLR_UEFI; k->slots = KASLR_SLOTS;
+    print(flags & NEXUS_KASLR_DISABLED ? "KASLR: off (nokaslr)\n" : flags & NEXUS_KASLR_FORCED ? "KASLR: forced slide (kaslr.slide=)\n" :
+          flags & NEXUS_KASLR_WEAK ? "KASLR: random slide applied (WEAK entropy: TSC only)\n" : "KASLR: random slide applied\n");
+    return NULL;
+}
 #include "abslot.c"   /* A/B boot slots on the root file system (core updates, rollback) */
 
 EFI_STATUS EfiMain(EFI_HANDLE image, EFI_SYSTEM_TABLE* system) {
@@ -500,10 +643,12 @@ EFI_STATUS EfiMain(EFI_HANDLE image, EFI_SYSTEM_TABLE* system) {
     memset(info, 0, sizeof(*info));
     info->magic = NEXUS_BOOT_MAGIC; info->version = NEXUS_BOOT_VERSION; info->size = sizeof(*info);
     info->source = NEXUS_BOOT_UEFI;
+    sb_policy = firmware_secure_boot();   /* unsigned options pass cmdline_policy.h only (M3: Secure Boot covers the command line) */
+    if (sb_policy) info->flags |= NEXUS_BOOT_CMDLINE_POLICY;
     options_from_image(info, loaded);
     uint8_t* text; uint64_t text_size;
     if (!EFI_ERROR(read_file(root, u"\\EFI\\NEXUS\\CMDLINE.TXT", &text, &text_size, NEXUS_BOOT_CMDLINE_MAX * 4)))
-        append_option(info, (const char*)text, text_size);
+        { source = " (CMDLINE.TXT)\n"; append_unsigned(info, (const char*)text, text_size, false); }
     bool diag = cmdline_word(info->cmdline, "diag");
     if (!diag && diag_key()) { append_option(info, "diag", 4); diag = true; print("D held: diagnostics boot\n"); }
     if (info->cmdline[0]) { print("Command line: "); print(info->cmdline); print("\n"); }
@@ -513,13 +658,24 @@ EFI_STATUS EfiMain(EFI_HANDLE image, EFI_SYSTEM_TABLE* system) {
     if (status == EFI_NOT_FOUND) status = read_file(root, u"\\EFI\\NEXUS\\KERNEL.BIN", &kernel, &kernel_size, KERNEL_LIMIT - 0x100000);
     if (EFI_ERROR(status)) return fail("cannot read \\EFI\\NEXUS\\KERNEL.BIN", status);
     const struct nexus_kernel_header* header = NULL;
-    for (uint64_t at = 0; at + sizeof(*header) <= kernel_size && at < 0x10000; at += 8)
+    for (uint64_t at = 0; at + NEXUS_KERNEL_HEADER_V1_SIZE <= kernel_size && at < 0x10000; at += 8)
         if (((const struct nexus_kernel_header*)(kernel + at))->magic == NEXUS_KERNEL_MAGIC) { header = (const void*)(kernel + at); break; }
-    if (!header || header->version != 1 || header->header_size < sizeof(*header) || header->load_address != 0x100000 ||
-        header->memory_end > KERNEL_LIMIT || header->memory_end < header->load_address + kernel_size ||
-        header->entry64 < header->load_address || header->entry64 >= header->load_address + kernel_size ||
-        (header->trampoline & 4095) || header->trampoline >= 0x100000)
+    if (!header || !kernel_header_ok(header, (uint64_t)((const uint8_t*)header - kernel), kernel_size))
         return fail("KERNEL.BIN has no valid NexusOS x86-64 header", 0);
+    bool packed = header->version == 2;
+    /* a kernel from before wave 3 (flat, or a version-2 header without the KASLR fields) accepts only the boot
+     * information layout it knows (boot_info.c compares sizes): give it that one, without the CRNG seed */
+    bool current = packed && header->header_size >= sizeof(*header);
+    if (!current) info->size = NEXUS_BOOT_INFO_V2_SIZE;
+    if (packed && header->header_size >= sizeof(*header) && header->cmdline_offset && kernel[header->cmdline_offset]) {
+        /* kernel.bin's built-in command line (covered by its signature) goes first: the kernel takes the first value */
+        const char* builtin = (const char*)kernel + header->cmdline_offset; unsigned length = 0;
+        while (length + 1 < NEXUS_BOOT_CMDLINE_MAX && builtin[length]) length++;
+        char rest[NEXUS_BOOT_CMDLINE_MAX]; unsigned rest_length = 0;
+        memcpy(rest, info->cmdline, sizeof(rest)); while (rest_length + 1 < sizeof(rest) && rest[rest_length]) rest_length++;
+        info->cmdline[0] = 0; append_option(info, builtin, length); append_option(info, rest, rest_length);
+        print("Built-in command line: "); print(builtin); print("\n");
+    }
     uint64_t load = header->load_address, end = (header->memory_end + 4095) & ~4095ULL, entry = header->entry64;
 
     /* Secure chain: verify KERNEL.BIN's RSA-2048/SHA-256 signature with the embedded public key before trusting it.
@@ -553,7 +709,8 @@ EFI_STATUS EfiMain(EFI_HANDLE image, EFI_SYSTEM_TABLE* system) {
         copy_late = true; info->flags |= NEXUS_BOOT_KERNEL_COPIED;
     }
     address = trampoline;
-    if (EFI_ERROR(bs->allocate_pages(AllocateAddress, EfiLoaderData, 1, &address)) && !reclaimable(trampoline, trampoline + 4096, loaded)) {
+    bool trampoline_owned = !EFI_ERROR(bs->allocate_pages(AllocateAddress, EfiLoaderData, 1, &address));
+    if (!trampoline_owned && !reclaimable(trampoline, trampoline + 4096, loaded)) {
         info->flags |= NEXUS_BOOT_NO_TRAMPOLINE;
         print("AP trampoline page 0x7000 is firmware memory: application processors stay offline\n");
     }
@@ -563,8 +720,24 @@ EFI_STATUS EfiMain(EFI_HANDLE image, EFI_SYSTEM_TABLE* system) {
     if (!info->rsdp)
         for (UINTN i = 0; i < st->table_count; i++) if (guid_equal(&st->tables[i].guid, &acpi10_guid)) info->rsdp = (uint64_t)st->tables[i].table;
     print("ACPI RSDP: "); print_hex(info->rsdp); print(copy_late ? "\nKernel range is boot-services memory: copying after exit\n" : "\n");
+    if (current) { info->rng_seed_flags = gather_entropy(info->rng_seed, sizeof(info->rng_seed)); info->rng_seed_size = sizeof(info->rng_seed); }   /* kernel CRNG */
     if (diag) diag_firmware_report(root, info);
-    if (!copy_late) memcpy((void*)load, kernel, kernel_size);
+    if (packed) {   /* compressed image: unpacked in place now, or into a staging buffer copied in after the exit */
+        uint8_t* target = copy_late ? (uint8_t*)allocate_outside(header->image_size) : (uint8_t*)load;
+        const char* why = !target ? "no memory to unpack KERNEL.BIN" : !kernel_unpack(header, kernel, target) ?
+                          "KERNEL.BIN compressed image is corrupt (unpack or CRC-32 failed)" : kernel_kaslr(header, kernel, target, info->cmdline, secure);
+        if (why) {
+            /* give back what this loader holds: the firmware goes on to its next boot option (or the shell runs us again) */
+            if (copy_late && target) bs->free_pages((uint64_t)target, (header->image_size + 4095) / 4096);
+            if (!copy_late) bs->free_pages(load, (end - load) / 4096);
+            if (trampoline_owned) bs->free_pages(trampoline, 1);
+            return fail(why, 0);
+        }
+        print("KERNEL.BIN: compressed image unpacked ("); char size_text[24]; decimal_text(header->image_size, size_text); print(size_text);
+        print(" bytes, CRC-32 ok)\n");
+        kernel = target; kernel_size = header->image_size;
+    }
+    if (!copy_late && !packed) memcpy((void*)load, kernel, kernel_size);
 
     UINTN map_size = 0, key = 0, descriptor_size = 0; uint32_t version;
     status = bs->get_memory_map(&map_size, NULL, &key, &descriptor_size, &version);

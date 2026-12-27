@@ -93,6 +93,8 @@ static void chacha_block(const uint32_t state[16], uint8_t out[64]) {
     for (unsigned i = 0; i < 16; i++) store_le32(out + 4 * i, x[i] + state[i]);
     wg_memzero(x, sizeof(x));
 }
+/* One block of the keystream for the kernel CRNG (random.c), Linux chacha20_block: the counter word advances. */
+void chacha20_block(uint32_t state[16], uint8_t out[64]) { chacha_block(state, out); state[12]++; }
 static void chacha_setup(uint32_t state[16], const uint8_t key[32], uint32_t counter, const uint8_t nonce[12]) {
     state[0] = 0x61707865U; state[1] = 0x3320646EU; state[2] = 0x79622D32U; state[3] = 0x6B206574U;
     for (unsigned i = 0; i < 8; i++) state[4 + i] = le32(key + 4 * i);

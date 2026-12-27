@@ -35,6 +35,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 import x64_overlay  # noqa: E402
 
@@ -47,7 +48,7 @@ FIREFOX = '/opt/firefox/firefox-bin'
 
 ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
 ap.add_argument('work', type=Path)
-ap.add_argument('--disk', type=Path, default=Path(r'D:\nexustest\prod\integ_desk_disk\desktop64.img'))
+ap.add_argument('--disk', type=Path, default=nexus_paths.desk_source())
 ap.add_argument('--variants', default='dual,v6only,slirp')
 ap.add_argument('--apps', default='chrome,firefox,wine')
 ap.add_argument('--smp', type=int, default=2)
@@ -81,9 +82,11 @@ def start_page(variant, app, base):
     else: sources = {name: ('http://[%s]/img/literal6.gif' % SERVER6 if name == 'literal6' else 'http://%s.nexus.test/img/%s.gif' % (name, name))
                      for name in IMAGES[variant]}
     images = ''.join('<img id="%s" src="%s?app=%s" width=40 height=40>' % (n, s, app) for n, s in sources.items())
+    # an image may finish before this script runs (the parser can yield between chunks): count complete ones at once
     script = ('<script>var left=%d,r=[];function done(n,ok){r.push(n+":"+(ok?1:0));if(--left==0)fetch("/done?app=%s&r="+r.join(","));}'
-              '%s</script>' % (len(sources), app, ''.join('document.getElementById("%s").onload=function(){done("%s",1)};'
-                                                            'document.getElementById("%s").onerror=function(){done("%s",0)};' % (n, n, n, n) for n in sources)))
+              'function watch(n){var i=document.getElementById(n);if(i.complete)done(n,i.naturalWidth>0);'
+              'else{i.onload=function(){done(n,1)};i.onerror=function(){done(n,0)};}}'
+              '%s</script>' % (len(sources), app, ''.join('watch("%s");' % n for n in sources)))
     return ('<!doctype html><html><head><title>NexusOS IPv6 %s</title></head><body style="background:#2a7">'
             '<h1>IPv6 %s %s</h1>%s%s</body></html>' % (variant, variant, app, images, script)).encode()
 
@@ -225,8 +228,7 @@ def boot(variant, overlay, serial):
                '-device', 'isa-debug-exit,iobase=0xf4,iosize=4']
     proc = subprocess.Popen(command, stdout=(WORK / f'{variant}-qemu.log').open('wb'), stderr=subprocess.STDOUT)
     try:
-        hostqos = x64_overlay._load('ipv6apps_hostqos', Path(r'C:\nexustest\fix\core_harness\hostqos.py'))
-        hostqos.unthrottle(proc.pid)
+        nexus_paths.unthrottle(proc.pid)
     except Exception: pass
     print(f'[{variant}] VM pid {proc.pid}', flush=True)
     return proc

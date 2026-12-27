@@ -237,11 +237,19 @@ bool accessible(uint64_t address, uint64_t size, bool write);
  * take physical ones (virt_to_phys, frame_alloc). page_free/page_retain/page_references accept either form. */
 #define DIRECT_MAP_BASE 0xFFFF800000000000ULL
 #define KERNEL_VMA 0xFFFFFFFF80000000ULL
+#include "boot_info.h"
 #ifndef NEXUS_HOST_TEST
+extern struct nexus_kaslr_info kaslr_info;   /* kaslr.c: the image runs at KERNEL_VMA + kaslr_info.slide + physical */
+/* KASLR virtual offset of the running kernel image (0 with nokaslr or an old loader): a running address minus
+ * kaslr_offset() is its link address (kernel.elf, the .kallsyms table); a link address plus it is where it runs now. */
+static inline uint64_t kaslr_offset(void) { return kaslr_info.slide; }
 static inline void* phys_to_virt(uint64_t physical) { return (void*)(physical + DIRECT_MAP_BASE); }
 static inline uint64_t virt_to_phys(const volatile void* address) {
-    uint64_t a = (uint64_t)address; return a >= KERNEL_VMA ? a - KERNEL_VMA : a - DIRECT_MAP_BASE;
+    uint64_t a = (uint64_t)address; return a >= KERNEL_VMA ? a - KERNEL_VMA - kaslr_info.slide : a - DIRECT_MAP_BASE;
 }
+uint64_t kaslr_image_va(uint64_t physical);   /* kaslr.c: the kernel image map's address of a physical one */
+void kaslr_report(void);
+bool kaslr_build_identity(uint8_t out[32]);
 #else /* host-side driver tests (tests/hda_codec_test.c): simulated devices take pointers as bus addresses */
 static inline void* phys_to_virt(uint64_t physical) { return (void*)physical; }
 static inline uint64_t virt_to_phys(const volatile void* address) { return (uint64_t)address; }

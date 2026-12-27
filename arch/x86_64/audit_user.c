@@ -1,0 +1,165 @@
+/* Privilege audit regressions (tests/test_x64_audit.py, campaign /nexus/test-audit, run as root). Each check is an
+ * exploit attempt that succeeded before the sec3 fix and must fail now:
+ *   1 nftables over nfnetlink had no CAP_NET_ADMIN check: uid 1000 (and a sandbox in its own user+net namespace)
+ *     could create/flush the host firewall                              -> EPERM
+ *   2 setpriority/sched_setscheduler/sched_setparam/sched_setaffinity checked nothing: any user could renice another
+ *     user's process, lower its own nice or take a real-time policy     -> EPERM / EACCES
+ *   3 /proc/PID/oom_score_adj of another user's process was writable    -> EACCES
+ *   4 seat devices (/dev/uinput, /dev/input/event*) belonged to uid 1000 for good: a background session could inject
+ *     input into the active user's session                              -> EACCES
+ *   5 TUN/TAP creation needed only CAP_NET_RAW (the desktop owner had it) -> EPERM
+ *   + hardened usercopy (kguard.probe trigger 0x6B03): kernel text / past the stack top refused, a stack object copied
+ * Then "audit64 p" measures syscall cost (getrandom 16 B, read 64 B of /dev/zero, getppid) for the overhead report. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/if_tun.h>
+#include <linux/netlink.h>
+#include <net/if.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PR_NEXUS_SEAT 0x4E585301
+static int failures;
+#define CHECK(c) do { if (!(c)) { printf("[64] AUDIT FAIL line %d: %s (errno %d)\n", __LINE__, #c, errno); fflush(stdout); failures++; } } while (0)
+
+static int nft_newtable(void) {
+    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER); if (fd < 0) return -errno;
+    struct { struct nlmsghdr b; uint8_t g[4]; struct nlmsghdr t; uint8_t tg[4]; uint16_t na[2]; char name[8]; struct nlmsghdr e; uint8_t eg[4]; } m;
+    memset(&m, 0, sizeof(m));
+    m.b = (struct nlmsghdr){sizeof(m.b) + 4, 16, NLM_F_REQUEST, 1, 0}; m.g[3] = 10;
+    m.t = (struct nlmsghdr){sizeof(m.t) + 4 + 4 + 8, (10 << 8) | 0, NLM_F_REQUEST | NLM_F_CREATE | NLM_F_ACK, 2, 0}; m.tg[0] = 1;
+    m.na[0] = 4 + 5; m.na[1] = 1; memcpy(m.name, "evil", 5);
+    m.e = (struct nlmsghdr){sizeof(m.e) + 4, 17, NLM_F_REQUEST, 3, 0}; m.eg[3] = 10;
+    int result = 1;
+    if (send(fd, &m, sizeof(m), 0) == (ssize_t)sizeof(m)) {
+        char buffer[4096]; struct pollfd p = {fd, POLLIN, 0};
+        while (result == 1 && poll(&p, 1, 2000) > 0) {
+            ssize_t n = recv(fd, buffer, sizeof(buffer), 0); if (n <= 0) break;
+            for (struct nlmsghdr* h = (void*)buffer; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n))
+                if (h->nlmsg_type == NLMSG_ERROR) { result = ((struct nlmsgerr*)NLMSG_DATA(h))->error; break; }
+        }
+    }
+    close(fd); return result;
+}
+static pid_t sleeper(unsigned uid) {
+    pid_t pid = fork();
+    if (!pid) { if (uid && (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid))) _exit(90); pause(); _exit(0); }
+    return pid;
+}
+static int as_user(unsigned uid, void (*body)(void* arg), void* arg) {
+    pid_t pid = fork();
+    if (!pid) {
+        failures = 0;
+        if (setgroups(0, NULL) || setresgid(uid, uid, uid) || setresuid(uid, uid, uid)) _exit(90);
+        prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);   /* a setuid from root leaves the process non-dumpable (its /proc files root's), as Linux */
+        body(arg); fflush(stdout); _exit(failures ? 1 : 0);
+    }
+    int status = 0; waitpid(pid, &status, 0); return WIFEXITED(status) ? WEXITSTATUS(status) : 99;
+}
+/* /proc/self/status "Key:\tvalue" (the capability sets and NoNewPrivs, as Linux prints them) */
+static bool status_is(const char* key, const char* want) {
+    FILE* f = fopen("/proc/self/status", "re"); if (!f) return false;
+    char line[256]; bool ok = false; size_t n = strlen(key);
+    while (fgets(line, sizeof(line), f)) if (!strncmp(line, key, n) && line[n] == ':' && line[n + 1] == '\t') { line[strcspn(line, "\n")] = 0; ok = !strcmp(line + n + 2, want); break; }
+    fclose(f); return ok;
+}
+static void user_checks(void* arg) {
+    pid_t root_pid = *(pid_t*)arg;
+    CHECK(status_is("CapEff", "0000000000000000") && status_is("CapPrm", "0000000000000000") && status_is("NoNewPrivs", "0"));
+    /* 1 nftables */
+    CHECK(nft_newtable() == -EPERM);
+    /* 2 scheduling */
+    errno = 0; CHECK(setpriority(PRIO_PROCESS, (id_t)root_pid, 19) == -1 && errno == EPERM);
+    CHECK(setpriority(PRIO_PROCESS, 0, 5) == 0 && getpriority(PRIO_PROCESS, 0) == 5);
+    errno = 0; CHECK(setpriority(PRIO_PROCESS, 0, 3) == -1 && errno == EACCES);       /* lowering needs RLIMIT_NICE/CAP_SYS_NICE */
+    errno = 0; CHECK(setpriority(PRIO_PROCESS, 0, -5) == -1 && errno == EACCES);
+    struct sched_param sp = {.sched_priority = 10};
+    errno = 0; CHECK(sched_setscheduler(0, SCHED_FIFO, &sp) == -1 && errno == EPERM);
+    sp.sched_priority = 0;
+    errno = 0; CHECK(sched_setscheduler(root_pid, SCHED_IDLE, &sp) == -1 && errno == EPERM);
+    errno = 0; CHECK(sched_setparam(root_pid, &sp) == -1 && errno == EPERM);
+    cpu_set_t set; CPU_ZERO(&set); CPU_SET(0, &set);
+    errno = 0; CHECK(sched_setaffinity(root_pid, sizeof(set), &set) == -1 && errno == EPERM);
+    CHECK(sched_setaffinity(0, sizeof(set), &set) == 0 && sched_setscheduler(0, SCHED_BATCH, &sp) == 0);
+    /* 3 oom_score_adj */
+    char path[64]; snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", (int)root_pid);
+    errno = 0; int fd = open(path, O_WRONLY); CHECK(fd < 0 && errno == EACCES); if (fd >= 0) close(fd);
+    fd = open("/proc/self/oom_score_adj", O_WRONLY); CHECK(fd >= 0 && write(fd, "100", 3) == 3);
+    errno = 0; CHECK(fd >= 0 && lseek(fd, 0, SEEK_SET) == 0 && write(fd, "50", 2) == -1 && errno == EACCES); if (fd >= 0) close(fd);
+    /* 5 TUN */
+    fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
+    if (fd >= 0) { struct ifreq ifr; memset(&ifr, 0, sizeof(ifr)); ifr.ifr_flags = IFF_TAP | IFF_NO_PI; errno = 0; CHECK(ioctl(fd, TUNSETIFF, &ifr) == -1 && errno == EPERM); close(fd); }
+    CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 && status_is("NoNewPrivs", "1"));
+    /* 1b a sandbox: its own user + network namespace is no route to the host firewall */
+    if (!unshare(CLONE_NEWUSER | CLONE_NEWNET)) CHECK(nft_newtable() == -EPERM);
+    printf("[64] AUDIT PASS uid 1000: nftables, scheduling, oom_score_adj, TUN refused\n");
+}
+static void seat_checks(void* arg) {
+    bool expect_open = *(bool*)arg;
+    int fd = open("/dev/uinput", O_RDWR | O_CLOEXEC);
+    if (expect_open) CHECK(fd >= 0 || errno == ENOENT || errno == EBUSY); else CHECK(fd < 0 && (errno == EACCES || errno == ENOENT));
+    if (fd >= 0) close(fd);
+}
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void perf(void) {
+    char buffer[64]; int zero = open("/dev/zero", O_RDONLY);
+    double t0 = now(); for (int i = 0; i < 200000; i++) getrandom(buffer, 16, 0);
+    double t1 = now(); for (int i = 0; i < 200000; i++) if (read(zero, buffer, 64) != 64) break;
+    double t2 = now(); for (int i = 0; i < 200000; i++) syscall(SYS_getppid);
+    double t3 = now(); for (int i = 0; i < 20000; i++) { struct stat st; fstat(zero, &st); }
+    double t4 = now();
+    printf("[64] AUDIT PERF getrandom16_ns=%.0f read64_ns=%.0f getppid_ns=%.0f fstat_ns=%.0f\n", (t1 - t0) * 1e9 / 200000,
+           (t2 - t1) * 1e9 / 200000, (t3 - t2) * 1e9 / 200000, (t4 - t3) * 1e9 / 20000);
+    close(zero);
+}
+int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    char mode = argc > 1 ? argv[1][0] : '0';
+    if (mode == 'p') { perf(); return 0; }
+    CHECK(getuid() == 0);
+    CHECK(!status_is("CapEff", "0000000000000000") && status_is("CapAmb", "0000000000000000"));
+    printf("[64] AUDIT /proc/self/status capability lines present (root CapEff non-zero)\n");
+    pid_t root_pid = sleeper(0), alice = sleeper(1001);
+    CHECK(as_user(1000, user_checks, &root_pid) == 0);
+    /* root may do all of it to others (CAP_SYS_NICE, CAP_DAC_OVERRIDE) */
+    CHECK(setpriority(PRIO_PROCESS, (id_t)alice, -5) == 0 && getpriority(PRIO_PROCESS, (id_t)alice) == -5);
+    char path[64]; snprintf(path, sizeof(path), "/proc/%d/oom_score_adj", (int)alice);
+    int fd = open(path, O_WRONLY); CHECK(fd >= 0 && write(fd, "-100", 4) == 4); if (fd >= 0) close(fd);
+    /* 4 seat devices follow the console user */
+    bool open_ok = true, closed = false;
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1001, 0, 0) == 0);
+    CHECK(as_user(1000, seat_checks, &closed) == 0);
+    CHECK(as_user(1001, seat_checks, &open_ok) == 0);
+    CHECK(prctl(PR_NEXUS_SEAT, 1, 1000, 0, 0) == 0);
+    CHECK(as_user(1000, seat_checks, &open_ok) == 0);
+    printf("[64] AUDIT PASS seat devices follow the console user\n");
+    /* hardened usercopy */
+    static uint8_t page[4096] __attribute__((aligned(4096))); memset(page, 0xEE, sizeof(page));
+    long r0 = syscall(0x6B03, 0, page), r1 = syscall(0x6B03, 1, page), r2 = syscall(0x6B03, 2, page);
+    printf("[64] AUDIT usercopy probes text=%ld past-stack=%ld stack=%ld\n", r0, r1, r2);
+    if (r0 != -1 || errno != ENOSYS) {   /* armed (kguard.probe) */
+        CHECK(r0 == 64 && r1 > 0 && r2 == 0 && page[0] == 0 && page[63] == 63);
+        printf("[64] AUDIT PASS hardened usercopy: kernel text and past-the-stack copies refused, stack object copied\n");
+    }
+    kill(root_pid, SIGKILL); kill(alice, SIGKILL); waitpid(root_pid, NULL, 0); waitpid(alice, NULL, 0);
+    printf(failures ? "[64] AUDIT FAILED failures=%d\n" : "[64] AUDIT ALL PASSED\n", failures);
+    return failures ? 1 : 0;
+}

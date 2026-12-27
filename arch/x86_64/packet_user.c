@@ -272,8 +272,26 @@ static void ring_v3(void) {
     munmap(ring, 4 * 16384); close(fd);
     printf("[64] PACKET TPACKET_V3: %u packets in %u retired blocks, PACKET_RESERVE, tpacket_stats_v3\n", packets, blocks);
 }
+static void owner_raw_knob(void) {   /* as root: the knob withdraws the desktop owner's CAP_NET_RAW (a uid 1000 child) */
+    int knob = open("/proc/sys/net/nexus/owner_raw", O_RDWR); CHECK(knob >= 0, "owner_raw sysctl");
+    for (int on = 0; on <= 1; on++) {
+        CHECK(lseek(knob, 0, SEEK_SET) == 0 && write(knob, on ? "1" : "0", 1) == 1, "owner_raw %d", on);
+        pid_t child = fork(); CHECK(child >= 0, "fork");
+        if (!child) {
+            if (setgid(1000) || setuid(1000)) _exit(90);
+            int w = open("/proc/sys/net/nexus/owner_raw", O_WRONLY);   /* the owner cannot change it itself */
+            if (w >= 0 && write(w, "1", 1) == 1) _exit(4);
+            int r = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+            _exit(on ? (r >= 0 ? 0 : 5) : (r == -1 && errno == EPERM ? 0 : 3));
+        }
+        int status; CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "owner_raw %d as uid 1000 (%#x)", on, status);
+    }
+    close(knob);
+    puts("[64] PACKET owner_raw: root's knob withdraws/restores the desktop owner's raw sockets; the owner cannot flip it");
+}
 int main(int argc, char** argv) {
-    (void)argc; (void)argv; setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && argv[1][0] == 'k') { owner_raw_knob(); return 0; }
     eth0 = (int)if_nametoindex("eth0"); CHECK(eth0 > 0, "eth0");
     int fd = socket(AF_INET, SOCK_DGRAM, 0); struct ifreq q; memset(&q, 0, sizeof(q)); strcpy(q.ifr_name, "eth0");
     CHECK(ioctl(fd, SIOCGIFHWADDR, &q) == 0, "SIOCGIFHWADDR"); memcpy(mac, q.ifr_hwaddr.sa_data, 6); close(fd);
@@ -281,10 +299,6 @@ int main(int argc, char** argv) {
     pid_t child = fork(); CHECK(child >= 0, "fork");
     if (!child) { if (unshare(CLONE_NEWUSER)) _exit(2); int r = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)); _exit(r == -1 && errno == EPERM ? 0 : 3); }
     int status; CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, "AF_PACKET refused inside a user namespace (%#x)", status);
-    int knob = open("/proc/sys/net/nexus/owner_raw", O_RDWR); CHECK(knob >= 0, "owner_raw sysctl");
-    CHECK(write(knob, "0", 1) == 1, "owner_raw off");
-    CHECK(socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)) < 0 && errno == EPERM, "owner_raw 0 withdraws CAP_NET_RAW");
-    CHECK(lseek(knob, 0, SEEK_SET) == 0 && write(knob, "1", 1) == 1, "owner_raw on"); close(knob);
     raw_capture(); cooked_and_auxdata(); arp_exchange(); filters(); promiscuous(); ring_v2(); ring_v3();
     puts("[64] PACKET CAMPAIGN PASSED");
     return 0;

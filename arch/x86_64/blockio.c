@@ -68,7 +68,13 @@ bool block_io_owner_self(void) { void* o = owner; return o && o == self(); }
 void block_io_barrier(void) {
     if (!may_sleep()) return;   /* callers holding other locks did their barrier before taking them (space_access) */
     if (gives_way()) { previous = NULL; kernel_io_sleep(&turn_channel, native_clock_ns() + GIVE_WAY_NS); }
-    if (!block_io_busy()) return;
+    block_io_wait_owner();
+}
+/* The wait alone, without giving way. The block layer's entry (blockdev.c) uses it: a filesystem or page-cache operation
+ * is half done there and this task does not own the I/O path yet, so a turn given at that point let another task fill
+ * the same page-cache slots (a leaked page, and two frames for one page of a shared file mapping). */
+void block_io_wait_owner(void) {
+    if (!may_sleep() || !block_io_busy()) return;
     waiting++;
     do { barrier_waits++; kernel_io_sleep(&barrier_channel, native_clock_ns() + 1000000ULL); } while (block_io_busy());
     if (!--waiting) task_wake_channel(&turn_channel);

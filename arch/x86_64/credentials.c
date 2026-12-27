@@ -36,11 +36,49 @@ _Static_assert(sizeof(struct id_map) <= 4096 && sizeof(struct credentials) <= 40
 struct credentials* credentials_current(void) { return active; }
 bool credentials_no_new_privs(void) { return active->no_new_privs; }
 void credentials_mark_no_new_privs(struct credentials* c) { if (c) c->no_new_privs = true; }
+/* /proc/PID/status (procext.c): CapInh, CapPrm, CapEff, CapBnd, CapAmb; returns NoNewPrivs */
+bool credentials_status_caps(const struct credentials* c, uint64_t caps[5]) {
+    caps[0] = c ? c->inheritable : 0; caps[1] = c ? c->permitted : 0; caps[2] = c ? c->effective : 0;
+    caps[3] = c ? c->bounding : 0; caps[4] = c ? c->ambient : 0;
+    return c && c->no_new_privs;
+}
 /* Boot sessions started by the kernel (task_run) take the initial credentials: the desktop user (1000, no
  * capabilities) unless the disk asks for a root init (/nexus/init-as-root, test disks; only the host can write it). */
 void credentials_boot_root(bool root) {
     for (unsigned i = 0; i < 4; i++) initial_credentials.uid[i] = initial_credentials.gid[i] = root ? 0 : 1000;
     initial_credentials.permitted = initial_credentials.effective = root ? ALL_CAPS : 0;
+}
+/* An init that separates privileges itself (Aurora: aurora_netstatus.c starts the root services - nexus-netd - and
+ * then becomes the desktop user for good) starts as root while the kernel and every other process keep the initial
+ * credentials. It declares that with an ELF note (name "NexusOS", type 0x4E580001, "init-privdrop"): an init without
+ * it (an older Aurora, a test program) keeps the desktop user's identity. One shot: only the next boot task. */
+static bool boot_init_root;
+void credentials_boot_init_root(bool on) { boot_init_root = on; }
+void credentials_boot_task(struct credentials* c) {   /* process.c task_run: the session's first task */
+    if (!boot_init_root || !c) return;
+    boot_init_root = false;
+    for (unsigned i = 0; i < 4; i++) c->uid[i] = c->gid[i] = 0;
+    c->permitted = c->effective = ALL_CAPS;
+}
+bool credentials_init_privdrop(fat32_file_t* file) {
+    uint8_t h[64]; if (!file || file->is_dir || fat32_read_file(file, 0, sizeof(h), h) != (int32_t)sizeof(h)) return false;
+    if (memcmp(h, "\x7f" "ELF\x02\x01", 6)) return false;
+    uint64_t phoff; uint16_t phentsize, phnum; memcpy(&phoff, h + 32, 8); memcpy(&phentsize, h + 54, 2); memcpy(&phnum, h + 56, 2);
+    if (phentsize != 56 || phnum > 64 || phoff > file->size) return false;
+    for (unsigned i = 0; i < phnum; i++) {
+        uint8_t ph[56]; if (fat32_read_file(file, phoff + 56ULL * i, 56, ph) != 56) return false;
+        uint32_t type; uint64_t offset, size; memcpy(&type, ph, 4); memcpy(&offset, ph + 8, 8); memcpy(&size, ph + 32, 8);
+        if (type != 4 || size < 12 || size > 1024 || offset > file->size) continue;   /* PT_NOTE */
+        uint8_t note[1024]; if (fat32_read_file(file, offset, (uint32_t)size, note) != (int32_t)size) continue;
+        for (uint64_t at = 0; at + 12 <= size;) {
+            uint32_t namesz, descsz, kind; memcpy(&namesz, note + at, 4); memcpy(&descsz, note + at + 4, 4); memcpy(&kind, note + at + 8, 4);
+            uint64_t name = at + 12, desc = name + ((namesz + 3ULL) & ~3ULL), next = desc + ((descsz + 3ULL) & ~3ULL);
+            if (namesz > 64 || descsz > 64 || next > size) break;
+            if (kind == 0x4E580001U && namesz == 8 && !memcmp(note + name, "NexusOS", 8) && descsz == 14 && !memcmp(note + desc, "init-privdrop", 14)) return true;
+            at = next;
+        }
+    }
+    return false;
 }
 void credentials_activate(struct credentials* credentials) { active = credentials ? credentials : &initial_credentials; }
 struct user_namespace* credentials_namespace(struct credentials* credentials) { return credentials->space; }

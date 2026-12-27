@@ -20,6 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 from netfix import a4, a6, t4  # noqa: E402
 
@@ -29,10 +30,10 @@ def option(name, default):
     if name in argv: i = argv.index(name); value = int(argv[i + 1]); del argv[i:i + 2]; return value
     return default
 PORT, QMP_PORT = option('--port', 9124), option('--qmp-port', 4725)
-WORK = Path(argv[0]) if argv else Path(r'D:\nexustest\wave2\ws_net2_runs\nat')
+WORK = Path(argv[0]) if argv else nexus_paths.runs('nat')
 SMP = argv[1] if len(argv) > 1 else '1'
 WORK.mkdir(parents=True, exist_ok=True)
-PKG_CACHE = Path(os.environ.get('NEXUS_NET_PKGS', r'D:\nexustest\pkgs\nettools'))
+PKG_CACHE = nexus_paths.cache('net')
 GUEST4, GUEST6 = '192.168.50.10', '2001:db8:1::5054:ff:fe12:3456'
 WAN4, WAN6, RPC_SRC = '198.51.100.80', '2001:db8:5::80', '2001:db8:5::100'
 LAN_GW, LAN_A, LAN_B, LAN_C, LAN6_GW, LAN6_A = '10.9.0.1', '10.9.0.2', '10.9.0.3', '10.9.0.4', 'fd09::1', 'fd09::2'
@@ -255,7 +256,7 @@ def main():
                         str(ROOT / 'arch/x86_64' / source), '-o', str(WORK / target)], check=True)
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     fatput = load('nat_fatput', ROOT / 'userland/fatput.py')
-    fatput.main(['fatput', str(disk), 'put', str(WORK / 'agent.elf'), 'sbin/init', 'put', str(WORK / 'taprelay.elf'), 'bin/taprelay'])
+    fatput.main(['fatput', str(disk), 'put', str(WORK / 'agent.elf'), 'sbin/init', 'put', str(WORK / 'taprelay.elf'), 'bin/taprelay', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     nettools = load('nat_nettools', ROOT / 'arch/x86_64/nettools_install.py')
     assert nettools.install([str(disk), '--cache', str(PKG_CACHE), '--report', str(WORK / 'install.json')]) == 0
     fx = netfix.Fixture()

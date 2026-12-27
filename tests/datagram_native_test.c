@@ -86,6 +86,7 @@ bool accessible(uint64_t address,uint64_t size,bool write) { (void)write;return 
 bool smap_enabled;   /* uaccess.h: SMAP is off in the host build */
 uint64_t uaccess_copy(void* to,const void* from,uint64_t n) { if(n)memcpy(to,from,n);return 0; }
 uint64_t uaccess_clear(void* to,uint64_t n) { if(n)memset(to,0,n);return 0; }
+bool usercopy_check(const void* kernel,uint64_t n,bool to_user) { (void)kernel;(void)n;(void)to_user;return true; }   /* uaccess.c: hardened usercopy */
 int64_t strncpy_from_user(char* out,uint64_t address,uint64_t capacity) {
     for(uint64_t i=0;i<capacity;i++){ out[i]=((const char*)address)[i]; if(!out[i])return (int64_t)i; } return -36; }
 int64_t native_random_user(uint64_t address,uint64_t length) { memset((void*)address,0,length);return (int64_t)length; }

@@ -77,15 +77,20 @@ static struct usb_device* child(struct xhci* hc, struct usb_device* parent, unsi
     return NULL;
 }
 struct usb_device* usb_child(struct usb_device* hub, unsigned port) { return child(hub->hc, hub, port); }
-static void root_port(struct xhci* hc, unsigned port) {
+/* A root port changed: a device that left is detached; true when a new device is connected. The caller debounces
+ * every such port at once (USB 2.0 TATTDB, 100 ms), then root_port_enable() resets and enumerates each: at boot all
+ * devices are present together, and one debounce instead of one per device saved ~110 ms per device (boot3 M4). */
+static bool root_port_changed(struct xhci* hc, unsigned port) {
     unsigned speed; bool connected, changed;
     xhci_port_service(hc, port, &speed, &connected, &changed);
     struct usb_device* device = child(hc, NULL, port);
     if (device && (changed || !connected)) { usb_detach(device); device = NULL; }
-    if (!connected || device) return;
-    usb_sleep(100000000ULL); /* connect debounce (USB 2.0 TATTDB) */
+    return connected && !device;
+}
+static void root_port_enable(struct xhci* hc, unsigned port) {
+    unsigned speed; bool connected, changed;
     xhci_port_service(hc, port, &speed, &connected, &changed);
-    if (!connected) return;
+    if (!connected || child(hc, NULL, port)) return;
     if (!xhci_port_reset(hc, port, &speed)) { usb_log_number("[64] USB root port could not be enabled: port ", port, false); return; }
     usb_sleep(10000000ULL); /* reset recovery (TRSTRCY) */
     usb_enumerate(hc, NULL, port, speed);
@@ -112,7 +117,10 @@ static void worker_main(void) {
         if (usb_endpoint_halted_pending()) { recover_endpoints(); work = true; }
         for (unsigned i = 0; i < xhci_count(); i++) {
             struct xhci* hc = xhci_get(i); unsigned port;
-            while (xhci_take_port_change(hc, &port)) { root_port(hc, port); work = true; }
+            unsigned connected[64], count = 0;
+            while (xhci_take_port_change(hc, &port)) { if (root_port_changed(hc, port) && count < 64) connected[count++] = port; work = true; }
+            if (count) usb_sleep(100000000ULL);   /* connect debounce (USB 2.0 TATTDB), once for all of them */
+            for (unsigned k = 0; k < count; k++) root_port_enable(hc, connected[k]);
         }
         if (usbhub_service()) work = true;
         if (usbstorage_service()) work = true;

@@ -29,7 +29,9 @@ import time
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / 'bluez-lock.json'
-DEFAULT_CACHE = Path(os.environ.get('NEXUS_BLUEZ_PKGS', r'D:\nexustest\wave2\ws_hw2_pkgs'))
+_nexus_paths_spec = importlib.util.spec_from_file_location('bluez_nexus_paths', HERE / 'nexus_paths.py')
+nexus_paths = importlib.util.module_from_spec(_nexus_paths_spec); _nexus_paths_spec.loader.exec_module(nexus_paths)
+DEFAULT_CACHE = nexus_paths.cache('bluez', 'NEXUS_BLUEZ_PKGS')   # NEXUS_BLUEZ_PKGS / NEXUS_BLUEZ_CACHE (shared, read only)
 VERSION = 1
 NAME = 'bluez'
 

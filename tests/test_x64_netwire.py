@@ -22,7 +22,7 @@ OUT = ROOT / 'arch/x86_64/out'
 WORK = Path(sys.argv[1]) if len(sys.argv) > 1 else nexus_paths.runs('native64-netwire')
 SMP = sys.argv[2] if len(sys.argv) > 2 else '1'
 WORK.mkdir(parents=True, exist_ok=True)
-FIXTURE_PORT, QEMU_PORT, QMP_PORT = 8943, 8944, 4640
+FIXTURE_PORT, QEMU_PORT, QMP_PORT = (int(x) for x in __import__('os').environ.get('NEXUS_NETWIRE_PORTS', '8943,8944,4640').split(','))   # parallel agents: their own ports
 
 def a6(text): return socket.inet_pton(socket.AF_INET6, text)
 def t6(raw): return socket.inet_ntop(socket.AF_INET6, raw)
@@ -341,7 +341,7 @@ def main():
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     spec = importlib.util.spec_from_file_location('netwire_fatput', ROOT / 'userland/fatput.py')
     fatput = importlib.util.module_from_spec(spec); spec.loader.exec_module(fatput)
-    fatput.main(['fatput', str(disk), 'put', str(WORK / 'netwire-user.elf'), 'sbin/init'])
+    fatput.main(['fatput', str(disk), 'put', str(WORK / 'netwire-user.elf'), 'sbin/init', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     serial = WORK / 'serial.log'; serial.unlink(missing_ok=True)
     net = Network(); results = []
     qemu = subprocess.Popen([r'C:\Program Files\qemu\qemu-system-x86_64.exe', '-cpu', 'max', '-m', '256', '-smp', SMP,

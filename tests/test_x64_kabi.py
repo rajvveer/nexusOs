@@ -22,12 +22,13 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+import sys as _np_sys; _np_sys.path.insert(0, str(ROOT / 'tests')); import nexus_paths  # noqa: E402
 OUT = ROOT / 'arch/x86_64/out'
 QEMU = r'C:\Program Files\qemu\qemu-system-x86_64.exe'
 args = sys.argv[1:]
 only = None
 if '--only' in args: i = args.index('--only'); only = set(args[i + 1].split(',')); del args[i:i + 2]
-WORK = Path(args[0]) if args else Path(r'C:\nexustest\native64-kabi')
+WORK = Path(args[0]) if args else nexus_paths.runs('native64-kabi')
 WORK.mkdir(parents=True, exist_ok=True)
 
 

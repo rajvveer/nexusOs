@@ -3,8 +3,8 @@
  *
  * Status: every interface (link state, MAC, IPv4 and IPv6 addresses with their kind), the default routes of both
  * families, the DNS servers in use (/etc/resolv.conf as the kernel generates it) and VPN interfaces (WireGuard, TUN).
- * Settings, saved in /etc/nexus/network.conf (key=value; where the session cannot write it, e.g. the FAT32 desktop
- * disk, in /home/nexus/.aurora/network.conf, which then overrides it) and applied at once and at every boot:
+ * Settings, saved by the root network service nexus-netd in /etc/nexus/network.conf (key=value, netcfg.h) and applied
+ * at once and at every boot:
  *   dhcp=0|1            the kernel's DHCPv4 client (/proc/sys/net/nexus/dhcp)
  *   static4=A.B.C.D/N G a static IPv4 address and default gateway on eth0 when DHCP is off (rtnetlink)
  *   slaac=0|1           automatic IPv6 on eth0 (accept_ra + autoconf); 0 removes the RA-made addresses, default
@@ -17,9 +17,10 @@
  *   allow_tcp=22,80     services accepted inbound while the firewall is on
  * The firewall is an nf_tables table "inet nexus" built directly over nfnetlink (no nft binary needed); its text form
  * is written to /etc/nftables.conf when that file is absent or ours, so Debian's `nft -f /etc/nftables.conf` loads the
- * same rules. At boot, an /etc/nftables.conf of the user's own is loaded with /usr/sbin/nft when nft is installed
- * (Debian's nftables.service does that); otherwise firewall=1 builds the table. Changing settings needs the desktop
- * owner's network administration rights (netlink.c netlink_admin), which the session has.
+ * same rules (netcfg.c). The session has no network administration rights: Apply sends the settings to nexus-netd (root),
+ * which asks nexus-polkitd (org.nexus.network.configure, auth_admin_keep); "AUTH-REQUIRED" opens the Aurora
+ * authentication dialog and the request is repeated. `aurora-app network --apply` asks nexus-netd to apply the saved
+ * settings; without nexus-netd (an older disk) it applies them itself, which needs root (Aurora's root phase).
  * Wi-Fi is aurora_wifi.c, Bluetooth aurora_bluetooth.c. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -47,305 +48,43 @@
 #include "aurora_settings.h"
 #include "aurora_ui.h"
 
-#define CONF_PATH "/etc/nexus/network.conf"
-#define USER_CONF "/home/nexus/.aurora/network.conf"
-#define NFT_CONF "/etc/nftables.conf"
-#define MARKER "# Managed by NexusOS Aurora Network settings"
+#include "netcfg.c"   /* the settings engine and the nexus-netd client, shared with nexus-netd (netcfg.h) */
 
-struct settings { bool dhcp, firewall; char static4[64], dns[200], allow_tcp[100]; bool slaac; char static6[100]; };
-static struct settings conf = {true, false, "", "", "22", true, ""};
-static char message[200];
+static struct netcfg conf;
+static char message[300];
 static uint64_t refreshed_ms;
 void aurora_wifi_boot(void);
 
 static uint64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
-/* ---- settings file ---- */
-static void load_file(struct settings* s, const char* path) {
-    FILE* f = fopen(path, "r"); if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0; char* eq = strchr(line, '='); if (!eq || line[0] == '#') continue;
-        *eq = 0; const char* v = eq + 1;
-        if (!strcmp(line, "dhcp")) s->dhcp = atoi(v) != 0;
-        else if (!strcmp(line, "firewall")) s->firewall = atoi(v) != 0;
-        else if (!strcmp(line, "static4")) snprintf(s->static4, sizeof(s->static4), "%s", v);
-        else if (!strcmp(line, "dns")) snprintf(s->dns, sizeof(s->dns), "%s", v);
-        else if (!strcmp(line, "allow_tcp")) snprintf(s->allow_tcp, sizeof(s->allow_tcp), "%s", v);
-        else if (!strcmp(line, "slaac")) s->slaac = atoi(v) != 0;
-        else if (!strcmp(line, "static6")) snprintf(s->static6, sizeof(s->static6), "%s", v);
-    }
-    fclose(f);
+/* The system settings; before nexus-netd imported them, the session's own copy (FAT32 desktops) wins. */
+static void load_settings(struct netcfg* s) {
+    netcfg_defaults(s); netcfg_load_file(s, NETCFG_CONF);
+    if (!netd_available()) netcfg_load_file(s, NETCFG_USER_CONF);
 }
-/* The system file, then the desktop owner's (Aurora keeps its settings in /home/nexus/.aurora): on the FAT32 desktop
- * disk only the home folder is writable for the session, so settings saved from the app land there and win. */
-static void load_settings(struct settings* s) { load_file(s, CONF_PATH); load_file(s, USER_CONF); }
-static int save_file(const struct settings* s, const char* path) {
-    char temporary[96]; snprintf(temporary, sizeof(temporary), "%s.new", path);
-    FILE* f = fopen(temporary, "w"); if (!f) return -errno;
-    fprintf(f, "%s\ndhcp=%d\nstatic4=%s\ndns=%s\nfirewall=%d\nallow_tcp=%s\nslaac=%d\nstatic6=%s\n", MARKER, s->dhcp, s->static4, s->dns,
-            s->firewall, s->allow_tcp, s->slaac, s->static6);
-    bool good = fflush(f) == 0 && fsync(fileno(f)) == 0; int e = good ? 0 : -errno; good = fclose(f) == 0 && good;
-    if (!good || rename(temporary, path)) { if (!e) e = -errno; unlink(temporary); return e ? e : -EIO; }
-    return 0;
-}
-static bool save_settings(const struct settings* s) {
-    mkdir("/etc", 0755); mkdir("/etc/nexus", 0755);
-    int e = save_file(s, CONF_PATH);
-    if (!e) { unlink(USER_CONF); return true; }   /* the system file holds everything again */
-    if (e == -EROFS || e == -EACCES || e == -EPERM) {
-        mkdir("/home/nexus/.aurora", 0755);
-        if (!(e = save_file(s, USER_CONF))) return true;
-    }
-    snprintf(message, sizeof(message), "Saving settings failed: %s", strerror(-e)); return false;
-}
-static int write_text(const char* path, const char* text) {
-    int fd = open(path, O_WRONLY); if (fd < 0) return -errno;
-    ssize_t n = write(fd, text, strlen(text)); int e = n < 0 ? -errno : 0; close(fd); return e;
-}
-
-/* ---- rtnetlink helpers ---- */
-struct request { struct nlmsghdr h; union { struct ifaddrmsg a; struct rtmsg r; } u; char attrs[256]; };
-static void add_attr(struct nlmsghdr* h, unsigned max, unsigned short type, const void* data, unsigned length) {
-    struct rtattr* r = (void*)((char*)h + NLMSG_ALIGN(h->nlmsg_len));
-    if (NLMSG_ALIGN(h->nlmsg_len) + RTA_SPACE(length) > max) return;
-    r->rta_type = type; r->rta_len = (unsigned short)RTA_LENGTH(length); memcpy(RTA_DATA(r), data, length);
-    h->nlmsg_len = NLMSG_ALIGN(h->nlmsg_len) + RTA_SPACE(length);
-}
-static int talk(int protocol, void* message_data, unsigned length) {
-    /* send, then collect every reply until the kernel goes quiet: the first negative NLMSG_ERROR is the result */
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocol); if (fd < 0) return -errno;
-    if (send(fd, message_data, length, 0) < 0) { int e = -errno; close(fd); return e; }
-    int result = 0, wait = 2000; char buffer[8192];
-    for (;;) {
-        struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, wait) <= 0) break;
-        ssize_t n = recv(fd, buffer, sizeof(buffer), 0); if (n <= 0) break;
-        for (struct nlmsghdr* h = (void*)buffer; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n))
-            if (h->nlmsg_type == NLMSG_ERROR) { int e = ((struct nlmsgerr*)NLMSG_DATA(h))->error; if (e && !result) result = e; }
-        wait = 150;
-    }
-    close(fd); return result;
-}
-static int set_static4(const char* spec) {
-    char text[64]; snprintf(text, sizeof(text), "%s", spec);
-    char* gw = strchr(text, ' '); if (gw) *gw++ = 0;
-    char* slash = strchr(text, '/'); int plen = 24; if (slash) { *slash = 0; plen = atoi(slash + 1); }
-    struct in_addr address, gateway; if (inet_pton(AF_INET, text, &address) != 1 || plen < 1 || plen > 32) return -EINVAL;
-    unsigned index = if_nametoindex("eth0"); if (!index) return -ENODEV;
-    struct request q; memset(&q, 0, sizeof(q));
-    q.h.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)); q.h.nlmsg_type = RTM_NEWADDR; q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE; q.h.nlmsg_seq = 1;
-    q.u.a.ifa_family = AF_INET; q.u.a.ifa_prefixlen = (unsigned char)plen; q.u.a.ifa_index = index;
-    add_attr(&q.h, sizeof(q), IFA_LOCAL, &address, 4); add_attr(&q.h, sizeof(q), IFA_ADDRESS, &address, 4);
-    int e = talk(NETLINK_ROUTE, &q, q.h.nlmsg_len); if (e && e != -EEXIST) return e;
-    if (gw && *gw) {
-        if (inet_pton(AF_INET, gw, &gateway) != 1) return -EINVAL;
-        memset(&q, 0, sizeof(q));
-        q.h.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)); q.h.nlmsg_type = RTM_NEWROUTE; q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE; q.h.nlmsg_seq = 2;
-        q.u.r.rtm_family = AF_INET; q.u.r.rtm_table = RT_TABLE_MAIN; q.u.r.rtm_protocol = RTPROT_STATIC; q.u.r.rtm_scope = RT_SCOPE_UNIVERSE; q.u.r.rtm_type = RTN_UNICAST;
-        add_attr(&q.h, sizeof(q), RTA_GATEWAY, &gateway, 4); add_attr(&q.h, sizeof(q), RTA_OIF, &index, 4);
-        e = talk(NETLINK_ROUTE, &q, q.h.nlmsg_len); if (e && e != -EEXIST) return e;
-    }
-    return 0;
-}
-static void remove_static4(const char* spec) {   /* a replaced static IPv4 setting: its address (and so its routes) goes */
-    char text[64]; snprintf(text, sizeof(text), "%s", spec);
-    char* gw = strchr(text, ' '); if (gw) *gw = 0;
-    char* slash = strchr(text, '/'); int plen = 24; if (slash) { *slash = 0; plen = atoi(slash + 1); }
-    struct in_addr address; unsigned index = if_nametoindex("eth0");
-    if (inet_pton(AF_INET, text, &address) != 1 || plen < 1 || plen > 32 || !index) return;
-    struct request q; memset(&q, 0, sizeof(q));
-    q.h.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)); q.h.nlmsg_type = RTM_DELADDR; q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK; q.h.nlmsg_seq = 6;
-    q.u.a.ifa_family = AF_INET; q.u.a.ifa_prefixlen = (unsigned char)plen; q.u.a.ifa_index = index;
-    add_attr(&q.h, sizeof(q), IFA_LOCAL, &address, 4);
-    talk(NETLINK_ROUTE, &q, q.h.nlmsg_len);
-}
-
-/* ---- IPv6: automatic (router advertisements: SLAAC, default router, RDNSS) and/or one static address ----
- * static6 = "ADDRESS[/PREFIX] [GATEWAY]" (prefix 64 by default; a link-local gateway is fine: eth0 is the device). */
-static int parse_static6(const char* spec, struct in6_addr* address, int* plen, struct in6_addr* gateway, bool* has_gateway) {
-    char text[100]; snprintf(text, sizeof(text), "%s", spec);
-    char* gw = strchr(text, ' '); if (gw) { *gw++ = 0; while (*gw == ' ') gw++; }
-    char* slash = strchr(text, '/'); *plen = 64;
-    if (slash) { *slash = 0; char* end; long n = strtol(slash + 1, &end, 10); if (*end || n < 1 || n > 128) return -EINVAL; *plen = (int)n; }
-    if (inet_pton(AF_INET6, text, address) != 1 || IN6_IS_ADDR_MULTICAST(address) || IN6_IS_ADDR_UNSPECIFIED(address) ||
-        IN6_IS_ADDR_LOOPBACK(address) || IN6_IS_ADDR_V4MAPPED(address) || IN6_IS_ADDR_LINKLOCAL(address)) return -EINVAL;
-    *has_gateway = gw && *gw;
-    if (*has_gateway && (inet_pton(AF_INET6, gw, gateway) != 1 || IN6_IS_ADDR_MULTICAST(gateway) || IN6_IS_ADDR_UNSPECIFIED(gateway))) return -EINVAL;
-    return 0;
-}
-static int address6(bool add, unsigned index, const struct in6_addr* a, int plen) {
-    struct request q; memset(&q, 0, sizeof(q));
-    q.h.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)); q.h.nlmsg_type = add ? RTM_NEWADDR : RTM_DELADDR;
-    q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | (add ? NLM_F_CREATE | NLM_F_REPLACE : 0); q.h.nlmsg_seq = 3;
-    q.u.a.ifa_family = AF_INET6; q.u.a.ifa_prefixlen = (unsigned char)plen; q.u.a.ifa_index = index;
-    add_attr(&q.h, sizeof(q), IFA_LOCAL, a, 16); add_attr(&q.h, sizeof(q), IFA_ADDRESS, a, 16);
-    return talk(NETLINK_ROUTE, &q, q.h.nlmsg_len);
-}
-static int default6(bool add, unsigned index, const struct in6_addr* gateway, unsigned char protocol) {
-    struct request q; memset(&q, 0, sizeof(q));
-    q.h.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)); q.h.nlmsg_type = add ? RTM_NEWROUTE : RTM_DELROUTE;
-    q.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | (add ? NLM_F_CREATE | NLM_F_REPLACE : 0); q.h.nlmsg_seq = 4;
-    q.u.r.rtm_family = AF_INET6; q.u.r.rtm_table = RT_TABLE_MAIN; q.u.r.rtm_protocol = protocol;
-    q.u.r.rtm_scope = RT_SCOPE_UNIVERSE; q.u.r.rtm_type = RTN_UNICAST;
-    if (gateway) add_attr(&q.h, sizeof(q), RTA_GATEWAY, gateway, 16);
-    add_attr(&q.h, sizeof(q), RTA_OIF, &index, 4);
-    return talk(NETLINK_ROUTE, &q, q.h.nlmsg_len);
-}
-/* Manual IPv6: the addresses router advertisements configured on eth0 (global, not permanent) are removed */
-static void flush_autoconf6(unsigned index) {
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE); if (fd < 0) return;
-    struct { struct nlmsghdr h; struct ifaddrmsg m; } q = {{sizeof(q), RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP, 5, 0}, {AF_INET6, 0, 0, 0, 0}};
-    struct { struct in6_addr a; int plen; } victims[16]; int count = 0;
-    if (send(fd, &q, sizeof(q), 0) == (ssize_t)sizeof(q)) {
-        static char buffer[16384]; bool done = false;
-        while (!done) {
-            struct pollfd p = {fd, POLLIN, 0}; if (poll(&p, 1, 2000) <= 0) break;
-            ssize_t n = recv(fd, buffer, sizeof(buffer), 0); if (n <= 0) break;
-            for (struct nlmsghdr* h = (void*)buffer; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
-                if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) { done = true; break; }
-                if (h->nlmsg_type != RTM_NEWADDR) continue;
-                struct ifaddrmsg* m = NLMSG_DATA(h); uint32_t flags = m->ifa_flags; struct in6_addr a; bool have = false;
-                int length = (int)IFA_PAYLOAD(h);
-                for (struct rtattr* r = IFA_RTA(m); RTA_OK(r, length); r = RTA_NEXT(r, length)) {
-                    if (r->rta_type == IFA_ADDRESS && RTA_PAYLOAD(r) == 16) { memcpy(&a, RTA_DATA(r), 16); have = true; }
-                    if (r->rta_type == IFA_FLAGS && RTA_PAYLOAD(r) == 4) memcpy(&flags, RTA_DATA(r), 4);
-                }
-                if (have && m->ifa_index == index && m->ifa_scope == RT_SCOPE_UNIVERSE && !(flags & IFA_F_PERMANENT) && count < 16)
-                    { victims[count].a = a; victims[count].plen = m->ifa_prefixlen; count++; }
-            }
-        }
-    }
-    close(fd);
-    for (int i = 0; i < count; i++) address6(false, index, &victims[i].a, victims[i].plen);
-    for (int i = 0; i < 8 && default6(false, index, NULL, RTPROT_RA) == 0; i++) {}
-}
-static int apply_ipv6(const struct settings* s, const struct settings* old) {
-    unsigned index = if_nametoindex("eth0"); if (!index) return s->static6[0] || !s->slaac ? -ENODEV : 0;
-    const char* value = s->slaac ? "1\n" : "0\n";
-    int e = write_text("/proc/sys/net/ipv6/conf/eth0/accept_ra", value); if (e < 0) return e;
-    if ((e = write_text("/proc/sys/net/ipv6/conf/eth0/autoconf", value)) < 0) return e;
-    if (!s->slaac) flush_autoconf6(index);
-    struct in6_addr address, gateway, old_address, old_gateway; int plen = 64, old_plen = 64; bool has_gateway = false, old_has_gateway = false;
-    if (s->static6[0] && (e = parse_static6(s->static6, &address, &plen, &gateway, &has_gateway)) < 0) return e;
-    if (old && old->static6[0] && strcmp(old->static6, s->static6) &&
-        !parse_static6(old->static6, &old_address, &old_plen, &old_gateway, &old_has_gateway)) {   /* the replaced setting goes */
-        if (old_has_gateway) default6(false, index, &old_gateway, RTPROT_STATIC);
-        if (!s->static6[0] || memcmp(&old_address, &address, 16)) address6(false, index, &old_address, old_plen);
-    }
-    if (!s->static6[0]) return 0;
-    if ((e = address6(true, index, &address, plen)) < 0 && e != -EEXIST) return e;
-    if (has_gateway && (e = default6(true, index, &gateway, RTPROT_STATIC)) < 0 && e != -EEXIST) return e;
-    return 0;
-}
-
-/* ---- nf_tables over nfnetlink: the "inet nexus" table ---- */
-#define NFT_BUF 16384
-struct nbuf { uint8_t data[NFT_BUF]; unsigned used, nest[8], depth; uint32_t seq; };
-static void put(struct nbuf* b, const void* d, unsigned n) { if (b->used + ((n + 3) & ~3U) > NFT_BUF) return; memcpy(b->data + b->used, d, n); memset(b->data + b->used + n, 0, ((n + 3) & ~3U) - n); b->used += (n + 3) & ~3U; }
-static unsigned msg_begin(struct nbuf* b, uint16_t type, uint16_t flags, uint8_t family, uint16_t res) {
-    unsigned at = b->used; struct nlmsghdr h = {0, type, (uint16_t)(NLM_F_REQUEST | flags), ++b->seq, 0}; put(b, &h, sizeof(h));
-    uint8_t g[4] = {family, 0, (uint8_t)(res >> 8), (uint8_t)res}; put(b, g, 4); return at;
-}
-static void msg_end(struct nbuf* b, unsigned at) { uint32_t length = b->used - at; memcpy(b->data + at, &length, 4); }
-static void attr(struct nbuf* b, uint16_t type, const void* d, unsigned n) { uint16_t h[2] = {(uint16_t)(4 + n), type}; put(b, h, 4); if (n) put(b, d, n); }
-static void attr_str(struct nbuf* b, uint16_t type, const char* s) { attr(b, type, s, (unsigned)strlen(s) + 1); }
-static void attr_be32(struct nbuf* b, uint16_t type, uint32_t v) { v = htonl(v); attr(b, type, &v, 4); }
-static void nest(struct nbuf* b, uint16_t type) { b->nest[b->depth++] = b->used; uint16_t h[2] = {4, (uint16_t)(type | 0x8000)}; put(b, h, 4); }
-static void unnest(struct nbuf* b) { unsigned at = b->nest[--b->depth]; uint16_t n = (uint16_t)(b->used - at); memcpy(b->data + at, &n, 2); }
-/* expressions */
-static void expr_begin(struct nbuf* b, const char* name) { nest(b, 1 /* LIST_ELEM */); attr_str(b, 1, name); nest(b, 2 /* EXPR_DATA */); }
-static void expr_end(struct nbuf* b) { unnest(b); unnest(b); }
-static void value(struct nbuf* b, uint16_t type, const void* d, unsigned n) { nest(b, type); attr(b, 1 /* DATA_VALUE */, d, n); unnest(b); }
-static void e_meta(struct nbuf* b, uint32_t key) { expr_begin(b, "meta"); attr_be32(b, 1, 1); attr_be32(b, 2, key); expr_end(b); }   /* DREG 1, KEY */
-static void e_ct_state(struct nbuf* b) { expr_begin(b, "ct"); attr_be32(b, 1, 1); attr_be32(b, 2, 0); expr_end(b); }
-static void e_bitwise(struct nbuf* b, uint32_t mask) { uint32_t zero = 0; expr_begin(b, "bitwise"); attr_be32(b, 1, 1); attr_be32(b, 2, 1); attr_be32(b, 3, 4); value(b, 4, &mask, 4); value(b, 5, &zero, 4); expr_end(b); }
-static void e_cmp(struct nbuf* b, uint32_t op, const void* d, unsigned n) { expr_begin(b, "cmp"); attr_be32(b, 1, 1); attr_be32(b, 2, op); value(b, 3, d, n); expr_end(b); }
-static void e_payload(struct nbuf* b, uint32_t base, uint32_t offset, uint32_t length) { expr_begin(b, "payload"); attr_be32(b, 1, 1); attr_be32(b, 2, base); attr_be32(b, 3, offset); attr_be32(b, 4, length); expr_end(b); }
-static void e_verdict(struct nbuf* b, int32_t code) {
-    expr_begin(b, "immediate"); attr_be32(b, 1, 0); nest(b, 2); nest(b, 2 /* DATA_VERDICT */); attr_be32(b, 1, (uint32_t)code); unnest(b); unnest(b); expr_end(b);
-}
-static void e_counter(struct nbuf* b) { uint64_t zero = 0; expr_begin(b, "counter"); attr(b, 1, &zero, 8); attr(b, 2, &zero, 8); expr_end(b); }
-static unsigned rule_begin(struct nbuf* b) { unsigned at = msg_begin(b, (10 << 8) | 6, NLM_F_CREATE | NLM_F_APPEND | NLM_F_ACK, 1, 0); attr_str(b, 1, "nexus"); attr_str(b, 2, "input"); nest(b, 4); return at; }
-static void rule_end(struct nbuf* b, unsigned at) { unnest(b); msg_end(b, at); }
-static int run_batch(struct nbuf* b) {
-    unsigned at = msg_begin(b, 17 /* BATCH_END */, 0, 0, 10); msg_end(b, at);
-    return talk(NETLINK_NETFILTER, b->data, b->used);
-}
-static void batch_begin(struct nbuf* b) { b->used = 0; b->depth = 0; b->seq = (uint32_t)time(NULL); unsigned at = msg_begin(b, 16 /* BATCH_BEGIN */, 0, 0, 10); msg_end(b, at); }
-static int firewall_off(void) {
-    static struct nbuf b; batch_begin(&b);
-    unsigned at = msg_begin(&b, (10 << 8) | 2 /* DELTABLE */, NLM_F_ACK, 1, 0); attr_str(&b, 1, "nexus"); msg_end(&b, at);
-    int e = run_batch(&b); return e == -ENOENT ? 0 : e;
-}
-static int firewall_on(const char* allow_tcp) {
-    firewall_off();
-    static struct nbuf b; batch_begin(&b);
-    unsigned at = msg_begin(&b, (10 << 8) | 0 /* NEWTABLE */, NLM_F_CREATE | NLM_F_ACK, 1, 0); attr_str(&b, 1, "nexus"); msg_end(&b, at);
-    at = msg_begin(&b, (10 << 8) | 3 /* NEWCHAIN */, NLM_F_CREATE | NLM_F_ACK, 1, 0);
-    attr_str(&b, 1, "nexus"); attr_str(&b, 3, "input");
-    nest(&b, 4); attr_be32(&b, 1, 1 /* NF_INET_LOCAL_IN */); attr_be32(&b, 2, 0); unnest(&b);
-    attr_be32(&b, 5, 0 /* NF_DROP */); attr_str(&b, 7, "filter"); msg_end(&b, at);
-    uint32_t zero = 0; uint8_t icmp6 = 58, tcp = 6, udp = 17; uint32_t lo = if_nametoindex("lo");
-    at = rule_begin(&b); e_ct_state(&b); e_bitwise(&b, 1u /* invalid */); e_cmp(&b, 1 /* NEQ */, &zero, 4); e_verdict(&b, 0 /* drop */); rule_end(&b, at);
-    at = rule_begin(&b); e_ct_state(&b); e_bitwise(&b, 2u | 4u /* established, related */); e_cmp(&b, 1, &zero, 4); e_verdict(&b, 1 /* accept */); rule_end(&b, at);
-    at = rule_begin(&b); e_meta(&b, 4 /* IIF */); e_cmp(&b, 0, &lo, 4); e_verdict(&b, 1); rule_end(&b, at);
-    at = rule_begin(&b); e_meta(&b, 16 /* L4PROTO */); e_cmp(&b, 0, &icmp6, 1); e_verdict(&b, 1); rule_end(&b, at);
-    uint16_t dhcp6 = htons(546);
-    at = rule_begin(&b); e_meta(&b, 16); e_cmp(&b, 0, &udp, 1); e_payload(&b, 2, 2, 2); e_cmp(&b, 0, &dhcp6, 2); e_verdict(&b, 1); rule_end(&b, at);
-    char list[100]; snprintf(list, sizeof(list), "%s", allow_tcp);
-    for (char* save = NULL, *t = strtok_r(list, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) {
-        long port = strtol(t, NULL, 10); if (port <= 0 || port > 65535) continue;
-        uint16_t p = htons((uint16_t)port);
-        at = rule_begin(&b); e_meta(&b, 16); e_cmp(&b, 0, &tcp, 1); e_payload(&b, 2, 2, 2); e_cmp(&b, 0, &p, 2); e_verdict(&b, 1); rule_end(&b, at);
-    }
-    at = rule_begin(&b); e_counter(&b); rule_end(&b, at);   /* what the policy drops */
-    return run_batch(&b);
-}
-static void write_nftables_conf(const struct settings* s) {
-    FILE* f = fopen(NFT_CONF, "r");
-    if (f) { char head[128] = ""; if (!fgets(head, sizeof(head), f)) head[0] = 0; if (!fgets(head, sizeof(head), f)) head[0] = 0; fclose(f); if (!strstr(head, "NexusOS")) return; }   /* the user's own file */
-    f = fopen(NFT_CONF, "w"); if (!f) return;
-    fprintf(f, "#!/usr/sbin/nft -f\n%s\n", MARKER);
-    if (!s->firewall) { fprintf(f, "# firewall off\n"); fclose(f); return; }
-    fprintf(f, "table inet nexus {\n  chain input {\n    type filter hook input priority 0; policy drop;\n"
-               "    ct state invalid drop\n    ct state established,related accept\n    iif \"lo\" accept\n"
-               "    meta l4proto ipv6-icmp accept\n    udp dport 546 accept\n");
-    char list[100]; snprintf(list, sizeof(list), "%s", s->allow_tcp);
-    for (char* save = NULL, *t = strtok_r(list, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) { long port = strtol(t, NULL, 10); if (port > 0 && port <= 65535) fprintf(f, "    tcp dport %ld accept\n", port); }
-    fprintf(f, "    counter\n  }\n}\n"); fclose(f);
-}
-static bool user_nftables_conf(void) {
-    FILE* f = fopen(NFT_CONF, "r"); if (!f) return false;
-    char head[128] = "", second[128] = ""; if (!fgets(head, sizeof(head), f)) head[0] = 0; if (!fgets(second, sizeof(second), f)) second[0] = 0; fclose(f);
-    return !strstr(second, "NexusOS") && !strstr(head, "NexusOS");
-}
-static int run_nft_file(void) {
-    if (access("/usr/sbin/nft", X_OK)) return -ENOENT;
-    pid_t child = fork(); if (child < 0) return -errno;
-    if (!child) { int null = open("/dev/null", O_RDWR); if (null >= 0) { dup2(null, 1); dup2(null, 2); } execl("/usr/sbin/nft", "nft", "-f", NFT_CONF, (char*)NULL); _exit(127); }
-    int status = 0; waitpid(child, &status, 0); return WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : -EIO;
-}
-
-/* ---- apply ---- */
-static int apply(const struct settings* s, bool boot, const struct settings* old) {
-    int errors = 0, e;
-    if ((e = write_text("/proc/sys/net/nexus/dhcp", s->dhcp ? "1" : "0")) < 0) { errors++; snprintf(message, sizeof(message), "DHCP: %s", strerror(-e)); }
-    if (!s->dhcp && s->static4[0] && (e = set_static4(s->static4)) < 0) { errors++; snprintf(message, sizeof(message), "Static IPv4 %s: %s", s->static4, strerror(-e)); }
-    if (old && !old->dhcp && old->static4[0] && (s->dhcp || strcmp(old->static4, s->static4))) remove_static4(old->static4);
-    if ((e = apply_ipv6(s, old)) < 0) { errors++; snprintf(message, sizeof(message), "IPv6 %s: %s", s->static6[0] ? s->static6 : "automatic", strerror(-e)); }
-    if ((e = write_text("/proc/sys/net/nexus/dns", s->dns[0] ? s->dns : "\n")) < 0) { errors++; snprintf(message, sizeof(message), "DNS: %s", strerror(-e)); }
-    if (boot && user_nftables_conf() && !access("/usr/sbin/nft", X_OK)) {
-        if ((e = run_nft_file()) < 0) { errors++; snprintf(message, sizeof(message), "%s: nft failed", NFT_CONF); }
-    } else if (s->firewall) {
-        if ((e = firewall_on(s->allow_tcp)) < 0) { errors++; snprintf(message, sizeof(message), "Firewall: %s", strerror(-e)); }
-    } else if (!boot) firewall_off();
-    if (!boot) write_nftables_conf(s);
-    if (!errors) snprintf(message, sizeof(message), "Network settings applied");
-    return errors;
+/* Apply through nexus-netd (authorization: the broker, the dialog on AUTH-REQUIRED) */
+static bool apply_settings(const struct netcfg* s) {
+    char request[900], text[700]; netcfg_format(s, text, sizeof(text));
+    char* body = strchr(text, '\n'); snprintf(request, sizeof(request), "SET\n%sEND\n", body ? body + 1 : text);
+    char reply[300];
+    if (!netd_request(request, reply, sizeof(reply), true, "Network")) { snprintf(message, sizeof(message), "The network service is not running: nothing was changed."); return false; }
+    reply[strcspn(reply, "\n")] = 0;
+    if (!strncmp(reply, "OK ", 3)) { snprintf(message, sizeof(message), "%s", reply + 3); return true; }
+    if (!strncmp(reply, "DENIED cancelled", 16)) snprintf(message, sizeof(message), "Nothing was changed.");
+    else if (!strncmp(reply, "DENIED", 6)) snprintf(message, sizeof(message), "Not allowed: %s", reply + 7);
+    else if (!strncmp(reply, "INVALID", 7)) snprintf(message, sizeof(message), "Invalid setting: %s", reply + 8);
+    else snprintf(message, sizeof(message), "Failed: %s", reply);
+    return false;
 }
 int aurora_network_apply(void) {
-    struct settings s = conf; load_settings(&s);
-    int errors = apply(&s, true, NULL);
+    char reply[300];
+    if (netd_request("APPLY\n", reply, sizeof(reply), false, NULL)) {   /* nexus-netd applied them at its start: once more */
+        reply[strcspn(reply, "\n")] = 0; printf("[64] NETWORK SETTINGS APPLIED by nexus-netd: %s\n", reply); fflush(stdout);
+        return strncmp(reply, "OK", 2) ? 1 : 0;
+    }
+    struct netcfg s; load_settings(&s);   /* no service (an older disk): only root can (Aurora's root phase) */
+    char why[64]; if (netcfg_validate(&s, why, sizeof(why))) { printf("[64] NETWORK SETTINGS invalid (%s): defaults\n", why); netcfg_defaults(&s); }
+    int errors = netcfg_apply(&s, true, NULL, message, sizeof(message));
     aurora_wifi_boot();                          /* saved Wi-Fi networks reconnect */
     printf("[64] NETWORK SETTINGS APPLIED dhcp=%d static4=%s dns=%s firewall=%d allow_tcp=%s slaac=%d static6=%s errors=%d %s\n",
            s.dhcp, s.static4[0] ? s.static4 : "-", s.dns[0] ? s.dns : "-", s.firewall, s.allow_tcp, s.slaac, s.static6[0] ? s.static6 : "-",
@@ -438,11 +177,12 @@ static const char* fault(void) {   /* what is wrong with the fields that are sho
 static bool join(char* out, size_t size, const struct ui_edit* a, const struct ui_edit* b) { return (size_t)snprintf(out, size, "%s%s%s", a->text, b->text[0] ? " " : "", b->text) < size; }
 static void apply_now(void) {
     const char* wrong = fault(); if (wrong) { settings_message(wrong); return; }
-    struct settings next = conf; bool fits = join(next.static4, sizeof(next.static4), &fields[ADDRESS4], &fields[ROUTER4]) && join(next.static6, sizeof(next.static6), &fields[ADDRESS6], &fields[ROUTER6]) &&
+    struct netcfg next = conf; bool fits = join(next.static4, sizeof(next.static4), &fields[ADDRESS4], &fields[ROUTER4]) && join(next.static6, sizeof(next.static6), &fields[ADDRESS6], &fields[ROUTER6]) &&
         (size_t)snprintf(next.dns, sizeof(next.dns), "%s", fields[DNS].text) < sizeof(next.dns) && (size_t)snprintf(next.allow_tcp, sizeof(next.allow_tcp), "%s", fields[PORTS].text) < sizeof(next.allow_tcp);
     if (!fits) { settings_message("One of the fields is too long."); return; }
-    message[0] = 0; struct settings old = {true, false, "", "", "22", true, ""}; load_settings(&old);   /* what is replaced */
-    conf = next; if (save_settings(&conf)) apply(&conf, false, &old);
+    char why[64]; if (netcfg_validate(&next, why, sizeof(why))) { snprintf(message, sizeof(message), "This does not work: %s", why); settings_message(message); return; }
+    if (!apply_settings(&next)) { settings_message(message); load_settings(&conf); fill(); focus = -1; refresh(); return; }   /* the switches show what is in effect */
+    conf = next;
     printf("[64] NETWORK SETTINGS SAVED dhcp=%d static4=%s slaac=%d static6=%s dns=%s firewall=%d allow_tcp=%s %s\n", conf.dhcp, conf.static4, conf.slaac, conf.static6, conf.dns, conf.firewall, conf.allow_tcp, message); fflush(stdout);
     settings_message(message); fill(); focus = -1; refresh();
 }

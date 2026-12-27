@@ -23,11 +23,8 @@ const struct ip6a ip6a_loopback_address = {{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 
 
 /* ---- small utilities ---- */
 uint64_t net_now(void) { return native_clock_ns(); }
-uint32_t net_random32(void) {
-    uint32_t value;
-    if (!native_random(&value, sizeof(value))) value = (uint32_t)(native_tsc() * 0x9E3779B97F4A7C15ULL >> 32);
-    return value;
-}
+uint32_t get_random_u32(void);   /* random.c: per-CPU batched CRNG output */
+uint32_t net_random32(void) { return get_random_u32(); }
 void net_log(const char* text) { vga_print(text); }
 void net_log_addr(const char* prefix, const struct ip6a* address, const char* suffix) {
     char text[64]; ip6a_text(address, text); vga_print(prefix); vga_print(text); vga_print(suffix);

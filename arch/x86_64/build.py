@@ -159,7 +159,8 @@ def desktop_machine_options(disk, gpu=False, uefi=False, legacy=False, vulkan=Fa
     return ['-machine', 'q35', *boot, '-drive', f'if=none,id=root,file={disk},format={root_format}', '-device', 'nvme,serial=nexus-root,drive=root',
             *video, *net,
             '-device', 'qemu-xhci,id=xhci', '-device', 'usb-kbd,bus=xhci.0,display=video0',
-            '-device', 'usb-tablet,bus=xhci.0']   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
+            '-device', 'usb-tablet,bus=xhci.0',   # not bound to the display: QEMU's active mouse is switched to the PS/2 mouse while a game locks the pointer (launcher_input.py)
+            '-device', 'virtio-rng-pci']   # host entropy for the kernel's random numbers (random.c), as libvirt guests get
 
 
 def unthrottle(pid):
@@ -371,7 +372,7 @@ def disk_stamp(commands, images, fat2ext4):
 
 
 FLOPPY_BYTES = 2949120          # x86-64 BIOS boot image: 2.88 MB floppy (80 x 2 x 36 sectors of 512 bytes)
-KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of kernel
+KERNEL_MAX = FLOPPY_BYTES - 5 * 512   # boot sector + 4 stage-2 sectors first: 2,946,560 bytes of (compressed, zimage.py) kernel.bin
 # Kernel sources compiled for size: device setup, management interfaces and rare paths. The space goes to the code that
 # every system call, page and packet runs through.
 SIZE_FIRST = frozenset(('bluetooth', 'bt_mgmt', 'bt_l2cap', 'bt_rfcomm', 'bt_smp', 'btusb', 'nl80211', 'wifi', 'exfat', 'iso9660',
@@ -398,12 +399,12 @@ def flat_kernel(elf):
             continue
         if filesz > memsz or offset > len(elf) or filesz > len(elf) - offset:
             raise ValueError('Truncated kernel segment')
-        if va != pa + KERNEL_VMA or pa < 0x100000 or pa + memsz > 0x600000:   # image + BSS within 6 MiB (linker.ld)
+        if va != pa + KERNEL_VMA or pa < 0x100000 or pa + memsz > 0x800000:   # image + BSS within 8 MiB (linker.ld, boot_info.h)
             raise ValueError('Kernel segment outside bootstrap mapping')
         if not filesz:
             continue
         begin, end = pa - 0x100000, pa - 0x100000 + filesz
-        if end > KERNEL_MAX or any(begin < b and end > a for a, b in ranges):
+        if end > 0x700000 or any(begin < b and end > a for a, b in ranges):
             raise ValueError('Overlapping/oversized kernel segments')
         ranges.append((begin, end))
         if end > len(image):
@@ -430,7 +431,7 @@ def desktop_audio_options():
     return ['-audiodev', 'dsound,id=snd0,timer-period=5000,out.buffer-length=40000,out.frequency=48000', '-device', 'AC97,audiodev=snd0']
 
 
-def build():
+def build(debug=False):
     OUT.mkdir(exist_ok=True)
     zig = compiler()
     run('cargo', 'build', '--quiet', '--release', '--locked', '--manifest-path', ROOT / 'userland/native/Cargo.toml')
@@ -522,10 +523,17 @@ def build():
         HERE / 'kabi2_user.c', '-o', OUT / 'kabi2_user.elf')  # SysV IPC, Landlock, mount API, fdinfo, RLIMIT_SIGPENDING (tests/test_x64_kabi.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kguard_user.c', '-o', OUT / 'kguard_user.elf')  # kguard oops containment (tests/test_x64_kguard.py)
+    for program in ('stab_user', 'nexus_bugreport', 'fuzz_user'):  # watchdog/crash-log/debug-kernel campaign (tests/test_x64_stab.py); bug report collector; fuzzing (tests/test_x64_fuzz.py)
+        make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+            HERE / (program + '.c'), '-o', OUT / (program + '.elf'))
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'secfs_user.c', '-o', OUT / 'secfs_user.elf')  # securityfs lockdown (tests/test_x64_lockdown.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kptr_user.c', '-o', OUT / 'kptr_user.elf')  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-pthread', '-Wall', '-Wextra', '-Werror',
+        HERE / 'random_user.c', '-o', OUT / 'random_user.elf')  # random numbers (tests/test_x64_random.py)
+    make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
+        HERE / 'audit_user.c', '-o', OUT / 'audit_user.elf')  # privilege-audit regressions (tests/test_x64_audit.py)
     make(zig, 'cc', '-target', 'x86_64-linux-gnu.2.36', '-O2', '-fPIE', '-pie', '-Wall', '-Wextra', '-Werror',
         HERE / 'kms_user.c', '-o', OUT / 'kms_user.elf')  # KMS campaign (tests/test_x64_kms.py)
     for source in ('pty', 'inotify', 'sysext', 'apps_postinst'):  # apps campaign (/nexus/test-apps); apps_postinst.py helper
@@ -582,6 +590,8 @@ def build():
     # kernel objects from here on: higher-half image (KERNEL_VMA), with a stack-protector canary (hardening.c holds
     # __stack_chk_guard/__stack_chk_fail; -mstack-protector-guard=global reads the symbol, not %fs which ring 0 lacks).
     flags = [*flags, '-mcmodel=kernel', '-fstack-protector-strong', '-mstack-protector-guard=global']
+    if debug:   # debug kernel (kdebug.h): lockdep, page/slab sanitizer, kmemleak; frame pointers for backtraces
+        flags = [*flags, '-DNEXUS_DEBUG_KERNEL=1', '-fno-omit-frame-pointer', '-mno-omit-leaf-frame-pointer']
     make(zig, *flags, '-c', HERE / 'kernel.c', '-o', OUT / 'kernel.o')
     make(zig, *flags, '-c', HERE / 'signal.c', '-o', OUT / 'signal.o')
     make(zig, *flags, '-c', HERE / 'memory.c', '-o', OUT / 'memory.o')
@@ -651,7 +661,7 @@ def build():
     drivers.append(OUT / 'netlink.o')
     for source in ('netmem', 'netdev', 'route', 'net4', 'ipv6', 'icmp6', 'ndisc', 'dhcp6', 'netproc', 'netprocnet', 'netioctl', 'wgcrypto', 'packet', 'conntrack', 'nft', 'tun', 'wireguard', 'mcast', 'forward', 'wifi', 'nl80211'):  # native network core (netdev.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
-    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init
+    for source in ('kmsg', 'timekeeping', 'uts', 'bootslot', 'binder', 'kaslr', 'random', 'watchdog', 'crashlog', 'lockdep', 'memdebug'):  # binder.c: Android binder IPC; /dev/kmsg + syslog(2); settable/slewed clock; host name; A/B slot init; KASLR; random numbers (random.h); lockup watchdog; persistent crash log; debug-kernel checks (kdebug.h)
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
     for source in ('kslab', 'posix_timers', 'signalfd', 'pidfd', 'kabi', 'fdinfo', 'sysvipc', 'landlock', 'mountapi'):  # Linux ABI (kabi): slab, POSIX timers + timerfd, signalfd, pidfd + clone3, quotactl
         make(zig, *flags, '-c', HERE / (source + '.c'), '-o', OUT / (source + '.o')); drivers.append(OUT / (source + '.o'))
@@ -665,7 +675,7 @@ def build():
     # link resolves them to 0). gen-kallsyms then builds out/kallsyms.bin from this ELF's symbol table.
     make(zig, *link, '-Wl,-e,start32', '-Wl,-T,' + str(HERE / 'linker.ld'),
         *link_objs, '-o', OUT / 'kernel-pass1.elf')
-    make('@tool:gen-kallsyms', OUT / 'kernel-pass1.elf', OUT / 'kallsyms.bin', outputs=[OUT / 'kallsyms.bin'])
+    make('@tool:gen-kallsyms', OUT / 'kernel-pass1.elf', OUT / 'kallsyms.bin', *(['--local-data'] if debug else []), outputs=[OUT / 'kallsyms.bin'])
     make(nasm, '-f', 'elf64', HERE / 'kallsyms_blob.asm', '-o', OUT / 'kallsyms_blob.o', cwd=OUT,
          needs=[OUT / 'kallsyms.bin'])   # incbin
     # Pass 2 (final): link with the table in its .kallsyms section (after .data, so no text/rodata/data symbol moves).
@@ -683,8 +693,13 @@ def build():
     make(zig, 'cc', '-target', 'x86_64-uefi-msvc', '-std=c11', '-O2', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
         '-mno-stack-arg-probe', '-mno-red-zone', '-mno-sse', '-mno-mmx', '-msoft-float', '-nostdlib', '-g0',
         '-Wall', '-Wextra', '-Werror', HERE / 'uefi/bootx64.c', '-o', OUT / 'BOOTX64.EFI')
+    # kernel.bin = compressed image (zimage.py: BIOS stub + DEFLATE payload + the KASLR table from kernel-relocs.elf; every
+    # loader unpacks it); kernel-flat.bin stays (with the build identity zimage.py stores in kaslr_info)
+    zimage_spec = importlib.util.spec_from_file_location('nexus_zimage', HERE / 'zimage.py')
+    zimage = importlib.util.module_from_spec(zimage_spec); zimage_spec.loader.exec_module(zimage)
+    zimage.stub_commands(zig, nasm, HERE, OUT, make)
     jobs.run()
-    (OUT / 'kernel.bin').write_bytes(flat_kernel((OUT / 'kernel.elf').read_bytes()))
+    zimage.build(OUT, flat_kernel((OUT / 'kernel.elf').read_bytes()))
     boot = (OUT / 'boot.bin').read_bytes()
     stage2 = (OUT / 'boot2-unpatched.bin').read_bytes()
     kernel = (OUT / 'kernel.bin').read_bytes()
@@ -751,7 +766,9 @@ def build():
         'put', OUT / 'kabi2_user.elf', 'bin/kabi2',  # Linux ABI conformance, part 2 (tests/test_x64_kabi.py)
         'put', OUT / 'kguard_user.elf', 'bin/kguard64',  # kguard oops containment (tests/test_x64_kguard.py)
         'put', OUT / 'secfs_user.elf', 'bin/secfs64',  # securityfs lockdown (tests/test_x64_lockdown.py)
-        'put', OUT / 'kptr_user.elf', 'bin/kptr64']  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+        'put', OUT / 'kptr_user.elf', 'bin/kptr64',  # kptr/kallsyms hygiene (tests/test_x64_kptr.py)
+        'put', OUT / 'random_user.elf', 'bin/random64', 'put', OUT / 'audit_user.elf', 'bin/audit64',  # random numbers, privilege audit
+        'put', OUT / 'stab_user.elf', 'bin/stab64', 'put', OUT / 'nexus_bugreport.elf', 'bin/nexus-bugreport']  # crash log and debug kernel (tests/test_x64_stab.py)
     # The same applications on an ext4 root volume (MBR type 0x83 at LBA 32768); posix64-root is set-user-ID root.
     spec = importlib.util.spec_from_file_location('nexus_fat2ext4', ROOT / 'userland/fat2ext4.py')
     fat2ext4 = importlib.util.module_from_spec(spec); spec.loader.exec_module(fat2ext4)
@@ -772,6 +789,29 @@ def build():
         volume = fat2ext4.ext4lib.Writer(str(ext4_disk)); volume.setattr('bin/posix64-root', mode=0o4755); volume.close()
         stamp.write_text(state())
     print(f'BUILD64 PASS: {len(kernel)} bytes; {OUT / "nexus64.img"}', flush=True)
+
+
+DEBUG_OUTPUTS = {'kernel.elf': 'kernel-debug.elf', 'kernel-flat.bin': 'kernel-debug-flat.bin', 'kernel.bin': 'kernel-debug.bin', 'nexus64.img': 'nexus64-debug.img',
+                 'nexus64-uefi.img': 'nexus64-debug-uefi.img', 'efiboot.img': 'efiboot-debug.img', 'nexus64.iso': 'nexus64-debug.iso',
+                 'boot2.bin': 'boot2-debug.bin'}   # stage 2 carries the kernel's sector count (usb-image of a debug tree)
+
+
+def build_debug():
+    """build --debug: the same build with the debug-kernel checks (kdebug.h: lockdep, page/slab sanitizer, kmemleak, frame
+    pointers). Its kernel and boot images are written as out/*-debug.* (DEBUG_OUTPUTS); the release ones are kept as they
+    were. tests/debug_tree.py makes a test tree that boots them under the usual names."""
+    keep = ['kernel.elf', 'kernel-flat.bin', 'kernel.bin', 'kernel-relocs.elf', 'kernel-link.json', 'kallsyms.bin', 'boot2.bin', 'BOOTX64.EFI',
+            'nexus64.img', 'nexus64-uefi.img', 'efiboot.img', 'nexus64.iso']
+    saved = {name: (OUT / name).read_bytes() for name in keep if (OUT / name).is_file()}
+    saved.update({o.name: o.read_bytes() for o in OUT.glob('*.o')})   # kernel-link.json re-links these (test_x64_kaslr)
+    try:
+        build(debug=True)
+        for name, target in DEBUG_OUTPUTS.items():
+            (OUT / target).write_bytes((OUT / name).read_bytes())
+        print('BUILD64 DEBUG: ' + ', '.join('out/' + t for t in DEBUG_OUTPUTS.values()), flush=True)
+    finally:
+        for name, data in saved.items():
+            (OUT / name).write_bytes(data)
 
 
 if __name__ == '__main__':
@@ -823,6 +863,7 @@ if __name__ == '__main__':
     parser.add_argument('--memory', type=int, default=0, help='desktop/chrome: memory of the VM in MiB (default: 4096 on a PC with 16 GB or more and room for it, else 2048; NEXUS_MEMORY_MB sets it too)')
     parser.add_argument('--no-swap', action='store_true', help='desktop/chrome: boot without the /etc/fstab swap file (none is created)')
     parser.add_argument('--swap', action='store_true', help='desktop/chrome: create the default /swapfile on the disk once (opt-in)')
+    parser.add_argument('--debug', action='store_true', help='build: the debug kernel (lockdep, sanitizer, kmemleak) as out/*-debug.*')
     options = parser.parse_args()
     action = options.action
     if action == 'secureboot':
@@ -855,6 +896,8 @@ if __name__ == '__main__':
         metadata = json.loads((OUT / 'desktop64.json').read_text())
         if action in ('desktop', 'vmware') and not metadata.get('aurora', {}).get('verified'):
             raise SystemExit('Aurora desktop has not been verified and published yet.')
+    elif options.debug:
+        build_debug()
     else:
         build()
     vmware_spec = importlib.util.spec_from_file_location('nexus_vmware', HERE / 'vmware.py')

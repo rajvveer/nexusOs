@@ -90,6 +90,24 @@ void kmsg_init(void) {
     spin_release(&kmsg_lock);
 }
 void kmsg_clock_start(void) { clock_ready = true; }
+/* crashlog.c (stab3): the newest records' text, oldest first, "[seconds.micro] text" lines, at most capacity bytes.
+ * No lock: it runs at panic time while another CPU may hold kmsg_lock (a record being written may come out torn). */
+unsigned kmsg_tail_text(char* out, unsigned capacity) {
+    if (!ring || !capacity) return 0;
+    uint64_t end = next_seq, first = end > KMSG_SLOTS ? end - KMSG_SLOTS : 0, start = end, used = 0;
+    while (start > first && used + ring[(start - 1) % KMSG_SLOTS].length + 24 < capacity) { start--; used += ring[start % KMSG_SLOTS].length + 24; }
+    unsigned n = 0;
+    for (uint64_t seq = start; seq < end; seq++) {
+        const struct kmsg_slot* s = &ring[seq % KMSG_SLOTS];
+        char stamp[32] = "[", number[24]; number64(s->usec / 1000000, number); strcat(stamp, number); strcat(stamp, ".");
+        uint64_t micro = s->usec % 1000000; for (uint64_t d = 100000; d; d /= 10) { char c[2] = {(char)('0' + micro / d % 10), 0}; strcat(stamp, c); }
+        strcat(stamp, "] ");
+        unsigned a = (unsigned)strlen(stamp), b = s->length < KMSG_TEXT ? s->length : KMSG_TEXT;
+        if (n + a + b + 1 >= capacity) break;
+        memcpy(out + n, stamp, a); n += a; memcpy(out + n, s->text, b); n += b; out[n++] = '\n';
+    }
+    return n;
+}
 void kmsg_poll(void) {
     if (!__atomic_load_n(&wake_pending, __ATOMIC_RELAXED)) return;
     wake_pending = false;

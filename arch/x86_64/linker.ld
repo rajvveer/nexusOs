@@ -26,13 +26,13 @@ SECTIONS {
     . = ALIGN(4096);
     __bss_end = .;
     /* protect_kernel() gives text/rodata, data/BSS and the boot-stack guard 4 KiB permissions through the
-     * two page tables covering the first 4 MiB; text and rodata must lie there. BSS may continue up to 6 MiB:
-     * physical 4-6 MiB is boot_pd[2], one 2 MiB page that protect_kernel leaves writable and NX (the right
-     * permissions for BSS) in both the direct map and the kernel image map. Below 16 MiB nothing else uses RAM
-     * (the page pool starts there); the UEFI loader reserves [0x100000, __bss_end - KERNEL_VMA) and keeps its
-     * own buffers out of [0x100000, KERNEL_LIMIT = 6 MiB) (uefi/bootx64.c), build.py checks the same bound. */
-    ASSERT(__rodata_end - KERNEL_VMA <= 0x400000, "kernel text/rodata exceed the 4 KiB-protected first 4 MiB")
-    ASSERT(kernel_stack_guard - KERNEL_VMA < 0x400000, "boot stack guard page must lie in the first 4 MiB")
-    ASSERT(__bss_end - KERNEL_VMA <= 0x600000, "kernel image and BSS exceed 6 MiB (uefi/bootx64.c KERNEL_LIMIT)")
+     * four page tables covering the first 8 MiB (kernel.c); text, rodata and the image's BSS all lie there.
+     * Below 16 MiB nothing else uses RAM (the page pool starts there); the UEFI loader reserves
+     * [0x100000, __bss_end - KERNEL_VMA) and keeps its own buffers out of [0x100000, NEXUS_KERNEL_LIMIT = 8 MiB)
+     * (boot_info.h, uefi/bootx64.c: OVMF keeps memory from 8 MiB for itself), build.py checks the same bound.
+     * kernel.bin is the compressed image of this layout (zimage.py; the BIOS stub runs at 16 MiB). */
+    ASSERT(__rodata_end - KERNEL_VMA <= 0x800000, "kernel text/rodata exceed the 4 KiB-protected first 8 MiB")
+    ASSERT(kernel_stack_guard - KERNEL_VMA < 0x800000, "boot stack guard page must lie in the first 8 MiB")
+    ASSERT(__bss_end - KERNEL_VMA <= 0x800000, "kernel image and BSS exceed 8 MiB (boot_info.h NEXUS_KERNEL_LIMIT)")
     /DISCARD/ : { *(.eh_frame*) *(.comment*) *(.note*) }
 }

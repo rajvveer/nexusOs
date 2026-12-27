@@ -163,6 +163,10 @@ def install_services(disk, aurora=False, test_units=(), tests=False, fs=None):
     img.put('/usr/bin/nexus-software', (OUT / 'nexus_software.elf').read_bytes(), 0o755)
     img.put('/usr/lib/nexus/nexus-pkg-helper', (HERE / 'services' / 'nexus-pkg-helper').read_bytes().replace(b'\r\n', b'\n'), 0o755)
     img.put('/nexus/apps/software.args', b'/usr/bin/nexus-software\n', 0o644)
+    # crash log (crashlog.c, stab3): /nexus/crash/pstore.bin opts the system in (panic reports survive the restart);
+    # nexus-bugreport collects logs and crash reports for a bug report
+    img.put('/nexus/crash/pstore.bin', bytes(128 * 1024), 0o600)
+    if (OUT / 'nexus_bugreport.elf').exists(): img.put('/usr/bin/nexus-bugreport', (OUT / 'nexus_bugreport.elf').read_bytes(), 0o755)
     # desktop notifications: org.freedesktop.Notifications, started on demand by the session bus (D-Bus activation)
     img.put('/usr/lib/nexus/nexus-notifyd', (OUT / 'nexus_notifyd.elf').read_bytes(), 0o755)
     img.put('/usr/share/dbus-1/services/org.freedesktop.Notifications.service', NOTIFY_ACTIVATION, 0o644)
@@ -231,6 +235,8 @@ def install_services(disk, aurora=False, test_units=(), tests=False, fs=None):
         # the authorization broker (nexus_polkitd.c, unit services/nexus-polkitd.service) and pkexec (pkexec_user.c)
         img.put('/usr/libexec/nexus-polkitd', (OUT / 'nexus-polkitd.elf').read_bytes(), 0o755)
         img.put('/usr/bin/pkexec', (OUT / 'pkexec.elf').read_bytes(), 0o4755)
+        # the root network service (nexus_netd.c): started by Aurora's root phase before it becomes the desktop user
+        if (OUT / 'nexus-netd.elf').exists(): img.put('/usr/libexec/nexus-netd', (OUT / 'nexus-netd.elf').read_bytes(), 0o755)
     for spec in test_units:
         name, _, source = spec.partition('=')
         img.put('/etc/nexus/services/' + name, Path(source).read_bytes().replace(b'\r\n', b'\n'), 0o644)

@@ -28,6 +28,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import netfix  # noqa: E402
 from netfix import a4, a6, t4, t6  # noqa: E402
 
@@ -37,7 +38,7 @@ def option(name, default):   # removes the option and its value from args
     if name not in args: return default
     i = args.index(name); value = int(args[i + 1]); del args[i:i + 2]; return value
 PORT, QMP_PORT = option('--port', 9124), option('--qmp-port', 4723)
-WORK = Path(args[0]) if args else Path(r'D:\nexustest\wave2\ws_net2_runs\multicast')
+WORK = Path(args[0]) if args else nexus_paths.runs('multicast')
 SMP = args[1] if len(args) > 1 and args[1].isdigit() else '1'
 WORK.mkdir(parents=True, exist_ok=True)
 GUEST4, GUEST6 = '192.168.50.10', '2001:db8:1::5054:ff:fe12:3456'
@@ -141,7 +142,7 @@ def main():
     disk = WORK / 'disk.img'; shutil.copyfile(OUT / 'apps64.img', disk)
     spec = importlib.util.spec_from_file_location('mc_fatput', ROOT / 'userland/fatput.py')
     fatput = importlib.util.module_from_spec(spec); spec.loader.exec_module(fatput)
-    fatput.main(['fatput', str(disk), 'put', str(WORK / 'mcast-user.elf'), 'sbin/init'])
+    fatput.main(['fatput', str(disk), 'put', str(WORK / 'mcast-user.elf'), 'sbin/init', 'put', str(ROOT / 'arch/x86_64/etc/hosts'), 'nexus/init-as-root'])
     fx = netfix.Fixture(); lan = fx.link('lan', PORT, PORT + 1, guest_mac=bytes.fromhex('525400123456'))
     lan.router6(); lan.server4(dns=())
     fx.host(RPC_SRC, '2001:db8:5::7', '2001:db8:5::8', '2001:db8:5::9', '192.0.2.7', '192.0.2.8', '192.0.2.9')

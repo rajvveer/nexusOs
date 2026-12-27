@@ -20,7 +20,9 @@
 #define NX (1ULL << 63)
 #define ADDRESS 0x000FFFFFFFFFF000ULL
 
-uint64_t __stack_chk_guard;   /* seeded by entry.asm before kernel64_main; referenced by every protected prologue */
+/* Seeded by entry.asm before kernel64_main; referenced by every protected prologue. [0] is the guard; it has a page of
+ * its own so kernel_ro_after_init (kernel.c) can make it read-only once boot is done (Linux __ro_after_init). */
+uint64_t __stack_chk_guard[512] __attribute__((aligned(4096)));
 void __attribute__((noreturn)) __stack_chk_fail(void) { panic("[64] KERNEL_FAULT stack smashing detected (__stack_chk_fail)"); }
 
 static uint64_t security_cr4;   /* recorded for hardening_report */
@@ -77,5 +79,5 @@ void hardening_report(void) {
     vga_print("[64] Hardening: SMEP="); vga_print(smep_on ? "on" : "off");
     vga_print(" SMAP="); vga_print(smap_on ? "on" : smap_present ? "present-off" : "absent");
     vga_print(" UMIP="); vga_print(umip_on ? "on" : umip_present ? "present-off" : "absent");
-    vga_print(" stack-canary="); vga_print(__stack_chk_guard ? "on" : "off"); vga_print("\n");
+    vga_print(" stack-canary="); vga_print(__stack_chk_guard[0] ? "on" : "off"); vga_print("\n");
 }

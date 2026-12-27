@@ -1,0 +1,77 @@
+{
+ "comment": "Debian trixie packages for the stab3 fuzz/soak tests (tests/test_x64_fuzz.py, test_x64_soak.py): downloaded from deb.debian.org on first use into nexus_paths cache fuzz (NEXUS_FUZZ_CACHE), checked by size + SHA-256. Index: Debian stable main/binary-amd64/Packages.xz sha256 7778d3e3f303b7ddb8ce0fe7c8d57473a076c6bf2e8f241f75421d2396352498 (listed in the InRelease dated 2026-09-12). Licenses: trinity GPL-2 (test tool, never shipped in NexusOS), exfatprogs GPL-2 (test tool), stress-ng GPL-2 + its libraries (test tool).",
+ "packages": {
+  "trinity": {
+   "version": "1.9+git20241022.ba2360ed84a8-1",
+   "url": "https://deb.debian.org/debian/pool/main/t/trinity/trinity_1.9+git20241022.ba2360ed84a8-1_amd64.deb",
+   "size": 136076,
+   "sha256": "95cc7a603d5e52bcfcb4585ea1d0e780aee3e965caf089498404cc2f68668e01"
+  },
+  "exfatprogs": {
+   "version": "1.2.9-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/e/exfatprogs/exfatprogs_1.2.9-1+deb13u1_amd64.deb",
+   "size": 71200,
+   "sha256": "b48c77643a13fa6e33d362b993a251c6528cfec158b772b1d115df59117be32f"
+  },
+  "stress-ng": {
+   "version": "0.19.02-1",
+   "url": "https://deb.debian.org/debian/pool/main/s/stress-ng/stress-ng_0.19.02-1_amd64.deb",
+   "size": 3098220,
+   "sha256": "e944a959ef6516c6b1a167cf557e54eae5a1027b16f2fa5a00f73bea3a32b16f"
+  },
+  "libapparmor1": {
+   "version": "4.1.0-1",
+   "url": "https://deb.debian.org/debian/pool/main/a/apparmor/libapparmor1_4.1.0-1_amd64.deb",
+   "size": 43688,
+   "sha256": "4158976c77038b93021967f425b4cc505df18c4f5e3f444732399e7ed4af4419"
+  },
+  "libegl1": {
+   "version": "1.7.0-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libg/libglvnd/libegl1_1.7.0-1+b2_amd64.deb",
+   "size": 34588,
+   "sha256": "62e7bc8ccd47a60e55aad17f83d8d474310d782eb8589bbce2ab714c31712406"
+  },
+  "libgles2": {
+   "version": "1.7.0-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libg/libglvnd/libgles2_1.7.0-1+b2_amd64.deb",
+   "size": 17256,
+   "sha256": "e12c18aa77939d122ee1dea520ba0440b97dc19200b7396e03dff03a3ece74c1"
+  },
+  "libipsec-mb2": {
+   "version": "2.0-1+b1",
+   "url": "https://deb.debian.org/debian/pool/main/i/intel-ipsec-mb/libipsec-mb2_2.0-1+b1_amd64.deb",
+   "size": 852424,
+   "sha256": "3fbb25a6f87dc37e9dd823be2de6cb49ca69861885a2c496d8748df83c056489"
+  },
+  "libjudydebian1": {
+   "version": "1.0.5-5.1",
+   "url": "https://deb.debian.org/debian/pool/main/j/judy/libjudydebian1_1.0.5-5.1_amd64.deb",
+   "size": 101504,
+   "sha256": "e4f329ec69c29a84859da4a6a8f4792d075c7eecc221d45c1666a5b92bbbdb32"
+  },
+  "libkmod2": {
+   "version": "34.2-2",
+   "url": "https://deb.debian.org/debian/pool/main/k/kmod/libkmod2_34.2-2_amd64.deb",
+   "size": 63196,
+   "sha256": "ee6c50ebac79aa9795e8bf9aa01d94c99984d09d22598c66be0f8ba917b62179"
+  },
+  "libmpfr6": {
+   "version": "4.2.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/m/mpfr4/libmpfr6_4.2.2-1_amd64.deb",
+   "size": 729320,
+   "sha256": "75dddce11dabc7fc543712c33dc27b7f2ee66a111763eb5eac654d010b42cd92"
+  },
+  "libsctp1": {
+   "version": "1.0.21+dfsg-1",
+   "url": "https://deb.debian.org/debian/pool/main/l/lksctp-tools/libsctp1_1.0.21+dfsg-1_amd64.deb",
+   "size": 25760,
+   "sha256": "0a21ab1b6bcb8277ae62b20f41dc29bbbf87e8cd5899c93d29ebfa1f17a0e811"
+  },
+  "libxxhash0": {
+   "version": "0.8.3-2",
+   "url": "https://deb.debian.org/debian/pool/main/x/xxhash/libxxhash0_0.8.3-2_amd64.deb",
+   "size": 27096,
+   "sha256": "81da7064d56fc044f5db4bb3c1e80ff50a4986dcbbf80d958eeca565b44c157f"
+  }
+ }
+}

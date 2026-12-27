@@ -5,7 +5,7 @@ into a GTK application (Mozilla Firefox, GTK3: its Wayland IM module speaks zwp_
 python -I tests/test_aurora_fcitx5.py WORK [--base DESKTOP64.img] [--cache DIR] [--apps firefox,chrome] [--smp 2]
        [--port 9101] [--qmp-ports 4700-4709] [--keep]
 
-The base (default D:\\nexustest\\prod\\integ_desk_disk\\desktop64.img) is read only: arch/x86_64/ime_install.py `overlay`
+The base (default: nexus_paths NEXUS_DESK_SOURCE) is read only: arch/x86_64/ime_install.py `overlay`
 installs fcitx5 + the engines (ime-lock.json) and stages /sbin/init = out/desktop.elf, /bin/aurora-app, a test
 /etc/shadow + autologin, ~/.aurora/input-method.conf = program=/usr/libexec/nexus-fcitx5 and /nexus/desktop.args (the
 application, opening a page of this script's HTTP server) into one qcow2 overlay per application. Per application:
@@ -24,6 +24,7 @@ import http.server, importlib.util, json, re, sys, threading, time, urllib.parse
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'arch/x86_64/out'
 sys.path.insert(0, str(ROOT / 'tests'))
+import nexus_paths  # noqa: E402
 import desk_vm  # noqa: E402
 from sha512_crypt import sha512_crypt  # noqa: E402
 
@@ -34,9 +35,9 @@ def option(name, default=None):
 
 args = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith('--') and sys.argv[i - 1] not in
         ('--base', '--cache', '--apps', '--smp', '--port', '--qmp-ports')]
-WORK = Path(args[0]).resolve() if args else Path(r'D:\nexustest\wave2\ws_kabi_runs\fcitx5')
-BASE = Path(option('--base', r'D:\nexustest\prod\integ_desk_disk\desktop64.img')).resolve()
-CACHE = Path(option('--cache', r'D:\nexustest\wave2\ws_kabi_cache\ime')).resolve()
+WORK = Path(args[0]).resolve() if args else nexus_paths.runs('fcitx5')
+BASE = Path(option('--base', str(nexus_paths.desk_source()))).resolve()
+CACHE = Path(option('--cache', str(nexus_paths.cache('ime')))).resolve()
 APPS = option('--apps', 'firefox,chrome').split(',')
 SMP = int(option('--smp', '2')); PORT = int(option('--port', '9101'))
 low, high = map(int, option('--qmp-ports', '4700-4709').split('-'))

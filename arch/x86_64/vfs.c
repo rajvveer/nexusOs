@@ -302,7 +302,8 @@ uint64_t disk_commit_next_event(uint64_t now) { uint64_t ext4_next_event(uint64_
 void disk_orphan_shutdown(void);   /* inode.c */
 void boot_keymap_sync(void);   /* osinstall.c: an encrypted root's boot prompt layout */
 void md_shutdown(void);   /* md.c: arrays clean on disk */
-void disk_shutdown(void) { boot_keymap_sync(); if (posix) ext4_unmount_clean(); else if (fat32_is_mounted()) { disk_orphan_shutdown(); fat32_unmount_clean(); } md_shutdown(); }   /* FAT32: orphans freed, clean flag (fatcheck.inc) */
+void random_seed_save(void);   /* random.c: the next boot's seed, while the root is still mounted */
+void disk_shutdown(void) { random_seed_save(); boot_keymap_sync(); if (posix) ext4_unmount_clean(); else if (fat32_is_mounted()) { disk_orphan_shutdown(); fat32_unmount_clean(); } md_shutdown(); }   /* FAT32: orphans freed, clean flag (fatcheck.inc) */
 void disk_test_poweroff_after(unsigned commits) { if (posix) ext4_test_poweroff_after_commits = commits; }
 
 /* ------------------------------------------------------------------ node creation */

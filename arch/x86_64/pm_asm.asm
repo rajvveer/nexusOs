@@ -57,17 +57,22 @@ pm_wake_long:                           ; long mode, higher half, CR3 = kernel t
     mov eax, 1
     ret
 
-; void hibernate_restore_jump(uint64_t list, uint64_t temp_cr3, uint64_t image_cr3, uint64_t entry)
+; void hibernate_restore_jump(uint64_t list, uint64_t temp_cr3, uint64_t image_cr3, uint64_t entry, uint64_t tail)
 ;   Hibernation restore (hibernate.c), last step of the boot kernel: on temporary tables (kernel image at its
 ;   higher-half address, direct map of all RAM) copy every spare frame to its image frame - list pages hold
 ;   [next list page, pair count, (destination, source) x 255], physical addresses - then switch to the image's
 ;   kernel tables, flush global translations and enter pm_wake_long. Registers only: this kernel's stack, data
-;   and page tables are overwritten (its text with identical bytes).
+;   and page tables are overwritten (its text with identical bytes: this code has no relocation sites).
+;   KASLR: the image kernel may have run at another slide, so its tables do not map this kernel's text: the CR3 switch
+;   runs at `tail` = hibernate_restore_tail through the direct map (mapped, and executable for the kernel image, in
+;   both the temporary tables and the image's), and `entry` is the image kernel's pm_wake_long.
 DIRECT_MAP_BASE equ 0xFFFF800000000000
-global hibernate_restore_jump
+KERNEL_VMA equ 0xFFFFFFFF80000000
+global hibernate_restore_jump, hibernate_restore_tail
 hibernate_restore_jump:
     cli
     cld
+    mov r15, r8
     mov r8, rdi
     mov r9, rdx
     mov r10, rcx
@@ -95,13 +100,25 @@ hibernate_restore_jump:
     mov r8, [rbx]
     jmp .page
 .done:
+    jmp r15
+hibernate_restore_tail:
     mov cr3, r9
-    mov rax, cr4
-    mov rcx, rax
+    lgdt [rel restore_gdtr]             ; GDTR/IDTR still point at this kernel's tables, at addresses of its own KASLR
+    mov rax, cr4                        ; slide that the image's tables do not map: pm_wake_long's segment loads use
+    mov rcx, rax                        ; restore_gdt (direct map) until pm_resume_cpu loads the image's own
     and rcx, ~0x80                      ; CR4.PGE off and on: global entries of the boot kernel are gone
     mov cr4, rcx
     mov cr4, rax
     jmp r10
+align 16
+restore_gdt:                            ; the kernel selectors pm_wake_long needs; accessed bits preset (read-only page)
+    dq 0
+    dq 0x00CF9B000000FFFF               ; 0x08 CODE32_SELECTOR
+    dq 0x00AF9B000000FFFF               ; 0x10 KERNEL_CS
+    dq 0x00CF93000000FFFF               ; 0x18 KERNEL_DS
+restore_gdtr:
+    dw 4 * 8 - 1
+    dq restore_gdt - KERNEL_VMA + DIRECT_MAP_BASE   ; its direct-map alias: the physical image does not move with KASLR
 
 section .data
 global pm_cpu_rsp
