@@ -70,8 +70,7 @@ void mc_sock_dev_gone(struct mc_membership** l,unsigned* c,unsigned i) { (void)l
 bool mc_sock_allows(struct mc_membership* l,bool all,const struct ip6a* g,unsigned i,const struct ip6a* s) { (void)l;(void)g;(void)i;(void)s;return all; }
 static unsigned path_updates;
 void pmtu_update(uint8_t family,const struct ip6a* dst,unsigned mtu) { assert(family==AF_INET&&ip6a_v4(dst)==0x0A000202&&mtu==1300);path_updates++; }
-unsigned ip_loop_count;   /* kernel/ip.c: the loopback ring is empty */
-bool task_loopback_deliver(void) { assert(0);return false; }
+int landlock_net(uint16_t port,bool connect) { (void)port;(void)connect;return 0; }   /* landlock.c: no program here is confined */
 int32_t sysctl_rmem_max=212992,sysctl_wmem_max=212992;
 bool inet_wireguard_port(uint16_t port,uint8_t family) { (void)port;(void)family;return false; }
 bool wireguard_receive(const struct inet_rx_info* info,const void* data,unsigned length) { (void)info;(void)data;(void)length;return false; }

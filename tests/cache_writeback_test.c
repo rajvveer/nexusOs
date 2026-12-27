@@ -67,6 +67,10 @@ void arena_free(uint64_t address, uint64_t count) { (void)count; assert(address 
 static unsigned completed;
 void disk_writeback_complete(bool all, bool wrote) { assert(all && wrote); completed++; }
 bool disk_inode_live(const fat32_file_t* file) { return memory_file_disk_find(file) != NULL; }
+int task_wait_channel_killable_until(void* channel, uint64_t deadline) { (void)channel; (void)deadline; abort(); }   /* daemon_*, as above */
+uint64_t task_daemon_patience(void) { abort(); }
+uint64_t task_set_daemon_patience(uint64_t ns) { (void)ns; abort(); }
+bool mount_daemon_silent(unsigned mount) { (void)mount; abort(); }
 int fat32_dispose_file(fat32_file_t* file) { assert(file->detached); disposed++; file->first = file->size = 0; return 0; }
 uint64_t page_alloc(void) {
     for (unsigned i = 0; i < 256; i++) if (!allocations[i].refs) {
