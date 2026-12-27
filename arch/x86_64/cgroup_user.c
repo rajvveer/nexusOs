@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/io_uring.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -170,6 +171,22 @@ static void pids(void) {
     int status; waitpid(child, &status, 0);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(field(CG "/p/pids.events", "max") >= 1 && value(CG "/p/pids.peak") == 4 && value(CG "/p/pids.current") == 0);
+    /* an io_uring worker is a thread of its process: the group counts and limits it, and it ends with its ring */
+    child = fork(); REQUIRE(child >= 0);
+    if (!child) {
+        enter(CG "/p");
+        struct io_uring_params p; char b[256]; memset(&p, 0, sizeof p); p.flags = IORING_SETUP_SQPOLL; p.sq_thread_idle = 10;
+        int ring = (int)syscall(SYS_io_uring_setup, 4, &p); if (ring < 0) _exit(20);
+        char* line = rd(CG "/p/cgroup.threads", b, sizeof b) > 0 ? strchr(b, '\n') : NULL;
+        if (value(CG "/p/pids.current") != 2 || !line || !strchr(line + 1, '\n')) _exit(21);
+        memset(&p, 0, sizeof p); p.flags = IORING_SETUP_SQPOLL;
+        if (wr(CG "/p/pids.max", "2") != 0 || syscall(SYS_io_uring_setup, 4, &p) != -1 || errno != EAGAIN) _exit(22);
+        close(ring);
+        for (int i = 0; i < 300 && value(CG "/p/pids.current") != 1; i++) sleep_ms(10);
+        _exit(value(CG "/p/pids.current") == 1 ? 0 : 23);
+    }
+    REQUIRE(waitpid(child, &status, 0) == child); if (!WIFEXITED(status) || WEXITSTATUS(status)) printf("[64] CGROUP io_uring worker: status %#x\n", status);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
     CHECK(rmdir(CG "/p") == 0);
     puts("[64] CGROUP PASS: pids.max (EAGAIN at the limit), pids.current, pids.events, pids.peak"); fflush(stdout);
 }

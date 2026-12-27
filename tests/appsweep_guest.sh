@@ -77,12 +77,14 @@ magic() { od -An -tx1 -N${2:-4} "$1" 2>/dev/null | tr -d ' \n'; }
 # ---- install phase -------------------------------------------------------------------------------------------------
 if [ "$PHASE" = install ]; then
     echo "Acquire::http::Proxy \"$H/\";" > /etc/apt/apt.conf.d/99sweep-proxy
-    echo 'APT::Keep-Downloaded-Packages "false"; Acquire::Retries "3";' > /etc/apt/apt.conf.d/99sweep-nokeep
+    # the proxy's indices are frozen on purpose: their Valid-Until date (a week for security and updates) does not count
+    echo 'APT::Keep-Downloaded-Packages "false"; Acquire::Retries "3"; Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99sweep-nokeep
     for f in /etc/apt/sources.list.d/google-chrome*; do [ -e "$f" ] && mv "$f" "/tmp/$(basename "$f").aside"; done
     [ -n "$COMPONENTS" ] && sed -i "s/^Components: main\$/Components: $COMPONENTS/" /etc/apt/sources.list.d/debian.sources
     [ -n "$I386" ] && dpkg --add-architecture i386
     fetch pkgs.txt $S/pkgs.txt
-    t0=$(date +%s); apt-get update > $S/apt-update.log 2>&1; echo "SWEEPAPT update rc=$? seconds=$(( $(date +%s) - t0 )) $(grep -c '^Err' $S/apt-update.log) errors"
+    t0=$(date +%s); apt-get update > $S/apt-update.log 2>&1; rc=$?
+    echo "SWEEPAPT update rc=$rc seconds=$(( $(date +%s) - t0 )) $(grep -c '^Err' $S/apt-update.log) errors $([ $rc = 0 ] || tailof $S/apt-update.log 300)"
     ALL=$(cut -d' ' -f2- $S/pkgs.txt | tr '\n' ' ')
     t0=$(date +%s); apt-get install -y --no-install-recommends $ALL > $S/apt-install.log 2>&1; rc=$?
     echo "SWEEPAPT install rc=$rc seconds=$(( $(date +%s) - t0 )) $(tailof $S/apt-install.log 200)"

@@ -6,12 +6,14 @@
 #include <assert.h>
 #define NEXUS_NATIVE64 1
 #include "../kernel/udp.c"
-static unsigned delivered, emitted, received_size;
+struct net init_net; struct net* net_cur = &init_net;   /* net3b: the namespace the datagram arrived in */
+static unsigned delivered, emitted, received_size, leased;
 static uint8_t output[1500], received[1500];
 void vga_print(const char* text) { (void)text; }
 void vga_print_color(const char* text,uint8_t color) { (void)text;(void)color; }
 void inet_datagram_receive(uint32_t source,uint32_t destination,uint16_t source_port,uint16_t destination_port,const void* data,uint16_t size) {
-    assert(source==0x0A000202&&destination==0x0A00020F&&source_port==53&&destination_port==48879&&size<=sizeof(received));
+    assert(source==0x0A000202&&destination==0x0A00020F&&size<=sizeof(received));
+    assert(net_cur==&init_net?source_port==53&&destination_port==48879:source_port==67&&destination_port==68);
     delivered++;received_size=size;memcpy(received,data,size);
 }
 uint32_t ip_get_addr(void) { return 0x0A00020F; }
@@ -22,7 +24,7 @@ uint32_t ip_source_address(uint32_t destination) { (void)destination;return 0x0A
 int ip_send_packet_from(uint32_t source,uint32_t destination,uint8_t protocol,const void* data,uint16_t size) {
     assert(source==0x0A00020F);return ip_send_packet(destination,protocol,data,size);
 }
-void native_dhcp_receive(const void* data,uint16_t size) { (void)data;(void)size;assert(0); }
+void native_dhcp_receive(const void* data,uint16_t size) { assert(net_cur==&init_net&&size==4&&!memcmp(data,"dhcp",4));leased++; }
 int main(void) {
     udp_init();
     uint8_t packet[]={0,53,0xBE,0xEF,0,13,0xE4,0xCC,'h','e','l','l','o',0xAA,0xBB};
@@ -43,5 +45,9 @@ int main(void) {
     memset(received,0xA7,1472);assert(udp_send(0x0A000202,48879,53,received,1472)==0&&emitted==2);
     assert(!udp_checksum(0x0A00020F,0x0A000202,output,1480)&&!memcmp(output+8,received,1472));
     assert(udp_send(0x0A000202,48879,53,NULL,0)==0&&emitted==3&&!udp_checksum(0x0A00020F,0x0A000202,output,8));
-    puts("PASS UDP wire: known odd-byte checksum, corrupt/pseudo-header/length rejection, zero checksum/empty datagram, full MTU and output bounds");
+    /* a DHCP answer: the kernel's client in the initial namespace, the sockets in any other one */
+    uint8_t answer[]={0,67,0,68,0,12,0,0,'d','h','c','p'};static struct net container;
+    udp_handle_packet(0x0A000202,0x0A00020F,answer,sizeof(answer));assert(leased==1&&delivered==3);
+    net_cur=&container;udp_handle_packet(0x0A000202,0x0A00020F,answer,sizeof(answer));net_cur=&init_net;assert(leased==1&&delivered==4&&received_size==4);
+    puts("PASS UDP wire: known odd-byte checksum, corrupt/pseudo-header/length rejection, zero checksum/empty datagram, full MTU and output bounds, DHCP answers per namespace");
 }

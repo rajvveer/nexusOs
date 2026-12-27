@@ -17,7 +17,9 @@
  *             RuntimeDirectoryMode StateDirectory LogsDirectory CacheDirectory KillSignal KillMode SyslogIdentifier
  *             StandardOutput=journal|null|console LimitNOFILE Nice ReadyPath (NexusOS: active once the path exists)
  *             AllowUserInstance (NexusOS: user <uid> may start/stop the instance named <uid>) NoNewPrivileges
- *             NotifyAccess=main|exec|all (PrivateTmp ProtectSystem ProtectHome are read but not applied)
+ *             NotifyAccess=main|exec|all PrivateTmp ProtectSystem ProtectHome ReadOnlyPaths ReadWritePaths
+ *             InaccessiblePaths CapabilityBoundingSet (nexusd_sandbox.c; what else a Debian unit asks for and does not
+ *             get is named in the journal when it starts)
  *   [Install] WantedBy (multi-user: boot; session: per-user session) DefaultEnabled=yes (NexusOS: enabled unless the
  *             admin disabled it)
  * Readiness: notify units get NOTIFY_SOCKET (a datagram socket of their own; READY=1, STATUS=, MAINPID=, STOPPING=1);
@@ -46,6 +48,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pwd.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -54,8 +57,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
@@ -250,6 +255,7 @@ enum ukind { K_SERVICE, K_SOCKET, K_TIMER, K_PATH };
 static const char* const state_names[] = {"inactive", "activating", "activating", "active", "deactivating", "failed", "activating"};
 static const char* const type_names[] = {"simple", "exec", "forking", "oneshot", "notify"};
 struct condition { char path[UPATH]; char kind; bool negate; };
+struct sandbox { bool tmp, folders, told; int system, home; uint64_t caps; struct strlist ro, rw, closed, ignored; };   /* nexusd_sandbox.c: ProtectSystem= 1 yes 2 full 3 strict, ProtectHome= 1 yes 2 read-only 3 tmpfs */
 struct unit {
     char name[160], file[UPATH], description[256], instance[96];
     struct strlist requires, wants, after, before, conflicts, wanted_by;
@@ -263,6 +269,7 @@ struct unit {
     char ready_path[UPATH], ident[64]; int kill_signal; bool kill_group; int output; /* 0 journal 1 null 2 console */
     long long nofile; int nice; bool nice_set, allow_user, default_enabled, default_deps, loaded, is_template, systemd;
     bool no_new_privs; int notify_access;   /* NotifyAccess=: whose messages count besides root's: 0 the main process, 1 also the control process, 2 all of the unit */
+    struct sandbox box;
     /* runtime */
     enum ustate state; enum phase phase; unsigned exec_index; bool wanted, stop_wanted, condition_failed, restart_requested;
     pid_t main_pid, control_pid; bool main_is_child; int out_fd, out_wr; int notify_fd; char notify_path[UPATH];
@@ -354,8 +361,9 @@ static void expand_specifiers(const struct unit* u, const char* in, char* out, s
     out[n] = 0;
 }
 
+#include "nexusd_sandbox.c"
 static void unit_defaults(struct unit* u) {
-    u->type = T_SIMPLE; u->restart = R_NO; u->restart_ms = 1000; u->restart_max_ms = 60000; u->limit_interval_ms = 120000; u->limit_burst = 6;
+    u->box.caps = ~0ULL; u->type = T_SIMPLE; u->restart = R_NO; u->restart_ms = 1000; u->restart_max_ms = 60000; u->limit_interval_ms = 120000; u->limit_burst = 6;
     u->timeout_start_ms = 90000; u->timeout_stop_ms = 30000; u->kill_signal = SIGTERM; u->kill_group = true; u->runtime_mode = 0755;
     u->nofile = -1; u->default_deps = true; u->out_fd = -1; u->out_wr = -1; u->notify_fd = -1; u->exit_code = -1; u->umask_value = 022;
     u->conn_fd = -1;
@@ -427,8 +435,9 @@ static void set_key(struct unit* u, const char* section, const char* key, const 
         if (!strcmp(key, "AllowUserInstance")) { u->allow_user = truthy(value); return; }
         if (!strcmp(key, "NotifyAccess")) { u->notify_access = !strcmp(value, "all") ? 2 : !strcmp(value, "exec") ? 1 : 0; return; }   /* "none" is main for Type=notify, as in systemd */
         if (!strcmp(key, "NoNewPrivileges")) { u->no_new_privs = truthy(value); return; }
-        if (!strcmp(key, "PrivateTmp") || !strcmp(key, "ProtectSystem") || !strcmp(key, "ProtectHome") ||   /* accepted, not applied */
-            !strcmp(key, "BusName") || !strcmp(key, "OOMScoreAdjust") || !strcmp(key, "SuccessExitStatus")) return;
+        if (box_set_key(u, key, value) || !strcmp(key, "BusName")) return;
+        if (u->systemd || !strcmp(key, "OOMScoreAdjust") || !strcmp(key, "SuccessExitStatus")) box_ignored(u, key, value);   /* named when the unit starts */
+        if (!strcmp(key, "OOMScoreAdjust") || !strcmp(key, "SuccessExitStatus")) return;
     } else if (!strcmp(section, "Socket") || !strcmp(section, "Timer") || !strcmp(section, "Path")) {
         if (u->kind == K_SERVICE) { if (!u->systemd) mlog(4, "%s:%u: [%s] section in a service ignored", file, lineno, section); return; }
     } else if (!strcmp(section, "Install")) {
@@ -762,9 +771,9 @@ static void make_dirs(struct unit* u, const struct identity* id) {
 static unsigned service_fds(struct unit* s, int* fds, char* names, size_t nsize, unsigned max);
 /* Fork + exec one command line of u. Returns the pid, or -1 (u->result set). */
 static pid_t spawn(struct unit* u, const char* line, bool main_command) {
-    const char* cmd = line; bool privileged = false, set_argv0 = false, noexpand = false;
+    const char* cmd = line; bool privileged = false, unboxed = false, set_argv0 = false, noexpand = false;
     for (;; cmd++) {
-        if (*cmd == '-') continue; if (*cmd == '@') { set_argv0 = true; continue; } if (*cmd == '+' || *cmd == '!') { privileged = true; continue; }
+        if (*cmd == '-') continue; if (*cmd == '@') { set_argv0 = true; continue; } if (*cmd == '+' || *cmd == '!') { privileged = true; unboxed |= *cmd == '+'; continue; }
         if (*cmd == ':') { noexpand = true; continue; } break;
     }
     struct identity id; char why[160];
@@ -781,6 +790,7 @@ static pid_t spawn(struct unit* u, const char* line, bool main_command) {
     argv[argc - first] = NULL;
     if (set_argv0 && argc < 2) { env_free(&env); return -1; }
     if (main_command || u->phase == P_PRE) make_dirs(u, &id);
+    if (!unboxed && !box_prepare(u)) { env_free(&env); copy_str(u->result, sizeof(u->result), "resources"); mlog(3, "%s: cannot make the folders of its sandbox: %s", u->name, strerror(errno)); return -1; }
     if (u->output == 0 && u->out_fd < 0) {   /* one pipe per unit run: nexusd keeps the write end until the unit ends */
         int pipefd[2];
         if (pipe2(pipefd, O_CLOEXEC)) { env_free(&env); copy_str(u->result, sizeof(u->result), "resources"); return -1; }
@@ -812,11 +822,12 @@ static pid_t spawn(struct unit* u, const char* line, bool main_command) {
         if (u->nofile >= 0) { struct rlimit r = {(rlim_t)u->nofile, (rlim_t)u->nofile}; setrlimit(RLIMIT_NOFILE, &r); }
         if (u->nice_set) { errno = 0; if (nice(u->nice) == -1 && errno) {} }
         umask(u->umask_value);
+        if (!unboxed) box_enter(u);
         if (id.set && root_mode) {
             if (setgroups((size_t)id.ngroups, id.groups) || setresgid(id.gid, id.gid, id.gid) || setresuid(id.uid, id.uid, id.uid)) {
                 fprintf(stderr, "nexusd: cannot switch to %s: %s\n", id.name, strerror(errno)); _exit(216); }
         }
-        if (u->no_new_privs && !privileged && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) { fprintf(stderr, "nexusd: NoNewPrivileges: %s\n", strerror(errno)); _exit(227); }
+        if (u->no_new_privs && !unboxed && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) { fprintf(stderr, "nexusd: NoNewPrivileges: %s\n", strerror(errno)); _exit(227); }
         const char* wd = u->workdir[0] ? u->workdir : "/"; bool wd_optional = wd[0] == '-'; if (wd_optional) wd++;
         if (!strcmp(wd, "~")) wd = id.home;
         if (chdir(wd) && (!wd_optional || chdir("/"))) { fprintf(stderr, "nexusd: cannot enter %s: %s\n", wd, strerror(errno)); _exit(200); }
@@ -1035,7 +1046,7 @@ static void begin_start(struct unit* u) {
     u->state = S_STARTING; u->deadline_ms = u->timeout_start_ms == INFINITE_MS ? INFINITE_MS : t + u->timeout_start_ms;
     u->active_enter_ms = t;   /* the activation time (OnUnitActiveSec= of timers; a oneshot service is never "active") */
     u->ready_poll_ms = 0;
-    mlog(6, "Starting %s%s%s...", u->name, u->description[0] ? " - " : "", u->description);
+    mlog(6, "Starting %s%s%s...", u->name, u->description[0] ? " - " : "", u->description); box_report(u);
     start_phase(u, P_PRE);
 }
 static void begin_stop(struct unit* u, const char* result) {
@@ -1066,7 +1077,7 @@ static void unit_enter(struct unit* u, enum ustate s, const char* result) {
         bool abnormal = !strcmp(u->result, "signal") || !strcmp(u->result, "timeout") || !strcmp(u->result, "core-dump");
         /* a `restart` request: the stop it began has finished */
         bool requested = u->restart_requested && !u->stop_wanted && !shutting_down;
-        u->restart_requested = false;
+        u->restart_requested = false; box_leave(u);
         bool want_restart = u->kind == K_SERVICE && !u->transient && !requested && u->wanted && !u->stop_wanted && !shutting_down && old != S_WAITING &&
             strcmp(u->result, "start-limit-hit") && strcmp(u->result, "dependency") && strcmp(u->result, "condition") &&
             (u->restart == R_ALWAYS || (u->restart == R_ON_FAILURE && !success) || (u->restart == R_ON_SUCCESS && success) || (u->restart == R_ON_ABNORMAL && abnormal));
@@ -1333,7 +1344,7 @@ static void unit_free(struct unit* u) {
     struct strlist* lists[] = {&u->requires, &u->wants, &u->after, &u->before, &u->conflicts, &u->wanted_by, &u->pre, &u->start, &u->post, &u->stop,
                                &u->reload, &u->supp, &u->env, &u->env_files, &u->runtime_dirs, &u->state_dirs, &u->logs_dirs, &u->cache_dirs, &u->sockets_opt};
     for (unsigned i = 0; i < sizeof(lists) / sizeof(*lists); i++) sl_clear(lists[i]);
-    close_notify(u);
+    box_free(&u->box); close_notify(u);
     if (u->out_fd >= 0) close(u->out_fd);
     if (u->out_wr >= 0) close(u->out_wr);
     if (u->conn_fd >= 0) close(u->conn_fd);
@@ -1397,8 +1408,8 @@ static void execute(struct client* c, char* line) {
                     sl_clear(&u->requires); sl_clear(&u->wants); sl_clear(&u->after); sl_clear(&u->before); sl_clear(&u->conflicts); sl_clear(&u->wanted_by);
                     sl_clear(&u->pre); sl_clear(&u->start); sl_clear(&u->post); sl_clear(&u->stop); sl_clear(&u->reload); sl_clear(&u->supp); sl_clear(&u->env);
                     sl_clear(&u->env_files); sl_clear(&u->runtime_dirs); sl_clear(&u->state_dirs); sl_clear(&u->logs_dirs); sl_clear(&u->cache_dirs);
-                    *u = fresh;
-                } else { free(fresh.act); sl_clear(&fresh.sockets_opt); }
+                    box_free(&u->box); *u = fresh;
+                } else { free(fresh.act); sl_clear(&fresh.sockets_opt); box_free(&fresh.box); }
             }
         }
         scan_units(); reply(fd, "reloaded %u units\n", nunits); finish_reply(fd, 0); return;
@@ -1541,17 +1552,6 @@ static void kmsg_input(void) {
 }
 
 /* ------------------------------------------------------------------------------------------------ boot */
-static void clean_run(const char* dir, int depth) {
-    DIR* d = opendir(dir); if (!d) return; struct dirent* e;
-    while ((e = readdir(d))) {
-        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        char p[PATH_MAX]; snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-        if (depth == 0 && (!strcmp(e->d_name, "user") || !strcmp(e->d_name, "nexus"))) continue;   /* Aurora's sockets; our lock */
-        struct stat st; if (lstat(p, &st)) continue;
-        if (S_ISDIR(st.st_mode)) { clean_run(p, depth + 1); rmdir(p); } else unlink(p);
-    }
-    closedir(d);
-}
 static void boot_records(void) {
     struct utmpx u; memset(&u, 0, sizeof(u));
     struct timeval tv; gettimeofday(&tv, NULL);
@@ -1721,9 +1721,9 @@ int main(int argc, char** argv) {
     int lock = open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) { fprintf(stderr, "nexusd: another service manager is running\n"); return 1; }
     setsid();
-    if (root_mode) clean_run("/run", 0);
+    if (root_mode) { clean_folder("/run", true); clean_folder(BOX_DIR, false); }
     if (!user_mode) { mkdir_p("/run/lock", 01777); chmod("/run/lock", 01777); mkdir_p("/run/user", 0755); }
-    mkdir_p(notify_dir, user_mode ? 0700 : 0711); chmod(notify_dir, user_mode ? 0700 : 0711); clean_run(notify_dir, 1);   /* sockets of an earlier run */
+    mkdir_p(notify_dir, user_mode ? 0700 : 0711); chmod(notify_dir, user_mode ? 0700 : 0711); clean_folder(notify_dir, false);   /* sockets of an earlier run */
     { char pid[32]; int n = snprintf(pid, sizeof(pid), "%ld\n", (long)getpid()); if (ftruncate(lock, 0) == 0 && write(lock, pid, (size_t)n) < 0) {} }
     uint8_t rnd[8]; if (getrandom(rnd, sizeof(rnd), 0) != sizeof(rnd)) memset(rnd, 0x42, sizeof(rnd));
     for (int i = 0; i < 8; i++) snprintf(journal.boot_id + 2 * i, 3, "%02x", rnd[i]);

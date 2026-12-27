@@ -129,17 +129,17 @@ static bool installed(const char* link, const char* path) {   /* the process run
     char real[PATH_MAX]; struct stat a, b;
     return realpath(path, real) && !strcmp(real, looked_at) && !stat(link, &a) && !stat(real, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
-enum aurora_program aurora_screencopy_program(pid_t pid, uid_t uid) {
+enum aurora_program aurora_screencopy_program(int connection, pid_t pid, uid_t uid) {
     looked_at[0] = 0; if (pid <= 0 || (uid && uid != getuid())) return AURORA_PROGRAM_OTHER;   /* another user's processes cannot be looked at */
     char link[64]; snprintf(link, sizeof(link), "/proc/%ld/exe", (long)pid);
     ssize_t n = readlink(link, looked_at, sizeof(looked_at) - 1); looked_at[n > 0 ? n : 0] = 0; if (n <= 0) return AURORA_PROGRAM_OTHER;
     enum aurora_program program = installed(link, "/usr/libexec/xdg-desktop-portal-aurora") ? AURORA_PROGRAM_PORTAL : user_allowed(looked_at, uid) ? AURORA_PROGRAM_ALLOWED :
                                   installed(link, "/bin/aurora-app") ? AURORA_PROGRAM_APP : AURORA_PROGRAM_OTHER;
-    return program && aurora_sak_untouched(pid) ? program : AURORA_PROGRAM_OTHER;
+    return program && aurora_sak_untouched(pid) && aurora_same_program(connection) ? program : AURORA_PROGRAM_OTHER;
 }
 static void viewer_gone(struct wl_listener* l, void* data) {
-    (void)data; struct viewer* v = wl_container_of(l, v, gone); wl_list_remove(&v->gone.link);
-    if (v->asked) aurora_screencopy_permit(v->pid);   /* the window where the user pressed closes before the same process takes the picture */
+    struct viewer* v = wl_container_of(l, v, gone); wl_list_remove(&v->gone.link);
+    if (v->asked && aurora_same_program(wl_client_get_fd(data))) aurora_screencopy_permit(v->pid);   /* the window where the user pressed closes before the same process takes the picture */
     free(v);
 }
 static struct viewer* viewer_of(const struct wl_client* c) {
@@ -149,11 +149,11 @@ static struct viewer* viewer_of(const struct wl_client* c) {
 static void viewer_new(struct wl_listener* l, void* data) {
     (void)l; struct wl_client* c = data; struct viewer* v = calloc(1, sizeof(*v)); if (!v) return;   /* without one it is a stranger */
     uid_t uid; gid_t gid; wl_client_get_credentials(c, &v->pid, &uid, &gid);
-    v->program = aurora_screencopy_program(v->pid, uid); v->asked = v->program == AURORA_PROGRAM_APP && permitted(v->pid);
+    v->program = aurora_screencopy_program(wl_client_get_fd(c), v->pid, uid); v->asked = v->program == AURORA_PROGRAM_APP && permitted(v->pid);
     v->gone.notify = viewer_gone; wl_client_add_destroy_listener(c, &v->gone);
     if (looked_at[0]) { printf("[64] AURORA CAPTURE CLIENT pid=%ld exe=%s %s\n", (long)v->pid, looked_at, v->asked || v->program >= AURORA_PROGRAM_ALLOWED ? "allowed" : v->program ? "asks" : "refused"); fflush(stdout); }
 }
-static bool may_capture(const struct wl_client* c) { const struct viewer* v = viewer_of(c); return v && (v->asked || v->program >= AURORA_PROGRAM_ALLOWED); }
+static bool may_capture(struct wl_client* c) { const struct viewer* v = viewer_of(c); return v && (v->asked || v->program >= AURORA_PROGRAM_ALLOWED) && aurora_same_program(wl_client_get_fd(c)); }
 void aurora_screencopy_input(struct wl_client* c) { struct viewer* v = viewer_of(c); if (v && v->program == AURORA_PROGRAM_APP) v->asked = true; }
 static struct wl_global* wlr_global;   /* desk3b: zwlr_screencopy_manager_v1 */
 bool aurora_screencopy_global_visible(const struct wl_client* client, const struct wl_global* global) {
@@ -424,7 +424,7 @@ static void frame_capture(struct wl_client* c, struct wl_resource* r) {
     f->captured = true; f->pending = true;
     struct session* s = f->s;
     if (!s || s->stopped) { frame_fail(f, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED); return; }
-    if (!aurora_session_client_visible(s->client)) { session_stop(s); return; }
+    if (!aurora_session_client_visible(s->client) || !may_capture(s->client)) { session_stop(s); return; }
     if (s->kind == SOURCE_TOPLEVEL && aurora_lock_active()) return;   /* waits for the unlock */
     if (s->never || !rects_empty(&s->damage) || (s->kind == SOURCE_TOPLEVEL && s->t && s->t->content)) frame_copy(s, f);   /* something new already: now */
 }
@@ -593,7 +593,7 @@ static struct aurora_output* wlr_output(const char* name, struct aurora_output**
 static void wlr_do_copy(struct wlr_frame* f) {
     struct aurora_output* owner = NULL; struct aurora_output* shown = wlr_output(f->output, &owner);
     struct target t;
-    if (!shown || f->x + f->w > owner->mode_w || f->y + f->h > owner->mode_h || !target_get(f->buffer, f->w, f->h, &t) || f->owner->stopped || !aurora_session_client_visible(wl_resource_get_client(f->resource))) {
+    if (!shown || f->x + f->w > owner->mode_w || f->y + f->h > owner->mode_h || !target_get(f->buffer, f->w, f->h, &t) || f->owner->stopped || !aurora_session_client_visible(wl_resource_get_client(f->resource)) || !may_capture(wl_resource_get_client(f->resource))) {
         wlr_frame_fail(f); return; }
     uint8_t* dst = target_begin(&t);
     for (int32_t row = 0; row < f->h; row++) {

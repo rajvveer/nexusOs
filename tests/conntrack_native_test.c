@@ -8,6 +8,7 @@
 #include <assert.h>
 #define NEXUS_NATIVE64 1
 #include "../arch/x86_64/conntrack.c"
+static struct net test_net = {.ct_next_id = 1}; struct net* net_cur = &test_net;   /* each network namespace tracks its own connections */
 static uint64_t clock_ns = 1000000000ULL;
 static unsigned blocks, draws;
 uint64_t native_clock_ns(void) { return clock_ns; }

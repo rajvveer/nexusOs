@@ -10,6 +10,10 @@ ExecReload=/usr/sbin/avahi-daemon -r
 ReadyPath=/run/avahi-daemon/socket
 RuntimeDirectory=avahi-daemon
 Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user

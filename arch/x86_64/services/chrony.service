@@ -10,6 +10,10 @@ ExecStart=/usr/sbin/chronyd -n -F 0
 PIDFile=/run/chrony/chronyd.pid
 RuntimeDirectory=chrony
 Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user

@@ -11,6 +11,7 @@
 #include "string.h"
 #ifdef NEXUS_NATIVE64
 #include "../arch/x86_64/native.h"
+#include "../arch/x86_64/netns.h"
 #endif
 
 static uint16_t udp_checksum(uint32_t source, uint32_t destination, const uint8_t* bytes, uint16_t length) {
@@ -63,7 +64,7 @@ void udp_handle_packet(uint32_t src_ip, uint32_t dst_ip, const void* data, uint1
     uint16_t payload_len = udp_len - UDP_HEADER_LEN;
     const uint8_t* payload = (const uint8_t*)data + UDP_HEADER_LEN;
 #ifdef NEXUS_NATIVE64
-    if (dst_port == 68 && src_port == 67) { native_dhcp_receive(payload, payload_len); return; } /* kernel DHCP client */
+    if (dst_port == 68 && src_port == 67 && net_cur == &init_net) { native_dhcp_receive(payload, payload_len); return; } /* kernel DHCP client: eth0, the initial namespace (net3b) */
     inet_datagram_receive(src_ip, dst_ip, src_port, dst_port, payload, payload_len);
     return;
 #endif

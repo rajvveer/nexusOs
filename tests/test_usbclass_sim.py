@@ -1,6 +1,7 @@
 """Compile and run the USB class drivers against simulated devices on the host (QEMU has no UAC2, capture-capable
 UAC, UVC or game-controller models): tests/uaudio_sim_test.c (arch/x86_64/uaudio.c), tests/uvc_sim_test.c (uvc.c),
-tests/gamepad_sim_test.c (gamepad.c, xpad.c) when present. UBSan is on; every program must print its PASSED line.
+tests/gamepad_sim_test.c (gamepad.c, xpad.c), tests/usbstor_sim_test.c (usbstorage.c, scsi.c: disks that stop answering,
+leave during a transfer or answer nonsense) when present. UBSan is on; every program must print its PASSED line.
 Usage: python -I tests/test_usbclass_sim.py [NAME ...]"""
 from pathlib import Path
 import subprocess
@@ -10,7 +11,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 ZIG = ROOT / 'tools/zig-x86_64-windows-0.15.2/zig.exe'
 CASES = [('uaudio_sim_test', 'UAUDIO SIMULATOR TESTS PASSED'), ('uvc_sim_test', 'UVC SIMULATOR TESTS PASSED'),
-         ('gamepad_sim_test', 'GAMEPAD SIMULATOR TESTS PASSED'), ('btusb_sim_test', 'BTUSB SIMULATOR TESTS PASSED')]
+         ('gamepad_sim_test', 'GAMEPAD SIMULATOR TESTS PASSED'), ('btusb_sim_test', 'BTUSB SIMULATOR TESTS PASSED'),
+         ('usbstor_sim_test', 'USB STORAGE SIMULATOR TESTS PASSED')]
 wanted = set(sys.argv[1:])
 failed = 0
 with tempfile.TemporaryDirectory(prefix='nexus-classsim-') as directory:

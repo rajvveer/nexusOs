@@ -10,11 +10,13 @@
  *   - Aurora's own Screenshot (/bin/aurora-app, which any program can start) when the user asked for the picture: by the
  *     Print key, or by a key or button pressed in a window of the same process (the panel, or the question that it shows
  *     when another program started it).
- * A program is known by its installed file at the time it connects, without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, without a
- * debugger and in Aurora's own namespaces; it gets pictures only while its session is the active one. While a capture
- * lives longer than a moment the menu bar shows the screen-sharing indicator; clicking it stops every capture (sessions
- * get "stopped"). What this does not cover: a program that already controls the user's other programs or files (the allow
- * list is one of them), and in another user's session the control socket, whose programs Aurora cannot look at. */
+ * A program is known by its installed file when it connects, without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, without a
+ * debugger and in Aurora's own namespaces, and only as long as the very program that made the connection runs there and
+ * nobody got into it (aurora_same_program(), asked again for every picture: the process that connected takes it, not a
+ * child). It gets pictures only while its session is the active one. While a capture lives longer than a moment the menu
+ * bar shows the screen-sharing indicator; clicking it stops every capture (sessions get "stopped"). What this does not
+ * cover: a program that can write the user's files (the allow list is one of them), and in another user's session the
+ * control socket, whose programs Aurora cannot look at. */
 #ifndef AURORA_SCREENCOPY_H
 #define AURORA_SCREENCOPY_H
 #include <stdbool.h>
@@ -44,7 +46,7 @@ bool aurora_screencopy_active(void);                      /* the indicator is sh
 void aurora_screencopy_input(struct wl_client* client);   /* the user pressed a key or a button in a window of this client */
 
 /* ---- who may capture ---- */
-enum aurora_program aurora_screencopy_program(pid_t pid, uid_t uid);   /* ask when the process connects, not later */
+enum aurora_program aurora_screencopy_program(int connection, pid_t pid, uid_t uid);   /* ask when the process connects, not later */
 void aurora_screencopy_permit(pid_t pid);                 /* this process takes a picture for the user (the Print key) */
 bool aurora_screencopy_socket(void);                      /* the control socket is about to give a picture; false: the user stopped it */
 #endif

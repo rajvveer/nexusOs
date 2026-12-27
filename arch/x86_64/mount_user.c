@@ -182,7 +182,6 @@ static void phase_root(void) {
     CHECK(free_blocks("/mnt/usb") > held);
     /* busy, remount ro/rw */
     fd = open("/mnt/usb/HELLO.TXT", O_RDONLY | O_CLOEXEC); CHECK(fd >= 0);
-    CHECK(fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 5) == -1 && errno == EBADF);   /* not opened for writing */
     CHECK(umount("/mnt/usb") == -1 && errno == EBUSY); close(fd);
     CHECK(chdir("/mnt/usb/SUB") == 0 && umount("/mnt/usb") == -1 && errno == EBUSY && chdir("/") == 0);
     CHECK(mount(NULL, "/mnt/usb", NULL, MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) == 0);

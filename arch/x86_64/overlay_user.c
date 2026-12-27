@@ -9,7 +9,9 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -494,23 +496,23 @@ static void userns_caps(void) {
     puts("[64] OVL PASS: user-namespace root over its mapped ids (DAC override, chown, chmod) and not over the host's"); fflush(stdout);
 }
 
-/* 0. the ext4 root's own xattrs (in the inode body): what overlayfs and container image layers rely on */
+/* 0. the ext4 root's own xattrs (in the inode body, a big one in a block of its own): what overlayfs and container image layers rely on */
 static void ext4_xattrs(void) {
-    char f[600], v[300]; snprintf(f, sizeof f, "%s/xattr-file", B); REQUIRE(wr(f, "x") == 0);
+    char f[600], v[300], back[300]; snprintf(f, sizeof f, "%s/xattr-file", B); REQUIRE(wr(f, "x") == 0);
     CHECK(setxattr(f, "user.a", "alpha", 5, 0) == 0 && getxattr(f, "user.a", v, sizeof v) == 5 && !memcmp(v, "alpha", 5));
     CHECK(setxattr(f, "user.a", "beta", 4, XATTR_CREATE) == -1 && errno == EEXIST && setxattr(f, "user.zz", "1", 1, XATTR_REPLACE) == -1 && errno == ENODATA);
     CHECK(setxattr(f, "trusted.overlay.opaque", "y", 1, 0) == 0 && setxattr(f, "user.a", "gamma!", 6, XATTR_REPLACE) == 0 && getxattr(f, "user.a", v, sizeof v) == 6);
     char list[256]; ssize_t n = listxattr(f, list, sizeof list);
     CHECK(n == (ssize_t)(sizeof("user.a") + sizeof("trusted.overlay.opaque")) && getxattr(f, "user.a", v, 2) == -1 && errno == ERANGE);
-    memset(v, 'v', 200); CHECK(setxattr(f, "user.big", v, 200, 0) == -1 && errno == ENOSPC);   /* beyond the inode body: no xattr blocks */
-    CHECK(setxattr(f, "system.posix_acl_access", v, 4, 0) == -1 && errno == EOPNOTSUPP);
+    memset(v, 'v', 200); CHECK(setxattr(f, "user.big", v, 200, 0) == 0 && getxattr(f, "user.big", back, sizeof back) == 200 && !memcmp(v, back, 200) && removexattr(f, "user.big") == 0);
+    CHECK(setxattr(f, "system.posix_acl_access", v, 4, 0) == -1 && errno == EINVAL);   /* not an access control list */
     CHECK(removexattr(f, "trusted.overlay.opaque") == 0 && removexattr(f, "user.a") == 0 && listxattr(f, list, sizeof list) == 0);
     CHECK(removexattr(f, "user.a") == -1 && errno == ENODATA && unlink(f) == 0);
     /* left on the disk for tests/ext4_linux_validator.py (e2fsck, debugfs ea_list): a file and a directory with xattrs */
     unlink("/xattr-keep"); rmdir("/xattr-keep-dir");
     CHECK(wr("/xattr-keep", "kept") == 0 && setxattr("/xattr-keep", "user.keep", "kept-value", 10, 0) == 0 && setxattr("/xattr-keep", "security.selinux", "x", 1, 0) == 0);
     CHECK(mkdir("/xattr-keep-dir", 0755) == 0 && setxattr("/xattr-keep-dir", "trusted.overlay.opaque", "y", 1, 0) == 0);
-    puts("[64] OVL PASS: ext4 root xattrs (inode body: user./trusted., CREATE/REPLACE, list, ERANGE, ENOSPC beyond the body, EOPNOTSUPP for ACLs)"); fflush(stdout);
+    puts("[64] OVL PASS: ext4 root xattrs (inode body: user./trusted., CREATE/REPLACE, list, ERANGE, a big one in its own block, EINVAL for a bad ACL)"); fflush(stdout);
 }
 /* 11. container runtime plumbing: crun/runc re-execute themselves from a sealed memfd copy (fexecve), then check through
  * /proc/self/exe that they run from it (F_GET_SEALS); conmon is a child subreaper. */
@@ -639,13 +641,16 @@ static void runtime_plumbing(void) {
         _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 6);
     }
     CHECK(wait_child(sp) == 0); rmdir(P("pproc"));
-    /* network namespaces share the loopback device, but not each other's loopback services */
+    /* a network namespace has its own loopback (net3b: its own lo, down until brought up, as on Linux): it reaches its
+     * own loopback services, never the host's */
     int lst = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0); struct sockaddr_in la = {.sin_family = AF_INET, .sin_port = htons(5557), .sin_addr.s_addr = htonl(0x7F000001)};
     CHECK(lst >= 0 && bind(lst, (struct sockaddr*)&la, sizeof la) == 0 && listen(lst, 4) == 0);
     pid_t nn = fork();
     if (!nn) {
         if (unshare(CLONE_NEWNET)) _exit(2);
         int c = socket(AF_INET, SOCK_STREAM, 0); if (c < 0) _exit(3);
+        struct ifreq up; memset(&up, 0, sizeof up); strcpy(up.ifr_name, "lo"); up.ifr_flags = IFF_UP;
+        if (ioctl(c, SIOCSIFFLAGS, &up)) _exit(7);
         if (connect(c, (struct sockaddr*)&la, sizeof la) != -1 || errno != ECONNREFUSED) _exit(4);   /* the host's 127.0.0.1:5557 */
         int own = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in oa = la; oa.sin_port = htons(5558);
         if (own < 0 || bind(own, (struct sockaddr*)&oa, sizeof oa) || listen(own, 2)) _exit(5);

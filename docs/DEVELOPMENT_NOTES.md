@@ -813,6 +813,17 @@ device.c, native.h (one block at the end), linker.ld, uefi/bootx64.c, build.py.
   Testers: l2cap 51/62, smp 8/8, rfcomm 11/11. `tests/test_x64_bluetooth.py` (HCI layer); `tests/test_usbclass_sim.py`
   btusb (simulated dongle, fuzzed transfers). signalfd/timerfd come from kabi's tree [wave-2 merge: BlueZ now
   runs on the kernel's own signalfd/timerfd; `tests/bt_shim.c` was dropped after test_x64_bluez passed 6/6 without it].
+- **Bluetooth without a VM**: `python -I tests/test_bt_host.py` compiles the unchanged `bluetooth.c` and `bt_*.c` for the PC
+  (`tests/bt_host_test.c` is the kernel around them, 5 to 30 s, also in `tests/ci.py host`): the `hostile` cases of
+  `bluez_user.c`, two controllers in range of each other (pairing, stored keys, transfers), a device that lies, and lines
+  with damaged packets (`line FIRST COUNT` for more seeds). Objects end at an inaccessible page and are never placed at an
+  old address, so a wrong access names its line. Add a case for a hostile peer to `hostile()` in `bluez_user.c`: both use it.
+- **Bluetooth security rules** (security review 2026-12-24): a socket's BT_SECURITY level is compared with what the link has
+  (`bt_conn_secure`: encryption on, key size known and at least 7 bytes, worth of the key), also while it is connected; the
+  user is asked for every pairing without a comparison that he did not start; a key made without a comparison never replaces
+  a stored one by itself; what a peer can make the kernel keep has a limit (32 channels per link, 256 unread frames per
+  socket, one accepted RFCOMM session per link). After a wait (`bt_conn_security` false) ask again when the link is idle: the
+  attempt that ran may have been somebody else's.
 - **Bluetooth limits**: no SCO/eSCO or ISO (no Bluetooth audio: HFP/A2DP need SCO/ISO + PipeWire), no BNEP, no
   HIDP/uhid (Bluetooth keyboards/mice), no /dev/rfkill, no LE privacy (RPA generation/resolution), legacy advertising/
   scanning only, L2CAP ERTM/streaming answered with basic mode, no RFCOMM TTYs, BR/EDR SMP over CID 7 refused, no
@@ -1163,6 +1174,19 @@ dependencies -- fetch them into the shared package cache when merging); nothing 
   once-a-period stamp. apt-daily's `flock -w` needs POSIX timers (`timer_create`, kabi's posix_timers.c in this wave):
   on a kernel without them apt-daily fires and then fails ("flock: cannot set up timer"); the units test probes the
   kernel and accepts only that failure there. logrotate needed `MAP_POPULATE` (the same memory_map hunk as kabi's).
+- **The sandbox of a system service** (`nexusd_sandbox.c`, included by nexusd.c; before, these settings were read and
+  not applied): `PrivateTmp=`, `ProtectSystem=yes|full|strict`, `ProtectHome=yes|read-only|tmpfs`, `ReadOnlyPaths=`,
+  `ReadWritePaths=`, `InaccessiblePaths=` through a mount namespace of its own for every command of the unit,
+  `CapabilityBoundingSet=` through the bounding set, `NoNewPrivileges=` also for commands with `!`; a command with `+`
+  runs outside. RuntimeDirectory=, StateDirectory=, LogsDirectory= and CacheDirectory= stay writable. A sandbox that
+  cannot be made fails the start (exit status 226, capabilities 218; the unit's journal says why). `/run/nexus/private`
+  (root's, 0700) holds the closed and the empty folder and each unit's own /tmp and /var/tmp, which are deleted when it
+  ended. Under `strict` a service that is root can still make new entries directly in `/`. What nexusd does not do for a
+  Debian unit (`PrivateDevices=`, `RestrictNamespaces=`, `SystemCallFilter=` ...) is named in the journal when the unit
+  starts first: "UNIT: settings that are not applied: ..."; where nexusd is not root (FAT32 roots, `--user`) that is all
+  of it but NoNewPrivileges=. The read-only part needs a kernel that enforces read-only bind mounts (mount.c). In use for
+  nexus-polkitd, nexus-upower, chrony, avahi-daemon and nexus-update-fetch; not for dbus (its set-user-ID launch helper),
+  nexus-diskd (its mounts are for everybody), cron, cups and the units of a session.
 - **Named pipes** (kernel, `arch/x86_64/fifo.c` + pipe.c helpers, a hook in kernel.c's open): `mkfifo` nodes on the
   ext4 root and on tmpfs open as Linux does: O_RDONLY waits for a writer and O_WRONLY for a reader (O_NONBLOCK:
   O_RDONLY at once, O_WRONLY without a reader ENXIO), O_RDWR never waits; the pipe lives while a description is open;
@@ -2458,12 +2482,10 @@ clones, SBX_* env at exec, each seccomp filter install with its executable).
   through them work (this was why Chrome's "Network namespaces" row was red: access(F_OK) on ns/net failed), an open ns file
   keeps its namespace alive and works with `setns(2)` (net/ipc/user/pid, Linux capability rules: a userns root cannot setns
   back into the initial netns; owner-only user entry, not with a CLONE_FS-shared fs). CLONE_NEWNET/NEWIPC in clone/unshare
-  (namespaces.c: refcounted slots owned by a user namespace); a non-initial netns is loopback-only (inet.c `route_check`:
-  connect and sendto/sendmsg get ENETUNREACH, bind of a non-loopback address EADDRNOTAVAIL; sockets created there receive
-  only loopback traffic and their listeners reset non-loopback connections; netlink.c `netlink_admin`/`net_raw_capable`
-  are false there, so raw/packet sockets, TUN/TAP, WireGuard/rtnetlink/nftables changes and net sysctl writes are EPERM). IPC namespaces are trivially isolated (no SysV IPC/mqueue exists). Opening
-  `/proc/PID/fd/N` of a pipe reopens the pipe by access mode (`/dev/stdin` on a pipe). Limits: net/IPC namespaces are
-  per-process (unshare of them from a multithreaded process is EINVAL); netlink dumps still show the host interfaces. Test: `tests/test_x64_nsfs.py` (1+2 CPUs).
+  (namespaces.c: refcounted slots owned by a user namespace); a network namespace has its own stack (last section of
+  this file: "Network namespaces with their own network stack"). IPC namespaces are trivially isolated (no SysV IPC/mqueue exists). Opening
+  `/proc/PID/fd/N` of a pipe reopens the pipe by access mode (`/dev/stdin` on a pipe). Limits: IPC namespaces are
+  per-process (unshare of them from a multithreaded process is EINVAL). Test: `tests/test_x64_nsfs.py` (1+2 CPUs).
 - **Yama** ptrace_scope=1 (ancestor / CAP_SYS_PTRACE / PR_SET_PTRACER), `/proc/sys/kernel/yama/ptrace_scope`.
 - **ASLR (complete).** PIE/ld.so (20 bits, 2 MiB), mmap (28 bits), stack gap, brk gap (level 2), AT_RANDOM;
   `personality(ADDR_NO_RANDOMIZE)`, `/proc/sys/kernel/randomize_va_space`. Test: `tests/test_x64_aslr.py`.
@@ -2604,7 +2626,8 @@ core updates (kernel + Aurora + UEFI loader) come as signed bundles into A/B slo
   NexusOS `xdg-open` kept by dpkg-divert), then the installer settings (user + password via chpasswd -> yescrypt,
   groups sudo/lpadmin/..., host name, time zone, `locale-gen`, e.g. en_US.UTF-8 + hi_IN).
 - **nexusd** (`arch/x86_64/nexusd.c`, `/usr/lib/nexus/nexusd` set-user-ID root on ext4; Aurora stays pid 1 as the user
-  and starts it from `aurora_services.c`; only pid 1 or root may start it): systemd-style units from
+  and starts it from `aurora_services.c`; only pid 1 or root may start it: pid 1 leaves a message in a socket pair that
+  it made itself, which the kernel confirms, and hands it over as fd 3): systemd-style units from
   `/usr/lib/nexus/services` (vendor), `/etc/nexus/services` (admin) and Debian's `/etc|/usr/lib/systemd/system`;
   Requires/Wants/After/Before/Conflicts, templates, drop-ins, Type simple/exec/forking/oneshot/notify (+ReadyPath),
   Restart with doubling backoff and a start limit, User/Group/Environment/RuntimeDirectory..., conditions, session
@@ -6220,7 +6243,9 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   sandboxed/other users' programs); /bin/aurora-app, which every program can start, only when the user asked: the Print
   key, or a key or button pressed in a window of the same process. A program is known by its installed file (path and
   inode) when it connects, without LD_PRELOAD/LD_LIBRARY_PATH/LD_AUDIT, debugger or foreign namespaces, in the active
-  session. A capture session older than 1 s, or a series of socket pictures, shows a purple menu-bar indicator; clicking
+  session, and only while the kernel says that this very program still runs there and nobody got into it
+  (`aurora_same_program`, asked for every picture; so the process that connected must be the one that captures, not a
+  child of it). A capture session older than 1 s, or a series of socket pictures, shows a purple menu-bar indicator; clicking
   it stops every capture (`UI_ACT_CAPTURE_STOP`). Control `capture-windows` (ids + rectangles).
   desktop.c hooks: present() loop end, apply_cached content, role_destroy, shell_action, two host functions.
 - **ScreenCast portal** (Chrome `getDisplayMedia()` works): `nexus_screencast.c` in xdg-desktop-portal-aurora
@@ -6342,9 +6367,20 @@ work. Do not label the whole OS production-ready. No commit is authorized yet.
   (`mount_daemon_silent`); its data stays dirty without an error, and no newer write overtakes the late one (`write_late`).
   A plain umount waits without limit; killed, it leaves the mount and the data. `umount -f` ends the connection at once:
   every waiting call returns an error, also in a mount that is still in use.
+- The same work also has a limit for all answers together (`task_set_daemon_until`): a daemon that is only slow answers each
+  request in time and would still hold everybody up. A mount has a turn of 5 s in each pass of the flusher
+  (`memory_file_sync_daemons`); sync(2) writes the disks first and then asks daemons for 15 s in all, the rest follows in the
+  background (Linux does not wait for FUSE files there); syncfs(2) writes its own mount's files, or the disks.
+- A lazily detached mount with a living daemon is taken down by `flush-fuse` (`mount_reap_daemons`), not by whoever mounts or
+  unmounts something next. One that is still writing keeps its turns, a silent one goes after 5 s with what it did not take.
+- Dirty pages of FUSE files are counted apart (`shmem.c daemon_pages`): they neither slow the writers of the disks down nor
+  count as space on them. Past 10% of RAM a program that stores into a mapping waits for its own daemon
+  (`memory_file_daemon_throttle`). What a connection that has ended did not take is dropped; fsync reports EIO once.
+- A mount without allow_other is its user's alone: others, root included, cause no request there by a name, stat or statfs
+  (`fuse.c may_enter`), and umount2 takes a mount point's full path without a walk through the mount.
 - The kernel knows a daemon's file by its node (nodeid + generation, `fuse.c new_node`), never by the inode number the daemon
   reports. A node keeps its type; attributes with an impossible type or size are EIO. RELEASE is only waited for at umount.
-- `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 14 cases with a time limit each;
+- `tests/test_x64_fuse.py` (`fuse_user.c`, `/bin/fuse64`): daemon and users in one program, 15 cases with a time limit each;
   its daemon has knobs per opcode (hang, delay, error). `--case NAME` runs one of them. Also in `tests/ci.py boot`.
 - The daemon is asked at every open(2), opendir, exec and access(2), with the caller's ids (`mnt_open_file`, `mnt_access`):
   what one user has open or in the page cache says nothing about the next one.
@@ -6560,7 +6596,7 @@ enough for gdb, strace, valgrind, Wine's server and LTP:
 - `/proc/PID/auxv` (owner only; gdb finds AT_ENTRY of position-independent programs there), `TracerPid` and State
   `t (tracing stop)` in /proc/PID/status, State `t` in stat.
 - Tests: `tests/test_x64_ptrace.py WORK [--only smp1,smp2,whpx1,whpx2,ext4] [--kernel debug]` runs `/bin/ptrace64`
-  (`ptrace_user.c`, 32 cases, listed in its header) in the campaign `/nexus/test-ptrace`; LTP: `tests/test_x64_ltp.py WORK LTP
+  (`ptrace_user.c`, 33 cases, listed in its header) in the campaign `/nexus/test-ptrace`; LTP: `tests/test_x64_ltp.py WORK LTP
   --groups ptrace --minimal`; `tests/bench_ipc.py --ptrace --storm N` for the attach storm with timings.
 - **Sleeping threads**: INTERRUPT ends a sleep as a signal does (`signals_interrupt_pending` is also true for a pending trap;
   disk waits go on): the call unwinds, the thread stops on its way to user mode and the call runs again. So `strace -p` and
@@ -6572,6 +6608,9 @@ enough for gdb, strace, valgrind, Wine's server and LTP:
   while the thread is in a stop, it gives one more stop after that one. Under PTRACE_SYSCALL the answer is the stop at the call's
   exit, and the call still runs again, even if the tracer detaches there: whether an INTERRUPT ended it is noted before that stop
   (`trapped` in native_syscall_finish). Without this, `strace -p` ended with Ctrl-C left the program with EINTR from its read.
+- **Orphaned process groups** (Linux kill_orphaned_pgrp): SIGHUP + SIGCONT go to a group with stopped members only from the exit
+  that cuts its last tie to the session (a parent in another group). Before, any exit in a group without such a tie did it: a
+  debugger that had stopped one child lost its whole group when some other child ended (case `hangup`).
 - Limits: interrupted calls show EINTR at the exit stop (no ERESTARTSYS); a seccomp SIGSYS (RET_TRAP) gives no signal stop;
   SYSEMU and SECCOMP_GET_FILTER are EIO; no 32-bit tracees; watchpoints hit by the kernel's own user copies are not reported;
   select, pselect and ppoll go on with the time they wrote back, not with the deadline.
@@ -6584,8 +6623,9 @@ play, edit and save), Alt+F4, the process must end. PASS / CAVEAT (works, the ca
   `--quick` (12 applications, about 15 minutes), `--apps a,b` for some of them, `--offline` with the kept package caches;
   `--batches diag --diag SCRIPT --pkgs "..."` runs a script as root in the session instead. Results: `WORK/<batch>/result.json`,
   `WORK/matrix.md`, screenshots `WORK/<batch>/shots`.
-- Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has;
-  artifacts are checked by size and SHA-256; a rerun names every version that differs from the lock.
+- Reproducible: the script is a caching proxy for apt, Flathub, a Python and an npm index and never refreshes an index it has
+  (the guest's apt takes one whose Valid-Until date has passed); artifacts are checked by size and SHA-256; a rerun names every
+  version that differs from the lock.
 - Matrix (Debian 13 packages, 2026-11-15):
   - PASS: LibreOffice Writer and Calc, Evince, Firefox ESR, Chromium, Thunar, foot, xterm, Mousepad, htop, GIMP, Inkscape, mpv,
     SuperTuxKart, OpenTTD, gcc + make (SQLite), Python + pip (numpy, pandas), Node.js + npm, Rust, Go, OpenJDK Swing, git over
@@ -6644,13 +6684,16 @@ all of them:
   (`fully_visible`).
 - **tmpfs** (`tmpfs.c`): Linux options, swappable pages that are the page cache, links, nodes, all rename flags, xattrs.
   **overlayfs** (`overlay.c`, see its header): whiteouts, opaque directories, copy-up through workdir, userxattr,
-  volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. **ext4 xattrs** live in the inode body (ENOSPC beyond it).
-- **Control groups** (`cgroup.c`): v2 at `/sys/fs/cgroup` with cpu, cpuset, memory, io, pids, freezer, cgroup.kill,
-  namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices` hierarchy Android and older engines use is at
-  `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:` only for tasks in one of its groups). Device
-  access is one question for both (`kernel_device_denied`): v1 rules, then the device programs of the group and its
-  ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is counted while no group has limits or
-  children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
+  volatile, lowerdir+, 64 layers; the upper is ext4 or tmpfs. Their xattrs on ext4 are in the inode body and one block
+  per file (ENOSPC beyond it). A lower file whose data is still only in the page cache goes to its filesystem before it is
+  copied up (`r_settle`): the copy is made from the inode.
+- **Control groups** (`cgroup.c`; io_uring workers count as threads of their process): v2 at `/sys/fs/cgroup` with cpu,
+  cpuset, memory, io, pids, freezer, cgroup.kill, namespaces, delegation and CLONE_INTO_CGROUP; the v1 `devices`
+  hierarchy Android and older engines use is at `/sys/fs/cgroup/devices` (`/proc/PID/cgroup` has a line `1:devices:`
+  only for tasks in one of its groups). `cpu.max` is a budget as on Linux: what a group ran beyond its quota is taken from
+  its next periods, unused quota is kept up to `cpu.max.burst`. Device access is one question for both (`kernel_device_denied`): v1 rules, then
+  the device programs of the group and its ancestors (`bpf.c`: bpf(2) for BPF_PROG_TYPE_CGROUP_DEVICE only). Nothing is
+  counted while no group has limits or children (`cgroup_tracking`, `cgroup_sched_on`, `memcg_on`).
 - **nexusd** puts each unit in `system.slice/UNIT` (cpu, memory, pids and io enabled), delegates `user@UID.service`, and
   removes empty groups when units stop and at power-off.
 - **Android's container** (network-shadow tasks, `task_net_shadow`): real tmpfs, shared `/`, slave copies for apps and
@@ -6658,17 +6701,67 @@ all of them:
   EINVAL, bpf(2) is ENOSYS, and cgroup v1/cpuset/tracefs/configfs/pstore mounts are ENODEV. A cgroup tree under a
   read-only sysfs view answers EROFS before EEXIST.
 
-**Use**: `apt install podman` (or `docker.io`) on an ext4 system, then `podman run --rm --network host alpine echo hi`,
-as root or as the desktop user with /etc/subuid entries. A FAT32 root can run namespaces, tmpfs and overlays, not image
-stores.
+**Use**: `apt install podman` (or `docker.io`) on an ext4 system, then `podman run --rm alpine echo hi` as root (a bridge
+network of its own, `-p 8080:80` publishes a port) or `podman run --rm --network host alpine echo hi` as the desktop user
+with /etc/subuid entries. A FAT32 root can run namespaces, tmpfs and overlays, not image stores.
 
 **Tests**: `tests/test_x64_mntns.py`, `test_x64_overlay.py` (`--disks fat,ext4`) and `test_x64_cgroup.py` (kernel
 campaigns, 1 and 2 CPUs, every page reclaimed at the end; `mntns_user.c android_sequence()` replays the Android
 launcher, init, apexd, vold and zygote); with real programs from Debian `tests/test_x64_containers.py` (podman as root
-and as user, builds, nginx, `--phase docker`) and `tests/test_x64_appimage.py` (AppImage, Flatpak), pinned in
+and as user, builds, nginx, a bridge network with a published port, `--phase docker` with docker0) and `tests/test_x64_appimage.py` (AppImage, Flatpak), pinned in
 `tests/containers.lock`.
 
-**Limits**: network namespaces have only a loopback, so containers use the host's network and `flatpak run` stops where
-bubblewrap sets up the loopback; `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no xattr blocks
-on ext4, no redirect_dir, metacopy, index, idmapped mounts or NFS export in overlayfs; open directories below a mount
-that is moved (MS_MOVE) keep their old names.
+**Limits**: `podman run --privileged` fails (the kernel's /dev nodes refuse chmod); no redirect_dir, metacopy, index or NFS
+export in overlayfs; no idmapped mounts, MOVE_MOUNT_BENEATH or MOVE_MOUNT_SET_GROUP (EINVAL), and umount2 with MNT_EXPIRE
+always answers EAGAIN; open directories below a mount that is moved (MS_MOVE) keep their old names.
+
+## Network namespaces with their own network stack: veth, bridges, forwarding between them (2026-12-24)
+
+- **What a namespace has** (`arch/x86_64/netns.h`, `netns.c`: `struct net`): interfaces with their own `lo` and index
+  numbers, IPv4/IPv6 addresses, routing tables, rules, PMTU/redirect caches, neighbours, inet sockets and ports, TCP
+  connections (`kernel/tcp.c`), conntrack, the nf_tables ruleset and the `net.*` sysctls. eth0, Wi-Fi, the kernel's DHCP
+  and DHCPv6 clients with resolv.conf, the paths in `kernel/ip.c`/`arp.c` and the `nexus/*` sysctls belong to the initial
+  namespace, which behaves as before. A new namespace's `lo` is down without an address (connect: ENETUNREACH) and gets
+  127.0.0.1 and ::1 when it is brought up; an address for its veth comes from ip/netlink or a DHCP client running in it.
+- **How the code works with it**: everything is written against `net_cur`; what used to be a global list (`netdevs`,
+  `routes`, `neighbours`, `sysctl_*`, the lists in inet.c, tcp.c, conntrack.c, nft.c) is a macro over its fields.
+  `net_cur` belongs to the big kernel lock like the active address space: a lock acquisition restores it from the task
+  (`netns_activate(task->net_ctx)`, else the task's own namespace), `net_enter`/`net_leave` change it for a call on a
+  socket or for a received frame. Timers, TCP batches and pollers visit every namespace with `netns_foreach`. Code that
+  needs eth0 from an arbitrary context uses `init_net`. New per-namespace state goes into `struct net` (or hangs off it)
+  and is freed in `netns_destroy`; allocate it with `net_alloc` (network memory, not charged to the process).
+- **Threads, not processes**, are in a network namespace (`task->net_slot`, as Linux's nsproxy): clone, unshare and setns
+  change the calling thread, also in a process with several threads (Go programs do that); io_uring workers take the
+  namespace of the task that made the ring. References: threads, open `/proc/PID/ns/net` files, sockets. The last one
+  removes the namespace with its interfaces (and the other end of its veths), at once or from the next network poll.
+- **rtnetlink** acts on the namespace the socket was made in. Kinds `veth` (peer in another namespace with
+  IFLA_NET_NS_FD/PID) and `bridge` (learning, ageing, flooding, its own IP address); IFLA_NET_NS_* moves an interface
+  (it arrives down, without addresses; `lo`, eth0, Wi-Fi and bridges stay where they are), IFLA_MASTER puts it into a
+  bridge, RTM_GETNSID. By hand: `ip link add v0 type veth peer name eth0 netns PID`, `ip link add br0 type bridge`,
+  `ip link set v0 master br0 up`, then forwarding and NAT with `sysctl net.ipv4.ip_forward=1` and nft
+  (masquerade, dnat at prerouting and output) as between any two interfaces.
+- **Frames between namespaces** (`veth.c`) and on the `lo` of a namespace other than the initial one wait in one bounded
+  queue (`netns_backlog_poll`); like the loopback ring of `kernel/ip.c` it is emptied when the sending thread leaves its
+  system call or waits (`task_loopback_deliver`, `inet_wait`), so a round trip needs no timer tick.
+- **Rights** are judged against the user namespace that owns the network namespace: CAP_NET_ADMIN (links, addresses,
+  routes, nft, sysctls, TUN/TAP), CAP_NET_RAW, CAP_NET_BIND_SERVICE; making an interface in, or moving one to, another
+  namespace needs CAP_NET_ADMIN over that one too. So bubblewrap, a sandbox or a container configures its own network
+  without any right over the host's.
+- **Android** keeps running in the initial namespace: `PR_NEXUS_NET_SHADOW` (its netd sees the settings it made, the
+  host's stay) applies to that namespace only. A shadowed process that unshares gets a real stack of its own and still
+  cannot put an interface into the host's.
+- **iptables-nft**: the `match`/`target` expressions of nf_tables with Linux's xt layouts, for the extensions docker's
+  firewall uses: addrtype, conntrack, state, comment, tcp, udp, MASQUERADE, DNAT, SNAT. Others are refused at load.
+- **Also changed for everybody**: a FIFO reader opened while a writer existed gets POLLHUP when the last writer leaves
+  (only a non-blocking reader opened without a writer has to wait for one); PACKET_VNET_HDR and larger TPACKET rings,
+  SO_NO_CHECK, SO_RCVTIMEO/SO_SNDTIMEO on netlink sockets, route dumps in Linux's order, `route_localnet`, the signal
+  masks in `/proc/PID/status`; a WireGuard datagram waits for the neighbour entry of its peer instead of being dropped. A bind mount of
+  `/proc/PID/ns/net` (`ip netns add NAME`) keeps the namespace alive without a process (`proc_pin_retain`).
+- **Tests**: `tests/test_x64_netns.py WORK --phase core --smp 1,2` (kernel campaign `/nexus/test-netns`,
+  `netns_user.c`: own lo, one port in three namespaces, bridge and veths, ping, 1 MiB TCP and UDP both ways, routing
+  only with ip_forward, sysctls, a socket that keeps its namespace, rights, hostile netlink input, Android's shadow,
+  io_uring workers, 40 namespaces; the kernel compares its page count), `--phase tools --net-cache DIR` (Debian's iproute2
+  and nftables: `ip netns`, NAT out, DNAT in from the host), host side `tests/test_native_network.py`.
+- **Limits**: no br_netfilter, VLAN filtering, STP or hairpin on bridges; no macvlan, ipvlan, vxlan; `/proc/net/snmp` and
+  `/sys/class/net` are the same in every namespace, abstract UNIX socket names are shared by all of them; a WireGuard
+  device's UDP side follows the device when it moves.

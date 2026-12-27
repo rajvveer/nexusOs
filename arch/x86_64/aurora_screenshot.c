@@ -502,11 +502,10 @@ int aurora_screenshot_main(int argc, char** argv) {
     displays_load();   /* the primary display; mirrors */
     const char* from = getenv(FROM);
     if (!permitted()) { if (from) { say("FAILED no permission to see the screen"); return 2; } wl_display_disconnect(wd); return AURORA_SCREENSHOT_ASK; }
-    if (from && !strcmp(from, "panel")) { pid_t child = fork(); if (child > 0) _exit(0); }   /* the panel is closed: for the desktop its process ends here, not after the recording */
     if (!strcmp(mode, "record")) return record(seconds, out);
     if (!strcmp(mode, "screen")) return screens(clipboard, out);
     int x = 0, y = 0, w = 0, h = 0, which = -1; char window[64] = "";
-    if (!overlay(!strcmp(mode, "window"), &which, &x, &y, &w, &h, window, sizeof(window))) { say("CANCELLED"); return 1; }
+    if (!overlay(!strcmp(mode, "window"), &which, &x, &y, &w, &h, window, sizeof(window))) { say("CANCELLED"); return from ? 0 : 1; }   /* (from the panel nobody waits for an answer) */
     if (window[0]) { struct image win = {0}; if (!grab_window(window, &win)) { say("FAILED window %s", window); return 2; } return deliver(&win, clipboard, out, "window"); }
     const struct image* full = &ovs[which].im;
     if (ov_count > 1 || ovs[which].out->x || ovs[which].out->y) say("REGION display=%s x=%d y=%d w=%d h=%d", ovs[which].out->name, x, y, w, h);
@@ -520,6 +519,7 @@ enum { MODE = 1, TARGET, GO, DENY, ALLOW };
 /* The user pressed a button in a window of this process, so this process may see the screen: it becomes the tool. */
 static void take(char** args, const char* from) {
     setenv(FROM, from, 1); aurora_child_disconnect(); usleep(400000);   /* the window is gone from the screen first */
+    struct wl_display* d = wl_display_connect(NULL); if (d) { wl_display_roundtrip(d); wl_display_disconnect(d); }   /* and Aurora knows who closed it (viewer_gone()) before another program runs here */
     execv("/bin/aurora-app", args); say("FAILED to start: %s", strerror(errno)); _exit(2);
 }
 static const struct { const char *name, *detail, *option; int glyph; } modes[] = {

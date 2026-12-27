@@ -71,7 +71,8 @@ struct cgroup {
     /* cpu */
     uint32_t weight; bool idle; uint64_t quota, period, burst;
     uint64_t vruntime, child_min;
-    uint64_t period_start, period_used, nr_periods, nr_throttled, throttled_ns, throttle_since; bool throttled, period_active;
+    uint64_t period_start, nr_periods, nr_throttled, throttled_ns, throttle_since; bool throttled, period_active;
+    int64_t runtime;                                 /* what is left of cpu.max: below 0 the group ran past it and pays that back first */
     /* memory (pages), hierarchical counters */
     uint64_t mem_usage, mem_peak, mem_kind[4], swap_usage, swap_peak;
     uint64_t mem_min, mem_low, mem_high, mem_max, swap_max, swap_high;
@@ -679,7 +680,7 @@ static int write_subtree(struct cgroup* cg, const char* text) {
     sched_lock();   /* the throttle and clock state is the scheduler's */
     uint64_t base = sched_group(cg)->child_min;
     for (struct cgroup* c = cg->children; c; c = c->sibling) {   /* children start with the controllers' defaults */
-        if (enable & (1u << CT_CPU)) { c->vruntime = c->child_min = base; c->period_start = native_clock_ns(); c->period_used = 0; c->throttled = false; }
+        if (enable & (1u << CT_CPU)) { c->vruntime = c->child_min = base; c->period_start = native_clock_ns(); c->runtime = c->quota == NOLIMIT ? 0 : (int64_t)c->quota; c->throttled = false; }
     }
     for (struct cgroup* c = cg->children; c; c = c->sibling) {
         if (enable & (1u << CT_CPU)) cpu_users++;
@@ -762,10 +763,10 @@ static int write_cpu_max(struct cgroup* cg, const char* text) {
     p = skip_space(p);
     if (!line_end(p)) { if (parse_u64(&p, &period) || !line_end(p)) return -22; }
     if (period < 1000 || period > 1000000) return -22;                 /* Linux: 1 ms .. 1 s */
-    if (quota != NOLIMIT && (quota < 1000 || quota > (1ULL << 44))) return -22;
+    if (quota != NOLIMIT && (quota < 1000 || quota > (1ULL << 44) || quota * 1000 < cg->burst)) return -22;
     sched_lock();   /* cgroup_account runs under it on every CPU: no throttle may land after the limit is lifted */
     cg->quota = quota == NOLIMIT ? NOLIMIT : quota * 1000; cg->period = period * 1000;
-    cg->period_start = native_clock_ns(); cg->period_used = 0;
+    cg->period_start = native_clock_ns(); cg->runtime = quota == NOLIMIT ? 0 : (int64_t)cg->quota;
     if (cg->throttled) { cg->throttled_ns += native_clock_ns() - cg->throttle_since; cg->throttled = false; smp_wake_idle(); }
     sched_unlock();
     return 0;
@@ -1061,13 +1062,16 @@ int cgroup_proc_cgroups(char* out, unsigned capacity) {
 
 /* ---- cpu: accounting, group pick, bandwidth ---- */
 static uint64_t group_weight(const struct cgroup* cg) { return cg->idle ? 3 : (uint64_t)cg->weight * 1024 / 100; }
+/* Each period adds the quota (Linux __refill_cfs_bandwidth_runtime): what was left counts up to cpu.max.burst, and a group that ran past its quota,
+ * because the tick that should have stopped it came late, stays throttled until the new quotas have paid for that. */
 static void new_period(struct cgroup* cg, uint64_t now) {
     if (now < cg->period_start + cg->period) return;
-    uint64_t periods = (now - cg->period_start) / cg->period;
+    uint64_t periods = (now - cg->period_start) / cg->period; int64_t most = (int64_t)(cg->quota + cg->burst);
     cg->period_start += periods * cg->period;
     if (cg->period_active) cg->nr_periods++;
-    cg->period_active = false; cg->period_used = 0;
-    if (cg->throttled) { cg->throttled = false; cg->throttled_ns += now - cg->throttle_since; }
+    cg->period_active = false;
+    cg->runtime = cg->runtime >= most || periods > (uint64_t)(most - cg->runtime) / cg->quota ? most : cg->runtime + (int64_t)(periods * cg->quota);
+    if (cg->throttled && cg->runtime > 0) { cg->throttled = false; cg->throttled_ns += now - cg->throttle_since; }
 }
 uint64_t cgroup_account(struct cgroup* cg, uint64_t ns, uint64_t weight) {
     (void)weight;
@@ -1080,8 +1084,8 @@ uint64_t cgroup_account(struct cgroup* cg, uint64_t ns, uint64_t weight) {
         if (g->quota == NOLIMIT) continue;
         if (!now) now = native_clock_ns();
         new_period(g, now);
-        g->period_active = true; g->period_used += ns;
-        if (!g->throttled && g->period_used >= g->quota + g->burst) {
+        g->period_active = true; g->runtime -= (int64_t)ns;
+        if (!g->throttled && g->runtime <= 0) {
             g->throttled = true; g->nr_throttled++; g->throttle_since = now;
             if (!deadline || g->period_start + g->period < deadline) deadline = g->period_start + g->period;
         }
@@ -1094,7 +1098,7 @@ bool cgroup_sched_throttled(struct cgroup* cg, uint64_t ran) {
         if (g->throttled) return true;
         uint64_t now = native_clock_ns();
         if (now >= g->period_start + g->period) continue;   /* a new period: the quota is back */
-        if (g->period_used + ran >= g->quota + g->burst) return true;
+        if (g->runtime <= (int64_t)ran) return true;
     }
     return false;
 }
@@ -1105,8 +1109,9 @@ void cgroup_cpu_expire(uint64_t now) {
     for (unsigned id = 1; id < CG_MAX; id++) {
         struct cgroup* g = table[id];
         if (!g || g->removed || g->quota == NOLIMIT || !controller_on(g, CT_CPU)) continue;
-        if (g->throttled && now >= g->period_start + g->period) { new_period(g, now); woke = true; }
-        else if (g->throttled && (!next || g->period_start + g->period < next)) next = g->period_start + g->period;
+        if (!g->throttled) continue;
+        new_period(g, now); if (!g->throttled) { woke = true; continue; }
+        if (!next || g->period_start + g->period < next) next = g->period_start + g->period;
     }
     if (woke) smp_wake_idle();
     sched_unlock();

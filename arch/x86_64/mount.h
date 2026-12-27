@@ -128,6 +128,7 @@ struct mount {                         /* (what lookups and propagation read of 
     unsigned pins, syncers;            /* superblocks: path operations and syncs inside the driver right now */
     uint64_t lock_flags;               /* MS_RDONLY/NOSUID/NODEV/NOEXEC that a locked mount may not drop */
     struct pid_namespace* pid_view;    /* cont3: proc mounted in a non-initial pid namespace shows that one (retained; proc.c) */
+    uint32_t ns_pin;                   /* a bind of /proc/PID/ns/{net,ipc} holds that namespace (proc.c proc_pin_namespace) */
 };
 struct mount* mount_superblock(struct mount* m);   /* the filesystem instance an entry shows (itself for a superblock) */
 void mount_freeze_device(struct block_device* dev, bool freeze);   /* dm suspend/resume: mounts on dev wait / go on */

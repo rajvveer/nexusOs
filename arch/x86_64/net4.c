@@ -72,13 +72,16 @@ void ip4_hold_poll(uint64_t now) {
             memcpy(hold[i].frame, mac.addr, 6);
             net_send_packet(netdev_eth0->hw, hold[i].frame, (uint16_t)hold[i].length);
             hold_drop(i);
-        } else if (now - hold[i].since > HOLD_NS) { hold_drop(i); if (netdev_eth0) netdev_eth0->stats.tx_dropped++; }
+        } else if (now > hold[i].since && now - hold[i].since > HOLD_NS) {   /* (a timer of this pass may have added it) */
+            hold_drop(i); if (netdev_eth0) netdev_eth0->stats.tx_dropped++;
+        }
     }
     reasm_expire(now);
 }
 /* Hand one complete IPv4 packet to its interface. */
 static int transmit(struct netdev* dev, const struct ip6a* nexthop, bool broadcast, const uint8_t* packet, unsigned length) {
     uint32_t dst = be32(packet + 16);
+    if (dev == netdev_lo && net_cur != &init_net) return netns_loopback_queue(packet, length, ETH_TYPE_IPV4);   /* net3b */
     if (dev == netdev_lo) {
         int result = ip_loopback_queue(packet, (uint16_t)length);
         if (!result) { netdev_lo->stats.tx_packets++; netdev_lo->stats.tx_bytes += length; netdev_lo->stats.rx_packets++; netdev_lo->stats.rx_bytes += length; }
@@ -112,12 +115,14 @@ static int transmit(struct netdev* dev, const struct ip6a* nexthop, bool broadca
     return net_send_packet(dev->hw, frame, (uint16_t)(ETH_HEADER_LEN + length)) == 0 ? 0 : -11;
 }
 /* LOCAL_OUT / POSTROUTING on the packet being built (writable: NAT may rewrite it) */
-static int filter_out(uint8_t* packet, unsigned length, struct netdev* out, uint32_t mark, uint8_t hook) {
+/* net3b: the packet's mark lives on from OUTPUT to POSTROUTING as skb->mark does (netavark marks a localhost
+ * port-forward connection at OUTPUT - `meta mark set ... | 0x2000` - and masquerades it at POSTROUTING by that mark) */
+static int filter_out(uint8_t* packet, unsigned length, struct netdev* out, uint32_t* mark, uint8_t hook) {
     if (!nf_active() && !nf_nat_active()) return NF_ACCEPT;
-    struct nf_packet p = {.family = AF_INET, .hook = hook, .data = packet, .writable = packet, .length = length, .out = out, .mark = mark};
+    struct nf_packet p = {.family = AF_INET, .hook = hook, .data = packet, .writable = packet, .length = length, .out = out, .mark = *mark};
     unsigned ihl = (packet[0] & 15) * 4u;
     p.l4_proto = packet[9]; p.l4_offset = ihl; p.fragment = (be16(packet + 6) & 0x1FFF) != 0;
-    return nf_hook(&p);
+    int verdict = nf_hook(&p); *mark = p.mark; return verdict;
 }
 int ip4_transmit(struct netdev* dev, const struct ip6a* nexthop, const uint8_t* packet, unsigned length) {   /* forward.c */
     return transmit(dev, nexthop, false, packet, length);
@@ -190,7 +195,7 @@ int ip4_output(uint32_t src, uint32_t dst, uint8_t protocol, const void* payload
         header(packet, src, dst, protocol, total, id, df ? 0x4000 : 0, ttl, tos);
         if (length) memcpy(packet + 20, payload, length);
     }
-    int result = filter_out(packet, total, dev, mark, NF_INET_LOCAL_OUT);
+    int result = filter_out(packet, total, dev, &mark, NF_INET_LOCAL_OUT);
     if (result == NF_ACCEPT && be32(packet + 16) != dst) {   /* destination NAT at OUTPUT: route the new destination */
         dst = be32(packet + 16); nexthop = ip6a_from4(dst); multicast = (dst >> 28) == 14; broadcast = dst == 0xFFFFFFFFU;
         if (netdev_v4_local(dst)) { dev = netdev_lo; mtu = 1500; }
@@ -200,7 +205,7 @@ int ip4_output(uint32_t src, uint32_t dst, uint8_t protocol, const void* payload
             else { dev = rr.type == RTN_LOCAL ? netdev_lo : rr.dev; nexthop = rr.nexthop; mtu = dev == netdev_lo ? 1500 : rr.mtu; }
         }
     }
-    if (result == NF_ACCEPT) result = filter_out(packet, total, dev, mark, NF_INET_POST_ROUTING);
+    if (result == NF_ACCEPT) result = filter_out(packet, total, dev, &mark, NF_INET_POST_ROUTING);
     src = be32(packet + 12); dst = be32(packet + 16);   /* (source NAT): the fragments below carry the final addresses */
     if (result != NF_ACCEPT) { if (packet != small) arena_free((uint64_t)packet, total); ip4_counters.out_discards++; return -1; }
     /* IP_MULTICAST_LOOP (on by default for sockets): local members get a copy, as if it arrived on `dev` */
@@ -281,17 +286,20 @@ struct reasm {
     struct fragment* fragments;
     uint64_t expires_ns;
     struct netdev* dev;                   /* where the first piece arrived (a reference) */
+    struct net* net;                      /* net3b: datagrams are reassembled per namespace */
 };
 static struct reasm queues[REASM_QUEUES];
 static unsigned reasm_bytes, reasm_open;
 static void reasm_free(struct reasm* q) {
     while (q->fragments) { struct fragment* f = q->fragments; q->fragments = f->next; reasm_bytes -= sizeof(*f) + f->length; net_free(f, sizeof(*f) + f->length); }
-    if (q->dev) netdev_release(q->dev);
-    q->dev = NULL; q->used = false; reasm_open--;
+    if (q->dev) { netdev_release(q->dev); q->dev = NULL; }
+    q->net = NULL; q->used = false; reasm_open--;
 }
-static void reasm_expire(uint64_t now) {   /* (ip4_hold_poll) */
+static void reasm_expire(uint64_t now) {   /* (ip4_hold_poll; every namespace's) */
     for (unsigned i = 0; reasm_open && i < REASM_QUEUES; i++) if (queues[i].used && (queues[i].expires_ns <= now || (queues[i].dev && !queues[i].dev->present))) reasm_free(&queues[i]);
 }
+/* net3b: a namespace going away (netns.c): its incomplete datagrams go (the next namespace may get its address). */
+void ip4_destroy_net(void) { for (unsigned i = 0; i < REASM_QUEUES; i++) if (queues[i].used && queues[i].net == net_cur) reasm_free(&queues[i]); }
 void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
     const uint8_t* p = data; unsigned ihl = (p[0] & 15) * 4u;
     uint16_t field = be16(p + 6); unsigned offset = (field & 0x1FFF) * 8u, part = length - ihl; bool more = (field & 0x2000) != 0;
@@ -305,13 +313,13 @@ void ip4_fragment_input(const void* data, unsigned length, bool loopback) {
         struct reasm* c = &queues[i];
         if (c->used && c->expires_ns <= now) reasm_free(c);
         if (!c->used) { if (!spare) spare = c; continue; }
-        if (c->src == src && c->dst == dst && c->id == id && c->protocol == protocol) { q = c; break; }
+        if (c->src == src && c->dst == dst && c->id == id && c->protocol == protocol && c->net == net_cur) { q = c; break; }
         if (!oldest || c->expires_ns < oldest->expires_ns) oldest = c;
     }
     if (!q) {
         if (!spare) { reasm_free(oldest); spare = oldest; }   /* evict the oldest incomplete datagram */
         q = spare; memset(q, 0, sizeof(*q)); q->used = true; q->src = src; q->dst = dst; q->id = id; q->protocol = protocol;
-        q->expires_ns = now + 30000000000ULL; q->dev = netdev_rx_current; if (q->dev) netdev_retain(q->dev);
+        q->expires_ns = now + 30000000000ULL; q->net = net_cur; q->dev = netdev_rx_current; if (q->dev) netdev_retain(q->dev);
         reasm_open++;
     }
     if (q->bad) return;
@@ -360,7 +368,7 @@ bool ip4_local_deliver_hook(const void* data, unsigned length, int loopback) {
     /* loopback: 1 the loopback device, 2 a multicast loop copy, 3 PREROUTING already done (forward.c ingress),
      * 4 every hook done (a packet INPUT NAT rewrote, delivered again) */
     struct netdev* in = loopback == 1 ? netdev_lo : netdev_rx_current ? netdev_rx_current : netdev_eth0;
-    bool dhcp = p[9] == IPPROTO_UDP && length >= ihl + 8 && be16(p + ihl) == 67 && be16(p + ihl + 2) == 68;
+    bool dhcp = net_cur == &init_net && p[9] == IPPROTO_UDP && length >= ihl + 8 && be16(p + ihl) == 67 && be16(p + ihl + 2) == 68;
     bool nat = nf_nat_active();
     if ((nf_active() || nat) && !dhcp && loopback != 4) {
         uint8_t* copy = NULL;

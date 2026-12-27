@@ -61,12 +61,27 @@ static void opening(const char* home) {
     int before = h_starts; if (mkfifo("pipe", 0600)) { assert(errno == EPERM || errno == EOPNOTSUPP); return; }        /* FAT32 has no pipes */
     h_key(XKB_KEY_F5, 0); h_press_twice(ITEM_OF("pipe")); assert(h_starts == before && message_bad); assert(!unlink("pipe")); h_key(XKB_KEY_F5, 0);
 }
-int main(void) {
-    char user[] = "/tmp/files-XXXXXX", home[64]; assert(mkdtemp(user) && !setenv("HOME", user, 1) && !unsetenv("XDG_DATA_HOME") && !chdir(user) && !mkdir("here", 0700) && !chdir("here"));
+static bool holds(const char* path, const char* text) { char got[64] = ""; int fd = open(path, O_RDONLY); assert(fd >= 0); ssize_t n = read(fd, got, sizeof(got) - 1); close(fd); return n >= 0 && !strcmp(got, text); }
+/* An archive is written to a new file: a link that came with an unpacked folder, under the name that the unfinished archive
+ * once had, does not lead tar (this program stands in for it, main) into another file of the user. */
+static void compressing(void) {
+    if (symlink("/sbin/init", "../tar")) { assert(errno == EPERM || errno == EOPNOTSUPP); return; }        /* FAT32 has no links */
+    put("kept", "the user's own"); assert(!symlink("kept", ".nexus-archive.part") && !setenv("PATH", getenv("HOME"), 1));
+    h_key(XKB_KEY_F5, 0); h_press(ITEM_OF("alpha")); int n; char** list = marked_paths(&n); assert(n == 1); job_start(WORK_COMPRESS, list, n, folder); h_settle(!job.kind);
+    assert(!message_bad && named("alpha.tar.gz") >= 0 && holds("alpha.tar.gz", "archive of alpha\n") && holds("kept", "the user's own"));
+    struct stat st; assert(!lstat(".nexus-archive.part", &st) && S_ISLNK(st.st_mode) && !lstat("alpha.tar.gz", &st) && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0644);
+    DIR* d = opendir("."); assert(d); for (struct dirent* e; (e = readdir(d));) assert(strncmp(e->d_name, ".nexus-archive-", 15)); closedir(d);        /* nothing unfinished is left */
+    assert(!unlink("kept") && !unlink(".nexus-archive.part") && !unlink("alpha.tar.gz") && !unlink("../tar")); h_key(XKB_KEY_F5, 0);
+}
+int main(int argc, char** argv) {
+    if (argc == 5 && !strcmp(argv[0], "tar")) {        /* tar -czf ARCHIVE -- NAME, for compressing() */
+        int fd = strcmp(argv[2], "-") ? open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, 0600) : 1; return dprintf(fd, "archive of %s\n", argv[4]) < 0;
+    }
+    umask(022); char user[] = "/tmp/files-XXXXXX", home[64]; assert(mkdtemp(user) && !setenv("HOME", user, 1) && !unsetenv("XDG_DATA_HOME") && !chdir(user) && !mkdir("here", 0700) && !chdir("here"));
     snprintf(home, sizeof(home), "%s/here", user);       /* the user's own folder gets Documents, Pictures, ... on its own */
     assert(!mkdir("zebra", 0700) && !mkdir("B side", 0700)); put("alpha", "hello");
     assert(files_app_open(home) >= 0); h_frame();
-    navigation(home); searching(); changes(home); opening(home);
+    navigation(home); searching(); changes(home); opening(home); compressing();
     h_press(UI_ID(VIEW, 1)); assert(view == 1); h_frame(); h_press(ITEM_OF("zebra")); assert(marked_count() == 1); h_press(UI_ID(VIEW, 0));
     host_close(); puts("AURORA FILE HISTORY PASSED"); fflush(stdout); return 0;
 }

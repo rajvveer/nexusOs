@@ -54,7 +54,7 @@ bool ext4_dev_readonly(void) { return x4m_part && x4m_part->dev->read_only; }
 
 /* ---- a mount starts from nothing: no cached block, no transaction, no name, no deferred free of an earlier one ---- */
 static void x4m_reset(void) {
-    if (groups) { arena_free((uint64_t)groups, x4m_group_bytes); groups = NULL; }
+    if (groups) { arena_free((uint64_t)groups, x4m_group_bytes); ext4.mount_pages -= (x4m_group_bytes + 4095) / 4096; groups = NULL; }
     if (dcache) memset(dcache, 0, (uint64_t)DCACHE_SLOTS * sizeof(struct dentry));
     pfree_count = 0; quarantine_count = quarantine_committed = 0; orphan_head_cache = 0; fail_logged = false;
     if (buffers) {

@@ -832,9 +832,11 @@ static struct mount* new_entry(void) {
     struct mount* m = (void*)arena_alloc(sizeof(*m)); if (!m) return NULL;
     memset(m, 0, sizeof(*m)); m->id = new_id(); m->owner = ~0U; return m;
 }
+void proc_pin_retain(uint32_t pin); void proc_pin_release(uint32_t pin); uint32_t proc_pin_namespace(const char* path, char* out);   /* proc.c */
 static void entry_free(struct mount* m) {
     if (id_cache[m->id & 255] == m) id_cache[m->id & 255] = NULL;
     if (m->pid_view) pid_namespace_release(m->pid_view);   /* Linux: the procfs instance's pid namespace */
+    proc_pin_release(m->ns_pin);
     if (m->part) { if (m->part->holders) m->part->holders--; block_put(m->part->dev); }
     arena_free((uint64_t)m, sizeof(*m));
 }
@@ -846,6 +848,7 @@ static struct mount* clone_entry(const struct mount* from) {
     if (from->ops && !from->bound && !from->virtual_mount) { c->bound = (struct mount*)from; c->subdir[0] = 0; c->sb = NULL; }
     if (c->bound) c->bound->sb_users++;
     if (c->pid_view) pid_namespace_retain(c->pid_view);
+    proc_pin_retain(c->ns_pin);
     return c;
 }
 static void link_before(struct mnt_namespace* ns, struct mount* m, struct mount* next) {   /* next: NULL = at the end */
@@ -1284,6 +1287,7 @@ static struct mount* bind_entry(const char* source, struct mount* from, uint64_t
                 m->dev_number = !strncmp(inner, "/proc", 5) ? 7 : cgroupfs_path(inner) ? CGROUP_DEV : !strncmp(inner, "/sys", 4) ? 12 : 9;
                 m->flags = from->flags;
                 if ((m->pid_view = from->pid_view)) pid_namespace_retain(m->pid_view);
+                char pinned[64]; if (!directory && (m->ns_pin = proc_pin_namespace(source, pinned))) strcpy(inner, pinned);   /* the namespace itself, not the task */
             } else {
                 struct mount* fs = from->ops ? mount_superblock(from) : NULL;
                 if (fs) { m->bound = fs; m->ops = fs->ops; m->dev_number = fs->dev_number; fs->sb_users++; strcpy(m->type, fs->type); strcpy(m->options, fs->options); }
@@ -1885,7 +1889,7 @@ int64_t mnt_vfs_call(struct registers* r) {
         struct open_file* f = kernel_file(r->rdi); if (!f) return -9;
         fat32_file_t* disk = kernel_file_disk(f); if (!disk) return -19;
         if ((int64_t)r->rdx < 0 || (int64_t)r->r10 <= 0) return -22;
-        if (!(fd_status_flags(f) & 3)) return -9;   /* as on the root (vfs.c do_fallocate): opened for writing, which O_PATH never is */
+        if (!(fd_status_flags(f) & 3)) return -9;   /* only through a descriptor open for writing (O_PATH: no bits), as do_fallocate in vfs.c */
         if (!(r->rsi & 1) && r->rdx + r->r10 > task_file_size_limit()) { task_thread_signal(0, (int32_t)task_visible_pid(task_tid()), 25); return -27; }   /* RLIMIT_FSIZE */
         if (disk->is_dir) return -21;
         struct mount* m = enter(disk->mount); if (!m) return -5;

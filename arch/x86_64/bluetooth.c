@@ -466,8 +466,8 @@ static void encryption_on(struct bt_conn* c, unsigned size) {
         return;
     }
     uint8_t level = acl_level(c); c->encrypted = true;
-    if (c->authenticated && c->pending_sec > c->sec_level) c->sec_level = c->pending_sec;
-    if (c->sec_level > level || (c->authenticated && c->sec_level < SEC_MEDIUM)) c->sec_level = level;
+    if (c->link_key_known) c->authenticated = true;                        /* encryption implies authentication, also where the peer started both (Linux): the link has what its key is worth */
+    if (c->authenticated || c->sec_level > level) c->sec_level = level;
     bt_conn_security_changed(c, 0);
 }
 static void key_size_done(struct bt_dev* d, struct bt_cmd* cmd, int status, const uint8_t* rp, unsigned rlen) {   /* {status, handle, size}; no answer counts as 0 (Linux) */

@@ -7,6 +7,10 @@ After=dbus.service
 [Service]
 ExecStart=/usr/libexec/nexus-upowerd
 Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
 
 [Install]
 WantedBy=multi-user
