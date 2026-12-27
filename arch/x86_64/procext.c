@@ -45,6 +45,19 @@ static const char* const globals[] = {
     "sys/kernel/keys/root_maxkeys", "sys/kernel/keys/root_maxbytes", "sys/kernel/keys/maxkeys", "sys/kernel/keys/maxbytes",
     "sys/kernel/keys/gc_delay", "sys/kernel/msg_next_id", "sys/kernel/sem_next_id", "sys/kernel/shm_next_id",   /* kabi3.c, sysvipc.c */
     "sys/fs/mqueue/msg_max", "sys/fs/mqueue/msgsize_max", "sys/fs/mqueue/msg_default", "sys/fs/mqueue/msgsize_default",
+    /* sound.c: playback substreams and their owners (per-application volume, desk3) */
+    "asound/", "asound/card0/", "asound/card0/pcm0p/", "asound/card0/pcm0p/sub0/", "asound/card0/pcm0p/sub0/status",
+    "asound/card0/pcm0p/sub1/", "asound/card0/pcm0p/sub1/status", "asound/card0/pcm0p/sub2/",
+    "asound/card0/pcm0p/sub2/status", "asound/card0/pcm0p/sub3/", "asound/card0/pcm0p/sub3/status",
+    "asound/card0/pcm0p/sub4/", "asound/card0/pcm0p/sub4/status", "asound/card0/pcm0p/sub5/",
+    "asound/card0/pcm0p/sub5/status", "asound/card0/pcm0p/sub6/", "asound/card0/pcm0p/sub6/status",
+    "asound/card0/pcm0p/sub7/", "asound/card0/pcm0p/sub7/status", "asound/card1/", "asound/card1/pcm0p/",
+    "asound/card1/pcm0p/sub0/", "asound/card1/pcm0p/sub0/status", "asound/card1/pcm0p/sub1/",
+    "asound/card1/pcm0p/sub1/status", "asound/card1/pcm0p/sub2/", "asound/card1/pcm0p/sub2/status",
+    "asound/card1/pcm0p/sub3/", "asound/card1/pcm0p/sub3/status", "asound/card1/pcm0p/sub4/",
+    "asound/card1/pcm0p/sub4/status", "asound/card1/pcm0p/sub5/", "asound/card1/pcm0p/sub5/status",
+    "asound/card1/pcm0p/sub6/", "asound/card1/pcm0p/sub6/status", "asound/card1/pcm0p/sub7/",
+    "asound/card1/pcm0p/sub7/status",
 };
 unsigned storage_proc_partitions(char* out, unsigned capacity);
 __attribute__((weak)) unsigned md_proc_mdstat(char* out, unsigned capacity) { out[0] = 0; (void)capacity; return 0; }
@@ -243,9 +256,12 @@ static void mount_table(struct output* out, bool info) {
 }
 static void mounts(struct output* out) { mount_table(out, false); }
 static void mountinfo(struct output* out) { mount_table(out, true); }
+unsigned sound_proc_status(unsigned card, unsigned sub, char* out, unsigned capacity);   /* sound.c */
 static void global_file(struct output* out, unsigned index) {
     const char* name = globals[index];
-    if (!strncmp(name, "pressure/", 9)) {
+    if (!strncmp(name, "asound/card", 11) && strlen(name) == 30) {   /* asound/cardN/pcm0p/subM/status */
+        char status[512]; sound_proc_status((unsigned)(name[11] - '0'), (unsigned)(name[22] - '0'), status, sizeof(status)); text(out, status);
+    } else if (!strncmp(name, "pressure/", 9)) {
         text(out, "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n");
     } else if (!strcmp(name, "cgroups")) {
         text(out, "#subsys_name\thierarchy\tnum_cgroups\tenabled\ndevices\t1\t"); decimal(out, cg_total()); text(out, "\t1\n");

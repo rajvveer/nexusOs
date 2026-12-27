@@ -240,7 +240,8 @@ static int uevent_ready(int fd, uint32_t mask, void* data) {
 
 /* SIGTERM (the kernel's orderly shutdown ends init last; or any service manager): shut the session down cleanly. */
 static int term_pipe[2] = {-1, -1};
-static void term_signal(int number) { (void)number; int saved = errno; if (term_pipe[1] >= 0) { ssize_t n = write(term_pipe[1], "", 1); (void)n; } errno = saved; }
+static pid_t term_owner;   /* a child between fork and exec still has this handler and the pipe: it ends instead of shutting the desktop down */
+static void term_signal(int number) { if (getpid() != term_owner) _exit(128 + number); int saved = errno; if (term_pipe[1] >= 0) { ssize_t n = write(term_pipe[1], "", 1); (void)n; } errno = saved; }
 static int term_ready(int fd, uint32_t mask, void* data) {
     (void)mask; (void)data; char drain[16]; while (read(fd, drain, sizeof(drain)) > 0) {}
     puts("[64] AURORA POWER SIGTERM: shutting down"); fflush(stdout);
@@ -253,7 +254,7 @@ bool aurora_power_init(struct wl_event_loop* loop) {
     if (fd >= 0 && (bind(fd, (struct sockaddr*)&address, sizeof(address)) || !wl_event_loop_add_fd(loop, fd, WL_EVENT_READABLE, uevent_ready, NULL))) { close(fd); fd = -1; }
     uevent_fd = fd;
     if (!pipe2(term_pipe, O_NONBLOCK | O_CLOEXEC) && wl_event_loop_add_fd(loop, term_pipe[0], WL_EVENT_READABLE, term_ready, NULL)) {
-        struct sigaction action = {.sa_handler = term_signal, .sa_flags = SA_RESTART}; sigemptyset(&action.sa_mask); sigaction(SIGTERM, &action, NULL);
+        term_owner = getpid(); struct sigaction action = {.sa_handler = term_signal, .sa_flags = SA_RESTART}; sigemptyset(&action.sa_mask); sigaction(SIGTERM, &action, NULL);
     }
     /* The desktop answers the buttons while it runs; the kernel's own policy returns when this process ends. */
     int key_error = write_text("/sys/power/policy/power_key", "interactive"); write_text("/sys/power/policy/sleep_key", "interactive");

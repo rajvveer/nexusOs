@@ -43,7 +43,7 @@ int  set_sheet(int x, int y, int w, int h, int width, int height, const char* ti
 enum { SET_ROW = 50, SET_GAP = 26, SET_BLANK = 63 };
 
 extern const struct settings_page settings_wifi, settings_network, settings_bluetooth, settings_displays, settings_sound, settings_appearance,
-                                  settings_a11y, settings_keyboard, settings_users, settings_upgrade;
+                                  settings_a11y, settings_keyboard, settings_datetime, settings_defaults, settings_startup, settings_privacy, settings_storage, settings_users, settings_upgrade;
 int aurora_settings_open(const char* page);      /* the window with every page */
 int aurora_network_open(void);                   /* the window with the connections only */
 bool settings_wifi_present(void);                /* aurora_wifi.c: there is a Wi-Fi adapter */

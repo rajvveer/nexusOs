@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Preview
+Comment=Aurora PDF viewer
+Exec=/bin/aurora-app preview %f
+Icon=document-viewer
+MimeType=application/pdf;
+Categories=Office;Viewer;
+Terminal=false

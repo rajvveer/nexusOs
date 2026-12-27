@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Media Player
+Comment=Aurora audio and video player
+Exec=/bin/aurora-app player %F
+Icon=multimedia-video-player
+MimeType=audio/mpeg;audio/ogg;audio/flac;audio/x-wav;audio/mp4;video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/ogg;
+Categories=AudioVideo;Player;
+Terminal=false

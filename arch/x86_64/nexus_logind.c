@@ -23,8 +23,9 @@
  * Authorization (polkit's defaults for logind, without an agent: "challenge" is refused with
  * InteractiveAuthorizationRequired): root may do everything; the active session's user may power off, reboot,
  * suspend and hibernate unless other users have sessions or another user's block inhibitor is held (then only root);
- * users with a session may hold inhibitors and lock/unlock/terminate their own sessions. authorize() is the seam for a
- * system authorization broker.
+ * users with a session may hold inhibitors and lock/unlock/terminate their own sessions. With interactive=true a
+ * "challenge" for a power operation goes to the broker nexus-polkitd and Aurora's authentication dialog (desk3, see
+ * interactive_auth()).
  * Inhibitors: a pipe whose write end the caller holds; closing it releases the inhibitor. "delay" (sleep, shutdown) makes
  * logind wait for its release up to InhibitDelayMaxUSec (5 s) after PrepareForSleep/PrepareForShutdown(true); "block"
  * refuses the operation for others than root. Idle inhibitors are passed to Aurora (no idle lock).
@@ -40,8 +41,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/netlink.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -538,21 +541,129 @@ static const char* can_text(const struct caller* c, int op) {
     int v = sleep_or_shutdown_verdict(c, op <= 2 ? W_SLEEP : W_SHUTDOWN, op <= 2 ? "sleep" : "power");
     return v == AUTH_YES ? "yes" : v == AUTH_CHALLENGE ? "challenge" : "no";
 }
-static DBusHandlerResult start_operation(DBusMessage* m, const struct caller* c, int op, const char* name) {
+static DBusHandlerResult begin_operation(DBusMessage* m, unsigned uid, long pid, int op, const char* name);
+static bool interactive_auth(DBusMessage* m, const struct caller* c, int op, const char* name);
+static DBusHandlerResult start_operation(DBusMessage* m, const struct caller* c, int op, const char* name, bool interactive) {
     if ((op == 1 && !state_supports("mem") && !state_supports("freeze")) || (op == 2 && !state_supports("disk"))) return reply_error(m, E_NOTSUP, "%s is not supported on this machine", name);
     if (pending_op || sleep_child) return reply_error(m, E_BUSY, "There is already a shutdown or sleep operation in progress");
     unsigned w = op <= 2 ? W_SLEEP : W_SHUTDOWN;
     int v = sleep_or_shutdown_verdict(c, w, op <= 2 ? "sleep" : "power");
+    if (v == AUTH_CHALLENGE && interactive && interactive_auth(m, c, op, name)) return DBUS_HANDLER_RESULT_HANDLED;   /* answered after the dialog */
     if (v != AUTH_YES) {
         if (inhibited(false, c->uid, true) & w) return reply_error(m, E_INHIBITED, "Operation inhibited by a block inhibitor of another user");
         return auth_error(m, v, name);
     }
+    return begin_operation(m, c->uid, c->pid, op, name);
+}
+static DBusHandlerResult begin_operation(DBusMessage* m, unsigned uid, long pid, int op, const char* name) {
+    if (pending_op || sleep_child) return reply_error(m, E_BUSY, "There is already a shutdown or sleep operation in progress");
+    struct caller who = {NULL, uid, pid, NULL}; const struct caller* c = &who;
     logline("%s requested by uid %u pid %ld", name, c->uid, c->pid);
     reply_empty(m); dbus_connection_flush(bus);
     pending_op = op; pending_deadline = now_us(CLOCK_MONOTONIC) + DELAY_MAX_US;
     if (op <= 2) { our_sleep = true; announce_sleep(true); } else announce_shutdown(true);
     delay_check();
     return DBUS_HANDLER_RESULT_HANDLED;
+}
+/* ---------------------------------------------------------------- interactive authorization (desk3)
+ * A power operation the caller may only do as an administrator ("challenge": another user is logged in, a block
+ * inhibitor of someone else, an inactive session), asked for with interactive=true (or the message's
+ * ALLOW_INTERACTIVE_AUTHORIZATION flag), is put to the authorization broker nexus-polkitd as the polkit action logind
+ * uses (org.freedesktop.login1.<op>[-multiple-sessions|-ignore-inhibit]). AUTHORIZED: done; DENIED: AccessDenied;
+ * CHALLENGE: Aurora's authentication dialog (aurora-app authenticate, the genuine one the secure attention key checks)
+ * runs as the caller in the caller's graphical session and hands the password it verified to logind on a pipe; logind
+ * has the broker CHECK it once more itself before the operation starts. Cancelled or failed: AccessDenied. Without the
+ * broker or a graphical session of the caller: InteractiveAuthorizationRequired, as before. */
+#define POLKIT_SOCKET "/run/nexus-polkit.sock"
+#define AUTH_DIALOG "/bin/aurora-app"
+#define MAX_AUTH 4
+struct pending_auth { bool used; DBusMessage* call; pid_t dialog; int pipe; unsigned uid; long pid; int op; char name[48], action[96]; uint64_t deadline; };
+static struct pending_auth auths[MAX_AUTH];
+static bool broker_ask(const char* line, char* reply, size_t size) {   /* one request line, one answer line ("" unreachable) */
+    reply[0] = 0; int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0); if (s < 0) return false;
+    struct sockaddr_un a = {.sun_family = AF_UNIX}; snprintf(a.sun_path, sizeof(a.sun_path), "%s", POLKIT_SOCKET);
+    bool ok = false;
+    if (!connect(s, (struct sockaddr*)&a, sizeof(a)) && write(s, line, strlen(line)) == (ssize_t)strlen(line)) {
+        size_t used = 0; uint64_t end = now_us(CLOCK_MONOTONIC) + 15000000;   /* a wrong password costs the broker 2 s */
+        while (used < size - 1) {
+            uint64_t now = now_us(CLOCK_MONOTONIC); if (now >= end) break;
+            struct pollfd p = {s, POLLIN, 0}; if (poll(&p, 1, (int)((end - now) / 1000) + 1) <= 0) break;
+            ssize_t n = read(s, reply + used, size - 1 - used); if (n <= 0) break; used += (size_t)n; reply[used] = 0;
+            if (memchr(reply, '\n', used)) { ok = true; break; }
+        }
+        char* nl = strchr(reply, '\n'); if (nl) *nl = 0;
+    }
+    close(s); return ok;
+}
+static void challenge_action(const struct caller* c, int op, char* out, size_t size) {
+    static const char* const ops[] = {"", "suspend", "hibernate", "power-off", "reboot"};
+    bool active = c->session && c->session->active, others = false;
+    for (int i = 0; i < MAX_SESSIONS; i++) if (sessions[i].used && sessions[i].uid != c->uid) others = true;
+    snprintf(out, size, "org.freedesktop.login1.%s%s", op >= 1 && op <= 4 ? ops[op] : "power-off", !active ? "" : others ? "-multiple-sessions" : "-ignore-inhibit");
+}
+static void auth_finish(struct pending_auth* p, bool granted, const char* why) {
+    if (p->call) {
+        if (granted) begin_operation(p->call, p->uid, p->pid, p->op, p->name);
+        else reply_error(p->call, E_ACCESS, "Access denied: %s (%s)", p->name, why);
+        dbus_message_unref(p->call);
+    }
+    logline("interactive authorization of %s for uid %u: %s", p->action, p->uid, granted ? "granted" : why);
+    if (p->pipe >= 0) close(p->pipe);
+    memset(p, 0, sizeof(*p)); p->pipe = -1;
+}
+static bool interactive_auth(DBusMessage* m, const struct caller* c, int op, const char* name) {
+    struct pending_auth* p = NULL; for (int i = 0; i < MAX_AUTH && !p; i++) if (!auths[i].used) p = &auths[i];
+    if (!p) return false;
+    char action[96], line[256], reply[160]; challenge_action(c, op, action, sizeof(action));
+    snprintf(line, sizeof(line), "QUERY %u %s\n", c->uid, action);
+    if (!broker_ask(line, reply, sizeof(reply))) return false;                   /* no broker: the old answer */
+    if (!strcmp(reply, "AUTHORIZED")) { logline("%s for uid %u: authorized by the broker", action, c->uid); begin_operation(m, c->uid, c->pid, op, name); return true; }
+    if (strcmp(reply, "CHALLENGE")) { reply_error(m, E_ACCESS, "Access denied: %s (%s)", name, reply); return true; }
+    struct passwd* pw = getpwuid(c->uid); char runtime[64], socket_path[96]; struct stat st;
+    snprintf(runtime, sizeof(runtime), "/run/user/%u", c->uid); snprintf(socket_path, sizeof(socket_path), "%s/wayland-0", runtime);
+    if (!pw || stat(socket_path, &st) || !S_ISSOCK(st.st_mode) || st.st_uid != c->uid || access(AUTH_DIALOG, X_OK)) return false;   /* no graphical session */
+    char app[64] = "an application", comm_path[64]; snprintf(comm_path, sizeof(comm_path), "/proc/%ld/comm", c->pid);
+    FILE* f = c->pid > 0 ? fopen(comm_path, "re") : NULL; if (f) { if (fgets(app, sizeof(app), f)) app[strcspn(app, "\n")] = 0; fclose(f); }
+    for (char* q = app; *q; q++) if ((unsigned char)*q < 32) *q = ' ';
+    char what[160]; snprintf(what, sizeof(what), "%s the computer%s", op == 3 ? "shut down" : op == 4 ? "restart" : op == 2 ? "hibernate" : "put to sleep",
+        strstr(action, "multiple-sessions") ? " while other users are logged in" : strstr(action, "ignore-inhibit") ? " although an application is blocking it" : "");
+    int pipefd[2]; if (pipe2(pipefd, O_CLOEXEC)) return false;
+    pid_t pid = fork();
+    if (pid == 0) {   /* the dialog: as the caller, in the caller's session, with nothing of logind's environment */
+        if (pipefd[1] == 3 ? fcntl(3, F_SETFD, 0) != 0 : dup2(pipefd[1], 3) != 3) _exit(127);
+        sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL); signal(SIGCHLD, SIG_DFL); signal(SIGPIPE, SIG_DFL); setsid();
+        if (initgroups(pw->pw_name, pw->pw_gid) || setresgid(pw->pw_gid, pw->pw_gid, pw->pw_gid) || setresuid(c->uid, c->uid, c->uid)) _exit(126);
+        char home[300], user[80], logname[80], xdg[96];
+        snprintf(home, sizeof(home), "HOME=%s", pw->pw_dir); snprintf(user, sizeof(user), "USER=%s", pw->pw_name); snprintf(logname, sizeof(logname), "LOGNAME=%s", pw->pw_name);
+        snprintf(xdg, sizeof(xdg), "XDG_RUNTIME_DIR=%s", runtime);
+        char* env[] = {"PATH=/usr/bin:/bin", home, user, logname, xdg, "WAYLAND_DISPLAY=wayland-0", NULL};
+        char* argv[] = {"aurora-app", "authenticate", action, "--app", app, "--description", what, "--passfd", "3", NULL};
+        execve(AUTH_DIALOG, argv, env); _exit(127);
+    }
+    close(pipefd[1]);
+    if (pid < 0) { close(pipefd[0]); return false; }
+    fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+    *p = (struct pending_auth){true, dbus_message_ref(m), pid, pipefd[0], c->uid, c->pid, op, "", "", now_us(CLOCK_MONOTONIC) + 120000000};
+    snprintf(p->name, sizeof(p->name), "%s", name); snprintf(p->action, sizeof(p->action), "%s", action);
+    logline("%s for uid %u: authentication dialog pid %ld (%s asks to %s)", action, c->uid, (long)pid, app, what);
+    return true;
+}
+static bool auth_reaped(pid_t pid, int status) {
+    for (int i = 0; i < MAX_AUTH; i++) {
+        struct pending_auth* p = &auths[i]; if (!p->used || p->dialog != pid) continue;
+        char password[257]; ssize_t n = read(p->pipe, password, sizeof(password) - 1); password[n > 0 ? n : 0] = 0;
+        password[strcspn(password, "\n")] = 0;
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || !password[0]) { memset(password, 0, sizeof(password)); auth_finish(p, false, "authentication cancelled or failed"); return true; }
+        char line[512], reply[160]; snprintf(line, sizeof(line), "CHECK %u %s %s\n", p->uid, p->action, password);
+        bool asked = broker_ask(line, reply, sizeof(reply)); memset(password, 0, sizeof(password)); memset(line, 0, sizeof(line));
+        auth_finish(p, asked && !strcmp(reply, "AUTHORIZED"), asked ? reply : "the broker did not answer");
+        return true;
+    }
+    return false;
+}
+static void auth_timeouts(void) {
+    uint64_t now = now_us(CLOCK_MONOTONIC);
+    for (int i = 0; i < MAX_AUTH; i++) if (auths[i].used && now > auths[i].deadline && auths[i].dialog > 0) { kill(auths[i].dialog, SIGTERM); auths[i].deadline = now + 5000000; }
 }
 static bool parse_what(const char* text, unsigned* mask) {
     *mask = 0; if (!text[0] || strlen(text) > 200) return false;
@@ -846,7 +957,8 @@ static DBusHandlerResult manager_method(DBusMessage* m, struct caller* c, const 
             return reply_error(m, E_ARGS, "%s(%s)", member, ops[i].with_flags ? "t" : "b");
         if (ops[i].with_flags && (flags & ~1ULL)) return reply_error(m, E_ARGS, "Invalid flags parameter");
         if (ops[i].op >= 5) return reply_error(m, E_NOTSUP, "%s is not supported on this machine", member);
-        return start_operation(m, c, ops[i].op, member);
+        bool allow = dbus_message_get_allow_interactive_authorization(m) || (!ops[i].with_flags && interactive);   /* polkit's AllowUserInteraction */
+        return start_operation(m, c, ops[i].op, member, allow);
     }
     static const struct { const char* name; int op; } cans[] = {{"CanPowerOff", 3}, {"CanReboot", 4}, {"CanSuspend", 1}, {"CanHibernate", 2}, {"CanHybridSleep", 5}, {"CanSuspendThenHibernate", 6}, {"CanHalt", 7}};
     for (unsigned i = 0; i < sizeof(cans) / sizeof(*cans); i++) if (!strcmp(member, cans[i].name)) {
@@ -990,6 +1102,7 @@ int main(void) {
     struct sigaction action = {.sa_handler = child_signal, .sa_flags = SA_RESTART | SA_NOCLDSTOP}; sigemptyset(&action.sa_mask); sigaction(SIGCHLD, &action, NULL);
     struct sigaction term = {.sa_handler = stop_signal}; sigemptyset(&term.sa_mask); sigaction(SIGTERM, &term, NULL); sigaction(SIGINT, &term, NULL);
     for (int i = 0; i < MAX_INHIBITORS; i++) inhibitors[i].fd = -1;
+    for (int i = 0; i < MAX_AUTH; i++) auths[i].pipe = -1;
     DBusError e; dbus_error_init(&e);
     bus = dbus_bus_get_private(DBUS_BUS_SYSTEM, &e);
     if (!bus) { logline("no system bus: %s", e.message); return 1; }
@@ -1021,6 +1134,7 @@ int main(void) {
         for (int i = 0; i < MAX_INHIBITORS; i++) if (inhibitors[i].used) { fds[nf] = (struct pollfd){inhibitors[i].fd, POLLIN, 0}; owner[nf++] = &inhibitors[i]; }
         uint64_t now = now_us(CLOCK_MONOTONIC); int timeout = (int)((next_refresh > now ? next_refresh - now : 0) / 1000);
         if (pending_op) { int until = pending_deadline > now ? (int)((pending_deadline - now) / 1000) + 1 : 0; if (until < timeout) timeout = until; }
+        for (int i = 0; i < MAX_AUTH; i++) if (auths[i].used && timeout > 1000) timeout = 1000;   /* dialog time limits */
         if (dbus_connection_get_dispatch_status(bus) == DBUS_DISPATCH_DATA_REMAINS) timeout = 0;
         int ready = poll(fds, nf, timeout);
         if (ready < 0 && errno != EINTR) { logline("poll: %s", strerror(errno)); break; }
@@ -1028,14 +1142,14 @@ int main(void) {
         if (!dbus_connection_read_write(bus, 0)) { logline("disconnected from the system bus"); break; }
         while (dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS) {}
         if (ready > 0 && fds[1].revents) { char b[64]; while (read(child_pipe[0], b, sizeof(b)) > 0) {} int status; pid_t pid;
-            while ((pid = waitpid(-1, &status, WNOHANG)) > 0) if (pid == sleep_child) sleep_finished(status); }
+            while ((pid = waitpid(-1, &status, WNOHANG)) > 0) { if (pid == sleep_child) sleep_finished(status); else auth_reaped(pid, status); } }
         if (ready > 0 && notify >= 0 && fds[2].revents) { char b[64]; while (recv(notify, b, sizeof(b), MSG_DONTWAIT) > 0) {} refresh(); }
         if (ready > 0 && uevent >= 0 && fds[3].revents) uevent_input(uevent);
         for (unsigned i = 4; ready > 0 && i < nf; i++) if (fds[i].revents && owner[i]->used) {   /* the holder closed its end (or wrote: ignored) */
             char b[64]; ssize_t n = read(owner[i]->fd, b, sizeof(b));
             if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR) || (fds[i].revents & (POLLHUP | POLLERR))) release_inhibitor(owner[i]);
         }
-        delay_check();
+        delay_check(); auth_timeouts();
         if (now_us(CLOCK_MONOTONIC) >= next_refresh) { refresh(); next_refresh = now_us(CLOCK_MONOTONIC) + 30000000; }
     }
     logline("stopping");

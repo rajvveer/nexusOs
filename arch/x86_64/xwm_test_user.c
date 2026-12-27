@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
+#include "primary-selection-unstable-v1-client-protocol.h"
 
 static void say(const char* format, ...) __attribute__((format(printf, 1, 2)));
 static void say(const char* format, ...) { va_list a; va_start(a, format); fputs("[64] XWMTEST ", stdout); vprintf(format, a); va_end(a); fputc('\n', stdout); fflush(stdout); }
@@ -199,7 +200,8 @@ static void control_show(const char* command, const char* match) {   /* the line
     free(t);
 }
 /* ================================================================ the clipboard (X side) ======================= */
-static uint32_t A_UTF8, A_TARGETS, A_CLIPBOARD, A_INCR; static const char* owned_text; static uint32_t owned_window;
+static uint32_t A_UTF8, A_TARGETS, A_CLIPBOARD, A_INCR; static const char* owned_text; static uint32_t owned_window, owned_sel;
+#define A_PRIMARY 1u   /* XA_PRIMARY */
 static struct { uint32_t requestor, property, type; size_t size, sent; bool active; } incr_out;   /* our INCR transfer (ICCCM 2.7.2) */
 static char* big_text(size_t n) {   /* a-z lines, newline every 64 bytes; the host computes the same */
     char* b = malloc(n + 1); if (!b) return NULL; for (size_t i = 0; i < n; i++) b[i] = (char)(i % 64 == 63 ? '\n' : 'a' + (int)(i % 26)); b[n] = 0; return b;
@@ -214,7 +216,7 @@ static void incr_next(struct xc* c, const uint8_t* e) {
 static void serve_selection(struct xc* c, const uint8_t* e) {
     uint32_t time = get32(e + 4), requestor = get32(e + 12), selection = get32(e + 16), target = get32(e + 20), property = get32(e + 24);
     uint8_t n[32] = {31}; put32(n + 4, time); put32(n + 8, requestor); put32(n + 12, selection); put32(n + 16, target); put32(n + 20, 0);
-    if (owned_text && selection == A_CLIPBOARD) {
+    if (owned_text && selection == owned_sel) {
         if (target == A_TARGETS) { uint32_t list[3] = {A_TARGETS, A_UTF8, 31}; change_property(c, requestor, property, 4, 32, list, 3); put32(n + 20, property); }
         else if ((target == A_UTF8 || target == 31) && strlen(owned_text) > 65536) {   /* too big for one request: INCR */
             uint8_t a[16] = {2, 0, 4, 0}; put32(a + 4, requestor); put32(a + 8, 1u << 11); put32(a + 12, 1u << 22); request(c, a, 16);   /* PropertyChange */
@@ -224,11 +226,14 @@ static void serve_selection(struct xc* c, const uint8_t* e) {
     }
     send_event(c, requestor, 0, n); say("served selection target=%u property=%s", target, get32(n + 20) ? "set" : "none");
 }
-static void own_clipboard(struct xc* c, uint32_t w, const char* text) {
-    owned_text = text; owned_window = w; uint8_t r[16] = {22, 0, 4, 0}; put32(r + 4, w); put32(r + 8, A_CLIPBOARD); put32(r + 12, 0); request(c, r, 16);
+static void own_selection(struct xc* c, uint32_t w, const char* text, uint32_t selection) {
+    owned_text = text; owned_window = w; owned_sel = selection; uint8_t r[16] = {22, 0, 4, 0}; put32(r + 4, w); put32(r + 8, selection); put32(r + 12, 0); request(c, r, 16);
 }
-static char* paste(struct xc* c, uint32_t w, uint32_t target) {   /* ConvertSelection CLIPBOARD -> property _XWMTEST on w */
-    uint32_t prop = atom(c, "_XWMTEST"); uint8_t r[24] = {24, 0, 6, 0}; put32(r + 4, w); put32(r + 8, A_CLIPBOARD); put32(r + 12, target); put32(r + 16, prop); put32(r + 20, 0);
+static void own_clipboard(struct xc* c, uint32_t w, const char* text) { own_selection(c, w, text, A_CLIPBOARD); }
+static char* paste_selection(struct xc* c, uint32_t w, uint32_t target, uint32_t selection);
+static char* paste(struct xc* c, uint32_t w, uint32_t target) { return paste_selection(c, w, target, A_CLIPBOARD); }
+static char* paste_selection(struct xc* c, uint32_t w, uint32_t target, uint32_t selection) {   /* ConvertSelection -> property _XWMTEST on w */
+    uint32_t prop = atom(c, "_XWMTEST"); uint8_t r[24] = {24, 0, 6, 0}; put32(r + 4, w); put32(r + 8, selection); put32(r + 12, target); put32(r + 16, prop); put32(r + 20, 0);
     request(c, r, 24); uint8_t e[32];
     if (!wait_event(c, 31, 0, 10000, e, NULL, NULL) || !get32(e + 20)) return NULL;
     uint32_t type = 0; uint8_t* v = get_property(c, w, prop, true, &type, NULL, NULL);
@@ -297,6 +302,8 @@ static void fill(struct xc* c, uint32_t w, uint32_t gc, uint32_t color, int x, i
 static struct wl_display* wd; static struct wl_compositor* wcomp; static struct wl_shm* wshm; static struct xdg_wm_base* wshell; static struct wl_seat* wseat;
 static struct wl_data_device_manager* wmanager; static struct wl_data_device* wdevice; static bool wconfigured, wfocused; static uint32_t wserial;
 static struct wl_data_offer* woffer; static bool woffer_text;
+static struct zwp_primary_selection_device_manager_v1* pmanager; static struct zwp_primary_selection_device_v1* pdevice;   /* middle-click selection */
+static struct zwp_primary_selection_offer_v1* poffer; static bool poffer_text; static struct zwp_primary_selection_source_v1* psource; static char ptext[256];
 static void wg(void* d, struct wl_registry* r, uint32_t name, const char* iface, uint32_t version) {
     (void)d;
     if (!strcmp(iface, "wl_compositor")) wcomp = wl_registry_bind(r, name, &wl_compositor_interface, 4);
@@ -304,6 +311,7 @@ static void wg(void* d, struct wl_registry* r, uint32_t name, const char* iface,
     else if (!strcmp(iface, "xdg_wm_base")) wshell = wl_registry_bind(r, name, &xdg_wm_base_interface, 1);
     else if (!strcmp(iface, "wl_seat")) wseat = wl_registry_bind(r, name, &wl_seat_interface, version < 5 ? version : 5);
     else if (!strcmp(iface, "wl_data_device_manager")) wmanager = wl_registry_bind(r, name, &wl_data_device_manager_interface, version < 3 ? version : 3);
+    else if (!strcmp(iface, "zwp_primary_selection_device_manager_v1")) pmanager = wl_registry_bind(r, name, &zwp_primary_selection_device_manager_v1_interface, 1);
     else if (!strcmp(iface, "xwayland_shell_v1")) say("WL SEES xwayland_shell_v1 (must not)");
 }
 static void wgr(void* d, struct wl_registry* r, uint32_t name) { (void)d; (void)r; (void)name; }
@@ -331,6 +339,26 @@ static void wdd_motion(void* d, struct wl_data_device* dev, uint32_t t, wl_fixed
 static void wdd_drop(void* d, struct wl_data_device* dev) { (void)d; (void)dev; }
 static void wdd_selection(void* d, struct wl_data_device* dev, struct wl_data_offer* o) { (void)d; (void)dev; if (woffer && woffer != o) wl_data_offer_destroy(woffer); woffer = o; }
 static const struct wl_data_device_listener wdd_l = {.data_offer = wdd_offer, .enter = wdd_enter, .leave = wdd_leave, .motion = wdd_motion, .drop = wdd_drop, .selection = wdd_selection};
+static void poffer_type(void* d, struct zwp_primary_selection_offer_v1* o, const char* mime) { (void)d; (void)o; if (!strcmp(mime, "text/plain;charset=utf-8")) poffer_text = true; }
+static const struct zwp_primary_selection_offer_v1_listener poffer_l = {.offer = poffer_type};
+static void pdd_offer(void* d, struct zwp_primary_selection_device_v1* dev, struct zwp_primary_selection_offer_v1* o) { (void)d; (void)dev; poffer_text = false; zwp_primary_selection_offer_v1_add_listener(o, &poffer_l, NULL); }
+static void pdd_selection(void* d, struct zwp_primary_selection_device_v1* dev, struct zwp_primary_selection_offer_v1* o) { (void)d; (void)dev; if (poffer && poffer != o) zwp_primary_selection_offer_v1_destroy(poffer); poffer = o; }
+static const struct zwp_primary_selection_device_v1_listener pdd_l = {.data_offer = pdd_offer, .selection = pdd_selection};
+static void psrc_send(void* d, struct zwp_primary_selection_source_v1* s, const char* mime, int32_t fd) {
+    (void)d; (void)s; size_t n = strlen(ptext); if (write(fd, ptext, n) != (ssize_t)n) say("WL primary send failed"); close(fd); say("WL primary sent %s bytes=%zu", mime, n);
+}
+static void psrc_cancelled(void* d, struct zwp_primary_selection_source_v1* s) { (void)d; if (s == psource) psource = NULL; zwp_primary_selection_source_v1_destroy(s); say("WL primary source cancelled"); }
+static const struct zwp_primary_selection_source_v1_listener psrc_l = {.send = psrc_send, .cancelled = psrc_cancelled};
+static void wl_read_primary(void) {   /* what is selected elsewhere, read once per offer while focused (a middle-click paste) */
+    if (!poffer || !poffer_text || psource) return;
+    struct zwp_primary_selection_offer_v1* o = poffer; poffer = NULL; int p[2]; if (pipe2(p, O_CLOEXEC)) return;
+    zwp_primary_selection_offer_v1_receive(o, "text/plain;charset=utf-8", p[1]); close(p[1]); wl_display_flush(wd);
+    char text[512]; size_t used = 0; struct pollfd pf[2] = {{p[0], POLLIN, 0}, {wl_display_get_fd(wd), POLLIN, 0}};
+    for (uint64_t end = ms() + 10000; used < sizeof(text) - 1 && ms() < end;) { wl_display_flush(wd); if (poll(pf, 2, 100) <= 0) continue;
+        if (pf[1].revents & POLLIN) wl_display_dispatch(wd);
+        if (pf[0].revents & (POLLIN | POLLHUP)) { ssize_t n = read(p[0], text + used, sizeof(text) - 1 - used); if (n <= 0) break; used += (size_t)n; } }
+    close(p[0]); text[used] = 0; zwp_primary_selection_offer_v1_destroy(o); say("WL primary: %s", text);
+}
 static const char* wcopy_text;
 static struct wl_data_source* wsource;   /* our copy while it is the selection (cancelled: someone else's) */
 static void wsrc_target(void* d, struct wl_data_source* s, const char* mime) { (void)d; (void)s; (void)mime; }
@@ -367,6 +395,8 @@ static int wayland_side(void) {   /* stdin: "copy TEXT" lines from the X side */
     if (wl_display_roundtrip(wd) < 0 || !wcomp || !wshm || !wshell || !wseat || !wmanager) { say("WL globals missing"); return 1; }
     xdg_wm_base_add_listener(wshell, &wshell_l, NULL);
     wdevice = wl_data_device_manager_get_data_device(wmanager, wseat); wl_data_device_add_listener(wdevice, &wdd_l, NULL);
+    if (pmanager) { pdevice = zwp_primary_selection_device_manager_v1_get_device(pmanager, wseat); zwp_primary_selection_device_v1_add_listener(pdevice, &pdd_l, NULL); }
+    else say("WL no zwp_primary_selection_device_manager_v1");
     struct wl_keyboard* kb = wl_seat_get_keyboard(wseat); wl_keyboard_add_listener(kb, &wkb, NULL);
     struct wl_surface* s = wl_compositor_create_surface(wcomp); struct xdg_surface* x = xdg_wm_base_get_xdg_surface(wshell, s); xdg_surface_add_listener(x, &wxdg_l, NULL);
     struct xdg_toplevel* t = xdg_surface_get_toplevel(x); xdg_toplevel_add_listener(t, &wtop_l, NULL); xdg_toplevel_set_app_id(t, "nexus.xwmtest.wayland"); xdg_toplevel_set_title(t, "XWM Wayland side");
@@ -380,7 +410,7 @@ static int wayland_side(void) {   /* stdin: "copy TEXT" lines from the X side */
         wl_display_flush(wd); struct pollfd pf[2] = {{wl_display_get_fd(wd), POLLIN, 0}, {0, POLLIN, 0}};
         if (poll(pf, 2, 200) < 0 && errno != EINTR) return 1;
         if ((pf[0].revents & POLLIN) && wl_display_dispatch(wd) < 0) return 1;
-        if (wfocused) wl_read_offer();
+        if (wfocused) { wl_read_offer(); wl_read_primary(); }
         if (pf[1].revents & (POLLIN | POLLHUP)) { ssize_t n = read(0, line + used, sizeof(line) - 1 - used); if (n <= 0) return 0; used += (size_t)n; line[used] = 0;
             char* nl; while ((nl = strchr(line, '\n'))) { *nl = 0;
                 if (!strncmp(line, "copy ", 5) && wfocused) { static char text[256]; snprintf(text, sizeof(text), "%s", line + 5); wcopy_text = text;
@@ -389,7 +419,10 @@ static int wayland_side(void) {   /* stdin: "copy TEXT" lines from the X side */
                 else if (!strncmp(line, "copybig ", 8) && wfocused) { size_t n = strtoul(line + 8, NULL, 10); wcopy_text = big_text(n ? n : 1);
                     struct wl_data_source* src = wl_data_device_manager_create_data_source(wmanager); wl_data_source_add_listener(src, &wsrc_l, NULL);
                     wl_data_source_offer(src, "text/plain;charset=utf-8"); wl_data_device_set_selection(wdevice, src, wserial); wsource = src; say("WL copied bytes=%zu", n); }
-                else if (!strncmp(line, "copy", 4)) say("WL cannot copy: not focused");
+                else if (!strncmp(line, "pcopy ", 6) && wfocused && pdevice) { snprintf(ptext, sizeof(ptext), "%s", line + 6);
+                    struct zwp_primary_selection_source_v1* src = zwp_primary_selection_device_manager_v1_create_source(pmanager); zwp_primary_selection_source_v1_add_listener(src, &psrc_l, NULL);
+                    zwp_primary_selection_source_v1_offer(src, "text/plain;charset=utf-8"); zwp_primary_selection_device_v1_set_selection(pdevice, src, wserial); psource = src; say("WL primary selected %s", ptext); }
+                else if (!strncmp(line, "copy", 4) || !strncmp(line, "pcopy", 5)) say("WL cannot copy: not focused");
                 size_t rest = used - (size_t)(nl + 1 - line); memmove(line, nl + 1, rest); used = rest; line[used] = 0; } }
     }
 }
@@ -598,6 +631,18 @@ static int run(const char* apps) {
         if (wait_event(&X, 31, 0, 10000, e, NULL, NULL) && get32(e + 20)) { uint8_t* v = get_property(&X, A.id, atom(&X, "_XWMTEST_T"), true, NULL, NULL, &n); for (uint32_t i = 0; v && i < n; i++) if (get32(v + 4 * i) == A_UTF8) targets = true; free(v); }
         check("targets", targets, "TARGETS offers UTF8_STRING (%u targets)", n);
         if (to_wl >= 0) close(to_wl); if (wl > 0) { kill(wl, SIGTERM); waitpid(wl, NULL, 0); }
+        /* PRIMARY (middle-click paste) X -> Wayland -> X: an X selection is offered to a new Wayland window, a Wayland
+         * selection is pasted by the X window (aurora_primary.c + aurora_xwm.c) */
+        own_selection(&X, A.id, "x11 primary \xe2\x9c\x93", A_PRIMARY); xsync(&X); pump(&X, 800);
+        to_wl = -1; wl = spawn(argv, &to_wl); say("WAYLAND SIDE pid=%d (primary)", (int)wl); step("primary_wayland", "wait=WL primary");
+        pump(&X, 6000);
+        if (to_wl >= 0) { const char* line = "pcopy wayland primary \xe2\x9c\x94\n"; if (write(to_wl, line, strlen(line)) < 0) say("pipe to the Wayland side failed"); }
+        pump(&X, 2000); owned_text = NULL;
+        step("primary_x", "x=%d y=%d", A.x + A.w / 2, A.y + A.h / 2);
+        check("primary_focus", wait_focus_in(A.id, 90000), "A focused again"); pump(&X, 500);
+        { char* p = paste_selection(&X, A.id, A_UTF8, A_PRIMARY);
+          check("paste_primary_from_wayland", p && !strcmp(p, "wayland primary \xe2\x9c\x94"), "PRIMARY UTF8_STRING=%s", p ? p : "(none)"); free(p); }
+        if (to_wl >= 0) close(to_wl); if (wl > 0) { kill(wl, SIGTERM); waitpid(wl, NULL, 0); }
         /* INCR both ways: 400 kB from X to a new Wayland window (it reads on focus), 600 kB back */
         char* big = big_text(400000); own_clipboard(&X, A.id, big); xsync(&X); pump(&X, 1500);
         to_wl = -1; wl = spawn(argv, &to_wl); say("WAYLAND SIDE pid=%d (large copies)", (int)wl); step("clipboard_big", "bytes=400000 sum=%u", text_sum(big, 400000));
@@ -741,7 +786,27 @@ static void real_apps(const char* apps) {
         check("xeyes_close", status >= 0, "the close button ended xeyes (status=0x%x)", status);
     }
 }
+/* xwmtest xclip TEXT SECONDS: an X11 window ("xclip") for tests/test_aurora_wine_clipboard.py. Aurora shares an X
+ * client's CLIPBOARD only while it has the keyboard focus, so everything happens on focus: the first FocusIn takes
+ * CLIPBOARD with TEXT ("XCLIP SET"); every later one, when someone else owns it, reads it ("XCLIP GET ..."). */
+static int xclip(int argc, char** argv) {
+    if (argc < 4) return 2;
+    if (!read_env(180) || !xconnect(&X)) { say("XCLIP FAIL connect"); return 1; }
+    A_UTF8 = atom(&X, "UTF8_STRING"); A_TARGETS = atom(&X, "TARGETS"); A_CLIPBOARD = atom(&X, "CLIPBOARD"); A_INCR = atom(&X, "INCR");
+    uint32_t w = create_window(&X, 0, 0, 320, 200, 0xC04080, false);
+    set_normal(&X, w, "xclip", "xclip", "xclip\0Xclip", true); map_window(&X, w); say("XCLIP READY window=0x%x", w);
+    bool owned = false, taken = false; uint64_t end = ms() + (uint64_t)atoi(argv[3]) * 1000; uint8_t e[32];
+    while (ms() < end) {
+        if (wait_event(&X, 29, 0, 200, e, NULL, NULL)) { owned = false; say("XCLIP LOST"); continue; }   /* SelectionClear */
+        if (!wait_event(&X, 9, w, 300, e, NULL, NULL)) continue;   /* FocusIn */
+        if (!taken) { own_clipboard(&X, w, argv[2]); owned = taken = true; say("XCLIP SET %s", argv[2]); continue; }
+        if (owned) { say("XCLIP GET (still ours)"); continue; }
+        pump(&X, 300); char* text = paste(&X, w, A_UTF8); say("XCLIP GET %s", text ? text : "(none)"); free(text);
+    }
+    return 0;
+}
 int main(int argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "xclip")) return xclip(argc, argv);
     signal(SIGPIPE, SIG_IGN);
     if (argc >= 2 && !strcmp(argv[1], "wl")) return wayland_side();
     if (argc >= 2 && !strcmp(argv[1], "run")) return run(argc > 2 ? argv[2] : "");

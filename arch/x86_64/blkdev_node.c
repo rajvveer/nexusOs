@@ -534,7 +534,7 @@ int storage_ioctl(unsigned device, uint64_t command, uint64_t argument, struct i
     case 0x1261: if (!capable_now(21) && owner_of(dev) != credentials_kernel_id(credentials_current(), false, 3)) return -13;   /* BLKFLSBUF */
         memory_file_writeback(true, 0, ~0ULL); return block_flush(dev) < 0 ? -5 : 0;
     case 0x125F:                                                                                          /* BLKRRPART */
-        if (!capable_now(21)) return -13;
+        if (!capable_now(21) && owner_of(dev) != credentials_kernel_id(credentials_current(), false, 3)) return -13;   /* or the USB drive's owner (desk3: Disk Utility's sfdisk) */
         if (p->number) return -22;
         return block_rescan(dev);
     case 0x1269: return blkpg(n, argument);                                                               /* BLKPG */

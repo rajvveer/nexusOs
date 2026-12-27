@@ -1,0 +1,2224 @@
+{
+ "format": 1,
+ "generated": "2026-11-12T17:06:13Z",
+ "suites": {
+  "trixie": {
+   "inrelease_sha256": "0584fba32e13e0ab8285fb16c27adea1ec03a73669c18702821094fd6ca86675",
+   "packages_xz_sha256": "7778d3e3f303b7ddb8ce0fe7c8d57473a076c6bf2e8f241f75421d2396352498",
+   "date": "Sat, 12 Sep 2026 07:55:41 UTC",
+   "signed_by": [
+    "Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
+    "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>",
+    "Debian Stable Release Key (13/trixie) <debian-release@lists.debian.org>"
+   ]
+  },
+  "trixie-updates": {
+   "inrelease_sha256": "221e811c897f79431623831c9f3c605428b77873fac05c6a6920fe7beb4674c1",
+   "packages_xz_sha256": "eea860c5dea11680e64299adb2736c2367c4235763a66f2b70ca61ce1b51978a",
+   "date": "Thu, 12 Nov 2026 14:08:14 UTC",
+   "signed_by": [
+    "Debian Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
+    "Debian Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>"
+   ]
+  },
+  "trixie-security": {
+   "inrelease_sha256": "2bc11d4df520005e2f2e47a16aa332f1754bf2b6bb56f184050dc466df5ad3db",
+   "packages_xz_sha256": "0d86861f332785a11bc9808ef32fa026559634ae37b376b41ce5a1e8aab9d1f3",
+   "date": "Thu, 12 Nov 2026 14:42:59 UTC",
+   "signed_by": [
+    "Debian Security Archive Automatic Signing Key (12/bookworm) <ftpmaster@debian.org>",
+    "Debian Security Archive Automatic Signing Key (13/trixie) <ftpmaster@debian.org>"
+   ]
+  }
+ },
+ "keyring": {
+  "name": "debian-archive-keyring",
+  "version": "2025.1",
+  "sha256": "9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac",
+  "url": "https://deb.debian.org/debian/pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb",
+  "bytes": 179244
+ },
+ "present_from_chrome_lock": {
+  "gcc-14-base": "14.2.0-19",
+  "libasound2t64": "1.2.14-1+deb13u1",
+  "libavahi-client3": "0.8-16",
+  "libavahi-common3": "0.8-16",
+  "libblkid1": "2.41.5-0+deb13u1",
+  "libbrotli1": "1.1.0-2+b7",
+  "libbsd0": "0.12.2-2",
+  "libbz2-1.0": "1.0.8-6",
+  "libc6": "2.41-12+deb13u4",
+  "libcairo-gobject2": "1.18.4-1+b1",
+  "libcairo2": "1.18.4-1+b1",
+  "libcap2": "1:2.75-10+deb13u1+b3",
+  "libcom-err2": "1.47.2-3+b12",
+  "libcurl3t64-gnutls": "8.14.1-2+deb13u5",
+  "libdbus-1-3": "1.16.2-2",
+  "libdrm2": "2.4.124-2",
+  "libexpat1": "2.8.3-1~deb13u1",
+  "libfontconfig1": "2.15.0-2.3",
+  "libfreetype6": "2.13.3+dfsg-1+deb13u1",
+  "libgcc-s1": "14.2.0-19",
+  "libgdk-pixbuf-2.0-0": "2.42.12+dfsg-4+deb13u1",
+  "libglib2.0-0t64": "2.84.4-3~deb13u5",
+  "libgnutls30t64": "3.8.9-3+deb13u4",
+  "libgssapi-krb5-2": "1.21.3-5+deb13u1",
+  "libjpeg62-turbo": "1:2.1.5-4",
+  "liblcms2-2": "2.16-2+deb13u2",
+  "libldap2": "2.6.10+dfsg-1",
+  "liblzma5": "5.8.1-1+deb13u1",
+  "libmount1": "2.41.5-0+deb13u1",
+  "libnettle8t64": "3.10.1-1",
+  "libnspr4": "2:4.36-1",
+  "libnss3": "2:3.110-1+deb13u4",
+  "libpango-1.0-0": "1.56.3-1",
+  "libpangocairo-1.0-0": "1.56.3-1",
+  "libpng16-16t64": "1.6.48-1+deb13u5",
+  "libselinux1": "3.8.1-1",
+  "libsqlite3-0": "3.46.1-7+deb13u2",
+  "libssl3t64": "3.5.7-1~deb13u2",
+  "libstdc++6": "14.2.0-19",
+  "libsystemd0": "257.13-1~deb13u1",
+  "libtiff6": "4.7.0-3+deb13u3",
+  "libtinfo6": "6.5+20250216-2",
+  "libudev1": "257.13-1~deb13u1",
+  "libwebp7": "1.5.0-0.1",
+  "libx11-6": "2:1.8.12-1",
+  "libx11-xcb1": "2:1.8.12-1",
+  "libxcb-dri3-0": "1.17.0-2+b1",
+  "libxcb1": "1.17.0-2+b1",
+  "libxext6": "2:1.3.4-1+b3",
+  "libxfixes3": "1:6.0.0-2+b4",
+  "libxml2": "2.12.7+dfsg+really2.9.14-2.1+deb13u3",
+  "zlib1g": "1:1.3.dfsg+really1.3.1-1+b1"
+ },
+ "skipped": {
+  "adduser": {
+   "reason": "maintainer scripts create system users; the session bus and PipeWire run as the desktop user",
+   "required_by": [
+    "pipewire",
+    "dirmngr"
+   ]
+  },
+  "bubblewrap": {
+   "reason": "icon validation sandbox of the portal (not used by ScreenCast/Screenshot)",
+   "required_by": [
+    "xdg-desktop-portal"
+   ]
+  },
+  "debconf": {
+   "reason": "maintainer-script configuration only",
+   "required_by": [
+    "tzdata"
+   ]
+  },
+  "default-dbus-session-bus": {
+   "reason": "virtual package: the session bus comes from dbus-daemon (a root of this lock)",
+   "required_by": [
+    "wireplumber"
+   ]
+  },
+  "fuse3": {
+   "reason": "the document portal (xdg-document-portal) needs FUSE mounts; screen sharing does not",
+   "required_by": [
+    "xdg-desktop-portal"
+   ]
+  },
+  "gstreamer1.0-plugins-base": {
+   "reason": "notification-sound validation plugins of the portal (screen sharing does not use them)",
+   "required_by": [
+    "xdg-desktop-portal"
+   ]
+  },
+  "gstreamer1.0-plugins-good": {
+   "reason": "notification-sound validation plugins of the portal (screen sharing does not use them)",
+   "required_by": [
+    "xdg-desktop-portal"
+   ]
+  },
+  "init-system-helpers": {
+   "reason": "service management helpers (no systemd on NexusOS)",
+   "required_by": [
+    "pipewire",
+    "dirmngr"
+   ]
+  },
+  "libcap2-bin": {
+   "reason": "setcap/getcap for maintainer scripts",
+   "required_by": [
+    "libgstreamer1.0-0"
+   ]
+  },
+  "libffado2": {
+   "reason": "FireWire audio module of PipeWire (not loaded: audio stays on ALSA)",
+   "required_by": [
+    "libpipewire-0.3-modules"
+   ]
+  },
+  "libfftw3-single3": {
+   "reason": "filter-graph plugin of PipeWire (not loaded)",
+   "required_by": [
+    "libspa-0.2-modules"
+   ]
+  },
+  "liblilv-0-0": {
+   "reason": "LV2 filter plugins of PipeWire (not loaded)",
+   "required_by": [
+    "libspa-0.2-modules"
+   ]
+  },
+  "libmysofa1": {
+   "reason": "spatial-audio filter of PipeWire (not loaded)",
+   "required_by": [
+    "libspa-0.2-modules"
+   ]
+  },
+  "libpulse0": {
+   "reason": "PulseAudio tunnel module of PipeWire (not loaded)",
+   "required_by": [
+    "libpipewire-0.3-modules"
+   ]
+  },
+  "libroc0.4": {
+   "reason": "ROC network-audio module of PipeWire (not loaded)",
+   "required_by": [
+    "libpipewire-0.3-modules"
+   ]
+  },
+  "libwebrtc-audio-processing-1-3": {
+   "reason": "echo-cancel plugin of PipeWire (not loaded)",
+   "required_by": [
+    "libspa-0.2-modules"
+   ]
+  }
+ },
+ "packages": [
+  {
+   "name": "cryptsetup-bin",
+   "version": "2:2.7.5-2",
+   "url": "https://deb.debian.org/debian/pool/main/c/cryptsetup/cryptsetup-bin_2.7.5-2_amd64.deb",
+   "sha256": "b77b192cf1c35f96da02134300bb227ab92c49eec2444268049fa1ce84fb9bc7",
+   "bytes": 503628,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/cryptsetup-bin_2.7.5-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250505T030140Z/pool/main/c/cryptsetup/cryptsetup-bin_2.7.5-2_amd64.deb"
+  },
+  {
+   "name": "dbus-bin",
+   "version": "1.16.2-2",
+   "url": "https://deb.debian.org/debian/pool/main/d/dbus/dbus-bin_1.16.2-2_amd64.deb",
+   "sha256": "a7c0785f89d3763bb83e2912237135a7d1c610e06f487c39b1d6408e88d46fb5",
+   "bytes": 80004,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/dbus-bin_1.16.2-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250309T040517Z/pool/main/d/dbus/dbus-bin_1.16.2-2_amd64.deb"
+  },
+  {
+   "name": "dbus-daemon",
+   "version": "1.16.2-2",
+   "url": "https://deb.debian.org/debian/pool/main/d/dbus/dbus-daemon_1.16.2-2_amd64.deb",
+   "sha256": "c91558cbd019bd5ec3e9fde0084976d5f61977f4ef0a9ed1ff48fe3a129b91d4",
+   "bytes": 158660,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/dbus-daemon_1.16.2-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250309T040517Z/pool/main/d/dbus/dbus-daemon_1.16.2-2_amd64.deb"
+  },
+  {
+   "name": "dbus-session-bus-common",
+   "version": "1.16.2-2",
+   "url": "https://deb.debian.org/debian/pool/main/d/dbus/dbus-session-bus-common_1.16.2-2_all.deb",
+   "sha256": "98bd27836c7170839ed9c84b00daad9ed7155bd3d42e3f0ec3faf497aafa5f5f",
+   "bytes": 52264,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/dbus-session-bus-common_1.16.2-2_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250309T040517Z/pool/main/d/dbus/dbus-session-bus-common_1.16.2-2_all.deb"
+  },
+  {
+   "name": "dirmngr",
+   "version": "2.4.7-21+deb13u1+b5",
+   "url": "https://deb.debian.org/debian/pool/main/g/gnupg2/dirmngr_2.4.7-21+deb13u1+b5_amd64.deb",
+   "sha256": "385b4689f43678dbd097ada002ec19733179777ac2a6c0229ae292cae17f0833",
+   "bytes": 383892,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/dirmngr_2.4.7-21+deb13u1+b5_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T143636Z/pool/main/g/gnupg2/dirmngr_2.4.7-21+deb13u1+b5_amd64.deb"
+  },
+  {
+   "name": "dmsetup",
+   "version": "2:1.02.205-2",
+   "url": "https://deb.debian.org/debian/pool/main/l/lvm2/dmsetup_1.02.205-2_amd64.deb",
+   "sha256": "4771f7ab0a907a8e5d02a6358ff016ae7cb49124906bada02fa882e141b615a0",
+   "bytes": 82344,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/dmsetup_1.02.205-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250505T203752Z/pool/main/l/lvm2/dmsetup_1.02.205-2_amd64.deb"
+  },
+  {
+   "name": "dosfstools",
+   "version": "4.2-1.2",
+   "url": "https://deb.debian.org/debian/pool/main/d/dosfstools/dosfstools_4.2-1.2_amd64.deb",
+   "sha256": "628551496a02e80eee83054b9c696b06ba8177159bf0afe9a5b4ab2fb94b1b41",
+   "bytes": 133092,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/dosfstools_4.2-1.2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250307T152105Z/pool/main/d/dosfstools/dosfstools_4.2-1.2_amd64.deb"
+  },
+  {
+   "name": "e2fsprogs",
+   "version": "1.47.2-3+b12",
+   "url": "https://deb.debian.org/debian/pool/main/e/e2fsprogs/e2fsprogs_1.47.2-3+b12_amd64.deb",
+   "sha256": "e9e638eb3e22b5f14d01ce0b28aa512a5a22fcc0e70d1c733444579b67ea236b",
+   "bytes": 591288,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/e2fsprogs_1.47.2-3+b12_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T025009Z/pool/main/e/e2fsprogs/e2fsprogs_1.47.2-3+b12_amd64.deb"
+  },
+  {
+   "name": "exfatprogs",
+   "version": "1.2.9-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/e/exfatprogs/exfatprogs_1.2.9-1+deb13u1_amd64.deb",
+   "sha256": "b48c77643a13fa6e33d362b993a251c6528cfec158b772b1d115df59117be32f",
+   "bytes": 71200,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/exfatprogs_1.2.9-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20251221T031240Z/pool/main/e/exfatprogs/exfatprogs_1.2.9-1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "fdisk",
+   "version": "2.41.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/u/util-linux/fdisk_2.41.5-0+deb13u1_amd64.deb",
+   "sha256": "7f37094ca3f63c3a07b4431532b0bcc4aa64291e75c48cabebf41bf42ad706b1",
+   "bytes": 158640,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/fdisk_2.41.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260814T165831Z/pool/updates/main/u/util-linux/fdisk_2.41.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "fuse2fs",
+   "version": "1.47.2-3+b12",
+   "url": "https://deb.debian.org/debian/pool/main/e/e2fsprogs/fuse2fs_1.47.2-3+b12_amd64.deb",
+   "sha256": "69df61ddf99c30f9a78dbd1848acbf14b67a3129e687eca25470bfd013a6e2f8",
+   "bytes": 50376,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/fuse2fs_1.47.2-3+b12_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T025009Z/pool/main/e/e2fsprogs/fuse2fs_1.47.2-3+b12_amd64.deb"
+  },
+  {
+   "name": "gnupg",
+   "version": "2.4.7-21+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/g/gnupg2/gnupg_2.4.7-21+deb13u1_all.deb",
+   "sha256": "e68f0fd24a7a62f1112ae3e442564e134f21040492f11d1aefa7b18de93ebf6e",
+   "bytes": 417112,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/gnupg_2.4.7-21+deb13u1_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260102T023725Z/pool/main/g/gnupg2/gnupg_2.4.7-21+deb13u1_all.deb"
+  },
+  {
+   "name": "gnupg-l10n",
+   "version": "2.4.7-21+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/g/gnupg2/gnupg-l10n_2.4.7-21+deb13u1_all.deb",
+   "sha256": "65c0b5b06123f81f08cfa9b0be313cbc9cf6255c550d70eabd8b175ce8928a35",
+   "bytes": 748620,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/gnupg-l10n_2.4.7-21+deb13u1_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260102T023725Z/pool/main/g/gnupg2/gnupg-l10n_2.4.7-21+deb13u1_all.deb"
+  },
+  {
+   "name": "gpg",
+   "version": "2.4.7-21+deb13u1+b5",
+   "url": "https://deb.debian.org/debian/pool/main/g/gnupg2/gpg_2.4.7-21+deb13u1+b5_amd64.deb",
+   "sha256": "3aeedf3d223e5e6aff08f03227af6ce308f4317472609f383350fd2ec20d33ae",
+   "bytes": 636212,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/gpg_2.4.7-21+deb13u1+b5_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T143636Z/pool/main/g/gnupg2/gpg_2.4.7-21+deb13u1+b5_amd64.deb"
+  },
+  {
+   "name": "gpg-agent",
+   "version": "2.4.7-21+deb13u1+b5",
+   "url": "https://deb.debian.org/debian/pool/main/g/gnupg2/gpg-agent_2.4.7-21+deb13u1+b5_amd64.deb",
+   "sha256": "ebc440c05dd5c5ba35f0b0035d7653866ce26c47c826ffbb5a3440773f28da03",
+   "bytes": 271000,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/gpg-agent_2.4.7-21+deb13u1+b5_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T143636Z/pool/main/g/gnupg2/gpg-agent_2.4.7-21+deb13u1+b5_amd64.deb"
+  },
+  {
+   "name": "gpgconf",
+   "version": "2.4.7-21+deb13u1+b5",
+   "url": "https://deb.debian.org/debian/pool/main/g/gnupg2/gpgconf_2.4.7-21+deb13u1+b5_amd64.deb",
+   "sha256": "14668f3f4847d2544bdff03c2ca8dbdd2fe0ad1bc7ded00941db291954c60f1b",
+   "bytes": 128880,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/gpgconf_2.4.7-21+deb13u1+b5_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T143636Z/pool/main/g/gnupg2/gpgconf_2.4.7-21+deb13u1+b5_amd64.deb"
+  },
+  {
+   "name": "gpgsm",
+   "version": "2.4.7-21+deb13u1+b5",
+   "url": "https://deb.debian.org/debian/pool/main/g/gnupg2/gpgsm_2.4.7-21+deb13u1+b5_amd64.deb",
+   "sha256": "092f4675a1810ca7b51a1d53595f9e0c3ab65210c15805749e91030769e2301b",
+   "bytes": 275832,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/gpgsm_2.4.7-21+deb13u1+b5_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T143636Z/pool/main/g/gnupg2/gpgsm_2.4.7-21+deb13u1+b5_amd64.deb"
+  },
+  {
+   "name": "iso-codes",
+   "version": "4.18.0-1",
+   "url": "https://deb.debian.org/debian/pool/main/i/iso-codes/iso-codes_4.18.0-1_all.deb",
+   "sha256": "969582afb02fd3f0833a666b2112931a999c4f6b23e7fe514f8051dfd7672a45",
+   "bytes": 3124584,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/iso-codes_4.18.0-1_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250412T025124Z/pool/main/i/iso-codes/iso-codes_4.18.0-1_all.deb"
+  },
+  {
+   "name": "libaom3",
+   "version": "3.12.1-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/a/aom/libaom3_3.12.1-1+deb13u1_amd64.deb",
+   "sha256": "743eec7c94ae30295bc557ebac3dfae948e7390e89a2743c585d56297e9d312e",
+   "bytes": 1871712,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libaom3_3.12.1-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260805T021040Z/pool/updates/main/a/aom/libaom3_3.12.1-1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libapparmor1",
+   "version": "4.1.0-1",
+   "url": "https://deb.debian.org/debian/pool/main/a/apparmor/libapparmor1_4.1.0-1_amd64.deb",
+   "sha256": "4158976c77038b93021967f425b4cc505df18c4f5e3f444732399e7ed4af4419",
+   "bytes": 43688,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libapparmor1_4.1.0-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250410T205407Z/pool/main/a/apparmor/libapparmor1_4.1.0-1_amd64.deb"
+  },
+  {
+   "name": "libassuan9",
+   "version": "3.0.2-2",
+   "url": "https://deb.debian.org/debian/pool/main/liba/libassuan/libassuan9_3.0.2-2_amd64.deb",
+   "sha256": "9d78ef8f016e7f24b5e20d1ce91939fe0f1f897e5f9059793201e930ded7eb8e",
+   "bytes": 61520,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libassuan9_3.0.2-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250301T150051Z/pool/main/liba/libassuan/libassuan9_3.0.2-2_amd64.deb"
+  },
+  {
+   "name": "libaudit-common",
+   "version": "1:4.0.2-2+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/a/audit/libaudit-common_4.0.2-2+deb13u1_all.deb",
+   "sha256": "b9d32e5ff04fd747aacb7d6b3ebbbbf734ddefb2f1695f0b1b2a4b5e51b1052e",
+   "bytes": 12812,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libaudit-common_4.0.2-2+deb13u1_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260905T205002Z/pool/main/a/audit/libaudit-common_4.0.2-2+deb13u1_all.deb"
+  },
+  {
+   "name": "libaudit1",
+   "version": "1:4.0.2-2+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/a/audit/libaudit1_4.0.2-2+deb13u1_amd64.deb",
+   "sha256": "3d1dd3f031a56f01b747e2acc0e14575212580e6fa63d800c44cb0a31f1edfd7",
+   "bytes": 57680,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libaudit1_4.0.2-2+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260905T205002Z/pool/main/a/audit/libaudit1_4.0.2-2+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libavcodec61",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libavcodec61_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "6c07da16b276827973463bdd22607721df1c2877641c753d2418cf6bf49a0f2e",
+   "bytes": 5821268,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libavcodec61_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libavcodec61_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libavformat61",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libavformat61_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "4b580060cebbd33a25589ba71074e3106caf2826bcdb82cf8936b52960f34fb2",
+   "bytes": 1203340,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libavformat61_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libavformat61_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libavutil59",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libavutil59_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "bb5fe4ea1eef338c8346bf67cc728dac20b94451ad31db391d03d1f2b3fa37c1",
+   "bytes": 424956,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libavutil59_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libavutil59_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libbluray2",
+   "version": "1:1.3.4-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libb/libbluray/libbluray2_1.3.4-1+b2_amd64.deb",
+   "sha256": "82f9e58e8dfdfeb57b273111433c335500c26553eb82f2a025e94ed9fdae2c21",
+   "bytes": 138412,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libbluray2_1.3.4-1+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libb/libbluray/libbluray2_1.3.4-1+b2_amd64.deb"
+  },
+  {
+   "name": "libcap-ng0",
+   "version": "0.8.5-4+b1",
+   "url": "https://deb.debian.org/debian/pool/main/libc/libcap-ng/libcap-ng0_0.8.5-4+b1_amd64.deb",
+   "sha256": "20a9e4b0619a3eb2566338223bed135dde5a601eaa2f8fdd5f20b94506addcac",
+   "bytes": 17584,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libcap-ng0_0.8.5-4+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250227T025207Z/pool/main/libc/libcap-ng/libcap-ng0_0.8.5-4+b1_amd64.deb"
+  },
+  {
+   "name": "libchromaprint1",
+   "version": "1.5.1-7",
+   "url": "https://deb.debian.org/debian/pool/main/c/chromaprint/libchromaprint1_1.5.1-7_amd64.deb",
+   "sha256": "ed8decea8352ae56e80862c4630c83f4f863d4eea653382ed8ae43ffacda60b5",
+   "bytes": 42948,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libchromaprint1_1.5.1-7_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250101T144208Z/pool/main/c/chromaprint/libchromaprint1_1.5.1-7_amd64.deb"
+  },
+  {
+   "name": "libcjson1",
+   "version": "1.7.18-3.1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/c/cjson/libcjson1_1.7.18-3.1+deb13u1_amd64.deb",
+   "sha256": "e10b7fb966251f4f09690cb35f9e8fed6924194ec2d6973910d9e157cda82657",
+   "bytes": 29848,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libcjson1_1.7.18-3.1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20250914T181939Z/pool/updates/main/c/cjson/libcjson1_1.7.18-3.1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libcodec2-1.2",
+   "version": "1.2.0-3",
+   "url": "https://deb.debian.org/debian/pool/main/c/codec2/libcodec2-1.2_1.2.0-3_amd64.deb",
+   "sha256": "d68a3b754be7aa2d724d01d2079c542fc7cfa53eaa4ac89fbc6e63d950c02bd6",
+   "bytes": 8170032,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libcodec2-1.2_1.2.0-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250127T085601Z/pool/main/c/codec2/libcodec2-1.2_1.2.0-3_amd64.deb"
+  },
+  {
+   "name": "libcryptsetup12",
+   "version": "2:2.7.5-2",
+   "url": "https://deb.debian.org/debian/pool/main/c/cryptsetup/libcryptsetup12_2.7.5-2_amd64.deb",
+   "sha256": "84f6596296c346c1c8f6bb16b0d4d485215b7a23a23ff21e9c28e35822d45a7b",
+   "bytes": 254056,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libcryptsetup12_2.7.5-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250505T030140Z/pool/main/c/cryptsetup/libcryptsetup12_2.7.5-2_amd64.deb"
+  },
+  {
+   "name": "libdav1d7",
+   "version": "1.5.1-1",
+   "url": "https://deb.debian.org/debian/pool/main/d/dav1d/libdav1d7_1.5.1-1_amd64.deb",
+   "sha256": "8c64de4465a8ae1ca23e1dada1dfc73d7b431540fd5ae18f21430928576d5b05",
+   "bytes": 558612,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libdav1d7_1.5.1-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250123T210549Z/pool/main/d/dav1d/libdav1d7_1.5.1-1_amd64.deb"
+  },
+  {
+   "name": "libdevmapper1.02.1",
+   "version": "2:1.02.205-2",
+   "url": "https://deb.debian.org/debian/pool/main/l/lvm2/libdevmapper1.02.1_1.02.205-2_amd64.deb",
+   "sha256": "e924e0df8823987f271b7d3a375dc2f8adcd76db66f09d0273043c885edb0af0",
+   "bytes": 134640,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libdevmapper1.02.1_1.02.205-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250505T203752Z/pool/main/l/lvm2/libdevmapper1.02.1_1.02.205-2_amd64.deb"
+  },
+  {
+   "name": "libdvdnav4",
+   "version": "6.1.1-3+b1",
+   "url": "https://deb.debian.org/debian/pool/main/libd/libdvdnav/libdvdnav4_6.1.1-3+b1_amd64.deb",
+   "sha256": "8368250b65cc26911fd37acdeeed58e9ce5bd390e941f687abecca9d5cd659f0",
+   "bytes": 44532,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libdvdnav4_6.1.1-3+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libd/libdvdnav/libdvdnav4_6.1.1-3+b1_amd64.deb"
+  },
+  {
+   "name": "libdvdread8t64",
+   "version": "6.1.3-2",
+   "url": "https://deb.debian.org/debian/pool/main/libd/libdvdread/libdvdread8t64_6.1.3-2_amd64.deb",
+   "sha256": "f753a23580c00a2166211607a5511a9c25d75c9ebfc34598b6526637de150fec",
+   "bytes": 86248,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libdvdread8t64_6.1.3-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241013T023909Z/pool/main/libd/libdvdread/libdvdread8t64_6.1.3-2_amd64.deb"
+  },
+  {
+   "name": "libebur128-1",
+   "version": "1.2.6-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libe/libebur128/libebur128-1_1.2.6-1+b2_amd64.deb",
+   "sha256": "ffeea31cb2a88deee3cb76ac04b8a4d4aa3d9e3e7ca3ca8485b0eefc6f3ba26f",
+   "bytes": 14964,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libebur128-1_1.2.6-1+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241016T143837Z/pool/main/libe/libebur128/libebur128-1_1.2.6-1+b2_amd64.deb"
+  },
+  {
+   "name": "libext2fs2t64",
+   "version": "1.47.2-3+b12",
+   "url": "https://deb.debian.org/debian/pool/main/e/e2fsprogs/libext2fs2t64_1.47.2-3+b12_amd64.deb",
+   "sha256": "9f5783fa48239e42260d41846fbc6c8b19c233251063524456096195660eaa09",
+   "bytes": 212664,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libext2fs2t64_1.47.2-3+b12_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T025009Z/pool/main/e/e2fsprogs/libext2fs2t64_1.47.2-3+b12_amd64.deb"
+  },
+  {
+   "name": "libfdisk1",
+   "version": "2.41.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/u/util-linux/libfdisk1_2.41.5-0+deb13u1_amd64.deb",
+   "sha256": "7f96d173cc01787201691f80ca9b335b8c7d6cdcc6fb81011302d4a005ff5089",
+   "bytes": 214600,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libfdisk1_2.41.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260814T165831Z/pool/updates/main/u/util-linux/libfdisk1_2.41.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libflac14",
+   "version": "1.5.0+ds-2",
+   "url": "https://deb.debian.org/debian/pool/main/f/flac/libflac14_1.5.0+ds-2_amd64.deb",
+   "sha256": "658b9f77d35638caf75dfaea4f6d5cde196104d5662f0776e23d7cc450bd4cb5",
+   "bytes": 209588,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libflac14_1.5.0+ds-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250221T150818Z/pool/main/f/flac/libflac14_1.5.0+ds-2_amd64.deb"
+  },
+  {
+   "name": "libfuse3-4",
+   "version": "3.17.2-3",
+   "url": "https://deb.debian.org/debian/pool/main/f/fuse3/libfuse3-4_3.17.2-3_amd64.deb",
+   "sha256": "92e2d521ff872755a13aa69dba7b24025a7dc0f0f5aa708c9a86cd3565f570da",
+   "bytes": 98748,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools",
+    "screencast"
+   ],
+   "filename": "debs/libfuse3-4_3.17.2-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250717T142928Z/pool/main/f/fuse3/libfuse3-4_3.17.2-3_amd64.deb"
+  },
+  {
+   "name": "libgcrypt20",
+   "version": "1.11.0-7+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/libg/libgcrypt20/libgcrypt20_1.11.0-7+deb13u1_amd64.deb",
+   "sha256": "f0eb41f8cb40896e0822e9ab65611e8383c12b721c76c54764f744abb4a8c247",
+   "bytes": 843104,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libgcrypt20_1.11.0-7+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260522T214930Z/pool/updates/main/libg/libgcrypt20/libgcrypt20_1.11.0-7+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libgme0",
+   "version": "0.6.3-7+b2",
+   "url": "https://deb.debian.org/debian/pool/main/g/game-music-emu/libgme0_0.6.3-7+b2_amd64.deb",
+   "sha256": "fbcef23f20099dd7b88a3d9edb79482359b2ab845632acb929313df7d2c5b6b7",
+   "bytes": 130908,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libgme0_0.6.3-7+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241028T215736Z/pool/main/g/game-music-emu/libgme0_0.6.3-7+b2_amd64.deb"
+  },
+  {
+   "name": "libgomp1",
+   "version": "14.2.0-19",
+   "url": "https://deb.debian.org/debian/pool/main/g/gcc-14/libgomp1_14.2.0-19_amd64.deb",
+   "sha256": "72b7a1a33c48f3195efeb044111b34ae684b1e640bb6495c832443b798601cd5",
+   "bytes": 137148,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libgomp1_14.2.0-19_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250315T204837Z/pool/main/g/gcc-14/libgomp1_14.2.0-19_amd64.deb"
+  },
+  {
+   "name": "libgpg-error0",
+   "version": "1.51-4",
+   "url": "https://deb.debian.org/debian/pool/main/libg/libgpg-error/libgpg-error0_1.51-4_amd64.deb",
+   "sha256": "22b95570fd41c113ef6f5651563b4d748292844baab1278a46eb940c1dec2322",
+   "bytes": 82108,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libgpg-error0_1.51-4_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250323T211040Z/pool/main/libg/libgpg-error/libgpg-error0_1.51-4_amd64.deb"
+  },
+  {
+   "name": "libgpgme11t64",
+   "version": "1.24.2-3",
+   "url": "https://deb.debian.org/debian/pool/main/g/gpgme1.0/libgpgme11t64_1.24.2-3_amd64.deb",
+   "sha256": "6650203af59ccf73b22cd6904fb179a799cb70d62885b19ae725c0655c04241c",
+   "bytes": 345612,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libgpgme11t64_1.24.2-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250507T204009Z/pool/main/g/gpgme1.0/libgpgme11t64_1.24.2-3_amd64.deb"
+  },
+  {
+   "name": "libgpgmepp6t64",
+   "version": "1.24.2-3",
+   "url": "https://deb.debian.org/debian/pool/main/g/gpgme1.0/libgpgmepp6t64_1.24.2-3_amd64.deb",
+   "sha256": "81860c69f1480af6969de16845e2091dba9fca1e33732411e28437ea62e1a625",
+   "bytes": 340548,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libgpgmepp6t64_1.24.2-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250507T204009Z/pool/main/g/gpgme1.0/libgpgmepp6t64_1.24.2-3_amd64.deb"
+  },
+  {
+   "name": "libgsm1",
+   "version": "1.0.22-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libg/libgsm/libgsm1_1.0.22-1+b2_amd64.deb",
+   "sha256": "388909810b0133b0dd8ea84884cd34db7bcbbd0f2643a7a65296a34644704a5e",
+   "bytes": 29304,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libgsm1_1.0.22-1+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libg/libgsm/libgsm1_1.0.22-1+b2_amd64.deb"
+  },
+  {
+   "name": "libgstreamer-plugins-base1.0-0",
+   "version": "1.26.2-1+deb13u2",
+   "url": "https://deb.debian.org/debian-security/pool/updates/main/g/gst-plugins-base1.0/libgstreamer-plugins-base1.0-0_1.26.2-1+deb13u2_amd64.deb",
+   "sha256": "b476f0e622edf46394c8f7eb40032a5db30d60eccae3332d2cd8d03ac65b8a8a",
+   "bytes": 996672,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie-security",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libgstreamer-plugins-base1.0-0_1.26.2-1+deb13u2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260908T190337Z/pool/updates/main/g/gst-plugins-base1.0/libgstreamer-plugins-base1.0-0_1.26.2-1+deb13u2_amd64.deb"
+  },
+  {
+   "name": "libgstreamer1.0-0",
+   "version": "1.26.2-2",
+   "url": "https://deb.debian.org/debian/pool/main/g/gstreamer1.0/libgstreamer1.0-0_1.26.2-2_amd64.deb",
+   "sha256": "08b463307fbde5496a346b1bb300b465cd22bd326f6f4634f482bf441af28a9b",
+   "bytes": 1421116,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libgstreamer1.0-0_1.26.2-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250630T203427Z/pool/main/g/gstreamer1.0/libgstreamer1.0-0_1.26.2-2_amd64.deb"
+  },
+  {
+   "name": "libgudev-1.0-0",
+   "version": "238-6",
+   "url": "https://deb.debian.org/debian/pool/main/libg/libgudev/libgudev-1.0-0_238-6_amd64.deb",
+   "sha256": "890a55ea26f52062f377389e6326abeadb72a14741c95ab6a1c5a19c77c3c3d0",
+   "bytes": 14504,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libgudev-1.0-0_238-6_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250110T023814Z/pool/main/libg/libgudev/libgudev-1.0-0_238-6_amd64.deb"
+  },
+  {
+   "name": "libhwy1t64",
+   "version": "1.2.0-2+b2",
+   "url": "https://deb.debian.org/debian/pool/main/h/highway/libhwy1t64_1.2.0-2+b2_amd64.deb",
+   "sha256": "540c4ff28255fbfa89468061b722dfc2b773b0c1ecf163a063202482dea5b119",
+   "bytes": 676044,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libhwy1t64_1.2.0-2+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250105T040337Z/pool/main/h/highway/libhwy1t64_1.2.0-2+b2_amd64.deb"
+  },
+  {
+   "name": "libjson-c5",
+   "version": "0.18+ds-1",
+   "url": "https://deb.debian.org/debian/pool/main/j/json-c/libjson-c5_0.18+ds-1_amd64.deb",
+   "sha256": "4fbd5fb4d54c626f05d68abf38a31533fbf1bf4a87068696abe041ee9c974fe0",
+   "bytes": 45956,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libjson-c5_0.18+ds-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20240921T025122Z/pool/main/j/json-c/libjson-c5_0.18+ds-1_amd64.deb"
+  },
+  {
+   "name": "libjson-glib-1.0-0",
+   "version": "1.10.6+ds-2",
+   "url": "https://deb.debian.org/debian/pool/main/j/json-glib/libjson-glib-1.0-0_1.10.6+ds-2_amd64.deb",
+   "sha256": "2d5d71fe1f2b6b05b25aa4306cf22773d7bad669c04ce53b5745b0ed8d911d06",
+   "bytes": 64440,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libjson-glib-1.0-0_1.10.6+ds-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250317T205300Z/pool/main/j/json-glib/libjson-glib-1.0-0_1.10.6+ds-2_amd64.deb"
+  },
+  {
+   "name": "libjson-glib-1.0-common",
+   "version": "1.10.6+ds-2",
+   "url": "https://deb.debian.org/debian/pool/main/j/json-glib/libjson-glib-1.0-common_1.10.6+ds-2_all.deb",
+   "sha256": "2c6352e0b10b3bf2fe184eeaa5f4e8cfa69b82053dc2e5ef137f951ba59315c8",
+   "bytes": 62300,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libjson-glib-1.0-common_1.10.6+ds-2_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250317T205300Z/pool/main/j/json-glib/libjson-glib-1.0-common_1.10.6+ds-2_all.deb"
+  },
+  {
+   "name": "libjxl0.11",
+   "version": "0.11.2-0.1~deb13u3",
+   "url": "https://deb.debian.org/debian-security/pool/updates/main/j/jpeg-xl/libjxl0.11_0.11.2-0.1~deb13u3_amd64.deb",
+   "sha256": "ddcb149f875b2ed6ab9160c59c1f46eef48b821005033e574dc829e6deacc26e",
+   "bytes": 1133480,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie-security",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libjxl0.11_0.11.2-0.1~deb13u3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20261015T200449Z/pool/updates/main/j/jpeg-xl/libjxl0.11_0.11.2-0.1~deb13u3_amd64.deb"
+  },
+  {
+   "name": "libksba8",
+   "version": "1.6.7-2+b1",
+   "url": "https://deb.debian.org/debian/pool/main/libk/libksba/libksba8_1.6.7-2+b1_amd64.deb",
+   "sha256": "45bc1bfaf41a5e1136b1c1f58c495a950888da33a617de24202f3568e45b9572",
+   "bytes": 136048,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libksba8_1.6.7-2+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libk/libksba/libksba8_1.6.7-2+b1_amd64.deb"
+  },
+  {
+   "name": "liblua5.4-0",
+   "version": "5.4.7-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/l/lua5.4/liblua5.4-0_5.4.7-1+b2_amd64.deb",
+   "sha256": "3456e23667f21a5bea4f2182ec878621bf4c47fbc9819fdaad8835d6d1ee6247",
+   "bytes": 146640,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/liblua5.4-0_5.4.7-1+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250105T040337Z/pool/main/l/lua5.4/liblua5.4-0_5.4.7-1+b2_amd64.deb"
+  },
+  {
+   "name": "libmbedcrypto16",
+   "version": "3.6.6-0.1~deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/m/mbedtls/libmbedcrypto16_3.6.6-0.1~deb13u1_amd64.deb",
+   "sha256": "b38baf2ecaca7b28b3005d34b8108ee9b17681426b20662813995e939aea6dfa",
+   "bytes": 365220,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libmbedcrypto16_3.6.6-0.1~deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260905T205002Z/pool/main/m/mbedtls/libmbedcrypto16_3.6.6-0.1~deb13u1_amd64.deb"
+  },
+  {
+   "name": "libmp3lame0",
+   "version": "3.100-6+b3",
+   "url": "https://deb.debian.org/debian/pool/main/l/lame/libmp3lame0_3.100-6+b3_amd64.deb",
+   "sha256": "3867319c9fbbc8cc25f2d1dc1d75d13548c84c37fa709c1ac9ca02ac051b63ab",
+   "bytes": 362660,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "player",
+    "screencast"
+   ],
+   "filename": "debs/libmp3lame0_3.100-6+b3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/l/lame/libmp3lame0_3.100-6+b3_amd64.deb"
+  },
+  {
+   "name": "libmpg123-0t64",
+   "version": "1.32.10-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/m/mpg123/libmpg123-0t64_1.32.10-1+deb13u1_amd64.deb",
+   "sha256": "31fa6ef638f1fdbe198faee0b6fe50d9dd468077f8247cc3dbf6b2250abb6101",
+   "bytes": 149184,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "player",
+    "screencast"
+   ],
+   "filename": "debs/libmpg123-0t64_1.32.10-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260306T023157Z/pool/main/m/mpg123/libmpg123-0t64_1.32.10-1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libncursesw6",
+   "version": "6.5+20250216-2",
+   "url": "https://deb.debian.org/debian/pool/main/n/ncurses/libncursesw6_6.5+20250216-2_amd64.deb",
+   "sha256": "47baa2e11579583654583a066b69bd5a5d2f22423081f707ed6c0c3ba6d538b7",
+   "bytes": 135484,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools",
+    "documents",
+    "screencast"
+   ],
+   "filename": "debs/libncursesw6_6.5+20250216-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250306T211336Z/pool/main/n/ncurses/libncursesw6_6.5+20250216-2_amd64.deb"
+  },
+  {
+   "name": "libnorm1t64",
+   "version": "1.5.9+dfsg-3.1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/n/norm/libnorm1t64_1.5.9+dfsg-3.1+b2_amd64.deb",
+   "sha256": "cf48143ffa3886224cd0af63a8ecfac6f87177d80e7a053793c8621781b944ea",
+   "bytes": 221468,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libnorm1t64_1.5.9+dfsg-3.1+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250105T040337Z/pool/main/n/norm/libnorm1t64_1.5.9+dfsg-3.1+b2_amd64.deb"
+  },
+  {
+   "name": "libnpth0t64",
+   "version": "1.8-3",
+   "url": "https://deb.debian.org/debian/pool/main/n/npth/libnpth0t64_1.8-3_amd64.deb",
+   "sha256": "37d489976ef91ca0165a7789a7a7ac5923ee3cfadf316ac3e87582e15d0523d7",
+   "bytes": 23248,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libnpth0t64_1.8-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250412T025124Z/pool/main/n/npth/libnpth0t64_1.8-3_amd64.deb"
+  },
+  {
+   "name": "libnuma1",
+   "version": "2.0.19-1",
+   "url": "https://deb.debian.org/debian/pool/main/n/numactl/libnuma1_2.0.19-1_amd64.deb",
+   "sha256": "e578583f73f8208564e5035b18aa729c441fc7ecb389c666923552e123f4d655",
+   "bytes": 22212,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libnuma1_2.0.19-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250423T023047Z/pool/main/n/numactl/libnuma1_2.0.19-1_amd64.deb"
+  },
+  {
+   "name": "libogg0",
+   "version": "1.3.5-3+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libo/libogg/libogg0_1.3.5-3+b2_amd64.deb",
+   "sha256": "911aec914f5bda0788164ff8068b682537378bf8d407b1d6c1b377522f96b83b",
+   "bytes": 23812,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "player",
+    "screencast"
+   ],
+   "filename": "debs/libogg0_1.3.5-3+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libo/libogg/libogg0_1.3.5-3+b2_amd64.deb"
+  },
+  {
+   "name": "libopenjp2-7",
+   "version": "2.5.3-2.1~deb13u2",
+   "url": "https://deb.debian.org/debian/pool/main/o/openjpeg2/libopenjp2-7_2.5.3-2.1~deb13u2_amd64.deb",
+   "sha256": "7ddf6360e8845853ba3c9cfaefc2ad6b92b2627eb8564a257f5f2a4c857f8748",
+   "bytes": 204616,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "documents",
+    "player"
+   ],
+   "filename": "debs/libopenjp2-7_2.5.3-2.1~deb13u2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260515T214514Z/pool/updates/main/o/openjpeg2/libopenjp2-7_2.5.3-2.1~deb13u2_amd64.deb"
+  },
+  {
+   "name": "libopenmpt0t64",
+   "version": "0.7.13-1+b1",
+   "url": "https://deb.debian.org/debian/pool/main/libo/libopenmpt/libopenmpt0t64_0.7.13-1+b1_amd64.deb",
+   "sha256": "37537d1b0dc3798d9157aa453427609a3e7f52c0c89b36563764c193194aaa6a",
+   "bytes": 855104,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libopenmpt0t64_0.7.13-1+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250221T210351Z/pool/main/libo/libopenmpt/libopenmpt0t64_0.7.13-1+b1_amd64.deb"
+  },
+  {
+   "name": "libopus0",
+   "version": "1.5.2-2",
+   "url": "https://deb.debian.org/debian/pool/main/o/opus/libopus0_1.5.2-2_amd64.deb",
+   "sha256": "794056db33d71b2ac4bd8b5a4eb23b627bcb8a49d123c33b6e841a996253a067",
+   "bytes": 2851932,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "player",
+    "screencast"
+   ],
+   "filename": "debs/libopus0_1.5.2-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20240704T083019Z/pool/main/o/opus/libopus0_1.5.2-2_amd64.deb"
+  },
+  {
+   "name": "liborc-0.4-0t64",
+   "version": "1:0.4.41-1",
+   "url": "https://deb.debian.org/debian/pool/main/o/orc/liborc-0.4-0t64_0.4.41-1_amd64.deb",
+   "sha256": "5b9afe78be0dd71399c0d4d7e5f26beb6ddf207279997942d8280be1b20bd58c",
+   "bytes": 189604,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/liborc-0.4-0t64_0.4.41-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250218T144938Z/pool/main/o/orc/liborc-0.4-0t64_0.4.41-1_amd64.deb"
+  },
+  {
+   "name": "libpgm-5.3-0t64",
+   "version": "5.3.128~dfsg-2.1+b1",
+   "url": "https://deb.debian.org/debian/pool/main/libp/libpgm/libpgm-5.3-0t64_5.3.128~dfsg-2.1+b1_amd64.deb",
+   "sha256": "865c47a7865da63e7d620f0999ab7d10cdae8b638b691061166975c654a0e5f9",
+   "bytes": 161816,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libpgm-5.3-0t64_5.3.128~dfsg-2.1+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libp/libpgm/libpgm-5.3-0t64_5.3.128~dfsg-2.1+b1_amd64.deb"
+  },
+  {
+   "name": "libpipewire-0.3-0t64",
+   "version": "1.4.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/p/pipewire/libpipewire-0.3-0t64_1.4.2-1_amd64.deb",
+   "sha256": "68522d7dff91b0f759fe58e685e19422bc2bb43dc8d6fd41f025954da09a3d0f",
+   "bytes": 289872,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libpipewire-0.3-0t64_1.4.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T210755Z/pool/main/p/pipewire/libpipewire-0.3-0t64_1.4.2-1_amd64.deb"
+  },
+  {
+   "name": "libpipewire-0.3-modules",
+   "version": "1.4.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/p/pipewire/libpipewire-0.3-modules_1.4.2-1_amd64.deb",
+   "sha256": "ee9a07d97d80369a7377b83bdfbc5178d80dd76a49b3df5bff294b878b9afa53",
+   "bytes": 809764,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libpipewire-0.3-modules_1.4.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T210755Z/pool/main/p/pipewire/libpipewire-0.3-modules_1.4.2-1_amd64.deb"
+  },
+  {
+   "name": "libpoppler147",
+   "version": "25.03.0-5+deb13u4",
+   "url": "https://deb.debian.org/debian/pool/main/p/poppler/libpoppler147_25.03.0-5+deb13u4_amd64.deb",
+   "sha256": "2466115f6d92266415f53c5fb88348d980710880bae888d96d6e3cc3a0a1ed3b",
+   "bytes": 2036064,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/libpoppler147_25.03.0-5+deb13u4_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260704T211317Z/pool/main/p/poppler/libpoppler147_25.03.0-5+deb13u4_amd64.deb"
+  },
+  {
+   "name": "libpopt0",
+   "version": "1.19+dfsg-2",
+   "url": "https://deb.debian.org/debian/pool/main/p/popt/libpopt0_1.19+dfsg-2_amd64.deb",
+   "sha256": "07f649b706852af937654295697dcfc7858f3295718ec18681dce1704663e4f2",
+   "bytes": 43844,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libpopt0_1.19+dfsg-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241030T150311Z/pool/main/p/popt/libpopt0_1.19+dfsg-2_amd64.deb"
+  },
+  {
+   "name": "librabbitmq4",
+   "version": "0.15.0-1+deb13u2",
+   "url": "https://deb.debian.org/debian/pool/main/libr/librabbitmq/librabbitmq4_0.15.0-1+deb13u2_amd64.deb",
+   "sha256": "7b81f891935c05a01ddca461564906dbc3c48f02519b2c20b8ca7590f2868112",
+   "bytes": 42508,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/librabbitmq4_0.15.0-1+deb13u2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260818T184310Z/pool/updates/main/libr/librabbitmq/librabbitmq4_0.15.0-1+deb13u2_amd64.deb"
+  },
+  {
+   "name": "librav1e0.7",
+   "version": "0.7.1-9+b2",
+   "url": "https://deb.debian.org/debian/pool/main/r/rust-rav1e/librav1e0.7_0.7.1-9+b2_amd64.deb",
+   "sha256": "d5b1373a8d6905ee4523faf1db7a626dc660e03836ec91b616e57ba386f47eb6",
+   "bytes": 946396,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/librav1e0.7_0.7.1-9+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250509T085028Z/pool/main/r/rust-rav1e/librav1e0.7_0.7.1-9+b2_amd64.deb"
+  },
+  {
+   "name": "libreadline8t64",
+   "version": "8.2-6",
+   "url": "https://deb.debian.org/debian/pool/main/r/readline/libreadline8t64_8.2-6_amd64.deb",
+   "sha256": "eeadf2b5e755c9f183883feea2d9b5b28560284275d5f54d3e55d0923b1d0967",
+   "bytes": 168832,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools",
+    "documents",
+    "screencast"
+   ],
+   "filename": "debs/libreadline8t64_8.2-6_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241213T203501Z/pool/main/r/readline/libreadline8t64_8.2-6_amd64.deb"
+  },
+  {
+   "name": "librist4",
+   "version": "0.2.11+dfsg-1",
+   "url": "https://deb.debian.org/debian/pool/main/libr/librist/librist4_0.2.11+dfsg-1_amd64.deb",
+   "sha256": "a3f66bd87fdd95561ec41894a782ca9e2e9272ed72c925be8a44da95e41a03b2",
+   "bytes": 72092,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/librist4_0.2.11+dfsg-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241123T144055Z/pool/main/libr/librist/librist4_0.2.11+dfsg-1_amd64.deb"
+  },
+  {
+   "name": "librsvg2-2",
+   "version": "2.60.0+dfsg-1+deb13u1",
+   "url": "https://deb.debian.org/debian-security/pool/updates/main/libr/librsvg/librsvg2-2_2.60.0+dfsg-1+deb13u1_amd64.deb",
+   "sha256": "5f68f720eccefebda3855a30007cab9d7662042ccbc01c126aa5f697ae6e5791",
+   "bytes": 1794824,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie-security",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/librsvg2-2_2.60.0+dfsg-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20261012T204506Z/pool/updates/main/libr/librsvg/librsvg2-2_2.60.0+dfsg-1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libshine3",
+   "version": "3.1.1-2+b2",
+   "url": "https://deb.debian.org/debian/pool/main/s/shine/libshine3_3.1.1-2+b2_amd64.deb",
+   "sha256": "8908eb0c70893d122ee9cbed7186736ad94b45716404ef9622845bdd7d17b29d",
+   "bytes": 23128,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libshine3_3.1.1-2+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/s/shine/libshine3_3.1.1-2+b2_amd64.deb"
+  },
+  {
+   "name": "libsmartcols1",
+   "version": "2.41.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/u/util-linux/libsmartcols1_2.41.5-0+deb13u1_amd64.deb",
+   "sha256": "d96bac9c8805685f2734885098a214b82950da6ebb182c27a6b7a124a0323392",
+   "bytes": 143216,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libsmartcols1_2.41.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260814T165831Z/pool/updates/main/u/util-linux/libsmartcols1_2.41.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libsnappy1v5",
+   "version": "1.2.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/s/snappy/libsnappy1v5_1.2.2-1_amd64.deb",
+   "sha256": "53ec5f1050d64375a63cd1c30ee4a6d21ef0cfd485f9999aa0b70dd424ca3465",
+   "bytes": 29252,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libsnappy1v5_1.2.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250330T204354Z/pool/main/s/snappy/libsnappy1v5_1.2.2-1_amd64.deb"
+  },
+  {
+   "name": "libsndfile1",
+   "version": "1.2.2-2+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/libs/libsndfile/libsndfile1_1.2.2-2+deb13u1_amd64.deb",
+   "sha256": "d92263a045554e6f39c6b1c2ee4cca44a3248d9b9339301ff195969bf84b75eb",
+   "bytes": 199172,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libsndfile1_1.2.2-2+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260307T022716Z/pool/main/libs/libsndfile/libsndfile1_1.2.2-2+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libsodium23",
+   "version": "1.0.18-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/libs/libsodium/libsodium23_1.0.18-1+deb13u1_amd64.deb",
+   "sha256": "9ff9d97bb7ce3aee7f6e6ec3a785cdbe237454a7b9fd84728121bc4ef2bebebe",
+   "bytes": 165028,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libsodium23_1.0.18-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260105T193105Z/pool/updates/main/libs/libsodium/libsodium23_1.0.18-1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libsoxr0",
+   "version": "0.1.3-4+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libs/libsoxr/libsoxr0_0.1.3-4+b2_amd64.deb",
+   "sha256": "384caa47b6cfe780f30d33c5dfb1c18f6579aed9f3bdbf7f8cd0395ab2d537b7",
+   "bytes": 81008,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libsoxr0_0.1.3-4+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libs/libsoxr/libsoxr0_0.1.3-4+b2_amd64.deb"
+  },
+  {
+   "name": "libspa-0.2-modules",
+   "version": "1.4.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/p/pipewire/libspa-0.2-modules_1.4.2-1_amd64.deb",
+   "sha256": "f559422557a6e98700278d572211a9715638556ac4171aa28076981cfed580d8",
+   "bytes": 1032404,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libspa-0.2-modules_1.4.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T210755Z/pool/main/p/pipewire/libspa-0.2-modules_1.4.2-1_amd64.deb"
+  },
+  {
+   "name": "libspeex1",
+   "version": "1.2.1-3",
+   "url": "https://deb.debian.org/debian/pool/main/s/speex/libspeex1_1.2.1-3_amd64.deb",
+   "sha256": "26623d450c2a51f9f6801b19ee5be1303aee4087557d1389020a0df00afa6e77",
+   "bytes": 56824,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libspeex1_1.2.1-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241030T150311Z/pool/main/s/speex/libspeex1_1.2.1-3_amd64.deb"
+  },
+  {
+   "name": "libsrt1.5-gnutls",
+   "version": "1.5.4-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/s/srt/libsrt1.5-gnutls_1.5.4-1+deb13u1_amd64.deb",
+   "sha256": "234ed0b5fcff17d2ecce4c625d897b78545f94f5096b1ec689e9a678f9067f1c",
+   "bytes": 347996,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libsrt1.5-gnutls_1.5.4-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260818T205439Z/pool/updates/main/s/srt/libsrt1.5-gnutls_1.5.4-1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libss2",
+   "version": "1.47.2-3+b12",
+   "url": "https://deb.debian.org/debian/pool/main/e/e2fsprogs/libss2_1.47.2-3+b12_amd64.deb",
+   "sha256": "c5d38d71984c1bf774c1254238636e605fc4e0dc24d853f709921eb740327f4a",
+   "bytes": 29724,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libss2_1.47.2-3+b12_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T025009Z/pool/main/e/e2fsprogs/libss2_1.47.2-3+b12_amd64.deb"
+  },
+  {
+   "name": "libssh-4",
+   "version": "0.11.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/libs/libssh/libssh-4_0.11.5-0+deb13u1_amd64.deb",
+   "sha256": "bc8cbc13617d1b21fa6f686f9f269a4f849f00624d5bb179785a058981701233",
+   "bytes": 211924,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libssh-4_0.11.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260802T073426Z/pool/updates/main/libs/libssh/libssh-4_0.11.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libsvtav1enc2",
+   "version": "2.3.0+dfsg-1",
+   "url": "https://deb.debian.org/debian/pool/main/s/svt-av1/libsvtav1enc2_2.3.0+dfsg-1_amd64.deb",
+   "sha256": "cdaf961c3cc4fe78a19ff18c17d83d813f78a378fdcc4c86ccbb9b54e84ae599",
+   "bytes": 2489492,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libsvtav1enc2_2.3.0+dfsg-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241213T203501Z/pool/main/s/svt-av1/libsvtav1enc2_2.3.0+dfsg-1_amd64.deb"
+  },
+  {
+   "name": "libswresample5",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libswresample5_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "abe0f2f6a27db64a0d2d344e333880be997b2ec5431fc187a100078075680d94",
+   "bytes": 109260,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libswresample5_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libswresample5_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libswscale8",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libswscale8_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "cf43cf4fe02a02cd36b25a86a2fcdeeaca9cc22bb1c81239302514db701d4e6d",
+   "bytes": 241564,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libswscale8_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libswscale8_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libtheoradec1",
+   "version": "1.2.0~alpha1+dfsg-6",
+   "url": "https://deb.debian.org/debian/pool/main/libt/libtheora/libtheoradec1_1.2.0~alpha1+dfsg-6_amd64.deb",
+   "sha256": "31c566d16b0a30f2c100d685d09b831d10d756bd043107ec6594c082274c0c74",
+   "bytes": 58432,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libtheoradec1_1.2.0~alpha1+dfsg-6_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250316T085253Z/pool/main/libt/libtheora/libtheoradec1_1.2.0~alpha1+dfsg-6_amd64.deb"
+  },
+  {
+   "name": "libtheoraenc1",
+   "version": "1.2.0~alpha1+dfsg-6",
+   "url": "https://deb.debian.org/debian/pool/main/libt/libtheora/libtheoraenc1_1.2.0~alpha1+dfsg-6_amd64.deb",
+   "sha256": "ce795eba6cdb510a52cd158dee7930a23667ffb4bdf07fbc44d4590edbf6f503",
+   "bytes": 108424,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libtheoraenc1_1.2.0~alpha1+dfsg-6_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250316T085253Z/pool/main/libt/libtheora/libtheoraenc1_1.2.0~alpha1+dfsg-6_amd64.deb"
+  },
+  {
+   "name": "libtwolame0",
+   "version": "0.4.0-2+b2",
+   "url": "https://deb.debian.org/debian/pool/main/t/twolame/libtwolame0_0.4.0-2+b2_amd64.deb",
+   "sha256": "f3e739c8dd8b7c77043406bb4a4eef16d192e2e0aa5f8d9f39e09ff087844e6d",
+   "bytes": 51340,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libtwolame0_0.4.0-2+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/t/twolame/libtwolame0_0.4.0-2+b2_amd64.deb"
+  },
+  {
+   "name": "libudfread0",
+   "version": "1.1.2-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/libu/libudfread/libudfread0_1.1.2-1+b2_amd64.deb",
+   "sha256": "dbb34708521e4e895d1e061b765548ea408e670c8b2a17e84529166afa88e5f1",
+   "bytes": 17712,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libudfread0_1.1.2-1+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libu/libudfread/libudfread0_1.1.2-1+b2_amd64.deb"
+  },
+  {
+   "name": "libuuid1",
+   "version": "2.41.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/u/util-linux/libuuid1_2.41.5-0+deb13u1_amd64.deb",
+   "sha256": "c1bf4c4c3ff48c57fabf93307dfb56996b60cfa33927afc4158b5db36fb2721e",
+   "bytes": 37848,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/libuuid1_2.41.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260814T165831Z/pool/updates/main/u/util-linux/libuuid1_2.41.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libva-drm2",
+   "version": "2.22.0-3",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libva/libva-drm2_2.22.0-3_amd64.deb",
+   "sha256": "5dce5007ddc0ce87a61db4d71476ce1a5a135737b5185ce2e8b7067342fcafc6",
+   "bytes": 18324,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libva-drm2_2.22.0-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250219T210129Z/pool/main/libv/libva/libva-drm2_2.22.0-3_amd64.deb"
+  },
+  {
+   "name": "libva-x11-2",
+   "version": "2.22.0-3",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libva/libva-x11-2_2.22.0-3_amd64.deb",
+   "sha256": "97baabc9ae8dfbe718ca80543dc7337d330dd17e2a59138bf42a66a35d59309b",
+   "bytes": 23136,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libva-x11-2_2.22.0-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250219T210129Z/pool/main/libv/libva/libva-x11-2_2.22.0-3_amd64.deb"
+  },
+  {
+   "name": "libva2",
+   "version": "2.22.0-3",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libva/libva2_2.22.0-3_amd64.deb",
+   "sha256": "b76bdd330de47a826698aaed10f53435b703e9a7d4415dd68269c97709f46a9b",
+   "bytes": 79372,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libva2_2.22.0-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250219T210129Z/pool/main/libv/libva/libva2_2.22.0-3_amd64.deb"
+  },
+  {
+   "name": "libvdpau1",
+   "version": "1.5-3+b1",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libvdpau/libvdpau1_1.5-3+b1_amd64.deb",
+   "sha256": "7c872493296cc8ce829ab38a68b5e51c351466a5fd0daf485984c829282a94e3",
+   "bytes": 27160,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libvdpau1_1.5-3+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/libv/libvdpau/libvdpau1_1.5-3+b1_amd64.deb"
+  },
+  {
+   "name": "libvorbis0a",
+   "version": "1.3.7-3",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libvorbis/libvorbis0a_1.3.7-3_amd64.deb",
+   "sha256": "0465f7f602f7b00965e58e7273b5876060ab7946f0452a9f95d979046932cc42",
+   "bytes": 89960,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "player",
+    "screencast"
+   ],
+   "filename": "debs/libvorbis0a_1.3.7-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T083539Z/pool/main/libv/libvorbis/libvorbis0a_1.3.7-3_amd64.deb"
+  },
+  {
+   "name": "libvorbisenc2",
+   "version": "1.3.7-3",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libvorbis/libvorbisenc2_1.3.7-3_amd64.deb",
+   "sha256": "5fbbf06a5b196235aa2753cd12bbe7f843328571d368f15b1c337578e29f73a2",
+   "bytes": 75432,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "player",
+    "screencast"
+   ],
+   "filename": "debs/libvorbisenc2_1.3.7-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T083539Z/pool/main/libv/libvorbis/libvorbisenc2_1.3.7-3_amd64.deb"
+  },
+  {
+   "name": "libvorbisfile3",
+   "version": "1.3.7-3",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libvorbis/libvorbisfile3_1.3.7-3_amd64.deb",
+   "sha256": "02822ab3da107b6f65bb3f7ac5bc8d68f51f998dd6886dd38f509f4d04d0ccd6",
+   "bytes": 20856,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libvorbisfile3_1.3.7-3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T083539Z/pool/main/libv/libvorbis/libvorbisfile3_1.3.7-3_amd64.deb"
+  },
+  {
+   "name": "libvpl2",
+   "version": "1:2.14.0-1+b1",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libvpl/libvpl2_2.14.0-1+b1_amd64.deb",
+   "sha256": "cee5b3fdfb5c2a944f4366406bf245992c7aaa234cdfb41acffba8f2bfbed1b4",
+   "bytes": 129124,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libvpl2_2.14.0-1+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250218T025254Z/pool/main/libv/libvpl/libvpl2_2.14.0-1+b1_amd64.deb"
+  },
+  {
+   "name": "libvpx9",
+   "version": "1.15.0-2.1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/libv/libvpx/libvpx9_1.15.0-2.1+deb13u1_amd64.deb",
+   "sha256": "5c2baac5c97a1fe01c4f0a2216743b901dc72437351e7451725a394c08037bcc",
+   "bytes": 1114728,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libvpx9_1.15.0-2.1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260219T202037Z/pool/updates/main/libv/libvpx/libvpx9_1.15.0-2.1+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libwebpmux3",
+   "version": "1.5.0-0.1",
+   "url": "https://deb.debian.org/debian/pool/main/libw/libwebp/libwebpmux3_1.5.0-0.1_amd64.deb",
+   "sha256": "8bc86d509406ad496b6414c7068b3dadc0f8c502027973cbf1765c7bb54fabdf",
+   "bytes": 126140,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libwebpmux3_1.5.0-0.1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250110T023814Z/pool/main/libw/libwebp/libwebpmux3_1.5.0-0.1_amd64.deb"
+  },
+  {
+   "name": "libwireplumber-0.5-0",
+   "version": "0.5.8-2",
+   "url": "https://deb.debian.org/debian/pool/main/w/wireplumber/libwireplumber-0.5-0_0.5.8-2_amd64.deb",
+   "sha256": "5c310aeeaaac058fead3f4db155a72acc77879da4eb0555b2a5424b34bd46fff",
+   "bytes": 277024,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/libwireplumber-0.5-0_0.5.8-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250419T084132Z/pool/main/w/wireplumber/libwireplumber-0.5-0_0.5.8-2_amd64.deb"
+  },
+  {
+   "name": "libx264-164",
+   "version": "2:0.164.3108+git31e19f9-2+b1",
+   "url": "https://deb.debian.org/debian/pool/main/x/x264/libx264-164_0.164.3108+git31e19f9-2+b1_amd64.deb",
+   "sha256": "325c90dc0888be316c8979b94aee546d223d4edf03b30927d1e9d431f67e33b2",
+   "bytes": 558464,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libx264-164_0.164.3108+git31e19f9-2+b1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250301T211306Z/pool/main/x/x264/libx264-164_0.164.3108+git31e19f9-2+b1_amd64.deb"
+  },
+  {
+   "name": "libx265-215",
+   "version": "4.1-2",
+   "url": "https://deb.debian.org/debian/pool/main/x/x265/libx265-215_4.1-2_amd64.deb",
+   "sha256": "4bb075b465dbc136b0c5050b956432ea7e443a16d592aa89ef28bcaf4b0ad734",
+   "bytes": 1236592,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libx265-215_4.1-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250122T084954Z/pool/main/x/x265/libx265-215_4.1-2_amd64.deb"
+  },
+  {
+   "name": "libxvidcore4",
+   "version": "2:1.3.7-1+b2",
+   "url": "https://deb.debian.org/debian/pool/main/x/xvidcore/libxvidcore4_1.3.7-1+b2_amd64.deb",
+   "sha256": "a3ea54e60cbc13dcd5f4a64c5635c52701274ae52baa9902d87ad742af4e4977",
+   "bytes": 251532,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libxvidcore4_1.3.7-1+b2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/x/xvidcore/libxvidcore4_1.3.7-1+b2_amd64.deb"
+  },
+  {
+   "name": "libzmq5",
+   "version": "4.3.5-1+b3",
+   "url": "https://deb.debian.org/debian/pool/main/z/zeromq3/libzmq5_4.3.5-1+b3_amd64.deb",
+   "sha256": "82348834b94ae5288dd1dde1c6a59488d30e3ee97fd4183c0b60ed79c3ab0b57",
+   "bytes": 283476,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libzmq5_4.3.5-1+b3_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241029T234230Z/pool/main/z/zeromq3/libzmq5_4.3.5-1+b3_amd64.deb"
+  },
+  {
+   "name": "libzvbi-common",
+   "version": "0.2.44-1",
+   "url": "https://deb.debian.org/debian/pool/main/z/zvbi/libzvbi-common_0.2.44-1_all.deb",
+   "sha256": "98ab88223df2380c79d048c6bd276449c64603eef4e43aa99d52406877ebee59",
+   "bytes": 71436,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libzvbi-common_0.2.44-1_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250311T215724Z/pool/main/z/zvbi/libzvbi-common_0.2.44-1_all.deb"
+  },
+  {
+   "name": "libzvbi0t64",
+   "version": "0.2.44-1",
+   "url": "https://deb.debian.org/debian/pool/main/z/zvbi/libzvbi0t64_0.2.44-1_amd64.deb",
+   "sha256": "ff9b1227f8812b4d51d24130bfeb436a3cc3159410d507cb370f6908e9059112",
+   "bytes": 278492,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/libzvbi0t64_0.2.44-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250311T215724Z/pool/main/z/zvbi/libzvbi0t64_0.2.44-1_amd64.deb"
+  },
+  {
+   "name": "logsave",
+   "version": "1.47.2-3+b12",
+   "url": "https://deb.debian.org/debian/pool/main/e/e2fsprogs/logsave_1.47.2-3+b12_amd64.deb",
+   "sha256": "aa028720743b79bd054749af34c501c093f0ab5e044e4dc44273765be5e95de5",
+   "bytes": 24864,
+   "kind": "deb",
+   "app": "disktools",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools"
+   ],
+   "filename": "debs/logsave_1.47.2-3+b12_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260713T025009Z/pool/main/e/e2fsprogs/logsave_1.47.2-3+b12_amd64.deb"
+  },
+  {
+   "name": "ocl-icd-libopencl1",
+   "version": "2.3.3-1",
+   "url": "https://deb.debian.org/debian/pool/main/o/ocl-icd/ocl-icd-libopencl1_2.3.3-1_amd64.deb",
+   "sha256": "99dfd409ae92505ee56742feea4e82a1e052818c5b0036ee618a371b5e28c9d1",
+   "bytes": 42896,
+   "kind": "deb",
+   "app": "player",
+   "suite": "trixie",
+   "needed_by": [
+    "player"
+   ],
+   "filename": "debs/ocl-icd-libopencl1_2.3.3-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250406T030333Z/pool/main/o/ocl-icd/ocl-icd-libopencl1_2.3.3-1_amd64.deb"
+  },
+  {
+   "name": "pinentry-curses",
+   "version": "1.3.1-2",
+   "url": "https://deb.debian.org/debian/pool/main/p/pinentry/pinentry-curses_1.3.1-2_amd64.deb",
+   "sha256": "aed82cd9cc92b8a37f1332f951737f549595a3126aa609e632f9205d95405efc",
+   "bytes": 86388,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/pinentry-curses_1.3.1-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241231T211219Z/pool/main/p/pinentry/pinentry-curses_1.3.1-2_amd64.deb"
+  },
+  {
+   "name": "pipewire",
+   "version": "1.4.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/p/pipewire/pipewire_1.4.2-1_amd64.deb",
+   "sha256": "36b7421700912553db2acda062d7a171de097302be28dfc858a82e5f2f77dbda",
+   "bytes": 117876,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/pipewire_1.4.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T210755Z/pool/main/p/pipewire/pipewire_1.4.2-1_amd64.deb"
+  },
+  {
+   "name": "pipewire-bin",
+   "version": "1.4.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/p/pipewire/pipewire-bin_1.4.2-1_amd64.deb",
+   "sha256": "ac30a24f7efc42afff5269b02c5a65068eb7ebba65f1d7749bd7737986de0d17",
+   "bytes": 600352,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/pipewire-bin_1.4.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T210755Z/pool/main/p/pipewire/pipewire-bin_1.4.2-1_amd64.deb"
+  },
+  {
+   "name": "poppler-utils",
+   "version": "25.03.0-5+deb13u4",
+   "url": "https://deb.debian.org/debian/pool/main/p/poppler/poppler-utils_25.03.0-5+deb13u4_amd64.deb",
+   "sha256": "7b5bb3607e7fa078e002420d4e5129d7b83c5684ca6f88d229a40af3e76a7b02",
+   "bytes": 213460,
+   "kind": "deb",
+   "app": "documents",
+   "suite": "trixie",
+   "needed_by": [
+    "documents"
+   ],
+   "filename": "debs/poppler-utils_25.03.0-5+deb13u4_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20260704T211317Z/pool/main/p/poppler/poppler-utils_25.03.0-5+deb13u4_amd64.deb"
+  },
+  {
+   "name": "readline-common",
+   "version": "8.2-6",
+   "url": "https://deb.debian.org/debian/pool/main/r/readline/readline-common_8.2-6_all.deb",
+   "sha256": "f77e8aa0bf0de618f11cb0b21658a4ed60f177d63b3cf26d7fc3706b6d0eaaa9",
+   "bytes": 69360,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "disktools",
+    "documents",
+    "screencast"
+   ],
+   "filename": "debs/readline-common_8.2-6_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20241213T203501Z/pool/main/r/readline/readline-common_8.2-6_all.deb"
+  },
+  {
+   "name": "tzdata",
+   "version": "2026f-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/t/tzdata/tzdata_2026f-0+deb13u1_all.deb",
+   "sha256": "2c1c561091402883430d0d47c57a3c0aa00b44afc8a6239265065a87211a5c11",
+   "bytes": 267528,
+   "kind": "deb",
+   "app": "datetime",
+   "suite": "trixie-updates",
+   "needed_by": [
+    "datetime"
+   ],
+   "filename": "debs/tzdata_2026f-0+deb13u1_all.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20261029T211301Z/pool/main/t/tzdata/tzdata_2026f-0+deb13u1_all.deb"
+  },
+  {
+   "name": "wireplumber",
+   "version": "0.5.8-2",
+   "url": "https://deb.debian.org/debian/pool/main/w/wireplumber/wireplumber_0.5.8-2_amd64.deb",
+   "sha256": "51ccbcec6479c292b10295136ede4f4514de019271c463fd89f66ab9ee428106",
+   "bytes": 106952,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/wireplumber_0.5.8-2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250419T084132Z/pool/main/w/wireplumber/wireplumber_0.5.8-2_amd64.deb"
+  },
+  {
+   "name": "xdg-desktop-portal",
+   "version": "1.20.3+ds-1",
+   "url": "https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal/xdg-desktop-portal_1.20.3+ds-1_amd64.deb",
+   "sha256": "9dce4bf7ca1cc9afce6d48735a4a9897a27bcfd17791a05031eb73ac76788922",
+   "bytes": 408456,
+   "kind": "deb",
+   "app": "screencast",
+   "suite": "trixie",
+   "needed_by": [
+    "screencast"
+   ],
+   "filename": "debs/xdg-desktop-portal_1.20.3+ds-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250521T142837Z/pool/main/x/xdg-desktop-portal/xdg-desktop-portal_1.20.3+ds-1_amd64.deb"
+  }
+ ],
+ "sdk": [
+  {
+   "name": "libpipewire-0.3-dev",
+   "version": "1.4.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/p/pipewire/libpipewire-0.3-dev_1.4.2-1_amd64.deb",
+   "sha256": "6f7f4c555b6ce362ff556e7f063f92e878510564de434d56a0ded73788e83bd1",
+   "bytes": 73604,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libpipewire-0.3-dev_1.4.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T210755Z/pool/main/p/pipewire/libpipewire-0.3-dev_1.4.2-1_amd64.deb"
+  },
+  {
+   "name": "libspa-0.2-dev",
+   "version": "1.4.2-1",
+   "url": "https://deb.debian.org/debian/pool/main/p/pipewire/libspa-0.2-dev_1.4.2-1_amd64.deb",
+   "sha256": "7d8d46d5a98a031373d01eb74c2a1e40152294bbcaf6fb9320f88648cfde44bd",
+   "bytes": 118724,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libspa-0.2-dev_1.4.2-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250414T210755Z/pool/main/p/pipewire/libspa-0.2-dev_1.4.2-1_amd64.deb"
+  },
+  {
+   "name": "libavcodec-dev",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libavcodec-dev_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "36f190f54441bd3bac0eddcfa4713e41c3b41da6476ac9bb868cc3c9f027fe02",
+   "bytes": 6449272,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libavcodec-dev_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libavcodec-dev_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libavformat-dev",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libavformat-dev_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "73edfc824646be309a8379b2e7dd2faa3b9806815ae815651b8ec15f1088da0e",
+   "bytes": 1411016,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libavformat-dev_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libavformat-dev_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libavutil-dev",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libavutil-dev_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "71aae526cbdb5fb55cb8269427769eca120308393f70590843ba4d1a1b6befdd",
+   "bytes": 580148,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libavutil-dev_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libavutil-dev_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libswscale-dev",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libswscale-dev_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "85cc0875936727d3ee12ebf1dad87ebef313e7cbc4287280fd4c362e539a3cd0",
+   "bytes": 271216,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libswscale-dev_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libswscale-dev_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libswresample-dev",
+   "version": "7:7.1.5-0+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/main/f/ffmpeg/libswresample-dev_7.1.5-0+deb13u1_amd64.deb",
+   "sha256": "f1dc861dcdbcf61d757a0b7e7f189cf1695433a0935c3ceabcaf58709af2b51b",
+   "bytes": 123620,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libswresample-dev_7.1.5-0+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20260622T192543Z/pool/updates/main/f/ffmpeg/libswresample-dev_7.1.5-0+deb13u1_amd64.deb"
+  },
+  {
+   "name": "libstb-dev",
+   "version": "0.0~git20241109.5c20573+ds-1",
+   "url": "https://deb.debian.org/debian/pool/main/libs/libstb/libstb-dev_0.0~git20241109.5c20573+ds-1_amd64.deb",
+   "sha256": "36fbe0c268c76daa655180ea3c9933afc41c6449ec5e53ef3d4907b516147650",
+   "bytes": 654668,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libstb-dev_0.0~git20241109.5c20573+ds-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250301T211306Z/pool/main/libs/libstb/libstb-dev_0.0~git20241109.5c20573+ds-1_amd64.deb"
+  },
+  {
+   "name": "liblzma-dev",
+   "version": "5.8.1-1+deb13u2",
+   "url": "https://deb.debian.org/debian/pool/updates/main/x/xz-utils/liblzma-dev_5.8.1-1+deb13u2_amd64.deb",
+   "sha256": "7b5104b0418b2e958447f74c135841aefda555293ac7f7494cfc7a16b7180816",
+   "bytes": 348376,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/liblzma-dev_5.8.1-1+deb13u2_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20261007T211543Z/pool/updates/main/x/xz-utils/liblzma-dev_5.8.1-1+deb13u2_amd64.deb"
+  },
+  {
+   "name": "libzstd-dev",
+   "version": "1.5.7+dfsg-1",
+   "url": "https://deb.debian.org/debian/pool/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1_amd64.deb",
+   "sha256": "de5f8aabcf4cb5cd1b441495ea4c24838e88ecbb30ae22c032a1b3b68a9d6f1e",
+   "bytes": 371112,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/libzstd-dev_1.5.7+dfsg-1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian/20250314T032421Z/pool/main/libz/libzstd/libzstd-dev_1.5.7+dfsg-1_amd64.deb"
+  },
+  {
+   "name": "zlib1g-dev",
+   "version": "1:1.3.dfsg+really1.3.1-1+deb13u1",
+   "url": "https://deb.debian.org/debian/pool/updates/main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb",
+   "sha256": "88ebb839a7a54c97dceb647e2a2bfa2451d6f440801ceef3d56f654022637eb9",
+   "bytes": 919568,
+   "kind": "deb",
+   "suite": "trixie",
+   "filename": "debs/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb",
+   "snapshot": "https://snapshot.debian.org/archive/debian-security/20261107T075304Z/pool/updates/main/z/zlib/zlib1g-dev_1.3.dfsg+really1.3.1-1+deb13u1_amd64.deb"
+  }
+ ]
+}

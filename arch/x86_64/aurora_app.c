@@ -24,6 +24,7 @@
 #include "xdg-shell-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "aurora_graphics.h"
 #include "aurora_host.h"
 #include "aurora_ui.h"
@@ -35,6 +36,8 @@
 #include "aurora_notifications.h"
 #include "aurora_settings.h"
 #include "aurora_launch.h"
+#include "aurora_screenshot.h"
+#include "aurora_sharepicker.h"
 int aurora_network_apply(void);                /* aurora_network.c: aurora-app network --apply */
 int aurora_wifi_cli(int argc, char** argv);   /* aurora_wifi.c: aurora-app network --wifi ... */
 #include "../../kernel/window.h"
@@ -64,7 +67,8 @@ static int mouse_x = -1000, mouse_y = -1000; static bool mouse_inside, mouse_dow
 static struct wp_fractional_scale_manager_v1* fractional_manager; static struct wp_fractional_scale_v1* fractional;
 static struct wp_viewporter* viewporter; static struct wp_viewport* viewport;
 static struct { struct wl_output* output; int scale; bool entered; } outputs[8]; static int output_count, preferred_scale;
-static bool busy, configured, closed, redraw = true, maximized, tiled, focused = true, animate, frame_pending, frame_stale = true;
+static struct zwp_idle_inhibit_manager_v1* idle_manager; static struct zwp_idle_inhibitor_v1* idle_inhibitor;
+static bool busy, configured, closed, redraw = true, maximized, fullscreen, chrome = true, tiled, focused = true, animate, frame_pending, frame_stale = true;
 static const char* app;
 static uint32_t repeating_key, press_serial, enter_serial; static int repeat_rate, repeat_delay; static uint64_t repeat_at;
 static int click_count, click_x, click_y; static uint64_t click_time;
@@ -102,6 +106,12 @@ void app_animate(void) { animate = true; }
 int app_clicks(void) { return click_count; }
 bool app_focused(void) { return focused; }
 bool app_maximized(void) { return maximized; }
+bool app_fullscreen(void) { return fullscreen; }
+void app_set_fullscreen(bool on) { if (!top) return; if (on) xdg_toplevel_set_fullscreen(top, NULL); else xdg_toplevel_unset_fullscreen(top); }
+void app_keep_awake(bool on) {
+    if (on && !idle_inhibitor && idle_manager && surface) { idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(idle_manager, surface); wl_surface_commit(surface); }
+    else if (!on && idle_inhibitor) { zwp_idle_inhibitor_v1_destroy(idle_inhibitor); idle_inhibitor = NULL; }
+}
 void app_quit(void) { closed = true; }
 void app_watch(int fd) { watched = fd; }
 void app_pointer(int* x, int* y) { *x = mouse_x; *y = mouse_y - content_y(); }
@@ -193,9 +203,10 @@ static void put_rows(int from, int to) {   /* canvas rows into the buffer, the c
     }
 }
 static int light_y(void) { return unified ? (header_height < 60 ? header_height / 2 : 26) : TITLE_H / 2; }
-static int light_at(int x, int y) { int dy = y - light_y(); if (dy < -9 || dy > 9) return -1; for (int i = 0; i < 3; i++) { int dx = x - (20 + i * 20); if (dx >= -9 && dx <= 9) return i; } return -1; }
+static int light_at(int x, int y) { if (!chrome || fullscreen) return -1; int dy = y - light_y(); if (dy < -9 || dy > 9) return -1; for (int i = 0; i < 3; i++) { int dx = x - (20 + i * 20); if (dx >= -9 && dx <= 9) return i; } return -1; }
 static bool lights_hover(int x, int y) { return light_at(x, y) >= 0; }
 static void draw_lights(void) {
+    if (!chrome || fullscreen) return;
     static const uint32_t colors[3] = {0xFF5F57, 0xFEBC2E, 0x28C840}, marks[3] = {0x7A1510, 0x8A5A05, 0x0B5A16}; int cy = light_y(); bool hover = mouse_inside && lights_hover(mouse_x, mouse_y);
     for (int i = 0; i < 3; i++) {
         int cx = 20 + i * 20; ui_circle(cx, cy, 6, focused || hover ? colors[i] : 0x4C4E56, 255); if (!hover) continue;
@@ -234,8 +245,8 @@ static void paint(void) {
 static void configure_surface(void* d, struct xdg_surface* s, uint32_t serial) { (void)d; xdg_surface_ack_configure(s, serial); configured = true; redraw = true; }
 static const struct xdg_surface_listener xdg_listener = {configure_surface};
 static void configure_top(void* d, struct xdg_toplevel* t, int32_t w, int32_t h, struct wl_array* states) {
-    (void)d; (void)t; maximized = tiled = false; uint32_t* state;
-    wl_array_for_each(state, states) { if (*state == XDG_TOPLEVEL_STATE_MAXIMIZED || *state == XDG_TOPLEVEL_STATE_FULLSCREEN) maximized = true; if (*state >= XDG_TOPLEVEL_STATE_TILED_LEFT && *state <= XDG_TOPLEVEL_STATE_TILED_BOTTOM) tiled = true; }
+    (void)d; (void)t; maximized = tiled = fullscreen = false; uint32_t* state;
+    wl_array_for_each(state, states) { if (*state == XDG_TOPLEVEL_STATE_MAXIMIZED || *state == XDG_TOPLEVEL_STATE_FULLSCREEN) maximized = true; if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN) fullscreen = true; if (*state >= XDG_TOPLEVEL_STATE_TILED_LEFT && *state <= XDG_TOPLEVEL_STATE_TILED_BOTTOM) tiled = true; }
     if (w > 0) width = w; if (h > 0) height = h; redraw = true;
 }
 static void close_top(void* d, struct xdg_toplevel* t) { (void)d; (void)t; window_destroy(0); }
@@ -310,6 +321,7 @@ static void deliver_key(uint32_t code) {
     int typed = xkb_state_key_get_utf8(key_state, code + 8, utf8, sizeof(utf8)); if (typed < 0 || typed >= (int)sizeof(utf8)) utf8[0] = 0;
     if (ui_overlay_key(sym, mods, utf8)) return;
     if (hooks && hooks->key && hooks->key(sym, mods, utf8)) return;
+    if (mods == APP_CTRL && (sym == XKB_KEY_w || sym == XKB_KEY_W)) { window_destroy(0); return; }   /* every built-in window, unless it uses the key itself (Terminal) */
     if (sym == XKB_KEY_Up) key = (char)0x80; else if (sym == XKB_KEY_Down) key = (char)0x81; else if (sym == XKB_KEY_Left) key = (char)0x82; else if (sym == XKB_KEY_Right) key = (char)0x83;
     else if (sym == XKB_KEY_Home) key = (char)0x84; else if (sym == XKB_KEY_End) key = (char)0x85; else if (sym == XKB_KEY_Escape) key = 27; else if (sym == XKB_KEY_Delete) key = 127;
     else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) key = '\n'; else if (sym == XKB_KEY_BackSpace) key = '\b';
@@ -346,6 +358,11 @@ static void set_shape(int shape) {   /* the desktop shows its own arrow until th
         wl_surface_attach(shapes[shape].surface, shapes[shape].buffer, 0, 0); wl_surface_damage_buffer(shapes[shape].surface, 0, 0, pw, ph); wl_surface_commit(shapes[shape].surface);
     }
     wl_pointer_set_cursor(pointer, enter_serial, shapes[shape].surface, shapes[shape].hot_x, shapes[shape].hot_y); shape_now = shape;
+}
+void app_chrome(bool visible) {
+    if (visible == chrome) return;
+    chrome = visible; redraw = true; if (!pointer || !mouse_inside) return;
+    if (!visible && fullscreen) { wl_pointer_set_cursor(pointer, enter_serial, NULL, 0, 0); shape_now = -1; } else if (shape_now < 0) set_shape(ui_pointer_shape());
 }
 static void moved(wl_fixed_t fx, wl_fixed_t fy) {
     int m = margin_used > 0 ? margin_used : 0, x = wl_fixed_to_int(fx) - m, y = wl_fixed_to_int(fy) - m; bool lights = mouse_inside && lights_hover(mouse_x, mouse_y);
@@ -416,6 +433,7 @@ static void global(void* d, struct wl_registry* registry, uint32_t id, const cha
     else if (!strcmp(name, "wl_seat") && !seat) { seat = wl_registry_bind(registry, id, &wl_seat_interface, version < 5 ? version : 5); wl_seat_add_listener(seat, &seat_listener, NULL); }
     else if (!strcmp(name, "wl_data_device_manager")) data_manager = wl_registry_bind(registry, id, &wl_data_device_manager_interface, version < 3 ? version : 3);
     else if (!strcmp(name, "wp_fractional_scale_manager_v1")) fractional_manager = wl_registry_bind(registry, id, &wp_fractional_scale_manager_v1_interface, 1);
+    else if (!strcmp(name, "zwp_idle_inhibit_manager_v1")) idle_manager = wl_registry_bind(registry, id, &zwp_idle_inhibit_manager_v1_interface, 1);
     else if (!strcmp(name, "wp_viewporter")) viewporter = wl_registry_bind(registry, id, &wp_viewporter_interface, 1);
     else if (!strcmp(name, "wl_output") && version >= 2 && output_count < 8) { outputs[output_count].output = wl_registry_bind(registry, id, &wl_output_interface, 2); outputs[output_count].scale = 1; wl_output_add_listener(outputs[output_count].output, &output_listener, NULL); output_count++; }
 }
@@ -434,13 +452,16 @@ static int open_application(int argc, char** argv) {
     if (is("clipboard")) { aurora_clipboard_open(); return 0; }           /* the clipboard history (Super+V) */
     if (is("authenticate")) { aurora_authdialog_main(argc, argv); return 0; }   /* the authentication agent (aurora_authdialog.h) */
     if (is("settings")) return aurora_settings_open(argument);
+    if (is("screenshare")) return aurora_sharepicker_open();              /* the screen-sharing question (aurora_sharepicker.h) */
+    if (is("screenshot")) return aurora_screenshot_panel();               /* Shift+Super+5 */
+    if (is("player")) return player_app_open(argc - 2, argv + 2); if (is("preview")) return preview_app_open(argument); if (is("diskutil")) return diskutil_app_open();
     if (is("software")) return software_app_open(argument); if (is("package")) return package_app_open(argument);
     if (is("photos")) return photos_app_open(argument); if (is("home")) return home_app_open(); if (is("about")) return about_app_open(); if (is("help")) return help_app_open();
     return -1;
 }
 static bool ticks(uint64_t now, bool woken) {
     bool changed = false;
-    if (hooks) { if (hooks->tick && (woken || now >= next_tick)) { next_tick = now + (uint64_t)(hooks->tick_ms > 0 ? hooks->tick_ms : 50); changed = hooks->tick(); } }
+    if (hooks) { if (hooks->tick && (woken || now >= next_tick)) { changed = hooks->tick(); next_tick = now + (uint64_t)(hooks->tick_ms > 0 ? hooks->tick_ms : 50); }   /* the tick may change tick_ms */ }
     if (aurora_a11y_tick()) changed = true;
     if (ui_overlay_tick(now)) changed = true;
     return changed;
@@ -454,7 +475,10 @@ int main(int argc, char** argv) {
         printf("[64] AURORA CTL %s -> %s\n", argv[2], ok ? "OK" : "ERROR"); return ok ? 0 : 1;
     }
     if (argc >= 3 && !strcmp(argv[1], "network") && !strcmp(argv[2], "--wifi")) return aurora_wifi_cli(argc - 3, argv + 3);   /* Wi-Fi without the window */
-    if (argc < 2 || (argc > 3 && strcmp(argv[1], "authenticate"))) { fprintf(stderr, "Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home|help|about|settings|network|software|package|open [PATH]\n"); return 2; }
+    if (argc >= 3 && !strcmp(argv[1], "screenshot") && argv[2][0] == '-') return aurora_screenshot_main(argc, argv);   /* taking a picture: its own connection */
+    if (argc >= 2 && !strcmp(argv[1], "diskutil-helper")) return diskutil_helper(argc - 1, argv + 1);                   /* Disk Utility's half that changes disks */
+    if (argc == 4 && !strcmp(argv[1], "player") && !strcmp(argv[2], "--probe")) return player_probe(argv[3]);
+    if (argc < 2 || (argc > 3 && strcmp(argv[1], "authenticate") && strcmp(argv[1], "player"))) { fprintf(stderr, "Usage: aurora-app calculator|calendar|paint|minesweeper|notes|files|terminal|shell|monitor|photos|home|player|preview|screenshot|diskutil|help|about|settings|network|software|package|open [PATH]\n"); return 2; }
     app = argv[1]; system_ticks = (uint32_t)(app_ms() * 1193182 / 65536000);
     if (is("open") && argc == 3) return app_open_file(argv[2]);   /* no window of its own */
     if (is("network") && argc == 3 && !strcmp(argv[2], "--apply")) return aurora_network_apply();   /* boot step, no window */

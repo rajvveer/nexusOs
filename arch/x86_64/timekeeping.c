@@ -141,7 +141,15 @@ static void set_rtc(int64_t real) {
     t.year = (uint16_t)year; t.month = (uint8_t)(month + 1); t.day = (uint8_t)(days + 1);
     rtc_set(&t);
 }
-static bool may_set(void) { return credentials_capable(credentials_current(), NULL, CAP_SYS_TIME); }
+bool disk_posix(void);   /* vfs.c: an ext4 root (root processes, nexus-polkitd, chrony); FAT32 roots have neither */
+/* CAP_SYS_TIME, or - on FAT32 roots, which have no root process - the desktop owner (uid 1000 in the initial user and
+ * PID namespaces; not sandboxes), as it administers the network (netlink.c) and power (power.c): Aurora's Date & Time
+ * (System Settings) sets the clock and, through step_to, the CMOS RTC (desk3). */
+static bool may_set(void) {
+    struct credentials* who = credentials_current();
+    if (credentials_capable(who, NULL, CAP_SYS_TIME)) return true;
+    return who && !disk_posix() && task_pid_namespace() == pid_namespace_root() && !namespace_id(credentials_namespace(who)) && credentials_kernel_id(who, false, 1) == 1000;
+}
 /* step CLOCK_REALTIME to `real` ns (validated by the caller) */
 static void step_to(int64_t real) {
     spin_acquire(&tk_lock);

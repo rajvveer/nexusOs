@@ -11,6 +11,7 @@
 #include "aurora_ime.h"
 #include "aurora_clipboard.h"
 #include "aurora_xwm.h"
+#include "aurora_screencopy.h"
 #include "text-input-unstable-v3-server-protocol.h"
 #include "input-method-unstable-v2-server-protocol.h"
 #include "virtual-keyboard-unstable-v1-server-protocol.h"
@@ -209,6 +210,7 @@ static struct wl_display* ime_display; static struct wl_global *im_global, *vk_g
 static struct wl_client* trusted; static struct wl_listener trusted_gone; static unsigned starts; static bool restarts_off;
 static bool global_filter(const struct wl_client* c, const struct wl_global* g, void* data) {
     (void)data; if (!aurora_xwm_global_visible(c, g)) return false;   /* xwayland_shell_v1: Aurora's Xwayland only */
+    if (!aurora_screencopy_global_visible(c, g)) return false;        /* screen capture: trusted programs only (aurora_screencopy.h) */
     return (g != im_global && g != vk_global) || (trusted && c == trusted);
 }
 static void start_program(void* data);

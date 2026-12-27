@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Photos
+Comment=Aurora picture viewer
+Exec=/bin/aurora-app photos %f
+Icon=image-viewer
+MimeType=image/png;image/jpeg;image/gif;image/bmp;image/webp;
+Categories=Graphics;Viewer;
+Terminal=false

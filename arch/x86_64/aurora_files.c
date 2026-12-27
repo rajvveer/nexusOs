@@ -317,13 +317,14 @@ static void open_item(int index) {
     if (!S_ISREG(st.st_mode)) { say(true, "\"%.120s\" is a device or a pipe, not a file.", i->leaf); return; }
     if (trash_shown || own_trash) { restore_marked(); return; }
     if (windows_program(full)) { wine_open(full); return; }
+    if (app_open_chosen(full)) return;
     if (i->kind == KIND_ANDROID) {   /* the Android disk's android-session installs them (it starts Android first when needed) */
         static char session[] = "/android/nexus/bin/android-session"; if (access(session, X_OK)) { say(true, "Android apps need the Android disk, which is not installed."); return; }
         char* argv[] = {session, "install", full, NULL}; if (app_start(NULL, argv)) { printf("[64] AURORA FILES APK path=%s\n", full); fflush(stdout); say(false, "Installing the Android app..."); } else fail("Install Android app"); return;
     }
     if (i->kind == KIND_PACKAGE) { char* argv[] = {"/bin/xdg-open", full, NULL}; started(app_start(NULL, argv), "Open installer"); return; }
     if (tar_name(i->leaf)) { extract_marked(); return; }
-    if (i->kind == KIND_PDF || i->kind == KIND_AUDIO || i->kind == KIND_VIDEO || i->kind == KIND_WEB) { if (!app_start_browser(full)) say(true, "Opening this file needs a web browser. Install one with Software Center."); return; }
+    if (i->kind == KIND_PDF || i->kind == KIND_AUDIO || i->kind == KIND_VIDEO || i->kind == KIND_WEB) { if (!app_open_document(full)) say(true, "Opening this file needs a web browser. Install one with Software Center."); return; }
     enum file_type kind = file_type_of(full, &st);
     if (kind == FILE_IMAGE || i->kind == KIND_IMAGE) { size_t n = strlen(full); if (n > 4 && !strcasecmp(full + n - 4, ".svg")) { if (!app_start_browser(full)) say(true, "SVG pictures need a web browser."); return; } started(app_start_aurora("photos", full), "Open Photos"); }
     else if (kind == FILE_ZIP || kind == FILE_RAR) { if (i->kind == KIND_OFFICE) say(true, "Office documents need an office program. Install one with Software Center."); else extract_marked(); }

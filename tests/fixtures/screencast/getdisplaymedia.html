@@ -1,0 +1,66 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Aurora screen sharing test</title>
+<style>html,body{margin:0;height:100%;cursor:default}body{background:rgb(200,30,30);font:22px sans-serif;color:#fff}
+#info{position:fixed;left:16px;top:12px}video{position:fixed;right:0;bottom:0;width:48px;height:27px}</style></head>
+<body><div id="info">Aurora screen sharing test - click to start</div><video id="v" muted playsinline></video>
+<canvas id="c" width="160" height="90" style="display:none"></canvas>
+<script>
+/* tests/test_aurora_screencast.py: a click starts getDisplayMedia(); while the page's background cycles through four
+   colours, every captured frame's middle half is classified by its dominant colour, so the frames prove they show the
+   live screen (or window). A second getDisplayMedia() is cancelled in Aurora's picker and must be refused. */
+const COLORS = [[200, 30, 30], [30, 200, 30], [30, 30, 200], [200, 200, 30]];
+let shown = 0, started = false;
+function setColor(i) { shown = i; document.body.style.background = 'rgb(' + COLORS[i].join(',') + ')'; }
+function post(kind, data) { return fetch('/result', {method: 'POST', body: JSON.stringify({kind, data})}).catch(() => {}); }
+async function grab(mode) {
+  const stream = await navigator.mediaDevices.getDisplayMedia({video: {frameRate: 30, displaySurface: mode === 'window' ? 'window' : 'monitor'}, audio: false});
+  const track = stream.getVideoTracks()[0]; const settings = track.getSettings();
+  post('track', {mode, label: track.label, settings});
+  const v = document.getElementById('v'); v.srcObject = stream; await v.play();
+  const c = document.getElementById('c'), g = c.getContext('2d', {willReadFrequently: true});
+  const t0 = performance.now(), samples = []; let frames = 0;
+  const timer = setInterval(() => setColor((shown + 1) % COLORS.length), 700);
+  await new Promise(resolve => {
+    function sample() {
+      if (v.videoWidth) {
+        g.drawImage(v, v.videoWidth * 0.25, v.videoHeight * 0.25, v.videoWidth * 0.5, v.videoHeight * 0.5, 0, 0, 160, 90);
+        const d = g.getImageData(0, 0, 160, 90).data, counts = [0, 0, 0, 0];
+        for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 4; k++) {
+          const C = COLORS[k]; if (Math.abs(d[i] - C[0]) < 28 && Math.abs(d[i + 1] - C[1]) < 28 && Math.abs(d[i + 2] - C[2]) < 28) { counts[k]++; break; } }
+        let best = 0; for (let k = 1; k < 4; k++) if (counts[k] > counts[best]) best = k;
+        const share = counts[best] / (160 * 90);
+        samples.push({t: Math.round(performance.now() - t0), shown, seen: share > 0.4 ? best : -1, share: Math.round(share * 100), w: v.videoWidth, h: v.videoHeight});
+        frames++;
+      }
+      if (performance.now() - t0 > 8000) return resolve();
+      if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(sample); else requestAnimationFrame(sample);
+    }
+    sample();
+  });
+  clearInterval(timer); track.stop(); v.srcObject = null;
+  return {mode, label: track.label, settings, frames, samples: samples.slice(0, 600)};
+}
+async function run() {
+  if (started) return; started = true;
+  document.getElementById('info').textContent = 'sharing...';
+  const mode = location.search.includes('window') ? 'window' : 'screen';
+  try {
+    post('start', {secure: isSecureContext, mode});
+    const result = await grab(mode);
+    post('captured', result);
+    document.getElementById('info').textContent = 'click again (the picker will be cancelled)';
+    started = false;
+    document.onclick = async () => {
+      if (started) return; started = true;
+      try {   /* Chrome may resolve first and end the track when the portal's dialog is cancelled */
+        const s2 = await navigator.mediaDevices.getDisplayMedia({video: true, audio: false}), t2 = s2.getVideoTracks()[0];
+        const v2 = document.createElement('video'); v2.muted = true; v2.srcObject = s2; let frames2 = 0; v2.play().catch(() => {});
+        if (v2.requestVideoFrameCallback) { const count = () => { frames2++; v2.requestVideoFrameCallback(count); }; v2.requestVideoFrameCallback(count); }
+        const t0 = performance.now(); while (t2.readyState !== 'ended' && performance.now() - t0 < 6000) await new Promise(r => setTimeout(r, 100));
+        post('done', {ok: true, result, cancelled: t2.readyState === 'ended' && frames2 === 0, resolved: true, ended: t2.readyState === 'ended', frames2}); t2.stop(); }
+      catch (e) { post('done', {ok: true, result, cancelled: true, name: e.name}); }
+    };
+  } catch (e) { post('done', {ok: false, error: String(e), name: e.name}); }
+}
+document.onclick = run;
+</script></body></html>

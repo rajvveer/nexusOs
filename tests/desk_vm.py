@@ -223,6 +223,35 @@ class DeskVm:
         self.home(min(max(x, ox), ox + w - 1), min(max(y, oy), oy + h - 1))
         self.move_to(x, y)
 
+    # ---- controls of Aurora's applications by name: the program runs with AURORA_UI_TRACE=1 and prints them ----
+    def controls(self, app, after=0):
+        """[(kind, state, x, y, name)] of APP's last "[64] UI" line; x, y: desktop position of the control's middle."""
+        log = self.text(); where = lines = None
+        for where in re.finditer(r'AURORA WINDOW app=%s title=[^\n]* x=(-?\d+) y=(-?\d+)' % re.escape(app), log): pass
+        for lines in re.finditer(r'\[64\] UI app=(?:nexus\.)?%s\t([^\n]*)' % re.escape(app.removeprefix('nexus.')), log[after:]): pass
+        if not where or not lines: return []
+        wx, wy = int(where.group(1)), int(where.group(2)); out = []
+        for part in lines.group(1).split('\t'):
+            kind, state, at, name = part.split(':', 3); x, y = at.split(','); out.append((kind, int(state), wx + int(x), wy + int(y), name.strip()))
+        return out
+
+    def control(self, app, name, kind=None, nth=0, seconds=10, after=0):
+        """Waits for the control whose name is NAME (a compiled pattern: matches it) and gives its entry."""
+        end = time.time() + seconds
+        while True:
+            found = [c for c in self.controls(app, after) if (name.search(c[4]) if hasattr(name, 'search') else c[4] == name) and kind in (None, c[0])]
+            if len(found) > (nth if nth >= 0 else -nth - 1): return found[nth]
+            if time.time() > end: raise TimeoutError(f'no {kind or "control"} {name!r} in {app}: ' + ', '.join(f'{c[0]} {c[4]!r}' for c in self.controls(app, after)))
+            time.sleep(.15)
+
+    def press(self, app, name, kind=None, nth=0, seconds=10, after=0, dx=0, dy=0):
+        c = self.control(app, name, kind, nth, seconds, after); self.goto(c[2] + dx, c[3] + dy); time.sleep(.25); self.click(); time.sleep(.35); return c
+
+    def shut(self, app, seconds=20):
+        """Closes APP's window with its red button."""
+        for where in re.finditer(r'AURORA WINDOW app=%s title=[^\n]* x=(-?\d+) y=(-?\d+)' % re.escape(app), self.text()): pass
+        self.goto(int(where.group(1)) + CLOSE[0], int(where.group(2)) + CLOSE[1]); time.sleep(.3); self.click(); time.sleep(.6)
+
     def drag(self, x0, y0, x1, y1, home=True):
         """Press at desktop x0,y0 (absolute when home: on head 0), move relatively to x1,y1, release."""
         if home: self.goto(x0, y0)

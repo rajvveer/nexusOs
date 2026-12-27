@@ -1,7 +1,8 @@
 /* Settings > Sound: the default output and input device (aurora_sound.h: "sound", "set-sound output=ID input=ID").
  * Each list starts with "Automatic" (the device plugged in last, like a headset taking over on macOS) followed by the
  * cards that can play or record; the active device is marked. The page refreshes every 2 s, so a USB headset that is
- * plugged in or pulled out while it is open shows up at once. */
+ * plugged in or pulled out while it is open shows up at once. Below them, every program playing right now with its own
+ * volume, which Aurora remembers for that program (aurora_appvolume.h: "app-volumes", "set-app-volume"). */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,7 +12,8 @@
 
 #define MAX_CARDS 8
 struct entry { char id[16], name[40]; bool playback, capture; };
-enum { OUTPUT = 1, INPUT };
+enum { OUTPUT = 1, INPUT, VOLUME }; enum { MAX_APPS = 16, SLIDER = 220 };
+struct program { int card, sub, volume; char name[64]; }; static struct program programs[MAX_APPS]; static int program_count, held = -1, slider_x;
 static struct entry cards[MAX_CARDS]; static int count, ticks;
 static char output[16], input[16], want_output[16] = "auto", want_input[16] = "auto";
 static bool foreign;
@@ -32,6 +34,11 @@ static void load(void) {
             value(line, "output=", output); value(line, " input=", input); value(line, "want_output=", want_output);
             value(line, "want_input=", want_input); char f[4] = "0"; value(line, "foreign=", f); foreign = f[0] == '1';
         }
+    }
+    char list[4096]; int n = 0;   /* the programs playing */
+    if (held < 0 && settings_request("app-volumes\n", list, sizeof(list))) {
+        for (char* line = strtok(list, "\n"); line && n < MAX_APPS; line = strtok(NULL, "\n")) { struct program a; int used = 0; long pid; if (sscanf(line, "app card=%d sub=%d pid=%ld volume=%d name=%n", &a.card, &a.sub, &pid, &a.volume, &used) == 4 && used) { snprintf(a.name, sizeof(a.name), "%s", line + used); programs[n++] = a; } }
+        program_count = n;
     }
     settings_redraw();
 }
@@ -57,12 +64,20 @@ static int choices(int x, int y, int w, bool capture, const char* want, const ch
 }
 static int draw(int x, int y, int w) {
     if (!count) { ui_empty(x + w / 2, y + 150, G_MUTE, "No sound device", "Plug in a headset or a USB sound card and it appears here."); return y + 260; }
-    y = choices(x, y, w, false, want_output, output) + SET_GAP; y = choices(x, y, w, true, want_input, input) + 14;
-    return set_note(x, y, w, foreign ? G_WARN : G_INFO, foreign ? UI_ORANGE : UI_FAINT, foreign ? "/etc/asound.conf was written by hand, so these choices are not used." : "Programs that are already playing keep their device until they are started again. The volume is set in each program and on the PC.");
+    y = choices(x, y, w, false, want_output, output) + SET_GAP; y = choices(x, y, w, true, want_input, input) + SET_GAP;
+    y = set_head(x, y, w, "Programs playing now", NULL); ui_card(x, y, w, (program_count ? program_count : 1) * SET_ROW); slider_x = x + w - 16 - 52 - SLIDER; if (!program_count) { ui_txt(x + 16, y + SET_ROW / 2, "Nothing is playing", 13, 0, UI_FAINT); y += SET_ROW; }
+    for (int i = 0; i < program_count; i++, y += SET_ROW) { char percent[16]; snprintf(percent, sizeof(percent), "%d %%", programs[i].volume); if (i) set_line(x, y, w); set_row(x, y, w, SET_ROW, programs[i].name, NULL, SLIDER + 70); ui_slider(UI_ID(VOLUME, i), slider_x, y + 15, SLIDER, programs[i].volume * 10); ui_txt_r(x + w - 16, y + 25, percent, 12, 0, UI_SUB); }
+    y += 14;
+    return set_note(x, y, w, foreign ? G_WARN : G_INFO, foreign ? UI_ORANGE : UI_FAINT, foreign ? "/etc/asound.conf was written by hand, so these choices are not used." : "Programs that are already playing keep their device until they are started again. The overall volume is set on the PC.");
 }
 static void click(int id, int x, int y) {
     (void)x; (void)y; int i = UI_INDEX(id) - 1; if (UI_KIND(id) != OUTPUT && UI_KIND(id) != INPUT) return;
     if (i < count) set(UI_KIND(id) == INPUT ? "input" : "output", i < 0 ? "auto" : cards[i].id);
 }
+static void drag(int x, int y, int phase) {
+    if (!phase) { int id = ui_at(x, y); held = UI_KIND(id) == VOLUME && UI_INDEX(id) < program_count ? UI_INDEX(id) : -1; } if (held < 0) return;
+    struct program* p = &programs[held]; int percent = ui_slider_at(slider_x, SLIDER, x) / 10; if (percent != p->volume || phase == 2) { char request[96], reply[512]; p->volume = percent; snprintf(request, sizeof(request), "set-app-volume card=%d sub=%d percent=%d\n", p->card, p->sub, percent); if (!settings_request(request, reply, sizeof(reply))) settings_message(reply); settings_redraw(); }
+    if (phase == 2) held = -1;
+}
 static bool tick(void) { if (++ticks % 40 == 0) load(); return false; }
-const struct settings_page settings_sound = {"sound", "Sound", G_VOLUME, 0xFF6B81, "speaker headphones microphone volume audio output input", enter, NULL, draw, NULL, click, NULL, NULL, tick};
+const struct settings_page settings_sound = {"sound", "Sound", G_VOLUME, 0xFF6B81, "speaker headphones microphone volume audio output input", enter, NULL, draw, NULL, click, drag, NULL, tick};

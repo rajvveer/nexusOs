@@ -9,8 +9,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "aurora_apps.h"
 #include "aurora_filekit.h"
 #include "aurora_launch.h"
+#include "aurora_mime.h"
 #include "../../kernel/macui.h"
 extern void aurora_child_disconnect(void);
 
@@ -60,10 +62,20 @@ bool app_start_browser(const char* path) {
     }
     errno = ENOENT; return false;
 }
+/* The application the user chose for this type (System Settings > Default Apps). false: no choice was made, or it does not start. */
+bool app_open_chosen(const char* path) {
+    char id[128]; struct aurora_mime_app app; const char* type = aurora_mime_type(path); if (!aurora_mime_user_default(type, id, sizeof(id)) || !aurora_mime_find(id, &app) || !aurora_mime_launch(&app, path)) return false;
+    printf("[64] AURORA OPEN path=%s type=%s chosen=%s\n", path, type, app.id); fflush(stdout); return true;
+}
+/* Documents, films, music and web pages: Preview and Media Player when what they need is installed, else the browser. */
+bool app_open_document(const char* path) {
+    const char* name = strrchr(path, '/'); enum file_kind kind = file_kind(name ? name + 1 : path, 0100644); const char* app = kind == KIND_PDF && preview_ready() ? "preview" : (kind == KIND_AUDIO || kind == KIND_VIDEO) && player_ready() ? "player" : NULL;
+    if (app && app_start_aurora(app, path)) { printf("[64] AURORA OPEN path=%s app=%s\n", path, app); fflush(stdout); return true; } return app_start_browser(path);
+}
 /* What a file or a folder opens with, for xdg-open. An archive, a program or an unknown file is shown in its folder. */
 int app_open_file(const char* path) {
     char full[PATH_MAX]; struct stat st; if (!realpath(path, full) || stat(full, &st)) { perror(path); return 2; }
-    const char *name = strrchr(full, '/') + 1, *app = "files"; bool ok, browser = false;
+    const char *name = strrchr(full, '/') + 1, *app = "files"; bool ok, browser = false; if (S_ISREG(st.st_mode) && app_open_chosen(full)) return 0;
     if (S_ISREG(st.st_mode)) switch (file_kind(name, st.st_mode & ~0111U)) {
         case KIND_IMAGE: { size_t n = strlen(name); browser = n > 4 && !strcasecmp(name + n - 4, ".svg"); app = "photos"; break; }
         case KIND_PDF: case KIND_AUDIO: case KIND_VIDEO: case KIND_WEB: browser = true; break;
@@ -73,13 +85,14 @@ int app_open_file(const char* path) {
             if (n >= 0 && !(n && memchr(data, 0, (size_t)n))) app = "notes"; break; }
         default: break;
     }
-    ok = browser ? app_start_browser(full) : app_start_aurora(app, full); if (!ok && browser) ok = app_start_aurora("files", full);
+    ok = browser ? app_open_document(full) : app_start_aurora(app, full); if (!ok && browser) ok = app_start_aurora("files", full);
     printf("[64] AURORA OPEN path=%s app=%s ok=%d\n", full, browser ? "browser" : app, ok); return ok ? 0 : 4;
 }
 static const struct builtin_app all[] = {
         {"files", "Files", "Folders and drives", ICON_FINDER}, {"notes", "Notes", "Write something down", ICON_NOTES}, {"photos", "Photos", "Look at pictures", ICON_PHOTOS}, {"terminal", "Terminal", "A shell in tabs", ICON_TERMINAL}, {"shell", "Terminal", "A shell in tabs", ICON_TERMINAL}, {"runfile", "Terminal", "A shell in tabs", ICON_TERMINAL}, {"monitor", "Activity Monitor", "What is running", ICON_MONITOR},
         {"calculator", "Calculator", "Work it out", ICON_CALC}, {"calendar", "Calendar", "Days and events", ICON_CALENDAR}, {"paint", "Paint", "Draw a picture", ICON_PAINT}, {"minesweeper", "Minesweeper", "A short game", ICON_MINES}, {"home", "Nexus Home", "The start page", ICON_NEXUS_HOME}, {"settings", "System Settings", "Make it yours", ICON_SETTINGS}, {"network", "Network", "Connections", ICON_NETWORK},
-        {"software", "Software", "Find and install programs", ICON_SOFTWARE}, {"package", "Package", "Installs a downloaded package", ICON_PACKAGE}, {"help", "Help", "Shortcuts and tips", ICON_HELP}, {"about", "About NexusOS", "This computer", ICON_INFO}, {"notifications", "Notifications", "What happened", ICON_BELL}, {"clipboard", "Clipboard", "What was copied", ICON_CLIP}, {"authenticate", "Password request", "", ICON_LOCK}};
+        {"software", "Software", "Find and install programs", ICON_SOFTWARE}, {"package", "Package", "Installs a downloaded package", ICON_PACKAGE}, {"player", "Media Player", "Films and music", ICON_PLAYER}, {"preview", "Preview", "Read documents", ICON_PREVIEW}, {"screenshot", "Screenshot", "Take a picture of the screen", ICON_SCREENSHOT}, {"diskutil", "Disk Utility", "Check and erase drives", ICON_DISKUTIL}, {"screenshare", "Screen Sharing", "", ICON_SCREENSHOT},
+        {"help", "Help", "Shortcuts and tips", ICON_HELP}, {"about", "About NexusOS", "This computer", ICON_INFO}, {"notifications", "Notifications", "What happened", ICON_BELL}, {"clipboard", "Clipboard", "What was copied", ICON_CLIP}, {"authenticate", "Password request", "", ICON_LOCK}};
 const struct builtin_app* builtin_app(const char* name) {
     for (unsigned i = 0; name && i < sizeof(all) / sizeof(*all); i++) if (!strcmp(all[i].name, name)) return &all[i]; return NULL;
 }

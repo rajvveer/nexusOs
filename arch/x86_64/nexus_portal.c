@@ -13,7 +13,9 @@
  *   Inhibit 3      Inhibit: idle and suspend through logind inhibitors (Aurora's idle lock honours them), held until
  *                  the request is closed; logout / user-switch flags are not enforceable here. CreateMonitor: 2.
  *   Notification 1 AddNotification / RemoveNotification through org.freedesktop.Notifications.
- * ScreenCast is not offered: PipeWire needs timerfd/signalfd/POSIX timers (ENOSYS in this kernel; see HANDOFF).
+ *   ScreenCast 5   CreateSession/SelectSources/Start: Aurora's picker (aurora-app screenshare) chooses a display or a window,
+ *                  each shared as a PipeWire stream fed by Aurora's ext-image-copy-capture-v1 (nexus_screencast.c).
+ *   RemoteDesktop 2 keyboard + pointer through /dev/uinput after the same picker allows it (nexus_screencast.c).
  * Every dialog request exports its Request object (Close ends the dialog: response 2). Malformed calls get
  * InvalidArgs; nothing a client sends is passed to a shell. */
 #define _GNU_SOURCE
@@ -37,6 +39,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "nexus_screencast.h"
 
 #define BUS_NAME "org.freedesktop.impl.portal.desktop.aurora"
 #define PATH "/org/freedesktop/portal/desktop"
@@ -576,6 +579,14 @@ static DBusHandlerResult handle(DBusConnection* c, DBusMessage* m, void* data) {
     if (!strcmp(iface, "org.freedesktop.DBus.Introspectable") && !strcmp(member, "Introspect")) {
         DBusMessage* r = dbus_message_new_method_return(m); dbus_message_append_args(r, DBUS_TYPE_STRING, &INTROSPECTION, DBUS_TYPE_INVALID); dbus_connection_send(bus, r, NULL); dbus_message_unref(r); return DBUS_HANDLER_RESULT_HANDLED;
     }
+    if (!strcmp(iface, "org.freedesktop.DBus.Properties") && (!strcmp(member, "Get") || !strcmp(member, "GetAll"))) {   /* ScreenCast has more than a version */
+        DBusMessageIter pi; const char* first = NULL;
+        if (dbus_message_iter_init(m, &pi) && dbus_message_iter_get_arg_type(&pi) == DBUS_TYPE_STRING) dbus_message_iter_get_basic(&pi, &first);
+        if (first && !strcmp(first, I_CAST)) return screencast_properties(m, member);
+        if (first && !strcmp(first, I_REMOTE)) return remote_properties(m, member);   /* desk3 round 2 */
+    }
+    if (!strcmp(iface, I_CAST)) return screencast_call(m, member);
+    if (!strcmp(iface, I_REMOTE)) return remote_call(m, member);
     if (!strcmp(iface, "org.freedesktop.DBus.Properties") && (!strcmp(member, "Get") || !strcmp(member, "GetAll"))) {
         const char* which = NULL; DBusError e; dbus_error_init(&e);
         if (!dbus_message_get_args(m, &e, DBUS_TYPE_STRING, &which, DBUS_TYPE_INVALID) && strcmp(member, "Get")) { dbus_error_free(&e); return error(m, E_ARGS, "GetAll(s)"); }
@@ -610,6 +621,7 @@ static DBusHandlerResult handle(DBusConnection* c, DBusMessage* m, void* data) {
     return error(m, "org.freedesktop.DBus.Error.UnknownMethod", "unknown method");
 }
 static void child_finished(pid_t pid, int status) {
+    if (screencast_child(pid, status)) return;   /* the screen-sharing picker */
     for (int i = 0; i < MAX_REQUESTS; i++) if (requests[i].used && requests[i].pid == pid) {
         struct request* r = &requests[i]; r->pid = 0;
         for (;;) {   /* whatever is left in the pipe */
@@ -636,19 +648,22 @@ int main(void) {
     if (got != DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER) { fprintf(stderr, "xdg-desktop-portal-aurora: cannot own %s\n", BUS_NAME); return 1; }
     static const DBusObjectPathVTable vtable = {.message_function = handle};
     if (!dbus_connection_register_object_path(bus, PATH, &vtable, NULL)) return 1;
+    screencast_init(bus);
     note("ready uid=%u runtime=%s", (unsigned)getuid(), runtime_dir() ? runtime_dir() : "-");
     int fd = -1; dbus_connection_get_unix_fd(bus, &fd);
     uint64_t last_poll = 0, idle_since = 0;
     for (;;) {
         dbus_connection_flush(bus);
-        struct pollfd fds[1 + MAX_REQUESTS]; struct request* owner[1 + MAX_REQUESTS]; unsigned nf = 0;
+        struct pollfd fds[1 + MAX_REQUESTS + CAST_POLLFDS]; struct request* owner[1 + MAX_REQUESTS]; unsigned nf = 0;
         fds[nf] = (struct pollfd){fd, POLLIN, 0}; owner[nf++] = NULL;
         for (int i = 0; i < MAX_REQUESTS; i++) if (requests[i].used && requests[i].pipe >= 0) { fds[nf] = (struct pollfd){requests[i].pipe, POLLIN, 0}; owner[nf++] = &requests[i]; }
-        int timeout = dbus_connection_get_dispatch_status(bus) == DBUS_DISPATCH_DATA_REMAINS ? 0 : 500;
-        int ready = poll(fds, nf, timeout);
+        unsigned cast_first = nf; int cast_count = screencast_pollfds(fds + nf, CAST_POLLFDS);   /* Aurora, PipeWire, pickers */
+        int timeout = screencast_timeout(dbus_connection_get_dispatch_status(bus) == DBUS_DISPATCH_DATA_REMAINS ? 0 : 500);
+        int ready = poll(fds, nf + (unsigned)cast_count, timeout);
         if (ready < 0 && errno != EINTR) break;
         if (!dbus_connection_read_write(bus, 0)) break;
         while (dbus_connection_dispatch(bus) == DBUS_DISPATCH_DATA_REMAINS) {}
+        screencast_dispatch(fds + cast_first, ready > 0 ? cast_count : 0);
         for (unsigned i = 1; ready > 0 && i < nf; i++) if (fds[i].revents && owner[i]->used && owner[i]->pipe >= 0) {
             struct request* r = owner[i]; char buf[4096]; ssize_t n = read(r->pipe, buf, sizeof(buf));
             if (n > 0 && r->out_used + (size_t)n <= 1 << 20) { char* grown = realloc(r->out, r->out_used + (size_t)n + 1); if (grown) { r->out = grown; memcpy(r->out + r->out_used, buf, (size_t)n); r->out_used += (size_t)n; r->out[r->out_used] = 0; } }
