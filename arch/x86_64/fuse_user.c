@@ -12,6 +12,7 @@
 #include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -262,6 +263,9 @@ static uint8_t* map_file(const char* path, size_t size, int prot, int flags) {
 }
 
 static int peek(const void* p) { return *(const volatile uint8_t*)p; }
+static void store(struct fs* f, int how) {   /* stays until it is killed: munmap and exit would wait until its data is written */
+    (void)how; map_file(at(f, "two"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED)[1000] = 99; f->ready = f->ready + 1; for (;;) pause();
+}
 
 /* ---------------- plain use: read, write, mmap, msync, names; also as another user in a mount namespace ---------------- */
 static uint8_t data[200000];
@@ -353,6 +357,8 @@ static void case_errors(void) {
     f->error[FUSE_READ] = 0; CHECK(read(fd, data, 4096) == 4096 && patterned(data, 8, 0, 4096)); close(fd);
     f->error[FUSE_OPEN] = f->error[FUSE_ACCESS] = EACCES; CHECK(open(at(f, "slow-bad"), O_RDONLY) == -1 && errno == EACCES);   /* it decides about every open, not only about the first */
     CHECK(access(at(f, "slow-bad"), R_OK) == -1 && errno == EACCES); f->error[FUSE_OPEN] = f->error[FUSE_ACCESS] = 0; CHECK(!access(at(f, "slow-bad"), R_OK));   /* (ENOSYS now: no opinion) */
+    struct stat st; f->error[FUSE_LOOKUP] = EIO; CHECK(stat(at(f, "slow-none"), &st) == -1 && errno == EIO); f->error[FUSE_LOOKUP] = EACCES; CHECK(open(at(f, "slow-none"), O_CREAT | O_RDWR, 0600) == -1 && errno == EACCES);
+    f->error[FUSE_LOOKUP] = 0; CHECK(stat(at(f, "slow-none"), &st) == -1 && errno == ENOENT);   /* only that is "no such file" */
     for (int error = EIO; error; error = error == EIO ? ENOSPC : 0) {   /* write, fsync and close report it; the data is kept and written once that works */
         fd = open(at(f, "slow-full"), O_RDWR); CHECK(fd >= 0); f->error[FUSE_WRITE] = error; memset(data, error, 100);
         CHECK(pwrite(fd, data, 100, 50) == -1 && errno == error); CHECK(fsync(fd) == -1 && errno == error); CHECK(close(fd) == -1 && errno == error); CHECK(close(fd) == -1 && errno == EBADF);
@@ -433,6 +439,21 @@ static void case_buffers(void) {
     stop(f); CHECK(!memcmp(bytes(f, first) + 100, "0123456789", 10) && patterned(bytes(f, first), first->seed, 0, 100) && patterned(bytes(f, first), first->seed, 110, 4096)); drop(f);
 }
 
+/* ---------------- pid 1 ---------------- */
+/* It is the desktop on a real system, one thread for every program, and no signal ends it: it waits two seconds for an answer,
+ * and not at all while the daemon has not answered anything since. (main() runs this in its own process, which is pid 1.) */
+static sigjmp_buf after_bus;
+static void on_bus(int number) { (void)number; siglongjmp(after_bus, 1); }
+static void first_process(void) {
+    struct fs* f = make("a"); put(f, 1, "slow", S_IFREG | 0600, 12288, 9); start(f, ""); struct sigaction bus = {.sa_handler = on_bus}, was; sigaction(SIGBUS, &bus, &was);
+    uint8_t *m = map_file(at(f, "slow"), 12288, PROT_READ, MAP_SHARED), b[16]; int fd = open(at(f, "slow"), O_RDONLY); CHECK(fd >= 0); f->hang[FUSE_READ] = 1;
+    int64_t begun = now(); if (!sigsetjmp(after_bus, 1)) { peek(m); CHECK(!"a page came without an answer"); }
+    int64_t took = now() - begun; if (took < 1900 || took > 10000) { dprintf(1, "[64] FUSE FAIL first: the page fault took %lld ms\n", (long long)took); failures++; }
+    begun = now(); CHECK(pread(fd, b, 16, 8192) == -1 && errno != EINTR); CHECK(now() - begun < 1000);
+    let_go(f); CHECK(WAIT(pread(fd, b, 16, 8192) == 16, 5000) && b[0] == pattern(9, 8192) && b[15] == pattern(9, 8207));   /* it answers again */
+    close(fd); munmap(m, 12288); sigaction(SIGBUS, &was, NULL); stop(f); drop(f);
+}
+
 /* ---------------- umount -l under a waiting read and lookup; the end of such a mount when the daemon is silent ---------------- */
 static void read_late(struct fs* f, int how) { (void)how; int fd = open(at(f, "slow-a"), O_RDONLY); CHECK(fd >= 0 && read(fd, data, 5000) == 4096 && patterned(data, 14, 0, 4096)); close(fd); }
 static void stat_late(struct fs* f, int how) { (void)how; struct stat st; int r = stat(at(f, "slow-b"), &st); CHECK(!r || errno == ENOENT || errno == ENOTCONN || errno == EIO); }
@@ -443,8 +464,8 @@ static void case_detach(void) {
     detach(f, MNT_DETACH); CHECK(!mounted(f->point)); let_go(f); CHECK(ends(a, 0, 20000)); CHECK(ends(b, 0, 20000));
     CHECK(umount2(f->point, 0) == -1 && errno == EINVAL);   /* (the kernel ends a detached mount at the next call of that kind) */
     ended(f); drop(f);
-    struct fs* g = make("b"); put(g, 1, "one", S_IFREG | 0600, 4096, 16); start(g, "");   /* dirty data, and no answer any more */
-    uint8_t* m = map_file(at(g, "one"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); m[0] = 1; hang_all(g, true); munmap(m, 4096);
+    struct fs* g = make("b"); put(g, 1, "two", S_IFREG | 0600, 4096, 16); g->everything = g->hang[FUSE_WRITE] = 1; start(g, "");   /* dirty data, and no answer any more */
+    a = user(g, store, 0); CHECK(WAIT(g->ready, 20000)); hang_all(g, true); kill(a, SIGKILL); CHECK(ends(a, -SIGKILL, 10000));
     CHECK(ends(user(g, detach, MNT_DETACH), 0, 40000)); CHECK(!mounted(g->point)); for (unsigned i = 0; i < DAEMONS; i++) pthread_join(g->threads[i], NULL); close(g->dev); drop(g);
 }
 
@@ -456,7 +477,8 @@ static void case_dead(void) {
     struct fs* f = make("a"); put(f, 1, "slow-a", S_IFREG | 0600, 4096, 17); put(f, 1, "slow-b", S_IFREG | 0600, 4096, 18); struct stat st; pid_t daemon = start_apart(f);
     f->hang[FUSE_READ] = 1; pid_t a = user(f, read_dead, 0), b = user(f, map_dead, 0); CHECK(WAIT(f->held == 2, 20000)); f->hang[FUSE_LOOKUP] = 1; pid_t c = user(f, stat_dead, 0); CHECK(WAIT(f->held == 3, 20000));
     kill(daemon, SIGKILL); CHECK(ends(daemon, -SIGKILL, 10000)); CHECK(ends(a, 0, 10000)); CHECK(ends(b, -SIGBUS, 10000)); CHECK(ends(c, 0, 10000));
-    CHECK(stat(at(f, "x"), &st) == -1 && errno == ENOTCONN); CHECK(mounted(f->point)); CHECK(!umount2(f->point, 0)); CHECK(!mounted(f->point)); drop(f);
+    CHECK(stat(at(f, "x"), &st) == -1 && errno == ENOTCONN); CHECK(stat(f->point, &st) == -1 && errno == ENOTCONN); CHECK(mounted(f->point));
+    CHECK(!chdir("/tmp") && !umount2(f->point + 5, UMOUNT_NOFOLLOW)); CHECK(!mounted(f->point)); drop(f);   /* as fusermount -u does it */
 }
 
 /* ---------------- the daemon never answers; another one does ---------------- */
@@ -497,9 +519,9 @@ static void case_hanging(void) {
     let_go(a); a->everything = 0; CHECK(ends(user(a, quick, 2), 0, 20000));   /* it works again */
 
     a->everything = 1; a->hang[FUSE_WRITE] = 1;   /* only its WRITE hangs: neither the other daemon's data nor sync(2) wait for that */
-    uint8_t *m = map_file(at(a, "two"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED), *k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); m[1000] = 99; CHECK(WAIT(a->held == 1, 30000));
+    pid_t w = user(a, store, 0); uint8_t* k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); CHECK(WAIT(a->held == 1, 30000));
     k[1000] = 98; CHECK(WAIT(bytes(b, other)[1000] == 98, 30000)); CHECK(ends(user(b, sync_all, 0), 0, 30000)); munmap(k, 4096);
-    struct fs* c = make("c"); start(c, ""); quick(c, 0); stop(c); drop(c); munmap(m, 4096);
+    struct fs* c = make("c"); start(c, ""); quick(c, 0); stop(c); drop(c); kill(w, SIGKILL); CHECK(ends(w, -SIGKILL, 10000));
     pid_t u = user(a, detach, 0); pause_ms(300); CHECK(!waitpid(u, NULL, WNOHANG)); kill(u, SIGKILL); CHECK(ends(u, -SIGKILL, 10000));   /* a killed umount leaves the mount and what is not written yet */
     CHECK(mounted(a->point)); let_go(a); int fd = open(at(a, "two"), O_RDWR); CHECK(fd >= 0 && !fsync(fd) && bytes(a, two)[1000] == 99); close(fd);
 
@@ -581,7 +603,8 @@ static void case_unlinked(void) {
 /* ---------------- other users and namespaces; a program that is served by the daemon ---------------- */
 static void become(uint32_t who) { NEED(!setresgid(who, who, who) && !setresuid(who, who, who)); prctl(PR_SET_DUMPABLE, 1); }
 static void in_own_namespace(struct fs* f, int how) {   /* an unprivileged user in namespaces of his own: refused (Linux allows it since 4.18), and nothing is left behind */
-    (void)how; become(1000); NEED(!unshare(CLONE_NEWUSER | CLONE_NEWNS)); int fd = open("/dev/fuse", O_RDWR); CHECK(fd >= 0); char options[80]; snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
+    (void)how; become(1000); if (unshare(CLONE_NEWUSER | CLONE_NEWNS)) { CHECK(errno == EPERM); NEED(!unshare(CLONE_NEWUSER)); }   /* (nor has he mounts of his own) */
+    int fd = open("/dev/fuse", O_RDWR); CHECK(fd >= 0); char options[80]; snprintf(options, sizeof(options), "fd=%d,rootmode=40000,user_id=0,group_id=0", fd);
     CHECK(mount("test", f->point, "fuse", MS_NOSUID | MS_NODEV, options) == -1 && errno == EPERM);
 }
 static void in_namespace(struct fs* f, int stay) {   /* a mount that only this mount namespace has, for a user without privileges */
@@ -602,13 +625,40 @@ static void case_exec(void) {
     struct fs* f = make("a"); int fd = open("/proc/self/exe", O_RDONLY); struct stat st; NEED(fd >= 0 && !fstat(fd, &st)); struct node* n = put(f, 1, "program", S_IFREG | 0755, (uint64_t)st.st_size, 0);
     for (uint64_t done = 0; done < n->size;) { ssize_t r = read(fd, bytes(f, n) + done, n->size - done); NEED(r > 0); done += (uint64_t)r; }
     close(fd); put(f, 1, "plain", S_IFREG | 0644, 100, 1); start(f, ""); for (int i = 0; i < 2; i++) CHECK(ends(user(f, run_program, 0), 42, 30000));
-    char* none[] = {"plain", NULL}; CHECK(execv(at(f, "plain"), none) == -1 && errno == EACCES); stop(f); drop(f);
+    char* none[] = {"plain", NULL}; CHECK(execv(at(f, "plain"), none) == -1 && errno == EACCES); chmod(at(f, "plain"), 0755); long heap = syscall(SYS_brk, 0);   /* (it reads the file while it builds another address space) */
+    CHECK(execv(at(f, "plain"), none) == -1 && errno == ENOEXEC && syscall(SYS_brk, 0) == heap); stop(f); drop(f);
 }
 
-/* ---------------- all cases, side by side after the first ones ---------------- */
+/* ---------------- how long others wait: for a daemon that is slow, one that is silent, one that is not theirs ---------------- */
+static void stranger(struct fs* f, int how) {   /* root at a user's mount: it learns nothing there, and the daemon is not asked */
+    (void)how; struct stat st; struct statfs fs; CHECK(stat(at(f, "x"), &st) == -1 && errno == EACCES); CHECK(!stat(f->point, &st) && S_ISDIR(st.st_mode)); CHECK(!statfs(f->point, &fs) && fs.f_type == 0x65735546);
+}
+static void fill(struct fs* f, int pages) {   /* every second page; stays like `store`, so that it leaves its data to the kernel */
+    uint8_t* m = map_file(at(f, "slow-pages"), (size_t)pages * 4096, PROT_READ | PROT_WRITE, MAP_SHARED); for (int i = 0; i < pages; i += 2) m[i * 4096] = 200;
+    f->ready = f->ready + 1; for (;;) pause();
+}
+static void case_limits(void) {
+    struct fs *a = make("a"), *b = make("b"); struct node *pages = put(a, 1, "slow-pages", S_IFREG | 0600, 40 * 4096, 60), *mine = put(b, 1, "mine", S_IFREG | 0600, 4096, 61); start(a, ""); start(b, "");
+    uint8_t* k = map_file(at(b, "mine"), 4096, PROT_READ | PROT_WRITE, MAP_SHARED); a->delay[FUSE_WRITE] = 3000;   /* twenty requests: each is answered in time, all of them take a minute */
+    pid_t w = user(a, fill, 40); CHECK(WAIT(a->ready, 20000)); pid_t p = user(b, sync_all, 0); pause_ms(500); k[100] = 201; CHECK(WAIT(bytes(b, mine)[100] == 201, 30000)); CHECK(ends(p, 0, 30000));
+    int fd = open(b->point, O_RDONLY | O_DIRECTORY); k[200] = 202; int64_t begun = now(); CHECK(fd >= 0 && !syncfs(fd) && bytes(b, mine)[200] == 202); CHECK(now() - begun < 20000); close(fd);   /* only the files of its own mount */
+    kill(w, SIGKILL); CHECK(ends(w, -SIGKILL, 10000)); CHECK(a->count[FUSE_WRITE] < 20); a->delay[FUSE_WRITE] = 500;
+    CHECK(ends(user(a, detach, MNT_DETACH), 0, 10000)); CHECK(!mounted(a->point)); ended(a);   /* nobody waits for the end of that mount, and nothing is lost */
+    for (int i = 0; i < 40; i++) CHECK(bytes(a, pages)[i * 4096] == (i & 1 ? pattern(60, (uint64_t)i * 4096) : 200));
+    drop(a); munmap(k, 4096); stop(b); drop(b);
+
+    struct fs *c = make("c"), *d = make("d"); c->valid = 0; put(c, 1, "two", S_IFREG | 0600, 4096, 62); start(c, "");
+    w = user(c, store, 0); CHECK(WAIT(c->ready, 20000)); hang_all(c, true); kill(w, SIGKILL); CHECK(ends(w, -SIGKILL, 10000));
+    CHECK(ends(user(c, detach, MNT_DETACH), 0, 10000)); CHECK(!mounted(c->point));   /* silent, and what it said about its root directory is too old: the way to a mount point does not lead through its daemon */
+    start(d, ""); quick(d, 0); stop(d); for (unsigned i = 0; i < DAEMONS; i++) pthread_join(c->threads[i], NULL); close(c->dev); drop(c); drop(d);
+    d = make("d"); d->uid = d->node[0].uid = 1000; d->valid = 0; put(d, 1, "x", S_IFREG | 0600, 100, 63); start(d, ""); CHECK(WAIT(d->count[FUSE_INIT], 10000)); hang_all(d, true);
+    CHECK(ends(user(d, stranger, 0), 0, 10000)); CHECK(!d->held); stop(d); drop(d);
+}
+
+/* ---------------- all cases, side by side after the first ones; the last one alone, for its times ---------------- */
 static const struct { const char* name; void (*run)(void); int seconds, group; } cases[] = {
     {"files", case_files, 60, 0}, {"background", case_background, 60, 0}, {"signals", case_signals, 60, 1}, {"errors", case_errors, 60, 1}, {"cut", case_cut, 60, 1}, {"buffers", case_buffers, 60, 1},
-    {"detach", case_detach, 90, 1}, {"dead", case_dead, 60, 1}, {"small", case_small, 90, 1}, {"changes", case_changes, 60, 1}, {"unlinked", case_unlinked, 60, 1}, {"namespace", case_namespace, 90, 1}, {"exec", case_exec, 60, 1}, {"hanging", case_hanging, 150, 1},
+    {"detach", case_detach, 90, 1}, {"dead", case_dead, 60, 1}, {"small", case_small, 90, 1}, {"changes", case_changes, 60, 1}, {"unlinked", case_unlinked, 60, 1}, {"namespace", case_namespace, 90, 1}, {"exec", case_exec, 60, 1}, {"hanging", case_hanging, 150, 1}, {"limits", case_limits, 120, 2},
 };
 #define CASES (sizeof(cases) / sizeof(cases[0]))
 static void calls(void) {   /* where every thread is */
@@ -628,8 +678,14 @@ static void clean(const char* name) {   /* after a case that failed: nothing of 
 int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "exit42")) return 42;
     char only[64] = ""; int fd = open("/nexus/fuse-only", O_RDONLY); if (fd >= 0) { ssize_t n = read(fd, only, sizeof(only) - 1); only[n > 0 ? n : 0] = 0; only[strcspn(only, "\r\n")] = 0; close(fd); }
+    if (!only[0] || !strcmp(only, "first")) {
+        testing = "first"; dprintf(1, "[64] FUSE RUN: first\n"); CHECK(getpid() == 1); first_process();
+        if (failures) return 1;
+        dprintf(1, "[64] FUSE PASS: first\n");
+        testing = "main";
+    }
     umask(022); static char before[32768], after[32768]; mount_list(before, sizeof(before)); int processes = count_processes(), bad = 0; prctl(PR_SET_CHILD_SUBREAPER, 1); signal(SIGPIPE, SIG_IGN);
-    for (int group = 0; group < 2; group++) {
+    for (int group = 0; group < 3; group++) {
         pid_t running[CASES] = {0}; int64_t begun[CASES], left = 0;
         for (unsigned i = 0; i < CASES; i++) if (cases[i].group == group && (!only[0] || !strcmp(only, cases[i].name))) {
             dprintf(1, "[64] FUSE RUN: %s\n", cases[i].name); begun[i] = now(); running[i] = fork(); NEED(running[i] >= 0); left++;

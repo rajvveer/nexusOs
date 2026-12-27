@@ -24,7 +24,9 @@ static volatile int cache_lock;
 static uint64_t dirty_total, dirty_files;
 uint64_t memory_file_dirty_total(void) { return dirty_total; }
 uint64_t memory_file_dirty_files(void) { return dirty_files; }
-static uint64_t daemons_dirty;   /* files of FUSE daemons with dirty state (not in dirty_files: they have their own flusher) */
+/* The same for files of FUSE daemons, apart: they have their own flusher, and what a daemon does not take must neither slow
+ * the writers of the disks down nor count as space their files will need (write_room.c). */
+static uint64_t daemon_pages, daemons_dirty;
 uint64_t memory_file_daemons_dirty(void) { return daemons_dirty; }
 static void mark_dirty_file(struct memory_file* file) {
     if (file->dirty_since) return;
@@ -37,7 +39,12 @@ static void mark_clean_file(struct memory_file* file) {
 }
 static void drop_dirty_frame(struct memory_file* file, uint64_t* frame) {
     if (!(*frame & DIRTY)) return;
-    *frame &= ~DIRTY; if (file->dirty_pages) file->dirty_pages--; if (dirty_total) dirty_total--;
+    *frame &= ~DIRTY; if (file->dirty_pages) file->dirty_pages--;
+    uint64_t* total = file->daemon ? &daemon_pages : &dirty_total; if (*total) --*total;
+}
+static void mark_dirty_frame(struct memory_file* file, uint64_t* frame) {
+    if (*frame & DIRTY) return;
+    *frame |= DIRTY; file->dirty_pages++; ++*(file->daemon ? &daemon_pages : &dirty_total);
 }
 /* Shared memory that may be swapped (memory_file_swappable): linked through `next`/`shmem_prev`. A slot of its blocks
  * holds a frame or a swap entry (swap.h encoding; bit 0, DIRTY, is never set on shared memory). */
@@ -144,10 +151,17 @@ void memory_file_disk_relinked(const fat32_file_t* linked) {
         uint64_t* frame = &b->frames[i];
         if (!*frame || swap_entry_is(*frame) || !(*frame & PINNED)) continue;
         *frame &= ~PINNED; __atomic_sub_fetch(&pinned_total, 1, __ATOMIC_RELAXED);
-        if (!(*frame & DIRTY)) { *frame |= DIRTY; file->dirty_pages++; dirty_total++; }
+        mark_dirty_frame(file, frame);
     }
     spin_release(&cache_lock);
     file->metadata_dirty = true; mark_dirty_file(file);
+}
+/* Nothing can be written any more (the connection of a FUSE mount has ended): the data is lost, and must not stay in memory. */
+static void forget_dirty(struct memory_file* file) {
+    spin_acquire(&cache_lock);
+    for (struct memory_block* b = file->blocks; b; b = b->next) for (unsigned i = 0; i < 510; i++) drop_dirty_frame(file, &b->frames[i]);
+    spin_release(&cache_lock);
+    file->metadata_dirty = false; file->io_error = 0; mark_clean_file(file);
 }
 struct memory_file* memory_file_create(unsigned flags) {
     struct memory_file* file = (void*)page_alloc(); if (!file) return NULL;
@@ -167,7 +181,7 @@ void memory_file_release(struct memory_file* file) {
     if (file->disk_backed && file->references == 1) {
         if (file->disk.detached) file_refresh_views(&file->disk);
         /* Unwritten data (or a failed writeback) keeps the cache alive for the flusher. */
-        else if (file->io_error || file->metadata_dirty || file->dirty_pages) return;
+        else if ((file->io_error || file->metadata_dirty || file->dirty_pages) && !(file->daemon && mount_daemon_gone(file->disk.mount))) return;
         struct memory_file** link = &disk_files; while (*link && *link != file) link = &(*link)->next;
         if (!*link) panic("unowned disk page cache");
         *link = file->next; file->references = 0;
@@ -182,10 +196,7 @@ void memory_file_forget_mount(unsigned id) {
     while (*link) {
         struct memory_file* f = *link;
         if (f->disk.mount == id && f->references == 1) {
-            spin_acquire(&cache_lock);
-            for (struct memory_block* b = f->blocks; b; b = b->next) for (unsigned i = 0; i < 510; i++) drop_dirty_frame(f, &b->frames[i]);
-            spin_release(&cache_lock);
-            *link = f->next; f->references = 0; cache_free(f); continue;
+            forget_dirty(f); *link = f->next; f->references = 0; cache_free(f); continue;
         }
         link = &f->next;
     }
@@ -428,7 +439,7 @@ void memory_file_dirty(struct memory_file* file, uint64_t index) {
     if (!disk_posix()) file->changed = file->changed / 2000000000 * 2000000000; /* FAT write-time granularity */
     for (struct memory_block* b = file->blocks; b; b = b->next) if (index >= b->first && index - b->first < 510) {
         if (!b->frames[index - b->first]) break;
-        if (!(b->frames[index - b->first] & DIRTY)) { b->frames[index - b->first] |= DIRTY; file->dirty_pages++; dirty_total++; }
+        mark_dirty_frame(file, &b->frames[index - b->first]);
         file->metadata_dirty = true; mark_dirty_file(file); return;
     }
     panic("dirty file page has no backing");
@@ -488,6 +499,11 @@ static void cache_trim(struct memory_file* file) {
  * As daemon_fill: every other task runs while the daemon answers. The pages of a run are copied out and held, so that
  * nobody drops them and reads the old data back; afterwards each place in the list is looked up again. One pass at a time
  * per file: an older write that is still on its way must not come after a newer one. */
+bool memory_file_passing(void) {
+    void* self = cpu_self()->task;
+    for (struct memory_file* f = disk_files; f; f = f->next) if (f->syncing && f->syncing == self) return true;
+    return false;
+}
 #define DAEMON_WRITE_PAGES 32ULL   /* one request of the usual max_write */
 static bool file_cut(const struct memory_file* file, uint64_t cuts) { return file->cuts != cuts || file->disk.detached; }
 static uint64_t next_dirty(struct memory_file* file, uint64_t from, uint64_t** slot) {
@@ -510,8 +526,7 @@ static int daemon_write(struct memory_file* file, uint64_t first, uint64_t pages
     for (uint64_t i = 0; i < pages; i++) {
         uint64_t* slot = written ? NULL : cache_slot(file, first + i);
         if (slot && (*slot & FRAME) == frames[i]) {   /* still the file's page: it keeps the only copy */
-            if (file->disk.detached) pin_frame(slot);
-            else if (!(*slot & DIRTY)) { *slot |= DIRTY; file->dirty_pages++; dirty_total++; }
+            if (file->disk.detached) pin_frame(slot); else mark_dirty_frame(file, slot);
         }
         page_free(frames[i]);
     }
@@ -531,6 +546,7 @@ static int daemon_pass(struct memory_file* file, uint64_t begin, uint64_t end, u
     }
     while (!error && !file_cut(file, cuts) && (index = next_dirty(file, index, &slot)) != ~0ULL && index * PAGE < end) {
         if (index * PAGE >= file->size) { drop_dirty_frame(file, slot); index++; continue; }
+        if (task_daemon_over()) return -110;   /* the rest another time */
         uint64_t pages = 1;
         while (run && pages < DAEMON_WRITE_PAGES && (index + pages) * PAGE < end && (index + pages) * PAGE < file->size &&
                (slot = cache_slot(file, index + pages)) && (*slot & DIRTY)) pages++;
@@ -548,35 +564,66 @@ static int daemon_pass(struct memory_file* file, uint64_t begin, uint64_t end, u
 }
 static int daemon_sync(struct memory_file* file, uint64_t begin, uint64_t end, bool* complete) {
     uint64_t patience = task_daemon_patience(), until = patience ? native_clock_ns() + patience : 0;
-    while (file->syncing) { int e = task_wait_channel_killable_until(&file->syncing, until); if (e) { *complete = false; return e; } }
+    while (file->syncing) { int e = kernel_io_wait(&file->syncing, until, true); if (e) { *complete = false; return e; } }
     if (!file->metadata_dirty && !file->dirty_pages) { file->io_error = 0; mark_clean_file(file); return 0; }
-    kstat.syncs++; kstat.sync_pages += file->dirty_pages; file->syncing = true;
+    kstat.syncs++; kstat.sync_pages += file->dirty_pages; file->syncing = cpu_self()->task;
     uint8_t* run = file->dirty_pages > 1 ? (uint8_t*)arena_alloc(DAEMON_WRITE_PAGES * PAGE) : NULL;   /* none: page by page */
     int error = 0; bool again = true;
     for (unsigned attempt = 0; again && !error && attempt < 8; attempt++) error = daemon_pass(file, begin, end, run, &again);
     if (run) arena_free((uint64_t)run, DAEMON_WRITE_PAGES * PAGE);
-    file->syncing = false; task_wake_channel(&file->syncing);
+    file->syncing = NULL; task_wake_channel(&file->syncing);
     if (!error) { *complete = !again; return 0; }
     *complete = false; if (task_exiting() || signals_fatal_pending()) return -4;   /* killed while it waited: the data stays dirty */
-    if (patience && mount_daemon_silent(file->disk.mount)) return -110;             /* no error either: written when the daemon answers again */
+    if (mount_daemon_gone(file->disk.mount)) { forget_dirty(file); return -5; }
+    if (error == -110 || (patience && mount_daemon_silent(file->disk.mount))) return -110;   /* no error either: written later, or when the daemon answers again */
     file->io_error = error == -2 || error == -28 ? -28 : -5;
     vga_print("[64] FILE_WRITEBACK failed; dirty data retained: "); vga_print(file->disk.name); vga_print("\n");
     return file->io_error;
 }
 /* The dirty files of one FUSE mount, or of all of them (0). The list is gone through from its start after every file, as
- * it may have changed; `pass` tells which ones this call, or one that began later, has done. For all of them a daemon that
- * does not answer is given up after a while: one of them must not keep the data of the others back. */
-int memory_file_sync_daemons(unsigned mount, uint64_t min_age_ns, bool retry) {
-    static uint64_t passes; uint64_t pass = ++passes, now = native_clock_ns(); int result = 0;
-    uint64_t patience = task_set_daemon_patience(mount ? task_daemon_patience() : DAEMON_PATIENCE);
-    while (result != -4) {
-        struct memory_file* f = disk_files;
-        while (f && (!f->daemon || f->pass >= pass || !(f->metadata_dirty || f->dirty_pages) || f->disk.detached || (mount && f->disk.mount != mount) ||
-                     (!retry && (f->io_error || now - f->dirty_since < min_age_ns)) || (!mount && mount_daemon_silent(f->disk.mount)))) f = f->next;
-        if (!f) break;
-        f->pass = pass; int error = memory_file_sync(f, 0, ~0ULL); if (error) result = error;
+ * it may have changed; `pass` tells which ones this call, or one that began later, has done. For all of them one daemon must
+ * not keep the data of the others back: one that does not answer is given up after a while, and one that takes its time has
+ * a turn of DAEMON_TURN_NS and goes on in the next pass. -110: the task's time is over (task_set_daemon_until). */
+#define DAEMON_TURN_NS 5000000000ULL
+struct daemon_round { uint64_t pass, now, min_age_ns; bool retry; };
+static struct memory_file* daemon_due(const struct daemon_round* p, unsigned mount) {
+    for (struct memory_file* f = disk_files; f; f = f->next)
+        if (f->daemon && f->pass < p->pass && (f->metadata_dirty || f->dirty_pages) && !f->disk.detached && (!mount || f->disk.mount == mount) &&
+            (p->retry || (!f->io_error && p->now - f->dirty_since >= p->min_age_ns)) && (mount || !mount_daemon_silent(f->disk.mount))) return f;
+    return NULL;
+}
+static int daemon_files_sync(const struct daemon_round* p, unsigned mount) {
+    int result = 0;
+    for (struct memory_file* f; result != -4 && (f = daemon_due(p, mount)); ) {
+        if (task_daemon_over()) return -110;
+        f->pass = p->pass; int error = memory_file_sync(f, 0, ~0ULL); if (error) result = error;
     }
-    task_set_daemon_patience(patience); return result;
+    return result;
+}
+int memory_file_sync_daemons(unsigned mount, uint64_t min_age_ns, bool retry) {
+    static uint64_t passes; const struct daemon_round p = {++passes, native_clock_ns(), min_age_ns, retry}; int result = 0;
+    if (mount) return daemon_files_sync(&p, mount);
+    uint64_t patience = task_set_daemon_patience(DAEMON_PATIENCE), end = task_set_daemon_until(0);
+    for (struct memory_file* f; result != -4 && (f = daemon_due(&p, 0)); ) {
+        unsigned id = f->disk.mount; uint64_t turn = native_clock_ns() + DAEMON_TURN_NS;
+        if (end && turn - DAEMON_TURN_NS >= end) { result = -110; break; }
+        task_set_daemon_until(end && end < turn ? end : turn); int error = daemon_files_sync(&p, id); if (error) result = error;
+        for (f = disk_files; f; f = f->next) if (f->disk.mount == id && f->pass < p.pass) f->pass = p.pass;
+    }
+    task_set_daemon_until(end); task_set_daemon_patience(patience); return result;
+}
+/* Stores through mappings of FUSE files: only their daemons can take those pages, reclaim cannot, and write(2) does not
+ * throttle them. So past 10% of RAM of them a program first has the files of the mount it stores to written (Linux:
+ * balance_dirty_pages after such a fault). 0: go on; 1: it waited, look again; else the data cannot be written. */
+static uint64_t mount_dirty_pages(unsigned mount) {
+    uint64_t pages = 0; for (struct memory_file* f = disk_files; f; f = f->next) if (f->daemon && f->disk.mount == mount) pages += f->dirty_pages;
+    return pages;
+}
+int memory_file_daemon_throttle(struct memory_file* file) {
+    unsigned mount = file->disk.mount;
+    if (!file->daemon || daemon_pages <= memory_total_pages() / 10 || task_in_user_access() || mount_dirty_pages(mount) < 64) return 0;
+    int error = memory_file_sync_daemons(mount, 0, true);   /* (`file` may be gone now) */
+    return !error || error == -4 || mount_dirty_pages(mount) < 64 ? 1 : error;
 }
 static int sync_file(struct memory_file* file, uint64_t begin, uint64_t end, uint64_t budget, uint64_t* spent_out, bool* complete) {
     *complete = true; if (spent_out) *spent_out = 0;
@@ -677,7 +724,7 @@ int64_t memory_file_io(struct memory_file* file, uint64_t address, uint64_t coun
     while (done < count) {
         uint64_t at = offset + done, part = PAGE - (at & (PAGE - 1)); if (part > count - done) part = count - done;
         /* Dirty throttling (Linux balance_dirty_pages): past 10% of RAM in dirty cache the writer writes back first. */
-        if (write && file->disk_backed && dirty_total > memory_total_pages() / 10) memory_file_writeback(false, 0, 1 << 20);
+        if (write && file->disk_backed && !file->daemon && dirty_total > memory_total_pages() / 10) memory_file_writeback(false, 0, 1 << 20);
         if (memory_pressure()) reclaim_wake();
         if (write && file->quota && !memory_quota_grow(file, at + part)) return done ? (int64_t)done : -28;   /* tmpfs size= */
         uint64_t frame = memory_file_page(file, at / PAGE, write || file->disk_backed);
@@ -851,7 +898,7 @@ uint64_t memory_file_reclaim(uint64_t target) {
     return freed;
 }
 uint64_t memory_file_cached_pages(uint64_t* dirty) {
-    uint64_t pages = 0; *dirty = dirty_total;
+    uint64_t pages = 0; *dirty = dirty_total + daemon_pages;
     for (struct memory_file* f = disk_files; f; f = f->next) pages += f->pages;
     return pages;
 }

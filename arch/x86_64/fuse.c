@@ -73,9 +73,8 @@ struct conn {
     uint32_t minor, max_write, max_read, init_flags;
     uint32_t owner_uid, owner_gid, rootmode;
     struct node** chunks; unsigned chunk_count, node_count;
-    bool late;                                  /* pid 1 gave up on the daemon (call) and has not heard of it since */
-    bool silent;                                /* the same for work on everybody's behalf (task_daemon_patience) */
     bool no_access;                             /* the daemon has no ACCESS */
+    bool silent;                                /* it let a request on everybody's behalf wait for too long, and has answered nothing since */
 };
 static struct conn* conns;
 static unsigned next_conn_id = 1;
@@ -140,18 +139,14 @@ static void enqueue(struct conn* c, struct request* r) {
     r->next = NULL; struct request** link = &c->queue; while (*link) link = &(*link)->next; *link = r;
     task_wake_channel(c); tell(c, 1);
 }
-/* pid 1 is the desktop: one thread for every program, and no signal ends it. A daemon that never answers would stop the whole
- * system through any file of its mount that a program hands to Aurora (a picture's pool, a descriptor that is only closed
- * again). pid 1 therefore waits for a limited time, then its call fails with EIO (a mapped page: SIGBUS), and the next ones
- * fail at once until the daemon answers something. */
-#define INIT_PATIENCE_NS 2000000000ULL
-void kernel_io_sleep(void* channel, uint64_t deadline);   /* kernel.c: signals do not end it, the kernel globals kept */
-/* One wait for the daemon; 0: the caller looks again, -4: killed, -110: until has passed (0: no limit). */
-static int await(void* channel, uint64_t until) {
-    if (task_pid() != 1) return task_wait_channel_killable_until(channel, until);
-    if (native_clock_ns() >= until) return -110;
-    kernel_io_sleep(channel, until); if (task_io_free()) block_io_gate(); else block_io_barrier();
-    return 0;
+/* Queue r and sleep until it is answered; 0 or -errno. r stays the caller's (done_with): r->done unless a signal
+ * interrupted the wait after the daemon had read r, which then stays pending and is freed by its reply or the abort.
+ * Only a fatal signal ends the wait (EINTR); a request the daemon has not read yet is withdrawn. Others wait for the
+ * answer, as on Linux: programs do not expect EINTR from stat() or a page fault that a timer or SIGCHLD hits.
+ * Work on everybody's behalf (task_daemon_patience: the flusher, sync(2), the end of a detached mount) gives up after a
+ * while. Its request stays with the daemon, whose next answer shows that it is back; until then such work leaves it alone. */
+static int await(struct conn* c, void* channel, uint64_t until) {
+    int e = kernel_io_wait(channel, until, true); if (e == -110) c->silent = true; return e;
 }
 /* Is a write of that file, whose caller did not wait for the answer, still on its way? A newer one must not overtake it. */
 static bool write_late(const struct conn* c, const struct request* r) {
@@ -160,39 +155,25 @@ static bool write_late(const struct conn* c, const struct request* r) {
         if (p->abandoned && (p->opcode == WRITE || p->opcode == SETATTR || p->opcode == FALLOCATE) && get_le64(p->in + 16) == get_le64(r->in + 16)) return true;
     return false;
 }
-/* Queue r and sleep until it is answered; 0 or -errno. r stays the caller's (done_with): r->done unless a signal
- * interrupted the wait after the daemon had read r, which then stays pending and is freed by its reply or the abort.
- * Only a fatal signal ends the wait (EINTR); a request the daemon has not read yet is withdrawn. Others wait for the
- * answer, as on Linux: programs do not expect EINTR from stat() or a page fault that a timer or SIGCHLD hits. */
-static int ask(struct conn* c, struct request* r, uint64_t until) {
-    int e;
+static int call(struct conn* c, struct request* r) {
+    /* A page of a mapped file that a system call's handler reaches for: the handler keeps what only the big lock protects,
+     * so nobody waits for the daemon here. The access fails and native_dispatch brings the page in after the handler. */
+    if (task_in_user_access()) { task_set_starved(2); r->done = true; return -11; }
+    uint64_t patience = task_daemon_patience(), until = patience ? native_clock_ns() + patience : 0;
+    if (patience && c->silent && !c->aborted) { r->done = true; return -110; }
     while (!c->initialized && !c->aborted && r->opcode != INIT)
-        if ((e = await(c, until)) && !c->initialized && !c->aborted) { r->done = true; return e; }
-    while (!c->aborted && write_late(c, r)) if ((e = await(&c->pending, until))) { r->done = true; return e; }
+        if (await(c, c, until) && !c->initialized && !c->aborted) { r->done = true; return -4; }
+    while (!c->aborted && write_late(c, r)) if (await(c, &c->pending, until)) { r->done = true; return -4; }
     if (c->aborted) { r->done = true; return -107; }
     enqueue(c, r);
     while (!r->done) {
-        if (!(e = await(r, until)) || r->done) continue;
-        if (e == -110) return e;   /* it stays with the daemon, whose next answer shows that it is back */
+        int e = await(c, r, until); if (!e || r->done) continue;
+        if (e == -110) return e;
         for (struct request** link = &c->queue; *link; link = &(*link)->next)
             if (*link == r) { *link = r->next; if (!c->queue) tell(c, 0); r->done = true; break; }
         return -4;
     }
     return r->error;
-}
-/* Work on everybody's behalf (task_daemon_patience: the flusher, sync(2), the end of a detached mount) gives up after a
- * while, as pid 1 does; until the daemon has answered something such work leaves it alone. */
-static int call(struct conn* c, struct request* r) {
-    /* A page of a mapped file that a system call's handler reaches for: the handler keeps what only the big lock protects,
-     * so nobody waits for the daemon here. The access fails and native_dispatch brings the page in after the handler. */
-    if (task_in_user_access()) { task_set_starved(2); r->done = true; return -11; }
-    bool init = task_pid() == 1; uint64_t shared = task_daemon_patience(), patience = shared;
-    if (init && (!patience || patience > INIT_PATIENCE_NS)) patience = INIT_PATIENCE_NS;
-    if (!c->aborted && ((shared && c->silent) || (init && c->late))) { r->done = true; return shared ? -110 : -5; }
-    int e = ask(c, r, patience ? native_clock_ns() + patience : 0);
-    if (e != -110 || r->done || c->aborted) return e;
-    if (shared) { c->silent = true; return e; }
-    c->late = true; vga_print("[64] FUSE daemon does not answer pid 1\n"); return -5;   /* not EINTR: pid 1 would try again */
 }
 static void send_forget(struct conn* c, uint64_t nodeid, uint64_t nlookup) {
     if (c->aborted || !nlookup) return;
@@ -282,7 +263,7 @@ static int64_t dev_message(struct input_reader* reader, const uint8_t* data, uin
     struct request** link = &c->pending;
     while (*link && (*link)->unique != unique) link = &(*link)->next;
     if (!*link) return -2;
-    struct request* r = *link; *link = r->next; c->late = c->silent = false;
+    struct request* r = *link; *link = r->next; c->silent = false;
     uint32_t payload = length - OUT_HEADER;
     if (!error) {
         if (payload > r->out_capacity) payload = r->out_capacity;
@@ -442,14 +423,21 @@ static int walk(struct conn* c, const char* path, uint32_t* parent_out, const ch
 static void leaf_copy(const char* leaf, char* name) { unsigned n = 0; while (leaf[n] && leaf[n] != '/' && n < 255) { name[n] = leaf[n]; n++; } name[n] = 0; }
 
 /* ---- mount ops ---- */
+/* A mount without allow_other is its user's alone (mount.c mode_check). Nobody else, root included, makes requests there by
+ * a name or for attributes (Linux fuse_allow_current_process), so its daemon cannot hold up a df, find or ls of others. */
+static bool may_enter(const struct mount* m) { return (m->fsflags & MOUNT_F_ALLOW_OTHER) || m->owner == ~0U || mount_current_uid() == m->owner; }
 static int do_lookup(struct conn* c, struct mount* m, const char* path, fat32_file_t* out) {
-    (void)m; if (c->aborted) return -107;
+    if (c->aborted) return -107;
+    bool enters = may_enter(m); if (!enters && path[0]) return -13;
     uint32_t index; const char* leaf; int e = walk(c, path, &index, &leaf, false); if (e) return e;
-    if ((e = getattr(c, index, false))) return e;
+    /* The mount point itself is there without asking, also when the daemon is silent and umount(2) is what remains to be
+     * done; stat() asks for its attributes (do_refresh), and permission checks need its mode. */
+    if ((index || (enters && (m->fsflags & MOUNT_F_DEFAULT_PERMISSIONS))) && (e = getattr(c, index, false))) return e;
     fill(c, index, out); return 0;
 }
 static int do_refresh(struct conn* c, struct mount* m, fat32_file_t* f) {
-    (void)m; if (c->aborted) return -107;
+    if (c->aborted) return -107;
+    if (!may_enter(m) && !memory_file_passing()) return 0;   /* as last seen; write-back is everybody's */
     struct node* n = node_at(c, f->first); if (!n) return -5;
     int e = getattr(c, f->first, false); if (e) return e;
     char name[FAT32_LFN_MAX + 1]; strcpy(name, f->name);   /* as it is now: it may have been renamed or unlinked while the daemon was asked */
@@ -732,7 +720,8 @@ static int do_link(struct conn* c, struct mount* m, fat32_file_t* f, const char*
     return e;
 }
 static int do_statfs(struct conn* c, struct mount* m, struct mount_statfs* s) {
-    (void)m; if (c->aborted) return -107;
+    if (c->aborted) return -107;
+    if (!may_enter(m)) { s->type = 0x65735546; return 0; }   /* as Linux fuse_statfs */
     struct request* r = new_request(c, STATFS, 1, 0, 80); if (!r) return -12;
     int e = call(c, r);
     if (!e && r->out_length >= 56) {
@@ -753,6 +742,7 @@ static int do_fsync(struct conn* c, struct mount* m, fat32_file_t* f) {
 static int fu_sync(struct mount* m) { (void)m; return 0; }
 static int do_fallocate(struct conn* c, struct mount* m, fat32_file_t* f, unsigned mode, uint64_t offset, uint64_t length) {
     (void)m; if (c->aborted) return -107;
+    if (mode & ~0x13u) return -95;   /* KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE as on Linux: what the others move would stay where it was in the page cache */
     uint64_t fh; int e = open_handle(c, f->first, true, &fh); if (e) return e;
     struct request* r = new_request(c, FALLOCATE, node_at(c, f->first)->nodeid, 32, 0); if (!r) return -12;
     put_le64(r->in + IN_HEADER, fh); put_le64(r->in + IN_HEADER + 8, offset); put_le64(r->in + IN_HEADER + 16, length); put_le32(r->in + IN_HEADER + 24, mode);
@@ -853,7 +843,7 @@ static int fub_mount(struct mount* m, char* options) { return fu_mount_common(m,
 static int fu_unmount(struct mount* m, bool force) {
     struct conn* c = hold(m); if (!c) return 0;
     if (!c->aborted && !force) {
-        for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i, true);
+        for (unsigned i = 0; i < c->node_count; i++) release_handles(c, i, !task_daemon_over());
         if (c->block && c->initialized) { struct request* r = new_request(c, DESTROY, 0, 0, 0); if (r) { int e = call(c, r); done_with(r, e); } }
     }
     c->mounted = false; c->m = NULL; m->sb = NULL;

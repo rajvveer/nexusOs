@@ -237,6 +237,8 @@ uint64_t task_starved(void); void task_set_starved(uint64_t page); bool task_io_
  * answer; one that let it pass is left out until it answers something (fuse.c call, mount_daemon_silent). */
 #define DAEMON_PATIENCE 5000000000ULL
 uint64_t task_daemon_patience(void); uint64_t task_set_daemon_patience(uint64_t ns);   /* returns the previous one */
+/* And for all of them together: past this time (0: none) such work asks nothing more, what is left waits for the flusher. */
+uint64_t task_set_daemon_until(uint64_t time); bool task_daemon_over(void);
 #include "uaccess.h"   /* SMAP: every user access goes through copy_to_user, copy_from_user, uget32, uput32... */
 /* ---- Address layout (memory.c) ----
  * Lower half (PML4 entries 0-255): user space only, 0x10000 .. 0x7FFFFFFFF000 (each space's own tables).
@@ -313,7 +315,8 @@ struct memory_file {
     unsigned maps;                     /* live VMAs using this cache */
     struct open_file* views;           /* descriptions using this cache */
     struct memory_file* shmem_prev; bool swappable; /* shared memory whose pages may go to swap (shmem.c list via next) */
-    bool daemon, syncing;              /* a FUSE file: its reads and writes wait for a process; a write-back pass runs */
+    bool daemon;                       /* a FUSE file: its reads and writes wait for a process */
+    void* syncing;                     /* the task whose write-back pass runs */
     bool cut;                          /* made shorter, and the daemon has not been told yet */
     uint64_t cuts, pass;               /* times it was made shorter; the last memory_file_sync_daemons pass that saw it */
     struct memory_quota* quota; uint64_t quota_pages; /* tmpfs size= (tmpfs.c): pages this file charged to its filesystem */
@@ -349,7 +352,10 @@ int memory_file_sync_daemons(unsigned mount, uint64_t min_age_ns, bool retry);  
 uint64_t memory_file_daemons_dirty(void);
 void native_daemon_flush(bool now);                                                /* kernel.c: wake their flusher */
 bool mount_waits_for_daemon(const fat32_file_t* file);                             /* mount.c */
-bool mount_daemon_silent(unsigned mount);                                          /* mount.c */
+bool mount_daemon_silent(unsigned mount); bool mount_daemon_gone(unsigned mount);  /* mount.c */
+void mount_reap_daemons(void);                                                     /* mount.c, for the flusher */
+bool memory_file_passing(void);                                                    /* this task writes a FUSE file back now */
+int memory_file_daemon_throttle(struct memory_file* file);                         /* before a store to a mapped page of it; not 0: it waited (or < 0) */
 int memory_file_writeback_slice(bool all, uint64_t min_age_ns, uint64_t budget_bytes, uint64_t slice_ns);
 void native_writeback_poll(bool idle);
 bool native_writeback_active(void);   /* the flush thread has work: tasks may not be all gone for shutdown yet */
@@ -704,6 +710,7 @@ void task_yield(void);
 int task_wait_channel(void* channel);
 int task_wait_channel_killable(void* channel);   /* only a fatal signal ends it */
 int task_wait_channel_killable_until(void* channel, uint64_t deadline);
+int kernel_io_wait(void* channel, uint64_t deadline, bool killable);   /* kernel.c: the kernel globals kept (killable: a FUSE daemon's answer) */
 bool signals_fatal_pending(void);
 int task_wait_until(void* channel, uint64_t deadline);
 void task_wake_channel(void* channel);

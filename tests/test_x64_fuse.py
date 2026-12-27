@@ -10,7 +10,8 @@ readv, recvmsg with descriptors, epoll_wait, pipe, futex, nanosleep, stat), deta
 dirty data and a silent daemon), dead (the daemon is killed), hanging (every kind of waiting call can be killed; another
 mount, its write-back and sync(2) go on; umount can be killed, umount -f works), small (many files, four processes), changes
 (names, types and inode numbers change behind the kernel's back; renames), unlinked (nobody waits for RELEASE), namespace
-(EPERM in a user namespace; a user's mount in a private mount namespace), exec (a program from the daemon).
+(EPERM in a user namespace; a user's mount in a private mount namespace), exec (a program from the daemon), limits (how long
+sync(2), syncfs(2), umount -l and root at a user's mount wait for a daemon that is slow, silent or not theirs).
 Then every mount, process and page must be gone. Runs on 2 and 4 CPUs.
 Usage: python -I tests/test_x64_fuse.py [WORKDIR] [--only smp2,smp4] [--accel tcg|whpx] [--case NAME]
 """
@@ -35,7 +36,7 @@ WORK = Path(args[0]) if args else Path(r'C:\nexustest\native64-fuse')
 WORK.mkdir(parents=True, exist_ok=True)
 spec = importlib.util.spec_from_file_location('fatput', ROOT / 'userland/fatput.py')
 fatput = importlib.util.module_from_spec(spec); spec.loader.exec_module(fatput)
-NAMES = ['files', 'background', 'signals', 'errors', 'cut', 'buffers', 'detach', 'dead', 'hanging', 'small', 'changes', 'unlinked', 'namespace', 'exec']
+NAMES = ['files', 'background', 'signals', 'errors', 'cut', 'buffers', 'detach', 'dead', 'hanging', 'small', 'changes', 'unlinked', 'namespace', 'exec', 'limits']
 EXPECT = [f'[64] FUSE PASS: {name}' for name in ([case] if case else NAMES)] + [
     '[64] FUSE ALL PASSED', '[64] PASS FUSE: files, write-back', '[64] PASS FUSE campaign mounts released',
     '[64] PASS FUSE campaign pages reclaimed', '[64] FUSE CAMPAIGN PASSED']
