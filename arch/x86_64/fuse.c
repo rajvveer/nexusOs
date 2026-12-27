@@ -146,7 +146,7 @@ static void enqueue(struct conn* c, struct request* r) {
  * Work on everybody's behalf (task_daemon_patience: the flusher, sync(2), the end of a detached mount) gives up after a
  * while. Its request stays with the daemon, whose next answer shows that it is back; until then such work leaves it alone. */
 static int await(struct conn* c, void* channel, uint64_t until) {
-    int e = task_wait_channel_killable_until(channel, until); if (e == -110) c->silent = true; return e;
+    int e = kernel_io_wait(channel, until, true); if (e == -110) c->silent = true; return e;
 }
 /* Is a write of that file, whose caller did not wait for the answer, still on its way? A newer one must not overtake it. */
 static bool write_late(const struct conn* c, const struct request* r) {
@@ -742,6 +742,7 @@ static int do_fsync(struct conn* c, struct mount* m, fat32_file_t* f) {
 static int fu_sync(struct mount* m) { (void)m; return 0; }
 static int do_fallocate(struct conn* c, struct mount* m, fat32_file_t* f, unsigned mode, uint64_t offset, uint64_t length) {
     (void)m; if (c->aborted) return -107;
+    if (mode & ~0x13u) return -95;   /* KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE as on Linux: what the others move would stay where it was in the page cache */
     uint64_t fh; int e = open_handle(c, f->first, true, &fh); if (e) return e;
     struct request* r = new_request(c, FALLOCATE, node_at(c, f->first)->nodeid, 32, 0); if (!r) return -12;
     put_le64(r->in + IN_HEADER, fh); put_le64(r->in + IN_HEADER + 8, offset); put_le64(r->in + IN_HEADER + 16, length); put_le32(r->in + IN_HEADER + 24, mode);

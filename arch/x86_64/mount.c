@@ -273,7 +273,7 @@ int mnt_lookup_status(const char* path, fat32_file_t* out) {
     if (t.virtual_path) return -2;
     if (!t.fs) { int r = disk_lookup_status(t.full, out); if (!r) { out->mount = 0; if (t.root) strcpy(out->name, t.name); } return r; }
     int error = fs_lookup(t.fs, t.rest, t.root ? t.name : NULL, out);
-    return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : error == -107 ? -107 : -5;
+    return !error ? 0 : error == -2 || error == -20 || error == -36 ? -2 : t.fs->ops && (t.fs->ops->flags & MOUNT_FUSE) ? error : -5;   /* a daemon's own words (ENOTCONN: it is gone) */
 }
 int mnt_refresh_file(fat32_file_t* file) {
     if (!file->mount) return disk_refresh_file(file);
@@ -786,6 +786,20 @@ static bool user_media_target(const char* path, char* parent_out) {
         if (!strncmp(path, roots[i], n) && path[n] && !s_strchr(path + n, '/') && strcmp(path + n, ".") && strcmp(path + n, "..")) { strncpy(parent_out, roots[i], FAT32_PATH_MAX); parent_out[n - 1] = 0; return true; }
     }
     return false;
+}
+/* The mount point of a FUSE mount is found through the directory above it. To look at it would ask its daemon, and that one
+ * may be dead or silent: umount(2) is what remains to be done then (Linux: LOOKUP_MOUNTPOINT). */
+static bool daemon_mount_point(char* path) {
+    char at[FAT32_PATH_MAX]; struct open_file* bound = NULL; const char* rest = NULL;
+    unsigned end = strlen(path); while (end > 1 && path[end - 1] == '/') end--;
+    unsigned start = end; while (start && path[start - 1] != '/') start--;
+    memcpy(at, path, start); at[start] = 0; if (!start) strcpy(at, ".");
+    if (kernel_path_at((uint64_t)-100, at, true, &bound) || strlen(at) + 1 + end - start >= sizeof(at)) return false;
+    if (at[1]) strcat(at, "/");
+    unsigned n = strlen(at); memcpy(at + n, path + start, end - start); at[n + end - start] = 0;
+    struct mount* m = mount_find(at, &rest); if (m && m->bound) m = m->bound;
+    if (!m || rest[0] || !m->ops || !(m->ops->flags & MOUNT_FUSE)) return false;
+    strcpy(path, at); return true;
 }
 static int ensure_directory(const char* path) {   /* kernel-created mount points (udisks style) */
     fat32_file_t f;
@@ -1359,6 +1373,7 @@ static int remount(const char* target, uint64_t flags, char* data) {
 static int resolve_target(uint64_t address, char* path, bool follow) {
     int error = kernel_user_path(address, path); if (error) return error;
     if (!path[0]) return -2;
+    if (daemon_mount_point(path)) return 0;
     struct open_file* bound = NULL;
     if ((error = kernel_path_at((uint64_t)-100, path, follow, &bound))) return error;
     char view[FAT32_PATH_MAX]; const char* p = mount_virtual_path(path, view);   /* what /proc/PID/fd and the like show comes and goes: no place for a mount (Linux d80b065bb172) */
